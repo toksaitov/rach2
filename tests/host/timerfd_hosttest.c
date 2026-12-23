@@ -5,10 +5,12 @@
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -DTICK_HZ=1000
  * host-deps: rach2/sys/tick.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * The timerfd code is the kernel's, included whole to reach its static read
- * and arm. The test owns the tick count and calls `timerfd_tick` as the
- * timer interrupt does; the interrupt mask is a counter.
+ * and arm. The test owns the tick count and runs the timers that are due
+ * (`hrtimers_pass`) as the timer's interrupt does; the interrupt mask is a
+ * counter.
  *
  * A read takes the count before its copy to the caller: an expiration that
  * comes while the copy sleeps is kept for the next read, a second read in
@@ -20,38 +22,38 @@
  *
  * A timer expires at the first tick at or after its time, counted from the
  * clock's place within its tick, and a timer armed while a tick is pending
- * counts from that tick. A timer's time is armed on the timer's interrupt
- * between ticks when it is set, however far, at its end on the monotonic clock
- * or its end less the real-time clock's offset, which expires the timer at that
- * time, and every tick arms it again. A POSIX timer of a nanosecond is armed
- * between ticks only while its signal was just set pending or taken, never for
- * an ignored signal of an interval under a tick or SIGEV_NONE; one of a tick or
- * more stays armed between ticks while its signal is ignored. A timer whose
- * signal is pending has the intervals its clock passed since the ticks last
- * counted it added to the signal's overrun when the signal is taken, and its
- * time moved past the clock, and so does a query of its time; a timer whose
- * expirations waited for another timer's signal of the same number has its
- * signal posted when that signal is taken, a one-shot timer's too, and is
- * armed between ticks again. timer_getoverrun reports the overrun of the
- * signal last delivered. Only a delivery under the setting in force counts
- * the intervals since the expiration the signal stands for; notifications
- * that wait are posted oldest first, and timers one pass finds overdue
- * expire in the order of their ends, equal ends by their last rearm;
- * a discarded signal takes its timers' waiting and not yet posted
- * notifications and frees a deleted timer's record; a thread's end drops
- * its deferred timer signals and publishes death under one lock; and exec
- * deletes every timer and discards the timers' pending signals. The tick,
- * which runs without the big lock, leaves a POSIX timer's expirations for a
- * holder of it to signal, joined into one signal; timer_settime and
- * timer_delete post one still waiting, and exec drops it. An expired
- * one-shot timer of SIGEV_NONE has no time left. A tick that comes before
- * the clock reaches the time does not expire it. A periodic timer counts its
- * expirations from the time and interval it was given, to the nanosecond: one
- * armed for a time long past counts every interval since, and an interval of a
- * tick and a half keeps its phase. A timer of 200 days, past 2^32 ticks,
- * reports 200 days, does not expire a tick early and expires at its tick; an
- * interval of 200 days is reported and waited whole; and a time past the most
- * seconds a setting keeps is taken as that most.
+ * counts from that tick. A timer is started in the processor's tree when it is
+ * set, however far, for its end on the monotonic clock or its end less the
+ * real-time clock's offset, and expires at that time. A POSIX timer stands
+ * from an expiration until its signal is taken, and is started again at once
+ * when the process ignores the signal, a tick on for an interval under a tick,
+ * or the signal is discarded; the timer of SIGEV_NONE is never started. The
+ * intervals the clock passed since the expiration are added to the signal's
+ * overrun when the signal is taken, and the timer's time moved past the clock,
+ * and so does a query of its time; a timer whose expirations waited for
+ * another timer's signal of the same number has its signal posted when that
+ * signal is taken, a one-shot timer's too, also when another processor posts
+ * that signal between the timer's look and its post. The function of a timer
+ * that was disarmed or set anew while it waited for the lock expires nothing.
+ * timer_getoverrun reports the overrun of the signal last delivered. Only a
+ * delivery under the setting in force counts the intervals since the
+ * expiration the signal stands for; notifications that wait are posted oldest
+ * first, and timers one pass finds overdue expire in the order of their ends,
+ * equal ends by their last rearm; a discarded signal takes its timers' waiting
+ * and not yet posted notifications and frees a deleted timer's record; a
+ * thread's end drops its deferred timer signals and publishes death under one
+ * lock; and exec deletes every timer and discards the timers' pending signals.
+ * The timer's interrupt, which runs without the big lock, leaves a POSIX
+ * timer's expiration for a holder of it to signal; timer_settime and
+ * timer_delete post one still waiting, and exec drops it. An expired one-shot
+ * timer of SIGEV_NONE has no time left. A tick that comes before the clock
+ * reaches the time does not expire it. A periodic timer counts its expirations
+ * from the time and interval it was given, to the nanosecond: one armed for a
+ * time long past counts every interval since, and an interval of a tick and a
+ * half keeps its phase. A timer of 200 days, past 2^32 ticks, reports 200
+ * days, does not expire a tick early and expires at its tick; an interval of
+ * 200 days is reported and waited whole; and a time past the most seconds a
+ * setting keeps is taken as that most.
  *
  * The model's clock is the tick count as the clocks count it, its place
  * within the tick and `clock_lag_ns` less, on every clock, with
@@ -59,27 +61,21 @@
  * `timerfd_clock_was_set` as a setting of the clock does; at a tick the place
  * is 0.
  *
- * A step of the real-time clock forward past an absolute timer's time
- * expires it at the next tick, and a step back keeps it waiting until the
- * clock reaches the time again, while a relative timer of CLOCK_REALTIME
- * does not move. A timerfd set with TFD_TIMER_CANCEL_ON_SET becomes readable
- * at a step, and its read fails with ECANCELED and finds nothing after; a
- * setting that leaves real time's offset where it was cancels nothing. A
- * periodic one whose expiration nothing touched stays disarmed after that
- * read and reports its interval; one that timerfd_gettime touched runs on.
- * A canceled timerfd set to disarmed is not readable: a blocking read waits,
- * and a nonblocking read fails with ECANCELED; a setting that arms a
- * canceled timerfd arms it and fails with ECANCELED. A tick that comes
- * between the arming's reading of the tick and of the clock leaves the timer
- * to expire at the first tick at which the clock reaches its time.
+ * A step of the real-time clock forward past an absolute timer's time expires
+ * it at the next tick, and a step back keeps it waiting until the clock
+ * reaches the time again, while a relative timer of CLOCK_REALTIME does not
+ * move. A timerfd set with TFD_TIMER_CANCEL_ON_SET becomes readable at a step,
+ * and its read fails with ECANCELED and finds nothing after; a setting that
+ * leaves real time's offset where it was cancels nothing. A periodic one whose
+ * expiration nothing touched stays disarmed after that read and reports its
+ * interval; one that timerfd_gettime touched runs on. A canceled timerfd set
+ * to disarmed is not readable: a blocking read waits, and a nonblocking read
+ * fails with ECANCELED; a setting that arms a canceled timerfd arms it and
+ * fails with ECANCELED.
  */
 #include "io/timerfd.c"
+#include "compat/hrtimer_host.h"
 #include "compat/waketime_none.h"
-
-/* The interrupt between ticks runs under the big lock and posts the
- * signals of the POSIX timers it expired (`timer_hr_pass`), as `tick` below
- * posts those of the tick, as the tick's locked part does. */
-#define timerfd_due() (timerfd_due(), ptimer_post_due())
 
 extern int printf(const char *format, ...);
 
@@ -113,27 +109,6 @@ static int64_t clock_lag_ns;
 /* What a setting of the real-time clock added to it, which the step rows
  * set. */
 static int64_t real_step_ns;
-/* With 1, a tick is raised after the next reading of the tick count or of a
- * clock, before the other, which the reading row sets. */
-static int tick_after_reading;
-
-/** Raise a pending tick once when `tick_after_reading` asks for one. */
-static void reading_done(void)
-{
-    if (tick_after_reading) {
-        tick_after_reading = 0;
-        tick_pending++;
-    }
-}
-
-/** The tick count as the clocks count it and the model's place within the
- * tick. */
-void rtc_tick_phase(uint64_t *ticks, uint32_t *phase_ns)
-{
-    *ticks = rtc_ticks_now();
-    *phase_ns = model_phase_ns;
-    reading_done();
-}
 static struct ktimer timer;
 static fd_entry_t entry;
 static struct open_file description;
@@ -169,6 +144,9 @@ process_t *get_process(uint32_t pid)
 static struct tgroup group;
 static process_t leader;
 static int ignores, posts;
+/* With 1, another sender's signal of the same number comes just before the next
+ * post. */
+static int rival;
 
 /* The stop signals, which SIGCONT discards and which discard SIGCONT. */
 #define STOPS (KSIG_BIT(SIGSTOP) | KSIG_BIT(SIGTSTP) | KSIG_BIT(SIGTTIN) | KSIG_BIT(SIGTTOU))
@@ -179,6 +157,16 @@ static void discard(uint64_t bits)
 {
     group.pending &= ~bits;
     ptimer_discard(&group, bits);
+}
+
+/** Set a user's signal `signo` pending for the rows' process, with SI_QUEUE,
+ * as sigqueue sends it. */
+static void user_signal(int signo)
+{
+    group.pending |= KSIG_BIT(signo);
+    k_memset(&group.info[signo], 0, sizeof(group.info[signo]));
+    group.info[signo].code = SI_QUEUE;
+    group.info[signo].pid = 99;
 }
 
 /** A signal to the POSIX timer rows' process: counted, its job control
@@ -198,7 +186,11 @@ void signal_post_info(process_t *target, int signo, const struct k_siginfo *info
     } else if (KSIG_BIT(signo) & STOPS) {
         discard(KSIG_BIT(SIGCONT));
     }
-    if (!ignores) {
+    if (rival) {
+        rival = 0;
+        user_signal(signo);
+    }
+    if (!ignores && !(group.pending & KSIG_BIT(signo))) {
         group.pending |= KSIG_BIT(signo);
         group.info[signo] = *info;
     }
@@ -335,42 +327,8 @@ int32_t clock_now(int32_t clk, int64_t *sec, int32_t *nsec)
     *sec = ns / NS_PER_SEC;
     *nsec = (int32_t)(ns % NS_PER_SEC);
     model_phase_ns += read_step_ns;
-    reading_done();
     return 0;
 }
-
-/* The time the timer's interrupt between ticks was last armed for
- * (`timer_wake_at`), and how many times it was armed, which the between
- * rows read. */
-static int64_t wake_ns;
-static int wake_arms;
-
-/** Note the time the interrupt between ticks is armed for. */
-void timer_wake_at(int64_t ns)
-{
-    wake_ns = ns;
-    wake_arms++;
-}
-
-/* The tick an interrupt was last asked for (`timer_wake_tick`), 0 for none
- * since a row cleared it. */
-static uint64_t wake_tick;
-
-/** Note the tick an interrupt is asked for. */
-void timer_wake_tick(uint64_t tick)
-{
-    wake_tick = tick;
-}
-
-/** Nothing: the rows count each time asked of `timer_wake_at`, which the
- * kernel's passes collect into one programming, as timercal_hosttest's
- * hold rows check. */
-void timer_wake_hold(void)
-{}
-
-/** Nothing, as `timer_wake_hold`. */
-void timer_wake_release(void)
-{}
 
 /** Start the stopwatch `w` at 0. */
 void timer_watch_start(struct timer_watch *w)
@@ -408,6 +366,14 @@ int64_t rtc_monotonic_ns(void)
     return (int64_t)rtc_ticks_now() * NS_PER_TICK + model_phase_ns - clock_lag_ns;
 }
 
+/** The timer's interrupt: the timers due run and the signals of the POSIX
+ * timers among them are posted, as `timer_queue_pass` does. */
+static void interrupt(void)
+{
+    (void)hrtimers_pass();
+    ptimer_post_due();
+}
+
 /** The timer interrupt of tick `n`: the count set to it and the clock at the
  * tick's start, as the handler finds it. */
 static void tick(uint64_t n)
@@ -416,8 +382,7 @@ static void tick(uint64_t n)
 
     kernel_ticks = n;
     model_phase_ns = 0;
-    timerfd_tick(n);
-    ptimer_post_due();
+    interrupt();
     model_phase_ns = phase;
 }
 
@@ -521,6 +486,14 @@ void *k_memset(void *dst, int c, size_t n)
     return dst;
 }
 
+/** Make `t` a new timer, as `kzalloc` and `hrtimer_init` do. */
+static void blank(struct ktimer *t)
+{
+    (void)hrtimer_try_to_cancel(&t->hr);
+    k_memset(t, 0, sizeof(*t));
+    hrtimer_init(&t->hr, ktimer_run);
+}
+
 /** A nonblocking descriptor over a timer armed as tick 1000 begins to
  * expire every tick from the next, and the tick of its first expiration,
  * with the clock left at the start of that tick, so that a read finds that
@@ -529,10 +502,9 @@ static void setup(void)
 {
     struct setting every = {0, NS_PER_TICK, 0, NS_PER_TICK};
 
-    k_memset(&timer, 0, sizeof(timer));
+    blank(&timer);
     k_memset(&entry, 0, sizeof(entry));
     k_memset(&description, 0, sizeof(description));
-    armed = NULL;
     kernel_ticks = 1000;
     description.status_flags = OFD_NONBLOCK;
     entry.ofd = &description;
@@ -552,9 +524,10 @@ static void setup(void)
  * and the clocks to agree. */
 static void reset(void)
 {
-    k_memset(&timer, 0, sizeof(timer));
+    blank(&timer);
     timer.clock = CLOCK_MONOTONIC;
-    armed = NULL;
+    cpu_armed = NULL;
+    on_real = NULL;
     cancelable = NULL;
     fire_head = NULL;
     fire_tail = &fire_head;
@@ -571,18 +544,56 @@ static void step_clock(int64_t ns)
     timerfd_clock_was_set();
 }
 
+/** Of three timers of real time a step starts each again that is left when
+ * the middle one and then the first are disarmed; and a periodic one that
+ * stands at its expiry, which only a read starts, it leaves standing. */
+static void step_list_rows(void)
+{
+    static struct ktimer more[2];
+    struct setting at3 = {0, 0, 3, 0};
+    struct setting every = {1, 0, 3, 0};
+    struct setting off = {0, 0, 0, 0};
+    int i;
+
+    reset();
+    kernel_ticks = TICK_HZ;
+    timer.clock = CLOCK_REALTIME;
+    CHECK(arm(&timer, TFD_TIMER_ABSTIME, &every) == 0, "a periodic timer of real time arms");
+    for (i = 0; i < 2; i++) {
+        blank(&more[i]);
+        more[i].clock = CLOCK_REALTIME;
+        CHECK(arm(&more[i], TFD_TIMER_ABSTIME, &at3) == 0, "and two for one expiration");
+    }
+    CHECK(arm(&more[0], 0, &off) == 0, "the middle one is disarmed");
+    step_clock((int64_t)NS_PER_SEC / 2);
+    CHECK(hrtimer_left(&timer.hr) == 3 * (int64_t)NS_PER_SEC / 2 &&
+              hrtimer_left(&more[1].hr) == 3 * (int64_t)NS_PER_SEC / 2 &&
+              hrtimer_left(&more[0].hr) < 0,
+          "a step starts the other two again, and not the one disarmed");
+    CHECK(arm(&more[1], 0, &off) == 0, "the first is disarmed");
+    step_clock((int64_t)NS_PER_SEC / 2);
+    CHECK(hrtimer_left(&timer.hr) == (int64_t)NS_PER_SEC && hrtimer_left(&more[1].hr) < 0,
+          "and a step starts the last again");
+    tick(2u * TICK_HZ);
+    CHECK(timer.count == 1 && !timer.started, "it expires at 3 s of real time and stands");
+    step_clock(10 * (int64_t)NS_PER_SEC);
+    tick(2u * TICK_HZ + 1u);
+    CHECK(timer.count == 1 && !timer.started, "a step leaves it standing");
+    CHECK(arm(&timer, 0, &off) == 0 && on_real == NULL, "disarmed, it leaves none for a step");
+}
+
 /** An absolute timer of real time for 2 s, armed at 1 s, tick TICK_HZ: a step
- * forward past it expires it at the next tick, and a step back of half a second
- * moves its tick to 2.5 s at the step, before any tick, so that the row needs
- * timerfd_clock_was_set's recount and not only expire's own check of the clock,
- * and keeps it waiting to 2.5 s. A relative one of a second runs on
- * CLOCK_MONOTONIC and its tick does not move at the step, as Linux's
+ * forward past it expires it at the next tick, and a step back of half a
+ * second moves its start to 2.5 s at the step, before any tick, so that the
+ * row needs timerfd_clock_was_set's start and not only ktimer_run's own check
+ * of the clock, and keeps it waiting to 2.5 s. A relative one of a second runs
+ * on CLOCK_MONOTONIC and its start does not move at the step, as Linux's
  * clock_was_set retriggers only the real-time base. */
 static void step_rows(void)
 {
     struct setting at2 = {0, 0, 2, 0};
     struct setting in1 = {0, 0, 1, 0};
-    uint64_t due;
+    int64_t due;
 
     reset();
     kernel_ticks = TICK_HZ;
@@ -599,7 +610,8 @@ static void step_rows(void)
     model_phase_ns = 0;
     CHECK(arm(&timer, TFD_TIMER_ABSTIME, &at2) == 0, "an absolute timer of real time arms");
     step_clock(-(int64_t)NS_PER_SEC / 2);
-    CHECK(timer.due == 5u * TICK_HZ / 2u, "a step back moves its tick to 2.5 s at the step");
+    CHECK(hrtimer_left(&timer.hr) == 3 * (int64_t)NS_PER_SEC / 2,
+          "a step back moves its start to 2.5 s at the step");
     tick(2u * TICK_HZ);
     CHECK(timer.count == 0 && timer.armed, "a step back keeps it waiting past its old tick");
     tick(5u * TICK_HZ / 2u);
@@ -610,13 +622,14 @@ static void step_rows(void)
     timer.clock = CLOCK_REALTIME;
     model_phase_ns = 0;
     CHECK(arm(&timer, 0, &in1) == 0, "a relative timer of real time arms");
-    due = timer.due;
+    due = hrtimer_left(&timer.hr);
     step_clock(5 * (int64_t)NS_PER_SEC);
-    CHECK(timer.due == due, "a step leaves its tick where it was");
+    CHECK(due == NS_PER_SEC && hrtimer_left(&timer.hr) == due, "a step leaves its start as it was");
     tick(TICK_HZ + 1u);
     CHECK(timer.count == 0 && timer.armed, "a step does not move it");
     tick(2u * TICK_HZ);
     CHECK(timer.count == 1, "it expires a second after its arm by time since boot");
+    step_list_rows();
     model_phase_ns = NS_PER_TICK / 2;
 }
 
@@ -746,7 +759,8 @@ static void cancel_periodic_rows(void)
     CHECK(got.vsec == 0 && got.vnsec == NS_PER_SEC / 2 && timer.count == 0,
           "after a step back to 1.5 s, timerfd_gettime reports the half second to 2 s");
     CHECK(timerfd_read(&entry, (char *)user, 8) == -ECANCELED, "its read fails with ECANCELED");
-    CHECK(timer.armed && timer.due == 5u * TICK_HZ / 2u, "and it runs on to 2 s, half a second on");
+    CHECK(timer.armed && hrtimer_left(&timer.hr) == NS_PER_SEC / 2,
+          "and it runs on to 2 s, half a second on");
     tick(5u * TICK_HZ / 2u);
     CHECK(timer.count == 1, "where it expires again");
     model_phase_ns = NS_PER_TICK / 2;
@@ -786,36 +800,6 @@ static void cancel_setting_rows(void)
           "a setting that arms a canceled timerfd arms it and fails with ECANCELED");
     CHECK(!polls_readable() && timerfd_read(&entry, (char *)user, 8) == -EAGAIN,
           "and leaves it unreadable and no longer canceled");
-    model_phase_ns = NS_PER_TICK / 2;
-}
-
-/** A timer of a tick armed as tick 1000 begins, with a tick raised between
- * the arming's two readings: the clock then reads a tick on from the tick
- * count, and the timer expires at the first tick at which the clock reaches
- * its time, never before and not a tick after, as `read_now` reads the tick
- * first. */
-static void reading_rows(void)
-{
-    struct setting one = {0, 0, 0, NS_PER_TICK};
-    uint64_t n, first = 0;
-    int64_t end;
-
-    reset();
-    model_phase_ns = 0;
-    tick_after_reading = 1;
-    CHECK(arm(&timer, 0, &one) == 0, "a timer of a tick arms across a tick");
-    CHECK(tick_after_reading == 0, "the tick came between the readings");
-    end = timer.end;
-    tick_pending = 0;
-    for (n = 1001; n <= 1004 && first == 0; n++) {
-        tick(n);
-        if (timer.count != 0) {
-            first = n;
-        }
-    }
-    CHECK(end == 1002 * (int64_t)NS_PER_TICK, "its time counts from the clock's later reading");
-    CHECK(first == (uint64_t)((end + NS_PER_TICK - 1) / NS_PER_TICK),
-          "it expires at the first tick at which the clock reaches its time");
     model_phase_ns = NS_PER_TICK / 2;
 }
 
@@ -883,12 +867,10 @@ static void lag_rows(void)
 }
 
 /**
- * A timer has the interrupt between ticks armed for it when it is set, at
- * the monotonic clock's time of its end, and that interrupt expires it once
- * the clock has reached its time (`timerfd_due`), with no tick, as Linux's
- * hrtimer does; one that comes before the time arms it again. A timer three
- * ticks ahead is armed when set, and again by every tick. An absolute timer
- * of real time is armed at its end less the real-time clock's offset, a time
+ * A timer is started in the processor's tree when it is set, however far it
+ * is, for the monotonic clock's time of its end, and runs once the clock has
+ * reached that, with no tick, as Linux's hrtimer does. An absolute timer of
+ * real time is started for its end less the real-time clock's offset, a time
  * of the monotonic clock, as Linux's hrtimer subtracts its base's offset.
  */
 static void between_rows(void)
@@ -899,50 +881,41 @@ static void between_rows(void)
 
     reset();
     model_phase_ns = NS_PER_TICK / 2;
-    wake_arms = 0;
     CHECK(arm(&timer, 0, &quarter) == 0, "a timer of a quarter tick arms half a tick in");
-    CHECK(wake_arms == 1 && wake_ns == 1000 * (int64_t)NS_PER_TICK + 3 * NS_PER_TICK / 4,
-          "its time is armed between ticks");
+    CHECK(hrtimer_left(&timer.hr) == NS_PER_TICK / 4, "it is started for a quarter tick on");
     model_phase_ns = NS_PER_TICK / 2 + NS_PER_TICK / 8;
-    timerfd_due();
-    CHECK(timer.count == 0 && timer.armed && wake_arms == 2,
-          "an interrupt before its time arms it again");
+    interrupt();
+    CHECK(timer.count == 0 && timer.armed && timer.started, "an interrupt before its time does not "
+                                                            "expire it");
     model_phase_ns = 3 * NS_PER_TICK / 4;
-    timerfd_due();
+    interrupt();
     CHECK(timer.count == 1 && !timer.armed, "the interrupt at its time expires it, with no tick");
 
     reset();
     model_phase_ns = 0;
-    wake_arms = 0;
     CHECK(arm(&timer, 0, &three) == 0, "a timer of three ticks arms as tick 1000 begins");
-    CHECK(wake_arms == 1 && wake_ns == 1003 * (int64_t)NS_PER_TICK,
-          "a time three ticks ahead is armed between ticks when set");
-    tick(1001);
-    CHECK(wake_arms == 2 && wake_ns == 1003 * (int64_t)NS_PER_TICK, "tick 1001 arms it again");
+    CHECK(hrtimer_left(&timer.hr) == 3 * (int64_t)NS_PER_TICK, "it is started when set");
     tick(1002);
-    CHECK(wake_arms == 3 && wake_ns == 1003 * (int64_t)NS_PER_TICK, "and tick 1002");
+    CHECK(timer.count == 0 && timer.started, "tick 1002 leaves it");
     tick(1003);
-    CHECK(timer.count == 1, "its own tick still expires it");
+    CHECK(timer.count == 1, "tick 1003 finds its time come");
 
     reset();
     timer.clock = CLOCK_REALTIME;
     real_step_ns = 5 * (int64_t)NS_PER_SEC;
-    kernel_ticks = 1000;
     model_phase_ns = NS_PER_TICK / 2;
-    wake_arms = 0;
     CHECK(arm(&timer, TFD_TIMER_ABSTIME, &real) == 0,
           "an absolute timer of real time for 7 s arms at 6 s");
-    CHECK(wake_arms == 1 && wake_ns == 2 * (int64_t)NS_PER_SEC,
-          "it is armed at 7 s of real time less the offset of 5 s, 2 s of the monotonic clock");
-    model_phase_ns = NS_PER_TICK / 2;
-    timer.clock = CLOCK_MONOTONIC;
+    CHECK(hrtimer_left(&timer.hr) == 2 * (int64_t)NS_PER_SEC - rtc_monotonic_ns(),
+          "it is started for 7 s of real time less the offset of 5 s, 2 s of the monotonic clock");
+    disarm(&timer);
 }
 
 /** A timer of a quarter tick armed half a tick after tick 1001, which is
- * pending and which the clocks already count: its time between ticks is a
- * quarter tick after the clock's reading, three quarters past 1001, and the
- * interrupt at that time expires it while 1001 is still uncounted, since the
- * clock and not the tick count decides. */
+ * pending and which the clocks already count: its time is a quarter tick after
+ * the clock's reading, three quarters past 1001, and the interrupt at that
+ * time expires it while 1001 is still uncounted, since the clock and not the
+ * tick count decides. */
 static void between_pending_rows(void)
 {
     struct setting quarter = {0, 0, 0, NS_PER_TICK / 4};
@@ -950,100 +923,12 @@ static void between_pending_rows(void)
     reset();
     tick_pending = 1;
     model_phase_ns = NS_PER_TICK / 2;
-    wake_arms = 0;
     CHECK(arm(&timer, 0, &quarter) == 0, "a timer of a quarter tick arms with a tick pending");
-    CHECK(wake_arms == 1 && wake_ns == 1001 * (int64_t)NS_PER_TICK + 3 * NS_PER_TICK / 4,
-          "its time between ticks counts the pending tick");
-    model_phase_ns = NS_PER_TICK / 2 + NS_PER_TICK / 8;
-    timerfd_due();
-    CHECK(timer.count == 0 && timer.armed && wake_arms == 2,
-          "an interrupt before its time, the tick still pending, arms it again");
+    CHECK(hrtimer_left(&timer.hr) == NS_PER_TICK / 4, "its time counts the pending tick");
     model_phase_ns = 3 * NS_PER_TICK / 4;
-    timerfd_due();
+    interrupt();
     CHECK(timer.count == 1 && !timer.armed, "the interrupt at its time expires it, 1001 uncounted");
     tick_pending = 0;
-    model_phase_ns = NS_PER_TICK / 2;
-}
-
-/**
- * A POSIX timer of an interval of a nanosecond is armed between ticks when
- * set and once more at each expiration that sets its signal pending, and not
- * while that signal is pending, since an expiration then counts one more of
- * its setting (`set_count`), which the signal's delivery adds to its
- * overrun: interrupts between ticks stop, and the ticks count it, until the
- * signal is taken (`ptimer_rearm`), as Linux restarts such a timer at the
- * delivery of its signal, with the intervals since added to the signal's
- * overrun. One whose signal the process ignores is counted at ticks alone,
- * as Linux moves such a timer of an interval under a tick a tick on. A timer
- * left to the ticks asks for the one that finds it due, which an idle
- * processor would not take. SIGEV_NONE's is never armed between ticks nor
- * for one, as Linux never starts its hrtimer.
- */
-static void ptimer_rows(void)
-{
-    struct setting fast = {0, 1, 0, 1};
-    struct k_siginfo taken;
-
-    reset();
-    k_memset(&group, 0, sizeof(group));
-    group.leader = &leader;
-    group.timers = &timer;
-    timer.tg = &group;
-    timer.id = 1;
-    timer.key = next_gen();
-    timer.notify = SIGEV_SIGNAL;
-    timer.signo = SIGALRM;
-    ignores = posts = 0;
-    model_phase_ns = NS_PER_TICK / 2;
-    wake_arms = 0;
-    CHECK(arm(&timer, 0, &fast) == 0 && wake_arms == 1,
-          "a POSIX timer of a nanosecond every nanosecond is armed between ticks");
-    model_phase_ns += 10;
-    timerfd_due();
-    CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGALRM)) && wake_arms == 2,
-          "its interrupt posts its signal and arms it once more");
-    model_phase_ns += 10;
-    timerfd_due();
-    CHECK(posts == 1 && timer.set_count > 1 && group.info[SIGALRM].uid == 0 && wake_arms == 2 &&
-              !timer.between,
-          "the next counts one more of its setting and arms nothing between ticks");
-    CHECK(wake_tick == 1001 && timer.due == 1001, "but asks for the tick that finds it due");
-    model_phase_ns += 10;
-    timerfd_due();
-    CHECK(wake_arms == 2, "and no interrupt between ticks expires it while the signal is pending");
-    wake_tick = 0;
-    tick(1001);
-    CHECK(timer.armed && wake_arms == 2 && wake_tick == 1002,
-          "the tick counts it and asks for the next");
-    group.pending = 0;
-    taken = group.info[SIGALRM];
-    ptimer_rearm(&group, SIGALRM, &taken);
-    CHECK(timer.between && wake_arms == 3, "the signal taken, it is armed between ticks again");
-    CHECK(taken.uid > group.info[SIGALRM].uid && timer.overrun == taken.uid &&
-              timer.end > rtc_monotonic_ns(),
-          "with the intervals since the tick added to its overrun, and its time past the clock");
-
-    group.pending = 0;
-    ignores = 1;
-    wake_tick = 0;
-    model_phase_ns += 10;
-    timerfd_due();
-    CHECK(posts == 2 && !timer.between && wake_arms == 3 && wake_tick == 1002,
-          "a signal the process ignores leaves it to the ticks, and asks for the next");
-    tick(1002);
-    CHECK(posts == 3 && wake_arms == 3 && wake_tick == 1003, "which count it, a tick at a time");
-
-    reset();
-    timer.tg = &group;
-    timer.id = 1;
-    timer.notify = SIGEV_NONE;
-    wake_arms = 0;
-    wake_tick = 0;
-    CHECK(arm(&timer, 0, &fast) == 0 && wake_arms == 0 && wake_tick == 0 && !timer.between,
-          "SIGEV_NONE's timer is not armed between ticks, nor for one");
-    timer.tg = NULL;
-    group.timers = NULL;
-    ignores = 0;
     model_phase_ns = NS_PER_TICK / 2;
 }
 
@@ -1070,24 +955,33 @@ static void ptimer_start(int notify)
     ptimer_model(&timer, 1, notify);
     ignores = posts = 0;
     model_phase_ns = 0;
-    wake_arms = 0;
+}
+
+/** Take the rows' process's pending signal `signo`, as `sig_dequeue` does;
+ * its siginfo as taken. */
+static struct k_siginfo take_signal(int signo)
+{
+    struct k_siginfo taken;
+
+    group.pending &= ~KSIG_BIT(signo);
+    taken = group.info[signo];
+    ptimer_rearm(&group, signo, &taken);
+    return taken;
 }
 
 /**
- * A timer every 100 us from 0.1 ms whose signal stays pending: at 0.2 ms its
- * expiration counts one more of its setting, not in the pending signal, and
- * leaves it to the ticks, and the signal taken at 0.55 ms carries the
- * expirations at 0.2, 0.3, 0.4 and 0.5 ms, an overrun of 4, and arms the
- * timer for 0.6 ms, as Linux's posixtimer_rearm forwards it; timer_getoverrun
- * reports 4 until the next signal is taken, as Linux's it_overrun_last; then
- * a query at 0.95 ms of a timer whose signal is pending counts the
- * expirations since in its setting's count and reports 50 us, not a time
- * passed, as Linux's common_timer_get forwards it into it_overrun. A
- * periodic timer's first signal left pending across timer_settime, to which
- * the new setting's first expiration adds one, taken before that setting's
- * next expiration, has an overrun of 1, and timer_getoverrun reports 0, the
- * new setting's own, as Linux keeps si_overrun's carry apart from
- * it_overrun_last.
+ * A timer every 100 us from 0.1 ms whose signal stays pending stands, and the
+ * signal taken at 0.55 ms carries the expirations at 0.2, 0.3, 0.4 and 0.5 ms,
+ * an overrun of 4, and starts the timer for 0.6 ms, as Linux's
+ * posixtimer_rearm forwards it; timer_getoverrun reports 4 until the next
+ * signal is taken, as Linux's it_overrun_last; then a query at 0.95 ms of a
+ * timer whose signal is pending counts the expirations since in its setting's
+ * count and reports 50 us, not a time passed, as Linux's common_timer_get
+ * forwards it into it_overrun. A periodic timer's first signal left pending
+ * across timer_settime, to which the new setting's first expiration adds one,
+ * taken before that setting's next expiration, has an overrun of 1, and
+ * timer_getoverrun reports 0, the new setting's own, as Linux keeps
+ * si_overrun's carry apart from it_overrun_last.
  */
 static void deferred_rows(void)
 {
@@ -1098,28 +992,27 @@ static void deferred_rows(void)
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &every) == 0, "a timer every 100 us arms");
     model_phase_ns = 100000;
-    timerfd_due();
-    CHECK(posts == 1 && timer.between, "its first expiration posts its signal");
+    interrupt();
+    CHECK(posts == 1 && !timer.started, "its first expiration posts its signal, and it stands");
     model_phase_ns = 200000;
-    timerfd_due();
-    CHECK(group.info[SIGALRM].uid == 0 && timer.set_count == 2 && !timer.between,
-          "the second counts in its setting, not the pending signal, and leaves it to the ticks");
+    interrupt();
+    CHECK(group.info[SIGALRM].uid == 0 && timer.set_count == 1 && !timer.started,
+          "an interrupt at 0.2 ms finds it standing");
     model_phase_ns = 550000;
     group.pending = 0;
     taken = group.info[SIGALRM];
-    wake_arms = 0;
     ptimer_rearm(&group, SIGALRM, &taken);
     CHECK(taken.uid == 4 && timer.overrun == 4, "the signal taken at 0.55 ms has an overrun of 4");
-    CHECK(timer.end == 1000 * (int64_t)NS_PER_TICK + 600000 && wake_arms == 1 &&
-              wake_ns == timer.end && timer.between,
-          "and the timer is armed between ticks for 0.6 ms");
+    CHECK(timer.end == 1000 * (int64_t)NS_PER_TICK + 600000 && timer.started &&
+              hrtimer_left(&timer.hr) == 50000,
+          "and the timer is started for 0.6 ms");
 
     model_phase_ns = 600000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 700000;
-    timerfd_due();
-    CHECK(posts == 2 && group.info[SIGALRM].uid == 0 && timer.set_count == 2 && !timer.between,
-          "at 0.6 ms its signal is pending again, and at 0.7 ms its setting counts 2");
+    interrupt();
+    CHECK(posts == 2 && group.info[SIGALRM].uid == 0 && timer.set_count == 1 && !timer.started,
+          "at 0.6 ms its signal is pending again, and at 0.7 ms it stands");
     CHECK(timer.overrun == 4,
           "while timer_getoverrun still reports 4, the overrun of the signal delivered");
     model_phase_ns = 950000;
@@ -1127,17 +1020,17 @@ static void deferred_rows(void)
     CHECK(now.vsec == 0 && now.vnsec == 50000 && now.insec == 100000,
           "a query at 0.95 ms reports 50 us to the next expiration");
     CHECK(group.info[SIGALRM].uid == 0 && timer.set_count == 4 && posts == 2,
-          "and counts those at 0.8 and 0.9 ms in its setting's count");
+          "and counts those at 0.7, 0.8 and 0.9 ms in its setting's count");
 
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &every) == 0, "a timer every 100 us arms again");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && group.info[SIGALRM].uid == 0, "its first signal is pending at 0.1 ms");
     model_phase_ns = 150000;
     CHECK(arm(&timer, 0, &every) == 0, "timer_settime at 0.15 ms sets it for 0.25 ms");
     model_phase_ns = 250000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && group.info[SIGALRM].uid == 1 && group.info[SIGALRM].timer_gen == timer.gen,
           "the new setting's first expiration adds one to that signal");
     model_phase_ns = 300000;
@@ -1152,13 +1045,13 @@ static void deferred_rows(void)
 }
 
 /**
- * The tick, which runs without the big lock, posts no POSIX timer's
- * signal: an expiration at tick 1001 waits on the list of timers due, and
- * the one at 1002 joins it, until a holder of the big lock posts one signal
- * for both, whose delivery reports the second as its overrun. An expiration
- * still waiting is posted by timer_settime before its new setting starts,
- * and by timer_delete before the timer goes; exec drops it, since exec
- * discards the timers' signals.
+ * The timer's interrupt, which runs without the big lock, posts no POSIX
+ * timer's signal: an expiration at tick 1001 waits on the list of timers due,
+ * until a holder of the big lock posts its signal, whose delivery at tick 1002
+ * reports the one that came then as its overrun. An expiration still waiting
+ * is posted by timer_settime before its new setting starts, and by
+ * timer_delete before the timer goes; exec drops it, since exec discards the
+ * timers' signals.
  */
 static void fire_later_rows(void)
 {
@@ -1169,28 +1062,28 @@ static void fire_later_rows(void)
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms");
     kernel_ticks = 1001;
-    timerfd_tick(1001);
+    (void)hrtimers_pass();
     CHECK(posts == 0 && timer.fire_queued && timer.fire_fresh == 1 && ptimer_posts_due(),
           "its expiration at tick 1001 waits for a holder of the big lock");
     kernel_ticks = 1002;
-    timerfd_tick(1002);
-    CHECK(posts == 0 && timer.fire_fresh == 2, "the one at tick 1002 joins it");
+    (void)hrtimers_pass();
+    CHECK(posts == 0 && timer.fire_fresh == 1 && !timer.started, "at tick 1002 the timer stands");
     ptimer_post_due();
     CHECK(posts == 1 && !timer.fire_queued && !ptimer_posts_due() && group.info[SIGALRM].uid == 0,
           "the holder posts one signal");
     group.pending = 0;
     taken = group.info[SIGALRM];
     ptimer_rearm(&group, SIGALRM, &taken);
-    CHECK(taken.uid == 1 && timer.overrun == 1, "whose delivery counts the second as its overrun");
+    CHECK(taken.uid == 1 && timer.overrun == 1, "whose delivery counts tick 1002's as its overrun");
 
     kernel_ticks = 1003;
-    timerfd_tick(1003);
+    (void)hrtimers_pass();
     CHECK(posts == 1 && timer.fire_queued, "the expiration at tick 1003 waits");
     CHECK(arm(&timer, 0, &once) == 0 && posts == 2 && !timer.fire_queued,
           "timer_settime posts it before the new setting starts");
     group.pending = 0;
     kernel_ticks = 1004;
-    timerfd_tick(1004);
+    (void)hrtimers_pass();
     CHECK(posts == 2 && timer.fire_queued && !timer.armed, "the one-shot expiration waits");
     ptimer_free(&group.timers, 1);
     CHECK(posts == 3 && !ptimer_posts_due() && group.timers == NULL,
@@ -1199,7 +1092,7 @@ static void fire_later_rows(void)
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &once) == 0, "a one-shot timer arms again");
     kernel_ticks = 1001;
-    timerfd_tick(1001);
+    (void)hrtimers_pass();
     CHECK(timer.fire_queued, "its expiration waits");
     leader.tg = &group;
     ptimer_exec(&leader);
@@ -1226,14 +1119,14 @@ static void deferred_discard_rows(void)
     for (nested = 0; nested <= 1; nested++) {
         ptimer_start(SIGEV_SIGNAL);
         timer.signo = SIGTSTP;
-        k_memset(&second, 0, sizeof(second));
+        blank(&second);
         ptimer_model(&second, 2, SIGEV_SIGNAL);
         second.signo = nested ? SIGCONT : SIGUSR1;
         timer.in_group = &second;
         CHECK(arm(&second, 0, &once) == 0 && arm(&timer, 0, &once) == 0,
               "the unrelated timer arms first, then the stop timer at the same tick");
         kernel_ticks = 1001;
-        timerfd_tick(1001);
+        (void)hrtimers_pass();
         CHECK(posts == 0 && second.fire_next == &timer && timer.fire_fresh == 1,
               "both signals wait, the stop at the tail");
         if (!nested) {
@@ -1281,14 +1174,14 @@ static void thread_exit_rows(void)
         if (cpu) {
             timer.cpu_tg = &group;
         }
-        k_memset(&second, 0, sizeof(second));
+        blank(&second);
         ptimer_model(&second, 2, SIGEV_SIGNAL);
         second.signo = SIGUSR1;
         timer.in_group = &second;
         CHECK(arm(&timer, 0, &every) == 0 && arm(&second, 0, &once) == 0,
               "a periodic timer aimed at the ending thread and an unrelated timer arm");
         kernel_ticks = 1001;
-        timerfd_tick(1001);
+        (void)hrtimers_pass();
         if (cpu) {
             ptimer_cpu_tick(&ending, 1);
         }
@@ -1310,7 +1203,7 @@ static void thread_exit_rows(void)
         if (cpu) {
             ptimer_cpu_tick(&leader, 1);
         } else {
-            timerfd_tick(1002);
+            (void)hrtimers_pass();
         }
         ptimer_post_due();
         CHECK(posts == 2 && (group.pending & KSIG_BIT(SIGALRM)),
@@ -1329,14 +1222,14 @@ static void thread_exit_rows(void)
 }
 
 /**
- * SIGEV_NONE's timers, which the ticks alone count: a one-shot timer of
- * 0.1 ms queried at 0.2 ms, before a tick, has no time left, as Linux
- * reports an expired one; a periodic one of 0.3 ms from 0.1 ms queried at
- * 0.5 ms reports 0.2 ms, its time moved past the clock. One of 0.1 ms
- * queried at 0.2999 ms, on a clock that moves 200 ns on at each reading,
- * reports the 100 ns from the reading it was moved on by to 0.3 ms, as
- * Linux's common_timer_get counts both from one `now`; a second reading,
- * at 0.3001 ms, would report no time left.
+ * SIGEV_NONE's timers, which nothing starts: a one-shot timer of 0.1 ms
+ * queried at 0.2 ms, before a tick, has no time left, as Linux reports an
+ * expired one; a periodic one of 0.3 ms from 0.1 ms queried at 0.5 ms reports
+ * 0.2 ms, its time moved past the clock. One of 0.1 ms queried at 0.2999 ms,
+ * on a clock that moves 200 ns on at each reading, reports the 100 ns from the
+ * reading it was moved on by to 0.3 ms, as Linux's common_timer_get counts
+ * both from one `now`; a second reading, at 0.3001 ms, would report no time
+ * left.
  */
 static void none_rows(void)
 {
@@ -1346,7 +1239,7 @@ static void none_rows(void)
     struct setting now;
 
     ptimer_start(SIGEV_NONE);
-    CHECK(arm(&timer, 0, &once) == 0 && wake_arms == 0, "a one-shot SIGEV_NONE timer arms");
+    CHECK(arm(&timer, 0, &once) == 0 && !timer.started, "a one-shot SIGEV_NONE timer arms");
     model_phase_ns = 200000;
     current_setting(&timer, &now);
     CHECK(now.vsec == 0 && now.vnsec == 0, "expired, it has no time left before the tick");
@@ -1371,13 +1264,13 @@ static void none_rows(void)
 }
 
 /**
- * A timer of two ticks whose signal the process ignores stays armed between
- * ticks, as Linux restarts such a timer at once when its interval is a tick
- * or more. Two timers of SIGALRM: the second's expiration while the first's
- * signal is pending waits, and leaves it to the ticks, until that signal is
- * taken, which posts the second's signal and arms it between ticks again, as
- * Linux queues each timer's signal apart from another sender's. A one-shot
- * second timer's signal is posted then too, though the timer is disarmed.
+ * A timer of two ticks whose signal the process ignores is started again at
+ * once for its next time, as Linux restarts such a timer. Two timers of
+ * SIGALRM: the second's expiration while the first's signal is pending waits,
+ * and the second stands until its own is posted, when the first's is taken,
+ * and taken in its turn, as Linux queues each timer's signal apart from
+ * another sender's. A one-shot second timer's signal is posted then too,
+ * though the timer is disarmed.
  */
 static void shared_rows(void)
 {
@@ -1391,46 +1284,45 @@ static void shared_rows(void)
 
     ptimer_start(SIGEV_SIGNAL);
     ignores = 1;
-    CHECK(arm(&timer, 0, &two) == 0 && wake_arms == 1, "a timer of two ticks arms");
+    CHECK(arm(&timer, 0, &two) == 0, "a timer of two ticks arms");
     kernel_ticks = 1002;
-    timerfd_due();
-    CHECK(posts == 1 && timer.between && wake_arms == 2 && wake_ns == 1004 * (int64_t)NS_PER_TICK,
-          "its signal ignored, it is armed between ticks for its next time");
+    interrupt();
+    CHECK(posts == 1 && timer.started && hrtimer_left(&timer.hr) == 2 * NS_PER_TICK,
+          "its signal ignored, it is started for its next time");
     ignores = 0;
 
     ptimer_start(SIGEV_SIGNAL);
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     timer.in_group = &second;
     CHECK(arm(&timer, 0, &first_at) == 0 && arm(&second, 0, &second_at) == 0,
           "two timers of SIGALRM arm, at 0.1 and 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 200000;
-    timerfd_due();
-    CHECK(posts == 1 && group.info[SIGALRM].pid == 1 && second.count == 1 && !second.between,
+    interrupt();
+    CHECK(posts == 1 && group.info[SIGALRM].pid == 1 && second.count == 1 && !second.started,
           "the second's expiration waits for the first's pending signal");
-    group.pending = 0;
-    taken = group.info[SIGALRM];
-    wake_arms = 0;
-    ptimer_rearm(&group, SIGALRM, &taken);
+    (void)take_signal(SIGALRM);
     CHECK(posts == 2 && group.info[SIGALRM].pid == 2 && group.info[SIGALRM].uid == 0 &&
-              second.count == 0 && second.between && wake_arms == 2 &&
-              wake_ns == 1001 * (int64_t)NS_PER_TICK + 200000,
-          "the first's signal taken, the second's is posted and it is armed between ticks for "
-          "its next time");
+              second.count == 0 && !second.started && timer.started,
+          "the first's signal taken, it runs on and the second's is posted");
+    (void)take_signal(SIGALRM);
+    CHECK(second.started && second.end == 1001 * (int64_t)NS_PER_TICK + 200000,
+          "and that taken, the second is started for its next time");
+    disarm(&timer);
     disarm(&second);
 
     ptimer_start(SIGEV_SIGNAL);
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     timer.in_group = &second;
     CHECK(arm(&timer, 0, &first_once) == 0 && arm(&second, 0, &second_once) == 0,
           "two one-shot timers of SIGALRM arm, at 0.1 and 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 200000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && group.info[SIGALRM].pid == 1 && second.count == 1 && !second.armed,
           "the one-shot second's expiration waits for the first's pending signal, disarmed");
     group.pending = 0;
@@ -1466,18 +1358,18 @@ static void key_rows(void)
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &once) == 0, "a one-shot timer of id 1 arms for 0.1 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && group.info[SIGALRM].timer_key == timer.key, "and posts its signal");
     ptimer_free(&group.timers, 1);
     CHECK(group.timers == NULL && group.timers_gone == NULL,
           "deleted, it leaves no record, since none of its expirations waits");
-    k_memset(&later, 0, sizeof(later));
+    blank(&later);
     ptimer_model(&later, 1, SIGEV_SIGNAL);
     group.timers = &later;
     CHECK(arm(&later, 0, &from_two) == 0 && later.key != timer.key,
           "a new timer of id 1 arms, every 0.1 ms from 0.3 ms");
     model_phase_ns = 300000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && group.info[SIGALRM].uid == 0 && later.count == 1,
           "its expiration adds nothing to the deleted timer's pending signal, and waits");
     group.pending = 0;
@@ -1489,12 +1381,13 @@ static void key_rows(void)
               group.info[SIGALRM].timer_gen == later.gen,
           "the deleted timer's signal taken forwards nothing and posts the new one's");
 
+    (void)take_signal(SIGALRM);
     group.pending = KSIG_BIT(SIGALRM);
     k_memset(&group.info[SIGALRM], 0, sizeof(group.info[SIGALRM]));
     group.info[SIGALRM].code = SI_TIMER;
     group.info[SIGALRM].pid = 1;
     model_phase_ns = 400000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 2 && group.info[SIGALRM].uid == 0 && later.count == 1,
           "nor does an expiration add to a user's signal of SI_TIMER and id 1");
     disarm(&later);
@@ -1502,7 +1395,7 @@ static void key_rows(void)
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &every) == 0, "a timer every 0.1 ms arms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1, "and posts its signal at 0.1 ms");
     model_phase_ns = 150000;
     CHECK(arm(&timer, 0, &every) == 0 && timer.end == 1000 * (int64_t)NS_PER_TICK + 250000,
@@ -1539,15 +1432,15 @@ static void waiting_rows(void)
     uint32_t old_gen;
 
     ptimer_start(SIGEV_SIGNAL);
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     timer.in_group = &second;
     CHECK(arm(&timer, 0, &first_at) == 0 && arm(&second, 0, &second_every) == 0,
           "a one-shot timer of SIGALRM arms at 0.1 ms, and a second every 0.1 ms from 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 200000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && second.count == 1, "the second's expiration waits for the first's signal");
     old_gen = second.gen;
     model_phase_ns = 250000;
@@ -1569,15 +1462,15 @@ static void waiting_rows(void)
     disarm(&second);
 
     ptimer_start(SIGEV_SIGNAL);
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     timer.in_group = &second;
     CHECK(arm(&timer, 0, &first_at) == 0 && arm(&second, 0, &second_once) == 0,
           "two one-shot timers of SIGALRM arm, at 0.1 and 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 200000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && second.count == 1, "the second's expiration waits for the first's signal");
     ptimer_free(&timer.in_group, 1);
     CHECK(timer.in_group == NULL && group.timers_gone == &second,
@@ -1592,26 +1485,145 @@ static void waiting_rows(void)
     model_phase_ns = NS_PER_TICK / 2;
 }
 
-/** Set a user's signal `signo` pending for the rows' process, with SI_QUEUE,
- * as sigqueue sends it. */
-static void user_signal(int signo)
+/**
+ * A POSIX timer of an interval of a nanosecond is started when set and stands
+ * from the expiration that sets its signal pending until that is taken
+ * (`ptimer_rearm`), so that it raises no interrupt meanwhile, as Linux
+ * restarts such a timer at the delivery of its signal, with the intervals
+ * since added to the signal's overrun. One whose signal the process ignores is
+ * started again at once, a tick on, as Linux moves such a timer of an interval
+ * under a tick. SIGEV_NONE's is never started, as Linux never starts its
+ * hrtimer.
+ */
+static void ptimer_rows(void)
 {
-    group.pending |= KSIG_BIT(signo);
-    k_memset(&group.info[signo], 0, sizeof(group.info[signo]));
-    group.info[signo].code = SI_QUEUE;
-    group.info[signo].pid = 99;
-}
-
-/** Take the rows' process's pending signal `signo`, as `sig_dequeue` does;
- * its siginfo as taken. */
-static struct k_siginfo take_signal(int signo)
-{
+    struct setting fast = {0, 1, 0, 1};
     struct k_siginfo taken;
 
-    group.pending &= ~KSIG_BIT(signo);
-    taken = group.info[signo];
-    ptimer_rearm(&group, signo, &taken);
-    return taken;
+    ptimer_start(SIGEV_SIGNAL);
+    model_phase_ns = NS_PER_TICK / 2;
+    CHECK(arm(&timer, 0, &fast) == 0 && hrtimer_left(&timer.hr) == 1,
+          "a POSIX timer of a nanosecond every nanosecond is started when set");
+    model_phase_ns += 10;
+    interrupt();
+    CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGALRM)) && timer.set_count == 10,
+          "its interrupt posts its signal and counts the ten passed");
+    CHECK(timer.armed && !timer.started && hrtimer_left(&timer.hr) < 0,
+          "and it stands while the signal is pending");
+    tick(1001);
+    CHECK(posts == 1 && timer.set_count == 10 && !timer.started, "a tick leaves it so");
+    taken = take_signal(SIGALRM);
+    CHECK(timer.started && hrtimer_left(&timer.hr) == 1, "the signal taken, it is started again");
+    CHECK(taken.uid > 10 && timer.overrun == taken.uid && timer.end > rtc_monotonic_ns(),
+          "with the intervals since the tick added to its overrun, and its time past the clock");
+
+    ignores = 1;
+    model_phase_ns += 10;
+    interrupt();
+    CHECK(posts == 2 && timer.started && hrtimer_left(&timer.hr) == NS_PER_TICK + 1,
+          "one whose signal the process ignores is started again a tick on");
+    ignores = 0;
+
+    ptimer_start(SIGEV_NONE);
+    CHECK(arm(&timer, 0, &fast) == 0 && timer.armed && hrtimer_left(&timer.hr) < 0,
+          "SIGEV_NONE's timer is never started");
+    group.timers = NULL;
+    model_phase_ns = NS_PER_TICK / 2;
+}
+
+/**
+ * Another sender's signal of the timer's number, posted without the big lock
+ * between the timer's look at the pending signals and its post, drops the
+ * post: the notification then waits as one that found the signal pending does,
+ * and is posted when that signal is taken, and the timer runs on once its own
+ * is. Before, it was lost, and the timer would have stood for good. One that
+ * waits and is ignored by the time it is posted starts its timer again too.
+ */
+static void rival_rows(void)
+{
+    struct setting every = {0, NS_PER_TICK, 0, NS_PER_TICK};
+    struct k_siginfo taken;
+
+    ptimer_start(SIGEV_SIGNAL);
+    CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms");
+    rival = 1;
+    tick(1001);
+    CHECK(group.info[SIGALRM].code == SI_QUEUE && timer.count == 1 && !timer.started,
+          "a user's signal comes first at the post, and the notification waits");
+    taken = take_signal(SIGALRM);
+    CHECK(taken.code == SI_QUEUE && group.info[SIGALRM].timer_key == timer.key &&
+              timer.count == 0 && !timer.started,
+          "the user's signal taken, the timer's is posted");
+    taken = take_signal(SIGALRM);
+    CHECK(taken.uid == 0 && timer.started && timer.end == 1002 * (int64_t)NS_PER_TICK,
+          "and that taken, the timer is started for its next time");
+
+    user_signal(SIGALRM);
+    tick(1002);
+    CHECK(timer.count == 1 && !timer.started, "at tick 1002 it waits for another user's signal");
+    ignores = 1;
+    (void)take_signal(SIGALRM);
+    ignores = 0;
+    CHECK(timer.count == 0 && timer.started && timer.end == 1003 * (int64_t)NS_PER_TICK,
+          "ignored when that is taken, the timer is started for its next time");
+    disarm(&timer);
+    group.timers = NULL;
+    model_phase_ns = NS_PER_TICK / 2;
+}
+
+/**
+ * The function of a timer's place in the tree may wait for `timer_lock` while
+ * another processor changes the timer: disarmed or set anew meanwhile, the
+ * timer does not expire by it, and one of real time whose clock was stepped
+ * back is started again for its time. And a periodic timer whose pending signal
+ * is discarded has none that would start it, so the discard does, at the next
+ * whole interval past the clock.
+ */
+static void stale_rows(void)
+{
+    struct setting one = {0, 0, 0, NS_PER_TICK};
+    struct setting every = {0, NS_PER_TICK, 0, NS_PER_TICK};
+    struct setting off = {0, 0, 0, 0};
+    struct setting at2 = {0, 0, 2, 0};
+
+    reset();
+    model_phase_ns = 0;
+    CHECK(arm(&timer, 0, &one) == 0, "a timer of a tick arms");
+    kernel_ticks = 1001;
+    CHECK(arm(&timer, 0, &off) == 0 && hrtimer_left(&timer.hr) < 0,
+          "it is disarmed as its time comes, and leaves the tree");
+    ktimer_run(&timer.hr);
+    CHECK(timer.count == 0 && !timer.armed, "its function then leaves it");
+    CHECK(arm(&timer, 0, &one) == 0, "it is set anew");
+    ktimer_run(&timer.hr);
+    CHECK(timer.count == 0 && hrtimer_left(&timer.hr) == NS_PER_TICK,
+          "and its function leaves the new time, which is started");
+
+    reset();
+    kernel_ticks = 2u * TICK_HZ - 1u;
+    timer.clock = CLOCK_REALTIME;
+    CHECK(arm(&timer, TFD_TIMER_ABSTIME, &at2) == 0, "a timer of real time for 2 s arms");
+    kernel_ticks++;
+    (void)hrtimer_try_to_cancel(&timer.hr);
+    real_step_ns = -(int64_t)NS_PER_SEC;
+    ktimer_run(&timer.hr);
+    CHECK(timer.count == 0 && timer.armed && hrtimer_left(&timer.hr) == NS_PER_SEC,
+          "stepped back a second as its function runs, it is started again for its time");
+    disarm(&timer);
+
+    ptimer_start(SIGEV_SIGNAL);
+    CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms");
+    tick(1001);
+    CHECK(posts == 1 && !timer.started, "it stands while its signal is pending");
+    kernel_ticks = 1004;
+    model_phase_ns = NS_PER_TICK / 2;
+    discard(KSIG_BIT(SIGALRM));
+    CHECK(timer.started && timer.end == 1005 * (int64_t)NS_PER_TICK && timer.set_count == 0,
+          "the signal discarded, it is started for the next tick");
+    tick(1005);
+    CHECK(posts == 2 && group.info[SIGALRM].uid == 0, "and expires there");
+    disarm(&timer);
+    group.timers = NULL;
 }
 
 /**
@@ -1642,9 +1654,9 @@ static void elapsed_rows(void)
         CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms at tick 1000");
         tick(1001);
         tick(1002);
-        CHECK(timer.set_count == 2 && (how == 2 ? posts == 1 : timer.count == 1),
-              how == 2 ? "it posts its signal at 1001 and counts 1002 in its setting"
-                       : "its notification waits at 1001 and its setting counts 1002");
+        CHECK(timer.set_count == 1 && (how == 2 ? posts == 1 : timer.count == 1),
+              how == 2 ? "it posts its signal at 1001 and stands at 1002"
+                       : "its notification waits at 1001 and it stands at 1002");
         model_phase_ns = NS_PER_TICK / 2;
         if (how == 1) {
             ptimer_free(&group.timers, 1);
@@ -1688,16 +1700,16 @@ static void order_rows(void)
 
     for (deleted = 0; deleted <= 1; deleted++) {
         ptimer_start(SIGEV_SIGNAL);
-        k_memset(&second, 0, sizeof(second));
+        blank(&second);
         ptimer_model(&second, 2, SIGEV_SIGNAL);
         timer.in_group = &second;
         user_signal(SIGALRM);
         CHECK(arm(&timer, 0, &at_two) == 0 && arm(&second, 0, &at_one) == 0,
               "timers 1 and 2 of SIGALRM arm, at 0.2 and 0.1 ms");
         model_phase_ns = 100000;
-        timerfd_due();
+        interrupt();
         model_phase_ns = 200000;
-        timerfd_due();
+        interrupt();
         CHECK(timer.count == 1 && second.count == 1 && posts == 0,
               "both notifications wait for a user's signal");
         if (deleted) {
@@ -1721,11 +1733,10 @@ static void order_rows(void)
  * Timers that one pass finds overdue expire in the order of their ends, as
  * Linux's hrtimer interrupt runs a base's expired timers earliest first
  * (kernel/time/hrtimer.c:1791-1811), so their notifications wait, and are
- * posted, in that order: timer 1 of 0.1 ms and then timer 2 of 0.2 ms,
- * which is ahead of it on the list of armed timers, both overdue at an
- * interrupt between ticks at 0.3 ms, and again at tick 1001, wait for a
- * user's signal, and timer 1's is posted first. The walk of the list in
- * its order posted timer 2's first.
+ * posted, in that order: timer 2 of 0.2 ms and then timer 1 of 0.1 ms, started
+ * after it, both overdue at an interrupt between ticks at 0.3 ms, and again at
+ * tick 1001, wait for a user's signal, and timer 1's is posted first. The walk
+ * of the list in its order posted timer 2's first.
  */
 static void delayed_rows(void)
 {
@@ -1736,17 +1747,17 @@ static void delayed_rows(void)
 
     for (at_tick = 0; at_tick <= 1; at_tick++) {
         ptimer_start(SIGEV_SIGNAL);
-        k_memset(&second, 0, sizeof(second));
+        blank(&second);
         ptimer_model(&second, 2, SIGEV_SIGNAL);
         timer.in_group = &second;
         user_signal(SIGALRM);
-        CHECK(arm(&timer, 0, &at_one) == 0 && arm(&second, 0, &at_two) == 0 && armed == &second,
-              "timer 1 of SIGALRM arms at 0.1 ms, then timer 2 at 0.2 ms, ahead of it on the list");
+        CHECK(arm(&second, 0, &at_two) == 0 && arm(&timer, 0, &at_one) == 0,
+              "timer 2 of SIGALRM arms at 0.2 ms, then timer 1 at 0.1 ms");
         if (at_tick) {
             tick(1001);
         } else {
             model_phase_ns = 300000;
-            timerfd_due();
+            interrupt();
         }
         CHECK(timer.count == 1 && second.count == 1 && posts == 0 &&
                   timer.wait_seq < second.wait_seq,
@@ -1781,7 +1792,7 @@ static void equal_rearm_rows(void)
 
     for (mode = 0; mode < 3; mode++) {
         ptimer_start(SIGEV_SIGNAL);
-        k_memset(&second, 0, sizeof(second));
+        blank(&second);
         ptimer_model(&second, 2, SIGEV_SIGNAL);
         timer.in_group = &second;
         CHECK(arm(&timer, 0, &every) == 0 && arm(&second, 0, &once) == 0,
@@ -1793,11 +1804,11 @@ static void equal_rearm_rows(void)
             CHECK(group.info[SIGALRM].pid == 1, "the periodic timer's first signal is pending");
             (void)take_signal(SIGALRM);
         }
-        CHECK(timer.end == second.end && armed == &timer,
-              "the rearmed periodic timer joins behind the one-shot for their shared end");
+        CHECK(timer.end == second.end && timer.started && second.started,
+              "the rearmed periodic timer is started after the one-shot for their shared end");
         if (mode == 0) {
             kernel_ticks = 1002;
-            (timerfd_due)();
+            (void)hrtimers_pass();
             ptimer_post_due();
         } else {
             tick(1002);
@@ -1835,16 +1846,16 @@ static void discard_rows(void)
     struct setting at_two = {0, 0, 0, 200000};
 
     ptimer_start(SIGEV_SIGNAL);
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     timer.in_group = &second;
     user_signal(SIGALRM);
     CHECK(arm(&timer, 0, &at_one) == 0 && arm(&second, 0, &at_two) == 0,
           "timers 1 and 2 of SIGALRM arm, at 0.1 and 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 200000;
-    timerfd_due();
+    interrupt();
     ptimer_free(&timer.in_group, 1);
     CHECK(timer.count == 1 && group.timers_gone == &second && ptimer_count(&group) == 2,
           "both wait for a user's signal, timer 2 deleted with its record kept");
@@ -1858,7 +1869,7 @@ static void discard_rows(void)
 
     ptimer_start(SIGEV_SIGNAL);
     timer.signo = SIGCONT;
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     second.signo = SIGTSTP;
     timer.in_group = &second;
@@ -1866,12 +1877,12 @@ static void discard_rows(void)
     CHECK(arm(&second, 0, &at_one) == 0 && arm(&timer, 0, &at_two) == 0,
           "a timer of SIGTSTP arms at 0.1 ms and one of SIGCONT at 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     ptimer_free(&timer.in_group, 1);
     CHECK(second.count == 1 && group.timers_gone == &second,
           "the SIGTSTP timer's notification waits for a user's SIGTSTP, the timer deleted");
     model_phase_ns = 200000;
-    timerfd_due();
+    interrupt();
     CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGCONT)) &&
               !(group.pending & KSIG_BIT(SIGTSTP)) && second.count == 0 &&
               group.timers_gone == NULL && gone_later == NULL && ptimer_count(&group) == 1,
@@ -1898,16 +1909,16 @@ static void exec_rows(void)
 
     ptimer_start(SIGEV_SIGNAL);
     timer.signo = SIGUSR1;
-    k_memset(&second, 0, sizeof(second));
+    blank(&second);
     ptimer_model(&second, 2, SIGEV_SIGNAL);
     timer.in_group = &second;
     user_signal(SIGALRM);
     CHECK(arm(&timer, 0, &at_one) == 0 && arm(&second, 0, &at_two) == 0,
           "a timer of SIGUSR1 arms at 0.1 ms and one of SIGALRM at 0.2 ms");
     model_phase_ns = 100000;
-    timerfd_due();
+    interrupt();
     model_phase_ns = 200000;
-    timerfd_due();
+    interrupt();
     ptimer_free(&timer.in_group, 1);
     CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGUSR1)) && second.count == 1 &&
               group.timers_gone == &second,
@@ -1915,7 +1926,7 @@ static void exec_rows(void)
     leader.tg = &group;
     ptimer_exec(&leader);
     leader.tg = NULL;
-    CHECK(group.timers == NULL && group.timers_gone == NULL && armed == NULL,
+    CHECK(group.timers == NULL && group.timers_gone == NULL && !timer.armed && !second.armed,
           "exec deletes the timer and the deleted one's record");
     CHECK(!(group.pending & KSIG_BIT(SIGUSR1)) && (group.pending & KSIG_BIT(SIGALRM)),
           "and discards the timer's pending signal, keeping the user's");
@@ -1967,7 +1978,8 @@ static void interval_rows(void)
     k_memset(user, 0, 8);
     CHECK(timerfd_read(&entry, (char *)user, 8) == 8 && user[0] == 4,
           "a read at tick 1006 counts 4 expirations in 6 ticks");
-    CHECK(timer.armed && timer.due == 1008u, "and starts it again for 7.5 ticks");
+    CHECK(timer.armed && hrtimer_left(&timer.hr) == 3 * NS_PER_TICK / 2,
+          "and starts it again for 7.5 ticks");
     model_phase_ns = NS_PER_TICK / 2;
 }
 
@@ -2089,7 +2101,8 @@ int main(void)
     cancel_refused_rows();
     cancel_periodic_rows();
     cancel_setting_rows();
-    reading_rows();
+    rival_rows();
+    stale_rows();
     CHECK(masked == 0, "every interrupt mask is taken back");
 
     printf("timerfd-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);

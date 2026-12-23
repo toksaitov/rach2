@@ -288,7 +288,7 @@ static void test_preempt(void);
 static void exec_program(int argc, char *argv[]);
 static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uintptr_t sp);
 
-/* The tick count of the last pass over the alarms and timerfds
+/* The tick count of the last pass over the alarms
  * (`timer_wake_pass`), whichever processor made it; for each processor past
  * the boot one, what its last tick read there, and how many of its ticks since
  * read the same (`timer_pass_late`); and the passes those processors made
@@ -346,18 +346,16 @@ static void timer_clock_pass(void)
     (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
-/** Mark the alarms and expire the timerfds whose tick has come; a second
- * pass at the same tick finds none. Each has a lock of its own, and
- * the caller holds no lock, the big lock included, with interrupts off. The
- * interrupt between ticks is programmed once, for the earliest time still
- * to come (`timer_wake_hold`). */
+/** Mark the alarms whose time has come; a second pass at the same tick finds
+ * none. They have a lock of their own, and the caller holds no lock, the big
+ * lock included, with interrupts off. The interrupt between ticks is
+ * programmed once, for the earliest time still to come (`timer_wake_hold`). */
 static void timer_wake_pass(void)
 {
     uint64_t now = tick_count();
 
     timer_wake_hold();
     proc_alarm_pass(now);
-    timerfd_tick(now);
     timer_wake_release();
     timer_passed = (uint32_t)now;
 }
@@ -402,19 +400,17 @@ static void timer_signals_try(void)
 }
 
 /**
- * The pass of an interrupt between ticks: the alarms and timerfds whose
- * time of their clock has come before their tick, with the interrupt
- * programmed once for the earliest time still to come. The clock's pass,
- * which reads the reference counter three times, is made only when a tick
- * may have gone by (`rtc_pass_due`), since between two edges it counts
- * nothing. The wakes take only
- * their own locks, as Linux's hrtimer_interrupt takes only its processor's
- * base lock (kernel/time/hrtimer.c:1849, 1860). The signals of the POSIX
- * timers it expired are posted under the big lock, taken by a try, as the
- * tick takes it (`timer_lock_take`): when another processor holds it, they
- * retry on a one-millisecond event (`timer_signals_try`),
- * so that a holder elsewhere delays no wake and no tick here. Interrupts
- * are off and no lock is held.
+ * The pass of an interrupt between ticks: the alarms whose time has come
+ * before their tick, with the interrupt programmed once for the earliest time
+ * still to come. The clock's pass, which reads the reference counter three
+ * times, is made only when a tick may have gone by (`rtc_pass_due`), since
+ * between two edges it counts nothing. The wakes take only their own locks, as
+ * Linux's hrtimer_interrupt takes only its processor's base lock
+ * (kernel/time/hrtimer.c:1849, 1860). The signals of the alarms it marked are
+ * posted under the big lock, taken by a try, as the tick takes it
+ * (`timer_lock_take`): when another processor holds it, they retry on a
+ * one-millisecond event (`timer_signals_try`), so that a holder elsewhere
+ * delays no wake and no tick here. Interrupts are off and no lock is held.
  */
 void timer_hr_pass(void)
 {
@@ -426,7 +422,6 @@ void timer_hr_pass(void)
     }
     t = bkl_tick_charge(BKL_TICK_EVENT_CLOCK, start);
     timer_wake_pass();
-    timerfd_due();
     t = bkl_tick_charge(BKL_TICK_EVENT_WAKE, t);
     timer_signals_try();
     t = bkl_tick_charge(BKL_TICK_EVENT_SIGNALS, t);
@@ -436,29 +431,30 @@ void timer_hr_pass(void)
     (void)bkl_tick_charge(BKL_TICK_EVENT, start);
 }
 
-/** A timer's function may have woken a thread that competes with the one this
- * processor runs, whose slice then has an end (`sched_slice_rearm`). */
+/** A timer's function may have left a signal to post, a POSIX timer's, which a
+ * try for the big lock posts (`timer_signals_try`), or woken a thread that
+ * competes with the one this processor runs, whose slice then has an end
+ * (`sched_slice_rearm`). */
 void timer_queue_pass(void)
 {
     if (timer_tick_shared() && rtc_pass_due()) {
         (void)timer_clock_try(0);
     }
     if (hrtimer_run() != 0) {
+        timer_signals_try();
         sched_slice_rearm();
     }
 }
 
 /**
- * Whether this processor, not the boot one, should make the clock's pass
- * and the timer pass: no pass has moved on over two of its ticks,
- * so the boot processor's is late, as when it runs with
- * interrupts off; and a reference keeps the clock, so that any processor
- * may count the tick (`timer_tick_shared`), whose count then comes from the
- * reference and not from this processor's ticks. The count alone does not
- * tell, since a processor's own timers count the tick too and expire no
- * alarm (`timer_queue_pass`). So no alarm and no timerfd waits on one
- * processor's tick; a sleeping thread has its timer on the processor it
- * blocked on.
+ * Whether this processor, not the boot one, should make the clock's pass and
+ * the timer pass: no pass has moved on over two of its ticks, so the boot
+ * processor's is late, as when it runs with interrupts off; and a reference
+ * keeps the clock, so that any processor may count the tick
+ * (`timer_tick_shared`), whose count then comes from the reference and not
+ * from this processor's ticks. The count alone does not tell, since a
+ * processor's own timers count the tick too and expire no alarm
+ * (`timer_queue_pass`). So no alarm waits on one processor's tick.
  */
 static int timer_pass_late(void)
 {
@@ -848,32 +844,32 @@ void timer_idle_work(void)
 }
 
 /**
- * Service a processor's scheduler tick, account its elapsed kernel tick
- * units, and preempt its current process.
+ * Service a processor's scheduler tick, account its elapsed kernel tick units,
+ * and preempt its current process.
  *
- * The tick runs without the big lock, as Linux's does
- * (`tick_sched_handle`, kernel/time/tick-sched.c:253-278, and
- * `update_process_times`, kernel/time/timer.c:2514-2529), in two parts. The
- * first runs on every tick, each step under a spinlock of its own. The boot
- * processor's tick makes the clock's pass, which advances the tick count
- * and carries the vDSO's clock on (`timer_clock_pass`), under
- * `clock_pass_lock`, one writer at a time; another processor's tick makes
- * it only when the boot processor's is late (`timer_pass_late`), and none
- * makes it while another is in it. Every tick then accounts itself as idle
- * or busy (`sched_account_tick`) and reads the watched TSC's span where it
- * is the processor's turn (`vclock_watch_cpu`), one that came in user mode
- * is a quiescent state of its processor (`rcu_tick`), and the tick that
- * made the clock's pass makes the timer pass, which wakes the sleepers and
- * timerfds whose time has come (`timer_wake_pass`). On the boot processor
- * the periodic work that has locks of its own follows (`timer_own_work`): the
- * lag device, the block requests' deadlines and the look for a lost interrupt
- * of a USB controller. A signal the accounting or the timer pass finds due,
- * SIGALRM, SIGVTALRM, SIGPROF or a POSIX timer's, is left for a holder of the
- * big lock to post (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since
- * signals are posted under it. The real-time timer is set again only once its
- * SIGALRM is posted; the timers of SIGVTALRM and SIGPROF and the POSIX timers
- * are set again at the tick, and expirations before the post go into the one
- * signal, a POSIX timer's into its overrun.
+ * The tick runs without the big lock, as Linux's does (`tick_sched_handle`,
+ * kernel/time/tick-sched.c:253-278, and `update_process_times`,
+ * kernel/time/timer.c:2514-2529), in two parts. The first runs on every tick,
+ * each step under a spinlock of its own. The boot processor's tick makes the
+ * clock's pass, which advances the tick count and carries the vDSO's clock on
+ * (`timer_clock_pass`), under `clock_pass_lock`, one writer at a time; another
+ * processor's tick makes it only when the boot processor's is late
+ * (`timer_pass_late`), and none makes it while another is in it. Every tick
+ * then accounts itself as idle or busy (`sched_account_tick`) and reads the
+ * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`),
+ * one that came in user mode is a quiescent state of its processor
+ * (`rcu_tick`), and the tick that made the clock's pass makes the timer pass,
+ * which marks the alarms whose time has come (`timer_wake_pass`). On the boot
+ * processor the periodic work that has locks of its own follows
+ * (`timer_own_work`): the lag device, the block requests' deadlines and the
+ * look for a lost interrupt of a USB controller. A signal the accounting or
+ * the timer pass finds due, SIGALRM, SIGVTALRM, SIGPROF or that of a POSIX
+ * timer of processor time, is left for a holder of the big lock to post
+ * (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since signals are
+ * posted under it. The real-time timer is set again only once its SIGALRM is
+ * posted; the timers of SIGVTALRM and SIGPROF and the POSIX timers of
+ * processor time are set again at the tick, and expirations before the post go
+ * into the one signal, a POSIX timer's into its overrun.
  *
  * The second part takes the big lock, by a try, only when something waits for
  * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
@@ -885,34 +881,31 @@ void timer_idle_work(void)
  * tick and no idle entry takes the lock. Then each processor wakes the log's
  * readers when the log has grown (`kmsg_tick`).
  *
- * The tick is accounted as idle or busy before the timer pass can wake a
- * process: the accounting records what the processor was doing when this
- * tick arrived, not what it is about to do, and a busy tick is charged to
- * the process it interrupted, as user time when the interrupted code
- * segment is ring 3's and as system time otherwise; on the boot processor
- * the clock's pass comes first, so that the ticks it counts are charged by
- * this tick. The sleepers are woken whether or not the current process is in
- * a system call, so one parked inside its call becomes runnable on time. The
+ * The tick is accounted as idle or busy before a signal it posts can wake a
+ * process: the accounting records what the processor was doing when this tick
+ * arrived, not what it is about to do, and a busy tick is charged to the
+ * process it interrupted, as user time when the interrupted code segment is
+ * ring 3's and as system time otherwise; on the boot processor the clock's
+ * pass comes first, so that the ticks it counts are charged by this tick. The
  * handler runs with interrupts off, and nothing it calls waits on hardware.
  *
  * Then the handler counts the tick against the current thread's slice
- * (`sched_tick`), with the lock let go, and asks for a switch once the
- * slice has run out or a thread should run first; the interrupt's end takes
- * it (`sched_irq_exit`): at once when the current process is in user mode,
- * and at the call's exit
- * when it is inside a system call, since a switch in the middle of one is
- * unsafe; timer IRQs stay enabled during a call to keep the clock and the
- * timers going. A kernel thread defers
- * the switch to its next sleep or service point (`no_tick_switch`), as
- * Linux without CONFIG_PREEMPTION does, since its work changes state that
- * only the big lock guards. Process 0 and the debug shell's test threads
- * are switched at once, unless inside klog (`klog_inside`), in a record, a
- * console write or a console byte, as process 0 is while the debug shell
- * prints a line; such a thread gives way at a later tick.
+ * (`sched_tick`), with the lock let go, and asks for a switch once the slice
+ * has run out or a thread should run first; the interrupt's end takes it
+ * (`sched_irq_exit`): at once when the current process is in user mode, and at
+ * the call's exit when it is inside a system call, since a switch in the
+ * middle of one is unsafe; timer IRQs stay enabled during a call to keep the
+ * clock and the timers going. A kernel thread defers the switch to its next
+ * sleep or service point (`no_tick_switch`), as Linux without
+ * CONFIG_PREEMPTION does, since its work changes state that only the big lock
+ * guards. Process 0 and the debug shell's test threads are switched at once,
+ * unless inside klog (`klog_inside`), in a record, a console write or a
+ * console byte, as process 0 is while the debug shell prints a line; such a
+ * thread gives way at a later tick.
  *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`);
- * a locked part that ran inside a hold of the code the tick interrupted is
- * also charged to `nested`, since its time is that hold's.
+ * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`); a
+ * locked part that ran inside a hold of the code the tick interrupted is also
+ * charged to `nested`, since its time is that hold's.
  */
 static void timer_handler(isr_params_t *params)
 {
