@@ -50,7 +50,8 @@
  * the controller after that, the mouse's, unbinds the keyboard.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/spinlock_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * The rows count ticks at 1000 Hz here and at the shipped 250 Hz in
@@ -60,6 +61,9 @@
 #include "arch/x86/i8042.c"
 #include "arch/x86/ps2kbd.c"
 #include "compat/bkltimer_host.h"
+
+/* The big lock's state, in compat/bkl_held.c. */
+extern int bkl_host_free, bkl_host_elsewhere;
 
 int printf(const char *format, ...);
 
@@ -246,6 +250,12 @@ uint64_t tick_count(void)
     return kernel_ticks;
 }
 
+/** The same as a time. */
+int64_t rtc_monotonic_ns(void)
+{
+    return (int64_t)kernel_ticks * (1000000000 / TICK_HZ);
+}
+
 /** Want the LEDs `mask` from the tick before this one on, as `input_set_leds`
  * does: the driver is told, once it has bound a keyboard, and its timer is due
  * at this tick. */
@@ -320,15 +330,26 @@ void evdev_sysfs_serio_unbound(int port, int unbound)
 void input_keyboard_detach(struct input_keyboard *kb)
 {
     kb->dev = NULL;
+    CHECK("the event device goes under the big lock alone", bkl_held() && !kbd_lock.locked);
     detaches++;
 }
 
 /** Record the code the decoder was given. */
 void input_set1_event(struct input_keyboard *kb, uint8_t code)
 {
-    (void)kb;
+    CHECK("the decoder has a keyboard", kb->dev != NULL || !leds.ready);
     keys++;
     last_key = code;
+}
+
+/* The times the console was told to take its keys. */
+static int served;
+
+/** Count one: the console takes a key with no spinlock held. */
+void input_console_serve(void)
+{
+    CHECK("the console is served without the keyboard's lock", !kbd_lock.locked);
+    served++;
 }
 
 /* What an attached keyboard's `dev` points at. */
@@ -339,6 +360,7 @@ static int node;
 void input_keyboard_attach(struct input_keyboard *kb, const char *name, const char *phys,
                            uint16_t bustype, uint16_t vendor, uint16_t product)
 {
+    CHECK("the event device comes under the big lock alone", bkl_held() && !kbd_lock.locked);
     attaches++;
     kb->dev = no_nodes ? NULL : (struct evdev *)(void *)&node;
     (void)name;
@@ -381,6 +403,13 @@ void set_isr_handler(uint8_t vector, isr_handler_t handler, const char *name)
     (void)handler;
     (void)name;
     handlers++;
+}
+
+/** The handler must be marked to run without the big lock. */
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    CHECK("the handler runs without the big lock",
+          vector == 33 && handler == &kbd_irq && flags == ISR_UNLOCKED);
 }
 
 /** Mark line `irq` unmasked. */
@@ -1038,6 +1067,73 @@ static void setup_rows(void)
     boot_again();
 }
 
+/** Have another processor hold the big lock, or have this one hold it. */
+static void lock_elsewhere(int elsewhere)
+{
+    bkl_host_free = bkl_host_elsewhere = elsewhere;
+}
+
+/** Bytes that come while another processor holds the big lock: a key reaches
+ * the decoder at once, and the bytes of a reconnect are kept, and taken in
+ * order by the timer once the lock is free. */
+static void lock_rows(void)
+{
+    uint32_t t = T(4010);
+    int a, d;
+
+    kernel_ticks = T(3999);
+    kbd_init();
+    CHECK("a keyboard bound anew has its LEDs sent", leds_sent(T(4000)));
+    a = attaches;
+    d = detaches;
+    keys = 0;
+    lock_elsewhere(1);
+    CHECK("a key waits for no holder of the big lock",
+          answer_at(t, 0x1E) == 0 && keys == 1 && last_key == 0x1E && !kbd.apart);
+    CHECK("a BAT is kept for the lock's holder, writing nothing",
+          answer_at(t, 0xAA) == 0 && kbd.apart && kbd.due);
+    CHECK("and so is a key after it", answer_at(t, 0x30) == 0 && keys == 1 && n_kept == 1);
+    lock_elsewhere(0);
+    CHECK("the timer starts the reconnect and drops the key",
+          tick_at(t + 1) == 1 && last_write() == 0xF2 && keys == 1 && n_kept == 0);
+    lock_elsewhere(1);
+    CHECK("the answers are kept too", answers_at(t + 2, id, 3) == 0 && n_kept == 3);
+    lock_elsewhere(0);
+    CHECK("and taken in order", tick_at(t + 3) == 1 && last_write() == 0xF5);
+    CHECK("RESET_DIS's ACK writes ENABLE", answer_at(t + 4, 0xFA) == 1 && last_write() == 0xF4);
+    lock_elsewhere(1);
+    CHECK("ENABLE's ACK and the keys after it are kept",
+          answer_at(t + 5, 0xFA) == 0 && answer_at(t + 5, 0x1E) == 0 &&
+              answer_at(t + 5, 0x9E) == 0 && keys == 1);
+    lock_elsewhere(0);
+    (void)tick_at(t + 6);
+    CHECK("the ACK ends the reconnect and the keys are the decoder's",
+          keys == 3 && last_key == 0x9E && !kbd.apart && attaches == a && detaches == d);
+    lock_elsewhere(1);
+    CHECK("whose next key waits for nobody", answer_at(t + 7, 0x1E) == 0 && keys == 4);
+    lock_elsewhere(0);
+    (void)tick_at(t + 7 + GAP);
+    (void)answer_at(t + 8 + GAP, 0xFA);
+    (void)answer_at(t + 9 + GAP, 0xFA);
+    CHECK("and whose LEDs were sent again", leds.stage == LEDS_IDLE && last_write() == wanted_leds);
+}
+
+/** The room for the bytes kept: those past it are dropped. */
+static void room_rows(void)
+{
+    int i;
+
+    lock_elsewhere(1);
+    (void)answer_at(T(4200), 0xAA);
+    for (i = 0; i < KEPT_BYTES + 4; i++) {
+        (void)answer_at(T(4200), 0x1E);
+    }
+    CHECK("the bytes past the room are dropped", n_kept == KEPT_BYTES);
+    lock_elsewhere(0);
+    CHECK("and the reconnect goes on",
+          tick_at(T(4201)) == 1 && last_write() == 0xF2 && probe_answered(T(4202)));
+}
+
 int main(void)
 {
     /* A mouse byte, the first of a packet. */
@@ -1075,6 +1171,8 @@ int main(void)
     config_rows();
     unstable_rows();
     setup_rows();
+    lock_rows();
+    room_rows();
 
     if (fails == 0) {
         printf("ps2kbd-test: pass\n");

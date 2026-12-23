@@ -429,9 +429,10 @@ static void key_change(struct input_keyboard *kb, uint32_t scan, unsigned int ke
     deliver(kb, keycode, down ? KD_KEY_PRESS : KD_KEY_RELEASE, scan, has_scan);
 }
 
-/** `input_key_event`, with MSC_SCAN `scan` reported only when `has_scan`. */
-static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down,
-                      int has_scan)
+/** `input_key_event`, with MSC_SCAN `scan` reported only when `has_scan`, but
+ * for the console's part: the caller calls `input_console_serve` after. */
+static void key_take(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down,
+                     int has_scan)
 {
     uint32_t flags = spin_lock_irqsave(&input_lock);
 
@@ -441,17 +442,18 @@ static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int key
         evdev_report_key(kb->dev, scan, 0, down);
     }
     spin_unlock_irqrestore(&input_lock, flags);
-    input_console_serve();
 }
 
 void input_key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down)
 {
-    key_event(kb, scan, keycode, down, 1);
+    key_take(kb, scan, keycode, down, 1);
+    input_console_serve();
 }
 
 void input_keyboard_key(struct input_keyboard *kb, unsigned int keycode, int down)
 {
-    key_event(kb, 0, keycode, down, 0);
+    key_take(kb, 0, keycode, down, 0);
+    input_console_serve();
 }
 
 int input_keyboard_release(struct evdev *dev, unsigned int keycode)
@@ -645,6 +647,6 @@ void input_set1_event(struct input_keyboard *kb, uint8_t code)
     if (scan == 0xAA || scan == 0xB6) {
         return;
     }
-    input_key_event(kb, scan, kb->keymap ? kb->keymap[scan] : (unsigned int)set1_keycode(scan),
-                    !(code & 0x80));
+    key_take(kb, scan, kb->keymap ? kb->keymap[scan] : (unsigned int)set1_keycode(scan),
+             !(code & 0x80), 1);
 }
