@@ -708,9 +708,13 @@ static struct vfs_visits *mount_line(struct vfs_mount *mnt)
 }
 
 /** Count an operation on `mnt` whatever its state, for a caller with the
- * big lock and `vfs_enter`; the atomic step is a full barrier. */
+ * big lock and `vfs_enter`; the atomic step is a full barrier. The thread that
+ * begins it ends it (`vfs_leave`), and counts it among its own. */
 static void mount_visit(struct vfs_mount *mnt)
 {
+    if (current_proc) {
+        current_proc->mount_ops++;
+    }
     mount_count_add(&mount_line(mnt)->entered, 1);
 }
 
@@ -769,7 +773,7 @@ int vfs_enter(struct vfs_mount *mnt)
 
 /* The threads that wait for the operations on a mount to end, and the queue
  * they wait on. The count in slot 0 is of those that wait for any mount, each
- * for a second at most (`reap_after_walks`), and the others of those that
+ * for a second at most (`reap_waiting`), and the others of those that
  * wait for one mount (`unmount_mount`), by its number (`drain_slot`), so that
  * an unmount that waits for a server that is gone is not woken by each
  * operation on the other mounts. They are not in the record, since the
@@ -794,6 +798,9 @@ void vfs_leave(struct vfs_mount *mnt)
     const volatile uint32_t *waiters = drain_waiters;
     uint32_t slot = drain_slot(mnt);
 
+    if (current_proc) {
+        current_proc->mount_ops--;
+    }
     mount_count_add(&mount_line(mnt)->left, 1);
     if (waiters[slot] != 0 || waiters[0] != 0) {
         wq_wake_all(&drain_wq);
@@ -4604,6 +4611,7 @@ void vfs_desc_open(struct vfs_mount *mnt)
 }
 
 static void mount_put_reap(struct vfs_mount *mnt);
+static void reap_waiting(void);
 
 void vfs_desc_drop(struct vfs_mount *mnt)
 {
@@ -10015,6 +10023,18 @@ void vfs_walk_keeps_end(void)
     if (current_proc->walk_keeps) {
         walk_keeps_drop(NULL);
     }
+    if (current_proc->mounts_due) {
+        int big = !bkl_held();
+
+        current_proc->mounts_due = 0;
+        if (big) {
+            bkl_enter();
+        }
+        reap_waiting();
+        if (big) {
+            bkl_exit();
+        }
+    }
 }
 
 /** Release the source reference `sref` of a bind that failed, giving back
@@ -11000,7 +11020,7 @@ static int detached_free(const struct vfs_mount *m)
  * Unmount each mount that is `detached_free` and has no operation in
  * progress, until a pass unmounts nothing more. Returns whether the last
  * pass left one for its operations that no lazy unmount has waited a second
- * for (`reap_after_walks`).
+ * for (`reap_waiting`).
  *
  * Each candidate's view is read again as the loop reaches it, since an
  * unmount may sleep: meanwhile a namespace can be made and a mount made in
@@ -11040,7 +11060,7 @@ void vfs_reap_detached(void)
     reap_after_walks();
 }
 
-/** The wait condition of `reap_after_walks`: the tick at `arg` has come, or
+/** The wait condition of `reap_waiting`: the tick at `arg` has come, or
  * each mount that is `detached_free` and not outwaited has no operation in
  * progress. Under the big lock. */
 static int walks_ended(void *arg)
@@ -11066,10 +11086,10 @@ static int walks_ended(void *arg)
  * mount left so would keep its device and the directory it covers until the
  * next change of the mounts. An operation still on its mount after a second,
  * as one that waits for a server that is gone, is waited for no more, by
- * this caller or another, and its mount is reaped by a later pass. Under the
- * big lock; sleeps.
+ * this caller or another, and its mount is reaped by a later pass. The caller
+ * is on no mount. Under the big lock; sleeps.
  */
-static void reap_after_walks(void)
+static void reap_waiting(void)
 {
     uint64_t end = kernel_ticks + TICK_HZ;
     int i;
@@ -11088,6 +11108,26 @@ static void reap_after_walks(void)
         current_proc->wakeup_tick = 0;
     }
     mount_count_add(&drain_waiters[0], -1);
+}
+
+/**
+ * `reap_waiting`, at once for a thread that is on no mount. One that is on a
+ * mount, as a walk that drops a detached mount's last reference is, would wait
+ * for its own operation, or two such threads for each other's: it leaves the
+ * reaping to the end of its system call (`vfs_walk_keeps_end`), as Linux's
+ * `mntput_no_expire` leaves a mount's cleanup to the task's return to user mode
+ * (`task_work_add`, fs/namespace.c), and a kernel thread, which has no such
+ * end, reaps what nobody is on. Under the big lock; may sleep.
+ */
+static void reap_after_walks(void)
+{
+    if (!current_proc || current_proc->mount_ops == 0) {
+        reap_waiting();
+    } else if (proc_is_kthread(current_proc)) {
+        (void)reap_pass();
+    } else {
+        current_proc->mounts_due = 1;
+    }
 }
 
 /**
