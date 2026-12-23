@@ -1,12 +1,13 @@
 #!/bin/bash
 # races.sh KERNEL LOAD [both]: force each race of ../sockets.md's packets beside
 # each other once, in a guest of its own, on a kernel that apart.py's windows are
-# in. Run it as root on the testing host, in a directory that holds the kernels
-# as k/KERNEL, guest.py and the builds of socks.c as p/LOAD, and o/ and t/ for
-# what it writes; KRFFS names the host's krffs. With `both` each race also runs
-# without its protection. It prints for each the load's part, the words, how many
-# windows opened and in how many what the packet used changed, and the first
-# complaint of the kernel and of the load.
+# in; with WINDOWS=closes or WINDOWS=netlinks those of closes.py or netlinks.py,
+# on a kernel with theirs. Run it as root on the testing host, in a directory
+# that holds the kernels as k/KERNEL, guest.py and the builds of socks.c as
+# p/LOAD, and o/ and t/ for what it writes; KRFFS names the host's krffs. With
+# `both` each race also runs without its protection. It prints for each the
+# load's part, the words, how many windows opened and in how many what was used
+# changed, and the first complaint of the kernel and of the load.
 kernel=$1 load=$2 both=$3
 export TMPDIR=$PWD/t LIMIT=${LIMIT:-15}
 
@@ -26,24 +27,33 @@ one() { # PART WORDS...
         "${end:-NOT ENDED ($rc)}" "${told:+ | $told}" "${fault:+| $fault}"
 }
 
-while read -r part window without; do
+while read -r windows part window without; do
+    [ "$windows" = "${WINDOWS:-apart}" ] || continue
     [ "$both" = both ] && one "$part" "$window" "$without"
     one "$part" "$window"
 done <<'END'
-g race.route race.nowait
-a race.addr race.nowait
-k race.card race.nowait
-h race.neigh race.nowait
-u race.dgram race.nowait
-o race.queue race.norx
-c race.bucket race.nobucket
-h race.frame race.nolink
-c race.table race.noct
-c race.flow race.noflow
-c race.found race.norcu
-z race.port race.first
-z race.counter race.nocounter
-y race.backlog race.noqueue
-s race.segment race.nosock
-x race.accept race.noend
+apart g race.route race.nowait
+apart a race.addr race.nowait
+apart k race.card race.nowait
+apart h race.neigh race.nowait
+apart u race.dgram race.nowait
+apart o race.queue race.norx
+apart c race.bucket race.nobucket
+apart h race.frame race.nolink
+apart c race.table race.noct
+apart c race.flow race.noflow
+apart c race.found race.norcu
+apart z race.port race.first
+apart z race.counter race.nocounter
+apart y race.backlog race.noqueue
+apart s race.segment race.nosock
+apart x race.accept race.noend
+closes w race.share race.nolock
+closes j race.owner race.nobracket
+closes j race.name race.nocard
+closes j race.group race.nocss
+netlinks N race.groups race.noone
+netlinks N race.sender race.nosock
+netlinks N race.table race.nobig
+netlinks N race.lend race.nobig
 END

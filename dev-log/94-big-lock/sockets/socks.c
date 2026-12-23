@@ -7,7 +7,9 @@
  * address and a route that go under traffic, datagrams that two readers of one
  * socket take, threads with a connection each, buffers that go during a call,
  * packet sockets on a card that goes, connections that find the accept queue
- * full, connections that a rule translates and datagrams that one counts, and
+ * full, connections that a rule translates and datagrams that one counts,
+ * descriptors closed under those who copy them, options judged by a namespace, a
+ * card and a control group that go, netlink sockets asked, shared and closed, and
  * readers of /proc/net/tcp beside all of it.
  *
  * so.cases=LETTERS on the kernel's line picks the parts (`parts`), and
@@ -39,6 +41,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1918,6 +1921,647 @@ static void *z_sender(void *arg)
     return 0;
 }
 
+/* ---- w: descriptors of a stream closed under those who share them ---- */
+
+#define W_SLOTS 2
+
+static volatile int w_open[W_SLOTS];
+
+/* Send the descriptor `fd` over the local socket `pair` and take it back: the
+ * one received, or -1. */
+static int w_passed(const int *pair, int fd)
+{
+    char c = 0, room[CMSG_SPACE(sizeof(int))] = "";
+    struct iovec v = {&c, 1};
+    struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = room,
+                       .msg_controllen = sizeof(room)};
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+
+    h->cmsg_level = SOL_SOCKET;
+    h->cmsg_type = SCM_RIGHTS;
+    h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &fd, sizeof(fd));
+    if (sendmsg(pair[0], &m, 0) != 1 || recvmsg(pair[1], &m, MSG_CMSG_CLOEXEC) != 1)
+        return -1;
+    h = CMSG_FIRSTHDR(&m);
+    if (!h || h->cmsg_type != SCM_RIGHTS)
+        return -1;
+    memcpy(&fd, CMSG_DATA(h), sizeof(fd));
+    return fd;
+}
+
+/* Share a descriptor another thread is about to close, in one of five ways. */
+static void *w_sharer(void *arg)
+{
+    int kind = (int)(intptr_t)arg - W_SLOTS, turn = 0, pair[2];
+    int self = (int)syscall(SYS_pidfd_open, getpid(), 0);
+
+    socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+    while (!stop) {
+        char path[32], name[64];
+        int fd = w_open[turn++ % W_SLOTS], got = -1, pid, st;
+
+        if (fd < 0)
+            continue;
+        switch (kind) {
+        case 0:
+            got = fcntl(fd, F_DUPFD_CLOEXEC, 100);
+            break;
+        case 1:
+            got = (int)syscall(SYS_pidfd_getfd, self, fd, 0);
+            break;
+        case 2:
+            got = w_passed(pair, fd);
+            break;
+        case 3:
+            snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+            count(readlink(path, name, sizeof(name)) > 0 ? 2 : 3);
+            break;
+        default:
+            pid = fork();
+            if (pid == 0)
+                _exit(0);
+            if (pid < 0 || waitpid(pid, &st, 0) != pid)
+                fault("fork beside a close: %s", strerror(errno));
+            count(2);
+        }
+        if (got >= 0) {
+            close(got);
+            count(2);
+        } else if (kind < 3) {
+            count(3);
+        }
+    }
+    close(self);
+    close(pair[0]);
+    close(pair[1]);
+    return 0;
+}
+
+/* Close one end of a connection by its only descriptor: the other end is told
+ * so once every copy the sharers made has gone, and never sooner than a byte
+ * sent before. */
+static void *w_closer(void *arg)
+{
+    int i = (int)(intptr_t)arg, lfd = listener(5100 + i);
+
+    while (!stop) {
+        int fd = dial(5100 + i), peer = accept4(lfd, 0, 0, SOCK_CLOEXEC);
+        struct pollfd p = {peer, POLLIN, 0};
+        char b[4];
+
+        if (fd < 0 || peer < 0) {
+            fault("a pair to close: %s", strerror(errno));
+            break;
+        }
+        w_open[i] = fd;
+        send(fd, "w", 1, MSG_NOSIGNAL);
+        if (counts[0] & 1)
+            sched_yield();
+        w_open[i] = -1;
+        if (close(fd))
+            fault("a close: %s", strerror(errno));
+        if (recv(peer, b, 1, 0) != 1 || poll(&p, 1, 5000) != 1 || recv(peer, b, 1, 0) != 0)
+            fault("the peer of a closed stream was not told: %s", strerror(errno));
+        close(peer);
+        count(0);
+    }
+    close(lfd);
+    return 0;
+}
+
+/* The sockets in use by /proc/net/sockstat. */
+static int w_used(void)
+{
+    FILE *f = fopen("/proc/net/sockstat", "r");
+    int n = -1;
+
+    if (f) {
+        (void)!fscanf(f, "sockets: used %d", &n);
+        fclose(f);
+    }
+    return n;
+}
+
+/* ---- j: options judged by a namespace, a card and a group that go ---- */
+
+static volatile int j_fd = -1;
+
+/* A socket of a network namespace whose owner is a user namespace of its own,
+ * both of which end with this process. */
+static int j_child(void *arg)
+{
+    (void)arg;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNET))
+        return 1;
+    j_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    return 0;
+}
+
+static void *j_namespaces(void *arg)
+{
+    static char stack[65536] __attribute__((aligned(16)));
+
+    while (!stop) {
+        int st, fd, pid = clone(j_child, stack + sizeof(stack), CLONE_VM | CLONE_FILES | SIGCHLD, 0);
+
+        if (pid < 0 || waitpid(pid, &st, 0) != pid || st) {
+            fault("a user namespace: %s", strerror(errno));
+            break;
+        }
+        fd = j_fd;
+        j_fd = -1;
+        usleep(200);
+        close(fd);
+        count(1);
+    }
+    return arg;
+}
+
+static void *j_cards(void *arg)
+{
+    while (!stop) {
+        int fd = w_make();
+
+        usleep(300);
+        close(fd);
+        count(1);
+    }
+    return arg;
+}
+
+/* Move this process from one control group to another and remove the first. */
+static void *j_groups(void *arg)
+{
+    int turn = 0;
+
+    while (!stop) {
+        char dir[2][32], path[64];
+        int fd;
+
+        snprintf(dir[0], sizeof(dir[0]), "/mnt/j%d", turn);
+        snprintf(dir[1], sizeof(dir[1]), "/mnt/j%d", ++turn);
+        snprintf(path, sizeof(path), "%s/cgroup.procs", dir[1]);
+        if (mkdir(dir[1], 0755) || (fd = open(path, O_WRONLY)) < 0 || write(fd, "0", 1) != 1) {
+            fault("a move to %s: %s", dir[1], strerror(errno));
+            break;
+        }
+        close(fd);
+        if (turn > 1 && rmdir(dir[0]) && !stop) /* a thread that ends stays behind */
+            fault("rmdir %s: %s", dir[0], strerror(errno));
+        count(1);
+    }
+    return arg;
+}
+
+static void *j_caller(void *arg)
+{
+    int kind = (int)(intptr_t)arg % 3;
+
+    while (!stop) {
+        int one = 1, seven = 7, fd = j_fd, own;
+        char name[IFNAMSIZ] = "tap7";
+        socklen_t n = sizeof(name);
+
+        if (kind == 0 && fd >= 0) {
+            /* root of the first user namespace may, whatever became of these */
+            if ((setsockopt(fd, SOL_SOCKET, SO_MARK, &one, sizeof(one)) ||
+                 setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &seven, sizeof(seven))) &&
+                errno != EBADF && errno != ENOTSOCK)
+                fault("a mark: %s", strerror(errno));
+            count(0);
+        } else if (kind == 1) {
+            own = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (!setsockopt(own, SOL_SOCKET, SO_BINDTODEVICE, name, 5)) {
+                memset(name, 0, sizeof(name));
+                if (!getsockopt(own, SOL_SOCKET, SO_BINDTODEVICE, name, &n)
+                        ? n != 5 || strcmp(name, "tap7")
+                        : errno != ENODEV)
+                    fault("bound to %.15s, %u bytes: %s", name, n, strerror(errno));
+                count(2);
+            } else if (errno != ENODEV) {
+                fault("bind to a card: %s", strerror(errno));
+            }
+            close(own);
+            count(0);
+        } else if (kind == 2) {
+            own = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if (own < 0)
+                fault("socket: %s", strerror(errno));
+            close(own);
+            count(0);
+        }
+    }
+    return 0;
+}
+
+/* ---- N: netlink sockets: lookups as a C library makes them, one socket
+ * shared by those who ask, read and set options, uevents passed on, a first
+ * bind beside a join, namespaces that end, and dumps as addresses change ---- */
+
+#define N_ROUTE   0
+#define N_DIAG    4
+#define N_UEVENT  15
+#define N_GENERIC 16
+#define N_ADDRS   8
+
+struct n_head {
+    uint32_t len;
+    uint16_t type, flags;
+    uint32_t seq, port;
+};
+
+struct n_name {
+    uint16_t family, pad;
+    uint32_t port, groups;
+};
+
+static int n_socket(int protocol, uint32_t groups, struct n_name *me)
+{
+    struct n_name a = {AF_NETLINK, 0, 0, groups};
+    struct timeval t = {2, 0};
+    socklen_t len = sizeof(*me);
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol);
+
+    if (fd < 0 || bind(fd, (void *)&a, sizeof(a)) || getsockname(fd, (void *)me, &len) ||
+        len != sizeof(*me) || !me->port || me->groups != groups)
+        fault("a netlink socket of %d: port %u: %s", protocol, me->port, strerror(errno));
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+    return fd;
+}
+
+/* Send the request `type` with `n` bytes of body on `fd`; 0, or -1. */
+static int n_ask(int fd, int type, int flags, uint32_t seq, const void *body, int n)
+{
+    struct {
+        struct n_head h;
+        uint8_t body[128];
+    } m;
+
+    memset(&m, 0, sizeof(m));
+    m.h.len = (uint32_t)(sizeof(m.h) + n);
+    m.h.type = (uint16_t)type;
+    m.h.flags = (uint16_t)(1 | flags);
+    m.h.seq = seq;
+    memcpy(m.body, body, (size_t)n);
+    return send(fd, &m, m.h.len, 0) == (ssize_t)m.h.len ? 0 : -1;
+}
+
+/* Read the answer `seq` to its end, by a peek for each length when `peek`: the
+ * messages of `type` in it, or -1. An error message ends one too. */
+static int n_answer(int fd, uint32_t seq, uint32_t port, int type, int peek)
+{
+    static __thread uint8_t b[33000], was[33000];
+    int found = 0, k;
+
+    for (;;) {
+        ssize_t at, n, n0 = 0;
+
+        if (peek) {
+            n0 = recv(fd, was, sizeof(was), MSG_PEEK | MSG_TRUNC);
+            if (n0 <= 0)
+                return -1;
+        }
+        n = recv(fd, b, sizeof(b), 0);
+        if (n <= 0)
+            return -1;
+        if (peek && (n != n0 || memcmp(b, was, (size_t)n)))
+            fault("a peek of %ld bytes and a read of %ld differ", (long)n0, (long)n);
+        for (at = 0; at + 16 <= n;) {
+            struct n_head h;
+
+            memcpy(&h, b + at, sizeof(h));
+            if (h.len < 16 || (ssize_t)h.len > n - at) {
+                fault("a message of %u bytes at %ld of %ld", h.len, (long)at, (long)n);
+                return -1;
+            }
+            if (h.seq != seq || h.port != port)
+                fault("an answer to %u at %u, and %u at %u asked", h.seq, h.port, seq, port);
+            if (h.type == 3)
+                return found;
+            if (h.type == 2) {
+                memcpy(&k, b + at + 16, 4);
+                errno = -k;
+                return -1;
+            }
+            found += h.type == type;
+            at += h.len + 3 & ~3u;
+        }
+    }
+}
+
+/* What getaddrinfo does for a name, and a dump of the families and of the TCP
+ * sockets, each on a socket of its own, with a second one open beside it. */
+static void *n_lookup(void *arg)
+{
+    uint32_t seq = 1000 * (uint32_t)(intptr_t)arg;
+
+    while (!stop) {
+        struct n_name me, other;
+        uint8_t body[56] = {0};
+        int kind = (int)(++seq % 3), n;
+        int fd = n_socket(kind == 0 ? N_ROUTE : kind == 1 ? N_GENERIC : N_DIAG, 0, &me);
+        int two = n_socket(kind == 0 ? N_ROUTE : kind == 1 ? N_GENERIC : N_DIAG, 0, &other);
+
+        if (me.port == other.port)
+            fault("two sockets have port %u", me.port);
+        if (kind == 0) { /* RTM_GETADDR, RTM_NEWADDR */
+            n = n_ask(fd, 22, 0x300, seq, body, 1) ? -1 : n_answer(fd, seq, me.port, 20, seq & 1);
+        } else if (kind == 1) { /* CTRL_CMD_GETFAMILY, version 2 */
+            body[0] = 3;
+            body[1] = 2;
+            n = n_ask(fd, 16, 0x300, seq, body, 4) ? -1 : n_answer(fd, seq, me.port, 16, seq & 1);
+        } else { /* inet_diag_req_v2 of every state */
+            body[0] = AF_INET;
+            body[1] = IPPROTO_TCP;
+            memset(body + 4, 0xff, 4);
+            n = n_ask(fd, 20, 0x300, seq, body, 56) ? -1
+                                                    : n_answer(fd, seq, me.port, 20, seq & 1);
+        }
+        if (n < (kind == 2 ? 0 : 1))
+            fault("a dump of kind %d found %d: %s", kind, n, strerror(errno));
+        count(0);
+        close(two);
+        close(fd);
+    }
+    return 0;
+}
+
+static int n_one;
+static volatile long n_asked, n_got;
+
+/* One socket: each request is answered once, whichever thread reads it. */
+static void *n_shared(void *arg)
+{
+    int kind = (int)(intptr_t)arg;
+    uint8_t b[8192], link[16] = {0};
+    struct n_name me;
+    socklen_t len = sizeof(me);
+    uint32_t group = 1, words[2];
+    int turn = 0, k;
+
+    link[4] = 1; /* lo's index */
+    getsockname(n_one, (void *)&me, &len);
+    while (!stop || (kind >= 2 && kind < 4)) {
+        if (kind < 2) { /* RTM_GETLINK */
+            if (n_asked - n_got > 200) {
+                sched_yield();
+                continue;
+            }
+            __sync_add_and_fetch(&n_asked, 1);
+            if (n_ask(n_one, 18, 0, 7, link, 16))
+                fault("a request on a shared socket: %s", strerror(errno));
+            count(0);
+        } else if (kind < 4) {
+            struct n_head h;
+            ssize_t n = recv(n_one, b, sizeof(b), 0);
+
+            if (n < 0 && errno == EAGAIN && stop)
+                break;
+            if (n < 16) {
+                if (n >= 0 || (errno != ENOBUFS && errno != EAGAIN))
+                    fault("a read of a shared socket: %ld: %s", (long)n, strerror(errno));
+                continue;
+            }
+            memcpy(&h, b, sizeof(h));
+            if (h.seq == 0)
+                continue; /* a notification */
+            if (h.seq != 7 || h.type != 16 || h.port != me.port || h.len != (uint32_t)n)
+                fault("an answer of type %u, seq %u, %u of %ld bytes", h.type, h.seq, h.len,
+                      (long)n);
+            __sync_add_and_fetch(&n_got, 1);
+            count(1);
+        } else {
+            struct {
+                uint16_t code;
+                uint8_t jt, jf;
+                uint32_t k;
+            } all = {6, 0, 0, 0xffffffff};
+            struct {
+                uint16_t n;
+                void *f;
+            } prog = {1, &all};
+            int size = 60000 + turn % 100;
+
+            k = turn++ & 1 ? 1 : 2; /* join or leave */
+            len = sizeof(words);
+            words[0] = 0; /* with no group nothing is written */
+            if (setsockopt(n_one, 270, k, &group, 4) ||
+                getsockopt(n_one, 270, 9, words, &len) ||
+                setsockopt(n_one, SOL_SOCKET, SO_RCVBUF, &size, 4) ||
+                setsockopt(n_one, SOL_SOCKET, 26, &prog, sizeof(prog)) ||
+                setsockopt(n_one, SOL_SOCKET, 27, &size, 4))
+                fault("an option of a shared socket: %s", strerror(errno));
+            if ((words[0] & 1) != (k == 1))
+                fault("groups %x after %s", words[0], k == 1 ? "a join" : "a leave");
+            count(2);
+        }
+    }
+    return 0;
+}
+
+#define N_UE 2
+
+static int n_ue[N_UE];
+static volatile long n_sent, n_taken[N_UE], n_lost;
+
+/* udevd's part: each uevent goes to group 2, with its sender's port and turn. */
+static void *n_uevents(void *arg)
+{
+    struct n_name me, to = {AF_NETLINK, 0, 0, 2};
+    uint32_t m[64] = {0};
+    int fd = n_socket(N_UEVENT, 0, &me);
+
+    while (!stop) {
+        if (n_sent * N_UE - n_taken[0] - n_taken[1] - n_lost > 300) {
+            sched_yield();
+            continue;
+        }
+        m[0] = me.port;
+        m[1]++;
+        __sync_add_and_fetch(&n_sent, 1);
+        if (sendto(fd, m, sizeof(m), 0, (void *)&to, sizeof(to)) != sizeof(m))
+            fault("a uevent: %s", strerror(errno));
+        count(0);
+    }
+    close(fd);
+    return arg;
+}
+
+/* Two readers of one of its listeners: the sender's address and ids are those
+ * of the datagram they come with. */
+static void *n_monitor(void *arg)
+{
+    int i = ((int)(intptr_t)arg - 2) % N_UE;
+
+    for (;;) {
+        char room[64];
+        uint32_t m[64];
+        struct n_name from;
+        struct iovec v = {m, sizeof(m)};
+        struct msghdr h = {.msg_name = &from, .msg_namelen = sizeof(from), .msg_iov = &v,
+                           .msg_iovlen = 1, .msg_control = room, .msg_controllen = sizeof(room)};
+        struct cmsghdr *c;
+        ssize_t n = recvmsg(n_ue[i], &h, 0);
+
+        if (n < 0 && errno == EAGAIN && stop)
+            return 0;
+        if (n < 0 && errno == ENOBUFS)
+            __sync_add_and_fetch(&n_lost, 1);
+        if (n < 0)
+            continue;
+        c = CMSG_FIRSTHDR(&h);
+        if (n != sizeof(m) || from.port != m[0] || from.groups != 2)
+            fault("a uevent of %ld bytes from %x is said to be from %x, groups %x", (long)n, m[0],
+                  from.port, from.groups);
+        if (!c || c->cmsg_type != 2 || *(int *)(void *)CMSG_DATA(c) != getpid())
+            fault("a uevent without its sender's ids");
+        __sync_add_and_fetch(&n_taken[i], 1);
+        count(1);
+    }
+}
+
+static pthread_barrier_t n_turn;
+static int n_new, n_last;
+
+/* One thread joins a group as another gives the socket its port, by asking for
+ * its name or by a first request. */
+static void *n_binder(void *arg)
+{
+    int first = !arg, turn = 0;
+    uint32_t group = 5;
+    uint8_t link[16] = {0, 0, 0, 0, 1};
+
+    for (;;) {
+        struct n_name me;
+        socklen_t len = sizeof(me);
+
+        if (first) {
+            n_last = stop;
+            n_new = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, N_ROUTE);
+        }
+        pthread_barrier_wait(&n_turn);
+        if (n_last) {
+            if (first)
+                close(n_new);
+            return 0;
+        }
+        if (!first)
+            setsockopt(n_new, 270, 1, &group, 4);
+        else if (++turn & 1)
+            getsockname(n_new, (void *)&me, &len);
+        else if (n_ask(n_new, 18, 0, 1, link, 16))
+            fault("a request before a bind: %s", strerror(errno));
+        pthread_barrier_wait(&n_turn);
+        if (first) {
+            getsockname(n_new, (void *)&me, &len);
+            if (!me.port || me.groups != 16)
+                fault("a join beside the first bind: port %u, groups %x", me.port, me.groups);
+            close(n_new);
+            count(0);
+        }
+        pthread_barrier_wait(&n_turn);
+    }
+}
+
+/* A netlink socket of a network namespace of its own, which then has no other
+ * holder. */
+static int n_child2(void *arg)
+{
+    if (unshare(CLONE_NEWNET))
+        return 1;
+    *(int *)arg = socket(AF_NETLINK, SOCK_RAW, N_ROUTE);
+    return 0;
+}
+
+static void *n_spaces(void *arg)
+{
+    char *stack = malloc(65536);
+
+    while (!stop) {
+        struct n_name me;
+        socklen_t len = sizeof(me);
+        struct timeval t = {2, 0};
+        uint8_t body[16] = {0};
+        int fd = -1, st, k, n;
+        int pid = clone(n_child2, (void *)((uintptr_t)(stack + 65536) & ~15ul),
+                        CLONE_VM | CLONE_FILES | SIGCHLD, &fd);
+
+        if (pid < 0 || waitpid(pid, &st, 0) != pid || st || fd < 0) {
+            fault("a network namespace: %s", strerror(errno));
+            break;
+        }
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+        getsockname(fd, (void *)&me, &len);
+        for (k = 1; k <= 8; k++) { /* RTM_GETLINK: its lo alone */
+            n = n_ask(fd, 18, 0x300, (uint32_t)k, body, 16)
+                    ? -1
+                    : n_answer(fd, (uint32_t)k, me.port, 16, 0);
+            if (n != 1)
+                fault("a namespace has %d links: %s", n, strerror(errno));
+            count(0);
+        }
+        close(fd);
+        count(1);
+    }
+    free(stack);
+    return arg;
+}
+
+static int n_card, n_full; /* and the addresses there are with none away */
+
+/* Add or remove 10.8.0.`i`/32 on the card. */
+static int n_address(int fd, uint32_t port, int i, int del)
+{
+    struct {
+        uint8_t family, prefix, flags, scope;
+        uint32_t index;
+        uint16_t len, type;
+        uint8_t ip[4];
+    } m = {AF_INET, 32, 0, 0, (uint32_t)n_card, 8, 2, {10, 8, 0, (uint8_t)i}};
+
+    if (n_ask(fd, del ? 21 : 20, del ? 4 : 0x604, 9, &m, sizeof(m)))
+        return -1;
+    errno = 0;
+    (void)n_answer(fd, 9, port, 0, 0);
+    return errno ? -1 : 0;
+}
+
+/* Eight addresses, of which one at a time is away: a dump that finds two too
+ * few missed one that was there throughout. */
+static void *n_addresses(void *arg)
+{
+    struct n_name me;
+    int fd = n_socket(N_ROUTE, 0, &me), i = 0;
+
+    while (!stop) {
+        i = i % N_ADDRS + 1;
+        if (n_address(fd, me.port, i, 1) || n_address(fd, me.port, i, 0))
+            fault("address %d away and back: %s", i, strerror(errno));
+        count(1);
+    }
+    close(fd);
+    return arg;
+}
+
+static void *n_dumper(void *arg)
+{
+    struct n_name me;
+    uint8_t family = AF_INET;
+    uint32_t seq = 100;
+    int fd = n_socket(N_ROUTE, 0, &me);
+
+    while (!stop) {
+        int n = n_ask(fd, 22, 0x300, ++seq, &family, 1) ? -1 : n_answer(fd, seq, me.port, 20, 0);
+
+        if (n != n_full && n != n_full - 1)
+            fault("a dump found %d addresses of %d or one less", n, n_full);
+        count(0);
+    }
+    close(fd);
+    return arg;
+}
+
 /* ---- the parts ---- */
 
 static void run(const char *name, int n, void *(*f)(void *), int m, void *(*g)(void *))
@@ -1957,6 +2601,80 @@ static void ways(char kind)
     run(names[strchr(w_kinds, kind) - w_kinds], 3, w_caller, kind == 'u' ? 2 : 1, w_changer);
     if (w_tap >= 0)
         close(w_tap);
+    w_tap = -1;
+}
+
+static void closes(void)
+{
+    int i, was = w_used(), is;
+
+    for (i = 0; i < W_SLOTS; i++)
+        w_open[i] = -1;
+    run("closes under sharers: closed, -, shared, too late", W_SLOTS, w_closer, 5, w_sharer);
+    for (i = 0; (is = w_used()) != was && i < 50; i++)
+        usleep(100000);
+    printf("socks: sockets in use: %d, then %d\n", was, is);
+    if (is != was)
+        fault("%d sockets are in use, and %d were", is, was);
+}
+
+static void options(void)
+{
+    j_fd = -1;
+    run("options as a namespace ends: judged, namespaces", 3, j_caller, 1, j_namespaces);
+    run("options as a card goes: judged, cards, bound", 3, j_caller, 1, j_cards);
+    if (mount("none", "/mnt", "cgroup2", 0, 0)) {
+        fault("cgroup2: %s", strerror(errno));
+        return;
+    }
+    run("sockets as a group goes: made, groups", 3, j_caller, 1, j_groups);
+}
+
+static void netlink(void)
+{
+    struct timeval t = {0, 300000};
+    struct n_name me;
+    int i, on = 1;
+
+    run("netlink lookups", 4, n_lookup, 0, 0);
+    n_asked = n_got = 0;
+    n_one = n_socket(N_ROUTE, 0, &me);
+    setsockopt(n_one, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+    run("a shared netlink socket: asked, answered, options", 5, n_shared, 0, 0);
+    close(n_one);
+    if (n_asked != n_got)
+        fault("%ld requests had %ld answers", n_asked, n_got);
+    n_sent = n_lost = 0;
+    for (i = 0; i < N_UE; i++) {
+        n_taken[i] = 0;
+        n_ue[i] = n_socket(N_UEVENT, 2, &me);
+        setsockopt(n_ue[i], SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+        setsockopt(n_ue[i], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on));
+    }
+    run("uevents passed on: sent, taken", 2, n_uevents, 2 * N_UE, n_monitor);
+    for (i = 0; i < N_UE; i++) {
+        close(n_ue[i]);
+        if (!n_lost && n_taken[i] != n_sent)
+            fault("%ld uevents, and a listener took %ld", n_sent, n_taken[i]);
+    }
+    pthread_barrier_init(&n_turn, 0, 2);
+    run("joins beside the first bind", 2, n_binder, 0, 0);
+    w_tap = w_make();
+    n_card = q_index();
+    run("sockets of namespaces that end: dumps, ends", 4, n_spaces, 0, 0);
+    close(w_tap);
+    w_tap = w_make();
+    n_card = q_index();
+    i = n_socket(N_ROUTE, 0, &me);
+    for (on = 1; on <= N_ADDRS; on++)
+        if (n_address(i, me.port, on, 0))
+            fault("address %d: %s", on, strerror(errno));
+    n_full = n_ask(i, 22, 0x300, 50, "\2", 1) ? -1 : n_answer(i, 50, me.port, 20, 0);
+    if (n_full <= N_ADDRS)
+        fault("%d addresses of %d", n_full, N_ADDRS + 1);
+    close(i);
+    run("dumps as addresses change: dumps, changes", 3, n_dumper, 1, n_addresses);
+    close(w_tap);
     w_tap = -1;
 }
 
@@ -2105,6 +2823,15 @@ static void part(char c)
         close(nl);
         break;
     }
+    case 'w':
+        closes();
+        break;
+    case 'j':
+        options();
+        break;
+    case 'N':
+        netlink();
+        break;
     case 'q':
         w_tap = w_make();
         run("packet sockets on a card that goes: sent, refused, changes, frames", 6, q_caller, 1,
@@ -2148,7 +2875,7 @@ int main(void)
     (void)!read(fd, line, sizeof(line) - 1);
     close(fd);
     if ((p = strstr(line, "so.cases=")))
-        sscanf(p, "so.cases=%31[a-z]", cases);
+        sscanf(p, "so.cases=%31[a-zA-Z]", cases);
     if ((p = strstr(line, "so.ms=")))
         ms = atoi(p + 6);
     fd = socket(AF_INET, SOCK_DGRAM, 0);
