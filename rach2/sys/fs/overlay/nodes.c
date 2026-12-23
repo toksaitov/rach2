@@ -65,14 +65,20 @@ void ovl_upper_hold(const struct ovl_fs *fs, const struct ovl_node *n, struct vf
     }
 }
 
+/** Take `n`, which is in the table, out of its chain. Under `fs->lock`. */
+static void chain_out(struct ovl_node *n)
+{
+    *n->prev = n->next;
+    if (n->next) {
+        n->next->prev = n->prev;
+    }
+}
+
 /** Take `n` out of the table, if it is in it. Under `fs->lock`. */
 static void name_out(struct ovl_node *n)
 {
     if (n->prev) {
-        *n->prev = n->next;
-        if (n->next) {
-            n->next->prev = n->prev;
-        }
+        chain_out(n);
         n->prev = NULL;
         n->next = NULL;
     }
@@ -223,7 +229,9 @@ void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
 
     ref_get(&dir->refs);
     flags = spin_lock_irqsave(&fs->lock);
-    name_out(node);
+    if (node->prev) {
+        chain_out(node); /* `prev` stays set, for `ovl_dir_removed` */
+    }
     node->parent = dir;
     node->name = name;
     name_in(node);
