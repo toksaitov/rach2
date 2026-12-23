@@ -49,17 +49,19 @@ Each was forced once in a test kernel that waits in the window, without the repa
 
 The last two were found by reading 2738db8e0, and [forkids.c](processes/forkids.c) forces them. `later/fork-ids` ece9da4cc repairs both: the child is charged before the limit is judged, and it takes the group, the session and the group's serial number in one hold of the list lock (`proc_share_group`). With the repair there are 0 of either on x86-64, i686 and the kernel with the lock checker. Without a wait the second is rare, 4 of 12,478.
 
-The lock on the copy's regions, which a fork holds under the parent's as Linux does, was not forced. Reclaim never met a copy without regions in two loads that watched for it, the second with the swap full.
+The lock on the copy's regions, which a fork holds under the parent's as Linux does, was forced later. With swap in use and the lock taken away, reclaim met 639 pages of a copy whose regions were not built yet, in three guests of 64 and 80 MiB; with the lock, none. Two earlier loads had seemed to show that this never happens: the line that should have said so went to the guest's screen and not into its log.
 
 ## Older faults found on the way
 
-All are repaired in the ninth system, but for the last.
+All are repaired in the ninth system, but for the last three.
 
 * Of a tracer's threads that wait, one took the end of a process and the others slept for ever.
 * A tracer's waits slept for ever when a thread that is not the first ran a new program and the first was traced.
 * A name looked up in a removed directory kept the directory's inode in use, until memory ran short.
 * A close beside a walk through `/proc/PID/fd/N` could free the inode record of a removed file twice.
 * A traced program that forks while its tracer ends could leave the child attached to nobody. Found by reading and not forced; the attach in one hold on `later/fork` repairs it.
+* A tracer's attach looked whether a thread lives and linked it in a second step, so a thread that ended between the two stayed in the tracer's list after it was freed. `later/attach-once` b16d77947 repairs it.
+* A read with `O_DIRECT` beside threads that fork and map answered `EFAULT` for memory that can be written, when ext2 had found its page not ready after eight tries. `later/read-copied` efa65a6f3 reads that piece by way of a kernel page.
 
 ## The checks
 
@@ -79,7 +81,8 @@ Twenty-five races of a start and an end, once each on x86-64, i686 and the kerne
 * **Done: one end of the other threads at a time.** `exec_one_thread` asks whether the process ends or another thread runs a new program, and marks its own, in one hold of the signal state's lock, as Linux's `de_thread`. Two threads that ran a program beside an `exit_group` or a SIGTERM: 31,587 programs ran and 18,037 processes ended in three guests, each with the status of one of the two.
 * **Done: `exec_update_lock`.** The commit holds it to write from the new credentials to the new address space. `process_vm_readv`, `process_vm_writev`, `process_madvise`, `kcmp`, `pidfd_getfd` and `get_robust_list` hold it to read from their look at the rights until they have what they asked for. None of them waits for a user's memory with it.
 * **Done: a socket held for a look from outside,** `later/peek-socket`. `fd_peek` took the description's reference under the table's lock and the socket's after it. Nothing meets that today, since a socket ends under the big lock and so do the looks. With sockets that end without it the kernel stopped after half a second, and with the repair it did not.
-* **Left: the readers of `/proc`.** Linux holds the lock to read for `maps`, `mem`, `environ`, `auxv`, `exe`, `cwd`, `root`, `fd`, `ns`, `stat`, `wchan`, `stack`, `syscall` and `io`. In `procfs.c` each judges by `procfs_may_trace` or `procfs_may_read_mem` and takes the address space before or after it. They have to change before either side leaves the big lock.
-* **Left: `cred_guard_mutex`,** which Linux holds from the first look at the program to the end of the call. It keeps out `PTRACE_ATTACH`, a filter for all threads (`SECCOMP_FILTER_FLAG_TSYNC`) and a second thread's `execve`. Today an attach is refused while `exec_ws` is set, and `exec_gain_lost` asks again about the filter.
+* **Done: the readers of `/proc`,** 79d20cb5e. Each judges the reader and takes what it shows in one hold of `exec_update_lock`, as Linux does for these files. A process that turned into a set-user-ID root program and back, read by strangers through 18 kinds of file, gave 442 wrong answers in 17 s without the lock and none with it on x86-64, i686 and the kernel with the lock checker. `mem`, `auxv`, `wchan`, the open of `exe` and a file reached through `cwd` or `root` were not seen wrong without it either. An open through `/proc/PID/fd` compared the effective user alone and asks the whole ptrace check now.
+* **Done: `cred_guard_mutex`,** 93ff6a417, which Linux holds from the first look at the program to the end of the call. It keeps out `PTRACE_ATTACH`, a filter for all threads (`SECCOMP_FILTER_FLAG_TSYNC`) and a second thread's `execve`. Without it 20 programs with set-user-ID ran as root under the filter or the tracer of their caller, with it none in 3,158 rounds.
+* **The order of the locks:** `cred_guard_mutex` comes first and `exec_update_lock` last. A walk through `/proc` can come to a reader with a mount's namespace lock held, so who holds `exec_update_lock` takes no such lock, does not sleep and asks the heap for nothing: it takes references, and makes the text after it has let go.
 * **Left: `proc_alarm_take`,** which counts on the big lock against the clock's tick between the alarm's move and the exchange of the ids.
 * `sig_group_stop` reads the leader after it has let go of the signal state's lock. That needs no change: it runs in a live thread of the process, and an `execve` takes the leader's place only once every other thread has ended.
