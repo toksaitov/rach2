@@ -3427,6 +3427,16 @@ static void name_walk_end(struct name_walk *w)
 typedef int32_t (*name_change_t)(const struct vfs_ref *parent, const char *leaf, const char *path,
                                  int end, const void *arg, const struct vfs_stamp *st);
 
+/** Take the big lock around a change of a name that needs none, while a walk
+ * under the lock has lost too often to such changes (`vfs_seq_lost`): what
+ * `big_take` says, or 0 when no walk has. The call then walks as it does
+ * without the lock and asks of its own path alone, so that the calls that
+ * wait here do not make each other lose. */
+static int crowd_take(void)
+{
+    return vfs_seq_crowded() ? big_take() : 0;
+}
+
 /** The call `change` on the last name of `raw` without the big lock, walking
  * again while changes on its path come between its walk and its locks: its
  * answer, or CALL_LOCKED with nothing changed, for the call under the lock. */
@@ -3466,7 +3476,12 @@ static int32_t name_change_from_user(int dirfd, const char __user *upath, name_c
     if (rc != 0) {
         return rc;
     }
-    rc = bkl_held() ? CALL_LOCKED : name_change_unlocked(dirfd, raw, change, arg);
+    rc = CALL_LOCKED;
+    if (!bkl_held()) {
+        big = crowd_take();
+        rc = name_change_unlocked(dirfd, raw, change, arg);
+        big_give(big);
+    }
     if (rc == CALL_LOCKED) {
         big = big_take();
         rc = path_from_text_dir(dirfd, raw, &path, &end);
@@ -7672,7 +7687,7 @@ static int32_t open_new_unlocked(int dirfd, const char *raw, int flags, uint32_t
 static int32_t open_from_user(int dirfd, const char __user *upath, int flags, uint32_t mode)
 {
     char *path;
-    int end = 0, big, absolute, reserved = -1;
+    int end = 0, big, crowd, absolute, reserved = -1;
     int32_t rc;
 
     if ((flags & (O_CREAT | O_DIRECTORY | O_PATH)) == (O_CREAT | O_DIRECTORY)) {
@@ -7696,7 +7711,9 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
     big = !bkl_held();
     rc = big ? open_unlocked(dirfd, path, flags, end, &reserved) : CALL_LOCKED;
     if (rc == CALL_LOCKED && big && !end) {
+        crowd = (flags & O_CREAT) ? crowd_take() : 0;
         rc = open_new_unlocked(dirfd, path, flags, mode, &reserved);
+        big_give(crowd);
     }
     if (rc != CALL_LOCKED) {
         path_buf_put(path);
@@ -18149,8 +18166,12 @@ static int32_t link_from_user(int olddirfd, const char __user *uold, int newdirf
     if (rc == 0) {
         rc = user_text(unew, &rawnew);
     }
-    if (rc == 0) {
-        rc = flags || bkl_held() ? CALL_LOCKED : link_unlocked(olddirfd, rawold, newdirfd, rawnew);
+    if (rc == 0 && (flags || bkl_held())) {
+        rc = CALL_LOCKED;
+    } else if (rc == 0) {
+        big = crowd_take();
+        rc = link_unlocked(olddirfd, rawold, newdirfd, rawnew);
+        big_give(big);
     }
     if (rc == CALL_LOCKED) {
         big = big_take();
@@ -22977,8 +22998,12 @@ static int32_t rename_from_user(int olddirfd, const char __user *uold, int newdi
     if (rc == 0) {
         rc = user_text(unew, &rawnew);
     }
-    if (rc == 0) {
-        rc = bkl_held() ? CALL_LOCKED : rename_unlocked(olddirfd, rawold, newdirfd, rawnew, flags);
+    if (rc == 0 && bkl_held()) {
+        rc = CALL_LOCKED;
+    } else if (rc == 0) {
+        big = crowd_take();
+        rc = rename_unlocked(olddirfd, rawold, newdirfd, rawnew, flags);
+        big_give(big);
     }
     if (rc == CALL_LOCKED) {
         big = big_take();

@@ -175,6 +175,28 @@ void vfs_seq_wait(uint64_t *seq);
 int vfs_seq_mine(void);
 
 /*
+ * A walk under the big lock, and a call that consumes its answer, go again
+ * for any change of a name that came while they slept, on their path or not.
+ * The changes made without the big lock (`name_change_unlocked` and its like
+ * in syscall_fs.c) do not wait for a holder of it, so one thread that renames
+ * in a loop could send a mount beside it round for a third of a second. After
+ * SEQ_TURNS such losses in a row the changes take the big lock too for
+ * SEQ_CROWD_MS, and then only a sleep of the walk lets one in; as a waiter of
+ * Linux's rw_semaphore keeps the new takers out once it has waited its time
+ * (RWSEM_FLAG_HANDOFF, kernel/locking/rwsem.c in 6.12).
+ */
+#define SEQ_TURNS    4
+#define SEQ_CROWD_MS 20
+
+/** Note that a walk, or a call that consumes one, has gone again for the
+ * `times`th time in a row. Any context. */
+void vfs_seq_lost(uint32_t times);
+
+/** Whether a change of a name must take the big lock now, for the sake of a
+ * walk that lost too often (`vfs_seq_lost`). Takes no lock. */
+int vfs_seq_crowded(void);
+
+/*
  * A walk's stamp: the sequence a walk's answer was checked at, and whether
  * it was, since a walk with no thread, at boot, is not. Every walk leaves
  * its stamp with the calling thread (`vfs_stamp_set`); a call that makes,

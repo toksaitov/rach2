@@ -862,6 +862,14 @@ int vfs_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     return -EROFS;
 }
 
+/** The same for a socket, a pipe or a device. */
+int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, uint32_t rdev,
+              void **node)
+{
+    (void)rdev;
+    return vfs_create(mnt, dir, name, mode, node);
+}
+
 /** The same for the create of an open. */
 int vfs_create_open(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, int flags,
                     void **node)
@@ -1485,11 +1493,48 @@ void walk_gate(int event)
     (void)event;
 }
 
+/** See `vfs_walk_begin`: no walk races another. */
+int walk_seen_raced(struct walk_seen *s)
+{
+    (void)s;
+    return 0;
+}
+
+/** See `vfs_walk_begin`: a walk notes every name. */
+int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+{
+    (void)s;
+    (void)dir;
+    (void)name;
+    return 1;
+}
+
+/** No walk loses to a change. */
+int vfs_seq_crowded(void)
+{
+    return 0;
+}
+
+/** Make `st` the stamp of a walk at `seq`, checked when `on`. */
+void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
+{
+    st->seq = seq;
+    st->on = on;
+    st->path = 0;
+    st->also = 0;
+}
+
 /** A walk's stamp, which always holds. */
 void vfs_stamp_get(struct vfs_stamp *st)
 {
-    st->seq = 1;
-    st->on = 0;
+    vfs_stamp_init(st, 1, 0);
+}
+
+/** Whether a stamp holds, which it always does. */
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    (void)st;
+    return 1;
 }
 
 /** Whether a stamp still holds, which it always does. */
@@ -3928,6 +3973,8 @@ static void mkdir_row_end(void)
     root_row_end();
 }
 
+static const uint32_t made_mode = 0777; /* what each mkdir here asks for */
+
 /**
  * A mkdir of a name another process makes while this one waits for the
  * namespace lock, on the KRFFS root and on a serialised mounted type. The
@@ -3945,12 +3992,12 @@ static void mkdir_race(void)
     for (mounted = 0; mounted < 2; mounted++) {
         mkdir_row_begin(mounted);
         waiting = other_makes_it;
-        check(do_mkdir("/made", 0777) == -EEXIST,
+        check(do_mkdir("/made", 0, &made_mode) == -EEXIST,
               "a mkdir of a name another process made while it waited is EEXIST");
         mkdir_row_end();
 
         mkdir_row_begin(mounted);
-        check(do_mkdir("/made", 0777) == 0 && made_dir.name[0] != '\0',
+        check(do_mkdir("/made", 0, &made_mode) == 0 && made_dir.name[0] != '\0',
               "a mkdir with nobody before it makes the directory");
         check(mounted || (made_dir.gid == 5 && (made_dir.mode & 07777) == 0750),
               "the directory a mkdir makes on the root has its maker's group and mode");
@@ -4081,14 +4128,14 @@ static void rmdir_in_use(void)
     int fd;
 
     rmdir_row_begin();
-    check(do_rmdir("/made") == 0 && removals == 1,
+    check(do_rmdir("/made", 0, 0) == 0 && removals == 1,
           "an rmdir of a directory nothing uses removes it");
     rmdir_row_end();
 
     for (path = 0; path < 2; path++) {
         rmdir_row_begin();
         fd = made_desc(path);
-        check(do_rmdir("/made") == -EBUSY && removals == 0,
+        check(do_rmdir("/made", 0, 0) == -EBUSY && removals == 0,
               path ? "an rmdir of a directory an O_PATH descriptor has is EBUSY"
                    : "an rmdir of a directory a descriptor has open is EBUSY");
         made_desc_close(fd);
@@ -4101,7 +4148,7 @@ static void rmdir_in_use(void)
     if (flight) {
         flight->vmnt = &mount;
         flight->vnode = &made_dir;
-        check(do_rmdir("/made") == -EBUSY && removals == 0,
+        check(do_rmdir("/made", 0, 0) == -EBUSY && removals == 0,
               "an rmdir of a directory a description in flight has is EBUSY");
         flight->vmnt = 0;
         fd_ofd_unref(flight);
@@ -4120,7 +4167,7 @@ static void rmdir_in_use(void)
         } else {
             proc.fs = fs;
         }
-        check(do_rmdir("/made") == -EBUSY && removals == 0,
+        check(do_rmdir("/made", 0, 0) == -EBUSY && removals == 0,
               other_cwd ? "an rmdir of another process's working directory is EBUSY"
                         : "an rmdir of the caller's working directory is EBUSY");
         rmdir_row_end();
@@ -4128,7 +4175,7 @@ static void rmdir_in_use(void)
 
     rmdir_row_begin();
     waiting = open_dir_publishes;
-    check(do_rmdir("/made") == -EBUSY && removals == 0,
+    check(do_rmdir("/made", 0, 0) == -EBUSY && removals == 0,
           "an rmdir of a directory an open publishes a descriptor on while it waits is EBUSY");
     made_desc_close(published);
     published = -1;
@@ -5941,17 +5988,17 @@ static void fl_mount_on_d(void)
 static void file_locked_orders(void)
 {
     fl_row_begin();
-    check(do_mkdir("/fl/b/n", 0777) == 0 && fl_nodes[FL_NEW].parent == FL_B,
+    check(do_mkdir("/fl/b/n", 0, &made_mode) == 0 && fl_nodes[FL_NEW].parent == FL_B,
           "a mkdir on a file-locked type makes the directory");
     fl_row_end("M L5 M mkdir U5 ", "a create locks its parent alone");
 
     fl_row_begin();
-    check(unlink_named("/fl/b/w", 0) == 0 && fl_nodes[FL_W].nlink == 0,
+    check(unlink_named("/fl/b/w", 0, 0) == 0 && fl_nodes[FL_W].nlink == 0,
           "an unlink on a file-locked type removes the file");
     fl_row_end("M L5 L12 M unlink U12 U5 ", "an unlink locks the parent, then the file");
 
     fl_row_begin();
-    check(do_rmdir("/fl/b/d") == 0 && fl_nodes[FL_D].nlink == 0,
+    check(do_rmdir("/fl/b/d", 0, 0) == 0 && fl_nodes[FL_D].nlink == 0,
           "an rmdir on a file-locked type removes the directory");
     fl_row_end("M L5 L30 M rmdir U30 U5 ", "an rmdir locks the parent, then the victim");
 
@@ -5999,13 +6046,13 @@ static void file_locked_mount_rmdir(void)
     fl_row_begin();
     fl_hook_name = "d";
     fl_on_lookup = fl_mount_on_d;
-    check(do_rmdir("/fl/b/d") == -EBUSY && fl_nodes[FL_D].nlink == 2 && fl_mount_rc == 0,
+    check(do_rmdir("/fl/b/d", 0, 0) == -EBUSY && fl_nodes[FL_D].nlink == 2 && fl_mount_rc == 0,
           "an rmdir finds under the victim's lock a mount placed while it looked");
     fl_row_end("M L5 oL30 oU30 L30 M U30 U5 ", "the rmdir looks for the mount under both locks");
 
     fl_row_begin();
     fl_in_change = fl_mount_on_d;
-    check(do_rmdir("/fl/b/d") == 0 && fl_mount_rc == 1,
+    check(do_rmdir("/fl/b/d", 0, 0) == 0 && fl_mount_rc == 1,
           "an rmdir removes the directory a mount waits for");
     current_proc = &other;
     check(park_resume(), "the mount ends once the rmdir gives the victim back");
