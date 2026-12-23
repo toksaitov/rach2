@@ -22,13 +22,14 @@
  * goes through the rest of the network, so a call enters a bracket too
  * (`net_enter`), for as long as it sends.
  *
- * The calls of a datagram, raw or packet socket take the same lock. An arrival
+ * The calls of a datagram, raw, packet or netlink socket take the same lock,
+ * but a netlink send, whose request may sleep (`netlink_send`). An arrival
  * does not: what it reads, the socket's addresses and its filter among it,
  * changes under `net_lock` alone, while no packet is in the stack, and what it
  * writes, the queue, the error and the count of drops, has a lock of its own,
- * `rx_lock`, since two processors may deliver to one socket. A netlink socket
- * is guarded by the big lock and `net_lock` both, and what the kernel queues on
- * it by `net_lock`.
+ * `rx_lock`, since two processors may deliver to one socket. What the kernel
+ * queues on a netlink socket, and the port and the groups it goes by, change
+ * under `net_lock`.
  */
 
 #define SOCK_STREAM         1 /* TCP */
@@ -439,7 +440,8 @@ typedef struct socket {
      * and only the heap's are taken under it. */
     struct spinlock rx_lock;
     /* The queue of received datagrams (`sock_dgq`). `rcvbuf` is SO_RCVBUF,
-     * the bytes it may hold. */
+     * the bytes it may hold. A netlink socket's queue is its own
+     * (netlink.c), and `rq.count` alone is of that one. */
     struct sock_dgq rq;
     struct sock_dgq errq; /* ICMP errors about sent datagrams */
     uint8_t recverr;      /* SOCK_ERR_V4 and SOCK_ERR_V6 */
@@ -531,10 +533,10 @@ typedef struct socket {
 
 /**
  * Take `sock` for a call, as Linux's lock_sock, waiting while another call has
- * it; nothing for a netlink socket, which the big lock guards. The caller may
- * sleep, holds no spinlock, and may sleep and copy to and from user memory
- * while it has the socket. What an arrival reads of a datagram, raw or packet
- * socket changes under `net_lock` as well, and what it writes under `rx_lock`.
+ * it. The caller may sleep, holds no spinlock, and may sleep and copy to and
+ * from user memory while it has the socket. What an arrival reads of a
+ * datagram, raw or packet socket changes under `net_lock` as well, and what it
+ * writes under `rx_lock`.
  */
 void socket_lock(struct socket *sock);
 
@@ -777,7 +779,7 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
  * has the socket (`socket_lock`) from the wait to the end of the copy, so the
  * datagram taken is the one the wait found, and what `rx_last` and
  * `packet_last_addr` then report is of that datagram. A netlink socket's
- * answers are taken by netlink.h's calls under the big lock instead.
+ * answers are taken by netlink.h's calls, in the same hold.
  */
 
 /** Wait for a datagram, as long as SO_RCVTIMEO allows, letting the socket go
