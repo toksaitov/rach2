@@ -1,6 +1,6 @@
 # How the twelfth system is put together
 
-The twelfth system is a kernel alone, over the eleventh, 216144a3e ([eleventh.md](eleventh.md)). It is `later/twelfth` and still open. A branch goes in when a second reader has said yes to it. Begun on 24 December 2026; times are UTC+6.
+The twelfth system is a kernel alone, over the eleventh, 216144a3e ([eleventh.md](eleventh.md)). It is `later/twelfth`, closed at 98295ec1a on 24 December 2026, 04:33, and installed on the LENOVO at 04:49. A branch went in when a second reader had said yes to it. Times are UTC+6.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
@@ -12,6 +12,10 @@ The twelfth system is a kernel alone, over the eleventh, 216144a3e ([eleventh.md
 | `later/net-cards-held` b3afc4b7a: an ended tap's descriptor goes before a ring takes another tap | 04:07 |
 | `later/exec-commit` e5e9f426a: an `execve` commits without the big lock | 03:59 |
 | `later/net-join` 0f47e4500: `bkl/tick` counts apart the calls that ran under the big lock | 03:59 |
+| 921549bbc: the console's settings go back outside the console's lock | with the reading of `later/signals`, where it comes from |
+| b3973306a: the names of a file's only copy are written before its source is removed | before 04:21 |
+| `later/tracer-end` 19c649348: a tracer's end alone lets its tracees go | 04:26 |
+| `later/signals-few` 5f04e87ee: a mask swapped in place, and a thread's mark worked out in one hold | 04:33 |
 
 ## The walk's answers beside the tenth's
 
@@ -53,9 +57,28 @@ Its author's record is in [processes.md](processes.md). The reader looked for wh
 
 One fault beside it is older and stays for the later list. A request of io_uring remembers its thread by the address of the record (`owner` in `io/uring/async.c`), and only an `execve` cancels a thread's requests. When the thread has ended and a new one gets the same record, the new one's `execve` cancels the old one's request. Found by reading, not seen.
 
+## Four faults of signals and of the console
+
+The work that takes the signals off the big lock, `later/signals`, found ten faults on its way. The page asked of each whether the installed eleventh has it and whether a user can meet it. Four were joined here ahead of the rest.
+
+* **A killed `strace` ended the program it traced.** A system call's stop read the tracee's flags and its options in two looks. When the tracer's end let the tracee go between them, the stop took the flag that says it is traced and not the option that marks the stop, and posted a plain SIGTRAP. 19c649348 takes both in one look, and lets the tracer's end alone let the tracees go.
+* **`rt_sigprocmask` with one set for the new mask and the old** kept the old mask, every time: the old one was written before the new one was read. 116e68c14 reads first.
+* **A signal lost its mark.** A thread that returned to user mode worked out whether a signal waits for it and stored the answer without the signals' lock. A `kill` between the two was not seen until another signal came. And a signal sent to a process whose only thread its tracer held stopped marked nobody, since a stopped thread is not marked, and the end of the stop did not look. 5f04e87ee works the mark out in one hold, and again where the stop ends.
+* **`/fb` and the console.** When the owner of `/fb` left, the console's settings were given back under the console's lock. They take the terminal's lock, under which a drain of COM1 takes the console's. The big lock hid it. 921549bbc gives them back afterwards.
+
+Each was forced once on four processors:
+
+| | Before | With the repairs, x86-64, i686 and the lock checker's |
+|---|---:|---:|
+| A mask swapped in place, 200 calls | 100 wrong | 0 |
+| SIGTERM during a tracer's stop, 100 times | 100 unseen | 0 |
+| SIGUSR1 behind a SIGCONT, 400 times, the window held open on x86-64 alone | 12 unseen | 0 |
+
+A tracer was killed 450 times on x86-64. No program died by SIGTRAP, and all 150 with `PTRACE_O_EXITKILL` were killed.
+
 ## Checks of the joined head
 
-Each ran once on the head that has every row of the table above but b3afc4b7a, on four processors with the disks in memory. With b3afc4b7a, c1c3c670b, the first two rows ran once more.
+Each ran once on the head that has the first eight rows of the table above but b3afc4b7a, on four processors with the disks in memory.
 
 | | x86-64 | i686 | Lock checker's, x86-64 |
 |---|---|---|---|
@@ -69,3 +92,23 @@ Each ran once on the head that has every row of the table above but b3afc4b7a, o
 | `execve` calls that fail after the guard | 810,013, 0 wrong | not run | 409,726, 0 wrong |
 
 The host tests `bkltimer`, `proc_ref`, `fd` and `process_timer` link there and pass, and `tap` and `vhost_net` with b3afc4b7a. Not run: a real wireless card, vhost-net in a guest, a desktop, the suites.
+
+The closed head, 98295ec1a, ran the short ones once more, and two of its own:
+
+| | Result |
+|---|---|
+| The three kernels link | yes |
+| 10,145 paths, on the three | 0 wrong |
+| Names and mounts raced, on the three; names on ext2, on two | right; 0 failed |
+| Timers and sleeps raced, on two | none lost, no report |
+| Writes and flushes of the two counted loads | 22 and 11; 4,997 and 2,187. The data repair adds one of each to the second |
+| `runtime` of ext2cut, seed 6315 | passes, 6,162 power cuts |
+| `/fb` beside the console, on the lock checker's | no report |
+| The host tests `ptrace` and `leave` | pass |
+
+The host tests `sched` and `exit` failed on this head, which nobody saw before its close. Both had a model of the loopback queue that the network's part had made out of date; the kernel was right. They are repaired in the version after, 1749d8663.
+
+| Kernel | SHA-256 |
+|---|---|
+| x86-64 | `728ef883d32911b9953b4dd95a7e08a293e1862c132c41060db1cffebfd983b3` |
+| i686 | `65273a8c1d5364594a2255c9684a981d90344403d06ee1daf1a8adf4815d0c99` |
