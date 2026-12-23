@@ -600,8 +600,8 @@ struct vfs_type {
      * users. */
     int file_locked;
     /* Nonzero for a type whose `read`, `readdir`, `readlink`, `getattr`,
-     * `open`, `release`, `hold` and `put` run without the big lock on a node
-     * the caller holds, into kernel buffers, each taking the lock itself
+     * `path`, `open`, `release`, `hold` and `put` run without the big lock on
+     * a node the caller holds, into kernel buffers, each taking the lock itself
      * for a step that needs it, as Linux's ext2 reads under the inode's own
      * lock alone; the file calls then run without it on the type's regular
      * files, directories and links. A type that sets it sets `file_locked`
@@ -2418,9 +2418,29 @@ int vfs_bind_holds(const void *node);
  * read a header, the type's error, or -ENOENT on a type without a `path`
  * operation, the synthetic types and mqueue, on the tmpfs of memfd_create,
  * which no path reaches, and through a bind for a node outside the tree
- * the bind shows.
+ * the bind shows. The caller holds the big lock, or asks by way of
+ * `vfs_node_path_unlocked`; may sleep.
  */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
+
+/**
+ * `vfs_node_path` for a caller without the big lock, on a mount and a node it
+ * holds that are not the KRFFS root's: the lock is taken for a type whose
+ * `path` needs it, one that does not set `reads_unlocked`, and not for a
+ * mount's root. A rename or a move of a mount meanwhile may give a path that
+ * never was, so the caller judges it by the walk sequence, read before the
+ * call (`vfs_seq_still`).
+ */
+int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
+
+/**
+ * The path of the caller's root from the root of the mount table, into `out`
+ * of `cap` bytes, for a caller without the big lock, which judges it as it
+ * does `vfs_node_path_unlocked`'s: "/" for a process with no root of its own.
+ * 0, or -1 for a root that cannot be held or named so, such as a directory
+ * below the root of a mount the cached walk does not stand on.
+ */
+int vfs_root_path_unlocked(char *out, uint32_t cap);
 
 struct vpath;
 /** The classification stored in a synthetic node, or NULL when `mnt` is not
