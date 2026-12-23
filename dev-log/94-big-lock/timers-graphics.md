@@ -3,14 +3,15 @@
 What the starts of six programs showed of three parts of the kernel, read on 23 December 2026 at f35a128555 beside Linux 6.18.67: a chapter for each fault of design, with what Linux has in its place, what suffers from it, the cure in steps and the proof. The programs that measured it are in `timers-graphics/`. [plan.md](plan.md) is the plan for the big lock, which these chapters join.
 
 * **Four faults of design. Three of them are one gap: no part of our kernel can own a timer or a piece of work for later.** So one interrupt asks everybody, all sleepers stand in one list, and one thread does all the late work of the display.
-* **The worst case is repaired on `later/no-port-poll`.** A machine without a serial port asks for a poll of that port every millisecond, for ever. In an idle guest that is 3,891 timer interrupts in 4 s; with the repair it is 92.
+* **Chapter 1 is cured but for its step e, on `later/timers`.** Each part of the kernel that has something to do later owns a timer, and work that may sleep has its queue. An idle guest without a USB controller asks no service and takes the big lock at no tick. Nothing of it has run on the LENOVO.
+* **The worst case was a machine without a serial port.** It asked for a poll of that port every millisecond, for ever. In an idle guest that is 3,891 timer interrupts in 4 s; with the repair it is 92.
 * **The two faults of the graphics show in no start.** The gap of Firefox and Chromium lies in the kernel's work before the window, not in the way to the graphics (chapter 3).
 
 **About the figures.** "LENOVO" is `bkl/tick` over 23 to 24 s with one start in it, and the three starts of `out.33-f35a12855`. The profile was on, and its share is not taken out of the price of an interrupt. Steam's start takes 2.67 s more of the kernel's time than on Linux, counted without the timer's interrupts, so chapters 1 and 2 come on top of that. All seconds here are processor time over four processors, not seconds until the picture.
 
 ## 1. No part of the kernel can own a timer
 
-**Ours.** A service has no timer. It has a function that is asked "in how many ticks do you need me?".
+**Ours, at f35a128555.** A service has no timer. It has a function that is asked "in how many ticks do you need me?".
 
 * `timer_service_ticks` (`kernel.c:710`) asks all 27 (`service_queries`) and keeps the smallest answer. An answer of 1 means "poll me in a millisecond".
 * The boot processor alone does this. When the time comes it does the clock's pass, wakes sleepers, runs the services with locks of their own (`timer_own_work`, 488), tries the big lock, runs the services under it (537) and asks all 27 again (`timer_hr_pass`, 371; `timer_service_event`, 754). If the lock is busy, it comes back in 1 ms.
@@ -53,14 +54,43 @@ Of an interrupt's time in Steam's run, 35% is the walk over sleepers (chapter 2)
 
 | Step | What | Expected in Steam's start, IDEA's |
 |---|---|---|
-| a | **10d3c3fe2, `later/no-port-poll`, finished.** No poll of a port that is not there. Stays right after the cure | 0.25 to 0.3 s, 0.3 to 0.4 s: polls a second times the price |
-| b | 455c4af5b, `later/event-pass`, finished. The clock's pass only when a tick may have gone by. **This only makes the fault cheaper**; it costs nothing and goes with e | under 0.1 s, a guess |
-| c | The timer object: a time in ns, a function, a processor; one tree for each processor with its own lock. `sys/lib/rbtree.c` is there, the scheduler uses it. Its first user is the old question to all, so no program sees a change | none |
-| d | The services move one by one, the busiest first: load and pressure, netlink, TCP with a timer for each connection, sound, then the rest. One that still needs the big lock gets a timer that wakes a thread | 0.1 s, 0.15 s, a guess: their 25% of what a leaves |
+| a | **Done, 10d3c3fe2.** No poll of a port that is not there. Stays right after the cure | 0.25 to 0.3 s, 0.3 to 0.4 s: polls a second times the price |
+| b | **Done, ef0b3fc2b.** The clock's pass only when a tick may have gone by. **This only makes the fault cheaper**; it costs nothing and goes with e | under 0.1 s, a guess |
+| c | **Done, d8e0766c5.** The timer object: a time in ns, a function, a processor; one tree for each processor with its own lock. `sys/lib/rbtree.c` is there, the scheduler uses it. Its first user is the old question to all, so no program sees a change | none |
+| d | **Done but for three, 6bc9ebb75 to 332a51766.** The services move one by one, the busiest first: load and pressure, netlink, TCP with a timer for each connection, sound, then the rest. One that still needs the big lock gets a timer that wakes a thread | 0.1 s, 0.15 s, a guess: their 25% of what a leaves |
 | e | The clock's pass belongs to the tick alone, once nobody counts in ticks | under 0.1 s, a guess |
-| f | A queue for work that may sleep, as Linux's `workqueue.c`. Chapter 4 and the kernel's threads need the same one, so it is written once | none |
+| f | **Done, 5278c0b36; nothing uses it yet.** A queue for work that may sleep, as Linux's `workqueue.c`. Chapter 4 and the kernel's threads need the same one, so it is written once | none |
 
 **What could break.** A timer set just as the interrupt reads the tree and lost; a function that runs while its owner is freed; a processor that goes idle with a timer in its tree; a step of the clock. **Proof,** minutes each in a guest: kernels with each of these faults put in on purpose, which the test must catch; the lock checker without a new report; the table above again. On the LENOVO, `bkl/tick` over one idle minute.
+
+### What the steps gave
+
+One guest each, KVM, 2 processors, once. Before is 05bfba52e, with the load, the network, the console and the small devices moved, and after is 2fd003c07, with all of them:
+
+| | Before | After |
+|---|---:|---:|
+| Idle, 5 s: runs of each service asked in turn | 99 | 0 |
+| Idle, 5 s: the big lock taken by a tick | 2 | 0 |
+| 2 s of sound: timer interrupts | 1,829 | 182 |
+| 2 s of sound: runs of its service | 3,411 | 120 |
+| 2 s of sound: played, ms | 1,978 | 1,978 |
+| 120 vblanks at 75 Hz: one each, ms | 13.314 | 13.334 |
+| 120 vblanks at 60 Hz: one each, ms | 16.663 | 16.664 |
+| A log line to a reader on another processor, ms | 0.471 | 0.667 |
+
+**The LENOVO before,** the installed f35a128555, one minute in which nobody used it: 71,557 timer interrupts, 68,447 of them between two ticks, and 1.8 s of processor time. The same minute is to be read on the next kernel.
+
+**What is still asked in turn:** the ATA drives' look, and the two services that look at the disk's requests, `block_lag` and `block_request`. They wait for a decision, since they stand beside the way to the disk. USB's look needs no big lock once `later/usb-lock` is joined.
+
+**Three faults of the new design, found by reading and forced once without the repair and with it:**
+
+| Fault | Without | With |
+|---|---|---|
+| The kernel heap runs short on i686, and its watch, now once a second, sees it late: TCP connections until one is refused, 10 ms apart (4fd176c37) | 73, with 128 MiB still in the cache | 132, the cache down to the 64 MiB it keeps |
+| The boot processor stands for 1 s, in a test kernel, while another's timers move the tick count: a sleep of 300 ms ends late by (c8eb2d677) | 763 ms | 11 ms |
+| A SACK range on a segment with data, whose answer waited for TCP's look at each tick, host test (2fd003c07) | nothing sent | the next hole sent at once |
+
+**The queue for work that may sleep,** by a self-test in a throwaway kernel, 4 processors, x86-64 and i686: from the queueing to the run 56 and 64 us; 16 works that sleep 100 ms each, all done after 101 and 102 ms; four threads that queue, delay, stop and free works for 3 s, 1.2 and 0.9 million turns, no work lost and none run twice at once. The lock checker reported the one fault made on purpose, a stop under a mutex that the work takes, and nothing else. `rach2/sys/proc/work.h` has the contract. In three respects it is less than Linux's: a queue has at most 16 threads, no thread is kept for work that memory waits for, and a work cannot be sent to a processor.
 
 ## 2. All sleepers stand in one list, under the one lock of all run queues
 
@@ -161,6 +191,9 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 
 * `port-poll.c` counts the timer's interrupts over 4 s, idle and beside one busy thread. At ef0b3fc2b, 10d3c3fe2 with 455c4af5b, a guest without a port makes 94 and 1,207, one with a port 139 and 1,209.
 * `sleepers.c` times a sleep of 200 us and a byte's way between two processors beside 0 to 3,000 threads asleep.
+* `services.c` goes through the services one stage at a time: an idle machine, 2 s of sound, the vblanks of two displays, POSIX timers and a reader of the kernel's log, with the rows of `bkl/tick` for each. Its guest has two processors, a second display (`rach2.vkms`) and an HD Audio codec that plays to nobody.
+* `short-heap.c` is the kernel heap that runs short, on i686 with 2 GiB and a read-only ext2 disk that holds `holes`, a file of 133 GiB with nothing in it.
+* `late.c` is the sleep beside a boot processor that stands. It needs a test kernel in which the tick of the thread named `stand` spins for a second, once, with interrupts off.
 * `lock-loads/` holds the guest of the lock checker's run. `guest.py KERNEL PROGRAMS LOG LOADS` boots a kernel of `make ARCH=x86_64 rach2-lockdep`; `init.c` runs the loads and prints the checker's state after each, and `merge.py LOG...` joins the orders of several guests in one graph and looks for a cycle. `netusb.c` talks TCP over three network cards and reads a USB stick that the host takes away and gives back. The other loads are `missing-pages.c` and `heap-cross.c` of `92-apps/start-faults/` on `task/6898`, `race.c`, `protect.c` and `short.c` of `92-apps/open-start/` on `task/6899`, each linked with `wraps.c` and `-Wl,--wrap=mount -Wl,--wrap=reboot`, and `swapvmamusl`.
 
 The checker's run on f35a12855 on x86-64, each load once in five guests: 127 classes, 355 orders, no cycle, and one report, `sleeping lock bcache_wb ... with interrupts off`, when the stick is pulled, which `later/usb-gone` cures. It did not cover writes to the stick, i686, the LENOVO's own drivers or a desktop.

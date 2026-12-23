@@ -272,7 +272,7 @@ The heap's one lock, `heap_lock`, is the same fault in `kmalloc` and `kfree`. It
 
 ### The order
 
-94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns, written on `later/timers`, and on one queue for work that may sleep, which follows there (#6898). 94-11 follows the sleepers' trees and holds up no other step.
+94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). 94-11 follows the sleepers' trees and holds up no other step.
 
 ## The proof
 
