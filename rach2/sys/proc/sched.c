@@ -3234,7 +3234,12 @@ static void cpu_timer_tick(process_t *p, int k, int counts, int signo)
  * process it interrupted too. An ACCOUNT_IDLE tick, one an idle wait
  * took, is charged to no one, although the process whose call is waiting
  * is still current. The tick goes into the process's times together with
- * its POSIX timers, under their lock (`ptimer_cpu_tick`).
+ * its POSIX timers, under their lock (`ptimer_cpu_tick`). A tick that finds
+ * a thread between the publication of its end (`exit_notify`) and its last
+ * switch is charged to no one either: a wait has its times by then and may
+ * have freed all of its record that no reference keeps, so no signal may be
+ * left on it, as Linux's run_posix_cpu_timers leaves a task with an
+ * exit_state alone (kernel/time/posix-cpu-timers.c:1477).
  */
 static void sched_account_one(struct percpu *cpu, int mode)
 {
@@ -3250,7 +3255,8 @@ static void sched_account_one(struct percpu *cpu, int mode)
         }
     }
     cpu->ticks_seq++;
-    if (!idle && current_proc) {
+    if (!idle && current_proc && current_proc->state != PROC_ZOMBIE &&
+        current_proc->state != PROC_UNUSED) {
         if (current_proc->tg) {
             cpu_timer_tick(current_proc, 0, user, SIGVTALRM);
             cpu_timer_tick(current_proc, 1, 1, SIGPROF);

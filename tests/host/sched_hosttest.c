@@ -1959,6 +1959,7 @@ static void nohz_accounting(void)
     k_memset(procs, 0, sizeof(procs));
     host_cpu = 0;
     current_proc = &procs[0];
+    current_proc->state = PROC_RUNNING;
     this_cpu()->idle_wait = 1;
     this_cpu()->tick_stop_period = 1;
     this_cpu()->tick_stopped = 1;
