@@ -121,7 +121,8 @@ void platform_mouse_init(void);
  * emptied. */
 void platform_mouse_resync(void);
 
-/** The platform's devices' work at each tick, from the timer handler. */
+/** The platform's disks' work at a tick, from the boot processor under the
+ * big lock, while a transfer of theirs waits (`ata_idle_ticks`). */
 void platform_tick(void);
 
 /**

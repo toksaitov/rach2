@@ -1448,6 +1448,11 @@ int klog_kept(void)
     return defer_head != defer_tail;
 }
 
+int klog_owed(void)
+{
+    return klog_kept() || net_owed_len != 0;
+}
+
 int klog_inside(void)
 {
     return klog_users != 0u;
