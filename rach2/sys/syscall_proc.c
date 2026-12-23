@@ -2214,6 +2214,7 @@ static int32_t exec_build(struct exec_state *s)
     int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
     uint8_t random16[16];
     intptr_t ehdr = 0;
+    int depth;
     int32_t rc;
 
     k_memset(&aux, 0, sizeof(aux));
@@ -2267,8 +2268,10 @@ static int32_t exec_build(struct exec_state *s)
     aux.egid = s->cred->egid;
     aux.secure = s->secure;
     krandom_bytes(random16, 16);
-    if (uimage_write(&s->args, s->argc, s->envc, &s->img, random16, &aux) != 0 ||
-        uimage_map(&s->args, s->mm->dir) != 0) {
+    depth = bkl_pause();
+    rc = uimage_write(&s->args, s->argc, s->envc, &s->img, random16, &aux);
+    bkl_resume(depth);
+    if (rc != 0 || uimage_map(&s->args, s->mm->dir) != 0) {
         return -ENOMEM;
     }
     s->mm->arg_start = s->args.arg_start;
@@ -2729,14 +2732,16 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
  * returns to the caller with its image and its descriptor table intact. The
- * vectors are of the caller's ABI, 4-byte pointers for an i386 call
+ * strings are copied and the new stack is written without the big lock
+ * (`bkl_pause`), since its frames are the workspace's alone until they are
+ * mapped. The vectors are of the caller's ABI, 4-byte pointers for an i386 call
  * (`exec_vec_get`). Returns 0 once the image is committed, with the return
  * frame at the new image's entry, or a negative errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
     char *name = NULL;
-    int how;
+    int how, depth;
     int32_t rc;
 
     rc = exec_name(s, c, &how, &name);
@@ -2756,7 +2761,9 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         rc = exec_link_name(s);
     }
     if (rc == 0) {
+        depth = bkl_pause();
         rc = exec_copy_args(s, c, name);
+        bkl_resume(depth);
     }
     path_buf_put(name);
     if (rc == 0) {
