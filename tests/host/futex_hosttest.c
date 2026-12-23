@@ -454,6 +454,18 @@ process_t *proc_named(uint32_t pid)
     return get_process(pid);
 }
 
+/** `proc_named` with a reference, which the model does not count. */
+process_t *proc_named_ref(uint32_t pid)
+{
+    return proc_named(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /** PID namespaces are the initial namespace in this model. */
 uint32_t pid_seen_by(const process_t *viewer, uint32_t kid)
 {

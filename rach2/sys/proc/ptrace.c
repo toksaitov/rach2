@@ -244,14 +244,17 @@ void ptrace_return_stops(void)
 static void tracer_info(struct k_siginfo *info)
 {
     process_t *self = current_proc;
-    const process_t *tracer = self->tracer ? get_process(self->tracer) : NULL;
+    const process_t *tracer;
 
     k_memset(info, 0, sizeof(*info));
     info->code = SI_USER;
+    rcu_read_lock();
+    tracer = self->tracer ? get_process(self->tracer) : NULL;
     if (tracer) {
         info->pid = pid_seen_by(self, self->tracer);
         info->uid = ns_uid_from_kernel(proc_userns(self), proc_ruid(tracer));
     }
+    rcu_read_unlock();
 }
 
 int ptrace_signal_stop(int signo, struct k_siginfo *info)
@@ -467,18 +470,20 @@ void ptrace_exec(uint32_t old_tid)
 
 void ptrace_exit_notify(process_t *p)
 {
-    process_t *tracer = get_process(p->tracer);
+    process_t *tracer;
     struct k_siginfo info;
 
-    if (!(p->ptrace & PT_TRACED) || tracer == NULL) {
-        return;
+    rcu_read_lock();
+    tracer = get_process(p->tracer);
+    if ((p->ptrace & PT_TRACED) && tracer != NULL) {
+        proc_child_info(p, tracer, &info);
+        if (p->pid != p->tgid || p->tg->live != 0 || p->parent_pid != p->tracer ||
+            proc_child_signal(p, tracer)) {
+            signal_post_info(tracer, SIGCHLD, &info);
+        }
+        wq_wake_all(&tracer->tg->chld);
     }
-    proc_child_info(p, tracer, &info);
-    if (p->pid != p->tgid || p->tg->live != 0 || p->parent_pid != p->tracer ||
-        proc_child_signal(p, tracer)) {
-        signal_post_info(tracer, SIGCHLD, &info);
-    }
-    wq_wake_all(&tracer->tg->chld);
+    rcu_read_unlock();
 }
 
 /**
@@ -489,17 +494,19 @@ void ptrace_exit_notify(process_t *p)
  */
 static void ptrace_parent_notify(process_t *t)
 {
-    process_t *parent = get_process(t->parent_pid);
+    process_t *parent;
     struct k_siginfo info;
 
-    if (parent == NULL) {
-        return;
+    rcu_read_lock();
+    parent = get_process(t->parent_pid);
+    if (parent != NULL) {
+        proc_child_info(t, parent, &info);
+        if (proc_child_signal(t, parent)) {
+            signal_post_info(parent, SIGCHLD, &info);
+        }
+        wq_wake_all(&parent->tg->chld);
     }
-    proc_child_info(t, parent, &info);
-    if (proc_child_signal(t, parent)) {
-        signal_post_info(parent, SIGCHLD, &info);
-    }
-    wq_wake_all(&parent->tg->chld);
+    rcu_read_unlock();
 }
 
 /**
@@ -568,22 +575,37 @@ void ptrace_exit_release(process_t *t)
     ptrace_detach(t, 0);
 }
 
+/** The first tracee of the process `tgid`, with a reference, or NULL. */
+static process_t *first_tracee(uint32_t tgid)
+{
+    process_t *t;
+    uint32_t flags = tasklist_read_lock();
+
+    for (t = proc_tracees(tgid); t; t = t->tracer_link.next) {
+        if ((t->ptrace & PT_TRACED) && t->tracer == tgid) {
+            proc_ref_get(t);
+            break;
+        }
+    }
+    tasklist_read_unlock(flags);
+    return t;
+}
+
+/** A detach takes the tracee off the chain, so the first is each time the
+ * next. */
 void ptrace_tracer_gone(uint32_t tgid)
 {
-    process_t *t, *next;
+    process_t *t;
     struct k_siginfo info;
 
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    for (t = proc_tracees(tgid); t; t = next) {
-        next = t->tracer_link.next;
-        if (!(t->ptrace & PT_TRACED) || t->tracer != tgid) {
-            continue;
-        }
+    while ((t = first_tracee(tgid)) != NULL) {
         if (t->ptrace_opts & PTRACE_O_EXITKILL) {
             signal_post_thread(t, SIGKILL, &info);
         }
         ptrace_detach(t, 0);
+        proc_ref_put(t);
     }
 }
 
@@ -684,9 +706,11 @@ static int group_privileged(const struct tgroup *tg, const process_t *covered)
 
 int ptrace_tracer_privileged(const process_t *t)
 {
-    const process_t *tracer = get_process(t->tracer);
+    process_t *tracer = get_process_ref(t->tracer);
+    int privileged = tracer != NULL && group_privileged(tracer->tg, NULL);
 
-    return tracer != NULL && group_privileged(tracer->tg, NULL);
+    proc_ref_put(tracer);
+    return privileged;
 }
 
 /**
@@ -751,14 +775,18 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
  */
 static int ptrace_traceme(void)
 {
-    process_t *parent = get_process(current_proc->parent_pid);
-    uint32_t flags;
+    process_t *parent = get_process_ref(current_proc->parent_pid);
+    uint32_t flags, tgid = 0;
 
-    if ((current_proc->ptrace & PT_TRACED) || parent == NULL ||
-        !group_privileged(parent->tg, current_proc)) {
+    if (!(current_proc->ptrace & PT_TRACED) && parent != NULL &&
+        group_privileged(parent->tg, current_proc)) {
+        tgid = parent->tgid;
+    }
+    proc_ref_put(parent);
+    if (tgid == 0) {
         return -EPERM;
     }
-    proc_set_tracer(current_proc, parent->tgid);
+    proc_set_tracer(current_proc, tgid);
     flags = signal_state_lock();
     current_proc->ptrace_opts = 0;
     current_proc->ptrace_exit_seen = 0;
@@ -1093,18 +1121,13 @@ static long ptrace_stopped(process_t *t, long request, uintptr_t addr, unsigned 
     }
 }
 
-/** Serve an infrequent tracing-link request or KILL with the big lock
- * held. `pid` is in the caller's PID namespace. */
-static long ptrace_locked(long request, uint32_t pid, unsigned long data)
+/** Serve an infrequent tracing-link request or KILL for the thread `t`, NULL
+ * for none, which the caller holds, with the big lock held. */
+static long ptrace_link(process_t *t, long request, unsigned long data)
 {
-    process_t *t;
     struct k_siginfo info;
     uint32_t flags;
 
-    if (request == PTRACE_TRACEME) {
-        return ptrace_traceme();
-    }
-    t = proc_named(pid);
     if (!t || t->state == PROC_UNUSED || t->state == PROC_ZOMBIE) {
         return -ESRCH;
     }
@@ -1129,6 +1152,22 @@ static long ptrace_locked(long request, uint32_t pid, unsigned long data)
     }
     ptrace_detach(t, (int)data);
     return 0;
+}
+
+/** `ptrace_link` for the thread `pid` in the caller's PID namespace, and
+ * PTRACE_TRACEME, with the big lock held. */
+static long ptrace_locked(long request, uint32_t pid, unsigned long data)
+{
+    process_t *t;
+    long rc;
+
+    if (request == PTRACE_TRACEME) {
+        return ptrace_traceme();
+    }
+    t = proc_named_ref(pid);
+    rc = ptrace_link(t, request, data);
+    proc_ref_put(t);
+    return rc;
 }
 
 /** Find the caller's `pid` and hold its record, returning its kernel id

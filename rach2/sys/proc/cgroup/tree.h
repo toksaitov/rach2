@@ -72,9 +72,13 @@ int cgroup_path(struct cgroup *group, struct cgroup *root, char *buf, uint32_t c
 int cgroup_live(const struct process *thread);
 
 /** The first live thread (`cgroup_live`) of the process of `p`, or NULL
- * after its last exit. The caller holds the big lock or the list lock, which
- * keeps the thread. */
+ * after its last exit. The caller holds the list lock or is in a read section
+ * of RCU, which keeps the thread. */
 struct process *cgroup_live_thread(const struct process *p);
+
+/** `cgroup_live_thread` with a reference, which the caller drops with
+ * `proc_ref_put`. The caller keeps `p`. */
+struct process *cgroup_live_thread_ref(const struct process *p);
 
 /** Move all live threads in the target process. The caller checks access. */
 int cgroup_move(struct cgroup *to, struct process *thread);

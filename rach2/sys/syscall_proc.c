@@ -44,6 +44,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "lib/rcu.h"
 #include "fs/fuse/device.h"
 #include "fs/overlay/overlay.h"
 #include "fs/fd.h"
@@ -2924,9 +2925,14 @@ static wait_queue_t vfork_wq;
  * its parent go or is gone, or the parent has SIGKILL pending. */
 static int vfork_done(void *arg)
 {
-    const process_t *child = get_process(*(const uint32_t *)arg);
+    const process_t *child;
+    int done;
 
-    return child == NULL || !child->vfork_waiting ||
+    rcu_read_lock();
+    child = get_process(*(const uint32_t *)arg);
+    done = child == NULL || !child->vfork_waiting;
+    rcu_read_unlock();
+    return done ||
            ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
@@ -4162,14 +4168,21 @@ static int wait_hold(struct wait_report *r, process_t *p, int take, int options)
 static void wait_take(const struct wait_report *r)
 {
     process_t *p = r->p;
+    uint32_t flags;
+    int there;
 
     if (r->take == WAIT_REAP) {
         wait_reap(p);
     } else if (r->take == WAIT_FREE) {
         proc_thread_fold(p);
         proc_release(p);
-    } else if (r->take == WAIT_SEEN && get_process(r->pid) == p) {
-        ptrace_exit_release(p);
+    } else if (r->take == WAIT_SEEN) {
+        flags = tasklist_read_lock();
+        there = get_process(r->pid) == p;
+        tasklist_read_unlock(flags);
+        if (there) {
+            ptrace_exit_release(p);
+        }
     }
 }
 
@@ -4614,6 +4627,9 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
     bkl_enter();
     rc = pidfd_lookup((int)fd, &named, nonblock);
     *id = rc == 0 && named ? named->pid : 0;
+    if (rc == 0) {
+        proc_ref_put(named);
+    }
     bkl_exit();
     if (rc == 0 && *id == 0) {
         rc = -ECHILD;
@@ -5156,7 +5172,7 @@ static void sig_job_control(process_t *target, int signo)
         sig_discard(target, SIG_STOPS);
         if (tg->stop) {
             struct k_siginfo child;
-            process_t *parent = get_process(tg->leader->parent_pid);
+            process_t *parent;
 
             tg->stop = 0;
             tgroup_for_each(t, tg)
@@ -5167,6 +5183,8 @@ static void sig_job_control(process_t *target, int signo)
                 }
             }
             tg->leader->jc_status = 0xffff; /* WIFCONTINUED */
+            rcu_read_lock();
+            parent = get_process(tg->leader->parent_pid);
             if (parent) {
                 k_memset(&child, 0, sizeof(child));
                 child.code = CLD_CONTINUED;
@@ -5176,6 +5194,7 @@ static void sig_job_control(process_t *target, int signo)
                 signal_post_info(parent, SIGCHLD, &child);
                 wq_wake_all(&parent->tg->chld);
             }
+            rcu_read_unlock();
         }
         ptrace_group_change(tg);
     } else if (signo == SIGKILL) {
@@ -6027,20 +6046,14 @@ static process_t *sig_target_get(int pid, int *locked)
         bkl_enter();
         *locked = 1;
     }
-    t = proc_named((uint32_t)pid);
-    if (t != NULL) {
-        proc_ref_get(t);
-    }
-    return t;
+    return proc_named_ref((uint32_t)pid);
 }
 
 /** Drop the reference `sig_target_get` gave to `t`, which may be NULL, and
  * the big lock when `locked` says it took it. */
 static void sig_target_put(process_t *t, int locked)
 {
-    if (t != NULL) {
-        proc_ref_put(t);
-    }
+    proc_ref_put(t);
     if (locked) {
         bkl_exit();
     }
@@ -6399,6 +6412,7 @@ long sys_pidfd_send_signal(isr_params_t *params)
             signal_post_info(target, signo, &info);
         }
     }
+    proc_ref_put(target);
 out:
     pidfd_ref_put(&ref);
     return rc;
@@ -7006,6 +7020,7 @@ static void sig_group_stop(int signo)
     tg->leader->jc_status = (uint32_t)(((signo & 0xff) << 8) | 0x7f);
     ptrace_group_change(tg);
     sig_irq_restore(flags);
+    rcu_read_lock();
     parent = get_process(tg->leader->parent_pid);
     if (parent) {
         struct k_siginfo child;
@@ -7018,6 +7033,7 @@ static void sig_group_stop(int signo)
         signal_post_info(parent, SIGCHLD, &child);
         wq_wake_all(&parent->tg->chld);
     }
+    rcu_read_unlock();
 }
 
 /**
@@ -7666,22 +7682,19 @@ long sys_gettid(isr_params_t *params)
 }
 
 /** The `pgrp_serial` of the process group `pgid` in the session `sid`,
- * which a member has, or 0 when the session has no such group. */
+ * which a member has, or 0 when the session has no such group. The caller
+ * holds the list lock. */
 static uint64_t pgrp_serial_in_session(uint32_t pgid, uint32_t sid)
 {
     const process_t *p;
-    uint32_t flags = tasklist_read_lock();
-    uint64_t serial = 0;
 
     pgrp_for_each(p, pgid)
     {
         if (p->sid == sid) {
-            serial = p->pgrp_serial;
-            break;
+            return p->pgrp_serial;
         }
     }
-    tasklist_read_unlock(flags);
-    return serial;
+    return 0;
 }
 
 /**
@@ -7698,23 +7711,67 @@ static uint64_t pgrp_serial_in_session(uint32_t pgid, uint32_t sid)
  * from one (`tty_detached` in tgroup.h). The session has a scheduling group
  * of its own, into which every thread of the caller's process moves
  * (`autogroup_setsid`), as Linux's ksys_setsid calls
- * sched_autogroup_create_attach (kernel/sys.c:1252).
+ * sched_autogroup_create_attach (kernel/sys.c:1252). The check and the
+ * change are one hold of the list lock, as there.
  */
 long sys_setsid(isr_params_t *params)
 {
+    uint32_t flags;
+    int held;
+
     (void)params;
 
     if (!current_proc) {
         return -ESRCH;
     }
-    if (proc_group_held(current_proc->tgid, 0, 1, NULL)) {
+    flags = tasklist_write_lock();
+    held = proc_group_held(current_proc->tgid, 0, 1);
+    if (!held) {
+        proc_set_group_all(current_proc->tg, current_proc->tgid, current_proc->tgid,
+                           current_proc->tg->serial);
+        current_proc->tg->tty_detached = 0;
+    }
+    tasklist_write_unlock(flags);
+    if (held) {
         return -EPERM;
     }
-    proc_set_group_all(current_proc->tg, current_proc->tgid, current_proc->tgid,
-                       current_proc->tg->serial);
-    current_proc->tg->tty_detached = 0;
     autogroup_setsid(current_proc);
     return (int32_t)pid_seen(current_proc->tgid);
+}
+
+/** Move the process of `target`, NULL for none, to the process group
+ * `pgid`, 0 for one of its own, for the caller: what `sys_setpgid` returns.
+ * The caller holds the list lock to write. */
+static int32_t setpgid_locked(process_t *target, uint32_t pgid)
+{
+    uint64_t serial;
+
+    if (!target || target->state == PROC_UNUSED || target->tg->live == 0) {
+        return -ESRCH;
+    }
+    if (target->tg != current_proc->tg) {
+        if (target->parent_pid != current_proc->tgid) {
+            return -ESRCH;
+        }
+        if (target->sid != current_proc->sid) {
+            return -EPERM;
+        }
+        if (target->tg->execed) {
+            return -EACCES;
+        }
+    }
+    if (target->sid == target->tgid) {
+        return -EPERM;
+    }
+    if (pgid == 0) {
+        pgid = target->tgid;
+    }
+    serial = pgid == target->tgid ? target->tg->serial : pgrp_serial_in_session(pgid, target->sid);
+    if (serial == 0) {
+        return -EPERM;
+    }
+    proc_set_group_all(target->tg, target->sid, pgid, serial);
+    return 0;
 }
 
 /**
@@ -7730,14 +7787,15 @@ long sys_setsid(isr_params_t *params)
  * the target takes that group's lifetime of the id. Returns 0;
  * -EINVAL for a negative pgid, -EPERM for a pgid the caller cannot see, and
  * -ESRCH for no such process. A child that has successfully executed a new
- * image cannot be moved by its parent; the call returns -EACCES.
+ * image cannot be moved by its parent; the call returns -EACCES. The checks
+ * and the change are one hold of the list lock, as in Linux's setpgid.
  */
 long sys_setpgid(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     int pgid = (int)SC_ARG(params, 1);
-    process_t *target;
-    uint64_t serial;
+    uint32_t flags;
+    int32_t rc;
 
     if (!current_proc) {
         return -ESRCH;
@@ -7751,42 +7809,27 @@ long sys_setpgid(isr_params_t *params)
             return -EPERM;
         }
     }
-    target = (pid == 0) ? current_proc : proc_named((uint32_t)pid);
-    if (!target || target->state == PROC_UNUSED || target->tg->live == 0) {
-        return -ESRCH;
-    }
-    if (target->tg != current_proc->tg && target->parent_pid != current_proc->tgid) {
-        return -ESRCH;
-    }
-    if (target->tg != current_proc->tg && target->sid != current_proc->sid) {
-        return -EPERM;
-    }
-    if (target->tg != current_proc->tg && target->tg->execed) {
-        return -EACCES;
-    }
-    if (target->sid == target->tgid) {
-        return -EPERM;
-    }
-    if (pgid == 0) {
-        pgid = (int)target->tgid;
-    }
-    serial = (uint32_t)pgid == target->tgid ? target->tg->serial
-                                            : pgrp_serial_in_session((uint32_t)pgid, target->sid);
-    if (serial == 0) {
-        return -EPERM;
-    }
-    proc_set_group_all(target->tg, target->sid, (uint32_t)pgid, serial);
-    return 0;
+    flags = tasklist_write_lock();
+    rc = setpgid_locked(pid == 0 ? current_proc : proc_named((uint32_t)pid), (uint32_t)pgid);
+    tasklist_write_unlock(flags);
+    return rc;
 }
 
-/** Resolve a getpgid/getsid target: the caller for pid 0, else the named
- * process, or NULL for none. */
-static process_t *pgrp_target(int pid)
+/** The process group of the process the caller names `pid`, 0 for itself, or
+ * its session when `session` is nonzero, as the caller sees it, for getpgid
+ * and getsid; -ESRCH for no such process. */
+static int32_t pgrp_of(int pid, int session)
 {
-    if (pid == 0) {
-        return current_proc;
+    const process_t *p;
+    int32_t id = -ESRCH;
+
+    rcu_read_lock();
+    p = pid == 0 ? current_proc : proc_named((uint32_t)pid);
+    if (p) {
+        id = (int32_t)pid_seen(session ? p->sid : p->pgid);
     }
-    return proc_named((uint32_t)pid);
+    rcu_read_unlock();
+    return id;
 }
 
 /**
@@ -7796,17 +7839,13 @@ static process_t *pgrp_target(int pid)
 long sys_getpgid(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0), taken;
-    process_t *target;
-    long r = -ESRCH;
+    long r;
 
     if (!current_proc) {
         return -ESRCH;
     }
     taken = ids_lock(pid != 0);
-    target = pgrp_target(pid);
-    if (target) {
-        r = (int32_t)pid_seen(target->pgid);
-    }
+    r = pgrp_of(pid, 0);
     ids_unlock(taken);
     return r;
 }
@@ -7829,17 +7868,13 @@ long sys_getpgrp(isr_params_t *params)
 long sys_getsid(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0), taken;
-    process_t *target;
-    long r = -ESRCH;
+    long r;
 
     if (!current_proc) {
         return -ESRCH;
     }
     taken = ids_lock(pid != 0);
-    target = pgrp_target(pid);
-    if (target) {
-        r = (int32_t)pid_seen(target->sid);
-    }
+    r = pgrp_of(pid, 1);
     ids_unlock(taken);
     return r;
 }
@@ -8417,7 +8452,8 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
  * started, or to one with CAP_SYS_RESOURCE in its user namespace. A zombie
  * counts until it is reaped, since its record
  * keeps its limits and its thread group until then, as a Linux zombie keeps
- * its `signal_struct`. Returns 0, -ESRCH for a pid the caller's PID
+ * its `signal_struct`. Returns 0, with a reference to the process that the
+ * caller drops with `proc_ref_put`, -ESRCH for a pid the caller's PID
  * namespace does not show or no record has, or -EPERM.
  */
 static int rlimit_target(uint32_t pid, process_t **out)
@@ -8426,23 +8462,25 @@ static int rlimit_target(uint32_t pid, process_t **out)
     process_t *p;
     int own;
 
-    *out = current_proc;
+    *out = NULL;
     if (pid == 0) {
+        proc_ref_get(current_proc);
+        *out = current_proc;
         return 0;
     }
-    pid = pid_named(pid);
-    if (pid == current_proc->tgid) {
-        return 0;
-    }
-    p = pid != 0 ? get_process(pid) : NULL;
+    p = proc_named_ref(pid);
     if (!p || p->state == PROC_UNUSED) {
+        proc_ref_put(p);
         return -ESRCH;
     }
     rcu_read_lock();
     c = proc_cred(p);
-    own = c->userns == me->userns && cred_ids_all(c, me->ruid, me->rgid);
+    own = p->pid == current_proc->tgid ||
+          (c->userns == me->userns && cred_ids_all(c, me->ruid, me->rgid));
+    own = own || ns_capable(current_proc, c->userns, CAP_SYS_RESOURCE);
     rcu_read_unlock();
-    if (!own && !ns_capable(current_proc, proc_userns(p), CAP_SYS_RESOURCE)) {
+    if (!own) {
+        proc_ref_put(p);
         return -EPERM;
     }
     *out = p;
@@ -8562,6 +8600,7 @@ long sys_prlimit64(isr_params_t *params)
         return rc;
     }
     if (resource >= RLIM_NLIMITS) {
+        proc_ref_put(p);
         return -EINVAL;
     }
     rlimit_for(p, resource, &cur, &max);
@@ -8570,6 +8609,7 @@ long sys_prlimit64(isr_params_t *params)
     if (newp) {
         rc = rlimit_set(p, resource, rlimit_from64(in[0]), rlimit_from64(in[1]));
     }
+    proc_ref_put(p);
     if (oldp && copy_to_user((void __user *)oldp, out, sizeof(out)) != 0) {
         return -EFAULT;
     }
@@ -11043,14 +11083,17 @@ static uint64_t cpu_online_mask(void)
 
 /**
  * The process a scheduling call names: the caller for pid 0, otherwise the
- * process with that pid, zombies included as Linux includes them, or NULL.
+ * process with that pid, zombies included as Linux includes them, or NULL. It
+ * comes with a reference, which the caller drops with `proc_ref_put`, as
+ * Linux's find_get_task gives one.
  */
 static process_t *sched_target(int pid)
 {
     if (pid == 0) {
+        proc_ref_get(current_proc);
         return current_proc;
     }
-    return proc_named((uint32_t)pid);
+    return proc_named_ref((uint32_t)pid);
 }
 
 /**
@@ -11328,7 +11371,7 @@ static int32_t sched_apply(process_t *p, const struct sched_req *a)
 static int32_t sched_set(int pid, int policy, const void __user *uparam)
 {
     struct sched_req a;
-    int32_t priority;
+    int32_t priority, rc;
     process_t *p;
 
     if (!uparam || pid < 0) {
@@ -11350,7 +11393,9 @@ static int32_t sched_set(int pid, int policy, const void __user *uparam)
     a.priority = (uint32_t)priority;
     a.nice = p->nice;
     a.runtime = p->sched_slice;
-    return sched_apply(p, &a);
+    rc = sched_apply(p, &a);
+    proc_ref_put(p);
+    return rc;
 }
 
 /** sched_setscheduler takes pid, policy and the struct sched_param; see
@@ -11476,6 +11521,7 @@ long sys_sched_setattr(isr_params_t *params)
         sched_get_params(p, &k);
     }
     if ((k.sched_flags >> 32) != 0) {
+        proc_ref_put(p);
         return -EINVAL; /* no flag Linux knows is there */
     }
     a.policy = (k.sched_flags & SCHED_FLAG_KEEP_POLICY) ? -1 : (int)k.sched_policy;
@@ -11485,7 +11531,9 @@ long sys_sched_setattr(isr_params_t *params)
     a.runtime = k.sched_runtime;
     a.deadline = k.sched_deadline;
     a.period = k.sched_period;
-    return sched_apply(p, &a);
+    rc = sched_apply(p, &a);
+    proc_ref_put(p);
+    return rc;
 }
 
 /**
@@ -11519,6 +11567,7 @@ long sys_sched_getattr(isr_params_t *params)
         k.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
     }
     sched_get_params(p, &k);
+    proc_ref_put(p);
     k.sched_flags &= SCHED_FLAG_ALL;
     k.size = usize < SCHED_ATTR_SIZE_VER1 ? usize : SCHED_ATTR_SIZE_VER1;
     if (!user_span_ok(uattr, usize) || copy_to_user((void __user *)uattr, &k, k.size) != 0) {
@@ -11535,6 +11584,7 @@ long sys_sched_getscheduler(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     process_t *p;
+    long policy;
 
     if (pid < 0) {
         return -EINVAL;
@@ -11543,7 +11593,9 @@ long sys_sched_getscheduler(isr_params_t *params)
     if (!p) {
         return -ESRCH;
     }
-    return (long)p->sched_policy | (p->sched_reset ? SCHED_RESET_ON_FORK : 0);
+    policy = (long)p->sched_policy | (p->sched_reset ? SCHED_RESET_ON_FORK : 0);
+    proc_ref_put(p);
+    return policy;
 }
 
 /**
@@ -11556,19 +11608,18 @@ long sys_sched_getparam(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     void __user *uparam = (void __user *)SC_ARG(params, 1);
-    int32_t priority = 0;
+    int32_t priority;
+    process_t *p;
 
     if (!uparam || pid < 0) {
         return -EINVAL;
     }
-    {
-        process_t *p = sched_target(pid);
-
-        if (!p) {
-            return -ESRCH;
-        }
-        priority = p->rt_priority;
+    p = sched_target(pid);
+    if (!p) {
+        return -ESRCH;
     }
+    priority = p->rt_priority;
+    proc_ref_put(p);
     return copy_to_user(uparam, &priority, sizeof(priority)) != 0 ? -EFAULT : 0;
 }
 
@@ -11627,6 +11678,7 @@ long sys_sched_rr_get_interval(isr_params_t *params)
         return -ESRCH;
     }
     ns = sched_rr_interval_ns(p);
+    proc_ref_put(p);
     slice.tv_sec = (long)tick_div64(ns, 1000000000u, &rem);
     slice.tv_nsec = (long)rem;
     if (copy_to_user((void __user *)SC_ARG(params, 1), &slice, sizeof(slice)) != 0) {
@@ -11661,6 +11713,7 @@ long sys_sched_getaffinity(isr_params_t *params)
         return -ESRCH;
     }
     mask = p->affinity & cpu_online_mask();
+    proc_ref_put(p);
     if (copy_to_user((void __user *)SC_ARG(params, 2), &mask, bytes) != 0) {
         return -EFAULT;
     }
@@ -11997,6 +12050,7 @@ long sys_sched_setaffinity(isr_params_t *params)
     unsigned long len = SC_ARG(params, 1);
     uint64_t mask = 0;
     process_t *p;
+    int32_t rc = 0;
 
     if (len > cpu_mask_bytes()) {
         len = cpu_mask_bytes();
@@ -12008,18 +12062,18 @@ long sys_sched_setaffinity(isr_params_t *params)
     if (!p) {
         return -ESRCH;
     }
-    if (!sched_may_change(p)) {
-        return -EPERM;
-    }
     mask &= cpu_online_mask();
-    if (p->sched_policy == SCHED_DEADLINE && mask != cpu_online_mask()) {
-        return -EBUSY; /* Linux's dl_task_check_affinity */
+    if (!sched_may_change(p)) {
+        rc = -EPERM;
+    } else if (p->sched_policy == SCHED_DEADLINE && mask != cpu_online_mask()) {
+        rc = -EBUSY; /* Linux's dl_task_check_affinity */
+    } else if (mask == 0) {
+        rc = -EINVAL;
+    } else {
+        sched_set_affinity(p, mask);
     }
-    if (mask == 0) {
-        return -EINVAL;
-    }
-    sched_set_affinity(p, mask);
-    return 0;
+    proc_ref_put(p);
+    return rc;
 }
 
 /* The prctl options this kernel has; every other is EINVAL, as Linux returns
@@ -12494,6 +12548,31 @@ static int32_t cap_pid_in(uintptr_t uhdr, int32_t *pid)
     return 0;
 }
 
+/** The capability sets of the thread `pid` names, the caller for 0, as the
+ * two words of each in `d`, read from one record of its credentials; 0, or
+ * -ESRCH for a pid that names no thread. */
+static int32_t cap_read(uint32_t pid, struct cap_data *d)
+{
+    const process_t *p;
+    const struct cred *c;
+    int32_t rc = -ESRCH;
+    uint32_t i;
+
+    rcu_read_lock();
+    p = pid == 0 ? current_proc : proc_named(pid);
+    if (p && p->state != PROC_UNUSED) {
+        c = proc_cred(p);
+        for (i = 0; i < 2; i++) {
+            d[i].permitted = cred_cap_prm(c, i);
+            d[i].effective = cred_cap_eff(c, i);
+            d[i].inheritable = c->cap_inh[i];
+        }
+        rc = 0;
+    }
+    rcu_read_unlock();
+    return rc;
+}
+
 /**
  * capget takes header and the sets' words.
  *
@@ -12509,7 +12588,6 @@ static int32_t cap_pid_in(uintptr_t uhdr, int32_t *pid)
 long sys_capget(isr_params_t *params)
 {
     struct cap_data d[2];
-    const process_t *p = current_proc;
     uint32_t words;
     int32_t pid;
     int32_t rc = cap_version_in(SC_ARG(params, 0), &words);
@@ -12524,21 +12602,11 @@ long sys_capget(isr_params_t *params)
     if (pid < 0) {
         return -EINVAL;
     }
-    if (pid != 0) {
-        p = proc_named((uint32_t)pid);
-        if (!p || p->state == PROC_UNUSED) {
-            return -ESRCH;
-        }
-    }
     k_memset(d, 0, sizeof(d));
-    d[0].effective = cap_eff_word(p, 0);
-    d[1].effective = cap_eff_word(p, 1);
-    d[0].permitted = cap_word(p, 0);
-    d[1].permitted = cap_word(p, 1);
-    rcu_read_lock();
-    d[0].inheritable = proc_cred(p)->cap_inh[0];
-    d[1].inheritable = proc_cred(p)->cap_inh[1];
-    rcu_read_unlock();
+    rc = cap_read((uint32_t)pid, d);
+    if (rc != 0) {
+        return rc;
+    }
     if (copy_to_user((void __user *)SC_ARG(params, 1), d, words * sizeof(d[0])) != 0) {
         return -EFAULT;
     }

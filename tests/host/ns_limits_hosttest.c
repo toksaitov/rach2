@@ -295,6 +295,18 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+/** No row walks the process list. */
+uint32_t tasklist_write_lock(void)
+{
+    return 0;
+}
+
+/** No row walks the process list. */
+void tasklist_write_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /* What runs while a remount waits for another: another process's call,
  * set by a row, else the other remount's end. */
 static void (*while_waiting)(void);
@@ -372,12 +384,11 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
 
 int pid_max = PID_MAX_LIMIT;
 
-int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone)
+int proc_group_held(uint32_t id, int sessions, int unused)
 {
     (void)id;
     (void)sessions;
     (void)unused;
-    (void)gone;
     return 0;
 }
 

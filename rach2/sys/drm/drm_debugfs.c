@@ -229,6 +229,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
     /* The list is newest first, and Linux shows the oldest first. */
     for (i = count; i > 0; i--) {
         const process_t *p;
+        uint32_t euid = 0;
         char comm[16];
         int minor;
 
@@ -236,13 +237,16 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
         for (k = 1; k < i; k++) {
             f = f->dev_next;
         }
+        rcu_read_lock();
         p = get_process(f->pid);
         if (p) {
             k_memcpy(comm, p->comm, sizeof(comm) - 1u);
             comm[sizeof(comm) - 1u] = '\0';
+            euid = proc_cred(p)->euid;
         } else {
             k_strncpy(comm, "<unknown>", sizeof(comm));
         }
+        rcu_read_unlock();
         minor = f->minor_type == DRM_MINOR_RENDER ? DRM_MINOR_RENDER_BASE + dev->index : dev->index;
         emit_pad(&e, comm, 20);
         emit_str(&e, " ");
@@ -251,7 +255,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
         emit_d(&e, minor, 3, 0);
         emit_str(&e, drm_is_current_master(f) ? "   y" : "   n");
         emit_str(&e, f->authenticated ? "    y " : "    n ");
-        emit_d(&e, p ? (int32_t)proc_cred(p)->euid : 0, 5, 0);
+        emit_d(&e, (int32_t)euid, 5, 0);
         emit_str(&e, " ");
         emit_u(&e, f->magic, 10);
         emit_str(&e, "\n");

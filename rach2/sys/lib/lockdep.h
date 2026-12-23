@@ -131,6 +131,25 @@ int lockdep_is_held(const struct lockdep_map *map);
  * `map` (`lockdep_assert_held`, include/linux/lockdep.h:285). */
 void lockdep_assert_held_map(const struct lockdep_map *map);
 
+/** Note that the running context enters a read section of RCU
+ * (`rcu_read_lock`), which may be inside another, or leaves one. */
+void lockdep_rcu_enter(void);
+void lockdep_rcu_exit(void);
+
+/** Report, once for each site, a service point at `ip`, a quiescent state,
+ * inside a read section of RCU; `lockdep_might_sleep` and `lockdep_switch`
+ * report a sleep in one (`rcu_sleep_check`, include/linux/rcupdate.h). */
+void lockdep_rcu_quiet(uintptr_t ip);
+
+/** Report, once for each `ip`, a caller there that does not hold the lock of
+ * `map`, for a function that names its own caller. */
+void lockdep_assert_held_ip(const struct lockdep_map *map, uintptr_t ip);
+
+/** Report, once for each `ip`, a caller there that is in no read section of
+ * RCU and does not hold the lock of `map` (`rcu_dereference_check`,
+ * include/linux/rcupdate.h). */
+void lockdep_assert_rcu_or_held_ip(const struct lockdep_map *map, uintptr_t ip);
+
 /** Panic when this processor does not hold the big lock: code that runs
  * without it reached code that still needs it. */
 void bkl_assert_held_here(void);
@@ -158,6 +177,11 @@ int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len);
  * `lock`. */
 #define lockdep_assert_held(lock) lockdep_assert_held_map(&(lock)->dep)
 
+/** Report a caller at `ip` that does not hold the spinlock at `lock`, or
+ * that is in no read section of RCU either. */
+#define lockdep_assert_held_at(lock, ip)     lockdep_assert_held_ip(&(lock)->dep, (ip))
+#define lockdep_assert_rcu_or_held(lock, ip) lockdep_assert_rcu_or_held_ip(&(lock)->dep, (ip))
+
 /** Panic when this processor does not hold the big lock. */
 #define bkl_assert_held() bkl_assert_held_here()
 
@@ -175,6 +199,9 @@ int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len);
 #define lockdep_bkl_acquire(ip)                 ((void)0)
 #define lockdep_irqs_on(ip)                     ((void)0)
 #define lockdep_assert_held(lock)               ((void)(lock))
+#define lockdep_rcu_quiet(ip)                   ((void)0)
+#define lockdep_assert_held_at(lock, ip)        ((void)(lock))
+#define lockdep_assert_rcu_or_held(lock, ip)    ((void)(lock))
 #define bkl_assert_held()                       ((void)0)
 
 #endif /* RACH2_LOCKDEP */

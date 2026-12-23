@@ -270,7 +270,7 @@ static long process_vm_rw(isr_params_t *params, int write)
         kfree(r);
         return rc;
     }
-    t = proc_named((uint32_t)SC_ARG(params, 0));
+    t = proc_named_ref((uint32_t)SC_ARG(params, 0));
     mm = t ? proc_get_mm(t) : NULL;
     if (!mm) {
         rc = -ESRCH;
@@ -279,6 +279,7 @@ static long process_vm_rw(isr_params_t *params, int write)
     } else {
         rc = pvm_copy(mm, l, lcnt, r, rcnt, write);
     }
+    proc_ref_put(t);
     mm_put(mm);
     kfree(l);
     kfree(r);
@@ -352,6 +353,38 @@ static long pvm_advise(struct mm *mm, uintptr_t start, uintptr_t len, uint32_t a
     return rc;
 }
 
+/** The address space `sys_process_madvise` may give the advice `advice`: the
+ * one of `t`, a thread or NULL, held in `*mm` until `mm_put`, and 0, or
+ * NULL and the call's error. */
+static long pvm_advised(process_t *t, uint32_t advice, struct mm **mm)
+{
+    long rc = 0;
+
+    *mm = NULL;
+    t = pidfd_process(t);
+    if (!t) {
+        return -ESRCH;
+    }
+    if (advice != PMADV_WILLNEED && advice != PMADV_COLD && advice != PMADV_PAGEOUT &&
+        advice != PMADV_COLLAPSE) {
+        return -EINVAL;
+    }
+    *mm = proc_get_mm(t);
+    if (!*mm) {
+        return -ESRCH;
+    }
+    if (!pvm_may_read(t, *mm)) {
+        rc = -EACCES;
+    } else if (*mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
+        rc = -EPERM;
+    }
+    if (rc != 0) {
+        mm_put(*mm);
+        *mm = NULL;
+    }
+    return rc;
+}
+
 /**
  * Advise the `cnt` buffers of `v` in order until one fails, and answer the
  * bytes advised, or the failure when none were. The space is held until the
@@ -393,8 +426,8 @@ long sys_process_madvise(isr_params_t *params)
     unsigned long cnt = SC_ARG(params, 2);
     uint32_t advice = (uint32_t)SC_ARG(params, 3);
     process_t *t;
-    struct mm *mm;
-    long rc;
+    struct mm *mm = NULL;
+    long rc, done = 0;
 
     if ((uint32_t)SC_ARG(params, 4) != 0) {
         return -EINVAL;
@@ -409,21 +442,8 @@ long sys_process_madvise(isr_params_t *params)
     }
     rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
     if (rc == 0) {
-        t = pidfd_process(t);
-    }
-    if (rc == 0 && !t) {
-        rc = -ESRCH;
-    } else if (rc == 0 && advice != PMADV_WILLNEED && advice != PMADV_COLD &&
-               advice != PMADV_PAGEOUT && advice != PMADV_COLLAPSE) {
-        rc = -EINVAL;
-    }
-    mm = rc == 0 && t ? proc_get_mm(t) : NULL;
-    if (rc == 0 && !mm) {
-        rc = -ESRCH;
-    } else if (rc == 0 && !pvm_may_read(t, mm)) {
-        rc = -EACCES;
-    } else if (rc == 0 && mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
-        rc = -EPERM;
+        rc = pvm_advised(t, advice, &mm);
+        proc_ref_put(t);
     }
     if (rc == 0) {
         rc = pvm_advise_all(mm, v, cnt, advice);
@@ -474,31 +494,16 @@ static int pvm_shared_alive(const struct mm *mm, const struct tgroup *tg)
     return 0;
 }
 
-/**
- * process_mrelease(pidfd, flags), as Linux 6.12 answers it: flags other
- * than 0 are -EINVAL; a descriptor that is no pidfd -EBADF; a process
- * reaped, a pidfd of a thread that does not lead its process, or a process
- * with no thread left that has an address space, -ESRCH. The
- * space of a dying process (`pvm_dying`), of which every other process
- * that shares it is dying too, has its private pages freed (`mem_oom_reap`)
- * and the answer is 0, as it is again once they are; a process that is
- * not dying, or that shares its space with one that is not, is -EINVAL.
- */
-long sys_process_mrelease(isr_params_t *params)
+/** `sys_process_mrelease` of the process of the thread `t`, NULL for none,
+ * which the caller holds. */
+static long pvm_release(process_t *t)
 {
-    process_t *p, *t;
+    const process_t *p;
     struct mm *mm = NULL;
     uint32_t flags;
     int32_t rc;
     int dying = 0;
 
-    if ((uint32_t)SC_ARG(params, 1) != 0) {
-        return -EINVAL;
-    }
-    rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
-    if (rc != 0) {
-        return rc;
-    }
     t = pidfd_process(t);
     if (!t) {
         return -ESRCH;
@@ -525,6 +530,32 @@ long sys_process_mrelease(isr_params_t *params)
     mm_put(mm);
     if (dying) {
         vm_file_reap();
+    }
+    return rc;
+}
+
+/**
+ * process_mrelease(pidfd, flags), as Linux 6.12 answers it: flags other
+ * than 0 are -EINVAL; a descriptor that is no pidfd -EBADF; a process
+ * reaped, a pidfd of a thread that does not lead its process, or a process
+ * with no thread left that has an address space, -ESRCH. The
+ * space of a dying process (`pvm_dying`), of which every other process
+ * that shares it is dying too, has its private pages freed (`mem_oom_reap`)
+ * and the answer is 0, as it is again once they are; a process that is
+ * not dying, or that shares its space with one that is not, is -EINVAL.
+ */
+long sys_process_mrelease(isr_params_t *params)
+{
+    process_t *t;
+    long rc;
+
+    if ((uint32_t)SC_ARG(params, 1) != 0) {
+        return -EINVAL;
+    }
+    rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
+    if (rc == 0) {
+        rc = pvm_release(t);
+        proc_ref_put(t);
     }
     return rc;
 }

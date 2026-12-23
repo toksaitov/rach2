@@ -3187,6 +3187,18 @@ process_t *get_process(uint32_t pid)
     return pid == proc.pid ? &proc : NULL;
 }
 
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /** Fail the row: no row looks up a process of /proc. */
 int procfs_oom_owner(int pid, uint32_t *uid, uint32_t *gid)
 {
@@ -6656,7 +6668,7 @@ static void departed_proc_open(void)
                   !__builtin_strcmp(buf, "/proc/7/ns/..") && openat2_dir(fd, buf, &outside) == 0,
               "both at walks keep the departed descriptor as their anchor");
         proc_root.kind = VNODE_PROC_PID;
-        check(proc_fd_open_from(&link, &proc, entry, 0) == -ESRCH,
+        check(proc_fd_open_from(&link, entry, 0) == -ESRCH,
               "a proc link reopen checks read permission on its original inode");
         check(root_check(&ref) == -ESRCH && cred_access_ref(&ref, CRED_R, 0) == -ESRCH,
               "root and inode checks use the permission hook");

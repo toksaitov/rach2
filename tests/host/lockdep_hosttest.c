@@ -481,6 +481,40 @@ static void row_misuse(void)
     check(panicked, "an assertion of the big lock without it panics");
 }
 
+/** The read sections of RCU: an assertion that passes in one or under the
+ * lock, and a sleep in one, reported once and ending it. */
+static void row_rcu(void)
+{
+    row_start();
+    lockdep_rcu_enter();
+    lockdep_assert_rcu_or_held(&lock_a, 0x5000u);
+    lockdep_rcu_exit();
+    spin_lock(&lock_a);
+    lockdep_assert_rcu_or_held(&lock_a, 0x5000u);
+    spin_unlock(&lock_a);
+    check(records == 0, "a lookup in a read section or under the lock is no report");
+    lockdep_assert_rcu_or_held(&lock_a, 0x5000u);
+    check(said("no read section of rcu, nor lock_a at 0x5000"), "one with neither is reported");
+
+    row_start();
+    irqs_on = 1;
+    lockdep_might_sleep(0x6000u);
+    lockdep_rcu_enter();
+    lockdep_rcu_enter();
+    lockdep_rcu_exit();
+    lockdep_rcu_exit();
+    lockdep_might_sleep(0x6000u);
+    check(records == 0, "a sleep after the outermost section's end is no report");
+    lockdep_rcu_enter();
+    lockdep_might_sleep(0x6000u);
+    check(said("sleep at 0x6000") && said("in the read section of rcu begun at "),
+          "a sleep in a read section is reported");
+    records = 0;
+    lockdep_might_sleep(0x6000u);
+    check(records == 0, "and ends the section");
+    irqs_on = 0;
+}
+
 /** /proc/lockdep and /proc/lockdep_stats. */
 static void row_proc(void)
 {
@@ -600,6 +634,7 @@ int main(void)
     row_class();
     row_trylock();
     row_misuse();
+    row_rcu();
     row_proc();
     row_inject();
     row_overflow();

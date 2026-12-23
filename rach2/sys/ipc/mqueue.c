@@ -868,6 +868,7 @@ static void mq_notify_now(struct mqueue *q)
     if (!q->notify_tgid || q->curmsgs != 1 || q->receivers != 0) {
         return;
     }
+    rcu_read_lock();
     p = get_process(q->notify_tgid);
     if (p && q->notify_how == SIGEV_SIGNAL) {
         k_memset(&info, 0, sizeof(info));
@@ -878,6 +879,7 @@ static void mq_notify_now(struct mqueue *q)
         info.status = (int32_t)q->notify_value;
         signal_post_info(p, q->notify_signo, &info);
     }
+    rcu_read_unlock();
     q->notify_tgid = 0;
 }
 

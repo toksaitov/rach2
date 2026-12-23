@@ -588,6 +588,18 @@ process_t *get_process(uint32_t pid)
     return pid == 9 ? &other : NULL;
 }
 
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /** TIOCLINUX's blank, which no row reaches. */
 void console_blank_now(void)
 {}

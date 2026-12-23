@@ -10177,7 +10177,7 @@ static int walk_keeps_hold(const struct vfs_mount *mnt, const void *node)
 
 uint32_t vfs_walk_keep_place(uint32_t pid)
 {
-    const process_t *pr;
+    process_t *pr;
     const struct walk_keep *k = NULL;
     uint32_t place = 0;
     void *node;
@@ -10186,7 +10186,7 @@ uint32_t vfs_walk_keep_place(uint32_t pid)
     if (big) {
         bkl_enter();
     }
-    pr = get_process(pid);
+    pr = get_process_ref(pid);
     if (pr) {
         k = pr->walk_keeps;
     }
@@ -10199,6 +10199,7 @@ uint32_t vfs_walk_keep_place(uint32_t pid)
         /* A node of a mounted KRFFS is its offset plus 1 (krffsmount.c). */
         place = (uint32_t)(uintptr_t)node;
     }
+    proc_ref_put(pr);
     if (big) {
         bkl_exit();
     }

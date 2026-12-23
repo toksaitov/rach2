@@ -59,7 +59,8 @@
 #define LD_BAD_RELEASE  10 /* a lock let go that the context does not hold */
 #define LD_NOT_HELD     11 /* lockdep_assert_held failed */
 #define LD_OFF          12 /* a pool is full: the checker stops */
-#define LD_SLEEP_RCU    13 /* a sleep or sleeping lock in an RCU read section */
+#define LD_RCU_SLEEP    13 /* a sleep or service point in a read section */
+#define LD_RCU_NONE     14 /* lockdep_assert_rcu_or_held failed */
 
 /* A class: the locks of one init site, or one static lock, at one
  * subclass (struct lock_class). */
@@ -825,7 +826,8 @@ static const char *ld_off_reason(int why)
     }
 }
 
-/** Print the first line of the report `r` of a sleep or a sleeping lock. */
+/** What the report `r` of a sleep, or of a lock that sleeps, says: the place
+ * and what it was under. */
 static void put_sleep(struct ld_text *t, const struct ld_report *r)
 {
     if (r->a == LD_NONE) {
@@ -839,8 +841,8 @@ static void put_sleep(struct ld_text *t, const struct ld_report *r)
         put_str(t, " under spinlock ");
         put_class(t, r->b);
         put_at(t, r->ip_b);
-    } else if (r->kind == LD_SLEEP_RCU) {
-        put_str(t, " in an RCU read section begun");
+    } else if (r->kind == LD_RCU_SLEEP) {
+        put_str(t, " in the read section of rcu begun");
         put_at(t, r->ip_b);
     } else {
         put_str(t, r->kind == LD_SLEEP_IRQ ? " in an interrupt" : " with interrupts off");
@@ -893,7 +895,7 @@ static void ld_print_one(int how, struct percpu *cpu, const struct ld_report *r)
     case LD_SLEEP_SPIN:
     case LD_SLEEP_IRQ:
     case LD_SLEEP_OFF:
-    case LD_SLEEP_RCU:
+    case LD_RCU_SLEEP:
         put_sleep(&t, r);
         break;
     case LD_BKL_SPIN:
@@ -917,7 +919,8 @@ static void ld_print_one(int how, struct percpu *cpu, const struct ld_report *r)
         put_at(&t, r->ip_a);
         break;
     case LD_NOT_HELD:
-        put_str(&t, "lock not held: ");
+    case LD_RCU_NONE:
+        put_str(&t, r->kind == LD_NOT_HELD ? "lock not held: " : "no read section of rcu, nor ");
         put_class(&t, r->a);
         put_at(&t, r->ip_a);
         break;
@@ -1127,6 +1130,49 @@ void lockdep_release(struct lockdep_map *map, uintptr_t ip)
     ld_leave(flags);
 }
 
+void lockdep_rcu_enter(void)
+{
+    struct percpu *cpu = this_cpu();
+
+    if (cpu->lockdep_rcu++ == 0) {
+        cpu->lockdep_rcu_ip = (uintptr_t)(const char *)__builtin_return_address(0);
+    }
+    k_barrier();
+}
+
+void lockdep_rcu_exit(void)
+{
+    k_barrier();
+    this_cpu()->lockdep_rcu--;
+}
+
+/** Report the sleep or service point at `ip` when it is in a read section
+ * of RCU, once for the section's beginning, and end the section, so that one
+ * left open is not reported at every sleep that follows. The checker is
+ * entered. */
+static void ld_check_rcu(struct percpu *cpu, uintptr_t ip)
+{
+    if (cpu->lockdep_rcu == 0 || in_interrupt()) {
+        return;
+    }
+    raw_spin_lock(&graph_lock);
+    if (ld_once(LD_RCU_SLEEP, cpu->lockdep_rcu_ip, 0)) {
+        ld_report2(LD_RCU_SLEEP, LD_NONE, LD_NONE, ip, cpu->lockdep_rcu_ip);
+    }
+    raw_spin_unlock(&graph_lock);
+    cpu->lockdep_rcu = 0;
+}
+
+void lockdep_rcu_quiet(uintptr_t ip)
+{
+    uint32_t flags;
+
+    if (ld_enter(&flags)) {
+        ld_check_rcu(this_cpu(), ip);
+        ld_leave(flags);
+    }
+}
+
 void lockdep_might_sleep(uintptr_t ip)
 {
     struct percpu *cpu;
@@ -1143,6 +1189,7 @@ void lockdep_might_sleep(uintptr_t ip)
         ld_check_sleep(cpu, LD_NONE, ip, on, irq);
         raw_spin_unlock(&graph_lock);
     }
+    ld_check_rcu(cpu, ip);
     ld_leave(flags);
 }
 
@@ -1160,6 +1207,7 @@ void lockdep_switch(uintptr_t ip)
         ld_check_sleep(cpu, LD_NONE, ip, 1, 0);
         raw_spin_unlock(&graph_lock);
     }
+    ld_check_rcu(cpu, ip);
     ld_leave(flags);
 }
 
@@ -1281,20 +1329,38 @@ int lockdep_is_held(const struct lockdep_map *map)
     return held;
 }
 
-void lockdep_assert_held_map(const struct lockdep_map *map)
+/** Report at `ip`, once, as a fault of the kind `kind`, that the running
+ * context does not hold the lock of `map`, when it does not. */
+static void ld_assert_held(int kind, const struct lockdep_map *map, uintptr_t ip)
 {
-    uintptr_t ip = (uintptr_t)(const char *)__builtin_return_address(0);
     uint32_t flags;
 
     if (lockdep_is_held(map) || !ld_enter(&flags)) {
         return;
     }
     raw_spin_lock(&graph_lock);
-    if (ld_once(LD_NOT_HELD, ip, 0)) {
-        ld_report2(LD_NOT_HELD, map->cls ? map->cls - 1u : LD_NONE, LD_NONE, ip, 0);
+    if (ld_once(kind, ip, 0)) {
+        ld_report2(kind, map->cls ? map->cls - 1u : LD_NONE, LD_NONE, ip, 0);
     }
     raw_spin_unlock(&graph_lock);
     ld_leave(flags);
+}
+
+void lockdep_assert_held_map(const struct lockdep_map *map)
+{
+    ld_assert_held(LD_NOT_HELD, map, (uintptr_t)(const char *)__builtin_return_address(0));
+}
+
+void lockdep_assert_held_ip(const struct lockdep_map *map, uintptr_t ip)
+{
+    ld_assert_held(LD_NOT_HELD, map, ip);
+}
+
+void lockdep_assert_rcu_or_held_ip(const struct lockdep_map *map, uintptr_t ip)
+{
+    if (this_cpu()->lockdep_rcu == 0) {
+        ld_assert_held(LD_RCU_NONE, map, ip);
+    }
 }
 
 void bkl_assert_held_here(void)

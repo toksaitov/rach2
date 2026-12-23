@@ -125,6 +125,12 @@ void ns_release(process_t *p)
     (void)p;
 }
 
+/** The model's records keep no numbers of an inner PID namespace. */
+void ns_ids_release(process_t *p)
+{
+    (void)p;
+}
+
 /** 0, the system's init, which is the reaper of every process. */
 uint32_t ns_reaper(const process_t *p)
 {
