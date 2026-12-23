@@ -22,7 +22,8 @@
 #define FB_CHUNK 4096u
 
 /* The big kernel lock serializes owners and descriptions. The console lock
- * also excludes interrupt output and keyboard events during a transfer. */
+ * also excludes interrupt output while the screen is handed over; the
+ * keyboard's settings follow without it (`fb_handed_back`). */
 struct fb_owner {
     struct fb_owner *previous;
     uint32_t pid;             /* thread group id, not a reusable process pointer */
@@ -89,9 +90,11 @@ static void fb_event(struct fb_owner *o)
     wq_wake(&fb_wq, WQ_DATA | WQ_ROOM);
 }
 
-/** Remove `o` from the stack, restoring the next owner or the console when
- * it was on top. The caller holds the console lock; this does not sleep. */
-static void fb_unlink(struct fb_owner *o)
+/** Remove `o` from the stack, giving the screen to the next owner or to the
+ * console when it was on top. The caller holds the console lock; this does
+ * not sleep. Returns 1 when the screen went to another, which the caller
+ * finishes once it has let the console lock go (`fb_handed_back`), else 0. */
+static int fb_unlink(struct fb_owner *o)
 {
     struct fb_owner **at = &fb_top;
     int top = o == fb_top;
@@ -100,14 +103,14 @@ static void fb_unlink(struct fb_owner *o)
         at = &(*at)->previous;
     }
     if (!*at) {
-        return;
+        return 0;
     }
     *at = o->previous;
     o->linked = 0;
     o->previous = NULL;
     wq_wake_all(&fb_wq);
     if (!top) {
-        return;
+        return 0;
     }
     fb_epoch++;
     fb_owner_pid = fb_top ? fb_top->pid : 0;
@@ -118,28 +121,44 @@ static void fb_unlink(struct fb_owner *o)
             fb_enter();
         }
         fb_set_palette(fb_top->palette);
-        kd_state_restore(&fb_top->keyboard);
-        /* Under a DRM master the screen comes back at `fb_unhold`. */
-        if (!fb_held) {
-            fb_event(fb_top);
-        }
     } else {
-        kd_state_restore(&fb_console);
         fb_exit();
+    }
+    return 1;
+}
+
+/**
+ * Finish what `fb_unlink` began when it returned 1: give the keyboard and
+ * the console's terminal the settings of the owner now on top, or the
+ * console's own, and then tell that owner. Without the console lock, since
+ * the settings take the terminal's lock, under which a drain of COM1 takes
+ * the console's. The caller has held the big lock since before `fb_unlink`,
+ * so the owners have not changed.
+ */
+static void fb_handed_back(void)
+{
+    kd_state_restore(fb_top ? &fb_top->keyboard : &fb_console);
+    /* Under a DRM master the screen comes back at `fb_unhold`. */
+    if (fb_top && !fb_held) {
+        fb_event(fb_top);
     }
 }
 
 /** Drop one description's reference to `o`. The caller holds the console
- * lock. A last close releases even when a forked child closes it last. */
-static void fb_drop(struct fb_owner *o)
+ * lock. A last close releases even when a forked child closes it last.
+ * Returns what `fb_unlink` returned, 0 when the owner stays. */
+static int fb_drop(struct fb_owner *o)
 {
+    int handed = 0;
+
     if (!o || --o->references != 0) {
-        return;
+        return 0;
     }
     if (o->linked) {
-        fb_unlink(o);
+        handed = fb_unlink(o);
     }
     kfree(o);
+    return handed;
 }
 
 /** Take the screen for the caller and attach its description, as fb.h
@@ -207,7 +226,7 @@ int32_t fb_take(fd_entry_t *e)
         fb_set_palette(o->palette);
     }
     o->references++;
-    fb_drop(h->owner);
+    (void)fb_drop(h->owner); /* never the owner on top, which `o` is */
     h->owner = o;
     e->priv = h;
     console_unlock(flags);
@@ -225,14 +244,18 @@ void fb_release_if_owner(uint32_t pid)
 {
     struct fb_owner *o;
     uint32_t flags = console_lock();
+    int handed = 0;
 
     for (o = fb_top; o; o = o->previous) {
         if (o->pid == pid) {
-            fb_unlink(o);
+            handed = fb_unlink(o);
             break;
         }
     }
     console_unlock(flags);
+    if (handed) {
+        fb_handed_back();
+    }
 }
 
 /** Whether events wait, or the owner has permanently left the stack. */
@@ -612,8 +635,11 @@ static int32_t fb_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         return 0;
     case FB_MODE_TEXT:
         flags = console_lock();
-        fb_unlink(fb_top);
+        rc = fb_unlink(fb_top);
         console_unlock(flags);
+        if (rc) {
+            fb_handed_back();
+        }
         return 0;
     case FB_GETINFO: {
         struct fb_screen screen;
@@ -652,13 +678,17 @@ static void fb_close(fd_entry_t *e)
 {
     struct fb_handle *h = (struct fb_handle *)e->priv;
     uint32_t flags;
+    int handed;
 
     if (!h) {
         return;
     }
     flags = console_lock();
-    fb_drop(h->owner);
+    handed = fb_drop(h->owner);
     console_unlock(flags);
+    if (handed) {
+        fb_handed_back();
+    }
     kfree(h);
     e->priv = NULL;
 }
