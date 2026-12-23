@@ -184,6 +184,8 @@ struct pci_place {
     uint16_t device_id;
     uint8_t class_code;
     uint8_t subclass;
+    uint32_t class_rev;           /* the dword of the class and the revision */
+    uint32_t subsystem;           /* the subsystem's IDs, 0 for a bridge */
     uint64_t size[PCI_RESOURCES]; /* bytes each BAR and the ROM decode; 0 for none */
 };
 
@@ -323,6 +325,8 @@ static bool pci_list_add(uint8_t bus, uint8_t device, uint8_t function, uint32_t
     p->device_id = (uint16_t)(id >> 16);
     p->subclass = (uint8_t)(cls >> 16);
     p->class_code = (uint8_t)(cls >> 24);
+    p->class_rev = cls;
+    p->subsystem = p->header == 0 ? pci_read_config32(bus, device, function, 0x2C) : 0;
     pci_list_size(p);
     return true;
 }
@@ -508,6 +512,35 @@ bool pci_nth(int nth, pci_device_t *out)
         return false;
     }
     pci_list_take(nth, out);
+    return true;
+}
+
+int pci_nth_key(int nth)
+{
+    const struct pci_place *p;
+
+    if (nth < 0 || nth >= pci_list_count()) {
+        return -1;
+    }
+    p = &pci_list[nth];
+    return p->bus << 8 | p->device << 3 | p->function;
+}
+
+bool pci_identity(int key, struct pci_identity *id)
+{
+    int i, n = pci_list_count();
+
+    for (i = 0; i < n && pci_nth_key(i) != key; i++) {
+    }
+    if (i == n) {
+        return false;
+    }
+    id->vendor = pci_list[i].vendor_id;
+    id->device = pci_list[i].device_id;
+    id->subsystem_vendor = (uint16_t)(pci_list[i].subsystem & 0xFFFFu);
+    id->subsystem_device = (uint16_t)(pci_list[i].subsystem >> 16);
+    id->class = pci_list[i].class_rev >> 8;
+    id->revision = (uint8_t)pci_list[i].class_rev;
     return true;
 }
 

@@ -122,6 +122,13 @@ struct pidns {
      * is published; cleared at init's death or the last PID's release. */
     int adding;
     struct rcu_head rcu; /* for its free (`ns_put`) */
+    /* The records with a number in it, in the order of the numbers, as
+     * Linux's `idr` holds them: `pid_order` of its level in each
+     * (`pid_order_from`). Under the list lock (process.h). */
+    struct rb_root pids;
+    /* The list of the live PID namespaces but the first, under its lock. */
+    struct pidns *next;
+    struct pidns *prev;
 };
 
 struct mntns {
@@ -336,6 +343,16 @@ uint32_t pid_seen(uint32_t kid);
  * lock. The caller keeps the record, and its numbers change only at an exec
  * that gives a thread its leader's (`proc_exchange_pids`). */
 uint32_t pid_seen_of(const process_t *p);
+
+/** The PID namespace whose file has the inode number `ino`, as a view of
+ * /proc names it (`struct synth_view`), with a reference for the caller to
+ * drop (`ns_put`): the caller's own for 0, and NULL when it has ended. */
+struct pidns *pidns_of_ino(uint32_t ino);
+
+/** The number of the record `p` in the PID namespace `ns`, 0 when `p` is not
+ * in `ns` or below it. The caller holds the list lock, under which an exec
+ * exchanges the numbers of two threads. */
+uint32_t pidns_number(const process_t *p, const struct pidns *ns);
 
 /** The kernel id of the process or thread the current process names `pid`,
  * or of the reaped process whose id a group or a session still has, as

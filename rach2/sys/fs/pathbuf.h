@@ -126,6 +126,12 @@ struct vfs_ref;
  */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 
+/** Copy the path the root of `p`, any thread, had at its chroot
+ * (`vfs_root_name`) into `buf`, of `cap` bytes, read under the same locks: 0,
+ * or -ENOENT when none is kept, it does not fit, or the thread has no root
+ * any more. */
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
+
 /** Whether the node `node` of the file system of `mnt` is a process's working
  * directory, or its root when `root`, through any mount of that file system,
  * a bind or a mount namespace's copy among them. */

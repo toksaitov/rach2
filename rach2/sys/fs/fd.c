@@ -45,7 +45,8 @@ struct access_count {
 struct ofd_rec {
     struct open_file ofd;
     wait_queue_t wq;
-    struct ofd_rec *next, *prev; /* the live list, newest first */
+    struct ofd_list *list;       /* the live list it is on, for its life */
+    struct ofd_rec *next, *prev; /* on it, newest first */
     struct access_count *spare;
     /* The allocating thread group's initial-namespace pid, or 0 at boot. */
     uint32_t creator;
@@ -59,41 +60,68 @@ struct ofd_rec {
 };
 
 /*
- * The list of live descriptions, its count, and the access
- * counts are under `ofd_lock`, a spinlock taken with interrupts off below a
- * table's lock; a description's own fields are its holders'. The scans of
- * the list read only what their callers' locks keep still, and a
- * description's mount and node, which its end withdraws under this lock
- * before it gives them back (`fd_ofd_unref`), so that a scan reads either
- * none or a mount still held, whatever lock the end holds. The list is
- * doubly linked, so that a description leaves it in constant time.
+ * The live descriptions, on a list for each processor that made them, so that
+ * opens and closes on several processors do not take one line from each other,
+ * where Linux keeps a count for each processor (`nr_files`, fs/file_table.c)
+ * and no list. A list and its count are under its own lock, a spinlock taken
+ * with interrupts off below `ofd_lock`; a description's own fields are its
+ * holders'. The scans of the lists read only what their callers' locks keep
+ * still, and a description's mount and node, which its end gives back only
+ * once it has left its list (`fd_ofd_unref`), so that a scan finds a mount
+ * still held, whatever lock the end holds. The lists are doubly linked, so
+ * that a description leaves its own in constant time.
  */
+struct ofd_list {
+    struct spinlock lock;
+    struct ofd_rec *first;
+    unsigned long count; /* the descriptions on it */
+} __attribute__((aligned(64)));
+
+static struct ofd_list ofd_lists[NR_CPUS];
+
+/* Guards the access counts, a spinlock taken with interrupts off below a
+ * table's lock. An open that only reads takes it nowhere. */
 static struct spinlock ofd_lock = SPINLOCK_INIT;
-static struct ofd_rec *ofds;
-static unsigned long ofd_count; /* records on `ofds` */
 
 int fd_nr_open = FD_NR_OPEN;
-unsigned long fd_file_max = ~0ul >> 1;
+unsigned long fd_file_max = FD_FILE_MAX;
+
+void fd_init(void)
+{
+    uint32_t i;
+
+    for (i = 0; i < NR_CPUS; i++) {
+        spin_lock_init(&ofd_lists[i].lock, "ofd_list");
+    }
+}
 
 unsigned long fd_files_open(void)
 {
-    return ofd_count;
-}
+    unsigned long n = 0;
+    uint32_t i;
 
-/** Put `rec` at the head of the live list. `ofd_lock` is held. */
-static void ofd_link(struct ofd_rec *rec)
-{
-    rec->prev = NULL;
-    rec->next = ofds;
-    if (ofds) {
-        ofds->prev = rec;
+    for (i = 0; i < NR_CPUS; i++) {
+        n += *(const volatile unsigned long *)&ofd_lists[i].count;
     }
-    ofds = rec;
+    return n;
 }
 
-/** Put `rec` on the live list just after `at`. `ofd_lock` is held. */
+/** Put `rec` at the head of `list`, whose lock is held. */
+static void ofd_link(struct ofd_list *list, struct ofd_rec *rec)
+{
+    rec->list = list;
+    rec->prev = NULL;
+    rec->next = list->first;
+    if (list->first) {
+        list->first->prev = rec;
+    }
+    list->first = rec;
+}
+
+/** Put `rec` on the list of `at` just after it. The list's lock is held. */
 static void ofd_link_after(struct ofd_rec *rec, struct ofd_rec *at)
 {
+    rec->list = at->list;
     rec->prev = at;
     rec->next = at->next;
     if (at->next) {
@@ -102,13 +130,13 @@ static void ofd_link_after(struct ofd_rec *rec, struct ofd_rec *at)
     at->next = rec;
 }
 
-/** Take `rec` off the live list. `ofd_lock` is held. */
+/** Take `rec` off its list, whose lock is held. */
 static void ofd_unlink(struct ofd_rec *rec)
 {
     if (rec->prev) {
         rec->prev->next = rec->next;
     } else {
-        ofds = rec->next;
+        rec->list->first = rec->next;
     }
     if (rec->next) {
         rec->next->prev = rec->prev;
@@ -141,37 +169,27 @@ static uint32_t creator_put(char *buf, uint32_t cap, uint32_t len, uint32_t n)
     return len + 1u;
 }
 
-/* The records `fd_files_creators` passes in one hold of `ofd_lock`. */
+/* The records `fd_files_creators` passes in one hold of a list's lock. */
 #define CREATORS_BATCH 32u
 
-/**
- * The walk holds `ofd_lock` for at most CREATORS_BATCH records at a time and
- * formats with the lock given back. Between holds a cursor record keeps its
- * place on the list, as a cursor dentry keeps dcache_readdir's among a
- * directory's children in Linux (`scan_positives`, fs/libfs.c:107-140): a
- * description leaving the list unlinks itself around the cursor, and one
- * arriving goes to the head, before it. Linux keeps no list of files at all,
- * only the count (`nr_files`, fs/file_table.c:43 and 103-106).
- */
-int32_t fd_files_creators(char *buf, uint32_t cap)
+/** Append to the `len` bytes in `buf`, as `creator_put` does, the creators of
+ * the descriptions on `list`, whose place in it the zeroed record `cursor`
+ * keeps; the new length. */
+static uint32_t list_creators(struct ofd_list *list, struct ofd_rec *cursor, char *buf,
+                              uint32_t cap, uint32_t len)
 {
-    struct ofd_rec *cursor = kzalloc(sizeof(*cursor));
     uint32_t ids[CREATORS_BATCH];
-    uint32_t len = 0, flags;
+    uint32_t flags;
     int more;
 
-    if (!cursor) {
-        return -ENOMEM;
-    }
-    cursor->cursor = 1;
-    flags = spin_lock_irqsave(&ofd_lock);
-    ofd_link(cursor);
-    spin_unlock_irqrestore(&ofd_lock, flags);
+    flags = spin_lock_irqsave(&list->lock);
+    ofd_link(list, cursor);
+    spin_unlock_irqrestore(&list->lock, flags);
     do {
         struct ofd_rec *rec, *last = cursor;
         uint32_t n = 0, steps = 0, i;
 
-        flags = spin_lock_irqsave(&ofd_lock);
+        flags = spin_lock_irqsave(&list->lock);
         for (rec = cursor->next; rec && steps < CREATORS_BATCH; rec = rec->next, steps++) {
             if (!rec->cursor) {
                 ids[n++] = rec->creator;
@@ -183,14 +201,38 @@ int32_t fd_files_creators(char *buf, uint32_t cap)
             ofd_unlink(cursor);
             ofd_link_after(cursor, last);
         }
-        spin_unlock_irqrestore(&ofd_lock, flags);
+        spin_unlock_irqrestore(&list->lock, flags);
         for (i = 0; i < n; i++) {
             len = creator_put(buf, cap, len, ids[i]);
         }
     } while (more);
-    flags = spin_lock_irqsave(&ofd_lock);
+    flags = spin_lock_irqsave(&list->lock);
     ofd_unlink(cursor);
-    spin_unlock_irqrestore(&ofd_lock, flags);
+    spin_unlock_irqrestore(&list->lock, flags);
+    return len;
+}
+
+/**
+ * The walk of a list holds its lock for at most CREATORS_BATCH records at a
+ * time and formats with the lock given back. Between holds a cursor record
+ * keeps its place on the list, as a cursor dentry keeps dcache_readdir's among
+ * a directory's children in Linux (`scan_positives`, fs/libfs.c:107-140): a
+ * description leaving the list unlinks itself around the cursor, and one
+ * arriving goes to the head, before it. Linux keeps no list of files at all,
+ * only the count (`nr_files`, fs/file_table.c:43 and 103-106).
+ */
+int32_t fd_files_creators(char *buf, uint32_t cap)
+{
+    struct ofd_rec *cursor = kzalloc(sizeof(*cursor));
+    uint32_t len = 0, i;
+
+    if (!cursor) {
+        return -ENOMEM;
+    }
+    cursor->cursor = 1;
+    for (i = 0; i < NR_CPUS; i++) {
+        len = list_creators(&ofd_lists[i], cursor, buf, cap, len);
+    }
     kfree(cursor);
     return (int32_t)len;
 }
@@ -262,13 +304,14 @@ static void ofd_recycle(struct ofd_rec *rec)
 }
 
 /**
- * A new open file description on the live list, with one reference, the next
- * serial, zero offsets, no status flags and no read yet for its readahead;
- * NULL when the heap has no room.
+ * A new open file description on the running processor's list, with one
+ * reference, the next serial, zero offsets, no status flags and no read yet
+ * for its readahead; NULL when the heap has no room.
  */
 static struct open_file *ofd_alloc(void)
 {
     struct ofd_rec *rec = ofd_take();
+    struct ofd_list *list = &ofd_lists[arch_cpu_id()];
     uint32_t flags;
 
     if (!rec) {
@@ -287,10 +330,10 @@ static struct open_file *ofd_alloc(void)
     rec->creator = current_proc ? current_proc->tgid : 0;
     rec->opener_cred = current_proc ? current_proc->cred->id : 0;
     wait_queue_init(&rec->wq);
-    flags = spin_lock_irqsave(&ofd_lock);
-    ofd_link(rec);
-    ofd_count++;
-    spin_unlock_irqrestore(&ofd_lock, flags);
+    flags = spin_lock_irqsave(&list->lock);
+    ofd_link(list, rec);
+    list->count++;
+    spin_unlock_irqrestore(&list->lock, flags);
     return &rec->ofd;
 }
 
@@ -387,12 +430,15 @@ static void access_leave(struct ofd_rec *rec, const struct vfs_mount *mnt, const
 }
 
 /** Count the write or swap reservation `ofd` holds, if it holds one, among
- * the writers of the mount it is through, or with `by` -1 no longer. The
- * caller holds `ofd_lock`. */
+ * the writers of the mount it is through and of that mount's file system, or
+ * with `by` -1 no longer. The caller holds `ofd_lock`. */
 static void access_count_writer(const struct open_file *ofd, int by)
 {
+    struct vfs_mount *mnt = ofd->access_mnt;
+
     if (ofd->access == 1 || ofd->access_writes) {
-        ofd->access_mnt->writers += (uint32_t)by;
+        mnt->writers += (uint32_t)by;
+        (mnt->bind_of ? mnt->bind_of : mnt)->fs_writers += (uint32_t)by;
     }
 }
 
@@ -451,26 +497,18 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 }
 
 /**
- * The writers of one mount are its count, so that a program that makes
- * hundreds of binds read-only one by one, as bwrap does, does not walk every
- * description of the system for each. Those of a superblock are looked for
- * among the descriptions, since a writer may be through a bind no longer in
- * any namespace.
+ * The writers of a mount and those of a file system are counts, so that no
+ * description is asked: a program that makes hundreds of binds read-only one
+ * by one, as bwrap does, would walk every one of the system for each. The
+ * file system's count holds a writer through a bind that is no longer in any
+ * namespace too, as Linux's list of a superblock's mounts does.
  */
 int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone)
 {
-    struct ofd_rec *rec;
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
-    int own = mnt->bind_of || alone;
-    int rc = mnt->readonly_pending || (own && mnt->writers > 0) ? -EBUSY : 0;
+    uint32_t writers = mnt->bind_of || alone ? mnt->writers : mnt->fs_writers;
+    int rc = mnt->readonly_pending || writers > 0 ? -EBUSY : 0;
 
-    for (rec = own ? NULL : ofds; rec && rc == 0; rec = rec->next) {
-        struct open_file *f = &rec->ofd;
-
-        if ((f->access == 1 || f->access_writes) && vfs_mount_base(f->access_mnt) == mnt) {
-            rc = -EBUSY;
-        }
-    }
     if (rc == 0) {
         mnt->readonly_pending = alone && !mnt->bind_of ? 2 : 1;
     }
@@ -562,32 +600,64 @@ void fd_ofd_unlock(struct open_file *ofd)
 
 int fd_node_busy(struct vfs_mount *mnt, void *node)
 {
-    uint32_t flags = spin_lock_irqsave(&ofd_lock);
     struct ofd_rec *rec;
+    uint32_t flags, i;
     int busy = 0;
 
-    for (rec = ofds; rec && !busy; rec = rec->next) {
-        busy = rec->ofd.vmnt && vfs_mount_base(rec->ofd.vmnt) == vfs_mount_base(mnt) &&
-               rec->ofd.vnode == node && rec->ofd.busy;
+    for (i = 0; i < NR_CPUS && !busy; i++) {
+        flags = spin_lock_irqsave(&ofd_lists[i].lock);
+        for (rec = ofd_lists[i].first; rec && !busy; rec = rec->next) {
+            busy = rec->ofd.vmnt && vfs_mount_base(rec->ofd.vmnt) == vfs_mount_base(mnt) &&
+                   rec->ofd.vnode == node && rec->ofd.busy;
+        }
+        spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
     }
-    spin_unlock_irqrestore(&ofd_lock, flags);
     return busy;
 }
 
 int fd_ofd_holders(const struct vfs_mount *mnt, const void *node, const struct open_file *going)
 {
-    uint32_t flags = spin_lock_irqsave(&ofd_lock);
     struct ofd_rec *rec;
+    uint32_t flags, i;
     int held = 0;
 
-    for (rec = ofds; rec; rec = rec->next) {
-        if (rec->ofd.vmnt && vfs_mount_base(rec->ofd.vmnt) == vfs_mount_base(mnt) &&
-            rec->ofd.vnode == node && (&rec->ofd != going || rec->ofd.refcount > 1)) {
-            held++;
+    for (i = 0; i < NR_CPUS; i++) {
+        flags = spin_lock_irqsave(&ofd_lists[i].lock);
+        for (rec = ofd_lists[i].first; rec; rec = rec->next) {
+            if (rec->ofd.vmnt && vfs_mount_base(rec->ofd.vmnt) == vfs_mount_base(mnt) &&
+                rec->ofd.vnode == node && (&rec->ofd != going || rec->ofd.refcount > 1)) {
+                held++;
+            }
         }
+        spin_unlock_irqrestore(&ofd_lists[i].lock, flags);
     }
-    spin_unlock_irqrestore(&ofd_lock, flags);
     return held;
+}
+
+/** Move what the description of `rec` holds of the file `from` of `mnt` to
+ * `to`, for `fd_ofd_repoint`. `ofd_lock` and the lock of its list are held. */
+static void ofd_repoint(struct ofd_rec *rec, struct vfs_mount *mnt, const void *from, void *to)
+{
+    if (rec->ofd.access_mnt == mnt && rec->ofd.access_node == from) {
+        if (rec->ofd.access) {
+            access_leave(rec, mnt, from, rec->ofd.access);
+            if (access_join(rec, mnt, to, rec->ofd.access) != 0) {
+                access_count_writer(&rec->ofd, -1);
+                rec->ofd.access = 0;
+                rec->ofd.access_writes = 0;
+            }
+        }
+        rec->ofd.access_node = to;
+    }
+    if (rec->ofd.vmnt != mnt) {
+        return;
+    }
+    if (rec->ofd.vnode == from) {
+        rec->ofd.vnode = to;
+    }
+    if (mnt->type == &vfs_krffs_type && rec->ofd.fhandle == from) {
+        rec->ofd.fhandle = to;
+    }
 }
 
 /**
@@ -599,30 +669,89 @@ void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to)
 {
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
     struct ofd_rec *rec;
+    uint32_t i;
 
-    for (rec = ofds; rec; rec = rec->next) {
-        if (rec->ofd.access_mnt == mnt && rec->ofd.access_node == from) {
-            if (rec->ofd.access) {
-                access_leave(rec, mnt, from, rec->ofd.access);
-                if (access_join(rec, mnt, to, rec->ofd.access) != 0) {
-                    access_count_writer(&rec->ofd, -1);
-                    rec->ofd.access = 0;
-                    rec->ofd.access_writes = 0;
-                }
-            }
-            rec->ofd.access_node = to;
+    for (i = 0; i < NR_CPUS; i++) {
+        spin_lock(&ofd_lists[i].lock);
+        for (rec = ofd_lists[i].first; rec; rec = rec->next) {
+            ofd_repoint(rec, mnt, from, to);
         }
-        if (rec->ofd.vmnt != mnt) {
-            continue;
-        }
-        if (rec->ofd.vnode == from) {
-            rec->ofd.vnode = to;
-        }
-        if (mnt->type == &vfs_krffs_type && rec->ofd.fhandle == from) {
-            rec->ofd.fhandle = to;
-        }
+        spin_unlock(&ofd_lists[i].lock);
     }
     spin_unlock_irqrestore(&ofd_lock, flags);
+}
+
+/** Let go of one reference to `t`, and of its base's with the last. */
+static void opened_put(struct open_text *t)
+{
+    while (t && count_add(&t->refs, -1) == 0) {
+        struct open_text *base = t->base;
+
+        kfree(t);
+        t = base;
+    }
+}
+
+void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                   uint32_t len)
+{
+    struct open_text *base = below ? below->opened : NULL;
+    struct open_text *t = NULL;
+
+    if (!below || (base && base->depth < OPEN_TEXT_DEPTH)) {
+        t = kmalloc(sizeof(*t) + len + 1);
+    }
+    if (t) {
+        t->refs = 1;
+        t->depth = base ? base->depth + 1 : 0;
+        t->base = base;
+        t->len = len + 1;
+        t->text[0] = '/';
+        k_memcpy(t->text + 1, name, len);
+        t->text[len + 1] = '\0';
+        if (base) {
+            count_add(&base->refs, 1);
+        }
+    }
+    opened_put(ofd->opened);
+    ofd->opened = t;
+}
+
+void fd_opened_drop(struct open_file *ofd)
+{
+    opened_put(ofd->opened);
+    ofd->opened = NULL;
+}
+
+const char *fd_opened_whole(const struct open_file *ofd)
+{
+    return ofd->opened && !ofd->opened->base ? ofd->opened->text : NULL;
+}
+
+int fd_opened_path(const struct open_file *ofd, char *out, uint32_t cap)
+{
+    const struct open_text *part[OPEN_TEXT_DEPTH + 1];
+    const struct open_text *t;
+    uint32_t n = 0, len = 0;
+
+    for (t = ofd->opened; t && n <= OPEN_TEXT_DEPTH; t = t->base) {
+        part[n++] = t;
+    }
+    if (n == 0) {
+        return -ENOENT;
+    }
+    while (n-- > 0) {
+        t = part[n];
+        if (len == 1) { /* "/" alone: the next text has its own slash */
+            len = 0;
+        }
+        if (len + t->len + 1 > cap) {
+            return -ENAMETOOLONG;
+        }
+        k_memcpy(out + len, t->text, t->len + 1);
+        len += t->len;
+    }
+    return 0;
 }
 
 /** The event inotify reports at the end of the description `ofd`. */
@@ -655,7 +784,7 @@ static int ofd_end_big(const struct open_file *ofd)
         return ofd->dev_mnt || ofd->synth_mnt || ofd->pin || !type->reads_unlocked ||
                (ofd->access && !type->writes_unlocked);
     }
-    return ofd->dev_mnt || ofd->synth_mnt || ofd->name || ofd->pin || ofd->access || ofd->dirpath ||
+    return ofd->dev_mnt || ofd->synth_mnt || ofd->name || ofd->pin || ofd->access || ofd->opened ||
            ofd->leaf;
 }
 
@@ -681,9 +810,9 @@ void fd_ofd_unref(struct open_file *ofd)
                 bkl_enter();
             }
 
-            flags = spin_lock_irqsave(&ofd_lock);
-            access_drop_locked(ofd);
-            spin_unlock_irqrestore(&ofd_lock, flags);
+            if (ofd->access) {
+                fd_ofd_access_drop(ofd);
+            }
             if (lock_any()) {
                 lock_ofd_gone(ofd);
             }
@@ -694,18 +823,19 @@ void fd_ofd_unref(struct open_file *ofd)
             ofd->name = NULL;
             kfree(ofd->leaf);
             ofd->leaf = NULL;
-            kfree(ofd->dirpath);
-            ofd->dirpath = NULL;
+            fd_opened_drop(ofd);
+            flags = spin_lock_irqsave(&rec->list->lock);
+            ofd_unlink(rec);
+            rec->list->count--;
+            spin_unlock_irqrestore(&rec->list->lock, flags);
             if (ofd->vmnt) {
                 struct vfs_mount *mnt = ofd->vmnt;
                 void *node = ofd->vnode;
                 void *handle = ofd->fhandle;
                 void *pin = ofd->pin;
 
-                flags = spin_lock_irqsave(&ofd_lock);
                 ofd->vmnt = NULL;
                 ofd->vnode = NULL;
-                spin_unlock_irqrestore(&ofd_lock, flags);
                 ofd->fhandle = NULL;
                 ofd->pin = NULL;
                 vfs_unpin(mnt, pin);
@@ -732,10 +862,6 @@ void fd_ofd_unref(struct open_file *ofd)
                 vfs_tree_closed(ofd->tree);
                 ofd->tree = NULL;
             }
-            flags = spin_lock_irqsave(&ofd_lock);
-            ofd_unlink(rec);
-            ofd_count--;
-            spin_unlock_irqrestore(&ofd_lock, flags);
             ofd_recycle(rec);
             if (big) {
                 bkl_exit();
@@ -1010,6 +1136,7 @@ int fd_table_init(fd_table_t *table)
     table->cap = 0;
     table->next_free = 0;
     table->sharers = NULL;
+    table->locked = 0;
     spin_lock_init(&table->lock, "fd_table->lock");
     return chunks_reach(table, FD_TABLE_FIRST) == 0 ? 0 : -1;
 }
@@ -2047,7 +2174,8 @@ int fd_alloc_from(fd_table_t *table, int minfd)
     if (!table || minfd < 0 || minfd >= limit) {
         return -EMFILE;
     }
-    if (ofd_count >= fd_file_max && current_proc && !proc_privileged(current_proc)) {
+    if (fd_file_max < FD_FILE_MAX && fd_files_open() >= fd_file_max && current_proc &&
+        !proc_privileged(current_proc)) {
         return table_full(table, minfd, limit) ? -EMFILE : -ENFILE;
     }
     ofd = ofd_alloc();

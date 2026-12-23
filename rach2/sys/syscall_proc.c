@@ -1471,7 +1471,10 @@ static int32_t exec_keep(struct exec_file *f, const struct vfs_ref *ref, struct 
         f->held = keep->interp_file ? keep->interp_file : keep->exe_file;
     }
     if (rc == 0 && keep->interp_file == NULL) {
-        mm_set_exe(keep, link != NULL && link->dirpath != NULL ? link->dirpath : name);
+        char *by = link != NULL ? path_buf_get() : NULL;
+
+        mm_set_exe(keep, by && fd_opened_path(link, by, VFS_PATH_MAX) == 0 ? by : name);
+        path_buf_put(by);
     }
     return rc;
 }
@@ -2347,17 +2350,19 @@ static int exec_alone(void *arg)
  * that of a thread that has ended, goes: the thread takes the leader's id,
  * which is the process id, and leads (`proc_exchange_pids`), with what the
  * process keeps in the leader's record, its alarm and its stop or continue
- * report, as Linux's `de_thread` exchanges the two ids. A tracer of the old
- * leader alone is woken, since no wait of its reports that thread any more
- * (`ptrace_dropped`).
+ * report, as Linux's `de_thread` exchanges the two ids. The alarm moves
+ * before the ids do: an interrupt here can post the tick's signals, since its
+ * processor holds the big lock, and a SIGALRM posted to the old leader after
+ * the exchange is dropped. A tracer of the old leader alone is woken, since no
+ * wait of its reports that thread any more (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
     process_t *old = current_proc->tg->leader;
 
+    proc_alarm_take(current_proc, old);
     proc_exchange_pids(current_proc, old);
     ptrace_dropped(old);
-    proc_alarm_take(current_proc, old);
     current_proc->jc_status = old->jc_status;
     proc_release(old);
 }
@@ -3096,7 +3101,7 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     }
     child->fs->umask = parent->fs->umask;
     vfs_cwd_set(child, parent->fs->cwd_mnt, parent->fs->cwd_node);
-    vfs_root_copy(child, parent);
+    vfs_root_copy(child, parent->fs);
     return proc_cwd_copy(child, parent) != 0 ? -ENOMEM : 0;
 }
 

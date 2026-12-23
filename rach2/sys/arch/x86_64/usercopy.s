@@ -43,13 +43,21 @@ arch_user_copy_bytes_fault:
 
 # size_t arch_user_strcpy(char *dst, const char *src, size_t n): the index of
 # the NUL, which is copied too, n with none among the n bytes, or -1 after a
-# fault. Each byte is read once.
+# fault. A word at a time once the source is aligned, so that no word reaches
+# into a page the string does not, as Linux's strncpy_from_user, and single
+# bytes before that and in the last 8. Each byte is read once and tested as it
+# was copied; the bytes of the last word past the NUL are zero in `dst`, where
+# they are among the n.
 .global arch_user_strcpy
 .type arch_user_strcpy, @function
 arch_user_strcpy:
     xorl %eax, %eax
     testq %rdx, %rdx
     jz 2f
+    movabsq $0x0101010101010101, %r9
+    movabsq $0x8080808080808080, %r10
+    testb $7, %sil
+    jz 3f
 .global arch_user_strcpy_byte
 arch_user_strcpy_byte:
     movb (%rsi,%rax), %cl
@@ -58,8 +66,40 @@ arch_user_strcpy_byte:
     jz 2f
     incq %rax
     cmpq %rdx, %rax
-    jb arch_user_strcpy_byte
+    jae 2f
+    leal (%rsi,%rax), %ecx
+    testb $7, %cl
+    jnz arch_user_strcpy_byte
+3:
+    leaq 8(%rax), %rcx
+    cmpq %rdx, %rcx
+    ja arch_user_strcpy_byte
+.global arch_user_strcpy_word
+arch_user_strcpy_word:
+    movq (%rsi,%rax), %rcx
+    movq %rcx, %r8
+    movq %rcx, %r11
+    subq %r9, %r8
+    notq %r11
+    andq %r11, %r8
+    andq %r10, %r8
+    jnz 4f
+    movq %rcx, (%rdi,%rax)
+    addq $8, %rax
+    cmpq %rdx, %rax
+    jb 3b
 2:
+    ret
+# The lowest bit of R8 is the top one of the word's first zero byte.
+4:
+    leaq -1(%r8), %r11
+    bsfq %r8, %r9
+    notq %r8
+    andq %r8, %r11
+    andq %r11, %rcx
+    movq %rcx, (%rdi,%rax)
+    shrl $3, %r9d
+    addq %r9, %rax
     ret
 .size arch_user_strcpy, .-arch_user_strcpy
 

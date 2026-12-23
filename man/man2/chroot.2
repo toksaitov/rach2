@@ -29,10 +29,20 @@ gives the child a copy of the parent's;
 .Xr execve 2
 keeps it, and the program it runs is found from it.
 While a process has its root in a directory,
-.Xr rmdir 2
-refuses the directory, and
 .Xr umount2 2
 refuses the mount that holds it.
+.Xr rmdir 2
+removes the directory, as on Linux, and the process keeps it as its root:
+it is empty, takes no new name, and
+.Pa /proc/ Ns Ar pid Ns Pa /root
+shows its old path with
+.Ql \ (deleted)
+after it.
+On KRFFS
+.Xr rmdir 2
+fails with
+.Er EBUSY
+instead.
 .Pp
 The working directory stays where it is when it is inside the new root,
 and
@@ -113,11 +123,11 @@ enters a directory outside it, where
 .Xr getcwd 2
 fails with
 .Er ENOENT .
-It also checks that
-.Xr rmdir 2
-and
+It also checks that, while a process has its root there,
 .Xr umount2 2
-are refused while a process has its root there.
+is refused, and
+.Xr rmdir 2
+is refused on KRFFS and leaves the process its root on tmpfs.
 .Sh ERRORS
 .Bl -tag -width "[ENAMETOOLONG]"
 .It Bq Er EACCES
