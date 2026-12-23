@@ -3,9 +3,10 @@
 # lost.sh: whether the compositor loses windows of X11 programs, with its own
 # wlroots and with another one, by turns.
 #
-# Usage: lost.sh [-t TURNS] LIBS PROGRAM [ARGUMENT...]
+# Usage: lost.sh [-t TURNS] LIBS|own PROGRAM [ARGUMENT...]
 #
-# LIBS is a directory with the other libwlroots. Each of the TURNS, four
+# LIBS is a directory with the other libwlroots; the word own leaves the second
+# desktop of each turn out. Each of the TURNS, four
 # without -t, has two desktops of desk.sh one after the other, the first with
 # labwc as it is and the second with LIBS, and runs PROGRAM on each as root,
 # with ENV and XUID as ../x11-lost-window/xmap.py wants them. A turn's line
@@ -29,10 +30,12 @@ alone()
 
 trap 'sh desk.sh down 2> /dev/null' EXIT
 trap 'exit 143' INT TERM HUP
+ways='own other'
+[ "$libs" != own ] || ways=own
 i=0
 while [ $i -lt "$turns" ]; do
     i=$((i + 1))
-    for way in own other; do
+    for way in $ways; do
         alone || { echo "lost: somebody is signed in" >&2; exit 1; }
         with=
         [ $way = own ] || with=$libs

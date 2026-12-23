@@ -25,7 +25,9 @@ As root on the installed system, in a directory of the data partition that holds
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |
 | `python3 hunt.py -n 30` | starts Steam in a row beside six busy threads, and leaves all as it is, with the waits and the sockets' queues kept, when a window is missing |
-| `sh lost.sh LIBS PROGRAM` | runs PROGRAM, such as `x11-lost-window/xmap.py` on `later/x11-lost-window`, on fresh desktops with labwc's own wlroots and with the one in LIBS, by turns |
+| `sh lost.sh LIBS PROGRAM` | runs PROGRAM, such as `x11-lost-window/xmap.py` on `later/x11-lost-window`, on fresh desktops with labwc's own wlroots and with the one in LIBS, by turns; `own` for LIBS leaves the second out |
+| `python3 holds.py run`, `holds.py read DIRECTORY` | traces every hold of the big lock during two warm starts of Steam, and prints who held it and how long |
+| `sh remote.sh CLIENT` | connects twice to a remote desktop of the account, from a listener on the loopback with a credential of its own; CLIENT is `rdp/measure`'s `rdp-measure` |
 | `sh run.sh clean` | removes the account, its home and the directory |
 
 The programs draw on a compositor of their own that has no screen, so the panel shows nothing, and their sound goes to a sink that plays nothing. No account signs in to any program. Each but Steam has no network, and Steam installs its update with none. A run stops before its next program when somebody signs in to the machine.
@@ -103,6 +105,23 @@ Loop d's kernel, b093959b71ff, is the second install's, 0333df7565 of 95ec8b1176
 | Removing the old copy, 8,937 names | 1.3 (1.1 to 1.3) | 0.9 (0.8 to 1.0) |
 
 Making the new copy, 9,382 names or so, takes 4.1 to 4.4 s before and 2.0 s in four of the six starts after; in the other two it ran into the names that follow it, which hides its end. Page faults, the programs' own code and the disk's reads stay as they were. Linux takes 7.41 s for the start.
+
+### The later kernel's repairs together
+
+a8e50dba70, of 08c12a8517, joins that change with the other repairs of the later installation. It ran on the same trial system: seconds to the drawn window of warm starts, the middle one with the least and the most, of six for Steam, Firefox and Chromium and of three for the others. The joined kernel is that of the first table, on an earlier system.
+
+| | Joined, d37cbf3af3 | Later, a8e50dba70 |
+|---|---:|---:|
+| Steam | 16.44 on 0333df7565 | 12.56 (12.07 to 13.88) |
+| VS Code | 4.45 (4.33 to 4.65) | 4.42 (4.38 to 4.47) |
+| IDEA | 10.26 (10.00 to 10.52) | 10.17 (10.08 to 10.19) |
+| Blender | 1.54 (1.53 to 1.60) | 1.53 (1.52 to 1.54) |
+| Firefox | 2.70 (2.62 to 2.75) | 2.86 (2.74 to 2.88) |
+| Chromium | 1.62 (1.57 to 1.64) | 1.78 (1.71 to 2.02) |
+
+* The kernel's time for Steam is 10.8 s, after 13.0 with the kept path alone and 16.3 before it, and the threads' waits for the big lock 1.8 s, after 2.9 and 3.5.
+* Chromium's own code took 2.77 s in place of 2.23, with a tenth more page faults, and the account's profile had been used since. So the last two rows do not compare the kernels alone.
+* `holds.py` traced the first 7.9 s of one start and the last 6.9 s of another. The lock is held for 3.2 s of a start of 12 s, and all threads wait 0.9 s for it without the profile. The middle hold is 1 to 2 us, 99 of 100 are below 80 us and the longest is 5.4 ms.
 
 ### Steam's window under load
 
