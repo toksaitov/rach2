@@ -1759,6 +1759,18 @@ void frame_ref(uintptr_t phys)
     resident_refs++;
 }
 
+/** `frame_ref` of each frame of `phys` that `which` names. */
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    uint32_t i;
+
+    for (i = 0; i < 32u; i++) {
+        if (which & (1u << i)) {
+            frame_ref(phys[i]);
+        }
+    }
+}
+
 /** Drop a reference to a page of the resident-read row; fail any other
  * row, where no shared page is freed. */
 void free_frame(uintptr_t phys)

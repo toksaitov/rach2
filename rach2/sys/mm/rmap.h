@@ -73,6 +73,26 @@ int rmap_ready(void);
  */
 void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list);
 
+/* The entries one `rmap_add_run` takes at most, a fault-around's. */
+#define RMAP_RUN 16u
+
+/* One entry `rmap_add_run` records, as `rmap_add`'s arguments name it. */
+struct rmap_new {
+    uintptr_t va;
+    uintptr_t phys;
+    int list;
+};
+
+/**
+ * Record the `n` entries `m` of `dir`, at most RMAP_RUN and each of a frame
+ * the allocator counts, as `rmap_add` records each, with the pool's lock and
+ * the page lists' taken once for all of them, as Linux's set_pte_range maps
+ * a run of pages with one folio_add_file_rmap_ptes (mm/memory.c). A frame
+ * joins its list after its chain's lock is let go, so the caller holds the
+ * page-table lock, under which alone these records can go again.
+ */
+void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n);
+
 /**
  * Take out the record of the entry of `dir` at `va` for the frame at
  * `phys`, before the entry's reference on the frame is dropped; the frame

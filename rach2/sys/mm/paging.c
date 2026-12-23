@@ -65,6 +65,7 @@ static int frame_is_anon(uintptr_t phys);
 static int rss_kind(const vma_t *r, uintptr_t phys);
 static void rss_count(const page_dir_t *dir, int kind, long pages);
 static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list);
+static uintptr_t rmap_frame(pte_t e);
 static int rmap_list(const vma_t *r, uintptr_t phys);
 static int spaces_join(struct mm *mm, const struct vm_file *f);
 
@@ -852,8 +853,48 @@ static int file_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
 
 /* The pages a read fault of a file maps at most, its own among them:
  * Linux's fault_around_pages, 64 KiB (mm/memory.c:5194-5195). */
-#define FAULT_AROUND      16u
+#define FAULT_AROUND      RMAP_RUN
 #define FAULT_AROUND_SPAN ((uintptr_t)FAULT_AROUND * PAGE_SIZE)
+
+/**
+ * Map each frame `phys[i]`, 0 for none, of the `n` pages of the region `vma`
+ * from `from` on, at most FAULT_AROUND, whose entry is empty and which is no
+ * guard page, with the entry bits `flags`, and clear `phys[i]`, whose
+ * reference the entry then has. The reverse map and the resident counts take
+ * the pages in one call each. The page-table lock is held, and one table,
+ * which is there, holds the pages. Returns the pages mapped, a bit each.
+ */
+static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, uintptr_t *phys,
+                        uint32_t n, pte_t flags)
+{
+    pte_t *table = mmu_user_table(mm->dir, from, 0);
+    struct rmap_new recs[FAULT_AROUND];
+    long change[MM_RSS_KINDS] = {0, 0, 0};
+    int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE);
+    uint32_t i, count = 0, mapped = 0;
+
+    for (i = 0; table && i < n; i++) {
+        uintptr_t va = from + (uintptr_t)i * PAGE_SIZE;
+        pte_t *e = &table[MMU_INDEX(va)];
+
+        if (!phys[i] || *e != 0 || (guards && vm_guarded(&mm->vm, va))) {
+            continue;
+        }
+        *e = PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
+        change[rss_kind(vma, phys[i])]++;
+        recs[count].list = rmap_list(vma, phys[i]);
+        if (rmap_frame(*e) && recs[count].list >= 0) {
+            recs[count].va = va;
+            recs[count].phys = phys[i];
+            count++;
+        }
+        phys[i] = 0;
+        mapped |= 1u << i;
+    }
+    rmap_add_run(mm->dir, recs, count);
+    mm_resident_add(mm->dir, change);
+    return mapped;
+}
 
 /**
  * Map the pages of the file `f` around `page`, which a read fault of its
@@ -928,18 +969,8 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     vma = callback_end(mm, bkl) == 0 ? vm_find(&mm->vm, from) : NULL;
     if (vma && i != 0 && region_same(mm, from, f, prot, pgoff, seq) && vma->end >= to) {
         lock = mm_ptl_lock(mm);
-        table = mmu_user_table(mm->dir, from, 1);
-        for (i = 0; table && i < n; i++) {
-            if (phys[i] && table[MMU_INDEX(from + i * PAGE_SIZE)] == 0 &&
-                !vm_guarded(&mm->vm, from + i * PAGE_SIZE)) {
-                table[MMU_INDEX(from + i * PAGE_SIZE)] =
-                    PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
-                rmap_entry(mm->dir, from + i * PAGE_SIZE, 0, table[MMU_INDEX(from + i * PAGE_SIZE)],
-                           rmap_list(vma, phys[i]));
-                rss_count(mm->dir, rss_kind(vma, phys[i]), 1);
-                mapped |= from + i * PAGE_SIZE == page;
-                phys[i] = 0;
-            }
+        if (mm->zaps == seq) {
+            mapped = (map_run(mm, vma, from, phys, n, flags) >> ((page - from) / PAGE_SIZE)) & 1u;
         }
         mm_ptl_unlock(mm, lock);
     }
@@ -5734,20 +5765,43 @@ void frame_ref(uintptr_t phys)
     (void)frame_get(phys);
 }
 
+/** `frame_get` with `frame_lock` held. */
+static int frame_get_locked(uintptr_t phys)
+{
+    uintptr_t frame = phys / PAGE_SIZE;
+
+    if (frame < _frames_number && _frames[frame] != 0 && _frames[frame] < FRAME_REF_MAX - 1) {
+        _frames[frame]++;
+        return 1;
+    }
+    return 0;
+}
+
 /** `frame_ref`, saying whether it took the reference: 1, or 0 for a frame
  * it leaves alone, which a later `frame_unref` must then not drop. */
 static int frame_get(uintptr_t phys)
 {
-    uintptr_t frame = phys / PAGE_SIZE;
     uint32_t flags = spin_lock_irqsave(&frame_lock);
-    int taken = 0;
+    int taken = frame_get_locked(phys);
 
-    if (frame < _frames_number && _frames[frame] != 0 && _frames[frame] < FRAME_REF_MAX - 1) {
-        _frames[frame]++;
-        taken = 1;
-    }
     spin_unlock_irqrestore(&frame_lock, flags);
     return taken;
+}
+
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    uint32_t i, flags;
+
+    if (which == 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&frame_lock);
+    for (i = 0; i < 32u; i++) {
+        if (which & (1u << i)) {
+            (void)frame_get_locked(phys[i]);
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, flags);
 }
 
 /** Count `frame`, whose word just reached 0, among the free frames, with

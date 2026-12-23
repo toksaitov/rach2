@@ -1577,18 +1577,17 @@ static int filemap_mkwrite_disk(struct vm_file *f, uint32_t pgoff, uintptr_t phy
  * sixteen pages a fault, as it would were the pages still mapped. A page
  * past the file's end is in neither, since a truncation takes those out
  * under the file's lock, under which the pages are looked up here, and the
- * cache lends only pages of the file as it is now. At most the first 32 of
- * the range come from the cache. With `hits` set, the pages lent count
- * against the file's misses (`struct dshare`); without it, after the
- * fault's read, they may be pages that read brought in, and count for
- * nothing. Returns the pages lent.
+ * cache lends only pages of the file as it is now. With `hits` set, the
+ * pages lent count against the file's misses (`struct dshare`); without it,
+ * after the fault's read, they may be pages that read brought in, and count
+ * for nothing. Returns the pages lent.
  */
 static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t count,
                                     uintptr_t *phys, int hits)
 {
     struct filemap *m = (struct filemap *)f;
     struct vfs_ref file;
-    uint32_t flags = 0, i, lent = 0, missing = 0;
+    uint32_t flags = 0, i, lent = 0, missing = 0, have = 0;
     int entered = disk_call_begin(m, &flags);
 
     for (i = 0; i < count; i++) {
@@ -1603,15 +1602,15 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
     for (i = 0; i < count; i++) {
         phys[i] = shmem_resident(m->sh, first + i);
         if (phys[i]) {
-            frame_ref(phys[i]);
+            have |= 1u << i;
             lent++;
-        } else if (i < 32u) {
+        } else {
             missing |= 1u << i;
         }
     }
-    if (missing && !m->ds->stores &&
-        filecache_lend(&m->entry, first, count < 32u ? count : 32u, phys) != 0) {
-        for (i = 0; i < count && i < 32u; i++) {
+    frame_ref_some(phys, have);
+    if (missing && !m->ds->stores && filecache_lend(&m->entry, first, count, phys) != 0) {
+        for (i = 0; i < count; i++) {
             if ((missing & (1u << i)) && phys[i]) {
                 phys[i] = disk_adopt(m, first + i, phys[i]);
                 lent += phys[i] != 0;
