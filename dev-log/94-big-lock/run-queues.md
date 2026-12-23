@@ -2,7 +2,7 @@
 
 What `sched_lock` costs, measured on 23 December 2026 at 4b23a5c71 (`later/sleepers`) beside Linux 6.18.67, before any code of 94-11 in [plan.md](plan.md). The program is `run-queues/wakes.c`. The counts since the futex calls and the switch were shortened are in [switch.md](switch.md).
 
-* **It is a fault of design, and today it costs little.** That was reckoned without the ticks, which add some 0.12 s to a start of IDEA on the LENOVO, by a later count ([switch.md](switch.md)). In the starts of real programs on the LENOVO everything the scheduler does with interrupts off, the waits for this lock among it, is 3 to 7 of 100 samples of the kernel. The step waits.
+* **It is a fault of design, and today it costs little.** That was reckoned without the ticks, whose waits took some 0.14 s of processor time in a start of IDEA on the LENOVO until `later/idea-start` set them apart ([switch.md](switch.md)). In the starts of real programs on the LENOVO everything the scheduler does with interrupts off, the waits for this lock among it, is 3 to 7 of 100 samples of the kernel. The step waits.
 * **Where processes do nothing but wake each other it costs much.** Four pairs, each on a processor of its own, wait for it in a third of their time.
 * **The same program shows two larger things:** forks do not scale, which is the big lock, and in a guest a third of a switch is a write to the timer's chip.
 
