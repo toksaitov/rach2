@@ -23,6 +23,8 @@ The rest of the kernel uses `fd.h` (the tables, entries and descriptions; `fd_al
 
 ## Design
 
+One ended open description and its spare access-count record may be kept on each processor after the last reference releases all their holds and removes the description from the live list. A later allocation on that processor clears and reuses both, saving two heap allocations and two frees. The path pages are already kept by the calling thread.
+
 Each live description retains the allocating thread group's initial-namespace pid until its final release, even after that process exits. `fd_files_creators` lists those ids for debugfs's `files/creators` ([debugfs(5)](../../../man/man5/debugfs.5)). It walks the list in batches of 32 records, each under the list's spinlock, and formats them with the lock given back; a cursor record holds its place on the list between batches, as a cursor dentry holds `dcache_readdir`'s in Linux 6.12.115 (`fs/libfs.c:107-140`), so that no hold of the lock grows with the number of descriptions. A description live through the whole walk is listed once, one allocated during it is not, and one released during it may be. The KVM lifetime checks count only descriptions allocated by their workload, including a description whose object has closed but whose final reference leaked; their counts are taken while the workload's descriptions do not change, so the walk counts them exactly.
 
 ### Descriptor tables
