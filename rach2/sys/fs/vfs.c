@@ -2460,6 +2460,15 @@ static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
     return !mnt->type->ns_serialised || (!(flags & VFS_WALK_LOCK) && !record);
 }
 
+/** Whether a walk that leaves the big lock with its caller for a file's
+ * attributes (`vfs_resolve_attrs`) may end on `mnt`: not on a type whose
+ * attributes are read under the namespace lock, KRFFS and its boot root among
+ * them. */
+static int kept_end_ok(const struct vfs_mount *mnt)
+{
+    return !mnt->type->ns_serialised || mnt->type->ops->lookup_rcu != NULL;
+}
+
 /** Drop a hold on `node` of `mnt` that a walk without the big lock took: the
  * last of a type whose `put` needs the big lock (`reads_unlocked`) under it,
  * and any other without. May sleep. */
@@ -2907,6 +2916,8 @@ struct walk {
     int mode;           /* WALK_READS, WALK_KEEPS, WALK_BIG or WALK_DONE */
     int big;            /* it began under the big lock and stays there */
     int cached;         /* it never takes the big lock (`vfs_resolve_cached`) */
+    int *kept_big;      /* 1 there when its answer leaves the big lock with the
+                         * caller (`vfs_resolve_attrs`), or NULL */
     int flags;          /* VFS_WALK_ flags, WALK_UNMOUNT and WALK_SYNTH */
     int real;           /* judge the search checks by the real ids */
     int missing;        /* it ends at the missing name in `leaf` (VFS_WALK_CREATE) */
@@ -4013,7 +4024,8 @@ static int walk_end(struct walk *w)
     int lock = (w->flags & VFS_WALK_LOCK) && mnt->type->ns_serialised;
     int rc = walk_event(w, NULL, WALK_GATE_DONE);
 
-    if (w->cached && !cached_end_ok(mnt, w->flags, w->record && w->record->entry)) {
+    if ((w->cached && !cached_end_ok(mnt, w->flags, w->record && w->record->entry)) ||
+        (w->kept_big && !kept_end_ok(mnt))) {
         return WALK_AGAIN;
     }
     if (rc == 0 && vfs_mount_gone(mnt) && !(w->flags & WALK_UNMOUNT)) {
@@ -4102,8 +4114,9 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
 }
 
 /** End the walk `w`: let go of what it keeps, of where it stands too unless
- * `answered`, of its path pages, and of the read section or the big lock. May
- * sleep when it holds what it keeps. */
+ * `answered`, of its path pages, and of the read section or the big lock, which
+ * an answer leaves with a caller that asks for it (`kept_big`). May sleep when
+ * it holds what it keeps. */
 static void walk_close(struct walk *w, int answered)
 {
     if (w->mode == WALK_READS) {
@@ -4117,7 +4130,11 @@ static void walk_close(struct walk *w, int answered)
     path_buf_put(w->links.target);
     if (w->mode == WALK_BIG) {
         walk_hold_drop(&w->cur);
-        bkl_exit();
+        if (answered && w->kept_big) {
+            *w->kept_big = 1;
+        } else {
+            bkl_exit();
+        }
     }
     w->mode = WALK_DONE;
 }
@@ -4252,6 +4269,7 @@ static int resolve_path(const struct vfs_ref *start, const char *path, int flags
     }
     w.seen = &seen;
     w.cached = 0;
+    w.kept_big = NULL;
     w.flags = flags;
     w.real = (flags & VFS_WALK_REAL_IDS) != 0;
     w.leaf = leaf;
@@ -4333,21 +4351,19 @@ void vfs_cached_release(struct vfs_ref *ref)
     }
 }
 
-int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
-                       int flags, struct vfs_ref *out, struct vfs_name **entry)
+/** One attempt at `path`, as `vfs_resolve_cached` says and with its arguments,
+ * by the walk `w`, whose `seen`, `cached` and `kept_big` the caller has set. */
+static int resolve_once(struct walk *w, const struct vfs_ref *start, const char *path, int flags,
+                        struct vfs_ref *out, struct vfs_name **entry)
 {
     struct walk_record record;
     struct vfs_ref held;
     const char *rest;
-    struct walk w;
     int rc;
 
-    if (entry) {
-        *entry = NULL;
-    }
-    if (!path || !vfs_root_mounted() || path_buf_start(path, &held, &rest) != 0 ||
-        (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK | VFS_WALK_CREATE |
-                   VFS_WALK_TABLES)) ||
+    if (!path || (path[0] != '/' && !start) || !vfs_root_mounted() ||
+        path_buf_start(path, &held, &rest) != 0 ||
+        (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK | VFS_WALK_CREATE)) ||
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
@@ -4355,18 +4371,43 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
     record.entry = entry;
     record.scope = NULL;
     record.dir = NULL;
-    w.seen = seen;
-    w.cached = 1;
-    w.flags = flags;
-    w.real = (flags & VFS_WALK_REAL_IDS) != 0;
-    w.leaf = NULL;
-    w.leafcap = 0;
-    w.record = &record;
-    rc = walk_run(&w, start, path, 0);
+    w->flags = flags;
+    w->real = (flags & VFS_WALK_REAL_IDS) != 0;
+    w->leaf = NULL;
+    w->leafcap = 0;
+    w->record = &record;
+    rc = walk_run(w, start, path, 0);
     if (rc == 0) {
-        *out = w.cur;
+        *out = w->cur;
     }
     return rc == WALK_AGAIN ? VFS_CACHED_MISS : rc;
+}
+
+int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                       int flags, struct vfs_ref *out, struct vfs_name **entry)
+{
+    struct walk w;
+
+    if (entry) {
+        *entry = NULL;
+    }
+    w.seen = seen;
+    w.cached = 1;
+    w.kept_big = NULL;
+    return resolve_once(&w, start, path, flags, out, entry);
+}
+
+int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                      int flags, struct vfs_ref *out, int *big)
+{
+    struct walk w;
+
+    *big = 0;
+    w.seen = seen;
+    w.cached = 0;
+    w.kept_big = big;
+    return resolve_once(&w, start, path, flags & (VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS), out,
+                        NULL);
 }
 
 int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct vfs_ref *out,
