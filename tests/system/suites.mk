@@ -2128,8 +2128,8 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # the cache when the removals begin, many files each written behind a lock
 # file, as Nix writes its store, synced files moved by rename and by link into
 # directories made a moment before, synced files put in their places in forty
-# directories by rename as Steam puts an update's, with fewer flushes of the
-# disk than one for each ten moves, and again beside a busy flusher, synced
+# directories by rename as Steam puts an update's, and again beside a busy
+# flusher, synced
 # files linked into a new copy of a runtime as Steam's container does, whose
 # names are then removed or renamed out of it beside another process's syncs,
 # synced files cut and made longer again and two files taken past 2 GiB, synced
