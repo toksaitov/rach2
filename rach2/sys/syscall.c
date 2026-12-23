@@ -3280,10 +3280,23 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
+/** The requests on `entry`, an end of a pseudo-terminal, as
+ * `ioctl_locked`'s, under the big lock. */
+static long pty_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg)
+{
+    long rc;
+
+    bkl_enter();
+    rc = ioctl_locked(entry, request, arg);
+    bkl_exit();
+    return rc;
+}
+
 /**
  * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO on
  * `entry`, whose type's ioctl runs without the big lock
- * (`file_ioctl_unlocked`), in Linux's order: FICLONE and FICLONERANGE,
+ * (`file_ioctl_unlocked`): an end of a pseudo-terminal's are `pty_ioctl`'s,
+ * and any other's go in Linux's order: FICLONE and FICLONERANGE,
  * which `do_vfs_ioctl` answers for a descriptor of any type
  * (fs/ioctl.c); the type's own ioctl; and for a Unix socket a
  * request that ioctl does not answer goes to the interface requests
@@ -3296,6 +3309,9 @@ static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     int handled = 0;
     long rc;
 
+    if (pty_slave_tty(entry) || pty_master_link(entry)) {
+        return pty_ioctl(entry, request, arg);
+    }
     if (fs_clone_request(request)) {
         bkl_enter();
         rc = fs_clone_ioctl(entry, request, arg, &handled);
@@ -4366,7 +4382,8 @@ static void _syscall_handler(isr_params_t *params)
  * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
- * and readv and writev for a pipe end or Unix socket (`vec_call_lock`),
+ * and readv and writev for a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`),
  * or for a file or directory of a type that sets `reads_unlocked`
  * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
