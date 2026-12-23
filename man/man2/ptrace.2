@@ -43,6 +43,8 @@ receives
 and may reap it.
 A tracer that ends lets its tracees go, and the parent of one whose
 process has ended is told of the end the same way.
+A tracee stopped then runs on, without the signal of a stop the tracer's wait
+has reported, and with the signal of one that no wait has seen, as on Linux.
 The end of a tracee sends the tracer a
 .Dv SIGCHLD
 too, with

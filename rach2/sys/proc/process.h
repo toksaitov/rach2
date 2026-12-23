@@ -1340,12 +1340,9 @@ void proc_set_parent(process_t *p, uint32_t ppid);
 void proc_share_parent(process_t *p, const process_t *with);
 
 /** Make the process `tgid` the tracer of the record `p`, 0 for none,
- * keeping the index by tracer that a wait walks (`proc_tracees`). It takes
- * the list lock. */
+ * keeping the index by tracer that a wait walks (`proc_tracees`). The caller
+ * holds the list lock to write, and changes `ptrace` in the same hold. */
 void proc_set_tracer(process_t *p, uint32_t tgid);
-
-/** `proc_set_tracer` for a caller that holds the list lock to write. */
-void proc_set_tracer_locked(process_t *p, uint32_t tgid);
 
 /** The first record of the chain that holds every process leader whose
  * parent is `ppid`, NULL when there is none; the chain, followed by

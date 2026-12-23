@@ -52,7 +52,6 @@ static void tasklist_read_unlock(uint32_t flags);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_set_parent(struct process *p, uint32_t ppid);
 static void proc_set_tracer(struct process *p, uint32_t tgid);
-static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
 static void proc_share_group(struct process *p, const struct process *with);
