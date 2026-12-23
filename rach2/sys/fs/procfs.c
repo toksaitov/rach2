@@ -7715,6 +7715,14 @@ int procfs_fd_is_sys(struct fd_entry *e)
     return pf && pf->origin_file == SYNTH_SYS_UEVENT;
 }
 
+int procfs_fd_stat_unlocked(const struct fd_entry *e)
+{
+    const struct procfs_file *pf = (const struct procfs_file *)e->priv;
+
+    return e->type == FD_TYPE_PROC && pf && pf->origin_file != SYNTH_SYS_UEVENT &&
+           pf->origin_file != SYNTH_PROC_ASOUND && pf->origin_file != SYNTH_PROC_SYSCTL;
+}
+
 uint32_t sysfs_ino(int node, int key, int file)
 {
     if (node == SYSFS_REG) {
