@@ -376,6 +376,29 @@ On 2026-12-23 `run.sh` ran once in the UEFI guest, from the fifth install's end,
 
 The LENOVO has it since 21:19 on 2026-12-23.
 
+## The eighth install
+
+Task 6900 built the system of 220d4bf83 of `later/eighth-b`, with the seventh install as what it replaces. The [record of the install](../fixups/2026-12-23-eighth.md) has its commits, its digests and what is owed.
+
+| | |
+|---|---|
+| System | `/nix/store/1f96md79s509x9zqbnjvcdj2k0xq35x5-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `528b88b027892ef36072d7c5567eb78857b431ee8cee2322d281b764d5a49b7c` |
+| Store paths that `907qqb4l` lacks | 22: an export of 24,953,296 bytes, 94,316 KiB and 19,949 inodes on the data partition |
+
+One program changes, `rach2-read-ahead`. The verbs of run.sh are the seventh install's. The way back is `907qqb4l` with `aacdccc15c52`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-8/`.
+
+`try` and `untry` are for a kernel alone on the eighth system. They use its twin, `/nix/store/pkakf3601g9mx0lfj2yird9kicsvqy0j-nixos-system-rach2-27.05pre-git`, built from 220d4bf83 with an empty line more at the end of `nix/Readme.md`: 5 paths, an export of 10,939,808 bytes, 13,480 KiB and 1,084 inodes. The kernel is named by its digest, and its file is `k-` with the first twelve digits of it, beside the export:
+
+```
+sh run.sh try DAY SHA256
+sh run.sh untry SHA256
+```
+
+On 2026-12-23 `run.sh` ran once in the UEFI guest, from the seventh install's end, all in memory, and passed: `load` with the 22 paths deleted first in 7 s, `trial` in 25 s, `commit` in 113 s and `back` in 42 s. The files at the four starts that were compared, and the slots, the menu, the profile and the record after `back`, were as in the seventh install's walk. The 19 power cuts and `try` and `untry` with these values did not run.
+
+The LENOVO has it since 23:20 on 2026-12-23. `volumes` did not end there: it waited ten minutes for the first line of a step whose machine was in recovery already, and `e2fsck` was run by hand. `start` and `volumes` are changed since. A stand-in for the machine forced the restart before the first line, the loss of what `e2fsck` said, and a volume that is not clean: the first passes now, where the old script waited its time out, and the others fail with the next command named. The changed script has not run in the UEFI guest, nor on the LENOVO.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
