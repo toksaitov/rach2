@@ -66,6 +66,7 @@ static int failures, depth, opened, refs, active, busy, resolves;
    on another mount, a missing path, a shared mapping of the file, and a
    shared mapping made during the sync. */
 static int open_error, sync_error, switch_mount, missing, mapped, map_in_sync;
+static int whole_syncs, data_syncs; /* the calls of vfs_fsync and of vfs_fdatasync */
 static char payload[4096], replacement[512], output[512];
 /* The walk sequence, which each modelled change of what a path names moves. */
 static uint64_t seq_now;
@@ -284,9 +285,20 @@ int vfs_fsync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
     (void)mnt;
     (void)handle;
     (void)seen;
+    whole_syncs++;
     if (map_in_sync) {
         mapped = 1;
     }
+    return sync_error;
+}
+
+/** Sync the backing file but for its times and return `sync_error`. */
+int vfs_fdatasync(struct vfs_mount *mnt, void *handle, uint32_t *seen)
+{
+    (void)mnt;
+    (void)handle;
+    (void)seen;
+    data_syncs++;
     return sync_error;
 }
 
@@ -433,6 +445,7 @@ static void reset(void)
     mount.dev = &disk;
     depth = opened = refs = active = busy = resolves = 0;
     open_error = sync_error = switch_mount = missing = mapped = map_in_sync = 0;
+    whole_syncs = data_syncs = 0;
     waiting = NULL;
 }
 
@@ -599,6 +612,29 @@ static void moved_row(void)
           "detach releases the attachment on the other mount");
 }
 
+/** The device's flush syncs the file without its times, and one that fails
+ * answers EIO and leaves the device's writes unflushed for the next. */
+static void flush_row(void)
+{
+    block_device_t *loop;
+
+    reset();
+    check(loop_attach(0, "/image", 1) == 0 && whole_syncs == 1 && data_syncs == 0,
+          "an attachment syncs the file whole");
+    loop = loop_attached_at(0);
+    check(loop && loop->write(loop, 0, 1, payload) == 0 && loop->unflushed,
+          "a write leaves the device unflushed");
+    sync_error = -EROFS;
+    check(loop && loop->flush(loop, NULL) == -EIO && data_syncs == 1 && loop->unflushed,
+          "a failed flush is told and leaves the write unflushed");
+    sync_error = 0;
+    check(loop && loop->flush(loop, NULL) == 0 && data_syncs == 2 && whole_syncs == 1 &&
+              !loop->unflushed,
+          "a flush syncs the file without its times");
+    check(loop_detach(0) == 0 && !depth && !opened && !refs && !active,
+          "detach releases the flushed attachment");
+}
+
 /** Check cleanup after each failing step under the namespace lock: a path
  * that went, an open or a sync that failed, a writer in flight, and a
  * shared mapping of the file made before the attach or while its sync
@@ -652,13 +688,14 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /** Run the relocation row, the phase and nested rows, the moved path's
- *  row and the error rows, and return 1 when any check failed. */
+ *  row, the flush's and the error rows, and return 1 when any check failed. */
 int main(void)
 {
     relocation_row();
     phase_row();
     nested_row();
     moved_row();
+    flush_row();
     error_rows();
     if (!failures) {
         printf("loop-attach-hosttest: result: pass: relocation, reuse and cleanup\n");

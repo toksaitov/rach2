@@ -49,7 +49,9 @@
  * backing file before it returned. The counts are taken after the mount, so
  * the mount's own write of the volume's dirty flag is not among them.
  * `loopdevprobe ext2back` attaches an image that lives on an ext2 volume, and
- * refuses it a second device under a second name.
+ * refuses it a second device under a second name. It also writes a sector of
+ * the image in place through the device's node and syncs the node, which may
+ * flush the disk once and not again for the file's times.
  * `loopdevprobe nested PORT` writes in an ext2 image on an ext2 volume and
  * on the volume while it syncs and sends bytes through the host's echo at
  * PORT, so that the image's write-back runs the volume's on the same kernel
@@ -108,6 +110,9 @@
 
 /* The writes the durable mode makes, each a sync point of KRFFS. */
 #define DURABLE_WRITES 128
+
+/* The writes in place that the ext2back mode syncs, each by itself. */
+#define PLACE_WRITES 16
 
 #define ENOENT 2
 #define ENXIO  6
@@ -996,7 +1001,6 @@ static void durable_mode(void)
     if (rc != 0) {
         fail_with("mounting the image", rc);
     }
-    (void)proc_disk_number;
     filler = syscall3(SYS_OPEN, (long)join(path, mount_dir, "filler.bin"),
                       O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (filler < 0) {
@@ -1040,6 +1044,44 @@ static void durable_mode(void)
 }
 
 /**
+ * Require that a sync of device A after a write in place flushes the disk at
+ * most once, as /proc/disk counts its flushes: the file's data takes one, and
+ * its times none. The rest of a machine may flush the disk meanwhile, so one
+ * write of PLACE_WRITES that meets no other flush is enough; where a sync
+ * flushes twice, every one of them counts two.
+ */
+static void place_writes(void)
+{
+    static char sector[512];
+    int fd = syscall3(SYS_OPEN, (long)node_a, O_RDWR, 0);
+    int least = -1, i;
+
+    if (fd < 0) {
+        fail_with("opening the device to write in place", fd);
+    }
+    if (syscall3(SYS_READ, fd, (long)sector, (int)sizeof(sector)) != (int)sizeof(sector)) {
+        fail("reading the sector to write in place");
+    }
+    for (i = 0; i < PLACE_WRITES; i++) {
+        int before = proc_disk_number("disk-flushes"), made;
+
+        if (syscall3(SYS_LSEEK, fd, 0, 0) != 0 ||
+            syscall3(SYS_WRITE, fd, (long)sector, (int)sizeof(sector)) != (int)sizeof(sector)) {
+            fail("writing the sector in place");
+        }
+        if (syscall1(SYS_FSYNC, fd) != 0) {
+            fail("syncing the device after a write in place");
+        }
+        made = proc_disk_number("disk-flushes") - before;
+        least = least < 0 || made < least ? made : least;
+    }
+    syscall1(SYS_CLOSE, fd);
+    if (least > 1) {
+        fail_with("the disk's flushes for a write in place of the image", least);
+    }
+}
+
+/**
  * `ext2back`: the volume the file lives on need not be a FAT one, and a file
  * is named by its mount and its node rather than by a path, so a hard link
  * to an attached image is the same file and a second device over it is
@@ -1062,6 +1104,7 @@ static void ext2back_mode(void)
     if (control_on(attach_b, alias) != -EBUSY) {
         fail("the same file was attached twice under two names");
     }
+    place_writes();
     rc = mount_at((long)node_a, (long)mount_dir, (long)"krffs", 0, 0);
     if (rc != 0) {
         fail_with("mounting the image on the ext2 volume", rc);

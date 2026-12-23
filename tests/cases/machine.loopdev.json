@@ -153,7 +153,7 @@
     },
     {
       "case_id": "machine.loopdev.ext2back",
-      "behavior": "an image on an ext2 volume is attached, mounted and written, and its second name, a hard link, is refused a device of its own",
+      "behavior": "an image on an ext2 volume is attached, mounted and written, its second name, a hard link, is refused a device of its own, and a sync of the device after a write in place flushes the disk once",
       "units": ["loopdev"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
@@ -167,7 +167,7 @@
         {"machine_id": "ext2back", "qemu": {"kernel": "kernel", "initrd": "test-image", "disks": ["loopdev-ext2back"], "cpu": "max", "processors": 1, "memory_bytes": 134217728, "firmware": "direct", "devices": [], "boot_options": ["rach2.rescue"]}, "console": "serial", "qmp": true, "helper": false}
       ],
       "assertions": [
-        {"assertion_id": "probe-ok", "checks": "loopdevprobe's line says LOOPPROBE OK (ext2back), never LOOPPROBE FAIL", "source": "scenario"}
+        {"assertion_id": "probe-ok", "checks": "loopdevprobe's line says LOOPPROBE OK (ext2back), never LOOPPROBE FAIL: of 16 writes in place, each synced, one at least cost no second flush of the disk, as /proc/disk counts them", "source": "scenario"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

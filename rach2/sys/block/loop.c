@@ -3,11 +3,12 @@
  *
  * A device's read is a read of the file through the file system it is on,
  * and its write is a write of that file. The device is write-through
- * (`BLOCK_WRITE_THROUGH`) and its flush is a sync of the file, so a write
- * the buffer cache sends without `BLOCK_REQ_NOFLUSH`, and every durable sync
- * of the cache, ends with the file synced, while the cache's other writes
- * leave the sync to the next flush. That is what lets a file system be in a
- * file: an image on a disk, on a stick, or on a root that is only memory.
+ * (`BLOCK_WRITE_THROUGH`) and its flush is a sync of the file's data and of
+ * what leads to it, but not of its times, so a write the buffer cache sends
+ * without `BLOCK_REQ_NOFLUSH`, and every durable sync of the cache, ends with
+ * the file synced, while the cache's other writes leave the sync to the next
+ * flush. That is what lets a file system be in a file: an image on a disk, on
+ * a stick, or on a root that is only memory.
  *
  * The device sleeps its caller and answers in the same call
  * (`BLOCK_CALLER_SYNC`): it takes no request of the pool, because the device
@@ -70,8 +71,9 @@ struct loop_device {
     void *node;
     void *handle;
     /* The attachment's cursor into the write-back errors of the file
-     * system the file is on, which the flush reports from (`vfs_fsync`),
-     * as Linux's loop syncs through its own open of the file. */
+     * system the file is on, which the flush reports from
+     * (`vfs_fdatasync`), as Linux's loop syncs through its own open of the
+     * file. */
     uint32_t wb_seen;
     int writable;
     /* A writable attachment's reservation of the file for writing through
@@ -385,8 +387,14 @@ static int loop_write(block_device_t *device, uint64_t lba, uint32_t count, cons
 
 /**
  * Sync the file, in the call; `request` is always NULL for this device. The
- * device is marked flushed only when no write was answered while the sync
- * slept, since the sync may not have covered it.
+ * sync is `vfs_fdatasync`, which leaves the file's inode out when its times
+ * alone changed: a write in place then costs the disk one flush, where
+ * `vfs_fsync` makes a second for the times, which nobody reads through the
+ * device. A write that took a block or changed the size has the inode
+ * written after the data. The device is marked flushed only when no write
+ * was answered while the sync slept, since the sync may not have covered it.
+ * 0, or -EIO for a failed write or flush, one the write-back made since the
+ * last flush among them (`wb_seen`).
  */
 static int loop_flush(block_device_t *device, struct block_request *request)
 {
@@ -399,7 +407,7 @@ static int loop_flush(block_device_t *device, struct block_request *request)
         return -EIO;
     }
     big = loop_fs_enter(f.mnt, 0);
-    rc = vfs_fsync(f.mnt, f.handle, &loop->wb_seen);
+    rc = vfs_fdatasync(f.mnt, f.handle, &loop->wb_seen);
     loop_fs_exit(big);
     loop_end(loop, &f, 0, rc == 0);
     return rc == 0 ? 0 : -EIO;
