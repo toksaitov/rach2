@@ -15,7 +15,8 @@
  * lock taken in an interrupt and elsewhere with interrupts on, by the take
  * and by interrupts coming on while it is held; an order from a lock taken
  * in an interrupt to one held with interrupts on; a sleep and a sleeping
- * lock under a spinlock, and a sleep with interrupts off; the big lock
+ * lock under a spinlock, and a sleep with interrupts off; both in an RCU
+ * read section, and neither after it; the big lock
  * under a spinlock; two locks of one class taken at once, and by
  * subclass in the right order and in the wrong one; a trylock, which adds
  * no order; a lock never initialised, a release of a lock not held and a
@@ -375,6 +376,24 @@ static void row_sleep(void)
     row_start();
     lockdep_might_sleep(0x3000u);
     check(records == 0, "a sleep at one site is reported once");
+    row_start();
+    irqs_on = 1;
+    rcu_read_lock();
+    rcu_read_lock();
+    rcu_read_unlock();
+    lockdep_might_sleep(0x4000u);
+    check(said("sleep at 0x4000 in an RCU read section begun at "),
+          "a sleep in a read section is reported");
+    lockdep_acquire(&mutex_m, 0, LOCKDEP_SLEEPING, 0x4100u);
+    lockdep_release(&mutex_m, 0x4104u);
+    check(said("sleeping lock mutex_m at 0x4100 in an RCU read section begun at "),
+          "and so is a sleeping lock");
+    rcu_read_unlock();
+    row_start();
+    lockdep_might_sleep(0x4200u);
+    lockdep_rcu_quiet(0x4300u);
+    check(records == 0, "neither a sleep nor a service point after the section is");
+    irqs_on = 0;
 }
 
 /** Two locks of one class, taken at once and by subclass. */
@@ -532,8 +551,15 @@ void irq_leave(void)
     irq_depth--;
 }
 
+/** A quiescent state, as the kernel's rcu.c tells the checker of one. */
+void rcu_qs(void)
+{
+    lockdep_rcu_quiet(0x5000u);
+}
+
 /** debugfs's lockdep/inject: `abba` makes the possible deadlock, `irq` the
- * interrupt inversion, another word fails, and a read names both words. A
+ * interrupt inversion, `rcu` the sleep in a read section, another word
+ * fails, and a read names the three words. A
  * write runs with interrupts on, as a system call does. */
 static void row_inject(void)
 {
@@ -551,11 +577,16 @@ static void row_inject(void)
               said(", is taken before lockdep_inject_on, held with interrupts on at "),
           "a write of irq makes it report an interrupt inversion");
     row_start();
+    check(lockdep_inject_store(NULL, (const char __user *)"rcu", 3) == 3 &&
+              said("sleep at 0x5000 in an RCU read section begun at "),
+          "a write of rcu makes it report a sleep in a read section");
+    row_start();
     check(lockdep_inject_store(NULL, (const char __user *)"ab", 2) == -EINVAL && records == 0,
           "another word fails and makes no report");
     irqs_on = 0;
     text[lockdep_inject_show(NULL, text, sizeof(text) - 1)] = '\0';
-    check(strstr(text, "abba\nirq\n") == text && text[9] == '\0', "a read names the two words");
+    check(strstr(text, "abba\nirq\nrcu\n") == text && text[13] == '\0',
+          "a read names the three words");
 }
 
 int main(void)

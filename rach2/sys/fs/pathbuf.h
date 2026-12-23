@@ -28,6 +28,10 @@ struct vfs_ref;
  */
 char *path_buf_get(void);
 
+/** Whether the calling thread has `n` pages that `path_buf_get` would give
+ * without asking the heap for one, which may sleep. */
+int path_buf_ready(int n);
+
 /** Keep a relative proc pathname on its directory's mount until buf is put. */
 void path_buf_set_mount(char *buf, struct vfs_mount *mnt);
 

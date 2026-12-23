@@ -272,6 +272,13 @@ static int gate_open(void *arg)
     return gate_released;
 }
 
+int walk_gate_armed(void)
+{
+    int pid = *(volatile int *)&gate_pid;
+
+    return pid && current_proc && pid == (int)current_proc->pid;
+}
+
 void walk_gate(int event)
 {
     uint32_t flags;

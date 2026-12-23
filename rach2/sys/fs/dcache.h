@@ -27,7 +27,7 @@ struct vfs_mount;
  * The lists, the buckets, the generation and the entry counts change under the
  * cache lock. A lookup reads its bucket under RCU, with no lock, and holds a
  * found node only while the node lives. Hits are counted by processor.
- * `dcache_lookup_hit`, `dcache_name_of`, `dcache_count_hits` and
+ * `dcache_lookup_rcu`, `dcache_name_of`, `dcache_count_hits` and
  * `dcache_counts` may run without the big lock; every other function runs
  * under it, since it calls the type's `lookup` or `put`, which may sleep and
  * come after the entry has left the lists, and since a forget keeps its place
@@ -76,15 +76,17 @@ struct dcache_counts {
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 
 /**
- * The answer of the cache alone for `name` in `dir` of `mnt`, a mount's
- * base, without the big lock: 0 with the node held in `*node`, -ENOENT for
- * a negative entry, or -EAGAIN when the cache has no entry, the type keeps
- * no names there, or the name is "." or "..". The answer is not counted
- * (`dcache_count_hits`). Does not sleep; the caller holds no spinlock.
+ * The answer of the cache alone for `name` in the directory `dir` of `mnt`,
+ * a mount's base, in the caller's RCU read section, without the big lock: 0
+ * with the node in `*node`, which only the section keeps until the caller
+ * takes a hold (`hold_unless_gone` in vfs.h), -ENOENT for a negative entry,
+ * or -EAGAIN when the cache has no entry, the type keeps no names there, or
+ * the name is "." or "..". Nothing need hold `dir`. The answer is not
+ * counted (`dcache_count_hits`). Takes no lock and does not sleep.
  */
-int dcache_lookup_hit(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 
-/** Count `n` answers of `dcache_lookup_hit` as hits, once the walk that
+/** Count `n` answers of `dcache_lookup_rcu` as hits, once the walk that
  * asked has used them, so that a walk begun again under the big lock
  * counts each name once. */
 void dcache_count_hits(uint32_t n);

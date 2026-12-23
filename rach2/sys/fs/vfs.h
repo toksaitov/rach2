@@ -364,7 +364,7 @@ struct vfs_ops {
     /* Drop a hold on `node` without the big lock when it is not the last
      * and the put has nothing else to do: 1 when it did, 0 with nothing
      * changed when the caller must `put` under the big lock. A type that
-     * sets `name_cache` or has `lookup_held` has it, for the cached walk
+     * sets `name_cache` or has `lookup_rcu` has it, for the cached walk
      * (`resolve_path`); NULL for any other type. */
     int (*put_unless_last)(struct vfs_mount *mnt, void *node);
     /* Copy the target of the symbolic link `node` into `buf` of `cap` bytes,
@@ -469,6 +469,7 @@ struct vfs_ops {
      * real ids. Called on a held node with or without its lock, only on a
      * mount whose `sb_posixacl` is set; NULL for a type that keeps none. */
     int (*check_acl)(struct vfs_mount *mnt, void *node, int want, int use_real);
+#define VFS_MAY_NOT_BLOCK 0x80 /* in `want`: -ECHILD in place of a sleep, Linux's MAY_NOT_BLOCK */
     /* Read the mode and owner IDs of a held node for a path walk without
      * the big lock. Fill only mode, uid and gid. NULL uses getattr. */
     void (*walk_attrs)(void *node, struct vfs_stat *st);
@@ -519,20 +520,24 @@ struct vfs_ops {
      * `unlock_node` does at a call's end (`vfs_node_trylock`). NULL for a
      * type that does not set `file_locked`. */
     struct sleep_lock *(*node_lock)(struct vfs_mount *mnt, void *node);
-    /* Look `name`, neither `.` nor `..`, up in the held directory `dir`
-     * for the cached walk (`resolve_path`), without the big lock and
-     * without the mount's namespace lock, for a type whose names the name
-     * cache does not keep: 0 with the node held in `*node`; -ENOENT; or
-     * -EAGAIN for the full walk to look it up. It does not sleep. A type
-     * that has it has `hold`, `put`, `put_unless_last`, `readlink`,
-     * `readlink_cached` and `walk_attrs` too, and all but `put`, and
-     * `check_acl`, run so. NULL for any other type. */
-    int (*lookup_held)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+    /* Look `name`, neither `.` nor `..`, up in the directory `dir` for the
+     * cached walk (`resolve_path`) in its RCU read section, without the big
+     * lock and without the mount's namespace lock, for a type whose names
+     * the name cache does not keep: 0 with the node in `*node`, which only
+     * the section keeps (`hold_unless_gone`); -ENOENT; or -EAGAIN for the
+     * full walk to look it up. Nothing need hold `dir` or be on the mount,
+     * whose `priv` an unmount may have cleared. It does not sleep. A type
+     * that has it has `hold`, `hold_unless_gone`, `put`, `put_unless_last`,
+     * `readlink`, `readlink_cached` and `walk_attrs` too, and all but `put`,
+     * and `check_acl`, run so. NULL for any other type. */
+    int (*lookup_rcu)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Take a hold on `node`, which the caller found in an RCU read section
-     * and nothing need hold any more: 1, or 0 when its last hold has gone,
-     * after which it is nobody's to take. Takes no big lock and does not
-     * sleep. A type that sets `name_cache` has it, and it frees its nodes'
-     * memory a grace period after they went. NULL for any other type. */
+     * and nothing need hold any more: 1, or 0 when the node is going, after
+     * which it is nobody's to take. The mount is entered. Takes no big lock
+     * and does not sleep. A type the cached walk stands on has it, and frees
+     * the memory of its nodes and of what `lookup_rcu`, `walk_attrs`,
+     * `readlink_cached` and `check_acl` read a grace period after they went.
+     * NULL for any other type. */
     int (*hold_unless_gone)(struct vfs_mount *mnt, void *node);
 };
 
@@ -1079,7 +1084,7 @@ int vfs_resolve_fd(const char *path, int flags, struct vfs_ref *out, char *fd_pa
  * and without the big lock: an absolute path from the caller's root, and a
  * relative one from `start`, a directory the caller holds. 0 with `out`
  * held and its mount entered, on a type that sets `name_cache`, or, without
- * VFS_WALK_LOCK and `entry`, on one that has `lookup_held`, whose node goes
+ * VFS_WALK_LOCK and `entry`, on one that has `lookup_rcu`, whose node goes
  * back with `vfs_cached_release`; -ENOENT for a name known to be absent; or
  * VFS_CACHED_MISS with nothing taken, for a path the caller resolves again
  * under the big lock. `seq` is the

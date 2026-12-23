@@ -733,13 +733,22 @@ static int link_damaged(struct ext2_mount *em, const struct ext2_node *n, const 
     return -EIO;
 }
 
+/** The first `len` bytes, fewer than EXT2_FAST_LINK, that the pointer words
+ * of the fast link `n` hold, into `buf`. */
+static void fast_words(const struct ext2_node *n, char *buf, uint32_t len)
+{
+    uint32_t i;
+
+    for (i = 0; i < len; i++) {
+        buf[i] = (char)((n->block[i / 4] >> ((i % 4) * 8)) & 0xFFu);
+    }
+}
+
 /**
  * The target of symbolic link `n` into `buf`, as `ext2_readlink` gives it,
- * for a caller that holds `n`'s lock, or a hold alone on a fast link
- * (`fast_target`), whose words do not change. A size of a block or more, a
- * fast link of 60 bytes or more, and a long link without its block are
- * damage, refused by `link_damaged`; `ext2_readlink_cached` passes none of
- * them here.
+ * for a caller that holds `n`'s lock. A size of a block or more, a fast link
+ * of 60 bytes or more, and a long link without its block are damage, refused
+ * by `link_damaged`.
  */
 static int link_target(struct ext2_mount *em, const struct ext2_node *n, char *buf, uint32_t cap)
 {
@@ -753,15 +762,11 @@ static int link_target(struct ext2_mount *em, const struct ext2_node *n, char *b
         return -ENAMETOOLONG;
     }
     if (n->fast_target) {
-        uint32_t i;
-
         if (len >= EXT2_FAST_LINK) {
             /* the pointer words hold at most 59 bytes */
             return link_damaged(em, n, "a fast link of 60 bytes or more");
         }
-        for (i = 0; i < len; i++) {
-            buf[i] = (char)((n->block[i / 4] >> ((i % 4) * 8)) & 0xFFu);
-        }
+        fast_words(n, buf, len);
     } else {
         int rc;
 
@@ -777,6 +782,20 @@ static int link_target(struct ext2_mount *em, const struct ext2_node *n, char *b
     return (int)len;
 }
 
+/** Leave the target `text` of the link `n`, of `len` bytes, with the node for
+ * `ext2_readlink_cached`, unless it is there or the heap has no room. The
+ * caller holds the node lock. */
+static void link_text_keep(struct ext2_node *n, const char *text, uint32_t len)
+{
+    char *kept = n->link_text ? NULL : kmalloc(len + 1);
+
+    if (kept) {
+        k_memcpy(kept, text, len);
+        kept[len] = '\0';
+        rcu_assign_pointer(n->link_text, kept);
+    }
+}
+
 /**
  * The `readlink` of `vfs_ops`: a symbolic link's target, from the inode's
  * pointer words when it is shorter than sixty bytes and the inode has no
@@ -785,7 +804,8 @@ static int link_target(struct ext2_mount *em, const struct ext2_node *n, char *b
  * that is not a link; or -EIO for a size of a block or more, a link of 60
  * bytes or more without blocks, a long link without its block, or a failed
  * read, or for a fenced link (`n->fenced`), found under the lock. Takes the
- * link's lock (`link_target`), as a read does.
+ * link's lock (`link_target`), as a read does, and leaves a target it read
+ * from a block with the node (`link_text_keep`).
  */
 int ext2_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
@@ -797,6 +817,9 @@ int ext2_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     }
     ext2_node_lock(n);
     rc = n->fenced ? -EIO : link_target(ext2_em_of(mnt), n, buf, cap);
+    if (rc >= 0 && !n->fast_target) {
+        link_text_keep(n, buf, (uint32_t)rc);
+    }
     ext2_node_unlock(n);
     return rc;
 }
@@ -804,24 +827,36 @@ int ext2_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 /**
  * The `readlink_cached` of `vfs_ops`: the target of a fast link, which the
  * inode's pointer words hold, as Linux's ext2 points `i_link` at them
- * (fs/ext2/inode.c:1488-1491, namei.c:186-190); -1 for any other node, a
- * slow link among them, or a `cap` too small. Whether the link is fast is
+ * (fs/ext2/inode.c:1488-1491, namei.c:186-190), or of another link whose
+ * target a read has left with the node (`link_text`), as Linux's walk under
+ * RCU reads one from the page cache (`page_get_link`, fs/namei.c:5357); -1
+ * for any other node or a `cap` too small. Whether the link is fast is
  * `fast_target`, decided when the inode was read or the link made, since
  * `ext2_fast_link` reads `blocks` and `file_acl`, which a setxattr changes in
  * two stores under the big lock that this walk does not take. A link's mode,
- * size and words do not change while a hold keeps it, so this takes no
- * lock. A fenced link (`n->fenced`) is -1, which sends the caller to
+ * size and target do not change while the node is there, so this takes no
+ * lock and reads nothing but the node, which an RCU read section keeps. A
+ * fenced link (`n->fenced`) is -1, which sends the caller to
  * `ext2_readlink`, which refuses it.
  */
 int ext2_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
-    struct ext2_mount *em = ext2_em_of(mnt);
-    struct ext2_node *n = node;
+    const struct ext2_node *n = node;
+    const char *text = rcu_dereference(char, n->link_text);
+    uint32_t len = (uint32_t)n->size;
 
-    if (n->fenced || !n->fast_target || n->size >= EXT2_FAST_LINK || n->size + 1 > cap) {
+    (void)mnt;
+    if (n->fenced || (!text && (!n->fast_target || n->size >= EXT2_FAST_LINK)) ||
+        n->size + 1 > cap) {
         return -1;
     }
-    return link_target(em, n, buf, cap);
+    if (text) {
+        k_memcpy(buf, text, len);
+    } else {
+        fast_words(n, buf, len);
+    }
+    buf[len] = '\0';
+    return (int)len;
 }
 
 /* One directory of the bounded walk for a regular file's current name. */

@@ -232,10 +232,14 @@ void ext2_node_publish(struct ext2_mount *em, struct ext2_node *n, uint32_t ino)
     node_hash_grow(em);
 }
 
-/** Free a node a grace period after it was dropped (`node_drop`). */
+/** Free a node, with the text of a link, a grace period after it was
+ * dropped (`node_drop`). */
 static void node_memory_free(struct rcu_head *head)
 {
-    kfree(head);
+    struct ext2_node *n = (struct ext2_node *)head;
+
+    kfree(n->link_text);
+    kfree(n);
 }
 
 /** Take node `n` off the mount's list and hash and free it, waking a caller
@@ -4865,7 +4869,7 @@ static const struct vfs_ops ext2_ops = {
     0, /* create_open */
     admit_bmap,
     ext2_node_lock_of,
-    0, /* lookup_held */
+    0, /* lookup_rcu */
     ext2_hold_unless_gone,
 };
 

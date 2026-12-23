@@ -4,6 +4,7 @@
 
 #include "kdef.h"
 #include "kint.h"
+#include "lockdep.h"
 
 /*
  * A minimal RCU after Linux's Tree RCU without CONFIG_PREEMPT_RCU, reduced
@@ -19,10 +20,24 @@
  * CONFIG_PREEMPTION, so a read section is a section in which preemption is
  * off already: rcu_read_lock and rcu_read_unlock stop the compiler from
  * moving the reader's accesses out of it and emit nothing. A reader must not
- * sleep, reach a service point or enter an idle wait inside one.
+ * sleep, reach a service point or enter an idle wait inside one, which the
+ * lock-order checker's kernel reports (lockdep.h).
  */
+#ifdef RACH2_LOCKDEP
+#define rcu_read_lock()      \
+    do {                     \
+        lockdep_rcu_enter(); \
+        k_barrier();         \
+    } while (0)
+#define rcu_read_unlock()    \
+    do {                     \
+        k_barrier();         \
+        lockdep_rcu_leave(); \
+    } while (0)
+#else
 #define rcu_read_lock()   k_barrier()
 #define rcu_read_unlock() k_barrier()
+#endif
 
 /*
  * The pointer `p` to a `type`, read once in a read section, and the store of
