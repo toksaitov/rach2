@@ -234,6 +234,9 @@ struct open_file {
     /* The selected regular-file entry, shared by fork and descriptor exec.
      * Its parent and mount stay held until the description's last unref. */
     struct vfs_name *name;
+    /* A lock was asked for through this description, by flock or as an open
+     * file description's, so that its end looks for it (`lock_ofd_gone`). */
+    uint32_t locked;
     /* The epoll registrations made of this description, under epoll.c's
      * lock of them, which the release of its last descriptor removes
      * (`epoll_release_file`), as Linux's `file->f_ep`. */
@@ -419,6 +422,9 @@ typedef struct fd_table {
     /* The processes whose `fds` is this table, through their
      * `fd_sharer_next`; a table the kernel fills for nobody has none. */
     struct process *sharers;
+    /* A sharer has asked for a record lock since the table was made
+     * (`lock_record`), so that a close looks for its locks on the file. */
+    uint32_t locked;
 } fd_table_t;
 
 /*
