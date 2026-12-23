@@ -337,11 +337,29 @@ static void fc_add_use(struct fc_page *p)
     youngest = p;
 }
 
+/** Make the pages from `head` to `tail`, neighbours in the use order from
+ * the older to the younger, the most recently used, in that order. */
+static void fc_use_run(struct fc_page *head, struct fc_page *tail)
+{
+    if (tail == youngest) {
+        return;
+    }
+    if (head->older) {
+        head->older->younger = tail->younger;
+    } else {
+        oldest = tail->younger;
+    }
+    tail->younger->older = head->older;
+    head->older = youngest;
+    youngest->younger = head;
+    tail->younger = NULL;
+    youngest = tail;
+}
+
 /** Make `p`, which is in the use order, the most recently used. */
 static void fc_use(struct fc_page *p)
 {
-    fc_unlink_use(p);
-    fc_add_use(p);
+    fc_use_run(p, p);
 }
 
 /** Take `p` off every list and free its file's record if still in the inode
@@ -843,22 +861,42 @@ static void fc_keep(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, uin
 }
 
 /** Lend the frame of each page `first + i` of `f` that the cache has as the
- * file is now, its read ended, for each `phys[i]` that is 0, with a
- * reference; the count lent. */
-static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count, uintptr_t *phys)
+ * file is now, its read ended, for each `phys[i]` that is 0, with `refs`
+ * references; the frames lent, a bit each. The file's record is found once,
+ * and pages that lie side by side in the use order, as those one read
+ * brought in do, move to its young end together. */
+static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs)
 {
-    struct fc_page *p;
-    uint32_t i, which = 0, lent = 0, flags = spin_lock_irqsave(&fc_lock);
+    struct fc_page *p, *head = NULL, *tail = NULL;
+    const struct fc_inode *file;
+    uint32_t i, lent = 0, flags = spin_lock_irqsave(&fc_lock);
 
-    for (i = 0; i < count; i++) {
-        if (phys[i] == 0 && (p = fc_lookup(f, first + i)) != NULL && !(p->pfn & FC_LOCK)) {
-            phys[i] = fc_phys(p);
-            which |= 1u << i;
-            fc_use(p);
-            lent++;
+    file = fc_find(f->mnt, f->ino);
+    for (i = 0; file && fc_current(file, f) && i < count; i++) {
+        if (phys[i] != 0) {
+            continue;
         }
+        p = *fc_bucket(f->mnt, f->ino, first + i);
+        while (p && (p->pgoff != first + i || p->file != file)) {
+            p = p->next;
+        }
+        if (!p || (p->pfn & FC_LOCK)) {
+            continue;
+        }
+        phys[i] = fc_phys(p);
+        lent |= 1u << i;
+        if (tail && p != tail->younger) {
+            fc_use_run(head, tail);
+            head = NULL;
+        }
+        head = head ? head : p;
+        tail = p;
     }
-    frame_ref_some(phys, which);
+    if (tail) {
+        fc_use_run(head, tail);
+    }
+    frame_ref_some(phys, lent, refs);
     spin_unlock_irqrestore(&fc_lock, flags);
     return lent;
 }
@@ -871,12 +909,13 @@ int filecache_read(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys)
            fc_read(&f, pgoff, phys, NULL);
 }
 
-uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys)
+uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs)
 {
     struct fc_file f;
 
     return pages && e->ofd && fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)
-               ? fc_lend(&f, first, count, phys)
+               ? fc_lend(&f, first, count, phys, refs)
                : 0;
 }
 

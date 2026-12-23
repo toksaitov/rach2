@@ -29,14 +29,15 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
 /**
  * Lend the frame of each page `first + i`, for `i` below `count`, at most
  * 32, of the file `e` is open on that the cache has as the file is now and
- * whose `phys[i]` is 0, in `phys[i]` with a reference for the caller, leaving
- * the other entries as they are. The frame stays the cache's too, so its
- * holder changes it only as a write or a truncation of the file changes the
- * file, which then drops the pages it changed from the cache
- * (`filecache_changed`).
- * One look at the file serves the whole range. Returns the frames lent.
+ * whose `phys[i]` is 0, in `phys[i]` with `refs` references for the caller,
+ * leaving the other entries as they are. The frame stays the cache's too, so
+ * its holder changes it only as a write or a truncation of the file changes
+ * the file, which then drops the pages it changed from the cache
+ * (`filecache_changed`). One look at the file serves the whole range.
+ * Returns the frames lent, a bit each.
  */
-uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys);
+uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs);
 
 /**
  * Have page `pgoff` of the file `e` is open on read for a fault of a mapping
