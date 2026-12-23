@@ -1211,7 +1211,7 @@ krffs_node_t *krffs_resolve_err(const char *path, int *err)
     return node;
 }
 
-const struct vfs_type vfs_tmpfs_type = {0};
+const struct vfs_type vfs_tmpfs_type = {.nodev = 1};
 
 /** Whether a node is memfd_secret's, which no row's is: 0. */
 int tmpfs_secret(void *node)
@@ -2784,7 +2784,7 @@ uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
 
 /* The mount of memfds and shared anonymous memory, which the mount table
  * of these rows does not hold, so that its device reads 00:00. */
-static struct vfs_mount memfd_mount;
+static struct vfs_mount memfd_mount = {.type = &vfs_tmpfs_type};
 
 /** The mount of memfds and shared anonymous memory. */
 struct vfs_mount *vfs_memfd_mount(void)
