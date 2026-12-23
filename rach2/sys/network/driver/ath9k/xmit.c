@@ -11,7 +11,6 @@
 
 #include "ath9k.h"
 #include "../../../lib/kerrno.h"
-#include "../../../lib/kirq.h"
 #include "../../../lib/kstring.h"
 
 /* ath9k's hw.h and mac.h: the power a descriptor asks for when per-frame
@@ -430,7 +429,7 @@ static void kick(struct ath9k *ah, struct ath9k_txq *q)
  * has room. `own` marks the driver's own frame. Returns 0; -EINVAL for a
  * frame too short or too long, a queue that is not one, or a key slot not
  * in use; -ENOBUFS when the queue is full or a reset runs; -ENETDOWN when
- * the queues are not set up.
+ * the queues are not set up. The card's lock is held.
  */
 static int accept(struct ath9k *ah, const uint8_t *frame, unsigned len,
                   const struct wlan_tx_info *info, int own)
@@ -439,7 +438,6 @@ static int accept(struct ath9k *ah, const uint8_t *frame, unsigned len,
     struct ath9k_tx_slot *s;
     unsigned fc, hdrlen, pad = 0, trailer = 0, keytype = KEY_TYPE_CLEAR;
     int keyix = -1;
-    uint32_t flags;
 
     if (!ah->tx.running)
         return -ENETDOWN;
@@ -469,12 +467,9 @@ static int accept(struct ath9k *ah, const uint8_t *frame, unsigned len,
     if (len < hdrlen + trailer || len - trailer + pad > ATH9K_TX_BUF_LEN)
         return -EINVAL;
 
-    flags = kirq_save();
     q = &ah->tx.q[info->ac];
-    if (ah->recover.resetting || q->count == ATH9K_TX_RING) {
-        kirq_restore(flags);
+    if (ah->recover.resetting || q->count == ATH9K_TX_RING)
         return -ENOBUFS;
-    }
     s = slot_at(q, q->count);
     if (pad) {
         k_memcpy(s->buf, frame, hdrlen);
@@ -495,16 +490,17 @@ static int accept(struct ath9k *ah, const uint8_t *frame, unsigned len,
     s->info = *info;
     q->count++;
     kick(ah, q);
-    kirq_restore(flags);
     return 0;
 }
 
 /** The radio's tx operation; see accept. */
 int ath9k_tx(struct ath9k *ah, const uint8_t *frame, unsigned len, const struct wlan_tx_info *info)
 {
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
     int rc = accept(ah, frame, len, info, 0);
 
     ath9k_ampdu_bar(ah);
+    spin_unlock_irqrestore(&ah->lock, flags);
     return rc;
 }
 
@@ -689,6 +685,7 @@ unsigned ath9k_tx_service(struct ath9k *ah)
 {
     unsigned n = 0, i, ac;
 
+    lockdep_assert_held(&ah->lock);
     if (!ah->tx.status)
         return 0;
     for (i = 0; i < ATH9K_TXS_RING; i++) {
@@ -728,15 +725,16 @@ unsigned ath9k_tx_service(struct ath9k *ah)
 
 int ath9k_tx_idle(struct ath9k *ah, int hold)
 {
-    unsigned ac;
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+    unsigned ac, left = 0;
 
     ah->tx.hold = hold != 0;
     if (!hold && ah->tx.running)
         ath9k_ampdu_bar(ah);
     for (ac = 0; ac < ATH9K_TX_QUEUES; ac++)
-        if (ah->tx.q[ac].count)
-            return 0;
-    return 1;
+        left += ah->tx.q[ac].count;
+    spin_unlock_irqrestore(&ah->lock, flags);
+    return left == 0;
 }
 
 int ath9k_tx_names_key(struct ath9k *ah, int keyix)
@@ -767,13 +765,13 @@ int ath9k_tx_flush_key(struct ath9k *ah, int keyix)
     int busy;
 
     for (;;) {
-        flags = kirq_save();
+        flags = spin_lock_irqsave(&ah->lock);
         busy = ath9k_tx_names_key(ah, keyix);
         if (busy) {
             (void)ath9k_tx_service(ah);
             busy = ath9k_tx_names_key(ah, keyix);
         }
-        kirq_restore(flags);
+        spin_unlock_irqrestore(&ah->lock, flags);
         if (!busy)
             return 0;
         if (waited >= KEY_FLUSH_US)
@@ -792,7 +790,7 @@ int ath9k_tx_flush_key(struct ath9k *ah, int keyix)
 void ath9k_tx_drain(struct ath9k *ah)
 {
     unsigned ac;
-    uint32_t flags = kirq_save();
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
 
     ah->tx.running = 0;
     for (ac = 0; ac < ATH9K_TX_QUEUES; ac++) {
@@ -810,5 +808,5 @@ void ath9k_tx_drain(struct ath9k *ah)
         q->inflight = 0;
     }
     ath9k_ampdu_drain(ah);
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&ah->lock, flags);
 }

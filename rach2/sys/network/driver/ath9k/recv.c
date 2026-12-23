@@ -380,6 +380,7 @@ unsigned ath9k_rx_service(struct ath9k *ah, int hp)
     unsigned n = 0, i;
     int tsf_read = 0;
 
+    lockdep_assert_held(&ah->lock);
     *held = 0;
     if (!ah->rx.running)
         return 0;

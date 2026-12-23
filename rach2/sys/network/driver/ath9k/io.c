@@ -10,7 +10,7 @@
  * Read `reg`, clear the bits of `clr`, set those of `set` and write the
  * result back. Returns the value written. The read and the write are two
  * accesses: a caller that races the interrupt handler on one register
- * holds the kernel lock across both.
+ * holds the card's lock across both.
  */
 uint32_t ath9k_rmw(struct ath9k *ah, uint32_t reg, uint32_t set, uint32_t clr)
 {

@@ -384,7 +384,10 @@ void ath9k_mac_set_address(struct ath9k *ah)
  */
 void ath9k_mac_set_bssid(struct ath9k *ah, const uint8_t bssid[6], unsigned aid)
 {
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+
     k_memcpy(ah->mac.bssid, bssid, 6);
+    spin_unlock_irqrestore(&ah->lock, flags);
     ah->mac.aid = (uint16_t)(aid & 0x3fff);
     REG_WRITE(ah, AR_BSS_ID0, le32(bssid));
     REG_WRITE(ah, AR_BSS_ID1, le16(bssid + 4) | (uint32_t)ah->mac.aid << AR_BSS_ID1_AID_S);
@@ -397,12 +400,13 @@ void ath9k_mac_set_bssid(struct ath9k *ah, const uint8_t bssid[6], unsigned aid)
  * asynchronous cause of the MAC and the synchronous PCIe errors, and on
  * a card with messages the message engine; and start the looks at the card
  * (`ath9k_look_start`). The caller has the chip up: the handler serves from
- * the first write on. Under the big lock.
+ * the end of the caller's hold of the card's lock on.
  */
 void ath9k_mac_intr_enable(struct ath9k *ah)
 {
     unsigned i;
 
+    lockdep_assert_held(&ah->lock);
     ah->mac.irq_on = 1;
     ath9k_look_start(ah);
     REG_WRITE(ah, AR_IMR, ah->mac.imask);
@@ -436,6 +440,7 @@ void ath9k_mac_intr_enable(struct ath9k *ah)
  */
 void ath9k_mac_intr_disable(struct ath9k *ah)
 {
+    lockdep_assert_held(&ah->lock);
     ah->mac.irq_on = 0;
     REG_WRITE(ah, AR_IER, AR_IER_DISABLE);
     (void)REG_READ(ah, AR_IER);
