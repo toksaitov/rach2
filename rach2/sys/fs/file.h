@@ -108,9 +108,9 @@ struct file_ops {
 int file_ops_unlocked(const fd_entry_t *e);
 
 /** Whether a poll of `e` may run without the big lock: its table sets
- * FILE_OPS_POLL_UNLOCKED, `file_ops_unlocked` holds, or it is a TCP socket
- * (`socket_poll`). Any other descriptor with no poll operation answers
- * no. */
+ * FILE_OPS_POLL_UNLOCKED, `file_ops_unlocked` holds, it is a TCP socket
+ * (`socket_poll`), or it has no poll operation and is no socket and not the
+ * console, such as a file, which is always ready. */
 int file_poll_unlocked(const fd_entry_t *e);
 
 /** Whether the llseek operation of `e` may run without the big lock: its
@@ -119,8 +119,7 @@ int file_poll_unlocked(const fd_entry_t *e);
 int file_seek_unlocked(const fd_entry_t *e);
 
 /** Whether `e`'s ioctl dispatcher sets FILE_OPS_UNLOCKED. A held device
- * node's retained inode and offset need no lock for an ioctl; FIONBIO
- * still changes the description under the big lock. */
+ * node's retained inode and offset need no lock for an ioctl. */
 int file_ioctl_unlocked(const fd_entry_t *e);
 
 /** Whether descriptor `e` names a regular file or a directory of a type
