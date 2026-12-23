@@ -28,6 +28,7 @@
  * twelve bytes 00 to 0b, so the hash of every connection here is a constant
  * the test states.
  * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
  * host-deps: rach2/sys/network/net_hook.c
  */
 
@@ -297,6 +298,7 @@ int ip_tx_from(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *payload
     return ip_tx(dst, proto, payload, len, ttl);
 }
 
+#include "compat/bkltimer_host.h"
 #include "compat/tcp_net.h"
 
 #include "../../rach2/sys/network/tcp/tcp.c"
@@ -1160,7 +1162,7 @@ static void test_syn_ack_resent(void)
     retrans = net_mib.tcp_retrans_segs;
     for (calls = 0; n_segs == 0 && calls < 2u * TCP_RTO_MAX; calls++) {
         kernel_ticks++;
-        tcp_tick();
+        bkl_timers_pass();
     }
     CHECK("the retransmission timer sends the SYN-ACK at iss with the options of a SYN",
           n_segs == 1 && segs[0].flags == (F_SYN | F_ACK) && segs[0].seq == iss &&
