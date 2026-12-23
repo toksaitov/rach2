@@ -210,6 +210,11 @@ void ovl_names_ops(struct vfs_ops *ops);
 /** Link a backing node under the destination's normal name locks. */
 int ovl_link_real(const struct vfs_ref *dir, const char *name, void *node);
 
+/** Remove the file, or the directory, `name` from the directory `dir` of the
+ * upper file system, whose lock and the inode's it takes: 0 or a negative
+ * errno. */
+int ovl_remove_real(const struct vfs_ref *dir, const char *name, int directory);
+
 /** Link a backing node to a free temporary name in the work directory. */
 int ovl_stage_link(struct ovl_fs *fs, char *name, void *node);
 
