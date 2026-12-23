@@ -103,137 +103,115 @@ One more unsynced copy, with free flushes, removed `bin/ls` first (three links) 
 
 ## The same start on Linux
 
-The first Linux and branch comparisons, made during 07:44-08:04, have their time measurements withdrawn because the testing host's limit stopped the guests in intervals of up to 38 ms. The counts remain evidence. The comparisons below are being repeated with the QEMU threads pinned to 12-21.
+The first Linux and branch comparisons, made during 07:44 to 08:04, have their time measurements withdrawn because the testing host's limit stopped guests for intervals of up to 38 ms. The counts remain evidence. After the limit was removed, Linux 6.18.67 ran on a child overlay of the second Rach2 disk after a clean shutdown, with the QEMU threads pinned to 12-21. The data partition was ext4 with the same ext2 format and no journal. It had the same four processors, 8 GiB, software rendering and free flushes. The first attempted Linux boot of the earlier run was interrupted by the host reset; its overlay was discarded, and the backing disk of the repeat had been shut down cleanly.
 
-Linux 6.18.67 ran on a child overlay of the Rach2 disk after a clean shutdown. The data partition was ext4 with the same ext2 format and no journal. The Linux guest had the same four processors, 8 GiB, software rendering and free flushes. Its first boot was interrupted by the testing host's lost SSH connection, before it began the measurements. Its overlay had no open holder afterwards and was discarded. The new overlay booted and all its starts drew the sign-in window. Three plain starts took 11.362, 5.760 and 4.734 s, the first after the kernel restarted. The traced warm start took 4.541 s. A profile without the wait sampler gave 6.449 s. The preceding Rach2 profile without the wait sampler gave 18.129 s.
+| Start | Drawn seconds | Host load before launch |
+| --- | ---: | --- |
+| Linux, first after boot | 13.897 | 30.65, 32.96, 29.78 |
+| Linux, second | 18.577 | 33.38, 33.40, 30.03 |
+| Linux, third | 8.740 | 36.51, 34.13, 30.38 |
+| Linux, traced warm | 17.776 | 37.17, 34.46, 30.59 |
+| Linux, profile only | 9.775 | 40.61, 35.60, 31.11 |
+| Rach2 2109e501ce, traced warm | 18.608 | 45.65, 36.65, 29.75 |
+| Rach2 2109e501ce, profile only | 15.055 | 42.48, 36.81, 30.02 |
 
-The two rows for Linux complete the removal experiment with the same `remove.py` load, from its own last temporary tree:
+The Linux trace had two web-helper processes in succession, with a gap of about seven seconds between the first group's end and the second's start. It eventually drew the sign-in window. The profile-only Linux start had a shorter duration. The scatter of the plain starts is wide. The host is shared by several tasks, and these are individual measurements with its load recorded, without a guarantee of equal scheduling or client behaviour in all starts.
+
+The two rows for Linux complete the removal experiment with the same `remove.py` load, from its own last temporary tree. Host load 41.26, 36.19, 31.43 before each:
 
 | Volume and state | Wall seconds | User seconds | System seconds | Wall less user and system |
 | --- | ---: | ---: | ---: | ---: |
-| Linux ext4, synced | 0.119 | 0.038 | 0.077 | 0.004 |
-| Linux ext4, unsynced | 0.123 | 0.039 | 0.073 | 0.011 |
+| Linux ext4, synced | 0.244 | 0.069 | 0.118 | 0.057 |
+| Linux ext4, unsynced | 0.168 | 0.060 | 0.087 | 0.021 |
 
 ### From the command to the window
 
-The start's records are from [trace.py](steam-start/trace.py), with loop m1's scripts at fafbc5f798 (the later copies of `start.py` and `waits.c`, to count the removals). Rach2's trace with that count took 17.796 s. Its earlier wait trace without the count took 16.644 s. On Linux the disk name pattern in `start.py` also included `vd[a-z]`. The samples of the main threads are placed in intervals of one second since the launch; a state R includes a thread ready to run, D is a wait that a signal does not interrupt, S is interruptible sleep. The removal count is the change of the machine's cumulative count sampled before each boundary. The reason for a pause between a child and its waiting parent is read from their pids, names, wait channels and the parent's state. The sampler itself consumes some time and the two kernels' threads can run in parallel.
+The start's records are from [trace.py](steam-start/trace.py), with loop m1's scripts at fafbc5f798 (the later copies of `start.py` and `waits.c`, to count the removals). On Linux the disk name pattern in `start.py` also included `vd[a-z]`. The main threads' samples fall in intervals of one second since launch; a state R includes a thread ready to run, D is a wait that a signal does not interrupt, S is interruptible sleep. The removal count is the change of the machine's cumulative count sampled before each boundary. The parent-child chain is from their pids, names and wait channels. The sampler itself consumes some time and the two kernels' threads can run in parallel.
 
 | Second from start | Rach2, work and waits | Removals | Linux, work and waits |
 | ---: | --- | ---: | --- |
-| 0 | Steam's launcher and initial verification | 45 | Same launcher, pressure-vessel starts at 0.53 s |
-| 1 | Parent waits in `do_wait`; pressure-vessel begins the removal, 0.44 s sampled in D in `unlinkat` | 1,703 | Pressure-vessel becomes srt-bwrap at 1.57 s; pv-adverb starts the client |
-| 2 | Parent waits; pressure-vessel 0.60 s in D in `unlinkat` | 1,979 | Client's main thread sleeps while its worker runs; web helper starts at 2.61 s |
-| 3 | Parent waits; pressure-vessel 0.53 s in D in `unlinkat` | 1,648 | Client polls, web helper's renderers run and other threads wait on futexes |
-| 4 | Parent waits; pressure-vessel 0.58 s in D in `unlinkat` | 1,784 | Client polls, web helper's threads wait, window drawn at 4.54 s |
-| 5 | Parent waits; pressure-vessel 0.54 s in D in `unlinkat` | 1,824 | |
-| 6 | Pressure-vessel ready or running, its main thread's sample 0.90 s in R | 0 | |
-| 7 | Pressure-vessel runs, polls and waits in `unlinkat` | 9 | |
-| 8 | Pressure-vessel 0.58 s in D in `unlinkat` while the outer parent waits | 0 | |
-| 9 | Pressure-vessel 0.59 s in D in `unlinkat`, with more removals | 135 | |
-| 10 | Pressure-vessel polls and waits in `unlinkat`; the parent still waits | 755 | |
-| 11 | The container starts; Steam's main thread sleeps while its worker runs | 20 | |
-| 12 | Steam's main thread sleeps; its worker in R for 1.00 s of samples | 0 | |
-| 13 | Client initializes; main thread sleeps and worker runs | 3 | |
-| 14 | Client runs and waits on futex; web helper starts at 14.19 s | 97 | |
-| 15 | Client and web helper run; some threads wait on futexes | 35 | |
-| 16 | Client polls; web helper's renderers run | 92 | |
-| 17 | Client polls; renderer runs, window drawn at 17.80 s | 57 | |
+| 0 | Steam's launcher and initial verification | 46 | Same launcher; pressure-vessel starts at 0.78 s |
+| 1 | Parent waits in `do_wait`; pressure-vessel 0.57 s sampled in D in `unlinkat` | 1,804 | Pressure-vessel in R for 0.80 s of samples |
+| 2 | Parent waits; pressure-vessel 0.62 s in D in `unlinkat` | 1,704 | Pressure-vessel polls and runs |
+| 3 | Parent waits; pressure-vessel 0.50 s in D in `unlinkat` | 1,739 | Pressure-vessel becomes srt-bwrap at 3.37 s; pv-adverb starts the client |
+| 4 | Parent waits; pressure-vessel 0.71 s in D in `unlinkat` | 1,839 | Client runs, web helper starts at 4.47 s |
+| 5 | Parent waits; pressure-vessel 0.47 s in D in `unlinkat` | 1,652 | Client polls; web helper sleeps, other threads poll or wait on futexes |
+| 6 | Pressure-vessel in R for 0.92 s of samples | 199 | Web helper in `hrtimer_nanosleep` for 0.69 s, other helpers wait |
+| 7 | Pressure-vessel runs, polls and waits in unlinkat | 9 | Client polls, last sample of first web-helper group at 7.77 s |
+| 8 | Pressure-vessel 0.54 s in D in unlinkat; parent waits | 0 | Container and client wait; no web-helper sample |
+| 9 | Pressure-vessel 0.57 s in D in unlinkat | 0 | Client polls and runs |
+| 10 | Pressure-vessel polls and waits in unlinkat | 145 | Client polls and runs |
+| 11 | Pressure-vessel runs and waits; exec of srt-bwrap at 11.62 s | 757 | Client polls and runs |
+| 12 | Client's main sleeps while its worker runs | 8 | Client polls and runs |
+| 13 | Client's main sleeps, worker in R for 0.90 s | 0 | Client polls and runs |
+| 14 | Client initializes, main sleeps and worker runs | 3 | New web helper appears at 14.70 s |
+| 15 | Client runs and waits on futex; web helper starts at 15.29 s | 96 | Web helper runs and waits on futexes |
+| 16 | Client and web helper run, other threads wait | 25 | Client polls; web helper's renderer runs |
+| 17 | Client polls, web helper's renderers run | 114 | Client polls, web helper's threads run and wait, window drawn at 17.78 s |
+| 18 | Client polls; renderer runs, window drawn at 18.61 s | 82 | |
 
-The outer Steam launcher waits for the container (pid 10744 in Rach2, 2671 in Linux). The container process changes its name from pressure-vessel to srt-bwrap when it execs it. On Rach2 it does so at about 11.05 s, after its first sample at 1.20 s, of which 4.27 s was sampled in D in unlinkat and 3.46 s in R. On Linux those two times are 0.53 and 1.57 s, with 0.54 s in R and no D samples for that process. Then pv-adverb starts the real client and waits for it, 11.27 and 1.57 s respectively. The main thread of the client sleeps in `hrtimer_nanosleep` while another thread of Steam's runs for about two seconds of Rach2 samples and 0.78 s of Linux samples. The web helper appears at 14.19 and 2.61 s. The drawn window comes 3.61 and 1.93 s later. The intervals from command, through container creation, client initialization and web helper to drawn window were thus about 1.20/0.53, 9.85/1.04, 3.14/1.04 and 3.61/1.93 s (Rach2/Linux). The container accounts for the largest difference. The main thread of Steam sleeping during its worker's work is common to both kernels; the samples give no evidence of a kernel wake-up lost there. The program's cgroup reported 5.390 s with some thread waiting for I/O on Rach2 and 0.0075 s on Linux. The `io full` figures were 2.250 and 0.0058 s.
+The outer Steam launcher waits for the container, pid 12028 in Rach2 and 2876 in Linux. On Rach2 the container process first appeared at 1.15 s and execed srt-bwrap at 11.62 s. Its main thread slept for 4.60 s of the unlinkat D samples and was in R for 3.84 s of samples. Linux's pressure-vessel appeared at 0.78 s and became srt-bwrap at 3.37 s, with 1.25 s in R and no D samples. Pv-adverb starts the real client and waits for it, at 11.85 and 3.48 s respectively. The Rach2 client initializes for 3.44 s before the web helper appears, with its main thread asleep in `hrtimer_nanosleep` while another thread runs. The first web helper in Linux appears 0.99 s after its client, with the same sort of sleep while another thread runs. Its processes last appear in the samples at 7.77 s. The client then polls until another web helper appears at 14.70 s; the cause of the first group's exit was not established. From the second web helper to the drawn window takes 3.08 s, against 3.32 s from Rach2's web helper. The guest's cgroup had some thread waiting for I/O for 6.787 s on Rach2 and 0.0296 s on Linux. `io full` was 3.249 and 0.0167 s. The difference in time through the container is 7.88 s in this pair; the later retry of the Linux web helper makes the whole start's difference much smaller.
 
 ### The kernel's time by cause
 
-Whole-machine profiles, one sample for 4 ms of kernel time, from `bkl/profile` in whole-kernel mode and Linux's `kprof`, as loop m1's scripts do it. They include the desktop and the readers of `/proc`; the profile-only column removes the wait and process-tree samplers. The trace and profile-only starts have different wall times. The CPU seconds below may overlap each other in wall time, and they count where the timer interrupt was taken (a sample at `kirq_restore` may include time that interrupts were off). The two ABIs share system call numbers in Rach2's `bkl/profile` and `bkl/calls`. The rows classify the syscall numbers as x86-64, with the small contribution of the compat helpers included where their numbers collide. Linux's profile leaves some calls as syscall 999, included in "remaining".
+Whole-machine profiles, one sample for 4 ms of kernel time, from `bkl/profile` in whole-kernel mode and Linux's `kprof`, as loop m1's scripts do it. The two trace columns are the starts in the table above; the profile-only column removes the wait and process-tree samplers. The trace and profile-only starts have different wall times. The CPU seconds below may overlap each other in wall time, and they count where the timer interrupt was taken (a sample at `kirq_restore` may include time that interrupts were off). The two ABIs share system call numbers in Rach2's `bkl/profile` and `bkl/calls`. The rows classify the syscall numbers as x86-64, with the small contribution of the compat helpers included where their numbers collide. Linux's profile leaves some calls as syscall 999, included in "remaining".
 
 | Cause | Rach2 trace | Linux trace | Rach2 profile only | Linux profile only |
 | --- | ---: | ---: | ---: | ---: |
-| Open and close | 3.832 | 0.288 | 2.820 | 0.240 |
-| Stat | 0.980 | 0.124 | 0.452 | 0.100 |
-| Readlink | 0.552 | 0.128 | 0.684 | 0.132 |
-| Access and directory reads | 0.444 | 0.096 | 0.376 | 0.148 |
-| Unlink and rmdir | 2.108 | 0.040 | 2.320 | 0.024 |
-| Other name changes | 0.540 | 0.200 | 0.708 | 0.240 |
-| Page faults | 1.276 | 0.736 | 1.368 | 0.632 |
-| Memory mappings | 0.408 | 0.144 | 0.448 | 0.156 |
-| Fork, exec and exit | 0.412 | 0.124 | 0.444 | 0.188 |
-| Poll and select | 0.884 | 0.172 | 1.116 | 0.492 |
-| Futex | 0.128 | 0.040 | 0.136 | 0.064 |
-| Read and write | 0.984 | 0.112 | 0.500 | 0.096 |
-| Fsync and related calls | 0.100 | 0.008 | 0.072 | 0.004 |
-| Remaining | 2.008 | 0.520 | 2.016 | 0.712 |
-| Total samples, seconds | 14.656 | 2.732 | 13.460 | 3.228 |
+| Open and close | 3.472 | 1.280 | 2.928 | 0.424 |
+| Stat | 0.840 | 0.200 | 0.864 | 0.220 |
+| Readlink | 0.524 | 0.228 | 0.448 | 0.260 |
+| Access and directory reads | 0.412 | 0.188 | 0.616 | 0.140 |
+| Unlink and rmdir | 2.352 | 0.064 | 1.976 | 0.056 |
+| Other name changes | 0.612 | 0.556 | 0.452 | 0.928 |
+| Page faults | 1.452 | 1.540 | 1.056 | 1.228 |
+| Memory mappings | 0.452 | 0.308 | 0.316 | 0.188 |
+| Fork, exec and exit | 0.488 | 0.512 | 0.344 | 0.288 |
+| Poll and select | 0.972 | 0.860 | 0.252 | 0.924 |
+| Futex | 0.132 | 0.284 | 0.100 | 0.172 |
+| Read and write | 1.108 | 0.948 | 0.456 | 0.264 |
+| Fsync and related calls | 0.168 | 0.024 | 0.120 | 0.000 |
+| Remaining | 1.904 | 3.492 | 1.636 | 1.964 |
+| Total samples, seconds | 14.888 | 10.484 | 11.564 | 7.056 |
 
-The traces found 0.020 s on Rach2 and 0.012 s on Linux in stacks with an explicit compatibility or i386 frame, and 0.020 s and none in a stack naming a pipe read, write, poll or wait. These are lower bounds. The short-lived i386 helper processes and the `gldriverquery` helper of ELF class 32 appeared in the Rach2 samples. The main client and web helper were ELF64 on both. A whole-call time by ABI cannot be recovered from the existing counters. The Linux profile includes a compat stack, but none of the one-second process-tree samples caught a 32-bit executable. The source of the 10 ms wait samples has the kernel's own names for waits; the main threads spent some time in `pipe_read` and `futex_wait_queue` during initialization, but the worker's own work comes before those sleeps can end. There is no separate multi-second pipe or futex bottleneck in this trace.
+Linux's trace includes two web-helper launches and the whole machine's interrupts. Its `system` time in `/proc/stat` was 6.59 s, with another 4.18 s of IRQ and softirq time. Both profiles show the difference of the name calls and removals. Rach2's trace found 0.036 s and Linux's 0.024 s in stacks with an explicit compatibility or i386 frame, and 0.072 s and 0.104 s in a stack naming a pipe read, write, poll or wait. These are lower bounds. The main client and web helper were ELF64 on both. In the earlier Rach2 trace with names the process samples also found short-lived i386 helpers and `gldriverquery` of ELF class 32. A whole-call time by ABI cannot be recovered from these counters. The main threads' waits for other processes or for their own workers are visible above; there was no separate multi-second pipe or futex bottleneck in Rach2's trace.
 
-The largest single repeated Rach2 stack in both its profiles without and with the wait sampler was in `openat`: `kirq_restore`, `pci_read_config32`, `pci_list_take`, `pci_nth`. It took 1.084 s and 1.024 s respectively, and all stacks naming `pci_read_config32` took 1.340 s in the profile-only run. The equivalent Linux profile gave no sample in that function. `pci_nth` calls `pci_read_device_info` in `rach2/sys/pci.c`, reading nine dwords of configuration space (id, class, interrupt and six BARs). `sysfs_device_key` in `rach2/sys/fs/procfs.c` needs just the PCI function's place for enumeration, and a lookup past the last physical function walks the list again to count it before looking for virtual functions. `sysfs_pci_ident`, used by `procfs_gen_pciattr`, the uevent and the test for the existence of `boot_vga`, walks the list to calculate `boot_vga` for every VGA function's attribute, including `vendor`. Both walks need only the place and class, which are already in `pci_list`; the second also reads the VGA candidates' command registers. A configuration access on this host is a VM exit. The time of this path on the Lenovo could be very different. For the removals, the profile-only run had 0.656 s in `kirq_restore`, `vblk_submit`, `block_partition_submit`, `block_request_flags` and 0.632 s in `kirq_restore`, `vfs_name_unlink`, `vfs_unlink_name`, `unlink_named`, both in `unlinkat`.
+A large repeated Rach2 stack in `openat` was `kirq_restore`, `pci_read_config32`, `pci_list_take`, `pci_nth`. It took 0.920 s in the profile-only pinned run, 0.980 s in its trace, and all stacks naming `pci_read_config32` took 1.192 s in the profile-only run. The earlier valid run without the wait sampler had 1.084 s in the first stack. Linux gave no sample in that function. `pci_nth` calls `pci_read_device_info` in `rach2/sys/pci.c`, reading nine dwords of configuration space (id, class, interrupt and six BARs). `sysfs_device_key` in `rach2/sys/fs/procfs.c` needs just the PCI function's place for enumeration, and a lookup past the last physical function walks the list again to count it before looking for virtual functions. `sysfs_pci_ident`, used by `procfs_gen_pciattr`, the uevent and the test for the existence of `boot_vga`, walks the list to calculate `boot_vga` for every VGA function's attribute, including `vendor`. Both walks need only the place and class, which are already in `pci_list`; the second also reads the VGA candidates' command registers. A configuration access on this host is a VM exit. The time of this path on the Lenovo could be very different. For the removals, the earlier valid profile-only run had 0.656 s in `kirq_restore`, `vblk_submit`, `block_partition_submit`, `block_request_flags` and 0.632 s in `kirq_restore`, `vfs_name_unlink`, `vfs_unlink_name`, `unlink_named`, both in unlinkat. The pinned profile gives 0.604 and 0.580 s at the same two stacks.
 
 ### Which of the PCI reads cost the time
 
-After the matching control runs below, [pci.py](steam-start/pci.py) opened and closed the VGA function's `vendor` attribute 500 times, then another function's `vendor`, then the VGA function's `boot_vga`. It profiled only its own thread; it did not read the descriptor. The synthetic file generator runs at open. The sample columns are processor seconds, with the innermost stacks naming `pci_nth` counted separately.
+After the matching control runs below, [pci.py](steam-start/pci.py) opened and closed the VGA function's `vendor` attribute 500 times, then another function's `vendor`, then the VGA function's `boot_vga`. It profiled only its own thread; it did not read the descriptor. The synthetic file generator runs at open. The pinned repeat, with host load 37.90, 36.26, 30.06, replaces the measurements of the invalid interval. The sample columns are processor seconds, with the innermost stacks naming `pci_nth` counted separately.
 
 | 500 opens | Wall seconds | System seconds | Samples in PCI config reads | Samples in pci_nth |
 | --- | ---: | ---: | ---: | ---: |
-| VGA vendor | 0.719 | 0.712 | 0.640 | 0.532 |
-| Other vendor | 0.093 | 0.096 | 0.092 | 0.000 |
-| VGA boot_vga | 2.009 | 1.984 | 1.888 | 1.624 |
+| VGA vendor | 0.733 | 0.676 | 0.688 | 0.560 |
+| Other vendor | 0.116 | 0.092 | 0.100 | 0.000 |
+| VGA boot_vga | 1.971 | 1.892 | 1.884 | 1.616 |
 
 This distinguishes the enumeration of the VGA functions from the ordinary read of the vendor ID. The generated contents of `vendor` do not use `boot_vga`. The stack was the same as the large stack in Steam's `openat` profile. A read of the real `boot_vga` still needs to know which VGA function is enabled, but most of the repeated reads of BARs and interrupt lines in that walk are unnecessary.
 
 ## What later/start-speed already changes
 
-Two more guests took separate child overlays of the same closed Rach2 guest as Linux did. One booted `later/start-speed` at 0c1eff7c84, compiled on the Mac, and the other the 2109e501ce kernel again (control). Each ran the first start after its boot, then two more plain starts, one with the whole-kernel profile and the name and wait samplers, and one with the profile alone. Flushes were free on both. The three plain starts and their median, then the counted starts, in seconds to the drawn window:
-
-| Start | Control | Start-speed |
-| --- | ---: | ---: |
-| 1 | 17.186 | 12.754 |
-| 2 | 17.620 | 11.565 |
-| 3 | 26.375 | 11.147 |
-| Median of the three | 17.620 | 11.565 |
-| Trace with names and waits | 15.463 | 10.688 |
-| Profile alone | 15.453 | 11.111 |
-
-In the start-speed trace, the bulk removals were between 0.64 and 3.27 s (about 2.63 s), the pressure-vessel process execed srt-bwrap at 6.22 s and the client began at 6.33 s. Web helper appeared at 7.20 s. The same burst in the control trace went from about 0.90 to 4.43 s (3.53 s). Pressure-vessel sampled 2.06 s in D state in unlinkat on start-speed. The same measure in the earlier traced run of 2109e501ce with name counts was 4.27 s, and the same earlier run had a 4.78 s burst. Host load differed during the rounds. The control and start-speed rounds ran one after the other and the time difference includes that variation.
-
-The profile-only pair has these sample times, in seconds. The trace pair, from 12.808 to 9.244 sampled kernel seconds, gives the same direction of change.
-
-| Cause | Control | Start-speed |
-| --- | ---: | ---: |
-| Open and close | 2.748 | 1.980 |
-| Stat | 0.420 | 0.288 |
-| Readlink | 0.524 | 0.436 |
-| Access and directory reads | 0.348 | 0.292 |
-| Unlink and rmdir | 1.880 | 0.876 |
-| Other name changes | 0.524 | 0.416 |
-| Page faults | 1.108 | 0.956 |
-| Memory mappings | 0.472 | 0.340 |
-| Fork, exec and exit | 0.332 | 0.140 |
-| Poll and select | 0.416 | 0.452 |
-| Futex | 0.104 | 0.060 |
-| Read and write | 0.496 | 0.300 |
-| Fsync and related calls | 0.076 | 0.064 |
-| Remaining | 1.776 | 1.224 |
-| Total | 11.224 | 7.824 |
-
-The 6.055 s median difference and 4.342 s difference between the profile-only starts measure the whole branch. Several changes contribute. `vfs_name_unlink` in `name.c` on start-speed searches the bucket of its directory rather than a machine-wide list of open names (3269ca49f4). Across all entries, the profiles had 0.680 s in stacks naming `vfs_name_unlink` in the earlier 2109e501ce run, 0.464 s in the matching control and 0.008 s on start-speed. The fork changes in `paging.c` and `syscall_proc.c` give way between tables and omit a file region with no anonymous pages of its own from the copy. The COW entry changes and the narrow open and stat walks are described in the respective records, and the socket change takes the big lock out of readiness polling of TCP sockets. These changes address some of the name, page-fault, fork and polling costs measured here. The remaining PCI config reads account for 0.984 s of the start-speed profile-only run, including 0.776 s in the stack ending in `pci_nth`. The branch contains no change to `ext2_dir.c` or the PCI enumeration against the control kernel.
+The first direct comparison took two separate child overlays of the same closed Rach2 disk, one on `later/start-speed` at 0c1eff7c84, compiled on the Mac, and one on 2109e501ce. It fell within 07:44 to 08:04 and its elapsed times are discarded. The profiles and counts establish the paths to be measured again. `vfs_name_unlink` in `name.c` on start-speed searches the bucket of its directory rather than a machine-wide list of open names (3269ca49f4). The valid earlier 2109e501ce profile had 170 samples in stacks naming `vfs_name_unlink`; the speed profile had two such samples. The fork changes in `paging.c` and `syscall_proc.c` give way between tables and omit a file region with no anonymous pages of its own from the copy. The COW entry changes and the narrow open and stat walks are in those branches' records, and the socket change takes the big lock out of readiness polling of TCP sockets. The branch contains no change to `ext2_dir.c` or the PCI enumeration against the control kernel. The joined installation kernel includes these changes and its new measurements follow.
 
 ### Where the kernel's time in one unlink goes
 
 The 07:56 finished table of loop m1 on [#6858](https://github.com/toksaitov/rach2/issues/6858) gives for the Lenovo, with its installed kernel at 58310f9c6, 2.31 s in the warm start's 10,160 removals, 0.46 s of it asleep, and 2.73 s cold, 0.78 s asleep. The long runs of 8,937 and about 755 names take 2.6 s warm, of the 17.24 s to the drawn window. These are m1's measurements. The disk waits account for less than a second there. The Linux comparison above and the following division of the QEMU samples give more weight to the processor's work.
 
-Group the sampled stacks for `unlink`, `rmdir` and `unlinkat` by the innermost group of functions in the stack (the block requests first, the VFS's open-name records, ext2, the buffer cache, lookup, heap, and the rest). The initial 2109e501ce trace with name counts had 10,186 calls, the matching profile-only control 10,220 and the profile-only start-speed run 10,205. In each column are the sampled processor seconds, divided by the count of the calls. The samples may cover work with interrupts off until the restore of interrupts at the head of the stack.
+Group the sampled stacks for `unlink`, `rmdir` and `unlinkat` by the innermost group of functions in the stack (the block requests first, the VFS's open-name records, ext2, the buffer cache, lookup, heap, and the rest). The initial 2109e501ce trace with name counts had 10,186 calls, the new pinned profile-only control 10,227. In each column are the sampled processor seconds, divided by the count of the calls. The samples may cover work with interrupts off until the restore of interrupts at the head of the stack.
 
-| Work in the call | 2109e501ce trace, ms/call | Control without waits, ms/call | Start-speed without waits, ms/call |
-| --- | ---: | ---: | ---: |
-| Block requests | 0.0754 | 0.0787 | 0.0451 |
-| Open-file name records | 0.0679 | 0.0454 | 0.0008 |
-| Ext2 directory and inode | 0.0393 | 0.0278 | 0.0208 |
-| Path lookup | 0.0106 | 0.0168 | 0.0082 |
-| Buffer cache | 0.0012 | 0.0012 | 0.0016 |
-| Heap | 0.0012 | 0.0008 | 0.0012 |
-| Other | 0.0114 | 0.0133 | 0.0082 |
-| Total | 0.2070 | 0.1840 | 0.0858 |
+| Work in the call | 2109e501ce trace, ms/call | Pinned control without waits, ms/call |
+| --- | ---: | ---: |
+| Block requests | 0.0754 | 0.0712 |
+| Open-file name records | 0.0679 | 0.0610 |
+| Ext2 directory and inode | 0.0393 | 0.0317 |
+| Path lookup | 0.0106 | 0.0090 |
+| Buffer cache | 0.0012 | 0.0012 |
+| Heap | 0.0012 | 0.0023 |
+| Other | 0.0114 | 0.0168 |
+| Total | 0.2070 | 0.1932 |
 
-Around one third of the 0.207 ms was sampled at the end of `vfs_name_unlink`, which used to examine the whole list of open-file names in `name.c` for each removal. It is now nearly absent on start-speed. More than a third was sampled in the block-request path. This is work to submit a write and finish the request rather than the sleep while the device writes it. The largest stack was `kirq_restore`, `vblk_submit`, `block_partition_submit`, `block_request_flags`, and 0.640 s of the 2.108 s sampled over the initial trace's removals was there. Ext2's scans of the directory, lookup of the inode, change of its count and marking of its directory block were the next group. The same samples on Linux totalled 0.040 s for these calls, and the isolated removal took 0.119 s. The VFS name change therefore deserves the earlier place it now has in start-speed. The block requests have another source in the synchronous write of every removed name and are the reason deferred removals can also save some kernel work. A real medium has a different submission path, so the QEMU split gives no exact number of CPU seconds on the Lenovo.
+Around one third of the 0.207 ms was sampled at the end of `vfs_name_unlink`, which used to examine the whole list of open-file names in `name.c` for each removal. The start-speed profile had only two samples in that stack. More than a third was sampled in the block-request path. This is work to submit a write and finish the request rather than the sleep while the device writes it. The largest stack was `kirq_restore`, `vblk_submit`, `block_partition_submit`, `block_request_flags`, and 0.640 s of the 2.108 s sampled over the initial trace's removals was there. Ext2's scans of the directory, lookup of the inode, change of its count and marking of its directory block were the next group. The repeated pinned Linux trace totalled 0.064 s of samples for these calls, and the isolated synced removal took 0.244 s. The VFS name change therefore deserves the earlier place it now has in start-speed. The block requests have another source in the synchronous write of every removed name and are the reason deferred removals can also save some kernel work. A real medium has a different submission path, so the QEMU split gives no exact number of CPU seconds on the Lenovo.
 
 ## Removing names without waiting for the disk
 
@@ -259,20 +237,20 @@ A failed write keeps the holds, and sync reports the mount's write failure. `fsy
 
 ## Work in order of the measured gains
 
-The gains below overlap. Times from a profile bound processor work that may be saved, while the times of starts are wall times. The next measurements should start at the new kernel after the separate repairs of #6864.
+The gains below overlap. Times from a profile bound processor work that may be saved, while the times of starts are wall times. The physical machine's measured costs give the main order: its 7.94 warm kernel seconds in opening and looking up names, 3.5 s to make the temporary tree and 2.0 s to collect it, and under a second of sleep in all its removals. The next measurements should start at the new kernel after the separate repairs of #6864.
 
 | Change | Gain | Files and risk |
 | --- | --- | --- |
-| Existing start-speed branch | 6.055 s at the middle of the three control and changed starts, 4.342 s between their profile-only starts | `name.c`, `paging.c`, `syscall_fs.c`, `syscall_proc.c`, the TCP socket and polling code. The name, fork, memory and socket changes have their own proof; this run measures their combined effect. |
-| Defer ext2's removals, starting with a single name of a multiply linked file | Up to 2.8 to 4.1 s of disk waits in #6864. The current controlled tree removal gains 2.35 to 3.87 s between ext2 and tmpfs; some of that is kernel work. The start-speed trace's main container thread waited 2.06 s in unlinkat, so the gain at that head needs a new count. | The plan above, `ext2_dir.c`, `ext2.c`, `ext2_internal.h`, eventually the allocator and cache. Risk to durable names and the allocator. The first step holds a count; last removals and replacements need the new holds. |
+| Use memory for the client runtime's source and temporary copies | 7.381 s at the median of five alternating pairs on the old kernel in QEMU. The Lenovo's measured ceiling from the two copy stages is 5.5 s. | `nix/apps/steam/default.nix` and the runtime's launcher. Stage the active version after the persistent update, keep it per account, and give back unused versions under pressure. Failure must fall back to the disk. The installed form needs a supported source selector as well as the variable-directory setting. |
+| Existing start-speed changes | The profile contains only two samples in `vfs_name_unlink` on start-speed against 170 in the valid old profile. The elapsed times of the old direct comparison were discarded; the joined kernel is being timed again. | `name.c`, `paging.c`, `syscall_fs.c`, `syscall_proc.c`, the TCP socket and polling code. The name, fork, memory and socket changes have their own proof. |
 | Batch the pending link and move blocks, already in the separate plan of #6864 | The old trace's 0.4 to 2.2 s loader unlink, less the remaining writes. The new control paid 1.43 s, or 3.78 s at a flush cost of 5 ms, before the first unlink of a multiply linked file. | `links_commit`, `ext2_moved_settle` and `bcache.c`. The same dependencies and flush order as today, a bounded set of pending blocks. Low risk relative to deferring the removals themselves. |
-| Use memory for the client runtime's source and temporary copies | Median 1.92 s of the five starts, with wide overlapping ranges, after a 5 s fill and 628 MiB of allocated pages. One retry may copy only the active platform and pressure-vessel tree, around 325 MiB before accounting for its private copies and heap. | `nix/apps/steam/default.nix` or a benchmark wrapper. A persistent source and a version check, one mount per throwaway account, never a shared writable runtime, and a way to abandon the mount on an update or lack of memory. An ordinary session on a small machine would give up memory for an uncertain gain. Keep this as an experiment until it has a repeatable gain including the fill and the effect on the other programs. |
-| Avoid unneeded PCI configuration reads in sysfs | The stack ending at `pci_nth` is 0.776 to 1.084 processor-seconds per profiled start. Some of that is still required for the actual boot_vga value. | In `procfs.c`, calculate boot_vga only when its attribute is read, and let `sysfs_pci_is_vga` test just the class. For enumeration add a PCI interface in `pci.c` and `pci.h` that reads a function's cached place and class and the list's count, without changing `pci_nth`'s existing interface. Keep dynamic reads of the command register when selecting the enabled VGA function. Risk is a bad PCI identity or stale function after hotplug. Prove that every attribute and list still agrees with the real configuration on a QEMU boot, including a device added and removed, and repeat the 500 opens and Steam's start. No such change was made here, since its caller is in the synthetic file system. |
-| The rest of opens, stat and readlink | At start-speed, 1.980 s for open and close against Linux's 0.240 s (of the Rach2 figure 0.984 s names a PCI config read); 0.288 against 0.100 s for stat and 0.436 against 0.132 s for readlink. These are upper bounds on additional processor gains, with some unmatched calls. | `syscall_fs.c`, `fs/name.c`, `fs/vfs.c`, `fs/fd.c`, `procfs.c`. Count the calls by their paths first, separate the procfs and sysfs opens from disk files, then measure the remaining cached walks. Risk to lookup, lifetime and access checks. No further repair was isolated. |
-| Further page fault and mapping costs | At start-speed 0.956 s in faults and 0.340 s in mappings against Linux's 0.632 and 0.156 s. The fork and exit cost is now near Linux's. | `mm/paging.c`, `mm/mm.c`, `syscall_proc.c`. Measure the remaining faults by source and by number of pages before changing them. Risk of a missed invalidation or a store to the wrong frame. |
+| The rest of opens, stat and readlink | In the pinned profile-only pair, 2.928 s for open and close against Linux's 0.424 s (1.192 s of the Rach2 figure names a PCI config read); 0.864 against 0.220 s for stat and 0.448 against 0.260 s for readlink. The difference beyond the PCI reads is about 2.14 processor-seconds, an upper bound, with some unmatched calls. | `syscall_fs.c`, `fs/name.c`, `fs/vfs.c`, `fs/fd.c`, `procfs.c`. Count the calls by their paths first, separate the procfs and sysfs opens from disk files, then measure the remaining cached walks. Risk to lookup, lifetime and access checks. No further repair was isolated. |
+| Avoid unneeded PCI configuration reads in sysfs | The stack ending at `pci_nth` is 0.920 to 1.084 processor-seconds per profile-only start. The actual boot_vga value still needs some configuration reads. | In `procfs.c`, calculate boot_vga only when its attribute is read, and let `sysfs_pci_is_vga` test just the class. For enumeration add a PCI interface in `pci.c` and `pci.h` that reads a function's cached place and class and the list's count, without changing `pci_nth`'s existing interface. Keep dynamic reads of the command register when selecting the enabled VGA function. Risk is a bad PCI identity or stale function after hotplug. Prove that every attribute and list still agrees with the real configuration on a QEMU boot, including a device added and removed, and repeat the 500 opens and Steam's start. No such change was made here, since its caller is in the synthetic file system. |
+| Defer ext2's removals, starting with a single name of a multiply linked file | Up to 0.46 to 0.78 s of waits on the Lenovo. Some of the work submitting and finishing a block request can go too. That work took 0.071 to 0.096 ms per removal in the repeated pinned QEMU profiles. | The plan above, `ext2_dir.c`, `ext2.c`, `ext2_internal.h`, eventually the allocator and cache. Risk to durable names and the allocator. The first step holds a count; last removals and replacements need the new holds. |
 | Replace a file after the directory block is dirty, step 3 above | 55 flushes of the earlier Steam start at 5 ms, about 0.275 s of flush waits, plus some of the work of writing those blocks. | Same hold as last unlink, `ext2_dir.c`, `ext2.c`, `ext2_internal.h`, `bcache.c`. The cut proof includes the previous victim and the new name. |
+| Further page fault and mapping costs | The pinned profile-only Rach2 and Linux times for mapping were 0.316 and 0.188 s, and for faults 1.056 and 1.228 s. The prior fork and COW work is in the joined kernel. | `mm/paging.c`, `mm/mm.c`, `syscall_proc.c`. Measure the remaining faults by source and by number of pages before changing them. Risk of a missed invalidation or a store to the wrong frame. |
 
-The profile-only starts on start-speed and Linux spent 0.452 and 0.492 s in poll and select, and 0.060 and 0.064 s in futex. The principal waits in the traced starts were waits for a process that was still working. No additional kernel repair outside the file-system and cache work was isolated with a proven gain.
+The principal waits in the traced starts were waits for a process that was still working. There is no separate new futex or pipe repair to make from this trace. No additional kernel repair outside the file-system and cache work was isolated with a proven gain.
 
 ## Run and limits
 
