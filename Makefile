@@ -1512,8 +1512,8 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # from the window's top for the block requests, the page cache and the drivers'
 # buffers; the kernel stacks and the heap come from above the window first.
 # The kernel ends at 11.1 MiB on i686 and 11.7 MiB on x86-64, and the module
-# follows it to 56.1 MiB and 57.7 MiB; booted by QEMU with 128 MiB of memory,
-# the boot's tables take 1.3 MiB and 0.6 MiB, and 6.6 MiB and 5.7 MiB are left
+# follows it to 56.1 MiB and 58.7 MiB; booted by QEMU with 128 MiB of memory,
+# the boot's tables take 1.3 MiB and 0.6 MiB, and 6.6 MiB and 4.7 MiB are left
 # for those frames, of which a boot with an AHCI disk that four copies of /src
 # are written to at once takes under 0.2 MiB (window_free_min, proc(5)). On
 # i686 the frame table, 4 bytes for each 4 KiB frame below the top of usable
@@ -1526,7 +1526,7 @@ $(OS_SIMPLE_IMAGE): $(DEMO_CREDS) krffs/manifests/os-simple.manifest $(MANIFEST_
 # account passwords and /etc/shadow, each when absent; the check targets require
 # each vendored binary it stages.
 ifeq ($(ARCH),x86_64)
-OS_REAL_MIB = 46
+OS_REAL_MIB = 47
 else
 OS_REAL_MIB = 45
 endif
