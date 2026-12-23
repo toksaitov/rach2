@@ -28,16 +28,23 @@ struct ext2_window {
     int unread; /* the last scan failed at a read of the directory's block */
 };
 
-#define DIR_HINT_FIRST  8u
+#define DIR_HINT_FIRST  2u
 #define DIR_HINT_LAST   256u
 #define DIR_HINT_BITS   1024u
 #define DIR_HINT_HASHES 3u
 
-/* A complete scan's filter of names and largest space for a new record. */
+/* What a block's summary is worth (`struct ext2_dir_hint`). */
+#define HINT_NONE  0 /* nothing: the block is read */
+#define HINT_LOOSE 1 /* true, with names removed since its scan in the filter */
+#define HINT_EXACT 2 /* true, and the filter has the block's names alone */
+
+/* A block's summary: a filter of its names, and a space for a new record no
+ * entry of the block exceeds. A complete scan makes it, and each change of an
+ * entry keeps it true (`dir_hint_added`, `dir_hint_removed`). */
 struct ext2_dir_hint {
     uint32_t names[DIR_HINT_BITS / 32];
     uint16_t room;
-    int valid;
+    int valid; /* a HINT_ value */
 };
 
 /* A name search's input and the entry and offsets returned on a match. */
@@ -266,7 +273,7 @@ static void dir_forget(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
     uint32_t index = at >> em->block_shift;
 
     if (index < d->dir_hints_count) {
-        d->dir_hints[index].valid = 0;
+        d->dir_hints[index].valid = HINT_NONE;
     }
 }
 
@@ -297,6 +304,19 @@ static int dir_maybe_name(const struct ext2_dir_hint *h, uint32_t hash)
     return 1;
 }
 
+/** Put `name` in the filter of a summary. */
+static void dir_hint_name(struct ext2_dir_hint *h, const char *name)
+{
+    uint32_t hash = dir_hash(name);
+    unsigned int i;
+
+    for (i = 0; i < DIR_HINT_HASHES; i++, hash >>= 10) {
+        uint32_t bit = hash & (DIR_HINT_BITS - 1);
+
+        h->names[bit / 32] |= 1u << (bit % 32);
+    }
+}
+
 /** Include one entry in a summary that is still being built. */
 static void dir_hint_entry(struct ext2_dir_hint *h, const struct ext2_scan *sc)
 {
@@ -306,28 +326,74 @@ static void dir_hint_entry(struct ext2_dir_hint *h, const struct ext2_scan *sc)
         h->room = room;
     }
     if (sc->ino != 0) {
-        uint32_t hash = dir_hash(sc->name);
-        unsigned int i;
+        dir_hint_name(h, sc->name);
+    }
+}
 
-        for (i = 0; i < DIR_HINT_HASHES; i++, hash >>= 10) {
-            uint32_t bit = hash & (DIR_HINT_BITS - 1);
+/** The summary of the block of `d` at `at`, or NULL when it has none. */
+static struct ext2_dir_hint *dir_hint_of(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
+{
+    uint32_t index = at >> em->block_shift;
 
-            h->names[bit / 32] |= 1u << (bit % 32);
+    return index < d->dir_hints_count && d->dir_hints[index].valid ? &d->dir_hints[index] : 0;
+}
+
+/** Keep the summary of the block at `at` true of `name`, which the caller is
+ * about to write there: the name goes in the filter, and the block's space,
+ * which only falls, stays a bound. So it holds when the write fails as well.
+ * The caller holds the directory lock. */
+static void dir_hint_added(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
+                           const char *name)
+{
+    struct ext2_dir_hint *h = dir_hint_of(em, d, at);
+
+    if (h) {
+        dir_hint_name(h, name);
+    }
+}
+
+/** Lower the space in the summary of the block at `at` to `most`, the largest
+ * a complete scan of the block has just met. The caller holds the directory
+ * lock. */
+static void dir_hint_full(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t most)
+{
+    struct ext2_dir_hint *h = dir_hint_of(em, d, at);
+
+    if (h) {
+        h->room = (uint16_t)most;
+    }
+}
+
+/** Keep the summary of the block at `at` true of the removal the caller is
+ * about to write there, which leaves an entry with `room` bytes for a new
+ * record: the space rises to that, and the filter keeps the name until the
+ * next scan it sends to the block. The caller holds the directory lock. */
+static void dir_hint_removed(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t room)
+{
+    struct ext2_dir_hint *h = dir_hint_of(em, d, at);
+
+    if (h) {
+        h->valid = HINT_LOOSE;
+        if (room > h->room) {
+            h->room = (uint16_t)room;
         }
     }
 }
 
 /** Search the block at `start` under the directory's lock. Return 1 with
  * the matching entry and its predecessor in `m`, 0 when absent, or -EIO.
- * Only a scan that reaches the end of the block can fill a summary. */
+ * Only a scan that reaches the end of the block can fill a summary, which
+ * one that is not exact is replaced by; a scan that ends before leaves it. */
 static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                           struct ext2_dir_hint *hint, uint32_t start, struct ext2_match *m)
 {
     struct ext2_scan *sc = &m->entry;
+    struct ext2_dir_hint fresh;
     uint32_t cursor = start, prev = start;
+    int fill = hint && hint->valid != HINT_EXACT;
 
-    if (hint && !hint->valid) {
-        k_memset(hint, 0, sizeof(*hint));
+    if (fill) {
+        k_memset(&fresh, 0, sizeof(fresh));
     }
     do {
         uint32_t here = cursor;
@@ -335,7 +401,7 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
 
         if (got <= 0) {
             if (hint) {
-                hint->valid = 0;
+                hint->valid = HINT_NONE;
             }
             return got;
         }
@@ -344,13 +410,14 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
             m->prev = prev;
             return 1;
         }
-        if (hint && !hint->valid) {
-            dir_hint_entry(hint, sc);
+        if (fill) {
+            dir_hint_entry(&fresh, sc);
         }
         prev = here;
     } while (cursor - start < em->block_size);
-    if (hint) {
-        hint->valid = 1;
+    if (fill) {
+        fresh.valid = HINT_EXACT;
+        *hint = fresh;
     }
     return 0;
 }
@@ -2034,6 +2101,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
     uint32_t start = d->add_from < d->size ? d->add_from : 0;
     uint32_t cursor = start, limit = (uint32_t)d->size;
     uint32_t count;
+    uint32_t most = 0; /* the largest room met in the block being read */
     struct ext2_scan sc;
     struct ext2_window w;
     uint8_t entry[8 + EXT2_NAME_MAX + 4];
@@ -2081,6 +2149,10 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
         }
         room = dirent_room(&sc);
         if (room < need) {
+            most = here % em->block_size == 0 || room > most ? room : most;
+            if (cursor % em->block_size == 0) {
+                dir_hint_full(em, d, here, most);
+            }
             continue;
         }
         window_close(&w);
@@ -2089,7 +2161,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
             return rc;
         }
         d->add_from = here & ~(em->block_size - 1u);
-        dir_forget(em, d, here);
+        dir_hint_added(em, d, here, name);
         if (sc.ino == 0) {
             rc = dirent_write(em, off, n->ino, sc.rec_len, name, name_len, ftype);
         } else {
@@ -2119,10 +2191,10 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
         return rc;
     }
     dir_changed(d);
-    dir_forget(em, d, at);
     if (at % em->block_size == 0) {
         uint8_t zero[4] = {0, 0, 0, 0};
 
+        dir_hint_removed(em, d, at, sc->rec_len);
         rc = dir_block_at(em, d, at, &off);
         if (rc == 0) {
             rc = ext2_write_bytes(em, off, zero, 4, WRITE_THROUGH | WRITE_KIND(READ_DATA));
@@ -2144,6 +2216,7 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
         if (rc != 0) {
             return rc;
         }
+        dir_hint_removed(em, d, at, dirent_room(&ps) + sc->rec_len);
         LE16_PUT(raw, ps.rec_len + sc->rec_len);
         rc = ext2_write_bytes(em, off + 4, raw, 2, WRITE_THROUGH | WRITE_KIND(READ_DATA));
         if (rc != 0) {
@@ -2160,7 +2233,8 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
  * 8-byte header, as Linux's `ext2_set_link` sets both and commits them as
  * one chunk (fs/ext2/dir.c:463-465 in Linux 6.12.115), so that no stop on a
  * strict mount leaves the entry naming `n` with the old type, which e2fsck
- * calls a fault when a link is renamed over a regular file. On a mount that
+ * calls a fault when a link is renamed over a regular file. The name and the
+ * record's length stay, and so the block's summary holds. On a mount that
  * writes back the entry waits for `n`'s inode (`name_settle`) and is on the
  * device when the call returns, before the old inode loses its count. 0, or
  * -errno.
@@ -2179,7 +2253,6 @@ static int dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
         return rc;
     }
     dir_changed(d);
-    dir_forget(em, d, at);
     LE32_PUT(raw, n->ino);
     LE16_PUT(raw + 4, sc->rec_len);
     raw[6] = (uint8_t)sc->name_len;
