@@ -11259,10 +11259,12 @@ static int reap_pass(void)
     return left;
 }
 
-/** Reap the detached mounts (`reap_pass`). See vfs.h. */
+/** Reap the detached mounts, once the operations on them have ended
+ * (`reap_after_walks`), since the name cache may be putting an old entry of a
+ * mount as its last reference goes (`take_to_put` in dcache.c). See vfs.h. */
 void vfs_reap_detached(void)
 {
-    (void)reap_pass();
+    reap_after_walks();
 }
 
 /** The wait condition of `reap_after_walks`: the tick at `arg` has come, or
