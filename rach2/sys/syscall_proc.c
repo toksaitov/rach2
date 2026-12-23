@@ -238,6 +238,7 @@ extern void shell_reset_input(void);
 extern void panic_init_died(void);
 
 static void sig_post_own(process_t *t, int signo, const struct k_siginfo *info);
+static int sig_work_of(const process_t *t);
 /* The regions of the signal state's lock, defined with the signal code. */
 static uint32_t sig_irq_save(void);
 static void sig_irq_restore(uint32_t flags);
@@ -3568,7 +3569,10 @@ static int fork_ending(const process_t *parent)
  * seccomp filters, to which another thread may have added, and a new process
  * the signals sent to several processes during the build, `pending`, whose
  * recording ends; their zeroed siginfo is SI_USER with pid and uid 0, as
- * collect_signal supplies for a bare bit (kernel/signal.c:598-608).
+ * collect_signal supplies for a bare bit (kernel/signal.c:598-608). The child
+ * is marked for the signals and the stop that wait for it here, a tracer's
+ * SIGSTOP among them, as Linux 6.18.67's calculate_sigpending marks a new
+ * thread before its first return to user mode (kernel/signal.c:186-195).
  * `*event` is the event to report to the tracer, or 0. Returns 0; -EINTR for
  * a caller whose process is ending (`fork_ending`); or the error of
  * `ns_fork_commit`, with nothing attached.
@@ -3590,8 +3594,8 @@ static int32_t fork_attach(process_t *child, process_t *parent, uint32_t clone_f
             child->tg->live++;
         } else {
             child->tg->pending = pending->pending;
-            child->sig_woken = (pending->pending & ~child->sig_blocked) != 0;
         }
+        child->sig_woken = sig_work_of(child) != 0;
         fork_delay_end(parent, pending);
         child->state = PROC_NEW;
     }
@@ -5266,31 +5270,25 @@ static void sig_wake(process_t *t, uint64_t bits)
     }
 }
 
-/** Whether the current thread has signal work, as Linux 6.12.115's
+/** Whether the thread `t` has signal work, as Linux 6.12.115's
  * recalc_sigpending judges it (kernel/signal.c:157-178): a signal it does
  * not block, pending for it or for its process, a stop of its process it
  * has not taken, its tracer's PTRACE_INTERRUPT, or a freeze of its cgroup,
- * as Linux's JOBCTL_TRAP_FREEZE. These are what
- * `signal_pending` looks at. With interrupts off, under `sig_lock`. */
-static int sig_work_now(void)
+ * as Linux's JOBCTL_TRAP_FREEZE. These are what `signal_pending` looks at,
+ * and whoever makes one true marks the thread (`sig_woken`) in the same
+ * region of `sig_lock`. */
+static int sig_work_of(const process_t *t)
 {
-    process_t *self = current_proc;
-
-    return ((self->sig_pending | self->tg->pending) & ~self->sig_blocked) != 0 ||
-           (self->tg->stop && !self->stop_seen) || (self->ptrace & PT_INTERRUPT) ||
-           self->cgroup_freeze;
+    return ((t->sig_pending | t->tg->pending) & ~t->sig_blocked) != 0 ||
+           (t->tg->stop && !t->stop_seen) || (t->ptrace & PT_INTERRUPT) || t->cgroup_freeze;
 }
 
-/** Recompute the current thread's signal-work flag (`sig_work_now`), as Linux
- * 6.12.115's recalc_sigpending. No other thread's flag is cleared, even when
- * this one took its signal. The look and the store are one region, since a
- * post between them would have its mark cleared. */
-static void sig_recalc(void)
+void signal_recalc(void)
 {
     process_t *self = current_proc;
     uint32_t flags = sig_irq_save();
 
-    self->sig_woken = sig_work_now();
+    self->sig_woken = sig_work_of(self) != 0;
     if (self->sig_woken) {
         proc_work_set(self, WORK_SIGNAL);
     }
@@ -5879,10 +5877,13 @@ void signal_post(process_t *target, int signo)
     signal_post_info(target, signo, &info);
 }
 
+/** All of it is one region, as in Linux 6.18.67's force_sig_info_to_task
+ * (kernel/signal.c:1342-1375). A signal that was pending already, and blocked
+ * till now, is posted by nothing here, so the thread is marked for it. */
 void signal_force(process_t *target, int signo, const struct k_siginfo *info)
 {
     struct k_sigaction *sa = &target->sigacts[signo];
-    uint32_t f = sig_irq_save();
+    uint32_t flags = sig_irq_save();
 
     if (sa->handler == KSIG_IGN || (target->sig_blocked & KSIG_BIT(signo))) {
         sa->handler = KSIG_DFL;
@@ -5891,8 +5892,11 @@ void signal_force(process_t *target, int signo, const struct k_siginfo *info)
     if (sa->handler == KSIG_DFL && !(target->ptrace & PT_TRACED)) {
         target->tg->unkillable = 0;
     }
-    sig_irq_restore(f);
     signal_post_thread(target, signo, info);
+    if (!target->sig_woken) {
+        sig_wake(target, KSIG_BIT(signo));
+    }
+    sig_irq_restore(flags);
 }
 
 /** The signals pending for the current thread and its process, read on the
@@ -5938,30 +5942,34 @@ static void sender_info(struct k_siginfo *info, int32_t code, const process_t *t
 
 static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
 
-/** A stop the tracer asked for with PTRACE_INTERRUPT ends a wait as a stop
- * signal would, so the stop is taken on the way back to user mode
- * (`ptrace_return_stops`). A traced thread counts an ignored signal too, as
- * Linux's sig_ignored does, since its tracer sees each signal at a
- * signal-delivery stop, where a wait it cut short is restarted, and so does a
- * thread that waits for the signal itself (`sig_real_blocked`), whose post kept
- * it for the wait to take (`sig_ignored`). A freeze of the thread's cgroup ends
- * the wait too, as Linux's freezer marks TIF_SIGPENDING, and the call restarts
- * after the thaw. A group stop not yet taken also ends the wait, as Linux
- * 6.12.115's pending job control does (kernel/signal.c:157-164). Before a wait
- * goes back to sleep, discard the ignored signals it passed over, from the
- * thread and from its process, each taken as a delivery takes it
- * (`sig_dequeue`), as get_signal dequeues each and then drops it
- * (kernel/signal.c:2821, 2838-2839, 2853-2854): a POSIX timer's signal has its
- * timer forwarded and its setting's count started again, and the timers'
- * notifications that waited for the signal's number are posted, each dropped in
- * turn when the process ignores it (`ptimer_rearm`), as dequeue_signal calls
- * posixtimer_rearm for each (kernel/signal.c:686-699). A thread sees its
- * process's signals only while it is marked for them (`sig_takeable_now`), as
- * Linux's signal_pending reads the thread's own TIF_SIGPENDING. Then a marked
- * thread recomputes the signal-work flag, as recalc_sigpending does
- * (kernel/signal.c:173-178); kept, the signals would mark the thread again, and
- * a later signal to the process would pass over it (`sig_wants_now`). An
- * unmarked one stays unmarked and sleeps on. No wait queue is changed. */
+/**
+ * The answer is 0 at once while the thread is not marked (`sig_woken`), as
+ * Linux's signal_pending reads TIF_SIGPENDING alone (include/linux/sched/
+ * signal.h:379-382): whoever makes signal work for a thread marks it, passes a
+ * full barrier and then reads its state (`sig_wake`), which a wait sets before
+ * it asks.
+ *
+ * A marked thread looks for what ends a wait: a stop its tracer asked for with
+ * PTRACE_INTERRUPT, taken on the way back to user mode (`ptrace_return_stops`);
+ * a group stop it has not taken, as Linux 6.12.115's pending job control
+ * (kernel/signal.c:157-164); a freeze of its cgroup, as Linux's freezer marks
+ * TIF_SIGPENDING, after whose thaw the call restarts; and a signal it does not
+ * ignore. A traced thread counts an ignored signal too, since its tracer sees
+ * each signal at a signal-delivery stop, where a wait it cut short is
+ * restarted, and so does a thread that waits for the signal itself
+ * (`sig_real_blocked`), whose post kept it for the wait to take
+ * (`sig_ignored`).
+ *
+ * The ignored signals are taken from the thread and from its process as a
+ * delivery takes them (`sig_dequeue`), as get_signal dequeues each and then
+ * drops it (kernel/signal.c:2821, 2838-2839, 2853-2854): a POSIX timer's
+ * signal has its timer forwarded and its setting's count started again, and
+ * the timers' notifications that waited for the signal's number are posted,
+ * each dropped in turn when the process ignores it (`ptimer_rearm`). Then the
+ * mark is recomputed (`signal_recalc`); kept, the signals would mark the
+ * thread again, and a later signal to the process would pass over it
+ * (`sig_wants_now`).
+ */
 int signal_pending(void)
 {
     struct k_siginfo info;
@@ -5971,7 +5979,7 @@ int signal_pending(void)
     int signo;
     int pending = 0;
 
-    if (!current_proc) {
+    if (!current_proc || !*(volatile uint32_t *)&current_proc->sig_woken) {
         return 0;
     }
     sig_hold_take(&h, current_proc->tg);
@@ -6001,7 +6009,7 @@ int signal_pending(void)
         }
         (void)sig_dequeue(ignored, &info);
     }
-    if (!pending && current_proc->sig_woken) {
+    if (!pending) {
         signal_recalc();
     }
     sig_hold_give(&h);
@@ -7196,7 +7204,7 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
         }
     }
     current_proc->stop_due = 1;
-    sig_recalc();
+    signal_recalc();
     ptimer_rearm(current_proc->tg, signo, info);
     info->timer_gen = 0;
     info->timer_key = 0;
@@ -7305,7 +7313,7 @@ static int sig_take_due(struct k_siginfo *info)
     } else if (due != 0) {
         signo = sig_dequeue(due, info);
     } else if (current_proc->sig_woken) {
-        sig_recalc();
+        signal_recalc();
     }
     sig_hold_give(&h);
     return signo;
@@ -7461,8 +7469,7 @@ int signal_return_work(const isr_params_t *tf)
         return 0;
     }
     return p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) || p->sigmask_saved ||
-           p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle ||
-           (sig_takeable_now() & ~p->sig_blocked) != 0;
+           p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle;
 }
 
 /**

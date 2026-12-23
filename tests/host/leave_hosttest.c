@@ -141,7 +141,7 @@ void proc_tick_signals_own(void)
 int signal_return_work(const isr_params_t *tf)
 {
     (void)tf;
-    return thread.sig_woken || deliverable() != 0 || thread.ptrace != 0 || thread.tick_sigs;
+    return thread.sig_woken || thread.ptrace != 0 || thread.tick_sigs;
 }
 
 /**

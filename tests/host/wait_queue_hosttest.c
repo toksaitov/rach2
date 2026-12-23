@@ -17,9 +17,9 @@
  * waiter,
  * and wq_wakes sums the kinds asked for.
  *
- * `wq_wait_event_sigflag` ends on the signal-work flag set before it or by
- * the wake that ends its sleep, never asking `signal_pending`, and the flag
- * ends no other wait.
+ * `wq_wait_event_sigflag_counted` ends on the signal-work flag set before it
+ * or by the wake that ends its sleep, never asking `signal_pending`, and the
+ * flag ends no other wait.
  *
  * One row does run the wait: a model `schedule` records the deadline the
  * waiter blocked with and wakes it as `signal_post` does, clearing that
@@ -332,12 +332,11 @@ static void filed_first(void)
 }
 
 /**
- * `wq_wait_event_sigflag`, the halted vCPU's wait: it ends with -EINTR on
- * the caller's signal-work flag alone, set before the wait or by the wake
+ * `wq_wait_event_sigflag_counted`, the halted vCPU's wait: it ends with -EINTR
+ * on the caller's signal-work flag alone, set before the wait or by the wake
  * that ends a sleep, without asking `signal_pending`, as Linux's
- * kvm_vcpu_check_block reads TIF_SIGPENDING (virt/kvm/kvm_main.c:3738);
- * its condition, true, ends it with 0; and the flag ends no wait of
- * another kind.
+ * kvm_vcpu_check_block reads TIF_SIGPENDING (virt/kvm/kvm_main.c:3738); its
+ * condition, true, ends it with 0; and the flag ends no wait of another kind.
  */
 static void sigflag_rows(void)
 {
@@ -352,7 +351,7 @@ static void sigflag_rows(void)
     vcpu_thread.state = PROC_RUNNING;
     current_proc = &vcpu_thread;
     vcpu_thread.sig_woken = 1;
-    CHECK(wq_wait_event_sigflag(&wq, never, 0, "sigflag") == -EINTR && blocks == 0);
+    CHECK(wq_wait_event_sigflag_counted(&wq, never, 0, "sigflag", 0, 0) == -EINTR && blocks == 0);
     CHECK(vcpu_thread.state == PROC_RUNNING && total_queued(&wq) == 0);
     conds = 0;
     CHECK(wq_wait_event(&wq, true_third, 0) == 0 && blocks == 2);
@@ -366,7 +365,7 @@ static void sigflag_rows(void)
     post_sig_woken = 0;
     vcpu_thread.sig_woken = 0;
     conds = 2;
-    CHECK(wq_wait_event_sigflag(&wq, true_third, 0, "sigflag") == 0 && blocks == 3);
+    CHECK(wq_wait_event_sigflag_counted(&wq, true_third, 0, "sigflag", 0, 0) == 0 && blocks == 3);
     CHECK(pending_calls == calls + 2);
     current_proc = 0;
 }

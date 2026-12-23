@@ -799,7 +799,7 @@ static int entry_waits(struct kvm_vcpu *v)
  * 1715-1720) ends its fast path for a request, a signal or a switch the
  * scheduler asked for (x86.c:10586): a request the loop answers or a
  * change of the host's clock (`entry_waits`), the flags of a signal and of
- * a switch, which `run_signal` and `sched_take_preempt` read, and the
+ * a switch, which `signal_pending` and `sched_take_preempt` read, and the
  * caller's wait for an interrupt window, which the loop reports after each
  * exit it handles; a PMI the last run left is a request (KVM_REQ_PMI). With
  * interrupts off, the vCPU IN_GUEST. */
@@ -875,24 +875,6 @@ static int32_t run_enter(struct kvm_vcpu *v)
     v->mode = KVM_MODE_OUTSIDE;
     kirq_restore(flags);
     return r;
-}
-
-/** Whether the thread has a signal to act on, as Linux's
- * xfer_to_guest_mode_work reads TIF_SIGPENDING (kernel/entry/kvm.c:11):
- * the flag (`sig_woken`) is read without a lock, and only when it is set
- * does `signal_pending`, which reads the handlers, run under the big
- * lock. */
-static int run_signal(struct kvm_vcpu *v)
-{
-    int pending;
-
-    if (!*(volatile uint32_t *)&current_proc->sig_woken) {
-        return 0;
-    }
-    kvm_bkl_enter(v);
-    pending = signal_pending();
-    bkl_exit();
-    return pending;
 }
 
 /**
@@ -1118,7 +1100,7 @@ static int32_t run_loop(struct kvm_vcpu *v)
             return 0;
         }
         r = kvm_vcpu_test_clear(v, KVM_REQ_EXIT);
-        if (run_signal(v)) {
+        if (signal_pending()) {
             v->stat[KVM_VCPU_STAT_SIGNAL_EXITS]++;
             r = 1;
         }
@@ -1168,18 +1150,17 @@ static int32_t sync_take(struct kvm_vcpu *v);
 static void sync_give(struct kvm_vcpu *v);
 
 /** KVM_RUN, whose argument is 0, without the big lock, under the signal
- * mask of KVM_SET_SIGNAL_MASK when one is set, with the old mask back
- * after, as Linux's kvm_sigset_activate and kvm_sigset_deactivate swap
- * them (virt/kvm/kvm_main.c:3668-3689); the swap takes the big lock, which
- * the signal code needs. The old mask is the thread's `sig_real_blocked`
- * meanwhile, as Linux keeps it in real_blocked, so that a signal the mask
- * lets through and the old mask blocks ends the run with -EINTR and stays
- * pending, and does not end the process at its post at the default action
- * (`sig_fatal_now`), as SIGUSR1 kicks dirty_log_test's vCPU. The
- * run page's `kvm_dirty_regs` names the register sets taken from it first
- * and `kvm_valid_regs` those written to it last (KVM_CAP_SYNC_REGS);
- * -EINVAL for a set outside KVM_SYNC_X86_VALID_FIELDS in either, or for
- * registers `sync_take` refuses. */
+ * mask of KVM_SET_SIGNAL_MASK when one is set, with the old mask back after, as
+ * Linux's kvm_sigset_activate and kvm_sigset_deactivate swap them
+ * (virt/kvm/kvm_main.c:3668-3689). The old mask is the thread's
+ * `sig_real_blocked` meanwhile, as Linux keeps it in real_blocked, so that a
+ * signal the mask lets through and the old mask blocks ends the run with -EINTR
+ * and stays pending, and does not end the process at its post at the default
+ * action (`sig_fatal_now`), as SIGUSR1 kicks dirty_log_test's vCPU. The run
+ * page's `kvm_dirty_regs` names the register sets taken from it first and
+ * `kvm_valid_regs` those written to it last (KVM_CAP_SYNC_REGS); -EINVAL for a
+ * set outside KVM_SYNC_X86_VALID_FIELDS in either, or for registers `sync_take`
+ * refuses. */
 static int32_t vcpu_run(struct kvm_vcpu *v, uintptr_t arg)
 {
     struct kvm_run *run = v->run;
@@ -1192,11 +1173,9 @@ static int32_t vcpu_run(struct kvm_vcpu *v, uintptr_t arg)
     /* Linux's vcpu_load asks for the steal time at each ioctl. */
     req_set(v, KVM_REQ_STEAL_UPDATE);
     if (v->has_sigmask) {
-        kvm_bkl_enter(v);
         old = current_proc->sig_blocked;
         signal_set_real_blocked(old);
         signal_set_blocked(v->sigmask);
-        bkl_exit();
     }
     if ((run->kvm_valid_regs | run->kvm_dirty_regs) & ~(uint64_t)KVM_SYNC_X86_VALID_FIELDS) {
         r = -EINVAL;
@@ -1212,10 +1191,8 @@ static int32_t vcpu_run(struct kvm_vcpu *v, uintptr_t arg)
         }
     }
     if (v->has_sigmask) {
-        kvm_bkl_enter(v);
         signal_set_blocked(old);
         signal_set_real_blocked(0);
-        bkl_exit();
     }
     kvm_exitstat_done(v);
     sync_give(v);

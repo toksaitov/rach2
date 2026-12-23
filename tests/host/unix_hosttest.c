@@ -259,15 +259,15 @@ static int seen[FILES];
 static uint32_t name_len;
 
 static int failures, live, sigpipes;
-static int model_big, signal_checks, signal_without_big, ignore_signal;
-static int check_signal_context;
+static int model_big, big_takes, signal_checks, ignore_signal;
 static struct mutex *signal_unlock;
 
-/* What the row's own thread meets while it sleeps in a flag wait, which no
+/* What the row's own thread meets while it sleeps in a wait, which no
  * sibling can end: run at each such sleep, it may move the clock, queue
- * bytes or have a sibling take the signal, and gives 1 for the signal flag,
- * which ends the wait with -EINTR, or 0 for a wake, after which the wait
- * tests its condition again. With none, the flag ends the wait at once. */
+ * bytes or have a sibling take the signal, and gives 1 for a signal, which
+ * ends the wait with -EINTR when the thread acts on it (`signal_pending`), or
+ * 0 for a wake, after which the wait tests its condition again. With none, a
+ * signal ends the wait at once. */
 static int (*own_wait)(void);
 /* The sleeps `own_wait` saw, and the deadline armed for each, the tick in
  * `wakeup_tick`, 0 for none. */
@@ -764,60 +764,46 @@ uint32_t sock_tstamp_put(uint8_t bits, int64_t sec, int32_t nsec, int *type, uin
 
 /**
  * A wait: it ends when `cond` holds. A sibling whose condition does not
- * hold sleeps, and tests the condition again each time it is resumed; the
- * row's own thread is ended by a signal, since no other thread could make
- * the condition hold.
+ * hold sleeps, and tests the condition again each time it is resumed. The
+ * row's own thread sleeps in `own_wait`, each time with the deadline its
+ * caller armed, and without one is ended by a signal, since no other thread
+ * could make the condition hold. A signal it does not act on ends no wait.
  */
-int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
-{
-    while (!cond(arg)) {
-        if (!park_active()) {
-            if (check_signal_context) {
-                (void)signal_pending();
-            }
-            return -EINTR;
-        }
-        sleep_on(wq);
-    }
-    return 0;
-}
-
-/** A named wait, which the model takes as `wq_wait_event`. */
 int wq_wait_event_as(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
 {
-    (void)name;
-    return wq_wait_event(wq, cond, arg);
-}
+    uint64_t deadline = current_proc->wakeup_tick;
 
-/** A flag wait never examines the signal queues; -EINTR stands for the
- * flag set, for its caller to judge under the big lock. */
-int wq_wait_event_sigflag(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
-{
     (void)name;
     while (!cond(arg)) {
-        if (!park_active()) {
-            if (!own_wait || own_waits >= OWN_WAITS) {
-                return -EINTR;
-            }
-            own_deadline[own_waits++] = current_proc->wakeup_tick;
-            if (own_wait()) {
-                return -EINTR;
-            }
+        if (park_active()) {
+            sleep_on(wq);
             continue;
         }
-        sleep_on(wq);
+        if (own_wait && own_waits < OWN_WAITS) {
+            current_proc->wakeup_tick = deadline;
+            own_deadline[own_waits++] = deadline;
+            if (!own_wait()) {
+                continue;
+            }
+        }
+        if (signal_pending()) {
+            return -EINTR;
+        }
     }
     return 0;
 }
 
-/** Judge the model signal and record whether its queue was protected. An
- * ignored signal can coincide with the holder giving its mutex back. */
+/** The same wait with a name of its own. */
+int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    return wq_wait_event_as(wq, cond, arg, "wq_wait_event");
+}
+
+/** Judge the model signal: one the thread acts on, or with `ignore_signal`
+ * one it drops, which can coincide with the holder giving its mutex back. */
 int signal_pending(void)
 {
-    if (check_signal_context) {
-        signal_checks++;
-        signal_without_big += !bkl_held();
-    }
+    signal_checks++;
     if (ignore_signal) {
         ignore_signal = 0;
         if (signal_unlock) {
@@ -832,7 +818,7 @@ int signal_pending(void)
 /** A killable wait, which this model never calls in a row. */
 int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
 {
-    return wq_wait_event_sigflag(wq, cond, arg, name);
+    return wq_wait_event_as(wq, cond, arg, name);
 }
 
 /** An uninterruptible wait, which only a sibling can make and sleep in. */
@@ -1433,7 +1419,7 @@ static void setup(void)
     sibling_rc[0] = sibling_rc[1] = 0;
     sigpipes = 0;
     closing_on_get = -1;
-    signal_checks = signal_without_big = ignore_signal = check_signal_context = 0;
+    signal_checks = ignore_signal = big_takes = 0;
     signal_unlock = NULL;
     own_wait = NULL;
     own_waits = 0;
@@ -2338,6 +2324,7 @@ int bkl_held(void)
 void bkl_enter(void)
 {
     model_big++;
+    big_takes++;
 }
 
 /** Give back one model take. */
@@ -2346,8 +2333,8 @@ void bkl_exit(void)
     model_big--;
 }
 
-/** A contended interruptible mutex checks signals only under the big
- * lock, returning EINTR for a real signal and retrying an ignored one. */
+/** A contended interruptible mutex returns EINTR for a signal the thread acts
+ * on and waits on past an ignored one, and takes no big lock for either. */
 static void mutex_signal_row(void)
 {
     struct mutex m;
@@ -2355,20 +2342,17 @@ static void mutex_signal_row(void)
     setup();
     mutex_init(&m, "signal row");
     sibling_lock(&m);
-    check_signal_context = 1;
-    check(mutex_lock_interruptible(&m) == -EINTR && signal_checks == 1 && signal_without_big == 0 &&
-              model_big == 0,
-          "mutex signal: a pending signal is judged under the big lock");
+    check(mutex_lock_interruptible(&m) == -EINTR && signal_checks == 1 && big_takes == 0,
+          "mutex signal: a pending signal ends the wait");
     sibling_unlock(&m);
     end_row("mutex signal");
 
     setup();
     mutex_init(&m, "ignored row");
     sibling_lock(&m);
-    check_signal_context = ignore_signal = 1;
+    ignore_signal = 1;
     signal_unlock = &m;
-    check(mutex_lock_interruptible(&m) == 0 && signal_checks == 1 && signal_without_big == 0 &&
-              model_big == 0,
+    check(mutex_lock_interruptible(&m) == 0 && signal_checks == 1 && big_takes == 0,
           "mutex signal: an ignored signal retries and takes the free mutex");
     mutex_unlock(&m);
     end_row("ignored mutex signal");
