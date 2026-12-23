@@ -1536,7 +1536,9 @@ void proc_ref_put(process_t *p);
 int proc_tid_gone(const process_t *t);
 
 /** Whether the record `t`, which the caller found by the id of a process and
- * keeps, names no process any more: NULL, or off the list with its process.
+ * keeps, names no process any more, or none yet: NULL, off the list with its
+ * process, or a thread that a clone still builds, whose id the clone may have
+ * stored for its siblings already and which has not begun to end.
  * The old leader of a process whose place an execve of another thread has taken
  * since the lookup (`proc_exchange_pids`) still names the process, by its `tg`,
  * where Linux's kill finds the new leader by looking the id up again

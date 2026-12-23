@@ -1789,7 +1789,7 @@ int proc_pid_gone(const process_t *t)
         return !t;
     }
     k_barrier(); /* `proc_exchange_pids` writes the leader first */
-    return t->tg->live == 0 || t->tg->leader == t;
+    return !t->exit_begun || t->tg->live == 0 || t->tg->leader == t;
 }
 
 process_t *get_process_now(uint32_t pid)
