@@ -3010,7 +3010,7 @@ static void broken_pipe(int flags)
     k_memset(&info, 0, sizeof(info));
     info.code = SI_USER;
     info.pid = current_proc->tgid;
-    info.uid = current_proc->ruid;
+    info.uid = current_proc->cred->ruid;
     signal_post_thread(current_proc, SIGPIPE, &info);
 }
 
