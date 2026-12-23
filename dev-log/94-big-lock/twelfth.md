@@ -8,7 +8,8 @@ The twelfth system is a kernel alone, over the eleventh, 216144a3e ([eleventh.md
 | One line in `arch_fill_words`: the fill's word stays out of the registers that change before its last read | 03:37, the reader's own remark |
 | `later/ended-threads` e4332165b: a fork waits while ended threads hold a quarter of the heap | 03:57 |
 | `later/net-join` 7617cafe4: packets beside each other in the stack; the ath9k card, the wireless stations and vhost-net without the big lock | 03:50 for the first part, 03:52 for the others |
-| `later/net-cards-gone` ee57b12e2: the end of a tap's namespace waits for nothing | asked for |
+| `later/net-cards-gone` ee57b12e2: the end of a tap's namespace waits for nothing | 04:03 |
+| `later/net-cards-held` b3afc4b7a: an ended tap's descriptor goes before a ring takes another tap | 04:07 |
 | `later/exec-commit` e5e9f426a: an `execve` commits without the big lock | 03:59 |
 | `later/net-join` 0f47e4500: `bkl/tick` counts apart the calls that ran under the big lock | 03:59 |
 
@@ -42,6 +43,8 @@ A tap that a vhost-net device has tells the device when its network namespace en
 
 a350e5c28 takes the wait out. The tap is marked before its interface is withdrawn, and a frame that the thread still has in hand meets the mark under `net_lock` and is refused with `EBADFD`. The device waits for the thread's turn where it lets the tap's descriptor go, and that descriptor keeps the record. The fault was found by reading. Rows in the host tests `tap` and `vhost_net` force both halves of it: two fail in each on 56f19c3de, and none with the repair.
 
+The reader of these two found what a350e5c28 had left. The device kept the ended tap's descriptor, so it took none for the tap that a ring was given next. The program's close of that tap then gave its record to the next interface, under a frame that the thread still had in hand. b3afc4b7a lets the ended tap and its descriptor go before the new one is looked at. Its row of the host test `vhost_net` fails without it; the frame's part was found by reading.
+
 ee57b12e2 is smaller. The thread gave the device's spinlock back only for a chain that held a frame, so a guest that offers chains too short for one kept interrupts off for a whole pass, by the code 128 chains of up to 1,024 descriptors.
 
 ## The commit of an execve without the big lock
@@ -52,7 +55,7 @@ One fault beside it is older and stays for the later list. A request of io_uring
 
 ## Checks of the joined head
 
-Each ran once on the head that has every row of the table above, on four processors with the disks in memory.
+Each ran once on the head that has every row of the table above but b3afc4b7a, on four processors with the disks in memory. With b3afc4b7a, c1c3c670b, the first two rows ran once more.
 
 | | x86-64 | i686 | Lock checker's, x86-64 |
 |---|---|---|---|
@@ -65,4 +68,4 @@ Each ran once on the head that has every row of the table above, on four process
 | 2,400 programs run beside readers of `/proc/PID` and a tracer | 0 bad | not run | 0 bad, no report |
 | `execve` calls that fail after the guard | 810,013, 0 wrong | not run | 409,726, 0 wrong |
 
-The host tests `bkltimer`, `proc_ref`, `fd` and `process_timer` link there and pass. Not run: a real wireless card, vhost-net in a guest, a desktop, the suites.
+The host tests `bkltimer`, `proc_ref`, `fd` and `process_timer` link there and pass, and `tap` and `vhost_net` with b3afc4b7a. Not run: a real wireless card, vhost-net in a guest, a desktop, the suites.
