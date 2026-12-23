@@ -170,6 +170,10 @@ BACKUP_ROUNDS = 3
 # generation 0, or the new one's, 1.
 SWAP_DIRS = r"/dirs|/from|/dirs/dir\.\d+(\.old|\.new)?|/from/dir\.\d+"
 SWAP = re.compile(r"/(?:dirs|from)/dir\.(\d+)(\.old|\.new)?/f")
+# The files of load.c's `reuse_names` and the generations of each save,
+# BACK_ROUNDS there.
+BACK = re.compile(r"/back/(?:doc\.(\d+)(~|\.new)?|old/doc\.(\d+))")
+BACK_ROUNDS = 2
 # The copies of load.c's `copies`, beside which it saves the first files of
 # `saves`; the empty files before them; and the directory it makes there.
 COPY = re.compile(r"/save/copy\.(\d)")
@@ -559,12 +563,16 @@ class Reader:
         if m:
             whole = pattern("p", 0, int(m.group(2)))
             return [whole, whole[:-1]]
-        if re.fullmatch(r"/size/between\.\d+|/(save|dirs)/pad\.\d+", path):
+        if re.fullmatch(r"/size/between\.\d+|/(save|dirs|back)/pad\.\d+", path):
             return b""
         m = SWAP.fullmatch(path)
         if m:
             i = int(m.group(1))
             return [pattern("d", g, i) for g in (0, 1)]
+        m = BACK.fullmatch(path)
+        if m:
+            i = int(m.group(1) or m.group(3))
+            return [pattern("b", g, i) for g in range(BACK_ROUNDS + 1)]
         m = COPY.fullmatch(path)
         if m:
             return ("copy", int(m.group(1)))
@@ -691,7 +699,7 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/back|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/back(/old)?|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
                                     OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" +
                                     COPY_DIRS + "|" + SWAP_DIRS + "|" + UPDATE_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
