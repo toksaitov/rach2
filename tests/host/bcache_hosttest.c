@@ -2267,6 +2267,43 @@ static void gone_order_rows(void)
     check(bcache_invalidate(&wide) == 0, "and nothing held or dirty");
 }
 
+/* The reader's buffer in `gone_shared_rows`. */
+static struct bbuf *gone_shared;
+
+/** Share block 23 of `wide` from inside its write, then take `wide` away. */
+static void share_and_go(void)
+{
+    gone_shared = bcache_share(&wide, 23);
+    bcache_device_gone(&wide);
+}
+
+/**
+ * Check that the end of a write leaves the buffer to a reader that shares it
+ * when the device went meanwhile: no shrink and no other block takes it, and
+ * the reader's end empties it.
+ */
+static void gone_shared_rows(void)
+{
+    uint32_t written = 0;
+    int shared;
+
+    dirty_for(&wide, 23, 0, 0);
+    write_hook = share_and_go;
+    (void)bcache_sync(&wide);
+    check(!write_hook && gone_shared != 0, "a reader shares a block while it is written");
+    shared = gone_shared && bcache_device_holds(&wide) == 1;
+    check(shared, "and has it still when the device went during the write and that has ended");
+    if (shared) {
+        (void)bcache_shrink(300, 0, &written);
+        check(gone_shared->dev == &wide && gone_shared->blk == 23, "also after a shrink");
+        bcache_unshare(gone_shared);
+    }
+    check(bcache_device_holds(&wide) == 0 && !bcache_cached(&wide, 23),
+          "and the reader's end empties the buffer");
+    wide.flags &= ~BLOCK_GONE;
+    check(bcache_invalidate(&wide) == 0, "with nothing left");
+}
+
 /** Whether a flush came before each of the first `n` writes since the last
  * reset of the counts, and none came with them: each request without the
  * flush. */
@@ -2567,6 +2604,7 @@ static void writeback_rows(void)
     sort_rows();
     met_order_rows();
     gone_order_rows();
+    gone_shared_rows();
     order_flush_rows();
     image_victim_rows();
 }
