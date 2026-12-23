@@ -1230,7 +1230,7 @@ int fd_opened_path(const struct open_file *file, char *out, uint32_t cap)
     if (!file->opened) {
         return -ENOENT;
     }
-    return snprintf(out, cap, "%s", named_path) < (int)cap ? 0 : -ENAMETOOLONG;
+    return __builtin_snprintf(out, cap, "%s", named_path) < (int)cap ? 0 : -ENAMETOOLONG;
 }
 /* A peek with a hold, as syscall_fs.c's: the copy and a hold on its
  * description, which the matching drop gives back. */
