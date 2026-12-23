@@ -244,6 +244,7 @@ struct ext2_node *ext2_node_make(struct ext2_mount *em)
         n->refs = 1;
         n->state = N_LOADING;
         n->dirty_meta = 1;
+        n->data_changes = 1;
         spin_lock_init(&n->state_lock, "ext2 node state");
         sleep_lock_init(&n->lock, &node_record, SLEEP_LOCK_FILE);
         sleep_lock_init(&n->write_lock, &write_record, 0);
