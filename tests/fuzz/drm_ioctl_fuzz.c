@@ -22,6 +22,7 @@
  * fuzz-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * fuzz-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_none.c
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/walkseq_host.c
+ * fuzz-deps: tests/host/compat/hrtimer_host.c
  *
  * The kernel's own sources are linked whole, each its own unit, and vkms
  * is included here, so that the harness reaches its composer and clock.
@@ -78,6 +79,7 @@
 #include "proc/tgroup.h"
 #include "syscall.h"
 #include "timer.h"
+#include "../host/compat/hrtimer_host.h"
 #include "../fuzz/fuzz.h"
 
 extern void *calloc(unsigned long count, unsigned long size);
@@ -294,10 +296,23 @@ uint64_t tick_div(uint64_t n, uint32_t d, uint32_t *rem)
     return n / d;
 }
 
-/** No service timer: the harness runs the vblanks when it moves the clock. */
-void timer_service_wake_at(int64_t ns)
+/** The time of the harness's clock, for the timers. */
+int64_t rtc_monotonic_ns(void)
 {
-    (void)ns;
+    return now_ns;
+}
+
+/** No cycle is counted. */
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
+/** No time is charged. */
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
 }
 
 void wait_queue_init(wait_queue_t *wq)
@@ -876,7 +891,7 @@ static void run_time(int frames)
 
     for (i = 0; i < frames * 17; i++) {
         now_ns += 1000000;
-        vkms_tick();
+        (void)hrtimers_pass();
     }
     if (vkms_dev) {
         vkms_composer_run(vkms_dev);
