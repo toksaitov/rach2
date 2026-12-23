@@ -104,9 +104,9 @@ set -eu
 # What a later head of the branch changes: the digest of the kernel's file, the
 # system's path, and the head that both were built from, which goes into the
 # release's record. NEW must be another path than OLD.
-NEW_KERNEL=08310bb888ebaa3906b2110a3dab20f18052af154795ec5b38d7f3d0b5e869d2
+NEW_KERNEL=f53239cbd0c9e289fbde24e0a3ebe7a54fa80cffc80d802c4060bef16ec20848
 NEW=/nix/store/k3ggsr5s13ahw44zgbj5ic7pkqm9nrzz-nixos-system-rach2-27.05pre-git
-COMMIT=24e6ba28ba4a44789208b6b2293c6b099f9801d3
+COMMIT=2bc8a2bbf0b9819fc0dbf03eb4517fad9686f459
 # The end of the second install, where this one begins, and the system behind it.
 OLD=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
 OLD_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
