@@ -1353,9 +1353,15 @@ void fd_table_drop(struct process *p)
     uint32_t flags = task_lock(p);
     fd_table_t *table = p->fds;
 
-    p->fds = NULL;
+    if (table) {
+        spin_lock(&table->lock);
+        p->fds = NULL;
+        spin_unlock(&table->lock);
+    }
     task_unlock(p, flags);
-    fd_table_delete(table);
+    if (table) {
+        fd_table_delete(table);
+    }
 }
 
 fd_table_t *fd_table_replace(fd_table_t *own, struct process *p)

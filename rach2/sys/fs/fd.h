@@ -492,7 +492,8 @@ void fd_table_join(fd_table_t *table, struct process *p);
 int fd_table_put(struct process *p);
 
 /** Take from `p` the table whose last reference `fd_table_put` said it has,
- * and free it. */
+ * and free it, once the last reader that found it by `fd_table_lock_of` has
+ * let its lock go. */
 void fd_table_drop(struct process *p);
 
 /** Make `own`, a table of no sharer, the table of `p` in place of the one it

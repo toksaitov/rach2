@@ -809,9 +809,9 @@ static void ptrace_unfreeze(process_t *t)
  * PTRACE_PEEKTEXT and friends: read the `len` bytes at `addr` of the stopped
  * thread `t`'s memory into `word`, or with `write` write them there: a word
  * of the caller's ABI, 4 bytes for an i386 tracer on x86-64, forced as
- * Linux's ptrace_access_vm forces it (`paging_access`). The address space is
- * held meanwhile (`proc_get_mm`), as Linux's holds it, since a SIGKILL ends
- * the frozen thread while a page is read in.
+ * Linux's ptrace_access_vm forces it (`paging_access`), which holds the
+ * address space too (`proc_get_mm`). The frozen thread keeps it meanwhile: a
+ * SIGKILL ends the thread only once the request lets its stop go.
  *
  * A caller without CAP_SYS_PTRACE (`proc_capable`) gets -EIO, as from
  * Linux's `ptrace_access_vm`, for an address space that is not dumpable:
