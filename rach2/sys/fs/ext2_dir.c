@@ -3463,6 +3463,7 @@ struct ext2_rename_names {
  * The rename of directory `n` from `r->oldname` in `r->od` to `r->newname`
  * in `r->nd`, over the empty directory `victim` at `nsc`, `nat` and `nprev`
  * when it is not NULL, for `ext2_rename`, whose caller holds every lock:
+ * `n`'s change time stored, as Linux's `ext2_rename` marks the moved inode,
  * the victim removed as rmdir removes it, the new parent's count lowered
  * for the victim's `..`, then the new entry, after the whole path to it
  * (`path_commit`), then, when the parents differ, the new parent's count
@@ -3470,7 +3471,13 @@ struct ext2_rename_names {
  * rewritten, then the old entry removed and the old parent's count lowered
  * when the parents differ. So a stop leaves no count below its names, and
  * of two names both in the tree from the root, where the check at the next
- * mount keeps the one its `..` bears out (`check_extra`). Within one parent the
+ * mount keeps the one its `..` bears out (`check_extra`). The new entry waits
+ * for `n`'s part of the table block (`name_settle`), which the store has just
+ * changed, so the disk is flushed before the entry: a removal of the same
+ * name by an operation before, from another block of `nd`, which may still
+ * be in the disk's own cache, is on the medium first. Else a loss of power
+ * could leave both entries, and a lookup find the old one and `n` no more. A
+ * file's rename has this from its raised count. Within one parent the
  * count falls by one, for the victim; between two, the new parent's is
  * unchanged with a victim and the old parent's falls by one, as Linux's
  * `ext2_rename` leaves `new_dir` with a target and drops `old_dir`
@@ -3493,6 +3500,11 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
 
     if (od != nd && !victim && nd->nlink >= 65000) {
         return -EMLINK;
+    }
+    ext2_stamp(n, T_CTIME);
+    rc = ext2_inode_store(em, n);
+    if (rc != 0) {
+        return rc;
     }
     if (victim) {
         rc = emptied_order(em, victim);
