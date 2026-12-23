@@ -196,6 +196,20 @@ static void kept_count_row(void)
     newname_judge(kept_whole, "no state has the count below the names");
 }
 
+/** Make 40 files in the root, so that the next file's inode lies in another
+ * table block than those made before. 0, or an error. */
+static int kept_apart(void)
+{
+    char name[8];
+    int i, rc = 0;
+
+    for (i = 0; rc == 0 && i < 40; i++) {
+        snprintf(name, sizeof(name), "f%d", i);
+        rc = newname_file(mnt.root, name, 3);
+    }
+    return rc;
+}
+
 /**
  * An fsync of a file whose inode is in another table block, beside a removal
  * kept back: once it has returned, a power cut leaves no removed name, as
@@ -203,9 +217,8 @@ static void kept_count_row(void)
  */
 static void kept_fsync_row(void)
 {
-    char name[8];
     void *a = 0, *b = 0, *f = 0;
-    int i, rc, err;
+    int rc, err;
 
     if (!flush_row_mount()) {
         return;
@@ -213,10 +226,7 @@ static void kept_fsync_row(void)
     a = newname_dir(mnt.root, "a", "/a");
     b = newname_dir(mnt.root, "b", "/b");
     rc = a && b ? newname_file(a, "x", 0) : -EINVAL;
-    for (i = 0; rc == 0 && i < 40; i++) {
-        snprintf(name, sizeof(name), "f%d", i);
-        rc = newname_file(mnt.root, name, 3);
-    }
+    rc = rc == 0 ? kept_apart() : rc;
     rc = rc == 0 ? newname_file(b, "log", 1) : rc;
     rc = rc == 0 ? newname_link("/a/x", b, "x") : rc;
     check(rc == 0 && OPS->sync(&mnt) == 0, "a file of two names and another, synced");
@@ -236,6 +246,70 @@ static void kept_fsync_row(void)
     flush_row_end();
 }
 
+/** Another processor's removal of `crossed.dir`'s name "x", from beginning to
+ * end, just before the first removal, from directory `crossed.first`, takes
+ * the lock its mark is kept under. */
+static void kept_crossed_unlink(struct spinlock *lock)
+{
+    struct ext2_mount *em = ext2_em_of(&mnt);
+    const struct ext2_newdir *e;
+
+    if (lock != &em->newdir_lock) {
+        return;
+    }
+    for (e = em->newdirs[crossed.first & (EXT2_NEWDIR_HASH - 1u)]; e && e->ino != crossed.first;
+         e = e->next) {
+    }
+    if (e && e->cut_at == ~(uint64_t)0) {
+        host_spin_hook = 0;
+        crossed.rc = OPS->unlink(&mnt, crossed.dir, "x");
+    }
+}
+
+/**
+ * Two removals kept back in two directories cross on two processors: the
+ * second runs whole between the first's reading of the count of marks and
+ * its store of it (`removal_kept`). An fsync of a file whose inode is in
+ * another table block then still writes both, so that a power cut after it
+ * leaves neither name.
+ */
+static void kept_crossed_row(void)
+{
+    void *d[2] = {0, 0}, *f = 0;
+    int rc, err;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    d[0] = newname_dir(mnt.root, "a", "/a");
+    d[1] = newname_dir(mnt.root, "b", "/b");
+    rc = d[0] && d[1] ? newname_file(mnt.root, "s0", 0) : -EINVAL;
+    rc = rc == 0 ? newname_file(mnt.root, "s1", 1) : rc;
+    rc = rc == 0 ? kept_apart() : rc;
+    rc = rc == 0 ? newname_file(mnt.root, "log", 2) : rc;
+    rc = rc == 0 ? newname_link("/s0", d[0], "x") : rc;
+    rc = rc == 0 ? newname_link("/s1", d[1], "x") : rc;
+    check(rc == 0 && OPS->sync(&mnt) == 0, "two files of two names and another, synced");
+    crossed.rc = 1;
+    crossed.dir = d[1];
+    crossed.first = d[0] ? (uint32_t)lock_ino(d[0]) : 0;
+    host_spin_hook = kept_crossed_unlink;
+    rc = d[0] ? OPS->unlink(&mnt, d[0], "x") : -EINVAL;
+    host_spin_hook = 0;
+    check(rc == 0 && crossed.rc == 0, "each loses one, the second inside the first's");
+    f = walk("/log", &err);
+    check(f && newname_fsync(f) == 0, "the other file is fsynced");
+    newname_put_dir(f);
+    newname_put_dir(d[1]);
+    newname_put_dir(d[0]);
+    drop_as_crash();
+    check(mount_ro() == 0 && newname_absent("/a/x") && newname_absent("/b/x") &&
+              newname_is("/s0", 0) && newname_is("/s1", 1),
+          "a power cut after the fsync leaves neither name");
+    unmount_image();
+    flush_row_end();
+}
+
 /** The rows of the removals kept back, and of a name taken again after one. */
 static void kept_rows(void)
 {
@@ -244,6 +318,7 @@ static void kept_rows(void)
     kept_last_row(KEPT_BYTES);
     kept_count_row();
     kept_fsync_row();
+    kept_crossed_row();
     async_reuse_row("a new file takes a name kept back", REUSE_CREATE, REUSE_REMOVED | REUSE_TWO);
     async_reuse_row("a link takes a name kept back", REUSE_LINK,
                     REUSE_FROM_ROOT | REUSE_REMOVED | REUSE_TWO);
