@@ -1462,6 +1462,13 @@ static void model_pidfd_close(fd_entry_t *e)
 static const struct file_ops model_pidfd_ops = {NULL, NULL, NULL, NULL, model_pidfd_close,
                                                 NULL, NULL, 0};
 
+/** A lock whose holder runs is not waited for in a spin here: the test's
+ * threads are the host's. */
+int kirq_enabled(void)
+{
+    return 0;
+}
+
 /** Give the reserved descriptor `fd` the pidfd `pf`. */
 void pidfd_install(struct pidfd *pf, int fd, int nonblock)
 {
