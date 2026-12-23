@@ -848,16 +848,17 @@ static void fc_keep(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, uin
 static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count, uintptr_t *phys)
 {
     struct fc_page *p;
-    uint32_t i, lent = 0, flags = spin_lock_irqsave(&fc_lock);
+    uint32_t i, which = 0, lent = 0, flags = spin_lock_irqsave(&fc_lock);
 
     for (i = 0; i < count; i++) {
         if (phys[i] == 0 && (p = fc_lookup(f, first + i)) != NULL && !(p->pfn & FC_LOCK)) {
             phys[i] = fc_phys(p);
-            frame_ref(phys[i]);
+            which |= 1u << i;
             fc_use(p);
             lent++;
         }
     }
+    frame_ref_some(phys, which);
     spin_unlock_irqrestore(&fc_lock, flags);
     return lent;
 }

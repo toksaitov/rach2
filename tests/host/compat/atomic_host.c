@@ -7,12 +7,20 @@
 
 unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value);
 unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, unsigned int value);
+uintptr_t arch_atomic_xchg_ptr(volatile uintptr_t *p, uintptr_t value);
 uintptr_t arch_atomic_cmpxchg_ptr(volatile uintptr_t *p, uintptr_t old, uintptr_t value);
 void arch_store_u8(volatile unsigned char *p, unsigned char value);
 void arch_store_u16(volatile unsigned short *p, unsigned short value);
 
 /** Store `value` at `*p` and return what was there. */
 unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
+{
+    return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
+}
+
+/** Store `value` at `*p` and return what was there, a word as wide as a
+ * pointer. */
+uintptr_t arch_atomic_xchg_ptr(volatile uintptr_t *p, uintptr_t value)
 {
     return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
 }

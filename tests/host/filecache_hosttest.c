@@ -117,6 +117,18 @@ void frame_ref(uintptr_t phys)
     frame_refs[frame_index(phys)]++;
 }
 
+/** `frame_ref` of each frame of `phys` that `which` names. */
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    uint32_t i;
+
+    for (i = 0; i < 32u; i++) {
+        if (which & (1u << i)) {
+            frame_ref(phys[i]);
+        }
+    }
+}
+
 /** Drop a reference to the frame at `phys`; the references left. */
 uint32_t frame_unref(uintptr_t phys)
 {
