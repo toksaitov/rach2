@@ -1014,13 +1014,9 @@ static void hr_slice_rows(void)
           "a tick that comes with a slice's end is the tick alone");
 }
 
-/** The first time of the processor's timers (`timer_queue_at`), from a start
- * again at 47 ticks: each replaces the last; its interrupt is the pass over
- * the timers alone, which asks for the next; one that a little early device
- * raises is its own too; a tick, an event or a slice's end that comes with
- * it is served beside it; an idle processor's timer counts to it with the
- * tick stopped; and before the timer is one-shot each tick looks. */
-static void hr_queue_rows(void)
+/** The processor's timers from a start again at 47 ticks, before the timer is
+ * one-shot: each tick looks at them and leaves the device periodic. */
+static void hr_queue_periodic_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
     unsigned writes;
@@ -1031,12 +1027,28 @@ static void hr_queue_rows(void)
     timer_queue_at(0, 0);
     CHECK(!c->oneshot && take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK,
           "no timer leaves a periodic tick alone");
-    c->queue = (int64_t)EDGE(47.5);
+    c->queue = (int64_t)EDGE(47.05);
     queue_next = c->queue;
     queue_passes = 0;
+    writes = apic_writes;
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 1,
           "while the tick is periodic it looks at the timers");
+    CHECK(!c->oneshot && apic_periodic && apic_writes == writes,
+          "and stays periodic, also with a timer whose time has passed");
     c->queue = 0;
+}
+
+/** The first time of the processor's timers (`timer_queue_at`), after
+ * `hr_queue_periodic_rows`: each replaces the last; its interrupt is the pass
+ * over the timers alone, which asks for the next; one that a little early
+ * device raises is its own too; a tick, an event or a slice's end that comes
+ * with it is served beside it; and an idle processor's timer counts to it with
+ * the tick stopped. */
+static void hr_queue_rows(void)
+{
+    struct hr_state *c = &hr_cpu[0];
+    unsigned writes;
+
     timer_queue_at((int64_t)EDGE(47.5), (int64_t)EDGE(47.5));
     CHECK(c->oneshot && c->want == 0 && apic_initial == APIC_COUNTS(EDGE(0.4)),
           "a timer makes the device one-shot and is counted to");
@@ -1550,6 +1562,7 @@ static void hr_rows(void)
     hr_switch_rows();
     hr_hold_rows();
     hr_slice_rows();
+    hr_queue_periodic_rows();
     hr_queue_rows();
     hr_late_rows();
     hr_late_cap_rows();
