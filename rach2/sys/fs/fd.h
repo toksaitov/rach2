@@ -46,9 +46,14 @@ extern int fd_nr_open;
 /* fs.file-max: the open file descriptions the machine may have, past which
  * a caller that is not privileged is given ENFILE; LONG_MAX by default, as
  * a Linux system with systemd sets it. */
+#define FD_FILE_MAX (~0ul >> 1)
 extern unsigned long fd_file_max;
 
-/** How many open file descriptions there are: the first figure of
+/** Set up the lists of open file descriptions, before the first is made. */
+void fd_init(void);
+
+/** How many open file descriptions there are, summed over the processors
+ * with no lock, so that one made meanwhile may be missed: the first figure of
  * fs.file-nr. */
 unsigned long fd_files_open(void);
 
