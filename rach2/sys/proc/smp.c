@@ -2857,6 +2857,7 @@ static void smp_cpu_main(int cpu)
     arch_tlb_flush_all(); /* a flush sent to the processors online passed this one over */
     sched_cache_join(cpuinfo_llc_shared(cpu), cpuinfo_siblings(cpu, CPUINFO_CORE));
     bkl_take(1);
+    arch_tlb_flush_all(); /* none is sent while one processor alone is counted */
     (void)bkl_drop();
     sched_idle_loop();
 }
