@@ -577,11 +577,11 @@ static uint64_t timer_locked_work(uint64_t t)
 
     if (rows & TICK_ROW_BIT(BKL_TICK_PLATFORM)) {
         platform_tick();
-        t = bkl_tick_charge(BKL_TICK_PLATFORM, t);
+        t = bkl_tick_charge_held(BKL_TICK_PLATFORM, t);
     }
     if (rows & TICK_ROW_BIT(BKL_TICK_KLOG)) {
         klog_flush();
-        t = bkl_tick_charge(BKL_TICK_KLOG, t);
+        t = bkl_tick_charge_held(BKL_TICK_KLOG, t);
     }
     return t;
 }
@@ -876,9 +876,10 @@ void timer_idle_work(void)
  * console byte, as process 0 is while the debug shell prints a line; such a
  * thread gives way at a later tick.
  *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`); a
- * locked part that ran inside a hold of the code the tick interrupted is also
- * charged to `nested`, since its time is that hold's.
+ * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`, or
+ * `bkl_tick_charge_held` for one under the big lock); a locked part that ran
+ * inside a hold of the code the tick interrupted is also charged to `nested`,
+ * since its time is that hold's.
  */
 static void timer_handler(isr_params_t *params)
 {
@@ -905,12 +906,12 @@ static void timer_handler(isr_params_t *params)
     if (timer_lock_take(boot)) {
         start = t = bkl_tick_charge(BKL_TICK_LOCK, t);
         timer_signals_post();
-        t = bkl_tick_charge(BKL_TICK_SIGNALS, t);
+        t = bkl_tick_charge_held(BKL_TICK_SIGNALS, t);
         if (boot) {
             (void)timer_locked_work(t);
         }
         if (nested) {
-            (void)bkl_tick_charge(BKL_TICK_NESTED, start);
+            (void)bkl_tick_charge_held(BKL_TICK_NESTED, start);
         }
         bkl_exit();
     }
