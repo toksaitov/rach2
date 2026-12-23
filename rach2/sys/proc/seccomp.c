@@ -399,7 +399,7 @@ static void seccomp_trap(isr_params_t *tf, uint32_t nr, uint32_t data)
     info.status = (int32_t)SC_AUDIT_ARCH(tf);
     info.err = (int32_t)data;
     SC_RET(tf) = nr;
-    signal_force(current_proc, SIGSYS, &info);
+    signal_force(SIGSYS, &info);
 }
 
 /**

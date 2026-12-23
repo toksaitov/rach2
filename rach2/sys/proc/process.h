@@ -2152,7 +2152,7 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info);
  * event. */
 void signal_exit_begin(void);
 
-/** Post to the thread `target` the signal `signo` a processor exception
+/** Post to the current thread the signal `signo` a processor exception
  * raised, with `info`. A handler that is ignored or blocked could not run,
  * so the disposition then goes back to the default and the signal is
  * unblocked: the process ends unless a handler is installed and not
@@ -2160,35 +2160,19 @@ void signal_exit_begin(void);
  * at its default then, so that it ends rather than fault again, as Linux
  * 6.12.115's `force_sig_info_to_task` clears SIGNAL_UNKILLABLE
  * (kernel/signal.c:1348-1354). */
-void signal_force(process_t *target, int signo, const struct k_siginfo *info);
+void signal_force(int signo, const struct k_siginfo *info);
+
+/** `signal_force` with the disposition put back to the default whatever it
+ * was, for a fault that the signal's own handler would meet again, as Linux's
+ * `force_fatal_sig`. */
+void signal_force_default(int signo, const struct k_siginfo *info);
 
 /** Make `mask`, less SIGKILL and SIGSTOP, the current thread's blocked mask,
  * and wake another thread to take a signal sent to the process that the new
- * mask blocks and the old did not. Every change of a thread's own mask is
- * made through it. Defined in syscall_proc.c. */
+ * mask blocks and the old did not. A thread's mask is changed by itself
+ * alone, here and in `signal_force`, under the signal state's lock, so it
+ * reads its own with no lock, as Linux's does. Defined in syscall_proc.c. */
 void signal_set_blocked(uint64_t mask);
-
-/**
- * Change the current thread's blocked mask by `how` (KSIG_BLOCK, KSIG_UNBLOCK
- * or KSIG_SETMASK, which the caller has checked) and `set`, less SIGKILL and
- * SIGSTOP, under the signal state's lock alone, without the big lock, as
- * Linux 6.12.115's __set_current_blocked takes only sighand->siglock
- * (kernel/signal.c:3097-3136). Returns 1 when it changed the mask, marking
- * signal work when the new mask lets a pending signal through, and when the
- * mask stays as it was, which changes nothing, as Linux's returns then. Returns
- * 0, changing nothing, when the change needs the big lock and the caller must
- * make it with `signal_set_blocked`: the new mask blocks a signal pending for
- * the process, for which another thread must be woken, or signal work is
- * marked already, which only a holder of the big lock clears. The caller does
- * not hold the big lock. Defined in syscall_proc.c.
- */
-int signal_change_blocked_unlocked(int how, uint64_t set);
-
-/** The current thread's blocked mask, read whole: under the signal state's
- * lock when the caller does not hold the big lock, since `signal_force` may
- * change it from another processor and the mask is two words on i686.
- * Defined in syscall_proc.c. */
-uint64_t signal_blocked_now(void);
 
 /** Make `mask` the current thread's `sig_real_blocked`, the mask a wait
  * for signals puts back, under `sig_lock`, since a post reads it there to
@@ -2196,12 +2180,19 @@ uint64_t signal_blocked_now(void);
  * words on i686. */
 void signal_set_real_blocked(uint64_t mask);
 
-/** Copy the pending set of thread `t`, its process's pending set and its
- * blocked mask under the signal state's lock, as Linux 6.12.115's task_sig
- * reads them under the signal lock (fs/proc/array.c:278), for a reader of
- * another thread's sets: `rt_sigprocmask` changes a mask without the big
- * lock, and a mask is two words on i686. Defined in syscall_proc.c. */
-void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uint64_t *blocked);
+/* The signals of a thread, as /proc shows them, each a set of `KSIG_BIT`s. */
+struct signal_sets {
+    uint64_t pending; /* for the thread alone */
+    uint64_t shared;  /* pending for its process */
+    uint64_t blocked;
+    uint64_t ignored; /* its process set SIG_IGN */
+    uint64_t caught;  /* its process has a handler */
+};
+
+/** Read the signals of the thread `t` into `*sets` in one hold of the signal
+ * state's lock, as Linux 6.12.115's task_sig reads them under siglock
+ * (fs/proc/array.c:278). Defined in syscall_proc.c. */
+void signal_sets_of(const process_t *t, struct signal_sets *sets);
 
 /** The siginfo of the SIGCHLD a child's end sends to `receiver`, its parent
  * or its tracer: CLD_EXITED with the exit code, or CLD_KILLED or CLD_DUMPED

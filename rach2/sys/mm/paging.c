@@ -3926,7 +3926,7 @@ static void fault_signal(const isr_params_t *params, uintptr_t addr, int write, 
     current_proc->trap_nr = PAGE_FAULT_VECTOR;
     current_proc->trap_err = (uint32_t)params->error_code;
     current_proc->trap_addr = addr;
-    signal_force(current_proc, signo, &info);
+    signal_force(signo, &info);
     if (!bus && current_proc->sigacts[SIGSEGV].handler == KSIG_DFL &&
         !(current_proc->ptrace & PT_TRACED)) {
         klog(KLOG_WARN, "vm", "fault: killing pid %d: bad %s at 0x%lx (err 0x%x)",

@@ -4200,7 +4200,7 @@
     },
     {
       "case_id": "guest.default.sigmusl",
-      "behavior": "Signals reach a musl program end to end: a handler runs and returns through musl's restorer, a blocked signal waits until unblocked, abort kills a child by SIGABRT, and an SA_SIGINFO handler receives Linux's context and siginfo.",
+      "behavior": "Signals reach a musl program end to end: a handler runs and returns through musl's restorer, a blocked signal waits until unblocked, one set serves sigprocmask for the new mask and the old, abort kills a child by SIGABRT, and an SA_SIGINFO handler receives Linux's context and siginfo.",
       "units": ["default", "musl/sigmusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -4215,6 +4215,7 @@
         {"assertion_id": "held-while-blocked", "checks": "SIGUSR1 raised while blocked does not run the handler.", "source": "program"},
         {"assertion_id": "unblock", "checks": "sigprocmask unblocks SIGUSR1.", "source": "program"},
         {"assertion_id": "delivered-on-unblock", "checks": "The pending SIGUSR1 runs the handler once unblocked.", "source": "program"},
+        {"assertion_id": "mask-in-place", "checks": "sigprocmask given one set for the new mask and the old blocks SIGUSR2 and leaves the old mask in the set, and given it again puts that mask back and leaves the one with SIGUSR2.", "source": "program"},
         {"assertion_id": "fork", "checks": "A child is forked to call abort.", "source": "program"},
         {"assertion_id": "waitpid", "checks": "waitpid reaps the child.", "source": "program"},
         {"assertion_id": "sigabrt", "checks": "The child was killed by SIGABRT.", "source": "program"},

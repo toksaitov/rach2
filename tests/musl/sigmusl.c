@@ -7,7 +7,8 @@
  * `__restore`, which makes the legacy sigreturn (119) on i386; x86-64 has no
  * legacy sigreturn, and there musl's `__restore_rt` makes rt_sigreturn (15).
  * Second, a signal blocked with sigprocmask stays pending instead of running,
- * and is delivered once unblocked. Third, the default action terminates: a
+ * and is delivered once unblocked, and one set may be both the mask to block
+ * and the place of the old mask. Third, the default action terminates: a
  * child that calls abort with no handler is reaped as killed by SIGABRT.
  * Fourth, an SA_SIGINFO handler finds the interrupted context in Linux's
  * layout: the code selector the program runs with and a stack pointer in the
@@ -59,7 +60,7 @@
 #endif
 
 /* The checks, one assertion each, in the order the program makes them. */
-#define CHECKS 14
+#define CHECKS 15
 
 static const char *const check_ids[CHECKS] = {"sigaction",
                                               "raise",
@@ -68,6 +69,7 @@ static const char *const check_ids[CHECKS] = {"sigaction",
                                               "held-while-blocked",
                                               "unblock",
                                               "delivered-on-unblock",
+                                              "mask-in-place",
                                               "fork",
                                               "waitpid",
                                               "sigabrt",
@@ -207,11 +209,61 @@ static void begin_report(void)
     }
 }
 
+/** Check the mask: SIGUSR1, whose handler is installed, waits while it is
+ * blocked and runs once it is not, and one set serves as the new mask and as
+ * the place of the old one. Return 0 when all of it held. */
+static int run_mask(void)
+{
+    sigset_t mask;
+
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) {
+        printf("SIGMUSL FAIL: sigprocmask block\n");
+        report_stop("sigprocmask block");
+        return 1;
+    }
+    report_held();
+    handler_ran = 0;
+    handler_sig = 0;
+    raise(SIGUSR1);
+    if (handler_ran != 0) {
+        printf("SIGMUSL FAIL: blocked signal delivered\n");
+        report_stop("blocked signal delivered");
+        return 1;
+    }
+    report_held();
+    if (sigprocmask(SIG_UNBLOCK, &mask, NULL) != 0) {
+        printf("SIGMUSL FAIL: sigprocmask unblock\n");
+        report_stop("sigprocmask unblock");
+        return 1;
+    }
+    report_held();
+    if (handler_ran != 1 || handler_sig != SIGUSR1) {
+        printf("SIGMUSL FAIL: pending signal not delivered on unblock (ran=%d sig=%d)\n",
+               (int)handler_ran, (int)handler_sig);
+        report_stop("pending signal not delivered on unblock");
+        return 1;
+    }
+    report_held();
+
+    /* The new mask is read before the old one is written over it. */
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR2);
+    if (sigprocmask(SIG_BLOCK, &mask, &mask) != 0 || sigismember(&mask, SIGUSR2) ||
+        sigprocmask(SIG_SETMASK, &mask, &mask) != 0 || !sigismember(&mask, SIGUSR2)) {
+        printf("SIGMUSL FAIL: one set as the new mask and the old\n");
+        report_stop("one set as the new mask and the old");
+        return 1;
+    }
+    report_held();
+    return 0;
+}
+
 /** Check delivery, masking, termination and the full context argument. */
 int main(void)
 {
     struct sigaction sa;
-    sigset_t mask;
     pid_t pid;
     int status = 0;
 
@@ -244,37 +296,9 @@ int main(void)
     }
     report_held();
 
-    /* Blocked signal stays pending until unblocked. */
-    sigemptyset(&mask);
-    sigaddset(&mask, SIGUSR1);
-    if (sigprocmask(SIG_BLOCK, &mask, NULL) != 0) {
-        printf("SIGMUSL FAIL: sigprocmask block\n");
-        report_stop("sigprocmask block");
+    if (run_mask() != 0) {
         return 1;
     }
-    report_held();
-    handler_ran = 0;
-    handler_sig = 0;
-    raise(SIGUSR1);
-    if (handler_ran != 0) {
-        printf("SIGMUSL FAIL: blocked signal delivered\n");
-        report_stop("blocked signal delivered");
-        return 1;
-    }
-    report_held();
-    if (sigprocmask(SIG_UNBLOCK, &mask, NULL) != 0) {
-        printf("SIGMUSL FAIL: sigprocmask unblock\n");
-        report_stop("sigprocmask unblock");
-        return 1;
-    }
-    report_held();
-    if (handler_ran != 1 || handler_sig != SIGUSR1) {
-        printf("SIGMUSL FAIL: pending signal not delivered on unblock (ran=%d sig=%d)\n",
-               (int)handler_ran, (int)handler_sig);
-        report_stop("pending signal not delivered on unblock");
-        return 1;
-    }
-    report_held();
 
     /* Default action terminates: an abort()ing child is killed by SIGABRT. */
     pid = fork();

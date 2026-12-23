@@ -167,17 +167,18 @@ static int rseq_fixup(process_t *p, isr_params_t *params)
 
 /** Post the current thread SIGSEGV for an area that failed during the
  * delivery of `signo`, 0 for none, as Linux's force_sigsegv: with `signo`
- * SIGSEGV its handler is reset first, so that it cannot loop. */
+ * SIGSEGV its handler is reset, so that it cannot loop. */
 static void rseq_fail(int signo)
 {
     struct k_siginfo info;
 
-    if (signo == SIGSEGV) {
-        current_proc->sigacts[SIGSEGV].handler = KSIG_DFL;
-    }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    signal_force(current_proc, SIGSEGV, &info);
+    if (signo == SIGSEGV) {
+        signal_force_default(SIGSEGV, &info);
+    } else {
+        signal_force(SIGSEGV, &info);
+    }
 }
 
 void rseq_preempt(process_t *p)

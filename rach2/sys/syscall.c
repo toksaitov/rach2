@@ -4591,8 +4591,7 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone3);
     syscall_unlock(SYSCALL_ABI_IA32, sys_clone3);
-    /* rt_sigprocmask takes the signal state's lock, and the big lock only
-     * for a change that lock alone cannot make. */
+    /* rt_sigprocmask takes the signal state's lock alone. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_rt_sigprocmask);
 #if defined(IA32_SYSCALL_TABLE_SIZE)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_rt_sigprocmask);
