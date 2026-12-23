@@ -96,6 +96,10 @@ struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
 
+/** Nothing changes beside the reader here, so it never waits. */
+void arch_relax(void)
+{}
+
 /** Count `pages` committed: nothing reads the count here. */
 void vm_commit_add(long pages)
 {
@@ -1465,11 +1469,11 @@ static int found_held(struct vfs_mount *m, void *dir, const char *name, void **n
 
 /**
  * What a walk without the big lock calls: a name found, held, and one that is
- * absent; a node that is no directory and a directory of more than WALK_NAMES
- * names, left to `tmpfs_lookup`; the attributes `getattr` gives; a link's
- * target, and neither one that does not fit nor a file's; and a last hold
- * given back while the node has a name, but refused with nothing changed once
- * it has none, when a node with no hold either takes none.
+ * absent; a node that is no directory, left to `tmpfs_lookup`; the attributes
+ * `getattr` gives; a link's target, and neither one that does not fit nor a
+ * file's; a last hold given back while the node has a name, but refused with
+ * nothing changed once it has none, when a node with no hold either takes
+ * none; and each of a directory's thousand names, found there alone.
  */
 static void walk_operations(void)
 {
@@ -1510,19 +1514,18 @@ static void walk_operations(void)
     f->refs = 1;
     tmpfs_put(&mnt, f);
 
-    for (i = 0; i < WALK_NAMES; i++) {
+    for (i = 0; i < 1000; i++) {
         name[0] = 'n';
         name[1] = (char)('0' + i / 100);
         name[2] = (char)('0' + i / 10 % 10);
         name[3] = (char)('0' + i % 10);
         name[4] = '\0';
-        CHECK(d->nentries < WALK_NAMES || found_held(&mnt, d, "s", &n) == 0);
-        if (d->nentries == WALK_NAMES) {
-            CHECK(tmpfs_put_unless_last(&mnt, n) == 1);
-        }
         tmpfs_put(&mnt, make(d, name, 0600));
+        CHECK(found_held(&mnt, d, name, &n) == 0 && tmpfs_put_unless_last(&mnt, n) == 1);
+        CHECK(found_held(&mnt, d->parent, name, &n) == -ENOENT);
     }
-    CHECK(d->nentries == WALK_NAMES + 1 && found_held(&mnt, d, "s", &n) == -EAGAIN);
+    CHECK(d->nentries == 1001 && found_held(&mnt, d, "s", &n) == 0);
+    CHECK(tmpfs_put_unless_last(&mnt, n) == 1);
     while (i-- > 0) {
         name[1] = (char)('0' + i / 100);
         name[2] = (char)('0' + i / 10 % 10);
@@ -1680,7 +1683,7 @@ int main(void)
     rename_whiteout();
     unnamed_links();
     tmpfs_unmount(&mnt);
-    CHECK(tmpfs_mount(&mnt, NULL, 0, "nr_inodes=1000") == 0);
+    CHECK(tmpfs_mount(&mnt, NULL, 0, "nr_inodes=2000") == 0);
     walk_operations();
     tmpfs_unmount(&mnt);
     CHECK(frames_in_use() == 0);
