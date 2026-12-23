@@ -225,7 +225,7 @@ Left for later steps too, valid until then only under the big lock: the node tha
 
 ### 94-3 The passes (fault 5; 2 tasks; waits for nothing)
 
-Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](passes.md) has the figures.
+Done, and in the ninth system: the first commits of `later/no-passes` came with the seventh, and its last four are the first of `later/name-changes`, 90b98502b, which a second loop read. [passes.md](passes.md) has the figures.
 
 1. A mount's writers counted, for a bind and for a whole file system; the removal of a directory asks only for a mount there. Done.
 2. The text of `/proc` made at the first read, and listings that go on from the last id. Done, but for the files whose open judges the opener or takes its namespaces, and for `/sys`, whose text is still made at the open.
@@ -233,7 +233,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 ### 94-4 Names below the walk (fault 1; 4 tasks; waits for 94-2.1)
 
 1. ext2's changes of names without the big lock, with #6897.
-2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock.
+2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock. Done for the calls that make, link, remove and rename a name, eedb6ba8b on `later/name-changes`, which is in the ninth system: they walk once without the lock, and in a tmpfs take it for the change alone. [changes.md](changes.md) has the figures. Left are `mknod` and the creation by `open` in a tmpfs, which walk under the lock.
 3. The calls of attributes, and the other calls of the group.
 4. tmpfs and the KRFFS root.
 
