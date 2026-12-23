@@ -692,12 +692,6 @@ struct pidns *pidns_of_ino(uint32_t ino)
     return ns;
 }
 
-/** `pidns_of_ino` here takes no reference to give back. */
-void ns_put(struct ns_common *c)
-{
-    (void)c;
-}
-
 /** The record of `get_process`'s with the least number in `ns` at or above
  * `nr`. */
 process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
