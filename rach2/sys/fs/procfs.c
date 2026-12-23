@@ -619,13 +619,18 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
     } else if (pidns_ino == init_pidns.c.inum) {
         p = get_process((uint32_t)pid);
     } else {
-        const struct pidns *ns = pidns_of_ino(pidns_ino);
+        struct pidns *ns = pidns_of_ino(pidns_ino);
 
-        p = ns ? pid_order_from(ns, (uint32_t)pid) : NULL;
-        if (p && pidns_number(p, ns) != (uint32_t)pid) {
-            p = NULL;
+        p = NULL;
+        if (ns) {
+            flags = tasklist_read_lock();
+            p = pid_order_from(ns, (uint32_t)pid);
+            if (p && pidns_number(p, ns) != (uint32_t)pid) {
+                p = NULL;
+            }
+            tasklist_read_unlock(flags);
+            ns_put(&ns->c);
         }
-        tasklist_read_unlock(flags);
     }
     pid = p && p->state != PROC_UNUSED ? (int)p->pid : -1;
     rcu_read_unlock();
@@ -1346,10 +1351,8 @@ static void exe_relative(char *path)
     vfs_ns_lock(root.mnt);
     rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
     vfs_ns_unlock(root.mnt);
-    if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node) && current_proc->fs->root_name) {
-        k_strncpy(prefix, current_proc->fs->root_name, VFS_PATH_MAX - 1);
-        prefix[VFS_PATH_MAX - 1] = '\0';
-        rc = 0;
+    if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node)) {
+        rc = proc_root_name_of(current_proc, prefix, VFS_PATH_MAX);
     }
     vfs_ref_release(&root);
     if (rc == 0) {
@@ -1607,8 +1610,9 @@ int procfs_open_ns(int pid, int kind, int flags)
 /** `procfs_readlink_dir` of the process `p`, which the caller holds. */
 static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
 {
-    process_t *p = procfs_proc(pid);
-    int gone, n;
+    struct vfs_ref dir;
+    char *path;
+    int rc, gone = 0;
 
     if (proc_dir_of(p, root, &dir) != 0) {
         return -ENOENT;
@@ -1616,36 +1620,45 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
-    if (root && p->fs->root_mnt) {
-        char *path = kmalloc(VFS_PATH_MAX);
-        int rc;
+    if (!root) {
+        rc = proc_cwd_of(p, buf, cap);
+        gone = rc >= 0 && dir.mnt && vfs_dir_removed(dir.mnt, dir.node);
+        return gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+    }
+    if (!dir.mnt) {
+        return exe_put(buf, cap, 0, "/");
+    }
+    path = kmalloc(VFS_PATH_MAX);
+    if (!path) {
+        return -ENOMEM;
+    }
+    rc = vfs_enter(dir.mnt);
+    if (rc == 0) {
+        vfs_ref_hold(&dir);
+        gone = vfs_dir_removed(dir.mnt, dir.node);
+        if (!gone || proc_root_name_of(p, path, VFS_PATH_MAX) != 0) {
+            vfs_ns_lock(dir.mnt);
+            rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
+            vfs_ns_unlock(dir.mnt);
+        }
+        vfs_ref_release(&dir);
+    }
+    if (rc == 0) {
+        exe_relative(path);
+        rc = exe_put(buf, cap, 0, path);
+        rc = gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+    }
+    kfree(path);
+    return rc;
+}
 
-        if (!path) {
-            return -ENOMEM;
-        }
-        gone = vfs_dir_removed(p->fs->root_mnt, p->fs->root_node);
-        if (gone && p->fs->root_name) {
-            k_strncpy(path, p->fs->root_name, VFS_PATH_MAX - 1);
-            path[VFS_PATH_MAX - 1] = '\0';
-            rc = 0;
-        } else {
-            vfs_ns_lock(p->fs->root_mnt);
-            rc = vfs_node_path(p->fs->root_mnt, p->fs->root_node, path, VFS_PATH_MAX);
-            vfs_ns_unlock(p->fs->root_mnt);
-        }
-        if (rc == 0) {
-            exe_relative(path);
-            rc = exe_put(buf, cap, 0, path);
-            rc = gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
-        }
-        kfree(path);
-        return rc;
-    }
-    n = exe_put(buf, cap, 0, root ? "/" : proc_cwd(p));
-    if (!root && p->fs->cwd_mnt && vfs_dir_removed(p->fs->cwd_mnt, p->fs->cwd_node)) {
-        n = exe_put(buf, cap, n, " (deleted)");
-    }
-    return n;
+int procfs_readlink_dir(int pid, int root, char *buf, int cap)
+{
+    process_t *p = procfs_proc_ref(pid);
+    int rc = p ? readlink_dir_of(p, root, buf, cap) : -ENOENT;
+
+    proc_ref_put(p);
+    return rc;
 }
 
 /** The working directory of `p` for a jump through its cwd link: 0 with its
@@ -4152,17 +4165,25 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
  */
 int procfs_next_pid(uint32_t *number, const struct synth_view *v)
 {
-    const struct pidns *ns = pidns_of_ino(v->pidns_ino);
-    const process_t *p = ns ? pid_order_from(ns, *number) : NULL;
+    struct pidns *ns = pidns_of_ino(v->pidns_ino);
+    const process_t *p;
+    uint32_t flags;
+    int id = -1;
 
-    for (; p; p = pid_order_next(ns, p)) {
+    if (!ns) {
+        return -1;
+    }
+    flags = tasklist_read_lock();
+    for (p = pid_order_from(ns, *number); p; p = pid_order_next(ns, p)) {
         if (p->pid == p->tgid && p->state != PROC_UNUSED && p != proc_idle &&
             !procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
             *number = pidns_number(p, ns);
-            return (int)p->pid;
+            id = (int)p->pid;
+            break;
         }
     }
     tasklist_read_unlock(flags);
+    ns_put(&ns->c);
     return id;
 }
 
@@ -13966,8 +13987,8 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
     } else if (procfs_is_mounts(vp)) {
-        len = mount_view_new(vp->kind == VNODE_PROC_MOUNTS ? current_proc : procfs_proc(pid),
-                             &f->view);
+        len = vp->kind == VNODE_PROC_MOUNTS ? mount_view_new(current_proc, &f->view)
+                                            : mount_view_of(pid, &f->view);
     } else if (!f->stale) {
         len = procfs_render(&text, vp, pid, &key, NULL);
     }

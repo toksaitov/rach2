@@ -2663,10 +2663,8 @@ int32_t proc_fs_unshare(void)
     k_memcpy(own->cwd, was->cwd, sizeof(own->cwd));
     own->refs = 1;
     own->umask = was->umask;
-    current_proc->fs = own;
-    vfs_cwd_set(current_proc, was->cwd_mnt, was->cwd_node);
-    vfs_root_copy(current_proc, was);
-    was->refs--;
+    vfs_dirs_copy(own, was);
+    fs_put(fs_exchange(current_proc, own));
     return 0;
 }
 

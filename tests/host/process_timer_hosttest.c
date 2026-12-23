@@ -10,6 +10,8 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c rach2/sys/lib/rbtree.c
+ * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/cred_first.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * The functions `process.c` exports that the tick does not use are made

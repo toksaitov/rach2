@@ -11902,8 +11902,12 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
 
 void vfs_root_name(struct process *p, const char *name)
 {
-    vfs_text_free(p->fs->root_name);
+    uint32_t flags = spin_lock_irqsave(&p->fs->lock);
+    const char *was = p->fs->root_name;
+
     p->fs->root_name = name;
+    spin_unlock_irqrestore(&p->fs->lock, flags);
+    vfs_text_free(was);
 }
 
 void vfs_root_copy(struct process *p, const struct fs_struct *from)
@@ -11934,12 +11938,14 @@ void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from)
     hold_copy(from->root_mnt, from->root_node);
     to->root_mnt = from->root_mnt;
     to->root_node = from->root_node;
+    to->root_name = from->root_name ? vfs_text_copy(from->root_name) : NULL;
 }
 
 void vfs_dirs_put(struct fs_struct *fs)
 {
     hold_release(fs->cwd_mnt, fs->cwd_node);
     hold_release(fs->root_mnt, fs->root_node);
+    vfs_text_free(fs->root_name);
 }
 
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)

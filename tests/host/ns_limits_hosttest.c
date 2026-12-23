@@ -311,11 +311,13 @@ void pid_order_del(struct pidns *ns, process_t *p)
     (void)p;
 }
 
+/** No row walks the process list. */
 uint32_t tasklist_write_lock(void)
 {
     return 0;
 }
 
+/** No row walks the process list. */
 void tasklist_write_unlock(uint32_t flags)
 {
     (void)flags;

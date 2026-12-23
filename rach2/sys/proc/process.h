@@ -9,6 +9,7 @@
 #include "../lib/kint.h"
 #include "../lib/ksignal.h"
 #include "../lib/rbtree.h"
+#include "../hrtimer.h"
 #include "../lib/rcu.h"
 #include "../fs/fd.h"
 #include "../fs/walkseq.h"
@@ -1244,12 +1245,13 @@ void proc_set_last_pid(uint32_t pid);
 /*
  * The list lock, Linux 6.12's tasklist_lock: it covers `proc_list`, the
  * pid index, the indexes by process group, by session, by parent and by
- * tracer, the tree of each PID namespace's numbers, and each thread group's
- * list of its threads. Every change of
- * them, a record's publication and its free, a change of parent, tracer,
- * group or session, and the exchange of ids at exec, is made under the big
- * lock and under this lock as a writer, so a walk under the big lock alone
- * stays correct, and a walk under this lock as a reader needs no big lock.
+ * tracer, the tree of each PID namespace's numbers, each thread group's
+ * list of its threads, and the numbers of processes: the next one, those in
+ * the PID namespaces and those kept for a group or a session (ns.h). Every
+ * change of them, a record's publication and its free, a change of parent,
+ * tracer, group or session, and the exchange of ids at exec, is made under
+ * this lock as a writer, and a walk holds it as a reader or, for the list,
+ * the pid index and a group's threads, is in a read section of RCU.
  * It is held with interrupts off, for a walk or a change that does not
  * sleep. It comes after the big lock and before `sig_lock`, the timer
  * list's lock and the threads' own locks. Readers exclude each other as
@@ -1460,8 +1462,8 @@ struct pidns;
  * `ns`, a thread, an unfinished fork and a record being freed among them, or
  * NULL past the last; found down the tree of the namespace's numbers, as
  * Linux 6.12's find_ge_pid finds it in the IDR. So a listing goes on from the
- * number it gave last, whatever has ended since. The caller holds the big
- * lock or the list lock.
+ * number it gave last, whatever has ended since. The caller holds the list
+ * lock.
  */
 process_t *pid_order_from(const struct pidns *ns, uint32_t nr);
 

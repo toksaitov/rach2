@@ -627,6 +627,44 @@ process_t *get_process(uint32_t pid)
     return pid == 7 ? &process : NULL;
 }
 
+/** No row reads the children, an autogroup or a map of ids. */
+process_t *proc_children(uint32_t tgid)
+{
+    (void)tgid;
+    return NULL;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+int autogroup_show(const process_t *p, unsigned long *id, int *nice)
+{
+    (void)p;
+    (void)id;
+    (void)nice;
+    return 0;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+int ns_map_text(const struct userns *ns, int which, const process_t *reader, char *buf, int cap)
+{
+    (void)ns;
+    (void)which;
+    (void)reader;
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
+/** `get_process` with a reference to the record. */
+process_t *get_process_ref(uint32_t pid)
+{
+    process_t *p = get_process(pid);
+
+    if (p) {
+        proc_ref_get(p);
+    }
+    return p;
+}
+
 /** The number of `p` in `ns`: its kernel id in the first PID namespace. */
 uint32_t pidns_number(const process_t *p, const struct pidns *ns)
 {
@@ -641,7 +679,7 @@ uint32_t pidns_number(const process_t *p, const struct pidns *ns)
 }
 
 /** The namespace of `process` or one above it with the inode number `ino`;
- * the first for 0. */
+ * the first for 0. With no reference. */
 struct pidns *pidns_of_ino(uint32_t ino)
 {
     struct pidns *ns;
@@ -652,6 +690,12 @@ struct pidns *pidns_of_ino(uint32_t ino)
     for (ns = process.pidns; ns && ns->c.inum != ino; ns = ns->parent) {
     }
     return ns;
+}
+
+/** `pidns_of_ino` here takes no reference to give back. */
+void ns_put(struct ns_common *c)
+{
+    (void)c;
 }
 
 /** The record of `get_process`'s with the least number in `ns` at or above
@@ -1090,6 +1134,15 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
     out->mnt = root ? p->fs->root_mnt : p->fs->cwd_mnt;
     out->node = root ? p->fs->root_node : p->fs->cwd_node;
     return 0;
+}
+
+/** No row's root has a name kept. */
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
+{
+    (void)p;
+    (void)buf;
+    (void)cap;
+    return -ENOENT;
 }
 
 /** The file-creation mask of `p`, or -1. */

@@ -1552,8 +1552,6 @@ void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node);
  * name and lives for its holders alone, as Linux's d_unlinked says. 0 on a
  * type that cannot say (`dir_removed`). It does not sleep. */
 int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir);
-/** Let go of the working directory of `p`, at its exit. */
-void vfs_cwd_clear(struct process *p);
 
 /**
  * Make `node` of `mnt` the root directory of `p`, as chroot does: where the
@@ -1569,13 +1567,21 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
  * as the path the root of `p` had at its chroot, for the link of /proc to
  * show once the directory is removed and no file system can name it
  * (`procfs_readlink_dir`). NULL keeps none, and so does a change of the root
- * (`vfs_root_set`). Under the big lock; it does not sleep. */
+ * (`vfs_root_set`). Under the big lock and, for a reader without it
+ * (`proc_root_name_of`), the lock of the `fs_struct`; it does not sleep. */
 void vfs_root_name(struct process *p, const char *name);
-/** Give `p` the root of the record `from`, its parent's at a fork or the one
- * it leaves by unshare(CLONE_FS), with the name kept of it. */
+struct fs_struct;
+/** Give `p` the root of the record `from`, its parent's at a fork, with the
+ * name kept of it. */
 void vfs_root_copy(struct process *p, const struct fs_struct *from);
-/** Let go of the root of `p`, at its exit. */
-void vfs_root_clear(struct process *p);
+/** Give `to`, which no record leads to yet and which has none, holds of its
+ * own on the working directory and the root of `from`, and a copy of the name
+ * kept of that root. */
+void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from);
+/** Let go of the working directory's and the root's holds of `fs`, and of the
+ * root's name, when its last holder has let it go, so that no record leads to
+ * it. May sleep. */
+void vfs_dirs_put(struct fs_struct *fs);
 
 /**
  * Count one operation in progress on `mnt`; refused with -EBUSY unless the

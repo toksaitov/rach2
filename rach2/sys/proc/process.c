@@ -12,6 +12,7 @@
 #include "../lib/kirq.h"
 #include "../lib/spinlock.h"
 #include "../lib/lockdep.h"
+#include "../lib/refcount.h"
 #include "../lib/rbtree.h"
 #include "sched.h"
 #include "smp.h"
@@ -166,7 +167,7 @@ process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
     struct rb_node *n = ns->pids.rb_node;
     process_t *best = NULL;
 
-    index_assert_held();
+    lockdep_assert_held(&tasklist_lock);
     while (n) {
         process_t *p = order_record(n, ns->level);
 
@@ -184,7 +185,7 @@ process_t *pid_order_next(const struct pidns *ns, const process_t *p)
 {
     struct rb_node *n = rb_next(&p->pid_order[ns->level]);
 
-    index_assert_held();
+    lockdep_assert_held(&tasklist_lock);
     return n ? order_record(n, ns->level) : NULL;
 }
 
@@ -1445,6 +1446,7 @@ void proc_unlist(process_t *p)
     ns_ids_release(p);
     k_barrier();
     pid_remove(p);
+    pid_order_del(&init_pidns, p);
     group_remove(p);
     key_remove(p, KEY_PARENT);
     key_remove(p, KEY_TRACER);
@@ -1513,14 +1515,7 @@ void free_process(process_t *proc)
         return;
     }
     flags = tasklist_write_lock();
-    pid_remove(proc);
-    pid_order_del(&init_pidns, proc);
-    group_remove(proc);
-    key_remove(proc, KEY_PARENT);
-    key_remove(proc, KEY_TRACER);
-    if (proc->tg && proc->group_link.prev != NULL) {
-        chain_unlink(&proc->tg->threads, proc, KEY_GROUP);
-    }
+    proc_unlist(proc);
     tasklist_write_unlock(flags);
     proc_free_parts(proc);
 }
