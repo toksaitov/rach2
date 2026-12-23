@@ -1573,7 +1573,8 @@ long sys_timerfd_gettime64(struct isr_params *params)
 }
 
 /** The thread `tid` of the process `tg`, or NULL when it has none that has
- * not ended. */
+ * not ended. The caller is in a read section of RCU, and the record stays
+ * while it is. */
 static process_t *thread_of(struct tgroup *tg, uint32_t tid)
 {
     process_t *p = get_process(tid);
@@ -1589,11 +1590,14 @@ static uint32_t overrun_add(uint32_t overrun, uint64_t more)
 }
 
 /** The thread the signal of the POSIX timer `t` goes to, or NULL for its
- * process: the thread SIGEV_THREAD_ID named, while it has not ended. */
+ * process: the thread SIGEV_THREAD_ID named, while it has not ended
+ * (`thread_of`). */
 static process_t *ptimer_thread(const struct ktimer *t)
 {
     return t->notify == SIGEV_THREAD_ID ? thread_of(t->tg, t->tid) : NULL;
 }
+
+static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread);
 
 /**
  * An expiration of the POSIX timer `t`, or `fresh` of them, which the setting
@@ -1632,7 +1636,17 @@ static process_t *ptimer_thread(const struct ktimer *t)
  */
 static int ptimer_fire(struct ktimer *t, uint64_t fresh)
 {
-    process_t *thread = ptimer_thread(t);
+    int arm;
+
+    rcu_read_lock();
+    arm = ptimer_fire_at(t, fresh, ptimer_thread(t));
+    rcu_read_unlock();
+    return arm;
+}
+
+/** `ptimer_fire` for the thread `thread`, NULL for the process. */
+static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
+{
     uint64_t pending = thread ? thread->sig_pending : t->tg->pending;
     struct k_siginfo *held;
     struct k_siginfo info;
@@ -1703,8 +1717,10 @@ static struct ktimer *earlier(struct ktimer *first, struct ktimer *t, int signo)
         (first && first->wait_seq < t->wait_seq)) {
         return first;
     }
+    rcu_read_lock();
     thread = ptimer_thread(t);
     pending = thread ? thread->sig_pending : t->tg->pending;
+    rcu_read_unlock();
     return pending & KSIG_BIT(signo) ? first : t;
 }
 
@@ -1965,7 +1981,7 @@ void ptimer_thread_exit(process_t *self)
         test_split_tg = NULL;
         test_split_due = 0;
     }
-    self->state = PROC_ZOMBIE;
+    sched_set_special_state(PROC_ZOMBIE);
     timer_unlock(irq);
 }
 
@@ -2059,9 +2075,18 @@ long sys_timer_create(struct isr_params *params)
         return -EFAULT;
     }
     if ((ev.notify != SIGEV_SIGNAL && ev.notify != SIGEV_NONE && ev.notify != SIGEV_THREAD_ID) ||
-        (ev.notify != SIGEV_NONE && (ev.signo < 1 || ev.signo > KSIG_MAX)) ||
-        (ev.notify == SIGEV_THREAD_ID && !thread_of(tg, (uint32_t)ev.tid))) {
+        (ev.notify != SIGEV_NONE && (ev.signo < 1 || ev.signo > KSIG_MAX))) {
         return -EINVAL;
+    }
+    if (ev.notify == SIGEV_THREAD_ID) {
+        int there;
+
+        rcu_read_lock();
+        there = thread_of(tg, (uint32_t)ev.tid) != NULL;
+        rcu_read_unlock();
+        if (!there) {
+            return -EINVAL;
+        }
     }
     t = kzalloc(sizeof(*t));
     if (!t) {
@@ -2302,10 +2327,11 @@ int32_t ptimer_test_show(void *data, char *buf, uint32_t cap)
  * 0, or -ESRCH for no such thread. */
 static int32_t test_split(uint32_t tid)
 {
-    process_t *p = get_process(tid);
+    process_t *p = get_process_ref(tid);
     uint32_t irq;
 
     if (!p || p->tg != current_proc->tg) {
+        proc_ref_put(p);
         return -ESRCH;
     }
     irq = spin_lock_irqsave(&timer_lock);
@@ -2318,6 +2344,7 @@ static int32_t test_split(uint32_t tid)
     test_split_owed = 0;
     test_split_due = 0;
     spin_unlock_irqrestore(&timer_lock, irq);
+    proc_ref_put(p);
     return 0;
 }
 

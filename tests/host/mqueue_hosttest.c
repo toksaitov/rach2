@@ -31,7 +31,8 @@
 
 extern int printf(const char *format, ...);
 
-static process_t self;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &self}};
 struct ipcns init_ipcns;
 volatile uint64_t kernel_ticks;
@@ -706,7 +707,7 @@ static void attr_rows(void)
     m = init_ipcns.mq;
     get_current_time(&t0, &t0_ns);
     CHECK(mqfs_getattr(m, m->root, &st) == 0 && st.mode == (MQFS_S_IFDIR | 01777u) &&
-              st.uid == proc_fsuid(&self) && st.ctime_sec == t0 && st.mtime_sec == t0,
+              st.uid == cred_fsuid(&self_cred) && st.ctime_sec == t0 && st.mtime_sec == t0,
           "the first namespace's root is made 01777, the caller's, at its first use");
     rt_sec = 600;
     get_current_time(&t1, &t1_ns);
@@ -821,7 +822,7 @@ static void readonly_queue(struct isr_params *args, struct vfs_ref *file)
 
     st.mode = 0600;
     mqfs_setattr(file->mnt, file->node, VFS_SET_MODE, &st);
-    self.euid = 20;
+    self_cred.euid = 20;
     file->mnt->flags |= VFS_MS_RDONLY;
     args->ecx = O_CREAT | O_EXCL | 3;
     CHECK(sys_mq_open(args) == -EEXIST, "exclusive creation precedes access checks");
@@ -848,7 +849,7 @@ static void namespace_rows(void)
     int fd, other;
 
     self.fs = &fs;
-    self.euid = 10;
+    self_cred.euid = 10;
     args.ebx = 1;
     args.ecx = O_CREAT | 2;
     args.edx = 0666;
@@ -865,17 +866,17 @@ static void namespace_rows(void)
     queue_operations(fd);
     readonly_queue(&args, &file);
     mqfs_setattr(m, m->root, VFS_SET_MODE, &st);
-    self.euid = 20;
+    self_cred.euid = 20;
     mqfs_getattr(m, m->root, &st);
     CHECK(st.mode == MQFS_S_IFDIR && st.uid == 0, "mode zero preserves the owner's directory");
     CHECK(sys_mq_open(&args) == -EACCES && sys_mq_unlink(&args) == -EACCES,
           "no search permission on an existing name");
-    self.euid = 0;
-    self.caps_own = 1;
-    self.cap_prm[0] = self.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
+    self_cred.euid = 0;
+    self_cred.caps_own = 1;
+    self_cred.cap_prm[0] = self_cred.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
     CHECK(sys_mq_unlink(&args) == -EACCES, "READ_SEARCH does not grant directory write access");
-    self.euid = 20;
-    self.caps_own = 0;
+    self_cred.euid = 20;
+    self_cred.caps_own = 0;
     user[1] = 'x';
     CHECK(sys_mq_open(&args) == -EACCES && sys_mq_unlink(&args) == -EACCES,
           "no search permission on a missing name");
@@ -893,7 +894,7 @@ static void namespace_rows(void)
     st.mode = 01777;
     mqfs_setattr(m, m->root, VFS_SET_MODE, &st);
     CHECK(sys_mq_unlink(&args) == -EPERM, "sticky removal by a third user");
-    st.uid = self.euid;
+    st.uid = self_cred.euid;
     mqfs_setattr(m, m->root, VFS_SET_UID, &st);
     CHECK(sys_mq_unlink(&args) == 0, "the sticky directory owner can unlink");
     CHECK(mqfs_getattr(m, file.node, &st) == 0 && st.nlink == 0 && st.size == 80,
@@ -909,9 +910,9 @@ static void namespace_rows(void)
     st.mode = 0777;
     mqfs_setattr(m, m->root, VFS_SET_MODE, &st);
     args.ecx = O_CREAT;
-    self.euid = 10;
+    self_cred.euid = 10;
     fd = (int)sys_mq_open(&args);
-    self.euid = 30;
+    self_cred.euid = 30;
     CHECK(fd >= 0 && mqfs_unlink(m, m->root, "q") == 0, "a non-sticky directory allows unlink");
     if (fd >= 0)
         fd_free(NULL, fd);

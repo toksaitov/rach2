@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/proc/child_signal.c rach2/sys/proc/siginfo.c
+ * host-deps: tests/host/compat/proc_children_host.c
  *
  * A register-set request holds the stop across its iovec and payload
  * copies. During either copy a sibling request cannot resume the tracee,
@@ -12,6 +13,9 @@
  * checks the system call's result and the next instruction as well. The
  * namespace stubs translate an id by adding a different amount for the
  * tracer and the tracee, so that a siginfo shows whose view it was given in.
+ * A detach of a thread that ended while traced frees its record, once and
+ * after the list lock is let go, and a detach of a process that has ended
+ * whole tells its parent, unless the parent is the tracer.
  */
 #include "proc/ptrace.c"
 
@@ -19,13 +23,13 @@ extern int printf(const char *format, ...);
 extern void *malloc(unsigned long bytes);
 extern void free(void *ptr);
 
-static process_t self, tracee;
+static struct cred self_cred, tracee_cred;
+static process_t self, tracee, other;
 static struct tgroup self_group, tracee_group;
 static struct mm space;
 struct pidns init_pidns;
 struct percpu cpu_table[NR_CPUS] = {{.current = &self}};
 process_t *proc_list = &self;
-uint32_t proc_dead_threads;
 static int failures, resume_on_copy, kill_on_copy, register_reads, wakes;
 static int stops, listen_interrupts, kill_on_resume, resume_signo;
 static unsigned notifications_woken;
@@ -84,6 +88,24 @@ uint32_t tasklist_read_lock(void)
 void tasklist_read_unlock(uint32_t flags)
 {
     (void)flags;
+}
+
+static int listed;   /* the list lock is held to write */
+static int releases; /* the records `proc_release` freed */
+
+/** Take the list lock, which the caller does not hold yet. */
+uint32_t tasklist_write_lock(void)
+{
+    check(!listed, "the list lock is not taken twice");
+    listed = 1;
+    return 0;
+}
+
+/** Let the list lock go. */
+void tasklist_write_unlock(uint32_t flags)
+{
+    (void)flags;
+    listed = 0;
 }
 
 /** No signaling can occur in the model while the signal state is locked. */
@@ -233,6 +255,21 @@ void sched_make_ready(process_t *t)
     wakes++;
 }
 
+/** The wake of a stopped thread: make `t` ready if it is stopped, and count
+ * the wakeup. */
+void sched_wake_stopped(process_t *t)
+{
+    if (t->state == PROC_STOPPED) {
+        sched_make_ready(t);
+    }
+}
+
+/** Stop or end the current thread, which no other processor wakes here. */
+void sched_set_special_state(proc_state_t state)
+{
+    current_proc->state = state;
+}
+
 /** A signal's wake: make `t` ready, clearing its deadline, if it is blocked,
  * and count the wakeup. */
 void sched_wake_signal(process_t *t)
@@ -249,17 +286,24 @@ static void setup(void)
 {
     k_memset(&self, 0, sizeof(self));
     k_memset(&tracee, 0, sizeof(tracee));
+    k_memset(&self_cred, 0, sizeof(self_cred));
+    k_memset(&tracee_cred, 0, sizeof(tracee_cred));
+    self.cred = &self_cred;
+    tracee.cred = &tracee_cred;
     k_memset(&self_group, 0, sizeof(self_group));
     k_memset(&tracee_group, 0, sizeof(tracee_group));
     self.pid = self.tgid = 10;
-    self.ruid = 5;
+    self_cred.ruid = 5;
     self.tg = &self_group;
     self.state = PROC_RUNNING;
     self_group.live = 1;
+    self_group.threads = &self;
+    tracee_group.threads = &tracee;
     self.next = &tracee;
     tracee.pid = tracee.tgid = 11;
-    tracee.ruid = 7;
+    tracee_cred.ruid = 7;
     tracee.tg = &tracee_group;
+    tracee_group.leader = &tracee;
     tracee.mm = &space;
     tracee.state = PROC_STOPPED;
     tracee.ptrace = PT_TRACED | PT_SEIZED;
@@ -361,6 +405,7 @@ static void clone_notifications(void)
     ptrace_parent_notify(&tracee);
     check(!posted_to && notifications_woken == 1, "zero-signal child wakes without SIGCHLD");
     tracee.tg->live = 0;
+    tracee.state = PROC_ZOMBIE;
     ptrace_exit_notify(&tracee);
     check(!posted_to && notifications_woken == 2,
           "tracer that is the real parent keeps zero-signal exit notification");
@@ -378,6 +423,50 @@ static void clone_notifications(void)
     check(self.tg->exec_generation == 1 && !tracee.tg->parent_exec_generation &&
               proc_child_signal(&tracee, &self),
           "exec generation wrap keeps old children distinct");
+}
+
+/** Make process 99, which is the current one, the tracer of the tracee, and
+ * `self` the tracee's parent. */
+static void other_traces(void)
+{
+    other = self;
+    other.pid = other.tgid = 99;
+    cpu_table[0].current = &other;
+    tracee.parent_pid = self.tgid;
+    tracee.tracer = other.tgid;
+}
+
+/** A detach of what ended while traced: a thread that does not lead, a
+ * process that has ended whole and one whose other threads live. */
+static void detach_ended(void)
+{
+    setup();
+    releases = 0;
+    tracee.tgid = 12;
+    tracee.state = PROC_ZOMBIE;
+    ptrace_detach(&tracee, 0);
+    check(releases == 1 && !posted_to, "a detach frees a thread that ended, and tells nobody");
+
+    setup();
+    other_traces();
+    tracee.state = PROC_ZOMBIE;
+    ptrace_detach(&tracee, 0);
+    check(releases == 1 && tracee.state == PROC_ZOMBIE && !tracee.tracer && posted_to == &self,
+          "a detach leaves an ended process to its parent and tells the parent");
+
+    setup();
+    tracee.parent_pid = self.tgid;
+    tracee.state = PROC_ZOMBIE;
+    ptrace_detach(&tracee, 0);
+    check(tracee.state == PROC_ZOMBIE && !posted_to, "a parent that is the tracer is not told");
+
+    setup();
+    other_traces();
+    tracee.state = PROC_ZOMBIE;
+    tracee.group_link.next = &self;
+    ptrace_detach(&tracee, 0);
+    check(releases == 1 && tracee.state == PROC_ZOMBIE && !posted_to,
+          "an ended leader whose process has not is let go in silence");
 }
 
 /** Store `value` at `p` and return what was there: one thread. */
@@ -453,6 +542,7 @@ int main(void)
     return_stops();
     namespace_ids();
     clone_notifications();
+    detach_ended();
     printf("ptrace-hosttest: result: %s\n", failures ? "fail" : "pass");
     return failures != 0;
 }
@@ -476,6 +566,21 @@ void proc_set_tracer(process_t *p, uint32_t tgid)
     p->tracer = tgid;
 }
 
+/** `proc_set_tracer` under the list lock. */
+void proc_set_tracer_locked(process_t *p, uint32_t tgid)
+{
+    check(listed, "the tracing link goes under the list lock");
+    p->tracer = tgid;
+}
+
+/** Count the free of an ended thread's record. */
+void proc_release(process_t *p)
+{
+    check(!listed && p == &tracee && p->state == PROC_UNUSED && !p->ptrace && !p->tracer,
+          "a detach takes an ended thread off the zombies and its tracer, then frees it");
+    releases++;
+}
+
 /** The tracee, when `tgid` traces it, as the index by tracer gives it. */
 process_t *proc_tracees(uint32_t tgid)
 {
@@ -486,6 +591,12 @@ process_t *proc_tracees(uint32_t tgid)
 process_t *proc_named(uint32_t pid)
 {
     return get_process(pid);
+}
+
+/** `proc_named` with a reference, which the model does not count. */
+process_t *proc_named_ref(uint32_t pid)
+{
+    return proc_named(pid);
 }
 
 /** The kernel id `pid` plus 100 as the tracee sees it, plus 200 as any
@@ -523,7 +634,7 @@ void idle_wait_irq_off(void)
 }
 
 /** No row opens a pidfd, so a detached zombie thread has none to wake. */
-void pidfd_id_gone(process_t *p)
+void pidfd_notify(const process_t *p)
 {
     (void)p;
 }
@@ -592,10 +703,16 @@ int32_t siginfo_from_caller(uintptr_t from, int sig, int32_t *given, struct k_si
     return 0;
 }
 
-/** Nothing: the tracee's address space is static. */
-void mm_get(struct mm *mm)
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
 {
-    (void)mm;
+    return !p->mm || p->mm->dumpable == 1u;
+}
+
+/** The tracee's address space, which is static: no count is taken. */
+struct mm *proc_get_mm(const struct process *p)
+{
+    return p->mm;
 }
 
 /** Nothing: the tracee's address space is static. */

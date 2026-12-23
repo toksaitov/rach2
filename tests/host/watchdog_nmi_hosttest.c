@@ -142,6 +142,16 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+void proc_ref_get(process_t *p)
+{
+    (void)p;
+}
+
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 void idle_wait_irq_off(void)
 {}
 

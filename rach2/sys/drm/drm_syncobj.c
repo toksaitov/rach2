@@ -597,7 +597,8 @@ static int32_t array_wait(struct array_wait *a)
  * Files
  */
 
-/** Drop the file's reference to its syncobj. */
+/** Drop the file's reference to its syncobj, which is atomic, so without
+ * the big lock (FILE_OPS_UNLOCKED), as Linux's drm_syncobj_file_release. */
 static void syncobj_file_close(fd_entry_t *e)
 {
     struct drm_syncobj_file *f = (struct drm_syncobj_file *)e->priv;
@@ -609,8 +610,8 @@ static void syncobj_file_close(fd_entry_t *e)
     }
 }
 
-static const struct file_ops syncobj_file_ops = {NULL, NULL, NULL, NULL, syncobj_file_close,
-                                                 NULL, NULL, 0};
+static const struct file_ops syncobj_file_ops = {
+    NULL, NULL, NULL, NULL, syncobj_file_close, NULL, NULL, FILE_OPS_UNLOCKED};
 
 /** A close-on-exec descriptor of the caller's on `s`, holding a reference
  * of its own, shown as anon_inode:syncobj_file as on Linux: the

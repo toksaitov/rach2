@@ -26,6 +26,32 @@ static int fails;
         }              \
     } while (0)
 
+/** k_strlen; and k_strnlen with a NUL at each place, or none, from each
+ * alignment, among bytes whose top or lowest bit a wrong test of a word would
+ * take for a NUL's. The byte before the string and those after its `n` are
+ * NUL. */
+static void length_rows(void)
+{
+    static const char fill[4] = {'a', (char)0x80, 1, (char)0xFF};
+    char s[48];
+    size_t at, n, end, kind;
+
+    CHECK(k_strlen("") == 0);
+    CHECK(k_strlen("hello") == 5);
+    for (kind = 0; kind < sizeof(fill); kind++) {
+        for (at = 1; at <= 8; at++) {
+            for (n = 0; n <= 32; n++) {
+                for (end = 0; end <= n; end++) {
+                    k_memset(s, 0, sizeof(s));
+                    k_memset(s + at, fill[kind], n);
+                    s[at + end] = '\0';
+                    CHECK(k_strnlen(s + at, n) == end);
+                }
+            }
+        }
+    }
+}
+
 /**
  * Run the checks; the count of failures, at most 120, so that the exit status
  * cannot wrap to 0.
@@ -53,9 +79,7 @@ int main(void)
     char buf[32];
     char dst[8];
 
-    /* k_strlen */
-    CHECK(k_strlen("") == 0);
-    CHECK(k_strlen("hello") == 5);
+    length_rows();
 
     /* k_memset then read back */
     k_memset(buf, 'A', 4);

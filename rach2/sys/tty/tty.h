@@ -7,6 +7,7 @@
 
 #include "../lib/kint.h"
 #include "../lib/kuser.h"
+#include "../lib/spinlock.h"
 #include "n_tty.h"
 #include "../proc/wait_queue.h"
 #include "../proc/ns.h"
@@ -20,6 +21,15 @@
  * `sink`. `pump`, when set, is a polled input source (the console's serial
  * ring) drained before each read wait, poll and FIONREAD, so a port whose
  * interrupt is off still delivers its bytes at each timer wake.
+ *
+ * Each terminal has one lock, `lock`, a spinlock held with interrupts off
+ * (`tty_lock`, `tty_unlock`). Linux has several, some of which sleep: a
+ * terminal's termios_rwsem, flow.lock, ctrl.lock and winsize_mutex and its
+ * discipline's output_lock. One is enough here, since what is done under it is
+ * short: at most a piece of 1024 bytes read or of 256 fed or written, and with
+ * a byte that ends or erases a line the whole of that line, 4096 bytes at most.
+ * No copy to or from the user, no sleep, no signal and no byte for the
+ * console's screen or port is under it.
  */
 
 /* N_TTY checks write job control at each 2 KiB boundary of the whole
@@ -35,38 +45,60 @@ struct tty_winsize {
 };
 
 struct tty {
+    /* Over the discipline with its settings, the echo held and output's
+     * flow, `ready_us`, `winsize`, `writing`, `hungup`, `vhangups` and what
+     * is due; over `sid`, `fg_pgid` and `fg_serial`, which change under the
+     * big lock as well, so that a holder of either reads them; and over the
+     * state of a pair (pty.h). The hooks and `fg_nums` say for themselves. */
+    struct spinlock lock;
     struct n_tty ldisc;    /* line discipline: termios + cooked line + read queue */
     wait_queue_t input_wq; /* readers parked until input is ready */
     /* Woken with WQ_ROOM when input leaves the discipline; NULL for none. */
     wait_queue_t *space_wq;
     uint32_t ready_us;          /* timer_now_us() when input became readable; 0 once read */
     struct tty_winsize winsize; /* TIOCGWINSZ window size */
-    n_tty_out_fn sink;          /* echo/output byte sink; a NULL at tty_init discards */
-    void *sink_ctx;             /* opaque context handed to sink */
+    /* The byte sink of echo and output; a NULL at tty_init discards. With a
+     * `room` it is memory, a pair's ring, and is called with the lock held;
+     * without one it may wait for its device, as COM1's does, and is called
+     * without the lock but for the echo of a terminal with no `echo_kick`. */
+    n_tty_out_fn sink;
+    void *sink_ctx; /* opaque context handed to sink */
     /* The bytes `sink` can take now, as Linux's tty_write_room: echo and
-     * output stop there and wait; NULL for a sink that takes every byte. */
+     * output stop there and wait; NULL for a sink that takes every byte.
+     * Called with the lock held. */
     unsigned int (*room)(struct tty *t);
-    void (*pump)(struct tty *t); /* optional polled input drain (NULL = none) */
+    /* An optional polled input drain (NULL = none), which takes the lock
+     * itself. */
+    void (*pump)(struct tty *t);
     /* The bytes of output the terminal holds that its device has not taken
      * yet, as Linux's chars_in_buffer, which TIOCOUTQ reports and a drain
      * waits on (`tty_wait_until_sent`); its fall to 0 wakes `input_wq`.
-     * Called with interrupts off. NULL for a terminal whose write hands
+     * Called with the lock held. NULL for a terminal whose write hands
      * every byte to its device, as the console's and a pty's do. */
     unsigned int (*outq)(struct tty *t);
-    /* A pty slave's flush (`TTY_FLUSH_*`); NULL for a terminal with no
-     * master. */
+    /* A pty slave's flush (`TTY_FLUSH_*`), called with the lock held; NULL
+     * for a terminal with no master. */
     void (*flush)(struct tty *t, int what);
     /* What a change of output flow does beyond the terminal (`TTY_FLOW_*`):
-     * a pty's packet status, the console's Scroll Lock LED; NULL for
-     * nothing. Called with interrupts off, from an interrupt as well. */
+     * a pty's packet status, the console's Scroll Lock LED (`led_due`); NULL
+     * for nothing. Called with the lock held, from an interrupt as well. */
     void (*flow)(struct tty *t, int what);
     /* Set for a terminal whose echo is held at receipt, which may be in an
      * interrupt, and given to the sink later from a thread with interrupts
      * on: by a writer of the terminal, or by the thread this wakes, the
-     * console's echo thread. Called with interrupts off, from an
+     * console's echo thread. Called with the lock held, from an
      * interrupt as well, while echo is held and output runs. NULL for a
      * terminal whose receipt gives its echo to the sink, a pty slave's. */
     void (*echo_kick)(struct tty *t);
+    /* What a hold of the lock leaves for its end (`tty_unlock`), since a
+     * signal takes the big lock and the LED the keyboard's: the signals of
+     * the signal characters received, a KSIG_BIT for each, with the
+     * foreground group they are for; and whether the console's Scroll Lock
+     * LED is to follow output's flow. */
+    uint64_t sig_due;
+    uint64_t sig_serial;
+    int sig_pgid;
+    int led_due;
     /* A write holds the terminal for its whole length (`tty_write_lock`), as
      * Linux's atomic_write_lock does, so that two writes do not mix and a
      * termios change that waits for output (TCSETSW and its kin) installs
@@ -82,7 +114,8 @@ struct tty {
     uint64_t fg_serial;
     /* The foreground group's numbers in its PID namespace and those above
      * it, which TIOCGPGRP reads once the group has ended and the numbers'
-     * record is gone (`tty_fg_seen`). */
+     * record is gone (`tty_fg_seen`). Under the big lock alone, since a
+     * change may free a namespace. */
     struct pid_nums fg_nums;
     int hungup; /* tty_hangup ran: a read with nothing to take returns 0 */
     /* The hangups of the terminal (`tty_vhangup`). A description opened
@@ -160,6 +193,19 @@ void tty_console_counters(struct console_counters *out);
  */
 void tty_init(struct tty *t, n_tty_out_fn sink, void *sink_ctx);
 
+/** Take the lock of `t` with interrupts off, from any context; returns the
+ * flags `tty_unlock` restores. */
+uint32_t tty_lock(struct tty *t);
+
+/**
+ * Let the lock of `t` go, restore the interrupt flag from `flags`, and then do
+ * what the hold left for its end: set the console's Scroll Lock LED, and post
+ * the signals of the signal characters received to the group that was then in
+ * the foreground (`tty_signal_group`), under the big lock, taken if this
+ * processor does not have it. The caller holds no other spinlock.
+ */
+void tty_unlock(struct tty *t, uint32_t flags);
+
 /**
  * Initialize console_tty, once at boot: output to the screen and the serial
  * port, the serial ring as its pump, the text console's size as its window,
@@ -180,20 +226,31 @@ void tty_console_thread_start(void);
 
 /** Post `signo` to every live user process of process group `pgid` whose
  * `pgrp_serial` (process.h) is `serial`, the lifetime of the id that the
- * caller holds; a `pgid` of 0 posts nothing. */
+ * caller holds; a `pgid` of 0 posts nothing. Takes the big lock when this
+ * processor does not have it; called with no spinlock held. */
 void tty_signal_group(int pgid, uint64_t serial, int signo);
+
+/** `tty_signal_group` for a caller that holds the big lock and the list lock,
+ * under which a post would wait for the big lock. */
+void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
 
 /**
  * Set `t`'s session and foreground group, the group `pgid` of the lifetime
- * `serial`, together, with interrupts off, so the console's interrupt-side
- * drain never runs between the stores. Used to claim the console (exec) and
- * to release a terminal (0, 0, 0).
+ * `serial`, together, under its lock, so the console's interrupt-side
+ * drain never runs between the stores. A session that takes the console has
+ * what was typed for no session from the next tick on. The group's numbers
+ * (`fg_nums`) are the caller's to set. Called with the big lock held,
+ * interrupts on or off.
  */
+void tty_set_owner(struct tty *t, int sid, int pgid, uint64_t serial);
+
+/** `tty_set_owner`, and the group's numbers; 0, 0 and 0 release a terminal.
+ * Called with the big lock held. */
 void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial);
 
 /**
  * Give the foreground of `t` to the group `pgid` of the lifetime `serial`,
- * with interrupts off, as TIOCSPGRP does.
+ * under its lock, as TIOCSPGRP does. Called with the big lock held.
  */
 void tty_set_foreground(struct tty *t, int pgid, uint64_t serial);
 
@@ -215,6 +272,9 @@ int tty_is_ctty(const struct tty *t, const process_t *p);
  * size changes, the foreground group gets SIGWINCH.
  */
 void tty_resize(struct tty *t, const struct tty_winsize *ws);
+
+/** Copy the window size of `t` out, whole. */
+void tty_winsize_of(struct tty *t, struct tty_winsize *ws);
 
 /**
  * Release `t` from the session it controls when that session's leader gives
@@ -265,19 +325,28 @@ int tty_job_check(struct tty *t, int signo);
  * once a line or byte is ready, and post the signal of a signal character to
  * the foreground process group. A signal character without NOFLSH also
  * discards the output queued (`flush`, TTY_FLUSH_IN and TTY_FLUSH_OUT) before
- * its echo, as Linux's isig. A VSTOP or VSTART that stops or restarts output
+ * its echo, as Linux's isig, and the signal follows both, once the lock is
+ * let go. A VSTOP or VSTART that stops or restarts output
  * tells `flow`, and a restart wakes the writers. A byte that takes bytes out
  * of the discipline, the flush of a signal character or an erase, word
  * erase or kill, wakes `space_wq` for room. Safe with interrupts off and in
- * interrupt context.
+ * interrupt context. Takes the lock itself.
  */
 void tty_input_char(struct tty *t, unsigned char c);
 
 /**
- * Feed a byte `tty_lookahead` has seen, as `tty_input_char` does, without
- * acting again on its VSTOP or VSTART.
+ * Feed one byte as `tty_input_char` does, with the lock held and the readers
+ * left to `tty_input_wake`; `looked` is nonzero for a byte `tty_lookahead`
+ * has seen, whose VSTOP or VSTART does not act again. A feeder of several
+ * bytes in one hold lets the lock go once a signal is due (`sig_due`), so
+ * that no reader has the bytes behind a signal character before the signal.
  */
-void tty_input_looked(struct tty *t, unsigned char c);
+void tty_receive(struct tty *t, unsigned char c, int looked);
+
+/** Wake whom the bytes received concern, since the discipline held `held`
+ * bytes (`n_tty_held`): `space_wq` when bytes left the discipline, and the
+ * readers once a read can take some. The lock is held. */
+void tty_input_wake(struct tty *t, unsigned int held);
 
 /**
  * Act now on a byte that waits for room in `t`'s discipline: a VSTOP or
@@ -287,8 +356,8 @@ void tty_input_looked(struct tty *t, unsigned char c);
  * process_echoes, or wakes `echo_kick`'s thread for it where the echo is
  * deferred; with `echo` 0 the echo waits for the next input or write, or
  * for that thread, which any restart wakes.
- * The byte is later fed with `tty_input_looked`. Returns nonzero when the
- * byte stopped or restarted output. Takes interrupts off itself.
+ * The byte is later fed with `tty_receive`, `looked`. Returns nonzero when
+ * the byte stopped or restarted output. The lock is held.
  */
 int tty_lookahead(struct tty *t, unsigned char c, int echo);
 
@@ -322,7 +391,7 @@ int tty_wait_output(struct tty *t, int nonblock, const uint32_t *opened);
 int tty_wait_until_sent(struct tty *t, const uint32_t *opened);
 
 /** The bytes of output `t` holds that its device has not taken (`outq`),
- * 0 for a terminal with none, which TIOCOUTQ reports. Takes interrupts off
+ * 0 for a terminal with none, which TIOCOUTQ reports. Takes the lock
  * itself. */
 unsigned int tty_outq(struct tty *t);
 
@@ -343,7 +412,7 @@ int tty_tcsbrk(struct tty *t, const uint32_t *opened);
  * the lock held; -EAGAIN for a nonblocking caller while another write holds
  * it; -EIO when a vhangup has hung up the description opened at `*opened`,
  * or NULL for one no hangup reaches; or -EINTR when a signal ends the wait.
- * Thread context, with the big lock held.
+ * Thread context.
  */
 int tty_write_lock(struct tty *t, int nonblock, const uint32_t *opened);
 
@@ -370,7 +439,7 @@ void tty_write_unlock(struct tty *t);
  * defers its echo (`echo_kick`) first writes the echo held, a batch at a
  * time with a service point after each, until none is held, output stops or
  * a vhangup comes, as Linux's n_tty_read flushes echoes. Thread context,
- * with a current process and interrupts on; it takes interrupts off itself.
+ * with a current process and interrupts on; it takes the lock itself.
  */
 int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32_t opened);
 
@@ -384,7 +453,7 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
  * the caller's copy to the user. A read of the console or a slave calls it
  * after `tty_read` while its user buffer has room, so that one read returns
  * a line longer than its bounce buffer whole. Thread context; it takes
- * interrupts off itself.
+ * the lock itself.
  */
 int tty_read_rest(struct tty *t, unsigned char *kbuf, int count, uint32_t opened);
 
@@ -399,9 +468,14 @@ int tty_read_rest(struct tty *t, unsigned char *kbuf, int count, uint32_t opened
  * console the write is bracketed by console_write_begin and
  * console_write_end, so a kernel log record raised during it waits and is not
  * printed inside the program's output, and the screen's answers to queries in
- * it are then fed back as input.
+ * it are then fed back as input. The console's bytes go one at a time without
+ * the lock, under the big lock; a terminal with a `room` takes them in one
+ * hold of its lock (`tty_write_held`).
  */
 int tty_write(struct tty *t, const unsigned char *kbuf, int count);
+
+/** `tty_write` for a terminal with a `room`, with its lock held. */
+int tty_write_held(struct tty *t, const unsigned char *kbuf, int count);
 
 /**
  * Write `count` bytes of the user's `buf` to `t`, for a description opened
@@ -430,16 +504,20 @@ int32_t tty_write_user(struct tty *t, const char __user *buf, uint32_t count, in
  * `space_wq` for room, and the readers when the change makes input readable.
  * A change of whether IXON is on with ^S and ^Q tells `flow`
  * (TTY_FLOW_DOSTOP, TTY_FLOW_NOSTOP), as Linux's pty_set_termios; turning
- * IXON off restarts output VSTOP stopped. Takes interrupts off itself.
+ * IXON off restarts output VSTOP stopped. Takes the lock itself, for the
+ * whole change.
  */
 void tty_set_termios(struct tty *t, const struct ktermios *kt, int flush_input);
+
+/** Copy the settings of `t` out, whole. */
+void tty_termios_of(struct tty *t, struct ktermios *kt);
 
 /**
  * poll(2) readiness: POLLIN when a read would not block, and POLLOUT while
  * output is not stopped and no write holds the write lock. Every query
  * sets *wq to input_wq for the poll core to re-check on, one with no events
  * among them, since a hangup wakes that queue; one with POLLIN, or with
- * POLLOUT on stopped output, drains the polled source. Takes interrupts off
+ * POLLOUT on stopped output, drains the polled source. Takes the lock
  * itself.
  */
 short tty_poll(struct tty *t, short events, wait_queue_t **wq);
@@ -461,17 +539,28 @@ short tty_console_desc_poll(const uint32_t *opened, int readable, short events, 
 
 /**
  * FIONREAD: the bytes ready to read, every completed line in canonical mode.
- * Drains the polled source (serial) first, interrupts off, so input already
- * arrived is counted (matching tty_poll).
+ * Drains the polled source (serial) first, so input already arrived is
+ * counted (matching tty_poll).
  */
 int tty_inq(struct tty *t);
 
 /**
  * TCFLSH input flush: discard the line under edit, every queued-but-unread
  * byte and a pending EOF, and on the console the serial ring as well; wakes
- * space_wq. Takes interrupts off itself.
+ * space_wq. Takes the lock itself.
  */
 void tty_flush_input(struct tty *t);
+
+/**
+ * TCFLSH on the console or a pty slave: `which` 0 (TCIFLUSH) discards the
+ * unread input, as `tty_flush_input`, 1 (TCOFLUSH) the output, 2 (TCIOFLUSH)
+ * both; anything else is -EINVAL. The console writes its output at once, so it
+ * has none to discard; a slave's `flush` discards the output its master has
+ * not read and tells a master in packet mode of each flush (`TTY_FLUSH_*`), as
+ * Linux's tty_perform_flush does through n_tty_flush_buffer and
+ * pty_flush_buffer. Takes the lock itself.
+ */
+int tty_tcflush(struct tty *t, int which);
 
 /**
  * Set an EOF marker after queued input, mark `t` hung up and wake every
@@ -494,8 +583,9 @@ void tty_hangup(struct tty *t);
  * /dev/console. A stop of output stays, as Linux's flow state does. Every
  * reader, writer and poller of `t` is woken; a read waiting then returns 0,
  * as Linux aborts every reader during a hangup. A pty's master is left no
- * pending packet status (TTY_FLUSH_HANGUP). Thread context; it takes
- * interrupts off itself.
+ * pending packet status (TTY_FLUSH_HANGUP). All of it but the signals is one
+ * hold of the lock, so that no other call sees the terminal half hung up.
+ * Thread context, with the big lock held.
  */
 void tty_vhangup(struct tty *t);
 

@@ -782,7 +782,7 @@ static int32_t do_socket(int domain, int type, int protocol)
         sock->protocol =
             (uint16_t)(((uint32_t)protocol & 0xffu) << 8 | (((uint32_t)protocol >> 8) & 0xffu));
     }
-    sock->uid = proc_fsuid(current_proc); /* as Linux owns a socket's inode */
+    sock->uid = current_fsuid(); /* as Linux owns a socket's inode */
 
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
@@ -1497,8 +1497,8 @@ static int32_t netlink_dest(uintptr_t sa_ptr, int addrlen, struct nl_dest *dst)
     k_memset(dst, 0, sizeof(*dst));
     dst->privileged = proc_capable(current_proc, CAP_NET_ADMIN);
     dst->cred[0] = (int32_t)current_proc->tgid;
-    dst->cred[1] = (int32_t)current_proc->ruid;
-    dst->cred[2] = (int32_t)current_proc->rgid;
+    dst->cred[1] = (int32_t)current_proc->cred->ruid;
+    dst->cred[2] = (int32_t)current_proc->cred->rgid;
     if (!sa_ptr || addrlen == 0) {
         return 0;
     }
@@ -1613,7 +1613,7 @@ int32_t sock_stream_sent(int32_t rc, int post)
         k_memset(&info, 0, sizeof(info));
         info.code = SI_USER;
         info.pid = current_proc->tgid;
-        info.uid = current_proc->ruid;
+        info.uid = current_proc->cred->ruid;
         signal_post_thread(current_proc, SIGPIPE, &info);
     }
     return rc;

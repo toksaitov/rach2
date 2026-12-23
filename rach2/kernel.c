@@ -993,22 +993,6 @@ static int32_t terminate_core(int32_t signo)
 }
 
 /**
- * Release what the end of process `pid`, the current one, gives up beyond
- * its threads: the console its session leads, hung up
- * (`tty_vhangup_session`), the pty slaves that session controls, each after
- * SIGHUP to its foreground group (`tty_disassociate`), and the framebuffer
- * it owns, so a later session can claim them.
- */
-static void terminate_release_session(uint32_t pid)
-{
-    if (tty_console_owned_by_leader((int)current_proc->sid, (int)pid)) {
-        tty_vhangup_session(&console_tty);
-    }
-    pty_release_leader((int)current_proc->sid, (int)pid);
-    fb_release_if_owner(pid);
-}
-
-/**
  * Print the line the probe runner scores for init `pid`, which ended with
  * its process's wait status `status`: sys_exit's for an exit, terminate's
  * for a signal. The status is the process's, so a thread that exit_group's
@@ -1055,11 +1039,7 @@ void init_end_line(uint32_t pid, int32_t status)
  * core and `proc_group_exit` run with interrupts off, since a fatal signal
  * posted from an interrupt begins the process's end too (`sig_complete`).
  *
- * The session the process leads gives up the console, its pty slaves and the
- * framebuffer (`terminate_release_session`): before the thread's cleanup
- * when it is the process's only thread, so that the timer's serial drain
- * does not deliver to a session being torn down, and after the cleanup when
- * it is the last of several. This thread releases the descriptor table and
+ * This thread releases the descriptor table and
  * its reference to the address space, switching off it before its page
  * directory can be freed. A thread that is not the last schedules away and
  * does not run again.
@@ -1076,7 +1056,6 @@ void terminate_current_process(int32_t signo)
     bool is_init;
     uint32_t pid;
     int core;
-    int alone;
     int last;
     int32_t event_status;
     process_t *dead;
@@ -1106,24 +1085,11 @@ void terminate_current_process(int32_t signo)
     }
     ptrace_event(PTRACE_EVENT_EXIT, (uint32_t)event_status);
     signal_exit_begin();
-    alone = current_proc->tg->live == 1;
-
-    if (alone) {
-        terminate_release_session(pid);
-    }
-
     last = proc_exit_cleanup(event_status);
     arch_irq_disable();
 
     if (!last) {
-        for (;;) {
-            arch_irq_disable();
-            schedule();
-            idle_wait_irq_off();
-        }
-    }
-    if (!alone) {
-        terminate_release_session(pid);
+        proc_task_dead();
     }
 
     if (is_init) {
@@ -1138,17 +1104,18 @@ void terminate_current_process(int32_t signo)
         dead = current_proc;
         init_pid = 0;
         sched_adopt(proc_idle);
-        free_process(dead);
+        if (proc_ended(dead->tg->leader)) {
+            proc_release(dead->tg->leader);
+        }
+        proc_ref_put(dead); /* the processor's, which no switch drops here */
 
         shell_reset_input();
 
         sched_disable();
 
         arch_run_on_stack((uintptr_t)stack + KERNEL_STACK_SIZE, shell_loop);
-    } else {
-        schedule();
-        k_panic("a dying process was scheduled again");
     }
+    proc_task_dead();
 }
 
 /**
@@ -1490,14 +1457,11 @@ static process_t *test_process(page_dir_t *dir, void (*entry)(void))
     return p;
 }
 
-/** Give back a process of `test_process` that will not run again, and its
- * stack. A NULL `p` is ignored. */
+/** Give back a process of `test_process` that will not run again, and with
+ * it its stack. A NULL `p` is ignored. */
 static void test_process_free(process_t *p)
 {
-    if (p) {
-        kstack_free(p->kernel_stack);
-        free_process(p);
-    }
+    free_process(p);
 }
 
 /* Context-switch test state, shared between the two cooperating processes. */

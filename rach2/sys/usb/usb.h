@@ -81,8 +81,8 @@ void usb_serve_idle(void);
 
 /**
  * Look, while the stack rests, for what a lost interrupt left, and wake the
- * USB thread when there is something, or when the keyboards are to show
- * other LEDs. Nothing is drained and no device is stepped.
+ * USB thread when there is something. Nothing is drained and no device is
+ * stepped.
  *
  * Called from each tick of the boot processor and from its services' timer,
  * with interrupts off and without the big lock, and looks at the controllers
@@ -92,9 +92,10 @@ void usb_serve_idle(void);
 void usb_poll(void);
 
 /**
- * Begin and end a call of a pass's into the input layer or a class driver of
- * `usb_class_drivers`, which keep their state under the big lock: the call
- * holds it, and the rest of a pass does without it. A pass makes such calls
+ * Begin and end a call of a pass's that needs the big lock: into a class driver
+ * of `usb_class_drivers`, which keeps its state under it, or to add an input
+ * device or take one away. The call holds it, and the rest of a pass, a
+ * keyboard's report among it, does without it. A pass makes such calls
  * one after another, none inside another, with no spinlock held and
  * interrupts on. usb/pump gives the longest hold, and the longest wait
  * before one.

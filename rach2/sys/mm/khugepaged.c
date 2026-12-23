@@ -54,20 +54,27 @@ static int khugepaged_on(void)
 }
 
 /** The first address space on the process list that this pass has not
- * finished, with a user's count taken, or NULL when none is left. Under
- * the big lock. */
+ * finished, with a user's count taken, or NULL when none is left. */
 static struct mm *khugepaged_next(void)
 {
+    uint32_t flags, list = tasklist_read_lock();
+    struct mm *mm = NULL;
     process_t *p;
 
-    for (p = proc_list; p; p = p->next) {
-        struct mm *mm = p->mm;
-
-        if (mm && mm->dir && mm->thp_pass != _pass && mm_get_live(mm)) {
-            return mm;
+    proc_for_each(p)
+    {
+        flags = task_lock(p);
+        mm = p->mm && p->mm->dir && p->mm->thp_pass != _pass ? p->mm : NULL;
+        if (mm) {
+            mm_get(mm);
+        }
+        task_unlock(p, flags);
+        if (mm) {
+            break;
         }
     }
-    return NULL;
+    tasklist_read_unlock(list);
+    return mm;
 }
 
 /**

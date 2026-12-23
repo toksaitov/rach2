@@ -60,6 +60,7 @@
 #define LD_NOT_HELD     11 /* lockdep_assert_held failed */
 #define LD_OFF          12 /* a pool is full: the checker stops */
 #define LD_SLEEP_RCU    13 /* a sleep or sleeping lock in an RCU read section */
+#define LD_RCU_NONE     14 /* lockdep_assert_rcu_or_held failed */
 
 /* A class: the locks of one init site, or one static lock, at one
  * subclass (struct lock_class). */
@@ -917,7 +918,8 @@ static void ld_print_one(int how, struct percpu *cpu, const struct ld_report *r)
         put_at(&t, r->ip_a);
         break;
     case LD_NOT_HELD:
-        put_str(&t, "lock not held: ");
+    case LD_RCU_NONE:
+        put_str(&t, r->kind == LD_NOT_HELD ? "lock not held: " : "no read section of rcu, nor ");
         put_class(&t, r->a);
         put_at(&t, r->ip_a);
         break;
@@ -1281,20 +1283,38 @@ int lockdep_is_held(const struct lockdep_map *map)
     return held;
 }
 
-void lockdep_assert_held_map(const struct lockdep_map *map)
+/** Report at `ip`, once, as a fault of the kind `kind`, that the running
+ * context does not hold the lock of `map`, when it does not. */
+static void ld_assert_held(int kind, const struct lockdep_map *map, uintptr_t ip)
 {
-    uintptr_t ip = (uintptr_t)(const char *)__builtin_return_address(0);
     uint32_t flags;
 
     if (lockdep_is_held(map) || !ld_enter(&flags)) {
         return;
     }
     raw_spin_lock(&graph_lock);
-    if (ld_once(LD_NOT_HELD, ip, 0)) {
-        ld_report2(LD_NOT_HELD, map->cls ? map->cls - 1u : LD_NONE, LD_NONE, ip, 0);
+    if (ld_once(kind, ip, 0)) {
+        ld_report2(kind, map->cls ? map->cls - 1u : LD_NONE, LD_NONE, ip, 0);
     }
     raw_spin_unlock(&graph_lock);
     ld_leave(flags);
+}
+
+void lockdep_assert_held_map(const struct lockdep_map *map)
+{
+    ld_assert_held(LD_NOT_HELD, map, (uintptr_t)(const char *)__builtin_return_address(0));
+}
+
+void lockdep_assert_held_ip(const struct lockdep_map *map, uintptr_t ip)
+{
+    ld_assert_held(LD_NOT_HELD, map, ip);
+}
+
+void lockdep_assert_rcu_or_held_ip(const struct lockdep_map *map, uintptr_t ip)
+{
+    if (this_cpu()->lockdep_rcu == 0) {
+        ld_assert_held(LD_RCU_NONE, map, ip);
+    }
 }
 
 void bkl_assert_held_here(void)

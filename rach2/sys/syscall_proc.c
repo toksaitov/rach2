@@ -44,6 +44,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "lib/rcu.h"
 #include "fs/fuse/device.h"
 #include "fs/overlay/overlay.h"
 #include "fs/fd.h"
@@ -75,6 +76,7 @@
 #include "mm/vm.h"
 #include "lib/kuser.h"
 #include "lib/kstring.h"
+#include "lib/refcount.h"
 #include "display/fb.h"
 #include "speaker.h"
 #include "audio/audio.h"
@@ -124,9 +126,9 @@ uintptr_t kstack_alloc(void)
 }
 
 /**
- * A stack goes back when its zombie is reaped, when a fork fails after taking
- * it, when exec takes the leader's place, and when a test of the debug
- * shell's ends; the caller never runs on it.
+ * A stack goes back with the record that names it, a grace period after its
+ * last reference went (`proc_ref_put`), or at once when no record was to be
+ * had for it; the caller never runs on it.
  *
  * The boot stack is part of the kernel image and not the heap's, and is left
  * as it is. A record whose stack it is can still come here: a thread of a
@@ -227,25 +229,6 @@ void kstack_overrun_test(void)
     switch_context(from, thread);
 }
 
-/**
- * Give back the record `p` of a thread or a process that has ended: its
- * kernel stack and the record, and an address space it still has, which one
- * that ended through `proc_exit_cleanup` gave up then. A release of an
- * address space may sleep, on a file's close or its writeback, and another
- * reaper may run then, so the caller has first taken `p` off the zombies by
- * marking it `PROC_UNUSED`, which no reaper and no wait takes. A zombie may
- * still be switching away on its processor, and its stack is in use until
- * it has (`sched_wait_off_cpu`), as Linux frees a task only after its last
- * switch (kernel/exit.c:225-239).
- */
-static void proc_release(process_t *p)
-{
-    sched_wait_off_cpu(p);
-    mm_drop(p);
-    kstack_free(p->kernel_stack);
-    free_process(p);
-}
-
 /* The debug shell's loop, in kernel.c, reached when an init exits while the
  * debug shell is the supervisor (rescue mode or the no-init test image). */
 extern void shell_loop(void);
@@ -300,33 +283,58 @@ void release_fd_table(fd_table_t *table)
     }
 }
 
+/** Make `own`, a table of no sharer, the calling thread's in place of its
+ * own, which it lets go of; when that was the last hold, its descriptors are
+ * released, which may sleep. */
+static void files_replace(fd_table_t *own)
+{
+    fd_table_t *last = fd_table_replace(own, current_proc);
+
+    if (last) {
+        release_fd_table(last);
+        fd_table_delete(last);
+    }
+}
+
 void proc_files_put(process_t *p)
 {
     fd_table_t *table = p->fds;
 
-    if (table && fd_table_put(p)) {
+    if (fd_table_put(p)) {
         release_fd_table(table);
-        fd_table_delete(table);
-        p->fds = NULL;
+        fd_table_drop(p);
     }
+}
+
+/** Drop a holder's count of the directories and umask `fs`, or nothing for
+ * NULL; the last lets go of the two directories' holds, which may sleep,
+ * and frees them. */
+static void fs_put(struct fs_struct *fs)
+{
+    if (!fs || !ref_put(&fs->refs)) {
+        return;
+    }
+    vfs_dirs_put(fs);
+    kfree(fs->cwd_long);
+    kfree(fs);
+}
+
+/** Make `fs`, whose count is the caller's to give, or NULL the directories
+ * and umask of `p`, under the record's lock, and return those it had, whose
+ * count the caller drops (`fs_put`). */
+static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *was = p->fs;
+
+    p->fs = fs;
+    task_unlock(p, flags);
+    return was;
 }
 
 void proc_fs_put(process_t *p)
 {
-    struct fs_struct *fs = p->fs;
-
-    if (!fs) {
-        return;
-    }
-    if (fs->refs == 1) {
-        vfs_cwd_clear(p);
-        vfs_root_clear(p);
-        kfree(fs->cwd_long);
-        kfree(fs);
-    } else {
-        fs->refs--;
-    }
-    p->fs = NULL;
+    fs_put(fs_exchange(p, NULL));
 }
 
 /**
@@ -376,10 +384,10 @@ static fd_table_t *files_copy(fd_table_t *src)
  * from an interrupt as well. The shell's resume disables the scheduler, so
  * anything left runnable or holding a lock then would run no further, and
  * the next program would wait on it forever. A zombie is reaped as `wait`
- * reaps one, taken off the zombies before its release, which may sleep
- * (`proc_release`), and the walk starts again after each, since the list
- * may have changed while it slept. Kernel threads and the idle record are
- * not user processes and stay, a kernel thread being one that
+ * reaps one, taken off the zombies under the list lock before its release,
+ * which may sleep (`proc_release`), and the walk starts again after each,
+ * since the list may have changed while it slept. Kernel threads and the
+ * idle record are not user processes and stay, a kernel thread being one that
  * `proc_is_kthread` names, even while it is marked in a call. A user
  * process that has given up its address space in the call that ends it
  * (`proc_exit_cleanup`) may be asleep there, in a file's release, and is
@@ -397,13 +405,15 @@ static void proc_end_others(void)
     for (;;) {
         process_t *p;
         int alive = 0;
+        uint32_t flags = tasklist_write_lock();
 
-        for (p = proc_list; p; p = p->next) {
+        proc_for_each(p)
+        {
             if (p->tg == current_proc->tg || p == proc_idle) {
                 continue;
             }
             if (p->state == PROC_ZOMBIE) {
-                if (p->pid == p->tgid && p->tg->live != 0) {
+                if (p->pid == p->tgid && !proc_ended(p)) {
                     alive++; /* a leader waits for the rest of its threads */
                     continue;
                 }
@@ -418,6 +428,9 @@ static void proc_end_others(void)
         }
         if (p) {
             p->state = PROC_UNUSED;
+        }
+        tasklist_write_unlock(flags);
+        if (p) {
             proc_release(p);
             continue;
         }
@@ -429,39 +442,17 @@ static void proc_end_others(void)
     }
 }
 
-/**
- * What a process's end releases beyond its threads: the framebuffer it owns,
- * the console its session leads, hung up (`tty_vhangup_session`), and the
- * pty slaves that session controls, each after SIGHUP to its foreground
- * group (`tty_disassociate`), so a later session can claim them. The
- * console goes before the process is published as a zombie while the
- * teardown runs with interrupts on;
- * otherwise the console's interrupt-side drain (sys/tty/tty.c) keeps draining
- * COM1 against the vanishing session, dropping a ^C/^Z and stealing bytes
- * the kernel debug shell should read. shell_reset_input on the init path
- * releases the console again, which changes nothing.
- */
-static void exit_release_session(void)
+/** The three parts change nothing when the process has none of them. The
+ * console goes first of the terminals, since its interrupt-side drain
+ * (sys/tty/tty.c) would keep taking COM1's bytes for the ending session, a
+ * ^C among them, that the kernel's debug shell should read. */
+void proc_session_end(void)
 {
     fb_release_if_owner(current_proc->tgid);
     if (tty_console_owned_by_leader((int)current_proc->sid, (int)current_proc->tgid)) {
         tty_vhangup_session(&console_tty);
     }
     pty_release_leader((int)current_proc->sid, (int)current_proc->tgid);
-}
-
-/**
- * Leave the processor for good: the record of a thread that has ended is
- * never selected again, and a thread that is not its process's last is
- * freed by another's return to user mode.
- */
-static void __attribute__((noreturn)) exit_schedule_away(void)
-{
-    for (;;) {
-        arch_irq_disable();
-        schedule();
-        idle_wait_irq_off();
-    }
 }
 
 /**
@@ -489,8 +480,9 @@ static void sig_group_end(struct tgroup *tg, int32_t code, int self_too)
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == tg && (self_too || t != current_proc)) {
+    tgroup_for_each(t, tg)
+    {
+        if (self_too || t != current_proc) {
             sig_post_own(t, SIGKILL, &info);
         }
     }
@@ -512,9 +504,10 @@ void proc_group_exit(int32_t code)
  * leaves. The last one releases the process's session, reparents the
  * children to init, publishes the zombie and wakes its parent, then
  * reschedules. Every thread gives up its address space and its descriptors
- * at its end (`proc_exit_cleanup`); its record and kernel stack go when it
- * is reaped. A real init's exit is fatal (panic_init_died); an init exiting
- * under the debug shell returns to it.
+ * at its end (`proc_exit_cleanup`); its record goes when it is reaped, or at
+ * its end when no wait reports it, and its kernel stack with the record. A
+ * real init's exit is fatal (panic_init_died); an init exiting under the
+ * debug shell returns to it.
  *
  * The plain status line goes out only where the debug shell is the supervisor.
  * There it is how a person, and the harness in its no-token mode, read a
@@ -537,8 +530,9 @@ void proc_group_exit(int32_t code)
  * An init exiting under the debug shell first ends every other user process
  * through `proc_end_others`, then returns without scheduling: a child left
  * runnable would take the processor, and the exited init, a zombie, would
- * never be picked again to make the return. Its record is freed and replaced
- * by the idle record with interrupts off, since an interrupt handler between
+ * never be picked again to make the return. Its leader's record, which
+ * nobody else reaps, is freed after the idle record has taken the place of
+ * this thread's with interrupts off, since an interrupt handler between
  * the two would count its entry in the freed record, and the shell's command
  * line and stdin-wait state are cleared in the same window, so a keyboard
  * interrupt cannot append to a stale command buffer or find a stale stdin
@@ -555,7 +549,6 @@ int32_t exit_current(int32_t code)
 {
     int status;
     bool is_init;
-    int alone;
     uint32_t exiting_pid;
     process_t *dead;
 
@@ -567,18 +560,11 @@ int32_t exit_current(int32_t code)
     signal_exit_begin();
     exiting_pid = current_proc->tgid;
     is_init = (exiting_pid == init_pid && init_pid != 0);
-    alone = current_proc->tg->live == 1;
-    if (alone) {
-        exit_release_session();
-        if (is_init && debug_shell_is_home) {
-            proc_end_others();
-        }
+    if (is_init && debug_shell_is_home && current_proc->tg->live == 1) {
+        proc_end_others();
     }
     if (!proc_exit_cleanup(code)) {
-        exit_schedule_away();
-    }
-    if (!alone) {
-        exit_release_session();
+        proc_task_dead();
     }
     if (current_proc->tg->exiting) {
         code = current_proc->tg->exit_code;
@@ -603,7 +589,7 @@ int32_t exit_current(int32_t code)
     }
 
     if (!is_init) {
-        exit_schedule_away();
+        proc_task_dead();
     }
 
     init_end_line(exiting_pid, code);
@@ -615,7 +601,10 @@ int32_t exit_current(int32_t code)
     dead = current_proc;
     init_pid = 0;
     sched_adopt(proc_idle);
-    free_process(dead);
+    if (proc_ended(dead->tg->leader)) {
+        proc_release(dead->tg->leader);
+    }
+    proc_ref_put(dead); /* the processor's, which no switch drops here */
 
     shell_reset_input();
     arch_irq_enable();
@@ -730,33 +719,59 @@ static int exec_held_read(const struct open_file *ofd, void *dst, uint32_t count
     return got;
 }
 
-/**
- * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
- * page's offset, which is what the loader reads of a segment, comes from the
- * file page cache when it has it, and is kept there when it has not, so a
- * program started again reads no page of its text from the disk. The count
- * read, or a negative value; a failed read of a mount is -1 and leaves its
- * error in `f->err`.
- */
-static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
+/** `exec_file_read` of a file that needs the big lock, which the caller
+ * holds. */
+static int exec_file_read_locked(struct exec_file *f, void *dst, uint32_t count, uint32_t off)
 {
-    struct exec_file *f = ctx;
-    int page = count == PAGE_SIZE && off % PAGE_SIZE == 0;
-    uint32_t epoch;
-    int32_t got;
-
     if (f->held != NULL) {
         return exec_held_read(f->held, dst, count, off);
     }
     if (f->ref.mnt == NULL) {
         return krffs_read(f->path, (char *)dst, count, off);
     }
-    epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    return vfs_read(f->ref.mnt, f->handle, dst, count, off);
+}
+
+/** Whether a read of `f` runs without the big lock: that of a mount whose
+ * type sets `reads_unlocked`, as `filemap_reads_unlocked` judges a fault's. */
+static int exec_reads_unlocked(const struct exec_file *f)
+{
+    const struct vfs_type *t;
+
+    if (f->held != NULL || f->ref.mnt == NULL) {
+        return 0;
+    }
+    t = vfs_mount_base(f->ref.mnt)->type;
+    return t->reads_unlocked && !t->ns_serialised;
+}
+
+/**
+ * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
+ * page's offset, which is what the loader reads of a segment, comes from the
+ * file page cache when it has it, and is kept there when it has not, so a
+ * program started again reads no page of its text from the disk. The count
+ * read, or a negative value; a failed read of a mount is -1 and leaves its
+ * error in `f->err`. The caller need not hold the big lock; a file that needs
+ * it is read under it.
+ */
+static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
+{
+    struct exec_file *f = ctx;
+    int page = f->ref.mnt != NULL && count == PAGE_SIZE && off % PAGE_SIZE == 0;
+    uint32_t epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    int32_t got;
+
     if (page && filecache_read_node(f->ref.mnt, f->ref.node, off / PAGE_SIZE, dst)) {
         return (int)count;
     }
-    got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
-    if (got < 0) {
+    if (exec_reads_unlocked(f)) {
+        got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
+    } else {
+        bkl_enter();
+        got = exec_file_read_locked(f, dst, count, off);
+        bkl_exit();
+    }
+    if (got < 0 && f->ref.mnt != NULL) {
         f->err = got;
         return -1;
     }
@@ -850,12 +865,10 @@ struct exec_state {
     struct mm *mm; /* the new image's address space until it commits */
     uint32_t argc;
     uint32_t envc;
-    uint32_t euid; /* the ids the new image runs with */
-    uint32_t egid;
-    /* Its permitted, effective and ambient sets (`exec_ids`). */
-    uint32_t cap_prm[2];
-    uint32_t cap_eff[2];
-    uint32_t cap_amb[2];
+    /* The credentials the new image runs with, a copy of the caller's in
+     * which `exec_ids` sets the effective ids and the permitted, effective
+     * and ambient sets; the caller's until it commits. */
+    struct cred *cred;
     int regains; /* its permitted set has one its caller's lacks */
     /* A set-id bit applies or the set would grow, which clears the persona's
      * PER_CLEAR_ON_SETID flags whether or not the exec is unsafe. */
@@ -897,7 +910,8 @@ struct exec_state {
  * address space of an image that did not commit, the references to the
  * files the images map, which their regions hold on their own, the
  * storage of a descriptor table it did not install, which holds no
- * references, the hold on CLONE_FS, and the workspace itself. */
+ * references, the hold on CLONE_FS, the credentials of an image that did not
+ * commit, and the workspace itself. */
 static void exec_release(void)
 {
     struct exec_state *s = current_proc->exec_ws;
@@ -918,6 +932,7 @@ static void exec_release(void)
         fd_table_delete(s->files);
     }
     path_buf_put(s->walk);
+    cred_put(s->cred);
     kfree(s);
     current_proc->exec_ws = NULL;
 }
@@ -1087,58 +1102,6 @@ static int32_t exec_shebang(struct exec_state *s, uint32_t *argc,
     return rc < 0 ? rc : 1;
 }
 
-/** What a move of `p`'s effective or file-system ids undoes: its address
- * space stops being dumpable, for every thread that shares it, and it loses
- * its parent-death signal, so the parent it had cannot signal the identity
- * it now has. */
-static void cred_undump(process_t *p)
-{
-    if (p->mm) {
-        p->mm->dumpable = 0;
-    }
-    p->pdeath_signal = 0;
-}
-
-/**
- * The end of every call that sets user or group ids, past its early return
- * for one that changes nothing: a new credential identity
- * (`proc_cred_commit`), as Linux's `commit_creds` installs, and what a move
- * of the effective ids undoes, as `commit_creds` undoes
- * it: when `p`'s effective uid or gid is no longer `old_euid` or `old_egid`,
- * what `cred_undump` takes away.
- */
-static void cred_moved(process_t *p, uint32_t old_euid, uint32_t old_egid)
-{
-    proc_cred_commit(p);
-    if (p->euid != old_euid || p->egid != old_egid) {
-        cred_undump(p);
-    }
-}
-
-/**
- * Make `p`'s file-system user id its effective one again, as Linux does in
- * every call that sets user ids, whether or not the call moved the effective
- * id. An id setfsuid had set apart moves by that, which undoes what a move
- * of the effective id does (`cred_undump`).
- */
-static void fsuid_follow(process_t *p)
-{
-    if ((p->fs_own & PROC_FSUID_OWN) && p->fsuid != p->euid) {
-        cred_undump(p);
-    }
-    p->fs_own &= ~PROC_FSUID_OWN;
-}
-
-/** `fsuid_follow` for the file-system group id, in every call that sets
- * group ids. */
-static void fsgid_follow(process_t *p)
-{
-    if ((p->fs_own & PROC_FSGID_OWN) && p->fsgid != p->egid) {
-        cred_undump(p);
-    }
-    p->fs_own &= ~PROC_FSGID_OWN;
-}
-
 /** Whether the kernel's user id `uid` is root in the caller's user
  * namespace. */
 static int uid_is_root(uint32_t uid)
@@ -1147,8 +1110,8 @@ static int uid_is_root(uint32_t uid)
 }
 
 /**
- * Move `p`'s capabilities with a change of its user ids from `old_r`,
- * `old_e` and `old_s`, the real, effective and saved ones, as Linux's
+ * Move the capabilities of the copy `c` with a change of its user ids from
+ * those of `old`, the real, effective and saved ones, as Linux's
  * `cap_emulate_setxuid` does unless SECBIT_NO_SETUID_FIXUP is set, so that
  * a program written for the uid alone gains and loses privilege with it.
  * When ids of which one was root all leave it, the permitted and effective
@@ -1158,63 +1121,94 @@ static int uid_is_root(uint32_t uid)
  * empties the effective set, and one that comes to root from another makes
  * it the permitted set.
  */
-static void caps_fix_setuid(process_t *p, uint32_t old_r, uint32_t old_e, uint32_t old_s)
+static void caps_fix_setuid(struct cred *c, const struct cred *old)
 {
-    int had = uid_is_root(old_r) || uid_is_root(old_e) || uid_is_root(old_s);
-    int has = uid_is_root(p->ruid) || uid_is_root(p->euid) || uid_is_root(p->suid);
+    int had = uid_is_root(old->ruid) || uid_is_root(old->euid) || uid_is_root(old->suid);
+    int has = uid_is_root(c->ruid) || uid_is_root(c->euid) || uid_is_root(c->suid);
     uint32_t i;
 
-    if (!p->caps_own) {
+    if (!c->caps_own) {
         /* The sets the old effective id gave (`cap_word`), since the ids
          * have moved already. */
         for (i = 0; i < 2; i++) {
-            p->cap_prm[i] = p->cap_eff[i] = uid_is_root(old_e) ? CAP_FULL_WORD(i) : 0u;
+            c->cap_prm[i] = c->cap_eff[i] = uid_is_root(old->euid) ? CAP_FULL_WORD(i) : 0u;
         }
-        p->caps_own = 1;
+        c->caps_own = 1;
     }
-    if (p->securebits & SECBIT_NO_SETUID_FIXUP) {
+    if (c->securebits & SECBIT_NO_SETUID_FIXUP) {
         return;
     }
     for (i = 0; i < 2; i++) {
         if (had && !has) {
-            if (!(p->securebits & SECBIT_KEEP_CAPS)) {
-                p->cap_prm[i] = 0;
-                p->cap_eff[i] = 0;
+            if (!(c->securebits & SECBIT_KEEP_CAPS)) {
+                c->cap_prm[i] = 0;
+                c->cap_eff[i] = 0;
             }
-            p->cap_amb[i] = 0;
+            c->cap_amb[i] = 0;
         }
-        if (uid_is_root(old_e) && !uid_is_root(p->euid)) {
-            p->cap_eff[i] = 0;
+        if (uid_is_root(old->euid) && !uid_is_root(c->euid)) {
+            c->cap_eff[i] = 0;
         }
-        if (!uid_is_root(old_e) && uid_is_root(p->euid)) {
-            p->cap_eff[i] = p->cap_prm[i];
+        if (!uid_is_root(old->euid) && uid_is_root(c->euid)) {
+            c->cap_eff[i] = c->cap_prm[i];
         }
     }
 }
 
 /**
- * Move `p`'s effective set with a change of its file-system user id from
- * `old` to `uid`, as Linux's `cap_task_fix_setuid` does for setfsuid unless
- * SECBIT_NO_SETUID_FIXUP is set: from root the capabilities of CAP_FS_SET
- * leave it, and to root those of them the permitted set has come back.
+ * Move the effective set of the copy `c` with a change of its file-system
+ * user id from `old` to `uid`, as Linux's `cap_task_fix_setuid` does for
+ * setfsuid unless SECBIT_NO_SETUID_FIXUP is set: from root the capabilities
+ * of CAP_FS_SET leave it, and to root those of them the permitted set has
+ * come back.
  */
-static void caps_fix_setfsuid(process_t *p, uint32_t old, uint32_t uid)
+static void caps_fix_setfsuid(struct cred *c, uint32_t old, uint32_t uid)
 {
     static const uint32_t fs[2] = {CAP_FS_WORD0, CAP_FS_WORD1};
     uint32_t i;
 
-    cap_own(p);
-    if (p->securebits & SECBIT_NO_SETUID_FIXUP) {
+    cap_own(c);
+    if (c->securebits & SECBIT_NO_SETUID_FIXUP) {
         return;
     }
     for (i = 0; i < 2; i++) {
         if (uid_is_root(old) && !uid_is_root(uid)) {
-            p->cap_eff[i] &= ~fs[i];
+            c->cap_eff[i] &= ~fs[i];
         }
         if (!uid_is_root(old) && uid_is_root(uid)) {
-            p->cap_eff[i] |= fs[i] & p->cap_prm[i];
+            c->cap_eff[i] |= fs[i] & c->cap_prm[i];
         }
     }
+}
+
+/**
+ * The end of every call that sets user ids, past its early return for one
+ * that changes nothing: the calling thread takes the copy `c`, whose real,
+ * effective and saved user ids the call has set. Its file-system user id is
+ * the effective one again, as Linux makes it in each of them whether or not
+ * the call moved the effective id, and its capabilities move with the ids
+ * (`caps_fix_setuid`). 0, or -ENOMEM with nothing changed when the real
+ * user's count of records has no room.
+ */
+static long uids_commit(struct cred *c)
+{
+    if (proc_charge_user(current_proc, c->ruid) != 0) {
+        cred_put(c);
+        return -ENOMEM;
+    }
+    c->fs_own &= ~PROC_FSUID_OWN;
+    caps_fix_setuid(c, current_proc->cred);
+    cred_commit(c);
+    return 0;
+}
+
+/** `uids_commit` for the calls that set group ids: the file-system group id
+ * follows the effective one, and the capabilities stay as they are. */
+static long gids_commit(struct cred *c)
+{
+    c->fs_own &= ~PROC_FSGID_OWN;
+    cred_commit(c);
+    return 0;
 }
 
 /** Whether the caller holds `cap`, CAP_SETUID or CAP_SETGID, in its user
@@ -1269,7 +1263,7 @@ static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_m
 {
     const process_t *p = current_proc;
     int moved = ids_moved || grew;
-    int apart = p->euid != p->ruid || p->egid != p->rgid;
+    int apart = p->cred->euid != p->cred->ruid || p->cred->egid != p->cred->rgid;
 
     mm->dumpable = apart || moved || unreadable ? 0u : 1u;
     if (secure || moved) {
@@ -1786,8 +1780,9 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * allows; one more, as a chain that loops reaches, is -ELOOP once its
  * interpreter is open. A script execveat reached through a close-on-exec
  * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
- * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
- * error of the open or the read.
+ * BINPRM_FLAGS_PATH_INACCESSIBLE has it. The caller need not hold the big
+ * lock, which the change of one file for the other takes. 0, -ENOEXEC,
+ * -ENOENT, -ELOOP, or an error of the open or the read.
  */
 static int32_t exec_script(struct exec_state *s)
 {
@@ -1807,8 +1802,6 @@ static int32_t exec_script(struct exec_state *s)
         if (rc == 0 && s->prog.err) {
             rc = s->prog.err; /* the line's read failed: no script, no ENOEXEC */
         }
-        exec_file_close(&s->prog);
-        mm_exe_close(s->mm);
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOEXEC;
         }
@@ -1817,7 +1810,11 @@ static int32_t exec_script(struct exec_state *s)
         }
         s->id.mode = 0;
         k_memset(&s->id.cap, 0, sizeof(s->id.cap));
+        bkl_enter();
+        exec_file_close(&s->prog);
+        mm_exe_close(s->mm);
         rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
+        bkl_exit();
         if (rc != 0) {
             return rc;
         }
@@ -1849,13 +1846,14 @@ static int exec_traced(void)
 static int exec_fs_shared(void)
 {
     const process_t *t;
-    int sharers = 0;
+    unsigned int sharers = 0;
+    uint32_t flags = tasklist_read_lock();
 
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == current_proc->tg && t->fs == current_proc->fs) {
-            sharers++;
-        }
+    tgroup_for_each(t, current_proc->tg)
+    {
+        sharers += t->fs == current_proc->fs;
     }
+    tasklist_read_unlock(flags);
     return current_proc->fs->refs > sharers;
 }
 
@@ -1870,18 +1868,20 @@ static int exec_fs_shared(void)
 static int exec_permitted(struct exec_state *s, const process_t *p, int root)
 {
     const struct filecap *fc = &s->id.cap;
+    const struct cred *c = p->cred;
     int gains = 0;
     uint32_t i;
 
     for (i = 0; i < 2; i++) {
-        uint32_t bound = CAP_FULL_WORD(i) & ~p->bset_lost[i];
+        uint32_t bound = CAP_FULL_WORD(i) & ~c->bset_lost[i];
 
         if (root) {
-            s->cap_prm[i] = bound | p->cap_inh[i];
+            s->cred->cap_prm[i] = bound | c->cap_inh[i];
         } else {
-            s->cap_prm[i] = fc->held ? (bound & fc->prm[i]) | (p->cap_inh[i] & fc->inh[i]) : 0u;
+            s->cred->cap_prm[i] =
+                fc->held ? (bound & fc->prm[i]) | (c->cap_inh[i] & fc->inh[i]) : 0u;
         }
-        if (s->cap_prm[i] & ~cap_word(p, i)) {
+        if (s->cred->cap_prm[i] & ~cap_word(p, i)) {
             gains = 1;
         }
     }
@@ -1889,12 +1889,13 @@ static int exec_permitted(struct exec_state *s, const process_t *p, int root)
 }
 
 /** Whether the file's capabilities are ones its program cannot run without,
- * since its effective flag is set, and the bounding set withholds one. */
-static int exec_cap_withheld(const struct filecap *fc, const process_t *p)
+ * since its effective flag is set, and the bounding set of `c` withholds
+ * one. */
+static int exec_cap_withheld(const struct filecap *fc, const struct cred *c)
 {
     return fc->held && fc->effective &&
-           ((fc->prm[0] & p->bset_lost[0] & ~(p->cap_inh[0] & fc->inh[0])) |
-            (fc->prm[1] & p->bset_lost[1] & ~(p->cap_inh[1] & fc->inh[1]))) != 0;
+           ((fc->prm[0] & c->bset_lost[0] & ~(c->cap_inh[0] & fc->inh[0])) |
+            (fc->prm[1] & c->bset_lost[1] & ~(c->cap_inh[1] & fc->inh[1]))) != 0;
 }
 
 /**
@@ -1909,8 +1910,8 @@ static uint32_t exec_owner_ids(struct exec_state *s, const process_t *p)
     if (!ns_ids_mapped(proc_userns(p), s->id.uid, s->id.gid)) {
         mode = 0;
     }
-    s->euid = (mode & KRFFS_MODE_SUID) ? s->id.uid : p->euid;
-    s->egid = (mode & KRFFS_MODE_SGID) ? s->id.gid : p->egid;
+    s->cred->euid = (mode & KRFFS_MODE_SUID) ? s->id.uid : p->cred->euid;
+    s->cred->egid = (mode & KRFFS_MODE_SGID) ? s->id.gid : p->cred->egid;
     return mode;
 }
 
@@ -1918,23 +1919,30 @@ static uint32_t exec_owner_ids(struct exec_state *s, const process_t *p)
  * Settle an exec that applies set-id bits or grows the permitted set, as
  * `exec_ids` says: an unsafe one, whose permitted set in `s` is kept within
  * `p`'s and whose ids may go back to the real ones, gains nothing and is 0;
- * a safe one holds off CLONE_FS and is 1.
+ * a safe one holds off CLONE_FS and is 1. The tracer and the sharers of the
+ * directories are judged, and CLONE_FS held off, in one hold of the big lock.
  */
 static int exec_gain(struct exec_state *s, process_t *p)
 {
     uint32_t i;
+    int safe;
 
-    if (!p->no_new_privs && !exec_traced() && !exec_fs_shared()) {
+    bkl_enter();
+    safe = !p->no_new_privs && !exec_traced() && !exec_fs_shared();
+    if (safe) {
         s->fs_held = p->fs;
         s->fs_held->in_exec++;
+    }
+    bkl_exit();
+    if (safe) {
         return 1;
     }
     if (p->no_new_privs || !id_capable(CAP_SETUID)) {
-        s->euid = p->ruid;
-        s->egid = p->rgid;
+        s->cred->euid = p->cred->ruid;
+        s->cred->egid = p->cred->rgid;
     }
     for (i = 0; i < 2; i++) {
-        s->cap_prm[i] &= cap_word(p, i);
+        s->cred->cap_prm[i] &= cap_word(p, i);
     }
     return 0;
 }
@@ -1975,20 +1983,22 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * attach while the exec runs (`ptrace_attach`), and an exec that applies the
  * bits or grows the set holds off CLONE_FS in the threads that share its
  * directories (`fork_fs`) until its workspace goes, so the choice made here
- * holds until the image is the process's.
+ * holds until the image is the process's. The caller need not hold the big
+ * lock: only this thread changes its credentials, and `exec_gain` takes the
+ * lock for the rest.
  */
 static void exec_ids(struct exec_state *s)
 {
     process_t *p = current_proc;
     uint32_t mode = exec_owner_ids(s, p);
     const struct filecap *fc = &s->id.cap;
-    int noroot = (p->securebits & SECBIT_NOROOT) != 0;
+    int noroot = (p->cred->securebits & SECBIT_NOROOT) != 0;
     int eff_root, real_root, setid, gains, effective, beyond = 0;
     uint32_t i;
 
-    real_root = uid_is_root(p->ruid);
-    eff_root = !noroot && uid_is_root(s->euid) && (real_root || !fc->held);
-    setid = s->euid != p->ruid || s->egid != p->rgid;
+    real_root = uid_is_root(p->cred->ruid);
+    eff_root = !noroot && uid_is_root(s->cred->euid) && (real_root || !fc->held);
+    setid = s->cred->euid != p->cred->ruid || s->cred->egid != p->cred->rgid;
     gains = exec_permitted(s, p, eff_root || (!noroot && real_root));
     effective = eff_root || fc->effective;
     s->per_clear = (mode & (KRFFS_MODE_SUID | KRFFS_MODE_SGID)) != 0 || gains;
@@ -1996,10 +2006,10 @@ static void exec_ids(struct exec_state *s)
         gains = 0;
     }
     for (i = 0; i < 2; i++) {
-        s->cap_amb[i] = setid || fc->held ? 0u : p->cap_amb[i];
-        s->cap_prm[i] |= s->cap_amb[i];
-        s->cap_eff[i] = effective ? s->cap_prm[i] : s->cap_amb[i];
-        beyond |= (s->cap_prm[i] & ~s->cap_amb[i]) != 0;
+        s->cred->cap_amb[i] = setid || fc->held ? 0u : p->cred->cap_amb[i];
+        s->cred->cap_prm[i] |= s->cred->cap_amb[i];
+        s->cred->cap_eff[i] = effective ? s->cred->cap_prm[i] : s->cred->cap_amb[i];
+        beyond |= (s->cred->cap_prm[i] & ~s->cred->cap_amb[i]) != 0;
     }
     s->regains = gains;
     s->secure = setid || (!real_root && (effective || beyond));
@@ -2088,12 +2098,29 @@ static void exec_layout(struct exec_state *s)
 }
 
 /**
+ * Load the open file of `s` at `bias` above its own addresses into the new
+ * address space, as `img` then says, which takes the file's mapping over.
+ * The caller need not hold the big lock: nobody else knows the space's page
+ * tables but reclaim, which leaves a page alone while no region covers it,
+ * and the regions come later (`exec_space`). What `elf_load_image_at` returns.
+ */
+static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
+{
+    int rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, img);
+
+    s->prog.map = NULL;
+    return rc;
+}
+
+/**
  * Load the interpreter the program's PT_INTERP names into the new address
  * space, as Linux's `load_elf_interp` loads it: a position-independent one,
  * which every dynamic linker is, at the top of the range mmap places mappings
  * in, just below the image's mmap base, and one with fixed addresses at those.
  * Its own PT_INTERP is ignored. The new image starts at its entry, and `*base`,
- * AT_BASE, is the distance it was moved by.
+ * AT_BASE, is the distance it was moved by. The interpreter's file takes the
+ * program's place in `s->prog`, under the big lock, which the caller need not
+ * hold.
  *
  * The path is held to the rule execve's own is (`canonicalize_named`), in
  * the one walk of the open: one that names a directory by its end must
@@ -2115,7 +2142,10 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (rc < 0) {
         return rc;
     }
+    bkl_enter();
+    exec_file_close(&s->prog);
     rc = exec_open(&s->prog, s->layout.interp, end, EXEC_WALK, NULL, s->mm);
+    bkl_exit();
     if (rc != 0) {
         return rc;
     }
@@ -2135,12 +2165,10 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (s->ilayout.lo + bias < s->img.image_end && s->ilayout.hi + bias > s->img.segs[0].start) {
         return -ENOMEM;
     }
-    rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, &s->iimg);
-    s->prog.map = NULL;
+    rc = exec_load(s, bias, &s->iimg);
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ELIBBAD);
     }
-    exec_file_close(&s->prog);
     s->entry = s->iimg.entry;
     *base = bias;
     return 0;
@@ -2151,6 +2179,66 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
 typedef char
     mm_auxv_holds_uimage[sizeof(((struct mm *)0)->auxv) == sizeof(((struct uimage *)0)->auxv) ? 1
                                                                                               : -1];
+
+/**
+ * Whether the overcommit policy takes the charges of the new image in `s`,
+ * which its regions have made: the committed memory must fit once the
+ * caller's image goes, whose charges go with it unless another process
+ * shares the address space, as Linux's exec drops the old mm before it maps
+ * the new image's segments (exec_mmap). 0, or -ENOMEM.
+ */
+static int exec_commit_check(const struct exec_state *s)
+{
+    const struct mm *old = current_proc->mm;
+    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
+
+    return commit_check(&s->mm->vm, 0, -leaving);
+}
+
+/**
+ * Give the new image's address space its regions, those of the image and its
+ * dynamic linker, the vDSO's and the stack's, write the stack as `aux` and the
+ * 16 random bytes `random16` have it, and map it. The caller holds the space's
+ * regions' lock to write and need not hold the big lock: nobody else reaches
+ * the space but reclaim, which finds a page of it by the reverse map and tries
+ * that lock first. 0, or -ENOMEM.
+ */
+static int32_t exec_space(struct exec_state *s, struct uimage_aux *aux, const uint8_t random16[16])
+{
+    uintptr_t bottom = uimage_bottom(&s->args);
+    uintptr_t vdso_at = s->mmap_base + PAGE_SIZE;
+    unsigned long limit = current_proc->rlim[RLIM_STACK].cur;
+    uintptr_t window, base;
+    int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
+    intptr_t ehdr = 0;
+
+    if (s->secure && limit > RLIM_STACK_DEFAULT) {
+        limit = RLIM_STACK_DEFAULT;
+    }
+    window = exec_stack_span(s->stack_top, s->mmap_base, bottom, limit, &base);
+    if (elf_setup_vmas(&s->mm->vm, &s->img, s->img.image_end + s->heap_shift,
+                       s->stack_top - PAGE_SIZE, window, s->mmap_base) != 0 ||
+        (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
+        (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
+        (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
+        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur) {
+        return -ENOMEM;
+    }
+    aux->sysinfo_ehdr = (uintptr_t)ehdr;
+    aux->hwcap = arch_hwcap();
+#if ELF_IA32
+    if (s->compat) {
+        aux->sysinfo = ehdr != 0 ? vdso32_vsyscall_at((uintptr_t)ehdr) : 0;
+    }
+#endif
+    s->mm->compat = (uint32_t)s->compat;
+    s->mm->vdso = (uintptr_t)ehdr;
+    if (uimage_write(&s->args, s->argc, s->envc, &s->img, random16, aux) != 0 ||
+        uimage_map(&s->args, s->mm->dir) != 0) {
+        return -ENOMEM;
+    }
+    return 0;
+}
 
 /**
  * Build the new image in `s`'s address space of its own while the caller's
@@ -2169,36 +2257,16 @@ typedef char
  * keeps it until `exec_release`. The stack may grow to the soft RLIMIT_STACK,
  * lowered to 8 MiB for an image that runs with ids its caller lacks, and the
  * regions may cover no more than RLIMIT_AS. The caller's image is untouched, so
- * every failure is an error execve returns. 0, -ENOEXEC, -ENOMEM, -EIO, or an
- * error of `exec_interp` or of a mount's read.
+ * every failure is an error execve returns. The caller need not hold the big
+ * lock. The file read last stays open in `s->prog`. 0, -ENOEXEC, -ENOMEM, -EIO,
+ * or an error of `exec_interp` or of a mount's read.
  */
-/**
- * Whether the overcommit policy takes the charges of the new image in `s`,
- * which its regions have made: the committed memory must fit once the
- * caller's image goes, whose charges go with it unless another process
- * shares the address space, as Linux's exec drops the old mm before it maps
- * the new image's segments (exec_mmap). 0, or -ENOMEM.
- */
-static int exec_commit_check(const struct exec_state *s)
-{
-    const struct mm *old = current_proc->mm;
-    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
-
-    return commit_check(&s->mm->vm, 0, -leaving);
-}
-
 static int32_t exec_build(struct exec_state *s)
 {
     struct uimage_aux aux;
     uintptr_t bias = 0;
-    uintptr_t bottom = uimage_bottom(&s->args);
-    uintptr_t vdso_at = s->mmap_base + PAGE_SIZE;
-    unsigned long limit = current_proc->rlim[RLIM_STACK].cur;
-    uintptr_t window, base;
     uintptr_t dyn_floor = ELF_ET_DYN_BASE;
-    int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
     uint8_t random16[16];
-    intptr_t ehdr = 0;
     int32_t rc;
 
     k_memset(&aux, 0, sizeof(aux));
@@ -2210,13 +2278,11 @@ static int32_t exec_build(struct exec_state *s)
     if (s->layout.type == ET_DYN && s->layout.lo < dyn_floor) {
         bias = s->dyn_base - s->layout.lo;
     }
-    rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, &s->img);
-    s->prog.map = NULL;
+    rc = exec_load(s, bias, &s->img);
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ENOEXEC);
     }
     s->unreadable = !s->prog.readable;
-    exec_file_close(&s->prog);
     s->entry = s->img.entry;
     aux.base = 0;
     if (s->layout.interp[0] != '\0') {
@@ -2225,36 +2291,17 @@ static int32_t exec_build(struct exec_state *s)
             return rc;
         }
     }
-    if (s->secure && limit > RLIM_STACK_DEFAULT) {
-        limit = RLIM_STACK_DEFAULT;
-    }
-    window = exec_stack_span(s->stack_top, s->mmap_base, bottom, limit, &base);
-    if (elf_setup_vmas(&s->mm->vm, &s->img, s->img.image_end + s->heap_shift,
-                       s->stack_top - PAGE_SIZE, window, s->mmap_base) != 0 ||
-        (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
-        (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
-        (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
-        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur || exec_commit_check(s) != 0) {
-        return -ENOMEM;
-    }
-    aux.sysinfo_ehdr = (uintptr_t)ehdr;
-    aux.hwcap = arch_hwcap();
-#if ELF_IA32
-    if (s->compat) {
-        aux.sysinfo = ehdr != 0 ? vdso32_vsyscall_at((uintptr_t)ehdr) : 0;
-    }
-#endif
-    s->mm->compat = (uint32_t)s->compat;
-    s->mm->vdso = (uintptr_t)ehdr;
-    aux.uid = current_proc->ruid;
-    aux.euid = s->euid;
-    aux.gid = current_proc->rgid;
-    aux.egid = s->egid;
+    aux.uid = current_proc->cred->ruid;
+    aux.euid = s->cred->euid;
+    aux.gid = current_proc->cred->rgid;
+    aux.egid = s->cred->egid;
     aux.secure = s->secure;
     krandom_bytes(random16, 16);
-    if (uimage_write(&s->args, s->argc, s->envc, &s->img, random16, &aux) != 0 ||
-        uimage_map(&s->args, s->mm->dir) != 0) {
-        return -ENOMEM;
+    mmap_write_lock(s->mm);
+    rc = exec_space(s, &aux, random16);
+    mmap_unlock(s->mm);
+    if (rc != 0) {
+        return rc;
     }
     s->mm->arg_start = s->args.arg_start;
     s->mm->arg_end = s->args.env_start;
@@ -2273,36 +2320,46 @@ static int32_t exec_build(struct exec_state *s)
     return 0;
 }
 
-/** Whether the execve in the group `arg` is the group's only live
- * thread, or SIGKILL is pending for its caller. */
+/** Whether every thread of the group `arg` but the current one, which is in
+ * execve, has ended, or SIGKILL is pending for the caller. A thread has ended
+ * when its record has gone or is a zombie, the leader's until the exec takes
+ * its place and a traced thread's until its tracer's wait, or is
+ * PROC_UNUSED, taken by that wait, since the record of a fork under way has
+ * its maker beside it; one that has only left the count `live` may still be
+ * releasing what it held. */
 static int exec_alone(void *arg)
 {
     const struct tgroup *tg = arg;
+    const process_t *t;
+    uint32_t flags = sig_irq_save();
+    int alone = 1;
 
-    return tg->live == 1 || ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    tgroup_for_each(t, tg)
+    {
+        alone = alone && (t == current_proc || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED);
+    }
+    sig_irq_restore(flags);
+    return alone || ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
 /**
  * Give the current thread the place of its process's leader, whose record,
  * that of a thread that has ended, goes: the thread takes the leader's id,
- * which is the process id, with what the process keeps in the leader's
- * record, its alarm and its stop or continue report, as Linux's `de_thread`
- * exchanges the two ids.
+ * which is the process id, and leads (`proc_exchange_pids`), with what the
+ * process keeps in the leader's record, its alarm and its stop or continue
+ * report, as Linux's `de_thread` exchanges the two ids. A tracer of the old
+ * leader alone is woken, since no wait of its reports that thread any more
+ * (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
-    struct tgroup *tg = current_proc->tg;
-    process_t *old = tg->leader;
+    process_t *old = current_proc->tg->leader;
 
     proc_exchange_pids(current_proc, old);
+    ptrace_dropped(old);
     proc_alarm_take(current_proc, old);
     current_proc->jc_status = old->jc_status;
-    tg->leader = current_proc;
-    sched_wait_off_cpu(old);
-    proc_thread_fold(old);
-    mm_drop(old);
-    kstack_free(old->kernel_stack);
-    free_process(old);
+    proc_release(old);
 }
 
 /**
@@ -2328,26 +2385,38 @@ static int32_t exec_one_thread(void)
     struct tgroup *tg = current_proc->tg;
     struct k_siginfo info;
     process_t *t;
+    uint32_t flags;
 
     if (tg->exiting || tg->exec_task != NULL) {
         return -EAGAIN;
     }
-    if (tg->live > 1) {
-        tg->exec_task = current_proc;
-        k_memset(&info, 0, sizeof(info));
-        info.code = SI_KERNEL;
-        for (t = proc_list; t; t = t->next) {
-            if (t->tg == tg && t != current_proc && t->state != PROC_ZOMBIE) {
-                sig_post_own(t, SIGKILL, &info);
-            }
-        }
-        (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
-        tg->exec_task = NULL;
-        if ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) {
-            return -EAGAIN;
+    k_memset(&info, 0, sizeof(info));
+    info.code = SI_KERNEL;
+    flags = sig_irq_save();
+    tg->exec_task = current_proc;
+    tgroup_for_each(t, tg)
+    {
+        if (t != current_proc && t->state != PROC_ZOMBIE) {
+            sig_post_own(t, SIGKILL, &info);
         }
     }
-    return 0;
+    sig_irq_restore(flags);
+    (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
+    tg->exec_task = NULL;
+    return ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0 ? -EAGAIN : 0;
+}
+
+/**
+ * Whether the program of `s` was to gain rights (`exec_gain`) and the caller
+ * has no_new_privs since: another thread of the process gave it that with a
+ * filter of its own (seccomp(2), SECCOMP_FILTER_FLAG_TSYNC) while the image was
+ * built, and the program must not have its rights under such a filter. Asked
+ * once `exec_one_thread` has ended the other threads, so that no filter can
+ * follow. Linux makes that seccomp wait for the exec, by cred_guard_mutex.
+ */
+static int exec_gain_lost(const struct exec_state *s)
+{
+    return s->fs_held != NULL && current_proc->no_new_privs;
 }
 
 /**
@@ -2401,8 +2470,7 @@ static void exec_files(struct exec_state *s)
     }
     files_take(own);
     s->files = NULL;
-    proc_files_put(current_proc);
-    fd_table_join(own, current_proc);
+    files_replace(own);
 }
 
 /**
@@ -2438,8 +2506,9 @@ static void exec_files(struct exec_state *s)
 static void exec_commit(isr_params_t *params, struct exec_state *s)
 {
     struct mm *old = current_proc->mm;
-    int ids_moved = current_proc->euid != s->euid || current_proc->egid != s->egid ||
-                    proc_fsuid(current_proc) != s->euid || proc_fsgid(current_proc) != s->egid;
+    int ids_moved = current_proc->cred->euid != s->cred->euid ||
+                    current_proc->cred->egid != s->cred->egid || current_fsuid() != s->cred->euid ||
+                    current_fsgid() != s->cred->egid;
     uint32_t sig_flags;
     int sig;
 
@@ -2454,17 +2523,13 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     proc_exec_generation(current_proc);
     exec_files(s);
     close_cloexec_fds();
-    current_proc->euid = s->euid;
-    current_proc->egid = s->egid;
-    current_proc->suid = s->euid;
-    current_proc->sgid = s->egid;
-    current_proc->fs_own = 0;
-    k_memcpy(current_proc->cap_prm, s->cap_prm, sizeof(s->cap_prm));
-    k_memcpy(current_proc->cap_eff, s->cap_eff, sizeof(s->cap_eff));
-    k_memcpy(current_proc->cap_amb, s->cap_amb, sizeof(s->cap_amb));
-    current_proc->caps_own = 1;
-    current_proc->securebits &= ~SECBIT_KEEP_CAPS;
-    proc_cred_commit(current_proc);
+    s->cred->suid = s->cred->euid;
+    s->cred->sgid = s->cred->egid;
+    s->cred->fs_own = 0;
+    s->cred->caps_own = 1;
+    s->cred->securebits &= ~SECBIT_KEEP_CAPS;
+    cred_set(current_proc, s->cred);
+    s->cred = NULL;
     current_proc->persona = s->persona;
     exec_privileges(s->mm, s->secure, s->unreadable, ids_moved, s->regains);
     proc_set_comm(current_proc, s->script[0] ? s->script : s->path);
@@ -2492,9 +2557,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     k_memset(current_proc->debugreg, 0, sizeof(current_proc->debugreg));
     proc_work_set(current_proc, WORK_DEBUGREG);
 
-    current_proc->mm = s->mm;
-    current_proc->space_root = s->mm->space_root;
-    current_proc->page_dir = s->mm->dir;
+    (void)proc_set_mm(current_proc, s->mm);
     s->mm = NULL;
     switch_page_directory(current_proc->page_dir);
     mm_put(old);
@@ -2573,8 +2636,7 @@ int32_t proc_files_unshare(void)
     if (!own) {
         return -ENOMEM;
     }
-    proc_files_put(current_proc);
-    fd_table_join(own, current_proc);
+    files_replace(own);
     return 0;
 }
 
@@ -2601,10 +2663,8 @@ int32_t proc_fs_unshare(void)
     k_memcpy(own->cwd, was->cwd, sizeof(own->cwd));
     own->refs = 1;
     own->umask = was->umask;
-    current_proc->fs = own;
-    vfs_cwd_set(current_proc, was->cwd_mnt, was->cwd_node);
-    vfs_root_set(current_proc, was->root_mnt, was->root_node);
-    was->refs--;
+    vfs_dirs_copy(own, was);
+    fs_put(fs_exchange(current_proc, own));
     return 0;
 }
 
@@ -2708,6 +2768,37 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
 }
 
 /**
+ * Build the image of the program `s` has open in its address space: copy the
+ * strings of the call `c`, with `name` for the path when it is not NULL, go on
+ * from a `#!` script to its interpreter, choose the ids and the layout, and
+ * load it (`exec_build`). The caller need not hold the big lock, since the
+ * address space and the stack are the call's alone (`exec_space`); what needs
+ * the lock takes it: a file whose type is read under it, the change to a
+ * script's interpreter or to the dynamic linker, and the judgement of a program
+ * that gains rights (`exec_gain`). 0 or a negative errno.
+ */
+static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
+{
+    int32_t rc = exec_copy_args(s, c, name);
+
+    if (rc == 0) {
+        rc = exec_script(s);
+    }
+    if (rc == 0) {
+        rc = exec_classify(s);
+    }
+    if (rc == 0 && exec_cap_withheld(&s->id.cap, current_proc->cred)) {
+        rc = -EPERM;
+    }
+    if (rc == 0) {
+        exec_ids(s);
+        exec_layout(s);
+        rc = uimage_place(&s->args, s->argc, s->envc);
+    }
+    return rc == 0 ? exec_build(s) : rc;
+}
+
+/**
  * Replace the current process image with the program the call `c` names,
  * in the workspace `s`; the body of `sys_execve` and `sys_execveat`.
  *
@@ -2718,15 +2809,16 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * linker it names, in that address space, sets aside the storage of a
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
- * returns to the caller with its image and its descriptor table intact. The
- * vectors are of the caller's ABI, 4-byte pointers for an i386 call
- * (`exec_vec_get`). Returns 0 once the image is committed, with the return
- * frame at the new image's entry, or a negative errno.
+ * returns to the caller with its image and its descriptor table intact. From
+ * the copy of the strings to the end of the build it lets the big lock go
+ * once (`exec_prepare`). The vectors are of the caller's ABI, 4-byte pointers
+ * for an i386 call (`exec_vec_get`). Returns 0 once the image is committed,
+ * with the return frame at the new image's entry, or a negative errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
     char *name = NULL;
-    int how;
+    int how, depth;
     int32_t rc;
 
     rc = exec_name(s, c, &how, &name);
@@ -2746,31 +2838,23 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         rc = exec_link_name(s);
     }
     if (rc == 0) {
-        rc = exec_copy_args(s, c, name);
+        depth = bkl_pause();
+        rc = exec_prepare(s, c, name);
+        bkl_resume(depth);
     }
     path_buf_put(name);
-    if (rc == 0) {
-        rc = exec_script(s);
-    }
-    if (rc == 0) {
-        rc = exec_classify(s);
-    }
-    if (rc == 0 && exec_cap_withheld(&s->id.cap, current_proc)) {
-        rc = -EPERM;
-    }
-    if (rc == 0) {
-        exec_ids(s);
-        exec_layout(s);
-        rc = uimage_place(&s->args, s->argc, s->envc);
-    }
-    if (rc == 0) {
-        rc = exec_build(s);
+    exec_file_close(&s->prog);
+    if (rc == 0 && exec_commit_check(s) != 0) {
+        rc = -ENOMEM;
     }
     if (rc == 0) {
         rc = exec_files_stage(s);
     }
     if (rc == 0) {
         rc = exec_one_thread();
+    }
+    if (rc == 0 && exec_gain_lost(s)) {
+        rc = -EAGAIN;
     }
     if (rc == 0) {
         rc = exec_files_fit(s);
@@ -2804,7 +2888,8 @@ static long exec_call_run(isr_params_t *params, const struct exec_call *c)
         return -ENOMEM;
     }
     current_proc->exec_ws = s;
-    rc = exec_run(params, s, c);
+    s->cred = cred_prepare();
+    rc = s->cred ? exec_run(params, s, c) : -ENOMEM;
     exec_release();
     return rc;
 }
@@ -2897,9 +2982,14 @@ static wait_queue_t vfork_wq;
  * its parent go or is gone, or the parent has SIGKILL pending. */
 static int vfork_done(void *arg)
 {
-    const process_t *child = get_process(*(const uint32_t *)arg);
+    const process_t *child;
+    int done;
 
-    return child == NULL || !child->vfork_waiting ||
+    rcu_read_lock();
+    child = get_process(*(const uint32_t *)arg);
+    done = child == NULL || !child->vfork_waiting;
+    rcu_read_unlock();
+    return done ||
            ((current_proc->sig_pending | current_proc->tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
@@ -3006,7 +3096,7 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     }
     child->fs->umask = parent->fs->umask;
     vfs_cwd_set(child, parent->fs->cwd_mnt, parent->fs->cwd_node);
-    vfs_root_copy(child, parent);
+    vfs_root_copy(child, parent->fs);
     return proc_cwd_copy(child, parent) != 0 ? -ENOMEM : 0;
 }
 
@@ -3027,7 +3117,7 @@ static int32_t fork_nproc(const process_t *parent)
     if (parent->sched_policy == SCHED_DEADLINE && !parent->sched_reset) {
         return -EAGAIN; /* Linux's sched_fork refuses a deadline thread's child */
     }
-    if (parent->ruid == 0 || parent->rlim[RLIM_NPROC].cur == RLIM_INFINITY ||
+    if (parent->cred->ruid == 0 || parent->rlim[RLIM_NPROC].cur == RLIM_INFINITY ||
         proc_capable(parent, CAP_SYS_RESOURCE) || proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
@@ -3040,16 +3130,14 @@ static int32_t fork_nproc(const process_t *parent)
  * setsid or setpgid, the nice value, the scheduling policy with its
  * parameters, the I/O priority, the OOM score adjustment and its floor,
  * whether it left its controlling terminal, the persona, the no_new_privs
- * flag, the capabilities, the seccomp mode and filters,
- * the limits, the credentials, the memory policy, with a reference that
- * `mm_drop` gives back, and the program name, which `execve` sets and a
- * child that never execs would otherwise never have: a daemon that forks
- * itself into the background is such a child, and without it shows in `ps`
- * and in /proc/<pid>/stat with no name. The dumpable flag comes with the
- * address space (`fork_mm`). A thread shares its process's adjustment, since
- * the group it joins keeps it. The capabilities are copied whole, the five
- * sets with the securebits, and the supplementary groups shared
- * (`proc_groups_get`).
+ * flag, the seccomp mode and filters, the limits, the memory policy, with a
+ * reference that `mm_drop` gives back, and the program name, which `execve`
+ * sets and a child that never execs would otherwise never have: a daemon
+ * that forks itself into the background is such a child, and without it shows
+ * in `ps` and in /proc/<pid>/stat with no name. The dumpable flag comes with
+ * the address space (`fork_mm`). A thread shares its process's adjustment,
+ * since the group it joins keeps it. The credentials came with the record
+ * (`alloc_process_fork`).
  */
 static void fork_ids(process_t *child, const process_t *parent)
 {
@@ -3086,27 +3174,8 @@ static void fork_ids(process_t *child, const process_t *parent)
     }
     child->persona = parent->persona;
     child->no_new_privs = parent->no_new_privs;
-    child->caps_own = parent->caps_own;
-    k_memcpy(child->cap_prm, parent->cap_prm, sizeof(child->cap_prm));
-    k_memcpy(child->cap_eff, parent->cap_eff, sizeof(child->cap_eff));
-    k_memcpy(child->bset_lost, parent->bset_lost, sizeof(child->bset_lost));
-    k_memcpy(child->cap_inh, parent->cap_inh, sizeof(child->cap_inh));
-    k_memcpy(child->cap_amb, parent->cap_amb, sizeof(child->cap_amb));
-    child->securebits = parent->securebits;
-    if (child->tg == parent->tg) {
-        child->cred_id = parent->cred_id; /* CLONE_THREAD shares the creds */
-    }
     seccomp_inherit(child, parent);
     k_memcpy(child->rlim, parent->rlim, sizeof(child->rlim));
-    child->euid = parent->euid;
-    child->suid = parent->suid;
-    child->rgid = parent->rgid;
-    child->egid = parent->egid;
-    child->sgid = parent->sgid;
-    child->fsuid = parent->fsuid;
-    child->fsgid = parent->fsgid;
-    child->fs_own = parent->fs_own;
-    proc_groups_set(child, proc_groups_get(parent->group_list));
     k_memcpy(child->comm, parent->comm, sizeof(child->comm));
     child->mempolicy = vm_policy_get(parent->mempolicy);
 }
@@ -3344,7 +3413,6 @@ static void fork_discard(process_t *child)
 {
     proc_files_put(child);
     proc_fs_put(child);
-    kstack_free(child->kernel_stack);
     mm_drop(child);
     ns_fork_abort(child);
     free_process(child);
@@ -3357,6 +3425,7 @@ static void fork_discard(process_t *child)
 static process_t *fork_build(process_t *parent, const struct fork_req *req, int32_t *error)
 {
     process_t *child;
+    struct mm *mm;
     uintptr_t child_kstack_base;
     int32_t rc;
 
@@ -3366,14 +3435,13 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
         return NULL;
     }
 
-    child->mm = fork_mm(parent->mm, req->flags);
-    if (!child->mm) {
+    mm = fork_mm(parent->mm, req->flags);
+    if (!mm) {
         free_process(child);
         *error = -ENOMEM;
         return NULL;
     }
-    child->space_root = child->mm->space_root;
-    child->page_dir = child->mm->dir;
+    (void)proc_set_mm(child, mm);
 
     child_kstack_base = kstack_alloc();
     if (!child_kstack_base) {
@@ -3895,13 +3963,13 @@ static void rusage_from_ticks(struct kernel_rusage *ru, uint64_t user, uint64_t 
 }
 
 /**
- * What a wait reports of a child's usage, as Linux's `RUSAGE_BOTH` has it:
- * the CPU time, page faults and switches of the process `p` is a thread of:
- * every thread's, with those of its reaped children, which its thread group
- * keeps. A traced thread that is not the leader reports its whole
- * process's.
+ * What a wait reports of a child's usage and a reap adds to its parent's
+ * totals, into `u`, as Linux's `RUSAGE_BOTH` has it: the CPU time, page faults,
+ * switches and most memory of the process `p` is a thread of: every thread's,
+ * with those of its reaped children, which its thread group keeps. A traced
+ * thread that is not the leader reports its whole process's.
  */
-static void rusage_of_child(struct kernel_rusage *ru, const process_t *p)
+static void usage_of_child(struct child_usage *u, const process_t *p)
 {
     uint64_t user;
     uint64_t sys;
@@ -3910,16 +3978,31 @@ static void rusage_of_child(struct kernel_rusage *ru, const process_t *p)
     unsigned long voluntary;
     unsigned long involuntary;
 
+    proc_children_usage(p->tg, u);
     proc_cpu_time(p, &user, &sys);
-    rusage_from_ticks(ru, user + p->tg->cutime, sys + p->tg->cstime);
-    ru->maxrss =
-        (long)(p->tg->maxrss_kb > p->tg->cmaxrss_kb ? p->tg->maxrss_kb : p->tg->cmaxrss_kb);
+    u->utime += user;
+    u->stime += sys;
     proc_faults(p, &minor, &major);
-    ru->minflt = (long)(minor + p->tg->cmin_flt);
-    ru->majflt = (long)(major + p->tg->cmaj_flt);
+    u->min_flt += minor;
+    u->maj_flt += major;
     proc_switches(p, &voluntary, &involuntary);
-    ru->nvcsw = (long)(voluntary + p->tg->cnvcsw);
-    ru->nivcsw = (long)(involuntary + p->tg->cnivcsw);
+    u->nvcsw += voluntary;
+    u->nivcsw += involuntary;
+    if (p->tg->maxrss_kb > u->maxrss_kb) {
+        u->maxrss_kb = p->tg->maxrss_kb;
+    }
+}
+
+/** Fill `ru` with what `u` counts, the ticks as timevals, and zero the
+ * rest. */
+static void rusage_from_usage(struct kernel_rusage *ru, const struct child_usage *u)
+{
+    rusage_from_ticks(ru, u->utime, u->stime);
+    ru->maxrss = (long)u->maxrss_kb;
+    ru->minflt = (long)u->min_flt;
+    ru->majflt = (long)u->maj_flt;
+    ru->nvcsw = (long)u->nvcsw;
+    ru->nivcsw = (long)u->nivcsw;
 }
 
 /* What a wait found: the child, its real uid, the wait status wait4 stores,
@@ -3928,7 +4011,7 @@ static void rusage_of_child(struct kernel_rusage *ru, const process_t *p)
  * it otherwise; the event the wait holds for the caller while the caller
  * copies these out, the record and what taking it does (`wait_hold`), NULL
  * and WAIT_KEEP for none; and whether the wait took the big lock itself
- * (`big`), to take an end, which `wait_done` lets go. */
+ * (`big`), to judge a signal, which `wait_done` lets go. */
 struct wait_report {
     uint32_t pid;
     uint32_t uid;
@@ -3965,22 +4048,6 @@ static void sig_idle_wait(void);
 /* Whether the current thread has signal work, defined with the signal code. */
 static int sig_work_now(void);
 
-/* The big lock for the IDs a namespace maps, defined with the ID calls. */
-static int ids_lock(int lookup);
-
-static void ids_unlock(int taken);
-
-static uint32_t pid_seen_free(const uint32_t *kid);
-
-/* What a wait's look at one child found (`wait_tracee`, `wait_child`): no
- * event; an event, held for the caller; or an end, which only a holder of
- * the big lock takes. */
-#define LOOK_NONE 0
-
-#define LOOK_HELD 1
-
-#define LOOK_BIG 2
-
 /**
  * Whether `p` is a child of the caller's process that `idtype` and `id`
  * select: the leader of a process whose parent is any thread of the
@@ -4015,7 +4082,7 @@ static void wait_fill(struct wait_report *r, const process_t *p, int32_t status,
                       int32_t info_status)
 {
     r->pid = p->pid;
-    r->uid = p->ruid;
+    r->uid = proc_ruid(p);
     r->status = status;
     r->code = code;
     r->info_status = info_status;
@@ -4024,51 +4091,36 @@ static void wait_fill(struct wait_report *r, const process_t *p, int32_t status,
 /**
  * Reap zombie `p`, the leader of a process whose threads have all ended,
  * which the wait has taken off the zombies (`wait_hold`), so that no other
- * thread's wait reaps it while the release sleeps: add the process's CPU
- * time, page faults and switches, with its reaped children's, to the caller's
- * children's totals, which its thread group keeps, and give back its
- * address space, kernel stack and record (`proc_release`). The zombie no
- * longer runs on its kernel stack, so the stack can go with the record.
+ * thread's wait reaps it: add what the process used, with its reaped
+ * children's, to the caller's children's totals, which its thread group
+ * keeps, and give back its record (`proc_release`), with which its kernel
+ * stack goes.
  */
 static void wait_reap(process_t *p)
 {
-    struct tgroup *me = current_proc->tg;
-    uint64_t user;
-    uint64_t sys;
-    unsigned long minor;
-    unsigned long major;
-    unsigned long voluntary;
-    unsigned long involuntary;
+    struct child_usage u;
 
-    proc_cpu_time(p, &user, &sys);
-    me->cutime += user + p->tg->cutime;
-    me->cstime += sys + p->tg->cstime;
-    proc_faults(p, &minor, &major);
-    me->cmin_flt += minor + p->tg->cmin_flt;
-    me->cmaj_flt += major + p->tg->cmaj_flt;
-    proc_switches(p, &voluntary, &involuntary);
-    me->cnvcsw += voluntary + p->tg->cnvcsw;
-    me->cnivcsw += involuntary + p->tg->cnivcsw;
-    if (p->tg->maxrss_kb > me->cmaxrss_kb) {
-        me->cmaxrss_kb = p->tg->maxrss_kb;
-    }
-    if (p->tg->cmaxrss_kb > me->cmaxrss_kb) {
-        me->cmaxrss_kb = p->tg->cmaxrss_kb;
-    }
+    usage_of_child(&u, p);
+    proc_children_add(current_proc->tg, &u);
     proc_release(p);
 }
 
 /**
  * Whether `p` is a thread the caller's process traces that `idtype` and `id`
- * select; a record another reaper has taken is none (`PROC_UNUSED`). A
- * tracer's wait includes every tracee as if __WALL were set, independently
- * of its exit notification signal and whether it is a group leader.
+ * select. A record another reaper has taken is none (`PROC_UNUSED`), and
+ * neither is a process whose end another thread's wait reports now
+ * (`ptrace_exit_seen`), as Linux's wait_consider_task passes an EXIT_TRACE over
+ * for its tracer: that wait lets the process go and wakes nobody here, so a
+ * wait that counted it would sleep on with no child left. A tracer's wait
+ * includes every tracee as if __WALL were set, independently of its exit
+ * notification signal and whether it is a group leader.
  */
 static int wait_selects_tracee(int idtype, uint32_t id, int options, const process_t *p)
 {
     (void)options;
 
-    if (p->state == PROC_UNUSED || !(p->ptrace & PT_TRACED) || p->tracer != current_proc->tgid) {
+    if (p->state == PROC_UNUSED || !(p->ptrace & PT_TRACED) || p->tracer != current_proc->tgid ||
+        p->ptrace_exit_seen) {
         return 0;
     }
     switch (idtype) {
@@ -4099,16 +4151,14 @@ static void wait_fill_exit(struct wait_report *r, const process_t *p, int32_t st
  * report taken, as `take` says. `wait_done` then finishes the event or gives
  * it back. WNOWAIT holds nothing, since it leaves every event where it is.
  *
- * The caller holds the list and signal locks, under which every wait looks,
- * so no other wait takes the event meanwhile; a reap, a free and a
- * tracer's view of an end are held under the big lock too (`wait_tracee`,
- * `wait_child`). A stop or a continue is taken by an exchange that finds
- * the report the look read, since a process's end clears `jc_status`
- * (`sig_group_end`), and a report given back restores it (`wait_done`):
- * a report that changed meanwhile is left, and its writer wakes the wait to
- * look again. A held stop, continue or end seen keeps a reference to `p`
- * (`proc_ref_get`), which `wait_done` drops, so that a give-back finds the
- * record it held. Returns 1 when the event is the caller's, 0 when it
+ * The caller holds the list and signal locks, under which every wait looks, so
+ * no other wait takes the event meanwhile. A stop or a continue is taken by an
+ * exchange that finds the report the look read, since a process's end clears
+ * `jc_status` (`sig_group_end`), and a report given back restores it
+ * (`wait_done`): a report that changed meanwhile is left, and its writer wakes
+ * the wait to look again. A held stop, continue or end seen keeps a reference
+ * to `p` (`proc_ref_get`), which `wait_done` drops, so that a give-back finds
+ * the record it held. Returns 1 when the event is the caller's, 0 when it
  * changed.
  */
 static int wait_hold(struct wait_report *r, process_t *p, int take, int options)
@@ -4148,10 +4198,9 @@ static int wait_hold(struct wait_report *r, process_t *p, int take, int options)
  * Take the event the wait holds in `r`, whose report the caller has copied
  * out: reap the zombie process or free the traced thread that ended, which
  * no other wait could take meanwhile, or let go the process whose end its
- * tracer has now seen, which its parent may then reap (`ptrace_exit_release`),
- * when no other part of the kernel freed it meanwhile. The other events were
- * taken when they were held. Those three are held only under the big lock,
- * which the caller still holds.
+ * tracer has now seen, which its parent may then reap
+ * (`ptrace_exit_release`), unless the tracer let it go meanwhile. The other
+ * events were taken when they were held.
  */
 static void wait_take(const struct wait_report *r)
 {
@@ -4160,9 +4209,8 @@ static void wait_take(const struct wait_report *r)
     if (r->take == WAIT_REAP) {
         wait_reap(p);
     } else if (r->take == WAIT_FREE) {
-        proc_thread_fold(p);
         proc_release(p);
-    } else if (r->take == WAIT_SEEN && get_process(r->pid) == p) {
+    } else if (r->take == WAIT_SEEN) {
         ptrace_exit_release(p);
     }
 }
@@ -4227,10 +4275,8 @@ static void wait_done(struct wait_report *r, int ok)
  * event stop from a plain SIGTRAP.
  *
  * The caller holds the list and signal locks. Publishing, taking and
- * clearing a stop all use the signal lock. Returns LOOK_HELD
- * with `out` filled and the event held (`wait_hold`); LOOK_BIG for an end,
- * which is taken only under the big lock, when the caller does not hold
- * it; or LOOK_NONE.
+ * clearing a stop all use the signal lock. Returns 1 with `out` filled and
+ * the event held (`wait_hold`), or 0 for no event.
  */
 static int wait_tracee(process_t *p, int options, struct wait_report *out)
 {
@@ -4238,28 +4284,20 @@ static int wait_tracee(process_t *p, int options, struct wait_report *out)
 
     if (stop != 0 && !p->ptrace_reported && p->state != PROC_ZOMBIE) {
         wait_fill(out, p, (int32_t)stop, CLD_TRAPPED, (int32_t)(stop >> 8));
-        return wait_hold(out, p, WAIT_TRAP, options) ? LOOK_HELD : LOOK_NONE;
+        return wait_hold(out, p, WAIT_TRAP, options);
     }
     if (p->state != PROC_ZOMBIE || !(options & WEXITED)) {
-        return LOOK_NONE;
+        return 0;
     }
     if (p->pid != p->tgid) {
-        if (!bkl_held()) {
-            return LOOK_BIG;
-        }
         wait_fill_exit(out, p, p->tg->exiting ? p->tg->exit_code : p->exit_code);
-        (void)wait_hold(out, p, WAIT_FREE, options);
-        return LOOK_HELD;
+        return wait_hold(out, p, WAIT_FREE, options);
     }
-    if (p->tg->live == 0 && p->parent_pid != current_proc->tgid && !p->ptrace_exit_seen) {
-        if (!bkl_held()) {
-            return LOOK_BIG;
-        }
+    if (proc_ended(p) && p->parent_pid != current_proc->tgid && !p->ptrace_exit_seen) {
         wait_fill_exit(out, p, p->exit_code);
-        (void)wait_hold(out, p, WAIT_SEEN, options);
-        return LOOK_HELD;
+        return wait_hold(out, p, WAIT_SEEN, options);
     }
-    return LOOK_NONE;
+    return 0;
 }
 
 /**
@@ -4273,9 +4311,8 @@ static int wait_tracee(process_t *p, int options, struct wait_report *out)
  *
  * The caller holds the list lock and `signal_state_lock`; the stop or continue
  * report is read once, and taken by an exchange (`wait_hold`).
- * Returns LOOK_HELD with `out` filled and the event held (`wait_hold`);
- * LOOK_BIG for an end, which is taken only under the big lock, when the
- * caller does not hold it; or LOOK_NONE.
+ * Returns 1 with `out` filled and the event held (`wait_hold`), or 0 for no
+ * event.
  */
 static int wait_child(process_t *p, int options, struct wait_report *out)
 {
@@ -4283,22 +4320,18 @@ static int wait_child(process_t *p, int options, struct wait_report *out)
     int stopped = p->tg->stop != 0 && p->tg->live != 0 && !p->tg->exiting;
     uint32_t job = *(volatile uint32_t *)&p->jc_status;
 
-    if (p->state == PROC_ZOMBIE && p->tg->live == 0 && (options & WEXITED) && !traced) {
-        if (!bkl_held()) {
-            return LOOK_BIG;
-        }
+    if (proc_ended(p) && (options & WEXITED) && !traced) {
         wait_fill_exit(out, p, p->exit_code);
-        (void)wait_hold(out, p, WAIT_REAP, options);
-        return LOOK_HELD;
+        return wait_hold(out, p, WAIT_REAP, options);
     }
     if ((options & WUNTRACED) && stopped && (job & 0xff) == 0x7f) {
         wait_fill(out, p, (int32_t)job, CLD_STOPPED, (int32_t)((job >> 8) & 0xff));
     } else if ((options & WCONTINUED) && job == 0xffff) {
         wait_fill(out, p, 0xffff, CLD_CONTINUED, SIGCONT);
     } else {
-        return LOOK_NONE;
+        return 0;
     }
-    return wait_hold(out, p, WAIT_JOB, options) ? LOOK_HELD : LOOK_NONE;
+    return wait_hold(out, p, WAIT_JOB, options);
 }
 
 /**
@@ -4316,13 +4349,13 @@ static int wait_child(process_t *p, int options, struct wait_report *out)
  * `siglock`; the list lock is one spinlock, so the looks of two waits do
  * not overlap. The usage of the child whose event is held is summed after
  * dropping the signal lock, since the sum takes `timer_lock`. Sets `*have`
- * when a child is selected, and returns the first result that is not
- * LOOK_NONE (`wait_tracee`, `wait_child`).
+ * when a child is selected, and returns 1 once it holds an event, or 0.
  */
 static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *out, int *have)
 {
     uint32_t tgid = current_proc->tgid, list = tasklist_read_lock(), flags;
-    int look = LOOK_NONE;
+    struct child_usage u;
+    int look = 0;
     process_t *p;
 
     for (p = proc_children(tgid); p; p = p->ppid_link.next) {
@@ -4334,7 +4367,7 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
             flags = signal_state_lock();
             look = wait_tracee(p, options, out);
             signal_state_unlock(flags);
-            if (look != LOOK_NONE) {
+            if (look) {
                 break;
             }
         }
@@ -4343,26 +4376,26 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
             flags = signal_state_lock();
             look = wait_child(p, options, out);
             signal_state_unlock(flags);
-            if (look != LOOK_NONE) {
+            if (look) {
                 break;
             }
         }
     }
-    for (p = look == LOOK_NONE ? proc_tracees(tgid) : p; look == LOOK_NONE && p;
-         p = p->tracer_link.next) {
+    for (p = look ? p : proc_tracees(tgid); !look && p; p = p->tracer_link.next) {
         if ((p->pid != p->tgid || p->parent_pid != tgid) &&
             wait_selects_tracee(idtype, id, options, p)) {
             *have = 1;
             flags = signal_state_lock();
             look = wait_tracee(p, options, out);
             signal_state_unlock(flags);
-            if (look != LOOK_NONE) {
+            if (look) {
                 break;
             }
         }
     }
-    if (look == LOOK_HELD && out->want_ru) {
-        rusage_of_child(&out->ru, p);
+    if (look && out->want_ru) {
+        usage_of_child(&u, p);
+        rusage_from_usage(&out->ru, &u);
     }
     tasklist_read_unlock(list);
     return look;
@@ -4385,20 +4418,15 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  * and a continue's CLD_CONTINUED with SIGCONT.
  *
  * The wait runs without the big lock, as Linux's do_wait runs under
- * `tasklist_lock` and the child's `siglock` (`wait_scan`), and takes it
- * only for an end, a reap or the free of a traced thread or a tracer's
- * view of a process's end: its release sleeps and frees what the big lock
- * guards, and the ending thread holds the big lock from its zombie's
- * publication until it has left the processor. A look that meets such an
- * end without the big lock leaves the queue, takes the lock and looks
- * again (`big` in `out`), so that the order of the reports stays the
- * walk's; a later sleep of that call keeps the lock, which `schedule` lets
- * go while it sleeps. A look that finds no event while the caller has
- * signal work (`sig_work_now`) takes the big lock the same way before it
- * judges the signal: `signal_pending` discards an ignored signal, and the
- * discard takes `timer_lock` (`ptimer_rearm`), which only a holder of the
- * big lock may take under `sig_lock`, since a timer's post holds
- * `timer_lock` and takes `sig_lock` (`ptimer_post_due`).
+ * `tasklist_lock` and the child's `siglock` (`wait_scan`), and so does the reap
+ * that ends it (`wait_done`), as Linux's release_task. A look that finds no
+ * event while the caller has signal work (`sig_work_now`) leaves the queue,
+ * takes the big lock and looks again (`big` in `out`) before it judges the
+ * signal: `signal_pending` discards an ignored signal, and the discard takes
+ * `timer_lock` (`ptimer_rearm`), which only a holder of the big lock may take
+ * under `sig_lock`, since a timer's post holds `timer_lock` and takes
+ * `sig_lock` (`ptimer_post_due`). A later sleep of that call keeps the lock,
+ * which `schedule` lets go while it sleeps.
  *
  * Without WNOHANG the caller then sleeps on its process's child queue, which
  * an exit, a stop or a continue wakes, until a child has an event or a
@@ -4406,8 +4434,7 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  * caller joins the queue, with a record on its stack, and is marked
  * PROC_BLOCKED before it looks at the children and tests `signal_pending`,
  * so a wake or a signal posted after the look finds it blocked and makes
- * it ready; a child's release that sleeps meanwhile leaves it RUNNING, and
- * it returns what it found.
+ * it ready.
  *
  * Returns the pid; 0 with WNOHANG when a selected child has nothing to
  * report; -ECHILD when no child is selected; or -EINTR when a signal the
@@ -4439,10 +4466,9 @@ static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_repor
         }
         sig_irq_restore(flags);
         look = wait_scan(idtype, id, options, out, &have_child);
-        rc = look == LOOK_HELD ? (int32_t)out->pid : 0;
+        rc = look ? (int32_t)out->pid : 0;
         flags = sig_irq_save();
-        if (look == LOOK_BIG ||
-            (rc == 0 && have_child && !(options & WNOHANG) && !out->big && sig_work_now())) {
+        if (rc == 0 && have_child && !(options & WNOHANG) && !out->big && sig_work_now()) {
             wq_poll_remove(&current_proc->tg->chld, &self);
             current_proc->state = PROC_RUNNING;
             sig_irq_restore(flags);
@@ -4475,26 +4501,6 @@ static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_repor
         current_proc->state = PROC_RUNNING;
         sig_irq_restore(flags);
     }
-}
-
-/** The kernel's thread id that the caller's id `pid` names (`pid_named`),
- * under the big lock only in a namespace below the first, whose lookups it
- * guards (`ids_lock`). */
-static uint32_t wait_id_named(uint32_t pid)
-{
-    int taken = ids_lock(0);
-    uint32_t kid = pid_named(pid);
-
-    ids_unlock(taken);
-    return kid;
-}
-
-/** The caller's id of the kernel's thread id `kid`, under the lock
- * `wait_id_named` takes, or of the kernel's user id `kid`, under none, when
- * `user` is set (`pid_seen`, `uid_seen`). */
-static uint32_t wait_id_seen(uint32_t kid, int user)
-{
-    return user ? uid_seen(kid) : pid_seen_free(&kid);
 }
 
 /**
@@ -4534,14 +4540,14 @@ static int32_t do_wait(int pid, int __user *status, int options, uintptr_t rusag
     }
     if (pid > 0) {
         idtype = P_PID;
-        id = wait_id_named((uint32_t)pid);
+        id = pid_named((uint32_t)pid);
     } else if (pid == -1) {
         idtype = P_ALL;
         id = 0;
     } else if (pid == 0) {
         id = current_proc->pgid;
     } else {
-        id = wait_id_named(0u - (uint32_t)pid);
+        id = pid_named(0u - (uint32_t)pid);
     }
     options &= (int)(WNOHANG | WUNTRACED | WCONTINUED | W_NOTHREAD | W_ALL | W_CLONE);
     r.want_ru = rusage_ptr != 0;
@@ -4549,7 +4555,7 @@ static int32_t do_wait(int pid, int __user *status, int options, uintptr_t rusag
     if (rc <= 0) {
         return rc;
     }
-    seen = wait_id_seen((uint32_t)rc, 0);
+    seen = pid_seen((uint32_t)rc);
     ok = (!status || copy_to_user((void __user *)status, &r.status, sizeof(r.status)) == 0) &&
          (!rusage_ptr || rusage_put(rusage_ptr, &r.ru) == 0);
     wait_done(&r, ok);
@@ -4608,6 +4614,9 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
     bkl_enter();
     rc = pidfd_lookup((int)fd, &named, nonblock);
     *id = rc == 0 && named ? named->pid : 0;
+    if (rc == 0) {
+        proc_ref_put(named);
+    }
     bkl_exit();
     if (rc == 0 && *id == 0) {
         rc = -ECHILD;
@@ -4626,7 +4635,7 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
  * At least one of WEXITED, WSTOPPED and WCONTINUED must be given,
  * beside which WNOHANG, WNOWAIT and Linux's three thread bits are accepted;
  * `wait_find` has what each means, and when the call takes the big lock: for
- * an end it takes, and for the look-up of a pidfd (`waitid_pidfd`).
+ * a signal it judges, and for the look-up of a pidfd (`waitid_pidfd`).
  *
  * Returns 0 when a child was reported, with the siginfo's si_signo SIGCHLD,
  * si_code, si_pid, si_uid (the child's real uid) and si_status filled and
@@ -4670,13 +4679,13 @@ long sys_waitid(isr_params_t *params)
         if (upid <= 0) {
             return -EINVAL;
         }
-        id = wait_id_named((uint32_t)upid);
+        id = pid_named((uint32_t)upid);
         break;
     case P_PGID:
         if (upid < 0) {
             return -EINVAL;
         }
-        id = upid != 0 ? wait_id_named((uint32_t)upid) : current_proc->pgid;
+        id = upid != 0 ? pid_named((uint32_t)upid) : current_proc->pgid;
         break;
     case P_PIDFD:
         rc = waitid_pidfd(upid, &id, &nonblock);
@@ -4709,8 +4718,8 @@ long sys_waitid(isr_params_t *params)
     if (rc > 0) {
         k_memset(&ki, 0, sizeof(ki));
         ki.code = r.code;
-        ki.pid = wait_id_seen(r.pid, 0);
-        ki.uid = wait_id_seen(r.uid, 1);
+        ki.pid = pid_seen(r.pid);
+        ki.uid = uid_seen(r.uid);
         ki.status = r.info_status;
         siginfo_to_caller(info, SIGCHLD, &ki);
     }
@@ -4755,65 +4764,38 @@ long sys_waitid(isr_params_t *params)
  * its faults and switches, which only it writes, and its space's peak, read
  * without a lock as `mm_resident_peak` says, as Linux 6.12.115's getrusage
  * reads them under no lock (kernel/sys.c:1825-1829). The other targets
- * read the thread group's threads and totals, and take the big lock for
- * that.
+ * read the thread group's threads and totals under `timer_lock` too, as
+ * Linux reads them under `stats_lock` (`proc_children_usage`).
  */
 long sys_getrusage(isr_params_t *params)
 {
     int who = (int)SC_ARG(params, 0);
     struct kernel_rusage ru;
-    uint32_t flags;
-    uint64_t user;
-    uint64_t sys;
-    unsigned long minor;
-    unsigned long major;
+    struct child_usage u;
 
     if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) {
         return -EINVAL;
     }
-    if (who != RUSAGE_THREAD) {
-        bkl_enter();
-    }
-    if (who == RUSAGE_SELF) {
-        proc_cpu_time(current_proc, &user, &sys);
-    } else if (who == RUSAGE_THREAD) {
-        thread_cpu_time(current_proc, &user, &sys);
-    } else {
-        flags = kirq_save();
-        user = current_proc->tg->cutime;
-        sys = current_proc->tg->cstime;
-        kirq_restore(flags);
-    }
-    rusage_from_ticks(&ru, user, sys);
-    if (who == RUSAGE_SELF) {
-        proc_faults(current_proc, &minor, &major);
-        ru.minflt = (long)minor;
-        ru.majflt = (long)major;
-        proc_switches(current_proc, &minor, &major);
-        ru.nvcsw = (long)minor;
-        ru.nivcsw = (long)major;
-    } else if (who == RUSAGE_THREAD) {
-        ru.minflt = (long)current_proc->min_flt;
-        ru.majflt = (long)current_proc->maj_flt;
-        ru.nvcsw = (long)current_proc->nvcsw;
-        ru.nivcsw = (long)current_proc->nivcsw;
-    } else {
-        ru.minflt = (long)current_proc->tg->cmin_flt;
-        ru.majflt = (long)current_proc->tg->cmaj_flt;
-        ru.nvcsw = (long)current_proc->tg->cnvcsw;
-        ru.nivcsw = (long)current_proc->tg->cnivcsw;
-    }
     if (who == RUSAGE_CHILDREN) {
-        ru.maxrss = (long)current_proc->tg->cmaxrss_kb;
+        proc_children_usage(current_proc->tg, &u);
     } else {
         unsigned long now =
             current_proc->mm ? mm_resident_peak(current_proc->mm) * (PAGE_SIZE / 1024u) : 0;
 
-        ru.maxrss = (long)(now > current_proc->tg->maxrss_kb ? now : current_proc->tg->maxrss_kb);
+        if (who == RUSAGE_SELF) {
+            proc_cpu_time(current_proc, &u.utime, &u.stime);
+            proc_faults(current_proc, &u.min_flt, &u.maj_flt);
+            proc_switches(current_proc, &u.nvcsw, &u.nivcsw);
+        } else {
+            thread_cpu_time(current_proc, &u.utime, &u.stime);
+            u.min_flt = current_proc->min_flt;
+            u.maj_flt = current_proc->maj_flt;
+            u.nvcsw = current_proc->nvcsw;
+            u.nivcsw = current_proc->nivcsw;
+        }
+        u.maxrss_kb = now > current_proc->tg->maxrss_kb ? now : current_proc->tg->maxrss_kb;
     }
-    if (who != RUSAGE_THREAD) {
-        bkl_exit();
-    }
+    rusage_from_usage(&ru, &u);
     if (rusage_put(SC_ARG(params, 1), &ru) != 0) {
         return -EFAULT;
     }
@@ -4824,12 +4806,11 @@ long sys_getrusage(isr_params_t *params)
  * Take the big lock for an identity call that runs without it
  * (`syscall_ids_unlock` in syscall.c) when its answer needs more than the
  * caller's own record: when `lookup` is set, for a call that looks another
- * process up in the process table, or when the caller's user or PID
- * namespace is not the first, whose lookups of a PID (`pid_seen`,
- * `pid_named`) read what the big lock guards. In the first namespaces an id
- * is the record's own word, read once. The caller's own numbers
- * (`pid_seen_of`) and the user and group ids (`uid_seen`) need no lock in
- * any namespace. Returns whether the lock was taken, for `ids_unlock`; the
+ * process up in the process table, or when the caller's user or PID namespace
+ * is not the first; there the waits alone go without it. In the first
+ * namespaces an id is the record's own word, read once. The caller's own
+ * numbers (`pid_seen_of`) and the user and group ids (`uid_seen`) need no lock
+ * in any namespace. Returns whether the lock was taken, for `ids_unlock`; the
  * lock nests, so a caller that holds it may call this.
  */
 static int ids_lock(int lookup)
@@ -4877,28 +4858,28 @@ static uint32_t pid_seen_free(const uint32_t *kid)
 long sys_getuid(isr_params_t *params)
 {
     (void)params;
-    return (long)uid_seen(current_proc->ruid);
+    return (long)uid_seen(current_proc->cred->ruid);
 }
 
 /** geteuid: the caller's effective uid, as `sys_getuid` gives an id. */
 long sys_geteuid(isr_params_t *params)
 {
     (void)params;
-    return (long)uid_seen(current_proc->euid);
+    return (long)uid_seen(current_proc->cred->euid);
 }
 
 /** getgid: the caller's real gid, as `sys_getuid` gives an id. */
 long sys_getgid(isr_params_t *params)
 {
     (void)params;
-    return (long)gid_seen(current_proc->rgid);
+    return (long)gid_seen(current_proc->cred->rgid);
 }
 
 /** getegid: the caller's effective gid, as `sys_getuid` gives an id. */
 long sys_getegid(isr_params_t *params)
 {
     (void)params;
-    return (long)gid_seen(current_proc->egid);
+    return (long)gid_seen(current_proc->cred->egid);
 }
 
 /** The default action for a signal whose disposition is SIG_DFL. */
@@ -4953,11 +4934,11 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
  * without the big lock: a post to one process or thread runs without the big
  * lock (`sig_hold_take`), and so do rt_sigprocmask, the waits and ptrace's
  * requests on a stopped tracee (`signal_state_lock`). It comes after the
- * list lock, which a post without the big lock takes first, and before the
- * wait queues' and the run queues' locks, which a post takes to wake. A
- * holder of the big lock takes timerfd's `timer_lock` under it to discard
- * or rearm a timer's signal, and the holder of `timer_lock` posts a timer's
- * signal under the big lock, so the two orders meet only under the big
+ * list lock, under which an end is told and a wait looks, and before the
+ * wait queues', the threads' own and the run queues' locks, which a post
+ * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under it
+ * to discard or rearm a timer's signal, and the holder of `timer_lock` posts a
+ * timer's signal under the big lock, so the two orders meet only under the big
  * lock, and a post without it takes no `timer_lock`: a job-control signal,
  * whose discard reaches the timers, is posted under the big lock
  * (`sig_post_needs_bkl`). It is taken without the lock-order checker
@@ -5060,7 +5041,7 @@ static void sig_idle_wait(void)
  * (kernel/signal.c:759-773).
  * A wake for a blocked signal marks no work.
  * Make `t` runnable and woken if it sleeps, clearing its timed wake, with
- * the state tested and the deadline cleared under the run queues' lock
+ * the state tested and the deadline cleared under the thread's own lock
  * (`sched_wake_signal`), as signal_wake_up_state wakes through
  * `try_to_wake_up`'s test: a wait queue's waker and this one do not both
  * make it ready. An interruptible wait then calls `signal_pending` to learn
@@ -5122,7 +5103,8 @@ static void sig_discard(process_t *target, uint64_t bits)
     process_t *t;
 
     target->tg->pending &= ~bits;
-    for (t = target->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, target->tg)
+    {
         t->sig_pending &= ~bits;
     }
     ptimer_discard(target->tg, bits);
@@ -5149,33 +5131,35 @@ static void sig_job_control(process_t *target, int signo)
         sig_discard(target, SIG_STOPS);
         if (tg->stop) {
             struct k_siginfo child;
-            process_t *parent = get_process(tg->leader->parent_pid);
+            process_t *parent;
 
             tg->stop = 0;
-            for (t = proc_list; t; t = t->next) {
-                if (t->tg != tg) {
-                    continue;
-                }
+            tgroup_for_each(t, tg)
+            {
                 t->stop_seen = 0;
-                if (t->state == PROC_STOPPED && t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
-                    sched_make_ready(t);
+                if (t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
+                    sched_wake_stopped(t);
                 }
             }
             tg->leader->jc_status = 0xffff; /* WIFCONTINUED */
+            rcu_read_lock();
+            parent = get_process(tg->leader->parent_pid);
             if (parent) {
                 k_memset(&child, 0, sizeof(child));
                 child.code = CLD_CONTINUED;
                 child.pid = tg->leader->pid;
-                child.uid = tg->leader->ruid;
+                child.uid = proc_ruid(tg->leader);
                 child.status = SIGCONT;
                 signal_post_info(parent, SIGCHLD, &child);
                 wq_wake_all(&parent->tg->chld);
             }
+            rcu_read_unlock();
         }
         ptrace_group_change(tg);
     } else if (signo == SIGKILL) {
-        for (t = proc_list; t; t = t->next) {
-            if (t->tg == tg && !(t->ptrace & PT_FROZEN)) {
+        tgroup_for_each(t, tg)
+        {
+            if (!(t->ptrace & PT_FROZEN)) {
                 sched_wake_stopped(t);
             }
         }
@@ -5212,7 +5196,8 @@ static process_t *sig_taker(process_t *target, int signo)
     if (sig_wants(target, KSIG_BIT(signo))) {
         return target;
     }
-    for (t = target->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, target->tg)
+    {
         if (sig_wants(t, KSIG_BIT(signo))) {
             return t;
         }
@@ -5229,7 +5214,11 @@ static void sig_retarget(const process_t *self, uint64_t moved)
 {
     process_t *t;
 
-    for (t = self->tg->threads; t && moved != 0; t = t->group_link.next) {
+    tgroup_for_each(t, self->tg)
+    {
+        if (moved == 0) {
+            break;
+        }
         if (t != self && sig_wants(t, moved)) {
             sig_wake(t, moved);
             moved &= t->sig_blocked;
@@ -5303,13 +5292,16 @@ void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uin
 void signal_exit_begin(void)
 {
     process_t *self = current_proc;
-    uint32_t flags = sig_irq_save();
+    uint32_t flags;
 
+    cgroup_change_begin();
+    flags = sig_irq_save();
     self->exit_begun = 1;
     if (!self->tg->exiting) {
         sig_retarget(self, self->tg->pending & ~self->sig_blocked);
     }
     sig_irq_restore(flags);
+    cgroup_change_end();
 }
 
 /**
@@ -5353,7 +5345,11 @@ static process_t *sig_fatal_taker(process_t *target, int signo, int whole)
     if (sig_wants_now(target, signo)) {
         return target;
     }
-    for (t = target->tg->threads; t && whole; t = t->group_link.next) {
+    if (!whole) {
+        return NULL;
+    }
+    tgroup_for_each(t, target->tg)
+    {
         if (sig_wants_now(t, signo)) {
             return t;
         }
@@ -5554,10 +5550,8 @@ static void sig_fork_pending(struct tgroup *tg, int signo)
 
 /* What a post holds, from `sig_hold_take` to `sig_hold_give`. */
 struct sig_hold {
-    uint32_t list; /* the interrupt flag `tasklist_read_lock` returned */
-    uint32_t irq;  /* the interrupt flag `sig_irq_save` returned */
-    int listed;    /* the list lock is held as a reader */
-    int big;       /* the big lock was taken for the post */
+    uint32_t irq; /* the interrupt flag `sig_irq_save` returned */
+    int big;      /* the big lock was taken for the post */
 };
 
 /**
@@ -5577,28 +5571,22 @@ static int sig_post_needs_bkl(const process_t *target, int signo, int multi)
 }
 
 /**
- * Take what a post of `signo` to `target` needs into `h`, as Linux 6.12's
- * kill paths hold the target's siglock under RCU or tasklist_lock: a holder
- * of the big lock takes `sig_lock` alone, since the list and the indexes
- * change under the big lock; a caller without it takes the list lock as a
- * reader and then `sig_lock`, so that the threads the post walks stay on the
- * list and none it wakes is reaped under it. A post that needs the big lock
- * (`sig_post_needs_bkl`) takes it first when the caller does not hold it;
- * such a caller is in process context and holds no spinlock. A caller
- * without the big lock holds neither the list lock nor `sig_lock`, and keeps
- * `target` by a reference (`get_process_ref`).
+ * Take what a post of `signo` to `target` needs into `h`, as Linux 6.12's kill
+ * paths hold the target's siglock under RCU or tasklist_lock: `sig_lock`, under
+ * which a thread joins and leaves its group, so that the threads the post walks
+ * stay in it, and whose hold is a read section of RCU, so that none it wakes is
+ * freed under it. A post that needs the big lock (`sig_post_needs_bkl`) takes
+ * it first when the caller does not hold it; such a caller is in process
+ * context and holds no spinlock. A caller without the big lock keeps `target`
+ * by a reference (`get_process_ref`), by the list lock, as the end of a process
+ * tells its parent, or by a read section of RCU.
  */
 static void sig_hold_take(struct sig_hold *h, const process_t *target, int signo, int multi)
 {
-    h->listed = 0;
     h->big = 0;
     if (!bkl_held() && sig_post_needs_bkl(target, signo, multi)) {
         bkl_enter();
         h->big = 1;
-    }
-    if (!bkl_held()) {
-        h->list = tasklist_read_lock();
-        h->listed = 1;
     }
     h->irq = sig_irq_save();
 }
@@ -5607,28 +5595,23 @@ static void sig_hold_take(struct sig_hold *h, const process_t *target, int signo
 static void sig_hold_give(struct sig_hold *h)
 {
     sig_irq_restore(h->irq);
-    if (h->listed) {
-        tasklist_read_unlock(h->list);
-    }
     if (h->big) {
         bkl_exit();
     }
 }
 
 /**
- * Post signal `signo` to the process `target` is a thread of, with the
- * siginfo `info`: unless `sig_prepare` drops it, set the process's pending
- * bit, keeping `info` when the signal was not already pending, and wake the
- * thread chosen before the post, or
- * end the whole process when the signal is fatal to it (`sig_complete`).
- * Any thread that does not block the signal may take it. A process whose
- * threads have all ended takes nothing, and neither does a kernel thread
- * (`proc_is_kthread`). SIGKILL and SIGSTOP cannot be
- * caught, so a pending SIGKILL is honored even before delivery by leaving
- * it pending for the default path. A multiprocess send (`multi`) also
- * reaches children being built (`sig_fork_pending`); a single-process
- * send does not. The caller holds the big lock, and may be an interrupt, or
- * holds `target` by a reference and no spinlock (`sig_hold_take`).
+ * Post signal `signo` to the process `target` is a thread of, with the siginfo
+ * `info`: unless `sig_prepare` drops it, set the process's pending bit, keeping
+ * `info` when the signal was not already pending, and wake the thread chosen
+ * before the post, or end the whole process when the signal is fatal to it
+ * (`sig_complete`). Any thread that does not block the signal may take it. A
+ * process whose threads have all ended takes nothing, and neither does a kernel
+ * thread (`proc_is_kthread`). SIGKILL and SIGSTOP cannot be caught, so a
+ * pending SIGKILL is honored even before delivery by leaving it pending for the
+ * default path. A multiprocess send (`multi`) also reaches children being built
+ * (`sig_fork_pending`); a single-process send does not. The caller holds the
+ * big lock, and may be an interrupt, or keeps `target` (`sig_hold_take`).
  */
 static void sig_post_process(process_t *target, int signo, const struct k_siginfo *info, int multi)
 {
@@ -5678,8 +5661,7 @@ process_t *signal_process_target(process_t *p)
  * process when the signal is fatal to it and `t` can take it now, as
  * Linux's `complete_signal` does for a signal sent to one thread
  * (`sig_complete`). A kernel thread takes nothing (`proc_is_kthread`).
- * The caller holds the big lock, or `t` by a reference and no spinlock
- * (`sig_hold_take`).
+ * The caller holds the big lock, or keeps `t` (`sig_hold_take`).
  */
 void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
 {
@@ -5725,9 +5707,9 @@ void signal_force(process_t *target, int signo, const struct k_siginfo *info)
     signal_post_thread(target, signo, info);
 }
 
-/** The signals pending for the current thread and its process. Called on
- * the thread's stack with the big lock held. Read with interrupts off, since
- * a 64-bit read is two loads on i686. */
+/** The signals pending for the current thread and its process, read on the
+ * thread's stack under the signal state's lock, since a 64-bit read is two
+ * loads on i686, with or without the big lock. */
 static uint64_t sig_pending_now(void)
 {
     uint32_t flags = sig_irq_save();
@@ -5762,7 +5744,8 @@ static void sender_info(struct k_siginfo *info, int32_t code, const process_t *t
     k_memset(info, 0, sizeof(*info));
     info->code = code;
     info->pid = current_proc ? pid_seen_by(target, current_proc->tgid) : 0;
-    info->uid = current_proc ? ns_uid_from_kernel(proc_userns(target), current_proc->ruid) : 0;
+    info->uid =
+        current_proc ? ns_uid_from_kernel(proc_userns(target), current_proc->cred->ruid) : 0;
 }
 
 static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
@@ -5867,14 +5850,20 @@ int signal_pending(void)
  */
 static int cred_may_signal(const process_t *target, int signo)
 {
+    const struct cred *me = current_proc->cred, *c;
+    int may;
+
     if (ns_capable(current_proc, proc_userns(target), CAP_KILL)) {
         return 1;
     }
     if (signo == SIGCONT && current_proc->sid == target->sid) {
         return 1;
     }
-    return current_proc->ruid == target->ruid || current_proc->ruid == target->suid ||
-           current_proc->euid == target->ruid || current_proc->euid == target->suid;
+    rcu_read_lock();
+    c = proc_cred(target);
+    may = me->ruid == c->ruid || me->ruid == c->suid || me->euid == c->ruid || me->euid == c->suid;
+    rcu_read_unlock();
+    return may;
 }
 
 /** Post `signo` to every member of the process group `pgid` the caller may
@@ -5891,18 +5880,20 @@ static int cred_may_signal(const process_t *target, int signo)
  * of range, and -EPERM if members exist but none may be signalled. signo 0
  * only probes. A member that has ended and is not yet reaped counts and
  * discards the signal, as on Linux. A kernel thread is in no group of a
- * process. */
+ * process. The list lock is held throughout, as Linux's callers of
+ * __kill_pgrp_info hold `tasklist_lock`. */
 static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, uint64_t serial)
 {
     int found = 0;
     int allowed = 0;
     process_t *p;
+    uint32_t flags = tasklist_read_lock();
 
-    for (p = proc_list; p; p = p->next) {
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
         process_t *target = signal_process_target(p);
 
-        if (!target || proc_is_kthread(target) || (int)target->pgid != pgid ||
-            (serial != 0 && target->pgrp_serial != serial)) {
+        if (!target || proc_is_kthread(target) || (serial != 0 && target->pgrp_serial != serial)) {
             continue;
         }
         found = 1;
@@ -5921,6 +5912,7 @@ static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, ui
             signal_post_multi(target, signo, &info);
         }
     }
+    tasklist_read_unlock(flags);
     if (!found) {
         return -ESRCH;
     }
@@ -5939,13 +5931,16 @@ static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, ui
  * thread included, and fails only when it counts none (kernel/signal.c:
  * 1632-1645), the result is 0 when any process is found, permitted or
  * not, and -ESRCH when none is. A kernel thread and a process whose
- * threads have all ended take nothing. */
+ * threads have all ended take nothing. The list lock is held throughout, as
+ * kill_something_info holds `tasklist_lock`. */
 static int32_t kill_all(int signo)
 {
     int found = 0;
     process_t *p;
+    uint32_t flags = tasklist_read_lock();
 
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         process_t *target = signal_process_target(p);
 
         if (!target || target == proc_idle || target->tg == current_proc->tg ||
@@ -5960,6 +5955,7 @@ static int32_t kill_all(int signo)
             signal_post_multi(target, signo, &info);
         }
     }
+    tasklist_read_unlock(flags);
     return found ? 0 : -ESRCH;
 }
 
@@ -5999,20 +5995,14 @@ static process_t *sig_target_get(int pid, int *locked)
         bkl_enter();
         *locked = 1;
     }
-    t = proc_named((uint32_t)pid);
-    if (t != NULL) {
-        proc_ref_get(t);
-    }
-    return t;
+    return proc_named_ref((uint32_t)pid);
 }
 
 /** Drop the reference `sig_target_get` gave to `t`, which may be NULL, and
  * the big lock when `locked` says it took it. */
 static void sig_target_put(process_t *t, int locked)
 {
-    if (t != NULL) {
-        proc_ref_put(t);
-    }
+    proc_ref_put(t);
     if (locked) {
         bkl_exit();
     }
@@ -6371,6 +6361,7 @@ long sys_pidfd_send_signal(isr_params_t *params)
             signal_post_info(target, signo, &info);
         }
     }
+    proc_ref_put(target);
 out:
     pidfd_ref_put(&ref);
     return rc;
@@ -6901,39 +6892,6 @@ static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
 }
 
 /**
- * Free the records of the threads that have ended and are not leaders,
- * which no wait reaps, a traced one aside, which its tracer's wait reaps:
- * their CPU time goes to their process, and their address space reference,
- * kernel stack and record go back (`proc_release`). A zombie other than the
- * current thread is on no processor while the caller holds the big lock,
- * since a thread ends and switches away with the lock held, so its stack is
- * free to take. The release of the address space may sleep, and another
- * reaper may run then, so a record is taken off the zombies first, and the
- * walk starts again after each one, since the list may have changed under
- * it.
- */
-static void reap_threads(void)
-{
-    process_t *p;
-
-    while (proc_dead_threads != 0) {
-        for (p = proc_list; p; p = p->next) {
-            if (p != current_proc && p->state == PROC_ZOMBIE && p->pid != p->tgid &&
-                !(p->ptrace & PT_TRACED)) {
-                break;
-            }
-        }
-        if (!p) {
-            return;
-        }
-        p->state = PROC_UNUSED;
-        proc_dead_threads--;
-        proc_thread_fold(p);
-        proc_release(p);
-    }
-}
-
-/**
  * Stop the current thread, and with it its process, for the stop signal
  * `signo`: the first thread to stop records the stop for the parent's
  * wait4(WUNTRACED) and sends it SIGCHLD, and every thread parks as it next
@@ -6964,9 +6922,9 @@ static void sig_group_stop(int signo)
     }
     tg->stop = (uint32_t)signo;
     proc_work_set(current_proc, WORK_SIGNAL);
-    for (t = proc_list; t; t = t->next) {
-        if (t != current_proc && t->tg == tg && t->state != PROC_UNUSED &&
-            t->state != PROC_ZOMBIE) {
+    tgroup_for_each(t, tg)
+    {
+        if (t != current_proc && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE) {
             t->sig_woken = 1;
             sig_wake(t, 0);
         }
@@ -6974,6 +6932,7 @@ static void sig_group_stop(int signo)
     tg->leader->jc_status = (uint32_t)(((signo & 0xff) << 8) | 0x7f);
     ptrace_group_change(tg);
     sig_irq_restore(flags);
+    rcu_read_lock();
     parent = get_process(tg->leader->parent_pid);
     if (parent) {
         struct k_siginfo child;
@@ -6981,11 +6940,12 @@ static void sig_group_stop(int signo)
         k_memset(&child, 0, sizeof(child));
         child.code = CLD_STOPPED;
         child.pid = tg->leader->pid;
-        child.uid = tg->leader->ruid;
+        child.uid = proc_ruid(tg->leader);
         child.status = signo;
         signal_post_info(parent, SIGCHLD, &child);
         wq_wake_all(&parent->tg->chld);
     }
+    rcu_read_unlock();
 }
 
 /**
@@ -7001,7 +6961,7 @@ static void sig_park(void)
     uint32_t flags = sig_irq_save();
 
     for (;;) {
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         if (!current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
             (current_proc->ptrace & PT_TRACED)) {
             break;
@@ -7189,9 +7149,7 @@ static void sig_act_default(int signo)
  * sent meanwhile, as Linux's get_signal goes round again after
  * do_signal_stop. Before
  * either, a thread its cgroup froze or throttled waits in the controllers'
- * park (`park_taken`), as Linux's get_signal enters do_freezer_trap. The
- * records of ended threads are freed here too, a point every running
- * process passes where none of them is in use.
+ * park (`park_taken`), as Linux's get_signal enters do_freezer_trap.
  *
  * After signal work, `signal_restart` reads the live result and orig_nr to
  * restart a call or give it EINTR, after the tracer has made its changes. A
@@ -7212,9 +7170,6 @@ void deliver_signals(isr_params_t *tf)
     }
     if (!FRAME_USER(tf)) {
         return;
-    }
-    if (proc_dead_threads != 0) {
-        reap_threads();
     }
     signal_work = current_proc->restart_due || (current_proc->ptrace & (PT_START | PT_INTERRUPT));
     current_proc->restart_due = 0;
@@ -7302,9 +7257,9 @@ int signal_return_work(const isr_params_t *tf)
     if (!p || !FRAME_USER(tf)) {
         return 0;
     }
-    return proc_dead_threads != 0 || p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) ||
-           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze ||
-           p->cgroup_throttle || (sig_takeable_now() & ~p->sig_blocked) != 0;
+    return p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) || p->sigmask_saved ||
+           p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle ||
+           (sig_takeable_now() & ~p->sig_blocked) != 0;
 }
 
 /**
@@ -7442,19 +7397,55 @@ long signal_timedwait(unsigned long setsize, uintptr_t uset, uintptr_t uinfo, ui
 #define SFD_NONBLOCK 04000
 #define SFD_CLOEXEC  02000000
 
-/* A signalfd: the signals its reads take. */
+/* A signalfd: the signals its reads take, which signalfd(2) may change
+ * while other threads read and poll it, under the signal state's lock. */
 struct sigfd {
     struct anon_obj anon;
     uint64_t mask;
 };
 
+/** The signals of the mask of `sf` that are pending for the current thread
+ * or its process, the mask and the pending sets read in one hold of the
+ * signal state's lock, as Linux's signalfd_poll reads them under
+ * `sighand->siglock` (fs/signalfd.c:71-76 of 6.18). */
+static uint64_t sigfd_pending(const struct sigfd *sf)
+{
+    uint32_t flags = sig_irq_save();
+    uint64_t hit = sig_pending_now() & sf->mask;
+
+    sig_irq_restore(flags);
+    return hit;
+}
+
 /** Whether a signal of the signalfd `arg`'s mask is pending for the current
  * thread or its process: the end of a signalfd read's wait. */
 static int sigfd_ready(void *arg)
 {
-    const struct sigfd *sf = (const struct sigfd *)arg;
+    return sigfd_pending((const struct sigfd *)arg) != 0;
+}
 
-    return (sig_pending_now() & sf->mask) != 0;
+/** Take a signal of the mask of `sf` into `*info`: its number, or 0 when
+ * none is pending. The look comes first without the big lock, which only the
+ * taking needs: a POSIX timer's signal rearms its timer under `timer_lock`
+ * (`sig_dequeue`), which only a holder of the big lock may take under
+ * `sig_lock`. Another thread may take the signal between the two, so the
+ * second look decides, in one hold with the taking. */
+static int sigfd_take(const struct sigfd *sf, struct k_siginfo *info)
+{
+    uint32_t flags;
+    uint64_t hit;
+    int signo;
+
+    if (sigfd_pending(sf) == 0) {
+        return 0;
+    }
+    bkl_enter();
+    flags = sig_irq_save();
+    hit = sigfd_pending(sf);
+    signo = hit ? sig_dequeue(hit, info) : 0;
+    sig_irq_restore(flags);
+    bkl_exit();
+    return signo;
 }
 
 /**
@@ -7468,7 +7459,8 @@ static int sigfd_ready(void *arg)
  * is: a signal of the mask that the thread blocks goes to another thread
  * that does not block it, or ends the process, as on Linux; only one that
  * no thread takes is left for the read. EINVAL for a buffer shorter than a
- * record, EFAULT when no record could be copied.
+ * record, EFAULT when no record could be copied. Runs without the big lock
+ * but for the taking of a signal (`sigfd_take`).
  */
 static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -7481,25 +7473,23 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
     }
     while (done + sizeof(one) <= count) {
         struct k_siginfo info;
-        uint64_t hit = sig_pending_now() & sf->mask;
-        int32_t signo;
+        int signo = sigfd_take(sf, &info);
+        int rc;
 
-        if (hit) {
-            signo = sig_dequeue(hit, &info);
-        } else if (done > 0) {
-            break;
-        } else if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
-            return -EAGAIN;
-        } else {
-            int rc =
-                wq_wait_event_as(&current_proc->tg->sigfd, sigfd_ready, sf, "signalfd_dequeue");
-
+        if (signo == 0) {
+            if (done > 0) {
+                break;
+            }
+            if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
+                return -EAGAIN;
+            }
+            rc = wq_wait_event_as(&current_proc->tg->sigfd, sigfd_ready, sf, "signalfd_dequeue");
             if (rc < 0) {
                 return rc;
             }
             continue;
         }
-        signalfd_fill_siginfo(one, (int)signo, &info);
+        signalfd_fill_siginfo(one, signo, &info);
         if (copy_to_user((void __user *)(buf + done), one, sizeof(one)) != 0) {
             return done > 0 ? (int32_t)done : -EFAULT;
         }
@@ -7509,9 +7499,9 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 }
 
 /** Readable while a signal of the mask is pending for the poller; its queue
- * is the poller's process's signalfd queue, which every signal sent wakes,
- * as Linux 6.12.115's `signalfd_poll` waits on `signalfd_wqh`
- * (fs/signalfd.c:51-65). */
+ * is the poller's process's signalfd queue, which every signal sent and
+ * every change of a mask wakes, as Linux 6.12.115's `signalfd_poll` waits on
+ * `signalfd_wqh` (fs/signalfd.c:51-65). Runs without the big lock. */
 static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct sigfd *sf = (struct sigfd *)e->priv;
@@ -7519,24 +7509,31 @@ static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (wq) {
         *wq = &current_proc->tg->sigfd;
     }
-    return (short)((sig_pending_now() & sf->mask) ? (events & POLLIN) : 0);
+    return (short)(sigfd_pending(sf) ? (events & POLLIN) : 0);
 }
 
-/** Free the signalfd's record when its last descriptor closes. */
+/** Free the signalfd's record when its last descriptor closes, without the
+ * big lock: no call is on it any more, since a call holds its descriptor
+ * (`fd_get`), and an epoll registration of it is gone (`epoll_release_file`).
+ * The queue its pollers wait on is their process's, not the record's. */
 static void sigfd_close(fd_entry_t *e)
 {
     kfree(e->priv);
     e->priv = NULL;
 }
 
-static const struct file_ops sigfd_ops = {sigfd_read,  NULL, sigfd_poll, NULL,
-                                          sigfd_close, NULL, NULL,       0};
+static const struct file_ops sigfd_ops = {
+    sigfd_read,  NULL, sigfd_poll, NULL,
+    sigfd_close, NULL, NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 /**
  * signalfd and signalfd4 take -1 for a new signalfd or the descriptor of one to
  * change, the mask and its size, which must be 8, and for signalfd4 the flags
  * SFD_NONBLOCK and SFD_CLOEXEC. SIGKILL and SIGSTOP are left out of the mask,
- * as Linux leaves them. Returns the descriptor, or -EINVAL for another size,
+ * as Linux leaves them. A change wakes the process's readers and pollers of
+ * signalfds, since a signal of the new mask may be pending already, as
+ * Linux's do_signalfd4 does (fs/signalfd.c:312-316 of 6.18). Runs without
+ * the big lock. Returns the descriptor, or -EINVAL for another size,
  * an unknown flag or an open descriptor that is not a signalfd, -EBADF for a
  * descriptor that is not open, -EFAULT, -ENOMEM, or `fd_alloc`'s error.
  */
@@ -7546,6 +7543,7 @@ static int32_t signalfd_common(isr_params_t *params, uint32_t flags)
     uint64_t mask;
     struct sigfd *sf;
     fd_entry_t *e;
+    uint32_t irq;
 
     if (SC_ARG(params, 2) != sizeof(mask) || (flags & ~(uint32_t)(SFD_NONBLOCK | SFD_CLOEXEC))) {
         return -EINVAL;
@@ -7562,7 +7560,10 @@ static int32_t signalfd_common(isr_params_t *params, uint32_t flags)
         if (e->ops != &sigfd_ops) {
             return -EINVAL;
         }
+        irq = sig_irq_save();
         ((struct sigfd *)e->priv)->mask = mask;
+        sig_irq_restore(irq);
+        wq_wake(&current_proc->tg->sigfd, WQ_DATA);
         return fd;
     }
     sf = kzalloc(sizeof(*sf));
@@ -7633,29 +7634,16 @@ long sys_gettid(isr_params_t *params)
     return (int32_t)pid_seen_of(current_proc);
 }
 
-/** Give every thread of the process of `p` the session `sid` and the
- * process group `pgid`, which are the process's, and the group's `serial`
- * (`pgrp_serial` in process.h). */
-static void group_set_ids(const process_t *p, uint32_t sid, uint32_t pgid, uint64_t serial)
-{
-    process_t *t;
-
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == p->tg) {
-            proc_set_group(t, sid, pgid);
-            t->pgrp_serial = serial;
-        }
-    }
-}
-
 /** The `pgrp_serial` of the process group `pgid` in the session `sid`,
- * which a member has, or 0 when the session has no such group. */
+ * which a member has, or 0 when the session has no such group. The caller
+ * holds the list lock. */
 static uint64_t pgrp_serial_in_session(uint32_t pgid, uint32_t sid)
 {
     const process_t *p;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->pgid == pgid && p->sid == sid) {
+    pgrp_for_each(p, pgid)
+    {
+        if (p->sid == sid) {
             return p->pgrp_serial;
         }
     }
@@ -7676,22 +7664,67 @@ static uint64_t pgrp_serial_in_session(uint32_t pgid, uint32_t sid)
  * from one (`tty_detached` in tgroup.h). The session has a scheduling group
  * of its own, into which every thread of the caller's process moves
  * (`autogroup_setsid`), as Linux's ksys_setsid calls
- * sched_autogroup_create_attach (kernel/sys.c:1252).
+ * sched_autogroup_create_attach (kernel/sys.c:1252). The check and the
+ * change are one hold of the list lock, as there.
  */
 long sys_setsid(isr_params_t *params)
 {
+    uint32_t flags;
+    int held;
+
     (void)params;
 
     if (!current_proc) {
         return -ESRCH;
     }
-    if (proc_group_held(current_proc->tgid, 0, 1, NULL)) {
+    flags = tasklist_write_lock();
+    held = proc_group_held(current_proc->tgid, 0, 1);
+    if (!held) {
+        proc_set_group_all(current_proc->tg, current_proc->tgid, current_proc->tgid,
+                           current_proc->tg->serial);
+        current_proc->tg->tty_detached = 0;
+    }
+    tasklist_write_unlock(flags);
+    if (held) {
         return -EPERM;
     }
-    group_set_ids(current_proc, current_proc->tgid, current_proc->tgid, current_proc->tg->serial);
-    current_proc->tg->tty_detached = 0;
     autogroup_setsid(current_proc);
     return (int32_t)pid_seen(current_proc->tgid);
+}
+
+/** Move the process of `target`, NULL for none, to the process group
+ * `pgid`, 0 for one of its own, for the caller: what `sys_setpgid` returns.
+ * The caller holds the list lock to write. */
+static int32_t setpgid_locked(process_t *target, uint32_t pgid)
+{
+    uint64_t serial;
+
+    if (!target || target->state == PROC_UNUSED || target->tg->live == 0) {
+        return -ESRCH;
+    }
+    if (target->tg != current_proc->tg) {
+        if (target->parent_pid != current_proc->tgid) {
+            return -ESRCH;
+        }
+        if (target->sid != current_proc->sid) {
+            return -EPERM;
+        }
+        if (target->tg->execed) {
+            return -EACCES;
+        }
+    }
+    if (target->sid == target->tgid) {
+        return -EPERM;
+    }
+    if (pgid == 0) {
+        pgid = target->tgid;
+    }
+    serial = pgid == target->tgid ? target->tg->serial : pgrp_serial_in_session(pgid, target->sid);
+    if (serial == 0) {
+        return -EPERM;
+    }
+    proc_set_group_all(target->tg, target->sid, pgid, serial);
+    return 0;
 }
 
 /**
@@ -7707,14 +7740,15 @@ long sys_setsid(isr_params_t *params)
  * the target takes that group's lifetime of the id. Returns 0;
  * -EINVAL for a negative pgid, -EPERM for a pgid the caller cannot see, and
  * -ESRCH for no such process. A child that has successfully executed a new
- * image cannot be moved by its parent; the call returns -EACCES.
+ * image cannot be moved by its parent; the call returns -EACCES. The checks
+ * and the change are one hold of the list lock, as in Linux's setpgid.
  */
 long sys_setpgid(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     int pgid = (int)SC_ARG(params, 1);
-    process_t *target;
-    uint64_t serial;
+    uint32_t flags;
+    int32_t rc;
 
     if (!current_proc) {
         return -ESRCH;
@@ -7728,42 +7762,27 @@ long sys_setpgid(isr_params_t *params)
             return -EPERM;
         }
     }
-    target = (pid == 0) ? current_proc : proc_named((uint32_t)pid);
-    if (!target || target->state == PROC_UNUSED || target->tg->live == 0) {
-        return -ESRCH;
-    }
-    if (target->tg != current_proc->tg && target->parent_pid != current_proc->tgid) {
-        return -ESRCH;
-    }
-    if (target->tg != current_proc->tg && target->sid != current_proc->sid) {
-        return -EPERM;
-    }
-    if (target->tg != current_proc->tg && target->tg->execed) {
-        return -EACCES;
-    }
-    if (target->sid == target->tgid) {
-        return -EPERM;
-    }
-    if (pgid == 0) {
-        pgid = (int)target->tgid;
-    }
-    serial = (uint32_t)pgid == target->tgid ? target->tg->serial
-                                            : pgrp_serial_in_session((uint32_t)pgid, target->sid);
-    if (serial == 0) {
-        return -EPERM;
-    }
-    group_set_ids(target, target->sid, (uint32_t)pgid, serial);
-    return 0;
+    flags = tasklist_write_lock();
+    rc = setpgid_locked(pid == 0 ? current_proc : proc_named((uint32_t)pid), (uint32_t)pgid);
+    tasklist_write_unlock(flags);
+    return rc;
 }
 
-/** Resolve a getpgid/getsid target: the caller for pid 0, else the named
- * process, or NULL for none. */
-static process_t *pgrp_target(int pid)
+/** The process group of the process the caller names `pid`, 0 for itself, or
+ * its session when `session` is nonzero, as the caller sees it, for getpgid
+ * and getsid; -ESRCH for no such process. */
+static int32_t pgrp_of(int pid, int session)
 {
-    if (pid == 0) {
-        return current_proc;
+    const process_t *p;
+    int32_t id = -ESRCH;
+
+    rcu_read_lock();
+    p = pid == 0 ? current_proc : proc_named((uint32_t)pid);
+    if (p) {
+        id = (int32_t)pid_seen(session ? p->sid : p->pgid);
     }
-    return proc_named((uint32_t)pid);
+    rcu_read_unlock();
+    return id;
 }
 
 /**
@@ -7773,17 +7792,13 @@ static process_t *pgrp_target(int pid)
 long sys_getpgid(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0), taken;
-    process_t *target;
-    long r = -ESRCH;
+    long r;
 
     if (!current_proc) {
         return -ESRCH;
     }
     taken = ids_lock(pid != 0);
-    target = pgrp_target(pid);
-    if (target) {
-        r = (int32_t)pid_seen(target->pgid);
-    }
+    r = pgrp_of(pid, 0);
     ids_unlock(taken);
     return r;
 }
@@ -7806,17 +7821,13 @@ long sys_getpgrp(isr_params_t *params)
 long sys_getsid(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0), taken;
-    process_t *target;
-    long r = -ESRCH;
+    long r;
 
     if (!current_proc) {
         return -ESRCH;
     }
     taken = ids_lock(pid != 0);
-    target = pgrp_target(pid);
-    if (target) {
-        r = (int32_t)pid_seen(target->sid);
-    }
+    r = pgrp_of(pid, 1);
     ids_unlock(taken);
     return r;
 }
@@ -7856,67 +7867,57 @@ long sys_umask(isr_params_t *params)
  * setuid takes a user ID. A caller with CAP_SETUID in its user namespace
  * (`id_capable`) gets it as its real, effective and saved IDs; another may
  * make its real or saved ID its effective one. The change is the calling
- * thread's alone, as on Linux; a new effective ID loses what `cred_moved`
- * takes away, and the capabilities move with the ids (`caps_fix_setuid`).
+ * thread's alone, as on Linux; a new effective ID loses what `cred_commit`
+ * takes away, and the capabilities move with the ids (`uids_commit`).
  * -EINVAL for -1 or an ID the namespace does not map (`ids_named`), -EPERM
- * otherwise.
+ * otherwise, or -ENOMEM.
  */
 long sys_setuid(isr_params_t *params)
 {
-    process_t *p = current_proc;
     uint32_t uid = (uint32_t)SC_ARG(params, 0);
-    uint32_t old_r = p->ruid, old_euid = p->euid, old_s = p->suid;
+    struct cred *c;
 
     if (uid == SC_ID_KEEP || ids_named(&uid, 1, 0) != 0) {
         return -EINVAL;
     }
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
+    }
     if (id_capable(CAP_SETUID)) {
-        if (proc_set_ruid(p, uid) != 0) {
-            return -ENOMEM;
-        }
-        p->euid = uid;
-        p->suid = uid;
-        fsuid_follow(p);
-        cred_moved(p, old_euid, p->egid);
-        caps_fix_setuid(p, old_r, old_euid, old_s);
-        return 0;
+        c->ruid = uid;
+        c->suid = uid;
+    } else if (uid != c->ruid && uid != c->suid) {
+        cred_put(c);
+        return -EPERM;
     }
-    if (uid == p->ruid || uid == p->suid) {
-        p->euid = uid;
-        fsuid_follow(p);
-        cred_moved(p, old_euid, p->egid);
-        caps_fix_setuid(p, old_r, old_euid, old_s);
-        return 0;
-    }
-    return -EPERM;
+    c->euid = uid;
+    return uids_commit(c);
 }
 
 /** setgid: setuid's rule over the group IDs, with CAP_SETGID; the
  * capabilities stay as they are. */
 long sys_setgid(isr_params_t *params)
 {
-    process_t *p = current_proc;
     uint32_t gid = (uint32_t)SC_ARG(params, 0);
-    uint32_t old_egid = p->egid;
+    struct cred *c;
 
     if (gid == SC_ID_KEEP || ids_named(&gid, 1, 1) != 0) {
         return -EINVAL;
     }
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
+    }
     if (id_capable(CAP_SETGID)) {
-        p->rgid = gid;
-        p->egid = gid;
-        p->sgid = gid;
-        fsgid_follow(p);
-        cred_moved(p, p->euid, old_egid);
-        return 0;
+        c->rgid = gid;
+        c->sgid = gid;
+    } else if (gid != c->rgid && gid != c->sgid) {
+        cred_put(c);
+        return -EPERM;
     }
-    if (gid == p->rgid || gid == p->sgid) {
-        p->egid = gid;
-        fsgid_follow(p);
-        cred_moved(p, p->euid, old_egid);
-        return 0;
-    }
-    return -EPERM;
+    c->egid = gid;
+    return gids_commit(c);
 }
 
 /**
@@ -7930,76 +7931,68 @@ long sys_setgid(isr_params_t *params)
  */
 long sys_setreuid(isr_params_t *params)
 {
-    process_t *p = current_proc;
+    const struct cred *old = current_proc->cred;
+    struct cred *c;
     uint32_t v[2];
-    uint32_t r, e, new_r, new_e;
-    uint32_t old_r = p->ruid, old_euid = p->euid, old_s = p->suid;
 
     v[0] = (uint32_t)SC_ARG(params, 0);
     v[1] = (uint32_t)SC_ARG(params, 1);
     if (ids_named(v, 2, 0) != 0) {
         return -EINVAL;
     }
-    r = v[0];
-    e = v[1];
-    new_r = (r == SC_ID_KEEP) ? p->ruid : r;
-    new_e = (e == SC_ID_KEEP) ? p->euid : e;
-    if (!id_capable(CAP_SETUID)) {
-        if (r != SC_ID_KEEP && new_r != p->ruid && new_r != p->euid) {
-            return -EPERM;
-        }
-        if (e != SC_ID_KEEP && new_e != p->ruid && new_e != p->euid && new_e != p->suid) {
-            return -EPERM;
-        }
+    if (!id_capable(CAP_SETUID) &&
+        ((v[0] != SC_ID_KEEP && v[0] != old->ruid && v[0] != old->euid) ||
+         (v[1] != SC_ID_KEEP && v[1] != old->ruid && v[1] != old->euid && v[1] != old->suid))) {
+        return -EPERM;
     }
-    r = p->ruid;
-    if (proc_set_ruid(p, new_r) != 0) {
+    c = cred_prepare();
+    if (!c) {
         return -ENOMEM;
     }
-    if (v[0] != SC_ID_KEEP || (e != SC_ID_KEEP && new_e != r)) {
-        p->suid = new_e;
+    if (v[0] != SC_ID_KEEP) {
+        c->ruid = v[0];
     }
-    p->euid = new_e;
-    fsuid_follow(p);
-    cred_moved(p, old_euid, p->egid);
-    caps_fix_setuid(p, old_r, old_euid, old_s);
-    return 0;
+    if (v[1] != SC_ID_KEEP) {
+        c->euid = v[1];
+    }
+    if (v[0] != SC_ID_KEEP || (v[1] != SC_ID_KEEP && v[1] != old->ruid)) {
+        c->suid = c->euid;
+    }
+    return uids_commit(c);
 }
 
 /** setregid: setreuid's rule over the group IDs, with CAP_SETGID; the
  * capabilities stay as they are. */
 long sys_setregid(isr_params_t *params)
 {
-    process_t *p = current_proc;
+    const struct cred *old = current_proc->cred;
+    struct cred *c;
     uint32_t v[2];
-    uint32_t r, e, new_r, new_e;
-    uint32_t old_egid = p->egid;
 
     v[0] = (uint32_t)SC_ARG(params, 0);
     v[1] = (uint32_t)SC_ARG(params, 1);
     if (ids_named(v, 2, 1) != 0) {
         return -EINVAL;
     }
-    r = v[0];
-    e = v[1];
-    new_r = (r == SC_ID_KEEP) ? p->rgid : r;
-    new_e = (e == SC_ID_KEEP) ? p->egid : e;
-    if (!id_capable(CAP_SETGID)) {
-        if (r != SC_ID_KEEP && new_r != p->rgid && new_r != p->egid) {
-            return -EPERM;
-        }
-        if (e != SC_ID_KEEP && new_e != p->rgid && new_e != p->egid && new_e != p->sgid) {
-            return -EPERM;
-        }
+    if (!id_capable(CAP_SETGID) &&
+        ((v[0] != SC_ID_KEEP && v[0] != old->rgid && v[0] != old->egid) ||
+         (v[1] != SC_ID_KEEP && v[1] != old->rgid && v[1] != old->egid && v[1] != old->sgid))) {
+        return -EPERM;
     }
-    if (r != SC_ID_KEEP || (e != SC_ID_KEEP && new_e != p->rgid)) {
-        p->sgid = new_e;
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
     }
-    p->rgid = new_r;
-    p->egid = new_e;
-    fsgid_follow(p);
-    cred_moved(p, p->euid, old_egid);
-    return 0;
+    if (v[0] != SC_ID_KEEP) {
+        c->rgid = v[0];
+    }
+    if (v[1] != SC_ID_KEEP) {
+        c->egid = v[1];
+    }
+    if (v[0] != SC_ID_KEEP || (v[1] != SC_ID_KEEP && v[1] != old->rgid)) {
+        c->sgid = c->egid;
+    }
+    return gids_commit(c);
 }
 
 /**
@@ -8014,10 +8007,10 @@ long sys_setregid(isr_params_t *params)
  */
 long sys_setresuid(isr_params_t *params)
 {
-    process_t *p = current_proc;
+    const struct cred *old = current_proc->cred;
+    struct cred *c;
     uint32_t v[3];
-    uint32_t r, e, s;
-    uint32_t old_r = p->ruid, old_euid = p->euid, old_s = p->suid;
+    int i;
 
     v[0] = (uint32_t)SC_ARG(params, 0);
     v[1] = (uint32_t)SC_ARG(params, 1);
@@ -8025,36 +8018,30 @@ long sys_setresuid(isr_params_t *params)
     if (ids_named(v, 3, 0) != 0) {
         return -EINVAL;
     }
-    r = v[0];
-    e = v[1];
-    s = v[2];
-    if ((r == SC_ID_KEEP || r == p->ruid) &&
-        (e == SC_ID_KEEP || (e == p->euid && e == proc_fsuid(p))) &&
-        (s == SC_ID_KEEP || s == p->suid)) {
+    if ((v[0] == SC_ID_KEEP || v[0] == old->ruid) &&
+        (v[1] == SC_ID_KEEP || (v[1] == old->euid && v[1] == cred_fsuid(old))) &&
+        (v[2] == SC_ID_KEEP || v[2] == old->suid)) {
         return 0;
     }
-    if (!id_capable(CAP_SETUID)) {
-        int i;
-
-        for (i = 0; i < 3; i++) {
-            if (v[i] != SC_ID_KEEP && v[i] != p->ruid && v[i] != p->euid && v[i] != p->suid) {
-                return -EPERM;
-            }
+    for (i = 0; !id_capable(CAP_SETUID) && i < 3; i++) {
+        if (v[i] != SC_ID_KEEP && v[i] != old->ruid && v[i] != old->euid && v[i] != old->suid) {
+            return -EPERM;
         }
     }
-    if (r != SC_ID_KEEP && proc_set_ruid(p, r) != 0) {
+    c = cred_prepare();
+    if (!c) {
         return -ENOMEM;
     }
-    if (e != SC_ID_KEEP) {
-        p->euid = e;
+    if (v[0] != SC_ID_KEEP) {
+        c->ruid = v[0];
     }
-    if (s != SC_ID_KEEP) {
-        p->suid = s;
+    if (v[1] != SC_ID_KEEP) {
+        c->euid = v[1];
     }
-    fsuid_follow(p);
-    cred_moved(p, old_euid, p->egid);
-    caps_fix_setuid(p, old_r, old_euid, old_s);
-    return 0;
+    if (v[2] != SC_ID_KEEP) {
+        c->suid = v[2];
+    }
+    return uids_commit(c);
 }
 
 /** setresgid: setresuid's rule over the group IDs, with CAP_SETGID and its
@@ -8062,10 +8049,10 @@ long sys_setresuid(isr_params_t *params)
  * stay as they are. */
 long sys_setresgid(isr_params_t *params)
 {
-    process_t *p = current_proc;
+    const struct cred *old = current_proc->cred;
+    struct cred *c;
     uint32_t v[3];
-    uint32_t r, e, s;
-    uint32_t old_egid = p->egid;
+    int i;
 
     v[0] = (uint32_t)SC_ARG(params, 0);
     v[1] = (uint32_t)SC_ARG(params, 1);
@@ -8073,35 +8060,30 @@ long sys_setresgid(isr_params_t *params)
     if (ids_named(v, 3, 1) != 0) {
         return -EINVAL;
     }
-    r = v[0];
-    e = v[1];
-    s = v[2];
-    if ((r == SC_ID_KEEP || r == p->rgid) &&
-        (e == SC_ID_KEEP || (e == p->egid && e == proc_fsgid(p))) &&
-        (s == SC_ID_KEEP || s == p->sgid)) {
+    if ((v[0] == SC_ID_KEEP || v[0] == old->rgid) &&
+        (v[1] == SC_ID_KEEP || (v[1] == old->egid && v[1] == cred_fsgid(old))) &&
+        (v[2] == SC_ID_KEEP || v[2] == old->sgid)) {
         return 0;
     }
-    if (!id_capable(CAP_SETGID)) {
-        int i;
-
-        for (i = 0; i < 3; i++) {
-            if (v[i] != SC_ID_KEEP && v[i] != p->rgid && v[i] != p->egid && v[i] != p->sgid) {
-                return -EPERM;
-            }
+    for (i = 0; !id_capable(CAP_SETGID) && i < 3; i++) {
+        if (v[i] != SC_ID_KEEP && v[i] != old->rgid && v[i] != old->egid && v[i] != old->sgid) {
+            return -EPERM;
         }
     }
-    if (r != SC_ID_KEEP) {
-        p->rgid = r;
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
     }
-    if (e != SC_ID_KEEP) {
-        p->egid = e;
+    if (v[0] != SC_ID_KEEP) {
+        c->rgid = v[0];
     }
-    if (s != SC_ID_KEEP) {
-        p->sgid = s;
+    if (v[1] != SC_ID_KEEP) {
+        c->egid = v[1];
     }
-    fsgid_follow(p);
-    cred_moved(p, p->euid, old_egid);
-    return 0;
+    if (v[2] != SC_ID_KEEP) {
+        c->sgid = v[2];
+    }
+    return gids_commit(c);
 }
 
 /**
@@ -8110,11 +8092,12 @@ long sys_setresgid(isr_params_t *params)
  * caller's real, effective, saved or file-system ID, or the caller holds
  * CAP_SETUID in its user namespace (`id_capable`). The call has no error,
  * as on Linux: an ID that is refused, or that the namespace does not map, -1
- * among them, changes nothing, and the previous file-system user ID comes
- * back either way, as the namespace sees it, which is how a program reads
- * it. The ID is the calling thread's alone and stays apart from the
- * effective one until the next call that sets user IDs or an exec
- * (`fsuid_follow`); a change undoes what `cred_undump` takes away. A change
+ * among them, and one for which memory is short, changes nothing, and the
+ * previous file-system user ID comes back either way, as the namespace sees
+ * it, which is how a program reads it. The ID is the calling thread's alone
+ * and stays apart from the effective one until the next call that sets user
+ * IDs or an exec (`uids_commit`); a change loses what `cred_commit` takes
+ * away. A change
  * from root takes the capabilities of CAP_FS_SET out of the effective set
  * and one to root gives back those permitted (`caps_fix_setfsuid`); a call
  * that sets user IDs and so brings the file-system ID back to root leaves
@@ -8122,20 +8105,21 @@ long sys_setresgid(isr_params_t *params)
  */
 static long fsuid_set(uint32_t uid)
 {
-    process_t *p = current_proc;
-    uint32_t old = proc_fsuid(p);
+    const struct cred *old = current_proc->cred;
+    uint32_t was = cred_fsuid(old);
     int64_t k = uid == SC_ID_KEEP ? -1 : uid_named(uid);
+    struct cred *c;
 
     uid = (uint32_t)k;
-    if (k >= 0 && uid != old &&
-        (uid == p->ruid || uid == p->euid || uid == p->suid || id_capable(CAP_SETUID))) {
-        caps_fix_setfsuid(p, old, uid);
-        p->fsuid = uid;
-        p->fs_own |= PROC_FSUID_OWN;
-        cred_undump(p);
-        proc_cred_commit(p);
+    if (k >= 0 && uid != was &&
+        (uid == old->ruid || uid == old->euid || uid == old->suid || id_capable(CAP_SETUID)) &&
+        (c = cred_prepare()) != NULL) {
+        caps_fix_setfsuid(c, was, uid);
+        c->fsuid = uid;
+        c->fs_own |= PROC_FSUID_OWN;
+        cred_commit(c);
     }
-    return (long)uid_seen(old);
+    return (long)uid_seen(was);
 }
 
 /** `fsuid_set` for the file-system group ID, with CAP_SETGID, which also
@@ -8143,19 +8127,20 @@ static long fsuid_set(uint32_t uid)
  * as they are. */
 static long fsgid_set(uint32_t gid)
 {
-    process_t *p = current_proc;
-    uint32_t old = proc_fsgid(p);
+    const struct cred *old = current_proc->cred;
+    uint32_t was = cred_fsgid(old);
     int64_t k = gid == SC_ID_KEEP ? -1 : gid_named(gid);
+    struct cred *c;
 
     gid = (uint32_t)k;
-    if (k >= 0 && gid != old &&
-        (gid == p->rgid || gid == p->egid || gid == p->sgid || id_capable(CAP_SETGID))) {
-        p->fsgid = gid;
-        p->fs_own |= PROC_FSGID_OWN;
-        cred_undump(p);
-        proc_cred_commit(p);
+    if (k >= 0 && gid != was &&
+        (gid == old->rgid || gid == old->egid || gid == old->sgid || id_capable(CAP_SETGID)) &&
+        (c = cred_prepare()) != NULL) {
+        c->fsgid = gid;
+        c->fs_own |= PROC_FSGID_OWN;
+        cred_commit(c);
     }
-    return (long)gid_seen(old);
+    return (long)gid_seen(was);
 }
 
 /** The 32-bit ID of a 16-bit ID argument, as Linux's low2highuid: its low
@@ -8198,8 +8183,8 @@ long sys_setfsgid16(isr_params_t *params)
  * -EFAULT. */
 long sys_getresuid(isr_params_t *params)
 {
-    process_t *p = current_proc;
-    uint32_t r = uid_seen(p->ruid), e = uid_seen(p->euid), s = uid_seen(p->suid);
+    const struct cred *c = current_proc->cred;
+    uint32_t r = uid_seen(c->ruid), e = uid_seen(c->euid), s = uid_seen(c->suid);
 
     if (copy_to_user((void __user *)SC_ARG(params, 0), &r, sizeof(r)) != 0 ||
         copy_to_user((void __user *)SC_ARG(params, 1), &e, sizeof(e)) != 0 ||
@@ -8212,8 +8197,8 @@ long sys_getresuid(isr_params_t *params)
 /** getresgid: getresuid's report of the group IDs. */
 long sys_getresgid(isr_params_t *params)
 {
-    process_t *p = current_proc;
-    uint32_t r = gid_seen(p->rgid), e = gid_seen(p->egid), s = gid_seen(p->sgid);
+    const struct cred *c = current_proc->cred;
+    uint32_t r = gid_seen(c->rgid), e = gid_seen(c->egid), s = gid_seen(c->sgid);
 
     if (copy_to_user((void __user *)SC_ARG(params, 0), &r, sizeof(r)) != 0 ||
         copy_to_user((void __user *)SC_ARG(params, 1), &e, sizeof(e)) != 0 ||
@@ -8234,16 +8219,16 @@ long sys_getresgid(isr_params_t *params)
  */
 long sys_setgroups(isr_params_t *params)
 {
-    process_t *p = current_proc;
     uint32_t size = USER_LEN32(SC_ARG(params, 0));
     uintptr_t list_ptr = SC_ARG(params, 1);
     struct group_list *list;
+    struct cred *c;
     uint32_t i;
 
     if (size > NGROUPS_MAX) {
         return -EINVAL; /* sized before privilege, the order Linux reports */
     }
-    if (!id_capable(CAP_SETGID) || ns_setgroups_denied(p)) {
+    if (!id_capable(CAP_SETGID) || ns_setgroups_denied(current_proc)) {
         return -EPERM;
     }
     list = proc_groups_alloc(size);
@@ -8264,9 +8249,14 @@ long sys_setgroups(isr_params_t *params)
         proc_groups_put(list);
         return -EINVAL;
     }
+    c = cred_prepare();
+    if (!c) {
+        proc_groups_put(list);
+        return -ENOMEM;
+    }
     proc_groups_sort(list);
-    proc_groups_set(p, list);
-    proc_cred_commit(p);
+    cred_groups_set(c, list);
+    cred_commit(c);
     return 0;
 }
 
@@ -8278,7 +8268,7 @@ long sys_setgroups(isr_params_t *params)
  */
 long sys_getgroups(isr_params_t *params)
 {
-    process_t *p = current_proc;
+    const struct cred *c = current_proc->cred;
     uint32_t size = USER_LEN32(SC_ARG(params, 0));
     uintptr_t list_ptr = SC_ARG(params, 1);
     uint32_t i;
@@ -8287,19 +8277,19 @@ long sys_getgroups(isr_params_t *params)
         return -EINVAL; /* the ABI size is signed; a negative is not a count */
     }
     if (size == 0) {
-        return (int32_t)p->ngroups;
+        return (int32_t)c->ngroups;
     }
-    if (size < p->ngroups) {
+    if (size < c->ngroups) {
         return -EINVAL;
     }
-    for (i = 0; i < p->ngroups; i++) {
-        uint32_t g = gid_seen(p->groups[i]);
+    for (i = 0; i < c->ngroups; i++) {
+        uint32_t g = gid_seen(c->groups[i]);
 
         if (copy_to_user((void __user *)(list_ptr + i * 4), &g, sizeof(g)) != 0) {
             return -EFAULT;
         }
     }
-    return (int32_t)p->ngroups;
+    return (int32_t)c->ngroups;
 }
 
 /* The resources: nine are kept in the record and enforced, and the rest
@@ -8382,6 +8372,7 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
 {
     int slot = rlimit_slot(resource);
     process_t *t;
+    uint32_t flags;
 
     if (slot < 0) {
         return 0;
@@ -8395,12 +8386,13 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
     if (slot == RLIM_NOFILE && max > (unsigned long)fd_nr_open) {
         return -EPERM;
     }
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == p->tg) {
-            t->rlim[slot].cur = cur;
-            t->rlim[slot].max = max;
-        }
+    flags = tasklist_read_lock();
+    tgroup_for_each(t, p->tg)
+    {
+        t->rlim[slot].cur = cur;
+        t->rlim[slot].max = max;
     }
+    tasklist_read_unlock(flags);
     return 0;
 }
 
@@ -8413,30 +8405,35 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
  * started, or to one with CAP_SYS_RESOURCE in its user namespace. A zombie
  * counts until it is reaped, since its record
  * keeps its limits and its thread group until then, as a Linux zombie keeps
- * its `signal_struct`. Returns 0, -ESRCH for a pid the caller's PID
+ * its `signal_struct`. Returns 0, with a reference to the process that the
+ * caller drops with `proc_ref_put`, -ESRCH for a pid the caller's PID
  * namespace does not show or no record has, or -EPERM.
  */
 static int rlimit_target(uint32_t pid, process_t **out)
 {
+    const struct cred *me = current_proc->cred, *c;
     process_t *p;
+    int own;
 
-    *out = current_proc;
+    *out = NULL;
     if (pid == 0) {
+        proc_ref_get(current_proc);
+        *out = current_proc;
         return 0;
     }
-    pid = pid_named(pid);
-    if (pid == current_proc->tgid) {
-        return 0;
-    }
-    p = pid != 0 ? get_process(pid) : NULL;
+    p = proc_named_ref(pid);
     if (!p || p->state == PROC_UNUSED) {
+        proc_ref_put(p);
         return -ESRCH;
     }
-    if (!ns_capable(current_proc, proc_userns(p), CAP_SYS_RESOURCE) &&
-        (proc_userns(p) != proc_userns(current_proc) || p->ruid != current_proc->ruid ||
-         p->euid != current_proc->ruid || p->suid != current_proc->ruid ||
-         p->rgid != current_proc->rgid || p->egid != current_proc->rgid ||
-         p->sgid != current_proc->rgid)) {
+    rcu_read_lock();
+    c = proc_cred(p);
+    own = p->pid == current_proc->tgid ||
+          (c->userns == me->userns && cred_ids_all(c, me->ruid, me->rgid));
+    own = own || ns_capable(current_proc, c->userns, CAP_SYS_RESOURCE);
+    rcu_read_unlock();
+    if (!own) {
+        proc_ref_put(p);
         return -EPERM;
     }
     *out = p;
@@ -8556,6 +8553,7 @@ long sys_prlimit64(isr_params_t *params)
         return rc;
     }
     if (resource >= RLIM_NLIMITS) {
+        proc_ref_put(p);
         return -EINVAL;
     }
     rlimit_for(p, resource, &cur, &max);
@@ -8564,6 +8562,7 @@ long sys_prlimit64(isr_params_t *params)
     if (newp) {
         rc = rlimit_set(p, resource, rlimit_from64(in[0]), rlimit_from64(in[1]));
     }
+    proc_ref_put(p);
     if (oldp && copy_to_user((void __user *)oldp, out, sizeof(out)) != 0) {
         return -EFAULT;
     }
@@ -9583,47 +9582,34 @@ int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size)
 }
 
 /**
- * Count each address space once, however many threads share it. The mark
- * is private to a pass under the big lock, as in `paging_zap_where`. If a
- * region lock must be waited for, begin a new pass: the process list may
- * have changed. The caller holds the segment throughout. A segment with
- * no file mappings has no attachments.
+ * Count each address space once, however many threads share it
+ * (`struct space_walk`). The caller holds the segment and the big lock,
+ * which lets one count run at a time but goes during a wait for a space's
+ * regions' lock, so a count that waited begins again. A segment with no file
+ * mappings has no attachments.
  */
 uint32_t shm_attaches(const struct shmem *sh)
 {
     static uint32_t walks;
-    const process_t *p;
+    struct space_walk w;
     struct mm *mm;
-    uint32_t n, walk;
+    uint32_t n;
     const vma_t *r;
 
 again:
     if (sh->maps == 0) {
         return 0;
     }
-    if (walks == 0xFFFFFFFFUL) {
-        for (p = proc_list; p; p = p->next) {
-            if (p->mm) {
-                p->mm->shm_walk = 0;
-            }
-        }
-        walks = 0;
-    }
-    walk = ++walks;
+    walks = SPACE_MARK_NEXT(walks);
+    space_walk_begin(&w, offsetof(struct mm, shm_walk), walks, mm_put_async);
     n = 0;
-    for (p = proc_list; p; p = p->next) {
-        mm = p->mm;
-        if (!mm || mm->shm_walk == walk) {
-            continue;
-        }
+    while ((mm = space_walk_next(&w)) != NULL) {
         if (!mmap_read_trylock(mm)) {
-            mm_get(mm);
             mmap_read_lock(mm);
             mmap_unlock(mm);
-            mm_put(mm);
+            space_walk_end(&w);
             goto again;
         }
-        mm->shm_walk = walk;
         for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
             n += r->pgoff == 0 && filemap_shmem(r->file) == sh;
         }
@@ -10700,6 +10686,21 @@ long sys_msync(isr_params_t *params)
 
 #define NICE_MAX 19
 
+/** Whether the caller's effective uid is the real or the effective one of
+ * `p`, which lets it change `p`'s scheduling without CAP_SYS_NICE. */
+static int sched_ids_may(const process_t *p)
+{
+    uint32_t euid = current_proc->cred->euid;
+    const struct cred *c;
+    int may;
+
+    rcu_read_lock();
+    c = proc_cred(p);
+    may = euid == c->ruid || euid == c->euid;
+    rcu_read_unlock();
+    return may;
+}
+
 /**
  * Whether `p` is a target of a priority call: the process `who` names for
  * PRIO_PROCESS, a member of group `who` for PRIO_PGRP, and a process of real
@@ -10718,7 +10719,7 @@ static int prio_target(const process_t *p, int which, uint32_t who)
     case PRIO_PGRP:
         return p->pgid == (who != 0 ? who : current_proc->pgid);
     default:
-        return p->ruid == (who != 0 ? who : current_proc->ruid);
+        return proc_ruid(p) == (who != 0 ? who : current_proc->cred->ruid);
     }
 }
 
@@ -10771,15 +10772,18 @@ long sys_getpriority(isr_params_t *params)
     uint32_t who = prio_who(which, (uint32_t)SC_ARG(params, 1));
     process_t *p;
     int32_t best = -ESRCH;
+    uint32_t flags;
 
     if (which < PRIO_PROCESS || which > PRIO_USER) {
         return -EINVAL;
     }
+    flags = tasklist_read_lock();
     for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (prio_target(p, which, who) && 20 - p->nice > best) {
             best = 20 - p->nice;
         }
     }
+    tasklist_read_unlock(flags);
     return best;
 }
 
@@ -10810,6 +10814,7 @@ long sys_setpriority(isr_params_t *params)
     int32_t nice = (int32_t)SC_ARG(params, 2);
     process_t *p;
     int32_t rc = -ESRCH;
+    uint32_t flags;
 
     if (which < PRIO_PROCESS || which > PRIO_USER) {
         return -EINVAL;
@@ -10820,12 +10825,12 @@ long sys_setpriority(isr_params_t *params)
     if (nice > NICE_MAX) {
         nice = NICE_MAX;
     }
+    flags = tasklist_read_lock();
     for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (!prio_target(p, which, who)) {
             continue;
         }
-        if (!ns_capable(current_proc, proc_userns(p), CAP_SYS_NICE) &&
-            current_proc->euid != p->ruid && current_proc->euid != p->euid) {
+        if (!ns_capable(current_proc, proc_userns(p), CAP_SYS_NICE) && !sched_ids_may(p)) {
             rc = -EPERM;
             continue;
         }
@@ -10838,6 +10843,7 @@ long sys_setpriority(isr_params_t *params)
         }
         sched_set_nice(p, nice);
     }
+    tasklist_read_unlock(flags);
     return rc;
 }
 
@@ -10903,6 +10909,7 @@ long sys_ioprio_set(isr_params_t *params)
     uint32_t who = prio_who(which - 1, (uint32_t)SC_ARG(params, 1));
     process_t *p;
     int32_t rc;
+    uint32_t flags;
 
     if (which < IOPRIO_WHO_PROCESS || which > IOPRIO_WHO_USER) {
         return -EINVAL;
@@ -10912,17 +10919,21 @@ long sys_ioprio_set(isr_params_t *params)
         return rc;
     }
     rc = -ESRCH;
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (!prio_target(p, which - 1, who)) {
             continue;
         }
-        if (!proc_capable(current_proc, CAP_SYS_NICE) && p->ruid != current_proc->euid &&
-            p->ruid != current_proc->ruid) {
-            return -EPERM;
+        if (!proc_capable(current_proc, CAP_SYS_NICE) && proc_ruid(p) != current_proc->cred->euid &&
+            proc_ruid(p) != current_proc->cred->ruid) {
+            rc = -EPERM;
+            break;
         }
         p->ioprio = (uint16_t)SC_ARG(params, 2);
         rc = 0;
     }
+    tasklist_read_unlock(flags);
     return rc;
 }
 
@@ -10941,11 +10952,14 @@ long sys_ioprio_get(isr_params_t *params)
     uint32_t who = prio_who(which - 1, (uint32_t)SC_ARG(params, 1));
     process_t *p;
     int32_t best = -ESRCH;
+    uint32_t flags;
 
     if (which < IOPRIO_WHO_PROCESS || which > IOPRIO_WHO_USER) {
         return -EINVAL;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         int32_t prio, a, b;
 
         if (!prio_target(p, which - 1, who)) {
@@ -10960,6 +10974,7 @@ long sys_ioprio_get(isr_params_t *params)
         b = prio >> 13 == IOPRIO_CLASS_NONE ? IOPRIO_BE_NORM : prio;
         best = a < b ? a : b;
     }
+    tasklist_read_unlock(flags);
     return best;
 }
 
@@ -11019,14 +11034,17 @@ static uint64_t cpu_online_mask(void)
 
 /**
  * The process a scheduling call names: the caller for pid 0, otherwise the
- * process with that pid, zombies included as Linux includes them, or NULL.
+ * process with that pid, zombies included as Linux includes them, or NULL. It
+ * comes with a reference, which the caller drops with `proc_ref_put`, as
+ * Linux's find_get_task gives one.
  */
 static process_t *sched_target(int pid)
 {
     if (pid == 0) {
+        proc_ref_get(current_proc);
         return current_proc;
     }
-    return proc_named((uint32_t)pid);
+    return proc_named_ref((uint32_t)pid);
 }
 
 /**
@@ -11036,8 +11054,7 @@ static process_t *sched_target(int pid)
  */
 static int sched_may_change(const process_t *p)
 {
-    return proc_capable(current_proc, CAP_SYS_NICE) || current_proc->euid == p->euid ||
-           current_proc->euid == p->ruid;
+    return proc_capable(current_proc, CAP_SYS_NICE) || sched_ids_may(p);
 }
 
 /**
@@ -11305,7 +11322,7 @@ static int32_t sched_apply(process_t *p, const struct sched_req *a)
 static int32_t sched_set(int pid, int policy, const void __user *uparam)
 {
     struct sched_req a;
-    int32_t priority;
+    int32_t priority, rc;
     process_t *p;
 
     if (!uparam || pid < 0) {
@@ -11327,7 +11344,9 @@ static int32_t sched_set(int pid, int policy, const void __user *uparam)
     a.priority = (uint32_t)priority;
     a.nice = p->nice;
     a.runtime = p->sched_slice;
-    return sched_apply(p, &a);
+    rc = sched_apply(p, &a);
+    proc_ref_put(p);
+    return rc;
 }
 
 /** sched_setscheduler takes pid, policy and the struct sched_param; see
@@ -11453,6 +11472,7 @@ long sys_sched_setattr(isr_params_t *params)
         sched_get_params(p, &k);
     }
     if ((k.sched_flags >> 32) != 0) {
+        proc_ref_put(p);
         return -EINVAL; /* no flag Linux knows is there */
     }
     a.policy = (k.sched_flags & SCHED_FLAG_KEEP_POLICY) ? -1 : (int)k.sched_policy;
@@ -11462,7 +11482,9 @@ long sys_sched_setattr(isr_params_t *params)
     a.runtime = k.sched_runtime;
     a.deadline = k.sched_deadline;
     a.period = k.sched_period;
-    return sched_apply(p, &a);
+    rc = sched_apply(p, &a);
+    proc_ref_put(p);
+    return rc;
 }
 
 /**
@@ -11496,6 +11518,7 @@ long sys_sched_getattr(isr_params_t *params)
         k.sched_flags |= SCHED_FLAG_RESET_ON_FORK;
     }
     sched_get_params(p, &k);
+    proc_ref_put(p);
     k.sched_flags &= SCHED_FLAG_ALL;
     k.size = usize < SCHED_ATTR_SIZE_VER1 ? usize : SCHED_ATTR_SIZE_VER1;
     if (!user_span_ok(uattr, usize) || copy_to_user((void __user *)uattr, &k, k.size) != 0) {
@@ -11512,6 +11535,7 @@ long sys_sched_getscheduler(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     process_t *p;
+    long policy;
 
     if (pid < 0) {
         return -EINVAL;
@@ -11520,7 +11544,9 @@ long sys_sched_getscheduler(isr_params_t *params)
     if (!p) {
         return -ESRCH;
     }
-    return (long)p->sched_policy | (p->sched_reset ? SCHED_RESET_ON_FORK : 0);
+    policy = (long)p->sched_policy | (p->sched_reset ? SCHED_RESET_ON_FORK : 0);
+    proc_ref_put(p);
+    return policy;
 }
 
 /**
@@ -11533,19 +11559,18 @@ long sys_sched_getparam(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     void __user *uparam = (void __user *)SC_ARG(params, 1);
-    int32_t priority = 0;
+    int32_t priority;
+    process_t *p;
 
     if (!uparam || pid < 0) {
         return -EINVAL;
     }
-    {
-        process_t *p = sched_target(pid);
-
-        if (!p) {
-            return -ESRCH;
-        }
-        priority = p->rt_priority;
+    p = sched_target(pid);
+    if (!p) {
+        return -ESRCH;
     }
+    priority = p->rt_priority;
+    proc_ref_put(p);
     return copy_to_user(uparam, &priority, sizeof(priority)) != 0 ? -EFAULT : 0;
 }
 
@@ -11604,6 +11629,7 @@ long sys_sched_rr_get_interval(isr_params_t *params)
         return -ESRCH;
     }
     ns = sched_rr_interval_ns(p);
+    proc_ref_put(p);
     slice.tv_sec = (long)tick_div64(ns, 1000000000u, &rem);
     slice.tv_nsec = (long)rem;
     if (copy_to_user((void __user *)SC_ARG(params, 1), &slice, sizeof(slice)) != 0) {
@@ -11638,6 +11664,7 @@ long sys_sched_getaffinity(isr_params_t *params)
         return -ESRCH;
     }
     mask = p->affinity & cpu_online_mask();
+    proc_ref_put(p);
     if (copy_to_user((void __user *)SC_ARG(params, 2), &mask, bytes) != 0) {
         return -EFAULT;
     }
@@ -11974,6 +12001,7 @@ long sys_sched_setaffinity(isr_params_t *params)
     unsigned long len = SC_ARG(params, 1);
     uint64_t mask = 0;
     process_t *p;
+    int32_t rc = 0;
 
     if (len > cpu_mask_bytes()) {
         len = cpu_mask_bytes();
@@ -11985,18 +12013,18 @@ long sys_sched_setaffinity(isr_params_t *params)
     if (!p) {
         return -ESRCH;
     }
-    if (!sched_may_change(p)) {
-        return -EPERM;
-    }
     mask &= cpu_online_mask();
-    if (p->sched_policy == SCHED_DEADLINE && mask != cpu_online_mask()) {
-        return -EBUSY; /* Linux's dl_task_check_affinity */
+    if (!sched_may_change(p)) {
+        rc = -EPERM;
+    } else if (p->sched_policy == SCHED_DEADLINE && mask != cpu_online_mask()) {
+        rc = -EBUSY; /* Linux's dl_task_check_affinity */
+    } else if (mask == 0) {
+        rc = -EINVAL;
+    } else {
+        sched_set_affinity(p, mask);
     }
-    if (mask == 0) {
-        return -EINVAL;
-    }
-    sched_set_affinity(p, mask);
-    return 0;
+    proc_ref_put(p);
+    return rc;
 }
 
 /* The prctl options this kernel has; every other is EINVAL, as Linux returns
@@ -12067,41 +12095,60 @@ static int cap_in(const uint32_t *set, unsigned long cap)
  * its permitted (`cap_word`) and inheritable sets and no
  * SECBIT_NO_CAP_AMBIENT_RAISE, else -EPERM; PR_CAP_AMBIENT_LOWER takes it
  * out, and PR_CAP_AMBIENT_CLEAR_ALL, whose `cap` must be 0 too, empties the
- * set. -EINVAL for another operation or a capability past CAP_LAST_CAP.
+ * set. -EINVAL for another operation or a capability past CAP_LAST_CAP,
+ * -ENOMEM.
  */
 static long prctl_ambient(unsigned long op, unsigned long cap, unsigned long rest)
 {
-    process_t *p = current_proc;
+    const struct cred *old = current_proc->cred;
+    uint32_t word = (uint32_t)cap >> 5, bit = 1u << (cap & 31u);
+    struct cred *c;
 
-    if (op == PR_CAP_AMBIENT_CLEAR_ALL) {
-        if (cap != 0 || rest != 0) {
-            return -EINVAL;
-        }
-        p->cap_amb[0] = p->cap_amb[1] = 0;
-        proc_cred_commit(p);
-        return 0;
-    }
-    if (cap > CAP_LAST_CAP || rest != 0) {
+    if (op == PR_CAP_AMBIENT_CLEAR_ALL ? cap != 0 || rest != 0 : cap > CAP_LAST_CAP || rest != 0) {
         return -EINVAL;
     }
     switch (op) {
     case PR_CAP_AMBIENT_IS_SET:
-        return cap_in(p->cap_amb, cap);
+        return cap_in(old->cap_amb, cap);
     case PR_CAP_AMBIENT_RAISE:
-        if (!(cap_word(p, (uint32_t)cap >> 5) & (1u << (cap & 31u))) || !cap_in(p->cap_inh, cap) ||
-            (p->securebits & SECBIT_NO_CAP_AMBIENT_RAISE)) {
+        if (!(cap_word(current_proc, word) & bit) || !cap_in(old->cap_inh, cap) ||
+            (old->securebits & SECBIT_NO_CAP_AMBIENT_RAISE)) {
             return -EPERM;
         }
-        p->cap_amb[cap >> 5] |= 1u << (cap & 31u);
-        proc_cred_commit(p);
-        return 0;
+        break;
     case PR_CAP_AMBIENT_LOWER:
-        p->cap_amb[cap >> 5] &= ~(1u << (cap & 31u));
-        proc_cred_commit(p);
-        return 0;
+    case PR_CAP_AMBIENT_CLEAR_ALL:
+        break;
     default:
         return -EINVAL;
     }
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
+    }
+    if (op == PR_CAP_AMBIENT_RAISE) {
+        c->cap_amb[word] |= bit;
+    } else if (op == PR_CAP_AMBIENT_LOWER) {
+        c->cap_amb[word] &= ~bit;
+    } else {
+        c->cap_amb[0] = c->cap_amb[1] = 0;
+    }
+    cred_commit(c);
+    return 0;
+}
+
+/** Commit the calling thread's credentials with the securebits `bits`: 0, or
+ * -ENOMEM. */
+static long securebits_set(uint32_t bits)
+{
+    struct cred *c = cred_prepare();
+
+    if (!c) {
+        return -ENOMEM;
+    }
+    c->securebits = bits;
+    cred_commit(c);
+    return 0;
 }
 
 /**
@@ -12141,18 +12188,15 @@ static long prctl_thp_disable(int on)
  */
 static long prctl_securebits(unsigned long bits)
 {
-    process_t *p = current_proc;
-    uint32_t old = p->securebits;
+    uint32_t old = current_proc->cred->securebits;
 
     if ((((old & SECBIT_ALL_LOCKS) >> 1) & (old ^ bits)) != 0 ||
         (old & SECBIT_ALL_LOCKS & ~bits) != 0 ||
         (bits & ~(unsigned long)(SECBIT_ALL_LOCKS | SECBIT_ALL_BITS)) != 0 ||
-        !cap_holds(p, CAP_SETPCAP)) {
+        !cap_holds(current_proc, CAP_SETPCAP)) {
         return -EPERM;
     }
-    p->securebits = (uint32_t)bits;
-    proc_cred_commit(p);
-    return 0;
+    return securebits_set((uint32_t)bits);
 }
 
 /**
@@ -12163,21 +12207,15 @@ static long prctl_securebits(unsigned long bits)
  */
 static long prctl_keepcaps(unsigned long on)
 {
-    process_t *p = current_proc;
+    uint32_t old = current_proc->cred->securebits;
 
     if (on > 1) {
         return -EINVAL;
     }
-    if (p->securebits & SECBIT_KEEP_CAPS_LOCKED) {
+    if (old & SECBIT_KEEP_CAPS_LOCKED) {
         return -EPERM;
     }
-    if (on) {
-        p->securebits |= SECBIT_KEEP_CAPS;
-    } else {
-        p->securebits &= ~SECBIT_KEEP_CAPS;
-    }
-    proc_cred_commit(p);
-    return 0;
+    return securebits_set(on ? old | SECBIT_KEEP_CAPS : old & ~SECBIT_KEEP_CAPS);
 }
 
 /**
@@ -12190,17 +12228,23 @@ static long prctl_keepcaps(unsigned long on)
  */
 static long prctl_bset(unsigned long option, unsigned long cap)
 {
+    struct cred *c;
+
     if (cap > CAP_LAST_CAP) {
         return -EINVAL;
     }
     if (option == PR_CAPBSET_READ) {
-        return cap_in(current_proc->bset_lost, cap) ? 0 : 1;
+        return cap_in(current_proc->cred->bset_lost, cap) ? 0 : 1;
     }
     if (!cap_holds(current_proc, CAP_SETPCAP)) {
         return -EPERM;
     }
-    current_proc->bset_lost[cap >> 5] |= 1u << (cap & 31u);
-    proc_cred_commit(current_proc);
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
+    }
+    c->bset_lost[cap >> 5] |= 1u << (cap & 31u);
+    cred_commit(c);
     return 0;
 }
 
@@ -12327,11 +12371,11 @@ static long prctl_do(isr_params_t *params)
     case PR_CAP_AMBIENT:
         return prctl_ambient(arg2, SC_ARG(params, 2), SC_ARG(params, 3) | SC_ARG(params, 4));
     case PR_GET_SECUREBITS:
-        return (long)current_proc->securebits;
+        return (long)current_proc->cred->securebits;
     case PR_SET_SECUREBITS:
         return prctl_securebits(arg2);
     case PR_GET_KEEPCAPS:
-        return (current_proc->securebits & SECBIT_KEEP_CAPS) ? 1 : 0;
+        return (current_proc->cred->securebits & SECBIT_KEEP_CAPS) ? 1 : 0;
     case PR_SET_KEEPCAPS:
         return prctl_keepcaps(arg2);
     case PR_SET_THP_DISABLE:
@@ -12455,6 +12499,31 @@ static int32_t cap_pid_in(uintptr_t uhdr, int32_t *pid)
     return 0;
 }
 
+/** The capability sets of the thread `pid` names, the caller for 0, as the
+ * two words of each in `d`, read from one record of its credentials; 0, or
+ * -ESRCH for a pid that names no thread. */
+static int32_t cap_read(uint32_t pid, struct cap_data *d)
+{
+    const process_t *p;
+    const struct cred *c;
+    int32_t rc = -ESRCH;
+    uint32_t i;
+
+    rcu_read_lock();
+    p = pid == 0 ? current_proc : proc_named(pid);
+    if (p && p->state != PROC_UNUSED) {
+        c = proc_cred(p);
+        for (i = 0; i < 2; i++) {
+            d[i].permitted = cred_cap_prm(c, i);
+            d[i].effective = cred_cap_eff(c, i);
+            d[i].inheritable = c->cap_inh[i];
+        }
+        rc = 0;
+    }
+    rcu_read_unlock();
+    return rc;
+}
+
 /**
  * capget takes header and the sets' words.
  *
@@ -12470,7 +12539,6 @@ static int32_t cap_pid_in(uintptr_t uhdr, int32_t *pid)
 long sys_capget(isr_params_t *params)
 {
     struct cap_data d[2];
-    const process_t *p = current_proc;
     uint32_t words;
     int32_t pid;
     int32_t rc = cap_version_in(SC_ARG(params, 0), &words);
@@ -12485,19 +12553,11 @@ long sys_capget(isr_params_t *params)
     if (pid < 0) {
         return -EINVAL;
     }
-    if (pid != 0) {
-        p = proc_named((uint32_t)pid);
-        if (!p || p->state == PROC_UNUSED) {
-            return -ESRCH;
-        }
-    }
     k_memset(d, 0, sizeof(d));
-    d[0].effective = cap_eff_word(p, 0);
-    d[1].effective = cap_eff_word(p, 1);
-    d[0].permitted = cap_word(p, 0);
-    d[1].permitted = cap_word(p, 1);
-    d[0].inheritable = p->cap_inh[0];
-    d[1].inheritable = p->cap_inh[1];
+    rc = cap_read((uint32_t)pid, d);
+    if (rc != 0) {
+        return rc;
+    }
     if (copy_to_user((void __user *)SC_ARG(params, 1), d, words * sizeof(d[0])) != 0) {
         return -EFAULT;
     }
@@ -12524,7 +12584,9 @@ long sys_capget(isr_params_t *params)
 long sys_capset(isr_params_t *params)
 {
     struct cap_data d[2];
-    process_t *p = current_proc;
+    const process_t *p = current_proc;
+    const struct cred *old = p->cred;
+    struct cred *c;
     uint32_t words, i;
     int32_t pid;
     int32_t rc = cap_version_in(SC_ARG(params, 0), &words);
@@ -12548,26 +12610,30 @@ long sys_capset(isr_params_t *params)
     for (i = 0; i < 2; i++) {
         uint32_t valid = CAP_FULL_WORD(i);
         uint32_t held = cap_word(p, i);
-        uint32_t inh_room = valid & ~p->bset_lost[i];
+        uint32_t inh_room = valid & ~old->bset_lost[i];
 
         d[i].effective &= valid;
         d[i].permitted &= valid;
         d[i].inheritable &= valid;
-        if (!setpcap && (d[i].inheritable & ~(p->cap_inh[i] | held)) != 0) {
+        if (!setpcap && (d[i].inheritable & ~(old->cap_inh[i] | held)) != 0) {
             return -EPERM;
         }
         if ((d[i].permitted & ~held) != 0 || (d[i].effective & ~d[i].permitted) != 0 ||
-            (d[i].inheritable & ~(p->cap_inh[i] | inh_room)) != 0) {
+            (d[i].inheritable & ~(old->cap_inh[i] | inh_room)) != 0) {
             return -EPERM;
         }
     }
-    p->caps_own = 1;
-    for (i = 0; i < 2; i++) {
-        p->cap_prm[i] = d[i].permitted;
-        p->cap_eff[i] = d[i].effective;
-        p->cap_inh[i] = d[i].inheritable;
-        p->cap_amb[i] &= d[i].permitted & d[i].inheritable;
+    c = cred_prepare();
+    if (!c) {
+        return -ENOMEM;
     }
-    proc_cred_commit(p);
+    c->caps_own = 1;
+    for (i = 0; i < 2; i++) {
+        c->cap_prm[i] = d[i].permitted;
+        c->cap_eff[i] = d[i].effective;
+        c->cap_inh[i] = d[i].inheritable;
+        c->cap_amb[i] &= d[i].permitted & d[i].inheritable;
+    }
+    cred_commit(c);
     return 0;
 }

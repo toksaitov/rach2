@@ -106,7 +106,7 @@ static int32_t register_files(struct uring_resources *res, uintptr_t arg, uint32
             continue;
         }
         file = &files->files[i];
-        file->kept = fd_keep(current_proc->fds, fd, &file->entry, &rc);
+        file->kept = fd_keep(current_proc, fd, &file->entry, &rc);
         if (!file->kept) {
             break;
         }

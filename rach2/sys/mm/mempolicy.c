@@ -651,17 +651,14 @@ long sys_get_mempolicy(isr_params_t *params)
  * another process: its own thread group, a caller holding CAP_SYS_PTRACE,
  * or a caller whose real user and group IDs are each of `t`'s three, with
  * `t` dumpable and permitted no capability the caller's permitted set lacks
- * (`proc_caps_cover`).
+ * (`proc_cred_covers`).
  */
 static int may_inspect(const process_t *t)
 {
     if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+    return proc_cred_covers(t, 0) && proc_dumpable(t);
 }
 
 /**
@@ -679,7 +676,7 @@ long sys_migrate_pages(isr_params_t *params)
     int pid = (int)SC_ARG(params, 0);
     unsigned long maxnode = SC_ARG(params, 1);
     unsigned long old[VM_NODES_WORDS], new[VM_NODES_WORDS];
-    const process_t *t;
+    process_t *t = NULL;
     int other, rc;
     uint32_t i;
 
@@ -690,21 +687,23 @@ long sys_migrate_pages(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    t = pid ? proc_named((uint32_t)pid) : current_proc;
-    if (!t) {
-        return -ESRCH;
-    }
-    if (!may_inspect(t)) {
-        return -EPERM;
+    if (pid) {
+        t = proc_named_ref((uint32_t)pid);
+        if (!t) {
+            return -ESRCH;
+        }
     }
     other = (new[0] & ~1ul) != 0;
     for (i = 1; i < VM_NODES_WORDS; i++) {
         other |= new[i] != 0;
     }
-    if (other && !proc_capable(current_proc, CAP_SYS_NICE)) {
-        return -EPERM;
+    if ((t && !may_inspect(t)) || (other && !proc_capable(current_proc, CAP_SYS_NICE))) {
+        rc = -EPERM;
+    } else {
+        rc = (new[0] & 1ul) && (t ? t : current_proc)->mm ? 0 : -EINVAL;
     }
-    return (new[0] & 1ul) && t->mm ? 0 : -EINVAL;
+    proc_ref_put(t);
+    return rc;
 }
 
 /**
@@ -840,7 +839,7 @@ long sys_move_pages(isr_params_t *params)
 {
     int pid = (int)SC_ARG(params, 0);
     unsigned int flags = (unsigned int)SC_ARG(params, 5);
-    const process_t *t = current_proc;
+    process_t *t = NULL;
     uintptr_t user[3];
     struct mm *mm;
     long rc;
@@ -852,22 +851,23 @@ long sys_move_pages(isr_params_t *params)
         return -EPERM;
     }
     if (pid != 0) {
-        t = proc_named((uint32_t)pid);
+        t = proc_named_ref((uint32_t)pid);
         if (!t) {
             return -ESRCH;
         }
         if (!may_inspect(t)) {
+            proc_ref_put(t);
             return -EPERM;
         }
     }
-    mm = t->mm;
+    mm = proc_get_mm(t ? t : current_proc);
+    proc_ref_put(t);
     if (!mm) {
         return -EINVAL;
     }
     user[0] = SC_ARG(params, 2);
     user[1] = SC_ARG(params, 3);
     user[2] = SC_ARG(params, 4);
-    mm_get(mm);
     rc = user[1] ? pages_move(mm, SC_ARG(params, 1), user)
                  : pages_stat(mm, SC_ARG(params, 1), user[0], user[2]);
     mm_put(mm);

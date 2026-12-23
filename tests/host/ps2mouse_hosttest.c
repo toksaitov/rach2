@@ -45,6 +45,7 @@
  * mouse's status request as those mice do, so their probes find none either.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/spinlock_host.c
  */
 
 #include "arch/x86/i8042.c"

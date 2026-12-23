@@ -436,7 +436,7 @@ static int32_t drm_node_open(struct devfs_node *node, fd_entry_t *e, int flags)
     file->dev = dev;
     file->minor_type = m->type;
     file->pid = current_proc ? current_proc->tgid : 0;
-    file->uid = current_proc ? current_proc->euid : 0;
+    file->uid = current_proc ? current_proc->cred->euid : 0;
     /* Linux: capable(CAP_SYS_ADMIN) at open. */
     file->authenticated = current_proc && proc_privileged(current_proc);
     file->event_space = DRM_EVENT_SPACE;

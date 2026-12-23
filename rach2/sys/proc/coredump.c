@@ -276,6 +276,9 @@ static void put_timeval(long *tv, uint64_t ticks)
  */
 static void prstatus_fill(struct core_prstatus *d, const process_t *t, int signo)
 {
+    struct child_usage children;
+
+    proc_children_usage(t->tg, &children);
     k_memset(d, 0, sizeof(*d));
     d->si_signo = signo;
     d->cursig = (short)signo;
@@ -287,8 +290,8 @@ static void prstatus_fill(struct core_prstatus *d, const process_t *t, int signo
     d->sid = (int)t->sid;
     put_timeval(d->utime, t->utime);
     put_timeval(d->stime, t->stime);
-    put_timeval(d->cutime, t->tg->cutime);
-    put_timeval(d->cstime, t->tg->cstime);
+    put_timeval(d->cutime, children.utime);
+    put_timeval(d->cstime, children.stime);
     arch_regs_get(t, d->regs);
     d->fpvalid = 1;
 }
@@ -308,8 +311,8 @@ static void prpsinfo_fill(struct core_prpsinfo *d)
     k_memset(d, 0, sizeof(*d));
     d->sname = 'R';
     d->nice = (char)p->nice;
-    d->uid = (core_uid_t)p->ruid;
-    d->gid = (core_uid_t)p->rgid;
+    d->uid = (core_uid_t)p->cred->ruid;
+    d->gid = (core_uid_t)p->cred->rgid;
     d->pid = (int)p->tgid;
     d->ppid = (int)p->parent_pid;
     d->pgrp = (int)p->pgid;
@@ -431,13 +434,13 @@ static void fp_notes_put(uint8_t **p, const process_t *t)
     arch_core_fp_notes(p, t);
 }
 
-/** Whether `t` is a thread of the dumping process the core describes: the
+/** Whether `t`, a thread of the dumping process, is one the core describes: the
  * dumping thread and every other thread of its process that has not ended,
  * each of which has a frame on its kernel stack. */
 static int core_thread(const process_t *t)
 {
-    return t->tg == current_proc->tg && t->state != PROC_UNUSED &&
-           (t->state != PROC_ZOMBIE || t == current_proc) && t->kernel_stack != 0;
+    return t->state != PROC_UNUSED && (t->state != PROC_ZOMBIE || t == current_proc) &&
+           t->kernel_stack != 0;
 }
 
 /** Whether every other thread of the process `arg` the core describes has
@@ -446,16 +449,22 @@ static int core_parked_all(void *arg)
 {
     const struct tgroup *tg = (const struct tgroup *)arg;
     const process_t *t;
+    uint32_t flags;
+    int parked = 1;
 
     if (tg->exec_task) {
         return 1;
     }
-    for (t = proc_list; t; t = t->next) {
+    flags = tasklist_read_lock();
+    tgroup_for_each(t, tg)
+    {
         if (t != current_proc && core_thread(t) && !t->core_parked) {
-            return 0;
+            parked = 0;
+            break;
         }
     }
-    return 1;
+    tasklist_read_unlock(flags);
+    return parked;
 }
 
 /** Whether the process `arg` has written or given up its core. */
@@ -498,6 +507,7 @@ uint8_t *core_notes(int signo, uint32_t *size)
     uint8_t *buf;
     uint8_t *p;
     process_t *t;
+    uint32_t flags;
 
 #if ELF_IA32
     if (core_compat()) {
@@ -508,11 +518,14 @@ uint8_t *core_notes(int signo, uint32_t *size)
     fixed = core_note_bytes(sizeof(info)) + core_note_bytes(auxv_size);
 
     (void)wq_wait_event_nointr(&current_proc->tg->gone, core_parked_all, current_proc->tg);
-    for (t = proc_list; t; t = t->next) {
+    flags = tasklist_read_lock();
+    tgroup_for_each(t, current_proc->tg)
+    {
         if (core_thread(t)) {
             threads++;
         }
     }
+    tasklist_read_unlock(flags);
     if (threads > (0xFFFFFFFFu - fixed) / each) {
         return NULL;
     }
@@ -535,13 +548,19 @@ uint8_t *core_notes(int signo, uint32_t *size)
     core_note_put(&p, "CORE", NT_AUXV, current_proc->mm->auxv, auxv_size);
     fpu_save(current_proc->fpu);
     fp_notes_put(&p, current_proc);
-    for (t = proc_list; t; t = t->next) {
+    flags = tasklist_read_lock();
+    tgroup_for_each(t, current_proc->tg)
+    {
         if (t == current_proc || !core_thread(t)) {
             continue;
+        }
+        if (--threads == 0) {
+            break; /* no room was counted for it */
         }
         prstatus_put(&p, t, signo);
         fp_notes_put(&p, t);
     }
+    tasklist_read_unlock(flags);
     *size = (uint32_t)(p - buf);
     return buf;
 }

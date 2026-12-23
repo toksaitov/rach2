@@ -221,11 +221,18 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
     process_t *p;
 
     if (!by_fd) {
-        p = proc_named(id);
+        p = proc_named_ref(id);
         if (!p) {
             return -ESRCH;
         }
-        ns = proc_netns(p);
+        /* The big lock keeps the namespace, as it keeps a descriptor's. */
+        c = ns_of(p, NS_NET);
+        ns = (const struct netns *)c;
+        ns_put(c);
+        proc_ref_put(p);
+        if (!ns) {
+            return -ESRCH;
+        }
     } else {
         if (id > 0x7fffffffu || !current_proc || !fd_get(current_proc->fds, (int)id)) {
             return -EBADF;

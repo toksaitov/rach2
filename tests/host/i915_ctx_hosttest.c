@@ -324,6 +324,7 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /* The process that calls, and the clock. */
+static struct cred caller_cred;
 static process_t caller;
 struct percpu cpu_table[NR_CPUS];
 static struct i915_model *bus;
@@ -670,7 +671,9 @@ static struct drm_i915_private *fresh(struct i915_model *m)
     unstick = 0;
     parks = unparks = 0;
     memset(&caller, 0, sizeof(caller));
-    caller.euid = 1000;
+    memset(&caller_cred, 0, sizeof(caller_cred));
+    caller.cred = &caller_cred;
+    caller_cred.euid = 1000;
     cpu_table[0].current = &caller;
     sleeps = stuck_sleeps = 0;
     i915_uncore_init(&dev);
@@ -1201,11 +1204,11 @@ static void row_params(void)
           ctx_set(proto, I915_CONTEXT_PARAM_BANNABLE, 0, 0) == -EPERM &&
               ctx_set(fin, I915_CONTEXT_PARAM_BANNABLE, 0, 0) == -EPERM &&
               ctx_set(fin, I915_CONTEXT_PARAM_BANNABLE, 0, 1) == 0);
-    caller.euid = 0;
+    caller_cred.euid = 0;
     CHECK("setparam: BANNABLE off with privilege",
           ctx_set(fin, I915_CONTEXT_PARAM_BANNABLE, 0, 0) == 0 &&
               ctx_get(fin, I915_CONTEXT_PARAM_BANNABLE, &v) == 0 && v == 0);
-    caller.euid = 1000;
+    caller_cred.euid = 1000;
     CHECK("setparam: PRIORITY needs a scheduler: ENODEV, EINVAL with a size",
           ctx_set(proto, I915_CONTEXT_PARAM_PRIORITY, 0, 0) == -ENODEV &&
               ctx_set(fin, I915_CONTEXT_PARAM_PRIORITY, 0, 1) == -ENODEV &&
@@ -2587,10 +2590,10 @@ static void row_reset_stats(void)
           i915_gem_context_reset_stats_ioctl(&dev.drm, &rs, &file_a) == 0 && rs.reset_count == 0 &&
               rs.batch_active == 0 && rs.batch_pending == 0);
     rs.ctx_id = id;
-    caller.euid = 0;
+    caller_cred.euid = 0;
     CHECK("reset stats: a new context answers from the start, the resets shown with privilege",
           i915_gem_context_reset_stats_ioctl(&dev.drm, &rs, &file_a) == 0 && rs.reset_count == 3);
-    caller.euid = 1000;
+    caller_cred.euid = 1000;
     CHECK("reset stats: the context's counts", i915_gem_context_lookup(&file_a, id, &ctx) == 0);
     ctx->guilty_count = 2;
     ctx->active_count = 5;

@@ -49,7 +49,7 @@ struct ofd_rec {
     struct access_count *spare;
     /* The allocating thread group's initial-namespace pid, or 0 at boot. */
     uint32_t creator;
-    /* The identity of the opener's credentials (`cred_id` in process.h),
+    /* The identity of the opener's credentials (`id` in cred.h),
      * which linkat's AT_EMPTY_PATH compares (`fd_ofd_opener_is_current`);
      * 0, which no process has, at boot. */
     uint64_t opener_cred;
@@ -285,7 +285,7 @@ static struct open_file *ofd_alloc(void)
     rec->ofd.refcount = 1;
     rec->ofd.ra.prev_pos = ~(uint64_t)0;
     rec->creator = current_proc ? current_proc->tgid : 0;
-    rec->opener_cred = current_proc ? current_proc->cred_id : 0;
+    rec->opener_cred = current_proc ? current_proc->cred->id : 0;
     wait_queue_init(&rec->wq);
     flags = spin_lock_irqsave(&ofd_lock);
     ofd_link(rec);
@@ -303,7 +303,7 @@ int fd_ofd_opener_is_current(struct open_file *ofd)
 {
     const struct ofd_rec *rec = ofd_rec_of(ofd);
 
-    return current_proc && rec->opener_cred == current_proc->cred_id;
+    return current_proc && rec->opener_cred == current_proc->cred->id;
 }
 
 /* The buckets of `access_counts`, a power of two. */
@@ -387,12 +387,15 @@ static void access_leave(struct ofd_rec *rec, const struct vfs_mount *mnt, const
 }
 
 /** Count the write or swap reservation `ofd` holds, if it holds one, among
- * the writers of the mount it is through, or with `by` -1 no longer. The
- * caller holds `ofd_lock`. */
+ * the writers of the mount it is through and of that mount's file system, or
+ * with `by` -1 no longer. The caller holds `ofd_lock`. */
 static void access_count_writer(const struct open_file *ofd, int by)
 {
+    struct vfs_mount *mnt = ofd->access_mnt;
+
     if (ofd->access == 1 || ofd->access_writes) {
-        ofd->access_mnt->writers += (uint32_t)by;
+        mnt->writers += (uint32_t)by;
+        (mnt->bind_of ? mnt->bind_of : mnt)->fs_writers += (uint32_t)by;
     }
 }
 
@@ -451,26 +454,18 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 }
 
 /**
- * The writers of one mount are its count, so that a program that makes
- * hundreds of binds read-only one by one, as bwrap does, does not walk every
- * description of the system for each. Those of a superblock are looked for
- * among the descriptions, since a writer may be through a bind no longer in
- * any namespace.
+ * The writers of a mount and those of a file system are counts, so that no
+ * description is asked: a program that makes hundreds of binds read-only one
+ * by one, as bwrap does, would walk every one of the system for each. The
+ * file system's count holds a writer through a bind that is no longer in any
+ * namespace too, as Linux's list of a superblock's mounts does.
  */
 int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone)
 {
-    struct ofd_rec *rec;
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
-    int own = mnt->bind_of || alone;
-    int rc = mnt->readonly_pending || (own && mnt->writers > 0) ? -EBUSY : 0;
+    uint32_t writers = mnt->bind_of || alone ? mnt->writers : mnt->fs_writers;
+    int rc = mnt->readonly_pending || writers > 0 ? -EBUSY : 0;
 
-    for (rec = own ? NULL : ofds; rec && rc == 0; rec = rec->next) {
-        struct open_file *f = &rec->ofd;
-
-        if ((f->access == 1 || f->access_writes) && vfs_mount_base(f->access_mnt) == mnt) {
-            rc = -EBUSY;
-        }
-    }
     if (rc == 0) {
         mnt->readonly_pending = alone && !mnt->bind_of ? 2 : 1;
     }
@@ -1286,14 +1281,38 @@ static int fd_table_grow(fd_table_t *table, int want)
     return fd_table_resize(table, cap);
 }
 
-void fd_table_join(fd_table_t *table, struct process *p)
+fd_table_t *fd_table_lock_of(const struct process *p, uint32_t *flags)
 {
-    uint32_t flags = fd_table_lock(table);
+    fd_table_t *table;
 
+    *flags = task_lock(p);
+    table = p->fds;
+    if (!table) {
+        task_unlock(p, *flags);
+        return NULL;
+    }
+    spin_lock(&table->lock);
+    spin_unlock(&((process_t *)(uintptr_t)p)->alloc_lock);
+    return table;
+}
+
+/** Make `table` the table of `p` and list `p` among its sharers. The caller
+ * holds the locks of `p`'s record and of the table. */
+static void sharer_add(fd_table_t *table, process_t *p)
+{
     p->fds = table;
     p->fd_sharer_next = table->sharers;
     table->sharers = p;
-    fd_table_unlock(table, flags);
+}
+
+void fd_table_join(fd_table_t *table, struct process *p)
+{
+    uint32_t flags = task_lock(p);
+
+    spin_lock(&table->lock);
+    sharer_add(table, p);
+    spin_unlock(&table->lock);
+    task_unlock(p, flags);
 }
 
 /** Let go of `p`'s holds on entries of `table` that dup2 replaced, as `p`
@@ -1316,31 +1335,75 @@ static void holds_forget(fd_table_t *table, process_t *p)
     }
 }
 
-int fd_table_put(struct process *p)
+/** Take `p` off the sharers of `table`, whose lock the caller holds. */
+static void sharer_remove(fd_table_t *table, process_t *p)
 {
-    fd_table_t *table = p->fds;
     process_t **link;
-    uint32_t flags;
 
-    if (!table) {
-        return 0;
-    }
-    flags = fd_table_lock(table);
-    holds_forget(table, p);
-    if (table->refs <= 1) {
-        fd_table_unlock(table, flags);
-        return 1;
-    }
     for (link = &table->sharers; *link && *link != p; link = &(*link)->fd_sharer_next) {
     }
     if (*link) {
         *link = p->fd_sharer_next;
     }
     p->fd_sharer_next = NULL;
-    table->refs--;
-    p->fds = NULL;
-    fd_table_unlock(table, flags);
-    return 0;
+}
+
+int fd_table_put(struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    fd_table_t *table = p->fds;
+    int last = 0;
+
+    if (table) {
+        spin_lock(&table->lock);
+        holds_forget(table, p);
+        last = table->refs <= 1;
+        if (!last) {
+            sharer_remove(table, p);
+            table->refs--;
+            p->fds = NULL;
+        }
+        spin_unlock(&table->lock);
+    }
+    task_unlock(p, flags);
+    return last;
+}
+
+void fd_table_drop(struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    fd_table_t *table = p->fds;
+
+    if (table) {
+        spin_lock(&table->lock);
+        p->fds = NULL;
+        spin_unlock(&table->lock);
+    }
+    task_unlock(p, flags);
+    if (table) {
+        fd_table_delete(table);
+    }
+}
+
+fd_table_t *fd_table_replace(fd_table_t *own, struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    fd_table_t *was = p->fds;
+    int last;
+
+    spin_lock(&was->lock);
+    holds_forget(was, p);
+    sharer_remove(was, p);
+    last = was->refs <= 1;
+    if (!last) {
+        was->refs--;
+    }
+    spin_unlock(&was->lock);
+    spin_lock(&own->lock);
+    sharer_add(own, p);
+    spin_unlock(&own->lock);
+    task_unlock(p, flags);
+    return last ? was : NULL;
 }
 
 /** A table already shared has every sharer's map as wide as itself, since
@@ -1349,19 +1412,19 @@ int fd_table_put(struct process *p)
  * left as it was. */
 int fd_table_share(fd_table_t *table, struct process *child)
 {
-    uint32_t flags = fd_table_lock(table);
+    uint32_t flags = task_lock(child);
     int rc = 0;
 
+    spin_lock(&table->lock);
     if ((table->refs == 1 && sharers_fit(table, table->cap) != 0) ||
         held_fit(child, table->cap) != 0) {
         rc = -1;
     } else {
         table->refs++;
-        child->fds = table;
-        child->fd_sharer_next = table->sharers;
-        table->sharers = child;
+        sharer_add(table, child);
     }
-    fd_table_unlock(table, flags);
+    spin_unlock(&table->lock);
+    task_unlock(child, flags);
     return rc;
 }
 
@@ -2208,15 +2271,15 @@ fd_entry_t *fd_get(fd_table_t *table, int fd)
     return e;
 }
 
-int fd_peek(fd_table_t *table, int fd, fd_entry_t *out, int ref)
+int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref)
 {
     uint32_t flags;
+    fd_table_t *table = fd < 0 ? NULL : fd_table_lock_of(p, &flags);
     int rc = -EBADF;
 
-    if (!table || fd < 0) {
+    if (!table) {
         return -EBADF;
     }
-    flags = fd_table_lock(table);
     if (fd < table->cap) {
         const fd_entry_t *e = fd_table_entry(table, fd);
 
@@ -2237,15 +2300,15 @@ int fd_entry_open(const fd_entry_t *e)
     return !slot_unready(e) && !(e->flags & FD_FLAG_CLOSING);
 }
 
-int fd_next_open(fd_table_t *table, int from)
+int fd_next_open(const struct process *p, int from)
 {
     uint32_t flags;
+    fd_table_t *table = from < 0 ? NULL : fd_table_lock_of(p, &flags);
     int fd, found = -1;
 
-    if (!table || from < 0) {
+    if (!table) {
         return -1;
     }
-    flags = fd_table_lock(table);
     for (fd = from; fd < table->cap; fd++) {
         if (fd_entry_open(fd_table_entry(table, fd))) {
             found = fd;
@@ -2294,9 +2357,16 @@ int fd_in_table(fd_table_t *table, const fd_entry_t *e)
 
 int fd_is_valid(fd_table_t *table, int fd)
 {
-    fd_entry_t e;
+    uint32_t flags;
+    int open;
 
-    return fd_peek(table, fd, &e, 0) == 0;
+    if (!table || fd < 0) {
+        return 0;
+    }
+    flags = fd_table_lock(table);
+    open = fd < table->cap && fd_entry_open(fd_table_entry(table, fd));
+    fd_table_unlock(table, flags);
+    return open;
 }
 
 int fd_can_alloc(fd_table_t *table)
@@ -2309,12 +2379,16 @@ int fd_can_alloc(fd_table_t *table)
     return i < limit;
 }
 
-void fd_table_repoint(fd_table_t *table, const void *from, void *to)
+void fd_table_repoint(const struct process *p, const void *from, void *to)
 {
-    uint32_t flags = fd_table_lock(table);
+    uint32_t flags;
+    fd_table_t *table = fd_table_lock_of(p, &flags);
     struct fd_gone *g;
     int i;
 
+    if (!table) {
+        return;
+    }
     for (i = 0; i < table->cap; i++) {
         fd_entry_t *e = fd_table_entry(table, i);
 

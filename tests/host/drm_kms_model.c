@@ -27,7 +27,8 @@ extern void free(void *p);
 extern int strcmp(const char *a, const char *b);
 
 struct percpu cpu_table[NR_CPUS];
-static process_t kms_self;
+static struct cred kms_cred;
+static process_t kms_self = {.cred = &kms_cred};
 static int failures;
 static const char *test_name = "drm-kms-test";
 

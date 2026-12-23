@@ -24,6 +24,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 
 /* The big lock's word: 1 while a processor holds it. Which one does is in
@@ -2353,6 +2354,31 @@ void bkl_take_as(int depth, int key)
     }
 }
 
+int bkl_pause(void)
+{
+    uint32_t flags;
+    int depth;
+
+    if (!kirq_enabled() || in_interrupt()) {
+        return 0;
+    }
+    flags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(flags);
+    return depth;
+}
+
+void bkl_resume(int depth)
+{
+    uint32_t flags;
+
+    if (depth > 0) {
+        flags = kirq_save();
+        bkl_take(depth);
+        kirq_restore(flags);
+    }
+}
+
 void bkl_yield(void)
 {
     struct percpu *cpu = this_cpu();
@@ -2568,10 +2594,9 @@ static void tlb_wait(void)
  * vCPU out of the flush (arch/x86/kernel/kvm.c): the interrupt would wait
  * for the host to run that processor, and its flush would come no sooner.
  *
- * The records of other processors' current threads are read under
- * `ipi_lock`, which a record's free takes after the record left every
- * processor (`smp_record_quiesce`), so a record read here stays until the
- * scan ends, whether or not the caller holds the big lock, as a fault's
+ * The records of other processors' current threads are read with
+ * interrupts off, a read section of RCU, so a record read here stays until
+ * the scan ends, whether or not the caller holds the big lock, as a fault's
  * copy-on-write break does not.
  */
 static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
@@ -2630,13 +2655,6 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n)
 {
     tlb_shoot(dirs, n, CPU_TLB_ALL, 0);
-}
-
-void smp_record_quiesce(void)
-{
-    uint32_t flags = spin_lock_irqsave(&ipi_lock);
-
-    spin_unlock_irqrestore(&ipi_lock, flags);
 }
 
 /* The most pages a kernel flush drops one at a time; a longer range drops
@@ -2846,6 +2864,8 @@ static process_t *smp_idle_task(int cpu)
         return NULL;
     }
     k_memset(stack, 0, KERNEL_STACK_SIZE);
+    spin_lock_init(&p->alloc_lock, "alloc_lock");
+    spin_lock_init(&p->pi_lock, "p->pi_lock");
     p->kernel_stack = (uintptr_t)stack + KERNEL_STACK_SIZE;
     p->state = PROC_RUNNING;
     k_memcpy(p->comm, "idle", 5);
@@ -2854,11 +2874,11 @@ static process_t *smp_idle_task(int cpu)
         p->sigacts = proc_idle->sigacts;
         p->fs = proc_idle->fs;
         p->fds = proc_idle->fds;
-        p->userns = proc_idle->userns;
         p->pidns = proc_idle->pidns;
         p->nsset = proc_idle->nsset;
         k_memcpy(p->rlim, proc_idle->rlim, sizeof(p->rlim));
     }
+    p->cred = cred_get(proc_idle ? proc_idle->cred : &init_cred);
     p->waiter.proc = p;
     p->cpu = cpu;
     p->affinity = (uint64_t)1 << cpu;

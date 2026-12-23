@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/atomic_host.c rach2/sys/fs/fsize.c
  * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * `syscall_fs.c` is included whole, its unused exports private so that the
@@ -188,7 +189,7 @@ static long sys_open_by_handle_at(isr_params_t *params);
 static int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
 static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 static void fs_socket_unbind(struct vfs_ref *ref);
-static int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino);
+static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 #include "syscall_fs.c"
 #include "fs_caps_first.h"
@@ -221,7 +222,8 @@ extern void free(void *ptr);
 
 /* The dumping process and the process that shares its descriptor table,
  * each the only thread of its process. */
-static process_t self, sharer;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred}, sharer = {.cred = &self_cred};
 /* A hold map as wide as the model's table grows: the kernel's record with
  * room for its words after it. */
 struct held_room {
@@ -1725,6 +1727,18 @@ process_t *get_process(uint32_t pid)
 {
     (void)pid;
     return NULL;
+}
+
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** No row reads a /proc/PID/oom file: -ENOENT. */

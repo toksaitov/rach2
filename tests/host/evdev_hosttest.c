@@ -144,17 +144,35 @@ void mouse_written(uint16_t type, uint16_t code, int32_t value)
 
 /* The keys evdev.c gave the console from a device that is no keyboard,
  * the last of them, and their count. */
-static const void *console_device;
 static unsigned int console_code;
 static int console_value, n_console;
+static int n_waiting; /* those the console has not been told to take */
 
 /** Record a key given to the console. */
-void input_console_key(const void *device, unsigned int keycode, int value)
+void input_console_key(unsigned int keycode, int value)
 {
-    console_device = device;
     console_code = keycode;
     console_value = value;
     n_console++;
+    n_waiting++;
+}
+
+/** Whether no device's lock is held. */
+static int devices_free(void)
+{
+    int i, held = 0;
+
+    for (i = 0; i < EVDEV_MAX; i++) {
+        held |= devices[i].lock.locked != 0;
+    }
+    return !held;
+}
+
+/** The console takes what waits, which a reporter asks for with no lock. */
+void input_console_serve(void)
+{
+    CHECK("the console takes a key with no device's lock held", devices_free());
+    n_waiting = 0;
 }
 
 /* The wakes of every queue. */
@@ -977,11 +995,12 @@ static void led_rows(void)
  * LED and value, and the context it was given. */
 static int n_output, output_code, output_value;
 static void *output_ctx_seen;
+static struct evdev *hooked; /* the device with the hook */
 
-/** The output hook of `output_rows`, called with the evdev lock held. */
+/** The output hook of `output_rows`, called with its device's lock held. */
 static void output_hook(void *ctx, uint16_t type, uint16_t code, int32_t value)
 {
-    CHECK("the hook runs with the evdev lock held", evdev_lock.locked != 0);
+    CHECK("the hook runs with its device's lock held", hooked->lock.locked != 0);
     CHECK("the hook hears of LEDs alone", type == EV_LED);
     n_output++;
     output_code = code;
@@ -1007,6 +1026,7 @@ static void output_rows(void)
     evdev_describe(kbd, "virtio0/input0", EVDEV_KEYBOARD);
     evdev_set_capability(kbd, EV_LED, LED_MAIL);
     evdev_set_output(kbd, output_hook, &ctx);
+    hooked = kbd;
     n_output = 0;
     evdev_report_leds(kbd, 1u << LED_CAPSL);
     CHECK("Caps Lock lit by the console is told the driver",
@@ -1207,9 +1227,9 @@ static void console_key_rows(void)
     evdev_set_capability(power, EV_KEY, KEY_POWER);
     n_console = 0;
     packet(power, EV_KEY, KEY_POWER, 1);
-    CHECK("a power button's press reaches the console", n_console == 1 && console_device == power &&
-                                                            console_code == KEY_POWER &&
-                                                            console_value == 1);
+    CHECK("a power button's press reaches the console",
+          n_console == 1 && console_code == KEY_POWER && console_value == 1);
+    CHECK("which is told to take it", n_waiting == 0);
     packet(power, EV_KEY, KEY_POWER, 1);
     CHECK("a press of the key down does not", n_console == 1);
     packet(power, EV_KEY, KEY_POWER, 0);
@@ -1231,8 +1251,8 @@ static void console_key_rows(void)
     keypad = evdev_register("Keypad", EVDEV_BUS_USB, 1, 2, keys);
     evdev_describe(keypad, "usb-0000:00:04.0-1/input0", 0);
     packet(keypad, EV_KEY, KEY_KP1, 1);
-    CHECK("a keypad's key reaches the console", n_console == 4 && console_device == keypad &&
-                                                    console_code == KEY_KP1 && console_value == 1);
+    CHECK("a keypad's key reaches the console",
+          n_console == 4 && console_code == KEY_KP1 && console_value == 1);
     packet(keypad, EV_KEY, KEY_KP1, 0);
 
     pointer = mouse();

@@ -228,7 +228,8 @@ int copy_from_user(void *dst, const void __user *src, size_t n)
 }
 
 struct percpu cpu_table[NR_CPUS];
-static process_t self;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
 
 /** The kernel's id of a user of the caller's namespace: itself below
  * 60000, unmapped above. */
@@ -1098,10 +1099,10 @@ static void check_owner(void)
           "an id the caller's namespace does not map is EINVAL");
     k.node->ops->close(&fds[2]);
     k.admin = 0;
-    self.euid = 1001;
+    self_cred.euid = 1001;
     CHECK(open_tap(2, 1) == 0 && set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EPERM,
           "another user may not attach it");
-    self.euid = 1000;
+    self_cred.euid = 1000;
     CHECK(set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == 0,
           "its owner attaches it without NET_ADMIN");
     CHECK(ioc(2, TUNSETGROUP, 50) == 0, "and gives it the group 50");
@@ -1109,14 +1110,14 @@ static void check_owner(void)
     CHECK(open_tap(2, 1) == 0 && set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EPERM,
           "with both set, the owner outside the group may not attach it");
     k.node->ops->close(&fds[2]);
-    self.groups = group50;
-    self.ngroups = 1;
+    self_cred.groups = group50;
+    self_cred.ngroups = 1;
     CHECK(open_tap(2, 1) == 0 && set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == 0,
           "and in it by a supplementary group may");
     k.node->ops->close(&fds[2]);
-    self.ngroups = 0;
-    self.euid = 1001;
-    self.egid = 50;
+    self_cred.ngroups = 0;
+    self_cred.euid = 1001;
+    self_cred.egid = 50;
     CHECK(open_tap(2, 1) == 0 && set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EPERM,
           "a member of the group who is not the owner may not");
     CHECK(set_iff(2, "", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == -EPERM,
@@ -1125,8 +1126,8 @@ static void check_owner(void)
     CHECK(set_iff(2, "vm0", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == 0 && ioc(2, TUNSETPERSIST, 0) == 0,
           "NET_ADMIN attaches it whoever owns it");
     k.node->ops->close(&fds[2]);
-    self.euid = 0;
-    self.egid = 0;
+    self_cred.euid = 0;
+    self_cred.egid = 0;
     CHECK(netdev_by_name("vm0") == 0, "and vm0, transient again, is removed at its close");
 }
 

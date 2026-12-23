@@ -373,20 +373,20 @@ static struct loop_device *loops;
 static struct spinlock loop_lock = SPINLOCK_INIT;
 
 /** A page for a path from the host heap, where the kernel keeps a set. */
-static char *path_buf_get(void)
+char *path_buf_get(void)
 {
     return calloc(1, VFS_PATH_MAX);
 }
 
 /** The host heap gives a page without a sleep. */
-static int path_buf_ready(int n)
+int path_buf_ready(int n)
 {
     (void)n;
     return 1;
 }
 
 /** Every path in this fixture starts at the model root. */
-static struct vfs_mount *path_buf_mount(const char **path, void **node)
+struct vfs_mount *path_buf_mount(const char **path, void **node)
 {
     (void)path;
     (void)node;
@@ -394,13 +394,13 @@ static struct vfs_mount *path_buf_mount(const char **path, void **node)
 }
 
 /** Give back a page `path_buf_get` returned. */
-static void path_buf_put(char *buf)
+void path_buf_put(char *buf)
 {
     free(buf);
 }
 
 /** No page keeps a walk's start, every mount being the caller's. */
-static int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *base)
+int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *base)
 {
     (void)buf;
     (void)mnt;
@@ -410,7 +410,7 @@ static int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const 
 }
 
 /** No page keeps a start the walk without the big lock could take. */
-static int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
+int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
 {
     (void)path;
     (void)start;
@@ -567,6 +567,15 @@ static void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
     (void)mnt;
     (void)dir;
     (void)name;
+}
+
+/** Nor to keep of what a call left of a name. */
+static void dcache_set(struct vfs_mount *mnt, void *dir, const char *name, void *node)
+{
+    (void)mnt;
+    (void)dir;
+    (void)name;
+    (void)node;
 }
 
 /** The name cache keeps nothing for later. */
@@ -774,6 +783,19 @@ int vfs_stamp_still(const struct vfs_stamp *st)
     return !st->on || vfs_seq_still(st->seq);
 }
 
+/** Whether `st` still holds, for a look before the hand-off. */
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    return vfs_stamp_still(st);
+}
+
+/** Note that a walk has gone again: nothing here, with no other thread whose
+ * changes could be kept back. */
+void vfs_seq_lost(uint32_t times)
+{
+    (void)times;
+}
+
 /** Start a description's cursor into its file's write-back error sequence at
  * none, since no row records a write-back error. */
 uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
@@ -859,14 +881,14 @@ static int walk_keep_spare(void)
 }
 
 /** No page keeps a working directory, so none has moved. */
-static int path_buf_cwd_moved(const char *path)
+int path_buf_cwd_moved(const char *path)
 {
     (void)path;
     return 0;
 }
 
 /** No page keeps a working directory to take again. */
-static int path_buf_cwd_retake(const char *path)
+int path_buf_cwd_retake(const char *path)
 {
     (void)path;
     return 0;
@@ -1868,9 +1890,8 @@ static void cached_walks(void)
     check(cached_at("/data/pfx/../pfx/dosdevices/c:/win", NULL, &cnamed, C_WIN) == 0 &&
               cache_holds == 1,
           "and holds the last node alone, whatever it came through");
-    cache_holds = 0;
-    check(cached_at("/bin/none", NULL, &croot, C_TOOL) == VFS_CACHED_MISS && cache_holds == 0,
-          "and nothing for a path it leaves to the full walk");
+    check(cached_at("/bin/none", NULL, &croot, C_TOOL) == -ENOENT,
+          "and answers ENOENT for a name that is not there");
     check(cached_at("/rel", NULL, &croot, C_TOOL) == 0,
           "and follows a fast link's relative target from the link's directory");
     check(cached_at("/abs", NULL, &croot, C_TOOL) == 0, "and an absolute target from the root");

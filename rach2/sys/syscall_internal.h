@@ -23,7 +23,8 @@ extern volatile uint32_t fb_owner_pid;
  * clears the slot with `fd_free_after`, and reads nothing of the description
  * through `e`. The close, the dup2 replacement of an open target, the execve
  * CLOEXEC sweep and the release of a table by its last sharer come here.
- * Nothing when `e` is NULL. May sleep.
+ * Nothing when `e` is NULL. Takes the big lock where the release needs it.
+ * May sleep.
  */
 void fd_release_backing(fd_entry_t *e);
 
@@ -547,6 +548,12 @@ int32_t fs_clone_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
 /** Whether `request` is FICLONE or FICLONERANGE, which `fs_clone_ioctl`
  * answers for a descriptor of any type. */
 int fs_clone_request(uint32_t request);
+
+/** Whether `entry` is a file or a directory of a file system and `request`
+ * none of those `fs_flags_ioctl` and `fs_clone_ioctl` may answer, so that
+ * ioctl(2) is -ENOTTY by the entry alone, as a program that asks each file
+ * whether it is a terminal is told. */
+int fs_ioctl_none(const fd_entry_t *entry, uint32_t request);
 
 long sys_fadvise64(isr_params_t *params);
 

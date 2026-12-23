@@ -63,6 +63,7 @@
 #include "fs/synthfs.h"
 #include "fs/sysfs.h"
 #include "fs/vfs.h"
+#include "fs/vfs_tree.h"
 #include "fs/name.h"
 #include "fs/walkseq.h"
 #include "block/usbdisk.h"
@@ -206,32 +207,35 @@ static int fd_node_holders(const krffs_node_t *node, const fd_entry_t *except)
     const fd_entry_t *gone;
     int held = 0;
     process_t *pr;
+    fd_table_t *fds;
+    uint32_t list, flags;
     int i;
 
     if (!node) {
         return 0;
     }
-    for (pr = proc_list; pr; pr = pr->next) {
-        uint32_t flags;
-
-        if (!pr->fds) {
+    list = tasklist_read_lock();
+    proc_for_each(pr)
+    {
+        fds = fd_table_lock_of(pr, &flags);
+        if (!fds) {
             continue;
         }
-        flags = fd_table_lock(pr->fds);
-        for (i = 0; i < pr->fds->cap; i++) {
-            const fd_entry_t *e = fd_table_entry(pr->fds, i);
+        for (i = 0; i < fds->cap; i++) {
+            const fd_entry_t *e = fd_table_entry(fds, i);
 
             if (e != except && fd_root_node(e) == node) {
                 held++;
             }
         }
-        for (i = 0; (gone = fd_gone_entry(pr->fds, i)) != NULL; i++) {
+        for (i = 0; (gone = fd_gone_entry(fds, i)) != NULL; i++) {
             if (gone != except && fd_root_node(gone) == node) {
                 held++;
             }
         }
-        fd_table_unlock(pr->fds, flags);
+        fd_table_unlock(fds, flags);
     }
+    tasklist_read_unlock(list);
     if (unix_inflight_holds(node) || filemap_holds(node) || mm_exe_holds(vfs_root_mount(), node) ||
         fd_kept_holds(node) || vfs_bind_holds(node)) {
         held++;
@@ -594,13 +598,37 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
+/** Whether the last release of `e` runs without the big lock: an object
+ * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
+ * It takes no lock. */
+static int fd_ends_unlocked(const fd_entry_t *e)
+{
+    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+}
+
+/** The big lock is taken as `fd_teardown` takes it: a description that
+ * another descriptor has is let go in one atomic step, and the last one of
+ * what `fd_ends_unlocked` admits ends without it. */
 void fd_release_backing(fd_entry_t *e)
 {
+    int big;
+
     if (!e) {
         return;
     }
     (void)fd_close_locks(e, 0);
+    if (e->ofd && e->type != FD_TYPE_SOCKET && !fd_orphanable(e) &&
+        fd_ofd_unref_unless_last(e->ofd)) {
+        return;
+    }
+    big = !fd_ends_unlocked(e);
+    if (big) {
+        bkl_enter();
+    }
     fd_release_objects(e);
+    if (big) {
+        bkl_exit();
+    }
 }
 
 /**
@@ -2249,32 +2277,36 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
 /**
  * The big lock for readv or writev of descriptor `fd`, held for the call
  * (`fd_get`): none for a pipe end or a Unix socket, whose operations run
- * without it (`file_ops_lock`), as read and write of one do, and taken for
- * every other
+ * without it (`file_ops_lock`), or for an end of a pseudo-terminal whose mode
+ * has the bit `free`, FD_MODE_READ_FREE or FD_MODE_WRITE_FREE
+ * (`rw_call_lock`), as read and write of one do, and taken for every other
  * descriptor, whose vector paths still need it. Returns whether it was
  * taken, for `file_ops_unlock`.
  */
-static int vec_call_lock(int fd)
+static int vec_call_lock(int fd, uint32_t free)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
 
     if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
         return file_ops_lock(e);
     }
+    if (pty_slave_tty(e) || pty_master_link(e)) {
+        return rw_call_lock(e, free);
+    }
     bkl_enter();
     return 1;
 }
 
 /** writev(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end or a Unix socket
- * (`vec_call_lock`) or a file whose writes run without it
+ * under the big lock unless it is a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`) or a file whose writes run without it
  * (`file_vfs_writes_unlocked`). */
 long sys_writev(isr_params_t *params)
 {
     int fd = (int)SC_ARG(params, 0);
     int big = file_vfs_writes_unlocked(current_proc ? fd_get(current_proc->fds, fd) : NULL)
                   ? 0
-                  : vec_call_lock(fd);
+                  : vec_call_lock(fd, FD_MODE_WRITE_FREE);
     long rc = writev(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -3603,6 +3635,7 @@ static void path_expand_links(char *path)
     int n, links;
 
     for (links = 0; links < VFS_LINK_MAX; links++) {
+        const fd_table_t *fds;
         process_t *p;
         int pid;
 
@@ -3614,12 +3647,16 @@ static void path_expand_links(char *path)
             break;
         }
         pid = procfs_resolve_id(&vp);
-        p = pid < 0 ? NULL : get_process((uint32_t)pid);
+        p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
         if (!p || p->state == PROC_UNUSED) {
+            proc_ref_put(p);
             break;
         }
+        fds = p->fds; /* only compared with the caller's own */
+        proc_ref_put(p);
         if (vp.kind == VNODE_PROC_FD_LINK) {
-            fd_entry_t *own = p->fds == current_proc->fds ? fd_get(p->fds, vp.procfd) : NULL;
+            fd_entry_t *own =
+                fds == current_proc->fds ? fd_get(current_proc->fds, vp.procfd) : NULL;
 
             if (own && (own->type == FD_TYPE_DIR || own->type == FD_TYPE_SYNTH_DIR)) {
                 n = fd_dir_path(own, text, VFS_PATH_MAX, NULL) == 0 ? (int)k_strlen(text) : -1;
@@ -3831,8 +3868,8 @@ static int cred_in_suppl(uint32_t gid)
 {
     uint32_t i;
 
-    for (i = 0; i < current_proc->ngroups; i++) {
-        if (current_proc->groups[i] == gid) {
+    for (i = 0; i < current_proc->cred->ngroups; i++) {
+        if (current_proc->cred->groups[i] == gid) {
             return 1;
         }
     }
@@ -3844,7 +3881,7 @@ static int cred_in_suppl(uint32_t gid)
  * access check matches. */
 static int cred_in_group(uint32_t gid)
 {
-    return gid == proc_fsgid(current_proc) || cred_in_suppl(gid);
+    return gid == current_fsgid() || cred_in_suppl(gid);
 }
 
 /** Bits Linux's chown removes from a non-directory before storing IDs. */
@@ -3866,7 +3903,7 @@ static uint32_t chown_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 {
     if ((mode & S_IFMT) != S_IFREG ||
-        (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+        (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return 0;
     }
     return chown_setid_bits(mode, uid, gid);
@@ -3886,7 +3923,7 @@ static int write_kill_setid(struct open_file *ofd)
     int rc, big;
 
     rc = filecap_kill(mnt, ofd->vnode);
-    if (rc != 0 || (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+    if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return rc;
     }
     rc = vfs_getattr(mnt, ofd->vnode, &st);
@@ -3929,7 +3966,7 @@ static int write_kill_setid(struct open_file *ofd)
  * is judged by the owner bits, else a group match (primary or supplementary)
  * by the group bits, else the other bits. DAC capabilities may override
  * the result for an inode whose IDs are mapped. The ids are the
- * file-system ones (`proc_fsuid`, `proc_fsgid`), which are the effective
+ * file-system ones (`cred_fsuid`, `cred_fsgid`), which are the effective
  * ones unless setfsuid or setfsgid set them apart. `use_real` judges by the
  * real ids instead, for access(2), the one call that asks who the process
  * really is, not who it is acting as.
@@ -4075,14 +4112,14 @@ static int32_t cred_sticky_ok(const krffs_node_t *dir, const krffs_node_t *victi
     if (krffs_node_head(dir, &d) != 0) {
         return -EIO;
     }
-    if (!(d.mode & KRFFS_MODE_STICKY) || proc_fsuid(current_proc) == d.uid) {
+    if (!(d.mode & KRFFS_MODE_STICKY) || current_fsuid() == d.uid) {
         return 0;
     }
     if (victim) {
         if (krffs_node_head(victim, &v) != 0) {
             return -EIO;
         }
-        if (proc_fsuid(current_proc) == v.uid || inode_capable(v.uid, v.gid, CAP_FOWNER)) {
+        if (current_fsuid() == v.uid || inode_capable(v.uid, v.gid, CAP_FOWNER)) {
             return 0;
         }
     }
@@ -4171,27 +4208,41 @@ static void dup_fill(fd_entry_t *dst, const fd_entry_t *src, int cloexec)
     }
 }
 
+/** Whether a duplicate of `src` needs the big lock: that of a socket, whose
+ * reference count it guards, and of a file of the KRFFS root, whose holders
+ * it counts. */
+static int dup_big(const fd_entry_t *src)
+{
+    return src->type == FD_TYPE_SOCKET || src->node != NULL;
+}
+
 /* `proc_fd_share`'s flag for an O_PATH descriptor, above every O_ flag. */
 #define PROC_FD_SHARE_PATH 0x40000000
 
 /**
- * A new descriptor that shares the description of descriptor `procfd` of
- * the table `fds`, as dup(2) shares it, close-on-exec where `flags` has
- * O_CLOEXEC, and an O_PATH descriptor where it has PROC_FD_SHARE_PATH. The
- * source is looked up again once the slot is had, under its table's lock
- * and with a reference to its description, since its owner may have closed
- * it meanwhile. Returns the descriptor or a negative errno.
+ * A new descriptor that shares the description of the descriptor the
+ * /proc/PID/fd/N link `vp` names, as dup(2) shares it, close-on-exec where
+ * `flags` has O_CLOEXEC, and an O_PATH descriptor where it has
+ * PROC_FD_SHARE_PATH. The source is looked up again once the slot is had,
+ * under its table's lock and with a reference to its description, since its
+ * owner may have closed it, or ended, meanwhile. Returns the descriptor or a
+ * negative errno.
  */
-static int32_t proc_fd_share(fd_table_t *fds, int procfd, int flags)
+static int32_t proc_fd_share(const struct vpath *vp, int flags)
 {
+    process_t *p;
     fd_entry_t src;
     fd_entry_t *dst;
-    int fd = fd_alloc_from(current_proc->fds, 0);
+    int pid, found, fd = fd_alloc_from(current_proc->fds, 0);
 
     if (fd < 0) {
         return fd;
     }
-    if (fd_peek(fds, procfd, &src, FD_PEEK_REF) != 0) {
+    pid = procfs_resolve_id(vp);
+    p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
+    found = p && fd_peek(p, vp->procfd, &src, FD_PEEK_REF) == 0;
+    proc_ref_put(p);
+    if (!found) {
         fd_free(current_proc->fds, fd);
         return -ENOENT;
     }
@@ -4206,53 +4257,59 @@ static int32_t proc_fd_share(fd_table_t *fds, int procfd, int flags)
 }
 
 /**
- * A copy of the descriptor the /proc/PID/fd/N link `vp` names, into `*src`,
- * and the process whose table has it, into `*owner`. Another process's
- * descriptor needs a caller holding CAP_SYS_PTRACE or one whose file-system
- * user ID is the process's effective one, which Linux's ptrace access check
- * for a read of /proc compares. The copy is taken under the table's lock and
- * holds what a descriptor in flight holds, a reference to its description
- * and to a socket, since its owner may close it meanwhile without the big
- * lock; the caller gives them back with `fd_peek_drop`. 0, -ENOENT for no
- * such process or descriptor, or -EACCES.
+ * A copy of the descriptor the /proc/PID/fd/N link `vp` names, into `*src`.
+ * Another process's descriptor needs a caller holding CAP_SYS_PTRACE or one
+ * whose file-system user ID is the process's effective one, which Linux's
+ * ptrace access check for a read of /proc compares. The copy is taken under
+ * the table's lock and holds what a descriptor in flight holds, a reference
+ * to its description and to a socket, since its owner may close it meanwhile
+ * without the big lock; the caller gives them back with `fd_peek_drop`. 0,
+ * -ENOENT for no such process or descriptor, or -EACCES.
  */
-static int32_t proc_fd_hold(const struct vpath *vp, process_t **owner, fd_entry_t *src);
-
-static int32_t proc_fd_entry(const struct vpath *vp, process_t **owner, fd_entry_t *src)
+static int32_t proc_fd_entry(const struct vpath *vp, fd_entry_t *src)
 {
     int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
+    process_t *p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
+    uint32_t euid = 0;
+    int32_t rc = 0;
 
+    if (p) {
+        rcu_read_lock();
+        euid = proc_cred(p)->euid;
+        rcu_read_unlock();
+    }
     if (!p || p->state == PROC_UNUSED || !p->fds || vp->procfd < 0) {
-        return -ENOENT;
+        rc = -ENOENT;
+    } else if (p->fds != current_proc->fds && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
+               euid != current_fsuid()) {
+        rc = -EACCES;
+    } else if (fd_peek_hold(p, vp->procfd, src) != 0) {
+        rc = -ENOENT;
     }
-    if (p->fds != current_proc->fds && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
-        p->euid != proc_fsuid(current_proc)) {
-        return -EACCES;
-    }
-    return proc_fd_hold(vp, owner, src);
+    proc_ref_put(p);
+    return rc;
 }
 
 /**
  * `proc_fd_entry` without its credential check, for a caller that has made
  * Linux's own checks (`proc_fd_follow`). 0 or -ENOENT.
  */
-static int32_t proc_fd_hold(const struct vpath *vp, process_t **owner, fd_entry_t *src)
+static int32_t proc_fd_hold(const struct vpath *vp, fd_entry_t *src)
 {
     int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
+    process_t *p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
+    int32_t rc = -ENOENT;
 
-    if (!p || p->state == PROC_UNUSED || !p->fds || vp->procfd < 0 ||
-        fd_peek_hold(p->fds, vp->procfd, src) != 0) {
-        return -ENOENT;
+    if (p && p->state != PROC_UNUSED && vp->procfd >= 0 && fd_peek_hold(p, vp->procfd, src) == 0) {
+        rc = 0;
     }
-    *owner = p;
-    return 0;
+    proc_ref_put(p);
+    return rc;
 }
 
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    if (fd_peek(table, fd, out, FD_PEEK_REF) != 0) {
+    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
         return -EBADF;
     }
     if (out->type == FD_TYPE_SOCKET && out->sock) {
@@ -4266,7 +4323,7 @@ void fd_peek_drop(struct fd_entry *copy)
     fd_release_objects(copy);
 }
 
-struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry, int *err)
+struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
 {
     struct fd_kept *k = kmalloc(sizeof(*k));
     uint32_t flags;
@@ -4275,7 +4332,7 @@ struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry,
         *err = -ENOMEM;
         return NULL;
     }
-    if (fd_peek_hold(table, fd, &k->e) != 0) {
+    if (fd_peek_hold(p, fd, &k->e) != 0) {
         kfree(k);
         *err = -EBADF;
         return NULL;
@@ -4454,7 +4511,7 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
     return rc != 0 ? rc : devfs_open(name, flags);
 }
 
-static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_t *src, int flags);
+static int32_t proc_fd_open_from(const struct vpath *vp, fd_entry_t *src, int flags);
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
@@ -4503,21 +4560,20 @@ static int32_t proc_fd_pipe(const fd_entry_t *src, int flags)
  */
 static int32_t proc_fd_open(const struct vpath *vp, int flags)
 {
-    process_t *p;
     fd_entry_t src;
     int32_t rc;
 
-    rc = proc_fd_entry(vp, &p, &src);
+    rc = proc_fd_entry(vp, &src);
     if (rc != 0) {
         return rc;
     }
-    rc = proc_fd_open_from(vp, p, &src, flags);
+    rc = proc_fd_open_from(vp, &src, flags);
     fd_peek_drop(&src);
     return rc;
 }
 
-/** `proc_fd_open` of the copy `src` of descriptor `vp->procfd` of `p`. */
-static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_t *src, int flags)
+/** `proc_fd_open` of the copy `src` of the descriptor `vp` names. */
+static int32_t proc_fd_open_from(const struct vpath *vp, fd_entry_t *src, int flags)
 {
     unsigned acc = (unsigned)flags & 3u;
     struct open_file *held;
@@ -4566,17 +4622,16 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
     if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
         return -ENOTDIR;
     }
-    return proc_fd_share(p->fds, vp->procfd, flags);
+    return proc_fd_share(vp, flags);
 }
 
 int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held)
 {
     struct vfs_mount *mnt;
-    process_t *p;
     fd_entry_t src;
     int32_t rc;
 
-    rc = proc_fd_entry(vp, &p, &src);
+    rc = proc_fd_entry(vp, &src);
     if (rc != 0) {
         return rc;
     }
@@ -4971,7 +5026,7 @@ static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct sy
 static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, uint32_t mode)
 {
     uint32_t perm = mode & 07777u & ~current_proc->fs->umask;
-    uint32_t gid = proc_fsgid(current_proc);
+    uint32_t gid = current_fsgid();
     krffs_node_t n;
     krffs_node_t p;
 
@@ -4984,8 +5039,7 @@ static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, 
             perm |= 02000u;
         }
     }
-    if (krffs_node_set_owner(node, proc_fsuid(current_proc), gid, KRFFS_SET_UID | KRFFS_SET_GID) !=
-            0 ||
+    if (krffs_node_set_owner(node, current_fsuid(), gid, KRFFS_SET_UID | KRFFS_SET_GID) != 0 ||
         krffs_node_set_mode(node, (uint16_t)((n.mode & ~07777u) | perm)) != 0) {
         return -EIO;
     }
@@ -5294,16 +5348,15 @@ static int node_make(const struct vfs_ref *parent, const char *leaf, uint32_t mo
 #define RECHECK_WRITE 1 /* write and search permission on the directory */
 #define RECHECK_MOUNT 2 /* a mount on the name is -EBUSY */
 #define RECHECK_NEW   4 /* a nameless mount of the name is -EEXIST, for a new name */
-#define RECHECK_ROOT  8 /* a process root or a bind's root at the name is -EBUSY */
 
 /**
  * Check again, under the lock of the directory `parent` (`vfs_node_lock`),
  * what a caller checked of it and of its name `leaf` before it took the
- * lock, the checks `what` names, so that a chmod, a mount or a chroot that
- * ran while the caller slept is seen. A type that sets `file_locked`, whose
- * walk held nothing, has them all checked; on another, whose namespace lock
- * this is, the write permission, which a chmod changes without moving the
- * walk sequence, and the mounts only on the first, since a mount moves the
+ * lock, the checks `what` names, so that a chmod or a mount that ran while
+ * the caller slept is seen. A type that sets `file_locked`, whose walk held
+ * nothing, has them all checked; on another, whose namespace lock this is,
+ * the write permission, which a chmod changes without moving the walk
+ * sequence, and the mounts only on the first, since a mount moves the
  * sequence the caller's hand-off checks. `st` is the stamp of the call's
  * first walk: when it no longer holds, a KRFFS relocation may have moved
  * `parent`'s node since, and nothing is judged, for the caller's
@@ -5331,9 +5384,6 @@ static int32_t dir_recheck(const struct vfs_ref *parent, const char *leaf, int w
     }
     if (rc == 0 && (what & RECHECK_NEW) && vfs_leaf_named(parent->mnt, parent->node, leaf)) {
         rc = -EEXIST;
-    }
-    if (rc == 0 && (what & RECHECK_ROOT) && vfs_leaf_root(parent->mnt, parent->node, leaf)) {
-        rc = -EBUSY;
     }
     return rc;
 }
@@ -6236,7 +6286,7 @@ static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_
     } else if (type == S_IFIFO) {
         level = vfs_protected_fifos;
     }
-    if (level == 0 || st.uid == dir->uid || st.uid == proc_fsuid(current_proc)) {
+    if (level == 0 || st.uid == dir->uid || st.uid == current_fsuid()) {
         return 0;
     }
     if ((dir->mode & 0002u) || (level >= 2 && (dir->mode & 0020u))) {
@@ -6909,21 +6959,26 @@ static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldr
 }
 
 /** The first process of the mount namespace `ns` whose root is still the
- * old root, the root of `omnt` at `onode`, NULL for the machine's; or NULL
- * when none is. The search starts again after each move, since a move may
- * sleep and the list change meanwhile. */
+ * old root, the root of `omnt` at `onode`, NULL for the machine's, with a
+ * reference to its record; or NULL when none is. The search starts again
+ * after each move, since a move may sleep and the list change meanwhile. */
 static process_t *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
                              const void *onode)
 {
+    uint32_t flags = tasklist_read_lock();
+    struct vfs_ref at;
     process_t *q;
 
-    for (q = proc_list; q; q = q->next) {
-        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && q->fs && proc_mntns(q) == ns &&
-            q->fs->root_mnt == omnt && q->fs->root_node == onode) {
-            return q;
+    proc_for_each(q)
+    {
+        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_mntns(q) == ns &&
+            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode) {
+            proc_ref_get(q);
+            break;
         }
     }
-    return NULL;
+    tasklist_read_unlock(flags);
+    return q;
 }
 
 /**
@@ -6999,6 +7054,7 @@ long sys_pivot_root(isr_params_t *params)
     }
     while (rc == 0 && (q = pivot_next(ns, old.mnt, old.node)) != NULL) {
         pivot_one(q, &nref, oldroot, buf);
+        proc_ref_put(q);
     }
     if (rc == 0) {
         vfs_pivot_done();
@@ -7029,7 +7085,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
         return rc;
     }
     rc = vfs_getattr(parent->mnt, parent->node, &pst);
-    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == proc_fsuid(current_proc)) {
+    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
     }
     rc = parent->mnt->type->ops->lookup(parent->mnt, parent->node, leaf, &node);
@@ -7043,9 +7099,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
     if (rc != 0) {
         return rc;
     }
-    return est.uid == proc_fsuid(current_proc) || inode_capable(est.uid, est.gid, CAP_FOWNER)
-               ? 0
-               : -EPERM;
+    return est.uid == current_fsuid() || inode_capable(est.uid, est.gid, CAP_FOWNER) ? 0 : -EPERM;
 }
 
 /** Whether the entry `leaf` of the directory `parent`, the last component of
@@ -8027,7 +8081,6 @@ static int32_t openat2_anchor(int dirfd, const char *name, uint32_t resolve,
  * Return 0 or the link restriction's error. */
 static int openat2_magic(const struct vpath *vp, struct vfs_mount *mnt, uint32_t resolve)
 {
-    process_t *owner;
     fd_entry_t src;
     int rc;
 
@@ -8046,7 +8099,7 @@ static int openat2_magic(const struct vpath *vp, struct vfs_mount *mnt, uint32_t
     if (vp->kind == VNODE_PROC_NS_LINK) {
         return -EXDEV;
     }
-    rc = proc_fd_entry(vp, &owner, &src);
+    rc = proc_fd_entry(vp, &src);
     if (rc == 0) {
         rc = proc_fd_xdev(&src, mnt);
         fd_peek_drop(&src);
@@ -8266,21 +8319,26 @@ int file_ops_unlocked(const fd_entry_t *e)
 
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && e->ops->llseek &&
-           ((e->ops->flags & FILE_OPS_SEEK_UNLOCKED) || file_ops_unlocked(e));
+    return file_ops_unlocked(e) && e->ops->llseek;
 }
 
 /** A stream socket of the network stack answers from the word its last
- * change stored (`socket_poll`), and its type never changes. */
+ * change stored (`socket_poll`), and its type never changes. What has no
+ * poll of its own and is neither a socket nor the console, a file or a
+ * directory above all, is always ready (`poll_fd`), and the answer reads
+ * nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
         return 0;
     }
-    if (!e->ops || !e->ops->poll) {
-        return e->type == FD_TYPE_SOCKET && e->sock && e->sock->type == SOCK_STREAM;
+    if (e->ops && e->ops->poll) {
+        return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
     }
-    return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
+    if (e->type == FD_TYPE_SOCKET) {
+        return e->sock && e->sock->type == SOCK_STREAM;
+    }
+    return e->type != FD_TYPE_CONSOLE;
 }
 
 /**
@@ -8336,12 +8394,18 @@ static int file_attrs_unlocked(const fd_entry_t *e)
  * does, and of a descriptor whose attributes are words of what it holds,
  * which stay as its making set them or have a lock of their own: a socket,
  * a file of /proc (`procfs_fd_stat_unlocked`) and a device
- * (`devfs_fd_stat_unlocked`). The id of the mount a file of /proc or /dev is
- * on is that of the mount its description holds (`fstat_fill`). Linux's
- * fstat reads the inode of any file under no lock (fs/stat.c, vfs_fstat).
+ * (`devfs_fd_stat_unlocked`). A pseudo-terminal's slave keeps the big lock,
+ * though its operations run without it: its node is looked up in the list of
+ * the pairs, which that lock guards (`pts_node_at`). The id of the mount a
+ * file of /proc or /dev is on is that of the mount its description holds
+ * (`fstat_fill`). Linux's fstat reads the inode of any file under no lock
+ * (fs/stat.c, vfs_fstat).
  */
 static int fstat_unlocked(const fd_entry_t *e)
 {
+    if (e->type == FD_TYPE_PTS) {
+        return 0;
+    }
     return file_attrs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
            e->type == FD_TYPE_UNIX || procfs_fd_stat_unlocked(e) || devfs_fd_stat_unlocked(e);
 }
@@ -8433,14 +8497,6 @@ static int fd_change_lock(int fd)
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
 
     return file_vfs_writes_unlocked(e) ? 0 : big_take();
-}
-
-/** Whether the last release of `e` runs without the big lock: an object
- * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
- * It takes no lock. */
-static int fd_ends_unlocked(const fd_entry_t *e)
-{
-    return file_ops_unlocked(e) || file_vfs_unlocked(e);
 }
 
 /** Whether a close may empty the slot of `e` before it releases `e`, from a
@@ -8936,7 +8992,7 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     if (copy_from_user(&want, (const void __user *)arg, sizeof(want)) != 0) {
         return -EFAULT;
     }
-    if (!proc_capable(current_proc, CAP_FOWNER) && proc_fsuid(current_proc) != st.uid) {
+    if (!proc_capable(current_proc, CAP_FOWNER) && current_fsuid() != st.uid) {
         return -EPERM;
     }
     if (((want ^ st.flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) &&
@@ -8969,6 +9025,13 @@ static const void *clone_fs(const fd_entry_t *e)
 int fs_clone_request(uint32_t request)
 {
     return request == FICLONE || request == FICLONERANGE;
+}
+
+int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
+{
+    return !entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) &&
+           request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
+           request != FS_IOC_GETVERSION && !fs_clone_request(request);
 }
 
 int32_t fs_clone_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled)
@@ -9069,10 +9132,9 @@ static int xattr_ref(isr_params_t *params, int how, struct vfs_ref *ref)
 
         if (vp && vp->kind == VNODE_PROC_FD_LINK) {
             struct vfs_ref target = {NULL, NULL};
-            process_t *p;
             fd_entry_t src;
 
-            rc = proc_fd_entry(vp, &p, &src);
+            rc = proc_fd_entry(vp, &src);
             if (!rc) {
                 rc = xattr_fd_ref(&src, &target);
                 fd_peek_drop(&src);
@@ -9154,7 +9216,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
     if (arg->op == VFS_XATTR_LIST || xattr_prefix(arg->name, "system."))
         return 0;
     if (write && filecap_named(arg->name)) {
-        if (current_proc->userns || !cap_holds(current_proc, CAP_SETFCAP))
+        if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SETFCAP))
             return -EPERM;
         return arg->op == VFS_XATTR_SET ? filecap_check(arg->value, arg->size) : 0;
     }
@@ -9169,7 +9231,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
         if ((st.mode & 0170000u) != 0100000u && (st.mode & 0170000u) != 0040000u)
             return write ? -EPERM : -ENODATA;
         if (write && (st.mode & 01000u) && (st.mode & 0170000u) == 0040000u &&
-            proc_fsuid(current_proc) != st.uid && !proc_capable(current_proc, CAP_FOWNER))
+            current_fsuid() != st.uid && !proc_capable(current_proc, CAP_FOWNER))
             return -EPERM;
     }
     return cred_access_ref(ref, write ? CRED_W : CRED_R, 0);
@@ -9658,12 +9720,14 @@ static long device_lseek(fd_entry_t *entry, long long offset, int whence, uint64
     return -ESPIPE;
 }
 
-/** Whether a file seek needs getattr. For ext2 SEEK_SET and SEEK_CUR use
- * only the description's position, and getattr can fail only for a gone
- * device. Other file types keep their own checks. */
+/** Whether a file seek needs getattr. On ext2 and a tmpfs, a memfd's among
+ * them, SEEK_SET and SEEK_CUR use only the description's position, and
+ * getattr can fail only for a gone device. Other file types keep their own
+ * checks. */
 static int seek_needs_attrs(const struct open_file *ofd, int whence)
 {
-    return (whence != 0 && whence != 1) || !ofd->vmnt || ofd->vmnt->type != &vfs_ext2_type ||
+    return (whence != 0 && whence != 1) || !ofd->vmnt ||
+           (ofd->vmnt->type != &vfs_ext2_type && ofd->vmnt->type != &vfs_tmpfs_type) ||
            vfs_mount_gone(ofd->vmnt);
 }
 
@@ -9789,17 +9853,21 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
 }
 
 /**
- * Whether a seek of descriptor `e` runs without the big lock, as Linux's
- * llseek takes none but the file's own (`generic_file_llseek_size`,
- * fs/read_write.c:159-185): an object whose `llseek` is marked to run
- * without it (`file_seek_unlocked`), a file or a directory that
- * `file_vfs_unlocked` admits, whose size and listing its type reads under
- * the file's lock and whose offset the description's lock covers, and any
- * descriptor the call refuses without looking at its object, an O_PATH
- * one, a pipe, a socket or a terminal among them. A device, the
- * framebuffer, a /dev or /proc listing and every other file take it.
+ * Whether a seek of descriptor `e` by `whence` runs without the big lock,
+ * as Linux's llseek takes none but the file's own
+ * (`generic_file_llseek_size`, fs/read_write.c:159-185): an object whose
+ * `llseek` is marked to run without it (`file_seek_unlocked`); a file whose
+ * attributes the seek does not need (`seek_needs_attrs`) or whose size, all
+ * that a seek from its end, to its data or to a hole asks, is read as fstat
+ * reads it (`file_attrs_unlocked`), the description's lock over its offset;
+ * a directory that `file_vfs_unlocked` admits, whose listing its type reads
+ * under the directory's lock; a device whose every seek is to 0; and any
+ * descriptor the call refuses without looking at its object, an O_PATH one,
+ * a pipe, a socket or a terminal among them. Another device, the
+ * framebuffer, a /dev or /proc listing and every other seek of a file or a
+ * directory take it.
  */
-static int seek_unlocked(const fd_entry_t *e)
+static int seek_unlocked(fd_entry_t *e, int whence)
 {
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return 1;
@@ -9807,11 +9875,17 @@ static int seek_unlocked(const fd_entry_t *e)
     if (e->ops && e->ops->llseek) {
         return file_seek_unlocked(e);
     }
-    if (e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) {
+    if (e->type == FD_TYPE_FILE) {
+        return (e->ofd && !seek_needs_attrs(e->ofd, whence)) || file_attrs_unlocked(e);
+    }
+    if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
     }
-    return e->type != FD_TYPE_DEVICE && e->type != FD_TYPE_FRAMEBUFFER &&
-           e->type != FD_TYPE_SYNTH_DIR && e->type != FD_TYPE_PROC;
+    if (e->type == FD_TYPE_DEVICE) {
+        return devfs_lseek_zero(e);
+    }
+    return e->type != FD_TYPE_FRAMEBUFFER && e->type != FD_TYPE_SYNTH_DIR &&
+           e->type != FD_TYPE_PROC;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that
@@ -9826,7 +9900,7 @@ long sys_lseek(isr_params_t *params)
         return -ESRCH;
     }
     entry = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    if (bkl_held() || seek_unlocked(entry)) {
+    if (bkl_held() || seek_unlocked(entry, (int)SC_ARG(params, 2))) {
         return lseek_call(params, entry);
     }
     bkl_enter();
@@ -10644,6 +10718,8 @@ static uint32_t readv_room(const struct kernel_iovec *iov, uint32_t left)
  * and a pipe (`pipe_readv`) read the vector as one read, as Linux's
  * tcp_recvmsg and pipe_read take an iov_iter: the wait, the end of input
  * and -EAGAIN come first, and a copy that faults leaves its bytes queued.
+ * The master of a pseudo-terminal does too (`pty_master_readv`), as Linux's
+ * tty_read, whose copy that faults loses the bytes it had taken.
  * A tap is one frame scattered across the vector (`tap_readv`), as Linux's
  * tun_chr_read_iter, and /dev/fuse one request (`fuse_device_readv`), as
  * Linux's fuse_dev_read.
@@ -10679,6 +10755,9 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
     }
     if (pipe_is(entry)) {
         return pipe_readv(entry, iov, count);
+    }
+    if (pty_master_link(entry)) {
+        return pty_master_readv(entry, iov, count);
     }
     if (tap_is(entry)) {
         return tap_readv(entry, iov, count);
@@ -10790,12 +10869,12 @@ static long readv(int fd, uintptr_t iov_user, int iovcnt)
 }
 
 /** readv(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end or a Unix socket
- * (`vec_call_lock`). */
+ * under the big lock unless it is a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`). */
 long sys_readv(isr_params_t *params)
 {
     int fd = (int)SC_ARG(params, 0);
-    int big = vec_call_lock(fd);
+    int big = vec_call_lock(fd, FD_MODE_READ_FREE);
     long rc = readv(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -10811,13 +10890,14 @@ long sys_readv(isr_params_t *params)
  * the status flags, and the object behind it with its vtable; a socket
  * gains a reference. FD_CLOEXEC is clear on the copy and FD_FLAG_PATH is
  * kept, so the copy of an O_PATH descriptor is one too. The fresh
- * description the allocation made is dropped for the shared one.
+ * description the allocation made is dropped for the shared one. Runs
+ * without the big lock but for a source that needs it (`dup_big`).
  */
 long sys_dup(isr_params_t *params)
 {
     int oldfd = (int)SC_ARG(params, 0);
     fd_entry_t *entry;
-    int newfd;
+    int newfd, big;
 
     if (!current_proc) {
         return -ESRCH;
@@ -10830,7 +10910,14 @@ long sys_dup(isr_params_t *params)
     if (newfd < 0) {
         return newfd;
     }
+    big = dup_big(entry);
+    if (big) {
+        bkl_enter();
+    }
     dup_fill(fd_slot(current_proc->fds, newfd), entry, 0);
+    if (big) {
+        bkl_exit();
+    }
     fd_install(current_proc->fds, newfd);
     return newfd;
 }
@@ -10880,12 +10967,16 @@ static int32_t dup_clear(int fd, const fd_entry_t *nw)
  * installs the file it looked up: the call holds `oldfd`, so a close of it
  * by another thread leaves it to the call. Then it is published in one
  * step (`dup_clear`), and a reference it took goes back when it is not.
+ * The table's lock covers the publishing, and what the number had open is
+ * released as close(2) releases it, so the call needs the big lock only
+ * for a source whose count it guards (`dup_big`).
  */
 static long dup_to(int oldfd, int newfd, int cloexec)
 {
     fd_entry_t *old_entry;
     fd_entry_t nw;
     int32_t rc;
+    int big;
 
     if (!current_proc) {
         return -ESRCH;
@@ -10904,14 +10995,20 @@ static long dup_to(int oldfd, int newfd, int cloexec)
     if (rc != 0) {
         return rc;
     }
+    big = dup_big(old_entry);
+    if (big) {
+        bkl_enter();
+    }
     k_memset(&nw, 0, sizeof(nw));
     dup_fill(&nw, old_entry, cloexec);
     rc = dup_clear(newfd, &nw);
     if (rc != 0) {
         fd_peek_drop(&nw);
-        return rc;
     }
-    return newfd;
+    if (big) {
+        bkl_exit();
+    }
+    return rc != 0 ? rc : newfd;
 }
 
 /** dup2(2): argument 0 copied to argument 1 (`dup_to`). */
@@ -11007,8 +11104,7 @@ static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, ui
     }
     rc = cred_access_ref(parent, CRED_W, 0);
     if (rc == 0) {
-        rc = devtree_make(where, leaf, mode, target, proc_fsuid(current_proc),
-                          proc_fsgid(current_proc));
+        rc = devtree_make(where, leaf, mode, target, current_fsuid(), current_fsgid());
     }
     return rc < 0 ? rc : 0;
 }
@@ -11650,15 +11746,17 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
 {
     char *root = path_buf_get();
     int32_t rc = root ? cwd_global(buf) : -ENOMEM;
+    const char *name = NULL;
 
-    if (rc == 0) {
-        rc = vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX);
-    }
-    if (rc == 0) {
-        rc = path_strip(buf, root);
+    if (root && vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX) == 0) {
+        name = vfs_text_copy(root);
+        rc = rc == 0 ? path_strip(buf, root) : rc;
+    } else {
+        rc = rc == 0 ? -ENOENT : rc;
     }
     path_buf_put(root);
     if (!vfs_stamp_begin_as(st, WALK_COUNTED)) {
+        vfs_text_free(name);
         return CALL_AGAIN;
     }
     vfs_dirs_change(current_proc->fs, 1);
@@ -11669,6 +11767,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
         (void)proc_cwd_set(current_proc, "/");
     }
     vfs_root_set(current_proc, ref->mnt, ref->node);
+    vfs_root_name(current_proc, name);
     if (rc != 0) {
         vfs_cwd_set(current_proc, ref->mnt, ref->node);
     }
@@ -11687,8 +11786,10 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
  * directory stays where it is when it is inside the new root, and moves to
  * the new root when it is outside, since it is a path from the process's
  * root; Linux leaves it where it was either way. fork passes the root on
- * and exec keeps it. While a process has it, rmdir refuses the directory
- * with EBUSY and the root holds its mount against unmount.
+ * and exec keeps it. The root holds its mount against unmount, and its
+ * directory: one that rmdir removes meanwhile stays the process's root,
+ * empty, and no name can be made in it. On KRFFS, which counts no holds,
+ * rmdir answers EBUSY in place of that (`vfs_leaf_root`).
  *
  * A /proc/PID/fdinfo becomes the root of the tmpfs of memfd_create, an
  * empty directory no name is ever made in and no path reaches. Linux's root
@@ -11777,15 +11878,29 @@ long sys_swapoff(isr_params_t *params)
     return rc;
 }
 
+/** Whether the working directory has lost its name (`vfs_dir_removed`), for a
+ * caller without the big lock: asked under the record's lock, since a thread
+ * that shares the directories (CLONE_FS) may chdir meanwhile and let the
+ * directory go. */
+static int cwd_nameless(void)
+{
+    struct fs_struct *fs = current_proc->fs;
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    int gone = fs->cwd_mnt && vfs_dir_removed(fs->cwd_mnt, fs->cwd_node);
+
+    spin_unlock_irqrestore(&fs->lock, flags);
+    return gone;
+}
+
 /**
  * getcwd(2): copy the working directory's path from the process's root,
  * with its NUL, into the user's buffer in argument 0, of the size in
  * argument 1; the path's length with its NUL, as Linux's system call
  * returns, or -EFAULT for a NULL or bad buffer, -EINVAL for a size of 0,
- * -ERANGE for a path that does not fit, -ENOENT for a working directory
- * outside the root, which no path from the root names, as the C libraries
- * report Linux's "(unreachable)" path, or -ENOMEM when no path page is to
- * be had.
+ * -ERANGE for a path that does not fit, -ENOENT for a working directory that
+ * was removed, or for one outside the root, which no path from the root
+ * names, as the C libraries report Linux's "(unreachable)" path, or -ENOMEM
+ * when no path page is to be had.
  *
  * The path is copied into a path page before the copy out, which may sleep
  * on a fault, and under its own lock (`proc_cwd_read`), since a thread that
@@ -11815,7 +11930,7 @@ long sys_getcwd(isr_params_t *params)
     }
     proc_cwd_read(current_proc, cwd);
     cwd_len = (uint32_t)k_strlen(cwd);
-    if (cwd_outside(cwd)) {
+    if (cwd_outside(cwd) || cwd_nameless()) {
         rc = -ENOENT;
     } else if (cwd_len + 1 > size) {
         rc = -ERANGE;
@@ -12120,11 +12235,13 @@ static int32_t fstat_getattr(fd_entry_t *e, struct kstat *kst);
  */
 static int32_t synth_fd_stat(int pid, int fd, struct kstat *kst)
 {
-    process_t *p = get_process((uint32_t)pid);
+    process_t *p = get_process_ref((uint32_t)pid);
     fd_entry_t e;
     int32_t rc;
 
-    if (!p || !p->fds || fd_peek_hold(p->fds, fd, &e) != 0) {
+    rc = p ? fd_peek_hold(p, fd, &e) : -ENOENT;
+    proc_ref_put(p);
+    if (rc != 0) {
         return -ENOENT;
     }
     rc = fstat_getattr(&e, kst);
@@ -12259,12 +12376,11 @@ static int32_t synth_fd_visible(int rpid, int fd, int info, int follow, int use_
  * process, by the real ids with `use_real`, as access(2) makes them. The
  * caller gives the copy back with `fd_peek_drop`. 0, -ENOENT or -EACCES.
  */
-static int32_t proc_fd_follow(const struct vpath *vp, process_t **owner, fd_entry_t *src,
-                              int use_real)
+static int32_t proc_fd_follow(const struct vpath *vp, fd_entry_t *src, int use_real)
 {
     int32_t rc = synth_fd_visible(procfs_resolve_id(vp), vp->procfd, 0, 1, use_real);
 
-    return rc != 0 ? rc : proc_fd_hold(vp, owner, src);
+    return rc != 0 ? rc : proc_fd_hold(vp, src);
 }
 
 /**
@@ -13201,8 +13317,7 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
     return path_publish(ref, name_entry, name, flags, fd, is_dir);
 }
 
-static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_entry_t *src,
-                                      int flags);
+static int32_t proc_fd_open_path_from(const struct vpath *vp, fd_entry_t *src, int flags);
 
 /**
  * Open the object of a proc descriptor link with O_PATH and no device open.
@@ -13212,23 +13327,20 @@ static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_e
  */
 static int32_t proc_fd_open_path(const struct vpath *vp, int flags)
 {
-    process_t *p;
     fd_entry_t src;
     int32_t rc;
 
-    rc = proc_fd_entry(vp, &p, &src);
+    rc = proc_fd_entry(vp, &src);
     if (rc != 0) {
         return rc;
     }
-    rc = proc_fd_open_path_from(vp, p, &src, flags);
+    rc = proc_fd_open_path_from(vp, &src, flags);
     fd_peek_drop(&src);
     return rc;
 }
 
-/** `proc_fd_open_path` of the copy `src` of descriptor `vp->procfd` of
- * `p`. */
-static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_entry_t *src,
-                                      int flags)
+/** `proc_fd_open_path` of the copy `src` of the descriptor `vp` names. */
+static int32_t proc_fd_open_path_from(const struct vpath *vp, fd_entry_t *src, int flags)
 {
     struct vfs_ref ref;
     struct vfs_mount *mnt;
@@ -13259,8 +13371,7 @@ static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_e
     if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
         return -ENOTDIR;
     }
-    fd = proc_fd_share(p->fds, vp->procfd, flags | PROC_FD_SHARE_PATH);
-    return fd;
+    return proc_fd_share(vp, flags | PROC_FD_SHARE_PATH);
 }
 
 /** `path_install` for the node `ref` of /dev, /proc or /sys, whose meaning
@@ -15711,11 +15822,10 @@ static int32_t do_access(const char *name, int mode, int dir, int flags)
     }
     vp = vfs_synth_vpath(ref.mnt, ref.node);
     if (vp && vp->kind == VNODE_PROC_FD_LINK && (follow || dir)) {
-        process_t *p;
         fd_entry_t src;
 
         vfs_walk_unlock(ref.mnt);
-        rc = proc_fd_follow(vp, &p, &src, real);
+        rc = proc_fd_follow(vp, &src, real);
         if (rc == 0) {
             rc = access_fd(&src, mode, flags, dir);
             fd_peek_drop(&src);
@@ -16198,7 +16308,7 @@ static int32_t krffs_chmod_node(krffs_node_t *node, uint32_t mode)
  */
 static int32_t chown_rule(uint32_t ouid, uint32_t ogid, uint32_t uid, uint32_t gid)
 {
-    uint32_t fsuid = proc_fsuid(current_proc);
+    uint32_t fsuid = current_fsuid();
 
     if (inode_capable(ouid, ogid, CAP_CHOWN)) {
         return 0;
@@ -16451,7 +16561,7 @@ static int32_t chmod_synth(const struct vpath *vp, uint32_t mode)
     if (synth_is_link(vp)) {
         return -EOPNOTSUPP; /* a link's mode does not change, as on Linux */
     }
-    return proc_fsuid(current_proc) == 0 ? 0 : -EPERM; /* fixed metadata root owns */
+    return current_fsuid() == 0 ? 0 : -EPERM; /* fixed metadata root owns */
 }
 
 /**
@@ -16462,9 +16572,8 @@ static int32_t chmod_synth(const struct vpath *vp, uint32_t mode)
  */
 static int32_t chmod_proc_link(const struct vpath *vp, uint32_t mode)
 {
-    process_t *p;
     fd_entry_t src;
-    int32_t rc = proc_fd_follow(vp, &p, &src, 0);
+    int32_t rc = proc_fd_follow(vp, &src, 0);
 
     if (rc == 0) {
         rc = chmod_fd(&src, mode);
@@ -16715,9 +16824,8 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
  */
 static int32_t chown_proc_follow(const struct vpath *vp, uint32_t uid, uint32_t gid)
 {
-    process_t *p;
     fd_entry_t src;
-    int32_t rc = proc_fd_follow(vp, &p, &src, 0);
+    int32_t rc = proc_fd_follow(vp, &src, 0);
 
     if (rc == 0) {
         rc = chown_fd(&src, uid, gid);
@@ -16995,7 +17103,7 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
         pt->mode = (uint16_t)(mode & 0777u);
         return 0;
     }
-    return proc_fsuid(current_proc) == 0 ? 0 : -EPERM;
+    return current_fsuid() == 0 ? 0 : -EPERM;
 }
 
 long sys_fchmod(isr_params_t *params)
@@ -17676,7 +17784,7 @@ static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, co
  */
 static int32_t may_linkat(const struct vfs_ref *src, const struct vfs_stat *st)
 {
-    if (!vfs_protected_hardlinks || st->uid == proc_fsuid(current_proc) ||
+    if (!vfs_protected_hardlinks || st->uid == current_fsuid() ||
         proc_capable(current_proc, CAP_FOWNER)) {
         return 0;
     }
@@ -18551,7 +18659,7 @@ long sys__llseek(isr_params_t *params)
         return -ESRCH;
     }
     entry = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    if (bkl_held() || seek_unlocked(entry)) {
+    if (bkl_held() || seek_unlocked(entry, (int)SC_ARG(params, 4))) {
         return llseek_call(params, entry);
     }
     bkl_enter();
@@ -21042,7 +21150,7 @@ static int cachestat_allowed(fd_entry_t *e)
     if (fstat_fill(e, &st) != 0) {
         return 0;
     }
-    if ((uint32_t)st.st_uid == proc_fsuid(current_proc) || proc_capable(current_proc, CAP_FOWNER)) {
+    if ((uint32_t)st.st_uid == current_fsuid() || proc_capable(current_proc, CAP_FOWNER)) {
         return 1;
     }
     rc = access_fd(e, W_OK, AT_EACCESS, 0);
@@ -21239,7 +21347,7 @@ static int fcntl_big(const fd_entry_t *entry, int cmd)
         return entry->ofd && entry->ofd->vmnt && !file_vfs_unlocked(entry);
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
-        return entry->type == FD_TYPE_SOCKET || entry->node != NULL;
+        return dup_big(entry);
     case F_ADD_SEALS:
     case F_GET_SEALS:
     case F_SETPIPE_SZ:
@@ -22310,18 +22418,8 @@ long sys_mknodat(isr_params_t *params)
  */
 static int root_dir_in_use(const struct vfs_mount *mnt, const krffs_node_t *dir)
 {
-    process_t *pr;
-
-    if (fd_ofd_holders(mnt, dir, NULL) > 0 || vfs_walk_holds(mnt, dir)) {
-        return 1;
-    }
-    for (pr = proc_list; pr; pr = pr->next) {
-        if (pr->fs && pr->fs->cwd_mnt && vfs_mount_base(pr->fs->cwd_mnt) == vfs_mount_base(mnt) &&
-            pr->fs->cwd_node == dir) {
-            return 1;
-        }
-    }
-    return 0;
+    return fd_ofd_holders(mnt, dir, NULL) > 0 || vfs_walk_holds(mnt, dir) ||
+           proc_dir_held(mnt, dir, 0);
 }
 
 /**
@@ -22396,7 +22494,7 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
         vfs_node_lock(parent);
         rc = vfs_child_lock(parent, leaf, &victim);
         if (rc == 0 || rc == -ENOENT) {
-            rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT | RECHECK_ROOT, st);
+            rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT, st);
         }
         if (rc == 0) {
             rc = cred_remove_ref(parent, leaf);
@@ -22420,21 +22518,20 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
  * `arg` is unused. Returns 0 or -errno
  * (-ENOENT, -ENOTDIR, -EBUSY, -ENOTEMPTY). The root is -EBUSY, a last name
  * of "." -EINVAL and one of ".." -ENOTEMPTY once the walk to them is made, as
- * on Linux, whatever the directory holds. A mount point and a process's root
- * are -EBUSY, a directory in /dev, /proc or /sys -EROFS but one root made
- * under /dev (`synth_dev_remove`), and any path -ENOENT before the root file
- * system is mounted.
+ * on Linux, whatever the directory holds. A mount point is -EBUSY, and on
+ * KRFFS a process's root and a bind's (`vfs_leaf_root`). A directory in /dev,
+ * /proc or /sys is -EROFS but one root made under /dev (`synth_dev_remove`),
+ * and any path is -ENOENT before the root file system is mounted.
  *
  * The walk keeps the parent's namespace lock, where its type takes one,
  * until the directory is gone: on the KRFFS root, through any mount of it,
  * the use `rmdir_root_name` finds is right only under that lock. On a type
  * that sets `file_locked` the removal holds the parent's lock and then the
  * victim's (`vfs_child_lock`), under which it looks again for a mount on
- * the victim, which a mount places under the victim's lock too, and for a
- * root there (`dir_recheck`). With every lock of the removal held, and
- * before it, the call checks that nothing has changed what a path names
- * since the walk (`walk_handoff`), and runs again from the walk when
- * something has.
+ * the victim, which a mount places under the victim's lock too
+ * (`dir_recheck`). With every lock of the removal held, and before it, the
+ * call checks that nothing has changed what a path names since the walk
+ * (`walk_handoff`), and runs again from the walk when something has.
  */
 static int32_t do_rmdir(const char *pathbuf, int end, const void *arg)
 {
@@ -23369,11 +23466,10 @@ again:
     svp = vfs_synth_vpath(ref.mnt, ref.node);
     if (svp && svp->kind == VNODE_PROC_FD_LINK && (!(flags & AT_SYMLINK_NOFOLLOW) || dir)) {
         struct vpath vp = *svp;
-        process_t *p;
         fd_entry_t src;
 
         vfs_walk_unlock(ref.mnt);
-        rc = proc_fd_follow(&vp, &p, &src, 0);
+        rc = proc_fd_follow(&vp, &src, 0);
         if (rc == 0) {
             rc = utimes_fd(&src, times, 1);
             fd_peek_drop(&src);
@@ -23633,6 +23729,30 @@ static int synth_pid_entry(int tid, int n, char *name, uint8_t *dtype, struct vp
     return 1;
 }
 
+/** The number in the kernel's numbering of the thread at place `n` in the
+ * `task` directory of the process of `p`, with the number the view of `sd`
+ * shows it by in `*seen`; -1 past the last. The caller holds `p`. */
+static int task_dirent(const process_t *p, const struct synth_dir *sd, int n, uint32_t *seen)
+{
+    uint32_t flags = tasklist_read_lock();
+    const process_t *t;
+    int tid = -1, c = 0;
+
+    tgroup_for_each(t, p->tg)
+    {
+        if (t->state == PROC_UNUSED || (t->state == PROC_ZOMBIE && t != p->tg->leader)) {
+            continue;
+        }
+        if (c++ == n) {
+            tid = (int)t->pid;
+            *seen = procfs_pid_number(t->pid, sd->view.pidns_ino);
+            break;
+        }
+    }
+    tasklist_read_unlock(flags);
+    return tid;
+}
+
 /**
  * The entry at position `*at`, "." and ".." counted off, of a process's
  * directory or of its `task`, `fd`, `fdinfo` or `ns` directory, from the
@@ -23656,14 +23776,24 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
                              uint8_t *dtype)
 {
     struct vpath vp;
-    process_t *pp;
+    process_t *p;
+    uint32_t seen = 0;
     int n = *at;
-    int id, i, c = 0;
+    int id, i = 0;
 
     synth_dir_vpath(sd, &vp);
     id = sd->own.kept ? procfs_held_pid(&sd->own) : procfs_resolve_id(&vp);
-    pp = id < 0 ? NULL : get_process((uint32_t)id);
-    if (!pp) {
+    p = id < 0 ? NULL : get_process_ref((uint32_t)id);
+    if (!p) {
+        return 0;
+    }
+    if (sd->kind == VNODE_PROC_TASK_DIR) {
+        i = task_dirent(p, sd, n, &seen);
+    } else if (sd->kind != VNODE_PROC_PID && sd->kind != VNODE_PROC_NS_DIR) {
+        i = fd_next_open(p, n);
+    }
+    proc_ref_put(p);
+    if (i < 0) {
         return 0;
     }
     if (sd->kind == VNODE_PROC_PID) {
@@ -23690,26 +23820,12 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
         return 1;
     }
     if (sd->kind == VNODE_PROC_TASK_DIR) {
-        process_t *t;
-
-        for (t = pp->tg->threads; t; t = t->group_link.next) {
-            if (t->state == PROC_UNUSED || (t->state == PROC_ZOMBIE && t != pp->tg->leader)) {
-                continue;
-            }
-            if (c++ == n) {
-                synth_u32_str(name, procfs_pid_number(t->pid, sd->view.pidns_ino));
-                vp.kind = VNODE_PROC_PID;
-                vp.tid = (int)t->pid;
-                *ino = procfs_ino_node(&vp, (int)t->pid);
-                *dtype = DT_DIR;
-                return 1;
-            }
-        }
-        return 0;
-    }
-    i = fd_next_open(pp->fds, n);
-    if (i < 0) {
-        return 0;
+        synth_u32_str(name, seen);
+        vp.tid = i;
+        vp.kind = VNODE_PROC_PID;
+        *ino = procfs_ino_node(&vp, i);
+        *dtype = DT_DIR;
+        return 1;
     }
     *at = i;
     synth_u32_str(name, (uint32_t)i);
@@ -24532,9 +24648,11 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * descriptor's record `sd`, its kind, pid and tid: fills name/ino/dtype and
  * returns 1, or 0 past the end. "." and ".." are at 0 and 1 of every
  * directory. The n-th entry is at position n, except in a process's `fd` and
- * `fdinfo` directories, where a descriptor is at its number plus 2 and the
- * entry is the first at `*pos` or after it (`synth_proc_dirent`); `*pos` is
- * set to the position of the entry given.
+ * `fdinfo` directories, where a descriptor is at its number plus 2
+ * (`synth_proc_dirent`), and in /proc, where a process is at its number after
+ * the places of all the files (`procfs_next_pid`): there the entry is the
+ * first at `*pos` or after it, and `*pos` is set to the position of the entry
+ * given.
  *
  * /dev, the root of the devfs mount `dev`, NULL outside it
  * (`synth_dev_mount`), lists first the mounts that
@@ -24624,9 +24742,10 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
         return synth_net_dirent(kind == VNODE_PROC_NET_STAT_DIR, n, name, ino, dtype);
     }
     if (kind == VNODE_PROC_DIR) {
+        const int globals = (int)(sizeof(synth_proc_globals) / sizeof(synth_proc_globals[0]));
         int count = 0, i;
 
-        for (i = 0; i < (int)(sizeof(synth_proc_globals) / sizeof(synth_proc_globals[0])); i++) {
+        for (i = 0; n < globals && i < globals; i++) {
             if (sd->view.only_pids && !synth_proc_of_pids(synth_proc_globals[i].name)) {
                 continue;
             }
@@ -24638,16 +24757,18 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
             }
         }
         {
-            int p = procfs_nth_pid(n - count, &sd->view);
+            uint32_t number = n > globals ? (uint32_t)(n - globals) : 0;
+            int pid = procfs_next_pid(&number, &sd->view);
             struct vpath vp;
 
-            if (p < 0) {
+            if (pid < 0) {
                 return 0;
             }
-            synth_u32_str(name, (uint32_t)p);
+            *pos = 2 + globals + (int)number;
+            synth_u32_str(name, number);
             vp.kind = VNODE_PROC_PID;
             vp.tid = 0;
-            *ino = procfs_ino_node(&vp, procfs_resolve_pid(p, sd->view.pidns_ino));
+            *ino = procfs_ino_node(&vp, pid);
             *dtype = DT_DIR;
             return 1;
         }
@@ -25162,14 +25283,21 @@ again:
 
 /** Release the node's hold and the mount's count that `fs_socket_bind`
  * kept, and with the last count unmount the mount if no live namespace sees
- * it, as the close of its last description does (`vfs_reap_detached`). */
+ * it, as the close of a description does (`vfs_desc_drop`), and like it
+ * under the big lock only for a type whose `put` needs it (`ofd_end_big`,
+ * fd.c). */
 void fs_socket_unbind(struct vfs_ref *ref)
 {
     struct vfs_mount *mnt = ref->mnt;
+    int big = !vfs_mount_base(mnt)->type->reads_unlocked;
 
+    if (big) {
+        bkl_enter();
+    }
     vfs_ref_put(ref);
-    if (vfs_mount_put(mnt) == 0) {
-        vfs_reap_detached();
+    vfs_desc_drop(mnt);
+    if (big) {
+        bkl_exit();
     }
 }
 
@@ -25178,12 +25306,14 @@ void fs_socket_unbind(struct vfs_ref *ref)
  * directory unless the path is absolute. A name that names a directory by
  * its end must reach one (`resolve_named`), so a socket file so named is
  * -ENOTDIR, as on Linux. The type is checked before the write permission:
- * a file that is not a socket is -ECONNREFUSED whatever its mode.
+ * a file that is not a socket is -ECONNREFUSED whatever its mode. The walk's
+ * hold on the file goes to the caller, as Linux's unix_find_bsd keeps its
+ * path until it has searched the table of names (net/unix/af_unix.c:1212-1280
+ * in 6.18).
  */
-int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino)
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 {
     char *buf = path_buf_get();
-    struct vfs_ref ref;
     struct vfs_stat st;
     int end;
     int rc;
@@ -25193,26 +25323,26 @@ int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino
     }
     rc = kernel_path_cwd(buf, path, &end);
     if (rc >= 0) {
-        rc = resolve_named(buf, 0, end, &ref);
+        rc = resolve_named(buf, 0, end, ref);
     }
     path_buf_put(buf);
     if (rc != 0) {
         return rc;
     }
-    rc = vfs_getattr(ref.mnt, ref.node, &st);
+    rc = vfs_getattr(ref->mnt, ref->node, &st);
     if (rc == 0 && (st.mode & S_IFMT) != S_IFSOCK) {
         rc = -ECONNREFUSED;
     }
     if (rc == 0) {
-        rc = mnt_is_root(ref.mnt) ? (int)cred_access_node((krffs_node_t *)ref.node, CRED_W, 0)
-                                  : (int)cred_access_ref(&ref, CRED_W, 0);
+        rc = mnt_is_root(ref->mnt) ? (int)cred_access_node((krffs_node_t *)ref->node, CRED_W, 0)
+                                   : (int)cred_access_ref(ref, CRED_W, 0);
     }
-    if (rc == 0) {
-        *mnt = ref.mnt;
-        *ino = (uint32_t)st.ino;
+    if (rc != 0) {
+        vfs_ref_release(ref);
+        return rc;
     }
-    vfs_ref_release(&ref);
-    return rc;
+    *ino = (uint32_t)st.ino;
+    return 0;
 }
 
 /**

@@ -344,8 +344,10 @@ typedef void (*evdev_handler_t)(struct evdev *dev, uint16_t type, uint16_t code,
  * Give `dev` the handler `fn`, called after its opens get each event that
  * passes the input core's filters, with the value they get, unless an open
  * holds the grab, which takes the events from the handler too, as Linux's
- * grab does. It is called in the reporter's context, without the evdev
- * lock. A NULL `dev` is ignored.
+ * grab does. It is called in the reporter's context, without the device's
+ * lock, and keeps no order of its own among reporters, so that a device with a
+ * handler reports under the big lock, as a PS/2 touchpad and a program's write
+ * do. A NULL `dev` is ignored.
  */
 void evdev_set_handler(struct evdev *dev, evdev_handler_t fn);
 
@@ -358,7 +360,7 @@ typedef void (*evdev_output_t)(void *ctx, uint16_t type, uint16_t code, int32_t 
  * that is lit or put out, whether by the console's locks
  * (`evdev_report_leds`) or by a program's EV_LED (`evdev_write`), and
  * whether or not an open holds the grab, as Linux's input core passes
- * EV_LED to the device's `event`. It is called with the evdev lock held and
+ * EV_LED to the device's `event`. It is called with the device's lock held and
  * interrupts off, so it may take only spinlocks taken with interrupts off
  * and must not report; once `evdev_set_output` with a NULL `fn`, or
  * `evdev_unregister`, returns, no call is under way. A NULL `dev` is
@@ -383,7 +385,7 @@ struct evdev_keymap_entry {
  * code and key code; `set` gives that entry `ke->keycode`, storing the key
  * code it had in `*old`; `maps` says whether any entry has key code `code`.
  * Each of the first two returns 0, or -EINVAL for no such entry. They are
- * called with the evdev lock held, so that the device cannot go meanwhile,
+ * called with the device's lock held, so that it cannot go meanwhile,
  * and may neither sleep nor report.
  */
 struct evdev_keymap {
@@ -424,7 +426,9 @@ void evdev_unregister(struct evdev *dev);
  * report a key below BTN_MISC or a Braille key goes on to the console
  * (`input_console_key`), as Linux's console takes the keys of any such
  * device: a power button, a hotkey device, a keypad. Any context, an
- * interrupt handler among them; it does not sleep. A NULL `dev`, a device
+ * interrupt handler among them, with no lock of the caller's needed, though the
+ * events of one packet must come from one reporter; it neither sleeps nor waits
+ * for the big lock. A NULL `dev`, a device
  * whose registration failed, is ignored.
  */
 void evdev_report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value);

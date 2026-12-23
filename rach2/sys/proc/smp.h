@@ -119,6 +119,18 @@ void bkl_take(int depth);
  * marked in a call (`flusher_main`) charges none, since it has no call. */
 void bkl_take_as(int depth, int key);
 
+/**
+ * Let go of the big lock across a step that needs nothing it guards, where
+ * the caller could sleep, and return the depth for `bkl_resume`; 0, with
+ * nothing let go, for a caller that does not hold the lock, has interrupts
+ * off or is in an interrupt, where `sched_give_way` gives nothing away
+ * either. To the code around it the step is a sleep.
+ */
+int bkl_pause(void);
+
+/** Take the big lock again at `depth`, as `bkl_pause` returned it. */
+void bkl_resume(int depth);
+
 /** The processors started and taking work, the boot processor counted. */
 int smp_cpu_count(void);
 
@@ -569,18 +581,6 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n);
 
 /**
- * Wait until no TLB shootdown is reading the processors' current threads:
- * `free_process` calls it once the record has left every processor and
- * before the record is freed, since a shootdown reads another processor's
- * `current` without the big lock that the free holds, and a record it read
- * just before its processor switched away is read again in the same scan,
- * as Linux's flush_tlb_mm_range reads only state of each processor's own
- * (arch/x86/mm/tlb.c). Taking `ipi_lock`, which the scan holds throughout,
- * is enough: a scan that begins after reads the processor's new thread.
- */
-void smp_record_quiesce(void);
-
-/**
  * Drop the translations of the kernel pages [`start`, `end`), or every
  * translation when `start` is CPU_TLB_ALL or the range is longer than 33
  * pages, on each other processor online, and wait until each has, as
@@ -642,9 +642,10 @@ void smp_barrier(uint64_t cpus, int sync_core);
  * (kernel/smp.c:630-690). On this processor `fn` runs at once; on a
  * processor that is not online it does not run. Another processor runs it
  * in the interprocessor interrupt, or in a wait with interrupts off, which
- * answers requests: `fn` neither sleeps nor takes the big lock or a
- * spinlock its caller may hold. Any context but an NMI; interrupts are off
- * while the caller waits.
+ * answers requests: `fn` neither sleeps, nor takes the big lock or a
+ * spinlock its caller may hold, nor allocates or frees memory, since it may
+ * run where the heap has let one of its locks go to wait for another. Any
+ * context but an NMI; interrupts are off while the caller waits.
  */
 void smp_call(int cpu, void (*fn)(void *), void *arg);
 

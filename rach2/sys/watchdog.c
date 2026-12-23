@@ -1138,19 +1138,13 @@ static void hung_task_log(const struct hung_report *rep)
  * thread blocked in a sleep no signal ends, but one SIGKILL ends
  * (:206-210).
  *
- * The walk runs with interrupts off. khungtaskd holds the big lock, and
- * the tick does not switch a kernel thread (`no_tick_switch`), so no
- * thread reaps a process and frees the record the walk stands on unless
- * khungtaskd sleeps or reaches a service point. Linux walks under
- * `rcu_read_lock` and breaks it every HUNG_TASK_LOCK_BREAK, a tenth of a
- * second, with references held, ending the walk when the task it stands on
- * has gone (`rcu_lock_break`, :40, :160-174, :201-205). A record here has
- * no count to hold, so the walk keeps the thread's id instead, lets
- * interrupts in after each report, which it logs then, and goes on from
- * the record with that id, or ends when there is none. Without a report it
- * does not break: the tick count stands still while khungtaskd holds the
- * big lock with interrupts off, and a walk of every thread's record is
- * short.
+ * The walk runs under RCU with interrupts off. Linux breaks its read
+ * section every HUNG_TASK_LOCK_BREAK, a tenth of a second, with a reference
+ * held, and ends the walk when the task it stands on has gone
+ * (`rcu_lock_break`, :40, :160-174, :201-205); this walk breaks it in the
+ * same way after each report, which it logs then with interrupts on.
+ * Without a report it does not break, since a walk of every thread's record
+ * is short.
  */
 static void check_hung_uninterruptible_tasks(unsigned long timeout)
 {
@@ -1158,9 +1152,11 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
     uint64_t now = tick_count();
     struct hung_report rep;
     process_t *t;
-    uint32_t pid, flags = kirq_save();
+    uint32_t flags = kirq_save();
 
-    for (t = proc_list; t; t = t->next) {
+    rcu_read_lock();
+    proc_for_each(t)
+    {
         if (max_count-- <= 0) {
             break;
         }
@@ -1168,17 +1164,20 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
             !check_hung_task(t, timeout, now, &rep)) {
             continue;
         }
-        pid = t->pid;
+        proc_ref_get(t);
+        rcu_read_unlock();
         kirq_restore(flags);
         hung_task_log(&rep);
         reported = 1;
         flags = kirq_save();
+        rcu_read_lock();
         now = tick_count();
-        t = get_process(pid);
-        if (!t) {
+        proc_ref_put(t); /* which frees it only after this read section */
+        if (t->state == PROC_UNUSED) {
             break;
         }
     }
+    rcu_read_unlock();
     kirq_restore(flags);
     if (reported && sysctl_hung_task_all_cpu_backtrace) {
         for (c = 0; c < NR_CPUS; c++) {

@@ -247,7 +247,7 @@ static long context_install(struct fs_context *fc, int cloexec)
  * -EBADF, or -EINVAL for a descriptor of something else. */
 static int context_take(int fd, fd_entry_t *held, struct fs_context **fc)
 {
-    if (fd_peek_hold(current_proc->fds, fd, held) != 0) {
+    if (fd_peek_hold(current_proc, fd, held) != 0) {
         return -EBADF;
     }
     if (held->type != FD_TYPE_ANON || held->ops != &context_ops) {

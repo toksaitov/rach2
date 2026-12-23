@@ -5,6 +5,7 @@
  * queue of spinners, and an rwsem reader's wait that SIGKILL ends, on the
  * model's wait; rwsem_kill_hosttest.c runs that wait on the real queue.
  *
+ * host-deps: tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/park_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *

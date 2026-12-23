@@ -3667,6 +3667,12 @@ static int fat_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     return 0;
 }
 
+/** The `dir_removed` of `vfs_ops`. */
+static int fat_dir_removed(const void *dir)
+{
+    return ((const struct fat_node *)dir)->unlinked;
+}
+
 static const struct vfs_ops vfat_ops = {
     fat_lookup,
     0, /* lookup_rest */
@@ -3731,6 +3737,7 @@ static const struct vfs_ops vfat_ops = {
     0,                /* node_lock */
     0,                /* lookup_rcu */
     0,                /* hold_unless_gone */
+    fat_dir_removed,
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,

@@ -320,8 +320,8 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     }
     n->tm = tm;
     n->fsflags = dir ? dir->fsflags & FL_INHERITED : 0u;
-    n->uid = current_proc ? proc_fsuid(current_proc) : 0u;
-    n->gid = current_proc ? proc_fsgid(current_proc) : 0u;
+    n->uid = current_proc ? current_fsuid() : 0u;
+    n->gid = current_proc ? current_fsgid() : 0u;
     if (dir && (dir->mode & T_ISGID)) {
         n->gid = dir->gid;
         if ((mode & T_IFMT) == T_IFDIR) {
@@ -402,7 +402,7 @@ static size_t secret_cap(void)
  * NULL when the heap has no room. */
 static struct secret_user *secret_get(void)
 {
-    uint32_t uid = current_proc ? current_proc->ruid : 0u;
+    uint32_t uid = current_proc ? current_proc->cred->ruid : 0u;
     struct secret_user *u;
 
     for (u = secret_users; u && u->uid != uid; u = u->next) {
@@ -899,7 +899,7 @@ static int tmpfs_permission(struct vfs_mount *mnt, void *node, int want, int use
 {
     const struct tmpfs_node *n = (const struct tmpfs_node *)node;
     const volatile struct tmpfs_node *now = n;
-    uint32_t caller = use_real ? current_proc->ruid : proc_fsuid(current_proc);
+    uint32_t caller = use_real ? current_proc->cred->ruid : current_fsuid();
     uint32_t moves = now->moves;
     int plain = now->acl.access.count == 0;
     uint32_t mode = now->mode, uid = now->uid, gid = now->gid;
@@ -2648,6 +2648,12 @@ static int tmpfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *opti
     return 0;
 }
 
+/** The `dir_removed` of `vfs_ops` (`removed`). */
+static int tmpfs_dir_removed(const void *dir)
+{
+    return removed(dir);
+}
+
 static const struct vfs_ops tmpfs_ops = {
     tmpfs_lookup,
     0, /* lookup_rest */
@@ -2712,6 +2718,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* node_lock */
     tmpfs_lookup_rcu,
     tmpfs_hold_unless_gone,
+    tmpfs_dir_removed,
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,

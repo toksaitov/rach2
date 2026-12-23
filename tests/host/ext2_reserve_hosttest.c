@@ -65,7 +65,8 @@ static block_device_t device;
 static uint8_t descriptors[33], payload[8192], result[8192];
 /* The process's thread group, whose pending signals a killable wait reads. */
 static struct tgroup group;
-static process_t process = {.tg = &group};
+static struct cred process_cred;
+static process_t process = {.tg = &group, .cred = &process_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 static int failures, writes;
 
@@ -618,7 +619,7 @@ int vfs_mount_gone(const struct vfs_mount *m)
 }
 
 /** Do nothing: no row records a file's own write-back error. */
-void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
     (void)mnt;
     (void)ino;
@@ -943,7 +944,7 @@ static void reset(uint32_t available)
     other.ino = 13;
     other.mode = S_IFREG_ | 0640;
     other.refs = other.nlink = 1;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     process.pid = 1;
     writes = 0;
     k_memset(payload, 0x6b, sizeof(payload));
@@ -982,7 +983,7 @@ static void boundary_rows(void)
               "boundary shortage is refused before accepting bytes");
         check(volume.free_blocks >= volume.r_blocks,
               "unprivileged boundary write preserves reserved blocks");
-        process.euid = 0;
+        process_cred.euid = 0;
         check(ext2_write(&mount, &file, payload, sizeof(payload), offset) == sizeof(payload) &&
                   volume.free_blocks == 7,
               "root may allocate the reserved boundary block");
@@ -1061,7 +1062,7 @@ static void reservation_rows(void)
     ext2_node_unlock(&file);
 
     reset(2);
-    process.euid = 0;
+    process_cred.euid = 0;
     ext2_node_lock(&file);
     ext2_batch_lock(&volume);
     check(ext2_writeback_fit(&volume, &file, (uint64_t)1036 * 4096, payload, 4096) == -ENOSPC &&

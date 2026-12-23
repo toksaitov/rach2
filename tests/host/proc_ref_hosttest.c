@@ -9,7 +9,8 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: tests/host/compat/hrtimer_host.c
- * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/proc_hooks.c rach2/sys/lib/rbtree.c
+ * host-deps: rach2/sys/proc/cred.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -pthread
  *
@@ -51,6 +52,7 @@ static void tasklist_read_unlock(uint32_t flags);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_set_parent(struct process *p, uint32_t ppid);
 static void proc_set_tracer(struct process *p, uint32_t tgid);
+static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
 static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
@@ -83,6 +85,9 @@ static void proc_faults(const struct process *p, unsigned long *minor, unsigned 
 static void proc_switches(const struct process *p, unsigned long *voluntary,
                           unsigned long *involuntary);
 static void proc_thread_fold(struct process *t);
+struct child_usage;
+static void proc_children_usage(const struct tgroup *tg, struct child_usage *u);
+static void proc_children_add(struct tgroup *tg, const struct child_usage *u);
 static int proc_tid_gone(const struct process *t);
 static int proc_is_kthread(const struct process *p);
 static void reparent_children(uint32_t dead_pid);
@@ -102,6 +107,18 @@ extern int printf(const char *format, ...);
 
 volatile uint32_t init_pid;
 volatile uint64_t kernel_ticks;
+
+/** The rows run no tick, so the times are read without the timers' lock. */
+uint32_t ptimer_times_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `ptimer_times_lock` took nothing. */
+void ptimer_times_unlock(uint32_t irq)
+{
+    (void)irq;
+}
 
 static int failures;
 
@@ -171,18 +188,6 @@ int timer_wakes_between(void)
     return 1;
 }
 
-/** No record is on a run queue. */
-uint32_t sched_lock_take(void)
-{
-    return 0;
-}
-
-/** Let go of nothing: `sched_lock_take` took nothing. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
-}
-
 /** No record sleeps to a tick. */
 int sched_wake_due_locked(process_t *p, uint64_t now)
 {
@@ -192,8 +197,9 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 }
 
 /** No record sleeps to a time. */
-int sched_wake_time_locked(process_t *p)
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
+    (void)late;
     (void)p;
     return -1;
 }
@@ -208,6 +214,12 @@ void sched_kick_cpus(uint64_t cpus)
 void *fpu_area_alloc(void)
 {
     return kzalloc(512);
+}
+
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
 }
 
 /** Take back the floating-point area. */
@@ -286,7 +298,7 @@ void wq_wake_free(wait_queue_t *wq)
 }
 
 /** No pidfd names a record. */
-void pidfd_id_gone(struct process *p)
+void pidfd_notify(const struct process *p)
 {
     (void)p;
 }
@@ -309,10 +321,6 @@ void path_bufs_free(struct process *p)
     (void)p;
 }
 
-/** No TLB shootdown reads a record here. */
-void smp_record_quiesce(void)
-{}
-
 /** No interrupt to mask in the model. */
 uint32_t kirq_save(void)
 {
@@ -321,6 +329,18 @@ uint32_t kirq_save(void)
 
 /** Nothing to restore. */
 void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The signal state's lock, which nothing contends in the model. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `signal_state_lock` took nothing. */
+void signal_state_unlock(uint32_t flags)
 {
     (void)flags;
 }

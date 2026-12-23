@@ -23,6 +23,10 @@
 #define PS2_CMD_WRITE_CONFIG 0x60
 #define PS2_CONFIG_TRANSLATE 0x40
 
+/* The controller's command that sends the next byte on the data port to the
+ * mouse. */
+#define PS2_CMD_WRITE_MOUSE 0xD4
+
 /* The status register's bits. A controller that is not there reads 0xFF. */
 #define PS2_STATUS_OUTPUT_FULL 0x01 /* a byte waits in the data port */
 #define PS2_STATUS_INPUT_FULL  0x02 /* the controller has not taken the last write */
@@ -99,11 +103,20 @@ int i8042_failed(void);
 
 /**
  * Write `byte` to the keyboard, on the controller's first port, only when
- * the input buffer is empty now: it does not wait, so a timer or interrupt
- * handler may call it. Returns 0 when the byte went out, and -1 when the
- * buffer was full or no controller answers, for the caller to try again.
+ * the input buffer is empty now: it does not wait for the buffer, so a timer or
+ * interrupt handler may call it. Returns 0 when the byte went out, and -1 when
+ * the buffer was full or no controller answers, for the caller to try again.
  */
 int ps2_kbd_write(uint8_t byte);
+
+/**
+ * Write `byte` to the mouse, on the controller's second port: the command that
+ * sends the next byte there and the byte, with nothing for the keyboard
+ * between, each once the controller has taken the write before. Returns 0, or
+ * -1 when the input buffer never empties. Any context; it may wait as
+ * `ps2_wait_input` does, with interrupts off.
+ */
+int ps2_aux_write(uint8_t byte);
 
 /* The 8042's ports: the keyboard's and the auxiliary device's. */
 #define I8042_KBD_PORT 0

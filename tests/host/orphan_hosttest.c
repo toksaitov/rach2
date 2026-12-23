@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/proc/orphan.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/tasklist_none.c
  *
  * The process list is a table of records, init's pid 1 among the parents,
  * and the terminal's group signal is a model that records each signal and
@@ -13,7 +14,7 @@
  * stopped, when another member keeps a parent in another group of the
  * session, or when its parent was in another session. A process that ends
  * as the last link of its own group to the session orphans that group, its
- * own record left out; a member whose threads have all ended, or a member
+ * own record left out; a member that has ended whole, or a member
  * of an earlier group that had the same id, keeps no link.
  */
 #include "proc/process.h"
@@ -56,8 +57,20 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+/** The record of the group `pgid` after `after` in the table, or its first
+ * for NULL. */
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = after ? after->next : proc_list;
+
+    while (p && p->pgid != pgid) {
+        p = p->next;
+    }
+    return p;
+}
+
 /** The terminal's group signal: record `signo` and its group. */
-void tty_signal_group(int pgid, uint64_t serial, int signo)
+void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
 {
     if (sent_count < 8) {
         sent[sent_count] = signo;
@@ -97,6 +110,7 @@ static process_t *add(int i, uint32_t pid, uint32_t pgid, uint64_t serial, uint3
     p->tg = &groups[i];
     p->tg->leader = p;
     p->tg->live = 1;
+    p->tg->threads = p;
     p->next = proc_list;
     proc_list = p;
     return p;
@@ -206,7 +220,7 @@ static void ending_rows(void)
     zombie->state = PROC_ZOMBIE;
     zombie->tg->live = 0;
     pgrp_orphan_signal(ending, shell, ending);
-    CHECK(hup_cont(30, 30), "ending: a member whose threads have ended keeps no link");
+    CHECK(hup_cont(30, 30), "ending: a member that has ended whole keeps no link");
 
     reset();
     add(0, 1, 1, 1, 1, 0);

@@ -8,9 +8,10 @@
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: rach2/sys/lib/rcu.c
+ * host-deps: rach2/sys/lib/rcu.c rach2/sys/lib/rbtree.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/cred.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -pthread
  *
@@ -262,22 +263,16 @@ void *fpu_area_alloc(void)
     return kzalloc(512);
 }
 
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
 /** Release the area `fpu_area_alloc` gave. */
 void fpu_area_free(void *area)
 {
     kfree(area);
-}
-
-/** The run queues' lock of the timer pass; one processor, no lock. */
-uint32_t sched_lock_take(void)
-{
-    return 0;
-}
-
-/** Let the model's run queues' lock go. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
 }
 
 /** No process of the rows sleeps, so no timer asks for a tick's time. */
@@ -306,8 +301,9 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 
 /** A wake at a sleep's time makes a blocked process with a deadline ready,
  * as `sched_wake_time_locked`. */
-int sched_wake_time_locked(process_t *p)
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
+    (void)late;
     if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
         return -1;
     }
@@ -340,10 +336,6 @@ void path_bufs_free(process_t *p)
     (void)p;
 }
 
-/** These process fixtures run on no processor's TLB shootdown. */
-void smp_record_quiesce(void)
-{}
-
 /** These process fixtures have no seccomp filter. */
 void seccomp_release(process_t *p)
 {
@@ -373,6 +365,18 @@ uint32_t kirq_save(void)
 
 /** Restore nothing: `kirq_save` masked nothing. */
 void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The signal state's lock, which nothing contends in the model. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `signal_state_lock` took nothing. */
+void signal_state_unlock(uint32_t flags)
 {
     (void)flags;
 }
@@ -500,7 +504,7 @@ int wq_active(const wait_queue_t *wq)
 }
 
 /** No row opens a pidfd, so a freed record has none to wake. */
-void pidfd_id_gone(process_t *p)
+void pidfd_notify(const process_t *p)
 {
     (void)p;
 }
@@ -838,14 +842,12 @@ static void shared_closes(void)
     fd_slot(second->fds, fd)->type = FD_TYPE_CONSOLE;
     ofd = fd_slot(second->fds, fd)->ofd;
     current_proc = first;
-    check(!fd_get(first->fds, fd) && fd_peek(first->fds, fd, &copy, 0) == -EBADF &&
-              fd_next_open(first->fds, fd) == -1 &&
-              fd_close_claim(first->fds, fd, &claimed) == -EBADF,
+    check(!fd_get(first->fds, fd) && fd_peek(first, fd, &copy, 0) == -EBADF &&
+              fd_next_open(first, fd) == -1 && fd_close_claim(first->fds, fd, &claimed) == -EBADF,
           "a reservation is no descriptor until it is published");
     fd_install(second->fds, fd);
-    check(fd_peek(first->fds, fd, &copy, FD_PEEK_REF) == 0 && copy.ofd == ofd &&
-              ofd->refcount == 2 && fd_next_open(first->fds, 0) == FD_STDIN &&
-              fd_next_open(first->fds, fd) == fd,
+    check(fd_peek(first, fd, &copy, FD_PEEK_REF) == 0 && copy.ofd == ofd && ofd->refcount == 2 &&
+              fd_next_open(first, 0) == FD_STDIN && fd_next_open(first, fd) == fd,
           "a published descriptor is found, and a copy holds its description");
     fd_ofd_unref(copy.ofd);
     check(fd_close_claim(first->fds, fd, &claimed) == 0 && claimed == fd_slot(first->fds, fd) &&
@@ -853,7 +855,7 @@ static void shared_closes(void)
                   FD_FLAG_CLOSING,
           "a close of a descriptor another sharer's call holds marks it closing");
     check(!fd_get(first->fds, fd) && fd_close_claim(first->fds, fd, &claimed) == -EBADF &&
-              fd_peek(first->fds, fd, &copy, 0) == -EBADF,
+              fd_peek(first, fd, &copy, 0) == -EBADF,
           "no lookup, copy or second close passes a closing descriptor");
     current_proc = second;
     check(fd_holds_claim(0, &claimed) == -1 && second->fd_holding == 0,
@@ -1311,7 +1313,7 @@ static void open_and_close_take_the_lock_twice(void)
     ofd = fd_slot(race_first->fds, fd)->ofd;
     fd_slot(race_first->fds, fd)->type = FD_TYPE_CONSOLE;
     fd_install(race_first->fds, fd);
-    check(table_takes == 1 && fd_next_open(race_second->fds, fd) == fd,
+    check(table_takes == 1 && fd_next_open(race_second, fd) == fd,
           "a publication takes no lock, and the other sharer finds the descriptor");
     leaves_first = 0;
     table_takes = 0;
@@ -1604,14 +1606,17 @@ static void remount_writers(void)
     check(fd_ofd_access(n, &ref2, 1) == -EROFS, "and the base itself does not");
     ref2.mnt = &bind2;
     base.mnt_rdonly = 0;
-    check(fd_ofd_access(w, &ref2, 1) == 0 && bind.writers == 0 && bind2.writers == 2,
-          "a reservation asked again through another bind counts through that one alone");
+    check(fd_ofd_access(w, &ref2, 1) == 0 && bind.writers == 0 && bind2.writers == 2 &&
+              base.writers == 0 && base.fs_writers == 2,
+          "a reservation asked again through another bind counts through that one alone, and once "
+          "for the file system");
     check(fd_mount_readonly_begin(&bind, 1) == 0 && fd_mount_readonly_begin(&bind2, 1) == -EBUSY,
           "so the first bind may go read-only and the other may not");
     fd_mount_readonly_end(&bind);
     fd_ofd_access_drop(n);
     fd_ofd_access_drop(w);
-    check(bind2.writers == 0 && base.writers == 0, "and no mount keeps a writer after the drops");
+    check(bind2.writers == 0 && base.writers == 0 && base.fs_writers == 0,
+          "and neither a mount nor the file system keeps a writer after the drops");
     check(fd_mount_readonly_begin(&base, 0) == 0 && fd_mount_readonly_begin(&base, 0) == -EBUSY,
           "with no writer the base's remount begins, and a second one is refused");
     check(fd_ofd_access(n, &ref, 1) == -EROFS, "a writer through a bind of the base is refused");

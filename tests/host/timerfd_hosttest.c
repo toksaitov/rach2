@@ -139,6 +139,18 @@ process_t *get_process(uint32_t pid)
     return model_thread && model_thread->pid == pid ? model_thread : NULL;
 }
 
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /* The process of the POSIX timer rows, its leader, whether it ignores the
  * timer's signal, and the signals posted to it. */
 static struct tgroup group;
@@ -294,6 +306,13 @@ void wq_each_waiter(wait_queue_t *wq, void (*fn)(struct process *p, uint64_t arg
             fn(w->proc, arg);
         }
     }
+}
+
+/** End the current thread, which is `model_thread` in the rows of a thread's
+ * end; the model has no wakes that could come late. */
+void sched_set_special_state(proc_state_t state)
+{
+    model_thread->state = state;
 }
 
 /** Take the run queues' lock: the interrupt state before. */

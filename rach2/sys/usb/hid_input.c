@@ -1561,6 +1561,17 @@ static void register_axes(struct hid_dev *hid, struct hid_input *in, struct evde
     }
 }
 
+/** The output hook of a device with LEDs of its own: the next pass of the USB
+ * thread sends them (`hidinput_led_report`). */
+static void led_changed(void *ctx, uint16_t type, uint16_t code, int32_t value)
+{
+    (void)ctx;
+    (void)type;
+    (void)code;
+    (void)value;
+    usb_kick();
+}
+
 /** Register input device `in` of `hid` with its capabilities. Return 1
  * on success or 0 if evdev could not take it. */
 static int register_input(struct hid_dev *hid, struct hid_input *in)
@@ -1568,6 +1579,7 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
     struct evdev_keymap km;
     struct evdev *dev;
     unsigned code;
+    int lit = 0;
 
     dev = in->mt_flags
               ? evdev_reserve()
@@ -1598,7 +1610,11 @@ static int register_input(struct hid_dev *hid, struct hid_input *in)
     for (code = 0; code <= LED_MAX; code++) {
         if (test_bit(in->led, code)) {
             evdev_set_capability(dev, EV_LED, (uint16_t)code);
+            lit = 1;
         }
+    }
+    if (lit) {
+        evdev_set_output(dev, led_changed, NULL);
     }
     register_axes(hid, in, dev);
     if (in->mt_flags) {

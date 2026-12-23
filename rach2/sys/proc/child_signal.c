@@ -8,13 +8,16 @@ void proc_exec_generation(process_t *parent)
 {
     struct tgroup *tg = parent->tg;
     process_t *p;
+    uint32_t flags;
 
     if (tg->exec_generation == (uint32_t)-1) {
-        for (p = proc_list; p; p = p->next) {
-            if (p->tg != NULL && p->pid == p->tgid && p->parent_pid == parent->tgid) {
+        flags = tasklist_read_lock();
+        for (p = proc_children(parent->tgid); p; p = p->ppid_link.next) {
+            if (p->parent_pid == parent->tgid) {
                 p->tg->parent_exec_generation = 0;
             }
         }
+        tasklist_read_unlock(flags);
         tg->exec_generation = 1;
     } else {
         tg->exec_generation++;

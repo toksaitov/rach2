@@ -7,15 +7,30 @@
 .Sh SYNOPSIS
 .Pa /proc
 .Sh DESCRIPTION
-Each file is generated into a buffer when opened, and every read through
-that descriptor uses the same snapshot until a read from offset 0 after
-the first, through
+Each file is generated into a buffer at its first read, and every read
+through that descriptor uses the same snapshot until a read from offset 0
+after the first, through
 .Xr lseek 2
 back to the start or
 .Xr pread64 2
 at 0, which generates it again, as Linux does.
-A process that is gone by then makes that read fail with
+A process that is gone by then makes either read fail with
 .Er ESRCH .
+Files whose open judges the caller or takes its namespaces are generated
+at the open: a process's
+.Pa maps ,
+.Pa smaps ,
+.Pa numa_maps ,
+.Pa auxv ,
+.Pa fdinfo ,
+.Pa uid_map
+and
+.Pa gid_map ,
+and the files of
+.Pa /proc/net ,
+.Pa /proc/sysvipc
+and
+.Pa /proc/asound .
 The exceptions are
 .Pa /proc/PID/oom_score_adj ,
 .Pa /proc/PID/mem ,
@@ -29,11 +44,11 @@ length, as
 holds it to move the offset, so a seek through a descriptor that shares
 it waits for the transfer and is not lost when the transfer ends; Linux
 holds the file's position lock the same way.
-A report whose text cannot be allocated is refused with
+A read whose text cannot be allocated fails with
 .Er ENOMEM ,
 and
 .Pa /proc/disk ,
-the one file with a fixed buffer, is refused with
+the one file with a fixed buffer, with
 .Er EOVERFLOW
 when it fills; a USB record longer than its 96-byte buffer is cut short,
 its newline possibly with it.
@@ -2825,6 +2840,9 @@ sees it from its own root.
 A process in a container that reads its own root, or another's that
 shares it, reads
 .Pa / .
+A directory removed since reads as the path it had with
+.Ql \ (deleted)
+after it, as on Linux.
 A path that ends at either reaches the directory itself.
 .Pp
 A path that goes on past one of these links, or past a link under
@@ -2975,7 +2993,7 @@ or ended, a process whose address space is gone, and one whose adjustment
 is \-1000.
 .Pa /proc/PID/task/TID/oom_score
 is the score of the thread's process.
-The text is made at the open and again by a read from offset 0; the file
+The text is made at the first read and again by a read from offset 0; the file
 has mode 0444, and a listing of the directory leaves it out.
 .Pp
 When a fault finds no frame, the kernel first takes back what the caches
@@ -3093,7 +3111,9 @@ a mount was made from, a partition or a loop device, and the place plus
 is the root of the mount within its file system:
 .Pa /
 for a mount of a file system, and for a bind the path of its source
-directory or file within the file system it shows.
+directory or file within the file system it shows, with
+.Ql //deleted
+after it once that directory is removed.
 .Ar OPTIONS
 are the mount's own:
 .Ql ro
