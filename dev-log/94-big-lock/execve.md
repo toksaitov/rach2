@@ -33,6 +33,16 @@ A guest with 4 processors, at 23663a4f2; the two commits after it take some 2 us
 
 What four at once still wait for is the rest of the lock's time, in the `execve` and in the `vfork`, the exit and the wait beside it; the last three are 94-5.3.
 
+**Step 7 measured, alone.** e1cebfa91 (the seventh system, #6899) made every `call_rcu` begin its grace period at the next tick and wake the thread once for it, in place of once for each callback by an interrupt to another processor. An `execve` frees the old credentials with `cred_put`, which `call_rcu`s their record, so each call woke the thread. 9ad6742ae, and then that commit cherry-picked onto it, two pairs of runs on a busy host, us from the call to the new program's main:
+
+| | 9ad6742ae | with e1cebfa91 |
+|---|---:|---:|
+| A small program, first of a run | 30.7, 29.6 | 24.1, 24.9 |
+| the same, warm | 27.2, 26.9 | 21.6, 21.9 |
+| 4 at once | 65, 65 | 60, 62 |
+
+So a call is some 5 us shorter, which is the wake of the grace-period thread gone, near the 4.6 us the step table gives it. The free itself stays `call_rcu`, since a credential is small and no sleeper waits for it.
+
 **Where the 18 us went,** by a kernel with a clock at each step, thrown away after:
 
 | Step | us | What it is |
@@ -68,7 +78,7 @@ Each one stands alone.
 | 4 | The regions of the new space and its stack (`exec_space`) without it, in one piece with the writing of the stack, with the space's regions' lock held to write | e4b6b5c02 |
 | 5 | The load of the program and of its dynamic linker (`exec_load`) without it. Its page tables are the call's alone, and reclaim leaves a page without a region alone, so the regions must go on coming after the load. The reader takes the big lock itself for a file of the KRFFS root and of a type whose reads need it; ext2's do not | 322558039 |
 | 6 | The pieces joined (`exec_prepare`), so that a call takes the lock back once and not four times. The random generator (`lib/krandom.c`) has a lock of its own, so that the layout draws without the big one | 97f0a188d, 41ef3d5b5 |
-| 7 | One wake of the grace-period thread a tick at most, in place of one for each record freed: `call_rcu` wakes it only while it sleeps for callbacks, and after a grace period it rests until the next tick. `cowregrant` reads a tick of dead records as a leak, which is why 449aa2d66 made a grace period end at once, so the test must first wait for `rcu_callbacks_pending`, as `ofdprobe` does since ab1a226fc | open |
+| 7 | One wake of the grace-period thread a tick at most, in place of one for each record freed. Done by e1cebfa91 on the seventh system, which batches every `call_rcu`, `cred_put`'s free of the old credentials among them, to one wake a tick, and keeps `call_rcu_hurry` for a dead process's record, which `cowregrant` reads as a leak until its grace period ends. It is not in `later/execve`'s base and comes in on the rebase onto the seventh | e1cebfa91 |
 | 8 | The commit: the credentials, the signals' actions, the files closed at the call and the change of space, each under its own lock, with a lock in the part of `exec_update_lock` for the readers of `/proc` and `ptrace` | with 94-5.3, since the process table and `exec_one_thread` are there |
 | 9 | The path and the file | with 94-3 and 94-4 |
 
