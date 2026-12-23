@@ -183,7 +183,9 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 
 Reading both sides found nothing either: each wait in them with interrupts off answers the other processors' requests, and nobody asks for the heap's lock with a processor's own in hand. So the run stays open: not explained, not seen again. It was a guest that had begun, since the limit ended its QEMU; when it was let in was not kept.
 
-*Not checked:* i686 beyond the link, a guest short of memory beyond the host tests' rows, the suites, the LENOVO.
+**On i686** the pair, this and the heap, ran `names-race`, `names-shared` and the table once each: no name lost, and four that create take 11.2 us where one takes 8.2. The volumes were not checked after.
+
+*Not checked:* a guest short of memory beyond the host tests' rows, the suites, the LENOVO.
 
 **The writes of the 2,500 calls changed before this,** with the names that stay in the cache (5a7f91e76): 2,360 writes and 895 flushes in place of 2,381 and 889. When a file was closed, its inode left memory, and with it the list of its new blocks. The next `fsync` of any file then wrote the whole device (`shared_lost`). Now the inode stays with its name, and the `fsync` writes its own file and what that needs. The first write that is missing is of a block overwritten in place, of a file that nobody synced. I followed that one and no other.
 
