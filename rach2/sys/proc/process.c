@@ -614,6 +614,7 @@ void proc_exchange_pids(process_t *a, process_t *b)
     if (a->tg == b->tg && a->tg->leader == b) {
         a->tg->leader = a;
         a->jc_status = b->jc_status;
+        k_barrier(); /* `proc_pid_gone` reads the state first */
         b->state = PROC_UNUSED;
     }
     pid_move();
@@ -1762,16 +1763,17 @@ process_t *get_process(uint32_t pid)
 }
 
 /** A record found is taken only while its count is above 0, as Linux's
- * get_task_struct is taken only on a task still in the pid's list. */
+ * get_task_struct is taken only on a task still in the pid's list. One whose
+ * count has gone left the index before, so the id is looked up again: another
+ * thread's execve may have given it to that thread (`proc_exchange_pids`). */
 process_t *get_process_ref(uint32_t pid)
 {
     process_t *p;
 
     rcu_read_lock();
-    p = get_process(pid);
-    if (p != NULL && !ref_get_live(&p->refs)) {
-        p = NULL;
-    }
+    do {
+        p = get_process(pid);
+    } while (p != NULL && !ref_get_live(&p->refs));
     rcu_read_unlock();
     return p;
 }
@@ -1779,6 +1781,30 @@ process_t *get_process_ref(uint32_t pid)
 int proc_tid_gone(const process_t *t)
 {
     return !t || t->state == PROC_UNUSED;
+}
+
+int proc_pid_gone(const process_t *t)
+{
+    if (!t || t->state != PROC_UNUSED) {
+        return !t;
+    }
+    k_barrier(); /* `proc_exchange_pids` writes the leader first */
+    return t->tg->live == 0 || t->tg->leader == t;
+}
+
+process_t *get_process_now(uint32_t pid)
+{
+    process_t *p;
+    uint32_t mark;
+
+    do {
+        mark = pid_walk_begin();
+        p = get_process(pid);
+        if (proc_tid_gone(p)) {
+            p = NULL;
+        }
+    } while (pid_walk_again(mark));
+    return p;
 }
 
 int proc_is_kthread(const process_t *p)

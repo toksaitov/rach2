@@ -55,13 +55,23 @@ struct pidfd {
  * another process since, must have the serial, since another thread of the
  * group may have been given it since, and must not be a thread whose id
  * Linux has let go (`proc_tid_gone`). A process pidfd's leader keeps its
- * id until the reap. The caller holds the list lock or is in a read section
- * of RCU, and the record stays while it does. */
+ * id until the reap, and an execve of another thread gives the id and the
+ * serial to that thread in one move of the index, so all is read between two
+ * moves. The caller holds the list lock or is in a read section of RCU, and
+ * the record stays while it does. */
 static process_t *group_task(const struct tgroup *tg, uint32_t pid, uint64_t serial)
 {
-    process_t *p = get_process(pid);
+    process_t *p;
+    uint32_t mark;
 
-    return p && p->tg == tg && p->serial == serial && !proc_tid_gone(p) ? p : NULL;
+    do {
+        mark = pid_walk_begin();
+        p = get_process_now(pid);
+        if (p != NULL && (p->tg != tg || p->serial != serial)) {
+            p = NULL;
+        }
+    } while (pid_walk_again(mark));
+    return p;
 }
 
 /** `group_task`'s thread with a reference, which the caller drops with
@@ -71,10 +81,9 @@ static process_t *group_task_ref(const struct tgroup *tg, uint32_t pid, uint64_t
     process_t *p;
 
     rcu_read_lock();
-    p = group_task(tg, pid, serial);
-    if (p && !ref_get_live(&p->refs)) {
-        p = NULL;
-    }
+    do {
+        p = group_task(tg, pid, serial);
+    } while (p != NULL && !ref_get_live(&p->refs)); /* as `get_process_ref` */
     rcu_read_unlock();
     return p;
 }
