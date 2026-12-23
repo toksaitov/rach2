@@ -260,12 +260,15 @@ struct ext2_node {
     uint32_t add_from;     /* a directory's offset of the block where the last entry went */
     uint32_t growth_block; /* a directory's new empty block owed before its next store, or 0 */
     /* A directory's block where its next lookup starts, the one its last
-     * lookup found a name in, kept under its lock, as Linux keeps
-     * `i_dir_start_lookup` (fs/ext2/dir.c:356 and 395). */
+     * lookup found a name in, as Linux keeps `i_dir_start_lookup`
+     * (fs/ext2/dir.c:356 and 395): one word, which lookups that share the
+     * directory's lock set as they come. */
     uint32_t lookup_from;
-    struct ext2_dir_hint *dir_hints; /* block summaries, under the directory lock */
-    uint32_t dir_hints_count;
-    uint32_t dir_hints_epoch; /* the volume check's epoch when the summaries were read */
+    /* The block summaries, and how many there are, stored after them: made by
+     * any holder of the directory's lock, replaced by a larger array only by
+     * one that holds it alone (`dir_hints`). */
+    struct ext2_dir_hint *volatile dir_hints;
+    volatile uint32_t dir_hints_count;
     /* A directory's path from the volume's root, from the heap, or NULL, as
      * its last walk to the root found it: true while the mount's `dir_moves`
      * and the check's epoch are what they were then (ext2_dir.c,
@@ -783,6 +786,8 @@ uint32_t ext2_le32(const uint8_t *p);
 struct ext2_mount *ext2_em_of(struct vfs_mount *mnt);
 void ext2_node_lock(struct ext2_node *n);
 void ext2_node_unlock(struct ext2_node *n);
+void ext2_dir_share(struct ext2_node *n);
+void ext2_dir_unshare(struct ext2_node *n);
 void ext2_assert_node_locked(const struct ext2_node *n);
 void ext2_batch_lock(struct ext2_mount *em);
 int ext2_batch_lock_killable(struct ext2_mount *em);
@@ -928,6 +933,8 @@ int ext2_writeback_init(struct ext2_mount *em);
 /* ext2_dir.c */
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
+int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                 void *arg);
 int ext2_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 int ext2_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
 int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap);
