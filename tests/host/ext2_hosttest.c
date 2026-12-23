@@ -10442,6 +10442,53 @@ static void mark_store_row(int blocks, int how)
 }
 
 /**
+ * The last close of an inode the name cache holds too (`ext2_name_held`),
+ * with /dst marked by the failed rename of `mark_store_row`. `how` 0: a call
+ * put its name in the cache, so the put that leaves the cache's hold alone
+ * stores it, and the node stays. 1: a lookup did, and the store waits for
+ * the last put. 2: as 0, while the table block still cannot be read, which
+ * reports the store not made and leaves the mark, and the next sync stores.
+ * Each unmounts to a volume that has /dst as memory had it.
+ */
+static void mark_closed_row(int how)
+{
+    int64_t table = -1;
+    struct ext2_node *n;
+    void *dst;
+    int rc;
+
+    if (retry_mount(1, &table) != 0 || retry_fail(table, 1, &dst) != 1) {
+        unmount_image();
+        check(0, "the directory of the last close's row is held and marked");
+        return;
+    }
+    n = dst;
+    OPS->hold(&mnt, dst);
+    ext2_name_held(dst, 1, how != 1);
+    last_warn[0] = 0;
+    mark_fail_table(how == 2 ? table : -1);
+    OPS->put(&mnt, dst);
+    mark_fail_table(-1);
+    check(n->refs == 1 && n->names == 1 && !n->unstored == (how == 0),
+          how == 0   ? "the last close of an inode whose name a call put in the cache stores it, "
+                       "and the cache holds it still"
+          : how == 1 ? "a close beside a name a lookup put in the cache stores nothing"
+                     : "a last close whose store fails leaves the inode marked and held");
+    check(!strstr(last_warn, "not stored at its last close") == (how != 2),
+          "and reports a store it could not make, and no other");
+    if (how == 2) {
+        check(OPS->sync(&mnt) == 0 && !n->unstored, "and the next sync stores it");
+    }
+    ext2_name_held(dst, -1, 0);
+    check(n->names == 0 && !n->name_made, "the node counts no name once the cache gives it back");
+    OPS->put(&mnt, dst);
+    rc = unmount_rw();
+    fflush(image);
+    check(rc == 0 && fsck_judged(wimg) >= 0 && findings_among(0, 0) && mark_grown(wimg, 1),
+          "and the unmount leaves a volume e2fsck finds whole, the directory as memory had it");
+}
+
+/**
  * A shrink that fails puts the old size back, so that the same truncate
  * retried shrinks again: on a mount that writes back, /t of three blocks of
  * the pattern is cut to 100 bytes while every read of its table block
@@ -10502,13 +10549,13 @@ static void truncate_retry_row(void)
           "and e2fsck finds the volume whole");
 }
 
-/* The read of /dst's block from which `abandon_turn` fails every read, 0 for
-   none, and the reads of it counted. */
+/* The read of the block bitmap from which `abandon_turn` fails every read, 0
+   for none, and the reads of it counted. */
 static int64_t abandon_block = -1;
 static uint64_t abandon_table; /* new inode's table block in the control run */
 static int abandon_from, abandon_reads;
 
-/** Count reads of /dst's block before reclaim takes its turn. On the
+/** Count reads of the block bitmap before reclaim takes its turn. On the
  * chosen read, evict the new inode's slot and fail this and later reads, so
  * the last put must read the slot to zero it. */
 static void abandon_turn(void)
@@ -10529,7 +10576,7 @@ static void abandon_turn(void)
 /**
  * Create /dst/new on a fresh volume whose /dst has one full block, under
  * reclaim at every read, with every read failed from the `from`th read of
- * that block on (none for 0); the reads of it in `*reads`, and the
+ * the block bitmap on (none for 0); the reads of it in `*reads`, and the
  * create's result returned, or 1 when the volume would not come to it. The
  * volume is left mounted, with the new node given back.
  */
@@ -10543,7 +10590,7 @@ static int abandon_run(int from, int *reads)
         return 1;
     }
     fflush(image);
-    abandon_block = debugfs_number(wimg, "bmap /dst 0", "");
+    abandon_block = debugfs_number(wimg, "stats", "block bitmap at ");
     dst = walk("/dst", &rc);
     if (!dst || abandon_block <= 0 || OPS->sync(&mnt) != 0 || bcache_invalidate(&dev) != 0) {
         if (dst) {
@@ -10587,13 +10634,12 @@ static const char *const abandon_findings[] = {
 /**
  * A new inode that a create could not name is freed at its last put, whose
  * failure is reported. /dst/new is created once whole under reclaim at every
- * read, counting the reads of /dst's block, and then on a fresh volume with
- * every read failed from the last of them on, which is the search for room
- * after the inode is made. /dst has one block, since a larger directory has
- * summaries, by which the search passes a full block without reading it. The
- * create must fail, the free of the inode must fail and say so (`node_free`),
- * and the mount must stay writable; after the unmount the error bit must be on
- * the disk and e2fsck must find only the inode without a name.
+ * read, counting the reads of the block bitmap, and then on a fresh volume
+ * with every read failed from the last of them on, which is the search for a
+ * block for the full directory after the inode is made. The create must fail,
+ * the free of the inode must fail and say so (`node_free`), and the mount must
+ * stay writable; after the unmount the error bit must be on the disk and
+ * e2fsck must find only the inode without a name.
  */
 static void abandon_row(void)
 {
@@ -10603,7 +10649,7 @@ static void abandon_row(void)
     check(rc == 0 && n > 0, "a create in a directory of one full block runs whole under "
                             "reclaim at every read");
     if (rc != 0 || n == 0) {
-        printf("  rc %d, reads of the directory's block %d\n", rc, n);
+        printf("  rc %d, reads of the block bitmap %d\n", rc, n);
         unmount_image();
         return;
     }
@@ -10611,7 +10657,7 @@ static void abandon_row(void)
     rc = abandon_run(n, &got);
     check(rc < 0 && fail_read_hits > 1 && strstr(last_warn, "not freed at its last put") &&
               (mnt.flags & VFS_MS_RDONLY) == 0,
-          "a create whose search for room fails after its inode is made fails, and the free "
+          "a create whose search for a block fails after its inode is made fails, and the free "
           "of the inode, which cannot read, is reported, the mount writable");
     if (rc >= 0 || fail_read_hits < 2 || !strstr(last_warn, "not freed at its last put")) {
         printf("  rc %d, failed reads %d, last warning '%s'\n", rc, fail_read_hits, last_warn);
@@ -10746,7 +10792,8 @@ static void map_row(void)
  * The rows of the mark a node keeps from a change until a store of it
  * succeeds: a directory whose grown inode could not be stored, at one full
  * block and at twelve, put, put while the store still fails, and held over a
- * sync (`mark_store_row`); a truncate retried after a failed shrink
+ * sync (`mark_store_row`), and at a last close that leaves it to the name
+ * cache (`mark_closed_row`); a truncate retried after a failed shrink
  * (`truncate_retry_row`); a new inode whose free failed after its create did
  * (`abandon_row`); and a pointer block that cannot be read while a directory
  * grows (`map_row`).
@@ -10759,6 +10806,9 @@ static void mark_rows(void)
         for (how = 0; how < 3; how++) {
             mark_store_row(blocks, how);
         }
+    }
+    for (how = 0; how < 3; how++) {
+        mark_closed_row(how);
     }
     truncate_retry_row();
     abandon_row();

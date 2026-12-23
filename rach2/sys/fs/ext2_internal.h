@@ -232,9 +232,15 @@ struct ext2_node {
     struct ext2_node *prev;  /* the node before it on that list, or NULL */
     struct ext2_node *hnext; /* the next node in its bucket of the mount's hash */
     uint32_t refs; /* holds, changed atomically (`ext2_node_ref`); the last put frees it */
-    /* Keeps `state`, `load_error` and `ending`, and the step in which `refs`
-     * reaches 0 or leaves it, as Linux's `i_lock` keeps `i_state` and the
-     * last count. Taken under `em->table_lock`. */
+    /* Those of `refs` that entries of the name cache have, and whether one was
+     * put there by the call that made or moved a name of this inode since
+     * the inode's last close (`ext2_name_held`, `node_closed`). */
+    uint32_t names;
+    int name_made;
+    /* Keeps `names`, `name_made`, `state`, `load_error` and `ending`, and the
+     * step in which `refs` reaches 0 or leaves it, as Linux's `i_lock` keeps
+     * `i_state` and the last count. Taken under `em->table_lock` and under
+     * the name cache's lock. */
     struct spinlock state_lock;
     uint32_t ino;
     uint32_t mode;

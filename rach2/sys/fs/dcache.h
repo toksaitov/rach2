@@ -19,9 +19,12 @@ struct walk_seen;
  *
  * The cache answers only for the resolver, after the resolver has checked
  * the caller's search permission on the directory, so a cached entry lets
- * nobody through who could not search there. Each mutator of vfs.c forgets
- * the names it changes, one that removes a name before the type's call as
- * well as after it, and an unmount forgets the mount's entries before the
+ * nobody through who could not search there. Each mutator of vfs.c gives the
+ * cache what its call left of the names it changed (`dcache_set`): the node of
+ * one made or moved, nothing for one removed, as Linux's `d_instantiate`,
+ * `d_delete` and `d_move` change the dentry; it forgets them when the call
+ * failed or gave no node. One that removes a name forgets it before the
+ * type's call as well, and an unmount forgets the mount's entries before the
  * type lets the mount go.
  *
  * Each chain of names has a count of the changes of the names that hash to
@@ -135,21 +138,34 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
  * The name of `node` in the directory `dir` of `mnt`, a mount's base, as a
  * positive entry has it, into `name` of `cap` bytes with its NUL: the
  * name's length, or -ENOENT when the cache has no such entry or the name
- * does not fit. The name is a current one, since every mutator forgets the
- * names it changes; a node with several names gives any one of them. Does
+ * does not fit. The name is a current one, since every mutator changes its
+ * names here too; a node with several names gives any one of them. Does
  * not sleep, and may run without the big lock.
  */
 int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
                    uint32_t cap);
 
 /**
- * Forget the entry `name` of `dir` on `mnt`, a mount's base, around a
- * mutator that adds, removes or replaces the name, whether or not it
- * succeeded, inside the change of the name (`dcache_change_begin`), which
- * turns away the lookups under way, whose answers may predate it. May sleep
- * in the type's `put`.
+ * Forget the entry `name` of `dir` on `mnt`, a mount's base: before a mutator
+ * removes the name, so that the type finds none of the cache's holds on what
+ * it removes, and after one that failed or that made the name and gave no
+ * node (`dcache_set`). Inside the change of the name (`dcache_change_begin`),
+ * which turns away the lookups under way, whose answers may predate it. May
+ * sleep in the type's `put`.
  */
 void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name);
+
+/**
+ * Have the cache answer for `name` of `dir` on `mnt`, a mount's base, what a
+ * mutator that succeeded has left there: `node`, which the caller holds, for a
+ * name made or moved to it, or NULL for one removed. After the type's call
+ * and inside the change of the name (`dcache_change_begin`), which turns away
+ * the walks that came through its entry before and the answers of the lookups
+ * under way, so that an entry changes in place. Without memory the name is
+ * forgotten. An inode whose name was put here so is stored at its last close
+ * all the same (`ext2_name_held`). May sleep.
+ */
+void dcache_set(struct vfs_mount *mnt, void *dir, const char *name, void *node);
 
 /**
  * Before a mutator that removes or replaces `name` of `dir` on `mnt`, a
