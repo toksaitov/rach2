@@ -882,6 +882,8 @@ struct vfs_ref {
 #define VFS_WALK_COVER    0x40
 #define VFS_WALK_SOURCE   0x80
 #define VFS_WALK_TREE     0x400
+/* The caller has tried the cached walk already. */
+#define VFS_WALK_FULL     0x800
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
  * `vfs_resolve_scoped` applies to its walk. BENEATH and IN_ROOT scope the

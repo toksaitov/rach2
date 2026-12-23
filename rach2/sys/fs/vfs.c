@@ -268,7 +268,9 @@ static void mount_unlist(struct vfs_mount *m)
 /** Put `m` on `parent`, or on none, over the node `covered`, or none: last
  * on the parent's list of children when it was not on it already, and on
  * the chain of the pair in the hash. Under the big lock; the links change
- * under the table's lock too, which the cached walk reads them under. */
+ * under the table's lock too. A move of a mount over a cacheable type
+ * must change the walk sequence, since the cached walk can see the empty
+ * hash bucket between the removal and insertion without that lock. */
 static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered)
 {
     struct vfs_mount **chain;
@@ -3862,8 +3864,9 @@ out_bare:
 /**
  * Resolve one path, as `vfs_resolve` says: from the name cache alone
  * without the big lock (`resolve_cached`) when the walk records nothing,
- * has no scope, replay or parent and makes nothing, and otherwise, or when
- * that walk cannot finish, by the full walk under the big lock
+ * has no scope, replay or parent and makes nothing, unless VFS_WALK_FULL
+ * says the caller has tried it already, and otherwise, or when that walk
+ * cannot finish, by the full walk under the big lock
  * (`resolve_full`). A path page that keeps its directory as a node and a
  * prefix (`path_buf_start`) is walked from that pair by either.
  */
