@@ -99,6 +99,14 @@ replaces the supplementary group list with the
 entries at
 .Fa list .
 Only a privileged caller may do so.
+In a user namespace other than the first the call is refused until the
+namespace's group map has been written, and when
+.Pa /proc/PID/setgroups
+says
+.Ql deny
+there or in a namespace above it, as on Linux.
+Without that rule any user could make a namespace, drop a group in it, and
+open a file whose mode shuts that group out.
 At most
 .Dv NGROUPS_MAX ,
 65536, entries are accepted, as on Linux.
@@ -262,7 +270,10 @@ The caller keeps its previous IDs.
 .It Bq Er EPERM
 An unprivileged caller requested an ID change outside the permitted
 values, or called
-.Fn setgroups .
+.Fn setgroups ;
+or
+.Fn setgroups
+was called in a user namespace that has no group map yet or denies it.
 .El
 .Sh SEE ALSO
 .Xr fork 2 ,
