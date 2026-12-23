@@ -674,8 +674,9 @@ static int vn_take(struct vnet *n, struct vn_vq *q, uint32_t *len)
  * header and an Ethernet header, or longer than the interface carries, is
  * dropped. A page its pin does not hold now ends the pass with the chain
  * still the ring's, for the thread to bring the page in. The thread calls
- * it in the device's turn, which keeps the tap; `lock` is let go for each
- * frame's way through the stack, during which a request may stop the ring.
+ * it in the device's turn, which keeps the tap; `lock` is let go after each
+ * chain, for its frame's way through the stack if it holds one, since a chain
+ * is walked with interrupts off; a request may stop the ring meanwhile.
  * 1 when the budget ran out with frames left.
  */
 static int vn_tx(struct vnet *n)
@@ -701,13 +702,14 @@ static int vn_tx(struct vnet *n)
         done++;
         budget--;
         hdr = n->hdr;
-        if (len < hdr + ETH_HDR_SIZE) {
-            continue;
+        t = len >= hdr + ETH_HDR_SIZE ? n->tap : NULL;
+        if (t) {
+            n->from_guest++;
         }
-        n->from_guest++;
-        t = n->tap;
         spin_unlock_irqrestore(&n->lock, flags);
-        (void)tap_inject(t, n->txbuf + hdr, len - hdr);
+        if (t) {
+            (void)tap_inject(t, n->txbuf + hdr, len - hdr);
+        }
         flags = spin_lock_irqsave(&n->lock);
     }
     if (done) {
