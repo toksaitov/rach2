@@ -96,6 +96,11 @@ The last line is the run's verdict:
 
 The `default` suite is etude's cases of [`cases/guest.default.json`](cases/guest.default.json), a case for each probe, and prints what the suite of any family prints ([the cases' Readme](cases/Readme.md#running)). Its case `timing` judges the record the kernel prints at boot of its clock's check, which passes at level 6 and fails at level 3, and its case `clockmusl` the guest's comparison with a bracketed host timestamp. A suite driven by the harness reports a failed step as `HARNESS: step N STEP failed after S s`. The host suite's output is described in [its Readme](host/Readme.md).
 
+A case that ran out of a step's bound keeps `MACHINE.N.capture` in its evidence, beside the console: QMP's answers to `query-status`, `query-cpus-fast` and `info registers -a`, asked before the machine was ended, and how it ended in the last line. QEMU too can sleep over what a guest asked of it, as QEMU 10.2.1 did once on WSL, so two things are read before a stopped guest is taken for a fault of the kernel:
+
+1. The end of the console. After `poweroff: the platform did not power off yet; asking again every 10 s` the guest had done its work and had asked three times to be powered off.
+2. What the question did. A machine that ended by itself when it was asked, with `reason guest-shutdown, by the guest` in the capture's last line, or a guest whose console went on after it, had waited for a wake that was lost below the kernel, and the question woke it.
+
 ## Design
 
 ### The probes
