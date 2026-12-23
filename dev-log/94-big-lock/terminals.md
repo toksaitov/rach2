@@ -91,9 +91,11 @@ Until now the big lock kept these apart, all but the fifth. In a throwaway kerne
 
 * Both kernels link at 47decd2d3.
 * The load on master's kernel, on each step, and on the lock checker's kernel at each step: whole, no report.
-* The races on x86-64. `tty_hosttest` and `virtio_console_hosttest`, each alone: they pass.
+* The load on i686 at 47decd2d3: the same takes as on x86-64, and 2.39, 2.71, 17.62 and 18.06 us in the order of the table.
+* The races with their holds on x86-64. Their program without the holds on i686 and on the lock checker's kernel, both at 47decd2d3, for the paths of each close, hang-up and open: the right answers, no report.
+* `tty_hosttest` and `virtio_console_hosttest`, each alone: they pass.
 
-**Not run:** the races on the lock checker's kernel and on i686, which was only linked; a real terminal program; anything on the LENOVO.
+**Not run:** the races with their holds on i686 and on the lock checker's kernel; a real terminal program; anything on the LENOVO.
 
 **To join it with the other branches:** `later/seventh` and `later/input-lock` both have the timers' change of the console (afa17efa0). It meets this one in four places of `tty.c` around `console_drain` and in the list of files of `tty_hosttest.c`, besides `proc/Readme.md` and `tests/host/Readme.md`. Both changes stay: `console_drain` takes the terminal's lock itself and returns whether its budget ended it.
 
@@ -103,7 +105,7 @@ The same task read `later/names-kept` whole, from 12771561b to 3d37a4ce3, before
 
 ## The programs
 
-In `terminals/`, each built by `timers-graphics/build.sh` and run by `guest.sh KERNEL PROGRAM`:
+In `terminals/`, each built by `timers-graphics/build.sh`, or for i686 by hand in the same way with `vendor/musl/install`, and run by `guest.sh KERNEL PROGRAM`:
 
 * `tty-load.c`: the takes for each call, then the rounds.
 * `races.c`: the six races. Its kernel has the holds that `races.py` puts into the sources; `races.py open` lets the lock go for them, `races.py master` is for the sources before the lock.

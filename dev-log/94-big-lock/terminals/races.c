@@ -2,7 +2,8 @@
  * races.c: the races of a pseudo-terminal's two ends, each forced once. As
  * process 1 of a guest of ours (guest.sh) whose kernel has the holds of
  * races.py: one side stands still for 30 ms at the place asked for, and the
- * other acts 10 ms after it has begun.
+ * other acts 10 ms after it has begun. On the lock checker's kernel its counts
+ * follow.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -106,6 +107,7 @@ int main(void)
     mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     mkdir("/dev/pts", 0755);
     mount("devpts", "/dev/pts", "devpts", 0, NULL);
+    mount("proc", "/proc", "proc", 0, NULL);
     signal(SIGHUP, SIG_IGN);
     ready = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 
@@ -222,6 +224,9 @@ int main(void)
     pair(0);
     printf("  the next pair has %s number\n", i == number ? "the same" : "another");
     printf("races: done\n");
+    i = open("/proc/lockdep_stats", O_RDONLY);
+    n = i < 0 ? 0 : read(i, buf, sizeof(buf));
+    (void)!write(1, buf, n > 0 ? n : 0);
     reboot(RB_POWER_OFF);
     return 0;
 }
