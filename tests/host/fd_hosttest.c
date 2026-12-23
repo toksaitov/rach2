@@ -496,6 +496,12 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
+/** A heap so large that no fork waits for ended records. */
+uint32_t kheap_region_pages(void)
+{
+    return 0xFFFFFFFFu;
+}
+
 /** Check that a wake follows the description's release, once the rows of
  * the description have one. */
 void wq_wake_all(wait_queue_t *wq)
