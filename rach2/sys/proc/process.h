@@ -83,7 +83,7 @@ struct proc_rlimit {
 struct vfs_mount;
 
 struct fs_struct {
-    int refs;
+    volatile unsigned int refs; /* refcount.h */
     /* The working directory's path, in `cwd` when it fits and in `cwd_long`
      * from the heap when it does not; `proc_cwd` reads whichever it is. */
     char cwd[CWD_MAX];

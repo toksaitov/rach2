@@ -1537,8 +1537,6 @@ void vfs_dirs_change(struct fs_struct *fs, int begin);
  * one is let go of, a put that may sleep.
  */
 void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node);
-/** Let go of the working directory of `p`, at its exit. */
-void vfs_cwd_clear(struct process *p);
 
 /**
  * Make `node` of `mnt` the root directory of `p`, as chroot does: where the
@@ -1551,8 +1549,10 @@ void vfs_cwd_clear(struct process *p);
 void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
 /** Give `child`, of fork, the root of `parent`. */
 void vfs_root_copy(struct process *child, const struct process *parent);
-/** Let go of the root of `p`, at its exit. */
-void vfs_root_clear(struct process *p);
+struct fs_struct;
+/** Let go of the working directory's and the root's holds of `fs`, whose
+ * last holder has let it go, so that no record leads to it. May sleep. */
+void vfs_dirs_put(struct fs_struct *fs);
 
 /**
  * Count one operation in progress on `mnt`; refused with -EBUSY unless the

@@ -12,6 +12,7 @@
 #include "../lib/kirq.h"
 #include "../lib/spinlock.h"
 #include "../lib/lockdep.h"
+#include "../lib/refcount.h"
 #include "sched.h"
 #include "smp.h"
 #include "tgroup.h"
@@ -122,29 +123,6 @@ static void pid_move(void)
     k_barrier();
     pid_seq++;
     k_barrier();
-}
-
-/** Replace `*w` with `value` if it holds `old`, in one locked operation, a
- * full barrier: the value `*w` held. A host test has the compiler's own. */
-static unsigned int ref_cmpxchg(volatile unsigned int *w, unsigned int old, unsigned int value)
-{
-#ifdef RACH2_HOSTTEST
-    return __sync_val_compare_and_swap(w, old, value);
-#else
-    return arch_atomic_cmpxchg(w, old, value);
-#endif
-}
-
-/** Add `delta` to the count `*w`, which no writer changes but by these
- * operations: the count it held before. */
-static unsigned int ref_add(volatile unsigned int *w, unsigned int delta)
-{
-    unsigned int old;
-
-    do {
-        old = *w;
-    } while (ref_cmpxchg(w, old, old + delta) != old);
-    return old;
 }
 
 /** Read one process-index work counter. */
@@ -1021,14 +999,14 @@ void proc_groups_sort(struct group_list *list)
 struct group_list *proc_groups_get(struct group_list *list)
 {
     if (list) {
-        (void)ref_add(&list->refs, 1u);
+        ref_get(&list->refs);
     }
     return list;
 }
 
 void proc_groups_put(struct group_list *list)
 {
-    if (list && ref_add(&list->refs, ~0u) == 1u) {
+    if (list && ref_put(&list->refs)) {
         kfree(list);
     }
 }
@@ -1296,7 +1274,7 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         return NULL;
     }
     if (dirs) {
-        dirs->refs++;
+        ref_get(&dirs->refs);
     }
     if (!parent) {
         fd_table_t *fds = fd_table_new();
@@ -1322,7 +1300,7 @@ fail_parts:
         }
         fd_table_delete(p->fds);
     }
-    if (--p->fs->refs == 0) {
+    if (ref_put(&p->fs->refs)) {
         kfree(p->fs);
     }
     tgroup_put(p->tg);
@@ -1361,13 +1339,13 @@ static void proc_free_rcu(struct rcu_head *head)
 
 void proc_ref_get(process_t *p)
 {
-    (void)ref_add(&p->refs, 1u);
+    ref_get(&p->refs);
 }
 
 void proc_ref_put(process_t *p)
 {
-    if (ref_add(&p->refs, ~0u) == 1u) {
-        call_rcu_hurry(&p->rcu, proc_free_rcu);
+    if (ref_put(&p->refs)) {
+        call_rcu(&p->rcu, proc_free_rcu);
     }
 }
 
@@ -1421,7 +1399,7 @@ void free_process(process_t *proc)
     }
     kfree(proc->fd_held);
     proc->fd_held = NULL;
-    if (proc->fs && --proc->fs->refs == 0) {
+    if (proc->fs && ref_put(&proc->fs->refs)) {
         kfree(proc->fs->cwd_long);
         kfree(proc->fs);
     }
@@ -1471,7 +1449,7 @@ struct tgroup *tgroup_new(struct process *leader)
 
 void tgroup_get(struct tgroup *tg)
 {
-    (void)ref_add(&tg->refs, 1u);
+    ref_get(&tg->refs);
 }
 
 /** An epoll registration of a signalfd keeps a record on the signalfd
@@ -1480,7 +1458,7 @@ void tgroup_get(struct tgroup *tg)
  * Linux's `signalfd_cleanup` (fs/signalfd.c:36-39). */
 void tgroup_put(struct tgroup *tg)
 {
-    if (tg && ref_add(&tg->refs, ~0u) == 1u) {
+    if (tg && ref_put(&tg->refs)) {
         wq_wake_free(&tg->sigfd);
         kfree(tg);
     }
@@ -1595,7 +1573,6 @@ process_t *get_process_ref(uint32_t pid)
     const struct pid_index *index;
     process_t *p;
     uint32_t seq;
-    unsigned int refs;
 
     rcu_read_lock();
     for (;;) {
@@ -1615,13 +1592,8 @@ process_t *get_process_ref(uint32_t pid)
             break;
         }
     }
-    while (p != NULL) {
-        refs = p->refs;
-        if (refs == 0) {
-            p = NULL;
-        } else if (ref_cmpxchg(&p->refs, refs, refs + 1u) == refs) {
-            break;
-        }
+    if (p != NULL && !ref_get_live(&p->refs)) {
+        p = NULL;
     }
     rcu_read_unlock();
     return p;

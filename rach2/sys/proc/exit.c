@@ -80,7 +80,6 @@ int proc_exit_cleanup(int32_t status)
     self->in_syscall = 1;
     proc_thread_gone(self);
     mm_drop(self);
-    switch_page_directory(_kernel_dir);
     proc_files_put(self);
     flags = kirq_save();
     if (ip_loop_pending()) {

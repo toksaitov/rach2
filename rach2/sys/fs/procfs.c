@@ -378,19 +378,6 @@ static struct synth_owner *procfs_owned;
 
 static void procfs_own(struct synth_owner *o, const struct vpath *vp, int id);
 
-/**
- * Drop a user's count of `mm` that a read of /proc took for its length,
- * loading the kernel's directory first when this is the last user and its
- * directory is the one in use, as `mm_drop` does.
- */
-static void procfs_mm_put(struct mm *mm)
-{
-    if (mm->users == 1 && _curr_dir == mm->dir) {
-        switch_page_directory(_kernel_dir);
-    }
-    mm_put(mm);
-}
-
 /*
  * One text under construction: its buffer in the heap, the buffer's size,
  * how much is written, and whether the heap ran out. The buffer doubles
@@ -1904,7 +1891,7 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
             }
             ap_memory(t, mm, start, end, 1);
         }
-        procfs_mm_put(mm);
+        mm_put(mm);
         return t->len;
     }
     for (i = 0; i < (int)sizeof(p->comm) && p->comm[i]; i++) {
@@ -2630,7 +2617,7 @@ static void maps_names_free(struct maps_names *mn)
     kfree(mn->exe);
     kfree(mn->interp);
     if (mn->mm) {
-        procfs_mm_put(mn->mm);
+        mm_put(mn->mm);
     }
     k_memset(mn, 0, sizeof(*mn));
 }
@@ -9583,7 +9570,7 @@ static int32_t procfs_mm_strings(fd_entry_t *e, struct mm *mm, uintptr_t start, 
     int rc = 0;
 
     if (end <= start || off >= end - start) {
-        procfs_mm_put(mm);
+        mm_put(mm);
         return 0;
     }
     start += (uintptr_t)off;
@@ -9606,7 +9593,7 @@ static int32_t procfs_mm_strings(fd_entry_t *e, struct mm *mm, uintptr_t start, 
         done += n;
         start += n;
     }
-    procfs_mm_put(mm);
+    mm_put(mm);
     e->ofd->offset = off + done;
     return done > 0 ? (int32_t)done : rc;
 }
@@ -9660,7 +9647,7 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
     }
     mm_get(mm);
     if (!cmdline_whole(mm, &start, &end)) {
-        procfs_mm_put(mm);
+        mm_put(mm);
         return procfs_read(e, buf, count);
     }
     return procfs_mm_strings(e, mm, start, end, buf, count);
@@ -10183,7 +10170,7 @@ static int32_t procfs_mem_access(fd_entry_t *e, char __user *dst, const char __u
         return 0;
     }
     if ((uint64_t)addr != e->ofd->offset) {
-        procfs_mm_put(mm);
+        mm_put(mm);
         return -EIO;
     }
     while (done < count) {
@@ -10211,7 +10198,7 @@ static int32_t procfs_mem_access(fd_entry_t *e, char __user *dst, const char __u
         done += n;
         addr += n;
     }
-    procfs_mm_put(mm);
+    mm_put(mm);
     e->ofd->offset = addr;
     return done > 0 ? (int32_t)done : rc;
 }

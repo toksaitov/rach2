@@ -11838,14 +11838,10 @@ void vfs_root_copy(struct process *child, const struct process *parent)
     vfs_root_set(child, parent->fs->root_mnt, parent->fs->root_node);
 }
 
-void vfs_root_clear(struct process *p)
+void vfs_dirs_put(struct fs_struct *fs)
 {
-    vfs_root_set(p, 0, 0);
-}
-
-void vfs_cwd_clear(struct process *p)
-{
-    vfs_cwd_set(p, 0, 0);
+    hold_release(fs->cwd_mnt, fs->cwd_node);
+    hold_release(fs->root_mnt, fs->root_node);
 }
 
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)

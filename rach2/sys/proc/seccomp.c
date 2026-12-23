@@ -20,6 +20,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
 #include "../syscall.h"
@@ -130,16 +131,16 @@ struct sock_filter {
     uint32_t k;
 };
 
-/* One installed filter. A chain is its newest filter, and a filter's
- * `refs` counts the threads whose chain begins at it and each newer filter
- * whose `prev` it is. Every change of the counts and of a thread's chain is
- * made under the big lock: an install, a fork's inheritance, a TSYNC and the
- * reap. A thread reads its own chain without it (`seccomp_check`), as
- * Linux's __seccomp_filter reads current's under no lock: a TSYNC by another
- * thread gives it a chain that holds the one it had (`tsync_blocker`), so
- * no filter it walks is freed before its own reap. */
+/* One installed filter. A chain is its newest filter, and a filter's `refs`
+ * counts the threads whose chain begins at it and each newer filter whose
+ * `prev` it is. Every change of a thread's chain is made under the big lock:
+ * an install, a fork's inheritance, a TSYNC and the reap. A thread reads its
+ * own chain without it (`seccomp_check`), as Linux's __seccomp_filter reads
+ * current's under no lock: a TSYNC by another thread gives it a chain that
+ * holds the one it had (`tsync_blocker`), so no filter it walks is freed
+ * before its own reap. */
 struct seccomp_filter {
-    uint32_t refs;
+    volatile unsigned int refs;  /* refcount.h */
     struct seccomp_filter *prev; /* the next older filter, NULL for none */
     uint32_t len;
     struct sock_filter insns[1]; /* `len` of them, allocated past the end */
@@ -504,7 +505,7 @@ int seccomp_permit(isr_params_t *tf, uint32_t nr, long *ret)
  * thread or filter refers to. */
 static void chain_put(struct seccomp_filter *f)
 {
-    while (f && --f->refs == 0) {
+    while (f && ref_put(&f->refs)) {
         struct seccomp_filter *prev = f->prev;
 
         kfree(f);
@@ -517,7 +518,7 @@ void seccomp_inherit(process_t *child, const process_t *parent)
     child->seccomp_mode = parent->seccomp_mode;
     child->seccomp = parent->seccomp;
     if (child->seccomp) {
-        child->seccomp->refs++;
+        ref_get(&child->seccomp->refs);
     }
 }
 
@@ -653,7 +654,7 @@ static void tsync_apply(process_t *self)
         if (t == self || t->tg != self->tg || t->state == PROC_ZOMBIE) {
             continue;
         }
-        self->seccomp->refs++;
+        ref_get(&self->seccomp->refs);
         chain_put(t->seccomp);
         t->seccomp = self->seccomp;
         t->seccomp_mode = SECCOMP_MODE_FILTER;
