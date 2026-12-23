@@ -649,13 +649,6 @@ uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t cou
     return have;
 }
 
-int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
-{
-    uint32_t leaf = pgoff / SHMEM_LEAF;
-
-    return pgoff < SHMEM_MAX_PAGES && leaf < sh->nleaves && sh->leaves[leaf] != NULL;
-}
-
 /** Count the entries of [first, last] that hold a frame, or with `swapped`
  * those that name a slot of swap, as `shmem_count` says. */
 static uint64_t count_range(const struct shmem *sh, uint32_t first, uint32_t last, int swapped)

@@ -329,6 +329,7 @@ void mm_ptl_unlock(struct mm *mm, uint32_t flags)
  * write a file back under the file's lock, which comes before them. */
 void mm_reap(void)
 {
+    struct vm_file *f;
     int taken;
 
     if (!vm_file_dead()) {
@@ -337,13 +338,15 @@ void mm_reap(void)
     if (current_proc && (current_proc->mmap_holds[0].mm || current_proc->mmap_holds[1].mm)) {
         return;
     }
-    taken = !bkl_held();
-    if (taken) {
-        bkl_enter();
-    }
-    vm_file_reap();
-    if (taken) {
-        bkl_exit();
+    while ((f = vm_file_dead_take()) != NULL) {
+        taken = !f->ends_unlocked && !bkl_held();
+        if (taken) {
+            bkl_enter();
+        }
+        f->release(f);
+        if (taken) {
+            bkl_exit();
+        }
     }
 }
 
@@ -473,16 +476,25 @@ void mm_put_async(struct mm *mm)
     wq_wake_all(&put_wq);
 }
 
-/** Whether kmmput has a space to end. */
+void mm_file_put_async(struct vm_file *f)
+{
+    vm_file_put(f);
+    if (vm_file_dead()) {
+        wq_wake_all(&put_wq);
+    }
+}
+
+/** Whether kmmput has a space to end or a file to release. */
 static int put_due(void *arg)
 {
     (void)arg;
-    return put_list != NULL;
+    return put_list != NULL || vm_file_dead();
 }
 
-/** End the spaces left to kmmput so far, under the big lock, which the thread
- * began with. It is marked inside a call meanwhile, so that a disk sleeps it
- * for an answer. */
+/** End the spaces left to kmmput so far, and release the files whose last
+ * reference a caller that may not sleep dropped, under the big lock, which the
+ * thread began with. It is marked inside a call meanwhile, so that a disk
+ * sleeps it for an answer. */
 static void put_pass(void)
 {
     uint32_t flags = spin_lock_irqsave(&put_lock);
@@ -496,11 +508,12 @@ static void put_pass(void)
         next = mm->put_next;
         mm_end(mm);
     }
+    mm_reap();
     current_proc->in_syscall = 0;
     sched_mb();
 }
 
-/** kmmput: a pass whenever there is a space to end. */
+/** kmmput: a pass whenever there is a space to end or a file to release. */
 static void put_main(void)
 {
     arch_irq_enable();

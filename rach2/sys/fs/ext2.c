@@ -2118,8 +2118,7 @@ static void em_reap(struct ext2_mount *em)
 
 /**
  * The `put` of `vfs_ops`: drop a hold on `node`, and free the node with the
- * last; it takes no lock but those of an unlinked inode's free, and the big
- * lock for a removed file that a shared mapping may have written.
+ * last; it takes no lock but those of an unlinked inode's free.
  *
  * An unlinked inode keeps its blocks until its last holder goes, which is
  * what makes an open unlinked file work, and a put of one by a caller with
@@ -2130,19 +2129,18 @@ static void em_reap(struct ext2_mount *em)
  * it the same way before the node goes, and so does the last but those that
  * only keep the inode's name in memory (`node_closed`).
  *
- * The record of a file's shared mappings, which the big lock keeps, holds the
- * node twice while it has a writer, and lets it go at the put that leaves
- * only those two (`filemap_evict_unlinked`). So a removed file's count is
- * lowered in one step from the value this put looked at, and looked at again
- * when it has changed, by a put beside this one or by the record's: of any
- * puts at the same time one finds itself the third.
+ * The record of a file's shared mappings holds the node twice while it has a
+ * writer, and lets it go at the put that leaves only those two
+ * (`filemap_evict_unlinked`). So a removed file's count is lowered in one step
+ * from the value this put looked at, and looked at again when it has changed,
+ * by a put beside this one or by the record's: of any puts at the same time one
+ * finds itself the third.
  */
 void ext2_put(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
     unsigned int seen;
-    int big = 0;
 
     if (ext2_put_unless_last(mnt, node)) {
         return;
@@ -2150,10 +2148,6 @@ void ext2_put(struct vfs_mount *mnt, void *node)
     for (;;) {
         seen = *(volatile unsigned int *)&n->refs;
         if (n->unlinked && seen == 3) {
-            if (!bkl_held()) {
-                big = ext2_big_enter();
-                continue;
-            }
             filemap_evict_unlinked(mnt, n->ino, n);
         }
         if (n->unlinked && !file_locks_held() && em->wb && em->wb->count) {
@@ -2163,7 +2157,6 @@ void ext2_put(struct vfs_mount *mnt, void *node)
             break;
         }
     }
-    ext2_big_exit(big);
     em_reap(em);
 }
 
