@@ -56,22 +56,22 @@ Each one stands alone.
 | 3 | The strings copied and the stack written without the big lock. Until they are mapped, the stack's frames are known to the call alone, and every copy from the caller's memory could sleep before, so nothing new can come in between | 23663a4f2 |
 | 4 | The regions of the new space and its stack (`exec_space`) without it, in one piece with the writing of the stack, with the space's regions' lock held to write | e4b6b5c02 |
 | 5 | The load of the program and of its dynamic linker (`exec_load`) without it. Its page tables are the call's alone, and reclaim leaves a page without a region alone, so the regions must go on coming after the load. The reader takes the big lock itself for a file of the KRFFS root and of a type whose reads need it; ext2's do not | 322558039 |
-| 6 | The pieces joined, so that a call takes the lock back once and not four times. Between them stand the walk of the dynamic linker's path (`exec_interp`), the ids (`exec_ids`) and the layout, whose random numbers need a lock in `lib/krandom.c` first | next |
+| 6 | The pieces joined, so that a call takes the lock back once and not four times. Between them stand the walk of the dynamic linker's path (`exec_interp`), the ids (`exec_ids`) and the layout with its random numbers. The random generator (`lib/krandom.c`) has a lock of its own since 97f0a188d, so a draw no longer needs the big one | begun, 97f0a188d |
 | 7 | One wake of the grace-period thread a tick at most, in place of one for each record freed: `call_rcu` wakes it only while it sleeps for callbacks, and after a grace period it rests until the next tick. `cowregrant` reads a tick of dead records as a leak, which is why 449aa2d66 made a grace period end at once, so the test must first wait for `rcu_callbacks_pending`, as `ofdprobe` does since ab1a226fc | open |
 | 8 | The commit: the credentials, the signals' actions, the files closed at the call and the change of space, each under its own lock, with a lock in the part of `exec_update_lock` for the readers of `/proc` and `ptrace` | with 94-5.3, since the process table and `exec_one_thread` are there |
 | 9 | The path and the file | with 94-3 and 94-4 |
 
-The random bytes of the stack are drawn before the lock goes, since the generator (`lib/krandom.c`) has no lock of its own.
+The random bytes of the stack are still drawn before the lock goes, which step 6 may change now that the generator has a lock.
 
 A word at a time would also serve `arch_user_strlen`, which tests the caller's string a byte at a time in `usercopy.s` of both architectures; that is most of the 31 us that 128 KiB of strings still take.
 
 ## What proves it
 
 * **`execs.c`,** once on each kernel, the table above.
-* **The host tests** `kstring_hosttest`, with a new row for the search by words (a NUL at each place of up to 32 bytes from each alignment, among bytes that a wrong test takes for a NUL's), and `uimage_hosttest`, each run alone: pass.
+* **The host tests** `kstring_hosttest`, with a new row for the search by words (a NUL at each place of up to 32 bytes from each alignment, among bytes that a wrong test takes for a NUL's), and `uimage_hosttest`, each run alone: pass. So does `krandom_hosttest`, with a new row that each draw is one hold of the generator's lock.
 * **Reclaim beside step 4,** `exec-swap.c`, once each way. The call names the page of data that the loader filled and waits 40 ms after the regions are in; another process's reclaim tries that frame first. With the regions' lock held all 401 tries find the space busy. Without it all 498 take the page away in the middle of the call. Before the page has a region, while the load waits 40 ms without the big lock, all 348 tries leave it alone. Every program found its data right in all three.
 * **The kinds of programs,** 200 starts of each on the kernel before and on this one, with the same answers: a dynamic program of glibc and a script, each from ext2 and from the KRFFS root, a program cut short (ENOEXEC) and one that is not there.
-* **The lock checker** under all of these: no report, and 63,996 programs started beside reclaim, none with wrong data.
+* **The lock checker** under all of these: no report, and 63,996 programs started beside reclaim, none with wrong data. With the generator's lock (97f0a188d) `execs.c` once more: no report, and the same times as step 5 within the noise.
 * **Both kernels** link.
 
 **Not checked:** the suites; the LENOVO; an i386 program; a forced case for step 3, for the reason in its row.
