@@ -898,6 +898,19 @@ static void fine_alarm_rows(void)
     clock_ns = 0;
 }
 
+/** Free, as every lock here. */
+int down_read_killable(struct rwsem *s)
+{
+    (void)s;
+    return 0;
+}
+
+/** Nothing was taken. */
+void up_read(struct rwsem *s)
+{
+    (void)s;
+}
+
 /** Run every check; 0 when each passes, 1 otherwise. */
 int main(void)
 {

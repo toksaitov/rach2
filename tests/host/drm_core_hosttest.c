@@ -2097,6 +2097,27 @@ done:
     child_proc.fds = NULL;
 }
 
+/** Free, as every lock here. */
+int down_read_killable(struct rwsem *s)
+{
+    (void)s;
+    return 0;
+}
+
+/** Nothing was taken. */
+void proc_exec_read_unlock(const struct process *t)
+{
+    (void)t;
+}
+
+/** Free, as every lock here. */
+int down_read_killable_nested(struct rwsem *s, unsigned int subclass)
+{
+    (void)s;
+    (void)subclass;
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     user_cred.ruid = user_cred.euid = user_cred.suid = 1000;
