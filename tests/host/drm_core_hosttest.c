@@ -515,6 +515,18 @@ process_t *proc_named(uint32_t pid)
     return NULL;
 }
 
+/** `proc_named` with a reference, which the model does not count. */
+process_t *proc_named_ref(uint32_t pid)
+{
+    return proc_named(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 fd_entry_t *fd_get(fd_table_t *table, int fd)
 {
     if (!table || fd < 0 || fd >= table->cap || table->chunks[0][fd].type == FD_TYPE_NONE) {
@@ -555,10 +567,16 @@ int32_t epoll_target(const fd_entry_t *e, int tfd, uint32_t toff, const struct o
     return 0;
 }
 
-/** A copy of descriptor `fd` with a hold, as syscall_fs.c's, counted. */
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
 {
-    if (fd_peek(table, fd, out, FD_PEEK_REF) != 0) {
+    return !p->mm || p->mm->dumpable == 1u;
+}
+
+/** A copy of descriptor `fd` with a hold, as syscall_fs.c's, counted. */
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
+{
+    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
         return -EBADF;
     }
     epoll_holds++;
@@ -826,6 +844,7 @@ static pci_device_t fake_pci;
 
 /* ---- the processes and their descriptors ---- */
 
+static struct cred root_cred, user_cred;
 static process_t root_proc, user_a, user_b, child_proc;
 static struct tgroup tg_root, tg_a, tg_b, tg_child;
 static struct mm mm_root, mm_a, mm_b;
@@ -836,16 +855,16 @@ static void run_as(process_t *p)
     cpu_table[0].current = p;
 }
 
-/** Fill `p` as a process of `pid` and effective and real `uid`. */
-static void proc_fill(process_t *p, struct tgroup *tg, struct mm *mm, uint32_t pid, uint32_t uid)
+/** Fill `p` as a process of `pid` with the credentials `cred`. */
+static void proc_fill(process_t *p, struct tgroup *tg, struct mm *mm, uint32_t pid,
+                      const struct cred *cred)
 {
     p->pid = pid;
     p->tgid = pid;
     p->tg = tg;
     p->mm = mm;
     mm->dumpable = 1;
-    p->ruid = p->euid = p->suid = uid;
-    p->rgid = p->egid = p->sgid = uid;
+    p->cred = cred;
     k_strncpy(p->comm, "test", sizeof(p->comm));
 }
 
@@ -2049,10 +2068,12 @@ done:
 
 int main(int argc, char **argv)
 {
-    proc_fill(&root_proc, &tg_root, &mm_root, 100, 0);
-    proc_fill(&user_a, &tg_a, &mm_a, 200, 1000);
-    proc_fill(&child_proc, &tg_child, &mm_b, 201, 1000);
-    proc_fill(&user_b, &tg_b, &mm_b, 300, 1000);
+    user_cred.ruid = user_cred.euid = user_cred.suid = 1000;
+    user_cred.rgid = user_cred.egid = user_cred.sgid = 1000;
+    proc_fill(&root_proc, &tg_root, &mm_root, 100, &root_cred);
+    proc_fill(&user_a, &tg_a, &mm_a, 200, &user_cred);
+    proc_fill(&child_proc, &tg_child, &mm_b, 201, &user_cred);
+    proc_fill(&user_b, &tg_b, &mm_b, 300, &user_cred);
     user_a.sigacts = tg_a.action;
     child_proc.sigacts = tg_child.action;
     test_register();

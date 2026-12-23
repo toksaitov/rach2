@@ -47,7 +47,7 @@ struct pidfd_ref {
 
 /** A pidfd of the process of `p`, or of the thread `p` alone when `thread`
  * is not zero, holding its thread group, not yet given a descriptor; NULL
- * when the heap has no room. */
+ * when the heap has no room. The caller keeps `p`. */
 struct pidfd *pidfd_new(struct process *p, int thread);
 
 /** A pidfd of what `ref` holds, also of a process or a thread that has let
@@ -87,7 +87,8 @@ void pidfd_id_gone(struct process *p);
  * the leader for a pidfd of a process, or NULL once it has let its id go,
  * and `*nonblock` whether the descriptor is non-blocking, when `nonblock`
  * is not NULL; -EBADF for a descriptor that is not open or is not a pidfd,
- * which sets neither.
+ * which sets neither. The thread comes with a reference, which the caller
+ * drops with `proc_ref_put`, as Linux's pidfd_get_task gives one.
  */
 int32_t pidfd_lookup(int fd, struct process **out, int *nonblock);
 
@@ -108,7 +109,8 @@ int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref);
 void pidfd_ref_self(struct pidfd_ref *ref);
 
 /** The thread `ref` holds, the leader for a pidfd of a process, or NULL
- * once it has let its id go. */
+ * once it has let its id go, with a reference the caller drops with
+ * `proc_ref_put`. */
 struct process *pidfd_ref_task(const struct pidfd_ref *ref);
 
 /** Whether the caller's PID namespace, or one above it, has the process

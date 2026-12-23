@@ -11,7 +11,8 @@ struct cgroup_controller;
 
 /* A registered file. A read supplies the requested slice of the file, as
  * vfs_ops.read does. A write consumes a whole record in a kernel buffer.
- * Both run with the big lock and must not sleep. The state belongs to the
+ * Both run with the big lock and must not sleep before they are done with
+ * what it covers. The state belongs to the
  * cgroup, even if the caller opened the file through a bind mount. */
 struct cgroup_file {
     const char *name;
@@ -21,11 +22,13 @@ struct cgroup_file {
 };
 
 /*
- * A controller and its files. The cgroup core calls these operations with
- * the big lock and without sleeping, except charge_time, which runs with
- * only the scheduler lock. Each cgroup has zeroed, controller-private
- * storage of state_size bytes. online initializes it, and offline releases
- * it after the last reference to the removed group has been dropped.
+ * A controller and its files. The cgroup core calls can_fork, cancel_fork,
+ * fork, exit and attach with css_set_lock held (tree.h), so they do not
+ * sleep, and what they keep is under it; charge_time with only the scheduler
+ * lock; and the rest with the big lock and without sleeping. Each cgroup has
+ * zeroed, controller-private storage of state_size bytes. online initializes
+ * it, and offline releases it a grace period after the last reference to the
+ * removed group has been dropped, in the hierarchy's thread.
  *
  * Fork admission may reserve resources. If it succeeds, exactly one of
  * cancel_fork and fork follows. Exit follows fork when the thread ends.
@@ -71,25 +74,33 @@ int cgroup_register(const struct cgroup_controller *controller);
 struct cgroup *cgroup_root(void);
 
 /** Return the thread's current group, or the root for a thread without
- * explicit membership. Hold the big lock or the scheduler lock. */
+ * explicit membership. The group stays while the caller holds the big lock,
+ * css_set_lock or the scheduler lock, or is in a read section of RCU. */
 struct cgroup *cgroup_member(const struct process *thread);
+
+/** cgroup_member with a reference, which the caller drops with cgroup_put.
+ * The caller holds the thread's record. */
+struct cgroup *cgroup_member_get(const struct process *thread);
+
+/** Begin and end a change of a thread group's live threads that a migration
+ * must not meet half done, as Linux's cgroup_threadgroup_change_begin and
+ * _end: a fork, which the hooks bracket, and the mark of a thread that begins
+ * to end. The beginning may sleep. */
+void cgroup_change_begin(void);
+void cgroup_change_end(void);
 
 /** Borrow the group's parent, or NULL at the root. The parent lives at
  * least as long as this group. */
 struct cgroup *cgroup_parent(const struct cgroup *group);
 
-/** Hold a group across operations that drop the big lock. The caller holds
- * the big lock and may be an interrupt. */
+/** Take another reference to a group that the caller holds, or that a lock
+ * or a read section keeps with its last reference not gone. Any context. */
 void cgroup_get(struct cgroup *group);
 
-/** Drop a reference with the big lock held, in process context. The last
- * one frees a removed group. */
+/** Drop a reference. The last one leaves the group to the hierarchy's
+ * thread, which frees it, as Linux's css_release leaves it to work. Any
+ * context, an interrupt among them, with or without the big lock. */
 void cgroup_put(struct cgroup *group);
-
-/** Drop a reference with the big lock held from any context, an interrupt
- * among them. The group's state is freed in process context, so the
- * reference goes at the next cgroup_put of any group. */
-void cgroup_put_late(struct cgroup *group);
 
 /** Return nonzero if group is at or below ancestor. */
 int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group);
@@ -104,7 +115,9 @@ void *cgroup_state(const struct cgroup *group, const struct cgroup_controller *c
 int cgroup_enabled(const struct cgroup *group, const struct cgroup_controller *controller);
 
 /** Select a clone3 destination by directory descriptor, before admitting
- * the new child to the controllers. Return 0 or a negative errno. */
+ * the new child to the controllers. Return 0 or a negative errno. A success
+ * leaves cgroup_mutex held until the fork hooks end the admission, as
+ * Linux's cgroup_css_set_fork does, so that the group stays in the tree. */
 int cgroup_clone_into(struct process *child, int fd);
 
 /** Register the namespace root lookup at boot. The callback borrows the

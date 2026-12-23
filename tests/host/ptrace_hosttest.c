@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/proc/child_signal.c rach2/sys/proc/siginfo.c
+ * host-deps: tests/host/compat/proc_children_host.c
  *
  * A register-set request holds the stop across its iovec and payload
  * copies. During either copy a sibling request cannot resume the tracee,
@@ -19,6 +20,7 @@ extern int printf(const char *format, ...);
 extern void *malloc(unsigned long bytes);
 extern void free(void *ptr);
 
+static struct cred self_cred, tracee_cred;
 static process_t self, tracee;
 static struct tgroup self_group, tracee_group;
 static struct mm space;
@@ -249,16 +251,22 @@ static void setup(void)
 {
     k_memset(&self, 0, sizeof(self));
     k_memset(&tracee, 0, sizeof(tracee));
+    k_memset(&self_cred, 0, sizeof(self_cred));
+    k_memset(&tracee_cred, 0, sizeof(tracee_cred));
+    self.cred = &self_cred;
+    tracee.cred = &tracee_cred;
     k_memset(&self_group, 0, sizeof(self_group));
     k_memset(&tracee_group, 0, sizeof(tracee_group));
     self.pid = self.tgid = 10;
-    self.ruid = 5;
+    self_cred.ruid = 5;
     self.tg = &self_group;
     self.state = PROC_RUNNING;
     self_group.live = 1;
+    self_group.threads = &self;
+    tracee_group.threads = &tracee;
     self.next = &tracee;
     tracee.pid = tracee.tgid = 11;
-    tracee.ruid = 7;
+    tracee_cred.ruid = 7;
     tracee.tg = &tracee_group;
     tracee.mm = &space;
     tracee.state = PROC_STOPPED;
@@ -488,6 +496,12 @@ process_t *proc_named(uint32_t pid)
     return get_process(pid);
 }
 
+/** `proc_named` with a reference, which the model does not count. */
+process_t *proc_named_ref(uint32_t pid)
+{
+    return proc_named(pid);
+}
+
 /** The kernel id `pid` plus 100 as the tracee sees it, plus 200 as any
  * other process does. */
 uint32_t pid_seen_by(const process_t *p, uint32_t pid)
@@ -592,10 +606,16 @@ int32_t siginfo_from_caller(uintptr_t from, int sig, int32_t *given, struct k_si
     return 0;
 }
 
-/** Nothing: the tracee's address space is static. */
-void mm_get(struct mm *mm)
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
 {
-    (void)mm;
+    return !p->mm || p->mm->dumpable == 1u;
+}
+
+/** The tracee's address space, which is static: no count is taken. */
+struct mm *proc_get_mm(const struct process *p)
+{
+    return p->mm;
 }
 
 /** Nothing: the tracee's address space is static. */

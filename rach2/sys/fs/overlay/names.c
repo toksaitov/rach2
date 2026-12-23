@@ -492,7 +492,7 @@ static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mod
     }
     if (!rc) {
         st.mode = (st.mode & ~07777u) | (m & 07777u);
-        st.gid = current_proc ? proc_fsgid(current_proc) : 0u;
+        st.gid = current_proc ? current_fsgid() : 0u;
         if (parent.mode & OVL_SGID) {
             st.gid = parent.gid;
             if (type == OVL_DIR) {

@@ -141,17 +141,19 @@ int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
 struct fd_entry;
 struct fd_table;
 
+struct process;
+
 /**
- * A copy of descriptor `fd` of `table`, another process's or the caller's
- * own, into `*out`, taken under the table's lock with what a descriptor in
- * flight holds: a reference to its description and to a socket. The owner
+ * A copy of descriptor `fd` of `p`, another process or the caller, into
+ * `*out`, taken under its table's lock with what a descriptor in flight
+ * holds: a reference to its description and to a socket. The owner
  * may then close the descriptor, with or without the big lock, and what the
  * copy names stays until `fd_peek_drop`, as Linux's /proc holds the file
  * `fget_task` finds (`proc_fd_link`, fs/proc/fd.c:182) or `get_file` takes
  * under `file_lock` (`seq_show`, fs/proc/fd.c:39-46). 0, or -EBADF for a
- * descriptor that is not open.
+ * descriptor that is not open, or of a process with no table.
  */
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out);
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out);
 
 /** Give back what `fd_peek_hold` took with the copy `copy`, as the close of
  * a descriptor in flight does: the last holder of the description releases
@@ -162,8 +164,8 @@ struct fd_kept;
 struct vfs_mount;
 
 /**
- * Keep a copy of descriptor `fd` of `table`, as `fd_peek_hold` takes one,
- * for a mount operation that follows /proc/PID/fd/N to what the descriptor
+ * Keep a copy of descriptor `fd` of `p`, as `fd_peek_hold` takes one, for
+ * a mount operation that follows /proc/PID/fd/N to what the descriptor
  * names, until the operation ends: the copy holds the description, so a
  * mounted KRFFS volume keeps the node's open record or pin, and the KRFFS
  * root counts the copy among the node's holders (`fd_node_holders`), so
@@ -171,7 +173,7 @@ struct vfs_mount;
  * `proc_fd_link` keeps the file's path. Return the record and its copy in
  * `*entry`, or NULL with `*err` -ENOMEM or -EBADF. Release with `fd_unkeep`.
  */
-struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry, int *err);
+struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err);
 
 /**
  * The node of `mnt` that the description `kept` holds names now, or `node`

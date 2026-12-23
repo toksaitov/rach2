@@ -13,8 +13,36 @@
 #include "../io/timerfd.h"
 #include "../ipc/sysv.h"
 #include "../lib/kirq.h"
+#include "../lib/rcu.h"
 #include "../network/ip/ip.h"
 #include "ns.h"
+
+/** Tell the parent of the process `leader` leads, whose last thread has
+ * ended, of the end: a SIGCHLD, unless it asked for none, and a wake of its
+ * wait and of itself. The parent stays while the read section lasts. */
+static void exit_tell_parent(process_t *leader)
+{
+    process_t *parent;
+    struct k_siginfo info;
+
+    rcu_read_lock();
+    parent = get_process(leader->parent_pid);
+    if (parent) {
+        proc_child_info(leader, parent, &info);
+        if (proc_child_signal(leader, parent)) {
+            signal_post_info(parent, SIGCHLD, &info);
+        }
+        wq_wake_all(&parent->tg->chld);
+        if (parent->state == PROC_BLOCKED) {
+            int kick = sched_wake_blocked(parent);
+
+            if (kick >= 0) {
+                smp_kick(kick);
+            }
+        }
+    }
+    rcu_read_unlock();
+}
 
 /**
  * A close or a working-directory release can wait for a mount lock, and a
@@ -74,13 +102,11 @@ int proc_exit_cleanup(int32_t status)
     process_t *self = current_proc;
     struct tgroup *tg = self->tg;
     process_t *leader = tg->leader;
-    process_t *parent;
     uint32_t flags;
 
     self->in_syscall = 1;
     proc_thread_gone(self);
     mm_drop(self);
-    switch_page_directory(_kernel_dir);
     proc_files_put(self);
     flags = kirq_save();
     if (ip_loop_pending()) {
@@ -121,22 +147,6 @@ int proc_exit_cleanup(int32_t status)
         }
         return 1;
     }
-    parent = get_process(leader->parent_pid);
-    if (parent) {
-        struct k_siginfo info;
-
-        proc_child_info(leader, parent, &info);
-        if (proc_child_signal(leader, parent)) {
-            signal_post_info(parent, SIGCHLD, &info);
-        }
-        wq_wake_all(&parent->tg->chld);
-        if (parent->state == PROC_BLOCKED) {
-            int kick = sched_wake_blocked(parent);
-
-            if (kick >= 0) {
-                smp_kick(kick);
-            }
-        }
-    }
+    exit_tell_parent(leader);
     return 1;
 }

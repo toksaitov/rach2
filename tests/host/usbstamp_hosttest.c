@@ -7,6 +7,7 @@
  * host-deps: rach2/sys/proc/autogroup.c tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/proc/proc_hooks.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
  *
  * The clock, interrupt mask and CPU switch are substituted. An optional
  * argument emits one record for the USB suite's own AWK checker.
@@ -529,6 +530,19 @@ void smp_service(void)
 int smp_cpu_count(void)
 {
     return 1;
+}
+
+/** The signal state's lock, under which autogroup.c moves a thread; one
+ * thread runs here. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** As `signal_state_lock`. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
 }
 
 /** Privileged: no row here sets an autogroup's nice value. */

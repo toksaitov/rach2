@@ -68,19 +68,17 @@ static int fb_owned(const fd_entry_t *e)
  * The walk is bounded by the process limit even for a damaged parent chain. */
 static int fb_descendant(uint32_t owner)
 {
-    process_t *p = current_proc;
+    const process_t *p = current_proc;
     unsigned int n;
+    int found = 0;
 
-    for (n = 0; p && n < PROC_COUNT_POLICY; n++) {
-        if (p->tgid == owner) {
-            return 1;
-        }
-        if (!p->parent_pid || p->parent_pid == p->pid) {
-            break;
-        }
-        p = get_process(p->parent_pid);
+    rcu_read_lock();
+    for (n = 0; p && !found && n < PROC_COUNT_POLICY; n++) {
+        found = p->tgid == owner;
+        p = p->parent_pid && p->parent_pid != p->pid ? get_process(p->parent_pid) : NULL;
     }
-    return 0;
+    rcu_read_unlock();
+    return found;
 }
 
 /** Append the next alternating ownership event and wake readers and pollers.

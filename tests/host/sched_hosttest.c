@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/proc/balance.c rach2/sys/proc/autogroup.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The interrupt flag, the floating-point saves and the switch of stacks are
@@ -233,6 +234,19 @@ void klog(int level, const char *subsystem, const char *format, ...)
     (void)level;
     (void)subsystem;
     (void)format;
+}
+
+/** The signal state's lock, under which autogroup.c moves a thread; one
+ * thread runs here. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** As `signal_state_lock`. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
 }
 
 /** Privileged: no row here sets an autogroup's nice value. */

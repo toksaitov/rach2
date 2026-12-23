@@ -101,7 +101,8 @@ static int failures;
 /* The model's processes: the caller, and a forked child in another
  * address space. */
 static struct mm caller_mm, child_mm;
-static process_t caller;
+static struct cred caller_cred;
+static process_t caller = {.cred = &caller_cred};
 static fd_entry_t entries[64];
 static int reserved[64];
 static fd_table_t table = {.chunks = {entries}, .cap = 64, .refs = 1, .lock = SPINLOCK_INIT};
@@ -444,7 +445,7 @@ static uint32_t caps_lost;
 /** The caller's capabilities: those of root, less `caps_lost`. */
 int cap_holds(const process_t *p, uint32_t cap)
 {
-    return p->euid == 0 && (cap >= 32u || !(caps_lost & (1u << cap)));
+    return p->cred->euid == 0 && (cap >= 32u || !(caps_lost & (1u << cap)));
 }
 
 /* The clocks: the raw clock, which the kvmclock counts, the real
@@ -3397,10 +3398,10 @@ static void vm_cap_rows(void)
     CHECK(vm_cap(vm, KVM_CAP_VM_DISABLE_NX_HUGE_PAGES, 1) == -EPERM,
           "it needs CAP_SYS_BOOT, before the argument is looked at");
     caps_lost = 0;
-    caller.userns = (struct userns *)&caps_lost;
+    caller_cred.userns = (struct userns *)&caps_lost;
     CHECK(vm_cap(vm, KVM_CAP_VM_DISABLE_NX_HUGE_PAGES, 0) == -EPERM,
           "held in the first user namespace");
-    caller.userns = NULL;
+    caller_cred.userns = NULL;
     CHECK(vm_cap(vm, KVM_CAP_VM_DISABLE_NX_HUGE_PAGES, 1) == -EINVAL,
           "it takes only the argument 0");
     CHECK(vm_cap(vm, KVM_CAP_VM_DISABLE_NX_HUGE_PAGES, 0) == 0 &&

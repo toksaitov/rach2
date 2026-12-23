@@ -6,13 +6,13 @@
 int cap_holds(const process_t *p, uint32_t cap)
 {
     (void)cap;
-    return p->euid == 0;
+    return p->cred->euid == 0;
 }
 
 /** Word `i` of the permitted set: every capability for root. */
 uint32_t cap_word(const process_t *p, uint32_t i)
 {
-    return i < 2 && p->euid == 0 ? CAP_FULL_WORD(i) : 0u;
+    return i < 2 && p->cred->euid == 0 ? CAP_FULL_WORD(i) : 0u;
 }
 
 /** Word `i` of the effective set, the permitted one. */

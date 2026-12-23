@@ -2,20 +2,26 @@
 
 #include "tree.h"
 
+#include "../../arch/arch.h"
 #include "../../component.h"
 #include "../../fs/cgroup2/cgroup2.h"
 #include "../../fs/procfs.h"
 #include "../../fs/synthfs.h"
 #include "../../lib/kerrno.h"
-#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
+#include "../../lib/refcount.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/psi.h"
 #include "../../panic.h"
+#include "../mutex.h"
 #include "../proc_hooks.h"
 #include "../process.h"
 #include "../sched.h"
+#include "../smp.h"
 #include "../tgroup.h"
+#include "../wait_queue.h"
 
 static struct cgroup root;
 static uint64_t next_ino = 2;
@@ -23,6 +29,60 @@ static const struct cgroup_controller *controllers[CGROUP_CONTROLLERS];
 static unsigned int controller_count;
 static struct cgroup *(*namespace_root)(const struct process *);
 static void (*population_notify)(struct cgroup *);
+
+/* The hierarchy's locks (tree.h). */
+static struct mutex cgroup_mutex;
+static struct rwsem cgroup_threadgroup_rwsem;
+static struct spinlock css_set_lock = SPINLOCK_INIT_NAMED("css_set_lock");
+
+/* The groups whose cgroup.events changed since their watchers were told, each
+ * with a reference, under `css_set_lock`; and those whose last reference went,
+ * under `dead_lock`, under which nothing is taken. The hierarchy's thread
+ * (`work_main`) reads both without a lock as a hint. */
+static struct cgroup *volatile changed_groups;
+static struct cgroup *volatile dead_groups;
+static struct spinlock dead_lock = SPINLOCK_INIT_NAMED("cgroup_dead");
+static wait_queue_t work_wq;
+
+void cgroup_lock(void)
+{
+    mutex_lock(&cgroup_mutex);
+}
+
+void cgroup_unlock(void)
+{
+    mutex_unlock(&cgroup_mutex);
+}
+
+void cgroup_change_begin(void)
+{
+    down_read(&cgroup_threadgroup_rwsem);
+}
+
+void cgroup_change_end(void)
+{
+    up_read(&cgroup_threadgroup_rwsem);
+}
+
+void cgroup_attach_lock(void)
+{
+    down_write(&cgroup_threadgroup_rwsem);
+}
+
+void cgroup_attach_unlock(void)
+{
+    up_write(&cgroup_threadgroup_rwsem);
+}
+
+uint32_t css_set_lock_take(void)
+{
+    return spin_lock_irqsave(&css_set_lock);
+}
+
+void css_set_lock_give(uint32_t flags)
+{
+    spin_unlock_irqrestore(&css_set_lock, flags);
+}
 
 int cgroup_name_eq(const char *name, const char *s, size_t len)
 {
@@ -51,33 +111,35 @@ struct cgroup *cgroup_parent(const struct cgroup *group)
     return group->parent;
 }
 
+struct cgroup *cgroup_member_get(const struct process *thread)
+{
+    uint32_t flags = css_set_lock_take();
+    struct cgroup *group = cgroup_member(thread);
+
+    cgroup_get(group);
+    css_set_lock_give(flags);
+    return group;
+}
+
 void cgroup_get(struct cgroup *group)
 {
-    uint32_t flags;
-
     if (group != &root) {
-        flags = kirq_save();
-        group->refs++;
-        kirq_restore(flags);
+        ref_get(&group->refs);
     }
 }
 
-/* The groups with references to drop late. */
-static struct cgroup *late_groups;
-
-void cgroup_put_late(struct cgroup *group)
+void cgroup_put(struct cgroup *group)
 {
     uint32_t flags;
 
-    if (group == &root) {
+    if (group == &root || !ref_put(&group->refs)) {
         return;
     }
-    flags = kirq_save();
-    if (group->late++ == 0) {
-        group->late_next = late_groups;
-        late_groups = group;
-    }
-    kirq_restore(flags);
+    flags = spin_lock_irqsave(&dead_lock);
+    group->dead_next = dead_groups;
+    dead_groups = group;
+    spin_unlock_irqrestore(&dead_lock, flags);
+    wq_wake_all(&work_wq);
 }
 
 /** Drop one controller's state for a group before freeing the group. */
@@ -92,58 +154,113 @@ static void state_drop(struct cgroup *group, unsigned int index)
     group->states[index] = NULL;
 }
 
-/** Drop `count` references to `group`, and return whether the last one
- * went. */
-static int refs_drop(struct cgroup *group, uint32_t count)
+/** Free a group that nothing refers to, its first `states` controllers'
+ * states with it. With the big lock held. */
+static void group_free(struct cgroup *group, unsigned int states)
 {
-    uint32_t flags, left;
-
-    if (group == &root) {
-        return 0;
+    while (states != 0) {
+        state_drop(group, --states);
     }
-    flags = kirq_save();
-    group->refs -= count;
-    left = group->refs;
-    kirq_restore(flags);
-    return left == 0;
+    psi_group_free(group->psi);
+    kfree(group->nodes);
+    kfree(group);
 }
 
-/** Drop `count` references to `group`, and free it with the last, dropping
- * its own reference to its parent in turn. */
-static void refs_put(struct cgroup *group, uint32_t count)
+/** Free the groups whose last reference went, a grace period after they are
+ * found, as Linux's css_release_work_fn and css_free_rwork_fn: each stops
+ * counting as dying in those above it, and drops its reference to its
+ * parent. */
+static void dead_pass(void)
 {
-    while (refs_drop(group, count)) {
-        struct cgroup *parent = group->parent;
-        unsigned int i;
-        struct cgroup *ancestor;
+    struct cgroup *group, *next, *above;
+    uint32_t flags = spin_lock_irqsave(&dead_lock);
 
-        for (ancestor = parent; ancestor; ancestor = ancestor->parent) {
-            ancestor->dying--;
+    group = dead_groups;
+    dead_groups = NULL;
+    spin_unlock_irqrestore(&dead_lock, flags);
+    if (!group) {
+        return;
+    }
+    flags = css_set_lock_take();
+    for (next = group; next; next = next->dead_next) {
+        for (above = next->parent; above; above = above->parent) {
+            above->dying--;
         }
-        for (i = controller_count; i != 0; i--) {
-            state_drop(group, i - 1);
-        }
-        psi_group_free(group->psi);
-        kfree(group->nodes);
-        kfree(group);
-        group = parent;
-        count = 1;
+    }
+    css_set_lock_give(flags);
+    synchronize_rcu();
+    for (; group; group = next) {
+        next = group->dead_next;
+        above = group->parent;
+        group_free(group, controller_count);
+        cgroup_put(above);
     }
 }
 
-void cgroup_put(struct cgroup *group)
+void cgroup_events_mark(struct cgroup *group)
 {
-    while (late_groups) {
-        uint32_t flags = kirq_save();
-        struct cgroup *late = late_groups;
-        uint32_t count = late->late;
-
-        late_groups = late->late_next;
-        late->late = 0;
-        kirq_restore(flags);
-        refs_put(late, count);
+    if (!group->changed) {
+        cgroup_get(group);
+        group->changed = 1;
+        group->changed_next = changed_groups;
+        changed_groups = group;
     }
-    refs_put(group, 1);
+}
+
+/** Tell the watchers of the groups noted so far, with the big lock held. */
+static void events_flush(void)
+{
+    struct cgroup *group;
+    uint32_t flags;
+
+    for (;;) {
+        flags = css_set_lock_take();
+        group = changed_groups;
+        if (group) {
+            changed_groups = group->changed_next;
+            group->changed = 0;
+        }
+        css_set_lock_give(flags);
+        if (!group) {
+            return;
+        }
+        if (population_notify) {
+            population_notify(group);
+        }
+        cgroup_put(group);
+    }
+}
+
+void cgroup_events_tell(void)
+{
+    if (!changed_groups) {
+        return;
+    }
+    if (bkl_held()) {
+        events_flush();
+    } else {
+        wq_wake_all(&work_wq);
+    }
+}
+
+/** Whether the hierarchy's thread has work, read without the locks: the wake
+ * after each addition makes it look again. */
+static int work_due(void *arg)
+{
+    (void)arg;
+    return changed_groups != NULL || dead_groups != NULL;
+}
+
+/** The hierarchy's thread, which holds the big lock but while it sleeps, as
+ * Linux's cgroup_destroy_wq and kernfs_notify's work. */
+static void work_main(void)
+{
+    arch_irq_enable();
+    for (;;) {
+        (void)wq_wait_event_idle(&work_wq, work_due, NULL);
+        events_flush();
+        dead_pass();
+    }
 }
 
 int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group)
@@ -334,6 +451,7 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
 {
     struct cgroup *group;
     unsigned int i;
+    uint32_t flags;
     int rc;
 
     if (parent->removed) {
@@ -354,11 +472,7 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
     for (i = 0; i < controller_count; i++) {
         rc = state_make(group, i);
         if (rc) {
-            while (i != 0) {
-                state_drop(group, --i);
-            }
-            psi_group_free(group->psi);
-            kfree(group);
+            group_free(group, i);
             return rc;
         }
     }
@@ -368,34 +482,51 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out)
     group->next = parent->children;
     parent->children = group;
     *out = group;
+    flags = css_set_lock_take();
     for (; parent; parent = parent->parent) {
         parent->descendants++;
     }
+    css_set_lock_give(flags);
     return 0;
 }
 
 int cgroup_remove(struct cgroup *group)
 {
     struct cgroup **link, *parent;
+    uint32_t flags;
 
-    if (!group->parent || group->threads || group->children) {
+    if (!group->parent || group->children) {
         return -EBUSY;
     }
     if (group->removed) {
         return -ENOENT;
     }
-    link = &group->parent->children;
-    while (*link != group) {
-        link = &(*link)->next;
+    flags = css_set_lock_take();
+    if (group->threads) {
+        css_set_lock_give(flags);
+        return -EBUSY;
     }
-    *link = group->next;
     group->removed = 1;
     for (parent = group->parent; parent; parent = parent->parent) {
         parent->descendants--;
         parent->dying++;
     }
+    css_set_lock_give(flags);
+    link = &group->parent->children;
+    while (*link != group) {
+        link = &(*link)->next;
+    }
+    *link = group->next;
     cgroup_put(group);
     return 0;
+}
+
+void cgroup_rename(struct cgroup *group, const char *name)
+{
+    uint32_t flags = css_set_lock_take();
+
+    k_memcpy(group->name, name, k_strlen(name) + 1);
+    css_set_lock_give(flags);
 }
 
 int cgroup_set_subtree(struct cgroup *group, unsigned int mask)
@@ -425,15 +556,16 @@ void cgroup_set_population_notify(void (*notify)(struct cgroup *group))
     population_notify = notify;
 }
 
-/** Apply a population change up to, excluding, the common ancestor. */
+/** Apply a population change up to, excluding, the common ancestor. Under
+ * `css_set_lock`. */
 static void population_add(struct cgroup *group, struct cgroup *stop, int n)
 {
     for (; group != stop && group != &root; group = group->parent) {
         unsigned int old = group->populated;
 
         group->populated += n;
-        if ((old == 0) != (group->populated == 0) && population_notify) {
-            population_notify(group);
+        if ((old == 0) != (group->populated == 0)) {
+            cgroup_events_mark(group);
         }
     }
 }
@@ -444,7 +576,23 @@ int cgroup_live(const struct process *thread)
            !proc_is_kthread(thread) && thread->pid != 0;
 }
 
-/** Replace a thread's membership while the scheduler cannot charge it. */
+struct process *cgroup_live_thread(const struct process *p)
+{
+    struct process *t;
+
+    rcu_read_lock();
+    tgroup_for_each(t, p->tg)
+    {
+        if (cgroup_live(t)) {
+            break;
+        }
+    }
+    rcu_read_unlock();
+    return t;
+}
+
+/** Replace a thread's membership while the scheduler cannot charge it. Under
+ * `css_set_lock`. */
 static void membership_set(struct process *thread, struct cgroup *group)
 {
     uint32_t irq = sched_lock_take();
@@ -469,15 +617,17 @@ static int may_attach(struct cgroup *from, struct cgroup *to, struct process *th
     return 0;
 }
 
-/** Move and count every live thread of the process in one domain. */
+/** Move and count every live thread of the process in one domain. Under
+ * `css_set_lock`. */
 static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
                                  const struct process *thread)
 {
     struct process *p;
     unsigned int n = 0;
-    uint32_t irq = sched_lock_take();
+    uint32_t flags = tasklist_read_lock(), irq = sched_lock_take();
 
-    for (p = thread->tg->threads; p; p = p->group_link.next) {
+    tgroup_for_each(p, thread->tg)
+    {
         if (cgroup_live(p)) {
             cgroup_get(to);
             p->cgroups = &to->css;
@@ -485,6 +635,7 @@ static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
         }
     }
     sched_lock_give(irq);
+    tasklist_read_unlock(flags);
     if (from != &root) {
         from->threads -= n;
     }
@@ -494,19 +645,29 @@ static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
     return n;
 }
 
-int cgroup_move(struct cgroup *to, struct process *thread)
+struct process *cgroup_live_thread_ref(const struct process *p)
 {
-    struct cgroup *from, *common;
+    struct process *t;
+
+    rcu_read_lock();
+    t = cgroup_live_thread(p);
+    if (t && !ref_get_live(&t->refs)) {
+        t = NULL;
+    }
+    rcu_read_unlock();
+    return t;
+}
+
+/** `cgroup_move` of the process of its live thread `thread`, which the
+ * caller holds. The threads, the counts and the controllers change in one
+ * hold of `css_set_lock`. */
+static int move_process(struct cgroup *to, struct process *thread)
+{
+    struct cgroup *from = cgroup_member(thread), *common;
     unsigned int i, n;
+    uint32_t flags;
     int rc;
 
-    for (thread = thread->tg->threads; thread && !cgroup_live(thread);
-         thread = thread->group_link.next) {
-    }
-    if (!thread) {
-        return -ESRCH;
-    }
-    from = cgroup_member(thread);
     if (to == from) {
         return 0;
     }
@@ -520,8 +681,9 @@ int cgroup_move(struct cgroup *to, struct process *thread)
     if (rc) {
         return rc;
     }
-    n = move_threads(from, to, thread);
     common = cgroup_common(from, to);
+    flags = css_set_lock_take();
+    n = move_threads(from, to, thread);
     population_add(from, common, -(int)n);
     population_add(to, common, (int)n);
     for (i = 0; i < controller_count; i++) {
@@ -529,23 +691,52 @@ int cgroup_move(struct cgroup *to, struct process *thread)
             controllers[i]->attach(from, to, thread);
         }
     }
+    css_set_lock_give(flags);
+    cgroup_events_tell();
     while (n-- != 0) {
         cgroup_put(from);
     }
     return 0;
 }
 
+int cgroup_move(struct cgroup *to, struct process *thread)
+{
+    int rc = -ESRCH;
+
+    thread = cgroup_live_thread_ref(thread);
+    if (thread) {
+        rc = move_process(to, thread);
+        proc_ref_put(thread);
+    }
+    return rc;
+}
+
 int cgroup_fork_into(struct process *child, struct cgroup *dst)
 {
+    uint32_t flags;
+
     if (dst->parent && dst->subtree) {
         return -EBUSY;
     }
     cgroup_get(dst);
+    flags = css_set_lock_take();
     membership_set(child, dst);
+    css_set_lock_give(flags);
     return 0;
 }
 
-/** Undo admission of the first n controllers in reverse order. */
+/** End the admission of a fork: a migration may move its process again, and
+ * the tree change when the child was given a group by descriptor. */
+static void fork_over(void)
+{
+    cgroup_change_end();
+    if (mutex_held(&cgroup_mutex)) {
+        cgroup_unlock();
+    }
+}
+
+/** Undo admission of the first n controllers in reverse order. Under
+ * `css_set_lock`. */
 static void cancel_fork(struct cgroup *group, struct process *child, unsigned int n)
 {
     while (n != 0) {
@@ -557,45 +748,60 @@ static void cancel_fork(struct cgroup *group, struct process *child, unsigned in
     }
 }
 
-/** Reserve the inherited group and ask each controller for admission. */
-static int group_can_fork(struct process *parent, struct process *child, uint32_t flags)
+/** Reserve the inherited group and ask each controller for admission. An
+ * admitted fork keeps migrations out until `group_fork` or
+ * `group_cancel_fork`. */
+static int group_can_fork(struct process *parent, struct process *child, uint32_t clone_flags)
 {
-    struct cgroup *group = cgroup_member(child->cgroups ? child : parent);
+    struct cgroup *group;
     unsigned int i;
+    uint32_t flags;
+    int rc = 0;
 
-    (void)flags;
+    (void)clone_flags;
+    cgroup_change_begin();
+    flags = css_set_lock_take();
+    group = cgroup_member(child->cgroups ? child : parent);
     if (!child->cgroups) {
         cgroup_get(group);
         membership_set(child, group);
     }
-    for (i = 0; i < controller_count; i++) {
+    for (i = 0; i < controller_count && rc == 0; i++) {
         const struct cgroup_controller *c = controllers[i];
-        int rc = c->can_fork ? c->can_fork(group, child) : 0;
 
-        if (rc) {
-            cancel_fork(group, child, i);
-            return rc;
-        }
+        rc = c->can_fork ? c->can_fork(group, child) : 0;
     }
-    return 0;
+    if (rc) {
+        cancel_fork(group, child, i - 1);
+    }
+    css_set_lock_give(flags);
+    if (rc) {
+        fork_over();
+    }
+    return rc;
 }
 
 /** Cancel a successful admission. Release drops the membership reference. */
-static void group_cancel_fork(struct process *parent, struct process *child, uint32_t flags)
+static void group_cancel_fork(struct process *parent, struct process *child, uint32_t clone_flags)
 {
+    uint32_t flags = css_set_lock_take();
+
     (void)parent;
-    (void)flags;
+    (void)clone_flags;
     cancel_fork(cgroup_member(child), child, controller_count);
+    css_set_lock_give(flags);
+    fork_over();
 }
 
 /** Publish a new thread's membership before making it runnable. */
-static void group_fork(struct process *parent, struct process *child, uint32_t flags)
+static void group_fork(struct process *parent, struct process *child, uint32_t clone_flags)
 {
+    uint32_t flags = css_set_lock_take();
     struct cgroup *group = cgroup_member(child);
     unsigned int i;
 
     (void)parent;
-    (void)flags;
+    (void)clone_flags;
     if (group != &root) {
         group->threads++;
         population_add(group, &root, 1);
@@ -605,11 +811,16 @@ static void group_fork(struct process *parent, struct process *child, uint32_t f
             controllers[i]->fork(group, child);
         }
     }
+    css_set_lock_give(flags);
+    fork_over();
+    cgroup_events_tell();
 }
 
-/** Uncount the exiting thread, retaining its group until it is reaped. */
+/** Uncount the exiting thread, retaining its group until it is reaped. No
+ * migration moves it since it began to end (`cgroup_change_begin`). */
 static void group_exit(struct process *thread)
 {
+    uint32_t flags = css_set_lock_take();
     struct cgroup *group = cgroup_member(thread);
     unsigned int i;
 
@@ -622,15 +833,21 @@ static void group_exit(struct process *thread)
         group->threads--;
         population_add(group, &root, -1);
     }
+    css_set_lock_give(flags);
+    cgroup_events_tell();
 }
 
 /** Release the group on reaping a thread or discarding a failed fork. */
 static void group_release(struct process *thread)
 {
-    struct cgroup *group = cgroup_member(thread);
+    struct cgroup *group;
+    uint32_t flags;
 
     if (thread->cgroups) {
+        flags = css_set_lock_take();
+        group = cgroup_member(thread);
         membership_set(thread, NULL);
+        css_set_lock_give(flags);
         cgroup_put(group);
     }
 }
@@ -679,31 +896,25 @@ static const struct proc_hooks hooks = {
     "cgroup",   group_can_fork, group_cancel_fork, group_fork,         NULL,
     group_exit, group_release,  group_charge_time, group_charge_memory};
 
-/** Write the group's path from the reader's cgroup namespace. */
-static int show_cgroup(struct procfs_text *t, int pid)
+/** Write the group's path from the reader's cgroup namespace: that of the
+ * thread `p`, or for a leader of a live thread of its process. */
+static int show_cgroup(struct procfs_text *t, const struct process *p)
 {
-    struct process *p = get_process((uint32_t)pid);
-    char *path;
+    struct process *thread = NULL;
+    char *path = kmalloc(4096);
+    uint32_t flags;
     int rc;
 
-    if (!p) {
-        return -ESRCH;
-    }
-    if (p->pid == p->tgid) {
-        struct process *thread;
-
-        for (thread = p->tg->threads; thread; thread = thread->group_link.next) {
-            if (cgroup_live(thread)) {
-                p = thread;
-                break;
-            }
-        }
-    }
-    path = kmalloc(4096);
     if (!path) {
         return -ENOMEM;
     }
-    rc = cgroup_path(cgroup_member(p), cgroup_ns_root(current_proc), path, 4096);
+    if (p->pid == p->tgid) {
+        thread = cgroup_live_thread_ref(p);
+    }
+    flags = css_set_lock_take();
+    rc = cgroup_path(cgroup_member(thread ? thread : p), cgroup_ns_root(current_proc), path, 4096);
+    css_set_lock_give(flags);
+    proc_ref_put(thread);
     if (!rc) {
         procfs_put_str(t, "0::");
         procfs_put_str(t, path);
@@ -718,10 +929,16 @@ static const struct proc_file_def membership_file = {"cgroup", show_cgroup};
 /** Start the single hierarchy before any controller registers. */
 void cgroup_start(void)
 {
+    mutex_init(&cgroup_mutex, "cgroup_mutex");
+    rwsem_init(&cgroup_threadgroup_rwsem, "cgroup_threadgroup_rwsem");
+    wait_queue_init_named(&work_wq, "cgroup_work_wq");
     root.css.group = &root;
     root.ino = 1;
     if (proc_hooks_register(&hooks) || proc_file_register(&membership_file)) {
         k_panic("cgroup: cannot register process interfaces");
+    }
+    if (!kthread_create("cgroup_destroy", work_main)) {
+        k_panic("cgroup: no thread for cgroup_destroy");
     }
     cgroup2_start();
 }

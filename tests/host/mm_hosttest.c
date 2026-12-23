@@ -8,6 +8,7 @@
  * host-deps: tests/host/compat/vm_iter_host.c rach2/sys/mm/notify.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/tasklist_none.c
  *
  * `mm/mm.c` is included whole, over a model of the paging layer that counts
  * what is freed. A hold, which a /proc/PID/mem descriptor takes, must keep
@@ -53,6 +54,21 @@ static int exe_locks, held_at_lock[4];
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {
     return m->bind_of ? m->bind_of : m;
+}
+
+/** The list the walk over the spaces reads. */
+process_t *proc_list;
+
+/** The model's records stay for its whole run, so none is counted. */
+void proc_ref_get(process_t *p)
+{
+    (void)p;
+}
+
+/** Let go of a record that `proc_ref_get` did not count. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** Count and print a failure when `c` is false. */

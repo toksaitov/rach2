@@ -485,7 +485,8 @@ int mem_oom_dying_in(int (*member)(int group, const void *arg), const void *arg)
 /**
  * Choose a victim as `mem_oom_fault` does among `member`'s processes and end
  * it for `reason`, an OOM_ value, with the big lock held. Returns 2 when one
- * was ended, with its record in `*victim` when `victim` is not NULL, 1 when
+ * was ended, with its record in `*victim` when `victim` is not NULL, which
+ * the big lock keeps, 1 when
  * the pages of an earlier victim among them are still to come back
  * (`mem_oom_dying_in`) or, with a NULL `member`, the shrinkers' `last` gave
  * frames that spare one, and 0 when none may be ended. The kernel log records

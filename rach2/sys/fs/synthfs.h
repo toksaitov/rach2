@@ -678,6 +678,7 @@ int sysctl_register(const struct sysctl_def *def);
  * entry of the table or a directory. */
 const struct sysctl_def *synth_sys_def(int entry);
 
+struct process;
 struct procfs_text;
 
 /*
@@ -687,10 +688,11 @@ struct procfs_text;
  */
 struct proc_file_def {
     const char *name;
-    /* Append the text of the file of the process or thread `pid` to `t`,
-     * with the appenders of procfs.h. Returns 0, or a negative errno that
-     * the open returns. */
-    int (*show)(struct procfs_text *t, int pid);
+    /* Append the text of the file of the process or thread `p` to `t`, with
+     * the appenders of procfs.h. The caller holds `p`, which may have ended,
+     * as Linux's proc_single_show holds the task it gives. Returns 0, or a
+     * negative errno that the open returns. */
+    int (*show)(struct procfs_text *t, const struct process *p);
 };
 
 /* The kinds of the registered files of a process: SYNTH_PROC_REGISTERED and

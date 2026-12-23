@@ -17,8 +17,7 @@ struct process;
  *
  * can_fork: whether `child`, which a fork of `parent` with clone's `flags`
  *   has built but not started, may be made: 0, or -errno, EAGAIN for a
- *   limit of processes, which fails the fork. It may sleep, with the big
- *   lock held.
+ *   limit of processes, which fails the fork. It may sleep.
  * cancel_fork: the fork that can_fork let through failed after all; undo
  *   what can_fork did.
  * fork: the fork succeeds; called before the child joins the scheduler

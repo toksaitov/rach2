@@ -863,7 +863,7 @@ static int walk_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
  * The rule is `vfs_may_access`'s over the attributes the type reports: one
  * identity class is chosen, or the node's POSIX ACL judges, then the DAC
  * capabilities are checked for an inode whose IDs are mapped. The ids are the
- * file-system ones (`proc_fsuid`, `proc_fsgid`); `use_real` judges by the
+ * file-system ones (`cred_fsuid`, `cred_fsgid`); `use_real` judges by the
  * real ids, for access(2). A node of a type without `getattr` is
  * searchable, and so is every directory to the kernel when no process
  * runs. With `mode` given, record the directory mode used for the check.
@@ -917,7 +917,7 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
                    int use_real)
 {
     process_t *p = current_proc;
-    uint32_t uid = use_real ? p->ruid : proc_fsuid(p);
+    uint32_t uid = use_real ? p->cred->ruid : cred_fsuid(p->cred);
     int lazy = want & VFS_MAY_NOT_BLOCK;
     int rc;
 
@@ -965,7 +965,7 @@ static int may_follow_link(struct vfs_mount *mnt, void *dir, const struct vfs_st
     if (!vfs_protected_symlinks || !current_proc) {
         return 0;
     }
-    uid = use_real ? current_proc->ruid : proc_fsuid(current_proc);
+    uid = use_real ? current_proc->cred->ruid : current_fsuid();
     if (lst->uid == uid) {
         return 0;
     }
@@ -1316,8 +1316,7 @@ int vfs_bind_holds(const void *node)
 int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
 {
     void *found;
-    process_t *pr;
-    int is = 0, big;
+    int is, big;
 
     if (!mnt->type->ops->lookup ||
         mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
@@ -1327,11 +1326,7 @@ int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
     if (big) {
         bkl_enter();
     }
-    for (pr = proc_list; pr && !is; pr = pr->next) {
-        is = pr->fs && pr->fs->root_mnt && mount_base(pr->fs->root_mnt) == mount_base(mnt) &&
-             pr->fs->root_node == found;
-    }
-    is = is || bind_rooted_at(mnt, found);
+    is = proc_dir_held(mnt, found, 1) || bind_rooted_at(mnt, found);
     if (big) {
         bkl_exit();
     }
@@ -1724,21 +1719,26 @@ static void walk_hold_drop(struct vfs_ref *r)
 int vfs_walk_holds(const struct vfs_mount *mnt, const void *node)
 {
     const process_t *pr;
-    int i;
+    uint32_t flags;
+    int i, held = 0;
 
     if (path_bufs_hold(mnt, node) || walk_keeps_hold(mnt, node)) {
         return 1;
     }
-    for (pr = proc_list; pr; pr = pr->next) {
-        for (i = 0; i < WALK_HOLDS; i++) {
+    flags = tasklist_read_lock();
+    proc_for_each(pr)
+    {
+        for (i = 0; i < WALK_HOLDS && !held; i++) {
             const struct vfs_ref *r = pr->walk_holds[i];
 
-            if (r && r->mnt && r->node == node && vfs_mount_base(r->mnt) == vfs_mount_base(mnt)) {
-                return 1;
-            }
+            held = r && r->mnt && r->node == node && vfs_mount_base(r->mnt) == vfs_mount_base(mnt);
+        }
+        if (held) {
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 /**
@@ -5018,10 +5018,11 @@ void vfs_bind_trace_init(void)
 static void repoint_one(struct vfs_mount *mnt, const void *from, void *to)
 {
     process_t *pr;
-    uint32_t flags;
+    uint32_t list = tasklist_read_lock(), flags;
     int i;
 
-    for (pr = proc_list; pr; pr = pr->next) {
+    proc_for_each(pr)
+    {
         for (i = 0; i < WALK_HOLDS; i++) {
             struct vfs_ref *r = pr->walk_holds[i];
 
@@ -5034,18 +5035,20 @@ static void repoint_one(struct vfs_mount *mnt, const void *from, void *to)
                 pr->path_node[i] = to;
             }
         }
-        if (!pr->fs) {
-            continue;
+        flags = task_lock(pr);
+        if (pr->fs) {
+            spin_lock(&pr->fs->lock);
+            if (pr->fs->cwd_mnt == mnt && pr->fs->cwd_node == from) {
+                pr->fs->cwd_node = to;
+            }
+            if (pr->fs->root_mnt == mnt && pr->fs->root_node == from) {
+                pr->fs->root_node = to;
+            }
+            spin_unlock(&pr->fs->lock);
         }
-        flags = spin_lock_irqsave(&pr->fs->lock);
-        if (pr->fs->cwd_mnt == mnt && pr->fs->cwd_node == from) {
-            pr->fs->cwd_node = to;
-        }
-        if (pr->fs->root_mnt == mnt && pr->fs->root_node == from) {
-            pr->fs->root_node = to;
-        }
-        spin_unlock_irqrestore(&pr->fs->lock, flags);
+        task_unlock(pr, flags);
     }
+    tasklist_read_unlock(list);
     for (i = 0; i < mount_slots; i++) {
         if (!mounts[i] || mounts[i]->state == VFS_FREE) {
             continue;
@@ -5066,13 +5069,17 @@ static void repoint_one(struct vfs_mount *mnt, const void *from, void *to)
 void vfs_repoint(struct vfs_mount *mnt, const void *from, void *to)
 {
     process_t *pr;
+    uint32_t list;
     int i;
 
     bind_trace(BIND_TRACE_MOVE, from, to);
-    for (pr = proc_list; pr; pr = pr->next) {
-        if (mnt == mounts[0] && pr->fds) {
-            fd_table_repoint(pr->fds, from, to);
+    if (mnt == mounts[0]) {
+        list = tasklist_read_lock();
+        proc_for_each(pr)
+        {
+            fd_table_repoint(pr, from, to);
         }
+        tasklist_read_unlock(list);
     }
     for (i = 0; i < mount_slots; i++) {
         if (mounts[i] && mounts[i]->state != VFS_FREE &&
@@ -10157,22 +10164,28 @@ void vfs_ref_now(struct vfs_ref *ref)
  * (`struct walk_keep`). */
 static int walk_keeps_hold(const struct vfs_mount *mnt, const void *node)
 {
+    uint32_t flags = tasklist_read_lock();
     const process_t *pr;
-    const struct walk_keep *k;
+    const struct walk_keep *k = NULL;
 
-    for (pr = proc_list; pr; pr = pr->next) {
+    proc_for_each(pr)
+    {
         for (k = pr->walk_keeps; k; k = k->next) {
             if (vfs_mount_base(k->mnt) == vfs_mount_base(mnt) && walk_keep_node(k) == node) {
-                return 1;
+                break;
             }
         }
+        if (k) {
+            break;
+        }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return k != NULL;
 }
 
 uint32_t vfs_walk_keep_place(uint32_t pid)
 {
-    const process_t *pr;
+    process_t *pr;
     const struct walk_keep *k = NULL;
     uint32_t place = 0;
     void *node;
@@ -10181,8 +10194,7 @@ uint32_t vfs_walk_keep_place(uint32_t pid)
     if (big) {
         bkl_enter();
     }
-    for (pr = proc_list; pr && pr->pid != pid; pr = pr->next) {
-    }
+    pr = get_process_ref(pid);
     if (pr) {
         k = pr->walk_keeps;
     }
@@ -10195,6 +10207,7 @@ uint32_t vfs_walk_keep_place(uint32_t pid)
         /* A node of a mounted KRFFS is its offset plus 1 (krffsmount.c). */
         place = (uint32_t)(uintptr_t)node;
     }
+    proc_ref_put(pr);
     if (big) {
         bkl_exit();
     }
@@ -11838,14 +11851,32 @@ void vfs_root_copy(struct process *child, const struct process *parent)
     vfs_root_set(child, parent->fs->root_mnt, parent->fs->root_node);
 }
 
-void vfs_root_clear(struct process *p)
+/** Take one more hold on the directory `node` of `mnt`, for another
+ * `fs_struct`; a NULL `mnt` holds nothing. */
+static void hold_copy(struct vfs_mount *mnt, void *node)
 {
-    vfs_root_set(p, 0, 0);
+    if (mnt) {
+        if (mnt->type->ops->hold) {
+            mnt->type->ops->hold(mount_base(mnt), node);
+        }
+        vfs_mount_get(mnt);
+    }
 }
 
-void vfs_cwd_clear(struct process *p)
+void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from)
 {
-    vfs_cwd_set(p, 0, 0);
+    hold_copy(from->cwd_mnt, from->cwd_node);
+    to->cwd_mnt = from->cwd_mnt;
+    to->cwd_node = from->cwd_node;
+    hold_copy(from->root_mnt, from->root_node);
+    to->root_mnt = from->root_mnt;
+    to->root_node = from->root_node;
+}
+
+void vfs_dirs_put(struct fs_struct *fs)
+{
+    hold_release(fs->cwd_mnt, fs->cwd_node);
+    hold_release(fs->root_mnt, fs->root_node);
 }
 
 int vfs_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)

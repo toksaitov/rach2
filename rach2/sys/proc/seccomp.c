@@ -20,6 +20,7 @@
 #include "../lib/kerrno.h"
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../mm/usercopy.h"
 #include "../syscall.h"
@@ -130,16 +131,17 @@ struct sock_filter {
     uint32_t k;
 };
 
-/* One installed filter. A chain is its newest filter, and a filter's
- * `refs` counts the threads whose chain begins at it and each newer filter
- * whose `prev` it is. Every change of the counts and of a thread's chain is
- * made under the big lock: an install, a fork's inheritance, a TSYNC and the
- * reap. A thread reads its own chain without it (`seccomp_check`), as
- * Linux's __seccomp_filter reads current's under no lock: a TSYNC by another
- * thread gives it a chain that holds the one it had (`tsync_blocker`), so
- * no filter it walks is freed before its own reap. */
+/* One installed filter. A chain is its newest filter, and a filter's `refs`
+ * counts the threads whose chain begins at it and each newer filter whose
+ * `prev` it is. A thread's mode and chain change under the signal state's
+ * lock (`signal_state_lock`), as Linux's under siglock: an install, a fork's
+ * inheritance, a TSYNC and the reap. A reader of another thread's chain
+ * takes it too. A thread reads its own chain without it (`seccomp_check`),
+ * as Linux's __seccomp_filter reads current's under no lock: a TSYNC by
+ * another thread gives it a chain that holds the one it had
+ * (`tsync_blocker`), so no filter it walks is freed before its own reap. */
 struct seccomp_filter {
-    uint32_t refs;
+    volatile unsigned int refs;  /* refcount.h */
     struct seccomp_filter *prev; /* the next older filter, NULL for none */
     uint32_t len;
     struct sock_filter insns[1]; /* `len` of them, allocated past the end */
@@ -504,7 +506,7 @@ int seccomp_permit(isr_params_t *tf, uint32_t nr, long *ret)
  * thread or filter refers to. */
 static void chain_put(struct seccomp_filter *f)
 {
-    while (f && --f->refs == 0) {
+    while (f && ref_put(&f->refs)) {
         struct seccomp_filter *prev = f->prev;
 
         kfree(f);
@@ -512,29 +514,41 @@ static void chain_put(struct seccomp_filter *f)
     }
 }
 
+/** The child may have a chain already, from a TSYNC by another thread of
+ * the process since its record was made: the parent has it by then too. */
 void seccomp_inherit(process_t *child, const process_t *parent)
 {
+    uint32_t flags = signal_state_lock();
+    struct seccomp_filter *was = child->seccomp;
+
     child->seccomp_mode = parent->seccomp_mode;
     child->seccomp = parent->seccomp;
     if (child->seccomp) {
-        child->seccomp->refs++;
+        ref_get(&child->seccomp->refs);
     }
+    signal_state_unlock(flags);
+    chain_put(was);
 }
 
 void seccomp_release(process_t *p)
 {
-    chain_put(p->seccomp);
+    uint32_t flags = signal_state_lock();
+    struct seccomp_filter *was = p->seccomp;
+
     p->seccomp = NULL;
+    signal_state_unlock(flags);
+    chain_put(was);
 }
 
 uint32_t seccomp_filter_count(const process_t *p)
 {
+    uint32_t flags = signal_state_lock(), n = 0;
     const struct seccomp_filter *f;
-    uint32_t n = 0;
 
     for (f = p->seccomp; f; f = f->prev) {
         n++;
     }
+    signal_state_unlock(flags);
     return n;
 }
 
@@ -626,14 +640,16 @@ static int chain_has(const struct seccomp_filter *chain, const struct seccomp_fi
 /**
  * For SECCOMP_FILTER_FLAG_TSYNC: the id of a thread of the caller's process
  * that cannot take the caller's chain, one in the strict mode or with a
- * filter the caller lacks; 0 for none.
+ * filter the caller lacks; 0 for none. The caller holds the signal state's
+ * lock.
  */
 static uint32_t tsync_blocker(const process_t *self)
 {
     const process_t *t;
 
-    for (t = proc_list; t; t = t->next) {
-        if (t == self || t->tg != self->tg || t->state == PROC_ZOMBIE) {
+    tgroup_for_each(t, self->tg)
+    {
+        if (t == self || t->state == PROC_ZOMBIE) {
             continue;
         }
         if (t->seccomp_mode == SECCOMP_MODE_STRICT || !chain_has(self->seccomp, t->seccomp)) {
@@ -644,18 +660,22 @@ static uint32_t tsync_blocker(const process_t *self)
 }
 
 /** Give every other thread of the caller's process the caller's chain, its
- * mode, and its no_new_privs when the caller has it set. */
+ * mode, and its no_new_privs when the caller has it set. The caller holds
+ * the signal state's lock. */
 static void tsync_apply(process_t *self)
 {
+    struct seccomp_filter *was;
     process_t *t;
 
-    for (t = proc_list; t; t = t->next) {
-        if (t == self || t->tg != self->tg || t->state == PROC_ZOMBIE) {
+    tgroup_for_each(t, self->tg)
+    {
+        if (t == self || t->state == PROC_ZOMBIE) {
             continue;
         }
-        self->seccomp->refs++;
-        chain_put(t->seccomp);
+        was = t->seccomp;
+        ref_get(&self->seccomp->refs);
         t->seccomp = self->seccomp;
+        chain_put(was);
         t->seccomp_mode = SECCOMP_MODE_FILTER;
         proc_work_set(t, WORK_SECCOMP);
         if (self->no_new_privs) {
@@ -665,36 +685,27 @@ static void tsync_apply(process_t *self)
 }
 
 /**
- * Add the filter at the user address `uprog` to the current thread, with
- * `flags`: a caller without no_new_privs must be privileged, and under
- * TSYNC every thread of the process takes the new chain, unless one cannot,
- * whose id is returned, or -ESRCH with TSYNC_ESRCH. 0; -EINVAL for an
- * unknown flag or a thread in the strict mode, -EACCES without the
- * privilege, -ENOMEM past the instructions of a chain, or an error of
- * `filter_from_user`.
+ * Add the filter `f` to the current thread, and under TSYNC in `flags` give
+ * every thread of the process the new chain, unless one cannot take it. The
+ * caller holds the signal state's lock, so no thread's mode or chain changes
+ * between the checks and the change. 0 with `f` in the chain; or, with `f`
+ * the caller's still, -EINVAL for a thread in the strict mode, -ENOMEM past
+ * the instructions of a chain, or the id of the thread that cannot, which is
+ * -ESRCH with TSYNC_ESRCH.
  */
-static int32_t set_mode_filter(uint32_t flags, uintptr_t uprog)
+static int32_t filter_attach(process_t *self, struct seccomp_filter *f, uint32_t flags)
 {
-    process_t *self = current_proc;
-    struct seccomp_filter *f;
     uint32_t blocker;
-    int32_t err = 0;
 
-    if ((flags & ~SECCOMP_FILTER_FLAGS) != 0 || self->seccomp_mode == SECCOMP_MODE_STRICT) {
+    if (self->seccomp_mode == SECCOMP_MODE_STRICT) {
         return -EINVAL;
     }
-    f = filter_from_user(uprog, &err);
-    if (!f) {
-        return err;
-    }
     if (!chain_fits(self->seccomp, f->len)) {
-        kfree(f);
         return -ENOMEM;
     }
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) {
         blocker = tsync_blocker(self);
         if (blocker != 0) {
-            kfree(f);
             return (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) ? -ESRCH : (int32_t)blocker;
         }
     }
@@ -706,6 +717,37 @@ static int32_t set_mode_filter(uint32_t flags, uintptr_t uprog)
         tsync_apply(self);
     }
     return 0;
+}
+
+/**
+ * Add the filter at the user address `uprog` to the current thread, with
+ * `flags`: a caller without no_new_privs must be privileged, and under
+ * TSYNC every thread of the process takes the new chain (`filter_attach`).
+ * 0; -EINVAL for an unknown flag or a thread in the strict mode, -EACCES
+ * without the privilege, or an error of `filter_from_user` or
+ * `filter_attach`.
+ */
+static int32_t set_mode_filter(uint32_t flags, uintptr_t uprog)
+{
+    process_t *self = current_proc;
+    struct seccomp_filter *f;
+    uint32_t state;
+    int32_t err = 0;
+
+    if ((flags & ~SECCOMP_FILTER_FLAGS) != 0 || self->seccomp_mode == SECCOMP_MODE_STRICT) {
+        return -EINVAL;
+    }
+    f = filter_from_user(uprog, &err);
+    if (!f) {
+        return err;
+    }
+    state = signal_state_lock();
+    err = filter_attach(self, f, flags);
+    signal_state_unlock(state);
+    if (err != 0) {
+        kfree(f);
+    }
+    return err;
 }
 
 /** Whether `action` is one the filters may return. */
@@ -727,13 +769,18 @@ static int action_available(uint32_t action)
 
 int32_t seccomp_prctl_set(uint32_t mode, uintptr_t prog)
 {
+    uint32_t flags;
+    int refused;
+
     if (mode == SECCOMP_MODE_STRICT) {
-        if (current_proc->seccomp_mode == SECCOMP_MODE_FILTER) {
-            return -EINVAL;
+        flags = signal_state_lock();
+        refused = current_proc->seccomp_mode == SECCOMP_MODE_FILTER;
+        if (!refused) {
+            current_proc->seccomp_mode = SECCOMP_MODE_STRICT;
+            proc_work_set(current_proc, WORK_SECCOMP);
         }
-        current_proc->seccomp_mode = SECCOMP_MODE_STRICT;
-        proc_work_set(current_proc, WORK_SECCOMP);
-        return 0;
+        signal_state_unlock(flags);
+        return refused ? -EINVAL : 0;
     }
     if (mode == SECCOMP_MODE_FILTER) {
         return set_mode_filter(0, prog);

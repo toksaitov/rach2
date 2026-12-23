@@ -338,7 +338,7 @@ int fuse_may_access(struct vfs_mount *mnt, void *node, int want, int use_real)
     if (rc != 0) {
         return rc;
     }
-    uid = use_real ? current_proc->ruid : proc_fsuid(current_proc);
+    uid = use_real ? current_proc->cred->ruid : current_fsuid();
     if (uid != st.uid && (st.mode & 0070u)) {
         rc = fuse_check_acl(mnt, node, want, use_real);
         if (rc == -EACCES) {

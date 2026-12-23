@@ -15,6 +15,8 @@
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/swap_none.c tests/host/compat/reclaim_none.c
  * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/dir_held_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:
@@ -297,7 +299,9 @@ int park_resume(void);
 int park_active(void);
 void park(void);
 
-static process_t proc, other, third;
+static struct cred own_cred, other_cred;
+static process_t proc = {.cred = &own_cred}, other = {.cred = &other_cred},
+                 third = {.cred = &other_cred};
 static fd_table_t files;
 /* A hold map as wide as the model's tables grow: the kernel's record with
  * room for its words after it. */
@@ -2926,12 +2930,6 @@ int procfs_open_ns(int pid, int kind, int flags)
 /** No row's mount is nsfs, so no namespace is held through it. */
 const struct vfs_type vfs_nsfs_type = {.name = "nsfs", .ops = &model_type_ops};
 
-/** Nothing: the model's namespaces are the first ones. */
-void ns_get(struct ns_common *c)
-{
-    (void)c;
-}
-
 /** NULL: the model has no file of a namespace. */
 struct ns_common *nsfs_node_ns(void *node)
 {
@@ -3187,6 +3185,18 @@ int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
 process_t *get_process(uint32_t pid)
 {
     return pid == proc.pid ? &proc : NULL;
+}
+
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** Fail the row: no row looks up a process of /proc. */
@@ -3690,7 +3700,7 @@ static void truncation(void)
         proc.fds = &files;
         proc.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
         check(fd_table_init(proc.fds) == 0, "initialize descriptor table");
-        proc.euid = 1;
+        own_cred.euid = 1;
         opens = releases = refs = leaves = dropped = truncates = attrs = relocate = 0;
         open_error = mode == 1 ? -ENOMEM : 0;
         truncate_error = mode == 2 ? -EIO : 0;
@@ -3735,7 +3745,7 @@ static void row_begin(void)
     check(fd_table_init(proc.fds) == 0, "initialize descriptor table");
     files.refs = 1;
     fd_table_join(&files, &proc);
-    proc.euid = 1;
+    own_cred.euid = 1;
     opens = releases = refs = leaves = dropped = truncates = attrs = relocate = 0;
     open_error = truncate_error = getattr_error = 0;
     locking = 1;
@@ -3778,7 +3788,7 @@ static void row_end(void)
 static void root_row_begin(void)
 {
     row_begin();
-    proc.euid = 0;
+    own_cred.euid = 0;
     proc_list = &proc;
     krffs_fs = &root_fs;
     root_fs.node = &root_dir;
@@ -3960,7 +3970,7 @@ static void mkdir_row_begin(int mounted)
     k_memset(&row_fs, 0, sizeof(row_fs));
     row_fs.umask = 027;
     proc.fs = &row_fs;
-    proc.egid = 5;
+    own_cred.egid = 5;
     mkdir_row = 1;
 }
 
@@ -3969,7 +3979,7 @@ static void mkdir_row_end(void)
 {
     mkdir_row = 0;
     proc.fs = 0;
-    proc.egid = 0;
+    own_cred.egid = 0;
     root_row_end();
 }
 
@@ -4248,7 +4258,7 @@ static void attrs_after_move(void)
 
     for (round = 0; round < 2; round++) {
         row_begin();
-        proc.euid = 0;
+        own_cred.euid = 0;
         mount.type = &locked_type;
         attr_row = 1;
         waiting = write_moves;
@@ -4282,7 +4292,7 @@ static void stats_after_move(void)
 
     for (round = 0; round < 4; round++) {
         row_begin();
-        proc.euid = 0;
+        own_cred.euid = 0;
         mount.type = &locked_type;
         waiting = write_moves;
         if (round == 0) {
@@ -4436,14 +4446,14 @@ static void read_only_order(void)
     int fd;
 
     row_begin();
-    proc.ruid = 1;
+    own_cred.ruid = 1;
     attr_row = 1;
     fd = model_open();
     e = fd < 0 ? NULL : fd_get(proc.fds, fd);
     check(e != NULL, "a descriptor for the read-only rows");
     if (!e) {
         attr_row = 0;
-        proc.ruid = 0;
+        own_cred.ruid = 0;
         row_end();
         return;
     }
@@ -4491,7 +4501,7 @@ static void read_only_order(void)
           "on a writable mount the same changes are EPERM");
     ro_mode = 0;
     attr_row = 0;
-    proc.ruid = 0;
+    own_cred.ruid = 0;
     row_end();
 }
 
@@ -4605,7 +4615,7 @@ static void times_after_move(void)
 
     for (round = 0; round < 2; round++) {
         row_begin();
-        proc.euid = 0;
+        own_cred.euid = 0;
         mount.type = &locked_type;
         attr_row = 1;
         if (round == 0) {
@@ -4653,7 +4663,7 @@ static void open_last_slot(void)
     int fd;
 
     row_begin();
-    proc.euid = 0;
+    own_cred.euid = 0;
     proc.rlim[RLIM_NOFILE].cur = 4;
     other.rlim[RLIM_NOFILE].cur = 4;
     share_files(&other);
@@ -6400,7 +6410,7 @@ static void pr_row_end(const char *what)
 {
     fl_log[0] = '\0';
     fl_row_end("", what);
-    proc.egid = 0;
+    own_cred.egid = 0;
 }
 
 /**
@@ -6414,8 +6424,8 @@ static int32_t pr_link(uint32_t mode, uint32_t uid, uint32_t euid)
     int32_t rc;
 
     fl_row_begin();
-    proc.euid = euid;
-    proc.egid = euid;
+    own_cred.euid = euid;
+    own_cred.egid = euid;
     fl_mode[FL_X] = mode;
     fl_uid[FL_X] = uid;
     rc = do_link("/fl/a/x", "/fl/b/y", 0, 0, 0);
@@ -6467,8 +6477,8 @@ static int32_t pr_create(uint32_t dmode, uint32_t duid, uint32_t mode, uint32_t 
     int32_t rc;
 
     fl_row_begin();
-    proc.euid = euid;
-    proc.egid = euid;
+    own_cred.euid = euid;
+    own_cred.egid = euid;
     fl_mode[FL_B] = dmode;
     fl_uid[FL_B] = duid;
     fl_mode[FL_W] = mode;
@@ -6560,7 +6570,7 @@ static void held_fd_directory(void)
     int handled;
     struct open_file ofd = {0};
 
-    proc.euid = 9;
+    own_cred.euid = 9;
     entry.type = FD_TYPE_SYNTH_DIR;
     entry.priv = &sd;
     sd.kind = VNODE_PROC_FD_DIR;
@@ -6658,7 +6668,7 @@ static void departed_proc_open(void)
                   !__builtin_strcmp(buf, "/proc/7/ns/..") && openat2_dir(fd, buf, &outside) == 0,
               "both at walks keep the departed descriptor as their anchor");
         proc_root.kind = VNODE_PROC_PID;
-        check(proc_fd_open_from(&link, &proc, entry, 0) == -ESRCH,
+        check(proc_fd_open_from(&link, entry, 0) == -ESRCH,
               "a proc link reopen checks read permission on its original inode");
         check(root_check(&ref) == -ESRCH && cred_access_ref(&ref, CRED_R, 0) == -ESRCH,
               "root and inode checks use the permission hook");
@@ -6687,7 +6697,7 @@ static void covered_cwd(void)
 
     row_begin();
     mount.type = &cover;
-    proc.ruid = 1;
+    own_cred.ruid = 1;
     proc.fs = &row_fs;
     row_fs.cwd_mnt = &cwd_proc;
     row_fs.cwd_node = (void *)&proc_root;
@@ -6738,7 +6748,7 @@ static void covered_cwd(void)
     mount.type = &mounted_type;
     ro_mode = 0;
     attr_row = 0;
-    proc.ruid = 0;
+    own_cred.ruid = 0;
     row_end();
 }
 
@@ -6776,21 +6786,21 @@ static void open_permission_order(void)
 /** Directory search and file execution use their respective DAC rules. */
 static void dac_capabilities(void)
 {
-    uint32_t uid = proc.euid;
+    uint32_t uid = own_cred.euid;
 
-    proc.euid = 0;
-    proc.caps_own = 1;
-    proc.cap_prm[0] = proc.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
+    own_cred.euid = 0;
+    own_cred.caps_own = 1;
+    own_cred.cap_prm[0] = own_cred.cap_eff[0] = 1u << CAP_DAC_READ_SEARCH;
     check(cred_access_bits(12, 13, S_IFDIR, CRED_X, 0) == 0 &&
               cred_access_bits(12, 13, S_IFDIR, CRED_W, 0) == -EACCES &&
               cred_access_bits(12, 13, S_IFREG | 0100u, CRED_X, 0) == -EACCES,
           "READ_SEARCH searches a directory but grants neither writes nor file execution");
-    proc.cap_prm[0] = proc.cap_eff[0] = 1u << CAP_DAC_OVERRIDE;
+    own_cred.cap_prm[0] = own_cred.cap_eff[0] = 1u << CAP_DAC_OVERRIDE;
     check(cred_access_bits(12, 13, S_IFREG, CRED_X, 0) == -EACCES &&
               cred_access_bits(12, 13, S_IFREG | 0100u, CRED_X, 0) == 0,
           "DAC_OVERRIDE executes files with at least one execute bit");
-    proc.euid = uid;
-    proc.caps_own = 0;
+    own_cred.euid = uid;
+    own_cred.caps_own = 0;
 }
 
 /* The device policy of `mknod_policy_row`: what it answers, how often it was
@@ -6824,10 +6834,10 @@ int devfs_check(int block, uint32_t major, uint32_t minor, unsigned access)
  */
 static void mknod_policy_row(void)
 {
-    uint32_t uid = proc.euid, dev = (4000u << 8) | (70000u & 0xFFu) | ((70000u & ~0xFFu) << 12);
+    uint32_t uid = own_cred.euid, dev = (4000u << 8) | (70000u & 0xFFu) | ((70000u & ~0xFFu) << 12);
 
-    proc.euid = 0;
-    proc.caps_own = 0;
+    own_cred.euid = 0;
+    own_cred.caps_own = 0;
     check(mknod_policy(S_IFCHR, dev) == 0 && policy.asked == 1 && !policy.block &&
               policy.major == 4000 && policy.minor == 70000 && policy.access == DEVFS_ACC_MKNOD,
           "mknod asks the policy for the device's number and the right to make it");
@@ -6838,11 +6848,11 @@ static void mknod_policy_row(void)
     check(mknod_policy(S_IFIFO, 0x801) == 0 && mknod_policy(0, 0x801) == 0 &&
               mknod_policy(S_IFCHR, 0) == 0 && policy.asked == 2,
           "a FIFO, a file and an overlay's whiteout ask no policy");
-    proc.euid = 1000;
+    own_cred.euid = 1000;
     check(mknod_policy(S_IFCHR, 0x103) == -EPERM && policy.asked == 2 &&
               mknod_policy(S_IFCHR, 0) == 0,
           "a caller who is not root makes a whiteout alone");
-    proc.euid = uid;
+    own_cred.euid = uid;
     policy.answer = 0;
 }
 

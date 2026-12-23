@@ -44,7 +44,7 @@
 /* What every namespace has: its references, its inode number in nsfs, its
  * kind, and the user namespace that owns it, NULL for the first. */
 struct ns_common {
-    uint32_t refs;
+    volatile unsigned int refs; /* refcount.h */
     uint32_t inum;
     uint32_t kind;
     struct userns *owner;
@@ -99,6 +99,12 @@ struct userns {
 /* The first user namespace's max_mnt before it is first read. */
 #define NS_LIMIT_UNSET (-1)
 
+/*
+ * A PID namespace. `last`, `reaper`, `allocated` and `adding` change under
+ * the list lock (`tasklist_write_lock`), as every number of a process does.
+ * Its memory goes a grace period after its last reference, so whoever finds
+ * a process in a read section of RCU may read the namespace it is in.
+ */
 struct pidns {
     struct ns_common c;
     struct pidns *parent;
@@ -115,6 +121,7 @@ struct pidns {
     /* PID allocation is open, as Linux's PIDNS_ADDING, even before init
      * is published; cleared at init's death or the last PID's release. */
     int adding;
+    struct rcu_head rcu; /* for its free (`ns_put`) */
 };
 
 struct mntns {
@@ -172,7 +179,7 @@ struct cgroupns {
  * the processes that inherit them and changed by a copy, as Linux's nsproxy
  * is: `pid_children` is the PID namespace its next children are made in. */
 struct nsset {
-    uint32_t refs;
+    volatile unsigned int refs; /* refcount.h */
     struct mntns *mnt;
     struct netns *net;
     struct utsns *uts;
@@ -191,7 +198,8 @@ extern struct ipcns init_ipcns;
 extern struct cgroupns init_cgroupns;
 
 /** The namespaces of `p`, the first of their kinds where `p` has none of
- * its own. */
+ * its own. The user namespace of another thread is good while the caller,
+ * in a read section of RCU, sleeps nowhere (`proc_cred`). */
 struct userns *proc_userns(const process_t *p);
 struct pidns *proc_pidns(const process_t *p);
 struct mntns *proc_mntns(const process_t *p);
@@ -335,12 +343,19 @@ uint32_t pid_seen_of(const process_t *p);
  * first PID namespace. */
 uint32_t pid_named(uint32_t pid);
 
-/** The process or thread the current process names `pid`, as `pid_named`
- * finds it, or NULL for none it can see. No `pid` names the idle process,
- * whose kernel id 0 is also `pid_named`'s answer for none, so 0 gives NULL. */
+/** The process or thread the current process names `pid`, or NULL for none
+ * it can see. No `pid` names the idle process, so 0 gives NULL. The caller
+ * holds the list lock or is in a read section of RCU, and the record stays
+ * while it does (`get_process`); `proc_named_ref` serves any other. */
 process_t *proc_named(uint32_t pid);
 
-/** pid_seen for the viewer `viewer` in place of the current process. */
+/** The process or thread the current process names `pid`, as `proc_named`
+ * finds it, with a reference the caller drops with `proc_ref_put`, as Linux's
+ * find_get_task_by_vpid gives it (`get_process_ref`). */
+process_t *proc_named_ref(uint32_t pid);
+
+/** pid_seen for the viewer `viewer` in place of the current process, a record
+ * the caller keeps. */
 uint32_t pid_seen_by(const process_t *viewer, uint32_t kid);
 
 /*
@@ -358,7 +373,7 @@ struct pid_nums {
 /** Make `*n` the numbers of the id `kid`, a record's or those a group or a
  * session keeps of a reaped one (`pid_seen`), and drop those `*n` had; none
  * for 0, an id in the first namespace, or one with no numbers. The caller
- * holds the big lock. */
+ * holds the lock of whoever has `*n`. */
 void pid_nums_set(struct pid_nums *n, uint32_t kid);
 
 /** The number of `kid` whose numbers are `*n` as the current process sees
@@ -403,7 +418,7 @@ int32_t pidns_set_last_pid(int32_t pid);
 int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags);
 
 /** Commit `child`'s PID namespace numbers after fork's other failure
- * points, with the big lock held and no sleep before the child starts.
+ * points, with no sleep before the child starts, under the list lock.
  * Recheck that each enclosing namespace still admits PIDs, then publish the
  * first child as reaper and unkillable, as Linux 6.12.115's copy_process
  * does (kernel/fork.c:2571-2583, 2601-2604). 0, or -ENOMEM with nothing
@@ -411,12 +426,17 @@ int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags);
 int32_t ns_fork_commit(process_t *child);
 
 /** Release a failed fork's allocated PIDs just before freeing `child`,
- * with the big lock held and no intervening sleep. The last PID's release
+ * under the list lock and with no intervening sleep. The last PID's release
  * closes allocation, as Linux 6.12.115's free_pid does after a failed first
  * fork (kernel/pid.c:143-155). Only a failure inside ns_number resets the
  * first-number cursor, as alloc_pid does (kernel/pid.c:301-303); files and
  * directories are copied before ns_fork, so their failure allocates no PID. */
 void ns_fork_abort(process_t *child);
+
+/** Free the numbers of `p`, which has just left the indexes, in the PID
+ * namespaces it is in, or keep them while a group or a session has its ID.
+ * The caller holds the list lock to write, since the hold in which `p` left. */
+void ns_ids_release(process_t *p);
 
 /** Drop `p`'s references to its namespaces, at the end of its record. */
 void ns_release(process_t *p);
@@ -444,24 +464,17 @@ void ns_release(process_t *p);
 uint32_t cap_word(const process_t *p, uint32_t i);
 
 /** Word `i` of `p`'s effective set, as `cap_word` gives the permitted one,
- * and `proc_cap_eff` in the first user namespace. */
+ * and `cred_cap_eff` in the first user namespace. */
 uint32_t cap_eff_word(const process_t *p, uint32_t i);
 
 /** Whether `p` holds the capability `cap`, 0 to CAP_LAST_CAP, in its
  * effective set (`cap_eff_word`), in its own user namespace. */
 int cap_holds(const process_t *p, uint32_t cap);
 
-/** Store `p`'s permitted and effective sets as `cap_word` and
+/** Store the permitted and effective sets of the copy `c` as `cap_word` and
  * `cap_eff_word` give them, and set `caps_own`, before a call changes them;
- * nothing for a thread whose sets are stored already. */
-void cap_own(process_t *p);
-
-/** Give `p` every capability in its user namespace, whatever its ids there,
- * permitted, effective and bounding, empty inheritable and ambient sets and
- * no securebits, as making or joining one does on Linux's
- * `set_cred_user_ns`, and so a new credential identity
- * (`proc_cred_commit`). */
-void ns_caps_fill(process_t *p);
+ * nothing for credentials whose sets are stored already. */
+void cap_own(struct cred *c);
 
 /**
  * unshare(2) takes the flags. CLONE_NEWUSER gives the caller, which must be

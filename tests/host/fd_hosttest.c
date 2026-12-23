@@ -11,6 +11,7 @@
  * host-deps: rach2/sys/lib/rcu.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/cred.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -pthread
  *
@@ -373,6 +374,18 @@ uint32_t kirq_save(void)
 
 /** Restore nothing: `kirq_save` masked nothing. */
 void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The signal state's lock, which nothing contends in the model. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `signal_state_lock` took nothing. */
+void signal_state_unlock(uint32_t flags)
 {
     (void)flags;
 }
@@ -838,14 +851,12 @@ static void shared_closes(void)
     fd_slot(second->fds, fd)->type = FD_TYPE_CONSOLE;
     ofd = fd_slot(second->fds, fd)->ofd;
     current_proc = first;
-    check(!fd_get(first->fds, fd) && fd_peek(first->fds, fd, &copy, 0) == -EBADF &&
-              fd_next_open(first->fds, fd) == -1 &&
-              fd_close_claim(first->fds, fd, &claimed) == -EBADF,
+    check(!fd_get(first->fds, fd) && fd_peek(first, fd, &copy, 0) == -EBADF &&
+              fd_next_open(first, fd) == -1 && fd_close_claim(first->fds, fd, &claimed) == -EBADF,
           "a reservation is no descriptor until it is published");
     fd_install(second->fds, fd);
-    check(fd_peek(first->fds, fd, &copy, FD_PEEK_REF) == 0 && copy.ofd == ofd &&
-              ofd->refcount == 2 && fd_next_open(first->fds, 0) == FD_STDIN &&
-              fd_next_open(first->fds, fd) == fd,
+    check(fd_peek(first, fd, &copy, FD_PEEK_REF) == 0 && copy.ofd == ofd && ofd->refcount == 2 &&
+              fd_next_open(first, 0) == FD_STDIN && fd_next_open(first, fd) == fd,
           "a published descriptor is found, and a copy holds its description");
     fd_ofd_unref(copy.ofd);
     check(fd_close_claim(first->fds, fd, &claimed) == 0 && claimed == fd_slot(first->fds, fd) &&
@@ -853,7 +864,7 @@ static void shared_closes(void)
                   FD_FLAG_CLOSING,
           "a close of a descriptor another sharer's call holds marks it closing");
     check(!fd_get(first->fds, fd) && fd_close_claim(first->fds, fd, &claimed) == -EBADF &&
-              fd_peek(first->fds, fd, &copy, 0) == -EBADF,
+              fd_peek(first, fd, &copy, 0) == -EBADF,
           "no lookup, copy or second close passes a closing descriptor");
     current_proc = second;
     check(fd_holds_claim(0, &claimed) == -1 && second->fd_holding == 0,

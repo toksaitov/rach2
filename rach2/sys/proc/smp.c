@@ -2846,6 +2846,7 @@ static process_t *smp_idle_task(int cpu)
         return NULL;
     }
     k_memset(stack, 0, KERNEL_STACK_SIZE);
+    spin_lock_init(&p->alloc_lock, "alloc_lock");
     p->kernel_stack = (uintptr_t)stack + KERNEL_STACK_SIZE;
     p->state = PROC_RUNNING;
     k_memcpy(p->comm, "idle", 5);
@@ -2854,11 +2855,11 @@ static process_t *smp_idle_task(int cpu)
         p->sigacts = proc_idle->sigacts;
         p->fs = proc_idle->fs;
         p->fds = proc_idle->fds;
-        p->userns = proc_idle->userns;
         p->pidns = proc_idle->pidns;
         p->nsset = proc_idle->nsset;
         k_memcpy(p->rlim, proc_idle->rlim, sizeof(p->rlim));
     }
+    p->cred = cred_get(proc_idle ? proc_idle->cred : &init_cred);
     p->waiter.proc = p;
     p->cpu = cpu;
     p->affinity = (uint64_t)1 << cpu;

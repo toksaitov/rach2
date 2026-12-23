@@ -122,22 +122,19 @@ static long pvm_local_total(struct pvm_vec *v, unsigned long cnt)
 }
 
 /**
- * Whether the caller may reach the memory of `t`, as Linux's mm_access with
- * PTRACE_MODE_ATTACH_REALCREDS allows it: its own address space, its own
+ * Whether the caller may reach the memory `mm` of `t`, as Linux's mm_access
+ * with PTRACE_MODE_ATTACH_REALCREDS allows it: its own address space, its own
  * thread group, a caller holding CAP_SYS_PTRACE, or a caller whose real user
  * and group IDs are each of `t`'s three, with `t` dumpable and permitted no
- * capability the caller's permitted set lacks (`proc_caps_cover`).
+ * capability the caller's permitted set lacks (`proc_cred_covers`).
  */
-static int pvm_may_access(const process_t *t)
+static int pvm_may_access(const process_t *t, const struct mm *mm)
 {
-    if (t->mm == current_proc->mm || t->tg == current_proc->tg ||
+    if (mm == current_proc->mm || t->tg == current_proc->tg ||
         proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid && t->mm->dumpable &&
-           proc_caps_cover(current_proc, t, 0);
+    return proc_cred_covers(t, 0) && mm->dumpable;
 }
 
 /**
@@ -273,17 +270,17 @@ static long process_vm_rw(isr_params_t *params, int write)
         kfree(r);
         return rc;
     }
-    t = proc_named((uint32_t)SC_ARG(params, 0));
-    mm = t ? t->mm : NULL;
+    t = proc_named_ref((uint32_t)SC_ARG(params, 0));
+    mm = t ? proc_get_mm(t) : NULL;
     if (!mm) {
         rc = -ESRCH;
-    } else if (!pvm_may_access(t)) {
+    } else if (!pvm_may_access(t, mm)) {
         rc = -EPERM;
     } else {
-        mm_get(mm);
         rc = pvm_copy(mm, l, lcnt, r, rcnt, write);
-        mm_put(mm);
     }
+    proc_ref_put(t);
+    mm_put(mm);
     kfree(l);
     kfree(r);
     return rc;
@@ -307,23 +304,20 @@ long sys_process_vm_writev(isr_params_t *params)
 #define PMADV_COLLAPSE 25
 
 /**
- * Whether the caller may read the memory of `t`, as Linux's mm_access with
- * PTRACE_MODE_READ_FSCREDS allows it: its own address space or thread
+ * Whether the caller may read the memory `mm` of `t`, as Linux's mm_access
+ * with PTRACE_MODE_READ_FSCREDS allows it: its own address space or thread
  * group, a caller holding CAP_SYS_PTRACE, or a caller whose file system
  * user and group IDs are each of `t`'s three, with `t` dumpable and
  * permitted no capability the caller's effective set lacks
- * (`proc_caps_cover`). Yama's rule binds an attach alone, not this.
+ * (`proc_cred_covers`). Yama's rule binds an attach alone, not this.
  */
-static int pvm_may_read(const process_t *t)
+static int pvm_may_read(const process_t *t, const struct mm *mm)
 {
-    if (t->mm == current_proc->mm || t->tg == current_proc->tg ||
+    if (mm == current_proc->mm || t->tg == current_proc->tg ||
         proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
-    return proc_fsuid(current_proc) == t->ruid && proc_fsuid(current_proc) == t->euid &&
-           proc_fsuid(current_proc) == t->suid && proc_fsgid(current_proc) == t->rgid &&
-           proc_fsgid(current_proc) == t->egid && proc_fsgid(current_proc) == t->sgid &&
-           t->mm->dumpable && proc_caps_cover(current_proc, t, 1);
+    return proc_cred_covers(t, 1) && mm->dumpable;
 }
 
 /**
@@ -359,11 +353,43 @@ static long pvm_advise(struct mm *mm, uintptr_t start, uintptr_t len, uint32_t a
     return rc;
 }
 
+/** The address space `sys_process_madvise` may give the advice `advice`: the
+ * one of `t`, a thread or NULL, held in `*mm` until `mm_put`, and 0, or
+ * NULL and the call's error. */
+static long pvm_advised(process_t *t, uint32_t advice, struct mm **mm)
+{
+    long rc = 0;
+
+    *mm = NULL;
+    t = pidfd_process(t);
+    if (!t) {
+        return -ESRCH;
+    }
+    if (advice != PMADV_WILLNEED && advice != PMADV_COLD && advice != PMADV_PAGEOUT &&
+        advice != PMADV_COLLAPSE) {
+        return -EINVAL;
+    }
+    *mm = proc_get_mm(t);
+    if (!*mm) {
+        return -ESRCH;
+    }
+    if (!pvm_may_read(t, *mm)) {
+        rc = -EACCES;
+    } else if (*mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
+        rc = -EPERM;
+    }
+    if (rc != 0) {
+        mm_put(*mm);
+        *mm = NULL;
+    }
+    return rc;
+}
+
 /**
  * Advise the `cnt` buffers of `v` in order until one fails, and answer the
- * bytes advised, or the failure when none were. The space is held until the
- * last buffer, since the wait for its regions' lock may outlast the process
- * it was found in.
+ * bytes advised, or the failure when none were. The caller holds the space,
+ * since the wait for its regions' lock may outlast the process it was found
+ * in.
  */
 static long pvm_advise_all(struct mm *mm, const struct pvm_vec *v, unsigned long cnt,
                            uint32_t advice)
@@ -371,14 +397,12 @@ static long pvm_advise_all(struct mm *mm, const struct pvm_vec *v, unsigned long
     unsigned long i;
     long rc = 0, done = 0;
 
-    mm_get(mm);
     for (i = 0; rc == 0 && i < cnt; i++) {
         rc = pvm_advise(mm, v[i].base, v[i].len, advice);
         if (rc == 0) {
             done += (long)v[i].len;
         }
     }
-    mm_put(mm);
     return done > 0 ? done : rc;
 }
 
@@ -400,7 +424,7 @@ long sys_process_madvise(isr_params_t *params)
     unsigned long cnt = SC_ARG(params, 2);
     uint32_t advice = (uint32_t)SC_ARG(params, 3);
     process_t *t;
-    struct mm *mm;
+    struct mm *mm = NULL;
     long rc;
 
     if ((uint32_t)SC_ARG(params, 4) != 0) {
@@ -416,25 +440,13 @@ long sys_process_madvise(isr_params_t *params)
     }
     rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
     if (rc == 0) {
-        t = pidfd_process(t);
-    }
-    if (rc == 0 && !t) {
-        rc = -ESRCH;
-    } else if (rc == 0 && advice != PMADV_WILLNEED && advice != PMADV_COLD &&
-               advice != PMADV_PAGEOUT && advice != PMADV_COLLAPSE) {
-        rc = -EINVAL;
-    }
-    mm = rc == 0 && t ? t->mm : NULL;
-    if (rc == 0 && !mm) {
-        rc = -ESRCH;
-    } else if (rc == 0 && !pvm_may_read(t)) {
-        rc = -EACCES;
-    } else if (rc == 0 && mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
-        rc = -EPERM;
+        rc = pvm_advised(t, advice, &mm);
+        proc_ref_put(t);
     }
     if (rc == 0) {
         rc = pvm_advise_all(mm, v, cnt, advice);
     }
+    mm_put(mm);
     kfree(v);
     return rc;
 }
@@ -445,7 +457,7 @@ long sys_process_madvise(isr_params_t *params)
  * pending SIGKILL also counts, as Linux's complete_signal makes it fatal to
  * the group; during exec only the exec'ing thread's does, since the
  * SIGKILLs exec posts to the other threads end them without ending the
- * process. */
+ * process. The caller holds the list lock. */
 static int pvm_dying(const struct tgroup *tg)
 {
     const process_t *p;
@@ -456,13 +468,68 @@ static int pvm_dying(const struct tgroup *tg)
     if (tg->exiting || (tg->pending & KSIG_BIT(SIGKILL))) {
         return 1;
     }
-    for (p = proc_list; p; p = p->next) {
-        if (p->tg == tg && (!tg->exec_task || p == tg->exec_task) &&
-            (p->sig_pending & KSIG_BIT(SIGKILL))) {
+    tgroup_for_each(p, tg)
+    {
+        if ((!tg->exec_task || p == tg->exec_task) && (p->sig_pending & KSIG_BIT(SIGKILL))) {
             return 1;
         }
     }
     return 0;
+}
+
+/** Whether a process other than `tg` has the address space `mm` and is not
+ * dying (`pvm_dying`). The caller holds the list lock. */
+static int pvm_shared_alive(const struct mm *mm, const struct tgroup *tg)
+{
+    const process_t *p;
+
+    proc_for_each(p)
+    {
+        if (p->mm == mm && p->tg != tg && p->state != PROC_ZOMBIE && !pvm_dying(p->tg)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** `sys_process_mrelease` of the process of the thread `t`, NULL for none,
+ * which the caller holds. */
+static long pvm_release(process_t *t)
+{
+    const process_t *p;
+    struct mm *mm = NULL;
+    uint32_t flags;
+    int32_t rc;
+    int dying = 0;
+
+    t = pidfd_process(t);
+    if (!t) {
+        return -ESRCH;
+    }
+    flags = tasklist_read_lock();
+    tgroup_for_each(p, t->tg)
+    {
+        mm = p->state != PROC_ZOMBIE ? proc_get_mm(p) : NULL;
+        if (mm) {
+            break;
+        }
+    }
+    if (mm && !mm->reaped) {
+        dying = pvm_dying(t->tg) && !pvm_shared_alive(mm, t->tg);
+    }
+    tasklist_read_unlock(flags);
+    if (!mm) {
+        return -ESRCH;
+    }
+    rc = dying || mm->reaped ? 0 : -EINVAL;
+    if (dying) {
+        (void)mem_oom_reap(mm, 0);
+    }
+    mm_put(mm);
+    if (dying) {
+        vm_file_reap();
+    }
+    return rc;
 }
 
 /**
@@ -477,42 +544,16 @@ static int pvm_dying(const struct tgroup *tg)
  */
 long sys_process_mrelease(isr_params_t *params)
 {
-    const process_t *p;
     process_t *t;
-    struct mm *mm = NULL;
-    int32_t rc;
-    int dying;
+    long rc;
 
     if ((uint32_t)SC_ARG(params, 1) != 0) {
         return -EINVAL;
     }
     rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
-    if (rc != 0) {
-        return rc;
+    if (rc == 0) {
+        rc = pvm_release(t);
+        proc_ref_put(t);
     }
-    t = pidfd_process(t);
-    for (p = proc_list; t && p && !mm; p = p->next) {
-        if (p->tg == t->tg && p->state != PROC_ZOMBIE) {
-            mm = p->mm;
-        }
-    }
-    if (!mm) {
-        return -ESRCH;
-    }
-    dying = !mm->reaped && pvm_dying(t->tg);
-    for (p = proc_list; dying && p; p = p->next) {
-        if (p->mm == mm && p->tg != t->tg && p->state != PROC_ZOMBIE && !pvm_dying(p->tg)) {
-            dying = 0;
-        }
-    }
-    if (!dying) {
-        return mm->reaped ? 0 : -EINVAL;
-    }
-    if (!mm_get_live(mm)) {
-        return 0;
-    }
-    (void)mem_oom_reap(mm, 0);
-    mm_put(mm);
-    vm_file_reap();
-    return 0;
+    return rc;
 }

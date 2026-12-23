@@ -378,19 +378,19 @@ static int cg2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_
 {
     struct cgroup *parent = ((struct cgroup_node *)(dir ? dir : mnt->root))->group;
     struct cgroup *child;
-    int rc;
+    int rc = -EEXIST;
 
-    if (find_file(parent, name) || find_child(parent, name)) {
-        return -EEXIST;
+    cgroup_lock();
+    if (!find_file(parent, name) && !find_child(parent, name)) {
+        rc = cgroup_create(parent, name, &child);
+        if (!rc) {
+            rc = make_nodes(child, mode & 07777u, current_fsuid(), current_fsgid());
+            if (rc) {
+                (void)cgroup_remove(child);
+            }
+        }
     }
-    rc = cgroup_create(parent, name, &child);
-    if (rc) {
-        return rc;
-    }
-    rc = make_nodes(child, mode & 07777u, proc_fsuid(current_proc), proc_fsgid(current_proc));
-    if (rc) {
-        (void)cgroup_remove(child);
-    }
+    cgroup_unlock();
     return rc;
 }
 
@@ -401,14 +401,19 @@ static void files_gone(struct cgroup *group);
 static int cg2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct cgroup *parent = ((struct cgroup_node *)(dir ? dir : mnt->root))->group;
-    struct cgroup *child = find_child(parent, name);
+    struct cgroup *child;
     int rc;
 
+    cgroup_lock();
+    child = find_child(parent, name);
     if (!child) {
-        return find_file(parent, name) ? -ENOTDIR : -ENOENT;
+        rc = find_file(parent, name) ? -ENOTDIR : -ENOENT;
+        cgroup_unlock();
+        return rc;
     }
     cgroup_get(child);
     rc = cgroup_remove(child);
+    cgroup_unlock();
     if (!rc) {
         files_gone(child);
     }
@@ -416,24 +421,35 @@ static int cg2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     return rc;
 }
 
-/** Rename a group within its parent. Moving the hierarchy is prohibited. */
-static int cg2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-                      const char *newname)
+/** `cg2_rename` within the directory of `parent`, under `cgroup_mutex`. */
+static int rename_child(struct cgroup *parent, const char *oldname, const char *newname)
 {
-    struct cgroup *parent = ((struct cgroup_node *)(olddir ? olddir : mnt->root))->group;
     struct cgroup *child = find_child(parent, oldname);
 
-    if ((olddir ? olddir : mnt->root) != (newdir ? newdir : mnt->root)) {
-        return -EXDEV;
-    }
     if (!child) {
         return -EPERM;
     }
     if (find_file(parent, newname) || find_child(parent, newname)) {
         return -EEXIST;
     }
-    k_memcpy(child->name, newname, k_strlen(newname) + 1);
+    cgroup_rename(child, newname);
     return 0;
+}
+
+/** Rename a group within its parent. Moving the hierarchy is prohibited. */
+static int cg2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
+                      const char *newname)
+{
+    struct cgroup *parent = ((struct cgroup_node *)(olddir ? olddir : mnt->root))->group;
+    int rc;
+
+    if ((olddir ? olddir : mnt->root) != (newdir ? newdir : mnt->root)) {
+        return -EXDEV;
+    }
+    cgroup_lock();
+    rc = rename_child(parent, oldname, newname);
+    cgroup_unlock();
+    return rc;
 }
 
 /** Return the cgroup path relative to the mount root. */
@@ -558,7 +574,8 @@ static void files_gone(struct cgroup *group)
     }
 }
 
-int cgroup_clone_into(struct process *child, int fd)
+/** `cgroup_clone_into` under `cgroup_mutex`. */
+static int clone_into(struct process *child, int fd)
 {
     fd_entry_t *entry = fd_get(current_proc->fds, fd);
     struct cgroup_node *node;
@@ -589,9 +606,16 @@ int cgroup_clone_into(struct process *child, int fd)
     return cgroup_fork_into(child, node->group);
 }
 
-void cgroup2_events_changed(struct cgroup *group)
+int cgroup_clone_into(struct process *child, int fd)
 {
-    population_changed(group);
+    int rc;
+
+    cgroup_lock();
+    rc = clone_into(child, fd);
+    if (rc) {
+        cgroup_unlock();
+    }
+    return rc;
 }
 
 void cgroup2_file_changed(struct cgroup *group, const struct cgroup_file *file)

@@ -12,6 +12,8 @@
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -365,6 +367,18 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
     return n / d;
 }
 
+/** The model's records stay for its whole run, so none is counted. */
+void proc_ref_get(process_t *p)
+{
+    (void)p;
+}
+
+/** Let go of a record that `proc_ref_get` did not count. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /** NULL: no row looks a process up by its id. */
 process_t *get_process(uint32_t pid)
 {
@@ -674,7 +688,7 @@ static void shrinker_rows(void)
     uint32_t n, i;
     size_t before, batch;
 
-    proc_a.euid = 1000;
+    proc_a_cred.euid = 1000;
     sh1.s.shrink = shrink;
     sh2.s.shrink = shrink;
     mem_shrinker_register(&sh1.s);
@@ -735,7 +749,7 @@ static void shrinker_rows(void)
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
-    proc_a.euid = 0;
+    proc_a_cred.euid = 0;
 }
 
 /** The protection keys are off in the host test, as on a processor without

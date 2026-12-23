@@ -34,6 +34,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "lib/rcu.h"
 #include "timer.h"
 #include "vdso.h"
 #include "fs/fd.h"
@@ -636,6 +637,7 @@ enum kclock_kind {
 struct kclock {
     enum kclock_kind kind;
     process_t *proc;
+    process_t *held; /* `proc` where the clock holds it (`clock_drop`), or NULL */
     int user_only;
     int thread; /* a CPU clock of the thread `proc`, not of its process */
 };
@@ -651,13 +653,15 @@ struct kclock {
  * @return 0, or -EINVAL for an id this kernel does not have: 8 and above, a
  *         descriptor's clock, a process clock named by an id that is not a
  *         process's, and a CPU clock of no such process or of another
- *         process's thread.
+ *         process's thread. A clock found holds its process until
+ *         `clock_drop`.
  */
 static int32_t clock_resolve(int32_t clk, struct kclock *out)
 {
     uint32_t id;
 
     out->proc = current_proc;
+    out->held = NULL;
     out->user_only = 0;
     out->thread = 0;
     switch (clk) {
@@ -697,12 +701,19 @@ static int32_t clock_resolve(int32_t clk, struct kclock *out)
     if (id == 0) {
         return 0;
     }
-    out->proc = get_process(id);
+    out->proc = out->held = get_process_ref(id);
     if (!out->proc || (out->thread && out->proc->tg != current_proc->tg) ||
         (!out->thread && out->proc->pid != out->proc->tgid)) {
+        proc_ref_put(out->held);
         return -EINVAL;
     }
     return 0;
+}
+
+/** Let go of the process of the clock `c`, which `clock_resolve` found. */
+static void clock_drop(const struct kclock *c)
+{
+    proc_ref_put(c->held);
 }
 
 /** A CPU clock's reading in ticks: the thread's own, or every thread's of
@@ -804,7 +815,11 @@ int32_t clock_cpu_target(int32_t clk, struct tgroup **tg, uint32_t *id, uint64_t
 {
     struct kclock c;
 
-    if (clock_resolve(clk, &c) != 0 || c.kind != KCLOCK_CPU) {
+    if (clock_resolve(clk, &c) != 0) {
+        return -EINVAL;
+    }
+    if (c.kind != KCLOCK_CPU) {
+        clock_drop(&c);
         return -EINVAL;
     }
     *tg = c.proc->tg;
@@ -813,23 +828,29 @@ int32_t clock_cpu_target(int32_t clk, struct tgroup **tg, uint32_t *id, uint64_t
     *serial = c.proc->serial;
     *thread = c.thread;
     *user_only = c.user_only;
+    clock_drop(&c);
     return 0;
 }
 
 int32_t clock_cpu_sample(const struct tgroup *tg, uint32_t id, uint64_t serial, int thread,
                          int user_only, uint64_t *ns)
 {
-    const process_t *p = get_process(id);
-    uint64_t user, sys;
+    const process_t *p;
+    uint64_t user = 0, sys = 0;
+    int found;
 
-    if (!p || p->tg != tg || (thread ? p->serial != serial : p != tg->leader)) {
-        return -ESRCH;
-    }
-    if (thread) {
+    rcu_read_lock();
+    p = get_process(id);
+    found = p && p->tg == tg && (thread ? p->serial == serial : p == tg->leader);
+    if (found && thread) {
         user = p->utime;
         sys = p->stime;
-    } else {
+    } else if (found) {
         tgroup_cpu_time_locked(tg, &user, &sys);
+    }
+    rcu_read_unlock();
+    if (!found) {
+        return -ESRCH;
     }
     *ns = (user_only ? user : user + sys) * (uint64_t)TICK_NS;
     return 0;
@@ -857,6 +878,7 @@ static int32_t clock_get(int32_t clk, struct kernel_timespec64 *out)
     rc = clock_resolve(clk, &c);
     if (rc == 0) {
         clock_read(&c, out);
+        clock_drop(&c);
     }
     syscall_relock_end(relock);
     return rc;
@@ -935,6 +957,7 @@ long sys_clock_getres_time64(isr_params_t *params)
     }
     t.tv_sec = 0;
     t.tv_nsec = clock_res_ns(&c);
+    clock_drop(&c);
     if (SC_ARG(params, 1) && copy_to_user((void __user *)SC_ARG(params, 1), &t, sizeof(t)) != 0) {
         return -EFAULT;
     }
@@ -1304,6 +1327,7 @@ long sys_clock_getres(isr_params_t *params)
     }
     res.tv_sec = 0;
     res.tv_nsec = clock_res_ns(&c);
+    clock_drop(&c);
     if (ures && copy_to_user(ures, &res, sizeof(res)) != 0) {
         return -EFAULT;
     }
@@ -1815,11 +1839,12 @@ static int32_t sleep_until_cpu(int32_t clk, uint64_t due, int rem)
 
         if (clock_resolve(clk, &c) == 0) {
             now = clock_cpu_ticks(&c);
-            if (now >= due) {
-                return 0;
-            }
             if (c.proc->tg != current_proc->tg || current_proc->tg->live > 1) {
                 wait = 1;
+            }
+            clock_drop(&c);
+            if (now >= due) {
+                return 0;
             }
         }
         rc = sleep_until(tick_count() + wait, 0, "do_cpu_nanosleep");
@@ -1941,6 +1966,7 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     int absolute = (flags & TIMER_ABSTIME) != 0;
     struct kernel_timespec late;
     struct kclock c;
+    uint64_t now;
     int32_t rc;
 
     if (clk > CLOCK_BOOTTIME) {
@@ -1963,15 +1989,14 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     if (rc != 0) {
         return rc;
     }
+    now = c.kind == KCLOCK_CPU && !absolute ? clock_cpu_ticks(&c) : 0;
+    clock_drop(&c);
     sleep_begin(absolute ? 0 : urem, wide);
     if (c.kind == KCLOCK_CPU) {
-        uint64_t due = timespec_ticks(req);
-
-        if (absolute) {
-            rc = sleep_until_cpu(clk, due, 0);
-        } else {
-            return sleep_cpu_for(clk, due + clock_cpu_ticks(&c));
+        if (!absolute) {
+            return sleep_cpu_for(clk, timespec_ticks(req) + now);
         }
+        rc = sleep_until_cpu(clk, timespec_ticks(req), 0);
     } else if (!absolute) {
         return sleep_for(req);
     } else {
@@ -2303,32 +2328,36 @@ long sys_getrandom(isr_params_t *params)
 int pgrp_in_session(int pgid, int sid)
 {
     const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    int found = 0;
 
-    for (p = proc_list; p; p = p->next) {
-        if ((int)p->pgid == pgid && (int)p->sid == sid) {
-            return 1;
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
+        if ((int)p->sid == sid) {
+            found = 1;
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return found;
 }
 
 /** Whether a thread, process group or session still holds the kernel PID
  * `pid`, zombies included, as Linux's find_vpid finds a number until its
  * last task detaches. A terminal's foreground group alone does not hold
- * the number in that lookup. The caller holds the big kernel lock. */
+ * the number in that lookup. */
 static int tty_pid_exists(uint32_t pid)
 {
-    const process_t *p;
+    uint32_t flags;
+    int held;
 
     if (!pid) {
         return 0;
     }
-    for (p = proc_list; p; p = p->next) {
-        if (p->pid == pid || p->tgid == pid || p->pgid == pid || p->sid == pid) {
-            return 1;
-        }
-    }
-    return 0;
+    flags = tasklist_read_lock();
+    held = get_process(pid) != NULL || proc_group_held(pid, 1, 1);
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 /** The session of a group, or of the thread whose PID is `pid` if no group
@@ -2336,20 +2365,22 @@ static int tty_pid_exists(uint32_t pid)
  * the group's lifetime of the id in `*serial` (`pgrp_serial` in process.h):
  * the group's, or the thread's process's own serial, which a group it
  * later leads takes, as Linux keeps the struct pid of that thread. Returns
- * zero when neither exists. The caller holds the big kernel lock. */
+ * zero when neither exists. */
 static uint32_t tty_pgrp_session(uint32_t pid, uint64_t *serial)
 {
-    const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    const process_t *p = proc_group_member(pid, NULL);
+    uint32_t sid;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->pgid == pid) {
-            *serial = p->pgrp_serial;
-            return p->sid;
-        }
+    if (p) {
+        *serial = p->pgrp_serial;
+    } else {
+        p = get_process(pid);
+        *serial = p ? p->tg->serial : 0;
     }
-    p = get_process(pid);
-    *serial = p ? p->tg->serial : 0;
-    return p ? p->sid : 0;
+    sid = p ? p->sid : 0;
+    tasklist_read_unlock(flags);
+    return sid;
 }
 
 /* The termios2 of TCGETS2 and the TCSETS2 family: the kernel termios, then
@@ -3058,7 +3089,7 @@ long sys_vhangup(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    if (current_proc->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
+    if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
         return -EPERM;
     }
     t = tty_session_tty((int)current_proc->sid);
@@ -3378,17 +3409,9 @@ long sys_sysinfo(isr_params_t *params)
     uint32_t avg[3];
     struct swap_counts swap;
     uint64_t ram, bytes;
-    int n = 0;
 
     if (!SC_ARG(params, 0)) {
         return -EFAULT;
-    }
-    {
-        const process_t *p;
-
-        for (p = proc_list; p; p = p->next) {
-            n++;
-        }
     }
     k_memset(&u, 0, sizeof(u));
     u.si.uptime = (long)tick_div(tick_count(), TICK_HZ, NULL);
@@ -3409,7 +3432,7 @@ long sys_sysinfo(isr_params_t *params)
     u.si.bufferram = (unsigned long)((uint64_t)bcache_resident() * (PAGE_SIZE / u.si.mem_unit));
     u.si.totalswap = (unsigned long)(swap.total * (PAGE_SIZE / u.si.mem_unit));
     u.si.freeswap = (unsigned long)(swap.free * (PAGE_SIZE / u.si.mem_unit));
-    u.si.procs = (uint16_t)n;
+    u.si.procs = (uint16_t)proc_records();
     u.si.pad = 0;
     u.si.totalhigh = 0;
     u.si.freehigh = 0;

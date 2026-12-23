@@ -96,7 +96,8 @@ extern int strcmp(const char *a, const char *b);
 extern long kheap_host_blocks;
 extern unsigned long kheap_host_largest;
 
-static process_t proc;
+static struct cred own_cred;
+static process_t proc = {.cred = &own_cred};
 static int udp_answer; /* what `udp_tx` answers */
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 
@@ -585,6 +586,18 @@ process_t *get_process(uint32_t pid)
         return &proc;
     }
     return pid == 9 ? &other : NULL;
+}
+
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** TIOCLINUX's blank, which no row reaches. */

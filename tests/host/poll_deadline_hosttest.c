@@ -87,6 +87,17 @@ volatile uint64_t kernel_ticks;
  * back its time left; no thread runs in the model. */
 struct percpu cpu_table[NR_CPUS];
 
+/** Set the `n` bytes at `dst` to `value`. */
+void *k_memset(void *dst, int value, size_t n)
+{
+    unsigned char *d = dst;
+
+    while (n-- > 0) {
+        *d++ = (unsigned char)value;
+    }
+    return dst;
+}
+
 /** Copy `n` bytes to user memory, the host's own in the model; 0. */
 int copy_to_user(void __user *dst, const void *src, size_t n)
 {

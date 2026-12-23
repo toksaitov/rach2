@@ -65,7 +65,8 @@ static void (*lock_waiter)(void);
 static int lock_waits;
 /* The model's takes of the big lock, which the calls run without. */
 static int bkl_depth;
-static process_t writing_thread;
+static struct cred writing_cred;
+static process_t writing_thread = {.cred = &writing_cred};
 /* Its address space, which the copies ask for and never read. */
 static struct mm model_mm;
 /* Waits that end -EINTR before `wait_action` runs, which a row sets; a wait

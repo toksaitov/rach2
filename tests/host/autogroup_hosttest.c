@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/lib/kctypes.c rach2/sys/tick.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The rows run threads on modeled processors whose clocks only the rows
@@ -59,6 +60,25 @@ void sched_lock_give(uint32_t flags)
 {
     (void)flags;
     lock_depth--;
+}
+
+/* The depth of the signal state's lock, which the model only counts. */
+static int state_depth;
+
+/** The signal state's lock, which keeps the groups of the threads; taken
+ * before sched_lock and never under it. */
+uint32_t signal_state_lock(void)
+{
+    CHECK(lock_depth == 0, "the signal state's lock is taken before sched_lock");
+    state_depth++;
+    return 0;
+}
+
+/** Let the signal state's lock go. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
+    state_depth--;
 }
 
 /** Record the processors a group change asks to select again. */
@@ -131,7 +151,8 @@ static void setup(unsigned int ncpus)
 }
 
 /** Make thread `i` of thread group `g`, on processor `cpu`, nice `nice`,
- * linked on the process list; the first thread of a group leads it. */
+ * linked on the process list and its group's; the first thread of a group
+ * leads it. */
 static process_t *thread_new(int i, int g, int cpu, int nice)
 {
     process_t *p = &threads[i];
@@ -144,6 +165,8 @@ static process_t *thread_new(int i, int g, int cpu, int nice)
         groups[g].refs = 1;
     }
     groups[g].live++;
+    p->group_link.next = groups[g].threads;
+    groups[g].threads = p;
     p->state = PROC_READY;
     p->cpu = cpu;
     p->nice = nice;
@@ -157,9 +180,9 @@ static process_t *thread_new(int i, int g, int cpu, int nice)
  * is its own `parent`, takes its entity from `forker`. */
 static void thread_start(process_t *p, process_t *parent)
 {
+    autogroup_fork(p, parent);
     lock_depth++;
     model_clock(p->cpu);
-    autogroup_fork(p, parent);
     fair_fork(p, parent == p ? &forker : parent);
     fair_set_task_rq(p, p->cpu);
     fair_reweight(p);
@@ -337,7 +360,8 @@ static void row_setsid_threads(void)
     kicks = 0;
     autogroup_setsid(running[0] ? running[0] : &threads[0]);
     first = groups[0].autogroup;
-    CHECK(first != NULL && first->refs == 1, "setsid gives the thread group a group");
+    CHECK(first != NULL && first->refs == 3,
+          "setsid gives the thread group a group, which it and its two live threads hold");
     tg = first ? first->tg : NULL;
     CHECK(tg && threads[0].sched_task_group == tg && threads[1].sched_task_group == tg,
           "both live threads join the group");
@@ -348,7 +372,6 @@ static void row_setsid_threads(void)
     CHECK(threads[2].sched_task_group == NULL && threads[2].se.cfs_rq == &fair_rqs[0].cfs,
           "a thread that has begun to end stays in the root group");
     CHECK(threads[3].se.cfs_rq == &fair_rqs[0].cfs, "another process stays in the root group");
-    CHECK(first && first->members == 2, "the group counts its two threads");
     if (tg && running[0] && running[0]->sched_task_group == tg) {
         CHECK(tg->cfs_rq[0]->curr == &running[0]->se && fair_rqs[0].cfs.curr == tg->se[0],
               "the running thread and its group's entity are current");
@@ -479,7 +502,7 @@ static void row_clone_fails(void)
     groups[0].live--;
     autogroup_setsid(&threads[0]);
     ag = groups[0].autogroup;
-    CHECK(ag && ag->members == 1 && threads[1].sched_task_group == NULL,
+    CHECK(ag && ag->refs == 2 && threads[1].sched_task_group == NULL,
           "setsid leaves out a thread a clone still builds");
     /* the clone fails, and its record goes with no exit */
     proc_list = threads[1].next;

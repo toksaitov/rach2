@@ -183,6 +183,9 @@ void tty_console_thread_start(void);
  * caller holds; a `pgid` of 0 posts nothing. */
 void tty_signal_group(int pgid, uint64_t serial, int signo);
 
+/** `tty_signal_group` for a caller that holds the list lock. */
+void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
+
 /**
  * Set `t`'s session and foreground group, the group `pgid` of the lifetime
  * `serial`, together, with interrupts off, so the console's interrupt-side

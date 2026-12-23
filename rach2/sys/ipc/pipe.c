@@ -142,7 +142,7 @@ static pipe_t *pipe_alloc(void)
         return NULL;
     }
     p->in_use = 1;
-    p->user = current_proc ? current_proc->ruid : 0;
+    p->user = current_proc ? current_proc->cred->ruid : 0;
     p->read_open = 1;
     p->write_open = 1;
     p->files = 2;
@@ -785,7 +785,7 @@ static void pipe_sigpipe(void)
     k_memset(&info, 0, sizeof(info));
     info.code = SI_USER;
     info.pid = current_proc->tgid;
-    info.uid = current_proc->ruid;
+    info.uid = current_proc->cred->ruid;
     if (big) {
         bkl_enter();
     }

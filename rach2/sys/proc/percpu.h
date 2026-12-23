@@ -146,6 +146,7 @@ struct percpu {
     struct lockdep_held lockdep_spin;
     struct lockdep_held lockdep_sleep;
     unsigned int lockdep_busy;
+    /* The read sections of RCU it is in, and where the outermost began. */
     unsigned int lockdep_rcu;
     uintptr_t lockdep_rcu_ip;
 #endif

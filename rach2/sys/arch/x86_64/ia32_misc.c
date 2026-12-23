@@ -188,7 +188,7 @@ long compat_sys_getresgid16(isr_params_t *params)
 long compat_sys_getgroups16(isr_params_t *params)
 {
     int32_t size = (int32_t)SC_ARG(params, 0);
-    uint32_t n = current_proc->ngroups;
+    uint32_t n = current_proc->cred->ngroups;
     uint32_t *groups;
     uint16_t g;
     long rc;

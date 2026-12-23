@@ -791,7 +791,7 @@ static int32_t inotify_open(uint32_t flags)
     if (flags & ~(uint32_t)(IN_NONBLOCK | IN_CLOEXEC)) {
         return -EINVAL;
     }
-    if ((int32_t)user_instances(current_proc->ruid) >= inotify_max_user_instances) {
+    if ((int32_t)user_instances(current_proc->cred->ruid) >= inotify_max_user_instances) {
         return -EMFILE;
     }
     in = kzalloc(sizeof(*in));
@@ -801,7 +801,7 @@ static int32_t inotify_open(uint32_t flags)
     in->anon.name = "inotify";
     wait_queue_init(&in->wq);
     in->next_wd = 1;
-    in->uid = current_proc->ruid;
+    in->uid = current_proc->cred->ruid;
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
         kfree(in);

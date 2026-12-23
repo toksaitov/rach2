@@ -6,6 +6,7 @@
 #include "../krffs.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstd.h"
+#include "../../lib/refcount.h"
 #include "../../mm/psi.h"
 #include "../../proc/controllers/controllers.h"
 #include "../../proc/ns.h"
@@ -59,30 +60,21 @@ static void text_num(struct read_text *out, uint64_t n)
     text_put(out, buf + i);
 }
 
-/** Return the first live thread of a process, or NULL after its last exit. */
-static struct process *live_thread(const struct process *p)
-{
-    struct process *t;
-
-    for (t = p->tg->threads; t; t = t->group_link.next) {
-        if (cgroup_live(t)) {
-            return t;
-        }
-    }
-    return NULL;
-}
-
 /** Generate a process or thread view using the reader's PID namespace. */
 static void members(struct read_text *out, const struct cgroup *group, int threads)
 {
     struct process *p, *t;
-    uint32_t id;
+    uint32_t id, flags = tasklist_read_lock();
 
-    for (p = proc_list; p && out->left; p = p->next) {
+    proc_for_each(p)
+    {
+        if (!out->left) {
+            break;
+        }
         if (threads) {
             t = cgroup_live(p) ? p : NULL;
         } else {
-            t = signal_process_target(p) ? live_thread(p) : NULL;
+            t = signal_process_target(p) ? cgroup_live_thread(p) : NULL;
         }
         if (!t || cgroup_member(t) != group) {
             continue;
@@ -92,6 +84,7 @@ static void members(struct read_text *out, const struct cgroup *group, int threa
             text_num(out, id);
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 /** Generate the space-separated names in a controller mask. */
@@ -212,39 +205,49 @@ int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup
 static int may_manage(const struct process *target)
 {
     const struct process *t;
-    uint32_t uid = proc_fsuid(current_proc);
+    uint32_t uid = current_fsuid();
 
     if (proc_privileged(current_proc)) {
         return 1;
     }
-    for (t = target->tg->threads; t; t = t->group_link.next) {
-        if (cgroup_live(t) && uid != t->ruid && uid != t->suid) {
-            return 0;
+    rcu_read_lock();
+    tgroup_for_each(t, target->tg)
+    {
+        if (cgroup_live(t) && uid != proc_cred(t)->ruid && uid != proc_cred(t)->suid) {
+            break;
         }
     }
-    return 1;
+    rcu_read_unlock();
+    return t == NULL;
 }
 
-/** Resolve and move a process, or check a thread write within its domain. */
-static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
+/** The live thread a write of `id` to the membership file `node` names, the
+ * caller for 0: the thread itself for a file of threads, and a live thread of
+ * its process for one of processes; with a reference the caller drops, as
+ * Linux's cgroup_procs_write_start gives one, or NULL. */
+static struct process *migrated(const struct cgroup_node *node, uint32_t id)
 {
-    struct cgroup *source, *dst = node->group;
     struct process *p;
-    long long id;
-    int rc;
 
-    if (k_strtoll(buf, len, &id) || id < 0 || id >= PID_MAX_LIMIT) {
-        return -EINVAL;
-    }
-    p = id ? proc_named((uint32_t)id) : current_proc;
+    rcu_read_lock();
+    p = id ? proc_named(id) : current_proc;
     if (p && node->file == CG2_PROCS) {
-        p = live_thread(p);
+        p = cgroup_live_thread(p);
     }
-    if (!p || !cgroup_live(p)) {
-        return -ESRCH;
+    if (p && (!cgroup_live(p) || !ref_get_live(&p->refs))) {
+        p = NULL;
     }
-    source = cgroup_member(p);
-    rc = cgroup2_may_move(mnt, source, dst);
+    rcu_read_unlock();
+    return p;
+}
+
+/** Move the process of `p`, or check a thread write within its domain, for a
+ * write to `node`. The caller holds `p`. */
+static int migrate_thread(struct vfs_mount *mnt, struct cgroup_node *node, struct process *p)
+{
+    struct cgroup *source = cgroup_member(p), *dst = node->group;
+    int rc = cgroup2_may_move(mnt, source, dst);
+
     if (rc) {
         return rc;
     }
@@ -255,6 +258,28 @@ static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *
         return source == dst ? 0 : -EOPNOTSUPP;
     }
     return cgroup_move(dst, p);
+}
+
+/** Resolve the process or the thread the `len` bytes at `buf` name, and move
+ * it (`migrate_thread`), while no thread of it is made or begins to end.
+ * Under `cgroup_mutex`. */
+static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
+{
+    struct process *p;
+    long long id;
+    int rc = -ESRCH;
+
+    if (k_strtoll(buf, len, &id) || id < 0 || id >= PID_MAX_LIMIT) {
+        return -EINVAL;
+    }
+    cgroup_attach_lock();
+    p = migrated(node, (uint32_t)id);
+    if (p) {
+        rc = migrate_thread(mnt, node, p);
+        proc_ref_put(p);
+    }
+    cgroup_attach_unlock();
+    return rc;
 }
 
 /** Return the controller bit for a name, or zero for an unknown name. */
@@ -363,7 +388,7 @@ static struct process *kill_target(struct cgroup *group, struct process *p)
 {
     p = signal_process_target(p);
     if (p) {
-        p = live_thread(p);
+        p = cgroup_live_thread(p);
     }
     return p && cgroup_contains(group, cgroup_member(p)) ? p : NULL;
 }
@@ -373,23 +398,49 @@ static int kill_subtree(struct cgroup *group, const char *buf, uint32_t len)
 {
     struct process *p, *t;
     long long value;
+    uint32_t flags;
+    int rc = 0;
 
     if (k_strtoll(buf, len, &value) || value != 1) {
         return -EINVAL;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         t = kill_target(group, p);
         if (t && !may_manage(t)) {
-            return -EACCES;
+            rc = -EACCES;
+            break;
         }
     }
-    for (p = proc_list; p; p = p->next) {
-        t = kill_target(group, p);
-        if (t) {
-            signal_post(t, SIGKILL);
+    if (rc == 0) {
+        proc_for_each(p)
+        {
+            t = kill_target(group, p);
+            if (t) {
+                signal_post(t, SIGKILL);
+            }
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return rc;
+}
+
+/** `cgroup2_write_control` to a group in the tree, under `cgroup_mutex`. */
+static int write_locked(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf,
+                        uint32_t count)
+{
+    switch (node->file) {
+    case CG2_PROCS:
+    case CG2_THREADS:
+        return migrate(mnt, node, buf, count);
+    case CG2_SUBTREE:
+        return subtree_write(node->group, buf);
+    case CG2_KILL:
+        return kill_subtree(node->group, buf, count);
+    default:
+        return -EINVAL;
+    }
 }
 
 int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf,
@@ -397,20 +448,8 @@ int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, c
 {
     int rc;
 
-    switch (node->file) {
-    case CG2_PROCS:
-    case CG2_THREADS:
-        rc = migrate(mnt, node, buf, count);
-        break;
-    case CG2_SUBTREE:
-        rc = subtree_write(node->group, buf);
-        break;
-    case CG2_KILL:
-        rc = kill_subtree(node->group, buf, count);
-        break;
-    default:
-        rc = -EINVAL;
-        break;
-    }
+    cgroup_lock();
+    rc = node->group->removed ? -ENODEV : write_locked(mnt, node, buf, count);
+    cgroup_unlock();
     return rc ? rc : (int32_t)count;
 }

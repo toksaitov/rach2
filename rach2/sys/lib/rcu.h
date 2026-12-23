@@ -21,7 +21,8 @@
  * off already: rcu_read_lock and rcu_read_unlock stop the compiler from
  * moving the reader's accesses out of it and emit nothing. A reader must not
  * sleep, reach a service point or enter an idle wait inside one, which the
- * lock-order checker's kernel reports (lockdep.h).
+ * lock-order checker's kernel reports, as it does a lookup that needs one
+ * outside (lockdep.h).
  */
 #ifdef RACH2_LOCKDEP
 #define rcu_read_lock()      \

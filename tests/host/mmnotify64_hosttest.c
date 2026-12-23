@@ -11,6 +11,8 @@
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -DRACH2_HOST_X86_64
  *
  * Returns 0 when every row passes, 1 otherwise.

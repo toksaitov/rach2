@@ -508,7 +508,7 @@ static struct unix_sock *unix_alloc(int type)
     bkl_enter();
     s->inode = socket_inode_next();
     bkl_exit();
-    s->uid = proc_fsuid(current_proc); /* as Linux owns a socket's inode */
+    s->uid = current_fsuid(); /* as Linux owns a socket's inode */
     s->sndbuf = UNIX_BUF;
     s->rcvbuf = UNIX_BUF;
     wait_queue_init(&s->wq);
@@ -531,8 +531,8 @@ static struct unix_sock *unix_alloc(int type)
 static void own_cred(struct unix_cred *c, int effective)
 {
     c->pid = current_proc->tgid;
-    c->uid = effective ? current_proc->euid : current_proc->ruid;
-    c->gid = effective ? current_proc->egid : current_proc->rgid;
+    c->uid = effective ? current_proc->cred->euid : current_proc->cred->ruid;
+    c->gid = effective ? current_proc->cred->egid : current_proc->cred->rgid;
 }
 
 /** The caller as the peer of a socket, with one reference, the caller's;
@@ -2409,9 +2409,9 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
     c.uid = (uint32_t)uid;
     c.gid = (uint32_t)gid;
     if ((c.pid != p->tgid && !proc_privileged(p)) ||
-        (c.uid != p->ruid && c.uid != p->euid && c.uid != p->suid &&
+        (c.uid != p->cred->ruid && c.uid != p->cred->euid && c.uid != p->cred->suid &&
          !proc_capable(p, CAP_SETUID)) ||
-        (c.gid != p->rgid && c.gid != p->egid && c.gid != p->sgid &&
+        (c.gid != p->cred->rgid && c.gid != p->cred->egid && c.gid != p->cred->sgid &&
          !proc_capable(p, CAP_SETGID))) {
         if (locked) {
             bkl_exit();
@@ -2550,7 +2550,7 @@ static void broken_pipe(int flags)
     k_memset(&info, 0, sizeof(info));
     info.code = SI_USER;
     info.pid = current_proc->tgid;
-    info.uid = current_proc->ruid;
+    info.uid = current_proc->cred->ruid;
     bkl_enter();
     signal_post_thread(current_proc, SIGPIPE, &info);
     bkl_exit();

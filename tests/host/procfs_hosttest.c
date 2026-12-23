@@ -32,6 +32,8 @@
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/cred_first.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -516,17 +518,19 @@ extern void free(void *ptr);
 
 /* The dispositions of the model's threads, none set. */
 static struct k_sigaction actions[KSIG_MAX + 1];
-static process_t process = {.sigacts = actions}, thread = {.sigacts = actions},
-                 stranger = {.sigacts = actions};
+static struct cred process_cred, stranger_cred;
+static process_t process = {.sigacts = actions, .cred = &process_cred, .refs = 1},
+                 thread = {.sigacts = actions, .cred = &process_cred, .refs = 1},
+                 stranger = {.sigacts = actions, .cred = &stranger_cred, .refs = 1};
 process_t *proc_list = &process;
 
 /** Give `process` sets of its own: words `w0` and `w1`, permitted and
  * effective alike. Clearing `caps_own` gives back those its euid implies. */
 static void caps_give(uint32_t w0, uint32_t w1)
 {
-    process.caps_own = 1;
-    process.cap_prm[0] = process.cap_eff[0] = w0;
-    process.cap_prm[1] = process.cap_eff[1] = w1;
+    process_cred.caps_own = 1;
+    process_cred.cap_prm[0] = process_cred.cap_eff[0] = w0;
+    process_cred.cap_prm[1] = process_cred.cap_eff[1] = w1;
 }
 static struct tgroup group, other_group;
 /* The directory the reader runs in, which is not the reaped process's. */
@@ -544,6 +548,7 @@ static int mem_reads;
  * since its end and its reap free its record and its address space; NULL
  * once reaped. */
 static process_t *reading;
+static struct cred powerless_cred = {.caps_own = 1}; /* and no capability */
 static struct tgroup reading_group;
 static int reaps;
 /* What a walk from outside an address space does before and after its lock
@@ -611,6 +616,44 @@ process_t *get_process(uint32_t pid)
         return reading;
     }
     return pid == 7 ? &process : NULL;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+process_t *proc_children(uint32_t tgid)
+{
+    (void)tgid;
+    return NULL;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+int autogroup_show(const process_t *p, unsigned long *id, int *nice)
+{
+    (void)p;
+    (void)id;
+    (void)nice;
+    return 0;
+}
+
+/** No row reads the children, an autogroup or a map of ids. */
+int ns_map_text(const struct userns *ns, int which, const process_t *reader, char *buf, int cap)
+{
+    (void)ns;
+    (void)which;
+    (void)reader;
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
+/** `get_process` with a reference to the record. */
+process_t *get_process_ref(uint32_t pid)
+{
+    process_t *p = get_process(pid);
+
+    if (p) {
+        proc_ref_get(p);
+    }
+    return p;
 }
 
 /** The model's threads have no signal pending or blocked. */
@@ -777,13 +820,37 @@ int mm_get_live(struct mm *mm)
     return 1;
 }
 
-/** Drop a user's count of `mm`. The users together have one hold, which
- *  the last user's put gives back. */
+/** Drop a user's count of `mm`, or nothing for NULL. The users together have
+ *  one hold, which the last user's put gives back. */
 void mm_put(struct mm *mm)
 {
-    if (--mm->users == 0) {
+    if (mm && --mm->users == 0) {
         mm_unhold(mm);
     }
+}
+
+/** The address space of `p` with a user's count, or NULL, as mm.c gives it. */
+struct mm *proc_get_mm(const struct process *p)
+{
+    if (p->mm) {
+        mm_get(p->mm);
+    }
+    return p->mm;
+}
+
+/** The address space of `p` with a hold on its record alone, or NULL. */
+struct mm *proc_hold_mm(const struct process *p)
+{
+    if (p->mm) {
+        mm_hold(p->mm);
+    }
+    return p->mm;
+}
+
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
+{
+    return !p->mm || p->mm->dumpable == 1u;
 }
 
 /** Make `dir` the current page directory. */
@@ -821,7 +888,7 @@ int paging_access(struct mm *mm, uintptr_t addr, void *buf, uint32_t len, int fl
     if (reading) {
         struct mm *own = reading->mm;
 
-        free(reading);
+        proc_ref_put(reading);
         reading = NULL;
         mm_put(own);
         reaps++;
@@ -858,12 +925,6 @@ int copy_from_user(void *dst, const void __user *src, size_t n)
     }
     k_memcpy(dst, (const void __force *)src, n);
     return 0;
-}
-
-/** The descriptor table's size, as fd.c reports it. */
-int fd_table_cap(const fd_table_t *t)
-{
-    return t ? t->cap : 0;
 }
 
 /** Whether descriptor `fd` of `t` is open and not closing, as fd.c has it. */
@@ -978,11 +1039,33 @@ struct vfs_mount *vfs_root_mount(void)
     return &root_mount;
 }
 
-/** The working directory of `p`, "/", which no row reads. */
-const char *proc_cwd(const struct process *p)
+/** The path of the working directory of `p`, "/", which no row reads. */
+int proc_cwd_of(const struct process *p, char *buf, int cap)
 {
-    (void)p;
-    return "/";
+    if (!p->fs) {
+        return -ENOENT;
+    }
+    if (cap > 0) {
+        buf[0] = '/';
+    }
+    return cap > 0;
+}
+
+/** The root or the working directory of `p`, as pathbuf.c reads them. */
+int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
+{
+    if (!p->fs) {
+        return -ENOENT;
+    }
+    out->mnt = root ? p->fs->root_mnt : p->fs->cwd_mnt;
+    out->node = root ? p->fs->root_node : p->fs->cwd_node;
+    return 0;
+}
+
+/** The file-creation mask of `p`, or -1. */
+int proc_umask_of(const struct process *p)
+{
+    return p->fs ? (int)p->fs->umask : -1;
 }
 
 /** Model path reconstruction on a mounted file system and the reader's root. */
@@ -1041,9 +1124,9 @@ void fd_ofd_unref(struct open_file *file)
 }
 /* A peek with a hold, as syscall_fs.c's: the copy and a hold on its
  * description, which the matching drop gives back. */
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    if (fd_peek(table, fd, out, FD_PEEK_REF) != 0) {
+    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
         return -EBADF;
     }
     if (out->ofd) {
@@ -1062,7 +1145,7 @@ void fd_peek_drop(struct fd_entry *copy)
 struct fd_kept {
     struct fd_entry e;
 };
-struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry, int *err)
+struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
 {
     struct fd_kept *k = kmalloc(sizeof(*k));
 
@@ -1070,7 +1153,7 @@ struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry,
         *err = -ENOMEM;
         return NULL;
     }
-    if (fd_peek_hold(table, fd, &k->e) != 0) {
+    if (fd_peek_hold(p, fd, &k->e) != 0) {
         kfree(k);
         *err = -EBADF;
         return NULL;
@@ -1754,6 +1837,20 @@ static void netdev_rows(void)
     iface = 0;
 }
 
+/** The text of the file `file` (SYNTH_PROC_) of the process `pid` into `t`,
+ * that of the thread alone with `thread`, as a read of it is made. */
+static int pid_text(struct procfs_text *t, int pid, int file, int thread)
+{
+    struct vpath vp;
+
+    k_memset(&vp, 0, sizeof(vp));
+    vp.kind = VNODE_PROC_FILE;
+    vp.procfile = file;
+    vp.pid = pid;
+    vp.tid = thread ? pid : 0;
+    return procfs_gen_pid_file(t, pid, &vp);
+}
+
 /** A process's stat has the time and page faults of all its threads, and a
  * thread's under the process's task directory has its own, the times in
  * USER_HZ's clock_t; both have the process's reaped children's faults. */
@@ -1770,15 +1867,15 @@ static void thread_times(void)
     thread.utime = 30u * (TICK_HZ / USER_HZ);
     thread.stime = 40u * (TICK_HZ / USER_HZ);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 7, 1) > 0 && stat_times(text.buf, 35, 46),
+    check(pid_text(&text, 7, SYNTH_PROC_STAT, 0) > 0 && stat_times(text.buf, 35, 46),
           "a process's stat has every thread's time");
     kfree(text.buf);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 9, 0) > 0 && stat_times(text.buf, 30, 40),
+    check(pid_text(&text, 9, SYNTH_PROC_STAT, 1) > 0 && stat_times(text.buf, 30, 40),
           "a thread's stat has its own time");
     kfree(text.buf);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 7, 0) > 0 && stat_times(text.buf, 5, 6),
+    check(pid_text(&text, 7, SYNTH_PROC_STAT, 1) > 0 && stat_times(text.buf, 5, 6),
           "the leader's stat under task has the leader's own time");
     kfree(text.buf);
     process.min_flt = 7;
@@ -1788,18 +1885,18 @@ static void thread_times(void)
     group.cmin_flt = 500;
     group.cmaj_flt = 4;
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 7, 1) > 0 && stat_faults(text.buf, 77, 500, 3, 4),
+    check(pid_text(&text, 7, SYNTH_PROC_STAT, 0) > 0 && stat_faults(text.buf, 77, 500, 3, 4),
           "a process's stat has every thread's faults and its children's");
     kfree(text.buf);
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 9, 0) > 0 && stat_faults(text.buf, 70, 500, 2, 4),
+    check(pid_text(&text, 9, SYNTH_PROC_STAT, 1) > 0 && stat_faults(text.buf, 70, 500, 2, 4),
           "a thread's stat has its own faults and the process's children's");
     kfree(text.buf);
     thread.cpu = 3;
     procfs_text_init(&text);
-    check(procfs_gen_stat(&text, 9, 0) > 0 && stat_field(text.buf, 39, &field) && field == 3 &&
-              stat_field(text.buf, 38, &field) && field == -1 && stat_field(text.buf, 52, &field) &&
-              !stat_field(text.buf, 53, &field),
+    check(pid_text(&text, 9, SYNTH_PROC_STAT, 1) > 0 && stat_field(text.buf, 39, &field) &&
+              field == 3 && stat_field(text.buf, 38, &field) && field == -1 &&
+              stat_field(text.buf, 52, &field) && !stat_field(text.buf, 53, &field),
           "a thread's stat has 52 fields, its processor the 39th and -1 its exit signal");
     kfree(text.buf);
     thread.cpu = 0;
@@ -1816,7 +1913,8 @@ static int pid_file_reads(int pid, int wchan, const char *want)
     int len, ok;
 
     procfs_text_init(&text);
-    len = wchan ? procfs_gen_wchan(&text, pid) : procfs_gen_syscall(&text, pid);
+    len = wchan ? pid_text(&text, pid, SYNTH_PROC_WCHAN, 0)
+                : pid_text(&text, pid, SYNTH_PROC_SYSCALL, 0);
     ok = len == (int)__builtin_strlen(want) && text.buf &&
          __builtin_memcmp(text.buf, want, (unsigned long)len) == 0;
     if (!ok) {
@@ -1859,7 +1957,7 @@ static int sched_reads(int pid)
     int len, ok;
 
     procfs_text_init(&text);
-    len = procfs_gen_sched(&text, pid);
+    len = pid_text(&text, pid, SYNTH_PROC_SCHED, 0);
     ok = len == sched_want_len && text.buf &&
          __builtin_memcmp(text.buf, sched_want, (unsigned long)len) == 0;
     if (!ok) {
@@ -1980,7 +2078,7 @@ static void sched_rows(void)
           "a write of sched clears the schedstats alone");
     check(procfs_sched_clear(5) == -ESRCH, "and of a process that is not there is ESRCH");
     procfs_text_init(&text);
-    check(procfs_gen_sched(&text, 5) == -ENOENT, "which has no sched to read");
+    check(pid_text(&text, 5, SYNTH_PROC_SCHED, 0) == -ENOENT, "which has no sched to read");
     kfree(text.buf);
     check(sched_lock_depth == 0, "and each reading gives the run queues' lock back");
     fair_schedstats = 0;
@@ -1996,7 +2094,7 @@ static int schedstat_reads(int pid, const char *want)
     int len, ok;
 
     procfs_text_init(&text);
-    len = procfs_gen_schedstat(&text, pid);
+    len = pid_text(&text, pid, SYNTH_PROC_SCHEDSTAT, 0);
     ok = len == (int)__builtin_strlen(want) && text.buf &&
          __builtin_memcmp(text.buf, want, (unsigned long)len) == 0;
     if (!ok) {
@@ -2025,7 +2123,8 @@ static void schedstat_rows(void)
           "a thread's schedstat is its run time, its run_delay and its pcount");
     check(schedstat_reads(7, "0 1000 1\n"), "and the leader's is its own");
     procfs_text_init(&text);
-    check(procfs_gen_schedstat(&text, 5) == -ENOENT, "a process that is not there has none");
+    check(pid_text(&text, 5, SYNTH_PROC_SCHEDSTAT, 0) == -ENOENT,
+          "a process that is not there has none");
     kfree(text.buf);
     check(sched_lock_depth == 0, "and each reading gives the run queues' lock back");
     thread.se.sum_exec_runtime = 0;
@@ -2109,22 +2208,22 @@ static void syscall_wchan_rows(void)
     stranger.state = PROC_BLOCKED;
     stranger.space_root = 0x1000;
     stranger.wchan = "futex_wait_queue";
-    stranger.ruid = 2000;
-    stranger.euid = 2000;
-    process.ruid = 1000;
-    process.euid = 1000;
+    stranger_cred.ruid = 2000;
+    stranger_cred.euid = 2000;
+    process_cred.ruid = 1000;
+    process_cred.euid = 1000;
     {
         struct procfs_text text;
 
         procfs_text_init(&text);
-        check(procfs_gen_syscall(&text, 11) == -EPERM,
+        check(pid_text(&text, 11, SYNTH_PROC_SYSCALL, 0) == -EPERM,
               "another user's process refuses its syscall file's text with EPERM");
         kfree(text.buf);
     }
     check(pid_file_reads(11, 1, "0"), "another user's process reads 0 from wchan");
-    process.ruid = process.euid = 0;
+    process_cred.ruid = process_cred.euid = 0;
     check(pid_file_reads(11, 1, "futex_wait_queue"), "a privileged caller reads its wchan");
-    stranger.ruid = stranger.euid = 0;
+    stranger_cred.ruid = stranger_cred.euid = 0;
     stranger.state = PROC_READY;
     stranger.space_root = 0;
     thread.state = PROC_READY;
@@ -2168,12 +2267,12 @@ static void task_ids(void)
 static void task_owners(void)
 {
     struct mm *saved_mm = process.mm;
-    uint32_t saved_uid = process.euid, saved_gid = process.egid;
+    uint32_t saved_uid = process_cred.euid, saved_gid = process_cred.egid;
     uint32_t saved_dumpable = space.dumpable, uid, gid;
     int dumpable;
 
-    process.euid = 1000;
-    process.egid = 1001;
+    process_cred.euid = 1000;
+    process_cred.egid = 1001;
     process.mm = &space;
     for (dumpable = 0; dumpable <= 2; dumpable++) {
         space.dumpable = (uint32_t)dumpable;
@@ -2193,8 +2292,8 @@ static void task_owners(void)
           "a file belongs to root after the address space is gone");
     check(procfs_pid_owner(99, 0040555u, &uid, &gid) == -ENOENT, "a missing process has no owner");
     process.mm = saved_mm;
-    process.euid = saved_uid;
-    process.egid = saved_gid;
+    process_cred.euid = saved_uid;
+    process_cred.egid = saved_gid;
     space.dumpable = saved_dumpable;
 }
 
@@ -2224,22 +2323,23 @@ static void descriptor_links(void)
 static void descriptor_search_ids(void)
 {
     process_t *saved = current_proc;
-    uint32_t saved_uid = process.euid, saved_gid = process.egid;
-    uint32_t saved_ruid = process.ruid, saved_rgid = process.rgid;
-    uint32_t saved_suid = process.suid, saved_sgid = process.sgid;
+    uint32_t saved_uid = process_cred.euid, saved_gid = process_cred.egid;
+    uint32_t saved_ruid = process_cred.ruid, saved_rgid = process_cred.rgid;
+    uint32_t saved_suid = process_cred.suid, saved_sgid = process_cred.sgid;
     struct mm *saved_mm = process.mm;
     uint32_t saved_dumpable = space.dumpable;
-    process_t caller = {0};
+    struct cred caller_cred = {0};
+    process_t caller = {.cred = &caller_cred};
     struct synth_dir sd = {0};
     fd_entry_t e = {0};
     int pid, tid;
 
-    process.euid = process.ruid = process.suid = 1001;
-    process.egid = process.rgid = process.sgid = 1001;
+    process_cred.euid = process_cred.ruid = process_cred.suid = 1001;
+    process_cred.egid = process_cred.rgid = process_cred.sgid = 1001;
     process.mm = &space;
     space.dumpable = 1;
-    caller.euid = caller.egid = 1001;
-    caller.ruid = caller.rgid = 1000;
+    caller_cred.euid = caller_cred.egid = 1001;
+    caller_cred.ruid = caller_cred.rgid = 1000;
     caller.tg = &other_group;
     current_proc = &caller;
     check(procfs_fd_dir_access(VNODE_PROC_FD_DIR, 7, 1, 1) == -EACCES &&
@@ -2248,15 +2348,15 @@ static void descriptor_search_ids(void)
     check(procfs_fd_dir_access(VNODE_PROC_FDINFO_DIR, 7, 1, 1) == -EACCES &&
               procfs_fd_dir_access(VNODE_PROC_FDINFO_DIR, 7, 1, 0) == 0,
           "proc fdinfo ptrace uses access's selected IDs");
-    caller.euid = 0;
-    caller.caps_own = 1;
-    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_PTRACE);
-    caller.cap_prm[1] = caller.cap_eff[1] = CAP_HIGH_WORD;
+    caller_cred.euid = 0;
+    caller_cred.caps_own = 1;
+    caller_cred.cap_prm[0] = caller_cred.cap_eff[0] = ~(1u << CAP_SYS_PTRACE);
+    caller_cred.cap_prm[1] = caller_cred.cap_eff[1] = CAP_HIGH_WORD;
     check(!procfs_may_read_as(7, 0), "root without SYS_PTRACE cannot override mismatched IDs");
-    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_ADMIN);
+    caller_cred.cap_prm[0] = caller_cred.cap_eff[0] = ~(1u << CAP_SYS_ADMIN);
     check(procfs_may_read_as(7, 0), "SYS_PTRACE suffices after dropping SYS_ADMIN");
-    caller.euid = 1001;
-    caller.caps_own = 0;
+    caller_cred.euid = 1001;
+    caller_cred.caps_own = 0;
     sd.own.kept = 1;
     sd.own.node[0] = VNODE_PROC_FDINFO_DIR;
     sd.own.node[2] = 7;
@@ -2308,12 +2408,12 @@ static void descriptor_search_ids(void)
     current_proc = saved;
     process.mm = saved_mm;
     space.dumpable = saved_dumpable;
-    process.euid = saved_uid;
-    process.egid = saved_gid;
-    process.ruid = saved_ruid;
-    process.rgid = saved_rgid;
-    process.suid = saved_suid;
-    process.sgid = saved_sgid;
+    process_cred.euid = saved_uid;
+    process_cred.egid = saved_gid;
+    process_cred.ruid = saved_ruid;
+    process_cred.rgid = saved_rgid;
+    process_cred.suid = saved_suid;
+    process_cred.sgid = saved_sgid;
 }
 
 /** Hold the task identity at lookup for each proc task directory. */
@@ -2940,7 +3040,7 @@ static void maps_names_row(void)
     named_entry.ofd = &named_ofd;
     process.mm = &space;
     procfs_text_init(&t);
-    check(procfs_gen_maps(&t, 7) > 0 && !t.nomem, "maps with a mapped file is read");
+    check(pid_text(&t, 7, SYNTH_PROC_MAPS, 0) > 0 && !t.nomem, "maps with a mapped file is read");
     check(text_has(t.buf, t.len, "40000000-40001000 r--p 00000000 00:00 0") &&
               text_has(t.buf, t.len, " /srv/named\n40001000"),
           "a mapped file is named by its link's target at the reading");
@@ -2956,7 +3056,7 @@ static void maps_names_row(void)
     program.name[0] = '\0';
     program_path = NULL;
     procfs_text_init(&t);
-    check(procfs_gen_maps(&t, 7) > 0 && !t.nomem &&
+    check(pid_text(&t, 7, SYNTH_PROC_MAPS, 0) > 0 && !t.nomem &&
               text_has(t.buf, t.len, " /tmp/a (deleted)\n40000000"),
           "a program whose name is gone is named by its exec's path, deleted");
     check(space.users == 1 && space.holds == 1 && file_holds == 0 && mount_locks == 0,
@@ -3117,10 +3217,13 @@ static void oom_values(void)
  */
 static void oom_floor(void)
 {
+    struct cred user_cred;
     process_t user;
 
     k_memset(&user, 0, sizeof(user));
-    user.euid = 1000;
+    k_memset(&user_cred, 0, sizeof(user_cred));
+    user_cred.euid = 1000;
+    user.cred = &user_cred;
     user.tg = &other_group;
     check(oom_write(&user, "300") == 3 && oom_write(&user, "0") == 1 && oom_reads("0\n"),
           "a caller without privilege raises the value and lowers it to the floor");
@@ -3191,13 +3294,15 @@ static void reaped_during_read(void)
     mm->arg_start = 0x1000u;
     mm->arg_end = 0x1000u + 300u;
     reading->pid = reading->tgid = 13;
+    reading->refs = 1;
     reading->state = PROC_READY;
     reading->tg = &reading_group;
+    reading->cred = &process_cred;
     reading->mm = mm;
     reading_group.leader = reading;
     reading_group.live = 1;
     procfs_text_init(&text);
-    check(procfs_gen_cmdline(&text, 13) == 300 && reaps == 1 && !reading,
+    check(pid_text(&text, 13, SYNTH_PROC_CMDLINE, 0) == 300 && reaps == 1 && !reading,
           "a read of the arguments of a process reaped while it sleeps reads them all");
     check(text.len == 300 && text.buf[0] == 'a' && text.buf[299] == 'a',
           "and every byte comes from the address space");
@@ -3271,7 +3376,7 @@ void proc_ref_get(process_t *p)
  * dispositions, which are from the heap. */
 void proc_ref_put(process_t *p)
 {
-    if (--p->refs == 0) {
+    if (p && --p->refs == 0) {
         free(p->sigacts);
         free(p);
     }
@@ -3400,43 +3505,20 @@ static int make_reaped(void)
     reading->tg = &group;
     reading->mm = mm;
     reading->sigacts = acts;
-    reading->caps_own = 1; /* and no capability */
+    reading->cred = &powerless_cred;
     reading->cpu = 2;
     return 1;
 }
 
-/** Read process 13's file with the generator `gen` while another thread
- * holds its regions' lock to write and sends the reader SIGKILL as it
- * waits: the generator's `want`, -EINTR or the length of what it read
- * before the wait, after one wait SIGKILL ended, and the read keeps no
- * user's count of the address space, no file and no reference to the
- * record. */
-static void killed_read(int (*gen)(struct procfs_text *t, int pid), int want, const char *what)
-{
-    struct procfs_text text;
-    int len;
-
-    kills_sent = 0;
-    procfs_text_init(&text);
-    len = gen(&text, 13);
-    kfree(text.buf);
-    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
-    check(len == want && kills_sent >= 1 && reading->mm->users == 1 && reading->refs == 1 &&
-              file_holds == 0 && host_stuck == 0,
-          what);
-}
-
 /** Read process 13's environ, as a description opened on it reads it, for
  * `killed_read`: the bytes read. */
-static int environ_read(struct procfs_text *t, int pid)
+static int environ_read(void)
 {
     struct procfs_file file;
     struct open_file ofd;
     fd_entry_t e;
     char out[64];
 
-    (void)t;
-    (void)pid;
     k_memset(&file, 0, sizeof(file));
     k_memset(&ofd, 0, sizeof(ofd));
     k_memset(&e, 0, sizeof(e));
@@ -3445,6 +3527,27 @@ static int environ_read(struct procfs_text *t, int pid)
     e.priv = &file;
     e.ofd = &ofd;
     return procfs_environ_read(&e, (char __user *)out, sizeof(out));
+}
+
+/** Read process 13's file with the generator `gen` while another thread
+ * holds its regions' lock to write and sends the reader SIGKILL as it
+ * waits: the generator's `want`, -EINTR or the length of what it read
+ * before the wait, after one wait SIGKILL ended, and the read keeps no
+ * user's count of the address space, no file and no reference to the
+ * record. */
+static void killed_read(int file, int want, const char *what)
+{
+    struct procfs_text text;
+    int len;
+
+    kills_sent = 0;
+    procfs_text_init(&text);
+    len = file == SYNTH_PROC_ENVIRON ? environ_read() : pid_text(&text, 13, file, 0);
+    kfree(text.buf);
+    current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
+    check(len == want && kills_sent >= 1 && reading->mm->users == 1 && reading->refs == 1 &&
+              file_holds == 0 && host_stuck == 0,
+          what);
 }
 
 /**
@@ -3480,7 +3583,7 @@ static void reads_while_write_held(void)
     host_read_begin = get_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_stat(&text, 13, 1);
+    len = pid_text(&text, 13, SYNTH_PROC_STAT, 0);
     check(len > 0 && host_stuck == 0,
           "a stat read of a process whose regions' lock is held to write does not wait");
     check(len > 0 && stat_field(text.buf, 26, &code) && code == 0x8048000 &&
@@ -3494,12 +3597,12 @@ static void reads_while_write_held(void)
           "and its record's dispositions and processor");
     kfree(text.buf);
     procfs_text_init(&text);
-    len = procfs_gen_statm(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_STATM, 0);
     check(len == 14 && host_stuck == 0 && text_has(text.buf, len, "0 6 0 0 0 0 0\n"),
           "a statm read of it does not wait");
     kfree(text.buf);
     procfs_text_init(&text);
-    len = procfs_gen_status(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_STATUS, 0);
     check(len > 0 && host_stuck == 0 && __builtin_strstr(text.buf, "\nThreads:\t") != NULL,
           "a status read of it does not wait");
     check(len > 0 && __builtin_strstr(text.buf, "\nVmRSS:\t      24 kB\n") != NULL &&
@@ -3508,12 +3611,12 @@ static void reads_while_write_held(void)
               __builtin_strstr(text.buf, "\nRssShmem:\t       4 kB\n") != NULL,
           "and gives its resident pages by kind from the address space's counts");
     kfree(text.buf);
-    killed_read(procfs_gen_maps, -EINTR, "a maps read of it that SIGKILL ends returns EINTR");
-    killed_read(procfs_gen_smaps, -EINTR, "a smaps read of it that SIGKILL ends returns EINTR");
-    killed_read(procfs_gen_numa_maps, -EINTR,
+    killed_read(SYNTH_PROC_MAPS, -EINTR, "a maps read of it that SIGKILL ends returns EINTR");
+    killed_read(SYNTH_PROC_SMAPS, -EINTR, "a smaps read of it that SIGKILL ends returns EINTR");
+    killed_read(SYNTH_PROC_NUMA_MAPS, -EINTR,
                 "a numa_maps read of it that SIGKILL ends returns EINTR");
-    killed_read(procfs_gen_cmdline, 0, "a cmdline read of it that SIGKILL ends is empty");
-    killed_read(environ_read, 0, "an environ read of it that SIGKILL ends is empty");
+    killed_read(SYNTH_PROC_CMDLINE, 0, "a cmdline read of it that SIGKILL ends is empty");
+    killed_read(SYNTH_PROC_ENVIRON, 0, "an environ read of it that SIGKILL ends is empty");
     host_held_wait = NULL;
     host_killed = NULL;
     host_read_begin = NULL;
@@ -3548,7 +3651,7 @@ static void maps_reaped_during_names(void)
     host_read_begin = get_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_maps(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_MAPS, 0);
     host_read_begin = NULL;
     host_read_end = NULL;
     ofd_ref_hook = NULL;
@@ -3585,7 +3688,7 @@ static void numa_maps_policy_after_wait(void)
     host_read_begin = get_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_numa_maps(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_NUMA_MAPS, 0);
     host_read_begin = NULL;
     host_read_end = NULL;
     check(len > 0 && reaps == before && reading, "a numa_maps read of a live process is read");
@@ -3596,7 +3699,7 @@ static void numa_maps_policy_after_wait(void)
     host_read_begin = end_at_walk;
     host_read_end = put_at_walk;
     procfs_text_init(&text);
-    len = procfs_gen_numa_maps(&text, 13);
+    len = pid_text(&text, 13, SYNTH_PROC_NUMA_MAPS, 0);
     host_read_begin = NULL;
     host_read_end = NULL;
     end_walk = 0;
@@ -4438,9 +4541,9 @@ static void pci_config_rows(void)
     k_memset(e, 0, sizeof(*e));
     k_memset(&mem_ofd, 0, sizeof(mem_ofd));
     e->ofd = &mem_ofd;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     check(procfs_open_pciconfig(&vp, 2) == -EACCES, "unprivileged config write open is refused");
-    process.euid = 0;
+    process_cred.euid = 0;
     check(procfs_open_pciconfig(&vp, 2 | PROCFS_O_CLOEXEC) == 0 &&
               e->flags == (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_CLOEXEC),
           "privileged binary config open keeps its access and close-on-exec flags");
@@ -4484,10 +4587,10 @@ static void pci_config_rows(void)
     check(procfs_pciconfig_read(e, got, 1) == 0 && procfs_pciconfig_write(e, data, 1) == 0,
           "a wide offset never wraps into the header");
     pci_extended = 0;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     e->ofd->offset = 64;
     check(procfs_pciconfig_read(e, got, 1) == 0, "unprivileged reads stop at the header");
-    process.euid = 0;
+    process_cred.euid = 0;
     procfs_close(e);
 }
 
@@ -4559,30 +4662,30 @@ static void pci_bar_file_rows(void)
     check(sysfs_pci_bar_size(0x20, 0) == 0x800000u && sysfs_pci_bar_size(0x20, 4) == 0x4000u &&
               sysfs_pci_bar_size(0x20, 6) == 0,
           "and each is as long as its BAR");
-    process.euid = 1000;
+    process_cred.euid = 1000;
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 0) == -EACCES,
           "an unprivileged caller opens no resource file, even to read");
-    process.euid = 0;
-    process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.euid = 0;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = PROC_FSUID_OWN;
     caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 0) == -EACCES,
           "nor root once setfsuid(1000) takes its file-system id and with it CAP_DAC_OVERRIDE");
-    process.fs_own = 0;
+    process_cred.fs_own = 0;
     caps_give(0, 0);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 2) == 0,
           "but uid 0 opens it as its owner with every capability dropped");
     procfs_close(&entries[0]);
-    process.caps_own = 0;
-    process.euid = 1000;
-    process.fsuid = 0;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.caps_own = 0;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = PROC_FSUID_OWN;
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 1) == 0,
           "and so does a user whose file-system id is root's");
     procfs_close(&entries[0]);
-    process.euid = 0;
-    process.fsuid = 0;
-    process.fs_own = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = 0;
     check(bar_file_open(SYSFS_PCI_RESOURCE0 + 1, 2) == -ENOENT, "nor anyone a BAR without one");
 }
 
@@ -4647,10 +4750,10 @@ static void pci_bar_wc_rows(void)
               sysfs_pci_attr_present(0x20, SYSFS_PCI_RESOURCE0),
           "without PAT write-combining, only the uncached file exists");
     pci_no_wc = 0;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     check(bar_file_open(SYSFS_PCI_RESOURCE0_WC, 0) == -EACCES,
           "an unprivileged caller cannot open the write-combining alias");
-    process.euid = 0;
+    process_cred.euid = 0;
     check(bar_file_open(SYSFS_PCI_RESOURCE0_WC, 2) == 0 && bar_file_map(1, 512) == 0 &&
               mapped_cache == VM_PROT_WC && mapped_ops == &pcibar_vm_ops &&
               mapped_ops->page(mapped_obj, 1, &phys) == 0 && phys == 0xFE001000u,
@@ -4980,8 +5083,8 @@ static void sysattr_trunc_rows(void)
     int hw = sysfs_add_attr(dir, &rw, NULL, 0), hr = sysfs_add_attr(dir, &ro, NULL, 0);
 
     check(dir > 0 && hw > 0 && hr > 0, "a 0644 and a 0444 attribute are made");
-    process.euid = 1000;
-    process.fsuid = 1000;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 1000;
     check(!reg_read_refused(hw) && reg_open_refused(hw, PROCFS_O_TRUNC),
           "a user reads the 0644 one, and O_RDONLY | O_TRUNC needs the write it lacks");
     check(reg_open_refused(hr, PROCFS_O_TRUNC) && !dmi_open_refused(DMI_PRODUCT_NAME, 0) &&
@@ -4992,9 +5095,9 @@ static void sysattr_trunc_rows(void)
     caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
     check(!dmi_open_refused(DMI_PRODUCT_SERIAL, 0) && !reg_open_refused(hr, PROCFS_O_TRUNC),
           "but may holding CAP_DAC_READ_SEARCH, and with CAP_DAC_OVERRIDE truncate a 0444 file");
-    process.caps_own = 0;
-    process.euid = 0;
-    process.fsuid = 0;
+    process_cred.caps_own = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
     check(!reg_open_refused(hw, PROCFS_O_TRUNC) && !reg_open_refused(hr, PROCFS_O_TRUNC) &&
               !dmi_open_refused(DMI_PRODUCT_SERIAL, PROCFS_O_TRUNC),
           "root opens either with O_TRUNC, by its bits or CAP_DAC_OVERRIDE");
@@ -5004,14 +5107,14 @@ static void sysattr_trunc_rows(void)
     check(reg_open_refused(hr, PROCFS_O_TRUNC) &&
               dmi_open_refused(DMI_CHASSIS_SERIAL, PROCFS_O_TRUNC),
           "but not a file whose owner's bits do not write");
-    process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = PROC_FSUID_OWN;
     caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(dmi_open_refused(DMI_PRODUCT_SERIAL, 0),
           "effective root after setfsuid(1000) may not read the 0400 serial");
-    process.caps_own = 0;
-    process.fsuid = 0;
-    process.fs_own = 0;
+    process_cred.caps_own = 0;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = 0;
     sysfs_remove(dir);
 }
 
@@ -5037,10 +5140,10 @@ static void sysattr_direction_rows(void)
 
     check(dir > 0 && hb > 0 && hs > 0 && hr > 0,
           "the write-only and read-only attributes are made");
-    process.euid = 1000;
-    process.fsuid = 1000;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 1000;
     caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
-    process.cap_inh[0] = process.cap_amb[0] = 1u << CAP_DAC_OVERRIDE;
+    process_cred.cap_inh[0] = process_cred.cap_amb[0] = 1u << CAP_DAC_OVERRIDE;
     check(cap_holds(&process, CAP_DAC_OVERRIDE), "a user holds CAP_DAC_OVERRIDE as ambient");
     check(reg_file_open(hb, 2) == -EACCES,
           "and is refused an O_RDWR open of a write-only file with no show");
@@ -5052,12 +5155,12 @@ static void sysattr_direction_rows(void)
     check(reg_file_open(hr, 1) == -EACCES && reg_file_open(hr, 2) == -EACCES,
           "and a read-only file with a store refuses it a write");
     check(!reg_read_refused(hr), "but reads to it");
-    process.caps_own = 0;
-    process.cap_inh[0] = process.cap_amb[0] = 0;
+    process_cred.caps_own = 0;
+    process_cred.cap_inh[0] = process_cred.cap_amb[0] = 0;
     check(reg_file_open(hb, 1) == -EACCES && reg_read_refused(hb),
           "a user without the capability opens the write-only file neither way");
-    process.euid = 0;
-    process.fsuid = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
     check(reg_file_open(hb, 1) == 0, "root writes the write-only file by its mode");
     procfs_close(&entries[0]);
     check(reg_file_open(hb, 2) == -EACCES && reg_read_refused(hb),
@@ -5102,31 +5205,31 @@ static void sysattr_file_rows(void)
           "a write past a page is taken in part and moves the offset by the page taken");
     procfs_close(e);
 
-    process.euid = 0;
-    process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.euid = 0;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = PROC_FSUID_OWN;
     caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(reg_file_open(h, 1) == -EACCES,
           "effective root is refused once setfsuid(1000) takes its file-system id");
-    process.fsuid = 0;
-    process.fs_own = 0;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = 0;
     caps_give(0xFFFFFFFFu & ~(1u << CAP_SYS_ADMIN), CAP_HIGH_WORD);
     check(reg_file_open(h, 2) == 0, "uid 0 without CAP_SYS_ADMIN opens it as its owner, by mode");
     procfs_close(e);
     caps_give(0, 0);
     check(reg_file_open(h, 1) == 0, "and so it does with every capability dropped");
     procfs_close(e);
-    process.caps_own = 0;
-    process.euid = 1000;
-    process.fsuid = 0;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.caps_own = 0;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = PROC_FSUID_OWN;
     check(reg_file_open(h, 1) == 0, "and a user whose file-system id is root's");
     procfs_close(e);
-    process.fsuid = 1000;
-    process.fs_own = 0;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = 0;
     check(reg_file_open(h, 1) == -EACCES, "while another user is refused");
-    process.euid = 0;
-    process.fsuid = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
     sysfs_remove(dir);
     sysattr_direction_rows();
     sysattr_trunc_rows();
@@ -5907,7 +6010,7 @@ int main(int argc, char **argv)
     procfs_text_init(&text);
     thp_rows();
     refuse = 1;
-    len = procfs_gen_stat(&text, 7, 1);
+    len = pid_text(&text, 7, SYNTH_PROC_STAT, 0);
     check(len == 0 && text.nomem && !text.buf && allocations > 0,
           "stat allocation failure retains empty text for ENOMEM");
     refuse = 0;
@@ -5915,13 +6018,13 @@ int main(int argc, char **argv)
     text.cap = 2;
     text.nomem = 0;
     refuse = 1;
-    len = procfs_gen_stat(&text, 7, 1);
+    len = pid_text(&text, 7, SYNTH_PROC_STAT, 0);
     check(len == 1 && text.nomem && text.buf[0] == '7',
           "stat growth failure retains partial text for disposal");
     kfree(text.buf);
     procfs_text_init(&text);
     refuse = 0;
-    len = procfs_gen_stat(&text, 7, 1);
+    len = pid_text(&text, 7, SYNTH_PROC_STAT, 0);
     check(len > 0 && !text.nomem && text.buf[len] == '\0' && text.buf[len - 1] == '\n',
           "stat success terminates the complete snapshot");
     check(__builtin_memcmp(text.buf, "7 (test) R ", 11) == 0, "stat fields retain their order");

@@ -638,11 +638,14 @@ static void put_cpu(struct out *o, int cpu, uint64_t dl_total)
                "------------------------------------------------------"
                "------------------------------------------------------"
                "--------------\n");
-    for (t = proc_list; t; t = t->next) {
+    rcu_read_lock();
+    proc_for_each(t)
+    {
         if (t->cpu == cpu && t->state != PROC_UNUSED && t != cpu_table[cpu].idle) {
             put_task(o, t, cpu_table[cpu].current == t);
         }
     }
+    rcu_read_unlock();
     put_str(o, "\n");
 }
 
