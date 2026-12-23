@@ -1,6 +1,6 @@
 # How the twelfth system is put together
 
-The twelfth system is a kernel alone, over the eleventh, 216144a3e ([eleventh.md](eleventh.md)). It is `later/twelfth`, closed at 98295ec1a on 24 December 2026, 04:33, and installed on the LENOVO at 04:49. A branch went in when a second reader had said yes to it. Times are UTC+6.
+The twelfth system is a kernel alone, over the eleventh, 216144a3e ([eleventh.md](eleventh.md)). It is `later/twelfth`, closed at 98295ec1a on 24 December 2026, 04:33, and installed on the LENOVO at 04:49 ([the record](../fixups/2026-12-24-twelfth.md)). A branch went in when a second reader had said yes to it. Times are UTC+6.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|

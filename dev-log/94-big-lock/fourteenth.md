@@ -1,0 +1,69 @@
+# How the fourteenth system was put together
+
+The fourteenth system is a kernel alone, over the thirteenth, 596069cf3 ([thirteenth.md](thirteenth.md)). It is `later/fourteenth`, closed at 28883a4b9 on 24 December 2026 at 05:50; times are UTC+6. A branch goes in when a second reader has said yes to it.
+
+| Its parts, in the order of the merges | The reader's yes |
+|---|---|
+| `later/sysfs-lists` d7bbb3b78: a list for each directory of `/sys`, and the answers of CPUID and the sizes of the BARs kept from the boot | 05:12 |
+| `later/removals-alone-read` 46d3dbf83: the removal of a name waits in the cache | 05:33, with two repairs; the repairs, 05:41 |
+| `later/move-between-volumes` 8d33c96b4: a removal waits for the files its session gave other volumes | 05:48 |
+
+The last two change what is written to a disk, and when.
+
+## A removal that waits
+
+Until now the removal of a name that the disk has was written at once, before the file's lower count or its free. A start of Steam removes some thousands of names, and each cost a write of a directory's block. Now the removal waits in the cache and the count or the free is ordered behind it. An `fsync`, a free that cannot wait, a new name in the same block or the write-back puts it on the disk. One start of Steam up to its window, the disk in memory, by the author's count:
+
+| | The thirteenth | With the removals kept |
+|---|---:|---:|
+| Writes | 14,581 | 6,561 |
+| MiB | 68.5 | 37.2 |
+| Flushes | 369 | 373 |
+
+A removed file or an empty directory can so be back, whole, after a power cut, for up to 35 s or until any program syncs. Linux's file systems do the same. It is the one thing a power cut can do that it could not before, and the owner said yes to it at 05:38. The other half of the branch it was taken from, a sync that writes its own file alone, stays out: with it a copied file could be missing although another program had synced since.
+
+The reader found two faults, and 46d3dbf83 repairs both:
+
+* **An `fsync` could forget a removal.** The mount kept the mark of the last removal that waits, and an `fsync` cleared it at its end. A removal that finished on another processor meanwhile, with an older mark, went with it, and the next `fsync` found nothing to write. The mount counts the removals and the written ones now.
+* **A new name could go ahead of older ones.** A directory lets removals wait in one block at a time, and a removal in a second block wrote the first. It did so even when the first block's removals were on the disk already and a newer name stood in it, which so passed the names given before it. The first block is now written only for a removal that still waits.
+
+Two rows of the host test `ext2` force them, the first with a second processor that the test plays inside the `fsync`. Both fail without the repair. The second row passed there too in its first form, since its new name had gone into the directory's last block and not into the one the removal had left; it takes the blocks the other way round now.
+
+## A file moved between two volumes
+
+A move to another volume is a copy and a removal. Each volume wrote when it liked, so the removal could reach its disk half a minute before the copy reached the other, and a power cut between them left neither. The removal of a file with bytes now waits until the other ext2 volumes have written what programs of the same session gave them. [vfs.Readme.md](../../rach2/sys/fs/vfs.Readme.md#moves-between-volumes) has the rule and [link(2)](../../man/man2/link.2) the caller's side.
+
+The reader's questions were two:
+
+* **Is anything learned before the wait used after it?** No. The removal lets go of every lock, waits, and then locks, looks up and judges everything again. Only the directory is kept, and the walk holds it.
+* **Can the wait miss its wake, or an unmount wait for the removal?** No. An unmount that may still be refused is entered, and the removal writes there itself. One that has decided cannot turn back; it wakes the queue when its slot is empty, and nobody is left inside it.
+
+Seven moves on two ext2 volumes were cut at once, 10 s later and after another program's sync. Each left the file whole on one of the two. The thirteenth lost it.
+
+Every removal looks through the table of mounts for a volume that was given files. With many containers that is a long table under one lock; a count of such volumes would save the look. It stays for later.
+
+## Checks
+
+Each ran once in guests of four processors with their disks in memory.
+
+| | c453e2e2b, before the moves | 3d21df68f, the closed head's kernel |
+|---|---|---|
+| Three kernels link | yes | yes |
+| 10,145 paths, asked beside renames and at rest, on x86-64, i686 and the lock checker's | 0 wrong | 0 wrong |
+| Names and mounts raced, 15 rows, on the three; names on ext2, on two | right; 0 failed | right; 0 failed |
+| Timers and sleeps raced, on two | none lost, no report | none lost, no report |
+| Writes and flushes of the two counted loads | 22 and 11; 4,668 and 2,193 | the same |
+| `runtime` of ext2cut, seed 6315 | passes, 6,236 power cuts | passes, 6,200 power cuts |
+| The host tests `ext2`, `open`, `ext2_reserve` and `corefile` | not run | pass |
+
+The writer of both parts, loop d, ran power cuts besides: on 46d3dbf83 saves beside a large copy, moves, trees, names given again and many names, 30,291 cuts; on a join with the same tree as 3d21df68f Steam's container, `git commit`, moves and Steam's update, 25,783 cuts, and 4,000 files moved beside unmounts. None was wrong and none lost.
+
+Two loops made the last join at the same time, and the two trees were the same to the byte.
+
+## The kernel and the system
+
+The kernels, linked from the closed head: x86-64 `21dc1c6c0460020a67ba01a593fa44b11f09e89743569ab3e42ae5516ad4dc75`, i686 `c550f399f796924ee1331429f358d2f9c81cd4ae037ca177a82d43e8e3ad150f`. [release-system.md](../92-apps/release-system.md) has the system and its twin.
+
+`link(2)` changed, and yet the system came out with the thirteenth's path, since of the manual pages only those that `nix/system/default.nix` lists are among its sources. The sentence in `nix/Readme.md` that says so gives it a path of its own.
+
+The branch of the removals had brought a change of `tools/flow/sweep.sh` along. A fix-up changes no process file, so 0523f38bc and 334e56790 take it out again.

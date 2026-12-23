@@ -1,6 +1,6 @@
 # How the thirteenth system was put together
 
-The thirteenth system is a kernel alone, over the twelfth, 98295ec1a ([twelfth.md](twelfth.md)). It is `later/thirteenth`, closed at 596069cf3 on 24 December 2026 at 05:15; times are UTC+6. A branch goes in when a second reader has said yes to it.
+The thirteenth system is a kernel alone, over the twelfth, 98295ec1a ([twelfth.md](twelfth.md)). It is `later/thirteenth`, closed at 596069cf3 on 24 December 2026 at 05:15 and installed on the LENOVO at 05:45 ([the record](../fixups/2026-12-24-thirteenth.md)); times are UTC+6. A branch goes in when a second reader has said yes to it.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
