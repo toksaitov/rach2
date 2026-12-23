@@ -213,8 +213,10 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 
 ### 94-3 The passes (fault 5; 2 tasks; waits for nothing)
 
-1. A mount's writers counted; the removal of a directory asks only for a mount there. The count exists for binds in 7d0d31921, on #6899's branch.
-2. The text of `/proc` and `/sys` made at the read under the file's mutex; listings that go on from the last id.
+Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](passes.md) has the figures.
+
+1. A mount's writers counted, for a bind and for a whole file system; the removal of a directory asks only for a mount there. Done.
+2. The text of `/proc` made at the first read, and listings that go on from the last id. Done, but for the files whose open judges the opener or takes its namespaces, and for `/sys`, whose text is still made at the open.
 
 ### 94-4 Names below the walk (fault 1; 4 tasks; waits for 94-2.1)
 

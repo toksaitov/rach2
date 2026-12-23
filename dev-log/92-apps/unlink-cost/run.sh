@@ -13,8 +13,11 @@
 # cost nothing. DISK=ahci puts it on a SATA controller in place of virtio.
 # SLOW, a shared object like rename-wait/flushcost.c, is loaded into QEMU. TREE
 # is the tree with the KRFFS tools and the ported musl, this script's unless
-# given; PROGRAM=namecheck boots namecheck.c in place of treecost.c. What the
-# script makes goes beside OUT and is removed at its end.
+# given; PROGRAM=namecheck boots namecheck.c in place of treecost.c, and may be a
+# path from this directory. QUIET=0 leaves the serial port out, to which our
+# kernel writes each record of its log, and takes the results from the disk,
+# where a program that knows the word ps.file=1 writes them. What the script
+# makes goes beside OUT and is removed at its end.
 set -eu
 kind=${1:?usage: run.sh rach2|linux KERNEL OUT [WORD...]} kernel=$2 out=$3
 shift 3
@@ -44,16 +47,18 @@ if [ "$kind" = linux ]; then
     done
     (cd "$work/root" && find . | cpio -o -H newc --quiet) > "$work/image"
     kernel=$kernel/bzImage
-    line="console=ttyS0,115200n8 quiet panic=-1 $*"
+    line="${QUIET:+ps.file=1 }console=${QUIET:+tty}${QUIET:-ttyS0,115200n8} quiet panic=-1 $*"
 else
     truncate -s 4M "$work/image"
     "$tree/build/krffs/mkfs.krffs" "$work/image" > /dev/null
     printf 'dir 0755 /sbin\nfile 0755 /sbin/init %s\ndir 0755 /mnt\n' "$work/init" > "$work/manifest"
     "$tree/build/krffs/stageimage.krffs" "$work/manifest" "$work/image" > /dev/null
-    line="console=ttyS0 $*"
+    line="${QUIET:+ps.file=1 }${QUIET:-console=ttyS0} $*"
 fi
 disk="-drive file=$work/disk,format=raw,if=virtio,cache=unsafe,aio=io_uring"
 [ "${DISK:-virtio}" != ahci ] || disk="-device ahci,id=sata -drive file=$work/disk,format=raw,if=none,id=d,cache=unsafe,aio=threads -device ide-hd,drive=d,bus=sata.0"
+port=
+[ -z "${QUIET:-}" ] || port=none
 qemu=qemu-system-x86_64
 [ "$arch" = x86_64 ] || qemu=qemu-system-i386
 memory=4096
@@ -61,6 +66,7 @@ memory=4096
 # shellcheck disable=SC2086
 LD_PRELOAD=${SLOW:-} timeout "${LIMIT:-300}" $qemu -accel kvm -cpu host,invtsc=on -smp "${SMP:-4}" -m $memory \
     -mem-prealloc -kernel "$kernel" -initrd "$work/image" -append "$line" $disk \
-    -serial "file:$out" -display none -no-reboot -net none -monitor none
+    -serial "${port:-file:$out}" -display none -no-reboot -net none -monitor none
+[ -z "${QUIET:-}" ] || debugfs -R "cat /results" "$work/disk" > "$out" 2> /dev/null
 e2fsck -fn "$work/disk" > "$work/check" 2>&1 || { cat "$work/check" >> "$out"; echo "run.sh: e2fsck: faults" >&2; exit 1; }
 tail -n 1 "$work/check"
