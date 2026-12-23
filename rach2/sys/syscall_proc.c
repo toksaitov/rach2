@@ -2603,7 +2603,7 @@ int32_t proc_fs_unshare(void)
     own->umask = was->umask;
     current_proc->fs = own;
     vfs_cwd_set(current_proc, was->cwd_mnt, was->cwd_node);
-    vfs_root_set(current_proc, was->root_mnt, was->root_node);
+    vfs_root_copy(current_proc, was);
     was->refs--;
     return 0;
 }
@@ -3006,7 +3006,7 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     }
     child->fs->umask = parent->fs->umask;
     vfs_cwd_set(child, parent->fs->cwd_mnt, parent->fs->cwd_node);
-    vfs_root_copy(child, parent);
+    vfs_root_copy(child, parent->fs);
     return proc_cwd_copy(child, parent) != 0 ? -ENOMEM : 0;
 }
 

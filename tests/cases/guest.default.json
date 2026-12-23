@@ -7617,7 +7617,7 @@
     },
     {
       "case_id": "guest.default.chrootmusl",
-      "behavior": "chroot refuses what Linux refuses, and a process's root holds its paths, working directory, links and children inside it and keeps its directory busy.",
+      "behavior": "chroot refuses what Linux refuses, and a process's root holds its paths, working directory, links and children inside it and outlives its directory's name.",
       "units": ["default", "musl/chrootmusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -7635,7 +7635,7 @@
         {"assertion_id": "moved-cwd", "checks": "A working directory outside the new root moves to it, and a nested chroot gives it its path from the inner root.", "source": "program"},
         {"assertion_id": "tmpfs-root", "checks": "In a tmpfs jail an absolute symbolic link and a `..` climb resolve inside it.", "source": "program"},
         {"assertion_id": "busy-krffs", "checks": "While a child has its root in a KRFFS directory, rmdir of it is EBUSY, and it succeeds after the child ends.", "source": "program"},
-        {"assertion_id": "busy-tmpfs", "checks": "While a child has its root in the tmpfs, rmdir of the directory and umount2 of the tmpfs are EBUSY, and both succeed after the child ends.", "source": "program"},
+        {"assertion_id": "busy-tmpfs", "checks": "While a child has its root in the tmpfs, rmdir of the directory succeeds and leaves the child an empty root that takes no name, and umount2 of the tmpfs is EBUSY.", "source": "program"},
         {"assertion_id": "cleanup", "checks": "The KRFFS jails are removed.", "source": "program"}
       ],
       "branches": [],

@@ -2410,6 +2410,12 @@ static int tmpfs_remount(struct vfs_mount *mnt, uint32_t flags, const char *opti
     return 0;
 }
 
+/** The `dir_removed` of `vfs_ops` (`removed`). */
+static int tmpfs_dir_removed(const void *dir)
+{
+    return removed(dir);
+}
+
 static const struct vfs_ops tmpfs_ops = {
     tmpfs_lookup,
     0, /* lookup_rest */
@@ -2472,6 +2478,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* bmap */
     0, /* node_lock */
     tmpfs_lookup_held,
+    tmpfs_dir_removed,
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,

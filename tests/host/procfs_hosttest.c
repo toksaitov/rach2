@@ -985,6 +985,14 @@ const char *proc_cwd(const struct process *p)
     return "/";
 }
 
+/** No row's directory has lost its name. */
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
+{
+    (void)mnt;
+    (void)dir;
+    return 0;
+}
+
 /** Model path reconstruction on a mounted file system and the reader's root. */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {

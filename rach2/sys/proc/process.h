@@ -98,6 +98,8 @@ struct fs_struct {
      * and `..` stops there. */
     struct vfs_mount *root_mnt;
     void *root_node;
+    /* The path that root had at its chroot, or NULL (vfs_root_name). */
+    const char *root_name;
     /* Guards the members above, which change under the big lock and this,
      * for a walk that reads the root without the big lock (vfs.c). */
     struct spinlock lock;

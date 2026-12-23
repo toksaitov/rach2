@@ -424,7 +424,12 @@ uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
  * Keep the answer of a lookup of `name` in `dir` of `mnt`, `node` or NULL
  * for none, when no forget ran since the lookup began at `gen` and no other
  * walk kept one meanwhile. kmalloc may sleep, so both are judged after it,
- * under the lock, which the type's `hold` runs under (`name_cache`).
+ * under the lock, which the type's `hold` runs under (`name_cache`). A
+ * directory that has lost its name gets no entry, as in Linux's
+ * `__lookup_slow`: nothing would forget it, and its hold would keep the
+ * directory's inode and blocks from being freed after its last user. An
+ * rmdir marks the directory before its last forget, so one that runs beside
+ * this is seen by the mark or by `gen`.
  */
 static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len, uint32_t h,
                  void *node, uint32_t gen)
@@ -438,7 +443,8 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
         return;
     }
     flags = spin_lock_irqsave(&dcache_lock);
-    if (gen != generation || find(mnt, dir, name, len, h)) {
+    if (gen != generation || (ops->dir_removed && ops->dir_removed(dir)) ||
+        find(mnt, dir, name, len, h)) {
         spin_unlock_irqrestore(&dcache_lock, flags);
         kfree(e);
         return;

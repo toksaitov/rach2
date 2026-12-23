@@ -63,6 +63,7 @@
 #include "fs/synthfs.h"
 #include "fs/sysfs.h"
 #include "fs/vfs.h"
+#include "fs/vfs_tree.h"
 #include "fs/name.h"
 #include "fs/walkseq.h"
 #include "block/usbdisk.h"
@@ -11286,15 +11287,17 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
 {
     char *root = path_buf_get();
     int32_t rc = root ? cwd_global(buf) : -ENOMEM;
+    const char *name = NULL;
 
-    if (rc == 0) {
-        rc = vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX);
-    }
-    if (rc == 0) {
-        rc = path_strip(buf, root);
+    if (root && vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX) == 0) {
+        name = vfs_text_copy(root);
+        rc = rc == 0 ? path_strip(buf, root) : rc;
+    } else {
+        rc = rc == 0 ? -ENOENT : rc;
     }
     path_buf_put(root);
     if (!vfs_stamp_begin(st)) {
+        vfs_text_free(name);
         return CALL_AGAIN;
     }
     if (rc == 0) {
@@ -11304,6 +11307,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
         (void)proc_cwd_set(current_proc, "/");
     }
     vfs_root_set(current_proc, ref->mnt, ref->node);
+    vfs_root_name(current_proc, name);
     if (rc != 0) {
         vfs_cwd_set(current_proc, ref->mnt, ref->node);
     }
@@ -11321,8 +11325,10 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
  * directory stays where it is when it is inside the new root, and moves to
  * the new root when it is outside, since it is a path from the process's
  * root; Linux leaves it where it was either way. fork passes the root on
- * and exec keeps it. While a process has it, rmdir refuses the directory
- * with EBUSY and the root holds its mount against unmount.
+ * and exec keeps it. The root holds its mount against unmount, and its
+ * directory: one that rmdir removes meanwhile stays the process's root,
+ * empty, and no name can be made in it. On KRFFS, which counts no holds,
+ * rmdir answers EBUSY in place of that (`vfs_leaf_root`).
  *
  * A /proc/PID/fdinfo becomes the root of the tmpfs of memfd_create, an
  * empty directory no name is ever made in and no path reaches. Linux's root
@@ -11416,10 +11422,10 @@ long sys_swapoff(isr_params_t *params)
  * with its NUL, into the user's buffer in argument 0, of the size in
  * argument 1; the path's length with its NUL, as Linux's system call
  * returns, or -EFAULT for a NULL or bad buffer, -EINVAL for a size of 0,
- * -ERANGE for a path that does not fit, -ENOENT for a working directory
- * outside the root, which no path from the root names, as the C libraries
- * report Linux's "(unreachable)" path, or -ENOMEM when no path page is to
- * be had.
+ * -ERANGE for a path that does not fit, -ENOENT for a working directory that
+ * was removed, or for one outside the root, which no path from the root
+ * names, as the C libraries report Linux's "(unreachable)" path, or -ENOMEM
+ * when no path page is to be had.
  *
  * The path is copied into a path page before the copy out, which may sleep
  * on a fault: a thread that shares the working directory (CLONE_FS) may
@@ -11448,7 +11454,9 @@ long sys_getcwd(isr_params_t *params)
     }
     cwd_len = (uint32_t)k_strlen(proc_cwd(current_proc));
     k_memcpy(cwd, proc_cwd(current_proc), cwd_len + 1);
-    if (cwd_outside(cwd)) {
+    if (cwd_outside(cwd) ||
+        (current_proc->fs->cwd_mnt &&
+         vfs_dir_removed(current_proc->fs->cwd_mnt, current_proc->fs->cwd_node))) {
         rc = -ENOENT;
     } else if (cwd_len + 1 > size) {
         rc = -ERANGE;
@@ -21940,10 +21948,10 @@ static int32_t rmdir_root_name(const struct vfs_ref *parent, const char *leaf,
  * rmdir(2) and of unlinkat(2) with AT_REMOVEDIR. Returns 0 or -errno
  * (-ENOENT, -ENOTDIR, -EBUSY, -ENOTEMPTY). The root is -EBUSY, a last name
  * of "." -EINVAL and one of ".." -ENOTEMPTY once the walk to them is made, as
- * on Linux, whatever the directory holds. A mount point and a process's root
- * are -EBUSY, a directory in /dev, /proc or /sys -EROFS but one root made
- * under /dev (`synth_dev_remove`), and any path -ENOENT before the root file
- * system is mounted.
+ * on Linux, whatever the directory holds. A mount point is -EBUSY, and on
+ * KRFFS a process's root and a bind's (`vfs_leaf_root`). A directory in /dev,
+ * /proc or /sys is -EROFS but one root made under /dev (`synth_dev_remove`),
+ * and any path is -ENOENT before the root file system is mounted.
  *
  * The walk keeps the parent's namespace lock, where its type takes one,
  * until the directory is gone: on the KRFFS root, through any mount of it,
