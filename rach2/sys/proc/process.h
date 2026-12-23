@@ -246,6 +246,8 @@ struct wq_waiter {
     /* The queue a record with `func` is on, NULL once off it. */
     struct wait_queue *wq;
     uint32_t flags; /* WQ_EXCLUSIVE */
+    /* The kinds of wake a poll's record is for, 0 for every one. */
+    uint32_t kinds;
 };
 
 struct bbuf; /* the buffer cache's buffer, bcache.h */

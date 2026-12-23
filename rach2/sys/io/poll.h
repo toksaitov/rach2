@@ -26,8 +26,22 @@
 #define POLLHUP    0x010
 #define POLLNVAL   0x020
 #define POLLRDNORM 0x040
+#define POLLRDBAND 0x080
 #define POLLWRNORM 0x100
+#define POLLWRBAND 0x200
+#define POLLMSG    0x400
 #define POLLRDHUP  0x2000
+
+/* The kinds of change (`wq_wake`) among the events `ev`, poll's or epoll's:
+ * data for those of input, room for those of output, and a hangup, which
+ * every wait watches with POLLERR and POLLHUP. A wake of none of them
+ * reaches no waiter for these events, as Linux's `pollwake` and
+ * `ep_poll_callback` pass over a wake whose key holds none of theirs
+ * (fs/select.c:219-227, fs/eventpoll.c:1457). */
+#define POLL_KINDS(ev)                                                                  \
+    (WQ_HANGUP |                                                                        \
+     (((ev) & (POLLIN | POLLPRI | POLLRDNORM | POLLRDBAND | POLLMSG)) ? WQ_DATA : 0u) | \
+     (((ev) & (POLLOUT | POLLWRNORM | POLLWRBAND)) ? WQ_ROOM : 0u))
 
 /* The struct pollfd of poll(2), as musl lays it out. */
 struct kernel_pollfd {
@@ -55,6 +69,10 @@ short poll_fd_held(struct fd_entry *e, short events, struct wait_queue **wq);
  * each object in `wqs` and returns the count of those ready. */
 typedef int (*poll_scan_fn)(void *ctx, struct wait_queue **wqs);
 
+/* The kinds of wake (`POLL_KINDS`) that the object at the place `i` of the
+ * scan is waited on for. */
+typedef uint32_t (*poll_kinds_fn)(void *ctx, uint32_t i);
+
 /* When a wait ends: once time since boot has reached `sec` and `nsec`, the
  * reading at the call and the timeout. The thread's timer wakes it then, by
  * the interrupt between ticks, at the latest the thread's slack later
@@ -74,12 +92,15 @@ struct poll_deadline {
  * Wait until `scan` finds something ready, a signal arrives, or the deadline
  * `d` passes when it is set. `scan` runs with interrupts on, with `ctx` and
  * an array of `n` queues, into which it puts the wait queue of each object
- * it looked at, by the object's place, NULL for none. Returns the ready
+ * it looked at, by the object's place, NULL for none. Of a queue's wakes only
+ * those of the kinds that `kinds` gives for its place wake the thread, and
+ * each one with a NULL `kinds`. Returns the ready
  * count, 0 at the deadline, -EINTR or -ENOMEM. A deadline moved to a later
  * tick stays moved in `d`. `wchan` is the sleep's name for /proc/PID/wchan,
  * a static string. Sleeps, so it is for system call context.
  */
-int poll_wait(poll_scan_fn scan, void *ctx, uint32_t n, struct poll_deadline *d, const char *wchan);
+int poll_wait(poll_scan_fn scan, poll_kinds_fn kinds, void *ctx, uint32_t n,
+              struct poll_deadline *d, const char *wchan);
 
 /**
  * Wait on the one queue `wq` until `ready(ctx)` is true, a signal arrives,
