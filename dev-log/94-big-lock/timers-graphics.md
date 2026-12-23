@@ -188,7 +188,7 @@ Written on `later/timer-lists`, after a reading of the LENOVO's counters showed 
 | The loopback's | 44,810 | 2 |
 | The watch over memory | 38,253 | 38 |
 
-What it does not give: the thread spins while it waits, so a program that computes on that processor still stands as long, 53 ms before and after. That ends when the work leaves the big lock.
+What it does not give: the thread spins while it waits, so a program that computes on that processor still stands as long, 53 to 56 ms before and 52 to 58 after. That ends when the work leaves the big lock.
 
 **The end of a slice stays, and a switch no longer writes the timer for it, 7c5becf93.** Linux has no interrupt for it and ends a slice at a tick. The plan was to do the same if a thread that wakes waits no longer by it. It does wait longer:
 
