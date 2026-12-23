@@ -1037,8 +1037,8 @@ static int ip_may_cut(int pmtudisc)
  * ip_route_output_key_hash does: the card of index `ifindex`, from its own
  * address; else, for a `src` of this machine's, the card that holds it;
  * else the route's, from the route's source. NULL in `*out` when `ifindex`
- * names no card that is up, or no route covers `dst`. The caller holds
- * net_lock.
+ * names no card that is up, or no route covers `dst`. The caller is in a
+ * bracket.
  */
 static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mark,
                            struct netdev **out, uint32_t *selected)
@@ -1063,7 +1063,7 @@ static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mar
  * to a group goes by it, else NULL: when `ifindex` names it, as
  * IP_MULTICAST_IF may, or names no card and `src` is in 127/8, which `lo`
  * holds, as Linux's ip_route_output_key_hash takes the card that holds the
- * source. The caller holds net_lock.
+ * source. The caller is in a bracket.
  */
 static struct netdev *ip_group_lo(uint32_t src, int ifindex)
 {
@@ -1085,8 +1085,8 @@ static struct netdev *ip_group_lo(uint32_t src, int ifindex)
  * with the sender's packet mark (`ip_mark`). Returns 0, -ENETUNREACH with no
  * route, or else -EINVAL for a source in 127/8 and a destination that is not
  * this machine's, in that order, as Linux's ip_route_output_key_hash looks
- * the route up before __mkroute_output refuses the source. The caller holds
- * net_lock.
+ * the route up before __mkroute_output refuses the source. The caller is in
+ * a bracket.
  */
 static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, struct netdev **out,
                        uint32_t *hop)
@@ -1133,7 +1133,7 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, 
 int ip_source_on(uint32_t from, uint32_t dst, int ifindex, uint32_t *src)
 {
     struct netdev *out;
-    uint32_t flags = net_lock(), hop, selected = from;
+    uint32_t flags = net_enter(), hop, selected = from;
     int rc = ip_tx_route(&selected, dst, ifindex, ip_mark, &out, &hop);
 
     net_unlock(flags);
@@ -1265,8 +1265,10 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
     } else if (ip_stays_here(read32be(dg + 16), dg[8])) {
         r = 0;
     } else {
+        net_link_lock();
         r = ip_out_whole(out, hop, dg, pkt.len, ip_tx_mtu(out, dst, pmtudisc),
                          ip_may_cut(pmtudisc));
+        net_link_unlock();
     }
 done:
     kfree(ct.rewrite);
@@ -1352,15 +1354,21 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
         return 0;
     }
     if (total_len > mtu) {
-        return ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
+        net_link_lock();
+        r = ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
+        net_link_unlock();
+        return r;
     }
     ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
     if (!out) {
         return loop_put(ip_tx_buf, payload, plen);
     }
     k_memcpy(ip_tx_buf + IP_HDR_SIZE, payload, plen);
-    return ip_emit(out, route_ip, dst_ip, ip_tx_buf, (uint16_t)total_len,
-                   ip_may_cut(pmtudisc) ? mtu : 0);
+    net_link_lock();
+    r = ip_emit(out, route_ip, dst_ip, ip_tx_buf, (uint16_t)total_len,
+                ip_may_cut(pmtudisc) ? mtu : 0);
+    net_link_unlock();
+    return r;
 }
 
 /**

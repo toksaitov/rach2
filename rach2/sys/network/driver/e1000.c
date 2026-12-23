@@ -690,8 +690,8 @@ static void e1000_tx_reclaim(struct e1000 *e)
  * and both are set because an emulated card may implement one and not the
  * other, and the result would be a runt on the wire.
  *
- * The ring work runs under `net_lock`, as `rtl8168_tx`'s does: a sender in
- * an interrupt handler, a TCP reply to a received segment among them,
+ * The ring work runs under `net_link_enter`, as `rtl8168_tx`'s does: a sender
+ * in an interrupt handler, a TCP reply to a received segment among them,
  * advances the same ring indices. The bracket nests, so a caller that
  * already holds it pays nothing.
  */
@@ -709,7 +709,7 @@ static int e1000_tx_frame(struct e1000 *e, const uint8_t *data, uint16_t len)
         return NETDEV_TX_DROPPED;
     }
 
-    flags = net_lock();
+    flags = net_link_enter();
     e1000_tx_reclaim(e);
 
     if (e->tx_head - e->tx_tail >= E1000_TX_RING_SIZE - 1) {
@@ -722,7 +722,7 @@ static int e1000_tx_frame(struct e1000 *e, const uint8_t *data, uint16_t len)
         }
         if (e->tx_head - e->tx_tail >= E1000_TX_RING_SIZE - 1) {
             e->tx_stalls++;
-            net_unlock(flags);
+            net_link_leave(flags);
             return NETDEV_TX_DROPPED;
         }
     }
@@ -745,7 +745,7 @@ static int e1000_tx_frame(struct e1000 *e, const uint8_t *data, uint16_t len)
     io->w32(e, E1000_TDT, e->tx_head % E1000_TX_RING_SIZE);
 
     e->tx_packets++;
-    net_unlock(flags);
+    net_link_leave(flags);
     return NETDEV_TX_OK;
 }
 

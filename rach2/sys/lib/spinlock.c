@@ -358,6 +358,11 @@ void raw_spin_lock(struct spinlock *lock)
     }
 }
 
+int raw_spin_trylock(struct spinlock *lock)
+{
+    return q_trylock(lock);
+}
+
 /** The release is one store of 0 to the locked byte, as Linux's
  * native_queued_spin_unlock (arch/x86/include/asm/qspinlock.h:44); the
  * pending waiter or the queue's head sees it. */

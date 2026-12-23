@@ -291,7 +291,7 @@ const struct netdev_ops rtl8139_netdev = {"RTL8139",
  * A short frame is padded with zeroes to the 60-byte minimum, so that no
  * bytes of an earlier frame are sent. The four slots and `tx_idx` are shared
  * by senders in system calls and in interrupt handlers, so the copy and the
- * register writes run under `net_lock`, which nests.
+ * register writes run under `net_link_enter`, which nests.
  *
  * QEMU's card sends a frame as its TSD is written, so a slot is free again
  * by the time the rotation comes back to it, and the OWN bit is not polled.
@@ -308,7 +308,7 @@ int rtl8139_tx(void *dev, const uint8_t *data, uint16_t len)
         return NETDEV_TX_DROPPED;
     }
 
-    eflags = net_lock();
+    eflags = net_link_enter();
 
     k_memcpy(tx_buf[tx_idx], data, len);
 
@@ -323,7 +323,7 @@ int rtl8139_tx(void *dev, const uint8_t *data, uint16_t len)
 
     tx_idx = (tx_idx + 1) & 3;
 
-    net_unlock(eflags);
+    net_link_leave(eflags);
     return NETDEV_TX_OK;
 }
 

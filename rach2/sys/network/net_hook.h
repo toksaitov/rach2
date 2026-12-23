@@ -76,8 +76,8 @@ struct net_pkt {
 };
 
 /* A hook: its verdict on `pkt` at `point`, NET_HOOK_PRE_ROUTING to
- * NET_HOOK_POST_ROUTING. It runs under net_lock with interrupts off, and
- * may not sleep. */
+ * NET_HOOK_POST_ROUTING. It runs inside a bracket (net.h), of either kind,
+ * so beside the hooks of other processors, and may not sleep. */
 typedef int (*net_hook_fn)(void *priv, struct net_pkt *pkt, int point);
 
 /* One registered hook, which its part owns and keeps for the life of the
@@ -111,7 +111,7 @@ int net_hook_any(int family, int point);
 /**
  * Run the hooks of `family` and `point` on `pkt` in priority order, until
  * one gives a verdict other than NET_ACCEPT. Returns that verdict, or
- * NET_ACCEPT, at once when there are none. The caller holds net_lock.
+ * NET_ACCEPT, at once when there are none. The caller is in a bracket.
  */
 int net_hook_run(int family, int point, struct net_pkt *pkt);
 

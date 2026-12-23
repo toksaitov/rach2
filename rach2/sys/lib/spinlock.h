@@ -94,6 +94,9 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags);
  * the checker and its reports take themselves (Linux's arch_spin_lock). */
 void raw_spin_lock(struct spinlock *lock);
 
+/** Take `lock` as `spin_trylock` does, without the checker. */
+int raw_spin_trylock(struct spinlock *lock);
+
 /** Give back a lock `raw_spin_lock` took. */
 void raw_spin_unlock(struct spinlock *lock);
 

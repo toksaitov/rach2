@@ -223,7 +223,7 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * namespace's `lo` is up with its address, and is -ENETUNREACH otherwise.
  *
  * A datagram is built in a buffer of this file's, so the caller has
- * interrupts off (`net_lock` in a system call).
+ * interrupts off (a bracket of net.h in a system call).
  */
 int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payload, uint16_t plen,
                uint8_t ttl, int pmtudisc, int ifindex);

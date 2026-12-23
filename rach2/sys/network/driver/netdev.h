@@ -100,8 +100,8 @@ struct netdev_counters {
  * `tx` sends one Ethernet frame, from the destination address through the
  * payload, without the frame check sequence, which the card appends, and
  * returns `NETDEV_TX_OK` or `NETDEV_TX_DROPPED`. It is called from system
- * calls and from interrupt handlers, with `net_lock` held or not, and each
- * driver takes `net_lock` itself around its ring.
+ * calls and from interrupt handlers, in a bracket or outside one, and each
+ * driver takes `net_link_enter` itself around its ring.
  *
  * `stop` stops the card: receiver and transmitter off, interrupts masked,
  * and PCI bus mastering cleared, which ends the card's DMA whatever its

@@ -119,6 +119,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 int ethernet_tx(struct netdev *out, const uint8_t *dst_mac, uint16_t ethertype,
                 const uint8_t *payload, uint16_t plen)
 {
+    net_assert_link();
     if (!out) {
         return NETDEV_TX_DROPPED;
     }
@@ -140,6 +141,7 @@ int ethernet_tx_frame(struct netdev *out, const uint8_t *frame, uint16_t len)
     uint16_t ethertype, plen;
     int inet;
 
+    net_assert_link();
     if (len < ETH_HDR_SIZE || len > ETH_HDR_SIZE + ETH_MTU) {
         out->tx_dropped++;
         return len < ETH_HDR_SIZE ? NETDEV_TX_DROPPED : ETHERNET_TX_TOOLONG;

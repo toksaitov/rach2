@@ -2530,7 +2530,7 @@ static int tcp_addr_is(net_addr_t a, net_addr_t b, int bound)
  * of this machine owns, whatever scope it names, is on no card, since IPv6
  * routing finds such an address before it reads the scope and its segments
  * come off the loopback backlog, which every binding takes
- * (`tcp_rx_card_ok`). Reads the cards' addresses, under `net_lock`. */
+ * (`tcp_rx_card_ok`). Reads the cards' addresses, inside a bracket. */
 static uint32_t tcp_pair_card(net_addr_t remote_ip, int ifindex)
 {
     net_addr_t bare = remote_ip;
@@ -3614,7 +3614,8 @@ static void tcp_put_off(struct tcb *tcb, unsigned int work)
 }
 
 /** Do the work `work` on `tcb`, or leave it to the call that has its socket.
- * The caller holds the block, which may be freed by this, and `net_lock`. */
+ * The caller is in a bracket and holds the block, which may be freed by
+ * this. */
 static void tcp_work(struct tcb *tcb, unsigned int work)
 {
     uint32_t flags = socket_lock_spin(tcb->sk);
