@@ -1271,6 +1271,20 @@ uint32_t devfs_rdev(struct fd_entry *e)
     return 0;
 }
 
+/** No row's descriptor is a device's: an inode of 0. */
+uint32_t devfs_fd_ino(struct fd_entry *e)
+{
+    (void)e;
+    return 0;
+}
+
+/** No row's descriptor is a device's: root's. */
+void devfs_fd_owner(struct fd_entry *e, uint32_t *uid, uint32_t *gid)
+{
+    (void)e;
+    *uid = *gid = 0;
+}
+
 /** No row's descriptor is a raw device: 0. */
 int devfs_fd_is_raw(struct fd_entry *e)
 {
@@ -1572,6 +1586,16 @@ uint32_t procfs_task_links(int pid)
 {
     (void)pid;
     return 0;
+}
+
+/** No row follows a /proc/PID/fd link: -ENOENT. */
+int procfs_fd_hold(int pid, int fd, int use_real, struct fd_entry *out)
+{
+    (void)pid;
+    (void)fd;
+    (void)use_real;
+    (void)out;
+    return -ENOENT;
 }
 
 /** No row reads a /proc/PID/fd link: -ENOENT. */
@@ -2472,6 +2496,13 @@ void ns_get(struct ns_common *c)
 void ns_put(struct ns_common *c)
 {
     (void)c;
+}
+
+/** No row's descriptor names a namespace: NULL. */
+struct ns_common *nsfs_ns(const struct fd_entry *e)
+{
+    (void)e;
+    return NULL;
 }
 
 /** NULL: no row has a file of a namespace. */

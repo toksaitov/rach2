@@ -175,6 +175,11 @@ struct vfs_mount;
  */
 struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err);
 
+/** `fd_keep` of the copy `copy`, which the caller took and which this takes
+ * over: the record, or NULL when the heap has no room, with the copy given
+ * back. */
+struct fd_kept *fd_keep_copy(struct fd_entry *copy, struct fd_entry **entry);
+
 /**
  * The node of `mnt` that the description `kept` holds names now, or `node`
  * when it names none there: a KRFFS relocation moves the description's node

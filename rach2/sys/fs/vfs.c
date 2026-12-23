@@ -8500,6 +8500,7 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
                     int use_real)
 {
     struct vpath vp = ((struct synth_node *)found)->vp;
+    struct vfs_name *name = NULL;
     struct vfs_ref exe;
     int rc, pid;
 
@@ -8507,10 +8508,12 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
     for (;;) {
         pid = procfs_resolve_id(&vp);
 
-        rc = pid < 0 ? -ENOENT : procfs_exe_file(pid, &exe, use_real);
+        rc = pid < 0 ? -ENOENT : procfs_exe_file(pid, &exe, entry ? &name : NULL, use_real);
         if (rc != 0 || exe.mnt == cur->mnt) {
             break;
         }
+        vfs_name_put(name);
+        name = NULL;
         rc = walk_to_mount(cur, &exe, locked);
         if (rc != 0) {
             return rc;
@@ -8518,7 +8521,7 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
     }
     if (rc == 0) {
         if (entry) {
-            *entry = procfs_exe_entry(pid, use_real);
+            *entry = name;
         }
         walk_take_node(cur, &exe);
     }
