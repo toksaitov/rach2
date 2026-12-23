@@ -655,6 +655,17 @@ static void check_figures(void)
     step_us = call_us = take_us = 0;
 }
 
+/** `usb_idle_ticks` with the scheduler on, as an idle entry asks it. */
+static uint32_t idle_ticks(void)
+{
+    uint32_t ticks;
+
+    scheduler_on = 1;
+    ticks = usb_idle_ticks();
+    scheduler_on = 0;
+    return ticks;
+}
+
 /**
  * The thread's side: the handler's and a request's wake, the rest that
  * leaves the stack to the timer's looks, what a look and other LEDs ask for,
@@ -670,13 +681,13 @@ static void check_thread(void)
     CHECK("the thread polls until the stack has rested", !usb_quiet);
     usb_poll();
     CHECK("and the timer does not look meanwhile", controllers[0].looks == 0);
-    CHECK("its looks are a tenth of a second apart", usb_idle_ticks() == IDLE_LOOK_TICKS);
+    CHECK("its looks are a tenth of a second apart", idle_ticks() == IDLE_LOOK_TICKS);
     usb_serve_idle();
     now_us += USB_REST_US;
     usb_serve_idle();
     CHECK("a second in which nothing moved is a rest", usb_quiet);
 
-    kernel_ticks += IDLE_LOOK_TICKS;
+    kernel_ticks += IDLE_LOOK_TICKS - kernel_ticks % IDLE_LOOK_TICKS;
     usb_poll();
     CHECK("the timer looks at every controller at rest",
           controllers[0].looks == 1 && controllers[1].looks == 1);
@@ -684,11 +695,12 @@ static void check_thread(void)
     kernel_ticks += IDLE_LOOK_TICKS - 1;
     usb_poll();
     CHECK("nor looks again before a tenth of a second", controllers[0].looks == 1);
+    CHECK("and the time until it does counts from the last look", idle_ticks() == 1);
     leds = 2;
-    CHECK("other LEDs ask for a look at once", usb_idle_ticks() == 1);
+    CHECK("other LEDs ask for a look at once", idle_ticks() == 1);
     usb_poll();
     CHECK("which wakes the thread", usb_work && wakes == 1);
-    CHECK("once", usb_idle_ticks() == IDLE_LOOK_TICKS);
+    CHECK("once", idle_ticks() == IDLE_LOOK_TICKS);
     usb_serve_idle();
     CHECK("whose pass shows them and is no rest", rest_leds == 2 && !usb_quiet);
     now_us += USB_REST_US;
@@ -709,6 +721,7 @@ static void check_thread(void)
 
     controllers[1].found = 1;
     kernel_ticks += IDLE_LOOK_TICKS;
+    CHECK("a look that is due is asked for at once", idle_ticks() == 1);
     usb_poll();
     CHECK("a look that finds something wakes the thread", usb_work && wakes == 4);
     controllers[1].events = 1;
