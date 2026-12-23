@@ -1208,7 +1208,7 @@ static void ptm_close(fd_entry_t *e)
 }
 
 /* The ioctls of either end come through `pty_ioctl` (syscall.c), which takes
- * the big lock where one needs it. */
+ * the big lock for each that reaches more than the pair's lock covers. */
 static const struct file_ops ptm_ops = {
     ptm_read,  ptm_write, ptm_poll, ptm_ioctl,
     ptm_close, NULL,      NULL,     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
