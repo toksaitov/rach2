@@ -86,6 +86,7 @@ static void count_add(unsigned int n)
 
 void rcu_qs(void)
 {
+    lockdep_rcu_quiet((uintptr_t)(const char *)__builtin_return_address(0));
     count_add(2u);
 }
 

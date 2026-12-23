@@ -3728,7 +3728,7 @@ static const struct vfs_ops vfat_ops = {
     0,                /* create_open */
     0,                /* bmap */
     0,                /* node_lock */
-    0,                /* lookup_held */
+    0,                /* lookup_rcu */
     0,                /* hold_unless_gone */
 };
 

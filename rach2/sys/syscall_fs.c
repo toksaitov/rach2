@@ -13101,7 +13101,7 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
  * finds by a path absolute or relative to the working or a descriptor's
  * directory (`vfs_resolve_cached`, `path_from_text_unlocked`), on a type that
  * sets `reads_unlocked`, whose `readlink` reads the link under its own lock,
- * or that has `lookup_held`, whose held node keeps its target, as Linux's
+ * or that has `lookup_rcu`, whose node keeps its target, as Linux's
  * readlinkat walks a path under RCU first and reads an ext2 link under no
  * global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). The count copied, a
  * negative errno, or CALL_LOCKED with nothing done, for `do_readlink` under
@@ -13131,7 +13131,7 @@ static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, 
     }
     ops = ref.mnt->type->ops;
     link = NULL;
-    if ((vfs_mount_base(ref.mnt)->type->reads_unlocked || ops->lookup_held) && ops->readlink) {
+    if ((vfs_mount_base(ref.mnt)->type->reads_unlocked || ops->lookup_rcu) && ops->readlink) {
         link = path_buf_get();
         if (!link) {
             vfs_cached_release(&ref);

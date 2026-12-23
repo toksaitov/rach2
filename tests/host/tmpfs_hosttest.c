@@ -1434,13 +1434,22 @@ static void acls(void)
     process_fs.umask = 0;
 }
 
+/** A name as a walk without the big lock takes it: `tmpfs_lookup_rcu`, then
+ * a hold on the node it found, unless that is going (-EAGAIN). */
+static int found_held(struct vfs_mount *m, void *dir, const char *name, void **node)
+{
+    int rc = tmpfs_lookup_rcu(m, dir, name, node);
+
+    return rc == 0 && !tmpfs_hold_unless_gone(m, *node) ? -EAGAIN : rc;
+}
+
 /**
  * What a walk without the big lock calls: a name found, held, and one that is
  * absent; a node that is no directory and a directory of more than WALK_NAMES
  * names, left to `tmpfs_lookup`; the attributes `getattr` gives; a link's
  * target, and neither one that does not fit nor a file's; and a last hold
  * given back while the node has a name, but refused with nothing changed once
- * it has none.
+ * it has none, when a node with no hold either takes none.
  */
 static void walk_operations(void)
 {
@@ -1454,10 +1463,10 @@ static void walk_operations(void)
     d = look(NULL, "walk");
     f = make(d, "f", 0640);
     CHECK(d->refs == 1 && f->refs == 1);
-    CHECK(tmpfs_lookup_held(&mnt, d, "f", &n) == 0 && n == f && f->refs == 2);
+    CHECK(found_held(&mnt, d, "f", &n) == 0 && n == f && f->refs == 2);
     CHECK(tmpfs_put_unless_last(&mnt, f) == 1 && f->refs == 1);
-    CHECK(tmpfs_lookup_held(&mnt, d, "g", &n) == -ENOENT);
-    CHECK(tmpfs_lookup_held(&mnt, f, "g", &n) == -EAGAIN);
+    CHECK(found_held(&mnt, d, "g", &n) == -ENOENT);
+    CHECK(found_held(&mnt, f, "g", &n) == -EAGAIN);
 
     CHECK(tmpfs_getattr(&mnt, f, &st) == 0);
     tmpfs_walk_attrs(f, &at);
@@ -1471,10 +1480,14 @@ static void walk_operations(void)
     tmpfs_put(&mnt, s);
 
     CHECK(tmpfs_put_unless_last(&mnt, f) == 1 && f->refs == 0);
-    CHECK(tmpfs_lookup_held(&mnt, d, "f", &n) == 0 && f->refs == 1);
+    CHECK(found_held(&mnt, d, "f", &n) == 0 && f->refs == 1);
     CHECK(tmpfs_unlink(&mnt, d, "f") == 0);
-    CHECK(tmpfs_lookup_held(&mnt, d, "f", &n) == -ENOENT);
+    CHECK(found_held(&mnt, d, "f", &n) == -ENOENT);
     CHECK(tmpfs_put_unless_last(&mnt, f) == 0 && f->refs == 1);
+    CHECK(tmpfs_hold_unless_gone(&mnt, f) == 1 && f->refs == 2);
+    f->refs = 0;
+    CHECK(tmpfs_hold_unless_gone(&mnt, f) == 0 && f->refs == 0);
+    f->refs = 1;
     tmpfs_put(&mnt, f);
 
     for (i = 0; i < WALK_NAMES; i++) {
@@ -1483,13 +1496,13 @@ static void walk_operations(void)
         name[2] = (char)('0' + i / 10 % 10);
         name[3] = (char)('0' + i % 10);
         name[4] = '\0';
-        CHECK(d->nentries < WALK_NAMES || tmpfs_lookup_held(&mnt, d, "s", &n) == 0);
+        CHECK(d->nentries < WALK_NAMES || found_held(&mnt, d, "s", &n) == 0);
         if (d->nentries == WALK_NAMES) {
             CHECK(tmpfs_put_unless_last(&mnt, n) == 1);
         }
         tmpfs_put(&mnt, make(d, name, 0600));
     }
-    CHECK(d->nentries == WALK_NAMES + 1 && tmpfs_lookup_held(&mnt, d, "s", &n) == -EAGAIN);
+    CHECK(d->nentries == WALK_NAMES + 1 && found_held(&mnt, d, "s", &n) == -EAGAIN);
     while (i-- > 0) {
         name[1] = (char)('0' + i / 100);
         name[2] = (char)('0' + i / 10 % 10);

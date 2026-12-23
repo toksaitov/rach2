@@ -464,36 +464,47 @@ struct lookup_key {
 };
 
 /**
- * The entry of `key` in `dir` of `mnt` as `dcache_lookup` answers from the
- * cache: 0 with the node held in `*node`, -ENOENT for a negative entry, or
+ * The entry of `key` in `dir` of `mnt`, in the caller's RCU read section: 0
+ * with its node in `*node`, not held, -ENOENT for a negative entry, or
  * -EAGAIN when there is none. A hit marks the entry recent, which writes to
- * its line once for each pass of the age list, and is counted when `count`
- * is set. The read section keeps the memory of the entry and its node; a
- * node whose last hold has gone since is no answer (`hold_unless_gone`), as
- * Linux takes a reference on a name only while it lives
- * (`lockref_get_not_dead`, fs/namei.c:777).
+ * its line once for each pass of the age list.
  */
-static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node,
-               int count)
+static int peek(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node)
 {
-    struct dentry *e;
-    int rc = -EAGAIN;
+    struct dentry *e = find(mnt, dir, key->name, key->len, key->hash);
+
+    if (!e) {
+        return -EAGAIN;
+    }
+    if (!*(volatile int *)&e->recent) {
+        *(volatile int *)&e->recent = 1;
+    }
+    *node = e->node;
+    return e->node ? 0 : -ENOENT;
+}
+
+/**
+ * `peek` for `dcache_lookup`, with the node held and the hit counted. The
+ * read section keeps the memory of the entry and its node; a node whose last
+ * hold has gone since is no answer (`hold_unless_gone`), as Linux takes a
+ * reference on a name only while it lives (`lockref_get_not_dead`,
+ * fs/namei.c:777).
+ */
+static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void **node)
+{
+    void *found = NULL;
+    int rc;
 
     rcu_read_lock();
-    e = find(mnt, dir, key->name, key->len, key->hash);
-    if (e) {
-        if (!*(volatile int *)&e->recent) {
-            *(volatile int *)&e->recent = 1;
-        }
-        if (!e->node) {
-            rc = -ENOENT;
-        } else if (mnt->type->ops->hold_unless_gone(mnt, e->node)) {
-            *node = e->node;
-            rc = 0;
-        }
+    rc = peek(mnt, dir, key, &found);
+    if (rc == 0 && !mnt->type->ops->hold_unless_gone(mnt, found)) {
+        rc = -EAGAIN;
     }
     rcu_read_unlock();
-    if (count && rc != -EAGAIN) {
+    if (rc == 0) {
+        *node = found;
+    }
+    if (rc != -EAGAIN) {
         dcache_count_hits(1);
     }
     return rc;
@@ -517,7 +528,7 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
     }
     key.name = name;
     key.hash = hash_of(dir, name, &key.len);
-    rc = hit(mnt, dir, &key, node, 1);
+    rc = hit(mnt, dir, &key, node);
     if (rc != -EAGAIN) {
         return rc;
     }
@@ -534,7 +545,7 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
 
 int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
-    int rc;
+    struct lookup_key key;
 
     if (dot_name(name)) {
         return mnt->type->ops->lookup(mnt, dir, name, node);
@@ -542,26 +553,24 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
     if (!cacheable(mnt)) {
         return mnt->dev ? -EAGAIN : mnt->type->ops->lookup(mnt, dir, name, node);
     }
-    rc = dcache_lookup_hit(mnt, dir, name, node);
-    if (rc != -EAGAIN) {
-        dcache_count_hits(1);
+    if (!dir) {
+        dir = mnt->root;
     }
-    return rc;
+    key.name = name;
+    key.hash = hash_of(dir, name, &key.len);
+    return hit(mnt, dir, &key, node);
 }
 
-int dcache_lookup_hit(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     struct lookup_key key;
 
     if (!cacheable(mnt) || dot_name(name)) {
         return -EAGAIN;
     }
-    if (!dir) {
-        dir = mnt->root;
-    }
     key.name = name;
     key.hash = hash_of(dir, name, &key.len);
-    return hit(mnt, dir, &key, node, 0);
+    return peek(mnt, dir, &key, node);
 }
 
 void dcache_count_hits(uint32_t n)

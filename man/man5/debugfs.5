@@ -567,15 +567,18 @@ its next tick, and a read counts them as zero until then.
 Mode 0600, only in the kernel built with
 .Ql make rach2-lockdep .
 Reads
-.Ql abba irq ,
+.Ql abba irq rcu ,
 the words a write takes.
 A write of
 .Ql abba
 takes two locks of its own in one order and then in the other, and
 .Ql irq
 takes one lock in an interrupt's context, a second with interrupts on,
-and then the second while it holds the first, so that the lock-order checker reports a possible deadlock and an interrupt
-inversion in the kernel log and counts them in
+and then the second while it holds the first, and
+.Ql rcu
+passes a quiescent state in an RCU read section, so that the lock-order
+checker reports a possible deadlock, an interrupt
+inversion and a sleep in a read section in the kernel log and counts them in
 .Pa /proc/lockdep_stats .
 Each report is made once a boot.
 Another text fails with

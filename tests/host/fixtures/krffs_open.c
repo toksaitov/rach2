@@ -130,10 +130,14 @@ static void cnode_set(int i, int parent, const char *name, uint32_t mode, const 
     cn[i].refs = 0;
 }
 
+/* The holds taken on nodes of the model since a row cleared it. */
+static int cache_holds;
+
 /** Take a hold on a model node. */
 static void cache_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
+    cache_holds++;
     ((struct cnode *)node)->refs++;
 }
 
@@ -157,6 +161,21 @@ static int cache_put_unless_last(struct vfs_mount *mnt, void *node)
         return 1;
     }
     return 0;
+}
+
+/** Hold a node the walk found with none: every node of the model lives. */
+static int cache_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    cache_hold(mnt, node);
+    return 1;
+}
+
+/** What a walk asks of a node: its mode and root's ownership. */
+static void cache_walk_attrs(void *node, struct vfs_stat *st)
+{
+    st->mode = ((struct cnode *)node)->mode;
+    st->uid = 0;
+    st->gid = 0;
 }
 
 /** A node's attributes: its mode and root's ownership. */
@@ -215,15 +234,14 @@ static int cache_same(const char *a, const char *b)
     return *a == *b;
 }
 
-/** The name cache's entry for `name` in `dir` of the model, held: 0, or
+/** The name cache's entry for `name` in `dir` of the model, not held: 0, or
  * -EAGAIN for a name it does not keep. */
-static int cache_hit(void *dir, const char *name, void **node)
+static int cache_find(void *dir, const char *name, void **node)
 {
     int i;
 
     for (i = 0; i < C_NODES; i++) {
         if (cn[i].parent == dir && cn[i].name && cache_same(cn[i].name, name)) {
-            cn[i].refs++;
             *node = &cn[i];
             return 0;
         }
@@ -235,8 +253,11 @@ static int cache_hit(void *dir, const char *name, void **node)
  * the two walks take: the model's names, held. 0, or -ENOENT. */
 static int cache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
-    (void)mnt;
-    return cache_hit(dir, name, node) == 0 ? 0 : -ENOENT;
+    if (cache_find(dir, name, node) != 0) {
+        return -ENOENT;
+    }
+    cache_hold(mnt, *node);
+    return 0;
 }
 
 static const struct vfs_ops cache_ops = {
@@ -247,6 +268,8 @@ static const struct vfs_ops cache_ops = {
     .readlink = cache_readlink,
     .put_unless_last = cache_put_unless_last,
     .readlink_cached = cache_readlink_cached,
+    .walk_attrs = cache_walk_attrs,
+    .hold_unless_gone = cache_hold_unless_gone,
 };
 static const struct vfs_type cache_type = {
     .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1};
@@ -353,6 +376,13 @@ static struct spinlock loop_lock = SPINLOCK_INIT;
 static char *path_buf_get(void)
 {
     return calloc(1, VFS_PATH_MAX);
+}
+
+/** The host heap gives a page without a sleep. */
+static int path_buf_ready(int n)
+{
+    (void)n;
+    return 1;
 }
 
 /** Every path in this fixture starts at the model root. */
@@ -553,12 +583,12 @@ static int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *na
     return -EAGAIN;
 }
 
-/** The cached walk's lookup: the model's names, and none of KRFFS's, which
- * keeps no names in the cache. */
-static int dcache_lookup_hit(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+/** The cached walk's lookup: the model's names, not held, and none of
+ * KRFFS's, which keeps no names in the cache. */
+static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     if (mnt->type == &cache_type) {
-        return cache_hit(dir, name, node);
+        return cache_find(dir, name, node);
     }
     return dcache_lookup_cached(mnt, dir, name, node);
 }
@@ -626,6 +656,12 @@ void vfs_seq_wait(uint64_t *seq)
 void walk_gate(int event)
 {
     (void)event;
+}
+
+/** No row arms the walk gate. */
+int walk_gate_armed(void)
+{
+    return 0;
 }
 
 /** The walk gate's fault, which no row arms. */
@@ -719,7 +755,16 @@ static uint64_t fixture_hop_store[64];
 #define hop_memos ((struct hop_memo *)fixture_hop_store)
 
 struct walk_check;
-static int cached_cross(struct vfs_ref *cur);
+static int cached_cross(struct vfs_ref *cur, int held);
+
+/* The waiters for a mount's operations and the clock: no row unmounts. */
+#define TICK_HZ 250u
+static volatile uint64_t kernel_ticks;
+static uint32_t drain_waiters;
+static wait_queue_t drain_wq;
+
+/* The kernel keeps slot 0's record apart from the table, which may move. */
+#define root_record (mounts[0])
 static int walk_keep_take(const struct vfs_ref *ref, int locked, const struct walk_check *wc);
 
 /** Both fixture processes make system calls; neither is a kernel thread. */
@@ -1699,7 +1744,7 @@ static int cache_quiet(void)
  * (fs/namei.c): it follows a link whose target the node holds, relative
  * from the link's directory and absolute from the root, as pick_link and
  * nd_jump_root (fs/namei.c:970-1000, 1877-1882), "/" among them, and
- * leaves any other link to the full walk (fs/namei.c:1860-1870); it
+ * reads any other link once it has its holds (fs/namei.c:1860-1870); it
  * crosses a covering mount its namespace sees, as __follow_mount_rcu
  * (fs/namei.c:1521-1563), stays on the directory under one it does not,
  * and leaves to the full walk one it cannot judge. A file bind's crossing
@@ -1732,13 +1777,21 @@ static void cached_walks(void)
     mounts = cache_table;
     mount_slots = C_MOUNTS;
     check(cached_at("/bin/tool", NULL, &croot, C_TOOL) == 0, "the cached walk finds a file");
+    cache_holds = 0;
+    check(cached_at("/data/pfx/../pfx/dosdevices/c:/win", NULL, &cnamed, C_WIN) == 0 &&
+              cache_holds == 1,
+          "and holds the last node alone, whatever it came through");
+    cache_holds = 0;
+    check(cached_at("/bin/none", NULL, &croot, C_TOOL) == VFS_CACHED_MISS && cache_holds == 0,
+          "and nothing for a path it leaves to the full walk");
     check(cached_at("/rel", NULL, &croot, C_TOOL) == 0,
           "and follows a fast link's relative target from the link's directory");
     check(cached_at("/abs", NULL, &croot, C_TOOL) == 0, "and an absolute target from the root");
     check(cached_at("/top/bin/tool", NULL, &croot, C_TOOL) == 0,
           "and a link to \"/\", whose spliced path begins with two slashes");
-    check(cached_at("/slow", NULL, &croot, C_TOOL) == VFS_CACHED_MISS,
-          "and leaves a link whose target the node does not hold to the full walk");
+    cache_holds = 0;
+    check(cached_at("/slow", NULL, &croot, C_TOOL) == 0 && cache_holds > 1,
+          "and takes its holds to read a link whose target the node does not hold");
     check(cached_at("/cover/inner", NULL, &cother, C_INNER) == 0,
           "it crosses a covering mount onto that mount's root");
     check(cached_at("/unseen/here", NULL, &croot, C_HERE) == 0,
