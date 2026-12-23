@@ -3478,22 +3478,32 @@ static int cached_stands(const struct vfs_ref *at)
 
 /**
  * Where the cached walk `w`, in CACHED_READS, starts on `path`, into `at`: the
- * caller's `start` for a relative path, which the caller holds, else the
- * calling process's root or the root mount's. The root's mount and node are
- * two words, read with no lock and only taken when neither the count of the
- * process's directories nor the places' sequence, one of which every change
- * of a root moves before it stores either, has moved since the walk began
- * (`walk_seen_places_still`), as Linux's `set_root` reads `fs->root` under
- * `fs->seq` (fs/namei.c:943-965); so every absolute link of the walk finds the
- * same root. 0; WALK_HOP; or WALK_FULL as `cached_start` returns it.
+ * caller's `start` for a relative path, which the caller holds, or with none
+ * the calling process's working directory, and for an absolute path its root
+ * or the root mount's. The root's or the working directory's mount and node
+ * are two words, read with no lock and only taken when neither the count of
+ * the process's directories nor the places' sequence, one of which every
+ * change of either moves before it stores one, has moved since the walk began
+ * (`walk_seen_places_still`), as Linux's `set_root` and `path_init` read
+ * `fs->root` and `fs->pwd` under `fs->seq` (fs/namei.c:943-965); so every
+ * absolute link of the walk finds the same root. 0; WALK_HOP; or WALK_FULL as
+ * `cached_start` returns it.
  */
 static int cached_start_rcu(struct cached_walk *w, const struct vfs_ref *start, const char *path,
                             struct vfs_ref *at)
 {
     const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
 
-    if (path[0] != '/' && start) {
-        *at = *start;
+    if (path[0] != '/') {
+        if (start) {
+            *at = *start;
+        } else {
+            at->mnt = fs ? rcu_dereference(struct vfs_mount, fs->cwd_mnt) : NULL;
+            at->node = fs ? rcu_dereference(void, fs->cwd_node) : NULL;
+            if (!at->mnt || !at->node || !walk_seen_places_still(w->seen)) {
+                return WALK_FULL;
+            }
+        }
         return vfs_mount_seen_word(at->mnt) == 1 && cached_stands(at) ? 0 : WALK_FULL;
     }
     if (path[0] == '/' && path[1] == '/') {
@@ -4758,8 +4768,7 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
     if (entry) {
         *entry = NULL;
     }
-    if (!path || (path[0] != '/' && !start) || !vfs_root_mounted() ||
-        path_buf_start(path, &held, &rest) != 0 ||
+    if (!path || !vfs_root_mounted() || path_buf_start(path, &held, &rest) != 0 ||
         (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK | VFS_WALK_CREATE |
                    VFS_WALK_TABLES)) ||
         (current_proc && current_proc->walk_replay)) {
