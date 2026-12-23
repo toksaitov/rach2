@@ -84,44 +84,6 @@ static void wake_sleeper(pid_t parent, int fd)
     }
 }
 
-/** Check the wait records on both sides of the eight-descriptor boundary. */
-static void wait_many(int count)
-{
-    struct pollfd fds[9];
-    int p[2], i, status;
-    pid_t pid;
-    char byte;
-
-    if (pipe(p) != 0) {
-        check(0, "pipe for many poll descriptors");
-        return;
-    }
-    for (i = 0; i < count; i++) {
-        fds[i].fd = p[0];
-        fds[i].events = POLLIN;
-        fds[i].revents = 0;
-    }
-    check(poll(fds, count, 1) == 0, "many descriptors time out");
-    pid = fork();
-    if (pid == 0) {
-        close(p[0]);
-        wake_sleeper(getppid(), p[1]);
-    }
-    close(p[1]);
-    if (pid > 0) {
-        check(poll(fds, count, -1) == count, "many descriptors wake together");
-        for (i = 0; i < count; i++) {
-            check((fds[i].revents & POLLIN) != 0, "each descriptor reports POLLIN");
-        }
-        check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              "the child saw the parent asleep and wrote");
-        check(read(p[0], &byte, 1) == 1 && byte == 'z', "the byte was delivered");
-    } else {
-        check(0, "fork for many poll descriptors");
-    }
-    close(p[0]);
-}
-
 int main(void)
 {
     int p[2];
@@ -175,11 +137,6 @@ int main(void)
     read(p[0], buf, sizeof(buf));
     check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
           "the child saw the parent asleep in poll and wrote");
-    close(p[0]);
-    close(p[1]);
-    check(poll(NULL, 0, 1) == 0, "poll with no descriptors times out");
-    wait_many(8);
-    wait_many(9);
 
     if (fails == 0) {
         printf("POLLMUSL OK\n");

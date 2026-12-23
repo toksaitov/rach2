@@ -41,11 +41,9 @@ void diskinfo_ata_string(char *out, int chars, const volatile uint16_t *id, int 
 }
 
 /**
- * Write the decimal digits of v and return their number. If cap cannot
- * hold the number and its terminator, return 0 and write an empty string
- * when cap is positive. On i686 divide over 32-bit halves, folding the
- * high half's remainder into the low half a nibble at a time, to avoid a
- * libgcc helper.
+ * Long division by ten over 32-bit halves: the remainder of the high half is
+ * folded into the low half a nibble at a time, so no intermediate exceeds 32
+ * bits.
  */
 int diskinfo_u64_dec(char *out, int cap, uint64_t v)
 {
@@ -59,10 +57,6 @@ int diskinfo_u64_dec(char *out, int cap, uint64_t v)
         tmp[n++] = '0';
     }
     while (v != 0) {
-#if defined(__x86_64__)
-        tmp[n++] = (char)('0' + v % 10u);
-        v /= 10u;
-#else
         uint32_t hi = (uint32_t)(v >> 32);
         uint32_t lo = (uint32_t)(v & 0xFFFFFFFFu);
         uint32_t qhi = hi / 10u;
@@ -78,7 +72,6 @@ int diskinfo_u64_dec(char *out, int cap, uint64_t v)
         }
         tmp[n++] = (char)('0' + rem);
         v = ((uint64_t)qhi << 32) | (uint64_t)qlo;
-#endif
     }
     if (n + 1 > cap) {
         out[0] = '\0';
