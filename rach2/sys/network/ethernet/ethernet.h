@@ -77,7 +77,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * counts nowhere.
  *
  * The frame is built in a buffer of this file's, so the caller has
- * interrupts off (`net_lock` in a system call).
+ * interrupts off and what lies behind the cards (`net_link_lock`).
  */
 int ethernet_tx(struct netdev *out, const uint8_t *dst_mac, uint16_t ethertype,
                 const uint8_t *payload, uint16_t plen);

@@ -226,7 +226,7 @@ static int restore(struct ath9k *ah, uint8_t *image)
 {
     static const int eeprom_at[] = {AR9300_BASE_ADDR, AR9300_BASE_ADDR_4K, AR9300_BASE_ADDR_512};
     static const int otp_at[] = {AR9300_BASE_ADDR, AR9300_BASE_ADDR_512};
-    static uint8_t word[EEPROM_MAX_BLOCK]; /* attach is single, under the kernel lock */
+    static uint8_t word[EEPROM_MAX_BLOCK]; /* the boot attaches one card, once */
     eeprom_read_op read = NULL;
     int cptr = 0, it, restored = 0;
     unsigned i;

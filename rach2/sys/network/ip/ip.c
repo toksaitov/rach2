@@ -8,6 +8,7 @@
  */
 
 #include "../../bkltimer.h"
+#include "../../hrtimer.h"
 #include "../../klog.h"
 #include "../../lib/lockdep.h"
 #include "../../lib/kerrno.h"
@@ -28,9 +29,11 @@
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
+#include "../../panic.h"
 #include "../../proc/smp.h"
 #include "../../serial.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../timer.h"
 
@@ -252,8 +255,25 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
     }
 }
 
-/* The identification field of the next datagram sent. */
-static uint16_t ip_id_counter = 0;
+/* The datagrams without DF sent, which number them. */
+static volatile unsigned int ip_id_counter;
+
+/**
+ * The identification of a datagram about to be sent with the flags `frag`.
+ * One that may be cut takes the next of the machine's, so that no two
+ * processors give one number to datagrams whose fragments could meet. One with
+ * DF is never put together again, and takes the next of its processor's, which
+ * no other writes, as Linux's ip_select_ident_segs keeps to the socket for it
+ * and goes to a shared table for the others (include/net/ip.h:564-583 in
+ * 6.18.67).
+ */
+static uint16_t ip_next_id(uint16_t frag)
+{
+    if (frag & IP_DF) {
+        return ip_tx_here()->id++;
+    }
+    return (uint16_t)ref_add(&ip_id_counter, 1u);
+}
 
 /* The datagram, or the fragment, being sent: one frame's payload, a buffer
  * for each processor, so that two sends need not share one. */
@@ -509,22 +529,8 @@ void ip_hold_forget(struct netdev *nd)
     }
 }
 
-/* The loopback backlog: datagrams addressed to this machine, and frames a
- * veth sends its peer (`ip_loop_put_frame`), each copied whole into a block
- * of its own on the heap and delivered in the order sent by
- * `ip_loop_drain_from`, from a timer, the idle wait, or the return
- * to user mode of a thread that put one there (WORK_LOOP). It is Linux's
- * backlog, the queues that loopback_xmit fills through __netif_rx
- * (net/core/dev.c, enqueue_to_backlog) and process_backlog empties, kept
- * once for the machine under `net_lock`. One list holds both of Linux's
- * queues: its first `loop_proc` datagrams are the process queue, which a drain
- * has taken and delivers from, and the `loop_qlen` after them the input queue,
- * which a sender appends to. A datagram that finds more than
- * `netdev_max_backlog` on the input queue is dropped and counted, and its
- * sender is told nothing, as loopback_xmit ignores the drop; TCP sends the
- * segment again when it finds it lost. The datagram being delivered is on the
- * process queue, so a reply it sends is judged by what waits behind it
- * alone. */
+/* A datagram on the loopback backlog, or a frame a veth sends its peer
+ * (`ip_loop_put_frame`): this header and the bytes, a block of the heap. */
 struct loop_dgram {
     struct loop_dgram *next;
     /* For a frame (`ip_loop_put_frame`), the interface that receives it,
@@ -535,63 +541,94 @@ struct loop_dgram {
     uint32_t mark;          /* its packet mark, `ip_mark` when put, which its
                                receive's hooks see */
     uint32_t len;           /* its bytes, which follow; 0 once `ip_loop_ns_gone` dropped it */
+    int alone;              /* whether its delivery has the stack to itself (`loop_alone`) */
 };
-static struct loop_dgram *loop_first, *loop_last;
-/* The datagrams on the input queue, Linux's input_pkt_queue. */
-static uint32_t loop_qlen;
-/* The datagrams on the process queue, Linux's process_queue, the one being
- * delivered among them. */
-static uint32_t loop_proc;
+
+/*
+ * The loopback backlog, one for each processor, as Linux's softnet_data: the
+ * queues that loopback_xmit fills through __netif_rx (net/core/dev.c,
+ * enqueue_to_backlog) and process_backlog empties. What threads on two
+ * processors send themselves waits on two queues, which the two deliver beside
+ * each other.
+ *
+ * A sender appends to the input queue. A drain (`loop_drain`), from a timer,
+ * the idle wait, or the return to user mode of a thread that put a datagram
+ * there (WORK_LOOP), moves the whole of it onto the process queue and delivers
+ * from that, in the order sent. The datagram being delivered stays on the
+ * process queue until its delivery is over, in the same bracket, so whoever has
+ * the stack to itself finds every datagram on a queue (`ip_loop_dev_gone`).
+ *
+ * A datagram that finds more than `netdev_max_backlog` on the input queue is
+ * dropped and counted, and its sender is told nothing, as loopback_xmit
+ * ignores the drop; TCP sends the segment again when it finds it lost.
+ *
+ * `lock` guards the members up to `timer`, and `draining`. What follows that
+ * is the processor's that set it, which drains the queue and which need not be
+ * the queue's own: a thread that has moved takes its datagrams from the queue
+ * it left them on (`loop_queue_here`).
+ */
+struct loop_queue {
+    struct spinlock lock;
+    struct loop_dgram *first, *last; /* the input queue, Linux's input_pkt_queue */
+    uint32_t qlen;                   /* the datagrams on it */
+    uint32_t peak;                   /* the most both queues have held at once */
+    volatile uint32_t in;            /* the datagrams put since boot, modulo 2^32 */
+    uint32_t left_idle;              /* those `timer` found with every processor idle */
+    int armed;                       /* whether `timer` is started */
+    struct hrtimer timer;            /* delivers what nobody has by the next tick */
+    volatile int draining;           /* a processor drains it */
+    struct loop_dgram *taken;        /* the process queue, Linux's process_queue */
+    volatile uint32_t out;           /* the datagrams delivered since boot, modulo 2^32 */
+};
+
+/* Each processor's, on cache lines of its own. */
+static union {
+    struct loop_queue q;
+    char pad[(sizeof(struct loop_queue) + 63u) / 64u * 64u];
+} loop_queues[NR_CPUS] __attribute__((aligned(64)));
 
 /* The most datagrams one turn of a drain delivers before it checks its
  * budgets, Linux's dev_rx_weight, the backlog's NAPI weight. */
 #define LOOP_WEIGHT 64
 
-/* The time in microseconds a drain keeps `net_lock` from the other processors,
- * and the delivery under way when it ends. To let it go at every datagram cost
- * a stream between two processors a tenth of its rate. */
+/* The time in microseconds a drain keeps its bracket, for which a processor
+ * that wants the stack to itself waits, and the delivery under way when it
+ * ends. To let it go at every datagram cost a stream between two processors a
+ * tenth of its rate. */
 #define LOOP_HOLD_US 50u
 
 int netdev_max_backlog = 1000;
 int netdev_budget = 300;
 int netdev_budget_usecs = 2 * 1000000 / TICK_HZ;
 
-/* Each processor's counts, as Linux's softnet_data keeps them: the
- * datagrams its drains delivered, those it put on a full backlog, and its
- * drains that ended on either budget. */
-static struct {
-    uint32_t processed;
-    uint32_t dropped;
-    uint32_t squeezed;
-} loop_softnet[NR_CPUS];
+/* What a processor counts, as Linux's softnet_data does: the datagrams its
+ * drains delivered, by who drained them (`IP_LOOP_FROM_*`), those it put on a
+ * full backlog, and its drains that ended on either budget. And the queue it
+ * drains now, or NULL. */
+static union {
+    struct {
+        uint32_t delivered[3];
+        uint32_t dropped;
+        uint32_t squeezed;
+        struct loop_queue *draining;
+    } n;
+    char pad[64];
+} loop_softnet[NR_CPUS] __attribute__((aligned(64)));
 
-/* Each processor's namespace, mark and type of service (ip.h). */
-static struct ip_tx_context ip_tx_contexts[NR_CPUS];
+/* Each processor's context (ip.h), on a cache line of its own. */
+static union {
+    struct ip_tx_context here;
+    char pad[64];
+} ip_tx_contexts[NR_CPUS] __attribute__((aligned(64)));
 
 struct ip_tx_context *ip_tx_here(void)
 {
-    return &ip_tx_contexts[arch_cpu_id()];
+    return &ip_tx_contexts[arch_cpu_id()].here;
 }
 
 /* Whether a drop has been logged. Only the first is: a line for each would
  * wrap the kernel log and lose the boot record with it. */
 static int loop_drop_logged;
-/* The most the backlog has held at once. */
-static uint32_t loop_peak;
-
-/* Nonzero while a processor runs `ip_loop_drain_from`, which lets `net_lock`
- * go between two datagrams. */
-static volatile int loop_draining;
-/* The datagrams put on the backlog and the ones delivered from it since boot,
- * modulo 2^32, changed under `net_lock`: a datagram has been delivered once
- * `loop_out` has reached what `loop_in` was after it was put. */
-static uint32_t loop_in;
-static volatile uint32_t loop_out;
-
-/* What delivers a datagram that no thread's return, idle wait or network
- * timer has by the next tick. */
-static void loop_timer_run(void);
-static struct bkl_timer loop_timer = NET_TIMER_INIT(loop_timer_run, BKL_TICK_IP_LOOP);
 
 /** The first interface of the network namespace `ip_ns`, in the order
  * `netdev_at` lists them, or NULL. */
@@ -650,41 +687,105 @@ int ip_loop_put_on(const uint8_t *dgram, uint32_t total_len, int ifindex)
     return ip_loop_put_parts(dgram, total_len, 0, 0, ifindex);
 }
 
-/** Leave the backlog to whoever comes first: the current thread's return to
- * user mode, which its work (WORK_LOOP) has drain it, or `loop_timer` at the
- * next tick, since the thread may sleep before it returns. */
-static void loop_ask_drain(void)
+/** Whether `q` holds anything, the datagram being delivered included. Without
+ * its lock the answer is right for what the caller has put there itself. */
+static int loop_pending(const struct loop_queue *q)
 {
-    proc_work_set(current_proc, WORK_LOOP);
-    bkl_timer_by(&loop_timer, (uint32_t)tick_count() + 1u);
+    return q->in != q->out;
 }
 
-/** Put `d` at the end of the input queue and have it drained. */
-static void loop_append(struct loop_dgram *d)
+/** The queue on which thread `p` has work (WORK_LOOP), or NULL when it has
+ * none, or all that was there has been delivered. */
+static struct loop_queue *loop_queue_of(const process_t *p)
+{
+    struct loop_queue *q = p ? &loop_queues[p->loop_cpu].q : 0;
+
+    return p && (p->work & WORK_LOOP) && loop_pending(q) ? q : 0;
+}
+
+/** The queue for a datagram sent now: that which this processor drains, whose
+ * deliveries send it; else that on which the current thread's earlier ones
+ * wait, though it has moved since, so that what one thread sends stays in
+ * order; else this processor's. Interrupts are off. */
+static struct loop_queue *loop_queue_here(void)
+{
+    struct loop_queue *q = loop_softnet[arch_cpu_id()].n.draining;
+
+    if (!q) {
+        q = loop_queue_of(current_proc);
+    }
+    return q ? q : &loop_queues[arch_cpu_id()].q;
+}
+
+/** Leave `q` to whoever comes first: the return to user mode of the thread `p`,
+ * unless it is NULL, or the queue's timer at the next tick, since the thread
+ * may sleep before it returns. The caller holds the queue's lock. In a panic no
+ * timer runs. */
+static void loop_ask_drain(struct loop_queue *q, process_t *p)
+{
+    if (p) {
+        p->loop_cpu = (int)(((const char *)q - (const char *)loop_queues) / sizeof(loop_queues[0]));
+        if (!(p->work & WORK_LOOP)) {
+            proc_work_set(p, WORK_LOOP);
+        }
+    }
+    if (!q->armed && !k_panicking()) {
+        q->armed = 1;
+        hrtimer_start_range(&q->timer, timer_tick_at(tick_count() + 1), TICK_NS / 8);
+    }
+}
+
+/** Whether the datagram at `dg` is delivered in a `net_lock` bracket. A whole
+ * one of TCP or UDP is delivered beside other packets (`net_enter`), since all
+ * its way changes has a lock or is the processor's own. The rest are few, and
+ * change what those read or what has no lock: a fragment the unfinished
+ * datagrams, and ICMP the paths' MTUs, the neighbours and the echo sockets. */
+static int loop_alone(const uint8_t *dg)
+{
+    uint8_t proto;
+
+    if ((dg[0] >> 4) == 6) {
+        return dg[6] != IP6_NH_TCP && dg[6] != IP6_NH_UDP;
+    }
+    proto = dg[9];
+    return (read16be(dg + 6) & (IP_MF | IP_FRAG_OFFSET)) ||
+           (proto != IP_PROTO_TCP && proto != IP_PROTO_UDP);
+}
+
+/** Put `d` at the end of the input queue of `q`, which is `loop_queue_here`'s,
+ * and have it drained, which the processor that drains it now does without
+ * being asked. */
+static void loop_append(struct loop_queue *q, struct loop_dgram *d)
 {
     d->next = 0;
-    if (loop_last) {
-        loop_last->next = d;
+    spin_lock(&q->lock);
+    if (loop_softnet[arch_cpu_id()].n.draining != q) {
+        loop_ask_drain(q, current_proc);
+    }
+    if (q->last) {
+        q->last->next = d;
     } else {
-        loop_first = d;
+        q->first = d;
     }
-    loop_last = d;
-    loop_in++;
-    loop_qlen++;
-    loop_ask_drain();
-    if (loop_qlen + loop_proc > loop_peak) {
-        loop_peak = loop_qlen + loop_proc;
+    q->last = d;
+    q->in++;
+    q->qlen++;
+    if (q->in - q->out > q->peak) {
+        q->peak = q->in - q->out;
     }
+    spin_unlock(&q->lock);
 }
 
 /** Count a datagram dropped on a full backlog, on this processor and as a
- * receive drop of `lo`, the interface it was sent on, as enqueue_to_backlog
- * counts it, and log the first. */
-static void loop_drop(struct netdev *lo)
+ * receive drop of `to`, the `lo` it was sent on or the veth it was sent to, as
+ * enqueue_to_backlog counts it, and log the first. */
+static void loop_drop(struct netdev *to)
 {
-    loop_softnet[arch_cpu_id()].dropped++;
-    if (lo) {
-        lo->rx_dropped++;
+    loop_softnet[arch_cpu_id()].n.dropped++;
+    if (to && to->lo_cpus) {
+        to->lo_cpus[arch_cpu_id()].n.dropped++;
+    } else if (to) {
+        to->rx_dropped++;
     }
     if (!loop_drop_logged) {
         loop_drop_logged = 1;
@@ -696,6 +797,7 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
                       int ifindex)
 {
     uint32_t total_len = hlen + plen;
+    struct loop_queue *q = loop_queue_here();
     struct loop_dgram *d;
     struct netdev *lo;
     uint8_t *at;
@@ -705,7 +807,7 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     }
     lo = ip_ns ? ip_ns->lo : netdev_loopback();
     /* Linux compares the int as unsigned: a negative limit drops nothing. */
-    if (loop_qlen > (uint32_t)netdev_max_backlog) {
+    if (q->qlen > (uint32_t)netdev_max_backlog) {
         loop_drop(lo);
         return 0;
     }
@@ -723,19 +825,21 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     d->ifindex = ifindex;
     d->mark = ip_mark;
     d->len = total_len;
-    loop_append(d);
-    if (lo) {
-        lo->tx_packets++;
-        lo->tx_bytes += total_len;
+    d->alone = loop_alone(at);
+    loop_append(q, d);
+    if (lo && lo->lo_cpus) {
+        lo->lo_cpus[arch_cpu_id()].n.packets++;
+        lo->lo_cpus[arch_cpu_id()].n.bytes += total_len;
     }
     return 0;
 }
 
 int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len)
 {
+    struct loop_queue *q = loop_queue_here();
     struct loop_dgram *d;
 
-    if (loop_qlen > (uint32_t)netdev_max_backlog) {
+    if (q->qlen > (uint32_t)netdev_max_backlog) {
         loop_drop(to);
         return -ENOBUFS;
     }
@@ -749,19 +853,37 @@ int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len)
     d->ifindex = 0;
     d->mark = 0;
     d->len = len;
-    loop_append(d);
+    d->alone = 1;
+    loop_append(q, d);
     return 0;
+}
+
+/** Drop the frames for `nd`, unless it is NULL, or else the datagrams of the
+ * namespace `ns`, on the list that begins with `d`. */
+static void loop_forget(struct loop_dgram *d, const struct netdev *nd, const struct netns *ns)
+{
+    for (; d; d = d->next) {
+        if (nd ? d->dev == nd : d->ns == ns) {
+            d->len = 0;
+        }
+    }
+}
+
+/** `loop_forget` on every processor's queues, which are still: the caller has
+ * the stack to itself. */
+static void loop_forget_all(const struct netdev *nd, const struct netns *ns)
+{
+    int c;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        loop_forget(loop_queues[c].q.taken, nd, ns);
+        loop_forget(loop_queues[c].q.first, nd, ns);
+    }
 }
 
 void ip_loop_dev_gone(const struct netdev *nd)
 {
-    struct loop_dgram *d;
-
-    for (d = loop_first; d; d = d->next) {
-        if (d->dev == nd) {
-            d->len = 0;
-        }
-    }
+    loop_forget_all(nd, 0);
 }
 
 /** Put the datagram whose header is in `hdr` and whose `plen` bytes of
@@ -776,9 +898,6 @@ static int loop_put(const uint8_t *hdr, const uint8_t *payload, uint16_t plen)
     }
     return r;
 }
-
-int ip_rx_ifindex;
-int ip_rx_to_host;
 
 int ip_is_local(uint32_t ip)
 {
@@ -965,7 +1084,7 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
     uint8_t hdr[IP_HDR_SIZE], mac[6];
     const uint8_t *to = ip_station(out, dst_ip, mac);
 
-    ip_header(hdr, (uint16_t)(IP_HDR_SIZE + plen), ip_id_counter++, 0, ttl, proto, src, dst_ip);
+    ip_header(hdr, (uint16_t)(IP_HDR_SIZE + plen), ip_next_id(0), 0, ttl, proto, src, dst_ip);
     if (to) {
         return ip_fragment_to(out, to, hdr, payload, plen, mtu, ip_tx_buf);
     }
@@ -1037,8 +1156,8 @@ static int ip_may_cut(int pmtudisc)
  * ip_route_output_key_hash does: the card of index `ifindex`, from its own
  * address; else, for a `src` of this machine's, the card that holds it;
  * else the route's, from the route's source. NULL in `*out` when `ifindex`
- * names no card that is up, or no route covers `dst`. The caller holds
- * net_lock.
+ * names no card that is up, or no route covers `dst`. The caller is in a
+ * bracket.
  */
 static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mark,
                            struct netdev **out, uint32_t *selected)
@@ -1063,7 +1182,7 @@ static void ip_group_route(uint32_t src, uint32_t dst, int ifindex, uint32_t mar
  * to a group goes by it, else NULL: when `ifindex` names it, as
  * IP_MULTICAST_IF may, or names no card and `src` is in 127/8, which `lo`
  * holds, as Linux's ip_route_output_key_hash takes the card that holds the
- * source. The caller holds net_lock.
+ * source. The caller is in a bracket.
  */
 static struct netdev *ip_group_lo(uint32_t src, int ifindex)
 {
@@ -1085,8 +1204,8 @@ static struct netdev *ip_group_lo(uint32_t src, int ifindex)
  * with the sender's packet mark (`ip_mark`). Returns 0, -ENETUNREACH with no
  * route, or else -EINVAL for a source in 127/8 and a destination that is not
  * this machine's, in that order, as Linux's ip_route_output_key_hash looks
- * the route up before __mkroute_output refuses the source. The caller holds
- * net_lock.
+ * the route up before __mkroute_output refuses the source. The caller is in
+ * a bracket.
  */
 static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, struct netdev **out,
                        uint32_t *hop)
@@ -1133,7 +1252,7 @@ static int ip_tx_route(uint32_t *src, uint32_t dst, int ifindex, uint32_t mark, 
 int ip_source_on(uint32_t from, uint32_t dst, int ifindex, uint32_t *src)
 {
     struct netdev *out;
-    uint32_t flags = net_lock(), hop, selected = from;
+    uint32_t flags = net_enter(), hop, selected = from;
     int rc = ip_tx_route(&selected, dst, ifindex, ip_mark, &out, &hop);
 
     net_unlock(flags);
@@ -1265,8 +1384,10 @@ static int ip_tx_hooked(struct netdev *out, uint32_t hop, const uint8_t *payload
     } else if (ip_stays_here(read32be(dg + 16), dg[8])) {
         r = 0;
     } else {
+        net_link_lock();
         r = ip_out_whole(out, hop, dg, pkt.len, ip_tx_mtu(out, dst, pmtudisc),
                          ip_may_cut(pmtudisc));
+        net_link_unlock();
     }
 done:
     kfree(ct.rewrite);
@@ -1345,22 +1466,28 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
              : IP_DF;
     if (net_hook_any(NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT) ||
         net_hook_any(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING)) {
-        ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
+        ip_header(ip_tx_buf, (uint16_t)total_len, ip_next_id(df), df, ttl, proto, src, dst_ip);
         return ip_tx_hooked(out, route_ip, payload, plen, pmtudisc, ifindex);
     }
     if (ip_stays_here(dst_ip, ttl)) {
         return 0;
     }
     if (total_len > mtu) {
-        return ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
+        net_link_lock();
+        r = ip_fragment(out, route_ip, src, dst_ip, proto, payload, plen, ttl, mtu);
+        net_link_unlock();
+        return r;
     }
-    ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
+    ip_header(ip_tx_buf, (uint16_t)total_len, ip_next_id(df), df, ttl, proto, src, dst_ip);
     if (!out) {
         return loop_put(ip_tx_buf, payload, plen);
     }
     k_memcpy(ip_tx_buf + IP_HDR_SIZE, payload, plen);
-    return ip_emit(out, route_ip, dst_ip, ip_tx_buf, (uint16_t)total_len,
-                   ip_may_cut(pmtudisc) ? mtu : 0);
+    net_link_lock();
+    r = ip_emit(out, route_ip, dst_ip, ip_tx_buf, (uint16_t)total_len,
+                ip_may_cut(pmtudisc) ? mtu : 0);
+    net_link_unlock();
+    return r;
 }
 
 /**
@@ -1506,69 +1633,87 @@ uint32_t ip_loop_dropped(void)
     int c;
 
     for (c = 0; c < NR_CPUS; c++) {
-        n += loop_softnet[c].dropped;
+        n += loop_softnet[c].n.dropped;
     }
     return n;
 }
 
 void ip_loop_softnet(int cpu, struct ip_softnet *out)
 {
-    out->processed = loop_softnet[cpu].processed;
-    out->dropped = loop_softnet[cpu].dropped;
-    out->squeezed = loop_softnet[cpu].squeezed;
-}
+    const struct loop_queue *q = &loop_queues[cpu].q;
+    uint32_t held = q->in - q->out;
+    int from;
 
-void ip_loop_qlens(uint32_t *input, uint32_t *process)
-{
-    *input = loop_qlen;
-    *process = loop_proc;
-}
-
-int ip_loop_pending(void)
-{
-    return loop_first != 0;
+    out->processed = 0;
+    for (from = 0; from < 3; from++) {
+        out->processed += loop_softnet[cpu].n.delivered[from];
+    }
+    out->dropped = loop_softnet[cpu].n.dropped;
+    out->squeezed = loop_softnet[cpu].n.squeezed;
+    out->input = q->qlen;
+    out->process = held > out->input ? held - out->input : 0;
 }
 
 uint32_t ip_loop_peak(void)
 {
-    return loop_peak;
-}
+    uint32_t peak = 0;
+    int c;
 
-/* Datagrams the timer found on the backlog with every processor idle. */
-static uint32_t loop_left_idle;
+    for (c = 0; c < NR_CPUS; c++) {
+        if (loop_queues[c].q.peak > peak) {
+            peak = loop_queues[c].q.peak;
+        }
+    }
+    return peak;
+}
 
 uint32_t ip_loop_left_idle(void)
 {
-    return loop_left_idle;
-}
+    uint32_t n = 0;
+    int c;
 
-/* Datagrams delivered, counted by who drained them (`IP_LOOP_FROM_*`). */
-static uint32_t loop_delivered[3];
+    for (c = 0; c < NR_CPUS; c++) {
+        n += loop_queues[c].q.left_idle;
+    }
+    return n;
+}
 
 uint32_t ip_loop_delivered(int from)
 {
-    return from >= 0 && from < 3 ? loop_delivered[from] : 0;
+    uint32_t n = 0;
+    int c;
+
+    for (c = 0; from >= 0 && from < 3 && c < NR_CPUS; c++) {
+        n += loop_softnet[c].n.delivered[from];
+    }
+    return n;
 }
 
-/**
- * Deliver the datagram at the head of the process queue and free it,
- * counting it on processor `cpu` and under `from`.
- */
-static void loop_deliver(unsigned cpu, int from)
+/** Move the input queue of `q` onto its process queue when that is empty.
+ * Whether there is anything to deliver. */
+static int loop_take(struct loop_queue *q)
 {
-    struct loop_dgram *d = loop_first;
+    if (!q->taken) {
+        spin_lock(&q->lock);
+        q->taken = q->first;
+        q->first = 0;
+        q->last = 0;
+        q->qlen = 0;
+        spin_unlock(&q->lock);
+    }
+    return q->taken != 0;
+}
+
+/** Deliver the datagram at the head of the process queue of `q` and free it. */
+static void loop_deliver(struct loop_queue *q)
+{
+    struct loop_dgram *d = q->taken;
     const uint8_t *dg = (const uint8_t *)(d + 1);
-    struct netdev *lo;
     int was = ip_rx_ifindex;
 
     ip_rx_ifindex = 0;
     ip_ns = d->ns;
     ip_rx_mark = d->mark;
-    lo = d->len == 0 || d->dev ? 0 : ip_ns ? ip_ns->lo : netdev_loopback();
-    if (lo) {
-        lo->rx_packets++;
-        lo->rx_bytes += d->len;
-    }
     if (d->len == 0) {
         /* dropped when its namespace or its interface ended */
     } else if (d->dev) {
@@ -1581,90 +1726,83 @@ static void loop_deliver(unsigned cpu, int from)
     ip_ns = 0;
     ip_rx_mark = 0;
     ip_rx_ifindex = was;
-    loop_first = d->next;
-    if (!loop_first) {
-        loop_last = 0;
-    }
-    loop_proc--;
-    loop_out++;
+    q->taken = d->next;
+    q->out++;
     kfree(d);
-    loop_softnet[cpu].processed++;
-    if (from >= 0 && from < 3) {
-        loop_delivered[from]++;
-    }
 }
 
 /**
- * Deliver up to `quota` datagrams, as Linux's process_backlog does: from
+ * Deliver up to `quota` datagrams of `q`, as Linux's process_backlog does: from
  * the process queue, and once it is empty from the whole input queue moved
- * onto it, until both are empty. Each delivery is followed by a reading of
- * the drain's stopwatch `watch`, and the `net_lock` bracket is given up and
- * taken again once it is LOOP_HOLD_US old. Returns the datagrams delivered.
+ * onto it, until both are empty, each in the bracket it asks for
+ * (`loop_alone`). Each delivery is followed by a reading of the drain's
+ * stopwatch `watch`, and the bracket is given up and taken again once it is
+ * LOOP_HOLD_US old. Returns the datagrams delivered.
  */
-static int loop_poll(unsigned cpu, int from, int quota, struct timer_watch *watch)
+static int loop_poll(struct loop_queue *q, int quota, struct timer_watch *watch)
 {
-    uint32_t flags = net_lock();
-    uint32_t since = timer_watch_us(watch), now;
-    int work = 0;
+    uint32_t flags = net_enter();
+    uint32_t since = timer_watch_us(watch), now = since;
+    int work = 0, alone = 0;
 
-    while (work < quota) {
-        if (loop_proc == 0) {
-            loop_proc = loop_qlen;
-            loop_qlen = 0;
-        }
-        if (loop_proc == 0) {
-            break;
-        }
-        loop_deliver(cpu, from);
-        work++;
-        now = timer_watch_us(watch);
-        if (now - since >= LOOP_HOLD_US) {
+    while (work < quota && loop_take(q)) {
+        if (q->taken->alone != alone || now - since >= LOOP_HOLD_US) {
+            alone = q->taken->alone;
             net_unlock(flags);
-            flags = net_lock();
+            flags = alone ? net_lock() : net_enter();
             since = now;
         }
+        loop_deliver(q);
+        work++;
+        now = timer_watch_us(watch);
     }
     net_unlock(flags);
     return work;
 }
 
 /**
- * Begin a drain for `from`: 1 once this processor has the backlog to deliver, 0
+ * Begin a drain of `q` for `from`: 1 once this processor has it to deliver, 0
  * when it is empty or another processor drains it. A thread's return waits for
  * the other until that one has delivered all that was put before the wait
- * began, and has the backlog itself when the other gives it up sooner: a
+ * began, and has the queue itself when the other gives it up sooner: a
  * thread that reads what it sent itself finds it then, as on Linux, whose
- * softirq runs on the sender's own processor. The wait is as long as the
- * other's budgets at most and answers what other processors ask, as a
- * spinlock's does, since interrupts are off.
+ * softirq runs on the sender's own processor. The other is there only when the
+ * thread moved after it sent, or for what the queue's own processor's idle wait
+ * or a timer began. The wait is as long as the other's budgets at most and
+ * answers what other processors ask, as a spinlock's does, since interrupts are
+ * off.
  */
-static int loop_drain_begin(int from)
+static int loop_drain_begin(struct loop_queue *q, int from)
 {
-    uint32_t flags = net_lock(), until = loop_in;
+    uint32_t until;
     int got;
 
-    while (loop_draining && from == IP_LOOP_FROM_CALL && (int32_t)(until - loop_out) > 0) {
-        net_unlock(flags);
-        while (loop_draining && (int32_t)(until - loop_out) > 0) {
+    if (!loop_pending(q)) {
+        return 0;
+    }
+    spin_lock(&q->lock);
+    until = q->in;
+    while (q->draining && from == IP_LOOP_FROM_CALL && (int32_t)(until - q->out) > 0) {
+        spin_unlock(&q->lock);
+        while (q->draining && (int32_t)(until - q->out) > 0) {
             smp_service();
             arch_relax();
         }
-        flags = net_lock();
+        spin_lock(&q->lock);
     }
-    got = !loop_draining && loop_first;
+    got = !q->draining && loop_pending(q);
     if (got) {
-        loop_draining = 1;
+        q->draining = 1;
     }
-    net_unlock(flags);
+    spin_unlock(&q->lock);
     return got;
 }
 
 /**
- * Each caller has interrupts off and has left any `net_lock` bracket of its
- * own, so every delivery finds the stack at rest, as a card's interrupt
+ * Each caller has interrupts off and has left any bracket of its own, so every
+ * delivery finds the stack at rest on this processor, as a card's interrupt
  * does. A delivery may itself send onto the backlog (an acknowledgement, an
- * echo reply), behind the datagram being read, which leaves the process
- * queue only after `ip_rx` returns.
+ * echo reply): behind the datagram being read, on the queue being drained.
  *
  * The turns and their budgets are Linux's net_rx_action's: after each turn
  * the drain ends when `netdev_budget` is spent or `netdev_budget_usecs` have
@@ -1680,73 +1818,89 @@ static int loop_drain_begin(int from)
  * 24-bit PM timer wraps, so that a turn of any length counts whole and the
  * stopwatch reaches any budget `netdev_budget_usecs` takes, up to its
  * 71 minutes.
- * What is left is marked as the current thread's work
- * (WORK_LOOP), as Linux raises NET_RX_SOFTIRQ again, so that its next
- * return to user mode, after the interrupts held off meanwhile, drains it,
- * if the idle wait or `loop_timer` does not first.
+ * What is left is marked as the current thread's work (WORK_LOOP), unless that
+ * has a queue of its own to drain, as Linux raises NET_RX_SOFTIRQ again, so
+ * that its next return to user mode, after the interrupts held off meanwhile,
+ * drains it, if the idle wait or the queue's timer does not first.
  *
- * One processor drains at a time, so that the datagrams of a connection stay
- * in order. The one that drains sees the backlog empty and gives the drain up
- * in one bracket, so a timer or an idle wait that is refused the drain leaves
- * what is there to the other, or to whom that one leaves it, and a thread's
- * return waits for its own (`loop_drain_begin`).
+ * One processor drains a queue at a time, so that the datagrams of a
+ * connection stay in order. The one that drains sees the queue empty and gives
+ * the drain up under the queue's lock, so a timer or an idle wait that is
+ * refused the drain leaves what is there to the other, or to whom that one
+ * leaves it, and a thread's return waits for its own (`loop_drain_begin`).
  */
-int ip_loop_drain_from(int from)
+static int loop_drain(struct loop_queue *q, int from)
 {
-    int budget = netdev_budget, spent;
+    int budget = netdev_budget, spent, work;
     uint32_t usecs = netdev_budget_usecs < 0 ? 0u : (uint32_t)netdev_budget_usecs;
-    uint32_t flags;
     struct timer_watch watch;
     unsigned cpu = arch_cpu_id();
 
-    if (!loop_drain_begin(from)) {
+    if (!loop_drain_begin(q, from)) {
         return 0;
     }
+    loop_softnet[cpu].n.draining = q;
     timer_watch_start(&watch);
     for (;;) {
-        budget -= loop_poll(cpu, from, LOOP_WEIGHT, &watch);
+        work = loop_poll(q, LOOP_WEIGHT, &watch);
+        loop_softnet[cpu].n.delivered[from] += (uint32_t)work;
+        budget -= work;
         spent = budget <= 0 || timer_watch_us(&watch) >= usecs;
-        flags = net_lock();
-        if (spent || !loop_first) {
+        spin_lock(&q->lock);
+        if (spent || !loop_pending(q)) {
             break;
         }
-        net_unlock(flags);
+        spin_unlock(&q->lock);
     }
-    if (spent) {
-        loop_softnet[cpu].squeezed++;
+    loop_softnet[cpu].n.squeezed += (uint32_t)spent;
+    loop_softnet[cpu].n.draining = 0;
+    q->draining = 0;
+    if (loop_pending(q)) {
+        loop_ask_drain(q, loop_queue_of(current_proc) ? 0 : current_proc);
     }
-    if (loop_first) {
-        loop_ask_drain();
-    }
-    loop_draining = 0;
-    net_unlock(flags);
+    spin_unlock(&q->lock);
     return 1;
+}
+
+int ip_loop_drain_from(int from)
+{
+    return loop_drain(from == IP_LOOP_FROM_CALL && current_proc
+                          ? &loop_queues[current_proc->loop_cpu].q
+                          : loop_queue_here(),
+                      from);
 }
 
 void ip_loop_ns_gone(const struct netns *ns)
 {
-    struct loop_dgram *d;
+    loop_forget_all(0, ns);
+}
 
-    for (d = loop_first; d; d = d->next) {
-        if (d->ns == ns) {
-            d->len = 0;
-        }
+/** The function of a queue's timer: deliver what is there, counted first when
+ * every processor online is halted in an idle wait. The idle wait of a blocked
+ * process (`idle_wait_irq_off`) delivers the backlog before it halts, so what
+ * waits then was left for the timer. */
+static void loop_timer_run(struct hrtimer *timer)
+{
+    struct loop_queue *q = rb_entry(timer, struct loop_queue, timer);
+    uint64_t start = arch_cycles();
+    int idle = sched_all_idle();
+
+    spin_lock(&q->lock);
+    q->armed = 0;
+    if (idle) {
+        q->left_idle += q->in - q->out;
     }
+    spin_unlock(&q->lock);
+    (void)loop_drain(q, IP_LOOP_FROM_TIMER);
+    (void)bkl_tick_charge(BKL_TICK_IP_LOOP, start);
 }
 
-void ip_loop_drain(void)
+void ip_loop_init(void)
 {
-    (void)ip_loop_drain_from(IP_LOOP_FROM_TIMER);
-}
+    int c;
 
-/** The work of `loop_timer`: count the datagrams that wait with every
- * processor online halted in an idle wait. The idle wait of a
- * blocked process (`idle_wait_irq_off`) delivers the backlog before it halts,
- * so what it holds then was left for the timer, whose function drains it
- * after this (`net_timer_event`). */
-static void loop_timer_run(void)
-{
-    if (sched_all_idle()) {
-        loop_left_idle += loop_qlen + loop_proc;
+    for (c = 0; c < NR_CPUS; c++) {
+        spin_lock_init(&loop_queues[c].q.lock, "loopback");
+        hrtimer_init(&loop_queues[c].q.timer, loop_timer_run);
     }
 }

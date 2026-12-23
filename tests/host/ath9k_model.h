@@ -37,6 +37,9 @@
  *   queues that hold one. A write of AR_Q_TXD empties the queues it names.
  *   A write of AR_Q_STATUS_RING_START starts the status ring there;
  *   ath9k_model_tx_complete finishes the oldest chain of a queue.
+ * - The key cache takes a pair of its registers, KEY0 and KEY1 to MAC0 and
+ *   MAC1, at the write of the second: a write of one entry between the two
+ *   of another's pair is counted in key_torn.
  * - AR_TSF_L32 and AR_TSF_U32 read the microseconds the driver has waited.
  *
  * The receive and transmit calls reach the driver's memory only through
@@ -124,6 +127,8 @@ struct ath9k_model {
     struct ath9k_model_fifo tx[AR_NUM_QCU];
     uint32_t txs_start, txs_end; /* the status ring's bus addresses */
     uint32_t txs_next;           /* where the next status goes */
+    uint32_t key_half;           /* the register of a key cache pair's first
+                                  * write, until its second; 0 for none */
 
     struct ath9k_model_access log[ATH9K_MODEL_LOG];
     unsigned log_count; /* entries kept */
@@ -142,6 +147,7 @@ struct ath9k_model {
     unsigned dma_faults; /* bus addresses the dma hook refused */
     unsigned overruns;   /* pushes onto a full FIFO, which were dropped */
     unsigned filtered;   /* frames AR_RX_FILTER kept out */
+    unsigned key_torn;   /* key cache pairs written apart */
 };
 
 /** The model's register access, for `struct ath9k`'s io; its context is

@@ -76,6 +76,29 @@ static const struct wlan_channel *start_channel(const struct ath9k *ah)
     return ah->phy.channel.frequency ? &ah->phy.channel : &ah->radio.band.channels[0];
 }
 
+/** Turn the chip's interrupts on, or off, under the card's lock. */
+static void intr_set(struct ath9k *ah, int on)
+{
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+
+    if (on)
+        ath9k_mac_intr_enable(ah);
+    else
+        ath9k_mac_intr_disable(ah);
+    spin_unlock_irqrestore(&ah->lock, flags);
+}
+
+/** Judge the receive path from now on: what it did before, on another
+ * channel or in another association, says nothing of the present one. */
+static void rx_judge(struct ath9k *ah)
+{
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+
+    ah->recover.window = tick_count();
+    ah->recover.rx_active = 0;
+    spin_unlock_irqrestore(&ah->lock, flags);
+}
+
 /**
  * Put the chip on `chan` with receive running, as ath9k_start and the
  * reset of a channel change do: reset onto the channel, write back the
@@ -95,7 +118,7 @@ static int bring_up(struct ath9k *ah, const struct wlan_channel *chan)
     if (rc != 0)
         return rc;
     ath9k_recover_watchdog(ah);
-    ath9k_mac_intr_enable(ah);
+    intr_set(ah, 1);
     return 0;
 }
 
@@ -105,7 +128,7 @@ static int bring_up(struct ath9k *ah, const struct wlan_channel *chan)
  * them, counted. */
 static void quiesce(struct ath9k *ah, int keep)
 {
-    ath9k_mac_intr_disable(ah);
+    intr_set(ah, 0);
     ath9k_mac_abort_tx(ah);
     (void)ath9k_rx_stop(ah, keep);
     ath9k_tx_drain(ah);
@@ -123,7 +146,7 @@ static void radio_stop(struct wlan_radio *radio)
         return;
     /* Interrupts off first, so that no message or look queues a reset
      * after the checks are cancelled. */
-    ath9k_mac_intr_disable(ah);
+    intr_set(ah, 0);
     ah->bus.started = 0;
     /* wiphy.c's stop drops the association without a call to sta_state. */
     ah->mac.associated = 0;
@@ -195,9 +218,7 @@ static int radio_config(struct wlan_radio *radio, const struct wlan_channel *cha
     }
     quiesce(ah, 1);
     rc = bring_up(ah, channel);
-    /* A channel with nothing on it says nothing of the receive path. */
-    ah->recover.window = tick_count();
-    ah->recover.rx_active = 0;
+    rx_judge(ah);
     if (rc == 0) {
         ah->recover.failures = 0;
         return 0;
@@ -263,17 +284,18 @@ static int radio_sta_state(struct wlan_radio *radio, const struct wlan_bss *bss,
     struct ath9k *ah = radio->priv;
     uint8_t associated = new_state >= WLAN_STA_ASSOCIATED;
     int changed = associated != ah->mac.associated;
+    uint32_t flags;
 
-    if (associated && changed) {
-        ah->recover.window = tick_count();
-        ah->recover.rx_active = 0;
-    }
+    if (associated && changed)
+        rx_judge(ah);
+    flags = spin_lock_irqsave(&ah->lock);
     if (changed) {
         /* Noise immunity takes the beacons of this association alone. */
         ah->ani.beacon_heard = 0;
         ah->ani.beacon_rssi = 0;
     }
     ah->mac.associated = associated;
+    spin_unlock_irqrestore(&ah->lock, flags);
     if (new_state == WLAN_STA_NONE)
         ath9k_ampdu_sta(ah, NULL);
     if (new_state == WLAN_STA_ASSOCIATED && bss)
@@ -413,6 +435,7 @@ static int probe_card(struct ath9k *ah, const struct ath9k_chip *chip, const pci
     int rc;
 
     k_memset(ah, 0, sizeof(*ah));
+    spin_lock_init(&ah->lock, "ath9k");
     ah->io = card_io;
     ah->io_ctx = card_ctx ? card_ctx : ah;
     ah->bus.dev = *dev;

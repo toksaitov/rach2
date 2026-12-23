@@ -130,7 +130,9 @@ struct netlink_proto {
  */
 int netlink_register_proto(const struct netlink_proto *proto);
 
-/** Free the state of a netlink socket and what is queued on it. */
+/** Free the state of a netlink socket and what is queued on it, once the
+ * family or protocol that keeps something for its port has heard of the close.
+ * Process context without net_lock; may sleep. */
 void netlink_close(struct socket *sock);
 
 /** Bind `sock` to the port id `pid` and the multicast `groups`, a bit for

@@ -4114,9 +4114,7 @@ static int syscall_refused_wait(process_t *p, long ret)
 
 void syscall_loop_drain(void)
 {
-    if (ip_loop_pending()) {
-        (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
-    }
+    (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
 }
 
 /**
@@ -4343,13 +4341,12 @@ static void syscall_futex_unlock(void)
  * sent, as on Linux 6.12.115, where loopback_xmit queues the datagram for
  * the softirq (drivers/net/loopback.c:69-92) and the sender's
  * local_bh_enable runs that softirq before the send returns
- * (kernel/softirq.c:402-407). The thread that puts a datagram on the ring
+ * (kernel/softirq.c:402-407). The thread that puts a datagram on a backlog
  * marks itself (WORK_LOOP), so a receive that follows the sender's return
  * needs no drain of its own. The sender's own frames are gone by then, so
- * no delivery runs under them. Interrupts are off, the drain does not run
- * inside itself, and it takes at most four times the ring's slots in one
- * run; what is left is taken by the next return or by the timer
- * (`syscall_loop_drain`).
+ * no delivery runs under them. Interrupts are off, and a drain ends once its
+ * budgets are spent (`ip_loop_drain_from`); what is left is taken by the next
+ * return, the idle wait or the backlog's timer (`syscall_loop_drain`).
  */
 static void _syscall_handler(isr_params_t *params)
 {

@@ -583,6 +583,22 @@ int genl_unicast(const struct genl_family *family, uint32_t portid, const struct
     return family && family->id ? netlink_genl_unicast(portid, msg->data, msg->len) : -ENOENT;
 }
 
+/** Take the family's own lock, if it has one, for a call into it. */
+static void family_lock(const struct genl_family *family)
+{
+    if (family->lock) {
+        family->lock();
+    }
+}
+
+/** Give the family's own lock back. */
+static void family_unlock(const struct genl_family *family)
+{
+    if (family->unlock) {
+        family->unlock();
+    }
+}
+
 void genl_release(uint32_t portid)
 {
     struct family_entry *e, *next;
@@ -594,7 +610,9 @@ void genl_release(uint32_t portid)
         if (release) {
             ++e->users;
             net_unlock(lock);
+            family_lock(e->family);
             release(portid);
+            family_unlock(e->family);
             lock = net_lock();
             --e->users;
             wq_wake_all(&e->waiters);
@@ -607,7 +625,7 @@ void genl_release(uint32_t portid)
 /* nlctrl's one multicast group, which tells of families that come and go. */
 static struct genl_multicast_group controller_groups[] = {{"notify", GENL_ID_CTRL}};
 static struct genl_family controller = {"nlctrl", GENL_ID_CTRL,      2, 0, 7, 0, 0,
-                                        0,        controller_groups, 1, 0, 0};
+                                        0,        controller_groups, 1, 0, 0, 0, 0};
 
 /** Append a controller description of `cmd`, CTRL_NEWFAMILY or
  * CTRL_DELFAMILY, including operation and group nests. */
@@ -790,7 +808,9 @@ static int run_dump(struct genl_info *info, const struct genl_ops *op, uint8_t *
             break;
         }
         genl_msg_init(&msg, buf, MSG_CAP);
+        family_lock(info->family);
         more = op->dumpit(&dump, &msg);
+        family_unlock(info->family);
         if (more < 0) {
             rc = more;
             break;
@@ -810,7 +830,9 @@ static int run_dump(struct genl_info *info, const struct genl_ops *op, uint8_t *
         }
     } while (more && !rc);
     if (op->done) {
+        family_lock(info->family);
         op->done(&dump);
+        family_unlock(info->family);
     }
     {
         int sent = dump_done(info, rc);
@@ -944,7 +966,9 @@ int genl_dispatch(struct socket *sock, uint32_t portid, const uint8_t *req, unsi
         }
         rc = !entry ? control(&info, buf) : run_dump(&info, op, buf, entry);
     } else {
+        family_lock(info.family);
         rc = op->doit(&info);
+        family_unlock(info.family);
     }
 out:
     if (rc || ((info.flags & ACK) && (info.flags & DUMP) != DUMP)) {

@@ -125,14 +125,34 @@ struct wlan_event {
     int locally_generated;
 };
 
+/*
+ * The station's lock, a mutex over every station, its scan, BSS table, MLME,
+ * keys and sessions, and the radio's operations that may sleep, as Linux's
+ * `wiphy->mtx` (include/net/cfg80211.h): the worker holds it while a callback
+ * runs, and every other context that changes a station or walks what the
+ * worker changes takes it, among them each request of nl80211. It is taken
+ * before the big lock, whose holder may wait for it, since every sleep gives
+ * the big lock up, and never under net_lock or a spinlock. The frames that
+ * leave and arrive take the queues' spinlocks instead (data.h).
+ */
+
+/** Take the station's lock; process context, may sleep. With scheduling off,
+ * as at a shutdown's stop of the cards, it is given up on after a tenth of a
+ * second, since a holder that sleeps then never runs again. */
+void wlan_lock(void);
+
+/** Give the station's lock back. */
+void wlan_unlock(void);
+
 /* Work records are caller-owned until cancellation/drain or callback return.
  * One worker serializes all station, key, BSS and event changes. A work record
  * cannot be freed or queued twice while pending or executing. */
 struct wlan_work {
     struct wlan_work *next; /* private to work.c while queued */
     struct wlan *wlan;
-    /** Run on the wireless worker with the kernel lock, no net_lock.
-     * May sleep; callback owns work again after it returns. */
+    /** Run on the wireless worker with the station's lock and neither the big
+     * lock nor net_lock. May sleep; callback owns work again after it
+     * returns. */
     void (*run)(struct wlan_work *work);
     uint64_t due;     /* absolute kernel tick; 0 asks for the tick now */
     unsigned pending; /* private to work.c */
@@ -140,33 +160,38 @@ struct wlan_work {
 
 /**
  * Register a driver-owned radio and create phyN and wlanN, initially down.
- * Call from process context under the kernel lock, without net_lock.
- * Returns 0 and *out, or -EINVAL/-ENOSPC/-ENOMEM with no registration.
- * Radio storage and its ops remain valid until wlan_unregister_radio returns.
+ * Call from process context under the big lock, without net_lock; takes the
+ * station's lock. Returns 0 and *out, or -EINVAL/-ENOSPC/-ENOMEM with no
+ * registration. Radio storage and its ops remain valid until
+ * wlan_unregister_radio returns.
  */
 int wlan_register_radio(struct wlan_radio *radio, struct wlan **out);
 
 /** Stop radio, cancel scans, drain work, status and the interface's requests
- * to come up or go down, and remove interfaces. Process context, no net_lock,
- * never the wireless worker, whose work it waits for; may sleep. Frees
+ * to go down, and remove interfaces. Process context under the big lock, not
+ * the station's, which it takes, and without net_lock; never the wireless
+ * worker, whose work it waits for; may sleep. Frees
  * registry-owned wlan only. Driver must prevent new IRQ callbacks before
  * this call returns. */
 void wlan_unregister_radio(struct wlan *wlan);
 
 /** Queue work for absolute tick due, or at zero for the tick now, behind
- * any work already due by then; IRQ-safe under the kernel lock, no net_lock.
+ * any work already due by then; IRQ-safe under any lock but a wait queue's.
  * Return 0 or -EBUSY if already pending/running. Caller initializes wlan and
  * run; queue owns next, due and pending. */
 int wlan_queue_work(struct wlan_work *work, uint64_t due);
 
 /** Cancel a queued work and wait for a running callback; process context,
  * no net_lock, may sleep. Must not be called by that callback itself. With
- * scheduling off, as in a shutdown's stop of the cards, it does not wait:
- * a callback the worker was switched away from never runs again. */
+ * the station's lock held no callback runs and it does not wait, but for the
+ * rfkill switch's records, whose callback gives the lock up: those are
+ * cancelled without it. With scheduling off, as in a shutdown's stop of the
+ * cards, it does not wait either: a callback the worker was switched away
+ * from never runs again. */
 void wlan_cancel_work(struct wlan_work *work);
 
 /** Emit an event to nl80211 synchronously, borrowing event and frame only
- * until return. Wireless worker only, kernel lock held, no net_lock. */
+ * until return. The station's lock is held, without net_lock. */
 void wlan_event(struct wlan *wlan, const struct wlan_event *event);
 
 /** Install a copy of key, or atomically replace the same peer/index key.
@@ -186,7 +211,8 @@ int wlan_remove_key(struct wlan *wlan, const uint8_t peer[6], unsigned index);
  * no net_lock. Return 0 or -ENOENT/-EINVAL without changing a selection. */
 int wlan_default_key(struct wlan *wlan, unsigned index, int management);
 
-/** Snapshot counters under the kernel lock; no retained pointers or sleeps. */
+/** Snapshot counters, any of which may move meanwhile, of a station the
+ * caller's lock keeps (wiphy.h); no retained pointers or sleeps. */
 void wlan_get_counters(const struct wlan *wlan, struct wlan_counters *out);
 
 #include "relay.h"

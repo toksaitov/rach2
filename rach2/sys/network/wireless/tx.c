@@ -191,8 +191,10 @@ void wlan_data_disconnect(struct wlan_data *d)
         return;
     d->rekey_due = 0;
     /* The queue goes first: a session's end wakes what waits in it, and
-     * wlan_data_detach has cancelled the drain for good. */
+     * wlan_data_detach has cancelled the drain for good. No frame joins it
+     * after that (wlan_data_queue). */
     flags = spin_lock_irqsave(&d->txq_lock);
+    d->connected = 0;
     d->txq_head = 0;
     d->txq_count = 0;
     d->txq_held = 0;
@@ -210,7 +212,6 @@ void wlan_data_disconnect(struct wlan_data *d)
     d->ba_blocked = 0;
     d->tx_stopped = 0;
     wlan_data_clear_keys(d);
-    d->connected = 0;
     d->bss = 0;
     d->qos = d->privacy = d->mfp = 0;
     d->rates_basic = d->rates_supported = 0;
@@ -635,6 +636,10 @@ int wlan_data_queue(struct wlan_data *d, const uint8_t *frame, unsigned len)
     if (class == FRAME_TCP_DATA)
         room -= WLAN_DATA_TX_ACK;
     flags = spin_lock_irqsave(&d->txq_lock);
+    if (!d->connected) { /* the connection ended meanwhile, and its queue */
+        spin_unlock_irqrestore(&d->txq_lock, flags);
+        return -ENOTCONN;
+    }
     if (d->txq_count >= room) {
         if (class == FRAME_TCP_DATA)
             d->counters->tx_refused_tcp++;

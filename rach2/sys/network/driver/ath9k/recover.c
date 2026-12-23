@@ -109,12 +109,15 @@ static int mac_hung(struct ath9k *ah)
  */
 int ath9k_reset(struct ath9k *ah, enum ath9k_reset_reason why)
 {
+    uint32_t flags;
     int rc;
 
     if (ah->phy.channel.frequency == 0)
         return -ENETDOWN;
+    flags = spin_lock_irqsave(&ah->lock);
     ah->recover.resetting = 1;
     ath9k_mac_intr_disable(ah);
+    spin_unlock_irqrestore(&ah->lock, flags);
     (void)ath9k_rx_stop(ah, why != ATH9K_RESET_FATAL);
     (void)ath9k_mac_abort_tx(ah);
     ath9k_tx_drain(ah);
@@ -139,10 +142,12 @@ int ath9k_reset(struct ath9k *ah, enum ath9k_reset_reason why)
         ath9k_mac_set_beacon_timers(ah, ah->mac.beacon_interval, ah->mac.dtim_period);
     ath9k_recover_watchdog(ah);
     ah->recover.failures = 0;
+    flags = spin_lock_irqsave(&ah->lock);
     ah->recover.window = tick_count();
     ah->recover.rx_active = 0;
     ah->recover.resetting = 0;
     ath9k_mac_intr_enable(ah);
+    spin_unlock_irqrestore(&ah->lock, flags);
     if (ah->bus.started)
         ath9k_cal_start(ah);
     klog(KLOG_INFO, "ath9k", "reset: %s: recovered", reason_name[why]);
@@ -153,10 +158,13 @@ int ath9k_reset(struct ath9k *ah, enum ath9k_reset_reason why)
 static void reset_run(struct wlan_work *w)
 {
     struct ath9k *ah = CARD_OF(w, recover.reset_work);
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+    enum ath9k_reset_reason why = (enum ath9k_reset_reason)ah->recover.reason;
 
     ah->recover.pending = 0;
+    spin_unlock_irqrestore(&ah->lock, flags);
     if (ah->bus.started)
-        (void)ath9k_reset(ah, (enum ath9k_reset_reason)ah->recover.reason);
+        (void)ath9k_reset(ah, why);
 }
 
 /**
@@ -166,6 +174,7 @@ static void reset_run(struct wlan_work *w)
  */
 void ath9k_reset_schedule(struct ath9k *ah, enum ath9k_reset_reason why)
 {
+    lockdep_assert_held(&ah->lock);
     ath9k_mac_intr_disable(ah);
     if (ah->recover.pending)
         return;
@@ -177,21 +186,53 @@ void ath9k_reset_schedule(struct ath9k *ah, enum ath9k_reset_reason why)
         ah->recover.pending = 0;
 }
 
+/** Whether a queue has finished no frame since the last check, though it
+ * held pushed ones then (ath_tx_complete_check), up to the first that has not;
+ * each queue looked at is marked for the next check. */
+static int tx_hung(struct ath9k *ah)
+{
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+    unsigned ac;
+    int hung = 0;
+
+    for (ac = 0; ac < ATH9K_TX_QUEUES && !hung; ac++) {
+        struct ath9k_txq *q = &ah->tx.q[ac];
+
+        if (q->queued == 0)
+            continue;
+        hung = q->inflight;
+        q->inflight = 1;
+    }
+    spin_unlock_irqrestore(&ah->lock, flags);
+    return hung;
+}
+
+/** The receive services since the window began, which begins again at
+ * `now`. */
+static uint32_t rx_window(struct ath9k *ah, uint64_t now)
+{
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+    uint32_t count = ah->recover.rx_active;
+
+    ah->recover.window = now;
+    ah->recover.rx_active = 0;
+    spin_unlock_irqrestore(&ah->lock, flags);
+    return count;
+}
+
 /**
  * Run the checks of ath_hw_check_work: the chip alive and its MAC not
- * hung; each queue that held pushed frames at the last check has finished
- * one since (ath_tx_complete_check); and, while associated, the receive
- * path ran at least once a second over a window (b5f871ab4913). ath9k
- * judges the receive path unassociated too, which resets a card on a
- * quiet channel every few seconds; a station that hears its AP's beacons
- * ten times a second needs no such guess.
+ * hung; no queue stuck since the last check (`tx_hung`); and, while
+ * associated, the receive path ran at least once a second over a window
+ * (b5f871ab4913). ath9k judges the receive path unassociated too, which
+ * resets a card on a quiet channel every few seconds; a station that hears
+ * its AP's beacons ten times a second needs no such guess.
  */
 int ath9k_hang_check(struct ath9k *ah)
 {
     enum ath9k_reset_reason why = ATH9K_RESET_REASONS;
     uint32_t cfg;
     uint64_t now, interval;
-    unsigned ac;
 
     if (ah->recover.resetting || ah->recover.pending)
         return -1;
@@ -205,22 +246,13 @@ int ath9k_hang_check(struct ath9k *ah)
     cfg = REG_READ(ah, AR_CFG);
     if (cfg == 0xdeadbeefu || cfg == 0xffffffffu || mac_hung(ah))
         why = ATH9K_RESET_MAC_HANG;
-    for (ac = 0; ac < ATH9K_TX_QUEUES && why == ATH9K_RESET_REASONS; ac++) {
-        struct ath9k_txq *q = &ah->tx.q[ac];
-
-        if (q->queued == 0)
-            continue;
-        if (q->inflight)
-            why = ATH9K_RESET_TX_HANG;
-        q->inflight = 1;
-    }
+    else if (tx_hung(ah))
+        why = ATH9K_RESET_TX_HANG;
     now = tick_count();
     interval = now - ah->recover.window;
     if (why == ATH9K_RESET_REASONS && interval >= MS_TO_TICKS(RX_WINDOW_MS)) {
-        uint32_t count = ah->recover.rx_active;
+        uint32_t count = rx_window(ah, now);
 
-        ah->recover.window = now;
-        ah->recover.rx_active = 0;
         if (ah->mac.associated && interval <= MS_TO_TICKS(2u * RX_WINDOW_MS) &&
             count < (uint32_t)interval / TICK_HZ)
             why = ATH9K_RESET_RX_STALL;
@@ -262,8 +294,7 @@ void ath9k_recover_start(struct ath9k *ah)
 {
     unsigned i;
 
-    ah->recover.window = tick_count();
-    ah->recover.rx_active = 0;
+    (void)rx_window(ah, tick_count());
     ah->recover.failures = 0;
     ah->recover.running = 1;
     for (i = 0; i < 2; i++) {
@@ -278,11 +309,15 @@ void ath9k_recover_start(struct ath9k *ah)
 /** Stop the checks and drop a reset not yet run. */
 void ath9k_recover_stop(struct ath9k *ah)
 {
+    uint32_t flags;
+
     ah->recover.running = 0;
     wlan_cancel_work(&ah->recover.work[0].work);
     wlan_cancel_work(&ah->recover.work[1].work);
     wlan_cancel_work(&ah->recover.reset_work);
     wlan_cancel_work(&ah->ampdu.stop_work);
+    flags = spin_lock_irqsave(&ah->lock);
     ah->ampdu.ending = 0;
     ah->recover.pending = 0;
+    spin_unlock_irqrestore(&ah->lock, flags);
 }

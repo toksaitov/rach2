@@ -46,7 +46,7 @@ static void ant_clear(struct ath9k_ant *ant)
 }
 
 /** Write the selected LNAs and the chip's bias, preserving other fields.
- * The kernel lock is held; the register window is awake. */
+ * The card's lock is held; the register window is awake. */
 static void ant_write(struct ath9k *ah)
 {
     const struct ath9k_ant_params *p = ah->hw.chip->ant;
@@ -62,7 +62,8 @@ static void ant_write(struct ath9k *ah)
 }
 
 /** Choose diversity from the chip, the card wiring and the EEPROM.
- * Attach under the kernel lock; this touches no registers. */
+ * Attach, or a reset, with the chip's interrupts off; this touches no
+ * registers. */
 void ath9k_ant_init(struct ath9k *ah)
 {
     struct ath9k_ant *ant = &ah->ant;
@@ -88,8 +89,8 @@ void ath9k_ant_init(struct ath9k *ah)
  * antenna diversity off, which is ath9k's default: the common, SPDT and
  * chain switch tables, the EEPROM's LNA control with LNA diversity and its
  * receive protection cleared, the EEPROM's fast diversity, and LNA1 main
- * with LNA2 alternate. Worker context under the kernel lock, with the chip
- * awake and receive disabled.
+ * with LNA2 alternate. Worker, with the chip awake, its interrupts off and
+ * receive disabled.
  */
 void ath9k_ant_set(struct ath9k *ah)
 {
@@ -127,7 +128,7 @@ void ath9k_ant_set(struct ath9k *ah)
 }
 
 /** Compare a bounded window of valid main/alternate RSSI samples.
- * Interrupt context under the kernel lock. Stale configurations, bad frames
+ * The card's lock is held. Stale configurations, bad frames
  * and missing RSSI are ignored. No switch occurs inside an aggregate. */
 void ath9k_ant_rx(struct ath9k *ah, const struct ar9003_rxs *rxs)
 {

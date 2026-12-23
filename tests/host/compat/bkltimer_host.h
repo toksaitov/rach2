@@ -5,14 +5,19 @@
 #include "../../../rach2/sys/bkltimer.h"
 
 /** Run each started timer whose time has come by the tick count, once, and
- * return how many ran. */
+ * return how many ran: the work alone for a timer of the big lock or the
+ * network's, and its function for one of a lock of its own. */
 int bkl_timers_pass(void);
 
 /** The function of a timer of the network's (network/net.h). */
 void net_timer_event(struct hrtimer *timer);
 
+/** The function of one whose work is done beside other packets. */
+void net_timer_event_beside(struct hrtimer *timer);
+
 /** What a pass runs after the work of a timer of the network's, as the
- * kernel's `net_timer_event` drains the loopback backlog, or NULL. */
+ * kernel's `net_timer_event` and `net_timer_event_beside` drain the loopback
+ * backlog, or NULL. */
 extern void (*bkl_host_net_drain)(void);
 
 /** The ticks until `t` runs, 0 when it is due, or -1 when it is not started. */

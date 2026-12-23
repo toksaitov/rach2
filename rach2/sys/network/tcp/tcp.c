@@ -72,8 +72,8 @@
  * change and nothing else, after the lock of a socket when both are held.
  * What a block says of its connection is its socket's (`struct tcb`), so
  * whoever finds a block takes a hold on it (`tcb_hold`) before the lock goes.
- * Linux gives each bucket of its tables a lock (inet_ehash_lockp,
- * inet_hashinfo's bhash); one is enough here while no profile shows a wait.
+ * The table of connections has locks of its own besides, for the segments
+ * (`tcp_hash_locks`).
  */
 static struct spinlock tcp_table_lock = SPINLOCK_INIT_NAMED("tcp_table");
 static struct tcb *tcbs, *tcb_last, *tw_first;
@@ -88,7 +88,7 @@ static void tcp_timers_run(void);
  * deadlines holds a block only while it serves it. `tcp_timer_tick` is the
  * tick count it is started for, 0 for none, and `tcp_timer_runs` is set while
  * its work runs, which starts it once at its end (`tcp_timer_by`). */
-static struct bkl_timer tcp_timer = NET_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
+static struct bkl_timer tcp_timer = NET_TIMER_BESIDE_INIT(tcp_timers_run, BKL_TICK_TCP);
 static uint64_t tcp_timer_tick;
 static int tcp_timer_runs;
 
@@ -111,9 +111,19 @@ static uint32_t tw_max;
 
 /* The table of connections `tcp_find` reads: every block but a listener,
  * chained by `hash_next` in the bucket of its local port and remote address
- * and port (`tcp_hash_index`), as Linux's established hash. */
-#define TCP_HASH_SIZE 4096
+ * and port (`tcp_hash_index`), as Linux's established hash. Whoever changes a
+ * bucket has both `tcp_table_lock` and the bucket's lock, so that whoever reads
+ * it needs either: a segment takes the bucket's, which it shares with none but
+ * the segments of the TCP_HASH_SIZE / TCP_HASH_LOCKS buckets that have one
+ * lock, as Linux's ehash_locks. */
+#define TCP_HASH_SIZE  4096
+#define TCP_HASH_LOCKS 256
 static struct tcb *tcp_hash[TCP_HASH_SIZE];
+static union {
+    struct spinlock lock;
+    char pad[64];
+} tcp_hash_locks[TCP_HASH_LOCKS] __attribute__((aligned(64)));
+#define TCP_BUCKET_LOCK(i) (&tcp_hash_locks[(i) & (TCP_HASH_LOCKS - 1)].lock)
 
 /* The ports in use, indexed by port, as Linux's table of bound ports: the
  * blocks and bound stream sockets that hold a port no other connection may
@@ -176,16 +186,13 @@ static void tcp_quiet(struct tcb *tcb)
     tcb->ack_owed = 0;
 }
 
-/* The segment being sent: a header with one word of options and TCP_MSS
- * bytes of data, or a header alone with more options. */
-static uint8_t tcp_tx_buf[TCP_HDR_SIZE + 4 + TCP_MSS];
-
-/* The 12-byte pseudo-header and a copy of the segment, which the checksum
- * is computed over. */
-static uint8_t tcp_cksum_buf[12 + TCP_HDR_SIZE + 4 + TCP_MSS];
-
-/* The largest segment taken in, the most `tcp_cksum_buf` has room for. */
+/* The largest segment sent or taken in: a header with one word of options and
+ * TCP_MSS bytes of data, or a header alone with more options. */
 #define TCP_SEG_MAX (TCP_HDR_SIZE + 4 + TCP_MSS)
+
+/* The segment being sent, a buffer for each processor. */
+static uint8_t tcp_tx_bufs[NR_CPUS][TCP_SEG_MAX];
+#define tcp_tx_buf (tcp_tx_bufs[arch_cpu_id()])
 
 /* The option kinds a SYN's options are read for (RFC 9293). */
 #define TCP_OPT_END     0
@@ -249,8 +256,8 @@ static int isn_keyed;
  * are differences against, each shorter than the word's cycle. */
 #define TCP_NOW() ((uint32_t)kernel_ticks)
 
-/** Keep the record of `tcb`, which the caller found in a table under
- * `tcp_table_lock` or holds already, until `tcb_put`. */
+/** Keep the record of `tcb`, which the caller found in a table under the
+ * table's lock or holds already, until `tcb_put`. */
 static void tcb_hold(struct tcb *tcb)
 {
     holds_get(&tcb->holds);
@@ -562,6 +569,11 @@ static uint32_t tcp_isn(const struct tcb *tcb)
 
 void tcp_init(void)
 {
+    int i;
+
+    for (i = 0; i < TCP_HASH_LOCKS; i++) {
+        spin_lock_init(&tcp_hash_locks[i].lock, "tcp_hash");
+    }
     tcbs = tcb_last = tw_first = NULL;
     tw_count = 0;
     tcp_timer_tick = 0;
@@ -773,7 +785,7 @@ static uint32_t tcp_route_mtus(const struct tcb *tcb, uint32_t *link)
  */
 static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
 {
-    uint32_t flags = net_lock(), mtu;
+    uint32_t flags = net_enter(), mtu;
     const struct netns *was = ip_ns;
     uint32_t was_mark = ip_mark;
 
@@ -966,9 +978,11 @@ static void tcb_hash_add(struct tcb *tcb)
 {
     uint32_t i = tcp_hash_index(tcb->local_port, &tcb->remote_ip, tcb->remote_port);
 
+    spin_lock(TCP_BUCKET_LOCK(i));
     tcb->hash_next = tcp_hash[i];
     tcp_hash[i] = tcb;
     tcb->hashed = 1;
+    spin_unlock(TCP_BUCKET_LOCK(i));
 }
 
 void tcp_bind_device(struct socket *sock, int ifindex)
@@ -987,11 +1001,14 @@ void tcp_bind_device(struct socket *sock, int ifindex)
 static void tcb_hash_del(struct tcb *tcb)
 {
     struct tcb **link;
+    uint32_t i;
 
     if (!tcb->hashed) {
         return;
     }
-    link = &tcp_hash[tcp_hash_index(tcb->local_port, &tcb->remote_ip, tcb->remote_port)];
+    i = tcp_hash_index(tcb->local_port, &tcb->remote_ip, tcb->remote_port);
+    spin_lock(TCP_BUCKET_LOCK(i));
+    link = &tcp_hash[i];
     while (*link && *link != tcb) {
         link = &(*link)->hash_next;
     }
@@ -1000,6 +1017,7 @@ static void tcb_hash_del(struct tcb *tcb)
     }
     tcb->hash_next = NULL;
     tcb->hashed = 0;
+    spin_unlock(TCP_BUCKET_LOCK(i));
 }
 
 /**
@@ -1142,17 +1160,20 @@ static void tcb_unbatch(struct tcb *tcb)
     tcb->batch_owed = 0;
 }
 
-/** Have `tcb` acknowledge what it holds at the batch's end. */
-static void tcb_batch(struct tcb *tcb)
+/** Have `tcb` acknowledge what it holds at the batch's end: 1, or 0 when the
+ * batch, which may be another processor's, has just ended. */
+static int tcb_batch(struct tcb *tcb)
 {
     uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    int open = tcp_batch_depth > 0;
 
-    if (!tcb->batch_owed && tcb->in_use) {
+    if (open && !tcb->batch_owed && tcb->in_use) {
         tcb->batch_owed = 1;
         tcb->batch_next = tcp_batch_list;
         tcp_batch_list = tcb;
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
+    return open;
 }
 
 void tcb_free(struct tcb *tcb)
@@ -1199,22 +1220,25 @@ void tcb_free(struct tcb *tcb)
 
 /**
  * The checksum of the segment of `seg_len` bytes at `seg`, computed over a
- * 12-byte IPv4 or 40-byte IPv6 pseudo-header and the segment; 0 for a segment
- * received whose checksum is right.
+ * 12-byte IPv4 or 40-byte IPv6 pseudo-header, the two addresses, the protocol
+ * and the length, and the segment where it lies; 0 for a segment received whose
+ * checksum is right.
  */
 static uint16_t tcp_checksum(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *seg,
                              uint16_t seg_len)
 {
+    uint32_t sum;
+
     if (src_ip.family == AF_INET6) {
         return ip6_checksum(src_ip.v6, dst_ip.v6, IP6_NH_TCP, seg, seg_len);
     }
-    write32be(tcp_cksum_buf + 0, src_ip.v4);
-    write32be(tcp_cksum_buf + 4, dst_ip.v4);
-    tcp_cksum_buf[8] = 0;
-    tcp_cksum_buf[9] = 6;
-    write16be(tcp_cksum_buf + 10, seg_len);
-    k_memcpy(tcp_cksum_buf + 12, seg, seg_len);
-    return ip_checksum(tcp_cksum_buf, (uint16_t)(12 + seg_len));
+    sum = (uint16_t)~ip_checksum(seg, seg_len);
+    sum += (src_ip.v4 >> 16) + (src_ip.v4 & 0xFFFFu) + (dst_ip.v4 >> 16) + (dst_ip.v4 & 0xFFFFu) +
+           IP_PROTO_TCP + seg_len;
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return (uint16_t)(sum ^ 0xFFFFu);
 }
 
 /** The index of the kept range that has sequence number `seq`, or -1. */
@@ -2419,7 +2443,7 @@ static uint32_t ring_from_user(struct tcb *tcb, uint32_t at, const uint8_t __use
     return n - (uint32_t)copy_from_user_left(tcb->send_buf, buf + first, n - first);
 }
 
-/** The bytes are copied before `net_lock`, since the copy may sleep for a
+/** The bytes are copied before the bracket, since the copy may sleep for a
  * page: only the caller moves `send_tail`, and nobody reads the ring past
  * it. */
 int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
@@ -2445,7 +2469,7 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
     if (n == 0) {
         return -EFAULT;
     }
-    flags = net_lock();
+    flags = net_enter();
     tcb->send_tail += n;
     tcp_output(tcb);
     socket_publish(sock);
@@ -2455,7 +2479,7 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
 
 void tcp_push(struct socket *sock, int force)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct tcb *tcb = sock ? sock->tcb : NULL;
 
     if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
@@ -2530,7 +2554,7 @@ static int tcp_addr_is(net_addr_t a, net_addr_t b, int bound)
  * of this machine owns, whatever scope it names, is on no card, since IPv6
  * routing finds such an address before it reads the scope and its segments
  * come off the loopback backlog, which every binding takes
- * (`tcp_rx_card_ok`). Reads the cards' addresses, under `net_lock`. */
+ * (`tcp_rx_card_ok`). Reads the cards' addresses, inside a bracket. */
 static uint32_t tcp_pair_card(net_addr_t remote_ip, int ifindex)
 {
     net_addr_t bare = remote_ip;
@@ -2675,7 +2699,6 @@ static int tcp_port_taken(const struct socket *sock, uint16_t port)
 int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
 {
     net_addr_t saved = sock->local_ip;
-    uint32_t held = net_lock(); /* for the random key of the search */
     uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
     int rc = 0;
 
@@ -2692,7 +2715,6 @@ int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
         sock->local_port = port;
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
-    net_unlock(held);
     return rc;
 }
 
@@ -2844,7 +2866,7 @@ static struct tcb *tcp_find_listener(net_addr_t local_ip, uint16_t local_port, n
  * The block in any state but LISTEN of the network namespace `ip_ns` with this
  * local address and port, remote address and remote port, from its bucket of
  * `tcp_hash`, or NULL; one bound to a card only when the segment came by it
- * (`tcp_rx_card_ok`). The caller holds `tcp_table_lock`.
+ * (`tcp_rx_card_ok`). The caller holds `tcp_table_lock` or the bucket's lock.
  */
 static struct tcb *tcp_find_conn(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                                  uint16_t remote_port)
@@ -2864,14 +2886,27 @@ static struct tcb *tcp_find_conn(net_addr_t local_ip, uint16_t local_port, net_a
  * Find the block for an incoming segment: its connection's (`tcp_find_conn`),
  * else the listener for its local address and port (`tcp_find_listener`). The
  * block is returned with a hold for the caller to put; by the time the caller
- * has its socket it may be out of the tables (`in_use`).
+ * has its socket it may be out of the tables (`in_use`). A connection's
+ * segments take their bucket's lock and no other. A segment of none looks again
+ * under `tcp_table_lock`, since its connection may have been made meanwhile, or
+ * the key drawn that chose the bucket.
  */
 static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                             uint16_t remote_port)
 {
-    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    uint32_t i = tcp_hash_index(local_port, &remote_ip, remote_port);
+    uint32_t flags = spin_lock_irqsave(TCP_BUCKET_LOCK(i));
     struct tcb *t = tcp_find_conn(local_ip, local_port, remote_ip, remote_port);
 
+    if (t) {
+        tcb_hold(t);
+    }
+    spin_unlock_irqrestore(TCP_BUCKET_LOCK(i), flags);
+    if (t) {
+        return t;
+    }
+    flags = spin_lock_irqsave(&tcp_table_lock);
+    t = tcp_find_conn(local_ip, local_port, remote_ip, remote_port);
     if (!t) {
         t = tcp_find_listener(local_ip, local_port, remote_ip, remote_port);
     }
@@ -3589,7 +3624,7 @@ static void tcp_work_do(struct tcb *tcb, unsigned int work)
 static void tcp_work_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcb *tcb = rb_entry(late, struct tcb, late);
-    uint32_t flags = net_lock(), held = sock_lock_spin(l);
+    uint32_t flags = net_enter(), held = sock_lock_spin(l);
     unsigned int work = tcb->late_work;
 
     tcb->late_work = 0;
@@ -3614,7 +3649,8 @@ static void tcp_put_off(struct tcb *tcb, unsigned int work)
 }
 
 /** Do the work `work` on `tcb`, or leave it to the call that has its socket.
- * The caller holds the block, which may be freed by this, and `net_lock`. */
+ * The caller is in a bracket and holds the block, which may be freed by
+ * this. */
 static void tcp_work(struct tcb *tcb, unsigned int work)
 {
     uint32_t flags = socket_lock_spin(tcb->sk);
@@ -3722,7 +3758,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     if (!tcb) {
         return -ENOBUFS;
     }
-    held = net_lock(); /* for the random key, and the namespace, which may end */
+    held = net_enter(); /* for the namespace, which may end */
     tcb->family = sock->family;
     tcb->ns = sock->ns;
     tcb->mark = sock->mark;
@@ -3818,7 +3854,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     if (dst_ip.family == AF_INET && IP_IS_MULTICAST(dst_ip.v4)) {
         return -ENETUNREACH;
     }
-    flags = net_lock();
+    flags = net_enter();
     rc =
         net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst_ip, sock->bound_device, &from);
     if (rc < 0) {
@@ -3970,7 +4006,7 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
     if (wr) {
         sock->shutdown |= SOCK_SEND_SHUTDOWN;
         if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
-            uint32_t flags = net_lock();
+            uint32_t flags = net_enter();
 
             tcb->fin_pending = 1;
             tcp_pump(tcb);
@@ -3998,7 +4034,7 @@ void tcp_forget_queued(struct socket *sock)
     if (!tcb) {
         return;
     }
-    flags = net_lock();
+    flags = net_enter();
     sock->tcb = NULL;
     tcb->sock = NULL;
     switch (tcb->state) {
@@ -4317,7 +4353,7 @@ void tcp_close(struct socket *sock)
         return;
     tcb = sock->tcb;
 
-    flags = net_lock();
+    flags = net_enter();
 
     sock->tcb = NULL;
     tcb->sock = NULL;
@@ -4480,7 +4516,7 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     uint32_t wnd, flags;
 
     if (tcp_read_acks(tcb)) {
-        flags = net_lock();
+        flags = net_enter();
         tcb->rcv_wnd = tcp_rcv_window(tcb);
         tcp_send_flags(tcb, TCP_ACK);
         net_unlock(flags);
@@ -4493,7 +4529,7 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     }
     wnd = tcp_read_window(tcb);
     if (wnd != 0u) {
-        flags = net_lock();
+        flags = net_enter();
         tcb->rcv_wnd = wnd;
         tcp_send_flags(tcb, TCP_ACK);
         net_unlock(flags);
@@ -5631,10 +5667,9 @@ static int tcp_delack_hold(struct tcb *tcb, const uint8_t *data, uint32_t expect
     }
     owed = tcb->rcv_nxt - tcb->rcv_acked;
     if (tcp_ack_batch && tcp_batch_depth > 0) {
-        if (owed > TCP_BATCH_ACK_MAX) {
+        if (owed > TCP_BATCH_ACK_MAX || !tcb_batch(tcb)) {
             return 0;
         }
-        tcb_batch(tcb);
     } else if (!tcp_delack || owed > tcb->rcv_mss || (tcb->ack_quick && !tcb->pingpong)) {
         return 0;
     }
@@ -5686,7 +5721,7 @@ static struct tcb *tcb_batched(void)
 
 void tcp_batch_end(void)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct tcb *t;
     int last;
 
@@ -6520,7 +6555,7 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcp_late_seg *s = (struct tcp_late_seg *)late; /* its first member */
     struct tcb *tcb = s->tcb;
-    uint32_t flags = net_lock(), mark = ip_rx_mark;
+    uint32_t flags = net_enter(), mark = ip_rx_mark;
     const struct netns *ns = ip_ns;
     int ifindex = ip_rx_ifindex;
 

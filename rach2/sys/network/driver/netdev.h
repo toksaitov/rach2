@@ -100,8 +100,8 @@ struct netdev_counters {
  * `tx` sends one Ethernet frame, from the destination address through the
  * payload, without the frame check sequence, which the card appends, and
  * returns `NETDEV_TX_OK` or `NETDEV_TX_DROPPED`. It is called from system
- * calls and from interrupt handlers, with `net_lock` held or not, and each
- * driver takes `net_lock` itself around its ring.
+ * calls and from interrupt handlers, in a bracket or outside one, and each
+ * driver takes `net_link_enter` itself around its ring.
  *
  * `stop` stops the card: receiver and transmitter off, interrupts masked,
  * and PCI bus mastering cleared, which ends the card's DMA whatever its
@@ -236,6 +236,22 @@ struct addr4_routes {
 #define ADDR4_BROADCAST        4
 #define ADDR4_SUBNET_BROADCAST 8
 
+/* The counts of an interface, as `netdev_stats_read` gives them. */
+struct netdev_stats {
+    uint64_t rx_packets, rx_bytes, rx_errors, rx_dropped;
+    uint64_t tx_packets, tx_bytes, tx_dropped;
+};
+
+/* What a processor put on `lo`, on a cache line of its own, as Linux's
+ * dev->lstats: `lo` receives what it sends, so one count is of both ways, and
+ * `dropped` counts what found the backlog full. */
+union netdev_lo_cpu {
+    struct {
+        uint64_t packets, bytes, dropped;
+    } n;
+    char pad[64];
+};
+
 /**
  * One interface: the driver that drives it and that driver's record for the
  * card, with the name and index the rest of the kernel knows it by, the
@@ -285,12 +301,12 @@ struct netdev {
     struct addr4_routes *addr4_more;
 
     /* The interface's counts, in 64 bits as Linux's `rtnl_link_stats64`,
-     * so that none wraps in practice: ethernet.c keeps a card's, and the IP
-     * layer's loopback backlog `lo`'s. Each is changed with interrupts off, as
-     * net.h's rule has it. On i686 a 64-bit add is two instructions, so a
-     * reader that ran between them would see a torn value, half old and half
-     * new; Linux has `u64_stats_sync` for that. A reader here copies the
-     * counts inside `net_lock`, which no update can interrupt. */
+     * so that none wraps in practice, which ethernet.c keeps, as what lies
+     * behind a card (net.h). `lo` has each processor count for itself, in
+     * `lo_cpus`, NULL for the others. On i686 a 64-bit add is two instructions,
+     * so a reader that ran between them would see a torn value, half old and
+     * half new; Linux has `u64_stats_sync` for that. A reader here copies the
+     * counts inside `net_lock`, beside no update (`netdev_stats_read`). */
     uint64_t rx_packets;
     uint64_t rx_bytes;
     uint64_t rx_errors;
@@ -298,6 +314,7 @@ struct netdev {
     uint64_t tx_packets;
     uint64_t tx_bytes;
     uint64_t tx_dropped;
+    union netdev_lo_cpu *lo_cpus;
 
     /* Whether the interface is up, `IFF_UP`, as the probe leaves it and an
      * administrator sets it. ethernet.c drops every frame received on an
@@ -634,8 +651,13 @@ struct netdev *netdev_loopback(void);
 
 /** Make `nd` a loopback interface named `lo` of index `index`, down and with
  * no address: the start of the machine's `lo`, and the whole of a network
- * namespace's (`netif_ns_lo_new`, proc/ns.h). */
-void netdev_loopback_init(struct netdev *nd, int index);
+ * namespace's (`netif_ns_lo_new`, proc/ns.h). Its counts are the NR_CPUS
+ * zeroed records at `cpus`, which last as long as it does. */
+void netdev_loopback_init(struct netdev *nd, int index, union netdev_lo_cpu *cpus);
+
+/** The counts of `nd` at one moment, `lo`'s added up over the processors.
+ * Takes `net_lock`. */
+void netdev_stats_read(const struct netdev *nd, struct netdev_stats *out);
 
 /** The interface of that name in the caller's network namespace
  * (`netdev_by_name_in`), or NULL. */
@@ -687,8 +709,8 @@ void netdev_ns_gone(const struct netns *ns);
  * a gateway or `dst` itself: among the routes of interfaces that are up
  * whose prefix covers `dst`, the longest prefix, then the lowest metric,
  * then the first found (route.c). Counts the lookup in
- * `netdev_route_lookups`, and one that finds no route in
- * `netdev_route_misses`.
+ * `net_mib`'s `route_lookups`, and one that finds no route in its
+ * `route_misses`.
  *
  * @return the interface, or NULL when no route covers `dst`; `*via` is
  *         filled only when one does.
@@ -770,15 +792,11 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
  * reads them. With a unicast route, returns its interface with the route in
  * `*best`; otherwise NULL, with `best->type` the type of the route or rule
  * that ended the lookup, NETDEV_RTN_BLACKHOLE, NETDEV_RTN_UNREACHABLE or
- * NETDEV_RTN_PROHIBIT, or 0 when nothing covers `dst`. Takes net_lock.
+ * NETDEV_RTN_PROHIBIT, or 0 when nothing covers `dst`. Enters a bracket
+ * itself (`net_enter`), and the caller is in one, to use what it returns.
  */
 struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
                                   struct netdev_rt *best);
-
-/* The lookups `netdev_route` made, and those that found no route, which
- * /proc/net/stat/rt_cache reports. */
-extern uint32_t netdev_route_lookups;
-extern uint32_t netdev_route_misses;
 
 /** Fill `*out` with route `n` of the main table of the network namespace
  * `ns`, from 0, and return 1; 0 past the last. The routes addresses and

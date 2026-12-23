@@ -3,6 +3,7 @@
  * RTL8139 driver, rtl8139.c, and check that it drains and counts each.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/net_beside_none.c
  *
  * The registers give one complete frame and an overflow status for each
  * interrupt. A write to the interrupt status register clears the bits

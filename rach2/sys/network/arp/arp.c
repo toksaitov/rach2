@@ -302,6 +302,7 @@ int arp_lookup(struct netdev *nd, uint32_t ip, uint8_t *mac_out)
 {
     int i;
 
+    net_assert_link();
     arp_stats.lookups++;
     for (i = 0; i < ARP_CACHE_SIZE; i++) {
         if (arp_cache[i].valid && arp_cache[i].nd == nd && arp_cache[i].ip == ip) {

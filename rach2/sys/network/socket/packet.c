@@ -262,8 +262,8 @@ static int32_t packet_filter(const struct socket *sock, const struct sock_dgram 
     return (int32_t)(keep < len ? keep : len);
 }
 
-/** The receive path runs with interrupts off, so the list and the queues
- * are touched without taking `net_lock`. A frame the socket's filter drops
+/** `ethernet_rx` has the stack to itself (`net_lock`), so the list and the
+ * queues need no lock of their own here. A frame the socket's filter drops
  * is not counted (`packet_filter`), and one past the queue's budget is
  * dropped, the newest, keeping the unread ones in order, and counted in the
  * socket's `drops` for SO_RXQ_OVFL. An interface of IP datagrams (`l3`) has
