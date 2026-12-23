@@ -8,7 +8,7 @@
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: rach2/sys/lib/rcu.c
+ * host-deps: rach2/sys/lib/rcu.c rach2/sys/lib/rbtree.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: rach2/sys/proc/proc_hooks.c
  * host-deps: rach2/sys/proc/cred.c

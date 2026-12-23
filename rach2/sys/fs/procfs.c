@@ -622,12 +622,11 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
     } else if (pidns_ino == init_pidns.c.inum) {
         p = get_process((uint32_t)pid);
     } else {
-        flags = tasklist_read_lock();
-        proc_for_each(p)
-        {
-            if (p->state != PROC_UNUSED && procfs_pid_number(p->pid, pidns_ino) == (uint32_t)pid) {
-                break;
-            }
+        const struct pidns *ns = pidns_of_ino(pidns_ino);
+
+        p = ns ? pid_order_from(ns, (uint32_t)pid) : NULL;
+        if (p && pidns_number(p, ns) != (uint32_t)pid) {
+            p = NULL;
         }
         tasklist_read_unlock(flags);
     }
@@ -4149,33 +4148,22 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 }
 
 /**
- * The processes are counted in the order of the process list. A process is
- * listed once, by its leader; the ids of its other threads are not listed,
- * as on Linux, though /proc/<tid> still opens. The idle process, pid 0, is
- * not listed, as Linux lists no pid 0, nor is a process outside the
- * mount's PID namespace or one the mount hides.
+ * A process is listed once, by its leader; the ids of its other threads are
+ * not listed, as on Linux, though /proc/<tid> still opens. The idle process,
+ * pid 0, is not listed, as Linux lists no pid 0, nor is a process outside the
+ * mount's PID namespace, one the mount hides, or a fork that has not ended.
  */
-int procfs_nth_pid(int n, const struct synth_view *v)
+int procfs_next_pid(uint32_t *number, const struct synth_view *v)
 {
-    const process_t *p;
-    uint32_t flags;
-    int seen = 0, id = -1;
+    const struct pidns *ns = pidns_of_ino(v->pidns_ino);
+    const process_t *p = ns ? pid_order_from(ns, *number) : NULL;
 
-    if (n < 0) {
-        return -1;
-    }
-    flags = tasklist_read_lock();
-    proc_for_each(p)
-    {
-        if (p->pid != p->tgid || p == proc_idle || procfs_pid_number(p->pid, v->pidns_ino) == 0 ||
-            procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
-            continue;
+    for (; p; p = pid_order_next(ns, p)) {
+        if (p->pid == p->tgid && p->state != PROC_UNUSED && p != proc_idle &&
+            !procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
+            *number = pidns_number(p, ns);
+            return (int)p->pid;
         }
-        if (seen == n) {
-            id = (int)procfs_pid_number(p->pid, v->pidns_ino);
-            break;
-        }
-        seen++;
     }
     tasklist_read_unlock(flags);
     return id;

@@ -72,7 +72,7 @@ static int procfs_readlink_exe(int pid, char *buf, int cap);
 static int procfs_exe_name(int pid, char *buf, int cap);
 static int procfs_readlink_dir(int pid, int root, char *buf, int cap);
 static int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
-static int procfs_nth_pid(int n, const struct synth_view *v);
+static int procfs_next_pid(uint32_t *number, const struct synth_view *v);
 static int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 static uint32_t procfs_ino_dir(void);
 static uint32_t procfs_ino_cmdline(void);
@@ -531,6 +531,7 @@ static process_t process = {.sigacts = actions, .cred = &process_cred, .refs = 1
                  thread = {.sigacts = actions, .cred = &process_cred, .refs = 1},
                  stranger = {.sigacts = actions, .cred = &stranger_cred, .refs = 1};
 process_t *proc_list = &process;
+process_t *proc_idle;
 
 /** Give `process` sets of its own: words `w0` and `w1`, permitted and
  * effective alike. Clearing `caps_own` gives back those its euid implies. */
@@ -626,42 +627,53 @@ process_t *get_process(uint32_t pid)
     return pid == 7 ? &process : NULL;
 }
 
-/** No row reads the children, an autogroup or a map of ids. */
-process_t *proc_children(uint32_t tgid)
+/** The number of `p` in `ns`: its kernel id in the first PID namespace. */
+uint32_t pidns_number(const process_t *p, const struct pidns *ns)
 {
-    (void)tgid;
-    return NULL;
-}
+    const struct pidns *at;
 
-/** No row reads the children, an autogroup or a map of ids. */
-int autogroup_show(const process_t *p, unsigned long *id, int *nice)
-{
-    (void)p;
-    (void)id;
-    (void)nice;
-    return 0;
-}
-
-/** No row reads the children, an autogroup or a map of ids. */
-int ns_map_text(const struct userns *ns, int which, const process_t *reader, char *buf, int cap)
-{
-    (void)ns;
-    (void)which;
-    (void)reader;
-    (void)buf;
-    (void)cap;
-    return 0;
-}
-
-/** `get_process` with a reference to the record. */
-process_t *get_process_ref(uint32_t pid)
-{
-    process_t *p = get_process(pid);
-
-    if (p) {
-        proc_ref_get(p);
+    if (ns->level == 0) {
+        return p->pid;
     }
-    return p;
+    for (at = p->pidns; at && at != ns; at = at->parent) {
+    }
+    return at ? p->nspid[ns->level] : 0;
+}
+
+/** The namespace of `process` or one above it with the inode number `ino`;
+ * the first for 0. */
+struct pidns *pidns_of_ino(uint32_t ino)
+{
+    struct pidns *ns;
+
+    if (ino == 0 || ino == init_pidns.c.inum) {
+        return &init_pidns;
+    }
+    for (ns = process.pidns; ns && ns->c.inum != ino; ns = ns->parent) {
+    }
+    return ns;
+}
+
+/** The record of `get_process`'s with the least number in `ns` at or above
+ * `nr`. */
+process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
+{
+    process_t *best = NULL, *p;
+    uint32_t id;
+
+    for (id = 1; id <= 13; id++) {
+        p = get_process(id);
+        if (p && pidns_number(p, ns) >= nr && pidns_number(p, ns) != 0 &&
+            (!best || pidns_number(p, ns) < pidns_number(best, ns))) {
+            best = p;
+        }
+    }
+    return best;
+}
+
+process_t *pid_order_next(const struct pidns *ns, const process_t *p)
+{
+    return pid_order_from(ns, pidns_number(p, ns) + 1u);
 }
 
 /** The model's threads have no signal pending or blocked. */
@@ -2345,6 +2357,33 @@ static void descriptor_links(void)
           "a descriptor being released has no link");
 }
 
+/** The listing of the process directories: each leader by its number, no
+ * thread, no record that is no process, and nobody after the last. */
+static void proc_list_row(void)
+{
+    struct synth_view all = {0};
+    uint32_t number = 0;
+    const process_t thread_was = thread, stranger_was = stranger;
+
+    thread.pid = 9;
+    thread.tgid = 7;
+    stranger.pid = stranger.tgid = 11;
+    thread.state = stranger.state = PROC_READY;
+    check(procfs_next_pid(&number, &all) == 7 && number == 7, "/proc lists the first process");
+    number++;
+    check(procfs_next_pid(&number, &all) == 11 && number == 11,
+          "then the next leader, and no thread");
+    number++;
+    check(procfs_next_pid(&number, &all) == -1, "and nobody after the last");
+    number = 0;
+    stranger.state = PROC_UNUSED;
+    process.state = PROC_UNUSED;
+    check(procfs_next_pid(&number, &all) == -1, "nor a record that is no process yet");
+    process.state = PROC_READY;
+    thread = thread_was;
+    stranger = stranger_was;
+}
+
 /** An access lookup uses real IDs even when the file-system IDs match. */
 static void descriptor_search_ids(void)
 {
@@ -2503,6 +2542,7 @@ static void descriptor_rows(void)
     held_task_dirs();
     held_descriptor_links();
     descriptor_search_ids();
+    proc_list_row();
 }
 
 /**
@@ -5994,6 +6034,7 @@ static int selected_rows(const char *arg)
     if (__builtin_strcmp(arg, "--descriptor-search-only") == 0) {
         held_task_dirs();
         descriptor_search_ids();
+        proc_list_row();
         printf("procfs-hosttest: descriptor search: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }
