@@ -1105,6 +1105,55 @@ int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
     return is;
 }
 
+/* Which mount `place_read` read the place of. */
+#define PLACE_ROOT  1 /* the root mount */
+#define PLACE_MEMFD 2 /* the tmpfs of memfd_create's files */
+
+/** Copy the place of `mnt` into `out` of `cap` bytes under the mount table's
+ * lock, under which it changes, and say in `*which` whether `mnt` is one of
+ * the two above, or 0. The length, or -ENAMETOOLONG. */
+static int place_read(const struct vfs_mount *mnt, char *out, uint32_t cap, int *which)
+{
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
+    uint32_t len = (uint32_t)k_strlen(mnt->covered_path);
+    int rc = -ENAMETOOLONG;
+
+    *which = mnt == mounts[0] ? PLACE_ROOT : mnt == mounts[4] ? PLACE_MEMFD : 0;
+    if (len + 1 <= cap) {
+        k_memcpy(out, mnt->covered_path, len + 1);
+        rc = (int)len;
+    }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+    return rc;
+}
+
+/** The path of `node` on the KRFFS volume into `out` of `cap` bytes. 0, -EIO,
+ * or -ENAMETOOLONG for any other failure. */
+static int krffs_path_out(void *node, char *out, uint32_t cap)
+{
+    int r = krffs_node_path((krffs_node_t *)node, out, cap);
+
+    return r == 0 || r == -EIO ? r : -ENAMETOOLONG;
+}
+
+/** Take the root of the bind `mnt` off the front of `path`, a path of its
+ * base's type, which is "/" for the root itself. 0, or -ENOENT for a path
+ * outside the bind. */
+static int bind_path_cut(const struct vfs_mount *mnt, char *path)
+{
+    uint32_t bl = (uint32_t)k_strlen(mnt->bind_root);
+
+    if (!path_under(path, mnt->bind_root, bl) && !streq(path, mnt->bind_root)) {
+        return -ENOENT;
+    }
+    k_memmove(path, path + bl, k_strlen(path + bl) + 1);
+    if (path[0] == '\0') {
+        path[0] = '/';
+        path[1] = '\0';
+    }
+    return 0;
+}
+
 /**
  * The recorded path of the root mount, "/", goes in front of nothing, since
  * the type's path is already the whole. Through a bind, the bind's root is
@@ -1113,61 +1162,56 @@ int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
  */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {
-    uint32_t ml = (uint32_t)k_strlen(mnt->covered_path);
-    int root_krffs = mount_base(mnt) == mounts[0] && mnt->type == &vfs_krffs_type;
-    int r;
+    int root_krffs = mnt->type == &vfs_krffs_type && mount_base(mnt) == mounts[0];
+    int which, len, r;
+    uint32_t ml;
 
-    if (mnt == mounts[0] && root_krffs) {
-        r = krffs_node_path((krffs_node_t *)node, out, cap);
-        return r == 0 ? 0 : r == -EIO ? -EIO : -ENAMETOOLONG;
+    if (root_krffs && mnt == mounts[0]) {
+        return krffs_path_out(node, out, cap);
     }
-    if (mnt == vfs_memfd_mount()) {
+    len = place_read(mnt, out, cap, &which);
+    if (which == PLACE_MEMFD) {
         return -ENOENT;
     }
-    if (node == mnt->root && mnt != mounts[0]) {
+    if (node == mnt->root && which != PLACE_ROOT) {
         /* A mount's root, a file's among them, is its place, for a type
          * that names no other node of its own as well. */
-        if (ml + 1 > cap) {
-            return -ENAMETOOLONG;
-        }
-        k_memcpy(out, mnt->covered_path, ml + 1);
-        return 0;
+        return len < 0 ? len : 0;
     }
     if (!root_krffs && !mnt->type->ops->path) {
         return -ENOENT;
     }
-    if (ml <= 1) {
-        ml = 0;
-    }
-    if (ml + 2 > cap) {
+    ml = len <= 1 ? 0 : (uint32_t)len;
+    if (len < 0 || ml + 2 > cap) {
         return -ENAMETOOLONG;
     }
-    k_memcpy(out, mnt->covered_path, ml);
-    if (root_krffs) {
-        r = krffs_node_path((krffs_node_t *)node, out + ml, cap - ml);
-        r = r == 0 ? 0 : r == -EIO ? -EIO : -ENAMETOOLONG;
-    } else {
-        r = mnt->type->ops->path(mount_base(mnt), node, out + ml, cap - ml);
+    r = root_krffs ? krffs_path_out(node, out + ml, cap - ml)
+                   : mnt->type->ops->path(mount_base(mnt), node, out + ml, cap - ml);
+    if (r == 0 && mnt->bind_of && mnt->bind_root[1] != '\0') {
+        r = bind_path_cut(mnt, out + ml);
     }
     if (r != 0) {
         return r;
-    }
-    if (mnt->bind_of && mnt->bind_root[1] != '\0') {
-        uint32_t bl = (uint32_t)k_strlen(mnt->bind_root);
-
-        if (!path_under(out + ml, mnt->bind_root, bl) && !streq(out + ml, mnt->bind_root)) {
-            return -ENOENT;
-        }
-        k_memmove(out + ml, out + ml + bl, k_strlen(out + ml + bl) + 1);
-        if (out[ml] == '\0') {
-            out[ml] = '/';
-            out[ml + 1] = '\0';
-        }
     }
     if (ml > 0 && out[ml + 1] == '\0') {
         out[ml] = '\0';
     }
     return 0;
+}
+
+int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
+{
+    int big = !bkl_held() && node != mnt->root && !mount_base(mnt)->type->reads_unlocked;
+    int rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = vfs_node_path(mnt, node, out, cap);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 /**
@@ -3910,6 +3954,37 @@ int vfs_cwd_take(char *text, struct vfs_ref *start)
         start->mnt = NULL;
         start->node = NULL;
     }
+    return rc == 0 ? 0 : -1;
+}
+
+int vfs_root_path_unlocked(char *out, uint32_t cap)
+{
+    struct fs_struct *fs = current_proc->fs;
+    struct vfs_ref root = {NULL, NULL};
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    int top = fs->root_mnt && fs->root_node == fs->root_mnt->root;
+    int rc = 0;
+
+    if (top) {
+        root.mnt = fs->root_mnt;
+        root.node = fs->root_node;
+        rc = vfs_enter(root.mnt);
+    } else if (fs->root_mnt) {
+        rc = cached_take(fs->root_mnt, fs->root_node, &root);
+    }
+    spin_unlock_irqrestore(&fs->lock, flags);
+    if (rc != 0) {
+        return -1;
+    }
+    if (!root.mnt) {
+        k_memcpy(out, "/", 2);
+        return 0;
+    }
+    rc = vfs_node_path_unlocked(root.mnt, root.node, out, cap);
+    if (!top) {
+        cached_put(root.mnt, root.node);
+    }
+    vfs_leave(root.mnt);
     return rc == 0 ? 0 : -1;
 }
 
