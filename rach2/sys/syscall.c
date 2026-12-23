@@ -4067,9 +4067,12 @@ static void syscall_mm_unlock(void)
  * getsid the caller's group or session for a pid of 0. Each word is read
  * once, and a word another thread writes under the big lock, the parent's
  * PID at a reparenting or the group a setpgid gives, reads as its old
- * value or its new one, as on Linux. A call takes the big lock itself for
- * a lookup of another process and in a user or PID namespace below the
- * first, whose maps and lookups the lock guards (`ids_lock`,
+ * value or its new one, as on Linux. In any namespace the caller's own PID
+ * and thread id are numbers of its records (`pid_seen_of`), and a user or
+ * group id is translated by a map written once (`uid_seen`), without the
+ * lock. A call takes the big lock itself for a lookup of another process,
+ * and for the PID of a parent, a group or a session in a user or PID
+ * namespace below the first, whose lookups the lock guards (`ids_lock`,
  * syscall_proc.c). The i386 forms with 16-bit ids, which call these, are
  * marked as their table is filled (`ia32_syscall_init`).
  */

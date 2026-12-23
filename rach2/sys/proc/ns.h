@@ -307,7 +307,9 @@ int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t le
 int ns_setgroups_denied(const process_t *p);
 
 /** The same for the current process's user namespace: what it sees of a
- * kernel id, and the kernel id of what it names, -1 for none. */
+ * kernel id, and the kernel id of what it names, -1 for none. The first two
+ * take no lock: only the process itself changes its namespace, which its
+ * record holds, and a map is written once. */
 uint32_t uid_seen(uint32_t kid);
 uint32_t gid_seen(uint32_t kid);
 int64_t uid_named(uint32_t id);
@@ -320,6 +322,12 @@ int64_t gid_named(uint32_t id);
  * a session still has reads as the process's number did.
  */
 uint32_t pid_seen(uint32_t kid);
+
+/** The PID of the thread whose record is `p` as the current process sees it,
+ * as `pid_seen` gives it, read from the record alone with no lookup and no
+ * lock. The caller keeps the record, and its numbers change only at an exec
+ * that gives a thread its leader's (`proc_exchange_pids`). */
+uint32_t pid_seen_of(const process_t *p);
 
 /** The kernel id of the process or thread the current process names `pid`,
  * or of the reaped process whose id a group or a session still has, as

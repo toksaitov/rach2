@@ -3970,6 +3970,8 @@ static int ids_lock(int lookup);
 
 static void ids_unlock(int taken);
 
+static uint32_t pid_seen_free(const uint32_t *kid);
+
 /* What a wait's look at one child found (`wait_tracee`, `wait_child`): no
  * event; an event, held for the caller; or an end, which only a holder of
  * the big lock takes. */
@@ -4487,16 +4489,12 @@ static uint32_t wait_id_named(uint32_t pid)
     return kid;
 }
 
-/** The caller's id of the kernel's thread id `kid`, or of the kernel's user
- * id `kid` when `user` is set (`pid_seen`, `uid_seen`), under the lock
- * `wait_id_named` takes. */
+/** The caller's id of the kernel's thread id `kid`, under the lock
+ * `wait_id_named` takes, or of the kernel's user id `kid`, under none, when
+ * `user` is set (`pid_seen`, `uid_seen`). */
 static uint32_t wait_id_seen(uint32_t kid, int user)
 {
-    int taken = ids_lock(0);
-    uint32_t id = user ? uid_seen(kid) : pid_seen(kid);
-
-    ids_unlock(taken);
-    return id;
+    return user ? uid_seen(kid) : pid_seen_free(&kid);
 }
 
 /**
@@ -4827,10 +4825,12 @@ long sys_getrusage(isr_params_t *params)
  * (`syscall_ids_unlock` in syscall.c) when its answer needs more than the
  * caller's own record: when `lookup` is set, for a call that looks another
  * process up in the process table, or when the caller's user or PID
- * namespace is not the first, whose maps (`uid_seen`) and PID lookups
- * (`pid_seen`) read what the big lock guards. In the first namespaces an id
- * is the record's own word, read once. Returns whether the lock was taken,
- * for `ids_unlock`; the lock nests, so a caller that holds it may call this.
+ * namespace is not the first, whose lookups of a PID (`pid_seen`,
+ * `pid_named`) read what the big lock guards. In the first namespaces an id
+ * is the record's own word, read once. The caller's own numbers
+ * (`pid_seen_of`) and the user and group ids (`uid_seen`) need no lock in
+ * any namespace. Returns whether the lock was taken, for `ids_unlock`; the
+ * lock nests, so a caller that holds it may call this.
  */
 static int ids_lock(int lookup)
 {
@@ -4850,20 +4850,9 @@ static void ids_unlock(int taken)
     }
 }
 
-/** The id `kid` of the caller's credentials, as its user namespace maps it,
- * a group id when `group` is set (`uid_seen`, `gid_seen`), under the lock
- * `ids_lock` decides. */
-static uint32_t id_seen_free(uint32_t kid, int group)
-{
-    int taken = ids_lock(0);
-    uint32_t id = group ? gid_seen(kid) : uid_seen(kid);
-
-    ids_unlock(taken);
-    return id;
-}
-
-/** The kernel's PID in the word `kid` of the caller's record as the
- * caller's PID namespace sees it (`pid_seen`). The word is read after
+/** The PID of another process, or of a group or a session, in the word `kid`
+ * of the caller's record as the caller's PID namespace sees it
+ * (`pid_seen`). The word is read after
  * `ids_lock` and translated under the same hold, as Linux reads
  * `real_parent` and its number in one RCU section (kernel/sys.c:988): a
  * parent that exits and is reaped between a read before the lock and its
@@ -4882,35 +4871,34 @@ static uint32_t pid_seen_free(const uint32_t *kid)
  * getuid: the caller's real uid. The four id getters, on i386 the 32-bit
  * calls 199 to 202, read the ids of the caller's record as its user
  * namespace maps them (`uid_seen`, `gid_seen`), and return them unsigned, so
- * that an id past 2^31 is not an error on x86-64. They run without the big
- * lock (`id_seen_free`). The setters and the group list are later in this
- * file.
+ * that an id past 2^31 is not an error on x86-64. They take no lock. The
+ * setters and the group list are later in this file.
  */
 long sys_getuid(isr_params_t *params)
 {
     (void)params;
-    return (long)id_seen_free(current_proc->ruid, 0);
+    return (long)uid_seen(current_proc->ruid);
 }
 
 /** geteuid: the caller's effective uid, as `sys_getuid` gives an id. */
 long sys_geteuid(isr_params_t *params)
 {
     (void)params;
-    return (long)id_seen_free(current_proc->euid, 0);
+    return (long)uid_seen(current_proc->euid);
 }
 
 /** getgid: the caller's real gid, as `sys_getuid` gives an id. */
 long sys_getgid(isr_params_t *params)
 {
     (void)params;
-    return (long)id_seen_free(current_proc->rgid, 1);
+    return (long)gid_seen(current_proc->rgid);
 }
 
 /** getegid: the caller's effective gid, as `sys_getuid` gives an id. */
 long sys_getegid(isr_params_t *params)
 {
     (void)params;
-    return (long)id_seen_free(current_proc->egid, 1);
+    return (long)gid_seen(current_proc->egid);
 }
 
 /** The default action for a signal whose disposition is SIG_DFL. */
@@ -7616,8 +7604,11 @@ long sys_signalfd4(isr_params_t *params)
 /**
  * The calling process's PID (getpid(2)), which is its thread group's id, in
  * its PID namespace (`pid_seen`), as every id these calls give and take is.
- * getpid, gettid, getppid and getpgrp run without the big lock
- * (`pid_seen_free`).
+ * getpid and gettid take no lock (`pid_seen_of`): the leader's record lasts
+ * until its process is reaped, and an exec that puts the caller in its place
+ * is the caller's own, made when the other threads have ended
+ * (`exec_take_leader`). getppid and getpgrp name another process and take
+ * the big lock below the first namespaces (`pid_seen_free`).
  */
 long sys_getpid(isr_params_t *params)
 {
@@ -7626,7 +7617,7 @@ long sys_getpid(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    return (int32_t)pid_seen_free(&current_proc->tgid);
+    return (int32_t)pid_seen_of(current_proc->tg->leader);
 }
 
 /**
@@ -7640,7 +7631,7 @@ long sys_gettid(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    return (int32_t)pid_seen_free(&current_proc->pid);
+    return (int32_t)pid_seen_of(current_proc);
 }
 
 /** Give every thread of the process of `p` the session `sid` and the
@@ -8209,8 +8200,7 @@ long sys_setfsgid16(isr_params_t *params)
 long sys_getresuid(isr_params_t *params)
 {
     process_t *p = current_proc;
-    uint32_t r = id_seen_free(p->ruid, 0), e = id_seen_free(p->euid, 0),
-             s = id_seen_free(p->suid, 0);
+    uint32_t r = uid_seen(p->ruid), e = uid_seen(p->euid), s = uid_seen(p->suid);
 
     if (copy_to_user((void __user *)SC_ARG(params, 0), &r, sizeof(r)) != 0 ||
         copy_to_user((void __user *)SC_ARG(params, 1), &e, sizeof(e)) != 0 ||
@@ -8224,8 +8214,7 @@ long sys_getresuid(isr_params_t *params)
 long sys_getresgid(isr_params_t *params)
 {
     process_t *p = current_proc;
-    uint32_t r = id_seen_free(p->rgid, 1), e = id_seen_free(p->egid, 1),
-             s = id_seen_free(p->sgid, 1);
+    uint32_t r = gid_seen(p->rgid), e = gid_seen(p->egid), s = gid_seen(p->sgid);
 
     if (copy_to_user((void __user *)SC_ARG(params, 0), &r, sizeof(r)) != 0 ||
         copy_to_user((void __user *)SC_ARG(params, 1), &e, sizeof(e)) != 0 ||
@@ -8305,7 +8294,7 @@ long sys_getgroups(isr_params_t *params)
         return -EINVAL;
     }
     for (i = 0; i < p->ngroups; i++) {
-        uint32_t g = id_seen_free(p->groups[i], 1);
+        uint32_t g = gid_seen(p->groups[i]);
 
         if (copy_to_user((void __user *)(list_ptr + i * 4), &g, sizeof(g)) != 0) {
             return -EFAULT;

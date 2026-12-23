@@ -299,14 +299,16 @@ static const struct ns_extent *idmap_down(const struct ns_idmap *m, uint32_t id,
 
 /** The extent of `m` that holds the kernel's id `kid`, or NULL, as Linux's
  * map_id_up finds it: in the order written, or by halves in the copy
- * sorted by `lower`. */
+ * sorted by `lower`. It takes no lock: a map is written once, its number
+ * of extents last (`idmap_store`), and the number is read here once. */
 static const struct ns_extent *idmap_up(const struct ns_idmap *m, uint32_t kid)
 {
-    uint32_t lo = 0, hi = m->extents, i;
+    uint32_t n = *(volatile const uint32_t *)&m->extents, lo = 0, hi = n, i;
     const struct ns_extent *e;
 
-    if (m->extents <= NS_BASE_EXTENTS) {
-        for (i = 0; i < m->extents; i++) {
+    k_barrier();
+    if (n <= NS_BASE_EXTENTS) {
+        for (i = 0; i < n; i++) {
             if (kid - m->base[i].lower < m->base[i].count) {
                 return &m->base[i];
             }
@@ -588,11 +590,15 @@ static void extents_sort(struct ns_extent *map, uint32_t n, int by_lower)
 
 /** Store the `n` extents of `map` in the empty map `dst`: in its record up
  * to NS_BASE_EXTENTS, and past that in the two sorted copies of Linux's
- * sort_idmaps. 0, or -ENOMEM, which leaves `dst` empty. */
+ * sort_idmaps. The number of extents is stored last, for a reader without
+ * the big lock (`idmap_up`), as Linux's map_write publishes it after an
+ * smp_wmb; x86 keeps the order of stores. 0, or -ENOMEM, which leaves `dst`
+ * empty. */
 static int idmap_store(struct ns_idmap *dst, const struct ns_extent *map, uint32_t n)
 {
     if (n <= NS_BASE_EXTENTS) {
         k_memcpy(dst->base, map, sizeof(map[0]) * n);
+        k_barrier();
         dst->extents = n;
         return 0;
     }
@@ -606,6 +612,7 @@ static int idmap_store(struct ns_idmap *dst, const struct ns_extent *map, uint32
     k_memcpy(dst->reverse, map, sizeof(map[0]) * n);
     extents_sort(dst->forward, n, 0);
     extents_sort(dst->reverse, n, 1);
+    k_barrier();
     dst->extents = n;
     return 0;
 }
@@ -886,6 +893,11 @@ uint32_t pid_seen_by(const process_t *viewer, uint32_t kid)
 uint32_t pid_seen(uint32_t kid)
 {
     return pid_seen_by(current_proc, kid);
+}
+
+uint32_t pid_seen_of(const process_t *p)
+{
+    return pid_in(p, proc_pidns(current_proc));
 }
 
 void pid_nums_set(struct pid_nums *n, uint32_t kid)
