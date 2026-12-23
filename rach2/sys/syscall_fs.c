@@ -7129,7 +7129,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
     void *node;
     int rc = vfs_getattr(parent->mnt, parent->node, &pst);
 
-    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == proc_fsuid(current_proc)) {
+    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
     }
     rc = parent->mnt->type->ops->lookup(parent->mnt, parent->node, leaf, &node);
