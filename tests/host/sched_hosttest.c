@@ -384,6 +384,18 @@ void arch_debug_switch(const struct process *next)
     CHECK(!irq_flags, "debug register switch with interrupts on");
 }
 
+/* The references the tails dropped, and the last record they dropped one of. */
+static unsigned int ref_puts;
+static process_t *ref_put_last;
+
+/** Count the reference and check that its thread has left the processor. */
+void proc_ref_put(process_t *p)
+{
+    CHECK(!p->on_cpu, "a processor's reference goes after the thread's last switch");
+    ref_puts++;
+    ref_put_last = p;
+}
+
 /** Check the states of a dispatch from `old` to `next` and count it; the
  * test stays on its own stack. An affinity row runs what comes next on the
  * processors here, after the incoming thread's tail, which on the machine
@@ -943,6 +955,30 @@ static void big_lock(void)
     CHECK(this_cpu()->bkl_depth == 1 && bkl_takes == 2 && bkl_last_key == BKL_KEY_IDLE,
           "an idle wait takes the lock back at its depth, as an idle wait's take");
     this_cpu()->bkl_depth = 0;
+}
+
+/**
+ * The tail of the switch away from a thread that has ended drops the
+ * processor's reference to it, once, and of any other switch none.
+ */
+static void dead_switch(void)
+{
+    setup();
+    ref_puts = 0;
+    run_slice();
+    schedule();
+    CHECK(current_proc != &procs[0] && ref_puts == 0, "a switch keeps a live thread's record");
+    setup();
+    procs[0].on_cpu = 1;
+    procs[0].task_dead = 1;
+    procs[0].state = PROC_ZOMBIE;
+    schedule();
+    CHECK(current_proc != &procs[0] && ref_puts == 1 && ref_put_last == &procs[0],
+          "the switch away from an ended thread drops the processor's reference");
+    run_slice();
+    schedule();
+    CHECK(ref_puts == 1, "and no later switch drops it again");
+    procs[0].task_dead = 0;
 }
 
 /**
@@ -2656,6 +2692,7 @@ int main(int argc, char **argv)
     states();
     lifecycle();
     big_lock();
+    dead_switch();
     sched_out_rows();
     accounting();
     accounting_held();

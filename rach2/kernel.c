@@ -1219,11 +1219,7 @@ void terminate_current_process(int32_t signo)
     arch_irq_disable();
 
     if (!last) {
-        for (;;) {
-            arch_irq_disable();
-            schedule();
-            idle_wait_irq_off();
-        }
+        proc_task_dead();
     }
     if (!alone) {
         terminate_release_session(pid);
@@ -1242,16 +1238,15 @@ void terminate_current_process(int32_t signo)
         init_pid = 0;
         sched_adopt(proc_idle);
         free_process(dead);
+        proc_ref_put(dead); /* the processor's, which no switch drops here */
 
         shell_reset_input();
 
         sched_disable();
 
         arch_run_on_stack((uintptr_t)stack + KERNEL_STACK_SIZE, shell_loop);
-    } else {
-        schedule();
-        k_panic("a dying process was scheduled again");
     }
+    proc_task_dead();
 }
 
 /**
@@ -1586,14 +1581,11 @@ static process_t *test_process(page_dir_t *dir, void (*entry)(void))
     return p;
 }
 
-/** Give back a process of `test_process` that will not run again, and its
- * stack. A NULL `p` is ignored. */
+/** Give back a process of `test_process` that will not run again, and with
+ * it its stack. A NULL `p` is ignored. */
 static void test_process_free(process_t *p)
 {
-    if (p) {
-        kstack_free(p->kernel_stack);
-        free_process(p);
-    }
+    free_process(p);
 }
 
 /* Context-switch test state, shared between the two cooperating processes. */

@@ -926,8 +926,12 @@ struct process {
      * registers, as Linux's `on_cpu`: set by the processor that switches to
      * it, cleared with a release store by the next thread's tail on the
      * same processor (`schedule_tail`). Its stack is in use while it is 1,
-     * so no other processor runs the thread or frees its stack and record. */
+     * so no other processor runs the thread. */
     volatile unsigned int on_cpu;
+    /* The thread has ended and makes its last switch (`proc_task_dead`),
+     * whose tail drops the processor's reference to the record, as for
+     * Linux's TASK_DEAD. */
+    volatile uint32_t task_dead;
     /* The interrupt and system call frames on its kernel stack, newest in
      * bit 0: 1 for one whose router took the big lock, which `isr_leave`
      * gives back, 0 for one that ran without it (smp.h, `bkl_frame_push`). */
@@ -1033,12 +1037,14 @@ struct process {
     volatile unsigned int work;
     /* The references that keep the record in the heap, changed by atomic
      * operations alone: one that the list holds from the record's
-     * publication until `free_process`, and one for each holder that
+     * publication until `free_process`; one of the processor that runs a
+     * thread which ends, from before it can be reaped until its last switch
+     * is done (`proc_task_dead`); and one for each holder that
      * `get_process_ref` or `proc_ref_get` gave one. The last
-     * `proc_ref_put` frees the record, its floating-point area and its
-     * hold on its thread group a grace period later, through `rcu`, as
-     * Linux 6.12's put_task_struct and delayed_put_task_struct do. A record
-     * whose count is 0 is being freed, and no lookup takes it. */
+     * `proc_ref_put` frees the record, its kernel stack, its floating-point
+     * area and its hold on its thread group a grace period later, through
+     * `rcu`, as Linux 6.12's put_task_struct and delayed_put_task_struct do.
+     * A record whose count is 0 is being freed, and no lookup takes it. */
     volatile unsigned int refs;
     struct rcu_head rcu;
     /* The record's lock (`task_lock`), over the pointers `mm`, with
@@ -1345,8 +1351,9 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 uintptr_t kstack_alloc(void);
 
 /** Give back the stack of `kstack_alloc` whose top is `top`, with its guard
- * page. A `top` of 0 and the boot stack's are ignored. Defined in
- * syscall_proc.c. */
+ * page. A `top` of 0 and the boot stack's are ignored. A stack that a record
+ * names goes with the record (`proc_ref_put`). Takes no big lock and does
+ * not sleep. Defined in syscall_proc.c. */
 void kstack_free(uintptr_t top);
 
 /** Take a record off the list and the indexes, under the list lock, and
@@ -1356,11 +1363,11 @@ void kstack_free(uintptr_t top);
  * namespaces, and freeing its
  * descriptor table when this was the table's last reference and its
  * descriptors were released; then drop the list's reference to the record
- * (`proc_ref_put`), whose last one frees the record, its floating-point area
- * and its hold on its thread group a grace period later. The caller holds
- * the big lock, and drops the address space (`mm_drop`) and frees the
- * kernel stack first. Only a holder of a reference may refer to the record
- * afterwards. A NULL `proc` is ignored. */
+ * (`proc_ref_put`), whose last one frees the record, its kernel stack, its
+ * floating-point area and its hold on its thread group a grace period later.
+ * The caller holds the big lock, and drops the address space (`mm_drop`)
+ * first. Only a holder of a reference may refer to the record afterwards.
+ * A NULL `proc` is ignored. */
 void free_process(process_t *proc);
 
 /** The record whose `pid` is `pid`, a thread's id in the kernel's
@@ -1381,10 +1388,10 @@ process_t *get_process(uint32_t pid);
  * The record may end, be reaped and leave the list while the reference is
  * held. The holder may then still read the fields that do not change after
  * the record is made, `tgid`, `serial`, `tg` and the thread group it names,
- * and the floating-point area `fpu` names, and may take `sig_lock` and read
- * the signal sets; `state` PROC_UNUSED says the record has been freed from
- * the list, and every other part, its address space, descriptors,
- * directories and kernel stack, may be gone. The id in `pid` is the
+ * the floating-point area `fpu` names and the kernel stack, and may take
+ * `sig_lock` and read the signal sets; `state` PROC_UNUSED says the record
+ * has been freed from the list, and every other part, its address space,
+ * descriptors and directories, may be gone. The id in `pid` is the
  * thread's until an exec of another thread of its process exchanges it
  * (`proc_exchange_pids`).
  */
@@ -1770,9 +1777,10 @@ void reparent_children(uint32_t dead_pid);
  * the parent, or the tracer first when another process traces the leader.
  * Returns nonzero when the process ended with this thread.
  *
- * From the return on, the parent or the tracer may reap the record and the
- * kernel stack, so the caller must neither block nor let an interrupt
- * switch it before its last `schedule`, and does not return to user mode.
+ * From the return on, the parent or the tracer may reap the thread. The
+ * record and the kernel stack stay for it by a reference that the call took,
+ * and the caller must neither block nor let an interrupt switch it before
+ * its last switch (`proc_task_dead`), and does not return to user mode.
  * A death by signal writes its core file before the call, while the address
  * space is there. Defined in exit.c.
  */

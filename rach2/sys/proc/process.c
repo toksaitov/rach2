@@ -1250,9 +1250,9 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 }
 
 /** Free the record `head` is in, a grace period after its last reference
- * went (`proc_ref_put`), with its floating-point area and its holds on its
- * credentials and its thread group, which a holder of a reference may
- * read. */
+ * went (`proc_ref_put`), with its kernel stack, its floating-point area and
+ * its holds on its credentials and its thread group, which a holder of a
+ * reference may read. */
 static void proc_free_rcu(struct rcu_head *head)
 {
     process_t *p = (process_t *)(void *)((char *)head - offsetof(process_t, rcu));
@@ -1260,6 +1260,7 @@ static void proc_free_rcu(struct rcu_head *head)
     cred_put(p->cred);
     tgroup_put(p->tg);
     fpu_area_free(p->fpu);
+    kstack_free(p->kernel_stack);
     kfree(p);
 }
 

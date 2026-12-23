@@ -158,6 +158,7 @@ void proc_fs_put(process_t *p)
 
 static int vfork_released;
 static int thread_released;
+static int ref_gets;
 
 /* Whether the substitute `kirq_save` has interrupts off, and the loopback
  * drains the cleanup ran. */
@@ -200,6 +201,15 @@ void ptrace_exit_notify(process_t *p)
 {
     (void)p;
     CHECK(0, "an untraced thread tells no tracer");
+}
+
+/** Check that the processor's reference is taken while no other thread can
+ * reap the record, and count it. */
+void proc_ref_get(process_t *p)
+{
+    CHECK(p == &child && p->state != PROC_ZOMBIE,
+          "the processor's reference is taken before the thread is a zombie");
+    ref_gets++;
 }
 
 /** Check that the timers aimed at the ending thread are let go of before
@@ -323,7 +333,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     cwd_wait = directory;
     with_parent = has_parent;
     closed = cwd_released = root_released = adopted = notified = switches = vfork_released = 0;
-    thread_released = dropped = loop_drained = irq_off = 0;
+    thread_released = ref_gets = dropped = loop_drained = irq_off = 0;
     child.pid = 42;
     child.tgid = 42;
     child.tg = &child_group;
@@ -346,6 +356,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
 
     CHECK(switches == files + directory, "every requested wait was reached");
     CHECK(thread_released == 1, "the thread's futexes are released once");
+    CHECK(ref_gets == 1, "the processor takes one reference to the record");
     CHECK(dropped == 1, "the address space goes once, at the thread's end");
     CHECK(child_group.live == 0, "the process has no thread left");
     CHECK(child.state == PROC_ZOMBIE, "cleanup ends as a zombie");

@@ -126,9 +126,9 @@ uintptr_t kstack_alloc(void)
 }
 
 /**
- * A stack goes back when its zombie is reaped, when a fork fails after taking
- * it, when exec takes the leader's place, and when a test of the debug
- * shell's ends; the caller never runs on it.
+ * A stack goes back with the record that names it, a grace period after its
+ * last reference went (`proc_ref_put`), or at once when no record was to be
+ * had for it; the caller never runs on it.
  *
  * The boot stack is part of the kernel image and not the heap's, and is left
  * as it is. A record whose stack it is can still come here: a thread of a
@@ -230,21 +230,18 @@ void kstack_overrun_test(void)
 }
 
 /**
- * Give back the record `p` of a thread or a process that has ended: its
- * kernel stack and the record, and an address space it still has, which one
- * that ended through `proc_exit_cleanup` gave up then. A release of an
- * address space may sleep, on a file's close or its writeback, and another
- * reaper may run then, so the caller has first taken `p` off the zombies by
- * marking it `PROC_UNUSED`, which no reaper and no wait takes. A zombie may
- * still be switching away on its processor, and its stack is in use until
- * it has (`sched_wait_off_cpu`), as Linux frees a task only after its last
- * switch (kernel/exit.c:225-239).
+ * Give back the record `p` of a thread or a process that has ended, and an
+ * address space it still has, which one that ended through
+ * `proc_exit_cleanup` gave up then. A release of an address space may sleep,
+ * on a file's close or its writeback, and another reaper may run then, so
+ * the caller has first taken `p` off the zombies by marking it
+ * `PROC_UNUSED`, which no reaper and no wait takes. The thread may still be
+ * switching away on its processor, which has a reference to the record until
+ * it has (`proc_task_dead`).
  */
 static void proc_release(process_t *p)
 {
-    sched_wait_off_cpu(p);
     mm_drop(p);
-    kstack_free(p->kernel_stack);
     free_process(p);
 }
 
@@ -483,20 +480,6 @@ static void exit_release_session(void)
 }
 
 /**
- * Leave the processor for good: the record of a thread that has ended is
- * never selected again, and a thread that is not its process's last is
- * freed by another's return to user mode.
- */
-static void __attribute__((noreturn)) exit_schedule_away(void)
-{
-    for (;;) {
-        arch_irq_disable();
-        schedule();
-        idle_wait_irq_off();
-    }
-}
-
-/**
  * Begin the end of the process `tg` with the wait status `code`, with
  * interrupts off: mark it ending, clear a stop in effect and a continue its
  * parent has not collected, and send SIGKILL to every thread, the current
@@ -608,7 +591,7 @@ int32_t exit_current(int32_t code)
         }
     }
     if (!proc_exit_cleanup(code)) {
-        exit_schedule_away();
+        proc_task_dead();
     }
     if (!alone) {
         exit_release_session();
@@ -636,7 +619,7 @@ int32_t exit_current(int32_t code)
     }
 
     if (!is_init) {
-        exit_schedule_away();
+        proc_task_dead();
     }
 
     init_end_line(exiting_pid, code);
@@ -649,6 +632,7 @@ int32_t exit_current(int32_t code)
     init_pid = 0;
     sched_adopt(proc_idle);
     free_process(dead);
+    proc_ref_put(dead); /* the processor's, which no switch drops here */
 
     shell_reset_input();
     arch_irq_enable();
@@ -2314,11 +2298,8 @@ static void exec_take_leader(void)
     proc_alarm_take(current_proc, old);
     current_proc->jc_status = old->jc_status;
     tg->leader = current_proc;
-    sched_wait_off_cpu(old);
     proc_thread_fold(old);
-    mm_drop(old);
-    kstack_free(old->kernel_stack);
-    free_process(old);
+    proc_release(old);
 }
 
 /**
@@ -3340,7 +3321,6 @@ static void fork_discard(process_t *child)
 {
     proc_files_put(child);
     proc_fs_put(child);
-    kstack_free(child->kernel_stack);
     mm_drop(child);
     ns_fork_abort(child);
     free_process(child);
@@ -4023,8 +4003,7 @@ static void wait_fill(struct wait_report *r, const process_t *p, int32_t status,
  * thread's wait reaps it while the release sleeps: add the process's CPU
  * time, page faults and switches, with its reaped children's, to the caller's
  * children's totals, which its thread group keeps, and give back its
- * address space, kernel stack and record (`proc_release`). The zombie no
- * longer runs on its kernel stack, so the stack can go with the record.
+ * record (`proc_release`), with which its kernel stack goes.
  */
 static void wait_reap(process_t *p)
 {
@@ -6933,10 +6912,8 @@ static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
  * Free the records of the threads that have ended and are not leaders,
  * which no wait reaps, a traced one aside, which its tracer's wait reaps:
  * their CPU time goes to their process, and their address space reference,
- * kernel stack and record go back (`proc_release`). A zombie other than the
- * current thread is on no processor while the caller holds the big lock,
- * since a thread ends and switches away with the lock held, so its stack is
- * free to take. The release of the address space may sleep, and another
+ * kernel stack and record go back (`proc_release`). The release of the
+ * address space may sleep, and another
  * reaper may run then, so a record is taken off the zombies first, under
  * the list lock, and the walk starts again after each one, since the list
  * may have changed under it.

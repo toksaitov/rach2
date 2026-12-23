@@ -253,10 +253,16 @@ void sched_idle_awake(void);
  * interrupts off: where `schedule` returns past `switch_context`, at a
  * forked child's first return (`ret_from_fork`, isr_handler.s) and at a
  * kernel thread's first entry (`setup_process_stack`). It clears the
- * outgoing thread's `on_cpu` and takes the big lock at the incoming
+ * outgoing thread's `on_cpu`, drops the processor's reference to one that
+ * has ended (`proc_task_dead`), and takes the big lock at the incoming
  * thread's own depth.
  */
 void schedule_tail(void);
+
+/** Leave the processor for good at the end of the current thread, which
+ * `proc_exit_cleanup` has ended: the next thread's tail drops the reference
+ * that the call took (`schedule_tail`), as after Linux's do_task_dead. */
+void __attribute__((noreturn)) proc_task_dead(void);
 
 /** A full memory barrier: no load or store of this processor moves across
  * it, as Linux's smp_mb. A waker that stores its condition and then reads a
@@ -284,8 +290,8 @@ static __inline__ void sched_set_current_state(proc_state_t state)
 }
 
 /** Wait until thread `p` is on no processor: the switch away from it has
- * saved its registers, so its stack may be freed or another processor may
- * run it. Returns at once for a thread that is not running. */
+ * saved its registers, so they may be read or another processor may run it.
+ * Returns at once for a thread that is not running. */
 void sched_wait_off_cpu(const process_t *p);
 
 /**

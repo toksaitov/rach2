@@ -96,6 +96,11 @@ static void exit_tell_parent(process_t *leader)
  * Each thread keeps the group's status once a group exit has begun, as
  * Linux 6.12.115's wait_task_zombie selects it (kernel/exit.c:1241-1242),
  * even if a signal began the group exit while this cleanup slept.
+ *
+ * The record can be reaped from the moment it is a zombie, while the thread
+ * still runs on its stack, so the processor takes a reference to it before,
+ * which the thread's last switch drops (`proc_task_dead`). Linux gives each
+ * task that reference at its fork (kernel/fork.c, dup_task_struct).
  */
 int proc_exit_cleanup(int32_t status)
 {
@@ -130,6 +135,7 @@ int proc_exit_cleanup(int32_t status)
             leader->exit_code = tg->exit_code;
         }
     }
+    proc_ref_get(self);
     ptimer_thread_exit(self);
     if (self->ptrace & PT_TRACED) {
         ptrace_exit_notify(self);
