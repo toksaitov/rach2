@@ -6970,14 +6970,109 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
 }
 
 /**
+ * Take the held descriptor's node and the walk sequence for a relative
+ * cached open of a single name on the ext2 root. The descriptor's hold
+ * lasts until the end of the system call. Return 1 with both taken or 0
+ * when the full open must handle the path.
+ */
+static int open_at_start(int dirfd, const char *raw, int flags, struct vfs_ref *start,
+                         uint64_t *seq)
+{
+    fd_entry_t *dir;
+    const char *p;
+
+    if ((flags & (O_ACCMODE | O_CREAT | OPEN_LOCKED_FLAGS)) || !raw[0] || leaf_is_dot(raw) ||
+        !vfs_seq_read(seq) || current_proc->fs->root_mnt) {
+        return 0;
+    }
+    for (p = raw; *p; p++) {
+        if (*p == '/') {
+            return 0;
+        }
+    }
+    dir = fd_get(current_proc->fds, dirfd);
+    if (!dir || dir->type != FD_TYPE_DIR || !dir->ofd || !dir->ofd->vmnt ||
+        dir->ofd->vmnt != vfs_root_mount() || dir->ofd->vmnt->type != &vfs_ext2_type ||
+        !dir->ofd->vnode || dir->ofd->vnode == dir->ofd->vmnt->root) {
+        return 0;
+    }
+    start->mnt = dir->ofd->vmnt;
+    start->node = dir->ofd->vnode;
+    return 1;
+}
+
+/**
+ * Try an ordinary read-only open of one name at an ext2 directory
+ * descriptor. The descriptor holds its start until the call ends, so the
+ * cached walk needs no reconstruction of the directory's path to report a
+ * missing name. A regular file found there still records its full name,
+ * reconstructed after the walk, for procfs and inotify. A path that needs
+ * the full walk or whose sequence moved while its name was made returns
+ * CALL_LOCKED, with nothing done. The root directory itself, another
+ * process root, other volumes and other forms of path keep the full open.
+ */
+static int32_t open_unlocked_at(int dirfd, const char *raw, int flags)
+{
+    struct vfs_ref start, ref;
+    struct vfs_name *entry = NULL;
+    struct vfs_stat st;
+    uint64_t seq;
+    const char *name;
+    char *joined = NULL;
+    int fd, rc;
+
+    if (!open_at_start(dirfd, raw, flags, &start, &seq)) {
+        return CALL_LOCKED;
+    }
+    fd = fd_alloc(current_proc->fds);
+    if (fd < 0) {
+        return fd;
+    }
+    walk_gate(WALK_GATE_UNLOCKED);
+    rc = vfs_resolve_cached(&start, seq, raw,
+                            VFS_WALK_LOCK | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0), &ref,
+                            &entry);
+    if (rc != 0) {
+        fd_free(current_proc->fds, fd);
+        if (rc == VFS_CACHED_MISS) {
+            walk_gate(WALK_GATE_MISS);
+        }
+        return rc == -ENOENT ? rc : CALL_LOCKED;
+    }
+    if (ref.mnt == start.mnt && entry) {
+        bkl_enter();
+        rc = path_from_text_dir(dirfd, raw, &joined, NULL);
+        bkl_exit();
+        if (rc == 0 && vfs_seq_still(seq)) {
+            name = path_name(joined);
+            rc = path_starts(name, "proc/") || path_starts(name, "dev/")
+                     ? CALL_LOCKED
+                     : open_cached_check(&ref, entry, flags, &st);
+            if (rc == 0) {
+                rc = open_install_unlocked(&ref, entry, fd, name, flags, &st);
+                path_buf_put(joined);
+                return rc;
+            }
+        }
+    }
+    vfs_name_put(entry);
+    vfs_ref_release(&ref);
+    fd_free(current_proc->fds, fd);
+    path_buf_put(joined);
+    return CALL_LOCKED;
+}
+
+/**
  * `open_from_user` for a caller without the big lock: an open of an
  * existing regular file or a read-only open of an existing directory on a
  * type that sets `reads_unlocked`, whose path the name cache finishes
  * (`vfs_resolve_cached`), absolute or relative to the working directory
- * (`path_from_text_unlocked`), as Linux's `path_openat` walks under RCU
- * first and again with references when that fails (fs/namei.c:4055-4057,
- * `do_filp_open`). The checks are those `open_mounted_node` makes for such
- * an open: ENOTDIR for O_DIRECTORY on a file and the inode permission for
+ * (`path_from_text_unlocked`), or relative to a directory descriptor
+ * in the cases `open_unlocked_at` admits, as Linux's `path_openat` walks
+ * under RCU first and again with references when that fails
+ * (fs/namei.c:4055-4057, `do_filp_open`). The checks are those
+ * `open_mounted_node` makes for such an open: ENOTDIR for O_DIRECTORY on
+ * a file and the inode permission for
  * the access mode and append flag. Writes require `writes_unlocked` and
  * reserve write access under `ofd_lock`. An O_CREAT cache miss or an
  * O_CREAT in a sticky directory goes through the full open. The
@@ -7004,6 +7099,9 @@ static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
     if ((flags & OPEN_LOCKED_FLAGS) || (flags & O_ACCMODE) == O_ACCMODE ||
         (create && (flags & O_EXCL))) {
         return CALL_LOCKED;
+    }
+    if (raw[0] != '/' && dirfd >= 0) {
+        return open_unlocked_at(dirfd, raw, flags);
     }
     if (raw[0] == '/') {
         if (!vfs_seq_read(&up.seq)) {
