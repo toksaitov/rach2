@@ -8,7 +8,7 @@
  * of that reaches the wire, which is the host controller's business.
  *
  * The calls run in a pass over the stack (`usb_pass`, usb.c), which the USB
- * thread makes under the big lock and with interrupts on, unless their
+ * thread makes with interrupts on and without the big lock, unless their
  * comments say otherwise.
  */
 #ifndef _USB_CORE_H_
@@ -293,11 +293,13 @@ int usb_core_waiting(void);
  * attached without it.
  *
  * `attach`, `completion`, `gone` and `detach` run in a pass of the USB thread,
- * under the big lock, and must not sleep. `match` returns 1 to claim the
- * function and 0 to pass it by; `attach` returns 0, or -errno, after which the
- * driver is called no more for that function. The core routes every completion
- * on an endpoint the function opened to the driver's `completion`; a control
- * request of `usb_core_control_wait` ends in its caller instead.
+ * under the big lock, which the core takes for each call (`usb_call_begin`),
+ * and must not sleep. `match`, which reads the function alone and holds no
+ * lock, returns 1 to claim it and 0 to pass it by; `attach` returns 0, or
+ * -errno, after which the driver is called no more for that function. The core
+ * routes every completion on an endpoint the function opened to the driver's
+ * `completion`; a control request of `usb_core_control_wait` ends in its
+ * caller instead.
  *
  * Removal runs in this order, in the passes: the core marks the function
  * gone, so every later call on it returns -ENODEV and every sleeper in a

@@ -424,6 +424,7 @@ and a line follows for each part, in the order the tick runs them:
 .Ql i915 ,
 .Ql vkms ,
 .Ql vblank ,
+.Ql usb ,
 .Ql lock ,
 .Ql signals ,
 .Ql load ,
@@ -435,7 +436,6 @@ and a line follows for each part, in the order the tick runs them:
 .Ql ip6 ,
 .Ql netlink ,
 .Ql ip_loop ,
-.Ql usb ,
 .Ql input ,
 .Ql platform ,
 .Ql console ,
@@ -459,11 +459,7 @@ and a line follows for each part, in the order the tick runs them:
 and
 .Ql queue .
 .Pp
-The first seven run without the big lock, and so do
-.Ql i915 ,
-.Ql vkms
-and
-.Ql vblank :
+The first eleven run without the big lock:
 .Ql clock
 is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
@@ -484,13 +480,13 @@ is the wake of the log's readers, on every tick, and the end of a
 speaker's tone.
 .Ql hda ,
 .Ql i915 ,
-.Ql vkms
-and
-.Ql vblank
-are timers' runs: of the sound, of the i915's release of forcewake, of the
-virtual display and of the CRTCs without a vblank interrupt.
-Each runs on the processor that started it, only while something waits
-for it.
+.Ql vkms ,
+.Ql vblank ,
+the core's vblank timers of the CRTCs without a vblank interrupt, and
+.Ql usb ,
+the look ten times a second for what a lost interrupt of a USB controller
+left, are the boot processor's periodic services that take only locks of
+their own, on each of its ticks.
 .Ql lock
 is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
@@ -516,15 +512,15 @@ the ATA drives, by a timer of each; and
 .Ql klog ,
 the log records kept for a holder of the lock; and
 .Ql rearm ,
-the boot processor's question to the services without a timer of their own
-when they are next due, at each idle entry and after each of their passes,
-which takes the lock only for USB.
-A service runs only while something waits for it, and
-.Ql netdev ,
-.Ql ath9k
+the reading of their next deadlines.
+A pass between two ticks, for a service that polls each millisecond, runs
+that service and
+.Ql rearm
+alone, and
+.Ql netdev
 and
-.Ql usb
-ten times a second while interrupts announce all their devices do.
+.Ql ath9k
+run ten times a second while interrupts announce all their devices do.
 .Ql nested
 counts the ticks whose locked part ran inside a hold that the code the
 tick interrupted already had, with that part's time, which the other rows
@@ -1032,15 +1028,18 @@ Lines of a name and a decimal number, the times in microseconds:
 the controllers' interrupts taken;
 .Ql passes ,
 the passes made;
+.Ql step_max_us ,
+the longest a pass took to step the devices after its drain, with
+interrupts on and without the big lock;
 .Ql hold_max_us ,
-the longest a pass held the big lock, which is its step of the devices,
-since its drain runs without it;
+the longest a pass held the big lock, which it takes for each call into
+the input layer or a class driver such as the camera's;
 .Ql wait_max_us ,
-the longest a pass waited for the big lock after its drain; and
+the longest a pass waited for the big lock before such a call; and
 .Ql delay_max_us ,
 the longest from the interrupt handler's entry to the end of the pass
 that served it.
-A write of anything sets the three longest times back to zero.
+A write of anything sets the four longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

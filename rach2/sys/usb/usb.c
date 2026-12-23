@@ -201,15 +201,18 @@ static uint32_t core_clock;
 static int interrupts_started;
 
 /* The passes' figures for debugfs's usb/pump, in microseconds of
- * `timer_now_us`, which a write there sets back to zero: the passes; the
- * longest hold of the big lock by one's step; the longest a pass waited for
- * the big lock after its drain; and the longest from an interrupt handler's
- * entry to the end of the pass that served it. They change under
- * `usb_pass_mutex`. */
+ * `timer_now_us`, the longest times of which a write there sets back to zero:
+ * the passes; the longest step of the devices; the longest hold of the big
+ * lock by one of a pass's calls that take it (`usb_call_begin`) and the
+ * longest wait for it before one; the longest from an interrupt handler's
+ * entry to the end of the pass that served it; and when the call under way
+ * got the lock. They change under `usb_pass_mutex`. */
 static uint32_t pump_passes;
+static uint32_t pump_step_max;
 static uint32_t pump_hold_max;
 static uint32_t pump_wait_max;
 static uint32_t pump_delay_max;
+static uint32_t pump_call_at;
 
 /** Let time pass at boot, serving the stack each millisecond, since no
  * thread does so before init's first exec. */
@@ -327,8 +330,7 @@ static void rest_note(void)
  * Whether an interrupt or a request (`usb_kick`) announces all that can
  * happen next in the stack, at the end of a pass: the stack is at rest, no
  * device or stick has work under way, every controller's interrupts are on
- * and wake the USB thread, and the last event was announced. The big lock is
- * held.
+ * and wake the USB thread, and the last event was announced.
  */
 static int usb_announced(void)
 {
@@ -461,35 +463,40 @@ static void usb_msi_handler(isr_params_t *params)
     }
 }
 
-/** Keep the figures of a pass that waited `waited` microseconds for the big
- * lock and held it for `held`, and that ended `delay` after the entry of the
- * interrupt it was for, 0 for none. */
-static void pump_note(uint32_t waited, uint32_t held, uint32_t delay)
+/** Raise `*longest` to `us`, when that is longer. */
+static void pump_longest(uint32_t *longest, uint32_t us)
 {
-    pump_passes++;
-    if (waited > pump_wait_max) {
-        pump_wait_max = waited;
+    if (us > *longest) {
+        *longest = us;
     }
-    if (held > pump_hold_max) {
-        pump_hold_max = held;
-    }
-    if (delay > pump_delay_max) {
-        pump_delay_max = delay;
-    }
+}
+
+void usb_call_begin(void)
+{
+    uint32_t asked = timer_now_us();
+
+    bkl_enter();
+    pump_call_at = timer_now_us();
+    pump_longest(&pump_wait_max, pump_call_at - asked);
+}
+
+void usb_call_end(void)
+{
+    pump_longest(&pump_hold_max, timer_now_us() - pump_call_at);
+    bkl_exit();
 }
 
 /**
  * One pass over the stack: take what was asked for since the last (`usb_ask`),
  * advance every controller's clock and drain its event ring, and step the
- * devices under the big lock, which hands the completions the drains queued
- * to the core and its class drivers. The caller holds `usb_pass_mutex`, holds
- * no other lock and has interrupts on, and they stay on: a lock of a
- * controller, or a report on its way into the input layer, alone turns them
- * off.
+ * devices, which hands the completions the drains queued to the core and its
+ * class drivers. The caller holds `usb_pass_mutex`, holds no other lock and
+ * has interrupts on, and they stay on: a spinlock's hold, or a report on its
+ * way into the input layer, alone turns them off.
  *
- * The drain needs only each controller's lock, so it runs at once however
- * long another processor holds the big lock; what it takes waits in the
- * controller's completion queue (`xhci_poll`) for the step.
+ * A pass takes the big lock only for a call into the input layer or a class
+ * driver of `usb_class_drivers` (`usb_call_begin`), so a stick or a hub is
+ * served however long another processor holds it.
  *
  * A pass that took events no interrupt was raised for counts as a fallback:
  * none asked for the pass, no acknowledgement waited for its drains, and none
@@ -504,7 +511,7 @@ static void pump_note(uint32_t waited, uint32_t held, uint32_t delay)
  */
 static void usb_pass(void)
 {
-    uint32_t flags, entry, drained, got, end, passed;
+    uint32_t flags, entry, drained, end, passed;
     int interrupt, announced;
     int taken = 0;
     int n;
@@ -534,11 +541,7 @@ static void usb_pass(void)
         announced = work_interrupt || interrupt_pending();
     }
     drained = timer_now_us();
-    bkl_enter();
-    got = timer_now_us();
-    flags = kirq_save();
     usb_stamp_pump(interrupt ? entry : 0, taken > 0 ? drained : 0, interrupt, taken > 0);
-    kirq_restore(flags);
     usb_core_step(usb_passed(&core_clock));
     if (taken > 0 && !announced && interrupts_started && !work_interrupt && !interrupt_pending()) {
         usb_fallback++;
@@ -550,8 +553,11 @@ static void usb_pass(void)
     rest_leds = rest_activity & 7u;
     usb_quiet = usb_announced();
     end = timer_now_us();
-    pump_note(got - drained, end - got, interrupt ? end - entry : 0);
-    bkl_exit();
+    pump_passes++;
+    pump_longest(&pump_step_max, end - drained);
+    if (interrupt) {
+        pump_longest(&pump_delay_max, end - entry);
+    }
 }
 
 int usb_busy(void)
@@ -606,9 +612,9 @@ static int usb_pass_due(void *arg)
  * interrupt. As Linux's `hub_event` runs on a work queue, it registers the
  * devices that come and takes leave of those that go, which no interrupt and
  * no program's call does. The thread gives up the big lock it starts with and
- * takes it only for each pass's step. As a kernel thread it takes the switch
- * the tick asked for at the service point after each pass
- * (`sched_service_point`).
+ * takes it only for the calls that need it (`usb_call_begin`). As a kernel
+ * thread it takes the switch the tick asked for at the service point after
+ * each pass (`sched_service_point`).
  *
  * The tick beside the time to wake at is the wait's own rule: a sleeper with
  * no tick is on no timer list (`proc_wait_set`).
@@ -754,6 +760,7 @@ static int32_t pump_show(void *data, char *buf, uint32_t cap)
     (void)data;
     at = put_figure(buf, cap, at, "interrupts", usb_messages);
     at = put_figure(buf, cap, at, "passes", pump_passes);
+    at = put_figure(buf, cap, at, "step_max_us", pump_step_max);
     at = put_figure(buf, cap, at, "hold_max_us", pump_hold_max);
     at = put_figure(buf, cap, at, "wait_max_us", pump_wait_max);
     at = put_figure(buf, cap, at, "delay_max_us", pump_delay_max);
@@ -767,6 +774,7 @@ static int32_t pump_store(void *data, const char __user *buf, uint32_t len)
     (void)data;
     (void)buf;
     mutex_lock(&usb_pass_mutex);
+    pump_step_max = 0;
     pump_hold_max = 0;
     pump_wait_max = 0;
     pump_delay_max = 0;
@@ -936,6 +944,10 @@ static void usb_interrupts_start(void)
     }
 }
 
+/* The tick count at the timer's last look at the controllers, which
+ * `usb_poll` alone reads and writes. */
+static uint32_t look_at;
+
 /**
  * While the stack rests, a look at each controller, which reads its event
  * ring in memory and four times a second its root ports (`xhci_look`), finds
@@ -944,17 +956,25 @@ static void usb_interrupts_start(void)
  */
 void usb_poll(void)
 {
-    uint32_t passed;
+    uint32_t now = (uint32_t)tick_count(), passed;
     int found = 0, n;
 
     if (!usb_up || !usb_threaded || usb_work || !usb_quiet) {
         return;
     }
+    if ((input_leds() & 7u) != rest_leds) {
+        usb_ask(0, 0);
+        return;
+    }
+    if (now - look_at < IDLE_LOOK_TICKS) {
+        return;
+    }
+    look_at = now;
     passed = usb_passed(&bus_clock);
     for (n = 0; n < xhci_controllers(); n++) {
         found |= xhci_look(xhci_controller(n), passed);
     }
-    if (found || (input_leds() & 7u) != rest_leds) {
+    if (found) {
         usb_ask(0, 0);
     }
 }

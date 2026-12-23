@@ -4,12 +4,11 @@
  * the tree.
  *
  * Nothing in the stack waits after bring-up. One thread drains every
- * controller's events and steps every device under the big lock, so an
- * operation that spun on a controller would stop the other devices, and
- * whoever waits for the lock, with it. A transfer is
- * queued by `xhci_submit` and its end reported by `xhci_poll`; a port reset
- * and each controller command are begun by one call and found finished by
- * another, and the caller advances as a state machine.
+ * controller's events and steps every device, so an operation that spun on a
+ * controller would stop the other devices with it. A transfer is queued by
+ * `xhci_submit` and its end reported by `xhci_poll`; a port reset and each
+ * controller command are begun by one call and found finished by another, and
+ * the caller advances as a state machine.
  *
  * A controller runs one command at a time, which lets one command ring and
  * one input context serve every device on it; the core gives the command ring

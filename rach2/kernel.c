@@ -556,17 +556,37 @@ static int timer_lock_take(int boot)
 
 /**
  * The boot processor's periodic work that takes only locks of its own, from
- * the cycle count `t`, each charged to its row: the lag device's answers
- * under its lock, and the block requests' deadlines under the pool's lock. No
- * big lock is wanted and interrupts are off. Returns the cycle count at its
- * end.
+ * the cycle count `t`, each charged to its row: the HDA tick, which asks
+ * khda for a stream whose interrupts do not arrive under the stream lock,
+ * and the HDMI codec's, which refills its stream under its own lock,
+ * the lag device's answers under its lock, the block requests' deadlines
+ * under the pool's lock, the end of a speaker's tone under the speaker's
+ * lock, the i915's release of forcewake under its register lock, and
+ * vkms's vblank timer under the device's locks and the core's vblank
+ * locks, the core's vblank timers under their lock and the core's vblank
+ * locks, and the USB stack's look for a lost interrupt under its controllers'
+ * locks, as Linux runs a driver's timer under the driver's own lock
+ * (`timer_list` and hrtimer callbacks, kernel/time/timer.c,
+ * kernel/time/hrtimer.c). No lock is held and interrupts are off. Returns
+ * the cycle count at its end.
  */
 static uint64_t timer_own_work(uint64_t t)
 {
     block_lag_tick();
     t = bkl_tick_charge(BKL_TICK_BLOCK_LAG, t);
     block_request_tick();
-    return bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
+    t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
+    speaker_tick();
+    kmsg_tick();
+    t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
+    i915_tick();
+    t = bkl_tick_charge(BKL_TICK_I915, t);
+    vkms_tick();
+    t = bkl_tick_charge(BKL_TICK_VKMS, t);
+    drm_vblank_timer_tick();
+    t = bkl_tick_charge(BKL_TICK_VBLANK, t);
+    usb_poll();
+    return bkl_tick_charge(BKL_TICK_USB, t);
 }
 
 /** Sample the load averages, the function of the load's timer, which waits
@@ -581,8 +601,35 @@ static void timer_load_event(struct hrtimer *timer)
 
 static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
-/* The tick count of the USB pump's last pass from here, under the big lock. */
-static uint32_t service_usb_at;
+/** The link messages owed to netlink's listeners, and conntrack's ends. */
+static void timer_netlink_work(void)
+{
+    netlink_tick();
+    ct_tick();
+}
+
+/* The services the boot processor runs under the big lock, from the row
+ * BKL_TICK_LOAD of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. */
+static void (*const timer_locked_parts[])(void) = {
+    timer_load_work, netdev_poll,      netconsole_tick,    ath9k_poll,    tcp_tick,
+    timer_ip_work,   ip6_tick,         timer_netlink_work, ip_loop_drain, input_tick,
+    platform_tick,   tty_console_poll, klog_flush};
+
+/* The bit of row `row` in a set of rows. */
+#define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
+
+/* The rows whose services only look, IDLE_LOOK_TICKS apart, for what a lost
+ * interrupt left, once their queries ask for no poll. Each look reads
+ * registers of a device. */
+#define TICK_ROWS_LOOK (TICK_ROW_BIT(BKL_TICK_NETDEV) | TICK_ROW_BIT(BKL_TICK_ATH9K))
+
+/* The tick count of the last pass that ran the locked services, that of the
+ * last look, and the rows of the services that asked for the next poll, a
+ * millisecond away, when the deadlines were last read
+ * (`timer_service_ticks`). All are kept under the big lock. */
+static uint32_t service_whole_at;
+static uint32_t service_look_at;
+static uint32_t service_polls;
 
 /**
  * The boot processor's work under the big lock, from the cycle count `t`: the

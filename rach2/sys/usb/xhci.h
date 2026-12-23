@@ -12,14 +12,13 @@
  * shutdown are the only parts of the driver that wait. Every other call
  * returns at once: work is queued, and a later call finds it finished.
  *
- * After bring-up every call about a controller takes its lock, with
- * interrupts off, for the call's length, and takes no other lock but the
- * heap's, the PCI configuration space's and the log's. The drain
- * (`xhci_drain`) and the interrupt's acknowledgement (`xhci_interrupt_note`)
- * run without the big lock, from the interrupt and from the USB thread; the
- * core and the class drivers make the other calls under the big lock, which
- * keeps their own state, so a caller must not hold the controller's lock
- * where it takes the big lock. The calls that only read what bring-up set,
+ * After bring-up every call about a controller takes its lock, with interrupts
+ * off, for the call's length, and takes no other lock but the heap's, the PCI
+ * configuration space's and the log's. None needs the big lock. The interrupt
+ * acknowledges (`xhci_interrupt_note`), the timer looks (`xhci_look`), and a
+ * pass over the stack (`usb_pass`, usb.c) makes the other calls, but for a
+ * class driver's submits from process context, which the core's `class_lock`
+ * puts in order with the passes. The calls that only read what bring-up set,
  * `xhci_ports`, `xhci_capabilities`, `xhci_error`, `xhci_line_irq` and the
  * table's, take no lock.
  */

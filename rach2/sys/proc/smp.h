@@ -433,10 +433,8 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
  * the parts of a tick in the order it runs them. `CLOCK`, `ACCOUNT` and
  * `WAKE` run without the big lock, on every processor for the accounting
  * and on the one that makes the clock's pass for the other two, and so do
- * the services with locks of their own, `HDA` to `VBLANK`: `BLOCK_LAG` and
- * `BLOCK_REQUEST` on the boot processor's ticks, the wake of the log's readers
- * in `SPEAKER` on every tick, and the others by their timers. `LOCK` is the
- * tick's try for the big lock, or its wait, and
+ * the boot processor's services with locks of their own, `HDA` to
+ * `USB`; `LOCK` is the tick's try for the big lock, or its wait, and
  * the rows after it run under the lock: the signals of the tick posted, the
  * timers of the load average, the pressure and free memory, `LOAD`, the other
  * services, `NETDEV` to `KLOG`, most by a timer of each, and `REARM`, the boot
@@ -466,6 +464,7 @@ enum bkl_tick_row {
     BKL_TICK_I915,
     BKL_TICK_VKMS,
     BKL_TICK_VBLANK,
+    BKL_TICK_USB,
     BKL_TICK_LOCK,
     BKL_TICK_SIGNALS,
     BKL_TICK_LOAD,
@@ -477,7 +476,6 @@ enum bkl_tick_row {
     BKL_TICK_IP6,
     BKL_TICK_NETLINK,
     BKL_TICK_IP_LOOP,
-    BKL_TICK_USB,
     BKL_TICK_INPUT,
     BKL_TICK_PLATFORM,
     BKL_TICK_CONSOLE,

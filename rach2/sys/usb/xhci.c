@@ -308,10 +308,10 @@ struct xhci_ctrl {
      * xhci.h after bring-up, around everything the event ring's drain
      * reads or writes: the rings, the command, the slots, their transfer
      * records and endpoint states, the ports' state and the completions.
-     * The interrupt and its deferred drain run without the big lock beside
-     * the core's calls under it, so this, and not the big lock, keeps them
-     * apart, as Linux's `xhci->lock` does. Nothing is called with it held
-     * that takes the big lock or a lock of the core's. */
+     * The interrupt, the timer's look, the USB thread's passes and a class
+     * driver's submit meet on it from different processors, and it keeps
+     * them apart, as Linux's `xhci->lock` does. Nothing is called with it
+     * held that takes the big lock or a lock of the core's. */
     struct spinlock lock;
     /* An interrupt was acknowledged and no drain has run since
      * (`xhci_interrupt_note`): the next drain writes the dequeue pointer
@@ -4465,12 +4465,10 @@ static uint32_t dropped_events(struct xhci_ctrl *hc, int device)
 /*
  * The calls of xhci.h after bring-up. Each takes the controller's lock with
  * interrupts off around the driver's own function of the same name, so that
- * the core's calls under the big lock and the interrupt's drain without it
- * (`xhci_drain`) never meet inside the rings, the slots or the completion
- * queue. The lock is not held across calls: what a caller learns from one,
- * such as whether a command is busy, holds until its next call only because
- * the core alone issues commands and submits transfers, under the big lock,
- * and the drain only ends them.
+ * no two meet inside the rings, the slots or the completion queue. The lock
+ * is not held across calls: what a caller learns from one, such as whether a
+ * command is busy, holds until its next call only because the passes alone,
+ * one at a time, issue commands and drain the events that end them.
  */
 
 int xhci_port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out)

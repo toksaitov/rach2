@@ -1280,6 +1280,14 @@ void *k_memcpy(void *dst, const void *src, size_t n)
 /* No class driver: a hub is the core's own. */
 const struct usb_class_driver *const usb_class_drivers[] = {0};
 
+/** Do nothing: no row has a class driver to call. */
+void usb_call_begin(void)
+{}
+
+/** Do nothing, as `usb_call_begin` does. */
+void usb_call_end(void)
+{}
+
 /** Refuse: no row streams. */
 int xhci_iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
                     const struct usb_iso_transfer *t)

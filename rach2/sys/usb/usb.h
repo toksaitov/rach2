@@ -39,12 +39,12 @@ void usb_report_controllers(void);
 int usb_init(void);
 
 /**
- * Start the USB thread, kusbd, which alone serves the stack from then on:
- * the controllers' interrupts wake it to drain their event rings without the
- * big lock and to step the devices under it, with interrupts on. It also
- * starts `usb-storage`, which makes disks of the sticks (usbdisk.h). Called
- * once init has its pid, as the other kernel threads are, under the big lock;
- * does nothing when no controller came up or the threads run.
+ * Start the USB thread, kusbd, which alone serves the stack from then on: the
+ * controllers' interrupts wake it to drain their event rings and to step the
+ * devices, with interrupts on and without the big lock. It also starts
+ * `usb-storage`, which makes disks of the sticks (usbdisk.h). Called once init
+ * has its pid, as the other kernel threads are, under the big lock; does
+ * nothing when no controller came up or the threads run.
  */
 void usb_thread_start(void);
 
@@ -84,11 +84,23 @@ void usb_serve_idle(void);
  * USB thread when there is something, or when the keyboards are to show
  * other LEDs. Nothing is drained and no device is stepped.
  *
- * Called from the boot processor's tick, with interrupts off, as often as
- * `usb_idle_ticks` asks; does nothing before `usb_init` has brought a
- * controller up, after `usb_stop`, or while the thread polls or has work.
+ * Called from each tick of the boot processor, with interrupts off and
+ * without the big lock, and looks at the controllers once in IDLE_LOOK_TICKS;
+ * does nothing before `usb_init` has brought a controller up, after
+ * `usb_stop`, or while the thread polls or has work.
  */
 void usb_poll(void);
+
+/**
+ * Begin and end a call of a pass's into the input layer or a class driver of
+ * `usb_class_drivers`, which keep their state under the big lock: the call
+ * holds it, and the rest of a pass does without it. A pass makes such calls
+ * one after another, none inside another, with no spinlock held and
+ * interrupts on. usb/pump gives the longest hold, and the longest wait
+ * before one.
+ */
+void usb_call_begin(void);
+void usb_call_end(void);
 
 /** Turn off every controller's interrupts and stop it, before the machine
  * halts or restarts; nothing serves the stack afterwards. */
@@ -127,19 +139,18 @@ void usb_stamp_read(void);
  * held, at USB bring-up. */
 void usb_stamp_init(int enabled);
 
-/** Record a pass, with interrupts off, before it delivers input: `entry` is
- * when the interrupt handler was last entered and `event` when the drain
- * ended, both in microseconds of `timer_now_us`; `msi` is whether the
- * controller's interrupt asked for the pass, and `took` whether the drain took
- * events. */
+/** Record a pass before it delivers input: `entry` is when the interrupt
+ * handler was last entered and `event` when the drain ended, both in
+ * microseconds of `timer_now_us`; `msi` is whether the controller's interrupt
+ * asked for the pass, and `took` whether the drain took events. */
 void usb_stamp_pump(uint32_t entry, uint32_t event, int msi, int took);
 
-/** Record `pid` as the console reader about to wait for input, with
- * interrupts off; the next keystroke is followed to that reader's dispatch. */
+/** Record `pid` as the console reader about to wait for input; the next
+ * keystroke is followed to that reader's dispatch. */
 void usb_stamp_wait(uint32_t pid);
 
-/** The scheduler has selected `pid`, with interrupts off: when it is the
- * reader a keystroke is followed to, the record's counts stop. */
+/** The scheduler has selected `pid`, under its lock: when it is the reader a
+ * keystroke is followed to, the record's counts stop. */
 void usb_stamp_dispatch(uint32_t pid);
 
 /** Count `bytes` that `getrandom` produced while a keystroke's reader waited

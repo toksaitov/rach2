@@ -27,7 +27,6 @@
 #include "../input.h"
 #include "../klog.h"
 #include "../lib/kstring.h"
-#include "../lib/kirq.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
@@ -1817,11 +1816,14 @@ static struct class_fn *fn_of_endpoint(struct usb_device_state *d, int dci,
     return 0;
 }
 
-/** Give the driver of `fs`, until it is detached, the completion `c`. */
+/** Give the driver of `fs`, until it is detached, the completion `c`, under
+ * the big lock, as every call of a class driver is made. */
 static void fn_deliver(struct class_fn *fs, const struct usb_completion *c)
 {
     if (fs->attached && !fs->detached && fs->f.driver->completion) {
+        usb_call_begin();
         fs->f.driver->completion(&fs->f, c);
+        usb_call_end();
     }
 }
 
@@ -2015,7 +2017,7 @@ static void fn_endpoint_open(struct class_fn *fs, int iface, const struct usb_en
  */
 static int fn_attach_all(struct usb_device_state *d)
 {
-    int k, attached = 0;
+    int k, refused, attached = 0;
 
     for (k = 0; d->cfg && k < d->cfg->functions; k++) {
         struct class_fn *fs = &d->cfg->fn[k];
@@ -2025,7 +2027,10 @@ static int fn_attach_all(struct usb_device_state *d)
         }
         fs->f.gone = 0;
         fs->attached = 1; /* so that `attach` may submit */
-        if (fs->f.driver->attach(&fs->f) == 0) {
+        usb_call_begin();
+        refused = fs->f.driver->attach(&fs->f);
+        usb_call_end();
+        if (!refused) {
             attached++;
             klog(KLOG_INFO, "usb", "device: port %s: interface %d: %s", path_of(d),
                  fs->f.interface[0].number, fs->f.driver->name);
@@ -2112,7 +2117,9 @@ static void fn_gone_all(struct usb_device_state *d)
         struct class_fn *fs = &cfg->fn[k];
 
         if (fs->attached && fs->f.driver->gone) {
+            usb_call_begin();
             fs->f.driver->gone(&fs->f);
+            usb_call_end();
         }
     }
 }
@@ -2132,7 +2139,9 @@ static void fn_detach_all(struct usb_device_state *d)
             fs->detached = 1;
             spin_unlock_irqrestore(&class_lock, flags);
             if (fs->f.driver->detach) {
+                usb_call_begin();
                 fs->f.driver->detach(&fs->f);
+                usb_call_end();
             }
         }
     }
@@ -3372,7 +3381,6 @@ static void report_ask(struct usb_device_state *d, int k)
  */
 static void step_running(struct usb_device_state *d)
 {
-    uint32_t flags;
     int k;
 
     class_step(d);
@@ -3398,9 +3406,7 @@ static void step_running(struct usb_device_state *d)
             return;
         }
         f->reports++;
-        flags = kirq_save(); /* the PS/2 keyboard's interrupt enters the input layer too */
         hid_report(d->index + 1, k, f->report_at, (int)(completion.length - completion.residual));
-        kirq_restore(flags);
     }
 
     output_step(d);
