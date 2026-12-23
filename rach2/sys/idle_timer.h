@@ -28,7 +28,6 @@
 uint32_t netdev_idle_ticks(void);
 uint32_t ath9k_idle_ticks(void);
 uint32_t netconsole_idle_ticks(void);
-uint32_t nd6_idle_ticks(void);
 uint32_t usb_idle_ticks(void);
 uint32_t input_idle_ticks(void);
 uint32_t ps2kbd_idle_ticks(void);

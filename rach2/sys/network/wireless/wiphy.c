@@ -486,6 +486,7 @@ int wlan_set_state(struct wlan *wlan, enum wlan_sta_state state, struct wlan_bss
     wlan->state = state;
     wlan->frequency = bss ? bss->frequency : 0;
     wlan_data_state(wlan, bss, old, state);
+    netdev_carrier_changed(&wlan->netdev);
     return 0;
 }
 
@@ -504,6 +505,7 @@ void wlan_stop(struct wlan *wlan)
         wlan->started = 0;
         wlan->radio->ops->stop(wlan->radio);
     }
+    netdev_carrier_changed(&wlan->netdev);
 }
 
 /** Stop and drain a radio, withdraw its interface and free station storage.

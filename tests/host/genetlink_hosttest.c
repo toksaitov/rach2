@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/ip_tx_none.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/nd6_timer_none.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
 #include "compat/bkltimer_host.h"
@@ -1054,7 +1055,7 @@ static void clear_addresses(void)
     while (card.naddr6)
         CHECK(!netconf_del_address6(&card, card.addr6[0].addr));
     route6_forget(&card, -1);
-    route6_tick();
+    route6_pass();
 }
 
 /** Modify the actual route left by an explicit replacement. */
@@ -1094,7 +1095,7 @@ static void shared_deadline(void)
     CHECK(!netconf_del_address6(&card, card.addr6[2].addr));
     CHECK(prefix_rows(256, ROUTE6_PROTO_KERNEL, 10) == 1);
     kernel_ticks += 10 * TICK_HZ;
-    route6_tick();
+    route6_pass();
     CHECK(!prefix_rows(256, ROUTE6_PROTO_KERNEL, 0) && card.naddr6 == 2);
     CHECK(route6_resolve(dst, card.index, &r) == &card && r.metric == 512 && r.expires == 49);
     clear_addresses();

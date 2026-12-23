@@ -2879,6 +2879,7 @@ static void update_addr6(struct netdev *nd, struct netdev_addr6 *held,
         next.metric = opts->metric;
     route6_address_update(nd, replace ? held : 0, &next);
     *held = next;
+    nd6_by_count(0);
 }
 
 /** Change the IPv6 address selected by its local address and, on deletion,

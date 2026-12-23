@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: rach2/sys/network/ip6/mld6.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/nd6_timer_none.c
  *
  * The table is small and it decides three things no single driver can be
  * asked about: which card a machine with more than one gets, what happens to
@@ -271,6 +272,7 @@ const struct netdev_ops rtl8168_netdev = {"third",    third_init, third_tx,    0
                                           third_stop, 0,          third_error, nothing};
 
 #include "network/driver/netdev.c"
+#include "compat/nd6_timer_none.h"
 
 /** The model has only the first network namespace, NULL. */
 const struct netns *net_ns_here(void)
@@ -1051,13 +1053,31 @@ static void check_mld_withdraw(void)
     reset(NETDEV_UP, NETDEV_ABSENT, NETDEV_ABSENT);
     CHECK(netdev_probe() == 1, "one card for MLD");
     nd = netdev_first();
+    nd6_timer_set = 0;
     for (i = 0; i < 12; i++) {
         group[15] = (uint8_t)(20 + i);
         CHECK(netdev_join6(nd, group) == 0, "join a reportable IPv6 group");
     }
+    CHECK(nd6_timer_set && nd6_timer_tick == (uint32_t)kernel_ticks + 1,
+          "a group joined asks for a pass at the next tick");
     kernel_ticks++;
-    mld6_tick();
+    nd6_timer_set = 0;
+    mld6_pass();
     CHECK(mld_reports == 12, "MLD reported all twelve groups");
+    for (i = 0; nd6_timer_set && i < 100; i++) {
+        kernel_ticks = nd6_timer_tick;
+        nd6_timer_set = 0;
+        mld6_pass();
+    }
+    CHECK(mld_reports == 24 && i <= 24,
+          "and again at the times it named, after which it names none");
+    netdev_leave6(nd, group);
+    for (i = 0; nd6_timer_set && i < 100; i++) {
+        kernel_ticks = nd6_timer_tick;
+        nd6_timer_set = 0;
+        mld6_pass();
+    }
+    CHECK(mld_reports == 26 && i <= 4, "a group left is reported twice as left");
     kheap_host_freeing = mld_freed;
     netdev_withdraw(nd);
     kheap_host_freeing = 0;

@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  */
 #include "../../rach2/sys/network/ip6/nd6.c"
 
@@ -256,7 +257,7 @@ int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
 }
 
 /** MLD has nothing to send. */
-void mld6_tick(void)
+void mld6_pass(void)
 {}
 
 /** The options of advertisements are not reported. */
@@ -487,7 +488,7 @@ static void finite_prefix(void)
     CHECK(netconf_del_address6(&eth0, a->addr) == 0);
     CHECK(route6_lookup(dst, eth0.index, via) == &eth0);
     kernel_ticks += 10 * TICK_HZ;
-    route6_tick();
+    route6_pass();
     CHECK(!route6_lookup(dst, eth0.index, via));
     nd6_if_down(&wlan0);
     r.local = 1;
