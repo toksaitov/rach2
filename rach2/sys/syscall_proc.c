@@ -5814,6 +5814,9 @@ int signal_pending(void)
     for (;;) {
         deliverable = sig_takeable_now() & ~current_proc->sig_blocked;
         ignored = 0;
+        if (deliverable != 0) {
+            bkl_assert_held(); /* an ignored one's drop needs it */
+        }
         for (signo = 1; signo <= KSIG_MAX; signo++) {
             if (!(deliverable & KSIG_BIT(signo))) {
                 continue;
