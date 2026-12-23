@@ -139,9 +139,9 @@ void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const cha
 void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name);
 
 /** Note in `s` the name `name` in the directory `dir`, before the walk reads
- * what it names, for a type whose names the cache does not keep: 1, or 0 with
- * a change of it under way or no room in `s`, for the walk to go to the
- * lock. */
+ * what it names, when the walk asks of its own path (WALK_ASK_PATH): 1, or 0
+ * with a change of it under way or no room in `s`, for the walk to go
+ * again. */
 int dcache_seen(struct walk_seen *s, const void *dir, const char *name);
 
 /** Whether no name noted in `s` has changed since. */

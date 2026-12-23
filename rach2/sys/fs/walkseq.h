@@ -33,15 +33,17 @@
  * moves. A walk of a thread inside its own change, as a creation that
  * stamps its node, is so still checked against every other change.
  *
- * A walk without the big lock asks less, so that a change elsewhere does not
- * send it to the lock: whether a mount has changed, whether the root or the
- * working directory it began at has, and whether a name it came through has
- * (`struct walk_seen`), as Linux's reads `mount_lock`, `fs->seq` and the
- * sequence of each dentry it passes (fs/namei.c in 6.18). The last two have
- * counts of their own (`struct walk_count`), and move this sequence as
- * WALK_COUNTED or WALK_RENAME; every other change is WALK_PLACES and moves
- * the places' sequence too, so that a change nobody has counted sends every
- * such walk to the lock.
+ * A walk asks less, so that a change elsewhere does not send it round again:
+ * whether a mount has changed, whether the root or the working directory it
+ * began at has, and whether a name it came through has (`struct walk_seen`),
+ * as Linux's reads `mount_lock`, `fs->seq` and the sequence of each dentry it
+ * passes (fs/namei.c in 6.18). The last two have counts of their own (`struct
+ * walk_count`), but for the names of a type that has none, FUSE's and
+ * overlay's among them, which move one sequence together, WALK_OTHERS. Every
+ * other change is WALK_PLACES and moves the places' sequence, so that a change
+ * nobody has counted sends every walk round. A walk that raced a change on its
+ * path so, or that cannot say what it has read, goes again and asks the one
+ * sequence (`walk_seen_begin_all`).
  */
 
 /** Begin a change of what a path names. Any context but an interrupt
@@ -55,21 +57,16 @@ void vfs_seq_begin(void);
  * may sleep. */
 void vfs_seq_end(void);
 
-/* The kinds of change, by what it moves beside the one sequence: */
-#define WALK_PLACES 0 /* the places' sequence: a mount, and any change not below */
-#define WALK_COUNTED                                                 \
-    1 /* nothing: a count of its own tells the walks it concerns     \
-       * (`dcache_change_begin`, `vfs_dirs_change`), or none without \
-       * the big lock reads what it changes */
-#define WALK_RENAME                                              \
-    2 /* the renames' sequence, for a path made from a directory \
-       * up (`walk_seen_above_still`), and otherwise as WALK_COUNTED */
-#define WALK_TABLES                                              \
-    3 /* the places' sequence and the tables': an entry of /sys, \
-       * a node of /dev or a name made under /dev */
+/* The kinds of change, by the sequences it moves beside the one, each a bit: */
+#define WALK_COUNTED 0   /* none: a count of its own tells the walks it concerns */
+#define WALK_PLACES  0x1 /* the places': a mount, and any change not below */
+#define WALK_RENAME  0x2 /* the renames', for a path made from a directory up */
+#define WALK_OTHERS  0x4 /* the others': a name on a type whose names have no counts */
 
 /** `vfs_seq_begin` and `vfs_seq_end`, which are of WALK_PLACES, for a change
- * of `kind`, the same at both. */
+ * of `kind`, the same at both. WALK_COUNTED is a change that the count of a
+ * name's chain (`dcache_change_begin`) or of a `fs_struct`
+ * (`vfs_dirs_change`) tells of; WALK_RENAME and WALK_OTHERS may be joined. */
 void vfs_seq_begin_as(int kind);
 void vfs_seq_end_as(int kind);
 
@@ -110,27 +107,39 @@ int walk_count_read(const struct walk_count *c, uint32_t *moves);
 /** Whether no change of what `c` counts has begun since it read `moves`. */
 int walk_count_still(const struct walk_count *c, uint32_t moves);
 
-/* The names a walk without the big lock may come through; one of more goes to
- * the lock. */
+/* The names with counts that a walk may come through; one of more asks the one
+ * sequence. */
 #define WALK_SEEN_NAMES 40
 
+/* What a walk asks whether all it has read still stands (`struct walk_seen`):
+ * */
+#define WALK_ASK_PATH 0 /* the counts of what it has read */
+#define WALK_ASK_ALL  1 /* the one sequence */
+#define WALK_ASK_NONE 2 /* nothing, with no thread, at boot */
+
 /*
- * What a walk without the big lock has read, for it to ask at its end
- * whether all of it still stands (`walk_seen_still`): the sequence of the
- * places, the count of its thread's `fs_struct`, and for each name the
- * chain of the name cache the name is on and that chain's count then
- * (`dcache_seen`). Each was read before what it counts, so when all still
- * stand, everything the walk read held at one moment, that of the check.
- * `seq` is the one sequence for the stamp of the walk's answer, read just
- * before the last check, so that nothing on the path has changed since it.
+ * What a walk has read, for it to ask at its end whether all of it still
+ * stands (`walk_seen_still`): the sequence of the places, the count of its
+ * thread's `fs_struct`, for each name the chain of the name cache the name is
+ * on and that chain's count then (`dcache_seen`), and for the names of a type
+ * without counts the sequence of those (`walk_seen_others`). Each was read
+ * before what it counts, so when all still stand, everything the walk read
+ * held at one moment, that of the check. `seq` is the one sequence for the
+ * stamp of the walk's answer, read just before the last check, so that nothing
+ * on the path has changed since it; a walk that asks that sequence alone
+ * (WALK_ASK_ALL) read it before anything else, and notes no name.
  */
 struct walk_seen {
     uint64_t seq;
     uint64_t places;
     uint64_t renames;             /* the renames' sequence, or one that never stands */
+    uint64_t others;              /* the others' sequence, once `others_read` */
     const struct walk_count *own; /* the `fs_struct`'s, or NULL for none */
     uint32_t own_moves;
+    int ask; /* WALK_ASK_PATH, WALK_ASK_ALL or WALK_ASK_NONE */
+    int others_read;
     int raced; /* one of them was being changed when the walk came to it */
+    int full;  /* the walk read what no count tells of, or too many names */
     uint32_t n;
     struct walk_seen_name {
         uint32_t chain;
@@ -138,11 +147,21 @@ struct walk_seen {
     } names[WALK_SEEN_NAMES];
 };
 
-/** Begin `s` for a walk whose root and working directory `own` counts,
- * before either is read, with no name: 1; or 0 for a walk that must go to
- * the lock, with a mount or one of the two changing now or a change of the
- * calling thread's own under way. */
+/** Begin `s` for a walk that asks of its own path (WALK_ASK_PATH) and whose
+ * root and working directory `own` counts, before either is read, with no
+ * name: 1; or 0 for a walk that must ask the one sequence, with a mount or one
+ * of the two changing now or a change of the calling thread's own under way. */
 int walk_seen_begin(struct walk_seen *s, const struct walk_count *own);
+
+/** Begin `s` for a walk that asks the one sequence (WALK_ASK_ALL), or with no
+ * thread nothing (WALK_ASK_NONE), before it reads anything: 1; or 0 with
+ * another thread's change under way, for a caller that then waits until none
+ * is, with the sequence into `s->seq` (`vfs_seq_wait`). */
+int walk_seen_begin_all(struct walk_seen *s);
+
+/** Note in `s` that the walk is about to read a name of a type whose names
+ * have no counts: 1, or 0 with a change of such a name under way. */
+int walk_seen_others(struct walk_seen *s);
 
 /** Whether no mount, and neither directory of `s->own`, has changed since
  * `s` began: enough to follow a root or a mount the walk has read, but not
@@ -236,7 +255,7 @@ struct vfs_stamp {
     struct walk_seen *also;
 };
 
-/** Make `st` the stamp of a full walk at `seq`, checked when `on`. */
+/** Make `st` the stamp of a walk at `seq`, checked when `on`. */
 void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on);
 
 /** Leave `seq` with the calling thread as its last walk's stamp, checked
@@ -246,10 +265,10 @@ void vfs_stamp_set(uint64_t seq, int on);
 /** The calling thread's last walk's stamp, into `*st`. */
 void vfs_stamp_get(struct vfs_stamp *st);
 
-/** Whether nothing has changed what a path names since the stamp `st`, or
- * with `path` set what its own walks read: 1 for a stamp that is not checked.
- * The walk gate's WALK_GATE_RETRY counts each 0, which `vfs_stamp_failed`
- * tells the next walk of when the stamp is of a full walk. */
+/** Whether nothing has changed what a path names since the stamp `st`, or with
+ * `path` set what its own walks read: 1 for a stamp that is not checked. The
+ * walk gate's WALK_GATE_RETRY counts each 0, which `vfs_stamp_failed` tells
+ * the next walk of when the stamp asks the one sequence. */
 int vfs_stamp_still(const struct vfs_stamp *st);
 
 /** `vfs_stamp_still` for a look before the hand-off, which it leaves to count
@@ -289,30 +308,30 @@ int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind);
  * would begin again and again. */
 int vfs_stamp_failed(void);
 
-/* The events of the walk gate (`walk_gate`): the full walk under the big
- * lock begins, with its start and root taken; a walk without the big lock
- * has taken its start and sequence and not yet walked; a walk without the
- * big lock gave up for the full walk; the full walk has looked a name up
- * and not yet used the answer; the full walk is about to take the namespace
- * lock of a mount it moves onto; the full walk found the sequence moved and
- * starts again; a call that changes what its walk found has its walk's
- * answer and has not yet taken the locks of its change; such a call found
- * the sequence moved once it had them and starts again; a walk sleeps until
- * no change is under way; ext2 is about to load an inode that no node in
- * memory has, with no node's lock held and its record not yet published
- * (`node_for`); the block cache is about to read a block from its device
- * (`fill_victim`), which a test only counts, since the reader may hold a
- * directory's lock; a call has let go of its walk's namespace lock and
- * still uses the answer its walk keeps (`vfs_walk_unlock`); an open that
- * creates has found its name missing and is about to look for a link there
- * to create through (`open_link_target`); a change reaches the type,
- * which a test only counts: a creation, a removal, a rename, a truncation,
- * a change of attributes, or the publication of a mount or a bind; the
- * full walk is about to take a `..`; the full walk has read a symbolic
- * link's target and not yet moved to it; the full walk has reached its end
- * and not yet made its last check (`walk_done`); and a walk without the big
- * lock has followed a symbolic link and not yet taken the next name
- * (`cached_link`). */
+/* The events of the walk gate (`walk_gate`), of which a walk that never takes
+ * the big lock (`vfs_resolve_cached`) reaches the second, the third and the
+ * last, and any other walk the rest: an attempt begins, with its start taken;
+ * a walk without the big lock has taken its start and sequence and not yet
+ * walked; it gave up; the walk has looked a name up and not yet used the
+ * answer; it is about to take the namespace lock of the mount it ends on; it
+ * found that something it had read has changed and starts again; a call that
+ * changes what its walk found has its walk's answer and has not yet taken the
+ * locks of its change; such a call found the sequence moved once it had them
+ * and starts again; a walk sleeps until no change is under way; ext2 is about
+ * to load an inode that no node in memory has, with no node's lock held and
+ * its record not yet published (`node_for`); the block cache is about to read
+ * a block from its device (`fill_victim`), which a test only counts, since the
+ * reader may hold a directory's lock; a call has let go of its walk's
+ * namespace lock and still uses the answer its walk keeps (`vfs_walk_unlock`);
+ * an open that creates has found its name missing and is about to look for a
+ * link there to create through (`open_link_target`); a change reaches the
+ * type, which a test only counts: a creation, a removal, a rename, a
+ * truncation, a change of attributes, or the publication of a mount or a bind;
+ * the walk is about to take a `..`; it has read a symbolic link's absolute
+ * target and not yet moved to the root; it has reached its end and not yet
+ * made its last check (`walk_end`); and a walk that never takes the big lock
+ * has followed a symbolic link and not yet taken the next name
+ * (`walk_follow`). */
 #define WALK_GATE_FULL     0
 #define WALK_GATE_UNLOCKED 1
 #define WALK_GATE_MISS     2
@@ -347,10 +366,10 @@ void walk_gate(int event);
  * `walk_gate` may sleep. */
 int walk_gate_armed(void);
 
-/** Whether the walk gate's `fault` is armed for the calling thread, which
- * this disarms: the next hand-back of a type that takes the rest of a path,
- * at its mount's root, is then taken as one that used up nothing, the fault
- * of a type that `resolve_full` answers with -EIO. */
+/** Whether the walk gate's `fault` is armed for the calling thread, which this
+ * disarms: the next hand-back of a type that takes the rest of a path, at its
+ * mount's root, is then taken as one that used up nothing, the fault of a type
+ * that `walk_rest_back` answers with -EIO. */
 int walk_gate_fault(void);
 
 /** Whether the walk gate's `ioerr` is armed for the calling thread, which

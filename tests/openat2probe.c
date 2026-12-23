@@ -37,7 +37,7 @@
  *   before any walk, which the walk gate counts.
  * * exe: a child runs a copy of the probe in D, D/o2copy, whose file has
  *   its entry there, and CACHED of /proc/CHILD/exe opens that copy, or is
- *   EAGAIN as Linux's cached walk is for a link of /proc, and opens no
+ *   EAGAIN as Linux's walk under it is for a link of /proc, and opens no
  *   other file, such as D/exe.
  * * cleanup: the tree is removed, and the probe's own tmpfs unmounted.
  *
@@ -811,9 +811,9 @@ static void exe_child_run(const int go[2], const int ready[2])
 /**
  * The exe row: a child runs D/o2copy, which writes a byte once it runs and
  * exits at the end of its input, and the probe opens /proc/CHILD/exe under
- * CACHED. The walk reaches the copy through the link and records its
- * entry, D/o2copy; the open must give the copy, or EAGAIN, as Linux's
- * cached walk answers a link of /proc, and never a file of another name.
+ * CACHED. The walk reaches the copy through the link and records its entry,
+ * D/o2copy; the open must give the copy, or EAGAIN, as Linux's walk under
+ * RESOLVE_CACHED answers a link of /proc, and never a file of another name.
  */
 static void exe_rows(void)
 {
