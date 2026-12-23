@@ -33,6 +33,7 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | `latemusl` (i686), `shmswapmusl`, `swapoffmusl` and `swapvmamusl` with two processors on the lock checker's kernels | 08:24 | all pass, no report |
 | Power cuts `ops-moves`, `moves`, `saves`, `names`, `places` and `rename_x86_64`, x86-64, seed 6315 | 08:27 | 10,042, 5394, 15,038, 3684 and 881 cuts, none loses a synced file or leaves a volume `e2fsck` complains of |
 | `swapmusl` and `swapvmamusl` with one processor, both architectures, and `forkyieldmusl huge` (x86-64) on the lock checker's kernels | 08:25 | all pass, no report |
+| Power cuts `ext2cut renames-beside`, i686 and x86-64 | 08:43, 08:44 | 10,611 and 11,404 cuts: `e2fsck -fn` passes and the volume mounts after each |
 
 ## The head with the repair of rmdir
 
@@ -52,3 +53,4 @@ The repair is in `rmdir` and in a rename of a directory over an emptied one, on 
 | Named cases of the file systems on the lock checker's kernels | 08:36 | 35 of 35 on each architecture; two reports, `mount` in `overlay.tmpfs` and `ext2 node` in `overlay.ext2`, which 58310f9c6 gives too |
 | Power cut `ops-moves`, seed 6315 | 08:36 | 9892 cuts on x86-64 and 9833 on i686, no synced file lost |
 | Named cases of the file systems, plain | 08:37 | 35 of 35 on each architecture |
+| Power cut `ops-pressure`, seed 6315 | 08:42 | 13,103 cuts on x86-64 and 13,256 on i686, no synced file lost |
