@@ -1,6 +1,7 @@
 #ifndef _NET_H_
 #define _NET_H_
 
+#include "../bkltimer.h"
 #include "../lib/kint.h"
 
 /*
@@ -12,32 +13,35 @@
  * the protocol layers convert to network order as they build packets.
  *
  * A TCP socket and its control block have a lock of their own
- * (socket/socklock.h). The rest of the stack is guarded by the big lock
- * (../proc/smp.h) and `net_lock` together: a call on a stream takes them only
- * for the parts that reach it (`net_enter`), and every other entry takes the
- * big lock at its start, so that the rest runs on one processor at a time, in
- * one of two contexts. Its shared state has no lock of its own: each layer
+ * (socket/socklock.h). `net_lock` guards the rest of the stack: each layer
  * builds an outgoing packet in a buffer of its file (`eth_tx_frame`,
  * `ip_tx_buf` and `ip6_tx_buf`, which are each processor's own, `tcp_tx_buf`,
- * the ARP, ICMP and UDP buffers), each driver has one transmit ring, and both
- * contexts walk the datagram sockets and the ARP cache.
+ * the ARP, ICMP and UDP buffers), each driver has one transmit ring, and every
+ * packet reads the interfaces, the addresses, the routes, the neighbours, the
+ * filters and the connections and walks the datagram sockets. So one processor
+ * is in the stack at a time, with interrupts off, and it comes in one of two
+ * ways, neither of which needs the big lock (../proc/smp.h):
  *
- *   * Interrupt context: a card's receive handler, which may answer with an
- *     acknowledgement, a reset, an ARP reply or an ICMP message, and the
- *     timers, TCP's and the others'. Handlers run with interrupts off
- *     and do not nest, so two of them never interleave.
- *   * System call context: `sendto`, `connect`, `listen`, a ping and the
- *     rest, which run with interrupts on, so that the timer and audio keep
- *     running through a long call. A card's or the timer's interrupt can
- *     arrive while such a call is half way through building a packet.
+ *   * An arrival: a card's receive handler or thread, a drain of the loopback
+ *     backlog, and the timers, TCP's and the others' (`NET_TIMER_INIT`). It may
+ *     answer with an acknowledgement, a reset, an ARP reply or an ICMP
+ *     message.
+ *   * A call: `sendto`, `connect`, `listen`, a ping and the rest, which run
+ *     with interrupts on and enter a bracket of `net_lock` and `net_unlock` for
+ *     each use of the shared state. A call sends or touches the ARP cache only
+ *     inside one.
  *
- * A system call therefore brackets every use of the shared state with
- * `net_lock` and `net_unlock`, which disable interrupts for the bracket; in a
- * handler, where interrupts are already off, the bracket changes nothing. A
- * system call transmits or touches the ARP cache only inside one. Most
- * drivers' transmits take `net_lock` around their descriptors as well. The
- * RTL8168 serializes its descriptors with its own lock, and its deferred poll
- * takes the big lock only around the input of a batch.
+ * What only calls change, the interfaces, addresses, routes and rules among it,
+ * they change under the big lock and inside a bracket both, so a reader needs
+ * either. What an arrival changes, any reader reads inside a bracket.
+ *
+ * The order of the locks is the big lock, `net_lock`, a TCP socket's spinlock
+ * and then the locks of the tables and of the cards. Nobody waits for the big
+ * lock, sleeps or copies from or to user memory inside a bracket. Brackets
+ * nest on a processor, and most drivers' transmits take one around their
+ * descriptors as well. The RTL8168 serializes its descriptors with its own
+ * lock, and its deferred poll enters a bracket only around the input of a
+ * batch.
  */
 
 /* The address, mask and gateway the first interface takes when the boot
@@ -189,24 +193,40 @@ const char *net_error(void);
 void net_print_info(void);
 
 /**
- * Disable interrupts for a bracket around the stack's shared state, and
- * return the flags `net_unlock` restores at its end. A bracket inside another
- * is safe, since each restores the flags it saved. The rule for using them is
- * at the top of this file.
+ * Take the lock of the network stack, with interrupts off, for a bracket around
+ * its shared state, and return the flags `net_unlock` restores at its end. A
+ * bracket inside another on the same processor only counts. The rule for using
+ * them is at the top of this file. The caller holds no lock that is taken
+ * inside one, and does not sleep, copy from or to user memory or wait for the
+ * big lock before the bracket ends.
  */
 uint32_t net_lock(void);
 void net_unlock(uint32_t flags);
 
-/**
- * Enter the parts of the network that the big lock and `net_lock` still guard,
- * for a call that has a stream (socket/socket.h): to send, to ask a route or to
- * draw a random number. Returns the flags for `net_leave`. Brackets nest, and
- * so do these inside an arrival's or a timer's. The caller holds no spinlock
- * unless it holds the big lock already.
- */
-uint32_t net_enter(void);
+/** `net_lock`, unless another processor has the lock: 1 with the flags in
+ * `*flags`, or 0 with nothing changed. For the network console, whose records
+ * may come from code that holds a lock taken inside a bracket. */
+int net_trylock(uint32_t *flags);
 
-/** Leave what `net_enter` entered. */
-void net_leave(uint32_t flags);
+/** Whether this processor is inside a bracket. */
+int net_lock_held(void);
+
+/** Panic, in the lock checker's kernel, when the caller is outside a
+ * bracket. */
+#ifdef RACH2_LOCKDEP
+void net_assert_held(void);
+#else
+#define net_assert_held() ((void)0)
+#endif
+
+/** The function of a timer of the stack: run its work inside a bracket, then
+ * deliver what the loopback backlog holds (`ip_loop_drain`), outside it. */
+void net_timer_event(struct hrtimer *timer);
+
+/** The value of a timer that is not started and runs `run` inside a bracket,
+ * charged to `row` of `bkl/tick`: a `struct bkl_timer` (../bkltimer.h) whose
+ * lock is `net_lock` in place of the big lock, so that its starts, but
+ * `bkl_timer_at` and the others of any context, are made inside one. */
+#define NET_TIMER_INIT(run, row) {HRTIMER_INIT(net_timer_event), (run), (row), 0, 0, 0, 0}
 
 #endif /* _NET_H_ */

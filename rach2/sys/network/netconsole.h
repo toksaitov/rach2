@@ -94,8 +94,8 @@
  * gap in the extended form's `seq`, or in the plain form Linux's line
  * `** N printk messages dropped **` in front of it in its datagram.
  *
- * Any context, interrupt handlers and the panic path included: it allocates
- * nothing, waits for nothing, and takes `net_lock`.
+ * Any context with the big lock, interrupt handlers and the panic path
+ * included: it allocates nothing and waits for nothing.
  */
 void netconsole_putc(char c);
 
@@ -160,7 +160,9 @@ void netconsole_enable(void);
  * its start, while its link is down, while a target's source address is not
  * known, or after a frame the card refuses, the characters stay in the ring
  * for that sender, and after the start its drain is held until the next
- * newline. Takes `net_lock` for each frame and each datagram.
+ * newline. Enters `net_lock` for each frame and each datagram; while another
+ * processor has it, the characters stay too, and a timer flushes a tick later.
+ * The caller holds the big lock.
  */
 void netconsole_flush(void);
 

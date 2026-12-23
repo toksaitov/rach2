@@ -88,7 +88,7 @@ static void tcp_timers_run(void);
  * deadlines holds a block only while it serves it. `tcp_timer_tick` is the
  * tick count it is started for, 0 for none, and `tcp_timer_runs` is set while
  * its work runs, which starts it once at its end (`tcp_timer_by`). */
-static struct bkl_timer tcp_timer = BKL_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
+static struct bkl_timer tcp_timer = NET_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
 static uint64_t tcp_timer_tick;
 static int tcp_timer_runs;
 
@@ -275,7 +275,7 @@ static void tcb_put(struct tcb *tcb)
 /**
  * Have `tcp_timer` run once the low half of the tick count is `due`, the next
  * tick at the earliest, unless it runs sooner already, as `bkl_timer_by` does
- * for the timers whose times the big lock guards. Nothing in a panic, which
+ * for the timers whose times one lock guards. Nothing in a panic, which
  * runs no timer. The caller holds `tcp_table_lock`.
  */
 static void tcp_timer_by(uint32_t due)
@@ -774,7 +774,7 @@ static uint32_t tcp_route_mtus(const struct tcb *tcb, uint32_t *link)
  */
 static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
 {
-    uint32_t flags = net_enter(), mtu;
+    uint32_t flags = net_lock(), mtu;
     const struct netns *was = ip_ns;
     uint32_t was_mark = ip_mark;
 
@@ -783,7 +783,7 @@ static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
     mtu = tcp_route_mtus(tcb, link);
     ip_ns = was;
     ip_mark = was_mark;
-    net_leave(flags);
+    net_unlock(flags);
     return mtu;
 }
 
@@ -2420,7 +2420,7 @@ static uint32_t ring_from_user(struct tcb *tcb, uint32_t at, const uint8_t __use
     return n - (uint32_t)copy_from_user_left(tcb->send_buf, buf + first, n - first);
 }
 
-/** The bytes are copied before `net_enter`, since the copy may sleep for a
+/** The bytes are copied before `net_lock`, since the copy may sleep for a
  * page: only the caller moves `send_tail`, and nobody reads the ring past
  * it. */
 int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
@@ -2446,17 +2446,17 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
     if (n == 0) {
         return -EFAULT;
     }
-    flags = net_enter();
+    flags = net_lock();
     tcb->send_tail += n;
     tcp_output(tcb);
     socket_publish(sock);
-    net_leave(flags);
+    net_unlock(flags);
     return (int)n;
 }
 
 void tcp_push(struct socket *sock, int force)
 {
-    uint32_t flags = net_enter();
+    uint32_t flags = net_lock();
     struct tcb *tcb = sock ? sock->tcb : NULL;
 
     if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
@@ -2464,7 +2464,7 @@ void tcp_push(struct socket *sock, int force)
         (void)tcp_send_more(tcb);
         tcb->push_once = 0;
     }
-    net_leave(flags);
+    net_unlock(flags);
 }
 
 /**
@@ -2531,7 +2531,7 @@ static int tcp_addr_is(net_addr_t a, net_addr_t b, int bound)
  * of this machine owns, whatever scope it names, is on no card, since IPv6
  * routing finds such an address before it reads the scope and its segments
  * come off the loopback backlog, which every binding takes
- * (`tcp_rx_card_ok`). Reads the cards' addresses, under the big lock. */
+ * (`tcp_rx_card_ok`). Reads the cards' addresses, under `net_lock`. */
 static uint32_t tcp_pair_card(net_addr_t remote_ip, int ifindex)
 {
     net_addr_t bare = remote_ip;
@@ -2676,7 +2676,7 @@ static int tcp_port_taken(const struct socket *sock, uint16_t port)
 int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
 {
     net_addr_t saved = sock->local_ip;
-    uint32_t held = net_enter(); /* for the random key of the search */
+    uint32_t held = net_lock(); /* for the random key of the search */
     uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
     int rc = 0;
 
@@ -2693,7 +2693,7 @@ int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
         sock->local_port = port;
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
-    net_leave(held);
+    net_unlock(held);
     return rc;
 }
 
@@ -3590,13 +3590,13 @@ static void tcp_work_do(struct tcb *tcb, unsigned int work)
 static void tcp_work_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcb *tcb = rb_entry(late, struct tcb, late);
-    uint32_t flags = net_enter(), held = sock_lock_spin(l);
+    uint32_t flags = net_lock(), held = sock_lock_spin(l);
     unsigned int work = tcb->late_work;
 
     tcb->late_work = 0;
     sock_unlock_spin(l, held);
     tcp_work_do(tcb, work);
-    net_leave(flags);
+    net_unlock(flags);
     tcb_put(tcb);
 }
 
@@ -3615,7 +3615,7 @@ static void tcp_put_off(struct tcb *tcb, unsigned int work)
 }
 
 /** Do the work `work` on `tcb`, or leave it to the call that has its socket.
- * The caller holds the block, which may be freed by this, and the big lock. */
+ * The caller holds the block, which may be freed by this, and `net_lock`. */
 static void tcp_work(struct tcb *tcb, unsigned int work)
 {
     uint32_t flags = socket_lock_spin(tcb->sk);
@@ -3694,7 +3694,6 @@ static void tcp_timers_run(void)
         bkl_timer_at(&tcp_timer, timer_tick_at(tcp_timer_tick));
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
-    ip_loop_drain();
 }
 
 /* The first connection a full backlog refused is recorded, so a log that
@@ -3724,7 +3723,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     if (!tcb) {
         return -ENOBUFS;
     }
-    held = net_enter(); /* for the random key, and the namespace, which may end */
+    held = net_lock(); /* for the random key, and the namespace, which may end */
     tcb->family = sock->family;
     tcb->ns = sock->ns;
     tcb->mark = sock->mark;
@@ -3738,7 +3737,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     }
     if (port == 0 || tcp_port_taken(sock, port)) {
         spin_unlock_irqrestore(&tcp_table_lock, flags);
-        net_leave(held);
+        net_unlock(held);
         tcb_free(tcb);
         return -EADDRINUSE;
     }
@@ -3748,7 +3747,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     sock->local_port = port;
     tcb_link(tcb);
     spin_unlock_irqrestore(&tcp_table_lock, flags);
-    net_leave(held);
+    net_unlock(held);
     socket_publish(sock);
     return 0;
 }
@@ -3820,11 +3819,11 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     if (dst_ip.family == AF_INET && IP_IS_MULTICAST(dst_ip.v4)) {
         return -ENETUNREACH;
     }
-    flags = net_enter();
+    flags = net_lock();
     rc =
         net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst_ip, sock->bound_device, &from);
     if (rc < 0) {
-        net_leave(flags);
+        net_unlock(flags);
         return rc;
     }
     tcb = tcb_alloc();
@@ -3833,7 +3832,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         tcb = 0;
     }
     if (!tcb) {
-        net_leave(flags);
+        net_unlock(flags);
         return -ENOBUFS;
     }
 
@@ -3849,7 +3848,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     rc = tcp_connect_enter(tcb, sock);
     if (rc != 0) {
         tcb_free(tcb);
-        net_leave(flags);
+        net_unlock(flags);
         return rc;
     }
     tcb->iss = tcp_isn(tcb);
@@ -3866,7 +3865,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     net_mib.tcp_active_opens++;
     socket_publish(sock);
 
-    net_leave(flags);
+    net_unlock(flags);
     return 0;
 }
 
@@ -3972,11 +3971,11 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
     if (wr) {
         sock->shutdown |= SOCK_SEND_SHUTDOWN;
         if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
-            uint32_t flags = net_enter();
+            uint32_t flags = net_lock();
 
             tcb->fin_pending = 1;
             tcp_pump(tcb);
-            net_leave(flags);
+            net_unlock(flags);
         }
     }
     socket_publish(sock);
@@ -4000,7 +3999,7 @@ void tcp_forget_queued(struct socket *sock)
     if (!tcb) {
         return;
     }
-    flags = net_enter();
+    flags = net_lock();
     sock->tcb = NULL;
     tcb->sock = NULL;
     switch (tcb->state) {
@@ -4025,7 +4024,7 @@ void tcp_forget_queued(struct socket *sock)
     }
     tcb_free(tcb);
     socket_publish(sock);
-    net_leave(flags);
+    net_unlock(flags);
 }
 
 /**
@@ -4319,7 +4318,7 @@ void tcp_close(struct socket *sock)
         return;
     tcb = sock->tcb;
 
-    flags = net_enter();
+    flags = net_lock();
 
     sock->tcb = NULL;
     tcb->sock = NULL;
@@ -4328,7 +4327,7 @@ void tcp_close(struct socket *sock)
     }
     if (tcp_unread_on_close(tcb)) {
         tcp_abort_on_close(tcb);
-        net_leave(flags);
+        net_unlock(flags);
         return;
     }
 
@@ -4365,7 +4364,7 @@ void tcp_close(struct socket *sock)
         break;
     }
 
-    net_leave(flags);
+    net_unlock(flags);
 }
 
 /**
@@ -4482,10 +4481,10 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     uint32_t wnd, flags;
 
     if (tcp_read_acks(tcb)) {
-        flags = net_enter();
+        flags = net_lock();
         tcb->rcv_wnd = tcp_rcv_window(tcb);
         tcp_send_flags(tcb, TCP_ACK);
-        net_leave(flags);
+        net_unlock(flags);
         return;
     }
     if ((sock->shutdown & SOCK_RCV_SHUTDOWN) ||
@@ -4495,10 +4494,10 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     }
     wnd = tcp_read_window(tcb);
     if (wnd != 0u) {
-        flags = net_enter();
+        flags = net_lock();
         tcb->rcv_wnd = wnd;
         tcp_send_flags(tcb, TCP_ACK);
-        net_leave(flags);
+        net_unlock(flags);
     }
 }
 
@@ -6510,7 +6509,7 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcp_late_seg *s = (struct tcp_late_seg *)late; /* its first member */
     struct tcb *tcb = s->tcb;
-    uint32_t flags = net_enter(), mark = ip_rx_mark;
+    uint32_t flags = net_lock(), mark = ip_rx_mark;
     const struct netns *ns = ip_ns;
     int ifindex = ip_rx_ifindex;
 
@@ -6530,7 +6529,7 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
     ip_ns = ns;
     ip_rx_ifindex = ifindex;
     ip_rx_mark = mark;
-    net_leave(flags);
+    net_unlock(flags);
     tcb_put(tcb);
     kfree(s);
 }
@@ -6614,7 +6613,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
 {
     struct tcp_seg seg;
 
-    bkl_assert_held();
+    net_assert_held();
     k_memset(&seg, 0, sizeof(seg));
     seg.hdr_len = tcp_seg_check(src_ip, dst_ip, data, len);
     if (seg.hdr_len == 0) {

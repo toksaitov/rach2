@@ -251,6 +251,31 @@ void net_unlock(unsigned int flags)
     }
 }
 
+static int stack_taken; /* another processor is in the stack */
+
+/** Take the network lock unless the row has another processor in the
+ * stack. */
+int net_trylock(uint32_t *flags)
+{
+    if (stack_taken) {
+        return 0;
+    }
+    *flags = net_lock();
+    return 1;
+}
+
+/** 0: no interrupt runs on the host. */
+uint32_t kirq_save(void)
+{
+    return 0;
+}
+
+/** Nothing, as `kirq_save`. */
+void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** Give `c` to netconsole as the kernel log does with each character it
  * writes; a driver's message from inside a transmit comes back in this way. */
 static void log_putc(char c)

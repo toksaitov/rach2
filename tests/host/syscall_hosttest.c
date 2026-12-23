@@ -711,18 +711,6 @@ uint32_t net_lock(void)
     return 0;
 }
 
-/** No interrupt and no other processor runs: 0. */
-uint32_t net_enter(void)
-{
-    return 0;
-}
-
-/** Nothing: `net_enter` took nothing. */
-void net_leave(uint32_t flags)
-{
-    (void)flags;
-}
-
 /** Nothing: no network interrupt runs. */
 void net_unlock(uint32_t flags)
 {
@@ -2640,9 +2628,10 @@ int ip_loop_pending(void)
     return 0;
 }
 
-void ip_loop_drain_from(int from)
+int ip_loop_drain_from(int from)
 {
     (void)from;
+    return 0;
 }
 
 int bkl_held(void)

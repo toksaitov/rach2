@@ -810,6 +810,7 @@ static void deliver(const uint8_t *bytes, unsigned len)
 /** Mark the interface up and zero the counts of the layers above. */
 static void reset(void)
 {
+    bkl_host_net_drain = ip_loop_drain;
     the_iface.up = 1;
     the_iface.mtu = 1500;
     to_arp = to_icmp = to_udp = to_tcp = to_raw = to_packet = to_ip6 = 0;

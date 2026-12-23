@@ -4108,15 +4108,8 @@ static int syscall_refused_wait(process_t *p, long ret)
 
 void syscall_loop_drain(void)
 {
-    if (!ip_loop_pending()) {
-        return;
-    }
-    if (bkl_held()) {
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-    } else {
-        bkl_enter();
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-        bkl_exit();
+    if (ip_loop_pending()) {
+        (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
     }
 }
 

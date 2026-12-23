@@ -599,15 +599,14 @@ int ip_loop_pending(void)
 }
 
 /** Deliver the waiting datagram, which an idle wait does with interrupts
- * off and with the big lock, and count the drain. */
-void ip_loop_drain_from(int from)
+ * off, with the big lock or without it, and count the drain: 1. */
+int ip_loop_drain_from(int from)
 {
-    CHECK(
-        from == IP_LOOP_FROM_IDLE && !irq_flags && !this_cpu()->idle_wait &&
-            (this_cpu()->bkl_depth > 0 || bkl_held()),
-        "an idle wait drains the loopback backlog with interrupts off and the big lock, unmarked");
+    CHECK(from == IP_LOOP_FROM_IDLE && !irq_flags && !this_cpu()->idle_wait,
+          "an idle wait drains the loopback backlog with interrupts off, unmarked");
     loop_pending = 0;
     loop_drains++;
+    return 1;
 }
 
 /** Reset seven processes, 0 running as the fair class's current thread
@@ -2161,8 +2160,8 @@ static void cancel_early(void)
 /**
  * A loopback drain in an idle wait takes a pending interrupt through its
  * window of one instruction before the idle marker is set, and returns with
- * interrupts off and no halt, with the big lock held as it was, or with a
- * tried lock taken for the drain and let go.
+ * interrupts off and no halt, with the big lock held as it was, or without
+ * it, which the drain does not take.
  */
 static void idle_cancel_drains(void)
 {
@@ -2179,9 +2178,9 @@ static void idle_cancel_drains(void)
     bkl_host_takes = 0;
     loop_pending = 1;
     cancel_early();
-    CHECK(loop_drains == 1 && !loop_pending && bkl_host_takes == 1 && !bkl_held() &&
+    CHECK(loop_drains == 1 && !loop_pending && bkl_host_takes == 0 && !bkl_held() &&
               cancel_taken(1),
-          "a drain under a tried big lock lets it go and takes a pending interrupt before the "
+          "a drain without the big lock takes none, and takes a pending interrupt before the "
           "marker");
     bkl_host_free = 0;
     irq_pending = 0;

@@ -628,6 +628,7 @@ static int e1000_init(struct netdev *nd, int nth)
     pci_enable_bus_master(&e->pci);
 
     register_isr_handler((uint8_t)IRQ_VECTOR(e->pci.irq), e1000_irq, "e1000");
+    isr_register_flags((uint8_t)IRQ_VECTOR(e->pci.irq), e1000_irq, ISR_UNLOCKED);
 
     io->w32(e, E1000_RCTL,
             E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_MPE | E1000_RCTL_SZ_2048 |
@@ -836,7 +837,8 @@ static void e1000_rx(struct e1000 *e)
  * A PCI line is shared, with other devices and with a second card of this
  * kind, so every card that is up is asked, and one with nothing pending costs
  * a register read. The interrupt router ends the interrupt at its
- * controller, so this handler sends no end of interrupt.
+ * controller, so this handler sends no end of interrupt. It takes `net_lock`
+ * alone (ISR_UNLOCKED), a bracket for each card.
  */
 static void e1000_irq(isr_params_t *params)
 {
@@ -846,10 +848,12 @@ static void e1000_irq(isr_params_t *params)
 
     for (n = 0; n < E1000_MAX; n++) {
         struct e1000 *e = &e1000s[n];
+        uint32_t flags = net_lock();
 
         if (e->up) {
             e1000_service(e);
         }
+        net_unlock(flags);
     }
 }
 
@@ -953,16 +957,22 @@ static int e1000_link(struct e1000 *e, struct netdev_link *out)
  */
 static void e1000_stop(struct e1000 *e)
 {
-    uint32_t i;
+    uint32_t i, flags;
 
-    if (e->mmio != 0) {
-        for (i = 0; i < E1000_DRAIN_STEPS; i++) {
-            e1000_tx_reclaim(e);
-            if (e->tx_tail == e->tx_head) {
-                break;
-            }
-            io->udelay(E1000_DRAIN_USEC);
+    for (i = 0; e->mmio != 0 && i < E1000_DRAIN_STEPS; i++) {
+        int sent;
+
+        flags = net_lock();
+        e1000_tx_reclaim(e);
+        sent = e->tx_tail == e->tx_head;
+        net_unlock(flags);
+        if (sent) {
+            break;
         }
+        io->udelay(E1000_DRAIN_USEC);
+    }
+    flags = net_lock();
+    if (e->mmio != 0) {
         io->w32(e, E1000_RCTL, 0);
         io->w32(e, E1000_TCTL, 0);
         io->w32(e, E1000_IMC, 0xffffffffu);
@@ -972,6 +982,7 @@ static void e1000_stop(struct e1000 *e)
         pci_disable_bus_master(&e->pci);
     }
     e->up = 0;
+    net_unlock(flags);
 }
 
 /**

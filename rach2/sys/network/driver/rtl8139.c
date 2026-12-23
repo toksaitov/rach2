@@ -171,6 +171,7 @@ int rtl8139_init(struct netdev *nd, int nth)
                                          RTL_ISR_RXOVW | RTL_ISR_LINK | RTL_ISR_FOVW);
 
     register_isr_handler((uint8_t)IRQ_VECTOR(rtl_pci.irq), rtl8139_irq, "rtl8139");
+    isr_register_flags((uint8_t)IRQ_VECTOR(rtl_pci.irq), rtl8139_irq, ISR_UNLOCKED);
 
     pci_io_write8(iobase + RTL_CHIPCMD, RTL_CMD_RE | RTL_CMD_TE);
 
@@ -234,6 +235,8 @@ static void rtl8139_print_info(void *dev)
  */
 static void rtl8139_stop(void *dev)
 {
+    uint32_t flags = net_lock();
+
     (void)dev;
     if (iobase != 0) {
         pci_io_write8(iobase + RTL_CHIPCMD, 0);
@@ -243,6 +246,7 @@ static void rtl8139_stop(void *dev)
     if (rtl_pci.vendor_id == 0x10EC && rtl_pci.device_id == 0x8139) {
         pci_disable_bus_master(&rtl_pci);
     }
+    net_unlock(flags);
 }
 
 /**
@@ -433,10 +437,12 @@ static void rtl8139_rx(void)
  * the header check in the drain, which does reset. A receive error is
  * counted and a transmit error logged; TOK needs nothing, since the driver
  * does not follow transmit completion. A link change is told to the
- * interface (`netdev_carrier_changed`).
+ * interface (`netdev_carrier_changed`). The handler takes `net_lock` alone
+ * (ISR_UNLOCKED), a bracket for all it finds.
  */
 static void rtl8139_irq(isr_params_t *params)
 {
+    uint32_t flags = net_lock();
     uint16_t isr_val;
     int guard;
 
@@ -472,4 +478,5 @@ static void rtl8139_irq(isr_params_t *params)
             netdev_carrier_changed(rtl8139_iface);
         }
     }
+    net_unlock(flags);
 }

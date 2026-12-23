@@ -1768,6 +1768,7 @@ static void timer_rows(void)
 
     a->rto = TCP_RTO_MIN;
     drains = loop_drains;
+    bkl_host_net_drain = ip_loop_drain;
     for (i = 0; i < (int)(4 * TCP_RTO_MIN); i++) {
         (void)tcp_send(&sa, bytes, 100);
         runs += passes_for(1);
@@ -1776,6 +1777,7 @@ static void timer_rows(void)
     CHECK("data acknowledged in time brings one run a timeout", runs <= 5 && a->retransmits == 1);
     CHECK("each run delivers what it sent over the loopback",
           loop_drains - drains == (unsigned)runs);
+    bkl_host_net_drain = NULL;
     reset_all();
     CHECK("a block freed while it waits is gone from the timer",
           !tcp_first_wait && !tcp_waits.rb_node && passes_for(TICK_HZ) <= 1);

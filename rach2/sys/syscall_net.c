@@ -558,9 +558,9 @@ static int inet_endpoint_in(const struct socket *sock, uintptr_t ptr, int len, i
             addr->scope = (uint32_t)sock->mif6; /* IPV6_MULTICAST_IF */
         if (!addr->scope)
             return -EINVAL;
-        flags = net_enter();
+        flags = net_lock();
         rc = socket_iface6(sock, (int)addr->scope) ? 0 : -ENODEV;
-        net_leave(flags);
+        net_unlock(flags);
         if (rc)
             return rc;
     }
@@ -757,7 +757,7 @@ static int32_t do_socket(int domain, int type, int protocol)
         sock->ns = proc_netns(current_proc);
     }
     if (domain == AF_INET || domain == AF_INET6) {
-        bkl_enter(); /* the groups' members and references are the big lock's */
+        bkl_enter(); /* a thread's group is the big lock's */
         socket_set_group(sock, cgroup_member(current_proc));
         bkl_exit();
     }
@@ -846,9 +846,9 @@ static int32_t netlink_bind_user(struct socket *sock, uintptr_t sa_ptr, int addr
     return netlink_bind(sock, SC_LE32(nl + 4), SC_LE32(nl + 8));
 }
 
-/** `socket_ns_reaches` for a call without the big lock, under which a
- * namespace ends and its interfaces change. A socket of the first namespace
- * stays one and reaches any address. */
+/** `socket_ns_reaches` inside the `net_lock` bracket it needs, since a
+ * namespace ends and its interfaces change in one. A socket of the first
+ * namespace stays one and reaches any address. */
 static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
 {
     uint32_t flags;
@@ -857,9 +857,9 @@ static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
     if (!socket_outside(sock)) {
         return 1;
     }
-    flags = net_enter();
+    flags = net_lock();
     reaches = socket_ns_reaches(sock, a, up);
-    net_leave(flags);
+    net_unlock(flags);
     return reaches;
 }
 
@@ -873,9 +873,9 @@ static int sock_may_bind(const struct socket *sock, net_addr_t ip)
     if (net_addr_any(ip)) {
         return 1;
     }
-    flags = net_enter();
+    flags = net_lock();
     local = net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM);
-    net_leave(flags);
+    net_unlock(flags);
     return local;
 }
 

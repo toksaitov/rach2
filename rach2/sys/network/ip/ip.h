@@ -381,9 +381,10 @@ int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);
  * namespace or the stack. Called with interrupts off. */
 void ip_loop_dev_gone(const struct netdev *nd);
 
-/** `ip_loop_drain_from` for the work of a timer of the network's, which calls
- * it last, as Linux's softirq receives what its timers sent: the thread the
- * timer interrupted may sleep before it returns to user mode. */
+/** `ip_loop_drain_from` for the timers of the network, whose function calls it
+ * after their work (`net_timer_event`), as Linux's softirq receives what its
+ * timers sent: the thread the timer interrupted may sleep before it returns to
+ * user mode. */
 void ip_loop_drain(void);
 
 /* Who drains the loopback: a timer, the idle wait, or the return to user
@@ -403,15 +404,16 @@ void ip_loop_drain(void);
  * thread's return to user mode (WORK_LOOP), the idle wait or the backlog's
  * own timer, which runs at the first tick after a datagram was put on it.
  *
- * Called with interrupts off, after the caller has finished with the stack,
- * since a delivery runs the receive path and may transmit: from a timer,
- * the idle wait, the return to user mode of a thread that put a datagram
- * on the backlog (`syscall_loop_drain`) and a thread's end, once its
- * descriptors are closed. A call made from inside a delivery returns at
- * once, and the drain already running delivers what that delivery put on
- * the backlog.
+ * Called with interrupts off and outside every `net_lock` bracket, with the
+ * big lock or without it, since it delivers in brackets of its own. The
+ * callers are a timer's function, the idle wait, the return to user mode
+ * of a thread that put a datagram on the backlog (`syscall_loop_drain`) and a
+ * thread's end, once its descriptors are closed. Returns 1 once it has
+ * drained, or 0 with nothing done when the backlog is empty or another
+ * processor drains it, which then delivers what is there or leaves it as
+ * above.
  */
-void ip_loop_drain_from(int from);
+int ip_loop_drain_from(int from);
 
 /** The datagrams the drains of `from` have delivered since boot; 0 for a
  * value that is no `IP_LOOP_FROM_*`. */
