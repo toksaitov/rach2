@@ -480,17 +480,22 @@ static int readable(void *arg)
     return *(struct event *const volatile *)&((struct inotify *)arg)->head != NULL;
 }
 
-/** Take the first event of `in` off its queue, if its record fits in `room`
- * bytes, with the record's head into `head`: the event, whose name the
- * caller copies and which it frees unless it is `in->overflow`, or NULL.
- * The overflow event, whose head is all it has, may be queued again at
- * once. */
-static struct event *take_event(struct inotify *in, uint32_t room, uint32_t head[4])
+/** Take the first event of `in` off its queue into `*out`, if its record
+ * fits in `room` bytes, with the record's head into `head`: 1 for an event,
+ * whose name the caller copies and which it frees unless it is
+ * `in->overflow`, 0 for an empty queue, or -EINVAL for a record that does
+ * not fit. The look and the taking are one hold of the lock, as in Linux's
+ * get_one_event (fs/notify/inotify/inotify_user.c:170-191 of 6.18). The
+ * overflow event, whose head is all it has, may be queued again at once. */
+static int take_event(struct inotify *in, uint32_t room, uint32_t head[4], struct event **out)
 {
     uint32_t flags = spin_lock_irqsave(&watch_lock);
     struct event *ev = in->head;
+    int rc = 0;
 
-    if (ev && EVENT_HEAD + ev->len <= room) {
+    if (ev && EVENT_HEAD + ev->len > room) {
+        rc = -EINVAL;
+    } else if (ev) {
         in->head = ev->next;
         if (!in->head) {
             in->tail = NULL;
@@ -504,11 +509,11 @@ static struct event *take_event(struct inotify *in, uint32_t room, uint32_t head
         if (ev == &in->overflow) {
             in->overflow_queued = 0;
         }
-    } else {
-        ev = NULL;
+        *out = ev;
+        rc = 1;
     }
     spin_unlock_irqrestore(&watch_lock, flags);
-    return ev;
+    return rc;
 }
 
 /**
@@ -518,29 +523,40 @@ static struct event *take_event(struct inotify *in, uint32_t room, uint32_t head
  * in a page fault, so a second reader meanwhile reads the next; a record
  * whose copy fails is lost, and the read returns what was copied before it,
  * or -EFAULT. A read of an empty queue is -EAGAIN when the description is
- * non-blocking, and -EINTR when a signal ends its wait. The big lock keeps a
- * second reader from the queue between the end of the wait and the take.
+ * non-blocking, and -EINTR when a signal ends its wait. A reader whose event
+ * another took between the end of its wait and its look waits again, as
+ * Linux's inotify_read does (fs/notify/inotify/inotify_user.c:249-299 of
+ * 6.18). Runs without the big lock.
  */
 static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct inotify *in = (struct inotify *)e->priv;
-    struct event *ev;
+    struct event *ev = NULL;
     uint32_t head[4];
     uint32_t done = 0;
 
-    while (!readable(in)) {
-        if (nonblocking(e)) {
-            return -EAGAIN;
-        }
-        if (wq_wait_event(&in->wq, readable, in) < 0) {
-            return -EINTR;
-        }
-    }
-    while ((ev = take_event(in, count - done, head)) != NULL) {
-        int failed = copy_to_user((void __user *)(buf + done), head, EVENT_HEAD) != 0 ||
-                     (head[3] &&
-                      copy_to_user((void __user *)(buf + done + EVENT_HEAD), ev + 1, head[3]) != 0);
+    for (;;) {
+        int rc = take_event(in, count - done, head, &ev);
+        int failed;
 
+        if (rc <= 0 && done) {
+            return (int32_t)done;
+        }
+        if (rc < 0) {
+            return rc;
+        }
+        if (rc == 0) {
+            if (nonblocking(e)) {
+                return -EAGAIN;
+            }
+            if (wq_wait_event(&in->wq, readable, in) < 0) {
+                return -EINTR;
+            }
+            continue;
+        }
+        failed = copy_to_user((void __user *)(buf + done), head, EVENT_HEAD) != 0 ||
+                 (head[3] &&
+                  copy_to_user((void __user *)(buf + done + EVENT_HEAD), ev + 1, head[3]) != 0);
         if (ev != &in->overflow) {
             kfree(ev);
         }
@@ -549,11 +565,11 @@ static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
         }
         done += EVENT_HEAD + head[3];
     }
-    return done ? (int32_t)done : -EINVAL;
 }
 
 /** poll of an instance: POLLIN among `events` while an event is queued,
- * and its wait queue. */
+ * and its wait queue. The head of the queue is read as one word, without
+ * the lock, and the instance stays while the call holds its descriptor. */
 static short inotify_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct inotify *in = (struct inotify *)e->priv;
@@ -615,7 +631,8 @@ static void unlist(struct inotify *in)
  * as Linux frees a group's marks under the group's own mutex
  * (fsnotify_clear_marks_by_group), which no other group waits for. Meanwhile
  * a watch not yet freed still takes events and may go by another call or by
- * an unmount, so each watch freed is the head of the list as it is then.
+ * an unmount, so each watch freed is the head of the list as it is then. Runs
+ * without the big lock.
  */
 static void inotify_close(fd_entry_t *e)
 {
@@ -641,8 +658,9 @@ static void inotify_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
-static const struct file_ops inotify_ops = {inotify_read,  NULL, inotify_poll, inotify_ioctl,
-                                            inotify_close, NULL, NULL,         0};
+static const struct file_ops inotify_ops = {
+    inotify_read,  NULL, inotify_poll, inotify_ioctl,
+    inotify_close, NULL, NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 int inotify_is(int fd)
 {
@@ -734,6 +752,10 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
     return rc;
 }
 
+/** inotify_rm_watch(2) of an instance and a watch descriptor: 0, -EBADF
+ * for a descriptor that is not open, or -EINVAL for one that is no instance
+ * or for a watch it does not have. The look and the removal are one hold of
+ * `watch_lock`. Runs without the big lock. */
 long sys_inotify_rm_watch(struct isr_params *params)
 {
     fd_entry_t *e = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
@@ -755,44 +777,42 @@ long sys_inotify_rm_watch(struct isr_params *params)
     return w ? 0 : -EINVAL;
 }
 
-/** The instances of the user `uid`. */
-static uint32_t user_instances(uint32_t uid)
+/** Put the new instance `in` on `instances`: 0, or -EMFILE when its user
+ * has as many as `inotify_max_user_instances` allows. The count and the
+ * place are one hold of `watch_lock`, so that two makers at once do not
+ * both take the last one, as Linux's inc_ucount counts in one atomic step
+ * (fs/notify/inotify/inotify_user.c:668-675 of 6.18). */
+static int32_t enlist(struct inotify *in)
 {
     uint32_t flags = spin_lock_irqsave(&watch_lock);
-    const struct inotify *in;
+    const struct inotify *other;
     uint32_t mine = 0;
+    int32_t rc = -EMFILE;
 
-    for (in = instances; in; in = in->next) {
-        mine += in->uid == uid;
+    for (other = instances; other; other = other->next) {
+        mine += other->uid == in->uid;
+    }
+    if ((int32_t)mine < inotify_max_user_instances) {
+        in->next = instances;
+        instances = in;
+        rc = 0;
     }
     spin_unlock_irqrestore(&watch_lock, flags);
-    return mine;
-}
-
-/** Put the new instance `in` on `instances`. */
-static void enlist(struct inotify *in)
-{
-    uint32_t flags = spin_lock_irqsave(&watch_lock);
-
-    in->next = instances;
-    instances = in;
-    spin_unlock_irqrestore(&watch_lock, flags);
+    return rc;
 }
 
 /** A new instance with the flags `flags`, and a descriptor of the caller's
- * on it: the descriptor, -EINVAL for another flag, -EMFILE past the user's
- * instances, -ENOMEM, or `fd_alloc`'s error. */
+ * on it: the descriptor, -EINVAL for another flag, -ENOMEM, -EMFILE past the
+ * user's instances, or `fd_alloc`'s error. Runs without the big lock. */
 static int32_t inotify_open(uint32_t flags)
 {
     struct inotify *in;
     fd_entry_t *e;
+    int32_t rc;
     int fd;
 
     if (flags & ~(uint32_t)(IN_NONBLOCK | IN_CLOEXEC)) {
         return -EINVAL;
-    }
-    if ((int32_t)user_instances(current_proc->ruid) >= inotify_max_user_instances) {
-        return -EMFILE;
     }
     in = kzalloc(sizeof(*in));
     if (!in) {
@@ -802,8 +822,14 @@ static int32_t inotify_open(uint32_t flags)
     wait_queue_init(&in->wq);
     in->next_wd = 1;
     in->uid = current_proc->ruid;
+    rc = enlist(in);
+    if (rc != 0) {
+        kfree(in);
+        return rc;
+    }
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
+        unlist(in);
         kfree(in);
         return fd;
     }
@@ -815,7 +841,6 @@ static int32_t inotify_open(uint32_t flags)
     if (flags & IN_NONBLOCK) {
         e->ofd->status_flags |= OFD_NONBLOCK;
     }
-    enlist(in);
     fd_install(current_proc->fds, fd);
     return fd;
 }
