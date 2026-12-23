@@ -3,6 +3,7 @@
 [Issue #6917](https://github.com/toksaitov/rach2/issues/6917) asked why a start of Steam on the LENOVO is 0.6 to 0.8 s later with its home on the disk than with it in memory, and whether Linux would wait for as much. Read and counted on 23 December 2026 at 39723e030, the seventh system, beside Linux 6.18.67. Nothing of what is written, or when, was changed. The programs are in `steam-writes/`.
 
 * **Linux would not wait for it.** From the same disk, up to the drawn window, ours makes 14,535 writes of 68 MiB and 328 flushes, Linux 111 writes of 0.45 MiB and 42 flushes. Both answer the same 36 `fdatasync`s on the volume, ours in 585 ms and Linux in 57.
+  Both counts end at the window. [steam-blocks.md](steam-blocks.md) follows them to a minute after a `sync`: 80 MiB on ours, 16 on Linux, and 25 on an ext4 with its journal.
 * **The write-back thread is not the cause.** It wrote nothing before the window, on either kernel. All 68 MiB were written inside calls that waited for them.
 * **Three rules of our ext2 make nearly all of it:** a removed name is written in the call (52 in 100 of the bytes), an `fdatasync` writes the whole device once any file was closed without a sync (32), and a bitmap is written before a freed inode or block is given out again (16).
 * **The pause in which nothing runs is one `fdatasync` of 4 KiB.** Steam saves `registry.vdf`, and the call writes the container that `pressure-vessel` has just set up: 16.6 MiB, 3,064 writes, 149 flushes.
