@@ -1955,6 +1955,56 @@ int sched_wake_blocked(process_t *p)
     return kick;
 }
 
+/** The exchange claims the thread for one list and is a full barrier, as
+ * Linux's cmpxchg behind smp_mb__before_atomic (__wake_q_add,
+ * kernel/sched/core.c): the condition the caller changed is seen by a thread
+ * that a waker with an earlier claim wakes. */
+void sched_wake_list_add(struct wake_list *l, process_t *p)
+{
+    if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)&p->wake_next, 0, (uintptr_t)WAKE_LIST_END) !=
+        0) {
+        return;
+    }
+    proc_ref_get(p);
+    if (l->last) {
+        l->last->wake_next = p;
+    } else {
+        l->first = p;
+    }
+    l->last = p;
+}
+
+/* The wakes of a list whose interrupts are sent together. A processor
+ * interrupted at once would take the run queues' lock against the waker's
+ * next wakes, and be interrupted again for each that comes after its switch. */
+#define WAKE_LIST_KICK 16u
+
+/** The link is cleared before the wake, which takes the thread's lock, a
+ * full barrier: another waker that still found the thread listed changed its
+ * condition before this wake makes it ready to test it. */
+void sched_wake_list(const struct wake_list *l)
+{
+    process_t *p = l->first, *next;
+    uint64_t cpus = 0;
+    unsigned int n = 0;
+    int kick;
+
+    for (; p != NULL && p != WAKE_LIST_END; p = next) {
+        next = p->wake_next;
+        p->wake_next = NULL;
+        kick = sched_wake_blocked(p);
+        if (kick >= 0) {
+            cpus |= (uint64_t)1 << kick;
+        }
+        proc_ref_put(p);
+        if (++n % WAKE_LIST_KICK == 0) {
+            sched_kick_cpus(cpus);
+            cpus = 0;
+        }
+    }
+    sched_kick_cpus(cpus);
+}
+
 void sched_wake_stopped(process_t *p)
 {
     uint32_t flags = spin_lock_irqsave(&p->pi_lock);

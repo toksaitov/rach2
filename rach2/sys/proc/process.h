@@ -1074,6 +1074,10 @@ struct process {
      * (`sched_set_special_state`). It is taken with interrupts off, before
      * the run queues' lock, and never while another thread's is held. */
     struct spinlock pi_lock;
+    /* The next thread on the list of wakes to come that this one is on, or
+     * WAKE_LIST_END, and NULL on none (`sched_wake_list_add`), Linux's
+     * `wake_q`. */
+    struct process *volatile wake_next;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are

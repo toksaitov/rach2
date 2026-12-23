@@ -391,9 +391,34 @@ void arch_debug_switch(const struct process *next)
 static unsigned int ref_puts;
 static process_t *ref_put_last;
 
-/** Count the reference and check that its thread has left the processor. */
+/** The exchange by which a list of wakes claims a thread; one thread runs
+ * here. */
+uintptr_t arch_atomic_cmpxchg_ptr(volatile uintptr_t *p, uintptr_t old, uintptr_t value)
+{
+    uintptr_t was = *p;
+
+    if (was == old) {
+        *p = value;
+    }
+    return was;
+}
+
+/* Whether a list of wakes holds the references, and those it took. */
+static int ref_listed;
+static unsigned int ref_gets;
+
+/** Count the reference a list of wakes takes. */
+void proc_ref_get(process_t *p)
+{
+    CHECK(ref_listed && p->wake_next == WAKE_LIST_END, "a thread is held once it is claimed");
+    ref_gets++;
+}
+
+/** Count the reference and check that its thread has left the processor, or
+ * its list of wakes. */
 void proc_ref_put(process_t *p)
 {
+    CHECK(!ref_listed || p->wake_next == NULL, "a list of wakes lets a thread go once it is off");
     CHECK(!p->on_cpu, "a processor's reference goes after the thread's last switch");
     ref_puts++;
     ref_put_last = p;
@@ -1201,6 +1226,52 @@ static void ready_lists(void)
     sched_forget(&procs[3]);
     sched_forget(&procs[3]);
     CHECK(sched_queued(0) == 5 && !procs[3].se.on_rq, "removal is idempotent");
+}
+
+/**
+ * A list of wakes makes its blocked threads ready in the order they were
+ * listed, holding each once however often it is listed, by its own waker or
+ * another, whose list stays empty, and leaves the rest as they are: a thread
+ * that has left its wait, and one that has ended. Afterwards each may be
+ * listed again.
+ */
+static void wake_listed(void)
+{
+    struct wake_list l = {NULL, NULL}, other = {NULL, NULL};
+    int i;
+
+    setup();
+    for (i = 1; i <= 4; i++) {
+        sched_forget(&procs[i]);
+        procs[i].state = i == 3 ? PROC_RUNNING : i == 4 ? PROC_ZOMBIE : PROC_BLOCKED;
+        procs[i].rt_priority = 1;
+    }
+    ref_listed = 1;
+    ref_gets = ref_puts = 0;
+    sched_wake_list(&l);
+    CHECK(ref_puts == 0, "an empty list wakes nobody");
+    sched_wake_list_add(&l, &procs[2]);
+    sched_wake_list_add(&l, &procs[4]);
+    sched_wake_list_add(&l, &procs[3]);
+    sched_wake_list_add(&l, &procs[1]);
+    sched_wake_list_add(&l, &procs[2]);
+    sched_wake_list_add(&other, &procs[1]);
+    CHECK(ref_gets == 4 && other.first == NULL && other.last == NULL,
+          "a thread is on one list, once");
+    CHECK(procs[2].state == PROC_BLOCKED && procs[1].state == PROC_BLOCKED,
+          "a listed thread sleeps until the list is woken");
+    sched_wake_list(&l);
+    CHECK(procs[2].state == PROC_READY && procs[1].state == PROC_READY && procs[2].woken &&
+              run_queues[0].tail == &procs[1] && run_queues[0].count == 2,
+          "the list wakes its sleepers in order");
+    CHECK(procs[3].state == PROC_RUNNING && procs[4].state == PROC_ZOMBIE,
+          "and leaves a thread that does not sleep as it is");
+    CHECK(ref_puts == 4 && procs[1].wake_next == NULL && procs[2].wake_next == NULL,
+          "and lets each thread go");
+    l.first = l.last = NULL;
+    sched_wake_list_add(&l, &procs[1]);
+    CHECK(l.first == &procs[1] && l.last == &procs[1], "a thread may be listed again");
+    ref_listed = 0;
 }
 
 /**
@@ -2744,6 +2815,7 @@ int main(int argc, char **argv)
     all_idle();
     ready_lists();
     wake_twice();
+    wake_listed();
     migration();
     wake_preempt();
     wake_place_core();
