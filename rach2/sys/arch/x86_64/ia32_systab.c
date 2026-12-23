@@ -114,6 +114,10 @@ static void ia32_unlock_file_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_lstat64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ppoll_time32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ppoll_time64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_old_select);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_select);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_pselect6_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_pselect6_time64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_epoll_pwait2);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fcntl64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_signalfd);

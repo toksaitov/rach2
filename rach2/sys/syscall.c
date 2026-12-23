@@ -4483,10 +4483,11 @@ static void _syscall_handler(isr_params_t *params)
  * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
  * name cache finishes (`access_unlocked`), and readlink and readlinkat
  * read a link it finds (`readlink_unlocked`), each taking the big lock for
- * anything else; poll and
- * ppoll scan their descriptors the same way and sleep without it, taking it
- * for the signal state when the thread is marked for a signal or the call
- * changes its mask (`poll_signal_pending`, `poll_mask_set`); flock and
+ * anything else; poll, ppoll,
+ * select and pselect6 scan their descriptors the same way and sleep without
+ * it, taking it for the signal state when the thread is marked for a signal
+ * or the call's mask blocks one that waits for another thread
+ * (`poll_signal_pending`, `poll_mask_change`); flock and
  * fcntl's lock commands take the advisory locks' own lock (fs/lock.c), and
  * the big lock only for a file keyed by its node (`fd_locks_by_node`), and
  * fcntl takes it for the commands `fcntl_big` names; lseek and _llseek
@@ -4514,9 +4515,7 @@ static void unlock_file_calls(void)
         sys_openat,    sys_readv,     sys_writev,    sys_flock,      sys_fcntl64,    sys_lseek,
         sys__llseek,   sys_access,    sys_faccessat, sys_faccessat2, sys_readlink,   sys_readlinkat,
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
-        sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
-        sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
-        sys_rename,    sys_renameat,  sys_renameat2,
+        sys_stat64,    sys_lstat64,   sys_statx,     sys_select,     sys__newselect, sys_pselect6,
     };
     uint32_t i;
 
