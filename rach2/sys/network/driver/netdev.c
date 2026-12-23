@@ -39,6 +39,7 @@
 #include "../../lib/krandom.h"
 #include "../../mm/kheap.h"
 #include "../../pci.h"
+#include "../../proc/percpu.h"
 #include "../../timer.h"
 #include "../../udelay.h"
 #include "../../vfio/vfio.h"
@@ -140,7 +141,7 @@ static int loopback_tx(void *dev, const uint8_t *data, uint16_t len)
 
 static const struct netdev_ops loopback_ops = {"loopback", 0, loopback_tx, 0, 0, 0, 0, 0, 0};
 
-void netdev_loopback_init(struct netdev *nd, int index)
+void netdev_loopback_init(struct netdev *nd, int index, union netdev_lo_cpu *cpus)
 {
     k_memset(nd, 0, sizeof(*nd));
     nd->ops = &loopback_ops;
@@ -150,7 +151,33 @@ void netdev_loopback_init(struct netdev *nd, int index)
     nd->pci_key = -1;
     nd->loopback = 1;
     nd->mtu = NETDEV_LOOPBACK_MTU;
+    nd->lo_cpus = cpus;
 }
+
+void netdev_stats_read(const struct netdev *nd, struct netdev_stats *out)
+{
+    uint32_t flags = net_lock();
+    int cpu;
+
+    out->rx_packets = nd->rx_packets;
+    out->rx_bytes = nd->rx_bytes;
+    out->rx_errors = nd->rx_errors;
+    out->rx_dropped = nd->rx_dropped;
+    out->tx_packets = nd->tx_packets;
+    out->tx_bytes = nd->tx_bytes;
+    out->tx_dropped = nd->tx_dropped;
+    for (cpu = 0; nd->lo_cpus && cpu < NR_CPUS; cpu++) {
+        out->rx_packets += nd->lo_cpus[cpu].n.packets;
+        out->rx_bytes += nd->lo_cpus[cpu].n.bytes;
+        out->rx_dropped += nd->lo_cpus[cpu].n.dropped;
+        out->tx_packets += nd->lo_cpus[cpu].n.packets;
+        out->tx_bytes += nd->lo_cpus[cpu].n.bytes;
+    }
+    net_unlock(flags);
+}
+
+/* The counts of the machine's `lo`. */
+static union netdev_lo_cpu lo_cpus[NR_CPUS] __attribute__((aligned(64)));
 
 /** Put `lo` after the cards the probe brought up. Its index is 1, as on Linux,
  * where systemd and others name it by that number. */
@@ -158,7 +185,7 @@ static void loopback_up(void)
 {
     struct netdev *nd = &ifaces[niface];
 
-    netdev_loopback_init(nd, NETDEV_LOOPBACK_INDEX);
+    netdev_loopback_init(nd, NETDEV_LOOPBACK_INDEX, lo_cpus);
     nd->ip = 0x7F000001u;
     nd->mask = 0xFF000000u;
     if (netdev_addr6_room(nd, 1)) {

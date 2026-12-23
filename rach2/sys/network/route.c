@@ -45,11 +45,6 @@ struct added_rt {
 static struct added_rt *added;
 static int added_room, added_used;
 
-/* The lookups the stack made and those that found no route, which
- * /proc/net/stat/rt_cache reports. */
-uint32_t netdev_route_lookups;
-uint32_t netdev_route_misses;
-
 /** A free entry of the added routes, made by doubling the array when every
  * entry is taken; -1 when the heap has no room. Call under net_lock. */
 static int added_free(void)
@@ -435,7 +430,7 @@ static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifi
     struct netdev *out = 0;
     uint8_t to[4];
 
-    netdev_route_lookups++;
+    net_mib.route_lookups++;
     to[0] = (uint8_t)(dst >> 24);
     to[1] = (uint8_t)(dst >> 16);
     to[2] = (uint8_t)(dst >> 8);
@@ -477,7 +472,7 @@ static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifi
         out = 0;
     }
     if (!out) {
-        netdev_route_misses++;
+        net_mib.route_misses++;
         return 0;
     }
     best->src = best->prefsrc ? best->prefsrc : netdev_source(out, best->gw, best->scope);
@@ -495,7 +490,7 @@ struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t 
     uint8_t to[4], from[4];
     int rc;
 
-    netdev_route_lookups++;
+    net_mib.route_lookups++;
     k_memset(best, 0, sizeof(*best));
     to[0] = (uint8_t)(dst >> 24);
     to[1] = (uint8_t)(dst >> 16);
@@ -532,7 +527,7 @@ struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t 
                                         : NETDEV_RTN_BLACKHOLE;
     }
     if (!out) {
-        netdev_route_misses++;
+        net_mib.route_misses++;
     }
     net_unlock(flags);
     return out;

@@ -25,7 +25,18 @@
 #include "../../proc/percpu.h"
 #include "../../mm/kheap.h"
 
-struct net_mib6 net_mib6;
+union net_mib6_cpu net_mib6_cpus[NR_CPUS] __attribute__((aligned(64)));
+
+void net_mib6_read(struct net_counts6 *sum)
+{
+    int cpu;
+
+    k_memset(sum, 0, sizeof(*sum));
+    for (cpu = 0; cpu < NR_CPUS; cpu++) {
+        net_counts_add((uint32_t *)sum, (const uint32_t *)&net_mib6_cpus[cpu].mib,
+                       sizeof(*sum) / sizeof(uint32_t));
+    }
+}
 
 /** The scope of RFC 6724 of a Linux scope number: a larger number is a
  * wider scope. */
@@ -269,8 +280,6 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     ip6_input(nd, data, len, 0);
 }
-
-int ip6_rx_link;
 
 void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len)
 {

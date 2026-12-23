@@ -219,7 +219,7 @@ struct sock_dgq {
  * Append a copy of the `len` bytes at `data` to `q`, with the record
  * `meta`'s fields beside it, under the budget `rcvbuf`. Returns the record
  * queued, or NULL when the budget is spent or there is no memory, which
- * drops the datagram. Called with interrupts off.
+ * drops the datagram. The caller has the queue, and interrupts off.
  */
 struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
                                 const uint8_t *data, uint32_t len);
@@ -228,16 +228,16 @@ struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct soc
 #define SOCK_DGRAM_DATA(d) ((uint8_t *)((d) + 1))
 
 /** Unlink the oldest datagram of `q` and return it for the caller to free
- * with `kfree`, or NULL when `q` is empty. Called under `net_lock`. */
+ * with `kfree`, or NULL when `q` is empty. The caller has the queue: the
+ * socket's `rx_lock`, or the stack to itself. */
 struct sock_dgram *sock_dgq_pop(struct sock_dgq *q);
 
-/** Free every datagram of `q` and leave it empty. Called under
- * `net_lock`. */
+/** Free every datagram of `q` and leave it empty. The caller has the queue. */
 void sock_dgq_flush(struct sock_dgq *q);
 
 /** Copy up to `len` bytes of the oldest datagram of `q`, from `offset`
  * bytes into it: the count copied, 0 at or past its end or for a negative
- * `len`, or -1 when `q` is empty. Called under `net_lock`. */
+ * `len`, or -1 when `q` is empty. The caller has the queue. */
 int sock_dgq_peek(const struct sock_dgq *q, uint32_t offset, uint8_t *buf, int len);
 
 struct cgroup;       /* defined in ../../proc/cgroup */
@@ -255,7 +255,8 @@ typedef struct socket {
     /* A stream's guards the members below that a call or a segment changes,
      * and the control block, `tcb`; not the list's, the counts' or those
      * `accept_lock` guards. A datagram, raw or packet socket's orders its
-     * calls, and what an arrival reads or writes of one is `net_lock`'s. */
+     * calls; what an arrival reads of one changes in a `net_lock` bracket, and
+     * what it writes has `rx_lock`. */
     struct sock_lock lock;
     /* Who uses the socket: its descriptors, a call that sleeps on it, and a
      * listener's queue before accept (`socket_ref`). With the last the socket
@@ -425,9 +426,14 @@ typedef struct socket {
     uint32_t inode;
     uint32_t uid;
 
-    /* The UDP receive queue (`sock_dgq`); a raw or packet socket keeps its
-     * own beside its registration, under the same budget. `rcvbuf` is
-     * SO_RCVBUF, the bytes a datagram socket's queue may hold. */
+    /* What an arrival and a call both change of a datagram, raw or packet
+     * socket, `rq`, `errq`, `so_error` and `drops`, as Linux's
+     * sk_receive_queue.lock guards its queue. Only whoever has the stack to
+     * itself (net.h) may go without. It comes after every lock of a table,
+     * and only the heap's are taken under it. */
+    struct spinlock rx_lock;
+    /* The queue of received datagrams (`sock_dgq`). `rcvbuf` is SO_RCVBUF,
+     * the bytes it may hold. */
     struct sock_dgq rq;
     struct sock_dgq errq; /* ICMP errors about sent datagrams */
     uint8_t recverr;      /* SOCK_ERR_V4 and SOCK_ERR_V6 */
