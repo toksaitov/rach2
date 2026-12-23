@@ -2092,11 +2092,11 @@ Setting the clock moves it by the size of the step.
 .It Li processes
 Processes created since boot.
 .It Li process_pid_steps , process_uid_steps , process_timer_steps
-Entries examined by the process pid index, real-user counts and active timer
-list since boot, modulo 2^32.
-Untimed blocked threads are absent from the timer list.
+Entries examined by the process pid index, real-user counts and list of real
+alarms since boot, modulo 2^32.
+Blocked threads are absent from the list, since each has a timer of its own.
 .It Li process_timer_passes
-Passes over the active timer list since boot, modulo 2^32.
+Passes over the list of real alarms since boot, modulo 2^32.
 .It Li timer_passes_late
 Timer passes since boot that a processor other than the boot processor made
 because the boot processor's tick had not made one over two of its own
