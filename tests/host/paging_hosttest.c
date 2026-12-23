@@ -1578,6 +1578,7 @@ uint32_t bkl_hold_us(void)
  */
 static void give_way_rows(void)
 {
+    const uint32_t user = HARD_MEMORY_LIMIT / MMU_TABLE_SPAN; /* the first table of user space */
     page_dir_t *dir = calloc(1, sizeof(*dir));
     uint32_t i;
 
@@ -1586,7 +1587,9 @@ static void give_way_rows(void)
     }
     give_ways = 0;
     free_user_pages(dir);
-    check(give_ways == 1000u, "freeing the pages of 1,000 tables gives way after each table");
+    check(give_ways == 1000u - user,
+          "freeing the pages of 1,000 tables gives way after each of user "
+          "space's");
     give_ways = 0;
     free_page_directory(dir);
     check(give_ways == 1u, "freeing 1,000 tables gives way once, after the 512th");
