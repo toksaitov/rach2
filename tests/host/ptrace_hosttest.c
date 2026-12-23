@@ -591,12 +591,6 @@ void mutex_unlock(struct mutex *m)
 /** Make `tgid` the tracer of `p`; the model keeps no index. */
 void proc_set_tracer(process_t *p, uint32_t tgid)
 {
-    p->tracer = tgid;
-}
-
-/** `proc_set_tracer` under the list lock. */
-void proc_set_tracer_locked(process_t *p, uint32_t tgid)
-{
     check(listed, "the tracing link goes under the list lock");
     p->tracer = tgid;
 }

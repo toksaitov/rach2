@@ -83,7 +83,7 @@ static struct process *alloc_process_fork(const struct process *parent, int thre
 static void free_process(struct process *proc);
 static void proc_unlist(struct process *p);
 static void proc_free_parts(struct process *p);
-static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
+static void proc_set_tracer(struct process *p, uint32_t tgid);
 static struct process *get_process(uint32_t pid);
 static void reparent_children(uint32_t dead_pid);
 static void proc_set_comm(struct process *p, const char *path);
