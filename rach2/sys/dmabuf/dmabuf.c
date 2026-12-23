@@ -270,6 +270,7 @@ struct dma_buf *dma_buf_export(uint64_t size, const struct dma_buf_ops *ops, voi
     spin_unlock_irqrestore(&ino_lock, flags);
     b->ops = ops;
     b->priv = priv;
+    spin_lock_init(&b->name_lock, "dma_buf_name");
     b->resv = resv ? resv : &b->own;
     if (!resv)
         dma_resv_init(&b->own);
@@ -305,37 +306,58 @@ static struct dma_fence *buf_poll_add_cb(struct dma_fence *snapshot, struct dma_
     return NULL;
 }
 
-/** Poll snapshots of the reservation, arming a callback before sleeping. */
+/**
+ * Whether the work that a read of `b`, or with `write` a write, waits for
+ * is done, with the reservation's lock held: 1; 0 with a callback armed
+ * that wakes the queue; or -ENOMEM. The callback is one for all pollers,
+ * so it stays where an earlier poll armed it while that fence is pending,
+ * before which the buffer cannot be ready, as Linux's dma_buf_poll leaves
+ * one that is `active` (dma-buf.c:312-379 of 6.18.67). One taken off a
+ * fence that has signalled, before its turn came, owes the others a wake.
+ */
+static int buf_poll_done(struct dma_buf *b, int write)
+{
+    struct dma_fence **at = &b->poll_fences[write], *f;
+    struct dma_buf_poll_cb *cb = &b->poll_cb[write];
+    lockdep_assert_held(&b->resv->lock);
+    if (*at && !dma_fence_is_signaled(*at))
+        return 0;
+    if (dma_fence_remove_callback(*at, &cb->cb))
+        wq_wake_all(&b->wq);
+    dma_fence_put(*at);
+    *at = NULL;
+    f = dma_resv_snapshot_locked(b->resv, write);
+    if (!f)
+        return -ENOMEM;
+    cb->buf = b;
+    *at = buf_poll_add_cb(f, cb);
+    dma_fence_put(f);
+    return !*at;
+}
+
+/** Poll the reservation under its lock, which orders the polls of one
+ * buffer, as Linux's dma_buf_poll holds it. It may sleep in the take. */
 static short buf_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct dma_buf *b = e->priv;
-    struct dma_fence *f;
     short mask = 0;
-    int i;
+    int i, done;
     if (wq)
         *wq = &b->wq;
+    dma_resv_lock(b->resv);
     for (i = 0; i < 2; i++) {
         if (!(events & (i ? 4 : 1)))
             continue;
-        f = dma_resv_snapshot(b->resv, i);
-        if (!f) {
-            mask |= 8;
-            continue;
-        }
-        dma_fence_remove_callback(b->poll_fences[i], &b->poll_cb[i].cb);
-        dma_fence_put(b->poll_fences[i]);
-        b->poll_cb[i].buf = b;
-        b->poll_fences[i] = buf_poll_add_cb(f, &b->poll_cb[i]);
-        dma_fence_put(f);
-        if (!b->poll_fences[i])
-            mask |= i ? 4 : 1;
+        done = buf_poll_done(b, i);
+        if (done)
+            mask |= done < 0 ? 8 : i ? 4 : 1;
     }
+    dma_resv_unlock(b->resv);
     return mask;
 }
 
 /** Permit only Linux's dma-buf size query and rewind, from the size, which
- * does not change, so without the big lock (FILE_OPS_SEEK_UNLOCKED), as
- * Linux's dma_buf_llseek takes none (drivers/dma-buf/dma-buf.c:168-191). */
+ * does not change. */
 static int64_t buf_seek(fd_entry_t *e, int64_t offset, int whence)
 {
     struct dma_buf *b = e->priv;
@@ -382,6 +404,39 @@ static int32_t buf_sync(struct dma_buf *b, uint64_t flags)
     return rc;
 }
 
+/** Give the buffer the string at the user address `arg` as its name, which
+ * keeps the old one on an error, as Linux's dma_buf_set_name: 0, -EFAULT,
+ * or -EINVAL for one with no NUL in its first DMA_BUF_NAME_LEN bytes, as
+ * strndup_user. */
+static int32_t buf_set_name(struct dma_buf *b, uintptr_t arg)
+{
+    char name[DMA_BUF_NAME_LEN];
+    uint32_t i, flags;
+    k_memset(name, 0, sizeof(name));
+    for (i = 0; i < sizeof(name); i++) {
+        if (arg + i < arg || copy_from_user(&name[i], (void __user *)(arg + i), 1))
+            return -EFAULT;
+        if (name[i] == '\0') {
+            flags = spin_lock_irqsave(&b->name_lock);
+            k_memcpy(b->name, name, sizeof(name));
+            b->named = 1;
+            spin_unlock_irqrestore(&b->name_lock, flags);
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+int dma_buf_name(struct dma_buf *b, char *name)
+{
+    uint32_t flags = spin_lock_irqsave(&b->name_lock);
+    int named = b->named;
+    if (named)
+        k_memcpy(name, b->name, sizeof(b->name));
+    spin_unlock_irqrestore(&b->name_lock, flags);
+    return named;
+}
+
 /** Check sync-file import or export access flags. */
 static int valid_access(uint32_t flags)
 {
@@ -396,22 +451,8 @@ static int32_t buf_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     struct dma_buf_export_sync_file data;
     struct dma_fence *f;
     int32_t rc;
-    if (request == DMA_BUF_SET_NAME_A || request == DMA_BUF_SET_NAME_B) {
-        char name[DMA_BUF_NAME_LEN];
-        uint32_t i;
-
-        k_memset(name, 0, sizeof(name));
-        for (i = 0; i < sizeof(name); i++) {
-            if (arg + i < arg || copy_from_user(&name[i], (void __user *)(arg + i), 1))
-                return -EFAULT;
-            if (name[i] == '\0') {
-                k_memcpy(b->name, name, sizeof(name));
-                b->named = 1;
-                return 0;
-            }
-        }
-        return -EINVAL; /* Linux's strndup_user */
-    }
+    if (request == DMA_BUF_SET_NAME_A || request == DMA_BUF_SET_NAME_B)
+        return buf_set_name(b, arg);
     if (request == DMA_BUF_IOCTL_SYNC) {
         if (copy_from_user(&sync, (void __user *)arg, sizeof(sync)))
             return -EFAULT;
@@ -448,8 +489,11 @@ static void buf_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
+/* Without the big lock: the reservation has its own, the name another, the
+ * references are atomic and the rest does not change. An exporter's
+ * `cpu_access` and `release` take what they need (drm_prime.c). */
 static const struct file_ops buf_ops = {NULL,      NULL,     buf_poll, buf_ioctl,
-                                        buf_close, buf_mmap, buf_seek, FILE_OPS_SEEK_UNLOCKED};
+                                        buf_close, buf_mmap, buf_seek, FILE_OPS_UNLOCKED};
 
 /** Identify dma-bufs by their operations, including duplicated descriptors. */
 int is_dma_buf_file(const fd_entry_t *e)

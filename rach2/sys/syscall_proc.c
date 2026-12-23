@@ -5707,9 +5707,9 @@ void signal_force(process_t *target, int signo, const struct k_siginfo *info)
     signal_post_thread(target, signo, info);
 }
 
-/** The signals pending for the current thread and its process. Called on
- * the thread's stack with the big lock held. Read with interrupts off, since
- * a 64-bit read is two loads on i686. */
+/** The signals pending for the current thread and its process, read on the
+ * thread's stack under the signal state's lock, since a 64-bit read is two
+ * loads on i686, with or without the big lock. */
 static uint64_t sig_pending_now(void)
 {
     uint32_t flags = sig_irq_save();
@@ -7397,19 +7397,55 @@ long signal_timedwait(unsigned long setsize, uintptr_t uset, uintptr_t uinfo, ui
 #define SFD_NONBLOCK 04000
 #define SFD_CLOEXEC  02000000
 
-/* A signalfd: the signals its reads take. */
+/* A signalfd: the signals its reads take, which signalfd(2) may change
+ * while other threads read and poll it, under the signal state's lock. */
 struct sigfd {
     struct anon_obj anon;
     uint64_t mask;
 };
 
+/** The signals of the mask of `sf` that are pending for the current thread
+ * or its process, the mask and the pending sets read in one hold of the
+ * signal state's lock, as Linux's signalfd_poll reads them under
+ * `sighand->siglock` (fs/signalfd.c:71-76 of 6.18). */
+static uint64_t sigfd_pending(const struct sigfd *sf)
+{
+    uint32_t flags = sig_irq_save();
+    uint64_t hit = sig_pending_now() & sf->mask;
+
+    sig_irq_restore(flags);
+    return hit;
+}
+
 /** Whether a signal of the signalfd `arg`'s mask is pending for the current
  * thread or its process: the end of a signalfd read's wait. */
 static int sigfd_ready(void *arg)
 {
-    const struct sigfd *sf = (const struct sigfd *)arg;
+    return sigfd_pending((const struct sigfd *)arg) != 0;
+}
 
-    return (sig_pending_now() & sf->mask) != 0;
+/** Take a signal of the mask of `sf` into `*info`: its number, or 0 when
+ * none is pending. The look comes first without the big lock, which only the
+ * taking needs: a POSIX timer's signal rearms its timer under `timer_lock`
+ * (`sig_dequeue`), which only a holder of the big lock may take under
+ * `sig_lock`. Another thread may take the signal between the two, so the
+ * second look decides, in one hold with the taking. */
+static int sigfd_take(const struct sigfd *sf, struct k_siginfo *info)
+{
+    uint32_t flags;
+    uint64_t hit;
+    int signo;
+
+    if (sigfd_pending(sf) == 0) {
+        return 0;
+    }
+    bkl_enter();
+    flags = sig_irq_save();
+    hit = sigfd_pending(sf);
+    signo = hit ? sig_dequeue(hit, info) : 0;
+    sig_irq_restore(flags);
+    bkl_exit();
+    return signo;
 }
 
 /**
@@ -7423,7 +7459,8 @@ static int sigfd_ready(void *arg)
  * is: a signal of the mask that the thread blocks goes to another thread
  * that does not block it, or ends the process, as on Linux; only one that
  * no thread takes is left for the read. EINVAL for a buffer shorter than a
- * record, EFAULT when no record could be copied.
+ * record, EFAULT when no record could be copied. Runs without the big lock
+ * but for the taking of a signal (`sigfd_take`).
  */
 static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -7436,25 +7473,23 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
     }
     while (done + sizeof(one) <= count) {
         struct k_siginfo info;
-        uint64_t hit = sig_pending_now() & sf->mask;
-        int32_t signo;
+        int signo = sigfd_take(sf, &info);
+        int rc;
 
-        if (hit) {
-            signo = sig_dequeue(hit, &info);
-        } else if (done > 0) {
-            break;
-        } else if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
-            return -EAGAIN;
-        } else {
-            int rc =
-                wq_wait_event_as(&current_proc->tg->sigfd, sigfd_ready, sf, "signalfd_dequeue");
-
+        if (signo == 0) {
+            if (done > 0) {
+                break;
+            }
+            if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
+                return -EAGAIN;
+            }
+            rc = wq_wait_event_as(&current_proc->tg->sigfd, sigfd_ready, sf, "signalfd_dequeue");
             if (rc < 0) {
                 return rc;
             }
             continue;
         }
-        signalfd_fill_siginfo(one, (int)signo, &info);
+        signalfd_fill_siginfo(one, signo, &info);
         if (copy_to_user((void __user *)(buf + done), one, sizeof(one)) != 0) {
             return done > 0 ? (int32_t)done : -EFAULT;
         }
@@ -7464,9 +7499,9 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 }
 
 /** Readable while a signal of the mask is pending for the poller; its queue
- * is the poller's process's signalfd queue, which every signal sent wakes,
- * as Linux 6.12.115's `signalfd_poll` waits on `signalfd_wqh`
- * (fs/signalfd.c:51-65). */
+ * is the poller's process's signalfd queue, which every signal sent and
+ * every change of a mask wakes, as Linux 6.12.115's `signalfd_poll` waits on
+ * `signalfd_wqh` (fs/signalfd.c:51-65). Runs without the big lock. */
 static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct sigfd *sf = (struct sigfd *)e->priv;
@@ -7474,24 +7509,31 @@ static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (wq) {
         *wq = &current_proc->tg->sigfd;
     }
-    return (short)((sig_pending_now() & sf->mask) ? (events & POLLIN) : 0);
+    return (short)(sigfd_pending(sf) ? (events & POLLIN) : 0);
 }
 
-/** Free the signalfd's record when its last descriptor closes. */
+/** Free the signalfd's record when its last descriptor closes, without the
+ * big lock: no call is on it any more, since a call holds its descriptor
+ * (`fd_get`), and an epoll registration of it is gone (`epoll_release_file`).
+ * The queue its pollers wait on is their process's, not the record's. */
 static void sigfd_close(fd_entry_t *e)
 {
     kfree(e->priv);
     e->priv = NULL;
 }
 
-static const struct file_ops sigfd_ops = {sigfd_read,  NULL, sigfd_poll, NULL,
-                                          sigfd_close, NULL, NULL,       0};
+static const struct file_ops sigfd_ops = {
+    sigfd_read,  NULL, sigfd_poll, NULL,
+    sigfd_close, NULL, NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 /**
  * signalfd and signalfd4 take -1 for a new signalfd or the descriptor of one to
  * change, the mask and its size, which must be 8, and for signalfd4 the flags
  * SFD_NONBLOCK and SFD_CLOEXEC. SIGKILL and SIGSTOP are left out of the mask,
- * as Linux leaves them. Returns the descriptor, or -EINVAL for another size,
+ * as Linux leaves them. A change wakes the process's readers and pollers of
+ * signalfds, since a signal of the new mask may be pending already, as
+ * Linux's do_signalfd4 does (fs/signalfd.c:312-316 of 6.18). Runs without
+ * the big lock. Returns the descriptor, or -EINVAL for another size,
  * an unknown flag or an open descriptor that is not a signalfd, -EBADF for a
  * descriptor that is not open, -EFAULT, -ENOMEM, or `fd_alloc`'s error.
  */
@@ -7501,6 +7543,7 @@ static int32_t signalfd_common(isr_params_t *params, uint32_t flags)
     uint64_t mask;
     struct sigfd *sf;
     fd_entry_t *e;
+    uint32_t irq;
 
     if (SC_ARG(params, 2) != sizeof(mask) || (flags & ~(uint32_t)(SFD_NONBLOCK | SFD_CLOEXEC))) {
         return -EINVAL;
@@ -7517,7 +7560,10 @@ static int32_t signalfd_common(isr_params_t *params, uint32_t flags)
         if (e->ops != &sigfd_ops) {
             return -EINVAL;
         }
+        irq = sig_irq_save();
         ((struct sigfd *)e->priv)->mask = mask;
+        sig_irq_restore(irq);
+        wq_wake(&current_proc->tg->sigfd, WQ_DATA);
         return fd;
     }
     sf = kzalloc(sizeof(*sf));
