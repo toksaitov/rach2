@@ -94,7 +94,8 @@ void platform_firmware_start(void);
 
 /**
  * Register the platform's devices of each processor, on a PC its
- * /dev/cpu/N/msr (arch/x86/msrdev.h), once every processor has started.
+ * /dev/cpu/N/msr (arch/x86/msrdev.h) and cpufreq directory in /sys
+ * (arch/x86/cpufreq.h), once every processor has started.
  */
 void platform_cpus_started(void);
 

@@ -26,6 +26,10 @@
  * NUL; its length. */
 uint32_t cpuinfo_text(char *out, uint32_t cap, int cpu);
 
+/** The TSC's rate in kHz, as Linux's tsc_khz, or 0 when the kernel has none
+ * (`tsc_counts_per_tick`, pit.h). */
+uint32_t cpuinfo_tsc_khz(void);
+
 /* Where a processor sits: each number counts from 0 within the next level
  * up, as Linux's physical_package_id, core_id and the thread's place. */
 struct cpu_place {
