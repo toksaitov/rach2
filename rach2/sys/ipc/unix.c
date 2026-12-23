@@ -943,10 +943,11 @@ static struct unix_msg *msg_alloc(uint32_t len)
 
 /** Note that the search under way found the socket `s` alive, and put it on
  * the list `*work` of those whose messages it has yet to look at; nothing
- * when it was noted before. */
+ * when it was noted before, or when an earlier search took it: `found` has it
+ * on the list of that one's call, and what it alone leads to is dead too. */
 static void enliven(struct unix_sock *s, struct unix_sock **work)
 {
-    if (s->alive != search) {
+    if (s->alive != search && !s->taken) {
         s->alive = search;
         s->found = *work;
         *work = s;
