@@ -14,6 +14,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh arm KERNEL`, then a restart | has that one start be of KERNEL, a file of the directory, which GRUB reads from the data partition |
 | `sh run.sh disarm` | puts the boot menu back, and the whole boot partition after a KERNEL |
 | `sh run.sh warm` | starts each once without a count, then three times |
+| `sh run.sh own firefox idea` | starts each once, then three times with the processors' own counters running (`cycles.c`) |
 | `sh run.sh counting firefox code` | eight starts each, with and without the counting in turn |
 | `sh run.sh unwatched steam` | four starts, the last three with the profile alone, with the samples of the waits too, and with the profile alone |
 | `sh run.sh same` | starts Firefox and Chromium four times each, every time from one copy of their profiles, which the first run keeps in `profiles/`, so that two kernels compare although a profile is used between them |
@@ -24,6 +25,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh ahead.sh free`, `sh ahead.sh short` | compares the starts with and without the reading ahead of `nix/read-ahead`, whose files are in `ahead/`, with memory free and with 3 GiB of it free |
 | `python3 login.py click chromium`, `beside`, `memory` | logs the account in with the service `rach2-read-ahead` and without it, and starts a program right after the login, while the service reads, or before it with little memory free |
 | `python3 login.py trace chromium READER`, `pair chromium READER` | runs a build of the reader by hand after a login, alone and beside the program, or beside it and with no reader by turns |
+| `python3 own.py out` | prints what the counters of `run.sh own` say of the programs' own code and the kernel's |
 | `python3 table.py -s SYMBOLS` | prints the tables, with the kernel's functions named from `nm -n` of the kernel |
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |

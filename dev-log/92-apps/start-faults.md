@@ -565,3 +565,61 @@ One difference in inotify came up on the way. When a file and its directory are 
 ### What was checked
 
 The program ran every row on both kernels, and the counts are from the scratch build, all on x86-64 under QEMU on WSL. Its times vary with the host's load, and the counts do not. Not measured: the LENOVO, i686, a 6.12 kernel, and what the 8192 entries of the name cache cost a longer session. No suite and no review ran.
+
+## The faults of six programs and the kernel's own translations
+
+Issue #6898 compares the six starts of [start-profile.md](start-profile.md) with Linux's on the LENOVO, warm, the middle of three. Both kernels take about as many faults; each of Rach2's costs more. Zeroing and copying a page take the same time on both. Seconds of the processors:
+
+| | Faults | Rach2 | Linux | Own code, Rach2 | Own code, Linux |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Steam | 387,000 | 1.63 to 1.78 | 0.99 | 8.7 | 8.0 |
+| VS Code | 700,000 | 1.29 | 0.91 | equal | |
+| IDEA | 220,000 | 1.0 | 0.66 | 33.6 | 31.2 |
+| Firefox | 122,000 | 0.62 | 0.33 | 3.9 | 3.5 |
+| Chromium | 80,000 | 0.48 | 0.27 | equal | |
+| Blender | 54,000 | 0.25 | 0.16 | equal | |
+
+### Four repairs of the faults
+
+They are on `later/fault-time-rates`, db6880e5a on 59faf49c1, and change nothing that is written to a disk.
+
+* 2fadd07ba maps the up to sixteen pages in memory around a read fault as one run, with one hold of the frame lock, the record pool's and the page lists', as Linux's `set_pte_range` does. Each page took all three before.
+* 1ba54761b gives a store to a missing page of a private file mapping its copy at once, as Linux's `do_cow_fault` does. The file's page was mapped first and replaced after, which interrupted every processor the program ran on.
+* 22acc0048 charges a frame to its memory cgroup without the scheduler's lock.
+* db6880e5a maps up to sixteen pages around a read fault of a tmpfs or memfd file, a System V segment or shared anonymous memory too, as Linux's shmem has `filemap_map_pages` do.
+
+`start-faults/start-kinds.c` times each kind of fault, alone and beside threads that switch and make calls. Nanoseconds a page in a guest of four processors, the middle of three boots by turns, ae3562d5b and then the four repairs on it:
+
+| | Alone, before | Alone, after | Beside, before | Beside, after |
+| --- | ---: | ---: | ---: | ---: |
+| File, first read | 359 | 216 | 395 | 228 |
+| File, read again | 117 | 84 | 109 | 84 |
+| Private file, store | 1203 | 828 | 16021 | 902 |
+| New anonymous memory | 691 | 570 | 848 | 586 |
+| Shared memory, read | 522 | 80 | 596 | 86 |
+| Shared memory, store | 800 | 682 | 922 | 719 |
+
+`start-faults/missing-pages.c` checks what these paths leave in the pages, 19 rows.
+
+### The kernel's own translations
+
+Rach2 dropped every translation at each load of CR3, the kernel's own among them, and mapped the 4.4 MB of its code in pages of 4 KiB. Linux keeps the kernel's and maps its code in pages of 2 MiB. `later/kernel-pages`, on db6880e5a, has the two changes apart:
+
+* 6e14fcda0 makes the kernel's image, its heap and the direct map global pages. A flush of more than 33 kernel pages, which reloaded CR3, now turns CR4.PGE off and on.
+* 50026bdbe starts the kernel's text at 2 MiB and maps each 2 MiB that the text or the data fills with one large page.
+
+`start-faults/switch-cost.c`, microseconds a round in the same guest, the middle of three boots by turns:
+
+| | db6880e5a | 6e14fcda0 | 50026bdbe |
+| --- | ---: | ---: | ---: |
+| Two programs pass a byte to and fro | 2.87 | 2.32 | 2.65 |
+| The same, each reads 256 of its pages in its turn | 3.84 | 3.31 | 3.51 |
+| `open`, `fstat`, `pread`, `close`, `stat` | 4.13 | 4.11 | 4.50 |
+
+The large pages lose in this guest. By trying each alone, it is the text's and not the data's. The cause is not found: it is not a flush of single pages that a broken large page would turn into a whole one, since these calls make none. The guest's memory goes through two hypervisors, and its processor, a Ryzen 7950X3D, has more places for translations than the LENOVO's i3-4030U, so the LENOVO decides.
+
+A processor that kept a global translation too long would read another's page. `start-faults/heap-cross.c` has two pairs of processors pass datagrams of 9 to 40 pages, which the kernel keeps in runs of heap pages that it unmaps and maps again: 700,000 datagrams, none wrong. On a kernel whose full flush keeps the global pages it finds 176 wrong words.
+
+### What was checked
+
+Both kernels link at each commit, on i686 and x86-64. `missing-pages` passed at db6880e5a, 6e14fcda0 and 50026bdbe on x86-64, on i686 at the four repairs on ae3562d5b and at the global pages; `heap-cross` at 6e14fcda0 and 50026bdbe. TinyCC links 50026bdbe's layout, and that kernel boots. `cowregrant`, `forkro`, `mapmusl`, `ipcmusl`, `memfdmusl`, `truncmusl`, `smptlbmusl`, `privatefilemusl`, `protectprobe` and two cases of the memory cgroup passed on both architectures at the four repairs on ae3562d5b. Not checked: memory running short on these kernels, a virtual machine under them, a restart of the LENOVO from them. No suite and no review ran.
