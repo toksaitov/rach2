@@ -50,12 +50,16 @@
 /* The bytes read between two looks at the free memory. */
 #define MEMORY_STEP (1024u * 1024u)
 
+/* How long after its start the program goes on. */
+#define LIMIT_MS 120000u
+
 struct reader {
     uint64_t seen;   /* the sectors transferred at the last look */
     uint64_t others; /* those of others since the last quiet time */
     uint64_t bytes;  /* read from files since the start */
     uint64_t looked; /* `bytes` at the last look at the memory */
     uint64_t at;     /* when it last looked, in now_ms */
+    uint64_t end;    /* when it stops, in now_ms */
     uint64_t map;    /* the last block of the file's map in use, by map_block */
     unsigned files;
     unsigned changed; /* files left out, gone or of another size */
@@ -149,7 +153,7 @@ static int memory_is_plenty(void)
 /**
  * Sleep until the disks have rested from others' transfers for QUIET_MS and the
  * sleep has ended on time. Returns 0, or -1 as soon as memory is no longer
- * plenty, or -2 if the disk counts cannot be read.
+ * plenty, or -2 if the disk counts cannot be read, or -3 at the time limit.
  */
 static int wait_quiet(struct reader *r)
 {
@@ -169,6 +173,9 @@ static int wait_quiet(struct reader *r)
         if (!memory_is_plenty()) {
             return -1;
         }
+        if (r->at >= r->end) {
+            return -3;
+        }
         r->seen = disk_sectors(&busy);
         if (r->seen == UINT64_MAX) {
             return -2;
@@ -182,7 +189,7 @@ static int wait_quiet(struct reader *r)
  * Look, after a chunk, at what others do, `own` being the most sectors that
  * this program has had read since the last look: give way while they use the
  * disks or keep it waiting. Returns 0, -1 when memory is no longer plenty,
- * or -2 if the disk counts cannot be read.
+ * -2 if the disk counts cannot be read, or -3 at the time limit.
  */
 static int give_way(struct reader *r, uint64_t own)
 {
@@ -192,6 +199,9 @@ static int give_way(struct reader *r, uint64_t own)
 
     if (now == UINT64_MAX) {
         return -2;
+    }
+    if (start >= r->end) {
+        return -3;
     }
     r->seen = now;
     r->at = start;
@@ -239,8 +249,8 @@ static uint64_t map_sectors(struct reader *r, uint64_t first, uint64_t last)
 
 /**
  * Read `count` pages of `fd` from page `first`, a chunk at a time, up to
- * `size` bytes. Returns 0, 1 on a read error, -1 when memory is short,
- * or -2 if the disk counts cannot be read.
+ * `size` bytes. The disk reads the file's last page whole. Returns 0, 1 on a
+ * read error, or what give_way returned when that is not 0.
  */
 static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count, uint64_t size)
 {
@@ -257,7 +267,8 @@ static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count, ui
 
     while (at < end) {
         size_t want = end - at < CHUNK ? (size_t)(end - at) : CHUNK;
-        uint64_t own = want / SECTOR + map_sectors(r, at / PAGE, (at + want - 1) / PAGE);
+        uint64_t own = (want + PAGE - 1) / PAGE * (PAGE / SECTOR) +
+                       map_sectors(r, at / PAGE, (at + want - 1) / PAGE);
         ssize_t got = pread(fd, buffer, want, (off_t)at);
         int rc;
 
@@ -305,8 +316,8 @@ static int open_file(const char *path)
 /**
  * Read the runs `runs` of the file `path`, whose size must be `size`. The
  * file's readahead is off, so that the disk reads what is asked alone.
- * Returns 0, -1 when memory is no longer plenty, or -2 if the disk counts
- * cannot be read.
+ * Returns 0, -1 when memory is no longer plenty, -2 if the disk counts cannot
+ * be read, or -3 at the time limit.
  */
 static int read_file(struct reader *r, const char *path, uint64_t size, char *runs)
 {
@@ -359,7 +370,7 @@ static int read_file(struct reader *r, const char *path, uint64_t size, char *ru
 /**
  * Read what the list `path` names and say what it was. Returns 0, 1 when the
  * list cannot be read or a file read fails, -1 when memory is no longer
- * plenty, or -2 if the disk counts cannot be read.
+ * plenty, -2 if the disk counts cannot be read, or -3 at the time limit.
  */
 static int read_list(struct reader *r, const char *path)
 {
@@ -432,6 +443,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    r.end = now_ms() + LIMIT_MS;
     rc = memory_is_plenty() ? wait_quiet(&r) : -1;
     for (i = 1; i < argc && rc >= 0; i++) {
         rc = read_list(&r, argv[i]);
@@ -442,6 +454,8 @@ int main(int argc, char **argv)
     } else if (rc == -2) {
         fprintf(stderr, "read-ahead: stopped: cannot read disk counts\n");
         status = 1;
+    } else if (rc == -3) {
+        fprintf(stderr, "read-ahead: stopped: two minutes have passed\n");
     }
     if (lock >= 0) {
         close(lock);

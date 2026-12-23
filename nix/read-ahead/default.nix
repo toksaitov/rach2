@@ -110,7 +110,6 @@ in
         CPUSchedulingPolicy = "idle";
         IOSchedulingClass = "idle";
         Environment = "RACH2_READ_AHEAD_LOCK=1";
-        RuntimeMaxSec = "2min";
         TimeoutStopSec = "5s";
       };
     };

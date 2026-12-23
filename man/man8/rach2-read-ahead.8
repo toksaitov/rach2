@@ -27,6 +27,8 @@ have no request in progress.
 It looks after each of its own reads.
 These counts are estimates of the other programs' transfers.
 .It
+It ends two minutes after its start, whatever it has read by then.
+.It
 It checks free memory before each file and after each MiB, and ends when
 the amount free is less than a quarter of memory.
 What it read stays in the cache, whose pages the kernel gives to whoever needs
@@ -50,8 +52,7 @@ The list may begin with a comment reporting the files left out at build time.
 The system's lists are part of the system and name files of its store and of
 the GNU root alone.
 None names a file of an account.
-The accounts' services share a lock, and a service runs for at most two minutes
-before systemd stops it.
+The accounts' services share a lock, and one that finds it taken ends at once.
 .Sh CONFIGURATION
 In
 .Pa /etc/nixos/configuration.nix ,
@@ -60,7 +61,8 @@ In
 .Pp
 turns the service off at the next switch.
 .Sh EXIT STATUS
-0 when the lists were read, or the memory ended the reading; 1 when a list,
+0 when the lists were read, or the memory or the two minutes ended the reading,
+or another account's service holds the lock; 1 when a list,
 a file's data or the disk counts could not be read; 2 for a wrong usage.
 .Sh EXAMPLES
 What the last login read, and how often it gave way:
@@ -69,8 +71,10 @@ What the last login read, and how often it gave way:
 .Sh DIAGNOSTICS
 .Bl -diag
 .It read-ahead: LIST: N MiB of N files in N ms, N left out, N read errors, gave way N times for N ms
-The list was read, up to its end or until the memory was short.
+The list was read, up to its end or until the reading stopped.
 .It read-ahead: stopped: less than a quarter of the memory is free
+The rest was not read.
+.It read-ahead: stopped: two minutes have passed
 The rest was not read.
 .It read-ahead: LIST: REASON
 The list could not be opened.
