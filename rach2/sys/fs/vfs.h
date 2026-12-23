@@ -378,7 +378,7 @@ struct vfs_ops {
      * and the put has nothing else to do: 1 when it did, 0 with nothing
      * changed when the caller must `put`, under the big lock unless the
      * type sets `reads_unlocked`. A type that sets `name_cache` or has
-     * `lookup_held` has it, for the cached walk (`resolve_path`); NULL for
+     * `lookup_rcu` has it, for the cached walk (`resolve_path`); NULL for
      * any other type. */
     int (*put_unless_last)(struct vfs_mount *mnt, void *node);
     /* Copy the target of the symbolic link `node` into `buf` of `cap` bytes,

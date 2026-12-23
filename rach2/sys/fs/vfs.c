@@ -2761,23 +2761,6 @@ static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
     return !mnt->type->ns_serialised || (!(flags & VFS_WALK_LOCK) && !record);
 }
 
-/** The name `comp` in the directory `cur` for the cached walk, by the
- * type's `lookup_held` or from the name cache, whose hits `*hits` counts:
- * 0 with the node held in `*found`, -ENOENT for a name that is not there,
- * or -EAGAIN for the full walk to look it up. */
-static int cached_lookup(const struct vfs_ref *cur, const char *comp, void **found, uint32_t *hits)
-{
-    const struct vfs_ops *ops = cur->mnt->type->ops;
-    int rc;
-
-    if (ops->lookup_held) {
-        return ops->lookup_held(mount_base(cur->mnt), cur->node, comp, found);
-    }
-    rc = dcache_lookup_hit(mount_base(cur->mnt), cur->node, comp, found);
-    *hits += rc != -EAGAIN;
-    return rc;
-}
-
 /** Drop the cached walk's hold on `node` of `mnt`: the last of a type whose
  * `put` needs the big lock (`reads_unlocked`) under it, and any other
  * without. May sleep. */
