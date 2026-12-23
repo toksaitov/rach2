@@ -711,7 +711,11 @@ static int seen_add(struct walk_seen *s, uint32_t h)
 {
     struct walk_seen_name *at = &s->names[s->n];
 
+    if (s->ask != WALK_ASK_PATH) {
+        return 1;
+    }
     if (s->n == WALK_SEEN_NAMES) {
+        s->full = 1;
         return 0;
     }
     at->chain = h & chain_mask;

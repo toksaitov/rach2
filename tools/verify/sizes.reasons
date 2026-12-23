@@ -144,13 +144,8 @@ rach2/sys/fs/fatcommon.c:fat_name_units complexity 29 a parser over an external 
 rach2/sys/fs/synthfs.c:synth_classify_pid complexity 26 a dispatcher, one arm per command, read as a table
 rach2/sys/fs/synthfs.c:synth_sys_path complexity 30 a dispatcher, one arm per command, read as a table
 
-rach2/sys/fs/vfs.c:resolve_full complexity 95 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/vfs.c:resolve_full lines 347 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/vfs.c:resolve_full nesting 5 one file system operation over the on-disk format, each step a rule of the format
-rach2/sys/fs/vfs.c:resolve_full params 7 the parameters are one level's cursor in a recursive walk
-rach2/sys/fs/vfs.c:resolve_path params 7 the parameters are resolve_full's, which it passes on when the cached walk cannot finish
+rach2/sys/fs/vfs.c:resolve_path params 7 the parameters are the start, the path and its flags, the place found, the last name with its room, and the record of what the walk read
 rach2/sys/fs/vfs.c:vfs_resolve_scoped params 7 the parameters are the scope and path walked and the four things the walk gives: the node, the missing name, the real path and what it found at the end
-rach2/sys/fs/vfs.c:walk_rest_link params 7 the parameters are walk_link's six and the start of the part of the path handed over
 rach2/sys/fs/vfs.c:bind_refs params 7 the parameters are one bind's source and target, each a place and what the walk recorded of it, and the mount a recursive bind skips
 
 

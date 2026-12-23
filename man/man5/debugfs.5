@@ -726,15 +726,16 @@ counts from zero the walk events the thread PID reaches, and stops it in
 the kernel the first time it reaches EVENT, or nowhere for
 .Ql count :
 .Ql full ,
-where a walk under the big lock begins, its start and root taken;
+where a walk that may take the big lock begins, its start taken;
 .Ql unlocked ,
-where a walk without the big lock has taken its start and the walk sequence;
+where a walk that never takes the big lock has taken its start and the walk
+sequence;
 .Ql miss ,
-where such a walk gives up for the walk under the big lock;
+where such a walk gives up, and the call takes the big lock;
 .Ql lookup ,
 after a walk's lookup of a name, where a lookup that reads the disk sleeps;
 .Ql nslock ,
-where a walk that has entered a mount waits for its namespace lock;
+where a walk is about to take the namespace lock of the mount it ends on;
 .Ql restart ,
 where a walk that found the tree changed since it began starts again;
 .Ql handoff ,
@@ -762,16 +763,16 @@ where a change reaches the file system, which a test only counts: a
 creation, a removal, a rename, a truncation, a change of attributes, or
 the publication of a mount or a bind;
 .Ql dotdot ,
-where a walk under the big lock is about to take a
+where a walk that may take the big lock is about to take a
 .Ql .. ;
 .Ql follow ,
-where such a walk has read a symbolic link's target and not yet moved to
-it;
+where such a walk has read a symbolic link's absolute target and not yet
+moved to the root;
 .Ql done ,
 where such a walk has reached its end and not yet made its last check; or
 .Ql cached ,
-where a walk without the big lock has followed a symbolic link and not
-yet taken the next name.
+where a walk that never takes the big lock has followed a symbolic link and
+not yet taken the next name.
 .Ql release
 lets the stopped thread go on, as a signal does.
 .Ql begin

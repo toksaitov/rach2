@@ -115,7 +115,7 @@ struct fs_struct {
     int in_exec;
 };
 
-/* The references one full walk registers (`walk_holds` below). */
+/* The references a thread's walks register at once (`walk_holds` below). */
 #define WALK_HOLDS 8
 
 /* Policy: the pages one process's system calls may copy paths into at once
@@ -452,10 +452,10 @@ struct process {
     /* The stamp a backend's open checks before its effects, set by the
      * call around the open and NULL otherwise (`vfs_consume_still`). */
     const struct vfs_stamp *walk_consume;
-    /* The references a full walk of this thread holds while it may sleep:
-     * its start, its root and where it stands, each NULL or a pointer into
-     * the walk's frame, which a KRFFS relocation moves (`vfs_repoint`) and
-     * whose directories a removal finds in use (`vfs_walk_holds`). */
+    /* Where the walks of this thread under the big lock stand while they may
+     * sleep, each NULL or a pointer into the walk's frame, which a KRFFS
+     * relocation moves (`vfs_repoint`) and whose directories a removal finds
+     * in use (`vfs_walk_holds`). */
     struct vfs_ref *walk_holds[WALK_HOLDS];
     /* The answers of this thread's walks on a KRFFS, kept until its system
      * call ends (`struct walk_keep` in vfs.c, `vfs_walk_keeps_end`). */

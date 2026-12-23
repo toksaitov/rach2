@@ -369,7 +369,7 @@ int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
             s++;
         start->mnt = p->path_mount[i];
         start->node = p->path_node[i];
-        *rest = *s ? s : ".";
+        *rest = s;
         return 1;
     }
     return 0;

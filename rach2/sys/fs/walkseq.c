@@ -23,16 +23,20 @@ static uint64_t seq_now;
 static uint32_t seq_active;
 static wait_queue_t seq_wq;
 
-/* The sequences of the places and of the renames, each with the count of its
- * changes under way, which a change of WALK_PLACES or of WALK_RENAME moves
- * too, under `seq_lock` as well. */
+/* The sequences of the places, of the renames and of the others, each with the
+ * count of its changes under way, which a change moves too when its kind has
+ * the sequence's bit, `1 << i`, under `seq_lock` as well. */
 struct part_seq {
     uint64_t now;
     uint32_t active;
 };
 
-static struct part_seq places;
-static struct part_seq renames;
+#define PART_PLACES  0 /* WALK_PLACES's */
+#define PART_RENAMES 1 /* WALK_RENAME's */
+#define PART_OTHERS  2 /* WALK_OTHERS's */
+#define WALK_PARTS   3
+
+static struct part_seq parts[WALK_PARTS];
 
 /** The sequence `at`, read without its lock. An i686 reads its halves
  * apart, the high one again after the low one, since a store of it may come
@@ -68,12 +72,6 @@ static void seq_step(uint64_t *at)
 #endif
 }
 
-/** The sequence a change of `kind` moves beside the one, or NULL. */
-static struct part_seq *part_of(int kind)
-{
-    return kind == WALK_PLACES ? &places : kind == WALK_RENAME ? &renames : NULL;
-}
-
 /** The sequence `s` into `*now`, before what it guards is read: 1, or 0 with
  * a change under way. */
 static int part_read(const struct part_seq *s, uint64_t *now)
@@ -98,13 +96,15 @@ static int part_still(const struct part_seq *s, uint64_t now)
  * which x86 keeps in order. */
 static void seq_enter(int kind)
 {
-    struct part_seq *part = part_of(kind);
+    int i;
 
     *(volatile uint32_t *)&seq_active = seq_active + 1;
     seq_step(&seq_now);
-    if (part) {
-        *(volatile uint32_t *)&part->active = part->active + 1;
-        seq_step(&part->now);
+    for (i = 0; i < WALK_PARTS; i++) {
+        if (kind & (1 << i)) {
+            *(volatile uint32_t *)&parts[i].active = parts[i].active + 1;
+            seq_step(&parts[i].now);
+        }
     }
 }
 
@@ -124,12 +124,14 @@ static void seq_begin(int kind)
  * none under way finds the move too. */
 static void seq_end(int kind)
 {
-    struct part_seq *part = part_of(kind);
     uint32_t flags = spin_lock_irqsave(&seq_lock);
+    int i;
 
-    if (part) {
-        seq_step(&part->now);
-        *(volatile uint32_t *)&part->active = part->active - 1;
+    for (i = 0; i < WALK_PARTS; i++) {
+        if (kind & (1 << i)) {
+            seq_step(&parts[i].now);
+            *(volatile uint32_t *)&parts[i].active = parts[i].active - 1;
+        }
     }
     seq_step(&seq_now);
     *(volatile uint32_t *)&seq_active = seq_active - 1;
@@ -276,32 +278,63 @@ int walk_count_still(const struct walk_count *c, uint32_t moves)
            *(const volatile uint32_t *)&c->moves == moves;
 }
 
+/** Empty `s`, for a walk that asks as `ask` says. */
+static void seen_clear(struct walk_seen *s, int ask)
+{
+    s->seq = 0;
+    s->ask = ask;
+    s->own = NULL;
+    s->own_moves = 0;
+    s->others_read = 0;
+    s->raced = 0;
+    s->full = 0;
+    s->n = 0;
+}
+
 int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
 {
     int calm;
 
-    s->seq = 0;
-    s->raced = 0;
-    s->n = 0;
+    seen_clear(s, WALK_ASK_PATH);
     s->own = own;
-    s->own_moves = 0;
-    if (!part_read(&renames, &s->renames)) {
+    if (!part_read(&parts[PART_RENAMES], &s->renames)) {
         s->renames = ~(uint64_t)0;
     }
-    calm = part_read(&places, &s->places);
+    calm = part_read(&parts[PART_PLACES], &s->places);
     calm = (!own || walk_count_read(own, &s->own_moves)) && calm;
     s->raced = !calm;
     return calm && own_tokens(current_proc) == 0;
 }
 
+int walk_seen_begin_all(struct walk_seen *s)
+{
+    seen_clear(s, current_proc ? WALK_ASK_ALL : WALK_ASK_NONE);
+    return !current_proc || vfs_seq_read(&s->seq);
+}
+
+int walk_seen_others(struct walk_seen *s)
+{
+    if (s->ask == WALK_ASK_PATH && !s->others_read) {
+        s->others_read = part_read(&parts[PART_OTHERS], &s->others);
+        s->raced |= !s->others_read;
+        return s->others_read;
+    }
+    return 1;
+}
+
 int walk_seen_places_still(const struct walk_seen *s)
 {
-    return part_still(&places, s->places) && (!s->own || walk_count_still(s->own, s->own_moves));
+    if (s->ask != WALK_ASK_PATH) {
+        return s->ask == WALK_ASK_NONE || vfs_seq_still(s->seq);
+    }
+    return part_still(&parts[PART_PLACES], s->places) &&
+           (!s->own || walk_count_still(s->own, s->own_moves));
 }
 
 int walk_seen_above_still(const struct walk_seen *s)
 {
-    return walk_seen_places_still(s) && part_still(&renames, s->renames);
+    return walk_seen_places_still(s) &&
+           (s->ask != WALK_ASK_PATH || part_still(&parts[PART_RENAMES], s->renames));
 }
 
 /** The wait condition of `vfs_seq_wait`: no change is under way but those
@@ -351,8 +384,12 @@ void vfs_stamp_get(struct vfs_stamp *st)
  * does not hold (`vfs_stamp_still`), and a call that needs it goes again. */
 int walk_seen_still(struct walk_seen *s)
 {
+    if (s->ask != WALK_ASK_PATH) {
+        return walk_seen_places_still(s);
+    }
     (void)vfs_seq_read(&s->seq);
-    return walk_seen_places_still(s) && dcache_seen_still(s);
+    return walk_seen_places_still(s) && dcache_seen_still(s) &&
+           (!s->others_read || part_still(&parts[PART_OTHERS], s->others));
 }
 
 int walk_seen_raced(struct walk_seen *s)
@@ -663,19 +700,20 @@ static int gate_token(int open)
 }
 
 /**
- * Move the sequence, and those of the places and of the renames, by 2^32
- * with no change under way, for a test that a stamp or a walk without the
- * big lock that read one before compares unequal, as it would not in 32
- * bits: a sequence only grows, so this takes no value back.
+ * Move every sequence by 2^32 with no change under way, for a test that a
+ * stamp or a walk that read one before compares unequal, as it would not in
+ * 32 bits: a sequence only grows, so this takes no value back.
  */
 static void gate_advance(void)
 {
     const uint64_t wide = (uint64_t)0x10000u * 0x10000u;
     uint32_t flags = spin_lock_irqsave(&seq_lock);
+    int i;
 
     seq_now += wide;
-    places.now += wide;
-    renames.now += wide;
+    for (i = 0; i < WALK_PARTS; i++) {
+        parts[i].now += wide;
+    }
     spin_unlock_irqrestore(&seq_lock, flags);
 }
 
