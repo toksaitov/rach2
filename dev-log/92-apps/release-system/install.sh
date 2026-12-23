@@ -105,8 +105,8 @@ set -eu
 # system's path, and the head that both were built from, which goes into the
 # release's record. NEW must be another path than OLD.
 NEW_KERNEL=73df8728c56a4a941c0040c4ef7769223be963cae9cdb6c69fec1aee31724882
-NEW=/nix/store/5x5285fnrc6acdhl9xa20py2ljh76rr1-nixos-system-rach2-27.05pre-git
-COMMIT=2017fe81b85625149beac0cfad68719ddafdd0a5
+NEW=/nix/store/ic5w4pql5gws4y1l5dq6fxgypqgb4hfx-nixos-system-rach2-27.05pre-git
+COMMIT=4826b7cb561bc243d2666f96dd652c9624613773
 # The end of the second install, where this one begins, and the system behind it.
 OLD=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
 OLD_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
