@@ -3,14 +3,22 @@
  * a lock is a word the holder sets, and the interrupt flag is whatever the
  * test's own `kirq_save` and `kirq_restore` model. A lock taken while it is
  * held can only be the same code path taking it twice, which on the machine
- * spins for ever, so it stops the test at once.
+ * spins for ever, so it stops the test at once. A row may have another
+ * processor run just before the next take of a lock (`host_spin_hook`).
  */
 #include "../../../rach2/sys/lib/spinlock.h"
 #include "../../../rach2/sys/lib/kirq.h"
 
+/* Called with the lock about to be taken, when not NULL. A row clears it in
+ * the call, so that what it runs there takes locks of its own. */
+void (*host_spin_hook)(struct spinlock *lock);
+
 /** Take `lock`; trap if it is already held. */
 void spin_lock(struct spinlock *lock)
 {
+    if (host_spin_hook) {
+        host_spin_hook(lock);
+    }
     if (lock->locked) {
         __builtin_trap();
     }

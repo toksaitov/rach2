@@ -1684,13 +1684,17 @@ static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
     return rc;
 }
 
-/** Note that a `link` gave a file that had a name another, just written. */
+/** Note that a `link` gave a file that had a name another, just written. The
+ * count is read before the lock, under which nothing calls the cache, so a
+ * link on another processor may have stored a later one, which stays. */
 static void link_note(struct ext2_mount *em)
 {
     uint64_t at = bcache_marks();
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
 
-    em->linked_at = at;
+    if (at > em->linked_at) {
+        em->linked_at = at;
+    }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
 
