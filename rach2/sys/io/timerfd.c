@@ -2161,14 +2161,21 @@ long sys_timer_getoverrun(struct isr_params *params)
  * the big lock (`ptimer_fire_later`) is signalled first, as Linux signalled it
  * at the expiry; without it, at an exec, whose signals of the timers go, and
  * when the last thread has ended, it is dropped. The caller holds the big
- * lock, or is the last thread of the process and keeps nothing.
+ * lock, or is the last thread of the process and keeps nothing. A signal sent
+ * to that thread meanwhile may discard a deleted timer, so the list is read
+ * under `timer_lock`, and nothing is done when it is empty by then.
  */
 static void ptimer_free(struct ktimer **link, int keep)
 {
-    struct ktimer *t = *link;
-    struct tgroup *cpu_tg = t->cpu_tg;
     uint32_t irq = spin_lock_irqsave(&timer_lock);
+    struct ktimer *t = *link;
+    struct tgroup *cpu_tg;
 
+    if (!t) {
+        timer_unlock(irq);
+        return;
+    }
+    cpu_tg = t->cpu_tg;
     disarm(t);
     if (keep) {
         ptimer_post_one(t);
