@@ -859,10 +859,12 @@ struct drm_file {
 };
 
 /** Whether `file` holds its device's master role now: it is the master, or
- * a lessee of the master's record, as Linux's drm_is_current_master. */
-#define drm_is_current_master(file)                                                             \
-    ((file)->dev->master == (file) || ((file)->lessor_id != 0 && (file)->dev->master != NULL && \
-                                       (file)->dev->master->master_id == (file)->lessor_id))
+ * a lessee of the master's record, as Linux's drm_is_current_master. It
+ * follows no pointer to the master's file, so it needs no lock; the role may
+ * go right after, as after Linux's, which lets its lock go. */
+#define drm_is_current_master(file)   \
+    ((file)->dev->master == (file) || \
+     ((file)->lessor_id != 0 && (file)->dev->master_record == (file)->lessor_id))
 
 /*
  * Events, Linux's drm_event_reserve, drm_send_event and
@@ -2186,6 +2188,7 @@ struct drm_device {
      * 0 for its PCI function's, or a platform device's without one. */
     int sysfs_parent;
     struct drm_file *master;
+    volatile uint32_t master_record; /* `master`'s `master_id`, 0 for none */
     /* The lease whose file CREATE_LEASE is opening, under the commit lock,
      * or NULL; `drm_node_open` gives it to the file its opener opens. */
     struct drm_lease_open *lease_open;

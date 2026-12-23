@@ -1012,11 +1012,11 @@ static int ioctl_unlocked(struct drm_device *dev, const struct drm_ioctl_desc *r
 }
 
 /**
- * Call `row`'s handler on `kdata` for `file` if the file may call it. The
- * master rules and every handler not marked DRM_UNLOCKED run under the big
- * lock, and so does a DRM_KMS row on a device without DRIVER_KMS_UNLOCKED;
- * an unlocked row takes it only to ask whether the file is master, as
- * Linux's drm_is_current_master takes master_mutex. A DRM_MODESET_LOCK row
+ * Call `row`'s handler on `kdata` for `file` if the file may call it. Every
+ * handler not marked DRM_UNLOCKED runs under the big lock, and so does a
+ * DRM_KMS row on a device without DRIVER_KMS_UNLOCKED; an unlocked row takes
+ * it for nothing, the question whether the file is master included, so that a
+ * compositor's picture waits for no other program. A DRM_MODESET_LOCK row
  * then holds the device's `mode_lock`, taken after the big lock and with
  * a signal ending the wait for it (-EINTR), and finds the device unplugged
  * only while it holds it, so that an unplug waits for it to end.
@@ -1024,8 +1024,7 @@ static int ioctl_unlocked(struct drm_device *dev, const struct drm_ioctl_desc *r
 static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *row, void *kdata,
                           struct drm_file *file)
 {
-    int unlocked = ioctl_unlocked(dev, row);
-    int big = !unlocked || (row->flags & DRM_MASTER);
+    int big = !ioctl_unlocked(dev, row);
     int mode = (row->flags & DRM_MODESET_LOCK) != 0;
     int32_t rc;
 
@@ -1038,10 +1037,6 @@ static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *r
         file->pid = current_proc->tgid;
     }
     rc = dev->unplugged ? -ENODEV : ioctl_permit(row->flags, file);
-    if (big && unlocked) {
-        bkl_exit();
-        big = 0;
-    }
     if (rc == 0 && mode && (rc = drm_modeset_lock(dev)) == 0 && dev->unplugged) {
         rc = -ENODEV;
         drm_modeset_unlock(dev);
@@ -1062,7 +1057,7 @@ static int32_t ioctl_call(struct drm_device *dev, const struct drm_ioctl_desc *r
  * Dispatch `cmd` for the held file, copying its argument at `arg`: 0 or a
  * negative errno. An unlocked row runs without an inherited big lock too,
  * from its argument's copy in through its copy out, restoring the caller's
- * depth on every return; ioctl_call takes the lock for master permission.
+ * depth on every return.
  */
 int32_t drm_ioctl(struct drm_file *file, uint32_t cmd, uintptr_t arg)
 {
