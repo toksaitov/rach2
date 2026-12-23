@@ -550,15 +550,19 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu)
 
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
 {
+    uint32_t flags;
+
     if (!netdev_mtu_ok(nd, mtu)) {
         return -EINVAL;
     }
     if (mtu != nd->mtu) {
         klog(KLOG_INFO, "net", "%s: mtu: %d", nd->name, (int)mtu);
     }
+    flags = net_lock();
     nd->mtu = mtu;
     nd->mtu_set = 1;
     netdev_port_changed(nd);
+    net_unlock(flags);
     return 0;
 }
 
