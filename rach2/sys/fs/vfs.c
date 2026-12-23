@@ -3190,14 +3190,35 @@ struct cached_links {
 };
 
 /**
+ * The target of the link `found` on `mnt`, held, into the path page
+ * `target`, without the big lock: from the node when it holds the target
+ * (`readlink_cached`), as Linux's walk under RCU reads `i_link`, and
+ * otherwise by the type's `readlink` when that runs so (`reads_unlocked`),
+ * as Linux's walk with references reads any other link through the page
+ * cache (fs/namei.c:1860-1870), since the walk's holds are references. Its
+ * length, or negative for a target the full walk must read. May sleep.
+ */
+static int cached_link_target(struct vfs_mount *mnt, void *found, char *target)
+{
+    const struct vfs_type *t = mnt->type;
+    int tlen = -1;
+
+    if (t->ops->readlink_cached) {
+        tlen = t->ops->readlink_cached(mount_base(mnt), found, target, VFS_PATH_MAX);
+    }
+    if (tlen < 0 && t->reads_unlocked) {
+        tlen = t->ops->readlink(mount_base(mnt), found, target, VFS_PATH_MAX);
+    }
+    return tlen;
+}
+
+/**
  * Splice the target of the link `found` on `cur`'s mount in front of `rest`
  * in `lk->linkpath`, as `walk_link` does for the full walk; `found` is put.
- * The target must be one the node holds (`readlink_cached`), as Linux's walk
- * under RCU reads `i_link` and leaves any other link to the walk with
- * references (fs/namei.c:1860-1870). An absolute target moves `cur` to the
- * caller's root, as the full walk's `walk_move` does and Linux's pick_link
- * calls `nd_jump_root` (fs/namei.c:970-1000, 1877-1882), whatever slashes
- * the spliced path begins with: a target of "/" splices to "//rest", which
+ * An absolute target moves `cur` to the caller's root, as the full walk's
+ * `walk_move` does and Linux's pick_link calls `nd_jump_root`
+ * (fs/namei.c:970-1000, 1877-1882), whatever slashes the spliced path
+ * begins with: a target of "/" splices to "//rest", which
  * `cached_start` would leave to the full walk. That root must be the one
  * the walk took first (`lk->root`), as `nd_jump_root` jumps to the
  * `nd->root` the walk began with. A relative target goes on from `cur`.
@@ -3205,8 +3226,9 @@ struct cached_links {
  * with the walk to go on at `lk->linkpath`, and after an absolute target
  * with the directories `dd` kept let go, since a `..` climbs from the root
  * now; or WALK_FULL, with `cur` and `dd` as they were, past VFS_LINK_MAX
- * links, for a target the node does not hold, a root it cannot take or that
- * has moved, or an error, which the full walk reports.
+ * links, for a target `cached_link_target` does not give, a root it cannot
+ * take or that has moved, or an error, which the full walk reports. May
+ * sleep.
  */
 static int cached_link(struct vfs_ref *cur, void *found, const char *rest, struct cached_links *lk,
                        struct cached_dots *dd)
@@ -3215,10 +3237,8 @@ static int cached_link(struct vfs_ref *cur, void *found, const char *rest, struc
     const char *slash = "/";
     int tlen = -1, rc;
 
-    if (cur->mnt->type->ops->readlink_cached && ++lk->links <= VFS_LINK_MAX &&
-        walk_pages(&lk->linkpath, &lk->target) == 0) {
-        tlen = cur->mnt->type->ops->readlink_cached(mount_base(cur->mnt), found, lk->target,
-                                                    VFS_PATH_MAX);
+    if (++lk->links <= VFS_LINK_MAX && walk_pages(&lk->linkpath, &lk->target) == 0) {
+        tlen = cached_link_target(cur->mnt, found, lk->target);
     }
     cached_put(cur->mnt, found);
     rc = tlen < 0 ? -1 : walk_splice(lk->linkpath, lk->target, tlen, rest);
