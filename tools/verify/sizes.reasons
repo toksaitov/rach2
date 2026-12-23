@@ -428,7 +428,7 @@ tests/host/kd_hosttest.c:translating lines 102 a test's rows, each a case, read 
 
 tests/host/kheap_hosttest.c:main lines 115 a test's rows, each a case, read as one table
 
-tests/host/klog_hosttest.c:main lines 267 a test's rows, each a case, read as one table
+tests/host/klog_hosttest.c:main lines 268 a test's rows, each a case, read as one table
 
 tests/host/krffs_hosttest.c:disk_truncate_case params 7 a test's rows, each a case, read as one table
 tests/host/krffs_hosttest.c:every_stop_file_is_whole nesting 6 a test's rows, each a case, read as one table

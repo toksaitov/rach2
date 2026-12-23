@@ -531,9 +531,8 @@ static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
  * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
  * whose services have timers of their own (sys/bkltimer.h) has none here. */
 static void (*const timer_locked_parts[])(void) = {
-    netdev_poll, netconsole_tick, ath9k_poll, NULL, NULL,          NULL,
-    NULL,        ip_loop_drain,   usb_poll,   NULL, platform_tick, tty_console_poll,
-    klog_flush};
+    netdev_poll,   netconsole_tick, ath9k_poll, NULL,          NULL, NULL,      NULL,
+    ip_loop_drain, usb_poll,        NULL,       platform_tick, NULL, klog_flush};
 
 /* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
@@ -691,8 +690,6 @@ static const struct {
                        {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
                        {usb_idle_ticks, BKL_TICK_USB},
                        {ata_idle_ticks, BKL_TICK_PLATFORM},
-                       {tty_idle_ticks, BKL_TICK_CONSOLE},
-                       {blank_idle_ticks, BKL_TICK_CONSOLE},
                        {timerfd_idle_ticks, BKL_TICK_WAKE},
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
                        {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
@@ -943,8 +940,8 @@ void timer_idle_work(void)
  * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
  * processor the kernel's periodic work that still needs the lock and has no
  * timer of its own (bkltimer.h) runs: the network device that is polled, the
- * loopback delivery, the USB controller's event ring, the ATA drives and the
- * console; last it writes out the log records kept for a holder of the big lock
+ * loopback delivery, the USB controller's event ring and the ATA drives; last
+ * it writes out the log records kept for a holder of the big lock
  * (`klog_flush`). A tick that does not get the lock leaves this part to a
  * later one, and a thread's own return to user mode posts its signals of the
  * tick (`isr_leave`).

@@ -32,17 +32,13 @@
  * unblank the console if it is blank. The keyboard and mouse paths call it
  * for every code and packet (input.c, mouse.c). Any context, an interrupt
  * handler with interrupts off among them; it does not sleep. The unblank
- * itself is the next tick's (`blank_tick`).
+ * itself is a timer's, a tick later at the most.
  */
 void console_poke(void);
 
 /** Read `consoleblank=` and probe the backlights (`backlight_init`); once,
  * at boot, from `tty_console_init`. */
 void blank_init(void);
-
-/** Blank or unblank the console as its countdown and the last poke say;
- * from the boot processor's tick, with interrupts off (`tty_console_poll`). */
-void blank_tick(void);
 
 /** Set the time without input after which the console blanks, in seconds,
  * 0 for never, and restart the countdown and unblank, as a poke does, with

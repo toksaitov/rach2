@@ -3,6 +3,7 @@
  * records of the screen, the backlights, the log and the clock.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  *
  * The rows: `consoleblank=` sets the time; the text console blanks once
  * that time has passed without a poke, painting the screen black and
@@ -16,13 +17,15 @@
  * painted over, and the poke's unblank does not draw the console over it;
  * where neither a backlight nor a native display can darken that picture,
  * the console does not blank, forced or at the time, and counts the time
- * again. Each blank and unblank asks the DRM client for the display off
- * and on.
+ * again; and the escape's time, an unblank on request and a time of 0 each
+ * start or stop the count. Each blank and unblank asks the DRM client for the
+ * display off and on.
  *
  * Returns 0 when every row passes, 1 otherwise.
  */
 
 #include "display/blank.c"
+#include "compat/bkltimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -50,6 +53,12 @@ static int begins(const char *s, const char *prefix)
 /* ---- the kernel's records ---- */
 
 volatile uint64_t kernel_ticks;
+
+/** The tick the rows count, for the timer. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
 gfx_info_t gfx_current;
 
 /* The console's lock; the DRM master's hold of the screen; the boot
@@ -173,13 +182,16 @@ static void reset(void)
     last_format = NULL;
 }
 
-/** Run the boot processor's tick `n` times. */
-static void ticks(unsigned int n)
+/** Let `n` ticks pass and return how many times the timer ran in them. */
+static int ticks(unsigned int n)
 {
+    int ran = 0;
+
     while (n-- > 0) {
         kernel_ticks++;
-        blank_tick();
+        ran += bkl_timers_pass();
     }
+    return ran;
 }
 
 /** Whether the last record began with `word`. */
@@ -215,7 +227,7 @@ static void row_drm_master(void)
 {
     reset();
     held = 1;
-    ticks(20 * TICK_HZ);
+    CHECK(ticks(20 * TICK_HZ) <= 4, "under a master the timer runs once in each time");
     CHECK(!console_is_blank() && screen_blanks == 0 && light_offs == 0 && display_offs == 0 &&
               records == 0,
           "no blank past the time while a master holds the screen");
@@ -286,7 +298,7 @@ static void row_fb_undarkened(void)
     CHECK(!console_is_blank() && screen_blanks == 0 && light_offs == 0 && display_offs == 0 &&
               recorded("blank: refused"),
           "no blank under /fb that nothing darkens, with a record");
-    CHECK(blank_idle_ticks() == TICK_HZ, "the time counts again from the refusal");
+    CHECK(bkl_timer_left(&blank_timer) == 5 * TICK_HZ, "the time counts again from the refusal");
     console_blank_now();
     CHECK(!console_is_blank() && screen_blanks == 0 && light_offs == 0,
           "no forced blank under /fb that nothing darkens");
@@ -300,12 +312,36 @@ static void row_fb_undarkened(void)
     gfx_current.mode = GFX_MODE_NONE;
 }
 
+/** The escape's time counts from the escape, which shows a blank screen; an
+ * unblank on request starts the count again; and a time of 0 ends it. */
+static void row_times(void)
+{
+    console_set_blank_time(2);
+    ticks(2 * TICK_HZ - 1);
+    CHECK(!console_is_blank(), "no blank before the escape's time");
+    ticks(1);
+    CHECK(console_is_blank(), "and one at it");
+    console_set_blank_time(2);
+    ticks(1);
+    CHECK(!console_is_blank() && recorded("unblanked"), "the escape shows a blank screen");
+    ticks(2 * TICK_HZ - 1);
+    CHECK(console_is_blank(), "which blanks again");
+    console_unblank_now();
+    ticks(2 * TICK_HZ - 1);
+    CHECK(!console_is_blank(), "an unblank on request counts the time again");
+    ticks(1);
+    CHECK(console_is_blank(), "to its end");
+    console_set_blank_time(0);
+    CHECK(ticks(60 * TICK_HZ) == 1 && !console_is_blank(), "a time of 0 stops the timer");
+}
+
 int main(void)
 {
     row_text_console();
     row_drm_master();
     row_fb_owner();
     row_fb_undarkened();
+    row_times();
     if (failures == 0) {
         printf("blank-test: result: pass\n");
     }
