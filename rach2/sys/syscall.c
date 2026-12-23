@@ -325,22 +325,25 @@ int syscall_register(const struct syscall_def *def)
 }
 
 /** Whether call number `nr` of the table the call in `params` is numbered
- * in runs under the big lock: nonzero unless its handler is marked
- * (`syscall_unlock`). */
+ * in runs under the big lock: nonzero for a handler that is not marked
+ * (`syscall_unlock`). A number with no handler, which only answers -ENOSYS,
+ * needs no lock, and no row gets one once process 1 runs
+ * (`syscall_register`). */
 static int syscall_nr_locked(const isr_params_t *params, uint32_t nr)
 {
+    const syscall_fn_t *table = _syscall_table;
     const uint32_t *bits = _syscall_unlocked;
     uint32_t size = SYSCALL_TABLE_SIZE;
 
     (void)params;
 #if defined(IA32_SYSCALL_TABLE_SIZE)
     if (SC_COMPAT(params)) {
+        table = _ia32_syscall_table;
         bits = _ia32_syscall_unlocked;
         size = IA32_SYSCALL_TABLE_SIZE;
     }
 #endif
-    /* A number is marked only where its table has a handler. */
-    return nr >= size || !(bits[nr / 32] & (1u << (nr % 32)));
+    return nr < size && !(bits[nr / 32] & (1u << (nr % 32))) && table[nr] != NULL;
 }
 
 int syscall_entry_locked(const isr_params_t *params)
@@ -4160,20 +4163,24 @@ static void syscall_mm_unlock(void)
 }
 
 /**
- * Mark the calls that read the caller's own identity to run without the big
- * lock, native and i386, as Linux's read the task's own fields and its
+ * Mark the calls that read or change the caller's identity to run without the
+ * big lock, native and i386, as Linux's read the task's own fields and its
  * credentials under RCU: getpid, gettid, getppid and getpgrp read the thread's
  * record, and set_tid_address writes a word of it that the thread alone reads;
  * getuid, geteuid, getgid, getegid, getresuid, getresgid and getgroups its
- * credentials, which only the thread itself changes (`sys_setuid` and the rest
- * change `current_proc` alone); getpgid and getsid the caller's group or
- * session for a pid of 0. Each word is read once, and a word another thread
- * writes under the list lock, the parent's PID at a reparenting or the group a
- * setpgid gives, reads as its old value or its new one, as on Linux. In any
- * namespace the caller's own PID and thread id are numbers of its records
- * (`pid_seen_of`), a user or group id is translated by a map written once
- * (`uid_seen`), and another process is found, and its number translated, in a
- * read section (`proc_named_ref`, `pid_seen_now`). The i386 forms with 16-bit
+ * credentials, which only the thread itself changes; getpgid and getsid the
+ * caller's group or session for a pid of 0. Each word is read once, and a word
+ * another thread writes under the list lock, the parent's PID at a reparenting
+ * or the group a setpgid gives, reads as its old value or its new one, as on
+ * Linux. In any namespace the caller's own PID and thread id are numbers of its
+ * records (`pid_seen_of`), a user or group id is translated by a map written
+ * once (`uid_seen`), and another process is found, and its number translated,
+ * in a read section (`proc_named_ref`, `pid_seen_now`).
+ *
+ * The calls that set ids, groups and capabilities fill a new record of the
+ * caller's credentials and put it in place of the old one (`cred_prepare`,
+ * `cred_commit`), which other threads read under RCU. setsid and setpgid judge
+ * and move the process in one hold of the list lock. The i386 forms with 16-bit
  * ids, which call these, are marked as their table is filled
  * (`ia32_syscall_init`).
  */
@@ -4182,7 +4189,31 @@ static void syscall_ids_unlock(void)
     static syscall_fn_t const calls[] = {
         sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp,         sys_getpgid,
         sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,          sys_getegid,
-        sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address,
+        sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address, sys_setuid,
+        sys_setgid,    sys_setreuid,  sys_setregid,  sys_setresuid,       sys_setresgid,
+        sys_setfsuid,  sys_setfsgid,  sys_setgroups, sys_capget,          sys_capset,
+        sys_setsid,    sys_setpgid,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
+ * Mark the calls on the process's limits, its umask and its personality to run
+ * without the big lock, native and i386: a limit is read, checked and set in
+ * one hold of the list lock (`rlimit_change`), as Linux's do_prlimit does under
+ * task_lock, the umask is exchanged, and the personality is a word of the
+ * caller's own. The i386 forms with 32-bit limits are marked as their table is
+ * filled (`ia32_syscall_init`).
+ */
+static void syscall_limits_unlock(void)
+{
+    static syscall_fn_t const calls[] = {
+        sys_getrlimit, sys_old_getrlimit, sys_setrlimit, sys_prlimit64, sys_umask, sys_personality,
     };
     uint32_t i;
 
@@ -4490,19 +4521,36 @@ static void syscall_socket_unlock(void)
 }
 
 /**
- * Mark the calls that send a signal to run without the big lock, native and
- * i386, as Linux 6.12's kill_proc_info and do_send_specific find the target
- * under RCU and post under its siglock: kill of one process, tkill, tgkill,
- * rt_sigqueueinfo and rt_tgsigqueueinfo find the target with a reference
- * (`sig_target`) and post under `sig_lock` (`sig_post_begin`, syscall_proc.c),
- * in every namespace. kill of a process group or of every process walks the
- * list under its lock (`kill_many`). The i386 queueing calls call the native
- * ones.
+ * Mark the signal calls to run without the big lock, native and i386, as
+ * Linux's run under RCU and the siglock. kill of one process, tkill, tgkill,
+ * rt_sigqueueinfo, rt_tgsigqueueinfo and pidfd_send_signal find the target with
+ * a reference (`sig_target`) and post under `sig_lock` (`sig_post_begin`,
+ * syscall_proc.c), in every namespace. kill of a process group or of every
+ * process walks the list under its lock (`kill_many`). The calls on the
+ * caller's own dispositions, mask, pending signals and alternate stack, the
+ * waits for a signal and the return from a handler take `sig_lock` where they
+ * read or change what a post reads. The i386 calls with structures of their own
+ * are marked as their table is filled (`ia32_syscall_init`).
  */
 static void syscall_signal_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_kill, sys_tkill, sys_tgkill, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo,
+        sys_kill,
+        sys_tkill,
+        sys_tgkill,
+        sys_rt_sigqueueinfo,
+        sys_rt_tgsigqueueinfo,
+        sys_pidfd_send_signal,
+        sys_rt_sigaction,
+        sys_rt_sigprocmask,
+        sys_sigprocmask,
+        sys_rt_sigpending,
+        sys_rt_sigsuspend,
+        sys_pause,
+        sys_rt_sigtimedwait,
+        sys_sigaltstack,
+        sys_rt_sigreturn,
+        sys_sigreturn,
     };
     uint32_t i;
 
@@ -4510,10 +4558,6 @@ static void syscall_signal_unlock(void)
         syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
         syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
     }
-#if defined(IA32_SYSCALL_TABLE_SIZE)
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_rt_sigqueueinfo);
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_rt_tgsigqueueinfo);
-#endif
 }
 
 void init_syscall(void)
@@ -4559,10 +4603,7 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone3);
     syscall_unlock(SYSCALL_ABI_IA32, sys_clone3);
-    /* rt_sigprocmask takes the signal state's lock alone. */
-    syscall_unlock(SYSCALL_ABI_NATIVE, sys_rt_sigprocmask);
 #if defined(IA32_SYSCALL_TABLE_SIZE)
-    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_rt_sigprocmask);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ptrace);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
 #endif
@@ -4574,6 +4615,7 @@ void init_syscall(void)
     syscall_own_unlock();
     syscall_futex_unlock();
     syscall_ids_unlock();
+    syscall_limits_unlock();
     syscall_signal_unlock();
 
     _trace_enosys = kcmdline_has("rach2.trace=enosys");
