@@ -47,9 +47,18 @@ struct ext2_dir_hint {
     int valid; /* a HINT_ value */
 };
 
+/* Where a new entry goes in a directory, as `dir_find_room` found it. */
+struct ext2_room {
+    uint32_t need;          /* the length of the new entry's record */
+    int found;              /* 0 when no entry has room and the directory grows */
+    uint32_t at;            /* the byte offset of the entry with the room */
+    struct ext2_scan entry; /* that entry */
+};
+
 /* A name search's input and the entry and offsets returned on a match. */
 struct ext2_match {
-    const char *name;
+    const char *name;       /* the name looked for, or NULL for room alone */
+    struct ext2_room *room; /* the place of a new entry looked for too, or NULL */
     uint32_t hash;
     uint32_t at;
     uint32_t prev;
@@ -352,18 +361,6 @@ static void dir_hint_added(struct ext2_mount *em, struct ext2_node *d, uint32_t 
     }
 }
 
-/** Lower the space in the summary of the block at `at` to `most`, the largest
- * a complete scan of the block has just met. The caller holds the directory
- * lock. */
-static void dir_hint_full(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t most)
-{
-    struct ext2_dir_hint *h = dir_hint_of(em, d, at);
-
-    if (h) {
-        h->room = (uint16_t)most;
-    }
-}
-
 /** Keep the summary of the block at `at` true of the removal the caller is
  * about to write there, which leaves an entry with `room` bytes for a new
  * record: the space rises to that, and the filter keeps the name until the
@@ -388,8 +385,9 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
                           struct ext2_dir_hint *hint, uint32_t start, struct ext2_match *m)
 {
     struct ext2_scan *sc = &m->entry;
+    struct ext2_room *room = m->room;
     struct ext2_dir_hint fresh;
-    uint32_t cursor = start, prev = start;
+    uint32_t cursor = start, prev = start, most = 0;
     int fill = hint && hint->valid != HINT_EXACT;
 
     if (fill) {
@@ -405,10 +403,19 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
             }
             return got;
         }
-        if (sc->ino != 0 && names_equal(sc->name, m->name)) {
+        if (m->name && sc->ino != 0 && names_equal(sc->name, m->name)) {
             m->at = here;
             m->prev = prev;
             return 1;
+        }
+        most = dirent_room(sc) > most ? dirent_room(sc) : most;
+        if (room && !room->found && dirent_room(sc) >= room->need) {
+            room->found = 1;
+            room->at = here;
+            room->entry = *sc;
+            if (!m->name) {
+                return 0;
+            }
         }
         if (fill) {
             dir_hint_entry(&fresh, sc);
@@ -418,14 +425,29 @@ static int dir_find_block(struct ext2_mount *em, const struct ext2_node *d, stru
     if (fill) {
         fresh.valid = HINT_EXACT;
         *hint = fresh;
+    } else if (hint) {
+        hint->room = (uint16_t)most;
     }
     return 0;
 }
 
+/** Whether the search `m` has to read a block with the summary `hint`, or
+ * with none for NULL: the name may be there, or it is the first whose space
+ * may hold the new entry. */
+static int dir_block_wanted(const struct ext2_dir_hint *hint, const struct ext2_match *m)
+{
+    if (m->name && (!hint || !hint->valid || dir_maybe_name(hint, m->hash))) {
+        return 1;
+    }
+    return m->room && !m->room->found && (!hint || !hint->valid || hint->room >= m->room->need);
+}
+
 /**
- * Search `d` for the name in `m`, starting at block offset `start` and
- * wrapping to it. Return what `dir_find_block` does. Skip only blocks whose
- * complete scan rules the name out. The caller holds the directory lock.
+ * Search `d` for the name in `m`, and for the first entry with room for the
+ * new one `m->room` asks for, starting at block offset `start` and wrapping
+ * to it. Return what `dir_find_block` does. Skip only blocks whose complete
+ * scan rules both out; a search for room alone ends with it. The caller holds
+ * the directory lock.
  */
 static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start,
                       struct ext2_match *m)
@@ -435,13 +457,16 @@ static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start
     uint32_t limit = (uint32_t)d->size, cursor = start;
     int opened = 0, rc = 0;
 
-    m->hash = count ? dir_hash(m->name) : 0;
+    m->hash = count && m->name ? dir_hash(m->name) : 0;
     do {
         for (; cursor < limit; cursor += em->block_size) {
             uint32_t index = cursor >> em->block_shift;
             struct ext2_dir_hint *hint = index < count ? &d->dir_hints[index] : 0;
 
-            if (hint && hint->valid && !dir_maybe_name(hint, m->hash)) {
+            if (!dir_block_wanted(hint, m)) {
+                if (!m->name && m->room->found) {
+                    break;
+                }
                 continue;
             }
             if (!opened) {
@@ -487,6 +512,7 @@ static int dir_lookup(struct ext2_mount *em, struct ext2_node *d, const char *na
         start = d->lookup_from << em->block_shift;
     }
     m.name = name;
+    m.room = 0;
     rc = dir_search(em, d, start, &m);
     if (rc > 0) {
         *at = m.at;
@@ -1306,6 +1332,7 @@ static int dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name
     int got;
 
     m.name = name;
+    m.room = 0;
     got = dir_search(em, d, 0, &m);
     if (got > 0) {
         *at = m.at;
@@ -1313,6 +1340,30 @@ static int dir_find(struct ext2_mount *em, struct ext2_node *d, const char *name
         *sc = m.entry;
     }
     return got;
+}
+
+/**
+ * Look in `d` for `name`, or for no name when it is NULL, and in the same
+ * reads for the place where `dir_add` puts an entry of `name_len` bytes, into
+ * `room`, as Linux's `ext2_add_link` finds a double and the room in one loop
+ * (fs/ext2/dir.c:501-545): the first empty record with room, whole, or the
+ * first entry with room behind its name. The search starts at the block the
+ * last entry went into and wraps around to it, so a directory that grows at
+ * its end is not read whole for each name added to it; a block before that
+ * one still takes a name before the directory grows. 1 when the name is
+ * there; 0 when not, with `room` true until an entry of `d` changes; or
+ * -errno. The caller holds the directory's lock, and keeps it to the entry.
+ */
+static int dir_find_room(struct ext2_mount *em, struct ext2_node *d, const char *name,
+                         uint32_t name_len, struct ext2_room *room)
+{
+    struct ext2_match m;
+
+    m.name = name;
+    m.room = room;
+    room->need = dirent_len(name_len);
+    room->found = 0;
+    return dir_search(em, d, d->add_from < d->size ? d->add_from : 0, &m);
 }
 
 /** The byte offset on the volume of byte `at` of directory `d`, through its
@@ -2102,32 +2153,26 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
 }
 
 /**
- * Add `name` naming node `n`, of file type `ftype`, to directory `d`: in the
- * first empty record with room, whole, or the first entry with room behind
- * its name, split; else in a new block (`dir_grow`). The entry itself is
- * the last write, and on a mount that writes back is kept as `how` says
- * and listed for `n`'s `fsync` (`name_commit`). 0,
+ * Add `name` naming node `n`, whose mode is set, to directory `d`: in the
+ * entry `room` that `dir_find_room` found for it, whole when it is empty and
+ * else split; or, when it found none, in a new block (`dir_grow`). With `room`
+ * NULL the place is looked for here, for a rename, which may have removed an
+ * entry of `d` since its search for the name. The entry itself is the last
+ * write, and on a mount that writes back is kept as `how` says and listed for
+ * `n`'s `fsync` (`name_commit`). 0,
  * -ENOENT for a removed directory, -ENAMETOOLONG, -EFBIG for a directory
  * that would pass 4 GiB less a block, -ENOSPC, decided before any block is
  * taken for the block and the pointer blocks its index can need, or -errno.
- *
- * The search for room starts at the block the last entry went into and
- * wraps around to it, so a directory that grows at its end is not read
- * whole for each name added to it; a block before that one still takes a
- * name before the directory grows.
  */
 static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
-                   struct ext2_node *n, uint32_t ftype, int how)
+                   struct ext2_node *n, int how, const struct ext2_room *room)
 {
-    uint32_t name_len = (uint32_t)k_strlen(name);
-    uint32_t need = dirent_len(name_len);
-    uint32_t start = d->add_from < d->size ? d->add_from : 0;
-    uint32_t cursor = start, limit = (uint32_t)d->size;
-    uint32_t count;
-    uint32_t most = 0; /* the largest room met in the block being read */
-    struct ext2_scan sc;
-    struct ext2_window w;
+    uint32_t name_len = (uint32_t)k_strlen(name), ftype = ext2_ftype_of(n->mode);
+    const struct ext2_scan *sc;
+    struct ext2_room here;
     uint8_t entry[8 + EXT2_NAME_MAX + 4];
+    uint32_t used;
+    uint64_t off;
     int rc;
 
     if (d->unlinked) {
@@ -2141,61 +2186,31 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
         return rc;
     }
     dir_changed(d);
-    count = dir_hints(em, d);
-    window_open(em, &w);
-    for (;;) {
-        uint32_t here = cursor;
-        uint32_t index = here >> em->block_shift;
-        uint32_t used, room;
-        uint64_t off;
-        int got;
-
-        if (here < limit && here % em->block_size == 0 && index < count &&
-            d->dir_hints[index].valid && d->dir_hints[index].room < need) {
-            cursor += em->block_size;
-            continue;
-        }
-        got = here < limit ? dir_scan_in(em, d, &w, &cursor, &sc, 0) : 0;
-
-        if (got < 0) {
-            window_close(&w);
-            return got;
-        }
-        if (got == 0 && start != 0) {
-            cursor = 0;
-            limit = start;
-            start = 0;
-            continue;
-        }
-        if (got == 0) {
-            break;
-        }
-        room = dirent_room(&sc);
-        if (room < need) {
-            most = here % em->block_size == 0 || room > most ? room : most;
-            if (cursor % em->block_size == 0) {
-                dir_hint_full(em, d, here, most);
-            }
-            continue;
-        }
-        window_close(&w);
-        rc = dir_block_at(em, d, here, &off);
+    if (!room) {
+        rc = dir_find_room(em, d, NULL, name_len, &here);
         if (rc != 0) {
             return rc;
         }
-        d->add_from = here & ~(em->block_size - 1u);
-        dir_hint_added(em, d, here, name);
-        if (sc.ino == 0) {
-            rc = dirent_write(em, off, n->ino, sc.rec_len, name, name_len, ftype);
-        } else {
-            used = dirent_encode(entry, n->ino, room, name, name_len,
-                                 (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ftype : 0);
-            rc = dirent_split(em, off, &sc, entry, used);
-        }
-        return rc == 0 ? name_commit(em, d, n, off, sc.rec_len, how) : rc;
+        room = &here;
     }
-    window_close(&w);
-    return dir_grow(em, d, name, n, ftype, how);
+    if (!room->found) {
+        return dir_grow(em, d, name, n, ftype, how);
+    }
+    sc = &room->entry;
+    rc = dir_block_at(em, d, room->at, &off);
+    if (rc != 0) {
+        return rc;
+    }
+    d->add_from = room->at & ~(em->block_size - 1u);
+    dir_hint_added(em, d, room->at, name);
+    if (sc->ino == 0) {
+        rc = dirent_write(em, off, n->ino, sc->rec_len, name, name_len, ftype);
+    } else {
+        used = dirent_encode(entry, n->ino, dirent_room(sc), name, name_len,
+                             (em->incompat & EXT2_INCOMPAT_FILETYPE) ? ftype : 0);
+        rc = dirent_split(em, off, sc, entry, used);
+    }
+    return rc == 0 ? name_commit(em, d, n, off, sc->rec_len, how) : rc;
 }
 
 /**
@@ -2714,8 +2729,7 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
     struct ext2_node *d = dir ? dir : mnt->root;
     struct posix_acl_new acls;
     struct ext2_node *n;
-    struct ext2_scan sc;
-    uint32_t at, prev;
+    struct ext2_room room;
     int rc;
 
     rc = ext2_assert_writable(mnt, em);
@@ -2729,7 +2743,7 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
     if (k_strlen(name) > EXT2_NAME_MAX) {
         return -ENAMETOOLONG;
     }
-    rc = dir_find(em, d, name, &at, &prev, &sc);
+    rc = dir_find_room(em, d, name, (uint32_t)k_strlen(name), &room);
     if (rc < 0) {
         return rc;
     }
@@ -2745,7 +2759,7 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
     sleep_lock_subclass(0);
     rc = ext2_acl_init(mnt, n, &acls);
     if (rc == 0) {
-        rc = dir_add(em, d, name, n, 1, DIR_BACK);
+        rc = dir_add(em, d, name, n, DIR_BACK, &room);
     }
     bcache_order_end();
     if (rc != 0) {
@@ -2833,9 +2847,8 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     struct ext2_node *d = dir ? dir : mnt->root;
     struct posix_acl_new acls;
     struct ext2_node *n;
-    struct ext2_scan sc;
+    struct ext2_room room;
     uint32_t type = mode & S_IFMT_;
-    uint32_t at, prev;
     int rc;
 
     if (type != S_IFIFO_ && type != S_IFSOCK_ && type != S_IFCHR_ && type != S_IFBLK_) {
@@ -2852,7 +2865,7 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (k_strlen(name) > EXT2_NAME_MAX) {
         return -ENAMETOOLONG;
     }
-    rc = dir_find(em, d, name, &at, &prev, &sc);
+    rc = dir_find_room(em, d, name, (uint32_t)k_strlen(name), &room);
     if (rc < 0) {
         return rc;
     }
@@ -2881,7 +2894,7 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
         rc = ext2_inode_store(em, n);
     }
     if (rc == 0) {
-        rc = dir_add(em, d, name, n, ext2_ftype_of(n->mode), DIR_BACK);
+        rc = dir_add(em, d, name, n, DIR_BACK, &room);
     }
     bcache_order_end();
     if (rc != 0) {
@@ -2979,8 +2992,8 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     struct ext2_node *d = dir ? dir : mnt->root;
     struct posix_acl_new acls;
     struct ext2_node *n;
-    struct ext2_scan sc;
-    uint32_t at, prev, b = 0;
+    struct ext2_room room;
+    uint32_t b = 0;
     uint8_t head[24];
     int rc, fresh;
 
@@ -2995,7 +3008,7 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (k_strlen(name) > EXT2_NAME_MAX) {
         return -ENAMETOOLONG;
     }
-    rc = dir_find(em, d, name, &at, &prev, &sc);
+    rc = dir_find_room(em, d, name, (uint32_t)k_strlen(name), &room);
     if (rc < 0) {
         return rc;
     }
@@ -3048,7 +3061,7 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
             rc = newdir_add(em, n->ino);
         }
         if (rc == 0) {
-            rc = dir_add(em, d, name, n, 2, DIR_BACK);
+            rc = dir_add(em, d, name, n, DIR_BACK, &room);
         }
         if (rc != 0) {
             ext2_node_nlink_set(d, d->nlink - 1);
@@ -3134,8 +3147,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
                     struct ext2_node *n)
 {
-    struct ext2_scan sc;
-    uint32_t at, prev;
+    struct ext2_room room;
     int first = n->linkable && n->nlink == 0;
     int rc;
 
@@ -3145,7 +3157,7 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
     if (n->nlink >= 65000) {
         return -EMLINK;
     }
-    rc = dir_find(em, d, name, &at, &prev, &sc);
+    rc = dir_find_room(em, d, name, (uint32_t)k_strlen(name), &room);
     if (rc < 0) {
         return rc;
     }
@@ -3161,7 +3173,7 @@ static int link_add(struct ext2_mount *em, struct ext2_node *d, const char *name
         n->unlinked = n->nlink == 0;
         return rc;
     }
-    rc = dir_add(em, d, name, n, ext2_ftype_of(n->mode), DIR_BACK);
+    rc = dir_add(em, d, name, n, DIR_BACK, &room);
     bcache_order_end();
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
@@ -3238,8 +3250,7 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
     struct ext2_node *n;
-    struct ext2_scan sc;
-    uint32_t at, prev;
+    struct ext2_room room;
     uint32_t tlen = (uint32_t)k_strlen(target);
     int rc;
 
@@ -3257,7 +3268,7 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
     if (tlen == 0 || tlen >= em->block_size) {
         return -ENAMETOOLONG;
     }
-    rc = dir_find(em, d, name, &at, &prev, &sc);
+    rc = dir_find_room(em, d, name, (uint32_t)k_strlen(name), &room);
     if (rc < 0) {
         return rc;
     }
@@ -3293,7 +3304,7 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
         rc = ext2_inode_store(em, n);
     }
     if (rc == 0) {
-        rc = dir_add(em, d, name, n, 7, DIR_BACK);
+        rc = dir_add(em, d, name, n, DIR_BACK, &room);
     }
     bcache_order_end();
     if (rc != 0) {
@@ -3419,7 +3430,7 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
     }
     rc = od != nd ? path_commit(em, nd) : 0;
     if (rc == 0) {
-        rc = dir_add(em, nd, r->newname, n, 2, DIR_ORDER);
+        rc = dir_add(em, nd, r->newname, n, DIR_ORDER, NULL);
     }
     if (rc != 0) {
         return rc;
@@ -3505,9 +3516,8 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
     }
-    rc = victim
-             ? dir_replace(em, nd, nat, nsc, n)
-             : dir_add(em, nd, r->newname, n, ext2_ftype_of(n->mode), move ? DIR_MOVE : DIR_ORDER);
+    rc = victim ? dir_replace(em, nd, nat, nsc, n)
+                : dir_add(em, nd, r->newname, n, move ? DIR_MOVE : DIR_ORDER, NULL);
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
