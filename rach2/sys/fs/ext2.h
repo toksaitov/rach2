@@ -38,8 +38,20 @@ extern const struct vfs_type vfs_ext2_type;
 /** Whether a `put` of the held `node` of `mnt`, were it the last, would write
  * nothing and only free memory: the inode is linked, no change of it waits
  * for a store, no block it shares waits for its fsync, and the mount has no
- * other inode to end. The caller holds the big lock. */
+ * other inode to end. A look without a lock: another holder may change the
+ * inode right after it. */
 int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node);
+
+/**
+ * The name cache has taken a hold on `node`, a held inode, for an entry it
+ * names or whose directory it is, or with `delta` -1 is about to give one
+ * back. `made` is set when a call has just made or moved the name: the last
+ * close of the inode then stores a change no store has put in the block
+ * cache, though the entry holds the inode still, as it does with no entry
+ * (`ext2_put`). Called under the cache's spinlock; takes a spinlock and does
+ * not sleep.
+ */
+void ext2_name_held(void *node, int delta, int made);
 
 /** The nodes in memory that every ext2 mount's search for an inode by its
  * number has read since boot, for /proc/stat: one or two for each search

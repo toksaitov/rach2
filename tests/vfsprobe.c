@@ -44,6 +44,8 @@
 #define O_EXCL      0200
 #define O_TRUNC     01000
 #define O_DIRECTORY 0200000
+#define O_DIRECT    040000
+#define F_SETFL     4
 #define O_APPEND    02000
 
 #define S_IFIFO 0010000
@@ -228,6 +230,16 @@ static const struct row rows[] = {
      STATFS_MAGIC_EXT2},
     {"unmount the tmpfs elsewhere", "cwd-unlocked", STATFS_MAGIC_EXT2},
     {"chdir back to the root after the lock rows", "cwd-unlocked", STATFS_MAGIC_EXT2},
+    {"make, link, rename and remove names for the lock row", "names-unlocked", STATFS_MAGIC_EXT2},
+    {"an open that makes its file takes no hold of the big lock", "names-unlocked",
+     STATFS_MAGIC_EXT2},
+    {"the close of a new file takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
+    {"a link takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
+    {"a rename of a file takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
+    {"a symlink takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
+    {"a mkdir takes no hold of the big lock", "names-unlocked", STATFS_MAGIC_EXT2},
+    {"an unlink of one of two names takes no hold of the big lock", "names-unlocked",
+     STATFS_MAGIC_EXT2},
     {"the files of the shared-record rows", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"the child of the shared-record rows", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"arm the walk gate", "unlocked-shared", STATFS_MAGIC_EXT2},
@@ -646,6 +658,77 @@ static void cwd_unlocked_rows(unsigned magic)
     fail_undo = 0;
 }
 
+/* The rounds of `names_change_round` that `names_unlocked_row` counts for
+ * each call. */
+#define NAMES_ROUNDS 4
+
+/** Make a file n in the working directory /vp/d, link it to l, rename it to r,
+ * link to that by the symbolic link s, make the directory k, and remove them
+ * all, or fail: l, one of the file's two names, by unlink, and the last names
+ * by unlinkat, whose holds are counted apart. */
+static void names_change_round(void)
+{
+    int fd = syscall3(SYS_OPEN, (long)"n", O_WRONLY | O_CREAT | O_EXCL, 0644);
+
+    if (fd < 0 || syscall1(SYS_CLOSE, fd) != 0 || syscall2(SYS_LINK, (long)"n", (long)"l") != 0 ||
+        syscall2(SYS_RENAME, (long)"n", (long)"r") != 0 ||
+        syscall2(SYS_SYMLINK, (long)"r", (long)"s") != 0 ||
+        syscall2(SYS_MKDIR, (long)"k", 0755) != 0 || syscall1(SYS_UNLINK, (long)"l") != 0 ||
+        syscall3(SYS_UNLINKAT, AT_FDCWD, (long)"s", 0) != 0 ||
+        syscall3(SYS_UNLINKAT, AT_FDCWD, (long)"r", 0) != 0 ||
+        syscall1(SYS_RMDIR, (long)"k") != 0) {
+        fail("make, link, rename and remove names for the lock row");
+    }
+}
+
+/**
+ * On an ext2 root an open that makes its file, a link, a rename of a file, a
+ * symlink, a mkdir and an unlink of one of a file's names take no hold of the
+ * big lock, by bkl/calls's counts, once a round has brought the directory
+ * into the name cache. A reading of the counts is an open and a close under
+ * the lock itself, so what two readings with nothing between them differ by
+ * is what one adds. An rmdir takes the lock, for its look at the processes'
+ * roots, and the unlink of a last name may, for the pages a shared mapping
+ * left (`ext2_put`); neither is judged. The conditions are
+ * `cwd_unlocked_rows`'s.
+ */
+static void names_unlocked_row(unsigned magic)
+{
+    static const struct {
+        int nr;
+        const char *why;
+    } calls[] = {{SYS_OPEN, "an open that makes its file takes no hold of the big lock"},
+                 {SYS_CLOSE, "the close of a new file takes no hold of the big lock"},
+                 {SYS_LINK, "a link takes no hold of the big lock"},
+                 {SYS_RENAME, "a rename of a file takes no hold of the big lock"},
+                 {SYS_SYMLINK, "a symlink takes no hold of the big lock"},
+                 {SYS_MKDIR, "a mkdir takes no hold of the big lock"},
+                 {SYS_UNLINK, "an unlink of one of two names takes no hold of the big lock"}};
+    unsigned first, before, i;
+    int k;
+
+    if (magic != STATFS_MAGIC_EXT2 || !locks_counted) {
+        return;
+    }
+    if (syscall1(SYS_CHDIR, (long)"/vp/d") != 0) {
+        fail("make, link, rename and remove names for the lock row");
+    }
+    names_change_round();
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        first = call_holds(calls[i].nr);
+        before = call_holds(calls[i].nr);
+        for (k = 0; k < NAMES_ROUNDS; k++) {
+            names_change_round();
+        }
+        if (call_holds(calls[i].nr) - before != before - first) {
+            fail(calls[i].why);
+        }
+    }
+    if (syscall1(SYS_CHDIR, (long)"/") != 0) {
+        fail("make, link, rename and remove names for the lock row");
+    }
+}
+
 /* The walk gate of debugfs (debugfs.5), which stops a chosen thread at a
  * walk event until a write lets it go. */
 #define WALK_GATE "/sys/kernel/debug/vfs/walk_gate"
@@ -842,9 +925,10 @@ static int shared_cached = -1;  /* the links the walk without the big lock
                                    must follow, or -1 for any */
 
 /** The child of a shared-record row: on its go from `in`, open
- * `shared_path` relative to the working directory, with O_CREAT when
- * `full`, and exit with the count it reads, 97 for ELOOP, 98 for a file
- * other than `shared_ino`, or 100 and more. */
+ * `shared_path` relative to the working directory, with O_CREAT and O_DIRECT
+ * when `full`, which take the full walk whatever the name cache has, and exit
+ * with the count it reads, 97 for ELOOP, 98 for a file other than
+ * `shared_ino`, or 100 and more. */
 static void shared_child_run(int in, int full)
 {
     char byte, got[8];
@@ -853,7 +937,11 @@ static void shared_child_run(int in, int full)
     if (syscall3(SYS_READ, in, (long)&byte, 1) != 1) {
         sys_exit(100);
     }
-    fd = syscall3(SYS_OPEN, (long)shared_path, full ? O_RDONLY | O_CREAT : O_RDONLY, 0644);
+    fd = syscall3(SYS_OPEN, (long)shared_path, full ? O_RDONLY | O_CREAT | O_DIRECT : O_RDONLY,
+                  0644);
+    if (fd >= 0 && full) {
+        syscall3(SYS_FCNTL, fd, F_SETFL, 0); /* a read of a few bytes */
+    }
     if (fd == -ELOOP) {
         sys_exit(97);
     }
@@ -890,10 +978,9 @@ static int shared_change(int change)
 /**
  * Run one shared-record row: a child that shares the working directory and
  * the root (CLONE_FS) opens `shared_path` from the working directory
- * /vp/s/a, with O_CREAT when `full`, which takes the full walk when the walk
- * without the big lock finds no file there; the walk gate stops the child
- * at `event`; the parent makes the change `change`
- * (`shared_change`) and lets the walk go on. The child must exit with
+ * /vp/s/a, by the full walk when `full`; the walk gate stops the child at
+ * `event`; the parent makes the change `change` (`shared_change`) and lets
+ * the walk go on. The child must exit with
  * `want`, a count of bytes it read from `shared_ino` or 97 for ELOOP, and
  * the gate must count the full walk's restart, for `count` "restart", or
  * the one walk without the big lock given up, for "miss", and the links
@@ -966,15 +1053,15 @@ static void shared_run(const char *event, int full, int change, int want, const 
 /**
  * One shared-record row: the walk gate stops the child's walk of f where it
  * has taken its start and the walk sequence, the walk without the big lock
- * (`unlocked`), or with `full` the O_CREAT walk of g, which only /vp/s/b
- * holds, so that the walk without the big lock hands it to the full walk
- * under it (`full`); the parent chroots to /vp/s/b, which moves the shared
- * working directory there too, or with `cd` changes to it. The walk goes
- * again from the new directory, whose f or g holds 3 bytes and is the file
- * the child must open, by its inode: under the big lock, and the gate
- * counts that one walk given up, or for the full walk from its start, and
- * the gate counts the restart. Read past the change, the old directory's
- * pair would give f's 2 bytes, or make an empty g of another inode.
+ * (`unlocked`), or with `full` the walk under it of g, which only /vp/s/b
+ * holds, for an open that would make g (`full`); the parent chroots to
+ * /vp/s/b, which moves the shared working directory there too, or with `cd`
+ * changes to it. The walk goes again from the new directory, whose f or g
+ * holds 3 bytes and is the file the child must open, by its inode: under the
+ * big lock, and the gate counts that one walk given up, or for the full walk
+ * from its start, and the gate counts the restart. Read past the change, the
+ * old directory's pair would give f's 2 bytes, or make an empty g of another
+ * inode.
  */
 static void shared_row(int cd, int full)
 {
@@ -1000,15 +1087,13 @@ static void shared_row(int cd, int full)
 /**
  * The shared-record rows at the later points of the full walk: a chroot to
  * /vp/s/b by the thread sharing the record, while the walk gate holds the
- * child's O_CREAT walk at a `..` (`dotdot`), of ../b/f, after it has read
+ * child's walk at a `..` (`dotdot`), of ../b/f, after it has read
  * the absolute link l (`follow`), and at its end before its last check
  * (`done`), of g, sends the walk round from its start, in the new root and
  * from the new working directory, its root: ../b/f and l, which is
  * /vp/s/b/l there, a link to /b/f, then reach /vp/s/b/b/f, 4 bytes, and g
- * reaches /vp/s/b/g, 3 bytes. Each is a full walk: a path that begins with
- * `..` never takes the walk without the big lock, and that walk finds no
- * file at /vp/s/a/l's target /vp/s/b/b/g or at /vp/s/a/g, which hands an
- * O_CREAT open to the full walk. Read on from the old root and directory,
+ * reaches /vp/s/b/g, 3 bytes. Each is the full walk of an open that would make
+ * its file. Read on from the old root and directory,
  * the first would reach /vp/s/b/f, 3 bytes, and the others would make an
  * empty /vp/s/b/b/g and /vp/s/a/g.
  */
@@ -1683,23 +1768,26 @@ static void gated_swap(void)
 
 /**
  * A full walk that a change comes between at a sleep starts again from its
- * root, as Linux's does when its sequences fail (fs/namei.c `try_to_unlazy`
- * in 6.12). The gate stops a child's O_CREAT open of x/f where the lookup of
- * x sleeps, as a lookup of ext2 does when it reads the directory from the
- * disk, and the parent swaps x and y: the walk goes again and reads the 3
- * bytes of the new x's f, where going on in the directory it held would read
- * the 2 of the old. Then the gate stops an O_CREAT open of m/f, with a
- * tmpfs over m, where the walk has entered the tmpfs and waits for its
- * namespace lock, and the parent detaches the tmpfs: the walk goes again and
- * opens the 3 bytes of the f the tmpfs covered, where going on would make an
- * empty f in the detached tmpfs. The gate counts the restarts.
+ * root, as Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in
+ * 6.12). The gate stops a child's O_CREAT open of ../x/f, whose `..`, which
+ * stays at the child's root, only the full walk takes for a creation, where
+ * the lookup of x may sleep, as one of ext2 does when it reads the directory
+ * from the disk, and the parent swaps x and y: the walk goes again and reads
+ * the 3 bytes of the new x's f, where going on in the directory it held would
+ * read the 2 of the old. Then the gate stops
+ * an O_CREAT open of m/f, with a tmpfs over m, where the walk has entered the
+ * tmpfs and waits for its namespace lock, and the parent detaches the tmpfs:
+ * the walk goes again and opens the 3 bytes of the f the tmpfs covered, where
+ * going on would make an empty f in the detached tmpfs. The gate counts the
+ * restarts.
  */
 static void gated_restart_rows(void)
 {
-    int pid = gated_start("a walk that a rename came between at a lookup's sleep starts again and "
-                          "opens the new name",
-                          "x/f", GATED_CREATE, "lookup", 0);
+    int pid;
 
+    gated_why = gate_why = "a walk that a rename came between at a lookup's sleep starts again and "
+                           "opens the new name";
+    pid = gated_start(gated_why, "../x/f", GATED_CREATE, "lookup", 0);
     gated_swap();
     if (gated_end(pid) != 3 || gate_count("restart") == 0) {
         fail(gated_why);
@@ -1851,30 +1939,40 @@ static int file_holds(const char *path, const char *text, int n)
 
 /**
  * A lookup that reads the disk, which the gate's `cold` forces by writing
- * every dirty block and dropping the root's names and the clean blocks,
+ * every dirty block and dropping the root's names and the clean blocks, needs
+ * no big lock: an open of x/f finishes without the full walk (`miss` 0). It
  * sleeps in ext2's load of the inode it found with the directory's lock let
  * go (`load`). The gate stops a child's open of x/f there, with x/f "xx"
- * and y/f "yyy", and the parent swaps x and y: the lookup and the walk go
- * again, and the open reaches the new x's f, by its inode and its bytes,
- * where going on would open the old. The same with O_TRUNC empties the new
- * x's f and leaves the old one's bytes. A cold lookup whose read the gate
+ * and y/f "yyy", and the parent swaps x and y: the walk gives up for the full
+ * one (`miss` 1), and the open reaches the new x's f, by its inode and its
+ * bytes, where going on would open the old. An open with O_TRUNC, which takes
+ * the full walk, starts again there (`restart`), empties the new x's f and
+ * leaves the old one's bytes. A cold lookup whose read the gate
  * fails (`ioerr`) is EIO, makes nothing, and leaves the directory to the
- * next walk. The gate counts the reads of the disk and the restarts.
+ * next walk. The gate counts the reads of the disk.
  */
 static void gated_cold_rows(void)
 {
     int pid;
 
+    gated_why = gate_why = "a lookup that reads the disk finishes without the full walk";
+    shared_file("/vp/g/x/f", "xx", 2, gated_why);
+    gated_ino = 0;
+    gated_text = "xx";
+    gate_write("cold", gated_why);
+    pid = gated_start(gated_why, "x/f", GATED_READ, "count", 0);
+    if (gated_end(pid) != 2 || gate_count("read") == 0 || gate_count("miss") != 0) {
+        fail(gated_why);
+    }
     gated_why = gate_why = "a lookup that reads the disk, which a rename comes between while it "
                            "loads the inode, opens the new name's file";
-    shared_file("/vp/g/x/f", "xx", 2, gated_why);
     gated_ino = gated_ino_of("/vp/g/y/f", "the inode of y/f");
     gated_text = "yyy";
     syscall0(SYS_SYNC);
     gate_write("cold", gated_why);
     pid = gated_start(gated_why, "x/f", GATED_READ, "load", 0);
     gated_swap();
-    if (gated_end(pid) != 3 || gate_count("read") == 0 || gate_count("restart") == 0) {
+    if (gated_end(pid) != 3 || gate_count("read") == 0 || gate_count("miss") != 1) {
         fail(gated_why);
     }
     gated_why = gate_why =
@@ -2950,6 +3048,7 @@ static void attr_rows(unsigned magic)
 static void unlocked_rows(unsigned magic)
 {
     cwd_unlocked_rows(magic);
+    names_unlocked_row(magic);
     shared_rows(magic);
     handle_rows(magic);
     gated_rows(magic);

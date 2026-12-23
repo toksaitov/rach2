@@ -6,14 +6,14 @@
 #include "kuser.h"
 
 /*
- * A kernel built with `KEXTRA=-DRACH2_LOCKDEP` (the `rach2-lockdep`
- * component) learns the order in which its locks are taken and reports,
- * once for each pair of locks, an order that could deadlock: a cycle, a
- * lock taken twice, a lock taken in an interrupt and elsewhere with
- * interrupts on, a sleep or sleeping lock under a spinlock or with
- * interrupts off, and the big lock taken under a spinlock. The boot goes
- * on after a report. lockdep.Readme.md describes the classes, the checks
- * and what they print.
+ * A kernel built with `KEXTRA=-DRACH2_LOCKDEP` (the `rach2-lockdep` component)
+ * learns the order in which its locks are taken and reports, once for each
+ * pair of locks, an order that could deadlock: a cycle, a lock taken twice, a
+ * lock taken in an interrupt and elsewhere with interrupts on, a sleep or
+ * sleeping lock under a spinlock, in an RCU read section or with interrupts
+ * off, and the big lock taken under a spinlock. The boot goes on after a
+ * report. lockdep.Readme.md describes the classes, the checks and what they
+ * print.
  *
  * Without the switch every hook below is an empty macro and a lock carries
  * no map, so the release kernel's code and data do not change.
@@ -103,6 +103,16 @@ void lockdep_might_sleep(uintptr_t ip);
  * with them off is how every sleep ends, so only the spinlock is wrong. */
 void lockdep_switch(uintptr_t ip);
 
+/** Note that this processor enters an RCU read section, or leaves one. */
+void lockdep_rcu_enter(void);
+void lockdep_rcu_leave(void);
+
+/** Report, once for each site, a quiescent state at `ip` inside a read
+ * section of this processor's, which a grace period would then not wait
+ * for: a sleep or a service point (`rcu_sleep_check`,
+ * include/linux/rcupdate.h). */
+void lockdep_rcu_quiet(uintptr_t ip);
+
 /** Report, once for each site, the big lock taken at `ip` while this
  * processor holds a spinlock. A trylock of the big lock does not wait and
  * is not checked. */
@@ -138,8 +148,9 @@ int32_t lockdep_inject_show(void *data, char *buf, uint32_t cap);
 
 /**
  * Run the trigger that `buf` names, "abba" for an order that closes a cycle
- * or "irq" for an interrupt inversion, each on locks of its own, so that a
- * test sees the checker report both; -EINVAL for any other word.
+ * or "irq" for an interrupt inversion, each on locks of its own, or "rcu"
+ * for a quiescent state in a read section, so that a test sees the checker
+ * report each; -EINVAL for any other word.
  */
 int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len);
 
@@ -158,6 +169,9 @@ int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len);
 #define lockdep_off_for_panic()                 ((void)0)
 #define lockdep_might_sleep(ip)                 ((void)0)
 #define lockdep_switch(ip)                      ((void)0)
+#define lockdep_rcu_enter()                     ((void)0)
+#define lockdep_rcu_leave()                     ((void)0)
+#define lockdep_rcu_quiet(ip)                   ((void)0)
 #define lockdep_bkl_acquire(ip)                 ((void)0)
 #define lockdep_irqs_on(ip)                     ((void)0)
 #define lockdep_assert_held(lock)               ((void)(lock))

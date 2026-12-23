@@ -179,6 +179,52 @@ static void hint_repair(uint64_t bytes)
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "the remount's repairs leave a clean volume");
 }
 
+/** The counts of changes of names in directory `d`, which has `name`: a walk
+ * stands beside a change of another name, and neither during nor after one
+ * of its own; and a lookup made during a change keeps no answer. */
+static void hint_counts(void *d, const char *name)
+{
+    struct walk_seen seen;
+    void *node = 0, *found = 0;
+    int during, rc;
+
+    check(walk_seen_begin(&seen, NULL) && dcache_lookup(&mnt, d, name, &node) == 0 &&
+              dcache_lookup_rcu(&mnt, d, name, &found, &seen) == 0 && found == node &&
+              seen.n == 1 && dcache_seen_still(&seen),
+          "a walk finds a cached name and stands with nothing changed");
+    dcache_change_begin(&mnt, d, "another");
+    check(dcache_seen_still(&seen) && dcache_lookup_rcu(&mnt, d, name, &found, &seen) == 0,
+          "a change of another name does not concern the walk");
+    dcache_change_end(&mnt, d, "another");
+    check(dcache_seen_still(&seen), "nor once it has ended");
+    dcache_change_begin(&mnt, d, name);
+    during = dcache_seen_still(&seen) || dcache_seen(&seen, d, name);
+    rc = dcache_lookup_rcu(&mnt, d, name, &found, &seen);
+    during |= rc != -EBUSY && rc != -EAGAIN;
+    dcache_forget(&mnt, d, name);
+    if (node) {
+        OPS->put(&mnt, node);
+        node = 0;
+    }
+    check(!during && dcache_lookup(&mnt, d, name, &node) == 0,
+          "a change of the name sends the walk away, and the type still answers");
+    dcache_change_end(&mnt, d, name);
+    seen.n = 0;
+    check(dcache_lookup_rcu(&mnt, d, name, &found, &seen) == -EAGAIN,
+          "the answer of a lookup made during the change is not kept");
+    if (node) {
+        OPS->put(&mnt, node);
+        node = 0;
+    }
+    check(dcache_lookup(&mnt, d, name, &node) == 0 &&
+              dcache_lookup_rcu(&mnt, d, name, &found, &seen) == 0 && found == node &&
+              dcache_seen_still(&seen),
+          "the next lookup's is");
+    if (node) {
+        OPS->put(&mnt, node);
+    }
+}
+
 /** Make the directory under a writable mount and exercise its lookups
  * before and after a new mount, then with a check and a write failure. */
 static void dir_hint_rows(void)
@@ -208,6 +254,7 @@ static void dir_hint_rows(void)
     }
     check(ino && names_ino(d, "a_manual_page_of_some_length_799.3.gz") == ino,
           "a fresh mount finds the same inode at a name near the end");
+    hint_counts(d, "a_manual_page_of_some_length_799.3.gz");
     hint_failed_write(d);
     OPS->put(&mnt, d);
     (void)unmount_rw();

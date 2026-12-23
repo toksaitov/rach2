@@ -24,7 +24,7 @@
  * a hub of its own.
  *
  * Everything the hub is asked is a control transfer on its endpoint zero,
- * one at a time per hub, stepped from the pump. Nothing here waits.
+ * one at a time per hub, stepped by the passes. Nothing here waits.
  */
 
 #include "hub.h"

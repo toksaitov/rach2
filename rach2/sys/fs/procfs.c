@@ -5576,20 +5576,20 @@ static int procfs_gen_vmstat(struct procfs_text *t)
  * says it is, its size and whether it is still there; on a machine that has
  * had a stick, a line with how many names are free and how many sticks have
  * been given up since boot; and, while the stack has not finished with a
- * device present (`usb_core_busy`), a last line with how many. A machine with
+ * device present (`usb_busy`), a last line with how many. A machine with
  * no controller, or one booted without USB, has the file, empty.
  *
- * The count is taken before the lines. Each line is read with interrupts off
- * for that line alone, so the pump can run between two of them and finish a
+ * The count is taken before the lines. Each line is read under its device's
+ * mutex alone, so the USB thread can run between two of them and finish a
  * device whose line was already passed; counted after, that device would be
  * neither listed nor busy. Counted first, a reading without the `busy` line
  * lists every device that was running when it began, since a device not in
- * progress then needs several passes of the pump before it runs.
+ * progress then needs several passes of the thread before it runs.
  */
 static int procfs_gen_usb(struct procfs_text *t)
 {
     int i;
-    int busy = usb_core_busy();
+    int busy = usb_busy();
     char line[96];
 
     for (i = 0; i < USB_MAX_DEVICES; i++) {
@@ -6022,7 +6022,7 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
     if (i == 0 && m->type == &vfs_krffs_type) {
         return 0;
     }
-    if (devfs_numbers(m->source, &major, &minor)) {
+    if (!m->type->nodev && devfs_numbers(m->source, &major, &minor)) {
         return (minor & 0xFFu) | major << 8 | (minor & ~0xFFu) << 12;
     }
     if (m->type == &vfs_devfs_type) {
@@ -6039,7 +6039,7 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
 
 uint32_t procfs_mount_id(const struct vfs_mount *m)
 {
-    return (uint32_t)(vfs_mount_index(m) + 1);
+    return m ? m->id : 0;
 }
 
 /** Whether the files of the synthetic mount `m` are of device `dev`. A

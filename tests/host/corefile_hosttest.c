@@ -539,12 +539,21 @@ const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
 }
 
 /** Nothing is mounted on a node of the model: NULL. */
-struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {
     (void)mnt;
     (void)node;
     (void)name;
-    return NULL;
+    return 0;
+}
+
+/** No name enters a nameless mount. */
+int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
+{
+    (void)mnt;
+    (void)node;
+    (void)name;
+    return 0;
 }
 
 /** The node a walk's keep has now: no walk keeps one here. */

@@ -12,10 +12,6 @@ int bkl_host_free;
 int bkl_host_elsewhere;
 int bkl_host_takes;
 static int depth_one;
-/* What a row does each time the code gives the lock back to nobody while
- * the row reports it free, as another processor would then run: ext2's
- * rows of operations on names give another process the turn there. */
-void (*bkl_host_gone)(void);
 /* Where the depth of the process that runs is kept, for a row whose
  * processes take turns inside their holds, each with a depth of its own;
  * NULL for the one depth of a test of one thread. */
@@ -43,9 +39,7 @@ void bkl_exit(void)
         if (*depth_now() == 0) {
             __builtin_trap();
         }
-        if (--*depth_now() == 0 && bkl_host_gone) {
-            bkl_host_gone();
-        }
+        --*depth_now();
     }
 }
 

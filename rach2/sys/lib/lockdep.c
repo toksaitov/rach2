@@ -10,6 +10,7 @@
 #include "../panic.h"
 #include "kerrno.h"
 #include "kstring.h"
+#include "rcu.h"
 #include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 #include "../proc/percpu.h"
@@ -58,6 +59,7 @@
 #define LD_BAD_RELEASE  10 /* a lock let go that the context does not hold */
 #define LD_NOT_HELD     11 /* lockdep_assert_held failed */
 #define LD_OFF          12 /* a pool is full: the checker stops */
+#define LD_SLEEP_RCU    13 /* a sleep or sleeping lock in an RCU read section */
 
 /* A class: the locks of one init site, or one static lock, at one
  * subclass (struct lock_class). */
@@ -731,10 +733,10 @@ static void ld_validate(struct lockdep_held_lock **list, int n, unsigned int c, 
 }
 
 /**
- * Report a sleep at `ip`, or the sleeping lock of class `c` taken there,
- * under a spinlock, in an interrupt, or with interrupts off, which `on`
- * says were on or not (`__might_sleep`, kernel/sched/core.c:8577, and the
- * wait-type check, lockdep.c:4793). Under the graph's lock.
+ * Report a sleep at `ip`, or the sleeping lock of class `c` taken there, under
+ * a spinlock, in an interrupt, in an RCU read section, or with interrupts off,
+ * which `on` says were on or not (`__might_sleep`, kernel/sched/core.c:8577,
+ * and the wait-type check, lockdep.c:4793). Under the graph's lock.
  */
 static void ld_check_sleep(struct percpu *cpu, unsigned int c, uintptr_t ip, int on, int irq)
 {
@@ -750,6 +752,10 @@ static void ld_check_sleep(struct percpu *cpu, unsigned int c, uintptr_t ip, int
     } else if (irq) {
         if (ld_once(LD_SLEEP_IRQ, what, 0)) {
             ld_report2(LD_SLEEP_IRQ, c, LD_NONE, ip, 0);
+        }
+    } else if (cpu->lockdep_rcu != 0) {
+        if (ld_once(LD_SLEEP_RCU, what, 0)) {
+            ld_report2(LD_SLEEP_RCU, c, LD_NONE, ip, cpu->lockdep_rcu_ip);
         }
     } else if (!on) {
         if (ld_once(LD_SLEEP_OFF, what, 0)) {
@@ -819,6 +825,28 @@ static const char *ld_off_reason(int why)
     }
 }
 
+/** Print the first line of the report `r` of a sleep or a sleeping lock. */
+static void put_sleep(struct ld_text *t, const struct ld_report *r)
+{
+    if (r->a == LD_NONE) {
+        put_str(t, "sleep");
+    } else {
+        put_str(t, "sleeping lock ");
+        put_class(t, r->a);
+    }
+    put_at(t, r->ip_a);
+    if (r->kind == LD_SLEEP_SPIN) {
+        put_str(t, " under spinlock ");
+        put_class(t, r->b);
+        put_at(t, r->ip_b);
+    } else if (r->kind == LD_SLEEP_RCU) {
+        put_str(t, " in an RCU read section begun");
+        put_at(t, r->ip_b);
+    } else {
+        put_str(t, r->kind == LD_SLEEP_IRQ ? " in an interrupt" : " with interrupts off");
+    }
+}
+
 /** Print report `r` through klog's report path `how`. */
 static void ld_print_one(int how, struct percpu *cpu, const struct ld_report *r)
 {
@@ -865,20 +893,8 @@ static void ld_print_one(int how, struct percpu *cpu, const struct ld_report *r)
     case LD_SLEEP_SPIN:
     case LD_SLEEP_IRQ:
     case LD_SLEEP_OFF:
-        if (r->a == LD_NONE) {
-            put_str(&t, "sleep");
-        } else {
-            put_str(&t, "sleeping lock ");
-            put_class(&t, r->a);
-        }
-        put_at(&t, r->ip_a);
-        if (r->kind == LD_SLEEP_SPIN) {
-            put_str(&t, " under spinlock ");
-            put_class(&t, r->b);
-            put_at(&t, r->ip_b);
-        } else {
-            put_str(&t, r->kind == LD_SLEEP_IRQ ? " in an interrupt" : " with interrupts off");
-        }
+    case LD_SLEEP_RCU:
+        put_sleep(&t, r);
         break;
     case LD_BKL_SPIN:
         put_str(&t, "big lock");
@@ -1027,7 +1043,8 @@ void lockdep_acquire(struct lockdep_map *map, unsigned int subclass, int how, ui
             return;
         }
     }
-    if (how == LOCKDEP_SLEEPING && (cpu->lockdep_spin.depth != 0 || irq || !on)) {
+    if (how == LOCKDEP_SLEEPING &&
+        (cpu->lockdep_spin.depth != 0 || irq || !on || cpu->lockdep_rcu != 0)) {
         raw_spin_lock(&graph_lock);
         ld_check_sleep(cpu, c, ip, on, irq);
         raw_spin_unlock(&graph_lock);
@@ -1121,7 +1138,7 @@ void lockdep_might_sleep(uintptr_t ip)
     }
     cpu = this_cpu();
     irq = in_interrupt();
-    if (cpu->lockdep_spin.depth != 0 || irq || !on) {
+    if (cpu->lockdep_spin.depth != 0 || irq || !on || cpu->lockdep_rcu != 0) {
         raw_spin_lock(&graph_lock);
         ld_check_sleep(cpu, LD_NONE, ip, on, irq);
         raw_spin_unlock(&graph_lock);
@@ -1142,6 +1159,54 @@ void lockdep_switch(uintptr_t ip)
         raw_spin_lock(&graph_lock);
         ld_check_sleep(cpu, LD_NONE, ip, 1, 0);
         raw_spin_unlock(&graph_lock);
+    }
+    ld_leave(flags);
+}
+
+/** The section is counted with the checker on or off, and in an interrupt,
+ * whose own sections end before it does. */
+void lockdep_rcu_enter(void)
+{
+    uint32_t flags = kirq_save();
+    struct percpu *cpu = this_cpu();
+
+    if (cpu->lockdep_rcu++ == 0) {
+        cpu->lockdep_rcu_ip = (uintptr_t)(const char *)__builtin_return_address(0);
+    }
+    kirq_restore(flags);
+}
+
+/** A section a sleep broke may end on another processor, which counts
+ * none. */
+void lockdep_rcu_leave(void)
+{
+    uint32_t flags = kirq_save();
+    struct percpu *cpu = this_cpu();
+
+    if (cpu->lockdep_rcu != 0) {
+        cpu->lockdep_rcu--;
+    }
+    kirq_restore(flags);
+}
+
+/** The count starts again after a report, since the thread may go on on
+ * another processor. */
+void lockdep_rcu_quiet(uintptr_t ip)
+{
+    struct percpu *cpu;
+    uint32_t flags;
+
+    if (!ld_enter(&flags)) {
+        return;
+    }
+    cpu = this_cpu();
+    if (cpu->lockdep_rcu != 0) {
+        raw_spin_lock(&graph_lock);
+        if (ld_once(LD_SLEEP_RCU, ip, 0)) {
+            ld_report2(LD_SLEEP_RCU, LD_NONE, LD_NONE, ip, cpu->lockdep_rcu_ip);
+        }
+        raw_spin_unlock(&graph_lock);
+        cpu->lockdep_rcu = 0;
     }
     ld_leave(flags);
 }
@@ -1408,7 +1473,7 @@ static int inject_is(const char *word, uint32_t len, const char *name)
 
 int32_t lockdep_inject_show(void *data, char *buf, uint32_t cap)
 {
-    static const char text[] = "abba\nirq\n";
+    static const char text[] = "abba\nirq\nrcu\n";
     const uint32_t n = sizeof(text) - 1u;
 
     (void)data;
@@ -1428,6 +1493,10 @@ int32_t lockdep_inject_store(void *data, const char __user *buf, uint32_t len)
         inject_abba();
     } else if (inject_is(word, len, "irq")) {
         inject_irq_inversion();
+    } else if (inject_is(word, len, "rcu")) {
+        rcu_read_lock();
+        rcu_qs();
+        rcu_read_unlock();
     } else {
         return -EINVAL;
     }

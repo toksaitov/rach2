@@ -347,7 +347,8 @@ struct vfs_mount;
  * type gave it, as a devpts instance's; 0 on the KRFFS root; else the
  * synthetic types' own numbers, and the entry's index plus 16 for any other
  * mount. It reads the record alone, so a walk of the table may ask it of a
- * mount being made or unmounted. */
+ * mount being made or unmounted, and needs no lock for a mount of a type
+ * with no device, whose source is any text. */
 uint32_t procfs_mount_dev(int i, const struct vfs_mount *m);
 
 /** The name of the `idx`-th file system type /proc/filesystems lists, in

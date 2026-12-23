@@ -12,6 +12,7 @@
 #include "paging.h"
 #include "rmap.h"
 #include "swap.h"
+#include "../arch/arch.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
@@ -152,6 +153,35 @@ static void disown(struct shmem *sh, uintptr_t phys)
     if (_owner && f < _owner_frames && _owner[f] == sh) {
         _owner[f] = NULL;
         lru_unhold(phys);
+    }
+}
+
+void shmem_size_set(struct shmem *sh, uint64_t size)
+{
+    volatile uint32_t *moves = &sh->size_moves;
+
+    (*moves)++;
+    k_barrier();
+    sh->size = size;
+    k_barrier();
+    (*moves)++;
+}
+
+uint64_t shmem_size(const struct shmem *sh)
+{
+    const volatile struct shmem *now = sh;
+    uint32_t moves;
+    uint64_t size;
+
+    for (;;) {
+        moves = now->size_moves;
+        k_barrier();
+        size = now->size;
+        k_barrier();
+        if (!(moves & 1u) && now->size_moves == moves) {
+            return size;
+        }
+        arch_relax();
     }
 }
 
@@ -456,7 +486,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
         frame_unref(phys);
         done += take;
         if (off + done > sh->size) {
-            sh->size = off + done;
+            shmem_size_set(sh, off + done);
         }
     }
     if (done || count == 0) {
@@ -560,7 +590,7 @@ int shmem_truncate(struct shmem *sh, uint64_t size)
         filemap_shmem_cut(sh, keep);
     }
     cut_pages(sh, keep, 0);
-    sh->size = size;
+    shmem_size_set(sh, size);
     return 0;
 }
 
@@ -795,7 +825,7 @@ static void free_all(struct shmem *sh, int give_way)
         (void)wq_wait_event_nointr(&_unuse_wq, unuse_done, sh);
     }
     shmem_set_swap(sh, 0);
-    sh->size = 0;
+    shmem_size_set(sh, 0);
     kfree(sh->leaves);
     sh->leaves = NULL;
     sh->nleaves = 0;

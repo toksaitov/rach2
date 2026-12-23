@@ -4,34 +4,29 @@
  *
  * Three things happen here. A logical unit the class driver has brought up
  * is registered as a disk, given the lowest free number, and has its
- * partition table read by the partition service, as a SATA disk's is; the
- * sectors the service reads come through the pump, a request at a time,
- * since there is no process to put to sleep there. A stick that has gone
- * stops being served, its nodes are hidden and its cache buffers are dealt
- * with. And a stick that has gone and that nothing holds any more is
- * reclaimed: its number and its node slots go to the next disk registered,
- * and the class driver's transport slot goes back when no other logical unit
- * of the same stick still uses it.
+ * partition table read by the partition service, as a SATA disk's is. A
+ * stick that has gone stops being served, its nodes are hidden and its cache
+ * buffers are dealt with. And a stick that has gone and that nothing holds
+ * any more is reclaimed: its number and its node slots go to the next disk
+ * registered, and the class driver's transport slot goes back when no other
+ * logical unit of the same stick still uses it.
  *
- * Registering and reclaiming touch what a process inside a system call may
- * be in the middle of changing, so those run at a system call's entry,
- * before the dispatch, or on a pump pass that did not interrupt a system
- * call (`settle`). Reading a partition table is not one of those: the scan
- * advances on every pump pass, and at its end gives the disk its table and
- * publishes its whole-disk window, since it touches only its own stick.
+ * The step of the USB stack, which finds an arrival and a departure, only
+ * notes them in the stick's record and wakes the thread `usb-storage`, which
+ * does the three in passes (`usbdisk_service`), as Linux's hub thread
+ * registers and disconnects a device (`hub_event`, drivers/usb/core/hub.c)
+ * and usb-storage scans it from a work item of its own
+ * (`usb_stor_scan_dwork`, drivers/usb/storage/usb.c). A pass sleeps for the
+ * sectors of a table and for the buffer cache's write lock, which a writer
+ * may hold for a long walk. Before the first thread runs, `usb_init` makes a
+ * pass itself, so that a stick plugged in at boot is a disk when init
+ * starts.
  *
- * The farewell to a stick that has gone tells the buffer cache, whose write
- * lock a writer may hold for a long walk, so it may sleep. The USB thread
- * makes it, with interrupts on, after the step that found the port empty
- * (`usbdisk_farewell`), as Linux's hub thread disconnects a device
- * (`hub_event`, drivers/usb/core/hub.c); the pump runs with interrupts off
- * and may be in a tick, where a sleep would stop the program it interrupted.
- *
- * Kernel code runs on one processor at a time, under the big lock
- * (`proc/smp.h`), and a system call is not preempted, so no count is half
- * updated at either moment; and a process only ever sleeps at a point where
- * each thing it holds has already been recorded in a count `usbdisk_holds`
- * reads, so the processes asleep inside system calls are counted exactly.
+ * A pass holds the big lock (`proc/smp.h`) but where it sleeps, and a system
+ * call is not preempted, so no count is half updated while the pass reads
+ * it; and a process only ever sleeps at a point where each thing it holds
+ * has already been recorded in a count `usbdisk_holds` reads, so the
+ * processes asleep inside system calls are counted exactly.
  */
 
 #include "usbdisk.h"
@@ -41,9 +36,14 @@
 #include "../fs/vfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
+#include "../proc/mutex.h"
 #include "../proc/process.h"
+#include "../proc/sched.h"
+#include "../proc/wait_queue.h"
+#include "../timer.h"
+#include "../udelay.h"
 #include "../usb/msc.h"
 #include "../usb/usb.h"
 #include "block.h"
@@ -58,6 +58,9 @@
 #define STICK_LIVE     3 /* published */
 #define STICK_CLOSING  4 /* gone; the holds are being waited out */
 
+/* The step takes a free record and marks one closing; every other change is
+ * a pass's. Both change `state`, `slot` and `lun` under `usbdisk_lock`; the
+ * rest is the pass's alone. */
 struct usbdisk {
     int state;
     int slot;   /* the class driver's slot */
@@ -69,12 +72,35 @@ struct usbdisk {
 static struct usbdisk sticks[USBDISK_MAX];
 static uint32_t teardowns;
 
-/* Set when a stick is waiting to be registered or reclaimed; read by the
- * syscall entry and by the pump (usbdisk.h). */
-volatile int usbdisk_waiting;
+/* The records' states, and `asked`. Taken with interrupts off, and only the
+ * class driver's lock is taken inside it (`msc_lun_device`). */
+static struct spinlock usbdisk_lock = SPINLOCK_INIT_NAMED("usbdisk_lock");
+
+/* Set by the step when it changed a record, and cleared as a pass begins. */
+static volatile int asked;
+
+/* Held by the pass under way, which sleeps; outside every other lock. */
+static struct mutex pass_mutex = {0,
+                                  -1,
+                                  0,
+                                  {0}
+#ifdef RACH2_LOCKDEP
+                                  ,
+                                  LOCKDEP_MAP_STATIC("usbdisk_pass")
+#endif
+};
+
+/* Where `usb-storage` sleeps. */
+static wait_queue_t storage_wq;
+
+#ifndef RACH2_HOSTTEST
+/* The thread `usb-storage`, NULL until init's first exec starts it. */
+static process_t *storage_thread;
+#endif
 
 void usbdisk_arrived(int slot, int lun)
 {
+    uint32_t flags = spin_lock_irqsave(&usbdisk_lock);
     int n;
 
     for (n = 0; n < USBDISK_MAX; n++) {
@@ -82,38 +108,46 @@ void usbdisk_arrived(int slot, int lun)
             break;
         }
     }
+    if (n < USBDISK_MAX) {
+        sticks[n].slot = slot;
+        sticks[n].lun = lun;
+        sticks[n].marked = 0;
+        sticks[n].disk = 0;
+        sticks[n].state = STICK_ARRIVED;
+        asked = 1;
+    }
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
     if (n == USBDISK_MAX) {
         klog(KLOG_WARN, "usbdisk", "refused: slot %d lun %d: every record is taken", slot, lun);
         return;
     }
-    sticks[n].slot = slot;
-    sticks[n].lun = lun;
-    sticks[n].marked = 0;
-    sticks[n].disk = 0;
-    sticks[n].state = STICK_ARRIVED;
-    usbdisk_waiting = 1;
+    wq_wake_all(&storage_wq);
 }
 
 void usbdisk_left(int slot)
 {
+    uint32_t flags = spin_lock_irqsave(&usbdisk_lock);
     int n;
     int named = 0;
 
     for (n = 0; n < USBDISK_MAX; n++) {
         if (sticks[n].state != STICK_NONE && sticks[n].slot == slot) {
+            block_device_t *dev = msc_lun_device(slot, sticks[n].lun);
+
             named = 1;
-            if (sticks[n].disk) {
-                sticks[n].disk->dev->flags |= BLOCK_GONE;
+            if (dev) {
+                dev->flags |= BLOCK_GONE;
             }
-            if (sticks[n].state != STICK_CLOSING) {
-                sticks[n].state = STICK_CLOSING;
-                usbdisk_waiting = 1;
-            }
+            sticks[n].state = STICK_CLOSING;
+            asked = 1;
         }
     }
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
     if (!named) {
         msc_release(slot);
+        return;
     }
+    wq_wake_all(&storage_wq);
 }
 
 uint32_t usbdisk_teardowns(void)
@@ -173,8 +207,8 @@ int usbdisk_holds(int n)
 }
 
 /** Whether anything holds the stick `n`. The cache is asked only when no
- * count holds it: a stick that was pulled while mounted is asked about at
- * every call's entry (`settle`) until its mount goes. */
+ * count holds it: a stick that was pulled while mounted is asked about ten
+ * times a second until its mount goes. */
 static int stick_held(int n)
 {
     struct disk *d = sticks[n].disk;
@@ -182,197 +216,77 @@ static int stick_held(int n)
     return d && (counted_holds(d) != 0 || buffer_holds(d) != 0);
 }
 
-/*
- * The reading of a stick's table, from the pump, where there is no process
- * to put to sleep. The partition service reads through a callback, so it
- * is given one that answers from a cache of sectors fetched the way the
- * pump does everything: a request started, and checked on the passes that
- * follow. A pass of the service that reads a sector the cache does not have
- * is a miss; the pass's result is dropped, the sector is fetched, and the
- * service runs again once it has arrived, until a pass reads nothing new.
- * One table is read at a time, and a second stick waits.
- */
-#define SCAN_CACHE_SECTORS 96 /* sector 0, two headers and arrays, the EBR chain */
-
-static int scan_n = -1; /* the record being read, -1 for none */
-
-/* The scan's cache and buffers, left without an initializer so that their
-   73 KB stay in .bss and out of the kernel file. */
-static struct {
-    int cached; /* the sectors in `lba` and `sector` */
-    uint64_t lba[SCAN_CACHE_SECTORS];
-    uint8_t sector[SCAN_CACHE_SECTORS][BLOCK_SECTOR_SIZE];
-    int miss; /* the pass read a sector not cached, `miss_lba` */
-    uint64_t miss_lba;
-    uint32_t miss_count;
-    struct block_request *request; /* the read in flight, or NULL */
-    uint32_t generation;
-    uint64_t request_lba;
-    uint32_t request_count;
-    uint8_t work[PART_WORK_BYTES];
-    struct part_table table;
-    uint8_t got[BLOCK_REQ_SECTORS * BLOCK_SECTOR_SIZE]; /* what a finished request read */
-} scan;
-
-/**
- * The partition service's read, from the cache. Returns 0, or -1 for a read
- * of a sector the cache lacks; the first such sector, and the rest of that
- * read up to a page, is noted as the miss.
- */
-static int scan_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
+/** Whether the caller can sleep for a stick's answer: a thread in a call or
+ * marked as in one, with the scheduler on. */
+static int may_sleep(void)
 {
-    uint8_t *out = (uint8_t *)buf;
-    uint32_t i;
-
-    (void)ctx;
-    for (i = 0; i < count; i++) {
-        int k, found = -1;
-
-        for (k = 0; k < scan.cached; k++) {
-            if (scan.lba[k] == lba + i) {
-                found = k;
-            }
-        }
-        if (found < 0) {
-            if (!scan.miss) {
-                scan.miss = 1;
-                scan.miss_lba = lba + i;
-                scan.miss_count = count - i;
-                if (scan.miss_count > BLOCK_REQ_SECTORS) {
-                    scan.miss_count = BLOCK_REQ_SECTORS;
-                }
-            }
-            return -1;
-        }
-        k_memcpy(out + i * BLOCK_SECTOR_SIZE, scan.sector[found], BLOCK_SECTOR_SIZE);
-    }
-    return 0;
-}
-
-/** Run the service over the cache: 1 when it finished, 0 when a sector is
- * being fetched, -1 when the stick has gone, the cache would overflow, or no
- * request can be had. */
-static int scan_pass(int n)
-{
-    struct usbdisk *st = &sticks[n];
-    block_device_t *dev = msc_lun_device(st->slot, st->lun);
-
-    if (!dev) {
-        return -1;
-    }
-    scan.miss = 0;
-    (void)part_scan(&scan.table, scan_read, 0, dev->sector_count, scan.work);
-    if (!scan.miss) {
-        return 1;
-    }
-    if (scan.cached + (int)scan.miss_count > SCAN_CACHE_SECTORS) {
-        klog(KLOG_WARN, "usbdisk", "slot %d lun %d: its table needs more sectors than are read",
-             st->slot, st->lun);
-        return -1;
-    }
-    scan.request = block_request_begin(dev, scan.miss_lba, scan.miss_count, &scan.generation);
-    if (!scan.request) {
-        return -1;
-    }
-    scan.request_lba = scan.miss_lba;
-    scan.request_count = scan.miss_count;
-    return 0;
-}
-
-/** The stick has been read: give the disk its table and publish its
- * whole-disk window, or close a stick whose disk or device has gone. */
-static void scan_done(int n)
-{
-    struct usbdisk *st = &sticks[n];
-    struct disk *d = st->disk;
-    block_device_t *dev = msc_lun_device(st->slot, st->lun);
-
-    scan_n = -1;
-    if (!d || !dev) {
-        st->state = STICK_CLOSING;
-        return;
-    }
-    disk_set_table(d, &scan.table, dev);
-    devfs_disk_publish(d);
-    st->state = STICK_LIVE;
-    klog(KLOG_INFO, "usbdisk", "disk%d: %s: %d MiB, %d partitions, %d passed over", d->number,
-         disk_table_name(d), (int)(dev->sector_count / 2048), d->table.count, d->table.refused);
+    return sched_is_enabled() && proc_in_syscall();
 }
 
 /**
- * Start or advance the one scan in progress; the pump calls it every pass.
- * A table that cannot be read leaves the disk with none (`PART_UNREAD`).
+ * A scan's read of the unit `ctx`, a `part_read_fn`.
  *
- * A stick pulled while its table was being read has a request in flight,
- * which is the device's until it answers or the deadline quarantines it, so
- * the scan checks it until one of those and only then lets the stick go.
+ * The thread sleeps for each answer as any reader does. Before the first
+ * thread, and in the kernel's own shell, the request is started and looked
+ * at every millisecond instead, and the stack is served in between
+ * (`usb_serve_idle`); the request's own deadline ends the wait for a stick
+ * that never answers.
  */
-static void scan_advance(void)
+static int unit_read(void *ctx, uint64_t lba, uint32_t count, void *buf)
 {
-    int n, rc;
+    block_device_t *dev = (block_device_t *)ctx;
+    uint8_t *out = (uint8_t *)buf;
 
-    if (scan_n < 0) {
-        for (n = 0; n < USBDISK_MAX; n++) {
-            if (sticks[n].state == STICK_SCANNING) {
-                break;
-            }
-        }
-        if (n == USBDISK_MAX) {
-            return;
-        }
-        scan_n = n;
-        scan.cached = 0;
-        scan.request = 0;
+    if (may_sleep()) {
+        return block_request(dev, 0, lba, count, buf);
     }
-    n = scan_n;
-    if (sticks[n].state != STICK_SCANNING) {
+    while (count > 0) {
+        uint32_t some = count > BLOCK_REQ_SECTORS ? BLOCK_REQ_SECTORS : count;
+        uint32_t generation = 0;
+        struct block_request *r = block_request_begin(dev, lba, some, &generation);
         int status = 0;
 
-        if (scan.request &&
-            !block_request_ended(scan.request, scan.generation, scan.got, &status)) {
-            return;
+        if (!r) {
+            return -EIO;
         }
-        scan.request = 0;
-        scan_n = -1;
-        return;
-    }
-    if (scan.request) {
-        int status = 0;
-        uint32_t i;
-
-        if (!block_request_ended(scan.request, scan.generation, scan.got, &status)) {
-            return;
+        while (!block_request_ended(r, generation, out, &status)) {
+            k_udelay(1000);
+            usb_serve_idle();
         }
-        scan.request = 0;
         if (status != 0) {
-            klog(KLOG_WARN, "usbdisk", "slot %d lun %d: its table could not be read",
-                 sticks[n].slot, sticks[n].lun);
-            scan.table.kind = PART_UNREAD;
-            scan.table.count = 0;
-            scan_done(n);
-            return;
+            return status;
         }
-        for (i = 0; i < scan.request_count; i++) {
-            scan.lba[scan.cached] = scan.request_lba + i;
-            k_memcpy(scan.sector[scan.cached], scan.got + i * BLOCK_SECTOR_SIZE, BLOCK_SECTOR_SIZE);
-            scan.cached++;
-        }
+        lba += some;
+        out += some * BLOCK_SECTOR_SIZE;
+        count -= some;
     }
-    rc = scan_pass(n);
-    if (rc == 1) {
-        scan_done(n);
-    } else if (rc < 0) {
-        scan.table.kind = PART_UNREAD;
-        scan.table.count = 0;
-        scan_done(n);
+    return 0;
+}
+
+/** Move the record `n` from state `from` to `to`, and return 1, or 0 when
+ * the step has marked it closing meanwhile. */
+static int move_on(int n, int from, int to)
+{
+    uint32_t flags = spin_lock_irqsave(&usbdisk_lock);
+    int same = sticks[n].state == from;
+
+    if (same) {
+        sticks[n].state = to;
     }
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
+    return same;
 }
 
 /**
  * Register the unit that arrived as a disk, with its identity from INQUIRY,
- * and start reading its table; a unit whose device has gone, or that the
- * registry has no room for, is closed. Nothing here sleeps: the registry
- * record is made in place, and the table comes through the pump.
+ * read its table and publish its whole-disk window. A unit whose device has
+ * gone, or that the registry has no room for, is closed, and a table that
+ * cannot be read leaves the disk with none (`PART_UNREAD`).
+ *
+ * The device's record is the class driver's, which keeps it until this
+ * file lets go of it (`msc_release`), so a stick pulled during the scan
+ * leaves the scan a device that answers `-EIO`; it is then not published,
+ * and the pass that follows bids it farewell.
  */
 static void bring_up(int n)
 {
@@ -382,13 +296,13 @@ static void bring_up(int n)
     struct disk *d;
 
     if (dev == 0) {
-        s->state = STICK_CLOSING;
+        (void)move_on(n, STICK_ARRIVED, STICK_CLOSING);
         return;
     }
     d = disk_register(dev, "usb", s->slot * MSC_MAX_LUNS + s->lun, 0);
     if (d == 0) {
         klog(KLOG_WARN, "usbdisk", "slot %d lun %d: the registry is full", s->slot, s->lun);
-        s->state = STICK_CLOSING;
+        (void)move_on(n, STICK_ARRIVED, STICK_CLOSING);
         return;
     }
     if (msc_lun_ident(s->slot, s->lun, &ident) == 0) {
@@ -402,7 +316,16 @@ static void bring_up(int n)
     }
     d->removable = 1;
     s->disk = d;
-    s->state = STICK_SCANNING;
+    if (!move_on(n, STICK_ARRIVED, STICK_SCANNING)) {
+        return;
+    }
+    (void)disk_scan_by(d, dev, unit_read);
+    if (!move_on(n, STICK_SCANNING, STICK_LIVE)) {
+        return;
+    }
+    devfs_disk_publish(d);
+    klog(KLOG_INFO, "usbdisk", "disk%d: %s: %d MiB, %d partitions, %d passed over", d->number,
+         disk_table_name(d), (int)(dev->sector_count / 2048), d->table.count, d->table.refused);
 }
 
 /** The stick has gone: hide its nodes, and tell the loop devices and the
@@ -436,116 +359,127 @@ static void reclaim(int n)
 {
     struct disk *d = sticks[n].disk;
     int number = d ? d->number : -1;
+    int slot = sticks[n].slot;
     int shared = 0;
+    uint32_t flags;
     int k;
 
     if (d) {
         disk_release(d);
     }
+    flags = spin_lock_irqsave(&usbdisk_lock);
     for (k = 0; k < USBDISK_MAX; k++) {
-        if (k != n && sticks[k].state != STICK_NONE && sticks[k].slot == sticks[n].slot) {
+        if (k != n && sticks[k].state != STICK_NONE && sticks[k].slot == slot) {
             shared = 1;
         }
     }
-    if (!shared) {
-        msc_release(sticks[n].slot);
-    }
-    sticks[n].state = STICK_NONE;
     sticks[n].disk = 0;
     sticks[n].marked = 0;
+    sticks[n].state = STICK_NONE;
+    spin_unlock_irqrestore(&usbdisk_lock, flags);
+    if (!shared) {
+        msc_release(slot);
+    }
     teardowns++;
     if (number >= 0) {
         klog(KLOG_INFO, "usbdisk", "disk%d: reclaimed", number);
     }
 }
 
-int usbdisk_leaving(void)
+/** Bid farewell to each stick that has gone, and reclaim each that nothing
+ * holds. Returns how many are still held. */
+static int see_off(void)
 {
-    int n;
+    int n, held = 0;
 
-    if (!usbdisk_waiting) {
-        return 0;
-    }
     for (n = 0; n < USBDISK_MAX; n++) {
-        if (sticks[n].state == STICK_CLOSING && !sticks[n].marked) {
-            return 1;
+        if (sticks[n].state != STICK_CLOSING) {
+            continue;
         }
-    }
-    return 0;
-}
-
-void usbdisk_farewell(void)
-{
-    int n;
-
-    for (n = 0; n < USBDISK_MAX; n++) {
-        if (sticks[n].state == STICK_CLOSING && !sticks[n].marked) {
+        if (!sticks[n].marked) {
             close_down(n);
         }
+        if (stick_held(n)) {
+            held++;
+        } else {
+            reclaim(n);
+        }
     }
+    return held;
+}
+
+int usbdisk_service(void)
+{
+    int n, held;
+
+    if (!mutex_trylock(&pass_mutex)) {
+        return 0;
+    }
+    do {
+        asked = 0;
+        sched_mb(); /* before the records are read, which the step set before `asked` */
+        held = see_off();
+        for (n = 0; n < USBDISK_MAX && sticks[n].state != STICK_ARRIVED; n++) {
+        }
+        if (n < USBDISK_MAX) {
+            bring_up(n);
+            asked = 1; /* another may have arrived, or this one gone */
+        }
+    } while (asked);
+    mutex_unlock(&pass_mutex);
+    return held;
+}
+
+#ifndef RACH2_HOSTTEST
+/* How often a stick that has gone and is still held is looked at again:
+ * nothing tells of the last hold's end. */
+#define HELD_LOOK_TICKS (TICK_HZ / 10)
+
+/** The condition `usb-storage` sleeps on: the step has changed a record, or
+ * the time in `*arg` to look at a held stick again has come, 0 for none. */
+static int pass_due(void *arg)
+{
+    uint64_t deadline = *(const uint64_t *)arg;
+
+    return asked || (deadline != 0 && tick_count() >= deadline);
 }
 
 /**
- * Settle what is pending: register what arrived, and reclaim what has gone
- * once its farewell has ended, nothing holds it and no scan is reading it. A
- * new stick's partition table is not read here; the scan reads it over the
- * pump passes that follow. Nothing here sleeps. Called where no system call
- * is in progress: at a system call's entry, or from a pump pass that did not
- * interrupt one.
+ * The thread `usb-storage`: a pass each time the step has noted a stick that
+ * arrived or left, and ten a second while a stick that has gone is held.
+ *
+ * It is marked as inside a call while it passes, as the flusher is
+ * (fs/writeback.c), so that a stick sleeps it for each sector of a table,
+ * and holds the big lock but where it sleeps.
  */
-static void settle(void)
+static void storage_main(void)
 {
-    int n;
-    int left;
-    uint32_t flags;
+    uint64_t deadline;
 
-    for (n = 0; n < USBDISK_MAX; n++) {
-        if (sticks[n].state == STICK_ARRIVED) {
-            bring_up(n);
-        }
-    }
-    for (n = 0; n < USBDISK_MAX; n++) {
-        if (sticks[n].state != STICK_CLOSING || !sticks[n].marked) {
-            continue;
-        }
-        if (scan_n == n || stick_held(n)) {
-            continue;
-        }
-        reclaim(n);
-    }
-    flags = kirq_save();
-    left = 0;
-    for (n = 0; n < USBDISK_MAX; n++) {
-        if (sticks[n].state == STICK_ARRIVED || sticks[n].state == STICK_CLOSING) {
-            left++;
-        }
-    }
-    usbdisk_waiting = left != 0;
-    kirq_restore(flags);
-}
-
-void usbdisk_step(void)
-{
-    scan_advance();
-    if (usbdisk_waiting && !proc_in_syscall()) {
-        settle();
+    arch_irq_enable();
+    for (;;) {
+        current_proc->in_syscall = 1;
+        sched_mb();
+        deadline = usbdisk_service() ? tick_count() + HELD_LOOK_TICKS : 0;
+        current_proc->in_syscall = 0;
+        sched_mb();
+        current_proc->wakeup_tick = deadline;
+        (void)wq_wait_event_idle(&storage_wq, pass_due, &deadline);
+        current_proc->wakeup_tick = 0;
     }
 }
 
-int usbdisk_pending(void)
+void usbdisk_thread_start(void)
 {
-    return usbdisk_waiting != 0;
-}
-
-void usbdisk_service(void)
-{
-    if (usbdisk_waiting) {
-        if (!usb_thread_runs()) {
-            usbdisk_farewell();
-        }
-        settle();
+    if (storage_thread) {
+        return;
+    }
+    storage_thread = kthread_create("usb-storage", storage_main);
+    if (!storage_thread) {
+        klog(KLOG_ERR, "usbdisk", "thread: refused: no record or stack for it");
     }
 }
+#endif
 
 /** Append `text` to `out`, of `size` bytes, at `at`, keeping a byte for the
  * terminator. Returns the new end. */

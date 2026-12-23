@@ -9,28 +9,28 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  *
- * The open that the name cache finishes reads the count of changes of names
- * before its walk (`vfs_seq_read`) and captures the record of the entry it
- * found after (`vfs_name_capture_at`); an unlink or a rename brackets its
- * change (`vfs_name_change_begin`, `vfs_name_change_end`). Rows check that a
+ * The open that the name cache finishes begins what its walk has read
+ * (`walk_seen_begin`) and captures the record of the entry it found after
+ * (`vfs_name_capture_at`); an unlink or a rename brackets its change
+ * (`vfs_name_change_begin`, `vfs_name_change_end`). Rows check that a
  * capture with no change since the count succeeds and holds the parent and
  * its mount; that one while a change is under way, or after one began and
  * ended since the count, is refused with -EAGAIN, nothing kept and every
  * hold given back, so the open goes to the full walk, as Linux's walk under
  * RCU retries when `rename_lock` moved (fs/namei.c:2071, 2501); that the
  * count says a change is under way until it ends; that the capture of the
- * walk under the big lock (`vfs_name_capture`) is not refused; and that a
- * type without `hold` and `put` gets no record. Others keep a record in each
- * of more directories than the kernel has lists, and check that a rename, a
- * replacement, an exchange, an unlink and a moved node change the records
- * of their own entries and no other; that an exchange keeps the two entries
- * apart when their directories share a list; and that every record of an
- * entry open many times moves, with one hold for each on its new directory
- * and none left on the old. The parents' holds and the mount's references
- * are counted by models of the VFS's calls. Every change of names stands for
- * another thread's (`walkseq_host_other`), since fs/walkseq.c hides a
- * thread's own changes from its own walks. The test returns the number of
- * failed checks.
+ * walk under the big lock (`vfs_name_capture`) is not refused; that a change
+ * with a count of its own refuses only the walk that has read that count; and
+ * that a type without `hold` and `put` gets no record. Others keep a record
+ * in each of more directories than the kernel has lists, and check that a
+ * rename, a replacement, an exchange, an unlink and a moved node change the
+ * records of their own entries and no other; that an exchange keeps the two
+ * entries apart when their directories share a list; and that every record of
+ * an entry open many times moves, with one hold for each on its new directory
+ * and none left on the old. The parents' holds and the mount's references are
+ * counted by models of the VFS's calls. Every change of names stands for
+ * another thread's (`walkseq_host_other`), since fs/walkseq.c hides a thread's
+ * own changes from its own walks. The test returns the number of failed checks.
  */
 #include "fs/name.h"
 #include "fs/vfs.h"
@@ -349,12 +349,33 @@ static void many_rows(void)
     CHECK(lost == 0 && holds == 0 && opens == 0);
 }
 
+/** Check at the directory `parent` that a change with a count of its own
+ * refuses the walk that has read that count, under way and ended, and not one
+ * that has not read it. */
+static void counted_row(const struct vfs_ref *parent)
+{
+    struct walk_seen seen, now;
+    struct walk_count own = {0, 0};
+    struct vfs_name *name;
+
+    CHECK(walk_seen_begin(&seen, NULL) == 1 && walk_seen_begin(&now, &own) == 1);
+    vfs_seq_begin_as(WALK_COUNTED);
+    walk_count_begin(&own);
+    CHECK(vfs_name_capture_at(parent, "file", &seen, &name) == 0 && name != 0);
+    vfs_name_put(name);
+    CHECK(vfs_name_capture_at(parent, "file", &now, &name) == -EAGAIN && name == 0);
+    walk_count_end(&own);
+    vfs_seq_end_as(WALK_COUNTED);
+    CHECK(vfs_name_capture_at(parent, "file", &now, &name) == -EAGAIN && name == 0);
+    CHECK(holds == 0 && opens == 0);
+}
+
 /** Run the rows, or just the sleeping walk for --rename-walk-only. */
 int main(int argc, char **argv)
 {
     struct vfs_ref parent;
     struct vfs_name *name, *other;
-    uint64_t seq, now;
+    struct walk_seen seen, now;
 
     held_ops.hold = model_hold;
     held_ops.put = model_put;
@@ -375,21 +396,21 @@ int main(int argc, char **argv)
     parent.node = &dir_node;
 
     /* No change since the count: the record is kept, with its holds. */
-    CHECK(vfs_seq_read(&seq) == 1);
-    CHECK(vfs_name_capture_at(&parent, "file", seq, &name) == 0 && name != 0);
+    CHECK(walk_seen_begin(&seen, NULL) == 1);
+    CHECK(vfs_name_capture_at(&parent, "file", &seen, &name) == 0 && name != 0);
     CHECK(holds == 1 && opens == 1);
     vfs_name_put(name);
     CHECK(holds == 0 && opens == 0);
 
     /* A change under way: the count says so, and the capture is refused
      * with nothing kept. */
-    CHECK(vfs_seq_read(&seq) == 1);
+    CHECK(walk_seen_begin(&seen, NULL) == 1);
     vfs_name_change_begin();
-    CHECK(vfs_seq_read(&now) == 0);
+    CHECK(walk_seen_begin(&now, NULL) == 0);
     name = (struct vfs_name *)&dir_node;
-    CHECK(vfs_name_capture_at(&parent, "file", seq, &name) == -EAGAIN && name == 0);
+    CHECK(vfs_name_capture_at(&parent, "file", &seen, &name) == -EAGAIN && name == 0);
     CHECK(holds == 0 && opens == 0);
-    CHECK(vfs_name_capture_at(&parent, "file", now, &name) == -EAGAIN && name == 0);
+    CHECK(vfs_name_capture_at(&parent, "file", &now, &name) == -EAGAIN && name == 0);
     CHECK(holds == 0 && opens == 0);
 
     /* The walk under the big lock captures across the change. */
@@ -398,32 +419,34 @@ int main(int argc, char **argv)
 
     /* A change that began and ended since the count: still refused. */
     vfs_name_change_end();
-    CHECK(vfs_name_capture_at(&parent, "file", seq, &name) == -EAGAIN && name == 0);
+    CHECK(vfs_name_capture_at(&parent, "file", &seen, &name) == -EAGAIN && name == 0);
     CHECK(holds == 1 && opens == 1);
 
     /* Nested changes: refused until the last ends. */
-    CHECK(vfs_seq_read(&seq) == 1);
+    CHECK(walk_seen_begin(&seen, NULL) == 1);
     vfs_name_change_begin();
     vfs_name_change_begin();
     vfs_name_change_end();
-    CHECK(vfs_seq_read(&now) == 0);
-    CHECK(vfs_name_capture_at(&parent, "file", now, &name) == -EAGAIN && name == 0);
+    CHECK(walk_seen_begin(&now, NULL) == 0);
+    CHECK(vfs_name_capture_at(&parent, "file", &now, &name) == -EAGAIN && name == 0);
     vfs_name_change_end();
-    CHECK(vfs_name_capture_at(&parent, "file", seq, &name) == -EAGAIN && name == 0);
+    CHECK(vfs_name_capture_at(&parent, "file", &seen, &name) == -EAGAIN && name == 0);
     CHECK(holds == 1 && opens == 1);
 
     /* A count read after the change ends: the record is kept. */
-    CHECK(vfs_seq_read(&seq) == 1);
-    CHECK(vfs_name_capture_at(&parent, "file", seq, &name) == 0 && name != 0);
+    CHECK(walk_seen_begin(&seen, NULL) == 1);
+    CHECK(vfs_name_capture_at(&parent, "file", &seen, &name) == 0 && name != 0);
     CHECK(holds == 2 && opens == 2);
     vfs_name_put(name);
     vfs_name_put(other);
     CHECK(holds == 0 && opens == 0);
 
+    counted_row(&parent);
+
     /* A type with no `hold` and `put` keeps no record and is not refused. */
     parent.mnt = &bare_mnt;
     vfs_name_change_begin();
-    CHECK(vfs_name_capture_at(&parent, "file", seq, &name) == 0 && name == 0);
+    CHECK(vfs_name_capture_at(&parent, "file", &seen, &name) == 0 && name == 0);
     vfs_name_change_end();
     CHECK(holds == 0 && opens == 0);
     return fails;
