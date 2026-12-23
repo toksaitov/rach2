@@ -69,7 +69,7 @@ ssh) guest "$@" ;;
 flush) echo "$1" > "$dir/flush" ;;
 stop)
     pid=$(cat "$dir/pid")
-    guest poweroff < /dev/null || true
+    guest 'cd /data/bench && sh desk.sh down; poweroff' < /dev/null > /dev/null 2>&1 || true
     n=0
     while kill -0 "$pid" 2> /dev/null; do
         n=$((n + 1))

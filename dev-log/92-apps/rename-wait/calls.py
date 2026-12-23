@@ -23,7 +23,7 @@ def rows(path):
     """The calls of a record, and how many it lost; those that name a file kept in memory are left out."""
     data = open(path, "rb").read()
     n, lost = struct.unpack_from("<II", data)
-    size = (len(data) - 8) // n if n else 192
+    size = (len(data) - 8) // n if n else 216
     out = []
     for i in range(n):
         f = ROW.unpack_from(data, 8 + i * size)
