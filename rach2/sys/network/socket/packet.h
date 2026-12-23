@@ -4,6 +4,7 @@
 #include "../../lib/kint.h"
 
 struct socket;
+struct sock_dgram;
 struct netdev;
 
 /** The index of the interface `sock` is bound to, or 0 for every interface
@@ -127,16 +128,9 @@ void packet_unbind(struct socket *sock);
  */
 void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint16_t frame_len);
 
-/* The receive queue is the socket's own (`rq`), which the three steps
- * `socket_dgram_*` read; these keep the link address a receive reports. */
-
-/** Drop the waiting datagram, keeping the address it came from, and in
- * `rx_last` what the network layer saw of it. */
-void packet_consume(struct socket *sock);
-
-/** Keep the waiting datagram's address and `rx_last` as `packet_consume`
- * keeps them, and leave the datagram waiting: what a peek at it reports. */
-void packet_note_head(struct socket *sock);
+/** Keep the link address of the datagram `d` that a receive takes from `sock`
+ * or peeks at, for `packet_last_addr`. The caller holds `net_lock`. */
+void packet_note(struct socket *sock, const struct sock_dgram *d);
 
 /**
  * Drop everything queued for `sock`, and the address kept for
@@ -155,7 +149,7 @@ void packet_flush(struct socket *sock);
  * The address is reported after the datagram it belongs to has been consumed,
  * which is the order a receive runs in, so the last one is kept rather than
  * read from a queue it has left; a peek keeps the waiting datagram's the
- * same way (`packet_note_head`). `sll` must have room for `PACKET_SLL_LEN`
+ * same way (`packet_note`). `sll` must have room for `PACKET_SLL_LEN`
  * bytes.
  *
  * @return PACKET_SLL_LEN, or 0 if this socket has taken no datagram.

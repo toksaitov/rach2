@@ -54,18 +54,20 @@ struct walk_seen;
  */
 
 /* The bounds of the number of names kept, which grows with the machine's
- * memory. */
+ * memory. Each name of ext2 keeps the record of its inode in memory, and a
+ * sync that writes the whole device walks all of these twice with interrupts
+ * off (`ext2_device_write_begin`), so the most is what such a walk may cost. */
 #define DCACHE_LEAST 8192u
-#define DCACHE_MOST  262144u
+#define DCACHE_MOST  65536u
 
 /**
  * Size the cache for a kernel heap of `heap_pages` pages: a name for each
  * two of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
- * 1152 bytes of the heap with the inode it holds, so a full cache is some 14
- * parts in 100 of the region. A desktop's programs name some 50,000 files, and
- * a cache with room for fewer keeps none of those a start asks for in turn.
- * Called once, before the first lookup; without
- * memory for the tables the cache stays at DCACHE_LEAST.
+ * 1152 bytes of the heap with the inode it holds, so a full cache is at most
+ * some 14 parts in 100 of the region. A desktop's programs name some 50,000
+ * files, and a cache with room for fewer keeps none of those a start asks for
+ * in turn. Called once, before the first lookup; without memory for the tables
+ * the cache stays at DCACHE_LEAST.
  */
 void dcache_init(uint32_t heap_pages);
 
@@ -92,7 +94,9 @@ struct dcache_counts {
  * Look `name` up in `dir` of `mnt`, a mount's base, as the type's `lookup`
  * does and with its results: 0 with the node held in `*node`, -ENOENT, or
  * the type's error. `dir` NULL is the mount's root. A type that does not set
- * `name_cache`, and the names "." and "..", go to the type every time.
+ * `name_cache`, and the names "." and "..", go to the type every time. A name
+ * that a removed directory does not have is not kept, since its entry would
+ * hold the directory's inode and blocks.
  */
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 
@@ -115,7 +119,8 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
  * which it is first, as `dcache_seen` notes it. After -EAGAIN for a name the
  * cache may keep, `s` so tells of a change since for an answer of the type
  * too. Nothing need hold `dir`. The answer is not counted
- * (`dcache_count_hits`). Takes no lock and does not sleep.
+ * (`dcache_count_hits`). Takes no lock and does not sleep. With NULL for `s`
+ * nothing is noted, for a caller whose lock of `dir` keeps its names.
  */
 int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
                       struct walk_seen *s);

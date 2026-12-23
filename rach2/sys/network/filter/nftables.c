@@ -130,7 +130,8 @@ struct nft_config {
 static struct nft_config *configs;
 static unsigned config_count;
 
-/** Find the ruleset of one namespace. The caller holds the big lock. */
+/** Find the ruleset of one namespace. The caller holds the big lock, under
+ * which the list changes, or `net_lock`. */
 static struct nft_config **nft_config_slot(const struct netns *ns)
 {
     struct nft_config **link;

@@ -535,7 +535,8 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu);
  * it: IPv4 fragments and refuses by it, IPv6 takes it as the link's, and
  * TCP offers and sends segments that fit it. The MTU is the program's
  * (`mtu_set`), and a bridge `nd` is a port of hears of it
- * (`netdev_port_changed`). Returns 0, or -EINVAL for an MTU out of range.
+ * (`netdev_port_changed`). Takes `net_lock`, so that a frame on its way sees
+ * one MTU. Returns 0, or -EINVAL for an MTU out of range.
  */
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu);
 

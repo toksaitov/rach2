@@ -274,12 +274,10 @@ void release_fd_table(fd_table_t *table)
         if (!open) {
             continue;
         }
-        fd_release_backing(e);
-        fd_free_after(table, fdi, e);
+        fd_end(table, fdi, e);
     }
     while ((fdi = fd_gone_take(table, &e)) >= 0) {
-        fd_release_backing(e);
-        fd_free_after(table, fdi, e);
+        fd_end(table, fdi, e);
     }
 }
 
@@ -306,17 +304,62 @@ void proc_files_put(process_t *p)
     }
 }
 
-/** Drop a holder's count of the directories and umask `fs`, or nothing for
- * NULL; the last lets go of the two directories' holds, which may sleep,
- * and frees them. */
-static void fs_put(struct fs_struct *fs)
+/** End the directories and umask `fs`, whose last count has gone: let go of
+ * the two directories' holds, which may sleep, and free them. */
+static void fs_end(struct fs_struct *fs)
 {
-    if (!fs || !ref_put(&fs->refs)) {
-        return;
-    }
     vfs_dirs_put(fs);
     kfree(fs->cwd_long);
     kfree(fs);
+}
+
+/** Drop a holder's count of the directories and umask `fs`, one that
+ * `proc_fs_hold` took for `guest` 1, or nothing for NULL; the last ends them
+ * (`fs_end`). */
+static void fs_put(struct fs_struct *fs, uint32_t guest)
+{
+    uint32_t flags;
+    int last;
+
+    if (!fs) {
+        return;
+    }
+    flags = spin_lock_irqsave(&fs->lock);
+    fs->guests -= guest;
+    last = ref_put(&fs->refs);
+    spin_unlock_irqrestore(&fs->lock, flags);
+    if (last) {
+        fs_end(fs);
+    }
+}
+
+struct fs_struct *proc_fs_hold(const process_t *p)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        ref_get(&fs->refs);
+        fs->guests++;
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return fs;
+}
+
+void proc_fs_unhold(struct fs_struct *fs)
+{
+    fs_put(fs, 1);
+}
+
+unsigned int fs_users(struct fs_struct *fs)
+{
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    unsigned int users = fs->refs - fs->guests;
+
+    spin_unlock_irqrestore(&fs->lock, flags);
+    return users;
 }
 
 /** Make `fs`, whose count is the caller's to give, or NULL the directories
@@ -332,9 +375,25 @@ static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
     return was;
 }
 
+/** The pointer and the count go in one hold of the `fs_struct`'s lock, as
+ * Linux's exit_fs has them go (fs/fs_struct.c), so that an execve beside it
+ * never counts a sharer that no thread is (`exec_fs_shared`). */
 void proc_fs_put(process_t *p)
 {
-    fs_put(fs_exchange(p, NULL));
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+    int last = 0;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        p->fs = NULL;
+        last = ref_put(&fs->refs);
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    if (last) {
+        fs_end(fs);
+    }
 }
 
 /**
@@ -442,17 +501,24 @@ static void proc_end_others(void)
     }
 }
 
-/** The three parts change nothing when the process has none of them. The
- * console goes first of the terminals, since its interrupt-side drain
- * (sys/tty/tty.c) would keep taking COM1's bytes for the ending session, a
- * ^C among them, that the kernel's debug shell should read. */
+/** The three parts change nothing when the process has none of them: only a
+ * session's leader has a terminal to give up, and only a machine with a
+ * framebuffer taken has an owner to look for, so any other process takes no big
+ * lock here. The console goes first of the terminals, since its interrupt-side
+ * drain (sys/tty/tty.c) would keep taking COM1's bytes for the ending session,
+ * a ^C among them, that the kernel's debug shell should read. */
 void proc_session_end(void)
 {
+    if (current_proc->sid != current_proc->tgid && !fb_taken()) {
+        return;
+    }
+    bkl_enter();
     fb_release_if_owner(current_proc->tgid);
     if (tty_console_owned_by_leader((int)current_proc->sid, (int)current_proc->tgid)) {
         tty_vhangup_session(&console_tty);
     }
     pty_release_leader((int)current_proc->sid, (int)current_proc->tgid);
+    bkl_exit();
 }
 
 /**
@@ -537,7 +603,8 @@ void proc_group_exit(int32_t code)
  * line and stdin-wait state are cleared in the same window, so a keyboard
  * interrupt cannot append to a stale command buffer or find a stale stdin
  * waiter; `shell_loop` clears them again on entry. The shell then runs from
- * the top of the boot stack.
+ * the top of the boot stack. The end lets go of the big lock
+ * (`proc_exit_cleanup`), which is taken again for the return.
  *
  * A process that is not init leaves through the scheduler as a zombie its
  * parent reaps; when nothing is ready at that moment, since its parent may be
@@ -556,12 +623,18 @@ int32_t exit_current(int32_t code)
         arch_stop();
         return 0;
     }
-    ptrace_event(PTRACE_EVENT_EXIT, (uint32_t)code);
+    if (current_proc->ptrace & PT_TRACED) {
+        bkl_enter(); /* the stop's ids, outside the first namespaces */
+        ptrace_event(PTRACE_EVENT_EXIT, (uint32_t)code);
+        bkl_exit();
+    }
     signal_exit_begin();
     exiting_pid = current_proc->tgid;
     is_init = (exiting_pid == init_pid && init_pid != 0);
     if (is_init && debug_shell_is_home && current_proc->tg->live == 1) {
+        bkl_enter();
         proc_end_others();
+        bkl_exit();
     }
     if (!proc_exit_cleanup(code)) {
         proc_task_dead();
@@ -592,6 +665,7 @@ int32_t exit_current(int32_t code)
         proc_task_dead();
     }
 
+    bkl_enter(); /* the shell runs under it */
     init_end_line(exiting_pid, code);
     console_puts("Init process exited. Returning to kernel debug shell.");
 
@@ -1848,16 +1922,20 @@ static int exec_traced(void)
  */
 static int exec_fs_shared(void)
 {
+    struct fs_struct *fs = current_proc->fs;
     const process_t *t;
-    unsigned int sharers = 0;
+    unsigned int sharers = 0, users;
     uint32_t flags = tasklist_read_lock();
 
+    spin_lock(&fs->lock);
     tgroup_for_each(t, current_proc->tg)
     {
-        sharers += t->fs == current_proc->fs;
+        sharers += t->fs == fs;
     }
+    users = fs->refs - fs->guests;
+    spin_unlock(&fs->lock);
     tasklist_read_unlock(flags);
-    return current_proc->fs->refs > sharers;
+    return users > sharers;
 }
 
 /**
@@ -2348,13 +2426,13 @@ static int exec_alone(void *arg)
 /**
  * Give the current thread the place of its process's leader, whose record,
  * that of a thread that has ended, goes: the thread takes the leader's id,
- * which is the process id, and leads (`proc_exchange_pids`), with what the
- * process keeps in the leader's record, its alarm and its stop or continue
- * report, as Linux's `de_thread` exchanges the two ids. The alarm moves
- * before the ids do: an interrupt here can post the tick's signals, since its
- * processor holds the big lock, and a SIGALRM posted to the old leader after
- * the exchange is dropped. A tracer of the old leader alone is woken, since no
- * wait of its reports that thread any more (`ptrace_dropped`).
+ * which is the process id, and leads, with the stop or continue report the
+ * leader's record keeps (`proc_exchange_pids`) and with its alarm, as Linux's
+ * `de_thread` exchanges the two ids. The alarm moves before the ids do: an
+ * interrupt here can post the tick's signals, since its processor holds the
+ * big lock, and a SIGALRM posted to the old leader after the exchange is
+ * dropped. A tracer of the old leader alone is woken, since no wait of its
+ * reports that thread any more (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
@@ -2363,7 +2441,6 @@ static void exec_take_leader(void)
     proc_alarm_take(current_proc, old);
     proc_exchange_pids(current_proc, old);
     ptrace_dropped(old);
-    current_proc->jc_status = old->jc_status;
     proc_release(old);
 }
 
@@ -2518,6 +2595,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     int sig;
 
     proc_thread_gone(current_proc);
+    current_proc->pi_named = 0;
     current_proc->futex_exit_state = 0;
     if (current_proc != current_proc->tg->leader) {
         exec_take_leader();
@@ -2669,7 +2747,7 @@ int32_t proc_fs_unshare(void)
     own->refs = 1;
     own->umask = was->umask;
     vfs_dirs_copy(own, was);
-    fs_put(fs_exchange(current_proc, own));
+    fs_put(fs_exchange(current_proc, own), 0);
     return 0;
 }
 
@@ -3269,8 +3347,12 @@ static void fork_start(process_t *child, process_t *parent, struct fork_pending 
  */
 static void fork_signals(process_t *child, const process_t *parent, uint32_t flags)
 {
+    uint32_t irq;
+
     if (flags & CLONE_THREAD) {
+        irq = sig_irq_save();
         child->tg->live++;
+        sig_irq_restore(irq);
         child->tgid = parent->tgid;
         child->sigacts = child->tg->action;
     } else {
@@ -3457,8 +3539,11 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     }
     child->kernel_stack = child_kstack_base + KERNEL_STACK_SIZE;
     /* A thread's or a CLONE_PARENT child's parent is the caller's parent. */
-    proc_set_parent(child, (req->flags & (CLONE_THREAD | CLONE_PARENT)) ? parent->parent_pid
-                                                                        : parent->tgid);
+    if (req->flags & (CLONE_THREAD | CLONE_PARENT)) {
+        proc_share_parent(child, parent);
+    } else {
+        proc_set_parent(child, parent->tgid);
+    }
     fork_ids(child, parent);
     rseq_fork(child, parent, (req->flags & CLONE_VM) != 0);
     child->tls_base = (req->flags & CLONE_SETTLS) && !req->tls_desc_set ? req->tls : arch_tls_get();
@@ -4838,17 +4923,20 @@ static void ids_unlock(int taken)
 
 /** The PID of another process, or of a group or a session, in the word `kid`
  * of the caller's record as the caller's PID namespace sees it
- * (`pid_seen`). The word is read after
- * `ids_lock` and translated under the same hold, as Linux reads
- * `real_parent` and its number in one RCU section (kernel/sys.c:988): a
- * parent that exits and is reaped between a read before the lock and its
- * translation would leave a PID no namespace maps, and getppid would give
- * 0. */
-static uint32_t pid_seen_free(const uint32_t *kid)
+ * (`pid_seen`). A parent that ends and is reaped between the read of the word
+ * and its translation leaves a PID that no namespace maps, which would make
+ * getppid give 0. Its end has moved the caller to another parent before that,
+ * without the big lock, so a word that gives 0 and has changed is read
+ * again. */
+static uint32_t pid_seen_free(const volatile uint32_t *kid)
 {
     int taken = ids_lock(0);
-    uint32_t pid = pid_seen(*kid);
+    uint32_t id, pid;
 
+    do {
+        id = *kid;
+        pid = pid_seen(id);
+    } while (pid == 0 && *kid != id);
     ids_unlock(taken);
     return pid;
 }
@@ -7838,10 +7926,9 @@ long sys_getsid(isr_params_t *params)
 }
 
 /** The parent's PID (getppid(2)). The parent's exit moves the caller to a
- * new parent under the big lock, and a call beside it reads the old PID or
+ * new parent under the list lock, and a call beside it reads the old PID or
  * the new one, as Linux's reads `real_parent` under RCU alone; below the
- * first PID namespace the read and its translation share one hold of the
- * big lock (`pid_seen_free`), so the PID read is never one already freed. */
+ * first PID namespace one already freed is read again (`pid_seen_free`). */
 long sys_getppid(isr_params_t *params)
 {
     (void)params;
@@ -12318,6 +12405,7 @@ static long prctl_do(isr_params_t *params)
     uintptr_t arg2 = SC_ARG(params, 1);
     unsigned long rest = SC_ARG(params, 2) | SC_ARG(params, 3) | SC_ARG(params, 4);
     int32_t value;
+    uint32_t irq;
     char name[sizeof(current_proc->comm)];
 
     switch (SC_ARG(params, 0)) {
@@ -12325,7 +12413,11 @@ static long prctl_do(isr_params_t *params)
         if (arg2 > KSIG_MAX) {
             return -EINVAL;
         }
+        /* Under the list lock, so that the end of the parent finds the
+         * signal set, or this thread finds its new parent. */
+        irq = tasklist_write_lock();
         current_proc->pdeath_signal = (uint32_t)arg2;
+        tasklist_write_unlock(irq);
         return 0;
     case PR_GET_PDEATHSIG:
         value = (int32_t)current_proc->pdeath_signal;
@@ -12410,14 +12502,13 @@ static long prctl_do(isr_params_t *params)
 
 /** Whether the prctl option `option` needs the big lock: those that change
  * the credentials, the seccomp state, the process's or its address space's,
- * the timer slack, two words on i686 that /proc reads, and the signal of a
- * parent's end, which that end reads under the lock. The rest read or
+ * and the timer slack, two words on i686 that /proc reads. The rest read or
  * store a word or the name of the calling thread, which other threads read
- * as Linux's do, or are no option at all. */
+ * as Linux's do, the signal of a parent's end under the list lock, or are no
+ * option at all. */
 static int prctl_big(unsigned long option)
 {
     switch (option) {
-    case PR_SET_PDEATHSIG:
     case PR_SET_CHILD_SUBREAPER:
     case PR_SET_DUMPABLE:
     case PR_SET_SECCOMP:

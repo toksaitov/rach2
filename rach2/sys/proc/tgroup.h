@@ -39,7 +39,9 @@ struct tgroup {
      * the last reference to a record drops the record's without the big
      * lock (`proc_ref_put`). */
     volatile unsigned int refs;
-    uint32_t live;          /* threads that have not ended */
+    /* Threads that have not ended; changed under the signal state's lock, as
+     * an end takes no big lock. */
+    uint32_t live;
     struct process *leader; /* its id is the process id */
     /* Every published record of the process, oldest first, by `group_link`,
      * as Linux's `thread_head`. A record joins and leaves it under the list
@@ -73,6 +75,9 @@ struct tgroup {
      * Linux 6.12.115's force_sig_info_to_task does (kernel/signal.c:
      * 1348-1354). */
     uint32_t unkillable;
+    /* The process has SEM_UNDO adjustments (`sem_undo_of`), which its end
+     * applies (`sysv_exit`); set by its own threads, a fork starts at 0. */
+    uint32_t sem_undo;
     /* A successful exec since this group was made; fork starts at 0. */
     uint32_t execed;
     /* clone with exit signal zero is reaped with __WCLONE, without SIGCHLD. */

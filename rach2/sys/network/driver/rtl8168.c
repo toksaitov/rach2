@@ -164,7 +164,7 @@ static const char *r8168_err = "no RTL8168 present";
 /* Set once the start has finished; transmit, the service routine and the
  * tally commands do nothing without it. */
 static int r8168_up;
-/* Serializes runtime ring and interrupt state. The big lock precedes this
+/* Serializes runtime ring and interrupt state. `net_lock` precedes this
  * lock when both are needed. No call into the network stack holds it. */
 static struct spinlock r8168_lock = SPINLOCK_INIT_NAMED("rtl8168");
 static uint32_t r8168_generation; /* incremented before stopping a card */
@@ -202,12 +202,13 @@ static uint32_t r8168_rxerr_reports; /* status words with the receive error sour
 static uint32_t r8168_msi_storms;
 static uint32_t r8168_msi_stuck; /* entries in a row: status left set, no work */
 static uint32_t r8168_look_work; /* frames polled on a look's request with MSI on */
-/* Set when a look found a frame or a status that no message had announced,
- * and cleared by the next message; under `r8168_lock`. */
+/* Set when a look found a frame or a source of R8168_INTR_ENABLED that no
+ * message had announced, and cleared by the next message; under
+ * `r8168_lock`. */
 static int r8168_missed;
 static void r8168_look(void);
 static void r8168_look_next(void);
-static struct bkl_timer r8168_timer = BKL_TIMER_INIT(r8168_look, BKL_TICK_NETDEV);
+static struct bkl_timer r8168_timer = NET_TIMER_INIT(r8168_look, BKL_TICK_NETDEV);
 
 /*
  * The rings and their buffers, in .bss, which this kernel's image places
@@ -1308,7 +1309,7 @@ static uint32_t r8168_tx_reclaim(void)
  * wire.
  *
  * The ring work runs under the driver's lock: the poll reclaims from the
- * same ring indices this advances. Transmit callers hold the big lock, so
+ * same ring indices this advances. A send holds `net_lock` throughout, so
  * the driver lock can be released between waits for the chip without another
  * sender advancing the head. A panic's netconsole send tries the lock,
  * since the processor it stopped may hold it. A frame sent is looked after at
@@ -1473,10 +1474,11 @@ static int r8168_collect(struct r8168_batch *batch)
 }
 
 /**
- * Deliver a batch with the big lock held and interrupts off. The driver
+ * Deliver a batch inside a `net_lock` bracket. The driver
  * lock is free, since the stack can send a reply through this card. A stop
- * or a new bring-up while the worker waited for the big lock invalidates
- * the batch before any of its buffers are read.
+ * or a new bring-up while the worker waited for the bracket invalidates
+ * the batch before any of its buffers are read, and one that comes later waits
+ * for its end.
  */
 static void r8168_deliver(const struct r8168_batch *batch)
 {
@@ -1544,7 +1546,7 @@ static void r8168_complete(const struct r8168_batch *batch)
 }
 
 /** Run one deferred poll. Ring work takes only the driver lock. The stack
- * gets one big-lock bracket per batch of frames or link notification. */
+ * gets one `net_lock` bracket for each batch of frames or link notification. */
 static void r8168_run_poll(void)
 {
     struct r8168_batch batch;
@@ -1555,12 +1557,10 @@ static void r8168_run_poll(void)
     if (batch.count || (batch.status & R8168_INTR_LINKCHG) || batch.storm) {
         uint32_t flags = net_lock();
 
-        bkl_enter();
         /* Input uses the interrupt path's non-sleeping allocations. */
         irq_enter();
         r8168_deliver(&batch);
         irq_leave();
-        bkl_exit();
         net_unlock(flags);
     }
     r8168_complete(&batch);
@@ -1607,8 +1607,7 @@ void rtl8168_thread_start(void)
  * the next message; at the next tick while frames sent are outstanding, whose
  * doorbell the chip may have lost; otherwise the message handler wakes the
  * thread for all the card has, and a look only finds what a lost message
- * left. Nothing for a card that is off. Under the big lock with interrupts
- * off. */
+ * left. Nothing for a card that is off. Inside a `net_lock` bracket. */
 static void r8168_look_next(void)
 {
     uint32_t flags = spin_lock_irqsave(&r8168_lock);
@@ -1633,7 +1632,10 @@ static void r8168_look_next(void)
  * Look at the card: ask for a poll if the rings or the status need service.
  * Before the worker exists the look runs a budget itself, also on a machine
  * without MSI. It recovers a lost message and serves a card whose messages
- * storm. The work of `r8168_timer`.
+ * storm. A status bit outside R8168_INTR_ENABLED sends no message and needs no
+ * poll, as Linux's rtl8169_interrupt judges by the sources it enabled: the
+ * chip sets one, transmit descriptor unavailable, after every frame sent. The
+ * work of `r8168_timer`.
  */
 static void r8168_look(void)
 {
@@ -1641,7 +1643,7 @@ static void r8168_look(void)
     int wake = 0;
 
     if (r8168_up && !r8168_pending) {
-        int found = io->r16(R8168_INTRSTATUS) ||
+        int found = (io->r16(R8168_INTRSTATUS) & R8168_INTR_ENABLED) ||
                     !(r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 & R8168_DESC_OWN);
 
         if (found || r8168_tx_tail != r8168_tx_head) {
@@ -1960,18 +1962,20 @@ static void rtl8168_print_info(void *dev)
  */
 static void rtl8168_stop(void *dev)
 {
-    uint32_t flags = spin_lock_irqsave(&r8168_lock);
+    uint32_t flags = net_lock(); /* after the batch being delivered, if any */
     int was_up = r8168_up;
     uint32_t i;
 
     (void)dev;
+    spin_lock(&r8168_lock);
     r8168_up = 0;
     r8168_generation++;
     r8168_pending = 0;
     if (r8168_mmio != 0) {
         r8168_irq_mask_and_ack();
     }
-    spin_unlock_irqrestore(&r8168_lock, flags);
+    spin_unlock(&r8168_lock);
+    net_unlock(flags);
 
     if (r8168_mmio != 0) {
         for (i = 0; i < R8168_DRAIN_STEPS; i++) {

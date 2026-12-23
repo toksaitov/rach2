@@ -29,9 +29,17 @@
 
 struct devbpf_prefix;
 
+/** Take the lock of what the programs run on, with interrupts off, and return
+ * the flags for `devbpf_unlock`: the maps' contents, the groups' links, the
+ * shares of the sockets' filters and the references dropped late. A program
+ * runs under it, a packet's perhaps without the big lock. */
+uint32_t devbpf_lock(void);
+void devbpf_unlock(uint32_t flags);
+
 /* A map, the object of each of its descriptors and of each program that
- * loads it. The big lock covers the references; the contents, which a
- * packet's program may reach in an interrupt, change with interrupts off. */
+ * loads it. The big lock covers the references and the changes to the keys;
+ * the contents, which a packet's program reaches without that lock, change
+ * under `devbpf_lock`. */
 struct devbpf_map {
     struct anon_obj anon; /* "bpf-map"; first, as fd.h's objects have it */
     uint32_t refs;        /* open descriptions plus programs */
@@ -64,8 +72,8 @@ int devbpf_map_make(uint32_t type, uint32_t key_size, uint32_t value_size, uint3
 void devbpf_map_put(struct devbpf_map *map);
 
 /** The value of `key`, an array's index, a hash's key or the longest
- * prefix in a trie that the key's first bits match, or NULL. Called with
- * interrupts off, which keep the value until they are on again. */
+ * prefix in a trie that the key's first bits match, or NULL. Called under
+ * `devbpf_lock`, which keeps the value until it is given back. */
 void *devbpf_map_find(const struct devbpf_map *map, const void *key);
 
 /**

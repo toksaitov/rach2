@@ -127,6 +127,10 @@ int32_t fb_take(struct fd_entry *e);
  */
 uint32_t fb_size(void);
 
+/** Whether any thread group has the screen, or is suspended under one that
+ * has. The caller's own entry is seen without a lock. */
+int fb_taken(void);
+
 /** Release the stack entry for thread group `pid`, active or suspended,
  * before its process record can be reaped. Process context, big lock held. */
 void fb_release_if_owner(uint32_t pid);

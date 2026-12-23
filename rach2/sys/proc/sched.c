@@ -3429,7 +3429,12 @@ static void cpu_timer_tick(process_t *p, int k, int counts, int signo)
  * process it interrupted too. An ACCOUNT_IDLE tick, one an idle wait
  * took, is charged to no one, although the process whose call is waiting
  * is still current. The tick goes into the process's times together with
- * its POSIX timers, under their lock (`ptimer_cpu_tick`).
+ * its POSIX timers, under their lock (`ptimer_cpu_tick`). A tick that finds
+ * a thread between the publication of its end (`exit_notify`) and its last
+ * switch is charged to no one either: a wait has its times by then and may
+ * have freed all of its record that no reference keeps, so no signal may be
+ * left on it, as Linux's run_posix_cpu_timers leaves a task with an
+ * exit_state alone (kernel/time/posix-cpu-timers.c:1477).
  */
 static void sched_account_one(struct percpu *cpu, int mode)
 {
@@ -3445,7 +3450,8 @@ static void sched_account_one(struct percpu *cpu, int mode)
         }
     }
     cpu->ticks_seq++;
-    if (!idle && current_proc) {
+    if (!idle && current_proc && current_proc->state != PROC_ZOMBIE &&
+        current_proc->state != PROC_UNUSED) {
         if (current_proc->tg) {
             cpu_timer_tick(current_proc, 0, user, SIGVTALRM);
             cpu_timer_tick(current_proc, 1, 1, SIGPROF);
@@ -3900,10 +3906,8 @@ static void idle_halt(int stop_tick)
  * The drain's window, and that of ready work found before the marker, open
  * before the marker is set; that of ready work found once it is set opens
  * while the processor is still marked idle.
- * The drain needs the big lock: a caller without it, the idle task, tries
- * the lock, and when another processor holds it leaves the backlog to that
- * holder, whose call's exit drains it, or to the backlog's timer
- * (network/ip/ip.c), and halts.
+ * A backlog that another processor drains is left to it, and the wait halts:
+ * a delivery that makes a process ready here wakes this processor.
  * Those datagrams are this machine's own, a delivery can be what makes a
  * process runnable, and nothing else is going to run to deliver them. A
  * call that sleeps inside, a blocking connect or a send that waits for the
@@ -3923,18 +3927,9 @@ void idle_wait_irq_off(void)
 {
     int depth, scheduler_idle;
 
-    if (ip_loop_pending()) {
-        if (this_cpu()->bkl_depth > 0) {
-            ip_loop_drain_from(IP_LOOP_FROM_IDLE);
-            idle_kicked_window();
-            return;
-        }
-        if (bkl_try_enter()) {
-            ip_loop_drain_from(IP_LOOP_FROM_IDLE);
-            bkl_exit();
-            idle_kicked_window();
-            return;
-        }
+    if (ip_loop_pending() && ip_loop_drain_from(IP_LOOP_FROM_IDLE)) {
+        idle_kicked_window();
+        return;
     }
     scheduler_idle = sched_is_enabled() && current_proc && current_proc == this_cpu()->idle;
     if (scheduler_idle && current_proc->need_resched) {

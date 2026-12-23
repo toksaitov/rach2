@@ -1424,19 +1424,31 @@ static int pi_owner_matches(const struct futex_pi *pi, uint32_t word)
 /** The thread the user word `word` names as its owner, into `*owner` with a
  * reference that the caller drops: 0, -ESRCH for none, one that has ended or
  * one past the release of its futexes, -EBUSY for one in that release, whose
- * id `q` then has, or -EPERM for a kernel thread. */
+ * id `q` then has, or -EPERM for a kernel thread. A thread found is marked
+ * `pi_named` in the same hold of its record's lock as its end is ruled out,
+ * as Linux's attach_to_pi_owner holds the owner's pi_lock
+ * (kernel/futex/pi.c), so that the end either is seen here or finds the state
+ * (`proc_thread_gone`). */
 static int pi_owner_named(struct futex_q *q, uint32_t word, process_t **owner)
 {
     process_t *p = proc_named_ref(word & FUTEX_TID_MASK);
-    int rc = 0;
+    uint32_t flags;
+    int rc = -ESRCH;
 
-    if (!p || p->state == PROC_ZOMBIE || p->state == PROC_UNUSED) {
-        rc = -ESRCH;
-    } else if (p->futex_exit_state) {
-        q->owner_tid = word & FUTEX_TID_MASK;
-        rc = p->futex_exit_state == 1 ? -EBUSY : -ESRCH;
-    } else if (!p->mm) {
-        rc = -EPERM;
+    if (p) {
+        flags = task_lock(p);
+        if (p->state == PROC_ZOMBIE || p->state == PROC_UNUSED) {
+            rc = -ESRCH;
+        } else if (p->futex_exit_state) {
+            q->owner_tid = word & FUTEX_TID_MASK;
+            rc = p->futex_exit_state == 1 ? -EBUSY : -ESRCH;
+        } else if (!p->mm) {
+            rc = -EPERM;
+        } else {
+            p->pi_named = 1;
+            rc = 0;
+        }
+        task_unlock(p, flags);
     }
     if (rc != 0) {
         proc_ref_put(p);
@@ -1535,6 +1547,7 @@ static void pi_handoff(struct futex_pi *pi)
     q = pi_top(pi);
     pi->owner = q ? q->task : NULL;
     if (q) {
+        q->task->pi_named = 1; /* asleep in its call, so it has not ended */
         futex_unlink(q);
         q->task->pi_blocked = NULL;
         futex_wake_one(q);
@@ -1885,6 +1898,7 @@ static int pi_requeue_one(struct futex_q *q, uintptr_t addr, struct futex_pi **s
         q->pi->space = q->target_space;
         q->pi->key = q->target_key;
         q->pi->owner = q->task;
+        q->task->pi_named = 1; /* asleep in its call, so it has not ended */
         q->pi->refs = 1;
         q->pi->died = 0;
         q->pi->next = pi_states;
@@ -2136,21 +2150,32 @@ static void robust_walk(process_t *p, uintptr_t list, int narrow)
     }
 }
 
-/** The robust lists and the PI states are released under the big lock,
- * which every PI operation holds, before a bucket's lock is taken. */
+/**
+ * In the order of Linux's futex_cleanup (kernel/futex/core.c): the robust
+ * lists first, by the same steps as another thread's unlock and wake, and then
+ * the PI states. The mark comes before both, under the record's lock, so that
+ * no PI operation names the thread an owner after it (`pi_owner_named`), and
+ * the big lock, which every PI operation holds, is taken only for a thread
+ * that one has named.
+ */
 void proc_thread_gone(process_t *p)
 {
-    uint32_t zero = 0;
+    uint32_t zero = 0, flags = task_lock(p);
+    int named = p->pi_named;
 
-    bkl_enter();
     p->futex_exit_state = 1;
+    task_unlock(p, flags);
     if (p->robust_list != 0) {
         robust_walk(p, p->robust_list, 0);
     }
     if (p->compat_robust_list != 0) {
         robust_walk(p, p->compat_robust_list, 1);
     }
-    pi_exit(p);
+    if (named) {
+        bkl_enter();
+        pi_exit(p);
+        bkl_exit();
+    }
     p->futex_exit_state = 2;
     wq_wake_all(&pi_exit_queue);
     p->robust_list = 0;
@@ -2160,7 +2185,6 @@ void proc_thread_gone(process_t *p)
         (void)futex_wake(p->clear_child_tid, 1, FUTEX_MATCH_ANY, 0, 0);
     }
     p->clear_child_tid = 0;
-    bkl_exit();
 }
 
 long sys_set_robust_list(isr_params_t *params)

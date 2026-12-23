@@ -90,7 +90,8 @@
  * syscall.c): pread64, pwrite64, ftruncate64 and fallocate, whose offsets
  * and lengths are split over two registers, and futex_time64, which reads
  * its 64-bit timespec and calls the shared futex handler; the table is
- * filled. */
+ * filled. set_thread_area runs without it too, since the base it sets is the
+ * calling thread's own, in its record and in its processor's GDT. */
 static void unlock_split_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_pread64);
@@ -98,6 +99,7 @@ static void unlock_split_calls(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_ftruncate64);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_fallocate);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_futex_time64);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_set_thread_area);
 }
 
 void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *params))

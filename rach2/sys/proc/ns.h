@@ -211,6 +211,10 @@ struct userns *proc_userns(const process_t *p);
 struct pidns *proc_pidns(const process_t *p);
 struct mntns *proc_mntns(const process_t *p);
 
+/** Whether `p`, any thread, is in the mount namespace `ns` and has not let go
+ * of its namespaces (`ns_exit`). */
+int proc_in_mntns(const process_t *p, const struct mntns *ns);
+
 /** The live mount namespace of id `id` (`struct mntns`), or NULL. */
 struct mntns *mntns_of_id(uint32_t id);
 

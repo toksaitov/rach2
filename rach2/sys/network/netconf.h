@@ -204,8 +204,8 @@ int netconf_add_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uin
 int netconf_del_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uint32_t *dst);
 
 /** Deprecate or delete the IPv4 addresses whose lifetime has ended by the
- * tick `now`, and return the tick at which the next ends, or 0 for none. The
- * big lock is held with interrupts off. */
+ * tick `now`, and return the tick at which the next ends, or 0 for none.
+ * `net_lock` is held. */
 uint64_t netconf_expire_addresses(uint64_t now);
 
 /** Have a timer end the lifetimes of the IPv4 addresses, after an address was

@@ -879,8 +879,8 @@ void vfs_ns_unlock(struct vfs_mount *mnt)
 
 /* The permission the resolver checks. */
 
-/** Read only the mode and owner IDs the walk uses, or return getattr's
- * error. The caller holds the node. */
+/** Read only the mode, the owner IDs and the flags the walk and a change of a
+ * name use, or return getattr's error. The caller holds the node. */
 static int walk_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
     const struct vfs_ops *ops = mnt->type->ops;
@@ -5843,28 +5843,50 @@ static int watched_entry(struct vfs_mount *mnt, void *dir, const char *name, str
     return rc;
 }
 
-/** The immutable and append-only flags of `node`, 0 for a type that keeps
- * no inode flags. */
+/** The immutable and append-only flags among the attributes `st`, 0 for a type
+ * that keeps no inode flags. */
+static uint32_t guard_flags(const struct vfs_stat *st)
+{
+    return st->flags_known ? st->flags & (VFS_FL_IMMUTABLE | VFS_FL_APPEND) : 0u;
+}
+
+/** The immutable and append-only flags of `node`. */
 static uint32_t guard_node(struct vfs_mount *mnt, void *node)
 {
     struct vfs_stat st;
 
-    if (watched_node(mnt, node, &st) != 0 || !st.flags_known) {
-        return 0;
+    if (mnt->type->ops->walk_attrs) {
+        mnt->type->ops->walk_attrs(node, &st);
+        return guard_flags(&st);
     }
-    return st.flags & (VFS_FL_IMMUTABLE | VFS_FL_APPEND);
+    return watched_node(mnt, node, &st) == 0 ? guard_flags(&st) : 0u;
 }
 
-/** The immutable and append-only flags of the entry `name` of `dir`, 0 for
- * none or no such entry. */
+/** The immutable and append-only flags of the entry `name` of `dir`, whose
+ * names the caller's lock keeps; 0 for no such entry. On a type the cached walk
+ * reads, the name's node is read where that walk would find it, under RCU and
+ * with no hold taken. */
 static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
 {
+    struct vfs_mount *base = mount_base(mnt);
+    const struct vfs_ops *ops = base->type->ops;
     struct vfs_stat st;
+    void *found;
+    int rc = -EAGAIN;
 
-    if (watched_entry(mnt, dir, name, &st) != 0 || !st.flags_known) {
-        return 0;
+    if (ops->walk_attrs) {
+        rcu_read_lock();
+        rc = ops->lookup_rcu ? ops->lookup_rcu(base, dir ? dir : base->root, name, &found)
+                             : dcache_lookup_rcu(base, dir ? dir : base->root, name, &found, NULL);
+        if (rc == 0) {
+            ops->walk_attrs(found, &st);
+        }
+        rcu_read_unlock();
     }
-    return st.flags & (VFS_FL_IMMUTABLE | VFS_FL_APPEND);
+    if (rc == -EAGAIN) {
+        rc = watched_entry(mnt, dir, name, &st);
+    }
+    return rc == 0 ? guard_flags(&st) : 0u;
 }
 
 /** IN_ISDIR for the attributes `st` of a directory, else 0. */
@@ -8421,17 +8443,41 @@ static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
     return procfs_readlink_exe(pid, buf, (int)cap);
 }
 
+/** Move the walk at `cur` to the root of the mount of `to`, an object that a
+ * link of /proc gave held, and give the object back: 0, or -EBUSY with `cur`
+ * as it was (`walk_move`). The mount's count keeps it until the walk has
+ * entered it. */
+static int walk_to_mount(struct vfs_ref *cur, struct vfs_ref *to, int locked)
+{
+    struct vfs_mount *mnt = to->mnt;
+    int rc;
+
+    vfs_ref_put(to);
+    rc = walk_move(cur, mnt, mnt->root, locked);
+    mount_put_reap(mnt);
+    return rc;
+}
+
+/** Move the walk at `cur` to the node of `to`, an object on the same mount
+ * that a link of /proc gave held: the walk takes its hold over, and the
+ * mount's count, which the walk's entry makes needless, is given back. */
+static void walk_take_node(struct vfs_ref *cur, struct vfs_ref *to)
+{
+    ref_move_node(cur, to->node);
+    mount_put_reap(to->mnt);
+}
+
 /**
  * Go on from the file the /proc/<pid>/exe link `found`, on `cur`'s mount,
  * reaches: the program the process runs, which its address space keeps
  * (`mm_exe_open`), wherever a rename or a relocation has put the file and
  * whether a path reaches it still, as Linux's link reaches the file and not a
  * path. `found` is put. The walk first moves to the root of the file's mount,
- * taking that mount's lock for a locked walk, and reads the file again there:
- * the wait for the lock may let the file move or the process run another
- * program, and nothing sleeps between that read and the walk's hold on the
- * node. 0, or -ENOENT for a process with no program, -EACCES for a caller
- * that may not read its memory (`procfs_exe_file`), or -EBUSY.
+ * taking that mount's lock for a locked walk, and reads the file again there,
+ * since the wait for the lock may let the file move or the process run another
+ * program. The node comes held, and the walk takes that hold over. 0, or
+ * -ENOENT for a process with no program, -EACCES for a caller that may not read
+ * its memory (`procfs_exe_file`), or -EBUSY.
  */
 static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_name **entry,
                     int use_real)
@@ -8448,7 +8494,7 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
         if (rc != 0 || exe.mnt == cur->mnt) {
             break;
         }
-        rc = walk_move(cur, exe.mnt, exe.mnt->root, locked);
+        rc = walk_to_mount(cur, &exe, locked);
         if (rc != 0) {
             return rc;
         }
@@ -8457,8 +8503,7 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
         if (entry) {
             *entry = procfs_exe_entry(pid, use_real);
         }
-        vfs_ref_hold(&exe);
-        ref_move_node(cur, exe.node);
+        walk_take_node(cur, &exe);
     }
     return rc;
 }
@@ -8499,7 +8544,8 @@ static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char 
         if (rc < 0 || !to.mnt || to.mnt == cur->mnt) {
             break;
         }
-        rc = walk_move(cur, to.mnt, to.mnt->root, locked);
+        rc =
+            rc > 0 ? walk_move(cur, to.mnt, to.mnt->root, locked) : walk_to_mount(cur, &to, locked);
         if (rc != 0) {
             return rc;
         }
@@ -8520,8 +8566,7 @@ static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char 
         return rc < 0 ? rc : to.mnt ? 0 : 1;
     }
     if (rc == 0) {
-        vfs_ref_hold(&to);
-        ref_move_node(cur, to.node);
+        walk_take_node(cur, &to);
         rc = WALK_AT_OBJECT;
     }
     return rc;
@@ -12175,18 +12220,28 @@ int vfs_unmount_record(struct vfs_mount *m)
 /**
  * Let go of a working directory's or a root's hold on `node` of `mnt`: the
  * put, which may sleep, and then the mount's count, which keeps the mount
- * until the put is done. A NULL `mnt` holds nothing.
+ * until the put is done. A NULL `mnt` holds nothing. The end of a process
+ * comes here without the big lock, which the put of a type that does not set
+ * `reads_unlocked` needs, since it counts its nodes' holds under it.
  */
 static void hold_release(struct vfs_mount *mnt, void *node)
 {
     struct vfs_ref r;
+    int big;
 
     if (!mnt) {
         return;
     }
     r.mnt = mnt;
     r.node = node;
+    big = mnt->type->ops->put && !vfs_mount_base(mnt)->type->reads_unlocked && !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
     vfs_ref_put(&r);
+    if (big) {
+        bkl_exit();
+    }
     mount_put_reap(mnt);
 }
 
@@ -12212,10 +12267,10 @@ void vfs_dirs_change(struct fs_struct *fs, int begin)
  * EBUSY for a directory that is a working directory. The store is a change
  * of the walk sequence and of the record's count, as the root's is.
  */
-void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
+void vfs_fs_cwd_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
 {
-    struct vfs_mount *was = p->fs->cwd_mnt;
-    void *was_node = p->fs->cwd_node;
+    struct vfs_mount *was = fs->cwd_mnt;
+    void *was_node = fs->cwd_node;
     uint32_t flags;
 
     if (mnt) {
@@ -12225,14 +12280,19 @@ void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
         vfs_mount_get(mnt);
     }
     vfs_seq_begin_as(WALK_COUNTED);
-    vfs_dirs_change(p->fs, 1);
-    flags = spin_lock_irqsave(&p->fs->lock);
-    p->fs->cwd_mnt = mnt;
-    p->fs->cwd_node = mnt ? node : 0;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
-    vfs_dirs_change(p->fs, 0);
+    vfs_dirs_change(fs, 1);
+    flags = spin_lock_irqsave(&fs->lock);
+    fs->cwd_mnt = mnt;
+    fs->cwd_node = mnt ? node : 0;
+    spin_unlock_irqrestore(&fs->lock, flags);
+    vfs_dirs_change(fs, 0);
     vfs_seq_end_as(WALK_COUNTED);
     hold_release(was, was_node);
+}
+
+void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
+{
+    vfs_fs_cwd_set(p->fs, mnt, node);
 }
 
 /**
@@ -12244,10 +12304,10 @@ void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node)
  * began before it goes again, but none without the big lock of a process
  * with other directories.
  */
-void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
+void vfs_fs_root_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
 {
-    struct vfs_mount *was = p->fs->root_mnt;
-    void *was_node = p->fs->root_node;
+    struct vfs_mount *was = fs->root_mnt;
+    void *was_node = fs->root_node;
     uint32_t flags;
 
     if (mnt && mnt == mounts[0] && node == mnt->root) {
@@ -12260,26 +12320,31 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
         vfs_mount_get(mnt);
     }
     if (!mnt || !was || node != was_node || mount_base(mnt) != mount_base(was)) {
-        vfs_root_name(p, NULL);
+        vfs_root_name(fs, NULL);
     }
     vfs_seq_begin_as(WALK_COUNTED);
-    vfs_dirs_change(p->fs, 1);
-    flags = spin_lock_irqsave(&p->fs->lock);
-    p->fs->root_mnt = mnt;
-    p->fs->root_node = mnt ? node : 0;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
-    vfs_dirs_change(p->fs, 0);
+    vfs_dirs_change(fs, 1);
+    flags = spin_lock_irqsave(&fs->lock);
+    fs->root_mnt = mnt;
+    fs->root_node = mnt ? node : 0;
+    spin_unlock_irqrestore(&fs->lock, flags);
+    vfs_dirs_change(fs, 0);
     vfs_seq_end_as(WALK_COUNTED);
     hold_release(was, was_node);
 }
 
-void vfs_root_name(struct process *p, const char *name)
+void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
 {
-    uint32_t flags = spin_lock_irqsave(&p->fs->lock);
-    const char *was = p->fs->root_name;
+    vfs_fs_root_set(p->fs, mnt, node);
+}
 
-    p->fs->root_name = name;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
+void vfs_root_name(struct fs_struct *fs, const char *name)
+{
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    const char *was = fs->root_name;
+
+    fs->root_name = name;
+    spin_unlock_irqrestore(&fs->lock, flags);
     vfs_text_free(was);
 }
 
@@ -12288,7 +12353,7 @@ void vfs_root_copy(struct process *p, const struct fs_struct *from)
     const char *name = from->root_name ? vfs_text_copy(from->root_name) : NULL;
 
     vfs_root_set(p, from->root_mnt, from->root_node);
-    vfs_root_name(p, name);
+    vfs_root_name(p->fs, name);
 }
 
 /** Take one more hold on the directory `node` of `mnt`, for another

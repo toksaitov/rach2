@@ -780,14 +780,14 @@ static int file_rw_unlocked(const fd_entry_t *e);
  * offset, a raw window's own or the description's; whether that offset is
  * unsigned; whether an ops-backed transfer holds the description
  * (`ops_offset_moves`); and whether a read, and a write, runs without the
- * big lock: an object `file_rw_unlocked` admits, a file or directory
- * `file_vfs_unlocked` admits for a read, and a file
- * `file_vfs_writes_unlocked` admits for a write.
+ * big lock: an object `file_rw_unlocked` admits and a socket of the network
+ * (`fd_net_unlocked`), a file or directory `file_vfs_unlocked` admits for a
+ * read, and a file `file_vfs_writes_unlocked` admits for a write.
  */
 static uint32_t fd_mode_of(fd_entry_t *e)
 {
     uint32_t mode = FD_MODE_SET;
-    int unlocked = file_rw_unlocked(e);
+    int unlocked = file_rw_unlocked(e) || fd_net_unlocked(e);
 
     if (pio_seekable_of(e)) {
         mode |= FD_MODE_PREAD;
@@ -1710,20 +1710,18 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * and rw_offset_end the end at the description's offset, -EINVAL past
  * 2^63-1, before USER_RW_MAX limits the transfer.
  *
- * It dispatches by backing kind. An object with operations (a pipe, a
- * terminal, a pty, a device) writes through them once `write_ops` has
- * checked that the descriptor was opened for writing, as Linux does. A stream
- * socket's send copies from the user buffer itself and sleeps for room in
- * its ring unless the description is non-blocking, and its EPIPE posts
- * SIGPIPE when `sigpipe` is set (`sock_stream_sent`). A UDP socket sends
- * to the peer it connected to, -EDESTADDRREQ without one, and a datagram
- * past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket sends as
- * `socket_writev` says.
- * A file of a mount or of the KRFFS root is `file_write`'s. The framebuffer
- * has operations of its own (display/fbdev.c), and the console is
- * `console_write`'s.
+ * It dispatches by backing kind. An object with operations (a pipe, a terminal,
+ * a pty, a device) writes through them once `write_ops` has checked that the
+ * descriptor was opened for writing, as Linux does. A stream socket's send
+ * copies from the user buffer itself and sleeps for room in its ring unless the
+ * description is non-blocking, and its EPIPE posts SIGPIPE (`stream_writev`). A
+ * UDP socket sends to the peer it connected to, -EDESTADDRREQ without one, and
+ * a datagram past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket
+ * sends as `socket_writev` says. A file of a mount or of the KRFFS root is
+ * `file_write`'s. The framebuffer has operations of its own (display/fbdev.c),
+ * and the console is `console_write`'s.
  */
-static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested, int sigpipe)
+static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested)
 {
     struct kernel_iovec one;
     uint32_t count;
@@ -1754,29 +1752,6 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
         if (!entry->sock) {
             return -EBADF;
         }
-        if (entry->sock->type == SOCK_STREAM) {
-            if (!user_buffer_ok((__force uintptr_t)buf, count, 0)) {
-                return -EFAULT;
-            }
-            return sock_stream_sent(
-                socket_tcp_send(entry->sock, (const uint8_t __force *)buf, (int)count,
-                                entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK)),
-                sigpipe);
-        }
-        if (entry->sock->type == SOCK_DGRAM &&
-            (entry->sock->family == AF_INET || entry->sock->family == AF_INET6)) {
-            if (!entry->sock->connected) {
-                return -EDESTADDRREQ;
-            }
-            if (!user_buffer_ok((__force uintptr_t)buf, count, 0)) {
-                return -EFAULT;
-            }
-            if (count > 0xFFFFu) {
-                return -EMSGSIZE;
-            }
-            return dgram_send(entry->sock, entry->sock->remote_ip, entry->sock->remote_port,
-                              (const uint8_t __force *)buf, (uint16_t)count);
-        }
         one.iov_base = (__force uintptr_t)buf;
         one.iov_len = count;
         return socket_writev(entry, &one, 1);
@@ -1794,29 +1769,25 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
 }
 
 /** `write_entry` for descriptor `fd`, which it looks up. */
-static int32_t write_fd(int fd, const char __user *buf, size_t requested, int sigpipe)
+static int32_t write_fd(int fd, const char __user *buf, size_t requested)
 {
-    return write_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested,
-                       sigpipe);
+    return write_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested);
 }
 
 /**
- * Whether descriptor `fd` takes a write, asked without writing, for a
- * writev(2) of no bytes, which Linux answers with 0 once the file is known
- * to be open for writing and to have a write (`vfs_writev`), never calling
- * the write itself: /dev/full and an unconnected datagram socket return 0
- * there. Returns 0, or -EBADF for a descriptor that is not open, is an
- * O_PATH one, is not open for writing, or is of a kind with no write, and
- * -EINVAL for one open for writing whose object has no write method, as an
- * epoll set has none, which Linux tests after the mode (FMODE_CAN_WRITE):
- * the refusals `write_fd` gives before it writes.
+ * Whether descriptor `entry`, NULL for one that is not open, takes a write,
+ * asked without writing, for a writev(2) of no bytes, which Linux answers with
+ * 0 once the file is known to be open for writing and to have a write
+ * (`vfs_writev`), never calling the write itself: /dev/full and an unconnected
+ * datagram socket return 0 there. Returns 0, or -EBADF for a descriptor that is
+ * not open, is an O_PATH one, is not open for writing, or is of a kind with no
+ * write, and -EINVAL for one open for writing whose object has no write method,
+ * as an epoll set has none, which Linux tests after the mode (FMODE_CAN_WRITE):
+ * the refusals `write_entry` gives before it writes.
  */
-static int32_t write_check(int fd)
+static int32_t write_check(const fd_entry_t *entry)
 {
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    return write_allowed(fd_get(current_proc->fds, fd));
+    return current_proc ? write_allowed(entry) : -ESRCH;
 }
 
 static int size_guarded(struct vfs_mount *mnt, void *node);
@@ -1937,7 +1908,7 @@ long sys_write(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
     int big = rw_call_lock(e, FD_MODE_WRITE_FREE);
-    long rc = write_entry(e, (const char __user *)SC_ARG(params, 1), SC_ARG(params, 2), 1);
+    long rc = write_entry(e, (const char __user *)SC_ARG(params, 1), SC_ARG(params, 2));
 
     file_ops_unlock(big);
     return rc;
@@ -2051,7 +2022,7 @@ static int32_t iov_seal_grow(const struct open_file *ofd, uint64_t pos, uint32_t
 
 /**
  * Write the `iovcnt` elements of the vector at `iov_user`, which
- * `iov_import` checked, to `fd`, one at a time by `write_fd`, and return
+ * `iov_import` checked, to `entry`, one at a time by `write_entry`, and return
  * the bytes written. A short write ends the call, as writev does. A fault
  * or a failed write ends the call too: with the error when nothing was
  * written yet, and otherwise with the bytes before it, as a short write
@@ -2059,7 +2030,7 @@ static int32_t iov_seal_grow(const struct open_file *ofd, uint64_t pos, uint32_t
  * again. No more than `cap` bytes are written, the total `iov_import` gave
  * or less, which ends the call as a short write does.
  */
-static int32_t writev_elements(int fd, uintptr_t iov_user, int iovcnt, uint32_t cap)
+static int32_t writev_elements(fd_entry_t *entry, uintptr_t iov_user, int iovcnt, uint32_t cap)
 {
     struct kernel_iovec iov;
     int32_t total = 0;
@@ -2079,7 +2050,7 @@ static int32_t writev_elements(int fd, uintptr_t iov_user, int iovcnt, uint32_t 
         if (!user_access_ok(iov.iov_base, len)) {
             return (total > 0) ? total : -EFAULT;
         }
-        r = write_fd(fd, (const char __user *)iov.iov_base, len, total == 0);
+        r = write_entry(entry, (const char __user *)iov.iov_base, len);
         if (r < 0) {
             return (total > 0) ? total : r;
         }
@@ -2161,15 +2132,15 @@ static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long lon
 static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
 
 /** Import the vector once and write it whole to a terminal, the console
- * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write
- * lock, to a pty master, under the pair's lock (`pty_master_writev`), or
- * to a pipe end as one write
- * (`pipe_writev`), a Unix socket as one send (`unix_writev`), another
- * socket that is no stream as one message (`socket_writev`), a tap as
- * one frame (`tap_writev`), /dev/kmsg as one record (`kmsg_writev`), or
- * /dev/fuse as one reply (`fuse_device_writev`).
- * `entry` is held and open for writing, and `count` is in
- * range. Return the bytes written or an import, allocation or write error. */
+ * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write lock,
+ * to a pty master, under the pair's lock (`pty_master_writev`), or to a pipe
+ * end as one write (`pipe_writev`), a Unix socket as one send (`unix_writev`),
+ * a socket of the network in one hold of it, a stream's bytes in order and any
+ * other's as one message (`socket_writev`), a tap as one frame (`tap_writev`),
+ * /dev/kmsg as one record (`kmsg_writev`), or /dev/fuse as one reply
+ * (`fuse_device_writev`). `entry` is held and open for writing, and `count` is
+ * in range. Return the bytes written or an import, allocation or write
+ * error. */
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
 {
     struct kernel_iovec local[8], *iov = local;
@@ -2210,50 +2181,46 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
 }
 
 /**
- * writev(2) takes fd, the vector and its count. A file of a mount is written
- * under its description's lock, held across the vector and the check of the
- * vector's end at the offset, as Linux holds f_pos_lock, and a vector that
- * would grow a sealed tmpfs file is cut to the whole 2 MiB chunks before its
- * end (`iov_file_write`). A terminal, the console or a pty slave, and a
- * pty master import the vector once and hold their write lock across it,
- * as Linux's tty_write holds atomic_write_lock over its iterator, and a
- * pipe end takes it as one write, as Linux's `pipe_write` takes it;
- * /dev/kmsg makes one record of it; a Unix socket, and any other that is no
- * stream, sends the vector as one send, as Linux's sock_write_iter does, and
+ * writev(2) takes the descriptor `entry`, NULL for one that is not open, the
+ * vector and its count. A file of a mount is written under its description's
+ * lock, held across the vector and the check of the vector's end at the offset,
+ * as Linux holds f_pos_lock, and a vector that would grow a sealed tmpfs file
+ * is cut to the whole 2 MiB chunks before its end (`iov_file_write`). A
+ * terminal, the console or a pty slave, and a pty master import the vector once
+ * and hold their write lock across it, as Linux's tty_write holds
+ * atomic_write_lock over its iterator, and a pipe end takes it as one write, as
+ * Linux's `pipe_write` takes it; /dev/kmsg makes one record of it; a socket of
+ * any kind sends the vector as one send, as Linux's sock_write_iter does, and
  * /dev/fuse takes it as one reply, as Linux's fuse_dev_write does
  * (`writev_whole`). Otherwise elements are written in order
- * (`writev_elements`). The vector is checked whole first
- * (`iov_import`), and its total cut at MAX_RW_COUNT. The descriptor is
- * checked before the count and the vector, as Linux tests FMODE_WRITE
- * first, and a vector of no bytes then returns 0 without a write
- * (`write_check`). Returns the bytes written, or a negative errno: -EBADF
- * or -EINVAL for a descriptor `write_check` refuses, -EINVAL for a count
- * below 0 or past IOV_MAX_LOCAL, a negative length or a total whose end at
- * the description's offset passes 2^63-1 (`rw_offset_end`), -EFAULT for a
- * vector or a range outside user space, -EPERM for a vector of which the
- * seal lets no byte in, or a transfer error when no byte was written. A
- * buffer fault after a positive transfer returns the bytes written before
- * the fault.
+ * (`writev_elements`). The vector is checked whole first (`iov_import`), and
+ * its total cut at MAX_RW_COUNT. The descriptor is checked before the count and
+ * the vector, as Linux tests FMODE_WRITE first, and a vector of no bytes then
+ * returns 0 without a write (`write_check`). Returns the bytes written, or a
+ * negative errno: -EBADF or -EINVAL for a descriptor `write_check` refuses,
+ * -EINVAL for a count below 0 or past IOV_MAX_LOCAL, a negative length or a
+ * total whose end at the description's offset passes 2^63-1 (`rw_offset_end`),
+ * -EFAULT for a vector or a range outside user space, -EPERM for a vector of
+ * which the seal lets no byte in, or a transfer error when no byte was written.
+ * A buffer fault after a positive transfer returns the bytes written before the
+ * fault.
  */
-static long writev(int fd, uintptr_t iov_user, int iovcnt)
+static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 {
-    fd_entry_t *entry;
     long wanted;
     int32_t rc;
 
-    rc = write_check(fd);
+    rc = write_check(entry);
     if (rc != 0) {
         return rc;
     }
     if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) {
         return -EINVAL;
     }
-    entry = fd_get(current_proc->fds, fd);
     if (entry && (entry->type == FD_TYPE_PTM || entry->type == FD_TYPE_UNIX || pipe_is(entry) ||
                   tap_is(entry) || fuse_device_is(entry) || entry->type == FD_TYPE_CONSOLE ||
                   pty_slave_tty(entry) || kmsg_is(entry) ||
-                  (entry->type == FD_TYPE_SOCKET && entry->sock && !entry->ops &&
-                   entry->sock->type != SOCK_STREAM))) {
+                  (entry->type == FD_TYPE_SOCKET && entry->sock && !entry->ops))) {
         return writev_whole(entry, iov_user, iovcnt);
     }
     if (iov_mount_file(entry)) {
@@ -2271,22 +2238,23 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
     if (block_vec_misaligned(entry, iov_user, iovcnt, -1)) {
         return -EINVAL;
     }
-    return writev_elements(fd, iov_user, iovcnt, (uint32_t)wanted);
+    return writev_elements(entry, iov_user, iovcnt, (uint32_t)wanted);
 }
 
 /**
- * The big lock for readv or writev of descriptor `fd`, held for the call
- * (`fd_get`): none for a pipe end or a Unix socket, whose operations run
- * without it (`file_ops_lock`), or for an end of a pseudo-terminal whose mode
- * has the bit `free`, FD_MODE_READ_FREE or FD_MODE_WRITE_FREE
- * (`rw_call_lock`), as read and write of one do, and taken for every other
- * descriptor, whose vector paths still need it. Returns whether it was
- * taken, for `file_ops_unlock`.
+ * The big lock for readv or writev of the descriptor `e`, held for the call
+ * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a socket
+ * `fd_net_unlocked` admits, whose operations run without it, or for an end of
+ * a pseudo-terminal whose mode has the bit `free`, FD_MODE_READ_FREE or
+ * FD_MODE_WRITE_FREE (`rw_call_lock`), as read and write of one do, and taken
+ * for every other descriptor, whose vector paths still need it. Returns
+ * whether it was taken, for `file_ops_unlock`.
  */
-static int vec_call_lock(int fd, uint32_t free)
+static int vec_call_lock(fd_entry_t *e, uint32_t free)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
-
+    if (fd_net_unlocked(e)) {
+        return 0;
+    }
     if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
         return file_ops_lock(e);
     }
@@ -2298,16 +2266,15 @@ static int vec_call_lock(int fd, uint32_t free)
 }
 
 /** writev(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`) or a file whose writes run without it
- * (`file_vfs_writes_unlocked`). */
+ * under the big lock unless `vec_call_lock` leaves it out or it is a file whose
+ * writes run without it (`file_vfs_writes_unlocked`). The descriptor is looked
+ * up once, so that a dup2 by another sharer of the table cannot put a file
+ * that needs the lock in its place after that choice. */
 long sys_writev(isr_params_t *params)
 {
-    int fd = (int)SC_ARG(params, 0);
-    int big = file_vfs_writes_unlocked(current_proc ? fd_get(current_proc->fds, fd) : NULL)
-                  ? 0
-                  : vec_call_lock(fd, FD_MODE_WRITE_FREE);
-    long rc = writev(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
+    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    int big = file_vfs_writes_unlocked(e) ? 0 : vec_call_lock(e, FD_MODE_WRITE_FREE);
+    long rc = writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
     return rc;
@@ -3408,55 +3375,75 @@ static int leaf_is_dot(const char *leaf)
     return leaf[0] == '.' && (leaf[1] == '\0' || (leaf[1] == '.' && leaf[2] == '\0'));
 }
 
-/** Cut the last name of the canonical path `path` off into `leaf`, of
- * VFS_NAME_MAX + 1 bytes, and leave "." there: where in `path` it was, or
- * NULL for a path that ends in no name of a length a directory can hold. */
-static char *name_cut(char *path, char *leaf)
+/* The last name of a path that `name_cut` took off, for `name_put_back`. */
+struct name_cut {
+    char *at;    /* where in the path it begins */
+    char was[2]; /* the bytes that "." and its NUL took */
+};
+
+/** Cut the last name of `path` off into `leaf`, of VFS_NAME_MAX + 1 bytes, and
+ * leave "." there in place of it and of the slashes after it, so that a walk
+ * of `path` ends in the name's directory, once it has checked that it is one
+ * and may be searched: 1; or 0 with `path` as it was when it ends in "." or
+ * ".." or in no name of a length a directory can hold. */
+static int name_cut(char *path, char *leaf, struct name_cut *cut)
 {
-    char *last = path, *c;
+    char *last, *end = path + k_strlen(path);
     uint32_t len;
 
-    for (c = path; *c; c++) {
-        last = *c == '/' ? c + 1 : last;
+    while (end > path && end[-1] == '/') {
+        end--;
     }
-    len = (uint32_t)(c - last);
-    if (len == 0 || len > VFS_NAME_MAX || leaf_is_dot(last)) {
-        return NULL;
+    for (last = end; last > path && last[-1] != '/'; last--) {
     }
-    k_memcpy(leaf, last, len + 1);
+    len = (uint32_t)(end - last);
+    if (len == 0 || len > VFS_NAME_MAX) {
+        return 0;
+    }
+    k_memcpy(leaf, last, len);
+    leaf[len] = '\0';
+    if (leaf_is_dot(leaf)) {
+        return 0;
+    }
+    cut->at = last;
+    cut->was[0] = last[0];
+    cut->was[1] = last[1];
     last[0] = '.';
     last[1] = '\0';
-    return last;
+    return 1;
+}
+
+/** Make the path that `name_cut` cut whole again. */
+static void name_put_back(const struct name_cut *cut)
+{
+    cut->at[0] = cut->was[0];
+    cut->at[1] = cut->was[1];
 }
 
 /**
- * One try of `name_walk`: the path is made as for any call without the big
- * lock (`path_from_text_unlocked`), and its last name cut off (`name_cut`), so
- * that the cached walk ends in the directory once it has checked that it is
- * one and may be searched, as the full walk to a parent does. 0, a negative
- * errno, or CALL_LOCKED with nothing taken.
+ * One try of `name_walk`: the cached walk of the caller's own text
+ * (`walk_text_begin`), or with `text` of the path made as for any call without
+ * the big lock (`path_from_text_unlocked`), without its last name
+ * (`name_cut`). 0, a negative errno, or CALL_LOCKED with nothing taken.
  */
-static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk *w)
+static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
 {
-    char *path, *last;
-    int rc = path_from_text_unlocked(dirfd, raw, &path, &w->end, &w->up);
+    struct name_cut cut;
+    char *path = NULL;
+    int rc = text ? path_from_text_unlocked(dirfd, raw, &path, &w->end, &w->up)
+                  : walk_text_begin(dirfd, raw, &w->end, &w->up);
 
     w->text = NULL;
     if (rc != 0) {
         return rc;
     }
-    last = name_cut(path, w->leaf);
-    if (!last) {
+    if (!name_cut(path ? path : raw, w->leaf, &cut)) {
         unlocked_path_drop(path, &w->up);
         return CALL_LOCKED;
     }
-    rc = resolve_unlocked(path, &w->up, VFS_WALK_LOCK, &w->dir, NULL);
-    if (rc == 0 && !vfs_file_locked(w->dir.mnt)) {
-        vfs_cached_release(&w->dir);
-        rc = VFS_CACHED_MISS;
-    }
+    rc = resolve_unlocked(path, &w->up, text ? VFS_WALK_LOCK : 0, &w->dir, NULL);
+    name_put_back(&cut);
     if (rc == 0 && text) {
-        k_memcpy(last, w->leaf, (uint32_t)k_strlen(w->leaf) + 1);
         rc = unlocked_path_text(path, &w->up);
         if (rc == 0) {
             w->text = path;
@@ -3475,17 +3462,19 @@ static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk 
 /**
  * Walk to the directory of the last name of `raw`, a path copied once from
  * the caller (`user_text`) and relative to `dirfd`, for a call that changes
- * that name without the big lock, as Linux's `filename_parentat` walks there
+ * that name, without the big lock, as Linux's `filename_parentat` walks there
  * under RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
- * `name_walk_end`, and with `text` the whole path too. The directory is on a
- * type whose files have locks of their own (`file_locked`), ext2, whose
- * changes need no big lock. A negative errno, the walk's -ENOENT among them;
+ * `name_walk_end`. `raw` is as it was again when this returns. The directory
+ * is on a type whose files have locks of their own (`file_locked`), ext2, whose
+ * changes need no big lock, or on a tmpfs, for whose change the caller takes it
+ * (`name_big_take`). With `text` the whole path comes too, and the directory is
+ * on the first alone. A negative errno, the walk's -ENOENT among them;
  * CALL_AGAIN when a change on its own path came meanwhile
- * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the name
- * cache does not finish, a last name of "." or "..", and another type, each
+ * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk
+ * does not finish, a last name of "." or "..", and another type, each
  * of which the full walk takes under the big lock.
  */
-static int name_walk(int dirfd, const char *raw, int text, struct name_walk *w)
+static int name_walk(int dirfd, char *raw, int text, struct name_walk *w)
 {
     int rc = name_walk_try(dirfd, raw, text, w);
 
@@ -3497,6 +3486,14 @@ static void name_walk_end(struct name_walk *w)
 {
     path_buf_put(w->text);
     vfs_cached_release(&w->dir);
+}
+
+/** Take the big lock for a change of the name `w` found when its type needs
+ * it: a tmpfs, whose directories have no locks of their own. What `big_take`
+ * says, for `big_give`. */
+static int name_big_take(const struct name_walk *w)
+{
+    return vfs_file_locked(w->dir.mnt) ? 0 : big_take();
 }
 
 /* What a call does to the name `leaf` of the held directory `parent`, which
@@ -3518,21 +3515,23 @@ static int crowd_take(void)
     return vfs_seq_crowded() ? big_take() : 0;
 }
 
-/** The call `change` on the last name of `raw` without the big lock, walking
- * again while changes on its path come between its walk and its locks: its
- * answer, or CALL_LOCKED with nothing changed, for the call under the lock. */
-static int32_t name_change_unlocked(int dirfd, const char *raw, name_change_t change,
-                                    const void *arg)
+/** The call `change` on the last name of `raw`, whose walk takes no big lock,
+ * walking again while changes on its path come between its walk and its locks:
+ * its answer, or CALL_LOCKED with nothing changed, for the call that walks
+ * under the lock. */
+static int32_t name_change_unlocked(int dirfd, char *raw, name_change_t change, const void *arg)
 {
     struct name_walk w;
     int32_t rc = CALL_AGAIN;
-    int tries;
+    int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = name_walk(dirfd, raw, 0, &w);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
+            big = name_big_take(&w);
             rc = change(&w.dir, w.leaf, NULL, w.end, arg, &w.st);
+            big_give(big);
             name_walk_end(&w);
         }
     }
@@ -4254,12 +4253,11 @@ static void dup_fill(fd_entry_t *dst, const fd_entry_t *src, int cloexec)
     }
 }
 
-/** Whether a duplicate of `src` needs the big lock: that of a socket, whose
- * reference count it guards, and of a file of the KRFFS root, whose holders
- * it counts. */
+/** Whether a duplicate of `src` needs the big lock: that of a file of the
+ * KRFFS root, whose holders it counts. */
 static int dup_big(const fd_entry_t *src)
 {
-    return src->type == FD_TYPE_SOCKET || src->node != NULL;
+    return src->node != NULL;
 }
 
 /* `proc_fd_share`'s flag for an O_PATH descriptor, above every O_ flag. */
@@ -6960,8 +6958,8 @@ long sys_umount2(isr_params_t *params)
 }
 
 /**
- * Move the root of `q`, the caller or a process that shares its mount
- * namespace and its old root, to `nref`, after pivot_root: its working
+ * Move the root in `fs`, the caller's or that of a process that shares its
+ * mount namespace and its old root, to `nref`, after pivot_root: its working
  * directory's path, which is a path from its root, becomes the same place's
  * path from the new root, or the path from the root of the mount table an
  * outside one keeps (`cwd_outside`); a working directory at the old root
@@ -6969,9 +6967,10 @@ long sys_umount2(isr_params_t *params)
  * the root of the mount table, and `buf` a path page. The path and the root
  * are stored with nothing between them that sleeps.
  */
-static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldroot, char *buf)
+static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const char *oldroot,
+                      char *buf)
 {
-    const char *cwd = proc_cwd(q);
+    const char *cwd = fs_cwd(fs);
     const char *newroot = nref->mnt->covered_path;
     uint32_t ol = oldroot[1] == '\0' ? 0u : (uint32_t)k_strlen(oldroot);
     uint32_t cl = (uint32_t)k_strlen(cwd);
@@ -6993,38 +6992,40 @@ static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldr
         }
     }
     vfs_seq_begin();
-    if (home || proc_cwd_set(q, buf) != 0) {
+    if (home || fs_cwd_set(fs, buf) != 0) {
         home = 1;
-        (void)proc_cwd_set(q, "/");
+        (void)fs_cwd_set(fs, "/");
     }
-    vfs_root_set(q, nref->mnt, nref->node);
+    vfs_fs_root_set(fs, nref->mnt, nref->node);
     if (home) {
-        vfs_cwd_set(q, nref->mnt, nref->node);
+        vfs_fs_cwd_set(fs, nref->mnt, nref->node);
     }
     vfs_seq_end();
 }
 
-/** The first process of the mount namespace `ns` whose root is still the
- * old root, the root of `omnt` at `onode`, NULL for the machine's, with a
- * reference to its record; or NULL when none is. The search starts again
- * after each move, since a move may sleep and the list change meanwhile. */
-static process_t *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
-                             const void *onode)
+/** The directories of the first process of the mount namespace `ns` whose root
+ * is still the old root, the root of `omnt` at `onode`, NULL for the
+ * machine's, held (`proc_fs_hold`); or NULL when none is. The search starts
+ * again after each move, since a move may sleep and the list change
+ * meanwhile. */
+static struct fs_struct *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
+                                    const void *onode)
 {
     uint32_t flags = tasklist_read_lock();
+    struct fs_struct *fs = NULL;
     struct vfs_ref at;
     process_t *q;
 
     proc_for_each(q)
     {
-        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_mntns(q) == ns &&
-            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode) {
-            proc_ref_get(q);
+        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_in_mntns(q, ns) &&
+            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode &&
+            (fs = proc_fs_hold(q)) != NULL) {
             break;
         }
     }
     tasklist_read_unlock(flags);
-    return q;
+    return fs;
 }
 
 /**
@@ -7055,7 +7056,7 @@ long sys_pivot_root(isr_params_t *params)
     uint64_t seq;
     struct pivot_old old;
     char *npath, *opath, *oldroot, *buf;
-    process_t *q;
+    struct fs_struct *fs;
     int32_t rc;
 
     if (!current_proc) {
@@ -7098,9 +7099,9 @@ long sys_pivot_root(isr_params_t *params)
             rc = vfs_pivot_mounts(npath, opath, &since, &nref, &old);
         }
     }
-    while (rc == 0 && (q = pivot_next(ns, old.mnt, old.node)) != NULL) {
-        pivot_one(q, &nref, oldroot, buf);
-        proc_ref_put(q);
+    while (rc == 0 && (fs = pivot_next(ns, old.mnt, old.node)) != NULL) {
+        pivot_one(fs, &nref, oldroot, buf);
+        proc_fs_unhold(fs);
     }
     if (rc == 0) {
         vfs_pivot_done();
@@ -7114,23 +7115,20 @@ long sys_pivot_root(isr_params_t *params)
 }
 
 /**
- * The removal rule for the name `leaf` in the directory `parent` of a type
- * other than the KRFFS root, which has its own copy of the rule beside its
- * node fields (`cred_sticky_ok`): write permission on the directory, and in
- * a sticky directory the entry's owner, the directory's owner, or a
- * privileged caller. A name the directory does not have passes, since no one
- * owns it. Returns 0, -EACCES, -EPERM, or the type's error.
+ * Who may remove the name `leaf` from the directory `parent` of a type other
+ * than the KRFFS root, which has its own copy of the rule beside its node
+ * fields (`cred_sticky_ok`): from a sticky directory the entry's owner, the
+ * directory's owner, or a privileged caller, and from any other whoever may
+ * write it, which the caller has just checked under the directory's lock
+ * (`dir_recheck`). A name the directory does not have passes, since no one
+ * owns it. Returns 0, -EPERM, or the type's error.
  */
 static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
 {
     struct vfs_stat pst, est;
     void *node;
-    int rc = cred_access_ref(parent, CRED_W, 0);
+    int rc = vfs_getattr(parent->mnt, parent->node, &pst);
 
-    if (rc != 0) {
-        return rc;
-    }
-    rc = vfs_getattr(parent->mnt, parent->node, &pst);
     if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
     }
@@ -7857,8 +7855,7 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
  * The descriptor or a negative errno. Linux makes the file the same way, under
  * the directory's lock alone (`lookup_open`, fs/namei.c in 6.12).
  */
-static int32_t open_new_unlocked(int dirfd, const char *raw, int flags, uint32_t mode,
-                                 int *reserved)
+static int32_t open_new_unlocked(int dirfd, char *raw, int flags, uint32_t mode, int *reserved)
 {
     struct name_walk w;
     int fd = *reserved, tries;
@@ -8468,10 +8465,12 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A socket's calls and release are the network stack's, which runs under the
- * big lock; a description that names a file, a device node or a synthetic
- * node is released by a file system; and the description lock that guards
- * an offset (`ops_offset_moves`) is a flag the big lock guards.
+ * A socket of the network has a lock of its own for its calls, which ask
+ * `fd_net_unlocked`, but its release, and a netlink socket's calls, are under
+ * the big lock, which a fork and a dup of it rely on for the count of its
+ * descriptors; a description that names a file, a device node or a
+ * synthetic node is released by a file system; and the description lock that
+ * guards an offset (`ops_offset_moves`) is a flag the big lock guards.
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
@@ -8490,9 +8489,9 @@ int file_seek_unlocked(const fd_entry_t *e)
     return file_ops_unlocked(e) && e->ops->llseek;
 }
 
-/** A stream socket of the network stack answers from the word its last
- * change stored (`socket_poll`), and its type never changes. What has no
- * poll of its own and is neither a socket nor the console, a file or a
+/** A stream of the network answers from the word its last change stored, and a
+ * datagram, raw or packet socket from words of its own (`socket_poll`). What
+ * has no poll of its own and is neither a socket nor the console, a file or a
  * directory above all, is always ready (`poll_fd`), and the answer reads
  * nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
@@ -8504,7 +8503,7 @@ int file_poll_unlocked(const fd_entry_t *e)
         return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
     }
     if (e->type == FD_TYPE_SOCKET) {
-        return e->sock && e->sock->type == SOCK_STREAM;
+        return fd_net_unlocked(e);
     }
     return e->type != FD_TYPE_CONSOLE;
 }
@@ -8721,6 +8720,12 @@ static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
     fd_release_objects(e);
     fd_free_after(table, fd, e);
     bkl_exit();
+}
+
+void fd_end(fd_table_t *table, int fd, fd_entry_t *e)
+{
+    (void)fd_close_locks(e, 0);
+    fd_teardown(table, fd, e);
 }
 
 /**
@@ -10406,17 +10411,22 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
  */
 static int32_t socket_readv(fd_entry_t *entry, const struct kernel_iovec *iov, int count)
 {
+    int32_t n;
+
     if (sock_is_query(entry->sock)) {
         return -EOPNOTSUPP;
     }
-    if (entry->sock->type == SOCK_DGRAM || entry->sock->type == SOCK_RAW) {
-        return readv_dgram(entry, iov, count, 0, 0, 0, 0);
+    if (entry->sock->type == SOCK_STREAM) {
+        return stream_readv(entry, iov, (uint32_t)count, 0);
     }
-    return stream_readv(entry, iov, (uint32_t)count, 0);
+    socket_lock(entry->sock);
+    n = readv_dgram(entry, iov, count, 0, 0, 0, 0);
+    socket_unlock(entry->sock);
+    return n;
 }
 
 /** Read up to `count` bytes of the socket of `entry` into the user's `buf`,
- * for `read_fd`: a vector of one (`socket_readv`). */
+ * for `read_entry`: a vector of one (`socket_readv`). */
 static int32_t socket_read(fd_entry_t *entry, char __user *buf, uint32_t count)
 {
     struct kernel_iovec one[1];
@@ -10431,8 +10441,8 @@ static int32_t socket_read(fd_entry_t *entry, char __user *buf, uint32_t count)
 
 /**
  * Read up to `count` bytes of the console into the user's `buf`, for
- * `read_fd`, whose descriptor `entry` is the console's; -EBADF when it is not
- * open for reading.
+ * `read_entry`, whose descriptor `entry` is the console's; -EBADF when it is
+ * not open for reading.
  *
  * A console read returns one line, or one burst of raw bytes of at most
  * N_TTY_READ_CHUNK, and the caller loops for more raw bytes. A line longer
@@ -10618,12 +10628,6 @@ static int32_t read_entry(fd_entry_t *entry, char __user *buf, size_t requested)
     return -EBADF;
 }
 
-/** `read_entry` for descriptor `fd`, which it looks up. */
-static int32_t read_fd(int fd, char __user *buf, size_t requested)
-{
-    return read_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested);
-}
-
 /**
  * Whether a read(2) of `requested` bytes of `e` at `buf` finds a TCP socket
  * empty and does not wait, by O_NONBLOCK: the answer is -EAGAIN. Takes no
@@ -10677,13 +10681,13 @@ long sys_read(isr_params_t *params)
  * answers `poll`. No other process can take the bytes between the question
  * and the read: kernel code runs under the big lock, the switch an
  * interrupt asks for waits for the system call's exit, and an interrupt
- * only adds bytes. Any other descriptor is read by `read_fd`.
+ * only adds bytes. Any other descriptor is read by `read_entry`.
  *
  * A terminal answers 0 whatever it has. Its read returns one line, and a
  * second line in the next buffer would answer a question the reader did not
  * ask.
  */
-static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t count)
+static int32_t read_ready(fd_entry_t *entry, char __user *buf, uint32_t count)
 {
     if (!entry) {
         return 0;
@@ -10704,12 +10708,8 @@ static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t 
         return read_ops(entry, buf, count, count);
     }
 
-    return read_fd(fd, buf, count);
+    return read_entry(entry, buf, count);
 }
-
-/* The datagram bytes `readv_dgram` copies on its stack; a larger copy is
- * made in a block of the heap. */
-#define READV_DGRAM_STACK 1024
 
 /**
  * Copy the `n` bytes of a datagram at `message` into the buffers of the
@@ -10737,80 +10737,36 @@ int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *
     return (int32_t)offset;
 }
 
+/* The bytes of an answer `netlink_readv` copies on its stack; a larger copy is
+ * made in a block of the heap. */
+#define NETLINK_READ_STACK 1024
+
 /**
- * The datagram at the head of the queue is copied into a kernel buffer, its
- * sender read and the datagram consumed under one hold of `net_lock`, as net.h
- * requires of a system call, and only then spread across the buffers. Nothing
- * in the hold sleeps, and the timer does not switch a process inside a system
- * call (`sched_preempt`), so no other reader of the socket runs there; the
- * receive interrupt it keeps out appends only at the tail in any case. The
- * spread may sleep, since a user copy backs pages (usercopy.h), and another
- * reader may run then: the datagram is already off the queue, so the two
- * cannot copy one datagram and consume two, and the sender reported is this
- * datagram's. A datagram gone between the wait and the hold counts as one of
- * no bytes. A blocking receive on a socket shut for receiving with nothing
- * queued returns 0 and names no sender, as Linux's udp_recvmsg returns 0
- * with no address there.
- *
- * The buffers' lengths are summed before the hold, and only as much of the
- * datagram as they take is copied: into READV_DGRAM_STACK bytes on the
- * kernel stack, or past that into a block of the heap, without which the
- * call is -ENOMEM with the datagram left queued. The rest of a longer
- * datagram is dropped, and `whole` gets its whole length, so that the caller
- * reports it truncated. A netlink socket notes the sum, before the cut to
- * the datagram, as the size of a read, which sizes its answers
- * (`netlink_note_recv`), as Linux's netlink_recvmsg notes the reader's
- * length (net/netlink/af_netlink.c:1944-1947 in 6.12).
- *
- * The spread runs with interrupts on, through `copy_to_user`, over the
- * vector copied before the wait, as Linux copies the native or compat
- * vector first (lib/iov_iter.c:1408, from fs/read_write.c:1011): a buffer
- * that points at the caller's own iovec array is written as any other, and
- * the destinations after it stay those the call was given. `copy_to_user`
- * fails on an address it cannot fault in, and any copy that fails makes the
- * call -EFAULT, the datagram consumed or, with `peek`, kept, as Linux's
- * udp_recvmsg fails at any element (net/ipv4/udp.c:1932-1949).
+ * `readv_dgram` on the netlink socket `sock`, which has an answer queued: the
+ * answer is copied into a kernel buffer and consumed under one hold of
+ * `net_lock`, and only then spread across the buffers, since a user copy may
+ * sleep and let another reader run. Only as much as the buffers take is copied,
+ * into NETLINK_READ_STACK bytes on the kernel stack or a block of the heap,
+ * without which the call is -ENOMEM with the answer left queued. The buffers'
+ * sum is noted as the size of a read, which sizes the socket's answers
+ * (`netlink_note_recv`), as Linux's netlink_recvmsg notes the reader's length
+ * (net/netlink/af_netlink.c:1944-1947 in 6.12). The caller holds the big lock.
  */
-int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcnt,
-                    net_addr_t *src_ip, uint16_t *src_port, int peek, int32_t *whole)
+static int32_t netlink_readv(struct socket *sock, const struct kernel_iovec *iov, int iovcnt,
+                             int peek, int32_t *whole)
 {
-    uint8_t small[READV_DGRAM_STACK];
+    uint8_t small[NETLINK_READ_STACK];
     uint8_t *message = small;
-    uint32_t want = 0, room;
+    uint32_t want = 0, held;
     int32_t total;
-    uint32_t held;
-    int nonblock;
-    int taken;
-    int length;
-    int i;
+    int i, taken, length;
 
     for (i = 0; i < iovcnt; i++) {
         want += (uint32_t)iov[i].iov_len;
     }
-    room = want;
-
-    nonblock = entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK);
-    if (nonblock) {
-        taken = socket_dgram_nowait(entry->sock);
-        if (taken < 0) {
-            return taken;
-        }
-    } else {
-        int rc = socket_dgram_wait(entry->sock);
-
-        if (rc < 0) {
-            return rc;
-        }
-        if (rc == SOCK_RECV_SHUT) {
-            if (whole) {
-                *whole = 0;
-            }
-            return 0;
-        }
-    }
-
     held = net_lock();
-    length = socket_dgram_pending(entry->sock);
+    netlink_note_recv(sock, want);
+    length = netlink_pending(sock);
     if ((uint32_t)(length < 0 ? 0 : length) < want) {
         want = (uint32_t)(length < 0 ? 0 : length);
     }
@@ -10821,32 +10777,82 @@ int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcn
             return -ENOMEM;
         }
     }
-    taken = socket_dgram_peek(entry->sock, 0, message, (int)want);
+    taken = netlink_peek(sock, 0, message, (int)want);
     if (taken < 0) {
         taken = 0;
     }
-    if (length < taken) {
-        length = taken;
-    }
-    if (entry->sock->family == AF_NETLINK) {
-        netlink_note_recv(entry->sock, room);
-    }
-    if (peek) {
-        socket_dgram_sender(entry->sock, src_ip, src_port);
-    } else {
-        socket_dgram_consume(entry->sock, src_ip, src_port);
+    if (!peek) {
+        netlink_consume(sock);
     }
     net_unlock(held);
     if (whole) {
-        *whole = length;
+        *whole = length < taken ? taken : length;
     }
-
     total = dgram_spread(iov, iovcnt, message, (uint32_t)taken);
     if (message != small) {
         kfree(message);
     }
-
     return total;
+}
+
+/**
+ * The datagram is taken off the queue under `net_lock` and spread across the
+ * buffers from its own block, with that lock free, since a user copy may sleep
+ * (usercopy.h). The caller has the socket throughout, so a second reader takes
+ * the next datagram, and one that a peek leaves queued stays at the head. The
+ * rest of a longer datagram is dropped, and `whole` gets its whole length, so
+ * that the caller reports it truncated. A blocking receive on a socket shut for
+ * receiving with nothing queued returns 0 and names no sender, as Linux's
+ * udp_recvmsg returns 0 with no address there.
+ *
+ * The vector was copied before the wait, as Linux copies the native or compat
+ * vector first (lib/iov_iter.c:1408, from fs/read_write.c:1011): a buffer
+ * that points at the caller's own iovec array is written as any other, and
+ * the destinations after it stay those the call was given. `copy_to_user`
+ * fails on an address it cannot fault in, and any copy that fails makes the
+ * call -EFAULT, the datagram consumed or, with MSG_PEEK, kept, as Linux's
+ * udp_recvmsg fails at any element (net/ipv4/udp.c:1932-1949).
+ */
+int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcnt,
+                    net_addr_t *src_ip, uint16_t *src_port, int flags, int32_t *whole)
+{
+    int nonblock =
+        (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+    int peek = (flags & MSG_PEEK) != 0;
+    struct socket *sock = entry->sock;
+    struct sock_dgram *d;
+    int32_t rc = nonblock ? socket_dgram_nowait(sock) : socket_dgram_wait(sock);
+
+    if (rc < 0) {
+        return rc;
+    }
+    if (whole) {
+        *whole = 0;
+    }
+    if (rc == SOCK_RECV_SHUT) {
+        return 0;
+    }
+    if (sock->family == AF_NETLINK) {
+        return netlink_readv(sock, iov, iovcnt, peek, whole);
+    }
+    d = socket_dgram_take(sock, peek);
+    if (!d) {
+        return -EAGAIN;
+    }
+    if (src_ip) {
+        *src_ip = d->src;
+    }
+    if (src_port) {
+        *src_port = d->port;
+    }
+    if (whole) {
+        *whole = (int32_t)d->len;
+    }
+    rc = dgram_spread(iov, iovcnt, SOCK_DGRAM_DATA(d), d->len);
+    if (!peek) {
+        kfree(d);
+    }
+    return rc;
 }
 
 /**
@@ -10908,7 +10914,7 @@ static uint32_t readv_room(const struct kernel_iovec *iov, uint32_t left)
  * walk stops at the first buffer it does not fill, and once a byte has been
  * read, a later failure ends it with the total.
  */
-static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec *iov, int count,
+static long readv_elements(fd_entry_t *entry, const struct kernel_iovec *iov, int count,
                            uint32_t wanted)
 {
     uint32_t total = 0;
@@ -10948,7 +10954,7 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
             break;
         }
         if (total > 0 && !walk) {
-            r = read_ready(entry, fd, buf, len);
+            r = read_ready(entry, buf, len);
             if (r <= 0) {
                 break;
             }
@@ -10956,7 +10962,7 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
             if (len == 0) {
                 len = iov[i].iov_len < wanted ? (uint32_t)iov[i].iov_len : wanted;
             }
-            r = read_fd(fd, buf, len);
+            r = read_entry(entry, buf, len);
             if (r < 0) {
                 return (total > 0) ? (long)total : r;
             }
@@ -10971,11 +10977,11 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
 }
 
 /**
- * readv(2): read from the descriptor in argument 0 into the buffers of the
- * user's iovec array in argument 1, of the count in argument 2, in order;
- * the total bytes read, or a negative errno. musl's stdio reads through
- * this call whenever it asks for more than one byte, so `fgets`, `fread`
- * and `scanf` depend on it.
+ * readv(2): read from the descriptor `entry`, NULL for one that is not open,
+ * into the buffers of the user's iovec array at `iov_user`, of the count
+ * `iovcnt`, in order; the total bytes read, or a negative errno. musl's stdio
+ * reads through this call whenever it asks for more than one byte, so `fgets`,
+ * `fread` and `scanf` depend on it.
  *
  * The descriptor is checked first (`read_allowed`), as Linux's vfs_readv
  * checks it, so a vector that asks for nothing returns 0 only from a
@@ -10999,20 +11005,18 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
  * The call returns less than was asked whenever a buffer is not filled,
  * which is what a reader must handle; musl's stdio loops.
  */
-static long readv(int fd, uintptr_t iov_user, int iovcnt)
+static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 {
     struct kernel_iovec local[8], *iov = local;
-    fd_entry_t *entry;
     long wanted;
 
-    wanted = read_allowed(current_proc ? fd_get(current_proc->fds, fd) : (fd_entry_t *)0);
+    wanted = read_allowed(entry);
     if (wanted != 0) {
         return wanted;
     }
     if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) {
         return -EINVAL;
     }
-    entry = fd_get(current_proc->fds, fd);
     if (iov_mount_file(entry)) {
         return iov_file_read(entry, iov_user, iovcnt, -1);
     }
@@ -11028,7 +11032,7 @@ static long readv(int fd, uintptr_t iov_user, int iovcnt)
         wanted = -EINVAL;
     }
     if (wanted > 0) {
-        wanted = readv_elements(entry, fd, iov, iovcnt, (uint32_t)wanted);
+        wanted = readv_elements(entry, iov, iovcnt, (uint32_t)wanted);
     }
     if (iov != local) {
         kfree(iov);
@@ -11037,13 +11041,13 @@ static long readv(int fd, uintptr_t iov_user, int iovcnt)
 }
 
 /** readv(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`). */
+ * under the big lock unless `vec_call_lock` leaves it out. The descriptor is
+ * looked up once, as `sys_writev` does. */
 long sys_readv(isr_params_t *params)
 {
-    int fd = (int)SC_ARG(params, 0);
-    int big = vec_call_lock(fd, FD_MODE_READ_FREE);
-    long rc = readv(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
+    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    int big = vec_call_lock(e, FD_MODE_READ_FREE);
+    long rc = readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
     return rc;
@@ -11137,7 +11141,7 @@ static int32_t dup_clear(int fd, const fd_entry_t *nw)
  * step (`dup_clear`), and a reference it took goes back when it is not.
  * The table's lock covers the publishing, and what the number had open is
  * released as close(2) releases it, so the call needs the big lock only
- * for a source whose count it guards (`dup_big`).
+ * for a file of the KRFFS root (`dup_big`).
  */
 static long dup_to(int oldfd, int newfd, int cloexec)
 {
@@ -11935,7 +11939,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
         (void)proc_cwd_set(current_proc, "/");
     }
     vfs_root_set(current_proc, ref->mnt, ref->node);
-    vfs_root_name(current_proc, name);
+    vfs_root_name(current_proc->fs, name);
     if (rc != 0) {
         vfs_cwd_set(current_proc, ref->mnt, ref->node);
     }
@@ -18077,47 +18081,34 @@ static int32_t link_ref(struct vfs_ref *src, const char *newname, int newend,
 /**
  * Walk without the big lock to the file that `raw`, relative to `dirfd`,
  * names as itself, for a hard link to it: 0 with the file held and its mount
- * entered in `*src`, for `vfs_cached_release`, and in `w` what the walk and
- * the lookup of the name read, with nothing in it held; CALL_AGAIN as
- * `name_walk` answers it; or CALL_LOCKED for anything else, a name that is
- * not there among them. The name is looked up in its directory
- * (`dcache_lookup`), which finds one that the name cache does not have, such
- * as the new file that a program writes and then links into its place.
+ * entered in `*src`, for `vfs_cached_release`, and in `*up` what the walk
+ * read; CALL_AGAIN as `name_walk` answers it; or CALL_LOCKED for anything
+ * else, a name that is not there and a path that names a directory by its end
+ * among them.
  */
-static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src, struct name_walk *w)
+static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src,
+                           struct unlocked_path *up)
 {
-    struct vfs_mount *base;
-    int32_t rc = name_walk(dirfd, raw, 0, w);
+    int end = 0;
+    int32_t rc = walk_text_begin(dirfd, raw, &end, up);
 
-    if (rc != 0) {
-        return rc == CALL_AGAIN ? rc : CALL_LOCKED;
+    if (rc == 0) {
+        rc = end ? CALL_LOCKED : resolve_unlocked(NULL, up, VFS_WALK_NOFOLLOW, src, NULL);
     }
-    base = w->dir.mnt->bind_of ? w->dir.mnt->bind_of : w->dir.mnt;
-    if (w->end || vfs_leaf_mount(w->dir.mnt, w->dir.node, w->leaf)) {
-        rc = CALL_LOCKED;
-    } else if (!dcache_seen(&w->up.seen, w->dir.node, w->leaf) ||
-               dcache_lookup(base, w->dir.node, w->leaf, &src->node) != 0) {
-        rc = walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
-    }
-    if (rc != 0) {
-        name_walk_end(w);
-        return rc;
-    }
-    src->mnt = w->dir.mnt;
-    vfs_ref_put(&w->dir);
-    return 0;
+    return rc == 0 ? 0 : walk_seen_raced(&up->seen) ? CALL_AGAIN : CALL_LOCKED;
 }
 
-/** A hard link without the big lock: `rawold`, relative to `olddirfd`, by the
- * name `rawnew`, relative to `newdirfd`, neither followed. The answer, or
- * CALL_LOCKED with nothing changed, for the call under the lock, which gives
- * the refusals of the walks in their order. */
-static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, const char *rawnew)
+/** A hard link whose walks take no big lock: `rawold`, relative to `olddirfd`,
+ * by the name `rawnew`, relative to `newdirfd`, neither followed. The answer,
+ * or CALL_LOCKED with nothing changed, for the call that walks under the lock,
+ * which gives the refusals of the walks in their order. */
+static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, char *rawnew)
 {
     struct vfs_ref src;
-    struct name_walk from, to;
+    struct unlocked_path from;
+    struct name_walk to;
     int32_t rc = CALL_AGAIN;
-    int tries;
+    int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = link_source(olddirfd, rawold, &src, &from);
@@ -18126,9 +18117,11 @@ static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, con
         }
         rc = name_walk(newdirfd, rawnew, 0, &to);
         if (rc == 0) {
-            to.st.also = &from.up.seen;
+            to.st.also = &from.seen;
             walk_gate(WALK_GATE_HANDOFF);
+            big = name_big_take(&to);
             rc = link_in(&src, &to, NULL);
+            big_give(big);
             name_walk_end(&to);
         } else if (rc != CALL_AGAIN) {
             rc = CALL_LOCKED;
@@ -19533,7 +19526,7 @@ int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, i
         return write ? (int32_t)pwrite_at(e, (const char __user *)addr, count, pos)
                      : (int32_t)pread_at(e, (char __user *)addr, count, pos);
     }
-    return write ? write_entry(e, (const char __user *)addr, count, 0)
+    return write ? write_entry(e, (const char __user *)addr, count)
                  : read_entry(e, (char __user *)addr, count);
 }
 
@@ -19641,7 +19634,7 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
         !entry->ops && entry->ofd && entry->ofd->vmnt) {
         rc = iov_file_write(entry, addr, count, pos, (flags & RWF_APPEND) != 0);
     } else if (pos == -1) {
-        rc = write ? writev(fd, addr, count) : readv(fd, addr, count);
+        rc = write ? writev(entry, addr, count) : readv(entry, addr, count);
     } else {
         rc = iov_at(fd, addr, count, pos, write);
     }
@@ -20248,7 +20241,7 @@ static int32_t copy_put(fd_entry_t *out, int out_fd, const char *buf, uint32_t n
     if (at) {
         return file_write(out, (const char __force __user *)buf, n, at, n);
     }
-    return write_fd(out_fd, (const char __force __user *)buf, n, 1);
+    return write_fd(out_fd, (const char __force __user *)buf, n);
 }
 
 /**
@@ -20454,7 +20447,7 @@ long sys_splice(isr_params_t *params)
 }
 
 /** Receive up to `n` bytes of the socket `in` into a copy's buffer `buf`
- * with the MSG_ flags `flags`, as read(2) of the socket does (`read_fd`):
+ * with the MSG_ flags `flags`, as read(2) of the socket does (`read_entry`):
  * the bytes received, 0 at the end of input, or a negative errno. A message
  * socket's one message is cut to `n`, and takes no flags. */
 static int32_t splice_recv(fd_entry_t *in, char *buf, uint32_t n, int flags)
@@ -21517,9 +21510,8 @@ enum {
  * description, the record locks have their own (`fcntl_lock`), and
  * F_GETPIPE_SZ reads a word. The big lock is still taken for F_SETFL on a
  * file whose attributes need it, which `ofd_append_only` reads, for a
- * duplicate of a socket, whose reference count it guards, or of a file of
- * the KRFFS root, whose holders it counts, and for the seals and
- * F_SETPIPE_SZ, which charge and change what it guards.
+ * duplicate of a file of the KRFFS root, whose holders it counts, and for the
+ * seals and F_SETPIPE_SZ, which charge and change what it guards.
  */
 static int fcntl_big(const fd_entry_t *entry, int cmd)
 {
@@ -23220,16 +23212,15 @@ static int rename_slash(int oldend, int newend)
     return (oldend == PATH_END_SLASH ? SLASH_OLD : 0) | (newend == PATH_END_SLASH ? SLASH_NEW : 0);
 }
 
-/** A rename without the big lock of `rawold`, relative to `olddirfd`, to
- * `rawnew`, relative to `newdirfd`. The answer, or CALL_LOCKED with nothing
- * changed, for the call under the lock, which gives the refusals of the walks
- * in their order. */
-static int32_t rename_unlocked(int olddirfd, const char *rawold, int newdirfd, const char *rawnew,
-                               int flags)
+/** A rename, whose walks take no big lock, of `rawold`, relative to
+ * `olddirfd`, to `rawnew`, relative to `newdirfd`. The answer, or CALL_LOCKED
+ * with nothing changed, for the call that walks under the lock, which gives
+ * the refusals of the walks in their order. */
+static int32_t rename_unlocked(int olddirfd, char *rawold, int newdirfd, char *rawnew, int flags)
 {
     struct name_walk from, to;
     int32_t rc = CALL_AGAIN;
-    int tries;
+    int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = name_walk(olddirfd, rawold, 0, &from);
@@ -23238,7 +23229,9 @@ static int32_t rename_unlocked(int olddirfd, const char *rawold, int newdirfd, c
             if (rc == 0) {
                 from.st.also = &to.up.seen;
                 walk_gate(WALK_GATE_HANDOFF);
+                big = name_big_take(&from);
                 rc = rename_in(&from, &to, flags, rename_slash(from.end, to.end), NULL);
+                big_give(big);
                 name_walk_end(&to);
                 name_walk_end(&from);
                 continue;

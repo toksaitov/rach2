@@ -550,15 +550,19 @@ int netdev_mtu_ok(const struct netdev *nd, uint32_t mtu)
 
 int netdev_set_mtu(struct netdev *nd, uint32_t mtu)
 {
+    uint32_t flags;
+
     if (!netdev_mtu_ok(nd, mtu)) {
         return -EINVAL;
     }
     if (mtu != nd->mtu) {
         klog(KLOG_INFO, "net", "%s: mtu: %d", nd->name, (int)mtu);
     }
+    flags = net_lock();
     nd->mtu = mtu;
     nd->mtu_set = 1;
     netdev_port_changed(nd);
+    net_unlock(flags);
     return 0;
 }
 
@@ -1342,7 +1346,8 @@ int netdev_master_ok(const struct netdev *port, const struct netdev *master, con
     return port->loopback || port->l3 || to != master->ns ? -EINVAL : 0;
 }
 
-int netdev_set_master(struct netdev *port, struct netdev *master)
+/** `netdev_set_master` inside its bracket. */
+static int set_master(struct netdev *port, struct netdev *master)
 {
     struct netdev *was = port->master;
     int rc;
@@ -1374,11 +1379,23 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
     return 0;
 }
 
+/** One bracket, so that a frame finds the port in one master or in none. */
+int netdev_set_master(struct netdev *port, struct netdev *master)
+{
+    uint32_t flags = net_lock();
+    int rc = set_master(port, master);
+
+    net_unlock(flags);
+    return rc;
+}
+
 void netdev_port_changed(struct netdev *port)
 {
+    uint32_t flags = net_lock();
     struct netdev *br = port ? port->master : 0;
 
     if (br && br->link_kind->port_changed) {
         br->link_kind->port_changed(br, port);
     }
+    net_unlock(flags);
 }

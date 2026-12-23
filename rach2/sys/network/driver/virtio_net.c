@@ -29,9 +29,11 @@
  *
  * The transport, virtio-pci, and the queues are virtio/'s, reached through
  * virtio.h alone, so the host test runs the driver against a model device.
- * Every path runs under the big kernel lock: a system call's send, the
- * probe, and the device's interrupt, whose handlers virtio-pci registers
- * under it for a driver that does not set `irq_unlocked`.
+ * A send, a handler's reap and the timer's poll each run inside a `net_lock`
+ * bracket, which is all a handler takes (`irq_lock`), so no queue is reaped by
+ * two processors at once and its frames keep their order. The probe, a bind
+ * and a stop run under the big kernel lock, and wait for the handlers in
+ * `virtio_teardown`, outside every bracket.
  */
 
 #include "virtio_net.h"
@@ -126,7 +128,7 @@ static const char *vnet_err = "no virtio network device";
 static int vnet_registered;
 
 static void vnet_poll_all(void);
-static struct bkl_timer vnet_timer = BKL_TIMER_INIT(vnet_poll_all, BKL_TICK_NETDEV);
+static struct bkl_timer vnet_timer = NET_TIMER_INIT(vnet_poll_all, BKL_TICK_NETDEV);
 
 static int vnet_init(struct netdev *nd, int nth);
 static void vnet_interface(struct vnet *v, struct netdev *nd);
@@ -740,7 +742,9 @@ static int vnet_start(struct vnet *v, struct netdev *nd)
     int rc, k;
 
     d->priv = v;
-    d->irq_unlocked = 0;
+    d->irq_unlocked = 1;
+    d->irq_lock = net_lock;
+    d->irq_unlock = net_unlock;
     d->config_changed = 0;
     v->ctrl = 0;
     v->pairs = 0;
@@ -1004,12 +1008,14 @@ static void vnet_poll_all(void)
  * device still has. */
 static int vnet_tx_out(struct vnet *v)
 {
+    uint32_t flags = net_lock();
     int k, n = 0;
 
     for (k = 0; k < v->npairs; k++) {
         vnet_tx_reclaim(&v->pairs[k]);
         n += v->pairs[k].tx_out;
     }
+    net_unlock(flags);
     return n;
 }
 

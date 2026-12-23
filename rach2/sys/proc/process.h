@@ -85,7 +85,11 @@ struct proc_rlimit {
 struct vfs_mount;
 
 struct fs_struct {
-    volatile unsigned int refs; /* refcount.h */
+    volatile unsigned int refs; /* refcount.h; it falls under the lock */
+    /* The holds among `refs` of a caller that moves the directories of other
+     * processes (`proc_fs_hold`), which `fs_users` leaves out; under the
+     * lock. */
+    uint32_t guests;
     /* The working directory's path, in `cwd` when it fits and in `cwd_long`
      * from the heap when it does not; `proc_cwd` reads whichever it is. */
     char cwd[CWD_MAX];
@@ -796,9 +800,12 @@ struct process {
     /* While `futex_pi_recalculate` builds the donations, one more than the
      * donation built so far for an owner of a PI state; 0 otherwise. */
     uint8_t pi_next;
-    uint8_t ready_rt;            /* the queued entry counts in its queue's rt_count */
-    uint8_t sched_yielded;       /* go behind its real-time peers at the next selection */
-    uint8_t futex_exit_state;    /* 0 live, 1 releasing futexes, 2 released */
+    uint8_t ready_rt;      /* the queued entry counts in its queue's rt_count */
+    uint8_t sched_yielded; /* go behind its real-time peers at the next selection */
+    /* 0 live, 1 releasing futexes, 2 released; set to 1 under the record's
+     * lock, under which a PI operation asks for it and sets `pi_named`. */
+    uint8_t futex_exit_state;
+    uint8_t pi_named;            /* a PI state has named this thread its owner */
     struct futex_pi *pi_blocked; /* PI lock this thread waits for, or NULL */
     /* The ticks a SCHED_RR thread has run of its slice, which it keeps
      * across a preemption and a sleep, as Linux's rt.time_slice counts
@@ -1309,6 +1316,13 @@ process_t *proc_group_member(uint32_t pgid, const process_t *after);
  * that a wait walks (`proc_children`). It takes the list lock. */
 void proc_set_parent(process_t *p, uint32_t ppid);
 
+/** Give the record `p` the parent that `with` has, read in the hold of the
+ * list lock that sets it, as Linux's copy_process reads `real_parent` under
+ * `tasklist_lock`: the parent's end moves its children to init in one hold of
+ * that lock (`reparent_children`), and a number read before it would make `p`
+ * the child of a process that is gone. */
+void proc_share_parent(process_t *p, const process_t *with);
+
 /** Make the process `tgid` the tracer of the record `p`, 0 for none,
  * keeping the index by tracer that a wait walks (`proc_tracees`). It takes
  * the list lock. */
@@ -1433,8 +1447,24 @@ void proc_release(process_t *p);
  * numbering, that of the first PID namespace; NULL for none. The caller
  * holds the list lock or is in a read section of RCU, and the record stays
  * while it does, as with Linux's find_task_by_vpid; a caller that keeps it
- * longer, or that may sleep, takes it by `get_process_ref`. */
+ * longer, or that may sleep, takes it by `get_process_ref`. A growth of the
+ * pid index or an exchange of ids meanwhile hides no record. */
 process_t *get_process(uint32_t pid);
+
+/**
+ * Begin a walk of the pid index, or of the records' numbers, that holds no
+ * list lock, and return the mark for `pid_walk_again`, as Linux's
+ * read_seqcount_begin does. It waits, without a sleep, for the end of a growth
+ * of the index or of an exchange of ids that is under way. The caller is in a
+ * read section of RCU or holds the list lock, and is not itself between the
+ * two ends of such a move. Any context but an NMI.
+ */
+uint32_t pid_walk_begin(void);
+
+/** Whether records have moved since `pid_walk_begin` gave `mark`: a walk that
+ * found nothing may then have missed its record, and a number read from a
+ * record may be the one it had before or after, so the caller walks again. */
+int pid_walk_again(uint32_t mark);
 
 /**
  * The record whose `pid` is `pid`, as `get_process` finds it, with a
@@ -1508,9 +1538,11 @@ int proc_is_kthread(const process_t *p);
 
 /** Exchange the kernel and namespace thread ids of two threads in the
  * same PID namespace at exec, with the lifetime `serial` of each, and when
- * `b` leads the process of `a`, make `a` the leader in its place and take
- * `b`, which has ended, off the zombies (PROC_UNUSED), so that no wait finds
- * the process with two leaders or none. It takes the list lock. */
+ * `b` leads the process of `a`, make `a` the leader in its place, give it the
+ * report of a stop or a continue that `b` has for the parent, and take `b`,
+ * which has ended, off the zombies (PROC_UNUSED), so that no wait finds the
+ * process with two leaders or none, or without its report. It takes the list
+ * lock and, under it, the signal lock. */
 void proc_exchange_pids(process_t *a, process_t *b);
 
 /** Charge the record of `p` to the user `uid`, before `p` takes credentials
@@ -1842,6 +1874,11 @@ void proc_thread_gone(process_t *p);
  */
 void pgrp_orphan_signal(const process_t *member, const process_t *parent, const process_t *ignored);
 
+/** Whether `pgrp_orphan_signal` of `member` and `parent` may have signals to
+ * send, for which its caller needs the big lock. The caller holds the list
+ * lock. */
+int pgrp_may_orphan(const process_t *member, const process_t *parent);
+
 /**
  * Give every child of the process `dead_pid` to the nearest ancestor of that
  * process that is a child subreaper (prctl's PR_SET_CHILD_SUBREAPER) and has
@@ -1869,7 +1906,9 @@ void reparent_children(uint32_t dead_pid);
  * From the return on, the parent or the tracer may reap the thread. The
  * record and the kernel stack stay for it by a reference that the call took,
  * and the caller must neither block nor let an interrupt switch it before
- * its last switch (`proc_task_dead`), and does not return to user mode.
+ * its last switch (`proc_task_dead`), and does not return to user mode. The
+ * caller may hold the big lock, at any depth, or not; it holds none at the
+ * return.
  * A death by signal writes its core file before the call, while the address
  * space is there. Defined in exit.c.
  */
@@ -1957,6 +1996,23 @@ int32_t proc_fs_unshare(void);
  * the last reference lets go of the working directory's and the root's
  * holds. May sleep. */
 void proc_fs_put(process_t *p);
+
+/**
+ * The directories and umask of `p`, with a count that keeps them for a caller
+ * that changes the directories of a process other than its own: a pivot_root
+ * or a moved mount. The end of `p` lets go of its own count without the big
+ * lock. NULL when `p` has none any more. The caller holds the big lock and
+ * gives them back with `proc_fs_unhold`.
+ */
+struct fs_struct *proc_fs_hold(const process_t *p);
+
+/** Give back what `proc_fs_hold` returned. The last count lets go of the
+ * directories, which may sleep. */
+void proc_fs_unhold(struct fs_struct *fs);
+
+/** The threads that share `fs`, as Linux counts `fs->users`: its counts less
+ * those of `proc_fs_hold`. */
+unsigned int fs_users(struct fs_struct *fs);
 
 /** Wait, as the parent, until the child `pid` made with CLONE_VFORK calls
  * execve or ends, or SIGKILL is pending for the caller; no other signal ends

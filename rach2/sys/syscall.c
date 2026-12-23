@@ -3229,17 +3229,6 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
         }
     }
 
-    if (entry->type == FD_TYPE_SOCKET && entry->sock) {
-        int handled;
-        int32_t r = socket_gettstamp(entry->sock, request, arg, &handled);
-
-        if (!handled) {
-            r = socket_queue_ioctl(entry->sock, request, arg, &handled);
-        }
-        if (handled) {
-            return r;
-        }
-    }
     if ((entry->type == FD_TYPE_SOCKET && entry->sock) || entry->type == FD_TYPE_UNIX) {
         int handled;
         int32_t r = netif_ioctl(
@@ -3403,6 +3392,17 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (fs_ioctl_none(entry, request)) {
         return -ENOTTY;
     }
+    if (fd_net_unlocked(entry)) {
+        int handled;
+
+        rc = socket_gettstamp(entry->sock, request, arg, &handled);
+        if (!handled) {
+            rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        }
+        if (handled) {
+            return rc;
+        }
+    }
     bkl_enter();
     rc = ioctl_locked(entry, request, arg);
     bkl_exit();
@@ -3549,7 +3549,7 @@ long sys_sysinfo(isr_params_t *params)
  * The address, its argument, becomes `clear_child_tid`, which the thread's
  * end clears and wakes as a futex when another process shares the address
  * space (`proc_thread_gone`). The id is the thread's, as the caller's pid
- * namespace sees it (`pid_seen`).
+ * namespace sees it (`pid_seen_of`).
  */
 long sys_set_tid_address(isr_params_t *params)
 {
@@ -3557,7 +3557,7 @@ long sys_set_tid_address(isr_params_t *params)
         return -ESRCH;
     }
     current_proc->clear_child_tid = SC_ARG(params, 0);
-    return (int32_t)pid_seen(current_proc->pid);
+    return (int32_t)pid_seen_of(current_proc);
 }
 
 /*
@@ -4103,15 +4103,8 @@ static int syscall_refused_wait(process_t *p, long ret)
 
 void syscall_loop_drain(void)
 {
-    if (!ip_loop_pending()) {
-        return;
-    }
-    if (bkl_held()) {
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-    } else {
-        bkl_enter();
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-        bkl_exit();
+    if (ip_loop_pending()) {
+        (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
     }
 }
 
@@ -4162,8 +4155,8 @@ static void syscall_clock_unlock(void)
  * and signalfd nothing more, pipe on the list of pipes and inotify_init on
  * that of the instances under the list's lock, which inotify_rm_watch takes
  * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
- * dup2 and dup3 take the big lock themselves for a source whose count it
- * guards (`dup_big`). A program's threads make hundreds of these calls as
+ * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
+ * (`dup_big`). A program's threads make hundreds of these calls as
  * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)
@@ -4216,7 +4209,8 @@ static void syscall_mm_unlock(void)
  * Mark the calls that read the caller's own identity to run without the big
  * lock, native and i386, as Linux's read the task's own fields and its
  * credentials under RCU: getpid, gettid, getppid and getpgrp read the
- * thread's record; getuid, geteuid, getgid, getegid, getresuid, getresgid
+ * thread's record, and set_tid_address writes a word of it that the thread
+ * alone reads; getuid, geteuid, getgid, getegid, getresuid, getresgid
  * and getgroups its credentials, which only the thread itself changes
  * (`sys_setuid` and the rest change `current_proc` alone); getpgid and
  * getsid the caller's group or session for a pid of 0. Each word is read
@@ -4234,9 +4228,9 @@ static void syscall_mm_unlock(void)
 static void syscall_ids_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp, sys_getpgid,
-        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,  sys_getegid,
-        sys_getresuid, sys_getresgid, sys_getgroups,
+        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp,         sys_getpgid,
+        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,          sys_getegid,
+        sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address,
     };
     uint32_t i;
 
@@ -4451,8 +4445,9 @@ static void _syscall_handler(isr_params_t *params)
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
  * and readv and writev for a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`),
- * or for a file or directory of a type that sets `reads_unlocked`
+ * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
+ * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
+ * file or directory of a type that sets `reads_unlocked`
  * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
  * fstat admits (`stat_at_unlocked`), and
@@ -4603,6 +4598,12 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
+    /* An end takes the big lock in the parts that need it
+     * (`proc_exit_cleanup`). */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_exit);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit_group);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_exit_group);
     /* The waits look, and reap, under the list lock and the signal state's,
      * and take the big lock themselves for a signal they judge
      * (`wait_find`). */
