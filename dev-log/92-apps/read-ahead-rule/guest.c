@@ -24,6 +24,12 @@
  *                   random  reads 4 KiB at 4,000 places, 1 ms apart
  *                   start   reads 128 KiB at 800 places, 2 ms apart
  *                   write   writes and syncs 4 KiB 100 times, 100 ms apart
+ *                   held:KIB:US:N   reads KIB at N places, US microseconds
+ *                           after each, with the map of its file in memory
+ *                   order:KIB:US:N  the same from the file's start on
+ *                   fault:US:N      touches N pages of a mapping of the file,
+ *                           each 128 KiB from the others, with its map in
+ *                           memory
  *   ra.reader=0     leave the reader out, for the other program's own time
  *
  * It prints the reader's messages, what the program beside it took and how
@@ -202,55 +208,111 @@ static void begun(void)
     }
 }
 
+/* What the program beside the reader does `n` times, `gap` microseconds after
+ * each, with `size` bytes. */
+struct load {
+    enum { ORDER, PLACES, HELD, FAULT, WRITE } how;
+    long size, gap, n;
+};
+
+/** Give the load that `who` names. */
+static struct load load_of(const char *who)
+{
+    struct load l = {WRITE, PAGE, 100000, 100};
+
+    if (!strcmp(who, "read") || !strcmp(who, "endless")) {
+        l.how = ORDER;
+        l.size = sizeof(buffer);
+        l.gap = 0;
+        l.n = (!strcmp(who, "read") ? 200L : 1024L) * MIB / l.size;
+    } else if (!strcmp(who, "random") || !strcmp(who, "start")) {
+        l.how = PLACES;
+        l.size = !strcmp(who, "random") ? PAGE : (long)sizeof(buffer);
+        l.gap = !strcmp(who, "random") ? 1000 : 2000;
+        l.n = !strcmp(who, "random") ? 4000 : 800;
+    } else if (sscanf(who, "held:%ld:%ld:%ld", &l.size, &l.gap, &l.n) == 3) {
+        l.how = HELD;
+        l.size *= 1024;
+    } else if (sscanf(who, "order:%ld:%ld:%ld", &l.size, &l.gap, &l.n) == 3) {
+        l.how = ORDER;
+        l.size *= 1024;
+    } else if (sscanf(who, "fault:%ld:%ld", &l.gap, &l.n) == 2) {
+        l.how = FAULT;
+        l.size = sizeof(buffer);
+    } else {
+        check(strcmp(who, "write") != 0, who);
+    }
+    check(l.size <= 0 || l.size > (long)sizeof(buffer), who);
+    return l;
+}
+
+/** Bring the map of the other program's file into memory alone, by the last
+ * page of each 4 MiB, which has a block of the map of its own. */
+static void hold_map(void)
+{
+    int fd = open("/nix/store/x/other", O_RDONLY);
+    long at;
+
+    check(fd < 0, "/nix/store/x/other");
+    posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    for (at = 4L * MIB; at <= 1024L * MIB; at += 4L * MIB) {
+        check(pread(fd, buffer, PAGE, at - PAGE) != PAGE, "pread");
+    }
+    close(fd);
+}
+
 /** Use the disk as `who` says and say what it took. The reader runs when
  * `reads`. */
 static void beside(const char *who, int reads)
 {
-    long was;
-    double start, took, most = 0;
-    long i, n, size;
-    int fd = open(!strcmp(who, "write") ? "/nix/store/x/note" : "/nix/store/x/other",
-                  !strcmp(who, "write") ? O_RDWR | O_CREAT : O_RDONLY, 0644);
+    const struct load l = load_of(who);
+    const long pieces = 1024L * MIB / (long)sizeof(buffer);
+    int fd = open(l.how == WRITE ? "/nix/store/x/note" : "/nix/store/x/other",
+                  l.how == WRITE ? O_RDWR | O_CREAT : O_RDONLY, 0644);
+    volatile const char *map = NULL;
+    double start, took, most = 0, sum = 0;
+    long was, i;
 
     check(fd < 0, "beside");
+    if (l.how == PLACES || l.how == HELD) {
+        posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    } else if (l.how == FAULT) {
+        map = mmap(NULL, 1024L * MIB, PROT_READ, MAP_PRIVATE, fd, 0);
+        check(map == MAP_FAILED, "mmap");
+    }
     if (reads) {
         begun();
     }
     rest(200000);
     was = sectors();
     start = now();
-    n = !strcmp(who, "read")      ? 200 * MIB / (long)sizeof(buffer)
-        : !strcmp(who, "endless") ? 1024 * (MIB / (long)sizeof(buffer))
-        : !strcmp(who, "random")  ? 4000
-        : !strcmp(who, "start")   ? 800
-                                  : 100;
-    size = !strcmp(who, "random") ? PAGE : (long)sizeof(buffer);
-    if (!strcmp(who, "random") || !strcmp(who, "start")) {
-        posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
-    }
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < l.n; i++) {
         double at = now();
 
-        if (!strcmp(who, "write")) {
-            check(pwrite(fd, buffer, PAGE, 0) != PAGE || fsync(fd) != 0, "write");
-        } else if (!strcmp(who, "random") || !strcmp(who, "start")) {
-            check(pread(fd, buffer, (size_t)size, (long)pick(1024 * MIB / 131072) * 131072) <= 0,
-                  "pread");
+        if (l.how == WRITE) {
+            check(pwrite(fd, buffer, (size_t)l.size, 0) != l.size || fsync(fd) != 0, "write");
+        } else if (l.how == FAULT) {
+            /* The middle of a piece, since a fault reads as much on each side. */
+            (void)map[i * 37 % pieces * (long)sizeof(buffer) + (long)sizeof(buffer) / 2];
+        } else if (l.how == ORDER) {
+            check(read(fd, buffer, (size_t)l.size) != l.size, "read");
         } else {
-            check(read(fd, buffer, sizeof(buffer)) <= 0, "read");
+            long piece = l.how == HELD ? i % pieces : (long)pick((uint32_t)pieces);
+
+            check(pread(fd, buffer, (size_t)l.size, piece * (long)sizeof(buffer)) != l.size,
+                  "pread");
         }
         took = now() - at;
+        sum += took;
         most = took > most ? took : most;
-        if (!strcmp(who, "write")) {
-            rest(100000);
-        } else if (!strcmp(who, "random") || !strcmp(who, "start")) {
-            rest(!strcmp(who, "random") ? 1000 : 2000);
+        if (l.gap) {
+            rest(l.gap);
         }
     }
     took = now() - start;
-    n = !strcmp(who, "write") ? 0 : n * (size / 512);
-    printf("beside: %s: %.0f ms, longest call %.1f ms, disk read %.1f MiB for others\n", who, took,
-           most, (double)(sectors() - was - n) / 2048);
+    i = l.how == WRITE ? 0 : l.n * (l.size / 512);
+    printf("beside: %s: %.0f ms, a call %.2f ms, the longest %.1f, disk read %.1f MiB for others\n",
+           who, took, sum / (double)l.n, most, (double)(sectors() - was - i) / 2048);
     fflush(stdout);
 }
 
@@ -298,6 +360,9 @@ int main(void)
         add(f, path, what);
     }
     fclose(f);
+    if (!strncmp(who, "held:", 5) || !strncmp(who, "fault:", 6)) {
+        hold_map();
+    }
 
     if (strcmp(word("ra.reader=", "1"), "0") != 0 && (reads = fork()) == 0) {
         reader();
