@@ -8,7 +8,9 @@ The first start of a large program after a restart waits for the disk. `rach2-re
 
 ## Results
 
-In the desktop guest, whose disk gives 250 MiB a second, the first start after a restart had the disk read 4 to 22 MiB until the window of Firefox, Chromium, Visual Studio Code or Blender came, in place of 147 to 368, and Firefox, Chromium and Blender opened in some half of the time. IDEA gained about a tenth, less than its times scatter, and Steam nothing, since its window waits for its own client in the home directory. A start beside the reading had the disk read no more than a start alone. The six lists take 14 s after the login on a quiet host and fill 1.8 GiB of memory. [The study](../../dev-log/92-apps/read-ahead.md) has the figures and what was not measured, the Lenovo among them.
+In the desktop guest, whose disk gives 250 MiB a second, the first start after a restart had the disk read 4 to 22 MiB until the window of Firefox, Chromium, Visual Studio Code or Blender came, in place of 147 to 368, and Firefox, Chromium and Blender opened in some half of the time. IDEA gained about a tenth, less than its times scatter, and Steam nothing, since its window waits for its own client in the home directory. A start beside the reading had the disk read no more than a start alone. The six lists take 14 s after the login on a quiet host and fill 1.8 GiB of memory. [The study](../../dev-log/92-apps/read-ahead.md) has the figures and what was not measured.
+
+On the Lenovo the lists take 11 s when nothing else uses the disk, and Chromium started one second after the reader came no later than without it, after 2.9 and 3.0 s, one start each; [the page on the rule](../../dev-log/92-apps/read-ahead-rule.md#on-the-lenovo) has them. [The start measurement](../../dev-log/92-apps/start-profile.md#the-reading-ahead) has what each program gains there.
 
 ## Interfaces
 
