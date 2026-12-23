@@ -27,9 +27,12 @@
  * also the most that a read of another program waits behind. */
 #define CHUNK (128u * 1024u)
 
-/* What the file system may read beside a chunk to find it, in sectors: the
- * blocks that map it. */
-#define MAP_SECTORS 24u
+/* An inode of ext2 names the first 12 blocks of its file, and each block of
+ * its map 1024 more, or 1024 blocks of the map. The cache of the disk's blocks
+ * fills a run of 128 KiB when it lacks one of them. */
+#define DIRECT      12u
+#define MAP_PAGES   1024u
+#define MAP_SECTORS (128u * 1024u / SECTOR)
 
 /* The sectors of others' reads that make the program wait. */
 #define OTHERS 64u
@@ -51,6 +54,7 @@ struct reader {
     uint64_t bytes;  /* read from files since the start */
     uint64_t looked; /* `bytes` at the last look at the memory */
     uint64_t at;     /* when it last looked, in now_ms */
+    uint64_t map;    /* the last block of the file's map in use, by map_block */
     unsigned files;
     unsigned changed; /* files left out, gone or of another size */
     unsigned waits;   /* times it gave way */
@@ -173,6 +177,32 @@ static int give_way(struct reader *r, uint64_t own)
     return rc;
 }
 
+/** Give the block of a file's map that names page `page`, counted from 1, or 0
+ * for the inode itself. */
+static uint64_t map_block(uint64_t page)
+{
+    return page < DIRECT ? 0 : 1 + (page - DIRECT) / MAP_PAGES;
+}
+
+/**
+ * Give the most sectors of the map that a read of the pages `first` to `last`
+ * may bring, when the file's reads go upwards: those of each block of the map
+ * that no earlier read used, and of the one above them all.
+ */
+static uint64_t map_sectors(struct reader *r, uint64_t first, uint64_t last)
+{
+    uint64_t from = map_block(first), to = map_block(last), sum = 0;
+
+    if (from <= r->map) {
+        from = r->map + 1;
+    }
+    if (to >= from) {
+        sum = to - from + 1 + (to > 1 && r->map <= 1);
+        r->map = to;
+    }
+    return sum * MAP_SECTORS;
+}
+
 /**
  * Read `count` pages of `fd` from page `first`, a chunk at a time. Returns 0,
  * also when the file ends or fails, or -1 when memory is no longer plenty.
@@ -183,6 +213,7 @@ static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count)
 
     while (at < end) {
         size_t want = end - at < CHUNK ? (size_t)(end - at) : CHUNK;
+        uint64_t own = want / SECTOR + map_sectors(r, at / PAGE, (at + want - 1) / PAGE);
         ssize_t got = pread(fd, buffer, want, (off_t)at);
 
         if (got <= 0) {
@@ -190,7 +221,7 @@ static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count)
         }
         at += (uint64_t)got;
         r->bytes += (uint64_t)got;
-        if (give_way(r, want / SECTOR + MAP_SECTORS) != 0) {
+        if (give_way(r, own) != 0) {
             return -1;
         }
     }
@@ -218,6 +249,7 @@ static int read_file(struct reader *r, const char *path, uint64_t size, char *ru
     }
     posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
     r->files++;
+    r->map = 0;
     /* The path's own blocks are not another's reads. */
     r->seen = disk_sectors(&busy);
     r->at = now_ms();
