@@ -1086,6 +1086,14 @@ int proc_umask_of(const struct process *p)
     return p->fs ? (int)p->fs->umask : -1;
 }
 
+/** No row's directory has lost its name. */
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
+{
+    (void)mnt;
+    (void)dir;
+    return 0;
+}
+
 /** Model path reconstruction on a mounted file system and the reader's root. */
 int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
 {

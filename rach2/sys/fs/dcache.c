@@ -622,11 +622,16 @@ static void put_in(struct dentry *e, void *node, int made)
  * Keep the answer of a lookup of `key` in `dir` of `mnt`, `node` or NULL
  * for none, when nothing `n` read before the lookup has moved and no other
  * walk kept one meanwhile. kmalloc may sleep, so both are judged after it,
- * under the lock.
+ * under the lock. A directory that has lost its name gets no entry, as in
+ * Linux's `__lookup_slow`: nothing would forget it, and its hold would keep
+ * the directory's inode and blocks from being freed after its last user. An
+ * rmdir marks the directory before its last forget, so one that runs beside
+ * this is seen by the mark or by `n`.
  */
 static void keep(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, void *node,
                  const struct lookup_note *n)
 {
+    const struct vfs_ops *ops = mnt->type->ops;
     struct dentry *e = entry_new(mnt, dir, key);
     struct dentry *out = 0;
     uint32_t flags;
@@ -635,7 +640,8 @@ static void keep(struct vfs_mount *mnt, void *dir, const struct lookup_key *key,
         return;
     }
     flags = spin_lock_irqsave(&dcache_lock);
-    if (!note_still(n, dir, key) || find(mnt, dir, key->name, key->len, key->hash)) {
+    if (!note_still(n, dir, key) || (ops->dir_removed && ops->dir_removed(dir)) ||
+        find(mnt, dir, key->name, key->len, key->hash)) {
         spin_unlock_irqrestore(&dcache_lock, flags);
         kfree(e);
         return;

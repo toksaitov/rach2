@@ -63,6 +63,7 @@
 #include "fs/synthfs.h"
 #include "fs/sysfs.h"
 #include "fs/vfs.h"
+#include "fs/vfs_tree.h"
 #include "fs/name.h"
 #include "fs/walkseq.h"
 #include "block/usbdisk.h"
@@ -5347,16 +5348,15 @@ static int node_make(const struct vfs_ref *parent, const char *leaf, uint32_t mo
 #define RECHECK_WRITE 1 /* write and search permission on the directory */
 #define RECHECK_MOUNT 2 /* a mount on the name is -EBUSY */
 #define RECHECK_NEW   4 /* a nameless mount of the name is -EEXIST, for a new name */
-#define RECHECK_ROOT  8 /* a process root or a bind's root at the name is -EBUSY */
 
 /**
  * Check again, under the lock of the directory `parent` (`vfs_node_lock`),
  * what a caller checked of it and of its name `leaf` before it took the
- * lock, the checks `what` names, so that a chmod, a mount or a chroot that
- * ran while the caller slept is seen. A type that sets `file_locked`, whose
- * walk held nothing, has them all checked; on another, whose namespace lock
- * this is, the write permission, which a chmod changes without moving the
- * walk sequence, and the mounts only on the first, since a mount moves the
+ * lock, the checks `what` names, so that a chmod or a mount that ran while
+ * the caller slept is seen. A type that sets `file_locked`, whose walk held
+ * nothing, has them all checked; on another, whose namespace lock this is,
+ * the write permission, which a chmod changes without moving the walk
+ * sequence, and the mounts only on the first, since a mount moves the
  * sequence the caller's hand-off checks. `st` is the stamp of the call's
  * first walk: when it no longer holds, a KRFFS relocation may have moved
  * `parent`'s node since, and nothing is judged, for the caller's
@@ -5384,9 +5384,6 @@ static int32_t dir_recheck(const struct vfs_ref *parent, const char *leaf, int w
     }
     if (rc == 0 && (what & RECHECK_NEW) && vfs_leaf_named(parent->mnt, parent->node, leaf)) {
         rc = -EEXIST;
-    }
-    if (rc == 0 && (what & RECHECK_ROOT) && vfs_leaf_root(parent->mnt, parent->node, leaf)) {
-        rc = -EBUSY;
     }
     return rc;
 }
@@ -11749,15 +11746,17 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
 {
     char *root = path_buf_get();
     int32_t rc = root ? cwd_global(buf) : -ENOMEM;
+    const char *name = NULL;
 
-    if (rc == 0) {
-        rc = vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX);
-    }
-    if (rc == 0) {
-        rc = path_strip(buf, root);
+    if (root && vfs_node_path(ref->mnt, ref->node, root, VFS_PATH_MAX) == 0) {
+        name = vfs_text_copy(root);
+        rc = rc == 0 ? path_strip(buf, root) : rc;
+    } else {
+        rc = rc == 0 ? -ENOENT : rc;
     }
     path_buf_put(root);
     if (!vfs_stamp_begin_as(st, WALK_COUNTED)) {
+        vfs_text_free(name);
         return CALL_AGAIN;
     }
     vfs_dirs_change(current_proc->fs, 1);
@@ -11768,6 +11767,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
         (void)proc_cwd_set(current_proc, "/");
     }
     vfs_root_set(current_proc, ref->mnt, ref->node);
+    vfs_root_name(current_proc, name);
     if (rc != 0) {
         vfs_cwd_set(current_proc, ref->mnt, ref->node);
     }
@@ -11786,8 +11786,10 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
  * directory stays where it is when it is inside the new root, and moves to
  * the new root when it is outside, since it is a path from the process's
  * root; Linux leaves it where it was either way. fork passes the root on
- * and exec keeps it. While a process has it, rmdir refuses the directory
- * with EBUSY and the root holds its mount against unmount.
+ * and exec keeps it. The root holds its mount against unmount, and its
+ * directory: one that rmdir removes meanwhile stays the process's root,
+ * empty, and no name can be made in it. On KRFFS, which counts no holds,
+ * rmdir answers EBUSY in place of that (`vfs_leaf_root`).
  *
  * A /proc/PID/fdinfo becomes the root of the tmpfs of memfd_create, an
  * empty directory no name is ever made in and no path reaches. Linux's root
@@ -11876,15 +11878,29 @@ long sys_swapoff(isr_params_t *params)
     return rc;
 }
 
+/** Whether the working directory has lost its name (`vfs_dir_removed`), for a
+ * caller without the big lock: asked under the record's lock, since a thread
+ * that shares the directories (CLONE_FS) may chdir meanwhile and let the
+ * directory go. */
+static int cwd_nameless(void)
+{
+    struct fs_struct *fs = current_proc->fs;
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    int gone = fs->cwd_mnt && vfs_dir_removed(fs->cwd_mnt, fs->cwd_node);
+
+    spin_unlock_irqrestore(&fs->lock, flags);
+    return gone;
+}
+
 /**
  * getcwd(2): copy the working directory's path from the process's root,
  * with its NUL, into the user's buffer in argument 0, of the size in
  * argument 1; the path's length with its NUL, as Linux's system call
  * returns, or -EFAULT for a NULL or bad buffer, -EINVAL for a size of 0,
- * -ERANGE for a path that does not fit, -ENOENT for a working directory
- * outside the root, which no path from the root names, as the C libraries
- * report Linux's "(unreachable)" path, or -ENOMEM when no path page is to
- * be had.
+ * -ERANGE for a path that does not fit, -ENOENT for a working directory that
+ * was removed, or for one outside the root, which no path from the root
+ * names, as the C libraries report Linux's "(unreachable)" path, or -ENOMEM
+ * when no path page is to be had.
  *
  * The path is copied into a path page before the copy out, which may sleep
  * on a fault, and under its own lock (`proc_cwd_read`), since a thread that
@@ -11914,7 +11930,7 @@ long sys_getcwd(isr_params_t *params)
     }
     proc_cwd_read(current_proc, cwd);
     cwd_len = (uint32_t)k_strlen(cwd);
-    if (cwd_outside(cwd)) {
+    if (cwd_outside(cwd) || cwd_nameless()) {
         rc = -ENOENT;
     } else if (cwd_len + 1 > size) {
         rc = -ERANGE;
@@ -22478,7 +22494,7 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
         vfs_node_lock(parent);
         rc = vfs_child_lock(parent, leaf, &victim);
         if (rc == 0 || rc == -ENOENT) {
-            rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT | RECHECK_ROOT, st);
+            rc = dir_recheck(parent, leaf, RECHECK_WRITE | RECHECK_MOUNT, st);
         }
         if (rc == 0) {
             rc = cred_remove_ref(parent, leaf);
@@ -22502,21 +22518,20 @@ static int32_t rmdir_in(const struct vfs_ref *parent, const char *leaf, const ch
  * `arg` is unused. Returns 0 or -errno
  * (-ENOENT, -ENOTDIR, -EBUSY, -ENOTEMPTY). The root is -EBUSY, a last name
  * of "." -EINVAL and one of ".." -ENOTEMPTY once the walk to them is made, as
- * on Linux, whatever the directory holds. A mount point and a process's root
- * are -EBUSY, a directory in /dev, /proc or /sys -EROFS but one root made
- * under /dev (`synth_dev_remove`), and any path -ENOENT before the root file
- * system is mounted.
+ * on Linux, whatever the directory holds. A mount point is -EBUSY, and on
+ * KRFFS a process's root and a bind's (`vfs_leaf_root`). A directory in /dev,
+ * /proc or /sys is -EROFS but one root made under /dev (`synth_dev_remove`),
+ * and any path is -ENOENT before the root file system is mounted.
  *
  * The walk keeps the parent's namespace lock, where its type takes one,
  * until the directory is gone: on the KRFFS root, through any mount of it,
  * the use `rmdir_root_name` finds is right only under that lock. On a type
  * that sets `file_locked` the removal holds the parent's lock and then the
  * victim's (`vfs_child_lock`), under which it looks again for a mount on
- * the victim, which a mount places under the victim's lock too, and for a
- * root there (`dir_recheck`). With every lock of the removal held, and
- * before it, the call checks that nothing has changed what a path names
- * since the walk (`walk_handoff`), and runs again from the walk when
- * something has.
+ * the victim, which a mount places under the victim's lock too
+ * (`dir_recheck`). With every lock of the removal held, and before it, the
+ * call checks that nothing has changed what a path names since the walk
+ * (`walk_handoff`), and runs again from the walk when something has.
  */
 static int32_t do_rmdir(const char *pathbuf, int end, const void *arg)
 {

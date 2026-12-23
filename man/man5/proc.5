@@ -2825,6 +2825,9 @@ sees it from its own root.
 A process in a container that reads its own root, or another's that
 shares it, reads
 .Pa / .
+A directory removed since reads as the path it had with
+.Ql \ (deleted)
+after it, as on Linux.
 A path that ends at either reaches the directory itself.
 .Pp
 A path that goes on past one of these links, or past a link under
@@ -3093,7 +3096,9 @@ a mount was made from, a partition or a loop device, and the place plus
 is the root of the mount within its file system:
 .Pa /
 for a mount of a file system, and for a bind the path of its source
-directory or file within the file system it shows.
+directory or file within the file system it shows, with
+.Ql //deleted
+after it once that directory is removed.
 .Ar OPTIONS
 are the mount's own:
 .Ql ro

@@ -104,6 +104,8 @@ struct fs_struct {
     /* The changes of the two directories and the path, under the lock
      * (`vfs_dirs_change`), for a walk without the big lock. */
     struct walk_count dirs;
+    /* The path that root had at its chroot, or NULL (vfs_root_name). */
+    const char *root_name;
     /* Guards the members above, which change under the big lock and this,
      * for a walk that reads the root without the big lock (vfs.c). */
     struct spinlock lock;

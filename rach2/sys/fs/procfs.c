@@ -1350,6 +1350,11 @@ static void exe_relative(char *path)
     vfs_ns_lock(root.mnt);
     rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
     vfs_ns_unlock(root.mnt);
+    if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node) && current_proc->fs->root_name) {
+        k_strncpy(prefix, current_proc->fs->root_name, VFS_PATH_MAX - 1);
+        prefix[VFS_PATH_MAX - 1] = '\0';
+        rc = 0;
+    }
     vfs_ref_release(&root);
     if (rc == 0) {
         n = 0;
@@ -1606,9 +1611,8 @@ int procfs_open_ns(int pid, int kind, int flags)
 /** `procfs_readlink_dir` of the process `p`, which the caller holds. */
 static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
 {
-    struct vfs_ref dir;
-    char *path;
-    int rc;
+    process_t *p = procfs_proc(pid);
+    int gone, n;
 
     if (proc_dir_of(p, root, &dir) != 0) {
         return -ENOENT;
@@ -1616,39 +1620,36 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
-    if (!root) {
-        return proc_cwd_of(p, buf, cap);
-    }
-    if (!dir.mnt) {
-        return exe_put(buf, cap, 0, "/");
-    }
-    path = kmalloc(VFS_PATH_MAX);
-    if (!path) {
-        return -ENOMEM;
-    }
-    rc = vfs_enter(dir.mnt);
-    if (rc == 0) {
-        vfs_ref_hold(&dir);
-        vfs_ns_lock(dir.mnt);
-        rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
-        vfs_ns_unlock(dir.mnt);
-        vfs_ref_release(&dir);
-    }
-    if (rc == 0) {
-        exe_relative(path);
-        rc = exe_put(buf, cap, 0, path);
-    }
-    kfree(path);
-    return rc;
-}
+    if (root && p->fs->root_mnt) {
+        char *path = kmalloc(VFS_PATH_MAX);
+        int rc;
 
-int procfs_readlink_dir(int pid, int root, char *buf, int cap)
-{
-    process_t *p = procfs_proc_ref(pid);
-    int rc = p ? readlink_dir_of(p, root, buf, cap) : -ENOENT;
-
-    proc_ref_put(p);
-    return rc;
+        if (!path) {
+            return -ENOMEM;
+        }
+        gone = vfs_dir_removed(p->fs->root_mnt, p->fs->root_node);
+        if (gone && p->fs->root_name) {
+            k_strncpy(path, p->fs->root_name, VFS_PATH_MAX - 1);
+            path[VFS_PATH_MAX - 1] = '\0';
+            rc = 0;
+        } else {
+            vfs_ns_lock(p->fs->root_mnt);
+            rc = vfs_node_path(p->fs->root_mnt, p->fs->root_node, path, VFS_PATH_MAX);
+            vfs_ns_unlock(p->fs->root_mnt);
+        }
+        if (rc == 0) {
+            exe_relative(path);
+            rc = exe_put(buf, cap, 0, path);
+            rc = gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+        }
+        kfree(path);
+        return rc;
+    }
+    n = exe_put(buf, cap, 0, root ? "/" : proc_cwd(p));
+    if (!root && p->fs->cwd_mnt && vfs_dir_removed(p->fs->cwd_mnt, p->fs->cwd_node)) {
+        n = exe_put(buf, cap, n, " (deleted)");
+    }
+    return n;
 }
 
 /** The working directory of `p` for a jump through its cwd link: 0 with its
@@ -6272,7 +6273,8 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  * its own parent; one whose parent is hidden, as after pivot_root, gives
  * the hidden parent's id, as Linux gives the id of a parent outside the
  * process's view. A bind mount has the device of the mount it shows and the
- * path of its root within that file system.
+ * path of its root within that file system, with "//deleted" after it once
+ * that directory is removed, as Linux's `seq_dentry` writes it.
  */
 static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
@@ -6288,6 +6290,9 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
         ap_mount_ids(t, i, m);
         ap_ch(t, ' ');
         ap_mangled(t, m->bind_of ? m->bind_root : "/");
+        if (m->bind_of && vfs_dir_removed(m, m->root)) {
+            ap_str(t, "//deleted");
+        }
         ap_ch(t, ' ');
         ap_mangled(t, point);
         ap_ch(t, ' ');
