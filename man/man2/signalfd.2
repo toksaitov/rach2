@@ -97,7 +97,8 @@ report the descriptor readable while a signal of its mask is pending for
 the caller.
 Every signal sent to the process or to one of its threads wakes each
 thread that reads or polls a signalfd, whichever thread the signal goes
-to.
+to, and so does a change of a signalfd's mask: a read that waits goes on
+with the signals of the new one.
 .Pa /proc/ Ns Ar pid Ns Pa /fd
 names it
 .Dq anon_inode:[signalfd] .
