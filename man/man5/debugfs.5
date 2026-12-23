@@ -410,9 +410,10 @@ Cross-processor records may appear out of timestamp order.
 Mode 0644.
 The parts of the timer tick, a Rach2 file: for each part, the ticks that
 ran it, summed over the processors, their time in time-stamp counter cycles
-and in microseconds, and the longest in microseconds.
+and in microseconds, the longest in microseconds, and those of them that ran
+it under the big lock.
 The first line is
-.Ql part calls cycles us max_us ,
+.Ql part calls cycles us max_us held ,
 and a line follows for each part, in the order the tick runs them:
 .Ql clock ,
 .Ql account ,
@@ -485,10 +486,13 @@ a tick that took the lock; a try that failed is counted in no row.
 A tick tries only while signals of the tick wait to be posted or, on the
 boot processor, a service that needs the lock has work, and that
 processor's waits at its fourth failed try in a row.
-The rows after it run under the lock:
+The rows after it are the tick's part under the lock and the kernel's
+services, of which
+.Ql held
+tells the calls that ran under it:
 .Ql signals ,
 the posting of the signals SIGALRM, SIGVTALRM, SIGPROF and the POSIX
-timers', that the accounting and the timers left;
+timers', that the accounting and the timers left, under the lock;
 .Ql load ,
 the timers of the load average, of the samples of the pressure and of the
 watch over free memory, on whatever processor each runs, the first of them
@@ -498,7 +502,9 @@ to
 .Ql console ,
 all but
 .Ql platform ,
-the ATA drives, by a timer of each; and
+the ATA drives, by a timer of each, of which those of the network but
+.Ql netconsole ,
+and the wireless card's, run without the lock; and
 .Ql klog ,
 the log records kept for a holder of the lock; and
 .Ql rearm ,
@@ -511,13 +517,15 @@ and
 .Ql ath9k
 ten times a second while interrupts announce all their devices do.
 .Ql nested
-counts the ticks whose locked part ran inside a hold that the code the
-tick interrupted already had, with that part's time, which the other rows
-count too and which is the interrupted hold's, not the tick's.
+counts the ticks and timers whose locked part ran inside a hold that the
+code they interrupted already had, with that part's time, which the other
+rows count too and which is the interrupted hold's, not the tick's.
 So the rows from
 .Ql signals
 to
-.Ql rearm ,
+.Ql klog
+whose calls are all
+.Ql held ,
 less
 .Ql nested ,
 sum to about the hold that

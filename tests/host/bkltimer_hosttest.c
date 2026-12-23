@@ -159,7 +159,7 @@ void bkl_exit(void)
 }
 
 /** No row is kept. */
-uint64_t bkl_tick_charge(int part, uint64_t start)
+uint64_t bkl_tick_charge_held(int part, uint64_t start)
 {
     (void)part;
     return start;

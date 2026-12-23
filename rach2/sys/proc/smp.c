@@ -319,6 +319,7 @@ struct bkl_tick_count {
     uint64_t cycles;
     uint64_t max;
     uint32_t calls;
+    uint32_t held; /* the calls that ran under the big lock */
 };
 struct bkl_tick_cpu {
     volatile uint32_t seq;
@@ -793,7 +794,9 @@ static void bkl_hold_end(struct percpu *cpu)
     }
 }
 
-uint64_t bkl_tick_charge(int row, uint64_t start)
+/** Charge the cycles from `start` to now to row `row`, as a call that ran under
+ * the big lock when `held` is 1 and without it when 0; now. */
+static uint64_t tick_charge(int row, uint64_t start, uint32_t held)
 {
     uint64_t now = arch_cycles(), spent = now - start;
     struct bkl_tick_cpu *mine = &bkl_ticks[arch_cpu_id()];
@@ -807,6 +810,7 @@ uint64_t bkl_tick_charge(int row, uint64_t start)
         mine->gen = gen;
     }
     c->calls++;
+    c->held += held;
     c->cycles += spent;
     if (spent > c->max) {
         c->max = spent;
@@ -814,6 +818,16 @@ uint64_t bkl_tick_charge(int row, uint64_t start)
     k_barrier();
     mine->seq++;
     return now;
+}
+
+uint64_t bkl_tick_charge(int row, uint64_t start)
+{
+    return tick_charge(row, start, 0);
+}
+
+uint64_t bkl_tick_charge_held(int row, uint64_t start)
+{
+    return tick_charge(row, start, 1);
 }
 
 /** This processor's tallies of the current generation, zeroed when they
@@ -1717,6 +1731,7 @@ static void tick_rows_add(int c, struct bkl_tick_count *sum)
     }
     for (row = 0; row < BKL_TICK_ROWS; row++) {
         sum[row].calls += rows[row].calls;
+        sum[row].held += rows[row].held;
         sum[row].cycles += rows[row].cycles;
         if (rows[row].max > sum[row].max) {
             sum[row].max = rows[row].max;
@@ -1741,7 +1756,7 @@ int32_t smp_tick_show(void *data, char *buf, uint32_t cap)
     t.buf = buf;
     t.cap = cap;
     t.len = 0;
-    text_str(&t, "part calls cycles us max_us\n");
+    text_str(&t, "part calls cycles us max_us held\n");
     for (row = 0; row < BKL_TICK_ROWS; row++) {
         text_str(&t, bkl_tick_names[row]);
         text_ch(&t, ' ');
@@ -1752,6 +1767,8 @@ int32_t smp_tick_show(void *data, char *buf, uint32_t cap)
         text_dec(&t, timer_cycles_us(snap[row].cycles));
         text_ch(&t, ' ');
         text_dec(&t, timer_cycles_us(snap[row].max));
+        text_ch(&t, ' ');
+        text_dec(&t, snap[row].held);
         text_ch(&t, '\n');
     }
     return (int32_t)t.len;
