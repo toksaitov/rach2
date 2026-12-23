@@ -398,11 +398,10 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t block)
 }
 
 /** Return 0: the device has every name, as `bcache_dirtied` says. */
-uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t but, uint64_t *block)
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *block)
 {
     (void)dev;
     (void)upto;
-    (void)but;
     *block = ~(uint64_t)0;
     return 0;
 }
@@ -719,6 +718,32 @@ int bcache_entry_noted(block_device_t *dev, uint64_t blk)
 int bcache_entry_unwritten(const struct bbuf *b)
 {
     (void)b;
+    return 0;
+}
+
+/** No buffer of the model has the note. */
+int bcache_entry_only(block_device_t *dev, uint64_t blk)
+{
+    (void)dev;
+    (void)blk;
+    return 0;
+}
+
+/** Return 0: the device has every name, as `bcache_dirtied` says. */
+int bcache_only_pending(block_device_t *dev, uint64_t upto, uint64_t but)
+{
+    (void)dev;
+    (void)upto;
+    (void)but;
+    return 0;
+}
+
+/** Succeed: the device has every name. */
+int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but)
+{
+    (void)dev;
+    (void)upto;
+    (void)but;
     return 0;
 }
 
