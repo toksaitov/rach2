@@ -871,9 +871,12 @@ static int32_t exec_load_err(const struct exec_file *f, int rc, int32_t malforme
 
 /** Release the handle and the node `f` holds on another mount, if any, and
  * the mapping of the file the loader did not take; a file of the root the
- * new address space keeps stays with it. */
+ * new address space keeps stays with it. The caller need not hold the big
+ * lock, which is taken for a type whose releases need it (`ends_unlocked`). */
 static void exec_file_close(struct exec_file *f)
 {
+    int big;
+
     f->held = NULL;
     if (f->map) {
         vm_file_put(f->map);
@@ -881,8 +884,15 @@ static void exec_file_close(struct exec_file *f)
         mm_reap();
     }
     if (f->ref.mnt) {
+        big = !vfs_mount_base(f->ref.mnt)->type->ends_unlocked;
+        if (big) {
+            bkl_enter();
+        }
         vfs_release(f->ref.mnt, f->handle);
         vfs_ref_release(&f->ref);
+        if (big) {
+            bkl_exit();
+        }
         f->ref.mnt = NULL;
         f->handle = NULL;
     }
@@ -1362,21 +1372,28 @@ static int32_t ids_named(uint32_t *v, int n, int gid)
  * is secure (`secure`, AT_SECURE). A secure exec, or one that moved those ids
  * or grew the permitted set, clears the parent-death signal, as Linux's
  * `commit_creds` clears it; a secure exec lowers a soft RLIMIT_STACK above
- * 8 MiB to 8 MiB. The flag is set before the address space is installed, so
- * no other process sees the image dumpable while it runs with new ids.
+ * 8 MiB to 8 MiB, under the list lock as `rlimit_set`, so that it writes over
+ * no limit that another process sets meanwhile. The flag is set before the
+ * address space is installed, so no other process sees the image dumpable
+ * while it runs with new ids.
  */
 static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_moved, int grew)
 {
     const process_t *p = current_proc;
     int moved = ids_moved || grew;
     int apart = p->cred->euid != p->cred->ruid || p->cred->egid != p->cred->rgid;
+    uint32_t flags;
 
     mm->dumpable = apart || moved || unreadable ? 0u : 1u;
     if (secure || moved) {
         current_proc->pdeath_signal = 0;
     }
-    if (secure && current_proc->rlim[RLIM_STACK].cur > RLIM_STACK_DEFAULT) {
-        current_proc->rlim[RLIM_STACK].cur = RLIM_STACK_DEFAULT;
+    if (secure) {
+        flags = tasklist_read_lock();
+        if (current_proc->rlim[RLIM_STACK].cur > RLIM_STACK_DEFAULT) {
+            current_proc->rlim[RLIM_STACK].cur = RLIM_STACK_DEFAULT;
+        }
+        tasklist_read_unlock(flags);
     }
 }
 
@@ -2463,18 +2480,23 @@ static int exec_alone(void *arg)
  * that of a thread that has ended, goes: the thread takes the leader's id,
  * which is the process id, and leads, with the stop or continue report the
  * leader's record keeps (`proc_exchange_pids`) and with its alarm, as Linux's
- * `de_thread` exchanges the two ids. The alarm moves before the ids do: an
- * interrupt here can post the tick's signals, since its processor holds the
- * big lock, and a SIGALRM posted to the old leader after the exchange is
- * dropped. A tracer of the old leader alone is woken, since no wait of its
- * reports that thread any more (`ptrace_dropped`).
+ * `de_thread` exchanges the two ids. Both moves are one hold of the big lock:
+ * the clock's signals are posted under it (`proc_tick_signals_post`), so no
+ * SIGALRM comes between the two and none comes twice, and a call that found
+ * the old leader under it is done with that record. Linux holds its control
+ * groups' lock against forks there for the same reason. The alarm moves first,
+ * since an interrupt here can post those signals. A tracer of the old leader
+ * alone is woken, since no wait of its reports that thread any more
+ * (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
     process_t *old = current_proc->tg->leader;
 
+    bkl_enter();
     proc_alarm_take(current_proc, old);
     proc_exchange_pids(current_proc, old);
+    bkl_exit();
     ptrace_dropped(old);
     proc_release(old);
 }
@@ -2616,6 +2638,11 @@ static void exec_files(struct exec_state *s)
  * register that holds an atexit hook or zero, and a frame pointer of 0 marking
  * the outermost frame (`arch_exec_frame`). Last, it tells the parts that
  * follow processes in groups (proc_hooks.h).
+ *
+ * The caller need not hold the big lock, as Linux's `begin_new_exec` holds
+ * none: the thread is its process's only one, and what others read or change
+ * meanwhile has a lock of its own. The exchange of the ids, the end of a
+ * descriptor whose type needs it and a request of io_uring take it.
  */
 static void exec_commit(isr_params_t *params, struct exec_state *s)
 {
@@ -2623,12 +2650,14 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     int ids_moved = current_proc->cred->euid != s->cred->euid ||
                     current_proc->cred->egid != s->cred->egid || current_fsuid() != s->cred->euid ||
                     current_fsgid() != s->cred->egid;
-    uint32_t sig_flags;
+    uint32_t flags;
     int sig;
 
     proc_thread_gone(current_proc);
+    flags = task_lock(current_proc);
     current_proc->pi_named = 0;
     current_proc->futex_exit_state = 0;
+    task_unlock(current_proc, flags);
     if (current_proc != current_proc->tg->leader) {
         exec_take_leader();
     }
@@ -2654,14 +2683,14 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
      * restorer and mask, which rt_sigaction reports afterwards. A post
      * reads them under `sig_lock`, so it sees no ignored one at its default
      * for a moment. */
-    sig_flags = sig_irq_save();
+    flags = sig_irq_save();
     for (sig = 1; sig <= KSIG_MAX; sig++) {
         uintptr_t handler = current_proc->sigacts[sig].handler == KSIG_IGN ? KSIG_IGN : KSIG_DFL;
 
         k_memset(&current_proc->sigacts[sig], 0, sizeof(struct k_sigaction));
         current_proc->sigacts[sig].handler = handler;
     }
-    sig_irq_restore(sig_flags);
+    sig_irq_restore(flags);
     current_proc->clear_child_tid = 0;
     rseq_exec(current_proc);
     current_proc->altstack_on = 0;
@@ -2909,18 +2938,20 @@ static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, con
  * linker it names, in that address space, sets aside the storage of a
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
- * returns to the caller with its image and its descriptor table intact. From
- * the copy of the strings to the end of the build it lets the big lock go
- * once (`exec_prepare`). The vectors are of the caller's ABI, 4-byte pointers
- * for an i386 call (`exec_vec_get`). Returns 0 once the image is committed,
- * with the return frame at the new image's entry, or a negative errno.
+ * returns to the caller with its image and its descriptor table intact. It
+ * holds the big lock from the path to the open file alone; what needs it
+ * after that takes it (`exec_prepare`, `exec_commit`). The vectors are of the
+ * caller's ABI, 4-byte pointers for an i386 call (`exec_vec_get`). Returns 0
+ * once the image is committed, with the return frame at the new image's
+ * entry, or a negative errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
     char *name = NULL;
-    int how, depth;
+    int how;
     int32_t rc;
 
+    bkl_enter();
     rc = exec_name(s, c, &how, &name);
     if (rc == 0) {
         s->mm = mm_new();
@@ -2937,10 +2968,9 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     if (rc == 0) {
         rc = exec_link_name(s);
     }
+    bkl_exit();
     if (rc == 0) {
-        depth = bkl_pause();
         rc = exec_prepare(s, c, name);
-        bkl_resume(depth);
     }
     path_buf_put(name);
     exec_file_close(&s->prog);
