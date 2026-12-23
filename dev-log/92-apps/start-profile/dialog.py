@@ -60,7 +60,8 @@ def ask():
     pid = login.sh("pgrep", "-o", "-u", start.USER, "xfce4-panel").strip()
     subject = "%s,%s,%d" % (pid, start.stat("/proc/%s/stat" % pid)[1][19], start.UID)
     desk.toplevels(0.5)
-    before, since, t0 = dict(desk.tops), time.time(), time.monotonic()
+    cursor = login.sh("journalctl", "-b", "-q", "-n", "1", "-o", "cat", "--show-cursor").split("-- cursor: ")[-1].strip()
+    before, t0 = dict(desk.tops), time.monotonic()
 
     def shown():
         """The windows that came after the question, which must stand."""
@@ -89,7 +90,7 @@ def ask():
             check.kill()
     time.sleep(1)  # the helper ends after the check does
     login.sh("journalctl", "--sync")
-    lines = login.sh("journalctl", "-b", "-q", "-o", "cat", "-t", "polkit-agent-helper-1", "--since", "@%d" % since)
+    lines = login.sh("journalctl", "-b", "-q", "-o", "cat", "-t", "polkit-agent-helper-1", "--after-cursor", cursor)
     print("dialog: the helper wrote:\n  " + "\n  ".join(lines.splitlines()))
     return waits and check.returncode != 0 and "Pidfd not supported" not in lines
 
