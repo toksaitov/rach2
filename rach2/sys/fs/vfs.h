@@ -1149,18 +1149,22 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
 /**
  * `vfs_resolve_cached` for a caller that reads the attributes of the file, or
  * the target of a link, and nothing else: the same one attempt, which here may
- * take the big lock, for a step on a type that needs it, so that a path to
- * /proc, /sys or /dev is walked once and has the lock from that step on. An
- * answer there leaves the lock with the caller, with 1 in `*big`: `out` then
- * goes back with `vfs_ref_release`, and the lock after it (`bkl_exit`).
- * `*big` is 0 on every other answer, whose `out` goes back with
- * `vfs_cached_release`. A path that ends on a type whose attributes need the
- * namespace lock, as KRFFS's do, is VFS_CACHED_MISS. `flags` takes
+ * take the big lock, for a step on a type that needs it, so that a path on a
+ * KRFFS or to /proc, /sys or /dev is walked once and has the lock from that
+ * step on. An answer there leaves the lock with the caller, with 1 in `*big`,
+ * and on a type whose attributes need the namespace lock, as KRFFS's do, that
+ * lock too: it goes back first (`vfs_attrs_unlock`), then `out`
+ * (`vfs_ref_release`) and the big lock (`bkl_exit`). `*big` is 0 on every
+ * other answer, whose `out` goes back with `vfs_cached_release`. `flags` takes
  * VFS_WALK_NOFOLLOW and VFS_WALK_REAL_IDS. The caller does not hold the big
  * lock. May sleep.
  */
 int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
                       int flags, struct vfs_ref *out, int *big);
+
+/** Give back the namespace lock of `mnt` that `vfs_resolve_attrs` left with the
+ * caller beside the big lock, if its type is one that has it left. */
+void vfs_attrs_unlock(struct vfs_mount *mnt);
 
 /**
  * The caller's working directory for a walk without the big lock

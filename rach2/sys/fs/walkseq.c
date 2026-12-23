@@ -398,6 +398,11 @@ int walk_seen_still(struct walk_seen *s)
            (!s->others_read || part_still(&parts[PART_OTHERS], s->others));
 }
 
+int walk_seen_calm(struct walk_seen *s)
+{
+    return vfs_seq_still(s->seq) || walk_seen_still(s);
+}
+
 int walk_seen_raced(struct walk_seen *s)
 {
     return s->raced || !walk_seen_still(s);
