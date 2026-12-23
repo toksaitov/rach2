@@ -260,9 +260,10 @@ void timer_queue_at(int64_t soft, int64_t ns);
 /**
  * The part of a timer interrupt that serves the processor's tree: run the
  * timers whose time has come (`hrtimer_run`), after the clock's pass where a
- * tick may have gone by, so that a timer that counts ticks finds them
- * counted, and look at the slice of the current thread again if any ran.
- * kernel.c defines it; the caller holds no lock, with interrupts off.
+ * tick may have gone by, so that a timer that counts ticks finds them counted,
+ * and if any ran post the signals they left and look at the slice of the
+ * current thread again. kernel.c defines it; the caller holds no lock, with
+ * interrupts off.
  */
 void timer_queue_pass(void);
 

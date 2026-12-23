@@ -645,6 +645,7 @@ static void between_rows(void)
     CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_BLOCKED && sleeper.sleep_timer.queued,
           "a timer that runs before its tick is counted starts again");
     kernel_ticks = 3020;
+    clock_ns++;
     CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_READY, "and ends the sleep once it is");
 
     t = 3032 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
