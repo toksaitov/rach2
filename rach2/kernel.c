@@ -279,7 +279,7 @@ static void host_memory_hold(uint64_t first, uint64_t last)
     pci_host_reserve(first, last, 0);
 }
 
-static bool test_timer(void);
+static bool test_timer(uint32_t *waited_us);
 static bool test_udelay(uint32_t *measured_ms);
 static bool test_clock(uint32_t *measured_us, const char **why, uint32_t *walk_clock,
                        uint32_t *walk_tick);
@@ -1221,17 +1221,24 @@ static bool str_starts_with(const char *str, const char *prefix)
     return true;
 }
 
-/** Whether the tick advanced while the processor waited for an interrupt
- * five times. */
-static bool test_timer(void)
+/**
+ * Whether the tick arrives within five of its periods, which the counter of
+ * `k_udelay` measures; `*waited_us` is how long the wait was. The processor
+ * does not halt in it: any other interrupt ends a halt, so that a number of
+ * halts is no measure of time, and where no interrupt arrives none ends it.
+ */
+static bool test_timer(uint32_t *waited_us)
 {
-    uint32_t start_ticks;
-    uint32_t i;
+    uint32_t start_ticks = (uint32_t)kernel_ticks;
+    uint32_t step;
 
-    start_ticks = (uint32_t)kernel_ticks;
-
-    for (i = 0; i < 5; ++i) {
-        idle_wait_irq_on();
+    *waited_us = 0;
+    while ((uint32_t)kernel_ticks == start_ticks && *waited_us < 5u * TICK_US) {
+        step = k_udelay_measured(100);
+        if (step == 0) {
+            break; /* no counter runs */
+        }
+        *waited_us += step;
     }
 
     return (uint32_t)kernel_ticks != start_ticks;
@@ -3794,11 +3801,12 @@ static void check_timing(void)
 {
     uint32_t measured_ms = 0;
     uint32_t measured_us = 0;
+    uint32_t tick_us = 0;
     uint32_t walk_clock = 0, walk_tick = 0;
     const char *why = "", *reference;
     int delay_ok, walk_ok, clock_ok, tick_ok;
 
-    tick_ok = test_timer();
+    tick_ok = test_timer(&tick_us);
     delay_ok = test_udelay(&measured_ms);
     walk_ok = test_clock(&measured_us, &why, &walk_clock, &walk_tick);
     clock_ok = timer_clock_check();
@@ -3809,7 +3817,7 @@ static void check_timing(void)
          "tick %d Hz, 200 ms delay measured %d ms, 2000 us wait measured %d us",
          (int)platform_timer_hz(), (int)measured_ms, (int)measured_us);
     if (!tick_ok) {
-        klog(KLOG_WARN, "timing", "the tick did not arrive while the processor halted five times");
+        klog(KLOG_WARN, "timing", "the tick did not arrive in %d us", (int)tick_us);
     }
     if (!delay_ok) {
         klog(KLOG_WARN, "timing", "the 200 ms delay was not 150 to 350 ms by the tick");
