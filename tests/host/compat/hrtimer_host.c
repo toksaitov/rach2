@@ -30,6 +30,28 @@ static void hold(struct hrtimer *timer)
     }
 }
 
+/** Take `timer` from the started ones, since its record may go. */
+static void drop(const struct hrtimer *timer)
+{
+    int i;
+
+    for (i = 0; i < TIMERS; i++) {
+        if (started[i] == timer) {
+            started[i] = NULL;
+        }
+    }
+}
+
+/** Make `timer` one that is not started and runs `fn`. */
+void hrtimer_init(struct hrtimer *timer, void (*fn)(struct hrtimer *timer))
+{
+    static const struct hrtimer none;
+
+    drop(timer);
+    *timer = none;
+    timer->fn = fn;
+}
+
 /** Give `timer` the time `ns`. */
 void hrtimer_start_range(struct hrtimer *timer, int64_t ns, int64_t slack)
 {
@@ -51,6 +73,7 @@ int hrtimer_try_to_cancel(struct hrtimer *timer)
     int was = timer->queued;
 
     timer->queued = 0;
+    drop(timer);
     return was;
 }
 
@@ -86,6 +109,7 @@ int hrtimers_pass(void)
 
         if (timer && timer->queued && timer->soft <= now) {
             timer->queued = 0;
+            started[i] = NULL;
             timer->fn(timer);
             n++;
         }

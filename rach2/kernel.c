@@ -483,10 +483,8 @@ static int timer_lock_take(int boot)
 
 /**
  * The boot processor's periodic work that takes only locks of its own, from
- * the cycle count `t`, each charged to its row: the HDA tick, which asks
- * khda for a stream whose interrupts do not arrive under the stream lock,
- * and the HDMI codec's, which refills its stream under its own lock,
- * the lag device's answers under its lock, the block requests' deadlines
+ * the cycle count `t`, each charged to its row: the lag
+ * device's answers under its lock, the block requests' deadlines
  * under the pool's lock, the i915's release of forcewake under its register
  * lock, and vkms's vblank timer under the device's locks and the core's vblank
  * locks, and the core's vblank timers under their lock and the core's vblank
@@ -497,9 +495,6 @@ static int timer_lock_take(int boot)
  */
 static uint64_t timer_own_work(uint64_t t)
 {
-    hda_tick();
-    hdmi_audio_tick();
-    t = bkl_tick_charge(BKL_TICK_HDA, t);
     block_lag_tick();
     t = bkl_tick_charge(BKL_TICK_BLOCK_LAG, t);
     block_request_tick();
@@ -689,8 +684,6 @@ static const struct {
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
                        {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
                        {kmsg_idle_ticks, BKL_TICK_SPEAKER},
-                       {hda_idle_ticks, BKL_TICK_HDA},
-                       {hdmi_audio_idle_ticks, BKL_TICK_HDA},
                        {i915_idle_ticks, BKL_TICK_I915}};
 
 /** Read each service's next deadline, under the big lock with interrupts
@@ -919,7 +912,7 @@ void timer_idle_work(void)
  * made the clock's pass makes the timer pass, which wakes the sleepers and
  * timerfds whose time has come (`timer_wake_pass`). On the boot processor
  * the periodic work that has locks of its own follows (`timer_own_work`): the
- * HDA tick, the lag device, the block requests' deadlines and the i915's
+ * lag device, the block requests' deadlines and the i915's
  * release of forcewake. A signal the accounting or the timer pass finds due,
  * SIGALRM, SIGVTALRM, SIGPROF or a POSIX timer's, is left for a holder of the
  * big lock to post (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since
@@ -954,8 +947,8 @@ void timer_idle_work(void)
  * it (`sched_irq_exit`): at once when the current process is in user mode,
  * and at the call's exit
  * when it is inside a system call, since a switch in the middle of one is
- * unsafe; timer IRQs stay enabled during a call to keep the clock, the
- * timers and the HDA service's wake requests going. A kernel thread defers
+ * unsafe; timer IRQs stay enabled during a call to keep the clock and
+ * the timers going. A kernel thread defers
  * the switch to its next sleep or service point (`no_tick_switch`), as
  * Linux without CONFIG_PREEMPTION does, since its work changes state that
  * only the big lock guards. Process 0 and the debug shell's test threads
