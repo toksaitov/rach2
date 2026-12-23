@@ -3965,17 +3965,18 @@ static void note_fault(const isr_params_t *params, uintptr_t fault_address)
  * Resolve the fault at the user address `addr` of the current process under
  * its regions' lock, held to read, with interrupts on when the faulting code
  * had them on, as Linux's do_user_addr_fault enables them before it takes
- * mmap_lock (arch/x86/mm/fault.c:1359). Sets `*key` to the protection key
- * that refused the access, or -1, and `*mapped` to whether a region other
- * than a guard holds the address, both for the signal. Returns 1 when the
- * page is backed and allows the access.
+ * mmap_lock (arch/x86/mm/fault.c:1359); a program's fault comes with them
+ * on already, and they are left alone. Sets `*key` to the protection key
+ * that refused the access, or -1, and, when it returns 0, `*mapped` to
+ * whether a region other than a guard holds the address, both for the
+ * signal. Returns 1 when the page is backed and allows the access.
  */
 static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *key, int *mapped)
 {
     struct mm *mm = current_proc->mm;
     struct mm *access = current_proc->access_mm;
     uint32_t was_in_call = current_proc->in_syscall;
-    uint32_t irq = kirq_save();
+    int raised = FRAME_IRQ_ON(params) && !kirq_enabled();
     const vma_t *vma;
     int resolved;
 
@@ -3985,17 +3986,23 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
     current_proc->fault_retry = 0;
     if (FRAME_IRQ_ON(params)) {
         current_proc->in_syscall = 1;
+    }
+    if (raised) {
         arch_irq_enable(); /* the address is read; a nested fault cannot lose it */
     }
     mmap_read_lock(mm);
     *key = fault_key(params, addr, write);
     resolved = *key < 0 && !fetch_refused(addr, params) &&
                vm_resolve_in(mm, addr, write, current_proc->rlim[RLIM_AS].cur);
-    vma = vm_find(&mm->vm, addr);
-    *mapped = vma && !vm_guarded(&mm->vm, addr);
+    if (!resolved) {
+        vma = vm_find(&mm->vm, addr);
+        *mapped = vma && !vm_guarded(&mm->vm, addr);
+    }
     mmap_unlock(mm);
     mm_reap();
-    kirq_restore(irq);
+    if (raised) {
+        arch_irq_disable();
+    }
     current_proc->in_syscall = was_in_call;
     current_proc->access_mm = access;
     return resolved;
