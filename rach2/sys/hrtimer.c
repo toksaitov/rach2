@@ -185,6 +185,17 @@ int hrtimer_active(struct hrtimer *timer)
     return active;
 }
 
+int hrtimer_queued(struct hrtimer *timer)
+{
+    uint32_t flags = kirq_save();
+    struct hrtimer_base *base = base_lock(timer);
+    int queued = timer->queued;
+
+    spin_unlock(&base->lock);
+    kirq_restore(flags);
+    return queued;
+}
+
 void hrtimer_run(void)
 {
     struct hrtimer_base *base = &bases[arch_cpu_id()];
