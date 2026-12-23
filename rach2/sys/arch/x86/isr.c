@@ -1151,6 +1151,8 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
         if ((timer_kind & APIC_HR_TICK) != 0) {
             _dispatch(params);
         }
+    } else if (params->vector == IRQ_VECTOR(0) && timer_kind == APIC_HR_SLICE) {
+        apic_slice_interrupt();
     } else {
         _dispatch(params);
     }

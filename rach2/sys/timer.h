@@ -232,6 +232,20 @@ uint32_t timer_late_passes(void);
  */
 void timer_wake_at(int64_t ns);
 
+/**
+ * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s
+ * clock, when the slice of the thread it runs ends, in place of the last
+ * such time, or at none when `ns` is 0. A thread that gives the processor
+ * up early so leaves no interrupt behind. The time is apart from those
+ * `timer_wake_at` keeps, since an interrupt for a slice's end alone makes no
+ * pass over the sleepers and timers. Between `timer_wake_hold` and its
+ * release only the event's pass (`timer_hr_pass`) calls it, whose interrupt
+ * programs the timer at its end. Where `timer_wake_at` arms nothing this
+ * does not either, and the tick ends the slice. Any context; interrupts are
+ * left as they were.
+ */
+void timer_slice_at(int64_t ns);
+
 /** Arm this processor for a whole-tick deadline, using the current clock's
  * pending ticks and phase so that a stopped global tick does not delay it.
  * Any context; interrupts are left as they were. Zero is no deadline. */

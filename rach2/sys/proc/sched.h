@@ -385,10 +385,11 @@ int sched_set_fair_server(int c, uint64_t runtime, uint64_t period);
 void sched_rt_bandwidth(int *period_us, int *runtime_us);
 int sched_set_rt_bandwidth(int period_us, int runtime_us);
 
-/** Arm the slice event at the next moment that changes what this processor
- * should run, the current ordinary thread's deadline or the fair server's
- * turn, or request selection once it has passed. Interrupts are off; no
- * scheduler lock is held. */
+/** Arm the slice event 0.1 ms after the next moment that changes what this
+ * processor should run, the current ordinary thread's deadline or the fair
+ * server's turn, in place of the one armed before, or none when there is no
+ * such moment, or request selection once it has passed. Interrupts are off;
+ * no scheduler lock is held. */
 void sched_slice_rearm(void);
 
 /** Take the switch an interrupt asked for (`need_resched`), if one did;

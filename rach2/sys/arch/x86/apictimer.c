@@ -14,6 +14,7 @@
 #include "../../lib/kirq.h"
 #include "../../klog.h"
 #include "../../proc/percpu.h"
+#include "../../proc/sched.h"
 #include "../../timer.h"
 #include "../../watchdog.h"
 
@@ -45,6 +46,8 @@ static uint32_t tick_hz = TICK_HZ;
 struct hr_state {
     int64_t want;       /* the earliest time asked for and not yet served, in
                          * nanoseconds since boot, or 0 for none */
+    int64_t slice;      /* when the running thread's slice ends
+                         * (`timer_slice_at`), or 0; none while idle */
     int64_t tick;       /* with `oneshot`, the time of the next tick */
     int64_t due;        /* the time the last tick the clock passed was due,
                          * as the tick being taken found it, or 0 */
@@ -230,6 +233,7 @@ void apic_timer_start(uint32_t counts, uint32_t hz)
     c->want = 0;
     c->want_tick = 0;
     c->held_tick = 0;
+    c->slice = 0;
     c->programmed = -1;
     lapic_timer_set(APIC_TIMER_VECTOR, 1, 0, counts);
 }
@@ -294,12 +298,16 @@ static uint64_t hr_counts(int64_t delta, uint32_t rate)
     return ticks * rate + refclock_scale((uint32_t)rem, rate, TICK_NS) + 1u;
 }
 
-/** The time the device is to fire next: the earlier of the tick, while it
- * runs, and the time asked, but not before `hold_off`; 0 for none. */
+/** The time the device is to fire next: the earliest of the tick and the
+ * slice's end, while the tick runs, and the time asked, but not before
+ * `hold_off`; 0 for none. */
 static int64_t hr_expiry(const struct hr_state *c)
 {
     int64_t at = c->idle ? 0 : c->tick;
 
+    if (c->slice != 0 && c->slice < at) {
+        at = c->slice;
+    }
     if (c->want != 0 && (at == 0 || c->want < at)) {
         at = c->want;
     }
@@ -442,6 +450,27 @@ void timer_wake_at(int64_t ns)
     kirq_restore(flags);
 }
 
+void timer_slice_at(int64_t ns)
+{
+    struct hr_state *c;
+    uint32_t flags;
+    int64_t now;
+
+    if (!timer_wakes_between()) {
+        return;
+    }
+    flags = kirq_save();
+    c = &hr_cpu[arch_cpu_id()];
+    if (c->slice != ns) {
+        c->slice = ns;
+        if (c->hold == 0) {
+            now = c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c);
+            hr_program(c, now, 0);
+        }
+    }
+    kirq_restore(flags);
+}
+
 /** Convert `tick` from a phase sampled between clock readings, returning
  * whether it is already passed in `past`. The closest pair bounds the
  * error if the host stops the CPU between its readings. IRQs are off. */
@@ -536,6 +565,15 @@ void apic_hr_interrupt(isr_params_t *params)
     hr_program(&hr_cpu[arch_cpu_id()], rtc_monotonic_ns(), 0);
 }
 
+void apic_slice_interrupt(void)
+{
+    sched_slice_rearm();
+    hr_program(&hr_cpu[arch_cpu_id()], rtc_monotonic_ns(), 0);
+}
+
+/** A slice's end that comes with a tick is the tick's, which charges the
+ * thread and looks at its slice too (`sched_tick`), and one that comes with
+ * an event is its pass's (`timer_hr_pass`). */
 int apic_hr_entry(uint32_t vector)
 {
     struct hr_state *c;
@@ -572,6 +610,12 @@ int apic_hr_entry(uint32_t vector)
         c->want = 0;
         c->want_tick = 0;
         result |= APIC_HR_EVENT;
+    }
+    if (c->slice != 0 && (c->slice <= now || (result == 0 && programmed == c->slice))) {
+        c->slice = 0;
+        if (result == 0) {
+            return APIC_HR_SLICE;
+        }
     }
     if ((result & APIC_HR_TICK) != 0 || (c->idle && c->want == 0 && result == 0)) {
         hr_program(c, now, 0);
@@ -654,6 +698,7 @@ int timer_idle_enter(void)
     int64_t now;
     int prepared;
 
+    c->slice = 0; /* the idle task has none */
     if (!timer_wakes_between()) {
         timer_idle_exit();
         return 0;
