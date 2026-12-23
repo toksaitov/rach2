@@ -1,9 +1,11 @@
-# Sockets and TCP: whose lock covers what
+# Sockets, TCP and packets: whose lock covers what
 
 The design of tasks 94-7.1 and 94-7.2 of [plan.md](plan.md), written before the code on 23 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The code is on `later/sockets`, over `later/timers`, aa503fbbd to 8d45f6d66. A line of ours is of f8966c15d, in `rach2/sys/network/` unless it says otherwise.
 
+What followed on the same day, packets that arrive and leave without the big lock and the calls of datagram, raw and packet sockets, is on `later/net-paths`, a51d59431 to 8c1716855, over 8d45f6d66 joined with the seventh system. It is the second half of this page, from "Packets without the big lock" on; the first half says what held before it.
+
 * **A call keeps its socket for its whole work, and no packet waits for it.** What arrives meanwhile is left to that call, which does it before it lets the socket go. This is Linux's `lock_sock`.
-* **Only sockets and TCP leave the big lock here.** UDP, raw and packet sockets, routes, addresses, IPv6, netlink, the filters and the cards stay under it until 94-7.3 to 94-7.8. So a call that sends takes it around the whole of what it can send at once (`net_enter`), and for a question to the routes, and a call that sends nothing does not take it, but for the close and the options that reach what stays under it (`option_needs_big`).
+* **Only sockets and TCP leave the big lock here.** UDP, raw and packet sockets, routes, addresses, IPv6, netlink, the filters and the cards stay under it until the steps after it. Until then a call that sends takes it around the whole of what it can send at once (`net_enter`), and for a question to the routes, and a call that sends nothing does not take it, but for the close and the options that reach what stays under it (`option_needs_big`).
 * **Nothing here touches a disk.**
 
 ## What is there now
@@ -45,7 +47,7 @@ A lookup takes the table's lock, finds the block, takes a hold, lets the table g
 
 One spinlock, `tcp_table_lock`, covers the list of blocks, the hash, the run of blocks in TIME_WAIT, the ports in use, the tree of deadlines and the list of what is owed at the end of a batch. A second, `sockets_lock`, covers the list of all sockets. Both are held for a search or a link and never across a send.
 
-Linux has a lock for each bucket of its hashes. One lock is enough while packets still come one at a time under the big lock; 94-7.8 ends that, and the buckets' locks belong there. The deadline of the timer is set from calls that do not have the big lock, so it is guarded by the table's lock, and the timer's function takes the big lock before any socket, as a packet does.
+Linux has a lock for each bucket of its hashes. One lock is enough while packets still come one at a time, first under the big lock and now under `net_lock`; the buckets' locks belong with the splitting of that one. The deadline of the timer is set from calls that do not have the big lock, so it is guarded by the table's lock, and the timer's function takes the big lock before any socket, as a packet does.
 
 ## The order
 
@@ -88,7 +90,7 @@ Three faults were met and repaired on the way.
 | `connect` | 1.00 | 1.00 | 4.51 | 4.18 |
 | `close` | 1.00 | 1.00 | 1.95 | 2.16 |
 
-Before, each sleep in a `recvfrom` or a `connect` took the lock once more at its end, 75,000 times in this load; after, none does. What a receive still holds is not its own: a segment that came while it had the socket, which it takes in at its end, and a datagram of the loopback device that its return delivers. Both go when what arrives leaves the big lock (94-7.8). The copies of a send and a receive are outside it now. A round trip of one byte takes 15.3 us and a stream runs at 754 MB/s, as before (15.3 and 767).
+Before, each sleep in a `recvfrom` or a `connect` took the lock once more at its end, 75,000 times in this load; after, none does. What a receive still holds is not its own: a segment that came while it had the socket, which it takes in at its end, and a datagram of the loopback device that its return delivers. Both went with the next step, below. The copies of a send and a receive are outside it now. A round trip of one byte takes 15.3 us and a stream runs at 754 MB/s, as before (15.3 and 767).
 
 ## The races
 
@@ -112,8 +114,110 @@ A sender whose peer closes with a reset may learn of it only by its own retransm
 
 The host tests that the change touches compile and link; of them only the two new rows were run, `test_send_owned` and the end of `test_syn_sent`.
 
-## What is left under the big lock
+## Packets without the big lock
 
-* The close of a stream, since `fork`, `dup` and a peek at a descriptor still rely on it.
-* Everything that arrives, TCP's timer, and each send, until IP, the routes and the cards have locks of their own. Then each bucket of TCP's hash needs its lock too.
-* `sendfile` and `splice` on a stream, and `FIONBIO`.
+`net_lock` was "interrupts off on this processor", and the big lock did the rest. Now it is a spinlock (cd7dc7fb6), taken once on a processor however its brackets nest, and one processor is in the stack at a time because of it.
+
+* **An arrival takes no big lock.** This covers the threads and handlers of the RTL8168, the e1000, the RTL8139 and virtio, the timers of the network, and the loopback backlog, which `lo` and veth pairs send over. The wireless card's thread and vhost-net's keep the big lock for state of their own.
+* **A call that sends on a stream takes none either.** It has its socket and enters a bracket.
+* **What only calls change is changed under both locks**: interfaces, addresses, routes, rules. So a reader needs either, and a call that lists them under the big lock is as it was.
+* **What a packet uses besides** has a lock of its own: the references of the control groups and what BPF programs run on (a51d59431).
+
+The order is now the big lock, `net_lock`, the spinlock in a socket, a listener's before its child's, then the tables and the cards, then wait queues and the heap. Nobody waits for the big lock, sleeps or copies to or from the user inside a bracket.
+
+### What a thread sends itself is there when the send returns
+
+Linux's loopback runs the receive on the sender's own processor before the send returns (`drivers/net/loopback.c:69`, `kernel/softirq.c:402`), and so did ours. Under the big lock one processor drained the backlog and nobody else could look meanwhile. After cd7dc7fb6 a thread could return while another processor was still delivering what it had sent: in 11,200 tries of four threads, 4 datagrams, 25 connections and 674 bytes were not there for the receive or `accept` that followed.
+
+Since 1864c6461 the return waits until the processor that drains has delivered all that was on the backlog when the thread came, and drains the rest itself if that one stops at its budget. The backlog counts what was put and what was delivered, so the wait ends as soon as it can. After it: 0 of 15,768 on x86-64, 0 of 16,230 on i686, 0 of 20,006 on the lock checker's kernel.
+
+## Datagram, raw and packet sockets
+
+The calls of UDP, raw and packet sockets, IPv4 and IPv6 alike, run under the socket's own lock and take no big lock (08cd9ecbe). Netlink stays under it.
+
+* **A send copies the user's bytes first**, into a buffer with room for the header, and enters a bracket after that. Before, it copied into one buffer of UDP's inside the bracket, with interrupts off.
+* **A receive takes the datagram off its queue inside a bracket and copies it outside.** Two readers of one socket take turns by its lock, so each gets a whole datagram and a peek sees one that stays.
+* **A wait lets the socket go** and has one deadline, however often it wakes.
+
+A fault that was there before: a receive or an `accept` with a time limit failed with EAGAIN after 0.1 ms when another reader took what had woken it. It now goes on waiting until its time (`socket_wait`).
+
+## What both cost and give
+
+Holds of the big lock for each call, by `bkl/calls`, the same load before and after, x86-64, 4 processors. A stream's are of cd7dc7fb6 and the kernel before it, a datagram's of 08cd9ecbe and cd7dc7fb6.
+
+| Call | On a stream, before | after | On a datagram, before | after |
+|---|---:|---:|---:|---:|
+| `sendto` | 1.36 | 0 | 1.00 | 0 |
+| `recvfrom` | 0.90 | 0 | 1.00 | 0 |
+| `readv` | 0.22 | 0 | 1.00 | 0 |
+| `writev` | 8.25 | 0 | 1.00 | 0 |
+| `connect` | 1.00 | 0 | 1.00 | 0 |
+| `shutdown` | 1.12 | 0 | 1.00 | 0 |
+| `bind` | 2.00 | 0 | 1.00 | 0 |
+| `close` | 1.00 | 1.00 | 1.00 | 1.00 |
+
+The time spent waiting for the lock fell from 1735 to 76 ms in the load of streams and from 4345 to 1436 ms in that of datagrams, where the `close`s and the readers of `/proc` are left.
+
+Times, in turn with the kernel before (4549e1b23) on a busy host, medians:
+
+| | Before | After | Rounds |
+|---|---:|---:|---:|
+| Round trip of a byte, stream | 16.4 us | 16.6 us | 28 |
+| Stream | 652 MB/s | 691 MB/s | 14 |
+| Round trip of 1 byte, datagram | 15.8 us | 15.9 us | 6 |
+| Round trip of 8000 bytes, datagram | 26.9 us | 26.1 us | 6 |
+
+The quartiles of the first row are 16.0 and 16.9 before, 15.7 and 16.9 after: no difference that this host shows.
+
+## What one lock for the stack costs
+
+Threads that share nothing, each sending a byte to itself on a connection of its own, in bytes a millisecond for all of them together. Four processors, the middle of three rounds in turn.
+
+| Threads | Before | After | Linux 6.18.67 |
+|---:|---:|---:|---:|
+| 1 | 421 | 427 | 171 |
+| 2 | 346 | 449 | 342 |
+| 4 | 301 | 297 | 674 |
+
+One thread gets 2.5 times as much as on Linux. Four get less than one alone, where on Linux they get four times as much. So these steps took the stack off the big lock, where it held up everything else, and what is left to gain for the network itself is in splitting `net_lock`.
+
+## The races of a packet
+
+Each once with the lock and once without, a window of 30 us in the reader, by `sockets/ways.py`. With it nothing moved in any window, on x86-64, i686 and the lock checker's kernel, which reported nothing.
+
+| What goes under a packet or a call | Windows with the lock, x86-64 | Without it, x86-64 | i686 |
+|---|---:|---|---|
+| a route | 16,384 | page fault | 1,134 of 4,096 moved |
+| an added address | 4,096 | page fault | 45 of 4,096 moved |
+| a card | 256 | page fault | page fault |
+| a neighbour's address | 12,288 | 12,729 of some 16,384 moved | 5,681 of 12,288 moved |
+| a datagram socket | 20,480 | 2,255 of 16,384 moved | page fault |
+| a datagram that two readers take | 4,096 | 174 of 4,096 moved, wrong bytes, page fault | 502 of 8,192 moved, 15 wrong receives, page fault |
+
+A buffer that another thread unmaps during a send or a receive gave no fault with the lock. It has no run without: on the kernel before, `munmap` and the call both held the big lock and could not meet.
+
+The host tests that the changes touch compile and link. Only those with a new row were run, `socket_wake_hosttest`, `packet_hosttest` and `rtl8168_hosttest`, and pass.
+
+## A look at the wired card that never slowed down
+
+The timer of the RTL8168 ran 131 times a second on an idle machine. The look took any bit of the chip's status for a message that had been lost, and the chip sets one after every frame sent, "transmit descriptor unavailable", that the driver never asks a message for. So the next look came a millisecond later, until a frame arrived. Since 8c1716855 it goes by the sources that are enabled, as Linux's `rtl8169_interrupt` does. Proved on the driver's host model; the count on the LENOVO is still to be read.
+
+`ath9k`'s look does not have this fault: on a card with messages it reads no status, only the rings.
+
+## What is left
+
+Under the big lock:
+
+* The close of a socket, since `fork`, `dup` and a peek at a descriptor still rely on it, and the making of an IPv4 or IPv6 socket, for its group.
+* Netlink, `sendfile` and `splice` on a stream, `FIONBIO`, and SO_MARK given with a message.
+* The changes of routes, addresses, interfaces and rules, beside `net_lock`.
+* The wireless card's thread and vhost-net's.
+
+Under `net_lock`, one processor at a time:
+
+* Routes, neighbours, addresses and devices, which a packet should read without a lock while one mutex covers the changes, as Linux's RCU and `rtnl_lock` do (94-7.4).
+* The buckets of TCP's hash and of the datagram sockets, and a packet's buffers, which are one for the whole stack in TCP, ARP and ICMP.
+* Filters, connection tracking and translation, whose tables a packet changes (94-7.7).
+* The loopback backlog, one queue for all processors. Linux has one for each, which also ends the wait of a sender for another processor's drain.
+
+These do not help one by one. A packet passes all of them, so it runs beside another only when the last of them is off the one lock.
