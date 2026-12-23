@@ -50,13 +50,17 @@ void apic_hr_init(uint32_t counts);
 #define APIC_HR_TICK  1
 #define APIC_HR_EVENT 2
 #define APIC_HR_SLICE 4
+#define APIC_HR_QUEUE 8
 
-/** Classify a timer interrupt as a scheduler tick, an event, or both, or as
- * the end of the running thread's slice alone (APIC_HR_SLICE), and
- * advance its deadlines. Zero acknowledges a stale idle interrupt, or one
- * raised before a hold-off (`apic_hr_leave`) that has not ended, only.
- * Other vectors and periodic mode return APIC_HR_TICK for normal dispatch.
- * Interrupts are off, before the router takes the big lock. */
+/** Classify a timer interrupt, and advance its deadlines: any of a scheduler
+ * tick, an event, and the time of a timer in this processor's tree
+ * (APIC_HR_QUEUE), and the end of the running thread's slice where neither
+ * a tick nor an event comes with it (APIC_HR_SLICE). Zero acknowledges a
+ * stale idle interrupt, or one raised before a hold-off (`apic_hr_leave`)
+ * that has not ended, only. Other vectors return APIC_HR_TICK for normal
+ * dispatch; so does periodic mode, with APIC_HR_QUEUE while a timer waits,
+ * which each tick then looks at. Interrupts are off, before the router takes
+ * the big lock. */
 int apic_hr_entry(uint32_t vector);
 
 /** End a timer interrupt of `vector` after its handlers, before the
@@ -74,6 +78,11 @@ void apic_hr_interrupt(isr_params_t *params);
  * next end (`sched_slice_rearm`), and nothing else is looked at, as Linux's
  * hrtick does (kernel/sched/core.c). In `apic_hr_interrupt`'s context. */
 void apic_slice_interrupt(void);
+
+/** Serve the timers of this processor's tree in a local timer interrupt
+ * (`timer_queue_pass`), before its other parts, and program the next. In
+ * `apic_hr_interrupt`'s context. */
+void apic_queue_interrupt(void);
 
 /** The shared tick and event vector, or zero before events are enabled. */
 int apic_hr_vector(void);

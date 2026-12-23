@@ -455,9 +455,10 @@ and a line follows for each part, in the order the tick runs them:
 .Ql event_slice ,
 .Ql sched ,
 .Ql count ,
-.Ql vdso
+.Ql vdso ,
+.Ql gap
 and
-.Ql gap .
+.Ql queue .
 .Pp
 The first ten run without the big lock:
 .Ql clock
@@ -527,7 +528,7 @@ charges to vector 32, from the take to the give-back; the wait that
 .Ql lock
 counts is not in it.
 .Pp
-The last fourteen rows count each interrupt of the local timer, on every
+The last fifteen rows count each interrupt of the local timer, on every
 processor, and their time lies partly in the rows above:
 .Ql interrupt
 is one that served something, from the kernel's entry to the end of its
@@ -540,17 +541,21 @@ the timer's next time;
 .Ql slice_end
 the handler of one that came for the end of a thread's slice alone;
 .Ql event
-the pass of one that came for a sleeper, a timer or a service between two
+the pass of one that came for a sleeper or a program's timer between two
 ticks, whose parts are
 .Ql event_clock ,
 the clock's pass,
 .Ql event_wake ,
 the sleepers and timers,
-.Ql event_signals ,
-.Ql event_service ,
-the boot processor's services, with those under the lock, and
+.Ql event_signals
+and
 .Ql event_slice ,
-the end of the running thread's slice; and
+the end of the running thread's slice;
+.Ql event_service
+the run of the boot processor's services by their timer, with those under
+the lock, which lies in
+.Ql queue ;
+and
 .Ql sched
 the scheduler's part of a tick.
 .Ql count ,
@@ -558,7 +563,10 @@ the scheduler's part of a tick.
 and
 .Ql gap
 are the three parts of the clock's pass, of a tick or an event: the count
-of the ticks, the vDSO's clock and the time since the last pass.
+of the ticks, the vDSO's clock and the time since the last pass; and
+.Ql queue
+is the part of an interrupt that runs the timers of the processor's tree,
+those that the kernel's own parts have started.
 The microseconds are 0 without an invariant time-stamp counter; the cycles
 are not.
 A write of anything zeroes the counts: each processor zeroes its own at
