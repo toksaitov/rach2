@@ -437,7 +437,7 @@ int ptrace_fork_attach(process_t *child, uint32_t flags)
         return 0;
     }
     child->ptrace = self->ptrace & (PT_TRACED | PT_SEIZED);
-    proc_set_tracer(child, self->tracer);
+    proc_set_tracer_locked(child, self->tracer);
     child->ptrace_opts = self->ptrace_opts;
     if (child->ptrace & PT_SEIZED) {
         child->ptrace |= PT_START;

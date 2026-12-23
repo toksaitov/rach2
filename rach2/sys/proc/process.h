@@ -36,7 +36,9 @@ typedef enum {
     PROC_RUNNING, /* Running on a processor */
     PROC_BLOCKED, /* Asleep on a wait queue or until a tick */
     PROC_ZOMBIE,  /* Ended; the record waits for its reap */
-    PROC_STOPPED  /* In a job-control or ptrace stop */
+    PROC_STOPPED, /* In a job-control or ptrace stop */
+    PROC_NEW      /* Attached by its fork and not started yet, Linux's TASK_NEW:
+                   * the other calls see it, and no wake makes it ready */
 } proc_state_t;
 
 /* A limit as `prlimit64` keeps it: the soft value enforced, the hard one
@@ -1377,7 +1379,7 @@ process_t *alloc_process(void);
 /** Allocate a child being built, with no descriptor table or stdio.
  * parent supplies the real uid, its group when thread is nonzero, and its
  * directories when share_fs is nonzero. A shared group gains a reference
- * but no live thread until fork_signals commits the child. The caller
+ * but no live thread until fork_attach commits the child. The caller
  * installs shared or copied files and completes its context before making
  * it ready; free_process unwinds an unfinished record. NULL with
  * `*error` -EAGAIN when every id below `pid_max` is in use, as Linux's

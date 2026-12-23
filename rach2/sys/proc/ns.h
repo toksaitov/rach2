@@ -438,12 +438,15 @@ int32_t pidns_set_last_pid(int32_t pid);
  */
 int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags);
 
-/** Commit `child`'s PID namespace numbers after fork's other failure
- * points, with no sleep before the child starts, under the list lock.
- * Recheck that each enclosing namespace still admits PIDs, then publish the
- * first child as reaper and unkillable, as Linux 6.12.115's copy_process
- * does (kernel/fork.c:2571-2583, 2601-2604). 0, or -ENOMEM with nothing
- * committed when a namespace closed. */
+/**
+ * Commit `child`'s PID namespace numbers after fork's other failure points,
+ * in the hold of the list lock, the caller's, that publishes the child, so
+ * that the end of a namespace finds it (`ns_reaper_gone`). Recheck that each
+ * enclosing namespace still admits PIDs, then publish the first child as
+ * reaper and unkillable, as Linux 6.12.115's copy_process does
+ * (kernel/fork.c:2571-2583, 2601-2604). 0, or -ENOMEM with nothing committed
+ * when a namespace closed.
+ */
 int32_t ns_fork_commit(process_t *child);
 
 /** Release a failed fork's allocated PIDs just before freeing `child`,
