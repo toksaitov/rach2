@@ -49,8 +49,6 @@ static long sys_clock_getres(isr_params_t *params);
 static long sys_clock_nanosleep(isr_params_t *params);
 static long sys_setitimer(isr_params_t *params);
 static long sys_getitimer(isr_params_t *params);
-static int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
-                          const uint8_t *buf, uint16_t len);
 static int32_t clock_now(int32_t clk, int64_t *sec, int32_t *nsec);
 static long sys_accept4(isr_params_t *params);
 static long sys_bind(isr_params_t *params);
@@ -752,13 +750,13 @@ int netconf_is_broadcast(uint32_t ip)
 }
 
 /** Answer as the row says: the result of IP's send. */
-int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, const uint8_t *payload,
-           uint16_t plen, const struct net_txopt *opt)
+int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, uint8_t *dgram, uint16_t plen,
+           const struct net_txopt *opt)
 {
     (void)s;
     (void)ip;
     (void)port;
-    (void)payload;
+    (void)dgram;
     (void)plen;
     (void)opt;
     return udp_answer;
@@ -2283,7 +2281,7 @@ static void sleep_expired_at_signal(void)
  */
 static void queue_full(void)
 {
-    static const uint8_t data[64];
+    static uint8_t data[UDP_HDR_SIZE + 64];
     struct socket s;
     net_addr_t dst;
 
@@ -2292,11 +2290,11 @@ static void queue_full(void)
     dst.family = AF_INET;
     s.local_port = 1024;
     udp_answer = -ENOBUFS;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == 64, "a lost datagram is sent");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == 64, "a lost datagram is sent");
     udp_answer = 0;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == 64, "a datagram is sent");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == 64, "a datagram is sent");
     udp_answer = -ENETUNREACH;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == -ENETUNREACH, "no route is an error");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == -ENETUNREACH, "no route is an error");
     CHECK(dgram_sent(-ENOBUFS, 8) == 8, "a raw datagram lost is sent");
     CHECK(dgram_sent(-EMSGSIZE, 8) == -EMSGSIZE, "a raw datagram too long is an error");
 }

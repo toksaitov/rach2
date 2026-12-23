@@ -1397,34 +1397,11 @@ void socket_close(struct socket *sock)
     (void)sock;
 }
 
-/** No row's descriptor is a socket: -EOPNOTSUPP. */
-int32_t stream_writev(struct fd_entry *entry, const struct kernel_iovec *iov, uint32_t count,
-                      int flags)
-{
-    (void)entry;
-    (void)iov;
-    (void)count;
-    (void)flags;
-    return -EOPNOTSUPP;
-}
-
 /** No row's descriptor is a socket: 0. */
-int fd_is_stream(const fd_entry_t *e)
+int fd_net_unlocked(const fd_entry_t *e)
 {
     (void)e;
     return 0;
-}
-
-/** No row writes to a datagram socket: -EBADF. */
-int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *buf,
-                   uint16_t len)
-{
-    (void)sock;
-    (void)dst_ip;
-    (void)dst_port;
-    (void)buf;
-    (void)len;
-    return -EBADF;
 }
 
 /** No process of a row is in the background: 0. */

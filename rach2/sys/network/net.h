@@ -16,7 +16,7 @@
  * (socket/socklock.h). `net_lock` guards the rest of the stack: each layer
  * builds an outgoing packet in a buffer of its file (`eth_tx_frame`,
  * `ip_tx_buf` and `ip6_tx_buf`, which are each processor's own, `tcp_tx_buf`,
- * the ARP, ICMP and UDP buffers), each driver has one transmit ring, and every
+ * the ARP and ICMP buffers), each driver has one transmit ring, and every
  * packet reads the interfaces, the addresses, the routes, the neighbours, the
  * filters and the connections and walks the datagram sockets. So one processor
  * is in the stack at a time, with interrupts off, and it comes in one of two

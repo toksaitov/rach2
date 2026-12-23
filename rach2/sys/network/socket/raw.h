@@ -177,41 +177,4 @@ int raw_set_filter6(struct socket *sock, const uint8_t *filter, uint32_t len);
  * `filter`. Returns 0, or -1 for a socket with no registration. */
 int raw_get_filter6(struct socket *sock, uint8_t *filter);
 
-/** What the network layer saw of the oldest waiting datagram, into
- * `info`; a destination of 0.0.0.0 and nothing else known when none
- * waits. Called under the caller's `net_lock`. */
-void raw_head_info(struct socket *sock, struct net_rxinfo *info);
-
-/** What the network layer saw of the datagram most recently taken. */
-void raw_last_info(struct socket *sock, struct net_rxinfo *info);
-
-/* The receive queue is the socket's own (`rq`), which the three steps
- * `socket_dgram_*` read; these keep what a receive reports of a raw
- * datagram. */
-
-/** Drop the waiting datagram, keeping the address it came from. */
-void raw_consume(struct socket *sock);
-
-/** The source address of the datagram most recently taken, or 0 when none
- * has been. */
-uint32_t raw_last_src(struct socket *sock);
-
-/** The source address of the oldest waiting datagram, or 0 with none. */
-uint32_t raw_head_src(struct socket *sock);
-
-/** For an AF_INET6 socket: copy the IPv6 source of the oldest waiting
- * datagram to `src` and return the index of the interface it came in on,
- * or return -1 with none waiting. */
-int raw_head_src6(struct socket *sock, uint8_t *src);
-
-/** For an AF_INET6 socket: copy the IPv6 source of the datagram most
- * recently taken to `src`, all zeros when none has been, and return the
- * index of the interface it came in on, 0 for none; -1 for a socket with
- * no registration. */
-int raw_last_src6(struct socket *sock, uint8_t *src);
-
-/** Copy the head source under the caller's net_lock, or unspecified. */
-void raw_head_address(struct socket *sock, net_addr_t *src);
-/** Copy the last consumed source under the caller's net_lock. */
-void raw_last_address(struct socket *sock, net_addr_t *src);
 #endif /* _RAW_H_ */

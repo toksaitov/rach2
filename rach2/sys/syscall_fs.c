@@ -752,14 +752,14 @@ static int file_rw_unlocked(const fd_entry_t *e);
  * offset, a raw window's own or the description's; whether that offset is
  * unsigned; whether an ops-backed transfer holds the description
  * (`ops_offset_moves`); and whether a read, and a write, runs without the
- * big lock: an object `file_rw_unlocked` admits and a stream of the network
- * (`fd_is_stream`), a file or directory `file_vfs_unlocked` admits for a read,
- * and a file `file_vfs_writes_unlocked` admits for a write.
+ * big lock: an object `file_rw_unlocked` admits and a socket of the network
+ * (`fd_net_unlocked`), a file or directory `file_vfs_unlocked` admits for a
+ * read, and a file `file_vfs_writes_unlocked` admits for a write.
  */
 static uint32_t fd_mode_of(fd_entry_t *e)
 {
     uint32_t mode = FD_MODE_SET;
-    int unlocked = file_rw_unlocked(e) || fd_is_stream(e);
+    int unlocked = file_rw_unlocked(e) || fd_net_unlocked(e);
 
     if (pio_seekable_of(e)) {
         mode |= FD_MODE_PREAD;
@@ -1726,23 +1726,6 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
         }
         one.iov_base = (__force uintptr_t)buf;
         one.iov_len = count;
-        if (entry->sock->type == SOCK_STREAM) {
-            return stream_writev(entry, &one, 1, 0);
-        }
-        if (entry->sock->type == SOCK_DGRAM &&
-            (entry->sock->family == AF_INET || entry->sock->family == AF_INET6)) {
-            if (!entry->sock->connected) {
-                return -EDESTADDRREQ;
-            }
-            if (!user_buffer_ok((__force uintptr_t)buf, count, 0)) {
-                return -EFAULT;
-            }
-            if (count > 0xFFFFu) {
-                return -EMSGSIZE;
-            }
-            return dgram_send(entry->sock, entry->sock->remote_ip, entry->sock->remote_port,
-                              (const uint8_t __force *)buf, (uint16_t)count);
-        }
         return socket_writev(entry, &one, 1);
     }
 
@@ -2124,8 +2107,8 @@ static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
  * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write lock,
  * to a pty master, under the pair's lock (`pty_master_writev`), or to a pipe
  * end as one write (`pipe_writev`), a Unix socket as one send (`unix_writev`),
- * a stream of the network in one hold of it (`stream_writev`), another socket
- * as one message (`socket_writev`), a tap as one frame (`tap_writev`),
+ * a socket of the network in one hold of it, a stream's bytes in order and any
+ * other's as one message (`socket_writev`), a tap as one frame (`tap_writev`),
  * /dev/kmsg as one record (`kmsg_writev`), or /dev/fuse as one reply
  * (`fuse_device_writev`). `entry` is held and open for writing, and `count` is
  * in range. Return the bytes written or an import, allocation or write
@@ -2147,9 +2130,7 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
     } else if (rc > 0 && fuse_device_is(entry)) {
         rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
     } else if (rc > 0) {
-        if (fd_is_stream(entry)) {
-            rc = stream_writev(entry, iov, (uint32_t)count, 0);
-        } else if (entry->type == FD_TYPE_SOCKET) {
+        if (entry->type == FD_TYPE_SOCKET) {
             rc = socket_writev(entry, iov, count);
         } else if (entry->type == FD_TYPE_CONSOLE) {
             rc = console_writev(entry, iov, count);
@@ -2234,14 +2215,14 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 
 /**
  * The big lock for readv or writev of the descriptor `e`, held for the call
- * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a
- * stream of the network, whose operations run without it, as read and write of
- * one do, and taken for every other descriptor, whose vector paths still need
- * it. Returns whether it was taken, for `file_ops_unlock`.
+ * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a socket
+ * `fd_net_unlocked` admits, whose operations run without it, as read and write
+ * of one do, and taken for every other descriptor, whose vector paths still
+ * need it. Returns whether it was taken, for `file_ops_unlock`.
  */
 static int vec_call_lock(const fd_entry_t *e)
 {
-    if (fd_is_stream(e)) {
+    if (fd_net_unlocked(e)) {
         return 0;
     }
     if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
@@ -8232,10 +8213,10 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A stream of the network has a lock of its own for its calls, which ask
- * `fd_is_stream`, but its release, with that of the other sockets and their
- * calls, is under the big lock, which a fork and a dup of it rely on for the
- * count of its descriptors; a description that names a file, a device node or a
+ * A socket of the network has a lock of its own for its calls, which ask
+ * `fd_net_unlocked`, but its release, and a netlink socket's calls, are under
+ * the big lock, which a fork and a dup of it rely on for the count of its
+ * descriptors; a description that names a file, a device node or a
  * synthetic node is released by a file system; and the description lock that
  * guards an offset (`ops_offset_moves`) is a flag the big lock guards.
  */
@@ -8257,15 +8238,15 @@ int file_seek_unlocked(const fd_entry_t *e)
            ((e->ops->flags & FILE_OPS_SEEK_UNLOCKED) || file_ops_unlocked(e));
 }
 
-/** A stream socket of the network stack answers from the word its last
- * change stored (`socket_poll`), and its type never changes. */
+/** A stream of the network answers from the word its last change stored, and a
+ * datagram, raw or packet socket from words of its own (`socket_poll`). */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
         return 0;
     }
     if (!e->ops || !e->ops->poll) {
-        return fd_is_stream(e);
+        return fd_net_unlocked(e);
     }
     return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
 }
@@ -10151,13 +10132,18 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
  */
 static int32_t socket_readv(fd_entry_t *entry, const struct kernel_iovec *iov, int count)
 {
+    int32_t n;
+
     if (sock_is_query(entry->sock)) {
         return -EOPNOTSUPP;
     }
-    if (entry->sock->type == SOCK_DGRAM || entry->sock->type == SOCK_RAW) {
-        return readv_dgram(entry, iov, count, 0, 0, 0, 0);
+    if (entry->sock->type == SOCK_STREAM) {
+        return stream_readv(entry, iov, (uint32_t)count, 0);
     }
-    return stream_readv(entry, iov, (uint32_t)count, 0);
+    socket_lock(entry->sock);
+    n = readv_dgram(entry, iov, count, 0, 0, 0, 0);
+    socket_unlock(entry->sock);
+    return n;
 }
 
 /** Read up to `count` bytes of the socket of `entry` into the user's `buf`,
@@ -10446,10 +10432,6 @@ static int32_t read_ready(fd_entry_t *entry, char __user *buf, uint32_t count)
     return read_entry(entry, buf, count);
 }
 
-/* The datagram bytes `readv_dgram` copies on its stack; a larger copy is
- * made in a block of the heap. */
-#define READV_DGRAM_STACK 1024
-
 /**
  * Copy the `n` bytes of a datagram at `message` into the buffers of the
  * copied vector `iov` of `iovcnt` elements, in order: the bytes copied, or
@@ -10476,80 +10458,36 @@ int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *
     return (int32_t)offset;
 }
 
+/* The bytes of an answer `netlink_readv` copies on its stack; a larger copy is
+ * made in a block of the heap. */
+#define NETLINK_READ_STACK 1024
+
 /**
- * The datagram at the head of the queue is copied into a kernel buffer, its
- * sender read and the datagram consumed under one hold of `net_lock`, as net.h
- * requires of a system call, and only then spread across the buffers. Nothing
- * in the hold sleeps, and the timer does not switch a process inside a system
- * call (`sched_preempt`), so no other reader of the socket runs there; the
- * receive interrupt it keeps out appends only at the tail in any case. The
- * spread may sleep, since a user copy backs pages (usercopy.h), and another
- * reader may run then: the datagram is already off the queue, so the two
- * cannot copy one datagram and consume two, and the sender reported is this
- * datagram's. A datagram gone between the wait and the hold counts as one of
- * no bytes. A blocking receive on a socket shut for receiving with nothing
- * queued returns 0 and names no sender, as Linux's udp_recvmsg returns 0
- * with no address there.
- *
- * The buffers' lengths are summed before the hold, and only as much of the
- * datagram as they take is copied: into READV_DGRAM_STACK bytes on the
- * kernel stack, or past that into a block of the heap, without which the
- * call is -ENOMEM with the datagram left queued. The rest of a longer
- * datagram is dropped, and `whole` gets its whole length, so that the caller
- * reports it truncated. A netlink socket notes the sum, before the cut to
- * the datagram, as the size of a read, which sizes its answers
- * (`netlink_note_recv`), as Linux's netlink_recvmsg notes the reader's
- * length (net/netlink/af_netlink.c:1944-1947 in 6.12).
- *
- * The spread runs with interrupts on, through `copy_to_user`, over the
- * vector copied before the wait, as Linux copies the native or compat
- * vector first (lib/iov_iter.c:1408, from fs/read_write.c:1011): a buffer
- * that points at the caller's own iovec array is written as any other, and
- * the destinations after it stay those the call was given. `copy_to_user`
- * fails on an address it cannot fault in, and any copy that fails makes the
- * call -EFAULT, the datagram consumed or, with `peek`, kept, as Linux's
- * udp_recvmsg fails at any element (net/ipv4/udp.c:1932-1949).
+ * `readv_dgram` on the netlink socket `sock`, which has an answer queued: the
+ * answer is copied into a kernel buffer and consumed under one hold of
+ * `net_lock`, and only then spread across the buffers, since a user copy may
+ * sleep and let another reader run. Only as much as the buffers take is copied,
+ * into NETLINK_READ_STACK bytes on the kernel stack or a block of the heap,
+ * without which the call is -ENOMEM with the answer left queued. The buffers'
+ * sum is noted as the size of a read, which sizes the socket's answers
+ * (`netlink_note_recv`), as Linux's netlink_recvmsg notes the reader's length
+ * (net/netlink/af_netlink.c:1944-1947 in 6.12). The caller holds the big lock.
  */
-int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcnt,
-                    net_addr_t *src_ip, uint16_t *src_port, int peek, int32_t *whole)
+static int32_t netlink_readv(struct socket *sock, const struct kernel_iovec *iov, int iovcnt,
+                             int peek, int32_t *whole)
 {
-    uint8_t small[READV_DGRAM_STACK];
+    uint8_t small[NETLINK_READ_STACK];
     uint8_t *message = small;
-    uint32_t want = 0, room;
+    uint32_t want = 0, held;
     int32_t total;
-    uint32_t held;
-    int nonblock;
-    int taken;
-    int length;
-    int i;
+    int i, taken, length;
 
     for (i = 0; i < iovcnt; i++) {
         want += (uint32_t)iov[i].iov_len;
     }
-    room = want;
-
-    nonblock = entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK);
-    if (nonblock) {
-        taken = socket_dgram_nowait(entry->sock);
-        if (taken < 0) {
-            return taken;
-        }
-    } else {
-        int rc = socket_dgram_wait(entry->sock);
-
-        if (rc < 0) {
-            return rc;
-        }
-        if (rc == SOCK_RECV_SHUT) {
-            if (whole) {
-                *whole = 0;
-            }
-            return 0;
-        }
-    }
-
     held = net_lock();
-    length = socket_dgram_pending(entry->sock);
+    netlink_note_recv(sock, want);
+    length = netlink_pending(sock);
     if ((uint32_t)(length < 0 ? 0 : length) < want) {
         want = (uint32_t)(length < 0 ? 0 : length);
     }
@@ -10560,32 +10498,82 @@ int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcn
             return -ENOMEM;
         }
     }
-    taken = socket_dgram_peek(entry->sock, 0, message, (int)want);
+    taken = netlink_peek(sock, 0, message, (int)want);
     if (taken < 0) {
         taken = 0;
     }
-    if (length < taken) {
-        length = taken;
-    }
-    if (entry->sock->family == AF_NETLINK) {
-        netlink_note_recv(entry->sock, room);
-    }
-    if (peek) {
-        socket_dgram_sender(entry->sock, src_ip, src_port);
-    } else {
-        socket_dgram_consume(entry->sock, src_ip, src_port);
+    if (!peek) {
+        netlink_consume(sock);
     }
     net_unlock(held);
     if (whole) {
-        *whole = length;
+        *whole = length < taken ? taken : length;
     }
-
     total = dgram_spread(iov, iovcnt, message, (uint32_t)taken);
     if (message != small) {
         kfree(message);
     }
-
     return total;
+}
+
+/**
+ * The datagram is taken off the queue under `net_lock` and spread across the
+ * buffers from its own block, with that lock free, since a user copy may sleep
+ * (usercopy.h). The caller has the socket throughout, so a second reader takes
+ * the next datagram, and one that a peek leaves queued stays at the head. The
+ * rest of a longer datagram is dropped, and `whole` gets its whole length, so
+ * that the caller reports it truncated. A blocking receive on a socket shut for
+ * receiving with nothing queued returns 0 and names no sender, as Linux's
+ * udp_recvmsg returns 0 with no address there.
+ *
+ * The vector was copied before the wait, as Linux copies the native or compat
+ * vector first (lib/iov_iter.c:1408, from fs/read_write.c:1011): a buffer
+ * that points at the caller's own iovec array is written as any other, and
+ * the destinations after it stay those the call was given. `copy_to_user`
+ * fails on an address it cannot fault in, and any copy that fails makes the
+ * call -EFAULT, the datagram consumed or, with MSG_PEEK, kept, as Linux's
+ * udp_recvmsg fails at any element (net/ipv4/udp.c:1932-1949).
+ */
+int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcnt,
+                    net_addr_t *src_ip, uint16_t *src_port, int flags, int32_t *whole)
+{
+    int nonblock =
+        (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+    int peek = (flags & MSG_PEEK) != 0;
+    struct socket *sock = entry->sock;
+    struct sock_dgram *d;
+    int32_t rc = nonblock ? socket_dgram_nowait(sock) : socket_dgram_wait(sock);
+
+    if (rc < 0) {
+        return rc;
+    }
+    if (whole) {
+        *whole = 0;
+    }
+    if (rc == SOCK_RECV_SHUT) {
+        return 0;
+    }
+    if (sock->family == AF_NETLINK) {
+        return netlink_readv(sock, iov, iovcnt, peek, whole);
+    }
+    d = socket_dgram_take(sock, peek);
+    if (!d) {
+        return -EAGAIN;
+    }
+    if (src_ip) {
+        *src_ip = d->src;
+    }
+    if (src_port) {
+        *src_port = d->port;
+    }
+    if (whole) {
+        *whole = (int32_t)d->len;
+    }
+    rc = dgram_spread(iov, iovcnt, SOCK_DGRAM_DATA(d), d->len);
+    if (!peek) {
+        kfree(d);
+    }
+    return rc;
 }
 
 /**
