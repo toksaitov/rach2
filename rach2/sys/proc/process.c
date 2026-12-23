@@ -1081,7 +1081,7 @@ uint32_t process_forks_since_boot(void)
 }
 
 /* The sleeps a signal ended before their deadline; see process.h. */
-static uint32_t _sleeps_cut_short = 0;
+static volatile unsigned int _sleeps_cut_short;
 
 uint32_t process_sleeps_cut_short(void)
 {
@@ -1090,7 +1090,11 @@ uint32_t process_sleeps_cut_short(void)
 
 void process_count_sleep_cut_short(void)
 {
-    ++_sleeps_cut_short;
+    unsigned int old;
+
+    do {
+        old = _sleeps_cut_short;
+    } while (arch_atomic_cmpxchg(&_sleeps_cut_short, old, old + 1u) != old);
 }
 
 void process_count_fork(void)
