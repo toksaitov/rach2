@@ -3,7 +3,7 @@
 # run.sh: the starts of six programs, in an order that is always the same, so
 # that two kernels compare.
 #
-# Usage: run.sh first|cold|warm|counting|unwatched|counters [PROGRAM...]
+# Usage: run.sh first|cold|warm|counting|unwatched|counters|stacks [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
@@ -25,7 +25,9 @@
 # the processors' own count of cycles and instructions and twice each with
 # those of the page walks and of the cache misses (start.py -p), without the
 # profile and the samples, whose work they would count; `table.py -m run
-# -m walk -m miss` prints them. `install` has Steam's updater install its
+# -m walk -m miss` prints them. `stacks` starts each once without a count and
+# then three times with the kernel's stacks sampled by a counter's interrupt
+# (start.py -i). `install` has Steam's updater install its
 # last update once more, from the packages that it keeps (install.py).
 # `copies` starts Steam three times as it is and three times with the copies
 # of its container's files, which a start removes and makes anew, removed
@@ -85,7 +87,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | unwatched | counters | install | copies | memory | same | without-* | ahead-*) ;;
+first | cold | warm | counting | unwatched | counters | stacks | install | copies | memory | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -279,6 +281,10 @@ for program in ${*:-$PROGRAMS}; do
             one "$program-walk$i" "$program" -p walk
             one "$program-miss$i" "$program" -p miss
         done
+        ;;
+    stacks)
+        one "$program-again" "$program"
+        for i in 1 2 3; do one "$program-stacks$i" "$program" -i; done
         ;;
     counting)
         one "$program-again" "$program"

@@ -2,11 +2,15 @@
 """start.py: time one start of a program on desk.sh's desktop, from the command
 to its drawn window, and say what the machine did meanwhile.
 
-Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX]
+Usage: start.py [-n] [-k | -i] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX]
                 [-p SET] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
 -k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
+-i  profile the kernel by the interrupt of a counter that runs out each
+    million cycles of the kernel, which code with interrupts off does not
+    hold back: on Linux by kprof, on Rach2 by a test kernel with bkl/nmi,
+    which counts the waits for each spinlock too, as it does with -p
 -x  sample what the program's threads wait on, by waits
 -u  with -x on Rach2, follow the start: the names removed and made and each
     process's time every 0.1 s, and with -k the counts of each second, which
@@ -46,6 +50,7 @@ OUT = HERE + "/out/"
 GROUP = "/sys/fs/cgroup/start6858/"
 BKL = "/sys/kernel/debug/bkl/"
 HZ = os.sysconf("SC_CLK_TCK")
+CYCLES = 1000000  # of the kernel's from one sample of -i to the next
 
 # The sets of -p: four events of a Haswell processor each, one for each
 # general counter that a thread has beside its sibling. An event has its name
@@ -153,7 +158,8 @@ def spent(group):
 
 
 def counters(profile):
-    """Every count that a start is judged by, as it stands now."""
+    """Every count that a start is judged by, as it stands now, with what the
+    file `profile` of bkl/ holds when it is named."""
     c = {"t": time.monotonic()}
     c["cpu"] = [int(x) / HZ for x in text("/proc/stat").split("\n", maxsplit=1)[0].split()[1:9]]
     disk = [0] * 4
@@ -187,8 +193,11 @@ def counters(profile):
             c["tick"][w[0]] = [int(w[1]), int(w[3])]
     for pmu in PMU:
         c["pmu"] = pmu.read()
+    if PMU or profile == "nmi":
+        c["spin"] = {" ".join(w[1:5]): [int(x) for x in w[5:]] for w in
+                     (x.split() for x in text(BKL + "nmi").splitlines()) if len(w) == 8 and w[0] == "spin"}
     if profile:
-        c["profile"] = text(BKL + "profile")
+        c["profile"] = text(BKL + profile)
         c["long"] = text(BKL + "long")
     return c
 
@@ -208,8 +217,8 @@ def causes(profile):
     rows = {}
     for line in profile.splitlines():
         w = line.split()
-        if len(w) == 7:
-            rows[" ".join(w[:6])] = rows.get(" ".join(w[:6]), 0) + int(w[6])
+        if len(w) >= 7 and w[0] != "spin":
+            rows[" ".join(w[:-1])] = rows.get(" ".join(w[:-1]), 0) + int(w[-1])
     return rows
 
 
@@ -313,7 +322,7 @@ def launch(a, env):
 def second():
     """The counts that a second of a start is told by: the profile's samples
     by entry alone, the calls, and the pressure."""
-    c, rows = counters(True), {}
+    c, rows = counters("profile"), {}
     for line in c["profile"].splitlines():
         w = line.split()
         if len(w) == 7:
@@ -384,7 +393,7 @@ def close(desk, before):
 def main():
     """Time the start that the arguments name."""
     ap = argparse.ArgumentParser()
-    for flag in "nkxu":
+    for flag in "nkixu":
         ap.add_argument("-" + flag, action="store_true")
     for flag, default in (("w", 90), ("s", 5), ("m", 60)):
         ap.add_argument("-" + flag, type=float, default=default)
@@ -393,18 +402,20 @@ def main():
     ap.add_argument("tag")
     ap.add_argument("command")
     a = ap.parse_args()
-    linux = a.k and not os.path.exists(BKL + "profile")
-    a.k = a.k and not linux
+    linux = (a.k or a.i) and not os.path.exists(BKL + "profile")
+    a.k = "" if linux else "nmi" if a.i else "profile" if a.k else ""
+    if a.k and not os.path.exists(BKL + a.k):
+        sys.exit("start: -i: this kernel has no bkl/nmi")
     env = dict(x.split("=", 1) for x in text(RUN + "/env").split("\0") if "=" in x)
     desk = zoom.Desktop({k: env[k] for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
     before = dict(desk.tops)
     if a.k:
-        with open(BKL + "profile", "w", encoding="ascii") as f:
-            f.write("kernel")
+        with open(BKL + a.k, "w", encoding="ascii") as f:
+            f.write("cycles %d" % CYCLES if a.i else "kernel")
         with open(BKL + "long", "w", encoding="ascii") as f:
             f.write("0")
     samplers = {}
-    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"])):
+    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"] + [str(CYCLES)] * a.i)):
         if wanted:
             with open(OUT + a.tag + "." + name, "w", encoding="ascii") as f:
                 samplers[name] = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=f)
@@ -412,7 +423,10 @@ def main():
         time.sleep(0.5)  # kprof reads the kernel's symbols first
     if a.p:
         PMU.append(Pmu(a.p))
-    c0 = counters(False)
+        if os.path.exists(BKL + "nmi"):
+            with open(BKL + "nmi", "w", encoding="ascii") as f:
+                f.write("spinlocks")
+    c0 = counters("")
     t0 = time.monotonic()
     p = launch(a, env)
     seconds = [second()] if a.k and a.u else []
@@ -421,18 +435,22 @@ def main():
     drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
     while PMU:
         PMU.pop().stop()
-    for sampler in samplers.values():
-        sampler.stdin.close()
-        sampler.wait()
+    for one in samplers.values():
+        one.stdin.close()
+        one.wait()
+    if a.k == "nmi":
+        with open(BKL + a.k, "w", encoding="ascii") as f:
+            f.write("off")
     profile, held = last.pop("profile", ""), last.pop("long", "")
     if linux:
         profile = sampled(OUT + a.tag + ".kprof", t0, t0 + (drawn or a.w))
         os.remove(OUT + a.tag + ".kprof")
-    for spare in ("profile", "long"):
+    spins = last.pop("spin", {})
+    for spare in ("profile", "long", "spin"):
         first.pop(spare, None)
     r = {"tag": a.tag, "command": a.command, "kernel": text("/proc/version").strip(), "uptime": t0,
          "shut": a.n, "window": found and round(found - t0, 3), "drawn": drawn, "pictures": like,
-         "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile),
+         "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile), "spins": spins, "cycles": a.i and CYCLES,
          "long": longest(held), "lost": int((re.findall(r"^lost (\d+)", profile, re.M) or [0])[0]), "processes": program()}
     r["seconds"] = [dict(less(x, y), t=y["t"]) for x, y in zip(seconds, seconds[1:])]
     if a.x:
