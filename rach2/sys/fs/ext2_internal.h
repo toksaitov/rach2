@@ -383,6 +383,11 @@ struct ext2_node {
      * rename over another file writes all older changes first
      * (`dir_replace`). */
     uint32_t data_changes, data_synced;
+    /* The mark at which the file got the last of the names `name_only` noted,
+     * or 0; and whether its first came while this node was in memory. Under
+     * the node lock. */
+    uint64_t named_at;
+    int made_here;
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
@@ -677,12 +682,17 @@ struct ext2_mount {
      * directory not here has its whole path on the medium. `newdir_sweep` is
      * the count at which an added one has those on the medium dropped
      * (`newdirs_sweep`). `linked_at` is a mark at which every `link` so far to
-     * a file with a name was in place, and only grows. All four under
-     * `newdir_lock`, a spinlock, under which nothing calls the cache or the
-     * heap. */
+     * a file with a name was in place, and only grows. All under `newdir_lock`,
+     * a spinlock, under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
     uint64_t linked_at;
+    /* The marks of the names a removal waits for (`name_only`, `names_commit`),
+     * under `newdir_lock` too: the last given; the last that is on the medium
+     * with all before it; the last that is so but for those in the cache block
+     * `only_but`; and the last of a file whose node left memory before a name
+     * of it was known to be there (`ext2_name_lost`). */
+    uint64_t only_at, only_sure, only_done, only_but, only_lost;
     struct spinlock newdir_lock;
     /* The renames of directories begun and ended, under `newdir_lock`: a path
      * a node keeps holds while no such rename has begun or ended since. */
@@ -876,6 +886,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n);
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
@@ -899,7 +910,8 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync);
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync);
-int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len);
+int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
+                       uint64_t dirtied);
 int ext2_failed(const struct ext2_mount *em);
 int ext2_admits(const struct ext2_mount *em);
 int ext2_allocates(const struct ext2_mount *em);
