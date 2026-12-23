@@ -4125,7 +4125,7 @@ static __inline__ int walk_plain_here(const struct vfs_mount *mnt, const void *n
     const struct vfs_ops *ops = mnt->type->ops;
 
     return ops->walk_attrs && !ops->lookup_rcu && !walk_by_table(mnt) &&
-           !mount_base((struct vfs_mount *)mnt)->permission && current_proc && !walk_gate_set() &&
+           !vfs_mount_base(mnt)->permission && current_proc && !walk_gate_set() &&
            !vfs_mount_gone(mnt) &&
            (node != mnt->root || !*(volatile const uint32_t *)&mnt->nameless);
 }
