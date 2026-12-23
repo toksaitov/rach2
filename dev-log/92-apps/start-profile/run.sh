@@ -6,7 +6,8 @@
 # Usage: run.sh first|cold|warm|counting [PROGRAM...]
 #        run.sh install
 #        run.sh copies
-#        run.sh arm|disarm
+#        run.sh arm [KERNEL]
+#        run.sh disarm
 #        run.sh clean
 #
 # `first` starts each PROGRAM, or all of PROGRAMS below, once in the account's
@@ -19,11 +20,14 @@
 # more, from the packages that it keeps (install.py). `copies` starts Steam
 # three times as it is and three times with the copies of its container's
 # files, which a start removes and makes anew, removed before it, in turn.
-# `arm` has the next start
-# of Rach2, and that one alone, carry `rach2.cycleaccount`, with which the
-# kernel counts each call's time, and leaves the restart to the caller;
-# `disarm` puts the menu back. `clean` removes the account, its home and this
-# directory. ahead.sh gives it modes of its own, each one start of a PROGRAM.
+# `arm` has the next start of Rach2, and that one alone, carry
+# `rach2.cycleaccount`, with which the kernel counts each call's time, and
+# leaves the restart to the caller; with KERNEL, a file of this directory, that start is of KERNEL and both kernels of
+# the boot partition stay. GRUB reads it from the data partition, for which
+# linux/ holds bootpart.sh and p1runs.py of tools/lenovo/debian-ref and GRUB's
+# linux.mod, ext2.mod and fshelp.mod. `disarm` puts the menu back, and the
+# whole boot partition after a KERNEL. `clean` removes the account, its home
+# and this directory. ahead.sh gives it modes of its own, each one start of a PROGRAM.
 #
 # The records are out/PROGRAM-MODE*.json, which table.py reads. A run ends
 # before its next program when somebody is signed in. Nobody signs in to a
@@ -63,27 +67,45 @@ arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
     # shellcheck disable=SC2086 # two words
-    dd if=/dev/bootpart bs=512 status=none $slot | tr -d '\000' > menu.before
+    [ -e menu.before ] || dd if=/dev/bootpart bs=512 status=none $slot | tr -d '\000' > menu.before
     line=
     for word in $(cat /proc/cmdline); do
         case $word in rach2.generation=* | rach2.cycleaccount) ;; *) line="$line $word" ;; esac
     done
+    from='search --no-floppy --fs-uuid --set=root 1ACE-F00D' kernel=/boot/kernel
+    if [ $# -gt 0 ]; then
+        [ -f "$1" ] && [ "${PWD#/data/}" != "$PWD" ] || { echo "start: no $1 on /data" >&2; exit 1; }
+        from="insmod ext2
+    search --no-floppy --fs-uuid --set=root $(blkid -o value -s UUID "${DATA:-/dev/disk0p6}")" kernel=${PWD#/data}/$1
+    fi
     cat > menu.counted <<X
-# One start of the installed kernel that counts each call's time.
+# One start of a kernel that counts each call's time.
 if [ "\${next_entry}" = "recovery" ]; then
     set next_entry=
     save_env next_entry
-    search --no-floppy --fs-uuid --set=root 1ACE-F00D
-    multiboot2 /boot/kernel$line rach2.cycleaccount
+    $from
+    multiboot2 $kernel$line rach2.cycleaccount
     boot
 fi
 X
+    if [ $# -gt 0 ] && [ ! -e /data/trial/debian-ref ]; then
+        rach2-bootctl config menu.before
+        cp menu.counted linux/boot.cfg
+        sh linux/bootpart.sh arm "$PWD/linux"
+        exit
+    fi
     rach2-bootctl config menu.counted
     rach2-bootctl trial recovery
     exit
     ;;
 disarm)
-    rach2-bootctl config menu.before && rm menu.before menu.counted
+    set -e
+    if [ -e /data/trial/debian-ref ]; then
+        sh linux/bootpart.sh restore
+    else
+        rach2-bootctl config menu.before
+    fi
+    rm -f menu.before menu.counted
     exit
     ;;
 clean)
