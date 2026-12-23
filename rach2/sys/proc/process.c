@@ -395,20 +395,12 @@ void proc_share_parent(process_t *p, const process_t *with)
     tasklist_write_unlock(flags);
 }
 
-void proc_set_tracer_locked(process_t *p, uint32_t tgid)
+void proc_set_tracer(process_t *p, uint32_t tgid)
 {
     lockdep_assert_held(&tasklist_lock);
     key_remove(p, KEY_TRACER);
     p->tracer = tgid;
     key_insert(p, KEY_TRACER);
-}
-
-void proc_set_tracer(process_t *p, uint32_t tgid)
-{
-    uint32_t flags = tasklist_write_lock();
-
-    proc_set_tracer_locked(p, tgid);
-    tasklist_write_unlock(flags);
 }
 
 process_t *proc_children(uint32_t ppid)
