@@ -1,6 +1,6 @@
 /**
  * stallkillmusl: a manual check of the rule of a sustained stall
- * (rach2/sys/mm/pressure.h, `mem_tick`): that a working set past memory,
+ * (rach2/sys/mm/pressure.h, `mem_watch_low`): that a working set past memory,
  * with swap to spare, costs one disposable process killed with reason stall
  * 20 to 40 seconds in, and that a load which writes as much memory out once
  * and goes on survives.

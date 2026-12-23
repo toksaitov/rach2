@@ -162,7 +162,7 @@ static void reset_run(struct wlan_work *w)
 /**
  * Turn the chip's interrupts off and queue a reset for `why` on the
  * worker, as ath9k_queue_reset does; a reset already queued keeps its
- * reason. The tick serves nothing until it has run.
+ * reason. The looks serve nothing until it has run.
  */
 void ath9k_reset_schedule(struct ath9k *ah, enum ath9k_reset_reason why)
 {

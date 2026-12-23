@@ -243,7 +243,7 @@ typedef struct audio_driver {
 
     /* Sound `hz` until the next call, or stop with 0, from a request with
      * interrupts off and the speaker's lock held. With `tick` set the
-     * caller is the timer tick: it only stops, and the driver either hands
+     * caller is the speaker's timer: it only stops, and the driver either hands
      * the stop to its own thread, which sends it, or gives -EBUSY rather
      * than a wait when the device is busy. A driver with a thread hands it
      * a request's tone too, so that no device wait runs with interrupts

@@ -15,8 +15,8 @@
  * sender starts as Linux's `netpoll_setup` starts one, by waiting for its
  * card's carrier, at most `netpoll.carrier_timeout` seconds; when the start
  * finds the link up with records held, at once or later, they and every
- * record written meanwhile wait a further settle time (`nc_link_ready`). The
- * timer's tick drives the start (`netconsole_tick`), so the held records go
+ * record written meanwhile wait a further settle time (`nc_link_ready`). A
+ * timer drives the start (`nc_start_run`), so the held records go
  * out when it ends and not with a later record, and `kernel_shutdown` sends
  * what is left before it stops the cards. After the start a record goes out
  * when it is written. A frame the card refuses,
@@ -70,7 +70,7 @@
  * checksum over the pseudo-header, 0xffff in place of 0.
  */
 
-#include "../idle_timer.h"
+#include "../bkltimer.h"
 #include "../klog.h"
 #include "../panic.h"
 #include "../timer.h"
@@ -85,6 +85,7 @@
 #include "../lib/krandom.h"
 #include "../lib/kstd.h"
 #include "../mm/kheap.h"
+#include "../proc/smp.h"
 #include "../syscall.h"
 #include "ip6/ip6.h"
 
@@ -142,9 +143,10 @@ static int nc_settled;
 #define NC_CARRIER_TIMEOUT 4
 static uint64_t nc_carrier_ticks = (uint64_t)NC_CARRIER_TIMEOUT * TICK_HZ;
 
-/* How often the tick tries a drain while a sender starts. */
+/* How often `nc_timer` tries a drain while a sender starts. */
 #define NC_START_POLL_MS 10
-static uint64_t nc_tick_next; /* the tick of the next try */
+static void nc_start_run(void);
+static struct bkl_timer nc_timer = BKL_TIMER_INIT(nc_start_run, BKL_TICK_NETCONSOLE);
 
 /**
  * A sender's start, as `nc_link_ready` follows it: the wait for carrier, then
@@ -487,11 +489,13 @@ void netconsole_putc(char c)
     }
 }
 
-/** Begin the start of a sender, as `nc_link_ready` follows it. */
+/** Begin the start of a sender, as `nc_link_ready` follows it, and its
+ * tries. */
 static void nc_begin(struct nc_start *s)
 {
     s->begun = tick_count() + 1;
     s->up = 0;
+    bkl_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
 }
 
 /**
@@ -1111,24 +1115,33 @@ void netconsole_flush(void)
     }
 }
 
-void netconsole_tick(void)
+/** Whether a sender is in its start. */
+static int nc_starting(void)
 {
     struct nc_target *t;
-    int starting = nc_enabled && nc_frames_start.begun != 0;
-    uint64_t now;
 
-    for (t = nc_targets; t && !starting; t = t->next) {
-        starting = t->start.begun != 0;
+    if (nc_enabled && nc_frames_start.begun != 0) {
+        return 1;
     }
-    if (!starting || nc_sending) {
-        return;
+    for (t = nc_targets; t; t = t->next) {
+        if (t->start.begun != 0) {
+            return 1;
+        }
     }
-    now = tick_count();
-    if (now < nc_tick_next) {
-        return;
+    return 0;
+}
+
+/** Drive the senders' starts, the work of `nc_timer`: every NC_START_POLL_MS
+ * while one is in its start, try a drain, which sends the held records once
+ * that start ends. The drain polls the card, as from any record's newline. */
+static void nc_start_run(void)
+{
+    if (nc_starting() && !nc_sending) {
+        netconsole_flush();
     }
-    nc_tick_next = now + MS_TO_TICKS(NC_START_POLL_MS);
-    netconsole_flush();
+    if (nc_starting()) {
+        bkl_timer_in(&nc_timer, MS_TO_TICKS(NC_START_POLL_MS));
+    }
 }
 
 void netconsole_shutdown(void)
@@ -1586,26 +1599,4 @@ void netconsole_print_info(void)
              (int)t->remote_port, t->nd->name, (int)t->datagrams, t->held ? ", held" : "",
              (int)(nc_dropped + t->skipped));
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t netconsole_idle_ticks(void)
-{
-    struct nc_target *t;
-    uint32_t wait = TICK_HZ;
-    int starting = nc_enabled && nc_frames_start.begun != 0;
-
-    for (t = nc_targets; t && !starting; t = t->next) {
-        starting = t->start.begun != 0;
-    }
-    if (starting && !nc_sending) {
-        uint64_t now = tick_count();
-
-        if (nc_tick_next <= now) {
-            wait = 1;
-        } else if (nc_tick_next - now < TICK_HZ) {
-            wait = (uint32_t)(nc_tick_next - now);
-        }
-    }
-    return wait;
 }

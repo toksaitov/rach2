@@ -34,7 +34,7 @@ krffs/stageimage.krffs.c:stage_tree lines 120 one procedure over a file format, 
 
 rach2/kernel.c:check_strings nesting 6 a parser over an external format, one check per field in the format's order
 rach2/kernel.c:kernel_main complexity 55 the boot sequence, in the order the hardware requires
-rach2/kernel.c:kernel_main lines 329 the boot sequence, in the order the hardware requires
+rach2/kernel.c:kernel_main lines 331 the boot sequence, in the order the hardware requires
 rach2/kernel.c:process_command complexity 122 a dispatcher, one arm per command, read as a table
 rach2/kernel.c:process_command lines 408 a dispatcher, one arm per command, read as a table
 rach2/kernel.c:process_command nesting 6 a dispatcher, one arm per command, read as a table
@@ -404,7 +404,7 @@ tests/host/grubslot_hosttest.c:main lines 153 a test's rows, each a case, read a
 tests/host/hid_hosttest.c:main lines 134 a test's rows, each a case, read as one table
 
 tests/host/hub_hosttest.c:main complexity 77 a test's rows, each a case, read as one table
-tests/host/hub_hosttest.c:main lines 556 a test's rows, each a case, read as one table
+tests/host/hub_hosttest.c:main lines 557 a test's rows, each a case, read as one table
 tests/host/hub_hosttest.c:xhci_submit complexity 104 a test's rows, each a case, read as one table
 tests/host/hub_hosttest.c:xhci_submit lines 296 a test's rows, each a case, read as one table
 
@@ -426,9 +426,9 @@ tests/host/ip6link_hosttest.c:frag6_output params 10 a stub of the kernel's, who
 
 tests/host/kd_hosttest.c:translating lines 102 a test's rows, each a case, read as one table
 
-tests/host/kheap_hosttest.c:main lines 115 a test's rows, each a case, read as one table
+tests/host/kheap_hosttest.c:main lines 109 a test's rows, each a case, read as one table
 
-tests/host/klog_hosttest.c:main lines 267 a test's rows, each a case, read as one table
+tests/host/klog_hosttest.c:main lines 268 a test's rows, each a case, read as one table
 
 tests/host/krffs_hosttest.c:disk_truncate_case params 7 a test's rows, each a case, read as one table
 tests/host/krffs_hosttest.c:every_stop_file_is_whole nesting 6 a test's rows, each a case, read as one table
@@ -513,7 +513,7 @@ tests/host/nl80211_hosttest.c:join_wpa2 lines 147 a test's rows, each a case, re
 tests/host/nl80211_hosttest.c:keys lines 135 a test's rows, each a case, read as one table
 tests/host/nl80211_hosttest.c:connect_row lines 115 a test's rows, each a case, read as one table
 
-tests/host/packet_hosttest.c:main lines 181 a test's rows, each a case, read as one table
+tests/host/packet_hosttest.c:main lines 183 a test's rows, each a case, read as one table
 
 tests/host/partition_hosttest.c:main complexity 41 a test's rows, each a case, read as one table
 tests/host/partition_hosttest.c:main lines 165 a test's rows, each a case, read as one table
@@ -557,7 +557,7 @@ tests/host/syscall_hosttest.c:clock_ids complexity 32 a test's rows, each a case
 tests/host/tables_hosttest.c:main complexity 32 a test's rows, each a case, read as one table
 
 tests/host/tcp_hosttest.c:main complexity 141 a test's rows, each a case, read as one table
-tests/host/tcp_hosttest.c:main lines 707 a test's rows, each a case, read as one table
+tests/host/tcp_hosttest.c:main lines 705 a test's rows, each a case, read as one table
 tests/host/tcp_hosttest.c:main nesting 5 a test's rows, each a case, read as one table
 tests/host/tcp_hosttest.c:rx params 8 a test's rows, each a case, read as one table
 

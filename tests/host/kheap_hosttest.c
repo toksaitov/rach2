@@ -205,6 +205,15 @@ uint64_t tick_msecs(uint64_t ticks)
     return now;
 }
 
+/* The times the heap asked for a look at its room (`mem_watch_low`). */
+static unsigned watch_asks;
+
+/** Count the call. */
+void mem_watch_low(void)
+{
+    watch_asks++;
+}
+
 /* The shrinker the heap registered, which the kept rows call as reclaim. */
 static struct mem_shrinker *shrinker;
 
@@ -710,6 +719,49 @@ static void room_rows(void)
     settle();
 }
 
+/** A refusal is logged by `kalloc_pages` and not by `kalloc_pages_try`. */
+static void refusal_rows(void)
+{
+    unsigned n;
+
+    kheap_init(SMALL_REGION);
+    n = take_singles();
+    klogs = 0;
+    CHECK(kalloc_pages(1, 0) == 0 && klogs == 1, "a refusal is logged once");
+    CHECK(kalloc_pages_try(1, 0) == 0 && klogs == 1, "and not by the quiet form");
+    give_singles(n);
+}
+
+/** A page taken with a sixteenth of the region left asks for a look, whoever
+ * takes it, and one taken before asks for none. */
+static void watch_rows(void)
+{
+    uint32_t pages = KVA_HEAP_SIZE / PAGE_SIZE, most = pages - RESERVE_PAGES - 3u - pages / 16u;
+    void *run, *one, *contig, *cached;
+
+    kheap_init(KVA_HEAP_SIZE);
+    watch_asks = 0;
+    run = kalloc_pages(most, 0);
+    CHECK(run != 0 && kheap_lacks(KHEAP_LOW_SHARE) == 0 && watch_asks == 0,
+          "a heap with a sixteenth of its region left asks for no look");
+    one = kalloc_pages(1, 0);
+    CHECK(one != 0 && watch_asks == 1, "a page past that asks for one");
+    contig = kalloc_contig(1, 0);
+    CHECK(contig != 0 && watch_asks == 2, "and so does one of consecutive frames");
+    cached = kalloc_cache_page();
+    CHECK(cached != 0 && watch_asks == 3, "and one for the buffer cache");
+    kfree_pages(cached, 1);
+    kfree_pages(contig, 1);
+    kfree_pages(one, 1);
+    settle();
+    one = kalloc_pages(1, 0);
+    CHECK(one != 0 && watch_asks == 4, "and the next once they are given back");
+    kfree_pages(one, 1);
+    kfree_pages(run, most);
+    settle();
+    CHECK(watch_asks == 4, "a page given back asks for none");
+}
+
 #define MASS_BLOCKS 240000u
 
 /** Free every other block first, so many pages have free blocks when the
@@ -884,14 +936,7 @@ int main(int argc, char **argv)
     give_singles(n);
     CHECK(frames_out == 0, "and every frame went back after the large object");
 
-    /* A refusal is logged by `kalloc_pages` and not by `kalloc_pages_try`. */
-    kheap_init(SMALL_REGION);
-    n = take_singles();
-    klogs = 0;
-    CHECK(kalloc_pages(1, 0) == 0 && klogs == 1, "a refusal is logged once");
-    CHECK(kalloc_pages_try(1, 0) == 0 && klogs == 1, "and not by the quiet form");
-    give_singles(n);
-
+    refusal_rows();
     room_rows();
 
     /* A shortage of frames inside a reserve run gives the run back. */
@@ -918,6 +963,7 @@ int main(int argc, char **argv)
     ends_rows();
     size_rows();
     region_rows();
+    watch_rows();
     class_rows();
     if (fails == 0) {
         printf("kheap_hosttest: PASS\n");

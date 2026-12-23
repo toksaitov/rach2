@@ -495,6 +495,12 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
+/** 1: the test has no interrupt flag, and nothing turns interrupts on. */
+int kirq_enabled(void)
+{
+    return 1;
+}
+
 /** Print nothing. */
 void klog(int level, const char *subsystem, const char *format, ...)
 {
@@ -749,6 +755,13 @@ int mem_would_take(int user_page)
 
 /** Nothing: no rule of a sustained stall runs here. */
 void mem_frames_ran_out(void)
+{}
+
+/* 0: no frame taken calls the watch. */
+volatile uint32_t mem_watch_below;
+
+/** Nothing: no watch looks at the free count. */
+void mem_watch_low(void)
 {}
 
 /** The min watermark, 0 but in the row that makes memory short, so that the

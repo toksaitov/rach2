@@ -3371,6 +3371,32 @@ unsigned int sched_nr_runnable(void)
     return n;
 }
 
+void sched_each_active(void (*fn)(process_t *p))
+{
+    struct sched_entity *se;
+    process_t *p;
+    uint32_t flags;
+    int c;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        if (!cpu_table[c].online) {
+            continue;
+        }
+        flags = spin_lock_irqsave(&sched_lock);
+        for (se = fair_rqs[c].cfs_tasks; se; se = se->tasks_next) {
+            fn(fair_task_of(se));
+        }
+        for (p = run_queues[c].head; p; p = p->ready_next) {
+            fn(p);
+        }
+        p = cpu_table[c].current;
+        if (p && p != cpu_table[c].idle && !sched_fair_class(p)) {
+            fn(p);
+        }
+        spin_unlock_irqrestore(&sched_lock, flags);
+    }
+}
+
 void sched_task_counts(uint32_t *active, uint32_t *total)
 {
     const process_t *p;
@@ -3413,27 +3439,24 @@ static uint32_t sched_load_power(uint32_t decay, uint32_t n)
  * up while the count is above it. Linux counts the uninterruptible sleepers
  * as well, and this kernel does not. The products are taken in 64 bits,
  * since 4096 processes in fixed point times a decay pass 32. The period is
- * measured by the tick count, since a boot processor's tick that found the
- * big lock held ends without calling this, and the next counts its ticks:
- * a sample made late keeps the period's phase, and the samples a long gap
- * passed over are folded at once with the decay to their power, as Linux's
- * `calc_global_nohz` and `calc_load_n` fold them.
+ * measured by the tick count: a sample made late keeps the period's phase,
+ * and the samples a long gap passed over are folded at once with the decay to
+ * their power, as Linux's `calc_global_nohz` and `calc_load_n` fold them.
  */
-void sched_load_tick(void)
+uint32_t sched_load_tick(void)
 {
-    uint32_t active, total, now = (uint32_t)kernel_ticks, passed = now - load_tick, n;
+    uint32_t active, now = (uint32_t)kernel_ticks, passed = now - load_tick, n;
     int i;
 
     load_tick = now;
     if (passed < load_wait) {
         load_wait -= passed;
-        return;
+        return load_wait;
     }
     passed -= load_wait;
     n = 1u + passed / LOAD_FREQ;
     load_wait = LOAD_FREQ - passed % LOAD_FREQ;
-    sched_task_counts(&active, &total);
-    active *= LOAD_ONE;
+    active = sched_nr_runnable() * LOAD_ONE;
     for (i = 0; i < 3; i++) {
         uint32_t decay = n == 1u ? load_decay[i] : sched_load_power(load_decay[i], n);
         uint64_t next = (uint64_t)load_avg[i] * decay + (uint64_t)active * (LOAD_ONE - decay);
@@ -3443,6 +3466,7 @@ void sched_load_tick(void)
         }
         load_avg[i] = (uint32_t)(next >> SCHED_LOAD_SHIFT);
     }
+    return load_wait;
 }
 
 void sched_loadavg(uint32_t avg[3])
@@ -3453,15 +3477,6 @@ void sched_loadavg(uint32_t avg[3])
     avg[1] = load_avg[1];
     avg[2] = load_avg[2];
     kirq_restore(flags);
-}
-
-/** Return the next load sample's deadline for the stopped idle tick. */
-uint32_t sched_load_idle_ticks(void)
-{
-    uint32_t passed = (uint32_t)kernel_ticks - load_tick;
-    uint32_t wait = passed >= load_wait ? 1u : load_wait - passed;
-
-    return wait < TICK_HZ ? wait : TICK_HZ;
 }
 
 /** Stop the idle task's tick immediately before a halt, and leave the
@@ -3666,8 +3681,8 @@ static void idle_halt(int stop_tick)
  * while the processor is still marked idle.
  * The drain needs the big lock: a caller without it, the idle task, tries
  * the lock, and when another processor holds it leaves the backlog to that
- * holder, whose call's exit drains it, or to the next tick that has the
- * lock, and halts.
+ * holder, whose call's exit drains it, or to the backlog's timer
+ * (network/ip/ip.c), and halts.
  * Those datagrams are this machine's own, a delivery can be what makes a
  * process runnable, and nothing else is going to run to deliver them. A
  * call that sleeps inside, a blocking connect or a send that waits for the

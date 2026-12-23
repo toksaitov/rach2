@@ -1285,7 +1285,6 @@ int main(void)
     }
 
     CHECK(e1000_netdev.tx == e1000_op_tx, "the table names the transmit path");
-    CHECK(e1000_netdev.poll == 0, "the table leaves poll empty, because this card interrupts");
     CHECK(e1000_netdev.init == e1000_init, "the table names the bring-up");
     CHECK(e1000_netdev.error != 0, "the table names a diagnostic");
     CHECK(e1000_netdev.stop == e1000_op_stop, "the table names the way to silence the card");

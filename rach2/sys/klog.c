@@ -41,6 +41,7 @@
 
 #include "klog.h"
 
+#include "bkltimer.h"
 #include "kio.h"
 #include "serial.h"
 #include "arch/arch.h"
@@ -647,17 +648,24 @@ static int progress_shown;
  *
  * The bar goes on after init: each NOTICE or INFO record and each line to
  * the console is a step, from the first record, and QUIET_STEPS fill it, some
- * more than an ordinary boot takes up to its login window (500 in QEMU). The
- * tick draws it (`klog_quiet_tick`).
+ * more than an ordinary boot takes up to its login window (500 in QEMU). A
+ * timer draws it every QUIET_DRAW_MS while the screen is held (`quiet_run`),
+ * and an end asked for waits no longer than that.
  */
 #define QUIET_STALL_MS 5000u
 #define QUIET_BUSY_MS  100u
 #define QUIET_STEPS    1000u
+#define QUIET_DRAW_MS  40u
 
 /* Whether the screen is held for the quiet boot. */
 static volatile int quiet_on;
 
-/* Why the next tick is to end the quiet boot (`klog_quiet_ask`), or NULL. */
+static void quiet_run(void);
+
+/* Runs every QUIET_DRAW_MS while the screen is held for the quiet boot. */
+static struct bkl_timer quiet_timer = BKL_TIMER_INIT(quiet_run, BKL_TICK_CONSOLE);
+
+/* Why the timer is to end the quiet boot (`klog_quiet_ask`), or NULL. */
 static const char *volatile quiet_asked;
 
 /* The low half of `kernel_ticks` at the last record, step, console byte or
@@ -667,7 +675,7 @@ static volatile uint32_t quiet_seen;
 /* The steps the quiet boot's bar has counted. */
 static volatile unsigned int quiet_steps;
 
-/* The low half of `kernel_ticks`, and `sched_busy_ticks`, when the tick last
+/* The low half of `kernel_ticks`, and `sched_busy_ticks`, when the timer last
  * looked at the processors' time. */
 static uint32_t quiet_looked;
 static uint64_t quiet_busy;
@@ -1440,6 +1448,11 @@ int klog_kept(void)
     return defer_head != defer_tail;
 }
 
+int klog_owed(void)
+{
+    return klog_kept() || net_owed_len != 0;
+}
+
 int klog_inside(void)
 {
     return klog_users != 0u;
@@ -1872,6 +1885,7 @@ void klog_quiet_begin(void)
     textcon_hold_screen();
     progress_drawn = PROGRESS_REDRAW;
     console_unlock(flags);
+    bkl_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
 }
 
 int klog_quiet(void)
@@ -1884,8 +1898,8 @@ int klog_quiet(void)
  * boot against QUIET_STEPS, and end the progress line, which the history
  * does not hold, so that a boot shown before init shows its records as lines
  * from then on. Wait for the console's lock unless `try_only`, when a lock
- * another processor holds leaves the screen held for the next tick to try
- * again.
+ * another processor holds leaves the screen held for the timer's next run to
+ * try again.
  */
 static void quiet_show(const char *why, int try_only)
 {
@@ -1922,10 +1936,14 @@ void klog_quiet_ask(const char *why)
 {
     if (quiet_on) {
         quiet_asked = why;
+        bkl_timer_in(&quiet_timer, 1);
     }
 }
 
-void klog_quiet_tick(void)
+/** End the quiet boot when it was asked to, or when it has seen no record,
+ * step, console byte or busy second for 5 seconds; otherwise draw its bar
+ * as far as its steps have come, when the console's lock is free. */
+static void quiet_step(void)
 {
     uint32_t now = (uint32_t)kernel_ticks, flags;
     uint64_t busy;
@@ -1957,6 +1975,15 @@ void klog_quiet_tick(void)
             progress_draw(cells);
         }
         console_unlock(flags);
+    }
+}
+
+/** The function of `quiet_timer`. */
+static void quiet_run(void)
+{
+    quiet_step();
+    if (quiet_on) {
+        bkl_timer_in(&quiet_timer, MS_TO_TICKS(QUIET_DRAW_MS));
     }
 }
 

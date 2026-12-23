@@ -7,7 +7,6 @@
 #include "i915_reg.h"
 
 #include "../../cmdline.h"
-#include "../../idle_timer.h"
 #include "../../irq.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
@@ -102,38 +101,6 @@ static void i915_irq_handler(isr_params_t *params)
         i915->irq.inflight--;
         spin_unlock_irqrestore(&i915_devices_lock, flags);
     }
-}
-
-void i915_tick(void)
-{
-    uint32_t flags = spin_lock_irqsave(&i915_devices_lock);
-    unsigned i;
-
-    for (i = 0; i < sizeof(i915_devices) / sizeof(i915_devices[0]); i++) {
-        if (i915_devices[i]) {
-            i915_uncore_tick(i915_devices[i]);
-        }
-    }
-    spin_unlock_irqrestore(&i915_devices_lock, flags);
-}
-
-/** Return the next service deadline for the stopped idle tick: the
- * earliest of the devices' forcewake release timers. */
-uint32_t i915_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ, next, flags = spin_lock_irqsave(&i915_devices_lock);
-    unsigned i;
-
-    for (i = 0; i < sizeof(i915_devices) / sizeof(i915_devices[0]); i++) {
-        if (i915_devices[i]) {
-            next = i915_uncore_idle_ticks(i915_devices[i]);
-            if (next < wait) {
-                wait = next;
-            }
-        }
-    }
-    spin_unlock_irqrestore(&i915_devices_lock, flags);
-    return wait;
 }
 
 void i915_irq_sync(struct drm_i915_private *i915)
@@ -442,12 +409,11 @@ static void i915_registered(struct drm_i915_private *i915)
 
 /**
  * Undo a bind that failed before its registration, in reverse, as Linux's
- * i915_driver_probe unwinds: forcewake's release timer, which no tick
- * serves for a device outside the table, the aperture's windows, the GTT,
- * the display power well's reference, the GTT's mapping, the VBT and the
- * OpRegion; put the command word back to `command`, give back the
- * kernel's claim on the function when the bind took it (`claimed`), and
- * free the record. The registers' mapping is the caller's.
+ * i915_driver_probe unwinds: forcewake and its release timer, the
+ * aperture's windows, the GTT, the display power well's reference, the
+ * GTT's mapping, the VBT and the OpRegion; put the command word back to
+ * `command`, give back the kernel's claim on the function when the bind took
+ * it (`claimed`), and free the record. The registers' mapping is the caller's.
  */
 static void bind_unwind(struct drm_i915_private *i915, uint16_t command, int claimed)
 {

@@ -1,5 +1,4 @@
 /* Intel TCO version 2 watchdog and Linux's /dev/watchdog interface. */
-#include "../../idle_timer.h"
 #include "itco.h"
 #include "../../lib/kint.h"
 #include "../../lib/kerrno.h"
@@ -31,8 +30,7 @@
 #define ITCO_DEFAULT_TIMEOUT 30
 
 /* All callbacks are synchronous and do not sleep; the big lock serializes
- * the device, and the tick's half of the feed (`itco_feed_tick`) reads only
- * words that one store changes. The host test supplies the same boundary
+ * the device and the feed's timer. The host test supplies the same boundary
  * over a TCO model. */
 struct itco {
     uint16_t (*rd)(void *ctx, unsigned reg);
@@ -51,13 +49,14 @@ struct itco {
     int boot_feed;      /* the kernel feeds a running timer no program holds:
                            Linux's watchdog.handle_boot_enabled */
     uint32_t hz;        /* countdown units a second */
-    uint32_t feed_left; /* units before the next feed tick */
+    uint32_t feed_left; /* units before the next feed, which is due once more
+                           than these have passed */
     int open_limited;   /* a program must open before open_left expires */
     uint32_t open_left; /* Linux's open_deadline, counted down */
-    /* the tick leaves each feed to the thread watchdogd: set while the
+    /* the timer leaves each feed to the thread watchdogd: set while the
      * thread exists and the scheduler runs it */
     int threaded;
-    volatile int feed_due; /* set by the tick, cleared by `itco_feed_work` */
+    volatile int feed_due; /* set by the timer, cleared by `itco_feed_work` */
     /* TCO1_STS and TCO2_STS as the attach found them, before it cleared
      * them; logged at boot */
     uint16_t boot_sts1, boot_sts2;
@@ -214,10 +213,10 @@ static int itco_feeding(const struct itco *t)
  * passes, the last one a timeout before the deadline. A feed that falls due
  * is left to `itco_feed_work` in the thread watchdogd, as the hrtimer
  * queues watchdog_ping_work on the kthread worker of that name, so that a
- * kernel whose tick runs but whose threads no longer do is reset too; while
+ * kernel whose timers run but whose threads no longer do is reset too; while
  * `threaded` is clear, during boot and in the kernel debug shell, where
- * the scheduler runs no thread, the tick feeds the timer itself. From the
- * boot processor's tick, with interrupts off.
+ * the scheduler runs no thread, this feeds the timer itself. From the feed's
+ * timer, with interrupts off.
  */
 static void itco_feed_tick(struct itco *t, uint32_t passed)
 {
@@ -249,7 +248,23 @@ static void itco_feed_tick(struct itco *t, uint32_t passed)
     }
 }
 
-/** The feed the tick left due, as watchdog_ping_work does it (Linux 6.12,
+/** The units of the countdown, one at the least, from `passed` past its last
+ * advance until it next has something to do, a feed or the open deadline; 0
+ * for nothing, when the kernel's feed is not for `t`. */
+static uint32_t itco_feed_wait(const struct itco *t, uint32_t passed)
+{
+    uint32_t wait = t->feed_left + 1u;
+
+    if (!itco_feeding(t)) {
+        return 0;
+    }
+    if (t->open_limited && t->open_left < wait) {
+        wait = t->open_left;
+    }
+    return passed < wait ? wait - passed : 1u;
+}
+
+/** The feed the timer left due, as watchdog_ping_work does it (Linux 6.12,
  * watchdog_dev.c:217 to 227): the timer is fed only if the kernel's feed is
  * still for it, since a program may have opened the device meanwhile. In
  * watchdogd, under the big lock. */
@@ -322,6 +337,7 @@ static int itco_status(struct itco *t)
 #ifndef RACH2_HOSTTEST
 #include "board.h"
 #include "portio.h"
+#include "../../bkltimer.h"
 #include "../../fs/devfs.h"
 #include "../../fs/file.h"
 #include "../../mm/paging.h"
@@ -333,6 +349,7 @@ static int itco_status(struct itco *t)
 #include "../../lib/kstd.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
+#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
 #include "../arch.h"
@@ -342,9 +359,15 @@ static uint32_t feed_seen; /* kernel_ticks at the last countdown advance */
 static uint16_t tco_base;
 static uintptr_t gcs_address;
 static int registered;
-/* watchdogd, which sleeps on `feed_wq` until the tick leaves it a feed */
+/* watchdogd, which sleeps on `feed_wq` until the timer leaves it a feed */
 static process_t *feeder;
 static wait_queue_t feed_wq;
+
+static void itco_feed_run(void);
+
+/* The feed's timer: started while the kernel feeds, and so never again once a
+ * program has opened the device. */
+static struct bkl_timer feed_timer = BKL_TIMER_INIT(itco_feed_run, BKL_TICK_PLATFORM);
 
 /** Read a TCO word at `reg` in the validated I/O window. */
 static uint16_t itco_rd(void *ctx, unsigned reg)
@@ -616,6 +639,20 @@ static void itco_boot_log(const struct itco *t)
              : "");
 }
 
+/** Start the feed's timer for the countdown's next feed or for the open
+ * deadline, if the kernel feeds a registered watchdog. Under the big lock. */
+static void itco_feed_next(void)
+{
+    uint32_t wait;
+
+    if (registered) {
+        wait = itco_feed_wait(&watchdog, (uint32_t)kernel_ticks - feed_seen);
+        if (wait != 0) {
+            bkl_timer_in(&feed_timer, wait);
+        }
+    }
+}
+
 void itco_init(void)
 {
     uint32_t rcba = board_rcba();
@@ -657,6 +694,7 @@ void itco_init(void)
     if (arm && itco_boot_arm(&watchdog) != 0) {
         klog(KLOG_WARN, "watchdog", "refused: rach2.itco.arm: the timer would not start");
     }
+    itco_feed_next();
     klog(KLOG_INFO, "watchdog", "ready: TCO version 2 at %X, %s, heartbeat %d s, nowayout %d",
          tco_base,
          !watchdog.hw_running ? "halted"
@@ -665,14 +703,14 @@ void itco_init(void)
          watchdog.timeout, watchdog.nowayout);
 }
 
-/** Whether the tick left watchdogd a feed; the condition of its wait. */
+/** Whether the timer left watchdogd a feed; the condition of its wait. */
 static int feed_waiting(void *arg)
 {
     (void)arg;
     return watchdog.feed_due;
 }
 
-/** The thread watchdogd: sleep until the tick leaves a feed, then do it,
+/** The thread watchdogd: sleep until the timer leaves a feed, then do it,
  * holding the big lock as kernel code does. The tick's switch waits for its
  * next sleep (`no_tick_switch`), so a feed runs whole under the big lock,
  * and an open never finds one half done. */
@@ -722,20 +760,23 @@ void itco_thread_start(void)
     klog(KLOG_DEBUG, "watchdog", "worker: watchdogd is pid %d", (int)p->pid);
 }
 
-void itco_tick(void)
+/** Count down to the next feed of a running timer that no program holds,
+ * every half timeout, as Linux's watchdog core does before user space takes
+ * over, and wake watchdogd to do it; during boot and in the kernel debug
+ * shell, where the scheduler runs no thread, feed it here. The function of
+ * `feed_timer`. */
+static void itco_feed_run(void)
 {
-    int was;
+    int was = watchdog.feed_due;
     uint32_t now = (uint32_t)kernel_ticks, passed = now - feed_seen;
 
     feed_seen = now;
-    if (registered) {
-        was = watchdog.feed_due;
-        watchdog.threaded = feeder != NULL && sched_is_enabled();
-        itco_feed_tick(&watchdog, passed);
-        if (!was && watchdog.feed_due) {
-            wq_wake_all(&feed_wq);
-        }
+    watchdog.threaded = feeder != NULL && sched_is_enabled();
+    itco_feed_tick(&watchdog, passed);
+    if (!was && watchdog.feed_due) {
+        wq_wake_all(&feed_wq);
     }
+    itco_feed_next();
 }
 
 void itco_shutdown(void)
@@ -743,23 +784,7 @@ void itco_shutdown(void)
     if (registered) {
         itco_stop(&watchdog);
         watchdog.running = 0;
+        itco_feed_next(); /* a timer that would not halt is fed to the end */
     }
 }
 #endif
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t itco_idle_ticks(void)
-{
-    uint32_t elapsed = (uint32_t)kernel_ticks - feed_seen;
-    uint32_t wait;
-
-    if (!registered || !itco_feeding(&watchdog)) {
-        return TICK_HZ;
-    }
-    wait = watchdog.feed_left + 1u;
-    if (watchdog.open_limited && watchdog.open_left < wait) {
-        wait = watchdog.open_left;
-    }
-    wait = elapsed < wait ? wait - elapsed : 1u;
-    return wait < TICK_HZ ? wait : TICK_HZ;
-}

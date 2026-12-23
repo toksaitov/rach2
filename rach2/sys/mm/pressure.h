@@ -63,11 +63,11 @@
 
 /* Why a victim is chosen, or an allocation refused when none may be, as the
  * kernel log names it and /proc/vmstat counts it. */
-#define OOM_STALL       0 /* "stall": a sustained stall (`mem_tick`) */
+#define OOM_STALL       0 /* "stall": a sustained stall (`mem_watch_low`) */
 #define OOM_NO_PROGRESS 1 /* "no progress": reclaims gave nothing (`mem_balance`) */
 #define OOM_EXHAUSTED   2 /* "out of memory": a fault found no frame left */
 #define OOM_MEMORY_MAX  3 /* "memory.max": a group's limit (`mem_charge_ops`) */
-#define OOM_SWAP        4 /* "swap": swap nearly full, memory short (`mem_tick`) */
+#define OOM_SWAP        4 /* "swap": swap nearly full, memory short (`mem_watch_low`) */
 #define OOM_REASONS     5
 
 struct process;
@@ -104,7 +104,7 @@ void mem_start(void);
  * a fault a group's memory.max refused ends a victim inside the group
  * (`mem_charge_ops`); another reclaims a batch, waiting a tick for kswapd
  * when that gave nothing, and ends a victim anywhere when the stall has
- * lasted (`mem_tick`), or once reclaim has made no progress for a second
+ * lasted (`mem_watch_low`), or once reclaim has made no progress for a second
  * with no frame left and no pages being written to swap
  * (`swap_writeback_wait`), whose writes free frames. The instruction
  * retries after reclaim, while the writes go on, or while a victim exits. */
@@ -142,9 +142,22 @@ size_t mem_wmark_min(void);
 size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
 
+/* The free count below which a frame taken calls `mem_watch_low`: 0 while the
+ * watch looks at every tick already, and nothing need call it. */
+extern volatile uint32_t mem_watch_below;
+
 /**
- * Wake kswapd from the tick if the free count is below the low watermark,
- * for an allocation that passed no `mem_short`, and judge the rule of a
+ * Have the watch over the free count look at the next tick, since a frame was
+ * taken with fewer than `mem_watch_below` free, or the kernel heap took a page
+ * with less than one in KHEAP_LOW_SHARE of its region left (kheap.c), whose
+ * room the free count says nothing of. The watch has a timer of its own
+ * (pressure.c, `watch_run`), which looks once a second while memory is
+ * plentiful, at every tick from here until the free count is back at the high
+ * watermark, and ten times a second while the heap alone is short. Any
+ * context, under the frames' lock or the heap's.
+ *
+ * It wakes kswapd if the free count is below the low watermark,
+ * for an allocation that passed no `mem_short`, and judges the rule of a
  * sustained stall, as systemd-oomd judges a unit's memory pressure with
  * Fedora's limit of 50% for 20 s: once memory's full pressure over ten
  * seconds (`psi_mem_full_avg10`) has stood at 50% or more for 20 s, with
@@ -154,9 +167,9 @@ size_t mem_wmark_high(void);
  * and _file, `lru_counts`) or a second under the min watermark with nothing
  * sent to swap, and over the 20 s read back at a 256th of memory at
  * least or left with such a second within every 10 s, a victim is due, and
- * kswapd or the next caller of `mem_balance` ends it. The big lock is held.
+ * kswapd or the next caller of `mem_balance` ends it.
  */
-void mem_tick(void);
+void mem_watch_low(void);
 
 /**
  * Whether a frame may be taken now: 1 unless the caller acts for a process
@@ -281,7 +294,7 @@ uint32_t mem_reclaim_room(size_t frames);
 /**
  * For the callers about to allocate, fork, exec, mmap, brk and the backing
  * of a user page: end the victim of a sustained stall when one is due
- * (`mem_tick`); below the low watermark, wake kswapd; below the min one,
+ * (`mem_watch_low`); below the low watermark, wake kswapd; below the min one,
  * reclaim a batch of frames first, waiting a tick for kswapd when that gave
  * nothing, and choose a victim when such reclaims have made no progress
  * sixteen times in a row over a second. With the big lock held and no

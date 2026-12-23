@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * The rows: no device without `rach2.vkms`; a device with Linux's objects,
  * a primary and a cursor plane of five formats with rotation, a CRTC with
@@ -18,9 +19,9 @@
  * whole (76-12.4). A mode set at 640x480 with the cursor over the primary
  * plane, composed with the cursor's opaque, clear and half-covered pixels
  * blended, the CRC equal to the test's own of the frame it expects
- * (76-12.1). Vblanks from the tick at the mode's rate over the model's
+ * (76-12.1). Vblanks from the timer at the mode's rate over the model's
  * clock, none before their time, each stamped with the end of its frame
- * however late its tick, the next deadline published, a tick that comes
+ * however late it runs, the timer started for the next, a run that comes
  * frames late counting them all at once with the latest's time and sending
  * an event asked for meanwhile at that time, and the timer off five seconds
  * after the last holder (76-12.2).
@@ -40,7 +41,6 @@
 
 #define KMS_MODEL_DEVICES
 #define KMS_MODEL_KERNEL
-#define KMS_MODEL_TIMER
 #include "drm_kms_model.c"
 #include "drm/vkms.c"
 
@@ -54,15 +54,6 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
 }
 
 extern int strncmp(const char *a, const char *b, unsigned long n);
-
-/* The fine service deadline vkms last published, in monotonic ns. */
-static int64_t wake_at_ns;
-
-/** Keep the deadline, which the rows compare with the timer's. */
-void timer_service_wake_at(int64_t ns)
-{
-    wake_at_ns = ns;
-}
 
 /* ---- the kernel around the driver ---- */
 
@@ -356,7 +347,7 @@ static struct drm_mode_config *mc;
 static struct drm_plane *primary, *cursor;
 static int64_t period;
 
-/** The clock to the next vblank, a millisecond at a time, the tick at
+/** The clock to the next vblank, a millisecond at a time, the timers run at
  * each. */
 static void frame(void)
 {
@@ -365,19 +356,19 @@ static void frame(void)
 
     for (i = 0; i < 1000 && v->crtc.vblank.count == count; i++) {
         model_now_ns += 1000000;
-        vkms_tick();
+        (void)hrtimers_pass();
     }
 }
 
-/** A sleep: the clock runs a millisecond at a time, ticking, until the
- * wait's condition holds. */
+/** A sleep: the clock runs a millisecond at a time, the timers with it, until
+ * the wait's condition holds. */
 static void wait_hook(wq_cond_fn cond, void *arg)
 {
     int i;
 
     for (i = 0; i < 100000 && !cond(arg); i++) {
         model_now_ns += 1000000;
-        vkms_tick();
+        (void)hrtimers_pass();
     }
 }
 
@@ -832,30 +823,34 @@ static void row_vblank(void)
 
     CHECK(period == 16683217, "a frame of 640x480 at 25.175 MHz: 800 by 525 pixels");
     CHECK(v->timer_on && drm_crtc_vblank_get(&v->crtc) == 0, "the timer runs; a hold taken");
+    vkms_disable_vblank(&v->crtc);
+    CHECK(model_timer_at(&v->timer) == 0, "the vblanks off: the timer stopped");
+    CHECK(vkms_enable_vblank(&v->crtc) == 0 && model_timer_at(&v->timer) == model_now_ns + period,
+          "and on: started for a frame from now");
     count = v->crtc.vblank.count;
     start = model_now_ns;
     next = v->next_ns;
     model_now_ns = next - 1;
-    vkms_tick();
+    (void)hrtimers_pass();
     CHECK(v->crtc.vblank.count == count, "none a nanosecond early");
     model_now_ns = next;
-    vkms_tick();
+    (void)hrtimers_pass();
     CHECK(v->crtc.vblank.count == count + 1 && v->next_ns == next + period, "one at its time");
-    CHECK(v->crtc.vblank.time_ns == next && wake_at_ns == v->next_ns,
-          "stamped with its frame's end; the next deadline published");
+    CHECK(v->crtc.vblank.time_ns == next && model_timer_at(&v->timer) == v->next_ns,
+          "stamped with its frame's end; the timer started for the next");
     count = v->crtc.vblank.count;
     start = model_now_ns;
     for (i = 0; i < 1000; i++) {
         model_now_ns += 1000000;
-        vkms_tick();
+        (void)hrtimers_pass();
     }
     CHECK(v->crtc.vblank.count == count + (uint64_t)((model_now_ns - start) / period),
-          "a second of ticks: one vblank each frame");
+          "a second: one vblank each frame");
     next = v->next_ns;
     model_now_ns = next + 3000000;
-    vkms_tick();
-    CHECK(v->crtc.vblank.time_ns == next && wake_at_ns == next + period,
-          "a tick 3 ms late: the vblank stamped with its frame's end, not the tick's time");
+    (void)hrtimers_pass();
+    CHECK(v->crtc.vblank.time_ns == next && model_timer_at(&v->timer) == next + period,
+          "a run 3 ms late: the vblank stamped with its frame's end, not the run's time");
     count = v->crtc.vblank.count;
     next = v->next_ns;
     model_now_ns = next + period / 2;
@@ -864,10 +859,10 @@ static void row_vblank(void)
           "an event asked for half a frame after a vblank not yet served");
     asked = model_now_ns;
     model_now_ns = next + 9 * period + 1000;
-    vkms_tick();
+    (void)hrtimers_pass();
     CHECK(v->crtc.vblank.count == count + 10 && v->overruns == 1 &&
               v->next_ns == next + 10 * period && v->crtc.vblank.time_ns == next + 9 * period,
-          "a tick nine frames late: ten counted at once, stamped with the latest, on the grid");
+          "a run nine frames late: ten counted at once, stamped with the latest, on the grid");
     CHECK(nsent == 1 && sent[0].sequence == (uint32_t)v->crtc.vblank.count &&
               (int64_t)sent[0].tv_sec * 1000000000ll + (int64_t)sent[0].tv_usec * 1000 ==
                   (next + 9 * period) / 1000 * 1000 &&
@@ -876,20 +871,21 @@ static void row_vblank(void)
     count = v->crtc.vblank.count;
     next = v->next_ns;
     model_now_ns += 1000000000ll;
-    vkms_tick();
+    (void)hrtimers_pass();
     n = (model_now_ns - next) / period + 1;
     CHECK(v->crtc.vblank.count == count + (uint64_t)n && v->overruns == 2 &&
               v->next_ns == next + n * period && v->next_ns > model_now_ns,
-          "a tick a second late: every frame gone counted, the timer on its grid");
+          "a run a second late: every frame gone counted, the timer on its grid");
     drain();
     drm_crtc_vblank_put(&v->crtc);
     drm_crtc_crc_release(&v->crtc);
     CHECK(!v->composer_enabled && !v->composer_hold, "crc/data closed: the composer off");
     for (i = 0; i < 6000 && v->timer_on; i++) {
         model_now_ns += 1000000;
-        vkms_tick();
+        (void)hrtimers_pass();
     }
-    CHECK(!v->timer_on && i >= 5000, "the timer off five seconds after the last holder");
+    CHECK(!v->timer_on && i >= 5000 && model_timer_at(&v->timer) == 0,
+          "the timer off five seconds after the last holder");
 }
 
 /* ---- 76-12.3: CRCs ---- */

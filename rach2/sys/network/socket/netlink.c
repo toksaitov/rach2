@@ -5,7 +5,7 @@
  * caches and the sockets.
  */
 
-#include "../../idle_timer.h"
+#include "../../bkltimer.h"
 #include "netlink.h"
 #include "sockfilter.h"
 #include "genetlink.h"
@@ -27,6 +27,7 @@
 #include "../../mm/kheap.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
+#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 #include "../../timer.h"
 
@@ -1683,7 +1684,7 @@ static void route6_dump(struct nl_build *b, uint32_t table)
  * The notifications of links, addresses and routes. The state they are made
  * from, each interface's flags and link, its IPv4 and IPv6 addresses and the
  * two route tables, is compared with what it was at the last comparison,
- * ten times a second (`netlink_tick`) and after each change a request makes,
+ * ten times a second (`watch_run`) and after each change a request makes,
  * and each difference goes to its group: a link whose flags, link state or
  * MTU changed, an address or route that went or came, and an IPv6 address whose
  * state or lifetimes changed, as Linux announces one when its duplicate
@@ -1735,7 +1736,11 @@ struct watch_state {
 static struct watch_state watch_buf[2];
 static int watch_cur;
 static int watching;
-static uint32_t watch_next;
+
+/* The time of the next comparison, ten a second while a socket listens. */
+static void watch_run(void);
+static struct bkl_timer watch_timer = BKL_TIMER_INIT(watch_run, BKL_TICK_NETLINK);
+static int watch_timed; /* whether it is started; under net_lock */
 static struct nl_build watch_b;
 
 /** The interface of index `index`, of any namespace's caller, since the
@@ -2031,39 +2036,40 @@ static void watch_compare(const struct watch_state *was, const struct watch_stat
  * not started. The caller holds net_lock. */
 static void watch_start(void)
 {
-    if (!watching && listening()) {
+    if (!listening()) {
+        return;
+    }
+    if (!watching) {
         watching = watch_take(&watch_buf[watch_cur]);
+    }
+    if (!watch_timed) {
+        watch_timed = 1;
+        bkl_timer_in(&watch_timer, MS_TO_TICKS(100));
     }
 }
 
-/** Compare the state now with the last, and send the differences; stop
- * the watch while nobody listens. The caller holds net_lock. */
+/** Compare the state now with the last, send the differences and wait for
+ * the next time; stop the watch while nobody listens, until `watch_start`.
+ * The timer runs it, and a request that changed something. The caller holds
+ * net_lock. */
 static void watch_run(void)
 {
+    int was;
+
+    watch_timed = 0;
     if (!listening()) {
         watch_free(&watch_buf[0]);
         watch_free(&watch_buf[1]);
         watching = 0;
         return;
     }
-    if (!watching) {
-        watch_start();
+    was = watching;
+    watch_start();
+    if (!was || !watch_take(&watch_buf[!watch_cur])) {
         return;
     }
-    if (!watch_take(&watch_buf[!watch_cur]))
-        return;
     watch_compare(&watch_buf[watch_cur], &watch_buf[!watch_cur]);
     watch_cur = !watch_cur;
-}
-
-void netlink_tick(void)
-{
-    if ((int32_t)((uint32_t)kernel_ticks - watch_next) < 0) {
-        return;
-    }
-    watch_next = (uint32_t)kernel_ticks + MS_TO_TICKS(100);
-    netconf_expire_addresses(tick_count());
-    watch_run();
 }
 
 void netlink_nd_useropt(const struct netdev *nd, const uint8_t *src, const uint8_t *opt,
@@ -2873,6 +2879,7 @@ static void update_addr6(struct netdev *nd, struct netdev_addr6 *held,
         next.metric = opts->metric;
     route6_address_update(nd, replace ? held : 0, &next);
     *held = next;
+    nd6_by_count(0);
 }
 
 /** Change the IPv6 address selected by its local address and, on deletion,
@@ -2937,7 +2944,8 @@ static int32_t ns_addr_change(struct netdev *nd, uint32_t ip, uint32_t prefix, u
     return 0;
 }
 
-/** Set creation attributes on insertion and renew the address's lifetimes. */
+/** Set creation attributes on insertion, renew the address's lifetimes and
+ * have the timer of the lifetimes look at them. */
 static void set_addr4_options(struct netdev *nd, int slot, const uint8_t *req, uint32_t body,
                               const uint8_t *ci, int fresh)
 {
@@ -2959,6 +2967,9 @@ static void set_addr4_options(struct netdev *nd, int slot, const uint8_t *req, u
     opts->preferred_until =
         preferred == NETDEV_LIFETIME_FOREVER ? 0 : now + (uint64_t)preferred * TICK_HZ;
     opts->deprecated = !preferred;
+    if (opts->valid_until || opts->preferred_until) {
+        netconf_lifetimes_start();
+    }
     at = req_attr(req, body, 8, IFA_PROTO, &len);
     opts->proto = at && len == 1 ? *at : 0;
     at = req_attr(req, body, 8, IFA_RT_PRIORITY, &len);
@@ -4339,15 +4350,4 @@ void netlink_note_recv(struct socket *sock, uint32_t len)
     if (st && len > st->max_recv) {
         st->max_recv = len;
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t netlink_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ;
-
-    if (listening()) {
-        IDLE_TIMER_MIN(wait, watch_next, (uint32_t)kernel_ticks);
-    }
-    return wait;
 }

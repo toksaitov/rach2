@@ -225,9 +225,6 @@ int nd6_prefer_temp(const struct netdev *nd)
     return 0;
 }
 
-void nd6_tick(void)
-{}
-
 int frag6_output(struct netdev *out, const uint8_t *via, const uint8_t *src, const uint8_t *dst,
                  uint8_t nh, const uint8_t *payload, uint16_t plen, uint8_t hlim, uint8_t tclass,
                  uint32_t mtu)
@@ -259,9 +256,6 @@ void frag6_forget(const struct netdev *nd)
 {
     (void)nd;
 }
-
-void frag6_tick(void)
-{}
 
 int net_hook_any(int family, int point)
 {

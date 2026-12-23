@@ -3505,7 +3505,7 @@ void devfs_disk_withdraw(void)
  * no table at all is a volume in its own right and is mounted through that
  * node; one with a table is read through it as well, which is how a partition
  * table is inspected without mounting anything. The partition windows are
- * published apart from it (`disk_set_table`). On a disk whose size may
+ * published apart from it (`disk_scan`). On a disk whose size may
  * change, the window is cut and marked present under the driver's
  * `size_lock`, which a change of size holds while it reads `present` and
  * moves the window, so that no change falls between the two.

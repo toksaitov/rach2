@@ -518,6 +518,13 @@ int mem_would_take(int user_page)
 void mem_frames_ran_out(void)
 {}
 
+/* 0: no frame taken calls the watch. */
+volatile uint32_t mem_watch_below;
+
+/** Nothing: no watch looks at the free count. */
+void mem_watch_low(void)
+{}
+
 /** 0: no watermark, so the free count is never under it. */
 size_t mem_wmark_min(void)
 {
@@ -745,6 +752,12 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     irqs_off = flags;
+}
+
+/** Whether the model's interrupts are on. */
+int kirq_enabled(void)
+{
+    return !irqs_off;
 }
 
 /* ---- the rows ---- */

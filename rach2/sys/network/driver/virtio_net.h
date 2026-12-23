@@ -143,8 +143,8 @@ struct virtio_net_hdr {
 #define VNET_CTRL_STEPS    1000
 
 /* A device that cannot interrupt has its link read once in this many
- * polls, a fifth of a second of the tick's 250 Hz. */
-#define VNET_LINK_POLLS 50
+ * polls, which are a millisecond apart. */
+#define VNET_LINK_POLLS 200
 
 struct virtio_dev;
 

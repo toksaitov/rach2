@@ -81,7 +81,7 @@ void icmp_unreachable(const uint8_t *dgram, uint16_t len, uint8_t code);
  * `code` to its source, under the rules of `icmp_unreachable`: for one
  * whose TTL ran out on the way (`ip_forward`), or with the quote's header
  * and first 8 bytes of a datagram whose fragments did not all come
- * (`ip_frag_tick`). Called with interrupts off. */
+ * (`ip_frag_expire`). Called with interrupts off. */
 void icmp_time_exceeded(const uint8_t *dgram, uint16_t len, uint8_t code);
 
 /** Answer the datagram `dgram` of `len` bytes, with DF set and past the

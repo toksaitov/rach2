@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * The rows: a function whose DISPI id is not one, refused; a bind with
  * QEMU's EDID, which is Linux's bochs-drm, sets the little-endian byte
@@ -611,19 +612,16 @@ static int32_t setcrtc(uint32_t fb_id, const struct drm_mode_modeinfo *mode, uin
 }
 
 /**
- * The vblank timer's ticks while a commit waits for its flip: the model's
- * clock moved to each deadline the timer asks for and the timer run, at
- * most a second of frames, as the boot processor's tick would.
+ * The vblank timer while a commit waits for its flip: the model's clock moved
+ * to each time the timer is started for and the timer run, at most a second of
+ * frames.
  */
 static void vblank_wait(wq_cond_fn cond, void *arg)
 {
     int i;
 
     for (i = 0; i < 60 && !cond(arg); i++) {
-        if (model_wake_at_ns > model_now_ns) {
-            model_now_ns = model_wake_at_ns;
-        }
-        drm_vblank_timer_tick();
+        model_timer_next(&b->crtc.vblank.timer);
     }
 }
 

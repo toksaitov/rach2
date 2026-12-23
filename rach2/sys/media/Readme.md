@@ -44,7 +44,7 @@ A buffer's pages are an object of their own, `struct v4l2_pages`, counted by the
 
 ### Publishing and removal
 
-`v4l2_register` and `v4l2_disconnect` may run in the USB pump, where nothing of `/sys` or `/dev` can be made, so they only count a change and wake kvideod. That thread alone, under the big lock, makes a node: its directory below the parent, or below `/sys/devices/virtual` for a device with none, its links in `/sys/class/video4linux` and `/sys/dev/char`, its node in `/dev`, and its add uevent; and withdraws it, with a remove uevent, before the minor is free for another device.
+`v4l2_register` and `v4l2_disconnect` may run in a pass of the USB thread, which must not sleep, as what makes a part of `/sys` or `/dev` may, so they only count a change and wake kvideod. That thread alone, under the big lock, makes a node: its directory below the parent, or below `/sys/devices/virtual` for a device with none, its links in `/sys/class/video4linux` and `/sys/dev/char`, its node in `/dev`, and its add uevent; and withdraws it, with a remove uevent, before the minor is free for another device.
 
 `v4l2_disconnect` never sleeps. It marks the device gone, returns the queued and filling buffers with `V4L2_BUF_FLAG_ERROR` and wakes every sleeper. From then on each call on an open file fails with `ENODEV`, `poll` gives `POLLERR` and `POLLHUP`, and later ioctls are refused before dispatch. A buffer the driver still holds stays valid until the driver hands it back or the device's memory goes.
 
@@ -62,7 +62,7 @@ A stalled or failed transfer, or a refused resubmission, stops capture and marks
 
 A control's range is read from the camera at its first use: `GET_INFO`, then the minimum, maximum, resolution and default, except for Auto-Exposure Priority, which UVC makes answer only `GET_CUR`, `GET_INFO` and `SET_CUR`, and which is a boolean whose default is 0, as Linux reports it. The Auto Exposure menu uses the supported modes from GET_RES. A control that does not answer is not offered, as Linux drops one whose `GET_INFO` fails. Each `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL` is one request to the camera.
 
-The camera's record is shared by the pump and the V4L2 calls, which touch what the pump touches with interrupts off. The V4L2 device owns the record. On removal the USB core calls `gone`, which calls `v4l2_disconnect`, and after the last transfer has come back `detach`, which frees the transfers and drops the USB function's video device reference. An open file keeps the camera record until it closes. A call that was asleep on the camera returns `ENODEV`.
+The camera's record is shared by the USB thread's passes and the V4L2 calls, and both hold the big lock. The V4L2 device owns the record. On removal the USB core calls `gone`, which calls `v4l2_disconnect`, and after the last transfer has come back `detach`, which frees the transfers and drops the USB function's video device reference. An open file keeps the camera record until it closes. A call that was asleep on the camera returns `ENODEV`.
 
 ### The test camera
 

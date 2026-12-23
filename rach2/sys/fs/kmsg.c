@@ -7,7 +7,6 @@
 
 #include "fd.h"
 #include "krffs.h"
-#include "../idle_timer.h"
 #include "../io/poll.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -43,7 +42,7 @@ static wait_queue_t kmsg_wq;
 /* How many opens there are, and how much the log had when the readers were
  * last woken. */
 static uint32_t kmsg_opens;
-static uint32_t kmsg_told;
+static volatile uint32_t kmsg_told;
 
 int32_t kmsg_open(fd_entry_t *e, int flags)
 {
@@ -303,6 +302,8 @@ int32_t kmsg_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
+/** Two processors that find the same record both wake the readers, and one
+ * that puts back an older reading has the next call wake them again. */
 void kmsg_tick(void)
 {
     uint32_t now = klog_written();
@@ -311,10 +312,4 @@ void kmsg_tick(void)
         kmsg_told = now;
         wq_wake(&kmsg_wq, WQ_DATA);
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t kmsg_idle_ticks(void)
-{
-    return kmsg_opens != 0 && klog_written() != kmsg_told ? 1u : TICK_HZ;
 }

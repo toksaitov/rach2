@@ -7,6 +7,20 @@
 #include "network/driver/netdev.h"
 #include "network/socket/sockfilter.h"
 
+/** The test's tick count, which its timers run by. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
+static unsigned loop_drains; /* the calls of ip_loop_drain */
+
+/** Count the call: the test's segments reach no loopback. */
+void ip_loop_drain(void)
+{
+    loop_drains++;
+}
+
 /** -EINVAL: the model's sockets hold no filter to copy. */
 int sock_filter_copy(struct sock_fprog_k *from, struct sock_fprog_k **out)
 {

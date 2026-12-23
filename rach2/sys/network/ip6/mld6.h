@@ -34,8 +34,9 @@ struct netdev;
 void mld6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t hlim,
              const uint8_t *msg, uint16_t len);
 
-/** Send the reports and answers that are due. Called from `nd6_tick`. */
-void mld6_tick(void);
+/** Send the reports and answers that are due, take up the groups joined and
+ * left, and name the next to the timer (`nd6_by`), whose pass runs this. */
+void mld6_pass(void);
 
 /** Release the reports and timers for a departing interface under net_lock. */
 void mld6_if_remove(const struct netdev *nd);

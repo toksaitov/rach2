@@ -1,0 +1,219 @@
+/*
+ * conntrack_hosttest.c: when the table of connections gives back the flows
+ * that have ended: by its timer, which runs while there is a flow, and at
+ * once, but not at every packet, when the table is full.
+ *
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: rach2/sys/tick.c rach2/sys/network/ip6/addr6.c
+ * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ */
+#include "../../rach2/sys/network/conntrack/conntrack.c"
+#include "compat/bkltimer_host.h"
+
+extern int printf(const char *format, ...);
+
+volatile uint64_t kernel_ticks = 1000;
+static int failures;
+
+#define CHECK(x, what)                                        \
+    do {                                                      \
+        if (!(x)) {                                           \
+            printf("conntrack_hosttest: FAILED: %s\n", what); \
+            failures++;                                       \
+        }                                                     \
+    } while (0)
+
+/** The model's lock is not taken: the test is one thread. */
+uint32_t net_lock(void)
+{
+    return 0;
+}
+
+/** The other half of net_lock. */
+void net_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The count the test moves. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
+/** A fixed salt, so that every run fills the same buckets. */
+uint32_t krandom_u32(void)
+{
+    return 0x9e3779b9u;
+}
+
+/** Read a 32-bit number in network order. */
+uint32_t read32be(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/** No datagram is read here: the flows are entered by their tuples. */
+int ct_packet_header(struct ct_packet *out, const uint8_t *data, uint32_t len, int quote)
+{
+    (void)out;
+    (void)data;
+    (void)len;
+    (void)quote;
+    return -EINVAL;
+}
+
+/** As ct_packet_header. */
+int ct_packet_tuple(struct ct_packet *p, const uint8_t *data, int quote)
+{
+    (void)p;
+    (void)data;
+    (void)quote;
+    return -EINVAL;
+}
+
+/** As ct_packet_header. */
+int ct_packet_valid(const struct ct_packet *p, const uint8_t *data)
+{
+    (void)p;
+    (void)data;
+    return 0;
+}
+
+/** Swap the two ends, all that a UDP flow's reply differs in. */
+void ct_tuple_reverse(struct ct_tuple *reply, const struct ct_tuple *tuple)
+{
+    struct ct_tuple t = *tuple;
+
+    k_memcpy(t.src, tuple->dst, 16);
+    k_memcpy(t.dst, tuple->src, 16);
+    t.sport = tuple->dport;
+    t.dport = tuple->sport;
+    *reply = t;
+}
+
+/** No translation is made here. */
+int nat_rewrite(struct net_pkt *pkt, const struct ct_packet *from, const struct ct_tuple *to)
+{
+    (void)pkt;
+    (void)from;
+    (void)to;
+    return -EINVAL;
+}
+
+/** As nat_rewrite. */
+int nat_error(struct net_pkt *pkt, const struct ct_packet *outer, const struct ct_tuple *tuple,
+              int source)
+{
+    (void)pkt;
+    (void)outer;
+    (void)tuple;
+    (void)source;
+    return -EINVAL;
+}
+
+/** The hooks are not run here. */
+int net_hook_register(struct net_hook_ops *ops)
+{
+    (void)ops;
+    return 0;
+}
+
+/* Two namespaces, of which the table reads only the addresses. */
+static char spaces[2];
+#define SPACE(n) ((const struct netns *)(const void *)&spaces[n])
+
+/** Enter UDP flow `n` of namespace `space`, which ends at the tick `end`, or
+ * return 0 when the table has no room. */
+static int enter(int space, unsigned n, uint64_t end)
+{
+    struct ct_tuple t, reply;
+    struct ct_flow *f;
+
+    k_memset(&t, 0, sizeof(t));
+    t.family = NET_HOOK_IPV4;
+    t.proto = IP_PROTO_UDP;
+    t.src[0] = 10;
+    t.dst[0] = 11;
+    t.sport = (uint16_t)n;
+    t.dport = 53;
+    ct_tuple_reverse(&reply, &t);
+    f = ct_insert(SPACE(space), &t, &reply, 0);
+    if (f) {
+        f->expires = end;
+    }
+    return f != NULL;
+}
+
+/** Run the timers for `ticks` ticks, and return how many ran. */
+static int run_for(unsigned ticks)
+{
+    int n = 0;
+
+    while (ticks-- != 0) {
+        kernel_ticks++;
+        n += bkl_timers_pass();
+    }
+    return n;
+}
+
+/** The timer starts with the first flow, looks at the whole table in four
+ * seconds, keeps the flows that live and stops with the last. */
+static void swept(void)
+{
+    unsigned i;
+
+    CHECK(bkl_timer_left(&sweeper) == -1, "no timer runs for an empty table");
+    for (i = 0; i < 500; i++) {
+        (void)enter(0, i, i % 2 != 0 ? kernel_ticks + 10 : kernel_ticks + 20 * TICK_HZ);
+    }
+    CHECK(count == 500 && bkl_timer_left(&sweeper) == TICK_HZ, "the first flow starts the timer");
+    CHECK(run_for(4 * TICK_HZ) == 4, "the timer runs once a second");
+    CHECK(count == 250, "the ended flows are gone after four seconds, and no other");
+    (void)run_for(21 * TICK_HZ);
+    CHECK(count == 0 && domains == NULL, "the rest goes when it has ended");
+    CHECK(bkl_timer_left(&sweeper) == -1 && run_for(4 * TICK_HZ) == 0,
+          "the timer stops with the last flow");
+    (void)enter(0, 1, kernel_ticks + 10);
+    CHECK(bkl_timer_left(&sweeper) == TICK_HZ, "the next flow starts it again");
+    ct_ns_gone(SPACE(0));
+    CHECK(count == 0 && run_for(TICK_HZ) == 1 && bkl_timer_left(&sweeper) == -1,
+          "a namespace that goes takes its flows, and the timer finds none");
+}
+
+/** A full namespace has room as soon as its flows have ended, but the table is
+ * swept for it at most once in CT_SWEEP_ALL ticks. */
+static void full(void)
+{
+    uint64_t end = kernel_ticks + 100;
+    unsigned i;
+
+    for (i = 0; i < CT_NS_MAX; i++) {
+        (void)enter(0, i, end + (i == 0 ? 10 : 0));
+    }
+    CHECK(count == CT_NS_MAX && !enter(0, i, end), "a full namespace takes no flow");
+    CHECK(enter(1, 0, end + 1000), "another namespace still does");
+    kernel_ticks = end;
+    CHECK(enter(0, i, end + 1000) && count == 3, "the ended flows make room at once");
+    ct_ns_gone(SPACE(0));
+    for (i = 0; i < CT_NS_MAX; i++) {
+        (void)enter(0, i, end + 1);
+    }
+    kernel_ticks = end + CT_SWEEP_ALL - 1;
+    CHECK(!enter(0, i, end + 1000), "a second sweep waits");
+    kernel_ticks++;
+    CHECK(enter(0, i, end + 1000) && count == 2, "and is made when its time has come");
+    ct_ns_gone(SPACE(0));
+    ct_ns_gone(SPACE(1));
+    CHECK(count == 0 && domains == NULL, "nothing is left");
+}
+
+/** Run the rows. */
+int main(void)
+{
+    ct_start();
+    swept();
+    full();
+    printf("conntrack_hosttest: %s\n", failures ? "FAILED" : "PASS");
+    return failures != 0;
+}

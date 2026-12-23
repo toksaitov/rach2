@@ -91,15 +91,6 @@ int frag6_output(struct netdev *out, const uint8_t *via, const uint8_t *src, con
                  uint8_t nh, const uint8_t *payload, uint16_t plen, uint8_t hlim, uint8_t tclass,
                  uint32_t mtu);
 
-/**
- * Give up the reassemblies whose time is out, each counted as a timeout and
- * a failure. One whose first fragment came is answered with a time exceeded
- * of code 1, quoting that fragment, as RFC 8200, 4.5 says, in the network
- * namespace the datagram was for. Called once a tick, with interrupts off,
- * from `ip6_tick`.
- */
-void frag6_tick(void);
-
 /** Free every reassembly of fragments received on `nd`, counted as
  * failures, so that no queue keeps an interface that is being withdrawn.
  * Called with interrupts off, from `ip6_forget_dev`. */

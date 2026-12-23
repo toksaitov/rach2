@@ -7,8 +7,8 @@
  * version that file calls RTL_GIGA_MAC_VER_42, and each sequence below names
  * the reference function it was taken from. What the reference does through
  * phylib and a firmware file, this does directly and without firmware. The
- * card's messages and the timer tick schedule a bounded poll in a kernel
- * thread; the tick serves it directly before the thread starts. The driver
+ * card's messages and the looks of a timer schedule a bounded poll in a kernel
+ * thread; the looks serve it directly before the thread starts. The driver
  * has one card and keeps it in this file's statics: the `dev` every
  * operation is given is NULL and ignored.
  *
@@ -34,13 +34,14 @@
  * License, version 2 only, and it keeps that license (COPYING).
  */
 
-#include "../../idle_timer.h"
+#include "../../bkltimer.h"
 #include "../../klog.h"
 #include "../../lib/kstring.h"
 #include "rtl8168.h"
 #include "../net.h"
 #include "../ethernet/ethernet.h"
 #include "../../serial.h"
+#include "../../timer.h"
 #include "../../udelay.h"
 #include "../../pci.h"
 #include "../../mm/kheap.h"
@@ -168,7 +169,7 @@ static int r8168_up;
 static struct spinlock r8168_lock = SPINLOCK_INIT_NAMED("rtl8168");
 static uint32_t r8168_generation; /* incremented before stopping a card */
 static volatile int r8168_pending;
-static int r8168_from_tick;
+static int r8168_from_look;
 static int r8168_threaded;
 static wait_queue_t r8168_wq;
 static void r8168_log_link(void);
@@ -190,7 +191,7 @@ static uint32_t r8168_tx_stalls;
  * polled; how many arrived; how many found nothing to do; and how many storms
  * there were, runs of R8168_STORM_ENTRIES entries that found a source the
  * acknowledgement does not clear, after which the sources stay masked and
- * the tick alone requests polls. */
+ * the looks alone request polls. */
 static int r8168_msi_vector = -1;
 static void r8168_interrupts_enable(void);
 static uint32_t r8168_msi_entries;
@@ -200,10 +201,13 @@ static uint32_t r8168_txerr_reports; /* status words with the transmit error sou
 static uint32_t r8168_rxerr_reports; /* status words with the receive error source set */
 static uint32_t r8168_msi_storms;
 static uint32_t r8168_msi_stuck; /* entries in a row: status left set, no work */
-static uint32_t r8168_tick_work; /* frames polled on the tick's request with MSI on */
-/* Set when the tick found a frame or a status that no message had announced,
+static uint32_t r8168_look_work; /* frames polled on a look's request with MSI on */
+/* Set when a look found a frame or a status that no message had announced,
  * and cleared by the next message; under `r8168_lock`. */
 static int r8168_missed;
+static void r8168_look(void);
+static void r8168_look_next(void);
+static struct bkl_timer r8168_timer = BKL_TIMER_INIT(r8168_look, BKL_TICK_NETDEV);
 
 /*
  * The rings and their buffers, in .bss, which this kernel's image places
@@ -1109,17 +1113,21 @@ static uint64_t r8168_window_find(void)
     return 0;
 }
 
-/** Publish a newly started ring to the poll thread and the interrupt. */
+/** Publish a newly started ring to the poll thread and the interrupt, and
+ * start the looks. */
 static void r8168_service_start(void)
 {
-    uint32_t flags = spin_lock_irqsave(&r8168_lock);
+    uint32_t flags = net_lock();
 
+    spin_lock(&r8168_lock);
     r8168_pending = 0;
-    r8168_from_tick = 0;
+    r8168_from_look = 0;
     r8168_msi_stuck = 0;
     r8168_msi_storms = 0;
     r8168_up = 1;
-    spin_unlock_irqrestore(&r8168_lock, flags);
+    spin_unlock(&r8168_lock);
+    r8168_look_next();
+    net_unlock(flags);
 }
 
 /**
@@ -1290,7 +1298,7 @@ static uint32_t r8168_tx_reclaim(void)
  * and every netconsole frame would run that wait with interrupts off.
  *
  * A full ring is the one case that waits, briefly. Dropping the moment a
- * burst outruns the chip would lose frames that a tick would have
+ * burst outruns the chip would lose frames that a moment would have
  * made room for, so this rings the doorbell and reclaims for
  * R8168_TX_WAIT_STEPS waits first, and counts a stall, and drops the frame,
  * only if the next descriptor is still the chip's after them. A stuck chip
@@ -1303,7 +1311,8 @@ static uint32_t r8168_tx_reclaim(void)
  * same ring indices this advances. Transmit callers hold the big lock, so
  * the driver lock can be released between waits for the chip without another
  * sender advancing the head. A panic's netconsole send tries the lock,
- * since the processor it stopped may hold it.
+ * since the processor it stopped may hold it. A frame sent is looked after at
+ * the next tick (`r8168_look_next`).
  */
 static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
 {
@@ -1384,6 +1393,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
     io->w8(R8168_TXPOLL, R8168_TXPOLL_NPQ);
     r8168_tx_packets++;
     spin_unlock(&r8168_lock);
+    bkl_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
     net_unlock(flags);
     return NETDEV_TX_OK;
 }
@@ -1445,8 +1455,8 @@ static int r8168_collect(struct r8168_batch *batch)
         k_barrier();
         batch->opts[batch->count++] = opts;
     }
-    if (r8168_from_tick && r8168_msi_vector >= 0) {
-        r8168_tick_work += batch->count;
+    if (r8168_from_look && r8168_msi_vector >= 0) {
+        r8168_look_work += batch->count;
     }
     if (r8168_msi_vector >= 0 && !r8168_msi_storms) {
         if (stuck && batch->count == 0) {
@@ -1482,6 +1492,7 @@ static void r8168_deliver(const struct r8168_batch *batch)
     if (batch->storm) {
         klog(KLOG_WARN, "rtl8168",
              "interrupts: a source the acknowledgement does not clear; polled from now on");
+        r8168_look_next();
     }
     for (i = 0; i < batch->count; i++) {
         uint32_t idx = (batch->first + i) % R8168_RING_SIZE;
@@ -1555,7 +1566,7 @@ static void r8168_run_poll(void)
     r8168_complete(&batch);
 }
 
-/** Whether an interrupt or the tick has asked for a poll. */
+/** Whether an interrupt or a look has asked for a poll. */
 static int r8168_poll_wanted(void *arg)
 {
     (void)arg;
@@ -1586,22 +1597,49 @@ void rtl8168_thread_start(void)
     if (kthread_create("krtl8168", r8168_poll_thread)) {
         r8168_threaded = 1;
     } else {
-        klog(KLOG_WARN, "rtl8168", "poll: no thread; the tick will serve the card");
+        klog(KLOG_WARN, "rtl8168", "poll: no thread; the interrupt of a timer will serve the card");
     }
     net_unlock(flags);
 }
 
+/** Have the next look at the card run when the card needs it: a millisecond
+ * from now while the looks alone serve it, and from one that found work until
+ * the next message; at the next tick while frames sent are outstanding, whose
+ * doorbell the chip may have lost; otherwise the message handler wakes the
+ * thread for all the card has, and a look only finds what a lost message
+ * left. Nothing for a card that is off. Under the big lock with interrupts
+ * off. */
+static void r8168_look_next(void)
+{
+    uint32_t flags = spin_lock_irqsave(&r8168_lock);
+    int up = r8168_up;
+    int polled = !r8168_threaded || r8168_msi_vector < 0 || r8168_msi_storms || r8168_missed;
+    int sent = r8168_tx_tail != r8168_tx_head;
+
+    spin_unlock_irqrestore(&r8168_lock, flags);
+    if (!up) {
+        return;
+    }
+    if (polled) {
+        bkl_timer_soon(&r8168_timer);
+    } else if (sent) {
+        bkl_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
+    } else {
+        bkl_timer_look(&r8168_timer);
+    }
+}
+
 /**
- * The tick requests a poll if the rings or status need service. Before the
- * worker exists, the tick runs a budget itself, including on a machine
- * without MSI. The tick also recovers a lost message or a storm.
+ * Look at the card: ask for a poll if the rings or the status need service.
+ * Before the worker exists the look runs a budget itself, also on a machine
+ * without MSI. It recovers a lost message and serves a card whose messages
+ * storm. The work of `r8168_timer`.
  */
-static void rtl8168_poll(void *dev)
+static void r8168_look(void)
 {
     uint32_t flags = spin_lock_irqsave(&r8168_lock);
     int wake = 0;
 
-    (void)dev;
     if (r8168_up && !r8168_pending) {
         int found = io->r16(R8168_INTRSTATUS) ||
                     !(r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 & R8168_DESC_OWN);
@@ -1609,7 +1647,7 @@ static void rtl8168_poll(void *dev)
         if (found || r8168_tx_tail != r8168_tx_head) {
             io->w16(R8168_INTRMASK, 0);
             r8168_pending = 1;
-            r8168_from_tick = 1;
+            r8168_from_look = 1;
             r8168_missed |= found;
             wake = 1;
         }
@@ -1620,29 +1658,7 @@ static void rtl8168_poll(void *dev)
     } else if (wake) {
         wq_wake_all(&r8168_wq);
     }
-}
-
-/**
- * The driver table's `poll_wait`: a poll a millisecond away while the tick
- * alone serves the card, while frames sent are outstanding, whose doorbell
- * the chip may have lost, and from a look that found work until the next
- * message; otherwise the message handler wakes the thread for all the card
- * has, and the tick only looks for what a lost message left.
- */
-static uint32_t rtl8168_poll_wait(void *dev)
-{
-    uint32_t flags = spin_lock_irqsave(&r8168_lock);
-    uint32_t wait = IDLE_LOOK_TICKS;
-
-    (void)dev;
-    if (!r8168_up) {
-        wait = TICK_HZ;
-    } else if (!r8168_threaded || r8168_msi_vector < 0 || r8168_msi_storms || r8168_missed ||
-               r8168_tx_tail != r8168_tx_head) {
-        wait = 1;
-    }
-    spin_unlock_irqrestore(&r8168_lock, flags);
-    return wait;
+    r8168_look_next();
 }
 
 /** Mask the card's sources and schedule the poll with no big lock needed.
@@ -1663,7 +1679,7 @@ static void rtl8168_isr(isr_params_t *params)
         if (!r8168_pending) {
             io->w16(R8168_INTRMASK, 0);
             r8168_pending = 1;
-            r8168_from_tick = 0;
+            r8168_from_look = 0;
             wake = 1;
         }
     }
@@ -1860,7 +1876,7 @@ static int rtl8168_counters(void *dev, struct netdev_counters *out)
  * The chip revision, the window and the address are a debug record, since
  * the station address is on the interface's `net: ethN:` line above. The
  * link follows, then the counters once they count something, then how the
- * card is served: its messages and what the tick took, or the tick alone. At
+ * card is served: its messages and what the looks took, or the looks alone. At
  * boot no message has arrived yet, and the line of a card with messages on
  * says that none has.
  */
@@ -1893,20 +1909,20 @@ static void rtl8168_print_info(void *dev)
              r8168_tx_packets, r8168_tx_stalls, r8168_txerr_reports);
     }
     if (r8168_msi_vector < 0) {
-        klog(KLOG_INFO, "rtl8168", "polled by the tick");
+        klog(KLOG_INFO, "rtl8168", "polled");
     } else if (r8168_msi_storms > 0) {
         klog(KLOG_INFO, "rtl8168",
-             "messages on vector %d: %d, %d idle, %d deferred, masked after %d storm(s), %d by the "
-             "tick",
+             "messages on vector %d: %d, %d idle, %d deferred, masked after %d storm(s), %d by "
+             "looks",
              r8168_msi_vector, r8168_msi_entries, r8168_msi_idle, r8168_msi_deferred,
-             r8168_msi_storms, r8168_tick_work);
+             r8168_msi_storms, r8168_look_work);
     } else if (r8168_msi_entries > 0) {
-        klog(KLOG_INFO, "rtl8168",
-             "messages on vector %d: %d, %d idle, %d deferred, %d by the tick", r8168_msi_vector,
-             r8168_msi_entries, r8168_msi_idle, r8168_msi_deferred, r8168_tick_work);
+        klog(KLOG_INFO, "rtl8168", "messages on vector %d: %d, %d idle, %d deferred, %d by looks",
+             r8168_msi_vector, r8168_msi_entries, r8168_msi_idle, r8168_msi_deferred,
+             r8168_look_work);
     } else {
-        klog(KLOG_INFO, "rtl8168", "messages on vector %d: none yet, %d by the tick",
-             r8168_msi_vector, r8168_tick_work);
+        klog(KLOG_INFO, "rtl8168", "messages on vector %d: none yet, %d by looks", r8168_msi_vector,
+             r8168_look_work);
     }
 }
 
@@ -1999,7 +2015,6 @@ static void rtl8168_stop(void *dev)
     }
 }
 
-const struct netdev_ops rtl8168_netdev = {
-    "RTL8168GU",      rtl8168_init,  rtl8168_tx,         rtl8168_poll,     rtl8168_stop,
-    rtl8168_link,     rtl8168_error, rtl8168_print_info, rtl8168_counters, 0,
-    rtl8168_poll_wait};
+const struct netdev_ops rtl8168_netdev = {"RTL8168GU",        rtl8168_init,     rtl8168_tx,
+                                          rtl8168_stop,       rtl8168_link,     rtl8168_error,
+                                          rtl8168_print_info, rtl8168_counters, 0};

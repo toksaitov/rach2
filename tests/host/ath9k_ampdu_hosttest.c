@@ -130,6 +130,12 @@ void klog(int level, const char *subsystem, const char *format, ...)
     (void)format;
 }
 
+/** The rows look at the card themselves. */
+void ath9k_look_start(struct ath9k *card)
+{
+    (void)card;
+}
+
 /* The kirq_save regions open, with interrupts off while it is nonzero, and
  * its value at the last push of a BlockAckReq. */
 static unsigned irq_off, bar_irq_off;

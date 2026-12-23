@@ -7,7 +7,6 @@
  * the real fences and sync files and their descriptors itself, one that
  * defines KMS_MODEL_DEVICES its own device holds, one that defines
  * KMS_MODEL_KERNEL its own log and interrupt flags, one that defines
- * KMS_MODEL_TIMER its own fine service deadline, one that defines
  * KMS_MODEL_CLIENT the console's client, and one that sets `model_wait`
  * makes a wait's condition come true, as a sleep would. The hotplug
  * events the core sends are counted in `model_hotplugs`.
@@ -18,6 +17,8 @@
 #include "drm/drm_vblank.c"
 #include "drm/drm_legacy.c"
 #include "drm/drm_edid.c"
+#include "compat/hrtimer_host.h"
+#include "proc/smp.h"
 
 extern int printf(const char *format, ...);
 extern void *calloc(unsigned long n, unsigned long size);
@@ -133,17 +134,41 @@ uint64_t rtc_ticks_now(void)
     return (uint64_t)(model_now_ns / TICK_NS);
 }
 
-#ifndef KMS_MODEL_TIMER
-/* The fine service deadline the vblank timer last asked for, in monotonic
- * ns; a test that defines KMS_MODEL_TIMER keeps its own. */
-int64_t model_wake_at_ns;
-
-/** Keep the deadline asked for. */
-void timer_service_wake_at(int64_t ns)
+/** The model's monotonic time, for the timers, where the test links no other
+ * clock for them. */
+__attribute__((weak)) int64_t rtc_monotonic_ns(void)
 {
-    model_wake_at_ns = ns;
+    return model_now_ns;
 }
-#endif
+
+/** No cycles are counted. */
+__attribute__((weak)) uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
+/** Nothing is charged. */
+__attribute__((weak)) uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
+}
+
+/** The time `timer` runs at, in monotonic ns, or 0 when it is not started. */
+static int64_t model_timer_at(const struct hrtimer *timer)
+{
+    return timer->queued ? timer->soft : 0;
+}
+
+/** Move the clock to the time of `timer`, when that lies ahead, and run the
+ * timers due. */
+static void model_timer_next(const struct hrtimer *timer)
+{
+    if (model_timer_at(timer) > model_now_ns) {
+        model_now_ns = model_timer_at(timer);
+    }
+    (void)hrtimers_pass();
+}
 
 /** Initialize a queue. */
 void wait_queue_init(wait_queue_t *wq)

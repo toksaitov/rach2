@@ -8,8 +8,11 @@
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: tests/host/compat/ip_tx_none.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
+ * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/nd6_timer_none.c
  */
 #include "../../rach2/sys/network/socket/netlink.c"
+#include "compat/bkltimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -337,10 +340,13 @@ int nd6_snapshot(struct nd6_row *out, int max)
     return 0;
 }
 
-/** The address-expiry timer has no work in the netlink socket fixture. */
-void netconf_expire_addresses(uint64_t now)
+/* The times an address was given a lifetime. */
+static int lifetimes_started;
+
+/** Count a start of the lifetimes' timer, which netconf.c has. */
+void netconf_lifetimes_start(void)
 {
-    (void)now;
+    lifetimes_started++;
 }
 
 /** Allocate the fixture's one IPv4 address, reporting duplicate insertion. */
@@ -876,11 +882,12 @@ static void link_policy_test(struct socket *route, struct socket *watch)
     CHECK(take(route) == 36 && get32(received + 16) == 0);
     check_link(watch, 1, 6, 1);
     carrier = 0;
-    netlink_tick();
+    kernel_ticks += MS_TO_TICKS(100);
+    CHECK(bkl_timers_pass() == 1);
     check_link(watch, 1, 2, 0);
     carrier = 1;
     kernel_ticks += 1000;
-    netlink_tick();
+    CHECK(bkl_timers_pass() == 1);
     check_link(watch, 1, 5, 0);
     request[36] = 0;
     request[44] = 9;
@@ -900,7 +907,7 @@ static void link_gone_test(struct socket *watch)
 
     cards = 0;
     kernel_ticks += 1000;
-    netlink_tick();
+    CHECK(bkl_timers_pass() == 1);
     n = (unsigned)take(watch);
     CHECK(n > 32 && get16(received + 4) == 17);
     CHECK((int)get32(received + 20) == card.index);
@@ -908,10 +915,25 @@ static void link_gone_test(struct socket *watch)
     CHECK(netlink_pending(watch) == -1);
     cards = 1;
     kernel_ticks += 1000;
-    netlink_tick();
+    CHECK(bkl_timers_pass() == 1);
     n = (unsigned)take(watch);
     CHECK(n > 32 && get16(received + 4) == 16);
     drain(watch);
+}
+
+/** Check that the comparison's timer ends with the last listener, and that
+ * the next one to join starts it. */
+static void watch_stops_test(struct socket *watch)
+{
+    CHECK(bkl_timer_left(&watch_timer) == MS_TO_TICKS(100));
+    CHECK(netlink_setsockopt(watch, NETLINK_DROP_MEMBERSHIP, 1, 4) == 0);
+    kernel_ticks += MS_TO_TICKS(100);
+    CHECK(bkl_timers_pass() == 1 && !watching);
+    CHECK(bkl_timer_left(&watch_timer) == -1);
+    CHECK(netlink_setsockopt(watch, NETLINK_ADD_MEMBERSHIP, 1, 4) == 0 && watching);
+    CHECK(bkl_timer_left(&watch_timer) == MS_TO_TICKS(100));
+    kernel_ticks += MS_TO_TICKS(100);
+    CHECK(bkl_timers_pass() == 1 && netlink_pending(watch) == -1);
 }
 
 /** Load the 64-bit word at `p`, in the host's order as netlink's are. */
@@ -1033,7 +1055,7 @@ static void clear_addresses(void)
     while (card.naddr6)
         CHECK(!netconf_del_address6(&card, card.addr6[0].addr));
     route6_forget(&card, -1);
-    route6_tick();
+    route6_pass();
 }
 
 /** Modify the actual route left by an explicit replacement. */
@@ -1073,7 +1095,7 @@ static void shared_deadline(void)
     CHECK(!netconf_del_address6(&card, card.addr6[2].addr));
     CHECK(prefix_rows(256, ROUTE6_PROTO_KERNEL, 10) == 1);
     kernel_ticks += 10 * TICK_HZ;
-    route6_tick();
+    route6_pass();
     CHECK(!prefix_rows(256, ROUTE6_PROTO_KERNEL, 0) && card.naddr6 == 2);
     CHECK(route6_resolve(dst, card.index, &r) == &card && r.metric == 512 && r.expires == 49);
     clear_addresses();
@@ -1271,6 +1293,7 @@ int main(void)
     link_policy_test(&route, &watch);
     drain(&watch);
     link_gone_test(&watch);
+    watch_stops_test(&watch);
     stats_test(&route);
     old_id = family.id;
     genl_unregister_family(&family);

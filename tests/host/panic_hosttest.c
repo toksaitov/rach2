@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c rach2/sys/wcwidth.c
  * host-deps: rach2/sys/tick.c tests/host/compat/fault_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The console, the log and the panic are included whole, and `k_stop` jumps
@@ -69,6 +70,12 @@ bool vga_graphics_mode = false;
 
 struct percpu cpu_table[NR_CPUS];
 volatile uint64_t kernel_ticks;
+
+/** The tick the rows set, for the timers. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
 unsigned int host_cpu;
 
 void *host_fault_page(void);
