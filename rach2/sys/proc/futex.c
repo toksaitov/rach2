@@ -8,6 +8,7 @@
 #include "ns.h"
 #include "process.h"
 #include "sched.h"
+#include "tgroup.h"
 #include "../lib/kstring.h"
 #include "wait_queue.h"
 #include "../mm/mm.h"
@@ -2214,23 +2215,37 @@ static int robust_list_may_read(const process_t *t)
 
 /** The head of the robust list, in `*head` the native one and in `*head32`
  * the i386 one, of the thread the caller names `pid`, itself for 0: 0,
- * -ESRCH for none, or -EPERM. */
+ * -ESRCH for none, -EPERM, or -EINTR for a wait that a SIGKILL ended. The
+ * rights are judged and the head is read with the thread's process kept
+ * from an exec, as Linux's futex_get_robust_list_common does, so that the
+ * address is one of the program they were judged on. */
 static int32_t robust_list_of(uint32_t pid, uintptr_t *head, uint32_t *head32)
 {
-    const process_t *t;
-    int32_t rc = 0;
+    process_t *t;
+    int32_t rc;
 
-    rcu_read_lock();
-    t = pid != 0 ? proc_named(pid) : current_proc;
-    if (t == NULL || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED) {
-        rc = -ESRCH;
-    } else if (pid != 0 && !robust_list_may_read(t)) {
-        rc = -EPERM;
-    } else {
-        *head = t->robust_list;
-        *head32 = (uint32_t)t->compat_robust_list;
+    if (pid == 0) {
+        *head = current_proc->robust_list;
+        *head32 = (uint32_t)current_proc->compat_robust_list;
+        return 0;
     }
-    rcu_read_unlock();
+    t = proc_named_ref(pid);
+    if (t == NULL) {
+        return -ESRCH;
+    }
+    rc = proc_exec_read_lock(t);
+    if (rc == 0) {
+        if (t->state == PROC_ZOMBIE || t->state == PROC_UNUSED) {
+            rc = -ESRCH;
+        } else if (!robust_list_may_read(t)) {
+            rc = -EPERM;
+        } else {
+            *head = t->robust_list;
+            *head32 = (uint32_t)t->compat_robust_list;
+        }
+        proc_exec_read_unlock(t);
+    }
+    proc_ref_put(t);
     return rc;
 }
 

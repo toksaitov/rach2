@@ -1566,11 +1566,22 @@ struct tgroup *tgroup_new(struct process *leader)
         tg->leader = leader;
         spin_lock_init(&tg->cpu_lock, "tg->cpu_lock");
         spin_lock_init(&tg->pidfd_lock, "tg->pidfd_lock");
+        rwsem_init(&tg->exec_update_lock, "exec_update_lock");
         wait_queue_init(&tg->chld);
         wait_queue_init(&tg->gone);
         wait_queue_init(&tg->sigfd);
     }
     return tg;
+}
+
+int proc_exec_read_lock(const struct process *t)
+{
+    return down_read_killable(&t->tg->exec_update_lock);
+}
+
+void proc_exec_read_unlock(const struct process *t)
+{
+    up_read(&t->tg->exec_update_lock);
 }
 
 void tgroup_get(struct tgroup *tg)

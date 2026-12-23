@@ -2587,7 +2587,10 @@ static void exec_files(struct exec_state *s)
  * POSIX says), the alternate signal stack, the debug registers a tracer set,
  * the TLS base and the floating-point state, and deletes the POSIX timers, as
  * POSIX says, with their pending signals (`ptimer_exec`), as Linux's
- * posixtimer_exec does (fs/exec.c:1220-1229). Then it switches to the new
+ * posixtimer_exec does (fs/exec.c:1220-1229). The new credentials and the new
+ * address space come in one hold of the process's exec_update_lock, for which
+ * the thread may sleep, so that nobody who judged the old ones reaches the
+ * new. Then it switches to the new
  * address space and puts the old one, which the parent of a vfork child keeps,
  * lets that parent go, and points the return frame at the entry with the stack
  * pointer at argc. A fresh image has no TLS until its libc calls
@@ -2619,6 +2622,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     proc_exec_generation(current_proc);
     exec_files(s);
     close_cloexec_fds();
+    down_write(&current_proc->tg->exec_update_lock);
     s->cred->suid = s->cred->euid;
     s->cred->sgid = s->cred->egid;
     s->cred->fs_own = 0;
@@ -2654,6 +2658,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     proc_work_set(current_proc, WORK_DEBUGREG);
 
     (void)proc_set_mm(current_proc, s->mm);
+    up_write(&current_proc->tg->exec_update_lock);
     s->mm = NULL;
     switch_page_directory(current_proc->page_dir);
     mm_put(old);
