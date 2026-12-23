@@ -113,6 +113,7 @@ struct socket *socket_alloc(int type)
         sock_lock_init(&sock->lock, "datagram");
     }
     spin_lock_init(&sock->accept_lock, "accept");
+    spin_lock_init(&sock->rx_lock, "datagrams");
     if (type == SOCK_STREAM) {
         sock->ready = stream_ready(sock);
     }
@@ -675,6 +676,7 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
                              const uint8_t *data, uint16_t len, const struct net_rxinfo *info)
 {
     struct sock_dgram meta;
+    int kept;
 
     if (sock->connected &&
         (!net_addr_equal(src_ip, sock->remote_ip) || src_port != sock->remote_port)) {
@@ -690,9 +692,12 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
         meta.info.hlim = -1;
         meta.info.tclass = -1;
     }
+    spin_lock(&sock->rx_lock);
     meta.info.drops = sock->drops;
-    if (!sock_dgq_put(&sock->rq, sock->rcvbuf, &meta, data, len)) {
-        sock->drops++;
+    kept = sock_dgq_put(&sock->rq, sock->rcvbuf, &meta, data, len) != NULL;
+    sock->drops += !kept;
+    spin_unlock(&sock->rx_lock);
+    if (!kept) {
         if (src_ip.family == AF_INET6) {
             net_mib6.udp6_in_errors++;
         } else {
@@ -721,17 +726,20 @@ static int tcp_recv_ready(void *arg)
 /** A stream's error is its socket's, which the caller has. */
 int socket_dgram_error(struct socket *sock)
 {
-    uint32_t flags = net_lock();
-    int err = sock->so_error;
+    uint32_t flags = net_enter();
+    int err;
 
+    spin_lock(&sock->rx_lock);
+    err = sock->so_error;
     sock->so_error = 0;
+    spin_unlock(&sock->rx_lock);
     socket_publish(sock);
     net_unlock(flags);
     return -err;
 }
 
 /** Whether a datagram waits on `sock`, or on a netlink socket an answer. The
- * count is one word, which a receive under `net_lock` judges again. */
+ * count is one word, which a receive under `rx_lock` judges again. */
 static int dgram_waits(struct socket *sock)
 {
     return sock->family == AF_NETLINK ? netlink_ready(sock) : sock->rq.count != 0;
@@ -787,9 +795,12 @@ int socket_dgram_wait(struct socket *sock)
 
 struct sock_dgram *socket_dgram_take(struct socket *sock, int peek)
 {
-    uint32_t flags = net_lock();
-    struct sock_dgram *d = peek ? sock->rq.head : sock_dgq_pop(&sock->rq);
+    uint32_t flags = net_enter();
+    struct sock_dgram *d;
 
+    spin_lock(&sock->rx_lock);
+    d = peek ? sock->rq.head : sock_dgq_pop(&sock->rq);
+    spin_unlock(&sock->rx_lock);
     if (d) {
         if (sock->family == AF_PACKET) {
             packet_note(sock, d);

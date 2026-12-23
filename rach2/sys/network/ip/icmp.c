@@ -38,6 +38,7 @@
 #include "../core/byteorder.h"
 #include "../../serial.h"
 #include "../../lib/kstring.h"
+#include "../../proc/percpu.h"
 #include "../../proc/process.h"
 #include "../../proc/wait_queue.h"
 #include "../../lib/kerrno.h"
@@ -62,7 +63,10 @@ static uint8_t icmp_echo_buf[ICMP_FRAME_MAX];
 /* An error quotes as much of the datagram it answers as fits a datagram of
  * 576 bytes (RFC 1812, 4.3.2.3), as Linux's does. */
 #define ICMP_QUOTE_MAX (576 - 20 - 8)
-static uint8_t icmp_error_buf[8 + ICMP_QUOTE_MAX];
+
+/* The error being sent, a buffer for each processor. */
+static uint8_t icmp_error_bufs[NR_CPUS][8 + ICMP_QUOTE_MAX];
+#define icmp_error_buf (icmp_error_bufs[arch_cpu_id()])
 
 /* Errors leave at most one a second after a burst of six, Linux's
  * icmp_ratelimit and XRLIM_BURST_FACTOR, kept here as a credit in ticks. */

@@ -12,6 +12,7 @@
 #include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
 #include "../net.h"
 #include "byteorder.h"
 #include "../driver/netdev.h"
@@ -26,7 +27,27 @@
 /* The first interface's station address, which netdev_probe copies in. */
 uint8_t net_mac[6] = {0, 0, 0, 0, 0, 0};
 
-struct net_mib net_mib;
+union net_mib_cpu net_mib_cpus[NR_CPUS] __attribute__((aligned(64)));
+
+void net_counts_add(uint32_t *to, const uint32_t *from, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        to[i] += from[i];
+    }
+}
+
+void net_mib_read(struct net_counts *sum)
+{
+    int cpu;
+
+    k_memset(sum, 0, sizeof(*sum));
+    for (cpu = 0; cpu < NR_CPUS; cpu++) {
+        net_counts_add((uint32_t *)sum, (const uint32_t *)&net_mib_cpus[cpu].mib,
+                       sizeof(*sum) / sizeof(uint32_t));
+    }
+}
 
 uint32_t net_port_range = NET_PORT_RANGE_DEFAULT;
 

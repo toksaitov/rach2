@@ -1,6 +1,7 @@
 #ifndef _NET_H_
 #define _NET_H_
 
+#include "../arch/arch.h"
 #include "../bkltimer.h"
 #include "../lib/kint.h"
 
@@ -98,10 +99,12 @@ extern uint8_t net_mac[6];
  * The MIB counters /proc/net/snmp reports, named as RFC 1213 and Linux name
  * them: the datagrams and segments each layer took in and sent out, and the
  * ones it dropped, by reason. They count from boot and wrap at 2^32, as
- * Linux's do on i386. Every path that changes one runs with interrupts off,
- * as the rule above has it, so they need no lock of their own.
+ * Linux's do on i386. Each processor has its own, as Linux's SNMP counters
+ * are per processor, and a path counts in its processor's by the name
+ * `net_mib`, with interrupts off, so that two packets write no cache line in
+ * common. Who reports them adds them up (`net_mib_read`).
  */
-struct net_mib {
+struct net_counts {
     uint32_t ip_in_receives;       /* every datagram a card or the loopback gave IP */
     uint32_t ip_in_hdr_errors;     /* a bad version, length or header checksum */
     uint32_t ip_in_addr_errors;    /* for another host, not a group, or a spoofed source */
@@ -181,9 +184,29 @@ struct net_mib {
     uint32_t udp_in_errors;
     uint32_t udp_out_datagrams;
     uint32_t udp_rcvbuf_errors; /* dropped for a receive queue's budget */
+    /* The lookups `netdev_route` made, and those that found no route, which
+     * /proc/net/stat/rt_cache reports. */
+    uint32_t route_lookups;
+    uint32_t route_misses;
 };
 
-extern struct net_mib net_mib;
+/* One processor's counts, on cache lines of their own. */
+union net_mib_cpu {
+    struct net_counts mib;
+    char pad[(sizeof(struct net_counts) + 63u) / 64u * 64u];
+};
+
+extern union net_mib_cpu net_mib_cpus[];
+
+/* The running processor's counts, with interrupts off. */
+#define net_mib (net_mib_cpus[arch_cpu_id()].mib)
+
+/** Add up every processor's counts into `*sum`. One counted meanwhile is in the
+ * sum or not. */
+void net_mib_read(struct net_counts *sum);
+
+/** Add the `n` counts at `from` to the `n` at `to`. */
+void net_counts_add(uint32_t *to, const uint32_t *from, uint32_t n);
 
 /**
  * Bring the stack up: empty the lists of control blocks and sockets, probe

@@ -12,6 +12,7 @@
 #include "mld6.h"
 #include "route6.h"
 #include "../ip/icmp.h"
+#include "../ip/ip.h"
 #include "../tcp/tcp.h"
 #include "../udp/udp.h"
 #include "../socket/raw.h"
@@ -19,6 +20,7 @@
 #include "../core/byteorder.h"
 #include "../driver/netdev.h"
 #include "../../mm/kheap.h"
+#include "../../proc/percpu.h"
 #include "../../timer.h"
 
 /* The echo reply being sent when it fits one 1500-byte datagram; a larger
@@ -28,7 +30,10 @@ static uint8_t icmp6_reply_buf[IP6_MTU - IP6_HDR_SIZE];
 /* An error quotes as much of the datagram it answers as keeps the error
  * within the minimum MTU, 1280 bytes (RFC 4443, 2.4 (c)). */
 #define ICMP6_QUOTE_MAX (IP6_MTU_MIN - IP6_HDR_SIZE - 8)
-static uint8_t icmp6_error_buf[8 + ICMP6_QUOTE_MAX];
+
+/* The error being sent, a buffer for each processor. */
+static uint8_t icmp6_error_bufs[NR_CPUS][8 + ICMP6_QUOTE_MAX];
+#define icmp6_error_buf (icmp6_error_bufs[arch_cpu_id()])
 
 /* Errors leave at most one a second after a burst of six, as IPv4's do
  * (icmp.c), kept as a credit in ticks. Packet Too Big is never limited, as

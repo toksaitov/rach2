@@ -4738,23 +4738,22 @@ static int procfs_gen_netdev(struct procfs_text *t)
     for (i = 0; i < netdev_seen_count(); i++) {
         const struct netdev *nd = netdev_seen_at(i);
         struct netdev_counters card = {0, 0, 0, 0, 0, 0, 0};
+        struct netdev_stats n;
         uint64_t v[7]; /* the interface's counts, as netdev.h orders them */
-        uint32_t flags;
 
         if (nd->ops->counters && !nd->ops->counters(nd->dev, &card)) {
             card.rx_missed = card.rx_frame = card.rx_multicast = 0;
             card.tx_errors = card.tx_fifo = card.tx_collisions = 0;
             card.tx_carrier = 0;
         }
-        flags = net_lock();
-        v[0] = nd->rx_packets;
-        v[1] = nd->rx_bytes;
-        v[2] = nd->rx_errors;
-        v[3] = nd->rx_dropped;
-        v[4] = nd->tx_packets;
-        v[5] = nd->tx_bytes;
-        v[6] = nd->tx_dropped;
-        net_unlock(flags);
+        netdev_stats_read(nd, &n);
+        v[0] = n.rx_packets;
+        v[1] = n.rx_bytes;
+        v[2] = n.rx_errors;
+        v[3] = n.rx_dropped;
+        v[4] = n.tx_packets;
+        v[5] = n.tx_bytes;
+        v[6] = n.tx_dropped;
         ap_str(t, "  ");
         ap_str(t, nd->name);
         ap_str(t, ": ");
@@ -7307,10 +7306,12 @@ static void ap_mib(struct procfs_text *t, uint32_t v)
  */
 static int procfs_gen_netsnmp(struct procfs_text *t)
 {
-    const struct net_mib *m = &net_mib;
+    struct net_counts sum;
+    const struct net_counts *m = &sum;
     struct tcp_counts tc;
     int32_t forwarding = 0;
 
+    net_mib_read(&sum);
     tcp_count(&tc);
     (void)netconf4_conf_get(NETCONF4_CONF_ALL, NETCONF4_FORWARDING, &forwarding);
     ap_str(t, "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams"
@@ -7388,8 +7389,10 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  */
 static int procfs_gen_netnetstat(struct procfs_text *t)
 {
-    const struct net_mib *m = &net_mib;
+    struct net_counts sum;
+    const struct net_counts *m = &sum;
 
+    net_mib_read(&sum);
     ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
               "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
               "TCPAbortOnTimeout TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
@@ -7451,10 +7454,12 @@ static void ap_stat(struct procfs_text *t, uint32_t v, const char *sep)
 static int procfs_gen_netstat(struct procfs_text *t, int origin)
 {
     static struct arp_row rows[ARP_CACHE_SIZE];
+    struct net_counts sum;
     struct netdev_rt r;
     int n;
 
     if (origin == SYNTH_PROC_NETSTAT_RT) {
+        net_mib_read(&sum);
         for (n = 0; netdev_route_at(n, &r); n++) {
         }
         ap_str(t, "entries  in_hit   in_slow_tot in_slow_mc in_no_route in_brd   in_martian_dst "
@@ -7462,14 +7467,14 @@ static int procfs_gen_netstat(struct procfs_text *t, int origin)
                   "gc_goal_miss gc_dst_overflow in_hlist_search out_hlist_search\n");
         ap_stat(t, (uint32_t)n, "  ");
         ap_stat(t, 0, " ");
-        ap_stat(t, net_mib.ip_in_receives, " ");
+        ap_stat(t, sum.ip_in_receives, " ");
         ap_stat(t, 0, " ");
-        ap_stat(t, net_mib.ip_in_addr_errors, " ");
+        ap_stat(t, sum.ip_in_addr_errors, " ");
         ap_stat(t, 0, " ");
         ap_stat(t, 0, " ");
         ap_stat(t, 0, "  ");
         ap_stat(t, 0, " ");
-        ap_stat(t, netdev_route_lookups, " ");
+        ap_stat(t, sum.route_lookups, " ");
         for (n = 0; n < 6; n++) {
             ap_stat(t, 0, " ");
         }
@@ -7573,8 +7578,10 @@ static void ap_mib6(struct procfs_text *t, const char *name, uint32_t v)
  */
 static int procfs_gen_netsnmp6(struct procfs_text *t)
 {
-    const struct net_mib6 *m = &net_mib6;
+    struct net_counts6 sum;
+    const struct net_counts6 *m = &sum;
 
+    net_mib6_read(&sum);
     ap_mib6(t, "Ip6InReceives", m->ip6_in_receives);
     ap_mib6(t, "Ip6InHdrErrors", m->ip6_in_hdr_errors);
     ap_mib6(t, "Ip6InTooBigErrors", m->ip6_in_too_big_errors);
@@ -9082,20 +9089,20 @@ static int procfs_gen_netattr(struct procfs_text *t, int node, int index, int at
     }
     known = netdev_link(nd, &link);
     if (node == SYSFS_NET_STATS) {
+        struct netdev_stats n;
         uint64_t v[10];
-        uint32_t flags = net_lock();
 
+        netdev_stats_read(nd, &n);
         v[0] = c.tx_collisions;
         v[1] = c.rx_multicast;
-        v[2] = nd->rx_bytes;
-        v[3] = nd->rx_dropped;
-        v[4] = nd->rx_errors;
-        v[5] = nd->rx_packets;
-        v[6] = nd->tx_bytes;
-        v[7] = nd->tx_dropped;
+        v[2] = n.rx_bytes;
+        v[3] = n.rx_dropped;
+        v[4] = n.rx_errors;
+        v[5] = n.rx_packets;
+        v[6] = n.tx_bytes;
+        v[7] = n.tx_dropped;
         v[8] = c.tx_errors;
-        v[9] = nd->tx_packets;
-        net_unlock(flags);
+        v[9] = n.tx_packets;
         ap_u64(t, v[attr]);
         ap_ch(t, '\n');
         return t->len;

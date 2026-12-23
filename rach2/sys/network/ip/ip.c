@@ -31,6 +31,7 @@
 #include "../../proc/smp.h"
 #include "../../serial.h"
 #include "../../lib/kstring.h"
+#include "../../lib/refcount.h"
 #include "../../mm/kheap.h"
 #include "../../timer.h"
 
@@ -252,8 +253,25 @@ static void ip_deliver_path(const uint8_t *data, uint16_t total_len, int to_broa
     }
 }
 
-/* The identification field of the next datagram sent. */
-static uint16_t ip_id_counter = 0;
+/* The datagrams without DF sent, which number them. */
+static volatile unsigned int ip_id_counter;
+
+/**
+ * The identification of a datagram about to be sent with the flags `frag`.
+ * One that may be cut takes the next of the machine's, so that no two
+ * processors give one number to datagrams whose fragments could meet. One with
+ * DF is never put together again, and takes the next of its processor's, which
+ * no other writes, as Linux's ip_select_ident_segs keeps to the socket for it
+ * and goes to a shared table for the others (include/net/ip.h:564-583 in
+ * 6.18.67).
+ */
+static uint16_t ip_next_id(uint16_t frag)
+{
+    if (frag & IP_DF) {
+        return ip_tx_here()->id++;
+    }
+    return (uint16_t)ref_add(&ip_id_counter, 1u);
+}
 
 /* The datagram, or the fragment, being sent: one frame's payload, a buffer
  * for each processor, so that two sends need not share one. */
@@ -565,12 +583,15 @@ static struct {
     uint32_t squeezed;
 } loop_softnet[NR_CPUS];
 
-/* Each processor's namespace, mark and type of service (ip.h). */
-static struct ip_tx_context ip_tx_contexts[NR_CPUS];
+/* Each processor's context (ip.h), on a cache line of its own. */
+static union {
+    struct ip_tx_context here;
+    char pad[64];
+} ip_tx_contexts[NR_CPUS] __attribute__((aligned(64)));
 
 struct ip_tx_context *ip_tx_here(void)
 {
-    return &ip_tx_contexts[arch_cpu_id()];
+    return &ip_tx_contexts[arch_cpu_id()].here;
 }
 
 /* Whether a drop has been logged. Only the first is: a line for each would
@@ -678,13 +699,15 @@ static void loop_append(struct loop_dgram *d)
 }
 
 /** Count a datagram dropped on a full backlog, on this processor and as a
- * receive drop of `lo`, the interface it was sent on, as enqueue_to_backlog
- * counts it, and log the first. */
-static void loop_drop(struct netdev *lo)
+ * receive drop of `to`, the `lo` it was sent on or the veth it was sent to, as
+ * enqueue_to_backlog counts it, and log the first. */
+static void loop_drop(struct netdev *to)
 {
     loop_softnet[arch_cpu_id()].dropped++;
-    if (lo) {
-        lo->rx_dropped++;
+    if (to && to->lo_cpus) {
+        to->lo_cpus[arch_cpu_id()].n.dropped++;
+    } else if (to) {
+        to->rx_dropped++;
     }
     if (!loop_drop_logged) {
         loop_drop_logged = 1;
@@ -724,9 +747,9 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     d->mark = ip_mark;
     d->len = total_len;
     loop_append(d);
-    if (lo) {
-        lo->tx_packets++;
-        lo->tx_bytes += total_len;
+    if (lo && lo->lo_cpus) {
+        lo->lo_cpus[arch_cpu_id()].n.packets++;
+        lo->lo_cpus[arch_cpu_id()].n.bytes += total_len;
     }
     return 0;
 }
@@ -776,9 +799,6 @@ static int loop_put(const uint8_t *hdr, const uint8_t *payload, uint16_t plen)
     }
     return r;
 }
-
-int ip_rx_ifindex;
-int ip_rx_to_host;
 
 int ip_is_local(uint32_t ip)
 {
@@ -965,7 +985,7 @@ static int ip_fragment(struct netdev *out, uint32_t route_ip, uint32_t src, uint
     uint8_t hdr[IP_HDR_SIZE], mac[6];
     const uint8_t *to = ip_station(out, dst_ip, mac);
 
-    ip_header(hdr, (uint16_t)(IP_HDR_SIZE + plen), ip_id_counter++, 0, ttl, proto, src, dst_ip);
+    ip_header(hdr, (uint16_t)(IP_HDR_SIZE + plen), ip_next_id(0), 0, ttl, proto, src, dst_ip);
     if (to) {
         return ip_fragment_to(out, to, hdr, payload, plen, mtu, ip_tx_buf);
     }
@@ -1347,7 +1367,7 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
              : IP_DF;
     if (net_hook_any(NET_HOOK_IPV4, NET_HOOK_LOCAL_OUT) ||
         net_hook_any(NET_HOOK_IPV4, NET_HOOK_POST_ROUTING)) {
-        ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
+        ip_header(ip_tx_buf, (uint16_t)total_len, ip_next_id(df), df, ttl, proto, src, dst_ip);
         return ip_tx_hooked(out, route_ip, payload, plen, pmtudisc, ifindex);
     }
     if (ip_stays_here(dst_ip, ttl)) {
@@ -1359,7 +1379,7 @@ int ip_tx_opts(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
         net_link_unlock();
         return r;
     }
-    ip_header(ip_tx_buf, (uint16_t)total_len, ip_id_counter++, df, ttl, proto, src, dst_ip);
+    ip_header(ip_tx_buf, (uint16_t)total_len, ip_next_id(df), df, ttl, proto, src, dst_ip);
     if (!out) {
         return loop_put(ip_tx_buf, payload, plen);
     }
@@ -1566,17 +1586,11 @@ static void loop_deliver(unsigned cpu, int from)
 {
     struct loop_dgram *d = loop_first;
     const uint8_t *dg = (const uint8_t *)(d + 1);
-    struct netdev *lo;
     int was = ip_rx_ifindex;
 
     ip_rx_ifindex = 0;
     ip_ns = d->ns;
     ip_rx_mark = d->mark;
-    lo = d->len == 0 || d->dev ? 0 : ip_ns ? ip_ns->lo : netdev_loopback();
-    if (lo) {
-        lo->rx_packets++;
-        lo->rx_bytes += d->len;
-    }
     if (d->len == 0) {
         /* dropped when its namespace or its interface ended */
     } else if (d->dev) {

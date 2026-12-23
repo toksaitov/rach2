@@ -104,16 +104,6 @@ int ip_source_on(uint32_t from, uint32_t dst, int ifindex, uint32_t *src);
  */
 void ip_rx(const uint8_t *data, uint16_t len, int from_loopback);
 
-/* The index of the card whose frame `ethernet_rx` is passing to IPv4 or
- * IPv6, 0 for a datagram off the loopback backlog and outside a receive. A
- * TCP connection bound to a card takes segments that came by it alone. */
-extern int ip_rx_ifindex;
-
-/* Whether that frame was sent to the card's own station address, or came
- * by an interface of IP datagrams (`l3`), Linux's PACKET_HOST: only such a
- * datagram is forwarded. */
-extern int ip_rx_to_host;
-
 /**
  * Give the accepted, whole datagram of `total_len` bytes at `data` to its
  * protocol: offered whole to the raw sockets of its protocol (`raw_rx`),
@@ -304,28 +294,47 @@ struct netns;
  * leave it, which the hooks of LOCAL_IN see, and then as those leave it,
  * which a socket's filter reads (SKF_AD_MARK).
  *
+ * `rx_ifindex` is the index of the card whose frame `ethernet_rx` is passing
+ * to IPv4 or IPv6, 0 for a datagram off the loopback backlog and outside a
+ * receive: a TCP connection bound to a card takes segments that came by it
+ * alone. `rx_to_host` says whether that frame was sent to the card's own
+ * station address, or came by an interface of IP datagrams (`l3`), Linux's
+ * PACKET_HOST: only such a datagram is forwarded. `rx_link` is, while
+ * `ip6_loop_rx` delivers a datagram about a card's link (IP6_TXF_LINK), the
+ * card's index, in whose scope an ICMPv6 error takes the link-local peer it
+ * quotes; 0 otherwise.
+ *
  * Each is set only with interrupts off, and back to what it was before
  * interrupts are on again.
+ *
+ * `id` numbers the datagrams with DF this processor sends (`ip_next_id`).
  */
 struct ip_tx_context {
     const struct netns *ns;
-    uint32_t mark;
-    uint8_t tos;
     struct cgroup *group;
+    uint32_t mark;
     uint32_t rx_mark;
+    int rx_ifindex;
+    int rx_to_host;
+    int rx_link;
+    uint16_t id;
+    uint8_t tos;
 };
 
 /** The running processor's context. Called with interrupts off. */
 struct ip_tx_context *ip_tx_here(void);
 
-/* The running processor's namespace, mark, type of service, socket's cgroup
- * and receiving mark, as `ip_tx_context` says; each is an lvalue that a
- * sender sets and puts back. */
-#define ip_ns      (ip_tx_here()->ns)
-#define ip_mark    (ip_tx_here()->mark)
-#define ip_tos     (ip_tx_here()->tos)
-#define ip_group   (ip_tx_here()->group)
-#define ip_rx_mark (ip_tx_here()->rx_mark)
+/* The running processor's namespace, mark, type of service and socket's
+ * cgroup, and what it is receiving, as `ip_tx_context` says; each is an lvalue
+ * that a sender or a receiver sets and puts back. */
+#define ip_ns         (ip_tx_here()->ns)
+#define ip_mark       (ip_tx_here()->mark)
+#define ip_tos        (ip_tx_here()->tos)
+#define ip_group      (ip_tx_here()->group)
+#define ip_rx_mark    (ip_tx_here()->rx_mark)
+#define ip_rx_ifindex (ip_tx_here()->rx_ifindex)
+#define ip_rx_to_host (ip_tx_here()->rx_to_host)
+#define ip6_rx_link   (ip_tx_here()->rx_link)
 
 /** Drop the datagrams on the loopback backlog of the network namespace `ns`,
  * which has ended, so that none reaches a namespace made at its address
