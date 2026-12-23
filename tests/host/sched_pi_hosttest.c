@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/proc/balance.c rach2/sys/proc/autogroup.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -DRACH2_HOST_CPU
  */
 #define main ordinary_sched_rows

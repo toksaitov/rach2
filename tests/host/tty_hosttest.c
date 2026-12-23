@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/tty/n_tty.c rach2/sys/wcwidth.c
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The test's `schedule` runs a producer only after the consumer has blocked,
@@ -102,6 +103,7 @@ extern int dprintf(int fd, const char *format, ...);
 
 struct percpu cpu_table[NR_CPUS];
 process_t *proc_list;
+static struct cred root_cred;
 static process_t consumer, producer, poller;
 /* The processes' thread groups, which keep whether each left its terminal. */
 static struct tgroup consumer_group, producer_group, poller_group;
@@ -270,6 +272,31 @@ void signal_post_multi(process_t *p, int signo, const struct k_siginfo *info)
 {
     (void)info;
     signal_post(p, signo);
+}
+
+/** The record of the thread `pid` in the table, or NULL. */
+process_t *get_process(uint32_t pid)
+{
+    process_t *p;
+
+    for (p = proc_list; p; p = p->next) {
+        if (p->pid == pid && p->state != PROC_UNUSED) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/** The record of the group `pgid` after `after` in the table, or its first
+ * for NULL. */
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = after ? after->next : proc_list;
+
+    while (p && p->pgid != pgid) {
+        p = p->next;
+    }
+    return p;
 }
 
 /** The terminal rows signal only live leaders. */
@@ -669,6 +696,7 @@ static void setup_pair(void)
     clear(&producer_group, sizeof(producer_group));
     clear(&poller_group, sizeof(poller_group));
     consumer.tg = &consumer_group;
+    consumer.cred = producer.cred = poller.cred = &root_cred;
     producer.tg = &producer_group;
     poller.tg = &poller_group;
     consumer.state = PROC_RUNNING;
@@ -2077,7 +2105,7 @@ static void master_write_vector(void)
 static struct k_sigaction job_acts[KSIG_MAX + 1];
 /* A thread of the parent's process in `job_check`, alive after its
  * leader, the producer, has exited. */
-static process_t parent_thread;
+static process_t parent_thread = {.cred = &root_cred};
 
 /**
  * A process of a background group of the session the slave controls takes
@@ -2098,6 +2126,7 @@ static void job_check(void)
     consumer.space_root = 1;
     consumer.sigacts = job_acts;
     producer.tgid = producer.pgid = 2;
+    producer_group.threads = &producer;
     producer.parent_pid = 1;
     producer.space_root = 1;
     pair.slave.sid = 1;
@@ -2127,7 +2156,7 @@ static void job_check(void)
     CHECK(tty_job_check(&pair.slave, SIGTTOU) == -EIO && signals_posted == 1,
           "a group whose parent outside it has ended is orphaned");
     clear(&parent_thread, sizeof(parent_thread));
-    producer.next = &parent_thread;
+    producer.next = producer.group_link.next = &parent_thread;
     parent_thread.pid = 7;
     parent_thread.tgid = parent_thread.pgid = 2;
     parent_thread.sid = 1;
@@ -2136,7 +2165,7 @@ static void job_check(void)
     parent_thread.state = PROC_READY;
     CHECK(tty_job_check(&pair.slave, SIGTTOU) == -EINTR && signals_posted == 2,
           "a parent whose leader exited while a thread runs keeps the group joined");
-    producer.next = NULL;
+    producer.next = producer.group_link.next = NULL;
     proc_list = NULL;
 }
 

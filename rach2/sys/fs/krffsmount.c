@@ -18,6 +18,7 @@
 #include "../block/block.h"
 #include "bcache.h"
 #include "krffs.h"
+#include "pathbuf.h"
 #include "vfs.h"
 #include "walkseq.h"
 
@@ -847,7 +848,7 @@ static int made_errno(int rc)
  * caller. */
 static uint32_t maker_uid(void)
 {
-    return current_proc ? proc_fsuid(current_proc) : 0;
+    return current_proc ? current_fsuid() : 0;
 }
 
 /**
@@ -863,7 +864,7 @@ static int maker_gid(struct vfs_mount *mnt, void *dir, uint32_t *gid, uint32_t *
     uint64_t at = offset_of(mnt, dir);
     krffs_node_t head;
 
-    *gid = current_proc ? proc_fsgid(current_proc) : 0;
+    *gid = current_proc ? current_fsgid() : 0;
     *bit = 0;
     if (at == 0) {
         return 0;
@@ -1071,15 +1072,7 @@ static int kv_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
  */
 static int cwd_at(struct vfs_mount *mnt, uint64_t at)
 {
-    const process_t *pr;
-
-    for (pr = proc_list; pr; pr = pr->next) {
-        if (pr->fs && pr->fs->cwd_mnt && vfs_mount_base(pr->fs->cwd_mnt) == vfs_mount_base(mnt) &&
-            pr->fs->cwd_node == handle_of(at)) {
-            return 1;
-        }
-    }
-    return vfs_walk_holds(mnt, handle_of(at));
+    return proc_dir_held(mnt, handle_of(at), 0) || vfs_walk_holds(mnt, handle_of(at));
 }
 
 /**

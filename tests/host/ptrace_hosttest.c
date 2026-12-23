@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/proc/child_signal.c rach2/sys/proc/siginfo.c
+ * host-deps: tests/host/compat/proc_children_host.c
  *
  * A register-set request holds the stop across its iovec and payload
  * copies. During either copy a sibling request cannot resume the tracee,
@@ -19,6 +20,7 @@ extern int printf(const char *format, ...);
 extern void *malloc(unsigned long bytes);
 extern void free(void *ptr);
 
+static struct cred self_cred, tracee_cred;
 static process_t self, tracee;
 static struct tgroup self_group, tracee_group;
 static struct mm space;
@@ -249,16 +251,22 @@ static void setup(void)
 {
     k_memset(&self, 0, sizeof(self));
     k_memset(&tracee, 0, sizeof(tracee));
+    k_memset(&self_cred, 0, sizeof(self_cred));
+    k_memset(&tracee_cred, 0, sizeof(tracee_cred));
+    self.cred = &self_cred;
+    tracee.cred = &tracee_cred;
     k_memset(&self_group, 0, sizeof(self_group));
     k_memset(&tracee_group, 0, sizeof(tracee_group));
     self.pid = self.tgid = 10;
-    self.ruid = 5;
+    self_cred.ruid = 5;
     self.tg = &self_group;
     self.state = PROC_RUNNING;
     self_group.live = 1;
+    self_group.threads = &self;
+    tracee_group.threads = &tracee;
     self.next = &tracee;
     tracee.pid = tracee.tgid = 11;
-    tracee.ruid = 7;
+    tracee_cred.ruid = 7;
     tracee.tg = &tracee_group;
     tracee.mm = &space;
     tracee.state = PROC_STOPPED;

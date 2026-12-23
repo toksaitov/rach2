@@ -787,8 +787,8 @@ static uint64_t sched_hold_running(void)
  * Real-time threads stay on their lists, where selection passes over them
  * (`sched_may_run`). The end of the hold puts every held thread back as a
  * wake does, and asks its processor to select. Each ready thread's wait so
- * far is counted at the start, and starts again at the end. The caller
- * holds the big lock, which keeps `proc_list` still.
+ * far is counted at the start, and starts again at the end. The walk is
+ * under RCU: a thread made meanwhile meets `waits_held` at its first wake.
  */
 void sched_hold_waits(int hold)
 {
@@ -798,7 +798,9 @@ void sched_hold_waits(int hold)
     int kick;
 
     waits_held = hold;
-    for (p = proc_list; p; p = p->next) {
+    rcu_read_lock();
+    proc_for_each(p)
+    {
         if (p == cpu_table[p->cpu].idle || cpu_table[p->cpu].current == p) {
             continue;
         }
@@ -822,6 +824,7 @@ void sched_hold_waits(int hold)
             p->queued_ns = now;
         }
     }
+    rcu_read_unlock();
     if (hold) {
         kicks = sched_hold_running();
     }
@@ -3030,11 +3033,14 @@ void sched_rq_debug(int c, struct sched_rq_debug *out)
     out->nr_running = sched_balance_nr(c);
     out->nr_switches = cpu_table[c].switches;
     out->nr_uninterruptible = 0;
-    for (t = proc_list; t; t = t->next) {
+    rcu_read_lock();
+    proc_for_each(t)
+    {
         if (t->cpu == c && t->state == PROC_BLOCKED && t->uninterruptible) {
             out->nr_uninterruptible++;
         }
     }
+    rcu_read_unlock();
     out->curr_pid = cur && cur != cpu_table[c].idle ? (int)cur->pid : 0;
     out->clock = fair_rqs[c].clock;
     out->clock_task = fair_rqs[c].clock_task;
@@ -3377,7 +3383,9 @@ void sched_task_counts(uint32_t *active, uint32_t *total)
 
     *active = 0;
     *total = 0;
-    for (p = proc_list; p; p = p->next) {
+    rcu_read_lock();
+    proc_for_each(p)
+    {
         if (p == proc_idle || p->state == PROC_UNUSED) {
             continue;
         }
@@ -3386,6 +3394,7 @@ void sched_task_counts(uint32_t *active, uint32_t *total)
             ++*active;
         }
     }
+    rcu_read_unlock();
 }
 
 /**

@@ -32,6 +32,8 @@
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/cred_first.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -516,17 +518,19 @@ extern void free(void *ptr);
 
 /* The dispositions of the model's threads, none set. */
 static struct k_sigaction actions[KSIG_MAX + 1];
-static process_t process = {.sigacts = actions}, thread = {.sigacts = actions},
-                 stranger = {.sigacts = actions};
+static struct cred process_cred, stranger_cred;
+static process_t process = {.sigacts = actions, .cred = &process_cred},
+                 thread = {.sigacts = actions, .cred = &process_cred},
+                 stranger = {.sigacts = actions, .cred = &stranger_cred};
 process_t *proc_list = &process;
 
 /** Give `process` sets of its own: words `w0` and `w1`, permitted and
  * effective alike. Clearing `caps_own` gives back those its euid implies. */
 static void caps_give(uint32_t w0, uint32_t w1)
 {
-    process.caps_own = 1;
-    process.cap_prm[0] = process.cap_eff[0] = w0;
-    process.cap_prm[1] = process.cap_eff[1] = w1;
+    process_cred.caps_own = 1;
+    process_cred.cap_prm[0] = process_cred.cap_eff[0] = w0;
+    process_cred.cap_prm[1] = process_cred.cap_eff[1] = w1;
 }
 static struct tgroup group, other_group;
 /* The directory the reader runs in, which is not the reaped process's. */
@@ -544,6 +548,7 @@ static int mem_reads;
  * since its end and its reap free its record and its address space; NULL
  * once reaped. */
 static process_t *reading;
+static struct cred powerless_cred = {.caps_own = 1}; /* and no capability */
 static struct tgroup reading_group;
 static int reaps;
 /* What a walk from outside an address space does before and after its lock
@@ -2149,10 +2154,10 @@ static void syscall_wchan_rows(void)
     stranger.state = PROC_BLOCKED;
     stranger.space_root = 0x1000;
     stranger.wchan = "futex_wait_queue";
-    stranger.ruid = 2000;
-    stranger.euid = 2000;
-    process.ruid = 1000;
-    process.euid = 1000;
+    stranger_cred.ruid = 2000;
+    stranger_cred.euid = 2000;
+    process_cred.ruid = 1000;
+    process_cred.euid = 1000;
     {
         struct procfs_text text;
 
@@ -2162,9 +2167,9 @@ static void syscall_wchan_rows(void)
         kfree(text.buf);
     }
     check(pid_file_reads(11, 1, "0"), "another user's process reads 0 from wchan");
-    process.ruid = process.euid = 0;
+    process_cred.ruid = process_cred.euid = 0;
     check(pid_file_reads(11, 1, "futex_wait_queue"), "a privileged caller reads its wchan");
-    stranger.ruid = stranger.euid = 0;
+    stranger_cred.ruid = stranger_cred.euid = 0;
     stranger.state = PROC_READY;
     stranger.space_root = 0;
     thread.state = PROC_READY;
@@ -2208,12 +2213,12 @@ static void task_ids(void)
 static void task_owners(void)
 {
     struct mm *saved_mm = process.mm;
-    uint32_t saved_uid = process.euid, saved_gid = process.egid;
+    uint32_t saved_uid = process_cred.euid, saved_gid = process_cred.egid;
     uint32_t saved_dumpable = space.dumpable, uid, gid;
     int dumpable;
 
-    process.euid = 1000;
-    process.egid = 1001;
+    process_cred.euid = 1000;
+    process_cred.egid = 1001;
     process.mm = &space;
     for (dumpable = 0; dumpable <= 2; dumpable++) {
         space.dumpable = (uint32_t)dumpable;
@@ -2233,8 +2238,8 @@ static void task_owners(void)
           "a file belongs to root after the address space is gone");
     check(procfs_pid_owner(99, 0040555u, &uid, &gid) == -ENOENT, "a missing process has no owner");
     process.mm = saved_mm;
-    process.euid = saved_uid;
-    process.egid = saved_gid;
+    process_cred.euid = saved_uid;
+    process_cred.egid = saved_gid;
     space.dumpable = saved_dumpable;
 }
 
@@ -2264,22 +2269,23 @@ static void descriptor_links(void)
 static void descriptor_search_ids(void)
 {
     process_t *saved = current_proc;
-    uint32_t saved_uid = process.euid, saved_gid = process.egid;
-    uint32_t saved_ruid = process.ruid, saved_rgid = process.rgid;
-    uint32_t saved_suid = process.suid, saved_sgid = process.sgid;
+    uint32_t saved_uid = process_cred.euid, saved_gid = process_cred.egid;
+    uint32_t saved_ruid = process_cred.ruid, saved_rgid = process_cred.rgid;
+    uint32_t saved_suid = process_cred.suid, saved_sgid = process_cred.sgid;
     struct mm *saved_mm = process.mm;
     uint32_t saved_dumpable = space.dumpable;
-    process_t caller = {0};
+    struct cred caller_cred = {0};
+    process_t caller = {.cred = &caller_cred};
     struct synth_dir sd = {0};
     fd_entry_t e = {0};
     int pid, tid;
 
-    process.euid = process.ruid = process.suid = 1001;
-    process.egid = process.rgid = process.sgid = 1001;
+    process_cred.euid = process_cred.ruid = process_cred.suid = 1001;
+    process_cred.egid = process_cred.rgid = process_cred.sgid = 1001;
     process.mm = &space;
     space.dumpable = 1;
-    caller.euid = caller.egid = 1001;
-    caller.ruid = caller.rgid = 1000;
+    caller_cred.euid = caller_cred.egid = 1001;
+    caller_cred.ruid = caller_cred.rgid = 1000;
     caller.tg = &other_group;
     current_proc = &caller;
     check(procfs_fd_dir_access(VNODE_PROC_FD_DIR, 7, 1, 1) == -EACCES &&
@@ -2288,15 +2294,15 @@ static void descriptor_search_ids(void)
     check(procfs_fd_dir_access(VNODE_PROC_FDINFO_DIR, 7, 1, 1) == -EACCES &&
               procfs_fd_dir_access(VNODE_PROC_FDINFO_DIR, 7, 1, 0) == 0,
           "proc fdinfo ptrace uses access's selected IDs");
-    caller.euid = 0;
-    caller.caps_own = 1;
-    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_PTRACE);
-    caller.cap_prm[1] = caller.cap_eff[1] = CAP_HIGH_WORD;
+    caller_cred.euid = 0;
+    caller_cred.caps_own = 1;
+    caller_cred.cap_prm[0] = caller_cred.cap_eff[0] = ~(1u << CAP_SYS_PTRACE);
+    caller_cred.cap_prm[1] = caller_cred.cap_eff[1] = CAP_HIGH_WORD;
     check(!procfs_may_read_as(7, 0), "root without SYS_PTRACE cannot override mismatched IDs");
-    caller.cap_prm[0] = caller.cap_eff[0] = ~(1u << CAP_SYS_ADMIN);
+    caller_cred.cap_prm[0] = caller_cred.cap_eff[0] = ~(1u << CAP_SYS_ADMIN);
     check(procfs_may_read_as(7, 0), "SYS_PTRACE suffices after dropping SYS_ADMIN");
-    caller.euid = 1001;
-    caller.caps_own = 0;
+    caller_cred.euid = 1001;
+    caller_cred.caps_own = 0;
     sd.own.kept = 1;
     sd.own.node[0] = VNODE_PROC_FDINFO_DIR;
     sd.own.node[2] = 7;
@@ -2348,12 +2354,12 @@ static void descriptor_search_ids(void)
     current_proc = saved;
     process.mm = saved_mm;
     space.dumpable = saved_dumpable;
-    process.euid = saved_uid;
-    process.egid = saved_gid;
-    process.ruid = saved_ruid;
-    process.rgid = saved_rgid;
-    process.suid = saved_suid;
-    process.sgid = saved_sgid;
+    process_cred.euid = saved_uid;
+    process_cred.egid = saved_gid;
+    process_cred.ruid = saved_ruid;
+    process_cred.rgid = saved_rgid;
+    process_cred.suid = saved_suid;
+    process_cred.sgid = saved_sgid;
 }
 
 /** Hold the task identity at lookup for each proc task directory. */
@@ -3157,10 +3163,13 @@ static void oom_values(void)
  */
 static void oom_floor(void)
 {
+    struct cred user_cred;
     process_t user;
 
     k_memset(&user, 0, sizeof(user));
-    user.euid = 1000;
+    k_memset(&user_cred, 0, sizeof(user_cred));
+    user_cred.euid = 1000;
+    user.cred = &user_cred;
     user.tg = &other_group;
     check(oom_write(&user, "300") == 3 && oom_write(&user, "0") == 1 && oom_reads("0\n"),
           "a caller without privilege raises the value and lowers it to the floor");
@@ -3233,6 +3242,7 @@ static void reaped_during_read(void)
     reading->pid = reading->tgid = 13;
     reading->state = PROC_READY;
     reading->tg = &reading_group;
+    reading->cred = &process_cred;
     reading->mm = mm;
     reading_group.leader = reading;
     reading_group.live = 1;
@@ -3440,7 +3450,7 @@ static int make_reaped(void)
     reading->tg = &group;
     reading->mm = mm;
     reading->sigacts = acts;
-    reading->caps_own = 1; /* and no capability */
+    reading->cred = &powerless_cred;
     reading->cpu = 2;
     return 1;
 }
@@ -4478,9 +4488,9 @@ static void pci_config_rows(void)
     k_memset(e, 0, sizeof(*e));
     k_memset(&mem_ofd, 0, sizeof(mem_ofd));
     e->ofd = &mem_ofd;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     check(procfs_open_pciconfig(&vp, 2) == -EACCES, "unprivileged config write open is refused");
-    process.euid = 0;
+    process_cred.euid = 0;
     check(procfs_open_pciconfig(&vp, 2 | PROCFS_O_CLOEXEC) == 0 &&
               e->flags == (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_CLOEXEC),
           "privileged binary config open keeps its access and close-on-exec flags");
@@ -4524,10 +4534,10 @@ static void pci_config_rows(void)
     check(procfs_pciconfig_read(e, got, 1) == 0 && procfs_pciconfig_write(e, data, 1) == 0,
           "a wide offset never wraps into the header");
     pci_extended = 0;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     e->ofd->offset = 64;
     check(procfs_pciconfig_read(e, got, 1) == 0, "unprivileged reads stop at the header");
-    process.euid = 0;
+    process_cred.euid = 0;
     procfs_close(e);
 }
 
@@ -4599,30 +4609,30 @@ static void pci_bar_file_rows(void)
     check(sysfs_pci_bar_size(0x20, 0) == 0x800000u && sysfs_pci_bar_size(0x20, 4) == 0x4000u &&
               sysfs_pci_bar_size(0x20, 6) == 0,
           "and each is as long as its BAR");
-    process.euid = 1000;
+    process_cred.euid = 1000;
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 0) == -EACCES,
           "an unprivileged caller opens no resource file, even to read");
-    process.euid = 0;
-    process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.euid = 0;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = PROC_FSUID_OWN;
     caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 0) == -EACCES,
           "nor root once setfsuid(1000) takes its file-system id and with it CAP_DAC_OVERRIDE");
-    process.fs_own = 0;
+    process_cred.fs_own = 0;
     caps_give(0, 0);
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 2) == 0,
           "but uid 0 opens it as its owner with every capability dropped");
     procfs_close(&entries[0]);
-    process.caps_own = 0;
-    process.euid = 1000;
-    process.fsuid = 0;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.caps_own = 0;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = PROC_FSUID_OWN;
     check(bar_file_open(SYSFS_PCI_RESOURCE0, 1) == 0,
           "and so does a user whose file-system id is root's");
     procfs_close(&entries[0]);
-    process.euid = 0;
-    process.fsuid = 0;
-    process.fs_own = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = 0;
     check(bar_file_open(SYSFS_PCI_RESOURCE0 + 1, 2) == -ENOENT, "nor anyone a BAR without one");
 }
 
@@ -4687,10 +4697,10 @@ static void pci_bar_wc_rows(void)
               sysfs_pci_attr_present(0x20, SYSFS_PCI_RESOURCE0),
           "without PAT write-combining, only the uncached file exists");
     pci_no_wc = 0;
-    process.euid = 1000;
+    process_cred.euid = 1000;
     check(bar_file_open(SYSFS_PCI_RESOURCE0_WC, 0) == -EACCES,
           "an unprivileged caller cannot open the write-combining alias");
-    process.euid = 0;
+    process_cred.euid = 0;
     check(bar_file_open(SYSFS_PCI_RESOURCE0_WC, 2) == 0 && bar_file_map(1, 512) == 0 &&
               mapped_cache == VM_PROT_WC && mapped_ops == &pcibar_vm_ops &&
               mapped_ops->page(mapped_obj, 1, &phys) == 0 && phys == 0xFE001000u,
@@ -5020,8 +5030,8 @@ static void sysattr_trunc_rows(void)
     int hw = sysfs_add_attr(dir, &rw, NULL, 0), hr = sysfs_add_attr(dir, &ro, NULL, 0);
 
     check(dir > 0 && hw > 0 && hr > 0, "a 0644 and a 0444 attribute are made");
-    process.euid = 1000;
-    process.fsuid = 1000;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 1000;
     check(!reg_read_refused(hw) && reg_open_refused(hw, PROCFS_O_TRUNC),
           "a user reads the 0644 one, and O_RDONLY | O_TRUNC needs the write it lacks");
     check(reg_open_refused(hr, PROCFS_O_TRUNC) && !dmi_open_refused(DMI_PRODUCT_NAME, 0) &&
@@ -5032,9 +5042,9 @@ static void sysattr_trunc_rows(void)
     caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
     check(!dmi_open_refused(DMI_PRODUCT_SERIAL, 0) && !reg_open_refused(hr, PROCFS_O_TRUNC),
           "but may holding CAP_DAC_READ_SEARCH, and with CAP_DAC_OVERRIDE truncate a 0444 file");
-    process.caps_own = 0;
-    process.euid = 0;
-    process.fsuid = 0;
+    process_cred.caps_own = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
     check(!reg_open_refused(hw, PROCFS_O_TRUNC) && !reg_open_refused(hr, PROCFS_O_TRUNC) &&
               !dmi_open_refused(DMI_PRODUCT_SERIAL, PROCFS_O_TRUNC),
           "root opens either with O_TRUNC, by its bits or CAP_DAC_OVERRIDE");
@@ -5044,14 +5054,14 @@ static void sysattr_trunc_rows(void)
     check(reg_open_refused(hr, PROCFS_O_TRUNC) &&
               dmi_open_refused(DMI_CHASSIS_SERIAL, PROCFS_O_TRUNC),
           "but not a file whose owner's bits do not write");
-    process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = PROC_FSUID_OWN;
     caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(dmi_open_refused(DMI_PRODUCT_SERIAL, 0),
           "effective root after setfsuid(1000) may not read the 0400 serial");
-    process.caps_own = 0;
-    process.fsuid = 0;
-    process.fs_own = 0;
+    process_cred.caps_own = 0;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = 0;
     sysfs_remove(dir);
 }
 
@@ -5077,10 +5087,10 @@ static void sysattr_direction_rows(void)
 
     check(dir > 0 && hb > 0 && hs > 0 && hr > 0,
           "the write-only and read-only attributes are made");
-    process.euid = 1000;
-    process.fsuid = 1000;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 1000;
     caps_give(0xFFFFFFFFu, CAP_HIGH_WORD);
-    process.cap_inh[0] = process.cap_amb[0] = 1u << CAP_DAC_OVERRIDE;
+    process_cred.cap_inh[0] = process_cred.cap_amb[0] = 1u << CAP_DAC_OVERRIDE;
     check(cap_holds(&process, CAP_DAC_OVERRIDE), "a user holds CAP_DAC_OVERRIDE as ambient");
     check(reg_file_open(hb, 2) == -EACCES,
           "and is refused an O_RDWR open of a write-only file with no show");
@@ -5092,12 +5102,12 @@ static void sysattr_direction_rows(void)
     check(reg_file_open(hr, 1) == -EACCES && reg_file_open(hr, 2) == -EACCES,
           "and a read-only file with a store refuses it a write");
     check(!reg_read_refused(hr), "but reads to it");
-    process.caps_own = 0;
-    process.cap_inh[0] = process.cap_amb[0] = 0;
+    process_cred.caps_own = 0;
+    process_cred.cap_inh[0] = process_cred.cap_amb[0] = 0;
     check(reg_file_open(hb, 1) == -EACCES && reg_read_refused(hb),
           "a user without the capability opens the write-only file neither way");
-    process.euid = 0;
-    process.fsuid = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
     check(reg_file_open(hb, 1) == 0, "root writes the write-only file by its mode");
     procfs_close(&entries[0]);
     check(reg_file_open(hb, 2) == -EACCES && reg_read_refused(hb),
@@ -5142,31 +5152,31 @@ static void sysattr_file_rows(void)
           "a write past a page is taken in part and moves the offset by the page taken");
     procfs_close(e);
 
-    process.euid = 0;
-    process.fsuid = 1000;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.euid = 0;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = PROC_FSUID_OWN;
     caps_give(0xFFFFFFFFu & ~CAP_FS_WORD0, CAP_HIGH_WORD & ~CAP_FS_WORD1);
     check(reg_file_open(h, 1) == -EACCES,
           "effective root is refused once setfsuid(1000) takes its file-system id");
-    process.fsuid = 0;
-    process.fs_own = 0;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = 0;
     caps_give(0xFFFFFFFFu & ~(1u << CAP_SYS_ADMIN), CAP_HIGH_WORD);
     check(reg_file_open(h, 2) == 0, "uid 0 without CAP_SYS_ADMIN opens it as its owner, by mode");
     procfs_close(e);
     caps_give(0, 0);
     check(reg_file_open(h, 1) == 0, "and so it does with every capability dropped");
     procfs_close(e);
-    process.caps_own = 0;
-    process.euid = 1000;
-    process.fsuid = 0;
-    process.fs_own = PROC_FSUID_OWN;
+    process_cred.caps_own = 0;
+    process_cred.euid = 1000;
+    process_cred.fsuid = 0;
+    process_cred.fs_own = PROC_FSUID_OWN;
     check(reg_file_open(h, 1) == 0, "and a user whose file-system id is root's");
     procfs_close(e);
-    process.fsuid = 1000;
-    process.fs_own = 0;
+    process_cred.fsuid = 1000;
+    process_cred.fs_own = 0;
     check(reg_file_open(h, 1) == -EACCES, "while another user is refused");
-    process.euid = 0;
-    process.fsuid = 0;
+    process_cred.euid = 0;
+    process_cred.fsuid = 0;
     sysfs_remove(dir);
     sysattr_direction_rows();
     sysattr_trunc_rows();

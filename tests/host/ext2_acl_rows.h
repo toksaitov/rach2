@@ -68,8 +68,8 @@ static uint32_t acl_mode(void *n)
 /** Act as user `uid` of group `gid`, root for 0. */
 static void acl_as(uint32_t uid, uint32_t gid)
 {
-    proc_a.euid = uid;
-    proc_a.egid = gid;
+    proc_a_cred.euid = uid;
+    proc_a_cred.egid = gid;
 }
 
 /** Whether `list` of `len` bytes, a listxattr answer, holds `name`. */

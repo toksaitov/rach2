@@ -2510,8 +2510,8 @@ static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32
         }
         return rc;
     }
-    EXT2_NODE_SET(n, uid, current_proc ? proc_fsuid(current_proc) : 0);
-    EXT2_NODE_SET(n, gid, current_proc ? proc_fsgid(current_proc) : 0);
+    EXT2_NODE_SET(n, uid, current_proc ? current_fsuid() : 0);
+    EXT2_NODE_SET(n, gid, current_proc ? current_fsgid() : 0);
     if (dir->mode & S_ISGID_) {
         EXT2_NODE_SET(n, gid, dir->gid);
         if ((mode & S_IFMT_) == S_IFDIR_) {

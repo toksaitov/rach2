@@ -3,6 +3,8 @@
  *
  * host-deps: rach2/sys/proc/child_signal.c tests/host/compat/bkl_held.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/proc_children_host.c
  *
  * The file callbacks wait on a queue of the kernel's wait queue code, which
  * is included whole. The scheduler substitute releases the lock only after
@@ -11,10 +13,9 @@
  *
  * The thread's address space must go at its end, once, after its futex words,
  * which are in it, and before its files and the publication of its death, as
- * Linux's exit_mm drops it before the zombie can be reaped, and the processor
- * must go on in the kernel's directory. What closing the files put on the
- * loopback backlog is delivered once, with interrupts off, before the
- * directories go and the death is published.
+ * Linux's exit_mm drops it before the zombie can be reaped. What closing the
+ * files put on the loopback backlog is delivered once, with interrupts off,
+ * before the directories go and the death is published.
  */
 #define WAIT_QUEUE_HOSTTEST
 #include "proc/wait_queue.c"
@@ -42,9 +43,6 @@ unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
     return was;
 }
 uint32_t proc_dead_threads;
-page_dir_t *_kernel_dir;
-static page_dir_t kernel_dir;
-static page_dir_t *loaded;
 static int dropped;
 static wait_queue_t lock_wait;
 static int lock_free;
@@ -268,14 +266,6 @@ void mm_drop(struct process *p)
     dropped++;
 }
 
-/** Load `dir`, which must be the kernel's, once the address space is gone. */
-void switch_page_directory(page_dir_t *dir)
-{
-    CHECK(dir == _kernel_dir && dropped == 1,
-          "the processor goes on in the kernel's directory once the address space is gone");
-    loaded = dir;
-}
-
 /**
  * Count the release of a vfork parent, which comes after the files and the
  * directories.
@@ -334,8 +324,6 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     with_parent = has_parent;
     closed = cwd_released = root_released = adopted = notified = switches = vfork_released = 0;
     thread_released = dropped = loop_drained = irq_off = 0;
-    loaded = 0;
-    _kernel_dir = &kernel_dir;
     child.pid = 42;
     child.tgid = 42;
     child.tg = &child_group;
@@ -358,8 +346,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
 
     CHECK(switches == files + directory, "every requested wait was reached");
     CHECK(thread_released == 1, "the thread's futexes are released once");
-    CHECK(dropped == 1 && loaded == _kernel_dir,
-          "the address space goes once, at the thread's end");
+    CHECK(dropped == 1, "the address space goes once, at the thread's end");
     CHECK(child_group.live == 0, "the process has no thread left");
     CHECK(child.state == PROC_ZOMBIE, "cleanup ends as a zombie");
     CHECK(child.exit_code == status, "the encoded wait status is preserved");

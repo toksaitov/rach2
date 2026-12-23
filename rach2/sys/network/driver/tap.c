@@ -465,11 +465,11 @@ static int tap_in_group(uint32_t gid)
 {
     uint32_t i;
 
-    if (current_proc->egid == gid) {
+    if (current_proc->cred->egid == gid) {
         return 1;
     }
-    for (i = 0; i < current_proc->ngroups; i++) {
-        if (current_proc->groups[i] == gid) {
+    for (i = 0; i < current_proc->cred->ngroups; i++) {
+        if (current_proc->cred->groups[i] == gid) {
             return 1;
         }
     }
@@ -481,7 +481,7 @@ static int tap_in_group(uint32_t gid)
  * to change the interfaces. */
 static int tap_not_capable(const struct tap *t)
 {
-    return ((t->owner >= 0 && (int64_t)current_proc->euid != t->owner) ||
+    return ((t->owner >= 0 && (int64_t)current_proc->cred->euid != t->owner) ||
             (t->group >= 0 && !tap_in_group((uint32_t)t->group))) &&
            !net_admin();
 }

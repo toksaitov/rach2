@@ -92,7 +92,7 @@ static struct autogroup *autogroup_set_thread(struct process *p, struct autogrou
     return old;
 }
 
-/** Whether `t` is a thread of `tg` that runs in user mode: one that has
+/** Whether `t`, a thread of its process, runs in user mode: one that has
  * not ended or begun to, Linux's test of PF_EXITING. A thread that a clone
  * still builds, PROC_UNUSED, is none: it has no group until the clone's
  * `autogroup_fork`, after the clone's last failure, joins it to its thread
@@ -100,10 +100,9 @@ static struct autogroup *autogroup_set_thread(struct process *p, struct autogrou
  * thread group's list, which a clone joins after its last failure
  * (kernel/sched/autogroup.c:184-185, kernel/fork.c:2578-2626). A clone that
  * fails therefore leaves no group a member it never gives back. */
-static int autogroup_member(const struct process *t, const struct tgroup *tg)
+static int autogroup_member(const struct process *t)
 {
-    return t->tg == tg && t->state != PROC_ZOMBIE && t->state != PROC_UNUSED &&
-           t->futex_exit_state == 0;
+    return t->state != PROC_ZOMBIE && t->state != PROC_UNUSED && t->futex_exit_state == 0;
 }
 
 void autogroup_setsid(struct process *p)
@@ -112,16 +111,21 @@ void autogroup_setsid(struct process *p)
     struct tgroup *tg = p->tg;
     struct autogroup *prev = tg->autogroup;
     process_t *t;
+    uint32_t flags;
 
     /* As Linux's autogroup_move_group: the threads move before the old
-     * group is let go. A thread that has begun to end keeps its group
-     * until its autogroup_exit, which the count of members waits for. */
+     * group is let go, whose reference keeps it through the walk. A thread
+     * that has begun to end keeps its group until its autogroup_exit, which
+     * the count of members waits for. */
+    flags = tasklist_read_lock();
     tg->autogroup = ag;
-    for (t = proc_list; t; t = t->next) {
-        if (autogroup_member(t, tg)) {
-            autogroup_free_if_gone(autogroup_set_thread(t, ag));
+    tgroup_for_each(t, tg)
+    {
+        if (autogroup_member(t)) {
+            (void)autogroup_set_thread(t, ag);
         }
     }
+    tasklist_read_unlock(flags);
     autogroup_put(prev);
 }
 
@@ -182,17 +186,21 @@ int autogroup_enabled(void)
 void autogroup_set_enabled(int on)
 {
     process_t *t;
+    uint32_t flags;
 
     on = on != 0;
     if (on == fair_groups_enabled) {
         return;
     }
+    flags = tasklist_read_lock();
     fair_groups_enabled = on;
-    for (t = proc_list; t; t = t->next) {
+    proc_for_each(t)
+    {
         if (t->sched_task_group) {
             tg_move_task(t, t->sched_task_group);
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 int autogroup_show(const struct process *p, unsigned long *id, int *nice)

@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/proc/orphan.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/tasklist_none.c
  *
  * The process list is a table of records, init's pid 1 among the parents,
  * and the terminal's group signal is a model that records each signal and
@@ -56,8 +57,20 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+/** The record of the group `pgid` after `after` in the table, or its first
+ * for NULL. */
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = after ? after->next : proc_list;
+
+    while (p && p->pgid != pgid) {
+        p = p->next;
+    }
+    return p;
+}
+
 /** The terminal's group signal: record `signo` and its group. */
-void tty_signal_group(int pgid, uint64_t serial, int signo)
+void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
 {
     if (sent_count < 8) {
         sent[sent_count] = signo;

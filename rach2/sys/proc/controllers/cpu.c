@@ -81,8 +81,10 @@ static void cpu_resync(struct cgroup *top)
 {
     struct process *p;
     struct task_group *tg;
+    uint32_t flags = tasklist_read_lock();
 
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         if (!cgroup_live(p) || !cgroup_contains(top, cgroup_member(p))) {
             continue;
         }
@@ -91,6 +93,7 @@ static void cpu_resync(struct cgroup *top)
             tg_set_cgroup(p, tg);
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 /** Give a group the default share and no cap, and the scheduler's group
@@ -147,11 +150,14 @@ static void cpu_attach(struct cgroup *from, struct cgroup *to, struct process *t
     struct process *t;
 
     (void)from;
-    for (t = thread->tg->threads; t; t = t->group_link.next) {
+    rcu_read_lock();
+    tgroup_for_each(t, thread->tg)
+    {
         if (cgroup_live(t)) {
             tg_set_cgroup(t, tg);
         }
     }
+    rcu_read_unlock();
 }
 
 /** Count the period of `s` that ends at the monotonic time `end` in

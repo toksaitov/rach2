@@ -206,32 +206,35 @@ static int fd_node_holders(const krffs_node_t *node, const fd_entry_t *except)
     const fd_entry_t *gone;
     int held = 0;
     process_t *pr;
+    fd_table_t *fds;
+    uint32_t list, flags;
     int i;
 
     if (!node) {
         return 0;
     }
-    for (pr = proc_list; pr; pr = pr->next) {
-        uint32_t flags;
-
-        if (!pr->fds) {
+    list = tasklist_read_lock();
+    proc_for_each(pr)
+    {
+        fds = fd_table_lock_of(pr, &flags);
+        if (!fds) {
             continue;
         }
-        flags = fd_table_lock(pr->fds);
-        for (i = 0; i < pr->fds->cap; i++) {
-            const fd_entry_t *e = fd_table_entry(pr->fds, i);
+        for (i = 0; i < fds->cap; i++) {
+            const fd_entry_t *e = fd_table_entry(fds, i);
 
             if (e != except && fd_root_node(e) == node) {
                 held++;
             }
         }
-        for (i = 0; (gone = fd_gone_entry(pr->fds, i)) != NULL; i++) {
+        for (i = 0; (gone = fd_gone_entry(fds, i)) != NULL; i++) {
             if (gone != except && fd_root_node(gone) == node) {
                 held++;
             }
         }
-        fd_table_unlock(pr->fds, flags);
+        fd_table_unlock(fds, flags);
     }
+    tasklist_read_unlock(list);
     if (unix_inflight_holds(node) || filemap_holds(node) || mm_exe_holds(vfs_root_mount(), node) ||
         fd_kept_holds(node) || vfs_bind_holds(node)) {
         held++;
@@ -3637,8 +3640,8 @@ static int cred_in_suppl(uint32_t gid)
 {
     uint32_t i;
 
-    for (i = 0; i < current_proc->ngroups; i++) {
-        if (current_proc->groups[i] == gid) {
+    for (i = 0; i < current_proc->cred->ngroups; i++) {
+        if (current_proc->cred->groups[i] == gid) {
             return 1;
         }
     }
@@ -3650,7 +3653,7 @@ static int cred_in_suppl(uint32_t gid)
  * access check matches. */
 static int cred_in_group(uint32_t gid)
 {
-    return gid == proc_fsgid(current_proc) || cred_in_suppl(gid);
+    return gid == current_fsgid() || cred_in_suppl(gid);
 }
 
 /** Bits Linux's chown removes from a non-directory before storing IDs. */
@@ -3672,7 +3675,7 @@ static uint32_t chown_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 {
     if ((mode & S_IFMT) != S_IFREG ||
-        (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+        (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return 0;
     }
     return chown_setid_bits(mode, uid, gid);
@@ -3692,7 +3695,7 @@ static int write_kill_setid(struct open_file *ofd)
     int rc, big;
 
     rc = filecap_kill(mnt, ofd->vnode);
-    if (rc != 0 || (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+    if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return rc;
     }
     rc = vfs_getattr(mnt, ofd->vnode, &st);
@@ -3735,7 +3738,7 @@ static int write_kill_setid(struct open_file *ofd)
  * is judged by the owner bits, else a group match (primary or supplementary)
  * by the group bits, else the other bits. DAC capabilities may override
  * the result for an inode whose IDs are mapped. The ids are the
- * file-system ones (`proc_fsuid`, `proc_fsgid`), which are the effective
+ * file-system ones (`cred_fsuid`, `cred_fsgid`), which are the effective
  * ones unless setfsuid or setfsgid set them apart. `use_real` judges by the
  * real ids instead, for access(2), the one call that asks who the process
  * really is, not who it is acting as.
@@ -3881,14 +3884,14 @@ static int32_t cred_sticky_ok(const krffs_node_t *dir, const krffs_node_t *victi
     if (krffs_node_head(dir, &d) != 0) {
         return -EIO;
     }
-    if (!(d.mode & KRFFS_MODE_STICKY) || proc_fsuid(current_proc) == d.uid) {
+    if (!(d.mode & KRFFS_MODE_STICKY) || current_fsuid() == d.uid) {
         return 0;
     }
     if (victim) {
         if (krffs_node_head(victim, &v) != 0) {
             return -EIO;
         }
-        if (proc_fsuid(current_proc) == v.uid || inode_capable(v.uid, v.gid, CAP_FOWNER)) {
+        if (current_fsuid() == v.uid || inode_capable(v.uid, v.gid, CAP_FOWNER)) {
             return 0;
         }
     }
@@ -4033,7 +4036,7 @@ static int32_t proc_fd_entry(const struct vpath *vp, process_t **owner, fd_entry
         return -ENOENT;
     }
     if (p->fds != current_proc->fds && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
-        p->euid != proc_fsuid(current_proc)) {
+        proc_cred(p)->euid != current_fsuid()) {
         return -EACCES;
     }
     return proc_fd_hold(vp, owner, src);
@@ -4776,7 +4779,7 @@ static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct sy
 static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, uint32_t mode)
 {
     uint32_t perm = mode & 07777u & ~current_proc->fs->umask;
-    uint32_t gid = proc_fsgid(current_proc);
+    uint32_t gid = current_fsgid();
     krffs_node_t n;
     krffs_node_t p;
 
@@ -4789,8 +4792,7 @@ static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, 
             perm |= 02000u;
         }
     }
-    if (krffs_node_set_owner(node, proc_fsuid(current_proc), gid, KRFFS_SET_UID | KRFFS_SET_GID) !=
-            0 ||
+    if (krffs_node_set_owner(node, current_fsuid(), gid, KRFFS_SET_UID | KRFFS_SET_GID) != 0 ||
         krffs_node_set_mode(node, (uint16_t)((n.mode & ~07777u) | perm)) != 0) {
         return -EIO;
     }
@@ -6004,7 +6006,7 @@ static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_
     } else if (type == S_IFIFO) {
         level = vfs_protected_fifos;
     }
-    if (level == 0 || st.uid == dir->uid || st.uid == proc_fsuid(current_proc)) {
+    if (level == 0 || st.uid == dir->uid || st.uid == current_fsuid()) {
         return 0;
     }
     if ((dir->mode & 0002u) || (level >= 2 && (dir->mode & 0020u))) {
@@ -6677,21 +6679,26 @@ static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldr
 }
 
 /** The first process of the mount namespace `ns` whose root is still the
- * old root, the root of `omnt` at `onode`, NULL for the machine's; or NULL
- * when none is. The search starts again after each move, since a move may
- * sleep and the list change meanwhile. */
+ * old root, the root of `omnt` at `onode`, NULL for the machine's, with a
+ * reference to its record; or NULL when none is. The search starts again
+ * after each move, since a move may sleep and the list change meanwhile. */
 static process_t *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
                              const void *onode)
 {
+    uint32_t flags = tasklist_read_lock();
+    struct vfs_ref at;
     process_t *q;
 
-    for (q = proc_list; q; q = q->next) {
-        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && q->fs && proc_mntns(q) == ns &&
-            q->fs->root_mnt == omnt && q->fs->root_node == onode) {
-            return q;
+    proc_for_each(q)
+    {
+        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_mntns(q) == ns &&
+            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode) {
+            proc_ref_get(q);
+            break;
         }
     }
-    return NULL;
+    tasklist_read_unlock(flags);
+    return q;
 }
 
 /**
@@ -6766,6 +6773,7 @@ long sys_pivot_root(isr_params_t *params)
     }
     while (rc == 0 && (q = pivot_next(ns, old.mnt, old.node)) != NULL) {
         pivot_one(q, &nref, oldroot, buf);
+        proc_ref_put(q);
     }
     if (rc == 0) {
         vfs_pivot_done();
@@ -6796,7 +6804,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
         return rc;
     }
     rc = vfs_getattr(parent->mnt, parent->node, &pst);
-    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == proc_fsuid(current_proc)) {
+    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
     }
     rc = parent->mnt->type->ops->lookup(parent->mnt, parent->node, leaf, &node);
@@ -6810,9 +6818,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
     if (rc != 0) {
         return rc;
     }
-    return est.uid == proc_fsuid(current_proc) || inode_capable(est.uid, est.gid, CAP_FOWNER)
-               ? 0
-               : -EPERM;
+    return est.uid == current_fsuid() || inode_capable(est.uid, est.gid, CAP_FOWNER) ? 0 : -EPERM;
 }
 
 /** Whether the entry `leaf` of the directory `parent`, the last component of
@@ -8573,7 +8579,7 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     if (copy_from_user(&want, (const void __user *)arg, sizeof(want)) != 0) {
         return -EFAULT;
     }
-    if (!proc_capable(current_proc, CAP_FOWNER) && proc_fsuid(current_proc) != st.uid) {
+    if (!proc_capable(current_proc, CAP_FOWNER) && current_fsuid() != st.uid) {
         return -EPERM;
     }
     if (((want ^ st.flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) &&
@@ -8791,7 +8797,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
     if (arg->op == VFS_XATTR_LIST || xattr_prefix(arg->name, "system."))
         return 0;
     if (write && filecap_named(arg->name)) {
-        if (current_proc->userns || !cap_holds(current_proc, CAP_SETFCAP))
+        if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SETFCAP))
             return -EPERM;
         return arg->op == VFS_XATTR_SET ? filecap_check(arg->value, arg->size) : 0;
     }
@@ -8806,7 +8812,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
         if ((st.mode & 0170000u) != 0100000u && (st.mode & 0170000u) != 0040000u)
             return write ? -EPERM : -ENODATA;
         if (write && (st.mode & 01000u) && (st.mode & 0170000u) == 0040000u &&
-            proc_fsuid(current_proc) != st.uid && !proc_capable(current_proc, CAP_FOWNER))
+            current_fsuid() != st.uid && !proc_capable(current_proc, CAP_FOWNER))
             return -EPERM;
     }
     return cred_access_ref(ref, write ? CRED_W : CRED_R, 0);
@@ -10645,8 +10651,7 @@ static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, ui
     }
     rc = cred_access_ref(parent, CRED_W, 0);
     if (rc == 0) {
-        rc = devtree_make(where, leaf, mode, target, proc_fsuid(current_proc),
-                          proc_fsgid(current_proc));
+        rc = devtree_make(where, leaf, mode, target, current_fsuid(), current_fsgid());
     }
     return rc < 0 ? rc : 0;
 }
@@ -15838,7 +15843,7 @@ static int32_t krffs_chmod_node(krffs_node_t *node, uint32_t mode)
  */
 static int32_t chown_rule(uint32_t ouid, uint32_t ogid, uint32_t uid, uint32_t gid)
 {
-    uint32_t fsuid = proc_fsuid(current_proc);
+    uint32_t fsuid = current_fsuid();
 
     if (inode_capable(ouid, ogid, CAP_CHOWN)) {
         return 0;
@@ -16091,7 +16096,7 @@ static int32_t chmod_synth(const struct vpath *vp, uint32_t mode)
     if (synth_is_link(vp)) {
         return -EOPNOTSUPP; /* a link's mode does not change, as on Linux */
     }
-    return proc_fsuid(current_proc) == 0 ? 0 : -EPERM; /* fixed metadata root owns */
+    return current_fsuid() == 0 ? 0 : -EPERM; /* fixed metadata root owns */
 }
 
 /**
@@ -16635,7 +16640,7 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
         pt->mode = (uint16_t)(mode & 0777u);
         return 0;
     }
-    return proc_fsuid(current_proc) == 0 ? 0 : -EPERM;
+    return current_fsuid() == 0 ? 0 : -EPERM;
 }
 
 long sys_fchmod(isr_params_t *params)
@@ -17346,7 +17351,7 @@ static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, co
  */
 static int32_t may_linkat(const struct vfs_ref *src, const struct vfs_stat *st)
 {
-    if (!vfs_protected_hardlinks || st->uid == proc_fsuid(current_proc) ||
+    if (!vfs_protected_hardlinks || st->uid == current_fsuid() ||
         proc_capable(current_proc, CAP_FOWNER)) {
         return 0;
     }
@@ -20603,7 +20608,7 @@ static int cachestat_allowed(fd_entry_t *e)
     if (fstat_fill(e, &st) != 0) {
         return 0;
     }
-    if ((uint32_t)st.st_uid == proc_fsuid(current_proc) || proc_capable(current_proc, CAP_FOWNER)) {
+    if ((uint32_t)st.st_uid == current_fsuid() || proc_capable(current_proc, CAP_FOWNER)) {
         return 1;
     }
     rc = access_fd(e, W_OK, AT_EACCESS, 0);
@@ -21876,18 +21881,8 @@ long sys_mknodat(isr_params_t *params)
  */
 static int root_dir_in_use(const struct vfs_mount *mnt, const krffs_node_t *dir)
 {
-    process_t *pr;
-
-    if (fd_ofd_holders(mnt, dir, NULL) > 0 || vfs_walk_holds(mnt, dir)) {
-        return 1;
-    }
-    for (pr = proc_list; pr; pr = pr->next) {
-        if (pr->fs && pr->fs->cwd_mnt && vfs_mount_base(pr->fs->cwd_mnt) == vfs_mount_base(mnt) &&
-            pr->fs->cwd_node == dir) {
-            return 1;
-        }
-    }
-    return 0;
+    return fd_ofd_holders(mnt, dir, NULL) > 0 || vfs_walk_holds(mnt, dir) ||
+           proc_dir_held(mnt, dir, 0);
 }
 
 /**
@@ -23187,22 +23182,28 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
     }
     if (sd->kind == VNODE_PROC_TASK_DIR) {
         process_t *t;
+        uint32_t seen = 0, flags = tasklist_read_lock();
 
-        for (t = proc_list; t; t = t->next) {
-            if (t->tg != pp->tg || t->state == PROC_UNUSED ||
-                (t->state == PROC_ZOMBIE && t != pp->tg->leader)) {
+        tgroup_for_each(t, pp->tg)
+        {
+            if (t->state == PROC_UNUSED || (t->state == PROC_ZOMBIE && t != pp->tg->leader)) {
                 continue;
             }
             if (c++ == n) {
-                synth_u32_str(name, procfs_pid_number(t->pid, sd->view.pidns_ino));
-                vp.kind = VNODE_PROC_PID;
                 vp.tid = (int)t->pid;
-                *ino = procfs_ino_node(&vp, (int)t->pid);
-                *dtype = DT_DIR;
-                return 1;
+                seen = procfs_pid_number(t->pid, sd->view.pidns_ino);
+                break;
             }
         }
-        return 0;
+        tasklist_read_unlock(flags);
+        if (!t) {
+            return 0;
+        }
+        synth_u32_str(name, seen);
+        vp.kind = VNODE_PROC_PID;
+        *ino = procfs_ino_node(&vp, vp.tid);
+        *dtype = DT_DIR;
+        return 1;
     }
     i = fd_next_open(pp, n);
     if (i < 0) {

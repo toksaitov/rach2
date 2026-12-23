@@ -6427,11 +6427,12 @@ static int zap_lock(struct mm *mm, int *taken)
     mm_get(mm);
     mmap_write_lock(mm);
     mmap_unlock(mm);
-    mm_put(mm);
+    mm_put_async(mm);
     return -1;
 }
 
-/* The number of the last walk of `paging_zap_where`, under the big lock. */
+/* The number of the last walk of `paging_zap_where` (`SPACE_MARK_NEXT`),
+ * under the big lock. */
 static uint32_t zap_walks;
 
 /* The longest a walk of address spaces holds the big lock across its waits
@@ -6552,9 +6553,8 @@ static void walk_space(struct mm *mm,
  * unmap_mapping_range visits each region that maps the object once
  * (mm/memory.c:3755-3774): QEMU's space, which a VM's threads share, would
  * otherwise be walked region by region for each of its dozen threads at
- * each revoke of a blob. When the count of walks wraps, every space's mark
- * is cleared first, so that no stale mark passes a space. A walk that
- * waited for a lock starts again from the first record with a new number
+ * each revoke of a blob. A walk that waited for a lock starts again from
+ * the first record with a new number
  * and changes every space again, since the big lock may have been free
  * during the wait, and is let go before it once the walk has held it 2 ms
  * (`walk_again`), and a thread of a space already changed may have faulted
@@ -6568,34 +6568,22 @@ static void walk_space(struct mm *mm,
 static void walk_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
                        void *arg)
 {
-    process_t *p;
-    uint32_t walk;
+    struct space_walk w;
+    struct mm *mm;
     int held, taken;
 
     bkl_assert_held();
 again:
-    if (zap_walks == 0xFFFFFFFFUL) {
-        for (p = proc_list; p; p = p->next) {
-            if (p->mm) {
-                p->mm->zap_walk = 0;
-            }
-        }
-        zap_walks = 0;
-    }
-    walk = ++zap_walks;
-    for (p = proc_list; p; p = p->next) {
-        struct mm *mm = p->mm;
-
-        if (!mm || !mm->dir || mm->zap_walk == walk) {
-            continue;
-        }
+    zap_walks = SPACE_MARK_NEXT(zap_walks);
+    space_walk_begin(&w, offsetof(struct mm, zap_walk), zap_walks, mm_put_async);
+    while ((mm = space_walk_next(&w)) != NULL) {
         held = zap_lock(mm, &taken);
         if (held < 0) {
+            space_walk_end(&w);
             walk_again();
             goto again;
         }
         mm->zaps++;
-        mm->zap_walk = walk;
         walk_space(mm, match, arg, MMN_TRUNCATE);
         if (taken) {
             mmap_unlock(mm);
@@ -7621,7 +7609,8 @@ static uint32_t huge_shrink_underused(uint32_t want)
 {
     static uint32_t pass;
     uint32_t freed = 0;
-    process_t *p;
+    struct space_walk w;
+    struct mm *mm;
     const vma_t *r;
     uintptr_t va;
 
@@ -7629,14 +7618,9 @@ static uint32_t huge_shrink_underused(uint32_t want)
         !mmap_hold_free()) {
         return 0;
     }
-    pass = pass % 0xFFFFFFFFu + 1u; /* 1 to 2^32 - 1: 0 is no pass */
-    for (p = proc_list; p && freed < want; p = p->next) {
-        struct mm *mm = p->mm;
-
-        if (!mm || !mm->dir || mm->thp_shrink == pass) {
-            continue;
-        }
-        mm->thp_shrink = pass; /* a busy space too, so that the walk ends */
+    pass = SPACE_MARK_NEXT(pass);
+    space_walk_begin(&w, offsetof(struct mm, thp_shrink), pass, mm_put_async);
+    while (freed < want && (mm = space_walk_next(&w)) != NULL) {
         if (mmap_held(mm, 0) || !mmap_write_trylock(mm)) {
             continue;
         }
@@ -7652,6 +7636,7 @@ static uint32_t huge_shrink_underused(uint32_t want)
         }
         mmap_unlock(mm);
     }
+    space_walk_end(&w);
     return freed;
 }
 #endif

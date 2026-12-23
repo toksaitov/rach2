@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/cred.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -pthread
  *
@@ -277,6 +278,18 @@ uint32_t kirq_save(void)
 
 /** Nothing to restore. */
 void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The signal state's lock, which nothing contends in the model. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `signal_state_lock` took nothing. */
+void signal_state_unlock(uint32_t flags)
 {
     (void)flags;
 }

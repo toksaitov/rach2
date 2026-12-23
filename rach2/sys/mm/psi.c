@@ -664,6 +664,7 @@ static void psi_groups_sample(uint64_t now)
     uint32_t cpus = (uint32_t)smp_cpu_count();
     struct psi_group *g;
     process_t *p;
+    uint32_t flags;
 
     if (!groups || ++group_ticks < PSI_GROUP_TICKS) {
         return;
@@ -677,11 +678,14 @@ static void psi_groups_sample(uint64_t now)
         }
         g->nonidle = g->mem = g->io = g->queued = g->oncpu = g->work = 0;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (p->state != PROC_ZOMBIE && p->state != PROC_UNUSED && !proc_is_kthread(p)) {
             psi_group_count(p);
         }
     }
+    tasklist_read_unlock(flags);
     for (g = groups; g; g = g->next) {
         psi_group_share(g, cpus);
         psi_average_due(&g->avgs, now);

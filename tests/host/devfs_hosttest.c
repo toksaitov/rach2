@@ -23,7 +23,8 @@ static int failures, master_calls, descriptor_calls;
    copy an ioctl's answer out; every other row must reach none of those. The
    views cut are counted in `views_cut`. */
 static int publishing, views_cut;
-static process_t process;
+static struct cred process_cred;
+static process_t process = {.cred = &process_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 struct tty console_tty;
 

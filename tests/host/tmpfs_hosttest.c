@@ -71,7 +71,8 @@ static int fails;
 
 /* The umask is 0 but in the row of the ACLs, whose creations it masks. */
 static struct fs_struct process_fs;
-static process_t process = {.fs = &process_fs};
+static struct cred process_cred;
+static process_t process = {.fs = &process_fs, .cred = &process_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
@@ -953,10 +954,10 @@ static void attributes(void)
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, sizeof(buf), 0) == 28 &&
           k_memcmp(buf, "user.a\0trusted.t\0security.s\0", 28) == 0);
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, 27, 0) == -ERANGE);
-    process.euid = 1000;
+    process_cred.euid = 1000;
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, sizeof(buf), 0) == 18 &&
           k_memcmp(buf, "user.a\0security.s\0", 18) == 0);
-    process.euid = 0;
+    process_cred.euid = 0;
     CHECK(xattr(f, VFS_XATTR_SET, "user.a", "bye", 3, 2) == 0);
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, sizeof(buf), 0) == 28 &&
           k_memcmp(buf, "user.a\0", 7) == 0);
@@ -1392,17 +1393,17 @@ static void acls(void)
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, got, sizeof(got), 0) == (int)sizeof(list) &&
           k_memcmp(got, list, sizeof(list)) == 0);
     CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.mode == (T_IFREG | 0640u));
-    process.euid = process.egid = 200;
+    process_cred.euid = process_cred.egid = 200;
     CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == 0 && tmpfs_check_acl(&mnt, f, 2, 0) == -EACCES);
     CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, 44, 0) == -EPERM);
-    process.euid = process.egid = 300;
+    process_cred.euid = process_cred.egid = 300;
     CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EACCES);
-    process.euid = process.egid = 0;
+    process_cred.euid = process_cred.egid = 0;
     st.mode = 0660;
     CHECK(tmpfs_setattr(&mnt, f, VFS_SET_MODE, &st) == 0);
-    process.euid = process.egid = 200;
+    process_cred.euid = process_cred.egid = 200;
     CHECK(tmpfs_check_acl(&mnt, f, 2, 0) == 0);
-    process.euid = process.egid = 0;
+    process_cred.euid = process_cred.egid = 0;
     CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_DEFAULT_NAME, v, 44, 0) == -EACCES);
     CHECK(xattr(f, VFS_XATTR_REMOVE, POSIX_ACL_ACCESS_NAME, NULL, 0, 0) == 0);
     CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EAGAIN);
@@ -1510,24 +1511,24 @@ static unsigned changes, let;     /* the lists `change_list` set, the callers `j
 static void change_list(void)
 {
     unsigned char v[44];
-    uint32_t caller = process.euid, size = acl_of(v, 6, 6);
+    uint32_t caller = process_cred.euid, size = acl_of(v, 6, 6);
 
     if (changes++ % 2) {
         k_memcpy(v + 12, v + 20, 8);
         k_memcpy(v + 20, v + 36, 8);
         size = 28;
     }
-    process.euid = 0;
+    process_cred.euid = 0;
     CHECK(xattr(judged, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, size, 0) == 0);
-    process.euid = caller;
+    process_cred.euid = caller;
 }
 
 /** Count in `let` whether a member of group 0 may write `judged`. */
 static void judge(void)
 {
-    process.euid = 300;
+    process_cred.euid = 300;
     let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
-    process.euid = 0;
+    process_cred.euid = 0;
 }
 
 /**
@@ -1544,7 +1545,7 @@ static void walk_permission(void)
     unsigned i;
 
     judged = make(NULL, "judged", 0640);
-    process.euid = 300;
+    process_cred.euid = 300;
     CHECK(tmpfs_permission(&mnt, judged, 4, 0) == 0);
     for (i = 0; i < 8; i++) {
         change_list(); /* so that each judgement begins at the other state */
@@ -1553,7 +1554,7 @@ static void walk_permission(void)
         between = 0;
     }
     CHECK(changes > 8);
-    process.euid = 0;
+    process_cred.euid = 0;
     between = judge;
     for (i = 0; i < 4; i++) {
         change_list();

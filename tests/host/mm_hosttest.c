@@ -2,12 +2,13 @@
  * Check the two counts of an address space: the users, whose last put frees
  * the memory, and the holds, which keep only the record; its resident
  * counts by kind, which the last put clears; the program's file it keeps;
- * and a thread's holds of its regions' lock, which `--lock-only` runs
- * alone.
+ * the last put left to kmmput; and a thread's holds of its regions' lock,
+ * which `--lock-only` runs alone.
  *
  * host-deps: tests/host/compat/vm_iter_host.c rach2/sys/mm/notify.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/tasklist_none.c
  *
  * `mm/mm.c` is included whole, over a model of the paging layer that counts
  * what is freed. A hold, which a /proc/PID/mem descriptor takes, must keep
@@ -38,6 +39,8 @@ struct percpu cpu_table[NR_CPUS];
 static page_dir_t kernel_dir;
 /* The directories made, the frees of each part, the reaps, and the rows run. */
 static int dirs, pages_freed, dirs_freed, regions_freed, reaps, rows, failures;
+/* The wakes of kmmput. */
+static int wakes;
 /* The mount and the nodes of the program's file rows, the descriptions made
  * and released, and whether the holder count found the file at each
  * release. */
@@ -51,6 +54,21 @@ static int exe_locks, held_at_lock[4];
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 {
     return m->bind_of ? m->bind_of : m;
+}
+
+/** The list the walk over the spaces reads. */
+process_t *proc_list;
+
+/** The model's records stay for its whole run, so none is counted. */
+void proc_ref_get(process_t *p)
+{
+    (void)p;
+}
+
+/** Let go of a record that `proc_ref_get` did not count. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** Count and print a failure when `c` is false. */
@@ -226,6 +244,42 @@ int bkl_pause(void)
 void bkl_resume(int depth)
 {
     (void)depth;
+}
+
+/** Nothing: kmmput does not run here. */
+void arch_irq_enable(void)
+{}
+
+/** No thread: a row makes the pass of kmmput itself. */
+process_t *kthread_create(const char *name, void (*entry)(void))
+{
+    (void)name;
+    (void)entry;
+    return NULL;
+}
+
+/** Nothing to set up. */
+void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockdep_key *key)
+{
+    (void)wq;
+    (void)name;
+    (void)key;
+}
+
+/** No wait: kmmput does not run here. */
+int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    (void)cond;
+    (void)arg;
+    return 0;
+}
+
+/** Count a wake, of kmmput. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
+    wakes++;
 }
 
 /** 1: a file may wait, so that `mm_reap` reaches `vm_file_reap`. */
@@ -511,8 +565,48 @@ static void program_file(void)
     rows++;
 }
 
-/* The thread whose holds of the regions' locks `lock_holds` counts. */
+/* The thread whose holds of the regions' locks `lock_holds` counts, and which
+ * makes the pass of kmmput. */
 static process_t lock_thread;
+
+/** `mm_put_async` drops a count as `mm_put` does, but the last one frees
+ * nothing and takes no lock of the file: it leaves the space to kmmput, whose
+ * next pass ends every space left so far. */
+static void put_later(void)
+{
+    struct mm *a = mm_new();
+    struct mm *b = mm_new();
+    int locks = exe_locks;
+    struct vfs_ref ref;
+
+    if (!a || !b) {
+        CHECK(0, "two address spaces");
+        return;
+    }
+    ref.mnt = &root;
+    ref.node = &program_node;
+    CHECK(mm_exe_open(a, &ref) == 0, "the space keeps its program's file");
+    pages_freed = dirs_freed = regions_freed = wakes = 0;
+    mm_get(a);
+    mm_put_async(a);
+    CHECK(a->users == 1 && wakes == 0 && !put_due(NULL),
+          "a put that is not the last leaves kmmput nothing");
+    mm_hold(a);
+    mm_put_async(a);
+    mm_put_async(b);
+    mm_put_async(NULL);
+    CHECK(wakes == 2 && put_due(NULL) && pages_freed == 0 && regions_freed == 0 &&
+              exe_locks == locks && mm_get_live(a) == 0,
+          "the last put frees nothing and takes no lock of the file, and no user comes back");
+    cpu_table[0].current = &lock_thread;
+    put_pass();
+    cpu_table[0].current = NULL;
+    CHECK(pages_freed == 2 && dirs_freed == 2 && regions_freed == 2 && exe_locks == locks + 1 &&
+              !put_due(NULL) && a->dir == NULL && a->holds == 1,
+          "kmmput's pass ends both, and the record of one stays for its holder");
+    mm_unhold(a);
+    rows++;
+}
 
 /** A thread's holds of the regions' locks: a hold taken again of either
  * kind only counts, and the rwsem is taken by the first and given back by
@@ -580,12 +674,14 @@ int main(int argc, char **argv)
     drop_switches();
     resident_counts();
     program_file();
+    put_later();
     lock_holds();
-    CHECK(rows == 6 && dirs == 9, "every row ran");
+    CHECK(rows == 7 && dirs == 11, "every row ran");
     if (failures) {
         return 1;
     }
     printf("mm-test: pass: a hold keeps the record, a user the memory and the program's file, "
-           "the resident counts keep their kinds, and a thread's lock holds count\n");
+           "the resident counts keep their kinds, kmmput ends the spaces left to it, and a "
+           "thread's lock holds count\n");
     return 0;
 }

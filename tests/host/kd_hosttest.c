@@ -47,6 +47,7 @@ gfx_info_t gfx_current;
 volatile uint32_t fb_owner_pid;
 struct tty console_tty;
 
+static struct cred caller_cred;
 static process_t caller;
 
 /* A byte of user memory a copy fails at, as an unmapped page would; NULL
@@ -357,9 +358,11 @@ static int differ(const void *a, const void *b, unsigned int n)
 static void be(int who)
 {
     k_memset(&caller, 0, sizeof(caller));
+    k_memset(&caller_cred, 0, sizeof(caller_cred));
+    caller.cred = &caller_cred;
     caller.pid = caller.tgid = 40;
     caller.sid = 40;
-    caller.euid = 1000;
+    caller_cred.euid = 1000;
     console_tty.sid = 7;
     fb_owner_pid = 0;
     if (who == AS_SESSION) {
@@ -367,7 +370,7 @@ static void be(int who)
     } else if (who == AS_FBOWNER) {
         fb_owner_pid = 40;
     } else if (who == AS_ROOT) {
-        caller.euid = 0;
+        caller_cred.euid = 0;
     }
     current_proc = &caller;
     ninput = flushes = termios_sets = repeat_sets = repeat_cancels = led_sets = 0;

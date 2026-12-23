@@ -367,16 +367,13 @@ long sys_pidfd_open(struct isr_params *params)
  * PTRACE_MODE_ATTACH_REALCREDS check has it: the caller holding
  * CAP_SYS_PTRACE, or its real user and group IDs each of `t`'s three, and
  * `t` dumpable and permitted no capability the caller's permitted set lacks
- * (`proc_caps_cover`). */
+ * (`proc_cred_covers`). */
 static int may_take_fds(const process_t *t)
 {
     if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid && proc_dumpable(t) &&
-           proc_caps_cover(current_proc, t, 0);
+    return proc_cred_covers(t, 0) && proc_dumpable(t);
 }
 
 long sys_pidfd_getfd(struct isr_params *params)

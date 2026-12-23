@@ -29,7 +29,7 @@ int32_t vfs_fsize_refused(uint64_t end)
     k_memset(&info, 0, sizeof(info));
     info.code = SI_USER;
     info.pid = current_proc->tgid;
-    info.uid = current_proc->ruid;
+    info.uid = current_proc->cred->ruid;
     if (!bkl_held()) {
         bkl_enter();
         big = 1;

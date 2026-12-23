@@ -572,7 +572,7 @@ static int32_t dev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
  */
 static int32_t disable_nx_huge_pages(struct kvm_vm *vm, const struct kvm_enable_cap *cap)
 {
-    if (!current_proc || current_proc->userns || !cap_holds(current_proc, CAP_SYS_BOOT)) {
+    if (!current_proc || current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_BOOT)) {
         return -EPERM;
     }
     if (cap->args[0] || vm->nr_vcpus) {

@@ -59,30 +59,21 @@ static void text_num(struct read_text *out, uint64_t n)
     text_put(out, buf + i);
 }
 
-/** Return the first live thread of a process, or NULL after its last exit. */
-static struct process *live_thread(const struct process *p)
-{
-    struct process *t;
-
-    for (t = p->tg->threads; t; t = t->group_link.next) {
-        if (cgroup_live(t)) {
-            return t;
-        }
-    }
-    return NULL;
-}
-
 /** Generate a process or thread view using the reader's PID namespace. */
 static void members(struct read_text *out, const struct cgroup *group, int threads)
 {
     struct process *p, *t;
-    uint32_t id;
+    uint32_t id, flags = tasklist_read_lock();
 
-    for (p = proc_list; p && out->left; p = p->next) {
+    proc_for_each(p)
+    {
+        if (!out->left) {
+            break;
+        }
         if (threads) {
             t = cgroup_live(p) ? p : NULL;
         } else {
-            t = signal_process_target(p) ? live_thread(p) : NULL;
+            t = signal_process_target(p) ? cgroup_live_thread(p) : NULL;
         }
         if (!t || cgroup_member(t) != group) {
             continue;
@@ -92,6 +83,7 @@ static void members(struct read_text *out, const struct cgroup *group, int threa
             text_num(out, id);
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 /** Generate the space-separated names in a controller mask. */
@@ -212,17 +204,20 @@ int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup
 static int may_manage(const struct process *target)
 {
     const struct process *t;
-    uint32_t uid = proc_fsuid(current_proc);
+    uint32_t uid = current_fsuid();
 
     if (proc_privileged(current_proc)) {
         return 1;
     }
-    for (t = target->tg->threads; t; t = t->group_link.next) {
-        if (cgroup_live(t) && uid != t->ruid && uid != t->suid) {
-            return 0;
+    rcu_read_lock();
+    tgroup_for_each(t, target->tg)
+    {
+        if (cgroup_live(t) && uid != proc_cred(t)->ruid && uid != proc_cred(t)->suid) {
+            break;
         }
     }
-    return 1;
+    rcu_read_unlock();
+    return t == NULL;
 }
 
 /** Resolve and move a process, or check a thread write within its domain. */
@@ -238,7 +233,7 @@ static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *
     }
     p = id ? proc_named((uint32_t)id) : current_proc;
     if (p && node->file == CG2_PROCS) {
-        p = live_thread(p);
+        p = cgroup_live_thread(p);
     }
     if (!p || !cgroup_live(p)) {
         return -ESRCH;
@@ -363,7 +358,7 @@ static struct process *kill_target(struct cgroup *group, struct process *p)
 {
     p = signal_process_target(p);
     if (p) {
-        p = live_thread(p);
+        p = cgroup_live_thread(p);
     }
     return p && cgroup_contains(group, cgroup_member(p)) ? p : NULL;
 }
@@ -373,23 +368,32 @@ static int kill_subtree(struct cgroup *group, const char *buf, uint32_t len)
 {
     struct process *p, *t;
     long long value;
+    uint32_t flags;
+    int rc = 0;
 
     if (k_strtoll(buf, len, &value) || value != 1) {
         return -EINVAL;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         t = kill_target(group, p);
         if (t && !may_manage(t)) {
-            return -EACCES;
+            rc = -EACCES;
+            break;
         }
     }
-    for (p = proc_list; p; p = p->next) {
-        t = kill_target(group, p);
-        if (t) {
-            signal_post(t, SIGKILL);
+    if (rc == 0) {
+        proc_for_each(p)
+        {
+            t = kill_target(group, p);
+            if (t) {
+                signal_post(t, SIGKILL);
+            }
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return rc;
 }
 
 int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf,

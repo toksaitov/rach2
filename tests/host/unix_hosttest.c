@@ -182,7 +182,8 @@ struct sockfile {
     int held;
 };
 
-static process_t self;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
 /* The sibling: another thread of `self`'s process, the current thread while
  * its call runs, so that a lock records which of the two holds it. */
 static process_t sibling;
@@ -2575,8 +2576,8 @@ int main(int argc, char **argv)
     self.fds = &shared;
     self.mm = &model_mm;
     self.tgid = 100;
-    self.ruid = self.euid = self.suid = 1000;
-    self.rgid = self.egid = self.sgid = 1000;
+    self_cred.ruid = self_cred.euid = self_cred.suid = 1000;
+    self_cred.rgid = self_cred.egid = self_cred.sgid = 1000;
     sibling = self;
     if (argc == 2 && same(argv[1], "vector-write")) {
         vector_write_row();

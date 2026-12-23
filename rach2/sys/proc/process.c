@@ -232,6 +232,7 @@ static void chain_append(process_t **head, process_t *p, int index)
         return;
     }
     l->prev = key_link(*head, index)->prev;
+    k_barrier(); /* a walk under RCU finds the record whole */
     key_link(l->prev, index)->next = p;
     key_link(*head, index)->prev = p;
 }
@@ -250,7 +251,8 @@ static void key_insert(process_t *p, int index)
     }
 }
 
-/** Take `p` out of the chain at `head`, by its links of `index`. */
+/** Take `p` out of the chain at `head`, by its links of `index`. Its link to
+ * the next record stays, for a walk under RCU that stands on it. */
 static void chain_unlink(process_t **head, process_t *p, int index)
 {
     struct proc_link *l = key_link(p, index);
@@ -265,7 +267,6 @@ static void chain_unlink(process_t **head, process_t *p, int index)
     } else if (*head) {
         key_link(*head, index)->prev = l->prev;
     }
-    l->next = NULL;
     l->prev = NULL;
 }
 
@@ -316,13 +317,19 @@ static void key_hand(process_t *from, process_t *to)
     f->prev = NULL;
 }
 
+/** `proc_set_parent` for a caller that holds the list lock. */
+static void set_parent(process_t *p, uint32_t ppid)
+{
+    key_remove(p, KEY_PARENT);
+    p->parent_pid = ppid;
+    key_insert(p, KEY_PARENT);
+}
+
 void proc_set_parent(process_t *p, uint32_t ppid)
 {
     uint32_t flags = tasklist_write_lock();
 
-    key_remove(p, KEY_PARENT);
-    p->parent_pid = ppid;
-    key_insert(p, KEY_PARENT);
+    set_parent(p, ppid);
     tasklist_write_unlock(flags);
 }
 
@@ -348,6 +355,11 @@ process_t *proc_tracees(uint32_t tgid)
     return tgid != 0 && pid_capacity != 0 ? *key_head(tgid, KEY_TRACER) : NULL;
 }
 
+uint32_t proc_records(void)
+{
+    return *(volatile uint32_t *)&pid_records;
+}
+
 void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
 {
     uint32_t flags = tasklist_write_lock();
@@ -357,6 +369,38 @@ void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
     p->pgid = pgid;
     group_insert(p);
     tasklist_write_unlock(flags);
+}
+
+void proc_set_group_all(struct tgroup *tg, uint32_t sid, uint32_t pgid, uint64_t serial)
+{
+    uint32_t flags = tasklist_write_lock();
+    process_t *t;
+
+    tgroup_for_each(t, tg)
+    {
+        group_remove(t);
+        t->sid = sid;
+        t->pgid = pgid;
+        t->pgrp_serial = serial;
+        group_insert(t);
+    }
+    tasklist_write_unlock(flags);
+}
+
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = NULL;
+
+    index_assert_held();
+    if (after) {
+        p = after->pgid_next;
+    } else if (pid_capacity) {
+        p = pgid_table[pgid & (pid_capacity - 1)];
+    }
+    while (p && p->pgid != pgid) {
+        p = p->pgid_next;
+    }
+    return p;
 }
 
 int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone)
@@ -423,7 +467,8 @@ static int pid_reserve(void)
     ppid_table = table + 3 * capacity;
     tracer_table = table + 4 * capacity;
     pid_capacity = capacity;
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         work_count[0]++;
         pid_insert(p);
         group_insert(p);
@@ -501,12 +546,12 @@ static void user_put(struct proc_user_count *u)
 }
 
 /** Move a record to the new real user, allocating its count if needed. */
-int proc_set_ruid(process_t *p, uint32_t uid)
+int proc_charge_user(process_t *p, uint32_t uid)
 {
     struct proc_user_count *u;
     uint32_t slot = uid & (USER_BUCKETS - 1);
 
-    if (p->user_count && p->ruid == uid) {
+    if (p->user_count && p->user_count->uid == uid) {
         return 0;
     }
     for (u = user_table[slot]; u; u = u->next) {
@@ -527,7 +572,6 @@ int proc_set_ruid(process_t *p, uint32_t uid)
     u->records++;
     user_put(p->user_count);
     p->user_count = u;
-    p->ruid = uid;
     return 0;
 }
 
@@ -859,101 +903,6 @@ static uint32_t last_pid;
 /* The `serial` of the last record made. */
 static uint64_t last_serial;
 
-/* The last credential identity given out (`proc_cred_commit`), and the
- * lock that serialises the count, since threads commit without the big
- * lock's help on 32-bit processors, where the 64-bit increment is two. */
-static uint64_t last_cred_id;
-static struct spinlock cred_id_lock = SPINLOCK_INIT_NAMED("cred_id");
-
-void proc_cred_commit(process_t *p)
-{
-    uint32_t flags = spin_lock_irqsave(&cred_id_lock);
-
-    p->cred_id = ++last_cred_id;
-    spin_unlock_irqrestore(&cred_id_lock, flags);
-}
-
-/** Move `a[root]` down the heap of the first `n` entries of `a` until no
- * child is greater. */
-static void groups_sift(uint32_t *a, uint32_t root, uint32_t n)
-{
-    for (;;) {
-        uint32_t big = root, child = 2u * root + 1u, t;
-
-        if (child < n && a[child] > a[big]) {
-            big = child;
-        }
-        if (child + 1u < n && a[child + 1u] > a[big]) {
-            big = child + 1u;
-        }
-        if (big == root) {
-            return;
-        }
-        t = a[root];
-        a[root] = a[big];
-        a[big] = t;
-        root = big;
-    }
-}
-
-struct group_list *proc_groups_alloc(uint32_t n)
-{
-    struct group_list *list;
-
-    if (n > NGROUPS_MAX) {
-        return NULL;
-    }
-    list = kmalloc(offsetof(struct group_list, gid) + (n ? n : 1u) * sizeof(uint32_t));
-    if (list) {
-        list->refs = 1;
-        list->n = n;
-    }
-    return list;
-}
-
-void proc_groups_sort(struct group_list *list)
-{
-    uint32_t *a = list->gid;
-    uint32_t i, t;
-
-    /* A heap sort, as Linux's groups_sort, which takes no memory and has
-     * no worst case past n log n under the big lock. */
-    for (i = list->n / 2u; i > 0; i--) {
-        groups_sift(a, i - 1u, list->n);
-    }
-    for (i = list->n; i > 1; i--) {
-        t = a[0];
-        a[0] = a[i - 1u];
-        a[i - 1u] = t;
-        groups_sift(a, 0, i - 1u);
-    }
-}
-
-struct group_list *proc_groups_get(struct group_list *list)
-{
-    if (list) {
-        ref_get(&list->refs);
-    }
-    return list;
-}
-
-void proc_groups_put(struct group_list *list)
-{
-    if (list && ref_put(&list->refs)) {
-        kfree(list);
-    }
-}
-
-void proc_groups_set(process_t *p, struct group_list *list)
-{
-    struct group_list *old = p->group_list;
-
-    p->group_list = list;
-    p->ngroups = list ? list->n : 0;
-    p->groups = list && list->n ? list->gid : NULL;
-    proc_groups_put(old);
-}
-
 int pid_max = PID_MAX_LIMIT;
 
 uint32_t proc_last_pid(void)
@@ -1112,12 +1061,13 @@ static struct fs_struct *fs_new(void)
  * the list's reference, and count it as a fork. */
 static void proc_publish(process_t *p)
 {
-    uint32_t flags;
+    uint32_t flags, irq;
 
     p->refs = 1;
     flags = tasklist_write_lock();
     p->prev = proc_tail;
     p->next = NULL;
+    k_barrier(); /* a walk under RCU finds the record whole */
     if (proc_tail) {
         proc_tail->next = p;
     } else {
@@ -1126,16 +1076,78 @@ static void proc_publish(process_t *p)
     proc_tail = p;
     pid_insert(p);
     group_insert(p);
+    irq = signal_state_lock();
     chain_append(&p->tg->threads, p, KEY_GROUP);
+    signal_state_unlock(irq);
     pid_records++;
     tasklist_write_unlock(flags);
     process_count_fork();
 }
 
+/** Free the record `p`, which is on no list, with the parts it has. */
+static void process_unmake(process_t *p)
+{
+    int fd;
+
+    if (p->fds) {
+        for (fd = FD_STDIN; fd <= FD_STDERR; fd++) {
+            fd_free(p->fds, fd);
+        }
+        fd_table_delete(p->fds);
+    }
+    if (p->fs && ref_put(&p->fs->refs)) {
+        kfree(p->fs);
+    }
+    cred_put(p->cred);
+    tgroup_put(p->tg);
+    fpu_area_free(p->fpu);
+    kfree(p);
+}
+
+/** Give the empty record `p` its floating-point area, thread group,
+ * credentials and directories, shared with `parent` or its own as
+ * `process_alloc` says: 0, or -ENOMEM, with what it was given in `p`. */
+static int process_parts(process_t *p, const process_t *parent, int thread, int share_fs)
+{
+    p->fpu = fpu_area_alloc();
+    if (!p->fpu) {
+        return -ENOMEM;
+    }
+    if (parent && thread) {
+        tgroup_get(parent->tg);
+        p->tg = parent->tg;
+        p->cred = cred_get(parent->cred);
+    } else {
+        p->tg = tgroup_new(p);
+        p->cred = parent ? cred_copy(parent->cred) : cred_get(&init_cred);
+    }
+    if (parent && share_fs) {
+        ref_get(&parent->fs->refs);
+        p->fs = parent->fs;
+    } else {
+        p->fs = fs_new();
+    }
+    return p->tg && p->cred && p->fs ? 0 : -ENOMEM;
+}
+
+/** Give the standalone record `p` a table of descriptors with stdio: 0 or
+ * -ENOMEM. */
+static int process_stdio(process_t *p)
+{
+    fd_table_t *fds = fd_table_new();
+
+    if (fds) {
+        fd_table_join(fds, p);
+    }
+    return p->fds && fd_init_stdio(p->fds, tty_console_vhangups()) == 0 ? 0 : -ENOMEM;
+}
+
 /** Allocate a standalone record or an unfinished child of parent.
- * thread and share_fs reuse the parent's group and directories, and are
- * ignored without a parent. The child has no files yet; a standalone record
- * has stdio. NULL on allocation failure, with no record published. The
+ * thread and share_fs reuse the parent's group and credentials, and its
+ * directories, and are ignored without a parent; a child that is no thread
+ * has a copy of the credentials, as Linux's copy_creds makes one, and a
+ * standalone record the kernel's. The child has no files yet; a standalone
+ * record has stdio. NULL on allocation failure, with no record published. The
  * caller holds the big kernel lock. The pid is `pid_next`'s, and when
  * every id is in use the result is NULL with `*error` -EAGAIN; any other
  * failure sets it to -ENOMEM. fork gives the child the parent's session
@@ -1144,10 +1156,7 @@ static void proc_publish(process_t *p)
 static process_t *process_alloc(const process_t *parent, int thread, int share_fs, int32_t *error)
 {
     process_t *p;
-    struct tgroup *group = NULL;
-    struct fs_struct *dirs = NULL;
-    uint32_t tgid = 0, ruid = 0, pid = 0;
-    int fd;
+    uint32_t pid = 0;
 
     bkl_assert_held();
     *error = pid_reserve() != 0 ? -ENOMEM : pid_next(&pid);
@@ -1155,38 +1164,20 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         return NULL;
     }
     *error = -ENOMEM;
-    p = kmalloc(sizeof(*p));
+    p = kzalloc(sizeof(*p));
     if (!p) {
         return NULL;
     }
-    if (parent) {
-        group = thread ? parent->tg : NULL;
-        tgid = parent->tgid;
-        dirs = share_fs ? parent->fs : NULL;
-        ruid = parent->ruid;
+    if (process_parts(p, parent, thread, share_fs) != 0) {
+        process_unmake(p);
+        return NULL;
     }
-    k_memset(p, 0, sizeof(*p));
     spin_lock_init(&p->alloc_lock, "alloc_lock");
     p->start_ticks = tick_count();
-    p->fpu = fpu_area_alloc();
-    if (!p->fpu) {
-        kfree(p);
-        return NULL;
-    }
-    p->tg = group ? group : tgroup_new(p);
-    if (!p->tg) {
-        fpu_area_free(p->fpu);
-        kfree(p);
-        return NULL;
-    }
-    if (group) {
-        tgroup_get(group);
-    }
     p->sigacts = p->tg->action;
     p->pid = pid;
     p->serial = ++last_serial;
-    proc_cred_commit(p);
-    p->tgid = group ? tgid : p->pid;
+    p->tgid = parent && thread ? parent->tgid : p->pid;
     p->state = parent ? PROC_UNUSED : PROC_READY;
     p->sid = p->pid;
     p->pgid = p->pid;
@@ -1197,48 +1188,13 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
     p->affinity = ~(uint64_t)0;
     p->timer_slack_ns = PROC_TIMER_SLACK_NS;
     p->default_timer_slack_ns = PROC_TIMER_SLACK_NS;
-
-    p->fs = dirs ? dirs : fs_new();
-    if (!p->fs) {
-        tgroup_put(p->tg);
-        fpu_area_free(p->fpu);
-        kfree(p);
+    if ((!parent && process_stdio(p) != 0) || proc_charge_user(p, p->cred->ruid) != 0) {
+        process_unmake(p);
         return NULL;
-    }
-    if (dirs) {
-        ref_get(&dirs->refs);
-    }
-    if (!parent) {
-        fd_table_t *fds = fd_table_new();
-
-        if (fds) {
-            fd_table_join(fds, p);
-        }
-        if (!p->fds || fd_init_stdio(p->fds, tty_console_vhangups()) != 0) {
-            goto fail_parts;
-        }
-    }
-    if (proc_set_ruid(p, ruid) != 0) {
-        goto fail_parts;
     }
     proc_publish(p);
     *error = 0;
     return p;
-
-fail_parts:
-    if (p->fds) {
-        for (fd = FD_STDIN; fd <= FD_STDERR; fd++) {
-            fd_free(p->fds, fd);
-        }
-        fd_table_delete(p->fds);
-    }
-    if (ref_put(&p->fs->refs)) {
-        kfree(p->fs);
-    }
-    tgroup_put(p->tg);
-    fpu_area_free(p->fpu);
-    kfree(p);
-    return NULL;
 }
 
 /** Allocate a standalone record with its own group, directories and stdio. */
@@ -1257,13 +1213,13 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 
 /** Free the record `head` is in, a grace period after its last reference
  * went (`proc_ref_put`), with its floating-point area and its holds on its
- * supplementary groups and its thread group, which a holder of a reference
- * may read. */
+ * credentials and its thread group, which a holder of a reference may
+ * read. */
 static void proc_free_rcu(struct rcu_head *head)
 {
     process_t *p = (process_t *)(void *)((char *)head - offsetof(process_t, rcu));
 
-    proc_groups_put(p->group_list);
+    cred_put(p->cred);
     tgroup_put(p->tg);
     fpu_area_free(p->fpu);
     kfree(p);
@@ -1284,7 +1240,7 @@ void proc_ref_put(process_t *p)
 void free_process(process_t *proc)
 {
     struct fs_struct *fs;
-    uint32_t flags;
+    uint32_t flags, irq;
 
     if (!proc) {
         return;
@@ -1301,7 +1257,9 @@ void free_process(process_t *proc)
     key_remove(proc, KEY_PARENT);
     key_remove(proc, KEY_TRACER);
     if (proc->tg && proc->group_link.prev != NULL) {
+        irq = signal_state_lock();
         chain_unlink(&proc->tg->threads, proc, KEY_GROUP);
+        signal_state_unlock(irq);
     }
     tasklist_write_unlock(flags);
     if (proc->tg) {
@@ -1620,10 +1578,13 @@ void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *s
 
     *user = tg->utime;
     *sys = tg->stime;
-    for (t = tg->threads; t; t = t->group_link.next) {
+    rcu_read_lock();
+    tgroup_for_each(t, tg)
+    {
         *user += t->utime;
         *sys += t->stime;
     }
+    rcu_read_unlock();
 }
 
 void tgroup_cpu_time(const struct tgroup *tg, uint64_t *user, uint64_t *sys)
@@ -1641,10 +1602,13 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
 
     *minor = tg->min_flt;
     *major = tg->maj_flt;
-    for (t = tg->threads; t; t = t->group_link.next) {
+    rcu_read_lock();
+    tgroup_for_each(t, tg)
+    {
         *minor += t->min_flt;
         *major += t->maj_flt;
     }
+    rcu_read_unlock();
 }
 
 void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *involuntary)
@@ -1654,10 +1618,13 @@ void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *
 
     *voluntary = tg->nvcsw;
     *involuntary = tg->nivcsw;
-    for (t = tg->threads; t; t = t->group_link.next) {
+    rcu_read_lock();
+    tgroup_for_each(t, tg)
+    {
         *voluntary += t->nvcsw;
         *involuntary += t->nivcsw;
     }
+    rcu_read_unlock();
 }
 
 void proc_thread_fold(process_t *t)
@@ -1781,6 +1748,26 @@ static process_t *proc_subreaper(uint32_t dead_pid)
     return NULL;
 }
 
+/** Give the process that `p` leads, a child of a process that ends, to
+ * `init`, every thread of it, and tell `init` of it when it has ended. The
+ * caller holds the list lock to write. */
+static void child_adopt(process_t *p, process_t *init)
+{
+    struct k_siginfo info;
+    process_t *t;
+
+    tgroup_for_each(t, p->tg)
+    {
+        set_parent(t, init->pid);
+    }
+    p->tg->no_child_signal = 0;
+    if (p->state == PROC_ZOMBIE && p->tg->live == 0) {
+        proc_child_info(p, init, &info);
+        signal_post_info(init, SIGCHLD, &info);
+        wq_wake_all(&init->tg->chld);
+    }
+}
+
 /**
  * A child left with a dead parent's pid would never be matched in `do_wait`,
  * and its frames, page directory and record would leak. Each child goes to
@@ -1795,54 +1782,45 @@ static process_t *proc_subreaper(uint32_t dead_pid)
  * child's or the ending process's own, is sent SIGHUP and SIGCONT
  * (`pgrp_orphan_signal`), as Linux 6.12.115's exit_notify sends them, for
  * each child from reparent_leader and then for its own group
- * (kernel/exit.c:687, 747).
+ * (kernel/exit.c:687, 747). The children are the chain of the index by
+ * parent, and the list lock is held to write throughout, as exit_notify
+ * holds `tasklist_lock`.
  */
 void reparent_children(uint32_t dead_pid)
 {
+    uint32_t reaper, flags = tasklist_write_lock();
     process_t *dead = get_process(dead_pid);
-    process_t *namespace_init = NULL;
-    process_t *subreaper = proc_subreaper(dead_pid);
-    process_t *p;
-    uint32_t reaper = dead != NULL ? ns_reaper(dead) : 0;
+    process_t *init = proc_subreaper(dead_pid);
+    process_t *p, *t, *next;
 
-    if (init_pid != 0 && dead_pid != init_pid) {
-        namespace_init = get_process(init_pid);
+    reaper = dead != NULL ? ns_reaper(dead) : 0;
+    if (init == NULL && reaper != 0 && reaper != dead_pid) {
+        init = get_process(reaper);
+    } else if (init == NULL && init_pid != 0 && dead_pid != init_pid) {
+        init = get_process(init_pid);
     }
-    if (reaper != 0 && reaper != dead_pid) {
-        namespace_init = get_process(reaper);
-    }
-    for (p = proc_list; p; p = p->next) {
-        process_t *init = namespace_init;
-
+    for (p = proc_children(dead_pid); p; p = next) {
+        next = p->ppid_link.next;
         if (p->parent_pid != dead_pid) {
             continue;
         }
-        if (subreaper != NULL) {
-            init = subreaper;
+        if (init != NULL) {
+            child_adopt(p, init);
+        }
+        tgroup_for_each(t, p->tg)
+        {
+            if (t->pdeath_signal != 0 && t->state != PROC_ZOMBIE) {
+                signal_post(t, (int)t->pdeath_signal);
+            }
         }
         if (init != NULL) {
-            proc_set_parent(p, init->pid);
-            if (p->pid == p->tgid) {
-                p->tg->no_child_signal = 0;
-            }
-            if (p->state == PROC_ZOMBIE && p->pid == p->tgid && p->tg->live == 0) {
-                struct k_siginfo info;
-
-                proc_child_info(p, init, &info);
-                signal_post_info(init, SIGCHLD, &info);
-                wq_wake_all(&init->tg->chld);
-            }
-        }
-        if (p->pdeath_signal != 0 && p->state != PROC_ZOMBIE) {
-            signal_post(p, (int)p->pdeath_signal);
-        }
-        if (init != NULL && p->pid == p->tgid) {
             pgrp_orphan_signal(p, dead, NULL);
         }
     }
     if (dead != NULL) {
         pgrp_orphan_signal(dead, get_process(dead->parent_pid), dead);
     }
+    tasklist_write_unlock(flags);
 }
 
 /**
@@ -1932,7 +1910,7 @@ void proc_child_info(const process_t *child, const process_t *receiver, struct k
 
     k_memset(info, 0, sizeof(*info));
     info->pid = pid_seen_by(receiver, child->pid);
-    info->uid = ns_uid_from_kernel(proc_userns(receiver), child->ruid);
+    info->uid = ns_uid_from_kernel(proc_userns(receiver), proc_ruid(child));
     if ((status & 0x7Fu) == 0) {
         info->code = CLD_EXITED;
         info->status = (int32_t)((status >> 8) & 0xFFu);

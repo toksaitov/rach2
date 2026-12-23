@@ -70,7 +70,8 @@ extern int printf(const char *format, ...);
 extern int dprintf(int fd, const char *format, ...);
 extern int memcmp(const void *a, const void *b, __SIZE_TYPE__ n);
 
-static process_t proc;
+static struct cred own_cred;
+static process_t proc = {.cred = &own_cred};
 static fd_table_t files; /* the process's table, whose entries are `table` */
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 uint32_t net_ip_addr = 0x0a00020fu;

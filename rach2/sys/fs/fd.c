@@ -49,7 +49,7 @@ struct ofd_rec {
     struct access_count *spare;
     /* The allocating thread group's initial-namespace pid, or 0 at boot. */
     uint32_t creator;
-    /* The identity of the opener's credentials (`cred_id` in process.h),
+    /* The identity of the opener's credentials (`id` in cred.h),
      * which linkat's AT_EMPTY_PATH compares (`fd_ofd_opener_is_current`);
      * 0, which no process has, at boot. */
     uint64_t opener_cred;
@@ -285,7 +285,7 @@ static struct open_file *ofd_alloc(void)
     rec->ofd.refcount = 1;
     rec->ofd.ra.prev_pos = ~(uint64_t)0;
     rec->creator = current_proc ? current_proc->tgid : 0;
-    rec->opener_cred = current_proc ? current_proc->cred_id : 0;
+    rec->opener_cred = current_proc ? current_proc->cred->id : 0;
     wait_queue_init(&rec->wq);
     flags = spin_lock_irqsave(&ofd_lock);
     ofd_link(rec);
@@ -303,7 +303,7 @@ int fd_ofd_opener_is_current(struct open_file *ofd)
 {
     const struct ofd_rec *rec = ofd_rec_of(ofd);
 
-    return current_proc && rec->opener_cred == current_proc->cred_id;
+    return current_proc && rec->opener_cred == current_proc->cred->id;
 }
 
 /* The buckets of `access_counts`, a power of two. */
@@ -2325,12 +2325,16 @@ int fd_can_alloc(fd_table_t *table)
     return i < limit;
 }
 
-void fd_table_repoint(fd_table_t *table, const void *from, void *to)
+void fd_table_repoint(const struct process *p, const void *from, void *to)
 {
-    uint32_t flags = fd_table_lock(table);
+    uint32_t flags;
+    fd_table_t *table = fd_table_lock_of(p, &flags);
     struct fd_gone *g;
     int i;
 
+    if (!table) {
+        return;
+    }
     for (i = 0; i < table->cap; i++) {
         fd_entry_t *e = fd_table_entry(table, i);
 

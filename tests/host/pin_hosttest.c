@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -209,7 +210,7 @@ static const struct pin_holder follower = {on_release, &holder_count, 0, on_forg
  * with no limit when `pages` is 0xFFFFFFFF. */
 static void memlock(uint32_t pages)
 {
-    proc_a.euid = pages == 0xFFFFFFFFu ? 0 : 1000;
+    proc_a_cred.euid = pages == 0xFFFFFFFFu ? 0 : 1000;
     proc_a.rlim[RLIM_MEMLOCK].cur =
         pages == 0xFFFFFFFFu ? RLIM_INFINITY : (unsigned long)pages * PAGE_SIZE;
 }
