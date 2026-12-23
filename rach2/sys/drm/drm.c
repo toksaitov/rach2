@@ -133,7 +133,10 @@ void drm_dev_get(struct drm_device *dev)
 }
 
 /* Atomic, as Linux's kref (drm_drv.c:810-829), since a buffer object's
- * last reference, which holds the device, may go on any processor. */
+ * last reference, which holds the device, may go on any processor. The
+ * driver's `release` then runs with or without the big lock, as after a
+ * queued commit's end (`commit_run`), so it reaches only what is the
+ * device's own. */
 void drm_dev_put(struct drm_device *dev)
 {
     uint32_t old;
