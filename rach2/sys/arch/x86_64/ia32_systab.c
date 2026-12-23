@@ -96,14 +96,16 @@
 
 #if RACH2_IA32
 
-/** Mark the i386 forms of the file calls, fcntl's and statfs's among them,
- * epoll_pwait2, and signalfd's to run without the big lock, as the shared
- * handlers do (`unlock_file_calls`, `syscall_epoll_unlock` and
- * `syscall_own_unlock` in syscall.c); the table is filled. */
+/** Mark the i386 forms of the file calls, fcntl's and those that change
+ * attributes and sizes among them, epoll_pwait2, and signalfd's to run
+ * without the big lock, as the shared handlers do (`unlock_file_calls`,
+ * `syscall_epoll_unlock` and `syscall_own_unlock` in syscall.c); the table is
+ * filled. */
 static void ia32_unlock_file_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_pread64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_pwrite64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_truncate64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_ftruncate64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_fallocate);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ioctl);
@@ -128,6 +130,13 @@ static void ia32_unlock_file_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fstatfs);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_statfs64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fstatfs64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_chown16);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_lchown16);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fchown16);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_utime32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_utimes_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_futimesat_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_utimensat_time32);
 }
 
 /** Mark the i386 mmap calls to run without the big lock, as the native

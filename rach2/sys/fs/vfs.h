@@ -658,12 +658,15 @@ struct vfs_type {
      * `name_cache`. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
-     * and `fdatasync` of a regular file run without the big lock under the
-     * file's own lock (`lock_node`), as Linux's ext2 writes under the
-     * inode's `i_rwsem`, each taking the big lock itself for a step that
-     * needs it; write, pwrite64, writev, ftruncate, fallocate, fsync and
-     * fdatasync then run without it on the type's regular files. A type
-     * that sets it sets `reads_unlocked`. */
+     * and `fdatasync` of a regular file, and whose `setattr` of any file, run
+     * without the big lock under the file's own lock (`lock_node`), as Linux's
+     * ext2 writes under the inode's `i_rwsem`, each taking the big lock itself
+     * for a step that needs it; write, pwrite64, writev, truncate, ftruncate,
+     * fallocate, fsync and fdatasync then run without it on the type's regular
+     * files, and the calls that change attributes on all its files. Its
+     * `getattr` and `walk_attrs` give the mode, the owner and the group as one
+     * change left them, whatever runs beside them. A type that sets it sets
+     * `reads_unlocked`. */
     int writes_unlocked;
     /* Nonzero for a type whose directory cursor is a byte of the directory,
      * which its `readdir` moves to the next record's start when a seek or a
