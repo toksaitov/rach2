@@ -8025,17 +8025,41 @@ static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
     return procfs_readlink_exe(pid, buf, (int)cap);
 }
 
+/** Move the walk at `cur` to the root of the mount of `to`, an object that a
+ * link of /proc gave held, and give the object back: 0, or -EBUSY with `cur`
+ * as it was (`walk_move`). The mount's count keeps it until the walk has
+ * entered it. */
+static int walk_to_mount(struct vfs_ref *cur, struct vfs_ref *to, int locked)
+{
+    struct vfs_mount *mnt = to->mnt;
+    int rc;
+
+    vfs_ref_put(to);
+    rc = walk_move(cur, mnt, mnt->root, locked);
+    mount_put_reap(mnt);
+    return rc;
+}
+
+/** Move the walk at `cur` to the node of `to`, an object on the same mount
+ * that a link of /proc gave held: the walk takes its hold over, and the
+ * mount's count, which the walk's entry makes needless, is given back. */
+static void walk_take_node(struct vfs_ref *cur, struct vfs_ref *to)
+{
+    ref_move_node(cur, to->node);
+    mount_put_reap(to->mnt);
+}
+
 /**
  * Go on from the file the /proc/<pid>/exe link `found`, on `cur`'s mount,
  * reaches: the program the process runs, which its address space keeps
  * (`mm_exe_open`), wherever a rename or a relocation has put the file and
  * whether a path reaches it still, as Linux's link reaches the file and not a
  * path. `found` is put. The walk first moves to the root of the file's mount,
- * taking that mount's lock for a locked walk, and reads the file again there:
- * the wait for the lock may let the file move or the process run another
- * program, and nothing sleeps between that read and the walk's hold on the
- * node. 0, or -ENOENT for a process with no program, -EACCES for a caller
- * that may not read its memory (`procfs_exe_file`), or -EBUSY.
+ * taking that mount's lock for a locked walk, and reads the file again there,
+ * since the wait for the lock may let the file move or the process run another
+ * program. The node comes held, and the walk takes that hold over. 0, or
+ * -ENOENT for a process with no program, -EACCES for a caller that may not read
+ * its memory (`procfs_exe_file`), or -EBUSY.
  */
 static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_name **entry,
                     int use_real)
@@ -8052,7 +8076,7 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
         if (rc != 0 || exe.mnt == cur->mnt) {
             break;
         }
-        rc = walk_move(cur, exe.mnt, exe.mnt->root, locked);
+        rc = walk_to_mount(cur, &exe, locked);
         if (rc != 0) {
             return rc;
         }
@@ -8061,8 +8085,7 @@ static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_nam
         if (entry) {
             *entry = procfs_exe_entry(pid, use_real);
         }
-        vfs_ref_hold(&exe);
-        ref_move_node(cur, exe.node);
+        walk_take_node(cur, &exe);
     }
     return rc;
 }
@@ -8103,7 +8126,8 @@ static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char 
         if (rc < 0 || !to.mnt || to.mnt == cur->mnt) {
             break;
         }
-        rc = walk_move(cur, to.mnt, to.mnt->root, locked);
+        rc =
+            rc > 0 ? walk_move(cur, to.mnt, to.mnt->root, locked) : walk_to_mount(cur, &to, locked);
         if (rc != 0) {
             return rc;
         }
@@ -8124,8 +8148,7 @@ static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char 
         return rc < 0 ? rc : to.mnt ? 0 : 1;
     }
     if (rc == 0) {
-        vfs_ref_hold(&to);
-        ref_move_node(cur, to.node);
+        walk_take_node(cur, &to);
         rc = WALK_AT_OBJECT;
     }
     return rc;

@@ -1061,6 +1061,18 @@ int proc_cwd_of(const struct process *p, char *buf, int cap)
     return cap > 0;
 }
 
+/** `proc_dir_of`, held and counted, as pathbuf.c gives it. */
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
+{
+    int rc = proc_dir_of(p, root, out);
+
+    if (rc == 0 && out->mnt) {
+        vfs_ref_hold(out);
+        vfs_desc_open(out->mnt);
+    }
+    return rc;
+}
+
 /** The root or the working directory of `p`, as pathbuf.c reads them. */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
 {
@@ -1195,6 +1207,10 @@ int vfs_enter(struct vfs_mount *mnt)
 {
     (void)mnt;
     return 0;
+}
+void vfs_leave(struct vfs_mount *mnt)
+{
+    (void)mnt;
 }
 void vfs_ref_hold(const struct vfs_ref *ref)
 {
@@ -2556,6 +2572,7 @@ static void mem_descriptor(void)
 static void exe_links(void)
 {
     struct vfs_ref ref;
+    uint32_t refs;
     char buf[64];
 
     krffs_fs = &root_fs;
@@ -2576,8 +2593,11 @@ static void exe_links(void)
           "the link reads a renamed program's present path");
     check(procfs_readlink_exe(7, buf, 3) == 3 && __builtin_memcmp(buf, "/tm", 3) == 0,
           "a short buffer takes the first bytes");
+    refs = root_mount.refs;
     check(procfs_exe_file(7, &ref, 0) == 0 && ref.mnt == &root_mount && ref.node == &program,
           "the resolver goes on from the program's file itself");
+    check(root_mount.refs == refs + 1, "the file's mount comes counted for the resolver");
+    vfs_desc_close(ref.mnt, ref.node, NULL);
     program.name[0] = '\0';
     program_path = NULL;
     check(procfs_readlink_exe(7, buf, (int)sizeof(buf)) == 16 &&
