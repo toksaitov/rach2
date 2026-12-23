@@ -7868,7 +7868,7 @@ static int32_t pgrp_of(int pid, int session)
     p = pid == 0 ? current_proc : proc_named((uint32_t)pid);
     if (p) {
         id = (int32_t)pid_seen_now(session ? &p->sid : &p->pgid);
-        if (id == 0 && p->state == PROC_UNUSED) {
+        if (id == 0 && proc_pid_gone(p)) {
             id = -ESRCH; /* reaped meanwhile, its group's number with it */
         }
     }
