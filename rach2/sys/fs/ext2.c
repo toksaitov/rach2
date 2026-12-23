@@ -1908,27 +1908,33 @@ static enum node_end node_last(struct ext2_mount *em, struct ext2_node *n)
 }
 
 /**
- * Drop a hold on `n` and end the node with the last. The count reaches 0 and
- * `node_last` decides in one hold of `n->state_lock`, so that a lookup finds
- * the node held, or on its way out, and never between the two, as Linux's
- * `iput` takes `i_lock` for the last count and sets I_FREEING under it
- * (fs/inode.c:1945). The hold of a last close (`node_closed`) stays until the
- * inode is stored; from then on the entries hold the node as any other does.
+ * Drop a hold on `n`, whose count the caller has seen at `seen`, and end the
+ * node with the last: 1, or 0 with nothing done when the count is another by
+ * now. The count reaches 0 and `node_last` decides in one hold of
+ * `n->state_lock`, so that a lookup finds the node held, or on its way out, and
+ * never between the two, as Linux's `iput` takes `i_lock` for the last count
+ * and sets I_FREEING under it (fs/inode.c:1945). The hold of a last close
+ * (`node_closed`) stays until the inode is stored; from then on the entries
+ * hold the node as any other does.
  */
-static void node_unref(struct ext2_mount *em, struct ext2_node *n)
+static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned int seen)
 {
+    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
     enum node_end end;
 
-    if (n->refs == 0) {
+    if (seen == 0) {
         k_panic("ext2: a put of an inode that nobody holds");
     }
-    if (node_closed(em, n)) {
+    if (*p == seen && node_closed(em, n)) {
         n->name_made = 0;
         end = node_leave(em, n);
-    } else if (ext2_node_ref(n, -1) != 0) {
+    } else if (arch_atomic_cmpxchg(p, seen, seen - 1u) != seen) {
         spin_unlock_irqrestore(&n->state_lock, flags);
-        return;
+        return 0;
+    } else if (seen > 1) {
+        spin_unlock_irqrestore(&n->state_lock, flags);
+        return 1;
     } else {
         end = node_last(em, n);
     }
@@ -1939,6 +1945,15 @@ static void node_unref(struct ext2_mount *em, struct ext2_node *n)
         node_free(em, n);
     } else if (em->closing) {
         wq_wake_all(&em->node_wq);
+    }
+    return 1;
+}
+
+/** `node_unref_from` whatever the count is. */
+static void node_unref(struct ext2_mount *em, struct ext2_node *n)
+{
+    while (!node_unref_from(em, n, *(volatile unsigned int *)&n->refs)) {
+        continue;
     }
 }
 
@@ -2027,19 +2042,17 @@ void ext2_put(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
-    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
     unsigned int seen;
-    int big = 0, locked = 0;
+    int big = 0;
 
     if (ext2_put_unless_last(mnt, node)) {
         return;
     }
     for (;;) {
-        seen = *p;
+        seen = *(volatile unsigned int *)&n->refs;
         if (n->unlinked && seen == 3) {
-            if (!locked) {
+            if (!bkl_held()) {
                 big = ext2_big_enter();
-                locked = 1;
                 continue;
             }
             filemap_evict_unlinked(mnt, n->ino, n);
@@ -2047,11 +2060,7 @@ void ext2_put(struct vfs_mount *mnt, void *node)
         if (n->unlinked && !file_locks_held() && em->wb && em->wb->count) {
             (void)ext2_writeback_drain(em);
         }
-        if (seen < 2) {
-            node_unref(em, n);
-            break;
-        }
-        if (arch_atomic_cmpxchg(p, seen, seen - 1u) == seen) {
+        if (node_unref_from(em, n, seen)) {
             break;
         }
     }
