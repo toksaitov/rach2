@@ -16,11 +16,19 @@
  * rows left, and every frame must be back in the pool after the unmount.
  */
 
+#include <setjmp.h>
+
+#include "lib/kdef.h"
 #include "lib/spinlock.h"
 
 /* What another processor does wherever the code under test lets one in:
- * before each take of a spinlock and after each release. */
+ * before each take of a spinlock, after each release, and at each barrier,
+ * where the stores before it are made and those after it are not. */
 static void (*between)(void);
+
+/* Where a processor that finds a spinlock held by the code it was let into
+ * goes back to, to wait until that code is done; NULL for none. */
+static jmp_buf *held_up;
 
 /** Run `between`, whose own takes and releases let nobody in. */
 static void let_in(void)
@@ -34,10 +42,20 @@ static void let_in(void)
     }
 }
 
+/** `k_barrier`, with another processor let in after it. */
+static void barrier_let_in(void)
+{
+    __asm__ __volatile__("" : : : "memory");
+    let_in();
+}
+
 /** `spin_lock_irqsave`, with another processor let in first. */
 static uint32_t lock_let_in(struct spinlock *lock)
 {
     let_in();
+    if (lock->locked && held_up) {
+        longjmp(*held_up, 1);
+    }
     return spin_lock_irqsave(lock);
 }
 
@@ -48,6 +66,8 @@ static void unlock_let_in(struct spinlock *lock, uint32_t flags)
     let_in();
 }
 
+#undef k_barrier
+#define k_barrier              barrier_let_in
 #define spin_lock_irqsave      lock_let_in
 #define spin_unlock_irqrestore unlock_let_in
 
@@ -1516,6 +1536,7 @@ static void walk_operations(void)
 
 static struct tmpfs_node *judged; /* the node of `walk_permission` */
 static unsigned changes, let;     /* the lists `change_list` set, the callers `judge` let in */
+static unsigned waited;           /* the callers `judge` found waiting for a change to end */
 
 /** As the owner, give `judged` the list whose mask lets the group write while
  * the group's own entry does not, and the three entries of mode 0640, in
@@ -1535,12 +1556,38 @@ static void change_list(void)
     process.euid = caller;
 }
 
-/** Count in `let` whether a member of group 0 may write `judged`. */
+/** Count in `let` whether a member of group 0 may write `judged`, or in
+ * `waited` that the judgement waits for the change it was let into. */
 static void judge(void)
 {
+    jmp_buf back;
+
     process.euid = 300;
-    let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
+    held_up = &back;
+    if (setjmp(back) == 0) {
+        let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
+    } else {
+        waited++;
+    }
+    held_up = NULL;
     process.euid = 0;
+}
+
+/** A change of `judged` in the middle, where the list is gone and the mode's
+ * group bits are still its mask: a judgement waits for the end. */
+static void half_a_change(void)
+{
+    uint32_t mode = judged->mode, flags = rights_begin(judged);
+
+    CHECK(judged->acl.access.count == 0);
+    judged->mode = mode | 0020u;
+    waited = 0;
+    judge();
+    CHECK(waited == 1);
+    judged->mode = mode;
+    rights_end(judged, flags);
+    judge();
+    CHECK(waited == 1);
 }
 
 /**
@@ -1549,7 +1596,8 @@ static void judge(void)
  * file lets write, is refused with the access ACL set or replaced by the mode
  * alone at each place the judgement lets the change in, and at each place
  * such a change, or one of the mode and the group together, lets the
- * judgement in.
+ * judgement in; and waits when it comes into the middle of a change, both at
+ * its first store and at its last.
  */
 static void walk_permission(void)
 {
@@ -1569,17 +1617,22 @@ static void walk_permission(void)
     process.euid = 0;
     between = judge;
     for (i = 0; i < 4; i++) {
+        waited = 0;
         change_list();
+        CHECK(waited == 2);
     }
     between = 0;
+    half_a_change();
     CHECK(tmpfs_getattr(&mnt, judged, &st) == 0 && st.mode == (T_IFREG | 0640u));
     st.mode = 0600;
     CHECK(tmpfs_setattr(&mnt, judged, VFS_SET_MODE, &st) == 0);
     st.mode = 0660;
     st.gid = 7;
+    waited = 0;
     between = judge;
     CHECK(tmpfs_setattr(&mnt, judged, VFS_SET_MODE | VFS_SET_GID, &st) == 0);
     between = 0;
+    CHECK(waited == 2);
     CHECK(let == 0);
     tmpfs_put(&mnt, judged);
     CHECK(tmpfs_unlink(&mnt, NULL, "judged") == 0);
