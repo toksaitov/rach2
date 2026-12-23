@@ -289,6 +289,54 @@ A further row of `ext2_hosttest`, for a request of blocks that fails, passes on 
 
 Not checked here: the LENOVO; `run.sh` by the shell of macOS; `nixcheck.sh` on this system; i686 beyond the link. No suite ran. The lock checker ran in another loop's guests, on five loads, and made one report, which the third install's kernel makes as well: the USB thread takes a lock that may sleep with interrupts off when a stick is pulled.
 
+## The fifth install
+
+Task 6900 prepared the install that follows the fourth. It brings a kernel alone. A USB stick pulled while it is written no longer stops the kernel, nor leaves a block that the next stick is read; and waits for a serial port that is not there, for a pulled stick and for the embedded controller no longer hold up the other calls. It begins at the fourth install's end, `szmi5121` with `98bd50d29fc8`, and is built from 12771561b on `later/fifth-2`, 14 commits on the fourth's f35a12855. The walk of names without the big lock is not in it.
+
+| | |
+|---|---|
+| System | `/nix/store/pihwm8jrsqsl2wc6x0ll0wcxls2h73kp-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `9c1c0ef648a998fb64f9b76182f376f1fd034b8803839354558f678c62838e20`, which names itself 12771561b723 |
+| Kernel, i686, linked alone | `8031ff3a39b2205a43db173aa119cb074cca1a78863b2a7590b778755dc202b9` |
+| Store paths that `szmi5121` lacks | 5: an export of 10,932,784 bytes, 13,472 KiB and 1,084 inodes on the data partition |
+
+No program of the system changes. The five paths are again the sources, whose `nix/Readme.md` has one sentence more, `etc`, `system.nix`, `release.nix` and the system.
+
+[run.sh](release-system/run.sh) carries it out, by install.sh, trykernel.sh and step.sh beside it:
+
+```
+sh run.sh try DAY      # the new kernel alone, for one start, on szmi5121 under another path
+sh run.sh untry        # from that trial back to the installed system and kernel
+sh run.sh load         # the five paths and the kernel, from the testing host, each compared with its digest
+sh run.sh trial DAY    # before, install, check trial
+sh run.sh commit       # commit, check new, accept, volumes
+sh run.sh back         # from the trial or any later start: undo and check old, twice
+```
+
+What is different from the fourth install:
+
+* The way back is `szmi5121` with `98bd50d29fc8`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-5/`.
+* `md49iy0k` is the fallback until the new system has passed its first start after `commit`, and `szmi5121` from then on.
+* `try` and `untry` are new. They need `szmi5121` under a path of its own, `/nix/store/cbg3bsqy8pnw9dw2ccqkns31s16x5qjn-nixos-system-rach2-27.05pre-git`, built from f35a12855 with an empty line more at the end of `nix/Readme.md`: 5 paths, an export of 10,932,672 bytes, 13,472 KiB and 1,084 inodes. `try` loads it.
+
+No commit changes what is written to a disk that stays, or when. Three change the buffer cache where a device goes during a write: f9b24f2dd and 03cfecf4c look a block up again after a write that slept, and 12771561b empties the block of a gone device when its write lets it go. The first two repair a stop of the kernel, the third a wrong block: without it a file of the next stick could take the place of a file of the pulled one, and a write to it went there. The fourth install has all three faults.
+
+On 2026-12-23 each check ran once in a guest on 12771561b, x86-64 where nothing else is said, and passed:
+
+* The stick pulled during a try in part, and as it answers a write that another block waits for, each forced by a test kernel that holds the write: the kernel stopped at 10 of 10 pulls without the repairs and at none of 10 with them. 60 pulls that nothing forced: no stop.
+* Another stick in the pulled one's place, with other contents at the same blocks: without the repair a block of the old one was read in 3 of 3 runs and `e2fsck` found blocks claimed twice; with it in none of 3, and `e2fsck` was clean.
+* `runtime` of `ext2cut` with 6,234 cuts; names, inodes, descriptors and mounts beside changes, the inodes on i686 too, and with memory short; USB input, a stick at rest, plugged and pulled, and 32 MiB over the network.
+* The lock checker's kernel under the same loads of names, inodes and pulls: no report. The fourth install's kernel makes one when a stick is pulled.
+* The writes of one set-up beside f35a12855: 3,377 writes of 43,560 sectors on both; and in the log of another, the first 4,968 entries with 1,572 flushes are the same. The rest differs between two runs of f35a12855 too.
+
+In the UEFI guest, on the same day, from the fourth install's end, all passed. The system starts there as on the LENOVO, from an image file on the data partition, which has a `/home`, a `/nix`, an `/etc`, a `/var` and a `/srv` of its own. At each start a file of each name was compared by its content: `/etc`, `/var` and `/srv` were the image's, and `/home` and `/nix` the partition's.
+
+* `run.sh`: `try` with the kernel's file deleted first, `untry`, `load` with the five paths deleted first, `trial`, `back`, `trial`, `commit`, `back`, in 509 s.
+* The whole install to the end of `volumes`, both runs of `undo`, and `check old`, in 305 s.
+* The trial start and the way back by a plain restart and by a reset, and `before` again, in 350 s.
+
+Not checked here: the LENOVO; the power cuts, since the steps that decide what boots are the fourth install's; `run.sh` by the shell of macOS; `nixcheck.sh` on this system. No suite ran.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:
