@@ -23188,9 +23188,8 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
     if (sd->kind == VNODE_PROC_TASK_DIR) {
         process_t *t;
 
-        for (t = proc_list; t; t = t->next) {
-            if (t->tg != pp->tg || t->state == PROC_UNUSED ||
-                (t->state == PROC_ZOMBIE && t != pp->tg->leader)) {
+        for (t = pp->tg->threads; t; t = t->group_link.next) {
+            if (t->state == PROC_UNUSED || (t->state == PROC_ZOMBIE && t != pp->tg->leader)) {
                 continue;
             }
             if (c++ == n) {
