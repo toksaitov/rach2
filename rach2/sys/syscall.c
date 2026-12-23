@@ -4431,33 +4431,41 @@ static void _syscall_handler(isr_params_t *params)
  * declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`), and fstat for a
  * socket and for most files of /proc and devices as well (`fstat_unlocked`),
  * and readv and writev for a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`), and each of them for a socket of the
- * network (`fd_net_unlocked`) and, but for close, for a file or directory of a
- * type that sets `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such
- * a directory, fstatat, newfstatat and statx stat a path the name cache
- * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open and
- * openat make a read-only descriptor of such a file (`open_unlocked`), and
- * access, faccessat and faccessat2 check a path the name cache finishes
- * (`access_unlocked`), and readlink and readlinkat read a link it finds
- * (`readlink_unlocked`), each taking the big lock for anything else; poll,
- * ppoll, select and pselect6 scan their descriptors the same way and sleep
- * without it; flock and fcntl's lock commands take the advisory locks' own lock
- * (fs/lock.c), and the big lock only for a file keyed by its node
- * (`fd_locks_by_node`), and fcntl takes it for the commands `fcntl_big` names;
- * lseek and _llseek take it for a descriptor `seek_unlocked` does not admit;
- * write, pwrite64 and writev write a regular file of a type that sets
- * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
- * fallocate, fsync and fdatasync run without it for such a file alone
- * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
- * locks, and splice takes the big lock for any other pair (`splice_file`);
- * mkdir, rmdir, unlink, symlink, link, rename and their forms with a
- * descriptor, and an open that makes its file, take it only for a name whose
- * directory the walk without it does not find or that is on a type without
- * `file_locked` (`name_walk`). Every other step those calls make takes the
- * locks of what it touches; the user-memory copies take the big lock until
- * address spaces have locks of their own. The forms of an architecture's own,
- * i686's split offsets and the i386 calls of x86-64, are marked as its tables
- * are filled (`arch_syscall_init`, `ia32_syscall_init`).
+ * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
+ * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
+ * file or directory of a type that sets `reads_unlocked`
+ * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
+ * newfstatat and statx stat a path the name cache finishes or a descriptor
+ * fstat admits (`stat_at_unlocked`), and
+ * open and openat make a read-only descriptor of such a file
+ * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
+ * name cache finishes (`access_unlocked`), and readlink and readlinkat
+ * read a link it finds (`readlink_unlocked`), each taking the big lock for
+ * anything else; poll, ppoll,
+ * select and pselect6 scan their descriptors the same way and sleep without
+ * it, taking it for the signal state when the thread is marked for a signal
+ * or the call's mask blocks one that waits for another thread
+ * (`poll_signal_pending`, `poll_mask_change`); flock and
+ * fcntl's lock commands take the advisory locks' own lock (fs/lock.c), and
+ * the big lock only for a file keyed by its node (`fd_locks_by_node`), and
+ * fcntl takes it for the commands `fcntl_big` names; lseek and _llseek
+ * take it for a descriptor `seek_unlocked` does not admit; write,
+ * pwrite64 and writev write a regular file of a type that sets
+ * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and
+ * ftruncate, fallocate, fsync and fdatasync run without it for such a file
+ * alone (`fd_change_lock`); splice between two pipes and tee need only the
+ * pipes' locks, and splice takes the big lock for any other pair
+ * (`splice_file`); mkdir, rmdir, unlink, symlink, link, rename and their
+ * forms with a descriptor, and an open that makes its file, take it only for
+ * a name whose directory the walk without it does not find or that is on a
+ * type without `file_locked` (`name_walk`); statfs walks to its file the same
+ * way (`file_walk`), and it and fstatfs take it for a type that counts its
+ * blocks under it (`statfs_of_mount`). Every
+ * other step those calls make takes the locks of what it touches; the
+ * user-memory copies take the big lock until address spaces have locks of
+ * their own. The forms of an architecture's own, i686's split offsets and
+ * the i386 calls of x86-64, are marked as its tables are filled
+ * (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {
@@ -4470,6 +4478,7 @@ static void unlock_file_calls(void)
         sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
         sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
         sys_rename,    sys_renameat,  sys_renameat2, sys_select,     sys__newselect, sys_pselect6,
+        sys_statfs,    sys_fstatfs,   sys_statfs64,  sys_fstatfs64,
     };
     uint32_t i;
 
