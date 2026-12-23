@@ -236,7 +236,7 @@ Done, and in the ninth system: the first commits of `later/no-passes` came with 
 
 1. ext2's changes of names without the big lock, with #6897.
 2. The calls that open, make, remove and rename. First a counter of why a call gives up without the lock. Done for the calls that make, link, remove and rename a name, eedb6ba8b on `later/name-changes`, which is in the ninth system: they walk once without the lock, and in a tmpfs take it for the change alone. [changes.md](changes.md) has the figures. Left are `mknod` and the creation by `open` in a tmpfs, which walk under the lock.
-3. The calls of attributes, and the other calls of the group.
+3. The calls of attributes, and the other calls of the group. Done on ext2 for `statfs` and for the calls that change a file's mode, owner, times or size, c195f6526b on `later/file-attributes`, over the fourteenth and not installed; [attributes.md](attributes.md) has the figures, the table of what each call reads and writes, and the races forced. `getdents64`, `readlink` and `access` on ext2 took no big lock before it. Left are the size of a mapped file, which waits for #6927, and the types with no lock of their own. A change of a name can still end after a bind's remount read-only has answered.
 4. tmpfs and the KRFFS root.
 
 ### 94-5 The start and end of processes (fault 2; 4 tasks; waits for 94-2)
