@@ -151,23 +151,33 @@ Not checked: the script on a Mac, and anything on the LENOVO. The guest has its 
 
 ## The second install
 
-Task 6866 made the system of the fix-up's second install, which brings VS Code's font caches beside the kernel with the faster starts. It is `/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git`, of `nix/system/lenovo.nix` and `nix/system/owner.nix` at 7c9b91bc9 on `fixup/2026-12-23-speed`, built by `make nix-release` with the four key files of `32cf2zjg`. One commit under `nix/` parts it from the first install's sources, besides a Readme that master changed. The reading ahead after a login is not in it.
+Task 6866 made the system of the fix-up's second install, which brings VS Code's font caches and the reading ahead after a login beside the kernel with the faster starts. It is `/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git`, of `nix/system/lenovo.nix` and `nix/system/owner.nix` at d15663539 on `later/second-system`, built by `make nix-release` with the four key files of `32cf2zjg`. Two commits under `nix/` part it from the first install's sources, besides a Readme that master changed: 7c9b91bc9 for the font caches, and d15663539 for the reading ahead, which is what `later/start-read-tried` has under `nix/` and `man/` at b0b2a956c, in one commit.
 
-It has 7 store paths that `32cf2zjg` lacks, 12,696,240 bytes: the sources, 10.5 MB; `vscode-font-cache`, 2.1 MB in 44 files; `fontconfig-etc`, which names it; and `etc`, the system, `system.nix` and `release.nix`, which name those. They take 14,868 KiB and 1,154 inodes on the data partition.
+Each part can be left out alone. Without the reading ahead the system is `/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git`, which 1c74d2048, the commit before d15663539, builds.
 
-The kernel is `848a52a68ac06e8961bcdebf0a4ce8eb1939607252c1b1c701a4500b81e893cc`. It names 88e887f37, the last commit that changed what it is built from, so 7c9b91bc9 and d37cbf3af, the head that task 6859 proves, build the same file, byte for byte. A later commit under `nix/` or `dev-log/` leaves it as it is.
+| | `ra9s49in`, the font caches | `lzng0ym9`, the reading ahead too |
+|---|---:|---:|
+| Store paths that `32cf2zjg` lacks | 7 | 27 |
+| Their export, bytes | 12,709,712 | 22,654,816 |
+| On the data partition, KiB | 14,868 | 22,572 |
+| Inodes | 1,154 | 20,047 |
 
-`install.sh` has the values of this install. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory.
+Most of the inodes are links: the reader is one of the system's programs, so the directory that gathers those is made anew.
+
+The kernel is `7200f5bfda117eb4525284497c52688167c44594829b26d0c303dd81ce612514` of 1c74d2048, where ext2 again writes the removal of a moved file's old name before the move goes on. It is the same file with either system, since it names the last commit that changed what it is built from, and a commit under `nix/` or `dev-log/` is none. Two earlier kernels were tried here and do not go in: `848a52a68ac0` of 7c9b91bc9, whose ext2 could lose a file's only name in a power cut, and `1d0de7a41fe6` of 72c024d67, whose repair left a second way to such a loss.
+
+`install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` and `COMMIT`.
+
+A trial of the second system for a long run, before its install, is the first half of the same order: `before`, `install`, `check trial`. A plain restart leads back, and `undo` then puts the slot and the menu as they were; until it has run, `before` and `install` refuse. The step `keep` writes no sector of the boot partition. `try` writes 4 sectors of `boot.cfg`, 1 of `grubenv` and those of the kernel in the candidate slot, and `undo` the same ones back. The fallback slot, `grub.cfg` and partition 3 are not written.
 
 In the UEFI guest, on 2026-12-23 and from the disk that the first install's walks had left, accepted with the word on:
 
-* One trial of the system with that kernel by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, no failed unit, and back to `32cf2zjg` with both slots, the menu and the records as before.
-* The whole install by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`, once with `rach2.noncq` left on and once with it taken off. `grub.cfg` was the old one at the end, read from the disk. With the word taken off, `commit` changed its 4 lines and no other byte, and `undo` put it back.
+* One trial of `lzng0ym9` with `7200f5bfda11` by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, and back to `32cf2zjg` with both slots, the menu and the records as before. After a login the reading ahead read the lists and its service ended with `success`. That disk has no GNU root and lacks the files of VS Code and IDEA, so those three lists were read in part. The restarts of the greeter at the end of `desktop` left one session's scope failed, whose process had ended before systemd made it; no other unit failed.
+* The same trial of `ra9s49in` with each of the two earlier kernels, with no failed unit.
+* The whole install of `ra9s49in` with `848a52a68ac0` by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`, once with `rach2.noncq` left on and once with it taken off. `grub.cfg` was the old one at the end, read from the disk. With the word taken off, `commit` changed its 4 lines and no other byte, and `undo` put it back.
 * `undo` from the trial and, after a second install, from the committed system, in both forms.
-* The same trial with the kernel `1d0de7a41fe6` of `later/moved-out`, 72c024d67, which adds the repair of a name that ext2 could lose. The system built there is the same path. An install with that kernel changes `NEW_KERNEL` and `COMMIT` in install.sh and nothing else.
+* The trial start and the way back by a plain restart and by a reset, with `ra9s49in` and `1d0de7a41fe6`, and what each step wrote.
 * A home that Code had used on `32cf2zjg`: the start of `ra9s49in` left all of its files as they were, and Code's use of it there left its font caches so. [first-start.md](first-start.md) has the times of first starts.
-
-Not checked: `nixcheck.sh`'s `apps` and the native cases, since that disk has neither Blender nor LibreOffice; power cuts with these values, since only names and digests in install.sh differ from the walked ones; and anything on the LENOVO.
 
 ## The lock's trial
 
