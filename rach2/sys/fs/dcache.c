@@ -164,23 +164,11 @@ static int dot_name(const char *name)
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
 }
 
-/** The FNV-1a hash of `dir` and `name`, with the name's length into
- * `*len`. */
+/** The hash of `dir` and `name`, with the name's length into `*len`. */
 static uint32_t hash_of(const void *dir, const char *name, uint32_t *len)
 {
-    uintptr_t d = (uintptr_t)dir;
-    uint32_t h = 2166136261u;
-    uint32_t i;
-
-    for (i = 0; i < sizeof(d); i++) {
-        h = (h ^ (uint32_t)(d & 0xffu)) * 16777619u;
-        d >>= 8;
-    }
-    for (i = 0; name[i] != '\0'; i++) {
-        h = (h ^ (uint8_t)name[i]) * 16777619u;
-    }
-    *len = i;
-    return h;
+    *len = (uint32_t)k_strlen(name);
+    return k_bytes_hash((uintptr_t)dir, name, *len);
 }
 
 /** The number of the chain of `dirs` or `nodes` for the pointer `key`. */
@@ -249,16 +237,13 @@ static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const c
                            uint32_t len, uint32_t h)
 {
     struct dentry *e;
-    uint32_t i;
 
     for (e = rcu_dereference(struct dentry, buckets[h & chain_mask].first); e;
          e = rcu_dereference(struct dentry, e->hnext)) {
         if (e->hash != h || e->mnt != mnt || e->dir != dir || e->len != len) {
             continue;
         }
-        for (i = 0; i < len && e->name[i] == name[i]; i++) {
-        }
-        if (i == len) {
+        if (k_bytes_same(e->name, name, len)) {
             return e;
         }
     }
