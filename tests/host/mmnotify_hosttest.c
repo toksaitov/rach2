@@ -90,6 +90,14 @@ uint32_t bcache_scan(uint32_t want, uint32_t scan, int can_write, uint32_t *writ
     return 0;
 }
 
+/** Nothing, and nothing looked at. */
+uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
+{
+    (void)scan;
+    *scanned = 0;
+    return 0;
+}
+
 /** No change. */
 uint64_t bcache_changes(void)
 {
