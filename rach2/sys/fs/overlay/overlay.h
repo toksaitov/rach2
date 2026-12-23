@@ -33,11 +33,8 @@ struct ovl_node {
     struct ovl_node *parent; /* held; NULL for the root alone */
     char *name;              /* behind `real`, or a block of its own after a rename */
     uint32_t hash;           /* of `parent` and `name` */
-    /* Those who use the node, a child in use among them. All together have one
-     * of `refs`, the holds that keep the node in memory; each child has one
-     * too, and each entry of the name cache on a mount that counts its uses
-     * (`fs->counted`), where a hold of the cache is no use. */
-    volatile unsigned int uses;
+    /* The holds that keep the node in memory: its users', the name cache's and
+     * its children's. */
     volatile unsigned int refs;
     volatile unsigned int first; /* first visible backing node, 0 for the upper */
     unsigned int end;            /* the layers from here on do not merge */
@@ -52,17 +49,12 @@ struct ovl_fs {
     unsigned layers;
     uint32_t serial;
     int userxattr;
-    /* A layer is on ext2, which stores at the last close of a file what no
-     * store has written, so a name that only the name cache has must not
-     * count as a use of the file (`ovl_real_set`). */
-    int counted;
     /* Read by whoever asks the layers what a name stands for, written by a
      * change of it: inside the mount's namespace lock and outside the
      * layers' locks. */
     struct rwsem tree;
     /* Keeps `names`, with each node's `next`, `prev`, `parent`, `name` and
-     * `hash`, and the steps of its `uses` from 0 and to 0. Taken under the
-     * name cache's lock; no lock is taken under it. */
+     * `hash`. Taken under the name cache's lock; no lock is taken under it. */
     struct spinlock lock;
     struct ovl_node *names[OVL_CHAINS]; /* the names in use, without the root */
 };
@@ -72,11 +64,14 @@ struct ovl_fs {
  * by which the page cache and the mappings know a regular file
  * (`overlay_behind`), as Linux's `ovl_file` has a second struct file
  * (fs/overlayfs/file.c). It is this record's: no list has it and no reference
- * counts, since `node` holds the inode and the mount its layer's.
+ * counts, since `node` holds the inode and the mount its layer's. A handle that
+ * may write has a hold of its own on the inode, as a description on ext2 has,
+ * so that its release is a close there, which stores what it changed.
  */
 struct ovl_file {
     struct ovl_node *node;
     unsigned layer;
+    int writes; /* open for writing */
     struct open_file real;
     fd_entry_t behind; /* a descriptor on `real`, for reading, in no table */
     /* The listing of a directory (listing.c). */
@@ -102,13 +97,22 @@ int ovl_equal(const char *a, const char *b);
 struct ovl_node *ovl_node_new(struct ovl_fs *fs, struct ovl_node *parent, const char *name);
 
 /**
- * Give the node, which the caller uses, the backing node `real` of layer `i`,
- * with the caller's hold on it. An inode of ext2 has two of the overlay's
- * holds: one for as long as the overlay node is in memory, which its last
- * close passes over (`ext2_kept`), and this one, until the overlay node's last
- * use ends.
+ * Give the node the backing node `real` of layer `i`, which the caller holds,
+ * with a hold of its own for as long as the node is in memory. The last close
+ * of an inode of ext2 passes over such a hold (`ext2_kept`), so whoever changes
+ * one through the overlay has another meanwhile (`ovl_copy_up`,
+ * `ovl_upper_hold`).
  */
 void ovl_real_set(struct ovl_node *node, unsigned i, void *real);
+
+/**
+ * Hold the upper inode of `node` for a change of it, in `*upper`, which
+ * `ovl_put_real` gives back once no lock of a file is held: on ext2 that is a
+ * close of the inode, which stores what no store has written. The node in
+ * `*upper` is NULL, with no hold, for a `node` that has no upper inode or is
+ * NULL.
+ */
+void ovl_upper_hold(const struct ovl_fs *fs, const struct ovl_node *node, struct vfs_ref *upper);
 
 /** The node of `name` in `parent` that is in the table, held, or NULL. */
 struct ovl_node *ovl_node_find(struct ovl_node *parent, const char *name);
@@ -129,20 +133,14 @@ void ovl_forget(struct ovl_node *node);
  * caller. `name`, from the heap, is the node's from now on. */
 void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name);
 
-/** The `hold` of the overlay: one more use of a node that the caller uses or
- * the name cache holds. */
+/** The `hold` of the overlay: one more hold on a node that the caller holds. */
 void ovl_hold(struct vfs_mount *mnt, void *node);
 
-/** The `put` of the overlay: give back one use, none for NULL. */
+/** The `put` of the overlay: give back a hold, none for NULL. */
 void ovl_put(struct vfs_mount *mnt, void *node);
 
 /** Add the operations that hold, put and name a node to the overlay type. */
 void ovl_node_ops(struct vfs_ops *ops);
-
-/** The name cache has taken a hold on `node`, which its caller holds too, for
- * an entry, or with `delta` -1 is about to give one back. Called under the
- * cache's spinlock. */
-void overlay_name_held(void *node, int delta);
 
 /** Whether a `put` of the held `node`, were it the last, would write nothing
  * to a disk (`ext2_put_writes_nothing`), nor the puts of the directories
@@ -248,7 +246,8 @@ void ovl_unstage(struct ovl_fs *fs, const char *name, uint32_t mode, void *node)
 int ovl_move(struct ovl_fs *fs, void *from, const char *oldname, void *to, const char *newname,
              uint32_t flags);
 
-/** Return the upper inode after copying the named node up, if needed. */
-int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node);
+/** Copy the node up, if it has no upper inode, and hold that inode for a change
+ * as `ovl_upper_hold` does: 0, or a negative errno with no hold. */
+int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper);
 
 #endif

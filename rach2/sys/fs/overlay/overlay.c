@@ -13,6 +13,10 @@
 
 #define OVERLAY_MAGIC 0x794c7630u
 
+/* The flags of an open that changes the file or may: the access mode, whose 0
+ * reads, and O_TRUNC. */
+#define OPEN_WRITES (3 | 01000)
+
 int ovl_layer_enter(struct vfs_mount *layer)
 {
     if (layer->type->reads_unlocked) {
@@ -150,6 +154,7 @@ static int gather(struct ovl_fs *fs, const struct ovl_node *dir, struct ovl_node
             break;
         }
         ovl_real_set(n, i, real);
+        ovl_put_real(fs->layer[i].mnt, real); /* the node keeps it */
         if (!found) {
             n->first = i;
             found = 1;
@@ -288,23 +293,29 @@ static int open_real(struct ovl_file *f, struct ovl_node *n, int flags)
 }
 
 /** Open the visible backing inode, copying it up first for a write open, under
- * the mount's namespace lock as every change. */
+ * the mount's namespace lock as every change. Such a handle keeps the hold of
+ * the copy-up. */
 static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
     struct ovl_node *n = node;
     struct ovl_file *f = kzalloc(sizeof(*f));
+    struct vfs_ref upper;
     int rc = 0;
 
     if (!f) {
         return -ENOMEM;
     }
-    if (flags & (3 | 01000)) {
+    if (flags & OPEN_WRITES) {
         vfs_ns_lock(mnt);
-        rc = ovl_copy_up(mnt, n);
+        rc = ovl_copy_up(mnt, n, &upper);
         vfs_ns_unlock(mnt);
+        f->writes = rc == 0;
     }
     if (!rc) {
         rc = open_real(f, n, flags);
+        if (rc && f->writes) {
+            vfs_ref_put(&upper);
+        }
     }
     if (rc) {
         kfree(f);
@@ -322,13 +333,17 @@ static void *ovl_handle_node(void *handle)
     return f->node;
 }
 
-/** Close the backing handle that the open took. */
+/** Close the backing handle that the open took, and with one that wrote the
+ * hold on the inode. */
 static void ovl_release(struct vfs_mount *mnt, void *handle)
 {
     struct ovl_file *f = handle;
 
     ovl_dir_reset(mnt->priv, f);
     vfs_release(f->real.vmnt, f->real.fhandle);
+    if (f->writes) {
+        ovl_put_real(f->real.vmnt, f->real.vnode);
+    }
     kfree(f);
 }
 
@@ -451,19 +466,17 @@ static int ovl_sync(struct vfs_mount *mnt)
 /** Copy up before changing attributes through the overlay. */
 static int ovl_setattr(struct vfs_mount *mnt, void *node, int what, const struct vfs_stat *st)
 {
-    struct ovl_fs *fs = mnt->priv;
     struct ovl_node *n = node;
     struct vfs_ref upper;
     int rc;
 
     vfs_ns_lock(mnt);
-    rc = ovl_copy_up(mnt, n);
+    rc = ovl_copy_up(mnt, n, &upper);
     if (!rc) {
-        upper.mnt = fs->work.mnt;
-        upper.node = n->real[0];
         vfs_node_lock(&upper);
         rc = vfs_setattr(upper.mnt, upper.node, what, st);
         vfs_node_unlock(&upper);
+        vfs_ref_put(&upper);
     }
     vfs_ns_unlock(mnt);
     return rc;
@@ -526,7 +539,6 @@ static int get_xattr(const struct ovl_node *n, struct vfs_xattr *arg)
  * change is made in the upper layer, under the lock of the inode there. */
 static int ovl_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
-    struct ovl_fs *fs = mnt->priv;
     struct ovl_node *n = node;
     struct vfs_ref upper;
     int rc;
@@ -538,13 +550,12 @@ static int ovl_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
         return get_xattr(n, arg);
     }
     vfs_ns_lock(mnt);
-    rc = ovl_copy_up(mnt, n);
+    rc = ovl_copy_up(mnt, n, &upper);
     if (!rc) {
-        upper.mnt = fs->work.mnt;
-        upper.node = n->real[0];
         vfs_node_lock(&upper);
         rc = vfs_xattr(upper.mnt, upper.node, arg);
         vfs_node_unlock(&upper);
+        vfs_ref_put(&upper);
     }
     vfs_ns_unlock(mnt);
     return rc;
@@ -804,7 +815,6 @@ static int mount_root(struct vfs_mount *mnt)
     mnt->root = root;
     root->first = fs->layer[0].mnt ? 0 : 1;
     for (i = root->first; i < fs->layers; i++) {
-        vfs_ref_hold(&fs->layer[i]);
         ovl_real_set(root, i, fs->layer[i].node);
         rc = ovl_opaque(fs, i, root->real[i]);
         if (rc) {
@@ -820,7 +830,6 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 {
     struct ovl_fs *fs;
     char *text, *lower = NULL, *upper = NULL, *work = NULL;
-    unsigned i;
     int rc;
 
     (void)dev;
@@ -855,9 +864,6 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
         if (!rc) {
             rc = layer_layout(fs);
         }
-    }
-    for (i = 0; i < fs->layers; i++) {
-        fs->counted |= fs->layer[i].mnt && fs->layer[i].mnt->type == &vfs_ext2_type;
     }
     if (!rc) {
         rc = mount_root(mnt);

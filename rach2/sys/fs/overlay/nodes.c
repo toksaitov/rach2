@@ -1,6 +1,5 @@
-/* The overlay's nodes: the table that finds one by its directory and name,
- * the holds that keep one, and the uses that say when a backing file on ext2
- * has had its last close. */
+/* The overlay's nodes: the table that finds one by its directory and name, and
+ * the holds that keep one. */
 
 #include "overlay.h"
 
@@ -36,8 +35,8 @@ static char *first_name(struct ovl_node *n)
     return (char *)&n->real[n->fs->layers];
 }
 
-/** Whether layer `i` of `fs` is on ext2, whose inodes the overlay holds twice
- * while it uses them (`ovl_real_set`). */
+/** Whether layer `i` of `fs` is on ext2, whose last close of an inode passes
+ * over the hold of an overlay node (`ext2_kept`). */
 static int closes(const struct ovl_fs *fs, unsigned i)
 {
     return fs->layer[i].mnt && fs->layer[i].mnt->type == &vfs_ext2_type;
@@ -45,63 +44,25 @@ static int closes(const struct ovl_fs *fs, unsigned i)
 
 void ovl_real_set(struct ovl_node *n, unsigned i, void *real)
 {
+    struct vfs_ref r;
+
     if (closes(n->fs, i)) {
         ext2_kept(real, 1);
+    } else {
+        r.mnt = n->fs->layer[i].mnt;
+        r.node = real;
+        vfs_ref_hold(&r);
     }
     n->real[i] = real;
 }
 
-/** Hold for a use the backing nodes of `n` whose last close counts. */
-static void use_real(struct ovl_node *n)
+void ovl_upper_hold(const struct ovl_fs *fs, const struct ovl_node *n, struct vfs_ref *upper)
 {
-    struct ovl_fs *fs = n->fs;
-    unsigned i;
-
-    for (i = 0; fs->counted && i < fs->layers; i++) {
-        if (n->real[i] && closes(fs, i)) {
-            struct vfs_ref r;
-
-            r.mnt = fs->layer[i].mnt;
-            r.node = n->real[i];
-            vfs_ref_hold(&r);
-        }
+    upper->mnt = fs->work.mnt;
+    upper->node = n ? n->real[0] : NULL;
+    if (upper->node) {
+        vfs_ref_hold(upper);
     }
-}
-
-/** Give back the holds of `use_real`, with `upper` what `real[0]` was at the
- * end of the use, since a copy-up in a later one may have set it. */
-static void unuse_real(struct ovl_node *n, void *upper)
-{
-    struct ovl_fs *fs = n->fs;
-    unsigned i;
-
-    for (i = 0; fs->counted && i < fs->layers; i++) {
-        if (closes(fs, i)) {
-            ovl_put_real(fs->layer[i].mnt, i ? n->real[i] : upper);
-        }
-    }
-}
-
-/** Count one more use of `n`, which the caller has a hold on. The first takes
- * the hold all uses share, and is a use of the parent. Under `fs->lock`. */
-static void use_add(struct ovl_node *n)
-{
-    for (; n && ref_add(&n->uses, 1u) == 0; n = n->parent) {
-        ref_get(&n->refs);
-        use_real(n);
-    }
-}
-
-/** `use_add` for a node found with no hold: 1, or 0 when its last hold has
- * gone. Under `fs->lock`. */
-static int use_found(struct ovl_node *n)
-{
-    if (!ref_get_live(&n->refs)) {
-        return 0;
-    }
-    use_add(n);
-    (void)ref_put(&n->refs); /* the uses have one now */
-    return 1;
 }
 
 /** Take `n` out of the table, if it is in it. Under `fs->lock`. */
@@ -132,7 +93,7 @@ static void name_in(struct ovl_node *n)
     *chain = n;
 }
 
-/** Free a node a grace period after its last hold (`ref_drop`). */
+/** Free a node a grace period after its last hold (`drop`). */
 static void node_free(struct rcu_head *head)
 {
     struct ovl_node *n = (struct ovl_node *)head;
@@ -143,10 +104,10 @@ static void node_free(struct rcu_head *head)
     kfree(n);
 }
 
-/** Give back one of `n->refs`. The last takes the name out of the table, puts
- * the backing nodes and gives back the hold on the parent, which may be the
- * last of that one too. */
-static void ref_drop(struct ovl_node *n)
+/** Give back a hold on `n`. The last takes the name out of the table, puts the
+ * backing nodes and gives back the hold on the parent, which may be the last of
+ * that one too. */
+static void drop(struct ovl_node *n)
 {
     while (n && ref_put(&n->refs)) {
         struct ovl_fs *fs = n->fs;
@@ -176,7 +137,6 @@ struct ovl_node *ovl_node_new(struct ovl_fs *fs, struct ovl_node *parent, const 
         return NULL;
     }
     n->fs = fs;
-    n->uses = 1;
     n->refs = 1;
     n->end = fs->layers;
     n->name = first_name(n);
@@ -184,7 +144,6 @@ struct ovl_node *ovl_node_new(struct ovl_fs *fs, struct ovl_node *parent, const 
     if (parent) {
         n->parent = parent;
         ref_get(&parent->refs);
-        ovl_hold(NULL, parent);
     }
     return n;
 }
@@ -197,7 +156,8 @@ static struct ovl_node *find_locked(struct ovl_node *parent, const char *name, u
     struct ovl_node *n = parent->fs->names[hash & (OVL_CHAINS - 1u)];
 
     for (; n; n = n->next) {
-        if (n->hash == hash && n->parent == parent && ovl_equal(n->name, name) && use_found(n)) {
+        if (n->hash == hash && n->parent == parent && ovl_equal(n->name, name) &&
+            ref_get_live(&n->refs)) {
             break;
         }
     }
@@ -219,7 +179,7 @@ struct ovl_node *ovl_node_up(struct ovl_node *node)
     uint32_t flags = spin_lock_irqsave(&node->fs->lock);
     struct ovl_node *up = node->parent ? node->parent : node;
 
-    use_add(up);
+    ref_get(&up->refs);
     spin_unlock_irqrestore(&node->fs->lock, flags);
     return up;
 }
@@ -246,8 +206,6 @@ void ovl_forget(struct ovl_node *node)
     spin_unlock_irqrestore(&node->fs->lock, flags);
 }
 
-/* The caller uses the node, so it has a use of its parent as well as a hold on
- * it, and the new parent gets both. */
 void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
 {
     struct ovl_fs *fs = node->fs;
@@ -256,7 +214,6 @@ void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
     uint32_t flags;
 
     ref_get(&dir->refs);
-    ovl_hold(NULL, dir);
     flags = spin_lock_irqsave(&fs->lock);
     name_out(node);
     node->parent = dir;
@@ -266,72 +223,34 @@ void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
     if (was != first_name(node)) {
         kfree(was);
     }
-    ovl_put(NULL, old);
-    ref_drop(old);
+    drop(old);
 }
 
 void ovl_hold(struct vfs_mount *mnt, void *node)
 {
-    struct ovl_node *n = node;
-    uint32_t flags;
-
     (void)mnt;
-    if (!ref_get_live(&n->uses)) {
-        flags = spin_lock_irqsave(&n->fs->lock);
-        use_add(n);
-        spin_unlock_irqrestore(&n->fs->lock, flags);
-    }
+    ref_get(&((struct ovl_node *)node)->refs);
 }
 
 /** The `hold_unless_gone` of the overlay. */
 static int ovl_hold_unless_gone(struct vfs_mount *mnt, void *node)
 {
-    struct ovl_node *n = node;
-    uint32_t flags;
-    int held = 1;
-
     (void)mnt;
-    if (!ref_get_live(&n->uses)) {
-        flags = spin_lock_irqsave(&n->fs->lock);
-        held = use_found(n);
-        spin_unlock_irqrestore(&n->fs->lock, flags);
-    }
-    return held;
+    return ref_get_live(&((struct ovl_node *)node)->refs);
 }
 
-/* The last use ends that of the parent too, once the backing nodes of this one
- * are put, and leaves the node to the name cache or to nobody. */
 void ovl_put(struct vfs_mount *mnt, void *node)
 {
-    struct ovl_node *n = node;
-
     (void)mnt;
-    while (n && !ref_put_unless_last(&n->uses)) {
-        struct ovl_node *up;
-        void *upper;
-        uint32_t flags = spin_lock_irqsave(&n->fs->lock);
-        int last = ref_put(&n->uses);
-
-        up = n->parent;
-        upper = n->real[0];
-        spin_unlock_irqrestore(&n->fs->lock, flags);
-        if (!last) {
-            break;
-        }
-        unuse_real(n, upper);
-        ref_drop(n);
-        n = up;
-    }
+    drop(node);
 }
 
-/** The `put_unless_last` of the overlay: 1 with one use fewer, or 0 with
- * nothing changed for the last, whose put may put a backing node. */
+/** The `put_unless_last` of the overlay: 1 with one hold fewer, or 0 with
+ * nothing changed for the last, whose put puts the backing nodes. */
 static int ovl_put_unless_last(struct vfs_mount *mnt, void *node)
 {
-    struct ovl_node *n = node;
-
     (void)mnt;
-    return ref_put_unless_last(&n->uses);
+    return ref_put_unless_last(&((struct ovl_node *)node)->refs);
 }
 
 /** The `dir_removed` of the overlay: only the root has no name otherwise. */
@@ -381,40 +300,16 @@ static int ovl_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     return 0;
 }
 
-/* A hold of the name cache is no use where uses are counted. The cache took
- * it with `hold` while its caller used the node too, so the use it gives up
- * here is not the last; and it gives the hold back with `put`, which ends a
- * use, so it takes one first. */
-void overlay_name_held(void *node, int delta)
-{
-    struct ovl_node *n = node;
-
-    if (!n->fs->counted) {
-        return;
-    }
-    if (delta > 0) {
-        ref_get(&n->refs);
-        (void)ref_put(&n->uses);
-    } else {
-        ovl_hold(NULL, n);
-        (void)ref_put(&n->refs);
-    }
-}
-
-/* A node in use ends with none of the cache's holds, nor does one above it. */
+/* The put of a node that others hold leaves its parent alone. */
 int overlay_put_writes_nothing(const void *node)
 {
     const struct ovl_node *n = node;
     struct ovl_fs *fs = n->fs;
-    uint32_t flags;
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
     int nothing = 1;
     unsigned i;
 
-    if (!fs->counted) {
-        return 1;
-    }
-    flags = spin_lock_irqsave(&fs->lock);
-    for (; n && nothing && !n->uses; n = n->parent) {
+    for (; n && nothing && n->refs < 2; n = n->parent) {
         for (i = 0; i < fs->layers && nothing; i++) {
             nothing = !n->real[i] || !closes(fs, i) ||
                       ext2_put_writes_nothing(vfs_mount_base(fs->layer[i].mnt), n->real[i]);
