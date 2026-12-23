@@ -3722,15 +3722,23 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
     return rc;
 }
 
+/** Whether the device has had no name put into the held directory block `b`
+ * that a removal is about to take out: with `dirtied` 0, none of its names
+ * (`bcache_entry_unwritten`), and else none put in since the block went dirty
+ * at that count of marks (`bcache_dirtied`). */
+static int name_unhad(const struct bbuf *b, uint64_t dirtied)
+{
+    return dirtied ? bcache_dirtied(b->dev, b->blk) == dirtied : bcache_entry_unwritten(b);
+}
+
 /**
  * Write the `len` bytes `src` at byte `off` of the volume, in one block of a
- * directory, which take a name out, when the device has not had it: with
- * `dirtied` 0, when it has had none of the block's names
- * (`bcache_entry_unwritten`), and else when it has had none put in since the
- * block went dirty at that count of marks (`bcache_dirtied`). The look and the
- * write are under one hold of the block, so that no write of it comes between.
- * 0; 1 with nothing written, when the device may have the name or the block
- * cannot be read; or -errno.
+ * directory, which take a name out, when the device has not had it
+ * (`name_unhad`): the look and the write are under one hold of the block, so
+ * that no write of it comes between. The look comes before the caller's orders
+ * go into the block, which a clean one would keep, and again after, since they
+ * may leave an image that holds a name. 0; 1 with nothing written, when the
+ * device may have the name or the block cannot be read; or -errno.
  */
 int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
                        uint64_t dirtied)
@@ -3747,10 +3755,9 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
     if (!b) {
         return 1;
     }
-    rc = at + len > b->bytes ? 1 : bcache_change(b);
-    if (rc == 0 &&
-        !(dirtied ? bcache_dirtied(em->dev, blk) == dirtied : bcache_entry_unwritten(b))) {
-        rc = 1; /* written, or in an image the change has just kept */
+    rc = at + len > b->bytes || !name_unhad(b, dirtied) ? 1 : bcache_change(b);
+    if (rc == 0 && !name_unhad(b, dirtied)) {
+        rc = 1;
     }
     if (rc == 0) {
         k_memcpy(b->data + at, src, len);
