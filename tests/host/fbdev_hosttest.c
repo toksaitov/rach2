@@ -58,9 +58,11 @@ void kd_state_save(struct kd_state *st)
     *st = keyboard;
 }
 
-/** Restore the model's settings and count the input flush it entails. */
+/** Restore the model's settings and count the input flush it entails. The
+ * settings take the terminal's lock, which comes before the console's. */
 void kd_state_restore(const struct kd_state *st)
 {
+    CHECK(locked == 0, "the settings come back once the console's lock is let go");
     keyboard = *st;
     restores++;
 }

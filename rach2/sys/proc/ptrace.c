@@ -55,6 +55,9 @@
 #define PTRACE_O_EXITKILL     0x00100000u
 #define PTRACE_O_MASK         0x001000FFu
 
+/* In place of a signal for `ptrace_detach`. */
+#define PTRACE_KEEP (-1)
+
 /** Whether `t` has SIGKILL pending, with the signal state locked. */
 static int kill_pending(const process_t *t)
 {
@@ -62,36 +65,20 @@ static int kill_pending(const process_t *t)
 }
 
 /**
- * Untrace the current thread `self`, whose tracer `tpid` has gone, unless a
- * detach has untraced it since it read `tpid` and another tracer may have
- * attached. The caller holds the big lock, under which every change of a
- * tracing link is made.
- */
-static void ptrace_unlink_gone(process_t *self, uint32_t tpid)
-{
-    uint32_t flags;
-
-    if (self->tracer != tpid) {
-        return;
-    }
-    flags = signal_state_lock();
-    self->ptrace = 0;
-    signal_state_unlock(flags);
-    proc_set_tracer(self, 0);
-}
-
-/**
  * Stop the current thread for its tracer with the wait status `status` until
  * the tracer resumes it, or SIGKILL ends the stop, and return the signal the
  * resume gave, 0 for none or after SIGKILL.
  *
- * The tracer's wait reports the stop once; a SIGCHLD and a wake of the
- * tracer's child queue tell it of the stop. `info` is the siginfo
- * PTRACE_GETSIGINFO reads; NULL, for a group stop of a thread not seized,
- * leaves the stop without one, and the request fails with -EINVAL, as
- * Linux's do_jobctl_trap passes ptrace_stop no siginfo. A thread
- * whose tracer has gone does not stop: it is no longer traced, and gets the
- * stop's own signal back, as though the tracer had resumed it with that.
+ * The tracer's wait reports the stop once; a SIGCHLD and a wake of the tracer's
+ * child queue tell it of the stop. `info` is the siginfo PTRACE_GETSIGINFO
+ * reads; NULL, for a group stop of a thread not seized, leaves the stop without
+ * one, and the request fails with -EINVAL, as Linux's do_jobctl_trap passes
+ * ptrace_stop no siginfo. A thread its tracer has let go before the stop is
+ * made does not stop, and gets the low byte of the stop's own code back with
+ * `info`, as from Linux's ptrace_stop: the signal of a signal's stop, and at a
+ * system call's with PTRACE_O_TRACESYSGOOD a number that no signal has. A
+ * thread whose tracer is ending stops, and the tracer's end resumes it
+ * (`ptrace_tracer_gone`).
  *
  * The caller may hold the big lock or not. Without it the stop takes only
  * the signal state's lock and those the tracer's notice takes, as Linux's
@@ -102,36 +89,36 @@ static void ptrace_unlink_gone(process_t *self, uint32_t tpid)
  * stop to end (`ptrace_detach`), so that a stop either is seen and ended
  * there or is not made. A pending SIGKILL prevents publication, as in
  * Linux's ptrace_stop (kernel/signal.c:2140-2147). It takes the big lock
- * for a tracer that has gone, whose link it clears, and for ids to
- * translate outside the first PID and user namespaces.
+ * for ids to translate outside the first PID and user namespaces.
  */
 static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
 {
     process_t *self = current_proc;
     uint32_t tpid = self->tracer;
     process_t *tracer = get_process_ref(tpid);
-    int gone = proc_pid_gone(tracer) || tracer->tg->live == 0;
     struct k_siginfo chld;
     uint32_t irq, flags;
     int sig, big = 0;
 
-    if (!bkl_held() &&
-        (gone || proc_pidns(tracer) != &init_pidns || proc_userns(tracer) != &init_userns ||
+    /* A tracer reads and writes them only while the thread is stopped. */
+    if (info) {
+        self->ptrace_info = *info;
+        self->ptrace_info_signo = (int32_t)((status >> 8) & 0x7F);
+    } else {
+        k_memset(&self->ptrace_info, 0, sizeof(self->ptrace_info));
+    }
+    if (!bkl_held() && tracer &&
+        (proc_pidns(tracer) != &init_pidns || proc_userns(tracer) != &init_userns ||
          proc_pidns(self) != &init_pidns || proc_userns(self) != &init_userns)) {
         bkl_enter();
         big = 1;
     }
-    if (gone) {
-        ptrace_unlink_gone(self, tpid);
-        sig = (int)((status >> 8) & 0x7F);
-        goto out;
-    }
     irq = kirq_save();
     flags = signal_state_lock();
-    if (!(self->ptrace & PT_TRACED) || self->tracer != tpid) {
+    if (tracer == NULL || !(self->ptrace & PT_TRACED) || self->tracer != tpid) {
         signal_state_unlock(flags);
         kirq_restore(irq);
-        sig = (int)((status >> 8) & 0x7F);
+        sig = (int)((status >> 8) & 0xFF);
         goto out;
     }
     if (kill_pending(self)) {
@@ -142,11 +129,8 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     }
     self->ptrace &= ~PT_LISTEN;
     if (info) {
-        self->ptrace_info = *info;
-        self->ptrace_info_signo = (int32_t)((status >> 8) & 0x7F);
         self->ptrace &= ~PT_NOINFO;
     } else {
-        k_memset(&self->ptrace_info, 0, sizeof(self->ptrace_info));
         self->ptrace |= PT_NOINFO;
     }
     self->ptrace_signo = 0;
@@ -157,7 +141,9 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     k_memset(&chld, 0, sizeof(chld));
     chld.code = CLD_TRAPPED;
     chld.pid = pid_seen_by(tracer, self->pid);
+    rcu_read_lock();
     chld.uid = ns_uid_from_kernel(proc_userns(tracer), proc_ruid(self));
+    rcu_read_unlock();
     chld.status = (int32_t)((status >> 8) & 0xFF);
     signal_post_info(tracer, SIGCHLD, &chld);
     wq_wake_all(&tracer->tg->chld);
@@ -359,6 +345,30 @@ void ptrace_group_change(struct tgroup *tg)
     }
 }
 
+/**
+ * The tracing flags of the current thread, 0 when it is not traced, and in
+ * `*opts` the options its tracer set, both of one moment: a detach clears them
+ * in one hold of the signal state's lock, where Linux has them in one word. A
+ * stop that took the flags from before a detach and the options from after it
+ * would be a plain SIGTRAP, and that signal, posted to a thread nobody traces
+ * any more, ends its process.
+ */
+static uint32_t ptrace_look(uint32_t *opts)
+{
+    const process_t *self = current_proc;
+    uint32_t flags, pt;
+
+    *opts = 0;
+    if (!(self->ptrace & PT_TRACED)) {
+        return 0;
+    }
+    flags = signal_state_lock();
+    pt = self->ptrace;
+    *opts = self->ptrace_opts;
+    signal_state_unlock(flags);
+    return pt;
+}
+
 void ptrace_event(int event, uint32_t msg)
 {
     process_t *self = current_proc;
@@ -373,19 +383,19 @@ void ptrace_event(int event, uint32_t msg)
 void ptrace_syscall_stop(isr_params_t *tf, uint32_t nr, int leaving)
 {
     process_t *self = current_proc;
-    uint32_t signo = SIGTRAP;
+    uint32_t opts, pt = ptrace_look(&opts), signo = SIGTRAP;
     struct k_siginfo info;
-    int stepping = leaving && (self->ptrace & PT_STEP);
+    int stepping = leaving && (pt & PT_STEP);
     int sig;
 
-    if (!(self->ptrace & PT_TRACED) || (!(self->ptrace & PT_SYSCALL) && !stepping)) {
+    if (!(pt & PT_TRACED) || (!(pt & PT_SYSCALL) && !stepping)) {
         return;
     }
     k_memset(&info, 0, sizeof(info));
     if (stepping) {
         info.code = TRAP_TRACE;
         info.addr = FRAME_PC(tf);
-    } else if (self->ptrace_opts & PTRACE_O_TRACESYSGOOD) {
+    } else if (opts & PTRACE_O_TRACESYSGOOD) {
         signo |= 0x80u;
     }
     if (!leaving) {
@@ -437,7 +447,7 @@ int ptrace_fork_attach(process_t *child, uint32_t flags)
         return 0;
     }
     child->ptrace = self->ptrace & (PT_TRACED | PT_SEIZED);
-    proc_set_tracer_locked(child, self->tracer);
+    proc_set_tracer(child, self->tracer);
     child->ptrace_opts = self->ptrace_opts;
     if (child->ptrace & PT_SEIZED) {
         child->ptrace |= PT_START;
@@ -451,18 +461,15 @@ int ptrace_fork_attach(process_t *child, uint32_t flags)
 
 void ptrace_exec(uint32_t old_tid)
 {
-    process_t *self = current_proc;
+    uint32_t opts, pt = ptrace_look(&opts);
     struct k_siginfo info;
 
-    if (!(self->ptrace & PT_TRACED)) {
-        return;
-    }
-    if (self->ptrace_opts & PTRACE_O_TRACEEXEC) {
+    if (opts & PTRACE_O_TRACEEXEC) {
         ptrace_event(PTRACE_EVENT_EXEC, old_tid);
-    } else if (!(self->ptrace & PT_SEIZED)) {
+    } else if ((pt & (PT_TRACED | PT_SEIZED)) == PT_TRACED) {
         k_memset(&info, 0, sizeof(info));
         info.code = SI_USER;
-        signal_post_thread(self, SIGTRAP, &info);
+        signal_post_thread(current_proc, SIGTRAP, &info);
     }
 }
 
@@ -530,21 +537,23 @@ static int ptrace_traces(uint32_t tgid, const process_t *t)
  * Take `t` from its tracer, as PTRACE_DETACH, a tracer's end and its wait's
  * report of a process's end do: the step flag the kernel set and the debug
  * registers go, at the tracee's next switch or return to user mode
- * (WORK_DEBUGREG), and a thread in a ptrace stop resumes with `sig`. A thread
- * that ended while traced, which its tracer's wait would have freed, is freed
- * here (`proc_release`). A process that has ended whole, which its parent's
- * wait passed over while another process traced it, is left to the parent,
- * which is told of the end (`ptrace_parent_notify`); a parent that is the
- * tracer is ending itself, and the process goes to init with its other
- * children (`reparent_children`). All of it is one hold of the list lock and
- * the signal state's, as Linux's __ptrace_detach runs under `tasklist_lock`,
- * so that a wait finds the thread traced or let go and nothing between. A
- * live thread whose process is
- * stopped owes the stop again, and is marked and woken to take it, as Linux
- * 6.12.115's __ptrace_unlink sets JOBCTL_STOP_PENDING and calls
- * ptrace_signal_wake_up (kernel/ptrace.c): a thread its tracer resumed
- * during the stop may sleep in a wait that ends only on its signal-work
- * flag, which nothing else would set.
+ * (WORK_DEBUGREG), and a thread in a ptrace stop resumes with `sig`, or for
+ * PTRACE_KEEP with what the stop left: nothing once the tracer's wait has
+ * reported it, and else its own code, as Linux's `exit_code` stays until
+ * wait_task_stopped clears it (kernel/exit.c:1366). A thread that ended while
+ * traced, which its tracer's wait would have freed, is freed here
+ * (`proc_release`). A process that has ended whole, which its parent's wait
+ * passed over while another process traced it, is left to the parent, which is
+ * told of the end (`ptrace_parent_notify`); a parent that is the tracer is
+ * ending itself, and the process goes to init with its other children
+ * (`reparent_children`). All of it is one hold of the list lock and the signal
+ * state's, as Linux's __ptrace_detach runs under `tasklist_lock`, so that a
+ * wait finds the thread traced or let go and nothing between. A live thread
+ * whose process is stopped owes the stop again, and is marked and woken to take
+ * it, as Linux 6.12.115's __ptrace_unlink sets JOBCTL_STOP_PENDING and calls
+ * ptrace_signal_wake_up (kernel/ptrace.c): a thread its tracer resumed during
+ * the stop may sleep in a wait that ends only on its signal-work flag, which
+ * nothing else would set.
  *
  * The caller keeps `t` by a reference and may hold the big lock or not. A
  * thread that another thread of the caller's process has let go or whose end
@@ -565,7 +574,7 @@ static void ptrace_detach(process_t *t, int sig)
     if (t->ptrace & PT_STEP) {
         arch_ptrace_step(t, 0);
     }
-    proc_set_tracer_locked(t, 0);
+    proc_set_tracer(t, 0);
     t->ptrace = 0;
     t->ptrace_opts = 0;
     t->stop_seen = 0;
@@ -587,6 +596,9 @@ static void ptrace_detach(process_t *t, int sig)
         return;
     }
     if (t->ptrace_status != 0) {
+        if (sig == PTRACE_KEEP) {
+            sig = t->ptrace_reported ? 0 : (int)((t->ptrace_status >> 8) & 0xFF);
+        }
         t->ptrace_signo = sig;
         t->ptrace_status = 0;
         sched_wake_stopped(t);
@@ -632,7 +644,7 @@ void ptrace_tracer_gone(uint32_t tgid)
         if (t->ptrace_opts & PTRACE_O_EXITKILL) {
             signal_post_thread(t, SIGKILL, &info);
         }
-        ptrace_detach(t, 0);
+        ptrace_detach(t, PTRACE_KEEP);
         proc_ref_put(t);
     }
 }
@@ -746,7 +758,7 @@ static int ptrace_take(process_t *t, int seize, uint32_t opts)
     int rc = -EPERM;
 
     if (t->state != PROC_ZOMBIE && t->state != PROC_UNUSED && !(t->ptrace & PT_TRACED)) {
-        proc_set_tracer_locked(t, current_proc->tgid);
+        proc_set_tracer(t, current_proc->tgid);
         t->ptrace_opts = opts;
         t->ptrace_exit_seen = 0;
         t->ptrace = PT_TRACED | (seize ? PT_SEIZED : 0);
@@ -841,7 +853,7 @@ static int ptrace_traceme(void)
     }
     list = tasklist_write_lock();
     if (parent->tg->live != 0) {
-        proc_set_tracer_locked(self, parent->tgid);
+        proc_set_tracer(self, parent->tgid);
         flags = signal_state_lock();
         self->ptrace_opts = 0;
         self->ptrace_exit_seen = 0;
