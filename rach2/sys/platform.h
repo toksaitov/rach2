@@ -201,6 +201,15 @@ void platform_pmu_cpu_setup(void);
  */
 void platform_pmu_enable(uint64_t cycles);
 
+/** Count the kernel's cycles, or its instructions when `instr`, on this
+ * processor with a second counter that raises an NMI every `period` of them;
+ * stop it when `period` is 0. Interrupts are off. */
+void platform_pmu_sample(int instr, uint32_t period);
+
+/** Return 1 when that counter has run out, and load it again; else 0. Only
+ * the NMI's handler calls it. */
+int platform_pmu_sampled(void);
+
 /** The count of this driver's writes to this processor's performance
  * monitoring registers since boot, NMIs' among them. KVM keeps the host's
  * global and fixed counter controls that it read (kvm/pmu.c) until the

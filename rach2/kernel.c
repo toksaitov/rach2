@@ -4929,6 +4929,7 @@ static void start_network(void)
  * zeroed by a write (proc/smp.c). */
 static const struct debugfs_text_ops bkl_calls_ops = {smp_calls_show, smp_calls_store};
 static const struct debugfs_text_ops bkl_profile_ops = {smp_profile_show, smp_profile_store};
+static const struct debugfs_text_ops bkl_nmi_ops = {smp_nmi_show, smp_nmi_store};
 static const struct debugfs_text_ops bkl_long_ops = {smp_long_show, smp_long_store};
 static const struct debugfs_text_ops bkl_tick_ops = {smp_tick_show, smp_tick_store};
 static const struct debugfs_text_ops bkl_trace_ops = {smp_trace_show, smp_trace_store};
@@ -4966,6 +4967,7 @@ static void start_processors(void)
     thp_init();
     if (debugfs_create_text("bkl/calls", 0644u, &bkl_calls_ops, NULL) != 0 ||
         debugfs_create_text("bkl/profile", 0644u, &bkl_profile_ops, NULL) != 0 ||
+        debugfs_create_text("bkl/nmi", 0644u, &bkl_nmi_ops, NULL) != 0 ||
         debugfs_create_text("bkl/long", 0644u, &bkl_long_ops, NULL) != 0 ||
         debugfs_create_text("bkl/tick", 0644u, &bkl_tick_ops, NULL) != 0 ||
         debugfs_create_text("bkl/trace", 0600u, &bkl_trace_ops, NULL) != 0) {

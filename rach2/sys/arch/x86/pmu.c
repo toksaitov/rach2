@@ -586,3 +586,64 @@ int platform_pmu_late(void)
     }
     return arch_cycles() < pmc[arch_cpu_id()].late_until;
 }
+
+/* The second counter's period on each processor, 0 while it is stopped. */
+static uint32_t sample_period[NR_CPUS];
+
+/** The second counter's index among the general ones. */
+static uint32_t sample_index(void)
+{
+    return fixed ? 0u : counter_index + 1u;
+}
+
+void platform_pmu_sample(int instr, uint32_t period)
+{
+    int me = (int)arch_cpu_id();
+    uint32_t i = sample_index();
+    uint32_t sel = kind == PMU_AMD ? AMD_PERF_CTL0 + 2u * i : IA32_PERFEVTSEL0 + i;
+    uint32_t cnt = kind == PMU_AMD ? AMD_PERF_CTR0 + 2u * i : IA32_PMC0 + i;
+
+    if (kind == PMU_NONE) {
+        return;
+    }
+    wrmsr64(sel, 0);
+    sample_period[me] = period;
+    open_window(me);
+    if (period == 0) {
+        return;
+    }
+    wrmsr64(cnt, (0 - (uint64_t)period) & (kind == PMU_AMD ? width_mask() : 0xFFFFFFFFu));
+    if (kind == PMU_INTEL && version >= 2) {
+        wrmsr64(IA32_PERF_GLOBAL_OVF_CTRL, (uint64_t)1 << i);
+        wrmsr64(IA32_PERF_GLOBAL_CTRL, rdmsr64(IA32_PERF_GLOBAL_CTRL) | (uint64_t)1 << i);
+    }
+    lapic_set_lvtpc(LAPIC_LVT_NMI);
+    wrmsr64(sel, (instr ? 0xC0u : event()) | EVTSEL_OS | EVTSEL_INT | EVTSEL_EN);
+}
+
+int platform_pmu_sampled(void)
+{
+    int me = (int)arch_cpu_id();
+    uint32_t i = sample_index();
+    uint32_t cnt = kind == PMU_AMD ? AMD_PERF_CTR0 + 2u * i : IA32_PMC0 + i;
+    uint32_t period = sample_period[me];
+    int hit;
+
+    if (kind == PMU_NONE || period == 0) {
+        return 0;
+    }
+    if (kind == PMU_INTEL && version >= 2) {
+        hit = (rdmsr64(IA32_PERF_GLOBAL_STATUS) & (uint64_t)1 << i) != 0;
+        if (hit) {
+            wrmsr64(IA32_PERF_GLOBAL_OVF_CTRL, (uint64_t)1 << i);
+        }
+    } else {
+        hit = (rdmsr64(cnt) & (uint64_t)1 << (width - 1)) == 0;
+    }
+    if (hit) {
+        wrmsr64(cnt, (0 - (uint64_t)period) & (kind == PMU_AMD ? width_mask() : 0xFFFFFFFFu));
+        open_window(me);
+    }
+    lapic_set_lvtpc(LAPIC_LVT_NMI);
+    return hit;
+}

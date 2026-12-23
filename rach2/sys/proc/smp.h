@@ -436,6 +436,23 @@ int32_t smp_profile_show(void *data, char *buf, uint32_t cap);
  * totals are zeroed. */
 int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
 
+/** Count a sample of the kernel that the second counter's NMI took at `pc`,
+ * 0 for one that came in user mode, with the frame pointer `fp`. */
+void smp_nmi_sample(uintptr_t pc, uintptr_t fp);
+
+/** Count a spinlock's wait of `cycles` for the callers of the frame at
+ * `fp`. Interrupts may be on. */
+void smp_spin_note(uintptr_t fp, uint64_t cycles);
+
+/** Start or stop that counter on this processor when a write of `bkl/nmi`
+ * has asked for it since the last tick. Interrupts are off. */
+void smp_nmi_tick(void);
+
+/** Show and set `bkl/nmi`: `cycles N` or `instr N` samples the kernel every
+ * N of them on every processor and clears the table, `off` stops. */
+int32_t smp_nmi_show(void *data, char *buf, uint32_t cap);
+int32_t smp_nmi_store(void *data, const char __user *buf, uint32_t len);
+
 /* The rows of the tick's counts (`bkl_tick_charge`, debugfs's `bkl/tick`):
  * the parts of a tick in the order it runs them. `CLOCK` and `ACCOUNT` run
  * without the big lock, the second on every processor and the first on the one

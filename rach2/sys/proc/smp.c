@@ -1377,6 +1377,7 @@ void bkl_tick_hold(uintptr_t pc, uintptr_t fp)
     int c = arch_cpu_id();
 
     now = arch_cycles();
+    smp_nmi_tick();
     if (cpu->bkl_depth < 1) {
         return;
     }
@@ -1863,6 +1864,203 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len)
     bkl_profile_whole = whole;
     bkl_profile_tid = whole ? tid : 0;
     profile_hold(0);
+    return (int32_t)len;
+}
+
+/* The samples of the second counter's NMI: each processor's own table, which
+ * its NMI alone writes. */
+#define NMIS_CPUS  4
+#define NMIS_SLOTS 8192
+static struct nmis_slot {
+    uintptr_t pc[BKL_SAMPLE_PCS];
+    uint32_t entry;
+    uint32_t cmd;
+    uint32_t kind; /* 0 a thread's, 1 an interrupt's, 2 the idle task's */
+    uint32_t count;
+} nmis[NMIS_CPUS][NMIS_SLOTS];
+static volatile uint32_t nmis_taken[NMIS_CPUS], nmis_lost[NMIS_CPUS], nmis_seen[NMIS_CPUS];
+static volatile uint32_t nmis_gen, nmis_period;
+static volatile int nmis_instr;
+
+void smp_nmi_sample(uintptr_t pc, uintptr_t fp)
+{
+    struct percpu *cpu = this_cpu();
+    int c = arch_cpu_id(), i, f;
+    uint32_t entry, cmd, kind;
+    uintptr_t chain[BKL_SAMPLE_PCS], h;
+
+    if (c >= NMIS_CPUS || nmis_period == 0) {
+        return;
+    }
+    sample_chain(chain, pc, pc != 0 ? fp : 0, cpu->current ? cpu->current->kernel_stack : 0);
+    entry = entry_of(cpu->current, &cmd);
+    kind = cpu->irq_depth != 0 ? 1u : cpu->current == cpu->idle ? 2u : 0u;
+    nmis_taken[c]++;
+    h = (uintptr_t)entry * 2654435761u ^ cmd ^ kind;
+    for (f = 0; f < BKL_SAMPLE_PCS; f++) {
+        h = h * 31u ^ (chain[f] >> 2);
+    }
+    for (i = 0; i < BKL_PROBES; i++) {
+        struct nmis_slot *s = &nmis[c][(h + (uintptr_t)i) % NMIS_SLOTS];
+
+        if (s->count == 0) {
+            k_memcpy(s->pc, chain, sizeof(s->pc));
+            s->entry = entry;
+            s->cmd = cmd;
+            s->kind = kind;
+        }
+        f = 0;
+        while (f < BKL_SAMPLE_PCS && s->pc[f] == chain[f]) {
+            f++;
+        }
+        if (f == BKL_SAMPLE_PCS && s->entry == entry && s->cmd == cmd && s->kind == kind) {
+            s->count++;
+            return;
+        }
+    }
+    nmis_lost[c]++;
+}
+
+/* The waits for spinlocks by their callers, each processor's own. */
+#define SPINS_SLOTS 1024
+static struct spins_slot {
+    uintptr_t pc[4];
+    uint64_t cycles;
+    uint32_t calls;
+    uint32_t longest;
+} nspins[NMIS_CPUS][SPINS_SLOTS];
+static uint32_t spins_lost;
+
+void smp_spin_note(uintptr_t fp, uint64_t cycles)
+{
+    int c = arch_cpu_id(), i, f;
+    uintptr_t chain[BKL_SAMPLE_PCS], h = 0;
+    uint32_t flags;
+
+    if (c >= NMIS_CPUS || !this_cpu()->current) {
+        return;
+    }
+    flags = kirq_save();
+    sample_chain(chain, 0, fp, this_cpu()->current->kernel_stack);
+    for (f = 0; f < 4; f++) {
+        h = h * 31u ^ (chain[f + 1] >> 2);
+    }
+    for (i = 0; i < BKL_PROBES; i++) {
+        struct spins_slot *s = &nspins[c][(h + (uintptr_t)i) % SPINS_SLOTS];
+
+        if (s->calls == 0) {
+            k_memcpy(s->pc, chain + 1, sizeof(s->pc));
+        }
+        if (s->pc[0] == chain[1] && s->pc[1] == chain[2] && s->pc[2] == chain[3] &&
+            s->pc[3] == chain[4]) {
+            s->calls++;
+            s->cycles += cycles;
+            if (cycles > s->longest) {
+                s->longest = (uint32_t)cycles;
+            }
+            kirq_restore(flags);
+            return;
+        }
+    }
+    spins_lost++;
+    kirq_restore(flags);
+}
+
+void smp_nmi_tick(void)
+{
+    int c = arch_cpu_id();
+
+    if (c < NMIS_CPUS && nmis_seen[c] != nmis_gen) {
+        nmis_seen[c] = nmis_gen;
+        platform_pmu_sample(nmis_instr, nmis_period);
+    }
+}
+
+int32_t smp_nmi_show(void *data, char *buf, uint32_t cap)
+{
+    struct bkl_text t;
+    int c, i, f;
+
+    (void)data;
+    t.buf = buf;
+    t.cap = cap;
+    t.len = 0;
+    text_str(&t, "samples ");
+    text_dec(&t, nmis_taken[0] + nmis_taken[1] + nmis_taken[2] + nmis_taken[3]);
+    text_str(&t, "\nlost ");
+    text_dec(&t, nmis_lost[0] + nmis_lost[1] + nmis_lost[2] + nmis_lost[3]);
+    text_ch(&t, '\n');
+    for (c = 0; c < NMIS_CPUS; c++) {
+        for (i = 0; i < NMIS_SLOTS; i++) {
+            if (nmis[c][i].count != 0) {
+                if (nmis[c][i].kind != 0) {
+                    text_str(&t, nmis[c][i].kind == 1 ? "irq 0" : "idle 0");
+                } else {
+                    text_entry(&t, nmis[c][i].entry, nmis[c][i].cmd);
+                }
+                for (f = 0; f < BKL_SAMPLE_PCS; f++) {
+                    text_ch(&t, ' ');
+                    text_hex(&t, nmis[c][i].pc[f]);
+                }
+                text_ch(&t, ' ');
+                text_dec(&t, nmis[c][i].count);
+                text_ch(&t, '\n');
+            }
+        }
+    }
+    for (c = 0; c < NMIS_CPUS; c++) {
+        for (i = 0; i < SPINS_SLOTS; i++) {
+            if (nspins[c][i].calls != 0) {
+                text_str(&t, "spin");
+                for (f = 0; f < 4; f++) {
+                    text_ch(&t, ' ');
+                    text_hex(&t, nspins[c][i].pc[f]);
+                }
+                text_ch(&t, ' ');
+                text_dec(&t, nspins[c][i].calls);
+                text_ch(&t, ' ');
+                text_dec(&t, nspins[c][i].cycles);
+                text_ch(&t, ' ');
+                text_dec(&t, nspins[c][i].longest);
+                text_ch(&t, '\n');
+            }
+        }
+    }
+    text_str(&t, "spinlost ");
+    text_dec(&t, spins_lost);
+    text_ch(&t, '\n');
+    return (int32_t)t.len;
+}
+
+int32_t smp_nmi_store(void *data, const char __user *buf, uint32_t len)
+{
+    char word[24];
+    uint32_t i, n = len < sizeof(word) ? len : sizeof(word), period = 0;
+    int c;
+
+    (void)data;
+    if (n == 0 || copy_from_user(word, buf, n) != 0) {
+        return -EINVAL;
+    }
+    for (i = 0; i < n; i++) {
+        if (word[i] >= '0' && word[i] <= '9') {
+            period = period * 10u + (uint32_t)(word[i] - '0');
+        }
+    }
+    if (word[0] != 'o') {
+        nmis_period = 0;
+        for (c = 0; c < NMIS_CPUS; c++) {
+            nmis_taken[c] = 0;
+            nmis_lost[c] = 0;
+        }
+        k_memset(nmis, 0, sizeof(nmis));
+        k_memset(nspins, 0, sizeof(nspins));
+        nmis_instr = word[0] == 'i';
+        nmis_period = word[0] == 's' ? 0 : period >= 20000u ? period : 20000u;
+    } else {
+        nmis_period = 0;
+    }
+    nmis_gen++;
     return (int32_t)len;
 }
 

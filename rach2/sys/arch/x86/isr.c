@@ -14,6 +14,7 @@
 #include "../../klog.h"
 #include "isr.h"
 #include "../../panic.h"
+#include "../../platform.h"
 #include "../../serial.h"
 #include "../../syscall.h"
 #include "../../mm/pressure.h"
@@ -387,7 +388,12 @@ static void _hardware_fault_handler(isr_params_t *params)
 
     if (params->vector == 2) {
         this_cpu()->in_nmi++;
-        ours = watchdog_nmi(params);
+        ours = platform_pmu_sampled();
+        if (ours) {
+            smp_nmi_sample(FRAME_USER(params) ? 0 : (uintptr_t)FRAME_PC(params),
+                           (uintptr_t)FRAME_FP(params));
+        }
+        ours |= watchdog_nmi(params);
         this_cpu()->in_nmi--;
         if (ours) {
             return;
