@@ -35,6 +35,17 @@
  * after truncation refuses both an absent page and its replacement, so
  * writeback leaves the regrown clean hole unallocated.
  *
+ * A fault that may sleep has the file cache read a page that is not in
+ * memory, and waits for it with the file's lock let go, then finds the page
+ * under the lock: a major fault when the cache lacked the page, a minor one
+ * when another reader's read was under way. A page whose first wait was in
+ * vain is read by the fault's own window, and one that window does not bring
+ * is read under the lock, whose error the fault gives. A truncation meanwhile
+ * gives ENXIO; a writable shared mapping made meanwhile, a frame of the
+ * file's own and not the cache's. The window is the page alone once the file
+ * has missed often, and a thread that holds a file's lock already, which
+ * whoever reads the page may wait for, reads it under the lock.
+ *
  * A record writes through a handle of its own, opened on the base mount at
  * its first writable shared mapping, and a dirty page keeps the record and
  * the handle until a write of it succeeds. A failed final write lets the
@@ -191,6 +202,9 @@ void fd_ofd_unref(struct open_file *ofd)
 }
 
 /* ---- a disk file's page, as the fault rows see it ---- */
+
+/* Whether a fault may sleep, as one in a system call may. */
+static int may_sleep;
 
 /* The frame the allocator gives, the page that frame holds, the frame in
  * the file's pages (0 for none), and the depth of the file's lock. */
@@ -445,13 +459,6 @@ void kunmap_temp(void *va)
     (void)va;
 }
 
-/** Mark the wait `done` ended; no thread sleeps in a row's read. */
-void wq_complete(wait_queue_t *wq, volatile int *done)
-{
-    (void)wq;
-    *done = 1;
-}
-
 /* Whether a processor's own mapping (`kmap_cpu`) is held, which no write
  * of the file, a sleep in the kernel, may come under. */
 static int cpu_mapped;
@@ -567,11 +574,33 @@ void filecache_keep(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, ui
     cache_stores++;
 }
 
-/** The model keeps no page, so no fault reads around. */
+/* Whether the cache keeps the model file, so that a fault has it read a
+ * page; and the faults that did, the last's window and the pages it said it
+ * had, and what the read does, 1 when the cache lacked the page. */
+static int model_keeps, cache_faults;
+static uint32_t fault_start, fault_pages, fault_have;
+static int (*model_fault)(void);
+
+/** Whether the cache keeps the file: `model_keeps`. */
 int filecache_keeps(const struct fd_entry *e)
 {
     (void)e;
-    return 0;
+    return model_keeps;
+}
+
+/** Note the window, which no file's lock may be held for, and run what the
+ * read does. */
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
+                    uint32_t have)
+{
+    (void)e;
+    check(file_locked == 0, "a fault waits for the cache's read with no file's lock held");
+    check(pgoff - start < count, "the window has the fault's page");
+    cache_faults++;
+    fault_start = start;
+    fault_pages = count;
+    fault_have = have;
+    return model_fault ? model_fault() : 0;
 }
 
 /** The cache keeps no type's files. */
@@ -594,10 +623,10 @@ void filecache_forget_ino(const struct vfs_mount *mnt, uint64_t ino)
 void arch_irq_enable(void)
 {}
 
-/** Not reached. */
+/** Whether interrupts are on: `may_sleep`. */
 int kirq_enabled(void)
 {
-    return 0;
+    return may_sleep;
 }
 
 /** Not reached. */
@@ -829,10 +858,10 @@ void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo
     (void)arg;
 }
 
-/** Not reached. */
+/** Whether the thread is in a system call: `may_sleep`. */
 int proc_in_syscall(void)
 {
-    return 0;
+    return may_sleep;
 }
 
 /** Not reached. */
@@ -1442,6 +1471,160 @@ static void unlocked_rows(void)
     shared->release(shared);
     f->release(f);
     check(maps == NULL && dshare_count == 0, "the releases leave no mapping");
+}
+
+/** The cache lacked the page, and has it now. */
+static int fault_reads(void)
+{
+    model_cached = 1;
+    return 1;
+}
+
+/** Another reader's read of the page ended well. */
+static int fault_finds(void)
+{
+    model_cached = 1;
+    return 0;
+}
+
+/** Another reader's read of the page failed; the fault's own does not. */
+static int fault_retries(void)
+{
+    model_fault = fault_reads;
+    return 0;
+}
+
+/** The fault's read failed. */
+static int fault_fails(void)
+{
+    return 1;
+}
+
+/** The file is cut to nothing while its page is read. */
+static int fault_cut(void)
+{
+    model_size = 0;
+    return fault_reads();
+}
+
+/* The mapping whose file `fault_stored` marks. */
+static struct vm_file *fault_file;
+
+/** A writable shared mapping is made of the file while its page is read, and
+ * the cache's pages of it go. */
+static int fault_stored(void)
+{
+    ((struct filemap *)fault_file)->ds->stores = 1;
+    model_cached = 0;
+    return 1;
+}
+
+/** Fault page 1 of `f` with nothing in memory, the cache's read doing
+ * `does`; the share's answer, with the frame in `*phys`. */
+static int fault_once(struct vm_file *f, int (*does)(void), uintptr_t *phys)
+{
+    model_page = 0;
+    model_cached = 0;
+    model_size = 2 * PAGE_SIZE;
+    model_fault = does;
+    cache_faults = reads = adopts = 0;
+    *phys = 0;
+    return f->share(f, 1, phys);
+}
+
+/** The faults that sleep in the cache's read and find their page after it,
+ * through the private mapping `f` of the file of `ds`. */
+static void fault_wait_rows(struct vm_file *f, struct dshare *ds)
+{
+    uint32_t misses = ds->misses;
+    uintptr_t phys;
+
+    check(fault_once(f, fault_reads, &phys) == 1 && phys == MODEL_FRAME && cache_faults == 1,
+          "a fault whose page the cache lacked is major, and waits once");
+    check(reads == 0 && adopts == 1 && file_locked == 0 && ds->misses == misses + 1,
+          "reads nothing itself, puts the cache's frame in the file's pages and counts a miss");
+    check(fault_start == 0 && fault_pages == 2 && fault_have == 0,
+          "its window is the pages around, cut at the file's end");
+    check(f->share(f, 1, &phys) == 0 && cache_faults == 1 && ds->misses == misses,
+          "the next fault finds the page, waits for nothing and takes a miss back");
+    check(fault_once(f, fault_finds, &phys) == 0 && cache_faults == 1 && ds->misses == misses,
+          "one that found another reader's read under way is minor and counts no miss");
+    check(fault_once(f, fault_retries, &phys) == 1 && cache_faults == 2 && reads == 0,
+          "and reads the page through the cache when that read failed");
+    ds->misses = DISK_LOTS_MISSED;
+    check(fault_once(f, fault_reads, &phys) == 1 && fault_start == 1 && fault_pages == 1,
+          "a file that has missed often is read a page at a time");
+    ds->misses = 0;
+}
+
+/** The faults that the cache's read does not serve, or may not: the page is
+ * read under the file's lock, or is no longer the file's. */
+static void fault_read_rows(struct vm_file *f, struct dshare *ds)
+{
+    uintptr_t phys;
+
+    check(fault_once(f, fault_fails, &phys) == 1 && cache_faults == 1 && reads == 1 &&
+              phys == MODEL_FRAME && file_locked == 0,
+          "a page the fault's own window did not bring is read under the file's lock");
+    model_page = 0;
+    read_fails = 1;
+    check(f->share(f, 1, &phys) == -EIO && phys == 0 && file_locked == 0,
+          "whose error is the fault's");
+    refs = 0;
+    check(fault_once(f, fault_cut, &phys) == -ENXIO && refs == 0 && adopts == 0,
+          "a truncation while the page is read leaves the fault past the end, with no frame");
+    cpu_table[0].current->file_locks = 1;
+    check(fault_once(f, fault_reads, &phys) == 1 && cache_faults == 0 && reads == 1,
+          "a thread with a file's lock waits for no reader and reads the page itself");
+    cpu_table[0].current->file_locks = 0;
+    may_sleep = 0;
+    check(fault_once(f, fault_reads, &phys) == 1 && cache_faults == 0 && reads == 1,
+          "and so does a fault that may not sleep");
+    may_sleep = 1;
+    fault_file = f;
+    cache_stores = 0;
+    check(fault_once(f, fault_stored, &phys) == 1 && reads == 1 && cache_stores == 1,
+          "a file that got a writable shared mapping meanwhile is read into a frame of its own");
+    ds->stores = 0;
+}
+
+/** `fault_wait_rows` and `fault_read_rows` on a mapping of a file the cache
+ * keeps, by a thread in a system call. */
+static void wait_rows(void)
+{
+    static struct vfs_type reads_free;
+    static struct process faulting;
+    struct vfs_mount disk;
+    struct open_file ofd;
+    struct vm_file *f;
+    fd_entry_t e;
+
+    k_memset(&disk, 0, sizeof(disk));
+    k_memset(&ofd, 0, sizeof(ofd));
+    k_memset(&e, 0, sizeof(e));
+    reads_free.reads_unlocked = 1;
+    disk.type = &reads_free;
+    ofd.vmnt = &disk;
+    ofd.ino = 10;
+    e.type = FD_TYPE_FILE;
+    e.ofd = &ofd;
+    f = filemap_private(&e, NULL, 1);
+    check(f != NULL, "a private mapping is made");
+    if (!f) {
+        return;
+    }
+    faulting.in_syscall = 1;
+    cpu_table[0].current = &faulting;
+    may_sleep = model_keeps = 1;
+    fault_wait_rows(f, ((struct filemap *)f)->ds);
+    fault_read_rows(f, ((struct filemap *)f)->ds);
+    may_sleep = model_keeps = model_cached = 0;
+    model_fault = NULL;
+    model_page = 0;
+    model_size = 2 * PAGE_SIZE;
+    cpu_table[0].current = NULL;
+    f->release(f);
+    check(maps == NULL && dshare_count == 0, "the release leaves no mapping");
 }
 
 /** Reclaim the model frame, which `entries` entries map and `held` holders
@@ -2861,6 +3044,7 @@ int main(int argc, char **argv)
     anon_shared_rows();
     disk_stores_rows();
     unlocked_rows();
+    wait_rows();
     reclaim_rows();
     truncated_record_row();
     writeback_retry_rows();

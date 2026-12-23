@@ -33,6 +33,12 @@
  * while it was in flight finds no page to unlock, and its frames come back
  * when its request lets them go.
  *
+ * The fault rows have a mapping's fault read a page (`filecache_fault`):
+ * the window's pages but those the fault has already are started, and the
+ * fault sleeps until its own page's read ends; a page another reader has
+ * locked is waited for with nothing started; one the cache has costs no
+ * wait; and a failed read is told by the page's absence.
+ *
  * The completion rows free a window between two of a completion's wakes,
  * by the starter's put and by another completion, and check that the wakes
  * after it read nothing of it and wake the right queues; the insertion row
@@ -616,6 +622,11 @@ static int locked_page(struct fake_file *node, uint32_t pgoff, int mark)
     return p && (p->pfn & FC_LOCK) && ((p->pfn & FC_MARK) != 0) == mark;
 }
 
+/* The batch rows' and the fault row's file: 14 pages, three batches and a
+   half. */
+#define WIDE_PAGES (3u * FC_DROP_BATCH + 2u)
+static struct fake_file wide_file = {11, 1, WIDE_PAGES *PAGE_SIZE, 100};
+
 /** Start a window of both pages of `file_b`, page 1 marked, as a read past
  * its mark does; 1 when its read was started. */
 static int ra_start(void)
@@ -677,6 +688,70 @@ static void row_readahead_locks(void)
     ra_end(0);
     check(filecache_pages() == before && frame_free_count() == free_before,
           "and the read's answer finds no page and lets the frames go");
+}
+
+/** The device's answer to the started read, while a fault waits for it. */
+static void answer_read(void)
+{
+    ra_end(0);
+}
+
+/** The same with an error. */
+static void answer_failure(void)
+{
+    ra_end(-EIO);
+}
+
+/**
+ * A fault that finds page 3 of the wide file missing reads pages 1 to 4 of
+ * the window 1 to 5, whose last the fault has already, and sleeps once for
+ * its own. A page another reader has locked is waited for with no read
+ * started, and one the cache has is not waited for. After a failed read the
+ * page is missing and the fault is told that it read.
+ */
+static void row_fault_waits(void)
+{
+    static struct process faulting;
+    static struct open_file ofd;
+    static struct fd_entry e;
+    uint32_t before = filecache_pages(), i;
+    uintptr_t lent = 0;
+
+    cpu_table[0].current = &faulting;
+    ofd.vmnt = &mount;
+    ofd.vnode = &wide_file;
+    ofd.fhandle = &wide_file;
+    e.ofd = &ofd;
+    waits = 0;
+    wait_hook = answer_read;
+    check(filecache_fault(&e, 3, 1, 5, 1u << 4) == 1 && waits == 1 && !wait_hook,
+          "a fault whose page the cache lacks starts a read and waits for it once");
+    check(filecache_pages() == before + 4 && !locked_page(&wide_file, 3, 0),
+          "of every page of the window but the one the fault has");
+    for (i = 1; i < 5; i++) {
+        check(reads_as(&wide_file, i, RA_FILL), "each of which the cache then has");
+    }
+    check(faulting.disk_waits == 1, "and the wait counts as one for a disk");
+    check(filecache_lend(&e, 3, 1, &lent) == 1, "the fault's page is lent to it");
+    free_frame(lent);
+    check(filecache_fault(&e, 3, 1, 5, 0) == 0 && waits == 1 && !ra_started,
+          "a page the cache has is neither read nor waited for");
+    filecache_forget(&mount, &wide_file);
+
+    check(ra_start(), "another reader starts a window");
+    ofd.vnode = &file_b;
+    ofd.fhandle = &file_b;
+    wait_hook = answer_read;
+    check(filecache_fault(&e, 0, 0, 2, 0) == 0 && waits == 2 && !wait_hook,
+          "a fault of a page of it waits for that read and starts none");
+    check(reads_as(&file_b, 0, RA_FILL), "which gives it the page");
+    filecache_forget(&mount, &file_b);
+
+    wait_hook = answer_failure;
+    check(filecache_fault(&e, 0, 0, 2, 0) == 1 && !reads_as(&file_b, 0, RA_FILL) &&
+              filecache_pages() == before,
+          "a read that fails leaves the page missing, and the fault knows that it read");
+    cpu_table[0].current = NULL;
 }
 
 /* The window and frames of the completion rows, which their hooks end. */
@@ -886,10 +961,6 @@ static void row_batched_drop(void)
           "every frame comes back after the other mount's page is dropped");
     give_way_hook = 0;
 }
-
-/* The batch rows' file: 14 pages, three batches and a half. */
-#define WIDE_PAGES (3u * FC_DROP_BATCH + 2u)
-static struct fake_file wide_file = {11, 1, WIDE_PAGES *PAGE_SIZE, 100};
 
 /** Cache every page of the wide file, page `i` filled with `i + 1`. */
 static void fill_wide_file(void)
@@ -1342,6 +1413,7 @@ int main(void)
     row_holds_frame();
     row_lend_run();
     row_readahead_locks();
+    row_fault_waits();
     row_done_free();
     row_lock_run_fail();
 
