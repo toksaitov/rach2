@@ -1,6 +1,6 @@
 # Poll and an empty receive of a TCP socket without the big lock
 
-Task 6856 carries out the plan of [start-faults.md](start-faults.md), "Cost of the socket calls". A poll of a TCP socket and a receive that finds it empty each took the big lock once per call. Both now read one word of the socket and take no lock. The code is on `later/tcp-ready`, four commits from 58310f9c65: 03130e1d3 the poll, 20faca0df the receive, 63da9c8a9 and 8e3ee75d8 the race test. It is in no install, and nobody has reviewed it. Its own changes apply to `later/volume-study` without a conflict.
+Task 6856 carries out the plan of [start-faults.md](start-faults.md), "Cost of the socket calls". A poll of a TCP socket and a receive that finds it empty each took the big lock once per call. Both now read one word of the socket and take no lock. The code is on `later/tcp-ready`, four commits from 58310f9c65: 03130e1d3 the poll, 20faca0df the receive, 63da9c8a9 and 8e3ee75d8 the race test. It is in no install. A second reader has read it ("The second reading", below). Its own changes apply to `later/volume-study` without a conflict.
 
 ## The word
 
@@ -27,7 +27,7 @@ All of these hold the big lock and `net_lock`. The last column is what Linux 6.1
 | listen(2) | `tcp_listen`, then `do_listen` once `listening` is set | none | `inet_csk_listen_poll` |
 | A SYN makes a half-open connection | `tcp_rx_addr` | none; no descriptor yet | the request socket is not polled |
 | A connection is queued on its listener | `socket_tcp_accept`, the connection and then the listener | all waiters of the listener | the accept queue |
-| accept(2) takes it | `do_accept`, both | none; less is ready | the accept queue |
+| accept(2) takes it | `do_accept`, the listener; the connection's own word does not change | none; less is ready | the accept queue |
 | A listener stops or drops its queue | `tcp_shutdown`, `socket_tcp_forget_queue`, `tcp_forget_queued` | the caller's | `sk_state` |
 | connect(2) begins | `tcp_connect` | none | `sk_state` TCP_SYN_SENT |
 | The handshake ends | `socket_tcp_connected` | all waiters | `sk_state`, write space |
@@ -36,7 +36,7 @@ All of these hold the big lock and `net_lock`. The last column is what Linux 6.1
 | A receive takes bytes | `recv_ring_drop` | none; less is ready | the same |
 | A send fills the ring | `tcp_send` | none; less is ready | `__sk_stream_is_writeable` |
 | An acknowledgement frees it | `socket_tcp_writable` | WQ_ROOM | the same |
-| SO_SNDBUF changes the room | `sock_value_set` | none, as before | the same |
+| SO_SNDBUF changes the room | `sock_value_set` | all waiters, as before | the same |
 | The peer's FIN | `socket_tcp_fin` | all waiters | `sk_shutdown` RCV_SHUTDOWN |
 | A reset, a time-out, an ICMP error | the closing path, through `socket_tcp_connected` or `socket_tcp_fin` | all waiters | `sk_err`, `sk_shutdown`, `sk_state` |
 | shutdown(2) | `tcp_shutdown`, or `tcp_disconnect` in SYN_SENT | the caller's | `sk_shutdown` |
@@ -118,3 +118,19 @@ All of it on the testing host, in WSL, on December 23.
 * Nine host tests of the network, epoll and the system calls.
 
 Not checked: the LENOVO, a real network card, IPv6 streams but for what the named cases do, a one-shot epoll interest in a race, a connect(2) that races its SO_ERROR, and a start of Firefox, whose share of these calls the plan gives. No full suite and no review ran.
+
+## The second reading
+
+Task 6868 read the whole kernel diff on December 23, on the testing host, and found nothing in the code to change. It corrected two cells of the table above, accept(2)'s and SO_SNDBUF's.
+
+* Every store to what `stream_ready` reads was looked up in the network stack and the system calls. Each is followed by a publish before its bracket ends, or leaves the word as it is, or belongs to a socket no descriptor names.
+* A reader touches the socket and never the control block, so a reset, a disconnect or a TIME_WAIT that ends frees nothing under it. The last close of a socket waits for the descriptor's hold, and takes the big lock, which the waker has until its wake is done: a poller that sees the new word early cannot free the queue the wake is about to take.
+* An EPOLL_CTL_MOD that arms a one-shot registration again needs no barrier of its own. It writes the events under the set's lock, which a wake takes after the word is stored, so either the wake finds the new events or the look after the lock finds the new word.
+* Two answers differ from before, and both are Linux's. A look may see the word before its wake comes, so an edge-triggered set may report one arrival twice. A set that holds a TCP socket is now asked when it is polled itself, where one on its ready list used to count as ready unasked.
+
+`later/tcp-ready`, `later/start-speed` (0fd8793af) and `later/open-locks` (fb3e62e48) merge without a conflict. `syscall_fs.c` is the one kernel file two of them change, in different functions, and no lock or word is shared. The merge was pushed nowhere. Its two kernels and its two lock-checking kernels link, and each ran in one guest of four processors and 512 MiB under KVM:
+
+* A program put a TCP socket in 47 states and asked poll, select, epoll (level, edge, one-shot and nested), io_uring's POLL_ADD and ten receives in each. The 107 lines it prints are the same from 58310f9c65 and from the merge, on i686 and x86-64, and from the lock-checking kernels.
+* `tcpreadymusl` passed, 4 times the rounds on the two kernels and twice on the lock-checking ones, which reported nothing.
+
+Not checked: the LENOVO, a real network card, IPv6, the host tests of the merge, and any suite.
