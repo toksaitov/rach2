@@ -3,8 +3,9 @@
 What the driver's changes of names cost at f35a128555 and by which design, read on 23 December 2026 beside Linux 6.18.67: a chapter for each fault of design, in the order of how much rests on it, with what Linux has in its place, what suffers from it, the cure and the proof. [plan.md](plan.md) is the plan for the big lock; chapter 3 is its part on ext2's names. The programs are in `writes/`.
 
 * **The order of writes is a fault of design, and a journal is its cure** (chapter 1). Whether it is built is the owner's decision; nothing of it is begun. At 14:53 of the same day task 6897 advised against a journal, for the sake of Steam's start alone; this page takes the place of that advice.
-* **"Cheaper names" is not one piece of work but the sum of five faults.** Only chapter 4 is a piece of its own that stays right after the cures of the others, and it is done.
+* **"Cheaper names" is not one piece of work but the sum of five faults.** Only chapter 4 is a piece of its own that stays right after the cures of the others.
 * **Names do not scale.** Four processes that work in directories of their own do together little more than one.
+* **Done on the same day:** a directory is shared by those who read it (chapter 2), and one search finds a double and the room (chapter 4). The rest of the page describes the driver as it was before.
 
 ## Where the time goes
 
@@ -40,7 +41,7 @@ So the lock is not what makes one start slow.
 * `rename`, `unlink` and `rmdir` wait for the disk in the call, so four gain there.
 * Linux is not free of it either: four creates on its ext4 (20) and four listings of its tmpfs (15 against 1.3). Why was not traced.
 
-`sh writes/names-scale.sh KERNEL PROGRAM [MODULES]` makes the table again in some 10 s; the head of the script says how. It is the measure for each step below and for the tasks of plan.md that touch names: four should cost what one does. The samples of functions named below are of an earlier form of the program, with the profile of kernel time on.
+`sh writes/names-scale.sh KERNEL PROGRAM [MODULES]` makes the table again in some 10 s; the head of the script says how. It is the measure for each step below and for the tasks of plan.md that touch names: four should cost what one does. `writes/names-race.sh` is the proof beside it: listings and lookups of one directory while others make, link, rename and remove names in it. The samples of functions named below are of an earlier form of the program, with the profile of kernel time on.
 
 ## 1. The order of writes is told by each call, block by block
 
@@ -96,7 +97,20 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 
 **What else suffers.** Everything that reads one directory at once: a build, a file manager, a game that looks for its files. A copy to a stick and the system's own disk share the mutex.
 
-**Cure.** The directory's lock becomes our own `rwsem` (`proc/mutex.h:73`): shared for a listing and a lookup, alone for a change, one take for each `getdents`. Then a count for the readers of a buffer. The mutex waits for the decision on chapter 1, since a journal rewrites that side of the cache.
+**Cure.** The directory's lock is shared by a listing and a lookup and held alone for a change, with one take for each batch of a listing. Then a count for the readers of a buffer. The mutex waits for the decision on chapter 1, since a journal rewrites that side of the cache.
+
+**The first part is done** on `later/names-made`: 61b389514, 2f33ea4dd and 5d6aedeb1. Not our `rwsem` (`proc/mutex.h:73`) took the directory's place, as this page first said, but the sleeping lock got a shared mode, since a directory's lock is taken again by its holder, counts for reclaim, is handed over after 4 ms and is known to the lock checker, and all of that stays. `getdents` takes its entries from the file system in batches of 4 KiB (`iterate`) and copies them out with no lock held.
+
+| List one directory, us, runs back to back | 1 process | 4 |
+|---|---:|---:|
+| ours before | 7.5 | 103 |
+| ours after, two runs with 4 | 1.5 | 1.9 and 3.3 |
+| Linux ext2 | 0.9 | 1.0 |
+
+* A first form let every new reader wait behind every waiter. Under `names-race.sh` the listings then fell to a third and the lookups to a fiftieth. Two rules of Linux's rwsem cured it: a reader takes a lock that stands free in front of those that wait, and when a reader is first in the queue all readers in it are let in.
+* In that load no name was lost or listed twice, on the plain kernel and on the lock checker's, and `e2fsck` found nothing. Linux makes some 530 rounds of changes in it and ours 9 to 39: that is chapters 1 and 3.
+* The set-up of chapter 4 gives the same 4,483 writes and 7 flushes as before. The case `runtime` passed 6,257 power cuts.
+* Not checked: i686 beyond the link, and a volume without the file types in its entries.
 
 ## 3. A change of a name asks the big lock who has the inode
 
@@ -136,9 +150,9 @@ The path that goes from a descriptor to text and back is #6899's.
 
 | Step | What | Waits for |
 |---|---|---|
-| A | A directory's lock with readers, one take for each listing (chapter 2) | #6899's word, whose lookups that miss need this lock too |
+| A | A directory's lock with readers, one take for each batch of a listing (chapter 2) | done |
 | B | One search for a double and for room (chapter 4) | done |
-| C | ext2's names without the big lock (chapter 3), as 94-4 of plan.md | 94-2, and #6899's walk |
+| C | ext2's names without the big lock (chapter 3), as 94-4 of plan.md | the inodes of 94-2, 5d841ab72 on `later/ext2-inodes`; then #6899's walk |
 | D | A count for a buffer's readers (chapter 2) | |
 | E | The journal: replay alone; transactions; `fsync` as a commit; the installer; the old order out (chapter 1) | the owner's decision |
 
