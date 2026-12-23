@@ -66,6 +66,7 @@ static int rss_kind(const vma_t *r, uintptr_t phys);
 static void rss_count(const page_dir_t *dir, int kind, long pages);
 static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list);
 static uintptr_t rmap_frame(pte_t e);
+static uintptr_t user_frame(int anon);
 static int rmap_list(const vma_t *r, uintptr_t phys);
 static int spaces_join(struct mm *mm, const struct vm_file *f);
 
@@ -1077,10 +1078,43 @@ static void share_failed(int got)
 }
 
 /**
+ * Back `page`, missing from a private region of protection `prot`, for a
+ * store with a copy of the file's page in the frame `phys`, on which the
+ * caller holds a reference, as Linux's do_cow_fault does (mm/memory.c): the
+ * file's own frame is never mapped, so no processor has a translation to
+ * drop, where mapping it first and breaking the copy after would interrupt
+ * every other processor the space runs on. Nothing is mapped once the
+ * space's count of zaps has moved from `seq`. The fault counts as major when
+ * `major`. Returns as `anon_fault` does.
+ */
+static int store_copy(struct mm *mm, uintptr_t page, uint32_t prot, uintptr_t phys, uint32_t seq,
+                      int major)
+{
+    uintptr_t copy = user_frame(1);
+    int rc;
+
+    if (copy == 0) {
+        return 0;
+    }
+    if (paging_copy_frame(copy, phys) != 0) {
+        free_frame(copy);
+        return 0;
+    }
+    rc = install_entry(mm, page, copy,
+                       entry_for(prot, PTE_P | PTE_U | PTE_W | paging_prot_bits(prot)), &seq);
+    if (rc != 0) {
+        free_frame(copy);
+        return rc > 0 ? -1 : 0;
+    }
+    fault_count(major);
+    return 1;
+}
+
+/**
  * Borrow a resident file or shared-memory page. A shared region maps it
  * writable when allowed, except that a file with `mkwrite` has a read map
  * it read-only and a store first call `mkwrite`; a private region maps it
- * copy-on-write and copies immediately when resolving a store. ENXIO
+ * copy-on-write, and a copy of it for a store (`store_copy`). ENXIO
  * raises SIGBUS past EOF, as does an I/O error. A refused allocation
  * goes to the OOM path instead.
  *
@@ -1140,14 +1174,15 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     if (got < 0) {
         return rc < 0 ? -1 : 0;
     }
-    if (rc == 1) {
+    if (rc == 1 && write && private) {
+        rc = store_copy(mm, page, prot, phys, seq, got > 0);
+    } else if (rc == 1) {
         rc = install_entry(mm, page, phys, flags, notify && write ? &seq : NULL);
         if (rc == 0) {
             fault_count(got > 0);
-            if (write) {
-                return private ? cow_fault(mm, page) : 1;
+            if (!write) {
+                (void)share_around(mm, page, f, flags, 0);
             }
-            (void)share_around(mm, page, f, flags, 0);
             return 1;
         }
         rc = rc > 0 ? -1 : 0;
@@ -2657,13 +2692,12 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
  */
 static int anon_fault(struct mm *mm, uintptr_t page, uint32_t prot, int write)
 {
-    uintptr_t phys = alloc_user_frame();
+    uintptr_t phys = user_frame(1);
     int rc;
 
     if (phys == 0) {
         return 0;
     }
-    frame_make_anon(phys);
     (void)paging_zero_frame(phys);
     rc = install_new(mm, page, phys,
                      entry_for(prot, PTE_P | PTE_U | ((prot & VM_PROT_WRITE) ? PTE_W : 0) |
@@ -3462,7 +3496,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
         if (rc <= 0) {
             return rc;
         }
-        new_phys = alloc_user_frame();
+        new_phys = user_frame(1);
         if (new_phys == 0) {
             frame_unref(old_phys);
             return 0;
@@ -3474,7 +3508,6 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
             return 0;
         }
         rc = 1;
-        frame_make_anon(new_phys);
         copy.addr = addr;
         copy.new_phys = new_phys;
         copy.entry = e;
@@ -5972,8 +6005,10 @@ static int user_refusal_log(void)
     return log;
 }
 
-/** Allocate and charge a user frame, marking a refusal for the fault path. */
-uintptr_t alloc_user_frame(void)
+/** `alloc_user_frame`, for a frame that `anon` marks as anonymous memory or
+ * a private copy from the start, as `frame_make_anon` marks one in use, under
+ * the allocation's own hold of the frame lock. */
+static uintptr_t user_frame(int anon)
 {
     uintptr_t frame;
     uint32_t flags;
@@ -5999,6 +6034,9 @@ uintptr_t alloc_user_frame(void)
     frame = framefail_now() ? _frames_number : find_free_frame();
     if (frame < _frames_number) {
         frame_take(frame);
+        if (anon) {
+            _frame_anon[frame / 8u] |= (uint8_t)(1u << (frame % 8u));
+        }
         if (_frame_charge) {
             _frame_charge[frame] = (uint16_t)charge;
         }
@@ -6019,6 +6057,12 @@ uintptr_t alloc_user_frame(void)
         return 0;
     }
     return frame * PAGE_SIZE;
+}
+
+/** Allocate and charge a user frame, marking a refusal for the fault path. */
+uintptr_t alloc_user_frame(void)
+{
+    return user_frame(0);
 }
 
 /** The table is made first: one that cannot be had then leaves no frame
