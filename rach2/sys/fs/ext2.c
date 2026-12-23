@@ -2018,29 +2018,43 @@ static void em_reap(struct ext2_mount *em)
  *
  * The record of a file's shared mappings, which the big lock keeps, holds the
  * node twice while it has a writer, and lets it go at the put that leaves
- * only those two (`filemap_evict_unlinked`). So every put of a removed file
- * that may leave two holds or more is made under the big lock, one after the
- * other, and one of them finds itself the third.
+ * only those two (`filemap_evict_unlinked`). So a removed file's count is
+ * lowered in one step from the value this put looked at, and looked at again
+ * when it has changed, by a put beside this one or by the record's: of any
+ * puts at the same time one finds itself the third.
  */
 void ext2_put(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
-    int big = 0;
+    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
+    unsigned int seen;
+    int big = 0, locked = 0;
 
     if (ext2_put_unless_last(mnt, node)) {
         return;
     }
-    if (n->unlinked && *(volatile uint32_t *)&n->refs >= 3) {
-        big = ext2_big_enter();
-        if (n->refs == 3) {
+    for (;;) {
+        seen = *p;
+        if (n->unlinked && seen == 3) {
+            if (!locked) {
+                big = ext2_big_enter();
+                locked = 1;
+                continue;
+            }
             filemap_evict_unlinked(mnt, n->ino, n);
         }
+        if (n->unlinked && !file_locks_held() && em->wb && em->wb->count) {
+            (void)ext2_writeback_drain(em);
+        }
+        if (seen < 2) {
+            node_unref(em, n);
+            break;
+        }
+        if (arch_atomic_cmpxchg(p, seen, seen - 1u) == seen) {
+            break;
+        }
     }
-    if (n->unlinked && !file_locks_held() && em->wb && em->wb->count) {
-        (void)ext2_writeback_drain(em);
-    }
-    node_unref(em, n);
     ext2_big_exit(big);
     em_reap(em);
 }
