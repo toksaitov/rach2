@@ -190,9 +190,26 @@ static void both_sides(struct drive *d)
 }
 
 /**
+ * Check in the trial root that a mount has one number: the one that the
+ * descriptor of its root directory gives, which statx gives too, is that of
+ * the mount's line in /proc/self/mountinfo, for the root and for the data
+ * partition, whose records the kernel exchanged when it put the image over.
+ */
+static void mount_numbers(struct drive *d)
+{
+    drive_send(d, "%s",
+               "for p in / /data; do exec 7< $p; "
+               "n=$(sed -n 's,^mnt_id:[^0-9]*,,p' /proc/self/fdinfo/7); exec 7<&-; "
+               "grep -q \"^$n [0-9]* [0-9:]* / $p \" /proc/self/mountinfo && "
+               "echo \"NUMBER of $p agrees\"; done");
+    drive_expect(d, "NUMBER of / agrees");
+    drive_expect(d, "NUMBER of /data agrees");
+}
+
+/**
  * Boot the good trial root, which has the image's own password, and read
- * its line, its mounts, the files both sides have and what bootctl says of
- * the boot.
+ * its line, its mounts and their numbers, the files both sides have and what
+ * bootctl says of the boot.
  */
 static void boot_good(struct drive *d, struct etude_case *c, const char *password)
 {
@@ -203,6 +220,7 @@ static void boot_good(struct drive *d, struct etude_case *c, const char *passwor
                "echo MOUNTS=$(grep -c -e '^/dev/loop0 / ext2' -e '^/dev/disk0p6 /data ext2' "
                "/proc/mounts)");
     drive_expect(d, "MOUNTS=2");
+    mount_numbers(d);
     both_sides(d);
     drive_send(d, "%s", "test -f /data/kept && bootctl status | grep booted:");
     drive_expect(d, "bootctl: booted: trialroot");
