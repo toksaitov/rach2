@@ -23,7 +23,8 @@ extern volatile uint32_t fb_owner_pid;
  * clears the slot with `fd_free_after`, and reads nothing of the description
  * through `e`. The close, the dup2 replacement of an open target, the execve
  * CLOEXEC sweep and the release of a table by its last sharer come here.
- * Nothing when `e` is NULL. May sleep.
+ * Nothing when `e` is NULL. Takes the big lock where the release needs it.
+ * May sleep.
  */
 void fd_release_backing(fd_entry_t *e);
 
