@@ -7,7 +7,9 @@ Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t R
 -n  shut the network: the program has the loopback alone
 -k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
 -x  sample what the program's threads wait on, by waits
--u  with -x on Rach2, follow how many names the machine has removed
+-u  with -x on Rach2, follow the start: the names removed and made and each
+    process's time every 0.1 s, and with -k the counts of each second, which
+    line.py prints
 -w  how long to wait for the window, 90 s without it
 -s  the picture is the last once it stood still this long, 5 s without it
 -m  how long to watch the picture at most, 60 s without it
@@ -168,7 +170,7 @@ def waits(path, end):
     """The samples of waits up to the time `end`: the thread-seconds of each
     state and place over all threads, those that the threads' waits for the
     disk took, and the main thread of each process by state and place."""
-    every, mains, disk, names, at = {}, {}, 0, [], 0
+    every, mains, disk, names, line_of, at = {}, {}, 0, [], [], 0
     for line in text(path).splitlines():
         w = line.split()
         if w[0] == "at":
@@ -176,9 +178,16 @@ def waits(path, end):
             if at > end + 0.1:
                 break
             disk = int(w[2]) / HZ
+            line_of.append({"at": at, "cpu": {}, "main": {}})
             continue
         if w[0] == "names":
-            names.append((at, int(w[1])))
+            names.append((at, int(w[1]), int(w[2])))
+            continue
+        if w[0] == "usage":
+            line_of[-1]["usage"] = int(w[1]) / 1e6
+            continue
+        if w[0] == "cpu":
+            line_of[-1]["cpu"][w[1]] = [int(x) for x in w[2:7]] + [" ".join(w[7:])]
             continue
         found = re.fullmatch(r"(\d+) (main|all) (\d+) (.*) ([A-Za-z]) (\S*)", line)
         n, what, pid, name, state, place = found.groups()
@@ -188,7 +197,9 @@ def waits(path, end):
             row = mains.setdefault(pid, {"name": name})
             row["name"] = name
             row[state + " " + place] = row.get(state + " " + place, 0) + int(n) / 100
-    return {"all": every, "disk": disk, "mains": mains, "names": names}
+            if line_of:
+                line_of[-1]["main"].setdefault(pid, {})[state + " " + place] = int(n)
+    return {"all": every, "disk": disk, "mains": mains, "names": names, "line": line_of if names else []}
 
 
 def program():
@@ -225,12 +236,26 @@ def launch(a, env):
                                 stdout=log, stderr=log, preexec_fn=child)
 
 
-def window(a, desk, before, t0):
-    """Wait for the window; returns its time and every toplevel's."""
+def second():
+    """The counts that a second of a start is told by: the profile's samples
+    by entry alone, the calls, and the pressure."""
+    c, rows = counters(True), {}
+    for line in c["profile"].splitlines():
+        w = line.split()
+        if len(w) == 7:
+            rows[" ".join(w[:2])] = rows.get(" ".join(w[:2]), 0) + int(w[6])
+    return {"t": c["t"], "profile": rows, "calls": c["calls"], "psi": c.get("psi", {}), "disk": c["disk"]}
+
+
+def window(a, desk, before, t0, seconds):
+    """Wait for the window; returns its time and every toplevel's. With -k and
+    -u each second's counts go to `seconds`."""
     seen, want = {}, re.compile(a.t)
     while time.monotonic() - t0 < a.w:
         desk.wl.dispatch(0.25)
         now = time.monotonic()
+        if a.k and a.u and now - t0 >= len(seconds):
+            seconds.append(second())
         for h, top in desk.tops.items():
             if h in before:
                 continue
@@ -313,7 +338,8 @@ def main():
     c0 = counters(False)
     t0 = time.monotonic()
     p = launch(a, env)
-    found, seen = window(a, desk, before, t0)
+    seconds = [second()] if a.k and a.u else []
+    found, seen = window(a, desk, before, t0, seconds)
     first = counters(a.k)
     drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
     for sampler in samplers.values():
@@ -329,6 +355,7 @@ def main():
          "shut": a.n, "window": found and round(found - t0, 3), "drawn": drawn, "pictures": like,
          "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile),
          "long": longest(held), "lost": int((re.findall(r"^lost (\d+)", profile, re.M) or [0])[0]), "processes": program()}
+    r["seconds"] = [dict(less(x, y), t=y["t"]) for x, y in zip(seconds, seconds[1:])]
     if a.x:
         r["waits"] = waits(OUT + a.tag + ".waits", t0 + (drawn or a.w))
         os.remove(OUT + a.tag + ".waits")

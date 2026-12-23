@@ -132,7 +132,7 @@ def removed(r):
     second: the seconds of the start at which each begins and ends, and how
     many names it has."""
     names, runs = r.get("waits", {}).get("names", []), []
-    for (t0, n0), (t1, n1) in zip(names, names[1:]):
+    for (t0, n0, *_), (t1, n1, *_) in zip(names, names[1:]):
         if n1 - n0 < 3 or t1 < r["uptime"]:
             continue
         if runs and t0 - runs[-1][1] < 0.5:

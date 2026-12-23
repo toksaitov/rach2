@@ -5,6 +5,7 @@
 #
 # Usage: run.sh first|cold|warm|counting [PROGRAM...]
 #        run.sh install
+#        run.sh copies
 #        run.sh arm|disarm
 #        run.sh clean
 #
@@ -15,7 +16,10 @@
 # without a count and then three times. `counting` starts each eight times,
 # with and without the profile and the samples of the waits in turn, to show
 # what these cost. `install` has Steam's updater install its last update once
-# more, from the packages that it keeps (install.py). `arm` has the next start
+# more, from the packages that it keeps (install.py). `copies` starts Steam
+# three times as it is and three times with the copies of its container's
+# files, which a start removes and makes anew, removed before it, in turn.
+# `arm` has the next start
 # of Rach2, and that one alone, carry `rach2.cycleaccount`, with which the
 # kernel counts each call's time, and leaves the restart to the caller;
 # `disarm` puts the menu back. `clean` removes the account, its home and this
@@ -54,7 +58,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | install | without-* | ahead-*) ;;
+first | cold | warm | counting | install | copies | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -112,6 +116,19 @@ sh desk.sh up || exit 1
 echo "start: $mode: up $(cut -d ' ' -f 1 /proc/uptime) s, $(cut -c 1-100 /proc/version)"
 if [ "$mode" = install ]; then
     python3 install.py steam-install
+    exit
+fi
+if [ "$mode" = copies ]; then
+    one steam-again steam
+    for i in 1 2 3; do
+        for way in kept gone; do
+            alone || exit 1
+            [ $way = kept ] || rm -rf /home/startbench/.local/share/Steam/steamrt64/pv-runtime/*/var/tmp-*
+            sync
+            sleep 2
+            one "steam-$way$i" steam -k -x
+        done
+    done
     exit
 fi
 for program in ${*:-$PROGRAMS}; do

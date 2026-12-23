@@ -11,8 +11,11 @@
  * each kind it saw since the last. In state D, WCHAN ends in a slash and the
  * number of the system call the thread is in, -1 for a page fault. A sample of `main` stands for 10 ms of one
  * thread and one of `all` for 100 ms. With `names` there is also a line
- * `names COUNT` after each `at`, the calls of unlink, unlinkat and rmdir that
- * the machine has made so far by Rach2's bkl/calls.
+ * `names REMOVED MADE` after each `at`, the calls of unlink, unlinkat and
+ * rmdir and those of mkdir, link and symlink that the machine has made so far
+ * by Rach2's bkl/calls, a line `usage MICROSECONDS` with the processors' time
+ * of the cgroup, and for each process a line `cpu PID PPID USER SYSTEM
+ * CHILDREN-USER CHILDREN-SYSTEM COMMAND`, in clock ticks since its start.
  */
 #include <dirent.h>
 #include <poll.h>
@@ -113,36 +116,79 @@ static void sample(const char *what, const char *dir, int pid, int tid)
     count(key);
 }
 
-/** The calls of unlink, unlinkat and rmdir that bkl/calls has counted. */
-static long removals(void)
+/** Print the calls of bkl/calls that have removed names and made them. */
+static void print_names(void)
 {
     static char text[65536];
     char *line;
-    long sum = 0, calls;
+    long gone = 0, made = 0, calls;
     int number;
 
     if (slurp("/sys/kernel/debug/bkl/calls", text, sizeof(text)) <= 0) {
-        return 0;
+        return;
     }
     for (line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
-        if (sscanf(line, "syscall %d %ld", &number, &calls) == 2 && (number == 84 || number == 87 || number == 263)) {
-            sum += calls;
+        if (sscanf(line, "syscall %d %ld", &number, &calls) != 2) {
+            continue;
+        }
+        switch (number) {
+        case 84: case 87: case 263:
+            gone += calls;
+            break;
+        case 83: case 86: case 88: case 258: case 265: case 266:
+            made += calls;
+            break;
         }
     }
-    return sum;
+    printf("names %ld %ld\n", gone, made);
+}
+
+/** Print the processors' time of the cgroup `group` and of each of its
+ * processes, with its parent and its command. */
+static void print_times(const char *group)
+{
+    char path[320], text[600], list[16384], *pid, *at;
+    long t[4], usage;
+    int parent, n, i;
+
+    snprintf(path, sizeof(path), "%s/cpu.stat", group);
+    if (slurp(path, text, sizeof(text)) > 0 && sscanf(text, "usage_usec %ld", &usage) == 1) {
+        printf("usage %ld\n", usage);
+    }
+    snprintf(path, sizeof(path), "%s/cgroup.procs", group);
+    if (slurp(path, list, sizeof(list)) < 0) {
+        return;
+    }
+    for (pid = strtok(list, "\n"); pid; pid = strtok(NULL, "\n")) {
+        snprintf(path, sizeof(path), "/proc/%.20s/stat", pid);
+        if (slurp(path, text, sizeof(text)) <= 0 || !(at = strrchr(text, ')')) ||
+            sscanf(at + 2, "%*c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %ld %ld %ld %ld", &parent, &t[0], &t[1], &t[2],
+                   &t[3]) != 5) {
+            continue;
+        }
+        snprintf(path, sizeof(path), "/proc/%.20s/cmdline", pid);
+        n = slurp(path, text, 200);
+        for (i = 0; i < n; i++) {
+            if (text[i] < ' ') {
+                text[i] = ' ';
+            }
+        }
+        printf("cpu %s %d %ld %ld %ld %ld %s\n", pid, parent, t[0], t[1], t[2], t[3], n > 0 ? text : "");
+    }
 }
 
 /** Print the kinds counted since the last call and forget them, and with
- * `names` the names that have been removed. */
-static void flush(int names)
+ * a `group` the names made and removed and the times of its processes. */
+static void flush(const char *group)
 {
     struct timespec now;
     int i;
 
     clock_gettime(CLOCK_MONOTONIC, &now);
     printf("at %ld.%03ld %ld\n", (long)now.tv_sec, now.tv_nsec / 1000000, disk);
-    if (names) {
-        printf("names %ld\n", removals());
+    if (group) {
+        print_names();
+        print_times(group);
     }
     for (i = 0; i < nrows; i++) {
         printf("%ld %s\n", rows[i].n, rows[i].key);
@@ -184,10 +230,10 @@ int main(int argc, char **argv)
             closedir(tasks);
         }
         if (tick % 10 == 0) {
-            flush(argc == 3);
+            flush(argc == 3 ? argv[1] : NULL);
         }
         tick++;
     }
-    flush(argc == 3);
+    flush(argc == 3 ? argv[1] : NULL);
     return 0;
 }
