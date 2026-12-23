@@ -1,6 +1,7 @@
 /* The shared boot (`kernel_main`), the mount of the root, the kernel debug
  * shell, and the end of a process by a signal and of the machine. */
 
+#include "sys/bkltimer.h"
 #include "sys/idle_timer.h"
 #include "sys/arch/arch.h"
 #include "kernel.h"
@@ -2012,6 +2013,7 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     if (init_pid == 0) {
         init_pid = user_proc->pid;
         user_proc->tg->unkillable = !debug_shell_is_home;
+        bkl_timer_thread_make();
         work_threads_start();
         platform_threads_start();
         hda_thread_start();
