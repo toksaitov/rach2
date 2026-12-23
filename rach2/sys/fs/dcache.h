@@ -103,9 +103,9 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
 
 /**
  * `dcache_lookup_rcu` of the `len` bytes at `name`, one part of a path and
- * neither `.` nor `..`, on a type that keeps its names here: 0 with the node,
- * or an error, for which `s` is left as it was, but for a chain that is being
- * changed.
+ * neither `.` nor `..`, on a type that keeps its names here: 0 with the node;
+ * -ENOENT for a name kept as absent; or another error, for which `s` is left as
+ * it was, but for a chain that is being changed.
  */
 int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len, void **node,
                     struct walk_seen *s);
