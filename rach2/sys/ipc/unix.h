@@ -283,7 +283,6 @@ int unix_inflight_holds(const void *node);
  * and the socket bound to it.
  */
 struct vfs_ref;
-struct vfs_mount;
 
 /**
  * Make the socket file `path` with the permission bits `mode`, and hold it
@@ -292,12 +291,16 @@ struct vfs_mount;
 int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 
 /**
- * Find the socket file `path`, which the caller must be able to write: its
- * mount and inode number. ECONNREFUSED when it is not a socket file.
+ * Find the socket file `path`, which the caller must be able to write: a
+ * hold on it in `ref`, which the caller releases (`vfs_ref_release`) once it
+ * has looked for the socket bound to it, and its inode number in `*ino`.
+ * ECONNREFUSED when it is not a socket file; an error holds nothing. The
+ * caller has the big lock, which the walk may need, until the release.
  */
-int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino);
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
 
-/** Let go of the file `fs_socket_bind` held. */
+/** Let go of the file `fs_socket_bind` held; takes the big lock where the
+ * file's type needs it. */
 void fs_socket_unbind(struct vfs_ref *ref);
 
 struct netns;

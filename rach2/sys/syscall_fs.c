@@ -597,13 +597,37 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
+/** Whether the last release of `e` runs without the big lock: an object
+ * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
+ * It takes no lock. */
+static int fd_ends_unlocked(const fd_entry_t *e)
+{
+    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+}
+
+/** The big lock is taken as `fd_teardown` takes it: a description that
+ * another descriptor has is let go in one atomic step, and the last one of
+ * what `fd_ends_unlocked` admits ends without it. */
 void fd_release_backing(fd_entry_t *e)
 {
+    int big;
+
     if (!e) {
         return;
     }
     (void)fd_close_locks(e, 0);
+    if (e->ofd && e->type != FD_TYPE_SOCKET && !fd_orphanable(e) &&
+        fd_ofd_unref_unless_last(e->ofd)) {
+        return;
+    }
+    big = !fd_ends_unlocked(e);
+    if (big) {
+        bkl_enter();
+    }
     fd_release_objects(e);
+    if (big) {
+        bkl_exit();
+    }
 }
 
 /**
@@ -8447,14 +8471,6 @@ static int fd_change_lock(int fd)
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
 
     return file_vfs_writes_unlocked(e) ? 0 : big_take();
-}
-
-/** Whether the last release of `e` runs without the big lock: an object
- * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
- * It takes no lock. */
-static int fd_ends_unlocked(const fd_entry_t *e)
-{
-    return file_ops_unlocked(e) || file_vfs_unlocked(e);
 }
 
 /** Whether a close may empty the slot of `e` before it releases `e`, from a
@@ -25222,14 +25238,21 @@ again:
 
 /** Release the node's hold and the mount's count that `fs_socket_bind`
  * kept, and with the last count unmount the mount if no live namespace sees
- * it, as the close of its last description does (`vfs_reap_detached`). */
+ * it, as the close of a description does (`vfs_desc_drop`), and like it
+ * under the big lock only for a type whose `put` needs it (`ofd_end_big`,
+ * fd.c). */
 void fs_socket_unbind(struct vfs_ref *ref)
 {
     struct vfs_mount *mnt = ref->mnt;
+    int big = !vfs_mount_base(mnt)->type->reads_unlocked;
 
+    if (big) {
+        bkl_enter();
+    }
     vfs_ref_put(ref);
-    if (vfs_mount_put(mnt) == 0) {
-        vfs_reap_detached();
+    vfs_desc_drop(mnt);
+    if (big) {
+        bkl_exit();
     }
 }
 
@@ -25238,12 +25261,14 @@ void fs_socket_unbind(struct vfs_ref *ref)
  * directory unless the path is absolute. A name that names a directory by
  * its end must reach one (`resolve_named`), so a socket file so named is
  * -ENOTDIR, as on Linux. The type is checked before the write permission:
- * a file that is not a socket is -ECONNREFUSED whatever its mode.
+ * a file that is not a socket is -ECONNREFUSED whatever its mode. The walk's
+ * hold on the file goes to the caller, as Linux's unix_find_bsd keeps its
+ * path until it has searched the table of names (net/unix/af_unix.c:1212-1280
+ * in 6.18).
  */
-int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino)
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 {
     char *buf = path_buf_get();
-    struct vfs_ref ref;
     struct vfs_stat st;
     int end;
     int rc;
@@ -25253,26 +25278,26 @@ int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino
     }
     rc = kernel_path_cwd(buf, path, &end);
     if (rc >= 0) {
-        rc = resolve_named(buf, 0, end, &ref);
+        rc = resolve_named(buf, 0, end, ref);
     }
     path_buf_put(buf);
     if (rc != 0) {
         return rc;
     }
-    rc = vfs_getattr(ref.mnt, ref.node, &st);
+    rc = vfs_getattr(ref->mnt, ref->node, &st);
     if (rc == 0 && (st.mode & S_IFMT) != S_IFSOCK) {
         rc = -ECONNREFUSED;
     }
     if (rc == 0) {
-        rc = mnt_is_root(ref.mnt) ? (int)cred_access_node((krffs_node_t *)ref.node, CRED_W, 0)
-                                  : (int)cred_access_ref(&ref, CRED_W, 0);
+        rc = mnt_is_root(ref->mnt) ? (int)cred_access_node((krffs_node_t *)ref->node, CRED_W, 0)
+                                   : (int)cred_access_ref(ref, CRED_W, 0);
     }
-    if (rc == 0) {
-        *mnt = ref.mnt;
-        *ino = (uint32_t)st.ino;
+    if (rc != 0) {
+        vfs_ref_release(ref);
+        return rc;
     }
-    vfs_ref_release(&ref);
-    return rc;
+    *ino = (uint32_t)st.ino;
+    return 0;
 }
 
 /**

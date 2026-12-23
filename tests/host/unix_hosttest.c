@@ -48,7 +48,9 @@
  * counted in flight. A descriptor in flight while its file moves is counted,
  * installed and released by the node the move gave its description. A
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
- * whose copy fails leaves neither it nor the pidfd. Each
+ * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
+ * its peer's queue full and does not wait, or waits no longer, has the next
+ * receive wake the sender's pollers once, though none of them polled. Each
  * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
  * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
  * lock takes for its holder, so a sibling would take a pipe's lock that the
@@ -229,6 +231,7 @@ static int root_depth;
 static struct sockfile sockfiles[SOCKFILES];
 static struct vfs_mount sockmount;
 static int files_made;
+static int files_found; /* holds `fs_socket_lookup` gave and nobody let go */
 
 /* The sibling's call, run once at the sleep it is armed for: a copy's page
  * fault, the file system's making of a socket file, or the release of a
@@ -846,11 +849,14 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 
 /**
  * A wake counts one for each kind of change it names, as wait_queue.c
- * does, and one in `parked_wakes` when it is of the queue the parked sibling
- * sleeps on, whatever its kinds, since it makes that sibling runnable.
+ * does, calls the function of each record on the queue, and counts one in
+ * `parked_wakes` when it is of the queue the parked sibling sleeps on,
+ * whatever its kinds, since it makes that sibling runnable.
  */
 void wq_wake(wait_queue_t *wq, uint32_t kinds)
 {
+    struct wq_waiter *w;
+    uint64_t cpus = 0;
     int k;
 
     for (k = 0; k < WQ_KINDS; k++) {
@@ -858,9 +864,43 @@ void wq_wake(wait_queue_t *wq, uint32_t kinds)
             wq->wakes[k]++;
         }
     }
+    for (w = wq->head; w; w = w->next) {
+        (void)w->func(w, kinds, 0, &cpus);
+    }
     if (wq == parked_on) {
         parked_wakes++;
     }
+}
+
+/** A wake from a record's function, which the model makes as any other. */
+void wq_wake_nested(wait_queue_t *wq, uint32_t kinds, unsigned int nest, uint64_t *cpus)
+{
+    (void)nest;
+    (void)cpus;
+    wq_wake(wq, kinds);
+}
+
+/** Put the record `w`, which has a function, on `wq`. */
+void wq_entry_add(wait_queue_t *wq, struct wq_waiter *w)
+{
+    w->wq = wq;
+    w->next = wq->head;
+    wq->head = w;
+}
+
+/** Take the record `w` off its queue, if it is on one. */
+void wq_entry_remove(struct wq_waiter *w)
+{
+    struct wq_waiter **link;
+
+    if (!w->wq) {
+        return;
+    }
+    for (link = &w->wq->head; *link != w; link = &(*link)->next) {
+    }
+    *link = w->next;
+    w->next = NULL;
+    w->wq = NULL;
 }
 
 /** A handoff of a mutex to the parked sibling, which runs as the row's own
@@ -1139,21 +1179,32 @@ int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uin
     return 0;
 }
 
-/** Find the socket file `path`, after a sleep in which the sibling armed
- * there runs, as in `fs_socket_bind`. ENOENT when there is none. */
-int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino)
+/** Find the socket file `path` and hold it in `ref`, after a sleep in which
+ * the sibling armed there runs, as in `fs_socket_bind`. ENOENT when there is
+ * none. */
+int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 {
     int i;
 
     run_sibling(&fs_sibling);
     for (i = 0; i < SOCKFILES; i++) {
         if (sockfiles[i].made && same(sockfiles[i].path, path)) {
-            *mnt = &sockmount;
+            ref->mnt = &sockmount;
+            ref->node = &sockfiles[i];
+            files_found++;
             *ino = 100u + (uint32_t)i;
             return 0;
         }
     }
     return -ENOENT;
+}
+
+/** Let go of the hold `fs_socket_lookup` gave. */
+void vfs_ref_release(struct vfs_ref *ref)
+{
+    files_found--;
+    ref->mnt = NULL;
+    ref->node = NULL;
 }
 
 /** Let go of a socket file, which stays until it is removed, as in Linux. */
@@ -1367,6 +1418,7 @@ static void setup(void)
     }
     k_memset(sockfiles, 0, sizeof(sockfiles));
     files_made = 0;
+    files_found = 0;
     page_sibling = NULL;
     fs_sibling = NULL;
     release_sibling = NULL;
@@ -1492,8 +1544,8 @@ static void end_row(const char *name)
             break;
         }
     }
-    if (socks || pipes || flights || reap_head || live != 0 || i < SOCKFILES || root_depth != 0 ||
-        process_holds != 0) {
+    if (unix_count() || pipes || flights || reapers || live != 0 || i < SOCKFILES ||
+        files_found != 0 || root_depth != 0 || process_holds != 0) {
         dprintf(2, "unix-hosttest: fail: the %s row leaves something allocated\n", name);
         failures++;
     }
@@ -1626,7 +1678,7 @@ static void socketpair_row(void)
     if (check(ran == 1 && sibling_rc[0] == -EBADF && sibling_rc[1] == 2,
               "a sibling can neither close nor take a number socketpair reserved")) {
         check(rc == -EFAULT && !fd_at(0)->ofd && !fd_at(1)->ofd && fd_at(2)->type == FD_TYPE_FILE &&
-                  !socks,
+                  !unix_count(),
               "a socketpair whose copy fails frees what it reserved and its sockets, and leaves "
               "the sibling's file");
     }
@@ -2554,6 +2606,40 @@ static void sndtimeo_lookup_row(void)
     end_row("timeo taken before the lookup");
 }
 
+/**
+ * A datagram send that ends with EAGAIN at its peer's full queue, without a
+ * wait or, with `limit`, at the end of its SO_SNDTIMEO: the next receive
+ * wakes the sender's pollers for room, as in Linux 6.18
+ * (net/unix/af_unix.c:2301-2317), and the one after it does not. No poll asks
+ * for that wake: an edge-triggered epoll that reported the socket makes none
+ * before it.
+ */
+static void room_row(int limit)
+{
+    const uint32_t *wakes;
+    uint32_t before;
+    int32_t rc;
+    int n;
+
+    setup();
+    check(pair(SOCK_DGRAM) == 0 && set_timeo(0, SO_SNDTIMEO_OLD, limit ? 100000 : 0) == 0,
+          "room: a datagram pair");
+    set_bytes(AT(2, 0), "r");
+    for (n = 0; n < 1024 && !queue_full(sock_at(1)); n++) {
+        (void)unix_sendto(fd_at(0), AT(2, 0), 1, MSG_DONTWAIT, 0, 0);
+    }
+    own_wait = wait_out;
+    rc = unix_sendto(fd_at(0), AT(2, 0), 1, limit ? 0 : MSG_DONTWAIT, 0, 0);
+    check(rc == -EAGAIN && own_waits == limit, "room: a send to the full queue ends with EAGAIN");
+    wakes = &sock_at(0)->wq.wakes[1]; /* WQ_ROOM's */
+    before = *wakes;
+    check(unix_recvfrom(fd_at(1), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 && *wakes == before + 1u,
+          "a receive wakes the pollers of a sender whose send found the queue full");
+    check(unix_recvfrom(fd_at(1), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 && *wakes == before + 1u,
+          "a receive after that wakes none of them, since nobody asked again");
+    end_row("room");
+}
+
 /** The rows of the time limits and signals of a socket call's waits. */
 static void timeo_row(void)
 {
@@ -2623,6 +2709,8 @@ int main(int argc, char **argv)
     vector_write_row();
     mutex_signal_row();
     timeo_row();
+    room_row(0);
+    room_row(1);
     dprintf(1, "unix-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }
