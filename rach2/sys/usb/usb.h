@@ -47,6 +47,10 @@ int usb_init(void);
  */
 void usb_thread_start(void);
 
+/** Whether the USB thread has started and the scheduler can run it, which it
+ * cannot under the kernel's debug shell. Any context. */
+int usb_thread_runs(void);
+
 /**
  * Run the stack: advance each controller's clock by the time since its last
  * advance, drain its events and step the devices.
