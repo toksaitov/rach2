@@ -3024,10 +3024,12 @@ static int walk_unlazy(struct walk *w, void *found)
  * `found` as `walk_unlazy` takes them; the directories it keeps for `..` go,
  * since under the lock it climbs by the type's own `..`. Where it stands is
  * then registered among the thread's walk holders (`walk_hold_add`), and a keep
- * is at hand for an answer on a KRFFS (`walk_keep_spare`). 0, at once for a
- * walk that has the lock; WALK_AGAIN for one that never takes it, which stays
- * as it was, and when something it has read changed while it waited; or
- * -ENOMEM. `found` stays held but when the walk is in WALK_DONE. May sleep.
+ * is at hand for an answer on a KRFFS (`walk_keep_spare`). What the walk has
+ * read is asked for once, under the lock, and only by the one sequence, since
+ * every answer asks in full (`walk_answer`). 0, at once for a walk that has the
+ * lock; WALK_AGAIN for one that never takes it, which stays as it was, and when
+ * something it has read changed while it waited; or -ENOMEM. `found` stays held
+ * but when the walk is in WALK_DONE. May sleep.
  */
 static int walk_big(struct walk *w, void *found)
 {
@@ -3040,7 +3042,7 @@ static int walk_big(struct walk *w, void *found)
         return WALK_AGAIN;
     }
     walk_dots_drop(w);
-    rc = walk_unlazy(w, found);
+    rc = walk_take_holds(w, found, 0);
     if (rc != 0) {
         return rc;
     }
@@ -3048,7 +3050,7 @@ static int walk_big(struct walk *w, void *found)
     w->mode = WALK_BIG;
     walk_hold_add(&w->cur);
     rc = walk_keep_spare();
-    return rc != 0 ? rc : walk_seen_still(w->seen) ? 0 : WALK_AGAIN;
+    return rc != 0 ? rc : walk_seen_calm(w->seen) ? 0 : WALK_AGAIN;
 }
 
 /** Give the big lock back when the walk, which is under it, took it for a step
@@ -3166,7 +3168,7 @@ static int walk_hop(struct walk *w)
     if (bkl_held() || (w->last && p >= w->last) || w->rules.scope || w->rules.replay) {
         return WALK_OTHER;
     }
-    rc = walk_unlazy(w, NULL);
+    rc = walk_take_holds(w, NULL, 0); /* the mount's check is below */
     if (rc != 0) {
         return rc;
     }
@@ -3793,7 +3795,7 @@ static int walk_rest_judge(const struct walk *w, int *rc, void *found, const cha
     if (*rc < 0) {
         return 0;
     }
-    stale = !walk_seen_still(w->seen);
+    stale = !walk_seen_calm(w->seen);
     if (!stale && (w->cur.node != w->cur.mnt->root || !walk_gate_fault())) {
         return 0;
     }
