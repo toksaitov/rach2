@@ -786,6 +786,12 @@ uint64_t socket_deadline(const struct socket *sock, int send)
     return 0;
 }
 
+/** The PID `p` has for itself: the model has one PID namespace. */
+uint32_t pid_seen_of(const process_t *p)
+{
+    return p->pid;
+}
+
 /** Have the socket: one thread runs, and nothing arrives by itself. */
 void socket_lock(struct socket *sock)
 {
