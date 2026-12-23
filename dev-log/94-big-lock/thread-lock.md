@@ -41,7 +41,7 @@ Takes of `sched_lock` for one call: a guest with 4 processors, 2,000 calls of ea
 | a byte to a thread and back, one timed wait on each side | 19.3 | 15.2 |
 | a signal to a thread that runs | 1.0 | 0.0 |
 
-The five that are left are two switches with two takes each (`schedule`, `sched_slice_rearm`), and the wake.
+The five that are left are two switches with two takes each (`schedule`, `sched_slice_rearm`), and the wake. On `later/futex-switch` a switch takes it once, so three are left ([switch.md](switch.md)).
 
 **What the second lock costs a plain wake is less than the difference between two boots.** A pair on one processor, four boots of each kernel in turn, ten runs a boot: the middle run of a boot took 5.2 to 6.7 us a round before and 5.4 to 5.9 after, the best run of all 4.99 and 5.14. Other builds ran on the host meanwhile. An earlier single boot of the new kernel read 7.2 where the old one read 5.5; in turn with the old one it did not come again.
 
