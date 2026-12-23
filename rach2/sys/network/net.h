@@ -11,15 +11,16 @@
  * address from the boot line. Every address here is in host byte order, and
  * the protocol layers convert to network order as they build packets.
  *
- * Every entry to the stack takes the big lock (../proc/smp.h), but for a
- * poll of a TCP socket and a receive that finds one empty, which load one
- * word (`ready`, socket/socket.h), so the stack runs on one processor at a
- * time, in one of two contexts. Its shared state
- * has no lock of its own: each layer builds an outgoing packet in a buffer of
- * its file (`eth_tx_frame`, `ip_tx_buf` and `ip6_tx_buf`, which are each
- * processor's own, `tcp_tx_buf`, the ARP, ICMP and UDP buffers), each driver
- * has one transmit ring, and both contexts walk the
- * lists of sockets and control blocks and the ARP cache.
+ * A TCP socket and its control block have a lock of their own
+ * (socket/socklock.h). The rest of the stack is guarded by the big lock
+ * (../proc/smp.h) and `net_lock` together: a call on a stream takes them only
+ * for the parts that reach it (`net_enter`), and every other entry takes the
+ * big lock at its start, so that the rest runs on one processor at a time, in
+ * one of two contexts. Its shared state has no lock of its own: each layer
+ * builds an outgoing packet in a buffer of its file (`eth_tx_frame`,
+ * `ip_tx_buf` and `ip6_tx_buf`, which are each processor's own, `tcp_tx_buf`,
+ * the ARP, ICMP and UDP buffers), each driver has one transmit ring, and both
+ * contexts walk the datagram sockets and the ARP cache.
  *
  *   * Interrupt context: a card's receive handler, which may answer with an
  *     acknowledgement, a reset, an ARP reply or an ICMP message, and the
@@ -33,11 +34,10 @@
  * A system call therefore brackets every use of the shared state with
  * `net_lock` and `net_unlock`, which disable interrupts for the bracket; in a
  * handler, where interrupts are already off, the bracket changes nothing. A
- * system call transmits, allocates a control block or a socket, or touches
- * the ARP cache only inside one. Most drivers' transmits take `net_lock`
- * around their descriptors as well. The RTL8168 serializes its descriptors
- * with its own lock, and its deferred poll takes the big lock only around
- * the input of a batch.
+ * system call transmits or touches the ARP cache only inside one. Most
+ * drivers' transmits take `net_lock` around their descriptors as well. The
+ * RTL8168 serializes its descriptors with its own lock, and its deferred poll
+ * takes the big lock only around the input of a batch.
  */
 
 /* The address, mask and gateway the first interface takes when the boot
