@@ -316,7 +316,7 @@ void socket_unref(struct socket *sock)
     sock_dgq_flush(&sock->errq);
     net_unlock(flags);
     if (sock->group) {
-        cgroup_put_late(sock->group); /* the tick may end a connection */
+        cgroup_put(sock->group);
     }
     sock_filter_free(sock->filter);
     kfree(sock);

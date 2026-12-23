@@ -532,6 +532,19 @@ int smp_cpu_count(void)
     return 1;
 }
 
+/** The signal state's lock, under which autogroup.c moves a thread; one
+ * thread runs here. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** As `signal_state_lock`. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** Privileged: no row here sets an autogroup's nice value. */
 int cred_privileged(void)
 {

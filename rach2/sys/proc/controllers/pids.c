@@ -11,7 +11,7 @@
 #include "../process.h"
 #include "../tgroup.h"
 
-/* A group's count and limit. The big lock covers them. */
+/* A group's count and limit, under `css_set_lock`. */
 struct pids_state {
     uint64_t count;  /* live threads here and below */
     uint64_t peak;   /* the most `count` has been */
@@ -26,6 +26,16 @@ static const struct cgroup_controller pids_controller;
 static struct pids_state *pids_of(const struct cgroup *group)
 {
     return cgroup_state(group, &pids_controller);
+}
+
+/** One of a state's figures, whole, for a reader without the lock. */
+static uint64_t figure(const uint64_t *v)
+{
+    uint32_t flags = css_set_lock_take();
+    uint64_t n = *v;
+
+    css_set_lock_give(flags);
+    return n;
 }
 
 /** Add `n` threads, or take -`n` away, at `group` and each group above it. */
@@ -46,7 +56,7 @@ static void pids_charge(struct cgroup *group, long n)
 }
 
 /** The number of live threads of the process `thread` leads, which a
- * migration moves together. */
+ * migration moves together and which stays while it does. */
 static long live_threads(const struct process *thread)
 {
     const struct process *t;
@@ -128,7 +138,7 @@ static int32_t current_read(struct cgroup *group, void *state, void *buf, uint32
 
     (void)group;
     ctl_text_init(&t, buf, count, offset);
-    ctl_num(&t, ((struct pids_state *)state)->count);
+    ctl_num(&t, figure(&((struct pids_state *)state)->count));
     ctl_put(&t, "\n");
     return (int32_t)t.used;
 }
@@ -141,7 +151,7 @@ static int32_t peak_read(struct cgroup *group, void *state, void *buf, uint32_t 
 
     (void)group;
     ctl_text_init(&t, buf, count, offset);
-    ctl_num(&t, ((struct pids_state *)state)->peak);
+    ctl_num(&t, figure(&((struct pids_state *)state)->peak));
     ctl_put(&t, "\n");
     return (int32_t)t.used;
 }
@@ -154,7 +164,7 @@ static int32_t max_read(struct cgroup *group, void *state, void *buf, uint32_t c
 
     (void)group;
     ctl_text_init(&t, buf, count, offset);
-    ctl_max(&t, ((struct pids_state *)state)->max);
+    ctl_max(&t, figure(&((struct pids_state *)state)->max));
     return (int32_t)t.used;
 }
 
@@ -164,12 +174,15 @@ static int32_t max_read(struct cgroup *group, void *state, void *buf, uint32_t c
 static int32_t max_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
 {
     uint64_t v;
+    uint32_t flags;
 
     if (!cgroup_parent(group) || ctl_parse_max(buf, count, &v) ||
         (v != CTL_MAX && v > PID_MAX_LIMIT)) {
         return -EINVAL;
     }
+    flags = css_set_lock_take();
     ((struct pids_state *)state)->max = v;
+    css_set_lock_give(flags);
     return (int32_t)count;
 }
 
@@ -181,7 +194,7 @@ static int32_t events_read(struct cgroup *group, void *state, void *buf, uint32_
 
     (void)group;
     ctl_text_init(&t, buf, count, offset);
-    ctl_pair(&t, "max", ((struct pids_state *)state)->events);
+    ctl_pair(&t, "max", figure(&((struct pids_state *)state)->events));
     return (int32_t)t.used;
 }
 
@@ -193,7 +206,7 @@ static int32_t local_read(struct cgroup *group, void *state, void *buf, uint32_t
 
     (void)group;
     ctl_text_init(&t, buf, count, offset);
-    ctl_pair(&t, "max", ((struct pids_state *)state)->local);
+    ctl_pair(&t, "max", figure(&((struct pids_state *)state)->local));
     return (int32_t)t.used;
 }
 

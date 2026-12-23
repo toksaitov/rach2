@@ -236,6 +236,19 @@ void klog(int level, const char *subsystem, const char *format, ...)
     (void)format;
 }
 
+/** The signal state's lock, under which autogroup.c moves a thread; one
+ * thread runs here. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** As `signal_state_lock`. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** Privileged: no row here sets an autogroup's nice value. */
 int cred_privileged(void)
 {

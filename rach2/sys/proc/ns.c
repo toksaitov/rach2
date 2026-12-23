@@ -1652,8 +1652,7 @@ static struct nsset *nsset_copy(const struct nsset *from, uint32_t flags, struct
             *err = -ENOMEM;
             goto fail;
         }
-        g->root = cgroup_member(current_proc);
-        cgroup_get(g->root);
+        g->root = cgroup_member_get(current_proc);
         ns_put(&s->cgroup->c);
         s->cgroup = g;
     }

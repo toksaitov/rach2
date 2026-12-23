@@ -48,7 +48,7 @@ void cgroup_get(struct cgroup *group)
 }
 
 /** As `cgroup_get`. */
-void cgroup_put_late(struct cgroup *group)
+void cgroup_put(struct cgroup *group)
 {
     (void)group;
 }
