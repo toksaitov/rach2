@@ -3499,6 +3499,18 @@ int krffs_orphan_node(krffs_node_t *n)
     return 0;
 }
 
+/** The allocations live beside the ended description fd.c keeps for the
+ * processor with its count record: a new description takes that one, or
+ * makes both records, and its end leaves it there. */
+static int allocations_held(void)
+{
+    struct open_file *ofd = fd_ofd_new();
+    int held = allocations - 2;
+
+    fd_ofd_unref(ofd);
+    return held;
+}
+
 /** Check successful installation and both failure paths. */
 static void truncation(void)
 {
@@ -3538,12 +3550,12 @@ static void truncation(void)
                       refs == 0 && leaves == (mode != 1) && dropped == (mode == 1),
                   "failed open returns error and releases resolution");
             check(mode != 4 || truncates == 0, "refused debugfs open leaves the size alone");
-            check(allocations == 1 && attrs == 0,
+            check(allocations_held() == 1 && attrs == 0,
                   "failed open frees description without changing mode");
         }
         check(opens == releases && refs == 0, "every open handle released");
         fd_table_free(proc.fds);
-        check(allocations == 0, "all descriptor storage released");
+        check(allocations_held() == 0, "all descriptor storage released");
     }
     mount.type = &mounted_type;
 }
@@ -3575,7 +3587,7 @@ static void row_end(void)
     }
     check(opens == releases && refs == 0, "every open handle released");
     fd_table_free(proc.fds);
-    check(allocations == 0, "all descriptor storage released");
+    check(allocations_held() == 0, "all descriptor storage released");
     check(!path_pages_out[0] && !path_pages_out[1] && !path_pages_out[2] && !path_pages_out[3],
           "every path page given back");
     k_memset(&other, 0, sizeof(other));
@@ -4365,7 +4377,7 @@ static void proc_fd_stat_closed(void)
         struct kstat st;
         struct synth_path *sp;
         fd_entry_t *e;
-        int fd, before;
+        int fd, before, held;
         int32_t rc;
 
         row_begin();
@@ -4393,6 +4405,7 @@ static void proc_fd_stat_closed(void)
         fd_install(proc.fds, fd);
         stat_pipe_closes = 0;
         stat_closed_fd = fd;
+        held = allocations_held();
         before = allocations;
         rc = synth_fd_stat((int)proc.pid, fd, &st);
         check(failing ? rc == -ENOENT : rc == 0 && st.st_mode == 010666 && st.st_ino == 77,
@@ -4400,7 +4413,7 @@ static void proc_fd_stat_closed(void)
                       : "a followed stat reports the pipe");
         check(stat_closed_fd < 0 && stat_closed_allocations == before,
               "a close while a followed stat runs frees nothing the stat holds");
-        check(allocations < before && fd_slot(proc.fds, fd)->type == FD_TYPE_NONE,
+        check(allocations_held() < held && fd_slot(proc.fds, fd)->type == FD_TYPE_NONE,
               "the stat's drop of its hold ends the closed description");
         check(stat_pipe_closes == !failing, "the pipe is released once, after the stat");
         stat_closed_fd = -1;
@@ -4638,6 +4651,7 @@ static void dup2_source_closed(void)
  */
 static void descriptor_errors(void)
 {
+    struct open_file *kept = fd_ofd_new(); /* leaves fd.c none to use again */
     isr_params_t params;
     int fd, rc;
 
@@ -4667,6 +4681,7 @@ static void descriptor_errors(void)
         check(rc == -ENOMEM && fd_table_cap(proc.fds) == FD_TABLE_FIRST,
               "a dup2 past the end of a table the heap cannot grow is ENOMEM");
     }
+    fd_ofd_unref(kept);
     row_end();
 }
 
