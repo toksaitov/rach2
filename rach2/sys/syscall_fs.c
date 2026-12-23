@@ -7108,10 +7108,11 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
  * Record in `ofd`, for inotify, the directory the file opened is in and its
  * name there: those of the entry the open's walk recorded (`vfs_name_entry`),
  * so that a file opened through a symbolic link reports to the directory it
- * is in, as Linux's dentry has its parent, or for a description with no such
- * entry, a directory's or a device's, those of the open's `name` when they
- * are the file opened (`named_parent`). The first needs the big lock only
- * where the type does; the second walks the path under it.
+ * is in, as Linux's dentry has its parent; a directory's from the name cache
+ * (`vfs_dir_entry`), whatever name it was opened by; or for any other
+ * description those of the open's `name` when they are the file opened
+ * (`named_parent`), which walks the path under the big lock. The first two
+ * need it only where the type does.
  */
 static void open_record_parent(struct open_file *ofd, const char *name)
 {
@@ -7119,14 +7120,20 @@ static void open_record_parent(struct open_file *ofd, const char *name)
     struct vfs_mount *mnt;
     uint64_t dir_ino, ino;
     uint32_t len;
-    int rc;
+    int rc, big;
 
     mnt = inotify_desc_file(ofd, &ino);
     if (!mnt) {
         return;
     }
-    rc = ofd->name ? vfs_name_entry(ofd->name, mnt, &dir_ino, leaf)
-                   : named_parent(name, mnt, ino, leaf, &dir_ino);
+    rc = ofd->name                            ? vfs_name_entry(ofd->name, mnt, &dir_ino, leaf)
+         : (ofd->watch_flags & OFD_WATCH_DIR) ? vfs_dir_entry(mnt, ofd->vnode, &dir_ino, leaf)
+                                              : -1;
+    if (rc != 0 && !ofd->name) {
+        big = big_take();
+        rc = named_parent(name, mnt, ino, leaf, &dir_ino);
+        big_give(big);
+    }
     if (rc != 0) {
         return;
     }
@@ -7291,9 +7298,9 @@ static void open_done(int fd, const char *name, int flags)
  * done to the description before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once
  * published, another thread may close the descriptor and open another file
- * in its slot. The big lock is taken for a directory's walk to its parent
- * and for a report a watch may want. The descriptor, or a negative errno
- * with everything given back.
+ * in its slot. The big lock is taken for a report a watch may want, and for a
+ * directory whose name has left the name cache. The descriptor, or a negative
+ * errno with everything given back.
  */
 static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry, int fd,
                                      const char *name, int flags, const struct vfs_stat *st)
@@ -7330,11 +7337,8 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(ref->mnt)) {
-        int big = entry ? 0 : big_take();
-
         open_record_parent(e->ofd, name);
         desc_told(e->ofd, IN_OPEN);
-        big_give(big);
     }
     fd_install(current_proc->fds, fd);
     return fd;

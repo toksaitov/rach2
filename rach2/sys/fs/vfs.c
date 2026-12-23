@@ -2824,6 +2824,24 @@ static void cached_put(struct vfs_mount *mnt, void *node)
     }
 }
 
+int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+{
+    struct vfs_stat st;
+    void *dir;
+    int rc;
+
+    if (dcache_parent_of(mount_base(mnt), node, &dir, leaf, VFS_NAME_MAX + 1) < 0) {
+        return -1;
+    }
+    rc = vfs_getattr(mnt, dir, &st);
+    cached_put(mnt, dir);
+    if (rc != 0) {
+        return -1;
+    }
+    *dir_ino = st.ino;
+    return 0;
+}
+
 /** Enter `mnt` and hold `node` on it for the cached walk, into `cur`, when
  * the walk may stand there: 0, or WALK_FULL with nothing taken. The caller
  * holds a lock or a hold that keeps both while this runs, and may hold a
