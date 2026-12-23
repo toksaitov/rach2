@@ -82,6 +82,18 @@ static uint64_t *msr_of(uint32_t msr)
     }
 }
 
+/** The thread's address space, which is the row's own: no count is taken. */
+struct mm *proc_get_mm(const struct process *p)
+{
+    return p->mm;
+}
+
+/** Nothing: `proc_get_mm` took no count. */
+void mm_put(struct mm *mm)
+{
+    (void)mm;
+}
+
 /** The model's register `msr`. */
 uint64_t msr_read(uint32_t msr)
 {

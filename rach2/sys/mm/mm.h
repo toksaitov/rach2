@@ -473,6 +473,25 @@ struct process;
  */
 void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end);
 
+/** The address space of `p`, with a user's count that the caller drops
+ * (`mm_put`, which may sleep), or NULL when it has none, as a kernel thread
+ * and a thread that has ended have none: Linux's get_task_mm. */
+struct mm *proc_get_mm(const struct process *p);
+
+/** The same with a hold of the record alone (`mm_hold`), dropped by
+ * `mm_unhold`, for a descriptor that must not keep the memory. */
+struct mm *proc_hold_mm(const struct process *p);
+
+/** Whether `p` lets a caller with its ids look into it: 1 when its address
+ * space is dumpable (PR_SET_DUMPABLE) or it has none, or 0. */
+int proc_dumpable(const struct process *p);
+
+/** Make `mm`, whose user's count is the caller's to give, or NULL the
+ * address space of `p`, and return the one it had with its count, which the
+ * caller drops. The change is made under the record's lock (`task_lock`);
+ * the directory `p` runs on is the caller's to change. */
+struct mm *proc_set_mm(struct process *p, struct mm *mm);
+
 /** Take `p`'s address space from it and drop its user's count, once the
  * calling thread, when it is `p`, runs on the kernel's directory. `p` is
  * left with none, as a kernel thread has none, and without the memory policy

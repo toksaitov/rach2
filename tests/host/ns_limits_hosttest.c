@@ -197,6 +197,20 @@ uint32_t vfs_mount_flags(const struct vfs_mount *m)
 void vfs_mntns_settle(void)
 {}
 
+/** Nothing: the test has one thread. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    (void)lock;
+    return 0;
+}
+
+/** Nothing: the test has one thread. */
+void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
+{
+    (void)lock;
+    (void)flags;
+}
+
 /** vfs.c's generation of the mounts, which no row reads. */
 void vfs_mounts_changed(void)
 {}

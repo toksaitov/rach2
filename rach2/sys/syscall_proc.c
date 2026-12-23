@@ -301,14 +301,26 @@ void release_fd_table(fd_table_t *table)
     }
 }
 
+/** Make `own`, a table of no sharer, the calling thread's in place of its
+ * own, which it lets go of; when that was the last hold, its descriptors are
+ * released, which may sleep. */
+static void files_replace(fd_table_t *own)
+{
+    fd_table_t *last = fd_table_replace(own, current_proc);
+
+    if (last) {
+        release_fd_table(last);
+        fd_table_delete(last);
+    }
+}
+
 void proc_files_put(process_t *p)
 {
     fd_table_t *table = p->fds;
 
-    if (table && fd_table_put(p)) {
+    if (fd_table_put(p)) {
         release_fd_table(table);
-        fd_table_delete(table);
-        p->fds = NULL;
+        fd_table_drop(p);
     }
 }
 
@@ -325,12 +337,22 @@ static void fs_put(struct fs_struct *fs)
     kfree(fs);
 }
 
+/** Make `fs`, whose count is the caller's to give, or NULL the directories
+ * and umask of `p`, under the record's lock, and return those it had, whose
+ * count the caller drops (`fs_put`). */
+static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *was = p->fs;
+
+    p->fs = fs;
+    task_unlock(p, flags);
+    return was;
+}
+
 void proc_fs_put(process_t *p)
 {
-    struct fs_struct *fs = p->fs;
-
-    p->fs = NULL;
-    fs_put(fs);
+    fs_put(fs_exchange(p, NULL));
 }
 
 /**
@@ -2418,8 +2440,7 @@ static void exec_files(struct exec_state *s)
     }
     files_take(own);
     s->files = NULL;
-    proc_files_put(current_proc);
-    fd_table_join(own, current_proc);
+    files_replace(own);
 }
 
 /**
@@ -2509,9 +2530,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     k_memset(current_proc->debugreg, 0, sizeof(current_proc->debugreg));
     proc_work_set(current_proc, WORK_DEBUGREG);
 
-    current_proc->mm = s->mm;
-    current_proc->space_root = s->mm->space_root;
-    current_proc->page_dir = s->mm->dir;
+    (void)proc_set_mm(current_proc, s->mm);
     s->mm = NULL;
     switch_page_directory(current_proc->page_dir);
     mm_put(old);
@@ -2590,8 +2609,7 @@ int32_t proc_files_unshare(void)
     if (!own) {
         return -ENOMEM;
     }
-    proc_files_put(current_proc);
-    fd_table_join(own, current_proc);
+    files_replace(own);
     return 0;
 }
 
@@ -2618,10 +2636,8 @@ int32_t proc_fs_unshare(void)
     k_memcpy(own->cwd, was->cwd, sizeof(own->cwd));
     own->refs = 1;
     own->umask = was->umask;
-    current_proc->fs = own;
-    vfs_cwd_set(current_proc, was->cwd_mnt, was->cwd_node);
-    vfs_root_set(current_proc, was->root_mnt, was->root_node);
-    fs_put(was);
+    vfs_dirs_copy(own, was);
+    fs_put(fs_exchange(current_proc, own));
     return 0;
 }
 
@@ -3377,6 +3393,7 @@ static void fork_discard(process_t *child)
 static process_t *fork_build(process_t *parent, const struct fork_req *req, int32_t *error)
 {
     process_t *child;
+    struct mm *mm;
     uintptr_t child_kstack_base;
     int32_t rc;
 
@@ -3386,14 +3403,13 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
         return NULL;
     }
 
-    child->mm = fork_mm(parent->mm, req->flags);
-    if (!child->mm) {
+    mm = fork_mm(parent->mm, req->flags);
+    if (!mm) {
         free_process(child);
         *error = -ENOMEM;
         return NULL;
     }
-    child->space_root = child->mm->space_root;
-    child->page_dir = child->mm->dir;
+    (void)proc_set_mm(child, mm);
 
     child_kstack_base = kstack_alloc();
     if (!child_kstack_base) {

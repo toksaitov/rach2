@@ -782,6 +782,51 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
     }
 }
 
+struct mm *proc_get_mm(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    struct mm *mm = p->mm;
+
+    if (mm) {
+        mm_get(mm);
+    }
+    task_unlock(p, flags);
+    return mm;
+}
+
+struct mm *proc_hold_mm(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    struct mm *mm = p->mm;
+
+    if (mm) {
+        mm_hold(mm);
+    }
+    task_unlock(p, flags);
+    return mm;
+}
+
+int proc_dumpable(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    int yes = !p->mm || p->mm->dumpable == 1u;
+
+    task_unlock(p, flags);
+    return yes;
+}
+
+struct mm *proc_set_mm(struct process *p, struct mm *mm)
+{
+    uint32_t flags = task_lock(p);
+    struct mm *old = p->mm;
+
+    p->mm = mm;
+    p->space_root = mm ? mm->space_root : 0;
+    p->page_dir = mm ? mm->dir : NULL;
+    task_unlock(p, flags);
+    return old;
+}
+
 void mm_drop(struct process *p)
 {
     struct mm *mm = p->mm;
@@ -798,9 +843,7 @@ void mm_drop(struct process *p)
             p->tg->maxrss_kb = kb;
         }
     }
-    p->mm = NULL;
-    p->space_root = 0;
-    p->page_dir = NULL;
+    (void)proc_set_mm(p, NULL);
     if (p == current_proc) {
         switch_page_directory(_kernel_dir);
     }

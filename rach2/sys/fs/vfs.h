@@ -1550,6 +1550,9 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
 /** Give `child`, of fork, the root of `parent`. */
 void vfs_root_copy(struct process *child, const struct process *parent);
 struct fs_struct;
+/** Give `to`, which no record leads to yet and which has none, holds of its
+ * own on the working directory and the root of `from`. */
+void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from);
 /** Let go of the working directory's and the root's holds of `fs`, whose
  * last holder has let it go, so that no record leads to it. May sleep. */
 void vfs_dirs_put(struct fs_struct *fs);

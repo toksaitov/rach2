@@ -749,15 +749,15 @@ static void ap_sp_int(struct procfs_text *t, int v)
  * The address space's sizes and bounds are read without its regions' lock,
  * each word once, as Linux's `do_task_stat` reads the mm's counters and
  * bounds with no mmap_lock (fs/proc/array.c), so that a read never waits for
- * the process's own mmap or fault, and nothing here sleeps: the record and
- * its address space stay as they are for the read.
+ * the process's own mmap or fault. The address space is held for the read,
+ * as Linux's holds it (`get_task_mm`).
  */
 static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
 {
     uintptr_t vsize = 0, rss = 0, code[2] = {0, 0}, data[7] = {0, 0, 0, 0, 0, 0, 0}, stack = 0;
     int permitted = procfs_may_read_mem(p), running, sig, wchan, exit_signal, cpu, exit_code;
     uint64_t pending, shared, blocked, ignored = 0, caught = 0, rt_priority, policy;
-    struct mm *mm = p->mm;
+    struct mm *mm = proc_get_mm(p);
 
     signal_sets_of(p, &pending, &shared, &blocked);
     for (sig = 1; sig <= KSIG_MAX; sig++) {
@@ -790,6 +790,7 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
             data[6] = mm->env_end;
         }
     }
+    mm_put(mm);
     ap_sp_u64(t, (uint64_t)vsize);         /* 23 vsize */
     ap_sp_u64(t, (uint64_t)rss);           /* 24 rss */
     ap_sp_u64(t, (uint64_t)RLIM_INFINITY); /* 25 rsslim */
@@ -948,22 +949,40 @@ uint32_t procfs_task_links(int pid)
 int procfs_fd_count(int pid)
 {
     process_t *p = pid < 0 ? NULL : procfs_proc(pid);
+    fd_table_t *table;
     int fd, n = 0;
     uint32_t flags;
 
-    if (!p || !p->fds) {
-        return p ? 0 : -ENOENT;
+    if (!p) {
+        return -ENOENT;
     }
-    flags = fd_table_lock(p->fds);
-    for (fd = 0; fd < p->fds->cap; fd++) {
-        const fd_entry_t *e = fd_table_entry(p->fds, fd);
+    table = fd_table_lock_of(p, &flags);
+    if (!table) {
+        return 0;
+    }
+    for (fd = 0; fd < table->cap; fd++) {
+        const fd_entry_t *e = fd_table_entry(table, fd);
 
         if ((e->type != FD_TYPE_NONE || e->ofd != NULL) && !(e->flags & FD_FLAG_CLOSING)) {
             n++;
         }
     }
-    fd_table_unlock(p->fds, flags);
+    fd_table_unlock(table, flags);
     return n;
+}
+
+/** The entries of `p`'s descriptor table, FDSize of its status, or 0. */
+static uint32_t procfs_fd_size(const process_t *p)
+{
+    uint32_t flags, cap;
+    fd_table_t *table = fd_table_lock_of(p, &flags);
+
+    if (!table) {
+        return 0;
+    }
+    cap = (uint32_t)table->cap;
+    fd_table_unlock(table, flags);
+    return cap;
 }
 
 /** Apply the ptrace filesystem-credential check to an ordinary proc read. */
@@ -993,7 +1012,7 @@ static int procfs_may_trace(const process_t *p, int use_real)
     uid = use_real ? c->ruid : proc_fsuid(c);
     gid = use_real ? c->rgid : proc_fsgid(c);
     return uid == p->ruid && uid == p->euid && uid == p->suid && gid == p->rgid && gid == p->egid &&
-           gid == p->sgid && (!p->mm || p->mm->dumpable == 1u) && c->userns == p->userns &&
+           gid == p->sgid && proc_dumpable(p) && c->userns == p->userns &&
            !(cap_word(p, 0) & ~cap0) && !(cap_word(p, 1) & ~fs_access_caps(c, 1, use_real));
 }
 
@@ -1191,25 +1210,32 @@ int procfs_fd_dir_access(int kind, int pid, int want, int use_real)
 int procfs_exe_file(int pid, struct vfs_ref *out, int use_real)
 {
     process_t *p = procfs_proc(pid);
+    struct mm *mm = p ? proc_get_mm(p) : NULL;
+    int rc = 0;
 
-    if (!p || !p->mm || !p->mm->exe_file) {
-        return -ENOENT;
+    if (!mm || !mm->exe_file) {
+        rc = -ENOENT;
+    } else if (!procfs_may_trace(p, use_real)) {
+        rc = -EACCES;
+    } else {
+        out->mnt = mm->exe_file->vmnt;
+        out->node = mm->exe_file->vnode;
     }
-    if (!procfs_may_trace(p, use_real)) {
-        return -EACCES;
-    }
-    out->mnt = p->mm->exe_file->vmnt;
-    out->node = p->mm->exe_file->vnode;
-    return 0;
+    mm_put(mm);
+    return rc;
 }
 
 struct vfs_name *procfs_exe_entry(int pid, int use_real)
 {
     process_t *p = procfs_proc(pid);
+    struct mm *mm = p ? proc_get_mm(p) : NULL;
+    struct vfs_name *name = NULL;
 
-    return p && p->mm && p->mm->exe_file && procfs_may_trace(p, use_real)
-               ? vfs_name_ref(p->mm->exe_file->name)
-               : NULL;
+    if (mm && mm->exe_file && procfs_may_trace(p, use_real)) {
+        name = vfs_name_ref(mm->exe_file->name);
+    }
+    mm_put(mm);
+    return name;
 }
 
 /** The node of the program's file `ofd` describes when that is a file of
@@ -1375,9 +1401,9 @@ static int exe_put(char *buf, int cap, int n, const char *s)
 /**
  * The text of process `pid`'s /proc/<pid>/exe into `buf` of `cap` bytes, as
  * `procfs_readlink_exe` says, with " (deleted)" after the path of a file that
- * lost its name only when `mark` is set. The record of the address space is
- * held while its path is read, since reading the node may sleep in the page
- * cache while the process ends.
+ * lost its name only when `mark` is set. The address space is held while the
+ * path is read, and with it the program's file, since reading the node may
+ * sleep in the page cache while the process ends.
  */
 static int exe_text(int pid, char *buf, int cap, int mark)
 {
@@ -1388,20 +1414,21 @@ static int exe_text(int pid, char *buf, int cap, int mark)
     int err = 0;
     int n;
 
-    if (!p || !p->mm || (!p->mm->exe && !p->mm->exe_file)) {
+    mm = p ? proc_get_mm(p) : NULL;
+    if (!mm || (!mm->exe && !mm->exe_file)) {
+        mm_put(mm);
         return -ENOENT;
     }
     if (!procfs_may_read_mem(p)) {
+        mm_put(mm);
         return -EACCES;
     }
-    mm = p->mm;
-    mm_hold(mm);
     deleted = 0;
     if (cap > 0) {
         now = exe_file_path(mm->exe_file, &deleted, &err);
     }
     if (err != 0) {
-        mm_unhold(mm);
+        mm_put(mm);
         return err;
     }
     n = exe_put(buf, cap, 0, now ? now : mm->exe ? mm->exe : "");
@@ -1409,7 +1436,7 @@ static int exe_text(int pid, char *buf, int cap, int mark)
         n = exe_put(buf, cap, n, " (deleted)");
     }
     kfree(now);
-    mm_unhold(mm);
+    mm_put(mm);
     return n;
 }
 
@@ -1536,44 +1563,52 @@ int procfs_open_ns(int pid, int kind, int flags)
 int procfs_readlink_dir(int pid, int root, char *buf, int cap)
 {
     process_t *p = procfs_proc(pid);
+    struct vfs_ref dir;
+    char *path;
+    int rc;
 
-    if (!p || !p->fs) {
+    if (!p || proc_dir_of(p, root, &dir) != 0) {
         return -ENOENT;
     }
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
-    if (root && p->fs->root_mnt) {
-        char *path = kmalloc(VFS_PATH_MAX);
-        int rc;
-
-        if (!path) {
-            return -ENOMEM;
-        }
-        vfs_ns_lock(p->fs->root_mnt);
-        rc = vfs_node_path(p->fs->root_mnt, p->fs->root_node, path, VFS_PATH_MAX);
-        vfs_ns_unlock(p->fs->root_mnt);
-        if (rc == 0) {
-            exe_relative(path);
-            rc = exe_put(buf, cap, 0, path);
-        }
-        kfree(path);
-        return rc;
+    if (!root) {
+        return proc_cwd_of(p, buf, cap);
     }
-    return exe_put(buf, cap, 0, root ? "/" : proc_cwd(p));
+    if (!dir.mnt) {
+        return exe_put(buf, cap, 0, "/");
+    }
+    path = kmalloc(VFS_PATH_MAX);
+    if (!path) {
+        return -ENOMEM;
+    }
+    rc = vfs_enter(dir.mnt);
+    if (rc == 0) {
+        vfs_ref_hold(&dir);
+        vfs_ns_lock(dir.mnt);
+        rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
+        vfs_ns_unlock(dir.mnt);
+        vfs_ref_release(&dir);
+    }
+    if (rc == 0) {
+        exe_relative(path);
+        rc = exe_put(buf, cap, 0, path);
+    }
+    kfree(path);
+    return rc;
 }
 
 /** The working directory of `p` for a jump through its cwd link: 0 with its
  * mount and node in `out`, as a walk goes on from a held directory of any
- * type, or the length of its path in `buf` for one with no mount. */
-static int procfs_cwd_target(process_t *p, struct vfs_ref *out, char *buf, int cap)
+ * type; the length of its path in `buf` for one with no mount; or -ENOENT
+ * when `p` has none. */
+static int procfs_cwd_target(const process_t *p, struct vfs_ref *out, char *buf, int cap)
 {
-    if (!p->fs->cwd_mnt) {
-        return exe_put(buf, cap, 0, proc_cwd(p));
+    if (proc_dir_of(p, 0, out) != 0) {
+        return -ENOENT;
     }
-    out->mnt = p->fs->cwd_mnt;
-    out->node = p->fs->cwd_node;
-    return 0;
+    return out->mnt ? 0 : proc_cwd_of(p, buf, cap);
 }
 
 /** Name a synthetic directory after releasing the descriptor table lock. */
@@ -1629,21 +1664,25 @@ int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, i
     int pid = procfs_resolve_id(vp);
     process_t *p = pid < 0 ? NULL : procfs_proc(pid);
     const fd_entry_t *e;
+    fd_table_t *table;
     struct synth_dir sd;
     uint32_t flags;
     int rc;
 
     out->mnt = NULL;
-    if (!p || !p->fs || !p->fds) {
+    if (!p) {
         return -ENOENT;
     }
     if (!procfs_may_trace(p, use_real)) {
         return -EACCES;
     }
     if (vp->kind == VNODE_PROC_ROOT) {
-        out->mnt = p->fs->root_mnt ? p->fs->root_mnt : vfs_root_mount();
-        out->node = p->fs->root_mnt ? p->fs->root_node : out->mnt->root;
-        return 0;
+        rc = proc_dir_of(p, 1, out);
+        if (rc == 0 && !out->mnt) {
+            out->mnt = vfs_root_mount();
+            out->node = out->mnt->root;
+        }
+        return rc;
     }
     if (vp->kind == VNODE_PROC_CWD) {
         return procfs_cwd_target(p, out, buf, cap);
@@ -1651,10 +1690,13 @@ int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, i
     if (vp->procfd < 0) {
         return -ENOENT;
     }
-    flags = fd_table_lock(p->fds);
-    e = vp->procfd < p->fds->cap ? fd_table_entry(p->fds, vp->procfd) : NULL;
+    table = fd_table_lock_of(p, &flags);
+    if (!table) {
+        return -ENOENT;
+    }
+    e = vp->procfd < table->cap ? fd_table_entry(table, vp->procfd) : NULL;
     rc = procfs_fd_target(e, out, &sd);
-    fd_table_unlock(p->fds, flags);
+    fd_table_unlock(table, flags);
     if (rc == 1) {
         return procfs_dir_target(&sd, out->mnt, buf, cap);
     }
@@ -1744,7 +1786,6 @@ static int fd_mount_taken(const struct vfs_mount *mnt, int how)
 static int fd_ref_in(const process_t *owner, int procfd, struct vfs_ref *out, char *path, int how,
                      struct fd_kept **kept)
 {
-    fd_table_t *fds = owner->fds;
     int mount = how != PROCFS_FD_DIR;
     struct open_file *file;
     struct fd_kept *k;
@@ -1752,7 +1793,7 @@ static int fd_ref_in(const process_t *owner, int procfd, struct vfs_ref *out, ch
     int rc;
 
     *kept = NULL;
-    k = fd_keep(fds, procfd, &fd, &rc);
+    k = fd_keep(owner, procfd, &fd, &rc);
     if (!k) {
         return rc;
     }
@@ -1789,7 +1830,7 @@ int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int h
     int rc;
 
     *kept = NULL;
-    if (!p || !p->fds || vp->procfd < 0) {
+    if (!p || vp->procfd < 0) {
         return -ENOENT;
     }
     if (!procfs_may_trace(p, 0)) {
@@ -1860,7 +1901,7 @@ static void ap_memory(struct procfs_text *t, struct mm *mm, uintptr_t start, uin
  *
  * The address space and its bounds are read from `p` once, before the first
  * read, which may sleep, and one count of that address space is held across
- * every read: an exec meanwhile replaces `p->mm`, and a reap frees `p`.
+ * every read: an exec meanwhile gives `p` another, and a reap frees `p`.
  */
 static int procfs_gen_cmdline(struct procfs_text *t, int pid)
 {
@@ -1871,7 +1912,7 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
     if (!p) {
         return -ENOENT;
     }
-    mm = p->mm;
+    mm = proc_get_mm(p);
     if (mm && mm->arg_end > mm->arg_start) {
         uintptr_t start = mm->arg_start;
         uintptr_t end = mm->arg_end;
@@ -1879,7 +1920,6 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
         uintptr_t env_end = mm->env_end;
         char last = '\0';
 
-        mm_get(mm);
         if (paging_access(mm, end - 1, &last, 1, PAGING_ACCESS_KILLABLE) != 0 || last == '\0') {
             ap_memory(t, mm, start, end, 0);
         } else {
@@ -1894,6 +1934,7 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
         mm_put(mm);
         return t->len;
     }
+    mm_put(mm);
     for (i = 0; i < (int)sizeof(p->comm) && p->comm[i]; i++) {
         ap_ch(t, p->comm[i]);
     }
@@ -1910,6 +1951,7 @@ static int procfs_gen_cmdline(struct procfs_text *t, int pid)
 static int procfs_gen_auxv(struct procfs_text *t, int pid)
 {
     process_t *p = procfs_proc(pid);
+    struct mm *mm;
     uint32_t word, pair, i;
 
     if (!p) {
@@ -1918,15 +1960,16 @@ static int procfs_gen_auxv(struct procfs_text *t, int pid)
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
-    if (!p->mm) {
+    mm = proc_get_mm(p);
+    if (!mm) {
         return t->len;
     }
-    word = (uint32_t)sizeof(p->mm->auxv[0]);
-    if (p->mm->compat) {
+    word = (uint32_t)sizeof(mm->auxv[0]);
+    if (mm->compat) {
         word = 4u;
     }
-    for (pair = 0; (pair + 1u) * 2u * word <= sizeof(p->mm->auxv); pair++) {
-        const uint8_t *at = (const uint8_t *)p->mm->auxv + pair * 2u * word;
+    for (pair = 0; (pair + 1u) * 2u * word <= sizeof(mm->auxv); pair++) {
+        const uint8_t *at = (const uint8_t *)mm->auxv + pair * 2u * word;
         uint8_t type = 0;
 
         for (i = 0; i < 2u * word; i++) {
@@ -1937,6 +1980,7 @@ static int procfs_gen_auxv(struct procfs_text *t, int pid)
             break;
         }
     }
+    mm_put(mm);
     return t->len;
 }
 
@@ -2528,11 +2572,11 @@ static char *maps_exe_name(struct open_file *file, const char *recorded)
  * reading, with " (deleted)" from d_path once the file is unlinked
  * (fs/proc/task_mmu.c:258-268, fs/d_path.c:286-287). The caller looks the
  * process up again afterwards and frees `mn` with `maps_names_free`.
- * A user's count of the address space, taken while it has a user, is held
- * in `mn` from before the first path is built, which may sleep, to
- * `maps_names_free`, so that the regions and the program's files stay while
- * the target ends meanwhile, as Linux's m_start takes mm_users only while it
- * is not 0 (fs/proc/task_mmu.c); `mn` is empty for one with no user left.
+ * A user's count of the address space (`proc_get_mm`) is held in `mn` from
+ * before the first path is built, which may sleep, to `maps_names_free`, so
+ * that the regions and the program's files stay while the target ends or
+ * runs another program meanwhile; the caller shows that address space, as
+ * Linux shows the one the open of the file judged (fs/proc/task_mmu.c).
  * The regions' lock is waited for as Linux's m_start waits for it, with
  * `mmap_read_lock_killable`: 0, or -EINTR when SIGKILL ended a wait, with
  * what `mn` holds still the caller's to free.
@@ -2545,11 +2589,8 @@ static int procfs_maps_names(int pid, struct maps_names *mn)
     uint32_t n = 0, i;
 
     k_memset(mn, 0, sizeof(*mn));
-    if (!p || !p->mm || !procfs_may_read_mem(p)) {
-        return 0;
-    }
-    mm = p->mm;
-    if (!mm_get_live(mm)) {
+    mm = p && procfs_may_read_mem(p) ? proc_get_mm(p) : NULL;
+    if (!mm) {
         return 0;
     }
     mn->mm = mm;
@@ -2728,11 +2769,11 @@ static int procfs_gen_maps(struct procfs_text *t, int pid)
     rc = procfs_maps_names(pid, &names);
     p = procfs_proc(pid);
     rc = rc < 0 ? rc : !p ? -ENOENT : !procfs_may_read_mem(p) ? -EACCES : t->len;
-    if (rc < 0 || !p->mm) {
+    mm = names.mm;
+    if (rc < 0 || !mm) {
         maps_names_free(&names);
         return rc;
     }
-    mm = p->mm;
     if (mm_read_begin_killable(mm) != 0) {
         maps_names_free(&names);
         return -EINTR;
@@ -2880,11 +2921,11 @@ static int procfs_gen_smaps(struct procfs_text *t, int pid)
     rc = procfs_maps_names(pid, &names);
     p = procfs_proc(pid);
     rc = rc < 0 ? rc : !p ? -ENOENT : !procfs_may_read_mem(p) ? -EACCES : t->len;
-    if (rc < 0 || !p->mm) {
+    mm = names.mm;
+    if (rc < 0 || !mm) {
         maps_names_free(&names);
         return rc;
     }
-    mm = p->mm;
     if (mm_read_begin_killable(mm) != 0) {
         maps_names_free(&names);
         return -EINTR;
@@ -3029,11 +3070,11 @@ static int procfs_gen_numa_maps(struct procfs_text *t, int pid)
     rc = procfs_maps_names(pid, &names);
     p = procfs_proc(pid);
     rc = rc < 0 ? rc : !p ? -ENOENT : !procfs_may_read_mem(p) ? -EACCES : t->len;
-    if (rc < 0 || !p->mm) {
+    mm = names.mm;
+    if (rc < 0 || !mm) {
         maps_names_free(&names);
         return rc;
     }
-    mm = p->mm;
     proc_ref_get(p);
     if (mm_read_begin_killable(mm) != 0) {
         proc_ref_put(p);
@@ -3372,29 +3413,30 @@ static void procfs_status_rest(struct procfs_text *t, const process_t *p)
  *
  * The memory sizes are the address space's counters, read without its
  * regions' lock, as Linux's task_mem reads them (fs/proc/task_mmu.c), so
- * that a read never waits for the process's own mmap or fault. Nothing here
- * sleeps, so the record and its address space stay as they are for the
- * read.
+ * that a read never waits for the process's own mmap or fault. The address
+ * space is held for the read, as Linux's proc_pid_status holds it.
  */
 static int procfs_gen_status(struct procfs_text *t, int pid)
 {
     process_t *p = procfs_proc(pid);
     struct mm *mm;
+    int umask;
     uint32_t i;
 
     if (!p) {
         return -ENOENT;
     }
-    mm = p->mm;
+    mm = proc_get_mm(p);
     ap_str(t, "Name:\t");
     for (i = 0; i < sizeof(p->comm) && p->comm[i]; i++) {
         ap_ch(t, p->comm[i]);
     }
-    if (p->fs) {
+    umask = proc_umask_of(p);
+    if (umask >= 0) {
         ap_str(t, "\nUmask:\t0");
-        ap_ch(t, (char)('0' + ((p->fs->umask >> 6) & 7u)));
-        ap_ch(t, (char)('0' + ((p->fs->umask >> 3) & 7u)));
-        ap_ch(t, (char)('0' + (p->fs->umask & 7u)));
+        ap_ch(t, (char)('0' + ((umask >> 6) & 7)));
+        ap_ch(t, (char)('0' + ((umask >> 3) & 7)));
+        ap_ch(t, (char)('0' + (umask & 7)));
     }
     ap_str(t, "\nState:\t");
     ap_str(t, p->state == PROC_ZOMBIE    ? "Z (zombie)"
@@ -3413,7 +3455,7 @@ static int procfs_gen_status(struct procfs_text *t, int pid)
     ap_ch(t, '\n');
     ap_cred_ids(t, p);
     ap_str(t, "FDSize:\t");
-    ap_u32(t, (uint32_t)fd_table_cap(p->fds));
+    ap_u32(t, procfs_fd_size(p));
     ap_str(t, "\nGroups:\t");
     for (i = 0; i < p->ngroups; i++) {
         ap_u32(t, gid_seen(p->groups[i]));
@@ -3429,6 +3471,7 @@ static int procfs_gen_status(struct procfs_text *t, int pid)
     if (mm) {
         procfs_status_memory(t, mm);
     }
+    mm_put(mm);
     procfs_status_rest(t, p);
     return t->len;
 }
@@ -3446,7 +3489,7 @@ static int procfs_gen_statm(struct procfs_text *t, int pid)
     if (!p) {
         return -ENOENT;
     }
-    mm = p->mm;
+    mm = proc_get_mm(p);
     if (!mm) {
         ap_str(t, "0 0 0 0 0 0 0\n");
         return t->len;
@@ -3461,6 +3504,7 @@ static int procfs_gen_statm(struct procfs_text *t, int pid)
                  mm_bytes(mm, VM_STACK)) /
                     PAGE_SIZE);
     ap_str(t, " 0\n");
+    mm_put(mm);
     return t->len;
 }
 
@@ -3956,7 +4000,7 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
     procfs_text_init(t);
 
     p = get_process((uint32_t)pid);
-    if (!p || p->state == PROC_UNUSED || fd_peek_hold(p->fds, fd, &copy) != 0) {
+    if (!p || p->state == PROC_UNUSED || fd_peek_hold(p, fd, &copy) != 0) {
         return -ENOENT;
     }
 
@@ -5632,11 +5676,9 @@ static char *mount_root_path(const process_t *p)
         return NULL;
     }
     prefix[0] = '\0';
-    if (!p || !p->fs || !p->fs->root_mnt) {
+    if (!p || proc_dir_of(p, 1, &root) != 0 || !root.mnt) {
         return prefix;
     }
-    root.mnt = p->fs->root_mnt;
-    root.node = p->fs->root_node;
     if (root.node == root.mnt->root) {
         k_strncpy(prefix, root.mnt->covered_path, VFS_COVERED_PATH_MAX);
         rc = 0;
@@ -5685,19 +5727,20 @@ static void mount_view_free(struct mount_view *v)
 static int mount_view_new(const process_t *p, struct mount_view **out)
 {
     struct mount_view *v;
+    struct vfs_ref root;
 
-    if (!p || !p->fs) {
+    if (!p || proc_dir_of(p, 1, &root) != 0) {
         return -EINVAL;
     }
     v = kzalloc(sizeof(*v));
     if (!v) {
         return -ENOMEM;
     }
-    v->ns = mntns_get(proc_mntns(p));
+    v->ns = (struct mntns *)ns_of(p, NS_MNT);
     v->seen = v->ns->changes;
-    v->root = p->fs->root_mnt ? p->fs->root_mnt : vfs_root_mount();
+    v->root = root.mnt ? root.mnt : vfs_root_mount();
     vfs_desc_open(v->root);
-    if (p->fs->root_mnt && p->fs->root_node != p->fs->root_mnt->root) {
+    if (root.mnt && root.node != root.mnt->root) {
         v->prefix = mount_root_path(p);
         if (!v->prefix) {
             mount_view_free(v);
@@ -9641,11 +9684,11 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
     if (!p) {
         return -ESRCH;
     }
-    mm = p->mm;
+    mm = proc_get_mm(p);
     if (!mm || mm->arg_end <= mm->arg_start) {
+        mm_put(mm);
         return procfs_read(e, buf, count);
     }
-    mm_get(mm);
     if (!cmdline_whole(mm, &start, &end)) {
         mm_put(mm);
         return procfs_read(e, buf, count);
@@ -10239,21 +10282,22 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
 {
     process_t *p = get_process((uint32_t)pid);
     struct procfs_file *f;
+    struct mm *mm;
     fd_entry_t *e;
     int acc = flags & 3;
     int fd;
 
-    if (!p || !p->mm) {
+    mm = p ? proc_hold_mm(p) : NULL;
+    if (!mm) {
         return -ENOENT;
     }
-    if (acc == 3 || (flags & 0100 /* O_CREAT */)) {
-        return -EACCES;
-    }
-    if (!procfs_may_read_mem(p)) {
+    if (acc == 3 || (flags & 0100 /* O_CREAT */) || !procfs_may_read_mem(p)) {
+        mm_unhold(mm);
         return -EACCES;
     }
     f = kzalloc(sizeof(*f));
     if (!f) {
+        mm_unhold(mm);
         return -ENOMEM;
     }
     f->origin_pid = pid;
@@ -10261,11 +10305,11 @@ static int procfs_open_mem(const struct vpath *vp, int pid, int flags)
     f->origin_task = vp->tid != 0 ? procfs_resolve_pid(vp->pid, vp->view.pidns_ino) : 0;
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
+        mm_unhold(mm);
         kfree(f);
         return fd;
     }
-    mm_hold(p->mm);
-    f->mm = p->mm;
+    f->mm = mm;
     e = fd_slot(current_proc->fds, fd);
     e->type = FD_TYPE_PROC;
     e->node = NULL;
@@ -10337,13 +10381,18 @@ static int procfs_gen_audio(struct procfs_text *t)
 int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
 {
     process_t *p = procfs_proc(pid);
+    uint32_t flags;
+    int own;
 
     if (!p) {
         return -ENOENT;
     }
     *uid = 0;
     *gid = 0;
-    if (mode == 0040555u || (p->mm && p->mm->dumpable == 1u)) {
+    flags = task_lock(p);
+    own = p->mm && p->mm->dumpable == 1u;
+    task_unlock(p, flags);
+    if (mode == 0040555u || own) {
         *uid = p->euid;
         *gid = p->egid;
     }
@@ -10500,7 +10549,7 @@ int procfs_fd_link_mode(int pid, int fd, uint32_t *mode)
     process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
     fd_entry_t copy;
 
-    if (!p || p->state == PROC_UNUSED || !p->fds || fd_peek(p->fds, fd, &copy, 0) != 0) {
+    if (!p || p->state == PROC_UNUSED || fd_peek(p, fd, &copy, 0) != 0) {
         return -ENOENT;
     }
     *mode = 0120000u;
@@ -13215,7 +13264,7 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
     void *vm;
 #endif
 
-    if (!p || p->state == PROC_UNUSED || fd_peek_hold(p->fds, fd, &copy) != 0) {
+    if (!p || p->state == PROC_UNUSED || fd_peek_hold(p, fd, &copy) != 0) {
         return -ENOENT;
     }
     if (is_dma_buf_file(e)) {
@@ -13676,10 +13725,7 @@ static int procfs_open_strings(struct procfs_file *f, const struct vpath *vp, in
     if (!procfs_may_read_mem(p)) {
         return -EACCES;
     }
-    if (p->mm) {
-        f->mm = p->mm;
-        mm_hold(f->mm);
-    }
+    f->mm = proc_hold_mm(p);
     return 0;
 }
 

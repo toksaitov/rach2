@@ -714,7 +714,7 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
     if (!group_privileged(current_proc->tg, NULL) &&
         (current_proc->ruid != t->ruid || current_proc->ruid != t->euid ||
          current_proc->ruid != t->suid || current_proc->rgid != t->rgid ||
-         current_proc->rgid != t->egid || current_proc->rgid != t->sgid || !t->mm->dumpable ||
+         current_proc->rgid != t->egid || current_proc->rgid != t->sgid || !proc_dumpable(t) ||
          !proc_caps_cover(current_proc, t, 0))) {
         return -EPERM;
     }
@@ -809,8 +809,9 @@ static void ptrace_unfreeze(process_t *t)
  * PTRACE_PEEKTEXT and friends: read the `len` bytes at `addr` of the stopped
  * thread `t`'s memory into `word`, or with `write` write them there: a word
  * of the caller's ABI, 4 bytes for an i386 tracer on x86-64, forced as
- * Linux's ptrace_access_vm forces it (`paging_access`). The frozen thread
- * keeps its address space through page faults under the regions' lock.
+ * Linux's ptrace_access_vm forces it (`paging_access`). The address space is
+ * held meanwhile (`proc_get_mm`), as Linux's holds it, since a SIGKILL ends
+ * the frozen thread while a page is read in.
  *
  * A caller without CAP_SYS_PTRACE (`proc_capable`) gets -EIO, as from
  * Linux's `ptrace_access_vm`, for an address space that is not dumpable:
@@ -820,13 +821,15 @@ static void ptrace_unfreeze(process_t *t)
  */
 static int32_t tracee_memory(process_t *t, uintptr_t addr, void *word, uint32_t len, int write)
 {
-    struct mm *mm = t->mm;
+    struct mm *mm = proc_get_mm(t);
+    int32_t rc = -EIO;
 
-    if (!mm || (!proc_capable(current_proc, CAP_SYS_PTRACE) && !mm->dumpable)) {
-        return -EIO;
+    if (mm && (proc_capable(current_proc, CAP_SYS_PTRACE) || mm->dumpable)) {
+        rc = paging_access(mm, addr, word, len,
+                           PAGING_ACCESS_FORCE | (write ? PAGING_ACCESS_WRITE : 0));
     }
-    return paging_access(mm, addr, word, len,
-                         PAGING_ACCESS_FORCE | (write ? PAGING_ACCESS_WRITE : 0));
+    mm_put(mm);
+    return rc;
 }
 
 /** PTRACE_GETSIGINFO and PTRACE_SETSIGINFO: the siginfo of the frozen stop

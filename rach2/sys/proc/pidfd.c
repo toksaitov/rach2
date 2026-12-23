@@ -375,8 +375,8 @@ static int may_take_fds(const process_t *t)
     }
     return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
            current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+           current_proc->rgid == t->egid && current_proc->rgid == t->sgid && proc_dumpable(t) &&
+           proc_caps_cover(current_proc, t, 0);
 }
 
 long sys_pidfd_getfd(struct isr_params *params)
@@ -401,11 +401,8 @@ long sys_pidfd_getfd(struct isr_params *params)
     if (!may_take_fds(t)) {
         return -EPERM;
     }
-    if (!t->fds) {
-        return -ESRCH;
-    }
-    if (fd_peek(t->fds, targetfd, &src, 0) != 0) {
-        return -EBADF;
+    if (fd_peek(t, targetfd, &src, 0) != 0) {
+        return t->fds ? -EBADF : -ESRCH;
     }
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {
@@ -413,7 +410,7 @@ long sys_pidfd_getfd(struct isr_params *params)
     }
     /* The descriptor is taken again, with its description, under its
      * table's lock, since its owner may have closed it meanwhile. */
-    if (!t->fds || fd_peek(t->fds, targetfd, &src, FD_PEEK_REF) != 0) {
+    if (fd_peek(t, targetfd, &src, FD_PEEK_REF) != 0) {
         fd_free(current_proc->fds, fd);
         return t->fds ? -EBADF : -ESRCH;
     }

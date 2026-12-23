@@ -555,10 +555,16 @@ int32_t epoll_target(const fd_entry_t *e, int tfd, uint32_t toff, const struct o
     return 0;
 }
 
-/** A copy of descriptor `fd` with a hold, as syscall_fs.c's, counted. */
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
 {
-    if (fd_peek(table, fd, out, FD_PEEK_REF) != 0) {
+    return !p->mm || p->mm->dumpable == 1u;
+}
+
+/** A copy of descriptor `fd` with a hold, as syscall_fs.c's, counted. */
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
+{
+    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
         return -EBADF;
     }
     epoll_holds++;

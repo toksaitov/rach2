@@ -410,6 +410,50 @@ void proc_cwd_read(const struct process *p, char *out)
     spin_unlock_irqrestore(&p->fs->lock, flags);
 }
 
+int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return fs ? 0 : -ENOENT;
+}
+
+int proc_cwd_of(const struct process *p, char *buf, int cap)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+    const char *cwd;
+    int n = fs ? 0 : -ENOENT;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        cwd = fs->cwd_long ? fs->cwd_long : fs->cwd;
+        while (n < cap && cwd[n]) {
+            buf[n] = cwd[n];
+            n++;
+        }
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return n;
+}
+
+int proc_umask_of(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    int mask = p->fs ? (int)p->fs->umask : -1;
+
+    task_unlock(p, flags);
+    return mask;
+}
+
 /**
  * Store the working directory's path: in the record when it fits `cwd`,
  * which almost every path does, and in a string from the heap when it is

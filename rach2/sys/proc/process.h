@@ -1120,11 +1120,9 @@ struct process {
      * whose count is 0 is being freed, and no lookup takes it. */
     volatile unsigned int refs;
     struct rcu_head rcu;
-    /* The timer that ends this thread's timed wait, in the tree of the
-     * processor it blocked on, and whether it was started for the wait and not
-     * stopped since (`proc_timer_update`); under the run queues' lock. */
-    struct hrtimer sleep_timer;
-    int sleep_timed;
+    /* The record's lock (`task_lock`), over the pointers `mm`, with
+     * `space_root` and `page_dir`, `fds`, `fs` and `nsset`. */
+    struct spinlock alloc_lock;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are
@@ -1138,6 +1136,30 @@ struct process {
 };
 
 typedef struct process process_t;
+
+/**
+ * Take the record's lock of `p`, with interrupts off, and return the flags
+ * for `task_unlock`. It guards the pointers from the record to what the
+ * thread shares with others: its address space, descriptor table,
+ * directories and set of namespaces, as Linux's task_lock guards them
+ * (include/linux/sched/task.h). Whoever changes one takes it, the thread
+ * itself too, and drops the old object's count after it has let the lock go,
+ * since the last put may sleep. The thread reads its own pointers without
+ * it. Any other reader takes it, and what it goes on to use without the lock
+ * it counts under it (`proc_get_mm`). It is taken inside the process list's
+ * lock and outside a descriptor table's and a `fs_struct`'s (the lock order
+ * in Readme.md).
+ */
+static __inline__ uint32_t task_lock(const process_t *p)
+{
+    return spin_lock_irqsave(&((process_t *)(uintptr_t)p)->alloc_lock);
+}
+
+/** Give back the record's lock of `p`, with the flags `task_lock` gave. */
+static __inline__ void task_unlock(const process_t *p, uint32_t flags)
+{
+    spin_unlock_irqrestore(&((process_t *)(uintptr_t)p)->alloc_lock, flags);
+}
 
 /* `in_syscall` in a system call's body, from the dispatcher's entry to its
  * exit (`_syscall_handler`); other work that a timer must not preempt sets

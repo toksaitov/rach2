@@ -11838,6 +11838,28 @@ void vfs_root_copy(struct process *child, const struct process *parent)
     vfs_root_set(child, parent->fs->root_mnt, parent->fs->root_node);
 }
 
+/** Take one more hold on the directory `node` of `mnt`, for another
+ * `fs_struct`; a NULL `mnt` holds nothing. */
+static void hold_copy(struct vfs_mount *mnt, void *node)
+{
+    if (mnt) {
+        if (mnt->type->ops->hold) {
+            mnt->type->ops->hold(mount_base(mnt), node);
+        }
+        vfs_mount_get(mnt);
+    }
+}
+
+void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from)
+{
+    hold_copy(from->cwd_mnt, from->cwd_node);
+    to->cwd_mnt = from->cwd_mnt;
+    to->cwd_node = from->cwd_node;
+    hold_copy(from->root_mnt, from->root_node);
+    to->root_mnt = from->root_mnt;
+    to->root_node = from->root_node;
+}
+
 void vfs_dirs_put(struct fs_struct *fs)
 {
     hold_release(fs->cwd_mnt, fs->cwd_node);

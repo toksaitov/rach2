@@ -80,8 +80,8 @@ static int may_inspect(const process_t *t)
     }
     return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
            current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+           current_proc->rgid == t->egid && current_proc->rgid == t->sgid && proc_dumpable(t) &&
+           proc_caps_cover(current_proc, t, 0);
 }
 
 /** The open file of descriptor `idx` of `t`, or NULL for none, copied
@@ -90,7 +90,7 @@ static const struct open_file *file_of(const process_t *t, uintptr_t idx)
 {
     fd_entry_t e;
 
-    if (idx > 0x7FFFFFFFu || fd_peek(t->fds, (int)idx, &e, 0) != 0) {
+    if (idx > 0x7FFFFFFFu || fd_peek(t, (int)idx, &e, 0) != 0) {
         return NULL;
     }
     return e.ofd;
@@ -116,7 +116,7 @@ static long kcmp_epoll_target(const process_t *t1, const process_t *t2, uintptr_
     if (!f1) {
         return -EBADF;
     }
-    if (slot.efd > 0x7FFFFFFFu || fd_peek_hold(t2->fds, (int)slot.efd, &ep) != 0) {
+    if (slot.efd > 0x7FFFFFFFu || fd_peek_hold(t2, (int)slot.efd, &ep) != 0) {
         return -EBADF;
     }
     rc = epoll_target(&ep, (int)slot.tfd, slot.toff, &target);

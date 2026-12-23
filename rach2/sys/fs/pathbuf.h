@@ -114,6 +114,26 @@ const char *proc_cwd(const struct process *p);
  * lock of `p`'s `fs_struct`, for a caller without the big lock. */
 void proc_cwd_read(const struct process *p, char *out);
 
+struct vfs_ref;
+/**
+ * The root directory of `p`, any thread, or its working directory with
+ * `root` 0, into `*out`, read under the locks of its record (`task_lock`)
+ * and of its `fs_struct`: 0, with a NULL mount for the root of the mount
+ * table and for a working directory with a path alone; or -ENOENT for a
+ * thread that has none any more. The node is not held: it stays while the
+ * caller, which holds the big lock that every change of a directory takes,
+ * does not sleep.
+ */
+int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
+
+/** Copy the path of the working directory of `p`, any thread, into `buf`,
+ * as far as `cap` bytes allow and with no NUL: the bytes copied, or
+ * -ENOENT. */
+int proc_cwd_of(const struct process *p, char *buf, int cap);
+
+/** The file-creation mask of `p`, any thread, or -1 when it has none. */
+int proc_umask_of(const struct process *p);
+
 /**
  * Make `path` the working directory's path: 0, `-ENAMETOOLONG` past
  * `VFS_PATH_MAX`, or `-ENOMEM`, when the old path is kept. `path` may be the
