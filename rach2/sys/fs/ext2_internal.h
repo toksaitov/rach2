@@ -482,14 +482,17 @@ struct ext2_turn {
     uint64_t dirtied;
 };
 
-/* A directory whose name the medium may lack: `ino`, made or since renamed in
- * directory `dir` on a mount that writes back, by an entry in the cache block
- * `blk`, in place at the mark `at` (`bcache_marks`), or ~0 until it is
- * written. See `path_commit`. */
+/* A directory of which the medium may lack a change, on a mount that writes
+ * back. Its name: `ino`, made or since renamed in directory `dir` by an entry
+ * in the cache block `blk`, in place at the mark `at` (`bcache_marks`), or ~0
+ * until it is written, and 0 for a directory with its name on the medium (see
+ * `path_commit`). And the names removed from it that are kept back, all in
+ * its cache block `cut`, the last at the mark `cut_at`, ~0 while one is being
+ * removed and 0 for none (see `removal_keep`). */
 struct ext2_newdir {
     struct ext2_newdir *next;
-    uint32_t ino, dir, blk;
-    uint64_t at;
+    uint32_t ino, dir, blk, cut;
+    uint64_t at, cut_at;
 };
 
 /* The chains of a mount's new directories, a power of two, and how many it
@@ -623,11 +626,13 @@ struct ext2_mount {
      * directory not here has its whole path on the medium. `newdir_sweep` is
      * the count at which an added one has those on the medium dropped
      * (`newdirs_sweep`). `linked_at` is the mark at which the last `link` to
-     * a file with a name was in place. All four under `newdir_lock`, a
-     * spinlock, under which nothing calls the cache or the heap. */
+     * a file with a name was in place, and `removed_at` that at which the last
+     * removal kept back was, 0 once all are written
+     * (`ext2_removals_commit`). All five under `newdir_lock`, a spinlock,
+     * under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
-    uint64_t linked_at;
+    uint64_t linked_at, removed_at;
     struct spinlock newdir_lock;
     /* The renames of directories begun and ended, under `newdir_lock`: a path
      * a node keeps holds while no such rename has begun or ended since. */
@@ -813,6 +818,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+int ext2_removals_commit(struct ext2_mount *em);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
 int ext2_em_write_out(struct vfs_mount *mnt);

@@ -9,6 +9,7 @@
 #define EXT2_NEWNAME_ROWS_H_
 
 static unsigned char *newname_before; /* the medium when a capture began */
+static int newname_stops; /* judge what a stop of the kernel leaves, no cut of the power */
 
 /* What e2fsck may repair after a cut: the counts and bitmaps, and an inode
  * without a name, which a make leaves whose inode is written first and a
@@ -17,6 +18,14 @@ static const char *const newname_findings[] = {
     "Free inodes count wrong",  "Free blocks count wrong",  "Directories count wrong",
     "Block bitmap differences", "Inode bitmap differences", "Inode # ref count is",
     "Unattached inode",         "Unconnected directory",    "'..' in ...",
+};
+
+/* What a stop leaves beside them: a file whose names are gone and whose
+ * pointers are cleared, `i_blocks` not lowered yet. */
+static const char *const newname_stop_findings[] = {
+    "Free inodes count wrong",  "Free blocks count wrong",  "Directories count wrong",
+    "Block bitmap differences", "Inode bitmap differences", "Inode # ref count is",
+    "Unattached inode",         "Inode #, i_blocks is",
 };
 
 /** The files' contents: 'a' and up by number. */
@@ -104,7 +113,11 @@ static int newname_state_ok(const unsigned char *m, int (*named)(void))
         fclose(f);
     }
     ok = ok && fsck_judged(path) >= 0 &&
-         findings_among(newname_findings, sizeof(newname_findings) / sizeof(newname_findings[0]));
+         (newname_stops
+              ? findings_among(newname_stop_findings,
+                               sizeof(newname_stop_findings) / sizeof(newname_stop_findings[0]))
+              : findings_among(newname_findings,
+                               sizeof(newname_findings) / sizeof(newname_findings[0])));
     if (ok) {
         use_image(path, wbytes);
         ok = mount_ro() == 0 && named();
@@ -117,7 +130,9 @@ static int newname_state_ok(const unsigned char *m, int (*named)(void))
  * End a row's capture and judge what a power cut could have left, as
  * `media_publication_ok` takes a disk with a volatile cache: between two
  * flushes each write alone on the medium, and the newest one, two and so on
- * up to all of them. The row's volume is unmounted first.
+ * up to all of them; or, with `newname_stops`, the writes up to each in turn,
+ * as a stop of the kernel leaves a disk that keeps its power. The row's volume
+ * is unmounted first.
  */
 static void newname_judge(int (*named)(void), const char *what)
 {
@@ -132,7 +147,12 @@ static void newname_judge(int (*named)(void), const char *what)
     if (ok) {
         __builtin_memcpy(durable, newname_before, bytes);
     }
-    for (i = 0; ok && i <= flush_n; i++) {
+    for (k = 0; ok && newname_stops && k < end; k++) {
+        newname_put(durable, k);
+        ok = newname_state_ok(durable, named);
+        states++;
+    }
+    for (i = 0; ok && !newname_stops && i <= flush_n; i++) {
         end = i < flush_n && flush_log[i] < wlog_n ? flush_log[i] : wlog_n;
         for (k = begin; ok && k < end; k++) {
             __builtin_memcpy(trial, durable, bytes);
