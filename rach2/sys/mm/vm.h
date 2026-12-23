@@ -348,9 +348,14 @@ typedef struct vma {
      * force (`page_private`) gives it one before a change of its protection,
      * and both clear this. A split keeps it, and a merge when both had it. */
     uint8_t vacant;
+    uint8_t height;                    /* subtree height, a leaf's is 1 */
     struct vma *left, *right, *parent; /* AVL tree links */
     struct vma *prev, *next;           /* address order; next also links spare nodes */
-    unsigned int height;               /* subtree height, a leaf's is 1 */
+    /* The largest hole below a region of this subtree, in bytes: a region's
+     * hole goes down to the end of the region before it, the first one's to
+     * address 0. `vm_find_free` skips a subtree by it, as Linux's searches
+     * did by rb_subtree_gap and do by the gaps of a maple node. */
+    uintptr_t gap;
 } vma_t;
 
 struct vm_chunk;
@@ -406,9 +411,6 @@ typedef struct vm_space {
     /* The last anonymous identity `vm_anon_prepare` gave, which a fork's
      * copy carries on from; identities are compared within one space. */
     uint32_t anon_last;
-    /* Gap search proof: above gap_top, no hole fits gap_len in [gap_lo,gap_hi).
-     * A zero gap_len is invalid; removing coverage clears it. */
-    uintptr_t gap_top, gap_len, gap_lo, gap_hi;
 } vm_space_t;
 
 /* kernel.randomize_va_space, read at each exec (`exec_layout`): 0 places a
@@ -420,7 +422,7 @@ typedef struct vm_space {
  * 0), and there a value written changes no address. */
 extern int randomize_va_space;
 
-/** Gap candidates examined since boot, modulo 2^32, under the big lock. */
+/** Regions looked at by searches for a free range since boot, modulo 2^32. */
 uint32_t vm_gap_steps(void);
 
 /* vm.max_map_count: the regions a process may hold, VMA_LIMIT at boot. A
@@ -734,12 +736,13 @@ int vm_reserve(vm_space_t *vm, uint32_t n);
 
 /** The start of the highest free range of `len` bytes inside [lo, hi), or 0
  * when there is none. */
-uintptr_t vm_find_free(vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t hi);
+uintptr_t vm_find_free(const vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t hi);
 
 /** Find a mapping below `base` in [lo, hi), then search the whole range
  * from low addresses when the top-down search has no room. Returns 0 when
  * no gap holds `len` bytes. The caller holds the address space stable. */
-uintptr_t vm_find_mmap(vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t base, uintptr_t hi);
+uintptr_t vm_find_mmap(const vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t base,
+                       uintptr_t hi);
 
 /** Bytes of [start, end) that regions cover. */
 uintptr_t vm_covered(const vm_space_t *vm, uintptr_t start, uintptr_t end);
