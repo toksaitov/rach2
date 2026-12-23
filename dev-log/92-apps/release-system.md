@@ -433,7 +433,7 @@ On 2026-12-24 `run.sh` ran once in the UEFI guest, from the ninth install's end,
 
 ## The eleventh install
 
-Task 6900 built the system of 216144a3e, the closed head of `later/eleventh`, with the tenth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's alone, but for one sentence of `nix/Readme.md` in it, which gives the system a path of its own.
+Task 6900 built the system of 216144a3e, the closed head of `later/eleventh`, with the tenth install as what it replaces. The LENOVO runs it since 04:02 on 24 December 2026 (UTC+6); the record is [2026-12-24-eleventh.md](../fixups/2026-12-24-eleventh.md). Its changes are the kernel's alone, but for one sentence of `nix/Readme.md` in it, which gives the system a path of its own.
 
 | | |
 |---|---|
