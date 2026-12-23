@@ -2933,7 +2933,11 @@ static int range_ready(struct mm *mm, uintptr_t start, uintptr_t end, int write)
  * takes a page away or takes a right from it, an unmap, a protection
  * change, a move or a device's or a truncation's revocation, is made under
  * it (`unmap_user_range`, `paging_protect_range`, `paging_move_range`),
- * though the rest of the change of the regions is not.
+ * though the rest of the change of the regions is not. A fork's copy takes
+ * the right to write away without the big lock, but begins only once the
+ * forking thread, under the big lock, has the regions' lock to write: a
+ * step that began before that has ended, and a check made after it answers
+ * 0 until the copy is over.
  */
 int vm_resident(uintptr_t addr, uintptr_t len, int write)
 {
@@ -7139,13 +7143,23 @@ static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e
  * yet. A translation of a page made read-only may serve stores until the
  * flush, as the paragraph above says; no other space has such a page but
  * the child's, which does not run.
+ *
+ * The big lock is let go for the walk (`bkl_pause`), since the regions' lock
+ * keeps the parent, nothing else reaches the child, and what both take of,
+ * frames, records of the reverse map, swap slots and counts, has locks of
+ * its own. A thread that stores into the parent's pages with no fault
+ * expected, under the big lock from the check that found them writable to
+ * the store (`vm_resident`, `vm_prefault_range`), does not meet the walk:
+ * the check takes the regions' lock to read, and the caller has held the big
+ * lock since it got that lock to write, so the store was made before the
+ * walk began, or the check waits or fails until the walk has ended.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
 {
     page_dir_t *parent_dir = from->dir;
     const vma_t *region;
     struct flush_batch b;
-    int rc = 0;
+    int depth = bkl_pause(), rc = 0;
 #if MMU_HUGE
     struct huge_chunk c;
 #endif
@@ -7189,6 +7203,7 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
         }
     }
     batch_flush(&b);
+    bkl_resume(depth);
     return rc;
 }
 
