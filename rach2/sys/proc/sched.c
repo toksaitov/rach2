@@ -1951,6 +1951,16 @@ void sched_wake_stopped(process_t *p)
     }
 }
 
+void sched_set_special_state(proc_state_t state)
+{
+    process_t *self = current_proc;
+    uint32_t flags = spin_lock_irqsave(&self->pi_lock);
+
+    self->state = state;
+    spin_unlock_irqrestore(&self->pi_lock, flags);
+    sched_mb();
+}
+
 uint32_t sched_lock_take(void)
 {
     return spin_lock_irqsave(&sched_lock);

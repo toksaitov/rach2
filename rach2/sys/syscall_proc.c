@@ -7002,7 +7002,7 @@ static void sig_park(void)
     uint32_t flags = sig_irq_save();
 
     for (;;) {
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         if (!current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
             (current_proc->ptrace & PT_TRACED)) {
             break;

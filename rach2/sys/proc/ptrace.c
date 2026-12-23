@@ -152,7 +152,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     self->ptrace_signo = 0;
     self->ptrace_reported = 0;
     self->ptrace_status = status;
-    sched_set_current_state(PROC_STOPPED);
+    sched_set_special_state(PROC_STOPPED);
     signal_state_unlock(flags);
     k_memset(&chld, 0, sizeof(chld));
     chld.code = CLD_TRAPPED;
@@ -171,7 +171,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
             signal_state_unlock(flags);
             break;
         }
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         signal_state_unlock(flags);
         schedule();
         if (current_proc->state == PROC_STOPPED) {

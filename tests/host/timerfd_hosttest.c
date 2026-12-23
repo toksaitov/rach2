@@ -304,6 +304,13 @@ void wq_each_waiter(wait_queue_t *wq, void (*fn)(struct process *p, uint64_t arg
     }
 }
 
+/** End the current thread, which is `model_thread` in the rows of a thread's
+ * end; the model has no wakes that could come late. */
+void sched_set_special_state(proc_state_t state)
+{
+    model_thread->state = state;
+}
+
 /** Take the run queues' lock: the interrupt state before. */
 uint32_t sched_lock_take(void)
 {
