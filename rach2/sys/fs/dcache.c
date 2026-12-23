@@ -16,7 +16,7 @@
 #include "../proc/process.h"
 
 #define DCACHE_BUCKETS        4096u /* a power of two, half of DCACHE_LEAST */
-#define DCACHE_PAGES          8u    /* the heap's pages for each name kept */
+#define DCACHE_PAGES          2u    /* the heap's pages for each name kept */
 #define DCACHE_FORGETS        256u  /* the entries one hold of the lock forgets */
 #define DCACHE_SECOND_CHANCES 16u
 

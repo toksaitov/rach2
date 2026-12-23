@@ -56,13 +56,15 @@ struct walk_seen;
 /* The bounds of the number of names kept, which grows with the machine's
  * memory. */
 #define DCACHE_LEAST 8192u
-#define DCACHE_MOST  65536u
+#define DCACHE_MOST  262144u
 
 /**
  * Size the cache for a kernel heap of `heap_pages` pages: a name for each
- * eight of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
- * 1152 bytes of the heap with the inode it holds, so a full cache is some 3.5
- * parts in 100 of the region. Called once, before the first lookup; without
+ * two of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
+ * 1152 bytes of the heap with the inode it holds, so a full cache is some 14
+ * parts in 100 of the region. A desktop's programs name some 50,000 files, and
+ * a cache with room for fewer keeps none of those a start asks for in turn.
+ * Called once, before the first lookup; without
  * memory for the tables the cache stays at DCACHE_LEAST.
  */
 void dcache_init(uint32_t heap_pages);
