@@ -85,8 +85,9 @@ int syscall_entry_locked(const isr_params_t *params);
  * `ip_loop_drain_from` set), as Linux's sender runs the softirq it raised: the
  * drain runs over what the call put on the backlog before the program runs
  * again, unless its budgets end it first (`ip_loop_drain_from`), which
- * leaves the rest marked. It takes `net_lock` and no big lock, so the return
- * waits for no other processor's call. Interrupts are off.
+ * leaves the rest marked. While another processor drains, the return waits
+ * for it to deliver what is there. It takes `net_lock` and no big lock, so the
+ * return waits for no other processor's call. Interrupts are off.
  */
 void syscall_loop_drain(void);
 

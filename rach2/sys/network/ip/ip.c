@@ -581,7 +581,12 @@ static uint32_t loop_peak;
 
 /* Nonzero while a processor runs `ip_loop_drain_from`, which lets `net_lock`
  * go between two datagrams. */
-static int loop_draining;
+static volatile int loop_draining;
+/* The datagrams put on the backlog and the ones delivered from it since boot,
+ * modulo 2^32, changed under `net_lock`: a datagram has been delivered once
+ * `loop_out` has reached what `loop_in` was after it was put. */
+static uint32_t loop_in;
+static volatile uint32_t loop_out;
 
 /* What delivers a datagram that no thread's return, idle wait or network
  * timer has by the next tick. */
@@ -664,6 +669,7 @@ static void loop_append(struct loop_dgram *d)
         loop_first = d;
     }
     loop_last = d;
+    loop_in++;
     loop_qlen++;
     loop_ask_drain();
     if (loop_qlen + loop_proc > loop_peak) {
@@ -1580,6 +1586,7 @@ static void loop_deliver(unsigned cpu, int from)
         loop_last = 0;
     }
     loop_proc--;
+    loop_out++;
     kfree(d);
     loop_softnet[cpu].processed++;
     if (from >= 0 && from < 3) {
@@ -1622,6 +1629,37 @@ static int loop_poll(unsigned cpu, int from, int quota, struct timer_watch *watc
 }
 
 /**
+ * Begin a drain for `from`: 1 once this processor has the backlog to deliver, 0
+ * when it is empty or another processor drains it. A thread's return waits for
+ * the other until that one has delivered all that was put before the wait
+ * began, and has the backlog itself when the other gives it up sooner: a
+ * thread that reads what it sent itself finds it then, as on Linux, whose
+ * softirq runs on the sender's own processor. The wait is as long as the
+ * other's budgets at most and answers what other processors ask, as a
+ * spinlock's does, since interrupts are off.
+ */
+static int loop_drain_begin(int from)
+{
+    uint32_t flags = net_lock(), until = loop_in;
+    int got;
+
+    while (loop_draining && from == IP_LOOP_FROM_CALL && (int32_t)(until - loop_out) > 0) {
+        net_unlock(flags);
+        while (loop_draining && (int32_t)(until - loop_out) > 0) {
+            smp_service();
+            arch_relax();
+        }
+        flags = net_lock();
+    }
+    got = !loop_draining && loop_first;
+    if (got) {
+        loop_draining = 1;
+    }
+    net_unlock(flags);
+    return got;
+}
+
+/**
  * Each caller has interrupts off and has left any `net_lock` bracket of its
  * own, so every delivery finds the stack at rest, as a card's interrupt
  * does. A delivery may itself send onto the backlog (an acknowledgement, an
@@ -1649,23 +1687,21 @@ static int loop_poll(unsigned cpu, int from, int quota, struct timer_watch *watc
  *
  * One processor drains at a time, so that the datagrams of a connection stay
  * in order. The one that drains sees the backlog empty and gives the drain up
- * in one bracket, so whoever puts a datagram there and is refused the drain
- * has it delivered by the other, or by whom that one leaves it to.
+ * in one bracket, so a timer or an idle wait that is refused the drain leaves
+ * what is there to the other, or to whom that one leaves it, and a thread's
+ * return waits for its own (`loop_drain_begin`).
  */
 int ip_loop_drain_from(int from)
 {
     int budget = netdev_budget, spent;
     uint32_t usecs = netdev_budget_usecs < 0 ? 0u : (uint32_t)netdev_budget_usecs;
-    uint32_t flags = net_lock();
+    uint32_t flags;
     struct timer_watch watch;
     unsigned cpu = arch_cpu_id();
 
-    if (loop_draining || !loop_first) {
-        net_unlock(flags);
+    if (!loop_drain_begin(from)) {
         return 0;
     }
-    loop_draining = 1;
-    net_unlock(flags);
     timer_watch_start(&watch);
     for (;;) {
         budget -= loop_poll(cpu, from, LOOP_WEIGHT, &watch);
