@@ -1,6 +1,6 @@
 # The copy of an address space and its end
 
-94-5.1 of [plan.md](plan.md): the copying of page tables in `fork` and the freeing of a dead address space without the big lock. Written on 23 December 2026 on `later/address-spaces`, 93fa60430, with `later/process-list` 166e20382 merged in, and not installed. The programs are in `address-spaces/`.
+94-5.1 of [plan.md](plan.md): the copying of page tables in `fork` and the freeing of a dead address space without the big lock. Written on 23 December 2026 on `later/address-spaces`, f3b6918a8, with `later/process-list` 166e20382 merged in, and not installed. The programs are in `address-spaces/`.
 
 * **Both ran whole under the big lock.** A fork of a program with 64 MiB of small pages held it for 0.9 ms, and the child's end for 0.5 ms more. It was let go for a moment after each page table when another processor asked.
 * **Neither needs it.** The parent's regions' lock keeps the parent's tables still, and nothing else reaches the child's, nor those of a space that nobody uses any more.
@@ -52,9 +52,9 @@ Both read the directory and then took the regions' lock, and only the big lock k
 | | The copy without it (`paging_fork_copy`) | 20974f834 |
 | | References, records of the reverse map and counts for 16 pages at a time, in place of three locks for each page | d35d0cf50 |
 | | A cache line for each of the reverse map's 64 locks of chains | e7602edd4 |
-| 2 | Reclaim and the walks of an object's spaces hold the space they find, and its end takes the directory away under the regions' lock held to write, as `exit_mmap` frees the tables. The end takes the big lock itself for the ranges of drivers and the files alone, so an `mm_put` may begin with it or without it | 93fa60430 |
+| 2 | Reclaim and the walks of an object's spaces hold the space they find, and its end takes the directory away under the regions' lock held to write, as `exit_mmap` frees the tables. The end takes the big lock itself for the ranges of drivers and the files alone, so an `mm_put` may begin with it or without it. The counts of the pages are cleared after the directory is gone, since reclaim could take a page between the two and count it below zero, as the second reader found | 93fa60430, f3b6918a8 |
 | 3 | A copy to a program's page that ends short in place of a check beforehand, as Linux's `copy_page_to_iter` with faults off: ext2's reads (94-4), the sockets, whose `recv_lock` sleeps, so that their copy may simply fault, as Linux's `tcp_recvmsg` does (94-7). `vm_resident` goes, and with it the last need of `unmap_user_range`, `paging_protect_range` and `paging_move_range` for the big lock | with 94-4 and 94-7 |
-| 4 | The rest of `fork_mm`: the regions' copy (`vm_copy`) and the lists of the files it joins | with 94-5.3 |
+| 4 | The rest of `fork_mm`: the regions' copy (`vm_copy`) and the lists of the files it joins. The child's regions' lock must then be held to write from the first page on, as `dup_mmap` takes it inside the parent's: today reclaim leaves the child's pages alone because it finds no region for them until `vm_copy`, which builds the tree of the regions under the big lock | with 94-5.3 |
 | 5 | The list of the spaces that keep a program's file (`exe_list`), for which each end still takes the big lock, by a lock of its own; the close of the file comes with 94-6 | open |
 
 ## What it gives
@@ -93,6 +93,7 @@ Each once, in guests in memory.
 * **A store with no fault expected beside a fork.** `fork-recv.c`: two threads receive from a TCP connection while a third forks, with a wait of 300 us in the kernel between the check and the store, and a line for each store that faults. A kernel whose check does not try the regions' lock: 319 such stores in 620 forks. The branch: none in 642.
 * **Every other change beside a fork.** `forkyieldmusl`, all three kinds, with a wait of 2 ms after each page table: 62 cases, `munmap`, `mremap`, `mprotect`, a truncation, a pin, stores of the program and by `process_vm_writev`, an exit, an `exec`, the memory's take-back and `swapoff` among them. In all but 3 of the 496 rounds the change began inside the fork. The kind `out` has some 580 of the program's 4,096 pages in a swap area at the fork. All pass. On i686 the kind `small` passes on the kernel as built.
 * **An end beside who finds the space.** `end-reclaim.c`: programs that map a file and end without a pause, in a group too small for the file, while another process syncs it, with waits that make them meet. A kernel whose walk takes a user's count, as before, stops at the first wait for a space that is ending. With the repair reclaim met 778 spaces that had ended under its look and the walk waited 5 times for one that was ending; every page was right. Without reclaim's hold nothing broke either, since the end still takes the big lock for its files before its record goes. The hold is there for the day it does not.
+* **Reclaim beside the end of a space,** `end-reclaim.c` on a kernel that checks the counts and waits 400 us before the directory goes: with the counts cleared before it panics at once ("a resident count goes below zero"), with them cleared after it 1,180 programs end and every page is right.
 * **The lock checker** has nothing to report under `spaces.c`, `fork-recv.c` and `end-reclaim.c`.
 * **The host test of the processors** has a row for `bkl_pause` and passes. The other host tests that include these files link and were not run.
 
