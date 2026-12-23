@@ -2422,9 +2422,7 @@ static void collapse_dots(char *path)
             break;
         }
         comp = p;
-        while (*p && *p != '/') {
-            p++;
-        }
+        p += k_part_len(p);
         clen = (int)(p - comp);
         if (clen == 1 && comp[0] == '.') {
             continue;
@@ -2464,9 +2462,7 @@ int canonicalize_abs(char *path)
             break;
         }
         comp = p;
-        while (*p && *p != '/') {
-            p++;
-        }
+        p += k_part_len(p);
         clen = (int)(p - comp);
 
         if (clen == 1 && comp[0] == '.') {
