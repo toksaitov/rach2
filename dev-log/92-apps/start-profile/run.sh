@@ -154,6 +154,8 @@ if [ "$(uname -s)" = Linux ] && [ ! -e /sys/kernel/debug/bkl ] && [ ! -x kprof ]
 fi
 alone || { echo "start: somebody is signed in" >&2; exit 1; }
 systemctl is-system-running --wait > /dev/null
+# On Linux the counters' device is a module.
+[ "$mode" != counters ] || [ -e /dev/cpu/0/msr ] || modprobe msr || exit 1
 trap 'sh desk.sh down; [ ! -e $lock ] || echo 0 > $lock' EXIT
 trap 'exit 130' INT TERM HUP
 sh desk.sh up || exit 1
