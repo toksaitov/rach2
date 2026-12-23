@@ -16,7 +16,6 @@
 
 #include "../cmdline.h"
 #include "../idle_timer.h"
-#include "../input.h"
 #include "../irq.h"
 #include "../klog.h"
 #include "../lib/kirq.h"
@@ -287,20 +286,17 @@ static uint32_t rest_since;
 static int rest_reached;
 
 /* Whether an interrupt or a request announces all that can happen next in
- * the stack, by the last pass (`usb_announced`), and the LEDs that pass
- * showed on the keyboards. While `usb_quiet` is set the thread sleeps with no
- * deadline and the timer looks (`usb_poll`); it is cleared as a pass
- * begins. */
+ * the stack, by the last pass (`usb_announced`). While it is set the thread
+ * sleeps with no deadline and the timer looks (`usb_poll`); it is cleared as a
+ * pass begins. */
 static volatile int usb_quiet;
-static volatile uint32_t rest_leds;
 
 /* Set when a pass found events at rest that no interrupt had announced, and
  * cleared by the next interrupt. */
 static volatile int usb_missed;
 
 /** A value that changes whenever something moves on a controller after which
- * the stack may wait by the clock (`xhci_activity`), and with the LEDs the
- * keyboards are to show, in the low three bits, which the step sends. */
+ * the stack may wait by the clock (`xhci_activity`). */
 static uint32_t usb_activity(void)
 {
     uint32_t count = 0;
@@ -309,7 +305,7 @@ static uint32_t usb_activity(void)
     for (n = 0; n < xhci_controllers(); n++) {
         count += xhci_activity(xhci_controller(n));
     }
-    return (count << 3) | (input_leds() & 7u);
+    return count;
 }
 
 /** Note at the end of a pass what has moved. */
@@ -491,12 +487,12 @@ void usb_call_end(void)
  * advance every controller's clock and drain its event ring, and step the
  * devices, which hands the completions the drains queued to the core and its
  * class drivers. The caller holds `usb_pass_mutex`, holds no other lock and
- * has interrupts on, and they stay on: a spinlock's hold, or a report on its
- * way into the input layer, alone turns them off.
+ * has interrupts on, and they stay on: a spinlock's hold alone turns them off.
  *
- * A pass takes the big lock only for a call into the input layer or a class
- * driver of `usb_class_drivers` (`usb_call_begin`), so a stick or a hub is
- * served however long another processor holds it.
+ * A pass takes the big lock only for a call of a class driver of
+ * `usb_class_drivers` and to add an input device or take one away
+ * (`usb_call_begin`), so a stick, a hub, a keyboard or a mouse is served
+ * however long another processor holds it.
  *
  * A pass that took events no interrupt was raised for counts as a fallback:
  * none asked for the pass, no acknowledgement waited for its drains, and none
@@ -550,7 +546,6 @@ static void usb_pass(void)
         }
     }
     rest_note();
-    rest_leds = rest_activity & 7u;
     usb_quiet = usb_announced();
     end = timer_now_us();
     pump_passes++;
@@ -964,10 +959,6 @@ void usb_poll(void)
     if (!usb_up || !usb_threaded || usb_work || !usb_quiet) {
         return;
     }
-    if ((input_leds() & 7u) != rest_leds) {
-        usb_ask(0, 0);
-        return;
-    }
     if (now / IDLE_LOOK_TICKS == look_turn) {
         return;
     }
@@ -1011,8 +1002,7 @@ void usb_stop(void)
  * look and not from this question, which each idle entry asks: a processor that
  * wakes more often than it looks would otherwise put the look off for ever.
  * While the thread polls or has work, which it does without the timer, the
- * answer is IDLE_LOOK_TICKS. A keyboard's LEDs that differ from those shown,
- * which no interrupt announces, ask for a look at once.
+ * answer is IDLE_LOOK_TICKS.
  */
 uint32_t usb_idle_ticks(void)
 {
@@ -1027,7 +1017,7 @@ uint32_t usb_idle_ticks(void)
     if (!usb_quiet || usb_work) {
         return IDLE_LOOK_TICKS;
     }
-    if ((input_leds() & 7u) != rest_leds || now / IDLE_LOOK_TICKS != look_turn) {
+    if (now / IDLE_LOOK_TICKS != look_turn) {
         return 1;
     }
     return IDLE_LOOK_TICKS - now % IDLE_LOOK_TICKS;
