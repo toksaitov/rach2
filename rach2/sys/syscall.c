@@ -3451,7 +3451,7 @@ long sys_sysinfo(isr_params_t *params)
  * The address, its argument, becomes `clear_child_tid`, which the thread's
  * end clears and wakes as a futex when another process shares the address
  * space (`proc_thread_gone`). The id is the thread's, as the caller's pid
- * namespace sees it (`pid_seen`).
+ * namespace sees it (`pid_seen_of`).
  */
 long sys_set_tid_address(isr_params_t *params)
 {
@@ -3459,7 +3459,7 @@ long sys_set_tid_address(isr_params_t *params)
         return -ESRCH;
     }
     current_proc->clear_child_tid = SC_ARG(params, 0);
-    return (int32_t)pid_seen(current_proc->pid);
+    return (int32_t)pid_seen_of(current_proc);
 }
 
 /*
@@ -4096,7 +4096,8 @@ static void syscall_mm_unlock(void)
  * Mark the calls that read the caller's own identity to run without the big
  * lock, native and i386, as Linux's read the task's own fields and its
  * credentials under RCU: getpid, gettid, getppid and getpgrp read the
- * thread's record; getuid, geteuid, getgid, getegid, getresuid, getresgid
+ * thread's record, and set_tid_address writes a word of it that the thread
+ * alone reads; getuid, geteuid, getgid, getegid, getresuid, getresgid
  * and getgroups its credentials, which only the thread itself changes
  * (`sys_setuid` and the rest change `current_proc` alone); getpgid and
  * getsid the caller's group or session for a pid of 0. Each word is read
@@ -4114,9 +4115,9 @@ static void syscall_mm_unlock(void)
 static void syscall_ids_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp, sys_getpgid,
-        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,  sys_getegid,
-        sys_getresuid, sys_getresgid, sys_getgroups,
+        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp,         sys_getpgid,
+        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,          sys_getegid,
+        sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address,
     };
     uint32_t i;
 
