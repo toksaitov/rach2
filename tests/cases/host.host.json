@@ -352,7 +352,7 @@
         },
         {
           "assertion_id": "drm_vblank",
-          "checks": "tests/host/drm_vblank_hosttest.c checks vblank counts, WAIT_VBLANK, the CRTC sequence ioctls, the off-delay, event order, in-fences of sw_sync that signal late, out-fences, connector forcing, the EDID override and CRC entries against a timer-driven fake driver under ASan and UBSan",
+          "checks": "tests/host/drm_vblank_hosttest.c checks vblank counts, WAIT_VBLANK, the CRTC sequence ioctls, the off-delay, the interrupt that goes off at the first vblank nobody holds, event order, in-fences of sw_sync that signal late, out-fences, connector forcing, the EDID override and CRC entries against a timer-driven fake driver under ASan and UBSan",
           "source": "scenario"
         },
         {
