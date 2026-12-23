@@ -167,7 +167,7 @@ The table in `rach2/sys/proc/Readme.md` stands, with the big lock as its row 2 u
 
 ## Interfaces fixed before parallel work
 
-* Processes: `proc_get_mm`, `proc_get_files` and `proc_get_fs` give a held object or NULL, under the record's lock, as `get_task_mm` does; nobody reads the fields of another process without them (94-2).
+* Processes: `proc_get_mm` gives another process's address space held, or NULL, under the record's lock, as `get_task_mm` does; `fd_table_lock_of` gives its descriptor table locked, and `fd_peek` a copy of one descriptor; `proc_dir_of` and `proc_cwd_of` read its directories, and `ns_of` gives a namespace held. Nobody reads these fields of another process without them (94-2).
 * Inodes in memory: `ext2_node_for` returns a held node, and needs no lock of its caller (94-2). The walk's use of it is #6899's.
 * A mount's writers: `mnt_want_write` and `mnt_drop_write`, taken before the directory's lock (94-3).
 * Sockets: `sock_lock` and `sock_unlock` for a call, and the queue for what arrives meanwhile (94-7).
@@ -208,8 +208,10 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 ### 94-2 Who holds what (fault 2; 3 tasks; waits for nothing)
 
 1. ext2's inodes in memory: a lock for the table, a lock and a count for each inode, and the states of one that is being read or freed, for which others wait. Done, 5d841ab72 on `later/ext2-inodes`. Its races found two older faults, both repaired there: a `mkdir`, a `syncfs` and a remount to read-only could wait for each other for ever, and a pass that wrote a mapped file's pages did not hold the file, so that on a full volume a removed file kept its blocks.
-2. Atomic counts of address spaces, descriptor tables, directories, namespaces and filters; the record's lock over the pointers to them.
+2. Atomic counts of address spaces, descriptor tables, directories, namespaces and filters; the record's lock over the pointers to them. Done, 9c1f8bf21 on `later/held-counts`. The filters follow Linux and take the signal state's lock. The writers and every reader of one other process are converted. No call leaves the big lock here, since a call that looks at another process also judges its rights, which 94-2.3 gives their lock. In place of that step a test kernel had a call of its own, without the big lock, that took what the records of running, starting and ending threads lead to; it found a descriptor table freed under its reader, repaired there, and after that nothing wrong in 16 million takes each of address spaces, tables and directories, 80 million of namespaces and 2 million of descriptors. An older fault went with it: a `process_madvise` with two buffers or more went on in a freed address space when its target ended meanwhile.
 3. The list of processes under `tasklist_lock` or RCU in all 94 walks, those that sleep holding the process they stand on; rights in a record of their own.
+
+Left for later steps, valid until then only under the big lock: the walks over all processes that read an address space or a table, among them those of reclaim, the choice of a process to end for want of memory and the unmount (94-2.3); the node that `proc_dir_of`, `procfs_link_target` and `procfs_exe_file` lend a walk through `/proc/PID/cwd`, `root` and `exe` (94-4 and 94-5.3); and the network namespace `net_ns_named` lends (94-7).
 
 ### 94-3 The passes (fault 5; 2 tasks; waits for nothing)
 
