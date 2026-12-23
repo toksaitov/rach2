@@ -1091,12 +1091,21 @@ const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 }
 
 /** No fixture name is a mount point. */
-struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {
     (void)mnt;
     (void)node;
     (void)name;
-    return NULL;
+    return 0;
+}
+
+/** No name enters a nameless mount. */
+int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
+{
+    (void)mnt;
+    (void)node;
+    (void)name;
+    return 0;
 }
 
 /** No fixture directory is a process's root. */

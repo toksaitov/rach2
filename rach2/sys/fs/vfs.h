@@ -2418,15 +2418,23 @@ int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
 int vfs_statfs(struct vfs_mount *mnt, struct vfs_statfs *st);
 
 /**
- * The mount at `name` inside directory `node` of `mnt`, or NULL: a nameless
- * mount entered by that name, or a mount over the node the name reaches,
- * a mount still being made included. Look up the node only if a child
- * mount can cover it. This is how a namespace change sees a
- * mount point the type's own lookup cannot know: mkdir answers EEXIST for
- * it, unlink and rmdir and rename answer EBUSY, and a directory cannot be
- * removed or renamed while a constructor sleeps over it.
+ * Whether the caller sees a mount at `name` inside directory `node` of
+ * `mnt`: a nameless mount entered by that name, or a mount over the node the
+ * name reaches, a mount still being made included. The node is looked up
+ * only if a child mount can cover it. This is how a namespace change sees a
+ * mount point the type's own lookup cannot know: unlink, rmdir and rename
+ * answer EBUSY for it, and a directory cannot be removed or renamed while a
+ * constructor sleeps over it. A caller that holds the lock of the node at
+ * the name keeps a mount from coming over it (`vfs_cover_lock`). Needs the
+ * big lock only where the type's `lookup` and `put` do. May sleep.
  */
-struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
+
+/** Whether the caller sees a nameless mount entered by `name` from `node`
+ * of `mnt`, which mkdir and the other calls that make a name answer EEXIST
+ * for. A mount over a node needs no look from them, since the name of that
+ * node exists. Needs no big lock. */
+int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name);
 
 /**
  * Whether the node at `name` inside directory `node` of `mnt` is a
