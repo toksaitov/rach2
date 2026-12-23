@@ -2033,6 +2033,13 @@ static void nohz_accounting(void)
     sched_account_tick(0, 0);
     CHECK(this_cpu()->idle_ticks == 474 && this_cpu()->accounted_ns == 3032000000,
           "a stopped span ends at the edge of its own period, not of a tick");
+    /* The third processor's edges come 250 us after the common ones: a wake
+     * at 3016.1 ms is before its fourth since 3004.25 ms. */
+    cpu_table[2].accounted_ns = 3004250000;
+    clock_ns = 3016100000u;
+    CHECK(sched_edge_ticks(&cpu_table[2], (int64_t)clock_ns, 1) == 2 &&
+              sched_edge_ticks(&cpu_table[2], (int64_t)clock_ns + 200000, 1) == 3,
+          "a stopped span ends at the processor's own edge");
     this_cpu()->tick_stopped = 0;
     this_cpu()->idle_wait = 0;
     load_tick = 6000u - LOAD_FREQ;

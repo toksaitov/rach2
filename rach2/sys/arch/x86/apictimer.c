@@ -76,8 +76,8 @@ struct hr_state {
 #define HR_SLACK_NS 62500u
 
 /* The ticks a processor may fall behind and keep its tick's phase; past
- * them, as after a virtual machine stood still, its tick starts again a
- * common tick edge. */
+ * them, as after a virtual machine stood still, its tick starts again at the
+ * next (`hr_next_tick`). */
 #define HR_BEHIND_MAX (TICK_HZ * 4u)
 
 /* The timer's interrupts in a row that end past the next expiry before
@@ -235,13 +235,14 @@ void apic_timer_start(uint32_t counts, uint32_t hz)
     lapic_timer_set(APIC_TIMER_VECTOR, 1, 0, counts);
 }
 
-/** Return the first monotonic scheduler edge strictly after `now`,
- * a nonnegative nanosecond time. Every CPU uses this common tick phase. */
+/** Return this processor's first tick strictly after `now`, a nonnegative
+ * nanosecond time: a common edge of the monotonic clock's ticks and the
+ * processor's own `TIMER_TICK_SKEW` past it. */
 static int64_t hr_next_tick(int64_t now)
 {
     uint64_t rem;
 
-    (void)tick_div64((uint64_t)now, TICK_NS, &rem);
+    (void)tick_div64((uint64_t)now + TICK_NS - TIMER_TICK_SKEW(arch_cpu_id()), TICK_NS, &rem);
     return now + TICK_NS - (int64_t)rem;
 }
 
@@ -253,7 +254,7 @@ static int64_t hr_next_tick(int64_t now)
  * is short of it, since an interrupt up to HR_SLACK_NS early is that tick.
  * Only the ticks the clock has passed are skipped: the allowance for an
  * early interrupt moves no tick still to come. A processor more than
- * four seconds behind resumes at the next common scheduler edge.
+ * four seconds behind resumes at its next tick after the clock.
  */
 static void hr_forward(struct hr_state *c, int64_t now)
 {
@@ -372,7 +373,7 @@ static void hr_program(struct hr_state *c, int64_t now, int idle_commit)
     }
 }
 
-/** Start one-shot mode on the common monotonic scheduler phase. A
+/** Start one-shot mode on the processor's phase (`hr_next_tick`). A
  * pending periodic tick uses the preceding edge and is served once by the
  * entry. The pending bit is sampled between clock readings, taking the
  * first close pair or the closest available. IRQs are off; return the last

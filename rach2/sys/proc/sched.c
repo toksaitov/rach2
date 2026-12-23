@@ -2218,7 +2218,8 @@ static int sched_prepare_old(process_t *old, struct percpu *cpu, int me)
 
 /**
  * Give the whole ticks from `cpu`'s count to the last edge of a scheduler
- * period of `period` ticks at or before `now`. Linux charges a stopped
+ * period of `period` ticks at or before `now`, on the processor's own phase
+ * (`TIMER_TICK_SKEW`). Linux charges a stopped
  * tick's idle span by the jiffies it crossed (tick_nohz_account_idle_time,
  * kernel/time/tick-sched.c:1395-1415), and a running tick charges each edge
  * to what it finds, so the time from the last edge before a halt to the
@@ -2230,10 +2231,10 @@ static int sched_prepare_old(process_t *old, struct percpu *cpu, int me)
  */
 static uint64_t sched_edge_ticks(const struct percpu *cpu, int64_t now, uint32_t period)
 {
-    uint64_t rem;
+    uint64_t rem, span = (uint64_t)period * TICK_NS;
     int64_t gap;
 
-    (void)tick_div64((uint64_t)now, (uint64_t)period * TICK_NS, &rem);
+    (void)tick_div64((uint64_t)now + span - TIMER_TICK_SKEW(cpu - cpu_table), span, &rem);
     gap = now - (int64_t)rem - cpu->accounted_ns + (int64_t)(TICK_NS / 2u);
     return gap < (int64_t)TICK_NS ? 0 : tick_div64((uint64_t)gap, TICK_NS, NULL);
 }
