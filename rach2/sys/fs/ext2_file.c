@@ -42,8 +42,7 @@ int ext2_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 
 /** The `release` of `vfs_ops`, at a description's last close: drain a
  * batch holding its node, record an error if the device went away, and
- * drop the hold `ext2_open` took. A final put takes the big lock for the
- * node table. */
+ * drop the hold `ext2_open` took. */
 void ext2_release(struct vfs_mount *mnt, void *handle)
 {
     struct ext2_handle *h = handle;
@@ -1321,10 +1320,10 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
  * `n->writing` shows the blocks to other callers until they are written:
  * they wait for it (`node_writes_wait`) before they count on them, and find
  * a failure recorded when they wake. The list and the count change under
- * `em->share_lock`. The caller holds the big lock and has drained the batch;
- * while another writer has filled it since, the list stays, since the blocks
- * it stands for may be in the images, and a table block drained after them
- * would find no list and not wait for them (`table_names`). 0, or -errno.
+ * `em->share_lock`. The caller has drained the batch; while another writer has
+ * filled it since, the list stays, since the blocks it stands for may be in
+ * the images, and a table block drained after them would find no list and not
+ * wait for them (`table_names`). 0, or -errno.
  */
 static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -1585,13 +1584,12 @@ static int node_table_write(struct ext2_mount *em, struct ext2_node *n, uint64_t
  * A list that overflowed, or went with its node or to a write of the whole
  * device under way, makes it the whole device's `bcache_sync`, as a table
  * block's neighbours may. A failure is recorded as the batch's error and
- * leaves the next call the whole device. The caller holds the big lock
- * for the node table, but writers need not hold it. The lists and dirty
- * marks are taken under `em->share_lock`; a completed inode store sets
- * its mark after dirtying the table buffer. The cache checks dependencies
- * under its write lock and holds each buffer across that check and its
- * write. A writer dirties and lists a block before storing a pointer to
- * it, so a concurrent store either precedes the table write and has its
+ * leaves the next call the whole device. Writers go on meanwhile. The
+ * lists and dirty marks are taken under `em->share_lock`; a completed inode
+ * store sets its mark after dirtying the table buffer. The cache checks
+ * dependencies under its write lock and holds each buffer across that check
+ * and its write. A writer dirties and lists a block before storing a pointer
+ * to it, so a concurrent store either precedes the table write and has its
  * dependencies checked, or waits for the held buffer. 0, or -errno.
  */
 static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_only)
@@ -1663,23 +1661,20 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * `generic_buffers_fsync`, fs/ext2/file.c:153-163 and fs/buffer.c:595-622 in
  * 6.12.115): a write that races them lands on either side, since a writer
  * dirties a block before it lists it, as Linux's `mark_buffer_dirty_inode`
- * does. A caller without
- * the big lock has it taken here (`ext2_big_enter`) for the node table,
- * which the look at the neighbours in the node's table block walks
- * (`table_unsynced`); the waits let it go.
+ * does. The look at the neighbours in
+ * the node's table block takes the node table's lock (`table_unsynced`), and
+ * the call no big lock.
  */
 static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = handle;
-    int big = ext2_big_enter();
     int rc;
 
     rc = ext2_writeback_drain(em);
     if (rc != 0) {
         rc = ext2_writeback_error(em, rc);
     } else if (n && ext2_writes(em) && (rc = ext2_node_write_marked(em, n)) != 0) {
-        ext2_big_exit(big);
         return rc;
     } else if (!n || (n->mode & S_IFMT_) != S_IFREG_ || !ext2_admits(em)) {
         rc = ext2_em_write_out(mnt);
@@ -1690,7 +1685,6 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
         klog(KLOG_WARN, "ext2", "fsync: a write of the device failed");
         ext2_mark_error(em);
     }
-    ext2_big_exit(big);
     return rc;
 }
 

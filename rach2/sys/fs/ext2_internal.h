@@ -27,20 +27,24 @@
  * present is brought in with the locks let go, or, when the caller holds a
  * file lock of its own, ends the call short (`user_refault`).
  *
- * The big lock covers the node table, and a lookup's and a change of
- * attributes' steps between their sleeps; the cache's writes have a lock of
- * their own (bcache.h). A reader may run
+ * The nodes in memory have locks of their own, as Linux's inodes do: the
+ * list and the hash `em->table_lock`, and each node's state and last hold its
+ * `state_lock`; an inode is found, held, loaded, ended and freed under them
+ * and without the big lock (`ext2_node_for`, `ext2_put`).
+ *
+ * The big lock covers a lookup's and a change of attributes' steps between
+ * their sleeps, since the VFS calls both under it, and what is the VFS's or
+ * another part's: a mount's flags and `write_error`, the check and copy of a
+ * user buffer (`vm_resident`) and the record of a removed file's shared
+ * mappings (`ext2_put`), for which it is taken here (`ext2_big_enter`). The
+ * cache's writes have a lock of their own (bcache.h). A reader may run
  * without it: `read`, `readdir`, `getattr`, `open`, `release`, `hold` and
  * `put` of a node the caller holds, into kernel buffers (the type sets
  * `reads_unlocked`). So may a writer of a regular file's data: `write`,
  * `truncate`, `fallocate`, `fsync` and `fdatasync` (the type sets
  * `writes_unlocked`), under the file's node lock as Linux's ext2 writes
  * under the inode's `i_rwsem`, with the batch's, the groups' and the
- * superblock's locks for what they share with other files. Each takes the
- * big lock only around the check and copy of a user buffer (`vm_resident`),
- * and for the node table, an error's mark, a final put and a reap
- * (`ext2_big_enter`); the node hash's changes and the look of a sync's walk
- * into it are under `em->share_lock` as well (`table_names`). A reader
+ * superblock's locks for what they share with other files. A reader
  * holds its node's lock, which every writer of the node's blocks holds too,
  * and reads the batch's images under `wb->lock`, in the step that finds
  * them.
@@ -49,13 +53,9 @@
  * symlink and rename, let the big lock go once admitted (`names_begin` in
  * ext2.c) and run under the directories' locks the VFS took, as a writer of
  * a file's data runs under its node's. They search, decide and write under
- * those locks and the groups', and take the big lock (`ext2_big_enter`) only
- * for the node table: a node had or given back (`ext2_node_for`,
- * `ext2_node_unhold`, `ext2_node_settle`), a new inode published
- * (`inode_new`), and the count of a node's holds when its last name goes,
- * with its free (`child_unlinked`). The walk of `..` entries in `is_below`
- * takes none: each read copies from a buffer it holds, as each write
- * copies into one.
+ * those locks and the groups', and make, find and end inodes under the node
+ * table's. The walk of `..` entries in `is_below` reads each block from a
+ * buffer it holds, as each write copies into one.
  *
  * The node locks, `em->batch`, the groups' locks and `em->super` count in
  * their holder's `file_locks` (process.h), so that reclaim under any of them
@@ -599,10 +599,10 @@ struct ext2_mount {
      * them may be read alone as a single word, which is current at some
      * moment of the read. */
     struct spinlock count_lock;
-    /* Keeps `writers`, `closing` and `holding`, which a writer
-     * without the big lock changes or reads on its admission (`em_enter`),
-     * and the nodes left for later, `reap`, `reap_count` and each one's
-     * `queued` and `reap_next`, which count in `writers`. */
+    /* Keeps `writers`, `closing` and `holding`, which a writer changes or
+     * reads on its admission (`em_enter`), and the nodes left for later,
+     * `reap`, `reap_count` and each one's `queued` and `reap_next`, which
+     * count in `writers`. */
     struct spinlock admit_lock;
     /* Keeps the nodes in memory, `nodes`, the hash, `node_count` and
      * `nodes_gone`, as Linux's `s_inode_list_lock` and `inode_hash_lock` keep

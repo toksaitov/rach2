@@ -121,6 +121,7 @@ struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino)
 {
     struct ext2_node *n;
 
+    lockdep_assert_held(&em->table_lock);
     if (!em->node_hash) {
         return 0;
     }
@@ -264,6 +265,7 @@ static void node_insert(struct ext2_mount *em, struct ext2_node *n, uint32_t ino
 {
     struct ext2_node **chain = node_chain(em, ino);
 
+    lockdep_assert_held(&em->table_lock);
     n->ino = ino;
     spin_lock(&em->share_lock);
     n->lost_list = em->shared_lost || em->device_lost;
@@ -355,10 +357,7 @@ static void node_unref(struct ext2_mount *em, struct ext2_node *n);
  * inode's, or a hold an operation on names took. */
 void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n)
 {
-    int big = ext2_big_enter();
-
     node_unref(em, n);
-    ext2_big_exit(big);
 }
 
 /** End the N_LOADING of node `n`, held by the caller: N_LIVE for an `rc` of
@@ -367,7 +366,6 @@ void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n)
  * `i_lock` and wakes. */
 void ext2_node_settle(struct ext2_mount *em, struct ext2_node *n, int rc)
 {
-    int big = ext2_big_enter();
     uint32_t flags = spin_lock_irqsave(&n->state_lock);
 
     n->load_error = rc;
@@ -377,7 +375,6 @@ void ext2_node_settle(struct ext2_mount *em, struct ext2_node *n, int rc)
     if (rc != 0) {
         ext2_node_unhold(em, n);
     }
-    ext2_big_exit(big);
 }
 
 /** Free every node of the mount and its hash's table, at its unmount or a
@@ -1623,12 +1620,26 @@ static struct ext2_node *node_join(struct ext2_mount *em, struct ext2_node *n, i
     return 0;
 }
 
-/** `ext2_node_for` under the big lock. The walk gate's WALK_GATE_LOAD comes
- * once the record for a cold inode is made and before it is published, where
- * a test may stop a lookup in the window its directory's lock is let go
- * without making a second lookup wait for it; the search then runs again,
- * since the stop sleeps. */
-static struct ext2_node *node_for(struct ext2_mount *em, uint32_t ino, int *rc)
+/**
+ * The node for inode `ino`, held once more if the mount has it in memory
+ * and loaded into a new record otherwise; NULL with `*rc` set, -ENOMEM when
+ * the heap has no room, -ESTALE for a freed inode (`inode_load`,
+ * `node_outlive`), which the caller reports when it read the number under
+ * its directory's lock (`ext2_stale`), or the load's -errno. The record is
+ * published N_LOADING before the load, which sleeps in the cache, so that a
+ * second lookup meanwhile waits for it and does not make another; a node on
+ * its way out is waited for, and the inode then looked up anew, but for a
+ * linked one left on `em->reap` to be stored, which is taken back
+ * (`node_revive`). The caller may hold node locks: the load holds none, and a
+ * node that dies holds none it needs. It needs no big lock and holds no
+ * spinlock.
+ *
+ * The walk gate's WALK_GATE_LOAD comes once the record for a cold inode is
+ * made and before it is published, where a test may stop a lookup in the
+ * window its directory's lock is let go without making a second lookup wait
+ * for it; the search then runs again, since the stop sleeps.
+ */
+struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
 {
     struct ext2_node *fresh = 0;
     struct node_answer a;
@@ -1670,33 +1681,10 @@ static struct ext2_node *node_for(struct ext2_mount *em, uint32_t ino, int *rc)
     return 0;
 }
 
-/**
- * The node for inode `ino`, held once more if the mount has it in memory
- * and loaded into a new record otherwise; NULL with `*rc` set, -ENOMEM when
- * the heap has no room, -ESTALE for a freed inode (`inode_load`,
- * `node_outlive`), which the caller reports when it read the number under
- * its directory's lock (`ext2_stale`), or the load's -errno. The record is
- * published N_LOADING before the load, which sleeps in the cache, so that a
- * second lookup meanwhile waits for it and does not make another; a dying
- * node is waited for, and the inode then looked up anew, but for a linked
- * one left on `em->reap` to be stored, which is taken back (`node_revive`).
- * The caller may hold node locks: the load holds none, and a node that dies
- * holds none it needs.
- * A caller without the big lock, an operation on names, has it taken for the
- * search and the hold, since the node table is the big lock's.
- */
-struct ext2_node *ext2_node_for(struct ext2_mount *em, uint32_t ino, int *rc)
-{
-    int big = ext2_big_enter();
-    struct ext2_node *n = node_for(em, ino, rc);
+static int ext2_put_unless_last(struct vfs_mount *mnt, void *node);
 
-    ext2_big_exit(big);
-    return n;
-}
-
-/** The `hold` of `vfs_ops`: one more hold on `node`, which takes no lock
- * and may run without the big lock on a node the caller or the name cache
- * holds. */
+/** The `hold` of `vfs_ops`: one more hold on `node`, which the caller or the
+ * name cache holds. Takes no lock. */
 static void ext2_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
@@ -1876,26 +1864,22 @@ static void em_reap(struct ext2_mount *em)
 {
     struct ext2_node *volatile *reap = &em->reap;
     struct ext2_node *n;
-    int big;
 
     if (!*reap || file_locks_held()) {
         return;
     }
-    big = ext2_big_enter();
     while (!file_locks_held() && (n = reap_take(em)) != 0) {
         if (em->wb && em->wb->count) {
             (void)ext2_writeback_drain(em);
         }
         node_free(em, n);
     }
-    ext2_big_exit(big);
 }
 
 /**
  * The `put` of `vfs_ops`: drop a hold on `node`, and free the node with the
- * last; it takes no lock but those of an unlinked inode's free. A caller
- * without the big lock drops a hold that is not the last without it
- * (`ext2_put_unless_last`) and takes it for any other.
+ * last; it takes no lock but those of an unlinked inode's free, and the big
+ * lock for a removed file that a shared mapping may have written.
  *
  * An unlinked inode keeps its blocks until its last holder goes, which is
  * what makes an open unlinked file work, and a put of one by a caller with
@@ -1904,44 +1888,42 @@ static void em_reap(struct ext2_mount *em)
  * mount (`node_last`, `node_free`); a crash before this leaves an orphan for
  * e2fsck. The last put of a linked inode with a change not yet stored stores
  * it the same way before the node goes.
+ *
+ * The record of a file's shared mappings, which the big lock keeps, holds the
+ * node twice while it has a writer, and lets it go at the put that leaves
+ * only those two (`filemap_evict_unlinked`). So every put of a removed file
+ * that may leave two holds or more is made under the big lock, one after the
+ * other, and one of them finds itself the third.
  */
-static int ext2_put_unless_last(struct vfs_mount *mnt, void *node);
-
 void ext2_put(struct vfs_mount *mnt, void *node)
 {
     struct ext2_node *n = node;
     struct ext2_mount *em = ext2_em_of(mnt);
-
     int big = 0;
 
-    if (!bkl_held()) {
-        if (ext2_put_unless_last(mnt, node)) {
-            return;
-        }
-        bkl_enter();
-        big = 1;
+    if (ext2_put_unless_last(mnt, node)) {
+        return;
     }
-    /* Only a shared mapping's writer (its hold and its handle's) and this. */
-    if (n->unlinked && n->refs == 3) {
-        filemap_evict_unlinked(mnt, n->ino, n);
+    if (n->unlinked && *(volatile uint32_t *)&n->refs >= 3) {
+        big = ext2_big_enter();
+        if (n->refs == 3) {
+            filemap_evict_unlinked(mnt, n->ino, n);
+        }
     }
     if (n->unlinked && !file_locks_held() && em->wb && em->wb->count) {
         (void)ext2_writeback_drain(em);
     }
     node_unref(em, n);
+    ext2_big_exit(big);
     em_reap(em);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /**
- * The `put_unless_last` of `vfs_ops`: drop a hold on `node` without the big
- * lock when another hold stays and the inode is linked, as Linux's dput
- * drops a count above one without the dentry's lock (`fast_dput`,
- * fs/dcache.c:758-784). 1 when it did; 0 with nothing changed when the
- * caller must `put` under the big lock, for the last hold or an unlinked
- * inode's, whose put drains the batch and may free blocks.
+ * The `put_unless_last` of `vfs_ops`: drop a hold on `node` in one atomic
+ * step when another hold stays and the inode is linked, as Linux's `iput`
+ * drops a count above one without `i_lock` (fs/inode.c:1964). 1 when it did;
+ * 0 with nothing changed when the caller must `put`, for the last hold or an
+ * unlinked inode's, whose put drains the batch and may free blocks.
  */
 static int ext2_put_unless_last(struct vfs_mount *mnt, void *node)
 {
@@ -2191,7 +2173,6 @@ static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
 void ext2_device_write_begin(struct ext2_mount *em)
 {
     struct ext2_node *n;
-    int big = ext2_big_enter();
     uint32_t flags = ext2_table_lock(em);
 
     spin_lock(&em->share_lock);
@@ -2206,7 +2187,6 @@ void ext2_device_write_begin(struct ext2_mount *em)
     }
     spin_unlock(&em->share_lock);
     ext2_table_unlock(em, flags);
-    ext2_big_exit(big);
 }
 
 /**
@@ -2218,7 +2198,6 @@ void ext2_device_write_begin(struct ext2_mount *em)
 void ext2_device_write_end(struct ext2_mount *em)
 {
     struct ext2_node *n;
-    int big = ext2_big_enter();
     uint32_t flags = ext2_table_lock(em);
 
     spin_lock(&em->share_lock);
@@ -2231,7 +2210,6 @@ void ext2_device_write_end(struct ext2_mount *em)
     }
     spin_unlock(&em->share_lock);
     ext2_table_unlock(em, flags);
-    ext2_big_exit(big);
 }
 
 /**
@@ -2360,7 +2338,6 @@ static struct ext2_node *marked_next(struct ext2_mount *em, struct ext2_node *at
  */
 static int nodes_settle(struct ext2_mount *em, int owner)
 {
-    int big = ext2_big_enter();
     struct ext2_node *n = 0;
     int rc = 0;
 
@@ -2371,7 +2348,6 @@ static int nodes_settle(struct ext2_mount *em, int owner)
             rc = err;
         }
     }
-    ext2_big_exit(big);
     return rc;
 }
 
@@ -4463,8 +4439,8 @@ static void em_finish_node(struct ext2_mount *em, struct ext2_node *n)
  * Admit an operation on names to mount `em` and let the big lock go for it:
  * the operation runs under the directories' locks the VFS took, as Linux's
  * ext2 runs under the directories' `i_rwsem` (fs/namei.c:4121, 4482 and
- * 4615; `lock_rename`, 3250-3258), and takes the big lock for the steps
- * that still need it (`ext2_big_enter`). A caller that holds the big lock,
+ * 4615; `lock_rename`, 3250-3258), and no step of it takes the big lock but
+ * the record of a fault (`ext2_mark_error`). A caller that holds the big lock,
  * as a system call's router took it, has one hold let go and taken back by
  * `names_end`, which is what a sleep in the operation does anyway; a
  * caller that holds it deeper keeps the rest, and the operation runs under

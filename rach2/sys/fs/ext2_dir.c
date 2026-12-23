@@ -530,8 +530,8 @@ static int dir_names_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
  * send it round for ever. A freed inode the first try finds sends it to the
  * second too; one found with the lock held is damage, reported as Linux's
  * `ext2_lookup` reports `deleted inode referenced` (`ext2_stale`). The node
- * table's big lock, which `ext2_node_for` takes, comes after a node's lock,
- * and the load takes no node lock. A fenced directory (`d->fenced`) is -EIO,
+ * table's locks, which `ext2_node_for` takes, come after a node's lock, and
+ * the load takes no node lock. A fenced directory (`d->fenced`) is -EIO,
  * found under its lock, as Linux's bad inode answers a lookup.
  */
 int ext2_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
@@ -2514,13 +2514,10 @@ static int is_below(struct ext2_mount *em, uint32_t ino, uint32_t ancestor, int 
  * never waits for it: a sync that found the inode first could hold the lock
  * and sleep at the gate of a remount that waits for the caller
  * (`em_enter_node`).
- * The big lock is taken for the whole of it (`inode_new`), since the
- * allocator looks the number up in the node table and publishes the node
- * there.
  * 0, -ENOSPC, -ENOMEM, or -errno; a failure frees the inode.
  */
-static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32_t mode, int store,
-                      struct ext2_node **out)
+static int inode_new(struct ext2_mount *em, const struct ext2_node *dir, uint32_t mode, int store,
+                     struct ext2_node **out)
 {
     uint32_t parent_ino = dir->ino;
     int is_dir = (mode & S_IFMT_) == S_IFDIR_;
@@ -2585,18 +2582,6 @@ static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32
     ext2_node_settle(em, n, 0);
     *out = n;
     return 0;
-}
-
-/** `inode_make` under the big lock, taken for an operation on names, which
- * runs without it. */
-static int inode_new(struct ext2_mount *em, const struct ext2_node *dir, uint32_t mode, int store,
-                     struct ext2_node **out)
-{
-    int big = ext2_big_enter();
-    int rc = inode_make(em, dir, mode, store, out);
-
-    ext2_big_exit(big);
-    return rc;
 }
 
 /**
@@ -2684,14 +2669,9 @@ static void inode_abandon(struct ext2_mount *em, struct ext2_node *n)
  */
 static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
 {
-    int big = ext2_big_enter();
-    int rc;
-
     ext2_stamp(c, T_CTIME);
     c->unlinked = 1;
-    rc = ext2_node_claim(c) ? ext2_release_inode(em, c) : ext2_inode_store(em, c);
-    ext2_big_exit(big);
-    return rc;
+    return ext2_node_claim(c) ? ext2_release_inode(em, c) : ext2_inode_store(em, c);
 }
 
 /**
