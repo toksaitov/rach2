@@ -2422,6 +2422,9 @@ int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref)
             *out = *e;
             if (ref == FD_PEEK_REF) {
                 fd_ofd_ref(out->ofd);
+                if (out->type == FD_TYPE_SOCKET) {
+                    socket_ref(out->sock);
+                }
             }
             rc = 0;
         }
