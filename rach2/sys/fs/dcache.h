@@ -117,7 +117,8 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
  * which it is first, as `dcache_seen` notes it. After -EAGAIN for a name the
  * cache may keep, `s` so tells of a change since for an answer of the type
  * too. Nothing need hold `dir`. The answer is not counted
- * (`dcache_count_hits`). Takes no lock and does not sleep.
+ * (`dcache_count_hits`). Takes no lock and does not sleep. With NULL for `s`
+ * nothing is noted, for a caller whose lock of `dir` keeps its names.
  */
 int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
                       struct walk_seen *s);
