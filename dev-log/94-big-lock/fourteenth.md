@@ -38,7 +38,7 @@ The reader's questions were two:
 * **Is anything learned before the wait used after it?** No. The removal lets go of every lock, waits, and then locks, looks up and judges everything again. Only the directory is kept, and the walk holds it.
 * **Can the wait miss its wake, or an unmount wait for the removal?** No. An unmount that may still be refused is entered, and the removal writes there itself. One that has decided cannot turn back; it wakes the queue when its slot is empty, and nobody is left inside it.
 
-Seven moves on two ext2 volumes were cut at once, 10 s later and after another program's sync. Each left the file whole on one of the two. The thirteenth lost it.
+Six moves between two ext2 volumes, three each way, were cut at once, 10 s later and after another program's sync. Each left the file whole on one of the two. The thirteenth lost it.
 
 Every removal looks through the table of mounts for a volume that was given files. With many containers that is a long table under one lock; a count of such volumes would save the look. It stays for later.
 
