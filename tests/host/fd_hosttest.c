@@ -1750,14 +1750,16 @@ void socket_ref(struct socket *sock)
 /**
  * Fork's copy of a table with one socket: the copy takes the socket's
  * reference before it lets go of the table's lock, since a sharer's close may
- * free the socket right after.
+ * free the socket right after, and so does `fd_peek` with a reference.
  */
 static void table_takes_socket(void)
 {
+    static process_t owner;
     static int object;
     fd_table_t table;
     fd_table_t *copy;
-    int fd;
+    fd_entry_t seen;
+    int fd, rc;
 
     check(fd_table_init(&table) == 0 && (fd = fd_alloc(&table)) >= 0,
           "a table with one descriptor");
@@ -1770,6 +1772,13 @@ static void table_takes_socket(void)
     check(copy != NULL && socket_refs == 1 && socket_held == (struct socket *)&object,
           "the copy takes one reference to the socket");
     check(socket_ref_unlocked == 0, "and takes it under the table's lock");
+    socket_table = &table;
+    owner.fds = &table;
+    rc = fd_peek(&owner, fd, &seen, FD_PEEK_REF);
+    socket_table = NULL;
+    check(rc == 0 && socket_refs == 2 && socket_ref_unlocked == 0,
+          "and so does the copy of one descriptor");
+    fd_ofd_unref(seen.ofd);
     if (copy) {
         fd_ofd_unref(fd_slot(copy, fd)->ofd);
         k_memset(fd_slot(copy, fd), 0, sizeof(*fd_slot(copy, fd)));
