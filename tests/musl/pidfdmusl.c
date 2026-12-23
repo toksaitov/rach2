@@ -103,6 +103,21 @@
  * process of the first namespace reads its pid through the inherited proc
  * and 0 through the new one.
  *
+ * SO_PEERPIDFD of an AF_UNIX socket gives a new close-on-exec pidfd of the
+ * process that SO_PEERCRED names: the maker of a stream, datagram or
+ * sequenced-packet pair, and at each end of a connection the process at the
+ * other. It goes on giving one while that process is a zombie and once it
+ * is reaped, when the pidfd reads -1, polls readable and hung up and is
+ * ESRCH to pidfd_send_signal, as Linux 6.18's PIDFD_STALE has it, and after
+ * the process has run another program, by its leading thread or another. It
+ * is ENODATA for a socket with no such peer, a lone one, a datagram socket
+ * that connect gave one and one of the network, EINVAL for a negative
+ * length, and EFAULT or EMFILE with no descriptor left; setting it is
+ * ENOPROTOOPT. In a new PID namespace it gives a pidfd of a process outside,
+ * whose signal is EINVAL. A thread that asks without a pause gets a pidfd
+ * at each call while the peer ends, runs another program and is reaped, 90
+ * times, and while its own listener listens again 2000 times.
+ *
  * Touching 64 new pages raises getrusage's ru_minflt by at least 64; a
  * mapping of 64 pages made with MAP_POPULATE raises it by at least 64 in the
  * mmap call and by fewer than 64 when they are then written. A child that
@@ -125,8 +140,9 @@
  * `leader-thread-poll`, `thread-id-reused`, `thread-edge`,
  * `traced-zombie-getfd`, `setsid-left-group`, `last-pid-above`,
  * `last-pid-read`, `last-pid-cap`, `fork-eagain`, `fdinfo-live`,
- * `fdinfo-zombie`, `fdinfo-reaped`, `fdinfo-inherited`, `fdinfo-mounted` and
- * `fdinfo-outside`. The first failure
+ * `fdinfo-zombie`, `fdinfo-reaped`, `fdinfo-inherited`, `fdinfo-mounted`,
+ * `fdinfo-outside`, `peer-pair`, `peer-connect`, `peer-ended`, `peer-exec`,
+ * `peer-errors`, `peer-namespace` and `peer-race`. The first failure
  * fails its assertion and leaves the rest not run. The program runs as
  * root, which the writes of ns_last_pid and pid_max need.
  */
@@ -138,6 +154,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -147,7 +164,9 @@
 #include <sys/ptrace.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -167,6 +186,10 @@
 #endif
 #ifndef P_PIDFD
 #define P_PIDFD 3
+#endif
+
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
 #endif
 
 #define CLONE_PIDFD_FLAG    0x00001000ull
@@ -1955,6 +1978,431 @@ static int fdinfo_rows(void)
     return 0;
 }
 
+/* What a child of the SO_PEERPIDFD rows does once it has connected. */
+enum peer_way {
+    PEER_WAITS,        /* checks its own end, then waits for the other's close */
+    PEER_EXECS,        /* runs this program again, which waits (`peer_held`) */
+    PEER_THREAD_EXECS, /* the same by a thread that does not lead it */
+    PEER_ENDS          /* exits at once */
+};
+
+/** SO_PEERPIDFD of the socket `s`: a new pidfd, or -1 with errno, 0 for a
+ * length that is not an int's. */
+static int peer_pidfd(int s)
+{
+    int fd = -1;
+    socklen_t len = sizeof(fd);
+
+    if (getsockopt(s, SOL_SOCKET, SO_PEERPIDFD, &fd, &len) != 0) {
+        return -1;
+    }
+    if (len != sizeof(fd)) {
+        close(fd);
+        errno = 0;
+        return -1;
+    }
+    return fd;
+}
+
+/** Whether SO_PEERPIDFD of `s` gives a close-on-exec pidfd of a process
+ * whose fdinfo, read through the proc directory `procdir`, names `pid`, -1
+ * for one that has been reaped. */
+static int peer_is(int procdir, int s, pid_t pid)
+{
+    char nums[16];
+    int fd = peer_pidfd(s), ok;
+
+    if (fd < 0) {
+        return 0;
+    }
+    snprintf(nums, sizeof(nums), "%d", (int)pid);
+    ok = fcntl(fd, F_GETFD) == FD_CLOEXEC && pidfd_flags(fd, 0) &&
+         fdinfo_has(procdir, fd, (int)pid, nums);
+    close(fd);
+    return ok;
+}
+
+/** Say `word` on the connected socket 0, wait until the other end sends no
+ * more, and exit 0. */
+static void peer_held(char word)
+{
+    char c;
+
+    if (write(0, &word, 1) != 1) {
+        _exit(1);
+    }
+    while (read(0, &c, 1) > 0) {
+    }
+    _exit(0);
+}
+
+/** Run this program again in place of the child, for `peer_held`. */
+static void *peer_exec(void *arg)
+{
+    (void)arg;
+    execl("/proc/self/exe", "pidfdmusl", "peer-held", (char *)NULL);
+    _exit(9);
+}
+
+/** The address of the rows' listener, an abstract name, into `a`: its
+ * length. */
+static socklen_t peer_addr(struct sockaddr_un *a)
+{
+    static const char name[] = "pidfdmusl-peer";
+
+    memset(a, 0, sizeof(*a));
+    a->sun_family = AF_UNIX;
+    memcpy(a->sun_path + 1, name, sizeof(name));
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + sizeof(name));
+}
+
+/** The rows' listener, or -1. */
+static int peer_listener(void)
+{
+    struct sockaddr_un a;
+    socklen_t len = peer_addr(&a);
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    if (l >= 0 && (bind(l, (struct sockaddr *)&a, len) != 0 || listen(l, 4) != 0)) {
+        close(l);
+        return -1;
+    }
+    return l;
+}
+
+/** A child that connects to the listener, whose process is the caller, by
+ * its descriptor 0 and goes on as `way` says, and in `*conn` the accepted
+ * end: the child's pid, or -1. A waiting child says `c` when its own end
+ * names the listener's process, else `n`, and another program's says `x`. */
+static pid_t peer_child(int l, enum peer_way way, int *conn)
+{
+    struct sockaddr_un a;
+    socklen_t len = peer_addr(&a);
+    pid_t me = getpid(), pid = fork();
+    pthread_t t;
+    int s;
+
+    if (pid != 0) {
+        *conn = pid > 0 ? accept4(l, NULL, NULL, SOCK_CLOEXEC) : -1;
+        return *conn >= 0 ? pid : -1;
+    }
+    s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (s < 0 || connect(s, (struct sockaddr *)&a, len) != 0 || dup2(s, 0) != 0) {
+        _exit(1);
+    }
+    switch (way) {
+    case PEER_WAITS:
+        peer_held(peer_is(open("/proc", O_RDONLY | O_DIRECTORY), 0, me) ? 'c' : 'n');
+        break;
+    case PEER_EXECS:
+        peer_exec(NULL);
+        break;
+    case PEER_THREAD_EXECS:
+        if (pthread_create(&t, NULL, peer_exec, NULL) != 0) {
+            _exit(1);
+        }
+        for (;;) {
+            pause();
+        }
+    case PEER_ENDS:
+    default:
+        break;
+    }
+    _exit(0);
+}
+
+/** The byte the peer of `conn` says, or -1. */
+static int peer_says(int conn)
+{
+    char c;
+
+    return read(conn, &c, 1) == 1 ? c : -1;
+}
+
+/** Each end of a pair of each type names its maker, for the maker and for
+ * a child that has one. */
+static int peer_pairs(int proc)
+{
+    static const int types[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    pid_t me = getpid(), pid;
+    unsigned i;
+    int sv[2], st, ok = 1;
+
+    for (i = 0; i < 3 && ok; i++) {
+        if (socketpair(AF_UNIX, types[i], 0, sv) != 0) {
+            return 0;
+        }
+        pid = fork();
+        if (pid == 0) {
+            _exit(peer_is(proc, sv[1], me) ? 0 : 1);
+        }
+        ok = pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+             peer_is(proc, sv[0], me) && peer_is(proc, sv[1], me);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    return ok;
+}
+
+/** The two ends of a connection name each other's process; then the
+ * accepted end goes on naming the child as a zombie and, by -1, once it is
+ * reaped, with a pidfd that polls readable and hung up and is ESRCH to
+ * pidfd_send_signal. Reports `peer-connect` and `peer-ended`. */
+static int peer_connected(int proc, int l)
+{
+    siginfo_t si;
+    int conn, fd, ok;
+    pid_t pid = peer_child(l, PEER_WAITS, &conn);
+
+    if (pid < 0 || peer_says(conn) != 'c' || !peer_is(proc, conn, pid)) {
+        return fail("SO_PEERPIDFD of a connection did not name the process at the other end");
+    }
+    report_held();
+    memset(&si, 0, sizeof(si));
+    ok = shutdown(conn, SHUT_WR) == 0 && waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0 &&
+         peer_is(proc, conn, pid) && waitpid(pid, NULL, 0) == pid && peer_is(proc, conn, -1);
+    fd = peer_pidfd(conn);
+    ok = ok && fd >= 0 && polls(fd, POLLIN | POLLHUP, 0) &&
+         syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) == -1 && errno == ESRCH;
+    close(fd);
+    close(conn);
+    if (!ok) {
+        return fail("SO_PEERPIDFD of a peer that ended gave no pidfd of it, as a zombie or reaped");
+    }
+    report_held();
+    return 0;
+}
+
+/** A peer that has run another program, by its one thread or by a second
+ * one, is still named, and its pidfd kills it. */
+static int peer_execs(int proc, int l)
+{
+    static const enum peer_way ways[] = {PEER_EXECS, PEER_THREAD_EXECS};
+    unsigned i;
+
+    for (i = 0; i < 2; i++) {
+        int conn, fd, st = 0, ok;
+        pid_t pid = peer_child(l, ways[i], &conn);
+
+        ok = pid > 0 && peer_says(conn) == 'x' && peer_is(proc, conn, pid);
+        fd = ok ? peer_pidfd(conn) : -1;
+        ok = fd >= 0 && !polls(fd, POLLIN, 0) &&
+             syscall(SYS_pidfd_send_signal, fd, SIGKILL, NULL, 0) == 0 &&
+             waitpid(pid, &st, 0) == pid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
+        close(fd);
+        close(conn);
+        if (!ok) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/** Whether SO_PEERPIDFD into `val` with the length at `len` is `err` and
+ * leaves no descriptor. */
+static int peer_refused(int s, void *val, socklen_t *len, int err)
+{
+    int before = dup(0), after, ok;
+
+    close(before);
+    ok = getsockopt(s, SOL_SOCKET, SO_PEERPIDFD, val, len) == -1 && errno == err;
+    after = dup(0);
+    close(after);
+    return ok && before >= 0 && after == before;
+}
+
+/** The refusals: ENODATA with no peer, for a lone socket, a datagram socket
+ * that connect gave one and a socket of the network; EINVAL for a negative
+ * length; EFAULT for a value or a length that cannot be written; EMFILE;
+ * and ENOPROTOOPT to set it. */
+static int peer_errors(void)
+{
+    struct sockaddr_un a;
+    socklen_t len = peer_addr(&a), four = 4, negative = (socklen_t)-1;
+    struct rlimit was, low;
+    int sv[2], lone, dgram, target, inet, val = 0, ok;
+    void *bad = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    lone = socket(AF_UNIX, SOCK_STREAM, 0);
+    target = socket(AF_UNIX, SOCK_DGRAM, 0);
+    dgram = socket(AF_UNIX, SOCK_DGRAM, 0);
+    inet = socket(AF_INET, SOCK_DGRAM, 0);
+    a.sun_path[1] = 'P'; /* another name than the listener's */
+    if (bad == MAP_FAILED || lone < 0 || inet < 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 ||
+        bind(target, (struct sockaddr *)&a, len) != 0 ||
+        connect(dgram, (struct sockaddr *)&a, len) != 0 || getrlimit(RLIMIT_NOFILE, &was) != 0) {
+        return 0;
+    }
+    ok = peer_refused(lone, &val, &four, ENODATA) && peer_refused(dgram, &val, &four, ENODATA) &&
+         peer_refused(inet, &val, &four, ENODATA) && peer_refused(sv[0], &val, &negative, EINVAL) &&
+         peer_refused(sv[0], bad, &four, EFAULT) && peer_refused(sv[0], &val, bad, EFAULT) &&
+         setsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &val, four) == -1 && errno == ENOPROTOOPT;
+    low = was;
+    low.rlim_cur = (rlim_t)dup(0);
+    close((int)low.rlim_cur);
+    ok = ok && setrlimit(RLIMIT_NOFILE, &low) == 0 &&
+         getsockopt(sv[0], SOL_SOCKET, SO_PEERPIDFD, &val, &four) == -1 && errno == EMFILE &&
+         setrlimit(RLIMIT_NOFILE, &was) == 0;
+    close(sv[0]);
+    close(sv[1]);
+    close(lone);
+    close(target);
+    close(dgram);
+    close(inet);
+    munmap(bad, 4096);
+    return ok;
+}
+
+/** From the first process of a new PID namespace, a pair made outside it
+ * has pid 0 in SO_PEERCRED, and SO_PEERPIDFD still gives a pidfd, which
+ * pidfd_send_signal refuses with EINVAL as one of a process outside. */
+static int peer_namespace(void)
+{
+    int sv[2], st = 0;
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        return 0;
+    }
+    pid = (pid_t)syscall(SYS_clone, CLONE_NEWPID_FLAG | (long)SIGCHLD, 0L, 0L, 0L, 0L);
+    if (pid == 0) {
+        struct ucred cr;
+        socklen_t len = sizeof(cr);
+        int fd = peer_pidfd(sv[1]);
+
+        _exit(getsockopt(sv[1], SOL_SOCKET, SO_PEERCRED, &cr, &len) == 0 && cr.pid == 0 &&
+                      fd >= 0 && syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) == -1 &&
+                      errno == EINVAL
+                  ? 0
+                  : 1);
+    }
+    close(sv[0]);
+    close(sv[1]);
+    return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+/* A thread that asks a socket for its peer until it is told to stop. */
+struct peer_asker {
+    pthread_t thread;
+    int sock;
+    volatile int stop;
+    volatile unsigned long calls; /* those that gave a pidfd */
+    int failed;                   /* a call gave none */
+};
+
+/** The asking thread. */
+static void *peer_asks(void *arg)
+{
+    struct peer_asker *p = arg;
+
+    while (!p->stop) {
+        int fd = peer_pidfd(p->sock);
+
+        if (fd < 0) {
+            p->failed = 1;
+            break;
+        }
+        close(fd);
+        p->calls++;
+    }
+    return NULL;
+}
+
+/** Start a thread that asks `sock`, and wait for its first answer: 0, or
+ * -1. */
+static int peer_ask(struct peer_asker *p, int sock)
+{
+    memset(p, 0, sizeof(*p));
+    p->sock = sock;
+    if (pthread_create(&p->thread, NULL, peer_asks, p) != 0) {
+        return -1;
+    }
+    while (p->calls == 0 && !p->failed) {
+        sched_yield();
+    }
+    return 0;
+}
+
+/** Stop the asking thread: whether each of its calls gave a pidfd. */
+static int peer_asked(struct peer_asker *p)
+{
+    p->stop = 1;
+    return pthread_join(p->thread, NULL) == 0 && !p->failed;
+}
+
+/* The connections whose peer goes while it is asked for, a third of them
+ * each way, and the listens that replace what a listener keeps. */
+#define PEER_ROUNDS  90
+#define PEER_LISTENS 2000
+
+/** Every call gives a pidfd while the peer ends, runs another program by
+ * either of its threads, ends and is reaped, and while the listener asked
+ * keeps its process anew at each listen. */
+static int peer_race(int proc, int l)
+{
+    static const enum peer_way ways[] = {PEER_ENDS, PEER_EXECS, PEER_THREAD_EXECS};
+    struct peer_asker p;
+    int i, ok = 1;
+
+    for (i = 0; i < PEER_ROUNDS && ok; i++) {
+        int conn;
+        pid_t pid = peer_child(l, ways[i % 3], &conn);
+
+        if (pid < 0 || peer_ask(&p, conn) != 0) {
+            return 0;
+        }
+        ok = (ways[i % 3] == PEER_ENDS || peer_says(conn) == 'x') && shutdown(conn, SHUT_WR) == 0 &&
+             waitpid(pid, NULL, 0) == pid;
+        ok = peer_asked(&p) && ok && peer_is(proc, conn, -1);
+        close(conn);
+    }
+    if (!ok || peer_ask(&p, l) != 0) {
+        return 0;
+    }
+    for (i = 0; i < PEER_LISTENS && ok; i++) {
+        ok = listen(l, 4) == 0;
+    }
+    return peer_asked(&p) && ok && peer_is(proc, l, getpid());
+}
+
+/** The SO_PEERPIDFD rows. */
+static int peer_rows(void)
+{
+    int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC), l;
+
+    if (proc < 0 || !peer_pairs(proc)) {
+        return fail("SO_PEERPIDFD of a pair's end gave no close-on-exec pidfd of the pair's maker");
+    }
+    report_held();
+    l = peer_listener();
+    if (l < 0) {
+        return fail("the listener of the SO_PEERPIDFD rows");
+    }
+    if (peer_connected(proc, l) != 0) {
+        return 1;
+    }
+    if (!peer_execs(proc, l)) {
+        return fail("SO_PEERPIDFD did not name a peer that runs another program, or did not kill "
+                    "it");
+    }
+    report_held();
+    if (!peer_errors()) {
+        return fail("SO_PEERPIDFD was not refused as on Linux, or left a descriptor");
+    }
+    report_held();
+    if (!peer_namespace()) {
+        return fail("SO_PEERPIDFD in a new PID namespace gave no pidfd of the process outside");
+    }
+    report_held();
+    if (!peer_race(proc, l)) {
+        return fail("SO_PEERPIDFD gave no pidfd while its peer ended or ran another program");
+    }
+    report_held();
+    close(l);
+    close(proc);
+    return 0;
+}
+
 /** Begin the report and plan its assertions, in the order they are
  * checked. */
 static void plan(void)
@@ -2009,7 +2457,14 @@ static void plan(void)
                                       "fdinfo-reaped",
                                       "fdinfo-inherited",
                                       "fdinfo-mounted",
-                                      "fdinfo-outside"};
+                                      "fdinfo-outside",
+                                      "peer-pair",
+                                      "peer-connect",
+                                      "peer-ended",
+                                      "peer-exec",
+                                      "peer-errors",
+                                      "peer-namespace",
+                                      "peer-race"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.pidfdmusl"));
@@ -2018,13 +2473,16 @@ static void plan(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "peer-held") == 0) {
+        peer_held('x');
+    }
     plan();
     if (clones() != 0 || opens() != 0 || getfds() != 0 || faults() != 0 || hangup_wakes() != 0 ||
         file_info() != 0 || queued_checks() != 0 || scopes() != 0 || process_groups() != 0 ||
         namespaces() != 0 || tkill_order() != 0 || threads() != 0 || setsid_left_group() != 0 ||
-        last_pid_rows() != 0 || fork_eagain() != 0 || fdinfo_rows() != 0) {
+        last_pid_rows() != 0 || fork_eagain() != 0 || fdinfo_rows() != 0 || peer_rows() != 0) {
         return 1;
     }
     report_end();
