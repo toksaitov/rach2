@@ -706,8 +706,15 @@ struct vfs_mount {
      * system, which an unmount does not find busy. */
     uint32_t picks;
     uint32_t inprogress;
-    /* The namespace lock (`vfs_ns_lock`), and the queue on which an
-     * unmount waits for `inprogress` to drain. */
+    /* While an unmount waits for `inprogress` and has not yet found whether
+     * the mount goes, `draining` is set and `drain_since` the low half of
+     * the tick it began at (`vfs_enter`). Under the big lock. */
+    int draining;
+    uint32_t drain_since;
+    /* A lazy unmount has waited its second for the operations on this
+     * mount to end (`reap_after_walks`). Under the big lock. */
+    int outwaited;
+    /* The namespace lock (`vfs_ns_lock`). */
     struct sleep_lock ns;
     /* On the base of a file-locked mount, changes of names share this
      * before taking any inode lock (vfs_name_lock_changes). A path retry
@@ -719,7 +726,6 @@ struct vfs_mount {
      * above the other while it asks, nor the paths of the mounts' places
      * while it brings them up to date. A bind's is its base's. */
     struct sleep_lock rename;
-    wait_queue_t drain_wq;
     void *root; /* the mount's root node, held for the mount's life */
     void *priv;
     struct fc_inode *filecache_files; /* cached inodes on the base, under fc_lock */
@@ -1451,8 +1457,10 @@ void vfs_root_clear(struct process *p);
 
 /**
  * Count one operation in progress on `mnt`; refused with -EBUSY unless the
- * mount is active. The unmount path is the one path that does not take it,
- * because it is the path that waits for the count to reach zero.
+ * mount is active or, for a caller with the big lock, its unmount has
+ * waited for less than a second and not yet found whether the mount goes.
+ * The unmount path is the one path that does not take it, because it is the
+ * path that waits for the count to reach zero.
  */
 int vfs_enter(struct vfs_mount *mnt);
 /** End an operation `vfs_enter` counted, and wake an unmount waiting for
@@ -1698,7 +1706,8 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
  * privilege and copied the target: unmount the mount whose root `target`
  * names, found as `how` says (VFS_UMOUNT_).
  *
- * The mount goes to VFS_UNMOUNTING, which no new operation enters; the
+ * The mount goes to VFS_UNMOUNTING, which no new operation enters without
+ * the big lock, and none at all after a second (`vfs_enter`); the
  * operations in progress drain; the reference count is checked, and a
  * mount something holds returns to VFS_ACTIVE; the type's `sync` and
  * `prepare_unmount` run, the cache writes the device's dirty buffers, the

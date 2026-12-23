@@ -76,10 +76,11 @@ struct vfs_mount {
     struct vfs_mount *parent;
     void *root, *covered;
     const char *covered_path;
-    int state, inprogress, drain_wq, claim, opens, releases;
-    uint32_t refs;
+    int state, inprogress, draining, claim, opens, releases;
+    uint32_t refs, drain_since;
     int on_parent; /* it counts on its parent */
     int locked;    /* the caller may not take it off */
+    int outwaited; /* a lazy unmount waits for its operations no more */
     struct vfs_mount *bind_of;
 };
 struct vfs_ref {
@@ -237,10 +238,12 @@ static int vfs_node_path(struct vfs_mount *m, void *node, char *out, uint32_t ca
     strcpy(out, root_path);
     return 0;
 }
-/** Release the node of `r`. */
-static void vfs_ref_put(struct vfs_ref *r)
+/** Give back the hold of `m` on the node it covers, where it has one; the
+ * fixture keeps no hash of mounts. */
+static void mount_uncover(struct vfs_mount *m)
 {
-    put(r->mnt, r->node);
+    if (m->covered)
+        put(m->parent, m->covered);
 }
 /** Count the namespace lock taken. */
 static void vfs_ns_lock(struct vfs_mount *m)
@@ -259,12 +262,13 @@ static int drained(struct vfs_mount *m)
 {
     return m->inprogress == 0;
 }
-/** The wait for `m` to drain: it must be unmounting and not yet drained,
- * or the fixture aborts; the wait is counted and sets `inprogress` to 0. */
+/** The wait for `m` to drain: it must be unmounting, marked as draining and
+ * not yet drained, or the fixture aborts; the wait is counted and sets
+ * `inprogress` to 0. */
 static void wq_wait_event_nointr(int *q, int (*ready)(struct vfs_mount *), struct vfs_mount *m)
 {
     (void)q;
-    if (m->state != VFS_UNMOUNTING || ready(m))
+    if (m->state != VFS_UNMOUNTING || !m->draining || ready(m))
         abort();
     waits++;
     m->inprogress = 0;
@@ -451,6 +455,19 @@ static int vfs_stamp_still(const struct vfs_stamp *st)
  * on for it, which the fixture never waits on. */
 static uint32_t unmounts_draining;
 static int unmounts_wq;
+
+/* The unmounts that wait for a mount's operations, and their queue. */
+static uint32_t drain_waiters;
+static int drain_wq;
+
+/** Add `delta` to the count at `count`; the fixture has one thread. */
+static uint32_t mount_count_add(uint32_t *count, int delta)
+{
+    return *count += (uint32_t)delta;
+}
+
+/* The tick an unmount's drain begins at. */
+static const uint64_t kernel_ticks = 1;
 
 /** Wake the waiters on `q`; the fixture has none. */
 static void wq_wake_all(int *q)
