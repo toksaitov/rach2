@@ -85,9 +85,10 @@ struct wlan *wlan_from_netdev(const struct netdev *nd)
     return 0;
 }
 
-/** Enqueue through the data worker without sleeping under net_lock. What it
- * reads of the station the worker may change meanwhile: a frame that passes
- * the port as it closes is judged again before it is sent (data_send_tx). */
+/** Enqueue through the data worker without sleeping: the caller is in a
+ * bracket. What it reads of the station the worker may change meanwhile: a
+ * frame that passes the port as it closes is judged again before it is sent
+ * (data_send_tx). */
 static int wireless_tx(void *dev, const uint8_t *data, uint16_t len)
 {
     struct wlan *wlan = dev;

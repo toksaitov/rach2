@@ -239,7 +239,7 @@ void wlan_data_detach(struct wlan *wlan)
 
     if (!d)
         return;
-    /* A sender calls it inside a net_lock bracket, so none is left in it. */
+    /* A sender calls it inside a bracket, so none is left in it. */
     flags = net_lock();
     wlan->tx_ethernet = 0;
     net_unlock(flags);

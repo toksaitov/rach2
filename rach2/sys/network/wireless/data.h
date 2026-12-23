@@ -342,7 +342,7 @@ int wlan_data_attach(struct wlan *wlan, wlan_data_event_fn event);
 
 /** Cancel the data path's work, drop what its queues hold, remove its keys
  * and free it, after the radio stopped. The registry's unregister calls it.
- * Under the station's lock, without net_lock. */
+ * Under the station's lock, outside every bracket (../net.h). */
 void wlan_data_detach(struct wlan *wlan);
 
 /** Begin the station's counters anew at an association, but for the signal,

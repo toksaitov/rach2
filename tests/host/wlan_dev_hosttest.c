@@ -69,10 +69,6 @@ static unsigned work_ran; /* the runs of the parked model worker */
  * runs. */
 static enum { HELD_BY_NONE, HELD_BY_ROW, HELD_BY_CALL } held_by;
 static struct wlan_work *work_running;
-/* The card of the datagram IP is receiving, and whether it was sent to this
- * machine's station address; the model has no IP. */
-int ip_rx_ifindex;
-int ip_rx_to_host;
 
 int park_run(void (*fn)(void));
 int park_resume(void);

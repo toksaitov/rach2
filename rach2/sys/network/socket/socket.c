@@ -401,16 +401,20 @@ static void stream_end(struct socket *sock)
  * connection that finishes its close, or a search that found it (`holds`). Each
  * connection a listener has queued is a socket that is not listening, so that
  * its own end, inside this one, is one level deep. A netlink socket's part
- * comes before the bracket, since a family it tells of the close may sleep.
+ * comes before the bracket, since a family it tells of the close may sleep. A
+ * connection ends beside other packets, since an arrival may end one
+ * (`socket_tcp_accept`). A listener, a member of a group and a datagram socket
+ * change what packets read, and end with the stack to themselves.
  */
 static void socket_end(struct socket *sock)
 {
+    int beside = sock->type == SOCK_STREAM && !sock->listening && sock->ngroups6 == 0;
     uint32_t flags;
 
     if (sock->family == AF_NETLINK) {
         netlink_close(sock);
     }
-    flags = net_lock();
+    flags = beside ? net_enter() : net_lock();
     socket_leave_groups6(sock);
     if (sock->family == AF_PACKET) {
         packet_unbind(sock);
