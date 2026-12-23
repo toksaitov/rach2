@@ -186,7 +186,7 @@ static void hint_counts(void *d, const char *name)
 {
     struct walk_seen seen;
     void *node = 0, *found = 0;
-    int during;
+    int during, rc;
 
     check(walk_seen_begin(&seen, NULL) && dcache_lookup(&mnt, d, name, &node) == 0 &&
               dcache_lookup_rcu(&mnt, d, name, &found, &seen) == 0 && found == node &&
@@ -198,8 +198,9 @@ static void hint_counts(void *d, const char *name)
     dcache_change_end(&mnt, d, "another");
     check(dcache_seen_still(&seen), "nor once it has ended");
     dcache_change_begin(&mnt, d, name);
-    during = dcache_seen_still(&seen) || dcache_seen(&seen, d, name) ||
-             dcache_lookup_rcu(&mnt, d, name, &found, &seen) != -EAGAIN;
+    during = dcache_seen_still(&seen) || dcache_seen(&seen, d, name);
+    rc = dcache_lookup_rcu(&mnt, d, name, &found, &seen);
+    during |= rc != -EBUSY && rc != -EAGAIN;
     dcache_forget(&mnt, d, name);
     if (node) {
         OPS->put(&mnt, node);
