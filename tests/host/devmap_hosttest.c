@@ -517,12 +517,6 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
-/** 1: the test has no interrupt flag, and nothing turns interrupts on. */
-int kirq_enabled(void)
-{
-    return 1;
-}
-
 /** Print nothing. */
 void klog(int level, const char *subsystem, const char *format, ...)
 {
@@ -685,12 +679,6 @@ void mm_get(struct mm *mm)
 
 /** Nothing, as `mm_get`. */
 void mm_put(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Nothing, as `mm_get`. */
-void mm_put_async(struct mm *mm)
 {
     (void)mm;
 }

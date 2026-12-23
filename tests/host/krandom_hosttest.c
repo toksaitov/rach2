@@ -11,7 +11,7 @@
  * Prints `krandom-test: fail: FILE:LINE: ROW` for each failed check and
  * exits with their count, capped at 120 so that it cannot wrap to 0.
  *
- * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/kirq_none.c
  */
 
 #include "krandom.c"
