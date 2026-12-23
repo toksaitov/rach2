@@ -468,10 +468,11 @@ int mem_lock_room(unsigned long have, unsigned long pages);
  * The tables stay, for `free_page_directory`. The last user of an address
  * space calls it (`mm_put`), once no other processor translates through
  * `dir` (`smp_space_release`), so that one flush at the end, on this
- * processor alone, is enough. The walk gives way to the big lock's waiters
- * and the tick's switch every bounded batch of pages (`sched_give_way`), so
- * the caller has made `dir` unreachable first: no thread, address space or
- * processor names it. Each architecture's mmu.c defines it.
+ * processor alone, is enough. The walk needs no big lock, and gives way to
+ * its waiters, when the caller holds it, and to the tick's switch every
+ * bounded batch of pages (`sched_give_way`), so the caller has made `dir`
+ * unreachable first: no thread, address space or processor names it. Each
+ * architecture's mmu.c defines it.
  */
 void free_user_pages(page_dir_t *dir);
 

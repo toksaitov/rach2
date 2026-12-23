@@ -216,6 +216,18 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
+/** 0: the test runs under the big lock throughout. */
+int bkl_pause(void)
+{
+    return 0;
+}
+
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
+{
+    (void)depth;
+}
+
 /** 1: a file may wait, so that `mm_reap` reaches `vm_file_reap`. */
 int vm_file_dead(void)
 {

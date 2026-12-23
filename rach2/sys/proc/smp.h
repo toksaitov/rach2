@@ -112,6 +112,18 @@ void bkl_take(int depth);
  * marked in a call (`flusher_main`) charges none, since it has no call. */
 void bkl_take_as(int depth, int key);
 
+/**
+ * Let go of the big lock across a step that needs nothing it guards, where
+ * the caller could sleep, and return the depth for `bkl_resume`; 0, with
+ * nothing let go, for a caller that does not hold the lock, has interrupts
+ * off or is in an interrupt, where `sched_give_way` gives nothing away
+ * either. To the code around it the step is a sleep.
+ */
+int bkl_pause(void);
+
+/** Take the big lock again at `depth`, as `bkl_pause` returned it. */
+void bkl_resume(int depth);
+
 /** The processors started and taking work, the boot processor counted. */
 int smp_cpu_count(void);
 

@@ -358,10 +358,14 @@ int mm_get_live(struct mm *mm)
 
 /** A victim's space stays on the list that the choice of a victim waits for
  * until its pages are back (`mem_oom_freed`), since the walk gives way and
- * the thread that makes it may be any user's, of any memory group. */
+ * the thread that makes it may be any user's, of any memory group. The walks
+ * run without the big lock: the tables are out of every other walk's reach
+ * by then, and what they give back, frames, records of the reverse map, swap
+ * slots and the counts of huge pages, each has its own lock. */
 void mm_put(struct mm *mm)
 {
     struct page_dir *dir;
+    int depth;
 
     if (!mm || !ref_put(&mm->users)) {
         return;
@@ -377,8 +381,10 @@ void mm_put(struct mm *mm)
     dir_forget(mm);
     mm->dir = NULL;
     mm->space_root = 0;
+    depth = bkl_pause();
     free_user_pages(dir);
     free_page_directory(dir);
+    bkl_resume(depth);
     if (mm->oom_victim) {
         mem_oom_freed(mm);
     }
