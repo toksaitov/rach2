@@ -206,24 +206,6 @@ static void ep_put(struct epoll *ep)
     }
 }
 
-/** The kinds of change (`wq_wake`) among the events `want`: data for the
- * events of input, room for those of output, and a hangup, which every
- * registration watches with EPOLLERR and EPOLLHUP. A wake of no kind
- * reaches no registration, as a wake whose key holds none of a
- * registration's events does not in Linux (fs/eventpoll.c:1457). */
-static uint32_t kinds_of(uint32_t want)
-{
-    uint32_t kinds = WQ_HANGUP;
-
-    if (want & (EPOLLIN | EPOLLPRI | EPOLLRDNORM | EPOLLRDBAND | EPOLLMSG)) {
-        kinds |= WQ_DATA;
-    }
-    if (want & (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND)) {
-        kinds |= WQ_ROOM;
-    }
-    return kinds;
-}
-
 /** Put `it` on the ready list of `ep`, at its tail or its head; the set's
  * `lock` is held. */
 static void rd_link(struct epoll *ep, struct epitem *it, int at_head)
@@ -314,7 +296,7 @@ static int ep_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint6
     }
     spin_lock_nested(&ep->lock, nest);
     ev = it->events;
-    if (!(ev & EPOLL_EVENTS) || !(kinds & kinds_of(ev))) {
+    if (!(ev & EPOLL_EVENTS) || !(kinds & POLL_KINDS(ev))) {
         spin_unlock(&ep->lock);
         return (ev & EPOLLEXCLUSIVE) ? 0 : 1;
     }
