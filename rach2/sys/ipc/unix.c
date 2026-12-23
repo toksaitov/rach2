@@ -1216,7 +1216,9 @@ static void enqueue(struct unix_sock *s, struct unix_msg *m)
  * (af_unix.c:2644-2647 in 6.18). A stream or sequenced-packet socket has one
  * peer, which state_lock pins: its senders sleep on `s`'s own queue, where
  * the room changes none of `s`'s own events, and its pollers on its own,
- * where it is room to write.
+ * where it is room to write. A receive calls this only when it found the
+ * queue full: each of those judges the room by `queue_full` under queue_lock,
+ * so none of them waits on a queue that was not.
  */
 static void wake_writers(struct unix_sock *s)
 {
@@ -3433,11 +3435,13 @@ static struct unix_msg *stream_at(struct unix_sock *s, uint32_t copied, int peek
 }
 
 /** Consume `chunk` bytes of the stream message `m` at the head of `s`'s
- * queue, and the message once they are all read. */
-static void stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chunk)
+ * queue, and the message once they are all read, and return whether the queue
+ * was full, when the caller wakes who waits for room (`wake_writers`). */
+static int stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chunk)
 {
     struct unix_msg *dead = NULL;
     uint32_t flags = spin_lock_irqsave(&s->queue_lock);
+    int full = queue_full(s);
 
     m->off += chunk;
     m->charge -= chunk;
@@ -3450,6 +3454,7 @@ static void stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chu
     if (dead) {
         msg_free(dead);
     }
+    return full;
 }
 
 /* What a stream receive carries from one look at its socket to the next
@@ -3507,11 +3512,11 @@ static struct unix_msg *stream_look(struct unix_sock *s, struct stream_look *l, 
  * past a change of credentials when they are asked for; the bytes read, or
  * `unix_recvfrom`'s errors before any. The receive lock is held throughout
  * but for a wait for data; a receive that may not wait keeps it then too.
- * Each consumption wakes the writers. Each turn looks at the socket once
- * (`stream_look`). The message found stays after the look, since only a
- * holder of the receive lock takes the head off while a call holds the
- * socket. SO_RCVTIMEO is read once, at the first look, and each wait for
- * data has what the waits before it left (af_unix.c:2841-2848).
+ * A consumption that found the queue full wakes the writers. Each turn looks
+ * at the socket once (`stream_look`). The message found stays after the look,
+ * since only a holder of the receive lock takes the head off while a call
+ * holds the socket. SO_RCVTIMEO is read once, at the first look, and each wait
+ * for data has what the waits before it left (af_unix.c:2841-2848).
  */
 static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                            uint32_t iovlen, uint32_t total, int flags, struct unix_in *in)
@@ -3569,8 +3574,7 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
         }
         copied += chunk;
         had_fds = take_fds(m, in, l.peek);
-        if (!l.peek) {
-            stream_consume(s, m, chunk);
+        if (!l.peek && stream_consume(s, m, chunk)) {
             wake_writers(s);
         }
         if (had_fds || copied >= total) {
@@ -3591,7 +3595,7 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
 static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                         uint32_t iovlen, uint32_t total, int flags, struct unix_in *in)
 {
-    int peek = (flags & MSG_PEEK) != 0;
+    int peek = (flags & MSG_PEEK) != 0, full = 0;
     struct unix_msg *m;
     uint64_t timeo;
     uint32_t chunk, saved;
@@ -3613,6 +3617,7 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
         saved = spin_lock_irqsave(&s->queue_lock);
         m = s->rq_head;
         if (m && !peek) {
+            full = queue_full(s);
             dequeue(s);
         }
         spin_unlock_irqrestore(&s->queue_lock, saved);
@@ -3641,6 +3646,8 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
     recv_unlock(s);
     if (!peek) {
         msg_free(m);
+    }
+    if (full) {
         wake_writers(s);
     }
     return rc;
