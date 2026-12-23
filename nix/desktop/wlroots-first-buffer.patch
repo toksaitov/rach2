@@ -1,11 +1,11 @@
-Rach2's change to wlroots 0.20.2: an X11 window whose first buffer is
-committed before the window is associated with its surface is mapped at the
-association.
+wlroots' own change ee497c4c6999, which 0.20.3 has: an X11 window whose first
+buffer is committed before the window is associated with its surface is mapped
+at the association.
 
 Xwayland sends the buffer on the Wayland socket and the message that pairs the
 window with its surface on the window manager's X11 socket, and a compositor
-that finds both readable may take the buffer first. wlroots maps the surface
-at a commit it hears of only after the pairing. No other commit comes, since
+that finds both readable may take the buffer first. 0.20.2 maps the surface at
+a commit it hears of only after the pairing. No other commit comes, since
 Xwayland waits for the frame callback of the first, which only a mapped
 surface gets, so a window that draws nothing more meanwhile stayed off the
 screen for good, as Steam's sign-in window now and then on a busy machine.
@@ -17,11 +17,11 @@ screen for good, as Steam's sign-in window now and then on a busy machine.
  
  	wl_signal_emit_mutable(&xsurface->events.associate, NULL);
 +
-+	// The X11 and Wayland connections are separate sockets, so the first
-+	// buffer may have been committed before the surface was associated. No
-+	// other commit follows it: Xwayland waits for its frame callback, which
-+	// only a mapped surface gets.
-+	if (xsurface->surface == surface && wlr_surface_has_buffer(surface)) {
++	// Wlroots communicates with Xwayland over both an X11 socket and a Wayland
++	// socket with no synchronization between the two. There is no guarantee that
++	// e.g. the WL_SURFACE_SERIAL X11 client message will be received on the X11
++	// socket before the first buffer attach/commit on the Wayland socket.
++	if (wlr_surface_has_buffer(surface)) {
 +		wlr_surface_map(surface);
 +	}
  }

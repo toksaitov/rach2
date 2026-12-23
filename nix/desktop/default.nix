@@ -193,7 +193,7 @@ let
   # leaves no X11 event in xcb's queue, and starts its programs without a copy
   # of its memory map; the patches say why. It takes the place of NixOS's
   # everywhere, the remote desktop's and the login window's too. wlroots
-  # 0.20.3 has the change for the output.
+  # 0.20.3 needs wlroots-queued-events.patch alone.
   # xfce4-session, which also takes NixOS's place everywhere, gives the
   # programs it starts no protection either.
   labwcPatched = final: prev: {
