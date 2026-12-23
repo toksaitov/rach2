@@ -747,9 +747,7 @@ static int32_t do_socket(int domain, int type, int protocol)
         sock->ns = proc_netns(current_proc);
     }
     if (domain == AF_INET || domain == AF_INET6) {
-        bkl_enter(); /* a thread's group is the big lock's */
-        socket_set_group(sock, cgroup_member(current_proc));
-        bkl_exit();
+        sock->group = cgroup_member_get(current_proc); /* socket_end puts it */
     }
     if (domain == AF_NETLINK) {
         int opened = netlink_open(sock, protocol);
