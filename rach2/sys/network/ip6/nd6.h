@@ -279,7 +279,7 @@ void nd6_if_remove(struct netdev *nd);
 
 /** Have the timer of neighbour discovery run by the tick whose low half is
  * `tick`, within 2^31 of now, for a deadline that was set; one that has passed
- * is the next tick's. The caller holds the big lock. */
+ * is the next tick's. The caller holds `net_lock`. */
 void nd6_by(uint32_t tick);
 
 /** The same by the whole tick count `tick`, however far away, or for 0 at the

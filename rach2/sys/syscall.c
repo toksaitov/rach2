@@ -3229,17 +3229,6 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
         }
     }
 
-    if (entry->type == FD_TYPE_SOCKET && entry->sock) {
-        int handled;
-        int32_t r = socket_gettstamp(entry->sock, request, arg, &handled);
-
-        if (!handled) {
-            r = socket_queue_ioctl(entry->sock, request, arg, &handled);
-        }
-        if (handled) {
-            return r;
-        }
-    }
     if ((entry->type == FD_TYPE_SOCKET && entry->sock) || entry->type == FD_TYPE_UNIX) {
         int handled;
         int32_t r = netif_ioctl(
@@ -3402,6 +3391,17 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     }
     if (fs_ioctl_none(entry, request)) {
         return -ENOTTY;
+    }
+    if (fd_net_unlocked(entry)) {
+        int handled;
+
+        rc = socket_gettstamp(entry->sock, request, arg, &handled);
+        if (!handled) {
+            rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        }
+        if (handled) {
+            return rc;
+        }
     }
     bkl_enter();
     rc = ioctl_locked(entry, request, arg);
@@ -4103,15 +4103,8 @@ static int syscall_refused_wait(process_t *p, long ret)
 
 void syscall_loop_drain(void)
 {
-    if (!ip_loop_pending()) {
-        return;
-    }
-    if (bkl_held()) {
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-    } else {
-        bkl_enter();
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-        bkl_exit();
+    if (ip_loop_pending()) {
+        (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
     }
 }
 
@@ -4162,8 +4155,8 @@ static void syscall_clock_unlock(void)
  * and signalfd nothing more, pipe on the list of pipes and inotify_init on
  * that of the instances under the list's lock, which inotify_rm_watch takes
  * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
- * dup2 and dup3 take the big lock themselves for a source whose count it
- * guards (`dup_big`). A program's threads make hundreds of these calls as
+ * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
+ * (`dup_big`). A program's threads make hundreds of these calls as
  * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)
@@ -4451,8 +4444,9 @@ static void _syscall_handler(isr_params_t *params)
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
  * and readv and writev for a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`),
- * or for a file or directory of a type that sets `reads_unlocked`
+ * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
+ * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
+ * file or directory of a type that sets `reads_unlocked`
  * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
  * fstat admits (`stat_at_unlocked`), and

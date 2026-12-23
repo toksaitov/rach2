@@ -72,7 +72,7 @@ static uint64_t swept_all; /* the tick of the last sweep of a full table */
 
 /* The timer of the sweeps, which runs while there is a flow. */
 static void ct_sweep(void);
-static struct bkl_timer sweeper = BKL_TIMER_INIT(ct_sweep, BKL_TICK_NETLINK);
+static struct bkl_timer sweeper = NET_TIMER_INIT(ct_sweep, BKL_TICK_NETLINK);
 static uint32_t salt;
 static uint32_t last_id;
 

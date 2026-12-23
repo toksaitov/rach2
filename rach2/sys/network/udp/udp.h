@@ -54,9 +54,11 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
                uint16_t len, const struct net_rxerror *error);
 
 /**
- * Send the `plen` bytes at `payload` as a datagram from `sock` to
- * `dst_ip`:`dst_port`: from its bound address, or the one `ip_source`
- * chooses for a socket bound to any, and its port, with its hop limit.
+ * Send the datagram at `dgram` from `sock` to `dst_ip`:`dst_port`: UDP_HDR_SIZE
+ * bytes for the header, which this writes, and the `plen` bytes of its payload
+ * after them, all in the kernel's memory, since they are read with interrupts
+ * off. It goes from the socket's bound address, or the one `ip_source` chooses
+ * for a socket bound to any, and its port, with its hop limit.
  *
  * Over IPv6 the socket's options apply (socket.h): the hop limit is
  * IPV6_MULTICAST_HOPS for a group and IPV6_UNICAST_HOPS otherwise, or with
@@ -83,10 +85,9 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
  * `opt` that is not this machine's or an interface that disagrees, and
  * -ENODEV for an interface of `opt` that does not exist. A
  * payload past UDP_PAYLOAD_MAX, or UDP6_PAYLOAD_MAX over IPv6, is
- * -EMSGSIZE, and -ENOMEM is one past a frame that no block holds. Takes
- * `net_lock` itself.
+ * -EMSGSIZE. Takes `net_lock` itself.
  */
-int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *payload,
+int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, uint8_t *dgram,
            uint16_t plen, const struct net_txopt *opt);
 
 /** Bind `sock` to `port` at its `local_ip`: 0 on success, -1 on conflict,

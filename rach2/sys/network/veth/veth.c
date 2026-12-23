@@ -105,10 +105,14 @@ static struct veth *veth_take(void)
  * record. */
 static void veth_remove(struct veth *v)
 {
+    uint32_t flags;
+
     netdev_withdraw(&v->nd);
     klog(KLOG_INFO, "veth", "%s: removed", v->nd.name);
+    flags = net_lock();
     v->peer = 0;
     v->used = 0;
+    net_unlock(flags);
 }
 
 /** The peer's request in a veth's IFLA_INFO_DATA of `len` bytes at `data`,
@@ -141,6 +145,7 @@ static int veth_newlink(const struct netdev_link_args *a, const uint8_t *data, u
 {
     struct netdev_link_args pa;
     struct veth *x, *y;
+    uint32_t flags;
     int rc = veth_peer_args(data, data_len, &pa);
 
     if (rc) {
@@ -166,8 +171,10 @@ static int veth_newlink(const struct netdev_link_args *a, const uint8_t *data, u
         veth_remove(y);
         return rc;
     }
+    flags = net_lock();
     x->peer = y;
     y->peer = x;
+    net_unlock(flags);
     if (netdev_link_args_up(&pa) && (rc = netconf_set_up(&y->nd, 1)) != 0) {
         veth_remove(x);
         veth_remove(y);
