@@ -1443,8 +1443,24 @@ void proc_release(process_t *p);
  * numbering, that of the first PID namespace; NULL for none. The caller
  * holds the list lock or is in a read section of RCU, and the record stays
  * while it does, as with Linux's find_task_by_vpid; a caller that keeps it
- * longer, or that may sleep, takes it by `get_process_ref`. */
+ * longer, or that may sleep, takes it by `get_process_ref`. A growth of the
+ * pid index or an exchange of ids meanwhile hides no record. */
 process_t *get_process(uint32_t pid);
+
+/**
+ * Begin a walk of the pid index, or of the records' numbers, that holds no
+ * list lock, and return the mark for `pid_walk_again`, as Linux's
+ * read_seqcount_begin does. It waits, without a sleep, for the end of a growth
+ * of the index or of an exchange of ids that is under way. The caller is in a
+ * read section of RCU or holds the list lock, and is not itself between the
+ * two ends of such a move. Any context but an NMI.
+ */
+uint32_t pid_walk_begin(void);
+
+/** Whether records have moved since `pid_walk_begin` gave `mark`: a walk that
+ * found nothing may then have missed its record, and a number read from a
+ * record may be the one it had before or after, so the caller walks again. */
+int pid_walk_again(uint32_t mark);
 
 /**
  * The record whose `pid` is `pid`, as `get_process` finds it, with a

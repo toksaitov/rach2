@@ -989,14 +989,17 @@ uint32_t pid_seen_by(const process_t *viewer, uint32_t kid)
     const struct pidns *v;
     const struct pid_held *h;
     const process_t *p;
-    uint32_t nr = kid;
+    uint32_t mark, nr = kid;
 
     rcu_read_lock();
     v = proc_pidns(viewer);
     if (v != &init_pidns && kid != 0) {
-        p = get_process(kid);
-        h = p ? NULL : pid_held_find(kid);
-        nr = p ? pid_in(p, v) : h ? pid_number(h->ns, h->nr, kid, v) : 0;
+        do {
+            mark = pid_walk_begin();
+            p = get_process(kid);
+            h = p ? NULL : pid_held_find(kid);
+            nr = p ? pid_in(p, v) : h ? pid_number(h->ns, h->nr, kid, v) : 0;
+        } while (pid_walk_again(mark));
     }
     rcu_read_unlock();
     return nr;
@@ -1014,20 +1017,25 @@ uint32_t pid_seen_of(const process_t *p)
 
 void pid_nums_set(struct pid_nums *n, uint32_t kid)
 {
-    struct pidns *old = n->ns, *ns = NULL;
+    struct pidns *old = n->ns, *ns;
     const struct pid_held *h;
     const process_t *p;
+    uint32_t mark;
 
     rcu_read_lock();
-    p = kid != 0 ? get_process(kid) : NULL;
-    h = p || kid == 0 ? NULL : pid_held_find(kid);
-    if (p && proc_pidns(p) != &init_pidns) {
-        ns = proc_pidns(p);
-        k_memcpy(n->nr, p->nspid, sizeof(n->nr));
-    } else if (h) {
-        ns = h->ns;
-        k_memcpy(n->nr, h->nr, sizeof(n->nr));
-    }
+    do {
+        mark = pid_walk_begin();
+        ns = NULL;
+        p = kid != 0 ? get_process(kid) : NULL;
+        h = p || kid == 0 ? NULL : pid_held_find(kid);
+        if (p && proc_pidns(p) != &init_pidns) {
+            ns = proc_pidns(p);
+            k_memcpy(n->nr, p->nspid, sizeof(n->nr));
+        } else if (h) {
+            ns = h->ns;
+            k_memcpy(n->nr, h->nr, sizeof(n->nr));
+        }
+    } while (pid_walk_again(mark));
     n->ns = ns && ref_get_live(&ns->c.refs) ? ns : NULL;
     rcu_read_unlock();
     if (old) {
@@ -1121,17 +1129,22 @@ int pidns_seen(const struct pidns *ns)
 
 /** The record whose number in the PID namespace `v`, not the first, is
  * `pid`, or NULL. The caller holds the list lock or is in a read section of
- * RCU. */
+ * RCU. A walk that found nothing while two records exchanged their numbers may
+ * have passed both, and is done again. */
 static process_t *named_in(const struct pidns *v, uint32_t pid)
 {
     process_t *p;
+    uint32_t mark;
 
-    proc_for_each(p)
-    {
-        if (p->state != PROC_UNUSED && pid_in(p, v) == pid) {
-            return p;
+    do {
+        mark = pid_walk_begin();
+        proc_for_each(p)
+        {
+            if (p->state != PROC_UNUSED && pid_in(p, v) == pid) {
+                return p;
+            }
         }
-    }
+    } while (pid_walk_again(mark));
     return NULL;
 }
 
