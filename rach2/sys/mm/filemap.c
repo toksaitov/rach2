@@ -405,6 +405,35 @@ static int filemap_share(struct vm_file *f, uint32_t pgoff, uintptr_t *phys)
     return rc == -EIO || shmem_quota_full(m->sh) ? -ENXIO : -ENOMEM;
 }
 
+/**
+ * Lend the pages `first` to `first + count - 1` of a file in memory, or of
+ * shared anonymous memory, that have a frame, as `filemap_around_disk` lends
+ * a disk file's, so that a read maps up to sixteen a fault: Linux's
+ * shmem_vm_ops has filemap_map_pages for its map_pages (mm/shmem.c). A page
+ * past the file's end, in swap or never written is left to its own fault.
+ * Under the big lock, which keeps the table; `hits` says nothing here.
+ * Returns the pages lent.
+ */
+static uint32_t filemap_around(struct vm_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
+                               int hits)
+{
+    const struct filemap *m = (const struct filemap *)f;
+    uint32_t i, have = 0, lent = 0;
+
+    (void)hits;
+    for (i = 0; i < count; i++) {
+        phys[i] = m->sh != &m->own && ((uint64_t)first + i) * PAGE_SIZE >= m->sh->size
+                      ? 0
+                      : shmem_resident(m->sh, first + i);
+        if (phys[i]) {
+            have |= 1u << i;
+            lent++;
+        }
+    }
+    frame_ref_some(phys, have);
+    return lent;
+}
+
 /** The KRFFS boot-root node the mapping's file is now, including through a
  * bind mount, or NULL for a file of another type. */
 static void *filemap_node(const struct filemap *m)
@@ -1793,6 +1822,7 @@ struct vm_file *filemap_shared(const fd_entry_t *e, struct shmem *sh)
         sh->maps++;
         f->fill = NULL;
         f->share = filemap_share;
+        f->around = filemap_around;
         f->unlocked = 0;
     }
     return f;
@@ -2288,6 +2318,7 @@ struct vm_file *filemap_anon_shared(void)
     }
     m->vf.refs = 1;
     m->vf.share = filemap_share;
+    m->vf.around = filemap_around;
     m->vf.release = filemap_release;
     if ((m->vf.path = kmalloc(sizeof(anon_shared_name))) != NULL) {
         k_memcpy(m->vf.path, anon_shared_name, sizeof(anon_shared_name));
