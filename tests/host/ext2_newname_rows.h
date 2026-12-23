@@ -3,8 +3,9 @@
  * after ext2_async_rows.h, for the removal of a name in a directory block
  * the device has never had a name in (`dir_remove_new`): it writes nothing
  * and waits for nothing, and no state a power cut can leave has a file
- * without a name or a name's older file; and for the removal of a file that
- * was copied, which leaves the file or its copy.
+ * without a name or a name's older file; for the removal of a file that was
+ * copied, which leaves the file or its copy; and for a name added to the block
+ * of a removal kept back, which goes with no write made for the removal.
  */
 #ifndef EXT2_NEWNAME_ROWS_H_
 #define EXT2_NEWNAME_ROWS_H_
@@ -458,6 +459,43 @@ static void newname_copied_row(int part, int added)
                          : "each state has the file or its copy");
 }
 
+/** Whether the name given last is there only with the file made before it. */
+static int newname_ahead(void)
+{
+    return newname_absent("/a/n") || (newname_is("/a/n", 1) && newname_is("/b/y", 0));
+}
+
+/**
+ * Remove a file whose removal is kept back, make one in another directory,
+ * and rename a new one to a free name in the first, in the block of the
+ * removal; then make a fourth and remove it, whose free has the removals kept
+ * back written. The capture ends there: no state up to it may have the new name
+ * without the file made before it, a branch without its commit.
+ */
+static void newname_ahead_row(void)
+{
+    void *a = 0, *b = 0;
+    int rc;
+
+    if (flush_row_mount()) {
+        a = newname_dir(mnt.root, "a", "/a");
+        b = newname_dir(mnt.root, "b", "/b");
+        rc = newname_file(a, "x", 2);
+        check(rc == 0 && OPS->sync(&mnt) == 0 && newname_capture(),
+              "a file made and synced in a directory beside another");
+        rc = OPS->unlink(&mnt, a, "x");
+        rc = rc == 0 ? newname_file(b, "y", 0) : rc;
+        rc = rc == 0 ? newname_file(a, "l", 1) : rc;
+        check(rc == 0 && OPS->rename(&mnt, a, "l", a, "n") == 0,
+              "it is removed, one made in the other and one renamed in its place");
+        rc = newname_file(mnt.root, "t", 3);
+        check(rc == 0 && OPS->unlink(&mnt, mnt.root, "t") == 0, "and a fourth comes and goes");
+        newname_put_dir(b);
+        newname_put_dir(a);
+    }
+    newname_judge(newname_ahead, "no state has the later name without the earlier file");
+}
+
 /** The rows of the removal of names the device has never had, and of what
  * goes before the removal of one it has. */
 static void newname_rows(void)
@@ -470,6 +508,7 @@ static void newname_rows(void)
     newname_copied_row(0, 0);
     newname_copied_row(1, 0);
     newname_copied_row(0, 1);
+    newname_ahead_row();
 }
 
 #endif

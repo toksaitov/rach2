@@ -1921,8 +1921,8 @@ static void newdir_named(struct ext2_mount *em, uint32_t ino, uint32_t dir, uint
  * absence otherwise finds it on the device, as if each removal had been
  * written at its call: the free of any other inode and the fsync of any file,
  * by the records of all directories (`ext2_removals_commit`), and the removal
- * of its directory and a name added in another block of it, which may be the
- * same name, by the directory's record (`removal_settle`, `removal_order`).
+ * of its directory and a name added to it, by the directory's record
+ * (`removal_settle`, `removal_order`).
  */
 
 /** The cache block of the removals kept back from directory `ino`, or 0. It
@@ -1944,19 +1944,6 @@ static int removal_settle(struct ext2_mount *em, uint32_t ino)
     uint32_t blk = removal_block(em, ino);
 
     return blk != 0 ? bcache_sync_block_ordered(em->dev, blk) : 0;
-}
-
-/**
- * Order after the removals kept back from directory `d` an entry about to be
- * written at byte `off` of the volume, in another block of `d`: it may give
- * a removed name again, and a stop between the two would leave both. One
- * write of their own block takes both changes. 0, or -errno.
- */
-static int removal_order(struct ext2_mount *em, const struct ext2_node *d, uint64_t off)
-{
-    uint32_t blk = removal_block(em, d->ino);
-
-    return blk != 0 && blk != off >> BCACHE_BLOCK_SHIFT ? order_after(em, blk) : 0;
 }
 
 /**
@@ -2075,6 +2062,52 @@ int ext2_removals_commit(struct ext2_mount *em)
         em->removed_at = 0;
     }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return rc;
+}
+
+/** The mark of the last removal kept back from directory `ino` when they are
+ * in the cache block `blk` and not yet written on account of one, or 0. */
+static uint64_t removal_unwritten(struct ext2_mount *em, uint32_t ino, uint64_t blk)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    const struct ext2_newdir *e = *newdir_link(em, ino);
+    uint64_t at = e && e->cut == blk && e->cut_at != e->cut_written ? e->cut_at : 0;
+
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return at;
+}
+
+/**
+ * Put the removals kept back from directory `d`, whose lock the caller holds,
+ * before an entry about to be written at byte `off` of the volume. In another
+ * block of `d` the entry goes after them, since it may give a removed name
+ * again, and a stop between the two would leave both. In their own block they
+ * are written first: what waits for them, a free or an fsync, would later
+ * write the block for their sake, and with it the new name, long before the
+ * names given ahead of that one: a branch on a commit the device has not. The
+ * caller holds no buffer. 0, or -errno.
+ */
+static int removal_order(struct ext2_mount *em, const struct ext2_node *d, uint64_t off)
+{
+    uint64_t own = off >> BCACHE_BLOCK_SHIFT;
+    uint32_t blk = removal_block(em, d->ino);
+    uint64_t at;
+    int rc;
+
+    if (blk == 0) {
+        return 0;
+    }
+    if (blk != own) {
+        return order_after(em, blk);
+    }
+    at = removal_unwritten(em, d->ino, own);
+    if (at == 0) {
+        return 0;
+    }
+    rc = bcache_sync_block_ordered(em->dev, own);
+    if (rc == 0) {
+        removal_written(em, d->ino, at);
+    }
     return rc;
 }
 
@@ -2872,8 +2905,8 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
 }
 
 /** The byte of the volume of byte `at` of directory `d` into `*off`, for an
- * entry about to be written there, after the removals kept back from another
- * block of `d` (`removal_order`). 0, or -errno. */
+ * entry about to be written there, after the removals kept back from `d`
+ * (`removal_order`). 0, or -errno. */
 static int entry_place(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint64_t *off)
 {
     int rc = dir_block_at(em, d, at, off);
