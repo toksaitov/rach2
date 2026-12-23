@@ -1171,6 +1171,10 @@ static void lookup_races_close(void)
     e = fd_get(race_second->fds, race_fd);
     check(race_closed == 1 && !e,
           "a close before the lookup's hold releases at once, and the lookup fails");
+    current_proc = race_first;
+    check(!fd_held_elsewhere(race_first->fds, race_fd),
+          "the lookup that failed holds the number no more, though its call goes on");
+    current_proc = race_second;
     check(fd_holds_claim(0, &claimed) == -1 && race_second->fd_holding == 0,
           "the failed lookup's call has nothing to release");
     current_proc = race_first;
@@ -1198,6 +1202,51 @@ static void lookup_races_close(void)
           "a close just after the call's end clears the hold releases at once");
     check(!race_first->fds->lock.locked, "the table's lock is free after the lookups");
     race_teardown("the lookup and the close leave nothing allocated");
+}
+
+/** The first sharer gets the number `fd`, which the second gave back while
+ * its call goes on, opens the console on it, and closes it. */
+static void number_reused(int fd, const char *what)
+{
+    fd_entry_t *claimed = 0;
+
+    current_proc = race_first;
+    check(fd_alloc(race_first->fds) == fd, "the first sharer gets the number given back");
+    fd_slot(race_first->fds, fd)->type = FD_TYPE_CONSOLE;
+    fd_install(race_first->fds, fd);
+    check(fd_holds_claim(0, &claimed) == -1, "the open's call ends");
+    check(fd_close_claim(race_first->fds, fd, &claimed) == 1, what);
+    fd_free(race_first->fds, fd);
+    current_proc = race_second;
+}
+
+/**
+ * A call that gives a number back and goes on holds it no more, so that the
+ * close of the sharer that gets the number next releases the descriptor at
+ * once: after a reservation given back (`fd_free`), as by an open that
+ * fails or begins again, and after a descriptor the call had looked up and
+ * then closed itself (`fd_free_after`).
+ */
+static void numbers_given_back(void)
+{
+    fd_entry_t *claimed = 0;
+    int fd;
+
+    check(race_setup() == 0, "two sharers for the numbers given back");
+    fd = fd_alloc(race_second->fds);
+    check(fd > race_fd && fd_free(race_second->fds, fd) == 0,
+          "the second sharer reserves a number and gives it back");
+    number_reused(fd, "a close is not left to a call that gave the number back");
+    check(fd_get(race_second->fds, race_fd) != 0 &&
+              fd_close_claim(race_second->fds, race_fd, &claimed) == 1,
+          "a call's own hold does not keep it from releasing what it closes");
+    fd_ofd_unref(claimed->ofd);
+    fd_free_after(race_second->fds, race_fd, claimed);
+    number_reused(race_fd, "a close is not left to a call that closed the number's last file");
+    check(fd_holds_claim(0, &claimed) == -1 && race_second->fd_holding == 0,
+          "the second sharer's call has nothing to release");
+    check(!race_first->fds->lock.locked, "the table's lock is free after the numbers");
+    race_teardown("the numbers given back leave nothing allocated");
 }
 
 /**
@@ -1758,6 +1807,7 @@ int main(void)
     description_watch();
     shared_closes();
     lookup_races_close();
+    numbers_given_back();
     lookup_races_dup2();
     lookup_holds_during_dup2();
     lookup_races_growth();

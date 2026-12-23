@@ -43,6 +43,7 @@ ext2probe ext2
 lockwaitprobe ext2
 musl/inodechurnmusl ext2
 musl/renlockmusl ext2
+musl/closeheldmusl ext2
 krffsprobe krffsmount
 loopdevprobe loopdev
 diskfull diskfull
