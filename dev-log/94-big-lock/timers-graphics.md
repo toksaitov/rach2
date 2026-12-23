@@ -6,6 +6,7 @@ What the starts of six programs showed of three parts of the kernel, read on 23 
 * **Chapter 1 is cured but for its step e, on `later/timers`.** Each part of the kernel that has something to do later owns a timer, and work that may sleep has its queue. An idle guest without a USB controller asks no service and takes the big lock at no tick. Its steps c and d run on the LENOVO since 23 December in 50164a188; the queue does not yet.
 * **Chapter 2 is cured but for the lock of the run queues, on `later/sleepers` and `later/timer-lists`:** each sleeping thread, timer descriptor, alarm and POSIX timer has a timer of its own, so no tick and no interrupt walks a list. A short sleep ends as late beside 3,000 sleepers, or 16,000 timers that wait, as beside none. The lock has [a page of its own](run-queues.md).
 * **The worst case was a machine without a serial port.** It asked for a poll of that port every millisecond, for ever. In an idle guest that is 3,891 timer interrupts in 4 s; with the repair it is 92.
+* **Chapter 4 is cured but for the probe of a monitor, on `later/drm-queues`:** a picture has a queue of its own that runs ahead of the programs, and neither its call nor its end waits for the big lock on the i915.
 * **The two faults of the graphics show in no start.** The gap of Firefox and Chromium lies in the kernel's work before the window, not in the way to the graphics (chapter 3).
 
 **About the figures.** "LENOVO" is `bkl/tick` over 23 to 24 s with one start in it, and the three starts of `out.33-f35a12855`. The profile was on, and its share is not taken out of the price of an interrupt. Steam's start takes 2.67 s more of the kernel's time than on Linux, counted without the timer's interrupts, so chapters 1 and 2 come on top of that. All seconds here are processor time over four processors, not seconds until the picture.
@@ -250,6 +251,35 @@ No wait for a graphics lock or fence shows in the records. **The browsers' gap i
 
 **The cure.** After 1f: pictures in a queue of their own; then the probe out of the big lock, with step 9 of the big lock's plan. A second thread for the probes alone would do the first half at once, but **only makes the fault cheaper.** **What could break:** a probe that changes the outputs while a picture is on its way; Linux's order of the mode's locks covers it. **Proof:** a virtual monitor plugged in and out in a guest while a program draws; the longest gap between two pictures.
 
+### What it gave
+
+Written on `later/drm-queues`, over `later/timer-lists`: b811a9e6d and a7a3f8a5c. A picture waited for the big lock in three places. Two are gone, and the third concerns only the displays of a guest.
+
+* **Behind the late works, in the one thread.** `kdrm` is gone. Each queued picture is a work of the queue `kdrm_flip`, whose threads run ahead of the programs, and each queued mode set one of `kdrm_modeset`, one after the other: Linux's two queues. The drivers' works and the events of the monitors are one work of the shared queue.
+* **At the start of every call that hands over a picture,** only to ask whether the caller is the display's master. This one the reading had missed, and it touches every frame of a compositor. The device now keeps the number of the master's record beside the master, so the question reads two words and takes no lock. Linux takes a small lock of its own there (`drm_is_current_master`, `drm_auth.c`).
+* **In the drivers of vkms, virtio-gpu and bochs,** whose display calls still need the big lock. The i915 and the loader's screen (`fbdrm`) do not.
+
+`pictures.c` hands over pictures whose drawing ends 3 ms later, at 60 a second, on a guest with 4 processors. Both kernels are test kernels: vkms does without the big lock as the i915 does, and one thread holds the lock 60 ms at a time while 900 late works come due. 60 pictures, one boot each:
+
+| | Before, 7c5becf93 | After |
+|---|---:|---:|
+| From picture to picture, ms, mean | 72.8 | 20.8 |
+| Median | 66.7 | 16.7 |
+| 9 of 10 | 116.7 | 33.3 |
+| Longest | 133.3 | 66.7 |
+| Pictures later than their frame | 60 | 9 |
+| The call that hands one over, ms, mean and longest | 48.45, 59.9 | 0.03, 0.1 |
+
+Alone, beside the late works without the held lock, and beside 12 threads that compute, both show a picture every 16.7 ms, but for one late picture of the old kernel beside the 12. So the gain is only where somebody holds the big lock long.
+
+**Not explained: the 9 late pictures that are left.** The holder keeps its processor for the whole 60 ms, since a thread inside the kernel is not switched, so whatever was to run there next waits. That is by reading; no trace was taken.
+
+**What stays: the probe of a monitor.** It holds the display's own lock, `mode_lock`, while it reads the monitor's data, and a picture needs that lock too. On Linux a picture of wlroots waits for a probe as well, since it names the connector and so takes `connection_mutex`. Only the master's own question probes, or a plug. No change is planned.
+
+**The case that could break** is a call that waits, finds a queued picture before its own and finishes it itself, while that picture's work waits for the lock. The same program built with `-DRACE` makes it 300 times, every fifth with a mode set. On the lock checker's kernel, x86-64, once: 564 runs of a work found their picture finished by the call, all 300 records were freed once, the free memory stayed, and the checker reported nothing.
+
+**Not checked:** i686 in a guest, a desktop, the i915 itself, a real monitor plugged in and out, and the suites. The host tests of the display pass.
+
 ## The same design as Linux's
 
 * **The wait for the graphics:** a short look, 8 us at most, then a sleep that the interrupt ends (`i915_request.c:1701`; Linux 1901 to 2050). Ours lacks Linux's test in the short look for a signal or another thread that wants the processor. At 8 us that hardly matters.
@@ -289,6 +319,7 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 * `services.c` goes through the services one stage at a time: an idle machine, 2 s of sound, the vblanks of two displays, POSIX timers and a reader of the kernel's log, with the rows of `bkl/tick` for each. Its guest has two processors, a second display (`rach2.vkms`) and an HD Audio codec that plays to nobody.
 * `short-heap.c` is the kernel heap that runs short, on i686 with 2 GiB and a read-only ext2 disk that holds `holes`, a file of 133 GiB with nothing in it.
 * `look.c` is the timers under the big lock while another processor holds it. It needs a test kernel, in no commit, in which `sched_yield` of the thread named `holdbkl` holds the lock for 60 ms.
+* `pictures.c` times the pictures of vkms (`rach2.vkms` on the kernel's command line) whose drawing ends 3 ms after the call, alone, beside threads that compute and beside late works. With `-DRACE` it is the race of a call that finishes a queued picture. It needs the kernel's headers for programs (`-D__linux__ -idirafter` a directory with `drm`, `linux`, `asm` and `asm-generic`), and for its last part a test kernel, in no commit, in which vkms's flags have `DRIVER_KMS_UNLOCKED` and `sched_yield` of the thread named `holdbkl` holds the big lock for 60 ms.
 * `slice.c` times a switch between two processes on one processor, and how late a thread wakes beside one or three that compute, after a sleep of 7.3 ms or of a random length.
 * `late.c` is the sleep beside a boot processor that stands. It needs a test kernel in which the tick of the thread named `stand` spins for a second, once, with interrupts off.
 * `lock-loads/` holds the guest of the lock checker's run. `guest.py KERNEL PROGRAMS LOG LOADS` boots a kernel of `make ARCH=x86_64 rach2-lockdep`; `init.c` runs the loads and prints the checker's state after each, and `merge.py LOG...` joins the orders of several guests in one graph and looks for a cycle. `netusb.c` talks TCP over three network cards and reads a USB stick that the host takes away and gives back. The other loads are `missing-pages.c` and `heap-cross.c` of `92-apps/start-faults/` on `task/6898`, `race.c`, `protect.c` and `short.c` of `92-apps/open-start/` on `task/6899`, each linked with `wraps.c` and `-Wl,--wrap=mount -Wl,--wrap=reboot`, and `swapvmamusl`.
