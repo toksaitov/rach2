@@ -205,6 +205,36 @@ void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
     vfs_desc_open(dir->mnt);
 }
 
+/**
+ * The directory and the name are read together under `names_lock`, with a
+ * hold on the directory, which every type takes without sleeping, so a
+ * rename meanwhile gives the old pair or the new one, and the attributes are
+ * read after it, since a type's `getattr` may sleep.
+ */
+int vfs_name_entry(const struct vfs_name *name, const struct vfs_mount *mnt, uint64_t *dir_ino,
+                   char *leaf)
+{
+    uint32_t flags = spin_lock_irqsave(&names_lock);
+    struct vfs_ref dir = name->parent;
+    struct vfs_stat st;
+    int rc;
+
+    if (dir.mnt != mnt) {
+        spin_unlock_irqrestore(&names_lock, flags);
+        return -1;
+    }
+    vfs_ref_hold(&dir);
+    k_memcpy(leaf, name->leaf, k_strlen(name->leaf) + 1);
+    spin_unlock_irqrestore(&names_lock, flags);
+    rc = vfs_getattr(dir.mnt, dir.node, &st);
+    vfs_ref_put(&dir);
+    if (rc != 0) {
+        return -1;
+    }
+    *dir_ino = st.ino;
+    return 0;
+}
+
 /** Whether two held nodes of the same file system are the same inode. */
 static int same_node(struct vfs_mount *mnt, void *a, void *b)
 {

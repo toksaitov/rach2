@@ -99,6 +99,10 @@ struct inotify {
 
 int inotify_watches;
 static struct watch *by_file[WATCH_SLOTS];
+/* The events the watches of each chain of `by_file` ask for, together. It
+ * changes under the big lock and is read without it, each slot as one word
+ * (`inotify_desc_wanted`). */
+static volatile uint16_t file_wants[WATCH_SLOTS];
 static struct watch *by_wd[WATCH_SLOTS];
 static struct inotify *instances;
 static uint32_t cookies;
@@ -132,9 +136,23 @@ static struct watch *find_wd(const struct inotify *in, int32_t wd)
     return NULL;
 }
 
-/** Put `w`, whose owner, file and descriptor are set, at the head of its
- * file's chain, its descriptor's chain and its instance's list, and count
- * it. */
+/** Store in `file_wants` what the chain of the file `ino` of the base mount
+ * `mnt` asks for now, after a watch came to it, left it or changed its
+ * mask. */
+static void count_wants(const struct vfs_mount *mnt, uint64_t ino)
+{
+    uint32_t slot = file_slot(mnt, ino), wants = 0;
+    const struct watch *w;
+
+    for (w = by_file[slot]; w; w = w->fnext) {
+        wants |= w->mask;
+    }
+    file_wants[slot] = (uint16_t)(wants & IN_ALL_EVENTS);
+}
+
+/** Put `w`, whose owner, file, descriptor and mask are set, at the head of
+ * its file's chain, its descriptor's chain and its instance's list, and
+ * count it. */
 static void link_watch(struct watch *w)
 {
     struct watch **head = &by_file[file_slot(w->mnt, w->ino)];
@@ -161,6 +179,7 @@ static void link_watch(struct watch *w)
     *head = w;
     w->owner->nwatches++;
     inotify_watches++;
+    count_wants(w->mnt, w->ino);
     vfs_mount_watches(w->mnt, 1);
 }
 
@@ -183,6 +202,7 @@ static void free_watch(struct watch *w)
     }
     w->owner->nwatches--;
     inotify_watches--;
+    count_wants(w->mnt, w->ino);
     vfs_mount_watches(w->mnt, -1);
     kfree(w);
 }
@@ -321,6 +341,25 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
 int inotify_mount_watched(const struct vfs_mount *mnt)
 {
     return mnt && *(volatile const int *)&vfs_mount_base(mnt)->inotify_watched != 0;
+}
+
+int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
+{
+    const struct vfs_mount *mnt = ofd->vmnt;
+    uint32_t wants;
+
+    if (!mnt) {
+        return inotify_mount_watched(ofd->dev_mnt ? ofd->dev_mnt : ofd->synth_mnt);
+    }
+    if (!inotify_mount_watched(mnt)) {
+        return 0;
+    }
+    mnt = vfs_mount_base(mnt);
+    wants = file_wants[file_slot(mnt, ofd->ino)];
+    if (ofd->leaf) {
+        wants |= file_wants[file_slot(mnt, ofd->parent_ino)];
+    }
+    return (wants & mask) != 0;
 }
 
 struct vfs_mount *inotify_desc_file(const struct open_file *ofd, uint64_t *ino)
@@ -584,6 +623,7 @@ int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, ui
                 return -EEXIST;
             }
             w->mask = (mask & IN_MASK_ADD) ? w->mask | keep : keep;
+            count_wants(base, ino);
             return w->wd;
         }
     }

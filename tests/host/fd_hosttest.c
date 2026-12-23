@@ -34,6 +34,7 @@ struct process;
 static void setup_process_stack(struct process *proc, void (*entry_point)(void));
 static struct process *kthread_create(const char *name, void (*entry)(void));
 #include "fs/vfs.h"
+#include "io/inotify.h"
 #include "compat/waketime_none.h"
 #include "lib/kerrno.h"
 #include "mm/kheap.h"
@@ -408,10 +409,15 @@ void inotify_desc(struct open_file *ofd, uint32_t mask)
     (void)mask;
 }
 
-/** Whether a watch is on `mnt`'s file system, as inotify.c reads it. */
-int inotify_mount_watched(const struct vfs_mount *mnt)
+/* The events the watches of a watched file system ask for, of any file. */
+static uint32_t watches_want;
+
+/** Whether a watch may want one of the events `mask` of `ofd`: when its file
+ * system is watched and the watches ask for one, as inotify.c answers. */
+int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask)
 {
-    return mnt && vfs_mount_base(mnt)->inotify_watched != 0;
+    return ofd->vmnt && vfs_mount_base(ofd->vmnt)->inotify_watched != 0 &&
+           (watches_want & mask) != 0;
 }
 
 /* The times the big lock was taken. */
@@ -1653,20 +1659,21 @@ static void description_holders(void)
 
 /**
  * The last end of a description on a type that reads without the big lock
- * takes the lock for inotify only when a watch is on the description's own
- * file system, as Linux's fsnotify_sb_has_watchers asks of the file's super
- * block (include/linux/fsnotify.h:34-37, 81), and not for a watch on
- * another.
+ * takes the lock for inotify only when a watch may want its close: not for a
+ * watch on another file system, as Linux's fsnotify_sb_has_watchers asks of
+ * the file's super block (include/linux/fsnotify.h:34-37, 81), nor for one
+ * on its own that asks for other events, the close of a writer among them.
  */
 static void description_watch(void)
 {
     struct vfs_mount quiet = {0}, watched = {0};
     struct open_file *a = fd_ofd_new();
     struct open_file *b = fd_ofd_new();
+    struct open_file *c = fd_ofd_new();
     int takes;
 
-    check(a && b, "two descriptions");
-    if (!a || !b) {
+    check(a && b && c, "three descriptions");
+    if (!a || !b || !c) {
         return;
     }
     quiet.type = &unlocked_type;
@@ -1676,13 +1683,20 @@ static void description_watch(void)
     a->watch_flags = OFD_WATCH_OPEN;
     b->vmnt = &watched;
     b->watch_flags = OFD_WATCH_OPEN;
+    c->vmnt = &watched;
+    c->watch_flags = OFD_WATCH_OPEN | OFD_WATCH_WRITE;
     takes = big_takes;
+    watches_want = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
     fd_ofd_unref(a);
     check(big_takes == takes,
           "a description ends without the big lock while only another file system is watched");
+    watches_want = IN_CLOSE_WRITE;
     fd_ofd_unref(b);
-    check(big_takes == takes + 1, "and one on the watched file system takes it");
-    check(allocations_held() == 0, "and both are freed");
+    check(big_takes == takes, "and one no watch asks the close of");
+    fd_ofd_unref(c);
+    check(big_takes == takes + 1, "and one whose close a watch may want takes it");
+    watches_want = 0;
+    check(allocations_held() == 0, "and all three are freed");
 }
 
 /** The mount a bind shows, or the mount itself, as vfs.c's: the remount

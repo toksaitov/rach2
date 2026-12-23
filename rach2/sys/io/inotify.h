@@ -21,7 +21,9 @@
  * seen through a bind mount reaches it. A caller tests `inotify_watches`
  * before it tells of a change, or `inotify_mount_watched` where it knows the
  * mount, and `inotify_desc` tests the latter itself, so a machine with no
- * watch, or none on the file's file system, pays one comparison for each.
+ * watch, or none on the file's file system, pays one comparison for each. A
+ * caller that runs without the big lock asks `inotify_desc_wanted` first and
+ * takes the lock for the report only when a watch may want it.
  */
 
 struct isr_params;
@@ -64,6 +66,17 @@ extern int inotify_watches;
  * file elsewhere takes no lock for inotify.
  */
 int inotify_mount_watched(const struct vfs_mount *mnt);
+
+/**
+ * Whether a watch may want one of the events `mask` of the description `ofd`
+ * (`inotify_desc`): 0 when none asks for it of the file, nor of the
+ * directory the open recorded, as Linux's `__fsnotify_parent` and `fsnotify`
+ * read the inode's `i_fsnotify_mask` before any lock (fs/notify/fsnotify.c).
+ * Takes no lock and does not sleep. A device's answer is whether its
+ * node's file system is watched at all. The answer 1 may be for another
+ * file's watch, whose slot of the table the file shares.
+ */
+int inotify_desc_wanted(const struct open_file *ofd, uint32_t mask);
 
 /* fs.inotify, at Linux's defaults: the instances and the watches one user
  * may have, and the events an instance may queue before the next one is
