@@ -286,10 +286,13 @@ static void test_preempt(void);
 static void exec_program(int argc, char *argv[]);
 static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uintptr_t sp);
 
-/* For each processor past the boot one, the tick count its last tick saw,
- * and how many of its ticks since saw it unchanged (`timer_pass_late`); and
- * the timer passes those processors made, under `clock_pass_lock`. */
-static uint64_t timer_seen[NR_CPUS];
+/* The tick count of the last pass over the sleepers and timers
+ * (`timer_wake_pass`), whichever processor made it; for each processor past
+ * the boot one, what its last tick read there, and how many of its ticks since
+ * read the same (`timer_pass_late`); and the passes those processors made
+ * for a late boot processor, under `clock_pass_lock`. */
+static volatile uint32_t timer_passed;
+static uint32_t timer_seen[NR_CPUS];
 static uint32_t timer_unmoved[NR_CPUS];
 static uint32_t timer_passes_late;
 
@@ -354,6 +357,7 @@ static void timer_wake_pass(void)
     proc_wake_sleepers(now);
     timerfd_tick(now);
     timer_wake_release();
+    timer_passed = (uint32_t)now;
 }
 
 /**
@@ -409,18 +413,20 @@ void timer_queue_pass(void)
 
 /**
  * Whether this processor, not the boot one, should make the clock's pass
- * and the timer pass: the tick count has not moved over two of its ticks,
- * so the boot processor's pass is late, as when it runs with
+ * and the timer pass: no pass has moved on over two of its ticks,
+ * so the boot processor's is late, as when it runs with
  * interrupts off; and a reference keeps the clock, so that any processor
  * may count the tick (`timer_tick_shared`), whose count then comes from the
- * reference and not from this processor's ticks. Linux's timers fire from
+ * reference and not from this processor's ticks. The count alone does not
+ * tell, since a processor's own timers count the tick too and wake no
+ * sleeper (`timer_queue_pass`). Linux's timers fire from
  * whichever processor's tick comes, and no futex, poll, epoll or timerfd
  * timeout waits on one processor's tick here either.
  */
 static int timer_pass_late(void)
 {
     uint32_t c = arch_cpu_id();
-    uint64_t now = tick_count();
+    uint32_t now = timer_passed;
 
     if (timer_seen[c] != now) {
         timer_seen[c] = now;
