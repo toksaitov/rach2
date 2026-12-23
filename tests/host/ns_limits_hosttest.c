@@ -8,7 +8,7 @@
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: rach2/sys/proc/cred.c tests/host/compat/rcu_none.c
- * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/kirq_none.c tests/host/compat/bkl_none.c
  *
  * The test includes both sources whole. Its mount table holds the boot's
  * permanent mounts and the records the rows make, and its unmount lets a
@@ -65,6 +65,12 @@ static int failures;
 /* The directories every process of the rows shares, which the moves of a
  * new namespace leave as they are (`vfs_root_set`). */
 static struct fs_struct dirs;
+
+/** The threads that share `fs`: its count, with no hold of a mover's. */
+unsigned int fs_users(struct fs_struct *fs)
+{
+    return fs->refs;
+}
 
 /** Count and print a failure when `condition` is false. */
 #define CHECK(condition, detail)                          \
@@ -224,7 +230,7 @@ void vfs_reap_detached(void)
 
     for (i = VFS_PERMANENT; i < SLOTS; i++) {
         if (table[i] && table[i]->state == VFS_ACTIVE && vfs_mount_unseen(table[i]) &&
-            table[i]->refs == 0) {
+            table[i]->visits_shared.taken == table[i]->visits_shared.given) {
             vfs_unmount_record(table[i]);
         }
     }
@@ -284,10 +290,42 @@ int mq_root_made(struct ipcns *ns)
     return 0;
 }
 
+/** No row moves a record while another looks one up. */
+uint32_t pid_walk_begin(void)
+{
+    return 0;
+}
+
+int pid_walk_again(uint32_t mark)
+{
+    return mark != 0;
+}
+
 process_t *get_process(uint32_t pid)
 {
     (void)pid;
     return NULL;
+}
+
+/* The trees of the PID namespaces' numbers and their lock: no row makes a PID
+ * namespace. */
+process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
+{
+    (void)ns;
+    (void)nr;
+    return NULL;
+}
+
+void pid_order_add(struct pidns *ns, process_t *p)
+{
+    (void)ns;
+    (void)p;
+}
+
+void pid_order_del(struct pidns *ns, process_t *p)
+{
+    (void)ns;
+    (void)p;
 }
 
 /** No row walks the process list. */
@@ -451,6 +489,7 @@ static void as_user(process_t *p, uint32_t uid)
  * user namespace. */
 static void gone(process_t *p)
 {
+    ns_exit(p);
     ns_release(p);
     cred_put(p->cred);
     p->cred = NULL;

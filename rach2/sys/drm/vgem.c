@@ -61,7 +61,7 @@ static const struct dma_fence_ops vgem_fence_ops = {
     vgem_fence_driver_name, vgem_fence_timeline_name, NULL, NULL, NULL, NULL, 0};
 
 /** The fence's time is up: it signals, as Linux's vgem_fence_timeout, and
- * the work's reference goes. Run by the commit worker. */
+ * the work's reference goes. A driver's work. */
 static void vgem_fence_timeout(struct drm_work *work)
 {
     struct vgem_fence *f =
@@ -89,7 +89,7 @@ static struct dma_fence *vgem_fence_create(struct drm_device *dev)
 }
 
 /** Signal `fence` and drop its timer's reference with the timer, for a
- * fence its owner signals or leaves; a timer the worker has taken to run
+ * fence its owner signals or leaves; a timer whose work has begun to run
  * drops its reference itself. Process context. */
 static void vgem_fence_end(struct dma_fence *fence)
 {

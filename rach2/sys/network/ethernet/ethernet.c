@@ -53,7 +53,7 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     uint16_t etype;
     int was, was_host;
 
-    bkl_assert_held();
+    net_assert_held();
     if (len < ETH_HDR_SIZE) {
         nd->rx_dropped++;
         return;

@@ -160,7 +160,7 @@ static uint32_t armed_steps;
  * set by that many seconds before the thread runs; with `fire_late` too,
  * the pass tests the time before the setting and holds its record
  * (`late_fired`) until the thread ends its timed wait, as a pass on another
- * processor that holds the run queues' lock between its test and its
+ * processor that holds the thread's own lock between its test and its
  * record does. */
 static int64_t step_in_wait, step_in_fault, step_after_fire, late_fired;
 static int fire_late;
@@ -550,7 +550,7 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 /** Set the thread's timed wait as the kernel does, under no lock, since the
  * model has one processor and no timer pass runs beside the thread, and
  * return the expiry record. A record a pass still holds (`late_fired`) is
- * stored first, as the pass that holds the run queues' lock stores it
+ * stored first, as the pass that holds the thread's own lock stores it
  * before the change can take that lock. */
 int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
 {

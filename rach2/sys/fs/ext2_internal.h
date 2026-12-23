@@ -251,6 +251,7 @@ struct ext2_node {
     uint32_t ino;
     uint32_t mode;
     uint32_t uid, gid;
+    uint32_t flags; /* i_flags, which the VFS enforces in part */
     uint32_t nlink;
     uint64_t size;                /* 64 bits for a regular file, 32 for the rest */
     uint32_t size_seq;            /* odd while `size` changes (`ext2_node_size_set`) */
@@ -259,7 +260,6 @@ struct ext2_node {
     struct ext2_time atime, mtime, ctime;
     struct ext2_time crtime; /* i_crtime, kept where `extra_isize` covers it */
     uint32_t extra_isize;    /* i_extra_isize; 0 for a 128-byte inode */
-    uint32_t flags;          /* i_flags, which the VFS enforces in part */
     uint32_t generation;     /* i_generation, new for each inode made */
     uint32_t file_acl;       /* i_file_acl: the extended-attribute block, or 0 */
     /* A fast link, its target in `block`: decided once, when the inode is

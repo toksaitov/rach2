@@ -41,6 +41,7 @@ static int mount_slots = 1;
  * size that differs from this one does not compile. */
 #define MOUNT_HASH 1024u
 static struct vfs_mount *mount_hash[MOUNT_HASH];
+static struct cred root_cred; /* root's, for both processes */
 static process_t writer, reader;
 static fd_table_t reader_files;
 static struct fs_struct dirs;
@@ -373,20 +374,20 @@ static struct loop_device *loops;
 static struct spinlock loop_lock = SPINLOCK_INIT;
 
 /** A page for a path from the host heap, where the kernel keeps a set. */
-static char *path_buf_get(void)
+char *path_buf_get(void)
 {
     return calloc(1, VFS_PATH_MAX);
 }
 
 /** The host heap gives a page without a sleep. */
-static int path_buf_ready(int n)
+int path_buf_ready(int n)
 {
     (void)n;
     return 1;
 }
 
 /** Every path in this fixture starts at the model root. */
-static struct vfs_mount *path_buf_mount(const char **path, void **node)
+struct vfs_mount *path_buf_mount(const char **path, void **node)
 {
     (void)path;
     (void)node;
@@ -394,13 +395,13 @@ static struct vfs_mount *path_buf_mount(const char **path, void **node)
 }
 
 /** Give back a page `path_buf_get` returned. */
-static void path_buf_put(char *buf)
+void path_buf_put(char *buf)
 {
     free(buf);
 }
 
 /** No page keeps a walk's start, every mount being the caller's. */
-static int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *base)
+int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const char *base)
 {
     (void)buf;
     (void)mnt;
@@ -410,7 +411,7 @@ static int path_buf_set_dir(char *buf, struct vfs_mount *mnt, void *node, const 
 }
 
 /** No page keeps a start the walk without the big lock could take. */
-static int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
+int path_buf_start(const char *path, struct vfs_ref *start, const char **rest)
 {
     (void)path;
     (void)start;
@@ -605,6 +606,15 @@ static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name,
     return dcache_lookup_cached(mnt, dir, name, node);
 }
 
+/** The model's names and KRFFS's are for the general step of the walk. */
+static int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len,
+                           void **node, struct walk_seen *s)
+{
+    (void)len;
+    (void)s;
+    return dcache_lookup_cached(mnt, dir, name, node);
+}
+
 /** Every name may be noted, and none is. */
 static int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
 {
@@ -648,6 +658,13 @@ int vfs_protected_symlinks = 1;
 const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type;
+
+/** Every mount of the fixture is seen, so no put is its mount's last. */
+int vfs_mount_unseen(const struct vfs_mount *m)
+{
+    (void)m;
+    return 0;
+}
 
 /** No fixture mount is detached, so a closed description's put of its
  * mount reaps nothing. */
@@ -880,15 +897,24 @@ static int walk_keep_spare(void)
     return 0;
 }
 
+/** No process of the fixture has a working directory or a root of its own. */
+int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
+{
+    (void)mnt;
+    (void)node;
+    (void)root;
+    return 0;
+}
+
 /** No page keeps a working directory, so none has moved. */
-static int path_buf_cwd_moved(const char *path)
+int path_buf_cwd_moved(const char *path)
 {
     (void)path;
     return 0;
 }
 
 /** No page keeps a working directory to take again. */
-static int path_buf_cwd_retake(const char *path)
+int path_buf_cwd_retake(const char *path)
 {
     (void)path;
     return 0;
@@ -1218,7 +1244,9 @@ static void ext2_handles(void)
     e2m_flags = 0;
     vfs_release(&e2m_mount, attached);
     vfs_release(&e2m_mount, other);
-    check(!e2m_handles[0].open && !e2m_handles[1].open && e2m_mount.opens == e2m_mount.releases,
+    check(!e2m_handles[0].open && !e2m_handles[1].open &&
+              lines_sum(&e2m_mount, offsetof(struct vfs_visits, opens)) ==
+                  lines_sum(&e2m_mount, offsetof(struct vfs_visits, releases)),
           "both ext2 opens are released");
 }
 
@@ -1545,6 +1573,7 @@ static void publication_open(int flags, int before)
 
     k_memset(&writer, 0, sizeof(writer));
     k_memset(&reader, 0, sizeof(reader));
+    writer.cred = reader.cred = &root_cred;
     writer.pid = 1;
     reader.pid = 2;
     writer.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
@@ -1626,7 +1655,7 @@ static void publication_open(int flags, int before)
     fd_free(reader.fds, opened_fd);
     fd_table_free(reader.fds);
     teardown();
-    check(mount.refs == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
+    check(vfs_mount_refs(&mount) == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
           "open releases every mount reference and lock");
 }
 

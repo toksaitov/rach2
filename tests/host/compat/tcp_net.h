@@ -6,11 +6,153 @@
 #include "network/ip6/ip6.h"
 #include "network/driver/netdev.h"
 #include "network/socket/sockfilter.h"
+#include "mm/usercopy.h"
 
 /** The test's tick count, which its timers run by. */
 uint64_t tick_count(void)
 {
     return kernel_ticks;
+}
+
+/** The time of the tick `tick`, which the test's timers turn back into it. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    return (int64_t)tick * TICK_NS;
+}
+
+/** The model does not panic. */
+int k_panicking(void)
+{
+    return 0;
+}
+
+/** Nothing: the test's one thread has no interrupts. */
+uint32_t kirq_save(void)
+{
+    return 0;
+}
+
+/** As `kirq_save`. */
+void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The network's lock alone: the model has no other processor. */
+uint32_t net_enter(void)
+{
+    return net_lock();
+}
+
+/** Give back what `net_enter` took. */
+void net_leave(uint32_t flags)
+{
+    net_unlock(flags);
+}
+
+/* Whether a call has the row's socket, which a row sets, and what arrived
+ * meanwhile, in its order. */
+static int model_owned;
+static struct sock_late *model_late, *model_late_last;
+
+/** Whether a call has the socket, as the row says. */
+int sock_owned(const struct sock_lock *l)
+{
+    (void)l;
+    return model_owned;
+}
+
+/** Leave `late` to the call that has the socket; the model has no limit. */
+int sock_later(struct sock_lock *l, struct sock_late *late, uint32_t limit)
+{
+    (void)l;
+    (void)limit;
+    late->next = NULL;
+    if (model_late) {
+        model_late_last->next = late;
+    } else {
+        model_late = late;
+    }
+    model_late_last = late;
+    return 1;
+}
+
+/** End the call that has `sock`: do what was left for it, as `sock_unlock`. */
+static __attribute__((unused)) void model_release(struct socket *sock)
+{
+    while (model_late) {
+        struct sock_late *late = model_late;
+
+        model_late = late->next;
+        late->run(&sock->lock, late);
+    }
+    model_owned = 0;
+}
+
+/** Nothing: one thread runs, and no interrupt. */
+uint32_t sock_lock_spin(struct sock_lock *l)
+{
+    (void)l;
+    return 0;
+}
+
+/** As `sock_lock_spin`. */
+void sock_unlock_spin(struct sock_lock *l, uint32_t flags)
+{
+    (void)l;
+    (void)flags;
+}
+
+/** As `sock_lock_spin`. */
+uint32_t socket_lock_spin(struct socket *sock)
+{
+    (void)sock;
+    return 0;
+}
+
+/** As `sock_lock_spin`. */
+uint32_t socket_lock_spin_nested(struct socket *sock)
+{
+    (void)sock;
+    return 0;
+}
+
+/** As `sock_lock_spin`. */
+void socket_unlock_spin(struct socket *sock, uint32_t flags)
+{
+    (void)sock;
+    (void)flags;
+}
+
+/** Let go of a socket whose spinlock is held, as `socket_unref`. */
+void socket_unref_locked(struct socket *sock)
+{
+    socket_unref(sock);
+}
+
+/** Copy from the row's own memory, all of which can be read. */
+size_t copy_from_user_left(void *dst, const void __user *src, size_t n)
+{
+    k_memcpy(dst, (const void *)src, n);
+    return 0;
+}
+
+/** Nothing: a row's sockets are its own records, which outlive no row. */
+void socket_hold(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** As `socket_hold`. */
+void socket_put(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** Whether the listener's queue is full, as socket.c answers. */
+int socket_accept_full(const struct socket *sock)
+{
+    return ((sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == sock->accept_head;
 }
 
 static unsigned loop_drains; /* the calls of ip_loop_drain */

@@ -308,6 +308,13 @@ void wq_each_waiter(wait_queue_t *wq, void (*fn)(struct process *p, uint64_t arg
     }
 }
 
+/** End the current thread, which is `model_thread` in the rows of a thread's
+ * end; the model has no wakes that could come late. */
+void sched_set_special_state(proc_state_t state)
+{
+    model_thread->state = state;
+}
+
 /** Take the run queues' lock: the interrupt state before. */
 uint32_t sched_lock_take(void)
 {
@@ -504,6 +511,20 @@ static void blank(struct ktimer *t)
     (void)hrtimer_try_to_cancel(&t->hr);
     k_memset(t, 0, sizeof(*t));
     hrtimer_init(&t->hr, ktimer_run);
+}
+
+/** Arm `t` from `s` in a hold of the timers' lock, as `set_and_report` does. */
+static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
+{
+    struct arm_test test = {0, 0};
+    uint32_t irq = spin_lock_irqsave(&timer_lock);
+    int32_t rc = arm_locked(t, flags, s, &test);
+
+    timer_unlock(irq);
+    if (test.waited) {
+        test_arm_check(t, test.before);
+    }
+    return rc;
 }
 
 /** A nonblocking descriptor over a timer armed as tick 1000 begins to
@@ -913,6 +934,7 @@ static void between_rows(void)
     CHECK(timer.count == 1, "tick 1003 finds its time come");
 
     reset();
+    kernel_ticks = TICK_HZ;
     timer.clock = CLOCK_REALTIME;
     real_step_ns = 5 * (int64_t)NS_PER_SEC;
     model_phase_ns = NS_PER_TICK / 2;

@@ -114,10 +114,12 @@ int lock_count(void);
 int lock_rows(struct lock_row *rows, int max);
 
 /** Drop the record locks the calling thread's descriptor table has on `key`:
- * a descriptor of the file in that table was closed. */
+ * a descriptor of the file in that table was closed. Nothing, with no lock
+ * taken, for a table that never asked for one. */
 void lock_close(const struct lock_key *key);
 
-/** Drop the locks `ofd` owns: its last reference is gone. */
+/** Drop the locks `ofd` owns: its last reference is gone. Nothing, with no
+ * lock taken, for one that no lock was asked for through. */
 void lock_ofd_gone(const struct open_file *ofd);
 
 /**

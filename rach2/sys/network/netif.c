@@ -230,6 +230,9 @@ int net_ns_named(int by_fd, uint32_t id, const struct netns **to)
         ns = (const struct netns *)c;
         ns_put(c);
         proc_ref_put(p);
+        if (!ns) {
+            return -ESRCH;
+        }
     } else {
         if (id > 0x7fffffffu || !current_proc || !fd_get(current_proc->fds, (int)id)) {
             return -EBADF;
@@ -288,6 +291,8 @@ struct netdev *netif_ns_lo_new(const struct netns *ns)
 /** Bring the namespace's `lo` up or down, as netdev.h says. */
 void netif_ns_lo_set_up(struct netdev *nd, int up)
 {
+    uint32_t flags = net_lock();
+
     nd->up = up;
     if (up && nd->ip == 0) {
         nd->ip = 0x7F000001u;
@@ -297,6 +302,7 @@ void netif_ns_lo_set_up(struct netdev *nd, int up)
         (void)netconf_add_address6(nd, ip6_loopback, 128, NETDEV_A6_PERMANENT,
                                    NETDEV_LIFETIME_FOREVER, NETDEV_LIFETIME_FOREVER);
     }
+    net_unlock(flags);
 }
 
 int net_admin(void)
@@ -437,8 +443,11 @@ static int32_t ns_loopback_set(uint32_t request, const uint8_t *ifr, struct netd
         return 0;
     }
     if (request == SIOCSIFADDR && v == 0x7F000001u) {
+        uint32_t flags = net_lock();
+
         nd->ip = v;
         nd->mask = 0xFF000000u;
+        net_unlock(flags);
         return 0;
     }
     return request == SIOCSIFNETMASK && nd->ip != 0 && v == nd->mask ? 0 : -EOPNOTSUPP;

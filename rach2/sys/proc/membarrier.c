@@ -11,6 +11,7 @@
 #include "smp.h"
 #include "../arch/arch.h"
 #include "../lib/kerrno.h"
+#include "../lib/rcu.h"
 #include "../mm/mm.h"
 
 /* The commands and their flag, Linux's values. */
@@ -43,27 +44,44 @@ static void mb_here(void)
 }
 
 /**
- * The processors started whose current thread has an address space, `mm`
- * when it is not NULL, or one registered for the global barrier with
- * `global`, a bit for each; the caller holds the big lock, so none of them
- * switches while it reads.
+ * Whether processor `c` runs a thread that has an address space, `mm` when
+ * it is not NULL, or one registered for the global barrier with `global`.
+ * With `abort` the thread's rseq section is aborted as well. The read
+ * section keeps the record, and `task_lock` the address space, which a
+ * thread that ends gives up under it without the big lock; a processor that
+ * switches meanwhile passes a full barrier by that.
  */
+static int mb_runs(int c, const struct mm *mm, int global, int abort)
+{
+    process_t *p;
+    int runs = 0;
+
+    rcu_read_lock();
+    p = cpu_table[c].online ? cpu_table[c].current : NULL;
+    if (p) {
+        uint32_t flags = task_lock(p);
+
+        runs = p->mm && (!mm || p->mm == mm) &&
+               (!global || (p->mm->membarrier & MEMBARRIER_STATE_GLOBAL_EXPEDITED));
+        task_unlock(p, flags);
+        if (runs && abort) {
+            rseq_preempt(p);
+        }
+    }
+    rcu_read_unlock();
+    return runs;
+}
+
+/** The processors for which `mb_runs` says yes, a bit for each. */
 static uint64_t mb_running(const struct mm *mm, int global)
 {
     uint64_t mask = 0;
     int c;
 
     for (c = 0; c < NR_CPUS; c++) {
-        const process_t *p = cpu_table[c].current;
-
-        if (!cpu_table[c].online || !p || !p->mm) {
-            continue;
+        if (mb_runs(c, mm, global, 0)) {
+            mask |= (uint64_t)1 << c;
         }
-        if ((mm && p->mm != mm) ||
-            (global && !(p->mm->membarrier & MEMBARRIER_STATE_GLOBAL_EXPEDITED))) {
-            continue;
-        }
-        mask |= (uint64_t)1 << c;
     }
     return mask;
 }
@@ -98,8 +116,7 @@ static long mb_private(int kind, int cpu_id)
     }
     mb_here();
     if (cpu_id >= 0) {
-        if (cpu_id >= NR_CPUS || !cpu_table[cpu_id].online || !cpu_table[cpu_id].current ||
-            cpu_table[cpu_id].current->mm != mm) {
+        if (cpu_id >= NR_CPUS || !mb_runs(cpu_id, mm, 0, 0)) {
             mb_here();
             return 0;
         }
@@ -113,7 +130,7 @@ static long mb_private(int kind, int cpu_id)
     if (kind == MB_RSEQ) {
         for (c = 0; c < NR_CPUS; c++) {
             if (mask & ((uint64_t)1 << c)) {
-                rseq_preempt(cpu_table[c].current);
+                (void)mb_runs(c, mm, 0, 1);
             }
         }
     }

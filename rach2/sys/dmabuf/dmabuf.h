@@ -14,13 +14,16 @@ struct dma_buf_ops {
     uintptr_t (*page)(struct dma_buf *buf, uint32_t pgoff);
 };
 
-/* Each exported buffer holds its exporter until the last descriptor or
- * mapping releases it. An external reservation must live that long too. */
+/* A poll's callback on a fence, and the buffer whose queue it wakes. */
 struct dma_buf_poll_cb {
     struct dma_fence_cb cb;
     struct dma_buf *buf;
 };
 
+/* Each exported buffer holds its exporter until the last descriptor or
+ * mapping releases it. An external reservation must live that long too.
+ * What names no lock here, and has none of its own, stays as the exporter
+ * set it before the first descriptor. */
 struct dma_buf {
     struct anon_obj anon;
     volatile uint32_t refs; /* changed atomically */
@@ -29,12 +32,15 @@ struct dma_buf {
     void *priv;
     int read_only;               /* export descriptor mode; 0 for read/write */
     uint32_t map_flags;          /* VM_PROT_WC or VM_PROT_UC, 0 for cached RAM */
+    struct spinlock name_lock;   /* over the two below, Linux's name_lock */
     char name[DMA_BUF_NAME_LEN]; /* SET_NAME's terminated name, at most 31 bytes */
     uint8_t named;               /* SET_NAME has supplied a name, possibly empty */
     struct dma_resv *resv;
     struct dma_resv own;
     wait_queue_t wq;
-    struct dma_fence *poll_fences[2]; /* leaf each poll listens on, or NULL */
+    /* What the polls to read, 0, and to write, 1, listen on, one leaf for
+     * all of them, or NULL; under the reservation's lock. */
+    struct dma_fence *poll_fences[2];
     struct dma_buf_poll_cb poll_cb[2];
 };
 
@@ -52,6 +58,9 @@ void dma_buf_put(struct dma_buf *buf);
 int32_t dma_buf_fd(struct dma_buf *buf, uint32_t flags);
 /** Get a referenced buffer from the caller's descriptor, or NULL. */
 struct dma_buf *dma_buf_get(int32_t fd);
+/** Copy the name that SET_NAME gave buf, possibly empty, into the
+ * DMA_BUF_NAME_LEN bytes at name: 1, or 0 for a buffer never named. */
+int dma_buf_name(struct dma_buf *buf, char *name);
 /** Make an empty reservation with its lock; for a record made zeroed too. */
 void dma_resv_init(struct dma_resv *resv);
 /** Take and give back a reservation's lock (`struct dma_resv`); the take
@@ -129,7 +138,7 @@ struct dma_fence *dma_fence_unwrap_next(struct dma_fence_unwrap *cursor);
 void dma_fence_unwrap_end(struct dma_fence_unwrap *cursor);
 /** Status: 0 active, 1 completed, or the negative producer error. */
 int32_t dma_fence_status(struct dma_fence *fence);
-/** CLOCK_MONOTONIC in nanoseconds, under the big kernel lock. */
+/** CLOCK_MONOTONIC in nanoseconds. Any context. */
 int64_t dma_fence_now(void);
 /** Install a close-on-exec sync file with its own fence reference.
  * Return its descriptor or -errno. name may be NULL. */

@@ -135,7 +135,8 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits);
  * free the deleted timers they kept, then publish its zombie state under
  * the same timer lock, as Linux 6.12.115 flushes an ending thread's pending
  * signals under its signal lock (kernel/exit.c:203-207). Called by the
- * thread with the big lock, after every release that may sleep. */
+ * thread under the list lock, after every release that may sleep; the big
+ * lock is not needed. */
 void ptimer_thread_exit(struct process *self);
 
 /** Nonzero while a POSIX timer has an expiration whose signal waits to be
@@ -271,11 +272,12 @@ void ptimer_test_read(const struct process *p, int thread);
  * when `user` and its system time otherwise, and count it against the POSIX
  * timers that count it, leaving each signal due for `ptimer_post_due`, both
  * under `timer_lock`, so that a setting, which samples the clock and arms
- * the timer under it (`arm`), finds each tick either in its sample or taken
- * off its time left, never neither nor both, as Linux's tick compares the
- * clock itself with the timer's absolute expiry (run_posix_cpu_timers,
- * kernel/time/posix-cpu-timers.c); called from the timer tick of the
- * processor that runs `p`, without the big lock and with interrupts off. */
+ * the timer under it (`arm_locked`), finds each tick either in its sample
+ * or taken off its time left, never neither nor both, as Linux's tick
+ * compares the clock itself with the timer's absolute expiry
+ * (run_posix_cpu_timers, kernel/time/posix-cpu-timers.c); called from the
+ * timer tick of the processor that runs `p`, without the big lock and with
+ * interrupts off. */
 void ptimer_cpu_tick(struct process *p, int user);
 
 #endif /* _TIMERFD_H_ */

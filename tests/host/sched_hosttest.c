@@ -68,10 +68,13 @@ static uint32_t rseq_area[8];
 
 /* The modeled monotonic clock in nanoseconds, which the rows move. */
 static uint64_t clock_ns;
+/* The readings made of it. */
+static unsigned int clock_reads;
 
 /** Read the modeled monotonic clock, which only the rows move. */
 void rtc_monotonic(int64_t *sec, int64_t *ns)
 {
+    clock_reads++;
     *sec = (int64_t)(clock_ns / 1000000000u);
     *ns = (int64_t)(clock_ns % 1000000000u);
 }
@@ -384,6 +387,18 @@ void arch_debug_switch(const struct process *next)
     CHECK(!irq_flags, "debug register switch with interrupts on");
 }
 
+/* The references the tails dropped, and the last record they dropped one of. */
+static unsigned int ref_puts;
+static process_t *ref_put_last;
+
+/** Count the reference and check that its thread has left the processor. */
+void proc_ref_put(process_t *p)
+{
+    CHECK(!p->on_cpu, "a processor's reference goes after the thread's last switch");
+    ref_puts++;
+    ref_put_last = p;
+}
+
 /** Check the states of a dispatch from `old` to `next` and count it; the
  * test stays on its own stack. An affinity row runs what comes next on the
  * processors here, after the incoming thread's tail, which on the machine
@@ -435,9 +450,8 @@ void switch_context(process_t *old, process_t *next)
  * the lock first. */
 static void (*sched_lock_first)(void);
 
-/** One processor: the run queues' lock is the interrupt flag alone, after
- * the work of `sched_lock_first`. */
-uint32_t spin_lock_irqsave(struct spinlock *lock)
+/** Do the work of `sched_lock_first`, once, when `lock` is the run queues'. */
+static void lock_first(const struct spinlock *lock)
 {
     void (*first)(void) = lock == &sched_lock ? sched_lock_first : NULL;
 
@@ -445,6 +459,13 @@ uint32_t spin_lock_irqsave(struct spinlock *lock)
         sched_lock_first = NULL;
         first();
     }
+}
+
+/** One processor: a lock is the interrupt flag alone, the run queues' after
+ * the work of `sched_lock_first`. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    lock_first(lock);
     return kirq_save();
 }
 
@@ -455,10 +476,11 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     kirq_restore(flags);
 }
 
-/** Nothing: one processor needs no lock. */
+/** One processor needs no lock; the run queues' is taken after the work of
+ * `sched_lock_first`. */
 void spin_lock(struct spinlock *lock)
 {
-    (void)lock;
+    lock_first(lock);
 }
 
 /** Nothing: one processor needs no lock. */
@@ -580,15 +602,14 @@ int ip_loop_pending(void)
 }
 
 /** Deliver the waiting datagram, which an idle wait does with interrupts
- * off and with the big lock, and count the drain. */
-void ip_loop_drain_from(int from)
+ * off, with the big lock or without it, and count the drain: 1. */
+int ip_loop_drain_from(int from)
 {
-    CHECK(
-        from == IP_LOOP_FROM_IDLE && !irq_flags && !this_cpu()->idle_wait &&
-            (this_cpu()->bkl_depth > 0 || bkl_held()),
-        "an idle wait drains the loopback backlog with interrupts off and the big lock, unmarked");
+    CHECK(from == IP_LOOP_FROM_IDLE && !irq_flags && !this_cpu()->idle_wait,
+          "an idle wait drains the loopback backlog with interrupts off, unmarked");
     loop_pending = 0;
     loop_drains++;
+    return 1;
 }
 
 /** Reset seven processes, 0 running as the fair class's current thread
@@ -943,6 +964,30 @@ static void big_lock(void)
     CHECK(this_cpu()->bkl_depth == 1 && bkl_takes == 2 && bkl_last_key == BKL_KEY_IDLE,
           "an idle wait takes the lock back at its depth, as an idle wait's take");
     this_cpu()->bkl_depth = 0;
+}
+
+/**
+ * The tail of the switch away from a thread that has ended drops the
+ * processor's reference to it, once, and of any other switch none.
+ */
+static void dead_switch(void)
+{
+    setup();
+    ref_puts = 0;
+    run_slice();
+    schedule();
+    CHECK(current_proc != &procs[0] && ref_puts == 0, "a switch keeps a live thread's record");
+    setup();
+    procs[0].on_cpu = 1;
+    procs[0].task_dead = 1;
+    procs[0].state = PROC_ZOMBIE;
+    schedule();
+    CHECK(current_proc != &procs[0] && ref_puts == 1 && ref_put_last == &procs[0],
+          "the switch away from an ended thread drops the processor's reference");
+    run_slice();
+    schedule();
+    CHECK(ref_puts == 1, "and no later switch drops it again");
+    procs[0].task_dead = 0;
 }
 
 /**
@@ -1490,6 +1535,37 @@ static void run_delay(void)
 }
 
 /**
+ * A hold of the run queues' lock reads the clock once for a processor, as
+ * Linux's rq_clock gives what update_rq_clock read: a wake of a thread that
+ * stays on its processor once, and a switch from one ready thread to
+ * another twice, at the selection and where the incoming thread's slice
+ * event is armed, with both threads' waits on the queue counted by those
+ * readings.
+ */
+static void clock_once(void)
+{
+    unsigned int before;
+
+    clock_ns = 9000000000u;
+    setup();
+    wake_quiet();
+    sched_make_ready(&procs[1]);
+    clock_ns += 3u * sysctl_sched_base_slice;
+    before = clock_reads;
+    schedule();
+    CHECK(current_proc == &procs[1] && procs[0].state == PROC_READY && procs[0].run_queued,
+          "the woken thread runs and the one before it waits");
+    CHECK(clock_reads - before == 2u, "a switch reads the clock twice");
+    CHECK(procs[1].run_delay == 3u * sysctl_sched_base_slice && procs[0].queued_ns == clock_ns,
+          "and counts both threads' waits by it");
+    before = clock_reads;
+    sched_make_ready(&procs[2]);
+    CHECK(procs[2].run_queued && procs[2].queued_ns == clock_ns && clock_reads - before == 1u,
+          "a wake that stays on its processor reads the clock once");
+    clock_ns = 0;
+}
+
+/**
  * The tick switches an ordinary thread for another of its processor's
  * queue only once it has run its slice, 0.7 ms, as Linux's update_deadline
  * asks for a switch only when the virtual runtime reaches the deadline
@@ -1632,7 +1708,6 @@ static void tick_rr(void)
     procs[0].sched_policy = procs[1].sched_policy = SCHED_RR;
     procs[0].rt_priority = procs[1].rt_priority = 10;
     sched_make_ready(&procs[1]);
-    procs[0].slice_ns = clock_ns;
     clock_ns += 100000u;
     irq_flags = 0;
     tick();
@@ -1680,7 +1755,6 @@ static void two_cpus(uint64_t affinity)
     procs[1].rt_priority = 99;
     procs[2].rt_priority = 50;
     procs[2].affinity = affinity;
-    procs[0].slice_ns = clock_ns;
     clock_ns += 100000u;
     irq_flags = 0;
 }
@@ -1923,6 +1997,7 @@ static void nohz_accounting(void)
     k_memset(procs, 0, sizeof(procs));
     host_cpu = 0;
     current_proc = &procs[0];
+    current_proc->state = PROC_RUNNING;
     this_cpu()->idle_wait = 1;
     this_cpu()->tick_stop_period = 1;
     this_cpu()->tick_stopped = 1;
@@ -1990,6 +2065,13 @@ static void nohz_accounting(void)
     sched_account_tick(0, 0);
     CHECK(this_cpu()->idle_ticks == 474 && this_cpu()->accounted_ns == 3032000000,
           "a stopped span ends at the edge of its own period, not of a tick");
+    /* The third processor's edges come 250 us after the common ones: a wake
+     * at 3016.1 ms is before its fourth since 3004.25 ms. */
+    cpu_table[2].accounted_ns = 3004250000;
+    clock_ns = 3016100000u;
+    CHECK(sched_edge_ticks(&cpu_table[2], (int64_t)clock_ns, 1) == 2 &&
+              sched_edge_ticks(&cpu_table[2], (int64_t)clock_ns + 200000, 1) == 3,
+          "a stopped span ends at the processor's own edge");
     this_cpu()->tick_stopped = 0;
     this_cpu()->idle_wait = 0;
     load_tick = 6000u - LOAD_FREQ;
@@ -2118,8 +2200,8 @@ static void cancel_early(void)
 /**
  * A loopback drain in an idle wait takes a pending interrupt through its
  * window of one instruction before the idle marker is set, and returns with
- * interrupts off and no halt, with the big lock held as it was, or with a
- * tried lock taken for the drain and let go.
+ * interrupts off and no halt, with the big lock held as it was, or without
+ * it, which the drain does not take.
  */
 static void idle_cancel_drains(void)
 {
@@ -2136,9 +2218,9 @@ static void idle_cancel_drains(void)
     bkl_host_takes = 0;
     loop_pending = 1;
     cancel_early();
-    CHECK(loop_drains == 1 && !loop_pending && bkl_host_takes == 1 && !bkl_held() &&
+    CHECK(loop_drains == 1 && !loop_pending && bkl_host_takes == 0 && !bkl_held() &&
               cancel_taken(1),
-          "a drain under a tried big lock lets it go and takes a pending interrupt before the "
+          "a drain without the big lock takes none, and takes a pending interrupt before the "
           "marker");
     bkl_host_free = 0;
     irq_pending = 0;
@@ -2655,6 +2737,7 @@ int main(int argc, char **argv)
     states();
     lifecycle();
     big_lock();
+    dead_switch();
     sched_out_rows();
     accounting();
     accounting_held();
@@ -2666,6 +2749,7 @@ int main(int argc, char **argv)
     wake_preempt();
     wake_place_core();
     run_delay();
+    clock_once();
     tick_slice();
     slice_events();
     tick_rr();

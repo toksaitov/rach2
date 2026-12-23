@@ -521,7 +521,7 @@ static int32_t rpm_resume(void *owner)
     return 0;
 }
 
-/** Have the worker run `pm_runtime_idle` `ms` milliseconds from now. */
+/** Have a work run `pm_runtime_idle` `ms` milliseconds from now. */
 static void rpm_schedule(void *owner, uint32_t ms)
 {
     struct drm_i915_private *i915 = rpm_i915(owner);
@@ -532,8 +532,8 @@ static void rpm_schedule(void *owner, uint32_t ms)
 static const struct pm_runtime_ops i915_rpm_ops = {rpm_prepare, rpm_suspend, rpm_resume,
                                                    rpm_schedule};
 
-/** Start the suspend under the big lock, with the device held by the
- * worker. The hardware waits run after dropping the lock. */
+/** Start the suspend under the big lock, with the device held by
+ * the work. The hardware waits run after dropping the lock. */
 static void rpm_work(struct drm_work *work)
 {
     pm_runtime_idle(&to_i915(work->dev)->rpm.core);

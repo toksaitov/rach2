@@ -2,7 +2,8 @@
  * The namespace calls of proc/ns.c for a host test, as they answer on a
  * kernel where every process is in the first namespaces: ids and pids are
  * the kernel's, there is no reaper but init, and there are no namespace
- * files. A test includes it after the kernel sources it compiles.
+ * files. A test includes it after the kernel sources it compiles; one with
+ * an `ns_exit` of its own defines `NS_FIRST_OWN_EXIT` first.
  */
 #ifndef NS_FIRST_H
 #define NS_FIRST_H
@@ -124,6 +125,14 @@ void ns_release(process_t *p)
 {
     (void)p;
 }
+
+#ifndef NS_FIRST_OWN_EXIT
+/** Nothing: no process has a reference to a namespace. */
+void ns_exit(process_t *p)
+{
+    (void)p;
+}
+#endif
 
 /** The model's records keep no numbers of an inner PID namespace. */
 void ns_ids_release(process_t *p)

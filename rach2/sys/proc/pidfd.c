@@ -6,7 +6,6 @@
 
 #include "ns.h"
 #include "process.h"
-#include "smp.h"
 #include "tgroup.h"
 #include "wait_queue.h"
 #include "../irq.h"
@@ -19,6 +18,7 @@
 #include "../mm/mm.h"
 #include "../network/socket/socket.h"
 #include "../lib/kerrno.h"
+#include "../lib/spinlock.h"
 
 #define PIDFD_NONBLOCK 04000 /* O_NONBLOCK */
 #define PIDFD_THREAD   0200  /* O_EXCL */
@@ -47,7 +47,7 @@ struct pidfd {
      * and the release of its id, as Linux wakes the struct pid's
      * wait_pidfd, and no other thread's (`pidfd_notify`). */
     wait_queue_t polled;
-    struct pidfd *next; /* the next on `tg->pidfds` */
+    struct pidfd *next; /* the next on `tg->pidfds`, under `tg->pidfd_lock` */
 };
 
 /** The thread of the thread group `tg` whose id is `pid` in the lifetime
@@ -56,8 +56,8 @@ struct pidfd {
  * another process since, must have the serial, since another thread of the
  * group may have been given it since, and must not be a thread whose id
  * Linux has let go (`proc_tid_gone`). A process pidfd's leader keeps its
- * id until the reap. The caller is in a read section of RCU, and the record
- * stays while it is. */
+ * id until the reap. The caller holds the list lock or is in a read section
+ * of RCU, and the record stays while it does. */
 static process_t *group_task(const struct tgroup *tg, uint32_t pid, uint64_t serial)
 {
     process_t *p = get_process(pid);
@@ -88,38 +88,18 @@ static process_t *pidfd_task(const struct pidfd *pf)
     return group_task(pf->tg, pf->pid, pf->serial);
 }
 
-/** Wake the pollers of each pidfd of `p`'s id in its lifetime. The caller
- * holds the big lock. */
-static void pidfd_notify(const process_t *p)
+void pidfd_notify(const process_t *p)
 {
+    struct tgroup *tg = p->tg;
     struct pidfd *pf;
+    uint32_t flags = spin_lock_irqsave(&tg->pidfd_lock);
 
-    for (pf = p->tg->pidfds; pf; pf = pf->next) {
+    for (pf = tg->pidfds; pf; pf = pf->next) {
         if (pf->serial == p->serial) {
             wq_wake_all(&pf->polled);
         }
     }
-}
-
-void pidfd_exit(process_t *t)
-{
-    process_t *leader = t->tg->leader;
-
-    pidfd_notify(t);
-    if (proc_tid_gone(t)) {
-        t->pidfd_told = 1;
-    }
-    if (t->tg->live == 0 && leader != t) {
-        pidfd_notify(leader);
-    }
-}
-
-void pidfd_id_gone(process_t *p)
-{
-    if (!p->pidfd_told) {
-        p->pidfd_told = 1;
-        pidfd_notify(p);
-    }
+    spin_unlock_irqrestore(&tg->pidfd_lock, flags);
 }
 
 /** A read or a write of a pidfd, which has no data: EINVAL, as on Linux. */
@@ -139,53 +119,65 @@ static int32_t pidfd_write(fd_entry_t *e, const char __user *buf, uint32_t count
     return -EINVAL;
 }
 
-/** poll of a pidfd: POLLIN once every thread of the process has ended, or
- * for a pidfd of one thread once that thread has, and POLLHUP too once the
- * process has been reaped or the thread has let its id go, as Linux 6.12's
- * pidfd_poll has it. The pidfd's own queue is woken at the end of its
- * thread, of a process's leader and of its last thread, and when its id
- * is let go (`pidfd_exit`, `pidfd_id_gone`). */
+/** poll of a pidfd: POLLIN once the whole process has ended (`proc_ended`),
+ * or for a pidfd of one thread once that thread has, and POLLHUP too once
+ * the process has been reaped or the thread has let its id go, as Linux
+ * 6.12's pidfd_poll has it. The pidfd's own queue is woken at each of these
+ * changes (`pidfd_notify`).
+ *
+ * Runs without the big lock: the list lock keeps the thread and its id while
+ * they are looked at, as RCU does in Linux's (fs/pidfs.c:252-275 of 6.18). The
+ * end of a process is what its parent's wait takes for one, so a program that
+ * was told POLLIN and then waits with WNOHANG finds it. */
 static short pidfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pidfd *pf = (struct pidfd *)e->priv;
     const process_t *t;
+    uint32_t irq;
     short mask = 0;
 
     if (wq) {
         *wq = &pf->polled;
     }
-    rcu_read_lock();
+    irq = tasklist_read_lock();
     t = pidfd_task(pf);
     if (!t) {
         mask = POLLIN | POLLRDNORM | POLLHUP;
-    } else if (pf->thread ? t->state == PROC_ZOMBIE : pf->tg->live == 0) {
+    } else if (pf->thread ? t->state == PROC_ZOMBIE : proc_ended(t)) {
         mask = POLLIN | POLLRDNORM;
     }
-    rcu_read_unlock();
+    tasklist_read_unlock(irq);
     return (short)((mask & events) | (mask & POLLHUP));
 }
 
-/** The last close of a pidfd lets go of its thread group. */
+/** The last close of a pidfd lets go of its thread group, without the big
+ * lock. */
 static void pidfd_close(fd_entry_t *e)
 {
     pidfd_free((struct pidfd *)e->priv);
     e->priv = NULL;
 }
 
-static const struct file_ops pidfd_ops = {pidfd_read,  pidfd_write, pidfd_poll, NULL,
-                                          pidfd_close, NULL,        NULL,       0};
+static const struct file_ops pidfd_ops = {
+    pidfd_read,  pidfd_write, pidfd_poll, NULL,
+    pidfd_close, NULL,        NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 struct pidfd *pidfd_new(process_t *p, int thread)
 {
     struct ns_common *ns = ns_of(p, NS_PID);
+    const process_t *named;
     struct pidfd_ref ref;
     struct pidfd *pf;
+    uint32_t flags;
 
     ref.tg = p->tg;
     ref.ns = (struct pidns *)ns;
-    ref.pid = thread ? p->pid : p->tgid;
     ref.thread = thread != 0;
-    ref.serial = thread ? p->serial : p->tg->leader->serial;
+    flags = tasklist_read_lock(); /* an execve exchanges ids and serials */
+    ref.pid = thread ? p->pid : p->tgid;
+    named = thread ? NULL : get_process(ref.pid);
+    ref.serial = named && named->tg == p->tg ? named->serial : p->serial;
+    tasklist_read_unlock(flags);
     pf = pidfd_of_ref(&ref);
     ns_put(ns);
     return pf;
@@ -194,6 +186,7 @@ struct pidfd *pidfd_new(process_t *p, int thread)
 struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref)
 {
     struct pidfd *pf = kzalloc(sizeof(*pf));
+    uint32_t flags;
 
     if (pf) {
         pf->anon.name = "[pidfd]";
@@ -204,8 +197,10 @@ struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref)
         pf->thread = ref->thread;
         pf->serial = ref->serial;
         wait_queue_init(&pf->polled);
+        flags = spin_lock_irqsave(&pf->tg->pidfd_lock);
         pf->next = pf->tg->pidfds;
         pf->tg->pidfds = pf;
+        spin_unlock_irqrestore(&pf->tg->pidfd_lock, flags);
     }
     return pf;
 }
@@ -230,13 +225,16 @@ void pidfd_install(struct pidfd *pf, int fd, int nonblock)
 void pidfd_free(struct pidfd *pf)
 {
     struct pidfd **link;
+    uint32_t flags;
 
     if (pf) {
+        flags = spin_lock_irqsave(&pf->tg->pidfd_lock);
         link = &pf->tg->pidfds;
         while (*link != pf) {
             link = &(*link)->next;
         }
         *link = pf->next;
+        spin_unlock_irqrestore(&pf->tg->pidfd_lock, flags);
         wq_wake_free(&pf->polled);
         tgroup_put(pf->tg);
         ns_put(&pf->ns->c);
@@ -325,18 +323,12 @@ int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref)
 
 /** The leader's record, and with it the id's serial, stays while the caller
  * runs: an exec by another thread takes the leader's place only once every
- * other thread has ended. The counts of the namespaces are the big lock's,
- * and the first namespace, which is never freed, needs none. */
+ * other thread has ended. */
 void pidfd_ref_self(struct pidfd_ref *ref)
 {
     ref->tg = current_proc->tg;
     tgroup_get(ref->tg);
-    ref->ns = proc_pidns(current_proc);
-    if (ref->ns != &init_pidns) {
-        bkl_enter();
-        (void)pidns_get(ref->ns);
-        bkl_exit();
-    }
+    ref->ns = pidns_get(proc_pidns(current_proc));
     ref->pid = current_proc->tgid;
     ref->serial = current_proc->tg->leader->serial;
     ref->thread = 0;
@@ -355,11 +347,7 @@ int pidfd_ref_seen(const struct pidfd_ref *ref)
 void pidfd_ref_put(struct pidfd_ref *ref)
 {
     tgroup_put(ref->tg);
-    if (ref->ns != &init_pidns) {
-        bkl_enter();
-        ns_put(&ref->ns->c);
-        bkl_exit();
-    }
+    ns_put(&ref->ns->c);
     ref->tg = NULL;
     ref->ns = NULL;
 }
@@ -369,9 +357,12 @@ process_t *pidfd_process(process_t *t)
     return t && t->pid == t->tgid ? t : NULL;
 }
 
-/** Make in `*pf` a pidfd of the thread `p`, NULL for none, or of its
- * process, as `sys_pidfd_open` was asked: 0, or its error. */
-static int32_t pidfd_open_task(process_t *p, int thread, struct pidfd **pf)
+/** Hold in `*ref` the process that `p` leads, or the thread `p` alone when
+ * `thread` is not zero, until `pidfd_ref_put`: 0, -ESRCH when `p` is NULL or
+ * has let its id go, or -EINVAL when a process is asked for and `p` leads
+ * none. The caller holds the list lock, under which an exec changes a
+ * thread's ids. */
+static int32_t ref_of_task(const process_t *p, int thread, struct pidfd_ref *ref)
 {
     if (proc_tid_gone(p)) {
         return -ESRCH;
@@ -379,27 +370,53 @@ static int32_t pidfd_open_task(process_t *p, int thread, struct pidfd **pf)
     if (!thread && p->pid != p->tgid) {
         return -EINVAL;
     }
-    *pf = pidfd_new(p, thread);
-    return *pf ? 0 : -ENOMEM;
+    ref->tg = p->tg;
+    tgroup_get(ref->tg);
+    ref->ns = pidns_get(proc_pidns(p));
+    ref->pid = p->pid;
+    ref->thread = thread != 0;
+    ref->serial = p->serial;
+    return 0;
 }
 
+/** Hold in `*ref` the process, or for `thread` the thread, that `pid` names
+ * for the caller, until `pidfd_ref_put`: 0, or `ref_of_task`'s error. The
+ * list lock is enough, as Linux's find_get_pid finds a struct pid under
+ * RCU. */
+static int32_t ref_named(uint32_t pid, int thread, struct pidfd_ref *ref)
+{
+    uint32_t irq = tasklist_read_lock();
+    int32_t rc = ref_of_task(proc_named(pid), thread, ref);
+
+    tasklist_read_unlock(irq);
+    return rc;
+}
+
+/** pidfd_open(2) of a pid and the flags PIDFD_NONBLOCK and PIDFD_THREAD: the
+ * descriptor, -EINVAL for another flag, a pid that is not above 0, or a
+ * thread that leads no process when a process is asked for, -ESRCH for a pid
+ * that names nothing, -ENOMEM, or `fd_alloc`'s error. Runs without the big
+ * lock. */
 long sys_pidfd_open(struct isr_params *params)
 {
     int32_t pid = (int32_t)SC_ARG(params, 0);
     uint32_t flags = (uint32_t)SC_ARG(params, 1);
+    struct pidfd_ref ref;
     struct pidfd *pf;
-    process_t *p;
     int32_t rc;
     int fd;
 
     if ((flags & ~(uint32_t)(PIDFD_NONBLOCK | PIDFD_THREAD)) != 0 || pid <= 0) {
         return -EINVAL;
     }
-    p = proc_named_ref((uint32_t)pid);
-    rc = pidfd_open_task(p, (flags & PIDFD_THREAD) != 0, &pf);
-    proc_ref_put(p);
+    rc = ref_named((uint32_t)pid, (flags & PIDFD_THREAD) != 0, &ref);
     if (rc != 0) {
         return rc;
+    }
+    pf = pidfd_of_ref(&ref);
+    pidfd_ref_put(&ref);
+    if (!pf) {
+        return -ENOMEM;
     }
     fd = fd_alloc(current_proc->fds);
     if (fd < 0) {

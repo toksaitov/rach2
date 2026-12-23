@@ -21,6 +21,7 @@
 #include "../irq.h"
 #include "../rtc.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../proc/ns.h"
 #include "../proc/wait_queue.h"
@@ -1025,6 +1026,7 @@ static struct sem_undo *sem_undo_of(struct sem_set *set)
         return NULL;
     }
     u->tg = current_proc->tg;
+    u->tg->sem_undo = 1;
     u->semid = id;
     u->nsems = set->nsems;
     u->next = undos;
@@ -1517,6 +1519,10 @@ void sysv_exit(struct tgroup *tg)
 {
     struct sem_undo **link = &undos;
 
+    if (!tg->sem_undo) {
+        return;
+    }
+    bkl_enter();
     while (*link) {
         struct sem_undo *u = *link;
         struct sem_set *set;
@@ -1541,6 +1547,7 @@ void sysv_exit(struct tgroup *tg)
         kfree(u->adj);
         kfree(u);
     }
+    bkl_exit();
 }
 
 /* ------------------------------------------------------------------ */

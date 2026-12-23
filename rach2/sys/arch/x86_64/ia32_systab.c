@@ -96,10 +96,10 @@
 
 #if RACH2_IA32
 
-/** Mark the i386 forms of the file calls, fcntl's among them, and
- * epoll_pwait2 to run without the big lock, as the shared handlers do
- * (`unlock_file_calls` and `syscall_epoll_unlock` in syscall.c); the table
- * is filled. */
+/** Mark the i386 forms of the file calls, fcntl's among them,
+ * epoll_pwait2, and signalfd's to run without the big lock, as the shared
+ * handlers do (`unlock_file_calls`, `syscall_epoll_unlock` and
+ * `syscall_own_unlock` in syscall.c); the table is filled. */
 static void ia32_unlock_file_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_pread64);
@@ -114,19 +114,28 @@ static void ia32_unlock_file_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_lstat64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ppoll_time32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ppoll_time64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_old_select);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_select);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_pselect6_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_pselect6_time64);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_epoll_pwait2);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_fcntl64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_signalfd);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_signalfd4);
 }
 
 /** Mark the i386 mmap calls to run without the big lock, as the native
  * mmap family does, and the i386 futex with its 32-bit timespec, which
  * converts it and calls the native handler, as the shared futex handlers
- * do (syscall.c). */
+ * do (syscall.c), and the two calls on the calling thread's own TLS
+ * descriptors. */
 static void ia32_unlock_mm_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_mmap);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_mmap_pgoff);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_futex_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_set_thread_area);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_get_thread_area);
 }
 
 /** Mark the i386 id getters with 16-bit ids to run without the big lock,
@@ -147,14 +156,21 @@ static void ia32_unlock_id_calls(void)
     }
 }
 
-/** Mark the i386 clock calls with their own timespec, timeval or time_t
- * to run without the big lock, as the shared handlers they call do
- * (`syscall_clock_unlock` in syscall.c); the table is filled. */
+/** Mark the i386 clock calls, sleeps and settings of a timer descriptor with
+ * their own timespec, timeval or time_t to run without the big lock, as the
+ * shared handlers they call do (`syscall_clock_unlock` in syscall.c); the
+ * table is filled. */
 static void ia32_unlock_clock_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_gettime32);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_gettimeofday);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_nanosleep_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_nanosleep_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_clock_nanosleep_time64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_settime32);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_settime64);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_timerfd_gettime32);
 }
 
 /** Mark the i386 forms that run without the big lock; the table is

@@ -302,6 +302,15 @@ int work_cancel(struct work *work)
     return waited;
 }
 
+int work_pending(struct work *work)
+{
+    uint32_t flags = spin_lock_irqsave(&work_lock);
+    int waits = work->state != WORK_NOTHING;
+
+    spin_unlock_irqrestore(&work_lock, flags);
+    return waits;
+}
+
 int work_threads_run(void)
 {
     return threads_ready && sched_is_enabled();

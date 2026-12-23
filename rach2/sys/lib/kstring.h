@@ -4,6 +4,7 @@
 /* The string and memory functions of the freestanding kernel. */
 
 #include "kdef.h"
+#include "kint.h"
 #include "kctypes.h"
 
 /** Returns the length of the null-terminated string `str`. */
@@ -12,6 +13,19 @@ size_t k_strlen(const char *str);
 /** Returns the length of `str`, or `n` when none of its first `n` bytes is
  * NUL; it reads no byte past those. */
 size_t k_strnlen(const char *str, size_t n);
+
+/** The length of the first part of the string `path`: its bytes before the
+ * first '/' or the NUL. */
+size_t k_part_len(const char *path);
+
+/** Whether the `n` bytes at `a` and at `b` are the same. */
+int k_bytes_same(const char *a, const char *b, size_t n);
+
+/** A hash of the `n` bytes at `p`, none of them a NUL, and of `seed`, for a
+ * table in memory: a word at a time, as Linux hashes a name
+ * (`hash_name`, fs/namei.c), so that its value is not the same on every
+ * architecture. */
+uint32_t k_bytes_hash(uintptr_t seed, const char *p, size_t n);
 
 /** Reverses the characters of the null-terminated string `str` in place. */
 void k_strreverse(char *str);

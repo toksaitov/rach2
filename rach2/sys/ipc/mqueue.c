@@ -1159,7 +1159,7 @@ void mq_ns_gone(const struct ipcns *ns)
     }
     r = ns->mq->root;
     r->namespace_live = 0;
-    if (vfs_mount_put(ns->mq) == 0) {
+    if (vfs_mount_put(ns->mq)) {
         vfs_reap_detached();
     }
 }
@@ -1649,6 +1649,8 @@ static const struct vfs_ops mqfs_ops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
+    0, /* lookup_name */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,  0, 1, 0, 0, 0, 0,

@@ -4,6 +4,8 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstd.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  * host-cflags: -DRACH2_HOST_X86_64
  * Returns 0 when every 3D row passes. */
 #include "vgpu3d_hosttest.c"

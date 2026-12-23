@@ -11,7 +11,7 @@
  * scheduler runs, when no wake is timed. It is the one continuous clock
  * (`rtc_monotonic`): the vDSO's clock while that runs and the tick's
  * after, held to the last reading, so that a stage that starts on one and
- * ends on the other, or across a slew, is measured on one scale. Takes
+ * ends on the other, or across a slew, is measured on one scale. May take
  * `rtc_mono_lock`, a leaf, with interrupts off.
  */
 uint32_t waketime_clock(void)

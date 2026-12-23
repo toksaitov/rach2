@@ -24,6 +24,7 @@
  * initial state; the kernel has one boot per run and needs no such thing.
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/net_hook.c
  */
 
@@ -187,10 +188,11 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
 
 static int forget_queues; /* the accept queues emptied */
 
-/** Count an accept queue emptied by a listener's stop. */
-void socket_tcp_forget_queue(struct socket *listen_sock)
+/** Stop a listener as socket.c does, and count its accept queue emptied. */
+void socket_unlisten(struct socket *sock)
 {
-    (void)listen_sock;
+    sock->listening = 0;
+    tcp_close(sock);
     forget_queues++;
 }
 
@@ -281,26 +283,15 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
     return (uint16_t)~sum;
 }
 
-/* The interrupt flag net_lock saves and clears, and an interrupt a row arms
-   to arrive just before the next net_lock masks interrupts. */
+/* The interrupt flag net_lock saves and clears. */
 static uint32_t irq_enabled = 1;
-static void (*before_net_lock)(void);
 
-/**
- * Take the network lock: when interrupts are enabled, run the interrupt
- * `before_net_lock` once, as one arriving just before the mask would; then
- * clear `irq_enabled` and return what it was.
- */
+/** Take the network lock: clear `irq_enabled` and return what it was. */
 uint32_t net_lock(void)
 {
     uint32_t flags = irq_enabled;
-    void (*interrupt)(void) = before_net_lock;
 
     irq_enabled = 0;
-    if (flags && interrupt) {
-        before_net_lock = 0;
-        interrupt();
-    }
     return flags;
 }
 
@@ -574,25 +565,11 @@ static void grow_window(struct socket *sock, struct tcb *conn, uint16_t port, ui
     n_segs = 0;
 }
 
-static struct tcb *reset_on_lock; /* the connection receive_reset resets */
-
-/**
- * Give `reset_on_lock` a reset from its peer at its next sequence number; armed
- * as `before_net_lock`, it arrives just before the next net_lock.
- */
-static void receive_reset(void)
-{
-    rx(reset_on_lock->remote_port, reset_on_lock->local_port, reset_on_lock->rcv_nxt,
-       reset_on_lock->snd_nxt, F_RST, 65535, NULL, 0);
-}
-
 /**
  * Check that tcp_send rejects a missing socket or connection, a negative length
  * and a closed connection; takes zero bytes, nothing into a full ring, and data
  * in ESTABLISHED and CLOSE_WAIT; and puts the interrupt flag back each time,
- * enabled or not. A reset that arrives just before tcp_send masks interrupts
- * fails the send, closes the connection, and leaves the ring and the wire
- * untouched.
+ * enabled or not.
  */
 static void test_send_checks(void)
 {
@@ -636,18 +613,34 @@ static void test_send_checks(void)
         conn->state = TCP_ESTABLISHED;
     }
     reset_all();
+}
+
+/**
+ * What arrives while a call has the socket waits for the call's end: data and a
+ * reset change nothing, are neither delivered nor answered, and leave the
+ * call's own send as it was; the end then delivers the data and closes the
+ * connection, in the order they came.
+ */
+static void test_send_owned(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000;
+    uint16_t lport;
+    const uint8_t byte = 'x', data[3] = {'a', 'b', 'c'};
+
+    reset_all();
     conn = open_conn(&sock, 80, &peer_seq, &lport);
-    reset_on_lock = conn;
-    before_net_lock = receive_reset;
-    CHECK("send rejects a reset before masking", tcp_send(&sock, &byte, 1) == -1);
-    CHECK("the pending reset was delivered", before_net_lock == NULL);
-    CHECK("reset closes the attached connection",
-          sock.tcb == conn && conn->state == TCP_CLOSED && conn->so_error == ECONNRESET);
-    CHECK("reset before send leaves the ring unchanged",
-          conn->send_ack == 0 && conn->send_head == 0 && conn->send_tail == 0);
-    CHECK("reset before send transmits nothing", n_segs == 0);
-    CHECK("reset refusal restores interrupts", irq_enabled == 1);
-    reset_on_lock = NULL;
+    model_owned = 1;
+    rx(80, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, data, sizeof(data));
+    rx(80, lport, peer_seq + sizeof(data), conn->snd_nxt, F_RST, 65535, NULL, 0);
+    CHECK("what comes for a socket a call has waits",
+          conn->state == TCP_ESTABLISHED && conn->rcv_nxt == peer_seq && n_segs == 0);
+    CHECK("the call's own send goes out", tcp_send(&sock, &byte, 1) == 1 && n_segs == 1);
+    model_release(&sock);
+    CHECK("the call's end takes the data and then the reset",
+          conn->rcv_nxt == peer_seq + sizeof(data) && sock.tcb == conn &&
+              conn->state == TCP_CLOSED && conn->so_error == ECONNRESET);
     reset_all();
 }
 
@@ -1313,15 +1306,15 @@ static void ephemeral_rows(void)
 
     reset_all();
     for (i = 0; i < 64; i++) {
-        port = tcp_bind_ephemeral();
+        port = tcp_free_port();
         ok &= port >= 32768u && port <= 60999u && (port & 1u) == 1u;
     }
     CHECK("a bind's ephemeral port is an odd one from 32768 to 60999", ok);
     hold_ports(RANGE_LOW, RANGE_HIGH, 1, 1);
     hold_ports(40001, 40001, 1, 0);
-    CHECK("a bind passes over every port a bound socket holds", tcp_bind_ephemeral() == 40001);
+    CHECK("a bind passes over every port a bound socket holds", tcp_free_port() == 40001);
     hold_ports(40001, 40001, 1, 1);
-    port = tcp_bind_ephemeral();
+    port = tcp_free_port();
     CHECK("and with every odd port held takes an even one",
           port >= 32768u && port <= 60999u && (port & 1u) == 0u);
 
@@ -1355,7 +1348,7 @@ static void ephemeral_rows(void)
     k_memset(&other, 0, sizeof(other));
     CHECK("with every port held a connection is EADDRNOTAVAIL and a bind gets none",
           tcp_connect(&other, net_addr4(PEER), 80) == -EADDRNOTAVAIL && other.tcb == 0 &&
-              tcp_bind_ephemeral() == 0);
+              tcp_free_port() == 0);
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 0);
     for (i = 0, ok = 1; i < 65536u; i++) {
         ok &= port_fixed[i] == 0 && port_auto[i] == 0;
@@ -1386,7 +1379,7 @@ static void range_rows(void)
     reset_all();
     net_port_range = (40003UL << 16) | 40000UL;
     for (i = 0; i < 16; i++) {
-        port = tcp_bind_ephemeral();
+        port = tcp_free_port();
         ok &= port == 40001u || port == 40003u;
     }
     CHECK("in the range 40000 to 40003 a bind takes 40001 or 40003", ok);
@@ -1400,15 +1393,15 @@ static void range_rows(void)
     hold_ports(20001, 20001, 1, 1);
     net_port_range = (20001UL << 16) | 20000UL;
     CHECK("a port bound outside the range is passed over once the range covers it",
-          tcp_bind_ephemeral() == 20000u);
+          tcp_free_port() == 20000u);
     hold_ports(20000, 20000, 0, 1);
-    CHECK("and with both of its ports held a bind gets none", tcp_bind_ephemeral() == 0);
+    CHECK("and with both of its ports held a bind gets none", tcp_free_port() == 0);
     hold_ports(20000, 20001, 2, 0);
 
     net_port_range = (45000UL << 16) | 45000UL;
-    CHECK("a range of one port gives a bind that port", tcp_bind_ephemeral() == 45000u);
+    CHECK("a range of one port gives a bind that port", tcp_free_port() == 45000u);
     hold_ports(45000, 45000, 2, 1);
-    CHECK("and none once it is held", tcp_bind_ephemeral() == 0);
+    CHECK("and none once it is held", tcp_free_port() == 0);
     hold_ports(45000, 45000, 2, 0);
 
     net_port_range = NET_PORT_RANGE_DEFAULT;
@@ -1435,7 +1428,7 @@ static void range_rows(void)
         bind_searches++;
     }
     CHECK("a bind starting at 40003 can reach the only free port, 40004",
-          i < 32 && tcp_bind_ephemeral() == 40004u);
+          i < 32 && tcp_free_port() == 40004u);
     aim_connect(from, 80, 40002);
     k_memset(&sock, 0, sizeof(sock));
     CHECK("a connection starting at 40002 can also take 40004",
@@ -1483,7 +1476,7 @@ static void time_wait_rows(void)
 
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 1);
     hold_ports(lport, lport, 2, 0);
-    CHECK("a bind does not get a port only a TIME_WAIT block holds", tcp_bind_ephemeral() == 0);
+    CHECK("a bind does not get a port only a TIME_WAIT block holds", tcp_free_port() == 0);
 
     while ((uint32_t)kernel_ticks - start < TCP_MS(60000) - 1u) {
         kernel_ticks++;
@@ -1493,7 +1486,7 @@ static void time_wait_rows(void)
     kernel_ticks++;
     bkl_timers_pass();
     CHECK("and is freed at 60 s", tw_first == 0 && tw_count == 0 && tcbs == 0);
-    CHECK("which gives its port back to a bind", tcp_bind_ephemeral() == lport);
+    CHECK("which gives its port back to a bind", tcp_free_port() == lport);
     hold_ports(RANGE_LOW, RANGE_HIGH, 2, 0);
     reset_all();
 }
@@ -1571,6 +1564,7 @@ static void time_wait_reuse_rows(void)
     CHECK("from 65537 past the old connection's last sequence number",
           read32be(segs[0].data + 4) == old_nxt + 65537u &&
               read32be(segs[0].data + 8) == peer_seq + 100001u);
+    tcb_put(conn);
 
     reset_all();
     sock_pooled = 0;
@@ -1775,6 +1769,7 @@ static void timer_rows(void)
 
     a->rto = TCP_RTO_MIN;
     drains = loop_drains;
+    bkl_host_net_drain = ip_loop_drain;
     for (i = 0; i < (int)(4 * TCP_RTO_MIN); i++) {
         (void)tcp_send(&sa, bytes, 100);
         runs += passes_for(1);
@@ -1783,6 +1778,7 @@ static void timer_rows(void)
     CHECK("data acknowledged in time brings one run a timeout", runs <= 5 && a->retransmits == 1);
     CHECK("each run delivers what it sent over the loopback",
           loop_drains - drains == (unsigned)runs);
+    bkl_host_net_drain = NULL;
     reset_all();
     CHECK("a block freed while it waits is gone from the timer",
           !tcp_first_wait && !tcp_waits.rb_node && passes_for(TICK_HZ) <= 1);
@@ -1815,9 +1811,11 @@ static void timer_owed_rows(void)
     CHECK("the acknowledgement of the FIN is refused",
           conn->state == TCP_TIME_WAIT && conn->ack_owed && n_segs == 0);
     tcp_close(&sock);
-    CHECK("and the block joins the TIME_WAIT run", tw_first == conn && !conn->timed);
+    CHECK("and the block joins the TIME_WAIT run", tw_first == conn && conn->tw_listed);
+    CHECK("and waits for the next tick too", conn->timed);
     (void)passes_for(1);
-    CHECK("the next tick sends it", n_segs == 1 && last_flags() == F_ACK && !conn->ack_owed);
+    CHECK("which sends it", n_segs == 1 && last_flags() == F_ACK && !conn->ack_owed &&
+                                !conn->timed && tw_first == conn);
 
     reset_all();
     conn = open_conn(&sock, 146, &peer_seq, &lport);
@@ -3805,15 +3803,15 @@ int main(void)
 
     tcp_init();
     test_send_checks();
+    test_send_owned();
     reset_all();
     t = 0;
     for (i = 0; i < 40; i++) {
         struct tcb *b = tcb_alloc();
 
         CHECK("every block asked for can be had", b != 0);
-        if (i == 20) {
-            t = b;
-        }
+        tcb_link(b);
+        t = i == 20 ? b : t;
     }
     tcb_free(t);
     for (i = 0, t = tcbs; t; t = t->next) {

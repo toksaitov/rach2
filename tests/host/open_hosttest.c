@@ -237,7 +237,7 @@ static long sys_open_by_handle_at(isr_params_t *params);
 static int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
 static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 static void fs_socket_unbind(struct vfs_ref *ref);
-static int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino);
+static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 static int loop_attach(int index, const char *path, int writable);
 static int loop_detach(int index);
@@ -681,6 +681,13 @@ struct vfs_mount *vfs_mount_at(int idx)
 int vfs_mount_index(const struct vfs_mount *m)
 {
     return m == &mount ? 0 : -1;
+}
+
+/** Whether `m`'s type is read without the big lock: as the type declares,
+ * since no type of the model has a lookup under RCU. */
+int vfs_attrs_unlocked(const struct vfs_mount *m)
+{
+    return m->type && m->type->reads_unlocked;
 }
 
 /** The open model's descriptors never refer to exported dma-bufs. */
@@ -1838,6 +1845,17 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return 0;
 }
 
+/** Fail the row: no run of pages joins a shared mapping. */
+uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys)
+{
+    (void)sh;
+    (void)first;
+    (void)which;
+    (void)phys;
+    check(0, "unexpected pages of a disk file's shared mapping");
+    return 0;
+}
+
 /** Fail the row: no shared pages are truncated. */
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {
@@ -2098,6 +2116,13 @@ void socket_ref(struct socket *sock)
 {
     (void)sock;
     check(0, "unexpected socket reference");
+}
+
+/** No descriptor is a socket: 0. */
+int fd_net_unlocked(const fd_entry_t *e)
+{
+    (void)e;
+    return 0;
 }
 
 /** Fail the row: no row has a socket. */
@@ -3769,7 +3794,9 @@ static void row_end(void)
     check(!path_pages_out[0] && !path_pages_out[1] && !path_pages_out[2] && !path_pages_out[3],
           "every path page given back");
     k_memset(&other, 0, sizeof(other));
+    other.cred = &other_cred;
     k_memset(&third, 0, sizeof(third));
+    third.cred = &other_cred;
     k_memset(&proc_held, 0, sizeof(proc_held));
     k_memset(&other_held, 0, sizeof(other_held));
     k_memset(&third_held, 0, sizeof(third_held));

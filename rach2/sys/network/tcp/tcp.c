@@ -44,12 +44,15 @@
 #include "../driver/netdev.h"
 #include "../../bkltimer.h"
 #include "../../serial.h"
+#include "../../lib/holds.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/krandom.h"
 #include "../../mm/kheap.h"
 #include "../../mm/pressure.h"
 #include "../../mm/paging.h"
+#include "../../mm/usercopy.h"
+#include "../../panic.h"
 #include "../../proc/smp.h"
 #include "../../timer.h"
 
@@ -61,12 +64,20 @@
  * `tcb_last`, the detached blocks in TIME_WAIT, `tw_count` of them, in the
  * order their TIME_WAIT ends. A burst of short connections leaves thousands
  * there for TCP_2MSL_TICKS, and the listener's search stops at `tw_first`,
- * so that it passes over none; `tw_owed` is set while one of them owes an
- * acknowledgement the card refused.
+ * so that it passes over none.
+ *
+ * `tcp_table_lock` guards this list and every table below it: the timer's
+ * order, the owed blocks, the table of connections, the ports and the batch;
+ * and the members of a block that place it there. It is held for a search or a
+ * change and nothing else, after the lock of a socket when both are held.
+ * What a block says of its connection is its socket's (`struct tcb`), so
+ * whoever finds a block takes a hold on it (`tcb_hold`) before the lock goes.
+ * Linux gives each bucket of its tables a lock (inet_ehash_lockp,
+ * inet_hashinfo's bhash); one is enough here while no profile shows a wait.
  */
+static struct spinlock tcp_table_lock = SPINLOCK_INIT_NAMED("tcp_table");
 static struct tcb *tcbs, *tcb_last, *tw_first;
 static uint32_t tw_count;
-static int tw_owed;
 
 static void tcp_timers_run(void);
 
@@ -74,8 +85,12 @@ static void tcp_timers_run(void);
  * waits for and at the first TIME_WAIT's end, so with nothing to wait for it
  * is off. Linux gives each socket timers of its own, each of which holds the
  * socket until it has run; one timer over the blocks in the order of their
- * deadlines needs no hold, since the big lock orders it with `tcb_free`. */
-static struct bkl_timer tcp_timer = BKL_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
+ * deadlines holds a block only while it serves it. `tcp_timer_tick` is the
+ * tick count it is started for, 0 for none, and `tcp_timer_runs` is set while
+ * its work runs, which starts it once at its end (`tcp_timer_by`). */
+static struct bkl_timer tcp_timer = NET_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
+static uint64_t tcp_timer_tick;
+static int tcp_timer_runs;
 
 /* The blocks that wait for a deadline, in the order of `timer_due`, those of
  * one tick in the order they asked, and the first of them. */
@@ -193,11 +208,34 @@ static void tcp_giveup(struct tcb *tcb);
 static void tcp_close_error(struct tcb *tcb, uint32_t error);
 static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                             uint16_t remote_port);
-static void tcp_free_half_opens(const struct tcb *listener);
-static int tcp_pair_in_use(const struct netns *ns, net_addr_t local_ip, uint16_t local_port,
-                           net_addr_t remote_ip, uint16_t remote_port, int ifindex);
+static void tcp_free_half_opens(const struct socket *listener);
 static void tcp_reset(struct tcb *tcb);
 static int tcp_oow_limited(struct tcb *tcb, uint32_t *skipped);
+static void tcp_batch_ack(struct tcb *t);
+static void tcp_put_off(struct tcb *tcb, unsigned int work);
+
+/* The work on one block that comes from elsewhere than its segments and its
+ * calls: what is due for it (`tcp_serve`), a send of what an earlier tick could
+ * not send (`tcp_tick_pump`), the acknowledgement a batch held
+ * (`tcp_batch_ack`), and a router's report (`tcp_take_mtu`). */
+#define TCP_WORK_SERVE 1u
+#define TCP_WORK_PUMP  2u
+#define TCP_WORK_BATCH 4u
+#define TCP_WORK_MTU   8u
+
+/* A segment received, its checksum and lengths checked: the addresses and
+ * ports it came with, its `len` bytes from the header on, of which the header
+ * has `hdr_len`, and for a SYN that opens again the pair of a TIME_WAIT
+ * (`tcp_time_wait_reopen`), `reopens` and the initial sequence number `isn` the
+ * new connection must take. */
+struct tcp_seg {
+    net_addr_t src_ip, dst_ip;
+    uint16_t src_port, dst_port;
+    const uint8_t *data;
+    uint16_t len, hdr_len;
+    int reopens;
+    uint32_t isn;
+};
 
 /* The key the initial sequence numbers are hashed under, and whether it has
  * been drawn; `tcp_isn_key` draws it. */
@@ -211,7 +249,52 @@ static int isn_keyed;
  * are differences against, each shorter than the word's cycle. */
 #define TCP_NOW() ((uint32_t)kernel_ticks)
 
-/** Take `tcb` out of the blocks that wait for a deadline, if it is there. */
+/** Keep the record of `tcb`, which the caller found in a table under
+ * `tcp_table_lock` or holds already, until `tcb_put`. */
+static void tcb_hold(struct tcb *tcb)
+{
+    holds_get(&tcb->holds);
+}
+
+/** Let go of `tcb`. The last hold frees the record and the block's hold on
+ * its socket's record; `tcb_free` has taken the block out of the tables by
+ * then. Any context, with the lock of the block's socket held only by one who
+ * holds the socket's record too, since the lock may go with it. */
+static void tcb_put(struct tcb *tcb)
+{
+    struct socket *sk = tcb->sk;
+
+    if (holds_put(&tcb->holds)) {
+        kfree(tcb);
+        if (sk) {
+            socket_put(sk);
+        }
+    }
+}
+
+/**
+ * Have `tcp_timer` run once the low half of the tick count is `due`, the next
+ * tick at the earliest, unless it runs sooner already, as `bkl_timer_by` does
+ * for the timers whose times one lock guards. Nothing in a panic, which
+ * runs no timer. The caller holds `tcp_table_lock`.
+ */
+static void tcp_timer_by(uint32_t due)
+{
+    uint64_t now = tick_count();
+    int32_t left = (int32_t)(due - (uint32_t)now);
+    uint64_t tick = now + (left > 0 ? (uint32_t)left : 1u);
+
+    if ((tcp_timer_tick != 0 && tcp_timer_tick <= tick) || k_panicking()) {
+        return;
+    }
+    tcp_timer_tick = tick;
+    if (!tcp_timer_runs) {
+        bkl_timer_at(&tcp_timer, timer_tick_at(tick));
+    }
+}
+
+/** Take `tcb` out of the blocks that wait for a deadline, if it is there. The
+ * caller holds `tcp_table_lock`. */
 static void tcp_unwait(struct tcb *tcb)
 {
     struct rb_node *next;
@@ -227,16 +310,8 @@ static void tcp_unwait(struct tcb *tcb)
     tcb->timed = 0;
 }
 
-/**
- * Have the timer look at `tcb` once the tick count is `due`, the next tick at
- * the earliest, unless it looks sooner already, as Linux's timer_reduce. A
- * deadline that is put off or cleared leaves the look where it was: it finds
- * nothing due and waits for what is left (`tcp_next`), so that a stream of
- * acknowledgements moves no timer. A block in the TIME_WAIT run waits with
- * the run, and only the timer is started. The caller holds the big lock and
- * `net_lock`.
- */
-static void tcp_by(struct tcb *tcb, uint32_t due)
+/** `tcp_by` for a caller that holds `tcp_table_lock`. */
+static void tcp_by_locked(struct tcb *tcb, uint32_t due)
 {
     struct rb_node **link = &tcp_waits.rb_node, *parent = NULL;
     int first = 1;
@@ -244,11 +319,7 @@ static void tcp_by(struct tcb *tcb, uint32_t due)
     if ((int32_t)(due - TCP_NOW()) < 1) {
         due = TCP_NOW() + 1;
     }
-    if (tcb->tw_listed) {
-        bkl_timer_by(&tcp_timer, due);
-        return;
-    }
-    if (tcb->timed && (int32_t)(due - tcb->timer_due) >= 0) {
+    if (!tcb->in_use || (tcb->timed && (int32_t)(due - tcb->timer_due) >= 0)) {
         return;
     }
     tcp_unwait(tcb);
@@ -267,8 +338,30 @@ static void tcp_by(struct tcb *tcb, uint32_t due)
     tcb->timed = 1;
     if (first) {
         tcp_first_wait = tcb;
-        bkl_timer_by(&tcp_timer, due);
+        tcp_timer_by(due);
     }
+}
+
+/**
+ * Have the timer look at `tcb` once the tick count is `due`, the next tick at
+ * the earliest, unless it looks sooner already, as Linux's timer_reduce. A
+ * deadline that is put off or cleared leaves the look where it was: it finds
+ * nothing due and waits for what is left (`tcp_next`), so that a stream of
+ * acknowledgements moves no timer, and takes no lock of the tables: the timer
+ * takes a block out before it serves it, and then asks for what is left, so a
+ * caller that has the block's socket and reads a sooner look here has it. The
+ * caller has the socket, or holds the only pointer to a new block.
+ */
+static void tcp_by(struct tcb *tcb, uint32_t due)
+{
+    uint32_t flags;
+
+    if (tcb->timed && (int32_t)(due - tcb->timer_due) >= 0 && (int32_t)(due - TCP_NOW()) >= 1) {
+        return;
+    }
+    flags = spin_lock_irqsave(&tcp_table_lock);
+    tcp_by_locked(tcb, due);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
 /**
@@ -298,7 +391,7 @@ static uint32_t tcp_stamp(void)
 }
 
 /** Take `tcb` out of the blocks whose bytes wait for the next ticks, if it
- * is there. */
+ * is there. The caller holds `tcp_table_lock`. */
 static void tcp_unowe(struct tcb *tcb)
 {
     if (!tcb->owed) {
@@ -321,10 +414,12 @@ static void tcp_unowe(struct tcb *tcb)
 
 /** Have the next ticks send what `tcb` could not send now, since the driver
  * refused a segment or the send history had no room: nothing the peer sends
- * may bring it about. */
+ * may bring it about. The caller has the block's socket. */
 static void tcp_owe(struct tcb *tcb)
 {
-    if (!tcb->owed) {
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+
+    if (!tcb->owed && tcb->in_use) {
         tcb->owed = 1;
         tcb->owed_prev = tcp_owed_last;
         if (tcp_owed_last) {
@@ -335,7 +430,8 @@ static void tcp_owe(struct tcb *tcb)
         tcp_owed_last = tcb;
         tcp_owed_count++;
     }
-    bkl_timer_by(&tcp_timer, TCP_NOW() + 1);
+    tcp_timer_by(TCP_NOW() + 1);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
 /** Whether the deadline `due` of a running timer has come. */
@@ -380,7 +476,7 @@ static uint32_t tcp_left(uint32_t due)
  *
  * Called by `tcp_listen` and `tcp_connect`: a passive open, which chooses
  * its number in an interrupt, needs a listener, so the key is drawn before
- * its SYN can arrive. The caller holds `net_lock`.
+ * its SYN can arrive. The caller holds `tcp_table_lock`.
  */
 static void tcp_isn_key(void)
 {
@@ -468,7 +564,7 @@ void tcp_init(void)
 {
     tcbs = tcb_last = tw_first = NULL;
     tw_count = 0;
-    tw_owed = 0;
+    tcp_timer_tick = 0;
     tcp_waits.rb_node = NULL;
     tcp_first_wait = NULL;
     tcp_owed_first = tcp_owed_last = NULL;
@@ -620,6 +716,7 @@ static int tcp_ring_alloc(struct tcb *tcb)
 static void tcb_init(struct tcb *tcb)
 {
     tcb->in_use = 1;
+    tcb->holds = 1;
     tcb->state = TCP_CLOSED;
     tcb->rcv_wnd = TCP_WINDOW_SIZE;
     tcb->ssthresh = 65535;
@@ -864,7 +961,7 @@ static uint32_t tcp_hash_index(uint16_t local_port, const net_addr_t *remote, ui
 }
 
 /** Put `tcb`, a connection whose ports and addresses are set, in its bucket
- * of `tcp_hash`. */
+ * of `tcp_hash`. The caller holds `tcp_table_lock`. */
 static void tcb_hash_add(struct tcb *tcb)
 {
     uint32_t i = tcp_hash_index(tcb->local_port, &tcb->remote_ip, tcb->remote_port);
@@ -876,13 +973,17 @@ static void tcb_hash_add(struct tcb *tcb)
 
 void tcp_bind_device(struct socket *sock, int ifindex)
 {
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+
     sock->bound_device = ifindex;
     if (sock->tcb) {
         sock->tcb->ifindex = ifindex;
     }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
-/** Take `tcb` out of `tcp_hash`, if it is there. */
+/** Take `tcb` out of `tcp_hash`, if it is there. The caller holds
+ * `tcp_table_lock`. */
 static void tcb_hash_del(struct tcb *tcb)
 {
     struct tcb **link;
@@ -903,7 +1004,8 @@ static void tcb_hash_del(struct tcb *tcb)
 
 /**
  * Give `tcb` the local port `port`, counted in the table of ports in use as
- * `kind`, TCP_PORT_FIXED or TCP_PORT_AUTO, until `tcb_free`.
+ * `kind`, TCP_PORT_FIXED or TCP_PORT_AUTO, until `tcb_free`. The caller holds
+ * `tcp_table_lock`.
  */
 static void tcb_take_port(struct tcb *tcb, uint16_t port, int kind)
 {
@@ -919,12 +1021,20 @@ static void tcb_take_port(struct tcb *tcb, uint16_t port, int kind)
     }
 }
 
-int tcp_port_in_use(uint16_t port)
+/** Whether a block or a bound stream socket holds `port`, as the table of
+ * ports in use counts them: when not, no listener, connection or bound
+ * socket has it, and a bind need search for none. The caller holds
+ * `tcp_table_lock`. */
+static int tcp_port_in_use(uint16_t port)
 {
     return port_fixed[port] != 0 || port_auto[port] != 0;
 }
 
-void tcp_port_hold(uint16_t port)
+/** Count `port` as bound by a stream socket in the table of ports in use,
+ * which every later choice of an ephemeral port passes over, until
+ * `tcp_port_unhold`. Port 0 is not counted. The caller holds
+ * `tcp_table_lock`. */
+static void tcp_port_hold(uint16_t port)
 {
     if (port != 0) {
         port_fixed[port]++;
@@ -933,12 +1043,29 @@ void tcp_port_hold(uint16_t port)
 
 void tcp_port_unhold(uint16_t port)
 {
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+
     if (port != 0 && port_fixed[port] > 0) {
         port_fixed[port]--;
     }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
-/** Take `tcb` off the list of control blocks. */
+/** Put the new block `tcb`, whose members are set, first on the list of
+ * control blocks. The caller holds `tcp_table_lock`. */
+static void tcb_link(struct tcb *tcb)
+{
+    tcb->next = tcbs;
+    if (tcbs) {
+        tcbs->prev = tcb;
+    } else {
+        tcb_last = tcb;
+    }
+    tcbs = tcb;
+}
+
+/** Take `tcb` off the list of control blocks, if it is there. The caller
+ * holds `tcp_table_lock`. */
 static void tcb_unlink(struct tcb *tcb)
 {
     if (tcb == tw_first) {
@@ -970,36 +1097,77 @@ struct tcb *tcb_alloc(void)
         return NULL;
     }
     tcb_init(tcb);
-    tcb->next = tcbs;
-    if (tcbs) {
-        tcbs->prev = tcb;
-    } else {
-        tcb_last = tcb;
-    }
-    tcbs = tcb;
     return tcb;
+}
+
+/** Give the new block `tcb` to the stream socket `sock`, whose record it
+ * holds for its whole life. */
+static void tcb_own(struct tcb *tcb, struct socket *sock)
+{
+    socket_hold(sock);
+    tcb->sk = sock;
+    tcb->sock = sock;
+    tcb->uid = sock->uid;
+    tcb->inode = sock->inode;
+}
+
+/** End the passive block `tcb`'s hold on its listener's socket, if it has
+ * one. */
+static void tcb_forget_listener(struct tcb *tcb)
+{
+    struct socket *listener = tcb->listener;
+
+    tcb->listener = NULL;
+    if (listener) {
+        socket_put(listener);
+    }
+}
+
+/** Take `tcb` off the blocks that owe the batch an acknowledgement, if it is
+ * there. The caller holds `tcp_table_lock`. */
+static void tcb_unbatch(struct tcb *tcb)
+{
+    struct tcb **link = &tcp_batch_list;
+
+    if (!tcb->batch_owed) {
+        return;
+    }
+    while (*link && *link != tcb) {
+        link = &(*link)->batch_next;
+    }
+    if (*link) {
+        *link = tcb->batch_next;
+    }
+    tcb->batch_next = NULL;
+    tcb->batch_owed = 0;
+}
+
+/** Have `tcb` acknowledge what it holds at the batch's end. */
+static void tcb_batch(struct tcb *tcb)
+{
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+
+    if (!tcb->batch_owed && tcb->in_use) {
+        tcb->batch_owed = 1;
+        tcb->batch_next = tcp_batch_list;
+        tcp_batch_list = tcb;
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
 void tcb_free(struct tcb *tcb)
 {
+    uint32_t flags;
+
     if (!tcb) {
         return;
     }
+    flags = spin_lock_irqsave(&tcp_table_lock);
     tcp_unwait(tcb);
     tcp_unowe(tcb);
     tcb_unlink(tcb);
     tcb_hash_del(tcb);
-    if (tcb->batch_owed) {
-        struct tcb **link = &tcp_batch_list;
-
-        while (*link && *link != tcb) {
-            link = &(*link)->batch_next;
-        }
-        if (*link) {
-            *link = tcb->batch_next;
-        }
-        tcb->batch_owed = 0;
-    }
+    tcb_unbatch(tcb);
     if (tcb->port_held == TCP_PORT_AUTO) {
         port_auto[tcb->local_port]--;
     } else if (tcb->port_held == TCP_PORT_FIXED) {
@@ -1007,20 +1175,26 @@ void tcb_free(struct tcb *tcb)
     }
     tcb->port_held = 0;
     tcb->in_use = 0;
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
     tcb->state = TCP_CLOSED;
     if (tcb->send_buf) {
         kfree(tcb->send_buf);
+        tcb->send_buf = NULL;
     }
     if (tcb->recv_buf) {
         kfree(tcb->recv_buf);
+        tcb->recv_buf = NULL;
     }
     if (tcb->recv_seg_heap) {
         kfree(tcb->recv_seg_heap);
+        tcb->recv_seg_heap = NULL;
     }
     if (tcb->sent_more) {
         kfree(tcb->sent_more);
+        tcb->sent_more = NULL;
     }
-    kfree(tcb);
+    tcb_forget_listener(tcb);
+    tcb_put(tcb);
 }
 
 /**
@@ -1293,30 +1467,14 @@ static int tcp_emit_flags(struct tcb *tcb, uint8_t flags, uint32_t seq)
 }
 
 /**
- * Copy the `n` bytes at `src` into the ring of `size` bytes at the count
- * `at`, in at most two calls.
+ * Copy `n` bytes out of the ring of `size` bytes at the count `at` into
+ * `dst`, in at most two calls.
  *
  * The size is a power of two and the index wraps through a mask, so a run
  * that crosses the end is two straight runs, each copied by `k_memcpy`, which
  * moves words; a byte loop would cost a load, a store and a mask for every
  * byte of every segment.
  */
-static void ring_put(uint8_t *ring, uint32_t size, uint32_t at, const uint8_t *src, uint32_t n)
-{
-    uint32_t head = at & (size - 1);
-    uint32_t first = size - head;
-
-    if (first > n) {
-        first = n;
-    }
-    k_memcpy(ring + head, src, first);
-    if (n > first) {
-        k_memcpy(ring, src + first, n - first);
-    }
-}
-
-/** Copy `n` bytes out of the ring of `size` bytes at the count `at` into
- * `dst`, as `ring_put` copies them in. */
 static void ring_get(uint8_t *dst, const uint8_t *ring, uint32_t size, uint32_t at, uint32_t n)
 {
     uint32_t head = at & (size - 1);
@@ -1452,7 +1610,6 @@ static void tcp_send_flags(struct tcb *tcb, uint8_t flags)
     if (!(flags & (TCP_SYN | TCP_FIN))) {
         tcb->ack_owed = (rc == -ENOBUFS) ? 1 : 0;
         if (tcb->ack_owed) {
-            tw_owed |= tcb->tw_listed;
             tcp_by(tcb, TCP_NOW() + 1);
         }
     }
@@ -2113,36 +2270,40 @@ static void tcp_enter_fast_recovery(struct tcb *tcb)
     tcb->cwnd = new_ss + TCP_DUP_ACKS * tcb->snd_mss;
 }
 
-/** The connection `seq` is in flight on, from `local_ip`:`local_port` to
- * `remote_ip`:`remote_port`, or NULL as `tcp_in_flight` says. */
-static struct tcb *tcp_flight(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
-                              uint16_t remote_port, uint32_t seq)
+/** Whether `seq` was sent on the connection `tcb` and is unacknowledged, as
+ * `tcp_in_flight` says. */
+static int tcp_seq_in_flight(const struct tcb *tcb, uint32_t seq)
 {
-    struct tcb *tcb = tcp_find(local_ip, local_port, remote_ip, remote_port);
-
-    if (!tcb || tcb->state < TCP_ESTABLISHED || (int32_t)(seq - tcb->snd_una) < 0 ||
-        (int32_t)(seq - tcb->snd_nxt) >= 0) {
-        return NULL;
-    }
-    return tcb;
+    return tcb->in_use && tcb->state >= TCP_ESTABLISHED && (int32_t)(seq - tcb->snd_una) >= 0 &&
+           (int32_t)(seq - tcb->snd_nxt) < 0;
 }
 
+/** A call that has the socket does not keep the answer waiting: it moves
+ * `snd_nxt` alone, and what is in flight before stays so, as Linux's
+ * tcp_v4_err reads the two of a socket a user owns. */
 int tcp_in_flight(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                   uint16_t remote_port, uint32_t seq)
 {
-    return tcp_flight(local_ip, local_port, remote_ip, remote_port, seq) != NULL;
-}
-
-void tcp_path_mtu(uint32_t local_ip, uint32_t remote_ip, uint16_t local_port, uint16_t remote_port,
-                  uint32_t seq, uint16_t mtu)
-{
-    struct tcb *tcb =
-        tcp_flight(net_addr4(local_ip), local_port, net_addr4(remote_ip), remote_port, seq);
-    uint32_t mss = mtu > 40u ? mtu - 40u : 0;
+    struct tcb *tcb = tcp_find(local_ip, local_port, remote_ip, remote_port);
+    uint32_t flags;
+    int in_flight;
 
     if (!tcb) {
-        return;
+        return 0;
     }
+    flags = socket_lock_spin(tcb->sk);
+    in_flight = tcp_seq_in_flight(tcb, seq);
+    socket_unlock_spin(tcb->sk, flags);
+    tcb_put(tcb);
+    return in_flight;
+}
+
+/** Take a router's report that a segment of `tcb` did not fit a link of `mtu`
+ * bytes, as `tcp_path_mtu` describes. */
+static void tcp_take_mtu(struct tcb *tcb, uint16_t mtu)
+{
+    uint32_t mss = mtu > 40u ? mtu - 40u : 0;
+
     if (mss < TCP_MSS_DEFAULT) {
         mss = TCP_MSS_DEFAULT;
     }
@@ -2156,9 +2317,33 @@ void tcp_path_mtu(uint32_t local_ip, uint32_t remote_ip, uint16_t local_port, ui
         return;
     }
     klog(KLOG_INFO, "tcp", "path mtu: %d to port %d: segments of %d bytes", (int)mtu,
-         (int)remote_port, (int)mss);
+         (int)tcb->remote_port, (int)mss);
     tcb->snd_mss = (uint16_t)mss;
     tcp_enter_rto_recovery(tcb);
+}
+
+void tcp_path_mtu(uint32_t local_ip, uint32_t remote_ip, uint16_t local_port, uint16_t remote_port,
+                  uint32_t seq, uint16_t mtu)
+{
+    struct tcb *tcb = tcp_find(net_addr4(local_ip), local_port, net_addr4(remote_ip), remote_port);
+    uint32_t flags;
+
+    if (!tcb) {
+        return;
+    }
+    flags = socket_lock_spin(tcb->sk);
+    if (tcp_seq_in_flight(tcb, seq)) {
+        if (!sock_owned(&tcb->sk->lock)) {
+            tcp_take_mtu(tcb, mtu);
+        } else {
+            if (!(tcb->late_work & TCP_WORK_MTU) || mtu < tcb->late_mtu) {
+                tcb->late_mtu = mtu;
+            }
+            tcp_put_off(tcb, TCP_WORK_MTU);
+        }
+    }
+    socket_unlock_spin(tcb->sk, flags);
+    tcb_put(tcb);
 }
 
 /**
@@ -2216,41 +2401,56 @@ uint32_t tcp_send_room(const struct tcb *tcb)
     return queued < limit ? limit - queued : 0;
 }
 
-int tcp_send(struct socket *sock, const uint8_t *buf, int len)
+/** Copy `n` bytes from the user buffer `buf` into the send ring of `tcb` at the
+ * count `at`, in at most two runs as `ring_get` copies them out. Returns the
+ * bytes copied, fewer when a page of the buffer cannot be read. */
+static uint32_t ring_from_user(struct tcb *tcb, uint32_t at, const uint8_t __user *buf, uint32_t n)
+{
+    uint32_t head = at & (TCP_RING_SIZE - 1);
+    uint32_t first = TCP_RING_SIZE - head, left;
+
+    if (first > n) {
+        first = n;
+    }
+    left = (uint32_t)copy_from_user_left(tcb->send_buf + head, buf, first);
+    if (left != 0) {
+        return first - left;
+    }
+    return n - (uint32_t)copy_from_user_left(tcb->send_buf, buf + first, n - first);
+}
+
+/** The bytes are copied before `net_lock`, since the copy may sleep for a
+ * page: only the caller moves `send_tail`, and nobody reads the ring past
+ * it. */
+int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
 {
     struct tcb *tcb;
-    uint32_t free_space, copy_len, flags;
+    uint32_t n, room, flags;
 
-    flags = net_lock();
     if (!sock || !sock->tcb || len < 0) {
-        net_unlock(flags);
         return -1;
     }
     tcb = sock->tcb;
-
     if ((tcb->state != TCP_ESTABLISHED && tcb->state != TCP_CLOSE_WAIT) || tcb->fin_pending ||
         (sock->shutdown & SOCK_SEND_SHUTDOWN)) {
-        int rc =
-            tcb->state == TCP_SYN_SENT || tcb->state == TCP_SYN_RCVD ? TCP_SEND_CONNECTING : -1;
-
-        net_unlock(flags);
-        return rc;
+        return tcb->state == TCP_SYN_SENT || tcb->state == TCP_SYN_RCVD ? TCP_SEND_CONNECTING : -1;
     }
 
-    free_space = tcp_send_room(tcb);
-    copy_len = (uint32_t)len;
-    if (copy_len > free_space)
-        copy_len = free_space;
-
-    if (copy_len > 0) {
-        ring_put(tcb->send_buf, TCP_RING_SIZE, tcb->send_tail, buf, copy_len);
-        tcb->send_tail += copy_len;
-        tcp_output(tcb);
-        socket_publish(sock);
+    room = tcp_send_room(tcb);
+    n = (uint32_t)len < room ? (uint32_t)len : room;
+    if (n == 0) {
+        return 0;
     }
-
+    n = ring_from_user(tcb, tcb->send_tail, buf, n);
+    if (n == 0) {
+        return -EFAULT;
+    }
+    flags = net_lock();
+    tcb->send_tail += n;
+    tcp_output(tcb);
+    socket_publish(sock);
     net_unlock(flags);
-    return (int)copy_len;
+    return (int)n;
 }
 
 void tcp_push(struct socket *sock, int force)
@@ -2286,7 +2486,7 @@ static uint32_t tcp_port_span(uint32_t range)
  * range's low end first, then the even ones, leaving the even ones to
  * `tcp_connect_port`. The place is a keyed hash of a count of the
  * searches, which no host off the machine can predict. The caller holds
- * `net_lock`.
+ * `tcp_table_lock`.
  */
 static uint16_t tcp_free_port(void)
 {
@@ -2315,27 +2515,91 @@ static uint16_t tcp_free_port(void)
     }
 }
 
+/** Whether `a` and `b` are one address, their IPv6 scopes compared unless
+ * `bound`: a connection bound to a card is on that card's link whatever
+ * scope it connected with, as Linux compares the binding, not a scope. */
+static int tcp_addr_is(net_addr_t a, net_addr_t b, int bound)
+{
+    if (bound && a.family == AF_INET6 && b.family == AF_INET6)
+        return ip6_equal(a.v6, b.v6);
+    return net_addr_equal(a, b);
+}
+
+/** The card a new connection to `remote_ip` bound to `ifindex`, or 0, is on
+ * for `tcp_pair_in_use`, or 0 when it names none. A peer whose address a card
+ * of this machine owns, whatever scope it names, is on no card, since IPv6
+ * routing finds such an address before it reads the scope and its segments
+ * come off the loopback backlog, which every binding takes
+ * (`tcp_rx_card_ok`). Reads the cards' addresses, under `net_lock`. */
+static uint32_t tcp_pair_card(net_addr_t remote_ip, int ifindex)
+{
+    net_addr_t bare = remote_ip;
+
+    bare.scope = 0;
+    if (net_addr_local(bare) || (remote_ip.family == AF_INET6 ? ip6_is_loopback(remote_ip.v6)
+                                                              : IP_IS_LOOPBACK(remote_ip.v4))) {
+        return 0;
+    }
+    return ifindex ? (uint32_t)ifindex : remote_ip.scope;
+}
+
 /**
- * The port for a connection of the network namespace `ns` from `from` to
- * `dst`:`dst_port` that a socket with no port opens, or 0 when none is free,
+ * Whether a block other than a listener of the network namespace of `want`
+ * has its local address, remote address and remote port, and the local port
+ * `local_port`, one in TIME_WAIT included, the four that `tcp_find` matches.
+ * `card` is `tcp_pair_card`'s for `want`. The caller holds `tcp_table_lock`.
+ *
+ * A listener, or a connection from another local address or to another peer,
+ * may share the local port: `tcp_find` takes the connection that matches and
+ * falls back to a listener only when none does. A block and the new connection
+ * are on one card unless both name a card, by a binding or else an IPv6 peer's
+ * scope, and the cards differ, as Linux compares bindings. Their addresses are
+ * compared as `tcp_find` compares them: without scopes when either block is
+ * bound to a card, and with them when neither is (`tcp_addr_is`).
+ */
+static int tcp_pair_in_use(const struct tcb *want, uint16_t local_port, uint32_t card)
+{
+    const struct tcb *t;
+    uint32_t its;
+    int bound;
+
+    for (t = tcp_hash[tcp_hash_index(local_port, &want->remote_ip, want->remote_port)]; t;
+         t = t->hash_next) {
+        if (t->local_port != local_port || t->ns != want->ns ||
+            t->remote_port != want->remote_port) {
+            continue;
+        }
+        its = t->ifindex ? (uint32_t)t->ifindex : t->remote_ip.scope;
+        bound = want->ifindex || t->ifindex;
+        if ((!card || !its || card == its) && tcp_addr_is(t->remote_ip, want->remote_ip, bound) &&
+            tcp_addr_is(t->local_ip, want->local_ip, bound)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * The port for the new connection `want`, whose addresses, remote port,
+ * namespace and card are set, of a socket with no port, or 0 when none is free,
  * chosen as Linux's __inet_hash_connect chooses it (RFC 6056, algorithm 4). The
  * search starts where the last one to this destination ended, a keyed hash of
  * the addresses and the peer's port picking the place in `port_perturb` that
  * keeps it, tries the ports an even offset from the range's low end first, then
  * the others, and takes the first port that no listener, passive connection or
- * bound socket holds and no connection from `from` has to this peer already. So
+ * bound socket holds and no connection from its address has to this peer
+ * already (`tcp_pair_in_use`, with `card`). So
  * ports can be shared among connections to different peers, and a block in
  * TIME_WAIT keeps its port from the next connection to its peer.
  * The place moves past the port,
  * and a little further by the hash of the chosen pair, as Linux moves it by a
  * random step, so that its next value is not plain to the peer.
- * `ifindex` is the card the connection is bound to (`tcp_pair_in_use`).
- * The caller holds `net_lock`.
+ * The caller holds `tcp_table_lock`.
  */
-static uint16_t tcp_connect_port(const struct netns *ns, net_addr_t from, net_addr_t dst,
-                                 uint16_t dst_port, int ifindex)
+static uint16_t tcp_connect_port(const struct tcb *want, uint32_t card)
 {
-    uint32_t h = tcp_tuple_hash(&from, &dst, 0, dst_port);
+    const net_addr_t *from = &want->local_ip, *dst = &want->remote_ip;
+    uint32_t h = tcp_tuple_hash(from, dst, 0, want->remote_port);
     uint32_t place = h & (TCP_PERTURB_SIZE - 1u);
     uint32_t range = net_port_range;
     uint32_t low = NET_PORT_LOW(range), high = NET_PORT_HIGH(range) + 1u;
@@ -2350,11 +2614,10 @@ static uint16_t tcp_connect_port(const struct netns *ns, net_addr_t from, net_ad
                 port -= span;
             }
             if (port_fixed[port] != 0 ||
-                (port_auto[port] != 0 &&
-                 tcp_pair_in_use(ns, from, (uint16_t)port, dst, dst_port, ifindex))) {
+                (port_auto[port] != 0 && tcp_pair_in_use(want, (uint16_t)port, card))) {
                 continue;
             }
-            step = (tcp_tuple_hash(&from, &dst, (uint16_t)port, dst_port) >> 29) * 2u;
+            step = (tcp_tuple_hash(from, dst, (uint16_t)port, want->remote_port) >> 29) * 2u;
             port_perturb[place] += (i > step ? i : step) + 2u;
             return (uint16_t)port;
         }
@@ -2365,19 +2628,10 @@ static uint16_t tcp_connect_port(const struct netns *ns, net_addr_t from, net_ad
     }
 }
 
-uint16_t tcp_bind_ephemeral(void)
-{
-    uint32_t flags = net_lock();
-    uint16_t port = tcp_free_port();
-
-    net_unlock(flags);
-    return port;
-}
-
 /**
  * Whether a LISTEN block has `port` at an address that meets that of `sock`:
  * either is any address (0), or both are the same one. The caller holds
- * `net_lock`.
+ * `tcp_table_lock`.
  *
  * A block in another state does not keep a new listener off its local port,
  * `SO_REUSEADDR` changes nothing here, and a listener that shares the port
@@ -2391,67 +2645,55 @@ static int tcp_port_has_listener(const struct socket *sock, uint16_t port)
         return 0; /* every listener counts its port there */
     }
     for (t = tcbs; t && t != tw_first; t = t->next) {
-        if (t->state == TCP_LISTEN && t->local_port == port && t->sock &&
-            socket_bind_conflict(t->sock, sock) && !socket_reuseport_shares(t->sock, sock)) {
+        if (t->state == TCP_LISTEN && t->local_port == port && socket_bind_conflict(t->sk, sock) &&
+            !socket_reuseport_shares(t->sk, sock)) {
             return 1;
         }
     }
     return 0;
 }
 
-/** Whether `a` and `b` are one address, their IPv6 scopes compared unless
- * `bound`: a connection bound to a card is on that card's link whatever
- * scope it connected with, as Linux compares the binding, not a scope. */
-static int tcp_addr_is(net_addr_t a, net_addr_t b, int bound)
+/** Whether another socket keeps `sock`, whose address is set, off `port`: a
+ * listener there, or a bound stream of the other family. A port the tables
+ * count no holder of (`tcp_port_in_use`) has neither, so no search is made, as
+ * Linux's bind table answers for a port without a bucket. The caller holds
+ * `tcp_table_lock`. */
+static int tcp_port_taken(const struct socket *sock, uint16_t port)
 {
-    if (bound && a.family == AF_INET6 && b.family == AF_INET6)
-        return ip6_equal(a.v6, b.v6);
-    return net_addr_equal(a, b);
+    return tcp_port_in_use(port) &&
+           (socket_stream_conflict(sock, port) || tcp_port_has_listener(sock, port));
 }
 
 /**
- * Whether a block other than a listener of the network namespace `ns` has
- * this local address and port and remote address and port, one in
- * TIME_WAIT included, the four that `tcp_find` matches. The caller holds
- * `net_lock`.
+ * The port is chosen or judged and counted in one hold of `tcp_table_lock`,
+ * so that two binds never get one port of the ephemeral range.
  *
- * A listener, or a connection from another local address or to another peer,
- * may share the local port: `tcp_find` takes the connection that matches and
- * falls back to a listener only when none does. A block and the new connection,
- * bound to `ifindex` or 0, are on one card unless both name a card, by a
- * binding or else an IPv6 peer's scope, and the cards differ, as Linux compares
- * bindings. Their addresses are compared as `tcp_find` compares them: without
- * scopes when either block is bound to a card, and with them when neither is
- * (`tcp_addr_is`). A peer whose address a card of this machine owns, whatever
- * scope it names, is on no card, since IPv6 routing finds such an address
- * before it reads the scope and its segments come off the loopback backlog,
- * which every binding takes (`tcp_rx_card_ok`).
+ * `bind` reports the collision with a listener where a server expects to hear
+ * of it. The check is advisory: `tcp_listen` is what keeps a second listener
+ * off a port unless the two share it by SO_REUSEPORT.
  */
-static int tcp_pair_in_use(const struct netns *ns, net_addr_t local_ip, uint16_t local_port,
-                           net_addr_t remote_ip, uint16_t remote_port, int ifindex)
+int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
 {
-    const struct tcb *t;
-    uint32_t mine = ifindex ? (uint32_t)ifindex : remote_ip.scope, its;
-    net_addr_t bare = remote_ip;
-    int bound;
+    net_addr_t saved = sock->local_ip;
+    uint32_t held = net_lock(); /* for the random key of the search */
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    int rc = 0;
 
-    bare.scope = 0;
-    if (net_addr_local(bare) || (remote_ip.family == AF_INET6 ? ip6_is_loopback(remote_ip.v6)
-                                                              : IP_IS_LOOPBACK(remote_ip.v4))) {
-        mine = 0;
+    sock->local_ip = ip;
+    if (port == 0) {
+        port = tcp_free_port();
     }
-    for (t = tcp_hash[tcp_hash_index(local_port, &remote_ip, remote_port)]; t; t = t->hash_next) {
-        if (t->local_port != local_port || t->ns != ns || t->remote_port != remote_port) {
-            continue;
-        }
-        its = t->ifindex ? (uint32_t)t->ifindex : t->remote_ip.scope;
-        bound = ifindex || t->ifindex;
-        if ((!mine || !its || mine == its) && tcp_addr_is(t->remote_ip, remote_ip, bound) &&
-            tcp_addr_is(t->local_ip, local_ip, bound)) {
-            return 1;
-        }
+    if (port == 0 || tcp_port_taken(sock, port)) {
+        sock->local_ip = saved;
+        rc = -EADDRINUSE;
+    } else {
+        tcp_port_hold(port);
+        sock->port_held = port;
+        sock->local_port = port;
     }
-    return 0;
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+    net_unlock(held);
+    return rc;
 }
 
 /**
@@ -2502,12 +2744,14 @@ static void tcp_send_rst_unmatched(int ifindex, net_addr_t local_ip, net_addr_t 
 void tcp_ns_gone(const struct netns *ns, const struct netns *to)
 {
     struct tcb *t;
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
 
     for (t = tcbs; t; t = t->next) {
         if (t->ns == ns) {
             t->ns = to;
         }
     }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
 /** Whether a segment that came by the card `ip_rx_ifindex` is for `t`: one
@@ -2524,10 +2768,10 @@ static int tcp_rx_card_ok(const struct tcb *t)
  * (`socket_reuseport_shares`). `first` is a member when it has the option. */
 static int tcp_reuseport_member(const struct tcb *t, const struct tcb *first)
 {
-    return t->state == TCP_LISTEN && t->sock && t->local_port == first->local_port &&
-           t->ns == first->ns && t->family == first->family && t->ifindex == first->ifindex &&
-           t->sock->v6only == first->sock->v6only && net_addr_equal(t->local_ip, first->local_ip) &&
-           socket_reuseport_shares(t->sock, first->sock);
+    return t->state == TCP_LISTEN && t->local_port == first->local_port && t->ns == first->ns &&
+           t->family == first->family && t->ifindex == first->ifindex &&
+           t->sk->v6only == first->sk->v6only && net_addr_equal(t->local_ip, first->local_ip) &&
+           socket_reuseport_shares(t->sk, first->sk);
 }
 
 /**
@@ -2535,7 +2779,7 @@ static int tcp_reuseport_member(const struct tcb *t, const struct tcb *first)
  * `remote_ip`:`remote_port` to `local_ip`, or `first` when it has no group:
  * one chosen by a keyed hash of the four, as Linux's reuseport_select_sock
  * spreads connections by reciprocal_scale, so that a SYN sent again goes
- * where the first one went. The caller holds `net_lock`.
+ * where the first one went. The caller holds `tcp_table_lock`.
  */
 static struct tcb *tcp_reuseport_pick(struct tcb *first, net_addr_t local_ip, net_addr_t remote_ip,
                                       uint16_t remote_port)
@@ -2543,7 +2787,7 @@ static struct tcb *tcp_reuseport_pick(struct tcb *first, net_addr_t local_ip, ne
     struct tcb *t;
     uint32_t n = 0, h, pick;
 
-    if (!first->sock || !(first->sock->sockflags & SOCK_F_REUSEPORT)) {
+    if (!(first->sk->sockflags & SOCK_F_REUSEPORT)) {
         return first;
     }
     for (t = tcbs; t && t != tw_first; t = t->next) {
@@ -2566,6 +2810,9 @@ static struct tcb *tcp_reuseport_pick(struct tcb *first, net_addr_t local_ip, ne
  * compute_score ranks them, one bound to a card before one that is not, and
  * one of the segment's family before a dual-stack one. Listeners that share
  * the port by SO_REUSEPORT give the SYN to one of them (`tcp_reuseport_pick`).
+ * The caller holds `tcp_table_lock`. What the search reads of a listener's
+ * socket, its address, its family and its options, stays in the block's `sk`
+ * for as long as the block is on the list.
  */
 static struct tcb *tcp_find_listener(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                                      uint16_t remote_port)
@@ -2580,7 +2827,7 @@ static struct tcb *tcp_find_listener(net_addr_t local_ip, uint16_t local_port, n
             continue;
         if (net_addr_equal(t->local_ip, local_ip))
             score = 4;
-        else if (t->sock && socket_address_matches(t->sock, local_ip))
+        else if (socket_address_matches(t->sk, local_ip))
             score = 0;
         else
             continue;
@@ -2594,26 +2841,45 @@ static struct tcb *tcp_find_listener(net_addr_t local_ip, uint16_t local_port, n
 }
 
 /**
- * Find the TCB for an incoming segment in the network namespace `ip_ns`: a
- * block in any state but LISTEN with the same local address and port,
- * remote address and remote port, from its bucket of `tcp_hash`, else the
- * listener for its local address and port (`tcp_find_listener`); of those
- * bound to a card, only one the segment came by (`tcp_rx_card_ok`).
+ * The block in any state but LISTEN of the network namespace `ip_ns` with this
+ * local address and port, remote address and remote port, from its bucket of
+ * `tcp_hash`, or NULL; one bound to a card only when the segment came by it
+ * (`tcp_rx_card_ok`). The caller holds `tcp_table_lock`.
+ */
+static struct tcb *tcp_find_conn(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
+                                 uint16_t remote_port)
+{
+    struct tcb *t = tcp_hash[tcp_hash_index(local_port, &remote_ip, remote_port)];
+
+    while (t && !(t->local_port == local_port && t->ns == ip_ns &&
+                  tcp_addr_is(t->local_ip, local_ip, t->ifindex) &&
+                  tcp_addr_is(t->remote_ip, remote_ip, t->ifindex) &&
+                  t->remote_port == remote_port && tcp_rx_card_ok(t))) {
+        t = t->hash_next;
+    }
+    return t;
+}
+
+/**
+ * Find the block for an incoming segment: its connection's (`tcp_find_conn`),
+ * else the listener for its local address and port (`tcp_find_listener`). The
+ * block is returned with a hold for the caller to put; by the time the caller
+ * has its socket it may be out of the tables (`in_use`).
  */
 static struct tcb *tcp_find(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                             uint16_t remote_port)
 {
-    struct tcb *t;
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    struct tcb *t = tcp_find_conn(local_ip, local_port, remote_ip, remote_port);
 
-    for (t = tcp_hash[tcp_hash_index(local_port, &remote_ip, remote_port)]; t; t = t->hash_next) {
-        if (t->local_port == local_port && t->ns == ip_ns &&
-            tcp_addr_is(t->local_ip, local_ip, t->ifindex) &&
-            tcp_addr_is(t->remote_ip, remote_ip, t->ifindex) && t->remote_port == remote_port &&
-            tcp_rx_card_ok(t)) {
-            return t;
-        }
+    if (!t) {
+        t = tcp_find_listener(local_ip, local_port, remote_ip, remote_port);
     }
-    return tcp_find_listener(local_ip, local_port, remote_ip, remote_port);
+    if (t) {
+        tcb_hold(t);
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+    return t;
 }
 
 /**
@@ -2676,7 +2942,7 @@ static void tcp_giveup(struct tcb *tcb)
         tcb->sock = NULL;
         sock->tcb = NULL;
         tcb_free(tcb);
-        socket_unref(sock);
+        socket_unref_locked(sock);
         return;
     }
     tcb->state = TCP_CLOSED;
@@ -3173,49 +3439,18 @@ static uint32_t tcp_keep_next(const struct tcb *tcb)
 
 void tcp_keepalive_changed(struct socket *sock)
 {
-    uint32_t flags = net_lock();
-
     if (sock->tcb && sock->keepalive) {
         tcp_by(sock->tcb, TCP_NOW() + 1);
     }
-    net_unlock(flags);
 }
 
 void tcp_keepalive_set(struct socket *sock, int on)
 {
-    uint32_t flags = net_lock();
-
     if (on && !sock->keepalive && sock->tcb) {
         sock->tcb->ka_armed = 0;
     }
     sock->keepalive = on != 0;
     tcp_keepalive_changed(sock);
-    net_unlock(flags);
-}
-
-/**
- * The timer's work on the TIME_WAIT run: free the blocks at its head whose
- * time is up, and, while one owes an acknowledgement the card refused
- * (`tw_owed`), send each owed one again. The rest of the run is not read.
- */
-static void tcp_time_wait_run(void)
-{
-    struct tcb *tcb, *next;
-
-    while (tw_first && (int32_t)(TCP_NOW() - tw_first->timewait_until) >= 0) {
-        tcb_free(tw_first);
-    }
-    if (!tw_owed) {
-        return;
-    }
-    tw_owed = 0;
-    for (tcb = tw_first; tcb; tcb = next) {
-        next = tcb->next;
-        if (tcb->ack_owed) {
-            tcb->ack_owed = 0;
-            tcp_send_flags(tcb, TCP_ACK);
-        }
-    }
 }
 
 /**
@@ -3273,8 +3508,8 @@ static void tcp_cork_expire(struct tcb *tcb)
 
 /**
  * Do what is due for `tcb`, which the timer has taken out of the blocks that
- * wait, and have it wait for what is left (`tcp_next`); the block may be
- * freed. One in the TIME_WAIT run never comes here (`tcp_time_wait_run`).
+ * wait or of the TIME_WAIT run, and have it wait for what is left
+ * (`tcp_next`); the block may be freed.
  *
  * The FIN_WAIT_2 limit, TCP_FIN_WAIT2_TICKS, frees a detached block whose
  * peer went away with neither a FIN nor a reset, and which would otherwise
@@ -3330,54 +3565,134 @@ static void tcp_serve(struct tcb *tcb)
     tcp_next(tcb);
 }
 
-/**
- * The work of `tcp_timer`: serve the blocks whose deadline has come, end the
- * TIME_WAITs that are over, send for up to TCP_TICK_PUMPS connections what
- * the driver refused, and start the timer for the first thing left. A block
- * asks for the next tick at the earliest, so the first loop meets each once.
- */
-static void tcp_timers_run(void)
+/** Do the work `work`, TCP_WORK_* bits, on `tcb`, whose socket the caller has;
+ * a block out of the tables has none left. The caller holds the block, which
+ * may be freed by this. */
+static void tcp_work_do(struct tcb *tcb, unsigned int work)
 {
-    uint32_t now = TCP_NOW();
-    uint32_t pumps = tcp_owed_count < TCP_TICK_PUMPS ? tcp_owed_count : TCP_TICK_PUMPS;
-    struct tcb *tcb;
-
-    while ((tcb = tcp_first_wait) != NULL && (int32_t)(now - tcb->timer_due) >= 0) {
-        tcp_unwait(tcb);
+    if ((work & TCP_WORK_BATCH) && tcb->in_use) {
+        tcp_batch_ack(tcb);
+    }
+    if ((work & TCP_WORK_MTU) && tcp_seq_in_flight(tcb, tcb->snd_una)) {
+        tcp_take_mtu(tcb, tcb->late_mtu);
+    }
+    if ((work & TCP_WORK_SERVE) && tcb->in_use) {
         tcp_serve(tcb);
     }
-    tcp_time_wait_run();
-    for (; pumps > 0 && (tcb = tcp_owed_first) != NULL; pumps--) {
-        tcp_unowe(tcb);
-        if (tcp_pumpable(tcb)) {
-            (void)tcp_tick_pump(tcb);
-        }
+    if ((work & TCP_WORK_PUMP) && tcb->in_use && tcp_pumpable(tcb)) {
+        (void)tcp_tick_pump(tcb);
     }
-    if (tcp_first_wait) {
-        bkl_timer_by(&tcp_timer, tcp_first_wait->timer_due);
+}
+
+/** Do the work left on the block of `late` (`tcp_put_off`), in the call that
+ * had its socket, and let go of the block. */
+static void tcp_work_late(struct sock_lock *l, struct sock_late *late)
+{
+    struct tcb *tcb = rb_entry(late, struct tcb, late);
+    uint32_t flags = net_lock(), held = sock_lock_spin(l);
+    unsigned int work = tcb->late_work;
+
+    tcb->late_work = 0;
+    sock_unlock_spin(l, held);
+    tcp_work_do(tcb, work);
+    net_unlock(flags);
+    tcb_put(tcb);
+}
+
+/** Leave the work `work` on `tcb` to the call that has its socket, once however
+ * often it is asked, as Linux's tcp_release_cb. The caller holds the socket's
+ * spinlock. */
+static void tcp_put_off(struct tcb *tcb, unsigned int work)
+{
+    if (tcb->late_work == 0) {
+        tcb_hold(tcb);
+        tcb->late.run = tcp_work_late;
+        tcb->late.bytes = 0;
+        (void)sock_later(&tcb->sk->lock, &tcb->late, ~(uint32_t)0); /* no limit refuses it */
     }
-    if (tw_first) {
-        bkl_timer_by(&tcp_timer, tw_first->timewait_until);
+    tcb->late_work |= work;
+}
+
+/** Do the work `work` on `tcb`, or leave it to the call that has its socket.
+ * The caller holds the block, which may be freed by this, and `net_lock`. */
+static void tcp_work(struct tcb *tcb, unsigned int work)
+{
+    uint32_t flags = socket_lock_spin(tcb->sk);
+
+    if (sock_owned(&tcb->sk->lock)) {
+        tcp_put_off(tcb, work);
+    } else {
+        tcp_work_do(tcb, work);
     }
-    if (tcp_owed_first) {
-        bkl_timer_by(&tcp_timer, now + 1);
-    }
-    ip_loop_drain();
+    socket_unlock_spin(tcb->sk, flags);
 }
 
 /**
- * `bind` reports the collision where a server expects to hear of it. The
- * check is advisory: `tcp_listen` is what keeps a second listener off a
- * port unless the two share it by SO_REUSEPORT.
+ * The next block the timer has work on at the tick `now`, taken out of its
+ * table and with a hold, and the work in `*work`; NULL when nothing is left.
+ * First come the blocks whose deadline has come, then the TIME_WAITs that are
+ * over, then up to `*pumps` of the blocks the driver refused, which it counts
+ * down. A block asks for the next tick at the earliest, so each is met once
+ * for its deadline. The caller holds `tcp_table_lock`.
  */
-int tcp_port_listening(const struct socket *sock, uint16_t port)
+static struct tcb *tcp_next_work(uint32_t now, uint32_t *pumps, unsigned int *work)
 {
-    uint32_t flags = net_lock();
-    int held = tcp_port_has_listener(sock, port);
+    struct tcb *tcb = tcp_first_wait;
 
-    net_unlock(flags);
+    *work = TCP_WORK_SERVE;
+    if (tcb && (int32_t)(now - tcb->timer_due) >= 0) {
+        tcp_unwait(tcb);
+    } else if (tw_first && (int32_t)(now - tw_first->timewait_until) >= 0) {
+        tcb = tw_first;
+        tcb_unlink(tcb);
+    } else if (*pumps > 0 && tcp_owed_first) {
+        tcb = tcp_owed_first;
+        tcp_unowe(tcb);
+        *work = TCP_WORK_PUMP;
+        (*pumps)--;
+    } else {
+        return NULL;
+    }
+    tcb_hold(tcb);
+    return tcb;
+}
 
-    return held;
+/**
+ * The work of `tcp_timer`: the work of each block that has some
+ * (`tcp_next_work`), with no lock of the tables held, and then the start of
+ * the timer for the first thing left. A deadline asked for meanwhile is among
+ * what is left (`tcp_timer_by`).
+ */
+static void tcp_timers_run(void)
+{
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    uint32_t now = TCP_NOW();
+    uint32_t pumps = tcp_owed_count < TCP_TICK_PUMPS ? tcp_owed_count : TCP_TICK_PUMPS;
+    unsigned int work;
+    struct tcb *tcb;
+
+    tcp_timer_tick = 0;
+    tcp_timer_runs = 1;
+    while ((tcb = tcp_next_work(now, &pumps, &work)) != NULL) {
+        spin_unlock_irqrestore(&tcp_table_lock, flags);
+        tcp_work(tcb, work);
+        tcb_put(tcb);
+        flags = spin_lock_irqsave(&tcp_table_lock);
+    }
+    if (tcp_first_wait) {
+        tcp_timer_by(tcp_first_wait->timer_due);
+    }
+    if (tw_first) {
+        tcp_timer_by(tw_first->timewait_until);
+    }
+    if (tcp_owed_first) {
+        tcp_timer_by(now + 1);
+    }
+    tcp_timer_runs = 0;
+    if (tcp_timer_tick != 0) {
+        bkl_timer_at(&tcp_timer, timer_tick_at(tcp_timer_tick));
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
 /* The first connection a full backlog refused is recorded, so a log that
@@ -3391,61 +3706,82 @@ static int backlog_refusal_logged;
  * `bind(B, P)`, `listen(A)`, `listen(B)` passes any check that only `bind`
  * makes, and leaves two LISTEN blocks on one port for `tcp_find` and
  * the passive handshake to disagree about. So the search and the new block
- * are one `net_lock` region, and the check `bind` still makes is advisory.
+ * are one hold of `tcp_table_lock`, and the check `bind` still makes is
+ * advisory.
  * Listeners of one owner that set SO_REUSEPORT share a port, and
  * `tcp_find_listener` gives each SYN to one of them.
  *
  * A socket that never bound a port listens on the next ephemeral one, as a
  * `listen` on Linux binds it, and `getsockname` reports the port chosen.
- * A port the tables count no holder of (`tcp_port_in_use`) has no listener
- * and no bound socket, so the search for one is not made, as Linux's bind
- * table answers for a port without a bucket.
  */
 int tcp_listen(struct socket *sock, uint16_t port)
 {
-    struct tcb *tcb;
-    uint32_t flags;
+    struct tcb *tcb = tcb_alloc();
+    uint32_t flags, held;
 
-    flags = net_lock();
-    tcp_isn_key();
-
-    if (port == 0) {
-        port = tcp_free_port();
-    }
-    if (port == 0 || (tcp_port_in_use(port) &&
-                      (tcp_port_has_listener(sock, port) || socket_stream_conflict(sock, port)))) {
-        net_unlock(flags);
-        return -EADDRINUSE;
-    }
-
-    tcb = tcb_alloc();
     if (!tcb) {
-        net_unlock(flags);
         return -ENOBUFS;
     }
-
+    held = net_lock(); /* for the random key, and the namespace, which may end */
     tcb->family = sock->family;
     tcb->ns = sock->ns;
     tcb->mark = sock->mark;
     tcb->local_ip = sock->local_ip;
     tcb->ifindex = sock->bound_device;
+    tcb_own(tcb, sock);
+    flags = spin_lock_irqsave(&tcp_table_lock);
+    tcp_isn_key();
+    if (port == 0) {
+        port = tcp_free_port();
+    }
+    if (port == 0 || tcp_port_taken(sock, port)) {
+        spin_unlock_irqrestore(&tcp_table_lock, flags);
+        net_unlock(held);
+        tcb_free(tcb);
+        return -EADDRINUSE;
+    }
     tcb_take_port(tcb, port, TCP_PORT_FIXED);
     tcb->state = TCP_LISTEN;
-    tcb->sock = sock;
-    tcb->uid = sock->uid;
-    tcb->inode = sock->inode;
     sock->tcb = tcb;
     sock->local_port = port;
+    tcb_link(tcb);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+    net_unlock(held);
     socket_publish(sock);
+    return 0;
+}
 
-    net_unlock(flags);
+/** Settle the local port of the new connection `tcb` of `sock`, whose
+ * addresses are set, and put it in the tables, in one hold of
+ * `tcp_table_lock`, so that no other connection takes the pair between the
+ * search and the entry. Returns 0, or `tcp_connect`'s error when the pair is
+ * in use or no port is free. */
+static int tcp_connect_enter(struct tcb *tcb, struct socket *sock)
+{
+    uint32_t card = tcp_pair_card(tcb->remote_ip, tcb->ifindex);
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    uint16_t local = sock->local_port;
+
+    tcp_isn_key();
+    tcb->port_auto = local == 0;
+    if (tcb->port_auto) {
+        local = tcp_connect_port(tcb, card);
+    }
+    if (local == 0 || (!tcb->port_auto && tcp_pair_in_use(tcb, local, card))) {
+        spin_unlock_irqrestore(&tcp_table_lock, flags);
+        return local == 0 ? -EADDRNOTAVAIL : -EADDRINUSE;
+    }
+    tcb_take_port(tcb, local, tcb->port_auto ? TCP_PORT_AUTO : TCP_PORT_FIXED);
+    tcb_link(tcb);
+    tcb_hash_add(tcb);
+    sock->local_port = local;
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
     return 0;
 }
 
 /**
- * The port is settled, the block allocated and the SYN sent in one
- * `net_lock` region, and the port is settled before the block exists, so
- * that no search finds the caller's own half-built block.
+ * The block is filled in before it enters the tables (`tcp_connect_enter`),
+ * so that no search finds a half-built one.
  *
  * A socket that bound a port keeps it. What is refused is a local address
  * and port already paired with this same peer address and port
@@ -3472,7 +3808,6 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
 {
     struct tcb *tcb;
     uint32_t flags;
-    uint16_t local;
     net_addr_t from;
     int rc;
 
@@ -3490,22 +3825,6 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
         net_unlock(flags);
         return rc;
     }
-    tcp_isn_key();
-
-    if (sock->local_port != 0) {
-        local = sock->local_port;
-        if (tcp_pair_in_use(sock->ns, from, local, dst_ip, dst_port, sock->bound_device)) {
-            net_unlock(flags);
-            return -EADDRINUSE;
-        }
-    } else {
-        local = tcp_connect_port(sock->ns, from, dst_ip, dst_port, sock->bound_device);
-        if (local == 0) {
-            net_unlock(flags);
-            return -EADDRNOTAVAIL;
-        }
-    }
-
     tcb = tcb_alloc();
     if (tcb && tcp_ring_alloc(tcb) != 0) {
         tcb_free(tcb);
@@ -3520,23 +3839,23 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     tcb->ns = sock->ns;
     tcb->mark = sock->mark;
     tcb->local_ip = from;
-    tcb->port_auto = sock->local_port == 0;
-    tcb_take_port(tcb, local, tcb->port_auto ? TCP_PORT_AUTO : TCP_PORT_FIXED);
     tcb->remote_ip = dst_ip;
     tcb->remote_port = dst_port;
     tcb->ifindex = sock->bound_device;
-    tcb_hash_add(tcb);
+    tcb->pingpong = sock->quickack_off;
+    tcb_own(tcb, sock);
+    rc = tcp_connect_enter(tcb, sock);
+    if (rc != 0) {
+        tcb_free(tcb);
+        net_unlock(flags);
+        return rc;
+    }
     tcb->iss = tcp_isn(tcb);
     tcb->snd_nxt = tcb->iss;
     tcb->snd_una = tcb->iss;
     tcb->recover = tcb->iss;
-    tcb->sock = sock;
-    tcb->uid = sock->uid;
-    tcb->inode = sock->inode;
-    tcb->pingpong = sock->quickack_off;
 
     sock->tcb = tcb;
-    sock->local_port = tcb->local_port;
     sock->remote_ip = dst_ip;
     sock->remote_port = dst_port;
 
@@ -3586,7 +3905,7 @@ static void tcp_closed_or_free(struct tcb *tcb)
  * with no segment sent and no count, the socket records ECONNRESET for its
  * `connect` or SO_ERROR, its shutdown flags are cleared, and it may
  * connect again. A port `tcp_connect` chose is given back, as Linux's move
- * to TCP_CLOSE puts a port the socket did not bind. With `net_lock` held.
+ * to TCP_CLOSE puts a port the socket did not bind.
  */
 static void tcp_disconnect(struct socket *sock)
 {
@@ -3608,7 +3927,7 @@ static void tcp_disconnect(struct socket *sock)
  * (net/ipv4/af_inet.c:915-937 in 6.12.115). A listener shut for receiving
  * stops listening, as tcp_disconnect has inet_csk_listen_stop stop it
  * (net/ipv4/tcp.c:3302-3303): its block and its half-open connections are
- * freed, each queued connection is reset (`socket_tcp_forget_queue`), the
+ * freed, each queued connection is reset (`socket_unlisten`), the
  * socket's accept is woken to fail with EINVAL, and the socket may listen
  * again; SHUT_WR alone leaves a listener as it is. A connection in SYN_SENT
  * is disconnected (`tcp_disconnect`). A socket with no block, never
@@ -3617,7 +3936,7 @@ static void tcp_disconnect(struct socket *sock)
  * socket has left for TCP_CLOSE already (tcp_time_wait calls tcp_done,
  * net/ipv4/tcp_minisocks.c:364): the flags are set and the call is
  * ENOTCONN, as Linux's TCP_CLOSE case falls through to set them, and a
- * later read and poll honour them (`socket_tcp_recv`, `socket_poll`). They
+ * later read and poll honour them (`socket_tcp_empty`, `socket_poll`). They
  * stay set if the socket then connects, as Linux's connect leaves
  * sk_shutdown as it is. Any other
  * state takes the flags, and a send shutdown from ESTABLISHED or CLOSE_WAIT
@@ -3629,24 +3948,17 @@ static void tcp_disconnect(struct socket *sock)
  */
 int tcp_shutdown(struct socket *sock, int rd, int wr)
 {
-    struct tcb *tcb;
-    uint32_t flags = net_lock();
+    struct tcb *tcb = sock->tcb;
     int rc = 0;
 
-    tcb = sock->tcb;
     if (sock->listening) {
         if (rd) {
-            tcp_close(sock);
-            socket_tcp_forget_queue(sock);
-            sock->listening = 0;
-            socket_publish(sock);
+            socket_unlisten(sock);
         }
-        net_unlock(flags);
         return 0;
     }
     if (tcb && tcb->state == TCP_SYN_SENT) {
         tcp_disconnect(sock);
-        net_unlock(flags);
         return 0;
     }
     if (!tcb || tcb->state == TCP_CLOSED || tcb->state == TCP_TIME_WAIT) {
@@ -3658,12 +3970,14 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
     if (wr) {
         sock->shutdown |= SOCK_SEND_SHUTDOWN;
         if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
+            uint32_t flags = net_lock();
+
             tcb->fin_pending = 1;
             tcp_pump(tcb);
+            net_unlock(flags);
         }
     }
     socket_publish(sock);
-    net_unlock(flags);
     return rc;
 }
 
@@ -3678,14 +3992,13 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
  */
 void tcp_forget_queued(struct socket *sock)
 {
-    struct tcb *tcb;
-    uint32_t flags = net_lock();
+    struct tcb *tcb = sock->tcb;
+    uint32_t flags;
 
-    tcb = sock->tcb;
     if (!tcb) {
-        net_unlock(flags);
         return;
     }
+    flags = net_lock();
     sock->tcb = NULL;
     tcb->sock = NULL;
     switch (tcb->state) {
@@ -3768,15 +4081,17 @@ static uint32_t tcp_tw_max(void)
  * Put `tcb`, a detached block in TIME_WAIT, in the TIME_WAIT run at the
  * list's end, after every block of the run whose TIME_WAIT ends no later:
  * at the end itself for a block that has just begun or restarted its
- * TIME_WAIT, which is the common case and costs no search. The timer comes
- * for the run's first block, and an acknowledgement the block still owes is
- * the run's to send.
+ * TIME_WAIT, which is the common case and costs no search. `until` is the
+ * tick it ends at. The timer comes for the run's first block; a block that
+ * still owes an acknowledgement waits for the next tick as well.
  */
-static void tcp_tw_list(struct tcb *tcb)
+static void tcp_tw_list(struct tcb *tcb, uint32_t until)
 {
     struct tcb *after;
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
 
     tcb_unlink(tcb);
+    tcb->timewait_until = until;
     after = tcb_last;
     while (after && after->tw_listed &&
            (int32_t)(after->timewait_until - tcb->timewait_until) > 0) {
@@ -3800,11 +4115,11 @@ static void tcp_tw_list(struct tcb *tcb)
     tcp_unwait(tcb);
     tcb->tw_listed = 1;
     tw_count++;
-    bkl_timer_by(&tcp_timer, tw_first->timewait_until);
+    tcp_timer_by(tw_first->timewait_until);
     if (tcb->ack_owed) {
-        tw_owed = 1;
-        tcp_by(tcb, TCP_NOW() + 1);
+        tcp_by_locked(tcb, TCP_NOW() + 1);
     }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
 }
 
 /* Whether the TIME_WAIT run's overflow has been logged; Linux logs each,
@@ -3848,7 +4163,7 @@ static void tcp_enter_time_wait(struct tcb *tcb)
         return;
     }
     if (!tcb->sock) {
-        tcp_tw_list(tcb);
+        tcp_tw_list(tcb, tcb->timewait_until);
     }
 }
 
@@ -3860,11 +4175,10 @@ static void tcp_enter_time_wait(struct tcb *tcb)
  */
 static void tcp_time_wait_restart(struct tcb *tcb)
 {
-    if (tcb->tw_listed || tcb->sock) {
-        tcb->timewait_until = TCP_NOW() + TCP_2MSL_TICKS;
-    }
     if (tcb->tw_listed) {
-        tcp_tw_list(tcb);
+        tcp_tw_list(tcb, TCP_NOW() + TCP_2MSL_TICKS);
+    } else if (tcb->sock) {
+        tcb->timewait_until = TCP_NOW() + TCP_2MSL_TICKS;
     }
 }
 
@@ -3877,11 +4191,15 @@ static void tcp_time_wait_restart(struct tcb *tcb)
  */
 static void tcp_time_wait_kill(struct tcb *tcb)
 {
+    uint32_t flags;
+
     if (!tcb->sock) {
         tcb_free(tcb);
         return;
     }
+    flags = spin_lock_irqsave(&tcp_table_lock);
     tcb_hash_del(tcb);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
     tcp_closed_or_free(tcb);
 }
 
@@ -3897,7 +4215,7 @@ static void tcp_time_wait_kill(struct tcb *tcb)
  * no SYN always, a FIN sent again among them, and any other only when
  * `tcp_oow_limited` allows, counted in TCPACKSkippedTimeWait when not.
  * Returns 1 for the SYN that may open the pair again, or 0 when the
- * segment ends here. The caller holds `net_lock`.
+ * segment ends here.
  */
 static int tcp_rx_time_wait(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t end)
 {
@@ -3920,25 +4238,31 @@ static int tcp_rx_time_wait(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32
 }
 
 /**
- * Open the pair of `tcb`, in TIME_WAIT, again for a SYN from `src_ip`:
- * `src_port` to `dst_ip`:`dst_port` that `tcp_rx_time_wait` let through, as
+ * Open the pair of `tcb`, in TIME_WAIT, again for the SYN `seg` that
+ * `tcp_rx_time_wait` let through, as
  * Linux's tcp_v4_rcv and tcp_v6_rcv take TCP_TW_SYN: when a listener has the
  * port (`tcp_find_listener`), the TIME_WAIT ends (`tcp_time_wait_kill`) and the
- * listener is returned, with in `*isn` the initial sequence number its
- * connection must take, 65537 past the last one sent here, so that the new
+ * listener is returned with a hold, with in `seg` the initial sequence number
+ * its connection must take, 65537 past the last one sent here, so that the new
  * connection's numbers lie above the old one's. With none the
- * SYN is acknowledged and NULL returned. The caller holds `net_lock`.
+ * SYN is acknowledged and NULL returned.
  */
-static struct tcb *tcp_time_wait_reopen(struct tcb *tcb, net_addr_t dst_ip, uint16_t dst_port,
-                                        net_addr_t src_ip, uint16_t src_port, uint32_t *isn)
+static struct tcb *tcp_time_wait_reopen(struct tcb *tcb, struct tcp_seg *seg)
 {
-    struct tcb *listener = tcp_find_listener(dst_ip, dst_port, src_ip, src_port);
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    struct tcb *listener =
+        tcp_find_listener(seg->dst_ip, seg->dst_port, seg->src_ip, seg->src_port);
 
+    if (listener) {
+        tcb_hold(listener);
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
     if (!listener) {
         tcp_send_flags(tcb, TCP_ACK);
         return NULL;
     }
-    *isn = tcb->snd_nxt + 65535u + 2u;
+    seg->reopens = 1;
+    seg->isn = tcb->snd_nxt + 65535u + 2u;
     tcp_time_wait_kill(tcb);
     return listener;
 }
@@ -3998,7 +4322,7 @@ void tcp_close(struct socket *sock)
     sock->tcb = NULL;
     tcb->sock = NULL;
     if (tcb->state == TCP_LISTEN) {
-        tcp_free_half_opens(tcb);
+        tcp_free_half_opens(sock);
     }
     if (tcp_unread_on_close(tcb)) {
         tcp_abort_on_close(tcb);
@@ -4028,7 +4352,7 @@ void tcp_close(struct socket *sock)
             break;
         }
         tcp_time_wait_trim(tcb);
-        tcp_tw_list(tcb);
+        tcp_tw_list(tcb, tcb->timewait_until);
         break;
     case TCP_CLOSED:
     case TCP_LISTEN:
@@ -4045,31 +4369,21 @@ void tcp_close(struct socket *sock)
 /**
  * The states are numbered so that ESTABLISHED and every closing state compare
  * at least TCP_ESTABLISHED; the handshake states, LISTEN and CLOSED have no
- * peer. `sock->tcb` is read once, so that the block whose state is read is
- * the one checked for NULL.
+ * peer.
  */
 int tcp_is_connected(struct socket *sock)
 {
-    struct tcb *tcb;
-
-    if (!sock || sock->type != SOCK_STREAM || sock->listening) {
-        return 0;
-    }
-    tcb = sock->tcb;
-    if (!tcb) {
-        return 0;
-    }
-    return tcb->state >= TCP_ESTABLISHED;
+    return sock && sock->type == SOCK_STREAM && !sock->listening && sock->tcb &&
+           sock->tcb->state >= TCP_ESTABLISHED;
 }
 
 int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
 {
-    uint32_t flags = net_lock(), n = 0;
-    struct tcb *tcb = sock->tcb;
+    const struct tcb *tcb = sock->tcb;
+    uint32_t n = 0;
     int fin;
 
     if (sock->listening || (tcb && tcb->state == TCP_LISTEN)) {
-        net_unlock(flags);
         return -EINVAL;
     }
     if (tcb && tcb->state != TCP_SYN_SENT && tcb->state != TCP_SYN_RCVD) {
@@ -4084,7 +4398,6 @@ int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
                     : tcb->send_tail - tcb->send_head + (uint32_t)(tcb->fin_pending != 0);
         }
     }
-    net_unlock(flags);
     *out = n;
     return 0;
 }
@@ -4100,9 +4413,7 @@ int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out)
  * that shut down its sending half goes on reading. CLOSE_WAIT is not: it is
  * entered on the peer's FIN, after which the peer sends no data. Nor is a
  * socket shut for receiving, as Linux's tcp_cleanup_rbuf announces no window
- * after RCV_SHUTDOWN (net/ipv4/tcp.c:1489). The lock is held from the read
- * of `sock->tcb` through the send, so that the block sent from is the one
- * checked.
+ * after RCV_SHUTDOWN (net/ipv4/tcp.c:1489).
  *
  * Under `tcp_delack` the read follows the rest of tcp_cleanup_rbuf. A held
  * acknowledgement goes out at once when more than `rcv_mss` is
@@ -4161,15 +4472,18 @@ static uint32_t tcp_read_window(const struct tcb *tcb)
  * send the acknowledgement the read makes due (`tcp_read_acks`), or else,
  * in ESTABLISHED, FIN_WAIT_1 and FIN_WAIT_2 and while the socket is not
  * shut for receiving, announce the window the read reopened
- * (`tcp_read_window`). With `net_lock` held.
+ * (`tcp_read_window`). A read that makes neither due sends nothing, and takes
+ * no lock but the socket's.
  */
 static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
 {
-    uint32_t wnd;
+    uint32_t wnd, flags;
 
     if (tcp_read_acks(tcb)) {
+        flags = net_lock();
         tcb->rcv_wnd = tcp_rcv_window(tcb);
         tcp_send_flags(tcb, TCP_ACK);
+        net_unlock(flags);
         return;
     }
     if ((sock->shutdown & SOCK_RCV_SHUTDOWN) ||
@@ -4179,27 +4493,21 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     }
     wnd = tcp_read_window(tcb);
     if (wnd != 0u) {
+        flags = net_lock();
         tcb->rcv_wnd = wnd;
         tcp_send_flags(tcb, TCP_ACK);
+        net_unlock(flags);
     }
 }
 
 void tcp_window_update(struct socket *sock)
 {
-    struct tcb *tcb;
-    uint32_t flags;
+    struct tcb *tcb = sock ? sock->tcb : NULL;
 
-    if (!sock) {
-        return;
-    }
-
-    flags = net_lock();
-    tcb = sock->tcb;
     if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_FIN_WAIT_1 ||
                 tcb->state == TCP_FIN_WAIT_2)) {
         tcp_cleanup_rbuf(sock, tcb);
     }
-    net_unlock(flags);
 }
 
 /**
@@ -4213,7 +4521,6 @@ void tcp_window_update(struct socket *sock)
  */
 void tcp_quickack_set(struct socket *sock, int val)
 {
-    uint32_t flags = net_lock();
     struct tcb *tcb = sock->tcb;
 
     sock->quickack_off = val == 0;
@@ -4232,16 +4539,11 @@ void tcp_quickack_set(struct socket *sock, int val)
             }
         }
     }
-    net_unlock(flags);
 }
 
 int tcp_quickack_get(const struct socket *sock)
 {
-    uint32_t flags = net_lock();
-    int val = sock->tcb ? !sock->tcb->pingpong : !sock->quickack_off;
-
-    net_unlock(flags);
-    return val;
+    return sock->tcb ? !sock->tcb->pingpong : !sock->quickack_off;
 }
 
 /**
@@ -4580,7 +4882,7 @@ static int tcp_take_data(struct tcb *tcb, uint32_t seq, const uint8_t *payload, 
 
 /**
  * Free a passive block that never reached an accept queue, with its socket,
- * which no descriptor holds.
+ * which no descriptor holds. The caller has the socket and holds the block.
  */
 static void tcp_free_half_open(struct tcb *tcb)
 {
@@ -4589,9 +4891,29 @@ static void tcp_free_half_open(struct tcb *tcb)
     tcb->sock = NULL;
     if (s) {
         s->tcb = NULL;
-        socket_unref(s);
+        socket_unref_locked(s);
     }
     tcb_free(tcb);
+}
+
+/** A passive handshake made by `listener`, with a hold, or NULL when none is
+ * left. */
+static struct tcb *tcp_half_open(const struct socket *listener)
+{
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    struct tcb *t = tcbs;
+
+    while (t && t != tw_first && (t->listener != listener || t->state != TCP_SYN_RCVD)) {
+        t = t->next;
+    }
+    if (t == tw_first) {
+        t = NULL;
+    }
+    if (t) {
+        tcb_hold(t);
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+    return t;
 }
 
 /**
@@ -4600,19 +4922,23 @@ static void tcp_free_half_open(struct tcb *tcb)
  * Nobody is left to accept them, and a listener opened on the port later
  * must not take a connection that began under this one, with this one's
  * owner; Linux drops them the same way. The peer's final acknowledgement then
- * finds no block: with no listener on the port it is answered with a reset,
- * and a listener opened since ignores a segment that is not a SYN.
+ * finds no block, and is answered with a reset, by a listener opened since too
+ * (`tcp_rx_syn`). One whose handshake ends between the search and its lock is
+ * the accept queue's (`socket_tcp_accept`). The caller has the listener, so no
+ * handshake begins.
  */
-static void tcp_free_half_opens(const struct tcb *listener)
+static void tcp_free_half_opens(const struct socket *listener)
 {
     struct tcb *t;
-    struct tcb *next;
 
-    for (t = tcbs; t && t != tw_first; t = next) {
-        next = t->next;
-        if (t->passive && t->state == TCP_SYN_RCVD && t->listener == listener) {
+    while ((t = tcp_half_open(listener)) != NULL) {
+        uint32_t flags = socket_lock_spin(t->sk);
+
+        if (t->in_use && t->state == TCP_SYN_RCVD) {
             tcp_free_half_open(t);
         }
+        socket_unlock_spin(t->sk, flags);
+        tcb_put(t);
     }
 }
 
@@ -4847,19 +5173,36 @@ static void tcp_close_error(struct tcb *tcb, uint32_t error)
     }
 }
 
+/** Take the error `error` a router or the peer reported about the segment of
+ * `tcb` at sequence `seq`, as `tcp_icmp_error` describes; with `owned` a call
+ * has the socket, and the error is only recorded. The caller must not use `tcb`
+ * afterwards but to put it. */
+static void tcp_take_error(struct tcb *tcb, uint32_t seq, uint32_t error, int owned)
+{
+    int opening = tcb->state == TCP_SYN_SENT || (tcb->state == TCP_SYN_RCVD && !tcb->passive);
+
+    if (!tcb->in_use || (int32_t)(seq - tcb->snd_una) < 0 || (int32_t)(seq - tcb->snd_nxt) > 0) {
+        return;
+    }
+    if (opening && !owned) {
+        tcp_count_end(tcb->state);
+        tcp_close_error(tcb, error);
+    } else if (opening || tcb->state >= TCP_ESTABLISHED) {
+        tcb->soft_error = error;
+    }
+}
+
 void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                     uint16_t remote_port, uint32_t seq, uint32_t error)
 {
     struct tcb *tcb = tcp_find(local_ip, local_port, remote_ip, remote_port);
+    uint32_t flags;
 
-    if (!tcb || (int32_t)(seq - tcb->snd_una) < 0 || (int32_t)(seq - tcb->snd_nxt) > 0) {
-        return;
-    }
-    if (tcb->state == TCP_SYN_SENT || (tcb->state == TCP_SYN_RCVD && !tcb->passive)) {
-        tcp_count_end(tcb->state);
-        tcp_close_error(tcb, error);
-    } else if (tcb->state >= TCP_ESTABLISHED) {
-        tcb->soft_error = error;
+    if (tcb) {
+        flags = socket_lock_spin(tcb->sk);
+        tcp_take_error(tcb, seq, error, sock_owned(&tcb->sk->lock));
+        socket_unlock_spin(tcb->sk, flags);
+        tcb_put(tcb);
     }
 }
 
@@ -5291,11 +5634,7 @@ static int tcp_delack_hold(struct tcb *tcb, const uint8_t *data, uint32_t expect
         if (owed > TCP_BATCH_ACK_MAX) {
             return 0;
         }
-        if (!tcb->batch_owed) {
-            tcb->batch_owed = 1;
-            tcb->batch_next = tcp_batch_list;
-            tcp_batch_list = tcb;
-        }
+        tcb_batch(tcb);
     } else if (!tcp_delack || owed > tcb->rcv_mss || (tcb->ack_quick && !tcb->pingpong)) {
         return 0;
     }
@@ -5307,35 +5646,56 @@ static int tcp_delack_hold(struct tcb *tcb, const uint8_t *data, uint32_t expect
 
 void tcp_batch_begin(void)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
 
     tcp_batch_depth++;
-    net_unlock(flags);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+}
+
+/** Send the acknowledgement `t` held for the batch that ends, unless none is
+ * owed any more or its deadline, set when the data came, is to send it. */
+static void tcp_batch_ack(struct tcb *t)
+{
+    if (t->rcv_nxt == t->rcv_acked || t->state == TCP_CLOSED || t->state == TCP_LISTEN ||
+        t->state == TCP_SYN_SENT) {
+        return;
+    }
+    if (tcp_delack && t->rcv_nxt - t->rcv_acked <= t->rcv_mss && !(t->ack_quick && !t->pingpong)) {
+        return;
+    }
+    if (t->state != TCP_TIME_WAIT) {
+        t->rcv_wnd = tcp_rcv_window(t); /* TIME_WAIT keeps its own */
+    }
+    tcp_send_flags(t, TCP_ACK);
+}
+
+/** The next block that owes the batch an acknowledgement, off the list and
+ * with a hold, or NULL when none is left. */
+static struct tcb *tcb_batched(void)
+{
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    struct tcb *t = tcp_batch_list;
+
+    if (t) {
+        tcb_unbatch(t);
+        tcb_hold(t);
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+    return t;
 }
 
 void tcp_batch_end(void)
 {
     uint32_t flags = net_lock();
     struct tcb *t;
+    int last;
 
-    if (tcp_batch_depth > 0 && --tcp_batch_depth == 0) {
-        while ((t = tcp_batch_list) != NULL) {
-            tcp_batch_list = t->batch_next;
-            t->batch_next = NULL;
-            t->batch_owed = 0;
-            if (t->rcv_nxt == t->rcv_acked || t->state == TCP_CLOSED || t->state == TCP_LISTEN ||
-                t->state == TCP_SYN_SENT) {
-                continue;
-            }
-            if (tcp_delack && t->rcv_nxt - t->rcv_acked <= t->rcv_mss &&
-                !(t->ack_quick && !t->pingpong)) {
-                continue; /* its deadline was set when the data came */
-            }
-            if (t->state != TCP_TIME_WAIT) {
-                t->rcv_wnd = tcp_rcv_window(t); /* TIME_WAIT keeps its own */
-            }
-            tcp_send_flags(t, TCP_ACK);
-        }
+    spin_lock(&tcp_table_lock);
+    last = tcp_batch_depth > 0 && --tcp_batch_depth == 0;
+    spin_unlock(&tcp_table_lock);
+    while (last && (t = tcb_batched()) != NULL) {
+        tcp_work(t, TCP_WORK_BATCH);
+        tcb_put(t);
     }
     net_unlock(flags);
 }
@@ -5621,24 +5981,80 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
     return keep < hdr_len ? hdr_len : keep < len ? (uint16_t)keep : len;
 }
 
+/** Answer `seg`, a SYN or a segment with an ACK, to the listener `tcb` with a
+ * reset. */
+static void tcp_refuse(const struct tcb *tcb, const struct tcp_seg *seg)
+{
+    tcp_send_rst_unmatched(tcb->ifindex, seg->dst_ip, seg->src_ip, seg->dst_port, seg->src_port,
+                           seg->data[13], read32be(seg->data + 4), read32be(seg->data + 8), 1);
+}
+
+/** Enter `conn`, the block of a passive handshake from the SYN `seg`, in the
+ * tables: 1, or 0 when a connection of the pair is there already, made for
+ * the same SYN sent twice. */
+static int tcp_passive_enter(struct tcb *conn, const struct tcp_seg *seg)
+{
+    uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    int fresh = tcp_find_conn(seg->dst_ip, seg->dst_port, seg->src_ip, seg->src_port) == NULL;
+
+    if (fresh) {
+        tcb_take_port(conn, seg->dst_port, TCP_PORT_FIXED);
+        tcb_link(conn);
+        tcb_hash_add(conn);
+    }
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+    return fresh;
+}
+
+/** The socket and the block of a connection the listener `tcb` takes, the
+ * block with its rings and its socket's, or NULL with no memory, or for a
+ * filter that cannot be copied, with `*quiet` set for a SYN to drop without
+ * an answer: the connection takes its listener's filter, as Linux's clone of
+ * the socket takes the program. */
+static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port, int *quiet)
+{
+    struct sock_fprog_k *filter = NULL;
+    struct socket *sock;
+    struct tcb *conn;
+
+    *quiet = 0;
+    if (tcb->sock->filter && sock_filter_copy(tcb->sock->filter, &filter) != 0) {
+        *quiet = 1;
+        return NULL;
+    }
+    conn = tcb_alloc();
+    if (conn && tcp_ring_alloc(conn) != 0) {
+        tcb_free(conn);
+        conn = NULL;
+    }
+    if (!conn) {
+        sock_filter_free(filter);
+        klog(KLOG_WARN, "tcp", "accept: no control block for a connection to port %d", (int)port);
+        return NULL;
+    }
+    sock = socket_alloc(SOCK_STREAM);
+    if (!sock) {
+        sock_filter_free(filter);
+        tcb_free(conn);
+        klog(KLOG_WARN, "tcp", "accept: no socket for a connection to port %d", (int)port);
+        return NULL;
+    }
+    sock->uid = tcb->sock->uid;
+    socket_take_options(sock, tcb->sock);
+    sock->filter = filter;
+    tcb_own(conn, sock);
+    return conn;
+}
+
 /**
- * A segment shorter than the header, longer than TCP_SEG_MAX, with a bad
- * checksum, or with a header length below 20 bytes or past its end is
- * dropped. The checksum is computed against the address the segment was sent
- * to, which on a machine with two cards is not always the first card's.
- *
- * A reset goes to `tcp_rx_reset`, which takes it only at the next expected
- * sequence number or the few others `tcp_rst_verdict` allows, or in
- * SYN_SENT only when it acknowledges the SYN. After the handshake and before
- * TIME_WAIT, `tcp_rx_check` drops a segment without ACK, a SYN, one
- * outside the receive window and one whose acknowledgement is refused,
- * before anything in it is taken, answering each as Linux does: a peer's
- * keepalive probe, below the next expected sequence number, is so answered
- * with a duplicate acknowledgement (RFC 9293, 3.10.7.4). A segment that
- * goes on answers the keepalive's and the zero-window probes when it
- * acknowledges something inside [snd_una, snd_nxt] (`tcp_rx_answers`).
- *
- * A listener takes only a SYN. When its accept backlog is full, the SYN is
+ * Take the segment `seg`, offering `window`, for the listener `tcb`, which
+ * takes only a SYN. A segment with an ACK belongs to a connection this side
+ * no longer has, one of the listener before this one or of the machine before
+ * it started again, and is answered with a reset (RFC 793, page 65), as
+ * Linux's tcp_rcv_state_process has it answered (net/ipv4/tcp_input.c:7026-7028
+ * in 6.18): its sender would otherwise wait for ever, or send its data again
+ * until it gives up. Any other segment without a SYN is dropped. When the
+ * listener's accept backlog is full, the SYN is
  * answered with a reset before anything is allocated, and only the first such
  * refusal is logged. When free memory is inside the last quarter of the
  * reserve, the SYN is dropped, and the peer sends it again: a connection may
@@ -5652,7 +6068,133 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
  * sent to, since a listener answers whatever address the machine has, and a
  * machine with two cards has two. Its socket is owned by the listener's
  * owner, since a segment received has no calling process, and takes the
- * listener's keepalive and TCP_USER_TIMEOUT, as on Linux.
+ * listener's keepalive and TCP_USER_TIMEOUT, as on Linux. It has its lock from
+ * before it enters the tables until its SYN-ACK is sent, so that whoever finds
+ * it there meets a whole one.
+ */
+static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t window)
+{
+    uint32_t seq = read32be(seg->data + 4), flags;
+    struct socket *sock;
+    struct tcb *conn;
+    int quiet;
+
+    if (seg->data[13] & TCP_ACK) {
+        tcp_refuse(tcb, seg);
+        return;
+    }
+    if (!(seg->data[13] & TCP_SYN)) {
+        return;
+    }
+    if (socket_accept_full(tcb->sock)) {
+        if (!backlog_refusal_logged) {
+            backlog_refusal_logged = 1;
+            klog(KLOG_WARN, "tcp",
+                 "accept: the backlog of port %d is full and the connection is refused; "
+                 "later refusals are not recorded",
+                 (int)seg->dst_port);
+        }
+        tcp_refuse(tcb, seg);
+        return;
+    }
+    if (frame_free_count() <= mem_reserve_frames() / 4u) {
+        return;
+    }
+    conn = tcp_passive_alloc(tcb, seg->dst_port, &quiet);
+    if (!conn) {
+        if (!quiet) {
+            tcp_refuse(tcb, seg);
+        }
+        return;
+    }
+    sock = conn->sock;
+
+    conn->family = tcb->family;
+    conn->ns = tcb->ns;
+    conn->mark = tcb->mark;
+    conn->passive = 1;
+    socket_hold(tcb->sock);
+    conn->listener = tcb->sock;
+    conn->ifindex = tcb->ifindex;
+    conn->local_ip = seg->dst_ip;
+    conn->local_port = seg->dst_port;
+    conn->remote_ip = seg->src_ip;
+    conn->remote_port = seg->src_port;
+    conn->irs = seq;
+    conn->rcv_nxt = seq + 1;
+    tcp_take_wnd(conn, window);
+    tcp_take_options(conn, seg->data, seg->hdr_len);
+    conn->iss = seg->reopens ? seg->isn : tcp_isn(conn);
+    conn->snd_nxt = conn->iss;
+    conn->snd_una = conn->iss;
+    conn->recover = conn->iss;
+
+    sock->ns = tcb->ns;
+    sock->mark = tcb->mark;
+    sock->family = tcb->sock->family;
+    sock->v6only = tcb->sock->v6only;
+    sock->local_ip = seg->dst_ip;
+    sock->local_port = seg->dst_port;
+    sock->remote_ip = seg->src_ip;
+    sock->remote_port = seg->src_port;
+    flags = socket_lock_spin_nested(sock);
+    if (!tcp_passive_enter(conn, seg)) {
+        conn->sock = NULL;
+        socket_unref_locked(sock);
+        socket_unlock_spin(sock, flags);
+        tcb_free(conn);
+        return;
+    }
+    sock->tcb = conn;
+
+    tcp_send_flags(conn, TCP_SYN | TCP_ACK);
+    conn->state = TCP_SYN_RCVD;
+    socket_publish(sock);
+    net_mib.tcp_passive_opens++;
+    socket_unlock_spin(sock, flags);
+}
+
+/**
+ * Answer a segment of `flags` that starts at `seq`, occupies `occupied`
+ * numbers and acknowledges `ack_num`, which is not this side's SYN, for `tcb`
+ * in SYN_SENT: with a reset at `ack_num` (RFC 793, page 66), as Linux's
+ * tcp_rcv_synsent_state_process answers it (net/ipv4/tcp_input.c:6728-6745 in
+ * 6.18). The peer still has an old connection of this pair, a TIME_WAIT with
+ * no listener behind it or one from before this machine started again, and
+ * acknowledges that one's numbers to each SYN until the reset ends it. A SYN
+ * not sent again yet goes two ticks later, Linux's TCP_TIMEOUT_MIN, and finds
+ * the pair free.
+ */
+static void tcp_syn_sent_stray(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t ack_num,
+                               uint32_t occupied)
+{
+    if (tcb->retransmits == 0) {
+        tcb->rto_due = tcp_due(tcb, 2);
+    }
+    tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
+                           tcb->remote_port, flags, seq, ack_num, occupied);
+}
+
+/**
+ * Step the state machine of `tcb` with the segment `seg`. Returns the
+ * listener, with a hold, that takes the segment after it, a SYN that opens
+ * the pair of a TIME_WAIT again, or NULL when the segment ends here. The
+ * caller has the block's socket, and holds the block, which may be out of the
+ * tables afterwards.
+ *
+ * A reset goes to `tcp_rx_reset`, which takes it only at the next expected
+ * sequence number or the few others `tcp_rst_verdict` allows, or in
+ * SYN_SENT only when it acknowledges the SYN. After the handshake and before
+ * TIME_WAIT, `tcp_rx_check` drops a segment without ACK, a SYN, one
+ * outside the receive window and one whose acknowledgement is refused,
+ * before anything in it is taken, answering each as Linux does: a peer's
+ * keepalive probe, below the next expected sequence number, is so answered
+ * with a duplicate acknowledgement (RFC 9293, 3.10.7.4). A segment that
+ * goes on answers the keepalive's and the zero-window probes when it
+ * acknowledges something inside [snd_una, snd_nxt] (`tcp_rx_answers`).
+ *
+ * A listener takes only a SYN, and answers an ACK with a reset
+ * (`tcp_rx_syn`).
  *
  * Simultaneous open (RFC 793) is handled in SYN_SENT: both ends sent a SYN and
  * neither has seen an ACK, so this end answers with a SYN-ACK and waits in
@@ -5666,8 +6208,9 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
  * a listener and no descriptor owns its socket until `accept` hands one over,
  * so its completion goes on the listener's queue and a reset frees both. A
  * listener's close frees the passive blocks still in their handshake, with
- * their sockets (`tcp_free_half_opens`), so no completion finds its listener
- * gone. An active opener's socket belongs to a descriptor already, so its
+ * their sockets (`tcp_free_half_opens`), and a completion beside it is reset
+ * (`socket_tcp_accept`). An active opener's socket belongs to a descriptor
+ * already, so its
  * completion wakes that `connect` (there is no listener to queue it on) and a
  * reset is a refused connect, leaving the socket for its descriptor to close.
  * Either kind judges the segments of its handshake first (`tcp_rx_syn_rcvd`),
@@ -5725,199 +6268,61 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
  * gives a SYN past `rcv_nxt` to the listener, which opens the pair again
  * with an initial sequence number above the old connection's.
  */
-static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *data, uint16_t len)
+static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
 {
-    uint16_t src_port, dst_port;
-    uint32_t seq, ack_num;
-    uint8_t flags;
-    uint16_t field, hdr_len;
-    uint32_t window;
-    struct tcb *tcb;
-    struct tcb *conn_tcb;
-    struct socket *conn_sock;
-    struct socket *listen_sock;
-    struct sock_fprog_k *child_filter;
-    uint32_t tw_isn = 0;
-    int reopened = 0;
+    const uint8_t *data = seg->data;
+    uint16_t len = seg->len, hdr_len = seg->hdr_len;
+    uint32_t seq = read32be(data + 4), ack_num = read32be(data + 8);
+    uint8_t flags = data[13];
+    uint16_t field = read16be(data + 14);
+    uint32_t window, end;
 
-    bkl_assert_held();
-    hdr_len = tcp_seg_check(src_ip, dst_ip, data, len);
-    if (hdr_len == 0) {
-        return;
+    if (tcb->sock &&
+        net_group_refuses_rx(tcb->sock->group, seg->src_ip, seg->dst_ip, IP_PROTO_TCP, data, len)) {
+        return NULL; /* the socket's cgroup refuses it, as Linux's tcp_filter drops it */
     }
-
-    src_port = read16be(data + 0);
-    dst_port = read16be(data + 2);
-    seq = read32be(data + 4);
-    ack_num = read32be(data + 8);
-    flags = data[13];
-    field = read16be(data + 14);
-
-    tcb = tcp_find(dst_ip, dst_port, src_ip, src_port);
-    if (tcb && tcb->sock &&
-        net_group_refuses_rx(tcb->sock->group, src_ip, dst_ip, IP_PROTO_TCP, data, len)) {
-        return; /* the socket's cgroup refuses it, as Linux's tcp_filter drops it */
-    }
-    if (tcb && tcb->sock && tcb->sock->filter) {
-        len = tcp_filter(tcb->sock, dst_ip, data, len, hdr_len);
+    if (tcb->sock && tcb->sock->filter) {
+        len = tcp_filter(tcb->sock, seg->dst_ip, data, len, hdr_len);
         if (len == 0) {
-            return;
+            return NULL;
         }
     }
-    if (tcb) {
-        tcb->segs_in++;
-        tcb->data_segs_in += len > hdr_len;
-    }
-    if (!tcb) {
-        if (!(flags & TCP_RST)) {
-            uint32_t occupied = (uint32_t)(len - hdr_len);
+    tcb->segs_in++;
+    tcb->data_segs_in += len > hdr_len;
 
-            if (flags & TCP_SYN)
-                occupied++;
-            if (flags & TCP_FIN)
-                occupied++;
-            tcp_send_rst_unmatched(0, dst_ip, src_ip, dst_port, src_port, flags, seq, ack_num,
-                                   occupied);
-        }
-        return;
-    }
-
+    end = seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) + ((flags & TCP_FIN) != 0);
     if (flags & TCP_RST) {
-        tcp_rx_reset(tcb, seq,
-                     seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) +
-                         ((flags & TCP_FIN) != 0),
-                     ack_num, flags);
-        return;
+        tcp_rx_reset(tcb, seq, end, ack_num, flags);
+        return NULL;
     }
     if (tcb->state == TCP_TIME_WAIT) {
-        if (!tcp_rx_time_wait(tcb, flags, seq,
-                              seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) +
-                                  ((flags & TCP_FIN) != 0)) ||
-            !(tcb = tcp_time_wait_reopen(tcb, dst_ip, dst_port, src_ip, src_port, &tw_isn))) {
-            return;
-        }
-        reopened = 1;
+        return tcp_rx_time_wait(tcb, flags, seq, end) ? tcp_time_wait_reopen(tcb, seg) : NULL;
     }
     window = (flags & TCP_SYN) ? field : (uint32_t)field << tcb->snd_wscale;
     if (tcp_synced(tcb) && !tcp_rx_check(tcb, flags, seq, (uint32_t)(len - hdr_len), ack_num)) {
-        return;
+        return NULL;
     }
     tcp_rx_answers(tcb, flags, ack_num);
 
     switch (tcb->state) {
     case TCP_LISTEN:
-        if (!(flags & TCP_SYN))
-            return;
-
-        if (tcb->sock &&
-            ((tcb->sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == tcb->sock->accept_head) {
-            if (!backlog_refusal_logged) {
-                backlog_refusal_logged = 1;
-                klog(KLOG_WARN, "tcp",
-                     "accept: the backlog of port %d is full and the connection is refused; "
-                     "later refusals are not recorded",
-                     (int)dst_port);
-            }
-            tcp_send_rst_unmatched(tcb->ifindex, dst_ip, src_ip, dst_port, src_port, flags, seq,
-                                   ack_num, 1);
-            return;
-        }
-        if (frame_free_count() <= mem_reserve_frames() / 4u) {
-            return;
-        }
-        /* The connection takes its listener's filter, as Linux's clone of
-         * the socket takes the program, or the SYN is dropped. */
-        child_filter = NULL;
-        if (tcb->sock && tcb->sock->filter &&
-            sock_filter_copy(tcb->sock->filter, &child_filter) != 0) {
-            return;
-        }
-        conn_tcb = tcb_alloc();
-        if (conn_tcb && tcp_ring_alloc(conn_tcb) != 0) {
-            tcb_free(conn_tcb);
-            conn_tcb = 0;
-        }
-        if (!conn_tcb) {
-            sock_filter_free(child_filter);
-            klog(KLOG_WARN, "tcp", "accept: no control block for a connection to port %d",
-                 (int)dst_port);
-            tcp_send_rst_unmatched(tcb->ifindex, dst_ip, src_ip, dst_port, src_port, flags, seq,
-                                   ack_num, 1);
-            return;
-        }
-        conn_sock = socket_alloc(SOCK_STREAM);
-        if (!conn_sock) {
-            sock_filter_free(child_filter);
-            tcb_free(conn_tcb);
-            klog(KLOG_WARN, "tcp", "accept: no socket for a connection to port %d", (int)dst_port);
-            tcp_send_rst_unmatched(tcb->ifindex, dst_ip, src_ip, dst_port, src_port, flags, seq,
-                                   ack_num, 1);
-            return;
-        }
-
-        conn_sock->uid = tcb->sock ? tcb->sock->uid : tcb->uid;
-        if (tcb->sock) {
-            socket_take_options(conn_sock, tcb->sock);
-        }
-        conn_sock->filter = child_filter;
-
-        conn_tcb->family = tcb->family;
-        conn_tcb->ns = tcb->ns;
-        conn_tcb->mark = tcb->mark;
-        conn_tcb->passive = 1;
-        conn_tcb->listener = tcb;
-        conn_tcb->ifindex = tcb->ifindex;
-        conn_tcb->local_ip = dst_ip;
-        tcb_take_port(conn_tcb, tcb->local_port, TCP_PORT_FIXED);
-        conn_tcb->remote_ip = src_ip;
-        conn_tcb->remote_port = src_port;
-        tcb_hash_add(conn_tcb);
-        conn_tcb->irs = seq;
-        conn_tcb->rcv_nxt = seq + 1;
-        tcp_take_wnd(conn_tcb, window);
-        tcp_take_options(conn_tcb, data, hdr_len);
-        conn_tcb->iss = reopened ? tw_isn : tcp_isn(conn_tcb);
-        conn_tcb->snd_nxt = conn_tcb->iss;
-        conn_tcb->snd_una = conn_tcb->iss;
-        conn_tcb->recover = conn_tcb->iss;
-        conn_tcb->sock = conn_sock;
-        conn_tcb->uid = conn_sock->uid;
-        conn_tcb->inode = conn_sock->inode;
-
-        conn_sock->ns = tcb->ns;
-        conn_sock->mark = tcb->mark;
-        conn_sock->family = tcb->sock ? tcb->sock->family : dst_ip.family;
-        conn_sock->v6only = tcb->sock ? tcb->sock->v6only : 0;
-        conn_sock->local_ip = dst_ip;
-        conn_sock->tcb = conn_tcb;
-        conn_sock->local_port = conn_tcb->local_port;
-        conn_sock->remote_ip = src_ip;
-        conn_sock->remote_port = src_port;
-
-        tcp_send_flags(conn_tcb, TCP_SYN | TCP_ACK);
-        conn_tcb->state = TCP_SYN_RCVD;
-        socket_publish(conn_sock);
-        net_mib.tcp_passive_opens++;
+        tcp_rx_syn(tcb, seg, window);
         break;
 
     case TCP_SYN_RCVD:
-        if (!tcp_rx_syn_rcvd(tcb, flags, seq,
-                             seq + (uint32_t)(len - hdr_len) + ((flags & TCP_SYN) != 0) +
-                                 ((flags & TCP_FIN) != 0),
-                             ack_num)) {
-            return;
+        if (!tcp_rx_syn_rcvd(tcb, flags, seq, end, ack_num)) {
+            break;
         }
         tcp_handshake_done(tcb, ack_num, window);
-        if (tcb->passive) {
-            listen_sock = tcb->listener ? tcb->listener->sock : NULL;
-            tcb->listener = NULL;
-            if (listen_sock) {
-                socket_tcp_accept(listen_sock, tcb->sock);
-            }
-        } else {
+        if (!tcb->passive) {
             socket_tcp_connected(tcb->sock);
+        } else if (tcb->listener) {
+            socket_tcp_accept(tcb->listener, tcb->sock);
+            tcb_forget_listener(tcb);
         }
-        tcp_rx_established(tcb, data, hdr_len, len, window);
+        if (tcb->in_use) {
+            tcp_rx_established(tcb, data, hdr_len, len, window);
+        }
         break;
 
     case TCP_SYN_SENT:
@@ -5929,12 +6334,15 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
             tcb->snd_nxt = tcb->iss;
             tcp_send_flags(tcb, TCP_SYN | TCP_ACK);
             tcb->state = TCP_SYN_RCVD;
-            return;
+            break;
         }
-        if (!((flags & TCP_SYN) && (flags & TCP_ACK)))
-            return;
-        if (ack_num != tcb->snd_nxt)
-            return;
+        if ((flags & TCP_ACK) && ack_num != tcb->snd_nxt) {
+            tcp_syn_sent_stray(tcb, flags, seq, ack_num, end - seq);
+            break;
+        }
+        if (!(flags & TCP_SYN) || !(flags & TCP_ACK)) {
+            break;
+        }
 
         tcb->irs = seq;
         tcb->rcv_nxt = seq + 1;
@@ -6070,6 +6478,165 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
     default:
         break;
     }
+    return NULL;
+}
+
+/** Answer the segment `seg`, which no block takes, with a reset unless it is
+ * one (`tcp_send_rst_unmatched`). */
+static void tcp_rx_unmatched(const struct tcp_seg *seg)
+{
+    uint8_t flags = seg->data[13];
+
+    if (!(flags & TCP_RST)) {
+        tcp_send_rst_unmatched(0, seg->dst_ip, seg->src_ip, seg->dst_port, seg->src_port, flags,
+                               read32be(seg->data + 4), read32be(seg->data + 8),
+                               (uint32_t)(seg->len - seg->hdr_len) + ((flags & TCP_SYN) != 0) +
+                                   ((flags & TCP_FIN) != 0));
+    }
+}
+
+/* A segment left to the call that has its socket, with what the network layer
+ * said of it (`ip_rx_ifindex`, `ip_rx_mark`); its bytes follow the record. */
+struct tcp_late_seg {
+    struct sock_late late;
+    struct tcb *tcb; /* the block it was found for, with a hold */
+    struct tcp_seg seg;
+    int ifindex;
+    uint32_t mark;
+};
+
+static void tcp_rx_blocks(struct tcp_seg *seg, struct tcb *tcb);
+
+/** The block for the segment `seg`, as `tcp_find` finds it. */
+static struct tcb *tcp_seg_find(const struct tcp_seg *seg)
+{
+    return tcp_find(seg->dst_ip, seg->dst_port, seg->src_ip, seg->src_port);
+}
+
+/** Take the segment of `late` in the call that had its socket. What the first
+ * block does not end, because the block is gone or a listener takes it after a
+ * TIME_WAIT, goes on as a segment that has just come. */
+static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
+{
+    struct tcp_late_seg *s = (struct tcp_late_seg *)late; /* its first member */
+    struct tcb *tcb = s->tcb;
+    uint32_t flags = net_lock(), mark = ip_rx_mark;
+    const struct netns *ns = ip_ns;
+    int ifindex = ip_rx_ifindex;
+
+    (void)l;
+    ip_ns = tcb->ns;
+    ip_rx_ifindex = s->ifindex;
+    ip_rx_mark = s->mark;
+    if (!tcb->in_use) {
+        tcp_rx_blocks(&s->seg, tcp_seg_find(&s->seg));
+    } else {
+        struct tcb *listener = tcp_rx_tcb(tcb, &s->seg);
+
+        if (listener) {
+            tcp_rx_blocks(&s->seg, listener);
+        }
+    }
+    ip_ns = ns;
+    ip_rx_ifindex = ifindex;
+    ip_rx_mark = mark;
+    net_unlock(flags);
+    tcb_put(tcb);
+    kfree(s);
+}
+
+/**
+ * Leave the segment `seg` to the call that has the socket of `tcb`, or drop it,
+ * which the peer mends by sending it again, when the heap has no room or the
+ * bytes left already pass Linux's bound (tcp_add_backlog): twice the receive
+ * buffer, half the send buffer and 64 KiB. The caller holds the socket's
+ * spinlock.
+ */
+static void tcp_rx_leave(struct tcb *tcb, const struct tcp_seg *seg)
+{
+    struct tcp_late_seg *s = kmalloc(sizeof(*s) + seg->len);
+    uint32_t limit = 2u * tcb->recv_size + (uint32_t)tcb->sk->sndbuf / 2u + 65536u;
+
+    if (s) {
+        s->late.run = tcp_rx_late;
+        s->late.bytes = (uint32_t)sizeof(*s) + seg->len;
+        s->tcb = tcb;
+        s->seg = *seg;
+        s->seg.data = k_memcpy(s + 1, seg->data, seg->len);
+        s->ifindex = ip_rx_ifindex;
+        s->mark = ip_rx_mark;
+        if (sock_later(&tcb->sk->lock, &s->late, limit)) {
+            tcb_hold(tcb);
+            return;
+        }
+        kfree(s);
+    }
+    net_mib.tcp_backlog_drop++;
+}
+
+/** Give the segment `seg` to `tcb`, found for it, whose hold the caller keeps:
+ * the block that takes it next, with a hold, or NULL when it ends here. A block
+ * that left the tables between the search and its lock is searched for again,
+ * as Linux's tcp_v4_rcv looks up again for a socket that has gone. */
+static struct tcb *tcp_rx_block(struct tcb *tcb, struct tcp_seg *seg)
+{
+    struct tcb *next = NULL;
+    uint32_t flags = socket_lock_spin(tcb->sk);
+    int gone = !tcb->in_use;
+
+    if (!gone && sock_owned(&tcb->sk->lock)) {
+        tcp_rx_leave(tcb, seg);
+    } else if (!gone) {
+        next = tcp_rx_tcb(tcb, seg);
+    }
+    socket_unlock_spin(tcb->sk, flags);
+    if (gone) {
+        next = tcp_seg_find(seg);
+        if (!next) {
+            tcp_rx_unmatched(seg);
+        }
+    }
+    return next;
+}
+
+/** Give the segment `seg` to `tcb`, whose hold this lets go, and to each block
+ * that takes it after; with NULL, answer that no block has it. */
+static void tcp_rx_blocks(struct tcp_seg *seg, struct tcb *tcb)
+{
+    if (!tcb) {
+        tcp_rx_unmatched(seg);
+    }
+    while (tcb) {
+        struct tcb *next = tcp_rx_block(tcb, seg);
+
+        tcb_put(tcb);
+        tcb = next;
+    }
+}
+
+/**
+ * A segment shorter than the header, longer than TCP_SEG_MAX, with a bad
+ * checksum, or with a header length below 20 bytes or past its end is
+ * dropped. The checksum is computed against the address the segment was sent
+ * to, which on a machine with two cards is not always the first card's.
+ */
+static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *data, uint16_t len)
+{
+    struct tcp_seg seg;
+
+    net_assert_held();
+    k_memset(&seg, 0, sizeof(seg));
+    seg.hdr_len = tcp_seg_check(src_ip, dst_ip, data, len);
+    if (seg.hdr_len == 0) {
+        return;
+    }
+    seg.src_ip = src_ip;
+    seg.dst_ip = dst_ip;
+    seg.src_port = read16be(data + 0);
+    seg.dst_port = read16be(data + 2);
+    seg.data = data;
+    seg.len = len;
+    tcp_rx_blocks(&seg, tcp_seg_find(&seg));
 }
 
 void tcp_count(struct tcp_counts *c)
@@ -6078,7 +6645,7 @@ void tcp_count(struct tcp_counts *c)
     const struct tcb *t;
 
     k_memset(c, 0, sizeof(*c));
-    flags = net_lock();
+    flags = spin_lock_irqsave(&tcp_table_lock);
     for (t = tcbs; t; t = t->next) {
         c->bytes += (uint32_t)sizeof(*t) + (t->send_buf ? TCP_RING_SIZE : 0) +
                     (t->recv_buf ? t->recv_size : 0) +
@@ -6095,7 +6662,14 @@ void tcp_count(struct tcp_counts *c)
         c->orphan += t->sock == NULL;
         c->estab += t->state == TCP_ESTABLISHED || t->state == TCP_CLOSE_WAIT;
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
+}
+
+/** The bytes from the count `head` to `tail`, or 0 when a call or a segment
+ * moved `head` past the `tail` read before it. */
+static uint32_t tcp_span(uint32_t tail, uint32_t head)
+{
+    return (int32_t)(tail - head) > 0 ? tail - head : 0;
 }
 
 int tcp_snapshot(struct tcp_row **rows)
@@ -6107,11 +6681,11 @@ int tcp_snapshot(struct tcp_row **rows)
     int n = 0, room;
 
     *rows = NULL;
-    flags = net_lock();
+    flags = spin_lock_irqsave(&tcp_table_lock);
     for (t = tcbs; t; t = t->next) {
         n += t->ns == ns;
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
     if (n == 0) {
         return 0;
     }
@@ -6121,7 +6695,7 @@ int tcp_snapshot(struct tcp_row **rows)
     }
     room = n;
     n = 0;
-    flags = net_lock();
+    flags = spin_lock_irqsave(&tcp_table_lock);
     for (t = tcbs; t && n < room; t = t->next) {
         if (t->ns != ns) {
             continue;
@@ -6132,20 +6706,20 @@ int tcp_snapshot(struct tcp_row **rows)
         out[n].remote_ip = t->remote_ip;
         out[n].remote_port = t->remote_port;
         out[n].state = (int)t->state;
-        out[n].txq = t->send_tail - t->send_ack;
-        out[n].rxq = t->recv_tail - t->recv_head;
+        out[n].txq = tcp_span(t->send_tail, t->send_ack);
+        out[n].rxq = tcp_span(t->recv_tail, t->recv_head);
         out[n].backlog = 0;
-        if (t->state == TCP_LISTEN && t->sock) {
+        if (t->state == TCP_LISTEN) {
             out[n].rxq =
-                (uint32_t)(t->sock->accept_tail - t->sock->accept_head) & (SOCK_ACCEPT_BACKLOG - 1);
+                (uint32_t)(t->sk->accept_tail - t->sk->accept_head) & (SOCK_ACCEPT_BACKLOG - 1);
             out[n].backlog = SOCK_ACCEPT_BACKLOG - 1;
         }
         out[n].uid = t->uid;
         out[n].inode = t->inode;
         out[n].snd_wnd = t->snd_wnd;
         out[n].cwnd = t->cwnd;
-        out[n].in_flight = t->snd_nxt - t->snd_una;
-        out[n].unsent = t->send_tail - t->send_head;
+        out[n].in_flight = tcp_span(t->snd_nxt, t->snd_una);
+        out[n].unsent = tcp_span(t->send_tail, t->send_head);
         out[n].rto_timer = tcp_left(t->rto_due);
         out[n].zwp_timer = tcp_left(t->zwp_due);
         out[n].tx_refused = t->tx_refused;
@@ -6167,7 +6741,7 @@ int tcp_snapshot(struct tcp_row **rows)
             (int32_t)(t->timewait_until - TCP_NOW()) > 0 ? t->timewait_until - TCP_NOW() : 0;
         n++;
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&tcp_table_lock, flags);
     *rows = out;
     return n;
 }
@@ -6200,7 +6774,6 @@ static uint32_t info_segs(const struct tcb *t, uint32_t bytes)
 
 void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
 {
-    uint32_t flags = net_lock();
     const struct tcb *t = sock->tcb;
     uint32_t mss, in_flight, sacked;
 
@@ -6214,7 +6787,6 @@ void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
         info32(out, 80, TCP_INIT_SEGS);
         info32(out, 88, TCP_DUP_ACKS);
         info64(out, 112, ~(uint64_t)0);
-        net_unlock(flags);
         return;
     }
     mss = t->snd_mss ? t->snd_mss : TCP_MSS_DEFAULT;
@@ -6282,7 +6854,6 @@ void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE])
     info32(out, 232, t->rcv_wnd);
     out[240] = (uint8_t)t->total_rto;
     out[241] = (uint8_t)(t->total_rto >> 8);
-    net_unlock(flags);
 }
 
 int tcp_state_to_linux(int state)

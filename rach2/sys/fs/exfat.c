@@ -4505,53 +4505,78 @@ static int ex_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
     return 0;
 }
 
+/** The `dir_removed` of `vfs_ops`. */
+static int ex_dir_removed(const void *dir)
+{
+    return ((const struct ex_node *)dir)->unlinked;
+}
+
 static const struct vfs_ops exfat_ops = {
-    ex_lookup,  0, /* lookup_rest */
-    ex_hold,    ex_put,     ex_getattr,
-    ex_setattr, ex_open,    ex_release,
-    ex_read,    ex_write,   ex_truncate,
-    ex_fsync,   ex_readdir, 0, /* iterate */
-    ex_create,  ex_unlink,  ex_mkdir,
-    ex_rmdir,   ex_rename,  0, /* link */
-    0,                         /* readlink */
-    ex_statfs,  ex_sync,    ex_prepare_unmount,
-    0,                         /* abort_unmount */
-    ex_unmount, ex_path,    0, /* symlink */
-    0,                         /* mknod */
-    0,                         /* pin: a hold keeps a node */
-    0,                         /* unpin */
-    0,                         /* remount */
-    0,                         /* fallocate */
-    0,                         /* fdatasync */
-    0,                         /* lock_node */
-    0,                         /* unlock_node */
-    0,                         /* shutdown */
-    0,                         /* xattr */
-    0,                         /* cachestat */
-    0,                         /* put_unless_last */
-    0,                         /* readlink_cached */
-    0,                         /* read_frames */
-    0,                         /* handle_node */
-    0,                         /* writeback */
-    0,                         /* lock_write */
-    0,                         /* unlock_write */
-    0,                         /* rename_flags */
-    0,                         /* tmpfile */
-    ex_uncache,                /* uncache */
-    0,                         /* phase */
-    0,                         /* data_at */
-    0,                         /* check_acl */
-    0,                         /* walk_attrs */
-    0,                         /* unlink_absent */
-    0,                         /* flush */
-    0,                         /* map */
-    0,                         /* umount_begin */
-    0,                         /* open_cut */
-    0,                         /* create_open */
-    0,                         /* bmap */
-    0,                         /* node_lock */
-    0,                         /* lookup_rcu */
-    0,                         /* hold_unless_gone */
+    ex_lookup,
+    0, /* lookup_rest */
+    ex_hold,
+    ex_put,
+    ex_getattr,
+    ex_setattr,
+    ex_open,
+    ex_release,
+    ex_read,
+    ex_write,
+    ex_truncate,
+    ex_fsync,
+    ex_readdir,
+    0, /* iterate */
+    ex_create,
+    ex_unlink,
+    ex_mkdir,
+    ex_rmdir,
+    ex_rename,
+    0, /* link */
+    0, /* readlink */
+    ex_statfs,
+    ex_sync,
+    ex_prepare_unmount,
+    0, /* abort_unmount */
+    ex_unmount,
+    ex_path,
+    0,          /* symlink */
+    0,          /* mknod */
+    0,          /* pin: a hold keeps a node */
+    0,          /* unpin */
+    0,          /* remount */
+    0,          /* fallocate */
+    0,          /* fdatasync */
+    0,          /* lock_node */
+    0,          /* unlock_node */
+    0,          /* shutdown */
+    0,          /* xattr */
+    0,          /* cachestat */
+    0,          /* put_unless_last */
+    0,          /* readlink_cached */
+    0,          /* read_frames */
+    0,          /* handle_node */
+    0,          /* writeback */
+    0,          /* lock_write */
+    0,          /* unlock_write */
+    0,          /* rename_flags */
+    0,          /* tmpfile */
+    ex_uncache, /* uncache */
+    0,          /* phase */
+    0,          /* data_at */
+    0,          /* check_acl */
+    0,          /* walk_attrs */
+    0,          /* unlink_absent */
+    0,          /* flush */
+    0,          /* map */
+    0,          /* umount_begin */
+    0,          /* open_cut */
+    0,          /* create_open */
+    0,          /* bmap */
+    0,          /* node_lock */
+    0,          /* lookup_rcu */
+    0,          /* hold_unless_gone */
+    ex_dir_removed,
+    0, /* lookup_name */
 };
 
 const struct vfs_type vfs_exfat_type = {"exfat", ex_mount, &exfat_ops,        0, 0, 0, 0, 0,

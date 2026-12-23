@@ -75,11 +75,10 @@ struct rcu_head {
 void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head));
 
 /**
- * `call_rcu` for a callback that gives back much memory or that a sleeper
- * waits for: its grace period begins as soon as the one under way ends,
- * where `call_rcu` leaves the start to the next tick, so that the callbacks
- * of one tick share a grace period and a wakeup. May be called where
- * `call_rcu` may.
+ * `call_rcu` for a callback that a sleeper waits for: its grace period
+ * begins as soon as the one under way ends, where `call_rcu` leaves the
+ * start to the next tick, so that the callbacks of one tick share a grace
+ * period and a wakeup. May be called where `call_rcu` may.
  */
 void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head));
 

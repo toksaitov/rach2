@@ -74,8 +74,7 @@ int devbpf_check(const struct devbpf_code *code, char *why, uint32_t cap);
  * for a program of packets, which judges `pkt`. Returns the program's
  * answer: 1 to allow and 0 to refuse, or a filter's R0, the bytes to keep,
  * which is 0 too when a BPF_LD_ABS reads past the packet's end, as on
- * Linux. Runs with interrupts off when the program has maps, since a
- * packet's program may run in an interrupt.
+ * Linux. Runs under `devbpf_lock` (map.h), which keeps the maps' contents.
  */
 uint32_t devbpf_run(const struct devbpf_code *code, const uint32_t ctx[3],
                     const struct net_group_pkt *pkt);

@@ -673,11 +673,14 @@ uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
     return sh->swapped ? count_range(sh, first, last, 1) : 0;
 }
 
-uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+/** `shmem_adopt` of the frame `phys`, which has the mapping's reference
+ * beside the caller's; both are given back with the frame. */
+static uintptr_t adopt_held(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     uintptr_t *e = slot(sh, pgoff, 1);
 
     if (!e) {
+        free_frame(phys);
         free_frame(phys);
         return 0;
     }
@@ -686,6 +689,8 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     }
     if (*e) {
         free_frame(phys);
+        free_frame(phys);
+        frame_ref(*e);
     } else {
         sh->held++;
         if (sh->quota) {
@@ -698,8 +703,27 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
         *e = phys;
         own(sh, pgoff, phys);
     }
-    frame_ref(*e);
     return *e;
+}
+
+uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+{
+    frame_ref(phys);
+    return adopt_held(sh, pgoff, phys);
+}
+
+uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys)
+{
+    uint32_t i, got = 0;
+
+    frame_ref_some(phys, which);
+    for (i = 0; i < 32u && which >> i != 0; i++) {
+        if (which & (1u << i)) {
+            phys[i] = adopt_held(sh, first + i, phys[i]);
+            got |= (uint32_t)(phys[i] != 0) << i;
+        }
+    }
+    return got;
 }
 
 int shmem_take(struct shmem *sh, uint32_t pgoff, uintptr_t phys)

@@ -73,15 +73,13 @@ Linux has no such refusal.
 .Fn rmdir
 removes an empty directory without following a symbolic link in the
 final component.
-It cannot remove a mount point, the root directory, or a directory that
-is any process's root directory, which
+It cannot remove a mount point or the root directory.
+A directory that is a process's root directory, which
 .Xr chroot 2
-set.
-Linux refuses the first two only, the root by the path that names it:
-it removes a directory some process has as its root, the caller's own
-among them when the caller names it from outside, since
-.Xr chroot 2
-leaves the working directory where it was.
+set, or the root of a bind mount is removed as any other, as on Linux:
+the process and the mount keep the empty directory.
+KRFFS alone, which keeps no node for them, refuses such a directory with
+.Er EBUSY .
 A nonempty directory returns
 .Er ENOTEMPTY .
 The root returns
@@ -214,9 +212,9 @@ that is not open.
 .It Bq Er EBUSY
 Path resolution entered a mount being mounted or unmounted, or
 .Fn rmdir
-selected the root, a mount point, a process's root directory, or on
-KRFFS, FAT32 or exFAT a directory in use: one a descriptor refers to, or
-a process's working directory.
+selected the root, a mount point, on KRFFS a process's root directory or
+the root of a bind mount, or on KRFFS, FAT32 or exFAT a directory in use:
+one a descriptor refers to, or a process's working directory.
 .It Bq Er EEXIST
 The name passed to
 .Fn mkdir

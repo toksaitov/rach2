@@ -279,7 +279,7 @@ static void host_memory_hold(uint64_t first, uint64_t last)
     pci_host_reserve(first, last, 0);
 }
 
-static bool test_timer(void);
+static bool test_timer(uint32_t *waited_us);
 static bool test_udelay(uint32_t *measured_ms);
 static bool test_clock(uint32_t *measured_us, const char **why, uint32_t *walk_clock,
                        uint32_t *walk_tick);
@@ -487,9 +487,8 @@ static void timer_clock_try(int late)
 /**
  * The services that want the big lock now, as their rows in `bkl/tick`: the
  * ATA drives while a transfer waits, which a lost interrupt would leave
- * waiting, and the log while records are kept for a holder of the lock. The
- * lock checker's kernel wants it at each tick, for the look at the sockets.
- * Takes no lock.
+ * waiting, and the log while records are kept for a holder of the lock. Takes
+ * no lock.
  */
 static uint32_t timer_locked_rows(void)
 {
@@ -501,9 +500,6 @@ static uint32_t timer_locked_rows(void)
     if (klog_owed()) {
         rows |= TICK_ROW_BIT(BKL_TICK_KLOG);
     }
-#ifdef RACH2_LOCKDEP
-    rows |= TICK_ROW_BIT(BKL_TICK_REARM);
-#endif
     return rows;
 }
 
@@ -587,9 +583,6 @@ static uint64_t timer_locked_work(uint64_t t)
         klog_flush();
         t = bkl_tick_charge(BKL_TICK_KLOG, t);
     }
-#ifdef RACH2_LOCKDEP
-    socket_ready_check();
-#endif
     return t;
 }
 
@@ -993,22 +986,6 @@ static int32_t terminate_core(int32_t signo)
 }
 
 /**
- * Release what the end of process `pid`, the current one, gives up beyond
- * its threads: the console its session leads, hung up
- * (`tty_vhangup_session`), the pty slaves that session controls, each after
- * SIGHUP to its foreground group (`tty_disassociate`), and the framebuffer
- * it owns, so a later session can claim them.
- */
-static void terminate_release_session(uint32_t pid)
-{
-    if (tty_console_owned_by_leader((int)current_proc->sid, (int)pid)) {
-        tty_vhangup_session(&console_tty);
-    }
-    pty_release_leader((int)current_proc->sid, (int)pid);
-    fb_release_if_owner(pid);
-}
-
-/**
  * Print the line the probe runner scores for init `pid`, which ended with
  * its process's wait status `status`: sys_exit's for an exit, terminate's
  * for a signal. The status is the process's, so a thread that exit_group's
@@ -1055,11 +1032,7 @@ void init_end_line(uint32_t pid, int32_t status)
  * core and `proc_group_exit` run with interrupts off, since a fatal signal
  * posted from an interrupt begins the process's end too (`sig_complete`).
  *
- * The session the process leads gives up the console, its pty slaves and the
- * framebuffer (`terminate_release_session`): before the thread's cleanup
- * when it is the process's only thread, so that the timer's serial drain
- * does not deliver to a session being torn down, and after the cleanup when
- * it is the last of several. This thread releases the descriptor table and
+ * This thread releases the descriptor table and
  * its reference to the address space, switching off it before its page
  * directory can be freed. A thread that is not the last schedules away and
  * does not run again.
@@ -1076,7 +1049,6 @@ void terminate_current_process(int32_t signo)
     bool is_init;
     uint32_t pid;
     int core;
-    int alone;
     int last;
     int32_t event_status;
     process_t *dead;
@@ -1106,30 +1078,18 @@ void terminate_current_process(int32_t signo)
     }
     ptrace_event(PTRACE_EVENT_EXIT, (uint32_t)event_status);
     signal_exit_begin();
-    alone = current_proc->tg->live == 1;
-
-    if (alone) {
-        terminate_release_session(pid);
-    }
-
     last = proc_exit_cleanup(event_status);
     arch_irq_disable();
 
     if (!last) {
-        for (;;) {
-            arch_irq_disable();
-            schedule();
-            idle_wait_irq_off();
-        }
-    }
-    if (!alone) {
-        terminate_release_session(pid);
+        proc_task_dead();
     }
 
     if (is_init) {
         if (!debug_shell_is_home) {
             panic_init_died(); /* never returns */
         }
+        bkl_enter(); /* the end let it go; the shell runs under it */
         init_end_line(pid, current_proc->tg->exit_code);
         console_puts("Init process exited. Returning to kernel debug shell.");
 
@@ -1138,17 +1098,18 @@ void terminate_current_process(int32_t signo)
         dead = current_proc;
         init_pid = 0;
         sched_adopt(proc_idle);
-        free_process(dead);
+        if (proc_ended(dead->tg->leader)) {
+            proc_release(dead->tg->leader);
+        }
+        proc_ref_put(dead); /* the processor's, which no switch drops here */
 
         shell_reset_input();
 
         sched_disable();
 
         arch_run_on_stack((uintptr_t)stack + KERNEL_STACK_SIZE, shell_loop);
-    } else {
-        schedule();
-        k_panic("a dying process was scheduled again");
     }
+    proc_task_dead();
 }
 
 /**
@@ -1254,17 +1215,24 @@ static bool str_starts_with(const char *str, const char *prefix)
     return true;
 }
 
-/** Whether the tick advanced while the processor waited for an interrupt
- * five times. */
-static bool test_timer(void)
+/**
+ * Whether the tick arrives within five of its periods, which the counter of
+ * `k_udelay` measures; `*waited_us` is how long the wait was. The processor
+ * does not halt in it: any other interrupt ends a halt, so that a number of
+ * halts is no measure of time, and where no interrupt arrives none ends it.
+ */
+static bool test_timer(uint32_t *waited_us)
 {
-    uint32_t start_ticks;
-    uint32_t i;
+    uint32_t start_ticks = (uint32_t)kernel_ticks;
+    uint32_t step;
 
-    start_ticks = (uint32_t)kernel_ticks;
-
-    for (i = 0; i < 5; ++i) {
-        idle_wait_irq_on();
+    *waited_us = 0;
+    while ((uint32_t)kernel_ticks == start_ticks && *waited_us < 5u * TICK_US) {
+        step = k_udelay_measured(100);
+        if (step == 0) {
+            break; /* no counter runs */
+        }
+        *waited_us += step;
     }
 
     return (uint32_t)kernel_ticks != start_ticks;
@@ -1483,14 +1451,11 @@ static process_t *test_process(page_dir_t *dir, void (*entry)(void))
     return p;
 }
 
-/** Give back a process of `test_process` that will not run again, and its
- * stack. A NULL `p` is ignored. */
+/** Give back a process of `test_process` that will not run again, and with
+ * it its stack. A NULL `p` is ignored. */
 static void test_process_free(process_t *p)
 {
-    if (p) {
-        kstack_free(p->kernel_stack);
-        free_process(p);
-    }
+    free_process(p);
 }
 
 /* Context-switch test state, shared between the two cooperating processes. */
@@ -3830,11 +3795,12 @@ static void check_timing(void)
 {
     uint32_t measured_ms = 0;
     uint32_t measured_us = 0;
+    uint32_t tick_us = 0;
     uint32_t walk_clock = 0, walk_tick = 0;
     const char *why = "", *reference;
     int delay_ok, walk_ok, clock_ok, tick_ok;
 
-    tick_ok = test_timer();
+    tick_ok = test_timer(&tick_us);
     delay_ok = test_udelay(&measured_ms);
     walk_ok = test_clock(&measured_us, &why, &walk_clock, &walk_tick);
     clock_ok = timer_clock_check();
@@ -3845,7 +3811,7 @@ static void check_timing(void)
          "tick %d Hz, 200 ms delay measured %d ms, 2000 us wait measured %d us",
          (int)platform_timer_hz(), (int)measured_ms, (int)measured_us);
     if (!tick_ok) {
-        klog(KLOG_WARN, "timing", "the tick did not arrive while the processor halted five times");
+        klog(KLOG_WARN, "timing", "the tick did not arrive in %d us", (int)tick_us);
     }
     if (!delay_ok) {
         klog(KLOG_WARN, "timing", "the 200 ms delay was not 150 to 350 ms by the tick");
@@ -5124,6 +5090,7 @@ void kernel_main(const struct boot_info *boot)
 
     fpu_init();
     block_request_init();
+    fd_init();
 
     init_mm();
     klog(KLOG_DEBUG, "boot", "memory manager: ready");

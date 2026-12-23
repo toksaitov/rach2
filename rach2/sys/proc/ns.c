@@ -13,6 +13,7 @@
 
 #include "ns.h"
 #include "pidfd.h"
+#include "smp.h"
 #include "cgroup/cgroup.h"
 #include "tgroup.h"
 #include "../fs/fd.h"
@@ -77,7 +78,8 @@ struct userns init_userns = {{1, 0xEFFFFFFDu, NS_USER, NULL},
                              NS_LIMIT_UNSET,
                              NULL,
                              NULL};
-struct pidns init_pidns = {{1, 0xEFFFFFFCu, NS_PID, NULL}, NULL, 0, 0, 1, 0, 1, {NULL, NULL}};
+struct pidns init_pidns = {
+    {1, 0xEFFFFFFCu, NS_PID, NULL}, NULL, 0, 0, 1, 0, 1, {NULL, NULL}, {NULL}, NULL, NULL};
 struct mntns init_mntns = {{1, 0xF0000000u, NS_MNT, NULL}, 0, 0, 0, 0, NULL, NULL,
                            {NULL, SPINLOCK_INIT, {0}}};
 struct netns init_netns = {{1, 0xF0000098u, NS_NET, NULL}, NULL};
@@ -103,6 +105,12 @@ static struct mntns *mnt_list;
  * lock. */
 static struct userns *user_list;
 static struct spinlock user_list_lock = SPINLOCK_INIT_NAMED("user_list");
+
+/* The live PID namespaces but the first, which `pidns_of_ino` looks through,
+ * and the lock of the list. One leaves it with its last reference, which any
+ * holder may drop without the big lock. */
+static struct pidns *pid_list;
+static struct spinlock pid_list_lock = SPINLOCK_INIT_NAMED("pid_list");
 
 static const char *const kind_names[NS_KINDS] = {"user", "pid", "mnt",   "net",
                                                  "uts",  "ipc", "cgroup"};
@@ -153,6 +161,23 @@ static void userns_gone(struct userns *u)
     ns_put(&u->parent->c);
 }
 
+/** Take the PID namespace `ns`, whose last reference has gone, off the list,
+ * for its free a grace period later. */
+static void pidns_unlist(struct pidns *ns)
+{
+    uint32_t flags = spin_lock_irqsave(&pid_list_lock);
+
+    if (ns->prev) {
+        ns->prev->next = ns->next;
+    } else {
+        pid_list = ns->next;
+    }
+    if (ns->next) {
+        ns->next->prev = ns->prev;
+    }
+    spin_unlock_irqrestore(&pid_list_lock, flags);
+}
+
 /** The end of the mount namespace `m`: its mounts go, then its id, which a
  * namespace made meanwhile cannot take, and its place in the list. */
 static void mntns_gone(struct mntns *m)
@@ -190,6 +215,7 @@ void ns_put(struct ns_common *c)
         userns_gone((struct userns *)c);
         break;
     case NS_PID:
+        pidns_unlist((struct pidns *)c);
         call_rcu(&((struct pidns *)c)->rcu, pidns_free_rcu);
         return;
     case NS_MNT:
@@ -259,6 +285,15 @@ static struct nsset *proc_nsset(const process_t *p)
 struct mntns *proc_mntns(const process_t *p)
 {
     return proc_nsset(p)->mnt;
+}
+
+int proc_in_mntns(const process_t *p, const struct mntns *ns)
+{
+    uint32_t flags = task_lock(p);
+    int in = !p->ns_left && proc_mntns(p) == ns;
+
+    task_unlock(p, flags);
+    return in;
 }
 
 struct netns *proc_netns(const process_t *p)
@@ -840,6 +875,29 @@ static uint32_t pid_in(const process_t *p, const struct pidns *v)
     return pid_number(proc_pidns(p), p->nspid, p->pid, v);
 }
 
+uint32_t pidns_number(const process_t *p, const struct pidns *ns)
+{
+    return pid_in(p, ns);
+}
+
+struct pidns *pidns_of_ino(uint32_t ino)
+{
+    struct pidns *ns = ino == 0 ? proc_pidns(current_proc) : &init_pidns;
+    uint32_t flags;
+
+    if (ino == 0 || ino == init_pidns.c.inum) {
+        return pidns_get(ns);
+    }
+    flags = spin_lock_irqsave(&pid_list_lock);
+    for (ns = pid_list; ns && ns->c.inum != ino; ns = ns->next) {
+    }
+    if (ns && !ref_get_live(&ns->c.refs)) {
+        ns = NULL;
+    }
+    spin_unlock_irqrestore(&pid_list_lock, flags);
+    return ns;
+}
+
 /** Whether a live process has the kernel ID `kid` as its group or its
  * session. The caller holds the list lock. */
 static int pid_held_by_group(uint32_t kid)
@@ -902,7 +960,7 @@ static const struct pid_held *pid_held_find(uint32_t kid)
 }
 
 /** Keep the numbers of `p`, a record being freed in a PID namespace below
- * the first and out of the indexes, while a group or a session has its ID,
+ * the first, while a group or a session has its ID, `p`'s own not counted,
  * in the memory its fork took for them, `p->pid_keep`, which `ns_release`
  * otherwise frees. Return nonzero when the numbers are kept, so
  * `ns_ids_release` does not free their allocation. The caller holds the list
@@ -931,14 +989,17 @@ uint32_t pid_seen_by(const process_t *viewer, uint32_t kid)
     const struct pidns *v;
     const struct pid_held *h;
     const process_t *p;
-    uint32_t nr = kid;
+    uint32_t mark, nr = kid;
 
     rcu_read_lock();
     v = proc_pidns(viewer);
     if (v != &init_pidns && kid != 0) {
-        p = get_process(kid);
-        h = p ? NULL : pid_held_find(kid);
-        nr = p ? pid_in(p, v) : h ? pid_number(h->ns, h->nr, kid, v) : 0;
+        do {
+            mark = pid_walk_begin();
+            p = get_process(kid);
+            h = p ? NULL : pid_held_find(kid);
+            nr = p ? pid_in(p, v) : h ? pid_number(h->ns, h->nr, kid, v) : 0;
+        } while (pid_walk_again(mark));
     }
     rcu_read_unlock();
     return nr;
@@ -956,20 +1017,25 @@ uint32_t pid_seen_of(const process_t *p)
 
 void pid_nums_set(struct pid_nums *n, uint32_t kid)
 {
-    struct pidns *old = n->ns, *ns = NULL;
+    struct pidns *old = n->ns, *ns;
     const struct pid_held *h;
     const process_t *p;
+    uint32_t mark;
 
     rcu_read_lock();
-    p = kid != 0 ? get_process(kid) : NULL;
-    h = p || kid == 0 ? NULL : pid_held_find(kid);
-    if (p && proc_pidns(p) != &init_pidns) {
-        ns = proc_pidns(p);
-        k_memcpy(n->nr, p->nspid, sizeof(n->nr));
-    } else if (h) {
-        ns = h->ns;
-        k_memcpy(n->nr, h->nr, sizeof(n->nr));
-    }
+    do {
+        mark = pid_walk_begin();
+        ns = NULL;
+        p = kid != 0 ? get_process(kid) : NULL;
+        h = p || kid == 0 ? NULL : pid_held_find(kid);
+        if (p && proc_pidns(p) != &init_pidns) {
+            ns = proc_pidns(p);
+            k_memcpy(n->nr, p->nspid, sizeof(n->nr));
+        } else if (h) {
+            ns = h->ns;
+            k_memcpy(n->nr, h->nr, sizeof(n->nr));
+        }
+    } while (pid_walk_again(mark));
     n->ns = ns && ref_get_live(&ns->c.refs) ? ns : NULL;
     rcu_read_unlock();
     if (old) {
@@ -1063,17 +1129,22 @@ int pidns_seen(const struct pidns *ns)
 
 /** The record whose number in the PID namespace `v`, not the first, is
  * `pid`, or NULL. The caller holds the list lock or is in a read section of
- * RCU. */
+ * RCU. A walk that found nothing while two records exchanged their numbers may
+ * have passed both, and is done again. */
 static process_t *named_in(const struct pidns *v, uint32_t pid)
 {
     process_t *p;
+    uint32_t mark;
 
-    proc_for_each(p)
-    {
-        if (p->state != PROC_UNUSED && pid_in(p, v) == pid) {
-            return p;
+    do {
+        mark = pid_walk_begin();
+        proc_for_each(p)
+        {
+            if (p->state != PROC_UNUSED && pid_in(p, v) == pid) {
+                return p;
+            }
         }
-    }
+    } while (pid_walk_again(mark));
     return NULL;
 }
 
@@ -1088,8 +1159,8 @@ uint32_t pid_named(uint32_t pid)
         return pid;
     }
     flags = tasklist_read_lock();
-    p = named_in(v, pid);
-    kid = p ? p->pid : 0;
+    p = pid_order_from(v, pid);
+    kid = p && p->state != PROC_UNUSED && pid_in(p, v) == pid ? p->pid : 0;
     for (h = kid == 0 ? pids_held : NULL; h; h = h->next) {
         if (pid_number(h->ns, h->nr, h->kid, v) == pid && pid_held_by_group(h->kid)) {
             kid = h->kid;
@@ -1129,13 +1200,10 @@ process_t *proc_named_ref(uint32_t pid)
 static int pidns_held(const struct pidns *ns, uint32_t n)
 {
     const struct pid_held *h;
-    const process_t *p;
+    const process_t *p = pid_order_from(ns, n);
 
-    proc_for_each(p)
-    {
-        if (p->pidns && pid_in(p, ns) == n) {
-            return 1;
-        }
+    if (p && pid_in(p, ns) == n) {
+        return 1;
     }
     for (h = pids_held; h; h = h->next) {
         if (pid_number(h->ns, h->nr, h->kid, ns) == n) {
@@ -1190,6 +1258,7 @@ void ns_reaper_gone(const process_t *p)
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
+    bkl_enter();                   /* for a SIGKILL to the init of a namespace below */
     flags = tasklist_write_lock(); /* as Linux's zap_pid_ns_processes */
     ns->reaper = 0;
     ns->adding = 0;
@@ -1200,6 +1269,7 @@ void ns_reaper_gone(const process_t *p)
         }
     }
     tasklist_write_unlock(flags);
+    bkl_exit();
 }
 
 /* ---- making namespaces ---- */
@@ -1299,6 +1369,7 @@ static struct userns *userns_new(struct userns *parent, const struct cred *c, in
 static struct pidns *pidns_new(struct pidns *parent, struct userns *owner, int32_t *err)
 {
     struct pidns *ns;
+    uint32_t flags;
 
     if (parent->level + 1u >= NS_LEVELS) {
         *err = -EUSERS;
@@ -1313,6 +1384,13 @@ static struct pidns *pidns_new(struct pidns *parent, struct userns *owner, int32
     ns_get(&parent->c);
     ns->level = parent->level + 1u;
     ns->adding = 1;
+    flags = spin_lock_irqsave(&pid_list_lock);
+    ns->next = pid_list;
+    if (pid_list) {
+        pid_list->prev = ns;
+    }
+    pid_list = ns;
+    spin_unlock_irqrestore(&pid_list_lock, flags);
     return ns;
 }
 
@@ -1338,18 +1416,21 @@ static void cred_userns_set(struct cred *c, struct userns *ns)
     c->securebits = 0;
 }
 
-/** Drop a reference to the set `s`, and with the last its namespaces. */
+/** Drop a reference to the set `s`, and with the last its namespaces, whose
+ * ends need the big lock. */
 static void nsset_put(struct nsset *s)
 {
     if (!s || s == &init_nsset || !ref_put(&s->refs)) {
         return;
     }
+    bkl_enter();
     ns_put(&s->mnt->c);
     ns_put(&s->net->c);
     ns_put(&s->uts->c);
     ns_put(&s->ipc->c);
     ns_put(&s->pid_children->c);
     ns_put(&s->cgroup->c);
+    bkl_exit();
     kfree(s);
 }
 
@@ -1691,6 +1772,7 @@ static int32_t ns_number(process_t *child, struct pidns *ns)
     }
     for (at = ns; at != &init_pidns; at = at->parent) {
         at->allocated++;
+        pid_order_add(at, child);
     }
     tasklist_write_unlock(flags);
     return 0;
@@ -1702,6 +1784,17 @@ fail:
     k_memset(child->nspid, 0, sizeof(child->nspid));
     tasklist_write_unlock(flags);
     return rc;
+}
+
+/** Take the record `p`, which has a number in the PID namespace `ns` and in
+ * each above it but the first, out of their trees, in the hold of the list
+ * lock to write in which the numbers are given back, so that no process gets
+ * one that is still in a tree. */
+static void ns_unorder(process_t *p, struct pidns *ns)
+{
+    for (; ns != &init_pidns; ns = ns->parent) {
+        pid_order_del(ns, p);
+    }
 }
 
 int32_t ns_fork_commit(process_t *child)
@@ -1730,6 +1823,7 @@ void ns_fork_abort(process_t *child)
     uint32_t flags = tasklist_write_lock();
 
     if (ns != &init_pidns && child->nspid[ns->level] != 0) {
+        ns_unorder(child, ns);
         pidns_free(ns);
         k_memset(child->nspid, 0, sizeof(child->nspid));
     }
@@ -1797,6 +1891,9 @@ int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags)
 
 void ns_ids_release(process_t *p)
 {
+    if (p->pidns && p->nspid[p->pidns->level] != 0) {
+        ns_unorder(p, p->pidns);
+    }
     pid_held_prune();
     if (!pid_held_keep(p) && p->pidns && p->nspid[p->pidns->level] != 0) {
         pidns_free(p->pidns);
@@ -1805,17 +1902,23 @@ void ns_ids_release(process_t *p)
 
 void ns_release(process_t *p)
 {
-    uint32_t flags = task_lock(p);
-    struct pidns *ns = p->pidns;
-
-    p->pidns = NULL;
-    task_unlock(p, flags);
-    if (ns) {
-        ns_put(&ns->c);
+    if (p->pidns) {
+        ns_put(&p->pidns->c);
+        p->pidns = NULL;
     }
     kfree(p->pid_keep);
     p->pid_keep = NULL;
-    nsset_give(p, NULL);
+}
+
+void ns_exit(process_t *self)
+{
+    uint32_t flags = task_lock(self);
+    struct nsset *was = self->nsset;
+
+    self->nsset = NULL;
+    self->ns_left = 1;
+    task_unlock(self, flags);
+    nsset_put(was);
 }
 
 /** Whether the effective uid of `c` is root in its user namespace. */
@@ -2107,7 +2210,7 @@ struct ns_common *ns_of(const process_t *p, int kind)
     uint32_t flags = task_lock(p);
 
     rcu_read_lock();
-    switch (kind) {
+    switch (p->ns_left && kind != NS_USER && kind != NS_PID ? NS_KINDS : kind) {
     case NS_USER:
         c = &proc_userns(p)->c;
         break;
@@ -2155,7 +2258,7 @@ static int32_t setns_user(struct userns *ns)
     process_t *self = current_proc;
     struct cred *cred;
 
-    if (ns == proc_userns(self) || self->tg->live > 1 || self->fs->refs > 1) {
+    if (ns == proc_userns(self) || self->tg->live > 1 || fs_users(self->fs) > 1) {
         return -EINVAL;
     }
     if (!ns_privileged(self, ns)) {
@@ -2190,7 +2293,7 @@ static int32_t setns_check(const process_t *self, const struct ns_common *c)
             return -EINVAL;
         }
     }
-    if (c->kind == NS_MNT && self->fs->refs > 1) {
+    if (c->kind == NS_MNT && fs_users(self->fs) > 1) {
         return -EINVAL;
     }
     return 0;
@@ -2279,9 +2382,12 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
     }
     for (k = 0; k < NS_KINDS; k++) {
         ns[k] = (flags & kind_flags[k]) ? ns_of(target, k) : NULL;
+        if ((flags & kind_flags[k]) && !ns[k]) {
+            err = -ESRCH; /* the thread has let go of its namespaces */
+        }
     }
     old = cred_get(self->cred);
-    if (ns[NS_USER]) {
+    if (!err && ns[NS_USER]) {
         err = setns_user((struct userns *)ns[NS_USER]);
         joined = err == 0;
     }

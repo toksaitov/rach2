@@ -49,8 +49,6 @@ static long sys_clock_getres(isr_params_t *params);
 static long sys_clock_nanosleep(isr_params_t *params);
 static long sys_setitimer(isr_params_t *params);
 static long sys_getitimer(isr_params_t *params);
-static int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
-                          const uint8_t *buf, uint16_t len);
 static int32_t clock_now(int32_t clk, int64_t *sec, int32_t *nsec);
 static long sys_accept4(isr_params_t *params);
 static long sys_bind(isr_params_t *params);
@@ -190,7 +188,7 @@ static int failures, masked, saves;
 static int audio_copy_fails, audio_writes;
 static int completion, immediate, waits;
 static uint32_t completion_error; /* the pending error the handshake's end records */
-static int pending, pending_masked, blocked_masked, sleeps, cut_short;
+static int judged_masked, big_lock, blocked_masked, sleeps, cut_short;
 static uint64_t blocked_until;
 static int post_at_block, wake_at_deadline, tick_signals, wake_unacted;
 static int state_at_unmask = -1, unblocked_unmasks;
@@ -560,6 +558,14 @@ void tgroup_get(struct tgroup *tg)
     tg->refs++;
 }
 
+/** The times of the process's ended children, which no row gives other use. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    k_memset(u, 0, sizeof(*u));
+    u->utime = tg->cutime;
+    u->stime = tg->cstime;
+}
+
 /** `tgroup_cpu_time`, which takes no lock here. */
 void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *sys)
 {
@@ -737,13 +743,13 @@ int netconf_is_broadcast(uint32_t ip)
 }
 
 /** Answer as the row says: the result of IP's send. */
-int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, const uint8_t *payload,
-           uint16_t plen, const struct net_txopt *opt)
+int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, uint8_t *dgram, uint16_t plen,
+           const struct net_txopt *opt)
 {
     (void)s;
     (void)ip;
     (void)port;
-    (void)payload;
+    (void)dgram;
     (void)plen;
     (void)opt;
     return udp_answer;
@@ -778,6 +784,31 @@ uint64_t socket_deadline(const struct socket *sock, int send)
     (void)sock;
     (void)send;
     return 0;
+}
+
+/** The PID `p` has for itself: the model has one PID namespace. */
+uint32_t pid_seen_of(const process_t *p)
+{
+    return p->pid;
+}
+
+/** Have the socket: one thread runs, and nothing arrives by itself. */
+void socket_lock(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** Let the socket go. */
+void socket_unlock(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** A stream's wait, whose socket the model does not let go. */
+int socket_stream_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
 }
 
 /** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
@@ -855,7 +886,7 @@ static void connects(void)
         completion = ends[i].state;
         completion_error = ends[i].error;
         sock.tcb = NULL;
-        CHECK(do_connect(3, 16, 16) == ends[i].want, "blocking connect result");
+        CHECK(do_connect(&entry, 16, 16) == ends[i].want, "blocking connect result");
         CHECK(sock.tcb && sock.tcb->so_error == 0, "the error is given once");
     }
     completion_error = 0;
@@ -864,10 +895,10 @@ static void connects(void)
     completion = TCP_CLOSE_WAIT;
     immediate = 1;
     sock.tcb = NULL;
-    CHECK(do_connect(3, 16, 16) == 0, "completed nonblocking connect");
+    CHECK(do_connect(&entry, 16, 16) == 0, "completed nonblocking connect");
     immediate = 0;
     sock.tcb = NULL;
-    CHECK(do_connect(3, 16, 16) == -EINPROGRESS, "pending nonblocking connect");
+    CHECK(do_connect(&entry, 16, 16) == -EINPROGRESS, "pending nonblocking connect");
     CHECK(!connect_done(&sock), "pending handshake stays asleep");
     sock.tcb = NULL;
     CHECK(connect_done(&sock), "removed connection wakes caller");
@@ -880,18 +911,28 @@ static void ticks_pass(uint64_t n);
  * between that question and the remainder's reading. */
 static int64_t signal_moves_ns;
 
+/* The signal behind the flag is one the process ignores. */
+static int ignored;
+
 /**
- * The pending state the sleep asks about, and the mask of its first question,
- * which must be on: the sleep asks at the top of each turn, masked, whether a
- * signal it acts on is pending. With `signal_moves_ns`, a question that finds
- * one moves the clock on by that much, once.
+ * Judge the thread's signal-work flag, which a post sets with a signal the
+ * sleep acts on, or with one it ignores (`ignored`), which is dropped and the
+ * flag cleared. The sleep asks only when the flag is set, under the big lock
+ * and, since it may wait for that lock, with the mask of its first question
+ * lifted. With `signal_moves_ns`, a question that finds a signal moves the
+ * clock on by that much, once.
  */
 int signal_pending(void)
 {
-    if (pending_masked < 0) {
-        pending_masked = masked;
+    CHECK(big_lock > 0, "a signal is judged under the big lock");
+    if (judged_masked < 0) {
+        judged_masked = masked;
     }
-    if (pending && signal_moves_ns != 0) {
+    if (ignored) {
+        ignored = 0;
+        proc.sig_woken = 0;
+    }
+    if (proc.sig_woken && signal_moves_ns != 0) {
         mono_phase_ns += signal_moves_ns;
         signal_moves_ns = 0;
         while (mono_phase_ns >= TICKS_NS(1)) {
@@ -899,7 +940,7 @@ int signal_pending(void)
             ticks_pass(1);
         }
     }
-    return pending;
+    return proc.sig_woken != 0;
 }
 
 /* With `wake_between`, the yield of a sleeper with a time of the monotonic
@@ -916,7 +957,7 @@ static void wake(int with_signal)
     current_proc->wakeup_tick = 0;
     current_proc->state = PROC_READY;
     if (with_signal) {
-        pending = 1;
+        proc.sig_woken = 1;
     }
 }
 
@@ -978,8 +1019,8 @@ static void clock_to(uint64_t tick)
  * `tick_after_yield`; one tick with a signal for `tick_signals`; to the
  * deadline for `wake_at_deadline`, the timer waking the sleeper there, with a
  * signal for `post_at_block`; to the tick before the deadline with a signal
- * for `post_at_block` alone; one tick, waking the sleeper with nothing
- * pending as a blocked or ignored signal does, once for `wake_unacted`; and
+ * for `post_at_block` alone; one tick, waking the sleeper with its flag set
+ * for a signal the process ignores, once for `wake_unacted`; and
  * otherwise to two ticks short of the deadline, leaving the sleeper blocked
  * for the halts to carry to it. A woken sleeper is READY, or RUNNING for
  * `switch_back`, as the kernel's `schedule` leaves it when it switches back.
@@ -1005,7 +1046,7 @@ void schedule(void)
     }
     if (++sleeps == 1000) {
         CHECK(0, "a sleep ends within a thousand yields");
-        pending = 1;
+        proc.sig_woken = 1;
     }
     if (current_proc->state != PROC_BLOCKED) {
         return;
@@ -1050,7 +1091,8 @@ void schedule(void)
     } else if (wake_unacted) {
         wake_unacted = 0;
         ticks_pass(1);
-        wake(0);
+        ignored = 1;
+        wake(1);
     } else {
         clock_to(current_proc->wakeup_tick - 2);
         return;
@@ -1118,8 +1160,8 @@ static int32_t sleep_call(isr_params_t *p)
 static void model_at(uint64_t tick)
 {
     kernel_ticks = tick;
-    pending = 0;
-    post_at_block = wake_at_deadline = tick_signals = wake_unacted = 0;
+    proc.sig_woken = 0;
+    post_at_block = wake_at_deadline = tick_signals = wake_unacted = ignored = 0;
     switch_back = tick_at_save = tick_after_yield = halt_without_tick = sibling_runs = 0;
     sleeps = cut_short = halts = unmasked_halts = blocks = unblocked_unmasks = 0;
     unarmed_unmasks = 0;
@@ -1165,11 +1207,12 @@ static int remainder_untouched(void)
  * A signal posted between the two would be recorded and not acted on, since
  * `signal_post` wakes only a process already blocked, so the sleeper would
  * wait out its whole deadline with the signal already there. What says the
- * two are one step is that the check runs masked and the process is already
- * BLOCKED when the mask is lifted before the yield. The halt after a yield
- * that ran nothing is masked too, so the tick that ends it is not lost. The
- * count the kernel keeps of the sleeps a signal cut short rises only for one
- * that ended early.
+ * two are one step is that the process is already BLOCKED when the mask is
+ * lifted before the yield. A signal found there is judged with the mask
+ * lifted, under the big lock, which a sleep that finds none does not take.
+ * The halt after a yield that ran nothing is masked too, so the tick that
+ * ends it is not lost. The count the kernel keeps of the sleeps a signal cut
+ * short rises only for one that ended early.
  *
  * A sleep ends at the first tick at or after its end, so one of three ticks
  * begun as tick 1000 starts blocks until 1003 and returns there, not before.
@@ -1182,12 +1225,12 @@ static void sleeps_masked(void)
 
     ask_sleep(&p, 0, TICKS_NS(3));
     model_at(1000);
-    pending_masked = blocked_masked = -1;
+    judged_masked = blocked_masked = -1;
     state_at_unmask = -1;
     CHECK(sleep_call(&p) == 0 && kernel_ticks == 1003,
           "a sleep with no signal runs to its deadline");
     CHECK(blocked_until == 1003, "a sleep of three ticks from tick 1000 blocks until 1003");
-    CHECK(pending_masked == 1, "the pending check runs with interrupts masked");
+    CHECK(judged_masked == -1, "and takes no big lock to judge a signal");
     CHECK(blocked_masked == 0, "the yield runs with the mask lifted");
     CHECK(sleeps > 0 && unblocked_unmasks == 0,
           "and the mask is lifted with the sleeper already blocked");
@@ -1198,8 +1241,9 @@ static void sleeps_masked(void)
 
     ask_sleep(&p, 0, TICKS_NS(3));
     model_at(2000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(sleep_call(&p) == -EINTR, "a signal already there ends the sleep at once");
+    CHECK(judged_masked == 0, "the signal is judged with the mask lifted");
     CHECK(sleeps == 0, "with no yield");
     CHECK(cut_short == 1, "and the count of sleeps a signal cut short rises");
     rem = remainder();
@@ -1254,6 +1298,7 @@ static void sleep_edges(void)
     rc = sleep_call(&p);
     CHECK(rc == 0 && blocks >= 2 && blocked_until == 7003 && kernel_ticks == 7003,
           "a sleep woken by a signal it does not act on blocks again with its deadline armed");
+    CHECK(!ignored && proc.sig_woken == 0, "and drops that signal");
 
     ask_sleep(&p, 2, 0);
     model_at(6000);
@@ -1267,7 +1312,7 @@ static void sleep_edges(void)
     model_at(5000);
     tick_signals = 1;
     for (calls = 1; calls <= 20; calls++) {
-        pending = 0;
+        proc.sig_woken = 0;
         current_proc->state = PROC_RUNNING;
         if (sleep_call(&p) == 0) {
             break;
@@ -1561,12 +1606,12 @@ static void sleep_between(void)
     kernel_uptime_seconds = 1;
     kernel_second_ticks = 0;
     wake_between = 1;
-    pending = 1;
+    proc.sig_woken = 1;
     rc = sleep_call(&p);
     rem = remainder();
     CHECK(rc == -EINTR && blocks == 0 && rem.tv_sec == 0 && rem.tv_nsec == TICKS_NS(1) / 4,
           "a signal as a sleep of a quarter tick blocks leaves the quarter tick to its end");
-    pending = 0;
+    proc.sig_woken = 0;
 
     mono_phase_ns = TICKS_NS(1) / 2;
     ask_sleep(&p, 0, TICKS_NS(1) / 4);
@@ -1574,24 +1619,24 @@ static void sleep_between(void)
     kernel_uptime_seconds = 1;
     kernel_second_ticks = 0;
     wake_between = 1;
-    pending = 1;
+    proc.sig_woken = 1;
     signal_moves_ns = TICKS_NS(1) / 4;
     rc = sleep_call(&p);
     CHECK(rc == 0 && cut_short == 0 && remainder_untouched(),
           "a signal seen as the clock reaches the sleep's end returns 0 and writes no remainder");
-    pending = 0;
+    proc.sig_woken = 0;
 
     mono_phase_ns = TICKS_NS(1) / 2;
     ask_sleep(&p, 0, TICKS_NS(1) / 4);
     model_at(1000);
     kernel_uptime_seconds = 1;
     kernel_second_ticks = 0;
-    pending = 1;
+    proc.sig_woken = 1;
     signal_moves_ns = TICKS_NS(1) / 2;
     rc = sleep_call(&p);
     CHECK(rc == 0 && cut_short == 0 && kernel_ticks == 1001 && remainder_untouched(),
           "without the interrupt between ticks, one seen as the deadline tick comes returns 0 too");
-    pending = 0;
+    proc.sig_woken = 0;
     mono_phase_ns = 0;
 
     ask_sleep(&p, 10000000000L, 0);
@@ -1602,7 +1647,7 @@ static void sleep_between(void)
     tick_signals = 1;
     CHECK(sleep_call(&p) == -EINTR && blocks == 1 && blocked_ns == 0,
           "a sleep of 10,000,000,000 s keeps no time between ticks");
-    pending = 0;
+    proc.sig_woken = 0;
     tick_signals = 0;
     wake_between = 0;
 }
@@ -1974,7 +2019,7 @@ static void clock_sleep_refusals(void)
     for (clk = 0; clk < 4; clk++) {
         ask_clock_sleep(&p, nosleep[clk], 0, 0, TICKS_NS(3));
         uptime_at(1000);
-        pending = 1;
+        proc.sig_woken = 1;
         CHECK(clock_sleep_call(&p) == -EOPNOTSUPP, "a clock Linux cannot sleep on is refused");
     }
     ask_clock_sleep(&p, cpu_clock_id(0, 1, 2), 0, 0, TICKS_NS(3));
@@ -2019,7 +2064,7 @@ static void clock_sleeps(void)
     CHECK(rem.tv_sec == UNWRITTEN, "an interval that ran its length writes nothing");
     ask_clock_sleep(&p, 0, 0, 0, TICKS_NS(3));
     uptime_at(2000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == -EINTR, "a signal ends an interval");
     rem = remainder();
     CHECK(rem.tv_sec == 0 && rem.tv_nsec == TICKS_NS(3), "and leaves the whole interval");
@@ -2045,17 +2090,17 @@ static void clock_sleeps(void)
           "real time is counted from the boot's epoch");
     ask_clock_tick(&p, 1, 1, 0, 999, 0);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == 0 && sleeps == 0 && kernel_ticks == 1000,
           "a time already past returns at once");
     ask_clock_sleep(&p, 0, 1, 999, 0);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == 0 && sleeps == 0, "a real time before the boot returns at once");
     model_epoch_ns = TICKS_NS(1) / 2;
     ask_clock_tick(&p, 0, 1, 1000000, 1000, TICKS_NS(4) / 10);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == 0 && sleeps == 0,
           "a real time the clock passed within the tick returns at once");
     ask_clock_tick(&p, 0, 1, 1000000, 1000, TICKS_NS(8) / 10);
@@ -2065,7 +2110,7 @@ static void clock_sleeps(void)
     mono_phase_ns = TICKS_NS(1) / 2;
     ask_clock_tick(&p, 1, 1, 0, 1000, TICKS_NS(4) / 10);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == 0 && sleeps == 0,
           "a time since boot the clock passed within the tick returns at once");
     ask_clock_tick(&p, 1, 1, 0, 1000, TICKS_NS(8) / 10);
@@ -2076,7 +2121,7 @@ static void clock_sleeps(void)
     model_epoch_ns = 0;
     ask_clock_tick(&p, 1, 1, 0, 1003, TICKS_NS(1) / 2);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == -EINTR, "a signal ends an absolute sleep");
     rem = remainder();
     CHECK(rem.tv_sec == UNWRITTEN, "and leaves no remainder");
@@ -2085,18 +2130,18 @@ static void clock_sleeps(void)
     proc.stime = 120u * TICK_HZ / 100u;
     ask_clock_sleep(&p, 2, 1, 3, 700000000);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == 0 && sleeps == 0,
           "the caller's CPU clock returns at once for a time it has reached");
     ask_clock_sleep(&p, 2, 0, 0, TICKS_NS(5));
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == -EINTR, "a signal ends a wait for the caller's CPU clock");
     rem = remainder();
     CHECK(rem.tv_sec == 0 && rem.tv_nsec == TICKS_NS(5), "and leaves the ticks still due");
     ask_clock_sleep(&p, 2, 1, 10, 0);
     uptime_at(1000);
-    pending = 1;
+    proc.sig_woken = 1;
     CHECK(clock_sleep_call(&p) == -EINTR, "a signal ends a wait for a CPU time not reached");
     rem = remainder();
     CHECK(rem.tv_sec == UNWRITTEN, "and an absolute one leaves no remainder");
@@ -2223,7 +2268,7 @@ static void sleep_expired_at_signal(void)
     post_at_block = pass_at_end = 1;
     CHECK(clock_sleep_call(&p) == 0 && kernel_ticks == TICK_HZ + 10u && cut_short == 0,
           "and so does an absolute sleep on real time");
-    pending = 0;
+    proc.sig_woken = 0;
 }
 
 /** Run every row; 0 when each passes, 1 otherwise. */
@@ -2235,7 +2280,7 @@ static void sleep_expired_at_signal(void)
  */
 static void queue_full(void)
 {
-    static const uint8_t data[64];
+    static uint8_t data[UDP_HDR_SIZE + 64];
     struct socket s;
     net_addr_t dst;
 
@@ -2244,11 +2289,11 @@ static void queue_full(void)
     dst.family = AF_INET;
     s.local_port = 1024;
     udp_answer = -ENOBUFS;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == 64, "a lost datagram is sent");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == 64, "a lost datagram is sent");
     udp_answer = 0;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == 64, "a datagram is sent");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == 64, "a datagram is sent");
     udp_answer = -ENETUNREACH;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == -ENETUNREACH, "no route is an error");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == -ENETUNREACH, "no route is an error");
     CHECK(dgram_sent(-ENOBUFS, 8) == 8, "a raw datagram lost is sent");
     CHECK(dgram_sent(-EMSGSIZE, 8) == -EMSGSIZE, "a raw datagram too long is an error");
 }
@@ -2431,13 +2476,13 @@ static int stream_sends;
 
 /** Answer the row's next call from `stream_answer`, no more than `len`
  * bytes, and -EPIPE past its two. */
-int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, int nonblock)
+int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, uint64_t deadline)
 {
     int32_t answer;
 
     (void)s;
     (void)buf;
-    (void)nonblock;
+    (void)deadline;
     if (stream_sends >= 2) {
         return -EPIPE;
     }
@@ -2445,13 +2490,23 @@ int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, int nonblock)
     return answer > len ? len : answer;
 }
 
-/** Read element `i` of the vector at the offset `uvec` of user memory, in
- * the host's layout: 0, or -EFAULT outside it. */
-int iov_fetch(struct kernel_iovec *iov, uintptr_t uvec, uint32_t i)
+/** Copy the vector of `count` elements at the offset `uvec` of user memory,
+ * in the host's layout, into `iov`: the bytes it holds, or -EFAULT outside
+ * it. */
+long iov_import(struct kernel_iovec *iov, uintptr_t uvec, int count, int prefault)
 {
-    return copy_from_user(iov, (const void __user *)(uvec + i * sizeof(*iov)), sizeof(*iov)) != 0
-               ? -EFAULT
-               : 0;
+    long total = 0;
+    int i;
+
+    (void)prefault;
+    for (i = 0; i < count; i++) {
+        if (copy_from_user(&iov[i], (const void __user *)(uvec + (unsigned)i * sizeof(*iov)),
+                           sizeof(*iov)) != 0) {
+            return -EFAULT;
+        }
+        total += (long)iov[i].iov_len;
+    }
+    return total;
 }
 
 /** Put a vector of `n` elements of the lengths `lens` at offset 512 of user
@@ -2491,21 +2546,22 @@ static void stream_sendmsg(void)
     stream_answer[1] = -EPIPE;
     stream_sends = 0;
     sigpipes = 0;
-    CHECK(sendmsg_stream(3, 512, 2, 0) == 4 && stream_sends == 2 && sigpipes == 0,
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == 4 && stream_sends == 2 && sigpipes == 0,
           "a sendmsg whose second element fails returns the first's count with no SIGPIPE");
     stream_answer[0] = -EPIPE;
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 2, 0) == -EPIPE && sigpipes == 1,
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == -EPIPE && sigpipes == 1,
           "a sendmsg whose first element fails with EPIPE posts SIGPIPE");
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 2, MSG_NOSIGNAL) == -EPIPE && sigpipes == 1,
+    CHECK(sendmsg_stream(&entry, 512, 2, MSG_NOSIGNAL) == -EPIPE && sigpipes == 1,
           "and one under MSG_NOSIGNAL posts none");
     stream_vector(empty, 2);
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 2, 0) == -EPIPE && stream_sends == 1 && sigpipes == 2,
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == -EPIPE && stream_sends == 1 && sigpipes == 2,
           "a sendmsg of empty elements after a shutdown is EPIPE, with SIGPIPE");
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 0, MSG_NOSIGNAL) == -EPIPE && stream_sends == 1 && sigpipes == 2,
+    CHECK(sendmsg_stream(&entry, 512, 0, MSG_NOSIGNAL) == -EPIPE && stream_sends == 1 &&
+              sigpipes == 2,
           "and one of no element under MSG_NOSIGNAL is EPIPE with none");
     entry.sock = NULL;
 }
@@ -2525,24 +2581,25 @@ static void raw_shutdown(void)
     entry.type = FD_TYPE_SOCKET;
     entry.sock = &sock;
     wakes_all = 0;
-    CHECK(do_shutdown(3, SHUT_RD) == -ENOTCONN && sock.shutdown == SOCK_RCV_SHUTDOWN &&
+    CHECK(do_shutdown(&entry, SHUT_RD) == -ENOTCONN && sock.shutdown == SOCK_RCV_SHUTDOWN &&
               wakes_all == 1,
           "a raw socket with no peer takes SHUT_RD, wakes its waiters and is ENOTCONN");
     sock.connected = 1;
-    CHECK(do_shutdown(3, SHUT_WR) == 0 && sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN),
+    CHECK(do_shutdown(&entry, SHUT_WR) == 0 &&
+              sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN),
           "and one with a peer takes SHUT_WR and succeeds");
-    CHECK(do_shutdown(3, 3) == -EINVAL, "and another how is EINVAL");
+    CHECK(do_shutdown(&entry, 3) == -EINVAL, "and another how is EINVAL");
     k_memset(&sock, 0, sizeof(sock));
     sock.type = SOCK_RAW;
     sock.family = AF_INET6;
     sock.protocol = 58;
-    CHECK(do_shutdown(3, SHUT_RDWR) == -ENOTCONN &&
+    CHECK(do_shutdown(&entry, SHUT_RDWR) == -ENOTCONN &&
               sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN),
           "a raw IPv6 socket with no peer takes both halves and is ENOTCONN");
     k_memset(&sock, 0, sizeof(sock));
     sock.type = SOCK_DGRAM;
     sock.family = AF_PACKET;
-    CHECK(do_shutdown(3, SHUT_RD) == -EOPNOTSUPP && sock.shutdown == 0,
+    CHECK(do_shutdown(&entry, SHUT_RD) == -EOPNOTSUPP && sock.shutdown == 0,
           "a packet socket is EOPNOTSUPP and takes nothing");
     entry.sock = NULL;
 }
@@ -2575,9 +2632,10 @@ int ip_loop_pending(void)
     return 0;
 }
 
-void ip_loop_drain_from(int from)
+int ip_loop_drain_from(int from)
 {
     (void)from;
+    return 0;
 }
 
 int bkl_held(void)
@@ -2590,12 +2648,17 @@ int bkl_try_enter(void)
     return 0;
 }
 
-/** The big lock a CPU clock's reading takes (`clock_get`): one thread. */
+/** The big lock, which a CPU clock's reading (`clock_get`) and the judgement
+ * of a sleeper's signal (`signal_pending`) take: one thread. */
 void bkl_enter(void)
-{}
+{
+    big_lock++;
+}
 
 void bkl_exit(void)
-{}
+{
+    big_lock--;
+}
 
 int main(int argc, char **argv)
 {

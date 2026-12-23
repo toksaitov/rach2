@@ -458,7 +458,9 @@ static void order_rows(void)
           "a work is queued once more while it runs");
     CHECK(work_queue(work_shared, &p[3].work) == 0 && p[3].work.queue == q,
           "a work that waits stays on its queue");
+    CHECK(work_pending(&p[2].work), "a work on its queue waits");
     CHECK(work_cancel(&p[2].work) == 1 && work_cancel(&p[2].work) == 0, "a work is taken off");
+    CHECK(!work_pending(&p[2].work), "and waits no more");
     CHECK(work_cancel(&p[0].work) == 1 && work_queue(q, &p[0].work) == 1, "also the last");
     open_gate(&p[0]);
     CHECK(work_flush(q) == 0, "a flush");
@@ -532,7 +534,9 @@ static void time_rows(void)
     rest(q);
     CHECK(work_delay(q, &p[0].work, 0) == 1 && work_flush(q) == 0 && p[0].runs == 3,
           "no time is at once");
-    CHECK(work_delay(q, &p[0].work, 100) == 1 && work_cancel(&p[0].work) == 1, "it is stopped");
+    CHECK(work_delay(q, &p[0].work, 100) == 1 && work_pending(&p[0].work) &&
+              work_cancel(&p[0].work) == 1,
+          "it waits for its time, and is stopped");
     CHECK(!hrtimer_queued(&p[0].work.timer), "with its timer");
     work_timer_event(&p[0].work.timer);
     clock_to(31000);

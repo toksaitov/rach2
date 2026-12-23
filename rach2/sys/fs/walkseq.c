@@ -23,9 +23,10 @@ static uint64_t seq_now;
 static uint32_t seq_active;
 static wait_queue_t seq_wq;
 
-/* The sequences of the places and of the renames, each with the count of its
- * changes under way, which a change of WALK_PLACES or of WALK_RENAME moves
- * too, under `seq_lock` as well. */
+/* The sequences of the places, of the renames and of the tables of /sys and
+ * /dev, each with the count of its changes under way, which a change of
+ * WALK_PLACES, of WALK_RENAME or of WALK_TABLES moves too, the last beside the
+ * places', under `seq_lock` as well. */
 struct part_seq {
     uint64_t now;
     uint32_t active;
@@ -33,6 +34,7 @@ struct part_seq {
 
 static struct part_seq places;
 static struct part_seq renames;
+static struct part_seq tables;
 
 /** The sequence `at`, read without its lock. An i686 reads its halves
  * apart, the high one again after the low one, since a store of it may come
@@ -71,7 +73,9 @@ static void seq_step(uint64_t *at)
 /** The sequence a change of `kind` moves beside the one, or NULL. */
 static struct part_seq *part_of(int kind)
 {
-    return kind == WALK_PLACES ? &places : kind == WALK_RENAME ? &renames : NULL;
+    return kind == WALK_PLACES || kind == WALK_TABLES ? &places
+           : kind == WALK_RENAME                      ? &renames
+                                                      : NULL;
 }
 
 /** The sequence `s` into `*now`, before what it guards is read: 1, or 0 with
@@ -93,6 +97,20 @@ static int part_still(const struct part_seq *s, uint64_t now)
     return *(const volatile uint32_t *)&s->active == 0 && seq_load(&s->now) == now;
 }
 
+/** Count a change of `s` that begins, under `seq_lock`. */
+static void part_enter(struct part_seq *s)
+{
+    *(volatile uint32_t *)&s->active = s->active + 1;
+    seq_step(&s->now);
+}
+
+/** Count a change of `s` that ends, under `seq_lock`. */
+static void part_leave(struct part_seq *s)
+{
+    seq_step(&s->now);
+    *(volatile uint32_t *)&s->active = s->active - 1;
+}
+
 /** Count a change of `kind` that begins, under `seq_lock`. A count goes up
  * before its sequence moves, and both before anything the change stores,
  * which x86 keeps in order. */
@@ -103,8 +121,10 @@ static void seq_enter(int kind)
     *(volatile uint32_t *)&seq_active = seq_active + 1;
     seq_step(&seq_now);
     if (part) {
-        *(volatile uint32_t *)&part->active = part->active + 1;
-        seq_step(&part->now);
+        part_enter(part);
+    }
+    if (kind == WALK_TABLES) {
+        part_enter(&tables);
     }
 }
 
@@ -127,9 +147,11 @@ static void seq_end(int kind)
     struct part_seq *part = part_of(kind);
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
+    if (kind == WALK_TABLES) {
+        part_leave(&tables);
+    }
     if (part) {
-        seq_step(&part->now);
-        *(volatile uint32_t *)&part->active = part->active - 1;
+        part_leave(part);
     }
     seq_step(&seq_now);
     *(volatile uint32_t *)&seq_active = seq_active - 1;
@@ -245,6 +267,16 @@ int vfs_seq_begin_if(uint64_t seq, int kind)
         own_begun();
     }
     return still;
+}
+
+int vfs_tables_read(uint64_t *seq)
+{
+    return part_read(&tables, seq);
+}
+
+int vfs_tables_still(uint64_t seq)
+{
+    return part_still(&tables, seq);
 }
 
 void walk_count_begin(struct walk_count *c)

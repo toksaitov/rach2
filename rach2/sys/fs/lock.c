@@ -59,6 +59,15 @@ static wait_queue_t lock_wq;
  * records it lets go are freed and the waiters woken once it is let go. */
 static struct spinlock flc_lock = SPINLOCK_INIT_NAMED("flc_lock");
 
+/** Mark the owner of a lock before the lock is set, the description `ofd` or
+ * with NULL the caller's descriptor table, and for good, so that a close of an
+ * owner with no mark has no list to search. The mark and the search are in the
+ * order of the lock and the search (`fd_lock_still_open`). */
+static void lock_mark(struct open_file *ofd)
+{
+    *(volatile uint32_t *)(ofd ? &ofd->locked : &current_proc->fds->locked) = 1;
+}
+
 int lock_any(void)
 {
     return locks != NULL; /* one word, read without the lock */
@@ -443,6 +452,9 @@ int32_t lock_record(const struct lock_key *key, struct open_file *ofd, int cmd,
         record_spares(spare) != 0) {
         return -ENOLCK;
     }
+    if (req->type != F_UNLCK) {
+        lock_mark(ofd);
+    }
     me.owner = want.owner;
     me.blocker = 0;
     waiting.want = &want;
@@ -582,6 +594,7 @@ int32_t lock_flock(const struct lock_key *key, struct open_file *ofd, int op)
         if (!spare) {
             return -ENOLCK;
         }
+        lock_mark(ofd);
     }
     held.key = *key;
     want.key = &held.key;
@@ -653,8 +666,12 @@ void lock_close(const struct lock_key *key)
 {
     struct file_lock **link = &locks;
     struct file_lock *l, *dead = NULL;
-    uint32_t flags = spin_lock_irqsave(&flc_lock);
+    uint32_t flags;
 
+    if (!*(const volatile uint32_t *)&current_proc->fds->locked) {
+        return;
+    }
+    flags = spin_lock_irqsave(&flc_lock);
     while ((l = *link) != NULL) {
         if (mine(l, key, LK_POSIX, posix_owner())) {
             unlink_lock(link, &dead);
@@ -692,8 +709,12 @@ void lock_ofd_gone(const struct open_file *ofd)
 {
     struct file_lock **link = &locks;
     struct file_lock *l, *dead = NULL;
-    uint32_t flags = spin_lock_irqsave(&flc_lock);
+    uint32_t flags;
 
+    if (!*(const volatile uint32_t *)&ofd->locked) {
+        return;
+    }
+    flags = spin_lock_irqsave(&flc_lock);
     while ((l = *link) != NULL) {
         if (l->kind != LK_POSIX && l->owner == (uintptr_t)ofd) {
             unlink_lock(link, &dead);

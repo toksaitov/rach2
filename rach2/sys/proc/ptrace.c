@@ -152,7 +152,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     self->ptrace_signo = 0;
     self->ptrace_reported = 0;
     self->ptrace_status = status;
-    sched_set_current_state(PROC_STOPPED);
+    sched_set_special_state(PROC_STOPPED);
     signal_state_unlock(flags);
     k_memset(&chld, 0, sizeof(chld));
     chld.code = CLD_TRAPPED;
@@ -171,7 +171,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
             signal_state_unlock(flags);
             break;
         }
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         signal_state_unlock(flags);
         schedule();
         if (current_proc->state == PROC_STOPPED) {
@@ -343,9 +343,7 @@ static void ptrace_restop(process_t *t)
         t->ptrace &= ~PT_LISTEN;
         t->ptrace_signo = 0;
         t->ptrace_status = 0;
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     }
 }
 
@@ -477,10 +475,21 @@ void ptrace_exit_notify(process_t *p)
     tracer = get_process(p->tracer);
     if ((p->ptrace & PT_TRACED) && tracer != NULL) {
         proc_child_info(p, tracer, &info);
-        if (p->pid != p->tgid || p->tg->live != 0 || p->parent_pid != p->tracer ||
-            proc_child_signal(p, tracer)) {
+        if (!proc_ended(p) || p->parent_pid != p->tracer || proc_child_signal(p, tracer)) {
             signal_post_info(tracer, SIGCHLD, &info);
         }
+        wq_wake_all(&tracer->tg->chld);
+    }
+    rcu_read_unlock();
+}
+
+void ptrace_dropped(const process_t *p)
+{
+    const process_t *tracer;
+
+    rcu_read_lock();
+    tracer = (p->ptrace & PT_TRACED) ? get_process(p->tracer) : NULL;
+    if (tracer != NULL) {
         wq_wake_all(&tracer->tg->chld);
     }
     rcu_read_unlock();
@@ -509,65 +518,84 @@ static void ptrace_parent_notify(process_t *t)
     rcu_read_unlock();
 }
 
+/** Whether the process `tgid` traces the thread `t`, whose end no wait has
+ * taken. The caller holds the list lock, as a tracing link changes under
+ * it. */
+static int ptrace_traces(uint32_t tgid, const process_t *t)
+{
+    return t->state != PROC_UNUSED && (t->ptrace & PT_TRACED) && t->tracer == tgid;
+}
+
 /**
  * Take `t` from its tracer, as PTRACE_DETACH, a tracer's end and its wait's
  * report of a process's end do: the step flag the kernel set and the debug
  * registers go, at the tracee's next switch or return to user mode
  * (WORK_DEBUGREG), and a thread in a ptrace stop resumes with `sig`. A thread
- * that ended while traced, which its tracer would have freed, is left for the
- * next return to user mode to free, and its pidfds hang up now, as Linux's
- * __ptrace_detach releases it (`pidfd_id_gone`). A process that has ended,
- * which its parent's wait passed over while another process traced it, is
- * left to the parent, which is told of the end (`ptrace_parent_notify`); a
- * parent that is the tracer is ending itself, and the process goes to init
- * with its other children (`reparent_children`). A live thread whose process is
+ * that ended while traced, which its tracer's wait would have freed, is freed
+ * here (`proc_release`). A process that has ended whole, which its parent's
+ * wait passed over while another process traced it, is left to the parent,
+ * which is told of the end (`ptrace_parent_notify`); a parent that is the
+ * tracer is ending itself, and the process goes to init with its other
+ * children (`reparent_children`). All of it is one hold of the list lock and
+ * the signal state's, as Linux's __ptrace_detach runs under `tasklist_lock`,
+ * so that a wait finds the thread traced or let go and nothing between. A
+ * live thread whose process is
  * stopped owes the stop again, and is marked and woken to take it, as Linux
  * 6.12.115's __ptrace_unlink sets JOBCTL_STOP_PENDING and calls
  * ptrace_signal_wake_up (kernel/ptrace.c): a thread its tracer resumed
  * during the stop may sleep in a wait that ends only on its signal-work
  * flag, which nothing else would set.
+ *
+ * The caller keeps `t` by a reference and may hold the big lock or not. A
+ * thread that another thread of the caller's process has let go or whose end
+ * it has taken meanwhile, which needs no big lock (`wait_done`), is left.
  */
 static void ptrace_detach(process_t *t, int sig)
 {
-    uint32_t tracer = t->tracer;
+    uint32_t list = tasklist_write_lock();
     uint32_t flags = signal_state_lock();
+    uint32_t tracer = current_proc->tgid;
+    int release;
 
+    if (!ptrace_traces(tracer, t)) {
+        signal_state_unlock(flags);
+        tasklist_write_unlock(list);
+        return;
+    }
     if (t->ptrace & PT_STEP) {
         arch_ptrace_step(t, 0);
     }
-    t->ptrace &= PT_FROZEN;
-    signal_state_unlock(flags);
-    proc_set_tracer(t, 0);
-    flags = signal_state_lock();
+    proc_set_tracer_locked(t, 0);
     t->ptrace = 0;
     t->ptrace_opts = 0;
     t->stop_seen = 0;
     k_memset(t->debugreg, 0, sizeof(t->debugreg));
     proc_work_set(t, WORK_DEBUGREG);
-    if (t->state == PROC_ZOMBIE && t->pid != t->tgid) {
+    if (t->state == PROC_ZOMBIE) {
+        release = t->pid != t->tgid;
+        if (release) {
+            t->state = PROC_UNUSED;
+        }
         signal_state_unlock(flags);
-        proc_dead_threads++;
-        pidfd_id_gone(t);
-        return;
-    }
-    if (t->state == PROC_ZOMBIE && t->tg->live == 0) {
-        signal_state_unlock(flags);
-        if (t->parent_pid != tracer) {
+        if (proc_ended(t) && t->parent_pid != tracer) {
             ptrace_parent_notify(t);
+        }
+        tasklist_write_unlock(list);
+        if (release) {
+            proc_release(t);
         }
         return;
     }
     if (t->ptrace_status != 0) {
         t->ptrace_signo = sig;
         t->ptrace_status = 0;
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     }
     if (t->tg->stop && !t->exit_begun) {
         ptrace_signal_wake(t);
     }
     signal_state_unlock(flags);
+    tasklist_write_unlock(list);
 }
 
 void ptrace_exit_release(process_t *t)
@@ -582,7 +610,7 @@ static process_t *first_tracee(uint32_t tgid)
     uint32_t flags = tasklist_read_lock();
 
     for (t = proc_tracees(tgid); t; t = t->tracer_link.next) {
-        if ((t->ptrace & PT_TRACED) && t->tracer == tgid) {
+        if (ptrace_traces(tgid, t)) {
             proc_ref_get(t);
             break;
         }
@@ -667,12 +695,7 @@ static int ptrace_listen(process_t *t)
  */
 static void ptrace_unpark(process_t *t)
 {
-    uint32_t flags = kirq_save();
-
-    if (t->state == PROC_STOPPED) {
-        sched_make_ready(t);
-    }
-    kirq_restore(flags);
+    sched_wake_stopped(t);
 }
 
 /**
@@ -771,28 +794,35 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
  * that process its tracer only when the thread holds CAP_SYS_PTRACE
  * (`group_privileged`), as Linux's `cap_ptrace_traceme` does not let a
  * parent whose capabilities are fewer trace. 0, or -EPERM for that, for a
- * caller already traced, or for a parent that has gone.
+ * caller already traced, or for a parent that has gone. A parent whose last
+ * thread has begun to end may have let go of its tracees already
+ * (`ptrace_tracer_gone`), and would never reap one more, so the caller is
+ * then left untraced with the result 0, as Linux's ptrace_traceme leaves it
+ * for a parent with PF_EXITING. The parent is judged and becomes the tracer
+ * in one hold of the list lock, which its end waits for.
  */
 static int ptrace_traceme(void)
 {
-    process_t *parent = get_process_ref(current_proc->parent_pid);
-    uint32_t flags, tgid = 0;
+    process_t *self = current_proc;
+    process_t *parent = get_process_ref(self->parent_pid);
+    uint32_t list, flags;
 
-    if (!(current_proc->ptrace & PT_TRACED) && parent != NULL &&
-        group_privileged(parent->tg, current_proc)) {
-        tgid = parent->tgid;
-    }
-    proc_ref_put(parent);
-    if (tgid == 0) {
+    if ((self->ptrace & PT_TRACED) || parent == NULL || !group_privileged(parent->tg, self)) {
+        proc_ref_put(parent);
         return -EPERM;
     }
-    proc_set_tracer(current_proc, tgid);
-    flags = signal_state_lock();
-    current_proc->ptrace_opts = 0;
-    current_proc->ptrace_exit_seen = 0;
-    current_proc->ptrace = PT_TRACED;
-    proc_work_set(current_proc, WORK_SIGNAL);
-    signal_state_unlock(flags);
+    list = tasklist_write_lock();
+    if (parent->tg->live != 0) {
+        proc_set_tracer_locked(self, parent->tgid);
+        flags = signal_state_lock();
+        self->ptrace_opts = 0;
+        self->ptrace_exit_seen = 0;
+        self->ptrace = PT_TRACED;
+        proc_work_set(self, WORK_SIGNAL);
+        signal_state_unlock(flags);
+    }
+    tasklist_write_unlock(list);
+    proc_ref_put(parent);
     return 0;
 }
 
@@ -826,9 +856,7 @@ static void ptrace_unfreeze(process_t *t)
 
     t->ptrace &= ~PT_FROZEN;
     if (t->ptrace_status == 0 || kill_pending(t)) {
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     } else if ((t->ptrace & (PT_LISTEN | PT_INTERRUPT)) == (PT_LISTEN | PT_INTERRUPT)) {
         ptrace_restop(t);
     }

@@ -125,7 +125,7 @@ static uint64_t load(const void *at, uint32_t size)
 
 /** Carry out the store `insn`: of a register or a constant, or the addition
  * of a register to what is there, which nothing comes between, since a
- * program with maps runs with interrupts off under the big lock. */
+ * program with maps runs under `devbpf_lock`. */
 static void store(const struct devbpf_insn *insn, const uint64_t *r)
 {
     uint8_t *at = (uint8_t *)(uintptr_t)r[DST(insn)] + insn->off;
