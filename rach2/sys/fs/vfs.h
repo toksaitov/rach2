@@ -1596,13 +1596,15 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
  * (`vfs_root_set`). Under the big lock and, for a reader without it
  * (`proc_root_name_of`), the lock of the `fs_struct`; it does not sleep. */
 void vfs_root_name(struct fs_struct *fs, const char *name);
-/** Give `p` the root of the record `from`, its parent's at a fork, with the
- * name kept of it. */
-void vfs_root_copy(struct process *p, const struct fs_struct *from);
-/** Give `to`, which no record leads to yet and which has none, holds of its
- * own on the working directory and the root of `from`, and a copy of the name
- * kept of that root. */
-void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from);
+/** Fill `to`, which no record leads to yet and which has nothing, with what
+ * `from` has at one moment, under its lock, as Linux's copy_fs_struct does
+ * (fs/fs_struct.c): the umask, the working directory's path, the two
+ * directories with holds of its own, and the root's name. 0; -ENOMEM; or, to a
+ * caller without the big lock, -EAGAIN, when a directory's type has its holds
+ * counted under that lock or has none, so that `rmdir` asks the records, or
+ * when a sharer is changing the directories: the caller then has the big lock
+ * from the copy until a record leads to `to`. */
+int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from);
 /** Let go of the working directory's and the root's holds of `fs`, and of the
  * root's name, when its last holder has let it go, so that no record leads to
  * it. May sleep, and takes the big lock where a type or a detached mount needs

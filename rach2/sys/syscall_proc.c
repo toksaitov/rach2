@@ -375,9 +375,45 @@ static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
     return was;
 }
 
+/**
+ * Give `p`, the caller or a child being built, directories and an umask of
+ * its own, a copy of those of `from`: 0 or -ENOMEM. The big lock is held from
+ * the copy to the store only where the directories need it (`vfs_dirs_copy`),
+ * and what `p` had is given back after.
+ */
+static int fs_own(process_t *p, struct fs_struct *from)
+{
+    struct fs_struct *own = kzalloc(sizeof(*own)), *was = NULL;
+    int rc, big;
+
+    if (!own) {
+        return -ENOMEM;
+    }
+    spin_lock_init(&own->lock, "fs->lock");
+    own->refs = 1;
+    rc = vfs_dirs_copy(own, from);
+    big = rc == -EAGAIN;
+    if (big) {
+        bkl_enter();
+        rc = vfs_dirs_copy(own, from);
+    }
+    if (rc == 0) {
+        was = fs_exchange(p, own);
+    }
+    if (big) {
+        bkl_exit();
+    }
+    if (rc != 0) {
+        kfree(own);
+        return rc;
+    }
+    fs_put(was, 0);
+    return 0;
+}
+
 /** The pointer and the count go in one hold of the `fs_struct`'s lock, as
  * Linux's exit_fs has them go (fs/fs_struct.c), so that an execve beside it
- * never counts a sharer that no thread is (`exec_fs_shared`). */
+ * never counts a sharer that no thread is (`exec_fs_hold`). */
 void proc_fs_put(process_t *p)
 {
     uint32_t flags = task_lock(p);
@@ -958,7 +994,10 @@ static void exec_release(void)
         return;
     }
     if (s->fs_held != NULL) {
+        uint32_t flags = spin_lock_irqsave(&s->fs_held->lock);
+
         s->fs_held->in_exec--;
+        spin_unlock_irqrestore(&s->fs_held->lock, flags);
     }
     exec_file_close(&s->prog);
     uimage_release(&s->args);
@@ -1878,13 +1917,14 @@ static int exec_traced(void)
 }
 
 /**
- * Whether the calling thread's working directory, root and umask are shared
- * with a process outside its thread group, which could change them under
- * the new image once it had the ids its set-id bits give, as Linux's
- * `check_unsafe_exec` tests: more records share them than threads of the
- * caller's process do.
+ * Hold CLONE_FS off the calling thread's working directory, root and umask
+ * (`in_exec`), unless they are shared with a process outside its thread group,
+ * which could change them under the new image once it had the ids its set-id
+ * bits give, as Linux's `check_unsafe_exec` does in one hold of the lock: more
+ * records share them than threads of the caller's process do. Whether CLONE_FS
+ * is held off.
  */
-static int exec_fs_shared(void)
+static int exec_fs_hold(void)
 {
     struct fs_struct *fs = current_proc->fs;
     const process_t *t;
@@ -1897,9 +1937,12 @@ static int exec_fs_shared(void)
         sharers += t->fs == fs;
     }
     users = fs->refs - fs->guests;
+    if (users <= sharers) {
+        fs->in_exec++;
+    }
     spin_unlock(&fs->lock);
     tasklist_read_unlock(flags);
-    return users > sharers;
+    return users <= sharers;
 }
 
 /**
@@ -1973,10 +2016,9 @@ static int exec_gain(struct exec_state *s, process_t *p)
     int safe;
 
     bkl_enter();
-    safe = !p->no_new_privs && !exec_traced() && !exec_fs_shared();
+    safe = !p->no_new_privs && !exec_traced() && exec_fs_hold();
     if (safe) {
         s->fs_held = p->fs;
-        s->fs_held->in_exec++;
     }
     bkl_exit();
     if (safe) {
@@ -2021,7 +2063,7 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * An exec that applies set-id bits or grows the permitted set is unsafe
  * when the caller set no_new_privs, has a tracer without CAP_SYS_PTRACE
  * (`exec_traced`), or shares its directories and umask with another process
- * (`exec_fs_shared`), since each could change the image once it had the new
+ * (`exec_fs_hold`), since each could change the image once it had the new
  * ids: its permitted set is then kept within the caller's, and for a caller
  * without CAP_SETUID in its user namespace, or under no_new_privs, the
  * effective ids are the real ones. No tracer without that capability can
@@ -2689,30 +2731,9 @@ int32_t proc_files_unshare(void)
 
 int32_t proc_fs_unshare(void)
 {
-    struct fs_struct *was = current_proc->fs, *own;
+    struct fs_struct *was = current_proc->fs;
 
-    if (was->refs == 1) {
-        return 0;
-    }
-    own = kzalloc(sizeof(*own));
-    if (!own) {
-        return -ENOMEM;
-    }
-    spin_lock_init(&own->lock, "fs->lock");
-    if (was->cwd_long) {
-        own->cwd_long = kmalloc(k_strlen(was->cwd_long) + 1);
-        if (!own->cwd_long) {
-            kfree(own);
-            return -ENOMEM;
-        }
-        k_memcpy(own->cwd_long, was->cwd_long, k_strlen(was->cwd_long) + 1);
-    }
-    k_memcpy(own->cwd, was->cwd, sizeof(own->cwd));
-    own->refs = 1;
-    own->umask = was->umask;
-    vfs_dirs_copy(own, was);
-    fs_put(fs_exchange(current_proc, own), 0);
-    return 0;
+    return was->refs == 1 ? 0 : fs_own(current_proc, was);
 }
 
 /**
@@ -3127,24 +3148,25 @@ static struct mm *fork_mm(struct mm *mm, uint32_t flags)
 
 /**
  * Give `child` the directories and umask of `parent`: the same record under
- * CLONE_FS, and otherwise a copy, with holds of its own on the working
- * directory's mount and on the root. 0; -EAGAIN for CLONE_FS while a
- * thread without root that shares the record is in an exec that applies
- * set-id bits (`exec_ids`), as Linux's `copy_fs` fails during such an exec;
- * or -ENOMEM.
+ * CLONE_FS, whose count the child's record has already, and otherwise a copy
+ * (`fs_own`). 0; -EAGAIN for CLONE_FS while a thread without root that shares
+ * the record is in an exec that applies set-id bits (`exec_ids`), as Linux's
+ * `copy_fs` fails during such an exec; or -ENOMEM. The exec counts the sharers
+ * and holds CLONE_FS off in one hold of the lock (`exec_fs_hold`), so either it
+ * has seen this child's count or the child sees its hold here.
  */
 static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
 {
-    if (flags & CLONE_FS) {
-        if (parent->fs->in_exec != 0) {
-            return -EAGAIN;
-        }
-        return 0;
+    uint32_t held;
+    int busy;
+
+    if (!(flags & CLONE_FS)) {
+        return fs_own(child, parent->fs);
     }
-    child->fs->umask = parent->fs->umask;
-    vfs_cwd_set(child, parent->fs->cwd_mnt, parent->fs->cwd_node);
-    vfs_root_copy(child, parent->fs);
-    return proc_cwd_copy(child, parent) != 0 ? -ENOMEM : 0;
+    held = spin_lock_irqsave(&parent->fs->lock);
+    busy = parent->fs->in_exec != 0;
+    spin_unlock_irqrestore(&parent->fs->lock, held);
+    return busy ? -EAGAIN : 0;
 }
 
 /**

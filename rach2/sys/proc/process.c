@@ -1333,10 +1333,10 @@ static int process_parts(process_t *p, const process_t *parent, int thread, int 
     if (parent && share_fs) {
         ref_get(&parent->fs->refs);
         p->fs = parent->fs;
-    } else {
+    } else if (!parent) {
         p->fs = fs_new();
     }
-    return p->tg && p->cred && p->fs ? 0 : -ENOMEM;
+    return p->tg && p->cred && (p->fs || parent) ? 0 : -ENOMEM;
 }
 
 /** Give the standalone record `p` a table of descriptors with stdio: 0 or
@@ -1355,8 +1355,9 @@ static int process_stdio(process_t *p)
  * thread and share_fs reuse the parent's group and credentials, and its
  * directories, and are ignored without a parent; a child that is no thread
  * has a copy of the credentials, as Linux's copy_creds makes one, and a
- * standalone record the kernel's. The child has no files yet; a standalone
- * record has stdio. NULL on allocation failure, with no record published. The
+ * standalone record the kernel's. The child has no files yet, and no
+ * directories unless it shares them (`fork_fs`); a standalone record has
+ * stdio. NULL on allocation failure, with no record published. The
  * pid is `pid_next`'s, and when
  * every id is in use the result is NULL with `*error` -EAGAIN; any other
  * failure sets it to -ENOMEM. fork gives the child the parent's session

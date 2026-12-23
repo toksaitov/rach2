@@ -558,11 +558,6 @@ int proc_cwd_set(struct process *p, const char *path)
     return fs_cwd_set(p->fs, path);
 }
 
-int proc_cwd_copy(struct process *to, const struct process *from)
-{
-    return proc_cwd_set(to, proc_cwd(from));
-}
-
 void path_bufs_free(struct process *p)
 {
     int i;

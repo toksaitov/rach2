@@ -12326,14 +12326,6 @@ void vfs_root_name(struct fs_struct *fs, const char *name)
     vfs_text_free(was);
 }
 
-void vfs_root_copy(struct process *p, const struct fs_struct *from)
-{
-    const char *name = from->root_name ? vfs_text_copy(from->root_name) : NULL;
-
-    vfs_root_set(p, from->root_mnt, from->root_node);
-    vfs_root_name(p->fs, name);
-}
-
 /** Take one more hold on the directory `node` of `mnt`, for another
  * `fs_struct`; a NULL `mnt` holds nothing. */
 static void hold_copy(struct vfs_mount *mnt, void *node)
@@ -12346,15 +12338,73 @@ static void hold_copy(struct vfs_mount *mnt, void *node)
     }
 }
 
-void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from)
+/** Whether the directory of `mnt` in a `fs_struct` is copied under the big
+ * lock alone: its type counts its nodes' holds under that lock, or, as KRFFS,
+ * counts none, and `rmdir` asks the records under it. */
+static int dir_big(const struct vfs_mount *mnt)
 {
-    hold_copy(from->cwd_mnt, from->cwd_node);
-    to->cwd_mnt = from->cwd_mnt;
-    to->cwd_node = from->cwd_node;
-    hold_copy(from->root_mnt, from->root_node);
-    to->root_mnt = from->root_mnt;
-    to->root_node = from->root_node;
-    to->root_name = from->root_name ? vfs_text_copy(from->root_name) : NULL;
+    return mnt != NULL && !vfs_mount_base(mnt)->type->reads_unlocked;
+}
+
+/** The bytes of `s` with its end, or 0 for NULL. */
+static uint32_t text_size(const char *s)
+{
+    return s ? (uint32_t)k_strlen(s) + 1 : 0;
+}
+
+int vfs_dirs_copy(struct fs_struct *to, struct fs_struct *from)
+{
+    uint32_t path_room = 0, name_room = 0, path, name, moves, flags;
+    char *text = NULL, *root = NULL;
+    int rc = 0;
+
+    for (;;) {
+        flags = spin_lock_irqsave(&from->lock);
+        path = text_size(from->cwd_long);
+        name = text_size(from->root_name);
+        if (path <= path_room && name <= name_room) {
+            break;
+        }
+        spin_unlock_irqrestore(&from->lock, flags);
+        kfree(text);
+        kfree(root);
+        path_room = path;
+        name_room = name;
+        text = path ? kmalloc(path) : NULL;
+        root = name ? kmalloc(name) : NULL;
+        if ((path && !text) || (name && !root)) {
+            kfree(text);
+            kfree(root);
+            return -ENOMEM;
+        }
+    }
+    if (!bkl_held() && (dir_big(from->cwd_mnt) || dir_big(from->root_mnt) ||
+                        !walk_count_read(&from->dirs, &moves))) {
+        rc = -EAGAIN;
+    } else {
+        hold_copy(from->cwd_mnt, from->cwd_node);
+        hold_copy(from->root_mnt, from->root_node);
+        to->cwd_mnt = from->cwd_mnt;
+        to->cwd_node = from->cwd_node;
+        to->root_mnt = from->root_mnt;
+        to->root_node = from->root_node;
+        to->umask = from->umask;
+        k_memcpy(to->cwd, from->cwd, sizeof(to->cwd));
+        if (path) {
+            k_memcpy(text, from->cwd_long, path);
+            to->cwd_long = text;
+            text = NULL;
+        }
+        if (name) {
+            k_memcpy(root, from->root_name, name);
+            to->root_name = root;
+            root = NULL;
+        }
+    }
+    spin_unlock_irqrestore(&from->lock, flags);
+    kfree(text);
+    kfree(root);
+    return rc;
 }
 
 void vfs_dirs_put(struct fs_struct *fs)
