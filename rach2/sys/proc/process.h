@@ -615,6 +615,10 @@ struct process {
      * batch, as Linux's per-processor stock of charged pages; the thread's
      * own charges alone change it. */
     uint32_t memcg_stock;
+    /* The memory controller's record of the thread's cgroup, which the
+     * thread's own charges read under the controller's lock and a move to
+     * another group replaces under it; NULL for the root's. */
+    struct memcg *memcg;
     /* The memory group the thread reclaims for (`mem_reclaim_in`), whose
      * frames alone its scans may take, or NULL. */
     const struct mem_target *reclaim_for;
