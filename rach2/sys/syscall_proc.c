@@ -2445,6 +2445,19 @@ static int32_t exec_one_thread(void)
 }
 
 /**
+ * Whether the program of `s` was to gain rights (`exec_gain`) and the caller
+ * has no_new_privs since: another thread of the process gave it that with a
+ * filter of its own (seccomp(2), SECCOMP_FILTER_FLAG_TSYNC) while the image was
+ * built, and the program must not have its rights under such a filter. Asked
+ * once `exec_one_thread` has ended the other threads, so that no filter can
+ * follow. Linux makes that seccomp wait for the exec, by cred_guard_mutex.
+ */
+static int exec_gain_lost(const struct exec_state *s)
+{
+    return s->fs_held != NULL && current_proc->no_new_privs;
+}
+
+/**
  * Set aside for a caller that shares its descriptor table the storage of
  * the table of its own the new image gets, which `exec_files` fills at the
  * commit, so that the allocation fails while the exec can still return.
@@ -2877,6 +2890,9 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     }
     if (rc == 0) {
         rc = exec_one_thread();
+    }
+    if (rc == 0 && exec_gain_lost(s)) {
+        rc = -EAGAIN;
     }
     if (rc == 0) {
         rc = exec_files_fit(s);

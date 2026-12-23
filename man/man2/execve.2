@@ -1,4 +1,4 @@
-.Dd December 16, 2026
+.Dd December 23, 2026
 .Dt EXECVE 2
 .Os
 .Sh NAME
@@ -288,6 +288,16 @@ an attach wait for the exec to end, and refuses
 during any
 .Fn execve
 of a thread whose directories no other process shares.
+Another thread of the caller's process may give the caller no_new_privs and a
+filter with
+.Dv SECCOMP_FILTER_FLAG_TSYNC
+.Pq Xr seccomp 2
+once the call has chosen the IDs.
+The call then fails with
+.Er EAGAIN
+after the other threads have ended; Linux makes that
+.Fn seccomp
+wait for the exec instead.
 Script execution applies neither the script's nor the interpreter's
 set-ID bits.
 Real IDs are unchanged; saved IDs become the resulting effective IDs.
@@ -700,6 +710,8 @@ another thread's
 is waiting for the process's other threads to end; the caller has
 .Dv SIGKILL
 pending and ends before it returns to user mode.
+Or another thread gave the caller no_new_privs while a program that gains
+rights was loaded.
 .It Bq Er EBADF
 .Fn execveat
 was given a relative
