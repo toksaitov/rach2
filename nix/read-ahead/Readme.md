@@ -47,4 +47,5 @@ A program is added by its list, made in the same way under the name of its menu 
 * IDEA's list ends at the window of JetBrains' User Agreement, which the study's account had not accepted. What IDEA reads to open a project is in no list.
 * Steam's own client, which it downloads into the home directory, is in no list: the lists name no file of an account.
 * The lists were made with software drawing. A program that starts on a GPU reads that GPU's driver besides.
+* A program that keeps the disk moving, such as a download, holds the reading off. Beside one that wrote 2 MiB each half second the two minutes were enough for some 500 MiB, the list of Firefox and most of that of Chromium. What is left unread the first start reads itself, as it does without the reading.
 * The reading does not begin at the login window, since a machine where nobody logs in has no use for it.
