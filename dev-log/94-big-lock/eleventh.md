@@ -12,7 +12,7 @@ The eleventh system is a kernel alone, over the tenth, 3fb7b9877 ([tenth.md](ten
 | `later/first-repairs` a30f05c8a: `setgroups` waits for the group map, and `kill` finds a process beside another thread's `execve` | 03:33, with the second repair below |
 | One sentence in `nix/Readme.md`, 24a580b5a, which gives the system a path of its own | |
 
-The one walk ([one-walk.md](one-walk.md)) waits for the version after.
+The one walk ([one-walk.md](one-walk.md)) is in the version after ([twelfth.md](twelfth.md)).
 
 ## A holder of `exec_update_lock` waits for nothing
 
@@ -60,7 +60,7 @@ a30f05c8a tells the two apart by `exit_begun`, which every thread sets as it end
 
 ## `ENOMEM` from `clone` on a small guest
 
-For the later list; the tenth has it too. `early-tid.c` alone on a guest of 512 MiB often ends after 1 to 3 s with `ENOMEM`, with 277 MB of memory free. It then makes some 22,000 threads a second. The records and stacks of ended threads wait for a grace period, 4,582 of them in the run that was measured, and they fill the heap's region of 256 MiB. All were back 20 ms later, and nothing leaks. The region is an eighth of memory above 2 GiB, so a PC of 16 GiB has eight times the room. Linux's allocator waits where this heap answers at once.
+The tenth has it too, and the version after repairs it ([twelfth.md](twelfth.md)). `early-tid.c` alone on a guest of 512 MiB often ends after 1 to 3 s with `ENOMEM`, with 277 MB of memory free. It then makes some 22,000 threads a second. The records and stacks of ended threads wait for a grace period, 4,582 of them in the run that was measured, and they fill the heap's region of 256 MiB. All were back 20 ms later, and nothing leaks. The region is an eighth of memory above 2 GiB, so a PC of 16 GiB has eight times the room. Linux's allocator waits where this heap answers at once.
 
 ## Checked
 
