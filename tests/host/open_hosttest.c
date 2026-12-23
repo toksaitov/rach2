@@ -3297,6 +3297,21 @@ int vfs_node_path(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
     return -ENOENT;
 }
 
+/** No row names a file by a descriptor's directory without the big lock. */
+int vfs_node_path_unlocked(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
+{
+    return vfs_node_path(mnt, at, out, cap);
+}
+
+/** No row's process has a root of its own. */
+int vfs_root_path_unlocked(char *out, uint32_t cap)
+{
+    (void)out;
+    (void)cap;
+    check(0, "unexpected root path");
+    return -1;
+}
+
 /** Count an operation on the device row's mount; fail any other row, which
  * enters no process's root. */
 int vfs_enter(struct vfs_mount *mnt)
