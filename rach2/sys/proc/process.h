@@ -1529,6 +1529,15 @@ void proc_ref_get(process_t *p);
  * has ended. Any context but an NMI, under any lock. */
 void proc_ref_put(process_t *p);
 
+/** Wait, before a fork takes memory, until the ended records that wait for
+ * their grace period hold less than a quarter of the heap. A program that
+ * starts and ends threads faster than one thread frees them would otherwise
+ * fill the heap with their stacks, and every allocation, its own next clone
+ * among them, would fail while most of memory is free; Linux's allocator
+ * sleeps there, and this heap never does. No signal ends the wait, which lasts
+ * a few grace periods. The caller holds no spinlock. */
+void proc_ended_wait(void);
+
 /**
  * Whether the thread `t` no longer has its id: no record, or a free one.
  * A thread that ends, does not lead its process and is not traced lets its
