@@ -1462,10 +1462,12 @@ static void async_fsync_rows(void)
     async_fsync_links_row();
 }
 
-/* The second of two links that cross (`async_links_crossed_row`): its file,
- * the directory that takes the name, and its result, 1 until it has run. */
+/* The second of two operations that cross (`async_links_crossed_row`,
+ * `kept_crossed_row`): its file, its directory, and its result, 1 until it
+ * has run; and the inode of the first's directory. */
 static struct {
     void *file, *dir;
+    uint32_t first;
     int rc;
 } crossed;
 

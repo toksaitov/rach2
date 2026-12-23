@@ -1988,7 +1988,8 @@ static int removal_keep(struct ext2_mount *em, const struct ext2_node *d, uint64
 }
 
 /** Note that the removal `removal_keep` recorded for directory `d` is in the
- * cache, or has failed. */
+ * cache, or has failed. A removal on another processor may have stored a later
+ * mark for the mount, which stays, as in `link_note`. */
 static void removal_kept(struct ext2_mount *em, const struct ext2_node *d)
 {
     uint64_t at = bcache_marks();
@@ -1998,7 +1999,9 @@ static void removal_kept(struct ext2_mount *em, const struct ext2_node *d)
     if (e) {
         e->cut_at = at;
     }
-    em->removed_at = at;
+    if (at > em->removed_at) {
+        em->removed_at = at;
+    }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
 
