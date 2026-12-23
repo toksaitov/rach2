@@ -1,6 +1,6 @@
 # Fix-up 2026-12-24-thirteenth
 
-The thirteenth install of the fix-up of release 5abdd7f231 brings a kernel alone. A file copied with `cp` is whole on the disk before its source is removed, also when its name went out ahead of its last bytes. Files below an overlay, where Steam starts its programs, are read from memory. The calls on signals, ids and limits, and the network's netlink sockets, take no big lock. It follows the twelfth install, 98295ec1a. Times are UTC+6 on 24 December 2026.
+The thirteenth install of the fix-up of release 5abdd7f231 brings a kernel alone. A file copied with `cp` is whole on the disk before its source is removed, also when its name went out ahead of its last bytes. Files below an overlay, where Steam starts its programs, are read from memory. The calls on signals, ids and limits, and the network's netlink sockets, take no big lock. It follows the [twelfth install](2026-12-24-twelfth.md). Times are UTC+6 on 24 December 2026.
 
 ## Commits and digests
 
@@ -67,7 +67,7 @@ A second reader read each part, by the comments of 24 December on #6899, #6897, 
 |---|---|
 | `later/twelfth-closed-bytes`, `0aa9d06ea` | loop v, 04:33, whose moved line `0610df846` loop d read, 04:47 |
 | `later/overlay-join`, `715e12591` | loop m, whose two repairs loop s read, 04:22 |
-| `later/unix-calls`, `c47c26293` | loop a, 04:28 |
+| `later/unix-calls`, `c47c26293` | loops m and a, 04:28 |
 | `later/signals`, `958060fe0` | loop s, 04:55 |
 | `later/net-join-ports`, `e331319e6`, and the join of the signals, `029423934` | the manager, 05:11 |
 
@@ -77,7 +77,7 @@ A second reader read each part, by the comments of 24 December on #6899, #6897, 
 * The 19 power cuts of the installation, by the owner's order.
 * `try` and `untry` with these values.
 
-What the [eleventh install](2026-12-24-eleventh.md) and the twelfth owed is still owed.
+What the [twelfth install](2026-12-24-twelfth.md) owed is still owed.
 
 ## Found and not repaired here
 

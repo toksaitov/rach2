@@ -449,7 +449,7 @@ On 2026-12-24 `run.sh` ran once in the UEFI guest, from the tenth install's end,
 
 ## The twelfth install
 
-Task 6921 built the system of 98295ec1a, the closed head of `later/twelfth`, with the eleventh install as what it replaces. The LENOVO runs it since 04:49 on 24 December 2026 (UTC+6). Its changes are the kernel's alone. A line of `mk/host-fixtures.mk`, which is among the sources of the RDP server, gives the server and the system paths of their own; the server's files are the same.
+Task 6921 built the system of 98295ec1a, the closed head of `later/twelfth`, with the eleventh install as what it replaces. The LENOVO ran it from 04:49 on 24 December 2026 (UTC+6) until the thirteenth; the record is [2026-12-24-twelfth.md](../fixups/2026-12-24-twelfth.md). Its changes are the kernel's alone. A line of `mk/host-fixtures.mk`, which is among the sources of the RDP server, gives the server and the system paths of their own; the server's files are the same.
 
 | | |
 |---|---|
