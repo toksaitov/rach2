@@ -61,8 +61,10 @@ static struct pid_index *volatile pid_index;
 
 /* Odd while a writer moves records of the pid index from one chain to
  * another, by a growth or an exchange of ids, and counted up at the start
- * and at the end of each: a lookup without a lock that finds nothing while
- * it was odd, or that sees it changed, walks again. */
+ * and at the end of each: a lookup without a lock begins once it is even, and
+ * walks again when it found nothing and the count has changed
+ * (`pid_walk_begin`, `pid_walk_again`). A writer looks nothing up between the
+ * two. */
 static volatile uint32_t pid_seq;
 
 /* The list lock (process.h). */
@@ -1189,22 +1191,24 @@ static int32_t pid_next(uint32_t *pid)
  * starts, takes the next free pid here, as nothing finds a kernel thread by
  * its pid. `alloc_process` skips any pid that is still live, so a self-test's
  * record that outlived its test would push init to the next free number and
- * not collide with it.
+ * not collide with it. The new number is chosen before the move begins, since
+ * the choice looks records up (`pid_walk_begin`).
  */
 void proc_reclaim_boot_pids(void)
 {
-    uint32_t flags = tasklist_write_lock();
+    uint32_t pid, flags = tasklist_write_lock();
     process_t *p = get_process(1);
 
     if (p && p->tgid == 1 && !p->page_dir && !p->space_root) {
+        next_pid = 2;
+        if (pid_next(&pid) != 0) {
+            k_panic("process: no pid for a boot thread that holds pid 1");
+        }
         pid_move();
         pid_order_del(&init_pidns, p);
         pid_remove(p);
         group_remove(p);
-        next_pid = 2;
-        if (pid_next(&p->pid) != 0) {
-            k_panic("process: no pid for a boot thread that holds pid 1");
-        }
+        p->pid = pid;
         p->tgid = p->pid;
         p->sid = p->pid;
         p->pgid = p->pid;
@@ -1699,21 +1703,21 @@ void proc_thread_fold(process_t *t)
     ptimer_times_unlock(irq);
 }
 
-process_t *get_process(uint32_t pid)
+uint32_t pid_walk_begin(void)
 {
-    process_t *p;
+    uint32_t mark;
 
-    lockdep_assert_rcu_or_held(&tasklist_lock, INDEX_CALLER);
-    if (!pid_capacity) {
-        return NULL;
-    }
-    for (p = pid_table[pid & (pid_capacity - 1)]; p; p = p->pid_next) {
-        work_count[0]++;
-        if (p->pid == pid) {
-            return p;
-        }
-    }
-    return NULL;
+    do {
+        mark = pid_seq;
+    } while ((mark & 1u) != 0);
+    k_barrier();
+    return mark;
+}
+
+int pid_walk_again(uint32_t mark)
+{
+    k_barrier();
+    return pid_seq != mark;
 }
 
 /**
@@ -1723,34 +1727,37 @@ process_t *get_process(uint32_t pid)
  * its old chain, and the record stays in the heap until the walk's read
  * section ends (`proc_ref_put`). A growth or an exchange of ids moves
  * records between chains, which may take a walk off the chain it began on;
- * it marks `pid_seq`, and a walk that found nothing then walks again. A
- * record found is taken only while its count is above 0, as Linux's
- * get_task_struct is taken only on a task still in the pid's list.
+ * it marks `pid_seq`, and a walk that found nothing then walks again.
  */
-process_t *get_process_ref(uint32_t pid)
+process_t *get_process(uint32_t pid)
 {
     const struct pid_index *index;
     process_t *p;
-    uint32_t seq;
+    uint32_t mark;
 
-    rcu_read_lock();
-    for (;;) {
-        seq = pid_seq;
-        k_barrier();
+    lockdep_assert_rcu_or_held(&tasklist_lock, INDEX_CALLER);
+    do {
+        mark = pid_walk_begin();
         index = pid_index;
-        p = NULL;
-        if (index != NULL && (seq & 1u) == 0) {
-            for (p = index->pid[pid & (index->capacity - 1)]; p != NULL; p = p->pid_next) {
-                if (p->pid == pid) {
-                    break;
-                }
+        p = index != NULL ? index->pid[pid & (index->capacity - 1)] : NULL;
+        for (; p != NULL; p = p->pid_next) {
+            work_count[0]++;
+            if (p->pid == pid) {
+                return p;
             }
         }
-        k_barrier();
-        if (p != NULL || ((seq & 1u) == 0 && seq == pid_seq)) {
-            break;
-        }
-    }
+    } while (pid_walk_again(mark));
+    return NULL;
+}
+
+/** A record found is taken only while its count is above 0, as Linux's
+ * get_task_struct is taken only on a task still in the pid's list. */
+process_t *get_process_ref(uint32_t pid)
+{
+    process_t *p;
+
+    rcu_read_lock();
+    p = get_process(pid);
     if (p != NULL && !ref_get_live(&p->refs)) {
         p = NULL;
     }
