@@ -699,6 +699,14 @@ void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
 }
 
 /** Nothing: the test keeps no reverse map. */
+void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
+}
+
+/** Nothing: the test keeps no reverse map. */
 void rmap_move(struct page_dir *dir, uintptr_t from, uintptr_t to, uintptr_t phys)
 {
     (void)dir;

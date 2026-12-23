@@ -2214,11 +2214,6 @@ static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int 
     }
 }
 
-void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e)
-{
-    rmap_entry(dir, va, e, 0, RMAP_ANON);
-}
-
 /* What `take_file_entry` takes. */
 #define TAKE_CLEAN  0 /* `paging_take_clean`'s */
 #define TAKE_DISK   1 /* `paging_take_disk`'s */
@@ -5994,6 +5989,58 @@ uint32_t frame_unref(uintptr_t phys)
     return left;
 }
 
+/** Take out the records of the `n` entries `m` of `dir`, at most RMAP_RUN,
+ * and then drop the reference each held on its frame. */
+static void entries_gone(page_dir_t *dir, const struct rmap_old *m, uint32_t n)
+{
+    uint32_t i, flags;
+
+    if (n == 0) {
+        return;
+    }
+    rmap_remove_run(dir, m, n);
+    flags = spin_lock_irqsave(&frame_lock);
+    for (i = 0; i < n; i++) {
+        (void)frame_unref_locked(m[i].phys);
+    }
+    spin_unlock_irqrestore(&frame_lock, flags);
+}
+
+int paging_free_table(page_dir_t *dir, uintptr_t phys, pte_t *table, uintptr_t va)
+{
+    struct rmap_old gone[RMAP_RUN];
+    uint32_t i, n = 0;
+    int changed = 0;
+
+    for (i = 0; i < MMU_TABLE_ENTRIES; i++) {
+        pte_t pte = table[i];
+
+        if (pte == 0) {
+            continue;
+        }
+        if (PTE_IS_SWAP(pte)) {
+            swap_entry_free(pte);
+            table[i] = 0;
+            continue;
+        }
+        if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE))) {
+            continue;
+        }
+        table[i] = 0;
+        changed = 1;
+        if (PTE_ADDR(pte) != 0 && PTE_ADDR(pte) != phys) {
+            gone[n].va = va + (uintptr_t)i * PAGE_SIZE;
+            gone[n].phys = PTE_ADDR(pte);
+            if (++n == RMAP_RUN) {
+                entries_gone(dir, gone, n);
+                n = 0;
+            }
+        }
+    }
+    entries_gone(dir, gone, n);
+    return changed;
+}
+
 /** `map_user_frame`, whose frame joins the page list `list` (rmap.h), or
  * no list and no record for -1, with its first mapping. */
 static int map_user_frame_on(page_dir_t *dir, uintptr_t virt, uintptr_t phys, pte_t flags, int kind,
@@ -7024,90 +7071,146 @@ static pte_t fork_protect(pte_t *e)
     return pte;
 }
 
+/* The pages of one leaf table that a fork gives the child, whose references,
+ * records and counts are taken a run at a time (`fork_run_take`), as Linux's
+ * copy_present_ptes takes those of a large folio's pages together. */
+struct fork_run {
+    page_dir_t *dir; /* the child's */
+    pte_t *table;    /* its leaf table for the span, NULL until a page needs it */
+    uint32_t pages, maps;
+    uintptr_t phys[RMAP_RUN];
+    struct rmap_new map[RMAP_RUN];
+    long resident[MM_RSS_KINDS];
+    long swapped;
+};
+
+/** Take the references and the records of the pages of `f` whose entries the
+ * child has by now, and empty the run. */
+static void fork_run_take(struct fork_run *f)
+{
+    frame_ref_some(f->phys, (1u << f->pages) - 1u);
+    rmap_add_run(f->dir, f->map, f->maps);
+    f->pages = f->maps = 0;
+}
+
+/** Begin a leaf table of the child, with nothing given yet. */
+static void fork_run_begin(struct fork_run *f)
+{
+    f->table = NULL;
+    f->pages = f->maps = 0;
+    f->resident[MM_RSS_ANON] = f->resident[MM_RSS_FILE] = f->resident[MM_RSS_SHMEM] = 0;
+    f->swapped = 0;
+}
+
+/** End a leaf table: what the run still holds is taken, and the child's
+ * counts take the table's pages at once, as Linux's add_mm_rss_vec does. */
+static void fork_run_end(struct fork_run *f)
+{
+    fork_run_take(f);
+    mm_resident_add(f->dir, f->resident);
+    mm_swap_add(f->dir, f->swapped);
+}
+
 /**
- * Give the child's directory `child_dir` the page of the parent, the
- * directory in use, whose entry is `*e`, at `va` in the parent's region
- * `r`, as `paging_fork_copy` describes: 0, or -1 with no memory for a table
- * or a copy. The child's page counts as resident of the kind it has in the
- * parent, since the child's copy of the region maps the same file the same
- * way and its frame has the same mark, but for a private copy, which is
- * anonymous. A page is
- * given only when it is present, user or PROT_NONE, and names a frame
- * other than 0. A writable private page is made read-only and
- * copy-on-write in the parent too, so that the first write on either side
- * faults into `cow_fault`, before the child gets it, which takes the dirty
- * bit the entry had then (`fork_protect`). A private
- * page pinned for a device (`frame_pin`) stays the parent's as it is, and
- * the child gets a copy with the same rights, marked anonymous whatever
- * its source was, as Linux's copy_present_page makes a new anonymous page
- * of a page that may be pinned at fork: a write by the parent would
- * otherwise move the parent to a copy and leave the device with the frame
- * the child has. The child's entry starts with its accessed bit clear, as
- * Linux's copy_present_ptes makes it old, so that a scan of the page lists
- * finds a page the fork shares referenced through the parent's entry alone
- * and does not take it for one in use by two (lru.h). A
- * parent's page made read-only is added to the batch `b`, which the caller
- * flushes.
+ * The child's entry for `va`, empty, its leaf table made with the first; NULL
+ * with no memory for the table. No huge page of the child is there: the walk
+ * comes to each page once, and makes a page huge only behind it.
  */
-static int fork_copy_page(struct flush_batch *b, page_dir_t *child_dir, pte_t *e, uintptr_t va,
+static pte_t *fork_entry(struct fork_run *f, uintptr_t va)
+{
+    if (!f->table) {
+        f->table = mmu_user_table(f->dir, va, 1);
+    }
+    return f->table ? &f->table[MMU_INDEX(va)] : NULL;
+}
+
+/** Give the child the entry `now` at `*to` for the page `m`, a page of the
+ * kind `kind`, whose record joins the list `m` names, or no list for one
+ * below 0 (`rmap_list`). */
+static void fork_give(struct fork_run *f, pte_t *to, pte_t now, int kind, const struct rmap_new *m)
+{
+    *to = now;
+    f->phys[f->pages++] = m->phys;
+    if (m->list >= 0 && rmap_frame(now)) {
+        f->map[f->maps++] = *m;
+    }
+    f->resident[kind] += pte_resident(now);
+    if (f->pages == RMAP_RUN) {
+        fork_run_take(f);
+    }
+}
+
+/**
+ * Give the child of `f` the page of the parent, the directory in use, whose
+ * entry is `*e`, at `va` in the parent's region `r`, as `paging_fork_copy`
+ * describes: 0, or -1 with no memory for a table or a copy. The child's page
+ * counts as resident of the kind it has in the parent, since the child's copy
+ * of the region maps the same file the same way and its frame has the same
+ * mark, but for a private copy, which is anonymous. A page is given only when
+ * it is present, user or PROT_NONE, and names a frame other than 0. A writable
+ * private page is made read-only and copy-on-write in the parent too, so that
+ * the first write on either side faults into `cow_fault`, before the child gets
+ * it, which takes the dirty bit the entry had then (`fork_protect`). A private
+ * page pinned for a device (`frame_pin`) stays the parent's as it is, and the
+ * child gets a copy with the same rights, marked anonymous whatever its source
+ * was, as Linux's copy_present_page makes a new anonymous page of a page that
+ * may be pinned at fork: a write by the parent would otherwise move the parent
+ * to a copy and leave the device with the frame the child has. The child's
+ * entry starts with its accessed bit clear, as Linux's copy_present_ptes makes
+ * it old, so that a scan of the page lists finds a page the fork shares
+ * referenced through the parent's entry alone and does not take it for one in
+ * use by two (lru.h). A parent's page made read-only is added to the batch `b`,
+ * which the caller flushes.
+ */
+static int fork_copy_page(struct flush_batch *b, struct fork_run *f, pte_t *e, uintptr_t va,
                           const vma_t *r)
 {
     pte_t pte = *e;
     pte_t child = pte & (pte_t)PTE_FLAGS & ~(pte_t)PTE_ACCESSED;
-    uintptr_t parent_phys = PTE_ADDR(pte);
-    uintptr_t copy;
-    vm_type_t type = r->type;
-    int kind, list;
+    uintptr_t phys = PTE_ADDR(pte), copy;
+    struct rmap_new page;
+    pte_t *to;
+    int kind;
 
+    if (!PTE_IS_SWAP(pte) && (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE)) || phys == 0)) {
+        return 0;
+    }
+    to = fork_entry(f, va);
+    if (!to) {
+        return -1;
+    }
     if (PTE_IS_SWAP(pte)) {
-        pte_t *table = mmu_user_table(child_dir, va, 1);
-
-        if (!table || swap_dup(pte) != 0) {
+        if (swap_dup(pte) != 0) {
             return -1;
         }
-        table[MMU_INDEX(va)] = pte;
-        mm_swap_add(child_dir, 1);
+        *to = pte;
+        f->swapped++;
         return 0;
     }
-    if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE)) || parent_phys == 0) {
-        return 0;
-    }
-    kind = rss_kind(r, parent_phys);
-    if (type != VM_SHARED && frame_pinned(parent_phys)) {
+    if (r->type != VM_SHARED && frame_pinned(phys)) {
         copy = alloc_user_frame();
         if (copy == 0) {
             return -1;
         }
         frame_make_anon(copy);
-        if (paging_copy_frame(copy, parent_phys) != 0 ||
-            map_user_frame(child_dir, va, copy, child, MM_RSS_ANON) != 0) {
+        if (paging_copy_frame(copy, phys) != 0 ||
+            map_user_frame(f->dir, va, copy, child, MM_RSS_ANON) != 0) {
             free_frame(copy);
             return -1;
         }
         return 0;
     }
-    list = rmap_list(r, parent_phys);
-    if (type == VM_SHARED) {
-        if (map_user_frame_on(child_dir, va, parent_phys, child, kind, list) != 0) {
-            return -1;
-        }
-        frame_ref(parent_phys);
-        return 0;
-    }
-    if (pte & PTE_W) {
+    kind = rss_kind(r, phys);
+    if (r->type != VM_SHARED && (pte & PTE_W)) {
         pte = fork_protect(e);
         batch_add(b, va);
-        if (map_user_frame_on(child_dir, va, parent_phys,
-                              PTE_P | PTE_U | PTE_COW |
-                                  (pte & (PTE_NOEXEC | PTE_PKEY | PTE_DIRTY)) |
-                                  (PTE_IS_ZERO(pte) ? PTE_ZEROFILL : 0),
-                              kind, list) != 0) {
-            return -1;
-        }
-    } else if (map_user_frame_on(child_dir, va, parent_phys, child, kind, list) != 0) {
-        return -1;
+        child = PTE_P | PTE_U | PTE_COW | (pte & (PTE_NOEXEC | PTE_PKEY | PTE_DIRTY)) |
+                (PTE_IS_ZERO(pte) ? PTE_ZEROFILL : 0);
     }
-    frame_ref(parent_phys);
+    page.va = va;
+    page.phys = phys;
+    page.list = rmap_list(r, phys);
+    fork_give(f, to, PTE_ADDR((pte_t)phys) | child, kind, &page);
     return 0;
 }
 
@@ -7159,11 +7262,13 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
     page_dir_t *parent_dir = from->dir;
     const vma_t *region;
     struct flush_batch b;
+    struct fork_run f;
     int depth = bkl_pause(), rc = 0;
 #if MMU_HUGE
     struct huge_chunk c;
 #endif
 
+    f.dir = child_dir;
     batch_start(&b, parent_dir);
     batch_late(&b, from);
     for (region = vm_first(&from->vm); region && rc == 0; region = vm_next(region)) {
@@ -7188,12 +7293,15 @@ int paging_fork_copy(struct mm *from, page_dir_t *child_dir)
             for (; va < stop && rc == 0; va = next) {
                 pte_t *table = user_span(parent_dir, va, stop, &next);
 
-                for (; table && va < next && rc == 0; va += PAGE_SIZE) {
-                    rc = fork_copy_page(&b, child_dir, &table[MMU_INDEX(va)], va, region);
+                if (!table) {
+                    continue;
                 }
-                if (table) {
-                    sched_give_way();
+                fork_run_begin(&f);
+                for (; va < next && rc == 0; va += PAGE_SIZE) {
+                    rc = fork_copy_page(&b, &f, &table[MMU_INDEX(va)], va, region);
                 }
+                fork_run_end(&f);
+                sched_give_way();
             }
 #if MMU_HUGE
             /* after a failure the parent's pages split ahead of the walk,

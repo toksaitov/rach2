@@ -1123,11 +1123,15 @@ void frame_unpin(uintptr_t phys);
 int frame_pinned(uintptr_t phys);
 
 /**
- * Tell the reverse map (rmap.h) that the user entry `e` of `dir` at `va`
- * is taken away, before the frame's reference is dropped: for a walk that
- * frees a space's pages outside paging.c (`free_user_pages`).
+ * Free the pages of `table`, the leaf table at `phys` of the dead space of
+ * `dir`, whose first entry maps `va`, for `free_user_pages`: each user page,
+ * one with no access (PROT_NONE) too, loses its entry, its record in the
+ * reverse map (rmap.h) and then its reference, a run of them at a time, and
+ * a swap entry gives its slot back (`swap_entry_free`). An entry that names
+ * frame 0 or the table itself is corrupt and is cleared without touching a
+ * frame. Returns whether a page went, whose translation the caller flushes.
  */
-void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e);
+int paging_free_table(page_dir_t *dir, uintptr_t phys, pte_t *table, uintptr_t va);
 
 struct mm;
 

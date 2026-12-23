@@ -21,7 +21,6 @@
 #include "../../panic.h"
 #include "../../mm/heap.h"
 #include "../../mm/paging.h"
-#include "../../mm/swap.h"
 #include "../../lib/kstring.h"
 #include "../../proc/sched.h"
 
@@ -728,22 +727,19 @@ static pte_t *entry_table(pte_t e)
 }
 
 /**
- * Only the lower half is walked. Each present user page loses its frame
- * reference and its entry; a PROT_NONE page counts, though it has no user
- * bit. A swap entry gives its slot back (`swap_entry_free`). An entry naming
- * frame 0 is corrupt and is cleared without touching a frame. No other
- * processor translates through `dir` (`smp_space_release`), so the pages are
- * flushed once, at the end. The walk gives way after each leaf table, 512
- * pages, as Linux's zap_pmd_range calls cond_resched after
- * each PMD entry (mm/memory.c:1740); `dir` is unreachable then (paging.h),
- * so the pointers into it stay valid. A 2 MiB page gives its directory
- * entry back to the table it keeps, whose entries hold the references, and
- * leaves the count of huge pages mapped (`paging_huge_mapped`). The
- * tables stay, for `free_page_directory`.
+ * Only the lower half is walked, and each leaf table's pages go as
+ * `paging_free_table` describes. No other processor translates through `dir`
+ * (`smp_space_release`), so the pages are flushed once, at the end. The walk
+ * gives way after each leaf table, 512 pages, as Linux's zap_pmd_range calls
+ * cond_resched after each PMD entry (mm/memory.c:1740); `dir` is unreachable
+ * then (paging.h), so the pointers into it stay valid. A 2 MiB page gives its
+ * directory entry back to the table it keeps, whose entries hold the
+ * references, and leaves the count of huge pages mapped (`paging_huge_mapped`).
+ * The tables stay, for `free_page_directory`.
  */
 void free_user_pages(page_dir_t *dir)
 {
-    uint32_t i4, i3, i2, i1;
+    uint32_t i4, i3, i2;
     int changed = 0;
 
     if (!dir) {
@@ -764,8 +760,6 @@ void free_user_pages(page_dir_t *dir)
             }
             pd = entry_table(pdpt[i3]);
             for (i2 = 0; i2 < MMU_TABLE_ENTRIES; i2++) {
-                pte_t *pt;
-
                 if (!(pd[i2] & PTE_P)) {
                     continue;
                 }
@@ -773,28 +767,9 @@ void free_user_pages(page_dir_t *dir)
                     paging_huge_mapped(pd[i2], -1);
                     pd[i2] = PTE_ADDR(pd[i2 + MMU_TABLE_ENTRIES]) | PTE_P | PTE_W | PTE_U;
                 }
-                pt = entry_table(pd[i2]);
-                for (i1 = 0; i1 < MMU_TABLE_ENTRIES; i1++) {
-                    pte_t pte = pt[i1];
-
-                    if (PTE_IS_SWAP(pte)) {
-                        swap_entry_free(pte);
-                        pt[i1] = 0;
-                        continue;
-                    }
-                    if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE))) {
-                        continue;
-                    }
-                    if (PTE_ADDR(pte) != 0) {
-                        paging_entry_gone(dir,
-                                          ((uintptr_t)i4 << 39) | ((uintptr_t)i3 << 30) |
-                                              ((uintptr_t)i2 << 21) | ((uintptr_t)i1 << 12),
-                                          pte);
-                        frame_unref(PTE_ADDR(pte));
-                    }
-                    pt[i1] = 0;
-                    changed = 1;
-                }
+                changed |= paging_free_table(dir, PTE_ADDR(pd[i2]), entry_table(pd[i2]),
+                                             ((uintptr_t)i4 << 39) | ((uintptr_t)i3 << 30) |
+                                                 ((uintptr_t)i2 << 21));
                 sched_give_way();
             }
         }
