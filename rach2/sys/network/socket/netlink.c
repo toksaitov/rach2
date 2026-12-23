@@ -2654,9 +2654,12 @@ static int32_t link_set_apply(const uint8_t *req, struct netdev *nd, const struc
     int32_t rc = 0;
 
     if (s->mac) {
+        uint32_t flags = net_lock();
+
         k_memcpy(nd->mac, s->mac, 6);
         nd->mac_set = 1;
         netdev_port_changed(nd);
+        net_unlock(flags);
     }
     if (s->mtu) {
         netdev_set_mtu(nd, get32(s->mtu));
