@@ -1024,7 +1024,7 @@ void vclock_tick(void)
 /**
  * The coarse clocks go to the tick's last edge, never to the base, which a
  * pass moves to the moment it runs, and an interrupt between ticks makes a
- * pass too (kernel.c's `timer_hr_pass`): at the base a coarse clock would
+ * pass too (kernel.c's `timer_queue_pass`): at the base a coarse clock would
  * read up to a tick past the tick count, and with the part of a tick the
  * NTP state's slew carries, past the next tick's edge. The edge is written
  * before the tick count shows, so that a reader that sees the count reads

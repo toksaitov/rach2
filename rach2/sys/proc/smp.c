@@ -327,14 +327,11 @@ struct bkl_tick_cpu {
 static struct bkl_tick_cpu bkl_ticks[NR_CPUS];
 static volatile uint32_t bkl_tick_gen;
 static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
-    "clock",         "account",     "wake",    "hda",         "block_lag",  "block_request",
-    "speaker",       "i915",        "vkms",    "vblank",      "usb",        "lock",
-    "signals",       "load",        "netdev",  "netconsole",  "ath9k",      "tcp",
-    "ip_frag",       "ip6",         "netlink", "ip_loop",     "input",      "platform",
-    "console",       "klog",        "rearm",   "nested",      "interrupt",  "stale",
-    "enter",         "slice_end",   "event",   "event_clock", "event_wake", "event_signals",
-    "event_service", "event_slice", "sched",   "count",       "vdso",       "gap",
-    "queue"};
+    "clock",  "account", "hda",    "block_lag", "block_request", "speaker", "i915",       "vkms",
+    "vblank", "usb",     "lock",   "signals",   "load",          "netdev",  "netconsole", "ath9k",
+    "tcp",    "ip_frag", "ip6",    "netlink",   "ip_loop",       "input",   "platform",   "console",
+    "klog",   "rearm",   "nested", "interrupt", "stale",         "enter",   "slice_end",  "service",
+    "sched",  "count",   "vdso",   "gap",       "queue"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32

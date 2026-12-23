@@ -359,6 +359,35 @@ static void timer_signals_post(void)
     ptimer_post_due();
 }
 
+/* Each processor's timer for an interrupt that somebody wants there and that
+ * the timer itself has no other work for: the signals that wait for the big
+ * lock, the watchdog of an idle processor and the timers of a virtual
+ * machine's processor. `at` is the time it waits for, 0 for none. Only its
+ * processor starts it, with interrupts off, so it is in no other tree. */
+static struct timer_wake {
+    struct hrtimer timer;
+    int64_t at;
+} timer_wakes[NR_CPUS];
+
+/** The function of such a timer: what is due is found by whoever asked. */
+static void timer_wake_event(struct hrtimer *timer)
+{
+    ((struct timer_wake *)(void *)timer)->at = 0;
+}
+
+void timer_wake_at(int64_t ns)
+{
+    uint32_t flags = kirq_save();
+    struct timer_wake *w = &timer_wakes[arch_cpu_id()];
+
+    if (w->at == 0 || ns < w->at) {
+        w->at = ns;
+        w->timer.fn = timer_wake_event;
+        hrtimer_start(&w->timer, ns);
+    }
+    kirq_restore(flags);
+}
+
 /** Have this processor's timer come again in a millisecond for the signals
  * that wait, since the big lock was not free: its tick may stop before the
  * next one. Interrupts are off. */
@@ -384,36 +413,17 @@ static void timer_signals_try(void)
 }
 
 /**
- * The pass of an interrupt between ticks that `timer_wake_at` asked for. The
- * clock's pass, which reads the reference counter three times, is made only
+ * The clock's pass, which reads the reference counter three times, is made only
  * when a tick may have gone by (`rtc_pass_due`), since between two edges it
- * counts nothing. The signals that wait are posted under the big lock, taken
- * by a try, as the tick takes it (`timer_lock_take`): when another processor
- * holds it, they retry on a one-millisecond event (`timer_signals_try`), so
- * that a holder elsewhere delays no tick here. Interrupts are off and no lock
- * is held.
+ * counts nothing. The timers' functions take only locks of their own, as those
+ * of Linux's hrtimer_interrupt do (kernel/time/hrtimer.c:1849, 1860). They may
+ * have left signals to post, SIGALRM or a POSIX timer's, which are posted under
+ * the big lock, taken by a try, as the tick takes it (`timer_lock_take`): when
+ * another processor holds it, they retry in a millisecond
+ * (`timer_signals_try`), so that a holder elsewhere delays no wake and no tick
+ * here. Or they have woken a thread that competes with the one this processor
+ * runs, whose slice then has an end (`sched_slice_rearm`).
  */
-void timer_hr_pass(void)
-{
-    uint64_t start = arch_cycles(), t;
-
-    timer_wake_hold();
-    if (rtc_pass_due()) {
-        timer_clock_try(0);
-    }
-    t = bkl_tick_charge(BKL_TICK_EVENT_CLOCK, start);
-    timer_signals_try();
-    t = bkl_tick_charge(BKL_TICK_EVENT_SIGNALS, t);
-    sched_slice_rearm();
-    (void)bkl_tick_charge(BKL_TICK_EVENT_SLICE, t);
-    timer_wake_release();
-    (void)bkl_tick_charge(BKL_TICK_EVENT, start);
-}
-
-/** A timer's function may have left a signal to post, a POSIX timer's, which a
- * try for the big lock posts (`timer_signals_try`), or woken a thread that
- * competes with the one this processor runs, whose slice then has an end
- * (`sched_slice_rearm`). */
 void timer_queue_pass(void)
 {
     if (timer_tick_shared() && rtc_pass_due()) {
@@ -733,7 +743,7 @@ static void timer_service_event(struct hrtimer *timer)
         spin_unlock(&service_lock);
         timer_service_install();
     }
-    (void)bkl_tick_charge(BKL_TICK_EVENT_SERVICE, start);
+    (void)bkl_tick_charge(BKL_TICK_SERVICE, start);
 }
 
 /** Start the timer for the time another processor gave; unrelated kicks leave
