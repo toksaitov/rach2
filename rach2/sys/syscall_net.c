@@ -323,11 +323,9 @@ static void raw_count_sent(const struct socket *sock, int r, const uint8_t *msg,
  * MSG_TRUNC has a receive on a datagram socket answer the datagram's whole
  * length, MSG_DONTWAIT (syscall_internal.h) does not wait, and MSG_WAITALL
  * has a stream receive wait until its buffers are full (`stream_readv`). */
-#define MSG_PEEK     0x2
-#define MSG_TRUNC    0x20
-#define MSG_WAITALL  0x100
-/* A send flag: an EPIPE posts no SIGPIPE (`sock_stream_sent`). */
-#define MSG_NOSIGNAL 0x4000
+#define MSG_PEEK    0x2
+#define MSG_TRUNC   0x20
+#define MSG_WAITALL 0x100
 
 #define IPPROTO_RAW 255
 
@@ -533,6 +531,7 @@ static int inet_endpoint_in(const struct socket *sock, uintptr_t ptr, int len, i
     uint8_t sa[SOCKADDR_MIN], ip[16];
     int scope, rc;
     uint16_t family;
+    uint32_t flags;
     if (len < SOCKADDR_MIN)
         return -EINVAL;
     if (copy_from_user(sa, (const void __user *)ptr, sizeof(sa)))
@@ -559,8 +558,11 @@ static int inet_endpoint_in(const struct socket *sock, uintptr_t ptr, int len, i
             addr->scope = (uint32_t)sock->mif6; /* IPV6_MULTICAST_IF */
         if (!addr->scope)
             return -EINVAL;
-        if (!socket_iface6(sock, (int)addr->scope))
-            return -ENODEV;
+        flags = net_enter();
+        rc = socket_iface6(sock, (int)addr->scope) ? 0 : -ENODEV;
+        net_leave(flags);
+        if (rc)
+            return rc;
     }
     *port = SC_BE16(sa + 2);
     return 0;
@@ -755,7 +757,9 @@ static int32_t do_socket(int domain, int type, int protocol)
         sock->ns = proc_netns(current_proc);
     }
     if (domain == AF_INET || domain == AF_INET6) {
+        bkl_enter(); /* the groups' members and references are the big lock's */
         socket_set_group(sock, cgroup_member(current_proc));
+        bkl_exit();
     }
     if (domain == AF_NETLINK) {
         int opened = netlink_open(sock, protocol);
@@ -842,6 +846,39 @@ static int32_t netlink_bind_user(struct socket *sock, uintptr_t sa_ptr, int addr
     return netlink_bind(sock, SC_LE32(nl + 4), SC_LE32(nl + 8));
 }
 
+/** `socket_ns_reaches` for a call without the big lock, under which a
+ * namespace ends and its interfaces change. A socket of the first namespace
+ * stays one and reaches any address. */
+static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
+{
+    uint32_t flags;
+    int reaches;
+
+    if (!socket_outside(sock)) {
+        return 1;
+    }
+    flags = net_enter();
+    reaches = socket_ns_reaches(sock, a, up);
+    net_leave(flags);
+    return reaches;
+}
+
+/** Whether `sock` may bind the address `ip`: any, or one its namespace has
+ * (`net_addr_local_in`). The caller need not have the big lock. */
+static int sock_may_bind(const struct socket *sock, net_addr_t ip)
+{
+    uint32_t flags;
+    int local;
+
+    if (net_addr_any(ip)) {
+        return 1;
+    }
+    flags = net_enter();
+    local = net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM);
+    net_leave(flags);
+    return local;
+}
+
 /**
  * Bind the TCP or UDP socket `sock` to the address `ip` and port `port`, as
  * `do_bind` describes: the address checked first, then the port's owner, a
@@ -868,7 +905,7 @@ static int32_t bind_inet(struct socket *sock, net_addr_t ip, uint16_t port)
 {
     int rc;
 
-    if (!net_addr_any(ip) && !net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM)) {
+    if (!sock_may_bind(sock, ip)) {
         return -EADDRNOTAVAIL;
     }
 
@@ -955,9 +992,8 @@ static int cut_off(const struct socket *s)
  * send or connect has fixed it already, -EADDRINUSE when another holds it.
  * The address is kept only once the identifier is taken.
  */
-static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
+static int32_t do_bind(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
 {
-    fd_entry_t *entry;
     uint8_t sa[SOCKADDR_MIN];
 
     if (addrlen < SOCKADDR_MIN) {
@@ -968,7 +1004,6 @@ static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
         return -EFAULT;
     }
 
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -1018,7 +1053,7 @@ static int32_t do_bind(int fd, uintptr_t sa_ptr, int addrlen)
         rc = inet_endpoint_in(entry->sock, sa_ptr, addrlen, 0, &addr, &port);
         if (rc)
             return rc;
-        if (!net_addr_any(addr) && !socket_ns_reaches(entry->sock, addr, 0))
+        if (!net_addr_any(addr) && !sock_reaches(entry->sock, addr, 0))
             return -EADDRNOTAVAIL;
         if (entry->sock->type == SOCK_RAW) {
             if (!net_addr_any(addr) && !net_addr_local(addr))
@@ -1588,19 +1623,83 @@ static int32_t netlink_addr_to_user(const uint8_t *nl, uintptr_t sa_ptr, uintptr
     return copy_to_user((void __user *)salen_ptr, &cap, sizeof(cap)) == 0 ? 0 : -EFAULT;
 }
 
-/** Post SIGPIPE after a TCP send's EPIPE (syscall_internal.h). */
-int32_t sock_stream_sent(int32_t rc, int post)
+/** The SIGPIPE of a stream send that failed with EPIPE: SI_USER, from the
+ * sender, to its thread, as Linux's sk_stream_error raises it. The signal state
+ * is the big lock's, which the caller need not have; it does not have the
+ * socket. */
+static void stream_sigpipe(void)
 {
     struct k_siginfo info;
 
-    if (rc == -EPIPE && post) {
-        k_memset(&info, 0, sizeof(info));
-        info.code = SI_USER;
-        info.pid = current_proc->tgid;
-        info.uid = current_proc->ruid;
-        signal_post_thread(current_proc, SIGPIPE, &info);
+    k_memset(&info, 0, sizeof(info));
+    info.code = SI_USER;
+    info.pid = current_proc->tgid;
+    info.uid = current_proc->ruid;
+    bkl_enter();
+    signal_post_thread(current_proc, SIGPIPE, &info);
+    bkl_exit();
+}
+
+/** A socket's type never changes. */
+int fd_is_stream(const fd_entry_t *e)
+{
+    return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops && e->sock->type == SOCK_STREAM;
+}
+
+/**
+ * The elements are sent in one hold of the socket, which is let go only in a
+ * wait for room or for the handshake, as Linux's tcp_sendmsg holds lock_sock
+ * across the whole vector (net/ipv4/tcp.c:1419-1428 in 6.18), so the bytes of
+ * two sends do not mix but at such a wait. SO_SNDTIMEO's time is taken once.
+ */
+int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags)
+{
+    struct socket *sock = entry->sock;
+    int nonblock =
+        (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
+    uint64_t deadline;
+    int32_t total = 0, rc = 0;
+    uint32_t i;
+
+    socket_lock(sock);
+    deadline = nonblock ? SOCK_TIMEO_NOW : socket_deadline(sock, 1);
+    for (i = 0; i < count; i++) {
+        int len = (int)iov[i].iov_len;
+
+        if (len == 0) {
+            continue;
+        }
+        rc = socket_tcp_send(sock, (const uint8_t __user *)iov[i].iov_base, len, deadline);
+        if (rc < 0) {
+            break;
+        }
+        total += rc;
+        if (rc < len) {
+            break;
+        }
+    }
+    if (total == 0 && rc == 0) {
+        rc = socket_tcp_send(sock, NULL, 0, deadline); /* the state alone answers */
+    }
+    socket_unlock(sock);
+    if (total > 0) {
+        return total;
+    }
+    if (rc == -EPIPE && !(flags & MSG_NOSIGNAL)) {
+        stream_sigpipe();
     }
     return rc;
+}
+
+/** Send the `len` bytes at the user's `buf_ptr` on the stream of `entry`: a
+ * vector of one (`stream_writev`). */
+static int32_t stream_send(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags)
+{
+    struct kernel_iovec one;
+
+    one.iov_base = buf_ptr;
+    one.iov_len = (unsigned long)(uint32_t)len;
+    return stream_writev(entry, &one, 1, flags);
 }
 
 /**
@@ -1642,17 +1741,15 @@ int32_t sock_stream_sent(int32_t rc, int post)
  * read (`socket_tcp_send`). `opt` is the control messages of a sendmsg(2)
  * with one buffer, NULL for none, which a UDP or raw IPv6 send applies.
  */
-static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
-                             int addrlen, const struct net_txopt *opt)
+static int32_t do_sendto_opt(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags,
+                             uintptr_t sa_ptr, int addrlen, const struct net_txopt *opt)
 {
-    fd_entry_t *entry;
     struct payload payload;
 
     if (len < 0 || !user_access_ok(buf_ptr, (uint32_t)len)) {
         return -EFAULT;
     }
 
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -1681,12 +1778,7 @@ static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uint
     }
 
     if (entry->sock->type == SOCK_STREAM) {
-        int nonblock =
-            (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
-
-        return sock_stream_sent(
-            socket_tcp_send(entry->sock, (const uint8_t __user *)buf_ptr, len, nonblock),
-            !(flags & MSG_NOSIGNAL));
+        return stream_send(entry, buf_ptr, len, flags);
     }
 
     payload.data = (const uint8_t __force *)(const void __user *)buf_ptr;
@@ -1704,10 +1796,10 @@ static int32_t do_sendto_opt(int fd, uintptr_t buf_ptr, int len, int flags, uint
 }
 
 /** sendto(2): `do_sendto_opt` with no control messages. */
-static int32_t do_sendto(int fd, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
+static int32_t do_sendto(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
                          int addrlen)
 {
-    return do_sendto_opt(fd, buf_ptr, len, flags, sa_ptr, addrlen, 0);
+    return do_sendto_opt(entry, buf_ptr, len, flags, sa_ptr, addrlen, 0);
 }
 
 /**
@@ -1765,10 +1857,9 @@ static int32_t stream_recv(fd_entry_t *entry, uintptr_t buf_ptr, int len, int fl
  * datagram's is checked and brought in whole (`user_buffer_ok`) before the
  * receive writes into it, as the `__force` casts mark.
  */
-static int32_t do_recvfrom(int fd, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
-                           uintptr_t salen_ptr)
+static int32_t do_recvfrom(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags,
+                           uintptr_t sa_ptr, uintptr_t salen_ptr)
 {
-    fd_entry_t *entry;
     net_addr_t src_ip;
     uint16_t src_port = 0;
     uint32_t addr_len = 0;
@@ -1783,7 +1874,6 @@ static int32_t do_recvfrom(int fd, uintptr_t buf_ptr, int len, int flags, uintpt
     if (len < 0 || !user_span_ok(buf_ptr, (uint32_t)len)) {
         return -EFAULT;
     }
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -2084,16 +2174,14 @@ static int32_t connect_echo(struct socket *sock, uintptr_t sa_ptr, int addrlen)
  * while the namespace's `lo` is up with its address, and any other peer is
  * -ENETUNREACH, as is any peer of a raw socket there.
  */
-static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
+static int32_t do_connect(fd_entry_t *entry, uintptr_t sa_ptr, int addrlen)
 {
-    fd_entry_t *entry;
     net_addr_t dst_ip;
     uint16_t dst_port;
     uint16_t family;
     uint8_t sa[SOCKADDR_MIN];
     int rc;
 
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -2133,7 +2221,7 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
     rc = inet_endpoint_in(entry->sock, sa_ptr, addrlen, 0, &dst_ip, &dst_port);
     if (rc)
         return rc;
-    if (!socket_ns_reaches(entry->sock, dst_ip, 1))
+    if (!sock_reaches(entry->sock, dst_ip, 1))
         return -ENETUNREACH;
     if (entry->sock->type == SOCK_DGRAM) {
         net_addr_t from;
@@ -2163,15 +2251,13 @@ static int32_t do_connect(int fd, uintptr_t sa_ptr, int addrlen)
 /** listen(2): mark a stream socket passive and open its LISTEN TCB. Returns
  * 0, -EOPNOTSUPP for a socket that is not a stream, -EINVAL for one already
  * listening or connected, or the error of `tcp_listen`. */
-static int32_t do_listen(int fd, int backlog)
+static int32_t do_listen(fd_entry_t *entry, int backlog)
 {
-    fd_entry_t *entry;
     struct socket *sock;
     int rc = -EINVAL;
 
     (void)backlog; /* a fixed-size accept queue is used */
 
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -2219,9 +2305,8 @@ static int32_t do_listen(int fd, int backlog)
  * queued socket has the reference it was queued with (`socket_tcp_accept`),
  * which the new descriptor takes over, and gets its inode number here.
  */
-static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t flags)
+static int32_t do_accept(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t flags)
 {
-    fd_entry_t *entry;
     fd_entry_t *new_entry;
     struct socket *listen_sock;
     struct socket *conn_sock;
@@ -2231,7 +2316,6 @@ static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t
     if (flags & ~(uint32_t)(SOCK_CLOEXEC | SOCK_NONBLOCK)) {
         return -EINVAL;
     }
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -2294,26 +2378,17 @@ static int32_t do_accept(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr, uint32_t
  * connected UDP socket through subcall 9. A stream blocks for room in its
  * send ring unless MSG_DONTWAIT or O_NONBLOCK is set, and sends what it can
  * read of the buffer (`socket_tcp_send`). Returns the bytes sent or -errno. */
-static int32_t do_send(int fd, uintptr_t buf_ptr, int len, int flags)
+static int32_t do_send(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags)
 {
-    fd_entry_t *entry;
-    int nonblock;
-
     if (len < 0 || !user_access_ok(buf_ptr, (uint32_t)len)) {
         return -EFAULT;
     }
 
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
-    if (entry->sock->type != SOCK_STREAM) {
-        return do_sendto(fd, buf_ptr, len, flags, 0, 0);
-    }
-    nonblock = (flags & MSG_DONTWAIT) || (entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK));
-    return sock_stream_sent(
-        socket_tcp_send(entry->sock, (const uint8_t __user *)buf_ptr, len, nonblock),
-        !(flags & MSG_NOSIGNAL));
+    return entry->sock->type == SOCK_STREAM ? stream_send(entry, buf_ptr, len, flags)
+                                            : do_sendto(entry, buf_ptr, len, flags, 0, 0);
 }
 
 /**
@@ -2332,9 +2407,8 @@ static int32_t do_send(int fd, uintptr_t buf_ptr, int len, int flags)
  * (`stream_recv`); a datagram's is checked and brought in whole
  * (`user_buffer_ok`) before the receive writes into it.
  */
-static int32_t do_recv(int fd, uintptr_t buf_ptr, int len, int flags)
+static int32_t do_recv(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags)
 {
-    fd_entry_t *entry;
     int nonblock;
     int peek = (flags & MSG_PEEK) != 0;
 
@@ -2342,7 +2416,6 @@ static int32_t do_recv(int fd, uintptr_t buf_ptr, int len, int flags)
         return -EFAULT;
     }
 
-    entry = fd_get(current_proc->fds, fd);
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -2394,9 +2467,8 @@ static net_addr_t stream_scoped(const struct socket *sock, net_addr_t a)
  * datagram socket does and its echo identifier as the port once a bind,
  * send or connect has fixed it, 0 before (`raw_echo_port`), as Linux does.
  */
-static int32_t do_getsockname(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
+static int32_t do_getsockname(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t salen_ptr)
 {
-    fd_entry_t *entry = fd_get(current_proc->fds, fd);
     net_addr_t local_ip;
     uint16_t local_port;
 
@@ -2479,9 +2551,8 @@ static int32_t do_getsockname(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
  * netlink socket's is the kernel. Returns 0, -ENOTCONN with no peer, -EFAULT
  * without both pointers, or -EOPNOTSUPP for a raw socket but a connected
  * ICMP datagram socket, which reports its peer as a datagram socket does. */
-static int32_t do_getpeername(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
+static int32_t do_getpeername(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t salen_ptr)
 {
-    fd_entry_t *entry = fd_get(current_proc->fds, fd);
     struct socket *sock;
     net_addr_t peer;
     uint16_t port;
@@ -2551,9 +2622,8 @@ static int32_t do_getpeername(int fd, uintptr_t sa_ptr, uintptr_t salen_ptr)
  * Linux calls sk_state_change whatever the outcome: a sharer asleep in
  * `recv`, `send`, `connect` or `accept`, and a poller.
  */
-static int32_t do_shutdown(int fd, int how)
+static int32_t do_shutdown(fd_entry_t *entry, int how)
 {
-    fd_entry_t *entry = fd_get(current_proc->fds, fd);
     struct socket *sock;
     int rc;
 
@@ -4177,6 +4247,37 @@ static int32_t raw_option_get(struct socket *sock, int optname, uint8_t *out)
 }
 
 /**
+ * Whether the option `optname` of `level` may reach what the big lock guards:
+ * an interface, a filter's program, a group, an address, or the user namespace
+ * that owns a network namespace, by which SO_MARK and SO_PRIORITY are judged.
+ * The other options of SOL_SOCKET and those of IPPROTO_TCP are words of the
+ * socket and of its connection, which the call that has the stream reads and
+ * sets.
+ */
+static int option_needs_big(int level, int optname)
+{
+    if (level == IPPROTO_TCP) {
+        return 0;
+    }
+    if (level != SOL_SOCKET) {
+        return 1;
+    }
+    switch (optname) {
+    case SO_PRIORITY:
+    case SO_BINDTODEVICE:
+    case SO_ATTACH_FILTER:
+    case SO_DETACH_FILTER:
+    case SO_MARK:
+    case SO_LOCK_FILTER:
+    case SO_ATTACH_BPF:
+    case SO_BINDTOIFINDEX:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/**
  * setsockopt(2) on `sock`, which the caller has when it is a stream, as
  * `do_setsockopt` says, with `val` the caller's int, or byte at SOL_IP.
  */
@@ -4245,12 +4346,12 @@ static int32_t sock_option_set(struct socket *sock, int level, int optname, uint
  * int-sized value at a null pointer -EFAULT. The call has a stream while it
  * sets the option, as Linux's sockopt_lock_sock.
  */
-static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_ptr, int optlen)
+static int32_t do_setsockopt(fd_entry_t *entry, int level, int optname, uintptr_t optval_ptr,
+                             int optlen)
 {
-    fd_entry_t *entry = fd_get(current_proc->fds, fd);
     struct socket *sock;
     int32_t rc;
-    int val = 0;
+    int val = 0, big = option_needs_big(level, optname);
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
@@ -4273,7 +4374,13 @@ static int32_t do_setsockopt(int fd, int level, int optname, uintptr_t optval_pt
         val = byte;
     }
     socket_lock(sock);
+    if (big) {
+        bkl_enter();
+    }
     rc = sock_option_set(sock, level, optname, optval_ptr, optlen, val);
+    if (big) {
+        bkl_exit();
+    }
     socket_unlock(sock);
     return rc;
 }
@@ -4392,12 +4499,12 @@ static int32_t sock_option_get(struct socket *sock, int level, int optname, uint
  * -EINVAL for a negative length, -ENOPROTOOPT for an option of no level
  * here, or the errors of the readers, or -EFAULT.
  */
-static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_ptr,
+static int32_t do_getsockopt(fd_entry_t *entry, int level, int optname, uintptr_t optval_ptr,
                              uintptr_t optlen_ptr)
 {
-    fd_entry_t *entry = fd_get(current_proc->fds, fd);
     struct socket *sock;
     int32_t len, r;
+    int big = option_needs_big(level, optname);
 
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
@@ -4410,7 +4517,13 @@ static int32_t do_getsockopt(int fd, int level, int optname, uintptr_t optval_pt
         return -EINVAL;
     }
     socket_lock(sock);
+    if (big) {
+        bkl_enter();
+    }
     r = sock_option_get(sock, level, optname, optval_ptr, optlen_ptr, len);
+    if (big) {
+        bkl_exit();
+    }
     socket_unlock(sock);
     return r;
 }
@@ -5422,10 +5535,9 @@ out:
  * (`iov_import`), -EFAULT, -ENOMEM for the copy of a vector of more than
  * eight buffers, or the error of the receive.
  */
-static int32_t do_recvmsg(int fd, uintptr_t msg_ptr, int flags)
+static int32_t do_recvmsg(fd_entry_t *entry, uintptr_t msg_ptr, int flags)
 {
     struct kernel_msghdr hdr;
-    fd_entry_t *entry;
     uintptr_t name_ptr;
     uint32_t namelen;
     uint32_t addr_len, addr_give;
@@ -5438,7 +5550,6 @@ static int32_t do_recvmsg(int fd, uintptr_t msg_ptr, int flags)
     if (msghdr_get(&hdr, msg_ptr) != 0) {
         return -EFAULT;
     }
-    entry = current_proc ? fd_get(current_proc->fds, fd) : (fd_entry_t *)0;
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -5521,44 +5632,30 @@ static int32_t do_recvmsg(int fd, uintptr_t msg_ptr, int flags)
 }
 
 /**
- * sendmsg(2) on the stream socket `fd`: its `iovlen` buffers, whose vector
- * is at `iov_user`, sent one after another, stopping at the first that
- * goes short. A vector with no bytes, no buffer or only empty ones, is a
- * send of 0 bytes, which a socket that cannot send fails as Linux's
- * tcp_sendmsg fails it, with EPIPE and SIGPIPE after a shutdown. Returns
- * the bytes sent, or -errno when the first buffer sends none. Only a
- * failure of the first buffer may post SIGPIPE (`sock_stream_sent`), since
- * Linux's send returns what it sent with no signal.
+ * sendmsg(2) on the stream socket of `entry`: the vector of `iovlen`
+ * elements at `iov_user` copied once, its ranges checked and its total cut at
+ * MAX_RW_COUNT (`iov_import`), as Linux's import_iovec does before a byte is
+ * sent, and then sent (`stream_writev`). Returns the bytes sent, or -errno,
+ * including -ENOMEM for the vector's copy.
  */
-static int32_t sendmsg_stream(int fd, uintptr_t iov_user, uint32_t iovlen, int flags)
+static int32_t sendmsg_stream(fd_entry_t *entry, uintptr_t iov_user, uint32_t iovlen, int flags)
 {
-    struct kernel_iovec one;
-    uint32_t i, total = 0;
+    struct kernel_iovec local[8], *iov = local;
+    long checked;
     int32_t rc;
-    int tried = 0;
 
-    for (i = 0; i < iovlen; i++) {
-        if (iov_fetch(&one, iov_user, i) != 0) {
-            return total ? (int32_t)total : -EFAULT;
-        }
-        if (one.iov_len == 0) {
-            continue;
-        }
-        tried = 1;
-        rc = do_sendto(fd, one.iov_base, (int)USER_RW_LEN(one.iov_len),
-                       total ? flags | MSG_NOSIGNAL : flags, 0, 0);
-        if (rc < 0) {
-            return total ? (int32_t)total : rc;
-        }
-        total += (uint32_t)rc;
-        if ((uint32_t)rc < one.iov_len) {
-            break;
+    if (iovlen > sizeof(local) / sizeof(local[0])) {
+        iov = kmalloc((size_t)iovlen * sizeof(*iov));
+        if (!iov) {
+            return -ENOMEM;
         }
     }
-    if (!tried) {
-        return do_sendto(fd, 0, 0, flags, 0, 0);
+    checked = iov_import(iov, iov_user, (int)iovlen, -1);
+    rc = checked < 0 ? (int32_t)checked : stream_writev(entry, iov, iovlen, flags);
+    if (iov != local) {
+        kfree(iov);
     }
-    return (int32_t)total;
+    return rc;
 }
 
 /** The control messages of the sendmsg header `hdr` on `sock`, into
@@ -5686,13 +5783,12 @@ int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int cou
  * vector past eight buffers or the gathered message, an error of
  * `get_tx_control`, or the send's.
  */
-static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
+static int32_t do_sendmsg(fd_entry_t *entry, uintptr_t msg_ptr, int flags)
 {
     struct kernel_msghdr hdr;
     struct net_txopt txopt;
     const struct net_txopt *opt = 0;
     struct kernel_iovec local[8], *iov = local;
-    fd_entry_t *entry;
     struct socket *sock;
     uintptr_t iov_user, name_ptr;
     uint32_t iovlen, namelen, i;
@@ -5701,7 +5797,6 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
     if (msghdr_get(&hdr, msg_ptr) != 0) {
         return -EFAULT;
     }
-    entry = current_proc ? fd_get(current_proc->fds, fd) : (fd_entry_t *)0;
     if (!entry || entry->type != FD_TYPE_SOCKET || !entry->sock) {
         return not_a_socket(entry);
     }
@@ -5721,7 +5816,7 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
         return rc;
     }
     if (sock->type == SOCK_STREAM) {
-        return sendmsg_stream(fd, iov_user, iovlen, flags);
+        return sendmsg_stream(entry, iov_user, iovlen, flags);
     }
     if (iovlen > sizeof(local) / sizeof(local[0])) {
         iov = kmalloc((size_t)iovlen * sizeof(*iov));
@@ -5738,8 +5833,8 @@ static int32_t do_sendmsg(int fd, uintptr_t msg_ptr, int flags)
     if (rc == 0 && sock_is_query(sock)) {
         rc = -EOPNOTSUPP;
     } else if (rc == 0 && iovlen == 1) {
-        rc = do_sendto_opt(fd, iov[0].iov_base, (int)USER_RW_LEN(iov[0].iov_len), flags, name_ptr,
-                           (int)namelen, opt);
+        rc = do_sendto_opt(entry, iov[0].iov_base, (int)USER_RW_LEN(iov[0].iov_len), flags,
+                           name_ptr, (int)namelen, opt);
     } else if (rc == 0) {
         rc = send_gathered(entry, iov, iovlen, name_ptr, (int)namelen, opt);
     }
@@ -6112,40 +6207,21 @@ static int cmsg_compat_refused(int call, const unsigned long *args)
     return (flags & MSG_CMSG_COMPAT) != 0;
 }
 
-/**
- * Dispatch one Unix socket operation without the big lock. An entry held
- * for tracing or other work gives it back; a sleep in unix.c keeps depth 0,
- * as its state, queue, bind and receive locks guard the whole operation.
- * The descriptor lookup holds the socket's description across this call.
- */
-static int32_t unix_dispatch(int call, fd_entry_t *e, const unsigned long *args)
-{
-    uint32_t flags = kirq_save();
-    int depth = bkl_drop();
-    int32_t rc;
-
-    kirq_restore(flags);
-    rc = e ? unix_call(call, e, args) : unix_make(call, args);
-    flags = kirq_save();
-    bkl_take(depth);
-    kirq_restore(flags);
-    return rc;
-}
-
-/** Run the other socket families under the big lock (`socket_call`). */
-static int32_t socket_legacy(int call, const unsigned long *args)
+/** Run sub-call `call` with its arguments `args` on the socket of the
+ * network that `e` is a descriptor of, NULL for a call that takes none: a
+ * stream's without the big lock, any other under it (`socket_call`). */
+static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
 {
     switch (call) {
     case SC_SOCKET:
         return socket_with_flags((int)args[0], (int)args[1], (int)args[2]);
     case SC_BIND:
-        return do_bind((int)args[0], args[1], (int)args[2]);
+        return do_bind(e, args[1], (int)args[2]);
     case SC_SENDTO:
-        return do_sendto((int)args[0], args[1], (int)USER_RW_LEN(args[2]), (int)args[3], args[4],
+        return do_sendto(e, args[1], (int)USER_RW_LEN(args[2]), (int)args[3], args[4],
                          (int)args[5]);
     case SC_RECVFROM:
-        return do_recvfrom((int)args[0], args[1], (int)USER_RW_LEN(args[2]), (int)args[3], args[4],
-                           args[5]);
+        return do_recvfrom(e, args[1], (int)USER_RW_LEN(args[2]), (int)args[3], args[4], args[5]);
     case SC_PING:
         return do_ping((uint32_t)args[0]);
     case SC_PING_DATA: {
@@ -6165,34 +6241,64 @@ static int32_t socket_legacy(int call, const unsigned long *args)
     case SC_PING6:
         return do_ping6(args);
     case SC_CONNECT:
-        return do_connect((int)args[0], args[1], (int)args[2]);
+        return do_connect(e, args[1], (int)args[2]);
     case SC_LISTEN:
-        return do_listen((int)args[0], (int)args[1]);
+        return do_listen(e, (int)args[1]);
     case SC_ACCEPT:
-        return do_accept((int)args[0], args[1], args[2], 0);
+        return do_accept(e, args[1], args[2], 0);
     case SC_ACCEPT4:
-        return do_accept((int)args[0], args[1], args[2], (uint32_t)args[3]);
+        return do_accept(e, args[1], args[2], (uint32_t)args[3]);
     case SC_GETSOCKNAME:
-        return do_getsockname((int)args[0], args[1], args[2]);
+        return do_getsockname(e, args[1], args[2]);
     case SC_GETPEERNAME:
-        return do_getpeername((int)args[0], args[1], args[2]);
+        return do_getpeername(e, args[1], args[2]);
     case SC_SHUTDOWN:
-        return do_shutdown((int)args[0], (int)args[1]);
+        return do_shutdown(e, (int)args[1]);
     case SC_SETSOCKOPT:
-        return do_setsockopt((int)args[0], (int)args[1], (int)args[2], args[3], (int)args[4]);
+        return do_setsockopt(e, (int)args[1], (int)args[2], args[3], (int)args[4]);
     case SC_GETSOCKOPT:
-        return do_getsockopt((int)args[0], (int)args[1], (int)args[2], args[3], args[4]);
+        return do_getsockopt(e, (int)args[1], (int)args[2], args[3], args[4]);
     case SC_SEND:
-        return do_send((int)args[0], args[1], (int)USER_RW_LEN(args[2]), (int)args[3]);
+        return do_send(e, args[1], (int)USER_RW_LEN(args[2]), (int)args[3]);
     case SC_RECV:
-        return do_recv((int)args[0], args[1], (int)USER_RW_LEN(args[2]), (int)args[3]);
+        return do_recv(e, args[1], (int)USER_RW_LEN(args[2]), (int)args[3]);
     case SC_RECVMSG:
-        return do_recvmsg((int)args[0], args[1], (int)args[2]);
+        return do_recvmsg(e, args[1], (int)args[2]);
     case SC_SENDMSG:
-        return do_sendmsg((int)args[0], args[1], (int)args[2]);
+        return do_sendmsg(e, args[1], (int)args[2]);
     default:
         return -EINVAL;
     }
+}
+
+/**
+ * Run a call of a local socket, with `local`, or of a stream without the big
+ * lock. An entry held for tracing or other work gives it back; a sleep keeps
+ * depth 0, since the locks of unix.c, or the stream's own, guard the whole
+ * operation, and take the big lock where they reach what it guards. The
+ * descriptor lookup holds the socket's description across this call.
+ */
+static int32_t socket_unlocked(int call, fd_entry_t *e, const unsigned long *args, int local)
+{
+    uint32_t flags = kirq_save();
+    int depth = bkl_drop();
+    int32_t rc;
+
+    kirq_restore(flags);
+    rc = !local ? socket_run(call, e, args) : e ? unix_call(call, e, args) : unix_make(call, args);
+    flags = kirq_save();
+    bkl_take(depth);
+    kirq_restore(flags);
+    return rc;
+}
+
+/** Whether sub-call `call` with `args` makes a stream of the network. */
+static int makes_stream(int call, const unsigned long *args)
+{
+    uint32_t family = (uint32_t)args[0];
+
+    return call == SC_SOCKET && (family == AF_INET || family == AF_INET6) &&
+           ((int)args[1] & SOCK_TYPE_MASK) == SOCK_STREAM;
 }
 
 /**
@@ -6218,9 +6324,11 @@ static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_
  * makes one, goes to ipc/unix.c; the rest to the calls above. Returns the
  * sub-call's result, -EOPNOTSUPP for a socketpair of another family, or
  * -EINVAL for an unknown sub-call or for a native message call whose flags
- * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The entry runs without the
- * big lock; other families take it around their body (`socket_legacy`), but
- * for a receive that finds a TCP socket empty (`recv_finds_empty`).
+ * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The descriptor is looked up
+ * once, so that a dup2 by another sharer of the table cannot put another kind
+ * of socket under a call already begun. The calls of local sockets and of
+ * streams run without the big lock (`socket_unlocked`), and the others take
+ * it around their body.
  */
 int32_t socket_call(int call, unsigned long *args)
 {
@@ -6230,7 +6338,7 @@ int32_t socket_call(int call, unsigned long *args)
         return -EINVAL;
     }
     if ((call == SC_SOCKET || call == SC_SOCKETPAIR) && (uint32_t)args[0] == AF_UNIX) {
-        return unix_dispatch(call, NULL, args);
+        return socket_unlocked(call, NULL, args, 1);
     }
     if (call == SC_SOCKETPAIR) {
         return -EOPNOTSUPP;
@@ -6246,10 +6354,13 @@ int32_t socket_call(int call, unsigned long *args)
             ? fd_get(current_proc->fds, (int)args[0])
             : (fd_entry_t *)0;
     if (e && e->type == FD_TYPE_UNIX) {
-        return unix_dispatch(call, e, args);
+        return socket_unlocked(call, e, args, 1);
     }
     if (recv_finds_empty(call, args, e)) {
         return -EAGAIN;
+    }
+    if (fd_is_stream(e) || makes_stream(call, args)) {
+        return socket_unlocked(call, e, args, 0);
     }
 
     {
@@ -6259,7 +6370,7 @@ int32_t socket_call(int call, unsigned long *args)
         if (big) {
             bkl_enter();
         }
-        rc = socket_legacy(call, args);
+        rc = socket_run(call, e, args);
         if (big) {
             bkl_exit();
         }

@@ -12,7 +12,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: rach2/sys/network/socket/sockfilter.c rach2/sys/tick.c
- * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/bkl_none.c
  * host-cflags: -Wno-int-to-pointer-cast
  *
  * User pointers are offsets in an arena, preserving the 32-bit syscall ABI
@@ -47,6 +47,8 @@ struct kernel_iovec;
 static int32_t stream_readv(struct fd_entry *entry, const struct kernel_iovec *iov, uint32_t iovlen,
                             int flags);
 static int32_t socket_writev(struct fd_entry *entry, const struct kernel_iovec *iov, int count);
+static int32_t stream_writev(struct fd_entry *entry, const struct kernel_iovec *iov, uint32_t count,
+                             int flags);
 static int socketcall_nargs(int call);
 static int32_t socket_call(int call, unsigned long *args);
 static long sys_recvmmsg_time64(isr_params_t *params);
@@ -637,6 +639,18 @@ uint32_t net_lock(void)
     return 0;
 }
 
+/** No interrupt and no other processor runs: 0. */
+uint32_t net_enter(void)
+{
+    return 0;
+}
+
+/** Nothing: `net_enter` took nothing. */
+void net_leave(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** Release the network lock: a no-op. */
 void net_unlock(uint32_t flags)
 {
@@ -750,19 +764,19 @@ void klog(int level, const char *subsystem, const char *format, ...)
 static void device_option(void)
 {
     k_memcpy(user + 16, "eth1", 5);
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == 0, "set eth1");
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == 0, "set eth1");
     CHECK(sock.bound_device == 2, "device index is two");
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read eth1");
+    CHECK(do_getsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read eth1");
     CHECK(SC_LE32(user + 8) == 5 && memcmp(user + 32, "eth1", 5) == 0, "device name is eth1");
     k_memcpy(user + 16, "eth9", 5);
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == -ENODEV,
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == -ENODEV,
           "unknown device refused");
     CHECK(sock.bound_device == 2, "failed device bind preserves index");
     user[16] = 0;
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 1) == 0, "clear device");
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 16, 1) == 0, "clear device");
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read cleared device");
+    CHECK(do_getsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read cleared device");
     CHECK(!sock.bound_device && SC_LE32(user + 8) == 0, "device is clear");
 }
 
@@ -781,38 +795,41 @@ static void keepalive_options(void)
     sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 && SC_LE32(user + 32) == 7200,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 7200,
           "keepidle reads the default");
     SC_WLE32(user + 16, 1);
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_KEEPALIVE, 16, 4) == 0 && sock.keepalive == 1,
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_KEEPALIVE, 16, 4) == 0 && sock.keepalive == 1,
           "keepalive set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, SOL_SOCKET, SO_KEEPALIVE, 32, 8) == 0 && SC_LE32(user + 32) == 1,
+    CHECK(do_getsockopt(&entry, SOL_SOCKET, SO_KEEPALIVE, 32, 8) == 0 && SC_LE32(user + 32) == 1,
           "keepalive reads back");
     SC_WLE32(user + 16, 2);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == 0, "keepidle set");
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == 0, "keepidle set");
     SC_WLE32(user + 16, 1);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPINTVL, 16, 4) == 0, "keepintvl set");
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPINTVL, 16, 4) == 0, "keepintvl set");
     SC_WLE32(user + 16, 3);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == 0, "keepcnt set");
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == 0, "keepcnt set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPCNT, 32, 8) == 0 && SC_LE32(user + 32) == 3,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_KEEPCNT, 32, 8) == 0 && SC_LE32(user + 32) == 3,
           "keepcnt reads back");
     SC_WLE32(user + 16, 128);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == -EINVAL && sock.keepcnt == 3,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == -EINVAL && sock.keepcnt == 3,
           "keepcnt past 127 refused");
     SC_WLE32(user + 16, 0);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == -EINVAL && sock.keepidle == 2,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == -EINVAL && sock.keepidle == 2,
           "keepidle of 0 refused");
     SC_WLE32(user + 16, 5000);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_USER_TIMEOUT, 16, 4) == 0 && sock.user_timeout == 5000,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_USER_TIMEOUT, 16, 4) == 0 &&
+              sock.user_timeout == 5000,
           "user timeout set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_USER_TIMEOUT, 32, 8) == 0 && SC_LE32(user + 32) == 5000,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_USER_TIMEOUT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 5000,
           "user timeout reads back");
     sock.type = SOCK_DGRAM;
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == -ENOPROTOOPT,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == -ENOPROTOOPT,
           "a datagram socket keeps no TCP option");
     sock.type = type;
     sock.family = family;
@@ -834,22 +851,28 @@ static void defer_accept_option(void)
     sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     SC_WLE32(user + 16, 1);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 1,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 &&
+              sock.defer_accept == 1,
           "defer accept of 1 s set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 1,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 1,
           "defer accept reads 1 s back");
     SC_WLE32(user + 16, 5);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 3,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 &&
+              sock.defer_accept == 3,
           "defer accept of 5 s is three retransmissions");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 7,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 7,
           "defer accept of 5 s reads 7 s back");
     SC_WLE32(user + 16, (uint32_t)-1);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 0,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 &&
+              sock.defer_accept == 0,
           "a negative defer accept is none");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 0,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 0,
           "no defer accept reads 0");
     sock.type = type;
     sock.family = family;
@@ -871,7 +894,7 @@ static void packet_names(void)
         CHECK(packet_bind(&sock, index) == 0, "packet bind");
         k_memset(user + 32, 0xa5, 21);
         SC_WLE32(user + 8, 20);
-        CHECK(do_getsockname(3, 32, 8) == 0, "packet getsockname");
+        CHECK(do_getsockname(&entry, 32, 8) == 0, "packet getsockname");
         CHECK(SC_LE32(user + 36) == (uint32_t)index, "packet interface index");
         CHECK(SC_LE32(user + 8) == 20 && user[52] == 0xa5, "packet address length");
         CHECK(user[32] == AF_PACKET && SC_BE16(user + 34) == ETH_TYPE_ARP,
@@ -888,11 +911,12 @@ static void packet_names(void)
     CHECK(packet_bind(&sock, 2) == 0, "packet rebind");
     k_memset(user + 32, 0xa5, 20);
     SC_WLE32(user + 8, 7);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_LE32(user + 8) == 20 && user[39] == 0xa5,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_LE32(user + 8) == 20 && user[39] == 0xa5,
           "packet truncated address");
     packet_unbind(&sock);
     SC_WLE32(user + 8, 20);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_LE32(user + 36) == 0, "unbound packet index is zero");
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_LE32(user + 36) == 0,
+          "unbound packet index is zero");
 }
 
 /** Check that a frame queued for a bound packet socket wakes its queue for
@@ -926,16 +950,16 @@ static void inet_names(void)
     sock.tcb = &control;
     control.local_ip = net_addr4(cards[1].ip);
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0, "tcp getsockname");
+    CHECK(do_getsockname(&entry, 32, 8) == 0, "tcp getsockname");
     CHECK(SC_BE32(user + 36) == cards[1].ip, "tcp local address");
     CHECK(SC_BE16(user + 34) == 7400 && SC_LE32(user + 8) == 16, "tcp port and length");
     sock.tcb = NULL;
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == 0,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_BE32(user + 36) == 0,
           "an unbound socket without a control block reports any address");
     sock.local_ip = net_addr4(cards[1].ip);
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
           "and a bound one the address it bound");
     sock.local_ip = net_addr4(0);
 }
@@ -952,16 +976,16 @@ static void group_names(void)
     sock.tcb = NULL;
     k_memset(user + 16, 0, 12);
     SC_WLE32(user + 24, 2);
-    CHECK(do_setsockopt(3, SOL_IP, IP_MULTICAST_IF, 16, 12) == 0 && sock.mc_index == 2,
+    CHECK(do_setsockopt(&entry, SOL_IP, IP_MULTICAST_IF, 16, 12) == 0 && sock.mc_index == 2,
           "IP_MULTICAST_IF names eth1");
     k_memset(user + 32, 0, 16);
     user[32] = AF_INET;
     SC_WBE16(user + 34, 5000);
     SC_WBE32(user + 36, 0xef010203u);
-    CHECK(do_connect(3, 32, 16) == 0 && sock.connected, "a connect to a group takes its card");
+    CHECK(do_connect(&entry, 32, 16) == 0 && sock.connected, "a connect to a group takes its card");
     k_memset(user + 32, 0, 16);
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
           "and getsockname gives the card's address");
     sock.connected = 0;
     sock.remote_ip = net_addr4(0);
@@ -980,19 +1004,19 @@ static void invalid_accept(void)
     for (nonblock = 0; nonblock <= 1; nonblock++) {
         description.status_flags = nonblock ? OFD_NONBLOCK : 0;
         sock.type = SOCK_DGRAM;
-        CHECK(do_accept(3, 0, 0, 0) == -EOPNOTSUPP, "datagram accept returns eopnotsupp");
+        CHECK(do_accept(&entry, 0, 0, 0) == -EOPNOTSUPP, "datagram accept returns eopnotsupp");
         sock.type = SOCK_STREAM;
-        CHECK(do_accept(3, 0, 0, 0) == -EINVAL, "nonlistener accept returns einval");
+        CHECK(do_accept(&entry, 0, 0, 0) == -EINVAL, "nonlistener accept returns einval");
         sock.type = SOCK_RAW;
-        CHECK(do_accept(3, 0, 0, 0) == -EOPNOTSUPP, "raw accept remains unsupported");
+        CHECK(do_accept(&entry, 0, 0, 0) == -EOPNOTSUPP, "raw accept remains unsupported");
     }
-    CHECK(do_accept(3, 0, 0, 0x1) == -EINVAL,
+    CHECK(do_accept(&entry, 0, 0, 0x1) == -EINVAL,
           "accept4 refuses a flag other than SOCK_CLOEXEC and SOCK_NONBLOCK");
     CHECK(waits == 0, "invalid accept never waits");
     sock.type = SOCK_STREAM;
     sock.listening = 1;
-    CHECK(do_accept(3, 0, 0, 0) == -EAGAIN, "empty nonblocking listener still returns eagain");
-    CHECK(do_accept(3, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == -EAGAIN,
+    CHECK(do_accept(&entry, 0, 0, 0) == -EAGAIN, "empty nonblocking listener still returns eagain");
+    CHECK(do_accept(&entry, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == -EAGAIN,
           "accept4 takes SOCK_CLOEXEC and SOCK_NONBLOCK");
 }
 
@@ -1041,12 +1065,12 @@ static void accept_flags(void)
         sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
     }
     made_description.status_flags = 0;
-    CHECK(do_accept(3, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == 4 && table[4].sock == &conn[0],
+    CHECK(do_accept(&entry, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == 4 && table[4].sock == &conn[0],
           "accept4 with both flags takes the first queued connection");
     CHECK((table[4].flags & FD_FLAG_CLOEXEC) && (made_description.status_flags & OFD_NONBLOCK),
           "a connection accepted with both flags has both");
     made_description.status_flags = 0;
-    CHECK(do_accept(3, 0, 0, 0) == 4 && table[4].sock == &conn[1],
+    CHECK(do_accept(&entry, 0, 0, 0) == 4 && table[4].sock == &conn[1],
           "accept takes the second queued connection");
     CHECK(!(table[4].flags & FD_FLAG_CLOEXEC) && !(made_description.status_flags & OFD_NONBLOCK),
           "a connection accepted with no flags has neither");
@@ -1065,7 +1089,7 @@ static void accept_refused(void)
     sock.accept_queue[sock.accept_tail] = &conn;
     sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
     alloc_to = -ENOMEM;
-    CHECK(do_accept(3, 0, 0, 0) == -ENOMEM && sock.accept_head == head,
+    CHECK(do_accept(&entry, 0, 0, 0) == -ENOMEM && sock.accept_head == head,
           "an accept the heap has no room for is ENOMEM and leaves the connection queued");
     alloc_to = -1;
     sock.accept_head = sock.accept_tail;
@@ -1083,12 +1107,12 @@ static void recvfrom_no_length(void)
     for (type = SOCK_STREAM; type <= SOCK_DGRAM; type++) {
         sock.type = type;
         takes = 0;
-        CHECK(do_recvfrom(3, 64, 8, 0, 32, 0) == -EFAULT && takes == 0,
+        CHECK(do_recvfrom(&entry, 64, 8, 0, 32, 0) == -EFAULT && takes == 0,
               "a recvfrom with an address and no length is EFAULT before it takes anything");
     }
     takes = 0;
     SC_WLE32(user + 8, 16);
-    CHECK(do_recvfrom(3, 64, 8, 0, 32, 8) == 1 && takes == 1 && SC_LE32(user + 8) == 16 &&
+    CHECK(do_recvfrom(&entry, 64, 8, 0, 32, 8) == 1 && takes == 1 && SC_LE32(user + 8) == 16 &&
               SC_BE16(user + 34) == 7,
           "a recvfrom with a length pointer takes the datagram and reports its sender");
 }
@@ -1165,7 +1189,8 @@ static void accept_reserved(void)
     sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
     SC_WLE32(user + 8, 16);
     copy_sleep = close_four;
-    CHECK(do_accept(3, 32, 8, 0) == 4, "an accept with an address takes the queued connection");
+    CHECK(do_accept(&entry, 32, 8, 0) == 4,
+          "an accept with an address takes the queued connection");
     CHECK(sibling_found == 0, "another thread's close of the number accept reserved finds nothing "
                               "while the copy of the peer's address sleeps");
     CHECK(table[4].type == FD_TYPE_SOCKET && table[4].sock == &conn && SC_LE32(user + 8) == 16,

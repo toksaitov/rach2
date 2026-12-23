@@ -303,15 +303,6 @@ int32_t socket_gettstamp(const struct socket *sock, uint32_t request, uintptr_t 
  */
 int32_t socket_queue_ioctl(struct socket *sock, uint32_t request, uintptr_t arg, int *handled);
 
-/**
- * Return `rc`, the result of a send on a TCP stream, after posting SIGPIPE
- * to the calling thread when it is -EPIPE and `post` is set, as Linux's
- * sk_stream_error does for send, sendmsg, write and sendfile: `post` is
- * clear for MSG_NOSIGNAL, and for a vector's element after one that sent,
- * since Linux's send returns what it sent with no signal.
- */
-int32_t sock_stream_sent(int32_t rc, int post);
-
 /* Format: the vectors readv, writev and sendmsg accept, the Linux IOV_MAX. */
 #define IOV_MAX_LOCAL 1024
 
@@ -650,8 +641,28 @@ int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcn
  */
 int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t iovlen, int flags);
 
-/* The flag of a receive that does not wait, as recv(2) takes it. */
+/**
+ * Send the `count` elements of the copied vector `iov`, which iov_import has
+ * checked and cut, on the stream socket of `entry`, for write(2), writev(2),
+ * send(2), sendto(2) and sendmsg(2). Waits for room in the send ring, and for a
+ * handshake under way, for at most SO_SNDTIMEO, unless MSG_DONTWAIT in `flags`
+ * or O_NONBLOCK, and stops at the first element that goes short. A vector of no
+ * bytes is a send of none, which a socket that cannot send fails. Returns the
+ * bytes sent, or -errno when none was (`socket_tcp_send`); -EPIPE posts
+ * SIGPIPE to the calling thread unless `flags` has MSG_NOSIGNAL. Takes the
+ * stream's lock, and not the big lock, for the call. May sleep.
+ */
+int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags);
+
+/** Whether `e`, NULL for none, is a descriptor of a stream socket of the
+ * network, whose calls but its close run without the big lock. */
+int fd_is_stream(const fd_entry_t *e);
+
+/* The flag of a send or a receive that does not wait, as recv(2) takes it. */
 #define MSG_DONTWAIT 0x40
+
+/* A send flag: an EPIPE posts no SIGPIPE. */
+#define MSG_NOSIGNAL 0x4000
 
 long sys_readv(isr_params_t *params);
 

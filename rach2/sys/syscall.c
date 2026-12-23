@@ -3287,6 +3287,14 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (request != FIONBIO && file_ioctl_unlocked(entry)) {
         return ioctl_unlocked(entry, request, arg);
     }
+    if (fd_is_stream(entry)) {
+        int handled;
+
+        rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        if (handled) {
+            return rc;
+        }
+    }
     bkl_enter();
     rc = request == FIONBIO ? fd_ioctl_nbio(entry, arg) : ioctl_locked(entry, request, arg);
     bkl_exit();
@@ -4299,7 +4307,8 @@ static void _syscall_handler(isr_params_t *params)
  * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
- * and readv and writev for a pipe end or Unix socket (`vec_call_lock`),
+ * and readv and writev for a pipe end or Unix socket (`vec_call_lock`), and
+ * each of them but close for a stream of the network (`fd_is_stream`),
  * or for a file or directory of a type that sets `reads_unlocked`
  * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
