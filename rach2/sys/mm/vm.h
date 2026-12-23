@@ -214,8 +214,9 @@ struct vm_file {
     char *path;           /* the file's path for /proc/PID/maps, or NULL */
     struct vm_file *dead; /* the next file waiting for `vm_file_reap` */
     int (*device)(struct vm_file *f, uint32_t pgoff, uintptr_t *phys);
-    int unlocked; /* `fill`, `share`, `around` and `device` run without the
-                     big lock */
+    int unlocked;      /* `fill`, `share`, `around` and `device` run without the
+                          big lock */
+    int ends_unlocked; /* `release` does (`mm_reap`) */
     uint32_t (*around)(struct vm_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
                        int hits);
     int (*mkwrite)(struct vm_file *f, uint32_t pgoff, uintptr_t phys);
@@ -621,8 +622,13 @@ void vm_file_put(struct vm_file *f);
  * as a hint. */
 int vm_file_dead(void);
 
+/** Take a file off the list `vm_file_reap` empties, for the caller to release
+ * as `mm_reap` does; NULL when none waits. */
+struct vm_file *vm_file_dead_take(void);
+
 /**
- * Release every file whose last reference went. A release may sleep while
+ * Release every file whose last reference went, under the big lock, which the
+ * caller holds (`mm_reap` for one that may lack it). A release may sleep while
  * it closes the file, and a region that still named the file would then be
  * copied by a fork, or its pages reached through the page tables, after the
  * file is gone. A caller runs this once the regions it changed and their

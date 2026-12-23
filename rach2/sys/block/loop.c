@@ -730,9 +730,10 @@ static int loop_take_desc(const struct open_file *ofd, struct vfs_ref *ref)
  *
  * Resolution and open run under the same lock, which the caller keeps
  * through publication on success, so no writer can relocate the node between
- * these steps. A shared mapping made while the sync slept is found here too,
- * since mmap does not take the lock: nothing between this check and the
- * publication sleeps.
+ * these steps. A shared mapping made while the sync slept is found here too: a
+ * disk file's looks for a device under the lock the caller keeps, and one of
+ * a file in memory is made under the big lock, and nothing between this check
+ * and the publication sleeps.
  */
 static int loop_prepare(struct vfs_ref *ref, void *handle, struct vfs_stat *st, uint32_t *seen)
 {

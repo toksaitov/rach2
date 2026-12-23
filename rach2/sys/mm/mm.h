@@ -336,6 +336,11 @@ void mm_put(struct mm *mm);
  */
 void mm_put_async(struct mm *mm);
 
+/** Drop a reference to the file `f` (`vm_file_put`) for a caller that cannot
+ * wait for its release, as a reclaim that met it cannot: when the last ones
+ * went meanwhile, kmmput releases it. Does not sleep. */
+void mm_file_put_async(struct vm_file *f);
+
 /** Start kmmput. */
 void mm_start(void);
 
@@ -443,10 +448,11 @@ uint32_t mm_ptl_lock(struct mm *mm);
 /** Give back the page-table lock `mm_ptl_lock` took. */
 void mm_ptl_unlock(struct mm *mm, uint32_t flags);
 
-/** Release the files whose last region went (`vm_file_reap`), under the big
- * lock, which their release needs, unless the calling thread holds a
- * regions' lock: a release may unmap a device object's pages from every
- * space (`paging_zap_device`), which takes their locks. May sleep. */
+/** Release the files whose last region went (`vm_file_reap`), each under the
+ * big lock but one whose release runs without it (`ends_unlocked`), unless the
+ * calling thread holds a regions' lock: a release may unmap a device object's
+ * pages from every space (`paging_zap_device`), which takes their locks. May
+ * sleep. */
 void mm_reap(void);
 
 struct process;
