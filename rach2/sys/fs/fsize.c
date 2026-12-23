@@ -9,7 +9,6 @@
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../proc/process.h"
-#include "../proc/smp.h"
 
 /** 0 when the caller's RLIMIT_FSIZE lets a file reach `end` bytes, else
  * -EFBIG with SIGXFSZ sent to the calling thread (vfs.h). */
@@ -17,7 +16,6 @@ int32_t vfs_fsize_refused(uint64_t end)
 {
     unsigned long limit;
     struct k_siginfo info;
-    int big = 0;
 
     if (!current_proc) {
         return 0;
@@ -30,14 +28,7 @@ int32_t vfs_fsize_refused(uint64_t end)
     info.code = SI_USER;
     info.pid = current_proc->tgid;
     info.uid = current_proc->cred->ruid;
-    if (!bkl_held()) {
-        bkl_enter();
-        big = 1;
-    }
     signal_post_thread(current_proc, SIGXFSZ, &info);
-    if (big) {
-        bkl_exit();
-    }
     return -EFBIG;
 }
 

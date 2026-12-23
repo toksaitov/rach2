@@ -78,21 +78,19 @@ static int kill_pending(const process_t *t)
  * `info`, as from Linux's ptrace_stop: the signal of a signal's stop, and at a
  * system call's with PTRACE_O_TRACESYSGOOD a number that no signal has. A
  * thread whose tracer is ending stops, and the tracer's end resumes it
- * (`ptrace_tracer_gone`). A signal sent during the stop marks no stopped
- * thread (`sig_wants`), so the thread looks for one at the stop's end
+ * (`ptrace_tracer_gone`). A signal sent during the stop marks no stopped thread
+ * (`sig_wants`), so the thread looks for one at the stop's end
  * (`signal_recalc`), as Linux 6.18.67's ptrace_stop does
  * (kernel/signal.c:2578-2583).
  *
- * The caller may hold the big lock or not. Without it the stop takes only
- * the signal state's lock and those the tracer's notice takes, as Linux's
- * ptrace_stop runs under the thread's siglock (kernel/signal.c:2233-2382):
- * it holds the tracer by a reference, and publishes the stop under the
- * signal state's lock only while the thread is still traced by that
- * tracer, which a detach clears under the same lock before it looks for a
- * stop to end (`ptrace_detach`), so that a stop either is seen and ended
- * there or is not made. A pending SIGKILL prevents publication, as in
- * Linux's ptrace_stop (kernel/signal.c:2140-2147). It takes the big lock
- * for ids to translate outside the first PID and user namespaces.
+ * The stop takes only the signal state's lock and those the tracer's notice
+ * takes, as Linux's ptrace_stop runs under the thread's siglock
+ * (kernel/signal.c:2233-2382): it holds the tracer by a reference, and
+ * publishes the stop under the signal state's lock only while the thread is
+ * still traced by that tracer, which a detach clears under the same lock before
+ * it looks for a stop to end (`ptrace_detach`), so that a stop either is seen
+ * and ended there or is not made. A pending SIGKILL prevents publication, as in
+ * Linux's ptrace_stop (kernel/signal.c:2140-2147).
  */
 static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
 {
@@ -101,7 +99,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     process_t *tracer = get_process_ref(tpid);
     struct k_siginfo chld;
     uint32_t irq, flags;
-    int sig, big = 0;
+    int sig;
 
     /* A tracer reads and writes them only while the thread is stopped. */
     if (info) {
@@ -109,12 +107,6 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
         self->ptrace_info_signo = (int32_t)((status >> 8) & 0x7F);
     } else {
         k_memset(&self->ptrace_info, 0, sizeof(self->ptrace_info));
-    }
-    if (!bkl_held() && tracer &&
-        (proc_pidns(tracer) != &init_pidns || proc_userns(tracer) != &init_userns ||
-         proc_pidns(self) != &init_pidns || proc_userns(self) != &init_userns)) {
-        bkl_enter();
-        big = 1;
     }
     irq = kirq_save();
     flags = signal_state_lock();
@@ -170,9 +162,6 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     }
     kirq_restore(irq);
 out:
-    if (big) {
-        bkl_exit();
-    }
     if (tracer) {
         proc_ref_put(tracer);
     }
@@ -271,22 +260,22 @@ int ptrace_signal_stop(int signo, struct k_siginfo *info)
     return sig;
 }
 
-int ptrace_group_stop(int signo)
+int ptrace_group_stop(void)
 {
     process_t *self = current_proc;
     uint32_t status, flags;
     int seized;
 
     flags = signal_state_lock();
-    if (!(self->ptrace & PT_TRACED) || self->stop_seen) {
+    if (!(self->ptrace & PT_TRACED) || self->stop_seen || self->tg->stop == 0) {
         signal_state_unlock(flags);
         return 0;
     }
     self->stop_seen = 1;
     self->ptrace &= ~PT_INTERRUPT;
     seized = (self->ptrace & PT_SEIZED) != 0;
+    status = (self->tg->stop << 8) | 0x7F;
     signal_state_unlock(flags);
-    status = ((uint32_t)signo << 8) | 0x7F;
     if (seized) {
         (void)ptrace_notify(status | (uint32_t)PTRACE_EVENT_STOP << 16);
     } else {
@@ -825,7 +814,9 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
         k_memset(&info, 0, sizeof(info));
         info.code = SI_USER;
         info.pid = pid_seen_by(t, current_proc->tgid);
+        rcu_read_lock();
         info.uid = ns_uid_from_kernel(proc_userns(t), current_proc->cred->ruid);
+        rcu_read_unlock();
         signal_post_thread(t, SIGSTOP, &info);
     }
     ptrace_unpark(t);

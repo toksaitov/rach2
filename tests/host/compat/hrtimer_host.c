@@ -15,8 +15,9 @@ static struct hrtimer *started[TIMERS];
  * them. */
 static unsigned long order[TIMERS], starts;
 /* The clock's reading of the pass under way, or -1: a time not past it that a
- * function gives waits for the next pass. */
+ * function gives waits for the next pass. And the timer whose function runs. */
 static int64_t pass_now = -1;
+static const struct hrtimer *running;
 
 /** Put `timer` among the started ones, once, as the last started. */
 static void hold(struct hrtimer *timer)
@@ -94,10 +95,10 @@ int hrtimer_cancel(struct hrtimer *timer)
     return hrtimer_try_to_cancel(timer);
 }
 
-/** Whether `timer` has a time. */
+/** Whether `timer` has a time or its function runs. */
 int hrtimer_active(struct hrtimer *timer)
 {
-    return timer->queued;
+    return timer->queued || timer == running;
 }
 
 int64_t hrtimer_left(const struct hrtimer *timer)
@@ -139,7 +140,9 @@ int hrtimers_pass(void)
 
         timer->queued = 0;
         started[i] = NULL;
+        running = timer;
         timer->fn(timer);
+        running = NULL;
         n++;
     }
     pass_now = -1;

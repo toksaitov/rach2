@@ -593,9 +593,8 @@ void k_panic(const char *str)
 }
 
 /** Nothing: no row takes a fault through the handler. */
-void signal_force(process_t *target, int signo, const struct k_siginfo *info)
+void signal_force(int signo, const struct k_siginfo *info)
 {
-    (void)target;
     (void)signo;
     (void)info;
 }

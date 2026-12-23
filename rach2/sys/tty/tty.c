@@ -148,24 +148,17 @@ void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
 }
 
 /** The list lock is held throughout, as Linux's kill_pgrp holds
- * `tasklist_lock`, and the big lock is taken before it. */
+ * `tasklist_lock`. */
 void tty_signal_group(int pgid, uint64_t serial, int signo)
 {
-    int big = !bkl_held();
     uint32_t flags;
 
     if (pgid == 0) {
         return;
     }
-    if (big) {
-        bkl_enter();
-    }
     flags = tasklist_read_lock();
     tty_signal_group_locked(pgid, serial, signo);
     tasklist_read_unlock(flags);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /**
@@ -253,9 +246,9 @@ static int tty_pgrp_orphaned(int pgid)
 
 /**
  * Whether the calling process is in the background of `t`, its controlling
- * terminal. Without the big lock another process's setpgid of the caller may
- * be half seen, its group's number without its lifetime, which reads as the
- * background, never as the foreground.
+ * terminal. Another process's setpgid of the caller may be half seen, its
+ * group's number without its lifetime, which reads as the background, never as
+ * the foreground.
  */
 static int tty_behind(struct tty *t, const process_t *self)
 {
@@ -272,49 +265,47 @@ static int tty_behind(struct tty *t, const process_t *self)
 }
 
 /**
- * `tty_job_check` of the process `self` under the big lock, as Linux's
- * __tty_check_change: when another group is in the foreground of the
- * terminal `t` that controls the caller's session, a SIGTTOU the caller
- * blocks or ignores lets the change go ahead and a SIGTTIN so treated is
- * EIO; an orphaned group, which no shell would continue, is EIO; otherwise
- * the signal goes to the caller's group and the call is EINTR, which the
- * dispatcher restarts once the group is continued.
+ * As Linux's __tty_check_change: when another group is in the foreground of the
+ * terminal `t` that controls the caller's session, a SIGTTOU the caller blocks
+ * or ignores lets the change go ahead and a SIGTTIN so treated is EIO; an
+ * orphaned group, which no shell would continue, is EIO; otherwise the signal
+ * goes to the caller's group and the call is EINTR, which the dispatcher
+ * restarts once the group is continued.
+ *
+ * A process in the foreground, or on another terminal, needs the terminal's
+ * lock alone. One that seems in the background is judged by its group's number
+ * and lifetime read in one hold of the list lock, under which a setpgid changes
+ * both, as Linux reads one struct pid.
  */
-static int tty_job_judge(struct tty *t, process_t *self, int signo)
+int tty_job_check(struct tty *t, int signo)
 {
-    if (!tty_behind(t, self)) {
+    process_t *self = current_proc;
+    uint64_t serial;
+    uint32_t flags;
+    int sid, pgid, behind;
+
+    if (!self || !tty_behind(t, self)) {
+        return 0;
+    }
+    flags = tasklist_read_lock();
+    sid = (int)self->sid;
+    pgid = (int)self->pgid;
+    serial = self->pgrp_serial;
+    tasklist_read_unlock(flags);
+    flags = tty_lock(t);
+    behind = tty_is_background(t, sid, pgid, serial);
+    tty_unlock(t, flags);
+    if (!behind) {
         return 0;
     }
     if ((self->sig_blocked & KSIG_BIT(signo)) || self->sigacts[signo].handler == KSIG_IGN) {
         return signo == SIGTTIN ? -EIO : 0;
     }
-    if (tty_pgrp_orphaned((int)self->pgid)) {
+    if (tty_pgrp_orphaned(pgid)) {
         return -EIO;
     }
-    tty_signal_group((int)self->pgid, self->pgrp_serial, signo);
+    tty_signal_group(pgid, serial, signo);
     return -EINTR;
-}
-
-/** A process in the foreground, or on another terminal, needs the terminal's
- * lock alone; one that seems in the background is judged under the big lock,
- * which its signal, its dispositions and its group's parents need. */
-int tty_job_check(struct tty *t, int signo)
-{
-    process_t *self = current_proc;
-    int big, rc;
-
-    if (!self || !tty_behind(t, self)) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    rc = tty_job_judge(t, self, signo);
-    if (big) {
-        bkl_exit();
-    }
-    return rc;
 }
 
 /**

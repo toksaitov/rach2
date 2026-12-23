@@ -272,34 +272,6 @@ static void poll_woken_clear(void)
     (void)arch_atomic_xchg((volatile unsigned int *)&current_proc->poll_woken, 0);
 }
 
-/**
- * Whether a signal ends the wait: 0 without the big lock
- * while the thread's signal-work flag (`sig_woken`) is clear, as Linux's
- * signal_pending tests TIF_SIGPENDING alone (include/linux/sched/signal.h:
- * 379-382, 404-416), and otherwise `signal_pending` under the big lock, which
- * the signal state needs and a poll, ppoll or epoll wait, which run without
- * it, takes for the question. A post sets the flag, then a full barrier, then
- * reads the sleeper's state (`sig_wake`), which the wait sets before its
- * second check.
- */
-static int poll_signal_pending(void)
-{
-    int big, pending;
-
-    if (!*(volatile uint32_t *)&current_proc->sig_woken) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
 /** Whether time since boot, as `clock_gettime` reads it, has reached the
  * end of `d`. */
 static int end_reached(const struct poll_deadline *d)
@@ -481,7 +453,7 @@ int poll_wait(poll_scan_fn scan, poll_kinds_fn kinds, void *ctx, uint32_t n,
             rc = ready;
             break;
         }
-        if (poll_signal_pending()) {
+        if (signal_pending()) {
             rc = -EINTR;
             break;
         }
@@ -542,7 +514,7 @@ int poll_wait_queue(struct wait_queue *wq, int (*ready)(void *ctx), void *ctx,
             rc = 1;
             break;
         }
-        if (poll_signal_pending()) {
+        if (signal_pending()) {
             rc = -EINTR;
             break;
         }
@@ -878,29 +850,11 @@ long sys_poll(struct isr_params *params)
 }
 
 /**
- * Make `mask` the current thread's blocked mask, as rt_sigprocmask does:
- * under the signal state's lock alone where that can make the change
- * (`signal_change_blocked_unlocked`), as Linux's set_user_sigmask takes only
- * sighand->siglock (kernel/signal.c:3294-3308, 3355-3371 of 6.18), and under
- * the big lock where a signal of the process that the mask blocks must be
- * left to another thread (`signal_set_blocked`).
- */
-static void poll_mask_change(uint64_t mask)
-{
-    if (!bkl_held() && signal_change_blocked_unlocked(KSIG_SETMASK, mask)) {
-        return;
-    }
-    bkl_enter();
-    signal_set_blocked(mask);
-    bkl_exit();
-}
-
-/**
  * The mask it replaces becomes the thread's saved mask: `deliver_signals`
  * puts it back after the handler a signal runs for this wait, or at once
  * when none runs, and a wait that did not end for a signal puts it back
- * through `poll_mask_done`. Both masks are set by `poll_mask_change`; the
- * saved one belongs to the thread, which alone reads and writes it.
+ * through `poll_mask_done`. The saved mask belongs to the thread, which alone
+ * reads and writes it.
  */
 int32_t poll_mask_set(uintptr_t umask, uint32_t size)
 {
@@ -915,10 +869,10 @@ int32_t poll_mask_set(uintptr_t umask, uint32_t size)
     if (copy_from_user(&mask, (const void __user *)umask, sizeof(mask)) != 0) {
         return -EFAULT;
     }
-    current_proc->saved_sigmask = signal_blocked_now();
+    current_proc->saved_sigmask = current_proc->sig_blocked;
     current_proc->sigmask_saved = 1;
     proc_work_set(current_proc, WORK_SIGNAL);
-    poll_mask_change(mask);
+    signal_set_blocked(mask);
     return 0;
 }
 
@@ -926,7 +880,7 @@ int32_t poll_mask_done(int32_t ret)
 {
     if (current_proc->sigmask_saved && ret != -EINTR) {
         current_proc->sigmask_saved = 0;
-        poll_mask_change(current_proc->saved_sigmask);
+        signal_set_blocked(current_proc->saved_sigmask);
     }
     return ret;
 }

@@ -649,26 +649,15 @@ struct process {
      * SIGALRM and the next, 0 for a single one, as Linux's `real_timer` and
      * `it_real_incr`. A periodic timer stops once its SIGALRM is posted,
      * keeping its interval, and runs again when a SIGALRM is taken
-     * (`proc_alarm_taken`), at the first point of its grid after then,
-     * counted from `alarm_last`, the time it was last due at. The function
-     * of `alarm_timer` sets `alarm_due` as it leaves the SIGALRM for a holder
-     * of the big lock, and the post or a new setting (`proc_alarm_set_ns`)
-     * clears it; while it is set the timer reports no time left. A fork
-     * starts with all zero, since the child inherits no timer; an exec keeps
-     * them. Under a spinlock of process.c. */
+     * (`proc_alarm_taken`), at the first point of its grid after then, counted
+     * from `alarm_last`, the time it was last due at. The function of
+     * `alarm_timer` posts the SIGALRM. A fork starts with all zero, since the
+     * child inherits no timer; an exec keeps them. Under a spinlock of
+     * process.c. */
     struct hrtimer alarm_timer;
     uint64_t alarm_end;
     uint64_t alarm_interval;
     uint64_t alarm_last;
-    int alarm_due;
-    /* The signals of the tick, as bits `1u << signo` of SIGALRM, SIGVTALRM
-     * and SIGPROF, that a tick or a timer found due without the big lock and
-     * left for a holder of it to post (`proc_tick_signal`), and the link of
-     * the list of records with any (`tick_post_next`, `tick_post_linked`),
-     * under the list's spinlock in process.c. */
-    uint32_t tick_sigs;
-    int tick_post_linked;
-    struct process *tick_post_next;
     /* The user address set_tid_address and CLONE_CHILD_CLEARTID name, whose
      * word is cleared and woken when the thread ends and another thread
      * shares the address space; 0 for none. */
@@ -863,6 +852,11 @@ struct process {
      * process, which a tracer may then have resumed it from; cleared when
      * the process continues. */
     uint32_t stop_seen;
+    /* Set as this thread takes a signal, and cleared by a SIGCONT for its
+     * process, so that the stop of a signal taken before the SIGCONT is not
+     * made after it (`sig_group_stop`): Linux's JOBCTL_STOP_DEQUEUED. Under
+     * the signal state's lock. */
+    uint32_t stop_due;
     /* ptrace (ptrace.h): the PT_ flags; the tracer's process id; the options
      * PTRACE_SETOPTIONS set; the wait status of the ptrace stop the thread is
      * in, 0 when it is in none; whether the tracer's wait reported that
@@ -1022,9 +1016,12 @@ struct process {
      * last_switch_count and last_switch_time. */
     unsigned long last_switch_count;
     uint64_t last_switch_time;
-    /* Signal work assigned to this thread, like Linux's TIF_SIGPENDING.
-     * A post marks only the chosen thread; only that thread recomputes it
-     * after changing its mask or taking signals. */
+    /* The mark of signal work for this thread, as Linux's TIF_SIGPENDING:
+     * set, under `sig_lock`, whenever a signal it does not block, a stop or a
+     * freeze waits for it. A post marks only the thread it chose; only the
+     * thread itself clears the mark, when it changes its mask, takes signals
+     * or ends a stop (`signal_recalc`). A wait reads it without a lock
+     * (`signal_pending`). */
     uint32_t sig_woken;
     /* With `wakeup_tick` counted to an absolute time of real time, the
      * clock's step count it was counted at (`rtc_step_count`), else 0: a
@@ -1156,8 +1153,7 @@ static __inline__ void task_unlock(const process_t *p, uint32_t flags)
  * (include/linux/entry-common.h:190-202, 326-328).
  *
  * WORK_SIGNAL: signal work, `sig_woken`, a call to restart, a mask to put
- * back, the tick's signals, a group stop or a stop a tracer asked for
- * (`signal_return_work`).
+ * back, a group stop or a stop a tracer asked for (`signal_return_work`).
  * WORK_RESCHED: `need_resched`. WORK_TRACE: a tracer's PT_SYSCALL or
  * PT_STEP, whose stops a call takes. WORK_SECCOMP: a seccomp filter, which
  * judges each call. WORK_RSEQ: `rseq_notify`. WORK_LOOP: datagrams the
@@ -1398,13 +1394,12 @@ process_t *alloc_process(void);
 
 /** Allocate a child being built, with no descriptor table or stdio.
  * parent supplies the real uid, its group when thread is nonzero, and its
- * directories when share_fs is nonzero. A shared group gains a reference
- * but no live thread until fork_attach commits the child. The caller
- * installs shared or copied files and completes its context before making
- * it ready; free_process unwinds an unfinished record. NULL with
- * `*error` -EAGAIN when every id below `pid_max` is in use, as Linux's
- * alloc_pid returns, or -ENOMEM on allocation failure. The caller holds
- * the big kernel lock. */
+ * directories when share_fs is nonzero. A shared group gains a reference but no
+ * live thread until fork_attach commits the child. The caller installs shared
+ * or copied files and completes its context before making it ready;
+ * free_process unwinds an unfinished record. NULL with `*error` -EAGAIN when
+ * every id below `pid_max` is in use, as Linux's alloc_pid returns, or -ENOMEM
+ * on allocation failure. */
 process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs, int32_t *error);
 
 /** A zeroed kernel stack of KERNEL_STACK_SIZE bytes with an unmapped guard
@@ -1426,23 +1421,21 @@ void proc_unlist(process_t *p);
 
 /** Give back what the record `p`, off the list since `proc_unlist`, still
  * has: its exec workspace and path pages, its seccomp filters, and, where its
- * thread never ran, its directories, its namespaces and its descriptor
- * table, whose descriptors were released, telling
- * the parts that follow processes in groups (`proc_hook_release`,
- * proc_hooks.h); then drop the list's reference to the record
- * (`proc_ref_put`), whose last one frees the record, its kernel stack, its
- * floating-point area and its holds on its credentials, its PID namespace
- * and its thread group a grace period later.
- * The thread may still be running, on its way to its last switch
- * (`proc_task_dead`), or be the caller itself. The caller holds no spinlock,
- * and the big lock for a record whose thread never ran, since the end of its
- * namespaces needs it; a thread that ended has given its own back
- * (`proc_exit_cleanup`). The record has no address space (`mm_drop`). */
+ * thread never ran, its directories, its namespaces and its descriptor table,
+ * whose descriptors were released, telling the parts that follow processes in
+ * groups (`proc_hook_release`, proc_hooks.h); then drop the list's reference to
+ * the record (`proc_ref_put`), whose last one frees the record, its kernel
+ * stack, its floating-point area and its holds on its credentials, its PID
+ * namespace and its thread group a grace period later. The thread may still be
+ * running, on its way to its last switch (`proc_task_dead`), or be the caller
+ * itself. The caller holds no spinlock. A thread that ended has given its
+ * namespaces back (`proc_exit_cleanup`), and the end of another's takes the big
+ * lock itself (`ns_exit`). The record has no address space (`mm_drop`). */
 void proc_free_parts(process_t *p);
 
 /** Free a record that is not a thread which ended: `proc_unlist` and
- * `proc_free_parts`, under the big lock. Only a holder of a reference may
- * refer to the record afterwards. A NULL `proc` is ignored. */
+ * `proc_free_parts`. Only a holder of a reference may refer to the record
+ * afterwards. A NULL `proc` is ignored. */
 void free_process(process_t *proc);
 
 /** Free the record of the thread `p`, which has ended and which no wait
@@ -1606,65 +1599,38 @@ void proc_timer_update(process_t *p);
 /**
  * Set `p`'s real-time timer: its SIGALRM due `ns` nanoseconds from now, 0 to
  * disarm it, and again every `interval` nanoseconds after, 0 for one signal.
- * A SIGALRM of the old setting that the timer marked and no holder of the big
- * lock has posted yet is posted here, since Linux sends SIGALRM at the timer's
- * expiry (`it_real_fn`, kernel/time/itimer.c:156-166) and its setitimer
- * only cancels the timer (kernel/time/itimer.c:216-238), so a signal sent
- * stays pending. The caller holds the big lock and no spinlock.
+ * Returns the time the old setting had left, and its interval in `*was`, as
+ * `proc_alarm_read_ns` gives them. A SIGALRM the old setting has sent stays
+ * pending, and it sends none after the call. `p` is the leader of the caller's
+ * process. The caller holds no spinlock; interrupts are left as they were.
  */
-void proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval);
+uint64_t proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval, uint64_t *was);
 
 /** The nanoseconds left before `p`'s real-time timer is due, and in
  * `*interval` those between its signals. A timer that is disarmed, or whose
- * SIGALRM is marked, posted or not, has no time left, as Linux's timer is
- * inactive from `it_real_fn` until the signal is taken
- * (kernel/time/itimer.c:156-166); one whose time has come but whose function
- * has not run reports one microsecond, as Linux's `itimer_get_remtime` does
- * (:29-45). Any context. */
-uint64_t proc_alarm_read_ns(const process_t *p, uint64_t *interval);
+ * SIGALRM has been sent and not taken yet, has no time left, as Linux's timer
+ * is inactive from the end of `it_real_fn` until the signal is taken; one whose
+ * time has come but whose function has not run to its end reports one
+ * microsecond, as Linux's `itimer_get_remtime` does (kernel/time/itimer.c:
+ * 29-45). Any context that does not hold the timer's spinlock. */
+uint64_t proc_alarm_read_ns(process_t *p, uint64_t *interval);
 
 /**
- * Give `to` the real-time timer of `from`, as it stands, at an exec that
- * makes `to` its process's leader in place of `from`, whose record goes. A
- * SIGALRM the timer marked for `from` and no holder posted is marked for `to`
- * at once, since the timer runs again there for its old time. The caller
- * holds the big lock and no spinlock.
+ * Give `to` the real-time timer of `from`, as it stands, at an exec that makes
+ * `to` its process's leader in place of `from`, whose record goes. The caller
+ * holds no spinlock.
  */
 void proc_alarm_take(process_t *to, process_t *from);
 
 /**
- * Run `p`'s real-time timer again as a SIGALRM of its process is taken,
- * when the timer is stopped and periodic, at the first point of its grid
- * after the time now, as Linux 6.12.115's `dequeue_signal` restarts the
- * timer that `it_real_fn` left stopped (kernel/signal.c:654-662,
+ * Run `p`'s real-time timer again as a SIGALRM of its process is taken, when
+ * the timer is stopped and periodic, at the first point of its grid after the
+ * time now, as Linux 6.12.115's `dequeue_signal` restarts the timer that
+ * `it_real_fn` left stopped (kernel/signal.c:654-662,
  * kernel/time/itimer.c:156-166). `p` is the leader, whose record holds the
- * timer. The caller holds the big lock and no spinlock.
+ * timer. The caller holds the signals' lock, in which it took the signal.
  */
 void proc_alarm_taken(process_t *p);
-
-/**
- * Leave the signal `signo` of the tick, SIGALRM, SIGVTALRM or SIGPROF, for
- * `p`, to be posted by the next holder of the big lock: a tick's locked
- * part (`proc_tick_signals_post`) or `p`'s own return to user mode
- * (`proc_tick_signals_own`), as Linux 6.12.115 hands a CPU timer's expiry to
- * the task's own return (kernel/time/posix-cpu-timers.c:1274). The tick and
- * the real-time timer's function call it without the big lock, with interrupts
- * off; `p` is alive because it is the processor's current thread, or because
- * `proc_free_parts` waits for the function.
- */
-void proc_tick_signal(process_t *p, int signo);
-
-/** Nonzero while some record has signals of the tick waiting to be posted;
- * read without a lock by a tick deciding whether to try the big lock. */
-int proc_tick_signals_due(void);
-
-/** Post the signals of the tick every record has waiting, each SIGALRM
- * followed by its timer's next setting. The caller holds the big lock. */
-void proc_tick_signals_post(void);
-
-/** Post the signals of the tick the current thread has waiting, at its
- * return to user mode. The caller holds the big lock. */
-void proc_tick_signals_own(void);
 
 /** Work since boot, modulo 2^32: the entries of the pid buckets examined for
  * index 0, and those of the uid buckets for 1. Hold the big kernel lock. */
@@ -1914,11 +1880,6 @@ void proc_thread_gone(process_t *p);
  */
 void pgrp_orphan_signal(const process_t *member, const process_t *parent, const process_t *ignored);
 
-/** Whether `pgrp_orphan_signal` of `member` and `parent` may have signals to
- * send, for which its caller needs the big lock. The caller holds the list
- * lock. */
-int pgrp_may_orphan(const process_t *member, const process_t *parent);
-
 /**
  * Give every child of the process `dead_pid` to the nearest ancestor of that
  * process that is a child subreaper (prctl's PR_SET_CHILD_SUBREAPER) and has
@@ -1964,10 +1925,14 @@ int proc_exit_cleanup(int32_t status);
 void proc_session_end(void);
 
 /** Begin the end of the current process: send every other thread SIGKILL,
- * and have the process end with the encoded wait status `code` whichever
- * thread ends last. A process already ending keeps its status, and one in
- * another thread's execve is left to it. Defined in syscall_proc.c. */
-void proc_group_exit(int32_t code);
+ * and have the process end with the encoded wait status `code` whichever thread
+ * ends last, with its core to be written by the caller first when `core` is
+ * nonzero (`core_dumping`). A process already ending keeps its status, and one
+ * in another thread's execve is left to it. Returns 1 when this call began the
+ * end, so that of two threads that a signal ends at once one alone writes the
+ * core, as Linux's coredump_wait takes the group under the siglock, and 0
+ * otherwise. Defined in syscall_proc.c. */
+int proc_group_exit(int32_t code, int core);
 
 /** End the calling thread with the wait status `code`, and with the last
  * thread the process. Does not return: an init that ends under the debug
@@ -2102,12 +2067,11 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
 void signal_post(process_t *target, int signo);
 
 /**
- * Set the park of the cgroup controllers: `park` runs at each return to
- * user mode of a thread whose `cgroup_freeze` or `cgroup_throttle` is set
- * and that has no SIGKILL
- * pending, with the big lock held and before any signal is taken, and
- * returns nonzero when it slept, so that the return looks again. Called
- * once at boot. Defined in syscall_proc.c, as are the two calls after it.
+ * Set the park of the cgroup controllers: `park` runs at each return to user
+ * mode of a thread whose `cgroup_freeze` or `cgroup_throttle` is set and that
+ * has no SIGKILL pending, with no lock held and before any signal is taken, and
+ * returns nonzero when it slept, so that the return looks again. Called once at
+ * boot. Defined in syscall_proc.c, as are the two calls after it.
  */
 void signal_set_park(int (*park)(void));
 
@@ -2138,14 +2102,14 @@ int signal_kill_pending(void);
  * threads. The signal is delivered at a return to user mode
  * (`deliver_signals`).
  *
- * The caller holds the big lock, and may be an interrupt handler; or it
- * keeps `target` by a reference (`get_process_ref`), by the list lock or by a
- * read section of RCU, as Linux's send_signal_locked runs under the target's
- * siglock alone. The post takes the signal state's lock, and the big lock
- * before it for a stop signal, SIGCONT or a SIGKILL to an init, whose job
- * control reaches what the big lock covers: a caller without the big lock
- * posts those with no spinlock held, in process context. A parent's SIGCHLD
- * and a tracer's notice of a stop are posted the same way.
+ * The caller keeps `target` by a reference (`get_process_ref`), by the list
+ * lock or by a read section of RCU, as Linux's send_signal_locked runs under
+ * the target's siglock alone, and may be an interrupt handler. The post takes
+ * the signal state's lock, and timerfd's `timer_lock` before it for a stop
+ * signal or SIGCONT, which discard signals a POSIX timer may have posted. So
+ * the caller may hold the list lock, and holds no lock that comes after
+ * `timer_lock`; one that has the signal state locked (`signal_state_lock`)
+ * posts neither of the two kinds there.
  */
 void signal_post_info(process_t *target, int signo, const struct k_siginfo *info);
 
@@ -2154,11 +2118,10 @@ void signal_post_info(process_t *target, int signo, const struct k_siginfo *info
  * forked by its threads. Used for kill's process-group and all-process
  * sends and the terminal's process-group sends, as Linux 6.12.115's
  * __send_signal_locked queues a PIDTYPE_PGID send on the multiprocess
- * list (kernel/signal.c:1170-1181). The caller holds the big lock; an
- * interrupt handler may call it. */
+ * list (kernel/signal.c:1170-1181). */
 void signal_post_multi(process_t *target, int signo, const struct k_siginfo *info);
 
-/** Select one target per process while walking proc_list under the big
+/** Select one target per process while walking proc_list under the list
  * lock: NULL for an unused record or a nonleader; otherwise the leader,
  * zombie or not, whose credentials a send's permission check reads and
  * whose mask decides whether an ignored signal is kept; signal_post_multi
@@ -2182,7 +2145,7 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info);
  * event. */
 void signal_exit_begin(void);
 
-/** Post to the thread `target` the signal `signo` a processor exception
+/** Post to the current thread the signal `signo` a processor exception
  * raised, with `info`. A handler that is ignored or blocked could not run,
  * so the disposition then goes back to the default and the signal is
  * unblocked: the process ends unless a handler is installed and not
@@ -2190,35 +2153,19 @@ void signal_exit_begin(void);
  * at its default then, so that it ends rather than fault again, as Linux
  * 6.12.115's `force_sig_info_to_task` clears SIGNAL_UNKILLABLE
  * (kernel/signal.c:1348-1354). */
-void signal_force(process_t *target, int signo, const struct k_siginfo *info);
+void signal_force(int signo, const struct k_siginfo *info);
+
+/** `signal_force` with the disposition put back to the default whatever it
+ * was, for a fault that the signal's own handler would meet again, as Linux's
+ * `force_fatal_sig`. */
+void signal_force_default(int signo, const struct k_siginfo *info);
 
 /** Make `mask`, less SIGKILL and SIGSTOP, the current thread's blocked mask,
  * and wake another thread to take a signal sent to the process that the new
- * mask blocks and the old did not. Every change of a thread's own mask is
- * made through it. Defined in syscall_proc.c. */
+ * mask blocks and the old did not. A thread's mask is changed by itself
+ * alone, here and in `signal_force`, under the signal state's lock, so it
+ * reads its own with no lock, as Linux's does. Defined in syscall_proc.c. */
 void signal_set_blocked(uint64_t mask);
-
-/**
- * Change the current thread's blocked mask by `how` (KSIG_BLOCK, KSIG_UNBLOCK
- * or KSIG_SETMASK, which the caller has checked) and `set`, less SIGKILL and
- * SIGSTOP, under the signal state's lock alone, without the big lock, as
- * Linux 6.12.115's __set_current_blocked takes only sighand->siglock
- * (kernel/signal.c:3097-3136). Returns 1 when it changed the mask, marking
- * signal work when the new mask lets a pending signal through, and when the
- * mask stays as it was, which changes nothing, as Linux's returns then. Returns
- * 0, changing nothing, when the change needs the big lock and the caller must
- * make it with `signal_set_blocked`: the new mask blocks a signal pending for
- * the process, for which another thread must be woken, or signal work is
- * marked already, which only a holder of the big lock clears. The caller does
- * not hold the big lock. Defined in syscall_proc.c.
- */
-int signal_change_blocked_unlocked(int how, uint64_t set);
-
-/** The current thread's blocked mask, read whole: under the signal state's
- * lock when the caller does not hold the big lock, since `signal_force` may
- * change it from another processor and the mask is two words on i686.
- * Defined in syscall_proc.c. */
-uint64_t signal_blocked_now(void);
 
 /** Make `mask` the current thread's `sig_real_blocked`, the mask a wait
  * for signals puts back, under `sig_lock`, since a post reads it there to
@@ -2226,12 +2173,19 @@ uint64_t signal_blocked_now(void);
  * words on i686. */
 void signal_set_real_blocked(uint64_t mask);
 
-/** Copy the pending set of thread `t`, its process's pending set and its
- * blocked mask under the signal state's lock, as Linux 6.12.115's task_sig
- * reads them under the signal lock (fs/proc/array.c:278), for a reader of
- * another thread's sets: `rt_sigprocmask` changes a mask without the big
- * lock, and a mask is two words on i686. Defined in syscall_proc.c. */
-void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uint64_t *blocked);
+/* The signals of a thread, as /proc shows them, each a set of `KSIG_BIT`s. */
+struct signal_sets {
+    uint64_t pending; /* for the thread alone */
+    uint64_t shared;  /* pending for its process */
+    uint64_t blocked;
+    uint64_t ignored; /* its process set SIG_IGN */
+    uint64_t caught;  /* its process has a handler */
+};
+
+/** Read the signals of the thread `t` into `*sets` in one hold of the signal
+ * state's lock, as Linux 6.12.115's task_sig reads them under siglock
+ * (fs/proc/array.c:278). Defined in syscall_proc.c. */
+void signal_sets_of(const process_t *t, struct signal_sets *sets);
 
 /** The siginfo of the SIGCHLD a child's end sends to `receiver`, its parent
  * or its tracer: CLD_EXITED with the exit code, or CLD_KILLED or CLD_DUMPED
@@ -2248,9 +2202,12 @@ int proc_child_signal(process_t *child, const process_t *parent);
  * is neither blocked nor ignored: one that is caught, or whose default
  * action terminates or stops the process; or a stop its tracer asked for
  * with PTRACE_INTERRUPT. Blocking system call loops call it so that the
- * signal or stop is acted on. Called on the thread's stack with the big lock
- * held; a wait without it looks at `sig_woken`, and takes the lock to judge
- * a flag that is set. Defined in syscall_proc.c.
+ * signal or stop is acted on. It reads only the thread's mark (`sig_woken`)
+ * and answers 0 while that is clear, with any lock held. For a marked thread
+ * it discards the ignored signals it finds, so it takes timerfd's `timer_lock`
+ * and the signal state's lock: the caller has no region of `signal_state_lock`
+ * open and holds no lock that comes after `timer_lock`, and needs no big lock.
+ * It does not sleep. Defined in syscall_proc.c.
  */
 int signal_pending(void);
 
@@ -2258,46 +2215,43 @@ int signal_pending(void);
  * what waits for it: a signal it does not block, pending for it or for its
  * process, or a stop or a freeze to take, as Linux's recalc_sigpending. A
  * thread that slept in a stop calls it once it runs again, since a signal
- * sent meanwhile passed it over. Takes the signal state's lock, which the
- * caller may hold. */
+ * sent meanwhile passed it over. */
 void signal_recalc(void);
 
 /** Open a region of the signal state's lock, `sig_lock`, with interrupts
  * off, for a reader or writer of the signal sets, masks, dispositions or
- * stops outside syscall_proc.c, with or without the big lock. Regions nest
- * on one processor, and the lock is taken at the outermost. Returns the
- * flags for `signal_state_unlock`. The caller holds no lock that comes after
- * `sig_lock` (the lock order in proc/Readme.md). */
+ * stops outside syscall_proc.c. Regions nest on one processor, and the lock
+ * is taken at the outermost. Returns the flags for `signal_state_unlock`.
+ * The caller holds no lock that comes after `sig_lock` (the lock order in
+ * proc/Readme.md), and neither asks `signal_pending` nor posts a stop signal
+ * or SIGCONT before it closes the region. */
 uint32_t signal_state_lock(void);
 
 /** Release the signal state and restore interrupts to `flags`. */
 void signal_state_unlock(uint32_t flags);
 
 /**
- * Act on the current thread's pending signals on a return to user mode
- * through the frame `tf`, and on no other return: ignore them, end or stop
- * the process, or give one handler its frame; restart a restartable system
- * call a signal interrupted when no handler runs or the handler has
- * SA_RESTART.
- * `isr_leave_work` calls it on a return to user mode that has signal work,
- * with interrupts on and the big lock held, and again while the thread's
- * `sig_woken` stays set. Defined in syscall_proc.c.
+ * Act on the current thread's pending signals on a return to user mode through
+ * the frame `tf`, and on no other return: ignore them, end or stop the process,
+ * or give one handler its frame; restart a restartable system call a signal
+ * interrupted when no handler runs or the handler has SA_RESTART.
+ * `isr_leave_work` calls it on a return to user mode that has signal work, with
+ * interrupts on and no lock held, and again while the thread's `sig_woken`
+ * stays set. Defined in syscall_proc.c.
  */
 struct isr_params;
 void deliver_signals(struct isr_params *tf);
 
 /**
  * Nonzero when a return to user mode through `tf` has work for
- * `deliver_signals`: a signal deliverable or a stop to take, the thread's
- * signal flag set (`sig_woken`), a call to restart, a mask to put back, a
+ * `deliver_signals`: the thread's signal flag set (`sig_woken`), which a signal
+ * to deliver and a stop to take set, a call to restart, a mask to put back, a
  * seized thread's first stop or a stop its tracer asked for (PT_START,
- * PT_INTERRUPT). A tracer alone is no work: its
- * system call stops are the dispatcher's. `isr_leave` asks it for an entry
- * that ran without the big lock, and takes the lock only for this work, as
- * Linux's exit to user mode acts only on its work flags. Read with
- * interrupts off, without the lock: a signal posted after the read is acted
- * on at the thread's next entry, as one posted while it runs user code is.
- * Defined in syscall_proc.c.
+ * PT_INTERRUPT). A tracer alone is no work: its system call stops are the
+ * dispatcher's. `isr_leave_work` asks it, as Linux's exit to user mode acts
+ * only on its work flags. Read with interrupts off and no lock: a signal posted
+ * after the read interrupts the processor (`sig_wake`), and is acted on at that
+ * interrupt's return. Defined in syscall_proc.c.
  */
 int signal_return_work(const struct isr_params *tf);
 
