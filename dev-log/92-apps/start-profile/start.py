@@ -175,7 +175,7 @@ def waits(path, end):
                 break
             disk = int(w[2]) / HZ
             continue
-        found = re.fullmatch(r"(\d+) (main|all) (\d+) (.*) ([A-Z]) (\S*)", line)
+        found = re.fullmatch(r"(\d+) (main|all) (\d+) (.*) ([A-Za-z]) (\S*)", line)
         n, what, pid, name, state, place = found.groups()
         if what == "all":
             every[state + " " + place] = every.get(state + " " + place, 0) + int(n) / 10
