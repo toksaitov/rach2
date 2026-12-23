@@ -92,6 +92,12 @@ struct genl_family {
      * as its frame registrations, once it closes. Process context, kernel
      * lock held, no net_lock; must not sleep. */
     void (*release)(uint32_t portid);
+    /** Optional, both or neither: take and give back the family's own lock
+     * around each doit, each step of a dumpit and its done, and release, as
+     * Linux's pre_doit and post_doit do for nl80211's. A lock that sleeps;
+     * a doit may give it up while it waits. */
+    void (*lock)(void);
+    void (*unlock)(void);
 };
 struct genl_info {
     struct socket *socket; /* borrowed; use portid/seq for the reply */
@@ -153,14 +159,14 @@ int genl_reply(const struct genl_info *info, const struct genl_msg *msg);
 /** Deliver msg to every member of family group at group_index, from zero.
  * Return 0 with no members, or negative errno; an overrun is also recorded
  * as ENOBUFS at each affected socket. Borrow msg only until return.
- * Kernel lock held, no net_lock; safe on the wireless worker. */
+ * Any context that may take net_lock; safe on the wireless worker. */
 int genl_multicast(const struct genl_family *family, unsigned group_index,
                    const struct genl_msg *msg);
 
 /** Send msg to the one generic socket of portid, as an event a listener
  * registered for. Return 0, -ECONNREFUSED when no socket has that port,
  * -ENOBUFS when its queue is full, or a message error. Borrows msg only
- * until return. Kernel lock held, no net_lock; safe on the wireless worker. */
+ * until return. Context as genl_multicast. */
 int genl_unicast(const struct genl_family *family, uint32_t portid, const struct genl_msg *msg);
 
 /** Tell every family with a release call that the generic socket of portid

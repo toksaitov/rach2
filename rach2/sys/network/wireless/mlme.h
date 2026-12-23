@@ -33,7 +33,7 @@
 #define WLAN_MLME_ASSOC_NO_HT  0x01 /* leave HT out, as a TKIP pairwise cipher needs */
 
 /* Calls the MLME makes into the interface that embeds it. Each runs on the
- * wireless worker with the kernel lock and no net_lock, and may not call
+ * wireless worker with the station's lock and no net_lock, and may not call
  * back into the MLME. */
 struct wlan_mlme_ops {
     /** Send a management frame without FCS, copying it before return.
@@ -186,7 +186,7 @@ struct wlan_mlme {
 };
 
 /*
- * Every call below runs on the wireless worker with the kernel lock and no
+ * Every call below runs on the wireless worker with the station's lock and no
  * net_lock, except wlan_mlme_stop. Events go to ops->event: AUTHENTICATE
  * and ASSOCIATE with the AP's answer, or with no frame when the request
  * timed out; DEAUTHENTICATE and DISASSOCIATE with the frame received, or

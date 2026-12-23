@@ -201,8 +201,9 @@ struct wlan_data_txq {
 };
 
 /* The data path of one station. The registry allocates it and attaches it
- * once; every field is the worker's but the transmit queue, which the
- * adapter fills under net_lock and the kernel lock. */
+ * once. Every field is under the station's lock (wireless.h) but the transmit
+ * queue, which the adapter fills under net_lock, and what the radio reports
+ * from interrupts, each under a spinlock of its own. */
 struct wlan_data {
     struct wlan *wlan;
     struct wlan_radio *radio;
@@ -210,7 +211,8 @@ struct wlan_data {
     wlan_data_deliver_fn deliver;
     wlan_data_event_fn event;
 
-    /* The connection, from wlan_data_connect until wlan_data_disconnect. */
+    /* The connection, from wlan_data_connect until wlan_data_disconnect,
+     * which ends it under txq_lock too. */
     int connected;
     uint8_t bssid[6];
     const struct wlan_bss *bss; /* held by the MLME while connected */
@@ -311,7 +313,8 @@ struct wlan_data {
      * and transmit completions. */
     struct wlan_data_rxq *rxq; /* WLAN_DATA_RX_QUEUE slots */
     unsigned rxq_head, rxq_count;
-    uint64_t rxq_since; /* the tick the oldest frame queued, or the last taken */
+    uint64_t rxq_since;   /* the tick the oldest frame queued, or the last taken */
+    uint32_t rxq_dropped; /* frames the full queue refused, not yet in rx_dropped */
     struct wlan_tx_status statq[WLAN_DATA_STATUS_QUEUE];
     unsigned statq_head, statq_count;
     struct wlan_tx_status triesq[WLAN_DATA_TRIES_QUEUE]; /* WLAN_TX_NO_FRAME */
@@ -333,15 +336,19 @@ struct wlan_data {
 
 /** Allocate the data path of a registered station, attach it as the
  * station's data_priv, and install its transmit and quiesce hooks; `event`
- * is the registry's `wlan_event`. Process context, kernel lock, no
+ * is the registry's `wlan_event`. Under the station's lock, without
  * net_lock. Returns 0, -EINVAL, -EBUSY when attached already, or -ENOMEM. */
 int wlan_data_attach(struct wlan *wlan, wlan_data_event_fn event);
 
 /** Cancel the data path's work, drop what its queues hold, remove its keys
- * and free it, after the radio stopped. The hook goes under net_lock, which a
- * frame being queued holds, so none reaches the freed record. The registry's
- * unregister calls it. Process context, no net_lock; may sleep. */
+ * and free it, after the radio stopped. The registry's unregister calls it.
+ * Under the station's lock, without net_lock. */
 void wlan_data_detach(struct wlan *wlan);
+
+/** Begin the station's counters anew at an association, but for the signal,
+ * the noise and what counts across associations, with the queues' locks held,
+ * since a sender and the radio's interrupts count too. */
+void wlan_data_count_anew(struct wlan *wlan);
 
 /** The data path attached to `wlan`, or NULL. */
 struct wlan_data *wlan_data_of(const struct wlan *wlan);
@@ -394,7 +401,7 @@ int wlan_data_connect(struct wlan_data *d, const struct wlan_bss *bss, int qos, 
 
 /** End the connection: stop every BlockAck session, drop what reassembly,
  * reordering and the transmit queue hold, and remove every key from the
- * radio and erase it. Worker or process context, kernel lock, no net_lock. */
+ * radio and erase it. Under the station's lock, without net_lock. */
 void wlan_data_disconnect(struct wlan_data *d);
 
 /**

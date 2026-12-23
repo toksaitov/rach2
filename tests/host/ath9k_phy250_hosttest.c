@@ -11,6 +11,7 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  */
 #define main ath9k_phy_rows
 #include "ath9k_phy_hosttest.c"

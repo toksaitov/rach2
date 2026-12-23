@@ -89,10 +89,27 @@ void wlan_radio_rfkill(struct wlan_radio *radio, int blocked)
     station.hw_blocked = last_block;
 }
 
+/* The station's lock, a mutex: a second take would never end. */
+static int station_held;
+
+/** Take the station's lock, which nothing else holds here. */
+void wlan_lock(void)
+{
+    CHECK(!station_held);
+    station_held = 1;
+}
+
+/** Give the station's lock back. */
+void wlan_unlock(void)
+{
+    CHECK(station_held);
+    station_held = 0;
+}
+
 /** Model the station stop, including its clearing of a pending restart. */
 void wlan_stop(struct wlan *wlan)
 {
-    CHECK(wlan == &station);
+    CHECK(wlan == &station && station_held);
     if (wlan->started)
         stops++;
     wlan->started = wlan->resume = 0;
@@ -105,7 +122,7 @@ void wlan_stop(struct wlan *wlan)
 /** Model the station start and its deferred rfkill restart. */
 int wlan_start(struct wlan *wlan)
 {
-    CHECK(wlan == &station && !ah.power.suspended);
+    CHECK(wlan == &station && station_held && !ah.power.suspended);
     if (wlan->blocked) {
         wlan->resume = 1;
         return -ERFKILL;
@@ -162,7 +179,7 @@ void wq_wake_all(wait_queue_t *wq)
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
-    CHECK(ah.power.suspended && !station.started);
+    CHECK(!station_held && ah.power.suspended && !station.started);
     CHECK(suspend_lets_run((struct process *)&task_a));
     CHECK(!suspend_lets_run((struct process *)&task_b));
     CHECK(suspend_to_idle() == -EBUSY);
@@ -402,6 +419,25 @@ static void rf_silence(void)
     CHECK(ath9k_model_peek(&model, AR_GPIO_OE_OUT) == 0xabcdef);
 }
 
+/** Suspend the card in a hold of the station's lock. */
+static void suspend_held(void)
+{
+    wlan_lock();
+    ath9k_suspend(&ah);
+    wlan_unlock();
+}
+
+/** Resume the card in a hold of the station's lock. */
+static int resume_held(void)
+{
+    int rc;
+
+    wlan_lock();
+    rc = ath9k_resume(&ah);
+    wlan_unlock();
+    return rc;
+}
+
 /** Exercise the actual freezer, wake during preparation, signal and retry. */
 static void suspend_radio(void)
 {
@@ -431,25 +467,25 @@ static void suspend_radio(void)
     CHECK(suspend_to_idle() == 0);
     CHECK(!starts && !station.started);
     station.started = 1;
-    ath9k_suspend(&ah);
-    ath9k_suspend(&ah);
+    suspend_held();
+    suspend_held();
     CHECK(ah.power.suspended && !station.started);
     station.soft_blocked = 1;
-    CHECK(ath9k_resume(&ah) == 0);
+    CHECK(resume_held() == 0);
     CHECK(!starts && !station.started && station.resume);
     station.soft_blocked = 0;
     station.blocked = 1;
-    ath9k_suspend(&ah);
-    CHECK(ath9k_resume(&ah) == 0 && station.resume && !starts);
+    suspend_held();
+    CHECK(resume_held() == 0 && station.resume && !starts);
     station.blocked = 0;
     ah.eeprom.image.baseEepHeader.rfSilent = 3;
     ath9k_power_init(&ah);
     station.started = 1;
-    ath9k_suspend(&ah);
+    suspend_held();
     ath9k_model_poke(&model, AR_GPIO_IN, 1);
     ath9k_rfkill_poll(&ah);
     CHECK(!ah.power.hw_blocked);
-    CHECK(ath9k_resume(&ah) == 0 && ah.power.hw_blocked);
+    CHECK(resume_held() == 0 && ah.power.hw_blocked);
     CHECK(!starts && station.resume);
 }
 

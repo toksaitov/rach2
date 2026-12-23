@@ -7,6 +7,7 @@
  * host-deps: utils/wsimmedium.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  *
  * The test includes wsim.c whole. The model station records each frame a
  * radio receives and each transmit status, and its registry stops a radio

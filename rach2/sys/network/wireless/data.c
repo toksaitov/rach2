@@ -138,6 +138,8 @@ static int data_take_rx(struct wlan_data *d, unsigned budget)
     int completed = 0, more = 0;
 
     flags = spin_lock_irqsave(&d->rxq_lock);
+    d->counters->rx_dropped += d->rxq_dropped;
+    d->rxq_dropped = 0;
     frames = budget ? budget : d->rxq_count;
     spin_unlock_irqrestore(&d->rxq_lock, flags);
     for (;;) {
@@ -237,6 +239,7 @@ void wlan_data_detach(struct wlan *wlan)
 
     if (!d)
         return;
+    /* A sender calls it inside a net_lock bracket, so none is left in it. */
     flags = net_lock();
     wlan->tx_ethernet = 0;
     net_unlock(flags);
@@ -259,6 +262,32 @@ void wlan_data_detach(struct wlan *wlan)
     kfree(d);
 }
 
+void wlan_data_count_anew(struct wlan *wlan)
+{
+    struct wlan_data *d = wlan_data_of(wlan);
+    struct wlan_counters *c = &wlan->counters;
+    struct wlan_counters was;
+    uint32_t tx = 0, rx = 0;
+
+    if (d) {
+        tx = spin_lock_irqsave(&d->txq_lock);
+        rx = spin_lock_irqsave(&d->rxq_lock);
+        d->rxq_dropped = 0;
+    }
+    was = *c;
+    k_memset(c, 0, sizeof(*c));
+    c->signal = was.signal;
+    c->noise = was.noise;
+    c->quality = was.quality;
+    k_memcpy(c->rescues, was.rescues, sizeof(c->rescues));
+    c->rescue_saved = was.rescue_saved;
+    c->rx_old_far = was.rx_old_far;
+    if (d) {
+        spin_unlock_irqrestore(&d->rxq_lock, rx);
+        spin_unlock_irqrestore(&d->txq_lock, tx);
+    }
+}
+
 int wlan_radio_rx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
                   const struct wlan_rx_status *status)
 {
@@ -273,7 +302,7 @@ int wlan_radio_rx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
         return -EINVAL;
     flags = spin_lock_irqsave(&d->rxq_lock);
     if (d->rxq_count == WLAN_DATA_RX_QUEUE) {
-        d->counters->rx_dropped++;
+        d->rxq_dropped++;
         spin_unlock_irqrestore(&d->rxq_lock, flags);
         return -ENOBUFS;
     }

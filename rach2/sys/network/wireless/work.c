@@ -3,6 +3,7 @@
 #include "work.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/spinlock.h"
+#include "../../proc/mutex.h"
 #include "../../timer.h"
 #ifndef RACH2_HOSTTEST
 #include "../../klog.h"
@@ -11,8 +12,21 @@
 #include "../../proc/percpu.h"
 #include "../../proc/process.h"
 #include "../../proc/sched.h"
+#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
+#include "../../udelay.h"
 #endif
+
+/* The station's lock (wireless.h). */
+static struct mutex station_lock = {0,
+                                    -1,
+                                    0,
+                                    {0}
+#ifdef RACH2_LOCKDEP
+                                    ,
+                                    LOCKDEP_MAP_STATIC("wlan")
+#endif
+};
 
 /* Pending work in order of due tick, equal ticks in the order queued.
  * Immediate work is due at the tick it was queued, so that it goes behind a
@@ -24,7 +38,7 @@ static struct wlan_work *running;
 static struct spinlock queue_lock = SPINLOCK_INIT_NAMED("wlan_queue_lock");
 
 #ifndef RACH2_HOSTTEST
-static process_t *thread;
+static process_t *thread; /* made under the station's lock and never ended */
 /* Static storage starts them empty, so work queued before the thread exists
  * can wake them. */
 static wait_queue_t work_wq; /* the thread sleeps here */
@@ -34,6 +48,26 @@ static wait_queue_t idle_wq; /* a cancel waits here for a callback's end */
 static int threads_ready;
 static int thread_wanted;
 #endif
+
+void wlan_lock(void)
+{
+#ifndef RACH2_HOSTTEST
+    unsigned waited;
+
+    if (!sched_is_enabled()) {
+        for (waited = 0; !mutex_trylock(&station_lock) && waited < 100000; waited += 10)
+            k_udelay(10);
+        return;
+    }
+#endif
+    mutex_lock(&station_lock);
+}
+
+void wlan_unlock(void)
+{
+    if (mutex_held(&station_lock))
+        mutex_unlock(&station_lock);
+}
 
 /** Wake the thread to look at the queue again; IRQ-safe. */
 static void work_kick(void)
@@ -132,6 +166,7 @@ unsigned wlan_work_run_due(uint64_t now)
     uint64_t tick;
 
     for (;;) {
+        wlan_lock();
         /* Immediate work queued by a callback is due at the tick then. */
         tick = tick_count();
         if (tick > now)
@@ -140,6 +175,7 @@ unsigned wlan_work_run_due(uint64_t now)
         work = queue;
         if (!work || work->due > now) {
             spin_unlock_irqrestore(&queue_lock, flags);
+            wlan_unlock();
             return ran;
         }
         queue = work->next;
@@ -154,6 +190,7 @@ unsigned wlan_work_run_due(uint64_t now)
         flags = spin_lock_irqsave(&queue_lock);
         running = 0;
         spin_unlock_irqrestore(&queue_lock, flags);
+        wlan_unlock();
 #ifndef RACH2_HOSTTEST
         wq_wake_all(&idle_wq);
         sched_service_point();
@@ -174,13 +211,14 @@ static int work_ready(void *arg)
 }
 
 /** The thread, kwlan: sleep until the earliest work is due or new work
- * comes, then run what is due, holding the big lock as kernel code does.
- * The tick's switch waits for its sleeps and the service point after each
- * work (`wlan_work_run_due`). */
+ * comes, then run what is due, without the big lock a kernel thread starts
+ * with. The tick's switch waits for its sleeps and the service point after
+ * each work (`wlan_work_run_due`). */
 static void work_thread(void)
 {
     uint64_t armed;
 
+    bkl_exit();
     arch_irq_enable();
     for (;;) {
         armed = wlan_work_next_due();
@@ -231,9 +269,11 @@ int wlan_work_start(void)
 
 void wlan_work_threads_start(void)
 {
+    wlan_lock();
     threads_ready = 1;
     if (thread_wanted) {
         (void)wlan_work_start();
     }
+    wlan_unlock();
 }
 #endif
