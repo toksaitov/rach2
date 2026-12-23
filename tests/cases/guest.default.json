@@ -1444,6 +1444,7 @@
         {"assertion_id": "getcwd", "checks": "chdir to /vp/d works and getcwd reports it.", "source": "program"},
         {"assertion_id": "relative-open", "checks": "A relative open in the working directory works, and chdir back to the root.", "source": "program"},
         {"assertion_id": "cwd-unlocked", "checks": "On ext2, fstatat of a name relative to the working directory takes no hold of the big lock by bkl/calls, before a tmpfs is mounted elsewhere and after.", "source": "program"},
+        {"assertion_id": "names-unlocked", "checks": "On ext2, an open that makes its file, a link, a rename of a file, a symlink, a mkdir and an unlink of one of a file's names take no hold of the big lock by bkl/calls.", "source": "program"},
         {"assertion_id": "unlocked-shared", "checks": "On ext2, a walk without the big lock that a chroot or a chdir of a thread sharing the record comes between, held there by the walk gate, goes again under the big lock from the new working directory, and the gate counts the one walk given up.", "source": "program"},
         {"assertion_id": "full-shared", "checks": "On ext2, a full walk that a chroot or a chdir of a thread sharing the record comes between, held where it has taken its start and root by the walk gate, starts again from the new working directory and opens its file by inode, and the gate counts the restart.", "source": "program"},
         {"assertion_id": "shared-points", "checks": "On ext2, an O_CREAT open whose full walk the walk gate holds at a .., after it has read an absolute link, and at its end before its last check, while a thread sharing the record chroots, starts again in the new root from the new working directory and opens the file the path names there by inode and bytes, and the gate counts the restart.", "source": "program"},
@@ -1472,7 +1473,7 @@
       "branches": [
         {"group_id": "arch", "decided_by": "report", "alternatives": [{"alternative_id": "i686", "when": null, "assertions": ["old-stat-root"]}, {"alternative_id": "x86-64", "when": null, "assertions": []}]},
         {"group_id": "root", "decided_by": "report", "alternatives": [{"alternative_id": "krffs", "when": null, "assertions": ["link-krffs", "handle-krffs", "krffs-keep", "krffs-relocate", "krffs-attributes", "walk-climb"]}, {"alternative_id": "ext2", "when": null, "assertions": ["link-ext2-names", "link-ext2-read", "link-ext2-unlink", "unlocked-shared", "full-shared", "shared-points", "shared-links", "handle-ext2", "walk-restart", "walk-handoff", "walk-width", "walk-overlap", "walk-fault", "walk-cold", "walk-cold-fail", "walk-link-fail", "walk-trunc", "walk-handoffs"]}]},
-        {"group_id": "locks", "decided_by": "report", "alternatives": [{"alternative_id": "counted", "when": null, "assertions": ["cwd-unlocked"]}, {"alternative_id": "uncounted", "when": null, "assertions": []}]}
+        {"group_id": "locks", "decided_by": "report", "alternatives": [{"alternative_id": "counted", "when": null, "assertions": ["cwd-unlocked", "names-unlocked"]}, {"alternative_id": "uncounted", "when": null, "assertions": []}]}
       ],
       "termination": {"end": "exited", "value": 0},
       "progress": [],
