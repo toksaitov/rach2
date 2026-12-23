@@ -206,22 +206,20 @@ int32_t clock_cpu_target(int32_t clk, struct tgroup **tg, uint32_t *id, uint64_t
                          int *thread, int *user_only);
 
 /**
- * The clocks' part as well: the processor time, in nanoseconds, of the
- * target `clock_cpu_target` gave, the thread `id` of the process `tg`
- * whose `serial` is `serial` for `thread`, and the process `tg`, whose id
- * is `id`, otherwise, user time
- * alone for `user_only`, as Linux's posix_cpu_timer_set samples the task a
- * timer was made for and not the caller (kernel/time/posix-cpu-timers.c:
- * 719-751). The target is looked up by its id at every call and must still
- * be of `tg`, and a process's must still be its leader, so that a thread
- * that has ended, the leader among them, is sampled until it is reaped and
- * a process until its leader is, as Linux finds the task by its pid until
- * release_task detaches it; `tg` is held, and a thread given the id again
- * has another serial, so no other thread or process passes for it, as
- * Linux's timer keeps the struct pid, which a new thread of the same number
- * does not share. 0, or -ESRCH once the target is reaped, as Linux's
- * cpu_timer_task_rcu then finds no task. The caller holds the big lock and
- * `timer_lock`, under which the tick adds to the times
+ * The clocks' part as well: the processor time, in nanoseconds, of the target
+ * `clock_cpu_target` gave, the thread `id` of the process `tg` whose `serial`
+ * is `serial` for `thread`, and the process `tg`, whose id is `id`, otherwise,
+ * user time alone for `user_only`, as Linux's posix_cpu_timer_set samples the
+ * task a timer was made for and not the caller (kernel/time/posix-cpu-timers.c:
+ * 719-751). The target is looked up by its id at every call and must still be
+ * of `tg`, and a process's must still be its leader, so that a thread that has
+ * ended, the leader among them, is sampled until it is reaped and a process
+ * until its leader is, as Linux finds the task by its pid until release_task
+ * detaches it; `tg` is held, and a thread given the id again has another
+ * serial, so no other thread or process passes for it, as Linux's timer keeps
+ * the struct pid, which a new thread of the same number does not share. 0, or
+ * -ESRCH once the target is reaped, as Linux's cpu_timer_task_rcu then finds no
+ * task. The caller holds `timer_lock`, under which the tick adds to the times
  * (`ptimer_cpu_tick`).
  */
 int32_t clock_cpu_sample(const struct tgroup *tg, uint32_t id, uint64_t serial, int thread,

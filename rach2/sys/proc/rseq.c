@@ -200,10 +200,12 @@ void rseq_migrate(process_t *p)
 }
 
 /**
- * The look repeats while it is asked for again, since a write to the area
- * may sleep bringing its page in, and the switch marks the thread anew.
+ * Abort the current thread's section and update its area when a notice asks for
+ * it: 0 when the work is done, or -1 when the area failed. The look repeats
+ * while it is asked for again, since a write to the area may sleep bringing its
+ * page in, and the switch marks the thread anew.
  */
-int rseq_return_unlocked(isr_params_t *params)
+static int rseq_resume(isr_params_t *params)
 {
     process_t *p = current_proc;
 
@@ -221,16 +223,11 @@ int rseq_return_unlocked(isr_params_t *params)
  * entry to the kernel, which a thread in a loop may make only at the next
  * tick.
  */
-void rseq_return_failed(isr_params_t *params)
-{
-    rseq_fail(0);
-    deliver_signals(params);
-}
-
 void rseq_return(isr_params_t *params)
 {
-    while (rseq_return_unlocked(params) != 0) {
-        rseq_return_failed(params);
+    while (rseq_resume(params) != 0) {
+        rseq_fail(0);
+        deliver_signals(params);
     }
 }
 

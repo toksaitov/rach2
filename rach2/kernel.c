@@ -897,30 +897,36 @@ static void shell_lockup(const char *args)
 }
 
 /**
- * Write the core file of the current process, which the signal `signo`
- * ends, and let the threads parked for it go (`core_release`). Returns the
- * status the process ends with: `signo` with WCOREFLAG, which WCOREDUMP
- * reads, only when the whole file was written and no SIGKILL came during
- * the dump, and `signo` otherwise. A SIGKILL to the process during the dump
- * stops the file and makes the process's status SIGKILL's (`sig_complete`),
- * which WCOREFLAG then is not added to, as Linux 6.12.115's
- * `coredump_finish` leaves out 0x80 (fs/coredump.c:473-474). The
- * caller has set `in_syscall` and enabled interrupts, as a system call
- * writing the file would: the timer does not switch away in the middle of
- * the file system's work, and a disk that answers only by interrupt, as a
- * USB stick does, can be waited for.
+ * Write the core file of the current process, which the signal `signo` ends,
+ * and let the threads parked for it go (`core_release`). Returns the status the
+ * process ends with: `signo` with WCOREFLAG, which WCOREDUMP reads, only when
+ * the whole file was written and no SIGKILL came during the dump, and `signo`
+ * otherwise. A SIGKILL to the process during the dump stops the file and makes
+ * the process's status SIGKILL's (`sig_complete`), which WCOREFLAG then is not
+ * added to, as Linux 6.12.115's `coredump_finish` leaves out 0x80
+ * (fs/coredump.c:473-474). The look for that SIGKILL and the status are one
+ * region of the signals' lock, as there, and the file is written under the big
+ * lock, which the file systems need. The caller has set `in_syscall` and
+ * enabled interrupts, as a system call writing the file would: the timer does
+ * not switch away in the middle of the file system's work, and a disk that
+ * answers only by interrupt, as a USB stick does, can be waited for.
  */
 static int32_t terminate_core(int32_t signo)
 {
-    int32_t rc = fs_core_file(signo, current_proc->rlim[RLIM_CORE].cur);
-    uint32_t flags = kirq_save();
-    int dumped = rc == 0 && !(current_proc->sig_pending & KSIG_BIT(SIGKILL));
+    uint32_t flags;
+    int32_t rc;
+    int dumped;
 
+    bkl_enter();
+    rc = fs_core_file(signo, current_proc->rlim[RLIM_CORE].cur);
+    bkl_exit();
+    flags = signal_state_lock();
+    dumped = rc == 0 && !(current_proc->sig_pending & KSIG_BIT(SIGKILL));
     if (dumped) {
         current_proc->tg->exit_code = signo | WCOREFLAG;
     }
     current_proc->tg->core_dumping = 0;
-    kirq_restore(flags);
+    signal_state_unlock(flags);
     core_release();
     return dumped ? signo | WCOREFLAG : signo;
 }
@@ -955,22 +961,20 @@ void init_end_line(uint32_t pid, int32_t status)
  * one itself, or 0 when another thread's execve ends this one. Only the
  * dumper's event includes WCOREFLAG (fs/coredump.c:472-476).
  *
- * A core file is written (`terminate_core`) only when no other thread has
- * begun to end the process: the group's `core_dumping` is set before the
- * others are sent SIGKILL, each of them parks before it releases anything
- * (`core_park`), the file is written once all have parked (`core_notes`
- * waits for them) and before this thread releases anything, and the others
- * go on to their end after it, as Linux's `do_coredump` and `coredump_wait`
- * have it.
+ * A core file is written (`terminate_core`) only when no other thread has begun
+ * to end the process, which `proc_group_exit` judges in the region that begins
+ * the end: the group's `core_dumping` is set there before the others are sent
+ * SIGKILL, each of them parks before it releases anything (`core_park`), the
+ * file is written once all have parked (`core_notes` waits for them) and before
+ * this thread releases anything, and the others go on to their end after it, as
+ * Linux's `do_coredump` and `coredump_wait` have it.
  *
- * The teardown runs as a system call does, with `in_syscall` set and
- * interrupts on, also when the signal is acted on at an interrupt's return,
- * which comes here with them off: what it releases and writes may sleep on a
- * disk that answers only by interrupt, and the timer must not switch away in
- * the middle. Interrupts go off again once the process's end is published,
- * before its record can be freed or the processor given up. The choice of a
- * core and `proc_group_exit` run with interrupts off, since a fatal signal
- * posted from an interrupt begins the process's end too (`sig_complete`).
+ * The teardown runs as a system call does, with `in_syscall` set and interrupts
+ * on, also when the signal is acted on at an interrupt's return, which comes
+ * here with them off: what it releases and writes may sleep on a disk that
+ * answers only by interrupt, and the timer must not switch away in the middle.
+ * Interrupts go off again once the process's end is published, before its
+ * record can be freed or the processor given up.
  *
  * This thread releases the descriptor table and
  * its reference to the address space, switching off it before its page
@@ -1000,16 +1004,12 @@ void terminate_current_process(int32_t signo)
     pid = current_proc->tgid;
     is_init = (pid == init_pid && init_pid != 0);
     current_proc->in_syscall = 1;
-    arch_irq_disable();
-    core = (signo & WCOREFLAG) && !current_proc->tg->exiting && !current_proc->tg->exec_task &&
-           current_proc->mm->dumpable && current_proc->rlim[RLIM_CORE].cur >= PAGE_SIZE;
-    signo &= 0x7F;
-    if (core) {
-        current_proc->tg->core_dumping = 1;
-    }
-    proc_group_exit(signo);
-    event_status = current_proc->tg->exiting ? current_proc->tg->exit_code : 0;
     arch_irq_enable();
+    core = (signo & WCOREFLAG) && current_proc->mm->dumpable &&
+           current_proc->rlim[RLIM_CORE].cur >= PAGE_SIZE;
+    signo &= 0x7F;
+    core = proc_group_exit(signo, core) && core;
+    event_status = current_proc->tg->exiting ? current_proc->tg->exit_code : 0;
     if (core) {
         (void)terminate_core(signo);
         event_status = current_proc->tg->exit_code;

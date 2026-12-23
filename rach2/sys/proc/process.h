@@ -1388,13 +1388,12 @@ process_t *alloc_process(void);
 
 /** Allocate a child being built, with no descriptor table or stdio.
  * parent supplies the real uid, its group when thread is nonzero, and its
- * directories when share_fs is nonzero. A shared group gains a reference
- * but no live thread until fork_attach commits the child. The caller
- * installs shared or copied files and completes its context before making
- * it ready; free_process unwinds an unfinished record. NULL with
- * `*error` -EAGAIN when every id below `pid_max` is in use, as Linux's
- * alloc_pid returns, or -ENOMEM on allocation failure. The caller holds
- * the big kernel lock. */
+ * directories when share_fs is nonzero. A shared group gains a reference but no
+ * live thread until fork_attach commits the child. The caller installs shared
+ * or copied files and completes its context before making it ready;
+ * free_process unwinds an unfinished record. NULL with `*error` -EAGAIN when
+ * every id below `pid_max` is in use, as Linux's alloc_pid returns, or -ENOMEM
+ * on allocation failure. */
 process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs, int32_t *error);
 
 /** A zeroed kernel stack of KERNEL_STACK_SIZE bytes with an unmapped guard
@@ -1416,23 +1415,21 @@ void proc_unlist(process_t *p);
 
 /** Give back what the record `p`, off the list since `proc_unlist`, still
  * has: its exec workspace and path pages, its seccomp filters, and, where its
- * thread never ran, its directories, its namespaces and its descriptor
- * table, whose descriptors were released, telling
- * the parts that follow processes in groups (`proc_hook_release`,
- * proc_hooks.h); then drop the list's reference to the record
- * (`proc_ref_put`), whose last one frees the record, its kernel stack, its
- * floating-point area and its holds on its credentials, its PID namespace
- * and its thread group a grace period later.
- * The thread may still be running, on its way to its last switch
- * (`proc_task_dead`), or be the caller itself. The caller holds no spinlock,
- * and the big lock for a record whose thread never ran, since the end of its
- * namespaces needs it; a thread that ended has given its own back
- * (`proc_exit_cleanup`). The record has no address space (`mm_drop`). */
+ * thread never ran, its directories, its namespaces and its descriptor table,
+ * whose descriptors were released, telling the parts that follow processes in
+ * groups (`proc_hook_release`, proc_hooks.h); then drop the list's reference to
+ * the record (`proc_ref_put`), whose last one frees the record, its kernel
+ * stack, its floating-point area and its holds on its credentials, its PID
+ * namespace and its thread group a grace period later. The thread may still be
+ * running, on its way to its last switch (`proc_task_dead`), or be the caller
+ * itself. The caller holds no spinlock. A thread that ended has given its
+ * namespaces back (`proc_exit_cleanup`), and the end of another's takes the big
+ * lock itself (`ns_exit`). The record has no address space (`mm_drop`). */
 void proc_free_parts(process_t *p);
 
 /** Free a record that is not a thread which ended: `proc_unlist` and
- * `proc_free_parts`, under the big lock. Only a holder of a reference may
- * refer to the record afterwards. A NULL `proc` is ignored. */
+ * `proc_free_parts`. Only a holder of a reference may refer to the record
+ * afterwards. A NULL `proc` is ignored. */
 void free_process(process_t *proc);
 
 /** Free the record of the thread `p`, which has ended and which no wait
@@ -1893,10 +1890,14 @@ int proc_exit_cleanup(int32_t status);
 void proc_session_end(void);
 
 /** Begin the end of the current process: send every other thread SIGKILL,
- * and have the process end with the encoded wait status `code` whichever
- * thread ends last. A process already ending keeps its status, and one in
- * another thread's execve is left to it. Defined in syscall_proc.c. */
-void proc_group_exit(int32_t code);
+ * and have the process end with the encoded wait status `code` whichever thread
+ * ends last, with its core to be written by the caller first when `core` is
+ * nonzero (`core_dumping`). A process already ending keeps its status, and one
+ * in another thread's execve is left to it. Returns 1 when this call began the
+ * end, so that of two threads that a signal ends at once one alone writes the
+ * core, as Linux's coredump_wait takes the group under the siglock, and 0
+ * otherwise. Defined in syscall_proc.c. */
+int proc_group_exit(int32_t code, int core);
 
 /** End the calling thread with the wait status `code`, and with the last
  * thread the process. Does not return: an init that ends under the debug
@@ -2031,12 +2032,11 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
 void signal_post(process_t *target, int signo);
 
 /**
- * Set the park of the cgroup controllers: `park` runs at each return to
- * user mode of a thread whose `cgroup_freeze` or `cgroup_throttle` is set
- * and that has no SIGKILL
- * pending, with the big lock held and before any signal is taken, and
- * returns nonzero when it slept, so that the return looks again. Called
- * once at boot. Defined in syscall_proc.c, as are the two calls after it.
+ * Set the park of the cgroup controllers: `park` runs at each return to user
+ * mode of a thread whose `cgroup_freeze` or `cgroup_throttle` is set and that
+ * has no SIGKILL pending, with no lock held and before any signal is taken, and
+ * returns nonzero when it slept, so that the return looks again. Called once at
+ * boot. Defined in syscall_proc.c, as are the two calls after it.
  */
 void signal_set_park(int (*park)(void));
 
@@ -2196,29 +2196,27 @@ uint32_t signal_state_lock(void);
 void signal_state_unlock(uint32_t flags);
 
 /**
- * Act on the current thread's pending signals on a return to user mode
- * through the frame `tf`, and on no other return: ignore them, end or stop
- * the process, or give one handler its frame; restart a restartable system
- * call a signal interrupted when no handler runs or the handler has
- * SA_RESTART.
- * `isr_leave_work` calls it on a return to user mode that has signal work,
- * with interrupts on and the big lock held, and again while the thread's
- * `sig_woken` stays set. Defined in syscall_proc.c.
+ * Act on the current thread's pending signals on a return to user mode through
+ * the frame `tf`, and on no other return: ignore them, end or stop the process,
+ * or give one handler its frame; restart a restartable system call a signal
+ * interrupted when no handler runs or the handler has SA_RESTART.
+ * `isr_leave_work` calls it on a return to user mode that has signal work, with
+ * interrupts on and no lock held, and again while the thread's `sig_woken`
+ * stays set. Defined in syscall_proc.c.
  */
 struct isr_params;
 void deliver_signals(struct isr_params *tf);
 
 /**
  * Nonzero when a return to user mode through `tf` has work for
- * `deliver_signals`: the thread's signal flag set (`sig_woken`), which a
- * signal to deliver and a stop to take set, a call to restart, a mask to put
- * back, a seized thread's first stop or a stop its tracer asked for (PT_START,
+ * `deliver_signals`: the thread's signal flag set (`sig_woken`), which a signal
+ * to deliver and a stop to take set, a call to restart, a mask to put back, a
+ * seized thread's first stop or a stop its tracer asked for (PT_START,
  * PT_INTERRUPT). A tracer alone is no work: its system call stops are the
- * dispatcher's. `isr_leave` asks it for an entry that ran without the big
- * lock, and takes the lock only for this work, as Linux's exit to user mode
- * acts only on its work flags. Read with interrupts off and no lock: a signal
- * posted after the read interrupts the processor (`sig_wake`), and is acted
- * on at that interrupt's return. Defined in syscall_proc.c.
+ * dispatcher's. `isr_leave_work` asks it, as Linux's exit to user mode acts
+ * only on its work flags. Read with interrupts off and no lock: a signal posted
+ * after the read interrupts the processor (`sig_wake`), and is acted on at that
+ * interrupt's return. Defined in syscall_proc.c.
  */
 int signal_return_work(const struct isr_params *tf);
 
