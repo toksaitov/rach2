@@ -35,6 +35,14 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | `swapmusl` and `swapvmamusl` with one processor, both architectures, and `forkyieldmusl huge` (x86-64) on the lock checker's kernels | 08:25 | all pass, no report |
 | Power cuts `ext2cut renames-beside`, i686 and x86-64 | 08:43, 08:44 | 10,611 and 11,404 cuts: `e2fsck -fn` passes and the volume mounts after each |
 
+## What failed on the way
+
+* `zap-8192` and `zap-4096` failed at 07:56, each with one hold of the big lock past 16 ms. A limit on the processor time of all accounts, 2000 ms in each 100, stopped every guest for up to 38 ms at a time, in 5646 of 10,228 periods. The kernel's record gives 20.8 of the hold's 20.9 ms to the host, and 35.1 of 35.4. With processors of their own both cases pass, on this kernel and on 58310f9c6. `memprobe` now judges a hold without the host's time in it.
+* Three older failures of the same cases had no such time in their records, 39 to 64 ms without a tick beside at most 3.7 ms of steal. They came at a load of 36 to 60 on 32 processors, 58310f9c6 fails so too when a busy program shares the guest's processors, and none came again on quiet ones. The cause is not proved.
+* `renlockmusl` was stopped after 150 s of silence on the lock checker's kernels. Its last row waits for a flush in each of 3000 rounds, and power cuts beside it made a flush 14 ms. It now prints a line for every 300 rounds.
+* `zap-8192` cannot pass on the lock checker's kernel, which walks all page entries in one hold (`paging_rss_check`).
+* The first run on the lock checker's kernels booted plain ones, since the script did not pass the checker's flag to `make`. It was not counted.
+
 ## The head with the repair of rmdir
 
 Loop v found that a file moved out of a directory lost its only name when the directory was removed at once and the power went before the cache had written the new one (#6873). `later/moved-out`, 72c024d67, is the installation's branch with the repair, 42 lines in `ext2_dir.c`, and a line of progress in `renlockmusl`. The kernels proved here were built from the same sources under another commit and differ from its own in the 12 bytes of the commit's name.
