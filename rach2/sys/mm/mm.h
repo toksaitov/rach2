@@ -326,8 +326,9 @@ void mm_put(struct mm *mm);
 /**
  * `mm_put` for a caller that cannot wait for the end of a space, since it
  * holds a lock of a file or of another space: the last count leaves that end
- * to the kernel thread kmmput. The end closes the program's file, which takes
- * the locks of the file's mount. Linux's mmput_async. Does not sleep.
+ * to the kernel thread kmmput. The end writes back what the space stored in
+ * the files it mapped, each under that file's lock. Linux's mmput_async. Does
+ * not sleep.
  */
 void mm_put_async(struct mm *mm);
 
