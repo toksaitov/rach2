@@ -8,7 +8,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/blockmax_host.c
  * host-deps: tests/host/compat/pressure_host.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/psi_none.c tests/host/compat/atomic_host.c
  *
  * The fake devices are polled and fault-safe, and each is backed by a memory
  * image. `block_request` is stubbed to call the device's own read or write,
@@ -1479,48 +1479,52 @@ static void pointer_order_rows(void)
     bcache_sync(&vast);
 }
 
-/* What `read_in_write` copied, in the write of block 72 for block 61. */
-static int copied_named, copied_way, copied_past, busy_named;
-static unsigned char copied_byte;
+/* What `read_in_write` read, in the write of block 72 for block 61. */
+static int shared_way, busy_named;
+static unsigned char shared_byte;
 
 /** Another process's reads while the data block 72 of `vast` is on its way
  * for the pointer block 61 that waits for it. */
 static void read_in_write(void)
 {
-    unsigned char byte = 0, two[2];
+    struct bbuf *b;
 
-    busy_named = bcache_busy(&vast, 61);
-    copied_named = bcache_copy_written(&vast, 61, 0, &copied_byte, 1);
-    copied_way = bcache_copy_written(&vast, 72, 0, &byte, 1);
-    copied_past = bcache_copy_written(&vast, 61, BCACHE_BLOCK_BYTES - 1u, two, 2);
+    busy_named = bcache_busy(&vast, 61) && !bcache_ready(&vast, 61);
+    b = bcache_share(&vast, 61);
+    if (b) {
+        shared_byte = b->data[0];
+        bcache_unshare(b);
+    }
+    b = bcache_share(&vast, 72);
+    shared_way = b != 0;
+    if (b) {
+        bcache_unshare(b);
+    }
 }
 
 /**
- * Check that a block a write-out holds is read meanwhile
- * (`bcache_copy_written`), on `vast`: a pointer block held while the data it
- * waits for is written gives its bytes, as the data block in the request
- * does, and a range past its end none; once the write has ended, and while a
- * caller that may change the block holds it, the copy leaves it to a get.
+ * Check that a block a write-out holds is read meanwhile (`bcache_share`), on
+ * `vast`: a pointer block held while the data it waits for is written gives
+ * its bytes, as the data block in the request does; and while a caller that
+ * may change the block holds it, it is left to a get.
  */
 static void written_read_rows(void)
 {
-    unsigned char byte = 0;
     struct bbuf *b;
 
     bcache_invalidate(&vast);
     dirty_for(&vast, 72, 7, 0);
     dirty_pointer_for(&vast, 61, 7, 1);
-    check(bcache_copy_written(&vast, 61, 0, &byte, 1) == 0,
-          "a block nobody holds is left to a get");
+    check(bcache_ready(&vast, 61) && !bcache_ready(&vast, 60),
+          "a cached block nobody holds is ready for a get, and one the cache lacks is not");
     writes_made = 0;
     write_hook = read_in_write;
     check(bcache_sync_block(&vast, 61) == 0 && writes_made == 2 && writes_lba[0] == 72 * 8 &&
-              busy_named && copied_named && copied_byte == 0xC1 && copied_way,
+              busy_named && shared_byte == 0xC1 && shared_way,
           "a pointer block held while the data before it is written is read without a wait");
-    check(!copied_past, "and no byte past its end is");
     b = bcache_get(&vast, 61);
-    check(bcache_copy_written(&vast, 61, 0, &byte, 1) == 0,
-          "a block held by a caller that may change it is not copied");
+    check(bcache_share(&vast, 61) == 0 && !bcache_ready(&vast, 61),
+          "a block held by a caller that may change it is not shared");
     bcache_release(b);
     bcache_invalidate(&vast);
 }
@@ -3280,6 +3284,66 @@ static void pause_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
+/** The misuse for `panic_row`: give back a share nobody has. */
+static void unshare_it(void *arg)
+{
+    bcache_unshare(arg);
+}
+
+/**
+ * A block shared by its readers (`bcache_share`): only one that is cached and
+ * not held for a change is shared; it is written out, but neither evicted,
+ * freed nor invalidated, while it is; and a device that goes leaves it to its
+ * last reader.
+ */
+static void share_rows(void)
+{
+    struct bbuf *b, *r1, *r2, *c;
+    uint32_t written = 0;
+    int i;
+
+    bcache_invalidate(&fake);
+    bcache_invalidate(&other);
+    bcache_set_limit(BCACHE_BUFFERS);
+    check(bcache_share(&fake, 5) == 0, "a block the cache lacks is not shared");
+    b = bcache_get(&fake, 5);
+    check(bcache_share(&fake, 5) == 0, "nor one held by a caller that may change it");
+    b->data[0] = 0x51;
+    bcache_dirty(b);
+    bcache_release(b);
+    r1 = bcache_share(&fake, 5);
+    r2 = bcache_share(&fake, 5);
+    check(r1 == b && r2 == b && b->data[0] == 0x51, "two readers share its one buffer");
+    check(bcache_device_holds(&fake) == 1 && bcache_busy(&fake, 5),
+          "which counts as held and busy");
+    writes_made = 0;
+    check(bcache_sync(&fake) == 0 && writes_made == 1 && !b->dirty, "a sync writes it beside them");
+    for (i = 0; i < 2 * BCACHE_BUFFERS; i++) {
+        c = bcache_get(&other, (uint64_t)(i % (BIG_SECTORS / 8)));
+        bcache_release(c);
+    }
+    (void)bcache_shrink(100000, 1, &written);
+    bcache_forget(&fake, 5);
+    check(b->dev == &fake && b->blk == 5 && b->data[0] == 0x51,
+          "misses, a shrink and a forget leave it to them");
+    check(bcache_invalidate(&fake) == -EBUSY, "invalidation is EBUSY while it is shared");
+    bcache_device_gone(&fake);
+    check(b->dev == &fake && b->discard && b->data[0] == 0x51,
+          "a device that goes leaves it to its readers");
+    check(bcache_share(&fake, 5) == 0, "and no new one shares it");
+    bcache_unshare(r1);
+    check(b->dev == &fake, "the first to leave leaves it to the other");
+    bcache_unshare(r2);
+    check(b->dev == 0 && !b->discard && bcache_device_holds(&fake) == 0,
+          "and the last one drops it");
+    fake.flags &= ~BLOCK_GONE;
+    b = bcache_get(&fake, 5);
+    bcache_release(b);
+    panic_row(unshare_it, b, "a share that nobody has", "the end of a share nobody has panics");
+    bcache_invalidate(&fake);
+    bcache_invalidate(&other);
+}
+
 int main(int argc, char **argv)
 {
     struct bbuf *b, *c, *d;
@@ -3880,6 +3944,7 @@ int main(int argc, char **argv)
     release_wake_rows();
     pause_rows();
     drop_rows();
+    share_rows();
     check(wb_depth == 0, "every call gives the write lock back");
 
     if (fails == 0) {

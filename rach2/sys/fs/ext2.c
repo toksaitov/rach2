@@ -953,7 +953,7 @@ static int planning(const struct ext2_mount *em)
  * out under the lock. */
 static int plan_lacks(struct ext2_mount *em, uint64_t blk)
 {
-    return !bcache_cached(em->dev, blk) || bcache_busy(em->dev, blk);
+    return !bcache_ready(em->dev, blk);
 }
 
 /** Whether the mount's device failed a write or is gone, which no wait for
@@ -1014,8 +1014,8 @@ static struct bbuf *volume_get(struct ext2_mount *em, uint64_t blk, int *rc)
  * otherwise. */
 int ext2_plan_has(struct ext2_mount *em, uint32_t blk)
 {
-    if (planning(em) && ((!ext2_writeback_has(em, blk) && !bcache_cached(em->dev, blk)) ||
-                         bcache_busy(em->dev, blk))) {
+    if (planning(em) && plan_lacks(em, blk) &&
+        (!ext2_writeback_has(em, blk) || bcache_busy(em->dev, blk))) {
         current_proc->fs_missed = blk;
         return -EAGAIN;
     }
@@ -1032,6 +1032,9 @@ void ext2_volume_fetch(struct ext2_mount *em, uint64_t blk)
     struct bbuf *b;
     int rc;
 
+    if (bcache_ready(em->dev, blk)) {
+        return;
+    }
     bcache_wait_unheld(em->dev, blk);
     if (ext2_writeback_has(em, (uint32_t)blk) || bcache_cached(em->dev, blk)) {
         return;
@@ -1134,14 +1137,60 @@ struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint6
 }
 
 /**
+ * Share cache block `blk` of the volume, which the caller reads as a block of
+ * kind `kind`, with other readers (`bcache_share`): the buffer, also one that a
+ * write-out holds, whose end so is not waited for, or NULL for one that the
+ * cache cannot share. A bitmap that is written out is not shared with a plan,
+ * whose caller goes on to change it, and would wait the write out under the
+ * group's lock.
+ */
+static struct bbuf *cache_share(struct ext2_mount *em, int kind, uint64_t blk)
+{
+    struct bbuf *b = bcache_share(em->dev, blk);
+
+    if (b && b->writing && kind == READ_BITMAP && planning(em)) {
+        bcache_unshare(b);
+        return 0;
+    }
+    return b;
+}
+
+/**
+ * Share block `b` of the volume, of kind `kind`, with other readers and point
+ * `*data` at its bytes in the cache: the buffer, which `bcache_unshare` gives
+ * back under the rules of `bcache_share`, or NULL for a block to be read by
+ * `ext2_read_bytes`, since it cannot be shared (`cache_share`) or the batch has
+ * an image of it. The caller has the lock that keeps the block's bytes, so no
+ * image is made of it meanwhile.
+ */
+struct bbuf *ext2_block_share(struct ext2_mount *em, int kind, uint32_t b, const uint8_t **data)
+{
+    uint64_t off = (uint64_t)b * em->block_size;
+    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    struct bbuf *buf;
+
+    if (ext2_writeback_has(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT))) {
+        return 0;
+    }
+    buf = cache_share(em, kind, off >> BCACHE_BLOCK_SHIFT);
+    if (buf && in + em->block_size > buf->bytes) {
+        bcache_unshare(buf);
+        return 0;
+    }
+    if (buf) {
+        *data = buf->data + in;
+    }
+    return buf;
+}
+
+/**
  * The read primitive: copy `len` bytes at byte offset `off` of the volume
  * into `dst`, read as a block of kind `kind` of inode `ino`, or of no inode
  * at 0, under the kind's rules (`read_rules`), one cache block at a time,
  * from the batch's image of a block when it has one, since the batch's
- * writes are not in the cache yet, and from a buffer a write-out holds
- * without waiting for its end (`bcache_copy_written`), but for a bitmap a
- * plan searches: the caller goes on to change it, and would wait the write
- * out under the group's lock. The offset is 64 bits, so the volume's size is
+ * writes are not in the cache yet, and else from the block's buffer, shared
+ * with other readers when it can be (`cache_share`) and held otherwise. The
+ * offset is 64 bits, so the volume's size is
  * the block layer's business and not this reader's. 0, -EIO, or -EAGAIN for
  * a block the cache lacks, or such a bitmap, under a plan (`volume_get`).
  */
@@ -1164,24 +1213,28 @@ int ext2_read_bytes(struct ext2_mount *em, int kind, uint32_t ino, uint64_t off,
         if (take > len) {
             take = len;
         }
-        if (ext2_writeback_copy(em, (uint32_t)blk, in, out, take, 0) ||
-            (!(kind == READ_BITMAP && planning(em)) &&
-             bcache_copy_written(em->dev, blk, in, out, take))) {
-            out += take;
-            off += take;
-            len -= take;
-            continue;
+        if (!ext2_writeback_copy(em, (uint32_t)blk, in, out, take, 0)) {
+            int shared = (b = cache_share(em, kind, blk)) != 0, whole;
+
+            if (!shared) {
+                b = volume_get(em, blk, &rc);
+            }
+            if (!b) {
+                return read_failed(em, kind, ino, block, rc);
+            }
+            whole = in + take <= b->bytes;
+            if (whole) {
+                k_memcpy(out, b->data + in, take);
+            }
+            if (shared) {
+                bcache_unshare(b);
+            } else {
+                bcache_release(b);
+            }
+            if (!whole) {
+                return read_failed(em, kind, ino, block, -EIO);
+            }
         }
-        b = volume_get(em, blk, &rc);
-        if (!b) {
-            return read_failed(em, kind, ino, block, rc);
-        }
-        if (in + take > b->bytes) {
-            bcache_release(b);
-            return read_failed(em, kind, ino, block, -EIO);
-        }
-        k_memcpy(out, b->data + in, take);
-        bcache_release(b);
         out += take;
         off += take;
         len -= take;

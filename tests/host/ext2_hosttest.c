@@ -10555,25 +10555,24 @@ static void truncate_retry_row(void)
           "and e2fsck finds the volume whole");
 }
 
-/* The read of the block bitmap from which `abandon_turn` fails every read, 0
-   for none, and the reads of it counted. */
-static int64_t abandon_block = -1;
-static uint64_t abandon_table; /* new inode's table block in the control run */
-static int abandon_from, abandon_reads;
+/* The new inode's table block, from the whole run, or -1 during it; and the
+   reads since the one of that block, which the create makes for the inode. */
+static int64_t abandon_table = -1;
+static int abandon_reads;
 
-/** Count reads of the block bitmap before reclaim takes its turn. On the
- * chosen read, evict the new inode's slot and fail this and later reads, so
- * the last put must read the slot to zero it. */
+/** Count the reads after the one of the new inode's table block before
+ * reclaim takes its turn. On the first, evict the new inode's slot and fail
+ * this and later reads, so the last put must read the slot to zero it. */
 static void abandon_turn(void)
 {
-    if (read_covers(abandon_block)) {
+    if (abandon_reads > 0 || read_covers(abandon_table)) {
         abandon_reads++;
-        if (abandon_reads == abandon_from) {
+        if (abandon_reads == 2) {
             reclaim_table = abandon_table;
         }
     }
     pass_turn();
-    if (abandon_from > 0 && abandon_reads >= abandon_from) {
+    if (abandon_reads >= 2) {
         fail_read_hits++;
         read_fails = 1;
     }
@@ -10581,32 +10580,30 @@ static void abandon_turn(void)
 
 /**
  * Create /dst/new on a fresh volume whose /dst has one full block, under
- * reclaim at every read, with every read failed from the `from`th read of
- * the block bitmap on (none for 0); the reads of it in `*reads`, and the
- * create's result returned, or 1 when the volume would not come to it. The
- * volume is left mounted, with the new node given back.
+ * reclaim at every read, with every read failed after the one of block
+ * `table`, the new inode's (none for -1). The create's result, or 1 when the
+ * volume would not come to it; `abandon_table` is the new inode's block when
+ * it was made. The volume is left mounted, with the new node given back.
  */
-static int abandon_run(int from, int *reads)
+static int abandon_run(int64_t table)
 {
     void *dst, *n;
     int rc;
 
-    *reads = 0;
     if (growth_mount(1) != 0) {
         return 1;
     }
     fflush(image);
-    abandon_block = debugfs_number(wimg, "stats", "block bitmap at ");
     dst = walk("/dst", &rc);
-    if (!dst || abandon_block <= 0 || OPS->sync(&mnt) != 0 || bcache_invalidate(&dev) != 0) {
+    if (!dst || OPS->sync(&mnt) != 0 || bcache_invalidate(&dev) != 0) {
         if (dst) {
             OPS->put(&mnt, dst);
         }
         unmount_image();
         return 1;
     }
+    abandon_table = table;
     abandon_reads = 0;
-    abandon_from = from;
     fail_read_hits = 0;
     last_warn[0] = 0;
     reuse_done = 0;
@@ -10614,15 +10611,14 @@ static int abandon_run(int from, int *reads)
     start_turns(reuse_reclaim);
     n = make_file(dst, "new", &rc);
     read_pause = 0;
-    abandon_from = 0;
+    abandon_table = -1;
     read_fails = 0;
     reuse_done = 1;
     finish_turns();
-    *reads = abandon_reads;
     if (n) {
         uint32_t slot;
 
-        abandon_table = node_table_lba(n, &slot) / 8;
+        abandon_table = (int64_t)(node_table_lba(n, &slot) / 8);
         OPS->put(&mnt, n);
     }
     OPS->put(&mnt, dst);
@@ -10640,30 +10636,31 @@ static const char *const abandon_findings[] = {
 /**
  * A new inode that a create could not name is freed at its last put, whose
  * failure is reported. /dst/new is created once whole under reclaim at every
- * read, counting the reads of the block bitmap, and then on a fresh volume
- * with every read failed from the last of them on, which is the search for a
- * block for the full directory after the inode is made. The create must fail,
- * the free of the inode must fail and say so (`node_free`), and the mount must
- * stay writable; after the unmount the error bit must be on the disk and
- * e2fsck must find only the inode without a name.
+ * read, which tells the new inode's table block, and then on a fresh volume
+ * with every read after the one of that block failed. /dst's one block is
+ * full, so the first of those is the block bitmap's, for the block that the
+ * directory grows by, after its search and after the inode is made. The
+ * create must fail, the free of the inode must fail and say so (`node_free`),
+ * and the mount must stay writable; after the unmount the error bit must be on
+ * the disk and e2fsck must find only the inode without a name.
  */
 static void abandon_row(void)
 {
-    int rc, n, got;
+    int rc;
 
-    rc = abandon_run(0, &n);
-    check(rc == 0 && n > 0, "a create in a directory of one full block runs whole under "
-                            "reclaim at every read");
-    if (rc != 0 || n == 0) {
-        printf("  rc %d, reads of the block bitmap %d\n", rc, n);
+    rc = abandon_run(-1);
+    check(rc == 0 && abandon_table > 0, "a create in a directory of one full block runs whole "
+                                        "under reclaim at every read");
+    if (rc != 0 || abandon_table <= 0) {
+        printf("  rc %d, the new inode's table block %ld\n", rc, (long)abandon_table);
         unmount_image();
         return;
     }
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "and the volume is clean");
-    rc = abandon_run(n, &got);
+    rc = abandon_run(abandon_table);
     check(rc < 0 && fail_read_hits > 1 && strstr(last_warn, "not freed at its last put") &&
               (mnt.flags & VFS_MS_RDONLY) == 0,
-          "a create whose search for a block fails after its inode is made fails, and the free "
+          "a create whose directory cannot grow after its inode is made fails, and the free "
           "of the inode, which cannot read, is reported, the mount writable");
     if (rc >= 0 || fail_read_hits < 2 || !strstr(last_warn, "not freed at its last put")) {
         printf("  rc %d, failed reads %d, last warning '%s'\n", rc, fail_read_hits, last_warn);

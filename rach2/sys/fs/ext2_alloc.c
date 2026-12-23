@@ -35,20 +35,46 @@ int ext2_gd_store(struct ext2_mount *em, uint32_t g)
     return gd_write(em, g, WRITE_THROUGH);
 }
 
+/** The first clear bit of `bits`, the bytes of a block, at or after `from` and
+ * before `count`, or `count` when every one is set. Words with every bit set
+ * are passed over whole, as Linux's `find_next_zero_bit` does. */
+static uint32_t first_clear(const uint8_t *bits, uint32_t from, uint32_t count)
+{
+    uint32_t i = from;
+
+    while (i < count) {
+        if (i % 32 == 0 && ext2_le32(bits + i / 8) == 0xFFFFFFFFu) {
+            i += 32;
+        } else if ((bits[i / 8] >> (i % 8)) & 1u) {
+            i++;
+        } else {
+            return i;
+        }
+    }
+    return count;
+}
+
 /**
  * The first clear bit at or after `from` and before `count` of the bitmap
- * in block `bitmap_block`, into `*out`, or `count` when every one is set.
- * The bitmap is read 64 bytes at a time and a byte with every bit set is
- * passed over whole, so an allocation in a group whose first part is full
- * does not read each of its bits through the cache alone. 0, or the
- * errors of the read primitive, a failed read reported (READ_BITMAP).
+ * in block `bitmap_block`, into `*out`, or `count` when every one is set. The
+ * bitmap is searched in the cache's buffer, as Linux's `ext2_new_inode`
+ * searches it, when that can be shared (`ext2_block_share`), and otherwise
+ * read 64 bytes at a time. The caller holds the group's lock. 0, or the errors
+ * of the read primitive, a failed read reported (READ_BITMAP).
  */
 static int bits_first_clear(struct ext2_mount *em, uint32_t bitmap_block, uint32_t from,
                             uint32_t count, uint32_t *out)
 {
     uint8_t chunk[64];
+    const uint8_t *bits;
+    struct bbuf *buf = ext2_block_share(em, READ_BITMAP, bitmap_block, &bits);
     uint32_t i = from;
 
+    if (buf) {
+        *out = first_clear(bits, from, count);
+        bcache_unshare(buf);
+        return 0;
+    }
     while (i < count) {
         uint32_t first = i / 8;
         uint32_t take = (count - 1) / 8 - first + 1;
