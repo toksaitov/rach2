@@ -2694,6 +2694,29 @@ static int fd_synth_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *ou
 }
 
 /**
+ * `vfs_node_path` of the directory `node` of `mnt`, for a caller that may wait
+ * (`vfs_seq_wait`): a type finds no name of a directory that is being renamed
+ * or moved between the change's two halves, so an -ENOENT stands only when
+ * nothing has changed what a path names while the type looked, and is asked
+ * for again otherwise, as Linux's `prepend_path` begins again when
+ * `rename_lock` has moved (fs/d_path.c in 6.12).
+ */
+static int dir_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
+{
+    uint64_t seq;
+    int known = vfs_seq_read(&seq);
+    int rc = vfs_node_path(mnt, node, out, cap);
+
+    while (rc == -ENOENT && !(known && vfs_seq_still(seq)) && !vfs_seq_mine() &&
+           !vfs_ns_held_by_caller()) {
+        vfs_seq_wait(&seq);
+        known = 1;
+        rc = vfs_node_path(mnt, node, out, cap);
+    }
+    return rc;
+}
+
+/**
  * The absolute path of the directory a descriptor is open on, into `out` of
  * `cap` bytes: what its `*at` calls resolve relative names against, and what
  * `fchdir` makes the working directory.
@@ -2730,7 +2753,7 @@ static int fd_dir_path(fd_entry_t *entry, char *out, uint32_t cap, int *outside)
         struct vfs_mount *vm = entry->ofd->vmnt;
 
         if (vm->type->ops->path) {
-            r = vfs_node_path(vm, entry->ofd->vnode, out, cap);
+            r = dir_node_path(vm, entry->ofd->vnode, out, cap);
             return r != 0 ? r : path_in_root_at(out, outside);
         }
         if (!entry->ofd->dirpath || k_strlen(entry->ofd->dirpath) + 1 > cap) {
