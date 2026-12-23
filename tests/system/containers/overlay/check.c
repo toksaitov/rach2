@@ -12,8 +12,15 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+
+#define MAPPED 9000 /* bytes of the lower file that is mapped, in three pages */
+#define LISTED 60   /* names that each layer has of the directory `many` */
+#define SHARED 20   /* those of them that both have */
 
 /** Report a failed operation and power off the guest. */
 static void require(int ok, const char *what)
@@ -68,6 +75,44 @@ static void mount_view(void)
     require(mount("overlay", "/merged", "overlay", 0, disk ? paths : user) == 0, "mount overlay");
 }
 
+/** Copy the check's own program to `name`, which a lower layer then has. */
+static void copy_program(const char *name)
+{
+    static char bytes[16384];
+    int from = open("/proc/self/exe", O_RDONLY);
+    int to = open(name, O_CREAT | O_EXCL | O_WRONLY, 0755);
+    ssize_t n;
+
+    require(from >= 0 && to >= 0, "open program");
+    while ((n = read(from, bytes, sizeof(bytes))) > 0) {
+        require(write(to, bytes, (size_t)n) == n, "copy program");
+    }
+    require(n == 0 && close(from) == 0 && close(to) == 0, "close program");
+}
+
+/** Make the lower files that `listing` and `mappings` read. */
+static void prepare_files(void)
+{
+    static char bytes[MAPPED];
+    char name[40];
+    int fd, i;
+
+    require(mkdir("/back/near/many", 0755) == 0 && mkdir("/back/far/many", 0755) == 0,
+            "make directory of many names");
+    for (i = 0; i < LISTED; i++) {
+        snprintf(name, sizeof(name), "/back/near/many/name-%03d", i);
+        make_file(name, "");
+        snprintf(name, sizeof(name), "/back/far/many/name-%03d", LISTED - SHARED + i);
+        make_file(name, "");
+    }
+    for (i = 0; i < MAPPED; i++) {
+        bytes[i] = (char)('a' + i % 23);
+    }
+    fd = open("/back/far/mapped", O_CREAT | O_EXCL | O_WRONLY, 0644);
+    require(fd >= 0 && write(fd, bytes, MAPPED) == MAPPED && close(fd) == 0, "make mapped file");
+    copy_program("/back/near/program");
+}
+
 /** Make two layers with a conflict and one opaque directory. */
 static void prepare(void)
 {
@@ -101,6 +146,7 @@ static void prepare(void)
     make_file("/back/near/remove/a", "old a");
     make_file("/back/near/remove/b", "old b");
     make_file("/back/near/remove/c", "old c");
+    prepare_files();
     require(setxattr("/back/near/sub/value", "user.check", "yes", 3, 0) == 0,
             "set lower attribute");
 }
@@ -126,6 +172,109 @@ static void layers(void)
     }
     require(closedir(d) == 0 && value == 1 && other == 1 && dots == 2, "list merged directory");
     puts("overlay: merged lookup and listing");
+}
+
+/** Remove each name of a merged directory as a listing gives it, with room
+ * for a few in each call, as `rm -r` does: the listing misses none, so that
+ * the directory can be removed after it. */
+static void listing(void)
+{
+    static union {
+        struct dirent first;
+        char bytes[200];
+    } buf;
+    int fd = open("/merged/many", O_RDONLY | O_DIRECTORY), removed = 0;
+    long n, at;
+
+    require(fd >= 0, "open directory of many names");
+    while ((n = syscall(SYS_getdents64, fd, buf.bytes, sizeof(buf.bytes))) > 0) {
+        for (at = 0; at < n;) {
+            struct dirent *ent = (struct dirent *)(void *)(buf.bytes + at);
+
+            at += ent->d_reclen;
+            if (ent->d_name[0] != '.') {
+                require(unlinkat(fd, ent->d_name, 0) == 0, "remove a name as it is listed");
+                removed++;
+            }
+        }
+    }
+    require(n == 0 && close(fd) == 0, "end of the listing");
+    require(removed == 2 * LISTED - SHARED, "each name listed once");
+    require(rmdir("/merged/many") == 0, "remove the emptied directory");
+    absent("/merged/many");
+    puts("overlay: names removed while their directory is listed");
+}
+
+/** Whether /proc/self/maps shows the mapping at `p` as `path`, by the device
+ * and the inode number that a stat of it gives. */
+static int maps_show(const void *p, const char *path)
+{
+    char line[256];
+    unsigned long from, to, offset, ino;
+    unsigned major, minor;
+    struct stat st;
+    FILE *f = fopen("/proc/self/maps", "r");
+    int shown = 0;
+
+    require(f != NULL && stat(path, &st) == 0, "open maps");
+    while (!shown && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = '\0';
+        shown = sscanf(line, "%lx-%lx %*s %lx %x:%x %lu", &from, &to, &offset, &major, &minor,
+                       &ino) == 6 &&
+                from <= (unsigned long)p && (unsigned long)p < to && strchr(line, '/') &&
+                strcmp(strchr(line, '/'), path) == 0 && major == major(st.st_dev) &&
+                minor == minor(st.st_dev) && ino == (unsigned long)st.st_ino;
+    }
+    fclose(f);
+    return shown;
+}
+
+/** Run a program of a lower layer, with the word that has it end at once. */
+static void run_program(void)
+{
+    int status;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        execl("/merged/program", "program", "end", (char *)NULL);
+        _exit(1);
+    }
+    require(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 42,
+            "run a program of a lower layer");
+}
+
+/** Map a lower file, whose own pages the mappings show, and copy it up beside
+ * them: they keep the lower file, and a mapping made after shows the copy. */
+static void mappings(void)
+{
+    int fd = open("/merged/mapped", O_RDONLY), up;
+    char *own, *all, *after;
+
+    require(fd >= 0, "open lower file to map");
+    own = mmap(NULL, MAPPED, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    all = mmap(NULL, MAPPED, PROT_READ, MAP_SHARED, fd, 0);
+    require(own != MAP_FAILED && all != MAP_FAILED, "map lower file");
+    require(own[8999] == 'a' + 8999 % 23 && all[4096] == 'a' + 4096 % 23 && own[MAPPED] == 0,
+            "read mapped lower file");
+    own[4096] = '!';
+    require(all[4096] == 'a' + 4096 % 23, "keep a private store out of the file");
+    require(mprotect(all, MAPPED, PROT_READ | PROT_WRITE) < 0 && errno == EACCES,
+            "refuse stores to a shared mapping of a file opened to read");
+    require(maps_show(own, "/merged/mapped") && maps_show(all, "/merged/mapped"),
+            "show mappings by the overlay's file");
+    require(close(fd) == 0 && umount("/merged") < 0 && errno == EBUSY,
+            "refuse to unmount below a mapping");
+    up = open("/merged/mapped", O_RDWR);
+    require(up >= 0 && pwrite(up, "?", 1, 0) == 1, "copy up a mapped file");
+    require(all[0] == 'a' && own[0] == 'a', "keep the lower file in its mappings");
+    after = mmap(NULL, MAPPED, PROT_READ, MAP_SHARED, up, 0);
+    require(after != MAP_FAILED && after[0] == '?' && after[1] == 'b', "map the copy");
+    require(munmap(after, MAPPED) == 0 && munmap(own, MAPPED) == 0 && munmap(all, MAPPED) == 0 &&
+                close(up) == 0,
+            "unmap");
+    run_program();
+    puts("overlay: mappings and a program of the lower layers");
 }
 
 /** Copy up a lower file and verify shared stores and hard-link identity. */
@@ -267,14 +416,21 @@ static void pending_whiteout(void)
     puts("overlay: pending whiteout recovered on ext2");
 }
 
-/** Run the layer, copy-up, and namespace checks, then stop the machine. */
-int main(void)
+/** Run the layer, copy-up, and namespace checks, then stop the machine; or,
+ * run by `run_program` with a word, end. */
+int main(int argc, char **argv)
 {
+    (void)argv;
+    if (argc > 1) {
+        return 42;
+    }
     setvbuf(stdout, NULL, _IOLBF, 0);
     prepare();
     mount_view();
     layers();
+    listing();
     copy_up();
+    mappings();
     interrupted_copy();
     names();
     if (disk) {
