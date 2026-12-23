@@ -28,15 +28,17 @@
  * the packet, as Linux's ALPS handler does, and goes on.
  */
 
-#include "../../idle_timer.h"
 #include "alps.h"
 
 #include "ps2mouse.h"
 #include "smbios.h"
+#include "../../bkltimer.h"
 #include "../../evdev.h"
 #include "../../klog.h"
+#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../mouse.h"
+#include "../../proc/smp.h"
 #include "../../timer.h"
 
 /*
@@ -298,6 +300,11 @@ static unsigned int out_of_sync;
 /* The flush of an interleaving pad's last packet: armed, and its tick. */
 static int flush_armed;
 static uint32_t flush_at;
+
+static void flush_run(void);
+
+/* Started with `flush_armed`, and left to find nothing when it is cleared. */
+static struct bkl_timer flush_timer = BKL_TIMER_INIT(flush_run, BKL_TICK_PLATFORM);
 
 /* Stick packets from a pad without a stick, logged once. */
 static unsigned int rejected_stick;
@@ -1413,12 +1420,17 @@ static void report_bare_ps2_packet(const uint8_t *p, int with_buttons)
  */
 static int handle_interleaved_ps2(void)
 {
+    uint32_t flags;
+
     if (pktcnt < 6) {
         return GOOD_DATA;
     }
     if (pktcnt == 6) {
         flush_armed = 1;
         flush_at = (uint32_t)kernel_ticks + MS_TO_TICKS(20);
+        flags = kirq_save(); /* a resync hands its bytes on from a thread */
+        bkl_timer_by(&flush_timer, flush_at);
+        kirq_restore(flags);
         return GOOD_DATA;
     }
     flush_armed = 0;
@@ -1492,16 +1504,29 @@ static int process_byte(void)
     return GOOD_DATA;
 }
 
-void alps_tick(void)
+/** Report the last six-byte packet of a pad that interleaves a stick's PS/2
+ * packets with its own, once 20 ms have passed with no byte after it, as
+ * Linux's `alps_flush_packet` timer does. */
+static void flush_if_due(void)
 {
     if (flush_armed && (int32_t)((uint32_t)kernel_ticks - flush_at) >= 0) {
         flush_packet();
     }
 }
 
+/** The function of `flush_timer`, which a packet since the one it was started
+ * for has given a later end. */
+static void flush_run(void)
+{
+    flush_if_due();
+    if (flush_armed) {
+        bkl_timer_by(&flush_timer, flush_at);
+    }
+}
+
 int alps_byte(uint8_t data)
 {
-    alps_tick(); /* flush a packet whose deadline passed before this byte */
+    flush_if_due(); /* a packet whose deadline passed before this byte */
     if (pktcnt >= (int)sizeof(packet)) {
         pktcnt = 0;
     }
@@ -2699,15 +2724,4 @@ failed:
     unregister_all();
     psmouse_reset();
     return -1;
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t alps_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ;
-
-    if (flush_armed) {
-        IDLE_TIMER_MIN(wait, flush_at, (uint32_t)kernel_ticks);
-    }
-    return wait;
 }

@@ -5545,7 +5545,7 @@ static void hda_find_beep(void)
 }
 
 /**
- * Stop the beep generator in a try, for the tick's stop while khda does not
+ * Stop the beep generator in a try, for the timer's stop while khda does not
  * run: 0 when it is stopped, or -EBUSY when the verb found the interface in
  * use or failed, and the stop is still owed.
  */
@@ -5603,10 +5603,10 @@ static void hda_beep_eapd(bool on, bool *ok)
  * records the tone and queues the work that sends it
  * (sound/pci/hda/hda_beep.c:45-51 and 118 of 6.12.115); the newest request
  * replaces one not yet sent. While khda does not run, a tone is sent here,
- * waiting for the codec with interrupts off, and the tick's stop in a try
- * (hda_beep_stop), which the tick sends again at the next tick while it
+ * waiting for the codec with interrupts off, and the timer's stop in a try
+ * (hda_beep_stop), which the timer sends again a tick later while it
  * finds the interface in use. The divider, sent or handed on; -ENODEV; or
- * -EBUSY from the tick.
+ * -EBUSY from the timer.
  */
 static int hda_beep(uint32_t hz, int tick)
 {
@@ -5650,8 +5650,8 @@ static int hda_beep(uint32_t hz, int tick)
  * (beep_next), in tries: a tone with no stream playing first turns the
  * output pins and EAPD on, as hda_beep does, which waits while code outside
  * the service holds the jacks. True when it was sent; false when the tick
- * is to ask again. A request that comes while this runs, the tick's stop on
- * this processor, replaces beep_next and stays owed.
+ * is to ask again. A request that comes while this runs, such as the timer's
+ * stop, replaces beep_next and stays owed.
  */
 static bool hda_beep_owed(void)
 {

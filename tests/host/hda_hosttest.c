@@ -7,7 +7,7 @@
  * generator.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/audio/resample.c
+ * host-deps: rach2/sys/audio/resample.c tests/host/compat/hrtimer_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * The rows count ticks at 1000 Hz here and at the shipped 250 Hz in
@@ -17,6 +17,7 @@
 #include "audio/audio_proc.c"
 #include "audio/vchan.c"
 #include "arch/x86/speaker.c"
+#include "compat/hrtimer_host.h"
 
 /* The ticks a KDMKTONE of 100 ms sounds for, Linux's msecs_to_jiffies(100);
  * and the tick after the output stream's interrupt from which `hda_irq_late`
@@ -180,7 +181,7 @@ static void model_set(unsigned nid, unsigned verb, unsigned offset)
             beep_verb_ticks = 0;
             kernel_ticks++;
             hda_tick();
-            speaker_tick();
+            (void)hrtimers_pass();
         }
     }
     if ((verb & 0xFFF00) == HDA_VERB_SET_POWER)
@@ -2672,7 +2673,7 @@ static void row_input_controls(void)
 }
 
 /** Run `n` ticks of the boot processor: the clock, then HDA's work and the
- * speaker's, in the order the kernel's tick runs them (timer_handler). */
+ * speaker's timer. */
 static void beep_ticks(unsigned n)
 {
     unsigned i;
@@ -2680,7 +2681,7 @@ static void beep_ticks(unsigned n)
     for (i = 0; i < n; i++) {
         kernel_ticks++;
         hda_tick();
-        speaker_tick();
+        (void)hrtimers_pass();
     }
 }
 
@@ -2857,6 +2858,7 @@ static void row_beep(void)
           "with nothing playing the speaker's pin is turned on");
     check(c.beeps == 1 && c.beep_divider == 16 && r->beeps == 1, "the counters name the beep");
     beep_ticks(TONE_TICKS - 1);
+    speaker_event(&tone_timer); /* a run for a tone this one replaced */
     check(beep_ctl[18] == (0x100 | 16) && (port61 & 3) == 3,
           "the tone sounds for all but the last of its ticks");
     mmio[HDA_ICS] = HDA_ICS_ICB;
@@ -3053,6 +3055,22 @@ void mutex_unlock(struct mutex *m)
 {
     check(m->owner == (uintptr_t)m, "a mutex given back is held");
     m->owner = 0;
+}
+/** The clock of the timers, which the tick count is. */
+int64_t rtc_monotonic_ns(void)
+{
+    return (int64_t)kernel_ticks * TICK_NS;
+}
+/** No cycles are counted here. */
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+/** Nothing is charged here. */
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
 }
 /** Model the speaker's ports: 0x61, and channel 2's count, low byte first. */
 void outb(uint16_t port, uint8_t val)

@@ -5,7 +5,7 @@
  * opened goes off after a second of 250 ticks.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/audio/resample.c
+ * host-deps: rach2/sys/audio/resample.c tests/host/compat/hrtimer_host.c
  */
 #include "hda_hosttest.c"
 

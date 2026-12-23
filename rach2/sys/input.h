@@ -24,7 +24,7 @@
  * and as the set-1 bytes of the event, the raw view `input_raw_bytes` gives,
  * to the console's raw mode (`kd_raw_code`).
  *
- * Every keyboard's interrupt and the tick run on the boot processor with
+ * Every keyboard's driver and the repeat's timer run under the big lock with
  * interrupts off, so events reach their consumers one at a time and in
  * order; a lock keeps the state against the requests of a process on
  * another processor.
@@ -36,7 +36,7 @@ struct evdev;
  * 0x300: evdev.h's EVDEV_KEY_BYTES. */
 #define INPUT_KEY_BYTES 96
 
-/* A keyboard. Its driver owns the storage, zeroed before
+/* A keyboard. Its driver owns the storage, zeroed but for `leds` before
  * `input_keyboard_attach`; the rest is this module's. */
 struct input_keyboard {
     struct evdev *dev;             /* its event device, or NULL */
@@ -44,6 +44,9 @@ struct input_keyboard {
     uint8_t skip;                  /* set 1: Pause's byte after E1 is still to come */
     uint8_t down[INPUT_KEY_BYTES]; /* the keys it holds, a bit for each key code */
     uint16_t *keymap;              /* set 1: each scan code's key code, or NULL */
+    void (*leds)(void);            /* told that `input_leds` has changed, in any
+                                    * context and under the input layer's lock,
+                                    * or NULL for a driver that looks itself */
     struct input_keyboard *next;   /* the keyboards attached */
 };
 
@@ -101,7 +104,7 @@ void input_keyboard_detach(struct input_keyboard *kb);
 int input_keyboard_release(struct evdev *dev, unsigned int keycode);
 
 /**
- * Take one key of `kb`, in interrupt context or from the tick: `keycode` is
+ * Take one key of `kb`, in interrupt context: `keycode` is
  * Linux's key code and `down` nonzero for a press, 0 for a release; `scan`
  * is the code the keyboard sent, which the event device reports as MSC_SCAN.
  * A `keycode` of 0, a key no table names, reaches the event device as its
@@ -156,16 +159,6 @@ int input_raw_bytes(unsigned int keycode, int value, uint8_t *out);
  * while any keyboard holds it. */
 unsigned int input_modifiers(void);
 
-/**
- * Make the repeat of the held key due by now, from the boot processor's tick
- * with interrupts off: a repeat goes out as `input_key_event`'s events do, with
- * the value KD_KEY_REPEAT, and the next is due a period after the last was due,
- * not after the tick that sent it, so that a tick longer than a millisecond
- * keeps a 33 ms period on average. A tick that comes late sends at most four
- * and starts the count again from now.
- */
-void input_tick(void);
-
 /*
  * The repeat and the LEDs of every keyboard, which the console's KD*
  * requests and evdev's EVIOCSREP set. The keyboards repeat in software, in
@@ -195,9 +188,10 @@ void input_cancel_repeat(void);
 /**
  * Light the LEDs of every keyboard, `mask` LED_SCR, LED_NUM and LED_CAP of
  * kd.h, and of a keyboard connected later. Any context: it only records the
- * mask, and each keyboard's driver sends it from its own periodic work, the
- * PS/2 keyboard's from the tick (`ps2kbd_tick`) and a USB keyboard's from
- * the USB stack's step, so a change reaches the keyboards within a few ticks.
+ * mask and tells each keyboard's driver that asked (`leds` of struct
+ * input_keyboard), and the driver sends it from its own work, the PS/2
+ * keyboard's from a timer and a USB keyboard's from the USB stack's step, so
+ * a change reaches the keyboards within a few ticks.
  * Each keyboard's event device reports the LEDs that changed as EV_LED
  * events.
  */
