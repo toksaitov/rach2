@@ -33,6 +33,7 @@
 struct process;
 static void setup_process_stack(struct process *proc, void (*entry_point)(void));
 static struct process *kthread_create(const char *name, void (*entry)(void));
+static struct process *kthread_create_data(const char *name, void (*entry)(void), void *data);
 #include "fs/vfs.h"
 #include "io/inotify.h"
 #include "compat/waketime_none.h"
