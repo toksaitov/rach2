@@ -81,11 +81,11 @@ int packet_bind(struct socket *sock, int ifindex)
     uint32_t flags;
     struct packet_binding *b;
 
+    flags = net_lock();
     if (ifindex != 0 && (!net_ns_seen() || !netdev_by_index(ifindex))) {
+        net_unlock(flags);
         return -ENODEV;
     }
-
-    flags = net_lock();
     b = binding_of(sock);
     if (b) {
         if (b->ifindex != ifindex) {
@@ -319,48 +319,17 @@ void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint
     }
 }
 
-/** Keep the datagram `d`'s address as the one `packet_last_addr` reports;
- * the caller holds `net_lock`. */
-static void keep_addr(struct packet_last *q, const struct sock_dgram *d)
+void packet_note(struct socket *sock, const struct sock_dgram *d)
 {
-    k_memcpy(q->last_src, d->lladdr, 6);
-    q->last_pkttype = d->pkttype;
-    q->last_proto = d->llproto;
-    q->last_ifindex = d->info.ifindex;
-    q->have_last = 1;
-}
+    struct packet_last *q = queue_of(sock);
 
-void packet_consume(struct socket *sock)
-{
-    struct packet_last *q;
-    struct sock_dgram *d = NULL;
-    uint32_t flags;
-
-    flags = net_lock();
-    q = queue_of(sock);
     if (q) {
-        d = sock_dgq_pop(&sock->rq);
-        if (d) {
-            keep_addr(q, d);
-            sock->rx_last = d->info;
-        }
+        k_memcpy(q->last_src, d->lladdr, 6);
+        q->last_pkttype = d->pkttype;
+        q->last_proto = d->llproto;
+        q->last_ifindex = d->info.ifindex;
+        q->have_last = 1;
     }
-    net_unlock(flags);
-    kfree(d);
-}
-
-void packet_note_head(struct socket *sock)
-{
-    struct packet_last *q;
-    uint32_t flags;
-
-    flags = net_lock();
-    q = queue_of(sock);
-    if (q && sock->rq.head) {
-        keep_addr(q, sock->rq.head);
-        sock->rx_last = sock->rq.head->info;
-    }
-    net_unlock(flags);
 }
 
 int packet_last_addr(struct socket *sock, uint8_t *sll)
@@ -437,10 +406,11 @@ int packet_send(struct socket *sock, int ifindex, struct packet_dest dst, uint16
     if (ethertype == 0 && !sock->made_raw) {
         return -EINVAL;
     }
+    flags = net_lock();
     if (ifindex != 0 && (!net_ns_seen() || !netdev_by_index(ifindex))) {
+        net_unlock(flags);
         return -ENODEV;
     }
-    flags = net_lock();
     b = binding_of(sock);
     if (ifindex == 0 && b) {
         ifindex = b->ifindex;

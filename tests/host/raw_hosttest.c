@@ -371,8 +371,8 @@ int main(void)
     for (i = 0; i < sizeof(copy) && copy[i] == datagram[i]; i++) {
     }
     CHECK(i == sizeof(copy), "the queued datagram is the one sent, every byte of it");
-    raw_consume(&sock);
-    CHECK(raw_last_src(&sock) == 0x0A000002u, "the datagram's source is kept");
+    CHECK(sock.rq.head->src.v4 == 0x0A000002u, "with its source");
+    kfree(sock_dgq_pop(&sock.rq));
     CHECK(woken == &sock.waiters && woken_kinds == WQ_DATA,
           "a datagram wakes its raw socket for data alone");
     big[0] = 0x45;

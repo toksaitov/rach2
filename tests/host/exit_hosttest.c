@@ -187,17 +187,41 @@ void kirq_restore(uint32_t flags)
     irq_off = flags ? 0 : 1;
 }
 
-/** The ring holds what closing the files sent, a FIN or a reset. */
-int ip_loop_pending(void)
+/* The times the end let go of the big lock, and whether the signal state's
+ * lock is held. */
+static int lock_dropped;
+static int state_locked;
+
+/** Check that the big lock goes, whatever its depth, before any part of the
+ * end. */
+int bkl_drop(void)
 {
-    return 1;
+    CHECK(irq_off && !thread_released && !dropped, "the big lock goes first, interrupts off");
+    lock_dropped++;
+    return 2;
 }
 
-/** Check that the ring is delivered once, with interrupts off, after the
- * files close and before death is published. */
-void ip_loop_drain_from(int from)
+/** The signal state's lock, under which a process's threads are counted. */
+uint32_t signal_state_lock(void)
 {
-    CHECK(from == IP_LOOP_FROM_CALL && irq_off, "the ring is delivered with interrupts off");
+    CHECK(!state_locked, "the signal state's lock is not taken twice");
+    state_locked = 1;
+    return 0;
+}
+
+/** Let go of the signal state's lock. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
+    state_locked = 0;
+}
+
+/** Check that the ring, which holds what closing the files sent, a FIN or a
+ * reset, is delivered once, with interrupts off, after the files close and
+ * before death is published. */
+void syscall_loop_drain(void)
+{
+    CHECK(irq_off, "the ring is delivered with interrupts off");
     CHECK(closed && !cwd_released && child.state != PROC_ZOMBIE,
           "the ring is delivered after the files close and before death is published");
     loop_drained++;
@@ -408,7 +432,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     with_parent = has_parent;
     closed = cwd_released = root_released = adopted = notified = switches = vfork_released = 0;
     thread_released = ref_gets = dropped = loop_drained = irq_off = 0;
-    session_ended = ns_exited = unlisted = 0;
+    session_ended = ns_exited = unlisted = lock_dropped = 0;
     child.pid = 42;
     child.tgid = 42;
     child.tg = &child_group;
@@ -431,6 +455,7 @@ static void run_case(int files, int directory, int has_parent, int32_t status, i
     CHECK(proc_exit_cleanup(status) == 1, "the only thread's end is the process's");
 
     CHECK(switches == files + directory, "every requested wait was reached");
+    CHECK(lock_dropped == 1 && !state_locked, "the end lets go of the big lock once");
     CHECK(thread_released == 1, "the thread's futexes are released once");
     CHECK(ref_gets == 1, "the processor takes one reference to the record");
     CHECK(dropped == 1, "the address space goes once, at the thread's end");

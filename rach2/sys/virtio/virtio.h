@@ -360,6 +360,13 @@ struct virtio_dev {
      * the device's MSI-X handlers without the big lock (ISR_UNLOCKED). A
      * shared INTx line and the other transports keep it. */
     int irq_unlocked;
+    /* Set by such a driver whose `done` and `config_changed` run under a lock
+     * it shares with its other entries: `irq_lock` takes it before a handler
+     * reaps a queue or tells of a change, with interrupts off, and returns the
+     * flags for `irq_unlock`, which gives it back after. NULL for a driver
+     * whose functions take their own. */
+    uint32_t (*irq_lock)(void);
+    void (*irq_unlock)(uint32_t flags);
     /* The most bytes one dma_alloc gives, in whole pages that follow each
      * other in the device's addresses; 0 for one page, VIRTIO_DMA_ANY for
      * a run of any length the memory holds. */

@@ -35,9 +35,15 @@
  * frame buffer, and the ring needs the same: without it, a handler that logs
  * between a writer computing its next index and storing it writes into the
  * slot the writer then overwrites, and a character is lost from the log with
- * nothing to show for it. So `net_lock` brackets the ring's update and each
- * frame; each frame and not the whole drain, since a full ring is sixteen
- * frames and the timer's interrupt should not wait for all of them.
+ * nothing to show for it. So the ring's update is made with interrupts off,
+ * and other processors stay out of it by the big lock, which whoever writes the
+ * log's records out holds (`smp_serialized`). A frame is sent inside a
+ * `net_lock` bracket; each frame and not the whole drain, since a full ring is
+ * sixteen frames and the timer's interrupt should not wait for all of them. A
+ * record may come from code that holds a lock which is taken inside such a
+ * bracket, so the bracket is only tried: while another processor is in the
+ * stack, the records stay in the ring, and `nc_timer` drains it a tick later
+ * (`nc_enter`).
  *
  * Recursion. A driver reports a transmit error with a record of its own,
  * which comes back here in the same context, where disabling interrupts
@@ -82,6 +88,7 @@
 #include "ethernet/ethernet.h"
 #include "driver/netdev.h"
 #include "ip/ip.h"
+#include "../lib/kirq.h"
 #include "../lib/krandom.h"
 #include "../lib/kstd.h"
 #include "../mm/kheap.h"
@@ -134,7 +141,7 @@ static const uint8_t nc_broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static uint32_t nc_settle_ticks = MS_TO_TICKS(NC_LINK_SETTLE_MS);
 
 /* The starts the settle ended with records held since `netconsole_flush`
- * last said so, under `net_lock`. */
+ * last said so. */
 static int nc_settled;
 
 /* The longest a sender's start waits for carrier, in seconds: Linux's
@@ -142,6 +149,13 @@ static int nc_settled;
  * (net/core/netpoll.c:58-59). */
 #define NC_CARRIER_TIMEOUT 4
 static uint64_t nc_carrier_ticks = (uint64_t)NC_CARRIER_TIMEOUT * TICK_HZ;
+
+/* A drain stopped since another processor was in the stack: `nc_timer` runs it
+ * again. */
+static int nc_busy;
+/* Set while `netconsole_shutdown` drains the ring: a drain waits for the
+ * stack, since there is no later. */
+static int nc_waits;
 
 /* How often `nc_timer` tries a drain while a sender starts. */
 #define NC_START_POLL_MS 10
@@ -277,7 +291,7 @@ static int nc_line_unsent(void)
 }
 
 /** Without the frames, move `nc_tail` to the place of the target furthest
- * behind, which then frees the ring. Under `net_lock`. */
+ * behind, which then frees the ring. With interrupts off. */
 static void nc_follow(void)
 {
     uint32_t most = 0;
@@ -297,7 +311,7 @@ static void nc_follow(void)
 /** Forget the runs of `nc_gaps` that every target has counted, and all of
  * them once setup has attached no target. Before then, which includes the
  * records setup itself logs, every run is kept for the targets to come.
- * Under `net_lock`. */
+ * With interrupts off. */
 static void nc_retire_gaps(void)
 {
     uint32_t most = 0;
@@ -314,8 +328,8 @@ static void nc_retire_gaps(void)
 }
 
 /** Keep the `nc_lost` records just dropped as a run before the place `at`,
- * where the next record starts, as the comment on `nc_gaps` says. Under
- * `net_lock`. */
+ * where the next record starts, as the comment on `nc_gaps` says. With
+ * interrupts off. */
 static void nc_note_gap(uint32_t at)
 {
     struct nc_target *t;
@@ -337,7 +351,7 @@ static void nc_note_gap(uint32_t at)
 }
 
 /** Count against `t` each run of dropped records at its place, which is
- * where the record after the run starts. Under `net_lock`. */
+ * where the record after the run starts. With interrupts off. */
 static void nc_pass_gaps(struct nc_target *t)
 {
     while (t->gap != nc_gap_end && nc_gaps[t->gap % NC_GAPS].at == t->tail) {
@@ -373,8 +387,8 @@ static uint32_t nc_skip_record(uint32_t *place)
  * (`console_emit_next_record`, kernel/printk/printk.c:3036-3049). Does
  * nothing, leaving the newest to be dropped for all, before any sender
  * exists, which keeps the boot log, while a drain runs, whose sender's place
- * must not move, or when a sender furthest behind is not held. Under
- * `net_lock`.
+ * must not move, or when a sender furthest behind is not held. With
+ * interrupts off.
  */
 static void nc_make_room(void)
 {
@@ -424,7 +438,7 @@ static void nc_make_room(void)
  * is cut and ended with the next newline that finds room, so a cut record is
  * never joined to a later one. Each newline dropped is a record lost
  * (`nc_lost`): a cut record's own newline stands for the record whose newline
- * ends it. Under `net_lock`.
+ * ends it. With interrupts off.
  */
 static int nc_drop(char c)
 {
@@ -462,7 +476,7 @@ static int nc_drop(char c)
  */
 void netconsole_putc(char c)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = kirq_save();
     int stored = 0;
     int send;
 
@@ -482,7 +496,7 @@ void netconsole_putc(char c)
     send =
         (nc_enabled || nc_targets) && !nc_sending &&
         (c == '\n' || (stored && nc_enabled && !nc_held && nc_pending() >= NETCONSOLE_PAYLOAD_MAX));
-    net_unlock(flags);
+    kirq_restore(flags);
 
     if (send) {
         netconsole_flush();
@@ -550,15 +564,38 @@ static int nc_link_ready(struct netdev *nd, struct nc_start *s, uint32_t waiting
     return 0;
 }
 
+/**
+ * Enter a `net_lock` bracket to send, with the flags for its end in `*flags`.
+ * Returns 0 when another processor is in the stack, with nothing entered and
+ * `nc_timer` to run the drain again a tick later: the caller may hold a lock
+ * that processor waits for. `netconsole_shutdown`, which holds none, waits.
+ */
+static int nc_enter(uint32_t *flags)
+{
+    if (nc_waits) {
+        *flags = net_lock();
+        return 1;
+    }
+    if (net_trylock(flags)) {
+        return 1;
+    }
+    nc_busy = 1;
+    bkl_timer_in(&nc_timer, 1);
+    return 0;
+}
+
 /** Send the ring to the first interface in broadcast frames, as
  * `netconsole_flush` says. */
 static void nc_flush_frames(void)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags;
     uint32_t end;
 
     if (!nc_enabled || nc_sending) {
-        net_unlock(flags);
+        return;
+    }
+    if (!nc_enter(&flags)) {
+        nc_held = 1;
         return;
     }
     if (!nc_link_ready(netdev_first(), &nc_frames_start, nc_pending())) {
@@ -574,7 +611,11 @@ static void nc_flush_frames(void)
         uint16_t n = 0;
         uint32_t at;
 
-        flags = net_lock();
+        if (!nc_enter(&flags)) {
+            nc_held = 1;
+            nc_sending = 0;
+            return;
+        }
         at = nc_tail;
         while (at != end && n < NETCONSOLE_PAYLOAD_MAX) {
             nc_payload[NETCONSOLE_HDR_LEN + n] = (uint8_t)nc_ring[at];
@@ -1069,33 +1110,32 @@ static int nc_send_line(struct nc_target *t, uint32_t end)
  * behind. */
 static void nc_flush_targets(void)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = kirq_save();
     uint32_t end;
     struct nc_target *t;
 
     if (!nc_targets || nc_sending) {
-        net_unlock(flags);
+        kirq_restore(flags);
         return;
     }
     nc_sending = 1;
     end = nc_head;
-    net_unlock(flags);
+    kirq_restore(flags);
 
     for (t = nc_targets; t; t = t->next) {
-        int sent;
+        int sent = 1;
 
-        do {
-            flags = net_lock();
+        while (sent && nc_enter(&flags)) {
             sent = nc_send_line(t, end);
             net_unlock(flags);
-        } while (sent);
+        }
     }
 
-    flags = net_lock();
+    flags = kirq_save();
     nc_follow();
     nc_retire_gaps();
     nc_sending = 0;
-    net_unlock(flags);
+    kirq_restore(flags);
 }
 
 void netconsole_flush(void)
@@ -1105,10 +1145,10 @@ void netconsole_flush(void)
 
     nc_flush_frames();
     nc_flush_targets();
-    flags = net_lock();
+    flags = kirq_save();
     settled = nc_settled;
     nc_settled = 0;
-    net_unlock(flags);
+    kirq_restore(flags);
     if (settled != 0) {
         klog(KLOG_INFO, "netconsole", "settled: held records sent after %d ms of link",
              NC_LINK_SETTLE_MS);
@@ -1133,10 +1173,12 @@ static int nc_starting(void)
 
 /** Drive the senders' starts, the work of `nc_timer`: every NC_START_POLL_MS
  * while one is in its start, try a drain, which sends the held records once
- * that start ends. The drain polls the card, as from any record's newline. */
+ * that start ends. The drain polls the card, as from any record's newline.
+ * Also run the drain that found the stack taken (`nc_enter`). */
 static void nc_start_run(void)
 {
-    if (nc_starting() && !nc_sending) {
+    if ((nc_starting() || nc_busy) && !nc_sending) {
+        nc_busy = 0;
         netconsole_flush();
     }
     if (nc_starting()) {
@@ -1147,15 +1189,17 @@ static void nc_start_run(void)
 void netconsole_shutdown(void)
 {
     nc_final = 1;
+    nc_waits = 1;
     netconsole_flush();
+    nc_waits = 0;
 }
 
 void netconsole_panic(void)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = kirq_save();
 
     nc_sending = 0;
-    net_unlock(flags);
+    kirq_restore(flags);
 }
 
 /* ---- reading netconsole= ---- */
@@ -1550,7 +1594,7 @@ int netconsole_setup(const char *config, int frames)
         nc_choose_boot_id();
     }
 
-    flags = net_lock();
+    flags = kirq_save();
     for (t = first; t; t = t->next) {
         t->tail = nc_tail;
         t->gap = nc_gap_first;
@@ -1562,7 +1606,7 @@ int netconsole_setup(const char *config, int frames)
         nc_begin(&nc_frames_start);
         nc_enabled = 1;
     }
-    net_unlock(flags);
+    kirq_restore(flags);
     netconsole_flush();
     return count;
 }

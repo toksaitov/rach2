@@ -815,7 +815,13 @@ uint16_t virtqueue_free_count(struct virtqueue *vq)
 void virtio_interrupt_queue(struct virtqueue *vq)
 {
     if (vq) {
+        struct virtio_dev *d = vq->dev;
+        uint32_t flags = d->irq_lock ? d->irq_lock() : 0;
+
         (void)virtqueue_reap(vq);
+        if (d->irq_lock) {
+            d->irq_unlock(flags);
+        }
     }
 }
 
@@ -832,9 +838,13 @@ void virtio_interrupt_config(struct virtio_dev *d)
 {
     /* Read once: a driver clears it while a handler may run elsewhere. */
     void (*changed)(struct virtio_dev *) = ((volatile struct virtio_dev *)d)->config_changed;
+    uint32_t flags = d->irq_lock ? d->irq_lock() : 0;
 
     d->config_events++;
     if (changed) {
         changed(d);
+    }
+    if (d->irq_lock) {
+        d->irq_unlock(flags);
     }
 }

@@ -1,8 +1,8 @@
 /*
  * socket.c: the socket layer between the system calls and the protocols, as
- * socket.h describes it: the list of live sockets, their lifetime, and the
- * datagram and stream paths. A blocking receive sleeps on the socket's wait
- * queue, and the receive path, which runs with interrupts off, fills the
+ * socket.h describes it: the list of live sockets, their lifetime and locks,
+ * and the datagram and stream paths. A blocking receive sleeps on the socket's
+ * wait queue, and the receive path, which runs with interrupts off, fills the
  * queue and wakes it.
  */
 
@@ -20,10 +20,12 @@
 #include "../tcp/tcp.h"
 #include "../../io/poll.h"
 #include "../../serial.h"
+#include "../../lib/holds.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
+#include "../../mm/usercopy.h"
 #include "../../ipc/unix.h"
 #include "../../proc/ns.h"
 #include "../../proc/cgroup/cgroup.h"
@@ -34,15 +36,23 @@
 /* The live sockets, each allocated from the heap when opened and freed
  * when its last reference goes. An incoming SYN allocates one from the
  * interrupt side, which the heap allows: it masks interrupts and never
- * sleeps. */
+ * sleeps.
+ *
+ * `sockets_lock` guards the list and the inode counter, for a search or a
+ * change and nothing else. It comes after the lock of TCP's tables, and no
+ * lock is taken under it. A socket stays on the list until its last reference
+ * goes, so what a walk reads of it, its kind, its addresses and its ports, is
+ * a live socket's. */
+static struct spinlock sockets_lock = SPINLOCK_INIT_NAMED("sockets");
 static socket_t *sockets;
+static uint32_t next_socket_inode = 1;
+
+static uint32_t stream_ready(const struct socket *sock);
 
 void socket_init(void)
 {
     sockets = NULL;
 }
-
-static uint32_t next_socket_inode = 1;
 
 /**
  * The next inode to give a socket: rising, nonzero, and not one in use.
@@ -50,37 +60,27 @@ static uint32_t next_socket_inode = 1;
  * The number rises, so a socket made later never reads as one that is gone.
  * The counter is 32 bits and wraps, so the live sockets of both kinds, these
  * and the local ones, are checked and a number one of them has is stepped
- * over. Zero is skipped because it is what an unset field reads as. The
- * caller holds `net_lock`.
+ * over. Zero is skipped because it is what an unset field reads as. Nobody
+ * else is given the number before the counter comes round again, so the local
+ * sockets are asked with the lock let go.
  */
-static uint32_t socket_next_inode(void)
+uint32_t socket_inode_next(void)
 {
     for (;;) {
+        uint32_t flags = spin_lock_irqsave(&sockets_lock);
         uint32_t candidate = next_socket_inode++;
-        const socket_t *s;
+        const socket_t *s = sockets;
 
-        if (candidate == 0) {
-            continue;
+        while (s && s->inode != candidate) {
+            s = s->next;
         }
-        for (s = sockets; s && s->inode != candidate; s = s->next) {
-        }
-        if (!s && !unix_inode_used(candidate)) {
+        spin_unlock_irqrestore(&sockets_lock, flags);
+        if (candidate != 0 && !s && !unix_inode_used(candidate)) {
             return candidate;
         }
     }
 }
 
-uint32_t socket_inode_next(void)
-{
-    uint32_t flags = net_lock();
-    uint32_t ino = socket_next_inode();
-
-    net_unlock(flags);
-    return ino;
-}
-
-/** The list and the inode counter are shared with the receive path, so
- * they change under `net_lock`. */
 struct socket *socket_alloc(int type)
 {
     socket_t *sock = kzalloc(sizeof(*sock));
@@ -92,6 +92,7 @@ struct socket *socket_alloc(int type)
     }
     sock->in_use = 1;
     sock->refcount = 1;
+    sock->holds = 1;
     sock->type = type;
     sock->family = AF_INET;
     sock->ip_ttl = IP_TTL_DEFAULT;
@@ -106,15 +107,110 @@ struct socket *socket_alloc(int type)
     sock->pmtudisc = IP_PMTUDISC_WANT;
     sock->local_ip = sock->remote_ip = net_addr4(0);
     wait_queue_init(&sock->waiters);
-    sleep_lock_init(&sock->recv_lock, NULL, 0);
+    if (type == SOCK_STREAM) {
+        sock_lock_init(&sock->lock, "TCP");
+    } else {
+        sock_lock_init(&sock->lock, "datagram");
+    }
+    spin_lock_init(&sock->accept_lock, "accept");
+    if (type == SOCK_STREAM) {
+        sock->ready = stream_ready(sock);
+    }
 
-    flags = net_lock();
-    sock->inode = socket_next_inode();
+    flags = spin_lock_irqsave(&sockets_lock);
     sock->next = sockets;
     sockets = sock;
-    socket_publish(sock);
-    net_unlock(flags);
+    spin_unlock_irqrestore(&sockets_lock, flags);
     return sock;
+}
+
+void socket_number(struct socket *sock)
+{
+    uint32_t inode = socket_inode_next();
+
+    socket_lock(sock);
+    sock->inode = inode;
+    if (sock->tcb) {
+        sock->tcb->inode = inode;
+    }
+    socket_unlock(sock);
+}
+
+/** Store in the `ready` of the stream `sock` what it answers now, and count
+ * the change. The caller holds its `accept_lock`, and has the socket unless it
+ * is a listener's, whose answer is made of what that lock guards. */
+static void ready_store(struct socket *sock)
+{
+    sock->ready = stream_ready(sock);
+    sock->changes++;
+}
+
+#ifdef RACH2_LOCKDEP
+/** Panic when the `ready` of the stream `sock`, which the caller has, is not
+ * what its state answers: a change was not published. A socket that has ended
+ * answers nobody. */
+static void ready_check(struct socket *sock)
+{
+    uint32_t flags = spin_lock_irqsave(&sock->accept_lock);
+    uint32_t ready = sock->ready, due = sock->in_use ? stream_ready(sock) : ready;
+
+    spin_unlock_irqrestore(&sock->accept_lock, flags);
+    if (ready != due) {
+        klog(KLOG_ERR, "socket", "ready: %x published, %x due, state %d", (unsigned)ready,
+             (unsigned)due, sock->tcb ? (int)sock->tcb->state : -1);
+        k_panic("socket: a change of a stream was not published");
+    }
+}
+
+/** Report a caller that changes the stream `sock` and does not have it: it is
+ * neither the call that took the socket nor holds its spinlock with no call
+ * in it. */
+static void socket_assert_mine(const struct socket *sock)
+{
+    const struct sock_lock *l = &sock->lock;
+
+    if (!sock_lock_mine(l) && (sock_owned(l) || !lockdep_is_held(&l->slock.dep))) {
+        k_panic("socket: a stream changed by one who does not have it");
+    }
+}
+#else
+#define ready_check(sock)        ((void)0)
+#define socket_assert_mine(sock) ((void)0)
+#endif
+
+void socket_lock(struct socket *sock)
+{
+    if (sock->family != AF_NETLINK) {
+        sock_lock(&sock->lock);
+    }
+}
+
+void socket_unlock(struct socket *sock)
+{
+    if (sock->type == SOCK_STREAM) {
+        ready_check(sock);
+    }
+    if (sock->family != AF_NETLINK) {
+        sock_unlock(&sock->lock);
+    }
+}
+
+uint32_t socket_lock_spin(struct socket *sock)
+{
+    return sock_lock_spin(&sock->lock);
+}
+
+uint32_t socket_lock_spin_nested(struct socket *sock)
+{
+    return sock_lock_spin_nested(&sock->lock);
+}
+
+void socket_unlock_spin(struct socket *sock, uint32_t flags)
+{
+    if (!sock_owned(&sock->lock)) {
+        ready_check(sock);
+    }
+    sock_unlock_spin(&sock->lock, flags);
 }
 
 /* The namespace of the sockets whose network namespace has ended. */
@@ -153,18 +249,22 @@ struct netdev *socket_iface6(const socket_t *s, int ifindex)
 /**
  * The interfaces leave before what their frames fill is dropped: a frame
  * that comes between the two regions could otherwise leave a fragment, a
- * path MTU or a connection that names the namespace after it is freed.
+ * path MTU or a connection that names the namespace after it is freed. The
+ * sockets leave it in a bracket, since a call and an arrival read a socket's
+ * namespace inside one.
  */
 void net_ns_gone(struct netns *ns)
 {
     socket_t *s;
     uint32_t flags = net_lock();
 
+    spin_lock(&sockets_lock);
     for (s = sockets; s; s = s->next) {
         if (s->ns == ns) {
             s->ns = &net_gone;
         }
     }
+    spin_unlock(&sockets_lock);
     tcp_ns_gone(ns, &net_gone);
     net_unlock(flags);
     unix_ns_gone(ns);
@@ -192,13 +292,13 @@ static int socket_counted(const socket_t *s, int family, int type)
 static int socket_count_in(int family, int type)
 {
     const socket_t *s;
-    uint32_t flags = net_lock();
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
     int n = 0;
 
     for (s = sockets; s; s = s->next) {
         n += socket_counted(s, family, type);
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&sockets_lock, flags);
     return n;
 }
 
@@ -225,7 +325,7 @@ int socket_snapshot(int family, int type, struct socket_row **rows)
         return -1;
     }
     n = 0;
-    flags = net_lock();
+    flags = spin_lock_irqsave(&sockets_lock);
     for (s = sockets; s && n < room; s = s->next) {
         if (!socket_counted(s, family, type) || s->ns != ns) {
             continue;
@@ -240,45 +340,70 @@ int socket_snapshot(int family, int type, struct socket_row **rows)
         out[n].inode = s->inode;
         n++;
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&sockets_lock, flags);
     *rows = out;
     return n;
 }
 
 void socket_ref(struct socket *sock)
 {
-    uint32_t flags;
-
     if (sock) {
-        flags = net_lock();
-        sock->refcount++;
-        net_unlock(flags);
+        holds_get(&sock->refcount);
+    }
+}
+
+void socket_hold(struct socket *sock)
+{
+    holds_get(&sock->holds);
+}
+
+void socket_put(struct socket *sock)
+{
+    if (holds_put(&sock->holds)) {
+        kfree(sock);
+    }
+}
+
+/** Take the closed socket `sock` off the list. */
+static void socket_unlist(struct socket *sock)
+{
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
+    socket_t **link = &sockets;
+
+    while (*link && *link != sock) {
+        link = &(*link)->next;
+    }
+    if (*link) {
+        *link = sock->next;
+    }
+    spin_unlock_irqrestore(&sockets_lock, flags);
+}
+
+/** Close the connection of the stream `sock`, or stop it as a listener, and
+ * give back the port its bind counted. The caller has the socket. */
+static void stream_end(struct socket *sock)
+{
+    if (sock->listening) {
+        socket_unlisten(sock);
+    } else {
+        tcp_close(sock);
+    }
+    if (sock->port_held) {
+        tcp_port_unhold(sock->port_held);
+        sock->port_held = 0;
     }
 }
 
 /**
- * The reference count and the list are shared with the receive path, so
- * they change under `net_lock`. A listener's queued connections are reset
- * and released (`socket_tcp_forget_queue`); each is a socket that is not
- * listening, so the recursion is one level deep, and `net_lock` nests.
+ * Tear down `sock`, whose last reference has gone; a stream is the caller's.
+ * What the socket holds of others goes here; the record itself may stay for a
+ * connection that finishes its close, or a search that found it (`holds`). Each
+ * connection a listener has queued is a socket that is not listening, so that
+ * its own end, inside this one, is one level deep.
  */
-void socket_unref(struct socket *sock)
+static void socket_end(struct socket *sock)
 {
-    uint32_t flags;
-
-    if (!sock) {
-        return;
-    }
-
-    flags = net_lock();
-
-    if (sock->refcount > 0) {
-        sock->refcount--;
-    }
-    if (sock->refcount > 0) {
-        net_unlock(flags);
-        return;
-    }
+    uint32_t flags = net_lock();
 
     socket_leave_groups6(sock);
     if (sock->family == AF_NETLINK) {
@@ -289,37 +414,40 @@ void socket_unref(struct socket *sock)
         raw_unregister(sock);
     } else if (sock->type == SOCK_DGRAM && sock->local_port != 0) {
         udp_unbind(sock);
-    } else if (sock->type == SOCK_STREAM && sock->tcb) {
-        tcp_close(sock);
-    }
-    if (sock->type == SOCK_STREAM && sock->port_held) {
-        tcp_port_unhold(sock->port_held);
-        sock->port_held = 0;
+    } else if (sock->type == SOCK_STREAM) {
+        stream_end(sock);
     }
 
-    if (sock->type == SOCK_STREAM && sock->listening) {
-        socket_tcp_forget_queue(sock);
-    }
-
-    {
-        socket_t **link = &sockets;
-
-        while (*link && *link != sock) {
-            link = &(*link)->next;
-        }
-        if (*link) {
-            *link = sock->next;
-        }
-    }
+    socket_unlist(sock);
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
     sock_dgq_flush(&sock->errq);
-    net_unlock(flags);
     if (sock->group) {
         cgroup_put(sock->group);
+        sock->group = NULL;
     }
     sock_filter_free(sock->filter);
-    kfree(sock);
+    sock->filter = NULL;
+    net_unlock(flags);
+}
+
+void socket_unref(struct socket *sock)
+{
+    if (!sock || !holds_put(&sock->refcount)) {
+        return;
+    }
+    socket_lock(sock);
+    socket_end(sock);
+    socket_unlock(sock);
+    socket_put(sock);
+}
+
+void socket_unref_locked(struct socket *sock)
+{
+    if (holds_put(&sock->refcount)) {
+        socket_end(sock);
+        socket_put(sock);
+    }
 }
 
 void socket_set_group(struct socket *sock, struct cgroup *group)
@@ -433,7 +561,47 @@ int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t de
         current_proc->restart_kind = RESTART_NONE;
         return rc;
     }
-    return cond(arg) ? 0 : -EAGAIN;
+    return cond(arg) || tick_count() < deadline ? 0 : -EAGAIN;
+}
+
+/* What `socket_stream_wait` sleeps on: a change of the stream since `seen`. */
+struct stream_seen {
+    const struct socket *sock;
+    uint32_t seen;
+};
+
+/** The wait predicate of `socket_stream_wait`: the stream has changed. */
+static int stream_changed(void *arg)
+{
+    const struct stream_seen *s = (const struct stream_seen *)arg;
+
+    return s->sock->changes != s->seen;
+}
+
+/**
+ * The count of changes is read while the caller has the socket, so that a
+ * change after `cond` was asked, by the work left to the caller or by whoever
+ * takes the socket next, ends the sleep before it begins.
+ */
+int socket_stream_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    struct stream_seen s;
+    int rc;
+
+    s.sock = sock;
+    while (!cond(arg)) {
+        if (deadline == SOCK_TIMEO_NOW) {
+            return -EAGAIN;
+        }
+        s.seen = sock->changes;
+        socket_unlock(sock);
+        rc = socket_wait(sock, stream_changed, &s, deadline);
+        socket_lock(sock);
+        if (rc < 0) {
+            return cond(arg) ? 0 : rc;
+        }
+    }
+    return 0;
 }
 
 /** The wait predicate of a lingering close: the connection has left the
@@ -448,57 +616,37 @@ static int linger_done(void *arg)
                     tcb->state != TCP_LAST_ACK);
 }
 
-void socket_close(struct socket *sock)
+/** Obey SO_LINGER on `sock`, whose last descriptor closes, as `socket_close`
+ * says. The caller has the socket. */
+static void stream_linger(struct socket *sock)
 {
-    uint32_t flags;
-    int how = 0; /* 1 to reset, 2 to wait for the FIN's acknowledgement */
-    struct tcb *tcb;
+    const struct tcb *tcb = sock->tcb;
 
-    if (!sock) {
+    if (sock->type != SOCK_STREAM || !sock->linger_on || sock->listening || !tcb ||
+        tcb->recv_tail != tcb->recv_head) {
         return;
     }
-    flags = net_lock();
-    tcb = sock->tcb;
-    if (sock->refcount == 1 && sock->type == SOCK_STREAM && sock->linger_on && !sock->listening &&
-        tcb && tcb->recv_tail == tcb->recv_head) {
-        if (sock->linger == 0) {
-            how = 1;
-        } else if (!current_proc->exit_begun &&
-                   (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
-            how = 2;
-        }
-    }
-    net_unlock(flags);
-    if (how == 1) {
+    if (sock->linger == 0) {
         tcp_forget_queued(sock);
-    } else if (how == 2) {
+    } else if (!current_proc->exit_begun &&
+               (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
         uint64_t deadline = tick_count() + tick_span((int64_t)sock->linger, 0) + 1u;
 
         (void)tcp_shutdown(sock, 0, 1);
-        (void)socket_wait(sock, linger_done, sock, deadline);
+        (void)socket_stream_wait(sock, linger_done, sock, deadline);
     }
-    socket_unref(sock);
 }
 
-/**
- * Linux's inet_csk_listen_stop gives each connection of the accept queue
- * to inet_child_forget, whose tcp_disconnect resets it
- * (net/ipv4/inet_connection_sock.c:1388-1391, 1537 in 6.12.115), so
- * the peer reads ECONNRESET, not the end of input a FIN would give.
- */
-void socket_tcp_forget_queue(struct socket *listen_sock)
+void socket_close(struct socket *sock)
 {
-    uint32_t flags = net_lock();
-
-    while (listen_sock->accept_head != listen_sock->accept_tail) {
-        struct socket *conn = listen_sock->accept_queue[listen_sock->accept_head];
-
-        listen_sock->accept_head = (listen_sock->accept_head + 1) & (SOCK_ACCEPT_BACKLOG - 1);
-        tcp_forget_queued(conn);
-        socket_unref(conn);
+    if (!sock || !holds_put(&sock->refcount)) {
+        return;
     }
-    socket_publish(listen_sock);
-    net_unlock(flags);
+    socket_lock(sock);
+    stream_linger(sock);
+    socket_end(sock);
+    socket_unlock(sock);
+    socket_put(sock);
 }
 
 void socket_leave_groups6(struct socket *sock)
@@ -556,19 +704,6 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
     wq_wake(&sock->waiters, WQ_DATA);
 }
 
-/** The wait predicate of a datagram receive: a datagram waits, whatever the
- * family, a UDP socket has an error pending, or the socket was shut for
- * receiving. */
-static int udp_recv_ready(void *arg)
-{
-    socket_t *sock = (socket_t *)arg;
-
-    if (sock->family == AF_NETLINK) {
-        return netlink_ready(sock) || sock->so_error != 0;
-    }
-    return sock->rq.count != 0 || sock->so_error != 0 || (sock->shutdown & SOCK_RCV_SHUTDOWN);
-}
-
 /** The wait predicate of a stream receive: bytes are buffered, the FIN
  * came, the connection is closed, the socket was shut for receiving, or it
  * has no block, which a sharer's shutdown in SYN_SENT freed during the
@@ -583,6 +718,7 @@ static int tcp_recv_ready(void *arg)
     return (tcb->recv_tail - tcb->recv_head) != 0 || tcb->fin_received || tcb->state == TCP_CLOSED;
 }
 
+/** A stream's error is its socket's, which the caller has. */
 int socket_dgram_error(struct socket *sock)
 {
     uint32_t flags = net_lock();
@@ -594,273 +730,200 @@ int socket_dgram_error(struct socket *sock)
     return -err;
 }
 
+/** Whether a datagram waits on `sock`, or on a netlink socket an answer. The
+ * count is one word, which a receive under `net_lock` judges again. */
+static int dgram_waits(struct socket *sock)
+{
+    return sock->family == AF_NETLINK ? netlink_ready(sock) : sock->rq.count != 0;
+}
+
+/** The wait predicate of a datagram receive: a datagram waits, whatever the
+ * family, the socket has an error pending, or it was shut for receiving. */
+static int dgram_ready(void *arg)
+{
+    socket_t *sock = (socket_t *)arg;
+
+    return dgram_waits(sock) || sock->so_error != 0 || (sock->shutdown & SOCK_RCV_SHUTDOWN);
+}
+
 int socket_dgram_nowait(struct socket *sock)
 {
     int rc = socket_dgram_error(sock);
 
-    if (rc == 0 && socket_dgram_pending(sock) < 0) {
-        rc = -EAGAIN;
-    }
-    return rc;
+    return rc == 0 && !dgram_waits(sock) ? -EAGAIN : rc;
 }
 
 /** An error pending goes before any datagram, as Linux's receive reports
- * it first, and is looked for again after the wait. A socket shut for
- * receiving with nothing queued ends the wait, as Linux's
- * __skb_wait_for_more_packets ends it with no error at RCV_SHUTDOWN
- * (net/core/datagram.c:103-105, 130-133 in 6.12.115). */
+ * it first. The socket is let go only for the sleep, so that a send and a
+ * second receive go on meanwhile, and all is judged again after it: a
+ * datagram that another receive took sends this one back to wait, within the
+ * one deadline. A socket shut for receiving with nothing queued ends the
+ * wait, as Linux's __skb_wait_for_more_packets ends it with no error at
+ * RCV_SHUTDOWN (net/core/datagram.c:103-105, 130-133 in 6.12.115). */
 int socket_dgram_wait(struct socket *sock)
 {
-    int rc = socket_dgram_error(sock);
-
-    if (rc == 0) {
-        rc = socket_wait(sock, udp_recv_ready, sock, socket_deadline(sock, 0));
-    }
-    if (rc == 0) {
-        rc = socket_dgram_error(sock);
-    }
-    if (rc == 0 && (sock->shutdown & SOCK_RCV_SHUTDOWN) && socket_dgram_pending(sock) < 0) {
-        rc = SOCK_RECV_SHUT;
-    }
-    return rc;
-}
-
-/** Occupancy is the queue's count and not a length, since a datagram of no
- * bytes is a datagram; a caller that read 0 as emptiness would block forever
- * on one. */
-int socket_dgram_pending(struct socket *sock)
-{
-    int pending;
-    uint32_t flags;
-
-    if (sock->family == AF_NETLINK) {
-        return netlink_pending(sock);
-    }
-    flags = net_lock();
-    pending = sock->rq.head ? (int)sock->rq.head->len : -1;
-    net_unlock(flags);
-
-    return pending;
-}
-
-/** A copy that starts at or past the end returns 0, which ends the walk of
- * a caller that fills several destinations in order from the one message.
- * The queue is read under `net_lock`, so the receive interrupt does not
- * change it during the copy. */
-int socket_dgram_peek(struct socket *sock, uint32_t offset, uint8_t *buf, int len)
-{
-    int copy_len;
-    uint32_t flags;
-
-    if (len < 0) {
-        return 0;
-    }
-    if (sock->family == AF_NETLINK) {
-        return netlink_peek(sock, offset, buf, len);
-    }
-    flags = net_lock();
-    copy_len = sock_dgq_peek(&sock->rq, offset, buf, len);
-    net_unlock(flags);
-
-    return copy_len;
-}
-
-void socket_dgram_consume(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port)
-{
-    struct sock_dgram *d;
-    uint32_t flags;
-
-    if (sock->family == AF_PACKET || sock->family == AF_NETLINK) {
-        if (src_ip) {
-            *src_ip = net_addr4(0);
-        }
-        if (src_port) {
-            *src_port = 0;
-        }
-        if (sock->family == AF_NETLINK) {
-            netlink_consume(sock);
-        } else {
-            packet_consume(sock);
-            sock->rx_any = 1;
-        }
-        return;
-    }
-    if (sock->type == SOCK_RAW) {
-        raw_consume(sock);
-        raw_last_info(sock, &sock->rx_last);
-        sock->rx_any = 1;
-        if (src_ip) {
-            raw_last_address(sock, src_ip);
-        }
-        if (src_port) {
-            *src_port = 0;
-        }
-        return;
-    }
-
-    flags = net_lock();
-    d = sock_dgq_pop(&sock->rq);
-    if (!d) {
-        net_unlock(flags);
-        return;
-    }
-    if (src_ip) {
-        *src_ip = d->src;
-    }
-    if (src_port) {
-        *src_port = d->port;
-    }
-    sock->rx_last = d->info;
-    sock->rx_any = 1;
-    net_unlock(flags);
-    kfree(d);
-}
-
-void socket_dgram_sender(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port)
-{
-    net_addr_t ip = net_addr4(0);
-    uint32_t flags;
-    uint16_t port = 0;
-
-    if (sock->family == AF_PACKET) {
-        packet_note_head(sock);
-        sock->rx_any = 1;
-    } else if (sock->family != AF_NETLINK) {
-        if (sock->type == SOCK_RAW) {
-            raw_head_address(sock, &ip);
-            raw_head_info(sock, &sock->rx_last);
-            sock->rx_any = 1;
-        } else {
-            flags = net_lock();
-            if (sock->rq.head) {
-                ip = sock->rq.head->src;
-                port = sock->rq.head->port;
-                sock->rx_last = sock->rq.head->info;
-                sock->rx_any = 1;
-            }
-            net_unlock(flags);
-        }
-    }
-    if (src_ip) {
-        *src_ip = ip;
-    }
-    if (src_port) {
-        *src_port = port;
-    }
-}
-
-/** Take the datagram `socket_dgram_peek` copied, or with SOCK_RECV_PEEK in
- * `how` leave it waiting, and report its sender either way. Returns what
- * the receive answers: `copied`, or with SOCK_RECV_TRUNC the datagram's
- * whole length. The caller holds `net_lock`. */
-static int socket_dgram_take(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port, int how,
-                             int copied)
-{
-    if ((how & SOCK_RECV_TRUNC) && sock->family == AF_NETLINK) {
-        copied = netlink_pending(sock);
-    } else if (how & SOCK_RECV_TRUNC) {
-        copied = sock->rq.head ? (int)sock->rq.head->len : copied;
-    }
-    if (how & SOCK_RECV_PEEK) {
-        socket_dgram_sender(sock, src_ip, src_port);
-    } else {
-        socket_dgram_consume(sock, src_ip, src_port);
-    }
-    return copied;
-}
-
-/** The copy and the take run under one hold of `net_lock`, as socket.h
- * requires of the three steps; the two calls take the lock again inside,
- * which nests. The buffer is brought in again after the wait, which another
- * thread's munmap may have outlasted, and before the lock, since that can
- * sleep too; a datagram another reader took meanwhile sends this one back to
- * wait for the next. */
-int socket_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                int how)
-{
-    int copy_len;
+    uint64_t deadline = socket_deadline(sock, 0);
     int rc;
-    uint32_t flags;
 
     for (;;) {
-        rc = socket_dgram_wait(sock);
+        rc = socket_dgram_error(sock);
+        if (rc != 0) {
+            return rc;
+        }
+        if (dgram_waits(sock)) {
+            return 0;
+        }
+        if (sock->shutdown & SOCK_RCV_SHUTDOWN) {
+            return SOCK_RECV_SHUT;
+        }
+        socket_unlock(sock);
+        rc = socket_wait(sock, dgram_ready, sock, deadline);
+        socket_lock(sock);
         if (rc < 0) {
             return rc;
         }
-        if (rc == SOCK_RECV_SHUT) {
-            return 0;
-        }
-        if (!vm_prefault_range((uintptr_t)buf, (uintptr_t)len, 1)) {
-            return -EFAULT;
-        }
-        flags = net_lock();
-        copy_len = socket_dgram_peek(sock, 0, buf, len);
-        if (copy_len >= 0) {
-            break;
-        }
-        net_unlock(flags);
     }
-    if (sock->family == AF_NETLINK) {
-        netlink_note_recv(sock, (uint32_t)len);
-    }
-    copy_len = socket_dgram_take(sock, src_ip, src_port, how, copy_len);
-    net_unlock(flags);
-
-    return copy_len;
 }
 
-int socket_try_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_ip,
-                    uint16_t *src_port, int how)
+struct sock_dgram *socket_dgram_take(struct socket *sock, int peek)
 {
-    int copy_len;
-    uint32_t flags;
+    uint32_t flags = net_lock();
+    struct sock_dgram *d = peek ? sock->rq.head : sock_dgq_pop(&sock->rq);
 
-    copy_len = socket_dgram_error(sock);
-    if (copy_len < 0) {
-        return copy_len;
+    if (d) {
+        if (sock->family == AF_PACKET) {
+            packet_note(sock, d);
+        }
+        sock->rx_last = d->info;
+        sock->rx_any = 1;
     }
-    flags = net_lock();
-    copy_len = socket_dgram_peek(sock, 0, buf, len);
-    if (copy_len < 0) {
-        net_unlock(flags);
-
-        return SOCK_EAGAIN;
-    }
-    if (sock->family == AF_NETLINK) {
-        netlink_note_recv(sock, (uint32_t)len);
-    }
-    copy_len = socket_dgram_take(sock, src_ip, src_port, how, copy_len);
     net_unlock(flags);
-
-    return copy_len;
+    return d;
 }
+
+int socket_accept_full(const struct socket *listen_sock)
+{
+    return ((listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == listen_sock->accept_head;
+}
+
+/* Whether a connection closed for a full accept queue has been logged; one
+ * line says what the peers then see, and a listener that falls behind does not
+ * fill the log. */
+static int accept_refusal_logged;
 
 /**
  * The accept queue is a ring whose size is a power of two, and its indexes
  * wrap by a mask. `tcp_rx` answers a SYN with a reset while the queue is
  * full, so a full queue here meets a connection that completed after the
- * queue filled; `socket_unref` closes it with a FIN.
+ * queue filled, and its close sends a FIN. A listener that has stopped has
+ * emptied its queue, so the connection is reset as those of the queue were
+ * (Linux's inet_csk_reqsk_queue_add).
  */
 void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
 {
-    int next_tail;
+    uint32_t flags;
+    int listening, full;
 
     if (!listen_sock || !conn_sock)
         return;
 
-    next_tail = (listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
-    if (next_tail == listen_sock->accept_head) {
-        klog(KLOG_WARN, "socket", "accept: the queue is full, refused");
-        socket_unref(conn_sock);
+    socket_publish(conn_sock);
+    flags = spin_lock_irqsave(&listen_sock->accept_lock);
+    listening = listen_sock->listening;
+    full = socket_accept_full(listen_sock);
+    if (listening && !full) {
+        listen_sock->accept_queue[listen_sock->accept_tail] = conn_sock;
+        listen_sock->accept_tail = (listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+        ready_store(listen_sock);
+    }
+    spin_unlock_irqrestore(&listen_sock->accept_lock, flags);
+    if (listening && !full) {
+        wq_wake_all(&listen_sock->waiters);
         return;
     }
+    if (!listening) {
+        tcp_forget_queued(conn_sock);
+    } else if (!accept_refusal_logged) {
+        accept_refusal_logged = 1;
+        klog(KLOG_WARN, "socket",
+             "accept: the queue is full and a connection is closed; later ones are not recorded");
+    }
+    socket_unref_locked(conn_sock);
+}
 
-    listen_sock->accept_queue[listen_sock->accept_tail] = conn_sock;
-    listen_sock->accept_tail = next_tail;
+/** Take the oldest connection off the accept queue of `sock`, or NULL when it
+ * is empty. The caller holds `accept_lock`. */
+static struct socket *accept_pop(struct socket *sock)
+{
+    struct socket *conn;
 
-    socket_publish(conn_sock);
-    socket_publish(listen_sock);
-    wq_wake_all(&listen_sock->waiters);
+    if (sock->accept_head == sock->accept_tail) {
+        return NULL;
+    }
+    conn = sock->accept_queue[sock->accept_head];
+    sock->accept_head = (sock->accept_head + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    ready_store(sock);
+    return conn;
+}
+
+struct socket *socket_tcp_dequeue(struct socket *listen_sock)
+{
+    uint32_t flags = spin_lock_irqsave(&listen_sock->accept_lock);
+    struct socket *conn = listen_sock->listening ? accept_pop(listen_sock) : NULL;
+
+    spin_unlock_irqrestore(&listen_sock->accept_lock, flags);
+    return conn;
+}
+
+/** Set whether `sock`, which the caller has, takes connections. */
+static void listening_set(struct socket *sock, int on)
+{
+    uint32_t flags = spin_lock_irqsave(&sock->accept_lock);
+
+    sock->listening = on;
+    ready_store(sock);
+    spin_unlock_irqrestore(&sock->accept_lock, flags);
+}
+
+void socket_listen(struct socket *sock)
+{
+    listening_set(sock, 1);
+}
+
+/**
+ * The queue is closed first, so that a handshake that ends meanwhile finds the
+ * listener stopped and is reset (`socket_tcp_accept`); then the block and the
+ * handshakes go, and last what was queued. Linux's inet_csk_listen_stop gives
+ * each connection of the accept queue to inet_child_forget, whose
+ * tcp_disconnect resets it (net/ipv4/inet_connection_sock.c:1388-1391, 1537 in
+ * 6.12.115), so the peer reads ECONNRESET, not the end of input a FIN would
+ * give. Nobody has a connection of the queue, which has no descriptor yet, so
+ * its spinlock is enough.
+ */
+void socket_unlisten(struct socket *sock)
+{
+    uint32_t flags = net_lock();
+    struct socket *conn;
+
+    listening_set(sock, 0);
+    tcp_close(sock);
+    for (;;) {
+        uint32_t held = spin_lock_irqsave(&sock->accept_lock);
+
+        conn = accept_pop(sock);
+        spin_unlock_irqrestore(&sock->accept_lock, held);
+        if (!conn) {
+            break;
+        }
+        socket_hold(conn);
+        held = socket_lock_spin(conn);
+        tcp_forget_queued(conn);
+        socket_unref_locked(conn);
+        socket_unlock_spin(conn, held);
+        socket_put(conn);
+    }
+    socket_publish(sock); /* it has no block now, which polls POLLHUP */
+    net_unlock(flags);
 }
 
 void socket_tcp_connected(struct socket *sock)
@@ -938,12 +1001,10 @@ static int tcp_unconnected_error(struct socket *sock)
 static int tcp_dead_error(struct tcb *tcb, int fallback)
 {
     if (tcb && tcb->so_error != 0) {
-        uint32_t flags = net_lock();
         int err = (int)tcb->so_error;
 
         tcb->so_error = 0;
         socket_publish(tcb->sock);
-        net_unlock(flags);
         return -err;
     }
     return fallback;
@@ -964,68 +1025,38 @@ static int tcp_dead_error(struct tcb *tcb, int fallback)
  * during its wait, fails with the error it recorded, ECONNRESET, once, and
  * EPIPE after, as sk_stream_wait_connect returns sock_error before EPIPE
  * (net/core/stream.c:63-67), and tcp_sendmsg_locked waits there in every
- * state but ESTABLISHED and CLOSE_WAIT (net/ipv4/tcp.c:1106-1111). The
- * buffer is brought in again after each sleep, since `tcp_send` reads it
- * with interrupts off and another thread may have unmapped it.
+ * state but ESTABLISHED and CLOSE_WAIT (net/ipv4/tcp.c:1106-1111).
  */
-int socket_tcp_send(struct socket *sock, const uint8_t *buf, int len, int nonblock)
+int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, uint64_t deadline)
 {
-    uint64_t deadline;
-
-    if (!sock) {
-        return -1;
-    }
-    deadline = socket_deadline(sock, 1);
     for (;;) {
         int rc, sent = tcp_send(sock, buf, len);
+
         if (sent == TCP_SEND_CONNECTING) {
-            if (sock->tcb && sock->tcb->so_error != 0) {
+            if (sock->tcb->so_error != 0) {
                 return tcp_dead_error(sock->tcb, -EPIPE);
             }
-            if (nonblock) {
-                return SOCK_EAGAIN;
-            }
-            rc = socket_wait(sock, send_connect_ready, sock, deadline);
-            if (rc < 0) {
-                return rc;
-            }
-            if (!vm_prefault_range((uintptr_t)buf, (uintptr_t)len, 0)) {
-                return -EFAULT;
-            }
-            continue;
-        }
-        if (sent == -1) {
-            struct tcb *tcb = sock->tcb;
-
-            if (!tcb) {
+            rc = socket_stream_wait(sock, send_connect_ready, sock, deadline);
+        } else if (sent == -1) {
+            if (!sock->tcb) {
                 rc = socket_dgram_error(sock);
                 return rc != 0 ? rc : -EPIPE;
             }
-            return tcp_dead_error(tcb, -EPIPE);
-        }
-        if (sent != 0 || len == 0) {
-            return sent;
-        }
-        if (!sock->tcb ||
-            (sock->tcb->state != TCP_ESTABLISHED && sock->tcb->state != TCP_CLOSE_WAIT)) {
             return tcp_dead_error(sock->tcb, -EPIPE);
+        } else if (sent != 0 || len == 0) {
+            return sent;
+        } else {
+            rc = socket_stream_wait(sock, send_space_ready, sock, deadline);
         }
-        if (nonblock) {
-            return SOCK_EAGAIN;
-        }
-        rc = socket_wait(sock, send_space_ready, sock, deadline);
         if (rc < 0) {
             return rc;
-        }
-        if (!vm_prefault_range((uintptr_t)buf, (uintptr_t)len, 0)) {
-            return -EFAULT;
         }
     }
 }
 
-/* The receive ring's copies, in at most two calls each: the ring's size is a
- * power of two and its index wraps through a mask, so a run that crosses the
- * end is two straight runs. */
+/** Copy the `n` bytes at `src` into the receive ring of `tcb` at the count
+ * `at`, in at most two calls: the ring's size is a power of two and its index
+ * wraps through a mask, so a run that crosses the end is two straight runs. */
 static void recv_ring_put(struct tcb *tcb, uint32_t at, const uint8_t *src, uint32_t n)
 {
     uint32_t head = at & (tcb->recv_size - 1);
@@ -1037,20 +1068,6 @@ static void recv_ring_put(struct tcb *tcb, uint32_t at, const uint8_t *src, uint
     k_memcpy(tcb->recv_buf + head, src, first);
     if (n > first) {
         k_memcpy(tcb->recv_buf, src + first, n - first);
-    }
-}
-
-static void recv_ring_get(uint8_t *dst, struct tcb *tcb, uint32_t at, uint32_t n)
-{
-    uint32_t head = at & (tcb->recv_size - 1);
-    uint32_t first = tcb->recv_size - head;
-
-    if (first > n) {
-        first = n;
-    }
-    k_memcpy(dst, tcb->recv_buf + head, first);
-    if (n > first) {
-        k_memcpy(dst + first, tcb->recv_buf, n - first);
     }
 }
 
@@ -1076,8 +1093,7 @@ static uint32_t recv_seg_at(struct tcb *tcb, uint32_t i)
 }
 
 /** Drop the ends of the receive buffers of `tcb` that `recv_head` has
- * passed, and give back the heap's table once none is left. With
- * interrupts off. */
+ * passed, and give back the heap's table once none is left. */
 static void recv_seg_trim(struct tcb *tcb)
 {
     uint32_t cap;
@@ -1098,7 +1114,7 @@ static void recv_seg_trim(struct tcb *tcb)
 /** Double the table of receive-buffer ends of `tcb` on the heap, its
  * entries kept in order from the first; refused when the table would take
  * more bytes than the receive ring, or the heap has no room. Returns 1, or
- * 0 when refused. With interrupts off, as the heap allows. */
+ * 0 when refused. */
 static int recv_seg_grow(struct tcb *tcb)
 {
     uint32_t cap, i, *bigger;
@@ -1124,8 +1140,7 @@ static int recv_seg_grow(struct tcb *tcb)
 }
 
 /** End a receive buffer of `tcb` at `recv_tail`, in a table grown when it
- * is full, or move the last one's end there when it cannot grow. With
- * interrupts off. */
+ * is full, or move the last one's end there when it cannot grow. */
 static void recv_seg_add(struct tcb *tcb)
 {
     uint32_t cap, *table;
@@ -1207,165 +1222,68 @@ void socket_tcp_release(struct socket *sock, uint32_t n)
     wq_wake(&sock->waiters, WQ_DATA);
 }
 
-/** Take `n` read bytes off the receive ring of `sock`, whose connection is
- * `tcb`, and tell the peer of the room (`tcp_window_update`). */
-static void recv_ring_drop(struct socket *sock, struct tcb *tcb, uint32_t n)
-{
-    uint32_t flags = net_lock();
-
-    tcb->recv_head += n;
-    socket_publish(sock);
-    net_unlock(flags);
-    tcp_window_update(sock);
-}
-
-/** A read of an empty stream shut for receiving is the end of input at
- * once, as Linux's tcp_recvmsg ends at RCV_SHUTDOWN (net/ipv4/tcp.c:2692),
- * while bytes buffered before or after the shutdown are still read. A
- * sharer's shutdown in SYN_SENT may free the block during the wait
- * (`tcp_unconnected_error`). The buffer is brought in again after the
- * wait, which another thread's munmap may have outlasted; that can sleep
- * too, so the ring is judged again after it, and bytes another reader took
- * meanwhile send this one back to the wait instead of reading as the end
- * of input. */
-int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek, uint64_t deadline)
-{
-    struct tcb *tcb;
-    uint32_t avail, copy_len;
-    int rc;
-
-    if (!sock)
-        return -1;
-    if (!sock->tcb)
-        return tcp_unconnected_error(sock);
-    if (sock->tcb->state == TCP_LISTEN)
-        return -ENOTCONN;
-
-    for (;;) {
-        rc = socket_wait(sock, tcp_recv_ready, sock, deadline);
-        if (rc < 0) {
-            return rc;
-        }
-        if (!vm_prefault_range((uintptr_t)buf, (uintptr_t)len, 1)) {
-            return -EFAULT;
-        }
-        if (tcp_recv_ready(sock)) {
-            break;
-        }
-    }
-    tcb = sock->tcb;
-    if (!tcb) {
-        return tcp_unconnected_error(sock);
-    }
-
-    avail = tcb->recv_tail - tcb->recv_head;
-    if (avail == 0 && !tcb->fin_received && tcb->state == TCP_CLOSED) {
-        return tcp_dead_error(tcb, -ECONNRESET);
-    }
-    if (avail == 0)
-        return 0;
-
-    copy_len = avail;
-    if (copy_len > (uint32_t)len)
-        copy_len = (uint32_t)len;
-
-    recv_ring_get(buf, tcb, tcb->recv_head, copy_len);
-    if (!peek) {
-        recv_ring_drop(sock, tcb, copy_len);
-    }
-    return (int)copy_len;
-}
-
-/**
- * Read queued stream bytes without waiting, leaving them queued for a peek.
- * Return SOCK_EAGAIN without input, 0 at the end of input or when shut for
- * receiving, or -ENOTCONN on a listener. With nothing queued the peer's FIN
- * comes first, then an error the connection recorded, then the receive
- * shutdown, as Linux's tcp_recvmsg_locked tests SOCK_DONE, sk_err and
+/** `fin_received` comes first, then an error the connection recorded, then the
+ * receive shutdown, as Linux's tcp_recvmsg_locked tests SOCK_DONE, sk_err and
  * RCV_SHUTDOWN in that order (net/ipv4/tcp.c:2684-2693 in 6.12.115): a
  * socket shut for receiving whose connection is then reset reads
- * ECONNRESET once, then 0.
- */
-int socket_tcp_try_recv(struct socket *sock, uint8_t *buf, int len, int peek)
+ * ECONNRESET once, then 0. A sharer's shutdown in SYN_SENT leaves no block
+ * (`tcp_unconnected_error`). */
+int socket_tcp_empty(struct socket *sock)
 {
-    struct tcb *tcb;
-    uint32_t avail, copy_len;
+    struct tcb *tcb = sock->tcb;
 
-    if (!sock)
-        return -1;
-    if (!sock->tcb)
+    if (!tcb)
         return tcp_unconnected_error(sock);
-    tcb = sock->tcb;
     if (tcb->state == TCP_LISTEN)
         return -ENOTCONN;
-
-    avail = tcb->recv_tail - tcb->recv_head;
-    if (avail == 0) {
-        if (tcb->fin_received)
-            return 0;
-        if (tcb->so_error != 0)
-            return tcp_dead_error(tcb, -ECONNRESET);
-        if (sock->shutdown & SOCK_RCV_SHUTDOWN)
-            return 0;
-        if (tcb->state == TCP_CLOSED)
-            return tcp_dead_error(tcb, -ECONNRESET);
-        return SOCK_EAGAIN;
-    }
-
-    copy_len = avail;
-    if (copy_len > (uint32_t)len)
-        copy_len = (uint32_t)len;
-    recv_ring_get(buf, tcb, tcb->recv_head, copy_len);
-    if (!peek) {
-        recv_ring_drop(sock, tcb, copy_len);
-    }
-    return (int)copy_len;
+    if (tcb->fin_received)
+        return 0;
+    if (tcb->so_error != 0)
+        return tcp_dead_error(tcb, -ECONNRESET);
+    if (sock->shutdown & SOCK_RCV_SHUTDOWN)
+        return 0;
+    return tcb->state == TCP_CLOSED ? -ECONNRESET : SOCK_EAGAIN;
 }
 
-/**
- * Copy up to `len` queued stream bytes that lie `off` bytes past the next
- * unread one into `buf`, leaving every byte queued: the second and later
- * buffers of a recvmsg(2) with MSG_PEEK. Returns the bytes copied, 0 when
- * none lie past `off` or the socket has no connection. Never waits.
- */
-int socket_tcp_peek_at(struct socket *sock, uint32_t off, uint8_t *buf, int len)
+int socket_tcp_wait(struct socket *sock, uint64_t deadline)
 {
-    struct tcb *tcb;
-    uint32_t avail, copy_len;
-
-    if (!sock || !sock->tcb || len <= 0)
-        return 0;
-    tcb = sock->tcb;
-    if (tcb->state == TCP_LISTEN)
-        return 0;
-    avail = tcb->recv_tail - tcb->recv_head;
-    if (avail <= off)
-        return 0;
-    copy_len = avail - off;
-    if (copy_len > (uint32_t)len)
-        copy_len = (uint32_t)len;
-    recv_ring_get(buf, tcb, tcb->recv_head + off, copy_len);
-    return (int)copy_len;
+    return socket_stream_wait(sock, tcp_recv_ready, sock, deadline);
 }
 
-uint32_t socket_tcp_queued(const struct socket *sock)
+/** The bytes lie in the ring in at most two straight runs (`recv_ring_put`). */
+int socket_tcp_copy(const struct socket *sock, uint32_t off, uint8_t __user *buf, uint32_t len)
 {
-    if (!sock || !sock->tcb || sock->tcb->state == TCP_LISTEN)
-        return 0;
-    return sock->tcb->recv_tail - sock->tcb->recv_head;
+    const struct tcb *tcb = sock->tcb;
+    uint32_t head = (tcb->recv_head + off) & (tcb->recv_size - 1);
+    uint32_t first = tcb->recv_size - head;
+
+    if (first > len) {
+        first = len;
+    }
+    if (copy_to_user(buf, tcb->recv_buf + head, first) != 0) {
+        return -EFAULT;
+    }
+    if (len > first && copy_to_user(buf + first, tcb->recv_buf, len - first) != 0) {
+        return -EFAULT;
+    }
+    return 0;
 }
 
-/** The receive buffers are read under `net_lock`, since the receive path
- * adds to them with interrupts off. A byte past every recorded end, which
- * the table's invariant rules out, is counted to the tail. */
+void socket_tcp_take(struct socket *sock, uint32_t n)
+{
+    sock->tcb->recv_head += n;
+    socket_publish(sock);
+}
+
+/** A byte past every recorded end, which the table's invariant rules out, is
+ * counted to the tail. */
 uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off)
 {
     struct tcb *tcb;
-    uint32_t flags, at, n = 0, i;
+    uint32_t at, n = 0, i;
 
     if (!sock)
         return 0;
-    flags = net_lock();
     tcb = sock->tcb;
     if (tcb && tcb->state != TCP_LISTEN && tcb->recv_tail - tcb->recv_head > off) {
         at = tcb->recv_head + off;
@@ -1380,7 +1298,6 @@ uint32_t socket_tcp_buffer(struct socket *sock, uint32_t off)
             }
         }
     }
-    net_unlock(flags);
     return n;
 }
 
@@ -1415,7 +1332,7 @@ int socket_tcp_wait_more(struct socket *sock, uint32_t have, uint64_t deadline)
         return 0;
     m.sock = sock;
     m.have = have;
-    rc = socket_wait(sock, tcp_more_ready, &m, deadline);
+    rc = socket_stream_wait(sock, tcp_more_ready, &m, deadline);
     if (rc < 0) {
         return rc;
     }
@@ -1458,7 +1375,7 @@ static short socket_dgram_poll(struct socket *sock, short events)
 /**
  * What the stream `sock` answers a poll now, for its `ready`: every event it
  * is ready for among POLLIN, POLLRDHUP, POLLOUT, POLLHUP and POLLERR, and
- * SOCK_READY_EMPTY. The caller holds the big lock and `net_lock`.
+ * SOCK_READY_EMPTY. The caller is one `ready_store` allows.
  *
  * A listener is ready for input when a connection waits to be accepted. A
  * stream with no block, never connected or disconnected by a shutdown in
@@ -1477,8 +1394,8 @@ static short socket_dgram_poll(struct socket *sock, short events)
  * recorded error adds POLLERR and POLLOUT, so a non-blocking connect
  * polled for POLLOUT wakes and reads SO_ERROR.
  *
- * SOCK_READY_EMPTY is set where `socket_tcp_try_recv` finds nothing and
- * answers SOCK_EAGAIN: no byte queued, the receiving half open and no error.
+ * SOCK_READY_EMPTY is set where no byte is queued and `socket_tcp_empty`
+ * answers SOCK_EAGAIN: the receiving half open and no error.
  */
 static uint32_t stream_ready(const struct socket *sock)
 {
@@ -1531,10 +1448,10 @@ static uint32_t stream_ready(const struct socket *sock)
 }
 
 /**
- * The state is read and the answer stored in one `net_lock` bracket, so that
- * the receive path cannot publish a newer answer between the two, which the
- * store would then replace with the older. One store of an aligned word
- * needs no lock against its readers.
+ * The state is read and the answer stored in one hold of `accept_lock`, so
+ * that a connection whose handshake ends cannot publish its listener's newer
+ * answer between the two, which the store would then replace with the older.
+ * One store of an aligned word needs no lock against its readers.
  *
  * No wake is lost. The wake that follows takes the queue's lock, a locked
  * instruction, after this store, and a poller loads the word after it has
@@ -1550,26 +1467,11 @@ void socket_publish(struct socket *sock)
     if (!sock || sock->type != SOCK_STREAM) {
         return;
     }
-    bkl_assert_held();
-    flags = net_lock();
-    sock->ready = stream_ready(sock);
-    net_unlock(flags);
+    socket_assert_mine(sock);
+    flags = spin_lock_irqsave(&sock->accept_lock);
+    ready_store(sock);
+    spin_unlock_irqrestore(&sock->accept_lock, flags);
 }
-
-#ifdef RACH2_LOCKDEP
-void socket_ready_check(void)
-{
-    const struct socket *s;
-
-    for (s = sockets; s; s = s->next) {
-        if (s->type == SOCK_STREAM && s->ready != stream_ready(s)) {
-            klog(KLOG_ERR, "socket", "ready: %x published, %x due, state %d", (unsigned)s->ready,
-                 (unsigned)stream_ready(s), s->tcb ? (int)s->tcb->state : -1);
-            k_panic("socket: a change of a stream was not published");
-        }
-    }
-}
-#endif
 
 /**
  * A stream answers from the word its last change stored (`socket_publish`).
@@ -1643,11 +1545,14 @@ int socket_reuseport_shares(const struct socket *a, const struct socket *b)
 int socket_stream_conflict(const struct socket *sock, uint16_t port)
 {
     const struct socket *s;
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
+
     for (s = sockets; s; s = s->next) {
         if (s != sock && s->type == SOCK_STREAM && s->family != sock->family &&
             s->local_port == port && socket_bind_conflict(sock, s) &&
             !socket_reuseport_shares(sock, s))
-            return 1;
+            break;
     }
-    return 0;
+    spin_unlock_irqrestore(&sockets_lock, flags);
+    return s != NULL;
 }

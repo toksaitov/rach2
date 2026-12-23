@@ -1271,6 +1271,8 @@ int procfs_exe_file(int pid, struct vfs_ref *out, int use_real)
     } else {
         out->mnt = mm->exe_file->vmnt;
         out->node = mm->exe_file->vnode;
+        vfs_ref_hold(out);
+        vfs_desc_open(out->mnt);
     }
     mm_put(mm);
     proc_ref_put(p);
@@ -1607,6 +1609,56 @@ int procfs_open_ns(int pid, int kind, int flags)
     return fd;
 }
 
+/** The path of the root of `p`, which the caller holds, from the root of the
+ * mount table, into the `cap` bytes at `out`: 0, -ENOENT for a process with
+ * no root any more, or the error of the mount or of the path. With `gone`, a
+ * root that was removed has the path it had at its chroot, and `*gone` says
+ * so. May sleep. */
+static int root_path_of(const process_t *p, char *out, uint32_t cap, int *gone)
+{
+    struct vfs_ref root;
+    int rc = proc_dir_hold(p, 1, &root);
+
+    if (rc != 0 || !root.mnt) {
+        k_strncpy(out, "/", cap);
+        return rc;
+    }
+    rc = vfs_enter(root.mnt);
+    if (rc == 0) {
+        if (gone) {
+            *gone = vfs_dir_removed(root.mnt, root.node);
+        }
+        if (!gone || !*gone || proc_root_name_of(p, out, cap) != 0) {
+            vfs_ns_lock(root.mnt);
+            rc = vfs_node_path(root.mnt, root.node, out, cap);
+            vfs_ns_unlock(root.mnt);
+        }
+        vfs_leave(root.mnt);
+    }
+    vfs_desc_close(root.mnt, root.node, NULL);
+    return rc;
+}
+
+/** The path of the working directory of `p`, which the caller holds, into
+ * `buf`, with " (deleted)" after that of a directory that was removed: its
+ * length, or -ENOENT for a process with none any more. May sleep. */
+static int cwd_path_of(const process_t *p, char *buf, int cap)
+{
+    struct vfs_ref cwd;
+    int rc = proc_dir_hold(p, 0, &cwd), gone;
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = proc_cwd_of(p, buf, cap);
+    if (cwd.mnt) {
+        gone = vfs_dir_removed(cwd.mnt, cwd.node);
+        vfs_desc_close(cwd.mnt, cwd.node, NULL);
+        rc = rc >= 0 && gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+    }
+    return rc;
+}
+
 /** `procfs_readlink_dir` of the process `p`, which the caller holds. */
 static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
 {
@@ -1621,9 +1673,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
         return -EACCES;
     }
     if (!root) {
-        rc = proc_cwd_of(p, buf, cap);
-        gone = rc >= 0 && dir.mnt && vfs_dir_removed(dir.mnt, dir.node);
-        return gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+        return cwd_path_of(p, buf, cap);
     }
     if (!dir.mnt) {
         return exe_put(buf, cap, 0, "/");
@@ -1632,17 +1682,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (!path) {
         return -ENOMEM;
     }
-    rc = vfs_enter(dir.mnt);
-    if (rc == 0) {
-        vfs_ref_hold(&dir);
-        gone = vfs_dir_removed(dir.mnt, dir.node);
-        if (!gone || proc_root_name_of(p, path, VFS_PATH_MAX) != 0) {
-            vfs_ns_lock(dir.mnt);
-            rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
-            vfs_ns_unlock(dir.mnt);
-        }
-        vfs_ref_release(&dir);
-    }
+    rc = root_path_of(p, path, VFS_PATH_MAX, &gone);
     if (rc == 0) {
         exe_relative(path);
         rc = exe_put(buf, cap, 0, path);
@@ -1662,12 +1702,12 @@ int procfs_readlink_dir(int pid, int root, char *buf, int cap)
 }
 
 /** The working directory of `p` for a jump through its cwd link: 0 with its
- * mount and node in `out`, as a walk goes on from a held directory of any
- * type; the length of its path in `buf` for one with no mount; or -ENOENT
- * when `p` has none. */
+ * mount and node in `out`, held (`proc_dir_hold`), as a walk goes on from a
+ * held directory of any type; the length of its path in `buf` for one with no
+ * mount; or -ENOENT when `p` has none. */
 static int procfs_cwd_target(const process_t *p, struct vfs_ref *out, char *buf, int cap)
 {
-    if (proc_dir_of(p, 0, out) != 0) {
+    if (proc_dir_hold(p, 0, out) != 0) {
         return -ENOENT;
     }
     return out->mnt ? 0 : proc_cwd_of(p, buf, cap);
@@ -1690,10 +1730,11 @@ static int procfs_dir_target(const struct synth_dir *sd, const struct vfs_mount 
     return exe_put(buf, cap, 0, path);
 }
 
-/** Get the object of a descriptor link under the table lock: 0 with its
- * mount and node in `out`, that of a synthetic directory among them when its
- * description holds one, or 1 for a synthetic directory with none, which the
- * caller names after unlocking. */
+/** Get the object of a descriptor link under the table lock: 0 with its mount
+ * and node in `out`, that of a synthetic directory among them when its
+ * description holds one, which the caller holds before it lets the lock go, or
+ * 1 for a synthetic directory with none, which the caller names after
+ * unlocking. */
 static int procfs_fd_target(const fd_entry_t *e, struct vfs_ref *out, struct synth_dir *sd)
 {
     if (!e || !fd_entry_open(e))
@@ -1735,10 +1776,12 @@ static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs
         return -EACCES;
     }
     if (vp->kind == VNODE_PROC_ROOT) {
-        rc = proc_dir_of(p, 1, out);
+        rc = proc_dir_hold(p, 1, out);
         if (rc == 0 && !out->mnt) {
             out->mnt = vfs_root_mount();
             out->node = out->mnt->root;
+            vfs_ref_hold(out);
+            vfs_desc_open(out->mnt);
         }
         return rc;
     }
@@ -1754,6 +1797,10 @@ static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs
     }
     e = vp->procfd < table->cap ? fd_table_entry(table, vp->procfd) : NULL;
     rc = procfs_fd_target(e, out, &sd);
+    if (rc == 0) {
+        vfs_ref_hold(out);
+        vfs_desc_open(out->mnt);
+    }
     fd_table_unlock(table, flags);
     if (rc == 1) {
         return procfs_dir_target(&sd, out->mnt, buf, cap);
@@ -5777,12 +5824,8 @@ static char *mount_root_path(const process_t *p)
     if (root.node == root.mnt->root) {
         k_strncpy(prefix, root.mnt->covered_path, VFS_COVERED_PATH_MAX);
         rc = 0;
-    } else if (vfs_enter(root.mnt) == 0) {
-        vfs_ref_hold(&root);
-        vfs_ns_lock(root.mnt);
-        rc = vfs_node_path(root.mnt, root.node, prefix, VFS_COVERED_PATH_MAX);
-        vfs_ns_unlock(root.mnt);
-        vfs_ref_release(&root);
+    } else {
+        rc = root_path_of(p, prefix, VFS_COVERED_PATH_MAX, NULL);
     }
     if (rc != 0 || (prefix[0] == '/' && prefix[1] == '\0')) {
         prefix[0] = '\0';
@@ -7316,6 +7359,7 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  * whole, the fast recoveries without SACK and with it and the segments they
  * sent again, the retransmission timeouts, the connections ended by data no
  * program will read, by a close with data unread and by the timeouts, the
+ * segments dropped while a call had their socket, the
  * connections that skipped TIME_WAIT for a full table of them, the challenge
  * acknowledgements and SYNs challenged, the SYNs and SYN-ACKs sent again, the
  * answers to unacceptable segments held back, the keepalive probes, and the
@@ -7328,7 +7372,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
 
     ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
               "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
-              "TCPAbortOnTimeout TCPTimeWaitOverflow TCPChallengeACK TCPSYNChallenge "
+              "TCPAbortOnTimeout TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
+              "TCPSYNChallenge "
               "TCPSynRetrans TCPACKSkippedSynRecv "
               "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
               "TCPMTUPFail "
@@ -7342,6 +7387,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);
     ap_mib(t, m->tcp_abort_on_timeout);
+    ap_mib(t, m->tcp_backlog_drop);
     ap_mib(t, m->tcp_time_wait_overflow);
     ap_mib(t, m->tcp_challenge_ack);
     ap_mib(t, m->tcp_syn_challenge);

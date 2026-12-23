@@ -237,7 +237,9 @@ void wlan_data_detach(struct wlan *wlan)
 
     if (!d)
         return;
+    flags = net_lock();
     wlan->tx_ethernet = 0;
+    net_unlock(flags);
     for (i = 0; i < 2; ++i) {
         wlan_cancel_work(&d->tx_work[i].work);
         wlan_cancel_work(&d->rx_work[i].work);

@@ -5,9 +5,22 @@
 #include "map.h"
 
 #include "../../lib/kerrno.h"
-#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
+
+/* `devbpf_lock`'s lock. Nothing is taken inside it. */
+static struct spinlock contents = SPINLOCK_INIT_NAMED("devbpf");
+
+uint32_t devbpf_lock(void)
+{
+    return spin_lock_irqsave(&contents);
+}
+
+void devbpf_unlock(uint32_t flags)
+{
+    spin_unlock_irqrestore(&contents, flags);
+}
 
 /*
  * A node of a trie, after Linux's lpm_trie_node: the first `bits` bits of
@@ -167,7 +180,7 @@ static struct devbpf_prefix **prefix_place(struct devbpf_map *map, uint32_t bits
  * the node it meets when neither is a prefix of the other. Returns the node
  * left over for the caller to free: `node` itself when its prefix was
  * there, whose value is then replaced, else `join` when it was not needed,
- * else NULL. Called with interrupts off.
+ * else NULL. Under `devbpf_lock` or the big lock.
  */
 static struct devbpf_prefix *prefix_put(struct devbpf_map *map, struct devbpf_prefix *node,
                                         struct devbpf_prefix *join)
@@ -237,9 +250,9 @@ static int prefix_set(struct devbpf_map *map, const uint8_t *key, const void *va
         kfree(join);
         return -ENOMEM;
     }
-    irq = kirq_save();
+    irq = devbpf_lock();
     left = prefix_put(map, node, join);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     if (left == node) {
         kfree(join);
     }
@@ -261,13 +274,13 @@ static int hash_set(struct devbpf_map *map, const uint8_t *key, const void *valu
     if (!at && map->count >= map->max_entries) {
         return -E2BIG;
     }
-    irq = kirq_save();
+    irq = devbpf_lock();
     if (!at) {
         at = map->values + map->count++ * map->stride;
         k_memcpy(at, key, map->key_size);
     }
     k_memcpy(at + map->key_room, value, map->value_size);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     return 0;
 }
 
@@ -291,9 +304,9 @@ int devbpf_map_set(struct devbpf_map *map, const void *key, const void *value, u
     if (flags == BPF_NOEXIST) {
         return -EEXIST;
     }
-    irq = kirq_save();
+    irq = devbpf_lock();
     k_memcpy(map->values + index * map->stride, value, map->value_size);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     return 0;
 }
 
@@ -309,10 +322,10 @@ int devbpf_map_delete(struct devbpf_map *map, const void *key)
     if (!at) {
         return -ENOENT;
     }
-    irq = kirq_save();
+    irq = devbpf_lock();
     map->count--;
     k_memmove(at, map->values + map->count * map->stride, map->stride);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     return 0;
 }
 
