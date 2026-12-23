@@ -119,7 +119,7 @@ Once each on the join with the seventh system, ec317bb3f, in a guest of four pro
 | repeats in the second, each after | 23, 33.0 ms | 23, 33.0 ms |
 | repeats after the release | 0 | 0 |
 
-No fault in either log. The load and the patch are the manager's, whose own runs on 2dbf80dee gave the same but for a half of 236 us.
+No fault in either log. The load and the patch are the manager's, whose own two runs, on a kernel of the branch before this join, gave the same but for a half within 236 us.
 
 ## The programs
 
