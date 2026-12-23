@@ -156,6 +156,12 @@ void down_read(struct rwsem *s);
  * Linux's fast path takes it. */
 int down_read_killable(struct rwsem *s);
 
+/** `down_read_killable` of a lock taken under another of its class in a
+ * known order, named by `subclass`, 1 or more, for the lock checker, as
+ * Linux's `down_read_killable_nested`: a second process's exec_update_lock
+ * under the first's, by address. */
+int down_read_killable_nested(struct rwsem *s, unsigned int subclass);
+
 /** Take `s` to read if no writer holds it or waits for it and return 1, or
  * return 0 at once. */
 int down_read_trylock(struct rwsem *s);

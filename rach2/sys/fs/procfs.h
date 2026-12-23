@@ -161,9 +161,19 @@ int procfs_irq_exists(int vector);
 int procfs_is_mem(const struct fd_entry *e);
 
 /**
+ * A copy of the descriptor /proc/<pid>/fd/<fd> names into `*out`, for a caller
+ * that may trace the process, by its real ids with `use_real`: it is judged
+ * and the copy taken as one program has them, as Linux's `call_proc_get_link`
+ * does. The caller gives the copy back with `fd_peek_drop`. 0, -EACCES for a
+ * caller that may not, or -ENOENT for no such process or no such open
+ * descriptor. May sleep.
+ */
+int procfs_fd_hold(int pid, int fd, int use_real, struct fd_entry *out);
+
+/**
  * The target of /proc/<pid>/fd/<fd> into `buf` of `cap` bytes, at least
- * one, cut to `cap` - 1 bytes and NUL-terminated. Returns its length,
- * -ENOENT for no such process or no such open descriptor, or -ENOMEM.
+ * one, cut to `cap` - 1 bytes and NUL-terminated. Returns its length, an
+ * error of `procfs_fd_hold`, or -ENOMEM.
  */
 int procfs_readlink_fd(int pid, int fd, char *buf, int cap);
 
@@ -213,10 +223,6 @@ int procfs_readlink_dir(int pid, int root, char *buf, int cap);
  */
 int procfs_readlink_ns(int pid, int kind, char *buf, int cap);
 
-/** The inode number of process `pid`'s namespace of `kind`; 0 when there is
- * no such process or namespace. */
-uint32_t procfs_ns_ino(int pid, int kind);
-
 /** Open process `pid`'s namespace of `kind` with open(2)'s `flags`: a
  * descriptor on the namespace (`nsfs_open`), -ENOENT, or -EACCES as for the
  * link's text, and for an open for writing. */
@@ -225,23 +231,22 @@ int procfs_open_ns(int pid, int kind, int flags);
 struct ns_common;
 /** Process `pid`'s namespace of `kind` in `*out`, with a reference the
  * caller drops with `ns_put`, as following /proc/<pid>/ns/<kind> reaches
- * it: 0, or -ENOENT or -EACCES as for the link's text, with `*out` NULL. */
-int procfs_ns_hold(int pid, int kind, struct ns_common **out);
+ * it: 0, or -ENOENT or -EACCES as for the link's text, with `*out` NULL.
+ * The caller is judged by its real ids with `use_real`. May sleep. */
+int procfs_ns_hold(int pid, int kind, int use_real, struct ns_common **out);
 
 /**
  * The file /proc/<pid>/exe reaches, which the resolver goes on from: the
  * mount and the node of the program's file the process's address space keeps
  * (`mm_exe_open`), counted and held for the caller, which gives them back with
  * `vfs_desc_close`, since the process's end lets go of the file without the
- * big lock. 0, -ENOENT for no such process or no program, or -EACCES as for
- * the link's text, with nothing held.
+ * big lock. With `entry`, `*entry` is the entry the same program was selected
+ * by, held, or NULL if none is recorded. 0, -ENOENT for no such process or no
+ * program, or -EACCES as for the link's text, with nothing held and `*entry`
+ * as it was. May sleep.
  */
-int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
-
-/* Hold the selected entry of the same executable, after the caller has
- * obtained its file with no intervening sleep; NULL if none is recorded. */
 struct vfs_name;
-struct vfs_name *procfs_exe_entry(int pid, int use_real);
+int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int use_real);
 
 /**
  * The object the /proc link `vp` refers to, which the resolver goes on from

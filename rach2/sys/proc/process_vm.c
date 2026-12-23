@@ -138,6 +138,33 @@ static int pvm_may_access(const process_t *t, const struct mm *mm)
 }
 
 /**
+ * The address space of `t`, a thread the caller holds, that `may` allows the
+ * caller, held in `*mm` until `mm_put`, and 0, as Linux's `mm_access`: the
+ * rights are judged and the space is taken in one read hold of the process's
+ * exec_update_lock, so that rights over the program it runs never open the one
+ * it is about to run. NULL and -ESRCH for a thread without a space, -EACCES
+ * for a caller refused, or -EINTR for a wait that a SIGKILL ended.
+ */
+static int32_t pvm_access(const process_t *t, int (*may)(const process_t *, const struct mm *),
+                          struct mm **mm)
+{
+    int32_t rc = proc_exec_read_lock(t);
+
+    *mm = NULL;
+    if (rc != 0) {
+        return rc;
+    }
+    *mm = proc_get_mm(t);
+    rc = !*mm ? -ESRCH : !may(t, *mm) ? -EACCES : 0;
+    proc_exec_read_unlock(t);
+    if (rc != 0) {
+        mm_put(*mm);
+        *mm = NULL;
+    }
+    return rc;
+}
+
+/**
  * Move `n` bytes, within one page on each side, between the caller's `laddr`
  * and `raddr` of `mm`: a read into the caller with `write` 0, a write into
  * `mm` otherwise. The remote page must lie in a region that allows the
@@ -271,13 +298,12 @@ static long process_vm_rw(isr_params_t *params, int write)
         return rc;
     }
     t = proc_named_ref((uint32_t)SC_ARG(params, 0));
-    mm = t ? proc_get_mm(t) : NULL;
-    if (!mm) {
-        rc = -ESRCH;
-    } else if (!pvm_may_access(t, mm)) {
-        rc = -EPERM;
-    } else {
+    mm = NULL;
+    rc = t ? pvm_access(t, pvm_may_access, &mm) : -ESRCH;
+    if (rc == 0) {
         rc = pvm_copy(mm, l, lcnt, r, rcnt, write);
+    } else if (rc == -EACCES) {
+        rc = -EPERM;
     }
     proc_ref_put(t);
     mm_put(mm);
@@ -358,7 +384,7 @@ static long pvm_advise(struct mm *mm, uintptr_t start, uintptr_t len, uint32_t a
  * NULL and the call's error. */
 static long pvm_advised(process_t *t, uint32_t advice, struct mm **mm)
 {
-    long rc = 0;
+    long rc;
 
     *mm = NULL;
     t = pidfd_process(t);
@@ -369,16 +395,9 @@ static long pvm_advised(process_t *t, uint32_t advice, struct mm **mm)
         advice != PMADV_COLLAPSE) {
         return -EINVAL;
     }
-    *mm = proc_get_mm(t);
-    if (!*mm) {
-        return -ESRCH;
-    }
-    if (!pvm_may_read(t, *mm)) {
-        rc = -EACCES;
-    } else if (*mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
+    rc = pvm_access(t, pvm_may_read, mm);
+    if (rc == 0 && *mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
         rc = -EPERM;
-    }
-    if (rc != 0) {
         mm_put(*mm);
         *mm = NULL;
     }

@@ -441,7 +441,9 @@ static int may_take_fds(const process_t *t)
 }
 
 /** `sys_pidfd_getfd` of the descriptor `targetfd` of the thread `t`, which
- * the caller holds, since the wait for a free descriptor may sleep. */
+ * the caller holds, since the wait for a free descriptor may sleep, with its
+ * process kept from an exec, as Linux's __pidfd_fget keeps it, so that the
+ * rights judged here open no descriptor of the program it runs next. */
 static int32_t take_fd(process_t *t, int targetfd)
 {
     fd_entry_t src;
@@ -488,7 +490,11 @@ long sys_pidfd_getfd(struct isr_params *params)
     }
     rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
     if (rc == 0) {
-        rc = t ? take_fd(t, (int)SC_ARG(params, 1)) : -ESRCH;
+        rc = t ? proc_exec_read_lock(t) : -ESRCH;
+        if (rc == 0) {
+            rc = take_fd(t, (int)SC_ARG(params, 1));
+            proc_exec_read_unlock(t);
+        }
         proc_ref_put(t);
     }
     return rc;
