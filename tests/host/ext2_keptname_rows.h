@@ -312,6 +312,134 @@ static void kept_crossed_row(void)
     flush_row_end();
 }
 
+/* The two hand-overs of `kept_missed_row`: process B stops in its removal
+ * before its mark is kept, and goes on inside A's fsync. */
+static int missed_rc;
+
+/** The record of directory `ino` of the mount, or NULL. */
+static const struct ext2_newdir *kept_record(uint32_t ino)
+{
+    const struct ext2_newdir *e = ext2_em_of(&mnt)->newdirs[ino & (EXT2_NEWDIR_HASH - 1u)];
+
+    while (e && e->ino != ino) {
+        e = e->next;
+    }
+    return e;
+}
+
+/** Process B's turn ends just before it takes the lock its removal's mark is
+ * kept under: the first take after the entry is cleared in the cache. */
+static void kept_missed_stop(struct spinlock *lock)
+{
+    const struct ext2_newdir *e = kept_record(crossed.first);
+
+    if (lock == &ext2_em_of(&mnt)->newdir_lock && e && e->cutting) {
+        host_spin_hook = 0;
+        pass_turn();
+    }
+}
+
+/** Process B goes on inside A's `ext2_removals_commit`, once that has written
+ * the removal of A's own directory, whose record comes after B's. */
+static void kept_missed_go(struct spinlock *lock)
+{
+    const struct ext2_newdir *e = kept_record(crossed.first + 1);
+
+    if (lock == &ext2_em_of(&mnt)->newdir_lock && e && e->cut_written != 0) {
+        host_spin_hook = 0;
+        pass_turn();
+    }
+}
+
+/** Process B: the removal of "x" from the first directory. */
+static void kept_missed_body(void)
+{
+    host_spin_hook = kept_missed_stop;
+    missed_rc = OPS->unlink(&mnt, crossed.dir, "x");
+}
+
+/**
+ * A removal whose mark is read before another processor's removal is counted
+ * and kept after an fsync there has passed its directory's record: that fsync
+ * may leave it, but the next one, called once the removal has returned, writes
+ * it, so that a power cut after it leaves neither name.
+ */
+static void kept_missed_row(void)
+{
+    void *d[2] = {0, 0}, *f = 0;
+    int rc, err;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    d[0] = newname_dir(mnt.root, "a", "/a");
+    d[1] = newname_dir(mnt.root, "b", "/b");
+    rc = d[0] && d[1] ? newname_file(mnt.root, "s0", 0) : -EINVAL;
+    rc = rc == 0 ? newname_file(mnt.root, "s1", 1) : rc;
+    rc = rc == 0 ? kept_apart() : rc;
+    rc = rc == 0 ? newname_file(mnt.root, "log", 2) : rc;
+    rc = rc == 0 ? newname_link("/s0", d[0], "x") : rc;
+    rc = rc == 0 ? newname_link("/s1", d[1], "x") : rc;
+    crossed.first = d[0] ? (uint32_t)lock_ino(d[0]) : 0;
+    check(rc == 0 && OPS->sync(&mnt) == 0 && lock_ino(d[1]) == crossed.first + 1,
+          "two files of two names, in two directories of adjacent numbers, synced");
+    f = walk("/log", &err);
+    crossed.dir = d[0];
+    missed_rc = 1;
+    start_turns(kept_missed_body);
+    pass_turn();
+    rc = f && missed_rc == 1 ? OPS->unlink(&mnt, d[1], "x") : -EINVAL;
+    host_spin_hook = kept_missed_go;
+    rc = rc == 0 ? newname_fsync(f) : rc;
+    check(rc == 0 && missed_rc == 0 && !turns_active() && !host_spin_hook,
+          "one removal is kept back inside an fsync that has passed its directory");
+    host_spin_hook = 0;
+    finish_turns();
+    check(f && newname_fsync(f) == 0, "the file is fsynced again");
+    newname_put_dir(f);
+    newname_put_dir(d[1]);
+    newname_put_dir(d[0]);
+    drop_as_crash();
+    check(mount_ro() == 0 && newname_absent("/a/x") && newname_absent("/b/x") &&
+              newname_is("/s0", 0) && newname_is("/s1", 1),
+          "a power cut after that fsync leaves neither name");
+    unmount_image();
+    flush_row_end();
+}
+
+/**
+ * A removal in one block of a directory after one in another that an fsync has
+ * written: it leaves the other block alone, where a new name waits that must
+ * not go to the device ahead of the names given before it.
+ */
+static void kept_other_block_row(void)
+{
+    void *d = 0, *f = 0;
+    int i, rc, made, err;
+
+    if (!flush_row_mount()) {
+        return;
+    }
+    d = newname_dir(mnt.root, "d", "/d");
+    rc = d ? newname_file(mnt.root, "s", 0) : -EINVAL;
+    rc = rc == 0 ? newname_file(mnt.root, "log", 1) : rc;
+    for (i = 0; rc == 0 && i < KEPT_NAMES; i++) {
+        rc = newname_link("/s", d, kept_name(i));
+    }
+    check(rc == 0 && OPS->sync(&mnt) == 0, "a file with forty names in three blocks, synced");
+    f = walk("/log", &err);
+    rc = f ? OPS->unlink(&mnt, d, kept_name(KEPT_NAMES - 1)) : -EINVAL;
+    check(rc == 0 && newname_fsync(f) == 0, "the last removed, and an fsync that writes it");
+    rc = newname_file(d, kept_name(KEPT_NAMES - 1), 2);
+    made = writes_made;
+    rc = rc == 0 ? OPS->unlink(&mnt, d, kept_name(0)) : rc;
+    check(rc == 0 && writes_made == made,
+          "a new file under its name, and the first removed with no write of the new name");
+    newname_put_dir(f);
+    newname_put_dir(d);
+    flush_row_end();
+}
+
 /** The rows of the removals kept back, and of a name taken again after one. */
 static void kept_rows(void)
 {
@@ -321,6 +449,8 @@ static void kept_rows(void)
     kept_count_row();
     kept_fsync_row();
     kept_crossed_row();
+    kept_missed_row();
+    kept_other_block_row();
     async_reuse_row("a new file takes a name kept back", REUSE_CREATE, REUSE_REMOVED | REUSE_TWO);
     async_reuse_row("a link takes a name kept back", REUSE_LINK,
                     REUSE_FROM_ROOT | REUSE_REMOVED | REUSE_TWO);

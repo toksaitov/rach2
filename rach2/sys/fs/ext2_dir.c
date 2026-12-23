@@ -1937,13 +1937,45 @@ static uint32_t removal_block(struct ext2_mount *em, uint32_t ino)
     return blk;
 }
 
+/** The mark of the last removal kept back from directory `ino` when they are
+ * in the cache block `blk` and not yet written on account of one, or 0. */
+static uint64_t removal_unwritten(struct ext2_mount *em, uint32_t ino, uint64_t blk)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    const struct ext2_newdir *e = *newdir_link(em, ino);
+    uint64_t at = e && e->cut == blk && e->cut_at != e->cut_written ? e->cut_at : 0;
+
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return at;
+}
+
+/** Note in the record of directory `ino`, when it has one still, that its
+ * removals kept back by the mark `at` are written; another processor may have
+ * noted a later mark. */
+static void removal_written(struct ext2_mount *em, uint32_t ino, uint64_t at)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    struct ext2_newdir *e = *newdir_link(em, ino);
+
+    if (e && at > e->cut_written) {
+        e->cut_written = at;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
 /** Write the removals kept back from directory `ino`, whose lock the caller
- * holds, before the directory loses its name. 0, or -errno. */
+ * holds, unless they are written: their block may hold names given since,
+ * which must not go ahead of those given before them. 0, or -errno. */
 static int removal_settle(struct ext2_mount *em, uint32_t ino)
 {
     uint32_t blk = removal_block(em, ino);
+    uint64_t at = blk != 0 ? removal_unwritten(em, ino, blk) : 0;
+    int rc = at != 0 ? bcache_sync_block_ordered(em->dev, blk) : 0;
 
-    return blk != 0 ? bcache_sync_block_ordered(em->dev, blk) : 0;
+    if (at != 0 && rc == 0) {
+        removal_written(em, ino, at);
+    }
+    return rc;
 }
 
 /**
@@ -1977,8 +2009,8 @@ static int removal_keep(struct ext2_mount *em, const struct ext2_node *d, uint64
 }
 
 /** Note that the removal `removal_keep` recorded for directory `d` is in the
- * cache, or has failed. A removal on another processor may have stored a later
- * mark for the mount, which stays, as in `link_note`. */
+ * cache, or has failed, and count it for `ext2_removals_commit` in the same
+ * hold of the lock. */
 static void removal_kept(struct ext2_mount *em, const struct ext2_node *d)
 {
     uint64_t at = bcache_marks();
@@ -1989,9 +2021,7 @@ static void removal_kept(struct ext2_mount *em, const struct ext2_node *d)
         e->cut_at = at;
         e->cutting = 0;
     }
-    if (at > em->removed_at) {
-        em->removed_at = at;
-    }
+    em->removed++;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
 
@@ -2016,19 +2046,6 @@ static uint32_t removal_next(struct ext2_mount *em, uint32_t bucket, uint32_t af
     return ino;
 }
 
-/** Note in the record of directory `ino`, when it has one still, that its
- * removals kept back by the mark `at` are written. */
-static void removal_written(struct ext2_mount *em, uint32_t ino, uint64_t at)
-{
-    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
-    struct ext2_newdir *e = *newdir_link(em, ino);
-
-    if (e) {
-        e->cut_written = at;
-    }
-    spin_unlock_irqrestore(&em->newdir_lock, flags);
-}
-
 /**
  * Write every removal kept back on the mount, by the records of the
  * directories, each block after what it waits for, and leave them in the
@@ -2037,19 +2054,22 @@ static void removal_written(struct ext2_mount *em, uint32_t ino, uint64_t at)
  * fsync, so that what was removed before it is gone once it returns. No other
  * directory block goes, since the names of a tree just made may be thousands
  * and wait for as many inodes. Each directory is written once, however fast
- * others remove names from it meanwhile. It finds none once they are written.
- * 0, or -errno.
+ * others remove names from it meanwhile. A removal is counted with its record
+ * marked, so all those counted before the walk are written after it, and one
+ * that another processor counts during it is left to the next call, whichever
+ * mark it has. 0, or -errno.
  */
 int ext2_removals_commit(struct ext2_mount *em)
 {
     uint64_t upto, at = 0;
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
     uint32_t i, ino, blk = 0;
-    int rc = 0;
+    int rc = 0, todo;
 
-    upto = em->removed_at; /* 0 when none has been kept back since the last call */
+    upto = em->removed;
+    todo = upto != em->removed_written;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    for (i = 0; rc == 0 && upto != 0 && i < EXT2_NEWDIR_HASH; i++) {
+    for (i = 0; rc == 0 && todo && i < EXT2_NEWDIR_HASH; i++) {
         for (ino = 0; rc == 0 && (ino = removal_next(em, i, ino, &blk, &at)) != 0;) {
             rc = bcache_sync_block_ordered(em->dev, blk);
             if (rc == 0) {
@@ -2058,23 +2078,11 @@ int ext2_removals_commit(struct ext2_mount *em)
         }
     }
     flags = spin_lock_irqsave(&em->newdir_lock);
-    if (rc == 0 && em->removed_at == upto) {
-        em->removed_at = 0;
+    if (rc == 0 && upto > em->removed_written) {
+        em->removed_written = upto;
     }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
     return rc;
-}
-
-/** The mark of the last removal kept back from directory `ino` when they are
- * in the cache block `blk` and not yet written on account of one, or 0. */
-static uint64_t removal_unwritten(struct ext2_mount *em, uint32_t ino, uint64_t blk)
-{
-    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
-    const struct ext2_newdir *e = *newdir_link(em, ino);
-    uint64_t at = e && e->cut == blk && e->cut_at != e->cut_written ? e->cut_at : 0;
-
-    spin_unlock_irqrestore(&em->newdir_lock, flags);
-    return at;
 }
 
 /**
