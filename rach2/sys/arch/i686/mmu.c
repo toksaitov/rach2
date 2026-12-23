@@ -363,8 +363,9 @@ void switch_page_directory(page_dir_t *dir)
  * of its own, as ../../mm/paging.h describes: `va`, or the next 4 MiB
  * boundary where the directory has no table of the process's own.
  */
-uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va)
+uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end)
 {
+    (void)end;
     if (mmu_user_table(dir, va, 0)) {
         return va;
     }

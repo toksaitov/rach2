@@ -88,6 +88,9 @@ void lru_init(size_t frames);
  * Any context. */
 void lru_add(uintptr_t phys, int list);
 
+/** `lru_add` of the `n` frames `phys`, under one hold of the lists' lock. */
+void lru_add_run(const uintptr_t *phys, uint32_t n, int list);
+
 /** Take the frame at `phys` off its list. Any context. */
 void lru_del(uintptr_t phys);
 

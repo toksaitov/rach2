@@ -11,8 +11,10 @@ struct vfs_mount;
  * `name_cache` in their `vfs_type`: a positive entry holds the node a name
  * found, and a negative entry records that the name was not there. Every
  * entry holds its directory too, so that no directory's address is reused
- * while an entry names it. The cache has at most DCACHE_LIMIT entries and
- * gives back old entries, giving recently used ones a second chance.
+ * while an entry names it. The cache has at most DCACHE_LEAST entries, or
+ * more on a machine whose heap has the room (`dcache_init`), and
+ * gives back old entries, giving recently used ones a second chance; those
+ * above DCACHE_LEAST it gives back when memory is short (`dcache_shrink`).
  *
  * The cache answers only for the resolver, after the resolver has checked
  * the caller's search permission on the directory, so a cached entry lets
@@ -29,10 +31,33 @@ struct vfs_mount;
  * `dcache_counts` may run without
  * the big lock; every other function runs under it, since it calls the
  * type's `lookup` or `put`, which may sleep and come after the entry has
- * left the lists.
+ * left the lists, and since a forget keeps its place in them across a
+ * moment without the cache lock.
  */
 
-#define DCACHE_LIMIT 8192u
+/* The bounds of the number of names kept, which grows with the machine's
+ * memory. */
+#define DCACHE_LEAST 8192u
+#define DCACHE_MOST  65536u
+
+/**
+ * Size the cache for a kernel heap of `heap_pages` pages: a name for each
+ * eight of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
+ * 1152 bytes of the heap with the inode it holds, so a full cache is some 3.5
+ * parts in 100 of the region. Called once, before the first lookup; without
+ * memory for the tables the cache stays at DCACHE_LEAST.
+ */
+void dcache_init(uint32_t heap_pages);
+
+/**
+ * Give back old names while memory is short, for each batch of kswapd's:
+ * look at the `scan` oldest at most, pass over one that was hit since it was
+ * last looked at and one whose put may write to the disk, and keep
+ * DCACHE_LEAST. Returns the names given back, with those looked at in
+ * `*scanned`. Their memory goes to the heap, whose own shrinker gives the
+ * frames back. The caller holds the big lock and no file lock.
+ */
+uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned);
 
 /* The counters of /proc/stat. A miss is a lookup the cache passed to the
  * type, a directory read. */

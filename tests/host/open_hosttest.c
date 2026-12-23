@@ -1425,6 +1425,18 @@ void vfs_seq_wait(uint64_t *seq)
     *seq = 1;
 }
 
+/** No thread of the model has a change of its own under way. */
+int vfs_seq_mine(void)
+{
+    return 0;
+}
+
+/** No caller of the model asks for a path with a namespace lock held. */
+int vfs_ns_held_by_caller(void)
+{
+    return 0;
+}
+
 /** The walk gate, which no row arms. */
 void walk_gate(int event)
 {
@@ -1757,6 +1769,18 @@ void frame_ref(uintptr_t phys)
     (void)phys;
     check(resident_row || race_mapped, "unexpected reference to a shared page");
     resident_refs++;
+}
+
+/** `frame_ref` of each frame of `phys` that `which` names. */
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    uint32_t i;
+
+    for (i = 0; i < 32u; i++) {
+        if (which & (1u << i)) {
+            frame_ref(phys[i]);
+        }
+    }
 }
 
 /** Drop a reference to a page of the resident-read row; fail any other
@@ -3271,6 +3295,21 @@ int vfs_node_path(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
     (void)cap;
     check(0, "unexpected node path");
     return -ENOENT;
+}
+
+/** No row names a file by a descriptor's directory without the big lock. */
+int vfs_node_path_unlocked(struct vfs_mount *mnt, void *at, char *out, uint32_t cap)
+{
+    return vfs_node_path(mnt, at, out, cap);
+}
+
+/** No row's process has a root of its own. */
+int vfs_root_path_unlocked(char *out, uint32_t cap)
+{
+    (void)out;
+    (void)cap;
+    check(0, "unexpected root path");
+    return -1;
 }
 
 /** Count an operation on the device row's mount; fail any other row, which

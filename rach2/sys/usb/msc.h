@@ -100,6 +100,10 @@ int msc_completion(const struct usb_completion *completion);
  * has answered or been passed over, or the stick is refused or gone. */
 int msc_starting(void);
 
+/** Whether a stick has a command under way, or a request that waits for one.
+ * The big lock is held. */
+int msc_waiting(void);
+
 /**
  * Fill `out` with what logical unit `lun` of the stick at entry `index` is:
  * INQUIRY's names, the unit's serial page, its capacity and write protection,

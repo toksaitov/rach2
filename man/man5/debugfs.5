@@ -440,9 +440,24 @@ and a line follows for each part, in the order the tick runs them:
 .Ql input ,
 .Ql platform ,
 .Ql console ,
-.Ql klog
+.Ql klog ,
+.Ql rearm ,
+.Ql nested ,
+.Ql interrupt ,
+.Ql stale ,
+.Ql enter ,
+.Ql slice_end ,
+.Ql event ,
+.Ql event_clock ,
+.Ql event_wake ,
+.Ql event_signals ,
+.Ql event_service ,
+.Ql event_slice ,
+.Ql sched ,
+.Ql count ,
+.Ql vdso
 and
-.Ql nested .
+.Ql gap .
 .Pp
 The first ten run without the big lock:
 .Ql clock
@@ -484,7 +499,18 @@ to
 .Ql console ,
 and
 .Ql klog ,
-the log records kept for a holder of the lock.
+the log records kept for a holder of the lock; and
+.Ql rearm ,
+the reading of their next deadlines.
+A pass between two ticks, for a service that polls each millisecond, runs
+that service and
+.Ql rearm
+alone, and
+.Ql netdev ,
+.Ql ath9k
+and
+.Ql usb
+run ten times a second while interrupts announce all their devices do.
 .Ql nested
 counts the ticks whose locked part ran inside a hold that the code the
 tick interrupted already had, with that part's time, which the other rows
@@ -492,7 +518,7 @@ count too and which is the interrupted hold's, not the tick's.
 So the rows from
 .Ql signals
 to
-.Ql klog ,
+.Ql rearm ,
 less
 .Ql nested ,
 sum to about the hold that
@@ -500,6 +526,39 @@ sum to about the hold that
 charges to vector 32, from the take to the give-back; the wait that
 .Ql lock
 counts is not in it.
+.Pp
+The last fourteen rows count each interrupt of the local timer, on every
+processor, and their time lies partly in the rows above:
+.Ql interrupt
+is one that served something, from the kernel's entry to the end of its
+handler;
+.Ql stale
+one that served nothing;
+.Ql enter
+the part before its handler, in which the kernel reads the clock and sets
+the timer's next time;
+.Ql slice_end
+the handler of one that came for the end of a thread's slice alone;
+.Ql event
+the pass of one that came for a sleeper, a timer or a service between two
+ticks, whose parts are
+.Ql event_clock ,
+the clock's pass,
+.Ql event_wake ,
+the sleepers and timers,
+.Ql event_signals ,
+.Ql event_service ,
+the boot processor's services, with those under the lock, and
+.Ql event_slice ,
+the end of the running thread's slice; and
+.Ql sched
+the scheduler's part of a tick.
+.Ql count ,
+.Ql vdso
+and
+.Ql gap
+are the three parts of the clock's pass, of a tick or an event: the count
+of the ticks, the vDSO's clock and the time since the last pass.
 The microseconds are 0 without an invariant time-stamp counter; the cycles
 are not.
 A write of anything zeroes the counts: each processor zeroes its own at

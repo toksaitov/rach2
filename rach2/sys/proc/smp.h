@@ -436,10 +436,22 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
  * the boot processor's services with locks of their own, `HDA` to
  * `VBLANK`; `LOCK` is the tick's try for the big lock, or its wait, and
  * the rows after it run under the lock: the signals of the tick posted, the
- * load average, and the boot processor's other services. `NESTED` counts
+ * load average, the boot processor's other services, `LOAD` to `KLOG` in the
+ * order of kernel.c's `timer_locked_parts`, and `REARM`, the reading of
+ * their next deadlines. `NESTED` counts
  * the ticks whose locked part ran inside a hold the interrupted code
  * already had, with that part's time, which the rows count too: such time
- * is the interrupted hold's, not vector 32's. */
+ * is the interrupted hold's, not vector 32's.
+ *
+ * The rows from `INTERRUPT` count the local timer's interrupts whole and by
+ * their parts outside the lock, on every processor, and overlap the rows of
+ * the tick: `INTERRUPT` from the router's entry to its handler's end,
+ * `STALE` one that served nothing, `ENTER` the part before the handler,
+ * `SLICE_END` the handler of a slice's end alone, `EVENT` the pass of an
+ * event (`timer_hr_pass`) and `EVENT_CLOCK` to `EVENT_SLICE` its parts,
+ * `SCHED` the tick's step of the scheduler, and `COUNT`, `VDSO` and `GAP`
+ * the three parts of the clock's pass, whoever makes it, each of which
+ * reads the reference counter. */
 enum bkl_tick_row {
     BKL_TICK_CLOCK,
     BKL_TICK_ACCOUNT,
@@ -467,7 +479,22 @@ enum bkl_tick_row {
     BKL_TICK_PLATFORM,
     BKL_TICK_CONSOLE,
     BKL_TICK_KLOG,
+    BKL_TICK_REARM,
     BKL_TICK_NESTED,
+    BKL_TICK_INTERRUPT,
+    BKL_TICK_STALE,
+    BKL_TICK_ENTER,
+    BKL_TICK_SLICE_END,
+    BKL_TICK_EVENT,
+    BKL_TICK_EVENT_CLOCK,
+    BKL_TICK_EVENT_WAKE,
+    BKL_TICK_EVENT_SIGNALS,
+    BKL_TICK_EVENT_SERVICE,
+    BKL_TICK_EVENT_SLICE,
+    BKL_TICK_SCHED,
+    BKL_TICK_COUNT,
+    BKL_TICK_VDSO,
+    BKL_TICK_GAP,
     BKL_TICK_ROWS
 };
 

@@ -18,6 +18,7 @@
 #include "../../timer.h"
 #include "../process.h"
 #include "../sched.h"
+#include "../tgroup.h"
 #include "../wait_queue.h"
 
 /* The most groups that may have memory records at once; ids are 1 to
@@ -72,7 +73,8 @@
  * as a removed memory cgroup lingers in Linux. Counts and limits are in
  * pages. `memcg_lock` covers `usage`, `peak` and the events, which a charge
  * changes without the big lock, and the stores of the limits, which a charge
- * reads under it and which i686 stores a half at a time; the big lock
+ * reads under it and which i686 stores a half at a time, and `group`'s
+ * clearing, so that a group is there while a charge reads it; the big lock
  * covers the rest.
  */
 struct memcg {
@@ -102,6 +104,7 @@ static const struct cgroup_controller memory_controller;
 /* The records by id, the id the next search for a free one starts at, and
  * the records of removed groups not yet freed. */
 static struct memcg **ids;
+static struct memcg *root_rec; /* the root's, which never goes */
 static uint32_t next_id = 1;
 static uint32_t dead;
 /* memory.events and memory.events.local, whose watchers a change wakes. */
@@ -182,8 +185,9 @@ static void reap(void)
 }
 
 /** The first record at or above `m` whose group has the controller and
- * would pass memory.max with `pages` more, or NULL. Hold `memcg_lock`, and
- * the big lock or the scheduler lock. */
+ * would pass memory.max with `pages` more, or NULL. Hold `memcg_lock`, which
+ * keeps each group while it is asked for its controllers: a charge that a
+ * change of cgroup.subtree_control meets is judged as before it or after. */
 static struct memcg *over_limit(struct memcg *m, uint64_t pages)
 {
     for (; m; m = m->parent) {
@@ -245,22 +249,23 @@ static void high_batch(struct memcg *m, uint32_t pages)
     }
 }
 
-/** `charge` of mem_charge_ops (pressure.h). The scheduler lock keeps the
- * caller's group, and so its record, from going while the record is
- * charged. A charge past memory.high is judged a batch at a time
+/** `charge` of mem_charge_ops (pressure.h). The caller's record is read
+ * from its own process record under `memcg_lock`, under which a move to
+ * another group replaces it (`memory_attach`) before the old group can go,
+ * as Linux's charge finds its memcg under RCU and takes no lock of the
+ * scheduler's. A charge past memory.high is judged a batch at a time
  * (`high_batch`). */
 static int mc_charge(uint32_t pages)
 {
     struct memcg *m, *over;
-    uint32_t irq, flags;
+    uint32_t flags;
     int id;
 
     if (!current_proc || proc_is_kthread(current_proc) || !ids) {
         return 0;
     }
-    irq = sched_lock_take();
-    m = rec_of(cgroup_member(current_proc));
     flags = spin_lock_irqsave(&memcg_lock);
+    m = current_proc->memcg ? current_proc->memcg : root_rec;
     over = over_limit(m, pages);
     if (over) {
         event(over, EV_MAX);
@@ -271,7 +276,6 @@ static int mc_charge(uint32_t pages)
         high_batch(m, pages);
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
-    sched_lock_give(irq);
     events_kick();
     return id;
 }
@@ -281,10 +285,8 @@ static int mc_charge(uint32_t pages)
 static int mc_charge_to(int id, uint32_t pages)
 {
     struct memcg *m, *over = NULL;
-    uint32_t irq, flags;
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
 
-    irq = sched_lock_take();
-    flags = spin_lock_irqsave(&memcg_lock);
     m = id > 0 && (uint32_t)id < MEMCG_IDS ? ids[id] : NULL;
     if (m) {
         over = over_limit(m, pages);
@@ -295,7 +297,6 @@ static int mc_charge_to(int id, uint32_t pages)
         }
     }
     spin_unlock_irqrestore(&memcg_lock, flags);
-    sched_lock_give(irq);
     events_kick();
     return over ? -1 : 0;
 }
@@ -682,7 +683,33 @@ static int memory_online(struct cgroup *group, void *state)
         return -ENOSPC;
     }
     ((struct memory_state *)state)->rec = m;
+    if (!m->parent) {
+        root_rec = m;
+    }
     return 0;
+}
+
+/** Give a new thread, which does not run yet, its group's record to charge. */
+static void memory_fork(struct cgroup *group, struct process *child)
+{
+    child->memcg = rec_of(group);
+}
+
+/** Have each thread of `thread`'s process that moved to `to` charge its
+ * record from now on. The caller holds the big lock, and its references on
+ * the group they left until this returns. */
+static void memory_attach(struct cgroup *from, struct cgroup *to, struct process *thread)
+{
+    uint32_t flags = spin_lock_irqsave(&memcg_lock);
+    struct process *p;
+
+    (void)from;
+    for (p = thread->tg->threads; p; p = p->group_link.next) {
+        if (cgroup_member(p) == to) {
+            p->memcg = rec_of(to);
+        }
+    }
+    spin_unlock_irqrestore(&memcg_lock, flags);
 }
 
 /** Let a removed group's record go once no frame is charged to it. */
@@ -1073,10 +1100,10 @@ static const struct cgroup_controller memory_controller = {"memory",
                                                            memory_offline,
                                                            NULL,
                                                            NULL,
+                                                           memory_fork,
                                                            NULL,
                                                            NULL,
-                                                           NULL,
-                                                           NULL,
+                                                           memory_attach,
                                                            NULL,
                                                            NULL};
 

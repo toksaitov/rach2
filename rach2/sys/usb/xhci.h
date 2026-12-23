@@ -420,6 +420,14 @@ void xhci_state_record(struct xhci_ctrl *hc);
 /** Whether the controller is raising its interrupts, by message or line. */
 int xhci_interrupts_on(struct xhci_ctrl *hc);
 
+/** How often something moved on the controller, since the boot, after which
+ * the core or a class driver may wait by the clock: a command or a transfer
+ * of endpoint zero began or ended, a transfer of another endpoint failed, or
+ * a root port was reset, connected, disconnected or changed. A transfer that
+ * ends well on another endpoint is not counted: whoever takes it waits for
+ * the next one or begins one of these. */
+uint32_t xhci_activity(struct xhci_ctrl *hc);
+
 /**
  * Acknowledge the interrupt at the controller, keeping the interrupter on.
  *
@@ -457,8 +465,8 @@ int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us);
  * its deadline.
  *
  * The clock times the port debounce, the port reset and the command
- * deadline. The timer's pump calls this once a pass, with the time since its
- * last; the USB thread's passes advance no clock.
+ * deadline. The timer's pump and the USB thread call this before each pass's
+ * drain, with the time since the last call of either.
  */
 void xhci_advance(struct xhci_ctrl *hc, uint32_t milliseconds);
 

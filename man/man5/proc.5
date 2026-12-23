@@ -2399,7 +2399,9 @@ Lookups the name cache passed to the file system, each a read of the
 directory, since boot.
 Only ext2's names are kept.
 .It Li namecache_entries
-Names the cache keeps now, at most 8192.
+Names the cache keeps now, at most 8192 on a machine with up to 2 GiB of
+memory, and with more one for each 256 KiB of it, up to 65536; those above
+8192 are given back while memory is short.
 .It Li namecache_negative
 Of those, the names recorded as absent.
 .It Li ext2_node_visits

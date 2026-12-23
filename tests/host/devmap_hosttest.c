@@ -96,8 +96,9 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
 }
 
 /** `va` when `dir` has its table, else the start of the next table's span. */
-uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va)
+uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end)
 {
+    (void)end;
     if (mmu_user_table(dir, va, 0)) {
         return va;
     }
@@ -270,6 +271,12 @@ void *mmu_frame_table(struct frame_map *map, size_t bytes)
     return NULL;
 }
 
+/** One processor runs, so no copy waits for another's flush. */
+int smp_cpu_count(void)
+{
+    return 1;
+}
+
 /** Nothing: one processor, no TLB. */
 void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t end)
 {
@@ -371,6 +378,14 @@ void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
     (void)va;
     (void)phys;
     (void)list;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */

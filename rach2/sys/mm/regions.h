@@ -42,7 +42,8 @@ struct mm *regions_begin(void);
 void regions_end(struct mm *mm);
 
 /** Have the caches give frames back before a call maps memory, under the big
- * lock, which they need, and before the regions' lock is taken, since a
+ * lock, which they need and which is taken only when memory is short
+ * (`mem_balance_due`), and before the regions' lock is taken, since a
  * write back may wait for a file, whose lock comes first (`mem_balance`). */
 void regions_balance(void);
 

@@ -295,6 +295,7 @@ static uint64_t fill_during_write;
 static int drop_at = -1, tear_at = -1, tear_bytes;
 /* The one sector whose write fails, or 0, unlike `fail_writes`' every write. */
 static uint64_t fail_lba;
+static uint32_t failed_count; /* the sectors of the last write that failed */
 /* Another process's write of the device fails while the next write sleeps. */
 static int failed_during_write;
 /* Run once at the end of the next write's hooks, then cleared. */
@@ -436,6 +437,7 @@ static void hook_marks(block_device_t *d)
 static int fake_write(block_device_t *d, uint64_t lba, uint32_t count, const void *buf)
 {
     if (fail_writes || (fail_lba && lba == fail_lba)) {
+        failed_count = count;
         return -5;
     }
     if (gone_during_write) {
@@ -2679,10 +2681,38 @@ static void reader_rows(void)
     (void)bcache_invalidate(&vast);
 }
 
+/**
+ * Two neighbouring blocks of new directories, noted as holding no name the
+ * device has had (`bcache_entry_new`), go in one request, which fails: the
+ * device may have either, so both notes end, while both blocks stay dirty.
+ */
+static void entry_run_rows(void)
+{
+    uint64_t blk;
+
+    bcache_invalidate(&vast);
+    for (blk = 30; blk < 32; blk++) {
+        check(change_entry(&vast, blk, 0) == 0, "a new directory's block goes into the cache");
+        bcache_entry_new(&vast, blk);
+        check(change_entry(&vast, blk, 0x51) == 0 && bcache_entry_noted(&vast, blk),
+              "and takes a name the device has never had");
+    }
+    fail_lba = 30 * 8;
+    check(bcache_sync(&vast) == -5 && failed_count == 16 && dirty_now(&vast, 30) &&
+              dirty_now(&vast, 31),
+          "a failed write of the two, one request, leaves both dirty");
+    check(!bcache_entry_noted(&vast, 30) && !bcache_entry_noted(&vast, 31),
+          "and neither is noted any more, since the device may have its name");
+    fail_lba = 0;
+    check(bcache_sync(&vast) == 0, "both go once the disk heals");
+    vast.flags &= ~BLOCK_WRITE_FAILED;
+    bcache_invalidate(&vast);
+}
+
 /** Fill the small and big images with their sector numbers and name the two
  * processes. When the first argument asks for one group of rows alone, `r`
- * for `reader_rows` or `s` for `slot_rows`, run it and exit with the count
- * of failures. */
+ * for `reader_rows`, `s` for `slot_rows` or `n` for `entry_run_rows`, run it
+ * and exit with the count of failures. */
 static void setup(int argc, char **argv)
 {
     unsigned i;
@@ -2696,9 +2726,11 @@ static void setup(int argc, char **argv)
     }
     proc_a.pid = 1;
     proc_b.pid = 2;
-    if (argc > 1 && (argv[1][0] == 'r' || argv[1][0] == 's')) {
+    if (argc > 1 && (argv[1][0] == 'r' || argv[1][0] == 's' || argv[1][0] == 'n')) {
         if (argv[1][0] == 'r') {
             reader_rows();
+        } else if (argv[1][0] == 'n') {
+            entry_run_rows();
         } else {
             slot_rows();
         }
@@ -3833,6 +3865,7 @@ int main(int argc, char **argv)
           "and are written in two runs of twenty");
     writeback_rows();
     reader_rows();
+    entry_run_rows();
     release_wake_rows();
     pause_rows();
     drop_rows();

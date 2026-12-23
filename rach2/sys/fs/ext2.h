@@ -35,6 +35,12 @@
  */
 extern const struct vfs_type vfs_ext2_type;
 
+/** Whether a `put` of the held `node` of `mnt`, were it the last, would write
+ * nothing and only free memory: the inode is linked, no change of it waits
+ * for a store, no block it shares waits for its fsync, and the mount has no
+ * other inode to end. The caller holds the big lock. */
+int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node);
+
 /** The nodes in memory that every ext2 mount's search for an inode by its
  * number has read since boot, for /proc/stat: one or two for each search
  * while the mounts' hashes keep their chains short. */

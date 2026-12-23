@@ -353,7 +353,7 @@ static int tap_link(void *dev, struct netdev_link *out)
     return 1;
 }
 
-static const struct netdev_ops tap_ops = {"tap", 0, tap_tx, 0, 0, tap_link, 0, 0, 0, 0};
+static const struct netdev_ops tap_ops = {"tap", 0, tap_tx, 0, 0, tap_link, 0, 0, 0, 0, 0};
 
 /** The interface of that name among this file's, or NULL. */
 static struct tap *tap_named(const char *name)

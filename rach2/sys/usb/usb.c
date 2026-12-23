@@ -26,10 +26,12 @@
 #include "../udelay.h"
 #include "core.h"
 #include "hcd.h"
+#include "msc.h"
 #include "xhci.h"
 #ifndef RACH2_HOSTTEST
 #include "../arch/arch.h"
 #include "../fs/debugfs.h"
+#include "../input.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
 #include "../proc/smp.h"
@@ -165,6 +167,11 @@ static struct spinlock usb_lock = SPINLOCK_INIT_NAMED("usb");
 static int usb_work;
 static uint32_t work_entry;
 
+/* The monotonic milliseconds up to which the controllers' clocks and the
+ * core's have been advanced (`usb_passed`). `usb_lock` keeps them. */
+static uint32_t bus_clock;
+static uint32_t core_clock;
+
 /* Set after any interrupt source is enabled, including one later silenced. */
 static int interrupts_started;
 
@@ -277,6 +284,104 @@ static wait_queue_t usb_wq;
 #define USB_THREAD_PRIORITY 50
 #endif
 
+#ifndef RACH2_HOSTTEST
+/* How long nothing has moved in the stack (`usb_activity`) once it is at
+ * rest, in microseconds: a second, longer than any wait of the core or of a
+ * class driver that ends by its clock alone, such as a port's debounce, a
+ * reset's recovery or the time a hub's power takes. */
+#define USB_REST_US 1000000u
+
+/* What had moved by the pump's last pass (`usb_activity`), when that last
+ * changed, by `timer_now_us`, and whether it has stood for USB_REST_US. They
+ * change under the big lock. */
+static uint32_t rest_activity;
+static uint32_t rest_since;
+static int rest_reached;
+
+/* Set when the timer's pump found events at rest that no interrupt had
+ * announced, and cleared by the next interrupt. */
+static volatile int usb_missed;
+
+/** A value that changes whenever something moves on a controller after which
+ * the stack may wait by the clock (`xhci_activity`), and with the LEDs the
+ * keyboards are to show, in the low three bits, which the step sends. */
+static uint32_t usb_activity(void)
+{
+    uint32_t count = 0;
+    int n;
+
+    for (n = 0; n < xhci_controllers(); n++) {
+        count += xhci_activity(xhci_controller(n));
+    }
+    return (count << 3) | (input_leds() & 7u);
+}
+
+/** Note at the end of a pump's pass what has moved, under the big lock. */
+static void rest_note(void)
+{
+    uint32_t now = timer_now_us(), activity = usb_activity();
+
+    if (activity != rest_activity) {
+        rest_activity = activity;
+        rest_since = now;
+        rest_reached = 0;
+    } else if (now - rest_since >= USB_REST_US) {
+        rest_reached = 1;
+    }
+}
+
+/** Whether nothing has moved in the stack for USB_REST_US. The big lock is
+ * held. */
+static int usb_resting(void)
+{
+    return rest_reached && usb_activity() == rest_activity;
+}
+
+/**
+ * Whether an interrupt announces all that can happen next in the stack: it
+ * is at rest, no thread has left it a request, every controller's interrupts
+ * are on and wake the USB thread, and the last event was announced. The big
+ * lock is held.
+ */
+static int usb_announced(void)
+{
+    int n;
+
+    if (!usb_thread || usb_work || usb_missed || !usb_resting() || usb_core_waiting() ||
+        msc_waiting()) {
+        return 0;
+    }
+    for (n = 0; n < xhci_controllers(); n++) {
+        if (!xhci_interrupts_on(xhci_controller(n))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+#endif
+
+/**
+ * The milliseconds since `*clock`, one of `bus_clock` and `core_clock`, which
+ * moves on to now. The timer's pump and the USB thread both advance the
+ * clocks, each by the time since the other's last pass, so that a deadline
+ * the thread sets after a rest starts from the present. A caller whose
+ * reading another processor's has overtaken gets 0.
+ */
+static uint32_t usb_passed(uint32_t *clock)
+{
+    uint32_t now = (uint32_t)tick_div64((uint64_t)rtc_monotonic_ns(), 1000000u, NULL);
+    uint32_t flags = spin_lock_irqsave(&usb_lock);
+    uint32_t passed = now - *clock;
+
+    if ((int32_t)passed > 0) {
+        *clock = now;
+    } else {
+        passed = 0;
+    }
+    spin_unlock_irqrestore(&usb_lock, flags);
+    return passed;
+}
+
 /* How long the timer's pump leaves the drain an interrupt noted to the USB
  * thread, in microseconds: above the thread's slowest wake seen, 1.5 ms on
  * a path QEMU had not yet translated, and below a delay a user notices. */
@@ -330,21 +435,23 @@ static uint32_t thread_grace(void)
  *
  * Returns the number of events taken.
  */
-static int usb_pump(uint32_t elapsed_ms)
+static int usb_pump(void)
 {
     uint32_t flags;
     uint32_t start;
+    uint32_t passed;
     int taken = 0;
     int noted = 0;
     int n;
 
     flags = kirq_save();
     start = timer_now_us();
+    passed = usb_passed(&bus_clock);
     for (n = 0; n < xhci_controllers(); n++) {
         struct xhci_ctrl *hc = xhci_controller(n);
         int took, one;
 
-        xhci_advance(hc, elapsed_ms);
+        xhci_advance(hc, passed);
         one = 0;
         took = xhci_drain_timer(hc, start, thread_grace(), &one);
         if (took > 0) {
@@ -356,7 +463,7 @@ static int usb_pump(uint32_t elapsed_ms)
     if (taken > 0) {
         pump_saw_pending = noted || interrupt_pending();
     }
-    usb_core_step(elapsed_ms);
+    usb_core_step(usb_passed(&core_clock));
     if (taken > 0 && !pump_saw_pending) {
         pump_saw_pending = interrupt_pending();
     }
@@ -364,6 +471,9 @@ static int usb_pump(uint32_t elapsed_ms)
         pump_enabled_interrupts = 1;
         klog(KLOG_ERR, "usb", "pump: interrupts were enabled inside it");
     }
+#ifndef RACH2_HOSTTEST
+    rest_note();
+#endif
     pump_note(timer_now_us() - start);
     kirq_restore(flags);
     return taken;
@@ -419,6 +529,9 @@ static void usb_msi_handler(isr_params_t *params)
     int n;
 
     (void)params;
+#ifndef RACH2_HOSTTEST
+    usb_missed = 0;
+#endif
     for (n = 0; n < xhci_controllers(); n++) {
         (void)xhci_interrupt_note(xhci_controller(n), now);
     }
@@ -462,8 +575,10 @@ static int usb_work_waiting(void *arg)
  * long another processor holds the big lock; what it takes waits in the
  * controller's completion queue (`xhci_poll`) for the step. The step runs
  * with interrupts off, as the timer's pump does, and both run under the big
- * lock, which keeps the core's state, so they never run at once. No clock
- * is advanced: the timer's pump does that.
+ * lock, which keeps the core's state, so they never run at once. Each
+ * controller's clock is advanced before its drain and the core's by the step
+ * (`usb_passed`), since the timer's pump may not have run for the length of
+ * a rest: the debounce of the connection this pass finds starts now.
  *
  * Interrupts go off before the drain, which runs with them off under each
  * controller's lock anyway: a tick that fell due during the drain would
@@ -476,13 +591,17 @@ static int usb_work_waiting(void *arg)
  */
 static void usb_serve(uint32_t entry)
 {
-    uint32_t drained, got, end;
+    uint32_t drained, got, end, passed;
     int taken = 0;
     int n;
 
     arch_irq_disable();
+    passed = usb_passed(&bus_clock);
     for (n = 0; n < xhci_controllers(); n++) {
-        int took = xhci_drain(xhci_controller(n), NULL);
+        int took;
+
+        xhci_advance(xhci_controller(n), passed);
+        took = xhci_drain(xhci_controller(n), NULL);
 
         if (took > 0) {
             taken += took;
@@ -492,7 +611,7 @@ static void usb_serve(uint32_t entry)
     bkl_enter();
     got = timer_now_us();
     usb_stamp_pump(entry, taken > 0 ? drained : 0, 1, taken > 0);
-    usb_core_step(0);
+    usb_core_step(usb_passed(&core_clock));
     if (usb_irq_on() && !pump_enabled_interrupts) {
         pump_enabled_interrupts = 1;
         klog(KLOG_ERR, "usb", "pump: interrupts were enabled inside it");
@@ -721,6 +840,8 @@ int usb_init(void)
     }
 
     usb_core_reset();
+    (void)usb_passed(&bus_clock);
+    (void)usb_passed(&core_clock);
     usb_up = 1;
 
     usb_wait(USB_SETTLE_MS);
@@ -820,17 +941,24 @@ static void usb_interrupts_start(void)
 
 void usb_poll(void)
 {
-    static uint32_t seen; /* monotonic milliseconds at the last call */
-    uint32_t now = (uint32_t)tick_div64((uint64_t)rtc_monotonic_ns(), 1000000u, NULL);
-    uint32_t passed = now - seen;
+#ifndef RACH2_HOSTTEST
+    int resting;
+#endif
 
-    seen = now;
     if (!usb_up) {
         return;
     }
+#ifndef RACH2_HOSTTEST
+    resting = usb_resting();
+#endif
     pump_saw_pending = 0;
-    if (usb_pump(passed) > 0 && interrupts_started && !pump_saw_pending) {
+    if (usb_pump() > 0 && interrupts_started && !pump_saw_pending) {
         usb_fallback++;
+#ifndef RACH2_HOSTTEST
+        if (resting) {
+            usb_missed = 1;
+        }
+#endif
     }
 }
 
@@ -850,8 +978,22 @@ void usb_stop(void)
     }
 }
 
-/** Return the next service deadline for the stopped idle tick. */
+/**
+ * The ticks until the pump's next pass: a poll a millisecond away while
+ * something moves in the stack or waits for the pump, and IDLE_LOOK_TICKS
+ * once interrupts announce all that can happen (`usb_announced`), when each
+ * pass is a look for an event whose interrupt was lost. An event found so
+ * brings the poll back until the next interrupt.
+ */
 uint32_t usb_idle_ticks(void)
 {
-    return usb_up ? 1u : TICK_HZ;
+    if (!usb_up) {
+        return TICK_HZ;
+    }
+#ifndef RACH2_HOSTTEST
+    if (usb_announced()) {
+        return IDLE_LOOK_TICKS;
+    }
+#endif
+    return 1;
 }

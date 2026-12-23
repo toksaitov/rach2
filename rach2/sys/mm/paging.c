@@ -65,6 +65,8 @@ static int frame_is_anon(uintptr_t phys);
 static int rss_kind(const vma_t *r, uintptr_t phys);
 static void rss_count(const page_dir_t *dir, int kind, long pages);
 static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list);
+static uintptr_t rmap_frame(pte_t e);
+static uintptr_t user_frame(int anon);
 static int rmap_list(const vma_t *r, uintptr_t phys);
 static int spaces_join(struct mm *mm, const struct vm_file *f);
 
@@ -852,8 +854,48 @@ static int file_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
 
 /* The pages a read fault of a file maps at most, its own among them:
  * Linux's fault_around_pages, 64 KiB (mm/memory.c:5194-5195). */
-#define FAULT_AROUND      16u
+#define FAULT_AROUND      RMAP_RUN
 #define FAULT_AROUND_SPAN ((uintptr_t)FAULT_AROUND * PAGE_SIZE)
+
+/**
+ * Map each frame `phys[i]`, 0 for none, of the `n` pages of the region `vma`
+ * from `from` on, at most FAULT_AROUND, whose entry is empty and which is no
+ * guard page, with the entry bits `flags`, and clear `phys[i]`, whose
+ * reference the entry then has. The reverse map and the resident counts take
+ * the pages in one call each. The page-table lock is held, and one table,
+ * which is there, holds the pages. Returns the pages mapped, a bit each.
+ */
+static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, uintptr_t *phys,
+                        uint32_t n, pte_t flags)
+{
+    pte_t *table = mmu_user_table(mm->dir, from, 0);
+    struct rmap_new recs[FAULT_AROUND];
+    long change[MM_RSS_KINDS] = {0, 0, 0};
+    int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE);
+    uint32_t i, count = 0, mapped = 0;
+
+    for (i = 0; table && i < n; i++) {
+        uintptr_t va = from + (uintptr_t)i * PAGE_SIZE;
+        pte_t *e = &table[MMU_INDEX(va)];
+
+        if (!phys[i] || *e != 0 || (guards && vm_guarded(&mm->vm, va))) {
+            continue;
+        }
+        *e = PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
+        change[rss_kind(vma, phys[i])]++;
+        recs[count].list = rmap_list(vma, phys[i]);
+        if (rmap_frame(*e) && recs[count].list >= 0) {
+            recs[count].va = va;
+            recs[count].phys = phys[i];
+            count++;
+        }
+        phys[i] = 0;
+        mapped |= 1u << i;
+    }
+    rmap_add_run(mm->dir, recs, count);
+    mm_resident_add(mm->dir, change);
+    return mapped;
+}
 
 /**
  * Map the pages of the file `f` around `page`, which a read fault of its
@@ -928,18 +970,8 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     vma = callback_end(mm, bkl) == 0 ? vm_find(&mm->vm, from) : NULL;
     if (vma && i != 0 && region_same(mm, from, f, prot, pgoff, seq) && vma->end >= to) {
         lock = mm_ptl_lock(mm);
-        table = mmu_user_table(mm->dir, from, 1);
-        for (i = 0; table && i < n; i++) {
-            if (phys[i] && table[MMU_INDEX(from + i * PAGE_SIZE)] == 0 &&
-                !vm_guarded(&mm->vm, from + i * PAGE_SIZE)) {
-                table[MMU_INDEX(from + i * PAGE_SIZE)] =
-                    PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
-                rmap_entry(mm->dir, from + i * PAGE_SIZE, 0, table[MMU_INDEX(from + i * PAGE_SIZE)],
-                           rmap_list(vma, phys[i]));
-                rss_count(mm->dir, rss_kind(vma, phys[i]), 1);
-                mapped |= from + i * PAGE_SIZE == page;
-                phys[i] = 0;
-            }
+        if (mm->zaps == seq) {
+            mapped = (map_run(mm, vma, from, phys, n, flags) >> ((page - from) / PAGE_SIZE)) & 1u;
         }
         mm_ptl_unlock(mm, lock);
     }
@@ -1046,10 +1078,43 @@ static void share_failed(int got)
 }
 
 /**
+ * Back `page`, missing from a private region of protection `prot`, for a
+ * store with a copy of the file's page in the frame `phys`, on which the
+ * caller holds a reference, as Linux's do_cow_fault does (mm/memory.c): the
+ * file's own frame is never mapped, so no processor has a translation to
+ * drop, where mapping it first and breaking the copy after would interrupt
+ * every other processor the space runs on. Nothing is mapped once the
+ * space's count of zaps has moved from `seq`. The fault counts as major when
+ * `major`. Returns as `anon_fault` does.
+ */
+static int store_copy(struct mm *mm, uintptr_t page, uint32_t prot, uintptr_t phys, uint32_t seq,
+                      int major)
+{
+    uintptr_t copy = user_frame(1);
+    int rc;
+
+    if (copy == 0) {
+        return 0;
+    }
+    if (paging_copy_frame(copy, phys) != 0) {
+        free_frame(copy);
+        return 0;
+    }
+    rc = install_entry(mm, page, copy,
+                       entry_for(prot, PTE_P | PTE_U | PTE_W | paging_prot_bits(prot)), &seq);
+    if (rc != 0) {
+        free_frame(copy);
+        return rc > 0 ? -1 : 0;
+    }
+    fault_count(major);
+    return 1;
+}
+
+/**
  * Borrow a resident file or shared-memory page. A shared region maps it
  * writable when allowed, except that a file with `mkwrite` has a read map
  * it read-only and a store first call `mkwrite`; a private region maps it
- * copy-on-write and copies immediately when resolving a store. ENXIO
+ * copy-on-write, and a copy of it for a store (`store_copy`). ENXIO
  * raises SIGBUS past EOF, as does an I/O error. A refused allocation
  * goes to the OOM path instead.
  *
@@ -1109,14 +1174,15 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     if (got < 0) {
         return rc < 0 ? -1 : 0;
     }
-    if (rc == 1) {
+    if (rc == 1 && write && private) {
+        rc = store_copy(mm, page, prot, phys, seq, got > 0);
+    } else if (rc == 1) {
         rc = install_entry(mm, page, phys, flags, notify && write ? &seq : NULL);
         if (rc == 0) {
             fault_count(got > 0);
-            if (write) {
-                return private ? cow_fault(mm, page) : 1;
+            if (!write) {
+                (void)share_around(mm, page, f, flags, 0);
             }
-            (void)share_around(mm, page, f, flags, 0);
             return 1;
         }
         rc = rc > 0 ? -1 : 0;
@@ -2626,13 +2692,12 @@ static int swap_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
  */
 static int anon_fault(struct mm *mm, uintptr_t page, uint32_t prot, int write)
 {
-    uintptr_t phys = alloc_user_frame();
+    uintptr_t phys = user_frame(1);
     int rc;
 
     if (phys == 0) {
         return 0;
     }
-    frame_make_anon(phys);
     (void)paging_zero_frame(phys);
     rc = install_new(mm, page, phys,
                      entry_for(prot, PTE_P | PTE_U | ((prot & VM_PROT_WRITE) ? PTE_W : 0) |
@@ -3431,7 +3496,7 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
         if (rc <= 0) {
             return rc;
         }
-        new_phys = alloc_user_frame();
+        new_phys = user_frame(1);
         if (new_phys == 0) {
             frame_unref(old_phys);
             return 0;
@@ -3443,7 +3508,6 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
             return 0;
         }
         rc = 1;
-        frame_make_anon(new_phys);
         copy.addr = addr;
         copy.new_phys = new_phys;
         copy.entry = e;
@@ -3510,13 +3574,16 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
 static int page_private(struct mm *mm, uintptr_t addr, int writable)
 {
     page_dir_t *dir = mm->dir;
-    const vma_t *r = vm_find(&mm->vm, addr);
+    vma_t *r = vm_find(&mm->vm, addr);
     struct page_change c;
     uintptr_t old_phys, new_phys;
     pte_t *e;
     pte_t pte;
     int rc, kind;
 
+    if (r) {
+        r->vacant = 0; /* a store by force may come where none is allowed */
+    }
     addr &= ~(uintptr_t)(PAGE_SIZE - 1);
 #if MMU_HUGE
     huge_split_mm(mm, addr);
@@ -3901,17 +3968,18 @@ static void note_fault(const isr_params_t *params, uintptr_t fault_address)
  * Resolve the fault at the user address `addr` of the current process under
  * its regions' lock, held to read, with interrupts on when the faulting code
  * had them on, as Linux's do_user_addr_fault enables them before it takes
- * mmap_lock (arch/x86/mm/fault.c:1359). Sets `*key` to the protection key
- * that refused the access, or -1, and `*mapped` to whether a region other
- * than a guard holds the address, both for the signal. Returns 1 when the
- * page is backed and allows the access.
+ * mmap_lock (arch/x86/mm/fault.c:1359); a program's fault comes with them
+ * on already, and they are left alone. Sets `*key` to the protection key
+ * that refused the access, or -1, and, when it returns 0, `*mapped` to
+ * whether a region other than a guard holds the address, both for the
+ * signal. Returns 1 when the page is backed and allows the access.
  */
 static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *key, int *mapped)
 {
     struct mm *mm = current_proc->mm;
     struct mm *access = current_proc->access_mm;
     uint32_t was_in_call = current_proc->in_syscall;
-    uint32_t irq = kirq_save();
+    int raised = FRAME_IRQ_ON(params) && !kirq_enabled();
     const vma_t *vma;
     int resolved;
 
@@ -3921,17 +3989,23 @@ static int fault_resolve(isr_params_t *params, uintptr_t addr, int write, int *k
     current_proc->fault_retry = 0;
     if (FRAME_IRQ_ON(params)) {
         current_proc->in_syscall = 1;
+    }
+    if (raised) {
         arch_irq_enable(); /* the address is read; a nested fault cannot lose it */
     }
     mmap_read_lock(mm);
     *key = fault_key(params, addr, write);
     resolved = *key < 0 && !fetch_refused(addr, params) &&
                vm_resolve_in(mm, addr, write, current_proc->rlim[RLIM_AS].cur);
-    vma = vm_find(&mm->vm, addr);
-    *mapped = vma && !vm_guarded(&mm->vm, addr);
+    if (!resolved) {
+        vma = vm_find(&mm->vm, addr);
+        *mapped = vma && !vm_guarded(&mm->vm, addr);
+    }
     mmap_unlock(mm);
     mm_reap();
-    kirq_restore(irq);
+    if (raised) {
+        arch_irq_disable();
+    }
     current_proc->in_syscall = was_in_call;
     current_proc->access_mm = access;
     return resolved;
@@ -5013,7 +5087,7 @@ static pte_t *user_span(page_dir_t *dir, uintptr_t va, uintptr_t end, uintptr_t 
 {
     pte_t *table = mmu_user_table(dir, va, 0);
 
-    *next = table ? (va & ~(MMU_TABLE_SPAN - 1)) + MMU_TABLE_SPAN : mmu_user_skip(dir, va);
+    *next = table ? (va & ~(MMU_TABLE_SPAN - 1)) + MMU_TABLE_SPAN : mmu_user_skip(dir, va, end);
     if (*next > end || *next <= va) {
         *next = end;
     }
@@ -5058,6 +5132,33 @@ void paging_user_frames(page_dir_t *dir, uintptr_t start, uintptr_t end,
             counts->anon += frame_is_anon(PTE_ADDR(e));
         }
     }
+}
+
+int paging_user_private(page_dir_t *dir, uintptr_t start, uintptr_t end, int file)
+{
+    uintptr_t va, next;
+
+    for (va = start; va < end; va = next) {
+        pte_t *table = user_span(dir, va, end, &next);
+
+        for (; table && va < next; va += PAGE_SIZE) {
+            pte_t e = table[MMU_INDEX(va)];
+
+            if (e == 0) {
+                continue;
+            }
+            if (PTE_IS_SWAP(e)) {
+                return 1;
+            }
+            if (!PTE_MAPPED(e) || PTE_IS_ZERO(e) || paging_frame_is_device(PTE_ADDR(e))) {
+                continue;
+            }
+            if (!file || frame_is_anon(PTE_ADDR(e))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 void paging_user_count(struct mm *mm, uintptr_t start, uintptr_t end, unsigned long *present,
@@ -5198,7 +5299,8 @@ int paging_swap_unuse(struct mm *mm, int area)
  * table among them, and count the resident pages by the kind their region
  * gives them (`rss_kind`), as each count was kept, and the mapped entries
  * outside every region, which no path makes. The counts by kind must equal
- * the walk's, the total their sum, and no entry may be outside a region.
+ * the walk's, the total their sum, and no entry may be outside a region; nor
+ * may a region marked `vacant` have a page of its own.
  */
 int paging_rss_check(struct mm *mm)
 {
@@ -5239,6 +5341,13 @@ int paging_rss_check(struct mm *mm)
     if (bkl) {
         bkl_exit();
     }
+    for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
+        if (r->vacant && paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
+            klog(KLOG_ERR, "mm", "region at %p: marked vacant with a page of its own",
+                 (void *)r->start);
+            return -1;
+        }
+    }
     for (k = 0; k < MM_RSS_KINDS && have[k] == kept[k]; k++) {
     }
     if (k == MM_RSS_KINDS && orphans == 0 &&
@@ -5258,10 +5367,11 @@ int paging_rss_check(struct mm *mm)
 #if MMU_HUGE
 /** The next user address after `va` at which `dir` may have a huge page:
  * the next 2 MiB boundary, or past the span of absent tables around `va`
- * (`mmu_user_skip`), so that a walk over a sparse region takes few steps. */
-static uintptr_t huge_next(page_dir_t *dir, uintptr_t va)
+ * (`mmu_user_skip`), so that a walk to `end` over a sparse region takes few
+ * steps. */
+static uintptr_t huge_next(page_dir_t *dir, uintptr_t va, uintptr_t end)
 {
-    uintptr_t skip = mmu_user_skip(dir, va);
+    uintptr_t skip = mmu_user_skip(dir, va, end);
 
     return skip > va ? skip : (va & ~(HUGE_SPAN - 1)) + HUGE_SPAN;
 }
@@ -5291,7 +5401,7 @@ unsigned long paging_user_huge(page_dir_t *dir, uintptr_t start, uintptr_t end)
 #if MMU_HUGE
     uintptr_t va, lo, hi;
 
-    for (va = start; va < end && va >= start; va = huge_next(dir, va)) {
+    for (va = start; va < end && va >= start; va = huge_next(dir, va, end)) {
         if (mmu_user_huge(dir, va) && !(mmu_user_huge(dir, va) & PTE_ZEROFILL)) {
             lo = va & ~(HUGE_SPAN - 1);
             hi = lo + HUGE_SPAN;
@@ -5734,20 +5844,43 @@ void frame_ref(uintptr_t phys)
     (void)frame_get(phys);
 }
 
+/** `frame_get` with `frame_lock` held. */
+static int frame_get_locked(uintptr_t phys)
+{
+    uintptr_t frame = phys / PAGE_SIZE;
+
+    if (frame < _frames_number && _frames[frame] != 0 && _frames[frame] < FRAME_REF_MAX - 1) {
+        _frames[frame]++;
+        return 1;
+    }
+    return 0;
+}
+
 /** `frame_ref`, saying whether it took the reference: 1, or 0 for a frame
  * it leaves alone, which a later `frame_unref` must then not drop. */
 static int frame_get(uintptr_t phys)
 {
-    uintptr_t frame = phys / PAGE_SIZE;
     uint32_t flags = spin_lock_irqsave(&frame_lock);
-    int taken = 0;
+    int taken = frame_get_locked(phys);
 
-    if (frame < _frames_number && _frames[frame] != 0 && _frames[frame] < FRAME_REF_MAX - 1) {
-        _frames[frame]++;
-        taken = 1;
-    }
     spin_unlock_irqrestore(&frame_lock, flags);
     return taken;
+}
+
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    uint32_t i, flags;
+
+    if (which == 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&frame_lock);
+    for (i = 0; i < 32u; i++) {
+        if (which & (1u << i)) {
+            (void)frame_get_locked(phys[i]);
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, flags);
 }
 
 /** Count `frame`, whose word just reached 0, among the free frames, with
@@ -5918,8 +6051,10 @@ static int user_refusal_log(void)
     return log;
 }
 
-/** Allocate and charge a user frame, marking a refusal for the fault path. */
-uintptr_t alloc_user_frame(void)
+/** `alloc_user_frame`, for a frame that `anon` marks as anonymous memory or
+ * a private copy from the start, as `frame_make_anon` marks one in use, under
+ * the allocation's own hold of the frame lock. */
+static uintptr_t user_frame(int anon)
 {
     uintptr_t frame;
     uint32_t flags;
@@ -5945,6 +6080,9 @@ uintptr_t alloc_user_frame(void)
     frame = framefail_now() ? _frames_number : find_free_frame();
     if (frame < _frames_number) {
         frame_take(frame);
+        if (anon) {
+            _frame_anon[frame / 8u] |= (uint8_t)(1u << (frame % 8u));
+        }
         if (_frame_charge) {
             _frame_charge[frame] = (uint16_t)charge;
         }
@@ -5965,6 +6103,12 @@ uintptr_t alloc_user_frame(void)
         return 0;
     }
     return frame * PAGE_SIZE;
+}
+
+/** Allocate and charge a user frame, marking a refusal for the fault path. */
+uintptr_t alloc_user_frame(void)
+{
+    return user_frame(0);
 }
 
 /** The table is made first: one that cannot be had then leaves no frame
@@ -6089,6 +6233,29 @@ static void zap_mark(struct zap *z, uint32_t most)
     z->at = addr;
 }
 
+/** Move `z->at` past the entries that hold nothing, for a walk whose space
+ * no fault can change meanwhile, to the first that holds something, a page
+ * or a swap entry, or to the end, giving way after each table as the batches
+ * do. Without the big lock. */
+static void zap_skip(struct zap *z)
+{
+    uintptr_t next;
+
+    while (z->at < z->end) {
+        const pte_t *table = user_span(z->mm->dir, z->at, z->end, &next);
+
+        for (; table && z->at < next; z->at += PAGE_SIZE) {
+            if (table[MMU_INDEX(z->at)] != 0) {
+                return;
+            }
+        }
+        z->at = next;
+        if (next < z->end) {
+            sched_give_way();
+        }
+    }
+}
+
 /** Clear each entry of [lo, hi) of `dir` that `zap_mark` marked going and
  * drop its frame's reference, once its translation has been flushed
  * everywhere. Without the big lock. */
@@ -6124,7 +6291,9 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
  * the space is no thread's, so no fault installs an entry meanwhile, or
  * holds it to read under the big lock for a zap (`paging_zap_where`); a
  * walk under the lock to read takes a marked entry for one not present.
- * The big lock is taken over each batch's first walk alone: code that reads
+ * The big lock is taken over each batch's first walk alone, and for no batch
+ * when the range has no page left (`zap_skip`), as when a program loader maps
+ * a library's segments over the range it reserved: code that reads
  * user memory under it after a residency check that took no regions' lock
  * expects a page it found to stay until it sleeps (`vm_resident`), and such
  * code that takes the big lock after a batch's first walk finds that
@@ -6158,11 +6327,18 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
     do {
         z.lo = end;
         z.hi = start;
-        bkl_enter();
         batch_start(&z.b, mm->dir);
-        batch_late(&z.b, mm);
-        zap_mark(&z, most);
-        bkl_exit();
+        if (most != 0) {
+            zap_skip(&z);
+        }
+        if (z.at < end) {
+            bkl_enter();
+            batch_late(&z.b, mm);
+            zap_mark(&z, most);
+            bkl_exit();
+        } else {
+            batch_late(&z.b, mm);
+        }
         batch_flush(&z.b);
         zap_free(mm->dir, z.lo, z.hi);
         if (z.at < end) {
@@ -6724,13 +6900,25 @@ static void huge_chunk_promote(struct huge_chunk *c, struct flush_batch *b, page
 }
 #endif
 
+/** Take the big lock for the rest of a change of protections, once:
+ * `*held` says whether the change has it. */
+static void protect_lock(int *held)
+{
+    if (!*held) {
+        bkl_enter();
+        *held = 1;
+    }
+}
+
 /** Give the user page `addr`, whose entry is `e`, the protection `prot`,
  * for `paging_protect_range`, and add it to the batch `b` to flush when the
  * processor could reach it; a page not there is left alone, since its fault
  * reads the region's protection. No access makes the entry PROT_NONE, not
  * present to the processor (PTE_PROTNONE), and any access makes it present
- * again. */
-static void protect_page(struct flush_batch *b, pte_t *e, uintptr_t addr, uint32_t prot)
+ * again. The big lock is taken (`protect_lock`) before the first entry that
+ * loses what the kernel's own access asks of a page: that it is present,
+ * writable or of the same protection key. */
+static void protect_page(struct flush_batch *b, pte_t *e, uintptr_t addr, uint32_t prot, int *held)
 {
     pte_t pte, was;
     uintptr_t frame;
@@ -6759,6 +6947,10 @@ again:
             pte |= PTE_W;
         }
     }
+    if ((was & PTE_P) &&
+        ((was & ~pte & (pte_t)(PTE_P | PTE_W | PTE_U)) || ((was ^ pte) & (pte_t)PTE_PKEY))) {
+        protect_lock(held);
+    }
     /* An exchange, so that a dirty bit the processor sets meanwhile stays,
      * which tells a page stored into from one of zeros (PTE_IS_ZERO). */
     if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)was, (uintptr_t)pte) !=
@@ -6770,10 +6962,15 @@ again:
     }
 }
 
-/** The caller holds the space's lock to write; the big lock is taken over
- * the change of the entries, as `unmap_user_range` takes it over its first
- * walk, since a page made read-only is one a write under the big lock after
- * a residency check would otherwise fault on, and the flush follows. */
+/** The caller holds the space's lock to write, which keeps every other
+ * change of these entries out. The big lock is taken from the first entry
+ * that loses a right to the end of the walk (`protect_page`), as
+ * `unmap_user_range` takes it over its first walk, since a page made
+ * read-only is one a write under the big lock after a residency check would
+ * otherwise fault on, and the flush follows. A range with no page, as when
+ * an allocator opens a part of a large reservation, and one whose pages only
+ * gain rights do without it. A huge page's split changes no right and needs
+ * the regions' lock alone (`huge_split_held`). */
 void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint32_t prot)
 {
     struct mm *mm = current_proc ? current_proc->mm : NULL;
@@ -6783,8 +6980,8 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
 #if MMU_HUGE
     struct huge_chunk c;
 #endif
+    int held = 0;
 
-    bkl_enter();
     batch_start(&b, dir);
     if (mm && mm->dir == dir) {
         batch_late(&b, mm);
@@ -6798,14 +6995,16 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
         for (; addr < stop; addr = next) {
             table = user_span(dir, addr, stop, &next);
             for (; table && addr < next; addr += PAGE_SIZE) {
-                protect_page(&b, &table[MMU_INDEX(addr)], addr, prot);
+                protect_page(&b, &table[MMU_INDEX(addr)], addr, prot, &held);
             }
         }
 #if MMU_HUGE
         huge_chunk_promote(&c, &b, dir, NULL);
 #endif
     }
-    bkl_exit();
+    if (held) {
+        bkl_exit();
+    }
     batch_flush(&b);
 }
 
@@ -7324,7 +7523,7 @@ static uint32_t huge_shrink_underused(uint32_t want)
             }
             va = (r->start + HUGE_SPAN - 1) & ~(uintptr_t)(HUGE_SPAN - 1);
             for (; va >= r->start && va < r->end && r->end - va >= HUGE_SPAN && freed < want;
-                 va = huge_next(mm->dir, va)) {
+                 va = huge_next(mm->dir, va, r->end)) {
                 freed += huge_underused_split(mm, va);
             }
         }

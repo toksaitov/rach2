@@ -847,13 +847,16 @@ struct ath9k_mac {
     uint8_t ht;               /* the BSS joined has HT Capabilities */
     uint16_t beacon_interval; /* TU; 0 while the beacon timers are off */
     uint8_t dtim_period;
-    uint8_t msi;      /* the card sends messages; AR_PCIE_MSI is set */
-    uint8_t irq_on;   /* interrupts enabled; clear from a disable to the
-                       * enable that ends a start, a reset or a retune,
-                       * and the handler and the tick touch nothing then */
-    uint16_t empty;   /* messages in a row that found no cause */
-    uint16_t burst;   /* messages since the last tick */
-    uint32_t msi_reg; /* AR_PCIE_MSI as read before it is enabled */
+    uint8_t msi;       /* the card sends messages; AR_PCIE_MSI is set */
+    uint8_t irq_on;    /* interrupts enabled; clear from a disable to the
+                        * enable that ends a start, a reset or a retune,
+                        * and the handler and the tick touch nothing then */
+    uint16_t empty;    /* messages in a row that found no cause */
+    uint16_t burst;    /* messages since the last tick, or since `burst_at` */
+    uint8_t missed;    /* the tick found work no message had announced; clear
+                        * from the next message */
+    uint64_t burst_at; /* the tick count at the burst's first message */
+    uint32_t msi_reg;  /* AR_PCIE_MSI as read before it is enabled */
 };
 
 /* A key the cache holds, kept to write back after a reset. */
@@ -1423,6 +1426,11 @@ void ath9k_intr(struct ath9k *ah);
  * and the rings alone, counted in stats.tick_work when they held work, on
  * one with them. pci.c calls it from the timer tick. Interrupt. */
 void ath9k_tick(struct ath9k *ah);
+
+/** The ticks until the card needs its next `ath9k_tick`: 1 for a poll a
+ * millisecond away, IDLE_LOOK_TICKS while its messages announce every frame,
+ * and TICK_HZ while it is off. */
+uint32_t ath9k_tick_wait(const struct ath9k *ah);
 
 /* recover.c */
 

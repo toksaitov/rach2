@@ -214,6 +214,12 @@ void timer_wake_at(int64_t ns)
     (void)ns;
 }
 
+/** Nor any for a slice's end. */
+void timer_slice_at(int64_t ns)
+{
+    (void)ns;
+}
+
 /** This model has no event between periodic ticks. */
 int timer_wakes_between(void)
 {

@@ -7,6 +7,7 @@
 
 #include "../arch/arch.h"
 #include "../fs/bcache.h"
+#include "../fs/dcache.h"
 #include "../fs/debugfs.h"
 #include "../fs/procfs.h"
 #include "../fs/synthfs.h"
@@ -863,6 +864,40 @@ static uint32_t file_part(uint32_t want, uint32_t share, size_t size, size_t fil
     return (uint32_t)(owed >> LRU_SHARE_SHIFT);
 }
 
+/* The names one batch of kswapd's looks at (`names_ask`): with one for each
+ * frame the batch asks for, a machine of 16 GiB has looked at a full cache
+ * once by the time kswapd took back 256 MiB. */
+#define NAMES_SCAN RECLAIM_BATCH
+
+/* The name cache's line of /sys/kernel/debug/reclaim, which counts names
+ * given back in place of frames. */
+static struct mem_shrinker names_source = MEM_SHRINKER_INIT("names", NULL, NULL, NULL);
+
+/**
+ * Have the name cache give back old names (`dcache_shrink`), in each of
+ * kswapd's batches whatever the other sources give, as Linux's shrink_node
+ * calls shrink_slab beside the page lists: the names are no page of a list,
+ * and would otherwise keep their memory while a program's pages went. The
+ * inodes freed leave their frames to the heap's shrinker, so the batch counts
+ * none here. The big lock is held.
+ */
+static void names_ask(void)
+{
+    struct mem_shrinker_counts *c = &names_source.counts;
+    const char *previous = bkl_mem_scope(BKL_MEM_RECLAIM, names_source.name);
+    uint32_t start = timer_now_us(), seen, given;
+
+    given = dcache_shrink(NAMES_SCAN, &seen);
+    c->time_us += (uint32_t)(timer_now_us() - start);
+    (void)bkl_mem_scope(BKL_MEM_RECLAIM, previous);
+    c->calls++;
+    c->scanned += seen;
+    c->freed += given;
+    if (given == 0) {
+        c->fruitless++;
+    }
+}
+
 /**
  * Ask the caches and then each registered shrinker until `want` frames
  * came back, the page lists last; returns how many came back. While the
@@ -873,8 +908,9 @@ static uint32_t file_part(uint32_t want, uint32_t share, size_t size, size_t fil
  * the file side turns over at one rate, as Linux's page cache and its
  * buffers age on the same file lists. Otherwise the caches are asked in
  * their order for all of `want`, then the page lists' file lists, since
- * nothing is weighed against them. The next shrinker is read before the
- * call, so a shrinker may unregister itself.
+ * nothing is weighed against them. The name cache is asked first in a round
+ * that may write, kswapd's (`names_ask`). The next shrinker is read before
+ * the call, so a shrinker may unregister itself.
  */
 static uint32_t sources_round(uint32_t want, const struct reclaim_ask *a)
 {
@@ -883,6 +919,9 @@ static uint32_t sources_round(uint32_t want, const struct reclaim_ask *a)
     uint32_t got = 0, share, part, file = want;
     int i;
 
+    if (a->can_write) {
+        names_ask();
+    }
     if (!lru_anon_reclaimable()) {
         for (i = 0; i < CACHE_SOURCES && got < want; i++) {
             got += source_ask(&cache_sources[i], want - got, 0, a);
@@ -2104,6 +2143,11 @@ static int reserve_entitled(void)
     return reserve_floor(1) == 0 && frame_free_count() > mem_reserve_frames() / 2u;
 }
 
+int mem_balance_due(void)
+{
+    return stall_due || mem_short();
+}
+
 /** A victim of a sustained stall is ended first when one is due
  * (`stall_act`). Below the min watermark the caller reclaims for itself,
  * and chooses a victim when reclaim has made no progress
@@ -2333,7 +2377,8 @@ static void reclaim_row(struct reclaim_text *t, const struct mem_shrinker *s)
 }
 
 /** /sys/kernel/debug/reclaim: a header, then a line for each source, the
- * caches first and then the shrinkers in the order reclaim asks them. */
+ * caches first, then the name cache, and then the shrinkers in the order
+ * reclaim asks them. */
 static int32_t reclaim_show(void *data, char *buf, uint32_t cap)
 {
     struct reclaim_text t;
@@ -2348,6 +2393,7 @@ static int32_t reclaim_show(void *data, char *buf, uint32_t cap)
     for (i = 0; i < CACHE_SOURCES; i++) {
         reclaim_row(&t, &cache_sources[i]);
     }
+    reclaim_row(&t, &names_source);
     for (s = shrinkers; s; s = s->next) {
         reclaim_row(&t, s);
     }

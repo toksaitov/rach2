@@ -9432,11 +9432,16 @@ long ksys_mmap_pgoff(uintptr_t addr, uintptr_t length, uint32_t prot, uint32_t f
     regions_balance();
     src.prot = vm_prot_of(prot);
     src.pgoff = (uint32_t)pgoff;
-    /* The descriptor's entry, a driver's mmap, the list of mappings and the
-     * shared disk files' pages have no lock of their own (filemap.c). */
-    bkl_enter();
-    rc = mmap_backing(flags, fd, len, &src);
-    bkl_exit();
+    if ((flags & (MAP_TYPE | MAP_ANONYMOUS)) == (MAP_PRIVATE | MAP_ANONYMOUS)) {
+        rc = mmap_backing(flags, fd, len, &src); /* no file, and so no lock */
+    } else {
+        /* The descriptor's entry, a driver's mmap, the list of mappings and
+         * the shared disk files' pages have no lock of their own
+         * (filemap.c). */
+        bkl_enter();
+        rc = mmap_backing(flags, fd, len, &src);
+        bkl_exit();
+    }
     if (rc != 0) {
         return rc;
     }

@@ -394,6 +394,18 @@ void frame_ref(uintptr_t phys)
     refs++;
 }
 
+/** `frame_ref` of each frame of `phys` that `which` names. */
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    uint32_t i;
+
+    for (i = 0; i < 32u; i++) {
+        if (which & (1u << i)) {
+            frame_ref(phys[i]);
+        }
+    }
+}
+
 /** The page MODEL_FRAME holds. */
 void *kmap_temp(uintptr_t phys)
 {

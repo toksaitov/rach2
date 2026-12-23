@@ -264,14 +264,9 @@ static void unlink(uint32_t f, int l)
     list->count--;
 }
 
-void lru_add(uintptr_t phys, int list)
+/** `lru_add` for frame `f`; the lock is held. */
+static void add_locked(uint32_t f, int list)
 {
-    uint32_t f = frame_of(phys), flags;
-
-    if (!f) {
-        return;
-    }
-    flags = spin_lock_irqsave(&lru_lock);
     if ((_state[f] & LRU_LIST_MASK) == 0) {
         int active = (_state[f] & LRU_ACTIVATE) != 0;
 
@@ -280,6 +275,27 @@ void lru_add(uintptr_t phys, int list)
             link_head(f, active ? LRU_ACTIVE_ANON : LRU_INACTIVE_ANON);
         } else {
             link_head(f, active ? LRU_ACTIVE_FILE : LRU_INACTIVE_FILE);
+        }
+    }
+}
+
+void lru_add(uintptr_t phys, int list)
+{
+    lru_add_run(&phys, 1, list);
+}
+
+void lru_add_run(const uintptr_t *phys, uint32_t n, int list)
+{
+    uint32_t i, f, flags;
+
+    if (n == 0) {
+        return;
+    }
+    flags = spin_lock_irqsave(&lru_lock);
+    for (i = 0; i < n; i++) {
+        f = frame_of(phys[i]);
+        if (f) {
+            add_locked(f, list);
         }
     }
     spin_unlock_irqrestore(&lru_lock, flags);
@@ -407,17 +423,20 @@ uint32_t lru_file_key(const void *mnt, uint64_t ino)
     return (uint32_t)(uintptr_t)mnt ^ (uint32_t)ino ^ (uint32_t)(ino >> 32) * 0x9E3779B1u;
 }
 
-/** The shadow table's slot and key for the page named by `a` and `b`: a
- * hash of the two that spreads neighbouring pages of one file. */
+/** The shadow table's slot and key for the page named by `a` and `b`. The
+ * eight pages of `b` that differ in the last three bits have eight slots
+ * in a row, and a hash of the rest spreads the rows: a fault that maps the
+ * pages of a file around its own asks for sixteen, and with a slot anywhere
+ * for each it would miss the processor's cache sixteen times. */
 static struct lru_shadow *shadow_slot(uint32_t a, uint32_t b, uint32_t *key)
 {
-    uint32_t h = a * 0x9E3779B1u ^ b * 0x85EBCA77u;
+    uint32_t h = a * 0x9E3779B1u ^ (b >> 3) * 0x85EBCA77u;
 
     h ^= h >> 15;
     h *= 0x2C1B3C6Du;
     h ^= h >> 12;
     *key = (h * 0x297A2D39u) | 1u;
-    return &_shadows[h & _shadow_mask];
+    return &_shadows[(h << 3 | (b & 7u)) & _shadow_mask];
 }
 
 uint32_t lru_shadow_bits(uintptr_t phys)
@@ -516,13 +535,26 @@ void lru_note_cost(int file, uint32_t io, uint32_t rotated)
     spin_unlock_irqrestore(&lru_lock, flags);
 }
 
+/** Whether the shadow of the page named by `a` and `b` may be in the table,
+ * read without the lock: a page that is not in it, as most that a program's
+ * start maps, then takes no lock. The caller keeps the page from being
+ * evicted meanwhile, so the shadow it asks for was written before, and a 0
+ * for one another page's shadow is just replacing loses nothing. */
+static int shadow_may_hold(uint32_t a, uint32_t b)
+{
+    uint32_t key;
+    const volatile struct lru_shadow *e = shadow_slot(a, b, &key);
+
+    return e->key == key;
+}
+
 int lru_refault_recent(uint32_t a, uint32_t b)
 {
     struct lru_shadow *e;
     uint32_t key, flags;
     int recent;
 
-    if (!_shadows) {
+    if (!_shadows || !shadow_may_hold(a, b)) {
         return 0;
     }
     flags = spin_lock_irqsave(&lru_lock);
@@ -538,7 +570,7 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     uint32_t key, flags, value, f = frame_of(phys);
     int anon, recent;
 
-    if (!_shadows) {
+    if (!_shadows || !shadow_may_hold(a, b)) {
         return 0;
     }
     flags = spin_lock_irqsave(&lru_lock);

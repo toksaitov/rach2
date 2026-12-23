@@ -693,6 +693,12 @@ void bkl_exit(void)
     big_lock--;
 }
 
+/** No shortage: the caches never have to give frames back here. */
+int mem_balance_due(void)
+{
+    return 0;
+}
+
 /** The caches' balance, which nothing here needs. */
 void mem_balance(void)
 {}

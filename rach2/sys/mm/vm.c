@@ -639,6 +639,9 @@ static void vm_set_prot(vm_space_t *vm, vma_t *r, uint32_t prot)
 {
     vm_shrank(vm, r->type, r->prot, r->end - r->start);
     r->prot = prot;
+    if (prot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) {
+        r->vacant = 0;
+    }
     vm_grew(vm, r->type, r->prot, r->end - r->start);
 }
 
@@ -685,6 +688,7 @@ static vma_t *vm_link(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t p
     r->policy = NULL;
     r->anon = 0;
     r->anon_forked = 0;
+    r->vacant = 0;
     r->parent = parent;
     r->left = r->right = NULL;
     r->height = 1;
@@ -774,6 +778,7 @@ static vma_t *vm_split(vm_space_t *vm, vma_t *r, uintptr_t at)
     upper->policy = vm_policy_get(r->policy);
     upper->anon = r->anon;
     upper->anon_forked = r->anon_forked;
+    upper->vacant = r->vacant;
     return upper;
 }
 
@@ -832,6 +837,7 @@ static int vm_merge(vm_space_t *vm, vma_t *r)
         r->anon = s->anon;
         r->anon_forked = s->anon_forked;
     }
+    r->vacant &= s->vacant;
     vm_delete(vm, s, 0); /* r holds its file still */
     vm_grew(vm, r->type, r->prot, end - r->end);
     r->end = end;

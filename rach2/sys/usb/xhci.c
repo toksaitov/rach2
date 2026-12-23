@@ -403,6 +403,9 @@ struct xhci_ctrl {
     /* This driver's own clock, in milliseconds, and the per-port state that
      * is counted against it. */
     uint32_t now_ms;
+    /* How often something moved after which a caller may wait by the clock
+     * (`xhci_activity`). */
+    uint32_t activity;
     /* One entry per root port the controller says it has, taken at
      * bring-up. */
     uint32_t *port_deadline;
@@ -1560,6 +1563,7 @@ static int port_reset_begin(struct xhci_ctrl *hc, int port)
     portsc_write(hc, port, PORTSC_PR | (value & PORTSC_PRC));
     hc->port_deadline[port] = hc->now_ms + PORT_RESET_MS;
     hc->port_resetting[port] = 1;
+    hc->activity++;
     return 0;
 }
 
@@ -1583,6 +1587,18 @@ static int port_reset_done(struct xhci_ctrl *hc, int port)
         return -1;
     }
     return 0;
+}
+
+/** Ring the doorbell of a slot's endpoint, or of the command ring, slot 0 and
+ * endpoint 0, once the blocks are written; those of an endpoint beside zero
+ * are no activity (`xhci_activity`). */
+static void doorbell_ring(struct xhci_ctrl *hc, uint32_t slot, uint32_t dci)
+{
+    xhci_barrier(); /* the blocks are written before the controller is told */
+    if (dci <= 1u) {
+        hc->activity++;
+    }
+    w32(hc, hc->caps.dboff + slot * 4u, dci);
 }
 
 /**
@@ -1635,8 +1651,7 @@ static int command_issue(struct xhci_ctrl *hc, uint32_t type, uint64_t parameter
     hc->command_finished = 0;
     hc->command_type = type;
     hc->command_deadline = hc->now_ms + XHCI_COMMAND_MS;
-    xhci_barrier();             /* the block is written before the controller is told */
-    w32(hc, hc->caps.dboff, 0); /* doorbell zero: the command ring */
+    doorbell_ring(hc, 0, 0);
     return 0;
 }
 
@@ -1709,6 +1724,17 @@ static int command_free(struct xhci_ctrl *hc)
         return 0;
     }
     return 1;
+}
+
+/** 1 for an event that `xhci_activity` counts, and 0 for a transfer that ended
+ * well on an endpoint beside zero, as a report of a mouse does. */
+static uint32_t event_is_activity(const uint32_t *trb)
+{
+    uint32_t code = (trb[2] >> TRB_COMPLETION_SHIFT) & 0xFFu;
+
+    return ((trb[3] >> TRB_TYPE_SHIFT) & TRB_TYPE_MASK) != TRB_TYPE_TRANSFER_EVENT ||
+           ((trb[3] >> 16) & 0x1Fu) <= 1u ||
+           (code != TRB_COMPLETION_SUCCESS && code != TRB_COMPLETION_SHORT);
 }
 
 /**
@@ -1945,6 +1971,7 @@ static void port_scan(struct xhci_ctrl *hc)
             w32(hc, portsc_offset(hc, (int)i), (value & PORTSC_NEUTRAL) | (value & clears));
         }
         if (now_connected != hc->port_connected[i]) {
+            hc->activity++;
             hc->port_connected[i] = (uint8_t)now_connected;
             hc->port_connect_at[i] = hc->now_ms;
         }
@@ -2219,6 +2246,7 @@ static int events_drain(struct xhci_ctrl *hc, int from_interrupt)
             (hc->late_head || hc->completion_head - hc->completion_tail >= XHCI_COMPLETIONS)) {
             break;
         }
+        hc->activity += event_is_activity(trb);
         event_dispatch(hc, trb);
         taken++;
         hc->event_index++;
@@ -3544,8 +3572,7 @@ static int submit(struct xhci_ctrl *hc, int device, int endpoint,
 
     xhci_barrier();
     first[3] ^= TRB_CYCLE;
-    xhci_barrier();
-    w32(hc, hc->caps.dboff + (uint32_t)device * 4u, dci);
+    doorbell_ring(hc, (uint32_t)device, dci);
     return 0;
 }
 
@@ -4061,8 +4088,7 @@ static int iso_submit(struct xhci_ctrl *hc, int device, int endpoint,
 
     xhci_barrier();
     first[3] ^= TRB_CYCLE;
-    xhci_barrier();
-    w32(hc, hc->caps.dboff + (uint32_t)device * 4u, dci);
+    doorbell_ring(hc, (uint32_t)device, dci);
     return 0;
 }
 
@@ -4586,6 +4612,15 @@ int xhci_interrupts_on(struct xhci_ctrl *hc)
 
     spin_unlock_irqrestore(&hc->lock, flags);
     return rc;
+}
+
+uint32_t xhci_activity(struct xhci_ctrl *hc)
+{
+    uint32_t flags = spin_lock_irqsave(&hc->lock);
+    uint32_t count = hc->activity;
+
+    spin_unlock_irqrestore(&hc->lock, flags);
+    return count;
 }
 
 void xhci_interrupt_ack(struct xhci_ctrl *hc)

@@ -20,6 +20,8 @@
  *     socketpair  socketpair with such an address
  *     range       close_range of many removed files, whose first number is
  *                 free while the call frees the blocks of the rest
+ *     marked      close_range with CLOSE_RANGE_CLOEXEC of every number, whose
+ *                 mark must not take the place of the close's own
  *
  * The other rows ask that a call in progress keeps its file:
  *
@@ -51,13 +53,14 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CALLERS 3u
-#define CLOSES  2000u /* the main thread's closes in a row, at least */
-#define CALLED  200u  /* the callers' calls in it, at least */
-#define REUSES  4000u
-#define RANGE   32     /* the descriptors one caller of `range` opens and closes */
-#define BLOCK   65536u /* the bytes of a file that a read of `reused` takes */
-#define WRITTEN 'w'    /* what its writes put after them */
+#define CALLERS       3u
+#define CLOSES        2000u /* the main thread's closes in a row, at least */
+#define CALLED        200u  /* the callers' calls in it, at least */
+#define REUSES        4000u
+#define RANGE         32     /* the descriptors one caller of `range` opens and closes */
+#define RANGE_CLOEXEC 4u     /* close_range's CLOSE_RANGE_CLOEXEC */
+#define BLOCK         65536u /* the bytes of a file that a read of `reused` takes */
+#define WRITTEN       'w'    /* what its writes put after them */
 
 static char dir[200];
 static volatile uintptr_t nowhere = 8; /* an address that is not mapped */
@@ -191,13 +194,23 @@ static void close_many(unsigned self, uint32_t n)
     }
 }
 
+/** `marked`: set close-on-exec on every descriptor above the standard ones. */
+static void mark_all(unsigned self, uint32_t n)
+{
+    (void)self;
+    (void)n;
+    if (syscall(SYS_close_range, 3u, ~0u, RANGE_CLOEXEC) != 0) {
+        fail("marked", "close_range");
+    }
+}
+
 /* The rows of a number given back. */
 static const struct way {
     const char *name;
     void (*call)(unsigned self, uint32_t n);
 } WAYS[] = {
-    {"relative", by_name}, {"absolute", by_path},    {"missing", missing},
-    {"pipe", bad_pipe},    {"socketpair", bad_pair}, {"range", close_many},
+    {"relative", by_name},    {"absolute", by_path}, {"missing", missing}, {"pipe", bad_pipe},
+    {"socketpair", bad_pair}, {"range", close_many}, {"marked", mark_all},
 };
 #define NWAYS ((unsigned)(sizeof(WAYS) / sizeof(WAYS[0])))
 

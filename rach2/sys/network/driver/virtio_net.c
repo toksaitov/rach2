@@ -1042,10 +1042,11 @@ static int vnet_link(void *dev, struct netdev_link *out)
 /* The device's entry in the driver table, and the table of an interface
  * whose device cannot interrupt, which differs in its `poll` alone. */
 const struct netdev_ops virtio_net_netdev = {
-    "virtio_net", vnet_init, vnet_tx, 0, vnet_stop, vnet_link, vnet_error, vnet_print_info, 0, 0};
+    "virtio_net", vnet_init,       vnet_tx, 0, vnet_stop, vnet_link,
+    vnet_error,   vnet_print_info, 0,       0, 0};
 static const struct netdev_ops vnet_polled_netdev = {
-    "virtio_net", vnet_init,  vnet_tx,         vnet_poll, vnet_stop,
-    vnet_link,    vnet_error, vnet_print_info, 0,         0};
+    "virtio_net", vnet_init,       vnet_tx, vnet_poll, vnet_stop, vnet_link,
+    vnet_error,   vnet_print_info, 0,       0,         0};
 
 /**
  * Give the interface `nd` what the device of `v` says of itself, at the

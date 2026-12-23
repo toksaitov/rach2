@@ -11284,6 +11284,7 @@ static const struct {
     {"--creates-only", async_create_row},
     {"--flushes-only", async_flush_rows},
     {"--new-names-only", newname_rows},
+    {"--links-crossed-only", async_links_crossed_row},
     {"--kept-names-only", kept_rows},
 };
 

@@ -2463,17 +2463,25 @@ void schedule(void)
     kirq_restore(saved_flags);
 }
 
+/* How much after a slice's end its event is armed. The end is reckoned with
+ * no interrupt until then, whose time the thread is not charged
+ * (`sched_clock_task`): an event armed at the end itself finds a few
+ * microseconds of the slice left after each tick or device's interrupt, and
+ * must be armed again. Linux, whose hrtick is off by default, ends a slice
+ * at the tick after it. What a thread runs too long is in its lag. */
+#define SLICE_LATE_NS 100000u
+
 /**
- * Arm the slice event, Linux's hrtick, at the next moment that changes what
- * this processor should run, or request selection when that moment has
- * passed: for an ordinary current thread, the monotonic time at which it,
- * or a group entity above it, reaches its deadline while something
- * competes (`fair_next_event_ns`), charged at that moment by the tick's
- * hook (`fair_tick`); and, while real-time and ordinary threads compete,
- * the fair server's next turn or the end of its budget
- * (`fair_server_event`). A real-time thread's slice is counted by the
- * tick alone (`sched_rr_tick`). Interrupts are off and no scheduler lock
- * is held.
+ * Arm the slice event, Linux's hrtick, SLICE_LATE_NS after the next moment
+ * that changes what this processor should run, or request selection when that
+ * moment has passed: for an ordinary current thread, the monotonic time at
+ * which it, or a group entity above it, reaches its deadline while something
+ * competes (`fair_next_event_ns`), charged at that moment by the tick's hook
+ * (`fair_tick`); and, while real-time and ordinary threads compete, the fair
+ * server's next turn or the end of its budget (`fair_server_event`). With no
+ * such moment the last thread's event is taken back. A real-time thread's
+ * slice is counted by the tick alone (`sched_rr_tick`). Interrupts are off and
+ * no scheduler lock is held.
  */
 void sched_slice_rearm(void)
 {
@@ -2518,8 +2526,8 @@ void sched_slice_rearm(void)
     if (due || (at != 0 && at <= now)) {
         p->need_resched = 1;
         proc_work_set(p, WORK_RESCHED);
-    } else if (at != 0) {
-        timer_wake_at((int64_t)at);
+    } else {
+        timer_slice_at(at != 0 ? (int64_t)(at + SLICE_LATE_NS) : 0);
     }
 }
 
