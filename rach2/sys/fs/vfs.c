@@ -8597,10 +8597,10 @@ struct vfs_mount *vfs_memfd_mount(void)
 static int root_installed;
 
 /**
- * The table is read under its lock, since a caller without the big lock,
- * the cached walk and getdents64 among them, may run while a mount grows
- * the array and frees the old one (`mount_new_slot`) or a new root takes
- * entry zero (`vfs_root_over_image`).
+ * The root's record is read from its own word and not from the table, since a
+ * caller without the big lock, the cached walk and getdents64 among them, may
+ * run while a mount grows the array and frees the old one (`mount_new_slot`)
+ * or a new root takes entry zero (`vfs_root_over_image`).
  */
 int vfs_root_mounted(void)
 {
@@ -8682,9 +8682,10 @@ int vfs_init_root(const struct vfs_type *type, struct block_device *dev, const c
 /*
  * The new root takes entry zero and the old one a slot past the permanent
  * mounts, where an unmount would look for it, with its sequence after the
- * permanent ones so that /proc/PID/mountinfo lists it below the root. No
- * process runs yet, so no process root or descriptor names either record,
- * and the loop device keeps its own pointer to the old one.
+ * permanent ones so that /proc/PID/mountinfo lists it below the root. Each
+ * takes the number of its new slot. No process runs yet, so no process root
+ * or descriptor names either record, nobody waits for either by its number
+ * (`drain_slot`), and the loop device keeps its own pointer to the old one.
  */
 int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, const char *source,
                         const char *place, struct vfs_mount **host)
@@ -8735,6 +8736,8 @@ int vfs_root_over_image(const struct vfs_type *type, struct block_device *dev, c
     flags = spin_lock_irqsave(&mount_table_lock);
     mounts[0] = m;
     mounts[i] = old;
+    m->id = 1;
+    old->id = (uint32_t)i + 1;
     rcu_assign_pointer(root_record, m);
     spin_unlock_irqrestore(&mount_table_lock, flags);
     for (j = 1; j < VFS_PERMANENT; j++) {
