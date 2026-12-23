@@ -27,6 +27,7 @@
 #include "proc/futex.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
+#include "proc/pidfd.h"
 #include "proc/seccomp.h"
 #include "proc/smp.h"
 #include "proc/ns.h"
@@ -34,6 +35,7 @@
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
+#include "lib/rcu.h"
 #include "timer.h"
 #include "vdso.h"
 #include "fs/fd.h"
@@ -636,6 +638,7 @@ enum kclock_kind {
 struct kclock {
     enum kclock_kind kind;
     process_t *proc;
+    process_t *held; /* `proc` where the clock holds it (`clock_drop`), or NULL */
     int user_only;
     int thread; /* a CPU clock of the thread `proc`, not of its process */
 };
@@ -651,13 +654,15 @@ struct kclock {
  * @return 0, or -EINVAL for an id this kernel does not have: 8 and above, a
  *         descriptor's clock, a process clock named by an id that is not a
  *         process's, and a CPU clock of no such process or of another
- *         process's thread.
+ *         process's thread. A clock found holds its process until
+ *         `clock_drop`.
  */
 static int32_t clock_resolve(int32_t clk, struct kclock *out)
 {
     uint32_t id;
 
     out->proc = current_proc;
+    out->held = NULL;
     out->user_only = 0;
     out->thread = 0;
     switch (clk) {
@@ -697,12 +702,19 @@ static int32_t clock_resolve(int32_t clk, struct kclock *out)
     if (id == 0) {
         return 0;
     }
-    out->proc = get_process(id);
+    out->proc = out->held = get_process_ref(id);
     if (!out->proc || (out->thread && out->proc->tg != current_proc->tg) ||
         (!out->thread && out->proc->pid != out->proc->tgid)) {
+        proc_ref_put(out->held);
         return -EINVAL;
     }
     return 0;
+}
+
+/** Let go of the process of the clock `c`, which `clock_resolve` found. */
+static void clock_drop(const struct kclock *c)
+{
+    proc_ref_put(c->held);
 }
 
 /** A CPU clock's reading in ticks: the thread's own, or every thread's of
@@ -804,7 +816,11 @@ int32_t clock_cpu_target(int32_t clk, struct tgroup **tg, uint32_t *id, uint64_t
 {
     struct kclock c;
 
-    if (clock_resolve(clk, &c) != 0 || c.kind != KCLOCK_CPU) {
+    if (clock_resolve(clk, &c) != 0) {
+        return -EINVAL;
+    }
+    if (c.kind != KCLOCK_CPU) {
+        clock_drop(&c);
         return -EINVAL;
     }
     *tg = c.proc->tg;
@@ -813,23 +829,29 @@ int32_t clock_cpu_target(int32_t clk, struct tgroup **tg, uint32_t *id, uint64_t
     *serial = c.proc->serial;
     *thread = c.thread;
     *user_only = c.user_only;
+    clock_drop(&c);
     return 0;
 }
 
 int32_t clock_cpu_sample(const struct tgroup *tg, uint32_t id, uint64_t serial, int thread,
                          int user_only, uint64_t *ns)
 {
-    const process_t *p = get_process(id);
-    uint64_t user, sys;
+    const process_t *p;
+    uint64_t user = 0, sys = 0;
+    int found;
 
-    if (!p || p->tg != tg || (thread ? p->serial != serial : p != tg->leader)) {
-        return -ESRCH;
-    }
-    if (thread) {
+    rcu_read_lock();
+    p = get_process(id);
+    found = p && p->tg == tg && (thread ? p->serial == serial : p == tg->leader);
+    if (found && thread) {
         user = p->utime;
         sys = p->stime;
-    } else {
+    } else if (found) {
         tgroup_cpu_time_locked(tg, &user, &sys);
+    }
+    rcu_read_unlock();
+    if (!found) {
+        return -ESRCH;
     }
     *ns = (user_only ? user : user + sys) * (uint64_t)TICK_NS;
     return 0;
@@ -857,6 +879,7 @@ static int32_t clock_get(int32_t clk, struct kernel_timespec64 *out)
     rc = clock_resolve(clk, &c);
     if (rc == 0) {
         clock_read(&c, out);
+        clock_drop(&c);
     }
     syscall_relock_end(relock);
     return rc;
@@ -935,6 +958,7 @@ long sys_clock_getres_time64(isr_params_t *params)
     }
     t.tv_sec = 0;
     t.tv_nsec = clock_res_ns(&c);
+    clock_drop(&c);
     if (SC_ARG(params, 1) && copy_to_user((void __user *)SC_ARG(params, 1), &t, sizeof(t)) != 0) {
         return -EFAULT;
     }
@@ -1304,6 +1328,7 @@ long sys_clock_getres(isr_params_t *params)
     }
     res.tv_sec = 0;
     res.tv_nsec = clock_res_ns(&c);
+    clock_drop(&c);
     if (ures && copy_to_user(ures, &res, sizeof(res)) != 0) {
         return -EFAULT;
     }
@@ -1419,35 +1444,22 @@ static int32_t sleep_cut_short(int32_t rc)
 
 /**
  * Whether the current sleep's time of the monotonic clock, `wakeup_ns`, has
- * come. When it has not, the sleep goes on the timer list now, before the
- * interrupt between ticks can look for it, and that interrupt is armed for
- * its time (`timer_wake_at`), however far it is, as Linux starts the
- * sleep's hrtimer when the sleep begins (kernel/time/hrtimer.c:2085-2093),
- * so that no pass of the timer needs to come before its time to arm it. The
- * clock decides, not the tick count, which runs behind it by up to half a
- * tick, and, while the boot processor runs with interrupts off, by the
- * ticks until another processor makes the clock's pass (`timer_pass_late`,
- * kernel.c). A time come with no step of real time since `rt_steps` is
+ * come. The clock decides, not the tick count, which runs behind it by up to
+ * half a tick. A time come with no step of real time since `rt_steps` is
  * recorded as expired (`wakeup_fired`). The process is marked blocked, and
  * interrupts are off.
  */
 static int sleep_time_come(void)
 {
-    int64_t want = current_proc->wakeup_ns, now;
+    int64_t want = current_proc->wakeup_ns;
 
-    if (want == 0) {
+    if (want == 0 || rtc_monotonic_ns() < want) {
         return 0;
     }
-    now = rtc_monotonic_ns();
-    if (now >= want) {
-        if (current_proc->rt_steps == 0 || current_proc->rt_steps == rtc_step_count()) {
-            current_proc->wakeup_fired = want;
-        }
-        return 1;
+    if (current_proc->rt_steps == 0 || current_proc->rt_steps == rtc_step_count()) {
+        current_proc->wakeup_fired = want;
     }
-    proc_timer_update(current_proc);
-    timer_wake_at(want);
-    return 0;
+    return 1;
 }
 
 /* The seconds past which a sleep's time takes no slack: one that far away
@@ -1496,15 +1508,36 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
     return sec * 1000000000ll + nsec;
 }
 
+/** Judge a sleeper's signal-work flag (`sig_woken`) under the big lock:
+ * `signal_pending` drops an ignored signal, and the drop of a POSIX timer's
+ * takes `timer_lock` under `sig_lock` (`ptimer_rearm`), which only a holder
+ * of the big lock may do, since a timer's post takes the two the other way
+ * round (`ptimer_post_due`). The caller holds no spinlock. */
+static int sleep_signal_pending(void)
+{
+    int big = !bkl_held();
+    int pending;
+
+    if (big) {
+        bkl_enter();
+    }
+    pending = signal_pending();
+    if (big) {
+        bkl_exit();
+    }
+    return pending;
+}
+
 /**
  * Block until the tick `target`, or until a signal the process acts on.
  *
- * Marks the process PROC_BLOCKED on its wakeup_tick and yields; the timer
- * wakes it at the deadline while other processes run. The process is
- * marked blocked before the deadline and the pending signals are tested,
- * with interrupts off, so neither a signal nor the deadline's tick can come
- * between the test and the block unseen; the halt after a yield that ran
- * nothing is masked for the same reason.
+ * Marks the process PROC_BLOCKED on its wakeup_tick and yields; its timer,
+ * which the switch away starts (`proc_timer_update`), wakes it at the deadline.
+ * The process is marked blocked before the deadline and the signal-work flag
+ * are tested, with interrupts off, so neither a signal nor the deadline's tick
+ * can come between the test and the block unseen; the halt after a yield that
+ * ran nothing is masked for the same reason. Only a sleep that finds the flag
+ * set takes the big lock, awake, to judge it (`sleep_signal_pending`).
  *
  * Once the deadline tick has come the sleep is over, and the call returns 0
  * whether or not a signal is pending. A signal the process acts on, found
@@ -1512,9 +1545,9 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
  * with `rem` writes the remainder and returns -EINTR, or -EFAULT when the
  * write fails; a wake by one it does not act on sends it back to sleep with
  * the deadline stored again. A sleep with a time of the monotonic clock
- * (`wakeup_ns`) first ends its timed wait under the run queues' lock
- * (`proc_wait_set`), and returns 0, with no remainder, when the timer's pass
- * on another processor recorded its expiry (`wakeup_fired`) between the
+ * (`wakeup_ns`) first ends its timed wait under the thread's own lock
+ * (`proc_wait_set`), and returns 0, with no remainder, when its timer on
+ * another processor recorded its expiry (`wakeup_fired`) between the
  * sleep's look at the clock and its look for a signal: Linux's do_nanosleep
  * cancels its hrtimer, which waits for a callback under way, and returns 0
  * when the callback cleared its task, before it looks at the signal
@@ -1522,12 +1555,12 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
  *
  * A sleep whose `rt_steps` the caller set, to an absolute time of real time,
  * returns 1 once the clock has been set since (`rtc_step_count`), for the
- * caller to count its tick again from the clock as set; the tick wakes it
- * for that (`proc_wake_sleepers`).
+ * caller to count its tick again from the clock as set; the step wakes it
+ * for that (`proc_clock_look`).
  *
  * A sleep whose `wakeup_ns` the caller set, the time of the monotonic clock
- * it ends at, ends at that time, by the interrupt between ticks
- * (`sleep_time_come`), as Linux's hrtimer ends it, and not at the tick.
+ * it ends at, ends at that time (`sleep_time_come`), as Linux's hrtimer ends
+ * it, and not at the tick.
  *
  * `wchan` names the sleep for /proc/PID/wchan as Linux's wchan names the
  * caller's: the first function on Linux's stack that is not `__sched`.
@@ -1554,12 +1587,15 @@ static int32_t sleep_until(uint64_t target, int rem, const char *wchan)
             kirq_restore(flags);
             break;
         }
-        if (signal_pending()) {
+        if (*(volatile uint32_t *)&current_proc->sig_woken) {
             int64_t end = current_proc->wakeup_ns;
 
             current_proc->wakeup_tick = 0;
             current_proc->state = PROC_RUNNING;
             kirq_restore(flags);
+            if (!sleep_signal_pending()) {
+                continue;
+            }
             if (end != 0 && proc_wait_set(0, 0, 0, 0) == end) {
                 return 0;
             }
@@ -1569,6 +1605,7 @@ static int32_t sleep_until(uint64_t target, int rem, const char *wchan)
         schedule(); /* yield to any other READY process; the timer wakes us */
         flags = kirq_save();
         if (current_proc->state == PROC_BLOCKED) {
+            proc_timer_update(current_proc); /* no switch started its timer */
             idle_wait_irq_off();
         }
         kirq_restore(flags);
@@ -1625,7 +1662,7 @@ static int time_reached(enum kclock_kind kind, const struct kernel_timespec *whe
  * or a leap second, wakes the sleep, which counts its tick again from the
  * clock as it then is; the step count (`rt_steps`) is read before the clock,
  * so that a step between the two is not missed. A step forward past `when`
- * thus ends the sleep at the next tick, and a step back keeps it sleeping
+ * thus ends the sleep at once, and a step back keeps it sleeping
  * until the clock reaches `when`, as Linux's clock_was_set retriggers the
  * hrtimer of an absolute sleep on CLOCK_REALTIME (kernel/time/hrtimer.c:
  * 951-987, 2133-2142). A sleep returns only once the clock reads `when`,
@@ -1633,7 +1670,7 @@ static int time_reached(enum kclock_kind kind, const struct kernel_timespec *whe
  * (hrtimer.c:1814-1815): a sleep whose tick has come while the clock, which
  * the TSC's clock may keep up to a millisecond behind the tick
  * (arch/x86_64/vclock.c), still reads short of it, sleeps a tick more and
- * looks again. A sleep whose time the timer's pass, or the sleep itself,
+ * looks again. A sleep whose time its timer, or the sleep itself,
  * found the monotonic clock had reached with no step since it was counted
  * (`wakeup_fired`) is over, and a step back after that does not revive it,
  * as Linux's do_nanosleep ends once hrtimer_wakeup has cleared its task
@@ -1827,11 +1864,12 @@ static int32_t sleep_until_cpu(int32_t clk, uint64_t due, int rem)
 
         if (clock_resolve(clk, &c) == 0) {
             now = clock_cpu_ticks(&c);
-            if (now >= due) {
-                return 0;
-            }
             if (c.proc->tg != current_proc->tg || current_proc->tg->live > 1) {
                 wait = 1;
+            }
+            clock_drop(&c);
+            if (now >= due) {
+                return 0;
             }
         }
         rc = sleep_until(tick_count() + wait, 0, "do_cpu_nanosleep");
@@ -1947,6 +1985,39 @@ long sys_nanosleep(isr_params_t *params)
     return nanosleep_core(ok ? &req : NULL, SC_ARG(params, 1), sizeof(long) > 4u);
 }
 
+/**
+ * clock_nanosleep on the CPU clock `clk`, for `req` or, when `absolute`, until
+ * the clock reads it. It finds the clock's process and sums its threads at
+ * each turn, which the big lock guards, so it holds that lock but for the
+ * sleep itself, as `clock_get` does for a reading. 0, -EINVAL for a clock of
+ * no process, -EINTR or -EFAULT.
+ */
+static int32_t clock_nanosleep_cpu(int32_t clk, int absolute, const struct kernel_timespec *req,
+                                   uintptr_t urem, int wide)
+{
+    struct kclock c;
+    int relock = syscall_relock();
+    int32_t rc = clock_resolve(clk, &c);
+
+    if (rc == 0) {
+        uint64_t due = timespec_ticks(req) + (absolute ? 0 : clock_cpu_ticks(&c));
+
+        clock_drop(&c);
+        sleep_begin(absolute ? 0 : urem, wide);
+        if (!absolute) {
+            rc = sleep_cpu_for(clk, due);
+        } else {
+            rc = sleep_cut_short(sleep_until_cpu(clk, due, 0));
+            if (rc == -EINTR) {
+                /* An absolute sleep restarts with its own arguments. */
+                current_proc->restart_kind = RESTART_NOHAND;
+            }
+        }
+    }
+    syscall_relock_end(relock);
+    return rc;
+}
+
 long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_timespec *req,
                           uintptr_t urem, int wide)
 {
@@ -1971,25 +2042,20 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     if (clk < 0 && ((uint32_t)clk & CPUCLOCK_PERTHREAD)) {
         return -EINVAL;
     }
+    if (clk < 0 || clk == CLOCK_PROCESS_CPUTIME_ID) {
+        return clock_nanosleep_cpu(clk, absolute, req, urem, wide);
+    }
     rc = clock_resolve(clk, &c);
     if (rc != 0) {
         return rc;
     }
+    clock_drop(&c);
     sleep_begin(absolute ? 0 : urem, wide);
-    if (c.kind == KCLOCK_CPU) {
-        uint64_t due = timespec_ticks(req);
-
-        if (absolute) {
-            rc = sleep_until_cpu(clk, due, 0);
-        } else {
-            return sleep_cpu_for(clk, due + clock_cpu_ticks(&c));
-        }
-    } else if (!absolute) {
+    if (!absolute) {
         return sleep_for(req);
-    } else {
-        sleep_slack(req, &late);
-        rc = sleep_until_time(c.kind, &late, "hrtimer_nanosleep");
     }
+    sleep_slack(req, &late);
+    rc = sleep_until_time(c.kind, &late, "hrtimer_nanosleep");
     if (sleep_cut_short(rc) == -EINTR) {
         /* An absolute sleep restarts with its own arguments. */
         current_proc->restart_kind = RESTART_NOHAND;
@@ -2315,32 +2381,36 @@ long sys_getrandom(isr_params_t *params)
 int pgrp_in_session(int pgid, int sid)
 {
     const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    int found = 0;
 
-    for (p = proc_list; p; p = p->next) {
-        if ((int)p->pgid == pgid && (int)p->sid == sid) {
-            return 1;
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
+        if ((int)p->sid == sid) {
+            found = 1;
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return found;
 }
 
 /** Whether a thread, process group or session still holds the kernel PID
  * `pid`, zombies included, as Linux's find_vpid finds a number until its
  * last task detaches. A terminal's foreground group alone does not hold
- * the number in that lookup. The caller holds the big kernel lock. */
+ * the number in that lookup. */
 static int tty_pid_exists(uint32_t pid)
 {
-    const process_t *p;
+    uint32_t flags;
+    int held;
 
     if (!pid) {
         return 0;
     }
-    for (p = proc_list; p; p = p->next) {
-        if (p->pid == pid || p->tgid == pid || p->pgid == pid || p->sid == pid) {
-            return 1;
-        }
-    }
-    return 0;
+    flags = tasklist_read_lock();
+    held = get_process(pid) != NULL || proc_group_held(pid, 1, 1);
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 /** The session of a group, or of the thread whose PID is `pid` if no group
@@ -2348,20 +2418,22 @@ static int tty_pid_exists(uint32_t pid)
  * the group's lifetime of the id in `*serial` (`pgrp_serial` in process.h):
  * the group's, or the thread's process's own serial, which a group it
  * later leads takes, as Linux keeps the struct pid of that thread. Returns
- * zero when neither exists. The caller holds the big kernel lock. */
+ * zero when neither exists. */
 static uint32_t tty_pgrp_session(uint32_t pid, uint64_t *serial)
 {
-    const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    const process_t *p = proc_group_member(pid, NULL);
+    uint32_t sid;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->pgid == pid) {
-            *serial = p->pgrp_serial;
-            return p->sid;
-        }
+    if (p) {
+        *serial = p->pgrp_serial;
+    } else {
+        p = get_process(pid);
+        *serial = p ? p->tg->serial : 0;
     }
-    p = get_process(pid);
-    *serial = p ? p->tg->serial : 0;
-    return p ? p->sid : 0;
+    sid = p ? p->sid : 0;
+    tasklist_read_unlock(flags);
+    return sid;
 }
 
 /* The termios2 of TCGETS2 and the TCSETS2 family: the kernel termios, then
@@ -2412,7 +2484,7 @@ static uint32_t tty_code_speed(uint32_t code)
  * the speeds after it that its baud codes name, the input speed that of the
  * input code or, with none, the output speed.
  */
-static int32_t tty_get_termios_at(const struct tty *t, uint32_t request, uintptr_t arg)
+static int32_t tty_get_termios_at(struct tty *t, uint32_t request, uintptr_t arg)
 {
     struct ktermios2 kt2;
     uint32_t size = request == TCGETS2 ? sizeof(struct ktermios2) : sizeof(struct ktermios);
@@ -2421,7 +2493,7 @@ static int32_t tty_get_termios_at(const struct tty *t, uint32_t request, uintptr
     if (!arg) {
         return -EFAULT;
     }
-    kt2.tio = t->ldisc.tio;
+    tty_termios_of(t, &kt2.tio);
     in = (kt2.tio.c_cflag >> 16) & 010017u;
     kt2.c_ospeed = tty_code_speed(kt2.tio.c_cflag);
     kt2.c_ispeed = in ? tty_code_speed(in) : kt2.c_ospeed;
@@ -2436,17 +2508,19 @@ static int32_t tty_get_termios_at(const struct tty *t, uint32_t request, uintptr
  * discipline and its first KNCC control characters to the struct termio at
  * `arg`, as Linux's kernel_termios_to_user_termio.
  */
-static int32_t tty_get_termio_at(const struct tty *t, uintptr_t arg)
+static int32_t tty_get_termio_at(struct tty *t, uintptr_t arg)
 {
+    struct ktermios tio;
     struct ktermio v;
 
+    tty_termios_of(t, &tio);
     k_memset(&v, 0, sizeof(v));
-    v.c_iflag = (uint16_t)t->ldisc.tio.c_iflag;
-    v.c_oflag = (uint16_t)t->ldisc.tio.c_oflag;
-    v.c_cflag = (uint16_t)t->ldisc.tio.c_cflag;
-    v.c_lflag = (uint16_t)t->ldisc.tio.c_lflag;
-    v.c_line = t->ldisc.tio.c_line;
-    k_memcpy(v.c_cc, t->ldisc.tio.c_cc, KNCC);
+    v.c_iflag = (uint16_t)tio.c_iflag;
+    v.c_oflag = (uint16_t)tio.c_oflag;
+    v.c_cflag = (uint16_t)tio.c_cflag;
+    v.c_lflag = (uint16_t)tio.c_lflag;
+    v.c_line = tio.c_line;
+    k_memcpy(v.c_cc, tio.c_cc, KNCC);
     if (!arg || copy_to_user((void __user *)arg, &v, sizeof(v)) != 0) {
         return -EFAULT;
     }
@@ -2454,8 +2528,8 @@ static int32_t tty_get_termio_at(const struct tty *t, uintptr_t arg)
 }
 
 /**
- * Install `kt` on `t`, with interrupts off, so that an input interrupt never
- * reads a half-written termios; with `flush`, discard pending input too.
+ * Install `kt` on `t`, in one hold of its lock, so that no input or read
+ * meets a half-written termios; with `flush`, discard pending input too.
  * With `wait`, as Linux's set_termios: wait until the device has taken the
  * output (`tty_wait_until_sent`), take the write lock (`tty_write_lock`),
  * and wait again while a writer that came between left output queued, so
@@ -2518,7 +2592,7 @@ static int32_t tty_set_termios_at(struct tty *t, uint32_t request, uintptr_t arg
         if (copy_from_user(&v, (const void __user *)arg, sizeof(v)) != 0) {
             return -EFAULT;
         }
-        kt2.tio = t->ldisc.tio;
+        tty_termios_of(t, &kt2.tio);
         kt2.tio.c_iflag = (kt2.tio.c_iflag & 0xFFFF0000u) | v.c_iflag;
         kt2.tio.c_oflag = (kt2.tio.c_oflag & 0xFFFF0000u) | v.c_oflag;
         kt2.tio.c_cflag = (kt2.tio.c_cflag & 0xFFFF0000u) | v.c_cflag;
@@ -2568,7 +2642,8 @@ static int tty_request(uint32_t request)
 
 /**
  * FIONBIO: set O_NONBLOCK on the open file description of `entry` when the
- * int at `arg` is nonzero, and clear it when it is zero, as F_SETFL does.
+ * int at `arg` is nonzero, and clear it when it is zero, as F_SETFL does, in
+ * one atomic step, for which Linux's ioctl_fionbio takes the file's f_lock.
  * Linux answers it for every descriptor before the file's own ioctl, and so
  * does sys_ioctl.
  */
@@ -2602,28 +2677,6 @@ int fd_tty_hung(fd_entry_t *e)
     struct tty *t = fd_tty(e);
 
     return t && e->ofd && !e->ofd->tty_console && tty_desc_hung(t, e->ofd->tty_hangups);
-}
-
-/**
- * TCFLSH on the console or a pty slave: `which` 0 (TCIFLUSH) discards the
- * unread input, 1 (TCOFLUSH) the output, 2 (TCIOFLUSH) both; anything else is
- * -EINVAL. The console writes its output at once, so it has none to discard;
- * a slave's `flush` discards the output its master has not read and tells a
- * master in packet mode of each flush (`TTY_FLUSH_*`), as Linux's
- * tty_perform_flush does through n_tty_flush_buffer and pty_flush_buffer.
- */
-static int32_t tty_flush_at(struct tty *t, uintptr_t which)
-{
-    if (which > 2) {
-        return -EINVAL;
-    }
-    if (which != 1) {
-        tty_flush_input(t);
-    }
-    if (t->flush) {
-        t->flush(t, (which != 1 ? TTY_FLUSH_IN : 0) | (which != 0 ? TTY_FLUSH_OUT : 0));
-    }
-    return 0;
 }
 
 /**
@@ -2809,7 +2862,7 @@ static int32_t tty_session_ioctl(struct tty *t, uint32_t request, uintptr_t arg,
  * without break_ctl. A signal during or at the end of their wait gives
  * EINTR, which no SA_RESTART restarts; a signal in the wait of a termios
  * change gives an EINTR that SA_RESTART restarts. TCFLSH discards the queues
- * (`tty_flush_at`), and TCXONC stops and restarts output or sends VSTOP and
+ * (`tty_tcflush`), and TCXONC stops and restarts output or sends VSTOP and
  * VSTART (`tty_tcflow`).
  * TIOCSWINSZ sends the foreground group SIGWINCH when the size changes
  * (`tty_resize`). The session requests are `tty_session_ioctl`'s.
@@ -2876,19 +2929,17 @@ static int32_t tty_common_ioctl(struct tty *t, uint32_t request, uintptr_t arg,
         return tty_set_termios_at(t, request, arg, opened);
 
     case TCFLSH:
-        return tty_flush_at(t, arg);
+        return arg > 2 ? -EINVAL : tty_tcflush(t, (int)arg);
 
     case TCXONC:
         return arg > TTY_TCION ? -EINVAL : tty_tcflow(t, (int)arg);
 
-    case TIOCGWINSZ:
-        if (!arg) {
-            return -EFAULT;
-        }
-        if (copy_to_user((void __user *)arg, &t->winsize, sizeof(t->winsize)) != 0) {
-            return -EFAULT;
-        }
-        return 0;
+    case TIOCGWINSZ: {
+        struct tty_winsize ws;
+
+        tty_winsize_of(t, &ws);
+        return !arg || copy_to_user((void __user *)arg, &ws, sizeof(ws)) != 0 ? -EFAULT : 0;
+    }
 
     case TIOCSWINSZ:
         return tty_set_winsize(t, arg);
@@ -3070,7 +3121,7 @@ long sys_vhangup(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    if (current_proc->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
+    if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
         return -EPERM;
     }
     t = tty_session_tty((int)current_proc->sid);
@@ -3114,9 +3165,12 @@ long sys_vhangup(isr_params_t *params)
  * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
  * every request but those three go to its own `ioctl` without it, as
  * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE and a Unix
- * socket's interface requests (`ioctl_unlocked`); the type answers the
- * rest of the list itself, if it is a terminal. Every other type's
- * requests run under the big lock.
+ * socket's interface requests (`ioctl_unlocked`). A pseudo-terminal's go
+ * through the whole list, without the big lock where the pair's is enough
+ * (`pty_ioctl`). Those three need no big lock either, nor does a request that
+ * no file system answers on a file or a directory (`fs_ioctl_none`), such as
+ * the TCGETS by which a C library asks of each file it opens whether it is a
+ * terminal. Every other type's requests run under the big lock.
  */
 long sys_ioctl(isr_params_t *params)
 {
@@ -3156,7 +3210,8 @@ static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintpt
 }
 
 /** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
- * `entry`, an open descriptor of the caller's, under the big lock. */
+ * `entry`, an open descriptor of the caller's, under the big lock, but for
+ * those of a pseudo-terminal that need none (`pty_request_free`). */
 static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
     if (fd_tty_hung(entry)) {
@@ -3174,17 +3229,6 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
         }
     }
 
-    if (entry->type == FD_TYPE_SOCKET && entry->sock) {
-        int handled;
-        int32_t r = socket_gettstamp(entry->sock, request, arg, &handled);
-
-        if (!handled) {
-            r = socket_queue_ioctl(entry->sock, request, arg, &handled);
-        }
-        if (handled) {
-            return r;
-        }
-    }
     if ((entry->type == FD_TYPE_SOCKET && entry->sock) || entry->type == FD_TYPE_UNIX) {
         int handled;
         int32_t r = netif_ioctl(
@@ -3232,9 +3276,62 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 }
 
 /**
+ * Whether `request` on an end of a pseudo-terminal needs the pair's lock alone
+ * (pty.h): the settings, the counts of the bytes queued, the flushes, output's
+ * flow and the window size, which Linux serves under the terminal's own locks
+ * too (drivers/tty/tty_ioctl.c, 333-351, 453, 948-961 in 6.18). What the others
+ * reach, the sessions, the foreground groups, the opens and the numbers of
+ * the pairs, is the big lock's.
+ */
+static int pty_request_free(uint32_t request)
+{
+    switch (request) {
+    case TCGETS:
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF:
+    case TCGETA:
+    case TCSETA:
+    case TCSETAW:
+    case TCSETAF:
+    case TCGETS2:
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+    case TCFLSH:
+    case TCXONC:
+    case FIONREAD:
+    case TIOCOUTQ:
+    case TIOCGWINSZ:
+    case TIOCSWINSZ:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/** The requests on `entry`, an end of a pseudo-terminal, as `ioctl_locked`
+ * answers them, under the big lock but for those `pty_request_free` names. */
+static long pty_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg)
+{
+    int big = !pty_request_free(request);
+    long rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = ioctl_locked(entry, request, arg);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
+}
+
+/**
  * The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO on
  * `entry`, whose type's ioctl runs without the big lock
- * (`file_ioctl_unlocked`), in Linux's order: FICLONE and FICLONERANGE,
+ * (`file_ioctl_unlocked`): an end of a pseudo-terminal's are `pty_ioctl`'s,
+ * and any other's go in Linux's order: FICLONE and FICLONERANGE,
  * which `do_vfs_ioctl` answers for a descriptor of any type
  * (fs/ioctl.c); the type's own ioctl; and for a Unix socket a
  * request that ioctl does not answer goes to the interface requests
@@ -3247,6 +3344,9 @@ static long ioctl_unlocked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     int handled = 0;
     long rc;
 
+    if (pty_slave_tty(entry) || pty_master_link(entry)) {
+        return pty_ioctl(entry, request, arg);
+    }
     if (fs_clone_request(request)) {
         bkl_enter();
         rc = fs_clone_ioctl(entry, request, arg, &handled);
@@ -3283,11 +3383,28 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
                      request == FIOCLEX ? FD_FLAG_CLOEXEC : 0);
         return 0;
     }
-    if (request != FIONBIO && file_ioctl_unlocked(entry)) {
+    if (request == FIONBIO) {
+        return fd_ioctl_nbio(entry, arg);
+    }
+    if (file_ioctl_unlocked(entry)) {
         return ioctl_unlocked(entry, request, arg);
     }
+    if (fs_ioctl_none(entry, request)) {
+        return -ENOTTY;
+    }
+    if (fd_net_unlocked(entry)) {
+        int handled;
+
+        rc = socket_gettstamp(entry->sock, request, arg, &handled);
+        if (!handled) {
+            rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        }
+        if (handled) {
+            return rc;
+        }
+    }
     bkl_enter();
-    rc = request == FIONBIO ? fd_ioctl_nbio(entry, arg) : ioctl_locked(entry, request, arg);
+    rc = ioctl_locked(entry, request, arg);
     bkl_exit();
     return rc;
 }
@@ -3340,14 +3457,16 @@ long sys_times(isr_params_t *params)
     } t;
 
     if (SC_ARG(params, 0)) {
+        struct child_usage children;
         uint64_t user;
         uint64_t sys;
 
         proc_cpu_time(current_proc, &user, &sys);
+        proc_children_usage(current_proc->tg, &children);
         t.tms_utime = (long)TICKS_TO_CLOCK(user);
         t.tms_stime = (long)TICKS_TO_CLOCK(sys);
-        t.tms_cutime = (long)TICKS_TO_CLOCK(current_proc->tg->cutime);
-        t.tms_cstime = (long)TICKS_TO_CLOCK(current_proc->tg->cstime);
+        t.tms_cutime = (long)TICKS_TO_CLOCK(children.utime);
+        t.tms_cstime = (long)TICKS_TO_CLOCK(children.stime);
         if (copy_to_user((void __user *)SC_ARG(params, 0), &t, sizeof(t)) != 0) {
             return -EFAULT;
         }
@@ -3390,17 +3509,9 @@ long sys_sysinfo(isr_params_t *params)
     uint32_t avg[3];
     struct swap_counts swap;
     uint64_t ram, bytes;
-    int n = 0;
 
     if (!SC_ARG(params, 0)) {
         return -EFAULT;
-    }
-    {
-        const process_t *p;
-
-        for (p = proc_list; p; p = p->next) {
-            n++;
-        }
     }
     k_memset(&u, 0, sizeof(u));
     u.si.uptime = (long)tick_div(tick_count(), TICK_HZ, NULL);
@@ -3421,7 +3532,7 @@ long sys_sysinfo(isr_params_t *params)
     u.si.bufferram = (unsigned long)((uint64_t)bcache_resident() * (PAGE_SIZE / u.si.mem_unit));
     u.si.totalswap = (unsigned long)(swap.total * (PAGE_SIZE / u.si.mem_unit));
     u.si.freeswap = (unsigned long)(swap.free * (PAGE_SIZE / u.si.mem_unit));
-    u.si.procs = (uint16_t)n;
+    u.si.procs = (uint16_t)proc_records();
     u.si.pad = 0;
     u.si.totalhigh = 0;
     u.si.freehigh = 0;
@@ -3438,7 +3549,7 @@ long sys_sysinfo(isr_params_t *params)
  * The address, its argument, becomes `clear_child_tid`, which the thread's
  * end clears and wakes as a futex when another process shares the address
  * space (`proc_thread_gone`). The id is the thread's, as the caller's pid
- * namespace sees it (`pid_seen`).
+ * namespace sees it (`pid_seen_of`).
  */
 long sys_set_tid_address(isr_params_t *params)
 {
@@ -3446,7 +3557,7 @@ long sys_set_tid_address(isr_params_t *params)
         return -ESRCH;
     }
     current_proc->clear_child_tid = SC_ARG(params, 0);
-    return (int32_t)pid_seen(current_proc->pid);
+    return (int32_t)pid_seen_of(current_proc);
 }
 
 /*
@@ -3992,37 +4103,38 @@ static int syscall_refused_wait(process_t *p, long ret)
 
 void syscall_loop_drain(void)
 {
-    if (!ip_loop_pending()) {
-        return;
-    }
-    if (bkl_held()) {
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-    } else {
-        bkl_enter();
-        ip_loop_drain_from(IP_LOOP_FROM_CALL);
-        bkl_exit();
+    if (ip_loop_pending()) {
+        (void)ip_loop_drain_from(IP_LOOP_FROM_CALL);
     }
 }
 
 /**
- * Mark the calls that read real time or a clock since boot to run without
- * the big lock, native and i386, as Linux reads its timekeeper under a
- * sequence count alone: clock_gettime and clock_gettime64, gettimeofday
- * and time read clock.c's clocks, each under that clock's own lock or
- * sequence count, and take the big lock only for a CPU clock
- * (`clock_get`); gettimeofday reads the time zone without a lock, as
- * Linux's does. A reading that falls back from the vDSO to the HPET is an
- * exit to the hypervisor of some microseconds, which no other processor's
- * call then waits for. The i386 forms with their own timespec and timeval
- * are marked as their table is filled (`ia32_syscall_init`).
+ * Mark the calls that read real time or a clock since boot, that sleep on one
+ * and that set or ask a timer descriptor of one, to run without the big
+ * lock, native and i386, as Linux reads its timekeeper under a sequence count
+ * alone:
+ * clock_gettime and clock_gettime64, gettimeofday and time read clock.c's
+ * clocks, each under that clock's own lock or sequence count, and take the big
+ * lock only for a CPU clock (`clock_get`); gettimeofday reads the time zone
+ * without a lock, as Linux's does. A reading that falls back from the vDSO to
+ * the HPET is an exit to the hypervisor of some microseconds, which no other
+ * processor's call then waits for. nanosleep and clock_nanosleep sleep on those
+ * clocks, and the thread's wait is under its own lock and the signal
+ * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
+ * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
+ * waiting for the big lock; a sleep on a CPU clock takes it
+ * (`clock_nanosleep_cpu`). timerfd_settime and timerfd_gettime hold the
+ * descriptor and take the timers' lock (io/timerfd.c), as Linux's take the
+ * timer's wait-queue lock (fs/timerfd.c). The i386 forms with their own
+ * timespec and timeval are marked as their table is filled
+ * (`ia32_syscall_init`).
  */
 static void syscall_clock_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_clock_gettime,
-        sys_clock_gettime64,
-        sys_gettimeofday,
-        sys_time,
+        sys_clock_gettime,     sys_clock_gettime64,   sys_gettimeofday,    sys_time,
+        sys_nanosleep,         sys_clock_nanosleep,   sys_timerfd_settime, sys_timerfd_gettime,
+        sys_timerfd_settime64, sys_timerfd_gettime64,
     };
     uint32_t i;
 
@@ -4036,16 +4148,29 @@ static void syscall_clock_unlock(void)
  * Mark the calls that touch only what has a lock of its own or belongs to
  * the calling thread to run without the big lock, native and i386: getrandom
  * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, eventfd and eventfd2 fill a description of
- * their own in a slot of the descriptor table, and prctl takes the big lock
- * itself for the options that change more than the thread (`sys_prctl`). A
- * program's threads make hundreds of these as they start, and on Linux none
- * of them waits for another processor's call.
+ * under the working directory's, and prctl takes the big lock itself for the
+ * options that change more than the thread (`sys_prctl`). The others make or
+ * copy a descriptor. Each fills a record and a description of its own in a
+ * slot it reserved under the descriptor table's lock: eventfd, epoll_create
+ * and signalfd nothing more, pipe on the list of pipes and inotify_init on
+ * that of the instances under the list's lock, which inotify_rm_watch takes
+ * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
+ * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
+ * (`dup_big`). A program's threads make hundreds of these calls as
+ * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getrandom, sys_getcwd, sys_eventfd, sys_eventfd2, sys_prctl,
+        sys_getrandom,     sys_getcwd,
+        sys_prctl,         sys_eventfd,
+        sys_eventfd2,      sys_epoll_create,
+        sys_epoll_create1, sys_pipe,
+        sys_pipe2,         sys_signalfd,
+        sys_signalfd4,     sys_inotify_init,
+        sys_inotify_init1, sys_inotify_rm_watch,
+        sys_pidfd_open,    sys_dup,
+        sys_dup2,          sys_dup3,
     };
     uint32_t i;
 
@@ -4084,7 +4209,8 @@ static void syscall_mm_unlock(void)
  * Mark the calls that read the caller's own identity to run without the big
  * lock, native and i386, as Linux's read the task's own fields and its
  * credentials under RCU: getpid, gettid, getppid and getpgrp read the
- * thread's record; getuid, geteuid, getgid, getegid, getresuid, getresgid
+ * thread's record, and set_tid_address writes a word of it that the thread
+ * alone reads; getuid, geteuid, getgid, getegid, getresuid, getresgid
  * and getgroups its credentials, which only the thread itself changes
  * (`sys_setuid` and the rest change `current_proc` alone); getpgid and
  * getsid the caller's group or session for a pid of 0. Each word is read
@@ -4102,9 +4228,9 @@ static void syscall_mm_unlock(void)
 static void syscall_ids_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp, sys_getpgid,
-        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,  sys_getegid,
-        sys_getresuid, sys_getresgid, sys_getgroups,
+        sys_getpid,    sys_gettid,    sys_getppid,   sys_getpgrp,         sys_getpgid,
+        sys_getsid,    sys_getuid,    sys_geteuid,   sys_getgid,          sys_getegid,
+        sys_getresuid, sys_getresgid, sys_getgroups, sys_set_tid_address,
     };
     uint32_t i;
 
@@ -4119,9 +4245,9 @@ static void syscall_ids_unlock(void)
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
  * spinlock, and the PI operations take the big lock themselves before a
- * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list keeps the
- * big lock, since it looks another thread up. The i386 forms with their own
- * timespec are marked as their tables are filled (`arch_syscall_init`,
+ * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list, which reads
+ * another thread's record under RCU, is not marked. The i386 forms with their
+ * own timespec are marked as their tables are filled (`arch_syscall_init`,
  * `ia32_syscall_init`).
  */
 static void syscall_futex_unlock(void)
@@ -4318,8 +4444,10 @@ static void _syscall_handler(isr_params_t *params)
  * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
- * and readv and writev for a pipe end or Unix socket (`vec_call_lock`),
- * or for a file or directory of a type that sets `reads_unlocked`
+ * and readv and writev for a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
+ * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
+ * file or directory of a type that sets `reads_unlocked`
  * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
  * fstat admits (`stat_at_unlocked`), and
@@ -4327,10 +4455,11 @@ static void _syscall_handler(isr_params_t *params)
  * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
  * name cache finishes (`access_unlocked`), and readlink and readlinkat
  * read a link it finds (`readlink_unlocked`), each taking the big lock for
- * anything else; poll and
- * ppoll scan their descriptors the same way and sleep without it, taking it
- * for the signal state when the thread is marked for a signal or the call
- * changes its mask (`poll_signal_pending`, `poll_mask_set`); flock and
+ * anything else; poll, ppoll,
+ * select and pselect6 scan their descriptors the same way and sleep without
+ * it, taking it for the signal state when the thread is marked for a signal
+ * or the call's mask blocks one that waits for another thread
+ * (`poll_signal_pending`, `poll_mask_change`); flock and
  * fcntl's lock commands take the advisory locks' own lock (fs/lock.c), and
  * the big lock only for a file keyed by its node (`fd_locks_by_node`), and
  * fcntl takes it for the commands `fcntl_big` names; lseek and _llseek
@@ -4360,7 +4489,7 @@ static void unlock_file_calls(void)
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
         sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
         sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
-        sys_rename,    sys_renameat,  sys_renameat2,
+        sys_rename,    sys_renameat,  sys_renameat2, sys_select,     sys__newselect, sys_pselect6,
     };
     uint32_t i;
 
@@ -4421,19 +4550,17 @@ static void syscall_socket_unlock(void)
 }
 
 /**
- * Mark the calls that send a signal to one process or thread to run without
- * the big lock, native and i386, as Linux 6.12's kill_proc_info and
- * do_send_specific find the target under RCU and post under its siglock:
- * kill of one process, tkill, tgkill, rt_sigqueueinfo and
- * rt_tgsigqueueinfo find the target with a reference (`get_process_ref`)
- * and post under the list lock as a reader and `sig_lock`
+ * Mark the calls that send a signal to one process or thread to run without the
+ * big lock, native and i386, as Linux 6.12's kill_proc_info and
+ * do_send_specific find the target under RCU and post under its siglock: kill
+ * of one process, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo find the
+ * target with a reference (`get_process_ref`) and post under `sig_lock`
  * (`sig_hold_take`, syscall_proc.c). Each takes the big lock itself for a
- * caller or a target outside the first PID and user namespaces, whose
- * numbers it guards (`ids_lock`, `sig_target_get`), for kill of a process
- * group or of every process, which walks the list (`kill_many`), and for a
- * stop signal, SIGCONT and a SIGKILL to an init, whose job control reaches
- * what the big lock covers (`sig_post_needs_bkl`). The i386 queueing calls
- * call the native ones.
+ * caller or a target outside the first PID and user namespaces, whose numbers
+ * it guards (`ids_lock`, `sig_target_get`), for kill of a process group or of
+ * every process, which walks the list (`kill_many`), and for a stop signal,
+ * SIGCONT and a SIGKILL to an init, whose job control reaches what the big lock
+ * covers (`sig_post_needs_bkl`). The i386 queueing calls call the native ones.
  */
 static void syscall_signal_unlock(void)
 {
@@ -4469,11 +4596,17 @@ void init_syscall(void)
     /* The calls that take no lock but the scheduler's. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
-    /* getrusage takes the big lock itself for any target but the thread. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
-    /* The waits look under the list lock and the signal state's, and take
-     * the big lock themselves for an end they take (`wait_find`). */
+    /* An end takes the big lock in the parts that need it
+     * (`proc_exit_cleanup`). */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_exit);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit_group);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_exit_group);
+    /* The waits look, and reap, under the list lock and the signal state's,
+     * and take the big lock themselves for a signal they judge
+     * (`wait_find`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_wait4);
     syscall_unlock(SYSCALL_ABI_IA32, sys_wait4);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitid);

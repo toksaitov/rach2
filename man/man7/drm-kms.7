@@ -127,9 +127,7 @@ CRTC; without it such a commit is
 .Er EINVAL .
 .It Dv DRM_MODE_ATOMIC_NONBLOCK
 Return before the new state reaches the screen.
-A commit whose in-fences have not signalled is finished by the kernel's
-.Ql kdrm
-thread once they have.
+A commit whose in-fences have not signalled is finished by a thread of the kernel once they have.
 .It Dv DRM_MODE_PAGE_FLIP_EVENT
 Queue a
 .Dv DRM_EVENT_FLIP_COMPLETE
@@ -211,7 +209,11 @@ The interrupt is on while a wait or a queued event holds it, and goes off at
 the first vblank five seconds after the last holder lets go, as Linux's
 default
 .Ql vblankoffdelay
-does; the count does not move while it is off.
+does.
+On i915, which can tell afterwards how many vblanks passed and when, it goes
+off at the first vblank that comes with no holder, as on Linux.
+Such a CRTC's count takes in the vblanks that passed while the interrupt was
+off when it comes on again; any other CRTC's count does not move.
 A CRTC that comes on adds one to its count.
 .Pp
 Each call takes a CRTC that is on, and is

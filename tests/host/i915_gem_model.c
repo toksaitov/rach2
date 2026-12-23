@@ -965,7 +965,8 @@ void filemap_pin_dirty(struct vm_file *f, uint32_t pgoff, uintptr_t phys)
 /* ---- processes, descriptors, clocks and waits ---- */
 
 struct percpu cpu_table[NR_CPUS];
-static process_t self;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
 static fd_table_t table;
 static fd_entry_t slots[64];
 static struct open_file descriptions[64];

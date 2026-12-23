@@ -397,6 +397,18 @@ void bkl_exit(void)
     }
 }
 
+/** 0: no other processor waits for the big lock here. */
+int bkl_pause(void)
+{
+    return 0;
+}
+
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
+{
+    (void)depth;
+}
+
 /** No hold of the big lock is measured here, so no scope is named. */
 const char *bkl_mem_scope(int kind, const char *site)
 {
@@ -466,6 +478,14 @@ void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
     (void)dir;
     (void)va;
     (void)phys;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */
@@ -710,12 +730,6 @@ void mm_put(struct mm *mm)
 }
 
 /** Nothing, as `mm_get`. */
-void mm_put_async(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Nothing, as `mm_get`. */
 void mm_hold(struct mm *mm)
 {
     (void)mm;
@@ -910,7 +924,8 @@ void mem_uncharge(int id, uint32_t pages)
 
 static struct mm mm_a, mm_b;
 static page_dir_t dir_a, dir_b;
-static process_t proc_a, proc_b;
+static struct cred proc_a_cred, proc_b_cred;
+static process_t proc_a = {.cred = &proc_a_cred}, proc_b = {.cred = &proc_b_cred};
 static struct k_sigaction acts[KSIG_MAX + 1];
 
 /** The host address of the physical address `phys`, NULL past the frames. */

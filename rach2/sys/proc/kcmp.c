@@ -72,16 +72,13 @@ static long kcmp_ptr(const void *v1, const void *v2, int type)
  * PTRACE_MODE_READ_REALCREDS: its own thread group, a caller holding
  * CAP_SYS_PTRACE, or a caller whose real user and group IDs are each of
  * `t`'s three, with `t` dumpable and permitted no capability the caller's
- * permitted set lacks (`proc_caps_cover`). */
+ * permitted set lacks (`proc_cred_covers`). */
 static int may_inspect(const process_t *t)
 {
     if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
         return 1;
     }
-    return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
-           current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+    return proc_cred_covers(t, 0) && proc_dumpable(t);
 }
 
 /** The open file of descriptor `idx` of `t`, or NULL for none, copied
@@ -90,7 +87,7 @@ static const struct open_file *file_of(const process_t *t, uintptr_t idx)
 {
     fd_entry_t e;
 
-    if (idx > 0x7FFFFFFFu || fd_peek(t->fds, (int)idx, &e, 0) != 0) {
+    if (idx > 0x7FFFFFFFu || fd_peek(t, (int)idx, &e, 0) != 0) {
         return NULL;
     }
     return e.ofd;
@@ -116,7 +113,7 @@ static long kcmp_epoll_target(const process_t *t1, const process_t *t2, uintptr_
     if (!f1) {
         return -EBADF;
     }
-    if (slot.efd > 0x7FFFFFFFu || fd_peek_hold(t2->fds, (int)slot.efd, &ep) != 0) {
+    if (slot.efd > 0x7FFFFFFFu || fd_peek_hold(t2, (int)slot.efd, &ep) != 0) {
         return -EBADF;
     }
     rc = epoll_target(&ep, (int)slot.tfd, slot.toff, &target);
@@ -127,18 +124,13 @@ static long kcmp_epoll_target(const process_t *t1, const process_t *t2, uintptr_
     return kcmp_ptr(f1, target, KCMP_FILE);
 }
 
-long sys_kcmp(isr_params_t *params)
+/** `sys_kcmp` of the threads `t1` and `t2`, which the caller holds, by the
+ * call's `type` and its two indexes. */
+static long kcmp_tasks(const process_t *t1, const process_t *t2, int type, uintptr_t idx1,
+                       uintptr_t idx2)
 {
-    process_t *t1 = proc_named((uint32_t)(int32_t)SC_ARG(params, 0));
-    process_t *t2 = proc_named((uint32_t)(int32_t)SC_ARG(params, 1));
-    int type = (int)SC_ARG(params, 2);
-    uintptr_t idx1 = (uintptr_t)SC_ARG(params, 3);
-    uintptr_t idx2 = (uintptr_t)SC_ARG(params, 4);
     const struct open_file *f1, *f2;
 
-    if (!t1 || !t2) {
-        return -ESRCH;
-    }
     if (!may_inspect(t1) || !may_inspect(t2)) {
         return -EPERM;
     }
@@ -172,4 +164,19 @@ long sys_kcmp(isr_params_t *params)
     default:
         return -EINVAL;
     }
+}
+
+long sys_kcmp(isr_params_t *params)
+{
+    process_t *t1 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 0));
+    process_t *t2 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 1));
+    long rc = -ESRCH;
+
+    if (t1 && t2) {
+        rc = kcmp_tasks(t1, t2, (int)SC_ARG(params, 2), (uintptr_t)SC_ARG(params, 3),
+                        (uintptr_t)SC_ARG(params, 4));
+    }
+    proc_ref_put(t1);
+    proc_ref_put(t2);
+    return rc;
 }

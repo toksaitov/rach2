@@ -16,6 +16,7 @@
 
 #include "../lib/kint.h"
 
+struct fs_struct;
 struct process;
 struct vfs_mount;
 struct vfs_ref;
@@ -106,21 +107,69 @@ int path_buf_start(const char *path, struct vfs_ref *start, const char **rest);
 /** Give back a page `path_buf_get` returned; NULL is ignored. */
 void path_buf_put(char *buf);
 
-/** The working directory's absolute, canonical path, for a caller that
- * holds the big lock, under which it changes. */
+/** The working directory's absolute, canonical path in `fs`, for a caller
+ * that holds the big lock, under which it changes, and shares `fs` or holds
+ * it (`proc_fs_hold`). */
+const char *fs_cwd(const struct fs_struct *fs);
+
+/** `fs_cwd` of the calling thread, or of one that a fork builds. */
 const char *proc_cwd(const struct process *p);
 
 /** Copy the working directory's path into `out`, a path page, under the
  * lock of `p`'s `fs_struct`, for a caller without the big lock. */
 void proc_cwd_read(const struct process *p, char *out);
 
+struct vfs_ref;
 /**
- * Make `path` the working directory's path: 0, `-ENAMETOOLONG` past
+ * The root directory of `p`, any thread, or its working directory with
+ * `root` 0, into `*out`, read under the locks of its record (`task_lock`)
+ * and of its `fs_struct`: 0, with a NULL mount for the root of the mount
+ * table and for a working directory with a path alone; or -ENOENT for a
+ * thread that has none any more. Nothing is held, and the end of `p` lets
+ * go of both directories without the big lock, so the node is only compared;
+ * the mount stays while the caller, which holds the big lock, does not sleep.
+ */
+int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
+
+/** Copy the path the root of `p`, any thread, had at its chroot
+ * (`vfs_root_name`) into `buf`, of `cap` bytes, read under the same locks: 0,
+ * or -ENOENT when none is kept, it does not fit, or the thread has no root
+ * any more. */
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
+
+/**
+ * `proc_dir_of` with a hold on the node and a count on the mount, taken under
+ * the two locks, as Linux's get_task_root and get_task_pwd take a reference
+ * to the path (fs/proc/base.c). The caller gives a pair whose mount is not
+ * NULL back with `vfs_desc_close`, and holds the big lock, under which the
+ * types that do not set `reads_unlocked` count their nodes' holds.
+ */
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out);
+
+/** Whether the node `node` of the file system of `mnt` is a process's working
+ * directory, or its root when `root`, through any mount of that file system,
+ * a bind or a mount namespace's copy among them. */
+int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root);
+
+/** Copy the path of the working directory of `p`, any thread, into `buf`,
+ * as far as `cap` bytes allow and with no NUL: the bytes copied, or
+ * -ENOENT. */
+int proc_cwd_of(const struct process *p, char *buf, int cap);
+
+/** The file-creation mask of `p`, any thread, or -1 when it has none. */
+int proc_umask_of(const struct process *p);
+
+/**
+ * Make `path` the working directory's path in `fs`, which the caller shares
+ * or holds (`proc_fs_hold`): 0, `-ENAMETOOLONG` past
  * `VFS_PATH_MAX`, or `-ENOMEM`, when the old path is kept. `path` may be the
  * current one. A caller that changes the directory too brackets both with
  * the walk sequence and the record's count (`vfs_dirs_change`), so that a
  * walk without the big lock never takes the new path with the old directory.
  */
+int fs_cwd_set(struct fs_struct *fs, const char *path);
+
+/** `fs_cwd_set` of the calling thread, or of one that a fork builds. */
 int proc_cwd_set(struct process *p, const char *path);
 
 /** Give `to` the working directory path of `from`, for fork: 0 or

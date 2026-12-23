@@ -353,16 +353,15 @@ static uint64_t poll_slack(int64_t left)
 /**
  * Arm the current thread's timer for the end of `d`, its slack later
  * (`poll_slack`), and return 1; or return 0 for a deadline without a time
- * the timer can hold, which its tick alone ends. The interrupt between
- * ticks (`timer_hr_pass`) then wakes the sleeping thread at that time
- * (`wakeup_ns`), or the tick does at the deadline's tick, which can come
- * before the slack is over; both make the pass `timer_wake_pass`, which
- * calls `proc_wake_sleepers`. The hrtimer of Linux's poll_schedule_timeout
- * and ep_poll wakes theirs within a range, from the deadline to the slack
- * later (`schedule_hrtimeout_range`). The slack is counted from the time
- * left now, as Linux counts it once a wait. Each sleep sets its tick
- * (`poll_sleep`), which a signal's wake clears and the timer needs; the
- * caller ends the timed wait with `proc_wait_set(0, 0, 0, 0)`.
+ * the timer can hold, which its tick alone ends. The thread's timer wakes it
+ * at that time (`wakeup_ns`) at the latest, or at an earlier interrupt of its
+ * processor's timer from the deadline's tick on (`proc_timer_update`), as the
+ * hrtimer of Linux's poll_schedule_timeout and ep_poll wakes theirs within a
+ * range, from the deadline to the slack later (`schedule_hrtimeout_range`).
+ * The slack is counted from the time left now, as Linux counts it once a
+ * wait. Each sleep sets its tick (`poll_sleep`), which a signal's wake clears
+ * and the timer needs; the caller ends the timed wait with
+ * `proc_wait_set(0, 0, 0, 0)`.
  */
 static int poll_arm(const struct poll_deadline *d)
 {
@@ -389,11 +388,10 @@ static int poll_arm(const struct poll_deadline *d)
  * makes, before it reads either flag: a wake or a post after that read finds
  * it blocked and makes it ready (`sig_wake`), so `schedule` keeps it
  * running or returns. The caller scans again and judges the signal. A finite
- * timeout sets the timer wake, `wakeup_tick`, which `proc_wake_sleepers`
- * acts on at the deadline tick, and with it the time `poll_arm` set, which
- * the interrupt between ticks acts on: with another process runnable,
- * schedule() does not return here on its own. A computed tick of 0 is
- * stored as 1, since 0 means not sleeping. A thread still blocked when
+ * timeout sets the timer wake, `wakeup_tick`, for which and for the time
+ * `poll_arm` set the switch away starts the thread's timer, since with another
+ * process runnable schedule() does not return here on its own. A computed tick
+ * of 0 is stored as 1, since 0 means not sleeping. A thread still blocked when
  * schedule() returns, which nothing woke and nothing else could run, idles
  * until the next interrupt, still on every queue so a waker can find it.
  * The timer wake is cleared on the way out, so that a wait inside the next
@@ -867,18 +865,33 @@ long sys_poll(struct isr_params *params)
 }
 
 /**
+ * Make `mask` the current thread's blocked mask, as rt_sigprocmask does:
+ * under the signal state's lock alone where that can make the change
+ * (`signal_change_blocked_unlocked`), as Linux's set_user_sigmask takes only
+ * sighand->siglock (kernel/signal.c:3294-3308, 3355-3371 of 6.18), and under
+ * the big lock where a signal of the process that the mask blocks must be
+ * left to another thread (`signal_set_blocked`).
+ */
+static void poll_mask_change(uint64_t mask)
+{
+    if (!bkl_held() && signal_change_blocked_unlocked(KSIG_SETMASK, mask)) {
+        return;
+    }
+    bkl_enter();
+    signal_set_blocked(mask);
+    bkl_exit();
+}
+
+/**
  * The mask it replaces becomes the thread's saved mask: `deliver_signals`
  * puts it back after the handler a signal runs for this wait, or at once
  * when none runs, and a wait that did not end for a signal puts it back
- * through `poll_mask_done`. Both masks are set through `signal_set_blocked`,
- * which leaves a signal of the process that a mask blocks to another thread,
- * under the big lock, which the signal state needs and ppoll, which runs
- * without it, takes for the change.
+ * through `poll_mask_done`. Both masks are set by `poll_mask_change`; the
+ * saved one belongs to the thread, which alone reads and writes it.
  */
 int32_t poll_mask_set(uintptr_t umask, uint32_t size)
 {
     uint64_t mask;
-    int big;
 
     if (!umask) {
         return 0;
@@ -889,33 +902,18 @@ int32_t poll_mask_set(uintptr_t umask, uint32_t size)
     if (copy_from_user(&mask, (const void __user *)umask, sizeof(mask)) != 0) {
         return -EFAULT;
     }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    current_proc->saved_sigmask = current_proc->sig_blocked;
+    current_proc->saved_sigmask = signal_blocked_now();
     current_proc->sigmask_saved = 1;
     proc_work_set(current_proc, WORK_SIGNAL);
-    signal_set_blocked(mask);
-    if (big) {
-        bkl_exit();
-    }
+    poll_mask_change(mask);
     return 0;
 }
 
 int32_t poll_mask_done(int32_t ret)
 {
     if (current_proc->sigmask_saved && ret != -EINTR) {
-        int big = !bkl_held();
-
-        if (big) {
-            bkl_enter();
-        }
         current_proc->sigmask_saved = 0;
-        signal_set_blocked(current_proc->saved_sigmask);
-        if (big) {
-            bkl_exit();
-        }
+        poll_mask_change(current_proc->saved_sigmask);
     }
     return ret;
 }

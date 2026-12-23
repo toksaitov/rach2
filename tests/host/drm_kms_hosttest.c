@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  *
  * The fake driver has two CRTCs: the first with a primary plane of three
  * formats and two modifiers, a cursor plane and a gamma table of 256
@@ -573,7 +574,7 @@ static void row_framebuffers(void)
     drm_gem_handle_delete(&fa, r2.handles[0]);
     k_memset(&r2, 0, sizeof(r2));
     r2.fb_id = fb_other;
-    kms_self.euid = 1000;
+    kms_cred.euid = 1000;
     CHECK(drm_mode_getfb2_ioctl(&dev, &r2, &fc) == 0 && r2.modifier[0] == MOD_X_TILED &&
               r2.handles[0] == 0 && r2.pitches[0] == 1366 * 4,
           "GETFB2 for another user: the modifier, no handle");
@@ -582,7 +583,7 @@ static void row_framebuffers(void)
     CHECK(drm_mode_getfb(&dev, &old, &fc) == 0 && old.handle == 0 && old.bpp == 32 &&
               old.depth == 24 && old.pitch == 1366 * 4,
           "GETFB for another user: no handle");
-    kms_self.euid = 0;
+    kms_cred.euid = 0;
     CHECK(drm_mode_getfb(&dev, &old, &fc) == 0 && old.handle != 0, "GETFB for root: a handle");
     drm_gem_handle_delete(&fc, old.handle);
     CHECK(rmfb(&fc, fb_main) == -ENOENT, "RMFB by another file: ENOENT");

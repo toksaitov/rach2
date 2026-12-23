@@ -625,8 +625,7 @@ static uint32_t mc_high_delay(uint32_t pages)
     if (!ids) {
         return 0;
     }
-    group = cgroup_member(current_proc);
-    cgroup_get(group);
+    group = cgroup_member_get(current_proc);
     m = rec_of(group);
     for (;;) {
         if (signal_kill_pending()) {
@@ -696,19 +695,22 @@ static void memory_fork(struct cgroup *group, struct process *child)
 }
 
 /** Have each thread of `thread`'s process that moved to `to` charge its
- * record from now on. The caller holds the big lock, and its references on
- * the group they left until this returns. */
+ * record from now on. The caller holds its references on the group they left
+ * until this returns. */
 static void memory_attach(struct cgroup *from, struct cgroup *to, struct process *thread)
 {
     uint32_t flags = spin_lock_irqsave(&memcg_lock);
     struct process *p;
 
     (void)from;
-    for (p = thread->tg->threads; p; p = p->group_link.next) {
+    rcu_read_lock();
+    tgroup_for_each(p, thread->tg)
+    {
         if (cgroup_member(p) == to) {
             p->memcg = rec_of(to);
         }
     }
+    rcu_read_unlock();
     spin_unlock_irqrestore(&memcg_lock, flags);
 }
 

@@ -21,6 +21,7 @@
 #include "../irq.h"
 #include "../rtc.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../proc/ns.h"
 #include "../proc/wait_queue.h"
@@ -108,11 +109,11 @@ static int sysv_in_group(uint32_t gid)
 {
     uint32_t i;
 
-    if (gid == current_proc->egid) {
+    if (gid == current_proc->cred->egid) {
         return 1;
     }
-    for (i = 0; i < current_proc->ngroups; i++) {
-        if (current_proc->groups[i] == gid) {
+    for (i = 0; i < current_proc->cred->ngroups; i++) {
+        if (current_proc->cred->groups[i] == gid) {
             return 1;
         }
     }
@@ -130,7 +131,7 @@ static int sysv_may(const struct sysv_perm *p, uint32_t flag)
     uint32_t want = (flag >> 6 | flag >> 3 | flag) & 7u;
     uint32_t bits = p->mode;
 
-    if (current_proc->euid == p->uid || current_proc->euid == p->cuid) {
+    if (current_proc->cred->euid == p->uid || current_proc->cred->euid == p->cuid) {
         bits >>= 6;
     } else if (sysv_in_group(p->gid) || sysv_in_group(p->cgid)) {
         bits >>= 3;
@@ -142,7 +143,7 @@ static int sysv_may(const struct sysv_perm *p, uint32_t flag)
  * remove it. */
 static int sysv_owner(const struct sysv_perm *p)
 {
-    return current_proc->euid == p->uid || current_proc->euid == p->cuid ||
+    return current_proc->cred->euid == p->uid || current_proc->cred->euid == p->cuid ||
            proc_privileged(current_proc);
 }
 
@@ -199,8 +200,8 @@ static int32_t sysv_enter(int kind, struct sysv_perm *p, int32_t key, uint32_t f
         return -ENOSPC;
     }
     p->key = key;
-    p->uid = p->cuid = current_proc->euid;
-    p->gid = p->cgid = current_proc->egid;
+    p->uid = p->cuid = current_proc->cred->euid;
+    p->gid = p->cgid = current_proc->cred->egid;
     p->mode = flag & 0777u;
     p->seq = seqs[kind]++ % (0x7FFFFFFFu / SYSV_SEQ);
     p->place = i;
@@ -1025,6 +1026,7 @@ static struct sem_undo *sem_undo_of(struct sem_set *set)
         return NULL;
     }
     u->tg = current_proc->tg;
+    u->tg->sem_undo = 1;
     u->semid = id;
     u->nsems = set->nsems;
     u->next = undos;
@@ -1517,6 +1519,10 @@ void sysv_exit(struct tgroup *tg)
 {
     struct sem_undo **link = &undos;
 
+    if (!tg->sem_undo) {
+        return;
+    }
+    bkl_enter();
     while (*link) {
         struct sem_undo *u = *link;
         struct sem_set *set;
@@ -1541,6 +1547,7 @@ void sysv_exit(struct tgroup *tg)
         kfree(u->adj);
         kfree(u);
     }
+    bkl_exit();
 }
 
 /* ------------------------------------------------------------------ */

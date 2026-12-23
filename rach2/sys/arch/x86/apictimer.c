@@ -39,13 +39,12 @@
  * arithmetic divides a second by. */
 static uint32_t tick_hz = TICK_HZ;
 
-/* The one-shot timer keeps the next scheduler tick and the earliest event
- * on one vector. Its entry serves both when they coincide. Tick phase moves
- * by whole periods, including across idle, and an early event takes no
- * future tick. Each processor changes only its own state with IRQs off. */
+/* The one-shot timer keeps the next scheduler tick, the end of the running
+ * thread's slice and the first timer of the processor's tree on one vector.
+ * Its entry serves those that coincide. Tick phase moves by whole periods,
+ * including across idle, and an early interrupt takes no future tick. Each
+ * processor changes only its own state with IRQs off. */
 struct hr_state {
-    int64_t want;       /* the earliest time asked for and not yet served, in
-                         * nanoseconds since boot, or 0 for none */
     int64_t slice;      /* when the running thread's slice ends
                          * (`timer_slice_at`), or 0; none while idle */
     int64_t queue;      /* the time of the first timer in the processor's tree
@@ -54,18 +53,14 @@ struct hr_state {
     int64_t tick;       /* with `oneshot`, the time of the next tick */
     int64_t due;        /* the time the last tick the clock passed was due,
                          * as the tick being taken found it, or 0 */
-    uint64_t want_tick; /* whole-tick tag of want, zero for a direct time */
-    uint64_t held_tick; /* the corresponding tag of held */
     int64_t programmed; /* device expiry, 0 when stopped, -1 before one-shot */
     uint8_t oneshot;    /* the timer is one-shot */
     uint8_t idle;       /* the scheduler tick is stopped during an idle wait */
-    uint8_t queue_held; /* `queue` was set while `hold` kept the device
-                         * unprogrammed */
+    uint8_t hold;       /* a pass is under way that programs the device at its
+                         * end (`hr_release`): a time given only sets `held` */
+    uint8_t held;       /* a time was given during it */
     uint8_t lvt;        /* with `oneshot`, the vector its entry was last
                          * written with, 0 before the first */
-    uint32_t hold;      /* the passes under way (`timer_wake_hold`): while
-                         * nonzero, a time asked for only lowers `held` */
-    int64_t held;       /* the earliest time asked for while held, 0 for none */
     int64_t entered;    /* with `oneshot`, when the timer's interrupt under
                          * way came (`apic_hr_entry`), 0 outside one */
     uint32_t late;      /* the timer's interrupts in a row that ended past
@@ -81,8 +76,8 @@ struct hr_state {
 #define HR_SLACK_NS 62500u
 
 /* The ticks a processor may fall behind and keep its tick's phase; past
- * them, as after a virtual machine stood still, its tick starts again a
- * common tick edge. */
+ * them, as after a virtual machine stood still, its tick starts again at the
+ * next (`hr_next_tick`). */
 #define HR_BEHIND_MAX (TICK_HZ * 4u)
 
 /* The timer's interrupts in a row that end past the next expiry before
@@ -235,21 +230,19 @@ void apic_timer_start(uint32_t counts, uint32_t hz)
     c->idle = 0;
     c->due = 0;
     c->lvt = 0;
-    c->want = 0;
-    c->want_tick = 0;
-    c->held_tick = 0;
     c->slice = 0;
     c->programmed = -1;
     lapic_timer_set(APIC_TIMER_VECTOR, 1, 0, counts);
 }
 
-/** Return the first monotonic scheduler edge strictly after `now`,
- * a nonnegative nanosecond time. Every CPU uses this common tick phase. */
+/** Return this processor's first tick strictly after `now`, a nonnegative
+ * nanosecond time: a common edge of the monotonic clock's ticks and the
+ * processor's own `TIMER_TICK_SKEW` past it. */
 static int64_t hr_next_tick(int64_t now)
 {
     uint64_t rem;
 
-    (void)tick_div64((uint64_t)now, TICK_NS, &rem);
+    (void)tick_div64((uint64_t)now + TICK_NS - TIMER_TICK_SKEW(arch_cpu_id()), TICK_NS, &rem);
     return now + TICK_NS - (int64_t)rem;
 }
 
@@ -261,7 +254,7 @@ static int64_t hr_next_tick(int64_t now)
  * is short of it, since an interrupt up to HR_SLACK_NS early is that tick.
  * Only the ticks the clock has passed are skipped: the allowance for an
  * early interrupt moves no tick still to come. A processor more than
- * four seconds behind resumes at the next common scheduler edge.
+ * four seconds behind resumes at its next tick after the clock.
  */
 static void hr_forward(struct hr_state *c, int64_t now)
 {
@@ -304,17 +297,14 @@ static uint64_t hr_counts(int64_t delta, uint32_t rate)
 }
 
 /** The time the device is to fire next: the earliest of the tick and the
- * slice's end, while the tick runs, the time asked and the first timer's,
- * but not before `hold_off`; 0 for none. */
+ * slice's end, while the tick runs, and the first timer's, but not before
+ * `hold_off`; 0 for none. */
 static int64_t hr_expiry(const struct hr_state *c)
 {
     int64_t at = c->idle ? 0 : c->tick;
 
     if (c->slice != 0 && c->slice < at) {
         at = c->slice;
-    }
-    if (c->want != 0 && (at == 0 || c->want < at)) {
-        at = c->want;
     }
     if (c->queue != 0 && (at == 0 || c->queue < at)) {
         at = c->queue;
@@ -383,7 +373,7 @@ static void hr_program(struct hr_state *c, int64_t now, int idle_commit)
     }
 }
 
-/** Start one-shot mode on the common monotonic scheduler phase. A
+/** Start one-shot mode on the processor's phase (`hr_next_tick`). A
  * pending periodic tick uses the preceding edge and is served once by the
  * entry. The pending bit is sampled between clock readings, taking the
  * first close pair or the closest available. IRQs are off; return the last
@@ -420,60 +410,47 @@ int timer_wakes_between(void)
     return hr_vector != 0 && timer_tick_shared();
 }
 
-/** Keep an absolute request and its whole-tick tag, zero for a direct
- * time. Each winning pair moves together.
- * The caller has interrupts off. */
-static void hr_wake_at(int64_t ns, uint64_t tick)
+/** Program the device for a time given on this processor (`timer_slice_at`,
+ * `timer_queue_at`), or leave that to the end of the pass under way. The
+ * caller has interrupts off. */
+static void hr_given(struct hr_state *c)
 {
-    struct hr_state *c = &hr_cpu[arch_cpu_id()];
-    int64_t now;
-
-    if (c->hold != 0) {
-        if (c->held == 0 || ns < c->held) {
-            c->held = ns;
-            c->held_tick = tick;
-        }
-    } else if (c->want == 0 || ns < c->want) {
-        c->want = ns;
-        c->want_tick = tick;
-        if (!c->oneshot) {
-            now = hr_oneshot(c);
-            hr_program(c, now, 0);
-        } else if (c->idle || ns < c->tick) {
-            now = rtc_monotonic_ns();
-            hr_program(c, now, 0);
-        }
+    if (c->hold) {
+        c->held = 1;
+    } else if (timer_wakes_between()) {
+        hr_program(c, c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c), 0);
     }
 }
 
-void timer_wake_at(int64_t ns)
+/** End the pass `c->hold` marks and program the device once for the earliest
+ * of the times given in it, as Linux's hrtimer_interrupt programs the next
+ * event once after its queues have run (kernel/time/hrtimer.c:1863-1893). A
+ * periodic timer turns one-shot only for a time given. Interrupts are off. */
+static void hr_release(struct hr_state *c)
 {
-    uint32_t flags;
+    int given = c->held && timer_wakes_between();
 
-    if (!timer_wakes_between() || ns <= 0) {
-        return;
+    c->hold = 0;
+    c->held = 0;
+    if (c->oneshot || given) {
+        hr_program(c, c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c), 0);
     }
-    flags = kirq_save();
-    hr_wake_at(ns, 0);
-    kirq_restore(flags);
 }
 
+/** A device that is to fire before the new expiry is left alone: its
+ * interrupt then serves nothing and counts to the expiry (`apic_hr_entry`).
+ * Each switch between threads that compete moves the end of the slice on, and
+ * a write of the timer costs more than the rest of a switch where it leaves a
+ * guest; so there is at most one such interrupt for each slice's length. */
 void timer_slice_at(int64_t ns)
 {
-    struct hr_state *c;
-    uint32_t flags;
-    int64_t now;
+    uint32_t flags = kirq_save();
+    struct hr_state *c = &hr_cpu[arch_cpu_id()];
 
-    if (!timer_wakes_between()) {
-        return;
-    }
-    flags = kirq_save();
-    c = &hr_cpu[arch_cpu_id()];
-    if (c->slice != ns) {
+    if (c->slice != ns && timer_wakes_between()) {
         c->slice = ns;
-        if (c->hold == 0) {
-            now = c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c);
-            hr_program(c, now, 0);
+        if (c->programmed <= 0 || c->programmed >= hr_expiry(c)) {
+            hr_given(c);
         }
     }
     kirq_restore(flags);
@@ -483,17 +460,11 @@ void timer_queue_at(int64_t soft, int64_t ns)
 {
     uint32_t flags = kirq_save();
     struct hr_state *c = &hr_cpu[arch_cpu_id()];
-    int64_t now;
 
     c->queue_soft = soft;
     if (c->queue != ns) {
         c->queue = ns;
-        if (c->hold != 0) {
-            c->queue_held = 1;
-        } else if (timer_wakes_between()) {
-            now = c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c);
-            hr_program(c, now, 0);
-        }
+        hr_given(c);
     }
     kirq_restore(flags);
 }
@@ -547,80 +518,27 @@ int64_t timer_tick_at(uint64_t tick)
     return at > 0 ? at : 1;
 }
 
-void timer_wake_tick(uint64_t tick)
-{
-    struct hr_state *c;
-    uint32_t flags;
-
-    if (tick == 0 || !timer_wakes_between()) {
-        return;
-    }
-    flags = kirq_save();
-    c = &hr_cpu[arch_cpu_id()];
-    if ((c->want == 0 || c->want_tick != tick) &&
-        (c->hold == 0 || c->held == 0 || c->held_tick != tick)) {
-        hr_wake_at(timer_tick_at(tick), tick);
-    }
-    kirq_restore(flags);
-}
-
-void timer_wake_hold(void)
-{
-    hr_cpu[arch_cpu_id()].hold++;
-}
-
-void timer_wake_release(void)
-{
-    struct hr_state *c = &hr_cpu[arch_cpu_id()];
-    int64_t ns = c->held;
-    uint64_t tick = c->held_tick;
-
-    if (c->hold == 0 || --c->hold != 0) {
-        return;
-    }
-    c->held = 0;
-    c->held_tick = 0;
-    if (ns != 0) {
-        hr_wake_at(ns, tick);
-    }
-    if (c->queue_held) {
-        c->queue_held = 0;
-        if (timer_wakes_between()) {
-            hr_program(c, c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c), 0);
-        }
-    }
-}
-
-/** The interrupt between ticks, without the big lock (ISR_UNLOCKED): the
- * pass (`timer_hr_pass`), which arms the next times due and takes the lock
- * only by a try, to post the POSIX timers' signals. */
-void apic_hr_interrupt(isr_params_t *params)
-{
-    if (hr_cpu[arch_cpu_id()].idle) {
-        watchdog_event(params);
-    }
-    timer_hr_pass();
-    hr_program(&hr_cpu[arch_cpu_id()], rtc_monotonic_ns(), 0);
-}
-
 void apic_slice_interrupt(void)
 {
+    struct hr_state *c = &hr_cpu[arch_cpu_id()];
+
+    c->hold = 1;
     sched_slice_rearm();
-    hr_program(&hr_cpu[arch_cpu_id()], rtc_monotonic_ns(), 0);
+    hr_release(c);
 }
 
-/** A periodic tick looks at the timers and leaves the device as it is: this
- * would make it one-shot with no tick to count to, and at boot, before
- * `apic_hr_init`, a time already past would then raise interrupt after
- * interrupt. */
-void apic_queue_interrupt(void)
+/** An idle processor, which takes no tick, runs the watchdog's part here, for
+ * the interrupt it asked for among them (`watchdog_idle_deadline`). */
+void apic_queue_interrupt(isr_params_t *params)
 {
     struct hr_state *c = &hr_cpu[arch_cpu_id()];
 
-    timer_queue_pass();
-    if (c->oneshot) {
-        hr_program(c, rtc_monotonic_ns(), 0);
+    if (c->idle) {
+        watchdog_event(params);
     }
+    c->hold = 1;
+    timer_queue_pass();
+    hr_release(c);
 }
 
 /** Take the tick at `now` when it is due, or when the device, programmed for
@@ -652,9 +570,9 @@ static int hr_take(int64_t *at, int64_t now, int64_t programmed, int alone)
 }
 
 /** A slice's end that comes with a tick is the tick's, which charges the
- * thread and looks at its slice too (`sched_tick`), and one that comes with
- * an event is its pass's (`timer_hr_pass`). A timer of the tree brings no
- * event, since its interrupt needs no pass over the sleepers. */
+ * thread and looks at its slice too (`sched_tick`). An interrupt that serves
+ * nothing but came before its time, as when the device runs a little fast,
+ * has the device count to that time again. */
 int apic_hr_entry(uint32_t vector)
 {
     struct hr_state *c;
@@ -680,11 +598,6 @@ int apic_hr_entry(uint32_t vector)
     c->entered = now;
     c->hold_off = 0;
     result = hr_take_tick(c, now, programmed);
-    if (c->want != 0 && c->want <= now) {
-        c->want = 0;
-        c->want_tick = 0;
-        result |= APIC_HR_EVENT;
-    }
     if (hr_take(&c->slice, now, programmed, result == 0) && result == 0) {
         result = APIC_HR_SLICE;
     }
@@ -693,14 +606,8 @@ int apic_hr_entry(uint32_t vector)
         c->queue = 0;
         result |= APIC_HR_QUEUE; /* its pass asks for the next */
     }
-    if (result == APIC_HR_SLICE || result == APIC_HR_QUEUE ||
-        result == (APIC_HR_SLICE | APIC_HR_QUEUE)) {
-        return result;
-    }
-    if ((result & APIC_HR_TICK) != 0 || (c->idle && c->want == 0 && result == 0)) {
+    if (result == 0 || (result & APIC_HR_TICK) != 0) {
         hr_program(c, now, 0);
-    } else {
-        result |= APIC_HR_EVENT;
     }
     return result;
 }
@@ -782,16 +689,17 @@ int timer_idle_enter(void)
         timer_idle_exit();
         return 0;
     }
-    timer_wake_hold();
+    c->hold = 1;
     if (!timer_idle_prepare()) {
-        timer_wake_release();
+        hr_release(c);
         return c->idle;
     }
+    c->hold = 0;
+    c->held = 0;
     now = c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c);
     c->idle = 1;
     c->late = 0;
     c->hold_off = 0;
-    timer_wake_release();
     hr_program(c, now, 1);
     return 1;
 }

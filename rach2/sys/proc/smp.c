@@ -24,6 +24,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 
 /* The big lock's word: 1 while a processor holds it. Which one does is in
@@ -327,14 +328,11 @@ struct bkl_tick_cpu {
 static struct bkl_tick_cpu bkl_ticks[NR_CPUS];
 static volatile uint32_t bkl_tick_gen;
 static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
-    "clock",         "account",     "wake",    "hda",         "block_lag",  "block_request",
-    "speaker",       "i915",        "vkms",    "vblank",      "usb",        "lock",
-    "signals",       "load",        "netdev",  "netconsole",  "ath9k",      "tcp",
-    "ip_frag",       "ip6",         "netlink", "ip_loop",     "input",      "platform",
-    "console",       "klog",        "rearm",   "nested",      "interrupt",  "stale",
-    "enter",         "slice_end",   "event",   "event_clock", "event_wake", "event_signals",
-    "event_service", "event_slice", "sched",   "count",       "vdso",       "gap",
-    "queue"};
+    "clock",  "account", "hda",    "block_lag", "block_request", "speaker", "i915",       "vkms",
+    "vblank", "usb",     "lock",   "signals",   "load",          "netdev",  "netconsole", "ath9k",
+    "tcp",    "ip_frag", "ip6",    "netlink",   "ip_loop",       "input",   "platform",   "console",
+    "klog",   "rearm",   "nested", "interrupt", "stale",         "enter",   "slice_end",  "service",
+    "sched",  "count",   "vdso",   "gap",       "queue"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32
@@ -469,7 +467,7 @@ static void bkl_acquire(struct percpu *cpu)
     }
     cpu->bkl_since = arch_cycles();
     /* Timed by the counter where it can be, so that the holder reads no
-     * clock: the clock's read takes `rtc_mono_lock` and may exit, and held
+     * clock: the clock's read may take `rtc_mono_lock` and exit, and held
      * one take 13.6 ms under KVM within Hyper-V. */
     if (timer_cycles_agree()) {
         wake_wait = (uint32_t)timer_cycles_us(cpu->bkl_since - start);
@@ -2201,12 +2199,16 @@ int bkl_spin_ok(int cpu)
     return bkl_claim == 0 && (cpu < 0 || cpu >= NR_CPUS || !cpu_table[cpu].wake_bkl_waiting);
 }
 
-int bkl_try_enter(void)
+/** `bkl_try_enter`, which also takes a lock that `me` has claimed: the number
+ * plus one of this processor, or 0 for a caller that has claimed nothing. */
+static int bkl_try(unsigned int me)
 {
     struct percpu *cpu = this_cpu();
 
     if (cpu->bkl_depth == 0) {
-        if (bkl_word || bkl_claim || arch_atomic_xchg(&bkl_word, 1u) != 0) {
+        unsigned int claim = bkl_claim;
+
+        if (bkl_word || (claim != 0 && claim != me) || arch_atomic_xchg(&bkl_word, 1u) != 0) {
             return 0;
         }
         cpu->bkl_since = arch_cycles();
@@ -2216,6 +2218,38 @@ int bkl_try_enter(void)
     }
     cpu->bkl_depth++;
     return 1;
+}
+
+int bkl_try_enter(void)
+{
+    return bkl_try(0);
+}
+
+/** An interrupt in the wait may take the lock, and this processor's claim with
+ * it, which a later round makes again. The tick does not switch a kernel
+ * thread and it does not sleep here, so it stays on the processor it claims
+ * for. */
+void bkl_enter_open(void)
+{
+    unsigned int me;
+    uint32_t spins = 0;
+
+    arch_irq_disable();
+    lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
+    me = (unsigned int)arch_cpu_id() + 1u;
+    while (!bkl_try(me)) {
+        if (spins < BKL_CLAIM_AFTER) {
+            spins++;
+        } else if (bkl_claim == 0) {
+            (void)arch_atomic_cmpxchg(&bkl_claim, 0u, me);
+        }
+        arch_irq_enable();
+        arch_relax();
+        arch_irq_disable();
+    }
+    if (bkl_claim == me) {
+        (void)arch_atomic_cmpxchg(&bkl_claim, me, 0u);
+    }
 }
 
 /** Let go of the lock this processor holds: give a loan back to its lender,
@@ -2317,6 +2351,31 @@ void bkl_take_as(int depth, int key)
                              ? cpu->current->orig_nr
                              : -1;
         cpu->bkl_depth = depth;
+    }
+}
+
+int bkl_pause(void)
+{
+    uint32_t flags;
+    int depth;
+
+    if (!kirq_enabled() || in_interrupt()) {
+        return 0;
+    }
+    flags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(flags);
+    return depth;
+}
+
+void bkl_resume(int depth)
+{
+    uint32_t flags;
+
+    if (depth > 0) {
+        flags = kirq_save();
+        bkl_take(depth);
+        kirq_restore(flags);
     }
 }
 
@@ -2535,10 +2594,9 @@ static void tlb_wait(void)
  * vCPU out of the flush (arch/x86/kernel/kvm.c): the interrupt would wait
  * for the host to run that processor, and its flush would come no sooner.
  *
- * The records of other processors' current threads are read under
- * `ipi_lock`, which a record's free takes after the record left every
- * processor (`smp_record_quiesce`), so a record read here stays until the
- * scan ends, whether or not the caller holds the big lock, as a fault's
+ * The records of other processors' current threads are read with
+ * interrupts off, a read section of RCU, so a record read here stays until
+ * the scan ends, whether or not the caller holds the big lock, as a fault's
  * copy-on-write break does not.
  */
 static void tlb_shoot(const struct page_dir *const *dirs, int n, uintptr_t start, uintptr_t end)
@@ -2597,13 +2655,6 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n)
 {
     tlb_shoot(dirs, n, CPU_TLB_ALL, 0);
-}
-
-void smp_record_quiesce(void)
-{
-    uint32_t flags = spin_lock_irqsave(&ipi_lock);
-
-    spin_unlock_irqrestore(&ipi_lock, flags);
 }
 
 /* The most pages a kernel flush drops one at a time; a longer range drops
@@ -2813,6 +2864,8 @@ static process_t *smp_idle_task(int cpu)
         return NULL;
     }
     k_memset(stack, 0, KERNEL_STACK_SIZE);
+    spin_lock_init(&p->alloc_lock, "alloc_lock");
+    spin_lock_init(&p->pi_lock, "p->pi_lock");
     p->kernel_stack = (uintptr_t)stack + KERNEL_STACK_SIZE;
     p->state = PROC_RUNNING;
     k_memcpy(p->comm, "idle", 5);
@@ -2821,11 +2874,11 @@ static process_t *smp_idle_task(int cpu)
         p->sigacts = proc_idle->sigacts;
         p->fs = proc_idle->fs;
         p->fds = proc_idle->fds;
-        p->userns = proc_idle->userns;
         p->pidns = proc_idle->pidns;
         p->nsset = proc_idle->nsset;
         k_memcpy(p->rlim, proc_idle->rlim, sizeof(p->rlim));
     }
+    p->cred = cred_get(proc_idle ? proc_idle->cred : &init_cred);
     p->waiter.proc = p;
     p->cpu = cpu;
     p->affinity = (uint64_t)1 << cpu;

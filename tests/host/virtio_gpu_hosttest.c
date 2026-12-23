@@ -11,6 +11,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  *
  * The rows: a bind with EDID, which reads the EDID and then the displays,
  * fences each command with the next id, and lists Linux's 26 modes of QEMU's
@@ -60,6 +61,7 @@
 #include "drm/virtio_gpu_3d.c"
 #include "drm/virtio_gpu_submit.c"
 #include "drm/virtio_gpu_blob.c"
+#include "compat/work_host.h"
 
 extern int printf(const char *format, ...);
 extern void *calloc(unsigned long n, unsigned long size);
@@ -71,6 +73,17 @@ static process_t self;
 static struct tgroup self_tg; /* self's process, whose pending signals the
                                  driver's killable waits read */
 static int failures;
+
+/** Run what the display has queued, and return how many commits' tails,
+ * drivers' works and hotplug events ran. */
+static int drm_atomic_commit_work(void)
+{
+    int was = drm_works_ran;
+
+    works_pass();
+    return drm_works_ran - was;
+}
+
 #ifdef VGPU_3D_TEST
 static void model_wait_step(void);
 #endif

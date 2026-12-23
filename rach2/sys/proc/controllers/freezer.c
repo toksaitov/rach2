@@ -6,7 +6,6 @@
 
 #include "controllers.h"
 
-#include "../../fs/cgroup2/cgroup2.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstd.h"
 #include "../cgroup/tree.h"
@@ -14,7 +13,8 @@
 #include "../tgroup.h"
 #include "../wait_queue.h"
 
-/* A group's freeze. The big lock covers it. */
+/* A group's freeze. A write holds `cgroup_mutex` and `css_set_lock`, which
+ * also keeps each thread's `cgroup_freeze` and `cgroup_parked`. */
 struct freezer_state {
     uint32_t freeze;    /* cgroup.freeze as written */
     uint32_t effective; /* this group or one above it is frozen */
@@ -32,7 +32,7 @@ static struct freezer_state *freezer_of(const struct cgroup *group)
 }
 
 /** The next group after `g` in a walk of the groups at and below `top`,
- * each before its children, or NULL at the end. */
+ * each before its children, or NULL at the end. Under `cgroup_mutex`. */
 static struct cgroup *walk_next(struct cgroup *g, const struct cgroup *top)
 {
     if (g->children) {
@@ -55,36 +55,43 @@ static int thread_frozen(const struct process *t)
 
 /** Whether `group` is frozen now: frozen by its own freeze or one above
  * it, and each live thread at or below it frozen, but `gone`, which is
- * ending. An empty frozen group is frozen. */
+ * ending. An empty frozen group is frozen. Under `css_set_lock`. */
 static int frozen_now(struct cgroup *group, const struct process *gone)
 {
     const struct process *t;
+    uint32_t flags;
+    int frozen = 1;
 
     if (!freezer_of(group)->effective) {
         return 0;
     }
-    for (t = proc_list; t; t = t->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(t)
+    {
         if (t != gone && cgroup_live(t) && !thread_frozen(t) &&
             cgroup_contains(group, cgroup_member(t))) {
-            return 0;
+            frozen = 0;
+            break;
         }
     }
-    return 1;
+    tasklist_read_unlock(flags);
+    return frozen;
 }
 
-/** Set cgroup.events' frozen of `group` from what it is now, and tell the
- * watchers of the file when it changed. */
+/** Set cgroup.events' frozen of `group` from what it is now, and note the
+ * change for the watchers of the file. Under `css_set_lock`. */
 static void refresh(struct cgroup *group, const struct process *gone)
 {
     unsigned int frozen = (unsigned int)frozen_now(group, gone);
 
     if (frozen != group->frozen) {
         group->frozen = frozen;
-        cgroup2_events_changed(group);
+        cgroup_events_mark(group);
     }
 }
 
-/** `refresh` at `group` and each group above it but the root. */
+/** `refresh` at `group` and each group above it but the root. Under
+ * `css_set_lock`. */
 static void refresh_up(struct cgroup *group, const struct process *gone)
 {
     for (; cgroup_parent(group); group = cgroup_parent(group)) {
@@ -142,11 +149,14 @@ static void freezer_attach(struct cgroup *from, struct cgroup *to, struct proces
     struct process *t;
     int thawed = 0;
 
-    for (t = thread->tg->threads; t; t = t->group_link.next) {
+    rcu_read_lock();
+    tgroup_for_each(t, thread->tg)
+    {
         if (cgroup_live(t)) {
             thawed |= thread_set(t, to);
         }
     }
+    rcu_read_unlock();
     if (thawed) {
         wq_wake_all(&freeze_wq);
     }
@@ -158,6 +168,21 @@ static void freezer_attach(struct cgroup *from, struct cgroup *to, struct proces
 static int thaw_due(void *arg)
 {
     return !((const struct process *)arg)->cgroup_freeze || signal_kill_pending();
+}
+
+/** Count the caller as parked, or no longer, and judge its groups again,
+ * but at a SIGKILL that lets it go, which its end judges. */
+static void park_count(int parked)
+{
+    int judged = parked || !signal_kill_pending();
+    uint32_t flags = css_set_lock_take();
+
+    current_proc->cgroup_parked = (uint8_t)parked;
+    if (judged) {
+        refresh_up(cgroup_member(current_proc), NULL);
+    }
+    css_set_lock_give(flags);
+    cgroup_events_tell();
 }
 
 /**
@@ -173,13 +198,9 @@ int freezer_park(void)
     if (!self->cgroup_freeze) {
         return 0;
     }
-    self->cgroup_parked = 1;
-    refresh_up(cgroup_member(self), NULL);
+    park_count(1);
     (void)wq_wait_event_killable(&freeze_wq, thaw_due, self, "do_freezer_trap");
-    self->cgroup_parked = 0;
-    if (!signal_kill_pending()) {
-        refresh_up(cgroup_member(self), NULL);
-    }
+    park_count(0);
     return 1;
 }
 
@@ -196,40 +217,67 @@ static int32_t freeze_read(struct cgroup *group, void *state, void *buf, uint32_
     return (int32_t)t.used;
 }
 
+/** Give the groups at and below `group` the freeze in effect, and each live
+ * thread there its group's, with `cgroup_mutex` held. Nonzero when a thread
+ * was thawed. */
+static int freeze_spread(struct cgroup *group)
+{
+    struct cgroup *g;
+    struct process *t;
+    uint32_t flags = css_set_lock_take(), list;
+    int thawed = 0;
+
+    for (g = group; g; g = walk_next(g, group)) {
+        freezer_of(g)->effective = freezer_of(g)->freeze || freezer_of(cgroup_parent(g))->effective;
+    }
+    list = tasklist_read_lock();
+    proc_for_each(t)
+    {
+        if (cgroup_live(t) && cgroup_contains(group, cgroup_member(t))) {
+            thawed |= thread_set(t, cgroup_member(t));
+        }
+    }
+    tasklist_read_unlock(list);
+    css_set_lock_give(flags);
+    return thawed;
+}
+
 /**
  * Set cgroup.freeze, 0 or 1, as Linux's cgroup_freeze: the groups at and
  * below this one take the freeze in effect, each live thread there is
  * sent to the park or let out of it, and each group's frozen state is
- * judged again; a group goes on to frozen as its last thread parks. The
- * root cannot be frozen.
+ * judged again, in a hold of `css_set_lock` for each group; a group goes on
+ * to frozen as its last thread parks. The root cannot be frozen.
  */
 static int32_t freeze_write(struct cgroup *group, void *state, const void *buf, uint32_t count)
 {
     struct freezer_state *s = state;
     struct cgroup *g;
-    struct process *t;
     long long v;
-    int thawed = 0;
+    uint32_t flags;
 
     if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 0 || v > 1) {
         return -EINVAL;
     }
+    cgroup_lock();
+    if (group->removed) {
+        cgroup_unlock();
+        return -ENODEV;
+    }
     s->freeze = (uint32_t)v;
-    for (g = group; g; g = walk_next(g, group)) {
-        freezer_of(g)->effective = freezer_of(g)->freeze || freezer_of(cgroup_parent(g))->effective;
-    }
-    for (t = proc_list; t; t = t->next) {
-        if (cgroup_live(t) && cgroup_contains(group, cgroup_member(t))) {
-            thawed |= thread_set(t, cgroup_member(t));
-        }
-    }
-    if (thawed) {
+    if (freeze_spread(group)) {
         wq_wake_all(&freeze_wq);
     }
     for (g = group; g; g = walk_next(g, group)) {
+        flags = css_set_lock_take();
         refresh(g, NULL);
+        css_set_lock_give(flags);
     }
+    flags = css_set_lock_take();
     refresh_up(cgroup_parent(group), NULL);
+    css_set_lock_give(flags);
+    cgroup_unlock();
+    cgroup_events_tell();
     return (int32_t)count;
 }
 

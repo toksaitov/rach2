@@ -46,9 +46,14 @@ extern int fd_nr_open;
 /* fs.file-max: the open file descriptions the machine may have, past which
  * a caller that is not privileged is given ENFILE; LONG_MAX by default, as
  * a Linux system with systemd sets it. */
+#define FD_FILE_MAX (~0ul >> 1)
 extern unsigned long fd_file_max;
 
-/** How many open file descriptions there are: the first figure of
+/** Set up the lists of open file descriptions, before the first is made. */
+void fd_init(void);
+
+/** How many open file descriptions there are, summed over the processors
+ * with no lock, so that one made meanwhile may be missed: the first figure of
  * fs.file-nr. */
 unsigned long fd_files_open(void);
 
@@ -175,6 +180,26 @@ struct file_ra_state {
  */
 struct epitem;
 
+/*
+ * The path a description was opened by: "/" and the name it was given, from
+ * the process's root, or with `base` below the directory that has the path
+ * `base`. An open below a descriptor so keeps its own name alone, where the
+ * whole path would be the longest work of the open and is hardly ever read
+ * (`fd_opened_path`): Linux keeps the dentry and makes the path in `d_path`.
+ */
+struct open_text {
+    uint32_t refs;          /* descriptions and texts below it, changed atomically */
+    uint32_t depth;         /* the texts it is below, at most OPEN_TEXT_DEPTH */
+    struct open_text *base; /* held */
+    uint32_t len;           /* of `text`, without its NUL */
+    char text[1];
+};
+
+/* Policy: how deep names are kept one below another before an open makes a
+ * whole path again, so that a program that goes from descriptor to descriptor
+ * for ever keeps no more than that many. */
+#define OPEN_TEXT_DEPTH 32u
+
 struct open_file {
     /* References: descriptors and the holders above. Changed only by an
      * atomic step (`fd_ofd_ref`, `fd_ofd_unref`), since descriptors of one
@@ -225,15 +250,18 @@ struct open_file {
      * alone. The lock's wait queue is in the description's record in fd.c,
      * and the lock is taken by an atomic exchange (`fd_ofd_lock`). */
     int busy;
-    /* For a file of a mount other than the KRFFS root, the canonical path
-     * it was opened by, from the heap, or NULL when the heap had no room
-     * for it: what the `*at` calls resolve a relative name against when the
-     * directory's type has no `path` operation, answering ENAMETOOLONG for
-     * NULL, and what `/proc/PID/fd` reports. The last unref frees it. */
-    char *dirpath;
+    /* For a file of a mount other than the KRFFS root, the path it was
+     * opened by, held, or NULL when the heap had no room for it: what the
+     * `*at` calls resolve a relative name against when the directory's type
+     * has no `path` operation, answering ENAMETOOLONG for NULL, and what
+     * `/proc/PID/fd` reports for a file whose directory is gone. */
+    struct open_text *opened;
     /* The selected regular-file entry, shared by fork and descriptor exec.
      * Its parent and mount stay held until the description's last unref. */
     struct vfs_name *name;
+    /* A lock was asked for through this description, by flock or as an open
+     * file description's, so that its end looks for it (`lock_ofd_gone`). */
+    uint32_t locked;
     /* The epoll registrations made of this description, under epoll.c's
      * lock of them, which the release of its last descriptor removes
      * (`epoll_release_file`), as Linux's `file->f_ep`. */
@@ -419,6 +447,9 @@ typedef struct fd_table {
     /* The processes whose `fds` is this table, through their
      * `fd_sharer_next`; a table the kernel fills for nobody has none. */
     struct process *sharers;
+    /* A sharer has asked for a record lock since the table was made
+     * (`lock_record`), so that a close looks for its locks on the file. */
+    uint32_t locked;
 } fd_table_t;
 
 /*
@@ -485,11 +516,22 @@ void fd_table_delete(fd_table_t *table);
  * its sharers; the reference is the caller's, the one a new table has. */
 void fd_table_join(fd_table_t *table, struct process *p);
 
-/** Give up `p`'s reference to its table: 1 when it is the last, which the
- * caller then releases and deletes, `p` still its sharer; 0 when other
- * sharers keep it, with `p` taken off its list and its `fds` cleared, and
- * when `p` has no table. */
+/** Give up `p`'s reference to its table: 1 when it is the last, whose
+ * descriptors the caller then releases and which it frees by
+ * `fd_table_drop`, `p` still its sharer; 0 when other sharers keep it, with
+ * `p` taken off its list and its `fds` cleared, and when `p` has no table. */
 int fd_table_put(struct process *p);
+
+/** Take from `p` the table whose last reference `fd_table_put` said it has,
+ * and free it, once the last reader that found it by `fd_table_lock_of` has
+ * let its lock go. */
+void fd_table_drop(struct process *p);
+
+/** Make `own`, a table of no sharer, the table of `p` in place of the one it
+ * has, in one step, so that no reader finds `p` with none. The table it had,
+ * when `p` was its last sharer, for the caller to release and delete; NULL
+ * when other sharers keep it. */
+fd_table_t *fd_table_replace(fd_table_t *own, struct process *p);
 
 /** Take another reference to `table` for the CLONE_FILES child `child`,
  * make it `child`'s table and list `child` among its sharers, first giving
@@ -528,6 +570,13 @@ const fd_entry_t *fd_gone_entry(const fd_table_t *table, int i);
 /** Take and give back `table`'s lock, for a walk over its slots; the walk
  * does not sleep. */
 uint32_t fd_table_lock(fd_table_t *table);
+
+/** The table of `p`, any thread, with its lock held and the flags for
+ * `fd_table_unlock` in `*flags`; NULL, with no lock held, when `p` has none.
+ * The table is found under the record's lock (`task_lock`), which goes once
+ * the table's is had, since `p` leaves a table only under both: Linux's
+ * fget_task reads `files` under task_lock likewise. */
+fd_table_t *fd_table_lock_of(const struct process *p, uint32_t *flags);
 void fd_table_unlock(fd_table_t *table, uint32_t flags);
 
 /**
@@ -631,21 +680,21 @@ fd_entry_t *fd_get(fd_table_t *table, int fd);
 /** `fd_peek`'s `ref`: a reference to the description. */
 #define FD_PEEK_REF 1
 
-/** A copy of the entry for `fd` in `table`, another process's or the
- * caller's own, into `*out`, taken under the lock, with a reference to its
- * description when `ref` is FD_PEEK_REF (0 for none), which the caller
- * gives back as a descriptor in flight is released; 0, or -EBADF when
- * `fd_get` would find nothing. */
-int fd_peek(fd_table_t *table, int fd, fd_entry_t *out, int ref);
+/** A copy of the entry for `fd` of `p`, another process or the caller, into
+ * `*out`, taken under its table's lock (`fd_table_lock_of`), with a reference
+ * to its description when `ref` is FD_PEEK_REF (0 for none), which the caller
+ * gives back as a descriptor in flight is released; 0, or -EBADF when `p`
+ * has no table or `fd_get` would find nothing. */
+int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref);
 
 /** Whether `e`, an entry of a table whose lock the caller holds, is open:
  * published and not closing, as `fd_get` and `fd_peek` find it. Its
  * description and objects stay while the lock is held. */
 int fd_entry_open(const fd_entry_t *e);
 
-/** The lowest open descriptor (`fd_entry_open`) of `table` at or above
- * `from`, or -1 for none; the table's lock is taken. */
-int fd_next_open(fd_table_t *table, int from);
+/** The lowest open descriptor (`fd_entry_open`) of `p` at or above `from`,
+ * or -1 for none or no table; its table's lock is taken. */
+int fd_next_open(const struct process *p, int from);
 
 /** Change the flags of `e`, a slot of `table`: clear `clear`, then set
  * `set`, under the lock, so that no close's mark is lost. */
@@ -733,6 +782,24 @@ int fd_gone_take(fd_table_t *table, fd_entry_t **e);
  * any of that has work to do; it may sleep. NULL is ignored.
  */
 void fd_ofd_ref(struct open_file *ofd);
+
+/** Record in `ofd`, in place of what it had, the path "/" and the `len` bytes
+ * at `name`, below that of the description `below` unless that is NULL. No
+ * path is left when the heap has no room, or `below` has none or is
+ * OPEN_TEXT_DEPTH deep. No other thread may use `ofd` yet. */
+void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                   uint32_t len);
+
+/** Leave `ofd` with no path recorded. */
+void fd_opened_drop(struct open_file *ofd);
+
+/** The path recorded in `ofd` when it is a whole one, or NULL: every one but
+ * that of an open below a descriptor. */
+const char *fd_opened_whole(const struct open_file *ofd);
+
+/** The path recorded in `ofd` into `out`, of `cap` bytes: 0, -ENOENT when it
+ * has none, or -ENAMETOOLONG. */
+int fd_opened_path(const struct open_file *ofd, char *out, uint32_t cap);
 void fd_ofd_unref(struct open_file *ofd);
 
 /**
@@ -762,7 +829,7 @@ struct open_file *fd_ofd_new(void);
 /**
  * Whether the current thread acts with the credentials that opened `ofd`,
  * as Linux 6.12's linkat with AT_EMPTY_PATH asks that the file's `f_cred`
- * be the caller's: the same credential identity (`cred_id`), which a
+ * be the caller's: the same credential identity (`id` in cred.h), which a
  * thread made with CLONE_THREAD shares and which another process, an exec
  * and every change of ids, groups or capabilities make anew. 1 or 0.
  */
@@ -842,8 +909,8 @@ int fd_is_valid(fd_table_t *table, int fd);
  */
 int fd_in_table(fd_table_t *table, const fd_entry_t *e);
 
-/** Repoint the `node` of every entry of `table` that names `from` at `to`,
- * after a growing write moved a KRFFS node (`vfs_repoint`). */
-void fd_table_repoint(fd_table_t *table, const void *from, void *to);
+/** Repoint the `node` of every entry of the table of `p` that names `from` at
+ * `to`, after a growing write moved a KRFFS node (`vfs_repoint`). */
+void fd_table_repoint(const struct process *p, const void *from, void *to);
 
 #endif /* _FD_H_ */

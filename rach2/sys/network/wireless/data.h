@@ -338,8 +338,9 @@ struct wlan_data {
 int wlan_data_attach(struct wlan *wlan, wlan_data_event_fn event);
 
 /** Cancel the data path's work, drop what its queues hold, remove its keys
- * and free it, after the radio stopped. The registry's unregister calls it.
- * Process context, no net_lock; may sleep. */
+ * and free it, after the radio stopped. The hook goes under net_lock, which a
+ * frame being queued holds, so none reaches the freed record. The registry's
+ * unregister calls it. Process context, no net_lock; may sleep. */
 void wlan_data_detach(struct wlan *wlan);
 
 /** The data path attached to `wlan`, or NULL. */

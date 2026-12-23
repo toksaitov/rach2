@@ -1848,7 +1848,7 @@ static void node_free(struct ext2_mount *em, struct ext2_node *n)
                  freed ? "freed" : "stored");
         }
     } else if (n->unlinked) {
-        vfs_ino_err_forget(em->mnt, n->ino);
+        vfs_ino_forget(em->mnt, n->ino);
     }
     node_drop(em, n);
     em_leave(em);
@@ -4192,9 +4192,10 @@ static void inode_blocks_fetch(struct ext2_mount *em, const struct ext2_node *n)
 
 /**
  * Free inode `n`, which has no name and no holder: its write-back error
- * sequence first (`vfs_ino_err_forget`), since nothing can open the file
- * again and the number its freed bit gives up may name the next file made,
- * whose sequence starts empty, as Linux's new inode's does (fs/inode.c:209);
+ * sequence and the watches left on it first (`vfs_ino_forget`), since nothing
+ * can open the file again and the number its freed bit gives up may name the
+ * next file made, whose sequence starts empty, as Linux's new inode's does
+ * (fs/inode.c:209), and which nobody watches;
  * then the blocks of a regular file, a directory or a long symbolic link
  * from the end (`ext2_punch`), then the inode written zeroed with its
  * deletion time, through on a strict mount and `first` on one that writes
@@ -4218,7 +4219,7 @@ int ext2_release_inode(struct ext2_mount *em, struct ext2_node *n)
     int was_dir = (n->mode & S_IFMT_) == S_IFDIR_;
     int rc;
 
-    vfs_ino_err_forget(em->mnt, n->ino);
+    vfs_ino_forget(em->mnt, n->ino);
     if (n->fenced) {
         return -EIO;
     }
@@ -5231,6 +5232,12 @@ static void *open_node(void *handle)
     return ((struct ext2_handle *)handle)->node;
 }
 
+/** The `dir_removed` of `vfs_ops`: the mark `ext2_rmdir` leaves. */
+static int ext2_dir_removed(const void *dir)
+{
+    return *(const volatile int *)&((const struct ext2_node *)dir)->unlinked;
+}
+
 static const struct vfs_ops ext2_ops = {
     ext2_lookup,
     0, /* lookup_rest */
@@ -5295,6 +5302,8 @@ static const struct vfs_ops ext2_ops = {
     ext2_node_lock_of,
     0, /* lookup_rcu */
     ext2_hold_unless_gone,
+    ext2_dir_removed,
+    0, /* lookup_name */
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

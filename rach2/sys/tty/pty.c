@@ -25,6 +25,8 @@
 #include "../lib/ksignal.h"
 #include "../lib/kirq.h"
 #include "../rtc.h"
+#include "../usb/usb.h"
+#include "../proc/smp.h"
 #include "../syscall_internal.h"
 
 /* Linux ioctls. The pty-number requests have the exact values musl uses. */
@@ -215,19 +217,16 @@ static uint32_t pts_growth(const struct pty *p)
  * character is dropped there, as Linux's pty_write drops what finds no
  * room. The caller wakes master readers
  * once per write op (ptm_write echo, pts_write output), not per byte. Runs
- * in thread context, since no IRQ feeds a pty.
+ * in thread context, since no IRQ feeds a pty, with the pair's lock held.
  */
 static void pty_slave_sink(void *ctx, unsigned char c)
 {
     struct pty *p = (struct pty *)ctx;
-    uint32_t flags;
 
-    flags = kirq_save();
     if (p->m_tail - p->m_head < PTY_BUF_SIZE) {
         p->m_buf[p->m_tail & (PTY_BUF_SIZE - 1)] = c;
         p->m_tail++;
     }
-    kirq_restore(flags);
 }
 
 /** The slave `t`'s `room`: the bytes the master ring can still take. */
@@ -293,13 +292,12 @@ static void wake_master(struct pty *p, uint32_t *from)
  * TTY_FLUSH_HANGUP discard the output in `m_buf`, and in packet mode
  * TTY_FLUSH_IN sets TIOCPKT_FLUSHREAD and TTY_FLUSH_OUT TIOCPKT_FLUSHWRITE for
  * the master's next read, while TTY_FLUSH_HANGUP clears every pending bit.
- * Takes interrupts off, wakes the master's readers when a status bit is set
- * and the slave's writers when output was discarded.
+ * Wakes the master's readers when a status bit is set
+ * and the slave's writers when output was discarded. The pair's lock is held.
  */
 static void pty_flush(struct tty *t, int what)
 {
     struct pty *p = t->sink_ctx;
-    uint32_t flags = kirq_save();
 
     if (what & (TTY_FLUSH_OUT | TTY_FLUSH_HANGUP)) {
         p->m_head = p->m_tail;
@@ -316,7 +314,6 @@ static void pty_flush(struct tty *t, int what)
         }
         wq_wake(&p->m_read_wq, WQ_DATA);
     }
-    kirq_restore(flags);
 }
 
 /**
@@ -326,12 +323,11 @@ static void pty_flush(struct tty *t, int what)
  * TTY_FLOW_START the reverse, and TTY_FLOW_DOSTOP and TTY_FLOW_NOSTOP set
  * their bit and clear the other, for the master's next read, whose readers
  * are woken; TTY_FLOW_DATA wakes them for bytes put in `m_buf` outside a
- * write. Takes interrupts off.
+ * write. The pair's lock is held.
  */
 static void pty_flow(struct tty *t, int what)
 {
     struct pty *p = t->sink_ctx;
-    uint32_t flags = kirq_save();
 
     if (p->packet &&
         (what & (TTY_FLOW_STOP | TTY_FLOW_START | TTY_FLOW_DOSTOP | TTY_FLOW_NOSTOP))) {
@@ -351,7 +347,6 @@ static void pty_flow(struct tty *t, int what)
     } else if (what & TTY_FLOW_DATA) {
         wq_wake(&p->m_read_wq, WQ_DATA);
     }
-    kirq_restore(flags);
 }
 
 /**
@@ -379,8 +374,8 @@ static struct pty *pty_alloc(struct pts *s, int first)
     s->pairs++;
     p->index = i;
     p->locked = 1; /* unlockpt() (TIOCSPTLCK 0) must run before pts open */
-    p->node.uid = o->uid >= 0 ? (uint32_t)o->uid : current_proc ? proc_fsuid(current_proc) : 0;
-    p->node.gid = o->gid >= 0 ? (uint32_t)o->gid : current_proc ? proc_fsgid(current_proc) : 0;
+    p->node.uid = o->uid >= 0 ? (uint32_t)o->uid : current_proc ? current_fsuid() : 0;
+    p->node.gid = o->gid >= 0 ? (uint32_t)o->gid : current_proc ? current_fsgid() : 0;
     p->node.atime = p->node.mtime = pty_now();
     p->node.mode = o->mode;
     tty_init(&p->slave, pty_slave_sink, p);
@@ -388,6 +383,8 @@ static struct pty *pty_alloc(struct pts *s, int first)
     p->slave.flush = pty_flush;
     p->slave.flow = pty_flow;
     wait_queue_init(&p->m_read_wq);
+    mutex_init(&p->m_read, "pty_master_read");
+    mutex_init(&p->s_read, "pty_slave_read");
     p->slave.space_wq = &p->m_read_wq;
     p->next = ptys;
     ptys = p;
@@ -400,7 +397,25 @@ static int fd_is_nonblock(fd_entry_t *e)
     return e->ofd && (e->ofd->status_flags & OFD_NONBLOCK);
 }
 
+/** Take `m`, the lock of an end's readers, for a read through `e`: 0,
+ * -EAGAIN for a nonblocking description while another read has it, or -EINTR
+ * when a signal ends the wait. */
+static int pty_read_lock(struct mutex *m, fd_entry_t *e)
+{
+    if (fd_is_nonblock(e)) {
+        return mutex_trylock(m) ? 0 : -EAGAIN;
+    }
+    return mutex_lock_interruptible(m);
+}
+
 /* the master end */
+
+/** Whether a master read has something to give: output or packet status.
+ * The pair's lock is held. */
+static int ptm_ready(const struct pty *p)
+{
+    return pty_m_avail(p) != 0 || (p->packet && p->pktstatus);
+}
 
 /** A master reader can stop blocking: output or packet status is ready,
  * or the slave has hung up, its last description closed since one opened
@@ -408,11 +423,69 @@ static int fd_is_nonblock(fd_entry_t *e)
 static int ptm_readable(void *arg)
 {
     struct pty *p = (struct pty *)arg;
-    return pty_m_avail(p) != 0 || (p->packet && p->pktstatus) || p->hung_up;
+    uint32_t flags = tty_lock(&p->slave);
+    int go = ptm_ready(p) || p->hung_up;
+
+    tty_unlock(&p->slave, flags);
+    return go;
+}
+
+/** Take up to `n` bytes of the master ring into `out`, and wake a slave
+ * writer that waits for room, or a drain, when some went. Returns the bytes
+ * taken, fewer when the ring holds fewer. The pair's lock is held. */
+static uint32_t pty_m_take(struct pty *p, unsigned char *out, uint32_t n)
+{
+    uint32_t i, have = pty_m_avail(p);
+
+    if (n > have) {
+        n = have;
+    }
+    for (i = 0; i < n; i++) {
+        out[i] = p->m_buf[p->m_head & (PTY_BUF_SIZE - 1)];
+        p->m_head++;
+    }
+    if (n > 0) {
+        wq_wake(&p->slave.input_wq, WQ_ROOM);
+    }
+    return n;
+}
+
+/* The place in a reader's vector where its next byte goes. */
+struct ptm_place {
+    const struct kernel_iovec *iov; /* the element */
+    uint32_t off;                   /* the bytes it has */
+};
+
+/** Copy the `n` bytes at `from` to the user from `at` on, which moves past
+ * them; the elements have room for them. Returns the bytes copied, fewer
+ * when an element cannot be written. */
+static uint32_t ptm_put(struct ptm_place *at, const uint8_t *from, uint32_t n)
+{
+    uint32_t done = 0;
+
+    while (done < n) {
+        uint32_t part = (uint32_t)at->iov->iov_len - at->off;
+
+        if (part == 0) {
+            at->iov++;
+            at->off = 0;
+            continue;
+        }
+        if (part > n - done) {
+            part = n - done;
+        }
+        if (copy_to_user((void __user *)(at->iov->iov_base + at->off), from + done, part) != 0) {
+            break;
+        }
+        at->off += part;
+        done += part;
+    }
+    return done;
 }
 
 /**
- * Read the slave's output from the master ring.
+ * Read the slave's output from the master ring into the vector `iov`, which
+ * has room for `count` bytes, above 0, with the readers' lock held.
  *
  * Blocks until the ring has a byte or the slave has hung up. Once the last
  * slave description has closed and the ring is drained, a read is -EIO, as
@@ -420,29 +493,34 @@ static int ptm_readable(void *arg)
  * waits, as Linux's does, since a program may open the master before it
  * starts the one that opens the slave. -EAGAIN when non-blocking, -EINTR on
  * a signal.
- * The ring is drained into a stack buffer with interrupts off and copied to
- * user memory, which may fault, after they are restored. In packet mode
+ * The ring is drained into a stack buffer under the pair's lock and copied to
+ * user memory, which may fault, without it. The first piece is taken in the
+ * hold that found the ring filled, and each later one is what the ring holds
+ * then, since a flush may come during a copy; the read ends where it finds
+ * nothing, or with the bytes there were at its start. In packet mode
  * (TIOCPKT) the bytes follow a status byte, TIOCPKT_DATA, 0, as on Linux,
  * or a pending status byte alone, the TIOCPKT_FLUSHREAD and
  * TIOCPKT_FLUSHWRITE of the slave's flushes (`pty_flush`). Each piece taken
- * from the ring wakes a slave writer waiting for room.
+ * from the ring wakes a slave writer waiting for room (`pty_m_take`).
  */
-static int32_t ptm_read(fd_entry_t *e, char __user *buf, uint32_t count)
+static int32_t ptm_read_in(fd_entry_t *e, const struct kernel_iovec *iov, uint32_t count)
 {
     struct pty *p = (struct pty *)e->priv;
+    struct ptm_place at;
     uint8_t kbuf[512];
-    uint32_t got = 0;
-    uint32_t lead = p->packet ? 1u : 0u;
-    uint32_t to_read;
+    uint32_t flags, lead, piece, to_read, got = 0;
+    uint8_t status = 0;
 
-    if (count == 0) {
-        return 0;
-    }
-    if (!user_range_ok((__force uintptr_t)buf, count)) {
-        return -EFAULT;
-    }
-    while (pty_m_avail(p) == 0 && !(p->packet && p->pktstatus)) {
-        if (p->hung_up) {
+    for (;;) {
+        int hung;
+
+        flags = tty_lock(&p->slave);
+        if (ptm_ready(p)) {
+            break;
+        }
+        hung = p->hung_up;
+        tty_unlock(&p->slave, flags);
+        if (hung) {
             return -EIO;
         }
         if (fd_is_nonblock(e)) {
@@ -452,49 +530,81 @@ static int32_t ptm_read(fd_entry_t *e, char __user *buf, uint32_t count)
             return -EINTR;
         }
     }
-    if (p->packet && p->pktstatus) {
-        uint32_t flags = kirq_save();
-        uint8_t status = p->pktstatus;
-
+    lead = p->packet ? 1u : 0u;
+    if (lead != 0) {
+        status = p->pktstatus;
         p->pktstatus = 0;
-        kirq_restore(flags);
-        return copy_to_user((void __user *)buf, &status, 1) != 0 ? -EFAULT : 1;
     }
-    to_read = pty_m_avail(p);
+    to_read = status != 0 ? 0u : pty_m_avail(p);
     if (to_read > count - lead) {
         to_read = count - lead;
     }
-    if (lead && copy_to_user((void __user *)buf, "", 1) != 0) {
+    piece = pty_m_take(p, kbuf, to_read < sizeof(kbuf) ? to_read : sizeof(kbuf));
+    tty_unlock(&p->slave, flags);
+    at.iov = iov;
+    at.off = 0;
+    if (lead != 0 && ptm_put(&at, &status, 1) != 1) {
         return -EFAULT;
     }
-    while (got < to_read) {
-        uint32_t chunk = to_read - got;
-        uint32_t i;
-        uint32_t flags;
+    while (piece > 0) {
+        uint32_t put = ptm_put(&at, kbuf, piece);
 
-        if (chunk > sizeof(kbuf)) {
-            chunk = sizeof(kbuf);
-        }
-        flags = kirq_save();
-        for (i = 0; i < chunk; i++) {
-            kbuf[i] = p->m_buf[p->m_head & (PTY_BUF_SIZE - 1)];
-            p->m_head++;
-        }
-        kirq_restore(flags);
-        wq_wake(&p->slave.input_wq, WQ_ROOM);
-        if (copy_to_user((void __user *)(buf + lead + got), kbuf, chunk) != 0) {
+        got += put;
+        if (put < piece) {
             return (got > 0) ? (int32_t)(lead + got) : -EFAULT;
         }
-        got += chunk;
+        piece = to_read - got;
+        if (piece > sizeof(kbuf)) {
+            piece = sizeof(kbuf);
+        }
+        if (piece > 0) {
+            flags = tty_lock(&p->slave);
+            piece = pty_m_take(p, kbuf, piece);
+            tty_unlock(&p->slave, flags);
+        }
     }
     return (int32_t)(lead + got);
+}
+
+int32_t pty_master_readv(fd_entry_t *e, const struct kernel_iovec *iov, int count)
+{
+    struct pty *p = (struct pty *)e->priv;
+    uint32_t want = 0;
+    int32_t rc;
+    int i;
+
+    for (i = 0; i < count; i++) {
+        if (!user_range_ok(iov[i].iov_base, iov[i].iov_len)) {
+            return -EFAULT;
+        }
+        want += (uint32_t)iov[i].iov_len;
+    }
+    if (want == 0) {
+        return 0;
+    }
+    rc = pty_read_lock(&p->m_read, e);
+    if (rc == 0) {
+        rc = ptm_read_in(e, iov, want);
+        mutex_unlock(&p->m_read);
+    }
+    return rc;
+}
+
+/** read(2) on a master: a vector of one element (`pty_master_readv`). */
+static int32_t ptm_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct kernel_iovec one;
+
+    one.iov_base = (__force uintptr_t)buf;
+    one.iov_len = count;
+    return pty_master_readv(e, &one, 1);
 }
 
 /** Whether the master can feed the slave a byte: no TCOOFF stopped it and
  * the slave's discipline can take a line. Whether a slave description is
  * open does not matter, as on Linux, where the master holds a count of the
  * slave's own and its writes fill the slave's buffer after the slave
- * closes. */
+ * closes. The pair's lock is held. */
 static int ptm_can_feed(const struct pty *p)
 {
     return !p->m_stopped && n_tty_has_room(&p->slave.ldisc);
@@ -504,7 +614,12 @@ static int ptm_can_feed(const struct pty *p)
  * (`ptm_can_feed`). */
 static int ptm_has_room(void *arg)
 {
-    return ptm_can_feed((const struct pty *)arg);
+    struct pty *p = (struct pty *)arg;
+    uint32_t flags = tty_lock(&p->slave);
+    int go = ptm_can_feed(p);
+
+    tty_unlock(&p->slave, flags);
+    return go;
 }
 
 /** The offset of the first signal character in `bytes` that flushes the
@@ -537,88 +652,124 @@ struct ptm_feed {
     uint32_t chunk;      /* its bytes */
     uint32_t done;       /* the bytes of the write before it */
     uint32_t prior;      /* the bytes of a vector's elements before the write */
+    uint32_t at;         /* the bytes of the piece fed, or discarded for a signal */
     uint32_t pushed;     /* m_tail when the master's readers were last woken */
     uint32_t ahead;      /* the bytes of the piece the look ahead has seen */
     uint32_t acted;      /* those up to the last one that stopped or restarted output */
 };
 
 /**
- * Feed the bytes of the master write `f`'s piece from `*i` up to `f->acted`,
- * the last whose look ahead stopped or restarted output, though the slave's
- * discipline has no room for a line, and move `*i` past them. A write that
- * returns has thereby taken every byte it acted on, as Linux's flip buffer
- * holds the bytes its look ahead reads; the read queue stores them, since
- * the look ahead stops where it would be full (`ptm_look_end`), unless a
+ * Feed the bytes of the master write `f`'s piece from `f->at` up to
+ * `f->acted`, the last whose look ahead stopped or restarted output, though
+ * the slave's discipline has no room for a line, and move `f->at` past them. A
+ * write that returns has thereby taken every byte it acted on, as Linux's flip
+ * buffer holds the bytes its look ahead reads; the read queue stores them,
+ * since the look ahead stops where it would be full (`ptm_look_end`), unless a
  * canonical line is full, whose bytes are dropped as any byte past its end.
  */
-static void ptm_take_acted(struct ptm_feed *f, uint32_t *i)
+static void ptm_take_acted(struct ptm_feed *f)
 {
-    while (*i < f->acted) {
-        tty_input_looked(&f->p->slave, f->kbuf[*i]);
-        (*i)++;
+    while (f->at < f->acted) {
+        tty_receive(&f->p->slave, f->kbuf[f->at++], 1);
     }
 }
 
 /**
- * The end of the look ahead of the master write `f` from byte `i` of its
- * piece: the piece's end, or sooner where the bytes from `i` would pass what
+ * The end of the look ahead of the master write `f` from byte `f->at` of its
+ * piece: the piece's end, or sooner where the bytes from there would pass what
  * the slave's read queue can still store beside the bytes the discipline
  * holds. Every byte up to the last that acts is fed (`ptm_take_acted`), so a
  * write never acts on, feeds and counts a byte the discipline would drop, as
  * Linux's look ahead reads only the bytes its flip buffer has taken.
  */
-static uint32_t ptm_look_end(const struct ptm_feed *f, uint32_t i)
+static uint32_t ptm_look_end(const struct ptm_feed *f)
 {
     unsigned int held = n_tty_held(&f->p->slave.ldisc);
     uint32_t room = held < N_TTY_READ_MAX ? N_TTY_READ_MAX - held : 0;
 
-    return room < f->chunk - i ? i + room : f->chunk;
+    return room < f->chunk - f->at ? f->at + room : f->chunk;
 }
 
 /**
- * Wait until the master write `f` can feed byte `*i` of its piece
- * (`ptm_can_feed`). While it cannot, a signal character that flushes is fed
- * at once, the bytes before it discarded and `*i` moved past it, and the
+ * Feed the master write `f`'s piece from `f->at` on, as far as the slave's
+ * discipline takes it (`ptm_can_feed`), and wake the slave's readers. Where it
+ * takes no more, a signal character that flushes is fed
+ * at once, the bytes before it discarded, and the
  * VSTOP and VSTART from `f->ahead` on act at once (`tty_lookahead`),
  * `f->ahead` moving to the piece's end or as far as the read queue can store
- * (`ptm_look_end`). It takes the bytes it acted on before any wait
- * (`ptm_take_acted`), while the space measured is still its own, and returns
- * that accepted prefix. Returns 0 to go on feeding, or what `ptm_write_in`
- * returns: the bytes fed with `f->prior` among them, -EAGAIN or -EINTR. A
- * feed with no descriptor, the kernel's (`pty_kernel_feed`), never waits.
+ * (`ptm_look_end`), and the bytes acted on are fed (`ptm_take_acted`), while
+ * the space measured is still this hold's. The hold ends too once a signal is
+ * due, so that no reader has the bytes behind it first. Returns whether the
+ * piece ended or is to go on in another hold, and 0 when it must wait for
+ * room. The pair's lock is held: the settings each byte is judged by are those
+ * it is fed under.
  */
-static int32_t ptm_wait_feed(struct ptm_feed *f, uint32_t *i)
+static int ptm_feed_held(struct ptm_feed *f)
 {
     struct pty *p = f->p;
+    struct tty *t = &p->slave;
+    unsigned int held = n_tty_held(&t->ldisc);
+    int go = 1;
 
-    while (!ptm_can_feed(p)) {
-        int at =
-            p->m_stopped ? -1 : signal_char_at(&p->slave.ldisc, f->kbuf + *i, (int)(f->chunk - *i));
+    while (go && f->at < f->chunk && t->sig_due == 0) {
+        int sig;
 
-        if (at >= 0) {
-            p->slave.ldisc.counters.flush_bytes += (unsigned int)at;
-            *i += (uint32_t)at;
-            tty_input_char(&p->slave, f->kbuf[*i]);
-            (*i)++;
+        if (ptm_can_feed(p)) {
+            tty_receive(t, f->kbuf[f->at], f->at < f->ahead);
+            f->at++;
+            continue;
+        }
+        sig =
+            p->m_stopped ? -1 : signal_char_at(&t->ldisc, f->kbuf + f->at, (int)(f->chunk - f->at));
+        if (sig >= 0) {
+            t->ldisc.counters.flush_bytes += (unsigned int)sig;
+            f->at += (uint32_t)sig;
+            tty_receive(t, f->kbuf[f->at++], 0);
             continue;
         }
         if (!p->m_stopped) {
-            uint32_t end = ptm_look_end(f, *i);
+            uint32_t end = ptm_look_end(f);
 
-            for (f->ahead = f->ahead > *i ? f->ahead : *i; f->ahead < end; f->ahead++) {
-                if (tty_lookahead(&p->slave, f->kbuf[f->ahead], 1)) {
+            for (f->ahead = f->ahead > f->at ? f->ahead : f->at; f->ahead < end; f->ahead++) {
+                if (tty_lookahead(t, f->kbuf[f->ahead], 1)) {
                     f->acted = f->ahead + 1;
                 }
             }
         }
-        ptm_take_acted(f, i);
-        if (f->prior + f->done + *i > 0 || !f->e || fd_is_nonblock(f->e)) {
-            wake_master(p, &f->pushed);
-            return f->prior + f->done + *i > 0 ? (int32_t)(f->prior + f->done + *i) : -EAGAIN;
+        ptm_take_acted(f);
+        go = 0;
+    }
+    tty_input_wake(t, held);
+    return go;
+}
+
+/**
+ * Feed the whole piece of the master write `f` (`ptm_feed_held`), waiting for
+ * room while the write has fed nothing. Returns 0 once it is fed, or what
+ * `ptm_write_in` returns: the bytes fed with `f->prior` among them, -EAGAIN or
+ * -EINTR. A feed with no descriptor, the kernel's (`pty_kernel_feed`), never
+ * waits; `f->at` then says how far it came.
+ */
+static int32_t ptm_feed_piece(struct ptm_feed *f)
+{
+    struct pty *p = f->p;
+
+    f->at = f->ahead = f->acted = 0;
+    while (f->at < f->chunk) {
+        uint32_t flags = tty_lock(&p->slave);
+        int go = ptm_feed_held(f);
+        uint32_t fed = f->prior + f->done + f->at;
+
+        tty_unlock(&p->slave, flags);
+        if (go) {
+            continue;
         }
         wake_master(p, &f->pushed);
+        if (fed > 0 || !f->e || fd_is_nonblock(f->e)) {
+            return fed > 0 ? (int32_t)fed : -EAGAIN;
+        }
         if (wq_wait_event(&p->m_read_wq, ptm_has_room, p) < 0) {
-            return f->prior + f->done + *i > 0 ? (int32_t)(f->prior + f->done + *i) : -EINTR;
+            return -EINTR;
         }
     }
     return 0;
@@ -627,7 +778,7 @@ static int32_t ptm_wait_feed(struct ptm_feed *f, uint32_t *i)
 /**
  * Feed what the remote user typed to the slave's line discipline, which cooks
  * it, echoes into m_buf through the slave's sink, and wakes a slave reader
- * once a line is ready (tty_input_char).
+ * once a line is ready (`ptm_feed_piece`).
  *
  * The discipline takes input only while a whole line more fits
  * (`n_tty_has_room`), and none while TCOOFF on the master stops it. A write
@@ -666,10 +817,8 @@ static int32_t ptm_write_in(fd_entry_t *e, const char __user *buf, uint32_t coun
     f.prior = prior;
     f.pushed = f.p->m_tail;
     while (f.done < count) {
-        uint32_t i;
         int32_t rc;
 
-        f.ahead = f.acted = 0;
         f.chunk = count - f.done;
         if (f.chunk > sizeof(kbuf)) {
             f.chunk = sizeof(kbuf);
@@ -678,19 +827,9 @@ static int32_t ptm_write_in(fd_entry_t *e, const char __user *buf, uint32_t coun
             wake_master(f.p, &f.pushed);
             return (prior + f.done > 0) ? (int32_t)(prior + f.done) : -EFAULT;
         }
-        for (i = 0; i < f.chunk; i++) {
-            rc = ptm_wait_feed(&f, &i);
-            if (rc != 0) {
-                return rc;
-            }
-            if (i >= f.chunk) {
-                break;
-            }
-            if (i < f.ahead) {
-                tty_input_looked(&f.p->slave, kbuf[i]);
-            } else {
-                tty_input_char(&f.p->slave, kbuf[i]);
-            }
+        rc = ptm_feed_piece(&f);
+        if (rc != 0) {
+            return rc;
         }
         f.done += f.chunk;
     }
@@ -698,7 +837,8 @@ static int32_t ptm_write_in(fd_entry_t *e, const char __user *buf, uint32_t coun
     return (int32_t)(prior + f.done);
 }
 
-/** Whether the preceding master write has released the pair. */
+/** Whether the preceding master write has released the pair: a look without
+ * the lock, which the taker's own test follows. */
 static int ptm_write_free(void *arg)
 {
     return !((const struct pty *)arg)->m_writing;
@@ -709,7 +849,15 @@ static int ptm_write_free(void *arg)
  * The caller releases it with `ptm_write_unlock` after the whole write. */
 static int32_t ptm_write_lock(struct pty *p, int nonblock)
 {
-    while (p->m_writing) {
+    for (;;) {
+        uint32_t flags = tty_lock(&p->slave);
+        int busy = p->m_writing;
+
+        p->m_writing = 1;
+        tty_unlock(&p->slave, flags);
+        if (!busy) {
+            return 0;
+        }
         if (nonblock) {
             return -EAGAIN;
         }
@@ -717,15 +865,16 @@ static int32_t ptm_write_lock(struct pty *p, int nonblock)
             return -EINTR;
         }
     }
-    p->m_writing = 1;
-    return 0;
 }
 
 /** Release the master's write lock and wake the next writer. */
 static void ptm_write_unlock(struct pty *p)
 {
+    uint32_t flags = tty_lock(&p->slave);
+
     p->m_writing = 0;
     wq_wake(&p->m_read_wq, 0);
+    tty_unlock(&p->slave, flags);
 }
 
 /** Feed one master write before another enters, including across a user
@@ -791,10 +940,12 @@ static short ptm_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pty *p = (struct pty *)e->priv;
     short revents = 0;
+    uint32_t flags;
 
     if (wq) {
         *wq = &p->m_read_wq;
     }
+    flags = tty_lock(&p->slave);
     if (pty_m_avail(p) != 0 || p->hung_up) {
         revents |= (short)(events & (POLLIN | POLLRDNORM));
     }
@@ -804,9 +955,10 @@ static short ptm_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (p->hung_up) {
         revents |= POLLHUP;
     }
-    if (!p->m_stopped && n_tty_has_room(&p->slave.ldisc)) {
+    if (ptm_can_feed(p)) {
         revents |= (short)(events & (POLLOUT | POLLWRNORM));
     }
+    tty_unlock(&p->slave, flags);
     return revents;
 }
 
@@ -823,10 +975,10 @@ static int32_t ptm_flush(struct pty *p, unsigned long which)
         return -EINVAL;
     }
     if (which != 1) {
-        flags = kirq_save();
+        flags = tty_lock(&p->slave);
         p->m_head = p->m_tail;
-        kirq_restore(flags);
         wq_wake(&p->slave.input_wq, WQ_ROOM);
+        tty_unlock(&p->slave, flags);
     }
     if (which != 0) {
         tty_flush_input(&p->slave);
@@ -844,18 +996,18 @@ static int32_t ptm_flush(struct pty *p, unsigned long which)
  */
 static int32_t ptm_tcflow(struct pty *p, unsigned long action)
 {
-    uint32_t pushed;
+    uint32_t flags, pushed;
     int32_t rc;
 
     switch (action) {
     case TTY_TCOOFF:
-        p->m_stopped = 1;
-        return 0;
     case TTY_TCOON:
-        if (p->m_stopped) {
-            p->m_stopped = 0;
+        flags = tty_lock(&p->slave);
+        if (p->m_stopped && action == TTY_TCOON) {
             wq_wake(&p->m_read_wq, WQ_ROOM);
         }
+        p->m_stopped = action == TTY_TCOOFF;
+        tty_unlock(&p->slave, flags);
         return 0;
     case TTY_TCIOFF:
     case TTY_TCION:
@@ -878,6 +1030,7 @@ static int32_t ptm_tcflow(struct pty *p, unsigned long action)
 /** Set or read packet mode (TIOCPKT, TIOCGPKT) through the int at `arg`. */
 static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
 {
+    uint32_t flags;
     int on = p->packet;
 
     if (request == TIOCGPKT) {
@@ -886,14 +1039,16 @@ static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
     if (copy_from_user(&on, (const void __user *)arg, sizeof(on)) != 0) {
         return -EFAULT;
     }
+    flags = tty_lock(&p->slave);
     if (on && !p->packet) {
         p->pktstatus = 0;
     }
     p->packet = on != 0;
+    tty_unlock(&p->slave, flags);
     return 0;
 }
 
-static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path);
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, const char *path);
 
 /**
  * TIOCGPTPEER: open the slave of `p` from its master `m` with `flags`, its
@@ -909,7 +1064,7 @@ static int32_t pty_open_peer(const fd_entry_t *m, struct pty *p, int flags)
     char *path = NULL;
     int named = m->ofd && m->ofd->synth_mnt &&
                 vfs_pts_peer(m->ofd->synth_mnt, PTS_NUMBER(p->index), &node, &path) == 0;
-    int32_t fd = pty_open_slave_at(p->index, flags, named ? &node : NULL, &path);
+    int32_t fd = pty_open_slave_at(p->index, flags, named ? &node : NULL, path);
 
     if (named) {
         vfs_ref_release(&node);
@@ -956,11 +1111,12 @@ static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
         p->locked = lock ? 1 : 0;
         return 0;
     }
-    case TIOCGWINSZ:
-        if (copy_to_user((void __user *)arg, &p->slave.winsize, sizeof(p->slave.winsize)) != 0) {
-            return -EFAULT;
-        }
-        return 0;
+    case TIOCGWINSZ: {
+        struct tty_winsize ws;
+
+        tty_winsize_of(&p->slave, &ws);
+        return copy_to_user((void __user *)arg, &ws, sizeof(ws)) != 0 ? -EFAULT : 0;
+    }
     case TIOCSWINSZ: {
         struct tty_winsize ws;
 
@@ -992,7 +1148,10 @@ static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     case TCXONC:
         return ptm_tcflow(p, arg);
     case FIONREAD: {
+        uint32_t flags = tty_lock(&p->slave);
         int n = (int)pty_m_avail(p);
+
+        tty_unlock(&p->slave, flags);
         if (copy_to_user((void __user *)arg, &n, sizeof(n)) != 0) {
             return -EFAULT;
         }
@@ -1014,33 +1173,45 @@ static int32_t ptm_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 /**
  * Mark the master of `p` closed, send SIGHUP to the slave's foreground group
  * and hang up the slave, which wakes its readers; free the pair when no
- * slave description is open.
+ * slave description is open. The big lock is held.
  */
 static void pty_master_gone(struct pty *p)
 {
+    uint32_t flags = tty_lock(&p->slave);
+
     p->master_open = 0;
-    if (p->slave.fg_pgid != 0) {
-        tty_signal_group(p->slave.fg_pgid, p->slave.fg_serial, SIGHUP);
-    }
+    tty_unlock(&p->slave, flags);
+    tty_signal_group(p->slave.fg_pgid, p->slave.fg_serial, SIGHUP);
     tty_hangup(&p->slave);
     if (p->slave_opens == 0 && p->opening == 0) {
         pty_free(p);
     }
 }
 
-/** The master's close (`pty_master_gone`). */
+/** The master's close (`pty_master_gone`), which takes the big lock when its
+ * caller has not. */
 static void ptm_close(fd_entry_t *e)
 {
     struct pty *p = (struct pty *)e->priv;
+    int big = !bkl_held();
 
     if (!p) {
         return;
     }
+    if (big) {
+        bkl_enter();
+    }
     pty_master_gone(p);
+    if (big) {
+        bkl_exit();
+    }
 }
 
-static const struct file_ops ptm_ops = {ptm_read,  ptm_write, ptm_poll, ptm_ioctl,
-                                        ptm_close, NULL,      NULL,     0};
+/* The ioctls of either end come through `pty_ioctl` (syscall.c), which takes
+ * the big lock for each that reaches more than the pair's lock covers. */
+static const struct file_ops ptm_ops = {
+    ptm_read,  ptm_write, ptm_poll, ptm_ioctl,
+    ptm_close, NULL,      NULL,     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 /* the slave end */
 
@@ -1064,9 +1235,10 @@ static int pts_hung(const fd_entry_t *e, const struct pty *p)
  * N_TTY_READ_CHUNK bytes, and a canonical one its whole line, copied a chunk
  * at a time (`tty_read_rest`); each chunk wakes a master writer waiting for
  * room. A vhangup(2) of the description ends the read with 0, or with the
- * bytes already copied when it comes during a copy to the user.
+ * bytes already copied when it comes during a copy to the user. The readers'
+ * lock is held.
  */
-static int32_t pts_read(fd_entry_t *e, char __user *buf, uint32_t count)
+static int32_t pts_read_in(fd_entry_t *e, char __user *buf, uint32_t count)
 {
     struct pty *p = (struct pty *)e->priv;
     unsigned char kbuf[N_TTY_READ_CHUNK];
@@ -1074,22 +1246,11 @@ static int32_t pts_read(fd_entry_t *e, char __user *buf, uint32_t count)
     uint32_t opened = e->ofd ? e->ofd->tty_hangups : p->slave.vhangups;
     int n;
 
-    if (!(e->flags & FD_FLAG_READ)) {
-        return -EBADF;
-    }
-    if (count == 0 || pts_hung(e, p)) {
-        return 0;
-    }
     want = count;
     if (want > sizeof(kbuf)) {
         want = sizeof(kbuf);
     }
-    n = tty_job_check(&p->slave, SIGTTIN);
-    if (n != 0) {
-        return n;
-    }
-    n = tty_read(&p->slave, kbuf, (int)want, e->ofd && (e->ofd->status_flags & OFD_NONBLOCK),
-                 opened);
+    n = tty_read(&p->slave, kbuf, (int)want, fd_is_nonblock(e), opened);
     if (n < 0) {
         return n;
     }
@@ -1110,6 +1271,42 @@ static int32_t pts_read(fd_entry_t *e, char __user *buf, uint32_t count)
     return (int32_t)done;
 }
 
+/** read(2) on a slave (`pts_read_in`): the job-control check, then one read at
+ * a time. The latency record's words are the big lock's, so a read takes it
+ * while the record is on (`usb_stamp_recording`), which only the boot line
+ * turns on. */
+static int32_t pts_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct pty *p = (struct pty *)e->priv;
+    int32_t rc;
+    int big;
+
+    if (!(e->flags & FD_FLAG_READ)) {
+        return -EBADF;
+    }
+    if (count == 0 || pts_hung(e, p)) {
+        return 0;
+    }
+    rc = tty_job_check(&p->slave, SIGTTIN);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = pty_read_lock(&p->s_read, e);
+    if (rc != 0) {
+        return rc;
+    }
+    big = usb_stamp_recording() && !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    rc = pts_read_in(e, buf, count);
+    if (big) {
+        bkl_exit();
+    }
+    mutex_unlock(&p->s_read);
+    return rc;
+}
+
 /* A slave writer's wait: its pty and the count of vhangups its description
  * was opened at, which a vhangup(2) since ends the wait, as Linux's
  * n_tty_write looks at tty_hung_up_p on every turn. */
@@ -1127,10 +1324,18 @@ static int pts_waiter_hung(const struct pts_waiter *w)
 }
 
 /** The bytes of slave output `p`'s ring can take now: none while output is
- * stopped, and otherwise as many as fit at their largest (`pts_growth`). */
+ * stopped, and otherwise as many as fit at their largest (`pts_growth`). The
+ * pair's lock is held. */
 static uint32_t pts_fit(const struct pty *p)
 {
     return p->slave.ldisc.stopped ? 0u : pty_m_room(p) / pts_growth(p);
+}
+
+/** Whether the slave writer `w` can write no more: the master has closed, or
+ * its description has been hung up. The pair's lock is held. */
+static int pts_waiter_over(const struct pts_waiter *w)
+{
+    return !w->p->master_open || pts_waiter_hung(w);
 }
 
 /** A slave writer `arg`, a struct pts_waiter, can go on: output runs and the
@@ -1139,8 +1344,11 @@ static uint32_t pts_fit(const struct pty *p)
 static int pts_has_room(void *arg)
 {
     const struct pts_waiter *w = (const struct pts_waiter *)arg;
+    uint32_t flags = tty_lock(&w->p->slave);
+    int go = pts_waiter_over(w) || pts_fit(w->p) > 0;
 
-    return !w->p->master_open || pts_waiter_hung(w) || pts_fit(w->p) > 0;
+    tty_unlock(&w->p->slave, flags);
+    return go;
 }
 
 /**
@@ -1154,11 +1362,11 @@ static int pts_has_room(void *arg)
  * Linux's n_tty_write does. Master readers are woken even if a later copy
  * fails. The copy from the user may sleep on a page fault, so after it the
  * hangup and the master's close are tested again, as n_tty_write tests
- * tty_hung_up_p just before it writes, and the piece is fitted again, since
- * echo of the master's input may have filled the ring meanwhile. The echo
- * held goes out ahead of each piece as far as the ring has room
- * (`tty_write`), which then writes only what still fits; the rest of the
- * piece waits for room, as Linux's n_tty_write writes only into
+ * tty_hung_up_p just before it writes, in the hold of the pair's lock that
+ * writes the piece. The echo held goes out ahead of each piece as far as the
+ * ring has room (`tty_write_held`), which then writes only what still fits,
+ * since echo of the master's input may have filled the ring meanwhile; the
+ * rest of the piece waits for room, as Linux's n_tty_write writes only into
  * pty_write_room, and is never dropped.
  */
 static int32_t pts_write_out(fd_entry_t *e, struct pts_waiter *w, const char __user *buf,
@@ -1171,13 +1379,20 @@ static int32_t pts_write_out(fd_entry_t *e, struct pts_waiter *w, const char __u
 
     while (done < count) {
         uint32_t chunk = count - done;
-        uint32_t fit;
+        uint32_t fit, flags;
+        int over;
 
-        while ((fit = pts_waiter_hung(w) ? 0u : pts_fit(p)) == 0) {
-            int32_t stop = !p->master_open || pts_waiter_hung(w) ? -EIO
-                           : fd_is_nonblock(e)                   ? -EAGAIN
-                                                                 : 0;
+        for (;;) {
+            int32_t stop;
 
+            flags = tty_lock(&p->slave);
+            over = pts_waiter_over(w);
+            fit = over ? 0u : pts_fit(p);
+            tty_unlock(&p->slave, flags);
+            if (fit > 0) {
+                break;
+            }
+            stop = over ? -EIO : fd_is_nonblock(e) ? -EAGAIN : 0;
             wake_master(p, &pushed);
             if (stop == 0 && wq_wait_event(&p->slave.input_wq, pts_has_room, w) < 0) {
                 stop = -EINTR;
@@ -1196,15 +1411,16 @@ static int32_t pts_write_out(fd_entry_t *e, struct pts_waiter *w, const char __u
             wake_master(p, &pushed);
             return (done > 0) ? (int32_t)done : -EFAULT;
         }
-        if (!p->master_open || pts_waiter_hung(w)) {
+        flags = tty_lock(&p->slave);
+        over = pts_waiter_over(w);
+        if (!over) {
+            done += (uint32_t)tty_write_held(&p->slave, kbuf, (int)chunk);
+        }
+        tty_unlock(&p->slave, flags);
+        if (over) {
             wake_master(p, &pushed);
             return (done > 0) ? (int32_t)done : -EIO;
         }
-        fit = pts_fit(p);
-        if (chunk > fit) {
-            chunk = fit;
-        }
-        done += (uint32_t)tty_write(&p->slave, kbuf, (int)chunk);
     }
     wake_master(p, &pushed); /* output pushed into m_buf: wake the master */
     p->node.mtime = pty_now();
@@ -1316,46 +1532,61 @@ static int32_t pts_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 static short pts_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pty *p = (struct pty *)e->priv;
+    uint32_t flags;
     short revents;
 
     if (pts_hung(e, p)) {
         return (short)TTY_HUNG_POLL;
     }
     revents = tty_poll(&p->slave, events, wq);
+    flags = tty_lock(&p->slave);
     if (!p->master_open) {
         revents |= POLLHUP;
     } else if (pts_fit(p) == 0) {
         revents &= (short)~POLLOUT;
     }
+    tty_unlock(&p->slave, flags);
     return revents;
 }
 
 /**
  * Drop one slave description. When the last one closes, the pair is hung
  * up and master readers are woken to read -EIO once the ring drains
- * (`ptm_read`), and the pair is freed if the master is closed too.
+ * (`ptm_read_in`), and the pair is freed if the master is closed too, which
+ * the big lock, taken when the caller has not, keeps to one of two closes.
  */
 static void pts_close(fd_entry_t *e)
 {
     struct pty *p = (struct pty *)e->priv;
+    uint32_t flags;
+    int big = !bkl_held();
 
     if (!p) {
         return;
     }
+    if (big) {
+        bkl_enter();
+    }
+    flags = tty_lock(&p->slave);
     if (p->slave_opens > 0) {
         p->slave_opens--;
     }
     if (p->slave_opens == 0) {
         p->hung_up = 1;
         wq_wake_all(&p->m_read_wq);
-        if (!p->master_open && p->opening == 0) {
-            pty_free(p);
-        }
+    }
+    tty_unlock(&p->slave, flags);
+    if (p->slave_opens == 0 && !p->master_open && p->opening == 0) {
+        pty_free(p);
+    }
+    if (big) {
+        bkl_exit();
     }
 }
 
-static const struct file_ops pts_ops = {pts_read,  pts_write, pts_poll, NULL,
-                                        pts_close, NULL,      NULL,     0};
+static const struct file_ops pts_ops = {
+    pts_read,  pts_write, pts_poll, NULL,
+    pts_close, NULL,      NULL,     FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 /* open paths */
 
@@ -1414,12 +1645,15 @@ static int session_has_ctty(int sid)
  */
 static void pts_bind(struct pty *p, fd_entry_t *e, int flags)
 {
+    uint32_t irq = tty_lock(&p->slave);
+
     e->priv = p;
     if (e->ofd) {
         e->ofd->tty_hangups = p->slave.vhangups;
     }
     p->slave_opens++;
     p->hung_up = 0;
+    tty_unlock(&p->slave, irq);
     if (!(flags & O_NOCTTY_FLAG) && p->slave.sid == 0 && current_proc->sid == current_proc->tgid &&
         !session_has_ctty((int)current_proc->sid)) {
         tty_make_sole_ctty(&p->slave, (int)current_proc->sid, (int)current_proc->pgid,
@@ -1434,10 +1668,10 @@ int pty_open_slave(int index, int flags)
 
 /** `pty_open_slave`, the description of the new descriptor naming `node`,
  * when it is not NULL, with a hold of its own on the node and its mount, as
- * a path open records a synthetic node (`synth_mount_record`), and taking
- * the path at `*path`, which a bind of /proc/PID/fd/N names it by; the
- * caller's reference stays the caller's, and so does `*path` on an error. */
-static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path)
+ * a path open records a synthetic node (`synth_mount_record`), and a copy of
+ * `path`, unless that is NULL, which a bind of /proc/PID/fd/N names it by; the
+ * caller's reference and `path` stay the caller's. */
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, const char *path)
 {
     static const unsigned access[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
                                        DEVFS_ACC_READ | DEVFS_ACC_WRITE,
@@ -1496,8 +1730,9 @@ static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, c
         vfs_desc_open(node->mnt);
         e->ofd->synth_mnt = node->mnt;
         e->ofd->synth_node = node->node;
-        e->ofd->dirpath = *path;
-        *path = NULL;
+        if (path) {
+            fd_opened_set(e->ofd, NULL, path + 1, (uint32_t)k_strlen(path + 1));
+        }
     }
     pts_bind(p, e, flags);
     fd_install(current_proc->fds, fd);
@@ -1506,7 +1741,7 @@ static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, c
 
 /** A kernel-held slave `t`'s `outq`: the bytes in `m_buf` and those its
  * holder has taken and not handed to its device, or 0 once the holder has
- * let go, as Linux's hvc_hangup drops its buffer. Interrupts off. */
+ * let go, as Linux's hvc_hangup drops its buffer. The pair's lock is held. */
 static unsigned int pty_kernel_outq(struct tty *t)
 {
     const struct pty *p = (const struct pty *)t->sink_ctx;
@@ -1539,62 +1774,38 @@ void pty_kernel_close(struct pty *p)
 uint32_t pty_kernel_feed(struct pty *p, const unsigned char *bytes, uint32_t n)
 {
     struct ptm_feed f;
-    uint32_t i;
 
     f.e = NULL;
     f.p = p;
     f.kbuf = bytes;
     f.chunk = n;
-    f.done = f.prior = f.ahead = f.acted = 0;
+    f.done = f.prior = 0;
     f.pushed = p->m_tail;
-    for (i = 0; i < n; i++) {
-        if (ptm_wait_feed(&f, &i) != 0) {
-            return i;
-        }
-        if (i >= n) {
-            break;
-        }
-        if (i < f.ahead) {
-            tty_input_looked(&p->slave, bytes[i]);
-        } else {
-            tty_input_char(&p->slave, bytes[i]);
-        }
+    if (ptm_feed_piece(&f) == 0) {
+        wake_master(p, &f.pushed);
     }
-    wake_master(p, &f.pushed);
-    return n;
+    return f.at;
 }
 
 uint32_t pty_kernel_take(struct pty *p, unsigned char *out, uint32_t n)
 {
-    uint32_t flags = kirq_save();
-    uint32_t i, have = pty_m_avail(p);
+    uint32_t flags = tty_lock(&p->slave);
 
-    if (n > have) {
-        n = have;
-    }
+    n = pty_m_take(p, out, n);
     p->k_held += n;
-    for (i = 0; i < n; i++) {
-        out[i] = p->m_buf[p->m_head & (PTY_BUF_SIZE - 1)];
-        p->m_head++;
-    }
-    kirq_restore(flags);
-    if (n > 0) {
-        wq_wake(&p->slave.input_wq, WQ_ROOM);
-    }
+    tty_unlock(&p->slave, flags);
     return n;
 }
 
 void pty_kernel_sent(struct pty *p, uint32_t n)
 {
-    uint32_t flags = kirq_save();
-    int empty;
+    uint32_t flags = tty_lock(&p->slave);
 
     p->k_held -= n < p->k_held ? n : p->k_held;
-    empty = p->k_held == 0 && pty_m_avail(p) == 0;
-    kirq_restore(flags);
-    if (n > 0 && empty) {
+    if (n > 0 && p->k_held == 0 && pty_m_avail(p) == 0) {
         wq_wake(&p->slave.input_wq, WQ_ROOM);
     }
+    tty_unlock(&p->slave, flags);
 }
 
 int32_t pty_kernel_slave_open(struct pty *p, struct fd_entry *e, int flags)
@@ -1686,7 +1897,9 @@ int pty_session_slave(int sid)
  * drain, which drains only while console_tty.sid is nonzero. That drain must
  * not run between the claim of the new terminal and the release of the
  * console, or it would drain serial input or deliver a signal for a terminal
- * the session no longer uses. The function is in this file because
+ * the session no longer uses, so interrupts are off across both; each
+ * terminal's lock is taken alone, and the big lock, which the caller holds,
+ * keeps every other claim out. The function is in this file because
  * it reaches both console_tty and the list of ptys.
  */
 void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial)
@@ -1698,19 +1911,13 @@ void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial)
         return;
     }
     flags = kirq_save();
-    keep->sid = sid;
-    keep->fg_pgid = pgid;
-    keep->fg_serial = serial;
+    tty_set_owner(keep, sid, pgid, serial);
     if (&console_tty != keep && console_tty.sid == sid) {
-        console_tty.sid = 0;
-        console_tty.fg_pgid = 0;
-        console_tty.fg_serial = 0;
+        tty_set_owner(&console_tty, 0, 0, 0);
     }
     for (p = ptys; p; p = p->next) {
         if (&p->slave != keep && p->slave.sid == sid) {
-            p->slave.sid = 0;
-            p->slave.fg_pgid = 0;
-            p->slave.fg_serial = 0;
+            tty_set_owner(&p->slave, 0, 0, 0);
         }
     }
     kirq_restore(flags);

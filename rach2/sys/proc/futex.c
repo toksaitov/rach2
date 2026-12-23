@@ -469,16 +469,16 @@ static int futex_sleeper_done(void *arg)
            futex_fired(s, current_proc->wakeup_fired) || (s->rt && s->steps != rtc_step_count());
 }
 
-/** Sleep on `s` until `futex_sleeper_done`, the tick waking the sleep once
- * the real-time clock is set (`rt_steps`), and count a deadline on real time
+/** Sleep on `s` until `futex_sleeper_done`, a step of the real-time clock
+ * waking the sleep too (`rt_steps`), and count a deadline on real time
  * again and sleep on while that leaves it to come. A deadline with a time
  * of the monotonic clock (`ns`) ends at that time, by the interrupt between
  * ticks, as Linux's hrtimer ends the wait (kernel/futex/waitwake.c:356-357),
  * and not at the tick; once it has (`futex_fired`), a step of real time
  * does not count it again, and a signal does not end the wait, as Linux's
  * futex_wait tests the timer before the signal. The expiry is judged by the
- * record the end of the timed wait reads under the run queues' lock
- * (`proc_wait_set`), since a pass on another processor may hold that lock
+ * record the end of the timed wait reads under the thread's own lock
+ * (`proc_wait_set`), since its timer on another processor may hold that lock
  * between its test of the time and its record of the expiry while a step
  * of the clock, which takes no such lock, lets the thread leave its wait;
  * in Linux the hrtimer's callback and clock_was_set's retrigger both run
@@ -1406,6 +1406,43 @@ static int pi_owner_matches(const struct futex_pi *pi, uint32_t word)
                          ((word & FUTEX_TID_MASK) == 0 && (word & FUTEX_OWNER_DIED)));
 }
 
+/** The thread the user word `word` names as its owner, into `*owner` with a
+ * reference that the caller drops: 0, -ESRCH for none, one that has ended or
+ * one past the release of its futexes, -EBUSY for one in that release, whose
+ * id `q` then has, or -EPERM for a kernel thread. A thread found is marked
+ * `pi_named` in the same hold of its record's lock as its end is ruled out,
+ * as Linux's attach_to_pi_owner holds the owner's pi_lock
+ * (kernel/futex/pi.c), so that the end either is seen here or finds the state
+ * (`proc_thread_gone`). */
+static int pi_owner_named(struct futex_q *q, uint32_t word, process_t **owner)
+{
+    process_t *p = proc_named_ref(word & FUTEX_TID_MASK);
+    uint32_t flags;
+    int rc = -ESRCH;
+
+    if (p) {
+        flags = task_lock(p);
+        if (p->state == PROC_ZOMBIE || p->state == PROC_UNUSED) {
+            rc = -ESRCH;
+        } else if (p->futex_exit_state) {
+            q->owner_tid = word & FUTEX_TID_MASK;
+            rc = p->futex_exit_state == 1 ? -EBUSY : -ESRCH;
+        } else if (!p->mm) {
+            rc = -EPERM;
+        } else {
+            p->pi_named = 1;
+            rc = 0;
+        }
+        task_unlock(p, flags);
+    }
+    if (rc != 0) {
+        proc_ref_put(p);
+        p = NULL;
+    }
+    *owner = p;
+    return rc;
+}
+
 /** Attach q to a PI owner, or acquire a free word for q's task.
  * The caller holds the big lock, the regions' lock to read and the target
  * key's bucket's lock, and spare is preallocated; the word is read and
@@ -1419,7 +1456,7 @@ static int pi_attach(uintptr_t addr, struct futex_q *q, struct futex_pi **spare,
     const void *space = q->target_space;
     uintptr_t key = q->target_key;
     struct futex_pi *pi = pi_find(space, key);
-    process_t *owner;
+    process_t *owner, *held = NULL;
     uint32_t word, seen, tid = pid_seen_by(current_proc, q->task->pid);
     int rc;
 
@@ -1449,23 +1486,16 @@ static int pi_attach(uintptr_t addr, struct futex_q *q, struct futex_pi **spare,
         if (rc != 0 || seen != word) {
             return rc != 0 ? -EFAULT : -EAGAIN;
         }
-        owner = proc_named(word & FUTEX_TID_MASK);
-        if (!owner || owner->state == PROC_ZOMBIE || owner->state == PROC_UNUSED) {
-            return -ESRCH;
+        rc = pi_owner_named(q, word, &held);
+        if (rc != 0) {
+            return rc;
         }
-        if (owner->futex_exit_state) {
-            q->owner_tid = word & FUTEX_TID_MASK;
-            return owner->futex_exit_state == 1 ? -EBUSY : -ESRCH;
-        }
-        if (!owner->mm) {
-            return -EPERM;
-        }
+        owner = held;
     }
-    if (trylock) {
-        return -EAGAIN;
-    }
-    if (pi_deadlock(q->task, owner)) {
-        return -EDEADLK;
+    rc = trylock ? -EAGAIN : pi_deadlock(q->task, owner) ? -EDEADLK : 0;
+    if (rc != 0) {
+        proc_ref_put(held);
+        return rc;
     }
     if (!pi) {
         pi = *spare;
@@ -1478,6 +1508,8 @@ static int pi_attach(uintptr_t addr, struct futex_q *q, struct futex_pi **spare,
         pi->next = pi_states;
         pi_states = pi;
     }
+    /* The owner's end lets the state go, under the big lock held here. */
+    proc_ref_put(held);
     pi->refs++;
     q->pi = pi;
     q->space = space;
@@ -1500,6 +1532,7 @@ static void pi_handoff(struct futex_pi *pi)
     q = pi_top(pi);
     pi->owner = q ? q->task : NULL;
     if (q) {
+        q->task->pi_named = 1; /* asleep in its call, so it has not ended */
         futex_unlink(q);
         q->task->pi_blocked = NULL;
         futex_wake_one(q);
@@ -1619,9 +1652,14 @@ static int pi_sleep(struct futex_q *q, uintptr_t addr)
  * each time avoids retaining a process record across a sleep or reap. */
 static int pi_owner_ready(void *arg)
 {
-    process_t *p = proc_named(*(uint32_t *)arg);
+    const process_t *p;
+    int ready;
 
-    return !p || p->futex_exit_state != 1;
+    rcu_read_lock();
+    p = proc_named(*(uint32_t *)arg);
+    ready = !p || p->futex_exit_state != 1;
+    rcu_read_unlock();
+    return ready;
 }
 
 /** Lock a PI futex, with an absolute real-time deadline for LOCK_PI or
@@ -1846,6 +1884,7 @@ static int pi_requeue_one(struct futex_q *q, uintptr_t addr, struct futex_pi **s
         q->pi->space = q->target_space;
         q->pi->key = q->target_key;
         q->pi->owner = q->task;
+        q->task->pi_named = 1; /* asleep in its call, so it has not ended */
         q->pi->refs = 1;
         q->pi->died = 0;
         q->pi->next = pi_states;
@@ -2097,21 +2136,32 @@ static void robust_walk(process_t *p, uintptr_t list, int narrow)
     }
 }
 
-/** The robust lists and the PI states are released under the big lock,
- * which every PI operation holds, before a bucket's lock is taken. */
+/**
+ * In the order of Linux's futex_cleanup (kernel/futex/core.c): the robust
+ * lists first, by the same steps as another thread's unlock and wake, and then
+ * the PI states. The mark comes before both, under the record's lock, so that
+ * no PI operation names the thread an owner after it (`pi_owner_named`), and
+ * the big lock, which every PI operation holds, is taken only for a thread
+ * that one has named.
+ */
 void proc_thread_gone(process_t *p)
 {
-    uint32_t zero = 0;
+    uint32_t zero = 0, flags = task_lock(p);
+    int named = p->pi_named;
 
-    bkl_enter();
     p->futex_exit_state = 1;
+    task_unlock(p, flags);
     if (p->robust_list != 0) {
         robust_walk(p, p->robust_list, 0);
     }
     if (p->compat_robust_list != 0) {
         robust_walk(p, p->compat_robust_list, 1);
     }
-    pi_exit(p);
+    if (named) {
+        bkl_enter();
+        pi_exit(p);
+        bkl_exit();
+    }
     p->futex_exit_state = 2;
     wq_wake_all(&pi_exit_queue);
     p->robust_list = 0;
@@ -2121,7 +2171,6 @@ void proc_thread_gone(process_t *p)
         (void)futex_wake(p->clear_child_tid, 1, FUTEX_MATCH_ANY, 0, 0);
     }
     p->clear_child_tid = 0;
-    bkl_exit();
 }
 
 long sys_set_robust_list(isr_params_t *params)
@@ -2144,6 +2193,47 @@ long sys_set_robust_list(isr_params_t *params)
     return 0;
 }
 
+/** Whether the caller may read where thread `t` keeps its robust list: one of
+ * its own process, a caller holding CAP_SYS_PTRACE, or one whose effective
+ * user id is `t`'s real or effective one and that is permitted each
+ * capability `t` is. */
+static int robust_list_may_read(const process_t *t)
+{
+    const struct cred *me = current_proc->cred, *c;
+    int own;
+
+    if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
+        return 1;
+    }
+    rcu_read_lock();
+    c = proc_cred(t);
+    own = (me->euid == c->ruid || me->euid == c->euid) && cred_caps_cover(me, c, 0);
+    rcu_read_unlock();
+    return own;
+}
+
+/** The head of the robust list, in `*head` the native one and in `*head32`
+ * the i386 one, of the thread the caller names `pid`, itself for 0: 0,
+ * -ESRCH for none, or -EPERM. */
+static int32_t robust_list_of(uint32_t pid, uintptr_t *head, uint32_t *head32)
+{
+    const process_t *t;
+    int32_t rc = 0;
+
+    rcu_read_lock();
+    t = pid != 0 ? proc_named(pid) : current_proc;
+    if (t == NULL || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED) {
+        rc = -ESRCH;
+    } else if (pid != 0 && !robust_list_may_read(t)) {
+        rc = -EPERM;
+    } else {
+        *head = t->robust_list;
+        *head32 = (uint32_t)t->compat_robust_list;
+    }
+    rcu_read_unlock();
+    return rc;
+}
+
 /**
  * The head is read from the thread's record before anything is copied out: a
  * copy may sleep to bring the caller's page in, and the thread may end and
@@ -2151,28 +2241,22 @@ long sys_set_robust_list(isr_params_t *params)
  */
 long sys_get_robust_list(isr_params_t *params)
 {
-    process_t *t = current_proc;
     uintptr_t head;
+    uint32_t head32;
     unsigned long len = sizeof(struct robust_head);
+    int32_t rc;
 
     if (!current_proc) {
         return -ESRCH;
     }
-    if (SC_ARG(params, 0) != 0) {
-        t = proc_named((uint32_t)SC_ARG(params, 0));
-        if (t == NULL || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED) {
-            return -ESRCH;
-        }
-        if (t->tg != current_proc->tg && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
-            ((current_proc->euid != t->ruid && current_proc->euid != t->euid) ||
-             !proc_caps_cover(current_proc, t, 0))) {
-            return -EPERM;
-        }
+    rc = robust_list_of((uint32_t)SC_ARG(params, 0), &head, &head32);
+    if (rc != 0) {
+        return rc;
     }
     if (sizeof(long) > 4u && in_compat_syscall()) {
         uint32_t w[2];
 
-        w[0] = (uint32_t)t->compat_robust_list;
+        w[0] = head32;
         w[1] = sizeof(struct robust_head32);
         if (copy_to_user((void __user *)SC_ARG(params, 2), &w[1], sizeof(w[1])) != 0 ||
             copy_to_user((void __user *)SC_ARG(params, 1), &w[0], sizeof(w[0])) != 0) {
@@ -2180,7 +2264,6 @@ long sys_get_robust_list(isr_params_t *params)
         }
         return 0;
     }
-    head = t->robust_list;
     if (copy_to_user((void __user *)SC_ARG(params, 1), &head, sizeof(head)) != 0 ||
         copy_to_user((void __user *)SC_ARG(params, 2), &len, sizeof(len)) != 0) {
         return -EFAULT;

@@ -2881,15 +2881,16 @@
         {"assertion_id": "memory-blocks", "checks": "/sys/devices/system/memory has a block size in bytes and memory0 online", "source": "program"},
         {"assertion_id": "swaps", "checks": "/proc/swaps has Linux's header and no swap area", "source": "program"},
         {"assertion_id": "snapshot-fork", "checks": "fork makes a child that sleeps in pause", "source": "program"},
-        {"assertion_id": "snapshot-open", "checks": "/proc/CHILD/stat opens while the child lives", "source": "program"},
+        {"assertion_id": "snapshot-open", "checks": "/proc/CHILD/stat opens twice while the child lives", "source": "program"},
         {"assertion_id": "child-state-s", "checks": "the child asleep in pause is in the state S", "source": "program"},
         {"assertion_id": "procs-blocked-zero", "checks": "/proc/stat counts no process blocked while the child sleeps in pause", "source": "program"},
         {"assertion_id": "fd-dir-size", "checks": "stat of /proc/CHILD/fd and fstat of a descriptor on it give the number of descriptors its listing has", "source": "program"},
         {"assertion_id": "snapshot-kill", "checks": "kill of the child with SIGKILL succeeds", "source": "program"},
         {"assertion_id": "snapshot-reap", "checks": "waitpid reaps the child", "source": "program"},
         {"assertion_id": "snapshot-entry-gone", "checks": "/proc/CHILD/stat no longer opens", "source": "program"},
-        {"assertion_id": "snapshot-reads", "checks": "the descriptor opened while the child lived still reads", "source": "program"},
+        {"assertion_id": "snapshot-reads", "checks": "the descriptor read in part while the child lived reads on", "source": "program"},
         {"assertion_id": "snapshot-starts-with-pid", "checks": "what it reads starts with the pid", "source": "program"},
+        {"assertion_id": "snapshot-unread-gone", "checks": "the first read of the other descriptor, after the child is gone, is ESRCH", "source": "program"},
         {"assertion_id": "snapshot-reread-gone", "checks": "a read of it from offset 0, which makes the text again, is ESRCH", "source": "program"},
         {"assertion_id": "fd-dir-gone", "checks": "fstat of the descriptor on /proc/CHILD/fd is ENOENT once the child is reaped", "source": "program"},
         {"assertion_id": "cmdline-newline", "checks": "/proc/cmdline ends with its newline", "source": "program"},
@@ -5047,6 +5048,7 @@
         {"assertion_id": "shm-link-unlink-enotdir", "checks": "In /dev/shm, unlink and rename of a link named with a trailing slash are ENOTDIR.", "source": "program"},
         {"assertion_id": "dev-types", "checks": "The d_type of every entry of /dev and /dev/pts matches lstat or is DT_UNKNOWN, with named types for /dev/null and the others.", "source": "program"},
         {"assertion_id": "proc-types", "checks": "The d_type of every entry of /proc and several of its directories matches lstat or is DT_UNKNOWN, with a named type for /proc/self.", "source": "program"},
+        {"assertion_id": "proc-list-ended", "checks": "A listing of /proc read a record at a time gives the last of five processes when the first, the third and the fourth end after the third was read.", "source": "program"},
         {"assertion_id": "root-bin-types", "checks": "With a directory argument, the d_type of every entry of / and /bin of that root matches lstat.", "source": "program"},
         {"assertion_id": "cpuinfo", "checks": "/proc/cpuinfo is a record of processor 0 with its flags.", "source": "program"},
         {"assertion_id": "self-mounts", "checks": "/proc/self/mounts is /proc/mounts.", "source": "program"},
@@ -7618,7 +7620,7 @@
     },
     {
       "case_id": "guest.default.chrootmusl",
-      "behavior": "chroot refuses what Linux refuses, and a process's root holds its paths, working directory, links and children inside it and keeps its directory busy.",
+      "behavior": "chroot refuses what Linux refuses, and a process's root holds its paths, working directory, links and children inside it and outlives its directory's name.",
       "units": ["default", "musl/chrootmusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -7636,7 +7638,7 @@
         {"assertion_id": "moved-cwd", "checks": "A working directory outside the new root moves to it, and a nested chroot gives it its path from the inner root.", "source": "program"},
         {"assertion_id": "tmpfs-root", "checks": "In a tmpfs jail an absolute symbolic link and a `..` climb resolve inside it.", "source": "program"},
         {"assertion_id": "busy-krffs", "checks": "While a child has its root in a KRFFS directory, rmdir of it is EBUSY, and it succeeds after the child ends.", "source": "program"},
-        {"assertion_id": "busy-tmpfs", "checks": "While a child has its root in the tmpfs, rmdir of the directory and umount2 of the tmpfs are EBUSY, and both succeed after the child ends.", "source": "program"},
+        {"assertion_id": "busy-tmpfs", "checks": "While a child has its root in the tmpfs, rmdir of the directory succeeds and leaves the child an empty root that takes no name, and umount2 of the tmpfs is EBUSY.", "source": "program"},
         {"assertion_id": "cleanup", "checks": "The KRFFS jails are removed.", "source": "program"}
       ],
       "branches": [],
@@ -8474,7 +8476,7 @@
     },
     {
       "case_id": "guest.default.threadscaling",
-      "behavior": "Creating held threads has bounded process-index work per creation; untimed blocked threads add no timer scan work. VMA gap candidates per creation stay bounded. With two runnable threads kept on one processor, ready entries examined stay within eight per selection plus 64 as blocked threads are added.",
+      "behavior": "Creating held threads has bounded process-index work per creation. VMA gap candidates per creation stay bounded. With two runnable threads kept on one processor, ready entries examined stay within eight per selection plus 64 as blocked threads are added.",
       "units": [
         "default",
         "musl/threadscaling"
@@ -8525,17 +8527,17 @@
         },
         {
           "assertion_id": "threads-16",
-          "checks": "all 16 threads are created and joined, within the process work, VMA gap, active timer and ready-list selection bounds",
+          "checks": "all 16 threads are created and joined, within the process work, VMA gap and ready-list selection bounds",
           "source": "program"
         },
         {
           "assertion_id": "threads-64",
-          "checks": "all 64 threads are created and joined, within the process work, VMA gap, active timer and ready-list selection bounds",
+          "checks": "all 64 threads are created and joined, within the process work, VMA gap and ready-list selection bounds",
           "source": "program"
         },
         {
           "assertion_id": "threads-256",
-          "checks": "all 256 threads are created and joined, within the process work, VMA gap, active timer and ready-list selection bounds",
+          "checks": "all 256 threads are created and joined, within the process work, VMA gap and ready-list selection bounds",
           "source": "program"
         }
       ],
@@ -8653,7 +8655,7 @@
       "assertions": [
         {
           "assertion_id": "counters",
-          "checks": "/proc/stat gives tlb_shootdowns, tlb_shootdown_ipis, tlb_shootdown_deferred, timer_passes_late and process_timer_passes",
+          "checks": "/proc/stat gives tlb_shootdowns, tlb_shootdown_ipis, tlb_shootdown_deferred and timer_passes_late",
           "source": "program"
         },
         {

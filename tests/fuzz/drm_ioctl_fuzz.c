@@ -23,6 +23,7 @@
  * fuzz-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_none.c
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/walkseq_host.c
  * fuzz-deps: tests/host/compat/hrtimer_host.c
+ * fuzz-deps: tests/host/compat/work_host.c
  *
  * The kernel's own sources are linked whole, each its own unit, and vkms
  * is included here, so that the harness reaches its composer and clock.
@@ -80,6 +81,7 @@
 #include "syscall.h"
 #include "timer.h"
 #include "../host/compat/hrtimer_host.h"
+#include "../host/compat/work_host.h"
 #include "../fuzz/fuzz.h"
 
 extern void *calloc(unsigned long count, unsigned long size);
@@ -627,12 +629,15 @@ void input_set_repeat(int delay_ms, int period_ms)
 }
 
 /** The harness has no console, so a key of a device goes nowhere. */
-void input_console_key(const void *device, unsigned int keycode, int value)
+void input_console_key(unsigned int keycode, int value)
 {
-    (void)device;
     (void)keycode;
     (void)value;
 }
+
+/** No key waits for the console. */
+void input_console_serve(void)
+{}
 
 /**
  * Take an event a program wrote to a keyboard's node, or an LED or repeat
@@ -662,7 +667,8 @@ void mouse_written(uint16_t type, uint16_t code, int32_t value)
 #define FDS 32
 static fd_entry_t fd_entries[FDS];
 static fd_table_t fd_table = {.chunks = {fd_entries}, .cap = FDS, .refs = 1, .lock = SPINLOCK_INIT};
-static process_t self;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
 static struct tgroup self_tg;
 static struct mm self_mm;
 
@@ -881,6 +887,16 @@ static void start(void)
         }
         debugfs_vops.put(&dfs_mnt, node);
     }
+}
+
+/** Run what the display has queued, and return how many commits' tails,
+ * drivers' works and hotplug events ran. */
+static int drm_atomic_commit_work(void)
+{
+    int was = drm_works_ran;
+
+    works_pass();
+    return drm_works_ran - was;
 }
 
 /** Let `frames` frames of a 60 Hz clock pass, a millisecond at a time:
@@ -1276,8 +1292,8 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     no_cursor = (flags & 2) != 0;
     compat = (flags & 4) != 0;
     start();
-    self.ruid = self.euid = self.suid = (flags & 1) ? 0 : 1000;
-    self.rgid = self.egid = self.sgid = (flags & 1) ? 0 : 1000;
+    self_cred.ruid = self_cred.euid = self_cred.suid = (flags & 1) ? 0 : 1000;
+    self_cred.rgid = self_cred.egid = self_cred.sgid = (flags & 1) ? 0 : 1000;
     memset(arena, 0, sizeof(arena));
     len = take16(&c) % (ARENA - DATA_OFF + 1);
     if (len > c.n) {

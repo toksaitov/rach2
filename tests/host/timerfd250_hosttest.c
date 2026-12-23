@@ -3,6 +3,7 @@
  * host-deps: tests/host/compat/spinlock_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-deps: rach2/sys/tick.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  */
 #include "timerfd_hosttest.c"
 

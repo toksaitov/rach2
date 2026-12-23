@@ -2,6 +2,7 @@
  * a table's entries in one array, `chunks[0]`, and stub the rest of fs/fd.c. */
 #include "fs/fd.h"
 #include "fs/file.h"
+#include "proc/process.h"
 
 /** These flat-table models have no global description list. */
 int32_t fd_files_creators(char *buf, uint32_t cap)
@@ -44,15 +45,25 @@ void fd_table_unlock(fd_table_t *table, uint32_t flags)
     (void)flags;
 }
 
+/** The table of `p`, or NULL; nothing is taken. */
+fd_table_t *fd_table_lock_of(const struct process *p, uint32_t *flags)
+{
+    *flags = 0;
+    return p->fds;
+}
+
 /** Whether `e` is open: published and not closing. */
 int fd_entry_open(const fd_entry_t *e)
 {
     return e->type != FD_TYPE_NONE && !e->pending && !(e->flags & FD_FLAG_CLOSING);
 }
 
-/** A copy of descriptor `fd`, below `cap`, without a reference; 0 or -EBADF. */
-int fd_peek(fd_table_t *table, int fd, fd_entry_t *out, int ref)
+/** A copy of descriptor `fd` of `p`, below `cap`, without a reference; 0 or
+ * -EBADF. */
+int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref)
 {
+    fd_table_t *table = p->fds;
+
     (void)ref;
     if (!table || fd < 0 || fd >= table->cap || !fd_entry_open(fd_slot(table, fd))) {
         return -9;

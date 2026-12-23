@@ -149,6 +149,7 @@ C_SRC_SHARED = kernel.c \
     sys/mm/swap.c \
     sys/mm/swapfile.c \
     sys/mm/zswap.c \
+    sys/proc/cred.c \
     sys/proc/process.c \
     sys/proc/exit.c \
     sys/proc/child_signal.c \
@@ -166,6 +167,7 @@ C_SRC_SHARED = kernel.c \
     sys/proc/suspend.c \
     sys/proc/wait_queue.c \
     sys/proc/mutex.c \
+    sys/proc/work.c \
     sys/proc/futex.c \
     sys/proc/ptrace.c \
     sys/proc/siginfo.c \
@@ -295,6 +297,7 @@ C_SRC_SHARED = kernel.c \
     sys/network/udp/udp.c \
     sys/network/tcp/tcp.c \
     sys/network/tcp/rcvwnd.c \
+    sys/network/socket/socklock.c \
     sys/network/socket/socket.c \
     sys/network/socket/dgq.c \
     sys/network/socket/address.c \

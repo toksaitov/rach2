@@ -10,20 +10,14 @@
  * none for another. */
 uint32_t cap_word(const process_t *p, uint32_t i)
 {
-    if (i > 1) {
-        return 0;
-    }
-    if (p->caps_own) {
-        return p->cap_prm[i];
-    }
-    return p->euid == 0 ? CAP_FULL_WORD(i) : 0u;
+    return i < 2 ? cred_cap_prm(p->cred, i) : 0u;
 }
 
 /** A word of the effective set, as `cap_eff_word` gives it in the first
- * user namespace (`proc_cap_eff`). */
+ * user namespace (`cred_cap_eff`). */
 uint32_t cap_eff_word(const process_t *p, uint32_t i)
 {
-    return i < 2 ? proc_cap_eff(p, i) : 0u;
+    return i < 2 ? cred_cap_eff(p->cred, i) : 0u;
 }
 
 /** Test one effective capability in the initial namespace. */

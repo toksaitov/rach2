@@ -230,18 +230,22 @@ int path_buf_cwd_retake(const char *path)
 
 int path_bufs_hold(const struct vfs_mount *mnt, const void *node)
 {
+    uint32_t flags = tasklist_read_lock();
     const process_t *pr;
-    int i;
+    int i, held = 0;
 
-    for (pr = proc_list; pr; pr = pr->next) {
-        for (i = 0; pr->paths_on_mounts && i < PATH_BUFS; i++) {
-            if (pr->path_mount[i] && pr->path_node[i] == node &&
-                vfs_mount_base(pr->path_mount[i]) == vfs_mount_base(mnt)) {
-                return 1;
-            }
+    proc_for_each(pr)
+    {
+        for (i = 0; pr->paths_on_mounts && i < PATH_BUFS && !held; i++) {
+            held = pr->path_mount[i] && pr->path_node[i] == node &&
+                   vfs_mount_base(pr->path_mount[i]) == vfs_mount_base(mnt);
+        }
+        if (held) {
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 void path_buf_set_mount(char *buf, struct vfs_mount *mnt)
@@ -396,9 +400,14 @@ void path_buf_put(char *buf)
     kfree_pages(buf, 1);
 }
 
+const char *fs_cwd(const struct fs_struct *fs)
+{
+    return fs->cwd_long ? fs->cwd_long : fs->cwd;
+}
+
 const char *proc_cwd(const struct process *p)
 {
-    return p->fs->cwd_long ? p->fs->cwd_long : p->fs->cwd;
+    return fs_cwd(p->fs);
 }
 
 void proc_cwd_read(const struct process *p, char *out)
@@ -410,6 +419,106 @@ void proc_cwd_read(const struct process *p, char *out)
     spin_unlock_irqrestore(&p->fs->lock, flags);
 }
 
+int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return fs ? 0 : -ENOENT;
+}
+
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+    int rc = -ENOENT;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        if (fs->root_name && k_strlen(fs->root_name) < cap) {
+            k_memcpy(buf, fs->root_name, k_strlen(fs->root_name) + 1);
+            rc = 0;
+        }
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return rc;
+}
+
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        if (out->mnt) {
+            vfs_ref_hold(out);
+            vfs_desc_open(out->mnt);
+        }
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return fs ? 0 : -ENOENT;
+}
+
+int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
+{
+    uint32_t flags = tasklist_read_lock();
+    const process_t *p;
+    struct vfs_ref at;
+    int held = 0;
+
+    proc_for_each(p)
+    {
+        held = proc_dir_of(p, root, &at) == 0 && at.mnt && at.node == node &&
+               vfs_mount_base(at.mnt) == vfs_mount_base(mnt);
+        if (held) {
+            break;
+        }
+    }
+    tasklist_read_unlock(flags);
+    return held;
+}
+
+int proc_cwd_of(const struct process *p, char *buf, int cap)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+    const char *cwd;
+    int n = fs ? 0 : -ENOENT;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        cwd = fs->cwd_long ? fs->cwd_long : fs->cwd;
+        while (n < cap && cwd[n]) {
+            buf[n] = cwd[n];
+            n++;
+        }
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return n;
+}
+
+int proc_umask_of(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    int mask = p->fs ? (int)p->fs->umask : -1;
+
+    task_unlock(p, flags);
+    return mask;
+}
+
 /**
  * Store the working directory's path: in the record when it fits `cwd`,
  * which almost every path does, and in a string from the heap when it is
@@ -417,7 +526,7 @@ void proc_cwd_read(const struct process *p, char *out)
  * point at either, and the switch is made under the `fs_struct`'s lock, so
  * that `proc_cwd_read` reads one path or the other whole.
  */
-int proc_cwd_set(struct process *p, const char *path)
+int fs_cwd_set(struct fs_struct *fs, const char *path)
 {
     uint32_t len = (uint32_t)k_strlen(path);
     char *heap = NULL, *old;
@@ -426,22 +535,27 @@ int proc_cwd_set(struct process *p, const char *path)
     if (len + 1 > VFS_PATH_MAX) {
         return -ENAMETOOLONG;
     }
-    if (len + 1 > sizeof(p->fs->cwd)) {
+    if (len + 1 > sizeof(fs->cwd)) {
         heap = kmalloc(len + 1);
         if (!heap) {
             return -ENOMEM;
         }
         k_memcpy(heap, path, len + 1);
     }
-    flags = spin_lock_irqsave(&p->fs->lock);
+    flags = spin_lock_irqsave(&fs->lock);
     if (!heap) {
-        k_memmove(p->fs->cwd, path, len + 1);
+        k_memmove(fs->cwd, path, len + 1);
     }
-    old = p->fs->cwd_long;
-    p->fs->cwd_long = heap;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
+    old = fs->cwd_long;
+    fs->cwd_long = heap;
+    spin_unlock_irqrestore(&fs->lock, flags);
     kfree(old);
     return 0;
+}
+
+int proc_cwd_set(struct process *p, const char *path)
+{
+    return fs_cwd_set(p->fs, path);
 }
 
 int proc_cwd_copy(struct process *to, const struct process *from)

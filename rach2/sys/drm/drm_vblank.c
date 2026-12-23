@@ -523,13 +523,14 @@ int drm_crtc_handle_vblank(struct drm_crtc *crtc)
     struct drm_vblank *v = &crtc->vblank;
     uint32_t flags = spin_lock_irqsave(&dev->event_lock);
     int64_t now = 0;
-    int on = 0;
+    int on = 0, unheld = 0;
 
     spin_lock(&dev->vbl_lock);
     if (v->enabled) {
         now = vblank_now();
         vblank_update_count(crtc, 1);
         on = 1;
+        unheld = dev->vblank_disable_immediate && v->refs == 0;
     }
     spin_unlock(&dev->vbl_lock);
     if (!on) {
@@ -540,7 +541,7 @@ int drm_crtc_handle_vblank(struct drm_crtc *crtc)
     send_due_events(crtc, 0);
     spin_lock(&dev->vbl_lock);
     if (v->enabled && v->refs == 0 &&
-        now - v->put_ns >= (int64_t)DRM_VBLANK_OFFDELAY_MS * 1000000) {
+        (unheld || now - v->put_ns >= (int64_t)DRM_VBLANK_OFFDELAY_MS * 1000000)) {
         vblank_disable(crtc);
         on = 0;
     }

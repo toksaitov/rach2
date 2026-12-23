@@ -1,6 +1,7 @@
 /* The shared boot (`kernel_main`), the mount of the root, the kernel debug
  * shell, and the end of a process by a signal and of the machine. */
 
+#include "sys/bkltimer.h"
 #include "sys/idle_timer.h"
 #include "sys/arch/arch.h"
 #include "kernel.h"
@@ -52,6 +53,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/work.h"
 #include "sys/power.h"
 #include "sys/evdev.h"
 #include "sys/proc/elf.h"
@@ -277,7 +279,7 @@ static void host_memory_hold(uint64_t first, uint64_t last)
     pci_host_reserve(first, last, 0);
 }
 
-static bool test_timer(void);
+static bool test_timer(uint32_t *waited_us);
 static bool test_udelay(uint32_t *measured_ms);
 static bool test_clock(uint32_t *measured_us, const char **why, uint32_t *walk_clock,
                        uint32_t *walk_tick);
@@ -287,12 +289,10 @@ static void test_preempt(void);
 static void exec_program(int argc, char *argv[]);
 static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uintptr_t sp);
 
-/* The tick count of the last pass over the sleepers and timers
- * (`timer_wake_pass`), whichever processor made it; for each processor past
- * the boot one, what its last tick read there, and how many of its ticks since
- * read the same (`timer_pass_late`); and the passes those processors made
- * for a late boot processor, under `clock_pass_lock`. */
-static volatile uint32_t timer_passed;
+/* For each processor past the boot one, the tick count its last tick read and
+ * how many of its ticks since read the same (`timer_pass_late`); and the
+ * passes of the clock those processors' ticks made for a late boot processor,
+ * under `clock_pass_lock`. */
 static uint32_t timer_seen[NR_CPUS];
 static uint32_t timer_unmoved[NR_CPUS];
 static uint32_t timer_passes_late;
@@ -309,7 +309,7 @@ static struct spinlock clock_pass_lock = SPINLOCK_INIT_NAMED("clock_pass");
 static uint32_t boot_ticks_skipped;
 #define BOOT_TICK_SKIPS 4u
 
-static int timer_clock_try(int late);
+static void timer_clock_try(int late);
 
 /**
  * Advance the clocks since boot by the raw ticks the clock says this
@@ -345,23 +345,7 @@ static void timer_clock_pass(void)
     (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
-/** Wake the timed sleepers and expire the timerfds whose tick has come; a
- * second pass at the same tick finds none. Each has a lock of its own, and
- * the caller holds no lock, the big lock included, with interrupts off. The
- * interrupt between ticks is programmed once, for the earliest time still
- * to come (`timer_wake_hold`). */
-static void timer_wake_pass(void)
-{
-    uint64_t now = tick_count();
-
-    timer_wake_hold();
-    proc_wake_sleepers(now);
-    timerfd_tick(now);
-    timer_wake_release();
-    timer_passed = (uint32_t)now;
-}
-
-/** Whether a pass left signals for a holder of the big lock to post: those of
+/** Whether signals wait for a holder of the big lock to post them: those of
  * the interval timers and the accounting, or of the POSIX timers. No lock. */
 static int timer_signals_due(void)
 {
@@ -374,6 +358,35 @@ static void timer_signals_post(void)
 {
     proc_tick_signals_post();
     ptimer_post_due();
+}
+
+/* Each processor's timer for an interrupt that somebody wants there and that
+ * the timer itself has no other work for: the signals that wait for the big
+ * lock, the watchdog of an idle processor and the timers of a virtual
+ * machine's processor. `at` is the time it waits for, 0 for none. Only its
+ * processor starts it, with interrupts off, so it is in no other tree. */
+static struct timer_wake {
+    struct hrtimer timer;
+    int64_t at;
+} timer_wakes[NR_CPUS];
+
+/** The function of such a timer: what is due is found by whoever asked. */
+static void timer_wake_event(struct hrtimer *timer)
+{
+    ((struct timer_wake *)(void *)timer)->at = 0;
+}
+
+void timer_wake_at(int64_t ns)
+{
+    uint32_t flags = kirq_save();
+    struct timer_wake *w = &timer_wakes[arch_cpu_id()];
+
+    if (w->at == 0 || ns < w->at) {
+        w->at = ns;
+        w->timer.fn = timer_wake_event;
+        hrtimer_start(&w->timer, ns);
+    }
+    kirq_restore(flags);
 }
 
 /** Have this processor's timer come again in a millisecond for the signals
@@ -401,64 +414,39 @@ static void timer_signals_try(void)
 }
 
 /**
- * The pass of an interrupt between ticks: the sleepers and timers whose
- * time of their clock has come before their tick, with the interrupt
- * programmed once for the earliest time still to come. The clock's pass,
- * which reads the reference counter three times, is made only when a tick
- * may have gone by (`rtc_pass_due`), since between two edges it counts
- * nothing. The wakes take only
- * their own locks, as Linux's hrtimer_interrupt takes only its processor's
- * base lock (kernel/time/hrtimer.c:1849, 1860). The signals of the POSIX
- * timers it expired are posted under the big lock, taken by a try, as the
- * tick takes it (`timer_lock_take`): when another processor holds it, they
- * retry on a one-millisecond event (`timer_signals_try`),
- * so that a holder elsewhere delays no wake and no tick here. Interrupts
- * are off and no lock is held.
+ * The clock's pass, which reads the reference counter three times, is made only
+ * when a tick may have gone by (`rtc_pass_due`), since between two edges it
+ * counts nothing. The timers' functions take only locks of their own, as those
+ * of Linux's hrtimer_interrupt do (kernel/time/hrtimer.c:1849, 1860). They may
+ * have left signals to post, SIGALRM or a POSIX timer's, which are posted under
+ * the big lock, taken by a try, as the tick takes it (`timer_lock_take`): when
+ * another processor holds it, they retry in a millisecond
+ * (`timer_signals_try`), so that a holder elsewhere delays no wake and no tick
+ * here. Or they have woken a thread that competes with the one this processor
+ * runs, whose slice then has an end (`sched_slice_rearm`).
  */
-void timer_hr_pass(void)
-{
-    uint64_t start = arch_cycles(), t;
-
-    timer_wake_hold();
-    if (rtc_pass_due()) {
-        (void)timer_clock_try(0);
-    }
-    t = bkl_tick_charge(BKL_TICK_EVENT_CLOCK, start);
-    timer_wake_pass();
-    timerfd_due();
-    t = bkl_tick_charge(BKL_TICK_EVENT_WAKE, t);
-    timer_signals_try();
-    t = bkl_tick_charge(BKL_TICK_EVENT_SIGNALS, t);
-    sched_slice_rearm();
-    (void)bkl_tick_charge(BKL_TICK_EVENT_SLICE, t);
-    timer_wake_release();
-    (void)bkl_tick_charge(BKL_TICK_EVENT, start);
-}
-
 void timer_queue_pass(void)
 {
     if (timer_tick_shared() && rtc_pass_due()) {
-        (void)timer_clock_try(0);
+        timer_clock_try(0);
     }
-    hrtimer_run();
+    if (hrtimer_run() != 0) {
+        timer_signals_try();
+        sched_slice_rearm();
+    }
 }
 
 /**
- * Whether this processor, not the boot one, should make the clock's pass
- * and the timer pass: no pass has moved on over two of its ticks,
- * so the boot processor's is late, as when it runs with
- * interrupts off; and a reference keeps the clock, so that any processor
- * may count the tick (`timer_tick_shared`), whose count then comes from the
- * reference and not from this processor's ticks. The count alone does not
- * tell, since a processor's own timers count the tick too and wake no
- * sleeper (`timer_queue_pass`). Linux's timers fire from
- * whichever processor's tick comes, and no futex, poll, epoll or timerfd
- * timeout waits on one processor's tick here either.
+ * Whether this processor, not the boot one, should make the clock's pass: the
+ * tick count has not moved on over two of its ticks, so the boot processor's
+ * is late, as when it runs with interrupts off; and a reference keeps the
+ * clock, so that any processor may count the tick (`timer_tick_shared`), whose
+ * count then comes from the reference and not from this processor's ticks.
  */
 static int timer_pass_late(void)
 {
     uint32_t c = arch_cpu_id();
-    uint32_t now = timer_passed;
+    uint32_t now = (uint32_t)kernel_ticks;
 
     if (timer_seen[c] != now) {
         timer_seen[c] = now;
@@ -477,19 +465,20 @@ uint32_t timer_late_passes(void)
     return timer_passes_late;
 }
 
-/** Make the clock's pass unless another processor is making it; 1 when
- * this tick made it. `late` counts a pass made for a late boot processor. */
-static int timer_clock_try(int late)
+/** Make the clock's pass unless another processor is making it, and wake the
+ * sleepers of real time if it brought a leap second. `late` counts a pass
+ * made for a late boot processor. */
+static void timer_clock_try(int late)
 {
     if (!spin_trylock(&clock_pass_lock)) {
-        return 0;
+        return;
     }
     if (late) {
         timer_passes_late++;
     }
     timer_clock_pass();
     spin_unlock(&clock_pass_lock);
-    return 1;
+    proc_clock_look();
 }
 
 /* The bit of row `row` of `bkl/tick` in a set of rows. */
@@ -498,9 +487,8 @@ static int timer_clock_try(int late)
 /**
  * The services that want the big lock now, as their rows in `bkl/tick`: the
  * ATA drives while a transfer waits, which a lost interrupt would leave
- * waiting, and the log while records are kept for a holder of the lock. The
- * lock checker's kernel wants it at each tick, for the look at the sockets.
- * Takes no lock.
+ * waiting, and the log while records are kept for a holder of the lock. Takes
+ * no lock.
  */
 static uint32_t timer_locked_rows(void)
 {
@@ -512,9 +500,6 @@ static uint32_t timer_locked_rows(void)
     if (klog_owed()) {
         rows |= TICK_ROW_BIT(BKL_TICK_KLOG);
     }
-#ifdef RACH2_LOCKDEP
-    rows |= TICK_ROW_BIT(BKL_TICK_REARM);
-#endif
     return rows;
 }
 
@@ -598,9 +583,6 @@ static uint64_t timer_locked_work(uint64_t t)
         klog_flush();
         t = bkl_tick_charge(BKL_TICK_KLOG, t);
     }
-#ifdef RACH2_LOCKDEP
-    socket_ready_check();
-#endif
     return t;
 }
 
@@ -755,7 +737,7 @@ static void timer_service_event(struct hrtimer *timer)
         spin_unlock(&service_lock);
         timer_service_install();
     }
-    (void)bkl_tick_charge(BKL_TICK_EVENT_SERVICE, start);
+    (void)bkl_tick_charge(BKL_TICK_SERVICE, start);
 }
 
 /** Start the timer for the time another processor gave; unrelated kicks leave
@@ -830,41 +812,35 @@ void timer_idle_notify(void)
  * again when a thread is selected. */
 void timer_idle_work(void)
 {
-    if (arch_cpu_id() != 0 || !this_cpu()->tick_stopped) {
-        return;
+    if (arch_cpu_id() == 0 && this_cpu()->tick_stopped) {
+        timer_clock_try(0);
     }
-    timer_wake_hold();
-    (void)timer_clock_try(0);
-    timer_wake_pass();
-    timer_signals_try();
-    timer_wake_release();
 }
 
 /**
- * Service a processor's scheduler tick, account its elapsed kernel tick
- * units, and preempt its current process.
+ * Service a processor's scheduler tick, account its elapsed kernel tick units,
+ * and preempt its current process.
  *
- * The tick runs without the big lock, as Linux's does
- * (`tick_sched_handle`, kernel/time/tick-sched.c:253-278, and
- * `update_process_times`, kernel/time/timer.c:2514-2529), in two parts. The
- * first runs on every tick, each step under a spinlock of its own. The boot
- * processor's tick makes the clock's pass, which advances the tick count
- * and carries the vDSO's clock on (`timer_clock_pass`), under
- * `clock_pass_lock`, one writer at a time; another processor's tick makes
- * it only when the boot processor's is late (`timer_pass_late`), and none
- * makes it while another is in it. Every tick then accounts itself as idle
- * or busy (`sched_account_tick`) and reads the watched TSC's span where it
- * is the processor's turn (`vclock_watch_cpu`), one that came in user mode
- * is a quiescent state of its processor (`rcu_tick`), and the tick that
- * made the clock's pass makes the timer pass, which wakes the sleepers and
- * timerfds whose time has come (`timer_wake_pass`). On the boot processor
- * the periodic work that has locks of its own follows (`timer_own_work`): the
- * lag device, the block requests' deadlines and the look for a lost interrupt
- * of a USB controller. A signal the accounting or the timer pass finds due,
- * SIGALRM, SIGVTALRM, SIGPROF or a POSIX timer's, is left for a holder of the
- * big lock to post (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since
- * signals are posted under it. The real-time timer is set again only once its
- * SIGALRM is posted; the timers of SIGVTALRM and SIGPROF and the POSIX timers
+ * The tick runs without the big lock, as Linux's does (`tick_sched_handle`,
+ * kernel/time/tick-sched.c:253-278, and `update_process_times`,
+ * kernel/time/timer.c:2514-2529), in two parts. The first runs on every tick,
+ * each step under a spinlock of its own. The boot processor's tick makes the
+ * clock's pass, which advances the tick count and carries the vDSO's clock on
+ * (`timer_clock_pass`), under `clock_pass_lock`, one writer at a time; another
+ * processor's tick makes it only when the boot processor's is late
+ * (`timer_pass_late`), and none makes it while another is in it. Every tick
+ * then accounts itself as idle or busy (`sched_account_tick`) and reads the
+ * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`),
+ * and one that came in user mode is a quiescent state of its processor
+ * (`rcu_tick`). On the boot processor the periodic work that has locks of its
+ * own follows (`timer_own_work`): the lag device, the block requests'
+ * deadlines and the look for a lost interrupt of a USB controller. No tick
+ * walks a list of timers: every sleeper, alarm and program's timer of a clock
+ * is in a processor's tree (hrtimer.h). A signal the accounting finds due,
+ * SIGVTALRM, SIGPROF or that of a POSIX timer of processor time, is left for a
+ * holder of the big lock to post (`proc_tick_signal`, `ptimer_fire_later`,
+ * timerfd.c), since signals are posted under it, as is SIGALRM by its timer.
+ * The timers of SIGVTALRM and SIGPROF and the POSIX timers of processor time
  * are set again at the tick, and expirations before the post go into the one
  * signal, a POSIX timer's into its overrun.
  *
@@ -878,58 +854,50 @@ void timer_idle_work(void)
  * tick and no idle entry takes the lock. Then each processor wakes the log's
  * readers when the log has grown (`kmsg_tick`).
  *
- * The tick is accounted as idle or busy before the timer pass can wake a
- * process: the accounting records what the processor was doing when this
- * tick arrived, not what it is about to do, and a busy tick is charged to
- * the process it interrupted, as user time when the interrupted code
- * segment is ring 3's and as system time otherwise; on the boot processor
- * the clock's pass comes first, so that the ticks it counts are charged by
- * this tick. The sleepers are woken whether or not the current process is in
- * a system call, so one parked inside its call becomes runnable on time. The
+ * The tick is accounted as idle or busy before a signal it posts can wake a
+ * process: the accounting records what the processor was doing when this tick
+ * arrived, not what it is about to do, and a busy tick is charged to the
+ * process it interrupted, as user time when the interrupted code segment is
+ * ring 3's and as system time otherwise; on the boot processor the clock's
+ * pass comes first, so that the ticks it counts are charged by this tick. The
  * handler runs with interrupts off, and nothing it calls waits on hardware.
  *
  * Then the handler counts the tick against the current thread's slice
- * (`sched_tick`), with the lock let go, and asks for a switch once the
- * slice has run out or a thread should run first; the interrupt's end takes
- * it (`sched_irq_exit`): at once when the current process is in user mode,
- * and at the call's exit
- * when it is inside a system call, since a switch in the middle of one is
- * unsafe; timer IRQs stay enabled during a call to keep the clock and the
- * timers going. A kernel thread defers
- * the switch to its next sleep or service point (`no_tick_switch`), as
- * Linux without CONFIG_PREEMPTION does, since its work changes state that
- * only the big lock guards. Process 0 and the debug shell's test threads
- * are switched at once, unless inside klog (`klog_inside`), in a record, a
- * console write or a console byte, as process 0 is while the debug shell
- * prints a line; such a thread gives way at a later tick.
+ * (`sched_tick`), with the lock let go, and asks for a switch once the slice
+ * has run out or a thread should run first; the interrupt's end takes it
+ * (`sched_irq_exit`): at once when the current process is in user mode, and at
+ * the call's exit when it is inside a system call, since a switch in the
+ * middle of one is unsafe; timer IRQs stay enabled during a call to keep the
+ * clock and the timers going. A kernel thread defers the switch to its next
+ * sleep or service point (`no_tick_switch`), as Linux without
+ * CONFIG_PREEMPTION does, since its work changes state that only the big lock
+ * guards. Process 0 and the debug shell's test threads are switched at once,
+ * unless inside klog (`klog_inside`), in a record, a console write or a
+ * console byte, as process 0 is while the debug shell prints a line; such a
+ * thread gives way at a later tick.
  *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`);
- * a locked part that ran inside a hold of the code the tick interrupted is
- * also charged to `nested`, since its time is that hold's.
+ * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`); a
+ * locked part that ran inside a hold of the code the tick interrupted is also
+ * charged to `nested`, since its time is that hold's.
  */
 static void timer_handler(isr_params_t *params)
 {
     int boot = arch_cpu_id() == 0;
     int nested = this_cpu()->bkl_depth > 0;
-    int passed = 0;
     uint64_t t = arch_cycles(), start;
 
     if (boot) {
-        passed = timer_clock_try(0);
+        timer_clock_try(0);
         t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     sched_account_tick(FRAME_USER(params) != 0, timer_tick_due());
     rcu_tick(FRAME_USER(params) != 0);
     t = bkl_tick_charge(BKL_TICK_ACCOUNT, t);
     if (!boot && timer_pass_late()) {
-        passed = timer_clock_try(1);
+        timer_clock_try(1);
         t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     vclock_watch_cpu();
-    if (passed) {
-        timer_wake_pass();
-        t = bkl_tick_charge(BKL_TICK_WAKE, t);
-    }
     if (boot) {
         t = timer_own_work(t);
     }
@@ -1018,22 +986,6 @@ static int32_t terminate_core(int32_t signo)
 }
 
 /**
- * Release what the end of process `pid`, the current one, gives up beyond
- * its threads: the console its session leads, hung up
- * (`tty_vhangup_session`), the pty slaves that session controls, each after
- * SIGHUP to its foreground group (`tty_disassociate`), and the framebuffer
- * it owns, so a later session can claim them.
- */
-static void terminate_release_session(uint32_t pid)
-{
-    if (tty_console_owned_by_leader((int)current_proc->sid, (int)pid)) {
-        tty_vhangup_session(&console_tty);
-    }
-    pty_release_leader((int)current_proc->sid, (int)pid);
-    fb_release_if_owner(pid);
-}
-
-/**
  * Print the line the probe runner scores for init `pid`, which ended with
  * its process's wait status `status`: sys_exit's for an exit, terminate's
  * for a signal. The status is the process's, so a thread that exit_group's
@@ -1080,11 +1032,7 @@ void init_end_line(uint32_t pid, int32_t status)
  * core and `proc_group_exit` run with interrupts off, since a fatal signal
  * posted from an interrupt begins the process's end too (`sig_complete`).
  *
- * The session the process leads gives up the console, its pty slaves and the
- * framebuffer (`terminate_release_session`): before the thread's cleanup
- * when it is the process's only thread, so that the timer's serial drain
- * does not deliver to a session being torn down, and after the cleanup when
- * it is the last of several. This thread releases the descriptor table and
+ * This thread releases the descriptor table and
  * its reference to the address space, switching off it before its page
  * directory can be freed. A thread that is not the last schedules away and
  * does not run again.
@@ -1101,7 +1049,6 @@ void terminate_current_process(int32_t signo)
     bool is_init;
     uint32_t pid;
     int core;
-    int alone;
     int last;
     int32_t event_status;
     process_t *dead;
@@ -1131,30 +1078,18 @@ void terminate_current_process(int32_t signo)
     }
     ptrace_event(PTRACE_EVENT_EXIT, (uint32_t)event_status);
     signal_exit_begin();
-    alone = current_proc->tg->live == 1;
-
-    if (alone) {
-        terminate_release_session(pid);
-    }
-
     last = proc_exit_cleanup(event_status);
     arch_irq_disable();
 
     if (!last) {
-        for (;;) {
-            arch_irq_disable();
-            schedule();
-            idle_wait_irq_off();
-        }
-    }
-    if (!alone) {
-        terminate_release_session(pid);
+        proc_task_dead();
     }
 
     if (is_init) {
         if (!debug_shell_is_home) {
             panic_init_died(); /* never returns */
         }
+        bkl_enter(); /* the end let it go; the shell runs under it */
         init_end_line(pid, current_proc->tg->exit_code);
         console_puts("Init process exited. Returning to kernel debug shell.");
 
@@ -1163,17 +1098,18 @@ void terminate_current_process(int32_t signo)
         dead = current_proc;
         init_pid = 0;
         sched_adopt(proc_idle);
-        free_process(dead);
+        if (proc_ended(dead->tg->leader)) {
+            proc_release(dead->tg->leader);
+        }
+        proc_ref_put(dead); /* the processor's, which no switch drops here */
 
         shell_reset_input();
 
         sched_disable();
 
         arch_run_on_stack((uintptr_t)stack + KERNEL_STACK_SIZE, shell_loop);
-    } else {
-        schedule();
-        k_panic("a dying process was scheduled again");
     }
+    proc_task_dead();
 }
 
 /**
@@ -1279,17 +1215,24 @@ static bool str_starts_with(const char *str, const char *prefix)
     return true;
 }
 
-/** Whether the tick advanced while the processor waited for an interrupt
- * five times. */
-static bool test_timer(void)
+/**
+ * Whether the tick arrives within five of its periods, which the counter of
+ * `k_udelay` measures; `*waited_us` is how long the wait was. The processor
+ * does not halt in it: any other interrupt ends a halt, so that a number of
+ * halts is no measure of time, and where no interrupt arrives none ends it.
+ */
+static bool test_timer(uint32_t *waited_us)
 {
-    uint32_t start_ticks;
-    uint32_t i;
+    uint32_t start_ticks = (uint32_t)kernel_ticks;
+    uint32_t step;
 
-    start_ticks = (uint32_t)kernel_ticks;
-
-    for (i = 0; i < 5; ++i) {
-        idle_wait_irq_on();
+    *waited_us = 0;
+    while ((uint32_t)kernel_ticks == start_ticks && *waited_us < 5u * TICK_US) {
+        step = k_udelay_measured(100);
+        if (step == 0) {
+            break; /* no counter runs */
+        }
+        *waited_us += step;
     }
 
     return (uint32_t)kernel_ticks != start_ticks;
@@ -1508,14 +1451,11 @@ static process_t *test_process(page_dir_t *dir, void (*entry)(void))
     return p;
 }
 
-/** Give back a process of `test_process` that will not run again, and its
- * stack. A NULL `p` is ignored. */
+/** Give back a process of `test_process` that will not run again, and with
+ * it its stack. A NULL `p` is ignored. */
 static void test_process_free(process_t *p)
 {
-    if (p) {
-        kstack_free(p->kernel_stack);
-        free_process(p);
-    }
+    free_process(p);
 }
 
 /* Context-switch test state, shared between the two cooperating processes. */
@@ -2038,6 +1978,8 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     if (init_pid == 0) {
         init_pid = user_proc->pid;
         user_proc->tg->unkillable = !debug_shell_is_home;
+        bkl_timer_thread_make();
+        work_threads_start();
         platform_threads_start();
         hda_thread_start();
         usb_thread_start();
@@ -3853,11 +3795,12 @@ static void check_timing(void)
 {
     uint32_t measured_ms = 0;
     uint32_t measured_us = 0;
+    uint32_t tick_us = 0;
     uint32_t walk_clock = 0, walk_tick = 0;
     const char *why = "", *reference;
     int delay_ok, walk_ok, clock_ok, tick_ok;
 
-    tick_ok = test_timer();
+    tick_ok = test_timer(&tick_us);
     delay_ok = test_udelay(&measured_ms);
     walk_ok = test_clock(&measured_us, &why, &walk_clock, &walk_tick);
     clock_ok = timer_clock_check();
@@ -3868,7 +3811,7 @@ static void check_timing(void)
          "tick %d Hz, 200 ms delay measured %d ms, 2000 us wait measured %d us",
          (int)platform_timer_hz(), (int)measured_ms, (int)measured_us);
     if (!tick_ok) {
-        klog(KLOG_WARN, "timing", "the tick did not arrive while the processor halted five times");
+        klog(KLOG_WARN, "timing", "the tick did not arrive in %d us", (int)tick_us);
     }
     if (!delay_ok) {
         klog(KLOG_WARN, "timing", "the 200 ms delay was not 150 to 350 ms by the tick");
@@ -5147,6 +5090,7 @@ void kernel_main(const struct boot_info *boot)
 
     fpu_init();
     block_request_init();
+    fd_init();
 
     init_mm();
     klog(KLOG_DEBUG, "boot", "memory manager: ready");

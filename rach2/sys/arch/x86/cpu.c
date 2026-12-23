@@ -15,12 +15,16 @@
 #include "../arch.h"
 #include "../../cmdline.h"
 
+/** Each execve asks, and `cpuid` leaves a guest for its hypervisor, so the word
+ * is read once, as Linux keeps it in `boot_cpu_data`. */
 uint32_t arch_hwcap(void)
 {
-    uint32_t edx = 0;
+    static uint32_t hwcap; /* 0 until the first call; every processor has the FPU's bit */
 
-    kcpu_id(1, NULL, NULL, NULL, &edx);
-    return edx;
+    if (hwcap == 0) {
+        kcpu_id(1, NULL, NULL, NULL, &hwcap);
+    }
+    return hwcap;
 }
 
 void arch_irq_enable(void)

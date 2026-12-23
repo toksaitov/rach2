@@ -15,6 +15,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  * host-inputs: tests/fixtures/lenovo-gpu/i915_vbt.bin
  *
  * The rows: the readout of pipe A, the eDP transcoder, DDI A, the plane and the
@@ -1303,17 +1304,22 @@ static void row_boosts(void)
     unsignaled = 0;
 }
 
-/** The vblanks of the frame counter while the interrupt was off are
- * counted when it comes on again. */
+/** The interrupt stays on past the vblank that sends a flip's event and goes
+ * off at the next, which nobody holds; the vblanks of the frame counter
+ * while it was off are counted when it comes on again. */
 static void row_count(void)
 {
     uint64_t before;
-    int i;
+    int i, n0 = nsent;
 
-    model.now_us += (uint64_t)DRM_VBLANK_OFFDELAY_MS * 1000u;
+    CHECK(page_flip(fb_con, DRM_MODE_PAGE_FLIP_EVENT, 0) == 0, "count: a flip");
+    frame();
+    CHECK(nsent == n0 + 1 && pa->base.vblank.refs == 0 && pa->base.vblank.enabled && pa->vbl_on &&
+              !(reg(DEIMR) & DE_PIPE_VBLANK_IVB(0)),
+          "count: the vblank that sends its event leaves the interrupt on");
     frame();
     CHECK(!pa->base.vblank.enabled && !pa->vbl_on && (reg(DEIMR) & DE_PIPE_VBLANK_IVB(0)),
-          "count: the interrupt off once nothing holds it");
+          "count: the next, which nothing holds, turns it off");
     before = pa->base.vblank.count;
     for (i = 0; i < 5; i++) {
         frame();

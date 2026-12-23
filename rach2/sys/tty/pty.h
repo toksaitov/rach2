@@ -27,11 +27,26 @@
  * when the master and every slave description have closed. The slave reuses
  * every tty service (termios, winsize, ISIG, sessions/job-control) on its
  * struct tty.
+ *
+ * Both ends are read, written and polled without the big lock. The slave's
+ * lock (`tty_lock`) is the pair's: over the ring, its counts, the packet
+ * status, `k_held` and the master's `m_writing` and `m_stopped`. A read holds
+ * its end's mutex, `m_read` or `s_read`, across its copies and its wait, as
+ * Linux's n_tty_read holds atomic_read_lock, so that two reads of one end do
+ * not share a line or a piece of output. `master_open`, `slave_opens` and
+ * `hung_up` change under the big lock and the pair's, so that a holder of
+ * either reads them. `opening`, `locked`, the list of the pairs, the instances
+ * and `node` are the big lock's, but for the times in `node`, a word each,
+ * which a read and a write of the slave store under no lock.
+ *
+ * The pair lives while a description of either end is open, so a call on one
+ * needs no more to keep it; the closes that free it run under the big lock.
  */
 #ifndef _PTY_H_
 #define _PTY_H_
 
 #include "../lib/kint.h"
+#include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 #include "tty.h"
 
@@ -96,6 +111,8 @@ struct pty {
     uint32_t m_tail;                   /* bytes produced by the slave sink */
     /* The master's readers, writers and pollers; the slave's space_wq. */
     wait_queue_t m_read_wq;
+    struct mutex m_read; /* one read of the master at a time */
+    struct mutex s_read; /* one read of the slave */
 
     int master_open;   /* the master descriptor is open */
     int slave_opens;   /* count of open slave descriptions (distinct OFDs) */
@@ -266,6 +283,13 @@ const struct file_ops *pty_slave_ops(void);
 const char *pty_session_node(int sid);
 
 struct kernel_iovec;
+
+/** Read the slave's output from the held master descriptor `e` into an
+ * imported vector, `iov` as for `pty_master_writev`: one read, whose bytes, a
+ * packet's status byte among them, go on from element to element, as Linux's
+ * tty_read gives its iterator to one read. Returns the bytes copied, as the
+ * master's read(2) does, whose vector has one element. May sleep. */
+int32_t pty_master_readv(struct fd_entry *e, const struct kernel_iovec *iov, int count);
 
 /** Write an imported vector to the held master descriptor `e`, with the
  * master's write lock held across every element and user copy. `iov` has

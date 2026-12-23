@@ -231,8 +231,10 @@ int procfs_ns_hold(int pid, int kind, struct ns_common **out);
 /**
  * The file /proc/<pid>/exe reaches, which the resolver goes on from: the
  * mount and the node of the program's file the process's address space keeps
- * (`mm_exe_open`), which stay while nothing sleeps. 0, -ENOENT for no such
- * process or no program, or -EACCES as for the link's text.
+ * (`mm_exe_open`), counted and held for the caller, which gives them back with
+ * `vfs_desc_close`, since the process's end lets go of the file without the
+ * big lock. 0, -ENOENT for no such process or no program, or -EACCES as for
+ * the link's text, with nothing held.
  */
 int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
 
@@ -246,16 +248,17 @@ struct vfs_name *procfs_exe_entry(int pid, int use_real);
  * when more of a path comes after the link: for /proc/PID/fd/N, the mount and
  * the node of the file or directory the descriptor is open on; for
  * /proc/PID/cwd and root, those of the process's working directory and root.
- * The node is not held: the descriptor is read under its table's lock, and
- * the node stays while the caller, which holds the big lock that the release
- * of a description on a mount takes, does not sleep. A positive length
- * gives a pathname in buf. When out->mnt is set the name is relative to
- * that mount's root. Otherwise it is absolute. Returns 0 with an object, the
- * path's length, or a negative errno: -ENOENT for no such process or
- * descriptor, -EACCES for a caller that may not read the process's memory,
- * as Linux asks a ptrace read check of these links, and -ENOTDIR for a
- * descriptor on anything that is neither a file nor a directory, a pipe, a
- * socket or a device, which no path goes on past.
+ * The mount is counted and the node held under the lock of the descriptor table
+ * or of the process's directories, since a close and the process's end let go
+ * of them without the big lock, which the caller has; it gives them back with
+ * `vfs_desc_close`. A positive length gives a pathname in buf, with nothing
+ * held. When out->mnt is set the name is relative to that mount's root, and the
+ * mount stays while the caller does not sleep. Otherwise it is absolute.
+ * Returns 0 with an object, the path's length, or a negative errno: -ENOENT for
+ * no such process or descriptor, -EACCES for a caller that may not read the
+ * process's memory, as Linux asks a ptrace read check of these links, and
+ * -ENOTDIR for a descriptor on anything that is neither a file nor a directory,
+ * a pipe, a socket or a device, which no path goes on past.
  */
 int procfs_link_target(const struct vpath *vp, struct vfs_ref *out, char *buf, int cap,
                        int use_real);
@@ -287,10 +290,13 @@ int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int h
  * names: -EBADF when it is not open. */
 int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct fd_kept **kept);
 
-/** PID-directory enumeration: the pid in the caller's PID namespace of the
- * `n`th process it sees, counting from 0, one for each thread group, or -1
- * past the end. */
-int procfs_nth_pid(int n, const struct synth_view *v);
+/** The listing of the process directories: the kernel's id of the process
+ * with the least number at or above `*number` in the PID namespace of the
+ * view `v`, among those the caller sees there, one for each thread group;
+ * `*number` is set to its number. -1 past the last. A listing goes on from
+ * the number after the one it gave, so a process that ends meanwhile moves
+ * no other, as with Linux's `next_tgid`. The caller holds the big lock. */
+int procfs_next_pid(uint32_t *number, const struct synth_view *v);
 
 /*
  * The inode numbers stat gives /proc and its files outside /proc/<pid>, one

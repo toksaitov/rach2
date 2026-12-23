@@ -3,7 +3,7 @@
  * records of the screen, the backlights, the log and the clock.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/atomic_host.c
  *
  * The rows: `consoleblank=` sets the time; the text console blanks once
  * that time has passed without a poke, painting the screen black and
@@ -99,11 +99,20 @@ int fb_is_held(void)
     return held;
 }
 
+/* Whether another processor's key comes while the screen is painted black,
+ * before the console is marked blank. */
+static int poke_meanwhile;
+
 /** Record the screen painted black or shown again. */
 void textcon_blank(int blank)
 {
     CHECK(locked, "the screen is blanked under the console's lock");
     if (blank) {
+        if (poke_meanwhile) {
+            poke_meanwhile = 0;
+            kernel_ticks++;
+            console_poke();
+        }
         screen_blanks++;
     } else {
         screen_unblanks++;
@@ -222,6 +231,19 @@ static void row_text_console(void)
           "a poke shows the screen, the display and the backlights at the next tick");
 }
 
+/** A key that comes on another processor in the middle of a blank, which finds
+ * the console not blank yet, lights the screen again. */
+static void row_poke_beside_blank(void)
+{
+    console_poke();
+    reset();
+    poke_meanwhile = 1;
+    ticks(5 * TICK_HZ);
+    CHECK(screen_blanks == 1 && !poke_meanwhile, "the console blanks as the key comes");
+    CHECK(!console_is_blank() && screen_unblanks == 1 && light_ons == 1 && display_ons == 1,
+          "and shows the screen again at once");
+}
+
 /** A DRM master's hold leaves the screen and the backlights alone. */
 static void row_drm_master(void)
 {
@@ -338,6 +360,7 @@ static void row_times(void)
 int main(void)
 {
     row_text_console();
+    row_poke_beside_blank();
     row_drm_master();
     row_fb_owner();
     row_fb_undarkened();

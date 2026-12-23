@@ -32,6 +32,13 @@ struct page_dir;
  * processor's requests (`smp_service`). Never under a spinlock. */
 void bkl_enter(void);
 
+/** Take the big lock, for a kernel thread that does not hold it and has
+ * interrupts on: they stay on while it waits, so that the wait, however long,
+ * holds up nothing else on this processor, and are off on return. The thread
+ * claims its turn as `bkl_enter` does. No statistic counts the wait, which
+ * takes in the interrupts served meanwhile. */
+void bkl_enter_open(void);
+
 /** Nonzero when the running thread holds the big lock: this processor's
  * depth, which goes with the thread across a switch. Any context. */
 int bkl_held(void);
@@ -111,6 +118,18 @@ void bkl_take(int depth);
  * thread in a system call also charges the call's slept row; a kernel thread
  * marked in a call (`flusher_main`) charges none, since it has no call. */
 void bkl_take_as(int depth, int key);
+
+/**
+ * Let go of the big lock across a step that needs nothing it guards, where
+ * the caller could sleep, and return the depth for `bkl_resume`; 0, with
+ * nothing let go, for a caller that does not hold the lock, has interrupts
+ * off or is in an interrupt, where `sched_give_way` gives nothing away
+ * either. To the code around it the step is a sleep.
+ */
+int bkl_pause(void);
+
+/** Take the big lock again at `depth`, as `bkl_pause` returned it. */
+void bkl_resume(int depth);
 
 /** The processors started and taking work, the boot processor counted. */
 int smp_cpu_count(void);
@@ -430,35 +449,32 @@ int32_t smp_profile_show(void *data, char *buf, uint32_t cap);
 int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
 
 /* The rows of the tick's counts (`bkl_tick_charge`, debugfs's `bkl/tick`):
- * the parts of a tick in the order it runs them. `CLOCK`, `ACCOUNT` and
- * `WAKE` run without the big lock, on every processor for the accounting
- * and on the one that makes the clock's pass for the other two, and so do
- * the services with locks of their own, `HDA` to `VBLANK`: `BLOCK_LAG` and
- * `BLOCK_REQUEST` on the boot processor's ticks, the wake of the log's readers
- * in `SPEAKER` on every tick, and the others by their timers. `LOCK` is the
- * tick's try for the big lock, or its wait, and
- * the rows after it run under the lock: the signals of the tick posted, the
- * timers of the load average, the pressure and free memory, `LOAD`, the other
- * services, `NETDEV` to `KLOG`, most by a timer of each, and `REARM`, the boot
- * processor's question to those without one when they are next due, which
- * takes the lock only for USB. `NESTED` counts
- * the ticks whose locked part ran inside a hold the interrupted code
- * already had, with that part's time, which the rows count too: such time
- * is the interrupted hold's, not vector 32's.
+ * the parts of a tick in the order it runs them. `CLOCK` and `ACCOUNT` run
+ * without the big lock, the second on every processor and the first on the one
+ * whose tick makes the clock's pass, and so do the services with locks of their
+ * own, `HDA` to `VBLANK`: `BLOCK_LAG` and `BLOCK_REQUEST` on the boot
+ * processor's ticks, the wake of the log's readers in `SPEAKER` on every tick,
+ * and the others by their timers. `LOCK` is the tick's try for the big lock, or
+ * its wait, and the rows after it run under the lock: the signals of the tick
+ * posted, the timers of the load average, the pressure and free memory, `LOAD`,
+ * and the other services, `NETDEV` to `KLOG`, most by a timer of each. `REARM`,
+ * the boot processor's question to those without one when they are next due,
+ * takes no big lock. `NESTED` counts the ticks whose locked part ran inside a
+ * hold the interrupted code already had, with that part's time, which the rows
+ * count too: such time is the interrupted hold's, not vector 32's.
  *
  * The rows from `INTERRUPT` count the local timer's interrupts whole and by
  * their parts outside the lock, on every processor, and overlap the rows of
  * the tick: `INTERRUPT` from the router's entry to its handler's end,
  * `STALE` one that served nothing, `ENTER` the part before the handler,
- * `SLICE_END` the handler of a slice's end alone, `EVENT` the pass of an
- * event (`timer_hr_pass`) and `EVENT_CLOCK` to `EVENT_SLICE` its parts,
- * `SCHED` the tick's step of the scheduler, and `COUNT`, `VDSO` and `GAP`
- * the three parts of the clock's pass, whoever makes it, each of which
- * reads the reference counter. */
+ * `SLICE_END` the handler of a slice's end alone, `SERVICE` the run of the
+ * boot processor's services by their timer, `SCHED` the tick's step of the
+ * scheduler, `COUNT`, `VDSO` and `GAP` the three parts of the clock's pass,
+ * whoever makes it, each of which reads the reference counter, and `QUEUE` the
+ * pass over the processor's timers (`timer_queue_pass`). */
 enum bkl_tick_row {
     BKL_TICK_CLOCK,
     BKL_TICK_ACCOUNT,
-    BKL_TICK_WAKE,
     BKL_TICK_HDA,
     BKL_TICK_BLOCK_LAG,
     BKL_TICK_BLOCK_REQUEST,
@@ -488,12 +504,7 @@ enum bkl_tick_row {
     BKL_TICK_STALE,
     BKL_TICK_ENTER,
     BKL_TICK_SLICE_END,
-    BKL_TICK_EVENT,
-    BKL_TICK_EVENT_CLOCK,
-    BKL_TICK_EVENT_WAKE,
-    BKL_TICK_EVENT_SIGNALS,
-    BKL_TICK_EVENT_SERVICE,
-    BKL_TICK_EVENT_SLICE,
+    BKL_TICK_SERVICE,
     BKL_TICK_SCHED,
     BKL_TICK_COUNT,
     BKL_TICK_VDSO,
@@ -570,18 +581,6 @@ void smp_tlb_shootdown(const struct page_dir *dir, uintptr_t start, uintptr_t en
 void smp_tlb_shootdown_spaces(const struct page_dir *const *dirs, int n);
 
 /**
- * Wait until no TLB shootdown is reading the processors' current threads:
- * `free_process` calls it once the record has left every processor and
- * before the record is freed, since a shootdown reads another processor's
- * `current` without the big lock that the free holds, and a record it read
- * just before its processor switched away is read again in the same scan,
- * as Linux's flush_tlb_mm_range reads only state of each processor's own
- * (arch/x86/mm/tlb.c). Taking `ipi_lock`, which the scan holds throughout,
- * is enough: a scan that begins after reads the processor's new thread.
- */
-void smp_record_quiesce(void);
-
-/**
  * Drop the translations of the kernel pages [`start`, `end`), or every
  * translation when `start` is CPU_TLB_ALL or the range is longer than 33
  * pages, on each other processor online, and wait until each has, as
@@ -643,9 +642,10 @@ void smp_barrier(uint64_t cpus, int sync_core);
  * (kernel/smp.c:630-690). On this processor `fn` runs at once; on a
  * processor that is not online it does not run. Another processor runs it
  * in the interprocessor interrupt, or in a wait with interrupts off, which
- * answers requests: `fn` neither sleeps nor takes the big lock or a
- * spinlock its caller may hold. Any context but an NMI; interrupts are off
- * while the caller waits.
+ * answers requests: `fn` neither sleeps, nor takes the big lock or a
+ * spinlock its caller may hold, nor allocates or frees memory, since it may
+ * run where the heap has let one of its locks go to wait for another. Any
+ * context but an NMI; interrupts are off while the caller waits.
  */
 void smp_call(int cpu, void (*fn)(void *), void *arg);
 

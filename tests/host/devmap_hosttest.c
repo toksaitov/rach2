@@ -9,6 +9,8 @@
  * host-deps: tests/host/compat/mmap_lock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -324,6 +326,18 @@ void bkl_exit(void)
     }
 }
 
+/** 0: no other processor waits for the big lock here. */
+int bkl_pause(void)
+{
+    return 0;
+}
+
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
+{
+    (void)depth;
+}
+
 /** No hold of the big lock is measured here, so no scope is named. */
 const char *bkl_mem_scope(int kind, const char *site)
 {
@@ -394,6 +408,14 @@ void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
     (void)dir;
     (void)va;
     (void)phys;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */
@@ -493,12 +515,6 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     (void)flags;
-}
-
-/** 1: the test has no interrupt flag, and nothing turns interrupts on. */
-int kirq_enabled(void)
-{
-    return 1;
 }
 
 /** Print nothing. */
@@ -663,12 +679,6 @@ void mm_get(struct mm *mm)
 
 /** Nothing, as `mm_get`. */
 void mm_put(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Nothing, as `mm_get`. */
-void mm_put_async(struct mm *mm)
 {
     (void)mm;
 }

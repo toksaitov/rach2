@@ -12,6 +12,7 @@
 #include "../fs/vfs.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../panic.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -348,46 +349,29 @@ static void rss_clear(struct mm *mm)
 
 void mm_get(struct mm *mm)
 {
-    mm->users++;
+    ref_get(&mm->users);
 }
 
 int mm_get_live(struct mm *mm)
 {
-    if (mm->users == 0) {
-        return 0;
-    }
-    mm->users++;
-    return 1;
+    return ref_get_live(&mm->users);
 }
 
 /* The spaces whose last count `mm_put_async` dropped, linked by `put_next`,
- * and what kmmput, which ends them, waits on. Under the big lock. */
+ * under `put_lock`, and what kmmput, which ends them, waits on. */
 static struct mm *put_list;
+static struct spinlock put_lock = SPINLOCK_INIT_NAMED("mm_put_lock");
 static wait_queue_t put_wq;
 
-/** End the space `mm`, whose last user has gone (`mm_put`).
- *
- * A victim's space stays on the list that the choice of a victim waits for
- * until its pages are back (`mem_oom_freed`), since the walk gives way and
- * the thread that makes it may be any user's, of any memory group. */
-static void mm_end(struct mm *mm)
+/** Let go of the files the dead space `mm` ran from, and of a victim's place
+ * on the list that the choice of a victim waits for (`mem_oom_freed`), under
+ * the big lock, which both lists and the close of a file need. */
+static void mm_end_files(struct mm *mm)
 {
-    struct page_dir *dir;
-
-    mmn_release(mm);
-    arch_mm_release(mm);
-    dir = mm->dir;
-    smp_space_release(dir);
-    rss_clear(mm);
-    dir_forget(mm);
-    mm->dir = NULL;
-    mm->space_root = 0;
-    free_user_pages(dir);
-    free_page_directory(dir);
+    bkl_enter();
     if (mm->oom_victim) {
         mem_oom_freed(mm);
     }
-    vm_free(&mm->vm);
     if (mm->interp_file) {
         struct open_file *ofd = mm->interp_file;
         struct vfs_mount *locked = fs_exe_lock(ofd);
@@ -396,24 +380,67 @@ static void mm_end(struct mm *mm)
         fs_exe_close(ofd, locked);
     }
     mm_exe_close(mm);
+    bkl_exit();
+}
+
+/**
+ * End the space `mm`, whose last user has gone (`mm_put`), without the big
+ * lock but for the ranges of drivers and the files. The directory goes with
+ * the regions' lock held to write, which waits for a take of reclaim
+ * (`rmap_unmap_as`), the one that may still have found the space, by its
+ * record in the reverse map; the counts of the pages are cleared after it,
+ * since such a take counts its page. After that nothing reaches the tables,
+ * and what they give back, frames, records of the reverse map, swap slots and
+ * the counts of huge pages, each has its own lock, as have the counts of the
+ * files and the policies the regions name. A victim of the choice for want of
+ * memory stays on its list until its pages are back, since the walk gives way
+ * and the thread that makes it may be any user's, of any memory group.
+ */
+static void mm_end(struct mm *mm)
+{
+    struct page_dir *dir = mm->dir;
+    int depth;
+
+    if (_curr_dir == dir) {
+        switch_page_directory(_kernel_dir);
+    }
+    mmn_release(mm);
+    arch_mm_release(mm);
+    smp_space_release(dir);
+    depth = bkl_pause();
+    mmap_write_lock(mm);
+    dir_forget(mm);
+    rss_clear(mm);
+    mm->dir = NULL;
+    mm->space_root = 0;
+    mmap_unlock(mm);
+    free_user_pages(dir);
+    free_page_directory(dir);
+    vm_free(&mm->vm);
+    mm_end_files(mm);
     mm_reap();
     mm_unhold(mm);
+    bkl_resume(depth);
 }
 
 void mm_put(struct mm *mm)
 {
-    if (mm && --mm->users == 0) {
+    if (mm && ref_put(&mm->users)) {
         mm_end(mm);
     }
 }
 
 void mm_put_async(struct mm *mm)
 {
-    if (!mm || --mm->users != 0) {
+    uint32_t flags;
+
+    if (!mm || !ref_put(&mm->users)) {
         return;
     }
+    flags = spin_lock_irqsave(&put_lock);
     mm->put_next = put_list;
     put_list = mm;
+    spin_unlock_irqrestore(&put_lock, flags);
     wq_wake_all(&put_wq);
 }
 
@@ -429,9 +456,11 @@ static int put_due(void *arg)
  * for an answer. */
 static void put_pass(void)
 {
+    uint32_t flags = spin_lock_irqsave(&put_lock);
     struct mm *mm = put_list, *next;
 
     put_list = NULL;
+    spin_unlock_irqrestore(&put_lock, flags);
     current_proc->in_syscall = 1;
     sched_mb();
     for (; mm; mm = next) {
@@ -462,12 +491,12 @@ void mm_start(void)
 
 void mm_hold(struct mm *mm)
 {
-    mm->holds++;
+    ref_get(&mm->holds);
 }
 
 void mm_unhold(struct mm *mm)
 {
-    if (!mm || --mm->holds != 0) {
+    if (!mm || !ref_put(&mm->holds)) {
         return;
     }
     kfree(mm->exe);
@@ -779,6 +808,108 @@ void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
     }
 }
 
+struct mm *proc_get_mm(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    struct mm *mm = p->mm;
+
+    if (mm) {
+        mm_get(mm);
+    }
+    task_unlock(p, flags);
+    return mm;
+}
+
+void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark,
+                      void (*put)(struct mm *mm))
+{
+    w->at = NULL;
+    w->mm = NULL;
+    w->member = member;
+    w->mark = mark;
+    w->put = put;
+}
+
+struct mm *space_walk_next(struct space_walk *w)
+{
+    process_t *p, *was = w->at;
+    struct mm *mm = w->mm;
+    uint32_t list, flags, *mark;
+
+    w->mm = NULL;
+    w->put(mm);
+    list = tasklist_read_lock();
+    p = was && was->state != PROC_UNUSED ? was->next : proc_list;
+    for (mm = NULL; p; p = p->next) {
+        flags = task_lock(p);
+        mm = p->mm;
+        mark = mm ? (uint32_t *)(void *)((char *)mm + w->member) : NULL;
+        if (mm && mm->dir && *mark != w->mark) {
+            *mark = w->mark;
+            mm_get(mm);
+        } else {
+            mm = NULL;
+        }
+        task_unlock(p, flags);
+        if (mm) {
+            proc_ref_get(p);
+            break;
+        }
+    }
+    tasklist_read_unlock(list);
+    if (was) {
+        proc_ref_put(was);
+    }
+    w->at = p;
+    w->mm = mm;
+    return mm;
+}
+
+void space_walk_end(struct space_walk *w)
+{
+    struct mm *mm = w->mm;
+
+    w->mm = NULL;
+    w->put(mm);
+    if (w->at) {
+        proc_ref_put(w->at);
+    }
+    w->at = NULL;
+}
+
+struct mm *proc_hold_mm(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    struct mm *mm = p->mm;
+
+    if (mm) {
+        mm_hold(mm);
+    }
+    task_unlock(p, flags);
+    return mm;
+}
+
+int proc_dumpable(const struct process *p)
+{
+    uint32_t flags = task_lock(p);
+    int yes = !p->mm || p->mm->dumpable == 1u;
+
+    task_unlock(p, flags);
+    return yes;
+}
+
+struct mm *proc_set_mm(struct process *p, struct mm *mm)
+{
+    uint32_t flags = task_lock(p);
+    struct mm *old = p->mm;
+
+    p->mm = mm;
+    p->space_root = mm ? mm->space_root : 0;
+    p->page_dir = mm ? mm->dir : NULL;
+    task_unlock(p, flags);
+    return old;
+}
+
 void mm_drop(struct process *p)
 {
     struct mm *mm = p->mm;
@@ -788,18 +919,16 @@ void mm_drop(struct process *p)
     if (!mm) {
         return;
     }
-    if (mm->users == 1 && p->tg) {
+    if (p->tg) {
         unsigned long kb = mm_resident_peak(mm) * (PAGE_SIZE / 1024u);
 
         if (kb > p->tg->maxrss_kb) {
             p->tg->maxrss_kb = kb;
         }
     }
-    if (mm->users == 1 && _curr_dir == mm->dir) {
+    (void)proc_set_mm(p, NULL);
+    if (p == current_proc) {
         switch_page_directory(_kernel_dir);
     }
-    p->mm = NULL;
-    p->space_root = 0;
-    p->page_dir = NULL;
     mm_put(mm);
 }

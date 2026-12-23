@@ -3,8 +3,8 @@
  * stream's keepalive options, the creation flags of socket and accept4, an
  * accept the heap has no room to give a descriptor, a recvfrom given an address
  * and no length pointer, the descriptor accept reserves while it copies the
- * peer's address, and the receive lock a stream read holds while it brings in
- * a destination.
+ * peer's address, and the socket a stream read has while it brings in a
+ * destination.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/network/socket/address.c
@@ -12,7 +12,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: rach2/sys/network/socket/sockfilter.c rach2/sys/tick.c
- * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/bkl_none.c
  * host-cflags: -Wno-int-to-pointer-cast
  *
  * User pointers are offsets in an arena, preserving the 32-bit syscall ABI
@@ -22,8 +22,6 @@
 #include "syscall.h"
 #include "network/socket/socket.h"
 static long sys_socketcall(isr_params_t *params);
-static int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
-                          const uint8_t *buf, uint16_t len);
 static long sys_accept4(isr_params_t *params);
 static long sys_bind(isr_params_t *params);
 static long sys_connect(isr_params_t *params);
@@ -47,6 +45,8 @@ struct kernel_iovec;
 static int32_t stream_readv(struct fd_entry *entry, const struct kernel_iovec *iov, uint32_t iovlen,
                             int flags);
 static int32_t socket_writev(struct fd_entry *entry, const struct kernel_iovec *iov, int count);
+static int32_t stream_writev(struct fd_entry *entry, const struct kernel_iovec *iov, uint32_t count,
+                             int flags);
 static int socketcall_nargs(int call);
 static int32_t socket_call(int call, unsigned long *args);
 static long sys_recvmmsg_time64(isr_params_t *params);
@@ -70,7 +70,8 @@ extern int printf(const char *format, ...);
 extern int dprintf(int fd, const char *format, ...);
 extern int memcmp(const void *a, const void *b, __SIZE_TYPE__ n);
 
-static process_t proc;
+static struct cred own_cred;
+static process_t proc = {.cred = &own_cred};
 static fd_table_t files; /* the process's table, whose entries are `table` */
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 uint32_t net_ip_addr = 0x0a00020fu;
@@ -95,17 +96,18 @@ static struct open_file made_description;
 static void (*copy_sleep)(void); /* run once by the next copy in */
 static int sibling_found = -1;   /* what close_four found, or -1 */
 static int thread = 1;           /* the thread the model runs as */
+static int owner;                /* the thread that has the stream, or 0 */
 
-/* A stream's queued bytes, for the receive lock's row: `ends` of `count`
+/* A stream's queued bytes, for the row of two readers: `ends` of `count`
  * receive buffers, as offsets into `bytes`, of which `head` are read. While
  * `on` is clear the stream stubs answer as for the rows before it. */
 static struct {
     int on;
     const char *bytes;
     uint32_t ends[4], count, head, tail;
-    uintptr_t fault_at;  /* the destination whose first check misses */
+    uintptr_t fault_at;  /* the destination whose first copy sleeps */
     uintptr_t other_buf; /* the competing reader's destination */
-    int other_waited;    /* the competing reader found the lock held */
+    int other_waited;    /* the competing reader found the socket had */
     int32_t other_took;  /* what the competing reader read, if it ran */
 } stream;
 
@@ -248,24 +250,6 @@ int raw_echo_stamp(struct socket *s, uint8_t *msg, int len, uint8_t request)
     return 0;
 }
 
-/** No row makes an IPv6 raw socket, which alone has an IPv6 source. */
-int raw_head_src6(struct socket *s, uint8_t *src)
-{
-    (void)s;
-    (void)src;
-    CHECK(0, "no row receives on an IPv6 raw socket");
-    return -1;
-}
-
-/** No row makes an IPv6 raw socket, which alone has an IPv6 source. */
-int raw_last_src6(struct socket *s, uint8_t *src)
-{
-    (void)s;
-    (void)src;
-    CHECK(0, "no row receives on an IPv6 raw socket");
-    return -1;
-}
-
 /** No row makes an IPv6 raw socket, which alone has an ICMPv6 filter. */
 int raw_set_filter6(struct socket *s, const uint8_t *filter, uint32_t len)
 {
@@ -346,23 +330,17 @@ int sock_is_query(const struct socket *s)
 
 /** Receive one byte from the first interface's address, port 7, and count
  * the receive unless it is a peek. */
-int socket_recv(struct socket *s, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                int peek)
+int32_t readv_dgram(fd_entry_t *e, const struct kernel_iovec *iov, int iovcnt, net_addr_t *src_ip,
+                    uint16_t *src_port, int flags, int32_t *whole)
 {
-    (void)s;
-    (void)buf;
-    (void)len;
+    (void)e;
+    (void)iov;
+    (void)iovcnt;
     *src_ip = net_addr4(net_ip_addr);
     *src_port = 7;
-    takes += peek ? 0 : 1;
+    *whole = 1;
+    takes += flags & MSG_PEEK ? 0 : 1;
     return 1;
-}
-
-/** Receive without waiting, as socket_recv does. */
-int socket_try_recv(struct socket *s, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                    int peek)
-{
-    return socket_recv(s, buf, len, src_ip, src_port, peek);
 }
 
 /** Publish a socket's answer to a poll: a no-op, since no row polls one. */
@@ -371,51 +349,77 @@ void socket_publish(struct socket *s)
     (void)s;
 }
 
-/** Receive one byte of a stream and count the receive unless it is a peek;
- * with `stream` on, report the stream's queued bytes as ready. */
-int socket_tcp_recv(struct socket *s, uint8_t *buf, int len, int peek, uint64_t deadline)
+/** Have the socket for `thread`; a socket another thread has would be waited
+ * for, which no row may do, since the model has one thread at a time. */
+void socket_lock(struct socket *s)
 {
+    (void)s;
+    CHECK(owner == 0, "a call for a socket another call has would wait");
+    owner = thread;
+}
+
+/** Let go of the socket, which `thread` must have. */
+void socket_unlock(struct socket *s)
+{
+    (void)s;
+    CHECK(owner == thread, "a call lets go of a socket it does not have");
+    owner = 0;
+}
+
+/** Answer that a stream has nothing queued. */
+int socket_tcp_empty(struct socket *s)
+{
+    (void)s;
+    return SOCK_EAGAIN;
+}
+
+/** Fail the row: every read of a stream here is nonblocking. */
+int socket_tcp_wait(struct socket *s, uint64_t deadline)
+{
+    (void)s;
     (void)deadline;
-    (void)s;
-    (void)buf;
-    (void)len;
-    if (stream.on) {
-        CHECK(stream.head < stream.tail, "no row waits for stream data");
-        return 0;
-    }
-    takes += peek ? 0 : 1;
-    return 1;
+    CHECK(0, "no row waits for stream data");
+    return -EINTR;
 }
 
-/** Receive from a stream without waiting, as socket_tcp_recv does; with
- * `stream` on, take up to `len` of its bytes into the user offset `buf`, or
- * SOCK_EAGAIN when none is queued. */
-int socket_tcp_try_recv(struct socket *s, uint8_t *buf, int len, int peek)
+/**
+ * Copy `len` bytes from `off` past the stream's next unread one to the user
+ * offset `buf`. At `stream.fault_at` the copy sleeps for the destination's
+ * page, during which the row's competing reader, thread 2, reads four bytes of
+ * the stream when no call has the socket, or else is counted as waiting for it.
+ */
+int socket_tcp_copy(const struct socket *s, uint32_t off, uint8_t __user *buf, uint32_t len)
 {
-    uint32_t n;
+    struct kernel_iovec other;
 
-    if (!stream.on) {
-        return socket_tcp_recv(s, buf, len, peek, 0);
+    (void)s;
+    if (stream.fault_at && (uintptr_t)buf == stream.fault_at) {
+        stream.fault_at = 0;
+        other.iov_base = stream.other_buf;
+        other.iov_len = 4;
+        if (owner != 0) {
+            stream.other_waited = 1;
+        } else {
+            thread = 2;
+            stream.other_took = stream_readv(&entry, &other, 1, MSG_DONTWAIT);
+            thread = 1;
+        }
     }
-    if (stream.head == stream.tail) {
-        return SOCK_EAGAIN;
-    }
-    n = stream.tail - stream.head;
-    if (n > (uint32_t)len) {
-        n = (uint32_t)len;
-    }
-    k_memcpy(user + (uintptr_t)buf, stream.bytes + stream.head, n);
-    if (!peek) {
-        stream.head += n;
-    }
-    return (int)n;
+    k_memcpy(user + (uintptr_t)buf, stream.bytes + stream.head + off, len);
+    return 0;
 }
 
-/** Report the stream's queued bytes, none before the receive lock's row. */
-uint32_t socket_tcp_queued(const struct socket *s)
+/** Announce a receive window: nothing, since the stream has no peer. */
+void tcp_window_update(struct socket *s)
 {
     (void)s;
-    return stream.on ? stream.tail - stream.head : 0;
+}
+
+/** Take the stream's next `n` bytes. */
+void socket_tcp_take(struct socket *s, uint32_t n)
+{
+    (void)s;
+    stream.head += n;
 }
 
 /** Report the bytes of the receive buffer `off` bytes past the stream's
@@ -441,16 +445,6 @@ int socket_tcp_wait_more(struct socket *s, uint32_t have, uint64_t deadline)
     (void)deadline;
     (void)s;
     (void)have;
-    return 0;
-}
-
-/** Copy nothing: no stream bytes are queued. */
-int socket_tcp_peek_at(struct socket *s, uint32_t off, uint8_t *buf, int len)
-{
-    (void)s;
-    (void)off;
-    (void)buf;
-    (void)len;
     return 0;
 }
 
@@ -495,6 +489,38 @@ uint64_t socket_deadline(const struct socket *sock, int send)
     return 0;
 }
 
+/** A stream's wait, which no row makes: `wq_wait_event`. */
+int socket_stream_wait(struct socket *s, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&s->waiters, cond, arg);
+}
+
+/** Nothing: no row reads a socket's inode number. */
+void socket_number(struct socket *s)
+{
+    (void)s;
+}
+
+/** Fail the row: no row makes a listener by the call. */
+void socket_listen(struct socket *s)
+{
+    (void)s;
+    CHECK(0, "no row listens");
+}
+
+/** The listener's oldest connection, or NULL, as socket.c takes it. */
+struct socket *socket_tcp_dequeue(struct socket *s)
+{
+    struct socket *conn = NULL;
+
+    if (s->listening && s->accept_head != s->accept_tail) {
+        conn = s->accept_queue[s->accept_head];
+        s->accept_head = (s->accept_head + 1) & (SOCK_ACCEPT_BACKLOG - 1);
+    }
+    return conn;
+}
+
 /** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
 int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
 {
@@ -529,76 +555,6 @@ int user_range_ok(uintptr_t addr, size_t len)
 int user_span_ok(uintptr_t addr, size_t len)
 {
     return user_buffer_ok(addr, len, 1);
-}
-
-/** Report every page of `user` present, but for `stream.fault_at` the
- * first time it is asked about. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
-{
-    (void)len;
-    (void)write;
-    if (stream.fault_at && addr == stream.fault_at) {
-        stream.fault_at = 0;
-        return 0;
-    }
-    return 1;
-}
-
-/** Bring in a range of `user`, during which, while the receive lock's row
- * has a competing reader, that reader, thread 2, reads four bytes of the
- * stream when the lock is free, as it could while the first reader sleeps
- * in the fault, or else is counted as waiting for it. */
-int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
-{
-    struct kernel_iovec other;
-
-    (void)addr;
-    (void)len;
-    (void)write;
-    if (stream.on && stream.other_buf) {
-        other.iov_base = stream.other_buf;
-        other.iov_len = 4;
-        stream.other_buf = 0;
-        if (sock.recv_lock.holder != -1) {
-            stream.other_waited = 1;
-        } else {
-            thread = 2;
-            stream.other_took = stream_readv(&entry, &other, 1, MSG_DONTWAIT);
-            thread = 1;
-        }
-    }
-    return 1;
-}
-
-/** Make `l` free. */
-void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags)
-{
-    (void)record;
-    l->holder = -1;
-    l->depth = 0;
-    l->flags = flags;
-}
-
-/** Take `l` for `thread`; a take of a lock another thread holds would wait,
- * which no row may do, since the model has one thread at a time. */
-void sleep_lock_take(struct sleep_lock *l)
-{
-    if (l->holder == thread) {
-        l->depth++;
-        return;
-    }
-    CHECK(l->holder == -1, "a take of a lock another thread holds would wait");
-    l->holder = thread;
-    l->depth = 1;
-}
-
-/** Give back one take of `l`, which `thread` must hold. */
-void sleep_lock_give(struct sleep_lock *l)
-{
-    CHECK(l->holder == thread && l->depth > 0, "a give of a lock the thread does not hold");
-    if (--l->depth == 0) {
-        l->holder = -1;
-    }
 }
 
 /** Fail the row: no row releases a socket. */
@@ -657,6 +613,18 @@ void tcp_bind_device(struct socket *sock, int ifindex)
 uint32_t net_lock(void)
 {
     return 0;
+}
+
+/** No interrupt and no other processor runs: 0. */
+uint32_t net_enter(void)
+{
+    return 0;
+}
+
+/** Nothing: `net_enter` took nothing. */
+void net_leave(uint32_t flags)
+{
+    (void)flags;
 }
 
 /** Release the network lock: a no-op. */
@@ -772,19 +740,19 @@ void klog(int level, const char *subsystem, const char *format, ...)
 static void device_option(void)
 {
     k_memcpy(user + 16, "eth1", 5);
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == 0, "set eth1");
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == 0, "set eth1");
     CHECK(sock.bound_device == 2, "device index is two");
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read eth1");
+    CHECK(do_getsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read eth1");
     CHECK(SC_LE32(user + 8) == 5 && memcmp(user + 32, "eth1", 5) == 0, "device name is eth1");
     k_memcpy(user + 16, "eth9", 5);
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == -ENODEV,
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 16, 5) == -ENODEV,
           "unknown device refused");
     CHECK(sock.bound_device == 2, "failed device bind preserves index");
     user[16] = 0;
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 16, 1) == 0, "clear device");
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 16, 1) == 0, "clear device");
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockopt(3, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read cleared device");
+    CHECK(do_getsockopt(&entry, SOL_SOCKET, SO_BINDTODEVICE, 32, 8) == 0, "read cleared device");
     CHECK(!sock.bound_device && SC_LE32(user + 8) == 0, "device is clear");
 }
 
@@ -803,38 +771,41 @@ static void keepalive_options(void)
     sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 && SC_LE32(user + 32) == 7200,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 7200,
           "keepidle reads the default");
     SC_WLE32(user + 16, 1);
-    CHECK(do_setsockopt(3, SOL_SOCKET, SO_KEEPALIVE, 16, 4) == 0 && sock.keepalive == 1,
+    CHECK(do_setsockopt(&entry, SOL_SOCKET, SO_KEEPALIVE, 16, 4) == 0 && sock.keepalive == 1,
           "keepalive set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, SOL_SOCKET, SO_KEEPALIVE, 32, 8) == 0 && SC_LE32(user + 32) == 1,
+    CHECK(do_getsockopt(&entry, SOL_SOCKET, SO_KEEPALIVE, 32, 8) == 0 && SC_LE32(user + 32) == 1,
           "keepalive reads back");
     SC_WLE32(user + 16, 2);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == 0, "keepidle set");
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == 0, "keepidle set");
     SC_WLE32(user + 16, 1);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPINTVL, 16, 4) == 0, "keepintvl set");
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPINTVL, 16, 4) == 0, "keepintvl set");
     SC_WLE32(user + 16, 3);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == 0, "keepcnt set");
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == 0, "keepcnt set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPCNT, 32, 8) == 0 && SC_LE32(user + 32) == 3,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_KEEPCNT, 32, 8) == 0 && SC_LE32(user + 32) == 3,
           "keepcnt reads back");
     SC_WLE32(user + 16, 128);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == -EINVAL && sock.keepcnt == 3,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPCNT, 16, 4) == -EINVAL && sock.keepcnt == 3,
           "keepcnt past 127 refused");
     SC_WLE32(user + 16, 0);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == -EINVAL && sock.keepidle == 2,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 16, 4) == -EINVAL && sock.keepidle == 2,
           "keepidle of 0 refused");
     SC_WLE32(user + 16, 5000);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_USER_TIMEOUT, 16, 4) == 0 && sock.user_timeout == 5000,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_USER_TIMEOUT, 16, 4) == 0 &&
+              sock.user_timeout == 5000,
           "user timeout set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_USER_TIMEOUT, 32, 8) == 0 && SC_LE32(user + 32) == 5000,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_USER_TIMEOUT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 5000,
           "user timeout reads back");
     sock.type = SOCK_DGRAM;
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == -ENOPROTOOPT,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_KEEPIDLE, 32, 8) == -ENOPROTOOPT,
           "a datagram socket keeps no TCP option");
     sock.type = type;
     sock.family = family;
@@ -856,22 +827,28 @@ static void defer_accept_option(void)
     sock.family = AF_INET;
     sock.type = SOCK_STREAM;
     SC_WLE32(user + 16, 1);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 1,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 &&
+              sock.defer_accept == 1,
           "defer accept of 1 s set");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 1,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 1,
           "defer accept reads 1 s back");
     SC_WLE32(user + 16, 5);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 3,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 &&
+              sock.defer_accept == 3,
           "defer accept of 5 s is three retransmissions");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 7,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 7,
           "defer accept of 5 s reads 7 s back");
     SC_WLE32(user + 16, (uint32_t)-1);
-    CHECK(do_setsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 && sock.defer_accept == 0,
+    CHECK(do_setsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 16, 4) == 0 &&
+              sock.defer_accept == 0,
           "a negative defer accept is none");
     SC_WLE32(user + 8, 4);
-    CHECK(do_getsockopt(3, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 && SC_LE32(user + 32) == 0,
+    CHECK(do_getsockopt(&entry, IPPROTO_TCP, TCP_DEFER_ACCEPT, 32, 8) == 0 &&
+              SC_LE32(user + 32) == 0,
           "no defer accept reads 0");
     sock.type = type;
     sock.family = family;
@@ -893,7 +870,7 @@ static void packet_names(void)
         CHECK(packet_bind(&sock, index) == 0, "packet bind");
         k_memset(user + 32, 0xa5, 21);
         SC_WLE32(user + 8, 20);
-        CHECK(do_getsockname(3, 32, 8) == 0, "packet getsockname");
+        CHECK(do_getsockname(&entry, 32, 8) == 0, "packet getsockname");
         CHECK(SC_LE32(user + 36) == (uint32_t)index, "packet interface index");
         CHECK(SC_LE32(user + 8) == 20 && user[52] == 0xa5, "packet address length");
         CHECK(user[32] == AF_PACKET && SC_BE16(user + 34) == ETH_TYPE_ARP,
@@ -910,11 +887,12 @@ static void packet_names(void)
     CHECK(packet_bind(&sock, 2) == 0, "packet rebind");
     k_memset(user + 32, 0xa5, 20);
     SC_WLE32(user + 8, 7);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_LE32(user + 8) == 20 && user[39] == 0xa5,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_LE32(user + 8) == 20 && user[39] == 0xa5,
           "packet truncated address");
     packet_unbind(&sock);
     SC_WLE32(user + 8, 20);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_LE32(user + 36) == 0, "unbound packet index is zero");
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_LE32(user + 36) == 0,
+          "unbound packet index is zero");
 }
 
 /** Check that a frame queued for a bound packet socket wakes its queue for
@@ -948,16 +926,16 @@ static void inet_names(void)
     sock.tcb = &control;
     control.local_ip = net_addr4(cards[1].ip);
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0, "tcp getsockname");
+    CHECK(do_getsockname(&entry, 32, 8) == 0, "tcp getsockname");
     CHECK(SC_BE32(user + 36) == cards[1].ip, "tcp local address");
     CHECK(SC_BE16(user + 34) == 7400 && SC_LE32(user + 8) == 16, "tcp port and length");
     sock.tcb = NULL;
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == 0,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_BE32(user + 36) == 0,
           "an unbound socket without a control block reports any address");
     sock.local_ip = net_addr4(cards[1].ip);
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
           "and a bound one the address it bound");
     sock.local_ip = net_addr4(0);
 }
@@ -974,16 +952,16 @@ static void group_names(void)
     sock.tcb = NULL;
     k_memset(user + 16, 0, 12);
     SC_WLE32(user + 24, 2);
-    CHECK(do_setsockopt(3, SOL_IP, IP_MULTICAST_IF, 16, 12) == 0 && sock.mc_index == 2,
+    CHECK(do_setsockopt(&entry, SOL_IP, IP_MULTICAST_IF, 16, 12) == 0 && sock.mc_index == 2,
           "IP_MULTICAST_IF names eth1");
     k_memset(user + 32, 0, 16);
     user[32] = AF_INET;
     SC_WBE16(user + 34, 5000);
     SC_WBE32(user + 36, 0xef010203u);
-    CHECK(do_connect(3, 32, 16) == 0 && sock.connected, "a connect to a group takes its card");
+    CHECK(do_connect(&entry, 32, 16) == 0 && sock.connected, "a connect to a group takes its card");
     k_memset(user + 32, 0, 16);
     SC_WLE32(user + 8, 16);
-    CHECK(do_getsockname(3, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
+    CHECK(do_getsockname(&entry, 32, 8) == 0 && SC_BE32(user + 36) == cards[1].ip,
           "and getsockname gives the card's address");
     sock.connected = 0;
     sock.remote_ip = net_addr4(0);
@@ -1002,19 +980,19 @@ static void invalid_accept(void)
     for (nonblock = 0; nonblock <= 1; nonblock++) {
         description.status_flags = nonblock ? OFD_NONBLOCK : 0;
         sock.type = SOCK_DGRAM;
-        CHECK(do_accept(3, 0, 0, 0) == -EOPNOTSUPP, "datagram accept returns eopnotsupp");
+        CHECK(do_accept(&entry, 0, 0, 0) == -EOPNOTSUPP, "datagram accept returns eopnotsupp");
         sock.type = SOCK_STREAM;
-        CHECK(do_accept(3, 0, 0, 0) == -EINVAL, "nonlistener accept returns einval");
+        CHECK(do_accept(&entry, 0, 0, 0) == -EINVAL, "nonlistener accept returns einval");
         sock.type = SOCK_RAW;
-        CHECK(do_accept(3, 0, 0, 0) == -EOPNOTSUPP, "raw accept remains unsupported");
+        CHECK(do_accept(&entry, 0, 0, 0) == -EOPNOTSUPP, "raw accept remains unsupported");
     }
-    CHECK(do_accept(3, 0, 0, 0x1) == -EINVAL,
+    CHECK(do_accept(&entry, 0, 0, 0x1) == -EINVAL,
           "accept4 refuses a flag other than SOCK_CLOEXEC and SOCK_NONBLOCK");
     CHECK(waits == 0, "invalid accept never waits");
     sock.type = SOCK_STREAM;
     sock.listening = 1;
-    CHECK(do_accept(3, 0, 0, 0) == -EAGAIN, "empty nonblocking listener still returns eagain");
-    CHECK(do_accept(3, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == -EAGAIN,
+    CHECK(do_accept(&entry, 0, 0, 0) == -EAGAIN, "empty nonblocking listener still returns eagain");
+    CHECK(do_accept(&entry, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == -EAGAIN,
           "accept4 takes SOCK_CLOEXEC and SOCK_NONBLOCK");
 }
 
@@ -1063,12 +1041,12 @@ static void accept_flags(void)
         sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
     }
     made_description.status_flags = 0;
-    CHECK(do_accept(3, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == 4 && table[4].sock == &conn[0],
+    CHECK(do_accept(&entry, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) == 4 && table[4].sock == &conn[0],
           "accept4 with both flags takes the first queued connection");
     CHECK((table[4].flags & FD_FLAG_CLOEXEC) && (made_description.status_flags & OFD_NONBLOCK),
           "a connection accepted with both flags has both");
     made_description.status_flags = 0;
-    CHECK(do_accept(3, 0, 0, 0) == 4 && table[4].sock == &conn[1],
+    CHECK(do_accept(&entry, 0, 0, 0) == 4 && table[4].sock == &conn[1],
           "accept takes the second queued connection");
     CHECK(!(table[4].flags & FD_FLAG_CLOEXEC) && !(made_description.status_flags & OFD_NONBLOCK),
           "a connection accepted with no flags has neither");
@@ -1087,7 +1065,7 @@ static void accept_refused(void)
     sock.accept_queue[sock.accept_tail] = &conn;
     sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
     alloc_to = -ENOMEM;
-    CHECK(do_accept(3, 0, 0, 0) == -ENOMEM && sock.accept_head == head,
+    CHECK(do_accept(&entry, 0, 0, 0) == -ENOMEM && sock.accept_head == head,
           "an accept the heap has no room for is ENOMEM and leaves the connection queued");
     alloc_to = -1;
     sock.accept_head = sock.accept_tail;
@@ -1105,31 +1083,30 @@ static void recvfrom_no_length(void)
     for (type = SOCK_STREAM; type <= SOCK_DGRAM; type++) {
         sock.type = type;
         takes = 0;
-        CHECK(do_recvfrom(3, 64, 8, 0, 32, 0) == -EFAULT && takes == 0,
+        CHECK(do_recvfrom(&entry, 64, 8, 0, 32, 0) == -EFAULT && takes == 0,
               "a recvfrom with an address and no length is EFAULT before it takes anything");
     }
     takes = 0;
     SC_WLE32(user + 8, 16);
-    CHECK(do_recvfrom(3, 64, 8, 0, 32, 8) == 1 && takes == 1 && SC_LE32(user + 8) == 16 &&
+    CHECK(do_recvfrom(&entry, 64, 8, 0, 32, 8) == 1 && takes == 1 && SC_LE32(user + 8) == 16 &&
               SC_BE16(user + 34) == 7,
           "a recvfrom with a length pointer takes the datagram and reports its sender");
 }
 
 /**
- * A stream read holds the socket's receive lock while it brings in a
- * destination, as Linux's lock_sock: with buffers AAAA, BBBB and CCCC
- * queued and BBBB's destination not present, a second reader that runs
- * while the first brings it in finds the lock held, and the first returns
- * all twelve bytes in order. Without the lock the second would take BBBB
- * and the first return AAAACCCC, bytes not adjacent in the stream.
+ * A stream read has the socket while it brings in a destination, as Linux's
+ * lock_sock: with buffers AAAA, BBBB and CCCC queued and BBBB's destination not
+ * present, a second reader that runs while the first brings it in finds the
+ * socket had, and the first returns all twelve bytes in order. Otherwise the
+ * second would take BBBB and the first return AAAACCCC, bytes not adjacent in
+ * the stream.
  */
-static void receive_lock(void)
+static void two_readers(void)
 {
     struct kernel_iovec iov;
     int32_t n;
 
     sock.type = SOCK_STREAM;
-    sleep_lock_init(&sock.recv_lock, NULL, 0);
     stream.on = 1;
     stream.bytes = "AAAABBBBCCCC";
     stream.ends[0] = 4;
@@ -1148,7 +1125,7 @@ static void receive_lock(void)
     CHECK(n == 12 && memcmp(user + 16, "AAAABBBBCCCC", 12) == 0 && stream.other_waited &&
               stream.other_took == 0,
           "a stream read that brings in a destination keeps a second reader out");
-    CHECK(sock.recv_lock.holder == -1, "a stream read gives back its receive lock");
+    CHECK(owner == 0, "a stream read lets the socket go");
     iov.iov_base = 40;
     iov.iov_len = 4;
     thread = 2;
@@ -1188,7 +1165,8 @@ static void accept_reserved(void)
     sock.accept_tail = (sock.accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
     SC_WLE32(user + 8, 16);
     copy_sleep = close_four;
-    CHECK(do_accept(3, 32, 8, 0) == 4, "an accept with an address takes the queued connection");
+    CHECK(do_accept(&entry, 32, 8, 0) == 4,
+          "an accept with an address takes the queued connection");
     CHECK(sibling_found == 0, "another thread's close of the number accept reserved finds nothing "
                               "while the copy of the peer's address sleeps");
     CHECK(table[4].type == FD_TYPE_SOCKET && table[4].sock == &conn && SC_LE32(user + 8) == 16,
@@ -1348,7 +1326,7 @@ int main(void)
     accept_refused();
     recvfrom_no_length();
     accept_reserved();
-    receive_lock();
+    two_readers();
     if (!failures) {
         printf("netif-test: pass: socket interface contracts\n");
     }

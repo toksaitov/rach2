@@ -69,8 +69,12 @@ struct cow_copy;
 #define MM_RSS_KINDS 3
 
 struct mm {
-    uint32_t users;
-    uint32_t holds;
+    /* Two counts (refcount.h), as Linux's mm_users and mm_count: the
+     * threads and the readers that use the space's memory (`mm_get`), and
+     * the holders of the record alone (`mm_hold`), of which the users
+     * together are one. */
+    volatile unsigned int users;
+    volatile unsigned int holds;
     /* The regions' lock, as Linux's mmap_lock: held to read by a fault, a
      * copy, a pin and a walk of the regions, and to write by every change
      * of the regions (`mmap_read_lock`, `mmap_write_lock`). */
@@ -114,10 +118,10 @@ struct mm {
      * not moved (KVM's fault, tdp.c). */
     volatile uint32_t changing;
     volatile uint32_t changes;
-    /* The walk of `paging_zap_where` that last changed the space, under the
-     * big lock, so that a walk changes a space its threads share once. */
+    /* The walk of `paging_zap_where` that last changed the space, so that a
+     * walk changes a space its threads share once (`struct space_walk`). */
     uint32_t zap_walk;
-    /* Last attachment count that visited this space, under the big lock. */
+    /* The last count of a segment's attachments that visited this space. */
     uint32_t shm_walk;
     struct page_dir *dir; /* NULL once the last user has gone */
     uintptr_t space_root; /* the directory's physical address; 0 with `dir` */
@@ -306,22 +310,27 @@ int mm_get_live(struct mm *mm);
  * releases the pins charged to the space (`mmn_release`), frees the pages,
  * the page tables, the directory and the regions, lets go of the program's
  * file and releases the files its regions mapped, either of which may
- * sleep, and then drops the users' hold. Its directory must not be the one
- * in use, which the caller switches away from first. The directory leaves
- * the space, its count and the table of spaces by directory before its
- * pages are freed, so that the walks, which give way every bounded batch
- * (`free_user_pages`), work on tables nothing else reaches: a holder that
- * is not a user finds no directory, as after the put. Linux's exit_mmap
- * likewise frees the regions with preemption on and the space unreachable
- * (mm/mmap.c:1957-1969).
+ * sleep, and then drops the users' hold. A caller that still runs on the
+ * directory, as a reader of another process's space may, goes to the
+ * kernel's with the last count; a thread that gives up its own space goes
+ * there before its put (`mm_drop`), since another holder's may be the last.
+ * The directory leaves the space, its count and the table of spaces by
+ * directory, with the regions' lock held to write, before its pages are
+ * freed, so that the walks, which run without the big lock
+ * (`free_user_pages`), work on tables nothing else reaches: a holder that is
+ * not a user, as reclaim is, reads the directory under that lock and finds
+ * none, as after the put. The end takes the big lock itself for what needs
+ * it, the ranges and the files.
+ * Linux's exit_mmap likewise frees the regions with preemption on and the
+ * space unreachable (mm/mmap.c:1957-1969).
  */
 void mm_put(struct mm *mm);
 
 /**
  * `mm_put` for a caller that cannot wait for the end of a space, since it
- * holds a file's lock: the last count leaves that end to the kernel thread
- * kmmput. The end writes back what the space stored in the files it mapped,
- * each under that file's lock. Linux's mmput_async. Under the big lock; does
+ * holds a lock of a file or of another space: the last count leaves that end
+ * to the kernel thread kmmput. The end writes back what the space stored in
+ * the files it mapped, each under that file's lock. Linux's mmput_async. Does
  * not sleep.
  */
 void mm_put_async(struct mm *mm);
@@ -358,8 +367,9 @@ void mm_unhold(struct mm *mm);
  * to read or, for a walk that changes them, to write. The change of
  * entries that takes a present page away or takes a right from it holds
  * the big lock as well (`unmap_user_range`, `paging_protect_range`,
- * `paging_move_range`), so that code under the big lock that does not
- * sleep may touch user memory after a residency check that let the
+ * `paging_move_range`), or, a fork's copy, has held it since it got the
+ * lock to write (`paging_fork_copy`), so that code under the big lock that
+ * does not sleep may touch user memory after a residency check that let the
  * regions' lock go, as the callers of `vm_resident` do. Code without the
  * big lock that maps what it read elsewhere, as KVM's fault does, holds
  * the regions' lock to read and counts on `changing` and `changes` for the
@@ -467,12 +477,65 @@ struct process;
  */
 void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end);
 
-/** Take `p`'s address space from it and drop its user's count, loading the
- * kernel's directory first when this is the last user and its directory is
- * the one in use. `p` is left with none, as a kernel thread has none, and
- * without the memory policy set_mempolicy gave it. The
- * last user records the space's peak resident size in the thread group's
- * `maxrss_kb` when it is the largest yet, for `ru_maxrss`. */
+/** The address space of `p`, with a user's count that the caller drops
+ * (`mm_put`, which may sleep), or NULL when it has none, as a kernel thread
+ * and a thread that has ended have none: Linux's get_task_mm. */
+struct mm *proc_get_mm(const struct process *p);
+
+/* A walk over the address spaces the processes run in, each once however many
+ * threads share it, for a walk that may sleep at one: Linux keeps the spaces
+ * themselves on a list for this (`mmlist`, the list of khugepaged's slots).
+ * The walk holds the record it stands on and counts as a user of the space it
+ * gave last, a count it drops by the walker's choice of `mm_put`, which may
+ * sleep, and `mm_put_async`. Every space it has given bears the walk's number
+ * in a member of `struct mm`, so that when the record has left the list
+ * meanwhile the walk begins at the list's head again and passes over what it
+ * has given. */
+struct space_walk {
+    struct process *at;         /* the record it stands on, or NULL before the first */
+    struct mm *mm;              /* the space given last, or NULL */
+    size_t member;              /* the offset in `struct mm` of the walk's mark, a uint32_t */
+    uint32_t mark;              /* this walk's number, which no space bears yet */
+    void (*put)(struct mm *mm); /* drops the count of a space */
+};
+
+/** The number after `last` for a walk's mark: never 0, which is a new
+ * space's. */
+#define SPACE_MARK_NEXT(last) ((last) % 0xFFFFFFFFu + 1u)
+
+/** Begin the walk `w`, whose spaces take the mark `mark` in the member of
+ * `struct mm` at the offset `member`, and lets go of each by `put`. */
+void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark,
+                      void (*put)(struct mm *mm));
+
+/** The next space of the walk, which has a page directory and bears the
+ * walk's mark from now on, or NULL at the end. The space given before is let
+ * go first. A walk left before its end calls `space_walk_end`. */
+struct mm *space_walk_next(struct space_walk *w);
+
+/** Let go of what the walk `w` holds. */
+void space_walk_end(struct space_walk *w);
+
+/** The same with a hold of the record alone (`mm_hold`), dropped by
+ * `mm_unhold`, for a descriptor that must not keep the memory. */
+struct mm *proc_hold_mm(const struct process *p);
+
+/** Whether `p` lets a caller with its ids look into it: 1 when its address
+ * space is dumpable (PR_SET_DUMPABLE) or it has none, or 0. */
+int proc_dumpable(const struct process *p);
+
+/** Make `mm`, whose user's count is the caller's to give, or NULL the
+ * address space of `p`, and return the one it had with its count, which the
+ * caller drops. The change is made under the record's lock (`task_lock`);
+ * the directory `p` runs on is the caller's to change. */
+struct mm *proc_set_mm(struct process *p, struct mm *mm);
+
+/** Take `p`'s address space from it and drop its user's count, once the
+ * calling thread, when it is `p`, runs on the kernel's directory. `p` is
+ * left with none, as a kernel thread has none, and without the memory policy
+ * set_mempolicy gave it. The space's peak resident size becomes the thread
+ * group's `maxrss_kb` when it is the largest yet, for `ru_maxrss`: noted by
+ * each thread, where Linux's do_exit notes it at the last one's end. */
 void mm_drop(struct process *p);
 
 /** The pages of `mm` in memory: the present user pages of its page tables,

@@ -67,24 +67,25 @@ struct bkl_mem_hold {
  * compare-and-exchange, `idle_poll`.
  */
 struct percpu {
-    struct process *current;                    /* the process this processor runs */
-    struct process *idle;                       /* what it runs when nothing else is ready */
-    struct process *switch_prev;                /* the thread a switch here left, for its tail */
-    uint32_t bkl_frames;                        /* `bkl_frames` while it has no current thread */
-    struct page_dir *space;                     /* the page directory it translates through */
-    int bkl_depth;                              /* entries the big lock covers; >0: it holds it */
-    volatile int online;                        /* started, and taking work */
-    volatile unsigned int admit;                /* CPU_STARTING, ADMITTED or REFUSED */
-    volatile int idle_wait;                     /* halted in an idle wait, for a tick to see */
-    volatile unsigned int idle_poll;            /* CPU_POLL_: polling or awake, or kicked */
-    uint32_t idle_poll_us;                      /* the poll's length now, 0 to IDLE_POLL_MAX_US */
-    volatile int in_nmi;                        /* NMIs it is handling, nested */
-    volatile unsigned int tlb_request;          /* drop the translations from `tlb_page` */
-    volatile uintptr_t tlb_page;                /* a user page, or CPU_TLB_ALL */
-    volatile uintptr_t tlb_end;                 /* the end of the pages from `tlb_page` */
-    volatile unsigned int stop_request;         /* stop for good */
-    volatile unsigned int barrier_request;      /* pass a barrier: SMP_BARRIER_ */
-    volatile unsigned int stopped;              /* it took the stop: no more writes */
+    struct process *current;               /* the process this processor runs */
+    struct process *idle;                  /* what it runs when nothing else is ready */
+    struct process *switch_prev;           /* the thread a switch here left, for its tail */
+    uint32_t bkl_frames;                   /* `bkl_frames` while it has no current thread */
+    struct page_dir *space;                /* the page directory it translates through */
+    int bkl_depth;                         /* entries the big lock covers; >0: it holds it */
+    int net_depth;                         /* the network's brackets, nested; >0: it holds it */
+    volatile int online;                   /* started, and taking work */
+    volatile unsigned int admit;           /* CPU_STARTING, ADMITTED or REFUSED */
+    volatile int idle_wait;                /* halted in an idle wait, for a tick to see */
+    volatile unsigned int idle_poll;       /* CPU_POLL_: polling or awake, or kicked */
+    uint32_t idle_poll_us;                 /* the poll's length now, 0 to IDLE_POLL_MAX_US */
+    volatile int in_nmi;                   /* NMIs it is handling, nested */
+    volatile unsigned int tlb_request;     /* drop the translations from `tlb_page` */
+    volatile uintptr_t tlb_page;           /* a user page, or CPU_TLB_ALL */
+    volatile uintptr_t tlb_end;            /* the end of the pages from `tlb_page` */
+    volatile unsigned int stop_request;    /* stop for good */
+    volatile unsigned int barrier_request; /* pass a barrier: SMP_BARRIER_ */
+    volatile unsigned int stopped;         /* it took the stop: no more writes */
     const struct page_dir *volatile space_drop; /* a `space` to give up for the kernel's */
     void (*volatile call_fn)(void *);           /* a function to run here (`smp_call`) */
     void *volatile call_arg;                    /* its argument */
@@ -146,6 +147,7 @@ struct percpu {
     struct lockdep_held lockdep_spin;
     struct lockdep_held lockdep_sleep;
     unsigned int lockdep_busy;
+    /* The read sections of RCU it is in, and where the outermost began. */
     unsigned int lockdep_rcu;
     uintptr_t lockdep_rcu_ip;
 #endif

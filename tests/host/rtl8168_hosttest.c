@@ -40,11 +40,15 @@
 static unsigned char rx_last[2048];
 static unsigned rx_last_len;
 static unsigned rx_calls;
-static int model_big_lock;
+/* The network lock's balance: locks taken and not released, and whether a
+ * release ever came without a lock. The test holds the driver to releasing
+ * every lock it takes. */
+static int lock_depth;
+static int lock_ever_negative;
 static int model_ring_lock;
 static int model_irq_depth;
 static int model_bad_lock;
-static unsigned model_big_takes;
+static unsigned model_net_takes; /* brackets of the network's lock, nested ones left out */
 
 /* The interface a frame arrived on, which this model does not look
  * inside. */
@@ -61,7 +65,7 @@ void ethernet_rx(struct netdev *nd, const unsigned char *data, unsigned short le
     unsigned i;
 
     (void)nd;
-    if (!model_big_lock || model_ring_lock || !model_irq_depth) {
+    if (!lock_depth || model_ring_lock || !model_irq_depth) {
         model_bad_lock++;
     }
     if (rx_calls == 0) {
@@ -119,16 +123,16 @@ void netdev_carrier_changed(struct netdev *nd)
     carrier_changes++;
 }
 
-/* The network lock's balance: locks taken and not released, and whether a
-   release ever came without a lock. The test holds the driver to releasing
-   every lock it takes. */
-static int lock_depth;
-static int lock_ever_negative;
-
-/** Take the network lock: count it and return 0 as the saved flags. */
+/** Take the network's lock, which is never taken inside the driver's: count
+ * the brackets that are not nested and return 0 as the saved flags. */
 unsigned int net_lock(void)
 {
-    lock_depth++;
+    if (model_ring_lock) {
+        model_bad_lock++;
+    }
+    if (lock_depth++ == 0) {
+        model_net_takes++;
+    }
     return 0;
 }
 
@@ -976,39 +980,24 @@ void spin_unlock(struct spinlock *lock)
     }
 }
 
-/** Disable model interrupts and take the lock. */
+/** Take the driver's lock, with the interrupts the model has not. */
 uint32_t spin_lock_irqsave(struct spinlock *lock)
 {
-    uint32_t flags = net_lock();
-
     spin_lock(lock);
-    return flags;
+    return 0;
 }
 
 /** Give the lock and the interrupt bracket back. */
 void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
 {
+    (void)flags;
     spin_unlock(lock);
-    net_unlock(flags);
 }
 
-/** Count each big lock take and check the order. */
-void bkl_enter(void)
-{
-    if (model_ring_lock) {
-        model_bad_lock++;
-    }
-    model_big_lock++;
-    model_big_takes++;
-}
-
-/** Give the model's big lock back. */
+/** The driver's thread gives back the big lock its creation took; no row runs
+ * the thread. */
 void bkl_exit(void)
-{
-    if (--model_big_lock < 0) {
-        model_bad_lock++;
-    }
-}
+{}
 
 /** Record the non-sleeping input context. */
 void irq_enter(void)
@@ -1222,7 +1211,7 @@ static void model_reset(void)
     model_handler = 0;
     model_handler_vector = -1;
     model_unlocked = 0;
-    model_big_takes = 0;
+    model_net_takes = 0;
     r8168_pending = 0;
     r8168_threaded = 0;
     model_freed_vector = -1;
@@ -1437,8 +1426,8 @@ void mmio_unmap(uintptr_t va, size_t size)
  *   * the card's messages: the vector the machine gave, the handler registered
  *     without the big lock before the device is enabled, and the sources
  *     unmasked after it. The handler masks the sources and schedules the poll.
- *     The poll acknowledges before draining, and takes the big lock once per
- *     receive budget, with no driver lock held during input;
+ *     The poll acknowledges before draining, and takes the network's lock once
+ *     per receive budget, with no driver lock held during input;
  *   * an arrival during input or an acknowledgement leaves a source set,
  *     which the under-budget poll's unmask turns into the edge of another
  *     message. A poll that exhausts its budget keeps the sources masked and
@@ -1636,6 +1625,7 @@ static void check_buffers(void)
  */
 static void look_rows(void)
 {
+    unsigned flags;
     static const uint8_t frame[64] = {0};
     struct r8168_batch batch = {0};
 
@@ -1663,6 +1653,11 @@ static void look_rows(void)
     model_ticks++;
     CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
           "looks: and a tenth of a second apart again once it has gone");
+    model_reg[R8168_INTRSTATUS] = 0x80; /* transmit descriptor unavailable */
+    model_ticks += IDLE_LOOK_TICKS;
+    CHECK(bkl_timers_pass() == 1 && !r8168_missed && !r8168_pending &&
+              bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+          "looks: and with a status whose source is not enabled, as after a frame sent");
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
     model_ticks += IDLE_LOOK_TICKS;
     CHECK(bkl_timers_pass() == 1 && r8168_missed && bkl_timer_left(&r8168_timer) == 1,
@@ -1677,23 +1672,24 @@ static void look_rows(void)
     r8168_msi_storms = 1;
     batch.generation = r8168_generation;
     batch.storm = 1;
-    bkl_enter();
+    flags = net_lock();
     irq_enter();
     r8168_deliver(&batch);
     irq_leave();
-    bkl_exit();
+    net_unlock(flags);
     CHECK(bkl_timer_left(&r8168_timer) == 1, "looks: a storm has them a millisecond apart at once");
     rtl8168_stop(model_iface.dev);
     model_ticks++;
     CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == -1,
           "looks: a stopped card is not looked at");
     r8168_threaded = 0;
-    CHECK(!model_bad_lock && !model_big_lock && !model_ring_lock, "looks: lock order and balance");
+    CHECK(!model_bad_lock && !lock_depth && !model_ring_lock, "looks: lock order and balance");
 }
 
 /** Exercise the deferred poll independently of the early boot tick. */
 static void deferred_rows(void)
 {
+    unsigned flags;
     struct r8168_batch batch;
     static const uint8_t frame[64] = {0};
     unsigned i;
@@ -1708,28 +1704,29 @@ static void deferred_rows(void)
     model_swallow_doorbell = 0;
     model_tx_drain();
     model_reg[R8168_INTRSTATUS] = R8168_INTR_TXOK;
+    model_net_takes = 0;
     model_handler(0);
-    CHECK(r8168_pending && r8168_tx_tail != r8168_tx_head && model_big_takes == 0,
+    CHECK(r8168_pending && r8168_tx_tail != r8168_tx_head && model_net_takes == 0,
           "deferred: the interrupt does no ring work");
     r8168_run_poll();
-    CHECK(r8168_tx_tail == r8168_tx_head && model_big_takes == 0,
-          "deferred: transmit completion takes no big lock");
+    CHECK(r8168_tx_tail == r8168_tx_head && model_net_takes == 0,
+          "deferred: transmit completion takes no network lock");
 
     for (i = 0; i < R8168_RING_SIZE; i++) {
         r8168_rx_ring[i].opts1 = R8168_DESC_FS | R8168_DESC_LS | 68;
     }
     r8168_look();
-    CHECK(r8168_pending && rx_calls == 0 && model_big_takes == 0,
+    CHECK(r8168_pending && rx_calls == 0 && model_net_takes == 0,
           "deferred: a look schedules the poll without running input");
     CHECK(r8168_collect(&batch) && batch.count == R8168_POLL_BUDGET && rx_calls == 0 &&
-              model_big_takes == 0,
-          "deferred: collect a budget without the big lock");
-    bkl_enter();
+              model_net_takes == 0,
+          "deferred: collect a budget without the network's lock");
+    flags = net_lock();
     irq_enter();
     r8168_deliver(&batch);
     irq_leave();
-    bkl_exit();
-    CHECK(rx_calls == R8168_POLL_BUDGET && model_big_takes == 1,
+    net_unlock(flags);
+    CHECK(rx_calls == R8168_POLL_BUDGET && model_net_takes == 1,
           "deferred: deliver the batch with a single hold");
     r8168_complete(&batch);
     CHECK(r8168_pending && (r8168_rx_ring[0].opts1 & R8168_DESC_OWN) && m_r16(R8168_INTRMASK) == 0,
@@ -1740,18 +1737,17 @@ static void deferred_rows(void)
     CHECK(!r8168_pending && m_r16(R8168_INTRMASK) == 0, "deferred: stop cancels a pending poll");
     CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP, "deferred: restart the card");
     before = rx_calls;
-    bkl_enter();
+    flags = net_lock();
     irq_enter();
     r8168_deliver(&batch);
     irq_leave();
-    bkl_exit();
+    net_unlock(flags);
     r8168_complete(&batch);
     CHECK(rx_calls == before && r8168_rx_cur == 0 && !r8168_pending &&
               m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
           "deferred: stale batch leaves the restarted ring untouched");
     rtl8168_stop(model_iface.dev);
-    CHECK(!model_bad_lock && !model_big_lock && !model_ring_lock,
-          "deferred: lock order and balance");
+    CHECK(!model_bad_lock && !lock_depth && !model_ring_lock, "deferred: lock order and balance");
 }
 
 /** Exercise the message, its deferred input, rearming and storm handling. */
@@ -1762,15 +1758,16 @@ static void message_rows(void)
     unsigned before;
     int ack_at;
 
-    CHECK(model_unlocked, "the message handler is registered without the big lock");
+    CHECK(model_unlocked, "the message handler is registered without the network's lock");
     for (i = 0; i < len; i++) {
         r8168_rx_buf[0][i] = (unsigned char)(i + 3);
     }
     r8168_rx_ring[0].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
     model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
     before = model_log_len;
+    model_net_takes = 0;
     model_handler(0);
-    CHECK(rx_calls == 0 && model_big_takes == 0 && r8168_pending && m_r16(R8168_INTRMASK) == 0,
+    CHECK(rx_calls == 0 && model_net_takes == 0 && r8168_pending && m_r16(R8168_INTRMASK) == 0,
           "the message only masks and schedules the poll");
     r8168_run_poll();
     ack_at = find_write(before, 16, R8168_INTRSTATUS);
@@ -1778,7 +1775,7 @@ static void message_rows(void)
           "a short poll delivers the frame and rearms the sources");
     CHECK(ack_at >= 0 && (unsigned)ack_at < rx_first_at,
           "the poll acknowledged before delivering the frame");
-    CHECK(model_big_takes == 1, "the poll took the big lock once");
+    CHECK(model_net_takes == 1, "the poll took the network's lock once");
     model_message();
     CHECK(r8168_msi_idle == 1, "an idle message is counted");
 
@@ -1796,7 +1793,7 @@ static void message_rows(void)
           "the next poll delivers the frame that arrived meanwhile");
     rx_hook = 0;
     rx_calls = 0;
-    model_big_takes = 0;
+    model_net_takes = 0;
     for (i = 0; i < R8168_RING_SIZE; i++) {
         r8168_rx_ring[(r8168_rx_cur + i) % R8168_RING_SIZE].opts1 =
             R8168_DESC_FS | R8168_DESC_LS | (len + 4);
@@ -1809,9 +1806,9 @@ static void message_rows(void)
         r8168_run_poll();
     }
     CHECK(rx_calls == R8168_RING_SIZE && !r8168_pending &&
-              model_big_takes == R8168_RING_SIZE / R8168_POLL_BUDGET &&
+              model_net_takes == R8168_RING_SIZE / R8168_POLL_BUDGET &&
               m_r16(R8168_INTRMASK) == R8168_INTR_ENABLED,
-          "a full ring takes one big lock per budget and rearms");
+          "a full ring takes one bracket of the network's lock per budget and rearms");
 
     rx_calls = 0;
     model_source_after_ack = R8168_INTR_RXOK;
@@ -1856,7 +1853,7 @@ int main(int argc, char **argv)
         CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP, "deferred: start with messages");
         message_rows();
         rtl8168_stop(model_iface.dev);
-        CHECK(!model_bad_lock && !model_big_lock && !model_ring_lock,
+        CHECK(!model_bad_lock && !lock_depth && !model_ring_lock,
               "deferred: message lock order and balance");
         return fails > 255 ? 255 : fails;
     }
@@ -2444,7 +2441,7 @@ int main(int argc, char **argv)
 
     deferred_rows();
     check_buffers();
-    CHECK(!model_bad_lock && !model_ring_lock && !model_big_lock,
+    CHECK(!model_bad_lock && !model_ring_lock && !lock_depth,
           "driver and network lock ordering and balance");
 
     return fails > 255 ? 255 : fails;

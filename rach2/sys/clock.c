@@ -19,6 +19,7 @@
 #include "io/timerfd.h"
 #include "lib/kirq.h"
 #include "lib/spinlock.h"
+#include "proc/process.h"
 #include "proc/smp.h"
 
 /* The uptime the timer handler keeps (kernel.c). */
@@ -529,21 +530,25 @@ uint64_t rtc_tick_coarse_ns(void)
 
 /** The monotonic clock now, to the timer's place within the tick, or by
  * the clock from the TSC while it runs, without `rtc_monotonic`'s floor,
- * with nanoseconds that may pass a second; the caller has interrupts off. */
-static void rtc_mono_now(int64_t *seconds, int64_t *nanoseconds)
+ * with nanoseconds that may pass a second; the caller has interrupts off.
+ * Returns what `vclock_read` gave, 0 for the tick's clock. */
+static int rtc_mono_now(int64_t *seconds, int64_t *nanoseconds)
 {
+    int read = vclock_read(VCLOCK_READ_MONO, 0, seconds, nanoseconds);
     struct rtc_reading r;
 
-    if (vclock_read(VCLOCK_READ_MONO, 0, seconds, nanoseconds)) {
-        return;
+    if (!read) {
+        rtc_tick_read(&r);
+        *seconds = r.uptime;
+        *nanoseconds = (int64_t)r.second_ticks * RTC_NANOSECONDS_PER_TICK + (int64_t)r.mono_past;
     }
-    rtc_tick_read(&r);
-    *seconds = r.uptime;
-    *nanoseconds = (int64_t)r.second_ticks * RTC_NANOSECONDS_PER_TICK + (int64_t)r.mono_past;
+    return read;
 }
 
-/* The last readings of the monotonic and raw clocks, which no later one is
- * earlier than. */
+/* The last readings of the monotonic and raw clocks by the tick, or by the
+ * vDSO's clock where its readings may be out of order between processors,
+ * and its last times where it started and stopped, which no later such
+ * reading is earlier than. */
 static int64_t rtc_mono_seconds;
 static int64_t rtc_mono_nanoseconds;
 static int64_t rtc_raw_seconds;
@@ -581,10 +586,20 @@ static void rtc_floor(int64_t *seconds, int64_t *nanoseconds, int64_t *floor_sec
  * time (`rtc_vclock_change`), so the clock does not run back across the
  * stop, as Linux's timekeeper carries its own time across a change of
  * clocksource (kernel/time/timekeeping.c:1479-1502).
+ *
+ * A reading in order on every processor (VCLOCK_ORDERED) needs no floor and
+ * takes no lock, so that the processors, whose every switch of threads
+ * reads the clock, write no line of memory in common, as Linux's readers
+ * write none (ktime_get, kernel/time/timekeeping.c). It is never behind the
+ * floor: the clock starts at or past it, and at or past the tick's clock at
+ * the start, which a reading by the tick that the start overtook is not
+ * past.
  */
 static void rtc_mono_held(int64_t *seconds, int64_t *nanoseconds)
 {
-    rtc_mono_now(seconds, nanoseconds);
+    if (rtc_mono_now(seconds, nanoseconds) == VCLOCK_ORDERED) {
+        return;
+    }
     spin_lock(&rtc_mono_lock);
     rtc_floor(seconds, nanoseconds, &rtc_mono_seconds, &rtc_mono_nanoseconds);
     spin_unlock(&rtc_mono_lock);
@@ -689,21 +704,26 @@ void rtc_monotonic(int64_t *seconds, int64_t *nanoseconds)
 }
 
 /** The raw clock is the timer's ticks and its place within the tick, or the
- * TSC's raw clock while that runs, with a floor of its own. */
+ * TSC's raw clock while that runs, with a floor of its own, which a reading
+ * in order on every processor needs no more than the monotonic clock's
+ * (`rtc_mono_held`). */
 void rtc_raw_monotonic(int64_t *seconds, int64_t *nanoseconds)
 {
     uint32_t flags = kirq_save();
+    int read = vclock_read(VCLOCK_READ_RAW, 0, seconds, nanoseconds);
     struct rtc_reading r;
     uint32_t rem;
 
-    if (!vclock_read(VCLOCK_READ_RAW, 0, seconds, nanoseconds)) {
+    if (!read) {
         rtc_tick_read(&r);
         *seconds = (int64_t)tick_div(r.raw_ticks, RTC_TICKS_PER_SECOND, &rem);
         *nanoseconds = (int64_t)rem * RTC_NANOSECONDS_PER_TICK + (int64_t)r.raw_past;
     }
-    spin_lock(&rtc_mono_lock);
-    rtc_floor(seconds, nanoseconds, &rtc_raw_seconds, &rtc_raw_nanoseconds);
-    spin_unlock(&rtc_mono_lock);
+    if (read != VCLOCK_ORDERED) {
+        spin_lock(&rtc_mono_lock);
+        rtc_floor(seconds, nanoseconds, &rtc_raw_seconds, &rtc_raw_nanoseconds);
+        spin_unlock(&rtc_mono_lock);
+    }
     kirq_restore(flags);
 }
 
@@ -719,15 +739,16 @@ static uint64_t rtc_floor_ns(int64_t sec, int64_t nsec)
 /**
  * Real time's lock and the floors' are held across `change`, so that no
  * reading of real time or of the clocks since boot holds a floor below what
- * `change` gives: one that read its clock before it is held to that floor
- * afterwards. Neither lock's holder waits for the vDSO's page, which the
- * readers read before they take either lock. The
- * coarse clocks' floor is raised to the monotonic time too, which moves
- * the coarse base on to the moment of the change as Linux's
- * change_clocksource does by timekeeping_forward_now (kernel/time/
- * timekeeping.c:692-710, 1479-1502), so that a coarse reading the tick
- * gives after the vDSO's clock stops is no earlier than one that clock gave
- * before.
+ * `change` gives: one that read the tick's clock before it is held to that
+ * floor afterwards, and one in order on every processor, which takes no
+ * floor, is no later than the time where its clock stops. Neither lock's
+ * holder waits for the vDSO's page, which the readers read before they take
+ * either lock. The coarse clocks' floor is raised to the monotonic time too,
+ * which moves the coarse base on to the moment of the change as Linux's
+ * change_clocksource does by timekeeping_forward_now
+ * (kernel/time/timekeeping.c:692-710, 1479-1502), so that a coarse reading
+ * the tick gives after the vDSO's clock stops is no earlier than one that
+ * clock gave before.
  */
 void rtc_vclock_change(void (*change)(uint64_t *mono_ns, uint64_t *raw_ns))
 {
@@ -889,6 +910,7 @@ int rtc_set_realtime(int64_t seconds, int32_t nanoseconds)
     rc = rtc_step_locked(msec, mnsec, seconds, nanoseconds, 1);
     spin_unlock_irqrestore(&rtc_realtime_lock, flags);
     timerfd_clock_was_set();
+    proc_clock_look();
     return rc;
 }
 
@@ -908,6 +930,7 @@ int rtc_shift_realtime(int64_t seconds, int32_t nanoseconds)
     rc = rtc_step_locked(msec, mnsec, now, nsec, valid);
     spin_unlock_irqrestore(&rtc_realtime_lock, flags);
     timerfd_clock_was_set();
+    proc_clock_look();
     return rc;
 }
 

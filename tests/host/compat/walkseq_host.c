@@ -125,6 +125,19 @@ int vfs_seq_begin_if(uint64_t seq, int kind)
     return 1;
 }
 
+/** The tables of /sys and /dev, which no host test changes. */
+int vfs_tables_read(uint64_t *seq)
+{
+    *seq = 0;
+    return 1;
+}
+
+/** Whether no table has changed since: always. */
+int vfs_tables_still(uint64_t seq)
+{
+    return seq == 0;
+}
+
 /** Begin what a walk has read, as fs/walkseq.c does. */
 int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
 {

@@ -68,4 +68,12 @@ void tsc_sync_target(int cpu);
  * round was aborted before any reading fell behind. */
 int tsc_synced(int *cpu, uint64_t *behind);
 
+/** Whether a reading of the TSC on any processor is never behind one made
+ * before it on another: the machine's own processors, whose TSCs run at one
+ * rate (`tsc_counts_per_tick`) and agreed at each one's start
+ * (`tsc_synced`). Never in a guest, whose processors the hypervisor may move
+ * between processors of the host whose TSCs disagree: under WSL 2 they did
+ * by half a microsecond, with KVM's stable bit set. */
+int tsc_in_order(void);
+
 #endif /* _TSC_H_ */

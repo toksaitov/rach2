@@ -17,7 +17,6 @@
 #include "../../klog.h"
 #include "../../mm/kheap.h"
 #include "../../mm/paging.h"
-#include "../../mm/swap.h"
 #include "../../proc/sched.h"
 
 /* Set once the heap exists: from then on page tables and directories come
@@ -453,22 +452,18 @@ uintptr_t paging_virt_to_phys(uintptr_t va)
 }
 
 /**
- * Free all user pages in a page directory. Walks every private page table
- * and drops the frame reference of each present user page above the
- * identity-mapped window, where user space starts, clearing its entry; a
- * frame goes back to the pool with its last reference, and a swap entry's
- * slot to its area (`swap_entry_free`). An entry naming frame
- * 0 or the page table itself is corrupt and is cleared without touching a
- * frame. The page tables stay, for `free_page_directory`. No other
- * processor translates through `dir` (`smp_space_release`), so the pages
- * are flushed once, at the end. The walk gives way after each page table,
- * 1024 pages, as Linux's zap_pmd_range calls cond_resched after each PMD
- * entry (mm/memory.c:1740); `dir` is unreachable then (paging.h), so the
- * pointers into it stay valid.
+ * Free all user pages in a page directory. Walks every private page table above
+ * the identity-mapped window, where user space starts, whose pages go as
+ * `paging_free_table` describes. The page tables stay, for
+ * `free_page_directory`. No other processor translates through `dir`
+ * (`smp_space_release`), so the pages are flushed once, at the end. The walk
+ * gives way after each page table, 1024 pages, as Linux's zap_pmd_range calls
+ * cond_resched after each PMD entry (mm/memory.c:1740); `dir` is unreachable
+ * then (paging.h), so the pointers into it stay valid.
  */
 void free_user_pages(page_dir_t *dir)
 {
-    uint32_t dir_idx, page_idx;
+    uint32_t dir_idx;
     page_table_t *table;
     int changed = 0;
 
@@ -476,49 +471,13 @@ void free_user_pages(page_dir_t *dir)
         return;
     }
 
-    for (dir_idx = 0; dir_idx < 1024; dir_idx++) {
+    for (dir_idx = HARD_MEMORY_LIMIT / MMU_TABLE_SPAN; dir_idx < 1024; dir_idx++) {
         table = dir->logical_page_tables[dir_idx];
-        if (!table) {
+        if (!table || table == _kernel_dir->logical_page_tables[dir_idx]) {
             continue;
         }
-
-        if (table == _kernel_dir->logical_page_tables[dir_idx]) {
-            continue;
-        }
-
-        for (page_idx = 0; page_idx < 1024; page_idx++) {
-            pte_t pte = table->pages[page_idx];
-            uintptr_t virt_addr;
-            uintptr_t phys_addr;
-
-            if (PTE_IS_SWAP(pte)) {
-                swap_entry_free(pte);
-                table->pages[page_idx] = 0;
-                continue;
-            }
-            /* A PROT_NONE page is a user page with neither the user nor
-             * the present bit (PTE_PROTNONE). */
-            if (!PTE_MAPPED(pte) || !(pte & (PTE_U | PTE_NONE))) {
-                continue;
-            }
-
-            virt_addr = ((uintptr_t)dir_idx << 22) | ((uintptr_t)page_idx << 12);
-            phys_addr = PTE_ADDR(pte);
-
-            if (virt_addr < HARD_MEMORY_LIMIT) {
-                continue;
-            }
-
-            changed = 1;
-            if (phys_addr == 0 || phys_addr == table_phys(table)) {
-                table->pages[page_idx] = 0;
-                continue;
-            }
-
-            paging_entry_gone(dir, virt_addr, pte);
-            frame_unref(phys_addr);
-            table->pages[page_idx] = 0;
-        }
+        changed |= paging_free_table(dir, table_phys(table), table->pages,
+                                     (uintptr_t)dir_idx * MMU_TABLE_SPAN);
         sched_give_way();
     }
     if (changed) {

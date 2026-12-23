@@ -4,6 +4,7 @@
  * others at boot.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/cred_first.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * proc/smp.c is included whole and runs as processor 0, the caller; three
@@ -482,6 +483,18 @@ void arch_relax(void)
     relax_turns = 0;
 }
 
+/** Turn the modelled interrupts off. */
+void arch_irq_disable(void)
+{
+    irqs_off = 1;
+}
+
+/** Turn them on. */
+void arch_irq_enable(void)
+{
+    irqs_off = 0;
+}
+
 /** Compare and exchange `*p` on the host's one thread; the old value. */
 unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, unsigned int value)
 {
@@ -527,6 +540,21 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     irqs_off = flags;
+}
+
+/** Whether the model's interrupts are on. */
+int kirq_enabled(void)
+{
+    return !irqs_off;
+}
+
+/* Whether the caller stands for an interrupt's handler. */
+static int handling;
+
+/** What the row says (`handling`). */
+int in_interrupt(void)
+{
+    return handling;
 }
 
 /* ---- the rows ---- */
@@ -750,6 +778,41 @@ static void row_kthread_counts(void)
     check(!has_line(text, "kthread "), "a write zeroes the kernel threads' lines");
 }
 
+/**
+ * `bkl_pause` lets the big lock go whole, whatever its depth, and
+ * `bkl_resume` takes it back at that depth, both with interrupts on after;
+ * where the caller could not sleep, with interrupts off or in an interrupt,
+ * and where it holds nothing, neither does anything.
+ */
+static void row_bkl_pause(void)
+{
+    int depth;
+
+    bkl_tally[0] = tally_rows[0];
+    cpu_table[0].current = &self;
+    cpu_table[0].bkl_depth = 0;
+    irqs_off = 0;
+    check(bkl_pause() == 0 && !bkl_held(), "a caller without the big lock has nothing to pause");
+    bkl_enter();
+    bkl_enter();
+    depth = bkl_pause();
+    check(depth == 2 && bkl_word == 0u && !irqs_off, "a pause lets both holds go at once");
+    bkl_resume(depth);
+    check(cpu_table[0].bkl_depth == 2 && bkl_word == 1u && !irqs_off,
+          "and the resume takes both back");
+    irqs_off = 1;
+    check(bkl_pause() == 0 && bkl_word == 1u, "nothing goes with interrupts off");
+    irqs_off = 0;
+    handling = 1;
+    check(bkl_pause() == 0 && bkl_word == 1u, "or in an interrupt");
+    handling = 0;
+    bkl_resume(0);
+    check(cpu_table[0].bkl_depth == 2, "and a resume of nothing takes nothing");
+    bkl_exit();
+    bkl_exit();
+    bkl_tally[0] = bkl_tally_boot;
+}
+
 /* What the borrower of a loan of the big lock found while it held it, and
  * after it gave it back. */
 static int borrowed, returned;
@@ -817,6 +880,72 @@ static void row_bkl_lend(void)
     cpu_table[1].current = NULL;
     bkl_tally[0] = bkl_tally_boot;
     bkl_tally[1] = NULL;
+}
+
+static unsigned int open_turns; /* the turns of `bkl_enter_open`'s wait */
+
+/** One turn of a thread's wait for the big lock with interrupts on, while
+ * other processors hold it: past the spins that claim it an interrupt here
+ * takes the lock once, then another processor claims it first. */
+static void open_turn(void)
+{
+    relax_hook = open_turn;
+    check(!irqs_off && !bkl_held(), "the wait has interrupts on");
+    switch (++open_turns) {
+    case BKL_CLAIM_AFTER:
+        check(bkl_claim == 0u, "no claim before the spins that make one");
+        break;
+    case BKL_CLAIM_AFTER + 1u:
+        check(bkl_claim == 1u, "the thread claims its turn");
+        irqs_off = 1;
+        bkl_word = 0u;
+        bkl_enter();
+        check(bkl_held() && bkl_claim == 0u, "an interrupt in the wait takes the lock by it");
+        bkl_exit();
+        bkl_word = 1u;
+        irqs_off = 0;
+        break;
+    case BKL_CLAIM_AFTER + 2u:
+        check(bkl_claim == 1u, "the thread claims again after that");
+        bkl_claim = 3u;
+        bkl_word = 0u;
+        break;
+    case BKL_CLAIM_AFTER + 3u:
+        check(bkl_word == 0u, "and leaves a free lock to another's claim");
+        bkl_claim = 0u;
+        bkl_word = 1u;
+        break;
+    case BKL_CLAIM_AFTER + 4u:
+        check(bkl_claim == 1u, "it claims the next turn");
+        bkl_word = 0u;
+        relax_hook = NULL;
+        break;
+    default:
+        break;
+    }
+}
+
+/** A thread waits for the big lock with interrupts on and has them off once
+ * it holds it, with no claim left behind. */
+static void row_bkl_open(void)
+{
+    cpu_table[0].bkl_depth = 0;
+    irqs_off = 0;
+    bkl_enter_open();
+    check(bkl_held() && irqs_off && bkl_word == 1u && bkl_claim == 0u,
+          "a free lock is taken at once");
+    bkl_exit();
+    irqs_off = 0;
+    open_turns = 0;
+    bkl_word = 1u;
+    relax_hook = open_turn;
+    bkl_enter_open();
+    check(open_turns == BKL_CLAIM_AFTER + 4u && bkl_held() && irqs_off && bkl_word == 1u &&
+              bkl_claim == 0u,
+          "a busy one once it is the thread's turn");
+    bkl_exit();
+    check(!bkl_held() && bkl_word == 0u, "and given back");
+    irqs_off = 0;
 }
 
 /**
@@ -995,7 +1124,9 @@ int main(void)
     row_sample_stack();
     row_bkl_counts();
     row_kthread_counts();
+    row_bkl_pause();
     row_bkl_lend();
+    row_bkl_open();
     row_call();
 
     while (nguarded > 0) {

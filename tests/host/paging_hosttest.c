@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -401,12 +402,6 @@ void mm_put(struct mm *mm)
 }
 
 /** Nothing, as `mm_get`. */
-void mm_put_async(struct mm *mm)
-{
-    (void)mm;
-}
-
-/** Nothing, as `mm_get`. */
 void mm_hold(struct mm *mm)
 {
     (void)mm;
@@ -626,6 +621,18 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
+/** 0: there is no big lock to let go. */
+int bkl_pause(void)
+{
+    return 0;
+}
+
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
+{
+    (void)depth;
+}
+
 /** No hold of the big lock is measured here, so no scope is named. */
 const char *bkl_mem_scope(int kind, const char *site)
 {
@@ -682,6 +689,14 @@ void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
     (void)dir;
     (void)va;
     (void)phys;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */

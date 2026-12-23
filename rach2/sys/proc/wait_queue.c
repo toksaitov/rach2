@@ -24,7 +24,7 @@
  * waker walks, and the wakes made from it are under the queue's own
  * spinlock (`wq_lock`), which keeps out the other processors' wakers of
  * that queue, with the big lock or without it, and no other queue's.
- * A wake tests and sets the sleeper's state under the run queues' lock
+ * A wake tests and sets the sleeper's state under the sleeper's own lock
  * (`sched_wake_blocked`), so that wakers of two queues, or a queue's and a
  * signal's, do not both make it ready; the interrupts that tell other
  * processors to select go out after the queue's lock (`wq_kick`).
@@ -259,12 +259,12 @@ static void wq_dequeue(wait_queue_t *wq, struct wq_waiter *w)
 }
 
 /** Set the current thread's wait state while its queue is locked. A
- * counted wait publishes and clears its counter under the run queues'
+ * counted wait publishes and clears its counter under the thread's own
  * lock, so queue and timer wakers use it only while the wait is live. */
 static void wq_wait_state(int state, uint64_t *wakeups)
 {
 #ifndef WAIT_QUEUE_HOSTTEST
-    uint32_t flags = wakeups ? sched_lock_take() : 0;
+    uint32_t flags = wakeups ? spin_lock_irqsave(&current_proc->pi_lock) : 0;
 #endif
 
     if (wakeups) {
@@ -276,7 +276,7 @@ static void wq_wait_state(int state, uint64_t *wakeups)
     current_proc->state = state;
 #ifndef WAIT_QUEUE_HOSTTEST
     if (wakeups) {
-        sched_lock_give(flags);
+        spin_unlock_irqrestore(&current_proc->pi_lock, flags);
     }
 #endif
 }

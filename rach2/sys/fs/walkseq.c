@@ -23,9 +23,10 @@ static uint64_t seq_now;
 static uint32_t seq_active;
 static wait_queue_t seq_wq;
 
-/* The sequences of the places, of the renames and of the others, each with the
- * count of its changes under way, which a change moves too when its kind has
- * the sequence's bit, `1 << i`, under `seq_lock` as well. */
+/* The sequences of the places, of the renames, of the others and of the tables
+ * of /sys and /dev, each with the count of its changes under way, which a
+ * change moves too when its kind has the sequence's bit, `1 << i`, under
+ * `seq_lock` as well. */
 struct part_seq {
     uint64_t now;
     uint32_t active;
@@ -34,7 +35,8 @@ struct part_seq {
 #define PART_PLACES  0 /* WALK_PLACES's */
 #define PART_RENAMES 1 /* WALK_RENAME's */
 #define PART_OTHERS  2 /* WALK_OTHERS's */
-#define WALK_PARTS   3
+#define PART_TABLES  3 /* WALK_TABLES's, which moves the places' too */
+#define WALK_PARTS   4
 
 static struct part_seq parts[WALK_PARTS];
 
@@ -91,6 +93,20 @@ static int part_still(const struct part_seq *s, uint64_t now)
     return *(const volatile uint32_t *)&s->active == 0 && seq_load(&s->now) == now;
 }
 
+/** Count a change of `s` that begins, under `seq_lock`. */
+static void part_enter(struct part_seq *s)
+{
+    *(volatile uint32_t *)&s->active = s->active + 1;
+    seq_step(&s->now);
+}
+
+/** Count a change of `s` that ends, under `seq_lock`. */
+static void part_leave(struct part_seq *s)
+{
+    seq_step(&s->now);
+    *(volatile uint32_t *)&s->active = s->active - 1;
+}
+
 /** Count a change of `kind` that begins, under `seq_lock`. A count goes up
  * before its sequence moves, and both before anything the change stores,
  * which x86 keeps in order. */
@@ -102,8 +118,7 @@ static void seq_enter(int kind)
     seq_step(&seq_now);
     for (i = 0; i < WALK_PARTS; i++) {
         if (kind & (1 << i)) {
-            *(volatile uint32_t *)&parts[i].active = parts[i].active + 1;
-            seq_step(&parts[i].now);
+            part_enter(&parts[i]);
         }
     }
 }
@@ -129,8 +144,7 @@ static void seq_end(int kind)
 
     for (i = 0; i < WALK_PARTS; i++) {
         if (kind & (1 << i)) {
-            seq_step(&parts[i].now);
-            *(volatile uint32_t *)&parts[i].active = parts[i].active - 1;
+            part_leave(&parts[i]);
         }
     }
     seq_step(&seq_now);
@@ -247,6 +261,16 @@ int vfs_seq_begin_if(uint64_t seq, int kind)
         own_begun();
     }
     return still;
+}
+
+int vfs_tables_read(uint64_t *seq)
+{
+    return part_read(&parts[PART_TABLES], seq);
+}
+
+int vfs_tables_still(uint64_t seq)
+{
+    return part_still(&parts[PART_TABLES], seq);
 }
 
 void walk_count_begin(struct walk_count *c)

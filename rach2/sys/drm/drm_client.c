@@ -84,7 +84,7 @@
  * fbdev emulation sets its mode at drm_lastclose while its console draws
  * nothing on a virtual terminal in KD_GRAPHICS, which Rach2 lacks; no
  * output stays off between two masters, where QEMU would show a notice of
- * its own. CON_RETURN_MS later the commit worker (`con_return`) gives
+ * its own. CON_RETURN_MS later a work (`con_return`) gives
  * fbcon, /fb and the keyboard back, unless a master has come meanwhile, so
  * that a program that passes the screen to the next, as the login window
  * does to the desktop at a login and the desktop to the login window at a
@@ -181,7 +181,7 @@ static int con_listening;
 
 static void con_return_work(struct drm_work *work);
 
-/* The console's return, queued for the commit worker at the last close. */
+/* The console's return, a driver's work queued at the last close. */
 static struct drm_work con_return = {con_return_work, NULL, NULL, 0, 0};
 
 /** Read a decimal number at `*p`, moving past it; 0 for none. */
@@ -1109,13 +1109,11 @@ static void con_master_changed(struct drm_device *dev, struct drm_file *master)
 /**
  * Begin the console's return to `dev`, whose last file has closed with no
  * master: light the console's outputs at once on its buffer cleared to
- * black, and have the commit worker give fbcon, /fb and the keyboard back
+ * black, and have a work give fbcon, /fb and the keyboard back
  * CON_RETURN_MS from now, or at the sooner time a return already waits
  * for. Nothing is queued when a master comes while the commit sleeps. On
  * the firmware's framebuffer, which is the screen itself, the outputs are
- * left as they are until the return. The whole return happens at once when
- * the worker cannot be started, without which the console would not come
- * back. Process context; may sleep.
+ * left as they are until the return. Process context; may sleep.
  */
 static void con_return_later(struct drm_device *dev)
 {
@@ -1123,10 +1121,6 @@ static void con_return_later(struct drm_device *dev)
     volatile uint8_t *base = NULL;
     uint32_t gen = con.gen;
 
-    if (drm_atomic_worker_start() != 0) {
-        con_take_back(dev);
-        return;
-    }
     if (!con.firmware) {
         (void)con_place(dev, gen, 1, &screen, &base);
         if (con.dev != dev || con.gen != gen) {
@@ -1136,7 +1130,7 @@ static void con_return_later(struct drm_device *dev)
     drm_dev_work_later_ms(dev, &con_return, CON_RETURN_MS);
 }
 
-/** The console's return, the commit worker's, under the big lock: take the
+/** The console's return, a driver's work, under the big lock: take the
  * screen back if the device is still the console's and no master holds it,
  * whatever render files opened meanwhile, since a master's coming calls
  * the return off (`con_master_changed`). May sleep. */

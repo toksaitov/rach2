@@ -8,7 +8,9 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/host_threads.c
- * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: rach2/sys/proc/proc_hooks.c rach2/sys/lib/rbtree.c
+ * host-deps: rach2/sys/proc/cred.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -pthread
  *
@@ -50,17 +52,16 @@ static void tasklist_read_unlock(uint32_t flags);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_set_parent(struct process *p, uint32_t ppid);
 static void proc_set_tracer(struct process *p, uint32_t tgid);
+static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
 static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
 static uint32_t proc_user_records(const struct process *p);
 static void proc_tick_signal(struct process *p, int signo);
 static int proc_tick_signals_due(void);
-static void proc_alarm_set(struct process *p, uint64_t tick, uint64_t interval);
 static void proc_alarm_set_ns(struct process *p, uint64_t ns, uint64_t interval);
 static uint64_t proc_alarm_read_ns(const struct process *p, uint64_t *interval);
-static uint64_t proc_alarm_due_tick(const struct process *p);
-static void proc_alarm_take(struct process *to, const struct process *from);
+static void proc_alarm_take(struct process *to, struct process *from);
 static void proc_alarm_taken(struct process *p);
 static void proc_tick_signals_post(void);
 static void proc_tick_signals_own(void);
@@ -74,10 +75,8 @@ static void process_count_sleep_cut_short(void);
 static void proc_reclaim_boot_pids(void);
 static struct process *alloc_process_fork(const struct process *parent, int thread, int share_fs,
                                           int32_t *error);
-static void proc_wake_sleepers(uint64_t now);
-static void proc_wake_due(void);
+static void proc_clock_look(void);
 static int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
-static uint64_t proc_alarm_at(uint64_t now, uint64_t ticks);
 static void proc_cpu_time(const struct process *p, uint64_t *user, uint64_t *sys);
 static void thread_cpu_time(const struct process *t, uint64_t *user, uint64_t *sys);
 static void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *sys);
@@ -86,12 +85,16 @@ static void proc_faults(const struct process *p, unsigned long *minor, unsigned 
 static void proc_switches(const struct process *p, unsigned long *voluntary,
                           unsigned long *involuntary);
 static void proc_thread_fold(struct process *t);
+struct child_usage;
+static void proc_children_usage(const struct tgroup *tg, struct child_usage *u);
+static void proc_children_add(struct tgroup *tg, const struct child_usage *u);
 static int proc_tid_gone(const struct process *t);
 static int proc_is_kthread(const struct process *p);
 static void reparent_children(uint32_t dead_pid);
 static void proc_set_comm(struct process *p, const char *path);
 static void setup_process_stack(struct process *proc, void (*entry_point)(void));
 static struct process *kthread_create(const char *name, void (*entry)(void));
+static struct process *kthread_create_data(const char *name, void (*entry)(void), void *data);
 static void proc_child_info(const struct process *child, const struct process *receiver,
                             struct k_siginfo *info);
 #include "proc/process.c"
@@ -104,6 +107,18 @@ extern int printf(const char *format, ...);
 
 volatile uint32_t init_pid;
 volatile uint64_t kernel_ticks;
+
+/** The rows run no tick, so the times are read without the timers' lock. */
+uint32_t ptimer_times_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `ptimer_times_lock` took nothing. */
+void ptimer_times_unlock(uint32_t irq)
+{
+    (void)irq;
+}
 
 static int failures;
 
@@ -148,10 +163,63 @@ void kfree(void *ptr)
     free(ptr);
 }
 
+/** No record of the rows sleeps, so its timer reads no clock. */
+int64_t rtc_monotonic_ns(void)
+{
+    return 0;
+}
+
+/** The same: no sleep counts the steps of real time. */
+uint32_t rtc_step_count(void)
+{
+    return 1;
+}
+
+/** The same: no sleep ends at a tick. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    (void)tick;
+    return 0;
+}
+
+/** The same: no timer is started. */
+int timer_wakes_between(void)
+{
+    return 1;
+}
+
+/** No record sleeps to a tick. */
+int sched_wake_due_locked(process_t *p, uint64_t now)
+{
+    (void)p;
+    (void)now;
+    return -1;
+}
+
+/** No record sleeps to a time. */
+int sched_wake_time_locked(process_t *p, int64_t late)
+{
+    (void)late;
+    (void)p;
+    return -1;
+}
+
+/** No processor to interrupt. */
+void sched_kick_cpus(uint64_t cpus)
+{
+    (void)cpus;
+}
+
 /** The floating-point area, from the counted heap. */
 void *fpu_area_alloc(void)
 {
     return kzalloc(512);
+}
+
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
 }
 
 /** Take back the floating-point area. */
@@ -217,18 +285,6 @@ uint64_t tick_count(void)
     return kernel_ticks;
 }
 
-/** No interrupt between ticks to arm. */
-void timer_wake_at(int64_t ns)
-{
-    (void)ns;
-}
-
-/** No tick to arm. */
-void timer_wake_tick(uint64_t tick)
-{
-    (void)tick;
-}
-
 /** No queue of the model has a waiter. */
 void wait_queue_init(wait_queue_t *wq)
 {
@@ -242,7 +298,7 @@ void wq_wake_free(wait_queue_t *wq)
 }
 
 /** No pidfd names a record. */
-void pidfd_id_gone(struct process *p)
+void pidfd_notify(const struct process *p)
 {
     (void)p;
 }
@@ -265,10 +321,6 @@ void path_bufs_free(struct process *p)
     (void)p;
 }
 
-/** No TLB shootdown reads a record here. */
-void smp_record_quiesce(void)
-{}
-
 /** No interrupt to mask in the model. */
 uint32_t kirq_save(void)
 {
@@ -277,6 +329,18 @@ uint32_t kirq_save(void)
 
 /** Nothing to restore. */
 void kirq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The signal state's lock, which nothing contends in the model. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `signal_state_lock` took nothing. */
+void signal_state_unlock(uint32_t flags)
 {
     (void)flags;
 }

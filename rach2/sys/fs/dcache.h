@@ -37,6 +37,13 @@ struct walk_seen;
  * the chain. A lookup that sleeps while a mutator of its name runs keeps its
  * answer out of the cache by the same count (`dcache_lookup`).
  *
+ * The names of /sys and /dev come from tables, which change without a call of
+ * vfs.c. A positive entry of such a type (`lookup_name` in vfs.h) stands for
+ * as long as no table has changed since the type was asked
+ * (`vfs_tables_still`), and the next lookup after a change replaces it, as
+ * Linux's kernfs revalidates a dentry by its directory's `rev`. A name that is
+ * not there is asked for every time.
+ *
  * The lists, the chains, their counts and the entry counts change under the
  * cache lock. A lookup reads its chain under RCU, with no lock, and holds a
  * found node only while the node lives. Hits are counted by processor. No
@@ -49,13 +56,15 @@ struct walk_seen;
 /* The bounds of the number of names kept, which grows with the machine's
  * memory. */
 #define DCACHE_LEAST 8192u
-#define DCACHE_MOST  65536u
+#define DCACHE_MOST  262144u
 
 /**
  * Size the cache for a kernel heap of `heap_pages` pages: a name for each
- * eight of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
- * 1152 bytes of the heap with the inode it holds, so a full cache is some 3.5
- * parts in 100 of the region. Called once, before the first lookup; without
+ * two of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
+ * 1152 bytes of the heap with the inode it holds, so a full cache is some 14
+ * parts in 100 of the region. A desktop's programs name some 50,000 files, and
+ * a cache with room for fewer keeps none of those a start asks for in turn.
+ * Called once, before the first lookup; without
  * memory for the tables the cache stays at DCACHE_LEAST.
  */
 void dcache_init(uint32_t heap_pages);
@@ -83,9 +92,20 @@ struct dcache_counts {
  * Look `name` up in `dir` of `mnt`, a mount's base, as the type's `lookup`
  * does and with its results: 0 with the node held in `*node`, -ENOENT, or
  * the type's error. `dir` NULL is the mount's root. A type that does not set
- * `name_cache`, and the names "." and "..", go to the type every time.
+ * `name_cache`, and the names "." and "..", go to the type every time. A name
+ * that a removed directory does not have is not kept, since its entry would
+ * hold the directory's inode and blocks.
  */
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+
+/**
+ * `dcache_lookup_rcu` of the `len` bytes at `name`, one part of a path and
+ * neither `.` nor `..`, on a type that keeps its names here: 0 with the node,
+ * or an error, for which `s` is left as it was, but for a chain that is being
+ * changed.
+ */
+int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len, void **node,
+                    struct walk_seen *s);
 
 /**
  * The answer of the cache alone for `name` in the directory `dir` of `mnt`,
@@ -146,6 +166,16 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
  */
 int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
                    uint32_t cap);
+
+/**
+ * The directory the directory `node` of `mnt`, a mount's base, is in, into
+ * `*dir` with a hold, and its name there into `name`, as `dcache_name_of`
+ * gives it: the name's length, or -ENOENT with nothing held. A directory has
+ * one name, so its entry says both, as Linux's dentry does. Does not sleep,
+ * and may run without the big lock.
+ */
+int dcache_parent_of(const struct vfs_mount *mnt, const void *node, void **dir, char *name,
+                     uint32_t cap);
 
 /**
  * Forget the entry `name` of `dir` on `mnt`, a mount's base: before a mutator

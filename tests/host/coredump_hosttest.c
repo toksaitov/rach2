@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/tick.c
  * host-deps: tests/host/compat/mmap_lock_host.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * `proc/coredump.c` is included whole. The writer keeps the file in memory,
@@ -39,8 +40,9 @@ extern void *realloc(void *ptr, unsigned long size);
 extern void free(void *ptr);
 extern int printf(const char *format, ...);
 
-static process_t self;
-static process_t sibling;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
+static process_t sibling = {.cred = &self_cred};
 static struct tgroup group;
 static struct mm space;
 static vma_t *model_regions;
@@ -76,6 +78,13 @@ static int writes, grow_at, waits, wakes, fpu_saves, failures;
 void *kmalloc(size_t size)
 {
     return calloc(1, size);
+}
+
+/** No child of the model's process has ended. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    (void)tg;
+    k_memset(u, 0, sizeof(*u));
 }
 
 /** Free a block from `kmalloc`. */
@@ -355,7 +364,7 @@ static void threads_park_first(void)
     uint32_t size = 0;
 
     regions_set(4);
-    self.next = &sibling;
+    self.next = self.group_link.next = &sibling;
     sibling.state = PROC_BLOCKED;
     sibling.kernel_stack = 0x1000u;
     sibling.core_parked = 0;
@@ -377,7 +386,7 @@ static void threads_park_first(void)
     CHECK(notes && waits == 1 && !sibling.core_parked && space.vm.count == 4,
           "an execve waiting for the dumping thread ends the wait at once");
     kfree(notes);
-    self.next = NULL;
+    self.next = self.group_link.next = NULL;
     group.exec_task = NULL;
 }
 
@@ -448,7 +457,7 @@ int main(void)
     self.mm = &space;
     self.state = PROC_RUNNING;
     self.kernel_stack = 0x2000u;
-    group.leader = &self;
+    group.leader = group.threads = &self;
     sibling.tg = &group;
     regions_taken_once();
     file_pages_read();

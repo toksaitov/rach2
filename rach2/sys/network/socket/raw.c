@@ -21,22 +21,11 @@
 #include "../../serial.h"
 #include "../../proc/wait_queue.h"
 
-/* What a registration keeps of the datagrams its socket took: whether the
- * queue's budget has dropped one, which is logged once, and what the
- * network layer saw of the datagram most recently taken. The queue itself is
- * the socket's (`sock_dgq`). */
-struct raw_last {
-    int dropped;
-    int reported; /* whether a drop has been logged */
-    net_addr_t src;
-    uint32_t ifindex; /* ingress, including global addresses */
-    struct net_rxinfo info;
-};
-
 /* A registered socket: the socket, its registered protocol, whether it is
  * an AF_INET6 one, whether it is an ICMP datagram socket and its echo
- * identifier then, its ICMPv6 filter, and what it took last, one record
- * from the heap per registration, on a list the receive path walks. */
+ * identifier then, its ICMPv6 filter, and whether a drop has been logged, one
+ * record from the heap per registration, on a list the receive path walks. The
+ * queue itself is the socket's (`sock_dgq`). */
 struct raw_binding {
     struct raw_binding *next;
     struct socket *sock;
@@ -46,7 +35,7 @@ struct raw_binding {
     uint16_t echo_id;
     int echo_bound;                   /* whether a bind, send or connect has fixed `echo_id` */
     uint8_t filter6[RAW_FILTER6_LEN]; /* bit t of byte t / 8 blocks type t */
-    struct raw_last last;
+    int reported;
 };
 
 static struct raw_binding *raws;
@@ -62,14 +51,6 @@ static struct raw_binding *binding_of(struct socket *sock)
         }
     }
     return NULL;
-}
-
-/** What `sock` took last, or NULL if it is not registered. */
-static struct raw_last *last_of(struct socket *sock)
-{
-    struct raw_binding *b = binding_of(sock);
-
-    return b ? &b->last : NULL;
 }
 
 int raw_register(struct socket *sock, uint8_t proto, int echo)
@@ -288,9 +269,8 @@ static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint
     meta->info.drops = b->sock->drops;
     if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, meta, data, len)) {
         b->sock->drops++;
-        b->last.dropped++;
-        if (!b->last.reported) {
-            b->last.reported = 1;
+        if (!b->reported) {
+            b->reported = 1;
             klog(KLOG_WARN, "raw", "rx: the queue is full, dropping datagrams");
         }
         return;
@@ -458,92 +438,6 @@ int raw6_rx(int ifindex, const uint8_t *ip6h, uint8_t nh, const uint8_t *msg, ui
     return found;
 }
 
-void raw_consume(struct socket *sock)
-{
-    struct raw_last *l;
-    struct sock_dgram *d;
-    uint32_t flags;
-
-    flags = net_lock();
-    l = last_of(sock);
-    d = l ? sock_dgq_pop(&sock->rq) : NULL;
-    if (d) {
-        l->src = d->src;
-        l->ifindex = d->info.ifindex;
-        l->info = d->info;
-    }
-    net_unlock(flags);
-    kfree(d);
-}
-
-uint32_t raw_head_src(struct socket *sock)
-{
-    uint32_t flags, src;
-
-    flags = net_lock();
-    src = sock->rq.head ? sock->rq.head->src.v4 : 0u;
-    net_unlock(flags);
-    return src;
-}
-
-uint32_t raw_last_src(struct socket *sock)
-{
-    struct raw_last *l;
-    uint32_t flags, src;
-
-    flags = net_lock();
-    l = last_of(sock);
-    src = l ? l->src.v4 : 0u;
-    net_unlock(flags);
-    return src;
-}
-
-int raw_head_src6(struct socket *sock, uint8_t *src)
-{
-    uint32_t flags;
-    int ifindex = -1;
-
-    flags = net_lock();
-    if (sock->rq.head) {
-        net_addr_to6(sock->rq.head->src, src);
-        ifindex = (int)sock->rq.head->info.ifindex;
-    }
-    net_unlock(flags);
-    return ifindex;
-}
-
-int raw_last_src6(struct socket *sock, uint8_t *src)
-{
-    struct raw_last *l;
-    uint32_t flags;
-    int ifindex = -1;
-
-    flags = net_lock();
-    l = last_of(sock);
-    if (l) {
-        if (l->src.family == AF_INET6)
-            net_addr_to6(l->src, src);
-        else
-            k_memset(src, 0, 16);
-        ifindex = (int)l->ifindex;
-    }
-    net_unlock(flags);
-    return ifindex;
-}
-
-/** Copy the canonical address of the oldest message, or unspecified. */
-void raw_head_address(struct socket *sock, net_addr_t *src)
-{
-    *src = sock->rq.head ? sock->rq.head->src : net_addr4(0);
-}
-
-/** Copy the canonical address of the message most recently consumed. */
-void raw_last_address(struct socket *sock, net_addr_t *src)
-{
-    struct raw_last *l = last_of(sock);
-    *src = l ? l->src : net_addr4(0);
-}
-
 int raw_set_filter6(struct socket *sock, const uint8_t *filter, uint32_t len)
 {
     struct raw_binding *b;
@@ -568,27 +462,4 @@ int raw_get_filter6(struct socket *sock, uint8_t *filter)
     }
     net_unlock(flags);
     return b ? 0 : -1;
-}
-
-void raw_head_info(struct socket *sock, struct net_rxinfo *info)
-{
-    if (sock->rq.head) {
-        *info = sock->rq.head->info;
-        return;
-    }
-    k_memset(info, 0, sizeof(*info));
-    info->dst = net_addr4(0);
-    info->hlim = -1;
-    info->tclass = -1;
-}
-
-void raw_last_info(struct socket *sock, struct net_rxinfo *info)
-{
-    struct raw_last *l = last_of(sock);
-
-    if (l) {
-        *info = l->info;
-        return;
-    }
-    raw_head_info(sock, info);
 }

@@ -12,22 +12,28 @@ struct task_group;
  * A session's group, which `setsid` makes and each thread group of the
  * session names in its `struct tgroup`, as Linux's signal->autogroup
  * (kernel/sched/autogroup.h:7-18). A thread group that names none is in the
- * root group, as Linux's autogroup_default. Both counts are under the big
- * lock; the group and its task group are freed when both reach 0, so that
- * no thread's entity is left on a freed queue.
+ * root group, as Linux's autogroup_default. Which group a thread group names
+ * and which one a thread is in change under the signal state's lock
+ * (`signal_state_lock`), as under Linux's siglock, which keeps `nice` too.
+ * `refs` is atomic, as Linux's kref: each thread group that names the group
+ * and each thread in it has one, so that the group and its task group are
+ * freed with the last of both and no thread's entity is left on a freed
+ * queue.
  */
 struct autogroup {
-    uint32_t refs;         /* the thread groups that name it */
-    uint32_t members;      /* the threads whose `sched_task_group` is `tg` */
-    struct task_group *tg; /* its queues and entities (fair_group.c) */
-    unsigned long id;      /* from 1 in the order of creation, for the path */
-    int nice;              /* -20 to 19, which gives `tg`'s shares */
+    volatile unsigned int refs; /* the thread groups that name it and the
+                                 * threads whose `sched_task_group` is `tg` */
+    struct task_group *tg;      /* its queues and entities (fair_group.c) */
+    unsigned long id;           /* from 1 in the order of creation, for the path */
+    int nice;                   /* -20 to 19, which gives `tg`'s shares */
 };
 
 /*
- * The calls the rest of the kernel makes. Each runs under the big lock in
- * process context, with sched_lock not held: autogroup takes it to move a
- * thread between queues, and allocates and frees outside it.
+ * The calls the rest of the kernel makes, from process context, with the
+ * signal state's lock and those after it free: autogroup takes the list lock,
+ * then that one, then the thread's lock and sched_lock (`sched_thread_lock`) to
+ * move a thread between queues. It allocates outside them. `autogroup_nice` and
+ * `autogroup_show` are asked about a process the caller holds.
  */
 
 /** Give the caller's session, which `setsid` has just made, a new group
@@ -106,13 +112,13 @@ void tg_set_shares(struct task_group *tg, unsigned long shares);
 
 /** Make `tg`, NULL for the root group, `p`'s group, and move `p`'s entity to
  * the queue `fair_task_group` then names, as Linux's sched_move_task.
- * Takes sched_lock. */
+ * Takes `p`'s own lock and sched_lock. */
 void tg_move_task(struct process *p, struct task_group *tg);
 
 /** Make `tg`, NULL for none, the group the CPU controller gives `p`, which
  * `fair_task_group` takes before its autogroup's, and move `p`'s entity
  * there, as Linux's sched_move_task does on a cgroup migration. Takes
- * sched_lock. */
+ * `p`'s own lock and sched_lock. */
 void tg_set_cgroup(struct process *p, struct task_group *tg);
 
 /** What gives processor `cpu` its clocks by `fair_clock` before a group

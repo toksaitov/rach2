@@ -192,6 +192,26 @@ bool pci_find_nth_by_id(uint16_t vendor_id, uint16_t device_id, int nth, pci_dev
  */
 bool pci_nth(int nth, pci_device_t *out);
 
+/** The place of the `nth` function of the list, from 0, as bus << 8 |
+ * device << 3 | function, or -1 past the last. Reads no register. */
+int pci_nth_key(int nth);
+
+/* Who made a function and what it is, as its registers said when the list
+ * took it, since they do not change while it is there. */
+struct pci_identity {
+    uint16_t vendor, device;
+    uint16_t subsystem_vendor, subsystem_device; /* 0 for a bridge */
+    uint32_t class;                              /* class, subclass and interface, 24 bits */
+    uint8_t revision;
+};
+
+/** The identity of the function `key`, a place as `pci_nth_key` gives it, into
+ * `*id`: true, or false for one that is not on the list. Reads no register, as
+ * Linux answers from its `struct pci_dev`, since a read of the configuration
+ * space takes a microsecond and, in a guest, an exit to the host. The caller
+ * holds the big lock, under which the list changes. */
+bool pci_identity(int key, struct pci_identity *id);
+
 /*
  * The capability list, which a status bit says the function has. It starts
  * at the pointer at 0x34 of configuration space and is a singly linked list

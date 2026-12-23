@@ -44,9 +44,9 @@
 #define SIGEV_THREAD_ID 4
 
 /* Format: nanoseconds in a tick. A timer keeps its time and interval in
- * nanoseconds, as the call gives them: one of the clocks with its next tick,
- * and one of processor time as the time left, which each tick charged takes
- * NS_PER_TICK off. */
+ * nanoseconds, as the call gives them: one of the clocks as a time on its
+ * clock, and one of processor time as the time left, which each tick charged
+ * takes NS_PER_TICK off. */
 #define NS_PER_TICK ((int32_t)TICK_NS)
 #define NS_PER_SEC  1000000000
 /* Policy: the most seconds a setting keeps, about 136 years: a longer time
@@ -59,36 +59,40 @@
 #define END_MAX     9000000000000000000ll
 
 /* A timer: a timerfd's, read through its descriptor (`anon` and `wq`), or a
- * POSIX timer's, which `tg` names and whose expirations post a signal. A
- * timer of the clocks expires when `base` reaches `end`, which the tick
- * checks from the tick `due` on. A POSIX timer on a clock of processor time
- * counts the ticks charged to `cpu_tg`'s threads, or for `cpu_thread` to its
- * thread `cpu_tid` alone, user ticks alone for `cpu_user`, each as TICK_NS:
- * `cpu_left` is then the time left, and its interval is `ins`, both to the
- * nanosecond, as Linux's posix-cpu-timers keep them. */
+ * POSIX timer's, which `tg` names and whose expirations post a signal. A timer
+ * of the clocks expires when `base` reaches `end`, for which its `hr` is
+ * started. A POSIX timer on a clock of processor time counts the ticks charged
+ * to `cpu_tg`'s threads, or for `cpu_thread` to its thread `cpu_tid` alone,
+ * user ticks alone for `cpu_user`, each as TICK_NS: `cpu_left` is then the
+ * time left, and its interval is `ins`, both to the nanosecond, as Linux's
+ * posix-cpu-timers keep them. */
 struct ktimer {
     struct anon_obj anon;
-    struct ktimer *next; /* the list of armed timers the tick walks */
+    struct ktimer *next;  /* on `cpu_armed`, or on `on_real` */
+    struct ktimer **link; /* what points at it there, NULL on neither */
     int clock;
     int armed;
-    unsigned int event_cpu; /* CPU that last armed its deadline */
-    uint64_t due;           /* first tick that may see the next expiry;
-                             * all ones while a periodic timerfd waits at its
-                             * expiry (`expire`) */
-    int base;               /* the clock `end` is on: `clock`, or for a relative
-                             * timer of real time CLOCK_MONOTONIC, as Linux's
-                             * hrtimer bases one */
-    int64_t end;            /* the next expiration, in nanoseconds on `base` */
-    int64_t set_at;         /* the time on `base` at which `end` was last counted
-                             * (`set_due`): a wake is late by the time past the
-                             * later of the two */
-    uint64_t ins;           /* the interval in nanoseconds, 0 for none */
-    uint64_t cpu_left;      /* a timer of processor time: the nanoseconds of it
-                             * left before the next expiration */
-    uint64_t count;         /* a timerfd's expirations not yet read; a POSIX
-                             * timer's notification that waits for another
-                             * sender's signal of its number to be taken, as its
-                             * overrun plus one, 0 for none (`ptimer_fire`) */
+    struct hrtimer hr; /* expires a timer of the clocks (`ktimer_run`) */
+    int started;       /* `hr` is started for `end`, or its function is
+                        * about to look at it. It is clear while an armed
+                        * timer stands: a periodic timerfd at its expiry
+                        * (`expire`), a POSIX timer while its signal is
+                        * due, pending or waiting (`ptimer_fire`), and
+                        * SIGEV_NONE's always */
+    int base;          /* the clock `end` is on: `clock`, or for a relative
+                        * timer of real time CLOCK_MONOTONIC, as Linux's
+                        * hrtimer bases one */
+    int64_t end;       /* the next expiration, in nanoseconds on `base` */
+    int64_t set_at;    /* the time on `base` at which `end` was last
+                        * counted (`start_clock`): a wake is late by the
+                        * time past the later of the two */
+    uint64_t ins;      /* the interval in nanoseconds, 0 for none */
+    uint64_t cpu_left; /* a timer of processor time: the nanoseconds of it
+                        * left before the next expiration */
+    uint64_t count;    /* a timerfd's expirations not yet read; a POSIX
+                        * timer's notification that waits for another
+                        * sender's signal of its number to be taken, as its
+                        * overrun plus one, 0 for none (`ptimer_fire`) */
     wait_queue_t wq;
     struct tgroup *tg;       /* a POSIX timer's process, or NULL */
     struct ktimer *in_group; /* the process's next timer */
@@ -163,15 +167,7 @@ struct ktimer {
                                * timerfd_gettime: Linux's `expired`, the mark of
                                * a timer stopped at its expiry until one of
                                * those starts it again (fs/timerfd.c:58-72) */
-    int between;              /* its time may be armed between ticks
-                               * (`arm_between`): every timerfd; a POSIX timer
-                               * but SIGEV_NONE's when set, then while its last
-                               * expiration set its signal pending, or was
-                               * ignored with an interval of a tick or more, and
-                               * again once that signal, or another sender's of
-                               * its number that its notification waited for, is
-                               * taken (`ptimer_rearm`) */
-    uint64_t fire_fresh;      /* the expirations the tick counted and left for
+    uint64_t fire_fresh;      /* the expirations counted and left for
                                * a holder of the big lock to signal
                                * (`ptimer_fire_later`), or, when the signal
                                * pending is taken first, to count in its
@@ -190,25 +186,27 @@ struct setting {
 };
 
 /*
- * The armed timers, those of processor time, which `ptimer_cpu_tick`
- * counts, and the timerfds a setting of the real-time clock cancels, as
- * Linux's cancel_list holds them. Their lock covers the three lists, each
- * timer's count, arming and cancellation, and each process's list of POSIX
- * timers, against the ticks of every processor; it is taken with interrupts
- * off, after the big lock, and before the clock's own lock and the locks of
- * the wait queues and the run queues a firing takes.
+ * The armed timers of processor time, which `ptimer_cpu_tick` counts, those
+ * whose end is a time of CLOCK_REALTIME, which a step of that clock moves, and
+ * the timerfds a setting of it cancels, as Linux's cancel_list holds them.
+ * Their lock covers the three lists, each timer's count, arming and
+ * cancellation, and each process's list of POSIX timers, against the timers'
+ * interrupts and the ticks of every processor; it is taken with interrupts
+ * off, after the big lock, and before the clock's own lock, the lock of a
+ * processor's tree of timers and the locks of the wait queues and the run
+ * queues a firing takes.
  */
 static struct spinlock timer_lock = SPINLOCK_INIT_NAMED("timer_lock");
-static struct ktimer *armed;
 static struct ktimer *cpu_armed;
+static struct ktimer *on_real;
 static struct ktimer *cancelable;
 /* The last number `next_gen` gave a setting or a timer. */
 static uint32_t timer_gens;
 /* The last `wait_seq` given, in the order notifications began to wait. */
 static uint64_t wait_order;
-/* The POSIX timers whose expirations the tick counted and left for a holder
- * of the big lock to signal (`ptimer_fire_later`), first expired first,
- * under `timer_lock`; and whether there are any, read without it. */
+/* The POSIX timers whose expirations are counted and left for a holder of the
+ * big lock to signal (`ptimer_fire_later`), first expired first, under
+ * `timer_lock`; and whether there are any, read without it. */
 static struct ktimer *fire_head, **fire_tail = &fire_head;
 static volatile int fire_due;
 /* The processor that holds `timer_lock` while `ptimer_fire` posts a signal,
@@ -232,42 +230,38 @@ static uint32_t next_gen(void)
     return timer_gens;
 }
 
-/** Take `t` off the list of armed timers it is on, if any. The caller holds
- * `timer_lock`. */
+/** Put `t` first on the list `head`. The caller holds `timer_lock`. */
+static void enlist(struct ktimer **head, struct ktimer *t)
+{
+    t->next = *head;
+    if (t->next) {
+        t->next->link = &t->next;
+    }
+    t->link = head;
+    *head = t;
+}
+
+/** Take `t` off the list it is on, if any. The caller holds `timer_lock`. */
 static void unlist(struct ktimer *t)
 {
-    struct ktimer **link = t->cpu_tg ? &cpu_armed : &armed;
-
-    while (*link && *link != t) {
-        link = &(*link)->next;
-    }
-    if (*link) {
-        *link = t->next;
+    if (t->link) {
+        *t->link = t->next;
+        if (t->next) {
+            t->next->link = t->link;
+        }
+        t->link = NULL;
     }
 }
 
-/**
- * Put the armed clock timer `t` first on `armed`, whose equal deadlines
- * expire from the last entry to the first (`expires_first`): a true rearm
- * joins after the timers already queued for its end, as Linux 6.12.115's
- * hrtimer_restart (kernel/time/posix-timers.c:244-251) and timerqueue_add
- * (lib/timerqueue.c:19-37, include/linux/rbtree.h:172-180). Counting an
- * interval while its signal is pending is no rearm. The caller holds
- * `timer_lock`.
- */
-static void requeue_clock(struct ktimer *t)
-{
-    unlist(t);
-    t->next = armed;
-    armed = t;
-}
-
-/** Take `t` off the list of armed timers it is on and mark it disarmed. The
- * caller holds `timer_lock`. */
+/** Disarm `t`. The function of its `hr` may wait for `timer_lock`, which the
+ * caller holds, and then finds the timer not started; whoever frees the
+ * record waits for it (`hrtimer_cancel`) without the lock. */
 static void disarm(struct ktimer *t)
 {
     unlist(t);
     t->armed = 0;
+    t->started = 0;
+    (void)hrtimer_try_to_cancel(&t->hr);
 }
 
 /** Record in `t` real time less the monotonic clock now (`rtc_offset`),
@@ -296,6 +290,14 @@ static void set_cancel(struct ktimer *t, int on)
         *link = t->cnext;
     }
     t->on_cancel = on;
+}
+
+/** Free the disarmed timer `t`, once the function of its `hr` has returned,
+ * which may still wait for `timer_lock`; the caller does not hold that. */
+static void ktimer_free(struct ktimer *t)
+{
+    (void)hrtimer_cancel(&t->hr);
+    kfree(t);
 }
 
 static int ptimer_fire(struct ktimer *t, uint64_t fresh);
@@ -344,111 +346,34 @@ static int32_t clock_ns(int clock, int64_t *ns)
     return rc;
 }
 
-/* A reading of a timer's clock and of the tick count, taken together. */
-struct reading {
-    int64_t clock;  /* the time on the timer's `base`, in nanoseconds */
-    uint64_t tick;  /* the tick count as the clocks count it */
-    uint32_t phase; /* nanoseconds into the tick in progress */
-};
-
 /**
- * Read the tick count and the clock `base` into `r`, the tick's from where
- * the clock is within the tick in progress (`rtc_tick_phase`); 0, or
- * `clock_now`'s error. The caller has interrupts off, so that no tick comes
- * between the two readings and the time to a timer's end counts from the
- * tick it is added to, as Linux's hrtimer adds a relative time to its
- * base's clock and queues the timer under the base's lock
- * (kernel/time/hrtimer.c:1260 and 1342). The tick is read first, so that a
- * delay between the readings, a virtual processor's preemption, can make
- * `due` early, which `expire` corrects, and never late.
+ * Start `t`'s `hr` for its end, however far it is, on the processor of the
+ * caller, whose reading of `t->base` `clock` is kept as the time it was
+ * counted at (`set_at`), as Linux starts a timer's hrtimer when the timer is
+ * set (hrtimer_start_range_ns, kernel/time/hrtimer.c:1324-1347). Its time is
+ * the end itself on the monotonic clock and the end less the real-time clock's
+ * offset on CLOCK_REALTIME, as Linux programs a timer at its expiry less its
+ * base's offset (kernel/time/hrtimer.c:818, 922), so that no time passed since
+ * the reading is added to it. Timers of one end expire in the order of their
+ * last starts, as Linux 6.12.115's timerqueue_add puts an equal time after
+ * those queued (lib/timerqueue.c:19-37, include/linux/rbtree.h:172-180). The
+ * caller holds `timer_lock`.
  */
-static int32_t read_now(int base, struct reading *r)
+static void start_clock(struct ktimer *t, int64_t clock)
 {
-    rtc_tick_phase(&r->tick, &r->phase);
-    return clock_ns(base, &r->clock);
-}
+    int64_t at = t->end, sec;
+    int32_t nsec;
 
-/* The bases a timer of the clocks counts on, as `pass_read` indexes them. */
-#define PASS_BASES 3
-
-/*
- * The readings of one pass over the armed timers, each taken at its first
- * use and then shared by every timer of the pass, as Linux's
- * hrtimer_interrupt reads the clock once and compares every timer of a
- * base with that reading and the base's offset (kernel/time/hrtimer.c:1814,
- * 1861, 1879).
- */
-struct pass {
-    struct reading read[PASS_BASES]; /* CLOCK_REALTIME, MONOTONIC, BOOTTIME */
-    int32_t rc[PASS_BASES];          /* `read_now`'s answer for each */
-    uint8_t have;                    /* a bit for each reading taken */
-    uint8_t have_offset;
-    int64_t offset; /* with `have_offset`, CLOCK_REALTIME less MONOTONIC */
-};
-
-/** The reading of `base` for the pass `p`, taken at its first use; NULL
- * when the clock cannot be read. */
-static const struct reading *pass_read(struct pass *p, int base)
-{
-    int i = base == CLOCK_REALTIME ? 0 : base == CLOCK_MONOTONIC ? 1 : 2;
-
-    if (!(p->have & (1u << i))) {
-        p->rc[i] = read_now(base, &p->read[i]);
-        p->have |= (uint8_t)(1u << i);
-    }
-    return p->rc[i] == 0 ? &p->read[i] : NULL;
-}
-
-/**
- * Arm the interrupt between ticks for `t`'s end (`timer_wake_at`), however
- * far it is, as Linux starts a timer's hrtimer when the timer is set
- * (hrtimer_start_range_ns, kernel/time/hrtimer.c:1324-1347): the timer then
- * expires at its time, and not at the tick after it, and no pass needs to
- * come before its time to arm it. A processor keeps the earliest time asked
- * of it, and every pass arms each time still to come again (`timerfd_tick`,
- * `timerfd_due`), so a later time that an earlier one put aside is armed
- * once that is served.
- * The time is the end itself on the monotonic clock and the end less the
- * real-time clock's offset on CLOCK_REALTIME, the pass `p`'s when it is not
- * NULL, as Linux programs a timer at its expiry less its base's offset
- * (kernel/time/hrtimer.c:818, 922), so that no time passed between a
- * reading and the arming is added to it. A POSIX timer whose `between` is
- * clear is left to the ticks: the interrupt is armed for the tick that finds
- * it due (`timer_wake_tick`), which an idle processor would not take, and
- * SIGEV_NONE's for none, since nobody waits for it and its reading counts
- * what its clock has passed (`current_setting`). The caller holds
- * `timer_lock`.
- */
-static void arm_between(const struct ktimer *t, struct pass *p)
-{
-    int64_t at = t->end;
-
-    if (t->end >= END_MAX || t->event_cpu != arch_cpu_id()) {
-        return;
-    }
-    if (!t->between) {
-        if (t->notify != SIGEV_NONE) {
-            timer_wake_tick(t->due);
-        }
+    t->set_at = clock;
+    t->started = 1;
+    if (t->end >= END_MAX) {
         return;
     }
     if (t->base == CLOCK_REALTIME) {
-        int64_t sec, off;
-        int32_t nsec;
-
-        if (p && p->have_offset) {
-            off = p->offset;
-        } else {
-            rtc_offset(&sec, &nsec);
-            off = sec * NS_PER_SEC + nsec;
-            if (p) {
-                p->offset = off;
-                p->have_offset = 1;
-            }
-        }
-        at -= off;
+        rtc_offset(&sec, &nsec);
+        at -= sec * NS_PER_SEC + nsec;
     }
-    timer_wake_at(at > 0 ? at : 1);
+    hrtimer_start(&t->hr, at);
 }
 
 /** Move `t->end`, which the clock's reading `clock` has reached, on by
@@ -464,43 +389,41 @@ static uint64_t forward_end(struct ktimer *t, int64_t clock)
     return n;
 }
 
-/** Set `t->due` to the first tick at or after `t->end`, counted from the
- * reading `r` (`read_now`), as `sleep_for` ends a sleep, a time of real
- * time going on as the monotonic clock's ticks do, or the tick in progress
- * when the clock has reached `t->end`; and at least
- * the tick after `now`, a tick the caller has handled, so that the tick's
- * walk ends even for a timer held at END_MAX by a clock past it. The end is
- * armed between ticks (`arm_between`), and the reading kept as the time it
- * was counted at (`set_at`). */
-static void set_due(struct ktimer *t, const struct reading *r, uint64_t now)
+/**
+ * Start the periodic POSIX timer `t` again when it stands and no signal of its
+ * will start it, since the process ignored or discarded that: past its clock
+ * by whole intervals, and for an interval under a tick past the clock's time a
+ * tick on, so that such a timer raises no more than an interrupt a tick, as
+ * Linux 6.12.115's posix_timer_fn moves the timer of an ignored signal on
+ * (kernel/time/posix-timers.c:341-374). The intervals are not counted. Linux
+ * leaves a timer whose pending signal is discarded stopped for good. The
+ * caller holds `timer_lock`.
+ */
+static void ptimer_restart(struct ktimer *t)
 {
-    int64_t left = t->end - r->clock;
+    int64_t clock, past;
 
-    t->event_cpu = arch_cpu_id();
-    t->set_at = r->clock;
-    t->due = r->tick;
-    if (left > 0) {
-        t->due += div64((uint64_t)left + r->phase + NS_PER_TICK - 1u, NS_PER_TICK, NULL);
+    if (!t->armed || t->started || t->cpu_tg || t->notify == SIGEV_NONE ||
+        clock_ns(t->base, &clock) != 0) {
+        return;
     }
-    if (now != 0 && t->due <= now) {
-        t->due = now + 1u;
+    past = t->ins < (uint64_t)NS_PER_TICK ? clock + NS_PER_TICK : clock;
+    if (past >= t->end) {
+        (void)forward_end(t, past);
     }
-    arm_between(t, NULL);
+    start_clock(t, clock);
 }
 
 /**
  * Leave `fresh` expirations of the POSIX timer `t` for a holder of the big
- * lock to signal (`ptimer_post_due`), since the tick runs without it and a
- * signal is posted under it; the expirations counted meanwhile join them,
- * as they would join a signal posted at the first. Linux posts a timer's
- * signal from its timer's callback (kernel/time/posix-timers.c:318-377).
- * Until then the timer is left to the ticks (`between`), as a timer whose
- * signal is pending is. The caller holds `timer_lock`.
+ * lock to signal (`ptimer_post_due`), since a timer's interrupt and a tick run
+ * without it and a signal is posted under it. Linux posts a timer's signal
+ * from its timer's callback (kernel/time/posix-timers.c:318-377). The caller
+ * holds `timer_lock`.
  */
 static void ptimer_fire_later(struct ktimer *t, uint64_t fresh)
 {
     t->fire_fresh += fresh;
-    t->between = 0;
     if (t->fire_queued) {
         return;
     }
@@ -537,25 +460,15 @@ static uint64_t ptimer_fire_cancel(struct ktimer *t)
     return fresh;
 }
 
-/** Signal the expirations of `t` the tick left (`ptimer_fire_later`), if
- * any, and arm its next time between ticks when its signal allows
- * (`ptimer_fire`), as `post_waiting` does. The caller holds the big lock and
- * `timer_lock`. */
+/** Signal the expirations of `t` left for a holder of the big lock
+ * (`ptimer_fire_later`), if any, and start the timer again when the process
+ * ignores the signal. The caller holds the big lock and `timer_lock`. */
 static void ptimer_post_one(struct ktimer *t)
 {
     uint64_t fresh = ptimer_fire_cancel(t);
-    struct reading r;
-    int between;
 
-    if (fresh == 0) {
-        return;
-    }
-    between = ptimer_fire(t, fresh);
-    if (t->armed && !t->cpu_tg && read_now(t->base, &r) == 0) {
-        t->between = between;
-        if (between) {
-            set_due(t, &r, 0);
-        }
+    if (fresh != 0 && ptimer_fire(t, fresh)) {
+        ptimer_restart(t);
     }
 }
 
@@ -572,12 +485,10 @@ void ptimer_post_due(void)
         return;
     }
     irq = spin_lock_irqsave(&timer_lock);
-    timer_wake_hold();
     while (fire_head) {
         ptimer_post_one(fire_head);
     }
     fire_due = 0;
-    timer_wake_release();
     timer_unlock(irq);
 }
 
@@ -600,38 +511,27 @@ static void timerfd_wake_record(process_t *p, uint64_t late)
 }
 
 /**
- * The tick `now` has reached `t->due`: when `t->base` has reached `t->end`,
- * an expiration; then its readers woken, or its signal left for a holder of
- * the big lock to post (`ptimer_fire_later`), since a pass runs without
- * it; SIGEV_NONE, which posts nothing, is counted at once. A periodic
- * POSIX timer counts those of an interval missed since, as Linux's
- * hrtimer_forward counts them from the time and interval it was given, and
- * is armed again by its interval, between ticks only once its signal is
- * set pending, or is ignored and its interval is a tick or more
- * (`ptimer_post_one`): its expirations are otherwise counted at ticks alone, so
- * that a short interval cannot raise interrupt after interrupt between
- * them. A periodic timerfd counts the one, and
- * stops at its expiry, armed but off the tick's list (`due` never), as
- * Linux's timerfd_tmrproc returns HRTIMER_NORESTART (fs/timerfd.c:58-80),
- * until a read, a setting or timerfd_gettime starts it again
- * (`timerfd_forward`). A one-shot timer is disarmed. A tick that comes
- * before the clock reaches the time, as one does when the clock runs ahead
- * of the tick count, only moves `due` on, as `deadline_passed` in poll.c
- * does, since Linux's timers never expire before their clock reaches their
- * time. `r` is the reading of `t->base` the decision is made on (`read_now`,
- * `pass_read`). A reader's wake is late by the time since the end or since
- * the end was counted (`set_at`), whichever is later, so that a timer set to
- * a time already past, or moved past by a step of the clock, counts only
- * the time since then; that time is read at the wake, and not taken from
- * `r`, which a pass shares with the timers before this one. The caller
- * holds `timer_lock`.
+ * An expiration of `t`, whose clock reads `clock`, at its end or past it: its
+ * readers are woken, or its signal is left for a holder of the big lock to
+ * post (`ptimer_fire_later`). A periodic timer then stands, armed and not
+ * started. A POSIX timer's end is moved past the clock, and the intervals
+ * missed count too, as Linux's hrtimer_forward counts them from the time and
+ * interval it was given; it is started again when its signal is taken
+ * (`ptimer_rearm`), ignored or discarded (`ptimer_restart`), so a short
+ * interval cannot raise interrupt after interrupt. A timerfd stands at its
+ * expiry, as Linux's timerfd_tmrproc returns HRTIMER_NORESTART (fs/timerfd.c:
+ * 58-80), until a read, a setting or timerfd_gettime starts it again
+ * (`timerfd_forward`). A one-shot timer is disarmed. A reader's wake is late
+ * by the time since the end or since the end was counted (`set_at`), whichever
+ * is later, so that a timer set to a time already past, or moved past by a
+ * step of the clock, counts only the time since then; that time is read at the
+ * wake. The caller holds `timer_lock`.
  */
-static void expire(struct ktimer *t, uint64_t now, const struct reading *r)
+static void expire(struct ktimer *t, int64_t clock)
 {
-    if (r->clock < t->end) {
-        set_due(t, r, now);
-        return;
-    }
+    uint64_t n = 1;
+
+    t->started = 0;
     t->expired = 1;
     if (!t->tg && t->wq.head) {
         int64_t from = t->set_at > t->end ? t->set_at : t->end, at = 0;
@@ -640,57 +540,67 @@ static void expire(struct ktimer *t, uint64_t now, const struct reading *r)
         wq_each_waiter(&t->wq, timerfd_wake_record, (uint64_t)(at > from ? at - from : 0));
     }
     if (t->tg) {
-        uint64_t n = 1;
-
         if (t->ins != 0) {
-            n = forward_end(t, r->clock);
+            n = forward_end(t, clock);
         } else {
             disarm(t);
         }
-        if (t->notify == SIGEV_NONE) {
-            t->between = ptimer_fire(t, n);
-        } else {
-            ptimer_fire_later(t, n);
-        }
-        if (t->armed) {
-            set_due(t, r, now);
-        }
+        ptimer_fire_later(t, n);
         return;
     }
     t->count++;
-    if (t->ins != 0) {
-        unlist(t);
-        t->due = ~(uint64_t)0;
-    } else {
+    if (t->ins == 0) {
         disarm(t);
     }
     wq_wake_all(&t->wq);
 }
 
 /**
- * Start `t`, a periodic timerfd stopped at its expiry (`expire`), again:
- * move its time on by whole intervals past its clock now and put it back on
- * the tick's list, as Linux's hrtimer_forward_now and hrtimer_restart do
- * (kernel/time/hrtimer.c:1046-1079). Returns the intervals it moved, the
- * expirations since the one counted plus that one, and 0 when a step of
- * the clock back has put the time ahead again, which leaves the time where
- * it was. `r` is a reading of `t->base` (`read_now`). Nothing is done
- * unless `t` is a timerfd that expired and is stopped. The caller holds
- * `timer_lock`.
+ * The function of a timer's `hr`: an expiration once `base` has reached the
+ * end. While it waited for `timer_lock` the timer may have been disarmed,
+ * which it leaves alone, or set anew, or a step of real time back may have put
+ * the end ahead again, for which it is started again, so a timer never expires
+ * before its clock reaches its time, nor twice for one: a place in the tree
+ * that is left then finds the timer standing. It runs in the timer's
+ * interrupt, without the big lock.
  */
-static uint64_t timerfd_forward(struct ktimer *t, const struct reading *r)
+static void ktimer_run(struct hrtimer *hr)
+{
+    struct ktimer *t = (struct ktimer *)(void *)((char *)hr - offsetof(struct ktimer, hr));
+    int64_t clock;
+
+    spin_lock(&timer_lock);
+    if (t->started && clock_ns(t->base, &clock) == 0) {
+        if (clock < t->end) {
+            start_clock(t, clock);
+        } else {
+            expire(t, clock);
+        }
+    }
+    spin_unlock(&timer_lock);
+}
+
+/**
+ * Start `t`, a periodic timerfd stopped at its expiry (`expire`), again, its
+ * time moved on by whole intervals past its clock now, as Linux's
+ * hrtimer_forward_now and hrtimer_restart do
+ * (kernel/time/hrtimer.c:1046-1079). Returns the intervals it moved, the
+ * expirations since the one counted plus that one, and 0 when a step of the
+ * clock back has put the time ahead again, which leaves the time where it was.
+ * `clock` is a reading of `t->base`. Nothing is done unless `t` is a timerfd
+ * that expired and is stopped. The caller holds `timer_lock`.
+ */
+static uint64_t timerfd_forward(struct ktimer *t, int64_t clock)
 {
     uint64_t n = 0;
 
     if (t->tg || !t->expired || !t->armed || t->ins == 0) {
         return 0;
     }
-    if (r->clock >= t->end) {
-        n = forward_end(t, r->clock);
+    if (clock >= t->end) {
+        n = forward_end(t, clock);
     }
-    set_due(t, r, 0);
-    t->next = armed;
-    armed = t;
+    start_clock(t, clock);
     return n;
 }
 
@@ -884,12 +794,11 @@ void ptimer_times_unlock(uint32_t irq)
  * takes `timer_lock` to carry its count `count` into the upper half
  * (`split_add`). Every processor's tick comes at the same edge
  * (`hr_next_tick`, apictimer.c) and takes the lock to charge what it
- * interrupted and again for its timer pass, and the boot processor's runs
- * the clock's pass first, so without the wait the boot processor's tick
- * spins on the lock with interrupts off through the whole carry and the
- * reader there begins no read in it. Reads the serial and `count` without
- * the lock, which only `test_split` writes besides this processor's tick,
- * before the carry.
+ * interrupted, and the boot processor's runs the clock's pass first, so
+ * without the wait the boot processor's tick spins on the lock with interrupts
+ * off through the whole carry and the reader there begins no read in it. Reads
+ * the serial and `count` without the lock, which only `test_split` writes
+ * besides this processor's tick, before the carry.
  */
 static void split_settle(const process_t *p, const uint64_t *count)
 {
@@ -926,136 +835,15 @@ void ptimer_cpu_tick(process_t *p, int user)
     spin_unlock(&timer_lock);
 }
 
-/** The place of the clock `base` in the order Linux's hrtimer interrupt runs
- * its bases: CLOCK_MONOTONIC's, CLOCK_REALTIME's, then CLOCK_BOOTTIME's
- * (kernel/time/hrtimer.c:71-87, 1791). */
-static int base_rank(int base)
-{
-    return base == CLOCK_MONOTONIC ? 0 : base == CLOCK_REALTIME ? 1 : 2;
-}
-
-/**
- * Whether the timer `t`, which a pass is to expire, comes before `first`,
- * or `first` is NULL: by its base (`base_rank`), and on one base by its
- * end, as __hrtimer_run_queues runs each base's expired timers earliest
- * first (kernel/time/hrtimer.c:1791-1811, include/linux/timerqueue.h:
- * 20-26), so that their signals are posted, or wait for another sender's,
- * in the order they expired (`ptimer_fire_later`, `wait_seq`). Of two with
- * the same end, the one later on `armed`, whose most recent arm or rearm
- * came first (`requeue_clock`), comes first, as the timerqueue puts an equal
- * time after those queued before it.
- */
-static int expires_first(const struct ktimer *t, const struct ktimer *first)
-{
-    int a, b;
-
-    if (!first) {
-        return 1;
-    }
-    a = base_rank(t->base);
-    b = base_rank(first->base);
-    return a != b ? a < b : t->end <= first->end;
-}
-
-/**
- * Each base's clock is read once for the pass (`pass_read`), at the first
- * timer due on it. A timer whose tick has come and whose clock has not
- * reached its time has its tick moved on (`expire`); those whose clock has
- * reached it expire in the order Linux runs them (`expires_first`), each
- * found again on the list after the one before, since an expiration can
- * take a timer off it. An expired timer's `due` is past `now`, so it is not
- * found twice. A timer whose time is still to come has it armed between
- * ticks again (`arm_between`), since a processor keeps only the earliest
- * time asked of it.
- */
-void timerfd_tick(uint64_t now)
-{
-    struct pass p;
-    struct ktimer *t, *first;
-    const struct reading *r;
-
-    p.have = 0;
-    p.have_offset = 0;
-    spin_lock(&timer_lock);
-    for (;;) {
-        first = NULL;
-        for (t = armed; t; t = t->next) {
-            if (!t->armed || now < t->due || (r = pass_read(&p, t->base)) == NULL) {
-                continue;
-            }
-            if (r->clock < t->end) {
-                expire(t, now, r); /* the clock short of its time: due moves on */
-            } else if (expires_first(t, first)) {
-                first = t;
-            }
-        }
-        if (!first) {
-            break;
-        }
-        expire(first, now, pass_read(&p, first->base));
-    }
-    for (t = armed; t; t = t->next) {
-        if (t->armed && t->due != ~(uint64_t)0) {
-            arm_between(t, &p); /* not a timerfd stopped at its expiry */
-        }
-    }
-    spin_unlock(&timer_lock);
-}
-
-/**
- * Each base's clock is read once for the pass (`pass_read`), and decides,
- * not the tick count, as Linux's hrtimer_interrupt compares every timer
- * with one reading (kernel/time/hrtimer.c:1814, 1861). The timers whose
- * clock has reached their time expire in the order Linux runs them
- * (`expires_first`), each found again on the list after the one before; an
- * expired timer is not armed between ticks, or not on the list, so it is
- * not found twice. A timer whose time is still to come, since the
- * interrupt came a few counts before it or was armed for an earlier time,
- * has it armed again (`arm_between`).
- */
-void timerfd_due(void)
-{
-    uint64_t now = tick_count();
-    struct pass p;
-    struct ktimer *t, *first;
-    const struct reading *r;
-
-    p.have = 0;
-    p.have_offset = 0;
-    spin_lock(&timer_lock);
-    for (;;) {
-        first = NULL;
-        for (t = armed; t; t = t->next) {
-            if (t->armed && t->between && (r = pass_read(&p, t->base)) != NULL &&
-                r->clock >= t->end && expires_first(t, first)) {
-                first = t;
-            }
-        }
-        if (!first) {
-            break;
-        }
-        expire(first, now, pass_read(&p, first->base));
-    }
-    for (t = armed; t; t = t->next) {
-        if (t->armed && t->between && pass_read(&p, t->base) != NULL) {
-            arm_between(t, &p);
-        }
-    }
-    spin_unlock(&timer_lock);
-}
-
 /**
  * Linux's clock_was_set and timerfd_clock_was_set (kernel/time/hrtimer.c:
- * 951-987, fs/timerfd.c:97-115): each armed timer whose end is a time of
- * CLOCK_REALTIME has its tick counted again from one reading of the clock as
- * now set, and its end armed between ticks again, so that a step forward
- * past its end expires it at once and a step back keeps it waiting, with
- * the interrupt between ticks programmed once for them all
- * (`timer_wake_hold`), as clock_was_set reprograms each processor once; and
- * each timerfd on `cancelable` that is canceled already, or whose recorded
- * offset (`moffs_sec`) is not real time's offset now, is marked canceled
- * and stepped, which makes it readable as Linux's tick for the step does,
- * and its readers woken, so that its next read or setting fails with
+ * 951-987, fs/timerfd.c:97-115): each timer started for a time of
+ * CLOCK_REALTIME is started again from one reading of the clock as now set, so
+ * that a step forward past its end expires it at once and a step back keeps it
+ * waiting; and each timerfd on `cancelable` that is canceled already, or whose
+ * recorded offset (`moffs_sec`) is not real time's offset now, is marked
+ * canceled and stepped, which makes it readable as Linux's tick for the step
+ * does, and its readers woken, so that its next read or setting fails with
  * ECANCELED. A refused setting leaves the offset as it was and so cancels
  * none, as Linux's leaves offs_real (kernel/time/timekeeping.c:1356-1376,
  * 1401-1426).
@@ -1063,25 +851,19 @@ void timerfd_due(void)
 void timerfd_clock_was_set(void)
 {
     uint32_t irq;
-    struct reading r;
     struct ktimer *t;
-    int64_t moffs_sec;
+    int64_t moffs_sec, clock;
     int32_t moffs_nsec;
-    int have = 0;
 
     rtc_offset(&moffs_sec, &moffs_nsec);
     irq = spin_lock_irqsave(&timer_lock);
-    timer_wake_hold();
-    for (t = armed; t; t = t->next) {
-        if (t->base == CLOCK_REALTIME) {
-            if (!have) {
-                (void)read_now(CLOCK_REALTIME, &r);
-                have = 1;
+    if (on_real && clock_ns(CLOCK_REALTIME, &clock) == 0) {
+        for (t = on_real; t; t = t->next) {
+            if (t->started) {
+                start_clock(t, clock);
             }
-            set_due(t, &r, 0);
         }
     }
-    timer_wake_release();
     for (t = cancelable; t; t = t->cnext) {
         if (t->canceled || t->moffs_sec != moffs_sec || t->moffs_nsec != moffs_nsec) {
             t->canceled = 1;
@@ -1106,7 +888,10 @@ static int is_canceled(const struct ktimer *t)
  * clock was set since its last read or setting (`stepped`), as Linux's
  * `ticks` counts both (fs/timerfd.c:258, 279). A timerfd canceled and then
  * set to disarmed is not readable, as in Linux, whose setting zeroes
- * `ticks` and keeps the cancel mark (fs/timerfd.c:200-201, 215-228). */
+ * `ticks` and keeps the cancel mark (fs/timerfd.c:200-201, 215-228). The
+ * wait tests it without `timer_lock`, on i686 by two loads of `count`:
+ * whoever makes the timer readable wakes the queue after the change, and a
+ * read that finds nothing under the lock waits again. */
 static int readable(void *arg)
 {
     const struct ktimer *t = (const struct ktimer *)arg;
@@ -1117,8 +902,8 @@ static int readable(void *arg)
 /**
  * read(2) of a timerfd: the expirations since the last read, which it takes.
  *
- * The count is read and cleared under the timers' lock, since the timer
- * interrupt adds to it (`timerfd_tick`), and before the copy to the caller,
+ * The count is read and cleared under the timers' lock, since the timer's
+ * interrupt adds to it (`expire`), and before the copy to the caller,
  * which can sleep in a page fault: an expiration that comes meanwhile is
  * kept for the next read, and a second reader finds none of the ones this
  * read took. A copy that fails loses the count, as in Linux.
@@ -1137,8 +922,9 @@ static int readable(void *arg)
  * a one-shot timer's read returns its count of one. When a step of the
  * clock back leaves a periodic timer no count, the read returns -EAGAIN for
  * a nonblocking descriptor and 0 otherwise, as Linux's does
- * (fs/timerfd.c:276-279, 315-321). Returns 8, -EINVAL for a
- * buffer under eight bytes, -ECANCELED, -EAGAIN, -EINTR, -EFAULT or 0.
+ * (fs/timerfd.c:276-279, 315-321). It runs without the big lock. Returns 8,
+ * -EINVAL for a buffer under eight bytes, -ECANCELED, -EAGAIN, -EINTR,
+ * -EFAULT or 0.
  */
 static int32_t timerfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -1170,10 +956,10 @@ static int32_t timerfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
         t->stepped = 0;
         if (n != 0) {
             if (t->expired && t->armed && t->ins != 0) {
-                struct reading r;
+                int64_t clock;
 
-                (void)read_now(t->base, &r);
-                n = n + timerfd_forward(t, &r) - 1u;
+                (void)clock_ns(t->base, &clock);
+                n = n + timerfd_forward(t, clock) - 1u;
             }
             t->expired = 0;
             if (n == 0) {
@@ -1201,11 +987,10 @@ static int32_t timerfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
     return (int32_t)sizeof(n);
 }
 
-/** poll of a timerfd: POLLIN among `events` while it is readable
- * (`readable`), and its wait queue. It runs without the big lock
- * (FILE_OPS_POLL_UNLOCKED) and reads the count under the timers' lock,
- * which the tick's expiry holds as it adds to it, as Linux's timerfd_poll
- * reads `ticks` under the wait queue's lock (fs/timerfd.c:249-263). */
+/** poll of a timerfd: POLLIN among `events` while it is readable (`readable`),
+ * and its wait queue. It reads the count under the timers' lock, which an
+ * expiry holds as it adds to it, as Linux's timerfd_poll reads `ticks` under
+ * the wait queue's lock (fs/timerfd.c:249-263). */
 static short timerfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct ktimer *t = (struct ktimer *)e->priv;
@@ -1221,32 +1006,41 @@ static short timerfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)(ready ? (events & POLLIN) : 0);
 }
 
-/** The last close of a timerfd: the timer is disarmed, taken off
- * `cancelable` and freed. */
+/** The last close of a timerfd, without the big lock: the timer is disarmed,
+ * taken off `cancelable` and freed. No call on the descriptor is left, since
+ * a close waits for the calls that hold it (`fd_get`). */
 static void timerfd_close(fd_entry_t *e)
 {
     struct ktimer *t = (struct ktimer *)e->priv;
     uint32_t flags = spin_lock_irqsave(&timer_lock);
 
-    if (t->armed) {
-        disarm(t);
-    }
+    disarm(t);
     set_cancel(t, 0);
     spin_unlock_irqrestore(&timer_lock, flags);
-    kfree(t);
+    ktimer_free(t);
     e->priv = NULL;
 }
 
+/* Every operation runs without the big lock, under the timers' lock and the
+ * wait queue's, as Linux's timerfd_read and timerfd_release take only
+ * ctx->wqh.lock (fs/timerfd.c:235-247, 265-322): an event loop takes the
+ * expirations of its timer whoever holds the big lock. */
 static const struct file_ops timerfd_ops = {
-    timerfd_read, NULL, timerfd_poll, NULL, timerfd_close, NULL, NULL, FILE_OPS_POLL_UNLOCKED};
+    timerfd_read,  NULL, timerfd_poll, NULL,
+    timerfd_close, NULL, NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
-/** The timer of the caller's descriptor `fd`, or NULL when `fd` is not open
- * or not a timerfd. */
-static struct ktimer *timer_of(int fd)
+/** The timer of the caller's descriptor `fd`, which the call holds to its end
+ * (`fd_get`), or NULL with -EBADF in `*err` when `fd` is not open and -EINVAL
+ * when it is no timerfd. */
+static struct ktimer *timer_of(int fd, int32_t *err)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
 
-    return (e && e->ops == &timerfd_ops) ? (struct ktimer *)e->priv : NULL;
+    if (!e || e->ops != &timerfd_ops) {
+        *err = e ? -EINVAL : -EBADF;
+        return NULL;
+    }
+    return (struct ktimer *)e->priv;
 }
 
 long sys_timerfd_create(struct isr_params *params)
@@ -1268,6 +1062,7 @@ long sys_timerfd_create(struct isr_params *params)
     if (!t) {
         return -ENOMEM;
     }
+    hrtimer_init(&t->hr, ktimer_run);
     t->anon.name = "[timerfd]";
     t->clock = clock;
     note_offset(t);
@@ -1289,60 +1084,68 @@ long sys_timerfd_create(struct isr_params *params)
     return fd;
 }
 
-/** The timer's setting now: the time to its next expiration and its
- * interval, to the nanosecond for a timer of the clocks, as Linux's hrtimer
- * keeps them. A disarmed timer has no time left, and a disarmed POSIX timer
- * no interval; a disarmed timerfd keeps the interval it was last set with,
- * as Linux's `tintv` (fs/timerfd.c:202, 568). It is read under the timers'
- * lock, since the tick moves the timer, and marks an expiration seen
- * (`expired`). A periodic timerfd stopped at its expiry is started again
- * first (`timerfd_forward`), its count moved by the forwarding's count less
- * one, as Linux's timerfd_gettime forwards it against the clock now and
- * restarts it (fs/timerfd.c:552-565), so a step of the clock back before it
- * reports the time to the expiry it stopped at. A periodic POSIX timer of
- * the clocks that the ticks alone count (`between` clear: SIGEV_NONE's, or
- * one whose signal is pending) has the expirations its clock has passed
- * counted first (`expire`), into the setting's count (`set_count`), which
- * the signal's delivery adds to its overrun, so that its
- * time is never reported as passed, as Linux's common_timer_get forwards
- * such a timer (kernel/time/posix-timers.c:670-678); an expired one-shot
- * timer of SIGEV_NONE has no time left, and any other one passed is
- * reported a nanosecond away, its signal not yet delivered
- * (kernel/time/posix-timers.c:690-701). The time left is counted from the
- * reading the forwarding was made on, as common_timer_get counts both from
- * one `now` (kernel/time/posix-timers.c:671-688), so that a short interval
- * that ends between two readings cannot leave a forwarded timer reported
- * as due. A timer of processor time whose thread or process has been
- * reaped reports nothing, as Linux's posix_cpu_timer_get finds no task
- * (`clock_cpu_sample`). The caller of a POSIX timer's holds the big lock. */
-static void current_setting(struct ktimer *t, struct setting *s)
+/** Count the expirations that the clock of `t`, a timer of the clocks that is
+ * armed, has passed by its reading `clock` while a periodic one stood: a
+ * timerfd's, which is started again, less the one it counted at its expiry, as
+ * Linux's `ticks`, and a POSIX timer's into its setting's count
+ * (`setting_locked`). The caller holds `timer_lock`, and the big lock for a
+ * POSIX timer. */
+static void catch_up(struct ktimer *t, int64_t clock)
 {
-    uint32_t irq = spin_lock_irqsave(&timer_lock);
-    struct reading r = {0, 0, 0};
-    int32_t rc = 0;
+    if (t->ins == 0 || t->started) {
+        return;
+    }
+    if (!t->tg) {
+        uint64_t n = timerfd_forward(t, clock);
+
+        t->count = n != 0 || t->count != 0 ? t->count + n - 1u : 0;
+    } else if (clock >= t->end && ptimer_fire(t, forward_end(t, clock))) {
+        ptimer_restart(t);
+    }
+}
+
+/** The timer's setting now: the time to its next expiration and its interval,
+ * to the nanosecond for a timer of the clocks, as Linux's hrtimer keeps them.
+ * A disarmed timer has no time left, and a disarmed POSIX timer no interval; a
+ * disarmed timerfd keeps the interval it was last set with, as Linux's `tintv`
+ * (fs/timerfd.c:202, 568). It is read under the timers' lock, since an expiry
+ * or a tick moves the timer, and marks an expiration seen (`expired`). A
+ * periodic timerfd stopped at its expiry is started again first
+ * (`timerfd_forward`), its count moved by the forwarding's count less one, as
+ * Linux's timerfd_gettime forwards it against the clock now and restarts it
+ * (fs/timerfd.c:552-565), so a step of the clock back before it reports the
+ * time to the expiry it stopped at. A periodic POSIX timer of the clocks that
+ * stands (`started` clear: SIGEV_NONE's, or one whose signal is pending) has
+ * the expirations its clock has passed counted first, into the setting's count
+ * (`set_count`), which the signal's delivery adds to its overrun, so that its
+ * time is never reported as passed, as Linux's common_timer_get forwards such
+ * a timer (kernel/time/posix-timers.c:670-678); an expired one-shot timer of
+ * SIGEV_NONE has no time left, and any other one passed is reported a
+ * nanosecond away, its signal not yet delivered
+ * (kernel/time/posix-timers.c:690-701). The time left is counted from the
+ * reading the forwarding was made on, as common_timer_get counts both from one
+ * `now` (kernel/time/posix-timers.c:671-688), so that a short interval that
+ * ends between two readings cannot leave a forwarded timer reported as due. A
+ * timer of processor time whose thread or process has been reaped reports
+ * nothing, as Linux's posix_cpu_timer_get finds no task (`clock_cpu_sample`).
+ * The caller holds `timer_lock`, and the big lock for a POSIX timer, and lets
+ * the first go by `timer_unlock`. */
+static void setting_locked(struct ktimer *t, struct setting *s)
+{
+    int64_t clock = 0;
 
     k_memset(s, 0, sizeof(*s));
-    if (t->armed && !t->cpu_tg) {
-        rc = read_now(t->base, &r);
-    }
-    if (t->expired && !t->tg && t->armed && t->ins != 0) {
-        uint64_t n = timerfd_forward(t, &r);
-
-        /* the forwarding's count less the one counted; Linux's ticks */
-        t->count = n != 0 || t->count != 0 ? t->count + n - 1u : 0;
-    }
-    if (t->tg && !t->cpu_tg && t->armed && t->ins != 0 && !t->between && rc == 0) {
-        expire(t, 0, &r);
-    }
     if (t->tg) {
         ptimer_post_one(t);
+    }
+    if (t->armed && !t->cpu_tg && clock_ns(t->base, &clock) == 0) {
+        catch_up(t, clock);
     }
     t->expired = 0;
     if (t->armed && t->cpu_tg) {
         uint64_t ns;
 
         if (clock_cpu_sample(t->cpu_tg, t->cpu_tid, t->cpu_serial, t->cpu_thread, 0, &ns) != 0) {
-            timer_unlock(irq);
             return;
         }
         s->vsec = (int64_t)div64(t->cpu_left, NS_PER_SEC, &ns);
@@ -1354,7 +1157,7 @@ static void current_setting(struct ktimer *t, struct setting *s)
         uint64_t ns;
 
         if (t->armed) {
-            left = t->end - r.clock;
+            left = t->end - clock;
             if (left > 0) {
                 s->vsec = (int64_t)div64((uint64_t)left, NS_PER_SEC, &ns);
                 s->vnsec = (int32_t)ns;
@@ -1365,6 +1168,15 @@ static void current_setting(struct ktimer *t, struct setting *s)
         s->isec = (int64_t)div64(t->ins, NS_PER_SEC, &ns);
         s->insec = (int32_t)ns;
     }
+}
+
+/** `setting_locked` in a hold of `timer_lock` of its own. The caller of a
+ * POSIX timer's holds the big lock. */
+static void current_setting(struct ktimer *t, struct setting *s)
+{
+    uint32_t irq = spin_lock_irqsave(&timer_lock);
+
+    setting_locked(t, s);
     timer_unlock(irq);
 }
 
@@ -1379,29 +1191,32 @@ static uint64_t ns_of(int64_t sec, int32_t nsec)
 }
 
 /**
- * List `t`, a timer of the clocks, as armed from the setting `s`, absolute
- * on `base` when `flags` has TFD_TIMER_ABSTIME and otherwise from the
- * reading `r`; 0, or -ECANCELED for a timerfd that is canceled
- * (`is_canceled`), which is armed all the same, as Linux's timerfd_setup arms
- * it (fs/timerfd.c:227-228). The caller holds `timer_lock`.
+ * Arm `t`, a timer of the clocks, from the setting `s`, absolute on `base`
+ * when `flags` has TFD_TIMER_ABSTIME and otherwise from the reading `clock` of
+ * `base`, and start it, unless it is SIGEV_NONE's; 0, or -ECANCELED for a
+ * timerfd that is canceled (`is_canceled`), which is armed all the same, as
+ * Linux's timerfd_setup arms it (fs/timerfd.c:227-228). The caller holds
+ * `timer_lock` and has disarmed `t`.
  */
-static int32_t list_clock(struct ktimer *t, int base, int flags, const struct setting *s,
-                          const struct reading *r)
+static int32_t arm_clock(struct ktimer *t, int base, int flags, const struct setting *s,
+                         int64_t clock)
 {
     uint64_t v = ns_of(s->vsec, s->vnsec);
 
     if (flags & TFD_TIMER_ABSTIME) {
         t->end = s->vsec >= END_MAX / NS_PER_SEC ? END_MAX : s->vsec * NS_PER_SEC + s->vnsec;
     } else {
-        t->end = v > (uint64_t)(END_MAX - r->clock) ? END_MAX : r->clock + (int64_t)v;
+        t->end = v > (uint64_t)(END_MAX - clock) ? END_MAX : clock + (int64_t)v;
     }
     t->base = base;
     t->ins = ns_of(s->isec, s->insec);
-    t->between = !t->tg || t->notify != SIGEV_NONE;
-    set_due(t, r, 0); /* from a call: no tick handled */
     t->armed = 1;
-    t->next = armed;
-    armed = t;
+    if (base == CLOCK_REALTIME) {
+        enlist(&on_real, t);
+    }
+    if (!t->tg || t->notify != SIGEV_NONE) {
+        start_clock(t, clock);
+    }
     if (is_canceled(t)) {
         t->canceled = 0;
         note_offset(t);
@@ -1495,8 +1310,8 @@ static int32_t cpu_time_left(const struct ktimer *t, int flags, const struct set
 }
 
 /**
- * Arm the timer of processor time `t`, which `arm` has disarmed, for the
- * interval of the setting `s` and the time `left` that `cpu_time_left`
+ * Arm the timer of processor time `t`, which `arm_locked` has disarmed, for
+ * the interval of the setting `s` and the time `left` that `cpu_time_left`
  * found, or that 0 and the clock `over` nanoseconds past an absolute time.
  * It keeps its time left and interval to the nanosecond, as Linux's
  * posix-cpu-timers keep them, and expires at the tick charged that uses its
@@ -1525,8 +1340,7 @@ static void cpu_arm(struct ktimer *t, const struct setting *s, uint64_t left, ui
     t->cpu_left = left;
     if (left != 0) {
         t->armed = 1;
-        t->next = cpu_armed;
-        cpu_armed = t;
+        enlist(&cpu_armed, t);
     }
     if (fresh != 0) {
         (void)ptimer_fire(t, fresh);
@@ -1535,75 +1349,68 @@ static void cpu_arm(struct ktimer *t, const struct setting *s, uint64_t left, ui
 
 /**
  * Arm `t` from the setting `s`, absolute on its clock when `flags` has
- * TFD_TIMER_ABSTIME, or disarm it for a first expiration of zero, dropping
- * a timerfd's expirations not read. A POSIX timer first signals the
- * expirations the tick left for a holder of the big lock
- * (`ptimer_post_one`), the setting's first or one after its signal was
- * taken, as Linux signalled it at the expiry, and then starts a new
- * generation (`next_gen`), so that a signal of the old setting still pending
- * forwards nothing when taken, as Linux's posix_timer_set_common moves
- * it_requeue_pending on (kernel/time/posix-timers.c:879), and drops the
- * old setting's expirations since its signal was queued (`set_count`), as
- * posix_timer_set_common resets it_overrun (kernel/time/posix-timers.c:
- * 881-882); a notification that waits for another sender's signal stays,
- * with its own overrun and the setting it was posted for (`count_gen`),
- * since Linux leaves the timer's sigqueue queued across a setting; 0, -EINVAL
- * for a time out of range, `clock_now`'s error, or `cpu_time_left`'s. A
- * timer of the clocks keeps its time and interval to the nanosecond, as
- * Linux's timerfd_setup keeps them, and expires when its clock reaches its
- * time, by the interrupt between ticks (`arm_between`), as Linux's hrtimer
- * does, or at the first tick at which its clock has reached its time where
- * there is none or the timer is a POSIX timer left to the ticks (`set_due`,
- * `expire`): never early. Its clock and the tick are read under the timers'
- * lock (`read_now`). A time already past expires at once by that interrupt,
- * or at the next tick without it, with each interval since it counted. A
- * timer of processor time is armed by `cpu_arm` from its clock read under
- * the timers' lock too (`cpu_time_left`).
+ * TFD_TIMER_ABSTIME, or disarm it for a first expiration of zero, dropping a
+ * timerfd's expirations not read. A POSIX timer first signals the expirations
+ * left for a holder of the big lock (`ptimer_post_one`), the setting's first
+ * or one after its signal was taken, as Linux signalled it at the expiry, and
+ * then starts a new generation (`next_gen`), so that a signal of the old
+ * setting still pending forwards nothing when taken, as Linux's
+ * posix_timer_set_common moves it_requeue_pending on
+ * (kernel/time/posix-timers.c:879), and drops the old setting's expirations
+ * since its signal was queued (`set_count`), as posix_timer_set_common resets
+ * it_overrun (kernel/time/posix-timers.c:881-882); a notification that waits
+ * for another sender's signal stays, with its own overrun and the setting it
+ * was posted for (`count_gen`), since Linux leaves the timer's sigqueue queued
+ * across a setting; 0, -EINVAL for a time out of range, `clock_now`'s error,
+ * or `cpu_time_left`'s. A timer of the clocks keeps its time and interval to
+ * the nanosecond, as Linux's timerfd_setup keeps them, and expires when its
+ * clock reaches its time, by a timer of this processor (`start_clock`), never
+ * early. Its clock is read under the timers' lock. A time already past expires
+ * at once by that timer, with each interval since it counted. A timer of
+ * processor time is armed by `cpu_arm` from its clock read under the timers'
+ * lock too (`cpu_time_left`).
  *
  * A timerfd goes on `cancelable` or off it by `flags`, as Linux's
- * timerfd_settime does before it arms the timer, and one armed while
- * canceled fails with -ECANCELED (`list_clock`). Every setting drops the
- * timerfd's mark of a step (`stepped`) and of an expiration (`expired`),
- * and a disarming one keeps its interval, as Linux's timerfd_setup zeroes
- * `ticks` and `expired` and stores `tintv` whatever the time
- * (fs/timerfd.c:199-202).
+ * timerfd_settime does before it arms the timer, and one armed while canceled
+ * fails with -ECANCELED (`arm_clock`). Every setting drops the timerfd's mark
+ * of a step (`stepped`) and of an expiration (`expired`), and a disarming one
+ * keeps its interval, as Linux's timerfd_setup zeroes `ticks` and `expired`
+ * and stores `tintv` whatever the time (fs/timerfd.c:199-202).
+ *
+ * The caller holds `timer_lock`, and the big lock for a POSIX timer, and lets
+ * the first go by `timer_unlock`; `*test` is `cpu_time_left`'s, for
+ * `test_arm_check` after that.
  */
-static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
+static int32_t arm_locked(struct ktimer *t, int flags, const struct setting *s,
+                          struct arm_test *test)
 {
     int on = s->vsec != 0 || s->vnsec != 0;
     int base =
         t->clock == CLOCK_REALTIME && !(flags & TFD_TIMER_ABSTIME) ? CLOCK_MONOTONIC : t->clock;
     uint64_t left = 0, over = 0;
-    struct arm_test test = {0, 0};
-    struct reading r = {0, 0, 0};
+    int64_t clock = 0;
     int32_t rc = 0;
-    uint32_t irq;
 
     if (s->vsec < 0 || s->vnsec < 0 || s->vnsec >= NS_PER_SEC) {
         return -EINVAL;
     }
-    irq = spin_lock_irqsave(&timer_lock);
     if (t->cpu_tg) {
-        rc = cpu_time_left(t, flags, s, &left, &over, &test);
+        rc = cpu_time_left(t, flags, s, &left, &over, test);
     } else if (on) {
-        rc = read_now(base, &r);
+        rc = clock_ns(base, &clock);
     }
     if (rc != 0) {
-        spin_unlock_irqrestore(&timer_lock, irq);
         return rc;
     }
     if (!t->tg) {
         set_cancel(t, t->clock == CLOCK_REALTIME && (flags & TFD_TIMER_ABSTIME) &&
                           (flags & TFD_TIMER_CANCEL_ON_SET));
     }
-    if (t->armed) {
-        disarm(t);
-    }
+    disarm(t);
     if (t->tg) {
         ptimer_post_one(t);
         t->gen = next_gen();
         t->set_count = 0;
-        t->between = 0;
     } else {
         t->count = 0;
     }
@@ -1616,11 +1423,7 @@ static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
     if (on && t->cpu_tg) {
         cpu_arm(t, s, left, over);
     } else if (on) {
-        rc = list_clock(t, base, flags, s, &r);
-    }
-    timer_unlock(irq);
-    if (test.waited) {
-        test_arm_check(t, test.before);
+        rc = arm_clock(t, base, flags, s, clock);
     }
     return rc;
 }
@@ -1689,18 +1492,28 @@ static int32_t put_setting(uintptr_t u, int wide, const struct setting *s)
 /** Arm `t` from the setting at `want_u`, which `flags` may make absolute,
  * and write the setting it had to `old_u` when that is not 0; 0, or the
  * error of the read, the arming or the write. The timer stays as it was
- * armed when the write of the old setting fails. */
+ * armed when the write of the old setting fails. The old setting is read and
+ * the new one made in one hold of `timer_lock`, as Linux's do_timerfd_settime
+ * does both under ctx->wqh.lock, so that of two settings at once one reports
+ * the other. The caller of a POSIX timer's holds the big lock. */
 static int32_t set_and_report(struct ktimer *t, int flags, uintptr_t want_u, uintptr_t old_u,
                               int wide)
 {
+    struct arm_test test = {0, 0};
     struct setting now, want;
     int32_t rc = get_setting(want_u, wide, &want);
+    uint32_t irq;
 
     if (rc != 0) {
         return rc;
     }
-    current_setting(t, &now);
-    rc = arm(t, flags, &want);
+    irq = spin_lock_irqsave(&timer_lock);
+    setting_locked(t, &now);
+    rc = arm_locked(t, flags, &want, &test);
+    timer_unlock(irq);
+    if (test.waited) {
+        test_arm_check(t, test.before);
+    }
     if (rc == 0 && old_u) {
         rc = put_setting(old_u, wide, &now);
     }
@@ -1711,13 +1524,14 @@ static int32_t set_and_report(struct ktimer *t, int flags, uintptr_t want_u, uin
  * `sys_timerfd_settime` does. */
 static int32_t settime(struct isr_params *params, int wide)
 {
-    struct ktimer *t = timer_of((int)SC_ARG(params, 0));
+    int32_t err = 0;
+    struct ktimer *t = timer_of((int)SC_ARG(params, 0), &err);
     int flags = (int)SC_ARG(params, 1);
 
-    if (!fd_get(current_proc->fds, (int)SC_ARG(params, 0))) {
-        return -EBADF;
+    if (!t) {
+        return err;
     }
-    if (!t || (flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET))) {
+    if (flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) {
         return -EINVAL;
     }
     return set_and_report(t, flags, SC_ARG(params, 2), SC_ARG(params, 3), wide);
@@ -1727,14 +1541,12 @@ static int32_t settime(struct isr_params *params, int wide)
  * `sys_timerfd_gettime` does. */
 static int32_t gettime(struct isr_params *params, int wide)
 {
-    struct ktimer *t = timer_of((int)SC_ARG(params, 0));
+    int32_t err = 0;
+    struct ktimer *t = timer_of((int)SC_ARG(params, 0), &err);
     struct setting now;
 
-    if (!fd_get(current_proc->fds, (int)SC_ARG(params, 0))) {
-        return -EBADF;
-    }
     if (!t) {
-        return -EINVAL;
+        return err;
     }
     current_setting(t, &now);
     return put_setting(SC_ARG(params, 1), wide, &now);
@@ -1761,7 +1573,8 @@ long sys_timerfd_gettime64(struct isr_params *params)
 }
 
 /** The thread `tid` of the process `tg`, or NULL when it has none that has
- * not ended. */
+ * not ended. The caller is in a read section of RCU, and the record stays
+ * while it is. */
 static process_t *thread_of(struct tgroup *tg, uint32_t tid)
 {
     process_t *p = get_process(tid);
@@ -1777,51 +1590,63 @@ static uint32_t overrun_add(uint32_t overrun, uint64_t more)
 }
 
 /** The thread the signal of the POSIX timer `t` goes to, or NULL for its
- * process: the thread SIGEV_THREAD_ID named, while it has not ended. */
+ * process: the thread SIGEV_THREAD_ID named, while it has not ended
+ * (`thread_of`). */
 static process_t *ptimer_thread(const struct ktimer *t)
 {
     return t->notify == SIGEV_THREAD_ID ? thread_of(t->tg, t->tid) : NULL;
 }
 
+static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread);
+
 /**
- * An expiration of the POSIX timer `t`, or `fresh` of them, which the
- * setting in force (`gen`) has counted; or, with `fresh` 0, only the post
- * of its waiting notification. Every expiration counts in `set_count`,
- * which the signal's delivery adds to its overrun (`ptimer_rearm`).
+ * An expiration of the POSIX timer `t`, or `fresh` of them, which the setting
+ * in force (`gen`) has counted; or, with `fresh` 0, only the post of its
+ * waiting notification. Every expiration counts in `set_count`, which the
+ * signal's delivery adds to its overrun (`ptimer_rearm`).
  *
- * The signal is posted with SI_TIMER, the timer's id, its value, its own
- * `key` and the setting, as Linux's posix_timer_queue_signal writes
- * si_sys_private before send_sigqueue queues the timer's sigqueue with an
- * overrun of 0 (kernel/time/posix-timers.c:281-305, kernel/signal.c:
- * 2038-2043). While its signal is pending, the timer's own as its key says,
- * or while its notification waits for another sender's signal of its
- * number in `count`, an expiration is one more of the setting in force; or,
- * when the queued notification is of an earlier setting, it adds one to
- * that notification's overrun and makes it of this setting, as
- * send_sigqueue increments si_overrun of a sigqueue still queued
- * (kernel/signal.c:2034-2042). Linux stops the timer meanwhile, so no
- * setting expires twice into it; here the ticks go on counting it, into
- * `set_count`. A notification that waits is posted once that signal is
- * taken (`ptimer_rearm`), oldest first (`wait_seq`). SIGEV_NONE posts
- * nothing; a signal for a thread SIGEV_THREAD_ID named that has ended goes
- * to the process.
+ * The signal is posted with SI_TIMER, the timer's id, its value, its own `key`
+ * and the setting, as Linux's posix_timer_queue_signal writes si_sys_private
+ * before send_sigqueue queues the timer's sigqueue with an overrun of 0
+ * (kernel/time/posix-timers.c:281-305, kernel/signal.c:2038-2043). While its
+ * signal is pending, the timer's own as its key says, or while its
+ * notification waits for another sender's signal of its number in `count`, an
+ * expiration is one more of the setting in force; or, when the queued
+ * notification is of an earlier setting, it adds one to that notification's
+ * overrun and makes it of this setting, as send_sigqueue increments si_overrun
+ * of a sigqueue still queued (kernel/signal.c:2034-2042). The timer stands
+ * meanwhile, as Linux's does, but one of processor time, whose ticks go on
+ * counting into `set_count`. A notification that waits is posted once that
+ * signal is taken (`ptimer_rearm`), oldest first (`wait_seq`). SIGEV_NONE
+ * posts nothing; a signal for a thread SIGEV_THREAD_ID named that has ended
+ * goes to the process.
  *
- * Returns whether the timer's next time may be armed between ticks: 1 when
- * the signal is set pending now, or when the process ignores it, which
- * posting drops, and the interval is a tick or more; 0 for SIGEV_NONE, a
- * pending signal, or an ignored one of a shorter interval. Linux restarts a
- * timer whose signal is pending only when that signal is delivered
- * (posixtimer_rearm, kernel/time/posix-timers.c:258-279), which here arms
- * it between ticks again (`ptimer_rearm`); restarts one whose signal is
- * ignored at once, moved a tick on only when its interval is shorter
- * (kernel/time/posix-timers.c:318-374), which here leaves it to the ticks;
- * and never starts SIGEV_NONE's hrtimer (kernel/time/posix-timers.c:818).
- * Meanwhile the ticks count the timer. The caller holds `timer_lock`, and
- * the big lock, under which a signal is posted, unless `t` is SIGEV_NONE's.
+ * A signal of this number that another sender posts without the big lock,
+ * between the test here and the post, keeps the notification waiting as one
+ * pending before the test does.
+ *
+ * Returns whether the process ignores the signal, which posting then drops, so
+ * that no delivery will start a periodic timer again and the caller does
+ * (`ptimer_restart`), as Linux's posix_timer_fn moves the timer of an ignored
+ * signal on at once; 0 for SIGEV_NONE. A timer whose signal is pending or
+ * waits stands until that is delivered, as Linux's posixtimer_rearm restarts
+ * it then (kernel/time/posix-timers.c:258-279, `ptimer_rearm`). The caller
+ * holds `timer_lock`, and the big lock, under which a signal is posted, unless
+ * `t` is SIGEV_NONE's.
  */
 static int ptimer_fire(struct ktimer *t, uint64_t fresh)
 {
-    process_t *thread = ptimer_thread(t);
+    int arm;
+
+    rcu_read_lock();
+    arm = ptimer_fire_at(t, fresh, ptimer_thread(t));
+    rcu_read_unlock();
+    return arm;
+}
+
+/** `ptimer_fire` for the thread `thread`, NULL for the process. */
+static int ptimer_fire_at(struct ktimer *t, uint64_t fresh, process_t *thread)
+{
     uint64_t pending = thread ? thread->sig_pending : t->tg->pending;
     struct k_siginfo *held;
     struct k_siginfo info;
@@ -1872,11 +1697,12 @@ static int ptimer_fire(struct ktimer *t, uint64_t fresh)
     fire_cpu = 0;
     if (!(pending & KSIG_BIT(t->signo))) {
         t->set_count = 0; /* ignored: dropped, and no delivery counts it */
-        if (fresh != 0 && t->armed && !t->cpu_tg) {
-            requeue_clock(t);
-        }
+        return 1;
     }
-    return (pending & KSIG_BIT(t->signo)) != 0 || t->ins >= (uint64_t)NS_PER_TICK;
+    if (held->code != SI_TIMER || held->timer_key != t->key) {
+        t->count = (uint64_t)info.uid + 1u; /* another sender's came first */
+    }
+    return 0;
 }
 
 /** `t` when its notification waits for the signal `signo`, which is no
@@ -1891,26 +1717,26 @@ static struct ktimer *earlier(struct ktimer *first, struct ktimer *t, int signo)
         (first && first->wait_seq < t->wait_seq)) {
         return first;
     }
+    rcu_read_lock();
     thread = ptimer_thread(t);
     pending = thread ? thread->sig_pending : t->tg->pending;
+    rcu_read_unlock();
     return pending & KSIG_BIT(signo) ? first : t;
 }
 
 /**
  * Post the notifications of `tg`'s timers, live or deleted (`timers_gone`),
- * that wait for the signal `signo` where it is no longer pending, oldest
- * first (`wait_seq`), as Linux's collect_signal delivers the first sigqueue
- * of a number queued (kernel/signal.c:566-582), so that no later
- * expiration overtakes one: each post sets the signal pending again where
- * it goes, and those that wait there go on waiting. A live timer whose
- * signal that sets pending is armed between ticks again. The caller holds
+ * that wait for the signal `signo` where it is no longer pending, oldest first
+ * (`wait_seq`), as Linux's collect_signal delivers the first sigqueue of a
+ * number queued (kernel/signal.c:566-582), so that no later expiration
+ * overtakes one: each post sets the signal pending again where it goes, and
+ * those that wait there go on waiting. A live timer whose signal the process
+ * ignores by now is started again. The caller holds the big lock and
  * `timer_lock`.
  */
 static void post_waiting(struct tgroup *tg, int signo)
 {
     struct ktimer *t, *first;
-    struct reading r;
-    int between;
 
     for (;;) {
         first = NULL;
@@ -1923,12 +1749,8 @@ static void post_waiting(struct tgroup *tg, int signo)
         if (!first) {
             return;
         }
-        between = ptimer_fire(first, 0);
-        if (first->armed && !first->cpu_tg && read_now(first->base, &r) == 0) {
-            first->between = between;
-            if (between) {
-                set_due(first, &r, 0);
-            }
+        if (ptimer_fire(first, 0)) {
+            ptimer_restart(first);
         }
     }
 }
@@ -1961,7 +1783,7 @@ static void gone_free(struct ktimer *done)
     while (done) {
         t = done;
         done = t->in_group;
-        kfree(t);
+        ktimer_free(t);
     }
 }
 
@@ -1999,44 +1821,45 @@ static void timer_unlock(uint32_t irq)
 }
 
 /**
- * The signal `signo` of the process `tg`, whose siginfo is `info`, has
- * been taken off its pending signals, with interrupts off since then, so
- * that no tick posts the timer's signal again before its overrun is counted,
- * as dequeue_signal rearms the timer before it lets interrupts on
- * (kernel/signal.c:682-699). When it is a periodic timer's own (`key`),
- * posted or last added to for the setting in force (`gen`), as
- * posixtimer_rearm compares si_sys_private with it_requeue_pending
- * (kernel/time/posix-timers.c:267), the intervals the timer's clock has
- * passed are counted, its time moves past the clock and is armed between
- * ticks again, and the setting's expirations since its signal was queued
- * (`set_count`), with those a tick counted and left for a holder of the big
- * lock to post (`ptimer_fire_later`), less the one the signal stands for,
- * are added to the signal's overrun and become the timer's `overrun`, so
- * that they post no second signal at once, as posixtimer_rearm
- * forwards and restarts the timer, sets it_overrun_last from it_overrun and
- * adds that to si_overrun, for a periodic timer alone (kernel/time/
- * posix-timers.c:237-242, 244-251, 258-279). A signal of an earlier
- * setting, or of a deleted timer, adds none and forwards nothing, as
- * Linux's posix_timer_set_common resets it_overrun and collect_signal
- * rearms no sigqueue that has lost SIGQUEUE_PREALLOC (kernel/time/
- * posix-timers.c:879-882, kernel/signal.c:589-593). A timer of processor
- * time has its expirations counted at every tick charged, so only its
- * overrun is taken. Then the notifications that waited for the signal are
+ * The signal `signo` of the process `tg`, whose siginfo is `info`, has been
+ * taken off its pending signals, with interrupts off since then, so that
+ * nothing posts the timer's signal again before its overrun is counted, as
+ * dequeue_signal rearms the timer before it lets interrupts on
+ * (kernel/signal.c:682-699). When it is a periodic timer's own (`key`), posted
+ * or last added to for the setting in force (`gen`), as posixtimer_rearm
+ * compares si_sys_private with it_requeue_pending
+ * (kernel/time/posix-timers.c:267), the intervals the timer's clock has passed
+ * are counted, its time moves past the clock and it is started again, and the
+ * setting's expirations since its signal was queued (`set_count`), with those
+ * counted and left for a holder of the big lock to post (`ptimer_fire_later`),
+ * less the one the signal stands for, are added to the signal's overrun and
+ * become the timer's `overrun`, so that they post no second signal at once, as
+ * posixtimer_rearm forwards and restarts the timer, sets it_overrun_last from
+ * it_overrun and adds that to si_overrun, for a periodic timer alone
+ * (kernel/time/posix-timers.c:237-242, 244-251, 258-279). A signal of an
+ * earlier setting, or of a deleted timer, adds none and forwards nothing, as
+ * Linux's posix_timer_set_common resets it_overrun and collect_signal rearms
+ * no sigqueue that has lost SIGQUEUE_PREALLOC
+ * (kernel/time/posix-timers.c:879-882, kernel/signal.c:589-593). A timer of
+ * processor time has its expirations counted at every tick charged, so only
+ * its overrun is taken. Then the notifications that waited for the signal are
  * posted (`post_waiting`), and a deleted timer whose notification no longer
- * waits is freed. The interrupt between ticks is programmed once for them
- * all (`timer_wake_hold`). Called without `timer_lock`.
+ * waits is freed. Called without `timer_lock`, and with the big lock: the
+ * caller holds the signals' lock, under which `timer_lock` is taken here, and
+ * a timer's post takes that lock under `timer_lock` (`ptimer_fire`), so only
+ * the big lock keeps the two apart.
  */
 void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
 {
     uint32_t irq;
     struct ktimer *t;
-    struct reading r;
+    int64_t clock = 0;
 
+    bkl_assert_held();
     if (!tg->timers && !tg->timers_gone) {
         return;
     }
     irq = spin_lock_irqsave(&timer_lock);
-    timer_wake_hold();
     for (t = tg->timers; t; t = t->in_group) {
         int periodic = t->ins != 0;
 
@@ -2047,9 +1870,9 @@ void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
         t->set_count += ptimer_fire_cancel(t);
         if (!t->armed || !periodic) {
             t->set_count = 0;
-        } else if (t->cpu_tg || read_now(t->base, &r) == 0) {
-            if (!t->cpu_tg && r.clock >= t->end) {
-                t->set_count += forward_end(t, r.clock);
+        } else if (t->cpu_tg || clock_ns(t->base, &clock) == 0) {
+            if (!t->cpu_tg && clock >= t->end) {
+                t->set_count += forward_end(t, clock);
             }
             if (t->set_count != 0) {
                 info->uid = overrun_add(info->uid, t->set_count - 1u);
@@ -2057,32 +1880,31 @@ void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
             t->overrun = t->set_count != 0 ? overrun_add(0, t->set_count - 1u) : 0;
             t->set_count = 0;
             if (!t->cpu_tg) {
-                t->between = 1;
-                requeue_clock(t);
-                set_due(t, &r, 0);
+                start_clock(t, clock);
             }
         }
         break;
     }
     post_waiting(tg, signo);
     gone_defer(gone_reap(tg));
-    timer_wake_release();
     timer_unlock(irq);
 }
 
 /**
- * The signals `bits` of the process `tg` have been discarded, its and each
- * of its threads': a disposition that ignores them, or a stop or SIGCONT
- * that cancels the other. Each notification of a POSIX timer of those
- * signals that waits goes too, and with it a deleted timer's record, and a
- * live timer's expirations since its signal was queued (`set_count`) and
- * those still waiting to be posted (`ptimer_fire_cancel`), as Linux
- * 6.12.115's flush_sigqueue_mask takes every sigqueue of those numbers off the
- * queues and frees a deleted timer's (kernel/signal.c:444-452, 782-798,
- * 915-931, 4249-4255). With interrupts off; `timer_lock` is taken here
- * unless this processor holds it to post a signal (`fire_cpu`), whose job
- * control discards the others, when the records are freed as the poster
- * lets the lock go (`gone_defer`, `timer_unlock`).
+ * The signals `bits` of the process `tg` have been discarded, its and each of
+ * its threads': a disposition that ignores them, or a stop or SIGCONT that
+ * cancels the other. Each notification of a POSIX timer of those signals that
+ * waits goes too, and with it a deleted timer's record, and a live timer's
+ * expirations since its signal was queued (`set_count`) and those still
+ * waiting to be posted (`ptimer_fire_cancel`), as Linux 6.12.115's
+ * flush_sigqueue_mask takes every sigqueue of those numbers off the queues and
+ * frees a deleted timer's (kernel/signal.c:444-452, 782-798, 915-931,
+ * 4249-4255). A timer that stood for such a signal is started again
+ * (`ptimer_restart`). With interrupts off; `timer_lock` is taken here unless
+ * this processor holds it to post a signal (`fire_cpu`), whose job control
+ * discards the others, when the records are freed as the poster lets the lock
+ * go (`gone_defer`, `timer_unlock`). Called with the big lock, as
+ * `ptimer_rearm` is.
  */
 void ptimer_discard(struct tgroup *tg, uint64_t bits)
 {
@@ -2090,6 +1912,7 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
     struct ktimer *t;
     uint32_t irq = 0;
 
+    bkl_assert_held();
     if (!tg->timers && !tg->timers_gone) {
         return;
     }
@@ -2101,6 +1924,7 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
             (void)ptimer_fire_cancel(t);
             t->count = 0;
             t->set_count = 0;
+            ptimer_restart(t);
         }
     }
     for (t = tg->timers_gone; t; t = t->in_group) {
@@ -2115,21 +1939,21 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
 }
 
 /**
- * The thread `self` ends: the notifications of its process's POSIX timers
- * that SIGEV_THREAD_ID aims at it, its pending signal of the timer or one
- * that waits for another sender's signal there (`count`), go with the
- * thread's pending signals, and so does a live timer's count of the
- * expirations since its signal was queued (`set_count`), including those
- * the tick left to post (`ptimer_fire_cancel`), as Linux 6.12.115's
- * __exit_signal flushes the thread's queue, the timers' sigqueues on it
- * among them (kernel/exit.c:207, kernel/signal.c:455-465). A deleted
- * timer's record whose notification goes is freed. Called by the thread,
- * with the big lock held; publishes its zombie state under `timer_lock`
- * after the discard, so no tick leaves an expiration for the ending thread
- * between the two. Later expirations go to the process (`ptimer_thread`).
- * The thread that debugfs's cputime_test carries the count of, and its
- * process, stop being tested, so that a record or group made later at the
- * same place is not.
+ * The thread `self` ends: the notifications of its process's POSIX timers that
+ * SIGEV_THREAD_ID aims at it, its pending signal of the timer or one that
+ * waits for another sender's signal there (`count`), go with the thread's
+ * pending signals, and so does a live timer's count of the expirations since
+ * its signal was queued (`set_count`), including those left to post
+ * (`ptimer_fire_cancel`), as Linux 6.12.115's __exit_signal flushes the
+ * thread's queue, the timers' sigqueues on it among them (kernel/exit.c:207,
+ * kernel/signal.c:455-465). A deleted timer's record whose notification goes
+ * is freed. Called by the thread, without `sig_lock`; publishes its zombie
+ * state under `timer_lock` after the discard, so that no expiration is left
+ * for the ending thread between the two. The timer that stood for such a
+ * signal is started again (`ptimer_restart`), and later expirations go to the
+ * process (`ptimer_thread`). The thread that debugfs's cputime_test carries
+ * the count of, and its process, stop being tested, so that a record or group
+ * made later at the same place is not.
  */
 void ptimer_thread_exit(process_t *self)
 {
@@ -2143,6 +1967,7 @@ void ptimer_thread_exit(process_t *self)
             (void)ptimer_fire_cancel(t);
             t->count = 0;
             t->set_count = 0;
+            ptimer_restart(t);
         }
     }
     for (t = tg->timers_gone; t; t = t->in_group) {
@@ -2156,7 +1981,7 @@ void ptimer_thread_exit(process_t *self)
         test_split_tg = NULL;
         test_split_due = 0;
     }
-    self->state = PROC_ZOMBIE;
+    sched_set_special_state(PROC_ZOMBIE);
     timer_unlock(irq);
 }
 
@@ -2250,14 +2075,24 @@ long sys_timer_create(struct isr_params *params)
         return -EFAULT;
     }
     if ((ev.notify != SIGEV_SIGNAL && ev.notify != SIGEV_NONE && ev.notify != SIGEV_THREAD_ID) ||
-        (ev.notify != SIGEV_NONE && (ev.signo < 1 || ev.signo > KSIG_MAX)) ||
-        (ev.notify == SIGEV_THREAD_ID && !thread_of(tg, (uint32_t)ev.tid))) {
+        (ev.notify != SIGEV_NONE && (ev.signo < 1 || ev.signo > KSIG_MAX))) {
         return -EINVAL;
+    }
+    if (ev.notify == SIGEV_THREAD_ID) {
+        int there;
+
+        rcu_read_lock();
+        there = thread_of(tg, (uint32_t)ev.tid) != NULL;
+        rcu_read_unlock();
+        if (!there) {
+            return -EINVAL;
+        }
     }
     t = kzalloc(sizeof(*t));
     if (!t) {
         return -EAGAIN;
     }
+    hrtimer_init(&t->hr, ktimer_run);
     if (ptimer_clock(t, clock) != 0) {
         kfree(t);
         return -EINVAL;
@@ -2348,29 +2183,34 @@ long sys_timer_getoverrun(struct isr_params *params)
 }
 
 /**
- * Take the timer `link` names out of its process's list, disarmed, let go
- * of the process whose time it counts, and free it; or, with `keep`, when
- * its notification waits for another sender's signal of its number
- * (`ptimer_fire`), keep it on the process's `timers_gone` until that signal
- * is taken and it is posted (`ptimer_rearm`), or it is discarded
- * (`ptimer_discard`, `ptimer_thread_exit`), as Linux's sigqueue_free
- * leaves a queued sigqueue to be delivered (kernel/signal.c:1961-1984).
- * The notification keeps only its own overrun, since no delivery forwards
- * a deleted timer. With `keep`,
- * an expiration the tick counted and left for a holder of the big lock
- * (`ptimer_fire_later`) is signalled first, as Linux signalled it at the
- * expiry; without it, at an exec, whose signals of the timers go, and when
- * the last thread has ended, it is dropped. The caller holds the big lock.
+ * Take the timer `link` names out of its process's list, disarmed, let go of
+ * the process whose time it counts, and free it; or, with `keep`, when its
+ * notification waits for another sender's signal of its number
+ * (`ptimer_fire`), keep it on the process's `timers_gone` until that signal is
+ * taken and it is posted (`ptimer_rearm`), or it is discarded
+ * (`ptimer_discard`, `ptimer_thread_exit`), as Linux's sigqueue_free leaves a
+ * queued sigqueue to be delivered (kernel/signal.c:1961-1984). The
+ * notification keeps only its own overrun, since no delivery forwards a
+ * deleted timer. With `keep`, an expiration counted and left for a holder of
+ * the big lock (`ptimer_fire_later`) is signalled first, as Linux signalled it
+ * at the expiry; without it, at an exec, whose signals of the timers go, and
+ * when the last thread has ended, it is dropped. The caller holds the big
+ * lock, or is the last thread of the process and keeps nothing. A signal sent
+ * to that thread meanwhile may discard a deleted timer, so the list is read
+ * under `timer_lock`, and nothing is done when it is empty by then.
  */
 static void ptimer_free(struct ktimer **link, int keep)
 {
-    struct ktimer *t = *link;
-    struct tgroup *cpu_tg = t->cpu_tg;
     uint32_t irq = spin_lock_irqsave(&timer_lock);
+    struct ktimer *t = *link;
+    struct tgroup *cpu_tg;
 
-    if (t->armed) {
-        disarm(t);
+    if (!t) {
+        timer_unlock(irq);
+        return;
     }
+    cpu_tg = t->cpu_tg;
+    disarm(t);
     if (keep) {
         ptimer_post_one(t);
     } else {
@@ -2386,7 +2226,7 @@ static void ptimer_free(struct ktimer **link, int keep)
     timer_unlock(irq);
     tgroup_put(cpu_tg);
     if (!keep) {
-        kfree(t);
+        ktimer_free(t);
     }
 }
 
@@ -2494,10 +2334,11 @@ int32_t ptimer_test_show(void *data, char *buf, uint32_t cap)
  * 0, or -ESRCH for no such thread. */
 static int32_t test_split(uint32_t tid)
 {
-    process_t *p = get_process(tid);
+    process_t *p = get_process_ref(tid);
     uint32_t irq;
 
     if (!p || p->tg != current_proc->tg) {
+        proc_ref_put(p);
         return -ESRCH;
     }
     irq = spin_lock_irqsave(&timer_lock);
@@ -2510,6 +2351,7 @@ static int32_t test_split(uint32_t tid)
     test_split_owed = 0;
     test_split_due = 0;
     spin_unlock_irqrestore(&timer_lock, irq);
+    proc_ref_put(p);
     return 0;
 }
 

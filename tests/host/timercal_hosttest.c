@@ -4,6 +4,7 @@
  * processor stopped at any point of the measurement.
  *
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-cflags: -DRACH2_HOST_CPU
  *
  * The sources are included whole: `refclock.c`, `pit.c`, `udelay.c` and
  * `apictimer.c`, so that a row can start each calibration afresh. The
@@ -38,10 +39,10 @@
  * TSC.
  *
  * Timer rows use a 1 GHz APIC model, one count per nanosecond, on one
- * shared vector. They check a common monotonic scheduler phase, pending
- * periodic interrupts, late and early ticks, coincident tick and event
- * expiry, nested request holds, idle transitions, coarse-clock lag and
- * stable whole-tick deadlines. Clock readings bracket the pending bit or
+ * shared vector. They check a monotonic scheduler phase of each processor,
+ * pending periodic interrupts, late and early ticks, coincident tick and event
+ * expiry, passes that program once, idle transitions, coarse-clock lag and
+ * the times of whole ticks. Clock readings bracket the pending bit or
  * phase so a forced host stop cannot shift a later event by that stop.
  */
 
@@ -80,6 +81,9 @@ static int guest_model;
 
 /* The reads of the APIC timer or the TSC a run marks, at most. */
 #define MARKS_MAX 64
+
+/* The processor the rows run as. */
+unsigned int host_cpu;
 
 /* The machine's clock; the accesses to devices since the row started; the
  * access before which the processor stops (0 for none) and for how long;
@@ -474,29 +478,12 @@ int64_t rtc_monotonic_ns(void)
     return t;
 }
 
-static int64_t pass_next;
-
-/** Model the timer queue's next event at the end of the pass. */
-void timer_hr_pass(void)
-{
-    if (pass_next != 0) {
-        timer_wake_at(pass_next);
-        pass_next = 0;
-    }
-}
-
-static int64_t queue_next;
-static unsigned queue_passes;
-
-/** Model the pass over the processor's timers, which asks for the next. */
-void timer_queue_pass(void)
-{
-    queue_passes++;
-    timer_queue_at(queue_next, queue_next);
-}
-
-static int64_t slice_next;
-static unsigned slice_ends;
+static int64_t queue_next, slice_next;
+static unsigned queue_passes, slice_ends;
+/* Whether a pass over the timers changes the running thread's slice too, and
+ * the idle processor's looks at its watchdog. */
+static int pass_slices;
+static unsigned watchdog_looks;
 
 /** Model the scheduler's step at a slice's end, which arms the next. */
 void sched_slice_rearm(void)
@@ -505,17 +492,41 @@ void sched_slice_rearm(void)
     timer_slice_at(slice_next);
 }
 
+/** Model the pass over the processor's timers, which asks for the next. */
+void timer_queue_pass(void)
+{
+    queue_passes++;
+    timer_queue_at(queue_next, queue_next);
+    if (pass_slices) {
+        timer_slice_at(slice_next);
+    }
+}
+
+/** Give the device the time `ns` as the processor's tree does for a timer
+ * started before all others. */
+static void timer_first(int64_t ns)
+{
+    if (hr_cpu[host_cpu].queue == 0 || ns < hr_cpu[host_cpu].queue) {
+        timer_queue_at(ns, ns);
+    }
+}
+
+/** Start the device's periodic tick, with no timer left of the rows before. */
+static void timer_start_again(void)
+{
+    hr_cpu[host_cpu].queue = 0;
+    apic_timer_start(TICK_NS, TICK_HZ);
+}
+
 /** Take the device entry and its unlocked handler as the IRQ router does. */
 static int take_hr_event(uint32_t vector)
 {
     int result = apic_hr_entry(vector);
 
     if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_QUEUE) != 0) {
-        apic_queue_interrupt();
+        apic_queue_interrupt(NULL);
     }
-    if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_EVENT) != 0) {
-        apic_hr_interrupt(NULL);
-    } else if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_SLICE) != 0) {
+    if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_SLICE) != 0) {
         apic_slice_interrupt();
     }
     return result;
@@ -815,8 +826,8 @@ static void held_rows(uint32_t truth)
 #define EDGE(x)         ((uint64_t)((x) * (double)TICK_NS + 0.5))
 #define APIC_COUNTS(ns) ((uint32_t)(ns) + 1u)
 
-/** The first time asked between ticks from tick 10 ticks, the interrupts
- * before and at it, and times asked while one is armed. */
+/** The first time given between ticks, from a start at 10 ticks, and the
+ * interrupts before and at it. */
 static void hr_wake_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
@@ -826,39 +837,32 @@ static void hr_wake_rows(void)
     ref_kind = REF_TSC;
     raised = 0;
     now_ns = EDGE(10);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     apic_hr_init(TICK_NS);
     CHECK(hr_vector == APIC_TIMER_VECTOR && apic_vector == APIC_TIMER_VECTOR && apic_periodic,
           "the timer ticks periodically, with the vector between ticks taken");
 
     now_ns = EDGE(10.3);
-    timer_wake_at((int64_t)EDGE(10.6));
-    CHECK(c->oneshot && c->tick == (int64_t)EDGE(11) && c->want == (int64_t)EDGE(10.6),
-          "the first time asked makes it one-shot, its tick at 11 ticks as the count says");
+    timer_first((int64_t)EDGE(10.6));
+    CHECK(c->oneshot && c->tick == (int64_t)EDGE(11) && c->queue == (int64_t)EDGE(10.6),
+          "the first time given makes it one-shot, its tick at 11 ticks as the count says");
     CHECK(apic_vector == APIC_TIMER_VECTOR && !apic_periodic &&
               apic_initial == APIC_COUNTS(EDGE(0.3)),
-          "and counts to the time asked, rounded up, on the vector between ticks");
+          "and counts to that time, rounded up, on the vector between ticks");
 
     now_ns = EDGE(10.599);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->want == (int64_t)EDGE(10.6) &&
+    queue_next = (int64_t)EDGE(10.6);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && c->queue == (int64_t)EDGE(10.6) &&
               apic_initial == APIC_COUNTS(EDGE(0.001)),
           "an interrupt a short interval early counts to the time again");
     now_ns = EDGE(10.6);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->want == 0 && apic_vector == APIC_TIMER_VECTOR &&
-              apic_initial == APIC_COUNTS(EDGE(0.4)),
+    queue_next = 0;
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && c->queue == 0 &&
+              apic_vector == APIC_TIMER_VECTOR && apic_initial == APIC_COUNTS(EDGE(0.4)),
           "the one at the time serves it and counts to the tick");
-
-    now_ns = EDGE(10.7);
-    timer_wake_at((int64_t)EDGE(10.9));
-    timer_wake_at((int64_t)EDGE(10.8));
-    timer_wake_at((int64_t)EDGE(10.85));
-    CHECK(c->want == (int64_t)EDGE(10.8) && apic_vector == APIC_TIMER_VECTOR &&
-              apic_initial == APIC_COUNTS(EDGE(0.1)),
-          "a time asked while one is armed replaces it only when earlier");
     now_ns = EDGE(10.8);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && apic_vector == APIC_TIMER_VECTOR &&
-              apic_initial == APIC_COUNTS(EDGE(0.2)),
-          "its interrupt counts to the tick");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == 0 && apic_initial == APIC_COUNTS(EDGE(0.2)),
+          "one that serves nothing counts to the tick again");
 }
 
 /** Ticks late, early and behind, and a wake at the tick's time, after
@@ -868,7 +872,7 @@ static void hr_tick_rows(void)
     struct hr_state *c = &hr_cpu[0];
 
     now_ns = EDGE(11.2);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(12) &&
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && c->tick == (int64_t)EDGE(12) &&
               apic_initial == APIC_COUNTS(EDGE(0.8)),
           "a tick 0.2 ticks late is the tick, and the next is at 12 ticks, its phase kept");
     now_ns = EDGE(11.5);
@@ -877,9 +881,9 @@ static void hr_tick_rows(void)
           "an interrupt at the tick's vector half a tick before its time is not the tick");
 
     now_ns = EDGE(11.99);
-    timer_wake_at((int64_t)EDGE(11.995));
+    timer_first((int64_t)EDGE(11.995));
     now_ns = EDGE(12.01);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_EVENT) && c->want == 0 &&
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && c->queue == 0 &&
               c->tick == (int64_t)EDGE(13) && apic_vector == APIC_TIMER_VECTOR &&
               apic_initial == APIC_COUNTS(EDGE(0.99)),
           "a shared-vector interrupt past both deadlines serves the event and tick once");
@@ -908,11 +912,11 @@ static void hr_switch_rows(void)
     struct hr_state *c = &hr_cpu[0];
 
     now_ns = EDGE(20);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     CHECK(!c->oneshot && apic_periodic, "a timer started again is periodic");
     now_ns = EDGE(21.0002);
     raised = APIC_TIMER_VECTOR;
-    timer_wake_at((int64_t)EDGE(21.5));
+    timer_first((int64_t)EDGE(21.5));
     CHECK(c->tick == (int64_t)EDGE(21) && apic_vector == APIC_TIMER_VECTOR && apic_initial == 1u,
           "a tick raised and not taken as it turns one-shot is the tick before the count's next");
     raised = 0;
@@ -929,82 +933,85 @@ static void hr_switch_rows(void)
           "which is the tick, the timer one-shot still");
 
     now_ns = EDGE(30);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(30.3);
     hr_reads = 0;
     hr_stop_read = 1;
     hr_stop_ns = EDGE(0.2);
-    timer_wake_at((int64_t)EDGE(30.9));
+    timer_first((int64_t)EDGE(30.9));
     hr_stop_read = 0;
     CHECK(c->tick == (int64_t)EDGE(31) && apic_vector == APIC_TIMER_VECTOR &&
               apic_initial == APIC_COUNTS(EDGE(0.4)),
           "a stop between the clock's reading and the count's read moves no tick's phase");
 }
 
-/** Times asked during a pass (`timer_wake_hold`), an inner pass's too,
- * program nothing; the outermost release programs the earliest once, as
- * Linux's hrtimer_interrupt programs the next event once at its end
- * (kernel/time/hrtimer.c:1863-1893); from a start again at 40 ticks. Without
- * the hold, the three times asked here would program the timer twice. */
+/** Times given during a pass over the timers program nothing; its end programs
+ * the earliest once, as Linux's hrtimer_interrupt programs the next event once
+ * at its end (kernel/time/hrtimer.c:1863-1893); from a start again at 40
+ * ticks. Without the hold, the two times given here would program the timer
+ * twice. */
 static void hr_hold_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
     uint32_t writes;
 
     now_ns = EDGE(40);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(40.1);
+    timer_first((int64_t)EDGE(40.2));
     writes = apic_writes;
-    timer_wake_hold();
-    timer_wake_at((int64_t)EDGE(40.7));
-    timer_wake_hold();
-    timer_wake_at((int64_t)EDGE(40.5));
-    timer_wake_at((int64_t)EDGE(40.6));
-    timer_wake_release();
-    CHECK(apic_writes == writes && c->want == 0 && c->held == (int64_t)EDGE(40.5) && apic_periodic,
-          "times asked during a pass, an inner pass's too, program nothing, the earliest kept");
-    timer_wake_release();
-    CHECK(apic_writes == writes + 1u && c->want == (int64_t)EDGE(40.5) && c->held == 0 &&
-              c->hold == 0 && apic_vector == APIC_TIMER_VECTOR &&
-              apic_initial == APIC_COUNTS(EDGE(0.4)),
-          "the outermost release programs the earliest once, 0.4 ticks away");
+    queue_next = (int64_t)EDGE(40.7);
+    slice_next = (int64_t)EDGE(40.5);
+    pass_slices = 1;
+    now_ns = EDGE(40.2);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && c->queue == queue_next &&
+              c->slice == slice_next && !c->hold && !c->held && apic_writes == writes + 1u &&
+              apic_initial == APIC_COUNTS(EDGE(0.3)),
+          "a pass that gives a timer's time and a slice's end programs the earlier once");
+    pass_slices = 0;
+    queue_next = slice_next = 0;
     now_ns = EDGE(40.5);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->want == 0 && apic_vector == APIC_TIMER_VECTOR,
-          "and its interrupt serves it");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_SLICE && c->slice == 0 &&
+              apic_initial == APIC_COUNTS(EDGE(0.2)),
+          "whose interrupt counts to the later");
+    now_ns = EDGE(40.7);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && c->queue == 0, "which comes too");
 }
 
 /** The end of the running thread's slice (`timer_slice_at`), from a start
- * again at 45 ticks: each replaces the last, an earlier one too, which the
- * times `timer_wake_at` keeps do not; its interrupt runs the scheduler's
- * step alone; and a tick or an event that comes with it takes it along. */
+ * again at 45 ticks: each replaces the last, and only an earlier one writes
+ * the device; its interrupt runs the scheduler's step alone; and a tick that
+ * comes with it takes it along. */
 static void hr_slice_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
+    unsigned writes;
 
     now_ns = EDGE(45);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(45.1);
     timer_slice_at(0);
     CHECK(!c->oneshot && apic_periodic, "no slice's end leaves a periodic tick alone");
     timer_slice_at((int64_t)EDGE(45.5));
-    CHECK(c->oneshot && c->want == 0 && apic_initial == APIC_COUNTS(EDGE(0.4)),
+    CHECK(c->oneshot && apic_initial == APIC_COUNTS(EDGE(0.4)),
           "a slice's end makes the timer one-shot and is counted to");
+    writes = apic_writes;
     timer_slice_at((int64_t)EDGE(45.8));
-    CHECK(apic_initial == APIC_COUNTS(EDGE(0.7)), "a later one takes its place");
     timer_slice_at(0);
-    CHECK(apic_initial == APIC_COUNTS(EDGE(0.9)), "none counts to the tick");
+    CHECK(c->slice == 0 && apic_writes == writes, "a later one, or none, leaves the device alone");
 
     timer_slice_at((int64_t)EDGE(45.3));
-    timer_wake_at((int64_t)EDGE(45.6));
+    CHECK(apic_initial == APIC_COUNTS(EDGE(0.2)), "an earlier one is counted to at once");
+    timer_first((int64_t)EDGE(45.6));
     slice_ends = 0;
     slice_next = (int64_t)EDGE(45.9);
     now_ns = EDGE(45.3);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_SLICE && slice_ends == 1 &&
-              c->slice == (int64_t)EDGE(45.9) && c->want == (int64_t)EDGE(45.6) &&
+              c->slice == (int64_t)EDGE(45.9) && c->queue == (int64_t)EDGE(45.6) &&
               apic_initial == APIC_COUNTS(EDGE(0.3)),
-          "its interrupt is the scheduler's alone, and counts to the time asked");
+          "its interrupt is the scheduler's alone, and counts to the first timer's time");
     now_ns = EDGE(45.6);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_EVENT && slice_ends == 1 && c->want == 0 &&
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && slice_ends == 1 && c->queue == 0 &&
               apic_initial == APIC_COUNTS(EDGE(0.3)),
           "whose interrupt counts to the next slice's end");
     slice_next = 0;
@@ -1012,17 +1019,29 @@ static void hr_slice_rows(void)
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && slice_ends == 1 && c->slice == 0 &&
               apic_initial == APIC_COUNTS(EDGE(0.99)),
           "a tick that comes with a slice's end is the tick alone");
+
+    now_ns = EDGE(46.1);
+    timer_slice_at((int64_t)EDGE(46.5));
+    timer_slice_at((int64_t)EDGE(46.7));
+    now_ns = EDGE(46.5);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == 0 && slice_ends == 1 &&
+              c->slice == (int64_t)EDGE(46.7) && apic_initial == APIC_COUNTS(EDGE(0.2)),
+          "the interrupt of an end that moved on serves nothing and counts to the new one");
+    now_ns = EDGE(46.7);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_SLICE && slice_ends == 2,
+          "whose interrupt is the scheduler's");
 }
 
 /** The processor's timers from a start again at 47 ticks, before the timer is
- * one-shot: each tick looks at them and leaves the device periodic. */
+ * one-shot: each tick looks at them and leaves the device periodic unless a
+ * new time is given. */
 static void hr_queue_periodic_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
     unsigned writes;
 
     now_ns = EDGE(47);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(47.1);
     timer_queue_at(0, 0);
     CHECK(!c->oneshot && take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK,
@@ -1035,41 +1054,42 @@ static void hr_queue_periodic_rows(void)
           "while the tick is periodic it looks at the timers");
     CHECK(!c->oneshot && apic_periodic && apic_writes == writes,
           "and stays periodic, also with a timer whose time has passed");
-    c->queue = 0;
+    queue_next = (int64_t)EDGE(47.4);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && c->oneshot &&
+              c->queue == queue_next && apic_initial == APIC_COUNTS(EDGE(0.3)),
+          "until a pass gives a time to come, which makes it one-shot");
+    timer_start_again();
 }
 
 /** The first time of the processor's timers (`timer_queue_at`), after
  * `hr_queue_periodic_rows`: each replaces the last; its interrupt is the pass
  * over the timers alone, which asks for the next; one that a little early
- * device raises is its own too; a tick, an event or a slice's end that comes
- * with it is served beside it; and an idle processor's timer counts to it with
- * the tick stopped. */
+ * device raises is its own too; a tick or a slice's end that comes with it is
+ * served beside it; and an idle processor's timer counts to it with the tick
+ * stopped and has the watchdog looked at. */
 static void hr_queue_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
     unsigned writes;
 
     timer_queue_at((int64_t)EDGE(47.5), (int64_t)EDGE(47.5));
-    CHECK(c->oneshot && c->want == 0 && apic_initial == APIC_COUNTS(EDGE(0.4)),
+    CHECK(c->oneshot && apic_initial == APIC_COUNTS(EDGE(0.4)),
           "a timer makes the device one-shot and is counted to");
     timer_queue_at((int64_t)EDGE(47.8), (int64_t)EDGE(47.8));
     CHECK(apic_initial == APIC_COUNTS(EDGE(0.7)), "a later first timer takes its place");
 
-    timer_wake_at((int64_t)EDGE(47.9));
     queue_next = (int64_t)EDGE(48.5);
     queue_passes = 0;
     now_ns = EDGE(47.8) - 10u;
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && queue_passes == 1 &&
-              c->queue == (int64_t)EDGE(48.5) && c->want == (int64_t)EDGE(47.9),
+              c->queue == (int64_t)EDGE(48.5),
           "its interrupt is the timers' alone, an early one too");
-    now_ns = EDGE(47.9);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_EVENT && queue_passes == 1,
-          "a sleeper's interrupt does not look at the timers");
     queue_next = 0;
     slice_ends = 0;
     slice_next = 0;
     now_ns = EDGE(48);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && queue_passes == 1, "nor does a tick");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && queue_passes == 1,
+          "a tick before the next does not look at the timers");
     timer_slice_at((int64_t)EDGE(48.5));
     now_ns = EDGE(48.5);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_QUEUE | APIC_HR_SLICE) &&
@@ -1082,18 +1102,14 @@ static void hr_queue_rows(void)
           "and a tick");
 
     now_ns = EDGE(49.1);
-    writes = apic_writes;
-    timer_wake_hold();
+    watchdog_looks = 0;
     timer_queue_at((int64_t)EDGE(49.4), (int64_t)EDGE(49.4));
-    CHECK(apic_writes == writes, "a time given during a pass programs nothing");
-    timer_wake_release();
-    CHECK(apic_writes == writes + 1u && apic_initial == APIC_COUNTS(EDGE(0.3)),
-          "until the pass ends");
     CHECK(timer_idle_enter() && c->idle && apic_initial == APIC_COUNTS(EDGE(0.3)),
           "an idle processor counts to it");
     now_ns = EDGE(49.4) + 1000u;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && queue_passes == 4,
-          "and serves it with the tick stopped");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && queue_passes == 4 &&
+              watchdog_looks == 1,
+          "and serves it with the tick stopped, the watchdog looked at");
     CHECK(timer_idle_enter() && lapic_timer_current() == 0, "with none left its timer stops");
     timer_idle_exit();
 
@@ -1103,14 +1119,14 @@ static void hr_queue_rows(void)
           "a timer that may be late leaves the tick's interrupt alone");
     now_ns = EDGE(50);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 5 &&
-              c->queue == 0 && c->programmed == (int64_t)EDGE(51),
-          "and is served by it");
+              c->queue == 0 && c->programmed == (int64_t)EDGE(51) && watchdog_looks == 1,
+          "and is served by it, the watchdog left to the tick");
 }
 
 /** Timer interrupts whose handlers end past the next expiry, from a start
  * again at 50 ticks: the third in a row holds the device off for as long
  * as the three took, which neither the interrupt the device raised before
- * it, still pending, nor a time asked meanwhile shortens; the interrupt at
+ * it, still pending, nor a time given meanwhile shortens; the interrupt at
  * its end ends the hold-off, and one that ends in time starts the count
  * again, as Linux's hrtimer_interrupt holds its device off
  * (kernel/time/hrtimer.c:1891-1937). Without it, each of those interrupts
@@ -1122,9 +1138,9 @@ static void hr_late_rows(void)
     int64_t took;
 
     now_ns = EDGE(50);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(50.1);
-    timer_wake_at((int64_t)EDGE(60));
+    timer_first((int64_t)EDGE(60));
     now_ns = EDGE(51);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->tick == (int64_t)EDGE(52) &&
               apic_initial == APIC_COUNTS(EDGE(1)),
@@ -1155,13 +1171,13 @@ static void hr_late_rows(void)
 
     now_ns = EDGE(55);
     writes = apic_writes;
-    timer_wake_at((int64_t)EDGE(56));
-    CHECK(c->want == (int64_t)EDGE(56) && apic_writes == writes,
-          "a time asked before the hold-off's end programs nothing");
+    timer_queue_at((int64_t)EDGE(56), (int64_t)EDGE(56));
+    CHECK(c->queue == (int64_t)EDGE(56) && apic_writes == writes,
+          "a time given before the hold-off's end programs nothing");
     now_ns = (uint64_t)c->hold_off;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_EVENT) && c->hold_off == 0 &&
-              c->want == 0 && c->tick == (int64_t)EDGE(59),
-          "the interrupt at the hold-off's end serves the tick and the time asked");
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && c->hold_off == 0 &&
+              c->queue == 0 && c->tick == (int64_t)EDGE(59),
+          "the interrupt at the hold-off's end serves the tick and the time given");
     now_ns = EDGE(58.85);
     apic_hr_leave(APIC_TIMER_VECTOR);
     CHECK(c->late == 0 && c->hold_off == 0, "one that ends in time holds nothing off");
@@ -1587,7 +1603,7 @@ static void idle_transitions(void)
     ref_kind = REF_TSC;
     raised = 0;
     now_ns = EDGE(100);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     apic_hr_init(TICK_NS);
     CHECK(timer_idle_enter() && c->idle && c->oneshot && apic_initial == 0,
           "an idle processor with no event stops its timer");
@@ -1595,8 +1611,8 @@ static void idle_transitions(void)
     CHECK(!(take_hr_event(APIC_TIMER_VECTOR) & APIC_HR_TICK),
           "a stale pending tick does not count in idle");
     writes = apic_writes;
-    timer_wake_at((int64_t)EDGE(250));
-    CHECK(c->want == (int64_t)EDGE(250) && apic_writes == writes,
+    timer_first((int64_t)EDGE(250));
+    CHECK(c->queue == (int64_t)EDGE(250) && apic_writes == writes,
           "idle callbacks retain an event without programming before selection");
     CHECK(timer_idle_enter() && apic_vector == APIC_TIMER_VECTOR &&
               apic_initial == APIC_COUNTS(EDGE(149.0)),
@@ -1605,41 +1621,30 @@ static void idle_transitions(void)
     CHECK(timer_idle_enter() && apic_writes == writes,
           "an unchanged idle event is not written to the device again");
     now_ns = EDGE(250) + 1;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && !c->want && lapic_timer_current() == 0,
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) && !c->queue && lapic_timer_current() == 0,
           "the event is served and the timer stops again");
     timer_idle_exit();
     CHECK(!c->idle && c->tick > (int64_t)now_ns && c->tick <= (int64_t)now_ns + TICK_NS &&
               apic_vector == APIC_TIMER_VECTOR,
           "waking restarts the phased tick without replaying idle ticks");
-    timer_wake_at((int64_t)EDGE(250.1));
-    now_ns = EDGE(250.1) + 1;
-    pass_next = (int64_t)EDGE(250.2);
-    writes = apic_writes;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->want == (int64_t)EDGE(250.2) &&
-              apic_writes == writes + 1,
-          "a busy event programs once after its queues choose an earlier deadline");
-    now_ns = EDGE(250.2) + 1;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR), "the queued event is taken before the next idle wait");
-    timer_wake_at((int64_t)EDGE(250.98));
+    timer_first((int64_t)EDGE(250.98));
     now_ns = EDGE(250.98) + 1;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_EVENT && c->tick == (int64_t)EDGE(251),
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && c->tick == (int64_t)EDGE(251),
           "a short event inside tick slack does not take the future scheduler tick");
-    timer_wake_at((int64_t)EDGE(251));
+    timer_first((int64_t)EDGE(251));
     now_ns = EDGE(251) + 1;
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_EVENT) && c->want == 0 &&
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && c->queue == 0 &&
               c->tick == (int64_t)EDGE(252),
           "one physical interrupt serves a coincident tick and event once each");
     now_ns = EDGE(251.25);
     CHECK(timer_idle_enter(), "a later idle wait stops the tick again");
-    timer_wake_tick(300);
-    CHECK(c->want == (int64_t)EDGE(300), "a whole-tick deadline keeps its absolute time");
-    now_ns = EDGE(301);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR), "the whole-tick event is taken");
+    CHECK(timer_tick_at(300) == (int64_t)EDGE(300), "a whole tick stands for its absolute time");
     hr_deadline = 1;
     tsc_per_tick = 2u * TICK_NS;
     tsc_measured = 1;
     tsc_khz = 2000000u;
-    timer_wake_at((int64_t)EDGE(400));
+    now_ns = EDGE(301);
+    timer_first((int64_t)EDGE(400));
     CHECK(timer_idle_enter() && deadline_at == tsc_ordered() + 2u * EDGE(99) + 1u,
           "TSC-deadline mode uses the TSC rate for the event");
     now_ns = EDGE(400) + 1;
@@ -1657,22 +1662,19 @@ static void idle_coarse(void)
     struct hr_state *c = &hr_cpu[0];
 
     now_ns = EDGE(600.75);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     CHECK(timer_idle_enter(), "idle stops before a tick-only expiry during a slew");
     ref.mult = 1;
     ref.tick = 2u * TICK_NS;
     ref.edge = tsc_ordered() - 3u * TICK_NS / 2u;
     ref.frac = 0;
     coarse_model = 599;
-    timer_wake_tick(600);
-    CHECK(c->want == (int64_t)EDGE(601) + 1 && c->want > (int64_t)now_ns,
+    CHECK(timer_tick_at(600) == (int64_t)EDGE(601) + 1,
           "a coarse tick still to count waits for the raw edge, not a time already passed");
     coarse_model = (uint64_t)-1;
     now_ns = EDGE(601.001);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && c->want == 0,
-          "the deferred whole-tick event is taken");
     timer_idle_exit();
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     hr_deadline = 1;
     CHECK(timer_idle_enter() && !apic_periodic && deadline_at == 0,
           "first idle without work leaves periodic mode before clearing a TSC deadline");
@@ -1681,52 +1683,18 @@ static void idle_coarse(void)
     hr_deadline = 0;
 }
 
-/** Continue with stable conversions, held tags and replacements. */
-static void idle_tick_cache(void)
+/** Continue with the conversion of a whole tick to its time. */
+static void idle_tick_time(void)
 {
-    struct hr_state *c = &hr_cpu[0];
-    uint32_t writes;
-
     now_ns = EDGE(700.25);
-    apic_timer_start(TICK_NS, TICK_HZ);
-    CHECK(timer_idle_enter(), "stop before converting a repeated whole-tick event");
     phase_lag_ns = TICK_NS / 1000u;
-    timer_wake_tick(800);
-    writes = apic_writes;
+    CHECK(timer_tick_at(800) == (int64_t)EDGE(800.001),
+          "a tick's time follows the clock's phase, a little behind");
     phase_lag_ns = 0;
-    timer_wake_tick(800);
-    CHECK(c->want == (int64_t)EDGE(800.001) && apic_writes == writes,
-          "one live whole-tick request keeps its first conversion and device program");
-    now_ns = EDGE(800.002);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR), "the cached whole-tick event is consumed");
     now_ns = EDGE(900.25);
     phase_stop_ns = EDGE(10);
-    timer_wake_tick(1000);
-    CHECK(c->want == (int64_t)EDGE(1000),
-          "a stop between the phase and clock reads does not postpone the target");
-    now_ns = EDGE(1000.002);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && !c->want_tick,
-          "consuming an event clears its whole-tick tag");
-    now_ns = EDGE(1100.25);
-    apic_timer_start(TICK_NS, TICK_HZ);
-    CHECK(timer_idle_enter(), "stop before a held whole-tick request");
-    timer_wake_hold();
-    phase_lag_ns = TICK_NS / 1000u;
-    timer_wake_tick(1200);
-    phase_lag_ns = 0;
-    timer_wake_tick(1200);
-    CHECK(c->held == (int64_t)EDGE(1200.001) && c->held_tick == 1200,
-          "a held tick also keeps its first conversion");
-    timer_wake_release();
-    CHECK(c->want == (int64_t)EDGE(1200.001) && c->want_tick == 1200 && !c->held_tick,
-          "release transfers the deadline and tag together");
-    timer_wake_at((int64_t)EDGE(1100.5));
-    CHECK(!c->want_tick, "an earlier direct time replaces the tag with zero");
-    now_ns = EDGE(1100.501);
-    CHECK(take_hr_event(APIC_TIMER_VECTOR) && !c->want_tick, "the direct event clears its request");
-    timer_wake_tick(1200);
-    CHECK(c->want == (int64_t)EDGE(1200) && c->want_tick == 1200,
-          "the replaced tick may be requested again without a stale cache hit");
+    CHECK(timer_tick_at(1000) == (int64_t)EDGE(1000),
+          "a stop between the phase and clock reads does not postpone it");
 }
 
 /** Continue with a staggered start, a long gap and a pending tick. */
@@ -1735,9 +1703,9 @@ static void idle_phase(void)
     struct hr_state *c = &hr_cpu[0];
 
     now_ns = EDGE(1700.25);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(1700.3);
-    timer_wake_at((int64_t)EDGE(1750));
+    timer_first((int64_t)EDGE(1750));
     CHECK(c->tick == (int64_t)EDGE(1701),
           "a staggered periodic timer joins the common monotonic tick phase");
     CHECK(timer_idle_enter(), "stop the aligned scheduler tick");
@@ -1751,15 +1719,33 @@ static void idle_phase(void)
     timer_idle_exit();
     CHECK(c->tick == (int64_t)EDGE(6702), "an exact edge restarts at the strictly later edge");
     now_ns = EDGE(6800.25);
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     now_ns = EDGE(6801.3);
     raised = APIC_TIMER_VECTOR;
-    timer_wake_at((int64_t)EDGE(6850));
+    timer_first((int64_t)EDGE(6850));
     raised = 0;
     CHECK(c->tick == (int64_t)EDGE(6801) &&
               (take_hr_event(APIC_TIMER_VECTOR) & APIC_HR_TICK) != 0 &&
               c->tick == (int64_t)EDGE(6802),
           "a pending periodic interrupt serves the previous common edge once");
+    host_cpu = 3;
+    c = &hr_cpu[3];
+    now_ns = EDGE(6900.05);
+    timer_start_again();
+    timer_first((int64_t)EDGE(6950));
+    CHECK(c->tick == (int64_t)EDGE(6900) + 3 * 125000,
+          "the fourth processor's tick comes 375 us after the common edge");
+    now_ns = EDGE(6900.5);
+    CHECK(timer_idle_enter(), "stop the fourth processor's tick");
+    now_ns = EDGE(12000);
+    timer_idle_exit();
+    CHECK(c->tick == (int64_t)EDGE(12000) + 3 * 125000,
+          "a long idle span keeps the processor's own phase");
+    now_ns = EDGE(19000.5);
+    CHECK((take_hr_event(APIC_TIMER_VECTOR) & APIC_HR_TICK) != 0 &&
+              c->tick == (int64_t)EDGE(19001) + 3 * 125000,
+          "a processor long behind resumes on its own phase");
+    host_cpu = 0;
 }
 
 /** Keep an already idle CPU stopped when ready work declines the halt,
@@ -1771,7 +1757,7 @@ static void idle_prepare_rows(void)
 
     now_ns = EDGE(7000);
     raised = 0;
-    apic_timer_start(TICK_NS, TICK_HZ);
+    timer_start_again();
     idle_allowed = 0;
     writes = apic_writes;
     CHECK(!timer_idle_enter() && !c->idle && apic_writes == writes,
@@ -1782,16 +1768,27 @@ static void idle_prepare_rows(void)
     writes = apic_writes;
     CHECK(timer_idle_enter() && c->idle && apic_writes == writes,
           "a declined reentry preserves the stopped device until selection");
-    timer_wake_at((int64_t)EDGE(9500));
-    CHECK(c->want == (int64_t)EDGE(9500) && apic_writes == writes,
+    timer_first((int64_t)EDGE(9500));
+    CHECK(c->queue == (int64_t)EDGE(9500) && apic_writes == writes,
           "a woken idle CPU keeps a new desired event without writing the device");
     idle_allowed = 1;
     prepare_first = (int64_t)EDGE(9000);
     prepare_second = (int64_t)EDGE(8000);
     writes = apic_writes;
-    CHECK(timer_idle_enter() && c->want == prepare_second && apic_writes == writes + 1,
+    CHECK(timer_idle_enter() && c->queue == prepare_second && apic_writes == writes + 1,
           "idle preparation programs its earliest service once after the queries");
+    timer_idle_exit();
+    prepare_first = (int64_t)EDGE(7000.6);
+    prepare_second = (int64_t)EDGE(7000.4);
+    idle_allowed = 0;
+    writes = apic_writes;
+    CHECK(!timer_idle_enter() && !c->idle && apic_writes == writes + 1 &&
+              apic_initial == APIC_COUNTS(EDGE(0.4)),
+          "and once too when ready work declines the halt");
+    idle_allowed = 1;
     prepare_first = prepare_second = 0;
+    now_ns = EDGE(7000.4);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE, "whose interrupt then comes");
 }
 
 /** Physical CPUs and guests share the 250 Hz phase and independent events. */
@@ -1804,14 +1801,14 @@ static void idle_guest_period(void)
         guest_model = guest;
         apic_hr_init(TICK_NS);
         now_ns = EDGE(10000.2);
-        apic_timer_start(TICK_NS, TICK_HZ);
+        timer_start_again();
         CHECK(timer_tick_period() == 1, "one logical tick per scheduler period");
         now_ns = EDGE(10001.2);
-        timer_wake_at((int64_t)now_ns + 1000000);
+        timer_first((int64_t)now_ns + 1000000);
         CHECK(c->oneshot && c->tick == (int64_t)EDGE(10002),
               "a fine event joins the common four-millisecond phase");
         now_ns = EDGE(10001.2) + 1000000u;
-        CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_EVENT,
+        CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE,
               "a fine event takes no future scheduler tick");
         now_ns = EDGE(10002);
         CHECK((take_hr_event(APIC_TIMER_VECTOR) & APIC_HR_TICK) != 0 &&
@@ -1834,18 +1831,18 @@ static void idle_context_rows(void)
     uint32_t writes;
 
     now_ns = EDGE(16000);
-    apic_timer_start(TICK_NS, TICK_HZ);
-    timer_wake_at((int64_t)EDGE(16050));
+    timer_start_again();
+    timer_first((int64_t)EDGE(16050));
     cpu_table[0].current = cpu_table[0].idle = (struct process *)(void *)c;
     cpu_table[0].idle_wait = 1;
     writes = apic_writes;
-    timer_wake_at((int64_t)EDGE(16000.1));
+    timer_first((int64_t)EDGE(16000.1));
     CHECK(apic_writes == writes && c->programmed != 0 && timer_idle_pending(),
           "an earlier retained-idle request is dirty despite an older nonzero device expiry");
     timer_idle_retain();
     CHECK(apic_writes == writes + 1 && !timer_idle_pending() && !c->idle,
           "retained halt commits the desired event once without stopping the tick");
-    timer_wake_at((int64_t)EDGE(16000.01));
+    timer_first((int64_t)EDGE(16000.01));
     writes = apic_writes;
     timer_idle_exit();
     CHECK(apic_writes == writes + 1 && !timer_idle_pending(),
@@ -1859,7 +1856,7 @@ static void idle_rows(void)
 {
     idle_transitions();
     idle_coarse();
-    idle_tick_cache();
+    idle_tick_time();
     idle_phase();
     idle_prepare_rows();
     idle_guest_period();
@@ -1972,8 +1969,8 @@ int main(int argc, char **argv)
 int timer_idle_prepare(void)
 {
     if (prepare_first) {
-        timer_wake_at(prepare_first);
-        timer_wake_at(prepare_second);
+        timer_first(prepare_first);
+        timer_first(prepare_second);
     }
     return idle_allowed;
 }
@@ -2030,8 +2027,9 @@ uint64_t rtc_slewed(uint64_t ns, int64_t rate)
     return ns;
 }
 
-/** No watchdog is modeled by the APIC timer rows. */
+/** Count the looks at the watchdog. */
 void watchdog_event(isr_params_t *params)
 {
     (void)params;
+    watchdog_looks++;
 }

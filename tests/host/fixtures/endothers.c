@@ -95,6 +95,20 @@ process_t *current_proc;
 process_t *proc_idle;
 
 static int fails, switches;
+static int listed; /* the list lock is held */
+
+#define proc_for_each(p) for ((p) = proc_list; (p) != NULL; (p) = (p)->next)
+#define tgroup_for_each(t, group) \
+    for ((t) = thread_from(proc_list, group); (t) != NULL; (t) = thread_from((t)->next, group))
+
+/** The first record of `tg` from `p` on, which the model has on one list. */
+static process_t *thread_from(process_t *p, const struct tgroup *tg)
+{
+    while (p && p->tg != tg) {
+        p = p->next;
+    }
+    return p;
+}
 
 /** Record a failed invariant. */
 static void check(int ok, const char *what)
@@ -105,10 +119,44 @@ static void check(int ok, const char *what)
     }
 }
 
+/** Take the list lock, which the caller does not hold yet. */
+static uint32_t tasklist_write_lock(void)
+{
+    check(!listed, "the list lock is not taken twice");
+    listed = 1;
+    return 0;
+}
+
+/** Let the list lock go. */
+static void tasklist_write_unlock(uint32_t flags)
+{
+    (void)flags;
+    listed = 0;
+}
+
+/** The signal state's lock: nothing, since the model has one thread. */
+static uint32_t sig_irq_save(void)
+{
+    return 0;
+}
+
+/** Nothing, as `sig_irq_save`. */
+static void sig_irq_restore(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** Post `signo` to `p`, which the model records. */
 static void signal_post(process_t *p, int signo)
 {
     p->signalled = signo;
+}
+
+/** Whether the process `p` leads has ended whole: each process of the rows
+ * has one thread. */
+static int proc_ended(const process_t *p)
+{
+    return p->state == PROC_ZOMBIE;
 }
 
 /** Give back `p` as a reap does: off the list, once it is no zombie. */
@@ -117,6 +165,7 @@ static void proc_release(process_t *p)
     process_t **link = &proc_list;
 
     check(p->state == PROC_UNUSED, "a zombie is taken off the zombies before it is given back");
+    check(!listed, "a record is given back without the list lock, which that takes");
     while (*link && *link != p) {
         link = &(*link)->next;
     }
@@ -132,6 +181,7 @@ static void schedule(void)
 {
     process_t *p;
 
+    check(!listed, "no thread sleeps with the list lock held");
     if (++switches == 16) {
         printf("endothers: fail: the walk waits for a record that never ends\n");
         exit(1);

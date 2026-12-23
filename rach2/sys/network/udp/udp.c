@@ -44,10 +44,6 @@ static void udp_port_count(uint16_t port, int delta)
     udp_ports[port] += (uint32_t)delta;
 }
 
-/* The datagram being sent when it fits one frame; a larger one is built in
- * a block of the heap. */
-static uint8_t udp_tx_buf[UDP_HDR_SIZE + 1500];
-
 /**
  * The checksum of the UDP datagram of `len` bytes at `data` from `src` to
  * `dst` over IPv4, with its pseudo-header (RFC 768): the two addresses, the
@@ -127,9 +123,9 @@ int udp_bind(uint16_t port, struct socket *sock)
  * top, past every port `udp_ports` counts a binding of, and stops at the
  * first failure to allocate, since no other port would help. A send from a
  * socket without a port (`dgram_send`), a `bind` to port 0 and a `connect`
- * call this, each in system call context, where `krandom_u32` may be
- * drawn. The port is recorded in `sock->local_port`, so that the socket's
- * later sends do not bind a fresh port each time and its close unbinds it.
+ * call this. The port is recorded in `sock->local_port`, so that the
+ * socket's later sends do not bind a fresh port each time and its close
+ * unbinds it.
  */
 uint16_t udp_bind_ephemeral(struct socket *sock)
 {
@@ -489,15 +485,12 @@ static int udp_tx6(const struct socket *sock, net_addr_t from, net_addr_t dst, u
 }
 
 /**
- * The shared transmit buffer is filled and sent under `net_lock`, since a
- * sender in an interrupt must not enter it at the same time (net.h); a
- * datagram past it is built in a block of the caller's own, which IP
- * fragments. The datagram is routed, its source chosen, and sent in the
- * socket's network namespace (`ip_ns`), judged by its cgroup (`ip_group`),
- * with its mark (`ip_mark`) or the one SO_MARK's control message gave this
- * send.
+ * The datagram is routed, its source chosen, and sent in the socket's network
+ * namespace (`ip_ns`), judged by its cgroup (`ip_group`), with its mark
+ * (`ip_mark`) or the one SO_MARK's control message gave this send, all in one
+ * bracket.
  */
-int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *payload,
+int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, uint8_t *dgram,
            uint16_t plen, const struct net_txopt *opt)
 {
     const struct netns *was;
@@ -505,7 +498,6 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     uint8_t was_tos;
     uint16_t udp_len;
     uint32_t flags;
-    uint8_t *buf = udp_tx_buf;
     int r, oif = 0;
     net_addr_t from;
 
@@ -514,13 +506,6 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     }
 
     udp_len = (uint16_t)(UDP_HDR_SIZE + plen);
-    if (udp_len > sizeof(udp_tx_buf)) {
-        buf = kmalloc(udp_len);
-        if (!buf) {
-            return -ENOMEM;
-        }
-    }
-
     flags = net_lock();
     was = ip_ns;
     was_mark = ip_mark;
@@ -537,30 +522,26 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
         ip_ns = was;
         ip_mark = was_mark;
         net_unlock(flags);
-        if (buf != udp_tx_buf) {
-            kfree(buf);
-        }
         return r;
     }
-    write16be(buf + 0, sock->local_port);
-    write16be(buf + 2, dst_port);
-    write16be(buf + 4, udp_len);
-    write16be(buf + 6, 0x0000);
-    k_memcpy(buf + UDP_HDR_SIZE, payload, plen);
+    write16be(dgram + 0, sock->local_port);
+    write16be(dgram + 2, dst_port);
+    write16be(dgram + 4, udp_len);
+    write16be(dgram + 6, 0x0000);
 
     ip_group = sock->group;
     if (dst_ip.family == AF_INET6) {
-        r = udp_tx6(sock, from, dst_ip, buf, udp_len, opt);
+        r = udp_tx6(sock, from, dst_ip, dgram, udp_len, opt);
     } else {
         /* A source ip_tx_opts keeps is summed; one it chooses, for a
          * machine with no address, leaves 0, which says "no checksum". */
         if (from.v4 != 0 && ip_is_local(from.v4)) {
-            uint16_t sum = udp4_checksum(from.v4, dst_ip.v4, buf, udp_len);
+            uint16_t sum = udp4_checksum(from.v4, dst_ip.v4, dgram, udp_len);
 
-            write16be(buf + 6, sum ? sum : 0xffff);
+            write16be(dgram + 6, sum ? sum : 0xffff);
         }
         ip_tos = opt && opt->tclass >= 0 ? (uint8_t)opt->tclass : sock->tos;
-        r = ip_tx_opts(from.v4, dst_ip.v4, IP_PROTO_UDP, buf, udp_len,
+        r = ip_tx_opts(from.v4, dst_ip.v4, IP_PROTO_UDP, dgram, udp_len,
                        opt && opt->hlim >= 0        ? (uint8_t)opt->hlim
                        : IP_IS_MULTICAST(dst_ip.v4) ? sock->mc_ttl
                                                     : sock->ip_ttl,
@@ -577,9 +558,6 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, cons
     }
 
     net_unlock(flags);
-    if (buf != udp_tx_buf) {
-        kfree(buf);
-    }
     return r;
 }
 

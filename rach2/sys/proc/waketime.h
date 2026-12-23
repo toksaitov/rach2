@@ -49,9 +49,9 @@ uint32_t waketime_lock_waits(int cpu, uint32_t now);
 void waketime_expire(struct process *p, uint64_t due);
 
 /** Start a timed wake of `p` as `waketime_expire` does, for a deadline that
- * is a time and not a tick, the clock `late_ns` nanoseconds past it, as a
- * tick or the interrupt between ticks finds one: a sleeper's
- * (`proc_wake_sleepers`, process.c), or a timerfd's for a
+ * is a time and not a tick, the clock `late_ns` nanoseconds past it, as an
+ * interrupt of the timer finds one: a sleeper's (`sched_wake_time_locked`),
+ * or a timerfd's for a
  * thread that waits on it (`timerfd_wake_record`, timerfd.c). */
 void waketime_expire_late(struct process *p, int64_t late_ns);
 

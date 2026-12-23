@@ -210,59 +210,53 @@ uint32_t timer_tick_clock(void);
  * reference and not the boot processor's own counter; 0 before. */
 int timer_tick_shared(void);
 
-/** The timer passes since boot that a processor other than the boot one
+/** The passes of the clock since boot that a processor other than the boot one
  * made because the boot processor's was late (kernel.c), modulo 2^32, which
  * `/proc/stat` gives as `timer_passes_late`. */
 uint32_t timer_late_passes(void);
 
 /**
- * Have this processor's timer interrupt at `ns`, nanoseconds since boot on
- * the monotonic clock, besides its ticks, so that a timed sleep or a timer
- * whose time falls between two ticks ends at that time, as Linux's hrtimers
- * end one, and not at the tick after it. A sleep or a timer asks when it is
- * set, however far its time, as Linux starts an hrtimer then. The interrupt
- * makes the pass `timer_hr_pass` describes. The processor keeps the
- * earliest time asked for until an interrupt serves it; every pass, that
- * interrupt's and each tick's, then asks again for each time still to come,
- * so a time an earlier one put aside is armed once that is served
- * (apictimer.c). Nothing is armed where the local APIC's timer is not the
- * tick or before a reference keeps the clock (`timer_tick_shared`), whose
- * clock the timer's own count then is. Any context; interrupts are left as
- * they were.
+ * Have an interrupt of this processor's timer by `ns`, nanoseconds since boot
+ * on the monotonic clock, for work that is no timer's function: the caller
+ * finds what is due after the interrupt and asks again for what is not, since
+ * the processor keeps the earliest time asked alone. The interrupt posts the
+ * signals that wait (`timer_queue_pass`), runs an idle processor's watchdog
+ * and ends a virtual machine's run. Where the timer has none between ticks
+ * (`timer_wakes_between`), the first tick at or past `ns` stands for it. Any
+ * context; interrupts are left as they were.
  */
 void timer_wake_at(int64_t ns);
 
 /**
  * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s
  * clock, when the slice of the thread it runs ends, in place of the last
- * such time, or at none when `ns` is 0. A thread that gives the processor
- * up early so leaves no interrupt behind. The time is apart from those
- * `timer_wake_at` keeps, since an interrupt for a slice's end alone makes no
- * pass over the sleepers and timers. Between `timer_wake_hold` and its
- * release only the event's pass (`timer_hr_pass`) calls it, whose interrupt
- * programs the timer at its end. Where `timer_wake_at` arms nothing this
- * does not either, and the tick ends the slice. Any context; interrupts are
- * left as they were.
+ * such time, or at none when `ns` is 0. An end that moves on leaves the
+ * device at the earlier time, whose interrupt then serves nothing, so that a
+ * switch writes no timer. The interrupt of a slice's end alone looks at no
+ * timer. Where the timer has no interrupt between ticks
+ * (`timer_wakes_between`) this does nothing, and the tick ends the slice. Any
+ * context; interrupts are left as they were.
  */
 void timer_slice_at(int64_t ns);
 
 /**
  * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s clock,
  * for the first timer of its tree (hrtimer.c), in place of the last such
- * time, or at none when `ns` is 0. That interrupt runs the tree's timers and
- * makes no pass over the sleepers (`timer_queue_pass`), and so does one that
- * comes for something else from `soft` on, at or before `ns`. Where
- * `timer_wake_at` arms nothing the time is kept, and each tick looks at the
- * tree. Any context; interrupts are left as they were.
+ * time, or at none when `ns` is 0. That interrupt runs the tree's timers
+ * (`timer_queue_pass`), and so does one that comes for something else from
+ * `soft` on, at or before `ns`. Where the timer has no interrupt between ticks
+ * the time is kept, and each tick looks at the tree. Any context; interrupts
+ * are left as they were.
  */
 void timer_queue_at(int64_t soft, int64_t ns);
 
 /**
  * The part of a timer interrupt that serves the processor's tree: run the
  * timers whose time has come (`hrtimer_run`), after the clock's pass where a
- * tick may have gone by, so that a timer that counts ticks finds them
- * counted. kernel.c defines it; the caller holds no lock, with interrupts
- * off.
+ * tick may have gone by, so that a timer that counts ticks finds them counted,
+ * and if any ran post the signals they left and look at the slice of the
+ * current thread again. kernel.c defines it; the caller holds no lock, with
+ * interrupts off.
  */
 void timer_queue_pass(void);
 
@@ -272,29 +266,7 @@ void timer_queue_pass(void);
  * away. Any context. */
 int64_t timer_tick_at(uint64_t tick);
 
-/** Arm this processor for a whole-tick deadline, using the current clock's
- * pending ticks and phase so that a stopped global tick does not delay it.
- * Any context; interrupts are left as they were. Zero is no deadline. */
-void timer_wake_tick(uint64_t tick);
-
-/**
- * Begin a pass over many sleepers or timers on this processor, during which
- * `timer_wake_at` only keeps the earliest time asked of it, until the
- * matching `timer_wake_release` programs the timer once for that time, as
- * Linux's hrtimer_interrupt sets in_hrtirq so that a timer started by a
- * callback does not program the device, and programs the next event once
- * after the queues have run (kernel/time/hrtimer.c:907, 1863-1893). Passes
- * nest. Interrupts are off from the hold through its release, so that both
- * run on the same processor.
- */
-void timer_wake_hold(void);
-
-/** End the pass `timer_wake_hold` began; the outermost release asks
- * `timer_wake_at` for the earliest time asked during it. Interrupts are
- * off. */
-void timer_wake_release(void);
-
-/** Whether `timer_wake_at` arms anything, so that a sleep ends at its time
+/** Whether the timer interrupts between ticks, so that a sleep ends at its time
  * and not at its tick: the local APIC's timer is the tick, has a vector for
  * its interrupts between ticks, and a reference keeps the clock. Any
  * context. */
@@ -332,21 +304,9 @@ void timer_service_ipi(void);
  * interrupts off and no lock but the big one held. */
 void timer_idle_notify(void);
 
-/** Catch up the global clock, the sleepers and the timers when the boot
- * processor leaves idle, and post the signals that brings when the big lock
- * is free. No lock is held; interrupts are off. */
+/** Catch up the global clock when the boot processor leaves idle. No lock is
+ * held; interrupts are off. */
 void timer_idle_work(void);
-
-/**
- * The pass of an interrupt `timer_wake_at` armed: make ready the timed
- * sleepers whose time of the monotonic clock has come before their tick
- * (`proc_wake_sleepers`), and expire the timers whose clock has reached their
- * time (`timerfd_due`), each of which arms again every time still to come,
- * however far, and post the POSIX timers' signals when the big lock is
- * free, leaving them to a tick when it is not. kernel.c defines it; the
- * caller holds no lock, the big lock included, with interrupts off.
- */
-void timer_hr_pass(void);
 
 /**
  * Whether the clock's arithmetic is right, on fixed readings: the period
@@ -377,6 +337,15 @@ uint32_t timer_calibrate(void);
  * Returns 0 before calibration or when no invariant counter was measured.
  * This conversion reads no hardware and is safe with interrupts off. */
 uint64_t timer_cycles_us(uint64_t cycles);
+
+/** The nanoseconds by which the tick of processor `cpu` follows the common
+ * edge of the ticks, 125 us from one processor to the next at 250 Hz, for the
+ * first 16, and again from 0 for the next. Each tick takes the one lock of the
+ * run queues, so ticks at the same moment would wait for each other, with
+ * interrupts off. Linux spreads its ticks over half a period in the same way
+ * with `skew_tick`, which it leaves off, since each of its run queues has a
+ * lock of its own (tick_setup_sched_timer, kernel/time/tick-sched.c). */
+#define TIMER_TICK_SKEW(cpu) ((uint32_t)(cpu) % 16u * (TICK_NS / 32u))
 
 /** The current scheduler period in kernel tick units, one at 250 Hz. Any
  * context; this reads no hardware. */

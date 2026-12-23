@@ -452,8 +452,8 @@ static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
     q->refs = 1;
     q->ino = next_ino++;
     mq_touch(q);
-    q->uid = proc_fsuid(current_proc);
-    q->gid = proc_fsgid(current_proc);
+    q->uid = current_fsuid();
+    q->gid = current_fsgid();
     q->mode = mode & 07777u & ~current_proc->fs->umask;
     q->maxmsg = maxmsg;
     q->msgsize = msgsize;
@@ -755,10 +755,10 @@ static int mq_signal_pending(void)
  * deadline, -EINTR for a signal, also one pending at the deadline, as
  * Linux's wq_sleep tests signal_pending before the timeout (ipc/mqueue.c).
  * A step of the real-time clock, a setting or a leap second, wakes the
- * sleep at the next tick (`rt_steps`), which counts the deadline's tick
- * again from the clock as it then is and sleeps on while the time is still
- * to come, as Linux's wq_sleep waits on an hrtimer of CLOCK_REALTIME that
- * clock_was_set moves (ipc/mqueue.c:728-729, kernel/time/hrtimer.c:
+ * sleep (`rt_steps`), which counts the deadline's tick again from the clock
+ * as it then is and sleeps on while the time is still to come, as Linux's
+ * wq_sleep waits on an hrtimer of CLOCK_REALTIME that clock_was_set
+ * moves (ipc/mqueue.c:728-729, kernel/time/hrtimer.c:
  * 951-987); so does the deadline's tick when the clock, read within the
  * tick, has not reached the time by it, since Linux's hrtimer never expires
  * before its clock reaches its time. The sleep ends with -ETIMEDOUT when
@@ -766,7 +766,7 @@ static int mq_signal_pending(void)
  * ticks, as that hrtimer ends it, and not at the tick; once it has
  * (`mq_fired`), a later step does not count the time again. The expiry is
  * judged by the record the end of the timed wait reads under the run
- * queues' lock (`proc_wait_set`), since a pass on another processor may
+ * queues' lock (`proc_wait_set`), since its timer on another processor may
  * hold that lock between its test of the time and its record of the expiry
  * while a step of the clock lets the thread leave its wait, as Linux's
  * schedule_hrtimeout_range_clock cancels its hrtimer, waiting out a running
@@ -868,16 +868,18 @@ static void mq_notify_now(struct mqueue *q)
     if (!q->notify_tgid || q->curmsgs != 1 || q->receivers != 0) {
         return;
     }
+    rcu_read_lock();
     p = get_process(q->notify_tgid);
     if (p && q->notify_how == SIGEV_SIGNAL) {
         k_memset(&info, 0, sizeof(info));
         info.code = SI_MESGQ;
         info.pid = pid_seen_by(p, current_proc->tgid);
-        info.uid = ns_uid_from_kernel(proc_userns(p), current_proc->ruid);
+        info.uid = ns_uid_from_kernel(proc_userns(p), current_proc->cred->ruid);
         info.value = q->notify_value;
         info.status = (int32_t)q->notify_value;
         signal_post_info(p, q->notify_signo, &info);
     }
+    rcu_read_unlock();
     q->notify_tgid = 0;
 }
 
@@ -1157,7 +1159,7 @@ void mq_ns_gone(const struct ipcns *ns)
     }
     r = ns->mq->root;
     r->namespace_live = 0;
-    if (vfs_mount_put(ns->mq) == 0) {
+    if (vfs_mount_put(ns->mq)) {
         vfs_reap_detached();
     }
 }
@@ -1174,8 +1176,8 @@ int mq_root_made(struct ipcns *ns)
         return -ENOMEM;
     }
     r->mode = 01777u;
-    r->uid = current_proc ? proc_fsuid(current_proc) : 0;
-    r->gid = current_proc ? proc_fsgid(current_proc) : 0;
+    r->uid = current_proc ? current_fsuid() : 0;
+    r->gid = current_proc ? current_fsgid() : 0;
     r->namespace_live = r->mounted = 1;
     r->entries = 2;
     mq_root_stamp(r);
@@ -1454,7 +1456,7 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct mqueue *q;
     const struct mq_root *r = mnt->root;
-    uint32_t uid = proc_fsuid(current_proc);
+    uint32_t uid = current_fsuid();
     int rc;
 
     if (dir && dir != mnt->root) {
@@ -1647,6 +1649,8 @@ static const struct vfs_ops mqfs_ops = {
     0, /* node_lock */
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
+    0, /* dir_removed */
+    0, /* lookup_name */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,  0, 1, 0, 0, 0, 0,

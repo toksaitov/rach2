@@ -1524,9 +1524,9 @@ static void area_flush_cache(int index)
     writer_kick();
 }
 
-/* The mark of the last pass of any swapoff, which `mm->swap_pass` records,
- * counted across calls so that one call's marks never pass a space over in
- * the next; swapon's mutex keeps one call at a time. */
+/* The mark of the last pass of any swapoff (`struct space_walk`), counted
+ * across calls so that one call's marks never pass a space over in the
+ * next; swapon's mutex keeps one call at a time. */
 static uint32_t _drain_mark;
 
 int swap_area_drain(int index)
@@ -1538,33 +1538,20 @@ int swap_area_drain(int index)
     area_write(index, 0);
     current_proc->swapoff++; /* no reserve and no victim for the pages read back */
     while (area_inuse(index) != 0) {
-        process_t *p;
-        uint32_t mark;
+        struct space_walk w;
+        struct mm *mm;
 
         if (signal_pending()) {
             rc = -EINTR;
             break;
         }
         pass++;
-        /* 0 is a new space's mark, which no pass takes. */
-        _drain_mark = _drain_mark == 0xFFFFFFFFu ? 1u : _drain_mark + 1u;
-        mark = _drain_mark;
-    again:
-        for (p = proc_list; p; p = p->next) {
-            struct mm *mm = p->mm;
-
-            if (!mm || !mm->dir || mm->swap_pass == mark) {
-                continue;
-            }
-            mm->swap_pass = mark;
-            mm_get(mm);
+        _drain_mark = SPACE_MARK_NEXT(_drain_mark);
+        space_walk_begin(&w, offsetof(struct mm, swap_pass), _drain_mark, mm_put);
+        while (rc == 0 && (mm = space_walk_next(&w)) != NULL) {
             rc = paging_swap_unuse(mm, index);
-            mm_put(mm);
-            if (rc != 0) {
-                break;
-            }
-            goto again; /* the list may have changed while the space was read */
         }
+        space_walk_end(&w);
         if (rc == 0) {
             rc = shmem_swap_unuse(index);
         }

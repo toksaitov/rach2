@@ -205,11 +205,11 @@ static uint8_t rand_key[32];
 static uint32_t rand_count;
 
 /* The timer of the next deadline here, in route6.c and in mld6.c, and the one
- * a driver starts at a change of a card's link, where the big lock need not be
+ * a driver starts at a change of a card's link, where `net_lock` need not be
  * held. Both run the same pass over all that waits. */
 static void nd6_pass(void);
-static struct bkl_timer nd6_timer = BKL_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
-static struct bkl_timer nd6_link_timer = BKL_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
+static struct bkl_timer nd6_timer = NET_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
+static struct bkl_timer nd6_link_timer = NET_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
 
 /* The most ticks ahead a deadline is given to the timer, which counts the low
  * half of the ticks; the pass that comes early names it again. */
@@ -2006,7 +2006,7 @@ static int waits(const struct nd6_entry *e)
  * lifetimes of addresses and routes (`route6_pass`), and MLD's reports
  * (`mld6_pass`); and look at each card's link. Each names what it waits for
  * next, so that no pass is made while nothing waits. The timers run it, under
- * the big lock with interrupts off.
+ * `net_lock`.
  */
 static void nd6_pass(void)
 {
@@ -2032,7 +2032,6 @@ static void nd6_pass(void)
     }
     route6_pass();
     mld6_pass();
-    ip_loop_drain();
 }
 
 /* ---- For the tools ---- */

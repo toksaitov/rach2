@@ -79,7 +79,6 @@
 #define PS2_CMD_DISABLE_MOUSE 0xA7 /* Disable auxiliary port */
 #define PS2_CMD_ENABLE_MOUSE  0xA8 /* Enable auxiliary port */
 #define PS2_CMD_TEST_MOUSE    0xA9 /* Test auxiliary port */
-#define PS2_CMD_WRITE_MOUSE   0xD4 /* Write to auxiliary device */
 
 /* Mouse Commands (sent via PS2_CMD_WRITE_MOUSE) */
 #define MOUSE_CMD_RESET        0xFF /* Reset mouse */
@@ -523,8 +522,7 @@ static int ps2_wait_mouse_output(uint32_t limit_us)
  * Send a byte to the mouse through the 8042 auxiliary port, as Linux's
  * ps2_do_sendbyte sends a byte of ps2_command.
  *
- * Each byte must be prefixed with PS2_CMD_WRITE_MOUSE so the controller
- * routes the following data byte to the auxiliary device. The reply is the
+ * `ps2_aux_write` has the controller send the byte there. The reply is the
  * next byte the status marks as the mouse's, and a keyboard byte before it
  * is dropped; it may take REPLY_ACK_US, or REPLY_RESET_ACK_US for the reset.
  * A MOUSE_RESEND reply means the mouse saw a framing error, and the byte is
@@ -541,19 +539,11 @@ static int mouse_send_command(uint8_t cmd)
 {
     int tries = 2;
     uint8_t response;
-    uint32_t flags;
 
     while (tries-- > 0) {
-        /* Prefix tells the 8042 to forward the next byte to the mouse; the
-         * keyboard's LED command, from the tick, must not come between. */
-        flags = kirq_save();
-        if (ps2_send_command(PS2_CMD_WRITE_MOUSE) < 0 || ps2_wait_input() < 0) {
-            kirq_restore(flags);
+        if (ps2_aux_write(cmd) < 0) {
             return -1;
         }
-        outb(PS2_DATA_PORT, cmd);
-        kirq_restore(flags);
-
         if (ps2_wait_mouse_output(cmd == MOUSE_CMD_RESET ? REPLY_RESET_ACK_US : REPLY_ACK_US) < 0) {
             return -1;
         }

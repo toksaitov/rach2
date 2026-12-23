@@ -174,8 +174,8 @@ static void queue_request(struct fuse_conn *fc, struct fuse_request *r, uint32_t
     r->in.unique = ++fc->unique;
     r->in.nodeid = node;
     if (current_proc && op != FUSE_INIT) {
-        r->in.uid = ns_uid_from_kernel(fc->userns, proc_fsuid(current_proc));
-        r->in.gid = ns_gid_from_kernel(fc->userns, proc_fsgid(current_proc));
+        r->in.uid = ns_uid_from_kernel(fc->userns, current_fsuid());
+        r->in.gid = ns_gid_from_kernel(fc->userns, current_fsgid());
         r->in.pid = wire_pid(fc);
     }
     wire = (char *)(&r->in + 1);

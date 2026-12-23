@@ -10,6 +10,8 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstd.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  *
  * The rows: the parameters a device with blobs, UUIDs, context initialization
  * and a host-visible region gives; blobs of host memory, whose commands go

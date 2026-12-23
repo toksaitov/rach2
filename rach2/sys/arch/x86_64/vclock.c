@@ -215,6 +215,10 @@ static uint32_t watch_trials;
  * (`vclock_set_tz`). */
 static volatile int32_t tz_minuteswest, tz_dsttime;
 
+/* Whether the clock's readings are in the order they are made in on every
+ * processor (`tsc_in_order`), found once every processor has started. */
+static int ordered;
+
 /* The count of the clock's stops and starts (`vclock_generation`), raised
  * under `vclock_lock` after the page's count goes odd, so that a reader
  * that sees the new count reads the page's new mode. */
@@ -654,6 +658,7 @@ void vclock_start(void)
     const char *why;
 
     tsc_cpu_setup(0);
+    ordered = tsc_in_order();
     if (vclock_page() != 0 || vdso_build() != 0) {
         klog(KLOG_WARN, "vdso", "absent: no memory for its pages");
         return;
@@ -1024,7 +1029,7 @@ void vclock_tick(void)
 /**
  * The coarse clocks go to the tick's last edge, never to the base, which a
  * pass moves to the moment it runs, and an interrupt between ticks makes a
- * pass too (kernel.c's `timer_hr_pass`): at the base a coarse clock would
+ * pass too (kernel.c's `timer_queue_pass`): at the base a coarse clock would
  * read up to a tick past the tick count, and with the part of a tick the
  * NTP state's slew carries, past the next tick's edge. The edge is written
  * before the tick count shows, so that a reader that sees the count reads
@@ -1194,7 +1199,7 @@ int vclock_read(int which, int coarse, int64_t *sec, int64_t *nsec)
     }
     *sec = s;
     *nsec = (int64_t)ns;
-    return 1;
+    return ordered ? VCLOCK_ORDERED : VCLOCK_LOOSE;
 }
 
 /** Only a reading VREAD_OK pairs the TSC it was read at with the time,

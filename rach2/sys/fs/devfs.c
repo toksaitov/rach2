@@ -21,6 +21,7 @@
 #include "fd.h"
 #include "file.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../proc/tgroup.h"
 #include "../mm/usercopy.h"
 #include "../lib/kstring.h"
@@ -1175,7 +1176,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
             return -EINVAL;
         }
     }
-    if (fd_peek_hold(current_proc->fds, (int)fd, &file) != 0) {
+    if (fd_peek_hold(current_proc, (int)fd, &file) != 0) {
         return -EBADF;
     }
     rc = file.type == FD_TYPE_FILE && file.ofd ? 0 : -EBADF;
@@ -1396,9 +1397,10 @@ static int32_t dev_mem_mmap(fd_entry_t *e, struct vma *vma)
 static const struct file_ops mem_ops = {dev_mem_read, dev_mem_write, dev_poll, dev_ioctl,
                                         NULL,         dev_mem_mmap,  NULL,     0};
 
-/** ioctl of /dev/null, /dev/zero and /dev/full: -ENOTTY for every request,
- * which is `dev_ioctl`'s answer for a device with no size, with no state
- * read, as Linux's have no ioctl (drivers/char/mem.c:649-688). */
+/** ioctl of /dev/null, /dev/zero, /dev/full and the random devices: -ENOTTY
+ * for every request, which is `dev_ioctl`'s answer for a device with no
+ * size, with no state read, as the first three have no ioctl on Linux
+ * (drivers/char/mem.c:649-688). */
 static int32_t dev_notty_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     (void)e;
@@ -1408,18 +1410,21 @@ static int32_t dev_notty_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 }
 
 /* /dev/null, /dev/zero and /dev/full read, write, poll and answer an ioctl
- * from no state but the caller's buffer, so their calls run without the big
- * lock (FILE_OPS_UNLOCKED), as Linux's drivers/char/mem.c takes no lock for
- * them. The random devices keep it: krandom's generator has no lock of its
- * own. */
+ * from no state but the caller's buffer, and /dev/random and /dev/urandom
+ * read the generator under its own lock (lib/krandom.c), so their calls run
+ * without the big lock (FILE_OPS_UNLOCKED), as Linux's drivers/char/mem.c
+ * takes no lock for the first and random.c the generator's alone for the
+ * others. The description names the device's node, for which a poll would
+ * take the big lock without a mark of its own (`file_poll_unlocked`). */
+#define DEV_FREE (FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED)
 static const struct file_ops null_ops = {dev_eof_read, dev_sink_write, dev_poll, dev_notty_ioctl,
-                                         NULL,         NULL,           NULL,     FILE_OPS_UNLOCKED};
-static const struct file_ops zero_ops = {
-    dev_zero_read, dev_sink_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, FILE_OPS_UNLOCKED};
-static const struct file_ops full_ops = {
-    dev_zero_read, dev_full_write, dev_poll, dev_notty_ioctl, NULL, NULL, NULL, FILE_OPS_UNLOCKED};
-static const struct file_ops rand_ops = {dev_rand_read, dev_sink_write, dev_poll, dev_ioctl,
-                                         NULL,          NULL,           NULL,     0};
+                                         NULL,         NULL,           NULL,     DEV_FREE};
+static const struct file_ops zero_ops = {dev_zero_read, dev_sink_write, dev_poll, dev_notty_ioctl,
+                                         NULL,          NULL,           NULL,     DEV_FREE};
+static const struct file_ops full_ops = {dev_zero_read, dev_full_write, dev_poll, dev_notty_ioctl,
+                                         NULL,          NULL,           NULL,     DEV_FREE};
+static const struct file_ops rand_ops = {dev_rand_read, dev_sink_write, dev_poll, dev_notty_ioctl,
+                                         NULL,          NULL,           NULL,     DEV_FREE};
 
 /**
  * read of /dev/bootlog: the kernel's records in its ring, from the boot and
@@ -2014,10 +2019,48 @@ static int32_t dev_rtc_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 static const struct file_ops rtc_ops = {dev_rtc_read, dev_rtc_write, dev_rtc_poll, dev_rtc_ioctl,
                                         NULL,         NULL,          NULL,         0};
 
+/** `evdev_write` under the big lock, which the console and the lights need. */
+static int32_t dev_evdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
+{
+    int32_t rc;
+
+    bkl_enter();
+    rc = evdev_write(e, buf, count);
+    bkl_exit();
+    return rc;
+}
+
+/** `evdev_ioctl` under the big lock, in place of the mutex Linux's evdev takes
+ * for a request (`evdev_ioctl_handler`, drivers/input/evdev.c). */
+static int32_t dev_evdev_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
+{
+    int32_t rc;
+
+    bkl_enter();
+    rc = evdev_ioctl(e, request, arg);
+    bkl_exit();
+    return rc;
+}
+
+/** `evdev_close` under the big lock, as an open is. */
+static void dev_evdev_close(fd_entry_t *e)
+{
+    bkl_enter();
+    evdev_close(e);
+    bkl_exit();
+}
+
 /* The event devices' operations are evdev.c's, the mixer's mixer.c's and the
-   audio device's dsp.c's. */
-static const struct file_ops evdev_ops = {evdev_read,  evdev_write, evdev_poll, evdev_ioctl,
-                                          evdev_close, NULL,        NULL,       0};
+   audio device's dsp.c's. A program waits for its events and reads them without
+   the big lock. */
+static const struct file_ops evdev_ops = {evdev_read,
+                                          dev_evdev_write,
+                                          evdev_poll,
+                                          dev_evdev_ioctl,
+                                          dev_evdev_close,
+                                          NULL,
+                                          NULL,
+                                          FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 /* /dev/wsim: the medium of a software radio (wsim(4)). */
 static const struct file_ops wsim_ops = {wsim_read,  wsim_write, wsim_poll, wsim_ioctl,
                                          wsim_close, NULL,       NULL,      0};
@@ -2514,7 +2557,7 @@ void devfs_disk_nodes(struct disk *d)
         klog(KLOG_WARN, "devfs", "disk%d: no nodes: the table is full", d->number);
         return;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     for (k = 0; k < DISK_NODE_WINDOWS; k++) {
         struct disk_node *node = &disk_nodes[disk_node_count++];
 
@@ -2527,14 +2570,14 @@ void devfs_disk_nodes(struct disk *d)
         node->entry.mode = 0400;
         node->entry.ops = &diskwin_ops;
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
 }
 
 void devfs_disk_part_nodes(struct disk *d)
 {
     int j, k;
 
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     for (j = 0; j < disk_node_count; j++) {
         struct disk_node *node = &disk_nodes[j];
 
@@ -2544,7 +2587,7 @@ void devfs_disk_part_nodes(struct disk *d)
         k = node->part - 1;
         disk_node_name(node, d->number, k < d->table.count ? d->table.parts[k].number : node->part);
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
 }
 
 /*
@@ -3277,7 +3320,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     if (!slot) {
         return reg_slot_count < DEVFS_SLOTS_MAX ? -ENOMEM : -ENOSPC;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     k_strncpy(slot->name, node->name, sizeof(slot->name) - 1);
     slot->name[sizeof(slot->name) - 1] = '\0';
     slot->entry.name = slot->name;
@@ -3289,7 +3332,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     slot->node = node;
     reg_slot_free--;
     owned_drop(&slot->entry);
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     sysfs_dev_kick();
     return 0;
 }
@@ -3298,7 +3341,7 @@ void devfs_node_unregister(struct devfs_node *node)
 {
     struct reg_slot *slot;
 
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     for (slot = reg_head; slot; slot = slot->next) {
         if (slot->node == node) {
             slot->node = NULL;
@@ -3306,7 +3349,7 @@ void devfs_node_unregister(struct devfs_node *node)
             owned_drop(&slot->entry);
         }
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     sysfs_dev_kick();
 }
 

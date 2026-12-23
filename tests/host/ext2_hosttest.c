@@ -101,9 +101,10 @@ static void (*service_pause)(void);
 /* The processes' thread groups, whose pending signals a killable wait
  * reads. */
 static struct tgroup group_a, group_b;
-process_t proc_a = {.tg = &group_a};
+static struct cred proc_a_cred, proc_b_cred;
+process_t proc_a = {.tg = &group_a, .cred = &proc_a_cred};
 /* The second process of a row in which two threads take turns. */
-static process_t proc_b = {.pid = 2, .tg = &group_b};
+static process_t proc_b = {.pid = 2, .tg = &group_b, .cred = &proc_b_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc_a}};
 /* The one thread, which the descriptor table's growth walks. */
 process_t *proc_list = &proc_a;
@@ -393,7 +394,7 @@ static int ino_err_pending(uint64_t ino)
 }
 
 /** Forget the error sequence of the file `ino`, as vfs.c does. */
-void vfs_ino_err_forget(struct vfs_mount *mnt, uint64_t ino)
+void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
     int i;
 
@@ -6507,7 +6508,7 @@ static void refusal_write_rows(void)
             OPS->put(&mnt, n);
         }
     }
-    proc_a.euid = 1000;
+    proc_a_cred.euid = 1000;
     n = make_file(mnt.root, "filler.bin", &rc);
     if (n) {
         uint64_t off = 0;
@@ -6521,7 +6522,7 @@ static void refusal_write_rows(void)
             off += 4096;
         }
         check(last == -ENOSPC, "a caller who is not root answers ENOSPC at the reserve");
-        proc_a.euid = 0;
+        proc_a_cred.euid = 0;
         rc = write_at(n, pattern, 4096, off);
         if (rc != 0) {
             printf("  root's write: %d (%s)\n", rc, last_warn);
@@ -6529,7 +6530,7 @@ static void refusal_write_rows(void)
         check(rc == 0, "and root writes into it");
         OPS->put(&mnt, n);
     }
-    proc_a.euid = 0;
+    proc_a_cred.euid = 0;
     {
         void *held[100];
         int took = 0;

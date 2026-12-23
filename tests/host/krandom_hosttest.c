@@ -6,12 +6,12 @@
  * and runs it natively under ASan and UBSan. The test gives `krandom_seed`
  * its hardware: `arch_random` answers from a script of words and failures
  * for each source, and `arch_cycles`, `rtc_boot_epoch` and `kernel_ticks` are
- * values the rows set.
+ * values the rows set. The generator's spinlock is a count of its holds.
  *
  * Prints `krandom-test: fail: FILE:LINE: ROW` for each failed check and
  * exits with their count, capped at 120 so that it cannot wrap to 0.
  *
- * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/kirq_none.c
  */
 
 #include "krandom.c"
@@ -79,6 +79,26 @@ uint64_t arch_cycles(void)
 int64_t rtc_boot_epoch(void)
 {
     return boot_seconds;
+}
+
+static int lock_holds;  /* holds of the generator's lock now */
+static int lock_takes;  /* times it was taken */
+static int lock_faults; /* takes of a held lock and releases of a free one */
+
+/** Take the generator's lock; the flags are a word the release checks. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    lock_faults += lock != &cc_lock || lock_holds != 0;
+    lock_holds++;
+    lock_takes++;
+    return 0x246u;
+}
+
+/** Release the generator's lock with the flags its take gave. */
+void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
+{
+    lock_faults += lock != &cc_lock || lock_holds != 1 || flags != 0x246u;
+    lock_holds--;
 }
 
 /** Give a source no hardware: every attempt fails. */
@@ -347,6 +367,20 @@ static void check_seed_sources(void)
     CHECK(memcmp(got, other, sizeof(other)) != 0, "another cycle count gives another stream");
 }
 
+/** Each draw, of a word or of a buffer of 256 bytes at most, is one hold of
+ * the lock. */
+static void check_draw_lock(void)
+{
+    uint8_t buf[100];
+
+    lock_takes = 0;
+    (void)krandom_u32();
+    CHECK(lock_takes == 1 && lock_holds == 0, "a word is drawn in one hold of the lock");
+    krandom_bytes(buf, sizeof(buf));
+    CHECK(lock_takes == 2 && lock_holds == 0, "a buffer is drawn in one hold of the lock");
+    CHECK(lock_faults == 0, "the lock is taken free and given back with its flags");
+}
+
 /** Run the rows; the count of failures, at most 120. */
 int main(void)
 {
@@ -355,5 +389,6 @@ int main(void)
     check_reseed_stream();
     check_counter_carry();
     check_stream_properties();
+    check_draw_lock();
     return (fails > 120) ? 120 : fails;
 }

@@ -96,7 +96,7 @@ The hold keeps the frame, floating-point state and address space in place throug
 
 * a ptrace stop the wait has not reported, once, with `CLD_TRAPPED`, and `si_status` the status shifted right by 8 bits, the signal with the event above it, so that a caller of `waitid` can tell an event stop from a plain `SIGTRAP`;
 * a traced thread that ended, which the report frees, since such a thread is not freed at another thread's return to user mode as an untraced one is;
-* the end of a process whose parent is another process. The last thread of such a process notifies the tracer and not the parent (`proc_exit_cleanup` in `proc/exit.c`), the parent's wait passes the zombie over while it is traced, and the tracer's report releases the process (`ptrace_exit_release`), which posts `SIGCHLD` when the child requested notification and always wakes its wait.
+* the end of a process whose parent is another process. The end of such a process is told to the tracer and not to the parent (`exit_tell_end` in `proc/exit.c`), the parent's wait passes the zombie over while it is traced, and the tracer's report releases the process (`ptrace_exit_release`), which posts `SIGCHLD` when the child requested notification and always wakes its wait.
 
 A tracer's wait selects every tracee as if `__WALL` were set, including nonleader threads and zero-signal children. A traced thread's end also sends its tracer `SIGCHLD` (`ptrace_exit_notify`), with the siginfo `proc_child_info` makes for the tracer, translated into the tracer's namespaces as a parent's is into the parent's.
 

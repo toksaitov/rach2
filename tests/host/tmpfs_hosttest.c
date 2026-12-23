@@ -91,7 +91,8 @@ static int fails;
 
 /* The umask is 0 but in the row of the ACLs, whose creations it masks. */
 static struct fs_struct process_fs;
-static process_t process = {.fs = &process_fs};
+static struct cred process_cred;
+static process_t process = {.fs = &process_fs, .cred = &process_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &process}};
 
 static unsigned service_points;
@@ -246,6 +247,16 @@ void free_frame(uintptr_t phys)
 void frame_ref(uintptr_t phys)
 {
     refs[frame_index(phys)]++;
+}
+
+/** `frame_ref` of each frame of `phys` that `which` names. */
+void frame_ref_some(const uintptr_t *phys, uint32_t which)
+{
+    for (; which != 0; which >>= 1, phys++) {
+        if (which & 1u) {
+            frame_ref(*phys);
+        }
+    }
 }
 
 /** Drop a reference to the frame at `phys`. Returns the references left. */
@@ -977,10 +988,10 @@ static void attributes(void)
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, sizeof(buf), 0) == 28 &&
           k_memcmp(buf, "user.a\0trusted.t\0security.s\0", 28) == 0);
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, 27, 0) == -ERANGE);
-    process.euid = 1000;
+    process_cred.euid = 1000;
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, sizeof(buf), 0) == 18 &&
           k_memcmp(buf, "user.a\0security.s\0", 18) == 0);
-    process.euid = 0;
+    process_cred.euid = 0;
     CHECK(xattr(f, VFS_XATTR_SET, "user.a", "bye", 3, 2) == 0);
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, buf, sizeof(buf), 0) == 28 &&
           k_memcmp(buf, "user.a\0", 7) == 0);
@@ -1416,17 +1427,17 @@ static void acls(void)
     CHECK(xattr(f, VFS_XATTR_LIST, NULL, got, sizeof(got), 0) == (int)sizeof(list) &&
           k_memcmp(got, list, sizeof(list)) == 0);
     CHECK(tmpfs_getattr(&mnt, f, &st) == 0 && st.mode == (T_IFREG | 0640u));
-    process.euid = process.egid = 200;
+    process_cred.euid = process_cred.egid = 200;
     CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == 0 && tmpfs_check_acl(&mnt, f, 2, 0) == -EACCES);
     CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, 44, 0) == -EPERM);
-    process.euid = process.egid = 300;
+    process_cred.euid = process_cred.egid = 300;
     CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EACCES);
-    process.euid = process.egid = 0;
+    process_cred.euid = process_cred.egid = 0;
     st.mode = 0660;
     CHECK(tmpfs_setattr(&mnt, f, VFS_SET_MODE, &st) == 0);
-    process.euid = process.egid = 200;
+    process_cred.euid = process_cred.egid = 200;
     CHECK(tmpfs_check_acl(&mnt, f, 2, 0) == 0);
-    process.euid = process.egid = 0;
+    process_cred.euid = process_cred.egid = 0;
     CHECK(xattr(f, VFS_XATTR_SET, POSIX_ACL_DEFAULT_NAME, v, 44, 0) == -EACCES);
     CHECK(xattr(f, VFS_XATTR_REMOVE, POSIX_ACL_ACCESS_NAME, NULL, 0, 0) == 0);
     CHECK(tmpfs_check_acl(&mnt, f, 4, 0) == -EAGAIN);
@@ -1547,16 +1558,16 @@ static unsigned waited;           /* the callers `judge` found waiting for a cha
 static void change_list(void)
 {
     unsigned char v[44];
-    uint32_t caller = process.euid, size = acl_of(v, 6, 6);
+    uint32_t caller = process_cred.euid, size = acl_of(v, 6, 6);
 
     if (changes++ % 2) {
         k_memcpy(v + 12, v + 20, 8);
         k_memcpy(v + 20, v + 36, 8);
         size = 28;
     }
-    process.euid = 0;
+    process_cred.euid = 0;
     CHECK(xattr(judged, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, size, 0) == 0);
-    process.euid = caller;
+    process_cred.euid = caller;
 }
 
 /** Count in `let` whether a member of group 0 may write `judged`, or in
@@ -1565,7 +1576,7 @@ static void judge(void)
 {
     jmp_buf back;
 
-    process.euid = 300;
+    process_cred.euid = 300;
     held_up = &back;
     if (setjmp(back) == 0) {
         let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
@@ -1573,7 +1584,7 @@ static void judge(void)
         waited++;
     }
     held_up = NULL;
-    process.euid = 0;
+    process_cred.euid = 0;
 }
 
 /** A change of `judged` in the middle, where the list is gone and the mode's
@@ -1608,7 +1619,7 @@ static void walk_permission(void)
     unsigned i;
 
     judged = make(NULL, "judged", 0640);
-    process.euid = 300;
+    process_cred.euid = 300;
     CHECK(tmpfs_permission(&mnt, judged, 4, 0) == 0);
     for (i = 0; i < 8; i++) {
         change_list(); /* so that each judgement begins at the other state */
@@ -1617,7 +1628,7 @@ static void walk_permission(void)
         between = 0;
     }
     CHECK(changes > 8);
-    process.euid = 0;
+    process_cred.euid = 0;
     between = judge;
     for (i = 0; i < 4; i++) {
         waited = 0;
@@ -1642,6 +1653,45 @@ static void walk_permission(void)
 }
 
 /**
+ * A run of frames joins the memory's pages (`shmem_adopt_run`) across the
+ * end of a leaf: each page named keeps the caller's reference for the table
+ * and one for a mapping; a page the memory has already is given in place of
+ * the caller's frame, which goes back; a page past the last one a file in
+ * memory may have is 0, its frame given back; and a page not named is left
+ * alone.
+ */
+static void adopted_run(void)
+{
+    struct shmem sh;
+    uintptr_t phys[4], had, frame[4];
+    uint32_t i, first = 1022;
+
+    k_memset(&sh, 0, sizeof(sh));
+    had = alloc_user_frame();
+    CHECK(shmem_adopt(&sh, first + 1u, had) == had && refs[frame_index(had)] == 2);
+    free_frame(had);
+    for (i = 0; i < 4; i++) {
+        phys[i] = frame[i] = alloc_user_frame();
+    }
+    CHECK(shmem_adopt_run(&sh, first, 0xBu, phys) == 0xBu && sh.held == 3);
+    CHECK(phys[0] == frame[0] && phys[1] == had && phys[3] == frame[3]);
+    CHECK(refs[frame_index(frame[0])] == 2 && refs[frame_index(frame[3])] == 2);
+    CHECK(refs[frame_index(had)] == 2 && refs[frame_index(frame[1])] == 0);
+    CHECK(refs[frame_index(frame[2])] == 1 && shmem_resident(&sh, first + 2u) == 0);
+    CHECK(shmem_resident(&sh, first + 3u) == frame[3]);
+    phys[0] = alloc_user_frame();
+    phys[1] = frame[2];
+    CHECK(shmem_adopt_run(&sh, SHMEM_MAX_PAGES - 1u, 2u, phys) == 0 && phys[1] == 0);
+    CHECK(refs[frame_index(frame[2])] == 0);
+    free_frame(phys[0]);
+    free_frame(frame[0]);
+    free_frame(had);
+    free_frame(frame[3]);
+    shmem_free(&sh);
+    CHECK(frames_in_use() == 0);
+}
+
+/**
  * Mount with mode= and size= and check the root's mode and links, mount
  * again with no options, whose root is 01777, and run the rows on that
  * mount, but for the last, whose names need a mount of more inodes. Returns
@@ -1651,6 +1701,7 @@ int main(void)
 {
     struct vfs_stat st;
 
+    adopted_run();
     CHECK(tmpfs_mount(&mnt, NULL, 0, "size=1m,mode=0755") == 0);
     CHECK(tmpfs_getattr(&mnt, mnt.root, &st) == 0 && st.mode == (T_IFDIR | 0755u) && st.nlink == 2);
     tmpfs_unmount(&mnt);

@@ -261,9 +261,10 @@ void tg_set_shares(struct task_group *tg, unsigned long shares)
 
 /**
  * Move `p`'s entity to the queue of the group `fair_task_group` names, on
- * its processor, and let go of `sched_lock`, which the caller took with
- * the interrupt flag `flags`, as Linux's sched_move_task (core.c:9012) with
- * task_change_group_fair (fair.c:13430). A thread not yet placed is left
+ * its processor, and let go of `p`'s lock and `sched_lock`, which the caller
+ * took with the interrupt flag `flags` (`sched_thread_lock`), as Linux's
+ * sched_move_task (core.c:9012) with task_change_group_fair (fair.c:13430)
+ * under task_rq_lock. A thread not yet placed is left
  * for its first `fair_set_task_rq`. A queued entity is dequeued and
  * enqueued again, except one whose dequeue was delayed, which the move
  * finishes, so that the thread is blocked; the running one is put back and
@@ -279,7 +280,7 @@ static void tg_requeue(struct process *p, uint32_t flags)
     uint64_t kick = 0;
 
     if (!se->cfs_rq || se->cfs_rq->tg == fair_task_group(p)) {
-        sched_lock_give(flags);
+        sched_thread_unlock(p, flags);
         return;
     }
     if (fair_group_clock) {
@@ -318,7 +319,7 @@ static void tg_requeue(struct process *p, uint32_t flags)
             kick = (uint64_t)1 << cpu;
         }
     }
-    sched_lock_give(flags);
+    sched_thread_unlock(p, flags);
     if (kick) {
         sched_kick_cpus(kick);
     }
@@ -328,7 +329,7 @@ static void tg_requeue(struct process *p, uint32_t flags)
  * autogroup.h. */
 void tg_move_task(struct process *p, struct task_group *tg)
 {
-    uint32_t flags = sched_lock_take();
+    uint32_t flags = sched_thread_lock(p);
 
     p->sched_task_group = tg;
     tg_requeue(p, flags);
@@ -338,7 +339,7 @@ void tg_move_task(struct process *p, struct task_group *tg)
  * in autogroup.h. */
 void tg_set_cgroup(struct process *p, struct task_group *tg)
 {
-    uint32_t flags = sched_lock_take();
+    uint32_t flags = sched_thread_lock(p);
 
     p->cgroup_task_group = tg;
     tg_requeue(p, flags);

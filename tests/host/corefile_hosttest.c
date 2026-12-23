@@ -1,7 +1,7 @@
 /**
  * corefile_hosttest.c: the core file `fs_core_file` writes, its descriptor
- * and its limit, a write that brings its buffer in again under the file's
- * write lock, and the SIGPIPE of a writev to a TCP stream.
+ * and its limit, and a write that brings its buffer in again under the file's
+ * write lock.
  *
  * host-deps: tests/host/compat/vfs_name_none.c tests/host/compat/devtree_none.c
  * host-deps: tests/host/compat/filecap_none.c
@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/atomic_host.c rach2/sys/fs/fsize.c
  * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * `syscall_fs.c` is included whole, its unused exports private so that the
@@ -48,11 +49,6 @@
  * lock is free, and otherwise when the writer gives it back. Neither
  * write's bytes may interleave, and a truncation must come wholly before or
  * after the write.
- *
- * The writev row writes a vector of two elements to a TCP stream whose
- * model send takes the first and fails the second with EPIPE: the call
- * returns the first's count and posts no SIGPIPE, which only a failure of
- * the first element posts. Its user pointers are the host's.
  */
 #include "isr.h"
 #include "lib/kuser.h"
@@ -188,7 +184,7 @@ static long sys_open_by_handle_at(isr_params_t *params);
 static int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino);
 static int32_t fs_socket_bind(const char *path, uint32_t mode, struct vfs_ref *ref, uint32_t *ino);
 static void fs_socket_unbind(struct vfs_ref *ref);
-static int32_t fs_socket_lookup(const char *path, struct vfs_mount **mnt, uint32_t *ino);
+static int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino);
 static int32_t fs_read_at(fd_entry_t *e, void *buf, uint32_t count, uint64_t off);
 #include "syscall_fs.c"
 #include "fs_caps_first.h"
@@ -221,7 +217,8 @@ extern void free(void *ptr);
 
 /* The dumping process and the process that shares its descriptor table,
  * each the only thread of its process. */
-static process_t self, sharer;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred}, sharer = {.cred = &self_cred};
 /* A hold map as wide as the model's table grows: the kernel's record with
  * room for its words after it. */
 struct held_room {
@@ -956,17 +953,13 @@ int vfs_cover_lock(const struct vfs_ref *tref)
     return 0;
 }
 
-static int host_copies; /* nonzero while a row's user pointers are the host's */
-
-/** Copy from a host pointer while `host_copies` is set, as the writev row's
- * vector is; no other row copies from a user buffer: 0 or -1. */
+/** No row copies from a user buffer: -1. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
-    if (!host_copies) {
-        return -1;
-    }
-    k_memcpy(dst, (const void __force *)src, n);
-    return 0;
+    (void)dst;
+    (void)src;
+    (void)n;
+    return -1;
 }
 
 /** No row copies to a user buffer: -1. */
@@ -1406,45 +1399,11 @@ void socket_close(struct socket *sock)
     (void)sock;
 }
 
-/* The writev row's: what `socket_tcp_send` answers to each call, the bytes
- * sent or -errno, the calls made, and the SIGPIPEs `sock_stream_sent` would
- * post. */
-static int32_t stream_answer[2];
-static int stream_sends, sigpipes;
-
-/** Count the SIGPIPE a TCP send's EPIPE posts when `post` is set: `rc`. */
-int32_t sock_stream_sent(int32_t rc, int post)
+/** No row's descriptor is a socket: 0. */
+int fd_net_unlocked(const fd_entry_t *e)
 {
-    sigpipes += rc == -EPIPE && post;
-    return rc;
-}
-
-/** Answer the writev row's next call from `stream_answer`, no more than
- * `len` bytes, and -EPIPE past its two. */
-int socket_tcp_send(struct socket *sock, const uint8_t *buf, int len, int nonblock)
-{
-    int32_t answer;
-
-    (void)sock;
-    (void)buf;
-    (void)nonblock;
-    if (stream_sends >= 2) {
-        return -EPIPE;
-    }
-    answer = stream_answer[stream_sends++];
-    return answer > len ? len : answer;
-}
-
-/** No row writes to a datagram socket: -EBADF. */
-int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *buf,
-                   uint16_t len)
-{
-    (void)sock;
-    (void)dst_ip;
-    (void)dst_port;
-    (void)buf;
-    (void)len;
-    return -EBADF;
+    (void)e;
+    return 0;
 }
 
 /** No process of a row is in the background: 0. */
@@ -1725,6 +1684,18 @@ process_t *get_process(uint32_t pid)
 {
     (void)pid;
     return NULL;
+}
+
+/** `get_process` with a reference, which the model does not count. */
+process_t *get_process_ref(uint32_t pid)
+{
+    return get_process(pid);
+}
+
+/** The model's records stay for a whole row. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** No row reads a /proc/PID/oom file: -ENOENT. */
@@ -2866,45 +2837,6 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
 }
 
 /**
- * A writev to a TCP stream posts SIGPIPE only for an error it returns, as
- * Linux's tcp_sendmsg returns what it copied: one whose first element goes
- * and whose second fails with EPIPE returns the first's count with no
- * signal, and one whose first fails posts it.
- */
-static void stream_writev(void)
-{
-    static uint8_t bytes[8];
-    struct kernel_iovec v[2];
-    struct socket s;
-    int fd = 5;
-
-    row_begin();
-    k_memset(&s, 0, sizeof(s));
-    s.type = SOCK_STREAM;
-    check(fd < files.cap, "the table has a descriptor 5");
-    fd_slot(&files, fd)->type = FD_TYPE_SOCKET;
-    fd_slot(&files, fd)->sock = &s;
-    v[0].iov_base = (uintptr_t)bytes;
-    v[0].iov_len = 4;
-    v[1].iov_base = (uintptr_t)(bytes + 4);
-    v[1].iov_len = 4;
-    host_copies = 1;
-    stream_answer[0] = 4;
-    stream_answer[1] = -EPIPE;
-    stream_sends = sigpipes = 0;
-    check(writev_elements(fd, (uintptr_t)v, 2, 8) == 4 && stream_sends == 2 && sigpipes == 0,
-          "a writev whose second element fails returns the first's count with no SIGPIPE");
-    stream_answer[0] = -EPIPE;
-    stream_sends = 0;
-    check(writev_elements(fd, (uintptr_t)v, 2, 8) == -EPIPE && sigpipes == 1,
-          "a writev whose first element fails with EPIPE posts SIGPIPE");
-    host_copies = 0;
-    fd_slot(&files, fd)->type = FD_TYPE_NONE;
-    fd_slot(&files, fd)->sock = NULL;
-    row_end();
-}
-
-/**
  * Set up the dumping process and the process that shares its table, and run the
  * rows; 0 when every check passed, 1 otherwise.
  */
@@ -2934,11 +2866,9 @@ int main(void)
     sharer_finds_no_descriptor();
     trailing_zero_limit();
     refault_rows();
-    stream_writev();
     if (!failures) {
         printf("corefile-hosttest: result: pass: the core file's descriptor, its trailing "
-               "zero under the limit, a write's refault under the file's write lock, and a "
-               "writev's SIGPIPE\n");
+               "zero under the limit, and a write's refault under the file's write lock\n");
     }
     return failures != 0;
 }
