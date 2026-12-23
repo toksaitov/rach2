@@ -364,6 +364,10 @@ struct ext2_node {
      * node's of this inode: its blocks count as listed while either is set,
      * until a write of the whole device ends with neither (`table_names`). */
     int lost_list;
+    /* Set at a last close that leaves the node to the name cache: its blocks
+     * count as listed while a list is lost, as those of an inode with no node
+     * do, whatever has the node since (`node_list_lost`, `table_names`). */
+    int closed;
     /* Set when a store changes a field of the inode other than its times,
      * and when the node is made, and cleared as an `fsync` writes the
      * table block: `fdatasync` writes that block only while it is set. */
@@ -610,8 +614,7 @@ struct ext2_mount {
     struct spinlock count_lock;
     /* Keeps `writers`, `closing` and `holding`, which a writer changes or
      * reads on its admission (`em_enter`), and the nodes left for later,
-     * `reap`, `reap_count` and each one's `queued` and `reap_next`, which
-     * count in `writers`. */
+     * `reap`, `reap_count` and each one's `queued` and `reap_next`. */
     struct spinlock admit_lock;
     /* Keeps the nodes in memory, `nodes`, the hash, `node_count` and
      * `nodes_gone`, as Linux's `s_inode_list_lock` and `inode_hash_lock` keep
@@ -623,9 +626,9 @@ struct ext2_mount {
     struct spinlock table_lock;
     /* Keeps what an `fsync` reads of the lists of shared blocks: each
      * node's `shared`, `nshared`, `shared_over`, `writing`,
-     * `table_writing`, `unlisted`, `lost_list` and `dirty_meta`, and the
-     * mount's `shared_lost`, `device_lost` and `device_writes`, as Linux
-     * keeps an inode's list of metadata buffers under the mapping's
+     * `table_writing`, `unlisted`, `lost_list`, `closed` and `dirty_meta`,
+     * and the mount's `shared_lost`, `device_lost` and `device_writes`, as
+     * Linux keeps an inode's list of metadata buffers under the mapping's
      * `i_private_lock` (fs/buffer.c:475-486). Taken under the cache's walks
      * and its spinlock (`table_names`), so nothing under it calls the
      * cache. */
@@ -633,20 +636,23 @@ struct ext2_mount {
     /* Where a caller sleeps for a node that is loading or dying, and a
      * writer for admission while `closing` is set. */
     wait_queue_t node_wq;
-    /* Nodes whose final put was left for `em_reap`, linked by `reap_next`.
-     * Each counts in `writers`. A list needs no hold on the mount: every
-     * path to an unmount passes `ext2_sync`, which empties it, and the
-     * record outlives it. */
+    /* Nodes left for `em_reap`, linked by `reap_next`: dying ones, whose
+     * final put it is to end and which count in `writers`, and live ones,
+     * which it is to store after their last close and which the closer's hold
+     * keeps (`node_leave`). A list needs no hold on the mount: every path to
+     * an unmount passes `ext2_sync`, which empties it, and the record
+     * outlives it. */
     struct ext2_node *reap;
-    uint32_t reap_count; /* the nodes on `reap` */
+    uint32_t reap_count; /* the dying nodes on `reap` */
     uint32_t nodes_gone; /* nodes freed, so that a waiter sees one go */
     uint32_t writers;    /* writers and final puts under way */
     int closing;         /* nonzero while a remount keeps new writers out */
     /* Nonzero while a remount checks the volume (`em_hold`): a final put
      * leaves its node on `reap`, which nobody reaps until `em_open`. */
     int holding;
-    /* A node with shared blocks listed was freed, so the next `fsync` of
-     * any file writes the whole device. */
+    /* A node with shared blocks listed was freed, or had its last close
+     * (`node_list_lost`), so the next `fsync` of any file writes the whole
+     * device. */
     int shared_lost;
     int device_writes; /* writes of the whole device under way */
     int device_lost;   /* one of them took over `shared_lost` */
