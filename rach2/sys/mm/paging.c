@@ -3442,31 +3442,33 @@ static int huge_reuse(struct mm *mm, uintptr_t addr)
 /**
  * Resolve a write to the present copy-on-write (PTE_COW) page at `addr` of
  * `mm`. When this address space holds the frame's last mapping, the page is
- * made writable in place and loses its mark, whatever pins the frame has;
- * otherwise a writable copy of its own takes its place, the ranges
- * registered on the page are told (MMN_COW), and the shared frame's
- * reference is dropped. A huge page over the page is made writable whole
- * when this space alone holds its frames (`huge_reuse`), and is split
- * otherwise. The copy is made first, with no lock but the
- * regions' and with a reference on the shared frame (`cow_source_get`),
- * and the entry is read again under the page-table lock and replaced only
- * while it is the one copied (`page_change_begin`, `cow_copy_batch`). The
- * copy may be stored to only once every processor has dropped the page it
- * replaces, under the same hold of the lock (`cow_install`, `cow_allow`). A
- * copy queued for `cow_copy_batch` retains its source reference through the
- * entry's revalidation, so the allocator cannot reuse its frame while
- * the copy waits. The
- * caller balanced memory before it looked at the page, so nothing here
- * sleeps. Every caller found the page present. Returns 1 if it resolved
- * the page; -1 when the entry changed meanwhile and the resolution runs
- * again: another thread's fault on the page made it writable after this one
- * found it read-only, which the faults of one address space may do at once,
- * each under its regions' lock held to read, or a zap made it absent, which
- * `paging_zap_where` may do while its caller holds that lock to read, as
- * Linux's handle_pte_fault leaves an entry that is no longer the one it read
- * and calls do_wp_page only for one present and not writable
- * (mm/memory.c:5799-5805); and 0 if the page is not copy-on-write or no
- * frame could be had or copied for it.
+ * made writable in place and loses its mark, whatever pins the frame has, and
+ * no processor's translation is dropped: one that still has the page read-only
+ * faults at its next store, which itself drops the translation (Intel SDM
+ * volume 3, 4.10.4.1), and finds the entry writable, as Linux's `wp_page_reuse`
+ * leaves it (mm/memory.c; `ptep_set_access_flags`, arch/x86/mm/pgtable.c).
+ * Otherwise a writable copy of its own takes the page's place, the ranges
+ * registered on the page are told (MMN_COW), and the shared frame's reference
+ * is dropped. A huge page over the page is made writable whole when this space
+ * alone holds its frames (`huge_reuse`), and is split otherwise. The copy is
+ * made first, with no lock but the regions' and with a reference on the shared
+ * frame (`cow_source_get`), and the entry is read again under the page-table
+ * lock and replaced only while it is the one copied (`page_change_begin`,
+ * `cow_copy_batch`). The copy may be stored to only once every processor has
+ * dropped the page it replaces, under the same hold of the lock (`cow_install`,
+ * `cow_allow`). A copy queued for `cow_copy_batch` retains its source reference
+ * through the entry's revalidation, so the allocator cannot reuse its frame
+ * while the copy waits. The caller balanced memory before it looked at the
+ * page, so nothing here sleeps. Every caller found the page present. Returns 1
+ * if it resolved the page; -1 when the entry changed meanwhile and the
+ * resolution runs again: another thread's fault on the page made it writable
+ * after this one found it read-only, which the faults of one address space may
+ * do at once, each under its regions' lock held to read, or a zap made it
+ * absent, which `paging_zap_where` may do while its caller holds that lock to
+ * read, as Linux's handle_pte_fault leaves an entry that is no longer the one
+ * it read and calls do_wp_page only for one present and not writable
+ * (mm/memory.c:5799-5805); and 0 if the page is not copy-on-write or no frame
+ * could be had or copied for it.
  */
 static int cow_fault(struct mm *mm, uintptr_t addr)
 {
@@ -3535,7 +3537,6 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
         } else if (!new_phys) {
             frame_make_anon(old_phys);
             *e = (pte & ~(pte_t)(PTE_COW | PTE_ZEROFILL)) | PTE_W;
-            paging_flush_dir(dir, addr);
         } else {
             cow_install(dir, &copy);
             paging_flush_dir(dir, addr);
