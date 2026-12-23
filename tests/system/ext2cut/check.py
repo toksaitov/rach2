@@ -142,12 +142,21 @@ Usage: python3 -I tests/system/ext2cut/check.py --list
            [--kernel FILE] [--seed S] [--jobs N] [--kills] [--words WORDS]
            [--shape KEY=VALUE] CASE ...
 
+A case works in a directory of replay.py's MEMORY, a file system in the
+host's memory, and not in TMPDIR: the replay copies the whole volume over one
+file for each cut that is mounted, and ext4 sends a file that was emptied,
+written again and closed to the disk at once, so that on a disk a case would
+write its volume once for each such cut. A case for whose directory the memory
+has no room (`room`) fails before it starts. A host without MEMORY, as macOS,
+works in TMPDIR.
+
 The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
 pass` or `ext2cut: CASE: fail: WHY`, and the status is 0 when all passed. A
-failed case's directory is kept, with the console, the log, the volume before
-and after, the notes and the case's words and shape, from which `replay.py
---seed S DIR` cuts again, or for `mount` the console and the volume as the
-cut left it and as it is now, and for a `rename` case those of each volume;
+failed case's directory is moved to TMPDIR, or to build/tmp when that is not
+set, and kept, with the console, the log, the volume before and after, the
+notes and the case's words and shape, from which `replay.py --seed S DIR` cuts
+again, or for `mount` the console and the volume as the cut left it and as it
+is now, and for a `rename` case those of each volume;
 `--keep` keeps the others too. `--kernel` boots another kernel than the
 build's. `--seed` draws the load's operations and the cuts, 6315 unless
 given; `--jobs` is the replay's processes, 4 unless given; `--kills` adds a
@@ -213,6 +222,8 @@ DATA = ("sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,^has_j
 # of the resize inode, and so without that inode.
 SMALL = PROFILE.replace("large_file", "^large_file").replace("resize", "^resize")
 UUID = "6315e2c0-7000-4000-8000-000000006315"
+# The most MiB that the log, the notes and the console of a case take.
+LOG_MIB = 256
 # The value of the attribute that the files of /x share in one block, as
 # replay.py knows it.
 SHARED_VALUE = (b"shared " * 40)[:200]
@@ -968,6 +979,47 @@ def run_rename_case(name, work, kernel, patient):
         print("  %s: mounted read-only" % image)
 
 
+def room(name, changes, jobs, kills):
+    """The most MiB that the directory of case `name` takes. A case of a load
+    has its volume as it was before the load and after it, one more for what a
+    failure keeps, and for each of the replay's `jobs` processes one, beside
+    those a guest mounts at once when each cut is mounted. A case of volumes
+    kept beside this script has two of each."""
+    if name in RENAMES:
+        return 2 * VOLUME_MIB * len(STOPPED + DAMAGED) + LOG_MIB
+    if name in IMAGES:
+        return 2 * VOLUME_MIB + LOG_MIB
+    _, own, always = CASES[name]
+    each = 1 + (replay.MOUNTS if (kills or always) == "every" else 0)
+    return dict(dict(SHAPE, **own), **changes)["mib"] * (3 + jobs * each) + LOG_MIB
+
+
+def free():
+    """The MiB that may still be written in replay.py's MEMORY: what its file
+    system has left, or what the host's memory has, when that is less."""
+    left = os.statvfs(replay.MEMORY)
+    with open("/proc/meminfo") as f:
+        available = int(re.search(r"^MemAvailable:\s+(\d+) kB$", f.read(), re.M).group(1))
+    return min(left.f_bavail * left.f_frsize >> 20, available >> 10)
+
+
+def keep_work(name, work, scratch):
+    """Move `work`, the directory of case `name`, to a directory of `scratch`
+    and print its name there; the volumes of the replay's processes, which one
+    that was stopped leaves, go. A directory that `scratch` has no room for
+    stays where it is."""
+    kept = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
+    try:
+        shutil.copytree(work, kept, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("cut.*.img", "mount.*.img"))
+        shutil.rmtree(work)
+    except OSError as why:
+        print("ext2cut: %s: cannot move %s: %s" % (name, work, why))
+        shutil.rmtree(kept, ignore_errors=True)
+        kept = work
+    print("ext2cut: %s: kept %s" % (name, kept), flush=True)
+
+
 def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -1027,9 +1079,18 @@ def main(argv):
                 return 1
     scratch = os.environ.get("TMPDIR") or os.path.join(REPO, "build/tmp")
     os.makedirs(scratch, exist_ok=True)
+    memory = os.path.isdir(replay.MEMORY)
     status = 0
     for name in args:
-        work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
+        if memory and free() < room(name, changes, jobs, kills):
+            print("ext2cut: %s: fail: %s has room for %d MiB and the case may take %d"
+                  % (name, replay.MEMORY, free(), room(name, changes, jobs, kills)), flush=True)
+            status = 1
+            continue
+        # A name that `stems` of tools/flow/lib.sh finds, so that the sweep
+        # removes what a killed run leaves.
+        work = tempfile.mkdtemp(prefix="rach2-ext2cut.",
+                                dir=replay.MEMORY if memory else scratch)
         try:
             built = kernel or os.path.join(REPO, ARCHES[RENAMES.get(name, arch)][0],
                                            "rach2/kernel")
@@ -1040,15 +1101,15 @@ def main(argv):
             else:
                 run_case(name, work, built, seed, patient, more, changes, jobs, kills, arch)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
-            print("ext2cut: %s: kept %s" % (name, work))
+            keep_work(name, work, scratch)
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)
             status = 1
             continue
         except BaseException:
-            print("ext2cut: %s: kept %s" % (name, work), flush=True)
+            keep_work(name, work, scratch)
             raise
         if keep:
-            print("ext2cut: %s: kept %s" % (name, work))
+            keep_work(name, work, scratch)
         else:
             shutil.rmtree(work)
         print("ext2cut: %s: pass" % name, flush=True)

@@ -58,9 +58,11 @@ volume that a cut leaves and that passes is then mounted writable by KERNEL,
 with the root ROOT, in QEMU, so that the kernel's check repairs it, MOUNTS
 volumes to a boot (`Mounter`), and judged again: e2fsck -fn may then find
 what a stop may leave but no link count other than the names, and the mount
-must be writable and end in an unmount. A guest that says nothing for SILENCE
-seconds fails the cuts it mounts, unless `--patient` leaves the end of a
-stuck guest to whoever runs the script.
+must be writable and end in an unmount. Each of these volumes is copied whole
+over a file of DIR, which a disk would write every time, so DIR must then be
+in MEMORY where the host has it: copy a directory that check.py kept there
+first. A guest that says nothing for SILENCE seconds fails the cuts it mounts,
+unless `--patient` leaves the end of a stuck guest to whoever runs the script.
 
 Usage: python3 -I replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]
            [--mount KERNEL ROOT QEMU] [--patient] DIR
@@ -131,6 +133,8 @@ SUBSETS = 2
 # volumes it mounts fail, as check.py's machines do, or None under `--patient`.
 MOUNTS = 8
 SILENCE = 300
+# The file system in the host's memory in which check.py works, on Linux.
+MEMORY = "/dev/shm"
 
 
 # The directories that `moves` of load.c makes, beside those of its things,
@@ -1593,6 +1597,11 @@ def main(argv):
         print("usage: replay.py [--seed S] [--jobs N] [--most M] [--kills | --every]\n"
               "                 [--mount KERNEL ROOT QEMU] [--patient] DIR", file=sys.stderr)
         return 2
+    if (how and os.path.isdir(MEMORY) and
+            os.stat(args[0]).st_dev != os.stat(MEMORY).st_dev):
+        print("replay: fail: --mount writes a volume for each cut: copy %s to %s first"
+              % (args[0], MEMORY))
+        return 1
     run = Run(args[0], seed)
     entries = run.entries
     writes = sum(1 for e in entries if not e.flush)
@@ -1645,9 +1654,8 @@ def main(argv):
             print("replay:   %s" % line)
     c, f, kept, faults = failed[0]
     first = faults[0]
-    kept_at = os.path.join(run.work, "cut-%d.img" % c)
-    keep_cut(run, c, f, kept, kept_at)
-    print("replay: the first failed cut's volume is kept: %s" % kept_at)
+    keep_cut(run, c, f, kept, os.path.join(run.work, "cut-%d.img" % c))
+    print("replay: the first failed cut's volume is kept beside its log: cut-%d.img" % c)
     if first.startswith("after the mount's repair: "):
         print("replay: fail: %s%d of %d cuts, the first at entry %d: %s"
               % ("at least " if len(failed) >= most else "", len(failed), len(cuts), c, first))

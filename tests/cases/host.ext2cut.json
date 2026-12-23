@@ -21,7 +21,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -48,7 +48,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -75,7 +75,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -102,7 +102,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -129,7 +129,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -156,7 +156,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -183,7 +183,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -210,7 +210,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -237,7 +237,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -264,7 +264,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -291,7 +291,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3221225472, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 6106906624, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -318,7 +318,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -345,7 +345,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -372,7 +372,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -399,7 +399,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -426,7 +426,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1207959552, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -453,7 +453,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2415919104, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -480,7 +480,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2415919104, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -507,7 +507,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -534,7 +534,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 10800000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 10800000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -561,7 +561,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -588,7 +588,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
