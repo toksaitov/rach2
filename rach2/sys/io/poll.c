@@ -267,34 +267,6 @@ static void poll_woken_clear(void)
     (void)arch_atomic_xchg((volatile unsigned int *)&current_proc->poll_woken, 0);
 }
 
-/**
- * Whether a signal ends the wait: 0 without the big lock
- * while the thread's signal-work flag (`sig_woken`) is clear, as Linux's
- * signal_pending tests TIF_SIGPENDING alone (include/linux/sched/signal.h:
- * 379-382, 404-416), and otherwise `signal_pending` under the big lock, which
- * the signal state needs and a poll, ppoll or epoll wait, which run without
- * it, takes for the question. A post sets the flag, then a full barrier, then
- * reads the sleeper's state (`sig_wake`), which the wait sets before its
- * second check.
- */
-static int poll_signal_pending(void)
-{
-    int big, pending;
-
-    if (!*(volatile uint32_t *)&current_proc->sig_woken) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
 /** Whether time since boot, as `clock_gettime` reads it, has reached the
  * end of `d`. */
 static int end_reached(const struct poll_deadline *d)
@@ -475,7 +447,7 @@ int poll_wait(poll_scan_fn scan, void *ctx, uint32_t n, struct poll_deadline *d,
             rc = ready;
             break;
         }
-        if (poll_signal_pending()) {
+        if (signal_pending()) {
             rc = -EINTR;
             break;
         }
@@ -536,7 +508,7 @@ int poll_wait_queue(struct wait_queue *wq, int (*ready)(void *ctx), void *ctx,
             rc = 1;
             break;
         }
-        if (poll_signal_pending()) {
+        if (signal_pending()) {
             rc = -EINTR;
             break;
         }

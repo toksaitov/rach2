@@ -1024,9 +1024,12 @@ struct process {
      * last_switch_count and last_switch_time. */
     unsigned long last_switch_count;
     uint64_t last_switch_time;
-    /* Signal work assigned to this thread, like Linux's TIF_SIGPENDING.
-     * A post marks only the chosen thread; only that thread recomputes it
-     * after changing its mask or taking signals. */
+    /* The mark of signal work for this thread, as Linux's TIF_SIGPENDING:
+     * set, under `sig_lock`, whenever a signal it does not block, a stop or a
+     * freeze waits for it. A post marks only the thread it chose; only the
+     * thread itself clears the mark, when it changes its mask, takes signals
+     * or ends a stop (`signal_recalc`). A wait reads it without a lock
+     * (`signal_pending`). */
     uint32_t sig_woken;
     /* With `wakeup_tick` counted to an absolute time of real time, the
      * clock's step count it was counted at (`rtc_step_count`), else 0: a
@@ -2210,12 +2213,21 @@ int proc_child_signal(process_t *child, const process_t *parent);
  * is neither blocked nor ignored: one that is caught, or whose default
  * action terminates or stops the process; or a stop its tracer asked for
  * with PTRACE_INTERRUPT. Blocking system call loops call it so that the
- * signal or stop is acted on. It discards the ignored signals it finds, so it
- * takes timerfd's `timer_lock` and the signal state's lock: the caller has no
- * region of `signal_state_lock` open and holds no lock that comes after
- * `timer_lock`. Defined in syscall_proc.c.
+ * signal or stop is acted on. It reads only the thread's mark (`sig_woken`)
+ * and answers 0 while that is clear, with any lock held. For a marked thread
+ * it discards the ignored signals it finds, so it takes timerfd's `timer_lock`
+ * and the signal state's lock: the caller has no region of `signal_state_lock`
+ * open and holds no lock that comes after `timer_lock`, and needs no big lock.
+ * It does not sleep. Defined in syscall_proc.c.
  */
 int signal_pending(void);
+
+/** Set or clear the current thread's mark of signal work (`sig_woken`) by
+ * what waits for it: a signal it does not block, pending for it or for its
+ * process, or a stop or a freeze to take, as Linux's recalc_sigpending. A
+ * thread that slept in a stop calls it once it runs again, since a signal
+ * sent meanwhile passed it over. */
+void signal_recalc(void);
 
 /** Open a region of the signal state's lock, `sig_lock`, with interrupts
  * off, for a reader or writer of the signal sets, masks, dispositions or
@@ -2244,16 +2256,15 @@ void deliver_signals(struct isr_params *tf);
 
 /**
  * Nonzero when a return to user mode through `tf` has work for
- * `deliver_signals`: a signal deliverable or a stop to take, the thread's
- * signal flag set (`sig_woken`), a call to restart, a mask to put back, a
- * seized thread's first stop or a stop its tracer asked for (PT_START,
- * PT_INTERRUPT). A tracer alone is no work: its
- * system call stops are the dispatcher's. `isr_leave` asks it for an entry
- * that ran without the big lock, and takes the lock only for this work, as
- * Linux's exit to user mode acts only on its work flags. Read with
- * interrupts off, without the lock: a signal posted after the read is acted
- * on at the thread's next entry, as one posted while it runs user code is.
- * Defined in syscall_proc.c.
+ * `deliver_signals`: the thread's signal flag set (`sig_woken`), which a
+ * signal to deliver and a stop to take set, a call to restart, a mask to put
+ * back, a seized thread's first stop or a stop its tracer asked for (PT_START,
+ * PT_INTERRUPT). A tracer alone is no work: its system call stops are the
+ * dispatcher's. `isr_leave` asks it for an entry that ran without the big
+ * lock, and takes the lock only for this work, as Linux's exit to user mode
+ * acts only on its work flags. Read with interrupts off and no lock: a signal
+ * posted after the read interrupts the processor (`sig_wake`), and is acted
+ * on at that interrupt's return. Defined in syscall_proc.c.
  */
 int signal_return_work(const struct isr_params *tf);
 

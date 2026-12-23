@@ -10,7 +10,7 @@
 /* The kinds of wait: one a signal ends, one it does not, one it does not
  * that /proc counts as idle rather than blocked, one whose caller's
  * condition must accept SIGKILL, which the hung-task detector skips, and
- * one the signal-work flag alone ends, for a caller without the big lock. */
+ * one the signal-work flag alone ends, a halted vCPU's. */
 #define WQ_SIGNAL   0
 #define WQ_NOSIGNAL 1
 #define WQ_IDLE     2
@@ -317,13 +317,15 @@ struct wq_wait_stats {
 
 /**
  * The wait behind `wq_wait_event`, `wq_wait_event_as`, `wq_wait_event_nointr`,
- * `wq_wait_event_killable`, `wq_wait_event_idle` and `wq_wait_event_sigflag`,
- * and with a NULL `wq` behind `wq_wait_self`, whose waker reads no queue:
- * a pending signal ends a wait of kind WQ_SIGNAL, the signal-work flag one
- * of kind WQ_SIGFLAG, a sleeper of kind WQ_NOSIGNAL or WQ_KILLABLE is
- * marked uninterruptible, and one of WQ_KILLABLE killable too. `name` is
- * the wait's name for /proc/PID/wchan, stored before each block.
- * `stats` supplies the outputs of `wq_wait_event_sigflag_counted`, or NULL.
+ * `wq_wait_event_killable`, `wq_wait_event_idle` and
+ * `wq_wait_event_sigflag_counted`, and with a NULL `wq` behind
+ * `wq_wait_self`, whose waker reads no queue: a pending signal ends a wait of
+ * kind WQ_SIGNAL (`signal_pending`, which goes back to sleep for one the
+ * process ignores), the signal-work flag one of kind WQ_SIGFLAG, a sleeper of
+ * kind WQ_NOSIGNAL or WQ_KILLABLE is marked uninterruptible, and one of
+ * WQ_KILLABLE killable too. `name` is the wait's name for /proc/PID/wchan,
+ * stored before each block. `stats` supplies the outputs of
+ * `wq_wait_event_sigflag_counted`, or NULL.
  *
  * The process files itself on the queue and is marked BLOCKED, under the
  * queue's lock, and passes a full barrier before it tests the condition and
@@ -693,54 +695,19 @@ uint32_t wq_wakes(const wait_queue_t *wq, uint32_t kinds)
     return sum;
 }
 
-/**
- * The wait a signal ends, `wq_wait_event`'s, named `name`. `signal_pending`
- * reads and changes the signal state under the big lock, so a caller that
- * runs without it sleeps until the signal-work flag is set (WQ_SIGFLAG),
- * as Linux's wait tests TIF_SIGPENDING (include/linux/sched/signal.h:404 in
- * 6.12), and then judges the flag under the big lock, as Linux dequeues
- * under `sighand->siglock` (kernel/signal.c:632). An ignored signal is
- * discarded there and the flag cleared, and the wait sleeps again, with the
- * caller's deadline armed again, since the signal's wake cleared it. No
- * spinlock is held at a wait, so the big lock may be taken here.
- */
-static int wq_wait_signal(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
-{
-    uint64_t deadline;
-    int rc, pending;
-
-    if (!current_proc || bkl_held()) {
-        return wq_wait_on(wq, cond, arg, WQ_SIGNAL, name, NULL);
-    }
-    deadline = current_proc->wakeup_tick;
-    for (;;) {
-        rc = wq_wait_on(wq, cond, arg, WQ_SIGFLAG, name, NULL);
-        if (rc != -EINTR) {
-            return rc;
-        }
-        bkl_enter();
-        pending = signal_pending();
-        bkl_exit();
-        if (pending) {
-            return -EINTR;
-        }
-        current_proc->wakeup_tick = deadline;
-    }
-}
-
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
-    return wq ? wq_wait_signal(wq, cond, arg, "wq_wait_event") : -EINVAL;
+    return wq_wait(wq, cond, arg, WQ_SIGNAL, "wq_wait_event", NULL);
 }
 
 int wq_wait_event_as(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
 {
-    return wq ? wq_wait_signal(wq, cond, arg, name) : -EINVAL;
+    return wq_wait(wq, cond, arg, WQ_SIGNAL, name, NULL);
 }
 
 int wq_wait_self(wq_cond_fn cond, void *arg, const char *name)
 {
-    return wq_wait_signal(NULL, cond, arg, name);
+    return wq_wait_on(NULL, cond, arg, WQ_SIGNAL, name, NULL);
 }
 
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
@@ -756,11 +723,6 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
 int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     return wq_wait(wq, cond, arg, WQ_IDLE, "wq_wait_event_idle", NULL);
-}
-
-int wq_wait_event_sigflag(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
-{
-    return wq_wait(wq, cond, arg, WQ_SIGFLAG, name, NULL);
 }
 
 int wq_wait_event_sigflag_counted(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name,

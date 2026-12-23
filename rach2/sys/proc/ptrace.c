@@ -91,7 +91,10 @@ static void ptrace_unlink_gone(process_t *self, uint32_t tpid)
  * leaves the stop without one, and the request fails with -EINVAL, as
  * Linux's do_jobctl_trap passes ptrace_stop no siginfo. A thread
  * whose tracer has gone does not stop: it is no longer traced, and gets the
- * stop's own signal back, as though the tracer had resumed it with that.
+ * stop's own signal back, as though the tracer had resumed it with that. A
+ * signal sent during the stop marks no stopped thread (`sig_wants`), so the
+ * thread looks for one at the stop's end (`signal_recalc`), as Linux 6.18.67's
+ * ptrace_stop does (kernel/signal.c:2578-2583).
  *
  * The caller may hold the big lock or not. Without it the stop takes only
  * the signal state's lock and those the tracer's notice takes, as Linux's
@@ -168,6 +171,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
             sig = self->ptrace_status == 0 ? self->ptrace_signo : 0;
             self->ptrace_status = 0;
             self->state = PROC_RUNNING;
+            signal_recalc();
             signal_state_unlock(flags);
             break;
         }

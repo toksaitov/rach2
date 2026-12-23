@@ -406,25 +406,8 @@ void mutex_unlock(struct mutex *m)
     wq_wake_first(&m->wq, mutex_grant, m);
 }
 
-/** Judge a signal-work flag with no mutex held, under the big lock that
- * signal_pending needs while it removes ignored signals from the queues. */
-static int mutex_signal_pending(void)
-{
-    int big = !bkl_held();
-    int pending;
-
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
-/** A wait the signal-work flag ends may have been handed `m` before it left
- * the queue, and then holds it whatever the signal. */
+/** A wait a signal ends may have been handed `m` before it left the queue,
+ * and then holds it whatever the signal. */
 int mutex_lock_interruptible(struct mutex *m)
 {
     struct mutex_wait w;
@@ -434,17 +417,12 @@ int mutex_lock_interruptible(struct mutex *m)
         return 0;
     }
     mutex_wait_init(&w, m, 0);
-    for (;;) {
-        if (wq_wait_event_sigflag(&m->wq, mutex_wait_cond, &w, "mutex_lock_interruptible") == 0 ||
-            mutex_mine(m)) {
-            return 0;
-        }
-        DEP_RELEASE(&m->dep);
-        if (mutex_signal_pending()) {
-            return -EINTR;
-        }
-        DEP_ACQUIRE(&m->dep);
+    if (wq_wait_event_as(&m->wq, mutex_wait_cond, &w, "mutex_lock_interruptible") == 0 ||
+        mutex_mine(m)) {
+        return 0;
     }
+    DEP_RELEASE(&m->dep);
+    return -EINTR;
 }
 
 /** The wait's condition is true at SIGKILL as well; the caller holds `m`

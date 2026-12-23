@@ -1509,36 +1509,15 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
     return sec * 1000000000ll + nsec;
 }
 
-/** Judge a sleeper's signal-work flag (`sig_woken`) under the big lock:
- * `signal_pending` drops an ignored signal, and the drop of a POSIX timer's
- * takes `timer_lock` under `sig_lock` (`ptimer_rearm`), which only a holder
- * of the big lock may do, since a timer's post takes the two the other way
- * round (`ptimer_post_due`). The caller holds no spinlock. */
-static int sleep_signal_pending(void)
-{
-    int big = !bkl_held();
-    int pending;
-
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
 /**
  * Block until the tick `target`, or until a signal the process acts on.
  *
  * Marks the process PROC_BLOCKED on its wakeup_tick and yields; its timer,
  * which the switch away starts (`proc_timer_update`), wakes it at the deadline.
- * The process is marked blocked before the deadline and the signal-work flag
- * are tested, with interrupts off, so neither a signal nor the deadline's tick
- * can come between the test and the block unseen; the halt after a yield that
- * ran nothing is masked for the same reason. Only a sleep that finds the flag
- * set takes the big lock, awake, to judge it (`sleep_signal_pending`).
+ * The process is marked blocked before the deadline and the signal are tested,
+ * with interrupts off, so neither a signal nor the deadline's tick can come
+ * between the test and the block unseen; the halt after a yield that ran
+ * nothing is masked for the same reason.
  *
  * Once the deadline tick has come the sleep is over, and the call returns 0
  * whether or not a signal is pending. A signal the process acts on, found
@@ -1588,15 +1567,12 @@ static int32_t sleep_until(uint64_t target, int rem, const char *wchan)
             kirq_restore(flags);
             break;
         }
-        if (*(volatile uint32_t *)&current_proc->sig_woken) {
+        if (signal_pending()) {
             int64_t end = current_proc->wakeup_ns;
 
             current_proc->wakeup_tick = 0;
             current_proc->state = PROC_RUNNING;
             kirq_restore(flags);
-            if (!sleep_signal_pending()) {
-                continue;
-            }
             if (end != 0 && proc_wait_set(0, 0, 0, 0) == end) {
                 return 0;
             }
@@ -4439,46 +4415,39 @@ static void _syscall_handler(isr_params_t *params)
 }
 
 /**
- * Mark the file calls that every architecture's table maps to these
- * handlers (`syscall_unlock`): read, write, pread64, pwrite64, ioctl, fstat
- * and close run a descriptor's operations without the big lock only for a
- * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
- * and fstat for a socket and for most files of /proc and devices as well
- * (`fstat_unlocked`),
+ * Mark the file calls that every architecture's table maps to these handlers
+ * (`syscall_unlock`): read, write, pread64, pwrite64, ioctl, fstat and close
+ * run a descriptor's operations without the big lock only for a type that
+ * declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`), and fstat for a
+ * socket and for most files of /proc and devices as well (`fstat_unlocked`),
  * and readv and writev for a pipe end, a Unix socket or an end of a
  * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
  * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
- * file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
- * newfstatat and statx stat a path the name cache finishes or a descriptor
- * fstat admits (`stat_at_unlocked`), and
- * open and openat make a read-only descriptor of such a file
- * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
- * name cache finishes (`access_unlocked`), and readlink and readlinkat
- * read a link it finds (`readlink_unlocked`), each taking the big lock for
- * anything else; poll, ppoll,
- * select and pselect6 scan their descriptors the same way and sleep without
- * it, taking it for the signal state when the thread is marked for a signal
- * or the call's mask blocks one that waits for another thread
- * (`poll_signal_pending`, `poll_mask_change`); flock and
- * fcntl's lock commands take the advisory locks' own lock (fs/lock.c), and
- * the big lock only for a file keyed by its node (`fd_locks_by_node`), and
- * fcntl takes it for the commands `fcntl_big` names; lseek and _llseek
- * take it for a descriptor `seek_unlocked` does not admit; write,
- * pwrite64 and writev write a regular file of a type that sets
- * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and
- * ftruncate, fallocate, fsync and fdatasync run without it for such a file
- * alone (`fd_change_lock`); splice between two pipes and tee need only the
- * pipes' locks, and splice takes the big lock for any other pair
- * (`splice_file`); mkdir, rmdir, unlink, symlink, link, rename and their
- * forms with a descriptor, and an open that makes its file, take it only for
- * a name whose directory the walk without it does not find or that is on a
- * type without `file_locked` (`name_walk`). Every
- * other step those calls make takes the locks of what it touches; the
- * user-memory copies take the big lock until address spaces have locks of
- * their own. The forms of an architecture's own, i686's split offsets and
- * the i386 calls of x86-64, are marked as its tables are filled
- * (`arch_syscall_init`, `ia32_syscall_init`).
+ * file or directory of a type that sets `reads_unlocked` (`file_vfs_unlocked`);
+ * getdents64 lists such a directory, fstatat, newfstatat and statx stat a path
+ * the name cache finishes or a descriptor fstat admits (`stat_at_unlocked`),
+ * and open and openat make a read-only descriptor of such a file
+ * (`open_unlocked`), and access, faccessat and faccessat2 check a path the name
+ * cache finishes (`access_unlocked`), and readlink and readlinkat read a link
+ * it finds (`readlink_unlocked`), each taking the big lock for anything else;
+ * poll, ppoll, select and pselect6 scan their descriptors the same way and
+ * sleep without it; flock and fcntl's lock commands take the advisory locks'
+ * own lock (fs/lock.c), and the big lock only for a file keyed by its node
+ * (`fd_locks_by_node`), and fcntl takes it for the commands `fcntl_big` names;
+ * lseek and _llseek take it for a descriptor `seek_unlocked` does not admit;
+ * write, pwrite64 and writev write a regular file of a type that sets
+ * `writes_unlocked` without it (`file_vfs_writes_unlocked`), and ftruncate,
+ * fallocate, fsync and fdatasync run without it for such a file alone
+ * (`fd_change_lock`); splice between two pipes and tee need only the pipes'
+ * locks, and splice takes the big lock for any other pair (`splice_file`);
+ * mkdir, rmdir, unlink, symlink, link, rename and their forms with a
+ * descriptor, and an open that makes its file, take it only for a name whose
+ * directory the walk without it does not find or that is on a type without
+ * `file_locked` (`name_walk`). Every other step those calls make takes the
+ * locks of what it touches; the user-memory copies take the big lock until
+ * address spaces have locks of their own. The forms of an architecture's own,
+ * i686's split offsets and the i386 calls of x86-64, are marked as its tables
+ * are filled (`arch_syscall_init`, `ia32_syscall_init`).
  */
 static void unlock_file_calls(void)
 {

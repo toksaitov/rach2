@@ -594,13 +594,11 @@ void smp_kick(int cpu)
     kicked = cpu;
 }
 
-/** A signal the row posts: `run_signal` calls this only once the
- * caller's signal-work flag is set, and only under the big lock, which
- * the signal code needs. */
+/** A signal the row posts, which the kernel's looks for only once the
+ * caller is marked for signal work (`sig_woken`). */
 int signal_pending(void)
 {
-    CHECK(bkl_depth > 0, "signal_pending runs under the big lock");
-    return sig_pending;
+    return current_proc->sig_woken && sig_pending;
 }
 
 /* The run loop's switch at a slice's end, which a row asks for by setting

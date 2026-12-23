@@ -1457,23 +1457,6 @@ static int timed_ready(void *arg)
     return t->cond(t->arg) || (t->timed && tick_count() >= t->deadline);
 }
 
-/** Test the signal-work flag's pending signal under the big lock, which
- * protects signal_pending's queue changes, with no socket lock held. */
-static int unix_signal_pending(void)
-{
-    int big = !bkl_held();
-    int pending;
-
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
 /**
  * Wait on `wq` until `cond(arg)`, a signal, or the end of the time left to
  * the socket call, `*timeo`, which `timeo_of` took at the call's start, and
@@ -1489,12 +1472,6 @@ static int unix_signal_pending(void)
  * when it has a limit, and lets the dispatcher restart it when it has none,
  * as Linux's sock_intr_errno gives -ERESTARTSYS only for a wait with no
  * limit (include/net/sock.h:2542-2545).
- *
- * The wait tests only the signal-work flag, as Linux tests TIF_SIGPENDING;
- * signal_pending runs after it under the big lock, since it changes the
- * signal queues (unix_signal_pending). The deadline is armed again before
- * each retry, since the signal's wake cleared it (sched_wake_signal) and
- * the signal may have gone to a sibling thread.
  */
 static int unix_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, uint64_t *timeo)
 {
@@ -1512,13 +1489,9 @@ static int unix_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, uint64_t *tim
     if (t.timed) {
         /* the tick under way is partial, so the wait ends a tick later */
         t.deadline = tick_count() + *timeo + 1u;
+        current_proc->wakeup_tick = t.deadline;
     }
-    do {
-        if (t.timed) {
-            current_proc->wakeup_tick = t.deadline;
-        }
-        rc = wq_wait_event_sigflag(wq, timed_ready, &t, "unix_wait");
-    } while (rc == -EINTR && !unix_signal_pending());
+    rc = wq_wait_event_as(wq, timed_ready, &t, "unix_wait");
     if (t.timed) {
         current_proc->wakeup_tick = 0;
         now = tick_count();
