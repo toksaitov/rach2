@@ -3,7 +3,7 @@
 # run.sh: the starts of six programs, in an order that is always the same, so
 # that two kernels compare.
 #
-# Usage: run.sh first|cold|warm|counting [PROGRAM...]
+# Usage: run.sh first|cold|warm|counting|unwatched [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
@@ -18,7 +18,10 @@
 # restart, before anything else has read their files. `warm` starts each once
 # without a count and then three times. `counting` starts each eight times,
 # with and without the profile and the samples of the waits in turn, to show
-# what these cost. `install` has Steam's updater install its last update once
+# what these cost. `unwatched` starts each four times, once without a count,
+# then with the profile alone, with the samples too, and with the profile
+# alone, to show what the samples add to each part of the kernel's time, also
+# on Linux. `install` has Steam's updater install its last update once
 # more, from the packages that it keeps (install.py). `copies` starts Steam
 # three times as it is and three times with the copies of its container's
 # files, which a start removes and makes anew, removed before it, in turn.
@@ -63,7 +66,11 @@ one()
     firefox) python3 start.py "$@" -n -t 'Firefox' "$tag" firefox ;;
     chromium) python3 start.py "$@" -n -t 'chromium$' "$tag" chromium ;;
     code) python3 start.py "$@" -n -s 8 "$tag" code ;;
-    steam) python3 start.py "$@" -u -w 600 -s 8 -t 'Sign in' "$tag" steam ;;
+    steam)
+        # The follow-up reads the counts each 0.1 s, so it goes with the samples.
+        case " $* " in *" -x "*) set -- "$@" -u ;; esac
+        python3 start.py "$@" -w 600 -s 8 -t 'Sign in' "$tag" steam
+        ;;
     idea) python3 start.py "$@" -n -w 120 "$tag" idea ;;
     blender) python3 start.py "$@" -n -s 8 "$tag" blender ;;
     *) echo "start: no program $program" >&2; exit 2 ;;
@@ -73,7 +80,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | install | copies | memory | same | without-* | ahead-*) ;;
+first | cold | warm | counting | unwatched | install | copies | memory | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -251,6 +258,12 @@ for program in ${*:-$PROGRAMS}; do
     warm)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-warm$i" "$program" -k -x; done
+        ;;
+    unwatched)
+        one "$program-again" "$program"
+        one "$program-unwatched1" "$program" -k
+        one "$program-watched1" "$program" -k -x
+        one "$program-unwatched2" "$program" -k
         ;;
     counting)
         one "$program-again" "$program"

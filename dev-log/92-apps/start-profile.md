@@ -15,6 +15,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh disarm` | puts the boot menu back, and the whole boot partition after a KERNEL |
 | `sh run.sh warm` | starts each once without a count, then three times |
 | `sh run.sh counting firefox code` | eight starts each, with and without the counting in turn |
+| `sh run.sh unwatched steam` | four starts, the last three with the profile alone, with the samples of the waits too, and with the profile alone |
 | `sh run.sh same` | starts Firefox and Chromium four times each, every time from one copy of their profiles, which the first run keeps in `profiles/`, so that two kernels compare although a profile is used between them |
 | `sh run.sh install` | has Steam's updater install its last update again from the packages it keeps |
 | `sh run.sh copies` | starts Steam with and without its container's old copy, in turn |
@@ -209,8 +210,35 @@ On the same system, by turns with neither the samples of `waits.c` nor the profi
 | Firefox | 2.78, 2.73 | 2.90, 2.86 | 0.12 |
 | Chromium | 1.76, 1.71 | 1.81, 1.71 | 0.02 |
 
-* The other tables of warm starts have both in them, Linux's too, where `waits.c` ran beside `kprof` and nobody measured what the two cost. So these differences cannot be taken off the gap to Linux.
+* The other tables of warm starts have both in them, Linux's too, where `waits.c` ran beside `kprof`. What the samples cost on both systems is in the next section; what the profile costs on Linux nobody measured.
 * Over the whole block, 450 s with 25 starts and their pauses, the timer's handler passed its locked part 1,334 times a second and all its parts took 21.9 s, 4.9% of a processor: `load` 11.1 s, 18.6 us a time, `usb` 2.9 s and `wake` 1.6 s.
+
+### Steam on both systems without the samples
+
+`waits.c` opens three files of `/proc` for each thread it looks at, some 33,000 in one start of Steam, and every one is kernel time that the profile counts. So Steam started on f35a12855 and on Linux 6.18.67 without a count, with the profile alone, with the samples too, and with the profile alone again, each four in one boot. Kernel time in seconds over all processors:
+
+| | Rach2 | Linux | Rach2 more | The samples, Rach2 | The samples, Linux |
+|---|---:|---:|---:|---:|---:|
+| open, stat, access, close | 2.44, 2.10 | 1.12, 1.04 | 1.19 | 0.95 | 0.30 |
+| rename, unlink, make a name | 0.72, 0.70 | 0.14, 0.14 | 0.57 | -0.06 | 0.01 |
+| page faults | 1.15, 1.17 | 0.86, 0.93 | 0.27 | 0.08 | 0.02 |
+| read, write, `fstat` | 0.36, 0.33 | 0.14, 0.16 | 0.20 | 0.51 | 0.16 |
+| poll, epoll, select | 0.28, 0.26 | 0.11, 0.13 | 0.15 | 0.00 | 0.01 |
+| sockets | 0.25, 0.18 | 0.08, 0.05 | 0.15 | 0.05 | 0.00 |
+| fsync | 0.12, 0.12 | 0, 0 | 0.12 | 0.02 | 0 |
+| mounts | 0.08, 0.08 | 0, 0 | 0.08 | 0.03 | 0 |
+| fork, exec, exit | 0.28, 0.26 | 0.20, 0.20 | 0.07 | 0.03 | 0.00 |
+| futex | 0.10, 0.12 | 0.05, 0.04 | 0.07 | 0.04 | 0.03 |
+| mmap, mprotect, munmap, madvise | 0.25, 0.23 | 0.18, 0.26 | 0.02 | 0.06 | 0.01 |
+| other calls | 0.65, 0.70 | 0.65, 0.71 | 0.00 | 0.12 | 0.16 |
+| all | 6.92, 6.40 | 4.16, 3.82 | 2.67 | 1.85 | 0.41 |
+| the drawn window | 9.80, 9.88 | 7.40, 7.28 | 2.50 | 0.53 | 0.15 |
+
+* "The samples" is the start with them less the mean of the two without. The gap of the sums with the samples in them, 4.8 s, is 2.1 s too wide.
+* Names, in the first two rows, are two thirds of the gap.
+* The waits for the big lock are 0.60 and 0.45 s in all without the samples and 1.11 s with them.
+* On Linux 0.52 to 0.56 s of the other calls are samples whose call `kprof` could not name, most of them in the entry code. They belong to all the rows.
+* The sums hold the ioctls, the kernel's threads and the interrupts too. Rach2's profile hangs on the timer's interrupt and does not see it, so interrupts do not compare.
 
 ### Steam's window under load
 
