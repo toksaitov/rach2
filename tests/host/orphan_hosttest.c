@@ -56,6 +56,30 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+/** The table's list lock, which nothing contends in the model. */
+uint32_t tasklist_read_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `tasklist_read_lock` took nothing. */
+void tasklist_read_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The record of the group `pgid` after `after` in the table, or its first
+ * for NULL. */
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = after ? after->next : proc_list;
+
+    while (p && p->pgid != pgid) {
+        p = p->next;
+    }
+    return p;
+}
+
 /** The terminal's group signal: record `signo` and its group. */
 void tty_signal_group(int pgid, uint64_t serial, int signo)
 {

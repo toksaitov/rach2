@@ -704,7 +704,8 @@ static void memory_attach(struct cgroup *from, struct cgroup *to, struct process
     struct process *p;
 
     (void)from;
-    for (p = thread->tg->threads; p; p = p->group_link.next) {
+    tgroup_for_each(p, thread->tg)
+    {
         if (cgroup_member(p) == to) {
             p->memcg = rec_of(to);
         }

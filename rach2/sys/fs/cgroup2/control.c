@@ -64,7 +64,8 @@ static struct process *live_thread(const struct process *p)
 {
     struct process *t;
 
-    for (t = p->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, p->tg)
+    {
         if (cgroup_live(t)) {
             return t;
         }
@@ -217,7 +218,8 @@ static int may_manage(const struct process *target)
     if (proc_privileged(current_proc)) {
         return 1;
     }
-    for (t = target->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, target->tg)
+    {
         if (cgroup_live(t) && uid != t->ruid && uid != t->suid) {
             return 0;
         }

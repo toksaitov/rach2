@@ -52,7 +52,8 @@ static long live_threads(const struct process *thread)
     const struct process *t;
     long n = 0;
 
-    for (t = thread->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, thread->tg)
+    {
         n += cgroup_live(t) ? 1 : 0;
     }
     return n;

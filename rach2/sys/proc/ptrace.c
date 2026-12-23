@@ -350,8 +350,9 @@ void ptrace_group_change(struct tgroup *tg)
 {
     process_t *t;
 
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == tg && (t->ptrace & (PT_TRACED | PT_SEIZED)) == (PT_TRACED | PT_SEIZED)) {
+    tgroup_for_each(t, tg)
+    {
+        if ((t->ptrace & (PT_TRACED | PT_SEIZED)) == (PT_TRACED | PT_SEIZED)) {
             ptrace_restop(t);
         }
     }

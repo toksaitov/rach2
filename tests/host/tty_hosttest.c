@@ -273,6 +273,43 @@ void signal_post_multi(process_t *p, int signo, const struct k_siginfo *info)
     signal_post(p, signo);
 }
 
+/** The record of the thread `pid` in the table, or NULL. */
+process_t *get_process(uint32_t pid)
+{
+    process_t *p;
+
+    for (p = proc_list; p; p = p->next) {
+        if (p->pid == pid && p->state != PROC_UNUSED) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+/** The table's list lock, which nothing contends in the model. */
+uint32_t tasklist_read_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `tasklist_read_lock` took nothing. */
+void tasklist_read_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** The record of the group `pgid` after `after` in the table, or its first
+ * for NULL. */
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = after ? after->next : proc_list;
+
+    while (p && p->pgid != pgid) {
+        p = p->next;
+    }
+    return p;
+}
+
 /** The terminal rows signal only live leaders. */
 process_t *signal_process_target(process_t *p)
 {
@@ -2137,6 +2174,7 @@ static void job_check(void)
     consumer.space_root = 1;
     consumer.sigacts = job_acts;
     producer.tgid = producer.pgid = 2;
+    producer_group.threads = &producer;
     producer.parent_pid = 1;
     producer.space_root = 1;
     pair.slave.sid = 1;
@@ -2166,7 +2204,7 @@ static void job_check(void)
     CHECK(tty_job_check(&pair.slave, SIGTTOU) == -EIO && signals_posted == 1,
           "a group whose parent outside it has ended is orphaned");
     clear(&parent_thread, sizeof(parent_thread));
-    producer.next = &parent_thread;
+    producer.next = producer.group_link.next = &parent_thread;
     parent_thread.pid = 7;
     parent_thread.tgid = parent_thread.pgid = 2;
     parent_thread.sid = 1;
@@ -2175,7 +2213,7 @@ static void job_check(void)
     parent_thread.state = PROC_READY;
     CHECK(tty_job_check(&pair.slave, SIGTTOU) == -EINTR && signals_posted == 2,
           "a parent whose leader exited while a thread runs keeps the group joined");
-    producer.next = NULL;
+    producer.next = producer.group_link.next = NULL;
     proc_list = NULL;
 }
 

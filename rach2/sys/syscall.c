@@ -2303,32 +2303,36 @@ long sys_getrandom(isr_params_t *params)
 int pgrp_in_session(int pgid, int sid)
 {
     const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    int found = 0;
 
-    for (p = proc_list; p; p = p->next) {
-        if ((int)p->pgid == pgid && (int)p->sid == sid) {
-            return 1;
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
+        if ((int)p->sid == sid) {
+            found = 1;
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return found;
 }
 
 /** Whether a thread, process group or session still holds the kernel PID
  * `pid`, zombies included, as Linux's find_vpid finds a number until its
  * last task detaches. A terminal's foreground group alone does not hold
- * the number in that lookup. The caller holds the big kernel lock. */
+ * the number in that lookup. */
 static int tty_pid_exists(uint32_t pid)
 {
-    const process_t *p;
+    uint32_t flags;
+    int held;
 
     if (!pid) {
         return 0;
     }
-    for (p = proc_list; p; p = p->next) {
-        if (p->pid == pid || p->tgid == pid || p->pgid == pid || p->sid == pid) {
-            return 1;
-        }
-    }
-    return 0;
+    flags = tasklist_read_lock();
+    held = get_process(pid) != NULL || proc_group_held(pid, 1, 1, NULL);
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 /** The session of a group, or of the thread whose PID is `pid` if no group
@@ -2336,20 +2340,22 @@ static int tty_pid_exists(uint32_t pid)
  * the group's lifetime of the id in `*serial` (`pgrp_serial` in process.h):
  * the group's, or the thread's process's own serial, which a group it
  * later leads takes, as Linux keeps the struct pid of that thread. Returns
- * zero when neither exists. The caller holds the big kernel lock. */
+ * zero when neither exists. */
 static uint32_t tty_pgrp_session(uint32_t pid, uint64_t *serial)
 {
-    const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    const process_t *p = proc_group_member(pid, NULL);
+    uint32_t sid;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->pgid == pid) {
-            *serial = p->pgrp_serial;
-            return p->sid;
-        }
+    if (p) {
+        *serial = p->pgrp_serial;
+    } else {
+        p = get_process(pid);
+        *serial = p ? p->tg->serial : 0;
     }
-    p = get_process(pid);
-    *serial = p ? p->tg->serial : 0;
-    return p ? p->sid : 0;
+    sid = p ? p->sid : 0;
+    tasklist_read_unlock(flags);
+    return sid;
 }
 
 /* The termios2 of TCGETS2 and the TCSETS2 family: the kernel termios, then

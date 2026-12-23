@@ -2266,7 +2266,8 @@ static const process_t *oom_thread(const process_t *p)
     if (p->mm) {
         return p;
     }
-    for (t = p->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, p->tg)
+    {
         if (t->mm) {
             return t;
         }
@@ -2590,7 +2591,8 @@ static void oom_kill(const process_t *victim, int reason)
         if (signal_process_target(p)) {
             const process_t *t;
 
-            for (t = p->tg->threads; t; t = t->group_link.next) {
+            tgroup_for_each(t, p->tg)
+            {
                 if (t->mm == mm) {
                     signal_post_multi(p, SIGKILL, &info);
                     break;

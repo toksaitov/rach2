@@ -147,7 +147,8 @@ static void cpu_attach(struct cgroup *from, struct cgroup *to, struct process *t
     struct process *t;
 
     (void)from;
-    for (t = thread->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, thread->tg)
+    {
         if (cgroup_live(t)) {
             tg_set_cgroup(t, tg);
         }

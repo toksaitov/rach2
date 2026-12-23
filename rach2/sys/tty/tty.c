@@ -94,24 +94,29 @@ void tty_init(struct tty *t, n_tty_out_fn sink, void *sink_ctx)
  * group of the lifetime `serial` is taken, as Linux walks one struct pid's
  * list, which stays empty once its group has ended. A process whose threads
  * have all ended and a kernel thread take nothing; a process's unfinished
- * forks get the signal (`signal_post_multi`). */
+ * forks get the signal (`signal_post_multi`). The list lock is held
+ * throughout, as Linux's kill_pgrp holds `tasklist_lock`. */
 void tty_signal_group(int pgid, uint64_t serial, int signo)
 {
     process_t *p;
     struct k_siginfo info;
+    uint32_t flags;
 
     if (pgid == 0) {
         return;
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
         process_t *target = signal_process_target(p);
 
-        if (target && (int)target->pgid == pgid && target->pgrp_serial == serial) {
+        if (target && target->pgrp_serial == serial) {
             signal_post_multi(target, signo, &info);
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 /**
@@ -148,13 +153,19 @@ int tty_is_background(struct tty *t, int sid, int pgid, uint64_t serial)
  * leader that has exited while its other threads run is a zombie, but the
  * process lives on and its children keep it as their parent, so any live
  * thread answers for it; every thread has the process's group and session.
+ * The caller holds the list lock.
  */
 static process_t *tty_live_process(uint32_t pid)
 {
+    const process_t *leader = get_process(pid);
     process_t *p;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->tgid == pid && p->state != PROC_ZOMBIE && p->space_root != 0) {
+    if (!leader || leader->pid != leader->tgid) {
+        return NULL;
+    }
+    tgroup_for_each(p, leader->tg)
+    {
+        if (p->state != PROC_ZOMBIE && p->space_root != 0) {
             return p;
         }
     }
@@ -170,18 +181,22 @@ static process_t *tty_live_process(uint32_t pid)
 static int tty_pgrp_orphaned(int pgid)
 {
     process_t *p, *parent;
+    uint32_t flags = tasklist_read_lock();
+    int orphaned = 1;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->state == PROC_ZOMBIE || p->space_root == 0 || (int)p->pgid != pgid ||
-            p->parent_pid <= 1) {
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
+        if (p->state == PROC_ZOMBIE || p->space_root == 0 || p->parent_pid <= 1) {
             continue;
         }
         parent = tty_live_process(p->parent_pid);
         if (parent && (int)parent->pgid != pgid && parent->sid == p->sid) {
-            return 0;
+            orphaned = 0;
+            break;
         }
     }
-    return 1;
+    tasklist_read_unlock(flags);
+    return orphaned;
 }
 
 /**
@@ -1220,15 +1235,16 @@ static void tty_hang(struct tty *t, int keep_ring)
 void tty_vhangup(struct tty *t)
 {
     process_t *p;
+    uint32_t flags;
 
     if (t->sid != 0) {
-        for (p = proc_list; p; p = p->next) {
-            if (p->state != PROC_ZOMBIE && p->space_root != 0 && (int)p->tgid == t->sid) {
-                signal_post(p, SIGHUP);
-                signal_post(p, SIGCONT);
-                break;
-            }
+        flags = tasklist_read_lock();
+        p = tty_live_process((uint32_t)t->sid);
+        if (p) {
+            signal_post(p, SIGHUP);
+            signal_post(p, SIGCONT);
         }
+        tasklist_read_unlock(flags);
     }
     tty_hang(t, 0);
 }
