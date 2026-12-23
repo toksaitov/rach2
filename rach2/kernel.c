@@ -99,6 +99,7 @@
 #include "sys/network/tcp/tcp.h"
 #include "sys/network/ip6/ip6.h"
 #include "sys/network/socket/netlink.h"
+#include "sys/network/socket/socket.h"
 #include "sys/network/wireless/wiphy.h"
 #include "sys/network/driver/ath9k/ath9k.h"
 #include "sys/lib/kint.h"
