@@ -5025,6 +5025,7 @@ static const struct vfs_ops ext2_ops = {
     admit_truncate,
     open_fsync,
     ext2_readdir,
+    0, /* iterate */
     admit_create,
     admit_unlink,
     admit_mkdir,

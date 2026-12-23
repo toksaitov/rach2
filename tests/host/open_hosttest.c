@@ -2547,6 +2547,19 @@ int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vf
     return -EIO;
 }
 
+/** Fail the row: no row lists a directory below its 4 GiB. */
+int vfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                void *arg)
+{
+    (void)mnt;
+    (void)handle;
+    (void)cursor;
+    (void)put;
+    (void)arg;
+    check(0, "unexpected directory listing");
+    return -EIO;
+}
+
 /** No row puts a file in an epoll set, so a last close has no
  * registration to take. */
 void epoll_release_file(struct open_file *ofd)

@@ -5701,6 +5701,29 @@ int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vf
     return mnt->type->ops->readdir(mount_base(mnt), handle, cursor, ent);
 }
 
+int vfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                void *arg)
+{
+    struct vfs_dirent ent;
+    int rc;
+
+    if (!vfs_mount_gone(mnt) && mnt->type->ops->iterate) {
+        return mnt->type->ops->iterate(mount_base(mnt), handle, cursor, put, arg);
+    }
+    for (;;) {
+        uint32_t next = *cursor;
+
+        rc = vfs_readdir(mnt, handle, &next, &ent);
+        if (rc <= 0) {
+            return rc;
+        }
+        if (put(arg, &ent, next)) {
+            return 0;
+        }
+        *cursor = next;
+    }
+}
+
 /**
  * Begin the change of a name that a wrapper below makes through the type of
  * `mnt`: before the type's call, `first`, and after it on a mount that sets
@@ -6823,9 +6846,9 @@ static const struct vfs_ops krffs_ops = {
     0,              /* open: the node is the handle */
     0,              /* release */
     kfs_read,    kfs_write,   kfs_truncate,
-    kfs_fsync,   kfs_readdir, kfs_create,
-    kfs_unlink,  kfs_mkdir,   kfs_rmdir,
-    kfs_rename,  0,              /* link: KRFFS has none */
+    kfs_fsync,   kfs_readdir, 0, /* iterate */
+    kfs_create,  kfs_unlink,  kfs_mkdir,
+    kfs_rmdir,   kfs_rename,  0, /* link: KRFFS has none */
     0,                           /* readlink: KRFFS has none */
     kfs_statfs,  kfs_sync,    0, /* prepare_unmount: the root is permanent */
     0,                           /* abort_unmount */
@@ -7913,6 +7936,7 @@ static const struct vfs_ops devfs_vops = {
     0,
     0,
     0,
+    0, /* iterate */
     0,
     0,
     0,
@@ -7978,6 +8002,7 @@ static const struct vfs_ops procfs_vops = {
     0,
     0,
     0,
+    0, /* iterate */
     0,
     0,
     0,
@@ -8043,6 +8068,7 @@ static const struct vfs_ops sysfs_vops = {
     0,
     0,
     0,
+    0, /* iterate */
     0,
     0,
     0,

@@ -24184,25 +24184,33 @@ static int synth_dirent_at(const struct synth_dir *sd, const struct vfs_mount *d
 #define DIRENT_COMPAT 1
 #define DIRENT_OLD    2
 
+/* The bytes that hold any one record, and those a listing collects before it
+ * copies them out (`getdents_fill`). */
+#define DIRENT_BYTES (VFS_NAME_MAX + SYNTH_DIRENT_NAME + 32)
+#define DIRENT_BATCH 4096u
+
+/* One record, aligned for the native layout. */
+union dirent_record {
+    struct linux_dirent64 native;
+    uint8_t bytes[DIRENT_BYTES];
+};
+
 /**
- * Copy the record of the directory entry `de` in `format` to `buf` of
- * `count` bytes: a native `linux_dirent64`, an i386 `linux_dirent` with
+ * Build the record of the directory entry `de` in `format` at `out`, in kernel
+ * memory with room for `count` bytes and aligned to 8: a native
+ * `linux_dirent64`, an i386 `linux_dirent` with
  * the type in its last byte, or an old readdir `old_linux_dirent`, whose
  * length field holds the name's length. `here` is the description's offset
  * at the entry and `next` the one past it; old readdir's offset field takes
  * the former and getdents' d_off the latter. Returns the record's size, or
- * -EINVAL when it does not fit, -EOVERFLOW for an inode number an i386
- * record cannot hold, or -EFAULT, with nothing written. The caller holds
- * the directory's description lock and moves its offset only after this
- * copy succeeds, so a record not copied is read again by the next call.
+ * -EINVAL when it does not fit, or -EOVERFLOW for an inode number an i386
+ * record cannot hold, with nothing written.
  */
-static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, uint64_t here,
-                       uint64_t next, int format)
+static long dirent_make(void *out, uint32_t count, const struct vfs_dirent *de, uint64_t here,
+                        uint64_t next, int format)
 {
-    union {
-        struct linux_dirent64 native;
-        uint8_t bytes[VFS_NAME_MAX + SYNTH_DIRENT_NAME + 32];
-    } rec;
+    struct linux_dirent64 *native = out;
+    uint8_t *bytes = out;
     uint32_t name_len = (uint32_t)k_strlen(de->name);
     uint32_t len, word;
     uint16_t half;
@@ -24218,26 +24226,42 @@ static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, u
     if (len > count) {
         return -EINVAL;
     }
-    k_memset(rec.bytes, 0, len);
+    k_memset(bytes, 0, len);
     if (format == DIRENT_NATIVE) {
-        rec.native.d_ino = de->ino;
-        rec.native.d_off = (int64_t)next;
-        rec.native.d_reclen = (uint16_t)len;
-        rec.native.d_type = (uint8_t)de->type;
-        k_memcpy(rec.native.d_name, de->name, name_len + 1u);
+        native->d_ino = de->ino;
+        native->d_off = (int64_t)next;
+        native->d_reclen = (uint16_t)len;
+        native->d_type = (uint8_t)de->type;
+        k_memcpy(native->d_name, de->name, name_len + 1u);
     } else {
         word = (uint32_t)de->ino;
-        k_memcpy(rec.bytes, &word, sizeof(word));
+        k_memcpy(bytes, &word, sizeof(word));
         word = (uint32_t)(format == DIRENT_OLD ? here : next);
-        k_memcpy(rec.bytes + 4, &word, sizeof(word));
+        k_memcpy(bytes + 4, &word, sizeof(word));
         half = (uint16_t)(format == DIRENT_OLD ? name_len : len);
-        k_memcpy(rec.bytes + 8, &half, sizeof(half));
-        k_memcpy(rec.bytes + 10, de->name, name_len + 1u);
+        k_memcpy(bytes + 8, &half, sizeof(half));
+        k_memcpy(bytes + 10, de->name, name_len + 1u);
         if (format == DIRENT_COMPAT) {
-            rec.bytes[len - 1u] = (uint8_t)de->type;
+            bytes[len - 1u] = (uint8_t)de->type;
         }
     }
-    return copy_to_user((void __user *)buf, rec.bytes, len) == 0 ? (long)len : -EFAULT;
+    return (long)len;
+}
+
+/** Copy the record `dirent_make` builds to the user's `buf` of `count` bytes:
+ * its size, its errors, or -EFAULT, with nothing written. The caller holds
+ * the directory's description lock and moves its offset only after this
+ * copy succeeds, so a record not copied is read again by the next call. */
+static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, uint64_t here,
+                       uint64_t next, int format)
+{
+    union dirent_record rec;
+    long len = dirent_make(&rec, count, de, here, next, format);
+
+    if (len > 0 && copy_to_user((void __user *)buf, rec.bytes, (uint32_t)len) != 0) {
+        return -EFAULT;
+    }
+    return len;
 }
 
 /** The devfs mount whose root the synthetic directory `sd` of `ofd` lists:
@@ -24320,6 +24344,81 @@ static int dir_past_end(struct open_file *ofd)
     return got < 0 ? got : 0;
 }
 
+/* The records of a listing that are not copied out yet. */
+struct dirent_batch {
+    uint8_t *bytes;
+    uint32_t size, used;
+    int format;
+    uint64_t here; /* the offset past the last record */
+    long made;     /* what `dirent_make` said of the last entry, or 0 */
+};
+
+/** The `vfs_dirent_put` of a listing: add the record of `de` to the batch
+ * `arg`, or refuse it when it does not fit, cannot be told in the format, or
+ * would be old readdir's second. */
+static int dirent_batch_put(void *arg, const struct vfs_dirent *de, uint32_t next)
+{
+    struct dirent_batch *b = arg;
+
+    if (b->format == DIRENT_OLD && b->used > 0) {
+        return 1;
+    }
+    b->made = dirent_make(b->bytes + b->used, b->size - b->used, de, b->here, next, b->format);
+    if (b->made < 0) {
+        return 1;
+    }
+    b->used += (uint32_t)b->made;
+    b->here = next;
+    return 0;
+}
+
+/**
+ * The listing of `getdents` for the mounted directory `ofd` is open on, into
+ * the user's `buf` of `count` bytes: the bytes written, 1 for old readdir's one
+ * record, 0 at the end, or, with nothing written, a negative errno. The file
+ * system gives the entries of a batch in one call (`vfs_iterate`), under its
+ * lock if it has one, and the batch is copied out after it, since a fault on
+ * the user's buffer may itself need a file system. The description's offset
+ * moves with each batch copied. With no memory for a batch each has one record.
+ * The caller holds the description's lock.
+ */
+static long getdents_fill(struct open_file *ofd, char *buf, uint32_t count, int format)
+{
+    union dirent_record one;
+    uint32_t cursor = (uint32_t)ofd->offset, written = 0, most, left;
+    struct dirent_batch b;
+    void *page;
+    long rc;
+
+    if (ofd->offset > 0xFFFFFFFFull) {
+        return dir_past_end(ofd);
+    }
+    page = format != DIRENT_OLD && count > sizeof(one) ? kmalloc(DIRENT_BATCH) : 0;
+    most = page ? DIRENT_BATCH : sizeof(one);
+    b.bytes = page ? page : one.bytes;
+    b.format = format;
+    b.here = ofd->offset;
+    do {
+        left = count - written;
+        b.size = left < most ? left : most;
+        b.used = 0;
+        b.made = 0;
+        rc = vfs_iterate(ofd->vmnt, ofd->fhandle, &cursor, dirent_batch_put, &b);
+        if (b.used > 0 && copy_to_user((void __user *)(buf + written), b.bytes, b.used) != 0) {
+            rc = -EFAULT;
+            break;
+        }
+        written += b.used;
+        ofd->offset = b.here;
+        rc = rc == 0 && b.made < 0 ? b.made : rc;
+    } while (b.made < 0 && b.used > 0 && left > most);
+    kfree(page);
+    if (written > 0) {
+        return format == DIRENT_OLD ? 1 : (long)written;
+    }
+    return rc;
+}
+
 /**
  * getdents64(2): the descriptor, the buffer and its size. Packs a struct
  * linux_dirent64 for each entry into the buffer from the description's
@@ -24335,10 +24434,11 @@ static int dir_past_end(struct open_file *ofd)
  * header cannot be read; or, with nothing written, the file
  * system's error. A size of 0 checks no buffer, as on Linux.
  *
- * Each record is built in kernel memory and copied out, and the whole buffer
- * is checked and faulted in first, so a copy part way through the batch does
- * not meet an unmapped page. A directory of /dev, /proc or /sys lists from
- * the process table and the device registry (`synth_getdents`).
+ * Records are built in kernel memory and copied out, those of a mounted
+ * directory in batches (`getdents_fill`), and the whole buffer is checked and
+ * faulted in first, so a copy part way through does not meet an unmapped page.
+ * A directory of /dev, /proc or /sys lists from the process table and the
+ * device registry (`synth_getdents`).
  *
  * Any other directory is read under the description's lock through its
  * type's `readdir`, whose cursor is the type's own: on the KRFFS root the
@@ -24346,7 +24446,7 @@ static int dir_past_end(struct open_file *ofd)
  * whatever its `readdir` keeps. An offset past 0xFFFFFFFF lies past the
  * directory's end (`dir_past_end`).
  *
- * The offset takes the cursor only with the record copied, so an entry that
+ * The offset takes the cursor only with the records copied, so an entry that
  * does not fit is read again by the next call. A cursor is not a count of
  * entries: `rm -rf` reads a batch of names, unlinks them and reads again,
  * and a cursor that counted entries would skip as many survivors as the
@@ -24366,7 +24466,6 @@ static int dir_past_end(struct open_file *ofd)
 static long getdents(int fd_num, char *buf, uint32_t count, int format)
 {
     fd_entry_t *entry;
-    uint32_t bytes_written = 0;
 
     if (!current_proc) {
         return -EFAULT;
@@ -24411,50 +24510,16 @@ static long getdents(int fd_num, char *buf, uint32_t count, int format)
 
     {
         struct open_file *ofd = entry->ofd;
-        uint32_t cursor;
+        long n;
 
         if (!ofd || !ofd->vmnt) {
             return -EBADF;
         }
         fd_ofd_lock(ofd);
-        if (ofd->offset > 0xFFFFFFFFull) {
-            int rc = dir_past_end(ofd);
-
-            fd_ofd_unlock(ofd);
-            return rc;
-        }
-        cursor = (uint32_t)ofd->offset;
-        for (;;) {
-            struct vfs_dirent de;
-            long n;
-            int got;
-
-            de.type = VFS_DT_UNKNOWN;
-            got = vfs_readdir(ofd->vmnt, ofd->fhandle, &cursor, &de);
-            if (got == 0) {
-                break;
-            }
-            if (got < 0) {
-                fd_ofd_unlock(ofd);
-                return (bytes_written > 0) ? (int32_t)bytes_written : got;
-            }
-            n = dirent_put(buf + bytes_written, count - bytes_written, &de, ofd->offset, cursor,
-                           format);
-            if (n < 0) {
-                fd_ofd_unlock(ofd);
-                return bytes_written > 0 ? (long)bytes_written : n;
-            }
-            bytes_written += (uint32_t)n;
-            ofd->offset = cursor;
-            if (format == DIRENT_OLD) {
-                bytes_written = 1;
-                break;
-            }
-        }
+        n = getdents_fill(ofd, buf, count, format);
         fd_ofd_unlock(ofd);
+        return n;
     }
-
-    return (int32_t)bytes_written;
 }
 
 /** Read Linux's 64-bit directory records under the description lock: without
