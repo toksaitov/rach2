@@ -90,7 +90,7 @@ The joined path names the place, while the walk starts at the directory itself: 
 
 Open joins and canonicalizes the copied user path in its own page once it takes the big lock. An open of a mounted file uses the attributes it read to check the file's type for its permission check too.
 
-An `O_PATH` open of an absolute name or a name relative to the working directory may finish by the cached walk (`open_cached_path`). The walk must end on a type that needs no pin, and for a name that requires `O_DIRECTORY` it need not record an entry or take a namespace lock. The type must give the walk the attributes of the node without the big lock. The description keeps the node, mount and name record selected by the walk, and publishes the descriptor after recording the name. Its file type and final link are checked as in the full open. A name relative to a descriptor uses the full `O_PATH` open.
+An `O_PATH` open of an absolute name or a relative one may finish by the cached walk (`open_cached_path`). The walk must end on a type that needs no pin, and for a name that requires `O_DIRECTORY` it need not record an entry or take a namespace lock. The type must give the walk the attributes of the node without the big lock. The description keeps the node, mount and name record selected by the walk, and publishes the descriptor after recording the name. Its file type and final link are checked as in the full open. A name relative to a descriptor uses the full `O_PATH` open.
 
 An empty pathname with `AT_EMPTY_PATH` names the directory or file already held by the descriptor. With `AT_FDCWD` it names the working directory on its original mount, even when another mount covers it. A held proc task directory also keeps the task's identity across PID reuse.
 
