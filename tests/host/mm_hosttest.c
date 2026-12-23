@@ -187,6 +187,14 @@ void down_write(struct rwsem *s)
     rw_downs++;
 }
 
+/** Count the write take of a fork's copy, under its parent's. */
+void down_write_nested(struct rwsem *s, unsigned int subclass)
+{
+    (void)s;
+    (void)subclass;
+    rw_downs++;
+}
+
 /** Count a write take, which no signal ends in the host test. */
 int down_write_killable(struct rwsem *s)
 {
