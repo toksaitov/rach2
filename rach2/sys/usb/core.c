@@ -212,7 +212,7 @@ struct class_request {
     struct class_request *next; /* the next in its device's queue */
     struct usb_cfg *cfg;
     int refs;
-    int done;   /* `result` is final, and the sleeper may wake */
+    int done;   /* the sleeper may wake, and take `result` under `class_lock` */
     int result; /* the data stage's bytes moved, or -errno */
     int direction;
     uint32_t length;
@@ -2753,6 +2753,7 @@ int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, u
     struct class_fn *fs = (struct class_fn *)function;
     struct class_request *r;
     struct usb_cfg *cfg;
+    uint32_t flags;
     int result = -ENOMEM;
 
     if (!function || !setup || (length && !buffer) || length > USB_CONTROL_MAX ||
@@ -2771,7 +2772,9 @@ int usb_core_control_wait(struct usb_function *function, const uint8_t *setup, u
         result = request_queue(fs, r);
         if (result == 0) {
             class_sleep(request_done, r);
+            flags = spin_lock_irqsave(&class_lock);
             result = r->result;
+            spin_unlock_irqrestore(&class_lock, flags);
         }
         if (result > 0 && r->direction == USB_DIR_IN) {
             k_memcpy(buffer, r->data, (size_t)result);
