@@ -59,6 +59,7 @@ let
       ../../man/man8/nix-init.8
       ../../man/man8/rach2-containers.8
       ../../man/man8/rach2-generation.8
+      ../../man/man8/rach2-read-ahead.8
       ../../man/man8/tailscaled.8
       ../../rach2/sys/bootline.h
       ../../tests/fixtures/user-test
