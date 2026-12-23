@@ -645,6 +645,40 @@ static void check_close(void)
     CHECK(k.locks == 0, "every bracket of the stack's lock is closed");
 }
 
+static struct tap *late_tap; /* the interface whose namespace ends */
+static int32_t late;         /* what a frame its backend had in hand then met */
+
+/** A backend that has a frame in hand as the namespace ends. */
+static void late_gone(struct tap_backend *b)
+{
+    (void)b;
+    late = tap_inject(late_tap, frame_of(60, 1), 60);
+}
+
+/** The interface's network namespace ends: no frame a backend still has in
+ * hand is received by it, and its record waits for the descriptor's close. */
+static void check_ns_gone(void)
+{
+    static int ended;
+    const struct netns *ns = (const struct netns *)(const void *)&ended;
+    int received;
+
+    CHECK(open_tap(0, 0) == 0 && set_iff(0, "", TAP_IFF_TAP | TAP_IFF_NO_PI, 0) == 0,
+          "an interface for the end of its namespace");
+    late_tap = tap_of(&fds[0]);
+    late_tap->nd.ns = (struct netns *)ns;
+    be.b.gone = late_gone;
+    CHECK(tap_backend_set(late_tap, &be.b) == 0, "with a backend");
+    received = k.rx;
+    tap_ns_gone(ns);
+    CHECK(late == -EBADFD && k.rx == received, "a frame given as the namespace ends is refused");
+    CHECK(tap_inject(late_tap, frame_of(60, 1), 60) == -EBADFD && k.rx == received,
+          "and so is one after it");
+    CHECK(!tap_of(&fds[0]) && late_tap->used, "the record stays the descriptor's");
+    k.node->ops->close(&fds[0]);
+    CHECK(!late_tap->used && !late_tap->gone, "until its close");
+}
+
 /** A TUNSETIFF on the duplicate of a descriptor, run while the first call's
  * copy of its request sleeps. */
 static void race_setiff(void)
@@ -1151,6 +1185,7 @@ int main(void)
     check_backend();
     check_close();
     check_race();
+    check_ns_gone();
     check_tun();
     check_pi();
     check_pi_tun();
