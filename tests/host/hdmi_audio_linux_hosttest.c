@@ -5,7 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
- * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/hrtimer_host.c
  *
  * The rows: a controller the firmware left in D3hot is brought to D0, its
  * header kept, before the bind enables its decoding; a refill late by a whole
@@ -85,13 +85,13 @@ static void row_laps(void)
     check(hh_stream_start(&s) == 0 && transfers == 60, "laps: the start fills the ring");
     now_ticks += ring_ticks;
     mm_put(hh_sd(M0, HDA_SD_LPIB), 0, 32);
-    hdmi_audio_tick();
+    serve();
     check(transfers == 120 && periods == 60 && hh_stream_position(&s) == 1920,
           "laps: a tick 40 ms late refills the ring and counts its 1920 frames");
     now_ticks += 1;
     mm_put(hh_sd(M0, HDA_SD_LPIB), 6 * 128, 32);
     check(hh_stream_position(&s) == 1920 + 192, "laps: the position reads the lap-free gap");
-    hdmi_audio_tick();
+    serve();
     check(transfers == 126 && periods == 66, "laps: a tick 4 ms on refills the 6 periods played");
     hh_stream_close(&s);
     check(display_power == 0, "laps: the close gives the display's power back");

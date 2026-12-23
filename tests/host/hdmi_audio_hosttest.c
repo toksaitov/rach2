@@ -5,7 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
- * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/hrtimer_host.c
  *
  * The rows: the bind, which resets the link, finds the codec's three
  * converters and three HDMI pins of three device entries each, sets the
@@ -37,6 +37,7 @@
 #include "audio/hda_hdmi.c"
 #include "audio/acomp.c"
 #include "audio/asound.c"
+#include "compat/hrtimer_host.h"
 
 extern int printf(const char *format, ...);
 extern int memcmp(const void *a, const void *b, unsigned long n);
@@ -49,6 +50,26 @@ static int failures;
 #define M0 (&hh_pcms[0])
 #define M1 (&hh_pcms[1])
 #define M2 (&hh_pcms[2])
+
+/* The timers' clock, which `serve` moves; the ticks have their own. */
+static int64_t now_ns = 1000000000;
+
+/** Let the time of the driver's timer come, and run it. */
+static void serve(void)
+{
+    if (hrtimer_left(&hh_timer) > 0) {
+        now_ns += hrtimer_left(&hh_timer);
+    }
+    (void)hrtimers_pass();
+}
+
+/** Whether the driver's timer, once its time has come, is not started
+ * again. */
+static int timer_rests(void)
+{
+    serve();
+    return hrtimer_left(&hh_timer) == -1;
+}
 
 /** Count a failed row and name it. */
 static void check(int ok, const char *what)
@@ -558,17 +579,22 @@ static void row_play(void)
 
     periods = 0;
     mm_put(hh_sd(M0, HDA_SD_LPIB), 4096 + 2048, 32);
-    hdmi_audio_tick();
+    serve();
     check(periods == 1 && transfers == 3 && hh_stream_position(sp) == pf + pf / 2 &&
-              hh_stream_delay(sp) == pf + pf / 2 && hdmi_audio_idle_ticks() == 1,
-          "stream: the tick refills the period played and counts it");
+              hh_stream_delay(sp) == pf + pf / 2 && hrtimer_left(&hh_timer) >= 0,
+          "stream: the timer refills the period played and counts it");
+    check(hrtimer_left(&hh_timer) == 11609000,
+          "stream: the timer waits for the half period left, 512 frames at 44.1 kHz");
     mm_put(hh_sd(M0, HDA_SD_LPIB), 1024, 32);
-    hdmi_audio_tick();
+    serve();
     check(periods == 2 && hh_stream_position(sp) == 2 * pf + 256,
           "stream: the position goes on round the buffer");
+    mm_put(hh_sd(M0, HDA_SD_LPIB), 4096 - 8, 32);
+    serve();
+    check(periods == 2 && hrtimer_left(&hh_timer) == 1000000,
+          "stream: a period's last frames are waited for a millisecond");
     hh_stream_stop(sp);
-    check(!(mm_get(hh_sd(M0, HDA_SD_CTL), 8) & HDA_SD_CTL_RUN) && streamid[2] == 0 &&
-              hdmi_audio_idle_ticks() == TICK_HZ,
+    check(!(mm_get(hh_sd(M0, HDA_SD_CTL), 8) & HDA_SD_CTL_RUN) && streamid[2] == 0 && timer_rests(),
           "stream: stop halts the descriptor and clears the converter's tag");
     hh_stream_close(sp);
     check(display_power == 0 && !M0->stream && !hh_cvts[0].assigned,
@@ -662,24 +688,55 @@ static void row_two_play(void)
     periods = 0;
     mm_put(hh_sd(M0, HDA_SD_LPIB), 4096 + 2048, 32);
     mm_put(hh_sd(M1, HDA_SD_LPIB), 4096 + 2048, 32);
-    hdmi_audio_tick();
+    serve();
     check(periods == 2 && hh_stream_position(&two_b) == 1536 && hh_stream_position(&two_c) == 1536,
-          "two: the tick serves both");
+          "two: the timer serves both");
+    mm_put(hh_sd(M0, HDA_SD_LPIB), 4096 + 2048 + 512, 32);
+    serve();
+    check(hh_wait_us(M0) != hh_wait_us(M1) &&
+              hrtimer_left(&hh_timer) ==
+                  (int64_t)(hh_wait_us(M0) < hh_wait_us(M1) ? hh_wait_us(M0) : hh_wait_us(M1)) *
+                      1000,
+          "two: and waits for the first of them");
+}
+
+/** The wait of a PCM just served: to the end of its stream's period or of
+ * its DMA's, whichever comes first, and a millisecond at the least; and the
+ * timer's, for the first of two PCMs. */
+static void row_wait(void)
+{
+    static struct hh_pcm m;
+    static audio_stream_t s;
+
+    s.rate = 44100;
+    s.period_bytes = 4096;
+    m.stream = &s;
+    m.sframe = m.frame = 4;
+    m.rate = 48000;
+    m.pb = 16384;
+    m.last_lpib = 16384 + 4096;
+    check(hh_wait_us(&m) == 23219, "wait: 1024 of the stream's frames at 44.1 kHz");
+    m.mark = 5000;
+    m.pos = 5000 + 882;
+    check(hh_wait_us(&m) == 3219, "wait: 142 after 882 of them");
+    m.last_lpib = 16384 - 4 * 96;
+    check(hh_wait_us(&m) == 2000, "wait: 96 of the DMA's at 48 kHz, which come sooner");
+    m.last_lpib = 16384 - 4;
+    check(hh_wait_us(&m) == HH_POLL_US, "wait: a millisecond for one");
 }
 
 /** row_two's PCMs closed in turn, and port C's monitor going. */
 static void row_two_close(void)
 {
     hh_stream_close(&two_b);
-    check(!M0->stream && hh_stream_position(&two_c) == 1536 && hdmi_audio_idle_ticks() == 1,
+    check(!M0->stream && hh_stream_position(&two_c) == 1536 && hrtimer_left(&hh_timer) >= 0,
           "two: one's close leaves the other playing");
     check(!hh_cvts[0].assigned && hh_cvts[1].assigned && display_power == 1,
           "two: one's close gives back its converter alone");
     hh_stream_close(&two_c);
     sink2_on = 0;
     acomp_eld_notify(2, -1);
-    check(display_power == 0 && hh_pins[3].pcm < 0 && M1->pin < 0 &&
-              hdmi_audio_idle_ticks() == TICK_HZ,
+    check(display_power == 0 && hh_pins[3].pcm < 0 && M1->pin < 0 && timer_rests(),
           "two: the monitor's going detaches its PCM");
 }
 
@@ -731,7 +788,7 @@ static void row_three_play(void)
     sink3_on = 0;
     acomp_eld_notify(2, -1);
     acomp_eld_notify(3, -1);
-    check(display_power == 0 && M1->pin < 0 && M2->pin < 0 && hdmi_audio_idle_ticks() == TICK_HZ,
+    check(display_power == 0 && M1->pin < 0 && M2->pin < 0 && timer_rests(),
           "three: the closes and the monitors' going leave nothing held");
 }
 
@@ -854,7 +911,7 @@ static void row_many(void)
         now_ticks++;
         lpib = (lpib + 1536u) % 15360u;
         mm_put(hh_sd(M0, HDA_SD_LPIB), lpib, 32);
-        hdmi_audio_tick();
+        serve();
         ok = ok && many_ring_holds(192u * k);
     }
     check(ok, "many: each tick leaves the next 40 ms of the stream ahead of the DMA, in order");
@@ -1041,6 +1098,7 @@ int main(void)
     row_two();
     row_two_play();
     row_two_close();
+    row_wait();
     row_three();
     row_three_play();
     row_surround();
@@ -1080,6 +1138,22 @@ void arch_dma_flush(const volatile void *p, size_t len)
 uint64_t rtc_ticks_now(void)
 {
     return now_ticks;
+}
+
+int64_t rtc_monotonic_ns(void)
+{
+    return now_ns;
+}
+
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
 }
 
 uint8_t pci_read_config8(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset)

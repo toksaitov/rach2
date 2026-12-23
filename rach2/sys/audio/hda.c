@@ -9,6 +9,7 @@
  */
 
 #include "../idle_timer.h"
+#include "../hrtimer.h"
 #include "../arch/arch.h"
 #include "../klog.h"
 #include "hda.h"
@@ -27,11 +28,12 @@
 #include "../lib/kstring.h"
 #include "../mm/paging.h"
 #include "../proc/mutex.h"
+#include "../proc/smp.h"
+#include "../rtc.h"
 #ifndef RACH2_HOSTTEST
 #include "../proc/percpu.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 #endif
 
@@ -123,9 +125,9 @@ static volatile uint16_t rirb_rp = 0;
  * descriptor's address must be aligned to, and at most HDA_PERIOD_MAX:
  * 4096 bytes at 44.1 kHz 16-bit stereo, 23.2 ms. Each period's end raises the
  * stream's interrupt, which has the service refill the periods played
- * (hda_service_kick); the timer tick asks the same where the interrupt does
- * not arrive (MSI or IOAPIC routing), and two periods ahead outlast any
- * tick. The descriptor list is volatile, since the controller reads it.
+ * (hda_service_kick); the driver's timer asks the same where the interrupt
+ * does not arrive (MSI or IOAPIC routing), and two periods ahead outlast any
+ * pass of it. The descriptor list is volatile, since the controller reads it.
  */
 #define HDA_PERIOD_MS  23
 #define HDA_PERIODS    3
@@ -240,14 +242,14 @@ static struct mutex stream_mutex;
 static bool playing = false;
 static bool stream_started = false; /* True once hardware stream is running */
 /* Whether the output stream's interrupt has come since its start, and the
- * low half of `kernel_ticks` when it last came; `hda_tick` asks for the
- * stream's service only until one has come, when the next is late
- * (`hda_irq_late`), and while play_irq_pending is set. The interrupt sets
- * that when it comes early (hda_irq_early), the position still in the
- * second half of the period before its boundary, as Linux's
+ * low half of `kernel_ticks` when it last came; the driver's timer
+ * (`hda_timer`) asks for the stream's service only until one has come, when
+ * the next is late (`hda_irq_late`), and while play_irq_pending is set. The
+ * interrupt sets that when it comes early (hda_irq_early), the position still
+ * in the second half of the period before its boundary, as Linux's
  * azx_position_check marks one (sound/pci/hda/hda_intel.c:612-625 and
  * 689-692 of 6.12.115), and records in play_irq_period the period that
- * boundary begins; the tick asks until a service finds the position there
+ * boundary begins; the timer asks until a service finds the position there
  * or past it, which clears it. An interrupt not early clears it. A start
  * and a stop clear it. play_irq_clock is the wall clock at the boundary
  * last taken as passed, by an interrupt not early or a service that found
@@ -344,21 +346,20 @@ static volatile uint32_t missed_revolutions = 0;
  * The service's thread, khda, which refills the output stream and hands the
  * input stream's periods over, the mix's `transfer` and the rate conversion
  * among them, in process context with interrupts on. The interrupt and the
- * tick only ask for it (hda_service_kick), as Linux's azx_interrupt only
+ * timer only ask for it (hda_service_kick), as Linux's azx_interrupt only
  * acknowledges the stream and calls snd_pcm_period_elapsed, which wakes the
  * writer, whose own call copies into the ring
  * (sound/pci/hda/hda_controller.c:1056 and 1070, sound/core/pcm_lib.c:232
  * and 2274, Linux 6.12.115). The thread also polls the jacks
  * (HDA_SERVE_JACKS), and sends the beep generator the divider a tone or a
  * stop asked for and turns off the pins a beep opened (HDA_SERVE_BEEP),
- * which a tone, a stop and the tick ask for when they are due, as Linux
+ * which a tone, a stop and the timer ask for when they are due, as Linux
  * polls the jacks from a delayed work and sends the beep's verbs from a work
  * (sound/pci/hda/hda_codec.c:645-659, sound/pci/hda/hda_beep.c:45-51 and
  * 118 of 6.12.115). `service_wanted` holds the HDA_SERVE_ bits asked for
  * since the thread last took them, under the stream lock. The interrupt
  * runs without the big lock, and the thread drops it at its start and
- * serves under the stream mutex; the tick asks from its part that takes no
- * big lock.
+ * serves under the stream mutex; the timer asks without the big lock.
  * service_thread is NULL until the first program has its pid, and always in
  * the host test, where hda_test_threaded stands for it; until then, and
  * while the scheduler is off, the service runs where it is asked for, under
@@ -386,6 +387,23 @@ static uint32_t service_calls;
 static uint32_t service_play_requested, service_play_asked; /* WALCLK */
 static bool service_play_pending, service_play_active;
 #endif
+
+/*
+ * The driver's timer, which asks for the services that no interrupt and no
+ * caller does: a stream's whose interrupt has not come yet, came early or is
+ * late, the poll of the jacks, a beep's verbs that a try left unsent, and the
+ * turning off of the pins a beep opened. It is started where one of those
+ * begins or ends, under the stream lock (hda_timer_set), as Linux gives each
+ * its own timer or work: azx's irq_pending_work, the codec's jackpoll_work
+ * and the beep's (sound/pci/hda/hda_intel.c:735, hda_codec.c:645 and
+ * hda_beep.c:45 of 6.12.115). HDA_POLL_NS apart, it reads the position of a
+ * stream whose interrupts do not come.
+ */
+#define HDA_POLL_NS 1000000
+static void hda_timer_run(struct hrtimer *timer);
+static struct hrtimer hda_timer = HRTIMER_INIT(hda_timer_run);
+static void hda_timer_set(void);
+static void hda_timer_start(void);
 
 /* Forward declarations for MMIO helpers (needed for C89 order). */
 static uint32_t hda_read32(uint32_t offset);
@@ -852,15 +870,15 @@ static void hda_play_signal(void)
  * Refill every DMA period played since the last call.
  *
  * Called from the service's thread with interrupts on, or, before it runs,
- * from the stream's interrupt and the timer tick (hda_service_kick) with
- * them off. Either the interrupt asks for it, or the tick does until the
+ * from the stream's interrupt and the driver's timer (hda_service_kick) with
+ * them off. Either the interrupt asks for it, or the timer does until the
  * stream's first interrupt, while an interrupt is pending and whenever the
- * next is late (hda_tick). A call that finds the position in the period an
+ * next is late (hda_timer_run). A call that finds the position in the period an
  * early interrupt's boundary begins (play_irq_period), or past it, clears
  * play_irq_pending, as azx_irq_pending_work clears irq_pending once
  * azx_position_ok passes the position (sound/pci/hda/hda_intel.c:742-746 of
  * Linux 6.12.115); one that finds it still in the period before leaves the
- * flag set, though it fills the periods played, and the tick asks again.
+ * flag set, though it fills the periods played, and the timer asks again.
  * The play position, from the position buffer or LPIB, names the period
  * playing; the periods from the one playing at the last call up to this one
  * have been played, and are filled in that order, so that they play after
@@ -1365,7 +1383,7 @@ static int verb_debug_count = 3;
 
 /* One verb at a time on the immediate command interface: its holder owns
  * ICW, IRR and ICS from the wait for an idle interface to the response. The
- * tick takes it, so it is held with interrupts off. */
+ * driver's timer takes it, so it is held with interrupts off. */
 static struct spinlock verb_lock = SPINLOCK_INIT_NAMED("verb_lock");
 
 /* The longest a verb waits on the interface, in ticks of the 24 MHz wall
@@ -1404,7 +1422,7 @@ static bool hda_verb_wait(struct hda_verb_wait *w)
 }
 
 /* hda_verb's `mode`: wait for the interface, or give up at once when it is
- * busy, as a caller in the tick must, and the jacks' and the beep's
+ * busy, as a caller in a timer must, and the jacks' and the beep's
  * services, which may run there. */
 #define HDA_VERB_WAIT 0
 #define HDA_VERB_TRY  1
@@ -1417,11 +1435,11 @@ static bool hda_verb_wait(struct hda_verb_wait *w)
  * The command packs the codec address, node ID and verb. The verb lock is
  * held with interrupts off from the wait for an idle interface to the
  * response's read, as Linux holds bus->reg_lock with spin_lock_irq in
- * snd_hdac_bus_send_cmd_pio (sound/hda/hdac_controller.c:170). The tick takes
+ * snd_hdac_bus_send_cmd_pio (sound/hda/hdac_controller.c:170). A timer takes
  * the lock, and an interrupt taken under it would take the big lock in
  * _irq_router, which another processor may hold while it spins here. A verb
  * holds off the tick for a link frame, 21 us, and for about 2 ms when the
- * codec does not answer. A caller in the tick or another interrupt, or in a
+ * codec does not answer. A caller in a timer or another interrupt, or in a
  * service that may run there, passes HDA_VERB_TRY, which gives up when the
  * lock is held or the interface is still busy with a command before it,
  * since a wait there would end too late for the tick.
@@ -1511,7 +1529,7 @@ out:
 
 /**
  * Send a codec verb, waiting for the interface (hda_verb), and return the
- * response, or 0 when the verb failed. Not for the tick or an interrupt
+ * response, or 0 when the verb failed. Not for a timer or an interrupt
  * handler, which use hda_verb with HDA_VERB_TRY.
  */
 static uint32_t hda_send_verb(uint8_t caddr, uint8_t nid, uint32_t verb)
@@ -2371,6 +2389,7 @@ static bool hda_find_output(void)
     hda_find_jacks();
     hda_find_beep();
     hda_report.ready = true;
+    hda_timer_start();
     return true;
 }
 
@@ -2482,8 +2501,10 @@ static bool hda_irq_early(uint32_t pos, uint32_t period, uint32_t since_us, uint
  * It reads the stream's position and the wall clock, as azx_position_check
  * does from Linux's interrupt, to mark an early interrupt pending with the
  * period its boundary begins (hda_irq_early), or to take the boundary
- * behind the position as passed. While khda does not run, the service runs
- * here under the big lock, when a try takes it (hda_service_inline).
+ * behind the position as passed. The service's end puts the driver's timer
+ * off to where the next interrupt will be late (hda_serve). While khda does
+ * not run, the service runs here under the big lock, when a try takes it
+ * (hda_service_inline).
  */
 static void hda_irq_handler(isr_params_t *params)
 {
@@ -2672,7 +2693,7 @@ static bool hda_find_controller(void)
  *
  * The handler is registered on the controller's legacy IRQ line, when it is
  * below 16, and also on a message vector where the machine has an APIC and
- * the controller a capability for it (`hda_msi_start`). The timer tick
+ * the controller a capability for it (`hda_msi_start`). The driver's timer
  * services the stream as well, so a machine whose messages do not arrive
  * still plays, and the handler first reads INTSTS for the stream's bit, so
  * being called twice for one event costs a register read.
@@ -3368,12 +3389,12 @@ static void hda_check_dma(int stream)
  * Jack detection. The headphone pin and the microphone jack's pin, each
  * where its caps have presence detect and its configuration does not deny
  * it, are polled every quarter second (hda_poll_jacks), by the service the
- * tick asks for (hda_tick), with verbs that give up when the interface is in
- * use (HDA_VERB_TRY). A reading that differs from a jack's state changes it
- * only when the next reading agrees, so a plug half-way in does not move the
- * sound back and forth; a reading whose verb fails changes nothing. A start
- * reads every pin's sense (hda_sense_pins) and takes the jacks' states from
- * it at once.
+ * driver's timer asks for (hda_timer_run), with verbs that give up when the
+ * interface is in use (HDA_VERB_TRY). A reading that differs from a jack's
+ * state changes it only when the next reading agrees, so a plug half-way in
+ * does not move the sound back and forth; a reading whose verb fails
+ * changes nothing. A start reads every pin's sense (hda_sense_pins) and
+ * takes the jacks' states from it at once.
  *
  * In the automatic output mode the headphones play, and the primary pin is
  * off, while the headphone jack has a plug (hda_route_output); a change
@@ -3391,8 +3412,8 @@ static void hda_check_dma(int stream)
 static struct spinlock jack_lock = SPINLOCK_INIT_NAMED("jack_lock");
 static int jack_holds = 0;          /* regions outside the services that program
                                        the pins */
-static uint32_t jack_service_seen;  /* kernel_ticks at the last jack countdown */
-static uint32_t jack_ticks = 0;     /* ticks since the last poll */
+static uint32_t jack_due = 0;       /* the low half of `kernel_ticks` from which
+                                       the next poll is due */
 static int8_t jack_seen[HDA_JACKS]; /* a reading that differs from the state and
                                        waits for a second, or HDA_JACK_UNKNOWN */
 static int8_t route_hp = -1;        /* the headphone pin's output as the last routing
@@ -3502,7 +3523,7 @@ static void hda_find_jacks(void)
         k->state = HDA_JACK_UNKNOWN;
         jack_seen[j] = HDA_JACK_UNKNOWN;
     }
-    jack_ticks = 0;
+    jack_due = (uint32_t)kernel_ticks + HDA_JACK_TICKS;
     route_hp = -1;
     mic_follow = mic_program = false;
     mic_left = 0;
@@ -3631,7 +3652,7 @@ static int8_t hda_jack_sense(int j)
 /**
  * Whether code outside the service holds the jacks (hda_jack_hold), or is
  * taking or releasing them, so that the service leaves the pins alone.
- * jack_lock is taken with a try, since the service may run in the tick,
+ * jack_lock is taken with a try, since the service may run in the timer,
  * which may have interrupted a hold on its own processor.
  */
 static bool hda_jacks_held(void)
@@ -3651,14 +3672,14 @@ static bool hda_jacks_held(void)
  * Poll the jacks: read each one's sense, and then move the output while a
  * stream plays in the automatic mode and the headphones' routing differs
  * from the jack, and capture after a change of the microphone jack. The
- * tick asks for this every HDA_JACK_TICKS ticks (hda_tick), and it runs in
- * khda with interrupts on, as Linux's hda_jackpoll_work polls from a
+ * timer asks for this every HDA_JACK_TICKS ticks (hda_timer_run), and it runs
+ * in khda with interrupts on, as Linux's hda_jackpoll_work polls from a
  * delayed work (sound/pci/hda/hda_codec.c:645-659 of 6.12.115), or in the
- * tick while khda does not run. Nothing is done while code outside the
+ * timer while khda does not run. Nothing is done while code outside the
  * service holds the jacks, and what a failed verb left undone is done again
  * at the next poll. No hold begins while the poll runs: holds are taken by
  * the operations of hda_driver, which wait for the stream mutex that khda
- * holds throughout, or, while khda does not run, for the big lock the tick
+ * holds throughout, or, while khda does not run, for the big lock the timer
  * holds; a beep's tone holds them only from the caller of `beep` while
  * khda does not run (hda_beep), and khda's beep service holds none and sets
  * no pin while they are held (hda_beep_owed).
@@ -4001,6 +4022,7 @@ static int hda_launch(uint16_t fmt)
     stream_started = true;
     play_irq_seen = play_irq_pending = false;
     play_irq_clock = walclk_last;
+    hda_timer_set();
     spin_unlock_irqrestore(&stream_lock, flags);
     hda_report.playing = true;
     hda_report.requested_rate = current_sample_rate;
@@ -4243,16 +4265,24 @@ int hda_card(pci_device_t *out)
     return 1;
 }
 
+/** The tick count from which the next interrupt of a stream whose last came
+ * at tick `since`, and whose period plays for `period_us` microseconds, is
+ * late: half a period and the rest of a tick after it was due. */
+static uint32_t hda_irq_late_at(uint32_t since, uint32_t period_us)
+{
+    return since + (period_us + period_us / 2u) / TICK_US + 2u;
+}
+
 /**
- * Whether a stream whose interrupt last came at tick `since`, and whose
- * period plays for `period_us` microseconds, has gone more than one period
- * and a half without one: the next interrupt is half a period late, and the
- * tick asks for the stream's service itself, since a stream of three periods
- * plays a period again two periods after the one its service missed.
+ * Whether the next interrupt of a stream whose last came at tick `since`,
+ * and whose period plays for `period_us` microseconds, is late
+ * (hda_irq_late_at): the driver's timer then asks for the stream's service
+ * itself, since a stream of three periods plays a period again two periods
+ * after the one its service missed.
  */
 static bool hda_irq_late(uint32_t since, uint32_t period_us)
 {
-    return (uint32_t)kernel_ticks - since > (period_us + period_us / 2u) / TICK_US + 1u;
+    return (int32_t)((uint32_t)kernel_ticks - hda_irq_late_at(since, period_us)) >= 0;
 }
 
 /** The time one period of the input stream records for, in microseconds,
@@ -4271,14 +4301,13 @@ static uint32_t hda_capture_period_us(void)
 /** Run the services `wanted` asks for, HDA_SERVE_ bits, the input
  * stream's first, as the interrupt acknowledges it first, and the jacks' and
  * the beep's last: from khda with interrupts on and the stream mutex held,
- * or, while khda does not run, from the interrupt or the tick with them off
+ * or, while khda does not run, from the interrupt or the timer with them off
  * and the big lock held. A call that comes while a service is under way,
  * which only an interrupt in a service on the same processor could make,
  * returns at once; the service under way refills up to the position it
  * read, and each later service refills every period played since, so the
- * stream's next interrupt, or the tick once that interrupt is late, refills
- * the rest, and the tick asks again for a poll or a beep's verbs that are
- * still due. */
+ * stream's next interrupt, or the timer once that interrupt is late, refills
+ * the rest. The timer is started again for what they left due. */
 static void hda_serve(uint32_t wanted)
 {
     static bool serving = false; /* under the stream lock */
@@ -4300,6 +4329,7 @@ static void hda_serve(uint32_t wanted)
         hda_beep_service();
     flags = spin_lock_irqsave(&stream_lock);
     serving = false;
+    hda_timer_set();
     spin_unlock_irqrestore(&stream_lock, flags);
 }
 
@@ -4334,14 +4364,16 @@ static bool hda_service_ask(uint32_t wanted)
 }
 
 /** Run the services `wanted` asks for here, while the service's thread
- * does not run them, under the big lock: from the tick or the interrupt,
+ * does not run them, under the big lock: from the timer or the interrupt,
  * which try for it and, when another processor holds it, leave the marks
- * they set to a later tick. */
+ * they set to a later run of the timer. */
 static void hda_service_inline(uint32_t wanted)
 {
 #ifndef RACH2_HOSTTEST
-    if (!bkl_try_enter())
+    if (!bkl_try_enter()) {
+        hda_timer_start();
         return;
+    }
     hda_serve(wanted);
     bkl_exit();
 #else
@@ -4351,7 +4383,7 @@ static void hda_service_inline(uint32_t wanted)
 
 /** Ask for the services `wanted` asks for, HDA_SERVE_ bits: wake the
  * service's thread, or run them here while it does not run them. From the
- * tick, with interrupts off and no lock held, and from a tone or a
+ * timer, with interrupts off and no lock held, and from a tone or a
  * stop (hda_beep), under the speaker's spinlock. */
 static void hda_service_kick(uint32_t wanted)
 {
@@ -4373,9 +4405,9 @@ static void hda_service_kick(uint32_t wanted)
  * over or refill: the input stream's position in a period past the one the
  * service hands next, the output stream's in a period past the one playing
  * at its last refill. Only the positions of the streams asked for are read.
- * The tick asks for a stream until its first interrupt, while an interrupt
+ * The timer asks for a stream until its first interrupt, while an interrupt
  * that came before its period's end is pending and while the next is late
- * (hda_tick), and then reads its position at each call, a millisecond
+ * (hda_timer_due), and then reads its position at each run, HDA_POLL_NS
  * apart, so it sees each change of period long before a revolution could
  * pass unseen; a revolution that passes while the thread waits to run, or
  * while the stream's interrupts serve it, is the service's to count.
@@ -4404,39 +4436,121 @@ static uint32_t hda_service_due(uint32_t asked)
     return due;
 }
 
-void hda_tick(void)
+/** Whether the jacks are polled: one has a pin to read, or the route of a
+ * microphone jack's change waits for its verbs. */
+static bool hda_jacks_polled(void)
 {
-    uint32_t now = (uint32_t)kernel_ticks, passed;
-    uint32_t wanted = 0, flags;
-    int jack = 0;
+    return hda_base && hda_report.ready &&
+           (hda_report.jacks[HDA_JACK_HP].pin || hda_report.jacks[HDA_JACK_MIC].pin || mic_program);
+}
 
-    flags = spin_lock_irqsave(&stream_lock);
-    passed = now - jack_service_seen;
-    jack_service_seen = now;
-    if (!play_irq_seen || play_irq_pending ||
-        hda_irq_late(play_irq_tick, hda_bytes_us(period_bytes)))
-        wanted |= HDA_SERVE_PLAY;
-    if (!cap_irq_seen || cap_irq_pending || hda_irq_late(cap_irq_tick, hda_capture_period_us()))
-        wanted |= HDA_SERVE_CAPTURE;
-    if (hda_base && hda_report.ready) {
-        jack_ticks += passed;
-        if (jack_ticks >= HDA_JACK_TICKS) {
-            jack_ticks = 0;
-            if (hda_report.jacks[HDA_JACK_HP].pin || hda_report.jacks[HDA_JACK_MIC].pin ||
-                mic_program)
-                jack = 1;
-        }
+/** Whether the pins a beep opened are to be given back: to a stream that
+ * plays, or turned off after HDA_BEEP_IDLE_TICKS of silence. */
+static bool hda_beep_over(uint32_t now)
+{
+    return beep_opened && !beep_div && (playing || now - beep_silent >= HDA_BEEP_IDLE_TICKS);
+}
+
+/** The services due at the tick count `now`, HDA_SERVE_ bits. A stream is
+ * asked for until its first interrupt, while one that came early is pending
+ * and while the next is late. Under the stream lock. */
+static uint32_t hda_timer_due(uint32_t now)
+{
+    uint32_t due = 0;
+
+    if (playing && stream_started &&
+        (!play_irq_seen || play_irq_pending ||
+         hda_irq_late(play_irq_tick, hda_bytes_us(period_bytes))))
+        due |= HDA_SERVE_PLAY;
+    if (cap_running &&
+        (!cap_irq_seen || cap_irq_pending || hda_irq_late(cap_irq_tick, hda_capture_period_us())))
+        due |= HDA_SERVE_CAPTURE;
+    if (hda_jacks_polled() && (int32_t)(now - jack_due) >= 0)
+        due |= HDA_SERVE_JACKS;
+    if (beep_queued || hda_beep_over(now))
+        due |= HDA_SERVE_BEEP;
+    return due;
+}
+
+/** Lower `*first` to the ticks from `now` to `due` and `*last` to `slack`
+ * ticks more, the wait and the bound of the earliest of several things. */
+static void hda_timer_min(uint32_t *first, uint32_t *last, uint32_t now, uint32_t due,
+                          uint32_t slack)
+{
+    int32_t left = (int32_t)(due - now);
+    uint32_t wait = left > 0 ? (uint32_t)left : 0;
+
+    if (wait < *first)
+        *first = wait;
+    if (wait + slack < *last)
+        *last = wait + slack;
+}
+
+/**
+ * Start the driver's timer for the earliest service no interrupt asks for:
+ * a millisecond from now while one is due (hda_timer_due), else at the tick
+ * at which a stream's next interrupt will be late, the pins of a beep are to
+ * be turned off or the jacks are to be read; and not at all when there is
+ * none. Whoever changes what one of those depends on calls this, so that the
+ * timer of a stream whose interrupts come never runs. The jacks' poll may be
+ * IDLE_LOOK_TICKS late, to share a wake of the processor. Under the stream
+ * lock.
+ */
+static void hda_timer_set(void)
+{
+    uint64_t tick = tick_count();
+    uint32_t now = (uint32_t)tick, first = ~0u, last = ~0u;
+
+    if (hda_timer_due(now)) {
+        hrtimer_start(&hda_timer, rtc_monotonic_ns() + HDA_POLL_NS);
+        return;
     }
+    if (playing && stream_started)
+        hda_timer_min(&first, &last, now,
+                      hda_irq_late_at(play_irq_tick, hda_bytes_us(period_bytes)), 1u);
+    if (cap_running)
+        hda_timer_min(&first, &last, now, hda_irq_late_at(cap_irq_tick, hda_capture_period_us()),
+                      1u);
+    if (beep_opened && !beep_div)
+        hda_timer_min(&first, &last, now, beep_silent + HDA_BEEP_IDLE_TICKS, 1u);
+    if (hda_jacks_polled())
+        hda_timer_min(&first, &last, now, jack_due, IDLE_LOOK_TICKS);
+    if (first != ~0u)
+        hrtimer_start_range(&hda_timer, timer_tick_at(tick + first),
+                            (int64_t)(last - first) * TICK_NS);
+}
+
+/** hda_timer_set for a caller that does not hold the stream lock. */
+static void hda_timer_start(void)
+{
+    uint32_t flags = spin_lock_irqsave(&stream_lock);
+
+    hda_timer_set();
     spin_unlock_irqrestore(&stream_lock, flags);
-    if (wanted && hda_service_threaded())
-        wanted = hda_service_due(wanted);
-    if (jack)
-        wanted |= HDA_SERVE_JACKS;
-    if (beep_queued ||
-        (beep_opened && !beep_div && (playing || now - beep_silent >= HDA_BEEP_IDLE_TICKS)))
-        wanted |= HDA_SERVE_BEEP;
+}
+
+/** The timer's function: ask for the services due, a stream's from khda only
+ * when it has a period to hand over or refill (hda_service_due), and start
+ * the timer for what comes next. A service khda has yet to run stays due, and
+ * its end starts the timer again (hda_serve). */
+static void hda_timer_run(struct hrtimer *timer)
+{
+    uint64_t start = arch_cycles();
+    uint32_t now, wanted, flags;
+
+    (void)timer;
+    flags = spin_lock_irqsave(&stream_lock);
+    now = (uint32_t)kernel_ticks;
+    wanted = hda_timer_due(now);
+    if (wanted & HDA_SERVE_JACKS)
+        jack_due = now + HDA_JACK_TICKS;
+    spin_unlock_irqrestore(&stream_lock, flags);
+    if ((wanted & (HDA_SERVE_PLAY | HDA_SERVE_CAPTURE)) && hda_service_threaded())
+        wanted = (wanted & (HDA_SERVE_JACKS | HDA_SERVE_BEEP)) | hda_service_due(wanted);
     if (wanted)
         hda_service_kick(wanted);
+    hda_timer_start();
+    (void)bkl_tick_charge(BKL_TICK_HDA, start);
 }
 
 #ifndef RACH2_HOSTTEST
@@ -4448,7 +4562,7 @@ static int hda_service_asked(void *arg)
 }
 
 /**
- * The service's thread, khda: sleep until the interrupt, the tick or a beep
+ * The service's thread, khda: sleep until the interrupt, the timer or a beep
  * asks for a service, then run it with interrupts on, as Linux's writer
  * copies into the ring with them on (hda_service_stream). The services take
  * the stream lock only around the stream's position and period state.
@@ -4769,7 +4883,7 @@ static uint32_t hda_capture_convert(const audio_stream_t *s, const uint8_t *src)
 /**
  * Hand the input stream's finished periods to its reader, from the service's
  * thread with interrupts on, or, before it runs, from the interrupt and the
- * tick with them off.
+ * timer with them off.
  *
  * The periods finished are those from `cap_next` to the one the position is
  * in. The device overruns when it comes round to `cap_next` again before a
@@ -4778,7 +4892,7 @@ static uint32_t hda_capture_convert(const audio_stream_t *s, const uint8_t *src)
  * device writes is lost and the rest, from the one after it, are handed
  * over: the newest whole revolution, in order. No other service runs
  * meanwhile (hda_serve), so the lock is waited for: its other holders, the
- * stream operations, the position's reader, the tick's look and the report's
+ * stream operations, the position's reader, the timer's look and the report's
  * copy, hold it only a moment. A call that finds the position in the
  * period an early interrupt's boundary begins, or past it, clears
  * cap_irq_pending, as hda_service_stream clears play_irq_pending.
@@ -4789,7 +4903,7 @@ static uint32_t hda_capture_convert(const audio_stream_t *s, const uint8_t *src)
  * has them, as hda_service_stream says. Nothing changes the stream while
  * they run: the stream operations wait for the stream mutex that khda
  * holds, or, while khda does not run, for the big lock that the interrupt
- * or the tick holds.
+ * or the timer holds.
  */
 static void hda_service_capture(void)
 {
@@ -5122,6 +5236,7 @@ static int hda_capture_start(audio_stream_t *s)
     hda_sd_write32(stream, HDA_SD_CTL, hda_sd_read32(stream, HDA_SD_CTL) | HDA_SD_CTL_RUN);
     spin_unlock(&cap_lock);
     kirq_restore(flags);
+    hda_timer_start();
 
     if (!dma_checked)
         hda_check_dma(stream);
@@ -5444,6 +5559,8 @@ static int hda_input_select(int source)
         mic_program = !hda_input_program(HDA_VERB_WAIT, cap_running);
         if (!mic_program)
             mic_left = 0;
+        else
+            hda_timer_start();
     }
     hda_jack_release();
     return in_src;
@@ -5557,6 +5674,7 @@ static int hda_beep_stop(void)
     beep_div = 0;
     beep_silent = (uint32_t)kernel_ticks;
     hda_report.beep_divider = 0;
+    hda_timer_start();
     return 0;
 }
 
@@ -5641,6 +5759,7 @@ static int hda_beep(uint32_t hz, int tick)
     }
     hda_send_verb(codec_addr, beep_nid, HDA_VERB_SET_BEEP | div);
     hda_beep_sent(div);
+    hda_timer_start();
     hda_jack_release();
     return (int)div;
 }
@@ -5649,7 +5768,7 @@ static int hda_beep(uint32_t hz, int tick)
  * Send the divider a tone or a stop handed to the beep's service
  * (beep_next), in tries: a tone with no stream playing first turns the
  * output pins and EAPD on, as hda_beep does, which waits while code outside
- * the service holds the jacks. True when it was sent; false when the tick
+ * the service holds the jacks. True when it was sent; false when the timer
  * is to ask again. A request that comes while this runs, such as the timer's
  * stop, replaces beep_next and stays owed.
  */
@@ -5681,12 +5800,12 @@ static bool hda_beep_owed(void)
 }
 
 /**
- * The beep's service, which a tone, a stop and the tick ask for (hda_beep,
- * hda_tick) and which runs in khda, or in the tick while khda does not run,
- * as hda_poll_jacks does: send the divider a tone or a stop handed on
+ * The beep's service, which a tone, a stop and the timer ask for (hda_beep,
+ * hda_timer_run) and which runs in khda, or in the timer while khda does not
+ * run, as hda_poll_jacks does: send the divider a tone or a stop handed on
  * (hda_beep_owed); then, once a stream plays, leave the pins a beep turned
  * on to it, and with none, turn them and EAPD off when the generator has
- * been silent for HDA_BEEP_IDLE_TICKS, in tries. The tick asks again while
+ * been silent for HDA_BEEP_IDLE_TICKS, in tries. The timer asks again while
  * a verb fails or code outside the service holds the jacks, as Linux's
  * generate_tone sends the divider and powers the codec down from the beep's
  * work (sound/pci/hda/hda_beep.c:24-51 of 6.12.115).
@@ -5968,26 +6087,3 @@ audio_driver_t hda_driver = {
     hda_m_stream_setup, hda_m_stream_start, hda_m_stream_stop, hda_m_stream_close,
     hda_stream_frames,  hda_stream_delay,   hda_input_caps,    hda_m_input_select,
     hda_m_input_level,  hda_beep,           hda_m_beep_level,  0};
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t hda_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ;
-    uint32_t flags = spin_lock_irqsave(&cap_lock);
-
-    spin_lock(&stream_lock);
-    if (playing || cap_running || beep_queued || beep_opened) {
-        wait = 1;
-    } else if (hda_base && hda_report.ready) {
-        uint32_t elapsed = (uint32_t)kernel_ticks - jack_service_seen;
-
-        wait = jack_ticks < HDA_JACK_TICKS ? HDA_JACK_TICKS - jack_ticks : 1u;
-        wait = elapsed < wait ? wait - elapsed : 1u;
-        if (wait > TICK_HZ) {
-            wait = TICK_HZ;
-        }
-    }
-    spin_unlock(&stream_lock);
-    spin_unlock_irqrestore(&cap_lock, flags);
-    return wait;
-}
