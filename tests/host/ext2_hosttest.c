@@ -1081,6 +1081,20 @@ int vfs_ns_held_other(const struct vfs_mount *m)
     return 0;
 }
 
+/** Begin an operation on the model's one mount, which no unmount runs
+ * beside: 0. */
+int vfs_enter(struct vfs_mount *m)
+{
+    (void)m;
+    return 0;
+}
+
+/** End an operation of `vfs_enter`. */
+void vfs_leave(struct vfs_mount *m)
+{
+    (void)m;
+}
+
 /** Drop the root and unmount, when a mount is up. */
 static void unmount_image(void)
 {

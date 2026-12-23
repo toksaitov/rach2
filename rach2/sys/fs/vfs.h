@@ -1874,7 +1874,9 @@ int vfs_do_detach(const char *target, int how);
  * Unmount every mount that no live mount namespace sees and that nothing
  * holds any more: the mounts a lazy unmount took from the last view of
  * them, and those a namespace's end left busy. A hold's or a description's
- * end on such a mount calls it, and so does the end of a namespace.
+ * end on such a mount calls it, and so does the end of a namespace. The
+ * operations in progress on such a mount are waited for, for a second at most.
+ * Under the big lock; may sleep.
  */
 void vfs_reap_detached(void);
 
