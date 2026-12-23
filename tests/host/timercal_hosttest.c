@@ -4,6 +4,7 @@
  * processor stopped at any point of the measurement.
  *
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-cflags: -DRACH2_HOST_CPU
  *
  * The sources are included whole: `refclock.c`, `pit.c`, `udelay.c` and
  * `apictimer.c`, so that a row can start each calibration afresh. The
@@ -38,8 +39,8 @@
  * TSC.
  *
  * Timer rows use a 1 GHz APIC model, one count per nanosecond, on one
- * shared vector. They check a common monotonic scheduler phase, pending
- * periodic interrupts, late and early ticks, coincident tick and event
+ * shared vector. They check a monotonic scheduler phase of each processor,
+ * pending periodic interrupts, late and early ticks, coincident tick and event
  * expiry, passes that program once, idle transitions, coarse-clock lag and
  * the times of whole ticks. Clock readings bracket the pending bit or
  * phase so a forced host stop cannot shift a later event by that stop.
@@ -80,6 +81,9 @@ static int guest_model;
 
 /* The reads of the APIC timer or the TSC a run marks, at most. */
 #define MARKS_MAX 64
+
+/* The processor the rows run as. */
+unsigned int host_cpu;
 
 /* The machine's clock; the accesses to devices since the row started; the
  * access before which the processor stops (0 for none) and for how long;
@@ -502,7 +506,7 @@ void timer_queue_pass(void)
  * started before all others. */
 static void timer_first(int64_t ns)
 {
-    if (hr_cpu[0].queue == 0 || ns < hr_cpu[0].queue) {
+    if (hr_cpu[host_cpu].queue == 0 || ns < hr_cpu[host_cpu].queue) {
         timer_queue_at(ns, ns);
     }
 }
@@ -510,7 +514,7 @@ static void timer_first(int64_t ns)
 /** Start the device's periodic tick, with no timer left of the rows before. */
 static void timer_start_again(void)
 {
-    hr_cpu[0].queue = 0;
+    hr_cpu[host_cpu].queue = 0;
     apic_timer_start(TICK_NS, TICK_HZ);
 }
 
@@ -1724,6 +1728,24 @@ static void idle_phase(void)
               (take_hr_event(APIC_TIMER_VECTOR) & APIC_HR_TICK) != 0 &&
               c->tick == (int64_t)EDGE(6802),
           "a pending periodic interrupt serves the previous common edge once");
+    host_cpu = 3;
+    c = &hr_cpu[3];
+    now_ns = EDGE(6900.05);
+    timer_start_again();
+    timer_first((int64_t)EDGE(6950));
+    CHECK(c->tick == (int64_t)EDGE(6900) + 3 * 125000,
+          "the fourth processor's tick comes 375 us after the common edge");
+    now_ns = EDGE(6900.5);
+    CHECK(timer_idle_enter(), "stop the fourth processor's tick");
+    now_ns = EDGE(12000);
+    timer_idle_exit();
+    CHECK(c->tick == (int64_t)EDGE(12000) + 3 * 125000,
+          "a long idle span keeps the processor's own phase");
+    now_ns = EDGE(19000.5);
+    CHECK((take_hr_event(APIC_TIMER_VECTOR) & APIC_HR_TICK) != 0 &&
+              c->tick == (int64_t)EDGE(19001) + 3 * 125000,
+          "a processor long behind resumes on its own phase");
+    host_cpu = 0;
 }
 
 /** Keep an already idle CPU stopped when ready work declines the halt,

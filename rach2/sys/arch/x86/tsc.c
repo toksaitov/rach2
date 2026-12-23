@@ -219,3 +219,14 @@ int tsc_synced(int *cpu, uint64_t *behind)
     *behind = sync_behind;
     return sync_failed_cpu == 0;
 }
+
+/** Leaf 1's ECX bit 31 says a hypervisor is beneath. */
+int tsc_in_order(void)
+{
+    uint32_t c = 0;
+    uint64_t behind;
+    int cpu;
+
+    kcpu_id(1, 0, 0, &c, 0);
+    return (c & (1u << 31)) == 0 && tsc_counts_per_tick() != 0 && tsc_synced(&cpu, &behind);
+}

@@ -222,8 +222,10 @@ static void sched_remove(process_t *p)
     p->ready_linked = 0;
 }
 
-/** The monotonic clock in nanoseconds, 64 bits wide so that no wait on a
- * run queue wraps, as Linux's sched_info reads rq_clock. */
+/** The monotonic clock now in nanoseconds, 64 bits wide so that no wait on
+ * a run queue wraps. A hold of the run queues' lock reads it once for a
+ * processor (`sched_clock_task`) and goes by that reading
+ * (`sched_rq_clock`). */
 static uint64_t sched_clock_ns(void)
 {
     int64_t sec, ns;
@@ -243,6 +245,14 @@ struct task_clock {
     int started;       /* 1 once the clock has been read */
 };
 static struct task_clock task_clocks[NR_CPUS];
+
+/** The monotonic clock in nanoseconds as `sched_clock_task` last moved
+ * processor `c`'s clocks to it, which the caller did in this hold of the run
+ * queues' lock, as Linux's rq_clock gives what update_rq_clock read. */
+static uint64_t sched_rq_clock(int c)
+{
+    return task_clocks[c].mono;
+}
 
 /** Processor `c`'s time in its interrupts' handlers in nanoseconds, its
  * `irq_cycles` read whole within `irq_seq` and converted by the measured
@@ -432,7 +442,7 @@ static void fair_server_spend(int c)
     }
     if (fs->state == SERVER_DEFER) {
         fs->ran = 0;
-        fair_server_new_period(fs, sched_clock_ns());
+        fair_server_new_period(fs, sched_rq_clock(c));
     } else if (fs->state == SERVER_RUN) {
         fs->state = SERVER_THROTTLED;
     }
@@ -459,7 +469,7 @@ static void fair_server_track(int c, unsigned int runnable)
     if (fs->state != SERVER_IDLE || fs->runtime == 0) {
         return;
     }
-    now = sched_clock_ns();
+    now = sched_rq_clock(c);
     fs->mark = fair_rqs[c].charged_ns;
     if (now >= fs->deadline || fair_server_overflow(fs, now)) {
         fs->ran = 0;
@@ -476,7 +486,7 @@ static int fair_server_takes(int c, const process_t *rt)
 {
     struct fair_server *fs = &fair_servers[c];
 
-    fair_server_advance(fs, sched_clock_ns());
+    fair_server_advance(fs, sched_rq_clock(c));
     return fs->state == SERVER_RUN && fs->left > 0 && rt->pi_priority <= rt->rt_priority;
 }
 
@@ -494,7 +504,7 @@ static uint64_t fair_server_event(int c)
     case SERVER_THROTTLED:
         return fs->deadline;
     case SERVER_RUN:
-        return sched_clock_ns() + (uint64_t)(fs->left > 0 ? fs->left : 0);
+        return sched_rq_clock(c) + (uint64_t)(fs->left > 0 ? fs->left : 0);
     default:
         return 0;
     }
@@ -587,6 +597,7 @@ int sched_set_fair_server(int c, uint64_t runtime, uint64_t period)
     fs->state = SERVER_IDLE;
     fs->ran = 0;
     fs->deadline = 0;
+    (void)sched_clock_task(c);
     fair_server_track(c, sched_fair_runnable(c));
     spin_unlock_irqrestore(&sched_lock, flags);
     if (runtime == 0) {
@@ -605,12 +616,13 @@ static int sched_wake_preempt(process_t *p, int cpu, int wf);
  * as Linux's sched_info_enqueue marks it: a move from one queue to another
  * keeps the moment its wait began, and a wait begun before the scheduler is
  * on, which has no clock to read, or while `waits_held` is set, is not
- * counted. With sched_lock held. */
+ * counted. With sched_lock held and the clock of `p`'s processor moved to
+ * now (`sched_rq_clock`). */
 static void sched_wait_begin(process_t *p)
 {
     if (!p->run_queued && _sched_enabled && !waits_held) {
         p->run_queued = 1;
-        p->queued_ns = sched_clock_ns();
+        p->queued_ns = sched_rq_clock(p->cpu);
     }
     waketime_state(p, 1, p->cpu);
 }
@@ -756,14 +768,14 @@ static int sched_dequeue(process_t *p, int why)
     return gone;
 }
 
-/** Count the wait of `p`, which now runs, on the run queues since it was
- * made ready, as Linux's sched_info_arrive adds it to run_delay, with
- * sched_lock held. */
-static void sched_arrive(process_t *p)
+/** Count the wait of `p`, which now runs on processor `me`, on the run
+ * queues since it was made ready, as Linux's sched_info_arrive adds it to
+ * run_delay, with sched_lock held and `me`'s clock moved to now. */
+static void sched_arrive(process_t *p, int me)
 {
     if (p->run_queued) {
         p->run_queued = 0;
-        p->run_delay += sched_clock_ns() - p->queued_ns;
+        p->run_delay += sched_rq_clock(me) - p->queued_ns;
     }
 }
 
@@ -1611,7 +1623,7 @@ static void sched_ttwu_stat(process_t *p, int cpu, int wf)
  */
 static int sched_ready_queue(process_t *p, int wf)
 {
-    int target, why = wf & FAIR_WF_FORK ? FAIR_ENQ_NEW : FAIR_ENQ_WAKE;
+    int target, from = p->cpu, why = wf & FAIR_WF_FORK ? FAIR_ENQ_NEW : FAIR_ENQ_WAKE;
     int waking = p->state != PROC_READY && p->state != PROC_RUNNING;
 
     if (waking && cpu_table[p->cpu].current != p) {
@@ -1658,7 +1670,9 @@ static int sched_ready_queue(process_t *p, int wf)
             why |= FAIR_ENQ_MIGRATED;
         }
     }
-    (void)sched_clock_task(target);
+    if (target != from) {
+        (void)sched_clock_task(target);
+    }
     sched_enqueue(p, why, 0);
     fair_balance_woken(target);
     sched_ttwu_stat(p, target, (why & FAIR_ENQ_MIGRATED) ? wf | SCHED_WF_MIGRATED : wf);
@@ -2170,7 +2184,7 @@ static int sched_prepare_old(process_t *old, struct percpu *cpu, int me)
     int kick = -1;
 
     sched_remove(old);
-    sched_arrive(old);
+    sched_arrive(old, me);
     proc_timer_update(old);
     old->woken = 0;
     if (old->state == PROC_READY) {
@@ -2218,7 +2232,8 @@ static int sched_prepare_old(process_t *old, struct percpu *cpu, int me)
 
 /**
  * Give the whole ticks from `cpu`'s count to the last edge of a scheduler
- * period of `period` ticks at or before `now`. Linux charges a stopped
+ * period of `period` ticks at or before `now`, on the processor's own phase
+ * (`TIMER_TICK_SKEW`). Linux charges a stopped
  * tick's idle span by the jiffies it crossed (tick_nohz_account_idle_time,
  * kernel/time/tick-sched.c:1395-1415), and a running tick charges each edge
  * to what it finds, so the time from the last edge before a halt to the
@@ -2230,10 +2245,10 @@ static int sched_prepare_old(process_t *old, struct percpu *cpu, int me)
  */
 static uint64_t sched_edge_ticks(const struct percpu *cpu, int64_t now, uint32_t period)
 {
-    uint64_t rem;
+    uint64_t rem, span = (uint64_t)period * TICK_NS;
     int64_t gap;
 
-    (void)tick_div64((uint64_t)now, (uint64_t)period * TICK_NS, &rem);
+    (void)tick_div64((uint64_t)now + span - TIMER_TICK_SKEW(cpu - cpu_table), span, &rem);
     gap = now - (int64_t)rem - cpu->accounted_ns + (int64_t)(TICK_NS / 2u);
     return gap < (int64_t)TICK_NS ? 0 : tick_div64((uint64_t)gap, TICK_NS, NULL);
 }
@@ -2292,7 +2307,6 @@ static void sched_stay(process_t *old, int me)
     }
     fair_server_spend(me);
     waketime_state(old, old->state == PROC_RUNNING ? 2 : 3, me);
-    old->slice_ns = sched_clock_ns();
 }
 
 /** Make the fair class's current thread on processor `me` follow the
@@ -2495,13 +2509,12 @@ void schedule(void)
     }
     sched_follow(me, next);
     sched_remove(next);
-    sched_arrive(next);
+    sched_arrive(next, me);
     waketime_state(next, 2, me);
     usb_stamp_dispatch(next->pid);
     next->woken = 0;
     if (next == old) {
         next->state = PROC_RUNNING;
-        next->slice_ns = sched_clock_ns();
         psi_sched_note(old);
         spin_unlock_irqrestore(&sched_lock, saved_flags);
         return;
@@ -2511,7 +2524,6 @@ void schedule(void)
     next->state = PROC_RUNNING;
     sched_move(next, me);
     next->pcount++;
-    next->slice_ns = sched_clock_ns();
 
     if (old != cpu->idle && !old->fpu_taking) {
         fpu_save(old->fpu);
@@ -2575,7 +2587,7 @@ void sched_slice_rearm(void)
     }
     flags = spin_lock_irqsave(&sched_lock);
     (void)sched_clock_task(me);
-    now = sched_clock_ns();
+    now = sched_rq_clock(me);
     if (sched_fair_running(me, p)) {
         /* The computation charges `p` first, which may end its slice. */
         at = fair_next_event_ns(p);

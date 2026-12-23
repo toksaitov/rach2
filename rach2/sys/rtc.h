@@ -156,7 +156,8 @@ void rtc_coarse_realtime(int64_t *seconds, int64_t *nanoseconds);
 
 /** The monotonic clock, to the timer's place within the tick, or by the
  * TSC's clock while it runs, never earlier than the reading before it.
- * Setting the clock does not move it. */
+ * Setting the clock does not move it. It takes no lock while the TSC's clock
+ * runs and is in order on every processor (`vclock_read`). */
 void rtc_monotonic(int64_t *seconds, int64_t *nanoseconds);
 
 /** `rtc_monotonic` as nanoseconds since boot. */
