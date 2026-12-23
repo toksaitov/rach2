@@ -259,9 +259,9 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 `bkl_enter` and its counters, `bkl/*` in debugfs, the marks of what runs without it (`FILE_OPS_UNLOCKED`, `ISR_UNLOCKED`, `syscall_unlock`, `reads_unlocked`, `writes_unlocked`), row 2 of the order and `bkl_assert_held`, whose 17 places have become checks of the new locks.
 
-### 94-11 The run queues (2 tasks; waits for the sleepers' trees)
+### 94-11 The run queues (2 tasks; the sleepers' trees it waited for are on `later/sleepers`)
 
-`sched_lock` (`rach2/sys/proc/sched.c:41`) is one lock for the run queues of all processors. A wake or a switch on one processor stops every other one, whatever they run, and the walk over all sleepers holds it too. Linux has a lock in each queue (`struct rq`, `kernel/sched/sched.h:1120`). This is a fault of design like fault 1, in a smaller place. [The page on timers](timers-graphics.md) has it as the last step of its chapter 2. It begins once the sleepers have left their single list, since until then each interrupt walks them under this lock, and no lock of one queue covers threads of all.
+`sched_lock` (`rach2/sys/proc/sched.c:41`) is one lock for the run queues of all processors. A wake or a switch on one processor stops every other one, whatever they run. The walk over all sleepers, which held it too, is gone (1b5bbfe59 on `later/sleepers`). Linux has a lock in each queue (`struct rq`, `kernel/sched/sched.h:1120`). This is a fault of design like fault 1, in a smaller place. [The page on timers](timers-graphics.md) has it as the last step of its chapter 2. It had to wait until the sleepers left their single list, since each interrupt walked them under this lock, and no lock of one queue covers threads of all.
 
 1. A lock for each thread, over its state, its policy and the processors it may use, as Linux's `pi_lock`. A wake takes it, waits until the thread has left its old processor, and only then chooses a queue (`try_to_wake_up`, `kernel/sched/core.c:4137`). What reads or moves a thread takes it and then the queue's lock, and looks again whether the thread is still there (`task_rq_lock`, `core.c:743`). The 28 takes of `sched_lock` in 11 files outside `sched.c` are sorted here: which need a thread, which a queue and which only a count.
 2. A lock for each queue. A switch takes its own processor's alone. The balance takes threads off the busier queue under that queue's lock, marks them as moving, and puts them on its own under its own, never both at once (`detach_tasks` and `attach_tasks`, `kernel/sched/fair.c:9823`, `9988`). Where two are needed, they are taken in the order of the processors (`double_rq_lock`, `core.c:703`). Our choice of a real-time thread reads the lists of all processors (`sched_find_rt`). It becomes Linux's push and pull between queues (`kernel/sched/rt.c`).
@@ -272,7 +272,7 @@ The heap's one lock, `heap_lock`, is the same fault in `kmalloc` and `kfree`. It
 
 ### The order
 
-94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). 94-11 follows the sleepers' trees and holds up no other step.
+94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). 94-11 can begin, since the sleepers have their trees, and holds up no other step.
 
 ## The proof
 

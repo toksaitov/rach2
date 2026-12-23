@@ -4,6 +4,7 @@ What the starts of six programs showed of three parts of the kernel, read on 23 
 
 * **Four faults of design. Three of them are one gap: no part of our kernel can own a timer or a piece of work for later.** So one interrupt asks everybody, all sleepers stand in one list, and one thread does all the late work of the display.
 * **Chapter 1 is cured but for its step e, on `later/timers`.** Each part of the kernel that has something to do later owns a timer, and work that may sleep has its queue. An idle guest without a USB controller asks no service and takes the big lock at no tick. Nothing of it has run on the LENOVO.
+* **The first step of chapter 2 is done, on `later/sleepers`:** each sleeping thread has a timer of its own, and a short sleep ends as late beside 3,000 sleepers as beside none. The timer descriptors and the lock of the run queues are left.
 * **The worst case was a machine without a serial port.** It asked for a poll of that port every millisecond, for ever. In an idle guest that is 3,891 timer interrupts in 4 s; with the repair it is 92.
 * **The two faults of the graphics show in no start.** The gap of Firefox and Chromium lies in the kernel's work before the window, not in the way to the graphics (chapter 3).
 
@@ -94,7 +95,7 @@ One guest each, KVM, 2 processors, once. Before is 05bfba52e, with the load, the
 
 ## 2. All sleepers stand in one list, under the one lock of all run queues
 
-**Ours.** Every thread that sleeps with a deadline is in the list `timers`, unsorted (`process.c:82`). Each tick and each timer interrupt on each processor walks all of it (`timer_pass`, 1483), holding `sched_lock` and the list's lock with interrupts off. `sched_lock` is one lock for the run queues of **all** processors (`sched.c:41`), so nobody else can wake or switch meanwhile. The timer descriptors have a second list of the same kind, walked twice at an interrupt and once more for each that is due (`timerfd.c:962`, 1007).
+**Ours, at f35a128555.** Every thread that sleeps with a deadline is in the list `timers`, unsorted (`process.c:82`). Each tick and each timer interrupt on each processor walks all of it (`timer_pass`, 1483), holding `sched_lock` and the list's lock with interrupts off. `sched_lock` is one lock for the run queues of **all** processors (`sched.c:41`), so nobody else can wake or switch meanwhile. The timer descriptors have a second list of the same kind, walked twice at an interrupt and once more for each that is due (`timerfd.c:962`, 1007).
 
 **Why.** Since the first timed sleep (0ec17040a, 14 June) a tick looks at each sleeper. 14ee725fb (1 November) put them in a list, so that it need not look at every process; the list never got an order.
 
@@ -109,9 +110,36 @@ One guest each, KVM, 2 processors, once. Before is 05bfba52e, with the load, the
 
 **What else suffers.** Everybody pays for everybody: a program with a thousand sleeping threads makes the wakes of a game, of the sound and of the remote desktop later, though they share nothing with it. More processors make it worse.
 
-**The cure,** after 1c: (a) sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own** and gets its own step, (c), after (a): a lock for each run queue, two of them taken in the order of their processors, as Linux's `double_rq_lock` does. It is 94-11 in [the big lock's plan](plan.md).
+**The cure,** after 1c: (a) **done, 1b5bbfe59 on `later/sleepers`:** sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own** and gets its own step, (c), after (a): a lock for each run queue, two of them taken in the order of their processors, as Linux's `double_rq_lock` does. It is 94-11 in [the big lock's plan](plan.md).
 
 **What could break.** A wake that is lost, or comes twice, when a signal and the deadline meet. **Proof:** the races of signal against deadline with a kernel that loses one on purpose; the table above, which must be flat.
+
+### What step a gave
+
+The table again, two boots of each kernel, x86-64, 4 processors. Before is 5278c0b36. An interrupt passes no sleeper now; before it passed all 3,002.
+
+| N | 0 | 250 | 1,000 | 3,000 |
+|---|---:|---:|---:|---:|
+| Before | 94, 94 | 97, 104 | 110, 117 | 145, 143 |
+| After | 93, 94 | 92, 100 | 101, 101 | 92, 99 |
+
+**The races, forced.** Three threads sleep 20 to 140 us at a time, in `nanosleep`, in a futex and in `ppoll`. A fourth wakes them by a signal, a futex or a write in the 56 us around their deadline, half the time on another processor, where the thread may begin its next wait while the function of its old timer still runs. The test kernel holds that function for 80 us.
+
+| | Wakes sent | Threads that slept on |
+|---|---:|---:|
+| With two faults put in: a timer not started while its function runs, and none started again when the function finds a later deadline | 918 | 57 |
+| Without them, the same hold | 52,352 | 0 |
+| The plain kernel, x86-64 | 77,620 | 0 |
+| The plain kernel, i686 | 73,489 | 0 |
+| The lock checker's kernel, no report | 65,434 | 0 |
+
+No wait ended early. The first form of this load lost nothing in the faulty kernel either, since it woke a lost thread again at once; now each wait gets one wake at most, and the wait after it none. In each run 1,500 processes with nine sleepers each were killed while their timers ran.
+
+**A step of real time wakes its sleepers at once,** no longer at the next tick: 7 us after the setting, the middle of 3,000, against 3,968. A sleep of 200 ms whose clock was set back and then right again ended 7 us after that, before 86 ms. A kernel whose walk passes over a thread that has not switched away yet left 1 or 2 of the 3,000 asleep, one without the fault none.
+
+**What it costs.** Two threads on one processor that wake each other by a futex, for each wait: 0.24 us more with a timeout of 5 s than without one, before 0.17. With one of 2 ms it is 1.0 us, before 0.2, since such a deadline comes before the next tick and each start sets the timer's chip, which leaves the guest. The list set the chip once and let its interrupt come for nothing. Linux sets it at the start and at the removal too (`hrtimer.c:1118`, 1293). Not measured on the LENOVO, where setting it leaves no guest. 500 threads due at one time wake 3.1 and 3.5 ms late in the middle and the last after 6.0 and 6.1, in two boots; before 2.8 and 5.6, in one. Each now takes the run queues' lock for itself, where the list woke sixteen in one hold.
+
+**What it changes besides.** A processor that keeps its interrupts off now holds up the sleeps that began on it, and no other processor ends them, as in Linux. The passes over the list are left for the alarms, the timer descriptors and the POSIX timers.
 
 ## 3. One lock for every buffer of the graphics
 
@@ -191,6 +219,8 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 
 * `port-poll.c` counts the timer's interrupts over 4 s, idle and beside one busy thread. At ef0b3fc2b, 10d3c3fe2 with 455c4af5b, a guest without a port makes 94 and 1,207, one with a port 139 and 1,209.
 * `sleepers.c` times a sleep of 200 us and a byte's way between two processors beside 0 to 3,000 threads asleep.
+* `sleep-races.c` is the races of a deadline with a signal, a wake, a step of real time and the end of the process. The hold and the faults are in no commit: 80 us of spinning at the start of `sleep_timer_run`, and 20 us before the `schedule` of a sleep on real time (`sleep_until`).
+* `wait-cost.c` is the price of a timeout that does not run out. Both threads run under `SCHED_FIFO`, so that each round has two sleeps.
 * `services.c` goes through the services one stage at a time: an idle machine, 2 s of sound, the vblanks of two displays, POSIX timers and a reader of the kernel's log, with the rows of `bkl/tick` for each. Its guest has two processors, a second display (`rach2.vkms`) and an HD Audio codec that plays to nobody.
 * `short-heap.c` is the kernel heap that runs short, on i686 with 2 GiB and a read-only ext2 disk that holds `holes`, a file of 133 GiB with nothing in it.
 * `late.c` is the sleep beside a boot processor that stands. It needs a test kernel in which the tick of the thread named `stand` spins for a second, once, with interrupts off.
