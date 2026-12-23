@@ -42,6 +42,10 @@
 #define VN_BUDGET  128u /* frames of a transmit ring a pass takes */
 #define VN_TXBUF   (VN_HDR_MAX + TAP_PI + ETH_HDR_SIZE + ETH_MTU)
 #define VN_UNBIND  (-1) /* VHOST_FILE_UNBIND */
+/* The most descriptors of a chain, Linux's UIO_MAXIOV, past which its
+ * vhost_get_vq_desc stops the ring too, since a chain is walked with
+ * interrupts off. */
+#define VN_CHAIN   1024u
 
 /* One region of the guest's memory, as VHOST_SET_MEM_TABLE gives it, with
  * the pin that follows its pages (PIN_FOLLOW), which holds each page the
@@ -75,32 +79,43 @@ struct vn_vq {
     uint32_t busyloop; /* VHOST_SET_VRING_BUSYLOOP_TIMEOUT's, kept, unused */
     /* A page the ring met that its region's pin does not hold, which the
      * thread brings in (`vn_refill`): `want` set, the region and the page
-     * of its pin, and the table's `gen` they were read under. Written under
-     * `lock` for the receive ring and the big lock for the transmit ring,
-     * read by the thread under both. */
+     * of its pin, and the table's `gen` they were read under. */
     int want;
     uint32_t want_reg, want_page, want_gen;
 };
 
 /*
- * One open of /dev/vhost-net. The receive path runs in the context of
- * whoever sends on the tap, an interrupt handler among them, without the
- * big lock, so `lock` is over everything it reads: the regions, `dead`,
- * `hdr`, `features`, `tap` and the receive ring. A change of those is made
- * under the big lock and `lock`; the transmit ring and the thread, under
- * the big lock alone, read them without `lock`. A pin's change of a page
- * runs under the big lock and takes `lock` (`vn_forget`), so it waits for
- * both.
+ * One open of /dev/vhost-net. Its locks, outermost first:
+ *
+ * - `mutex`, held across each request but the two that read the features,
+ *   and across the last close, as Linux's `dev->mutex`, so that a request
+ *   that sleeps, in a pin, a release or a wait for the thread's turn, lets no
+ *   other request of the device run meanwhile. Only its holder changes the
+ *   regions, the features, the rings' addresses and descriptors, and `tap`.
+ * - `turn`, held by the thread while it works on the device, as Linux's
+ *   worker holds a ring's `vq->mutex`: over the tap it gives frames to, `txbuf`
+ *   and the pin it refills. A request that takes one of these away changes
+ *   the device under `lock`, waits for the turn under way to end
+ *   (`vn_quiesce`), since a later one finds the change, and only then lets
+ *   the thing go.
+ * - `lock`, a spinlock over what a frame's way through a ring reads and
+ *   writes: the regions, `dead`, `hdr`, `features`, `tap` and both rings,
+ *   but for `kicked`. The receive path runs in the context of whoever sends
+ *   on the tap, an interrupt handler among them, and the thread takes the
+ *   lock anew for each frame. Every change of these is made under it, and a
+ *   pin's change of a page takes it (`vn_forget`), so it waits for each copy
+ *   that may use the page.
+ *
+ * Neither the receive path nor the thread has the big lock, but for the
+ * thread around a refill, whose pin needs it.
  */
 struct vnet {
     struct tap_backend tb; /* first: the tap's */
     struct vnet *next;     /* on `vn_devs` */
+    uint32_t refs;         /* the open's and the thread's; vn_devs_lock */
+    uint32_t round;        /* the thread's last round over it; vn_devs_lock */
     struct spinlock lock;
-    /* Held across each request but the two that read the features, and
-     * across the last close, as Linux's `dev->mutex`, so that a request
-     * that sleeps, in a pin, a release or a wait for the thread's refill,
-     * lets no other request of the device run meanwhile. */
-    struct mutex mutex;
+    struct mutex mutex, turn;
     struct mm *mm; /* the owner's, VHOST_SET_OWNER; compared, never used */
     uint64_t features;
     uint32_t hdr;          /* bytes of the virtio header before each frame */
@@ -108,9 +123,8 @@ struct vnet {
     uint32_t nreg;
     volatile uint32_t last; /* the region the last lookup found */
     struct pin_holder holder;
-    int dead;           /* an unmap took a pin back: no more access */
-    uint32_t gen;       /* changes with each table and reset */
-    uint32_t refilling; /* the thread's `pin_refill` of a region sleeps */
+    int dead;     /* an unmap took a pin back: no more access */
+    uint32_t gen; /* changes with each table and reset */
     struct vn_vq vq[2];
     struct tap *tap;
     /* The tap's descriptor while `tap` is set, held as Linux's vhost holds
@@ -122,12 +136,14 @@ struct vnet {
     uint8_t txbuf[VN_TXBUF];
 };
 
-/* Every open device, under the big lock. */
+/* Every open device, and the holds of each, under `vn_devs_lock`, under
+ * which nothing is taken. */
 static struct vnet *vn_devs;
+static struct spinlock vn_devs_lock = SPINLOCK_INIT_NAMED("vhost_net_devs");
+static uint32_t vn_round;         /* the thread's rounds over them; its own */
 static wait_queue_t vn_wq;        /* the thread sleeps here */
 static volatile uint32_t vn_work; /* a kick came since the thread looked */
 static process_t *vn_thread;
-static wait_queue_t vn_idle_wq; /* a table's change waits for a refill */
 /* The attachments that have ended and their frames, under the big lock. */
 static uint32_t vn_detaches;
 static uint64_t vn_detached_to, vn_detached_from;
@@ -170,7 +186,7 @@ static void vn_wake(struct vn_vq *q)
  * than its region has: that count, or -EFAULT for an address in no region
  * or after the memory went, or -EAGAIN for a page the region's pin does not
  * hold now, which is noted on `q` for the thread, woken to bring it in.
- * Any context; does not sleep. The caller unmaps `*m` with kunmap_cpu.
+ * Under `lock`; does not sleep. The caller unmaps `*m` with kunmap_cpu.
  */
 static int32_t vn_map(struct vn_vq *q, uint64_t a, int va, uint32_t len, uint8_t **m, uint32_t *fl)
 {
@@ -210,8 +226,8 @@ static int32_t vn_map(struct vn_vq *q, uint64_t a, int va, uint32_t len, uint8_t
 
 /** Copy `len` bytes between the guest's memory at `a`, by guest address or
  * QEMU's with `va`, and `out`, or from `in` into the guest when `in` is not
- * NULL, for the ring `q`: 0, or vn_map's -EFAULT or -EAGAIN. Any context;
- * does not sleep. */
+ * NULL, for the ring `q`: 0, or vn_map's -EFAULT or -EAGAIN. Under `lock`,
+ * as each step of a ring below. */
 static int vn_mem(struct vn_vq *q, uint64_t a, int va, const void *in, void *out, uint32_t len)
 {
     const uint8_t *src = (const uint8_t *)in;
@@ -453,10 +469,10 @@ static int vn_desc(struct vn_vq *q, uint32_t i, struct vn_desc *d)
     return (d->flags & DESC_INDIRECT) ? -EFAULT : 0;
 }
 
-/** The bytes the guest may write in the chain from `head` of `q`, the
- * receive ring's: 0 with the sum in `*room`; -EFAULT for a chain that
- * loops, holds a descriptor the device may only read or a bad one;
- * -EAGAIN. */
+/** The bytes the guest may write in the chain from `head` of `q`, the receive
+ * ring's: 0 with the sum in `*room`; -EFAULT for a chain that loops or is
+ * longer than VN_CHAIN, holds a descriptor the device may only read or a bad
+ * one; -EAGAIN. */
 static int vn_room(struct vn_vq *q, uint16_t head, uint32_t *room)
 {
     struct vn_desc d;
@@ -464,7 +480,7 @@ static int vn_room(struct vn_vq *q, uint16_t head, uint32_t *room)
     int r;
 
     for (;;) {
-        if (++steps > q->num) {
+        if (++steps > q->num || steps > VN_CHAIN) {
             return -EFAULT;
         }
         r = vn_desc(q, i, &d);
@@ -504,7 +520,7 @@ static int vn_fill(struct vnet *n, struct vn_vq *q, uint16_t head, const uint8_t
     while (off < total) {
         uint32_t doff = 0;
 
-        if (++steps > q->num) {
+        if (++steps > q->num || steps > VN_CHAIN) {
             return -EFAULT;
         }
         r = vn_desc(q, i, &d);
@@ -604,75 +620,95 @@ out:
 }
 
 /**
+ * Take the next chain of the transmit ring `q` whole into `txbuf` and put it
+ * on the used ring: 1 with the bytes in `*len`, or 0 there for a chain
+ * longer than any frame, which is dropped; 0 when the ring is empty;
+ * -EFAULT or -EAGAIN with the chain still the ring's. Under `lock`.
+ */
+static int vn_take(struct vnet *n, struct vn_vq *q, uint32_t *len)
+{
+    uint32_t got = 0, steps = 0, i;
+    uint16_t head, last = q->last_avail;
+    struct vn_desc d;
+    int over = 0, r;
+
+    r = vn_next(q, &head);
+    if (r <= 0) {
+        q->last_avail = last;
+        return r;
+    }
+    for (i = head;;) {
+        r = ++steps > q->num || steps > VN_CHAIN ? -EFAULT : vn_desc(q, i, &d);
+        if (r == 0 && (d.flags & DESC_WRITE)) {
+            r = -EFAULT;
+        }
+        if (r != 0) {
+            break;
+        }
+        if (d.len > VN_TXBUF - got) {
+            over = 1;
+        } else {
+            r = vn_mem(q, d.addr, 0, NULL, n->txbuf + got, d.len);
+            got += d.len;
+        }
+        if (r != 0 || !(d.flags & DESC_NEXT)) {
+            break;
+        }
+        i = d.next;
+    }
+    if (r == 0) {
+        r = vn_used(q, head, 0);
+    }
+    if (r != 0) {
+        q->last_avail = last;
+        return r;
+    }
+    *len = over ? 0 : got;
+    return 1;
+}
+
+/**
  * Take what the guest put on its transmit ring, at most VN_BUDGET frames,
  * and give each frame to the tap as a write would, after its chain is on
  * the used ring; then raise the ring's interrupt. A frame shorter than the
  * header and an Ethernet header, or longer than the interface carries, is
  * dropped. A page its pin does not hold now ends the pass with the chain
- * still the ring's, for the thread to bring the page in. The kernel thread
- * calls it, under the big lock. 1 when the budget ran out with frames left.
+ * still the ring's, for the thread to bring the page in. The thread calls
+ * it in the device's turn, which keeps the tap; `lock` is let go for each
+ * frame's way through the stack, during which a request may stop the ring.
+ * 1 when the budget ran out with frames left.
  */
 static int vn_tx(struct vnet *n)
 {
     struct vn_vq *q = &n->vq[VN_TX];
-    uint32_t budget = VN_BUDGET, done = 0;
-    struct vn_desc d;
-    uint16_t head, last;
-    int r;
+    uint32_t budget = VN_BUDGET, done = 0, len, hdr, flags;
+    struct tap *t;
+    int r = 0;
 
-    if (!vn_ready(n, q) || q->want) {
-        return 0;
+    flags = spin_lock_irqsave(&n->lock);
+    if (vn_ready(n, q) && !q->want) {
+        r = vn_used_init(q);
+        if (r == 0) {
+            r = vn_quiet(q, 1);
+        }
     }
-    r = vn_used_init(q);
-    if (r == 0) {
-        r = vn_quiet(q, 1);
-    }
-    while (r == 0 && budget != 0) {
-        uint32_t len = 0, steps = 0, i;
-        int over = 0;
-
-        last = q->last_avail;
-        r = vn_next(q, &head);
+    while (r == 0 && budget != 0 && vn_ready(n, q) && !q->want) {
+        r = vn_take(n, q, &len);
         if (r <= 0) {
             break;
         }
         r = 0;
-        for (i = head; r == 0;) {
-            if (++steps > q->num) {
-                r = -EFAULT;
-                break;
-            }
-            r = vn_desc(q, i, &d);
-            if (r == 0 && (d.flags & DESC_WRITE)) {
-                r = -EFAULT;
-            }
-            if (r != 0) {
-                break;
-            }
-            if (d.len > VN_TXBUF - len) {
-                over = 1;
-            } else {
-                r = vn_mem(q, d.addr, 0, NULL, n->txbuf + len, d.len);
-                len += d.len;
-            }
-            if (r != 0 || !(d.flags & DESC_NEXT)) {
-                break;
-            }
-            i = d.next;
-        }
-        if (r == 0) {
-            r = vn_used(q, head, 0);
-        }
-        if (r != 0) {
-            q->last_avail = last;
-            break;
-        }
-        if (!over && len >= n->hdr + ETH_HDR_SIZE) {
-            n->from_guest++;
-            (void)tap_inject(n->tap, n->txbuf + n->hdr, len - n->hdr);
-        }
         done++;
         budget--;
+        hdr = n->hdr;
+        if (len < hdr + ETH_HDR_SIZE) {
+            continue;
+        }
+        n->from_guest++;
+        t = n->tap;
+        spin_unlock_irqrestore(&n->lock, flags);
+        (void)tap_inject(t, n->txbuf + hdr, len - hdr);
+        flags = spin_lock_irqsave(&n->lock);
     }
     if (done) {
         vn_notify(n, q);
@@ -680,6 +716,7 @@ static int vn_tx(struct vnet *n)
     if (r == -EFAULT) {
         vn_break(n, q);
     }
+    spin_unlock_irqrestore(&n->lock, flags);
     return budget == 0;
 }
 
@@ -711,13 +748,14 @@ static void vn_kick_hangup(struct eventfd_hook *h)
  * Ask the guest for no more kicks on the receive ring while it has buffers,
  * as Linux's handle_rx keeps the ring's notifications off: a kick of it
  * matters only once the tap holds frames the ring had no room for, and
- * `vn_next` asks for kicks again when it finds the ring empty. Under the
- * big lock.
+ * `vn_next` asks for kicks again when it finds the ring empty. Returns the
+ * device's tap, or NULL, which the device's turn keeps for the thread.
  */
-static void vn_rx_quiet(struct vnet *n)
+static struct tap *vn_rx_quiet(struct vnet *n)
 {
     struct vn_vq *q = &n->vq[VN_RX];
     uint32_t flags = spin_lock_irqsave(&n->lock);
+    struct tap *t = n->tap;
     uint16_t idx;
 
     if (vn_ready(n, q) && !q->want && vn_used_init(q) == 0 && vn_quiet(q, 1) == 0) {
@@ -727,20 +765,20 @@ static void vn_rx_quiet(struct vnet *n)
         }
     }
     spin_unlock_irqrestore(&n->lock, flags);
+    return t;
 }
 
 /**
  * Bring in the page of the guest's memory a ring of `n` wants, the first
  * ring's that does, and kick the ring to go on, or break it when the page
  * cannot be had, as Linux's copy through the owner's tables fails with
- * -EFAULT. The request is read under `lock`, which the receive path holds
- * while it writes one. A request of a table that has since been replaced,
- * or a refill during which the table changed, which `gen` tells, is let go
- * and the ring kicked to look again in the current table, never broken.
- * The refill may sleep, letting the big lock go; `refilling` keeps a
- * change of the table or a reset from letting the pin go meanwhile. 1 when
- * a request was taken, after which `n` may have gone; 0 when no ring
- * wants a page. Under the big lock.
+ * -EFAULT. A request of a table that has since been replaced, or a refill
+ * during which the table changed, which `gen` tells, is let go and the ring
+ * kicked to look again in the current table, never broken. The refill may
+ * sleep; the device's turn, in which the thread calls this, keeps a change
+ * of the table or a reset from letting the pin go meanwhile. It takes the
+ * big lock for the refill, which every use of a pin needs. 1 when a request
+ * was taken; 0 when no ring wants a page.
  */
 static int vn_refill(struct vnet *n)
 {
@@ -770,8 +808,12 @@ static int vn_refill(struct vnet *n)
         vn_wake(q);
         return 1;
     }
-    n->refilling++;
-    r = pin ? pin_refill(pin, page) : -EFAULT;
+    r = -EFAULT;
+    if (pin) {
+        bkl_enter();
+        r = pin_refill(pin, page);
+        bkl_exit();
+    }
     flags = spin_lock_irqsave(&n->lock);
     if (q->want && q->want_gen == gen) {
         q->want = 0;
@@ -781,8 +823,6 @@ static int vn_refill(struct vnet *n)
     }
     spin_unlock_irqrestore(&n->lock, flags);
     vn_wake(q);
-    n->refilling--;
-    wq_wake_all(&vn_idle_wq);
     return 1;
 }
 
@@ -793,50 +833,101 @@ static int vn_has_work(void *arg)
     return vn_work != 0;
 }
 
+/** Let go of a hold of `n`, whose last one frees it. */
+static void vn_put(struct vnet *n)
+{
+    uint32_t flags = spin_lock_irqsave(&vn_devs_lock);
+    int last = --n->refs == 0;
+
+    spin_unlock_irqrestore(&vn_devs_lock, flags);
+    if (last) {
+        kfree(n);
+    }
+}
+
+/** The first device this round of the thread's has not come to, with a hold,
+ * or NULL when it has come to all. The list may change between two calls. */
+static struct vnet *vn_visit(void)
+{
+    uint32_t flags = spin_lock_irqsave(&vn_devs_lock);
+    struct vnet *n;
+
+    for (n = vn_devs; n && n->round == vn_round; n = n->next) {
+    }
+    if (n) {
+        n->round = vn_round;
+        n->refs++;
+    }
+    spin_unlock_irqrestore(&vn_devs_lock, flags);
+    return n;
+}
+
+/** The thread's turn at the rings of `n`: take a kicked transmit ring, its
+ * frames given to the stack as one batch of TCP's acknowledgements
+ * (`tcp_batch_begin`), and offer a kicked receive ring the frames waiting in
+ * the tap. */
+static void vn_serve(struct vnet *n)
+{
+    struct tap *t;
+    int more;
+
+    if (n->vq[VN_TX].kicked) {
+        n->vq[VN_TX].kicked = 0;
+        sched_mb(); /* the flag, then the ring */
+        tcp_batch_begin();
+        more = vn_tx(n);
+        tcp_batch_end();
+        if (more) {
+            vn_wake(&n->vq[VN_TX]);
+        }
+    }
+    if (n->vq[VN_RX].kicked) {
+        n->vq[VN_RX].kicked = 0;
+        sched_mb();
+        t = vn_rx_quiet(n);
+        if (t) {
+            tap_backend_drain(t);
+        }
+    }
+}
+
 /**
- * One pass of the thread: take each kicked transmit ring, its frames given
- * to the stack as one batch of TCP's acknowledgements (`tcp_batch_begin`),
- * offer each kicked receive ring the frames waiting in the tap, and then
- * bring in one page a ring wants, whose kick brings the thread round
- * again. Under the big lock.
+ * One pass of the thread: a round over the devices' rings, and then one that
+ * ends with the first page a ring wants, whose kick brings the thread round
+ * again.
  */
 static void vn_pass(void)
 {
     struct vnet *n;
-    int more;
+    int refilled = 0;
 
     vn_work = 0;
     sched_mb(); /* the flag, then the rings' */
-    for (n = vn_devs; n; n = n->next) {
-        if (n->vq[VN_TX].kicked) {
-            n->vq[VN_TX].kicked = 0;
-            tcp_batch_begin();
-            more = vn_tx(n);
-            tcp_batch_end();
-            if (more) {
-                vn_wake(&n->vq[VN_TX]);
-            }
-        }
-        if (n->vq[VN_RX].kicked) {
-            n->vq[VN_RX].kicked = 0;
-            if (n->tap) {
-                vn_rx_quiet(n);
-                tap_backend_drain(n->tap);
-            }
-        }
+    vn_round++;
+    while ((n = vn_visit()) != NULL) {
+        mutex_lock(&n->turn);
+        vn_serve(n);
+        mutex_unlock(&n->turn);
+        vn_put(n);
     }
-    for (n = vn_devs; n && !vn_refill(n); n = n->next) {
+    vn_round++;
+    while (!refilled && (n = vn_visit()) != NULL) {
+        mutex_lock(&n->turn);
+        refilled = vn_refill(n);
+        mutex_unlock(&n->turn);
+        vn_put(n);
     }
 }
 
 /** The kernel thread, `vhost-net`: wait for a kick, then make a pass. An
- * ordinary thread, as Linux's vhost worker is. It holds the big lock, as
- * every kernel thread does, and the tick does not switch it
+ * ordinary thread, as Linux's vhost worker is. It gives up the big lock a
+ * kernel thread starts with; the tick does not switch it
  * (`no_tick_switch`), so it gives way where it sleeps and at a service
  * point after each pass, as that worker calls cond_resched between works
  * (drivers/vhost/vhost.c:440). */
 static void vn_main(void)
 {
+    bkl_exit();
     arch_irq_enable();
     for (;;) {
         sched_service_point();
@@ -845,10 +936,19 @@ static void vn_main(void)
     }
 }
 
-/** The tap's `gone`: its descriptor's last close let the backend go, so
- * the rings have no tap. The device holds the descriptor while it has the
- * tap (`tapfile`), so this comes only if the tap is let go some other way.
- * Under the big lock. */
+/** Wait for the thread's turn at `n` that is under way, if one is, to end,
+ * so that what a change under `lock` took from the device may go: a later
+ * turn sees the change. May sleep. */
+static void vn_quiesce(struct vnet *n)
+{
+    mutex_lock(&n->turn);
+    mutex_unlock(&n->turn);
+}
+
+/** The tap's `gone`: the tap let the backend go, so the rings have none, and
+ * the thread gives it no more frames once this returns. The device holds
+ * the tap's descriptor while it has the tap (`tapfile`), so this comes when
+ * the tap's network namespace ends. May sleep. */
 static void vn_gone(struct tap_backend *b)
 {
     struct vnet *n = (struct vnet *)b;
@@ -858,12 +958,12 @@ static void vn_gone(struct tap_backend *b)
     n->vq[VN_RX].backend = 0;
     n->vq[VN_TX].backend = 0;
     spin_unlock_irqrestore(&n->lock, flags);
+    vn_quiesce(n);
 }
 
 /** A pin's holder: the owner's address space ended and took the guest's
- * pages back; no ring touches them again, and a receive under way has
- * ended once `lock` is taken. Under the big lock, which keeps the thread
- * off the rings. */
+ * pages back; no ring touches them again, and a copy under way has ended
+ * once `lock` is taken. */
 static void vn_release(struct pin *pin, void *owner)
 {
     struct vnet *n = (struct vnet *)owner;
@@ -879,9 +979,8 @@ static void vn_release(struct pin *pin, void *owner)
 }
 
 /** A pin's holder's `forget`: a change of the guest's pages took some from
- * a region's pin; a receive that may use one has ended once `lock` is
- * taken, and the transmit thread, which holds the big lock while it copies,
- * is not in the middle of one. */
+ * a region's pin; a copy of either ring that may use one has ended once
+ * `lock` is taken. */
 static void vn_forget(struct pin *pin, void *owner)
 {
     struct vnet *n = (struct vnet *)owner;
@@ -890,21 +989,6 @@ static void vn_forget(struct pin *pin, void *owner)
     (void)pin;
     flags = spin_lock_irqsave(&n->lock);
     spin_unlock_irqrestore(&n->lock, flags);
-}
-
-/** The thread's refill condition: no refill of `arg`'s regions sleeps. */
-static int vn_not_refilling(void *arg)
-{
-    return ((struct vnet *)arg)->refilling == 0;
-}
-
-/** Wait until the thread is not refilling a region of `n`, so that a pin
- * may go. Under the big lock; may sleep. */
-static void vn_quiesce(struct vnet *n)
-{
-    while (n->refilling != 0) {
-        (void)wq_wait_event_idle(&vn_idle_wq, vn_not_refilling, n);
-    }
 }
 
 /** Unpin the regions of the first `count` of `reg` that `which` marks,
@@ -1031,9 +1115,9 @@ fail:
  * and a write-back's taking of write access is such a change. 0; -E2BIG for
  * more than VHOST_NET_REGIONS; -EFAULT for an unreadable table or a bad
  * region; -ENOMEM; each of which leaves the old table. The old pins go once
- * no refill of the thread's uses them. Under the big lock and the device's
- * mutex, which keeps the table and the owner as they are while a pin
- * sleeps.
+ * no refill of the thread's uses them. Under the big lock, which the pins
+ * need, and the device's mutex, which keeps the table and the owner as they
+ * are while a pin sleeps.
  */
 static int32_t vn_set_mem(struct vnet *n, uintptr_t arg)
 {
@@ -1088,17 +1172,21 @@ static int vn_in_memory(struct vnet *n, uint64_t va, uint64_t len)
  * vhost_vq_access_ok asks before a ring gets its backend. */
 static int vn_rings_ok(struct vnet *n, struct vn_vq *q)
 {
-    return q->addr_set && q->num && vn_in_memory(n, q->desc, 16u * (uint64_t)q->num) &&
-           vn_in_memory(n, q->avail, 6u + 2u * (uint64_t)q->num) &&
-           vn_in_memory(n, q->used, 6u + 8u * (uint64_t)q->num);
+    uint32_t flags = spin_lock_irqsave(&n->lock);
+    int ok = q->addr_set && q->num && vn_in_memory(n, q->desc, 16u * (uint64_t)q->num) &&
+             vn_in_memory(n, q->avail, 6u + 2u * (uint64_t)q->num) &&
+             vn_in_memory(n, q->used, 6u + 8u * (uint64_t)q->num);
+
+    spin_unlock_irqrestore(&n->lock, flags);
+    return ok;
 }
 
 /**
  * Let go of the tap when neither ring has it, logging the frames moved, and
  * then of its descriptor, whose release is the tap's last close when the
  * program has closed its own. The tap's lock, which `tap_backend_set`
- * takes, waits for a receive under way. Under the big lock; the release
- * may sleep.
+ * takes, waits for a receive under way, and `vn_quiesce` for the frames the
+ * thread gives. Under the big lock, which the release needs; may sleep.
  */
 static void vn_detach(struct vnet *n)
 {
@@ -1114,6 +1202,7 @@ static void vn_detach(struct vnet *n)
         flags = spin_lock_irqsave(&n->lock);
         n->tap = 0;
         spin_unlock_irqrestore(&n->lock, flags);
+        vn_quiesce(n);
         vn_detaches++;
         vn_detached_to += n->to_guest;
         vn_detached_from += n->from_guest;
@@ -1144,6 +1233,7 @@ static int32_t vn_set_backend(struct vnet *n, uint32_t index, int32_t fd)
         flags = spin_lock_irqsave(&n->lock);
         q->backend = 0;
         spin_unlock_irqrestore(&n->lock, flags);
+        vn_quiesce(n);
         vn_detach(n);
         return 0;
     }
@@ -1181,7 +1271,7 @@ static int32_t vn_set_backend(struct vnet *n, uint32_t index, int32_t fd)
 }
 
 /** Replace the eventfd `*slot` with that of descriptor `fd`, or none with
- * -1, under `lock`, since the receive path signals it. 0, or eventfd_get's
+ * -1, under `lock`, under which the rings signal it. 0, or eventfd_get's
  * -EBADF or -EINVAL. */
 static int32_t vn_set_fd(struct vnet *n, struct eventfd **slot, int32_t fd)
 {
@@ -1260,8 +1350,9 @@ static int32_t vn_set_kick(struct vn_vq *q, int32_t fd)
 
 /** Stop every ring and let go of the tap, the eventfds, the descriptors
  * held, the pins and the owner, as Linux's vhost_dev_reset_owner. Under the
- * big lock and the device's mutex, so that no request of the owner's other
- * threads runs while a release or the wait for a refill sleeps; may sleep. */
+ * big lock, which the releases and the pins need, and the device's mutex, so
+ * that no request of the owner's other threads runs while a release or the
+ * wait for the thread's turn sleeps; may sleep. */
 static void vn_reset(struct vnet *n)
 {
     struct vn_region *old;
@@ -1279,8 +1370,10 @@ static void vn_reset(struct vnet *n)
         (void)vn_set_kick(q, VN_UNBIND);
         (void)vn_set_fd(n, &q->call, VN_UNBIND);
         (void)vn_set_fd(n, &q->err, VN_UNBIND);
+        flags = spin_lock_irqsave(&n->lock);
         k_memset(q, 0, sizeof(*q));
         q->n = n;
+        spin_unlock_irqrestore(&n->lock, flags);
     }
     old = n->reg;
     nold = n->nreg;
@@ -1294,11 +1387,13 @@ static void vn_reset(struct vnet *n)
         vn_unpin(old, nold, vn_pins_but(old, nold, 0, 0));
         kfree(old);
     }
-    n->last = 0;
     n->mm = 0;
+    flags = spin_lock_irqsave(&n->lock);
+    n->last = 0;
     n->features = 0;
     n->hdr = 0;
     n->dead = 0;
+    spin_unlock_irqrestore(&n->lock, flags);
 }
 
 /** VHOST_SET_VRING_NUM, VHOST_SET_VRING_BASE, VHOST_GET_VRING_BASE and the
@@ -1502,8 +1597,8 @@ static int32_t vn_ioctl_owner(struct vnet *n, uint32_t req, uintptr_t arg)
  * and -ENOTTY for another request. Each request but the two that read the
  * features runs under the device's mutex, as Linux's vhost_net_ioctl takes
  * `dev->mutex`, so that one that sleeps, VHOST_RESET_OWNER waiting for the
- * thread's refill among them, lets no other change the device midway.
- * Under the big lock.
+ * thread's turn among them, lets no other change the device midway. Under
+ * the big lock, which pins, descriptors and their releases need.
  */
 static int32_t vn_ioctl(fd_entry_t *e, uint32_t req, uintptr_t arg)
 {
@@ -1532,6 +1627,7 @@ static int32_t vn_ioctl(fd_entry_t *e, uint32_t req, uintptr_t arg)
 static int32_t vn_open(struct devfs_node *node, struct fd_entry *e, int flags)
 {
     struct vnet *n;
+    uint32_t irq;
 
     (void)node;
     (void)flags;
@@ -1541,6 +1637,7 @@ static int32_t vn_open(struct devfs_node *node, struct fd_entry *e, int flags)
     }
     spin_lock_init(&n->lock, "vnet");
     mutex_init(&n->mutex, "vhost-net");
+    mutex_init(&n->turn, "vhost-net turn");
     n->tb.rx = vn_rx;
     n->tb.gone = vn_gone;
     n->holder.release = vn_release;
@@ -1549,18 +1646,22 @@ static int32_t vn_open(struct devfs_node *node, struct fd_entry *e, int flags)
     n->holder.forget = vn_forget;
     n->vq[VN_RX].n = n;
     n->vq[VN_TX].n = n;
+    n->refs = 1;
+    irq = spin_lock_irqsave(&vn_devs_lock);
     n->next = vn_devs;
     vn_devs = n;
+    spin_unlock_irqrestore(&vn_devs_lock, irq);
     e->priv = n;
     return 0;
 }
 
-/** The last close: the device stops and goes, once a request that sleeps
- * has let the mutex go. Under the big lock, which keeps the thread off the
- * list. */
+/** The last close: the device stops, once a request that sleeps has let the
+ * mutex go, and is freed, by the thread if it has just come to it. Under the
+ * big lock, which `vn_reset` needs. */
 static void vn_close(fd_entry_t *e)
 {
     struct vnet *n = (struct vnet *)e->priv, **pp;
+    uint32_t flags;
 
     if (!n) {
         return;
@@ -1569,12 +1670,14 @@ static void vn_close(fd_entry_t *e)
     mutex_lock(&n->mutex);
     vn_reset(n);
     mutex_unlock(&n->mutex);
+    flags = spin_lock_irqsave(&vn_devs_lock);
     for (pp = &vn_devs; *pp && *pp != n; pp = &(*pp)->next) {
     }
     if (*pp) {
         *pp = n->next;
     }
-    kfree(n);
+    spin_unlock_irqrestore(&vn_devs_lock, flags);
+    vn_put(n);
 }
 
 static const struct file_ops vn_ops = {NULL, NULL, NULL, vn_ioctl, vn_close, NULL, NULL, 0};
