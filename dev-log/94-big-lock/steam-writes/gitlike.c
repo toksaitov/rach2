@@ -2,8 +2,10 @@
  * gitlike.c: an init that makes one commit with the calls of git 2.43's
  * `git commit`, none of which syncs, says `cut` and waits for the host to end
  * the machine. On the kernel's line, `packed` moves the branch to packed-refs
- * before the commit, as `git gc` does, `other` has another program sync a file
- * of its own behind it, and `late` waits ten seconds more.
+ * and syncs before the commit, `gc` moves it with the calls of `git gc` and
+ * makes no commit, `between` moves it so inside the commit, behind the index,
+ * `other` has another program sync a file of its own behind it all, and `late`
+ * waits ten seconds more.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -36,7 +38,20 @@ static void object(const char *dir, const char *name, const char *text)
         printf("gitlike: %s: %s\n", to, strerror(errno));
 }
 
-static void commit(const char *n)
+/** Move the branch to packed-refs, as `git pack-refs` does: the new file by a
+ * rename, then the branch's own file away under its lock. */
+static void pack(void)
+{
+    put("/mnt/git/packed-refs.lock", "", O_EXCL);
+    put("/mnt/git/packed-refs.new", "c1 master\n", O_EXCL);
+    rename("/mnt/git/packed-refs.new", "/mnt/git/packed-refs");
+    put("/mnt/git/refs/master.lock", "", O_EXCL);
+    unlink("/mnt/git/refs/master");
+    unlink("/mnt/git/refs/master.lock");
+    unlink("/mnt/git/packed-refs.lock");
+}
+
+static void commit(const char *n, int between)
 {
     char dir[64], ref[64];
 
@@ -44,6 +59,8 @@ static void commit(const char *n)
     object(dir, "blob", "the file's bytes\n");
     put("/mnt/git/index.lock", n, O_EXCL);
     rename("/mnt/git/index.lock", "/mnt/git/index");
+    if (between)
+        pack();
     snprintf(dir, sizeof(dir), "/mnt/git/objects/c%s", n);
     object(dir, "commit", "the commit\n");
     put("/mnt/git/HEAD.lock", "", O_EXCL);
@@ -79,7 +96,7 @@ int main(void)
     mkdir("/mnt/git/refs", 0755);
     mkdir("/mnt/other", 0755);
     put("/mnt/other/old", "old\n", 0);
-    commit("1");
+    commit("1", 0);
     fd = open("/proc/cmdline", O_RDONLY);
     read(fd, line, sizeof(line) - 1);
     if (strstr(line, "packed")) {
@@ -88,7 +105,10 @@ int main(void)
     }
     sync();
     sleep(1);
-    commit("2");
+    if (strstr(line, "gc"))
+        pack();
+    else
+        commit("2", strstr(line, "between") != NULL);
     if (strstr(line, "other")) {
         fd = open("/mnt/other/old", O_WRONLY);
         pwrite(fd, "new\n", 4, 0);

@@ -1,8 +1,8 @@
 #!/bin/sh
 # gitcut.sh PROGRAM KERNEL WORDS [MODULES]: end a guest right behind the
 # commit of gitlike.c, built as PROGRAM by ../timers-graphics/build.sh, and
-# print what its disk holds then. WORDS is none, or some of packed, other and
-# late in one word, as packed-late. KERNEL is one of ours or, with MODULES, the
+# print what its disk holds then. WORDS is none, or some of packed, gc, between,
+# other and late in one word, as packed-late. KERNEL is one of ours or, with MODULES, the
 # package of a NixOS kernel's modules, Linux's. The disk is a new volume in
 # TMPDIR, ext2 or, with FS=ext4, Linux's ext4, whose journal e2fsck then plays
 # back; the host keeps its writes when QEMU is killed, so what the guest sent
