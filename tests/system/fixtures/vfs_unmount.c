@@ -438,6 +438,13 @@ struct vfs_stamp {
     int on;
 };
 
+/** Make `st` the stamp `seq`, checked when `on` is set. */
+static void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
+{
+    st->seq = seq;
+    st->on = on;
+}
+
 /** The last walk's stamp, which the fixture's walks leave unchecked. */
 static void vfs_stamp_get(struct vfs_stamp *st)
 {
@@ -490,6 +497,14 @@ static void wq_wake_all(int *q)
 }
 
 static int unmount_mount(struct vfs_mount *m, int spread);
+static int reap_pass(void);
+
+/** The lazy unmounts' last step: one pass, since no operation of the one
+ * thread is under way to wait for. */
+static void reap_after_walks(void)
+{
+    (void)reap_pass();
+}
 
 #include "unmount.inc"
 
