@@ -1538,6 +1538,24 @@ void proc_ref_put(process_t *p);
  */
 int proc_tid_gone(const process_t *t);
 
+/** Whether the record `t`, which the caller found by the id of a process and
+ * keeps, names no process any more: NULL, or off the list with its process.
+ * The old leader of a process whose place an execve of another thread has taken
+ * since the lookup (`proc_exchange_pids`) still names the process, by its `tg`,
+ * where Linux's kill finds the new leader by looking the id up again
+ * (kernel/signal.c, kill_pid_info). It takes no lock. */
+int proc_pid_gone(const process_t *t);
+
+/**
+ * The record that has the id `pid` now, or NULL when none has it or the one
+ * that has it is still being built or has let it go (`proc_tid_gone`). The
+ * record and its state are read between two moves of the index, so the answer
+ * is never the old leader of a process that lives on under another, which
+ * `get_process` may give to a caller that reads the state after it. The caller
+ * is in a read section of RCU or holds the list lock.
+ */
+process_t *get_process_now(uint32_t pid);
+
 /** Whether the record `p` is a kernel thread: a live record with no
  * address space that was started at a kernel entry (`setup_process_stack`),
  * marked in a call or not, or that is in no call; a user thread is without

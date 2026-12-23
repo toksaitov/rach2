@@ -29,14 +29,16 @@
  *
  * As uid 1000, one clone makes a user, a PID and a network namespace, as
  * Chromium's sandbox does; in them the child is pid 1, with uid 65534 until a
- * map covers it. After unshare of a user namespace the process writes its
- * maps, is uid 0, reads its map back with its uid in the parent's terms,
- * cannot write the map twice, may chroot, and may make the other kinds. With
- * its own uid mapped to itself, it runs a set-uid program of root's as itself,
- * since its namespace does not map root. A helper that shares its directories
- * chroots to /proc/self/fdinfo and ends, as Chromium's sandbox has one do, and
- * the process is left with a root that has nothing in it, while a descriptor
- * of /proc it opened before still reaches /proc/self/fd. A file of
+ * map covers it. After unshare of a user namespace the process may not empty
+ * its list of groups before the group map is written, since a user who could
+ * drop a group there would open a file whose mode shuts that group out; it
+ * writes its maps, is uid 0, reads its map back with its uid in the parent's
+ * terms, cannot write the map twice, may chroot, and may make the other kinds.
+ * With its own uid mapped to itself, it runs a set-uid program of root's as
+ * itself, since its namespace does not map root. A helper that shares its
+ * directories chroots to /proc/self/fdinfo and ends, as Chromium's sandbox has
+ * one do, and the process is left with a root that has nothing in it, while a
+ * descriptor of /proc it opened before still reaches /proc/self/fd. A file of
  * /proc/self/fdinfo has a descriptor's offset and flags. On x86-64 an unshare
  * of a flag past 32 bits is EINVAL.
  *
@@ -62,6 +64,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
@@ -130,6 +133,7 @@ enum row {
     R_SANDBOX,
     R_USER_BECOME,
     R_USER_UNMAPPED,
+    R_USER_GROUPS,
     R_USER_MAPS,
     R_USER_IDS,
     R_USER_BACK,
@@ -187,6 +191,7 @@ static const char *const assertion_id[ROWS] = {"segment",
                                                "sandbox-clone",
                                                "user-uid-1000",
                                                "user-unmapped-65534",
+                                               "user-setgroups-early",
                                                "user-write-maps",
                                                "user-mapped-ids",
                                                "user-map-reads-back",
@@ -1229,10 +1234,10 @@ static int sandbox(void)
 }
 
 /**
- * Check a user namespace made by uid 1000: unmapped ids read as 65534, the
- * maps can be written once and read back, and the mapped root may chroot and
- * make namespaces of the other kinds. Returns 0, or 1 after printing the
- * failure.
+ * Check a user namespace made by uid 1000: unmapped ids read as 65534,
+ * setgroups is refused before the group map is written, the maps can be written
+ * once and read back, and the mapped root may chroot and make namespaces of the
+ * other kinds. Returns 0, or 1 after printing the failure.
  */
 static int user(void)
 {
@@ -1245,6 +1250,9 @@ static int user(void)
     }
     if (unshare(CLONE_NEWUSER) != 0 || getuid() != 65534 || getgid() != 65534) {
         return fail(R_USER_UNMAPPED, "ids outside the maps read as 65534");
+    }
+    if (setgroups(0, NULL) == 0 || errno != EPERM) {
+        return fail(R_USER_GROUPS, "setgroups is refused before the group map is written");
     }
     if (put("/proc/self/uid_map", map) != 0 || put("/proc/self/setgroups", "deny") != 0 ||
         put("/proc/self/gid_map", map) != 0) {

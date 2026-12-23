@@ -5778,7 +5778,9 @@ static void sig_hold_give(struct sig_hold *h)
  * before the post, or end the whole process when the signal is fatal to it
  * (`sig_complete`). Any thread that does not block the signal may take it. A
  * process whose threads have all ended takes nothing, and neither does a kernel
- * thread (`proc_is_kthread`). SIGKILL and SIGSTOP cannot be caught, so a
+ * thread (`proc_is_kthread`). When `target` has left the list and its process
+ * lives on, as the old leader does whose place another thread's execve took,
+ * the leader of now stands for it. SIGKILL and SIGSTOP cannot be caught, so a
  * pending SIGKILL is honored even before delivery by leaving it pending for the
  * default path. A multiprocess send (`multi`) also reaches children being built
  * (`sig_fork_pending`); a single-process send does not. The caller holds the
@@ -5795,6 +5797,9 @@ static void sig_post_process(process_t *target, int signo, const struct k_siginf
     }
     tg = target->tg;
     sig_hold_take(&h, target, signo, multi);
+    if (!proc_pid_gone(target) && target->state == PROC_UNUSED) {
+        target = tg->leader;
+    }
     if (target->state != PROC_UNUSED && !proc_is_kthread(target) && tg->live != 0 &&
         sig_prepare(target, signo, info) && !(tg->pending & KSIG_BIT(signo))) {
         taker = sig_fatal_taker(target, signo, 1);
@@ -6223,7 +6228,7 @@ static int32_t do_kill(int pid, int signo)
         return kill_many(pid, signo);
     }
     target = sig_target_get(pid, &locked);
-    if (!target || target->state == PROC_UNUSED) {
+    if (proc_pid_gone(target)) {
         rc = -ESRCH;
     } else if (!cred_may_signal(target, signo)) {
         rc = -EPERM;
@@ -6239,8 +6244,10 @@ static int32_t do_kill(int pid, int signo)
  * tkill and tgkill: send `signo` to the thread `tid` alone, which must be a
  * thread of the process `tgid` unless `tgid` is 0. Both ids are positive: a
  * thread id is never a kill(2) group selector, so a zero or negative one is
- * -EINVAL, not a group. A thread that has ended but keeps its id
- * (`proc_tid_gone`) is checked and discards the signal. The checks run in
+ * -EINVAL, not a group. A thread that has ended is checked and discards the
+ * signal, one that let its id go since it was found among them, as
+ * do_send_specific has it, unless its process has gone too
+ * (`proc_pid_gone`). The checks run in
  * the order of Linux 6.12's do_tkill: -EINVAL for the ids, -ESRCH for no
  * such thread of that process, as do_send_specific finds and matches it,
  * and only then -EINVAL for a signal out of range and -EPERM from the
@@ -6259,7 +6266,7 @@ static int32_t do_tkill(int tgid, int tid, int signo)
         return -EINVAL;
     }
     t = sig_target_get(tid, &locked);
-    if (proc_tid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
+    if (proc_pid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -6411,7 +6418,7 @@ long sys_rt_sigqueueinfo(isr_params_t *params)
         return -EPERM;
     }
     target = sig_target_get(pid, &locked);
-    if (!target || target->state == PROC_UNUSED) {
+    if (proc_pid_gone(target)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -6548,9 +6555,9 @@ out:
  * is looked for, as do_rt_tgsigqueueinfo has them; -ESRCH for no such
  * thread of that process; and only then -EINVAL for a signal out of range
  * and -EPERM from the permission, as do_send_specific's
- * check_kill_permission tests them. A thread that has ended but keeps its
- * id (`proc_tid_gone`), an unreaped process's leader among them, is checked
- * and discards the signal. It runs as kill does, without the big lock in
+ * check_kill_permission tests them. A thread that has ended, an unreaped
+ * process's leader among them, is checked and discards the signal, as for
+ * `do_tkill`. It runs as kill does, without the big lock in
  * the first namespaces.
  */
 long sys_rt_tgsigqueueinfo(isr_params_t *params)
@@ -6576,7 +6583,7 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
         return -EPERM;
     }
     t = sig_target_get(tid, &locked);
-    if (proc_tid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
+    if (proc_pid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -8385,7 +8392,7 @@ long sys_getresgid(isr_params_t *params)
  * keeps them, so that getgroups gives them back in order. -EINVAL for a
  * longer list, -1 or an ID the user namespace does not map, -EPERM for a caller
  * without CAP_SETGID there (`id_capable`) or one whose namespace denies
- * setgroups (`ns_setgroups_denied`), -EFAULT, or -ENOMEM.
+ * setgroups or has no group map yet (`ns_may_setgroups`), -EFAULT, or -ENOMEM.
  */
 long sys_setgroups(isr_params_t *params)
 {
@@ -8398,7 +8405,7 @@ long sys_setgroups(isr_params_t *params)
     if (size > NGROUPS_MAX) {
         return -EINVAL; /* sized before privilege, the order Linux reports */
     }
-    if (!id_capable(CAP_SETGID) || ns_setgroups_denied(current_proc)) {
+    if (!id_capable(CAP_SETGID) || !ns_may_setgroups(proc_userns(current_proc))) {
         return -EPERM;
     }
     list = proc_groups_alloc(size);
@@ -8592,7 +8599,7 @@ static int rlimit_target(uint32_t pid, process_t **out)
         return 0;
     }
     p = proc_named_ref(pid);
-    if (!p || p->state == PROC_UNUSED) {
+    if (proc_pid_gone(p)) {
         proc_ref_put(p);
         return -ESRCH;
     }
@@ -12685,7 +12692,7 @@ static int32_t cap_read(uint32_t pid, struct cap_data *d)
 
     rcu_read_lock();
     p = pid == 0 ? current_proc : proc_named(pid);
-    if (p && p->state != PROC_UNUSED) {
+    if (!proc_pid_gone(p)) {
         c = proc_cred(p);
         for (i = 0; i < 2; i++) {
             d[i].permitted = cred_cap_prm(c, i);

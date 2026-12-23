@@ -12,6 +12,7 @@
  */
 
 #include "ns.h"
+#include "mutex.h"
 #include "pidfd.h"
 #include "smp.h"
 #include "cgroup/cgroup.h"
@@ -325,10 +326,38 @@ static struct cgroup *cgroupns_root_of(const struct process *p)
 
 /* ---- ids ---- */
 
-/** Extent `i` of the map `m` in the order /proc/PID/uid_map lists them. */
-static const struct ns_extent *idmap_at(const struct ns_idmap *m, uint32_t i)
+/* Held to write a user namespace's map or its setgroups file, and to judge
+ * setgroups(2) by both, as Linux's userns_state_mutex
+ * (kernel/user_namespace.c:27): of two writers of one map one succeeds, and
+ * setgroups is denied before the group map is written or never. Who holds it
+ * takes no other lock but memory's. */
+static struct mutex userns_state = {0,
+                                    -1,
+                                    0,
+                                    {0}
+#ifdef RACH2_LOCKDEP
+                                    ,
+                                    LOCKDEP_MAP_STATIC("userns_state")
+#endif
+};
+
+/** The number of extents of the map `m`, read once and before them. A map is
+ * written once, its number last (`idmap_store`), so a reader needs no lock: it
+ * finds the map empty or whole, as Linux's readers do past their smp_rmb
+ * (kernel/user_namespace.c:325, 391). */
+static uint32_t idmap_extents(const struct ns_idmap *m)
 {
-    return m->extents <= NS_BASE_EXTENTS ? &m->base[i] : &m->forward[i];
+    uint32_t n = *(volatile const uint32_t *)&m->extents;
+
+    k_barrier();
+    return n;
+}
+
+/** Extent `i` of the `n` of the map `m` (`idmap_extents`), in the order
+ * /proc/PID/uid_map lists them. */
+static const struct ns_extent *idmap_at(const struct ns_idmap *m, uint32_t n, uint32_t i)
+{
+    return n <= NS_BASE_EXTENTS ? &m->base[i] : &m->forward[i];
 }
 
 /**
@@ -339,11 +368,11 @@ static const struct ns_extent *idmap_at(const struct ns_idmap *m, uint32_t i)
  */
 static const struct ns_extent *idmap_down(const struct ns_idmap *m, uint32_t id, uint32_t count)
 {
-    uint32_t last = id + count - 1u, lo = 0, hi = m->extents, i;
+    uint32_t n = idmap_extents(m), last = id + count - 1u, lo = 0, hi = n, i;
     const struct ns_extent *e;
 
-    if (m->extents <= NS_BASE_EXTENTS) {
-        for (i = 0; i < m->extents; i++) {
+    if (n <= NS_BASE_EXTENTS) {
+        for (i = 0; i < n; i++) {
             e = &m->base[i];
             if (id - e->first < e->count && last - e->first < e->count) {
                 return e;
@@ -367,14 +396,12 @@ static const struct ns_extent *idmap_down(const struct ns_idmap *m, uint32_t id,
 
 /** The extent of `m` that holds the kernel's id `kid`, or NULL, as Linux's
  * map_id_up finds it: in the order written, or by halves in the copy
- * sorted by `lower`. It takes no lock: a map is written once, its number
- * of extents last (`idmap_store`), and the number is read here once. */
+ * sorted by `lower`. */
 static const struct ns_extent *idmap_up(const struct ns_idmap *m, uint32_t kid)
 {
-    uint32_t n = *(volatile const uint32_t *)&m->extents, lo = 0, hi = n, i;
+    uint32_t n = idmap_extents(m), lo = 0, hi = n, i;
     const struct ns_extent *e;
 
-    k_barrier();
     if (n <= NS_BASE_EXTENTS) {
         for (i = 0; i < n; i++) {
             if (kid - m->base[i].lower < m->base[i].count) {
@@ -509,7 +536,7 @@ int ns_map_text(const struct userns *ns, int which, const process_t *reader, cha
 {
     const struct userns *own = proc_userns(reader);
     const struct ns_idmap *map = which == NS_MAP_GID ? &ns->gid_map : &ns->uid_map;
-    uint32_t i;
+    uint32_t n = idmap_extents(map), i;
     int at = 0;
 
     if (own == ns && ns->parent) {
@@ -524,8 +551,8 @@ int ns_map_text(const struct userns *ns, int which, const process_t *reader, cha
         out[at] = '\0';
         return at;
     }
-    for (i = 0; i < map->extents; i++) {
-        const struct ns_extent *e = idmap_at(map, i);
+    for (i = 0; i < n; i++) {
+        const struct ns_extent *e = idmap_at(map, n, i);
         uint32_t lower = which == NS_MAP_GID ? ns_gid_from_kernel(own, e->lower)
                                              : ns_uid_from_kernel(own, e->lower);
 
@@ -658,10 +685,10 @@ static void extents_sort(struct ns_extent *map, uint32_t n, int by_lower)
 
 /** Store the `n` extents of `map` in the empty map `dst`: in its record up
  * to NS_BASE_EXTENTS, and past that in the two sorted copies of Linux's
- * sort_idmaps. The number of extents is stored last, for a reader without
- * the big lock (`idmap_up`), as Linux's map_write publishes it after an
- * smp_wmb; x86 keeps the order of stores. 0, or -ENOMEM, which leaves `dst`
- * empty. */
+ * sort_idmaps. The number of extents is stored last, for a reader without a
+ * lock (`idmap_extents`), as Linux's map_write publishes it after an smp_wmb;
+ * x86 keeps the order of stores. 0, or -ENOMEM, which leaves `dst` empty.
+ * `userns_state` is held. */
 static int idmap_store(struct ns_idmap *dst, const struct ns_extent *map, uint32_t n)
 {
     if (n <= NS_BASE_EXTENTS) {
@@ -700,7 +727,7 @@ static int text_begins(const char *text, uint32_t len, const char *word)
 
 /** A write of /proc/PID/setgroups: "deny", or "allow" when setgroups was
  * not denied, before the group map is written. `len`, or -EPERM, or -EINVAL
- * for another word. */
+ * for another word. `userns_state` is held. */
 static int32_t setgroups_write(struct userns *ns, const char *text, uint32_t len)
 {
     if (ns->gid_map.extents != 0) {
@@ -736,49 +763,70 @@ static int map_unprivileged_ok(const struct userns *ns, int which, const struct 
     return k == (int64_t)c->euid;
 }
 
-int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t len,
-                     const process_t *writer)
+/** Write the map `which` of `ns` from the `len` bytes of `text`, for
+ * `ns_map_write`, with `map` for its NS_EXTENTS extents: `len`, or its errors.
+ * `userns_state` is held. */
+static int32_t map_write(struct userns *ns, int which, const char *text, uint32_t len,
+                         const process_t *writer, struct ns_extent *map)
 {
     struct ns_idmap *dst = which == NS_MAP_GID ? &ns->gid_map : &ns->uid_map;
     const struct ns_idmap *pmap = which == NS_MAP_GID ? &ns->parent->gid_map : &ns->parent->uid_map;
-    struct ns_extent *map;
     int n, rc;
 
-    if (ns == &init_userns || !ns_privileged(writer, ns)) {
-        return -EPERM;
-    }
-    if (which == NS_MAP_SETGROUPS) {
-        return setgroups_write(ns, text, len);
-    }
     if (dst->extents != 0) {
         return -EPERM;
     }
     if (proc_userns(writer) != ns && proc_userns(writer) != ns->parent) {
         return -EPERM;
     }
-    map = kmalloc(sizeof(*map) * NS_EXTENTS);
-    if (!map) {
-        return -ENOMEM;
-    }
     n = parse_map(text, len, map);
-    rc = n < 0 ? n : 0;
-    if (rc == 0 && !ns_capable(writer, ns->parent, which == NS_MAP_GID ? CAP_SETGID : CAP_SETUID) &&
+    if (n < 0) {
+        return n;
+    }
+    if (!ns_capable(writer, ns->parent, which == NS_MAP_GID ? CAP_SETGID : CAP_SETUID) &&
         !map_unprivileged_ok(ns, which, map, n, writer->cred)) {
-        rc = -EPERM;
+        return -EPERM;
     }
-    if (rc == 0) {
-        rc = map_lower(ns->parent, pmap, map, n);
-    }
+    rc = map_lower(ns->parent, pmap, map, n);
     if (rc == 0) {
         rc = idmap_store(dst, map, (uint32_t)n);
     }
-    kfree(map);
     return rc != 0 ? rc : (int32_t)len;
 }
 
-int ns_setgroups_denied(const process_t *p)
+int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t len,
+                     const process_t *writer)
 {
-    return userns_denies_setgroups(proc_userns(p));
+    struct ns_extent *map = NULL;
+    int32_t rc;
+
+    if (ns == &init_userns || !ns_privileged(writer, ns)) {
+        return -EPERM;
+    }
+    if (which != NS_MAP_SETGROUPS) {
+        map = kmalloc(sizeof(*map) * NS_EXTENTS);
+        if (!map) {
+            return -ENOMEM;
+        }
+    }
+    mutex_lock(&userns_state);
+    rc = map ? map_write(ns, which, text, len, writer, map) : setgroups_write(ns, text, len);
+    mutex_unlock(&userns_state);
+    kfree(map);
+    return rc;
+}
+
+int ns_may_setgroups(const struct userns *ns)
+{
+    int may;
+
+    if (ns == &init_userns) {
+        return 1;
+    }
+    mutex_lock(&userns_state);
+    may = ns->gid_map.extents != 0 && !userns_denies_setgroups(ns);
+    mutex_unlock(&userns_state);
+    return may;
 }
 
 /* ---- privilege ---- */
@@ -1186,10 +1234,9 @@ process_t *proc_named_ref(uint32_t pid)
     process_t *p;
 
     rcu_read_lock();
-    p = proc_named(pid);
-    if (p != NULL && !ref_get_live(&p->refs)) {
-        p = NULL;
-    }
+    do {
+        p = proc_named(pid);
+    } while (p != NULL && !ref_get_live(&p->refs)); /* as `get_process_ref` */
     rcu_read_unlock();
     return p;
 }

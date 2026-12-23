@@ -3712,7 +3712,7 @@ static void path_expand_links(char *path)
         }
         pid = procfs_resolve_id(&vp);
         p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
-        if (!p || p->state == PROC_UNUSED) {
+        if (proc_pid_gone(p)) {
             proc_ref_put(p);
             break;
         }

@@ -6783,6 +6783,7 @@
         {"assertion_id": "sandbox-clone", "checks": "one clone makes a user, a PID and a network namespace, in which the child is pid 1 with uid 65534", "source": "program"},
         {"assertion_id": "user-uid-1000", "checks": "the child becomes uid 1000", "source": "program"},
         {"assertion_id": "user-unmapped-65534", "checks": "after unshare of a user namespace, ids outside the maps read as 65534", "source": "program"},
+        {"assertion_id": "user-setgroups-early", "checks": "setgroups in a user namespace whose group map is not written yet fails with EPERM, so that no user drops a group a file's mode shuts out", "source": "program"},
         {"assertion_id": "user-write-maps", "checks": "the process writes its uid and gid maps", "source": "program"},
         {"assertion_id": "user-mapped-ids", "checks": "it is then uid and gid 0", "source": "program"},
         {"assertion_id": "user-map-reads-back", "checks": "its map reads back with its uid in the parent's terms", "source": "program"},

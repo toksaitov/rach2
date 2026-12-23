@@ -110,7 +110,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     process_t *self = current_proc;
     uint32_t tpid = self->tracer;
     process_t *tracer = get_process_ref(tpid);
-    int gone = tracer == NULL || tracer->tg->live == 0 || tracer->state == PROC_UNUSED;
+    int gone = proc_pid_gone(tracer) || tracer->tg->live == 0;
     struct k_siginfo chld;
     uint32_t irq, flags;
     int sig, big = 0;

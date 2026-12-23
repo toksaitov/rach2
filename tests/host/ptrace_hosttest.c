@@ -66,6 +66,12 @@ process_t *get_process_ref(uint32_t pid)
     return get_process(pid);
 }
 
+/** No row puts another leader in the place of a record. */
+int proc_pid_gone(const process_t *t)
+{
+    return !t || t->state == PROC_UNUSED;
+}
+
 /** The records stay alive throughout a row. */
 void proc_ref_get(process_t *p)
 {
