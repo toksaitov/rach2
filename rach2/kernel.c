@@ -323,6 +323,7 @@ static void timer_clock_pass(void)
 {
     int64_t length = rtc_tick_length();
     uint32_t seconds;
+    uint64_t t = arch_cycles();
 
     tick_write_begin();
     seconds = rtc_tick_advance(timer_tick_clock(), length);
@@ -331,8 +332,11 @@ static void timer_clock_pass(void)
     if (seconds != 0) {
         rtc_seconds(seconds);
     }
+    t = bkl_tick_charge(BKL_TICK_COUNT, t);
     vclock_tick();
+    t = bkl_tick_charge(BKL_TICK_VDSO, t);
     latency_tick();
+    (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
 /** Wake the timed sleepers and expire the timerfds whose tick has come; a
@@ -366,10 +370,14 @@ static void timer_service_event(void);
 
 void timer_hr_pass(void)
 {
+    uint64_t start = arch_cycles(), t;
+
     timer_wake_hold();
     (void)timer_clock_try(0);
+    t = bkl_tick_charge(BKL_TICK_EVENT_CLOCK, start);
     timer_wake_pass();
     timerfd_due();
+    t = bkl_tick_charge(BKL_TICK_EVENT_WAKE, t);
     if (proc_tick_signals_due() || ptimer_posts_due()) {
         if (bkl_try_enter()) {
             proc_tick_signals_post();
@@ -379,9 +387,13 @@ void timer_hr_pass(void)
             timer_wake_at(rtc_monotonic_ns() + 1000000);
         }
     }
+    t = bkl_tick_charge(BKL_TICK_EVENT_SIGNALS, t);
     timer_service_event();
+    t = bkl_tick_charge(BKL_TICK_EVENT_SERVICE, t);
     sched_slice_rearm();
+    (void)bkl_tick_charge(BKL_TICK_EVENT_SLICE, t);
     timer_wake_release();
+    (void)bkl_tick_charge(BKL_TICK_EVENT, start);
 }
 
 /**
@@ -1014,7 +1026,9 @@ static void timer_handler(isr_params_t *params)
         timer_idle_notify();
         bkl_exit();
     }
+    t = arch_cycles();
     sched_tick();
+    (void)bkl_tick_charge(BKL_TICK_SCHED, t);
 }
 
 /**
