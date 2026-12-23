@@ -215,6 +215,12 @@ static uint32_t watch_trials;
  * (`vclock_set_tz`). */
 static volatile int32_t tz_minuteswest, tz_dsttime;
 
+/* Whether the clock's readings are in the order they are made in on every
+ * processor (VCLOCK_ORDERED), set at its start: the same at each start of a
+ * boot, since a TSC that nothing vouches for never runs the clock where
+ * KVM's pages are kept. */
+static int ordered;
+
 /* The count of the clock's stops and starts (`vclock_generation`), raised
  * under `vclock_lock` after the page's count goes odd, so that a reader
  * that sees the new count reads the page's new mode. */
@@ -583,6 +589,7 @@ static void vclock_begin(uint64_t *mono_ns, uint64_t *raw_ns)
     kvm_stopped = 0;
     watch_kvm = !kvm && before.kvm && timer_tsc_kvm() == TSC_KVM_WATCHED;
     watching = watch_kvm || (!kvm && tsc_counts_per_tick() == 0);
+    ordered = kvm || tsc_counts_per_tick() != 0;
     if (watch_kvm) {
         watch_refined = 1; /* the rate is KVM's, as Linux's TSC_KNOWN_FREQ */
     }
@@ -1194,7 +1201,7 @@ int vclock_read(int which, int coarse, int64_t *sec, int64_t *nsec)
     }
     *sec = s;
     *nsec = (int64_t)ns;
-    return 1;
+    return ordered ? VCLOCK_ORDERED : VCLOCK_LOOSE;
 }
 
 /** Only a reading VREAD_OK pairs the TSC it was read at with the time,

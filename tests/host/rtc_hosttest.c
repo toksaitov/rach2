@@ -214,11 +214,15 @@ void arch_relax(void)
     CHECK(0);
 }
 
-/* The vDSO's clock as `coarse_rows` runs it: whether it runs, and its
- * coarse base in nanoseconds since boot, the monotonic clock as of its last
- * tick. Elsewhere it does not run, and clock.c keeps the time. */
+/* The vDSO's clock as `coarse_rows` and `order_rows` run it: whether it
+ * runs, its coarse base in nanoseconds since boot, the monotonic clock as of
+ * its last tick, and what a fine reading returns, VCLOCK_*, or 0 where a row
+ * makes none, with the time it gives. Elsewhere it does not run, and clock.c
+ * keeps the time. */
 static int vclock_on;
 static uint64_t vclock_coarse_ns;
+static int vclock_fine;
+static uint64_t vclock_fine_ns;
 
 /** The coarse clock `which` from the model's base while it runs, real time
  * the base plus clock.c's offset; 0 while it does not. */
@@ -229,6 +233,12 @@ int vclock_read(int which, int coarse, int64_t *sec, int64_t *nsec)
 
     if (!vclock_on) {
         return 0;
+    }
+    if (vclock_fine && !coarse) {
+        CHECK(which != VCLOCK_READ_REAL);
+        *sec = (int64_t)(vclock_fine_ns / 1000000000u);
+        *nsec = (int64_t)(vclock_fine_ns % 1000000000u);
+        return vclock_fine;
     }
     CHECK(coarse && which != VCLOCK_READ_RAW);
     ns = (int64_t)vclock_coarse_ns;
@@ -700,6 +710,58 @@ static void coarse_rows(void)
     CHECK(!irq_disabled);
 }
 
+/** The monotonic clock, or with `raw` the raw one, as the vDSO's clock
+ * stands at `ns`, its readings `kind`, VCLOCK_*. */
+static int64_t fine_at(int raw, int kind, uint64_t ns)
+{
+    int64_t sec, nsec;
+
+    vclock_fine = kind;
+    vclock_fine_ns = ns;
+    if (raw) {
+        rtc_raw_monotonic(&sec, &nsec);
+    } else {
+        rtc_monotonic(&sec, &nsec);
+    }
+    return sec * 1000000000LL + nsec;
+}
+
+/**
+ * The floors beside the vDSO's clock: a reading by a TSC that nothing
+ * vouches for is held to the one before it, on whichever processor that was
+ * made, and one in order on every processor neither is held to a floor nor
+ * raises it, so that it takes no lock; where the clock stops, its last time
+ * holds the tick's clock, though no reading raised the floor.
+ */
+static void order_rows(void)
+{
+    const uint64_t at = 100005000000ULL;
+    int64_t sec, ns;
+    int raw;
+
+    for (raw = 0; raw < 2; raw++) {
+        rtc_forget_floors();
+        vclock_on = 1;
+        CHECK(fine_at(raw, VCLOCK_LOOSE, at) == (int64_t)at);
+        CHECK(fine_at(raw, VCLOCK_LOOSE, at - 700u) == (int64_t)at);
+        CHECK(fine_at(raw, VCLOCK_ORDERED, at + 9000u) == (int64_t)at + 9000);
+        CHECK(fine_at(raw, VCLOCK_LOOSE, at + 100u) == (int64_t)at + 100);
+    }
+    rtc_forget_floors();
+    kernel_uptime_seconds = 100;
+    kernel_second_ticks = 0;
+    vclock_coarse_ns = at;
+    CHECK(fine_at(0, VCLOCK_ORDERED, at + 200000u) == (int64_t)at + 200000);
+    rtc_vclock_change(vclock_model_stop);
+    vclock_fine = 0;
+    ref_on = 1;
+    (void)timer_tick_clock();
+    rtc_monotonic(&sec, &ns);
+    CHECK(sec == 100 && ns == 5300000);
+    CHECK(!irq_disabled);
+    ref_on = 0;
+}
+
 /** A BCD byte from a two-digit value, the way the CMOS has one. */
 static unsigned char bcd(int value)
 {
@@ -1089,5 +1151,6 @@ int main(void)
     pass_due_rows();
     watch_rows();
     coarse_rows();
+    order_rows();
     return fails > 100 ? 100 : fails;
 }

@@ -468,20 +468,25 @@ static void page_rows(void)
           "an interrupt at each step of the page's build reads nothing");
     CHECK(irq_spins == 0, "and waits on no count of the uncleared frame");
     CHECK(vclock_running() && data->seq % 2u == 0, "the clock starts once the page is whole");
-    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) && sec == 5 && nsec == 0,
-          "and reads the machine's clock");
+    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_ORDERED && sec == 5 && nsec == 0,
+          "and reads the machine's clock, which KVM keeps in order on every processor");
 }
 
 /** The monotonic clock as the system call reads it, clock.c's
- * `rtc_monotonic`: the clock, or the tick's clock while it does not run,
+ * `rtc_monotonic`: the clock where its readings are in order on every
+ * processor; otherwise the clock, or the tick's clock while it does not run,
  * held to the floor, which it raises. */
 static uint64_t syscall_mono(void)
 {
     int64_t sec, nsec;
     uint64_t ns, raw;
+    int read = vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec);
 
-    if (vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec)) {
+    if (read) {
         ns = (uint64_t)sec * NSEC_PER_SEC + (uint64_t)nsec;
+        if (read == VCLOCK_ORDERED) {
+            return ns;
+        }
     } else {
         rtc_tick_both(&ns, &raw);
     }
@@ -1797,11 +1802,14 @@ static void watch_silent_rows(void)
  */
 static void kvm_tsc_watch_rows(void)
 {
+    int64_t sec, nsec;
     uint32_t ran;
 
     boot_kvm = 1;
     tsc_kvm_rank_model = TSC_KVM_WATCHED;
     watch_boot(2);
+    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_ORDERED,
+          "a TSC at one rate that every processor agrees with is in order");
     CHECK(vclock_running() && vclock_mode() == VCLOCK_TSC && !pv_counted,
           "a TSC rated above kvm-clock is the clock where KVM's pages are kept");
     CHECK(watching && watch_kvm && watch_refined,
