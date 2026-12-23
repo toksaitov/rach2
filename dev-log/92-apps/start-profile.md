@@ -85,6 +85,22 @@ The kernel's seconds of the calls that cost most, from the profile. Linux's call
 * Steam runs in a `bwrap` from its first process on, whose root is a tmpfs, where each path takes the full walk under the big lock. That walk takes 2.3 to 2.7 s of the start.
 * A call relative to an open directory has that directory's path written out first and walks it again from the root (`fd_dir_path`). Writing it out takes 1.3 to 2.5 s; the profile keeps four frames, which leaves 1.2 s of directory reading without its caller.
 
+### Steam with a directory that keeps its path
+
+Loop d's kernel, b093959b71ff, is the second install's, 0333df7565 of 95ec8b1176, with 6cd38e16c alone, by which ext2 keeps the path of a directory. Both ran on the same trial system on one day, one boot each: three warm starts before and six after, the middle one with the least and the most. The kernel's seconds by call come from the profile.
+
+| Seconds | Before | After |
+|---|---:|---:|
+| Drawn window | 16.44 (16.27 to 16.92) | 13.68 (13.22 to 14.47) |
+| The kernel for Steam | 16.25 | 13.03 |
+| `pressure-vessel` in the kernel | 4.55 (4.50 to 4.74) | 2.06 (1.97 to 2.06) |
+| `openat` | 4.18 (4.11 to 4.26) | 2.49 (2.30 to 2.58) |
+| `linkat` | 0.77 (0.76 to 0.83) | 0.30 (0.27 to 0.34) |
+| `unlinkat` | 0.85 (0.85 to 0.94) | 0.61 (0.48 to 0.66) |
+| Removing the old copy, 8,937 names | 1.3 (1.1 to 1.3) | 0.9 (0.8 to 1.0) |
+
+Making the new copy, 9,382 names or so, takes 4.1 to 4.4 s before and 2.0 s in four of the six starts after; in the other two it ran into the names that follow it, which hides its end. Page faults, the programs' own code and the disk's reads stay as they were. Linux takes 7.41 s for the start.
+
 ### Single calls
 
 One thread's calls in microseconds with warm caches, the first of two runs that agree within 0.3. Rach2 ran without the counting. On Linux the directory of the ext4 row lies under an overlay, whose own cost it includes.
