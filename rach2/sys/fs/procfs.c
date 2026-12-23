@@ -7806,14 +7806,34 @@ static int sysfs_usb_find(int key, struct usb_sys_row *r)
     return -1;
 }
 
-/** Whether the PCI function `key` answers: its vendor is not all ones, and
- * a function past the first is one of a device that has several. */
+/** Whether the PCI function `key` is one of the machine's, which the list of
+ * them says (pci.h). */
 static int sysfs_pci_real(int key)
 {
-    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31);
+    struct pci_identity id;
 
-    return pci_read_config16(bus, dev, (uint8_t)(key & 7), 0x00) != 0xFFFFu &&
-           ((key & 7) == 0 || (pci_read_config8(bus, dev, 0, 0x0E) & 0x80) != 0);
+    return pci_identity(key, &id);
+}
+
+/** Whether the function `key` is the one the firmware's display ran on: the
+ * first VGA function in bus order that decodes memory and I/O, as Linux's VGA
+ * arbiter takes it. The first that is found stays the answer, as Linux's
+ * default device does, whatever its driver does to the decoding later. */
+static int sysfs_pci_boot_vga(int key)
+{
+    static int found = -1;
+    struct pci_identity id;
+    int n, k;
+
+    for (n = 0; found < 0 && (k = pci_nth_key(n)) >= 0; n++) {
+        if (pci_identity(k, &id) && (id.class >> 8) == 0x0300u &&
+            (pci_read_config16((uint8_t)(k >> 8), (uint8_t)((k >> 3) & 31), (uint8_t)(k & 7),
+                               0x04) &
+             3u) == 3u) {
+            found = k;
+        }
+    }
+    return found == key;
 }
 
 /** Whether the PCI function `key` is there: a real one, or one a driver
@@ -7825,43 +7845,27 @@ static int sysfs_pci_present(int key)
 
 /**
  * The identity of the PCI function `key` into `*id`: the one a driver
- * reports for it (`sysfs_pci_virtual`), or else from its configuration
- * space. boot_vga is 1 for the first VGA function in bus order that decodes
- * memory and I/O, the one the firmware's display ran on, as Linux's VGA
- * arbiter takes it. 0, or -ENOENT for a function that is not there.
+ * reports for it (`sysfs_pci_virtual`), or else the list's (`pci_identity`).
+ * boot_vga is 1 for the function `sysfs_pci_boot_vga` finds. 0, or -ENOENT
+ * for a function that is not there.
  */
 static int sysfs_pci_ident(int key, struct sysfs_pci_ident *id)
 {
-    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31), fn = (uint8_t)(key & 7);
-    pci_device_t p;
-    uint32_t sub = 0, ids;
-    int n, k;
+    struct pci_identity p;
 
     if (sysfs_pci_virtual(key, id)) {
         return 0;
     }
-    if (!sysfs_pci_real(key)) {
+    if (!pci_identity(key, &p)) {
         return -ENOENT;
     }
-    ids = pci_read_config32(bus, dev, fn, 0x00);
-    if ((pci_read_config8(bus, dev, fn, 0x0E) & 0x7F) == 0) {
-        sub = pci_read_config32(bus, dev, fn, 0x2C);
-    }
-    id->vendor = (uint16_t)(ids & 0xFFFFu);
-    id->device = (uint16_t)(ids >> 16);
-    id->subsystem_vendor = (uint16_t)(sub & 0xFFFFu);
-    id->subsystem_device = (uint16_t)(sub >> 16);
-    id->class = pci_read_config32(bus, dev, fn, 0x08) >> 8;
-    id->revision = pci_read_config8(bus, dev, fn, 0x08);
-    id->boot_vga = 0;
-    for (n = 0; (id->class >> 8) == 0x0300u && pci_nth(n, &p); n++) {
-        k = p.bus << 8 | p.device << 3 | p.function;
-        if (p.class_code == 0x03 && p.subclass == 0x00 &&
-            (pci_read_config16(p.bus, p.device, p.function, 0x04) & 3u) == 3u) {
-            id->boot_vga = k == key;
-            break;
-        }
-    }
+    id->vendor = p.vendor;
+    id->device = p.device;
+    id->subsystem_vendor = p.subsystem_vendor;
+    id->subsystem_device = p.subsystem_device;
+    id->class = p.class;
+    id->revision = p.revision;
+    id->boot_vga = (p.class >> 8) == 0x0300u && sysfs_pci_boot_vga(key);
     return 0;
 }
 
@@ -7911,14 +7915,14 @@ int sysfs_pci_attr_present(int key, int attr)
 int sysfs_device_key(int node, int n)
 {
     struct usb_sys_row r;
-    pci_device_t p;
     int i, key, seen = 0;
 
     if (node == SYSFS_PCI_DEVICE) {
-        if (pci_nth(n, &p)) {
-            return p.bus << 8 | p.device << 3 | p.function;
+        key = pci_nth_key(n);
+        if (key >= 0) {
+            return key;
         }
-        for (i = 0; pci_nth(i, &p); i++) {
+        for (i = 0; pci_nth_key(i) >= 0; i++) {
         }
         n -= i;
         for (i = 0; (key = sysfs_pci_virtual_nth(i)) >= 0; i++) {
