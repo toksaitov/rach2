@@ -21,6 +21,8 @@
  *           the directory above a mount
  *   bound   one binds p with what is below it by its new name as soon as the
  *           other's rename of p shows it
+ *   refused one renames the directory above a mount, the other is refused an
+ *           unmount of the mount that both are in
  *   made    a mount below p stands at the walk gate, made and not yet
  *           active, while p is renamed (once)
  *
@@ -74,11 +76,13 @@ static void fail(const char *what)
 /** Take away all the rows make, whichever of it is there. */
 static void cleanup(void)
 {
-    static const char *const mounts[] = {"/x",   "/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m",
-                                         "/p/m", "/q/m",   "/s",     "/r/s",   "/r/t"};
+    static const char *const mounts[] = {"/x",     "/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m",
+                                         "/p/m",   "/q/m",   "/s",     "/r/s",   "/r/t",
+                                         "/w/p/m", "/w/q/m", "/w"};
     static const char *const dirs[] = {"/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m", "/p/a", "/p/b",
                                        "/q/a",   "/q/b",   "/p/m",   "/q/m",   "/p",   "/q",
-                                       "/x",     "/s",     "/r/s",   "/r/t/k", "/r/t", "/r"};
+                                       "/x",     "/s",     "/r/s",   "/r/t/k", "/r/t", "/r",
+                                       "/w/p/m", "/w/q/m", "/w/p",   "/w/q",   "/w"};
     char path[64];
     size_t i;
 
@@ -376,6 +380,36 @@ static void bound_check(int i)
     }
 }
 
+/** Rename the directory above the mount in the bind w. */
+static void rename_bound(int i)
+{
+    static const char *const names[2] = {TOP "/w/p", TOP "/w/q"};
+
+    if (rename(names[i & 1], names[!(i & 1)]) != 0) {
+        fail("rename in the bind");
+    }
+}
+
+/** Ask three times for an unmount of w, which the mount in it refuses. */
+static void unmount_busy(int i)
+{
+    (void)i;
+    for (i = 0; i < 3; i++) {
+        if (umount(TOP "/w") == 0 || errno != EBUSY) {
+            fail("umount of a mount with one on it");
+        }
+    }
+}
+
+/** After round `i` of `refused`. */
+static void refused_check(int i)
+{
+    char at[4096] = "";
+
+    (void)place_of("renlock", at, sizeof(at));
+    place_check(at, i & 1 ? TOP "/w/p/m" : TOP "/w/q/m", i);
+}
+
 /** Write `text` to the walk gate. */
 static void gate_write(const char *text)
 {
@@ -496,6 +530,7 @@ static void rows(void)
     static const struct pair placed_pair = {mount_inner, rename_outer, placed_check, 0};
     static const struct pair copied_pair = {copy_mounts, rename_outer, copied_check, 0};
     static const struct pair bound_pair = {bind_new, rename_outer, bound_check, 0};
+    static const struct pair refused_pair = {rename_bound, unmount_busy, refused_check, 0};
 
     make("/p");
     make("/p/a");
@@ -542,6 +577,16 @@ static void rows(void)
     pair_run("copied", &copied_pair);
     names_reset();
     pair_run("bound", &bound_pair);
+    cleanup();
+
+    make("/w");
+    if (mount(TOP "/w", TOP "/w", NULL, MS_BIND, NULL) != 0) {
+        fail("bind w");
+    }
+    make("/w/p");
+    make("/w/p/m");
+    mount_on("renlock", "/w/p/m");
+    pair_run("refused", &refused_pair);
 }
 
 int main(int argc, char **argv)
