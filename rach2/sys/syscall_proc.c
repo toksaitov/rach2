@@ -238,7 +238,6 @@ extern void shell_reset_input(void);
 extern void panic_init_died(void);
 
 static void sig_post_own(process_t *t, int signo, const struct k_siginfo *info);
-static void sig_recalc(void);
 /* The regions of the signal state's lock, defined with the signal code. */
 static uint32_t sig_irq_save(void);
 static void sig_irq_restore(uint32_t flags);
@@ -3356,7 +3355,7 @@ static int fork_delay_begin(process_t *parent, struct fork_pending *pending, uin
         pending->next = parent->tg->forks;
         parent->tg->forks = pending;
     }
-    sig_recalc();
+    signal_recalc();
     work = parent->sig_woken != 0;
     sig_irq_restore(f);
     return work;
@@ -5282,17 +5281,20 @@ static int sig_work_now(void)
            self->cgroup_freeze;
 }
 
-/** Recompute the current thread's signal-work flag with interrupts off
- * (`sig_work_now`), as Linux 6.12.115's recalc_sigpending. No other
- * thread's flag is cleared, even when this one took its signal. */
-static void sig_recalc(void)
+/** The look and the store are one region: a post without the big lock that
+ * came between them would have its mark cleared, and a signal to the process
+ * would wait unseen. No other thread's flag is cleared, even when this one
+ * took its signal. */
+void signal_recalc(void)
 {
     process_t *self = current_proc;
+    uint32_t flags = sig_irq_save();
 
     self->sig_woken = sig_work_now();
     if (self->sig_woken) {
         proc_work_set(self, WORK_SIGNAL);
     }
+    sig_irq_restore(flags);
 }
 
 /** Clear the signals `bits` from the process of `target` and from each of
@@ -5447,7 +5449,7 @@ void signal_set_blocked(uint64_t mask)
     moved = self->tg->pending & mask & ~self->sig_blocked;
     self->sig_blocked = mask;
     sig_retarget(self, moved);
-    sig_recalc();
+    signal_recalc();
     sig_irq_restore(flags);
 }
 
@@ -6022,7 +6024,7 @@ int signal_pending(void)
         (void)sig_dequeue(ignored, &info);
     }
     if (!pending && current_proc->sig_woken) {
-        sig_recalc();
+        signal_recalc();
     }
     sig_irq_restore(flags);
     return pending;
@@ -6786,8 +6788,9 @@ long sys_rt_sigaction(isr_params_t *params)
  * Its arguments are how (KSIG_BLOCK, KSIG_UNBLOCK or KSIG_SETMASK), const
  * set*, old set* and sigsetsize. SIGKILL/SIGSTOP can never be blocked, and a
  * signal of the process that the new mask blocks is left to another thread
- * (`signal_set_blocked`). The old mask is written before the new one is read.
- * -EINVAL for another sigsetsize or an unknown `how`, -EFAULT.
+ * (`signal_set_blocked`). The new mask is read and set before the old one is
+ * written, as Linux's (kernel/signal.c:3229-3255), so that one address may
+ * name both. -EINVAL for another sigsetsize or an unknown `how`, -EFAULT.
  *
  * The call runs without the big lock (`syscall_unlock`), as Linux's takes
  * only sighand->siglock (kernel/signal.c:3097-3136, 3229-3255): the mask is
@@ -6802,44 +6805,36 @@ long sys_rt_sigprocmask(isr_params_t *params)
     const void __user *uset = (const void __user *)SC_ARG(params, 1);
     void __user *uold = (void __user *)SC_ARG(params, 2);
     uint32_t setsize = USER_LEN32(SC_ARG(params, 3));
-    uint32_t words[2];
-    uint64_t set;
+    uint64_t old, set;
 
     if (!current_proc) {
         return -ESRCH;
     }
-    if (setsize != 8) {
+    if (setsize != sizeof(set)) {
         return -EINVAL;
     }
-    if (uold) {
-        set = signal_blocked_now();
-        words[0] = (uint32_t)set;
-        words[1] = (uint32_t)(set >> 32);
-        if (copy_to_user(uold, words, sizeof(words)) != 0) {
+    old = signal_blocked_now();
+    if (uset) {
+        if (copy_from_user(&set, uset, sizeof(set)) != 0) {
             return -EFAULT;
         }
+        if (how != KSIG_BLOCK && how != KSIG_UNBLOCK && how != KSIG_SETMASK) {
+            return -EINVAL;
+        }
+        if (bkl_held() || !signal_change_blocked_unlocked(how, set)) {
+            bkl_enter();
+            if (how == KSIG_BLOCK) {
+                set |= current_proc->sig_blocked;
+            } else if (how == KSIG_UNBLOCK) {
+                set = current_proc->sig_blocked & ~set;
+            }
+            signal_set_blocked(set);
+            bkl_exit();
+        }
     }
-    if (!uset) {
-        return 0;
-    }
-    if (copy_from_user(words, uset, sizeof(words)) != 0) {
+    if (uold && copy_to_user(uold, &old, sizeof(old)) != 0) {
         return -EFAULT;
     }
-    if (how != KSIG_BLOCK && how != KSIG_UNBLOCK && how != KSIG_SETMASK) {
-        return -EINVAL;
-    }
-    set = (uint64_t)words[0] | ((uint64_t)words[1] << 32);
-    if (!bkl_held() && signal_change_blocked_unlocked(how, set)) {
-        return 0;
-    }
-    bkl_enter();
-    if (how == KSIG_BLOCK) {
-        set |= current_proc->sig_blocked;
-    } else if (how == KSIG_UNBLOCK) {
-        set = current_proc->sig_blocked & ~set;
-    }
-    signal_set_blocked(set);
-    bkl_exit();
     return 0;
 }
 
@@ -7224,7 +7219,7 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
             proc_alarm_taken(current_proc->tg->leader);
         }
     }
-    sig_recalc();
+    signal_recalc();
     ptimer_rearm(current_proc->tg, signo, info);
     info->timer_gen = 0;
     info->timer_key = 0;
@@ -7396,13 +7391,13 @@ void deliver_signals(isr_params_t *tf)
 
         if (park_taken() || group_stop_taken()) {
             signal_work = 1;
-            sig_recalc();
+            signal_recalc();
             continue;
         }
         deliverable = sig_takeable_now() & ~current_proc->sig_blocked;
         if (deliverable == 0) {
             if (current_proc->sig_woken) {
-                sig_recalc();
+                signal_recalc();
             }
             break;
         }
