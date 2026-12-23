@@ -31,8 +31,8 @@ struct file_ops {
     int32_t (*write)(fd_entry_t *e, const char __user *buf, uint32_t count);
     /* For poll/select: return the subset of `events` ({POLLIN, POLLOUT}) ready
      * now plus any POLLHUP/POLLERR, and set *wq to the wait queue whose wake
-     * signals a readiness change for this fd (NULL if always ready). It does
-     * not sleep; the poll core does the waiting. */
+     * signals a readiness change for this fd (NULL if always ready). It may
+     * sleep to take a lock; the poll core waits for the change. */
     short (*poll)(fd_entry_t *e, short events, struct wait_queue **wq);
     /* Device/terminal control; request value and arg are the ioctl ABI. */
     int32_t (*ioctl)(fd_entry_t *e, uint32_t request, uintptr_t arg);
@@ -84,14 +84,6 @@ struct file_ops {
 #define FILE_OPS_POLL_UNLOCKED 2u
 
 /*
- * The `llseek` operation alone is called without the big lock, the others
- * with it: it reads what does not change while the object lives, as a
- * dma-buf's size, and the call stores the offset it gives. lseek and
- * _llseek then seek the descriptor without the big lock.
- */
-#define FILE_OPS_SEEK_UNLOCKED 4u
-
-/*
  * The `read` and `write` operations work at the description's offset and
  * move it, as a Linux file that is not a stream does, so that pread64 and
  * pwrite64 take the object, at an offset of their own (`pio_view`,
@@ -99,7 +91,7 @@ struct file_ops {
  * An object without the flag that has no other way to an offset is a
  * stream, which pread64 refuses with ESPIPE.
  */
-#define FILE_OPS_POSITIONED 8u
+#define FILE_OPS_POSITIONED 4u
 
 /** Whether a call on `e`, and the release of its last descriptor, may run
  * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
@@ -113,9 +105,8 @@ int file_ops_unlocked(const fd_entry_t *e);
  * console, such as a file, which is always ready. */
 int file_poll_unlocked(const fd_entry_t *e);
 
-/** Whether the llseek operation of `e` may run without the big lock: its
- * table sets FILE_OPS_SEEK_UNLOCKED, or `file_ops_unlocked` holds. A
- * descriptor with no llseek operation answers no. */
+/** Whether `e` has an llseek operation that may run without the big lock:
+ * `file_ops_unlocked` holds. */
 int file_seek_unlocked(const fd_entry_t *e);
 
 /** Whether `e`'s ioctl dispatcher sets FILE_OPS_UNLOCKED. A held device
