@@ -241,6 +241,21 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
+/** Whether the page of `addr` is present for a read, or with `write` for
+ * a write, with no resolve: 1 or 0, 0 also outside the model. A check must
+ * stay in one page. */
+static int user_present(uintptr_t addr, uintptr_t len, int write)
+{
+    uint32_t page;
+
+    CHECK(len > 0 && len <= PAGE_SIZE - (addr & (PAGE_SIZE - 1)), "one user page per check");
+    if (addr < USER_BASE || addr - USER_BASE >= sizeof(memory)) {
+        return 0;
+    }
+    page = (addr - USER_BASE) / PAGE_SIZE;
+    return pages[page] >= (write ? 2 : 1);
+}
+
 /**
  * `arch_user_copy` over the model: the pages of the user end are touched in
  * order, and one that is not present for the access faults and is brought
@@ -259,7 +274,7 @@ size_t arch_user_copy(void *dst, const void *src, size_t n)
         size_t room = PAGE_SIZE - ((user + done) & (PAGE_SIZE - 1u));
         size_t chunk = n - done < room ? n - done : room;
 
-        if (!vm_resident(user + done, chunk, write) &&
+        if (!user_present(user + done, chunk, write) &&
             !vm_prefault_range(user + done, chunk, write)) {
             return n - done;
         }
@@ -269,27 +284,12 @@ size_t arch_user_copy(void *dst, const void *src, size_t n)
     return 0;
 }
 
-/** Whether the page of `addr` is present for a read, or with `write` for
- * a write, with no resolve: 1 or 0, 0 also outside the model. A check must
- * stay in one page. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
-{
-    uint32_t page;
-
-    CHECK(len > 0 && len <= PAGE_SIZE - (addr & (PAGE_SIZE - 1)), "one user page per check");
-    if (addr < USER_BASE || addr - USER_BASE >= sizeof(memory)) {
-        return 0;
-    }
-    page = (addr - USER_BASE) / PAGE_SIZE;
-    return pages[page] >= (write ? 2 : 1);
-}
-
 /** Bring in the user page of [addr, addr + len) for an access of the helpers
  * below: 1, or 0 when its fault cannot be served, or may not be, with the
  * thread's `user_nofault` set. */
 static int user_touch(uintptr_t addr, size_t len, int write)
 {
-    return vm_resident(addr, len, write) ||
+    return user_present(addr, len, write) ||
            (!current_proc->user_nofault && vm_prefault_range(addr, len, write));
 }
 

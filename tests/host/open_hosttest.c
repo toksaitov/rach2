@@ -560,6 +560,12 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
     return 0;
 }
 
+/** `copy_to_user`, returning the bytes left: 0. */
+size_t copy_to_user_left(void __user *dst, const void *src, size_t n)
+{
+    return (size_t)copy_to_user(dst, src, n);
+}
+
 /** Copy from user memory, which in the model is the caller's own. */
 int copy_from_user(void *dst, const void __user *src, size_t n)
 {
@@ -2023,13 +2029,16 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
     return -EIO;
 }
 
-/** A first write's buffer is absent until the row's fault makes a mapping. */
-int vm_resident(uintptr_t start, size_t len, int write)
+/** A first write's buffer is absent until the row's fault makes a mapping:
+ * the bytes not copied. */
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
 {
-    (void)start;
-    (void)len;
-    (void)write;
-    return !mapped_write_row || mapped_write_ready;
+    (void)fault;
+    if (mapped_write_row && !mapped_write_ready) {
+        return n;
+    }
+    k_memcpy(dst, src, n);
+    return 0;
 }
 
 /** Fault the buffer while another thread maps and stores into the file. */

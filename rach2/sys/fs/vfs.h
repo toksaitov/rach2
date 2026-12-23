@@ -661,15 +661,12 @@ struct vfs_type {
     int file_locked;
     /* Nonzero for a type whose `lookup`, `read`, `readdir`, `readlink`,
      * `getattr`, `path`, `open`, `release`, `hold` and `put` run without the
-     * big lock on a node the caller holds, into kernel buffers, and whose
-     * `statfs` runs without it, each taking the lock itself for a step that
-     * needs it, as Linux's ext2 reads under the inode's own lock alone; the
-     * file calls and statfs then run without it on the type's regular files,
-     * directories and links, and a walk looks a name up for the first time
-     * without it. A type that sets it sets `name_cache`. One that
-     * does not set `file_locked`, the overlay, makes its changes under the big
-     * lock and the mount's namespace lock, and keeps them from its own readers
-     * itself. */
+     * big lock on a node the caller holds, each taking the lock itself for a
+     * step that needs it, as Linux's ext2 reads under the
+     * inode's own lock alone; the file calls then run without it on the type's
+     * regular files, directories and links, and a walk looks a name up for the
+     * first time without it. A type that sets it sets `file_locked` and
+     * `name_cache`. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
      * and `fdatasync` of a regular file, and whose `setattr` of any file, run
@@ -702,6 +699,12 @@ struct vfs_type {
      * or on a node of it, then takes the lock only there. A type that sets
      * `reads_unlocked` sets it. */
     int ends_unlocked;
+    /* Nonzero for a type whose `read` and `write` move the bytes of a
+     * buffer in the caller's memory by the copies of usercopy.h
+     * (`copy_to_buffer`), or hand it on to another type's through
+     * `vfs_read` and `vfs_write`, since a page of it may go at any moment.
+     * Those two give any other type a kernel buffer. */
+    int user_buffers;
 };
 
 /* How a file system renders one of its options to the mount tables. */
@@ -2434,7 +2437,11 @@ void vfs_bind_trace_init(void);
  * every page of the file.
  */
 /** The type's read: the bytes read, 0 at the end, -EINVAL for a type without
- * `read`, or the type's error. */
+ * `read`, or the type's error. `buf` may be the caller's memory: a type that
+ * does not set `user_buffers` then reads into a kernel buffer, and the copy
+ * out of it, which may sleep on a fault, comes after the type has let its
+ * locks go; the read ends at the first byte the caller cannot write, and is
+ * -EFAULT when that is the first. */
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset);
 /** The type's `read_frames`, with `done` as it takes it: the
  * pages filled, or started for `done`, 0 at the end, -ENOSYS for a type
@@ -2442,7 +2449,9 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
 int32_t vfs_read_frames(struct vfs_mount *mnt, void *handle, uint32_t first, uint32_t count,
                         const uintptr_t *frames, const struct block_frames_done *done);
 /** The type's write: the bytes written, -EROFS for a type without `write`,
- * or the type's error. */
+ * or the type's error. `buf` may be the caller's memory, which is copied
+ * into a kernel buffer first as `vfs_read` copies out of one; a write longer
+ * than that buffer is several of the type's. */
 int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                   uint64_t offset);
 /** Truncate through `handle`, the handle of an open of the file, which on

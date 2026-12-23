@@ -95,6 +95,32 @@ int ext2_writeback_copy(struct ext2_mount *em, uint32_t block, uint32_t at, void
     return im != 0;
 }
 
+/**
+ * `ext2_writeback_copy` out of the image into `dst`, a buffer a file is
+ * read into, which may be the caller's memory: `*len` is the bytes to copy
+ * and then those copied, fewer when a page of `dst` is not there
+ * (`copy_to_buffer`), since nothing comes in under a spinlock. Returns 1,
+ * or 0 when the batch has no image of the block.
+ */
+int ext2_writeback_give(struct ext2_mount *em, uint32_t block, uint32_t at, uint8_t *dst,
+                        uint32_t *len)
+{
+    struct ext2_writeback *wb = em->wb;
+    const struct ext2_image *im;
+    uint32_t flags;
+
+    if (!wb) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&wb->lock);
+    im = writeback_find(wb, block);
+    if (im) {
+        *len -= (uint32_t)copy_to_buffer(dst, im->data + at, *len, BUFFER_NOFAULT);
+    }
+    spin_unlock_irqrestore(&wb->lock, flags);
+    return im != 0;
+}
+
 /** Whether the batch holds inodes, which every commit adds and only a
  * drain takes out, read as one word: a caller without `em->batch` learns
  * what was so at the look. */
@@ -268,6 +294,9 @@ struct ext2_write_plan {
     uint32_t root, root_slot, block;
     uint32_t locked[4];
     int paths, fresh, allocs, node_index, nlocked;
+    /* The data image is new and zeroed in place of the block's bytes, which
+     * the piece replaces whole, so nothing short of the piece may stay. */
+    int blank;
 };
 
 /**
@@ -565,6 +594,7 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
         } else {
             k_memset(wb->slot[i], 0, BCACHE_BLOCK_BYTES);
             writeback_list(wb, data, plan->block, WB_DATA, &wb->datas);
+            plan->blank = !plan->fresh;
         }
     }
     plan->data = &wb->data[i];
@@ -573,22 +603,41 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
 }
 
 /**
- * Commit a planned piece, with no I/O and nothing that can fail: the
- * reserved blocks taken in their bitmap and descriptor images and in the
- * free count, the pointer path and the inode's pointers and `i_blocks` set,
- * the superblock's `large_file` flag set in its image, and in memory by the
- * drain alone, the inode held by the batch, the bytes copied into the data
- * image, and the size and times raised. Reads
- * see the piece at once, since `ext2_read_bytes` looks in the images first. The
- * bitmaps, descriptors and superblock it changes are listed among `n`'s
- * shared blocks (`ext2_node_share`), after the batch counts the inode, so
- * that whoever finds the list under `em->share_lock` finds the batch pending
- * too, and leaves the list until the drain has put what it stands for in the
- * cache (`node_blocks_write`, `ext2_device_write_begin`). The caller holds
+ * Copy the bytes of the planned piece at `offset`, `len` at `src`, into its
+ * data image and return how many the piece then has, the last step that can
+ * fail. `src` may be the caller's memory, of which a page may have gone:
+ * the copy ends there (`copy_from_buffer`), and the piece is the bytes before
+ * it, as the write_end of Linux's `generic_perform_write` takes the bytes
+ * its copy moved (mm/filemap.c). 0 when there are none, or when the image is
+ * blank and would lose the block's bytes after them; the image is then as
+ * it was, or one the caller gives back.
+ */
+static uint32_t writeback_take(const struct ext2_write_plan *plan, uint64_t offset,
+                               const uint8_t *src, uint32_t len)
+{
+    uint8_t *to = plan->data->data + ((uint32_t)offset & 4095u);
+    uint32_t left = (uint32_t)copy_from_buffer(to, src, len, BUFFER_NOFAULT);
+
+    return left != 0 && plan->blank ? 0 : len - left;
+}
+
+/**
+ * Commit a planned piece, with no I/O and nothing that can fail: the reserved
+ * blocks taken in their bitmap and descriptor images and in the free count, the
+ * pointer path and the inode's pointers and `i_blocks` set, the superblock's
+ * `large_file` flag set in its image, and in memory by the drain alone, the
+ * inode held by the batch, the data image, which has the piece's `len` bytes
+ * (`writeback_take`), marked changed, and the size and times raised. Reads see
+ * the piece at once, since `ext2_read_bytes` looks in the images first. The
+ * bitmaps, descriptors and superblock it changes are listed among `n`'s shared
+ * blocks (`ext2_node_share`), after the batch counts the inode, so that whoever
+ * finds the list under `em->share_lock` finds the batch pending too, and leaves
+ * the list until the drain has put what it stands for in the cache
+ * (`node_blocks_write`, `ext2_device_write_begin`). The caller holds
  * `em->batch` and the locks of the reservations' groups.
  */
 static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
-                             const uint8_t *src, uint32_t len, struct ext2_write_plan *plan)
+                             uint32_t len, struct ext2_write_plan *plan)
 {
     struct ext2_writeback *wb = em->wb;
     int i;
@@ -626,7 +675,6 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     }
     n->block[plan->root_slot] = plan->root;
     n->blocks += (uint32_t)plan->allocs * 8;
-    k_memcpy(plan->data->data + ((uint32_t)offset & 4095u), src, len);
     plan->data->dirty = 1;
     if (offset + len > n->size) {
         ext2_node_size_batch(n, offset + len);
@@ -675,21 +723,18 @@ static void writeback_fetch(struct ext2_mount *em, struct ext2_node *n, uint64_t
  * once the lock goes, other writers change the tables and the counts. A
  * piece the batch has no room left for, in its bytes or its tables, is
  * -ENOMEM, which only a batch that holds something gives, since an empty
- * one takes any one piece. The
- * check that the user's pages are present and the commit that copies them
- * run under the big lock, taken for them when the caller lacks it, since
- * every change that takes a page away holds it (`vm_resident`); the kernel's
- * own memory, a `fallocate`'s zeros, needs neither. 0, or
- * -errno, -EAGAIN for a block the cache lacks under a plan.
+ * one takes any one piece. The bytes committed, fewer than `len` when a
+ * later page of the caller's is not there (`writeback_take`), or -errno,
+ * -EAGAIN for a block the cache lacks under a plan and -EFAULT for no byte.
  */
-static int writeback_try(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
-                         const uint8_t *src, uint32_t len)
+static int32_t writeback_try(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
+                             const uint8_t *src, uint32_t len)
 {
     struct ext2_writeback *wb = em->wb;
     struct ext2_write_plan plan;
     int old_metas = wb->metas, old_datas = wb->datas;
-    uint32_t flags;
-    int rc, big;
+    uint32_t flags, took;
+    int rc;
 
     ext2_assert_batch_locked(em);
     k_memset(&plan, 0, sizeof(plan));
@@ -712,16 +757,14 @@ static int writeback_try(struct ext2_mount *em, struct ext2_node *n, uint64_t of
         rc = -EROFS;
         goto fail;
     }
-    big = (uintptr_t)src >= USER_ADDR_MIN && (uintptr_t)src < USER_ADDR_MAX ? ext2_big_enter() : 0;
-    if (!vm_resident((uintptr_t)src, len, 0)) {
-        ext2_big_exit(big);
+    took = writeback_take(&plan, offset, src, len);
+    if (took == 0) {
         rc = -EFAULT;
         goto fail;
     }
-    writeback_commit(em, n, offset, src, len, &plan);
-    ext2_big_exit(big);
+    writeback_commit(em, n, offset, took, &plan);
     plan_groups_unlock(em, &plan);
-    return 0;
+    return (int32_t)took;
 fail:
     flags = spin_lock_irqsave(&wb->lock);
     wb->metas = old_metas;
@@ -1305,9 +1348,9 @@ int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t of
  * pending is -EINTR, with nothing committed, when the signal is seen before
  * anything is tried, in the line for `em->batch` or once it is held
  * (`batch_take`), or before the piece is tried after a drain. `src` may be
- * a user buffer: the check that its pages are present runs in the step of
- * the commit, which copies it, and a page that is not is -EFAULT with
- * nothing committed.
+ * a user buffer, of which nothing is brought in under these locks: the
+ * piece ends at a page that is not there, and is -EFAULT with nothing
+ * committed when that is the first (`writeback_try`).
  *
  * What the plan reads is fetched first with `em->batch` let go
  * (`writeback_fetch`). Under its locks the plan reads only what the cache
@@ -1332,14 +1375,16 @@ int ext2_writeback_space(struct ext2_mount *em, struct ext2_node *n, uint64_t of
  * lets its node's lock go without committing the waiting piece. A drain
  * under way, this writer's or another's, runs to its end, since one stopped
  * midway would be a failure the mount records. The caller holds `n`'s lock
- * and not `em->batch`. 0, or -errno: `writeback_try`'s or the drain's.
+ * and not `em->batch`. The bytes committed, or -errno: `writeback_try`'s
+ * or the drain's.
  */
-int ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
-                       const uint8_t *src, uint32_t len)
+int32_t ext2_writeback_fit(struct ext2_mount *em, struct ext2_node *n, uint64_t offset,
+                           const uint8_t *src, uint32_t len)
 {
     struct ext2_node *held[EXT2_WB_NODES];
     uint32_t missed;
-    int tries, rc, count;
+    int32_t rc;
+    int tries, count;
 
     if (write_killed()) {
         return -EINTR;

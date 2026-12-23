@@ -44,7 +44,7 @@ static void lock_gone(const void *at, uint32_t len)
 /**
  * A page of the buffer that is absent at the copy is brought in and the
  * call goes on when the caller holds no file lock, and ends the call short
- * at that piece when it holds one, which it would have to give back for the
+ * at that byte when it holds one, which it would have to give back for the
  * fault. A file lock is played by `file_locks`, since the mount's lock
  * still covers the driver here.
  */
@@ -72,21 +72,22 @@ static void user_copy_row(void)
           "a read brings in a page gone before its copy and reads every byte");
     proc_a.file_locks = 1;
     lock_gone(pattern + 100 + 5000, 1);
-    check(OPS->write(&mnt, handle, pattern + 100, 12000, 0) == 4096 && prefaults == 0,
-          "a write under a file lock ends short at the piece whose page went");
-    check(OPS->write(&mnt, handle, pattern + 100 + 4096, 4000, 4096) == 0 && prefaults == 0,
-          "and writes nothing when the first piece's page went");
+    check(OPS->write(&mnt, handle, pattern + 100, 12000, 0) == 5000 && prefaults == 0,
+          "a write under a file lock ends short at the byte that went");
+    check(OPS->write(&mnt, handle, pattern + 100 + 5000, 4000, 5000) == 0 && prefaults == 0,
+          "and writes nothing when its first byte went");
     gone_from = gone_to = 0;
-    check(OPS->write(&mnt, handle, pattern + 100 + 4096, 7904, 4096) == 7904,
+    check(OPS->write(&mnt, handle, pattern + 100 + 5000, 7000, 5000) == 7000,
           "and the rest goes once the page is back");
     lock_gone(back + 9000, 1);
-    check(OPS->read(&mnt, handle, back, 12000, 0) == 8192 && prefaults == 0,
-          "a read under a file lock ends short at the piece whose page went");
+    check(OPS->read(&mnt, handle, back, 12000, 0) == 9000 && prefaults == 0,
+          "a read under a file lock ends short at the byte that went");
     proc_a.file_locks = 0;
     gone_from = gone_to = 0;
     check(OPS->read(&mnt, handle, back, 12000, 0) == 12000 &&
               memcmp(back, pattern + 100, 12000) == 0,
           "and the file holds each byte once, where it was written");
+    check(buffer_faults == 0, "no copy under a node lock asks for a fault");
     OPS->release(&mnt, handle);
     OPS->put(&mnt, node);
     check(unmount_rw() == 0 && e2fsck_clean(wimg), "the user-copy volume is clean");

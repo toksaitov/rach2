@@ -123,16 +123,20 @@ int shmem_commit(struct shmem *sh, uint32_t pages);
  */
 void shmem_set_swap(struct shmem *sh, int on);
 
-/** Read `count` bytes at `off` into `buf`, a hole as zeros, a page in swap
- * read back first, which may sleep: the bytes read, fewer at the end of the
- * data, or -EIO when no temporary mapping was free or a page could not be
- * read from swap before a byte was read, -ENOMEM when no frame could be had
- * for it. */
+/** Read `count` bytes at `off` into `buf`, memory of the kernel's or of the
+ * calling process's (`copy_to_buffer`), a hole as zeros, a page in swap read
+ * back first, which may sleep: the bytes read, fewer at the end of the data or
+ * before a byte of `buf` that cannot be written, -EFAULT when that is the
+ * first, or -EIO when no temporary mapping was free or a page could not be read
+ * from swap before a byte was read, -ENOMEM when no frame could be had for it.
+ */
 int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off);
 
-/** Write `count` bytes of `buf` at `off`, growing the size, a page in swap
- * read back first: the bytes written, fewer when a page could not be had
- * or mapped part way; -ENOSPC when none could be written, -EIO when the
+/** Write `count` bytes of `buf`, memory of either kind as for `shmem_read`,
+ * at `off`, growing the size, a page in swap read back first: the bytes
+ * written, fewer when a page could not be had or mapped part way or a byte
+ * of `buf` cannot be read, which is -EFAULT when it is the first; -ENOSPC
+ * when no page could be had, -EIO when the
  * first page could not be read from swap, and -EFBIG for a range that
  * passes SHMEM_MAX_SIZE. */
 int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t off);

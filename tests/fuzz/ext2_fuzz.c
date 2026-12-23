@@ -9,6 +9,7 @@
  * fuzz-deps: rach2/sys/fs/ext2_file.c rach2/sys/fs/ext2_acl.c
  * fuzz-deps: rach2/sys/fs/posixacl.c
  * fuzz-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
+ * fuzz-deps: tests/host/compat/buffer_kernel.c
  * fuzz-deps: rach2/sys/fs/ext2.c rach2/sys/fs/bcache.c rach2/sys/fs/fatcommon.c
  * fuzz-deps: rach2/sys/block/chain.c rach2/sys/fs/sleeplock.c
  * fuzz-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
@@ -78,15 +79,6 @@ uint64_t timer_cycles_us(uint64_t cycles)
  * processor. */
 int timer_cycles_agree(void)
 {
-    return 1;
-}
-
-/** Return 1: every buffer the walk passes is present. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
-{
-    (void)addr;
-    (void)len;
-    (void)write;
     return 1;
 }
 

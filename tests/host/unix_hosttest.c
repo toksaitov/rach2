@@ -459,38 +459,10 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
-/**
- * `arch_user_copy` over the model: the pages of the user end are touched in
- * order, and one that is not present for the access faults and is brought
- * in as the page fault handler would bring it in (`vm_prefault_range`).
- * Returns the bytes not copied from the first page the fault cannot serve,
- * or 0.
- */
-size_t arch_user_copy(void *dst, const void *src, size_t n)
-{
-    uintptr_t d = (uintptr_t)dst;
-    int write = d >= USER_BASE && d - USER_BASE < sizeof(memory);
-    uintptr_t user = write ? d : (uintptr_t)src;
-    size_t done = 0;
-
-    while (done < n) {
-        size_t room = PAGE_SIZE - ((user + done) & (PAGE_SIZE - 1u));
-        size_t chunk = n - done < room ? n - done : room;
-
-        if (!vm_resident(user + done, chunk, write) &&
-            !vm_prefault_range(user + done, chunk, write)) {
-            return n - done;
-        }
-        k_memcpy((char *)dst + done, (const char *)src + done, chunk);
-        done += chunk;
-    }
-    return 0;
-}
-
 /** Whether every page of [addr, addr + len) is present, with no sleep: 1,
  * or 0 for a page outside the model or not present, which the caller then
  * brings in (`vm_prefault_range`). */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
+static int user_present(uintptr_t addr, uintptr_t len, int write)
 {
     uint32_t page, last;
 
@@ -511,12 +483,40 @@ int vm_resident(uintptr_t addr, uintptr_t len, int write)
     return 1;
 }
 
+/**
+ * `arch_user_copy` over the model: the pages of the user end are touched in
+ * order, and one that is not present for the access faults and is brought
+ * in as the page fault handler would bring it in (`vm_prefault_range`).
+ * Returns the bytes not copied from the first page the fault cannot serve,
+ * or 0.
+ */
+size_t arch_user_copy(void *dst, const void *src, size_t n)
+{
+    uintptr_t d = (uintptr_t)dst;
+    int write = d >= USER_BASE && d - USER_BASE < sizeof(memory);
+    uintptr_t user = write ? d : (uintptr_t)src;
+    size_t done = 0;
+
+    while (done < n) {
+        size_t room = PAGE_SIZE - ((user + done) & (PAGE_SIZE - 1u));
+        size_t chunk = n - done < room ? n - done : room;
+
+        if (!user_present(user + done, chunk, write) &&
+            !vm_prefault_range(user + done, chunk, write)) {
+            return n - done;
+        }
+        k_memcpy((char *)dst + done, (const char *)src + done, chunk);
+        done += chunk;
+    }
+    return 0;
+}
+
 /** Bring in the user page of [addr, addr + len) for an access of the helpers
  * below: 1, or 0 when its fault cannot be served, or may not be, with the
  * thread's `user_nofault` set. */
 static int user_touch(uintptr_t addr, size_t len, int write)
 {
-    return vm_resident(addr, len, write) ||
+    return user_present(addr, len, write) ||
            (!current_proc->user_nofault && vm_prefault_range(addr, len, write));
 }
 
