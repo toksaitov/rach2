@@ -278,12 +278,12 @@ void arch_fill_words(void *dst, unsigned long fill, size_t words)
     if (words != 0 && words <= LOOP_WORDS) {
 #if defined(__x86_64__)
         __asm__ __volatile__("1: movq %2, (%0); addq $8, %0; decq %1; jnz 1b"
-                             : "+r"(dst), "+r"(words)
+                             : "+&r"(dst), "+&r"(words)
                              : "r"(fill)
                              : "memory", "cc");
 #else
         __asm__ __volatile__("1: movl %2, (%0); addl $4, %0; decl %1; jnz 1b"
-                             : "+r"(dst), "+r"(words)
+                             : "+&r"(dst), "+&r"(words)
                              : "r"(fill)
                              : "memory", "cc");
 #endif
