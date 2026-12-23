@@ -1,6 +1,6 @@
 # The first start of a program after a restart
 
-[Issue #6919](https://github.com/toksaitov/rach2/issues/6919), 24 December 2026. How long five programs wait for the disk when they start for the first time after a restart, on the ninth system and on Linux 6.18.67, by the same measure in guests with the same disks, and the change that came of it. The change is fd5ea5ecd on `later/first-start`, over the ninth system at 6cb19e3e2; the head, 7173e7688, is its join with the ninth system at 37aeb04de. It is not installed and has not run on the LENOVO. The programs are in `cold-reads/`.
+[Issue #6919](https://github.com/toksaitov/rach2/issues/6919), 24 December 2026. How long five programs wait for the disk when they start for the first time after a restart, on the ninth system and on Linux 6.18.67, by the same measure in guests with the same disks, and the change that came of it. The change is fd5ea5ecd on `later/first-start`, over the ninth system at 6cb19e3e2; the head of the figures, 7173e7688, is its join with the ninth system at 37aeb04de. The branch ends at e9f57d712, which joins `later/idea-start` c422971a4, whose fault maps 16 pages of a file in one run. None of it is installed or has run on the LENOVO. The programs are in `cold-reads/`.
 
 * **In the guest a start waits for the disk about as long as on Linux,** with the change, and nearly so without it. The time in which only the disk could hold the program up was, on the ninth system, on the head and on Linux: Firefox 0.45, 0.43 and 0.47 s, Chromium 1.38, 1.31 and 1.30, VS Code 0.94, 0.83 and 0.83, Blender 1.40, 1.45 and 1.41, IDEA 0.66, 0.58 and 0.75.
 * **What differed was a file's lock.** A fault that read a page of a mapped file held the file's lock until the 128 KiB around the page had been read, and every other fault of the file waited behind it, also for a page already in memory. On the ninth system this took 0.17 s of Chromium's start in which no thread had work, 0.06 of VS Code's and 0.03 of Firefox's, and nothing of Blender's and IDEA's. Now a fault lets the lock go and waits for its own page alone, as Linux's does, and at most 0.002 s is left.
@@ -105,6 +105,7 @@ Each would have to show its worth on a program that waits longer than on Linux, 
 * **Forced.** A test kernel, on no branch, stood still for 3 ms at every eighth passage of four places: before the cache is asked, before the reads start, between a page's lock and the search for its blocks, and after the wait. Of 3,386 waits in the race with write(2), 1,338 found their page gone; of 11,756 in `cut`, 4,993 found it gone and 617 past the file's end; of 1,613 in the race with unlink, 589. Every word read was right, and on i686 too.
 * **The new race sees the fault it is for.** A kernel that does not look at the size again after the wait failed it within a second.
 * **Host tests.** `filemap` and `filecache` have rows for the new way, each of its ends among them, and ran alone.
+* **The join with `later/idea-start`.** All eight races passed again on the three kernels, in 54, 49 and 69 s, and so did that branch's own test, `dev-log/94-big-lock/operations/runfault.c`: on x86-64 10.2 million pages compared beside 1,564 truncations, and every frame came back. Firefox, Chromium and IDEA opened once each and read what they read before.
 
 ## Not checked
 
@@ -125,4 +126,4 @@ python3 -I sleeps.py -n KERNEL.nm OUT/rach2/firefox.trace
 python3 -I sleeps.py OUT/linux/firefox.trace
 ```
 
-KERNEL is built from the tree with `sleeps.patch`, which is for the head above, and KERNEL.nm is `nm` of its `kernel.debug`, the lines of functions alone. DISKS is the directory of the images. Read the host's lateness in `reads.py` first, and take a start again when it stands out.
+KERNEL is built from the tree with `sleeps.patch`, which applies to both heads above, and KERNEL.nm is `nm` of its `kernel.debug`, the lines of functions alone. DISKS is the directory of the images. Read the host's lateness in `reads.py` first, and take a start again when it stands out.
