@@ -32,7 +32,6 @@ uint32_t ip_frag_idle_ticks(void);
 uint32_t ip_hold_idle_ticks(void);
 uint32_t frag6_idle_ticks(void);
 uint32_t nd6_idle_ticks(void);
-uint32_t netlink_idle_ticks(void);
 uint32_t usb_idle_ticks(void);
 uint32_t input_idle_ticks(void);
 uint32_t ps2kbd_idle_ticks(void);

@@ -18,11 +18,13 @@
 #include "ip6/ip6.h"
 #include "ip6/nd6.h"
 #include "ip6/route6.h"
+#include "../bkltimer.h"
 #include "../cmdline.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
+#include "../proc/smp.h"
 #include "../timer.h"
 
 /* The first interface's configuration, the SLIRP network until the boot line
@@ -943,8 +945,15 @@ int netconf_del_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uin
     return 0;
 }
 
-void netconf_expire_addresses(uint64_t now)
+/** The earlier of the ticks `next` and `at`, of which 0 is no time. */
+static uint64_t sooner(uint64_t next, uint64_t at)
 {
+    return at != 0 && (next == 0 || at < next) ? at : next;
+}
+
+uint64_t netconf_expire_addresses(uint64_t now)
+{
+    uint64_t next = 0;
     int i, a;
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
@@ -955,11 +964,35 @@ void netconf_expire_addresses(uint64_t now)
                 uint32_t mask = a < 0 ? nd->mask : nd->mask2[a];
                 uint32_t dst = netdev_addr_dst(nd, a);
                 netconf_del_address(nd, ip, mask, &dst);
-            } else if (opts->preferred_until && now >= opts->preferred_until) {
-                opts->deprecated = 1;
+                continue;
             }
+            if (opts->preferred_until && now >= opts->preferred_until) {
+                opts->deprecated = 1;
+            } else {
+                next = sooner(next, opts->preferred_until);
+            }
+            next = sooner(next, opts->valid_until);
         }
     }
+    return next;
+}
+
+static void lifetimes_run(void);
+static struct bkl_timer lifetimes = BKL_TIMER_INIT(lifetimes_run, BKL_TICK_NETLINK);
+
+/** End the lifetimes that are over, and wait for the next. */
+static void lifetimes_run(void)
+{
+    uint64_t next = netconf_expire_addresses(tick_count());
+
+    if (next != 0) {
+        bkl_timer_tick(&lifetimes, next);
+    }
+}
+
+void netconf_lifetimes_start(void)
+{
+    bkl_timer_in(&lifetimes, 1);
 }
 
 /** Set the first IPv4 address with its ioctl default mask or an explicit mask.

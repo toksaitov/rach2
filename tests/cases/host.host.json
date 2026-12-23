@@ -231,6 +231,11 @@
           "source": "scenario"
         },
         {
+          "assertion_id": "conntrack",
+          "checks": "tests/host/conntrack_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
+          "source": "scenario"
+        },
+        {
           "assertion_id": "coredump",
           "checks": "tests/host/coredump_hosttest.c compiles with its host-deps sources under ASan and UBSan and exits 0",
           "source": "scenario"

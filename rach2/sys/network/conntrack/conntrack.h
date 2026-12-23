@@ -111,9 +111,6 @@ int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32
 /** Remove every connection belonging to the namespace under net_lock. */
 void ct_ns_gone(const struct netns *ns);
 
-/** Reap a bounded part of the table. Called under net_lock on a timer tick. */
-void ct_tick(void);
-
 /** Register the connection confirmation hooks at boot. */
 void ct_start(void);
 
