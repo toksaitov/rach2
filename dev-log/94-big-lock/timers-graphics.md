@@ -173,6 +173,35 @@ The faults are a function that expires its timer without a look at the time it h
 
 `rach2/` is 554 lines shorter by it, its Readmes among them. Not measured: the LENOVO, where none of chapter 2 has run.
 
+### Three interrupts less
+
+Written on `later/timer-lists`, after a reading of the LENOVO's counters showed the first two. No write, flush or order of writes changes.
+
+**The vblank of the i915 goes off when nobody waits for it, 9566f3ac0.** It went off at the first one 5 s after the last program had let go, so whatever draws once in 5 s kept it on for good: 44,087 interrupts in some 12 minutes on the LENOVO, 60 a second. Linux's i915 turns it off at the first vblank with no holder (`vblank_disable_immediate`, `display/intel_display_irq.c`), since the chip counts its frames itself. Ours does now. The vblank that sends a flip's event leaves it on for the next, so a program that draws every frame turns it on once. No frame's time changes. Proved in the host tests alone; the LENOVO's count waits for a trial there.
+
+**A timer whose work needs the big lock no longer waits for it in its interrupt, 1ed3f2ed4.** It tries 16 times, a millisecond apart. It then waited with interrupts off, as `bkl_enter` does for every caller, a thread too. Now a thread of its own, `kbkltimer`, waits with interrupts on (`bkl_enter_open`). The forced case holds the lock 60 ms at a time for 12 s beside three processors that compute, once on each kernel:
+
+| The longest, in us | Before | After |
+|---|---:|---:|
+| Any interrupt | 52,353 | 484 |
+| The timers of TCP | 52,343 | 17 |
+| The loopback's | 44,810 | 2 |
+| The watch over memory | 38,253 | 38 |
+
+What it does not give: the thread spins while it waits, so a program that computes on that processor still stands as long, 53 ms before and after. That ends when the work leaves the big lock.
+
+**The end of a slice stays, and a switch no longer writes the timer for it, 7c5becf93.** Linux has no interrupt for it and ends a slice at a tick. The plan was to do the same if a thread that wakes waits no longer by it. It does wait longer:
+
+| 4 processors, one boot each | As it was | No interrupt for the slice | Now | Linux 6.18.67, 1,000 ticks a second |
+|---|---:|---:|---:|---:|
+| Two processes pass a byte to and fro on one processor, us a round | 6.3 | 4.2 | 3.0 | 4.4 |
+| A thread wakes beside one that computes: late by, us, 9 of 10 | 85 | 129 | 77 | 68 |
+| The same, and it computes 2 ms itself | 80 | 3,959 | 76 | 702 |
+| It wakes beside three that compute | 104 | 3,815 | 79 | 71 |
+| The same, and it computes 2 ms itself | 4,076 | 6,707 | 3,946 | 1,707 |
+
+So the interrupt stays. What cost was the write of the timer at every switch, which leaves a guest: the end of the slice moves on each time. The timer now stays at the earlier time, and its interrupt then finds nothing due and sets it anew, at most once for each slice. On the LENOVO the write leaves no guest, so expect less there; not measured. In the last row Linux is ahead of us by more than half, and why is not known.
+
 ## 3. One lock for every buffer of the graphics
 
 **How a buffer gets its memory and its place, and who may submit.**
@@ -257,6 +286,8 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 * `wait-cost.c` is the price of a timeout that does not run out. Both threads run under `SCHED_FIFO`, so that each round has two sleeps.
 * `services.c` goes through the services one stage at a time: an idle machine, 2 s of sound, the vblanks of two displays, POSIX timers and a reader of the kernel's log, with the rows of `bkl/tick` for each. Its guest has two processors, a second display (`rach2.vkms`) and an HD Audio codec that plays to nobody.
 * `short-heap.c` is the kernel heap that runs short, on i686 with 2 GiB and a read-only ext2 disk that holds `holes`, a file of 133 GiB with nothing in it.
+* `look.c` is the timers under the big lock while another processor holds it. It needs a test kernel, in no commit, in which `sched_yield` of the thread named `holdbkl` holds the lock for 60 ms.
+* `slice.c` times a switch between two processes on one processor, and how late a thread wakes beside one or three that compute.
 * `late.c` is the sleep beside a boot processor that stands. It needs a test kernel in which the tick of the thread named `stand` spins for a second, once, with interrupts off.
 * `lock-loads/` holds the guest of the lock checker's run. `guest.py KERNEL PROGRAMS LOG LOADS` boots a kernel of `make ARCH=x86_64 rach2-lockdep`; `init.c` runs the loads and prints the checker's state after each, and `merge.py LOG...` joins the orders of several guests in one graph and looks for a cycle. `netusb.c` talks TCP over three network cards and reads a USB stick that the host takes away and gives back. The other loads are `missing-pages.c` and `heap-cross.c` of `92-apps/start-faults/` on `task/6898`, `race.c`, `protect.c` and `short.c` of `92-apps/open-start/` on `task/6899`, each linked with `wraps.c` and `-Wl,--wrap=mount -Wl,--wrap=reboot`, and `swapvmamusl`.
 
