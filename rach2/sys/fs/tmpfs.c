@@ -1,7 +1,8 @@
 /*
- * The tmpfs of tmpfs.h, a file system in memory. Its operations take no
- * lock of their own; the type sets `ns_serialised`, so the namespace changes
- * and a description's uses of a file run under the mount's namespace lock.
+ * The tmpfs of tmpfs.h, a file system in memory. Its operations run under
+ * the big lock, and the type sets `ns_serialised`, so the namespace changes
+ * and a description's uses of a file run under the mount's namespace lock
+ * too. A path walk alone passes without either, under the mount's `walk`.
  */
 
 #include "tmpfs.h"
@@ -17,6 +18,7 @@
 #include "../proc/process.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 #include "../lib/kuser.h"
 #include "../syscall_internal.h"
 
@@ -51,6 +53,10 @@
 #define INODE_SPACE 1024u
 #define XATTR_SPACE 40u
 
+/* The most names of a directory `tmpfs_lookup_held` compares, since it does
+ * so with interrupts off; a larger directory is left to `tmpfs_lookup`. */
+#define WALK_NAMES 128u
+
 struct tmpfs_node;
 struct tmpfs_mount;
 
@@ -80,7 +86,12 @@ struct tmpfs_dirent {
  * on it through `parent`; `links` the names that name it. It is freed when
  * both are gone. A directory's names are in `entries`, in the order they
  * were made or renamed into it; a symbolic link's target is in `target`,
- * NULL for any other node.
+ * NULL for any other node, and does not change once the link has a name.
+ *
+ * A walk without the big lock reads `entries` and `acl.access` and gives
+ * back a last hold under the mount's `walk`, so these and `links` change
+ * under it, besides the big lock; `refs` changes in atomic steps
+ * (`node_ref`).
  */
 struct tmpfs_node {
     struct tmpfs_node *parent; /* a directory's own, held; the root's is itself */
@@ -130,6 +141,7 @@ static struct secret_user *secret_users;
  * shmem_sb_info.
  */
 struct tmpfs_mount {
+    struct spinlock walk; /* what a walk without the big lock reads of the nodes */
     struct tmpfs_node *root;
     uint64_t next_ino;        /* the last inode number given; the root's is 1 */
     struct shmem_quota quota; /* the pages its files hold, against size= */
@@ -194,6 +206,20 @@ static void stamp(struct tmpfs_node *n, int which)
         n->ctime = s;
         n->ctime_ns = ns;
     }
+}
+
+/** Add `delta` to the holds of `n` in one atomic step, since a walk without
+ * the big lock takes and gives back holds beside callers that have it, and
+ * return the new count. */
+static uint32_t node_ref(struct tmpfs_node *n, int delta)
+{
+    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
+    unsigned int old;
+
+    do {
+        old = *p;
+    } while (arch_atomic_cmpxchg(p, old, old + (unsigned int)delta) != old);
+    return old + (unsigned int)delta;
 }
 
 /** Whether `n` is a directory. */
@@ -345,6 +371,9 @@ static void secret_put(struct secret_user *u)
  * place and holds no node it has not settled, since another thread may
  * walk the tree, or close and free a node no name holds, while the big
  * lock is let go; a directory has no pages, so its settle gives no way.
+ * With no name left a walk without the big lock finds no way to the node,
+ * and one that has a hold gives it back under the big lock
+ * (`tmpfs_put_unless_last`), so both counts at 0 stay there.
  */
 static void settle(struct tmpfs_node *n)
 {
@@ -368,7 +397,7 @@ static void settle(struct tmpfs_node *n)
         kfree(n->label);
         kfree(n);
         if (up) {
-            up->refs--;
+            (void)node_ref(up, -1);
         }
         n = up;
     }
@@ -437,11 +466,13 @@ static void renumber(struct tmpfs_node *d)
  * names in the order they were made, at the directory's next place. `n`
  * gains a link, and `d` new modification and change times. A directory
  * takes a hold on `d` as its parent and lets go of the one on the parent it
- * had, which a rename moves it from.
+ * had, which a rename moves it from. The entry is whole before the list has
+ * it, for a walk beside this.
  */
 static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpfs_node *n)
 {
     struct tmpfs_dirent **link = &d->entries;
+    uint32_t flags;
 
     if (d->next_off == 0xFFFFFFFFu) {
         renumber(d);
@@ -454,20 +485,22 @@ static void link_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, struct tmpf
     while (*link) {
         link = &(*link)->next;
     }
+    flags = spin_lock_irqsave(&d->tm->walk);
     *link = e;
     d->nentries++;
+    n->links++;
+    spin_unlock_irqrestore(&d->tm->walk, flags);
     if (is_dir(n)) {
         struct tmpfs_node *was = n->parent;
 
         d->subdirs++;
-        d->refs++;
+        (void)node_ref(d, 1);
         n->parent = d;
         if (was) {
-            was->refs--;
+            (void)node_ref(was, -1);
             settle(was);
         }
     }
-    n->links++;
     stamp(d, STAMP_M | STAMP_C);
 }
 
@@ -491,15 +524,17 @@ static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent
 {
     struct tmpfs_dirent *e = *link;
     struct tmpfs_node *n = e->node;
+    uint32_t flags = spin_lock_irqsave(&d->tm->walk);
 
     *link = e->next;
+    d->nentries--;
+    n->links--;
+    spin_unlock_irqrestore(&d->tm->walk, flags);
     kfree(e->name);
     kfree(e);
-    d->nentries--;
     if (is_dir(n)) {
         d->subdirs--;
     }
-    n->links--;
     stamp(d, STAMP_M | STAMP_C);
     stamp(n, STAMP_C);
     return n;
@@ -534,16 +569,43 @@ static int tmpfs_lookup(struct vfs_mount *mnt, void *dir, const char *name, void
         }
         found = (*link)->node;
     }
-    found->refs++;
+    (void)node_ref(found, 1);
     *node = found;
     return 0;
 }
 
-/** The `hold` of tmpfs: one more hold on `node`. */
+/**
+ * The `lookup_held` of tmpfs: the name `name` in the held directory `dir`,
+ * under the mount's `walk`, which keeps the entry and its node while the
+ * hold is taken. 0 with the node held; -ENOENT; or -EAGAIN, for
+ * `tmpfs_lookup`, for a node that is no directory and one of more than
+ * WALK_NAMES names.
+ */
+static int tmpfs_lookup_held(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+{
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
+    struct tmpfs_node *d = (struct tmpfs_node *)dir;
+    struct tmpfs_dirent **link;
+    uint32_t flags = spin_lock_irqsave(&tm->walk);
+    int rc = -EAGAIN;
+
+    if (is_dir(d) && d->nentries <= WALK_NAMES) {
+        link = find(d, name);
+        rc = link ? 0 : -ENOENT;
+        if (link) {
+            (void)node_ref((*link)->node, 1);
+            *node = (*link)->node;
+        }
+    }
+    spin_unlock_irqrestore(&tm->walk, flags);
+    return rc;
+}
+
+/** The `hold` of tmpfs: one more hold on `node`, which something holds. */
 static void tmpfs_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
-    ((struct tmpfs_node *)node)->refs++;
+    (void)node_ref((struct tmpfs_node *)node, 1);
 }
 
 /** The `put` of tmpfs: one hold fewer, and the node freed when it has no
@@ -553,8 +615,51 @@ static void tmpfs_put(struct vfs_mount *mnt, void *node)
     struct tmpfs_node *n = (struct tmpfs_node *)node;
 
     (void)mnt;
-    n->refs--;
+    (void)node_ref(n, -1);
     settle(n);
+}
+
+/**
+ * The `put_unless_last` of tmpfs: a hold given back without the big lock
+ * when another stays or the node has a name. The last hold goes under the
+ * mount's `walk`, as a name does (`remove_entry`), so that of a put and a
+ * removal that meet, the later one finds the node with neither and frees
+ * it. 1; or 0 with nothing changed for the last hold on a node with no
+ * name, whose `put` frees it.
+ */
+static int tmpfs_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
+    struct tmpfs_node *n = (struct tmpfs_node *)node;
+    volatile unsigned int *p = (volatile unsigned int *)&n->refs;
+    unsigned int old;
+    uint32_t flags;
+    int put;
+
+    do {
+        old = *p;
+    } while (old > 1 && arch_atomic_cmpxchg(p, old, old - 1u) != old);
+    if (old > 1) {
+        return 1;
+    }
+    flags = spin_lock_irqsave(&tm->walk);
+    put = n->links > 0;
+    if (put) {
+        (void)node_ref(n, -1);
+    }
+    spin_unlock_irqrestore(&tm->walk, flags);
+    return put;
+}
+
+/** The `walk_attrs` of tmpfs. Each field is one word, read as Linux's
+ * `generic_permission` reads an inode's with no lock. */
+static void tmpfs_walk_attrs(void *node, struct vfs_stat *st)
+{
+    const volatile struct tmpfs_node *n = (const volatile struct tmpfs_node *)node;
+
+    st->mode = n->mode;
+    st->uid = n->uid;
+    st->gid = n->gid;
 }
 
 /** The `getattr` of tmpfs. A directory has two links and one for each
@@ -659,10 +764,13 @@ static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const stru
         stamp(n, STAMP_M);
     }
     if (what & VFS_SET_MODE) {
+        uint32_t flags = spin_lock_irqsave(&n->tm->walk);
+
         n->mode = (n->mode & T_IFMT) | (st->mode & 07777u);
         if (n->acl.access.count) {
             (void)posix_acl_chmod_masq(&n->acl.access, n->mode);
         }
+        spin_unlock_irqrestore(&n->tm->walk, flags);
     }
     if (what & VFS_SET_UID) {
         n->uid = st->uid;
@@ -697,7 +805,7 @@ static int tmpfs_open(struct vfs_mount *mnt, void *node, int flags, void **handl
     if ((n->mode & T_IFMT) == T_IFCHR || (n->mode & T_IFMT) == T_IFBLK) {
         return -ENXIO;
     }
-    n->refs++;
+    (void)node_ref(n, 1);
     *handle = node;
     return 0;
 }
@@ -881,7 +989,7 @@ static int make_node(struct vfs_mount *mnt, void *dir, const char *name, uint32_
         discard(n);
         return rc;
     }
-    n->refs = 1;
+    (void)node_ref(n, 1);
     *node = n;
     return 0;
 }
@@ -1078,9 +1186,9 @@ static void reparent(struct tmpfs_node *n, struct tmpfs_node *d)
         return;
     }
     was->subdirs--;
-    was->refs--;
+    (void)node_ref(was, -1);
     d->subdirs++;
-    d->refs++;
+    (void)node_ref(d, 1);
     n->parent = d;
 }
 
@@ -1099,6 +1207,7 @@ static int exchange(struct tmpfs_node *od, const char *oldname, struct tmpfs_nod
     struct tmpfs_dirent **from = find(od, oldname);
     struct tmpfs_dirent **to = find(nd, newname);
     struct tmpfs_node *n, *m;
+    uint32_t flags;
 
     if (!from || !to) {
         return -ENOENT;
@@ -1111,8 +1220,10 @@ static int exchange(struct tmpfs_node *od, const char *oldname, struct tmpfs_nod
     if ((is_dir(n) && is_above(n, nd)) || (is_dir(m) && is_above(m, od))) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&od->tm->walk);
     (*from)->node = m;
     (*to)->node = n;
+    spin_unlock_irqrestore(&od->tm->walk, flags);
     if (is_dir(n)) {
         reparent(n, nd);
     }
@@ -1258,6 +1369,22 @@ static int tmpfs_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
         len = cap;
     }
     k_memcpy(buf, n->target, len);
+    return (int)len;
+}
+
+/** The `readlink_cached` of tmpfs: the target, which stays as it is while
+ * the caller holds the node; its length, or -1 for a node that is no link
+ * and a target that does not fit `cap` bytes with its NUL. */
+static int tmpfs_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    const char *target = ((const struct tmpfs_node *)node)->target;
+    uint32_t len = target ? (uint32_t)k_strlen(target) : cap;
+
+    (void)mnt;
+    if (len >= cap) {
+        return -1;
+    }
+    k_memcpy(buf, target, len + 1u);
     return (int)len;
 }
 
@@ -1813,6 +1940,7 @@ static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
     if (!tm) {
         return -ENOMEM;
     }
+    spin_lock_init(&tm->walk, "tmpfs_walk");
     tm->quota.limit = (size_t)size_pages(options);
     tm->max_inodes = (uint64_t)inode_count(options, &seen);
     tm->noswap = option_set(options, "noswap");
@@ -2114,7 +2242,8 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
 static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *arg)
 {
     struct posix_acl *kept = index == POSIX_ACL_ACCESS ? &n->acl.access : &n->acl.dflt;
-    struct posix_acl a;
+    struct posix_acl a, was;
+    uint32_t flags;
     int rc;
 
     if (arg->op == VFS_XATTR_GET) {
@@ -2131,21 +2260,33 @@ static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *ar
         posix_acl_free(&a);
         return rc == 1 ? 0 : rc;
     }
-    posix_acl_free(kept);
+    flags = spin_lock_irqsave(&n->tm->walk);
+    was = *kept;
     *kept = a;
+    spin_unlock_irqrestore(&n->tm->walk, flags);
+    posix_acl_free(&was);
     stamp(n, STAMP_C);
     return 0;
 }
 
-/** The `check_acl` of tmpfs. */
+/** The `check_acl` of tmpfs, under the mount's `walk`, which a change of the
+ * ACL takes too, for a node that has one. */
 static int tmpfs_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
 {
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
     const struct tmpfs_node *n = (const struct tmpfs_node *)node;
+    uint32_t flags;
+    int rc = -EAGAIN;
 
-    (void)mnt;
-    return n->acl.access.count
-               ? posix_acl_permission(n->uid, n->gid, &n->acl.access, (uint32_t)want, use_real)
-               : -EAGAIN;
+    if (!*(const volatile uint32_t *)&n->acl.access.count) {
+        return rc;
+    }
+    flags = spin_lock_irqsave(&tm->walk);
+    if (n->acl.access.count) {
+        rc = posix_acl_permission(n->uid, n->gid, &n->acl.access, (uint32_t)want, use_real);
+    }
+    spin_unlock_irqrestore(&tm->walk, flags);
+    return rc;
 }
 
 /**
@@ -2268,8 +2409,8 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* shutdown */
     tmpfs_xattr,
     tmpfs_cachestat,
-    0, /* put_unless_last */
-    0, /* readlink_cached */
+    tmpfs_put_unless_last,
+    tmpfs_readlink_cached,
     0, /* read_frames */
     0, /* handle_node */
     0, /* writeback */
@@ -2281,7 +2422,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* phase */
     0, /* data_at */
     tmpfs_check_acl,
-    0, /* walk_attrs */
+    tmpfs_walk_attrs,
     0, /* unlink_absent */
     0, /* flush */
     0, /* map */
@@ -2290,6 +2431,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
+    tmpfs_lookup_held,
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,
