@@ -85,9 +85,11 @@ Seconds of processor time, warm, with no profile: the eighth system, the mean of
 
 Our count of the program has some 0.4 s of interrupts in it, which are moved to the kernel here. The starts of the seventh that gave the card its 9.20 to 9.65 s were profiled, and so were Linux's 8.9 s, but the profile costs us some 0.4 s and Linux next to nothing.
 
-**The processor runs at 1.8 GHz, not at its 1.9.** In all 16 starts with counters it made 18 cycles where its nominal rate gives 19. Our kernel never sets the rate (`arch/x86/cpufreq.c`), and Linux's `intel_pstate` does. Whether Linux runs there at 1.9 GHz is not known yet, nor what holds the processor back. `operations/rates.py` reads the registers that say it.
+**The processor runs at 1.8 GHz, not at its nominal 1.9, and Linux asks for no more.** In all 16 starts with counters it made 18 cycles where the nominal rate gives 19. Its registers, read by `operations/rates.py`, say why: the firmware asks for 18 (`PERF_CTL`), and nothing limits it. Our kernel never sets the rate. Linux's `intel_pstate` takes the activation ratio of turbo as the highest one when it is one below the nominal ratio, and here they are 18 and 19 (`core_get_max_pstate`, `drivers/cpufreq/intel_pstate.c:2219`). The firmware has turbo off (`MISC_ENABLE` bit 38), so the policy's limit is that ratio (`intel_pstate_update_perf_limits`). So the rate explains nothing of the gap. Our `cpuinfo_max_freq` says 1.9 GHz, where Linux by the same rule would say 1.8.
 
 **The kernel's time by its stacks,** the ninth system, three starts, the sampler's own cost included: page faults 0.73 s, the timer's interrupts 0.47 s with 0.16 s of waits for spinlocks, `open` and its kin 0.32 s, futexes 0.29 s.
+
+**The scheduler's step of a tick waits for the other three.** It takes 21.4 us each time on the eighth, 188 ms of a start, where the end of a slice, which does the second half of the same work, takes 4.9 us. By the stacks two thirds of it are waits for `sched_lock`: all four processors take their tick at the same moment, and each holds the lock twice. The ticks 125 us apart (0ab0f0c47) are meant for that. What they give on the LENOVO is not measured yet.
 
 ## The programs
 
