@@ -15,9 +15,7 @@
     } while (0)
 
 /* The ticks between two looks at a device whose interrupts work, a tenth of
- * a second: the look finds what a lost interrupt left. A device that works
- * again asks for the poll when the boot processor's tick, or an idle
- * processor, next reads its query. */
+ * a second: the look finds what a lost interrupt left. */
 #define IDLE_LOOK_TICKS (TICK_HZ / 10)
 
 /* Each query returns the ticks until its next service, from 1 to TICK_HZ.
@@ -25,9 +23,6 @@
  * TICK_HZ is also the clock maintenance bound when the service has no work.
  * The caller holds the big lock with interrupts off; a service whose state
  * changes outside it takes its own lock. Queries leave that state alone. */
-uint32_t netdev_idle_ticks(void);
-uint32_t ath9k_idle_ticks(void);
-uint32_t netconsole_idle_ticks(void);
 uint32_t usb_idle_ticks(void);
 uint32_t ata_idle_ticks(void);
 uint32_t block_request_idle_ticks(void);

@@ -381,18 +381,17 @@ int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);
  * namespace or the stack. Called with interrupts off. */
 void ip_loop_dev_gone(const struct netdev *nd);
 
-/** `ip_loop_drain_from` for the tick, which calls it once a tick from the
- * timer interrupt, and for the work of a timer of the network's, which calls
+/** `ip_loop_drain_from` for the work of a timer of the network's, which calls
  * it last, as Linux's softirq receives what its timers sent: the thread the
  * timer interrupted may sleep before it returns to user mode. */
 void ip_loop_drain(void);
 
-/* Who drains the loopback: the tick, the idle wait, or the return to user
-   mode of a thread that put a datagram on it, or a thread's end; `ip_loop_delivered` counts the
-   datagrams each delivered. */
-#define IP_LOOP_FROM_TICK 0
-#define IP_LOOP_FROM_IDLE 1
-#define IP_LOOP_FROM_CALL 2
+/* Who drains the loopback: a timer, the idle wait, or the return to user
+ * mode of a thread that put a datagram on it, or a thread's end;
+ * `ip_loop_delivered` counts the datagrams each delivered. */
+#define IP_LOOP_FROM_TIMER 0
+#define IP_LOOP_FROM_IDLE  1
+#define IP_LOOP_FROM_CALL  2
 
 /**
  * Deliver the datagrams on the loopback backlog through `ip_rx`, or `ip6_rx`
@@ -401,10 +400,11 @@ void ip_loop_drain(void);
  * it delivers in turns of up to 64 and ends after the turn that spends
  * `netdev_budget` datagrams or ends `netdev_budget_usecs` after it began,
  * counting that end as a squeeze, and leaves the rest to the current
- * thread's return to user mode (WORK_LOOP), the idle wait or the tick.
+ * thread's return to user mode (WORK_LOOP), the idle wait or the backlog's
+ * own timer, which runs at the first tick after a datagram was put on it.
  *
  * Called with interrupts off, after the caller has finished with the stack,
- * since a delivery runs the receive path and may transmit: from the tick,
+ * since a delivery runs the receive path and may transmit: from a timer,
  * the idle wait, the return to user mode of a thread that put a datagram
  * on the backlog (`syscall_loop_drain`) and a thread's end, once its
  * descriptors are closed. A call made from inside a delivery returns at
@@ -420,14 +420,8 @@ uint32_t ip_loop_delivered(int from);
 /** Nonzero while the loopback backlog holds anything at all. */
 int ip_loop_pending(void);
 
-/** Count the datagrams on the loopback backlog as left for the timer by an idle
- * machine. The boot processor's tick calls it, before its own work can send
- * onto the backlog, when every processor online is halted in an idle wait.
- * The idle wait of a blocked process (`idle_wait_irq_off`) delivers the
- * backlog before it halts, so what it holds then is left for the timer. */
-void ip_loop_count_idle(void);
-
-/** The datagrams `ip_loop_count_idle` has counted since boot. */
+/** The datagrams the backlog's timer has found, since boot, with every
+ * processor online halted in an idle wait. */
 uint32_t ip_loop_left_idle(void);
 
 /** Datagrams dropped on a full loopback backlog since boot, on every

@@ -2380,14 +2380,15 @@ second column of
 .It Li loopback_peak
 Maximum number of datagrams in the loopback backlog at once.
 .It Li loopback_delivered_tick
-Datagrams delivered by the timer tick's loopback drain.
+Datagrams delivered by the loopback drain of a timer, which runs at the first
+tick after a datagram was put on the backlog.
 .It Li loopback_delivered_idle
 Datagrams delivered by the idle wait's loopback drain.
 .It Li loopback_delivered_call
 Datagrams delivered by the loopback drain at system call exit, and at the
 end of a thread, once its descriptors are closed.
 .It Li loopback_left_idle
-Datagrams a timer tick found on the loopback backlog while every processor was
+Datagrams that timer found on the loopback backlog while every processor was
 halted in an idle wait.
 The idle wait of a blocked process delivers the backlog before it halts, so
 these are datagrams that waited for the timer with nothing running.

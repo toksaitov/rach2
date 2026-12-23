@@ -19,12 +19,14 @@ struct bkl_timer {
                          * function's own */
     uint64_t due;       /* the tick count `bkl_timer_by` had it run at, or 0;
                          * under the big lock */
+    int soon;           /* `bkl_timer_soon` had it run a millisecond later;
+                         * under the big lock */
     int running;        /* the work runs now; under the big lock */
 };
 
 /** The value of a timer that is not started and runs `run`, charged to
  * `row`. */
-#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0, 0, 0}
+#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0, 0, 0, 0}
 
 /** The function of every such timer: take the lock and run the work, or try
  * again a millisecond later when another processor holds it, and wait for it
@@ -54,8 +56,21 @@ void bkl_timer_at(struct bkl_timer *t, int64_t ns);
  * tick late where the lock is free. So whoever gives one of many things a
  * deadline names that one alone, and the work names the deadlines that are
  * left. The caller holds the big lock with interrupts off, and starts this
- * timer in no other way. */
+ * timer in no other way but the two below. Nothing in a panic, which runs no
+ * timer and may have stopped the holder of a timer's lock. */
 void bkl_timer_by(struct bkl_timer *t, uint32_t due);
+
+/** Have the work of `t` run a millisecond from now, unless it is to run so
+ * already: the poll of a device that announces nothing. It takes the place of
+ * a time `bkl_timer_by` gave, which the work names again. The caller is
+ * `bkl_timer_by`'s. */
+void bkl_timer_soon(struct bkl_timer *t);
+
+/** `bkl_timer_by` for a look at a device whose interrupts work, which finds
+ * what a lost one left: at the next tick count that IDLE_LOOK_TICKS divides,
+ * so that the looks of several devices share a wake of the processor, as the
+ * timers Linux rounds with round_jiffies do. */
+void bkl_timer_look(struct bkl_timer *t);
 
 /** Stop `t`. Its work may still run once when it has begun, or waits for the
  * lock. Any context. */

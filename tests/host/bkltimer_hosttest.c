@@ -11,9 +11,10 @@ extern int printf(const char *format, ...);
 struct percpu cpu_table[NR_CPUS];
 static uint64_t now = 1000; /* the tick count */
 static int64_t clock_ns = 5000000;
-static int busy;     /* the tries for the lock that fail */
-static int depth;    /* the holds of it */
-static int waited;   /* the takes that waited */
+static int busy;   /* the tries for the lock that fail */
+static int depth;  /* the holds of it */
+static int waited; /* the takes that waited */
+static int panicking;
 static int starts;   /* the starts of a timer */
 static int64_t soft; /* the time of the last */
 static int ran;
@@ -49,6 +50,12 @@ uint64_t tick_count(void)
 int64_t timer_tick_at(uint64_t tick)
 {
     return (int64_t)tick;
+}
+
+/** Whether the test has the kernel panic. */
+int k_panicking(void)
+{
+    return panicking;
 }
 
 /** Take the lock, or fail as often as the row asks. */
@@ -105,8 +112,10 @@ int hrtimer_try_to_cancel(struct hrtimer *timer)
     return 0;
 }
 
-/* The deadlines the work names when it runs, 0 for none. */
+/* The deadlines the work names when it runs, 0 for none, and whether it asks
+ * to run a millisecond later. */
 static uint32_t names[3];
+static int asks_soon;
 static void work(void);
 static struct bkl_timer timer = BKL_TIMER_INIT(work, 0);
 
@@ -121,6 +130,9 @@ static void work(void)
         if (names[i] != 0) {
             bkl_timer_by(&timer, names[i]);
         }
+        if (asks_soon && i == 1) {
+            bkl_timer_soon(&timer);
+        }
     }
 }
 
@@ -129,6 +141,7 @@ static void clear(void)
 {
     starts = ran = waited = 0;
     names[0] = names[1] = names[2] = 0;
+    asks_soon = 0;
 }
 
 /** A busy lock is tried again a millisecond later, and waited for at the
@@ -197,12 +210,70 @@ static void gathered(void)
     now = 1000;
 }
 
+/** A poll a millisecond away takes the place of a deadline, is asked for
+ * once, and does not outlast the work's next run. */
+static void soon(void)
+{
+    clear();
+    bkl_timer_by(&timer, 1100);
+    bkl_timer_soon(&timer);
+    CHECK(starts == 2 && soft == clock_ns + 1000000, "a poll is a millisecond away");
+    clock_ns += 400000;
+    bkl_timer_soon(&timer);
+    bkl_timer_by(&timer, 1001);
+    CHECK(starts == 2, "and nothing puts it off");
+    names[0] = 1300;
+    names[2] = 1200;
+    asks_soon = 1;
+    bkl_timer_event(&timer.timer);
+    CHECK(ran == 1 && starts == 3 && soft == clock_ns + 1000000,
+          "work that asks for one among its deadlines is polled again");
+    asks_soon = 0;
+    bkl_timer_event(&timer.timer);
+    CHECK(ran == 2 && starts == 4 && soft == 1200, "and waits for the soonest once it does not");
+    names[0] = names[2] = 0;
+    bkl_timer_event(&timer.timer);
+    CHECK(ran == 3 && starts == 4, "or for nothing");
+}
+
+/** The looks fall on one grid whoever asks for them, always ahead. */
+static void looks(void)
+{
+    clear();
+    now = 4 * IDLE_LOOK_TICKS;
+    bkl_timer_look(&timer);
+    CHECK(starts == 1 && soft == 5 * IDLE_LOOK_TICKS, "a look is a whole wait away on the grid");
+    bkl_timer_event(&timer.timer);
+    now = 5 * IDLE_LOOK_TICKS - 1;
+    bkl_timer_look(&timer);
+    CHECK(starts == 2 && soft == 5 * IDLE_LOOK_TICKS, "and at the grid's next count off it");
+    bkl_timer_event(&timer.timer);
+    now = 1000;
+}
+
+/** A panic starts no timer. */
+static void panics(void)
+{
+    clear();
+    panicking = 1;
+    bkl_timer_by(&timer, 1100);
+    bkl_timer_soon(&timer);
+    CHECK(starts == 0, "a panic starts no timer");
+    panicking = 0;
+    bkl_timer_by(&timer, 1100);
+    CHECK(starts == 1, "and leaves none marked as started");
+    bkl_timer_event(&timer.timer);
+}
+
 /** Run the rows. */
 int main(void)
 {
     tries();
     sooner();
     gathered();
+    soon();
+    looks();
+    panics();
     printf("bkltimer_hosttest: %s\n", failures ? "FAILED" : "PASS");
     return failures != 0;
 }

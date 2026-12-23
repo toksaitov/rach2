@@ -67,7 +67,6 @@ struct model {
     int inits;
     int stops;
     int txs;
-    int polls;
     /* What this model's `link` answers: whether it can say at all, and what
        it says when it can. */
     int can_say;
@@ -191,13 +190,6 @@ static int third_tx(void *dev, const uint8_t *d, uint16_t n)
     return NETDEV_TX_OK;
 }
 
-/** Count a poll of the second model, the one driver with a poll. */
-static void second_poll(void *dev)
-{
-    (void)dev;
-    m_second.polls++;
-}
-
 /** Give the first model's link state and return 1, or return 0 when
  * `can_say` is clear. */
 static int first_link(void *dev, struct netdev_link *out)
@@ -261,15 +253,15 @@ static int virtio_init(struct netdev *nd, int nth)
    files; here they are these models, which is what puts the walk under test
    rather than any card. The virtio driver, last in the table, is a model
    with no card, so the three before it are the ones the rows set. */
-const struct netdev_ops virtio_net_netdev = {"virtio", virtio_init, 0, 0, 0, 0, 0, 0};
-const struct netdev_ops rtl8139_netdev = {"first",    first_init, first_tx,    0,
-                                          first_stop, first_link, first_error, nothing};
-const struct netdev_ops e1000_netdev = {"second",    second_init, second_tx,    second_poll,
-                                        second_stop, second_link, second_error, nothing};
+const struct netdev_ops virtio_net_netdev = {"virtio", virtio_init, 0, 0, 0, 0, 0};
+const struct netdev_ops rtl8139_netdev = {"first",    first_init,  first_tx, first_stop,
+                                          first_link, first_error, nothing};
+const struct netdev_ops e1000_netdev = {"second",    second_init,  second_tx, second_stop,
+                                        second_link, second_error, nothing};
 /* The third has no `link`, which is a driver that cannot report one and is
    the case the interface has to answer for as well. */
-const struct netdev_ops rtl8168_netdev = {"third",    third_init, third_tx,    0,
-                                          third_stop, 0,          third_error, nothing};
+const struct netdev_ops rtl8168_netdev = {"third", third_init,  third_tx, third_stop,
+                                          0,       third_error, nothing};
 
 #include "network/driver/netdev.c"
 #include "compat/nd6_timer_none.h"
@@ -337,7 +329,6 @@ static void reset(int a, int b, int c)
     m_first.inits = m_second.inits = m_third.inits = 0;
     m_first.stops = m_second.stops = m_third.stops = 0;
     m_first.txs = m_second.txs = m_third.txs = 0;
-    m_first.polls = m_second.polls = m_third.polls = 0;
     m_first.can_say = 1;
     m_second.can_say = 1;
     m_third.can_say = 1;
@@ -1137,19 +1128,16 @@ int main(void)
 
     CHECK(netdev_tx(netdev_first(), frame, (uint16_t)sizeof(frame)) == NETDEV_TX_DROPPED,
           "a frame sent with no card is reported dropped, not quietly swallowed");
-    netdev_poll();
     netdev_stop(netdev_first());
     netdev_print_info(netdev_first());
-    CHECK(m_first.txs == 0 && m_second.txs == 0 && m_third.txs == 0 && m_second.polls == 0 &&
-              m_first.stops == 0 && m_second.stops == 0 && m_third.stops == 0 && info_calls == 0,
+    CHECK(m_first.txs == 0 && m_second.txs == 0 && m_third.txs == 0 && m_first.stops == 0 &&
+              m_second.stops == 0 && m_third.stops == 0 && info_calls == 0,
           "and no driver is called at all");
 
     reset(NETDEV_UP, NETDEV_UP, NETDEV_UP);
     CHECK(netdev_probe() == 1, "a card is bound again");
     CHECK(netdev_tx(netdev_first(), frame, (uint16_t)sizeof(frame)) == NETDEV_TX_OK,
           "the bound driver's verdict is the one that comes back");
-    netdev_poll();
-    CHECK(m_first.polls == 0, "a driver with no poll is not polled");
     netdev_stop(netdev_first());
     CHECK(m_first.stops == 1, "the bound driver is the one silenced");
 
@@ -1207,8 +1195,6 @@ int main(void)
     CHECK(netdev_probe() == 1, "the second card is bound");
     CHECK(netdev_tx(netdev_first(), frame, (uint16_t)sizeof(frame)) == NETDEV_TX_DROPPED,
           "a driver that refuses a frame has its refusal passed up");
-    netdev_poll();
-    CHECK(m_second.polls == 1, "a driver that needs polling is polled");
 
     if (!fails) {
         printf("netdev-hosttest: result: pass\n");

@@ -149,8 +149,9 @@ void netconsole_enable(void);
  * first check or later, for two seconds more, the settle, since a card can
  * lose what it sends the moment its link comes up. Every record written
  * before the settle ends waits with the held ones, so the records go out in
- * order. `netconsole_tick` ends the start and sends the held records; a panic
- * and `netconsole_shutdown` end it at once. A flush in which the settle ended
+ * order. A timer tries a flush every 10 ms while a sender is in its start,
+ * which ends the start and sends the held records; a panic and
+ * `netconsole_shutdown` end it at once. A flush in which the settle ended
  * a start with records held logs `netconsole: settled:` once the drains it
  * made are done, which a suite waits for to know that they were sent. After
  * the start a sender sends whenever its link is up.
@@ -162,14 +163,6 @@ void netconsole_enable(void);
  * newline. Takes `net_lock` for each frame and each datagram.
  */
 void netconsole_flush(void);
-
-/**
- * Drive the senders' starts from the boot processor's timer tick: every
- * 10 ms while one is in its start, try a drain, which sends the held records
- * once that start ends. Nothing after every start has ended. An interrupt
- * handler; the drain polls the card, as from any record's newline.
- */
-void netconsole_tick(void);
 
 /**
  * End every sender's start and send what the ring holds, as a panic does.

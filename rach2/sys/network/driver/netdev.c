@@ -139,7 +139,7 @@ static int loopback_tx(void *dev, const uint8_t *data, uint16_t len)
     return NETDEV_TX_DROPPED;
 }
 
-static const struct netdev_ops loopback_ops = {"loopback", 0, loopback_tx, 0, 0, 0, 0, 0, 0, 0, 0};
+static const struct netdev_ops loopback_ops = {"loopback", 0, loopback_tx, 0, 0, 0, 0, 0, 0};
 
 void netdev_loopback_init(struct netdev *nd, int index)
 {
@@ -571,18 +571,6 @@ int netdev_tx(struct netdev *nd, const uint8_t *data, uint16_t len)
     return NETDEV_TX_DROPPED;
 }
 
-void netdev_poll(void)
-{
-    struct netdev *nd;
-    int i;
-
-    for (i = 0; (nd = netdev_at(i)) != 0 && !nd->loopback; i++) {
-        if (nd->ops->poll) {
-            nd->ops->poll(nd->dev);
-        }
-    }
-}
-
 const char *netdev_name(struct netdev *nd)
 {
     return nd ? nd->ops->name : "none";
@@ -941,24 +929,6 @@ void netdev_ns_gone(const struct netns *ns)
         netdev_addr_free(nd);
     }
     net_unlock(flags);
-}
-
-/** The ticks until the first card with a `poll` needs it. */
-uint32_t netdev_idle_ticks(void)
-{
-    struct netdev *nd;
-    uint32_t wait = TICK_HZ, next;
-    int i;
-
-    for (i = 0; (nd = netdev_at(i)) != 0 && !nd->loopback; i++) {
-        if (nd->ops->poll) {
-            next = nd->ops->poll_wait ? nd->ops->poll_wait(nd->dev) : 1u;
-            if (next < wait) {
-                wait = next;
-            }
-        }
-    }
-    return wait;
 }
 
 /** The `tx` of a card that is away: every frame is dropped. */

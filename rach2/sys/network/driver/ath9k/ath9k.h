@@ -20,7 +20,7 @@
  *
  * Every call below runs with the kernel lock held. "Worker" means the
  * wireless worker of ../../wireless/work.h, which may sleep; "interrupt"
- * means the card's interrupt handler or the timer tick that stands in for
+ * means the card's interrupt handler or the timer's look that stands in for
  * it, which may not. Calls return 0 or a negative errno unless they say
  * otherwise.
  *
@@ -602,7 +602,7 @@ struct ath9k_bus {
     uint16_t subsys_vendor; /* the subsystem IDs, 17aa:NNNN on the G50-70 */
     uint16_t subsys_device;
     unsigned flags;  /* ATH9K_PCI_* */
-    uint8_t vector;  /* the MSI vector, 0 when the tick serves the card */
+    uint8_t vector;  /* the MSI vector, 0 when the looks serve the card */
     uint8_t started; /* the radio's start succeeded and no stop followed */
     /* The radio switch's poll each second while the radio is registered,
      * taking turns between two records, since a record cannot be queued
@@ -771,7 +771,7 @@ struct ath9k_rx {
     uint32_t hw_filter;           /* the ATH9K_RX_FILTER_* those make */
     uint8_t running;
     uint8_t discard[2]; /* dropping the rest of a frame that spans buffers */
-    uint8_t held[2];    /* a frame left in the FIFO, for the tick to read */
+    uint8_t held[2];    /* a frame left in the FIFO, for a look to read */
     uint32_t tsf_high;  /* the TSF's upper half at the last service */
     uint32_t tsf_low;   /* and its lower half, to extend a status's stamp */
 };
@@ -850,10 +850,10 @@ struct ath9k_mac {
     uint8_t msi;       /* the card sends messages; AR_PCIE_MSI is set */
     uint8_t irq_on;    /* interrupts enabled; clear from a disable to the
                         * enable that ends a start, a reset or a retune,
-                        * and the handler and the tick touch nothing then */
+                        * and the handler and the looks touch nothing then */
     uint16_t empty;    /* messages in a row that found no cause */
-    uint16_t burst;    /* messages since the last tick, or since `burst_at` */
-    uint8_t missed;    /* the tick found work no message had announced; clear
+    uint16_t burst;    /* messages since the last look, or since `burst_at` */
+    uint8_t missed;    /* a look found work no message had announced; clear
                         * from the next message */
     uint64_t burst_at; /* the tick count at the burst's first message */
     uint32_t msi_reg;  /* AR_PCIE_MSI as read before it is enabled */
@@ -980,7 +980,7 @@ struct ath9k_stats {
     uint32_t rx_mic;
     uint32_t rx_overrun;
     uint32_t rx_dropped; /* good frames the station could not take */
-    uint32_t tick_work;  /* services the tick found work for */
+    uint32_t look_work;  /* looks that found work */
     uint32_t tx_frames;
     uint32_t tx_failed;
     uint32_t tx_retries;
@@ -1051,10 +1051,6 @@ extern const struct wlan_radio_ops ath9k_radio_ops;
  * card is present, or the errno of the step that failed, which it logs.
  */
 int ath9k_probe(void);
-
-/** The timer tick's call: serve the registered card, as ath9k_tick does.
- * Interrupt. */
-void ath9k_poll(void);
 
 /* hw.c */
 
@@ -1409,7 +1405,7 @@ void ath9k_key_restore(struct ath9k *ah);
 
 /* intr.c */
 
-/** Take a vector and enable MSI, or leave the card to the tick, which
+/** Take a vector and enable MSI, or leave the card to the looks, which
  * bus.vector 0 records. Attach, after bus.dev is set. Returns 0 either way. */
 int ath9k_intr_attach(struct ath9k *ah);
 
@@ -1422,15 +1418,16 @@ void ath9k_intr_detach(struct ath9k *ah);
  * processor's interrupts off. */
 void ath9k_intr(struct ath9k *ah);
 
-/** The tick's service: the whole handler on a card without messages,
- * and the rings alone, counted in stats.tick_work when they held work, on
- * one with them. pci.c calls it from the timer tick. Interrupt. */
-void ath9k_tick(struct ath9k *ah);
+/** A look at the card: the whole handler on a card without messages, and
+ * the rings alone, counted in stats.look_work when they held work, on one
+ * with them. The timer that ath9k_look_start starts calls it. Interrupt. */
+void ath9k_look(struct ath9k *ah);
 
-/** The ticks until the card needs its next `ath9k_tick`: 1 for a poll a
- * millisecond away, IDLE_LOOK_TICKS while its messages announce every frame,
- * and TICK_HZ while it is off. */
-uint32_t ath9k_tick_wait(const struct ath9k *ah);
+/** Start the timer of the looks for the card's next one: a millisecond from
+ * now, or IDLE_LOOK_TICKS apart while its messages announce every frame. A
+ * look starts the next itself, and stops while the card is off. Under the big
+ * lock. */
+void ath9k_look_start(struct ath9k *ah);
 
 /* recover.c */
 

@@ -528,21 +528,22 @@ static void timer_load_event(struct hrtimer *timer)
 
 static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
-/* The services the boot processor runs under the big lock, from the row
- * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
- * whose services have timers of their own (sys/bkltimer.h) has none here. */
-static void (*const timer_locked_parts[])(void) = {
-    netdev_poll,   netconsole_tick, ath9k_poll, NULL,          NULL, NULL,      NULL,
-    ip_loop_drain, usb_poll,        NULL,       platform_tick, NULL, klog_flush};
+/* The services the boot processor runs under the big lock, each with the row
+ * of `bkl/tick` its time is charged to; the others have timers of their own
+ * (sys/bkltimer.h). */
+static const struct {
+    void (*run)(void);
+    int row;
+} timer_locked_parts[] = {
+    {usb_poll, BKL_TICK_USB}, {platform_tick, BKL_TICK_PLATFORM}, {klog_flush, BKL_TICK_KLOG}};
 
 /* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
 
 /* The rows whose services only look, IDLE_LOOK_TICKS apart, for what a lost
- * interrupt left, once their queries ask for no poll. Each look reads
- * registers of a device, and every root port's of a USB controller. */
-#define TICK_ROWS_LOOK \
-    (TICK_ROW_BIT(BKL_TICK_NETDEV) | TICK_ROW_BIT(BKL_TICK_ATH9K) | TICK_ROW_BIT(BKL_TICK_USB))
+ * interrupt left, once their queries ask for no poll: a look reads the
+ * registers of every root port of a USB controller. */
+#define TICK_ROWS_LOOK TICK_ROW_BIT(BKL_TICK_USB)
 
 /* The tick count of the last pass that ran the locked services, that of the
  * last look, and the rows of the services that asked for the next poll, a
@@ -556,32 +557,28 @@ static uint32_t service_polls;
  * The boot processor's work under the big lock, from the cycle count `t`:
  * the periodic services, each charged to its row, and the next deadline's
  * reading. The first pass at a tick count runs them all, but for the looks
- * that are not due (TICK_ROWS_LOOK), and counts the datagrams an idle machine
- * left on the loopback backlog. A later one at the same count, which a poll
- * between two ticks makes, runs only those that asked for it: the others count
- * ticks or wait for one. The caller holds the lock.
+ * that are not due (TICK_ROWS_LOOK). A later one at the same count, which a
+ * poll between two ticks makes, runs only those that asked for it: the others
+ * count ticks or wait for one. The caller holds the lock.
  */
 static void timer_locked_work(uint64_t t)
 {
     uint32_t now = (uint32_t)kernel_ticks;
     uint32_t rows = service_polls;
-    int row;
+    unsigned int i;
 
     if (now != service_whole_at) {
         service_whole_at = now;
         rows |= ~TICK_ROWS_LOOK;
-        if (sched_all_idle()) {
-            ip_loop_count_idle();
-        }
     }
     if (now - service_look_at >= IDLE_LOOK_TICKS) {
         service_look_at = now;
         rows |= TICK_ROWS_LOOK;
     }
-    for (row = BKL_TICK_NETDEV; row <= BKL_TICK_KLOG; row++) {
-        if ((rows & TICK_ROW_BIT(row)) && timer_locked_parts[row - BKL_TICK_NETDEV]) {
-            timer_locked_parts[row - BKL_TICK_NETDEV]();
-            t = bkl_tick_charge(row, t);
+    for (i = 0; i < sizeof(timer_locked_parts) / sizeof(timer_locked_parts[0]); i++) {
+        if (rows & TICK_ROW_BIT(timer_locked_parts[i].row)) {
+            timer_locked_parts[i].run();
+            t = bkl_tick_charge(timer_locked_parts[i].row, t);
         }
     }
 #ifdef RACH2_LOCKDEP
@@ -686,10 +683,7 @@ static void timer_service_target(uint32_t wait)
 static const struct {
     uint32_t (*ticks)(void);
     int row;
-} service_queries[] = {{netdev_idle_ticks, BKL_TICK_NETDEV},
-                       {ath9k_idle_ticks, BKL_TICK_ATH9K},
-                       {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
-                       {usb_idle_ticks, BKL_TICK_USB},
+} service_queries[] = {{usb_idle_ticks, BKL_TICK_USB},
                        {ata_idle_ticks, BKL_TICK_PLATFORM},
                        {timerfd_idle_ticks, BKL_TICK_WAKE},
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
@@ -708,9 +702,6 @@ static uint32_t timer_service_ticks(void)
     uint32_t wait = TICK_HZ, next, polls = 0;
     unsigned int i;
 
-    if (ip_loop_pending()) {
-        polls |= TICK_ROW_BIT(BKL_TICK_IP_LOOP);
-    }
     if (klog_kept()) {
         polls |= TICK_ROW_BIT(BKL_TICK_KLOG);
     }
@@ -940,9 +931,9 @@ void timer_idle_work(void)
  * The second part takes the big lock, by a try, for the work that still needs
  * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
  * processor the kernel's periodic work that still needs the lock and has no
- * timer of its own (bkltimer.h) runs: the network device that is polled, the
- * loopback delivery, the USB controller's event ring and the ATA drives; last
- * it writes out the log records kept for a holder of the big lock
+ * timer of its own (bkltimer.h) runs: the USB controller's event ring and the
+ * ATA drives; last it writes out the log records kept for a holder of the big
+ * lock
  * (`klog_flush`). A tick that does not get the lock leaves this part to a
  * later one, and a thread's own return to user mode posts its signals of the
  * tick (`isr_leave`).
@@ -953,16 +944,9 @@ void timer_idle_work(void)
  * the process it interrupted, as user time when the interrupted code
  * segment is ring 3's and as system time otherwise; on the boot processor
  * the clock's pass comes first, so that the ticks it counts are charged by
- * this tick. The datagrams on the loopback backlog when every processor is
- * halted in an idle wait are counted in the locked part (`ip_loop_count_idle`);
- * a network timer delivers what it sent onto it itself. The sleepers are woken
- * whether or not the current process is in a system call, so one parked
- * inside its call becomes runnable on time. A polled network device has
- * its turn before the layers above, so a frame that arrived since the last
- * tick is delivered in the tick that acts on it; a device that raises
- * interrupts has no poll, and the call costs it a null check. The handler
- * runs with interrupts off, which the network stack's shared buffers
- * require, and nothing it calls waits on hardware.
+ * this tick. The sleepers are woken whether or not the current process is in
+ * a system call, so one parked inside its call becomes runnable on time. The
+ * handler runs with interrupts off, and nothing it calls waits on hardware.
  *
  * Then the handler counts the tick against the current thread's slice
  * (`sched_tick`), with the lock let go, and asks for a switch once the

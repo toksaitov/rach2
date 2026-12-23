@@ -75,7 +75,7 @@ static int veth_link(void *dev, struct netdev_link *out)
     return 1;
 }
 
-static const struct netdev_ops veth_ops = {"veth", 0, veth_tx, 0, 0, veth_link, 0, 0, 0, 0, 0};
+static const struct netdev_ops veth_ops = {"veth", 0, veth_tx, 0, veth_link, 0, 0, 0, 0};
 
 /** A free record, cleared, or a new one; NULL when the heap has no room. */
 static struct veth *veth_take(void)

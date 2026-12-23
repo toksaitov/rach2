@@ -484,7 +484,7 @@ void idle_wait_irq_on(void);
 
 /** Nonzero when every processor online is halted in an idle wait, as each
  * marks itself for the tick (`idle_wait_irq_off`, `idle_wait_irq_on`). Read
- * by the boot processor's tick, with interrupts off. */
+ * by the loopback backlog's timer (network/ip/ip.c), with interrupts off. */
 int sched_all_idle(void);
 
 /**

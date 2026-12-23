@@ -5143,7 +5143,7 @@ static int procfs_gen_statsys(struct procfs_text *t)
     ap_str(t, "\nloopback_peak ");
     ap_u32(t, ip_loop_peak());
     ap_str(t, "\nloopback_delivered_tick ");
-    ap_u32(t, ip_loop_delivered(IP_LOOP_FROM_TICK));
+    ap_u32(t, ip_loop_delivered(IP_LOOP_FROM_TIMER));
     ap_str(t, "\nloopback_delivered_idle ");
     ap_u32(t, ip_loop_delivered(IP_LOOP_FROM_IDLE));
     ap_str(t, "\nloopback_delivered_call ");
