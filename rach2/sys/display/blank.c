@@ -18,6 +18,7 @@
 #include "../drm/drm_blank.h"
 #include "../kio.h"
 #include "../klog.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../timer.h"
 #ifndef RACH2_HOSTTEST
@@ -53,9 +54,13 @@ static void blank_run(void);
  * and waits for what the pokes since have added. */
 static struct bkl_timer blank_timer = BKL_TIMER_INIT(blank_run, BKL_TICK_CONSOLE);
 
+/** The tick is stored before `blanked` is read, with a full barrier between, as
+ * `blank_run` stores `blanked` before it reads the tick again: a poke on
+ * another processor beside a blank is seen by one of the two. */
 void console_poke(void)
 {
     last_poke = (uint32_t)kernel_ticks;
+    sched_mb();
     if (blanked && !forced) {
         unblank_why = "by a key or a mouse move";
         unblank_asked = 1;
@@ -184,14 +189,21 @@ void blank_init(void)
 }
 
 /** Blank or unblank the console as its countdown and the last poke say: the
- * function of `blank_timer`. */
+ * function of `blank_timer`. A poke that came while the console blanked lights
+ * it again (`console_poke`). */
 static void blank_run(void)
 {
+    uint32_t poked = last_poke;
+
     if (unblank_asked) {
         do_unblank(unblank_why);
     } else if (!blanked && blank_secs != 0 &&
-               (uint32_t)kernel_ticks - last_poke >= (uint32_t)blank_secs * BLANK_HZ) {
+               (uint32_t)kernel_ticks - poked >= (uint32_t)blank_secs * BLANK_HZ) {
         do_blank(0, "after the time without input");
+        sched_mb();
+        if (blanked && last_poke != poked) {
+            do_unblank("by a key or a mouse move");
+        }
     }
     blank_count();
 }
