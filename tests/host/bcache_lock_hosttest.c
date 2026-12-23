@@ -5,6 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/host_threads.c tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/atomic_host.c
  * host-cflags: -pthread
  *
  * The test includes rach2/sys/fs/bcache.c whole, with `current_proc` a
@@ -530,6 +531,9 @@ struct worker {
 #define ROLE_SYNCER  2
 #define ROLE_RESERVE 3
 #define ROLE_SHRINK  4
+#define ROLE_READER  5
+/* The blocks the readers of a row had in place. */
+static int shares;
 
 /** The next of `w`'s choices, below `n`. */
 static uint32_t choose(struct worker *w, uint32_t n)
@@ -591,6 +595,36 @@ static void write_step(struct worker *w)
     }
     bcache_release(b);
     raise_to(&released[blk], v);
+}
+
+/**
+ * One step of a reader: share a block in place, or bring it into the cache
+ * when it cannot be shared, and check that it is one version, the last stored,
+ * and stays it while other threads change, write and evict what they may.
+ */
+static void read_step(struct worker *w)
+{
+    uint64_t blk = w->first + choose(w, w->count);
+    struct bbuf *b = bcache_share(&disk, blk);
+    int turns = (int)choose(w, 3);
+    uint64_t v;
+
+    if (!b) {
+        b = bcache_get(&disk, blk);
+        CHECK(b != 0, "a reader's get finds a buffer");
+        bcache_release(b);
+        return;
+    }
+    v = version_of(b->data);
+    CHECK(v == __atomic_load_n(&stored[blk], __ATOMIC_SEQ_CST),
+          "a shared block holds the version its last holder stored");
+    while (turns-- > 0) {
+        sched_yield();
+    }
+    CHECK(version_of(b->data) == v && b->dev == &disk && b->blk == blk,
+          "and keeps it, and its key, until it is given back");
+    bcache_unshare(b);
+    __atomic_add_fetch(&shares, 1, __ATOMIC_SEQ_CST);
 }
 
 /**
@@ -665,6 +699,8 @@ static void *worker_run(void *arg)
             sync_step(w);
         } else if (w->role == ROLE_SHRINK) {
             shrink_step(w);
+        } else if (w->role == ROLE_READER) {
+            read_step(w);
         } else {
             reserve_step(w);
         }
@@ -995,6 +1031,8 @@ int main(void)
                                     ROLE_RESERVE, ROLE_RESERVE, ROLE_SYNCER};
     static const int shrinkers[6] = {ROLE_WRITER, ROLE_WRITER, ROLE_SYNCER,
                                      ROLE_SYNCER, ROLE_SHRINK, ROLE_SHRINK};
+    static const int readers[6] = {ROLE_WRITER, ROLE_READER, ROLE_READER,
+                                   ROLE_READER, ROLE_SYNCER, ROLE_SHRINK};
     static process_t main_proc;
 
     no_wb = getenv("RACH2_BCACHE_NO_WB") != 0;
@@ -1021,6 +1059,11 @@ int main(void)
     run_row("reserve", 6, reserves, 0, BLOCKS, 20000);
 
     run_row("shrink", 6, shrinkers, 0, BLOCKS, 20000);
+    /* Blocks are read in place beside a writer, a sync and a shrink: many
+     * blocks, which are evicted, and then two, which are always wanted. */
+    run_row("readers", 6, readers, 0, BLOCKS, 20000);
+    run_row("readers of two", 6, readers, 7, 2, 20000);
+    CHECK(shares > 1000, "and the readers had blocks in place");
 
     if (fails) {
         printf("bcache_lock_hosttest: %d failures\n", fails);

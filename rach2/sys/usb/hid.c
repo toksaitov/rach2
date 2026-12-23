@@ -36,6 +36,7 @@
 #include "../kd.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
+#include "../lib/kirq.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mouse.h"
@@ -455,7 +456,8 @@ static int parse_tables(const uint8_t *rdesc, int length, struct hid_dev **out)
 /**
  * Take interface `iface` of `device` away, if it was taken: release what it
  * holds down, stop its repeat, take its event devices away and free its
- * tables and state.
+ * tables and state. The big lock keeps an open event device's keymap call
+ * out of the tables meanwhile.
  */
 static void state_drop(int device, int iface)
 {
@@ -464,12 +466,14 @@ static void state_drop(int device, int iface)
     if (!state) {
         return;
     }
+    usb_call_begin();
     if (state->mode == HID_REPORT) {
         hidinput_disconnect(state->hid);
         free_tables(state->hid);
     }
     input_keyboard_detach(&state->kb);
     evdev_unregister(state->mouse);
+    usb_call_end();
     state_free(device, iface);
 }
 
@@ -544,6 +548,7 @@ int hid_setup_finish(int device, int iface)
 {
     struct hid_state *state = state_of(device, iface);
     struct hid_dev *hid;
+    int made;
 
     if (!state || state->mode != HID_REPORT) {
         return -ENODEV;
@@ -553,7 +558,10 @@ int hid_setup_finish(int device, int iface)
         klog(KLOG_WARN, "usb", "hid: device %d interface %d: multitouch mode unavailable", device,
              state->number);
     }
-    if (hidinput_connect(hid) < 0) {
+    usb_call_begin();
+    made = hidinput_connect(hid);
+    usb_call_end();
+    if (made < 0) {
         klog(KLOG_INFO, "usb", "hid: device %d interface %d: %s: no input device in its descriptor",
              device, state->number, hid->name);
         free_tables(hid);
@@ -591,15 +599,19 @@ int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids)
     name_phys(state, device, ids->interface);
     if (kind == HID_MOUSE) {
         name_device(state->name, sizeof(state->name), ids, "USB HIDBP Mouse ");
+        usb_call_begin();
         state->mouse = mouse_register(state->name, state->phys, EVDEV_BUS_USB, ids->vendor,
                                       ids->product, MOUSE_WHEEL | MOUSE_HI_RES | MOUSE_SIDE);
         /* An open of `mouse` fails until a mouse of any kind is found. */
         input_mouse_found();
+        usb_call_end();
         return 0;
     }
     name_device(state->name, sizeof(state->name), ids, "USB HIDBP Keyboard ");
+    usb_call_begin();
     input_keyboard_attach(&state->kb, state->name, state->phys, EVDEV_BUS_USB, ids->vendor,
                           ids->product);
+    usb_call_end();
     return 0;
 }
 
@@ -610,13 +622,10 @@ int hid_report_size(int device, int iface)
     return state && state->mode == HID_REPORT ? (int)state->hid->insize : 0;
 }
 
-void hid_report(int device, int iface, const uint8_t *report, int length)
+/** Give the input layer the report of `length` bytes that the interface of
+ * `state` sent (`hid_report`). */
+static void report_take(struct hid_state *state, const uint8_t *report, int length)
 {
-    struct hid_state *state = state_of(device, iface);
-
-    if (!state || length < 0) {
-        return;
-    }
     switch (state->mode) {
     case HID_REPORT:
         hid_input_report(state->hid, report, (uint32_t)length);
@@ -637,6 +646,23 @@ void hid_report(int device, int iface, const uint8_t *report, int length)
     default:
         return;
     }
+}
+
+/** Interrupts are off meanwhile, since the PS/2 keyboard's enters the input
+ * layer too, and may find the big lock its own processor's. */
+void hid_report(int device, int iface, const uint8_t *report, int length)
+{
+    struct hid_state *state = state_of(device, iface);
+    uint32_t flags;
+
+    if (!state || length < 0) {
+        return;
+    }
+    usb_call_begin();
+    flags = kirq_save();
+    report_take(state, report, length);
+    kirq_restore(flags);
+    usb_call_end();
 }
 
 /** The LED_* bits of the LEDs the input layer wants lit. */

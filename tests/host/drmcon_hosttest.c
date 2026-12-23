@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * A fake device has two CRTCs, each with a primary plane of XRGB8888, and a
  * virtual connector, connected, with 1280x800 preferred, 1024x768 and

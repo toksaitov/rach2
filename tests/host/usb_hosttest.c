@@ -7,6 +7,8 @@
  * camera's function given to a class driver, with its alternate settings,
  * its transfers and its removal.
  *
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/mutex_none.c
+ *
  * What a device says about itself arrives as a string of descriptors, each
  * giving its own length, and the walk has nothing but those lengths to go
  * by. QEMU's emulated keyboard and mouse send correct ones, as does every
@@ -637,10 +639,6 @@ int hub_port_reset_done(struct xhci_ctrl *hc, int owner, int port)
     (void)port;
     return -1;
 }
-
-/** Do nothing: there is no disk. */
-void usbdisk_step(void)
-{}
 
 /** Do nothing: the mass-storage driver is not under test here. */
 void msc_step(uint32_t elapsed_ms)
@@ -2284,6 +2282,26 @@ static const unsigned char camera_config[971] = {
     2,   0,   0,   7,  5,   129, 5,  128, 19,  1,   9,   4,   1,  7,  1,  14,  2,  0,  0,  7,  5,
     129, 5,   0,   20, 1};
 
+/* The calls of a class driver the core has made (`usb_call_begin`), whether one
+ * is under way, and how many broke the rule: one begun inside another or with
+ * the core's lock held, and a driver's call made outside one. */
+static int calls_made, call_open, calls_wrong;
+
+/** Begin a call of a class driver's. */
+void usb_call_begin(void)
+{
+    calls_wrong += call_open || class_lock.locked;
+    call_open = 1;
+    calls_made++;
+}
+
+/** End it. */
+void usb_call_end(void)
+{
+    calls_wrong += !call_open || class_lock.locked;
+    call_open = 0;
+}
+
 /* The model class driver's calls, its function and what it was given: the
  * completions, the last of them, and how many said FAILED. */
 static struct usb_function *cam_fn;
@@ -2300,6 +2318,7 @@ static int cam_match(const struct usb_function *function)
 /** Take the function. */
 static int cam_attach(struct usb_function *function)
 {
+    calls_wrong += !call_open;
     cam_fn = function;
     cam_attached++;
     return 0;
@@ -2309,6 +2328,7 @@ static int cam_attach(struct usb_function *function)
 static void cam_completion(struct usb_function *function, const struct usb_completion *done)
 {
     (void)function;
+    calls_wrong += !call_open;
     if (cam_completions < 16) {
         cam_order[cam_completions] = done->generation;
     }
@@ -2322,6 +2342,7 @@ static void cam_completion(struct usb_function *function, const struct usb_compl
 static void cam_gone_call(struct usb_function *function)
 {
     (void)function;
+    calls_wrong += !call_open;
     cam_gone++;
     cm_log('G');
 }
@@ -2330,6 +2351,7 @@ static void cam_gone_call(struct usb_function *function)
 static void cam_detach(struct usb_function *function)
 {
     (void)function;
+    calls_wrong += !call_open;
     cam_detached++;
     cm_log('D');
 }
@@ -3087,5 +3109,7 @@ int main(int argc, char **argv)
     for (k = 0; k < sizeof(class_rows) / sizeof(class_rows[0]); k++) {
         class_rows[k].rows();
     }
+    CHECK("each call of a class driver is made under the big lock, with the core's let go",
+          calls_made > 0 && !call_open && calls_wrong == 0);
     return result();
 }

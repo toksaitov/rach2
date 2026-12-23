@@ -11,11 +11,11 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
- * host-deps: tests/host/compat/spin_none.c
+ * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c
- * host-deps: tests/host/compat/dcache_none.c
+ * host-deps: tests/host/compat/dcache_none.c tests/host/compat/rcu_none.c
  *
  * The test includes the driver's files whole. The mount, a group of 64 blocks
  * and an inode are built in memory, over a cache model with one buffer for each
@@ -467,18 +467,29 @@ int bcache_copy_cached(block_device_t *dev, uint64_t block, uint32_t offset, voi
     return 1;
 }
 
-/** Copy the bytes of a block another process holds, since every holder of
- * the model is a write-out, which stores nothing in it. */
-int bcache_copy_written(block_device_t *dev, uint64_t block, uint32_t offset, void *out,
-                        uint32_t count)
+/** Share the buffer of a block another process holds, since every holder of
+ * the model is a write-out, which stores nothing in it. A block nobody holds is
+ * left to a get, whose refusals the rows count. */
+struct bbuf *bcache_share(block_device_t *dev, uint64_t block)
 {
     (void)dev;
-    if (block >= TEST_BLOCKS || !busy[block] || offset > BCACHE_BLOCK_BYTES ||
-        count > BCACHE_BLOCK_BYTES - offset) {
+    if (block >= TEST_BLOCKS || !busy[block]) {
         return 0;
     }
-    k_memcpy(out, buffers[block].data + offset, count);
-    return 1;
+    buffers[block].writing = 1;
+    return &buffers[block];
+}
+
+/** Do nothing: the model counts no readers. */
+void bcache_unshare(struct bbuf *buffer)
+{
+    (void)buffer;
+}
+
+/** Whether a get of `block` finds it cached and waits for nobody. */
+int bcache_ready(block_device_t *dev, uint64_t block)
+{
+    return bcache_cached(dev, block) && !bcache_busy(dev, block);
 }
 
 /** Whether another process holds block `block`, as the model says. */
@@ -1105,7 +1116,7 @@ static void miss_rows(void)
  * it: by a plan that meets the bitmap held, which starts again, by a
  * drain whose bitmap and inode table blocks are held when it would copy, and
  * by an allocation, though its search could read the held bitmap
- * (`bcache_copy_written`), since it goes on to change it.
+ * (`bcache_share`), since it goes on to change it.
  */
 static void busy_rows(void)
 {
@@ -1336,6 +1347,8 @@ static void inode_rows(void)
     check(misses == 2, "whose bitmap and descriptor block a search meets and fetches");
     check((disk[6][0] & 1) && volume.free_inodes == 4 && ext2_le16(disk[2] + 14) == 4,
           "and the bit and the counts reach them");
+    check(sleep_lock_held(&n->lock), "and the caller has its lock");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 
     wide_volume();
@@ -1344,6 +1357,7 @@ static void inode_rows(void)
     check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && misses == PLAN_TRIES,
           "a bitmap the cache keeps losing is met PLAN_TRIES times");
     check(disk[6][0] & 1, "and the last search reads it under the lock");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 
     wide_volume();
@@ -1352,6 +1366,7 @@ static void inode_rows(void)
           "an inode comes from a group whose bitmap a write-out holds");
     check(busy_waits == 1 && busy_gets == 0,
           "which the search waits for with no group's lock held");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 }
 
@@ -1508,22 +1523,6 @@ static void inode_size_irq_row(void)
               "the big-lock reader finishes with the whole new size before the deferred interrupt");
         bkl_host_free = bkl_host_elsewhere = 0;
     }
-}
-
-/** Take `lock` with interrupts off: one thread, so nothing waits. */
-uint32_t spin_lock_irqsave(struct spinlock *lock)
-{
-    uint32_t flags = kirq_save();
-
-    lock->locked = 1;
-    return flags;
-}
-
-/** Give `lock` back. */
-void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
-{
-    lock->locked = 0;
-    kirq_restore(flags);
 }
 
 /**

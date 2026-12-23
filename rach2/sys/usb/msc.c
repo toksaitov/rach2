@@ -4,8 +4,8 @@
  * The transport is three transfers per command: a command block wrapper out,
  * a data stage when the command has one, and a status wrapper in. This file
  * is a state machine over those three and over the recovery the class
- * defines when one of them goes wrong, stepped from the one pump the timer
- * and the controller's interrupt share. One command is in flight per stick.
+ * defines when one of them goes wrong, stepped by the USB thread's passes.
+ * One command is in flight per stick.
  *
  * Bringing a stick up is a sequence of such commands, and every step of it is
  * written from what real drives do rather than from the specification alone:
@@ -32,13 +32,12 @@
 #include "../block/usbdisk.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
 #include "../lib/spinlock.h"
-#include "../proc/smp.h"
 #include "../timer.h"
 #include "../lib/kstring.h"
 #include "core.h"
 #include "hcd.h"
+#include "usb.h"
 #include "xhci.h"
 
 /* The two class requests, addressed to the interface. */
@@ -272,8 +271,8 @@ struct msc_device {
     int queue_head;
     int queue_count;
     /* Requests handed over by `msc_block_submit` and `msc_block_flush`, in
-     * the order they came, and not yet admitted to `queue`, which only the
-     * pump's side changes: under `msc_intake_lock`, as Linux's
+     * the order they came, and not yet admitted to `queue`, which only a
+     * pass changes: under `msc_lock`, as Linux's
      * `queuecommand` hands its command to the control thread under the
      * host's lock (drivers/usb/storage/scsiglue.c:360-396). */
     struct block_request *intake[MSC_QUEUE];
@@ -287,10 +286,13 @@ struct msc_device {
  * layer has let go of it and its slot has been given back. */
 static struct msc_device sticks[MSC_MAX_DEVICES];
 
-/* Every stick's `intake`. Taken with interrupts off, inside the big lock
- * on the pump's side and without it on a submitter's, and nothing is taken
- * inside it. Outside the record, which `k_memset` clears. */
-static struct spinlock msc_intake_lock = SPINLOCK_INIT_NAMED("msc_intake_lock");
+/* What the passes and the disk layer both change, of every stick: its
+ * `intake`, and by which of the two its record may go, `closing`,
+ * `slot_closed` and `disk_released`, with the taking and the clearing of the
+ * record itself; the rest of a record is the passes' alone. Taken with
+ * interrupts off, by a submitter with the big lock or without it, and nothing
+ * is taken inside it. Outside the record, which `k_memset` clears. */
+static struct spinlock msc_lock = SPINLOCK_INIT_NAMED("msc_lock");
 
 /* The tag of the last command sent to any stick. Tags go up across every
  * stick and every attach, so a completion left over from a stick that was
@@ -824,21 +826,23 @@ int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int e
 {
     int i;
     struct msc_device *m = 0;
+    uint32_t flags = spin_lock_irqsave(&msc_lock);
 
     for (i = 0; i < MSC_MAX_DEVICES; i++) {
         if (!sticks[i].used) {
             m = &sticks[i];
+            k_memset(m, 0, sizeof(*m));
+            m->used = 1;
             break;
         }
     }
+    spin_unlock_irqrestore(&msc_lock, flags);
     if (m == 0) {
         klog(KLOG_WARN, "usbdisk", "refused: device %d: this kernel drives %d sticks at once",
              device, MSC_MAX_DEVICES);
         return -1;
     }
 
-    k_memset(m, 0, sizeof(*m));
-    m->used = 1;
     m->hc = hc;
     m->device = device;
     m->interface = interface;
@@ -869,6 +873,7 @@ int msc_attach(struct xhci_ctrl *hc, int device, int interface, int ep_in, int e
 void msc_detach(struct xhci_ctrl *hc, int device)
 {
     struct msc_device *m = by_device(hc, device);
+    uint32_t flags;
 
     if (m == 0) {
         return;
@@ -884,7 +889,9 @@ void msc_detach(struct xhci_ctrl *hc, int device)
     queue_drain(m, -EIO);
     m->state = MSC_STATE_GONE;
     m->stage = STAGE_IDLE;
+    flags = spin_lock_irqsave(&msc_lock);
     m->closing = 1;
+    spin_unlock_irqrestore(&msc_lock, flags);
     klog(KLOG_INFO, "usbdisk", "gone: device %d", device);
     usbdisk_left((int)(m - sticks));
 }
@@ -897,20 +904,23 @@ void msc_detach(struct xhci_ctrl *hc, int device)
 void msc_slot_closed(struct xhci_ctrl *hc, int device)
 {
     struct msc_device *m = by_device_any(hc, device);
+    uint32_t flags;
 
     if (m == 0) {
         return;
     }
-    m->slot_closed = 1;
     if (m->request != 0) {
         klog(KLOG_INFO, "usbdisk", "device %d: its request is failed with the slot given back",
              device);
         m->owned = 0;
         request_end(m, -EIO);
     }
+    flags = spin_lock_irqsave(&msc_lock);
+    m->slot_closed = 1;
     if (m->closing && m->disk_released) {
         k_memset(m, 0, sizeof(*m));
     }
+    spin_unlock_irqrestore(&msc_lock, flags);
 }
 
 /**
@@ -921,18 +931,26 @@ void msc_slot_closed(struct xhci_ctrl *hc, int device)
  */
 void msc_release(int index)
 {
+    struct msc_device *m;
+    uint32_t flags;
+    int device, waits;
+
     if (index < 0 || index >= MSC_MAX_DEVICES) {
         return;
     }
-    if (!sticks[index].closing) {
-        return;
+    m = &sticks[index];
+    flags = spin_lock_irqsave(&msc_lock);
+    device = m->device;
+    waits = m->closing && !m->slot_closed;
+    if (waits) {
+        m->disk_released = 1;
+    } else if (m->closing) {
+        k_memset(m, 0, sizeof(*m));
     }
-    sticks[index].disk_released = 1;
-    if (sticks[index].slot_closed) {
-        k_memset(&sticks[index], 0, sizeof(sticks[index]));
-    } else {
+    spin_unlock_irqrestore(&msc_lock, flags);
+    if (waits) {
         klog(KLOG_INFO, "usbdisk", "device %d: the record waits for its slot to be given back",
-             sticks[index].device);
+             device);
     }
 }
 
@@ -940,6 +958,7 @@ int msc_lun_ident(int index, int lun, struct msc_ident *out)
 {
     struct msc_device *m;
     struct msc_lun *u;
+    uint32_t flags;
     int i;
 
     if (index < 0 || index >= MSC_MAX_DEVICES || lun < 0 || lun >= MSC_MAX_LUNS || out == 0) {
@@ -947,7 +966,9 @@ int msc_lun_ident(int index, int lun, struct msc_ident *out)
     }
     m = &sticks[index];
     u = &m->luns[lun];
+    flags = spin_lock_irqsave(&msc_lock);
     if (!m->used || !u->present) {
+        spin_unlock_irqrestore(&msc_lock, flags);
         return -1;
     }
     for (i = 0; i < (int)sizeof(out->vendor); i++) {
@@ -965,6 +986,7 @@ int msc_lun_ident(int index, int lun, struct msc_ident *out)
     out->write_protect = u->write_protect;
     out->closing = m->closing;
     out->device = m->device;
+    spin_unlock_irqrestore(&msc_lock, flags);
     return 0;
 }
 
@@ -1753,7 +1775,7 @@ static int initialization_expired(struct msc_device *m, uint32_t elapsed_ms)
 }
 
 /** Serve the oldest waiting request when the stick is ready, idle and not
- * recovering. In the pump, or under the big lock with interrupts off. */
+ * recovering. */
 static void msc_start_next(struct msc_device *m)
 {
     int flush = 0;
@@ -1775,17 +1797,17 @@ static void msc_start_next(struct msc_device *m)
  * Move the requests handed over to `m` into its queue, in the order they
  * came, failing with `-EIO` each one for a stick or unit no longer served or
  * that the queue has no room for, and serve the oldest when the stick is
- * idle. The big lock is held and interrupts are off, as for everything else
- * that touches the stick, as Linux's control thread takes its command under
- * `us->dev_mutex` (drivers/usb/storage/usb.c:380-403).
+ * idle. Called in a pass, as everything else that touches the stick is, as
+ * Linux's control thread takes its command under `us->dev_mutex`
+ * (drivers/usb/storage/usb.c:380-403).
  */
 static void msc_admit(struct msc_device *m)
 {
     for (;;) {
         struct block_request *r = 0;
         int flush = 0, lun = 0;
+        uint32_t flags = spin_lock_irqsave(&msc_lock);
 
-        spin_lock(&msc_intake_lock);
         if (m->intake_count > 0) {
             r = m->intake[m->intake_head];
             flush = m->intake_flush[m->intake_head];
@@ -1793,7 +1815,7 @@ static void msc_admit(struct msc_device *m)
             m->intake_head = (m->intake_head + 1) % MSC_QUEUE;
             m->intake_count--;
         }
-        spin_unlock(&msc_intake_lock);
+        spin_unlock_irqrestore(&msc_lock, flags);
         if (!r) {
             break;
         }
@@ -1919,14 +1941,11 @@ static void queue_drain(struct msc_device *m, int status)
 
 /**
  * Hand request `r`, a flush or not, to the stick behind `device`, from any
- * processor and without the big lock: it goes into the stick's intake under
- * `msc_intake_lock`, and the stick is served by its pump under the big
- * lock, with the rest of the USB stack. When the big lock is free, or this
- * processor holds it, the request is admitted at once (`msc_admit`); when
- * another processor holds it, the next pump pass admits it, on the tick or
- * the controller's interrupt, and the submitter never waits for the lock,
- * as Linux's `queuecommand` only wakes the control thread that runs the
- * transport (drivers/usb/storage/scsiglue.c:388-391).
+ * processor, with the big lock or without it: it goes into the stick's
+ * intake under `msc_lock`, and the USB thread is woken, whose next
+ * pass admits it (`msc_admit`) and serves the stick, as Linux's
+ * `queuecommand` only wakes the control thread that runs the transport
+ * (drivers/usb/storage/scsiglue.c:388-391).
  *
  * The block layer has already put the write's bytes in the request's own
  * page and will take a read's out of it, so this only has to move them. A
@@ -1939,12 +1958,6 @@ static void queue_drain(struct msc_device *m, int status)
  * unit fails with -EROFS, and a request past the unit's end, or one the full
  * intake has no room for, with -EIO; a unit's protection and size are fixed
  * once it is published.
- *
- * Everything that touches the stick runs with interrupts off: the emulator
- * completes a transfer inside the doorbell write, so without that the
- * interrupt for a wrapper could arrive before the stage that sent it was
- * recorded, the pump would find an idle stick with a completion for it, and
- * the next wrapper would go out into the middle of the command.
  */
 static int msc_take(block_device_t *device, struct block_request *r, int flush)
 {
@@ -1962,8 +1975,7 @@ static int msc_take(block_device_t *device, struct block_request *r, int flush)
     if (!flush && r->lba + r->count > u->blocks) {
         return -EIO;
     }
-    flags = kirq_save();
-    spin_lock(&msc_intake_lock);
+    flags = spin_lock_irqsave(&msc_lock);
     if (m->intake_count >= MSC_QUEUE) {
         rc = -EIO;
     } else {
@@ -1974,12 +1986,10 @@ static int msc_take(block_device_t *device, struct block_request *r, int flush)
         m->intake_lun[at] = u->index;
         m->intake_count++;
     }
-    spin_unlock(&msc_intake_lock);
-    if (rc == 0 && bkl_try_enter()) {
-        msc_admit(m);
-        bkl_exit();
+    spin_unlock_irqrestore(&msc_lock, flags);
+    if (rc == 0) {
+        usb_kick();
     }
-    kirq_restore(flags);
     return rc;
 }
 
@@ -2023,11 +2033,14 @@ static void publish(struct msc_device *m, int lun)
 
 block_device_t *msc_lun_device(int index, int lun)
 {
+    uint32_t flags;
+    int there;
+
     if (index < 0 || index >= MSC_MAX_DEVICES || lun < 0 || lun >= MSC_MAX_LUNS) {
         return 0;
     }
-    if (!sticks[index].used || !sticks[index].luns[lun].present) {
-        return 0;
-    }
-    return &sticks[index].luns[lun].block;
+    flags = spin_lock_irqsave(&msc_lock);
+    there = sticks[index].used && sticks[index].luns[lun].present;
+    spin_unlock_irqrestore(&msc_lock, flags);
+    return there ? &sticks[index].luns[lun].block : 0;
 }

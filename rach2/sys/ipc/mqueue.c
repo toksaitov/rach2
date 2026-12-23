@@ -1597,6 +1597,7 @@ static const struct vfs_ops mqfs_ops = {
     mqfs_truncate,
     0, /* fsync */
     mqfs_readdir,
+    0, /* iterate */
     mqfs_create,
     mqfs_unlink,
     0, /* mkdir */
@@ -1644,7 +1645,8 @@ static const struct vfs_ops mqfs_ops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
-    0, /* lookup_held */
+    0, /* lookup_rcu */
+    0, /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_mqueue_type = {"mqueue", mqfs_mount,      &mqfs_ops,  0, 1, 0, 0, 0, 0,

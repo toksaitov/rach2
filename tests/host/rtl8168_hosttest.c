@@ -2,8 +2,8 @@
  * Test the RTL8168GU driver, sys/network/driver/rtl8168.c, against a software
  * model of the chip.
  *
- * host-deps:
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  *
  * The chip is not emulated by QEMU or anything else on the development host,
  * so this driver's first execution is on the laptop. This test is the only
@@ -945,6 +945,8 @@ static void m_udelay(unsigned usec)
 /* ------------------------------------------------------------------ */
 
 #include "network/driver/rtl8168.c"
+#include "compat/bkltimer_host.h"
+#include "idle_timer.h"
 
 /** Mark the driver's lock in the model. */
 void spin_lock(struct spinlock *lock)
@@ -1024,6 +1026,14 @@ void irq_leave(void)
 int k_panicking(void)
 {
     return 0;
+}
+
+static uint64_t model_ticks; /* the kernel's tick count */
+
+/** The count the rows move. */
+uint64_t tick_count(void)
+{
+    return model_ticks;
 }
 
 /** Record that the message can arrive without the big lock. */
@@ -1338,7 +1348,7 @@ static void check_summary(void)
           "the bring-up completes polled for the summary rows");
     last_klog = 0;
     rtl8168_print_info(model_iface.dev);
-    CHECK(has(last_klog, "polled by the tick"), "the summary of a polled card says it is polled");
+    CHECK(has(last_klog, "polled"), "the summary of a polled card says it is polled");
 
     model_reset();
     CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && r8168_msi_vector == 48,
@@ -1614,6 +1624,73 @@ static void check_buffers(void)
     CHECK(bufs_none(), "buffers: nor does its stop give back what it never took");
 }
 
+/** The ticks until the next look when its messages announce every frame. */
+#define LOOK_WAIT ((int64_t)(IDLE_LOOK_TICKS - model_ticks % IDLE_LOOK_TICKS))
+
+/**
+ * When the card is looked at next: at every chance before the thread starts,
+ * on a card without messages, after a storm, and from a look that found what
+ * no message had announced to the next message; a tick after a frame was
+ * sent, until it has gone; ten times a second otherwise; and never once the
+ * card is stopped.
+ */
+static void look_rows(void)
+{
+    static const uint8_t frame[64] = {0};
+    struct r8168_batch batch = {0};
+
+    model_reset();
+    model_ticks = 4 * IDLE_LOOK_TICKS + 3;
+    CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && bkl_timer_left(&r8168_timer) == 1,
+          "looks: the bring-up starts them");
+    model_ticks++;
+    CHECK(bkl_timers_pass() == 1 && r8168_msi_vector == 48 && bkl_timer_left(&r8168_timer) == 1,
+          "looks: a millisecond apart with no thread for the messages to wake");
+    r8168_threaded = 1;
+    model_ticks++;
+    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+          "looks: a tenth of a second apart once the thread serves the messages");
+    model_swallow_doorbell = 1;
+    CHECK(rtl8168_tx(model_iface.dev, frame, sizeof(frame)) == NETDEV_TX_OK &&
+              bkl_timer_left(&r8168_timer) == 1,
+          "looks: the next tick after a frame was sent");
+    model_ticks++;
+    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == 1 && r8168_pending,
+          "looks: and each tick while the chip has it");
+    model_swallow_doorbell = 0;
+    model_tx_drain();
+    r8168_run_poll();
+    model_ticks++;
+    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+          "looks: and a tenth of a second apart again once it has gone");
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    model_ticks += IDLE_LOOK_TICKS;
+    CHECK(bkl_timers_pass() == 1 && r8168_missed && bkl_timer_left(&r8168_timer) == 1,
+          "looks: a status no message announced has them a millisecond apart");
+    r8168_run_poll();
+    model_reg[R8168_INTRSTATUS] = R8168_INTR_RXOK;
+    model_handler(0);
+    r8168_run_poll();
+    model_ticks++;
+    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == LOOK_WAIT,
+          "looks: until the next message");
+    r8168_msi_storms = 1;
+    batch.generation = r8168_generation;
+    batch.storm = 1;
+    bkl_enter();
+    irq_enter();
+    r8168_deliver(&batch);
+    irq_leave();
+    bkl_exit();
+    CHECK(bkl_timer_left(&r8168_timer) == 1, "looks: a storm has them a millisecond apart at once");
+    rtl8168_stop(model_iface.dev);
+    model_ticks++;
+    CHECK(bkl_timers_pass() == 1 && bkl_timer_left(&r8168_timer) == -1,
+          "looks: a stopped card is not looked at");
+    r8168_threaded = 0;
+    CHECK(!model_bad_lock && !model_big_lock && !model_ring_lock, "looks: lock order and balance");
+}
+
 /** Exercise the deferred poll independently of the early boot tick. */
 static void deferred_rows(void)
 {
@@ -1641,9 +1718,9 @@ static void deferred_rows(void)
     for (i = 0; i < R8168_RING_SIZE; i++) {
         r8168_rx_ring[i].opts1 = R8168_DESC_FS | R8168_DESC_LS | 68;
     }
-    rtl8168_poll(model_iface.dev);
+    r8168_look();
     CHECK(r8168_pending && rx_calls == 0 && model_big_takes == 0,
-          "deferred: the tick schedules the poll without running input");
+          "deferred: a look schedules the poll without running input");
     CHECK(r8168_collect(&batch) && batch.count == R8168_POLL_BUDGET && rx_calls == 0 &&
               model_big_takes == 0,
           "deferred: collect a budget without the big lock");
@@ -1763,8 +1840,8 @@ static void message_rows(void)
     model_reg[R8168_INTRSTATUS] = 0;
     rx_calls = 0;
     r8168_rx_ring[r8168_rx_cur % R8168_RING_SIZE].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
-    rtl8168_poll(model_iface.dev);
-    CHECK(rx_calls == 1, "the tick still requests a poll after a storm");
+    r8168_look();
+    CHECK(rx_calls == 1, "a look still requests a poll after a storm");
 }
 
 int main(int argc, char **argv)
@@ -1772,6 +1849,7 @@ int main(int argc, char **argv)
     int a, b, c, d, e;
     unsigned i;
 
+    look_rows();
     if (argc == 2 && strcmp(argv[1], "--deferred-only") == 0) {
         deferred_rows();
         model_reset();
@@ -2018,9 +2096,9 @@ int main(int argc, char **argv)
         {
             unsigned before = model_log_len;
 
-            rtl8168_poll(model_iface.dev);
+            r8168_look();
             CHECK(find_write(before, 8, R8168_TXPOLL) >= 0,
-                  "the tick rings the doorbell again while frames are outstanding");
+                  "a look rings the doorbell again while frames are outstanding");
         }
     }
 
@@ -2040,8 +2118,8 @@ int main(int argc, char **argv)
         CHECK(r8168_tx_packets == R8168_RING_SIZE * 3,
               "a chip that answers takes three ring loads without a stall");
         CHECK(r8168_tx_stalls == 0, "and stalls on none of them");
-        rtl8168_poll(model_iface.dev);
-        CHECK(r8168_tx_tail == r8168_tx_head, "the tick reclaims every completed descriptor");
+        r8168_look();
+        CHECK(r8168_tx_tail == r8168_tx_head, "a look reclaims every completed descriptor");
     }
 
     model_reset();
@@ -2054,7 +2132,7 @@ int main(int argc, char **argv)
             r8168_rx_buf[0][i] = (unsigned char)(i + 3);
         }
         r8168_rx_ring[0].opts1 = R8168_DESC_FS | R8168_DESC_LS | (len + 4);
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(rx_calls == 1, "the frame was delivered");
         CHECK(rx_last_len == len, "the frame check sequence was stripped");
         CHECK(rx_last[0] == 3 && rx_last[63] == 66, "the payload was delivered");
@@ -2067,7 +2145,7 @@ int main(int argc, char **argv)
         unsigned before = rx_calls;
 
         r8168_rx_ring[1].opts1 = R8168_DESC_FS | R8168_DESC_LS | R8168_DESC_RX_RES | 64;
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(rx_calls == before, "an error frame is not delivered");
         CHECK(r8168_rx_errors == 1, "an error frame is counted");
     }
@@ -2076,7 +2154,7 @@ int main(int argc, char **argv)
         unsigned before = rx_calls;
 
         r8168_rx_ring[2].opts1 = R8168_DESC_FS | 64;
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(rx_calls == before, "a fragment is not delivered");
         CHECK(r8168_rx_dropped == 1, "a fragment is counted as dropped");
     }
@@ -2085,7 +2163,7 @@ int main(int argc, char **argv)
         unsigned before = rx_calls;
 
         r8168_rx_ring[3].opts1 = R8168_DESC_FS | R8168_DESC_LS | 2;
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(rx_calls == before, "a frame shorter than its checksum is not delivered");
         CHECK(r8168_rx_dropped == 2, "the short frame is counted as dropped");
     }
@@ -2100,7 +2178,7 @@ int main(int argc, char **argv)
             r8168_rx_ring[n].opts1 = R8168_DESC_FS | R8168_DESC_LS |
                                      ((n == R8168_RING_SIZE - 1) ? R8168_DESC_EOR : 0) | 68;
         }
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(rx_calls == R8168_POLL_BUDGET && r8168_pending, "one pass drains only its budget");
         for (n = R8168_POLL_BUDGET; n <= R8168_RING_SIZE; n += R8168_POLL_BUDGET) {
             r8168_run_poll();
@@ -2115,7 +2193,7 @@ int main(int argc, char **argv)
 
         rx_calls = 0;
         r8168_rx_ring[0].opts1 = R8168_DESC_FS | R8168_DESC_LS | 68;
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(rx_calls == 1, "the ring wrapped back to its first descriptor");
     }
 
@@ -2143,13 +2221,12 @@ int main(int argc, char **argv)
         CHECK(rtl8168_tx(model_iface.dev, frame, (unsigned short)sizeof(frame)) ==
                   NETDEV_TX_DROPPED,
               "a driver that never came up refuses the frame rather than swallowing it");
-        rtl8168_poll(model_iface.dev);
+        r8168_look();
         CHECK(r8168_tx_packets == 0 && rx_calls == 0,
               "a driver that never came up neither sends nor receives");
     }
 
     CHECK(rtl8168_netdev.tx == rtl8168_tx, "the table names the transmit path");
-    CHECK(rtl8168_netdev.poll == rtl8168_poll, "the table names the poll path");
     CHECK(rtl8168_netdev.init == rtl8168_init, "the table names the bring-up");
     CHECK(rtl8168_netdev.error != 0, "the table names a diagnostic");
 
@@ -2185,8 +2262,8 @@ int main(int argc, char **argv)
     CHECK(model_freed_vector == 48 && model_handler == 0,
           "and the vector is given back, with the handler");
     r8168_rx_ring[0].opts1 = R8168_DESC_FS | R8168_DESC_LS | (64 + 4);
-    rtl8168_poll(model_iface.dev);
-    CHECK(rx_calls == 1, "and the tick's pump delivers");
+    r8168_look();
+    CHECK(rx_calls == 1, "and a look delivers");
     model_reset();
     model_lapic = 0;
     CHECK(rtl8168_init(&model_iface, 0) == NETDEV_UP && r8168_msi_vector == -1,
@@ -2301,9 +2378,9 @@ int main(int argc, char **argv)
     model_reg[R8168_INTRSTATUS] = (unsigned char)R8168_INTR_LINKCHG;
     model_reg[R8168_INTRSTATUS + 1] = 0;
     last_klog = 0;
-    rtl8168_poll(model_iface.dev);
+    r8168_look();
     CHECK(has(last_klog, "link %d Mb/s") && last_link_mbps == 10 && has(last_link_duplex, "half"),
-          "the tick logs a link change on a polled card, with the speed and the duplex");
+          "a look logs a link change on a polled card, with the speed and the duplex");
     CHECK(m_r16(R8168_INTRSTATUS) == 0, "and acknowledges the status");
 
     model_reset();

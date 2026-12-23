@@ -12,6 +12,12 @@ void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
     func(head);
 }
 
+/** The same. */
+void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    call_rcu(head, func);
+}
+
 /** Nothing to wait for. */
 void synchronize_rcu(void)
 {}

@@ -28,9 +28,9 @@ struct vfs_name {
  * The lists' links and every record's `refs` are under `names_lock`, a
  * spinlock taken with interrupts off and held only while they change or
  * a list is searched, so that an open or the last close of an ext2 file
- * makes or ends its record without the big lock. A record's parent, leaf
- * and `deleted` change under both the big lock and the spinlock, and are
- * read under either.
+ * makes or ends its record without the big lock. A record's directory, leaf
+ * and `deleted` change under the spinlock, as a rename on ext2 changes them
+ * without the big lock, and are read under it (`name_read`); its mount stays.
  */
 static struct vfs_name *names[NAME_LISTS];
 static struct spinlock names_lock = SPINLOCK_INIT_NAMED("names");
@@ -78,12 +78,12 @@ static void name_list_remove(struct vfs_name *name)
 /**
  * A record of `leaf` in `parent`, held once, on its list, and `deleted`
  * from the start when that is set: 0 with it in `*out`; -ENOMEM; or, with
- * `checked`, -EAGAIN when a change began since `seq` was read
- * (`vfs_seq_read`), with nothing kept. The check and the insert are one
- * step under `names_lock`, which a change takes after its beginning to
+ * `seen` not NULL, -EAGAIN when something that walk has read has changed
+ * since (`walk_seen_still`), with nothing kept. The check and the insert are
+ * one step under `names_lock`, which a change takes after its beginning to
  * update the records, so a change that begins later finds the record.
  */
-static int name_new(const struct vfs_ref *parent, const char *leaf, int checked, uint64_t seq,
+static int name_new(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                     int deleted, struct vfs_name **out)
 {
     struct vfs_name *name = kzalloc(sizeof(*name));
@@ -105,7 +105,7 @@ static int name_new(const struct vfs_ref *parent, const char *leaf, int checked,
     }
     k_memcpy(name->leaf, leaf, len);
     flags = spin_lock_irqsave(&names_lock);
-    moved = checked && !vfs_seq_still(seq);
+    moved = seen && !walk_seen_still(seen);
     if (!moved) {
         name_list_add(name);
     }
@@ -125,17 +125,17 @@ int vfs_name_capture(const struct vfs_ref *parent, const char *leaf, struct vfs_
     if (!parent->mnt->type->ops->hold || !parent->mnt->type->ops->put) {
         return 0;
     }
-    return name_new(parent, leaf, 0, 0, 0, out);
+    return name_new(parent, leaf, NULL, 0, out);
 }
 
-int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, uint64_t seq,
+int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                         struct vfs_name **out)
 {
     *out = NULL;
     if (!parent->mnt->type->ops->hold || !parent->mnt->type->ops->put) {
         return 0;
     }
-    return name_new(parent, leaf, 1, seq, 0, out);
+    return name_new(parent, leaf, seen, 0, out);
 }
 
 int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, struct vfs_name **out)
@@ -144,7 +144,7 @@ int vfs_name_capture_deleted(const struct vfs_ref *parent, const char *leaf, str
     if (!parent->mnt->type->ops->hold || !parent->mnt->type->ops->put) {
         return 0;
     }
-    return name_new(parent, leaf, 0, 0, 1, out);
+    return name_new(parent, leaf, NULL, 1, out);
 }
 
 void vfs_name_change_begin(void)
@@ -195,37 +195,49 @@ void vfs_name_put(struct vfs_name *name)
 
 int vfs_name_deleted(const struct vfs_name *name)
 {
-    return name->deleted;
+    return *(const volatile int *)&name->deleted;
+}
+
+/**
+ * Read the directory of `name` into `dir`, its leaf into `leaf`, of
+ * VFS_NAME_MAX + 1 bytes, unless that is NULL, and whether it is deleted,
+ * which it returns, in one hold of `names_lock`, so that a rename meanwhile
+ * gives the old pair or the new one. The directory is held for the caller,
+ * which every type does without sleeping, before a rename can let it go.
+ */
+static int name_read(const struct vfs_name *name, struct vfs_ref *dir, char *leaf)
+{
+    uint32_t flags = spin_lock_irqsave(&names_lock);
+    int deleted = name->deleted;
+
+    *dir = name->parent;
+    vfs_ref_hold(dir);
+    if (leaf) {
+        k_memcpy(leaf, name->leaf, k_strlen(name->leaf) + 1);
+    }
+    spin_unlock_irqrestore(&names_lock, flags);
+    return deleted;
 }
 
 void vfs_name_dir(const struct vfs_name *name, struct vfs_ref *dir)
 {
-    *dir = name->parent;
-    vfs_ref_hold(dir);
+    (void)name_read(name, dir, NULL);
     vfs_desc_open(dir->mnt);
 }
 
-/**
- * The directory and the name are read together under `names_lock`, with a
- * hold on the directory, which every type takes without sleeping, so a
- * rename meanwhile gives the old pair or the new one, and the attributes are
- * read after it, since a type's `getattr` may sleep.
- */
+/** The attributes are read once `names_lock` is let go, since a type's
+ * `getattr` may sleep. */
 int vfs_name_entry(const struct vfs_name *name, const struct vfs_mount *mnt, uint64_t *dir_ino,
                    char *leaf)
 {
-    uint32_t flags = spin_lock_irqsave(&names_lock);
-    struct vfs_ref dir = name->parent;
+    struct vfs_ref dir;
     struct vfs_stat st;
     int rc;
 
-    if (dir.mnt != mnt) {
-        spin_unlock_irqrestore(&names_lock, flags);
+    if (name->parent.mnt != mnt) {
         return -1;
     }
-    vfs_ref_hold(&dir);
-    k_memcpy(leaf, name->leaf, k_strlen(name->leaf) + 1);
-    spin_unlock_irqrestore(&names_lock, flags);
+    (void)name_read(name, &dir, leaf);
     rc = vfs_getattr(dir.mnt, dir.node, &st);
     vfs_ref_put(&dir);
     if (rc != 0) {
@@ -265,14 +277,12 @@ static int name_still_present(const struct vfs_ref *parent, const char *leaf, vo
  * Return the lookup or walk error, or 0 with the path and deleted flag. */
 static int name_path_once(struct vfs_name *name, void *node, char *out, uint32_t cap, int *deleted)
 {
-    struct vfs_ref parent = name->parent;
+    struct vfs_ref parent;
     char entry[VFS_NAME_MAX + 1];
     uint32_t n, leaf;
     int rc;
 
-    vfs_ref_hold(&parent);
-    k_memcpy(entry, name->leaf, sizeof(entry));
-    *deleted = name->deleted;
+    *deleted = name_read(name, &parent, entry);
     rc = *deleted ? 0 : name_still_present(&parent, entry, node);
     if (rc == 0) {
         rc = vfs_node_path(parent.mnt, parent.node, out, cap);

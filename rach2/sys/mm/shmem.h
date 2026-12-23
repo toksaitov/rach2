@@ -69,8 +69,11 @@ struct shmem {
     uint32_t nleaves;   /* the directory's length */
     uint32_t npages;    /* the pages the directory reaches, nleaves leaves' */
     uint32_t held;      /* the frames the table holds */
-    /* The file's size in bytes. */
+    /* The file's size in bytes, changed under the big lock by
+     * `shmem_size_set` alone, and read without it by `shmem_size`: two words
+     * on i686, whose change `size_moves` counts, odd during one. */
     uint64_t size;
+    uint32_t size_moves;
     uint32_t maps;             /* the mappings of it, which a truncation reaches */
     struct shmem_quota *quota; /* the count its pages are held against, or NULL */
     struct shmem_policy *policies;
@@ -96,6 +99,14 @@ struct shmem {
 /** Whether the quota of `sh` has no room for another page, which a mapping
  * that touches a page it lacks answers with SIGBUS, as Linux does. */
 int shmem_quota_full(const struct shmem *sh);
+
+/** Make `size` the size of `sh`, with no page freed or made. Under the big
+ * lock, as Linux's i_size_write needs the inode's. */
+void shmem_size_set(struct shmem *sh, uint64_t size);
+
+/** The size of `sh` for a caller with no lock, whole on i686 too, as Linux's
+ * i_size_read reads it there under a sequence. */
+uint64_t shmem_size(const struct shmem *sh);
 
 /**
  * Charge `pages` to the committed memory for `sh`, which holds no page, as

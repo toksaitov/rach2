@@ -4510,10 +4510,10 @@ static const struct vfs_ops exfat_ops = {
     ex_hold,    ex_put,     ex_getattr,
     ex_setattr, ex_open,    ex_release,
     ex_read,    ex_write,   ex_truncate,
-    ex_fsync,   ex_readdir, ex_create,
-    ex_unlink,  ex_mkdir,   ex_rmdir,
-    ex_rename,  0, /* link */
-    0,             /* readlink */
+    ex_fsync,   ex_readdir, 0, /* iterate */
+    ex_create,  ex_unlink,  ex_mkdir,
+    ex_rmdir,   ex_rename,  0, /* link */
+    0,                         /* readlink */
     ex_statfs,  ex_sync,    ex_prepare_unmount,
     0,                         /* abort_unmount */
     ex_unmount, ex_path,    0, /* symlink */
@@ -4550,7 +4550,8 @@ static const struct vfs_ops exfat_ops = {
     0,                         /* create_open */
     0,                         /* bmap */
     0,                         /* node_lock */
-    0,                         /* lookup_held */
+    0,                         /* lookup_rcu */
+    0,                         /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_exfat_type = {"exfat", ex_mount, &exfat_ops,        0, 0, 0, 0, 0,

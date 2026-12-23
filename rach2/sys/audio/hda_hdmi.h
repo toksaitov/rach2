@@ -33,14 +33,6 @@ void hdmi_audio_init(void);
 #define HDMI_AUDIO_DRIVES(vendor, device) \
     ((vendor) == 0x8086 && ((device) == 0x0a0c || (device) == 0x0c0c || (device) == 0x0d0c))
 
-/** Serve the running streams from the timer tick: refill the periods the
- * controller has played. No lock held, interrupts off. */
-void hdmi_audio_tick(void);
-
-/** The ticks the tick may sleep before `hdmi_audio_tick` must run: 1 while
- * a stream runs, TICK_HZ otherwise. */
-uint32_t hdmi_audio_idle_ticks(void);
-
 /** Whether the card is there, for /proc/asound: 1 once the codec came up,
  * until the display goes. */
 int hdmi_audio_present(void);

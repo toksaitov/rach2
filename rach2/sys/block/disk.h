@@ -129,12 +129,9 @@ int disk_count(void);
  */
 int disk_scan(struct disk *d, block_device_t *backing);
 
-/**
- * Give `d` a table read elsewhere, with its views over `backing`: a stick's,
- * read by the pump a sector at a time. The cached blocks of the old views
- * are dropped, and devfs names the partition nodes again.
- */
-void disk_set_table(struct disk *d, const struct part_table *table, block_device_t *backing);
+/** `disk_scan` with the sectors read by `read`, whose `ctx` is `d->dev`: a
+ * stick's, whose boot has no thread to sleep for an answer (usbdisk.c). */
+int disk_scan_by(struct disk *d, block_device_t *backing, part_read_fn read);
 
 /**
  * Read `d`'s table again, for a table rewritten under a running system

@@ -4,7 +4,7 @@
  * `msc.c` is included rather than linked, so that the model can reach the
  * driver's own static state between rows and put it back.
  *
- * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/bkl_held.c
+ * host-deps: tests/host/compat/spinlock_host.c
  *
  * A flash drive is the one device in this kernel that can be taken out of the
  * machine in the middle of a transfer, and the states that follow from that
@@ -611,6 +611,15 @@ int xhci_number(const struct xhci_ctrl *hc)
 
 static uint32_t largest_length; /* the longest transfer submitted */
 
+/* How often the driver has woken the USB thread. */
+static int kicks;
+
+/** Count the wake; the rows make the thread's passes (`pump`). */
+void usb_kick(void)
+{
+    kicks++;
+}
+
 /**
  * Take a transfer and answer it as the stick would, through the knobs of
  * `dev`; return -1 when the stick is not attached. A stick pulled at the
@@ -1022,57 +1031,23 @@ static struct block_request *make_request(int write, uint64_t lba, uint32_t coun
     return &r;
 }
 
-/* The big lock of `compat/bkl_held.c`: a row that sets `bkl_host_free`
- * stands for a caller without it, and `bkl_host_takes` counts the driver's
- * takes. */
-extern int bkl_host_free;
-extern int bkl_host_elsewhere;
-extern int bkl_host_takes;
-
-/** A read handed over by a caller without the big lock is admitted under
- * one take of it, which the driver gives back. */
-static void unlocked_submit(void)
+/** A read handed over waits in the intake, unsent, and wakes the USB thread
+ * once; the next pass admits it and sends it. */
+static void handed_over(void)
 {
     static unsigned char buf[8 * SECTOR];
     struct block_request *r = make_request(0, 2, 8, buf);
     int i;
 
     block.completions = 0;
-    bkl_host_free = 1;
-    bkl_host_takes = 0;
-    CHECK("a read from a caller without the big lock is taken",
+    kicks = 0;
+    CHECK("a read is taken from its caller",
           msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-    CHECK("and admitted under one take of the big lock, which is given back",
-          bkl_host_takes == 1 && !bkl_held());
-    bkl_host_free = 0;
-    for (i = 0; i < 20 && block.completions == 0; i++) {
-        pump(1);
-    }
-    CHECK("and completes", block.completions == 1 && block.last_status == 0);
-}
-
-/** A read handed over while another processor holds the big lock waits in
- * the intake, with no take of the lock, and the next pump pass admits it
- * and sends it. */
-static void deferred_submit(void)
-{
-    static unsigned char buf[8 * SECTOR];
-    struct block_request *r = make_request(0, 2, 8, buf);
-    int i;
-
-    block.completions = 0;
-    bkl_host_free = 1;
-    bkl_host_elsewhere = 1;
-    bkl_host_takes = 0;
-    CHECK("a read while another processor holds the big lock is taken",
-          msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-    CHECK("and waits in the intake, unsent, with no take of the lock",
-          bkl_host_takes == 0 && sticks[0].intake_count == 1 && sticks[0].request == 0 &&
-              sticks[0].queue_count == 0);
-    bkl_host_elsewhere = 0;
-    bkl_host_free = 0;
+    CHECK("and waits in the intake, unsent",
+          sticks[0].intake_count == 1 && sticks[0].request == 0 && sticks[0].queue_count == 0);
+    CHECK("and the USB thread is woken for it", kicks == 1);
     pump(1);
-    CHECK("and the next pump pass admits it and sends it",
+    CHECK("and the next pass admits it and sends it",
           sticks[0].intake_count == 0 && sticks[0].request == r);
     for (i = 0; i < 20 && block.completions == 0; i++) {
         pump(1);
@@ -1081,8 +1056,8 @@ static void deferred_submit(void)
           block.completions == 1 && block.last_status == 0 && buf[0] == dev.medium[2 * SECTOR]);
 }
 
-/** A read admitted while the stick recovers waits in the queue, unsent by
- * the admission and by the pump, until the recovery has ended. The stick is
+/** A read handed over while the stick recovers is admitted to the queue and
+ * waits there, unsent, until the recovery has ended. The stick is
  * put in recovery by hand, waiting for a class reset that never comes, so
  * that it is idle with no request of its own. */
 static void submit_in_recovery(void)
@@ -1096,11 +1071,9 @@ static void submit_in_recovery(void)
     sticks[0].deadline = MSC_STEP_MS;
     CHECK("a read while the stick recovers is taken",
           msc_block_device(0)->submit(msc_block_device(0), r) == 0);
-    CHECK("and admitted to the queue, unsent",
-          sticks[0].intake_count == 0 && sticks[0].queue_count == 1 && sticks[0].request == 0);
     pump(1);
-    CHECK("and the pump does not send it during the recovery",
-          sticks[0].queue_count == 1 && sticks[0].request == 0);
+    CHECK("and a pass admits it to the queue and does not send it during the recovery",
+          sticks[0].intake_count == 0 && sticks[0].queue_count == 1 && sticks[0].request == 0);
     sticks[0].recover = RECOVER_NONE;
     for (i = 0; i < 20 && block.completions == 0; i++) {
         pump(1);
@@ -1112,8 +1085,7 @@ static void submit_in_recovery(void)
 /** The rows of a request's admission, on the ready stick. */
 static void admission_rows(void)
 {
-    unlocked_submit();
-    deferred_submit();
+    handed_over();
     submit_in_recovery();
 }
 
@@ -1606,7 +1578,8 @@ int main(void)
         CHECK("and the device is reset", dev.resets == 1);
     }
 
-    /* Each stage goes out in the pass that answers the one before it. */
+    /* The first stage goes out in the pass that admits the read, and each
+     * later one in the pass that answers the one before it. */
     model_reset();
     CHECK("a stick is taken", msc_attach(0, 1, 0, EP_IN, EP_OUT) == 0);
     CHECK("and comes up", run_until_settled(200));
@@ -1620,7 +1593,7 @@ int main(void)
             pump(1);
             turns++;
         }
-        CHECK("and its three stages take three passes of the pump", turns <= 3);
+        CHECK("and its admission and three stages take four passes", turns <= 4);
     }
 
     /* A completion for a command the driver gave up on. */

@@ -13,7 +13,7 @@
  * host-deps: rach2/sys/network/driver/ath9k/recover.c
  * host-deps: rach2/sys/network/driver/ath9k/ampdu.c
  * host-deps: tests/host/ath9k_model.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkltimer_host.c
  *
  * The test stands in for the parts it does not link: hw.c's reset gives
  * a channel with no noise floor the quiet noise level, resets the model
@@ -30,6 +30,7 @@
  * host-cflags: -DTICK_HZ=1000
  */
 #include "ath9k_model.h"
+#include "compat/bkltimer_host.h"
 #include "irq.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
@@ -451,13 +452,13 @@ static void setup(int msi)
 }
 
 /** The interrupt as the machine delivers it: the message's handler, or
- * the tick on a card without messages. */
+ * a look on a card without messages. */
 static void interrupt(void)
 {
     if (msi_handler)
         msi_handler(0);
     else
-        ath9k_tick(&ah);
+        ath9k_look(&ah);
 }
 
 /** Receive `len` bytes of `frame` and its FCS into FIFO `hp`, with a good
@@ -618,7 +619,7 @@ static void retune(unsigned frequency, int noise)
 /**
  * Two frames held in the FIFO for want of room, then `reset`, which is a
  * retune or a recovery, before the next read. Unless the reset drops them,
- * the tick delivers each once, with the channel it came on, after which the
+ * a look delivers each once, with the channel it came on, after which the
  * chip holds every buffer again; a dropped one is counted in rx_dropped.
  */
 static void rx_held_across(const uint8_t *f, unsigned len, int retuned, enum ath9k_reset_reason why)
@@ -629,7 +630,7 @@ static void rx_held_across(const uint8_t *f, unsigned len, int retuned, enum ath
     rx_full = 1;
     CHECK(receive(0, f, len, 0x1b, 10, 0) == 0);
     CHECK(receive(0, f, len, 0x1b, 12, 0) == 0);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == n && ah.rx.held[1]);
     if (retuned)
         retune(freq == 2437 ? 2412 : 2437, -90);
@@ -638,8 +639,8 @@ static void rx_held_across(const uint8_t *f, unsigned len, int retuned, enum ath
     CHECK(model.rx[1].count == ATH9K_RX_LP_DEPTH - (keep ? 2 : 0));
     CHECK(ah.rx.fifo[1].kept == (keep ? 2u : 0u) && ah.rx.held[1] == keep);
     rx_full = 0;
-    ath9k_tick(&ah);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == n + (keep ? 2 : 0) && !ah.rx.held[1] && ah.rx.fifo[1].kept == 0);
     CHECK(ah.stats.rx_dropped == dropped + (keep ? 0 : 2));
     CHECK(model.rx[1].count == ATH9K_RX_LP_DEPTH);
@@ -709,7 +710,7 @@ static void rx_drops(void)
     CHECK(ah.stats.rx_dropped >= 1 && model.rx[1].count == ATH9K_RX_LP_DEPTH);
     rx_refuse = 0;
 
-    /* A full queue leaves the frame in the FIFO, for the tick to read, with
+    /* A full queue leaves the frame in the FIFO, for a look to read, with
      * messages or without, when no cause is raised for it. */
     for (msi = 0; msi < 2; msi++) {
         unsigned was = ah.mac.msi, dropped = ah.stats.rx_dropped;
@@ -718,11 +719,11 @@ static void rx_drops(void)
         ah.mac.msi = (uint8_t)msi;
         rx_full = 1;
         CHECK(receive(0, f, len, 0x1b, 10, 0) == 0);
-        ath9k_tick(&ah);
+        ath9k_look(&ah);
         CHECK(rx_count == n && ah.rx.held[1]);
         CHECK(model.rx[1].count == ATH9K_RX_LP_DEPTH - 1);
         rx_full = 0;
-        ath9k_tick(&ah);
+        ath9k_look(&ah);
         CHECK(rx_count == n + 1 && !ah.rx.held[1]);
         CHECK(model.rx[1].count == ATH9K_RX_LP_DEPTH);
         CHECK(ah.stats.rx_dropped == dropped);
@@ -741,10 +742,10 @@ static void rx_drops(void)
     f[1] = 0x02;
     k_memcpy(f + 24, "\xaa\xaa\x03\x00\x00\x00\x88\x8e\x02\x03", 10);
     CHECK(receive(0, f, 60, 0x1b, 10, 0) == 0);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == n && ah.rx.held[1]);
     rx_full = 0;
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == n + 2 && !ah.rx.held[1]);
     CHECK(rx_len[n + 1] == 60 && k_memcmp(rx_frame[n + 1], f, 60) == 0);
 
@@ -1108,7 +1109,7 @@ static void keys_rx(int slot, int s2)
     CHECK(receive(0, f, len, 0x0c, 30, AR_RxKeyIdxValid | SM(slot, AR_KeyIdx)) == 0);
     CHECK(receive(0, f, len, 0x0c, 30, AR_RxKeyIdxValid | SM(s2, AR_KeyIdx)) == 0);
     CHECK(receive(0, f, len, 0x0c, 30, AR_DecryptCRCErr & 0) == 0);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == 3);
     CHECK((rx_st[0].flags & WLAN_RX_DECRYPTED) && rx_st[0].hw_key == slot && rx_len[0] == len);
     CHECK((rx_st[1].flags & WLAN_RX_DECRYPTED) && rx_st[1].hw_key == s2 && rx_len[1] == len - 4);
@@ -1124,7 +1125,7 @@ static void keys_rx(int slot, int s2)
         st.status11 = AR_DecryptCRCErr;
         CHECK(ath9k_model_rx(&model, 0, buf, len + 2 + 4, &st) == 0);
     }
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == 4 && !(rx_st[3].flags & WLAN_RX_DECRYPTED) && ah.stats.rx_decrypt == 1);
 }
 
@@ -1573,7 +1574,7 @@ static void recover_fatal(const struct wlan_key *ccmp, int slot, uint32_t mac1)
     interrupt();
     CHECK(ath9k_model_peek(&model, AR_IER) == AR_IER_DISABLE && ah.recover.pending);
     CHECK(sync_cause == 0);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(run_work() >= 1 && hw_resets == before + 1 && ah.stats.resets[ATH9K_RESET_FATAL] == 1);
     check_restored(ccmp, slot, 0x0 | mac1);
 
@@ -1624,16 +1625,16 @@ static void recover_late_message(void)
 }
 
 /** Messages that find no cause are counted, and EMPTY_MAX of them in a
- * row end the messages: the card is then served from the tick. */
+ * row end the messages: the card is then served by the looks. */
 static void recover_msi_storms(void)
 {
     unsigned i, spurious = ah.stats.spurious;
 
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     for (i = 0; i < 999; i++)
         interrupt();
     CHECK(ah.stats.spurious == spurious + 999 && ah.mac.msi && !INTX_OFF());
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     ath9k_model_raise(&model, AR_ISR_BMISS);
     interrupt();
     CHECK(ah.stats.beacon_miss == 3 && ah.mac.empty == 0);
@@ -1644,9 +1645,9 @@ static void recover_msi_storms(void)
     pci_command &= (uint16_t)~PCI_CMD_INTERRUPT_DIS;
     ath9k_mac_intr_enable(&ah);
 
-    /* BURST_MAX messages between two ticks, each with a cause, as a
+    /* BURST_MAX messages between two looks, each with a cause, as a
      * cause that came back at once would send, end them too. */
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     for (i = 0; i < 999; i++) {
         ath9k_model_raise(&model, AR_ISR_BMISS);
         interrupt();
@@ -1658,7 +1659,7 @@ static void recover_msi_storms(void)
     ah.mac.msi = 1;
     pci_command &= (uint16_t)~PCI_CMD_INTERRUPT_DIS;
     ath9k_mac_intr_enable(&ah);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
 }
 
 /** A reset that fails leaves the chip off; the next check tries again;
@@ -1783,7 +1784,7 @@ static void test_attach(void)
     ath9k_rx_free(&ah);
     CHECK(pages_freed == len);
 
-    /* A card whose messages cannot be enabled is served by the tick. */
+    /* A card whose messages cannot be enabled is served by the looks. */
     setup(1);
     msi_refused = 1;
     ath9k_intr_detach(&ah);
@@ -1792,16 +1793,16 @@ static void test_attach(void)
     CHECK(INTX_OFF());
     len = beacon(f, 50);
     CHECK(receive(1, f, len, 0x1b, 5, 0) == 0);
-    ath9k_tick(&ah);
+    ath9k_look(&ah);
     CHECK(rx_count == 1 && ath9k_model_peek(&model, AR_ISR) == 0);
 
-    /* With messages on, the tick finds what a lost message left. */
+    /* With messages on, a look finds what a lost message left. */
     setup(1);
     CHECK(receive(0, f, len, 0x1b, 5, 0) == 0);
-    ath9k_tick(&ah);
-    CHECK(rx_count == 1 && ah.stats.tick_work == 1);
-    ath9k_tick(&ah);
-    CHECK(ah.stats.tick_work == 1);
+    ath9k_look(&ah);
+    CHECK(rx_count == 1 && ah.stats.look_work == 1);
+    ath9k_look(&ah);
+    CHECK(ah.stats.look_work == 1);
 
     /* rach2.ath9k_nomsi leaves the card polled. */
     ath9k_intr_detach(&ah);
@@ -1812,6 +1813,57 @@ static void test_attach(void)
     nomsi = 0;
 }
 
+/** Let `n` ticks pass; the looks that ran at the last. */
+static int looks_after(unsigned n)
+{
+    now_tick += n;
+    return bkl_timers_pass();
+}
+
+/**
+ * When the card is looked at next. With messages the looks are a tenth of a
+ * second apart, on counts that wait divides, from the enable of the
+ * interrupts; after one that found what no message had announced they come at
+ * every chance until the next message, as they do while the station has no
+ * room for a frame, and on a card without messages. A card whose interrupts
+ * are off is not looked at, and the next enable begins the looks again.
+ */
+static void test_looks(void)
+{
+    enum { WAIT = TICK_HZ / 10 };
+    uint8_t f[100];
+    unsigned len;
+
+    ath9k_mac_intr_disable(&ah);
+    now_tick += WAIT - now_tick % WAIT;
+    (void)bkl_timers_pass();
+    CHECK(looks_after(WAIT) == 0);
+    setup(1);
+    len = beacon(f, 60);
+    CHECK(looks_after(WAIT - 1) == 0);
+    CHECK(receive(0, f, len, 0x1b, 10, 0) == 0);
+    CHECK(looks_after(1) == 1 && rx_count == 1 && ah.mac.missed);
+    CHECK(looks_after(1) == 1 && looks_after(1) == 1);
+    ath9k_model_raise(&model, AR_ISR_BMISS);
+    interrupt();
+    CHECK(!ah.mac.missed && looks_after(1) == 1 && looks_after(1) == 0);
+    CHECK(looks_after(WAIT - 5) == 0 && looks_after(1) == 1);
+
+    rx_full = 1;
+    CHECK(receive(0, f, len, 0x1b, 10, 0) == 0);
+    interrupt();
+    CHECK(looks_after(1) == 1 && rx_count == 1 && looks_after(1) == 1);
+    rx_full = 0;
+    CHECK(looks_after(1) == 1 && rx_count == 2 && looks_after(1) == 0);
+
+    ath9k_mac_intr_disable(&ah);
+    CHECK(looks_after(WAIT) == 1 && looks_after(WAIT) == 0);
+    ath9k_mac_intr_enable(&ah);
+    CHECK(looks_after(WAIT) == 1);
+    setup(0);
+    CHECK(looks_after(1) == 1 && looks_after(1) == 1);
+}
+
 int main(void)
 {
     test_rx();
@@ -1820,6 +1872,7 @@ int main(void)
     test_keys();
     test_recover();
     test_attach();
+    test_looks();
     if (fails)
         printf("ath9k_mac_hosttest: %u failed\n", fails);
     return fails > 255 ? 255 : (int)fails;

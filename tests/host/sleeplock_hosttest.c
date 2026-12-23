@@ -324,6 +324,47 @@ static void a_gives_c_tries(void)
     check(lock.state == SLEEP_LOCK_OPEN, "and its give lets the lock go again");
 }
 
+/** A step as process A: give `lock`, which it shares, back. */
+static void a_unshares(void)
+{
+    cpu_table[0].current = &proc_a;
+    sleep_lock_unshare(&lock);
+}
+
+/** Threads share a lock with no wait and are counted as holders of a file
+ * lock, none of them holds it alone, a taker waits for the last of them, and
+ * the holder shares its own lock by depth. */
+static void row_share(void)
+{
+    script_clear();
+    sleep_lock_init(&lock, &rec_one, SLEEP_LOCK_FILE);
+    cpu_table[0].current = &proc_a;
+    sleep_lock_share(&lock);
+    cpu_table[0].current = &proc_b;
+    sleep_lock_share(&lock);
+    check(waits == 0 && lock.state == 2 * SLEEP_LOCK_SHARE && lock.first == 0,
+          "A and B share the lock with no wait");
+    check(!sleep_lock_held(&lock) && proc_a.file_locks == 1 && proc_b.file_locks == 1,
+          "each counts a file lock, and neither holds the lock alone");
+    check(!sleep_lock_try(&lock), "a try does not have a lock that is shared");
+    sleep_lock_unshare(&lock);
+    check(lock.state == SLEEP_LOCK_SHARE && proc_b.file_locks == 0, "B gives its share back");
+
+    script(a_unshares);
+    cpu_table[0].current = &proc_c;
+    sleep_lock_take(&lock);
+    check(next_step == 1 && sleep_lock_held(&lock) && lock.state == SLEEP_LOCK_HELD &&
+              proc_a.file_locks == 0,
+          "C has the lock alone once A, the last to share it, gives it back");
+    sleep_lock_share(&lock);
+    check(lock.depth == 2 && lock.state == SLEEP_LOCK_HELD && proc_c.file_locks == 1,
+          "C, which holds the lock, shares it by depth");
+    sleep_lock_unshare(&lock);
+    check(sleep_lock_held(&lock) && lock.depth == 1, "and holds it still after that share");
+    sleep_lock_give(&lock);
+    check(lock.state == SLEEP_LOCK_FREE && proc_c.file_locks == 0, "C's give frees the lock");
+}
+
 /** A step as process B: give `lock` back. */
 static void b_gives(void)
 {
@@ -742,6 +783,14 @@ static void give_free(void *arg)
     sleep_lock_give(&lock);
 }
 
+/** A panic row's call: give back a share of a lock nobody shares. */
+static void unshare_free(void *arg)
+{
+    (void)arg;
+    sleep_lock_init(&lock, 0, 0);
+    sleep_lock_unshare(&lock);
+}
+
 /** A panic row's call: B gives back the lock A holds. */
 static void give_other(void *arg)
 {
@@ -797,6 +846,7 @@ int main(void)
     row_order();
     row_try();
     row_file_locks();
+    row_share();
     row_record();
     row_listing();
     row_no_process();
@@ -810,6 +860,7 @@ int main(void)
     check(allocations == 0, "no row asked the heap for memory");
     panic_row(give_free, 0, "does not hold", "a give of a free lock panics");
     panic_row(give_other, 0, "does not hold", "a give by a thread that does not hold it panics");
+    panic_row(unshare_free, 0, "nobody shares", "a give of a lock that nobody shares panics");
     panic_row(assert_other, 0, "a change outside the lock",
               "the assert passes for the holder and panics for another thread");
 

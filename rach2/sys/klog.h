@@ -126,6 +126,10 @@ void klog_flush(void);
 /** Whether records are kept for later. */
 int klog_kept(void);
 
+/** Whether `klog_flush` has something to write out: records kept, or held for
+ * netconsole. Any context, with no lock. */
+int klog_owed(void);
+
 /**
  * Run `attach`, which attaches a line to the serial console
  * (`serial_line_attach`), and write every record the ring then holds to the
@@ -290,15 +294,10 @@ int klog_quiet(void);
  */
 void klog_quiet_end(const char *why);
 
-/** Have the next tick end the quiet boot for `why`, a literal. Any context;
- * the keyboard's Esc and a critical record ask so. */
+/** Have the quiet boot end at the next tick for `why`, a literal. Any
+ * context; the keyboard's Esc asks so. A critical record ends it too, within
+ * 40 ms. */
 void klog_quiet_ask(const char *why);
-
-/** End the quiet boot when it was asked to, or when it has seen no record,
- * step, console byte or busy second for 5 seconds; otherwise draw its bar
- * as far as its steps have come, when the console's lock is free. From the
- * boot processor's tick, with interrupts off. */
-void klog_quiet_tick(void);
 
 /** Show a held screen for a panic's report, without the console's lock and
  * without a record; only the processor that panics calls it. */

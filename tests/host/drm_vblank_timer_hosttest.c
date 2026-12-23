@@ -9,25 +9,25 @@
  * host-deps: tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * The fake driver has one CRTC whose vblank hooks are the core's timer
  * helpers, a primary plane, and a connector with the Lenovo panel's EDID.
  * Nothing runs the timer but the test: a wait that would sleep moves the
- * model's clock to each deadline the timer asks for and runs
- * drm_vblank_timer_tick, as the boot processor's tick does. The rows: a
- * modeset whose timer first fires a frame of the mode after it starts and
- * asks for that deadline, and whose blocking commit returns with its event
+ * model's clock to each time the timer is started for and runs it. The rows:
+ * a modeset whose timer first fires a frame of the mode after it starts, and
+ * whose blocking commit returns with its event
  * stamped there; a flip in mid-frame whose event comes at the next frame of
  * the grid, and a nonblocking flip after one still pending refused with
- * EBUSY until that vblank; a tick that comes three frames late, which
+ * EBUSY until that vblank; a run that comes three frames late, which
  * counts the three in one vblank and stamps the last of them, on the grid,
- * and moves the expiry past the clock by whole frames; a tick before the
+ * and moves the expiry past the clock by whole frames; a run before the
  * expiry, which counts none; WAIT_VBLANK; vscan and double scan, each
  * alone and together, in the counts and timestamps of a flip event;
- * the timer stopped by the off-delay from inside its own tick,
+ * the timer stopped by the off-delay from inside its own run,
  * and a timer turned on again, whose first vblank is a frame from then;
  * the CRTC off, which stops the timer; and a device's release with the
- * timer running, which takes it off the tick's chain. Every allocation is
+ * timer running, which stops it. Every allocation is
  * given back.
  *
  * Returns 0 when every row passes, 1 otherwise.
@@ -112,15 +112,11 @@ static const uint32_t xrgb[] = {DRM_FORMAT_XRGB8888};
 
 /* ---- the clock ---- */
 
-/** Move the clock to the timer's deadline, when that lies ahead, and run
- * the timer's tick, then the commit worker, as a thread woken meanwhile
- * would. */
+/** Move the clock to the timer's time, when that lies ahead, and run it, then
+ * the commit worker, as a thread woken meanwhile would. */
 static void tick(void)
 {
-    if (model_wake_at_ns > model_now_ns) {
-        model_now_ns = model_wake_at_ns;
-    }
-    drm_vblank_timer_tick();
+    model_timer_next(&crtc.vblank.timer);
     (void)drm_atomic_commit_work();
 }
 
@@ -131,7 +127,7 @@ static void wait_hook(wq_cond_fn cond, void *arg)
     int i;
 
     if (sleeps++ == 0) {
-        first_wake_ns = model_wake_at_ns;
+        first_wake_ns = model_timer_at(&crtc.vblank.timer);
         first_on = crtc.vblank.timer_on;
     }
     for (i = 0; i < 600 && !cond(arg); i++) {
@@ -282,24 +278,25 @@ static void row_start(void)
     fb_a = fb_new(0);
     fb_b = fb_new(1);
     CHECK(frame_ns > 16000000 && frame_ns < 17000000, "the panel's mode is 60 Hz");
-    CHECK(drm_crtc_has_vblank(&crtc) && !crtc.vblank.timer_on && !vblank_timers,
+    CHECK(drm_crtc_has_vblank(&crtc) && !crtc.vblank.timer_on &&
+              !hrtimer_active(&crtc.vblank.timer),
           "a CRTC with the timer's hooks has vblanks, its timer off while it is");
     req_mode(&r, mode_id, fb_a);
     grid_ns = model_now_ns;
     CHECK(req_commit(&r, DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT, 1) == 0,
           "the CRTC lit with an event");
     CHECK(sleeps == 1 && first_on && first_wake_ns == grid_ns + frame_ns,
-          "the blocking commit sleeps on a timer that asks for a frame after its start");
-    CHECK(crtc.vblank.timer_on && vblank_timers == &crtc && crtc.vblank.timer_period_ns == frame_ns,
-          "the timer runs at the mode's frame, on the tick's chain");
+          "the blocking commit sleeps on a timer a frame after its start");
+    CHECK(crtc.vblank.timer_on && crtc.vblank.timer_period_ns == frame_ns,
+          "the timer runs at the mode's frame");
     CHECK(model_now_ns == grid_ns + frame_ns && nsent == 1 && sent[0].user_data == 1 &&
               sent[0].base.type == DRM_EVENT_FLIP_COMPLETE && stamped(0, grid_ns + frame_ns),
           "its event comes at the first firing, stamped with it");
     CHECK(count(&t) == sent[0].sequence && t == grid_ns + frame_ns,
           "the count and time are the event's");
-    CHECK(model_wake_at_ns == grid_ns + 2 * frame_ns &&
-              crtc.vblank.timer_next_ns == model_wake_at_ns,
-          "the tick asks for the next frame");
+    CHECK(model_timer_at(&crtc.vblank.timer) == grid_ns + 2 * frame_ns &&
+              crtc.vblank.timer_next_ns == grid_ns + 2 * frame_ns,
+          "the timer starts itself for the next frame");
 }
 
 /** Flips in mid-frame: each event at the grid's next frame. */
@@ -335,7 +332,7 @@ static void row_flips(void)
           "and ends at the frame after");
 }
 
-/** A tick that is late and one that is early. */
+/** A run that is late and one that is early. */
 static void row_late(void)
 {
     uint64_t c;
@@ -347,16 +344,18 @@ static void row_late(void)
     CHECK(last == grid_ns + 4 * frame_ns, "the last vblank is on the grid");
     model_now_ns = last + 3 * frame_ns + frame_ns / 2;
     w0 = wakes;
-    drm_vblank_timer_tick();
+    (void)hrtimers_pass();
     CHECK(count(&t) == c + 3 && t == last + 3 * frame_ns,
-          "a tick three frames late counts three, stamped with the last");
+          "a run three frames late counts three, stamped with the last");
     CHECK(wakes == w0 + 1, "in one vblank, as Linux's timer handles it once");
     CHECK(crtc.vblank.timer_next_ns == last + 4 * frame_ns &&
-              model_wake_at_ns == last + 4 * frame_ns,
+              model_timer_at(&crtc.vblank.timer) == last + 4 * frame_ns,
           "and moves the expiry past the clock by whole frames");
     CHECK(crtc.vblank.backwards == 0, "no time went back");
-    drm_vblank_timer_tick();
-    CHECK(count(&t) == c + 3 && t == last + 3 * frame_ns, "a tick before the expiry counts none");
+    crtc.vblank.timer.fn(&crtc.vblank.timer);
+    CHECK(count(&t) == c + 3 && t == last + 3 * frame_ns &&
+              model_timer_at(&crtc.vblank.timer) == last + 4 * frame_ns,
+          "a run before the expiry counts none and keeps it");
     drm_crtc_vblank_put(&crtc);
 }
 
@@ -379,7 +378,7 @@ static void row_wait(void)
     CHECK((next - grid_ns) % frame_ns == 0, "which is on the grid");
 }
 
-/** The off-delay stops the timer from inside its own tick; a hold after
+/** The off-delay stops the timer from inside its own run; a hold after
  * that starts it again, a frame from then. */
 static void row_offdelay(void)
 {
@@ -391,9 +390,8 @@ static void row_offdelay(void)
     for (i = 0; i < 400 && crtc.vblank.enabled; i++) {
         tick();
     }
-    CHECK(!crtc.vblank.enabled && !crtc.vblank.timer_on && !vblank_timers &&
-              !crtc.vblank.timer_busy,
-          "the off-delay stops the timer and takes it off the chain");
+    CHECK(!crtc.vblank.enabled && !crtc.vblank.timer_on && !hrtimer_active(&crtc.vblank.timer),
+          "the off-delay stops the timer");
     CHECK(model_now_ns - put >= 5000000000ll && model_now_ns - put < 5000000000ll + frame_ns,
           "five seconds after the last holder");
     model_now_ns += frame_ns / 4;
@@ -411,20 +409,24 @@ static void row_offdelay(void)
     grid_ns = again;
 }
 
-/** The CRTC off stops the timer; a tick after counts nothing. */
+/** The CRTC off stops the timer; a run it overtook counts nothing. */
 static void row_off(void)
 {
     struct req r;
     uint64_t c;
+    uint32_t skipped;
 
     req_mode(&r, 0, 0);
     CHECK(req_commit(&r, DRM_MODE_ATOMIC_ALLOW_MODESET, 0) == 0, "the CRTC off");
-    CHECK(!crtc.vblank.enabled && !crtc.vblank.timer_on && !vblank_timers,
-          "its timer stops and leaves the chain");
+    CHECK(!crtc.vblank.enabled && !crtc.vblank.timer_on && !hrtimer_active(&crtc.vblank.timer),
+          "its timer stops");
     c = count(NULL);
+    skipped = drm_vblank_timer_skipped();
     model_now_ns += 3 * frame_ns;
-    drm_vblank_timer_tick();
-    CHECK(count(NULL) == c, "a tick after counts nothing");
+    crtc.vblank.timer.fn(&crtc.vblank.timer);
+    CHECK(count(NULL) == c && !hrtimer_active(&crtc.vblank.timer) &&
+              drm_vblank_timer_skipped() == skipped,
+          "a run it overtook counts nothing and starts nothing");
 }
 
 /** A flip in a repeated-scan mode advances the count at the mode's deadline.
@@ -458,7 +460,7 @@ static void row_repeated_scan(uint16_t vscan, uint32_t flags, int64_t period)
     CHECK(c == sent[event].sequence && t == start + period,
           "the first repeated-scan count and timestamp match the event");
     model_now_ns += period / 2;
-    drm_vblank_timer_tick();
+    (void)hrtimers_pass();
     CHECK(count(NULL) == c, "no extra vblank between repeated scans");
     req_flip(&r, fb_b);
     CHECK(req_commit(&r, DRM_MODE_PAGE_FLIP_EVENT, 6) == 0, "a flip in the repeated-scan mode");
@@ -478,16 +480,14 @@ static void row_release(void)
 
     req_mode(&r, mode_id, fb_a);
     CHECK(req_commit(&r, DRM_MODE_ATOMIC_ALLOW_MODESET, 0) == 0, "the CRTC lit again");
-    CHECK(drm_crtc_vblank_get(&crtc) == 0 && crtc.vblank.timer_on && vblank_timers == &crtc,
+    CHECK(drm_crtc_vblank_get(&crtc) == 0 && crtc.vblank.timer_on &&
+              hrtimer_active(&crtc.vblank.timer),
           "a hold keeps its timer on");
     drm_crtc_vblank_put(&crtc);
     drm_mode_file_release(&fa);
     drm_mode_config_cleanup(&dev);
-    CHECK(!crtc.vblank.timer_on && !vblank_timers && !crtc.vblank.timer_busy,
-          "the release takes the running timer off the chain");
-    model_wake_at_ns = 0;
-    drm_vblank_timer_tick();
-    CHECK(model_wake_at_ns == 0, "the tick publishes no deadline with no running timer");
+    CHECK(!crtc.vblank.timer_on && !hrtimer_active(&crtc.vblank.timer),
+          "the release stops the running timer");
 }
 
 /** Run the rows. */

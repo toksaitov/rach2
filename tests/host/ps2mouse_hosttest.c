@@ -378,10 +378,10 @@ void arch_irq_disable(void)
 /**
  * The controller answers late, as interrupts come on again: the input
  * buffer it kept full empties, with a WRITE_CONFIG still taking the next
- * byte, and the configuration byte it lost arrives. Then IRQ 1 and the LED
- * tick run, unless `kbd_stop` has stopped the keyboard, as kbd_irq checks
- * kbd.off and ps2kbd_tick leds.ready: the handler reads the keyboard's byte
- * waiting, and the tick writes the LED command, 0xED.
+ * byte, and the configuration byte it lost arrives. Then IRQ 1 and the
+ * keyboard's timer run, unless `kbd_stop` has stopped the keyboard, as kbd_irq
+ * checks kbd.off and kbd_step leds.ready: the handler reads the keyboard's byte
+ * waiting, and the timer writes the LED command, 0xED.
  */
 static void keyboard_wakes(void)
 {

@@ -485,6 +485,16 @@ void timer_hr_pass(void)
     }
 }
 
+static int64_t queue_next;
+static unsigned queue_passes;
+
+/** Model the pass over the processor's timers, which asks for the next. */
+void timer_queue_pass(void)
+{
+    queue_passes++;
+    timer_queue_at(queue_next, queue_next);
+}
+
 static int64_t slice_next;
 static unsigned slice_ends;
 
@@ -500,9 +510,12 @@ static int take_hr_event(uint32_t vector)
 {
     int result = apic_hr_entry(vector);
 
+    if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_QUEUE) != 0) {
+        apic_queue_interrupt();
+    }
     if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_EVENT) != 0) {
         apic_hr_interrupt(NULL);
-    } else if (vector == APIC_TIMER_VECTOR && result == APIC_HR_SLICE) {
+    } else if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_SLICE) != 0) {
         apic_slice_interrupt();
     }
     return result;
@@ -1001,6 +1014,99 @@ static void hr_slice_rows(void)
           "a tick that comes with a slice's end is the tick alone");
 }
 
+/** The processor's timers from a start again at 47 ticks, before the timer is
+ * one-shot: each tick looks at them and leaves the device periodic. */
+static void hr_queue_periodic_rows(void)
+{
+    struct hr_state *c = &hr_cpu[0];
+    unsigned writes;
+
+    now_ns = EDGE(47);
+    apic_timer_start(TICK_NS, TICK_HZ);
+    now_ns = EDGE(47.1);
+    timer_queue_at(0, 0);
+    CHECK(!c->oneshot && take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK,
+          "no timer leaves a periodic tick alone");
+    c->queue = (int64_t)EDGE(47.05);
+    queue_next = c->queue;
+    queue_passes = 0;
+    writes = apic_writes;
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 1,
+          "while the tick is periodic it looks at the timers");
+    CHECK(!c->oneshot && apic_periodic && apic_writes == writes,
+          "and stays periodic, also with a timer whose time has passed");
+    c->queue = 0;
+}
+
+/** The first time of the processor's timers (`timer_queue_at`), after
+ * `hr_queue_periodic_rows`: each replaces the last; its interrupt is the pass
+ * over the timers alone, which asks for the next; one that a little early
+ * device raises is its own too; a tick, an event or a slice's end that comes
+ * with it is served beside it; and an idle processor's timer counts to it with
+ * the tick stopped. */
+static void hr_queue_rows(void)
+{
+    struct hr_state *c = &hr_cpu[0];
+    unsigned writes;
+
+    timer_queue_at((int64_t)EDGE(47.5), (int64_t)EDGE(47.5));
+    CHECK(c->oneshot && c->want == 0 && apic_initial == APIC_COUNTS(EDGE(0.4)),
+          "a timer makes the device one-shot and is counted to");
+    timer_queue_at((int64_t)EDGE(47.8), (int64_t)EDGE(47.8));
+    CHECK(apic_initial == APIC_COUNTS(EDGE(0.7)), "a later first timer takes its place");
+
+    timer_wake_at((int64_t)EDGE(47.9));
+    queue_next = (int64_t)EDGE(48.5);
+    queue_passes = 0;
+    now_ns = EDGE(47.8) - 10u;
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && queue_passes == 1 &&
+              c->queue == (int64_t)EDGE(48.5) && c->want == (int64_t)EDGE(47.9),
+          "its interrupt is the timers' alone, an early one too");
+    now_ns = EDGE(47.9);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_EVENT && queue_passes == 1,
+          "a sleeper's interrupt does not look at the timers");
+    queue_next = 0;
+    slice_ends = 0;
+    slice_next = 0;
+    now_ns = EDGE(48);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && queue_passes == 1, "nor does a tick");
+    timer_slice_at((int64_t)EDGE(48.5));
+    now_ns = EDGE(48.5);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_QUEUE | APIC_HR_SLICE) &&
+              queue_passes == 2 && slice_ends == 1 && c->queue == 0,
+          "a slice's end at its time is served too");
+    timer_queue_at((int64_t)EDGE(49), (int64_t)EDGE(49));
+    now_ns = EDGE(49);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 3 &&
+              c->tick == (int64_t)EDGE(50),
+          "and a tick");
+
+    now_ns = EDGE(49.1);
+    writes = apic_writes;
+    timer_wake_hold();
+    timer_queue_at((int64_t)EDGE(49.4), (int64_t)EDGE(49.4));
+    CHECK(apic_writes == writes, "a time given during a pass programs nothing");
+    timer_wake_release();
+    CHECK(apic_writes == writes + 1u && apic_initial == APIC_COUNTS(EDGE(0.3)),
+          "until the pass ends");
+    CHECK(timer_idle_enter() && c->idle && apic_initial == APIC_COUNTS(EDGE(0.3)),
+          "an idle processor counts to it");
+    now_ns = EDGE(49.4) + 1000u;
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_QUEUE && queue_passes == 4,
+          "and serves it with the tick stopped");
+    CHECK(timer_idle_enter() && lapic_timer_current() == 0, "with none left its timer stops");
+    timer_idle_exit();
+
+    writes = apic_writes;
+    timer_queue_at((int64_t)EDGE(49.5), (int64_t)EDGE(50.5));
+    CHECK(apic_writes == writes && c->programmed == (int64_t)EDGE(50),
+          "a timer that may be late leaves the tick's interrupt alone");
+    now_ns = EDGE(50);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 5 &&
+              c->queue == 0 && c->programmed == (int64_t)EDGE(51),
+          "and is served by it");
+}
+
 /** Timer interrupts whose handlers end past the next expiry, from a start
  * again at 50 ticks: the third in a row holds the device off for as long
  * as the three took, which neither the interrupt the device raised before
@@ -1456,6 +1562,8 @@ static void hr_rows(void)
     hr_switch_rows();
     hr_hold_rows();
     hr_slice_rows();
+    hr_queue_periodic_rows();
+    hr_queue_rows();
     hr_late_rows();
     hr_late_cap_rows();
     hr_model = 0;
@@ -1568,10 +1676,8 @@ static void idle_coarse(void)
     hr_deadline = 1;
     CHECK(timer_idle_enter() && !apic_periodic && deadline_at == 0,
           "first idle without work leaves periodic mode before clearing a TSC deadline");
-    idle_allowed = 0;
-    CHECK(!timer_idle_enter() && !c->idle && deadline_at > tsc_ordered(),
-          "a failed prepare restarts an already stopped idle timer");
-    idle_allowed = 1;
+    timer_idle_exit();
+    CHECK(!c->idle && deadline_at > tsc_ordered(), "the end of an idle stop restarts the timer");
     hr_deadline = 0;
 }
 
@@ -1666,13 +1772,13 @@ static void idle_prepare_rows(void)
     now_ns = EDGE(7000);
     raised = 0;
     apic_timer_start(TICK_NS, TICK_HZ);
-    idle_allowed = -1;
+    idle_allowed = 0;
     writes = apic_writes;
     CHECK(!timer_idle_enter() && !c->idle && apic_writes == writes,
           "ready work declines a first idle stop without writing the timer");
     idle_allowed = 1;
     CHECK(timer_idle_enter(), "enter idle before testing a declined reentry");
-    idle_allowed = -1;
+    idle_allowed = 0;
     writes = apic_writes;
     CHECK(timer_idle_enter() && c->idle && apic_writes == writes,
           "a declined reentry preserves the stopped device until selection");
@@ -1720,8 +1826,8 @@ static void idle_guest_period(void)
 }
 
 /** Deferred requests in a retained idle wait are committed at a halt or
- * selection, including held events when stopped preparation fails. The
- * process pointer is used only as a unique identity by this clock model. */
+ * selection. The process pointer is used only as a unique identity by this
+ * clock model. */
 static void idle_context_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
@@ -1739,14 +1845,6 @@ static void idle_context_rows(void)
     timer_idle_retain();
     CHECK(apic_writes == writes + 1 && !timer_idle_pending() && !c->idle,
           "retained halt commits the desired event once without stopping the tick");
-    prepare_first = (int64_t)EDGE(16000.02);
-    prepare_second = (int64_t)EDGE(16000.03);
-    idle_allowed = 0;
-    writes = apic_writes;
-    CHECK(!timer_idle_enter() && c->want == prepare_first && !timer_idle_pending() &&
-              apic_writes == writes + 1,
-          "failed stopped preparation merges held requests before committing the running timer");
-    prepare_first = prepare_second = 0;
     timer_wake_at((int64_t)EDGE(16000.01));
     writes = apic_writes;
     timer_idle_exit();
@@ -1754,7 +1852,6 @@ static void idle_context_rows(void)
           "selection commits a retained idle timer even when its tick was never stopped");
     cpu_table[0].current = cpu_table[0].idle = NULL;
     cpu_table[0].idle_wait = 0;
-    idle_allowed = 1;
 }
 
 /** Run the idle-event scenario and restore the calibration model. */

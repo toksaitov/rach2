@@ -1,0 +1,115 @@
+/*
+ * bkltimer.c: timers whose functions run under the big lock (bkltimer.h).
+ */
+
+#include "bkltimer.h"
+
+#include "arch/arch.h"
+#include "idle_timer.h"
+#include "panic.h"
+#include "proc/percpu.h"
+#include "proc/smp.h"
+#include "rtc.h"
+#include "timer.h"
+
+/* The wait of `bkl_timer_soon` and between two tries for the lock, and the
+ * try that waits for it. */
+#define BKL_TIMER_SOON_NS 1000000
+#define BKL_TIMER_TRIES   16u
+
+/** A little room to share another interrupt and no more: a processor whose
+ * tick is stopped wakes at the end of that room, which would make each
+ * acknowledgement TCP holds a tick later. */
+void bkl_timer_at(struct bkl_timer *t, int64_t ns)
+{
+    hrtimer_start_range(&t->timer, ns, TICK_NS / 8);
+}
+
+/** Start the timer for what `t->soon` and `t->due` ask, if anything. */
+static void bkl_timer_start_next(struct bkl_timer *t)
+{
+    if (t->soon) {
+        hrtimer_start(&t->timer, rtc_monotonic_ns() + BKL_TIMER_SOON_NS);
+    } else if (t->due != 0) {
+        bkl_timer_at(t, timer_tick_at(t->due));
+    }
+}
+
+void bkl_timer_event(struct hrtimer *timer)
+{
+    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
+    int nested = this_cpu()->bkl_depth > 0;
+    uint64_t start = arch_cycles();
+
+    if (!bkl_try_enter()) {
+        if (++t->tries < BKL_TIMER_TRIES) {
+            hrtimer_start(timer, rtc_monotonic_ns() + BKL_TIMER_SOON_NS);
+            return;
+        }
+        bkl_enter();
+    }
+    t->tries = 0;
+    t->due = 0;
+    t->soon = 0;
+    t->running = 1;
+    t->run();
+    t->running = 0;
+    bkl_timer_start_next(t);
+    bkl_exit();
+    (void)bkl_tick_charge(t->row, start);
+    if (nested) {
+        (void)bkl_tick_charge(BKL_TICK_NESTED, start);
+    }
+}
+
+void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
+{
+    int64_t wait = (int64_t)(ticks != 0 ? ticks : 1u) * TICK_NS - TICK_NS / 2;
+
+    hrtimer_start_range(&t->timer, rtc_monotonic_ns() + wait, TICK_NS);
+}
+
+void bkl_timer_tick(struct bkl_timer *t, uint64_t tick)
+{
+    hrtimer_start_range(&t->timer, timer_tick_at(tick), TICK_NS);
+}
+
+/** A time given while the work runs is kept, and the timer started once, when
+ * the work has named them all. */
+void bkl_timer_by(struct bkl_timer *t, uint32_t due)
+{
+    uint64_t now = tick_count();
+    int32_t left = (int32_t)(due - (uint32_t)now);
+    uint64_t tick = now + (left > 0 ? (uint32_t)left : 1u);
+
+    if (t->soon || (t->due != 0 && t->due <= tick) || k_panicking()) {
+        return;
+    }
+    t->due = tick;
+    if (!t->running) {
+        bkl_timer_start_next(t);
+    }
+}
+
+void bkl_timer_soon(struct bkl_timer *t)
+{
+    if (t->soon || k_panicking()) {
+        return;
+    }
+    t->soon = 1;
+    if (!t->running) {
+        bkl_timer_start_next(t);
+    }
+}
+
+void bkl_timer_look(struct bkl_timer *t)
+{
+    uint32_t now = (uint32_t)tick_count();
+
+    bkl_timer_by(t, now + IDLE_LOOK_TICKS - now % IDLE_LOOK_TICKS);
+}
+
+void bkl_timer_stop(struct bkl_timer *t)
+{
+    (void)hrtimer_try_to_cancel(&t->timer);
+}

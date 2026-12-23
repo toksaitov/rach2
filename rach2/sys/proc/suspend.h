@@ -20,8 +20,15 @@ struct process;
 int suspend_to_idle(void);
 
 /** Whether the scheduler may run `p` now: any process, but while a suspend
- * holds them only the one that suspended. */
+ * holds them only the one that suspended and the thread kept
+ * (`suspend_keep`). */
 int suspend_lets_run(const struct process *p);
+
+/** Let the kernel thread `p` run while a suspend holds the processes: the USB
+ * thread, which hands a key of a USB keyboard to the input layer, as Linux's
+ * freezer passes over a thread that is not freezable. The one thread is named
+ * once, when it is made, and never ends. */
+void suspend_keep(const struct process *p);
 
 /** A wake event, from an interrupt's handler: a suspend in force ends. */
 void suspend_wake(void);

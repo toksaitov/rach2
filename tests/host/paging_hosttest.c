@@ -401,6 +401,12 @@ void mm_put(struct mm *mm)
 }
 
 /** Nothing, as `mm_get`. */
+void mm_put_async(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
 void mm_hold(struct mm *mm)
 {
     (void)mm;
@@ -516,6 +522,13 @@ int mem_would_take(int user_page)
 
 /** Nothing: no rule of a sustained stall runs here. */
 void mem_frames_ran_out(void)
+{}
+
+/* 0: no frame taken calls the watch. */
+volatile uint32_t mem_watch_below;
+
+/** Nothing: no watch looks at the free count. */
+void mem_watch_low(void)
 {}
 
 /** 0: no watermark, so the free count is never under it. */
@@ -745,6 +758,12 @@ uint32_t kirq_save(void)
 void kirq_restore(uint32_t flags)
 {
     irqs_off = flags;
+}
+
+/** Whether the model's interrupts are on. */
+int kirq_enabled(void)
+{
+    return !irqs_off;
 }
 
 /* ---- the rows ---- */

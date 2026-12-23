@@ -2,6 +2,7 @@
 #define _TCP_H_
 
 #include "../../lib/kint.h"
+#include "../../lib/rbtree.h"
 #include "../socket/address.h"
 #include "../../timer.h"
 
@@ -10,8 +11,8 @@
  * listener, is a control block (`struct tcb`) from the kernel heap, on one
  * list. The socket layer opens, sends on and closes connections through the
  * calls below, which take `net_lock` themselves; `ip_rx` gives each segment
- * received to `tcp_rx`, and the timer's tick drives `tcp_tick`, both with
- * interrupts off.
+ * received to `tcp_rx`, and one timer (sys/bkltimer.h) runs at the first
+ * deadline any connection waits for, both with interrupts off.
  */
 
 /* The flag bits of a segment's byte 13. */
@@ -53,9 +54,9 @@
 #define TCP_RECV_RING_SMALL 65536u
 #define TCP_RECV_RING_LARGE 524288u
 #define TCP_BIG_RING_FRAMES 32768u
-/* How many connections with queued bytes the tick pumps, in rotation, so
- * that a full card does not hold the tick for every blocked connection's
- * wait and no connection waits behind the others for ever. */
+/* How many connections with bytes the driver refused a tick sends for, in
+ * rotation, so that a full card does not hold the timer for every blocked
+ * connection's wait and no connection waits behind the others for ever. */
 #define TCP_TICK_PUMPS      4
 /* Policy: a connection keeps data that arrived past a hole in up to eight
  * ranges of sequence numbers, which covers the losses of one window of a
@@ -428,7 +429,7 @@ struct tcb {
      * (`tcp_rx_answers`). */
     uint32_t rcv_stamp;
 
-    /* Keepalive. `ka_armed` is set once the tick has seen SO_KEEPALIVE on
+    /* Keepalive. `ka_armed` is set once the timer has seen SO_KEEPALIVE on
      * the socket, and `ka_since` is the tick of that arming, of the last
      * `rcv_stamp` or of the last in-order data taken, whichever is
      * latest, as Linux's keepalive counts from rcv_tstamp and lrcvtime;
@@ -542,6 +543,17 @@ struct tcb {
     uint16_t total_rto;
     uint32_t data_sent_at;
 
+    /* The timer looks at the block at the tick `timer_due` while `timed`,
+     * its place among those that wait `timer_node`: no later than the first
+     * of the deadlines above (`tcp_by`). While `owed`, the block is among
+     * those whose bytes the next ticks send, which `owed_next` and
+     * `owed_prev` link (`tcp_owe`). */
+    struct rb_node timer_node;
+    uint32_t timer_due;
+    uint8_t timed;
+    uint8_t owed;
+    struct tcb *owed_next, *owed_prev;
+
     struct socket *sock; /* owning socket (NULL once detached)     */
 
     /*
@@ -641,18 +653,13 @@ int tcp_in_flight(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip
 void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                     uint16_t remote_port, uint32_t seq, uint32_t error);
 
-/**
- * Drive every connection's timers, once a tick, from the timer interrupt:
- * free a TIME_WAIT or FIN_WAIT_2 block with no socket whose time is up, send
- * again an acknowledgement the driver refused, retransmit when the
- * retransmission timer runs out and give up with ETIMEDOUT at the limit of
- * `tcp_retx_limit`, give up a detached block whose peer acknowledged
- * nothing for TCP_ORPHAN_TICKS, probe a closed window and give up one
- * whose probes go unanswered (`tcp_zwp_expire`), send keepalive
- * probes and reset a connection that answers none, and send what refused
- * transmits left in the send rings.
- */
-void tcp_tick(void);
+/** Set or clear SO_KEEPALIVE on `sock`; setting it where it was clear starts
+ * the idle time of its connection anew. The caller holds the big lock. */
+void tcp_keepalive_set(struct socket *sock, int on);
+
+/** Have a new keepalive value of `sock`, which it keeps already, apply to its
+ * connection at the next tick. The caller holds the big lock. */
+void tcp_keepalive_changed(struct socket *sock);
 
 /** A control block from the heap, zeroed but for the starting values of a
  * connection, with no receive ring, on the list; NULL when the heap has no

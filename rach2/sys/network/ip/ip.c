@@ -7,6 +7,7 @@
  * big-endian.
  */
 
+#include "../../bkltimer.h"
 #include "../../klog.h"
 #include "../../lib/lockdep.h"
 #include "../../lib/kerrno.h"
@@ -26,11 +27,12 @@
 #include "../netconf.h"
 #include "../../proc/ns.h"
 #include "../../proc/process.h"
+#include "../../proc/sched.h"
+#include "../../proc/smp.h"
 #include "../../serial.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../timer.h"
-#include "../../idle_timer.h"
 
 /**
  * The words are summed four bytes a turn into a 32-bit accumulator, which
@@ -282,7 +284,7 @@ static uint8_t ip_hold_frag_buf[ETH_MTU];
  * the requests sent, IP_HOLD_PROBES at most, IP_HOLD_STEP ticks apart,
  * Linux's mcast_solicit and retrans_time, and the tick of its next step.
  * When no answer came to the last request, the search has failed, and
- * `ip_hold_tick` drops every datagram that waited for it and tells its
+ * `ip_hold_step` drops every datagram that waited for it and tells its
  * source. */
 #define IP_HOLD_SLOTS  64
 #define IP_HOLD_PROBES 3
@@ -297,6 +299,10 @@ static struct ip_hold {
     uint32_t mtu; /* the most its fragments may be, 0 when it may not be cut */
     uint8_t *datagram;
 } ip_hold[IP_HOLD_SLOTS];
+
+/* The timer of the searches, started for the next step of any. */
+static void ip_hold_step(void);
+static struct bkl_timer ip_hold_timer = BKL_TIMER_INIT(ip_hold_step, BKL_TICK_IP_FRAG);
 
 static int ip_fragment_to(struct netdev *out, const uint8_t *mac, const uint8_t *hdr,
                           const uint8_t *payload, uint16_t plen, uint32_t mtu, uint8_t *buf);
@@ -375,6 +381,7 @@ static void ip_hold_put(struct netdev *out, uint32_t hop, const uint8_t *hdr,
     h->len = len;
     h->mtu = mtu;
     h->datagram = copy;
+    bkl_timer_by(&ip_hold_timer, due);
     if (!search) {
         arp_request(out, hop);
     }
@@ -447,9 +454,20 @@ static void ip_hold_fail(struct netdev *out, uint32_t hop)
     ip_ns = was;
 }
 
-/** A step moves the search in every slot that has a copy of it, so that the
- * slots after the first find it done. */
-void ip_hold_tick(void)
+/**
+ * Step the searches for the next hops of held datagrams whose time has
+ * come, as Linux's neigh_timer_handler does: ask again, up to three requests
+ * a second apart, and a second after the last drop the datagrams that wait
+ * for the hop, each answered with an ICMP host unreachable to its source
+ * (`icmp_unreachable`). One this machine sent is so answered from its own
+ * address to itself, round the loopback backlog, and the error reaches the
+ * sending socket as one from a router does: a connect fails with
+ * EHOSTUNREACH some three seconds after it began. A later datagram to the
+ * hop starts a new search. A step moves the search in every slot that has a
+ * copy of it, so that the slots after the first find it done, and name its
+ * next time to the timer.
+ */
+static void ip_hold_step(void)
 {
     uint32_t now = (uint32_t)kernel_ticks;
     int i, j;
@@ -458,7 +476,11 @@ void ip_hold_tick(void)
         struct netdev *out = ip_hold[i].out;
         uint32_t hop = ip_hold[i].hop;
 
-        if (ip_hold[i].len == 0 || (int32_t)(now - ip_hold[i].due) < 0) {
+        if (ip_hold[i].len == 0) {
+            continue;
+        }
+        if ((int32_t)(now - ip_hold[i].due) < 0) {
+            bkl_timer_by(&ip_hold_timer, ip_hold[i].due);
             continue;
         }
         if (ip_hold[i].probes >= IP_HOLD_PROBES) {
@@ -471,22 +493,10 @@ void ip_hold_tick(void)
                 ip_hold[j].due = now + IP_HOLD_STEP;
             }
         }
+        bkl_timer_by(&ip_hold_timer, now + IP_HOLD_STEP);
         arp_request(out, hop);
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t ip_hold_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ, now = (uint32_t)kernel_ticks;
-    int i;
-
-    for (i = 0; i < IP_HOLD_SLOTS; i++) {
-        if (ip_hold[i].len != 0) {
-            IDLE_TIMER_MIN(wait, ip_hold[i].due, now);
-        }
-    }
-    return wait;
+    ip_loop_drain();
 }
 
 void ip_hold_forget(struct netdev *nd)
@@ -503,7 +513,7 @@ void ip_hold_forget(struct netdev *nd)
 /* The loopback backlog: datagrams addressed to this machine, and frames a
  * veth sends its peer (`ip_loop_put_frame`), each copied whole into a block
  * of its own on the heap and delivered in the order sent by
- * `ip_loop_drain_from`, from the timer tick, the idle wait, or the return
+ * `ip_loop_drain_from`, from a timer, the idle wait, or the return
  * to user mode of a thread that put one there (WORK_LOOP). It is Linux's
  * backlog, the queues that loopback_xmit fills through __netif_rx
  * (net/core/dev.c, enqueue_to_backlog) and process_backlog empties, kept
@@ -569,6 +579,11 @@ static uint32_t loop_peak;
  * reply onto the backlog cannot drain it again from inside itself. */
 static int loop_draining;
 
+/* What delivers a datagram that no thread's return, idle wait or network
+ * timer has by the next tick. */
+static void loop_timer_run(void);
+static struct bkl_timer loop_timer = BKL_TIMER_INIT(loop_timer_run, BKL_TICK_IP_LOOP);
+
 /** The first interface of the network namespace `ip_ns`, in the order
  * `netdev_at` lists them, or NULL. */
 static struct netdev *ip_first_here(void)
@@ -626,8 +641,16 @@ int ip_loop_put_on(const uint8_t *dgram, uint32_t total_len, int ifindex)
     return ip_loop_put_parts(dgram, total_len, 0, 0, ifindex);
 }
 
-/** Put `d` at the end of the input queue and mark the current thread's
- * work (WORK_LOOP), so that its return to user mode drains it. */
+/** Leave the backlog to whoever comes first: the current thread's return to
+ * user mode, which its work (WORK_LOOP) has drain it, or `loop_timer` at the
+ * next tick, since the thread may sleep before it returns. */
+static void loop_ask_drain(void)
+{
+    proc_work_set(current_proc, WORK_LOOP);
+    bkl_timer_by(&loop_timer, (uint32_t)tick_count() + 1u);
+}
+
+/** Put `d` at the end of the input queue and have it drained. */
 static void loop_append(struct loop_dgram *d)
 {
     d->next = 0;
@@ -638,7 +661,7 @@ static void loop_append(struct loop_dgram *d)
     }
     loop_last = d;
     loop_qlen++;
-    proc_work_set(current_proc, WORK_LOOP);
+    loop_ask_drain();
     if (loop_qlen + loop_proc > loop_peak) {
         loop_peak = loop_qlen + loop_proc;
     }
@@ -1501,13 +1524,8 @@ uint32_t ip_loop_peak(void)
     return loop_peak;
 }
 
-/* Datagrams a tick found on the backlog with every processor idle. */
+/* Datagrams the timer found on the backlog with every processor idle. */
 static uint32_t loop_left_idle;
-
-void ip_loop_count_idle(void)
-{
-    loop_left_idle += loop_qlen + loop_proc;
-}
 
 uint32_t ip_loop_left_idle(void)
 {
@@ -1615,7 +1633,7 @@ static int loop_poll(unsigned cpu, int from, int quota, struct timer_watch *watc
  * What is left is marked as the current thread's work
  * (WORK_LOOP), as Linux raises NET_RX_SOFTIRQ again, so that its next
  * return to user mode, after the interrupts held off meanwhile, drains it,
- * if the idle wait or the tick does not first.
+ * if the idle wait or `loop_timer` does not first.
  */
 void ip_loop_drain_from(int from)
 {
@@ -1637,7 +1655,7 @@ void ip_loop_drain_from(int from)
         }
     }
     if (loop_first) {
-        proc_work_set(current_proc, WORK_LOOP);
+        loop_ask_drain();
     }
     loop_draining = 0;
 }
@@ -1655,5 +1673,17 @@ void ip_loop_ns_gone(const struct netns *ns)
 
 void ip_loop_drain(void)
 {
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
+}
+
+/** The work of `loop_timer`: count the datagrams that wait with every
+ * processor online halted in an idle wait, and drain. The idle wait of a
+ * blocked process (`idle_wait_irq_off`) delivers the backlog before it halts,
+ * so what it holds then was left for the timer. */
+static void loop_timer_run(void)
+{
+    if (sched_all_idle()) {
+        loop_left_idle += loop_qlen + loop_proc;
+    }
+    ip_loop_drain();
 }

@@ -17,6 +17,7 @@
 #include "../mm/usercopy.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/spinlock.h"
 
 #define IN_NONBLOCK 04000
 #define IN_CLOEXEC  02000000
@@ -44,7 +45,7 @@ int inotify_max_queued_events = 16384;
 #define WATCH_SLOTS (1u << WATCH_BITS)
 
 /* The watches, or the events, the last close frees between two chances it
- * gives another processor to take the big lock (`inotify_close`). */
+ * gives another processor to take the locks it holds (`inotify_close`). */
 #define CLOSE_BATCH 256u
 
 struct inotify;
@@ -97,10 +98,22 @@ struct inotify {
     uint32_t uid;    /* the real uid of its maker, whose limits it counts in */
 };
 
+/*
+ * The one lock of every watch and every queue: the chains, the lists, the
+ * counts, `cookies`, and what an instance has queued. A call that changes a
+ * name tells the watches under it with or without the big lock. It is held
+ * for a chain or an event at a time, with interrupts off, and an event is
+ * allocated and its readers are woken under it, so that no close frees the
+ * instance meanwhile. Linux has a mark's lock, a group's mutex and its
+ * `notification_lock` for the same (fs/notify/mark.c:21-45); ours are few
+ * enough to share one.
+ */
+static struct spinlock watch_lock = SPINLOCK_INIT_NAMED("inotify");
+
 int inotify_watches;
 static struct watch *by_file[WATCH_SLOTS];
 /* The events the watches of each chain of `by_file` ask for, together. It
- * changes under the big lock and is read without it, each slot as one word
+ * changes under `watch_lock` and is read without it, each slot as one word
  * (`inotify_desc_wanted`). */
 static volatile uint16_t file_wants[WATCH_SLOTS];
 static struct watch *by_wd[WATCH_SLOTS];
@@ -123,7 +136,8 @@ static uint32_t wd_slot(const struct inotify *in, int32_t wd)
     return (h * 0x9E3779B1u) >> (32 - WATCH_BITS);
 }
 
-/** The watch of `in` whose descriptor is `wd`, or NULL. */
+/** The watch of `in` whose descriptor is `wd`, or NULL. Under
+ * `watch_lock`, as are all that find, link, free or tell a watch below. */
 static struct watch *find_wd(const struct inotify *in, int32_t wd)
 {
     struct watch *w;
@@ -315,6 +329,7 @@ void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
 
     for (w = by_file[file_slot(base, ino)]; w; w = next) {
         next = w->fnext;
@@ -322,6 +337,7 @@ void inotify_file(struct vfs_mount *mnt, uint64_t ino, uint32_t mask)
             (void)deliver(w, mask | (w->isdir ? IN_ISDIR : 0u), 0, NULL);
         }
     }
+    spin_unlock_irqrestore(&watch_lock, flags);
 }
 
 void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, uint32_t mask,
@@ -329,6 +345,7 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
 
     for (w = by_file[file_slot(base, dir_ino)]; w; w = next) {
         next = w->fnext;
@@ -336,6 +353,7 @@ void inotify_child(struct vfs_mount *mnt, uint64_t dir_ino, const char *name, ui
             (void)deliver(w, mask, cookie, name);
         }
     }
+    spin_unlock_irqrestore(&watch_lock, flags);
 }
 
 int inotify_mount_watched(const struct vfs_mount *mnt)
@@ -403,6 +421,7 @@ void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
     struct watch *w, *next;
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
 
     for (w = by_file[file_slot(base, ino)]; w; w = next) {
         next = w->fnext;
@@ -411,28 +430,42 @@ void inotify_gone(struct vfs_mount *mnt, uint64_t ino)
             drop(w);
         }
     }
+    spin_unlock_irqrestore(&watch_lock, flags);
 }
 
+/** The lock is let go of between two chains of `by_file`, so that interrupts
+ * are off for no longer than one of them; no watch comes to a mount that is
+ * being unmounted. */
 void inotify_unmount(struct vfs_mount *mnt)
 {
-    struct inotify *in;
     struct watch *w, *next;
+    uint32_t slot, flags;
 
-    for (in = instances; in; in = in->next) {
-        for (w = in->watches; w; w = next) {
-            next = w->inext;
+    if (mnt->bind_of) {
+        return;
+    }
+    for (slot = 0; slot < WATCH_SLOTS && inotify_mount_watched(mnt); slot++) {
+        flags = spin_lock_irqsave(&watch_lock);
+        for (w = by_file[slot]; w; w = next) {
+            next = w->fnext;
             if (w->mnt == mnt) {
-                queue_event(in, w->wd, IN_UNMOUNT, 0, NULL);
+                queue_event(w->owner, w->wd, IN_UNMOUNT, 0, NULL);
                 drop(w);
             }
         }
+        spin_unlock_irqrestore(&watch_lock, flags);
     }
 }
 
 uint32_t inotify_cookie(void)
 {
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+    uint32_t cookie;
+
     cookies = cookies == 0xFFFFFFFFu ? 1u : cookies + 1u;
-    return cookies;
+    cookie = cookies;
+    spin_unlock_irqrestore(&watch_lock, flags);
+    return cookie;
 }
 
 /** Whether the description of `e` is non-blocking. */
@@ -444,36 +477,20 @@ static int nonblocking(const fd_entry_t *e)
 /** The wait condition of a read: the instance `arg` has an event queued. */
 static int readable(void *arg)
 {
-    return ((struct inotify *)arg)->head != NULL;
+    return *(struct event *const volatile *)&((struct inotify *)arg)->head != NULL;
 }
 
-/**
- * read(2) of an instance: as many whole records as fit in `count` bytes,
- * waiting for the first. A buffer too small for the first is EINVAL, as on
- * Linux. Each record is taken off the queue before its copy, which can sleep
- * in a page fault, so a second reader meanwhile reads the next; a record
- * whose copy fails is lost, and the read returns what was copied before it,
- * or -EFAULT. A read of an empty queue is -EAGAIN when the description is
- * non-blocking, and -EINTR when a signal ends its wait.
- */
-static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
+/** Take the first event of `in` off its queue, if its record fits in `room`
+ * bytes, with the record's head into `head`: the event, whose name the
+ * caller copies and which it frees unless it is `in->overflow`, or NULL.
+ * The overflow event, whose head is all it has, may be queued again at
+ * once. */
+static struct event *take_event(struct inotify *in, uint32_t room, uint32_t head[4])
 {
-    struct inotify *in = (struct inotify *)e->priv;
-    uint32_t done = 0;
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+    struct event *ev = in->head;
 
-    while (!in->head) {
-        if (nonblocking(e)) {
-            return -EAGAIN;
-        }
-        if (wq_wait_event(&in->wq, readable, in) < 0) {
-            return -EINTR;
-        }
-    }
-    while (in->head && EVENT_HEAD + in->head->len <= count - done) {
-        struct event *ev = in->head;
-        uint32_t head[4];
-        int failed;
-
+    if (ev && EVENT_HEAD + ev->len <= room) {
         in->head = ev->next;
         if (!in->head) {
             in->tail = NULL;
@@ -484,12 +501,47 @@ static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
         head[1] = ev->mask;
         head[2] = ev->cookie;
         head[3] = ev->len;
-        failed = copy_to_user((void __user *)(buf + done), head, EVENT_HEAD) != 0 ||
-                 (ev->len &&
-                  copy_to_user((void __user *)(buf + done + EVENT_HEAD), ev + 1, ev->len) != 0);
         if (ev == &in->overflow) {
             in->overflow_queued = 0;
-        } else {
+        }
+    } else {
+        ev = NULL;
+    }
+    spin_unlock_irqrestore(&watch_lock, flags);
+    return ev;
+}
+
+/**
+ * read(2) of an instance: as many whole records as fit in `count` bytes,
+ * waiting for the first. A buffer too small for the first is EINVAL, as on
+ * Linux. Each record is taken off the queue before its copy, which can sleep
+ * in a page fault, so a second reader meanwhile reads the next; a record
+ * whose copy fails is lost, and the read returns what was copied before it,
+ * or -EFAULT. A read of an empty queue is -EAGAIN when the description is
+ * non-blocking, and -EINTR when a signal ends its wait. The big lock keeps a
+ * second reader from the queue between the end of the wait and the take.
+ */
+static int32_t inotify_read(fd_entry_t *e, char __user *buf, uint32_t count)
+{
+    struct inotify *in = (struct inotify *)e->priv;
+    struct event *ev;
+    uint32_t head[4];
+    uint32_t done = 0;
+
+    while (!readable(in)) {
+        if (nonblocking(e)) {
+            return -EAGAIN;
+        }
+        if (wq_wait_event(&in->wq, readable, in) < 0) {
+            return -EINTR;
+        }
+    }
+    while ((ev = take_event(in, count - done, head)) != NULL) {
+        int failed = copy_to_user((void __user *)(buf + done), head, EVENT_HEAD) != 0 ||
+                     (head[3] &&
+                      copy_to_user((void __user *)(buf + done + EVENT_HEAD), ev + 1, head[3]) != 0);
+
+        if (ev != &in->overflow) {
             kfree(ev);
         }
         if (failed) {
@@ -509,44 +561,71 @@ static short inotify_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (wq) {
         *wq = &in->wq;
     }
-    return (short)((in->head ? POLLIN : 0) & events);
+    return (short)((readable(in) ? POLLIN : 0) & events);
 }
 
 /** FIONREAD writes the bytes a read of the whole queue returns at `arg`,
  * and is 0 or -EFAULT; another request is -ENOTTY. */
 static int32_t inotify_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
-    struct inotify *in = (struct inotify *)e->priv;
+    uint32_t bytes = *(const volatile uint32_t *)&((struct inotify *)e->priv)->bytes;
 
     if (request != FIONREAD) {
         return -ENOTTY;
     }
-    return copy_to_user((void __user *)arg, &in->bytes, sizeof(in->bytes)) == 0 ? 0 : -EFAULT;
+    return copy_to_user((void __user *)arg, &bytes, sizeof(bytes)) == 0 ? 0 : -EFAULT;
+}
+
+/** Free up to CLOSE_BATCH watches of `in`, without events. Whether some are
+ * left. */
+static int free_watches(struct inotify *in)
+{
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+    uint32_t done;
+    int left;
+
+    for (done = 0; in->watches && done < CLOSE_BATCH; done++) {
+        free_watch(in->watches);
+    }
+    left = in->watches != NULL;
+    spin_unlock_irqrestore(&watch_lock, flags);
+    return left;
+}
+
+/** Take `in`, which has no watch left, off `instances`. */
+static void unlist(struct inotify *in)
+{
+    struct inotify **ilink = &instances;
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+
+    while (*ilink && *ilink != in) {
+        ilink = &(*ilink)->next;
+    }
+    if (*ilink) {
+        *ilink = in->next;
+    }
+    spin_unlock_irqrestore(&watch_lock, flags);
 }
 
 /**
- * The last close: the instance's own watches go without events, then its
- * queue, then the instance, at the cost of what it has alone. After each
- * CLOSE_BATCH watches or events it lets a processor that waits have the big
- * lock (`sched_give_way`), as Linux frees a group's marks under the group's
- * own mutex (fsnotify_clear_marks_by_group), which no other group waits for.
- * Meanwhile a watch not yet freed still takes events and may go by another
- * call, so each watch freed is the head of the list as it is then; and the
- * instance stays on `instances` until its last watch is gone, so that an
- * unmount meanwhile finds that watch.
+ * The last close: the instance's own watches go without events, then the
+ * instance leaves the list, then its queue goes, which nothing adds to any
+ * more, at the cost of what it has alone. After each CLOSE_BATCH watches or
+ * events it lets a processor that waits have the locks (`sched_give_way`),
+ * as Linux frees a group's marks under the group's own mutex
+ * (fsnotify_clear_marks_by_group), which no other group waits for. Meanwhile
+ * a watch not yet freed still takes events and may go by another call or by
+ * an unmount, so each watch freed is the head of the list as it is then.
  */
 static void inotify_close(fd_entry_t *e)
 {
     struct inotify *in = (struct inotify *)e->priv;
-    struct inotify **ilink = &instances;
     uint32_t done = 0;
 
-    while (in->watches) {
-        free_watch(in->watches);
-        if (++done % CLOSE_BATCH == 0) {
-            sched_give_way();
-        }
+    while (free_watches(in)) {
+        sched_give_way();
     }
+    unlist(in);
     while (in->head) {
         struct event *ev = in->head;
 
@@ -557,12 +636,6 @@ static void inotify_close(fd_entry_t *e)
         if (++done % CLOSE_BATCH == 0) {
             sched_give_way();
         }
-    }
-    while (*ilink && *ilink != in) {
-        ilink = &(*ilink)->next;
-    }
-    if (*ilink) {
-        *ilink = in->next;
     }
     kfree(in);
     e->priv = NULL;
@@ -578,7 +651,7 @@ int inotify_is(int fd)
     return e && e->ops == &inotify_ops;
 }
 
-/** The watches of the instances of `uid`. */
+/** The watches of the instances of `uid`. Under `watch_lock`. */
 static uint32_t user_watches(uint32_t uid)
 {
     struct inotify *in;
@@ -605,49 +678,67 @@ static int32_t next_wd(struct inotify *in)
     return wd;
 }
 
-int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask)
+/** Add `made`, whose file, kind and mask are set, to the instance `in`, or
+ * change the watch `in` has of that file already, by the rules of
+ * `inotify_watch`. The watch's descriptor, with `*used` set when `made` was
+ * linked, -EEXIST or -ENOSPC. Under `watch_lock`. */
+static int32_t add_watch(struct inotify *in, struct watch *made, uint32_t mask, int *used)
 {
-    fd_entry_t *e = fd_get(current_proc->fds, fd);
-    uint32_t keep = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
-    const struct vfs_mount *base = vfs_mount_base(mnt);
-    struct inotify *in;
     struct watch *w;
 
-    if (!e || e->ops != &inotify_ops) {
-        return -EINVAL;
-    }
-    in = (struct inotify *)e->priv;
-    for (w = by_file[file_slot(base, ino)]; w; w = w->fnext) {
-        if (w->owner == in && w->mnt == base && w->ino == ino) {
+    for (w = by_file[file_slot(made->mnt, made->ino)]; w; w = w->fnext) {
+        if (w->owner == in && w->mnt == made->mnt && w->ino == made->ino) {
             if (mask & IN_MASK_CREATE) {
                 return -EEXIST;
             }
-            w->mask = (mask & IN_MASK_ADD) ? w->mask | keep : keep;
-            count_wants(base, ino);
+            w->mask = (mask & IN_MASK_ADD) ? w->mask | made->mask : made->mask;
+            count_wants(w->mnt, w->ino);
             return w->wd;
         }
     }
     if ((int32_t)user_watches(in->uid) >= inotify_max_user_watches) {
         return -ENOSPC;
     }
+    made->owner = in;
+    made->wd = next_wd(in);
+    link_watch(made);
+    *used = 1;
+    return made->wd;
+}
+
+int32_t inotify_watch(int fd, struct vfs_mount *mnt, uint64_t ino, int isdir, uint32_t mask)
+{
+    fd_entry_t *e = fd_get(current_proc->fds, fd);
+    struct watch *w;
+    uint32_t flags;
+    int32_t rc;
+    int used = 0;
+
+    if (!e || e->ops != &inotify_ops) {
+        return -EINVAL;
+    }
     w = kzalloc(sizeof(*w));
     if (!w) {
         return -ENOMEM;
     }
-    w->owner = in;
-    w->mnt = base;
+    w->mnt = vfs_mount_base(mnt);
     w->ino = ino;
     w->isdir = isdir;
-    w->mask = keep;
-    w->wd = next_wd(in);
-    link_watch(w);
-    return w->wd;
+    w->mask = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
+    flags = spin_lock_irqsave(&watch_lock);
+    rc = add_watch((struct inotify *)e->priv, w, mask, &used);
+    spin_unlock_irqrestore(&watch_lock, flags);
+    if (!used) {
+        kfree(w);
+    }
+    return rc;
 }
 
 long sys_inotify_rm_watch(struct isr_params *params)
 {
     fd_entry_t *e = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
     struct watch *w;
+    uint32_t flags;
 
     if (!e) {
         return -EBADF;
@@ -655,12 +746,37 @@ long sys_inotify_rm_watch(struct isr_params *params)
     if (e->ops != &inotify_ops) {
         return -EINVAL;
     }
+    flags = spin_lock_irqsave(&watch_lock);
     w = find_wd((struct inotify *)e->priv, (int32_t)SC_ARG(params, 1));
-    if (!w) {
-        return -EINVAL;
+    if (w) {
+        drop(w);
     }
-    drop(w);
-    return 0;
+    spin_unlock_irqrestore(&watch_lock, flags);
+    return w ? 0 : -EINVAL;
+}
+
+/** The instances of the user `uid`. */
+static uint32_t user_instances(uint32_t uid)
+{
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+    const struct inotify *in;
+    uint32_t mine = 0;
+
+    for (in = instances; in; in = in->next) {
+        mine += in->uid == uid;
+    }
+    spin_unlock_irqrestore(&watch_lock, flags);
+    return mine;
+}
+
+/** Put the new instance `in` on `instances`. */
+static void enlist(struct inotify *in)
+{
+    uint32_t flags = spin_lock_irqsave(&watch_lock);
+
+    in->next = instances;
+    instances = in;
+    spin_unlock_irqrestore(&watch_lock, flags);
 }
 
 /** A new instance with the flags `flags`, and a descriptor of the caller's
@@ -669,17 +785,13 @@ long sys_inotify_rm_watch(struct isr_params *params)
 static int32_t inotify_open(uint32_t flags)
 {
     struct inotify *in;
-    uint32_t mine = 0;
     fd_entry_t *e;
     int fd;
 
     if (flags & ~(uint32_t)(IN_NONBLOCK | IN_CLOEXEC)) {
         return -EINVAL;
     }
-    for (in = instances; in; in = in->next) {
-        mine += in->uid == current_proc->ruid;
-    }
-    if ((int32_t)mine >= inotify_max_user_instances) {
+    if ((int32_t)user_instances(current_proc->ruid) >= inotify_max_user_instances) {
         return -EMFILE;
     }
     in = kzalloc(sizeof(*in));
@@ -703,8 +815,7 @@ static int32_t inotify_open(uint32_t flags)
     if (flags & IN_NONBLOCK) {
         e->ofd->status_flags |= OFD_NONBLOCK;
     }
-    in->next = instances;
-    instances = in;
+    enlist(in);
     fd_install(current_proc->fds, fd);
     return fd;
 }

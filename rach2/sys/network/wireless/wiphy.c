@@ -222,7 +222,7 @@ static int wireless_set_up(void *dev, int up)
 }
 
 static const struct netdev_ops wireless_ops = {
-    "wireless", 0, wireless_tx, 0, wireless_stop, wireless_link, 0, 0, 0, wireless_set_up, 0};
+    "wireless", 0, wireless_tx, wireless_stop, wireless_link, 0, 0, 0, wireless_set_up};
 
 int wlan_netdev_is(const struct netdev *nd)
 {
@@ -486,6 +486,7 @@ int wlan_set_state(struct wlan *wlan, enum wlan_sta_state state, struct wlan_bss
     wlan->state = state;
     wlan->frequency = bss ? bss->frequency : 0;
     wlan_data_state(wlan, bss, old, state);
+    netdev_carrier_changed(&wlan->netdev);
     return 0;
 }
 
@@ -504,6 +505,7 @@ void wlan_stop(struct wlan *wlan)
         wlan->started = 0;
         wlan->radio->ops->stop(wlan->radio);
     }
+    netdev_carrier_changed(&wlan->netdev);
 }
 
 /** Stop and drain a radio, withdraw its interface and free station storage.

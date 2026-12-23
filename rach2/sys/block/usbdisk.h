@@ -3,15 +3,13 @@
  * it up, made into a disk of the registry, and reclaimed once it has gone and
  * nothing holds it.
  *
- * The class driver reports a stick from the pump, where nothing may sleep,
- * so the partition table is read the way the pump does everything: one
- * request started, and checked on the passes that follow, until the
- * table is in hand. Registering a disk and reclaiming a stick that has gone
- * touch what a process in a system call may be changing, so those two run at
- * a system call's entry or on a pump pass that did not interrupt a system
- * call, whichever comes first; the counts they read are exact there, because
- * kernel code runs on one processor at a time and a system call is not
- * preempted, and a sleeping process has recorded what it holds.
+ * The class driver reports a stick from the USB stack's step, which only
+ * notes it here. The thread `usb-storage` does the rest, since it sleeps for
+ * the sectors of the partition table and for the buffer cache's write lock.
+ * Registering a disk and reclaiming a stick that has gone touch what a
+ * process in a system call may be changing; the counts they read are exact
+ * under the big lock, because a system call is not preempted and a sleeping
+ * process has recorded what it holds.
  *
  * A stick is a disk of the registry, `/dev/diskN`, with `N` the lowest disk
  * number free when it arrives, and its partitions are `/dev/diskNpM`. A
@@ -31,57 +29,42 @@
 
 /**
  * Logical unit `lun` of the stick in the class driver's slot `slot` is up:
- * take a record for it, which the next settling registers. Called from the
- * pump; a unit that finds every record taken is logged and left.
+ * take a record for it and wake `usb-storage` to register it. Called from
+ * the stack's step and never sleeps; a unit that finds every record taken is
+ * logged and left.
  */
 void usbdisk_arrived(int slot, int lun);
 
 /**
  * The stick in the class driver's slot `slot` has gone: mark each record of
  * its units closing and the unit's own device gone, so that every call on a
- * mount of it answers `-EIO` from here on (`vfs_mount_gone`), though the
- * caches are told only at the farewell; or, when it has no record, give the
- * slot back to the class driver at once. Called from the pump.
+ * mount of it answers `-EIO` from here on (`vfs_mount_gone`), and wake
+ * `usb-storage`, which tells the caches; or, when it has no record, give the
+ * slot back to the class driver at once. Called from the stack's step and
+ * never sleeps.
  */
 void usbdisk_left(int slot);
 
 /**
- * One pass of the pump: advance the table being read, and register and
- * reclaim when the pass did not interrupt a system call. It never sleeps; a
- * stick that has gone waits for its farewell (`usbdisk_leaving`).
- */
-void usbdisk_step(void);
-
-/** Whether a stick that has gone waits for its farewell. Under the big
- * lock. */
-int usbdisk_leaving(void);
-
-/**
- * Bid each stick that has gone farewell: hide its nodes, and tell the loop
- * devices and the buffer cache that each of its views has gone, after which
- * it may be reclaimed. Called by the USB thread under the big lock with
- * interrupts on, since the cache's write lock may be waited for.
- */
-void usbdisk_farewell(void);
-
-/**
- * Register and reclaim what is waiting for a process context.
+ * One pass over the sticks: bid farewell to each that has gone, which hides
+ * its nodes and tells the loop devices and the buffer cache, reclaim each
+ * that nothing holds, and register each that has arrived, read its table and
+ * publish it.
  *
- * The system call entry calls it before every dispatch, with interrupts on.
- * It returns at once when there is nothing to do and never sleeps: the
- * reading is the pump's, the farewell the USB thread's, and what is left is
- * bookkeeping. Where that thread does not run, as under the debug shell, it
- * makes the farewell too; no writer runs there to be waited for.
+ * `usb-storage` makes the passes. `usb_init` makes one before the first
+ * thread runs, and the kernel's own shell while the scheduler is off, where
+ * no writer holds a lock to be waited for and a table is read by polling. A
+ * pass that finds another under way does nothing. Under the big lock, with
+ * interrupts on.
+ *
+ * @return how many sticks have gone and are still held, for the caller to
+ *         look again.
  */
-void usbdisk_service(void);
+int usbdisk_service(void);
 
-/** Nonzero when `usbdisk_service` has work, for a system call's entry to
- * take the big lock for it (`syscall_entry_locked`). Any context. */
-int usbdisk_pending(void);
-
-/* What `usbdisk_pending` reads, which the system call entry reads itself
- * so that its choice of the big lock calls nothing. */
-extern volatile int usbdisk_waiting;
+/** Start the thread `usb-storage`, once init has its pid. Does nothing when
+ * it runs. */
+void usbdisk_thread_start(void);
 
 /**
  * How many holds are left on the stick of record `n`: the descriptions open

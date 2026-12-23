@@ -1,11 +1,14 @@
 /*
  * speaker.c: the PC speaker, as speaker.h describes it. The PIT's channel 2
  * makes the frequency, port 0x61's low two bits gate the channel to the
- * speaker, the audio driver's beep generator sounds each tone too, and the
- * tick ends a tone of a given length.
+ * speaker, the audio driver's beep generator sounds each tone too, and a
+ * timer ends a tone of a given length.
  */
-#include "../../idle_timer.h"
+#include "../arch.h"
 #include "portio.h"
+#include "../../hrtimer.h"
+#include "../../proc/smp.h"
+#include "../../rtc.h"
 #include "../../speaker.h"
 #include "../../timer.h"
 #include "../../lib/kerrno.h"
@@ -22,12 +25,18 @@
 
 /* The tone a request began, under speaker_lock. */
 static struct spinlock speaker_lock = SPINLOCK_INIT_NAMED("speaker_lock");
-static volatile int tone_timed;            /* a tone sounds until tone_end */
-static uint32_t tone_end;                  /* the low half of kernel_ticks it ends at */
+static int tone_timed;                     /* a tone sounds until tone_end */
+static int64_t tone_end;                   /* nanoseconds since boot */
 static int sounding;                       /* a tone or a sound has not ended */
 static int (*beep)(uint32_t hz, int tick); /* the beep generator, or NULL */
-static volatile int beep_owed;             /* the tick has yet to stop the generator */
+static int beep_owed;                      /* the timer has yet to stop the generator */
 static struct speaker_counters counters;
+
+static void speaker_event(struct hrtimer *timer);
+
+/* The end of the tone, and the next try to stop a generator that was busy;
+ * started under speaker_lock. */
+static struct hrtimer tone_timer = HRTIMER_INIT(speaker_event);
 
 /** Drive the speaker at `frequency` Hz, through `speaker_on_divisor`. */
 void speaker_on(uint32_t frequency)
@@ -103,8 +112,9 @@ void speaker_tone(uint32_t divisor, uint32_t ms)
         counters.ms = ms;
         if (ms) {
             counters.tones++;
-            tone_end = (uint32_t)kernel_ticks + MS_TO_TICKS(ms);
+            tone_end = rtc_monotonic_ns() + (int64_t)ms * 1000000;
             tone_timed = 1;
+            hrtimer_start_range(&tone_timer, tone_end, TICK_NS);
         } else {
             counters.sounds++;
         }
@@ -119,15 +129,20 @@ void speaker_tone(uint32_t divisor, uint32_t ms)
     spin_unlock_irqrestore(&speaker_lock, flags);
 }
 
-void speaker_tick(void)
+/**
+ * End a tone whose length has passed, and stop the beep generator, which its
+ * driver sends from its own thread or this function sends in a try, and again
+ * a tick later while the generator is busy: the function of `tone_timer`. A
+ * request that came since the timer was started has given its tone another
+ * end, with a start of its own, or has none to end.
+ */
+static void speaker_event(struct hrtimer *timer)
 {
-    if (!tone_timed && !beep_owed) {
-        return;
-    }
-    if (!spin_trylock(&speaker_lock)) {
-        return;
-    }
-    if (tone_timed && (int32_t)((uint32_t)kernel_ticks - tone_end) >= 0) {
+    uint64_t start = arch_cycles();
+    int64_t now = rtc_monotonic_ns();
+    uint32_t flags = spin_lock_irqsave(&speaker_lock);
+
+    if (tone_timed && now >= tone_end) {
         speaker_off();
         tone_timed = 0;
         sounding = 0;
@@ -137,12 +152,14 @@ void speaker_tick(void)
     if (beep_owed) {
         if (beep(0, 1) == -EBUSY) {
             counters.beep_retries++;
+            hrtimer_start(timer, now + TICK_NS);
         } else {
             beep_owed = 0;
             counters.beep_divider = 0;
         }
     }
-    spin_unlock(&speaker_lock);
+    spin_unlock_irqrestore(&speaker_lock, flags);
+    (void)bkl_tick_charge(BKL_TICK_SPEAKER, start);
 }
 
 void speaker_set_beep(int (*fn)(uint32_t hz, int tick))
@@ -160,16 +177,4 @@ void speaker_get_counters(struct speaker_counters *out)
 
     *out = counters;
     spin_unlock_irqrestore(&speaker_lock, flags);
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t speaker_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ, flags = spin_lock_irqsave(&speaker_lock);
-
-    if (tone_timed) {
-        IDLE_TIMER_MIN(wait, tone_end, (uint32_t)kernel_ticks);
-    }
-    spin_unlock_irqrestore(&speaker_lock, flags);
-    return wait;
 }
