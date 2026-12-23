@@ -560,6 +560,19 @@ uint32_t ns_uid_from_kernel(const struct userns *ns, uint32_t id)
     return id + (ns == &tracee_ns ? 1000 : 2000);
 }
 
+/** No exec of the model holds the tracee's mutex. */
+int mutex_lock_interruptible(struct mutex *m)
+{
+    (void)m;
+    return 0;
+}
+
+/** End what `mutex_lock_interruptible` began. */
+void mutex_unlock(struct mutex *m)
+{
+    (void)m;
+}
+
 /** Make `tgid` the tracer of `p`; the model keeps no index. */
 void proc_set_tracer(process_t *p, uint32_t tgid)
 {

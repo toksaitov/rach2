@@ -967,6 +967,7 @@ struct exec_state {
     elf_image_t iimg;          /* the interpreter's */
     fd_table_t *files;         /* the caller's own table (`exec_files`) */
     struct fs_struct *fs_held; /* holds off CLONE_FS (`exec_ids`) */
+    int guarded;               /* holds cred_guard_mutex (`exec_guard`) */
     int path_end;              /* how `path` named a directory by its end */
     char path[VFS_PATH_MAX];
     /* `path` in a path page that keeps the directory a relative path starts
@@ -979,11 +980,38 @@ struct exec_state {
     char shebang_line[EXEC_SHEBANG_MAX + 1];
 };
 
-/** Give back the current process's exec workspace, if it has one: the
- * file held open, the frames of a stack no page directory took, the
- * address space of an image that did not commit, the references to the
- * files the images map, which their regions hold on their own, the
- * storage of a descriptor table it did not install, which holds no
+/**
+ * Keep every tracer and every filter for all threads out of the caller's
+ * process until the exec of `s` commits or fails (`exec_unguard`), as Linux's
+ * `prepare_bprm_creds` does, so that the rights `exec_ids` chooses are right
+ * when the image gets them. A second thread's exec waits here too, and the
+ * SIGKILL of the first (`exec_one_thread`) ends its wait. 0, or -EINTR for a
+ * signal, after which the call starts again with or without a handler.
+ */
+static int32_t exec_guard(struct exec_state *s)
+{
+    if (mutex_lock_interruptible(&current_proc->tg->cred_guard_mutex) != 0) {
+        current_proc->restart_kind = RESTART_NOINTR;
+        return -EINTR;
+    }
+    s->guarded = 1;
+    return 0;
+}
+
+/** End what `exec_guard` began for `s`, if it did. */
+static void exec_unguard(struct exec_state *s)
+{
+    if (s->guarded) {
+        s->guarded = 0;
+        mutex_unlock(&current_proc->tg->cred_guard_mutex);
+    }
+}
+
+/** Give back the current process's exec workspace, if it has one: the hold
+ * on tracers and filters, the file held open, the frames of a stack no page
+ * directory took, the address space of an image that did not commit, the
+ * references to the files the images map, which their regions hold on their
+ * own, the storage of a descriptor table it did not install, which holds no
  * references, the hold on CLONE_FS, the credentials of an image that did not
  * commit, and the workspace itself. */
 static void exec_release(void)
@@ -993,6 +1021,7 @@ static void exec_release(void)
     if (s == NULL) {
         return;
     }
+    exec_unguard(s);
     if (s->fs_held != NULL) {
         uint32_t flags = spin_lock_irqsave(&s->fs_held->lock);
 
@@ -2066,13 +2095,13 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * (`exec_fs_hold`), since each could change the image once it had the new
  * ids: its permitted set is then kept within the caller's, and for a caller
  * without CAP_SETUID in its user namespace, or under no_new_privs, the
- * effective ids are the real ones. No tracer without that capability can
- * attach while the exec runs (`ptrace_attach`), and an exec that applies the
- * bits or grows the set holds off CLONE_FS in the threads that share its
- * directories (`fork_fs`) until its workspace goes, so the choice made here
- * holds until the image is the process's. The caller need not hold the big
- * lock: only this thread changes its credentials, and `exec_gain` takes the
- * lock for the rest.
+ * effective ids are the real ones. The caller has taken `exec_guard`, so that
+ * no tracer can attach and no other thread can set the caller's no_new_privs
+ * while the exec runs, and an exec that applies the bits or grows the set
+ * holds off CLONE_FS in the threads that share its directories (`fork_fs`)
+ * until its workspace goes, so the choice made here holds until the image is
+ * the process's. The caller need not hold the big lock: only this thread
+ * changes its credentials, and `exec_gain` takes the lock for the rest.
  */
 static void exec_ids(struct exec_state *s)
 {
@@ -2503,19 +2532,6 @@ static int32_t exec_one_thread(void)
 }
 
 /**
- * Whether the program of `s` was to gain rights (`exec_gain`) and the caller
- * has no_new_privs since: another thread of the process gave it that with a
- * filter of its own (seccomp(2), SECCOMP_FILTER_FLAG_TSYNC) while the image was
- * built, and the program must not have its rights under such a filter. Asked
- * once `exec_one_thread` has ended the other threads, so that no filter can
- * follow. Linux makes that seccomp wait for the exec, by cred_guard_mutex.
- */
-static int exec_gain_lost(const struct exec_state *s)
-{
-    return s->fs_held != NULL && current_proc->no_new_privs;
-}
-
-/**
  * Set aside for a caller that shares its descriptor table the storage of
  * the table of its own the new image gets, which `exec_files` fills at the
  * commit, so that the allocation fails while the exec can still return.
@@ -2849,18 +2865,22 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
 
 /**
  * Build the image of the program `s` has open in its address space: copy the
- * strings of the call `c`, with `name` for the path when it is not NULL, go on
- * from a `#!` script to its interpreter, choose the ids and the layout, and
- * load it (`exec_build`). The caller need not hold the big lock, since the
- * address space and the stack are the call's alone (`exec_space`); what needs
- * the lock takes it: a file whose type is read under it, the change to a
- * script's interpreter or to the dynamic linker, and the judgement of a program
- * that gains rights (`exec_gain`). 0 or a negative errno.
+ * strings of the call `c`, with `name` for the path when it is not NULL, keep
+ * tracers and filters out (`exec_guard`), go on from a `#!` script to its
+ * interpreter, choose the ids and the layout, and load it (`exec_build`). The
+ * caller need not hold the big lock, since the address space and the stack are
+ * the call's alone (`exec_space`); what needs the lock takes it: a file whose
+ * type is read under it, the change to a script's interpreter or to the dynamic
+ * linker, and the judgement of a program that gains rights (`exec_gain`). 0 or
+ * a negative errno.
  */
 static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
 {
     int32_t rc = exec_copy_args(s, c, name);
 
+    if (rc == 0) {
+        rc = exec_guard(s);
+    }
     if (rc == 0) {
         rc = exec_script(s);
     }
@@ -2933,9 +2953,6 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     if (rc == 0) {
         rc = exec_one_thread();
     }
-    if (rc == 0 && exec_gain_lost(s)) {
-        rc = -EAGAIN;
-    }
     if (rc == 0) {
         rc = exec_files_fit(s);
     }
@@ -2943,6 +2960,7 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         uint32_t tid = current_proc->pid;
 
         exec_commit(params, s);
+        exec_unguard(s);
         ptrace_exec(tid);
     }
     return rc;
