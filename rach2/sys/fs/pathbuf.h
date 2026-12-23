@@ -120,17 +120,20 @@ struct vfs_ref;
  * `root` 0, into `*out`, read under the locks of its record (`task_lock`)
  * and of its `fs_struct`: 0, with a NULL mount for the root of the mount
  * table and for a working directory with a path alone; or -ENOENT for a
- * thread that has none any more. The node is not held: it stays while the
- * caller, which holds the big lock that every change of a directory takes,
- * does not sleep.
+ * thread that has none any more. Nothing is held, and the end of `p` lets
+ * go of both directories without the big lock, so the node is only compared;
+ * the mount stays while the caller, which holds the big lock, does not sleep.
  */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 
-/** Copy the path the root of `p`, any thread, had at its chroot
- * (`vfs_root_name`) into `buf`, of `cap` bytes, read under the same locks: 0,
- * or -ENOENT when none is kept, it does not fit, or the thread has no root
- * any more. */
-int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
+/**
+ * `proc_dir_of` with a hold on the node and a count on the mount, taken under
+ * the two locks, as Linux's get_task_root and get_task_pwd take a reference
+ * to the path (fs/proc/base.c). The caller gives a pair whose mount is not
+ * NULL back with `vfs_desc_close`, and holds the big lock, under which the
+ * types that do not set `reads_unlocked` count their nodes' holds.
+ */
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out);
 
 /** Whether the node `node` of the file system of `mnt` is a process's working
  * directory, or its root when `root`, through any mount of that file system,

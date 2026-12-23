@@ -429,22 +429,23 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
     return fs ? 0 : -ENOENT;
 }
 
-int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
 {
     uint32_t flags = task_lock(p);
     struct fs_struct *fs = p->fs;
-    int rc = -ENOENT;
 
     if (fs) {
         spin_lock(&fs->lock);
-        if (fs->root_name && k_strlen(fs->root_name) < cap) {
-            k_memcpy(buf, fs->root_name, k_strlen(fs->root_name) + 1);
-            rc = 0;
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        if (out->mnt) {
+            vfs_ref_hold(out);
+            vfs_desc_open(out->mnt);
         }
         spin_unlock(&fs->lock);
     }
     task_unlock(p, flags);
-    return rc;
+    return fs ? 0 : -ENOENT;
 }
 
 int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
