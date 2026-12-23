@@ -8473,7 +8473,7 @@
     },
     {
       "case_id": "guest.default.threadscaling",
-      "behavior": "Creating held threads has bounded process-index work per creation; untimed blocked threads add no timer scan work. VMA gap candidates per creation stay bounded. With two runnable threads kept on one processor, ready entries examined stay within eight per selection plus 64 as blocked threads are added.",
+      "behavior": "Creating held threads has bounded process-index work per creation. VMA gap candidates per creation stay bounded. With two runnable threads kept on one processor, ready entries examined stay within eight per selection plus 64 as blocked threads are added.",
       "units": [
         "default",
         "musl/threadscaling"
@@ -8524,17 +8524,17 @@
         },
         {
           "assertion_id": "threads-16",
-          "checks": "all 16 threads are created and joined, within the process work, VMA gap, active timer and ready-list selection bounds",
+          "checks": "all 16 threads are created and joined, within the process work, VMA gap and ready-list selection bounds",
           "source": "program"
         },
         {
           "assertion_id": "threads-64",
-          "checks": "all 64 threads are created and joined, within the process work, VMA gap, active timer and ready-list selection bounds",
+          "checks": "all 64 threads are created and joined, within the process work, VMA gap and ready-list selection bounds",
           "source": "program"
         },
         {
           "assertion_id": "threads-256",
-          "checks": "all 256 threads are created and joined, within the process work, VMA gap, active timer and ready-list selection bounds",
+          "checks": "all 256 threads are created and joined, within the process work, VMA gap and ready-list selection bounds",
           "source": "program"
         }
       ],
@@ -8652,7 +8652,7 @@
       "assertions": [
         {
           "assertion_id": "counters",
-          "checks": "/proc/stat gives tlb_shootdowns, tlb_shootdown_ipis, tlb_shootdown_deferred, timer_passes_late and process_timer_passes",
+          "checks": "/proc/stat gives tlb_shootdowns, tlb_shootdown_ipis, tlb_shootdown_deferred and timer_passes_late",
           "source": "program"
         },
         {

@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 #include "../probe_report.h"
 
@@ -19,12 +18,13 @@ static pthread_cond_t release = PTHREAD_COND_INITIALIZER;
 static unsigned int waiting;
 static int go;
 static int runner_stop;
-static const char *keys[] = {"process_pid_steps", "process_uid_steps",    "process_timer_steps",
-                             "vm_gap_steps",      "process_timer_passes", "scheduler_picks",
-                             "scheduler_steps"};
+/* The work counts read, and the place of each in a reading. */
+enum { PID_STEPS, UID_STEPS, GAP_STEPS, PICKS, PICK_STEPS, NKEYS };
+static const char *keys[NKEYS] = {"process_pid_steps", "process_uid_steps", "vm_gap_steps",
+                                  "scheduler_picks", "scheduler_steps"};
 
-/** Read the seven modulo-2^32 work counts; -1 if any field is absent. */
-static int counts(uint32_t value[7])
+/** Read the work counts, each modulo 2^32; -1 if any field is absent. */
+static int counts(uint32_t value[NKEYS])
 {
     FILE *f = fopen("/proc/stat", "r");
     char line[256], key[80];
@@ -38,7 +38,7 @@ static int counts(uint32_t value[7])
         if (sscanf(line, "%79s %lu", key, &n) != 2) {
             continue;
         }
-        for (i = 0; i < 7; i++) {
+        for (i = 0; i < NKEYS; i++) {
             if (strcmp(key, keys[i]) == 0) {
                 value[i] = (uint32_t)n;
                 found |= 1u << i;
@@ -46,7 +46,7 @@ static int counts(uint32_t value[7])
         }
     }
     fclose(f);
-    return found == 127 ? 0 : -1;
+    return found == (1u << NKEYS) - 1u ? 0 : -1;
 }
 
 /** Announce entry and wait under the mutex until the parent releases all. */
@@ -73,36 +73,6 @@ static void *runner(void *arg)
     return NULL;
 }
 
-/** Sleep through 20 ms of ticks and add the timer entries examined and the
- * timer passes made meanwhile to `steps` and `passes`. Return -1 when the
- * sleep or a count fails, and zero otherwise. */
-static int timer_sample(uint32_t *steps, uint32_t *passes)
-{
-    struct timespec pause = {0, 20000000};
-    uint32_t before[7], after[7];
-    int rc;
-
-    if (counts(before) != 0) {
-        fprintf(stderr, "threadscaling: cannot read the work counts\n");
-        return -1;
-    }
-    do {
-        /* interval: the parent sleeps through 20 ms of ticks */
-        rc = nanosleep(&pause, &pause);
-    } while (rc != 0 && errno == EINTR);
-    if (rc != 0) {
-        fprintf(stderr, "threadscaling: nanosleep: %s\n", strerror(errno));
-        return -1;
-    }
-    if (counts(after) != 0) {
-        fprintf(stderr, "threadscaling: cannot read the work counts\n");
-        return -1;
-    }
-    *steps = after[2] - before[2];
-    *passes = after[4] - before[4];
-    return 0;
-}
-
 /** Count selection work beside n blocked threads with two runnable
  * threads, the caller and a runner, both kept on the caller's processor so
  * that each yield selects: a yield with nothing else ready on its processor
@@ -112,7 +82,7 @@ static int timer_sample(uint32_t *steps, uint32_t *passes)
 static int selections(unsigned int n)
 {
     pthread_t running;
-    uint32_t before[7], after[7];
+    uint32_t before[NKEYS], after[NKEYS];
     cpu_set_t all, one;
     unsigned int i;
     int failed = 0, running_made = 0, rc, cpu = sched_getcpu();
@@ -147,8 +117,8 @@ static int selections(unsigned int n)
             fprintf(stderr, "threadscaling: cannot read the work counts\n");
             failed = 1;
         } else {
-            uint32_t picks = after[5] - before[5];
-            uint32_t steps = after[6] - before[6];
+            uint32_t picks = after[PICKS] - before[PICKS];
+            uint32_t steps = after[PICK_STEPS] - before[PICK_STEPS];
 
             printf("threadscaling: held %u: picks %u entries %u\n", n, picks, steps);
             if (picks < 1024 || (uint64_t)steps > 8u * (uint64_t)picks + 64u) {
@@ -170,26 +140,19 @@ static int selections(unsigned int n)
     return failed ? -1 : 0;
 }
 
-/** Count process, VMA and timer work with n blocked threads, then the
- * selection work beside them (`selections`). The timer entries examined per
- * pass are set beside a sample taken before the threads are made, since
- * every real alarm of the system is on the list each pass walks: the held
- * threads, which have none, may add none of their own. Release and join all
- * created threads on success or failure. Name each failure on stderr. Return
- * -1 when creation, joining or a work bound fails, and zero otherwise. */
+/** Count process and VMA work with n blocked threads, then the selection work
+ * beside them (`selections`). Release and join all created threads on success
+ * or failure. Name each failure on stderr. Return -1 when creation, joining or
+ * a work bound fails, and zero otherwise. */
 static int batch(unsigned int n)
 {
     pthread_t threads[256];
-    uint32_t before[7], after[7];
-    uint32_t base_steps = 0, base_passes = 0, held_steps, held_passes, per_pass;
+    uint32_t before[NKEYS], after[NKEYS], pids, uids, gaps;
     unsigned int made = 0, i;
     int failed = 0, rc;
 
     waiting = 0;
     go = 0;
-    if (timer_sample(&base_steps, &base_passes) != 0) {
-        return -1;
-    }
     if (counts(before) != 0) {
         fprintf(stderr, "threadscaling: cannot read the work counts\n");
         return -1;
@@ -218,27 +181,13 @@ static int batch(unsigned int n)
         fprintf(stderr, "threadscaling: cannot read the work counts\n");
         failed = 1;
     } else {
-        printf("threadscaling: held %u: pid %u uid %u timers %u gaps %u\n", made,
-               (uint32_t)(after[0] - before[0]), (uint32_t)(after[1] - before[1]),
-               (uint32_t)(after[2] - before[2]), (uint32_t)(after[3] - before[3]));
-        if ((uint32_t)(after[0] - before[0]) > 32u * n + 64u ||
-            (uint32_t)(after[1] - before[1]) > 8u * n + 64u ||
-            (uint32_t)(after[3] - before[3]) > 8u * n + 64u) {
+        pids = after[PID_STEPS] - before[PID_STEPS];
+        uids = after[UID_STEPS] - before[UID_STEPS];
+        gaps = after[GAP_STEPS] - before[GAP_STEPS];
+        printf("threadscaling: held %u: pid %u uid %u gaps %u\n", made, pids, uids, gaps);
+        if (pids > 32u * n + 64u || uids > 8u * n + 64u || gaps > 8u * n + 64u) {
             fprintf(stderr, "threadscaling: held %u: process or gap work over the bound\n", n);
             failed = 1;
-        }
-        if (timer_sample(&held_steps, &held_passes) != 0) {
-            failed = 1;
-        } else {
-            /* the sample's entries per pass, rounded up */
-            per_pass =
-                base_passes != 0 ? (base_steps + base_passes - 1u) / base_passes : base_steps;
-            printf("threadscaling: held %u: timer entries %u passes %u, before %u passes %u\n",
-                   made, held_steps, held_passes, base_steps, base_passes);
-            if ((uint64_t)held_steps > ((uint64_t)per_pass + 8u) * ((uint64_t)held_passes + 1u)) {
-                fprintf(stderr, "threadscaling: held %u: timer entries over the bound\n", n);
-                failed = 1;
-            }
         }
         if (selections(n) != 0) {
             failed = 1;

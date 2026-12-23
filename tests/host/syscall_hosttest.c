@@ -306,41 +306,25 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
     return current_proc->wakeup_fired;
 }
 
-/** Set the real-time timer as the kernel does, without a timer list. */
-void proc_alarm_set(process_t *p, uint64_t tick, uint64_t interval)
-{
-    p->alarm_tick = tick;
-    p->alarm_interval = tick != 0 ? interval : 0;
-}
-
-/** Set a fine real timer; process_timer_hosttest checks list membership. */
+/** Set the real-time timer as the kernel does, but start none, which
+ * process_timer_hosttest checks. */
 void proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval)
 {
     uint64_t now = (uint64_t)rtc_monotonic_ns();
     uint64_t top = 0x7FFFFFFFFFFFFFFFull;
 
-    p->alarm_tick = ns == 0 ? 0 : ns > top - now ? top : now + ns;
+    p->alarm_end = ns == 0 ? 0 : ns > top - now ? top : now + ns;
     p->alarm_interval = ns != 0 ? interval : 0;
-    p->alarm_fine = 1;
     p->alarm_due = 0;
 }
 
-/** Read the fine timer, retaining one microsecond until expiry is collected. */
+/** Read the real-time timer, one microsecond from its time to its mark. */
 uint64_t proc_alarm_read_ns(const process_t *p, uint64_t *interval)
 {
     uint64_t now = (uint64_t)rtc_monotonic_ns();
 
     *interval = p->alarm_interval;
-    return p->alarm_due || p->alarm_tick == 0 ? 0
-           : p->alarm_tick > now              ? p->alarm_tick - now
-                                              : 1000;
-}
-
-/** The real-time timer's due tick as the kernel reads it, 0 when it is
- * disarmed or its SIGALRM is marked. */
-uint64_t proc_alarm_due_tick(const process_t *p)
-{
-    return p->alarm_due ? 0 : p->alarm_tick;
+    return p->alarm_due || p->alarm_end == 0 ? 0 : p->alarm_end > now ? p->alarm_end - now : 1000;
 }
 
 /**
@@ -1083,18 +1067,6 @@ void idle_wait_irq_off(void)
     tick();
 }
 
-/**
- * The tick an alarm is due at, as the kernel's `proc_alarm_at` gives it; the
- * timer is armed with interrupts masked, since the tick rearms it.
- */
-uint64_t proc_alarm_at(uint64_t now, uint64_t ticks)
-{
-    uint64_t at = now + ticks;
-
-    CHECK(masked, "the timer is armed with interrupts masked");
-    return at != 0 ? at : 1u;
-}
-
 /** Count a sleep a signal ended early, as the kernel's own counter does. */
 void process_count_sleep_cut_short(void)
 {
@@ -1637,7 +1609,7 @@ static void timer_first_expiry(void)
     struct kernel_itimerval cur;
 
     timer_at(1000);
-    CHECK(set_timer(0, TICKS_US(3), 0, 250000) == 0 && proc.alarm_tick == 1003ull * TICK_NS,
+    CHECK(set_timer(0, TICKS_US(3), 0, 250000) == 0 && proc.alarm_end == 1003ull * TICK_NS,
           "a timer of three ticks expires after exactly three ticks");
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == TICKS_US(3),
@@ -1647,13 +1619,13 @@ static void timer_first_expiry(void)
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == 1,
           "an expiry not yet collected reads as one microsecond");
-    CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_tick == 0, "a value of zero disarms the timer");
+    CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_end == 0, "a value of zero disarms the timer");
 
     timer_at(1200);
     CHECK(set_timer(0, TICKS_US(1) / 2, 0, 0) == 0 &&
-              proc.alarm_tick == 1200ull * TICK_NS + TICK_NS / 2,
+              proc.alarm_end == 1200ull * TICK_NS + TICK_NS / 2,
           "a timer of half a tick keeps its fine expiry");
-    CHECK(set_timer(0, 1, 0, 0) == 0 && proc.alarm_tick == 1200ull * TICK_NS + 1000,
+    CHECK(set_timer(0, 1, 0, 0) == 0 && proc.alarm_end == 1200ull * TICK_NS + 1000,
           "a timer of one microsecond keeps its fine expiry");
     CHECK(set_timer(0, TICKS_US(3), 0, TICKS_US(1) / 2) == 0 &&
               read_timer().interval_usec == TICKS_US(1) / 2,
@@ -1664,7 +1636,7 @@ static void timer_first_expiry(void)
     CHECK(cur.value_sec == 1 && cur.value_usec == 0, "a timer of 1 s reads back as 1 s");
     timer_at(1400);
     CHECK(set_timer(42949673, 0, 0, 0) == 0 &&
-              proc.alarm_tick == 1400ull * TICK_NS + 42949673ull * 1000000000u,
+              proc.alarm_end == 1400ull * TICK_NS + 42949673ull * 1000000000u,
           "a timer of 42949673 s is due whole, past 32 bits of ticks");
 
     timer_at(0x100000001ull);
@@ -1672,7 +1644,7 @@ static void timer_first_expiry(void)
     cur = read_timer();
     CHECK(cur.value_sec == 0x7FFFFFFFL && cur.value_usec == 999999,
           "the longest timer reads back without rounding to ticks");
-    CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_tick == 0, "and a value of zero disarms it");
+    CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_end == 0, "and a value of zero disarms it");
 
     timer_at(900);
     CHECK(set_timer(1, 0, 1, 500000) == 0, "set a timer of 1 s, then every 1.5 s");
@@ -1684,7 +1656,7 @@ static void timer_first_expiry(void)
     CHECK(call_alarm(5) == 1, "alarm replaces the timer and reports its 1 s");
     cur = read_timer();
     CHECK(cur.interval_sec == 0 && cur.interval_usec == 0, "and leaves no interval");
-    CHECK(call_alarm(0) == 5 && proc.alarm_tick == 0, "and alarm(0) disarms it");
+    CHECK(call_alarm(0) == 5 && proc.alarm_end == 0, "and alarm(0) disarms it");
 
     timer_at(1000);
     CHECK(call_alarm(5) == 0, "alarm returns 0 when none was armed");
@@ -1694,7 +1666,7 @@ static void timer_first_expiry(void)
     CHECK(call_alarm(5) == 1, "alarm reports two ticks left as 1, since 0 means none was armed");
     timer_at(1000u + 3u * TICK_HZ / 10u + 5u * TICK_HZ - 2u + 57u * TICK_HZ / 100u);
     CHECK(call_alarm(0) == 4, "alarm reports 4.43 s left as 4");
-    CHECK(proc.alarm_tick == 0, "and alarm(0) leaves none");
+    CHECK(proc.alarm_end == 0, "and alarm(0) leaves none");
     timer_at(2000);
     CHECK(call_alarm(5) == 0, "arm an alarm of 5 s at tick 2000");
     timer_at(2000u + TICK_HZ / 2u);
@@ -1706,18 +1678,17 @@ static void timer_first_expiry(void)
  * `itimer_get_remtime` reads its stopped timer (kernel/time/itimer.c:29-45).
  *
  * A timer of 1 s, then every half second, set at tick 3000 is due at
- * 3000 + TICK_HZ + 1. While the tick has marked its SIGALRM (`alarm_due`)
- * and the due tick still stands, getitimer reads a value of 0 with the
- * interval, and alarm returns 0. Once the post has stopped it, its due tick
- * 0 and its interval kept until the SIGALRM is taken, getitimer reads the
- * same.
+ * 3000 + TICK_HZ. While its SIGALRM is marked (`alarm_due`) and its time still
+ * stands, getitimer reads a value of 0 with the interval, and alarm returns 0.
+ * Once the post has stopped it, its time 0 and its interval kept until the
+ * SIGALRM is taken, getitimer reads the same.
  */
 static void timer_marked(void)
 {
     struct kernel_itimerval cur;
 
     timer_at(3000);
-    CHECK(set_timer(1, 0, 0, 500000) == 0 && proc.alarm_tick == 3000ull * TICK_NS + 1000000000u,
+    CHECK(set_timer(1, 0, 0, 500000) == 0 && proc.alarm_end == 3000ull * TICK_NS + 1000000000u,
           "set a timer of 1 s, then every 0.5 s, at tick 3000");
     timer_at(3000u + TICK_HZ + 1u);
     proc.alarm_due = 1;
@@ -1729,7 +1700,7 @@ static void timer_marked(void)
     proc.alarm_due = 0;
 
     CHECK(set_timer(1, 0, 0, 500000) == 0, "set the timer again");
-    proc.alarm_tick = 0;
+    proc.alarm_end = 0;
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == 0 && cur.interval_sec == 0 &&
               cur.interval_usec == 500000,

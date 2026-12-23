@@ -288,12 +288,10 @@ static void test_preempt(void);
 static void exec_program(int argc, char *argv[]);
 static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uintptr_t sp);
 
-/* The tick count of the last pass over the alarms
- * (`timer_wake_pass`), whichever processor made it; for each processor past
- * the boot one, what its last tick read there, and how many of its ticks since
- * read the same (`timer_pass_late`); and the passes those processors made
- * for a late boot processor, under `clock_pass_lock`. */
-static volatile uint32_t timer_passed;
+/* For each processor past the boot one, the tick count its last tick read and
+ * how many of its ticks since read the same (`timer_pass_late`); and the
+ * passes of the clock those processors' ticks made for a late boot processor,
+ * under `clock_pass_lock`. */
 static uint32_t timer_seen[NR_CPUS];
 static uint32_t timer_unmoved[NR_CPUS];
 static uint32_t timer_passes_late;
@@ -310,7 +308,7 @@ static struct spinlock clock_pass_lock = SPINLOCK_INIT_NAMED("clock_pass");
 static uint32_t boot_ticks_skipped;
 #define BOOT_TICK_SKIPS 4u
 
-static int timer_clock_try(int late);
+static void timer_clock_try(int late);
 
 /**
  * Advance the clocks since boot by the raw ticks the clock says this
@@ -346,21 +344,7 @@ static void timer_clock_pass(void)
     (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
-/** Mark the alarms whose time has come; a second pass at the same tick finds
- * none. They have a lock of their own, and the caller holds no lock, the big
- * lock included, with interrupts off. The interrupt between ticks is
- * programmed once, for the earliest time still to come (`timer_wake_hold`). */
-static void timer_wake_pass(void)
-{
-    uint64_t now = tick_count();
-
-    timer_wake_hold();
-    proc_alarm_pass(now);
-    timer_wake_release();
-    timer_passed = (uint32_t)now;
-}
-
-/** Whether a pass left signals for a holder of the big lock to post: those of
+/** Whether signals wait for a holder of the big lock to post them: those of
  * the interval timers and the accounting, or of the POSIX timers. No lock. */
 static int timer_signals_due(void)
 {
@@ -400,17 +384,14 @@ static void timer_signals_try(void)
 }
 
 /**
- * The pass of an interrupt between ticks: the alarms whose time has come
- * before their tick, with the interrupt programmed once for the earliest time
- * still to come. The clock's pass, which reads the reference counter three
- * times, is made only when a tick may have gone by (`rtc_pass_due`), since
- * between two edges it counts nothing. The wakes take only their own locks, as
- * Linux's hrtimer_interrupt takes only its processor's base lock
- * (kernel/time/hrtimer.c:1849, 1860). The signals of the alarms it marked are
- * posted under the big lock, taken by a try, as the tick takes it
- * (`timer_lock_take`): when another processor holds it, they retry on a
- * one-millisecond event (`timer_signals_try`), so that a holder elsewhere
- * delays no wake and no tick here. Interrupts are off and no lock is held.
+ * The pass of an interrupt between ticks that `timer_wake_at` asked for. The
+ * clock's pass, which reads the reference counter three times, is made only
+ * when a tick may have gone by (`rtc_pass_due`), since between two edges it
+ * counts nothing. The signals that wait are posted under the big lock, taken
+ * by a try, as the tick takes it (`timer_lock_take`): when another processor
+ * holds it, they retry on a one-millisecond event (`timer_signals_try`), so
+ * that a holder elsewhere delays no tick here. Interrupts are off and no lock
+ * is held.
  */
 void timer_hr_pass(void)
 {
@@ -418,11 +399,9 @@ void timer_hr_pass(void)
 
     timer_wake_hold();
     if (rtc_pass_due()) {
-        (void)timer_clock_try(0);
+        timer_clock_try(0);
     }
     t = bkl_tick_charge(BKL_TICK_EVENT_CLOCK, start);
-    timer_wake_pass();
-    t = bkl_tick_charge(BKL_TICK_EVENT_WAKE, t);
     timer_signals_try();
     t = bkl_tick_charge(BKL_TICK_EVENT_SIGNALS, t);
     sched_slice_rearm();
@@ -438,7 +417,7 @@ void timer_hr_pass(void)
 void timer_queue_pass(void)
 {
     if (timer_tick_shared() && rtc_pass_due()) {
-        (void)timer_clock_try(0);
+        timer_clock_try(0);
     }
     if (hrtimer_run() != 0) {
         timer_signals_try();
@@ -447,19 +426,16 @@ void timer_queue_pass(void)
 }
 
 /**
- * Whether this processor, not the boot one, should make the clock's pass and
- * the timer pass: no pass has moved on over two of its ticks, so the boot
- * processor's is late, as when it runs with interrupts off; and a reference
- * keeps the clock, so that any processor may count the tick
- * (`timer_tick_shared`), whose count then comes from the reference and not
- * from this processor's ticks. The count alone does not tell, since a
- * processor's own timers count the tick too and expire no alarm
- * (`timer_queue_pass`). So no alarm waits on one processor's tick.
+ * Whether this processor, not the boot one, should make the clock's pass: the
+ * tick count has not moved on over two of its ticks, so the boot processor's
+ * is late, as when it runs with interrupts off; and a reference keeps the
+ * clock, so that any processor may count the tick (`timer_tick_shared`), whose
+ * count then comes from the reference and not from this processor's ticks.
  */
 static int timer_pass_late(void)
 {
     uint32_t c = arch_cpu_id();
-    uint32_t now = timer_passed;
+    uint32_t now = (uint32_t)kernel_ticks;
 
     if (timer_seen[c] != now) {
         timer_seen[c] = now;
@@ -479,12 +455,12 @@ uint32_t timer_late_passes(void)
 }
 
 /** Make the clock's pass unless another processor is making it, and wake the
- * sleepers of real time if it brought a leap second; 1 when this tick made it.
- * `late` counts a pass made for a late boot processor. */
-static int timer_clock_try(int late)
+ * sleepers of real time if it brought a leap second. `late` counts a pass
+ * made for a late boot processor. */
+static void timer_clock_try(int late)
 {
     if (!spin_trylock(&clock_pass_lock)) {
-        return 0;
+        return;
     }
     if (late) {
         timer_passes_late++;
@@ -492,7 +468,6 @@ static int timer_clock_try(int late)
     timer_clock_pass();
     spin_unlock(&clock_pass_lock);
     proc_clock_look();
-    return 1;
 }
 
 /* The bit of row `row` of `bkl/tick` in a set of rows. */
@@ -833,14 +808,9 @@ void timer_idle_notify(void)
  * again when a thread is selected. */
 void timer_idle_work(void)
 {
-    if (arch_cpu_id() != 0 || !this_cpu()->tick_stopped) {
-        return;
+    if (arch_cpu_id() == 0 && this_cpu()->tick_stopped) {
+        timer_clock_try(0);
     }
-    timer_wake_hold();
-    (void)timer_clock_try(0);
-    timer_wake_pass();
-    timer_signals_try();
-    timer_wake_release();
 }
 
 /**
@@ -857,19 +827,18 @@ void timer_idle_work(void)
  * (`timer_pass_late`), and none makes it while another is in it. Every tick
  * then accounts itself as idle or busy (`sched_account_tick`) and reads the
  * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`),
- * one that came in user mode is a quiescent state of its processor
- * (`rcu_tick`), and the tick that made the clock's pass makes the timer pass,
- * which marks the alarms whose time has come (`timer_wake_pass`). On the boot
- * processor the periodic work that has locks of its own follows
- * (`timer_own_work`): the lag device, the block requests' deadlines and the
- * look for a lost interrupt of a USB controller. A signal the accounting or
- * the timer pass finds due, SIGALRM, SIGVTALRM, SIGPROF or that of a POSIX
- * timer of processor time, is left for a holder of the big lock to post
- * (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since signals are
- * posted under it. The real-time timer is set again only once its SIGALRM is
- * posted; the timers of SIGVTALRM and SIGPROF and the POSIX timers of
- * processor time are set again at the tick, and expirations before the post go
- * into the one signal, a POSIX timer's into its overrun.
+ * and one that came in user mode is a quiescent state of its processor
+ * (`rcu_tick`). On the boot processor the periodic work that has locks of its
+ * own follows (`timer_own_work`): the lag device, the block requests'
+ * deadlines and the look for a lost interrupt of a USB controller. No tick
+ * walks a list of timers: every sleeper, alarm and program's timer of a clock
+ * is in a processor's tree (hrtimer.h). A signal the accounting finds due,
+ * SIGVTALRM, SIGPROF or that of a POSIX timer of processor time, is left for a
+ * holder of the big lock to post (`proc_tick_signal`, `ptimer_fire_later`,
+ * timerfd.c), since signals are posted under it, as is SIGALRM by its timer.
+ * The timers of SIGVTALRM and SIGPROF and the POSIX timers of processor time
+ * are set again at the tick, and expirations before the post go into the one
+ * signal, a POSIX timer's into its overrun.
  *
  * The second part takes the big lock, by a try, only when something waits for
  * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
@@ -911,25 +880,20 @@ static void timer_handler(isr_params_t *params)
 {
     int boot = arch_cpu_id() == 0;
     int nested = this_cpu()->bkl_depth > 0;
-    int passed = 0;
     uint64_t t = arch_cycles(), start;
 
     if (boot) {
-        passed = timer_clock_try(0);
+        timer_clock_try(0);
         t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     sched_account_tick(FRAME_USER(params) != 0, timer_tick_due());
     rcu_tick(FRAME_USER(params) != 0);
     t = bkl_tick_charge(BKL_TICK_ACCOUNT, t);
     if (!boot && timer_pass_late()) {
-        passed = timer_clock_try(1);
+        timer_clock_try(1);
         t = bkl_tick_charge(BKL_TICK_CLOCK, t);
     }
     vclock_watch_cpu();
-    if (passed) {
-        timer_wake_pass();
-        t = bkl_tick_charge(BKL_TICK_WAKE, t);
-    }
     if (boot) {
         t = timer_own_work(t);
     }

@@ -1,9 +1,9 @@
 /**
- * Check the timers of `proc/process.c`: the alarms' pass (`proc_alarm_pass`),
- * the signals of the tick it leaves for a holder of the big lock
- * (`proc_tick_signal`, `proc_tick_signals_post`, `proc_tick_signals_own`),
- * `proc_alarm_set`, `proc_alarm_taken`, `proc_alarm_due_tick` and
- * `proc_alarm_at`; and the timer of each sleeping thread
+ * Check the timers of `proc/process.c`: each process's real-time timer
+ * (`proc_alarm_set_ns`, `proc_alarm_read_ns`, `proc_alarm_taken`,
+ * `proc_alarm_take`) and its function, the signals of the tick it leaves for a
+ * holder of the big lock (`proc_tick_signal`, `proc_tick_signals_post`,
+ * `proc_tick_signals_own`); and the timer of each sleeping thread
  * (`proc_timer_update`), its function, the end of a timed wait
  * (`proc_wait_set`) and a step of real time (`proc_clock_look`).
  *
@@ -20,26 +20,26 @@
  * `signal_post` is a model that counts each signal sent to each process and,
  * unlike the kernel's, does not wake a blocked one; the run queues are a
  * model whose lock counts its takes and whose wake makes a blocked process
- * ready. The threads' timers are compat/hrtimer_host.c's, which run when a
- * row makes a pass.
+ * ready. The timers are compat/hrtimer_host.c's, which run when a row makes a
+ * pass.
  *
  * The list has a blocked process ahead of a running one, each with a timer.
- * At its tick a due timer is marked, not posted: the pass runs without the
- * big lock, and a later pass marks it no second time. The post, under the
- * lock, sends SIGALRM to its process, blocked or running, and stops the
- * timer, which keeps its interval and posts nothing more until a SIGALRM is
- * taken; the take runs it again at the first tick of its interval's grid
- * after then, counted from the tick it was due, an interval of one tick
- * included, and a second take moves nothing. A timer with no interval is
- * left disarmed; a timer not yet due is not marked. A marked or stopped
- * timer reports no due tick, so no time left, as Linux's timer is inactive
- * once it has sent SIGALRM until the signal is taken. A setting made
- * between the mark and the post posts the marked SIGALRM, once, as Linux
- * sends it at expiry. A thread's own return posts its SIGVTALRM and SIGPROF
- * and takes it off the list. The count is 64 bits wide: a timer armed again
- * across 2^32 ticks is due at 2^32, and `proc_alarm_at` gives a tick past 2^32
- * whole. A pass on another processor marks an alarm that is due and arms no
- * event of the processor that owns it.
+ * At its time a timer's function marks SIGALRM and posts nothing, since it
+ * runs without the big lock, and one that comes again marks it no second time.
+ * The post, under the lock, sends SIGALRM to its process, blocked or running,
+ * and stops the timer, which keeps its interval and posts nothing more until a
+ * SIGALRM is taken; the take runs it again at the first time of its interval's
+ * grid after then, counted from the time it was due, and a second take moves
+ * nothing. A timer with no interval is left disarmed; a timer not yet due is
+ * not marked. A marked or stopped timer reports no time left, as Linux's timer
+ * is inactive once it has sent SIGALRM until the signal is taken, and one that
+ * is due and whose function has not run a microsecond. A setting made between
+ * the mark and the post posts the marked SIGALRM, once, as Linux sends it at
+ * expiry. A function that waited while its timer was stopped or set anew marks
+ * nothing and leaves the new time standing. An exec's new leader takes the
+ * timer over, and a SIGALRM marked for the old one is marked for it and for
+ * nobody else. A thread's own return posts its SIGVTALRM and SIGPROF and takes
+ * it off the list.
  *
  * A sleeper is made runnable at its deadline tick and not before, under the
  * run queues' lock, and its timer is not started any more; a blocked process
@@ -94,7 +94,7 @@ static void proc_exchange_pids(struct process *a, struct process *b);
 static int proc_set_ruid(struct process *p, uint32_t uid);
 static uint32_t proc_user_records(const struct process *p);
 static uint32_t proc_work_count(unsigned int index);
-static void proc_alarm_take(struct process *to, const struct process *from);
+static void proc_alarm_take(struct process *to, struct process *from);
 static struct process *get_process_ref(uint32_t pid);
 static void proc_ref_get(struct process *p);
 static void proc_ref_put(struct process *p);
@@ -228,23 +228,13 @@ int sched_wake_time_locked(process_t *p)
     return -1;
 }
 
-/* The model's monotonic clock, in nanoseconds since boot, and the time the
- * interrupt between ticks was last armed for, with how often it was. */
+/* The model's monotonic clock, in nanoseconds since boot. */
 static int64_t clock_ns;
-static int64_t wake_ns;
-static int wake_arms;
 
 /** The model's monotonic clock. */
 int64_t rtc_monotonic_ns(void)
 {
     return clock_ns;
-}
-
-/** Note the time the interrupt between ticks is armed for. */
-void timer_wake_at(int64_t ns)
-{
-    wake_ns = ns;
-    wake_arms++;
 }
 
 /** The time a tick is counted at in the model. */
@@ -298,9 +288,16 @@ void sched_kick_cpus(uint64_t cpus)
     (void)cpus;
 }
 
+/* A process whose timer's function runs once more as its SIGALRM is posted. */
+static process_t *alarm_again;
+
 /** The model of `signal_post`: count each signal, for each process. */
 void signal_post(process_t *target, int signo)
 {
+    if (target == alarm_again) {
+        alarm_again = NULL;
+        alarm_run(&target->alarm_timer);
+    }
     if (signo == SIGALRM && target == &sleeper) {
         sleeper_posts++;
     }
@@ -318,15 +315,43 @@ void signal_post(process_t *target, int signo)
     }
 }
 
-/** A tick at `now`, on the clock too: the threads' timers and the alarms'
- * pass without the big lock, and the post under it. */
-static void tick_at(uint64_t now)
+/** The time of the tick `tick` on the model's clock. */
+#define AT(tick) ((uint64_t)(tick) * TICK_NS)
+
+/** The timers' interrupt of the tick `now`, without the big lock. */
+static void timers_at(uint64_t now)
 {
     kernel_ticks = now;
-    clock_ns = (int64_t)(now * TICK_NS);
+    clock_ns = (int64_t)AT(now);
     (void)hrtimers_pass();
-    proc_alarm_pass(now);
+}
+
+/** The timers of the tick `now`, and the post under the big lock. */
+static void tick_at(uint64_t now)
+{
+    timers_at(now);
     proc_tick_signals_post();
+}
+
+/** Have `p`'s real-time timer due at the tick `tick`, 0 for never, and every
+ * `interval` ticks after its signal is taken. */
+static void alarm_at(process_t *p, uint64_t tick, uint64_t interval)
+{
+    proc_alarm_set_ns(p, tick == 0 ? 0 : AT(tick) - (uint64_t)clock_ns, interval * TICK_NS);
+}
+
+/** What `p`'s real-time timer has left, in nanoseconds. */
+static uint64_t alarm_left(const process_t *p)
+{
+    uint64_t interval;
+
+    return proc_alarm_read_ns(p, &interval);
+}
+
+/** Whether `p`'s real-time timer waits for the time `end`. */
+static int alarm_waits(const process_t *p, uint64_t end)
+{
+    return p->alarm_end == end && p->alarm_timer.queued && p->alarm_timer.expires == (int64_t)end;
 }
 
 /** Have `p` block with the deadline tick `tick` and the time `ns`, each 0 for
@@ -352,7 +377,7 @@ static void unblock(process_t *p)
     proc_timer_update(p);
 }
 
-/** A due real-time timer is marked by the pass and posted by a holder,
+/** A due real-time timer is marked by its function and posted by a holder,
  * which stops it. */
 static void alarm_rows(void)
 {
@@ -361,32 +386,32 @@ static void alarm_rows(void)
     sleeper.state = PROC_BLOCKED;
     sleeper.wakeup_tick = 1200;
     runner.state = PROC_RUNNING;
-    proc_alarm_set(&sleeper, 1004, 10);
-    proc_alarm_set(&runner, 1004, 25);
+    alarm_at(&sleeper, 1004, 10);
+    alarm_at(&runner, 1004, 25);
     tick_at(1003);
-    CHECK(sleeper_posts == 0 && runner_posts == 0 && runner.alarm_tick == 1004 &&
+    CHECK(sleeper_posts == 0 && runner_posts == 0 && alarm_waits(&runner, AT(1004)) &&
               !proc_tick_signals_due(),
           "a timer not yet due is not marked");
-    CHECK(proc_alarm_due_tick(&runner) == 1004, "an armed timer reports its due tick");
-    kernel_ticks = 1004;
-    proc_alarm_pass(1004);
+    CHECK(alarm_left(&runner) == TICK_NS, "an armed timer reports the time left");
+    timers_at(1004);
     CHECK(runner_posts == 0 && sleeper_posts == 0 && runner.alarm_due && sleeper.alarm_due &&
               (runner.tick_sigs & (1u << SIGALRM)) && proc_tick_signals_due(),
           "a due timer is marked for a holder of the big lock, not posted");
-    CHECK(runner.alarm_tick == 1004 && sleeper.alarm_tick == 1004,
-          "and is not armed again before its post");
-    CHECK(proc_alarm_due_tick(&runner) == 0,
+    CHECK(runner.alarm_end == AT(1004) && !runner.alarm_timer.queued,
+          "and is not started again before its post");
+    CHECK(alarm_left(&runner) == 0,
           "a marked timer reports no time left, as Linux's inactive timer does");
-    kernel_ticks = 1005;
-    proc_alarm_pass(1005);
+    clock_ns = (int64_t)AT(1005);
+    alarm_run(&sleeper.alarm_timer);
+    alarm_again = &sleeper;
     proc_tick_signals_post();
     CHECK(runner_posts == 1, "the post sends SIGALRM to a process that is running");
-    CHECK(sleeper_posts == 1, "and to one that is asleep, once though two passes saw it due");
-    CHECK(runner.alarm_tick == 0 && runner.alarm_interval == 25 && runner.alarm_last == 1004 &&
-              sleeper.alarm_tick == 0 && sleeper.alarm_interval == 10 && !runner.alarm_due &&
-              !runner.timer_linked && !proc_tick_signals_due(),
-          "and then stops each, keeping its interval and the tick it was due");
-    CHECK(proc_alarm_due_tick(&runner) == 0,
+    CHECK(sleeper_posts == 1, "and to one that is asleep, once though its function came again");
+    CHECK(runner.alarm_end == 0 && runner.alarm_interval == 25 * TICK_NS &&
+              runner.alarm_last == AT(1004) && sleeper.alarm_end == 0 && !runner.alarm_due &&
+              !proc_tick_signals_due(),
+          "and then stops each, keeping its interval and the time it was due");
+    CHECK(alarm_left(&runner) == 0,
           "a stopped timer reports no time left, as Linux's does until its SIGALRM is taken");
 }
 
@@ -400,38 +425,95 @@ static void alarm_take_rows(void)
           "a stopped timer posts nothing more while its SIGALRM is not taken");
     proc_alarm_taken(&runner);
     proc_alarm_taken(&sleeper);
-    CHECK(runner.alarm_tick == 1054 && sleeper.alarm_tick == 1044 && runner.timer_linked,
-          "a SIGALRM taken runs each again at the first tick of its grid after then");
+    CHECK(alarm_waits(&runner, AT(1054)) && alarm_waits(&sleeper, AT(1044)),
+          "a SIGALRM taken runs each again at the first time of its grid after then");
+    alarm_at(&runner, 1060, 25);
     proc_alarm_taken(&runner);
-    CHECK(runner.alarm_tick == 1054, "and a second taken while it runs moves nothing");
+    CHECK(alarm_waits(&runner, AT(1060)), "and one taken while the timer runs moves nothing");
 
-    proc_alarm_set(&runner, 1100, 0);
-    proc_alarm_set(&sleeper, 0, 0);
+    alarm_at(&runner, 1100, 0);
+    alarm_at(&sleeper, 0, 5);
+    CHECK(sleeper.alarm_end == 0 && sleeper.alarm_interval == 0 && !sleeper.alarm_timer.queued,
+          "a time of zero stops a timer and forgets its interval");
     tick_at(1100);
-    CHECK(runner_posts == 2 && runner.alarm_tick == 0 && !runner.timer_linked,
+    CHECK(runner_posts == 2 && runner.alarm_end == 0 && !runner.alarm_timer.queued,
           "a single alarm posts once and leaves the timer disarmed");
+    proc_alarm_taken(&runner);
     tick_at(1101);
-    CHECK(runner_posts == 2, "and posts nothing after");
+    CHECK(runner_posts == 2 && runner.alarm_end == 0, "and posts nothing after");
 
-    proc_alarm_set(&runner, 1110, 3);
-    kernel_ticks = 1110;
-    proc_alarm_pass(1110);
-    kernel_ticks = 1117;
+    alarm_at(&runner, 1110, 3);
+    timers_at(1110);
+    clock_ns = (int64_t)AT(1117);
     proc_tick_signals_post();
     proc_alarm_taken(&runner);
-    CHECK(runner_posts == 3 && runner.alarm_tick == 1119,
-          "a SIGALRM taken seven ticks late runs the timer at the next tick of its grid");
+    CHECK(runner_posts == 3 && alarm_waits(&runner, AT(1119)),
+          "a SIGALRM taken seven ticks late runs the timer at the next time of its grid");
 
-    proc_alarm_set(&runner, 1130, 5);
-    kernel_ticks = 1130;
-    proc_alarm_pass(1130);
-    proc_alarm_set(&runner, 1150, 0);
-    CHECK(runner_posts == 4 && runner.alarm_tick == 1150 && !runner.tick_sigs &&
-              !runner.tick_post_linked,
+    alarm_at(&runner, 1130, 5);
+    timers_at(1130);
+    alarm_at(&runner, 1150, 0);
+    CHECK(runner_posts == 4 && alarm_waits(&runner, AT(1150)) && !runner.alarm_due &&
+              !runner.tick_sigs && !runner.tick_post_linked,
           "a setting made between the mark and the post posts the marked SIGALRM");
     proc_tick_signals_post();
     CHECK(runner_posts == 4, "and the post sends no second");
-    proc_alarm_set(&runner, 0, 0);
+    tick_at(1150);
+    CHECK(runner_posts == 5, "and the new time brings its own");
+}
+
+/** A function that waited for the lock while its timer was stopped or set
+ * anew takes the timer as it is now. */
+static void alarm_stale_rows(void)
+{
+    runner_posts = 0;
+    alarm_at(&runner, 1160, 0);
+    clock_ns = (int64_t)AT(1160);
+    alarm_at(&runner, 0, 0);
+    alarm_run(&runner.alarm_timer);
+    CHECK(!runner.alarm_due && !proc_tick_signals_due() && !runner.alarm_timer.queued,
+          "a function that comes after the timer is stopped marks nothing");
+    alarm_at(&runner, 1170, 0);
+    alarm_run(&runner.alarm_timer);
+    CHECK(!runner.alarm_due && alarm_waits(&runner, AT(1170)),
+          "and one that comes after a new setting leaves the new time standing");
+    proc_tick_signal(&runner, SIGPROF);
+    timers_at(1170);
+    alarm_at(&runner, 0, 0);
+    CHECK(runner_posts == 1 && runner.tick_sigs == 1u << SIGPROF && runner.tick_post_linked,
+          "a mark taken back leaves the tick's other signals to be posted");
+    proc_tick_signals_post();
+    CHECK(runner_posts == 1 && prof_posts == 1, "which the next holder does");
+    runner_posts = 0;
+    prof_posts = 0;
+}
+
+/** An exec's new leader takes the old one's timer, and a mark with it. */
+static void alarm_leader_rows(void)
+{
+    alarm_at(&runner, 1180, 7);
+    proc_alarm_take(&sleeper, &runner);
+    CHECK(alarm_waits(&sleeper, AT(1180)) && sleeper.alarm_interval == 7 * TICK_NS &&
+              runner.alarm_end == 0 && !runner.alarm_timer.queued,
+          "an exec's new leader has the timer, and the old one none");
+    timers_at(1180);
+    proc_alarm_take(&runner, &sleeper);
+    CHECK(!sleeper.alarm_due && !sleeper.tick_post_linked && !proc_tick_signals_due(),
+          "a SIGALRM marked for the old leader goes from it");
+    sleeper_posts = 0;
+    clock_ns++;
+    (void)hrtimers_pass();
+    proc_tick_signals_post();
+    CHECK(runner_posts == 1 && sleeper_posts == 0 && runner.alarm_last == AT(1180),
+          "and is marked for the new one, at the time it was due");
+    proc_alarm_take(&sleeper, &runner);
+    CHECK(sleeper.alarm_end == 0 && !sleeper.alarm_timer.queued,
+          "a stopped timer goes over stopped");
+    proc_alarm_taken(&sleeper);
+    CHECK(alarm_waits(&sleeper, AT(1187)), "and keeps its grid when the signal is taken");
+    alarm_at(&sleeper, 0, 0);
+    alarm_at(&runner, 0, 0);
+    runner_posts = 0;
 }
 
 /** A thread's own return posts its signals of the CPU timers. */
@@ -479,14 +561,14 @@ static void sleeper_rows(void)
     runner.wakeup_tick = 0;
 
     block_on(&sleeper, 1400, 0);
-    proc_alarm_set(&sleeper, 1400, 1);
-    proc_alarm_set(&runner, 1400, 0);
+    alarm_at(&sleeper, 1400, 1);
+    alarm_at(&runner, 1400, 0);
     tick_at(1400);
-    CHECK(sleeper.state == PROC_READY && sleeper_posts == 2 && runner_posts == 5,
-          "a tick that wakes a sleeper still marks its alarm and a later process's");
+    CHECK(sleeper.state == PROC_READY && sleeper_posts == 1 && runner_posts == 1,
+          "an interrupt that wakes a sleeper still marks its alarm and a later process's");
     proc_alarm_taken(&sleeper);
-    CHECK(sleeper.alarm_tick == 1401, "an interval of one tick runs again at the next tick");
-    proc_alarm_set(&sleeper, 0, 0);
+    CHECK(alarm_waits(&sleeper, AT(1401)), "an interval of one tick runs again a tick later");
+    alarm_at(&sleeper, 0, 0);
 }
 
 /** A thread woken before its deadline has its timer stopped, and a function
@@ -531,23 +613,32 @@ static void stop_rows(void)
     unblock(&sleeper);
 }
 
-/** Timers and sleepers across 2^32 ticks, and `proc_alarm_at`. */
+/** Timers and sleepers across 2^32 ticks, and a time past the clock's last. */
 static void wide_rows(void)
 {
+    uint64_t last = ((uint64_t)1 << 63) - 1u;
+
+    runner_posts = 0;
     block_on(&sleeper, 0x100000005ull, 0);
-    proc_alarm_set(&runner, 0xFFFFFFFEu, 2);
+    alarm_at(&runner, 0xFFFFFFFEu, 2);
     tick_at(0xFFFFFFFEu);
     proc_alarm_taken(&runner);
-    CHECK(runner_posts == 6 && runner.alarm_tick == 0x100000000ull,
-          "a timer armed again across 2^32 ticks is due at 2^32");
+    CHECK(runner_posts == 1 && alarm_waits(&runner, AT(0x100000000ull)),
+          "a timer started again across 2^32 ticks is due at 2^32");
     tick_at(0xFFFFFFFFu);
-    CHECK(runner_posts == 6 && sleeper.state == PROC_BLOCKED,
+    CHECK(runner_posts == 1 && sleeper.state == PROC_BLOCKED,
           "a timer and a sleeper due past 2^32 ticks wait for them");
     tick_at(0x100000005ull);
-    CHECK(runner_posts == 7 && sleeper.state == PROC_READY, "and are served after");
+    CHECK(runner_posts == 2 && sleeper.state == PROC_READY, "and are served after");
 
-    CHECK(proc_alarm_at(1000, 25) == 1025, "an alarm 25 ticks after tick 1000 is due at 1025");
-    CHECK(proc_alarm_at(0xFFFFFFFFu, 1) == 0x100000000ull, "an alarm past 2^32 ticks is due whole");
+    proc_alarm_set_ns(&runner, last, last);
+    CHECK(alarm_waits(&runner, last), "a time past the clock's last is held there");
+    clock_ns = (int64_t)last;
+    (void)hrtimers_pass();
+    proc_tick_signals_post();
+    proc_alarm_taken(&runner);
+    CHECK(alarm_waits(&runner, last), "as is the next of a grid");
+    clock_ns = 0;
 }
 
 /** Many sleepers due at one tick, and an alarm of the same. */
@@ -555,10 +646,10 @@ static void crowd_rows(void)
 {
     int i, woken;
 
-    proc_alarm_set(&runner, 0, 0);
-    follower.state = PROC_RUNNING;
-    proc_alarm_set(&follower, 1600, 0);
     clock_ns = 1599 * (int64_t)TICK_NS;
+    alarm_at(&runner, 0, 0);
+    follower.state = PROC_RUNNING;
+    alarm_at(&follower, 1600, 0);
     for (i = 0; i < 20; i++) {
         block_on(&crowd[i], 1600, 0);
     }
@@ -567,7 +658,7 @@ static void crowd_rows(void)
         woken += crowd[i].state == PROC_READY && !crowd[i].sleep_timed;
     }
     CHECK(woken == 20, "twenty sleepers due at one tick are all woken by it");
-    CHECK(follower_posts == 1 && !follower.timer_linked, "and an alarm of that tick is posted");
+    CHECK(follower_posts == 1 && follower.alarm_end == 0, "and an alarm of that tick is posted");
 }
 
 /** A sleep to a time of real time waits while the clock is not stepped; a step
@@ -738,29 +829,7 @@ static void late_record_rows(void)
     unblock(&sleeper);
 }
 
-/** A pass on another processor marks a due alarm but arms no event of the
- * alarm's own processor. */
-static void event_owner_rows(void)
-{
-    clock_ns = 0;
-    proc_alarm_set_ns(&runner, 10000000, 0);
-    runner.alarm_cpu = 1;
-    wake_arms = 0;
-    clock_ns = 9000000;
-    proc_alarm_pass(kernel_ticks);
-    CHECK(wake_arms == 0 && !runner.alarm_due,
-          "a remote pass does not copy a future event onto this processor");
-    runner.alarm_cpu = 0;
-    proc_alarm_pass(kernel_ticks);
-    CHECK(wake_arms == 1 && wake_ns == 10000000, "the owning processor arms its event again");
-    runner.alarm_cpu = 1;
-    clock_ns = 10000000;
-    proc_alarm_pass(kernel_ticks);
-    CHECK(runner.alarm_due, "a remote processor can still expire the alarm once its time comes");
-    proc_alarm_set(&runner, 0, 0);
-}
-
-/** Fine alarms expire and retain their grid without advancing a coarse tick. */
+/** Timers expire between two ticks and keep their grid; no tick is counted. */
 static void fine_alarm_rows(void)
 {
     uint64_t interval;
@@ -769,61 +838,49 @@ static void fine_alarm_rows(void)
     sleeper.state = PROC_RUNNING;
     clock_ns = 10000000;
     proc_alarm_set_ns(&runner, 500000, 500000);
-    CHECK(runner.alarm_fine && wake_ns == 10500000, "a fine alarm arms its own event");
+    CHECK(alarm_waits(&runner, 10500000), "a timer between two ticks waits for its own time");
     clock_ns = 10200000;
     CHECK(proc_alarm_read_ns(&runner, &interval) == 300000 && interval == 500000,
-          "a fine alarm reports sub-tick time and interval");
+          "and reports the time left and its interval to the nanosecond");
     clock_ns = 10499999;
-    proc_alarm_pass(kernel_ticks);
-    CHECK(!runner.alarm_due && runner_posts == 0, "a fine alarm never expires early");
+    CHECK(hrtimers_pass() == 0 && !runner.alarm_due, "it never expires early");
     clock_ns = 10500000;
     CHECK(proc_alarm_read_ns(&runner, &interval) == 1000,
-          "a callback still pending reports one microsecond as Linux does");
-    proc_alarm_pass(kernel_ticks);
-    CHECK(proc_alarm_read_ns(&runner, &interval) == 0,
-          "an expiry already collected reports zero time left");
+          "a function still to run reports one microsecond as Linux does");
+    (void)hrtimers_pass();
+    CHECK(proc_alarm_read_ns(&runner, &interval) == 0 && interval == 500000,
+          "an expiry already marked reports no time left, and its interval");
     CHECK(runner.alarm_due && kernel_ticks == 0, "its expiry needs no coarse tick");
     proc_tick_signals_post();
-    CHECK(runner_posts == 1 && runner.alarm_tick == 0 && runner.alarm_interval == 500000,
-          "posting stops a fine periodic alarm until its signal is taken");
+    CHECK(runner_posts == 1 && runner.alarm_end == 0 && runner.alarm_interval == 500000,
+          "the post stops a periodic timer until its signal is taken");
     clock_ns = 12200000;
     proc_alarm_taken(&runner);
-    CHECK(runner.alarm_tick == 12500000 && wake_ns == 12500000,
-          "late signal consumption preserves the half-millisecond grid");
-    proc_alarm_take(&sleeper, &runner);
-    CHECK(sleeper.alarm_fine && sleeper.alarm_tick == runner.alarm_tick &&
-              sleeper.alarm_interval == runner.alarm_interval,
-          "exec transfers a fine timer with its units");
-    proc_alarm_set(&runner, 0, 0);
-    proc_alarm_set(&sleeper, 0, 0);
+    CHECK(alarm_waits(&runner, 12500000), "a signal taken late keeps the half-millisecond grid");
+    proc_alarm_set_ns(&runner, 0, 0);
     runner_posts = 0;
     clock_ns = 0;
 }
 
 /** Run every check; 0 when each passes, 1 otherwise. */
-int main(int argc, char **argv)
+int main(void)
 {
     int i;
 
     hrtimer_init(&sleeper.sleep_timer, sleep_timer_run);
     hrtimer_init(&runner.sleep_timer, sleep_timer_run);
     hrtimer_init(&follower.sleep_timer, sleep_timer_run);
+    hrtimer_init(&sleeper.alarm_timer, alarm_run);
+    hrtimer_init(&runner.alarm_timer, alarm_run);
+    hrtimer_init(&follower.alarm_timer, alarm_run);
     for (i = 0; i < 20; i++) {
         hrtimer_init(&crowd[i].sleep_timer, sleep_timer_run);
-    }
-    if (argc == 2 && __builtin_strcmp(argv[1], "--fine-alarm") == 0) {
-        fine_alarm_rows();
-        printf("process-timer-test: fine alarm: %s\n", failures ? "fail" : "pass");
-        return failures != 0;
-    }
-    if (argc == 2 && __builtin_strcmp(argv[1], "--event-owner") == 0) {
-        event_owner_rows();
-        printf("process-timer-test: event owner: %s\n", failures ? "fail" : "pass");
-        return failures != 0;
     }
     fine_alarm_rows();
     alarm_rows();
     alarm_take_rows();
+    alarm_stale_rows();
+    alarm_leader_rows();
     own_rows();
     sleeper_rows();
     stop_rows();
@@ -834,17 +891,9 @@ int main(int argc, char **argv)
     tick_only_rows();
     rearm_rows();
     late_record_rows();
-    event_owner_rows();
     if (failures) {
         return 1;
     }
     printf("process-timer-test: pass: the alarms and the sleepers' timers\n");
     return 0;
-}
-
-/** Whole-tick arming is checked by the timer's model; these rows check the
- * list's expiry. */
-void timer_wake_tick(uint64_t tick)
-{
-    (void)tick;
 }
