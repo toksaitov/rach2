@@ -591,8 +591,9 @@ void fd_install(fd_table_t *table, int fd);
 /** Clear a descriptor's slot and drop its reference to its description,
  * also for a slot reserved and given no type. The object of the descriptor
  * is the caller's to release first. 0, or -1 when the slot is free or `fd`
- * is outside the table. Dropping the last reference closes a description of
- * a mounted file system, which may sleep. */
+ * is outside the table. The calling thread holds the number no more.
+ * Dropping the last reference closes a description of a mounted file system,
+ * which may sleep. */
 int fd_free(fd_table_t *table, int fd);
 
 /** Clear `e`, the entry of descriptor `fd` that the caller marked

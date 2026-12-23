@@ -61,6 +61,7 @@ tests/musl/callsmusl.c: a process's state is looked at again every 10 ms
 tests/musl/callsmusl.c: the process sleeps, so no tick charges it processor time
 tests/musl/capmusl.c: the first thread's state is looked at again every 10 ms
 tests/musl/clockidmusl.c: the sleeps are the calls tested
+tests/musl/closeheldmusl.c: the reader's state is looked at again every ms
 tests/musl/epollmusl.c: a process's state is looked at again every 10 ms
 tests/musl/fifomusl.c: a process's state is looked at again every 10 ms
 tests/musl/ipcmusl.c: the semaphore's waiters are counted again every 10 ms

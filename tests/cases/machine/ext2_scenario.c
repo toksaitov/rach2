@@ -45,6 +45,7 @@ static const struct probe probes[] = {
     {"mapmusl", "/musl/mapmusl"},
     {"inodechurnmusl", "/musl/inodechurnmusl"},
     {"renlockmusl", "/musl/renlockmusl"},
+    {"closeheldmusl", "/musl/closeheldmusl"},
     {"tmpfilemusl", "/musl/tmpfilemusl"},
 };
 
