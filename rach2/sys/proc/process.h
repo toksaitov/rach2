@@ -1020,6 +1020,7 @@ struct process {
     /* What a kernel thread runs after its first switch's tail
      * (`setup_process_stack`). */
     void (*kthread_entry)(void);
+    void *kthread_data; /* what `kthread_create_data` was given for it */
     /* Ready-list links, owned by sched.c; current and idle tasks are absent. */
     struct process *ready_prev, *ready_next;
     int ready_linked;
@@ -2093,6 +2094,10 @@ void setup_process_stack(process_t *proc, void (*entry_point)(void));
  * once (`setup_process_stack`), made ready; NULL when no record or stack
  * can be had. */
 process_t *kthread_create(const char *name, void (*entry)(void));
+
+/** `kthread_create` for a thread that finds `data` in its record's
+ * `kthread_data`, so that one `entry` serves several threads. */
+process_t *kthread_create_data(const char *name, void (*entry)(void), void *data);
 
 /**
  * The records `alloc_process` has given out since boot, each thread a
