@@ -436,7 +436,7 @@ static void proc_end_others(void)
  * group (`tty_disassociate`), so a later session can claim them. The
  * console goes before the process is published as a zombie while the
  * teardown runs with interrupts on;
- * otherwise the timer-IRQ serial drain (tty_console_poll) keeps draining
+ * otherwise the console's interrupt-side drain (sys/tty/tty.c) keeps draining
  * COM1 against the vanishing session, dropping a ^C/^Z and stealing bytes
  * the kernel debug shell should read. shell_reset_input on the init path
  * releases the console again, which changes nothing.

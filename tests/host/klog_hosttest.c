@@ -4,7 +4,7 @@
  *
  * host-deps: rach2/sys/lib/kfmt.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/tick.c
+ * host-deps: rach2/sys/tick.c tests/host/compat/bkltimer_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * klog.c is included rather than linked, so each case can put the ring and the
@@ -256,6 +256,12 @@ void kirq_restore(unsigned int flags)
 
 volatile uint64_t kernel_ticks;
 
+/** The tick the rows set, for the timers. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
 /** Processor 0 holds the big lock: its records are written at once, and
  * another's are kept for later. */
 int smp_serialized(void)
@@ -387,6 +393,7 @@ void console_unlock(uint32_t flags)
 }
 
 #include "../../rach2/sys/klog.c"
+#include "compat/bkltimer_host.h"
 
 /** The other writer's end at a wait's turn, while `relax_frees`. */
 static void relax_turn(void)
@@ -1232,6 +1239,40 @@ void smp_service(void)
  * the ring append and one for the look at the queue, and a read of the ring
  * takes one more.
  */
+/** Let `n` ticks pass, or fewer until the quiet boot ends, and return how
+ * many did. */
+static unsigned quiet_ticks(unsigned n)
+{
+    unsigned i;
+
+    for (i = 0; i < n && klog_quiet(); i++) {
+        kernel_ticks++;
+        (void)bkl_timers_pass();
+    }
+    return i;
+}
+
+/** The quiet boot's timer runs every QUIET_DRAW_MS from its beginning, ends it
+ * after five seconds with nothing to show or at the tick after it is asked to,
+ * and then runs no more. */
+static void quiet_rows(void)
+{
+    reset();
+    klog_quiet_begin();
+    CHECK("the quiet boot starts its timer",
+          bkl_timer_left(&quiet_timer) == MS_TO_TICKS(QUIET_DRAW_MS));
+    CHECK("and ends after 5 seconds of silence", quiet_ticks(60u * TICK_HZ) == 5u * TICK_HZ);
+    CHECK("with its timer", bkl_timer_left(&quiet_timer) < 0);
+    klog_quiet_begin();
+    CHECK("it goes on until it is asked to end", quiet_ticks(TICK_HZ) == TICK_HZ);
+    CHECK("drawing 25 times a second", bkl_timer_left(&quiet_timer) == MS_TO_TICKS(QUIET_DRAW_MS));
+    klog_quiet_ask("Esc");
+    CHECK("and ends at the next tick then", quiet_ticks(TICK_HZ) == 1u && !klog_quiet());
+    (void)bkl_timers_pass();
+    CHECK("and the timer is not started again", bkl_timer_left(&quiet_timer) < 0);
+    kernel_ticks = 0;
+}
+
 int main(void)
 {
     char text[CAP];
@@ -1496,6 +1537,7 @@ int main(void)
     panic_burst_rows();
     bracket_rows();
     progress_rows();
+    quiet_rows();
 
     if (fails == 0) {
         printf("klog_hosttest: PASS\n");

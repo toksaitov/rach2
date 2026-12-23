@@ -12,10 +12,11 @@
  * thread: its next writer, or its echo thread, kconsoled.
  */
 
-#include "../idle_timer.h"
 #include "tty.h"
+#include "../bkltimer.h"
 #include "../proc/tgroup.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../arch/arch.h"
 #include "../mm/usercopy.h"
 #include "../latency.h"
@@ -37,12 +38,18 @@
 /* Most serial bytes drained into the discipline per interrupt-side pump
  * call, so a flood cannot hold interrupts off for an unbounded stretch. The
  * reader's own drain empties the ring, since a reader that parks with bytes
- * still in the ring is woken for them only by the tick. */
+ * still in the ring is woken for them only by the console's timer. */
 #define TTY_PUMP_BUDGET 64
 /* Most bytes of echo held a sink that defers its echo (`echo_kick`) takes
  * in one batch, between two service points: a byte to COM1 waits on the
  * UART's transmitter for 87 microseconds, so a batch runs for some 6 ms. */
 #define TTY_ECHO_BATCH  64
+
+static void console_run(void);
+
+/* What the console has to do that no interrupt of its serial port brings
+ * (`console_next`). */
+static struct bkl_timer console_timer = BKL_TIMER_INIT(console_run, BKL_TICK_CONSOLE);
 
 /* VTIME's unit, a tenth of a second, in milliseconds. */
 #define TTY_VTIME_MS 100u
@@ -204,7 +211,7 @@ int tty_job_check(struct tty *t, int signo)
 }
 
 /**
- * The interrupt-side drain (tty_console_poll) drains the console only while
+ * The interrupt-side drain (console_service) drains the console only while
  * its sid is nonzero, and then delivers a signal to fg_pgid and fg_serial by
  * value, so a torn update (sid already set while fg_pgid is still 0) would
  * send a serial ^C or ^Z to group 0, which drops it. With interrupts off the
@@ -221,6 +228,9 @@ void tty_set_session(struct tty *t, int sid, int pgid, uint64_t serial)
     t->fg_serial = serial;
     kirq_restore(flags);
     pid_nums_set(&t->fg_nums, (uint32_t)pgid);
+    if (t == &console_tty && sid != 0 && serial_data_available()) {
+        bkl_timer_in(&console_timer, 1); /* what was typed for no session */
+    }
 }
 
 void tty_set_foreground(struct tty *t, int pgid, uint64_t serial)
@@ -1368,9 +1378,9 @@ static int console_serial_closed(void)
  * thread (`echo_kick`); a full discipline stops the drain but still takes a
  * signal character from the ring (console_signal_through) and acts on the
  * VSTOP and VSTART behind it (console_lookahead). The readers are woken
- * once, at the end. Interrupts off.
+ * once, at the end. Returns whether the budget ended it. Interrupts off.
  */
-static void console_drain(struct tty *t, int budget)
+static int console_drain(struct tty *t, int budget)
 {
     unsigned int held = n_tty_held(&t->ldisc);
     int n, fed = 0;
@@ -1397,11 +1407,12 @@ static void console_drain(struct tty *t, int budget)
     if (fed) {
         tty_input_wake(t, held);
     }
+    return n == budget;
 }
 
 /**
  * The console's polled input source: drain the serial ring, which the port's
- * interrupt and the tick fill, into the discipline, each byte's echo held
+ * interrupt and timer fill, into the discipline, each byte's echo held
  * for the echo thread, since a wait's predicate calls this and a write to
  * COM1 needs interrupts on.
  *
@@ -1413,24 +1424,24 @@ static void console_pump(struct tty *t)
 {
     reader_drains++;
     if (!console_serial_closed()) {
-        console_drain(t, -1);
+        (void)console_drain(t, -1);
     }
 }
 
 /**
- * The interrupt-side drain, run from tty_console_poll: like console_pump,
+ * The interrupt-side drain, run from console_deliver: like console_pump,
  * but at most TTY_PUMP_BUDGET bytes per call, so a flood cannot hold the
  * interrupt off. Echo runs through console_sink to
  * serial_out, which busy-waits on the UART's transmit-holding register, so
  * the echo of each byte is held and the echo thread woken for it. A serial
- * ^C or ^Z reaches the foreground group at receipt.
+ * ^C or ^Z reaches the foreground group at receipt. Returns whether the budget
+ * ended the drain, so that the next is the timer's; a full discipline takes no
+ * more until a reader, which drains the ring itself, has read.
  */
-static void console_pump_irq(struct tty *t)
+static int console_pump_irq(struct tty *t)
 {
     tick_drains++;
-    if (!console_serial_closed()) {
-        console_drain(t, TTY_PUMP_BUDGET);
-    }
+    return !console_serial_closed() && console_drain(t, TTY_PUMP_BUDGET);
 }
 
 /* The console's echo thread waits here for echo held (`console_echo_kick`)
@@ -1526,12 +1537,12 @@ void tty_console_thread_start(void)
 #endif
 
 static void console_service(void);
+static void console_next(int more);
 
 /** The serial driver's receive notify, run from the port's interrupt with
- * interrupts off once bytes are in the ring. It services the port as the
- * tick does (tty_console_poll), so a parked reader learns of input at once
- * and a session nobody reads for has its bytes moved into the discipline at
- * once; the tick remains for a port whose interrupt is not enabled. */
+ * interrupts off once bytes are in the ring. It services the port, so a parked
+ * reader learns of input at once and a session nobody reads for has its bytes
+ * moved into the discipline at once. */
 static void console_rx_notify(void)
 {
     console_service();
@@ -1551,6 +1562,7 @@ void tty_console_init(void)
     wait_queue_init(&echo_wq);
     serial_set_rx_notify(console_rx_notify);
     blank_init();
+    console_next(0);
 }
 
 void tty_console_counters(struct console_counters *out)
@@ -1572,7 +1584,7 @@ void tty_console_counters(struct console_counters *out)
     kirq_restore(flags);
 }
 
-/* The ticks between two readings of the port by the tick while its receive
+/* The ticks between two readings of the port by the timer while its receive
  * interrupt is enabled and its handler left the line high at its pass
  * limit (`serial_rx_line_high`), a fifth of a second. Linux reads an 8250
  * that has an interrupt from no timer; its backup timer only sends, for a
@@ -1580,47 +1592,23 @@ void tty_console_counters(struct console_counters *out)
  * interrupt is polled every uart_poll_timeout (8250_core.c:207-213). */
 #define CONSOLE_BACKUP_TICKS MS_TO_TICKS(200)
 
-static void console_deliver(void);
+/* The tick count of the next reading of a line left high: whole, so that no
+ * quiet spell wraps it into the future, as Linux's timer arms from the
+ * present. */
+static uint64_t read_at;
 
-static uint64_t read_at; /* next serial backup poll, in kernel ticks */
-
-/**
- * The UART's bytes go to the ring first, so a port whose interrupt is not
- * enabled is still read every tick; while it is enabled, the interrupt
- * takes them, and the tick reads the port, every CONSOLE_BACKUP_TICKS, only
- * while the handler has left the line high at its pass limit: under KVM a
- * reading is a port access that QEMU serves in its own process, which
- * waits for QEMU's main lock, some 200 us and up to 8 ms while a virtio GPU
- * works, with the big lock held. While a session owns the console the
- * ring is then drained here, a budget at a time, whoever waits, with each
- * byte's echo held and the echo thread woken for it (console_pump_irq), so a
- * serial ^C/^Z reaches the foreground group at once and type-ahead waits in
- * the discipline; a reader, writer or poller parked on the console is woken,
- * and drains the rest in its own context (console_pump). With no session
- * the ring is left to the kernel debug shell, which polls it itself and
- * releases the console (tty_set_session 0) whenever it regains control.
- */
-void tty_console_poll(void)
+/** Start the console's timer for what no interrupt brings: the next tick for a
+ * port without a receive interrupt, and for `more` bytes in the ring than one
+ * drain takes; and the next reading of a line left high. */
+static void console_next(int more)
 {
-    /* The tick count of the next reading: whole, so that no quiet spell
-     * wraps it into the future, as Linux's timer arms from the present. */
     uint64_t now = tick_count();
 
-    blank_tick();
-    klog_quiet_tick();
-    if (!serial_rx_irq_on() || (serial_rx_line_high() && now >= read_at)) {
-        read_at = now + CONSOLE_BACKUP_TICKS;
-        serial_rx_service(TTY_PUMP_BUDGET);
+    if (more || !serial_rx_irq_on()) {
+        bkl_timer_in(&console_timer, 1);
+    } else if (serial_rx_line_high()) {
+        bkl_timer_in(&console_timer, read_at > now ? (uint32_t)(read_at - now) : 1u);
     }
-    console_deliver();
-}
-
-/** Service the console's serial port, as `tty_console_poll` describes; the
- * port's interrupt runs this alone, without the blanking's countdown. */
-static void console_service(void)
-{
-    serial_rx_service(TTY_PUMP_BUDGET);
-    console_deliver();
 }
 
 /**
@@ -1631,32 +1619,63 @@ static void console_service(void)
  * remain in the ring, past the budget or with no session, wake the queue,
  * whose readers, writers on stopped output and pollers drain them in their
  * own context (console_pump); with no session the ring is otherwise left to
- * the debug shell. No port access.
+ * the debug shell. No port access. Returns whether the ring holds more than the
+ * budget, which another drain is to take a tick later.
  */
-static void console_deliver(void)
+static int console_deliver(void)
 {
+    int more = 0;
+
     if (!serial_data_available() || console_serial_closed()) {
-        return;
+        return 0;
     }
     if (console_tty.sid != 0) {
-        console_pump_irq(&console_tty);
+        more = console_pump_irq(&console_tty);
     }
     sched_mb(); /* the bytes before the read of the queue (`wq_wait`) */
-    if (serial_data_available() && wq_active(&console_tty.input_wq)) {
+    if (!serial_data_available()) {
+        return 0;
+    }
+    if (wq_active(&console_tty.input_wq)) {
         wq_wake_all(&console_tty.input_wq);
     }
+    return more;
 }
 
-/** Return the serial backup poll's deadline for the stopped idle tick. */
-uint32_t tty_idle_ticks(void)
+/**
+ * Service the console's serial port from its interrupt, or the line that has
+ * its place.
+ *
+ * The UART's bytes go to the ring first, so a port whose interrupt is not
+ * enabled is read by a timer every tick (`console_run`); while it is enabled,
+ * the interrupt takes them, and the timer reads the port, every
+ * CONSOLE_BACKUP_TICKS, only while the handler has left the line high at its
+ * pass limit: under KVM a reading is a port access that QEMU serves in its own
+ * process, which waits for QEMU's main lock, some 200 us and up to 8 ms while a
+ * virtio GPU works, with the big lock held. While a session owns the console
+ * the ring is then drained here, a budget at a time, whoever waits, with each
+ * byte's echo held and the echo thread woken for it (console_pump_irq), so a
+ * serial ^C/^Z reaches the foreground group at once and type-ahead waits in
+ * the discipline; a reader, writer or poller parked on the console is woken,
+ * and drains the rest in its own context (console_pump). With no session
+ * the ring is left to the kernel debug shell, which polls it itself and
+ * releases the console (tty_set_session 0) whenever it regains control.
+ */
+static void console_service(void)
+{
+    serial_rx_service(TTY_PUMP_BUDGET);
+    console_next(console_deliver());
+}
+
+/** The function of `console_timer`: read the port when a reading is due and
+ * drain the ring, as `console_service` describes. */
+static void console_run(void)
 {
     uint64_t now = tick_count();
 
-    if (!serial_rx_irq_on()) {
-        return 1;
+    if (!serial_rx_irq_on() || (serial_rx_line_high() && now >= read_at)) {
+        read_at = now + CONSOLE_BACKUP_TICKS;
+        serial_rx_service(TTY_PUMP_BUDGET);
     }
-    if (serial_rx_line_high()) {
-        return read_at <= now ? 1u : read_at - now < TICK_HZ ? (uint32_t)(read_at - now) : TICK_HZ;
-    }
-    return TICK_HZ;
+    console_next(console_deliver());
 }
