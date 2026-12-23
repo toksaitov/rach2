@@ -155,7 +155,7 @@ int ovl_move(struct ovl_fs *fs, void *from, const char *oldname, void *to, const
     if (rc) {
         return rc;
     }
-    rc = vfs_rename_flags(olddir.mnt, from, oldname, to, newname, flags);
+    rc = vfs_rename_flags(&olddir, oldname, &newdir, newname, flags, &hold);
     vfs_rename_unlock(&hold);
     return rc;
 }

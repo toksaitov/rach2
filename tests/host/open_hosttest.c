@@ -3372,9 +3372,13 @@ int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int miss
 /** Rename in the root directory, as the root does: a destination a holder
  * keeps loses only its name (`krffs_rename_err` asks `fs_node_is_held`),
  * and one that still has its name otherwise is freed. */
-int vfs_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-               const char *newname)
+int vfs_rename(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
+               const char *newname, struct vfs_rename_hold *h)
 {
+    const struct vfs_mount *mnt = opar->mnt;
+    void *olddir = opar->node, *newdir = npar->node;
+
+    check((h != NULL) == (mnt == &fl_mount), "a rename off the root is given its locks");
     if (mnt == &fl_mount) {
         check(fl_holds(olddir) && fl_holds(newdir), "a rename holds both directories' locks");
         return fl_move(olddir, oldname, newdir, newname);
@@ -3394,16 +3398,24 @@ int vfs_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *n
 
 /** No row passes a flag to renameat2: -EINVAL, the answer of a type
  * without `rename_flags`. */
-int vfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-                     const char *newname, uint32_t flags)
+int vfs_rename_flags(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
+                     const char *newname, uint32_t flags, struct vfs_rename_hold *h)
 {
-    (void)mnt;
-    (void)olddir;
+    (void)opar;
     (void)oldname;
-    (void)newdir;
+    (void)npar;
     (void)newname;
     (void)flags;
+    (void)h;
     return -EINVAL;
+}
+
+/** Fail the row: the model has no mount below a directory, so its renames
+ * note none. */
+void vfs_places_renamed(struct vfs_mount *base)
+{
+    (void)base;
+    check(0, "unexpected look for the places a rename moved");
 }
 
 /** No row opens with O_TMPFILE: -EOPNOTSUPP, the answer of a type without
@@ -5780,7 +5792,8 @@ static void fl_mount_on_d(void)
  * `file_locked`: a create the parent's; an unlink and an rmdir the parent's
  * and then the victim's, with the mounts looked for again under both; a
  * rename in one directory that directory's and then both names' nodes by
- * inode number; a rename between two directories the mount's rename lock,
+ * inode number, and once a name is a directory's the mount's rename lock
+ * before them; a rename between two directories the mount's rename lock,
  * then the directory above the other first even when its number is higher,
  * or the lower number first when neither is above, then the nodes, a
  * directory before a file, as a link holds its directory and then its
@@ -5831,8 +5844,9 @@ static void file_locked_orders(void)
     fl_row_begin();
     check(do_rename("/fl/b/d", "/fl/b/w", 0, 0) == -ENOTDIR && fl_nodes[FL_D].parent == FL_B,
           "a directory renamed over a file is ENOTDIR");
-    fl_row_end("M M L5 L30 L12 M M rename U12 U30 U5 ",
-               "a rename locks a directory before a file of a lower number");
+    fl_row_end("M M L5 L30 L12 U12 U30 U5 R L5 L30 L12 M M rename U12 U30 U5 r ",
+               "a rename that finds a directory's name takes the rename lock, then the directory "
+               "before a file of a lower number");
 }
 
 /**
