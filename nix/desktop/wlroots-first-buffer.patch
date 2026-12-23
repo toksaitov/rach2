@@ -1,18 +1,22 @@
-wlroots' own change ee497c4c6999, which 0.20.3 has: an X11 window whose first
-buffer is committed before the window is associated with its surface is mapped
-at the association.
+wlroots' own commit ee497c4c699927dea0b31252ae7cc4e7fe80b425, by Isaac Freund,
+"xwayland/xwm: fix association/map race", which 0.20.3 has; its diff is as it
+is upstream.
 
-Xwayland sends the buffer on the Wayland socket and the message that pairs the
-window with its surface on the window manager's X11 socket, and a compositor
-that finds both readable may take the buffer first. 0.20.2 maps the surface at
-a commit it hears of only after the pairing. No other commit comes, since
-Xwayland waits for the frame callback of the first, which only a mapped
-surface gets, so a window that draws nothing more meanwhile stayed off the
-screen for good, as Steam's sign-in window now and then on a busy machine.
+An X11 window whose first buffer is committed before the window is associated
+with its surface is mapped at the association. Xwayland sends the buffer on the
+Wayland socket and the message that pairs the window with its surface on the
+window manager's X11 socket, and a compositor that finds both readable may take
+the buffer first. 0.20.2 maps the surface at a commit it hears of only after
+the pairing. No other commit comes, since Xwayland waits for the frame callback
+of the first, which only a mapped surface gets, so a window that draws nothing
+more meanwhile stayed off the screen for good, as Steam's sign-in window now
+and then on a busy machine.
 ---
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index 23aa5c1d..7f995c89 100644
 --- a/xwayland/xwm.c
 +++ b/xwayland/xwm.c
-@@ -1237,6 +1237,14 @@
+@@ -1238,6 +1238,14 @@ static void xwayland_surface_associate(struct wlr_xwm *xwm,
  	}
  
  	wl_signal_emit_mutable(&xsurface->events.associate, NULL);

@@ -1,19 +1,22 @@
-wlroots' own change 3ced153d8e7a, which no release has yet, 0.20.3 neither:
-the X11 events that libxcb has already read from the socket are handled in the
-same round of the event loop.
+wlroots' own commit 3ced153d8e7a9a590c37c755f01ce02f380af5b0, by fulalas,
+"xwayland/xwm: fix X11 events stuck in the queue", which no release has yet,
+0.20.3 neither; its diff is as it is upstream.
 
-libxcb reads the socket also while it writes a request or waits for a reply,
-and keeps the events that it meets in a queue of its own, after which the
-socket is no longer readable. wlroots has the event loop check for them at the
-end of each round, by a call of the handler with an empty mask, and the
-handler read events only for WL_EVENT_READABLE. Such an event stayed in the
-queue until the X server sent another, and a window whose request to be mapped
-was there stayed off the screen meanwhile, as that of a client that connects
-while Xwayland starts.
+The X11 events that libxcb has already read from the socket are handled in the
+same round of the event loop. libxcb reads the socket also while it writes a
+request or waits for a reply, and keeps the events that it meets in a queue of
+its own, after which the socket is no longer readable. wlroots has the event
+loop check for them at the end of each round, by a call of the handler with an
+empty mask, and the handler read events only for WL_EVENT_READABLE. Such an
+event stayed in the queue until the X server sent another, and a window whose
+request to be mapped was there stayed off the screen meanwhile, as that of a
+client that connects while Xwayland starts.
 ---
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index f8a88ce5..73c50fcd 100644
 --- a/xwayland/xwm.c
 +++ b/xwayland/xwm.c
-@@ -2022,11 +2022,19 @@
+@@ -2179,11 +2179,19 @@ static void xwm_handle_unhandled_event(struct wlr_xwm *xwm, xcb_generic_event_t
  #endif
  }
  
@@ -36,7 +39,7 @@ while Xwayland starts.
  		count++;
  
  		if (xwm->xwayland->user_event_handler &&
-@@ -2097,10 +2105,12 @@
+@@ -2262,10 +2270,12 @@ static int x11_event_handler(int fd, uint32_t mask, void *data) {
  
  	int count = 0;
  	if (mask & WL_EVENT_READABLE) {
