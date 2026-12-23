@@ -2252,32 +2252,36 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
 /**
  * The big lock for readv or writev of descriptor `fd`, held for the call
  * (`fd_get`): none for a pipe end or a Unix socket, whose operations run
- * without it (`file_ops_lock`), as read and write of one do, and taken for
- * every other
+ * without it (`file_ops_lock`), or for an end of a pseudo-terminal whose mode
+ * has the bit `free`, FD_MODE_READ_FREE or FD_MODE_WRITE_FREE
+ * (`rw_call_lock`), as read and write of one do, and taken for every other
  * descriptor, whose vector paths still need it. Returns whether it was
  * taken, for `file_ops_unlock`.
  */
-static int vec_call_lock(int fd)
+static int vec_call_lock(int fd, uint32_t free)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
 
     if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
         return file_ops_lock(e);
     }
+    if (pty_slave_tty(e) || pty_master_link(e)) {
+        return rw_call_lock(e, free);
+    }
     bkl_enter();
     return 1;
 }
 
 /** writev(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end or a Unix socket
- * (`vec_call_lock`) or a file whose writes run without it
+ * under the big lock unless it is a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`) or a file whose writes run without it
  * (`file_vfs_writes_unlocked`). */
 long sys_writev(isr_params_t *params)
 {
     int fd = (int)SC_ARG(params, 0);
     int big = file_vfs_writes_unlocked(current_proc ? fd_get(current_proc->fds, fd) : NULL)
                   ? 0
-                  : vec_call_lock(fd);
+                  : vec_call_lock(fd, FD_MODE_WRITE_FREE);
     long rc = writev(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -8356,12 +8360,18 @@ static int file_attrs_unlocked(const fd_entry_t *e)
  * does, and of a descriptor whose attributes are words of what it holds,
  * which stay as its making set them or have a lock of their own: a socket,
  * a file of /proc (`procfs_fd_stat_unlocked`) and a device
- * (`devfs_fd_stat_unlocked`). The id of the mount a file of /proc or /dev is
- * on is that of the mount its description holds (`fstat_fill`). Linux's
- * fstat reads the inode of any file under no lock (fs/stat.c, vfs_fstat).
+ * (`devfs_fd_stat_unlocked`). A pseudo-terminal's slave keeps the big lock,
+ * though its operations run without it: its node is looked up in the list of
+ * the pairs, which that lock guards (`pts_node_at`). The id of the mount a
+ * file of /proc or /dev is on is that of the mount its description holds
+ * (`fstat_fill`). Linux's fstat reads the inode of any file under no lock
+ * (fs/stat.c, vfs_fstat).
  */
 static int fstat_unlocked(const fd_entry_t *e)
 {
+    if (e->type == FD_TYPE_PTS) {
+        return 0;
+    }
     return file_attrs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
            e->type == FD_TYPE_UNIX || procfs_fd_stat_unlocked(e) || devfs_fd_stat_unlocked(e);
 }
@@ -10663,6 +10673,8 @@ static uint32_t readv_room(const struct kernel_iovec *iov, uint32_t left)
  * and a pipe (`pipe_readv`) read the vector as one read, as Linux's
  * tcp_recvmsg and pipe_read take an iov_iter: the wait, the end of input
  * and -EAGAIN come first, and a copy that faults leaves its bytes queued.
+ * The master of a pseudo-terminal does too (`pty_master_readv`), as Linux's
+ * tty_read, whose copy that faults loses the bytes it had taken.
  * A tap is one frame scattered across the vector (`tap_readv`), as Linux's
  * tun_chr_read_iter, and /dev/fuse one request (`fuse_device_readv`), as
  * Linux's fuse_dev_read.
@@ -10698,6 +10710,9 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
     }
     if (pipe_is(entry)) {
         return pipe_readv(entry, iov, count);
+    }
+    if (pty_master_link(entry)) {
+        return pty_master_readv(entry, iov, count);
     }
     if (tap_is(entry)) {
         return tap_readv(entry, iov, count);
@@ -10809,12 +10824,12 @@ static long readv(int fd, uintptr_t iov_user, int iovcnt)
 }
 
 /** readv(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end or a Unix socket
- * (`vec_call_lock`). */
+ * under the big lock unless it is a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`). */
 long sys_readv(isr_params_t *params)
 {
     int fd = (int)SC_ARG(params, 0);
-    int big = vec_call_lock(fd);
+    int big = vec_call_lock(fd, FD_MODE_READ_FREE);
     long rc = readv(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);

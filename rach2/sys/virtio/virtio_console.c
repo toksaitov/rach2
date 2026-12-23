@@ -1184,7 +1184,7 @@ static void vcon_resize(struct vcon_port *p)
     if (!t || p->cols == 0 || p->rows == 0) {
         return;
     }
-    ws = t->winsize;
+    tty_winsize_of(t, &ws);
     ws.ws_col = p->cols;
     ws.ws_row = p->rows;
     tty_resize(t, &ws);
