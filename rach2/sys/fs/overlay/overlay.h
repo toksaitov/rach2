@@ -3,9 +3,13 @@
 #ifndef RACH2_OVERLAY_H
 #define RACH2_OVERLAY_H
 
+#include "../../lib/rcu.h"
+#include "../../lib/spinlock.h"
+#include "../../proc/mutex.h"
 #include "../vfs.h"
 
 #define OVL_LAYERS   33
+#define OVL_CHAINS   2048u /* a power of two */
 #define OVL_TEMP_LEN 15
 #define OVL_TYPE     0170000u
 #define OVL_DIR      0040000u
@@ -13,23 +17,53 @@
 #define OVL_LINK     0120000u
 #define OVL_CHR      0020000u
 
+/*
+ * A name of the merged tree and the backing nodes that supply it, from the
+ * first use of the name until nothing holds it, the name cache among the
+ * holders. A path walk reads `fs`, `first` and `real` with no lock, in an RCU
+ * read section or with a hold: a backing node once set stays until the node
+ * goes, and `first` changes once, to 0, after `real[0]` is set.
+ */
 struct ovl_node {
-    struct ovl_node *next;
-    struct ovl_node **prev; /* NULL after its name is removed */
-    struct ovl_node *parent;
-    uint32_t refs;
-    unsigned first; /* first visible backing node, 0 for the upper */
-    void *real[OVL_LAYERS];
-    char name[VFS_NAME_MAX + 1];
+    struct rcu_head rcu; /* first, so that the callback's head is the block */
+    struct ovl_fs *fs;
+    struct ovl_node *next;   /* its chain of `fs->names` */
+    struct ovl_node **prev;  /* the link to it; NULL for the root and once its name is removed */
+    struct ovl_node *parent; /* held; NULL for the root alone */
+    char *name;              /* behind `real`, or a block of its own after a rename */
+    uint32_t hash;           /* of `parent` and `name` */
+    /* Those who use the node, a child in use among them. All together have one
+     * of `refs`, the holds that keep the node in memory; each child has one
+     * too, and each entry of the name cache on a mount that counts its uses
+     * (`fs->counted`), where a hold of the cache is no use. */
+    volatile unsigned int uses;
+    volatile unsigned int refs;
+    volatile unsigned int first; /* first visible backing node, 0 for the upper */
+    unsigned int end;            /* the layers from here on do not merge */
+    void *real[1];               /* a held backing node or NULL for each of `fs->layers`
+                                  * (`ovl_real_set`) */
 };
 
 struct ovl_fs {
+    struct rcu_head rcu;              /* first, for the free after the unmount */
     struct vfs_ref layer[OVL_LAYERS]; /* upper, then lowers in lookup order */
     struct vfs_ref work;
-    struct ovl_node *nodes; /* held names only, excluding the root */
     unsigned layers;
     uint32_t serial;
     int userxattr;
+    /* A layer is on ext2, which stores at the last close of a file what no
+     * store has written, so a name that only the name cache has must not
+     * count as a use of the file (`ovl_real_set`). */
+    int counted;
+    /* Read by whoever asks the layers what a name stands for, written by a
+     * change of it: inside the mount's namespace lock and outside the
+     * layers' locks. */
+    struct rwsem tree;
+    /* Keeps `names`, with each node's `next`, `prev`, `parent`, `name` and
+     * `hash`, and the steps of its `uses` from 0 and to 0. Taken under the
+     * name cache's lock; no lock is taken under it. */
+    struct spinlock lock;
+    struct ovl_node *names[OVL_CHAINS]; /* the names in use, without the root */
 };
 
 struct ovl_file {
@@ -45,20 +79,82 @@ struct ovl_file {
 
 extern const struct vfs_type vfs_overlay_type;
 
-/** Drop one reference to a held overlay node. */
-void ovl_put(struct vfs_mount *mnt, void *node);
+/** Whether `name` is `.` or `..`. */
+int ovl_dots(const char *name);
+
+/** Compare two terminated path components. */
+int ovl_equal(const char *a, const char *b);
+
+/** A node of `fs` for `name` in `parent`, or the root for a NULL `parent`,
+ * held, with no backing node and no place in the table yet; NULL when the heap
+ * has no room. */
+struct ovl_node *ovl_node_new(struct ovl_fs *fs, struct ovl_node *parent, const char *name);
+
+/**
+ * Give the node, which the caller uses, the backing node `real` of layer `i`,
+ * with the caller's hold on it. An inode of ext2 has two of the overlay's
+ * holds: one for as long as the overlay node is in memory, which its last
+ * close passes over (`ext2_kept`), and this one, until the overlay node's last
+ * use ends.
+ */
+void ovl_real_set(struct ovl_node *node, unsigned i, void *real);
+
+/** The node of `name` in `parent` that is in the table, held, or NULL. */
+struct ovl_node *ovl_node_find(struct ovl_node *parent, const char *name);
+
+/** The node `..` of `node` names, held: its parent, or the root itself. */
+struct ovl_node *ovl_node_up(struct ovl_node *node);
+
+/** Put a new node in the table, once its backing nodes are set, unless
+ * another lookup has put one of its name there meanwhile. The node in the
+ * table, which is `node` itself or the other, held for the caller. The caller
+ * has `fs->tree`, under which it asked the layers. */
+struct ovl_node *ovl_node_add(struct ovl_node *node);
 
 /** Forget a name while retaining the node for its existing holders. */
 void ovl_forget(struct ovl_node *node);
 
+/** Give the node in the table the name `name` in `dir`, both held by the
+ * caller. `name`, from the heap, is the node's from now on. */
+void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name);
+
+/** The `hold` of the overlay: one more use of a node that the caller uses or
+ * the name cache holds. */
+void ovl_hold(struct vfs_mount *mnt, void *node);
+
+/** The `put` of the overlay: give back one use, none for NULL. */
+void ovl_put(struct vfs_mount *mnt, void *node);
+
+/** Add the operations that hold, put and name a node to the overlay type. */
+void ovl_node_ops(struct vfs_ops *ops);
+
+/** The name cache has taken a hold on `node`, which its caller holds too, for
+ * an entry, or with `delta` -1 is about to give one back. Called under the
+ * cache's spinlock. */
+void overlay_name_held(void *node, int delta);
+
+/** Whether a `put` of the held `node`, were it the last, would write nothing
+ * to a disk (`ext2_put_writes_nothing`), nor the puts of the directories
+ * above it that go with it. */
+int overlay_put_writes_nothing(const void *node);
+
 /** Look up one visible child, returning a held node on success. */
 int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result);
+
+/** Take what a layer's operations need of their caller, for a type whose
+ * reads do not lock for themselves: the big lock and the layer's namespace
+ * lock. 1 when taken, for `ovl_layer_leave`. */
+int ovl_layer_enter(struct vfs_mount *layer);
+
+/** Give back what `ovl_layer_enter` took. */
+void ovl_layer_leave(struct vfs_mount *layer, int entered);
 
 /** Look up one backing child, returning its held node and stat if requested. */
 int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
               struct vfs_stat *st);
 
-/** Release the reference returned by a backing lookup. */
+/** Release a hold on a backing node, none for NULL. Takes the big lock where
+ * the last hold of a type needs it. */
 void ovl_put_real(struct vfs_mount *layer, void *node);
 
 /** Return whether this stat describes a native whiteout. */

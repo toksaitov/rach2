@@ -243,7 +243,7 @@ struct ext2_node {
     /* Keeps `names`, `kept`, `name_made`, `state`, `load_error` and `ending`,
      * and the step in which `refs` reaches 0 or leaves it, as Linux's
      * `i_lock` keeps `i_state` and the last count. Taken under
-     * `em->table_lock`, the name cache's lock and an overlay's. */
+     * `em->table_lock` and the name cache's lock. */
     struct spinlock state_lock;
     uint32_t ino;
     uint32_t mode;

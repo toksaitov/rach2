@@ -36,6 +36,7 @@
 #include "lock.h"
 #include "pathbuf.h"
 #include "nsfs.h"
+#include "overlay/overlay.h"
 #include "procfs.h"
 #include "synthfs.h"
 #include "synthopt.h"
@@ -821,13 +822,18 @@ void vfs_leave(struct vfs_mount *mnt)
 
 /* The namespace lock. */
 
-/* The record of every mount's namespace lock (sleeplock.h). */
+/* The records of the mounts' namespace locks (sleeplock.h): an overlay's, which
+ * is taken before those of its layers and is a layer of none, and any
+ * other's. */
+static struct sleep_lock_record overlay_lock_record = SLEEP_LOCK_RECORD("overlay mount");
 static struct sleep_lock_record mount_lock_record = SLEEP_LOCK_RECORD("mount");
 
-/** Make the namespace and rename locks of `m` free ones. */
+/** Make the namespace and rename locks of `m`, whose type is set, free ones. */
 static void mount_lock_init(struct vfs_mount *m)
 {
-    sleep_lock_init(&m->ns, &mount_lock_record, SLEEP_LOCK_NS);
+    int overlay = m->type == &vfs_overlay_type;
+
+    sleep_lock_init(&m->ns, overlay ? &overlay_lock_record : &mount_lock_record, SLEEP_LOCK_NS);
     rwsem_init(&m->name_walk, "name_walk");
     vfs_rename_lock_init(m);
 }
@@ -6684,7 +6690,8 @@ int vfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     names_begin(mnt, 1, WALK_COUNTED);
     rc = mnt->type->ops->link(mount_base(mnt), dir, name, node);
     names_begin(mnt, 0, WALK_COUNTED);
-    name_left(mnt, dir, name, node, rc == 0);
+    /* only a type that locks its files has one node for all names of a file */
+    name_left(mnt, dir, name, node, rc == 0 && vfs_file_locked(mnt));
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0 && inotify_watches && watched_node(mnt, node, &st) == 0) {
