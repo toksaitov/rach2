@@ -5247,17 +5247,43 @@ static void sig_discard(process_t *target, uint64_t bits)
     ptimer_discard(target->tg, bits);
 }
 
+/** Tell the parent of the process `tg` of a stop or a continue, `code`, with
+ * a SIGCHLD whose si_status is `status` and whose ids are those the parent's
+ * namespaces see, and wake the parent's waits. Under `sig_lock`, in one hold
+ * with the change of the stop, so that the parent hears of a stop and of the
+ * continue after it in their order. */
+static void sig_tell_parent(const struct tgroup *tg, int32_t code, int32_t status)
+{
+    const process_t *leader = tg->leader;
+    struct k_siginfo child;
+    process_t *parent;
+
+    rcu_read_lock();
+    parent = get_process(leader->parent_pid);
+    if (parent) {
+        k_memset(&child, 0, sizeof(child));
+        child.code = code;
+        child.pid = pid_seen_by(parent, leader->pid);
+        child.uid = ns_uid_from_kernel(proc_userns(parent), proc_ruid(leader));
+        child.status = status;
+        signal_post_info(parent, SIGCHLD, &child);
+        wq_wake_all(&parent->tg->chld);
+    }
+    rcu_read_unlock();
+}
+
 /**
  * What a signal to the process of `target` does before any thread takes it,
- * with interrupts off. SIGCONT cancels the pending stops and ends a stop in
- * effect: every stopped thread runs again, and the parent learns of it from
- * wait4(WCONTINUED) and a SIGCHLD. Every SIGCONT, with a stop in effect or
- * not, requests a new PTRACE_EVENT_STOP of each seized thread and lets one
- * out of PTRACE_LISTEN (`ptrace_group_change`), as Linux 6.12.115's
- * prepare_signal calls ptrace_trap_notify for each (kernel/signal.c:
- * 902-967). SIGKILL makes a stopped thread runnable, so it can take its
- * lethal default. A stop signal cancels a pending SIGCONT. Every other
- * signal stays pending while the process is stopped.
+ * with interrupts off. SIGCONT cancels the pending stops, and those whose
+ * signal a thread has taken and not yet acted on (`stop_due`), and ends a
+ * stop in effect: every stopped thread runs again, and the parent learns of
+ * it from wait4(WCONTINUED) and a SIGCHLD. Every SIGCONT, with a stop in
+ * effect or not, requests a new PTRACE_EVENT_STOP of each seized thread and
+ * lets one out of PTRACE_LISTEN (`ptrace_group_change`), as Linux
+ * 6.12.115's prepare_signal calls ptrace_trap_notify for each
+ * (kernel/signal.c:902-967). SIGKILL makes a stopped thread runnable, so it
+ * can take its lethal default. A stop signal cancels a pending SIGCONT.
+ * Every other signal stays pending while the process is stopped.
  */
 static void sig_job_control(process_t *target, int signo)
 {
@@ -5266,10 +5292,11 @@ static void sig_job_control(process_t *target, int signo)
 
     if (signo == SIGCONT) {
         sig_discard(target, SIG_STOPS);
+        tgroup_for_each(t, tg)
+        {
+            t->stop_due = 0;
+        }
         if (tg->stop) {
-            struct k_siginfo child;
-            process_t *parent;
-
             tg->stop = 0;
             tgroup_for_each(t, tg)
             {
@@ -5279,18 +5306,7 @@ static void sig_job_control(process_t *target, int signo)
                 }
             }
             tg->leader->jc_status = 0xffff; /* WIFCONTINUED */
-            rcu_read_lock();
-            parent = get_process(tg->leader->parent_pid);
-            if (parent) {
-                k_memset(&child, 0, sizeof(child));
-                child.code = CLD_CONTINUED;
-                child.pid = tg->leader->pid;
-                child.uid = proc_ruid(tg->leader);
-                child.status = SIGCONT;
-                signal_post_info(parent, SIGCHLD, &child);
-                wq_wake_all(&parent->tg->chld);
-            }
-            rcu_read_unlock();
+            sig_tell_parent(tg, CLD_CONTINUED, SIGCONT);
         }
         ptrace_group_change(tg);
     } else if (signo == SIGKILL) {
@@ -7038,14 +7054,15 @@ static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
  * The real init (PID 1) is unstoppable, like Unix init: stopping
  * it would freeze the system with no reaper and no way back, so a
  * job-control stop aimed at it is dropped. The stop is made under
- * `sig_lock`, and not once the process's end has begun, which a fatal
- * signal's post without the big lock may begin meanwhile, as Linux's
- * do_signal_stop tests SIGNAL_GROUP_EXIT under siglock.
+ * `sig_lock`, in one hold with the notice to the parent, and not once a
+ * SIGCONT has come since the thread took the signal (`stop_due`), nor once
+ * the process's end or another thread's execve has begun, as Linux 6.18.67's
+ * do_signal_stop tests JOBCTL_STOP_DEQUEUED, SIGNAL_GROUP_EXIT and
+ * group_exec_task under siglock (kernel/signal.c:2649-2651).
  */
 static void sig_group_stop(int signo)
 {
     struct tgroup *tg = current_proc->tg;
-    process_t *parent;
     process_t *t;
     uint32_t flags;
 
@@ -7053,7 +7070,7 @@ static void sig_group_stop(int signo)
         return;
     }
     flags = sig_irq_save();
-    if (tg->stop || tg->exiting) {
+    if (!current_proc->stop_due || tg->stop || tg->exiting || tg->exec_task != NULL) {
         sig_irq_restore(flags);
         return;
     }
@@ -7068,21 +7085,8 @@ static void sig_group_stop(int signo)
     }
     tg->leader->jc_status = (uint32_t)(((signo & 0xff) << 8) | 0x7f);
     ptrace_group_change(tg);
+    sig_tell_parent(tg, CLD_STOPPED, signo);
     sig_irq_restore(flags);
-    rcu_read_lock();
-    parent = get_process(tg->leader->parent_pid);
-    if (parent) {
-        struct k_siginfo child;
-
-        k_memset(&child, 0, sizeof(child));
-        child.code = CLD_STOPPED;
-        child.pid = tg->leader->pid;
-        child.uid = proc_ruid(tg->leader);
-        child.status = signo;
-        signal_post_info(parent, SIGCHLD, &child);
-        wq_wake_all(&parent->tg->chld);
-    }
-    rcu_read_unlock();
 }
 
 /**
@@ -7128,7 +7132,11 @@ static void sig_park(void)
  * the signal. A SIGALRM taken from the process's runs its stopped periodic
  * real-time timer again (`proc_alarm_taken`), as Linux 6.12.115's
  * `dequeue_signal` restarts it from the shared pending set
- * (kernel/signal.c:654-662).
+ * (kernel/signal.c:654-662). A signal taken leaves the thread's stop due
+ * (`stop_due`) until a SIGCONT comes, whichever signal it is, since a tracer
+ * may put a stop signal in its place, as Linux 6.18.67 sets
+ * JOBCTL_STOP_DEQUEUED for a stop signal in dequeue_signal and for any in
+ * ptrace_signal (kernel/signal.c:680, 2829).
  */
 static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
 {
@@ -7152,6 +7160,7 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
             proc_alarm_taken(current_proc->tg->leader);
         }
     }
+    current_proc->stop_due = 1;
     sig_recalc();
     ptimer_rearm(current_proc->tg, signo, info);
     info->timer_gen = 0;
@@ -7170,11 +7179,11 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
  */
 static int group_stop_taken(void)
 {
-    if (!current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
+    if (!*(volatile uint32_t *)&current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
         current_proc->stop_seen) {
         return 0;
     }
-    if (!ptrace_group_stop((int)current_proc->tg->stop)) {
+    if (!ptrace_group_stop()) {
         sig_park();
     }
     return 1;
