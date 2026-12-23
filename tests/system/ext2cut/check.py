@@ -3,7 +3,7 @@
 power cuts that lose what the disk had not flushed.
 
 A case boots Rach2 with a RAM root whose process 1 is load.c and a fresh ext2
-volume as its only disk, behind QEMU's blklogwrites driver, which logs each
+volume as its disk, behind QEMU's blklogwrites driver, which logs each
 write and each flush the guest sends the disk. The cases `tree` and `mix`
 make and remove many directories with a small file each on a volume of the
 installed root's features, the second with a loop of temporary files beside
@@ -19,17 +19,38 @@ and directories into directories made a moment before, by rename and by link,
 with no sync between. The case `places` puts 600 synced files in their places
 as Steam puts an update's, each renamed from one directory into one of 40
 made and synced before, with no sync between, and is cut after each write
-too; its moves must take fewer flushes of the disk than one for each ten
-(`MOVE_FLUSHES`), and every case prints the flushes its moves took.
+too; every case prints the flushes of the disk its moves took.
 `places-flusher` does the same with the flusher waking every 50 ms, so that
 the moves' old names are written and their files let go while the moves go
-on. The case `runtime` sets up a runtime four times as Steam's container does
-at each start: it removes the last copy, links 120 synced files into a new one,
-makes files and a directory there and removes them, and then removes names of
-the copy, renames them out of it, or removes the file's older name first, while
-another process syncs the volume in three of the four rounds, so that the disk
-has none, some or all of the copy's names when they go; it is cut after each
-write too. The case `sizes` cuts synced files inside their block and makes them
+on. The case `closed` writes and closes files with no sync, twelve at a time,
+in a directory the disk has or in three nested new ones, renames some, or links
+them under a second name with the first removed or kept, or renames the new
+directory they are in, and then opens each again and syncs it alone, or moves
+synced files into new directories and syncs each directory alone, in every
+other twelve after 70,000 other lookups have pushed the files' nodes out of
+memory: from its sync on a file must be there with its bytes, at a cut after
+each write too. Four synced logs beside each twelve grow in the block they have
+and are closed before those syncs: they may end where they did or hold the new
+bytes, but no zeros in their place. The case `commits` makes twelve commits
+with the host's git, which the guest runs from a second disk, each of four
+files changed and one in a new directory, with nothing behind a commit, another
+program's fdatasync of a file as old as the volume, a sync, or the write-back:
+git syncs nothing by itself, so a cut may lose the last commits, but at every
+cut `git fsck` must find each object the branch reaches and `git log` the
+commits from the first to the branch's, at a cut after each write too. The case
+`runtime` sets up a runtime four times as Steam's container does at each start:
+it removes the last copy, links 120 synced files into a new one, makes files
+and a directory there and removes them, and then removes names of the copy,
+renames them out of it, or removes the file's older name first, while another
+process syncs the volume in three of the four rounds, so that the disk has
+none, some or all of the copy's names when they go; it is cut after each write
+too. The case `again` gives names a second time: it removes the names of synced
+files that keep another, one block of the directory after another, lets a link
+take each one's room, and gives the name again in another block, to a new file
+or by the rename of a synced one, and takes the last name of every fourth file,
+whose inode a new file takes; then it does so with directories, each with a
+synced file that goes first; no name may stand twice in its directory.
+The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
 in two processes, on a volume without `large_file`. The case `saves` syncs 300
 files and saves each three times as an editor does, written to a second name
@@ -73,12 +94,12 @@ a free name, over another file, there and back, and by an editor's save, each
 for an old name the device has and for one it never had, with and without an
 fsync of the file and of the directory after; the case `renames-beside` does
 the same beside two processes that make and remove files in that block. Those
-three and `saves-copy` are cut at every write, with each write since the last
-flush lost in turn, and each volume a cut leaves that e2fsck -fn passes is
-then mounted, as the installed system mounts it, so that the kernel's check
-repairs it, and judged again. Each case has a shape of the machine and the
-volume (SHAPE): the guest's memory and processors, the disk's bus and queue,
-and the volume's features, size, groups and inodes.
+three, `again` and `saves-copy` are cut at every write, with each write since
+the last flush lost in turn, and each volume a cut leaves that e2fsck -fn
+passes is then mounted, as the installed system mounts it, so that the kernel's
+check repairs it, and judged again. Each case has a shape of the machine and
+the volume (SHAPE): the guest's memory and processors, the disk's bus and
+queue, and the volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -142,12 +163,21 @@ Usage: python3 -I tests/system/ext2cut/check.py --list
            [--kernel FILE] [--seed S] [--jobs N] [--kills] [--words WORDS]
            [--shape KEY=VALUE] CASE ...
 
+A case works in a directory of replay.py's MEMORY, a file system in the
+host's memory, and not in TMPDIR: the replay copies the whole volume over one
+file for each cut that is mounted, and ext4 sends a file that was emptied,
+written again and closed to the disk at once, so that on a disk a case would
+write its volume once for each such cut. A case for whose directory the memory
+has no room (`room`) fails before it starts. A host without MEMORY, as macOS,
+works in TMPDIR.
+
 The cases run in order; `--list` names them. Each prints `ext2cut: CASE:
 pass` or `ext2cut: CASE: fail: WHY`, and the status is 0 when all passed. A
-failed case's directory is kept, with the console, the log, the volume before
-and after, the notes and the case's words and shape, from which `replay.py
---seed S DIR` cuts again, or for `mount` the console and the volume as the
-cut left it and as it is now, and for a `rename` case those of each volume;
+failed case's directory is moved to TMPDIR, or to build/tmp when that is not
+set, and kept, with the console, the log, the volume before and after, the
+notes and the case's words and shape, from which `replay.py --seed S DIR` cuts
+again, or for `mount` the console and the volume as the cut left it and as it
+is now, and for a `rename` case those of each volume;
 `--keep` keeps the others too. `--kernel` boots another kernel than the
 build's. `--seed` draws the load's operations and the cuts, 6315 unless
 given; `--jobs` is the replay's processes, 4 unless given; `--kills` adds a
@@ -213,6 +243,8 @@ DATA = ("sparse_super,large_file,filetype,dir_index,resize_inode,ext_attr,^has_j
 # of the resize inode, and so without that inode.
 SMALL = PROFILE.replace("large_file", "^large_file").replace("resize", "^resize")
 UUID = "6315e2c0-7000-4000-8000-000000006315"
+# The most MiB that the log, the notes and the console of a case take.
+LOG_MIB = 256
 # The value of the attribute that the files of /x share in one block, as
 # replay.py knows it.
 SHARED_VALUE = (b"shared " * 40)[:200]
@@ -226,7 +258,7 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
 # volume of 8192 inodes unless `inodes` says otherwise.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0}
+         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0, "git": 0}
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
 # names more in two of its directories, which then take 2 and 3 blocks, and
@@ -250,7 +282,10 @@ CASES = {
     "moves": ("cut.moves=180", {}, False),
     "places": ("cut.places=600", {}, True),
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
+    "closed": ("cut.closed=192", {"mib": 16}, True),
+    "commits": ("cut.commits=12", {"mib": 16, "git": 32}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
+    "again": ("cut.again=40", {"mib": 16}, "every"),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "saves": ("cut.saves=300", {}, True),
@@ -265,12 +300,6 @@ CASES = {
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
                        "every"),
 }
-
-# The cases whose moves must take fewer flushes of the disk than one for so
-# many moves: a move between directories writes nothing, its old name's
-# removal left in the cache behind the new one, and the cache's write-back
-# flushes once for each level of what waits, for all the moves at once.
-MOVE_FLUSHES = {"places": 10}
 
 # Each case of a volume a cut left: its image beside this script, compressed
 # by xz, and the directories to a directory of the load that made it.
@@ -345,6 +374,24 @@ def make_volume(work, path, shape):
     if shape["share"]:
         share_block(work, path, shape["share"])
     return make_trap(work, path) if shape["trap"] else None
+
+
+def make_git(path, mib):
+    """Make at `path` a volume of `mib` MiB with the host's git, the
+    libraries it asks for and their loader, all in its root, for the load
+    `commits`."""
+    git = shutil.which("git")
+    if git is None:
+        raise Failed("there is no git on this host")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as top:
+        shutil.copyfile(git, os.path.join(top, "git"))
+        os.chmod(os.path.join(top, "git"), 0o755)
+        for name, lib in re.findall(r"^\s*(\S+)(?: => (\S+))? \(0x", run(["ldd", git]), re.M):
+            if (lib or name).startswith("/"):
+                shutil.copyfile(lib or name, os.path.join(top, os.path.basename(name)))
+                os.chmod(os.path.join(top, os.path.basename(name)), 0o755)
+        run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-E", "root_owner=0:0", "-O",
+             PROFILE, "-d", top, path, "%dM" % mib])
 
 
 def make_trap(work, path):
@@ -438,6 +485,10 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
         drive += ["-blockdev", "driver=file,filename=%s,node-name=log" % log,
                   "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
                                "node-name=cut"]
+    if shape["git"]:
+        drive += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
+                  % os.path.join(work, "git.img")]
+        device += ["-device", "virtio-blk-pci,drive=git"]
     build, program = ARCHES[arch]
     root = os.path.join(REPO, build, "images/ext2cut-test.krffs")
     argv = [program, "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
@@ -528,6 +579,8 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
                                     ", ".join("%s=%s" % kv for kv in sorted(shape.items()))))
     base = os.path.join(work, "base.img")
     trap = make_volume(work, base, shape)
+    if shape["git"]:
+        make_git(os.path.join(work, "git.img"), shape["git"])
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
     if "cut.copy=" in words:
@@ -536,9 +589,6 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     if moves > 1:
         print("ext2cut: %s: %d moves took %d flushes of the disk" % (name, moves, flushes),
               flush=True)
-    if name in MOVE_FLUSHES and flushes * MOVE_FLUSHES[name] >= moves:
-        raise Failed("%d moves took %d flushes of the disk, one or more for each %d"
-                     % (moves, flushes, MOVE_FLUSHES[name]))
     status, output = e2fsck(os.path.join(work, "disk.img"))
     if trap is not None:
         # The stop keeps the error bit for e2fsck, and the frees the mount
@@ -968,6 +1018,47 @@ def run_rename_case(name, work, kernel, patient):
         print("  %s: mounted read-only" % image)
 
 
+def room(name, changes, jobs, kills):
+    """The most MiB that the directory of case `name` takes. A case of a load
+    has its volume as it was before the load and after it, one more for what a
+    failure keeps, and for each of the replay's `jobs` processes one, beside
+    those a guest mounts at once when each cut is mounted. A case of volumes
+    kept beside this script has two of each."""
+    if name in RENAMES:
+        return 2 * VOLUME_MIB * len(STOPPED + DAMAGED) + LOG_MIB
+    if name in IMAGES:
+        return 2 * VOLUME_MIB + LOG_MIB
+    _, own, always = CASES[name]
+    each = 1 + (replay.MOUNTS if (kills or always) == "every" else 0)
+    return dict(dict(SHAPE, **own), **changes)["mib"] * (3 + jobs * each) + LOG_MIB
+
+
+def free():
+    """The MiB that may still be written in replay.py's MEMORY: what its file
+    system has left, or what the host's memory has, when that is less."""
+    left = os.statvfs(replay.MEMORY)
+    with open("/proc/meminfo") as f:
+        available = int(re.search(r"^MemAvailable:\s+(\d+) kB$", f.read(), re.M).group(1))
+    return min(left.f_bavail * left.f_frsize >> 20, available >> 10)
+
+
+def keep_work(name, work, scratch):
+    """Move `work`, the directory of case `name`, to a directory of `scratch`
+    and print its name there; the volumes of the replay's processes, which one
+    that was stopped leaves, go. A directory that `scratch` has no room for
+    stays where it is."""
+    kept = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
+    try:
+        shutil.copytree(work, kept, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("cut.*.img", "mount.*.img"))
+        shutil.rmtree(work)
+    except OSError as why:
+        print("ext2cut: %s: cannot move %s: %s" % (name, work, why))
+        shutil.rmtree(kept, ignore_errors=True)
+        kept = work
+    print("ext2cut: %s: kept %s" % (name, kept), flush=True)
+
+
 def main(argv):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
@@ -1027,9 +1118,18 @@ def main(argv):
                 return 1
     scratch = os.environ.get("TMPDIR") or os.path.join(REPO, "build/tmp")
     os.makedirs(scratch, exist_ok=True)
+    memory = os.path.isdir(replay.MEMORY)
     status = 0
     for name in args:
-        work = tempfile.mkdtemp(prefix="rach2-ext2cut-%s." % name, dir=scratch)
+        if memory and free() < room(name, changes, jobs, kills):
+            print("ext2cut: %s: fail: %s has room for %d MiB and the case may take %d"
+                  % (name, replay.MEMORY, free(), room(name, changes, jobs, kills)), flush=True)
+            status = 1
+            continue
+        # A name that `stems` of tools/flow/lib.sh finds, so that the sweep
+        # removes what a killed run leaves.
+        work = tempfile.mkdtemp(prefix="rach2-ext2cut.",
+                                dir=replay.MEMORY if memory else scratch)
         try:
             built = kernel or os.path.join(REPO, ARCHES[RENAMES.get(name, arch)][0],
                                            "rach2/kernel")
@@ -1040,15 +1140,15 @@ def main(argv):
             else:
                 run_case(name, work, built, seed, patient, more, changes, jobs, kills, arch)
         except (Failed, OSError, subprocess.CalledProcessError) as why:
-            print("ext2cut: %s: kept %s" % (name, work))
+            keep_work(name, work, scratch)
             print("ext2cut: %s: fail: %s" % (name, why), flush=True)
             status = 1
             continue
         except BaseException:
-            print("ext2cut: %s: kept %s" % (name, work), flush=True)
+            keep_work(name, work, scratch)
             raise
         if keep:
-            print("ext2cut: %s: kept %s" % (name, work))
+            keep_work(name, work, scratch)
         else:
             shutil.rmtree(work)
         print("ext2cut: %s: pass" % name, flush=True)

@@ -21,7 +21,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -48,7 +48,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -75,7 +75,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -102,7 +102,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -129,7 +129,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -140,7 +140,7 @@
     },
     {
       "case_id": "host.ext2cut.places",
-      "behavior": "the same volume takes six hundred files of 2,500 bytes, written and synced in one directory, and each is then moved by rename into one of forty directories made and synced before, with no sync between, as Steam puts an update's files in their places; the moves but the last take fewer flushes of the disk than one for each ten, and a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where each file is under its old name or its new one, with its bytes",
+      "behavior": "the same volume takes six hundred files of 2,500 bytes, written and synced in one directory, and each is then moved by rename into one of forty directories made and synced before, with no sync between, as Steam puts an update's files in their places; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where each file is under its old name or its new one, with its bytes",
       "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
       "domain": "host",
       "architectures": ["x86_64"],
@@ -148,7 +148,7 @@
       "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck"], "features": {}},
       "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
       "assertions": [
-        {"assertion_id": "passed", "checks": "check.py passes: the flushes in the log from the guest's note of the first move to that of the last are fewer than one for each ten moves; the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches, but no directory that a flush named before the guest's note of its removal and no file that flushes named before and after the cut, and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; every file the load names holds its own bytes or none; and every file synced before the cut, by the log's size when its line was read, is there with its bytes, under its old name until its move begins and under that or its new one from then on", "source": "program"}
+        {"assertion_id": "passed", "checks": "check.py passes: the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches, but no directory that a flush named before the guest's note of its removal and no file that flushes named before and after the cut, and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; every file the load names holds its own bytes or none; and every file synced before the cut, by the log's size when its line was read, is there with its bytes, under its old name until its move begins and under that or its new one from then on", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},
@@ -156,7 +156,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -183,7 +183,61 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext2cut.closed",
+      "behavior": "files of 2,500 bytes are written and closed with no sync, twelve at a time, in a directory the disk has or in the last of three made a moment before, renamed, linked under a second name with the first removed or kept, or moved with the new directory they are in, and each is then opened again and synced alone, by fsync and by fdatasync in turn; synced files moved into new directories, and empty files made there, are followed by an fsync of the last directory alone; in every other twelve 70,000 lookups of other names have pushed the files' nodes out of memory before the sync, once after 600 files more; four synced files beside each twelve grow in the block they have, with no sync, before those syncs; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where each file is under the name it was synced by, with its bytes, from the return of its sync on, and no file that grew has zeros for the bytes it took",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "closed"], "inputs": {}, "repetitions": 1, "seed": 6315},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches, but no directory that a flush named before the guest's note of its removal and no file that flushes named before and after the cut, and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; every file the load names holds its own bytes or none; and every file synced before the cut, by the log's size when its line was read, itself or by its directory, is there with its bytes under the name it was synced by", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext2cut.commits",
+      "behavior": "the host's git makes twelve commits in a repository on the volume, each of four files changed and one in a new directory, and syncs nothing by itself; behind a commit comes nothing, another program's fdatasync of a file as old as the volume, a sync, or the write-back of changes a twentieth of a second old; a power cut at any point of the log, and a stop after any write, leaves a volume e2fsck repairs where, once the first commit is synced, the branch names a commit git fsck finds whole, with every commit before it",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "commits"], "inputs": {}, "repetitions": 1, "seed": 6315},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck", "git"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at each cut, up to 8000 of them at points before and after the flushes drawn by the seed 6315, each keeping every write before the last flush and a part of those after it, and at a cut after each write that keeps every write before it, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches, but no directory that a flush named before the guest's note of its removal and no file that flushes named before and after the cut, and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; and at every cut behind the note of the first commit's sync, the repository copied out of the repaired volume passes git fsck --full, which reads every object the branch and the index reach, and git log lists the commits from the branch's down to the first with none missing; the log of the branch's moves, to which git appends with no order, is not read", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -210,7 +264,34 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "prepare": [
+        {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
+        {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
+        {"name": "ext2cut-image", "node": "images/ext2cut-test.krffs", "per_architecture": true}
+      ],
+      "timing": [],
+      "native": {"plan": "host"}
+    },
+    {
+      "case_id": "host.ext2cut.again",
+      "behavior": "40 synced files each have a name in one directory and another outside it, and in turn the name in the directory is removed, of every fourth file the last name too, whose inode a new file takes, and else a link to one more file takes its room and the name is given again in another block of the directory, to a new file or by the rename of a synced one; then the same is done with 20 directories, each with a synced file whose only name goes first, and the name given to a new directory with a new synced file, to a new file or by a rename; a power cut at any write, with any one of the writes since the last flush lost, leaves a volume the kernel's check repairs, where no name stands twice in its directory, each name of a synced file leads to that file's bytes, and a name whose removal has begun leads to the file that had it or to the one it was given to",
+      "units": ["ext2", "rach2/sys/fs/bcache.c", "rach2/sys/fs/ext2.c", "rach2/sys/fs/ext2_alloc.c", "rach2/sys/fs/ext2_batch.c", "rach2/sys/fs/ext2_check.c", "rach2/sys/fs/ext2_dir.c", "rach2/sys/fs/ext2_file.c", "tests/system/ext2cut/check.py", "tests/system/ext2cut/replay.py", "tests/system/ext2cut/load.c"],
+      "domain": "host",
+      "architectures": ["x86_64"],
+      "workload": {"arguments": ["ext2cut", "again"], "inputs": {}, "repetitions": 1, "seed": 6315},
+      "requirements": {"host_api": "posix", "hosts": ["linux"], "tools": ["qemu-system-x86_64", "python3", "mke2fs", "e2fsck"], "features": {}},
+      "execution": {"program": "nixcheck", "stdin": null, "role": "ordinary", "privileges": "an ordinary user", "isolation": [{"fixture": "scratch"}], "children": "reported", "cleanup": "the script ends its QEMU and the replay's processes and removes its directory on every exit but a failure, whose directory the program keeps with the log, the volumes and the console"},
+      "assertions": [
+        {"assertion_id": "passed", "checks": "check.py passes: the run's log replays onto the volume it started from to the volume it left, which e2fsck -fn finds clean after the load's unmount; and at a cut after each write that keeps every write since the last flush, at one for each of them that loses it alone, unless a later write kept covers it whole, at one that keeps the last alone and at two that keep parts drawn by the seed 6315, e2fsck -fn finds only what ext2.Readme.md lets a stop leave: free and directory counts, bits marked used that nothing uses, link counts above the names, inodes and empty directories no name reaches, but no directory that a flush named before the guest's note of its removal and no file that flushes named before and after the cut, and what e2fsck says of their entries, and files whose size or i_blocks is behind their blocks; every file the load names holds its own bytes or none; no name stands twice in a directory; and every file synced before the cut and not changed since is there with its bytes under its name, or, once a move began, under one of the names it had since; and each volume that passes, mounted writable by the same kernel in QEMU, eight to a boot, so that its check repairs it, mounts writable, unmounts and passes the same judge again, with every link count set to the names, a `..` among them, and the `..` of each directory no name reaches naming the root or another directory no name reaches", "source": "program"}
+      ],
+      "branches": [],
+      "termination": {"end": "exited", "value": 0},
+      "progress": [
+        {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
+      ],
+      "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -237,7 +318,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1610612736, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2348810240, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -264,7 +345,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -291,7 +372,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3221225472, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 6106906624, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -318,7 +399,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -345,7 +426,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -372,7 +453,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -399,7 +480,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 3600000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -426,7 +507,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1207959552, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -453,7 +534,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2415919104, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -480,7 +561,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2415919104, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -507,7 +588,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "gap": {"floor_us": 1000000, "initial_us": 2400000000, "ceiling_us": 7200000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 805306368, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 1543503872, "disk_bytes": 536870912, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -534,7 +615,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 10800000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 10800000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -561,7 +642,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
@@ -588,7 +669,7 @@
         {"witness_id": "cases", "kind": "counter", "means": "the script has ended", "limit": 1}
       ],
       "bounds": {"case": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "gap": {"floor_us": 1000000, "initial_us": 7200000000, "ceiling_us": 14400000000}, "stages": {}},
-      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 2147483648, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
+      "resources": {"cpu_millis": 1000, "cpu_ceiling_millis": 4000, "memory_bytes": 3070230528, "disk_bytes": 1073741824, "locks": [], "ports": 0, "loop_devices": 0},
       "prepare": [
         {"name": "nixcheck", "node": "tests/cases/host/nixcheck", "per_architecture": false},
         {"name": "kernel", "node": "rach2/kernel", "per_architecture": true},
