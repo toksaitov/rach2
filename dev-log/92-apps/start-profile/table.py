@@ -5,12 +5,18 @@ Usage: table.py [-m MODE]... [-s SYMBOLS] [DIRECTORY]
 
 DIRECTORY holds the records PROGRAM-MODE*.json, out without it. Each MODE,
 `cold` and `warm` without one, gives a program one column: its only start or,
-of several, the one whose drawn window is the middle one. The first table has
+of several, the one whose drawn window is the middle one; with `install` Steam's
+column ends at the end of its update's installation. The first table has
 the seconds of the whole machine up to the drawn window: the processors' time
 of the program, the kernel's part of it by cause, and the waits. The causes
 are the profile's samples, one for each 4 ms of kernel time, in the order of
 their sum over all columns. The second has the waits for the big lock by the
-entry that waited, and the third what each cause did. The lines after them
+entry that waited, and the third what each cause did. The fourth has the calls
+that change a name or save a file: how many, their time from entry to return
+over all threads, which the kernel counts only with `rach2.cycleaccount` on its
+line, and how much of it they neither ran nor waited for the big lock, which
+is the wait for the disk and for a lock whose holder waits for it. A call of a
+32-bit program counts there under its own number. The lines after the tables
 give the longest hold of the big lock among those of 16 ms or more, and with
 SYMBOLS, what `nm -n` prints of the kernel, its path and for each column the
 paths that took the most kernel time.
@@ -36,6 +42,13 @@ CALLS = {
     "fsync": (26, 74, 75, 162, 277, 306),
     "mmap, mprotect, munmap, madvise": (9, 10, 11, 12, 25, 28),
     "mounts": (155, 161, 165, 166, 272, 308, 428, 429, 430, 431, 432, 442),
+}
+SAVES = {
+    "rename": (82, 264, 316),
+    "unlink, rmdir": (84, 87, 263),
+    "mkdir, link, symlink": (83, 86, 88, 258, 265, 266),
+    "truncate": (76, 77),
+    "fsync and its kin": (26, 74, 75, 162, 277, 306),
 }
 CAUSE = {"syscall %d" % n: name for name, calls in CALLS.items() for n in calls}
 
@@ -83,6 +96,17 @@ def split(r):
             add(work, cause(entry), count[0])
     for kind, count in n.get("locks", {}).items():
         add(work, "waits for a lock: " + kind, count)
+    save = {}
+    for name, calls in SAVES.items():
+        counts = [c for c in (n.get("calls", {}).get("syscall %d" % x) for x in calls) if c]
+        slept = [c for c in (n.get("calls", {}).get("slept %d" % x) for x in calls) if c]
+        ran = sum(v for k, v in r["profile"].items() if k.split()[0] == "syscall" and int(k.split()[1]) in calls) * TICK
+        wall = sum(c[1] for c in counts) / 1e6
+        save[name + ": calls"] = sum(c[0] for c in counts)
+        save[name + ": s"] = wall
+        save[name + ": s asleep"] = max(0, wall - ran - sum(c[4] for c in counts + slept) / 1e6)
+        save[name + ": s asleep, sampled"] = sum(v for k, v in r.get("waits", {}).get("all", {}).items()
+                                                 if k.startswith("D") and k.rpartition("/")[2] in map(str, calls))
     psi, waits = n.get("psi", {}), r.get("waits", {})
     asleep = sum(v for k, v in waits.get("all", {}).items() if k.startswith("D"))
     top = {
@@ -98,7 +122,7 @@ def split(r):
         "minor faults": sum(p["minor"] for p in r["processes"]),
         "sampled": sum(kernel.values()),
     }
-    return top, kernel, lock, work
+    return top, kernel, lock, work, save
 
 
 def paths(name, r, symbols):
@@ -177,6 +201,8 @@ def main(args):
     show("**Waits for the big lock, by who waited**", head, rows(2, ordered(2)), seconds)
     show("**Counts**", head, rows(0, ("requests", "MiB read", "minor faults")) + rows(3, ordered(3)),
          lambda v: "%d" % v)
+    show("**Calls that change a name or save a file**", head, rows(4, list(parts[0][4])),
+         lambda v: "%d" % v if isinstance(v, int) else "%.2f" % v)
     print("\n**The longest holds of the big lock**\n")
     for name, r in records:
         paths(name, r, symbols)

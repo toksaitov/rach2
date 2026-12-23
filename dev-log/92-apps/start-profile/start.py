@@ -5,7 +5,7 @@ to its drawn window, and say what the machine did meanwhile.
 Usage: start.py [-n] [-k] [-x] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
--k  profile the kernel, on Rach2 by bkl/profile
+-k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
 -x  sample what the program's threads wait on, by waits
 -w  how long to wait for the window, 90 s without it
 -s  the picture is the last once it stood still this long, 5 s without it
@@ -134,6 +134,21 @@ def causes(profile):
         if len(w) == 7:
             rows[" ".join(w[:6])] = rows.get(" ".join(w[:6]), 0) + int(w[6])
     return rows
+
+
+def sampled(path, begin, end):
+    """What kprof counted between the times `begin` and `end`, in the form of
+    bkl/profile."""
+    rows, lost, at = [], "0", 0
+    for line in text(path).splitlines():
+        w = line.split()
+        if w[0] != "at":
+            rows += [line] if at > begin else []
+            continue
+        at, lost = float(w[1]), w[2]
+        if at > end + 0.1:
+            break
+    return "\n".join(rows + ["lost " + lost])
 
 
 def longest(rows):
@@ -273,7 +288,8 @@ def main():
     ap.add_argument("tag")
     ap.add_argument("command")
     a = ap.parse_args()
-    a.k = a.k and os.path.exists(BKL + "profile")
+    linux = a.k and not os.path.exists(BKL + "profile")
+    a.k = a.k and not linux
     env = dict(x.split("=", 1) for x in text(RUN + "/env").split("\0") if "=" in x)
     desk = zoom.Desktop({k: env[k] for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
     before = set(desk.tops)
@@ -282,27 +298,33 @@ def main():
             f.write("kernel")
         with open(BKL + "long", "w", encoding="ascii") as f:
             f.write("0")
-    sampler = None
-    if a.x:
-        with open(OUT + a.tag + ".waits", "w", encoding="ascii") as f:
-            sampler = subprocess.Popen([HERE + "/waits", GROUP + "run"], stdin=subprocess.PIPE, stdout=f)
+    samplers = {}
+    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"]), ("kprof", linux, [HERE + "/kprof"])):
+        if wanted:
+            with open(OUT + a.tag + "." + name, "w", encoding="ascii") as f:
+                samplers[name] = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=f)
+    if linux:
+        time.sleep(0.5)  # kprof reads the kernel's symbols first
     c0 = counters(False)
     t0 = time.monotonic()
     p = launch(a, env)
     found, seen = window(a, desk, before, t0)
     first = counters(a.k)
     drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
-    if sampler:
+    for sampler in samplers.values():
         sampler.stdin.close()
         sampler.wait()
     profile, held = last.pop("profile", ""), last.pop("long", "")
+    if linux:
+        profile = sampled(OUT + a.tag + ".kprof", t0, t0 + (drawn or a.w))
+        os.remove(OUT + a.tag + ".kprof")
     for spare in ("profile", "long"):
         first.pop(spare, None)
     r = {"tag": a.tag, "command": a.command, "kernel": text("/proc/version").strip(), "uptime": t0,
          "shut": a.n, "window": found and round(found - t0, 3), "drawn": drawn, "pictures": like,
          "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile),
          "long": longest(held), "lost": int((re.findall(r"^lost (\d+)", profile, re.M) or [0])[0]), "processes": program()}
-    if sampler:
+    if a.x:
         r["waits"] = waits(OUT + a.tag + ".waits", t0 + (drawn or a.w))
         os.remove(OUT + a.tag + ".waits")
     with open(OUT + a.tag + ".png", "wb") as f:

@@ -7,8 +7,9 @@
  * tenth time that of all threads, with /proc's wchan for those that do not
  * run. After each tenth time it prints `at SECONDS TICKS`, the monotonic
  * clock and the clock ticks that the threads' finished waits for the disk
- * have taken so far, and then a line `COUNT main|all PID NAME STATE WCHAN` for each
- * kind it saw since the last. A sample of `main` stands for 10 ms of one
+ * have taken so far, and then a line `COUNT main|all PID NAME STATE WCHAN` for
+ * each kind it saw since the last. In state D, WCHAN ends in a slash and the
+ * number of the system call the thread is in, -1 for a page fault. A sample of `main` stands for 10 ms of one
  * thread and one of `all` for 100 ms.
  */
 #include <dirent.h>
@@ -69,7 +70,7 @@ static int slurp(const char *path, char *buf, int size)
  * /proc is `dir`, and what it has waited for the disk since it was last read. */
 static void sample(const char *what, const char *dir, int pid, int tid)
 {
-    char path[320], stat[600], wchan[80], key[160], *name, *end, *at;
+    char path[320], stat[600], wchan[80], call[200], key[160], *name, *end, *at;
     long waited;
     int field;
 
@@ -99,6 +100,12 @@ static void sample(const char *what, const char *dir, int pid, int tid)
     if (end[2] != 'R') {
         snprintf(path, sizeof(path), "%s/wchan", dir);
         slurp(path, wchan, sizeof(wchan));
+    }
+    if (end[2] == 'D') {
+        snprintf(path, sizeof(path), "%s/syscall", dir);
+        if (slurp(path, call, sizeof(call)) > 0) {
+            snprintf(wchan + strlen(wchan), sizeof(wchan) - strlen(wchan), "/%d", atoi(call));
+        }
     }
     snprintf(key, sizeof(key), "%s %d %.15s %c %s", what, pid, name + 1, end[2], wchan);
     count(key);
