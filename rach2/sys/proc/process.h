@@ -1534,9 +1534,11 @@ int proc_is_kthread(const process_t *p);
 
 /** Exchange the kernel and namespace thread ids of two threads in the
  * same PID namespace at exec, with the lifetime `serial` of each, and when
- * `b` leads the process of `a`, make `a` the leader in its place and take
- * `b`, which has ended, off the zombies (PROC_UNUSED), so that no wait finds
- * the process with two leaders or none. It takes the list lock. */
+ * `b` leads the process of `a`, make `a` the leader in its place, give it the
+ * report of a stop or a continue that `b` has for the parent, and take `b`,
+ * which has ended, off the zombies (PROC_UNUSED), so that no wait finds the
+ * process with two leaders or none, or without its report. It takes the list
+ * lock and, under it, the signal lock. */
 void proc_exchange_pids(process_t *a, process_t *b);
 
 /** Charge the record of `p` to the user `uid`, before `p` takes credentials
