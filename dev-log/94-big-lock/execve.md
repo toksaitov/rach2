@@ -2,7 +2,7 @@
 
 94-5.2 of [plan.md](plan.md): `execve` without the big lock. Written on 23 December 2026 on `later/execve`, 23663a4f2, three commits over `later/address-spaces` 93fa60430, and not installed. The work is begun, not done. The program is `address-spaces/execs.c`.
 
-* **The call ran whole under the big lock,** some 24 us for a small static program and 270 for one with 128 KiB of arguments, and was let go only where it slept.
+* **The call ran whole under the big lock,** some 18 us for a small static program and 270 for one with 128 KiB of arguments, and was let go only where it slept.
 * **It now holds the lock 13 us,** by the count of `bkl/calls` for one program after another. A call beside starts with 128 KiB of arguments waits 0.2 us on average in place of 1.6.
 * **Two of the costs had nothing to do with the lock:** the ends of the strings were looked for a byte at a time, and each call ran `cpuid`, which leaves a guest for its hypervisor.
 * **Nothing here touches what is written to a disk, or when.**
@@ -20,9 +20,9 @@ A guest with 4 processors. The time runs from the call to the new program's `mai
 | A call beside it, us | 1.58 | 0.20 | 0.07 |
 | Calls that waited over 50 us | 1,556 of 311,000 | 134 of 2,207,000 | 2 of 5,375,000 |
 
-**Four at once are no faster yet.** They start 12,200 programs in half a second in place of 10,900, but each of the short pieces that now go without the lock must take it again, and waits behind the other three. That ends only when the pieces join. The lock's time of one round, a `vfork`, the `execve`, the exit and the wait, was 42 us and is 27: 13 for the `execve`, 5 for the wait, 4 for the exit and 3 for the `vfork`; the last three are 94-5.3.
+**Four at once are no faster yet.** They start 12,200 programs in half a second in place of 10,900, but each of the short pieces that now go without the lock must take it again, and waits behind the other three. That ends only when the pieces join. The lock's time of one round, a `vfork`, the `execve`, the exit and the wait, was 33 us and is 28: 13 for the `execve`, 5 for the wait, 4 for the exit and 3 for the `vfork`; the last three are 94-5.3.
 
-**Where the 24 us went,** by a kernel with a clock at each step, thrown away after:
+**Where the 18 us went,** by a kernel with a clock at each step, thrown away after:
 
 | Step | us | What it is |
 |---|---:|---|
@@ -36,7 +36,7 @@ A guest with 4 processors. The time runs from the call to the new program's `mai
 | The signals' actions | 0.4 | |
 | The rest | 2 | each 0.3 or less |
 
-The two large ones are exits of a guest and an interrupt of another processor. On the LENOVO `cpuid` costs little, and the wake was not measured there.
+The two large ones are an exit of the guest and an interrupt of another processor, both dear in a guest inside another. Neither was measured on the LENOVO, where `cpuid` leaves no guest.
 
 ## How Linux does it
 
