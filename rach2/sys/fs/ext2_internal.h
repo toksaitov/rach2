@@ -190,12 +190,15 @@ struct ext2_time {
 #define T_MTIME 2
 #define T_CTIME 4
 
-/* The states of a node in memory. A node is published in its mount's hash
+/* The states of a node in memory, changed under its `state_lock`, after
+ * Linux's I_NEW and I_FREEING. A node is published in its mount's hash
  * N_LOADING before its inode is read, and a second caller that finds it so
  * takes a hold and sleeps on `em->node_wq`; N_LIVE once read or made;
  * N_FAILED when that failed, after which the holds go and the last frees it;
- * N_DYING from the last put of an unlinked inode, after which it takes no
- * new hold and a caller sleeps until it has gone. */
+ * N_DYING from the last put of an inode that is then freed or stored. A node
+ * without a hold, whatever its state, takes no new one, and a caller that
+ * finds it sleeps until it has gone, but for one N_DYING on `em->reap` to be
+ * stored, which goes back to N_LIVE (`node_revive`). */
 #define N_LOADING 0
 #define N_LIVE    1
 #define N_DYING   2
@@ -229,6 +232,10 @@ struct ext2_node {
     struct ext2_node *prev;  /* the node before it on that list, or NULL */
     struct ext2_node *hnext; /* the next node in its bucket of the mount's hash */
     uint32_t refs; /* holds, changed atomically (`ext2_node_ref`); the last put frees it */
+    /* Keeps `state`, `load_error` and `ending`, and the step in which `refs`
+     * reaches 0 or leaves it, as Linux's `i_lock` keeps `i_state` and the
+     * last count. Taken under `em->table_lock`. */
+    struct spinlock state_lock;
     uint32_t ino;
     uint32_t mode;
     uint32_t uid, gid;
@@ -305,6 +312,7 @@ struct ext2_node {
     int linkable;           /* nameless from O_TMPFILE, and a link may name it */
     int state;              /* N_LOADING, N_LIVE, N_DYING or N_FAILED */
     int load_error;         /* the -errno of a load that failed */
+    int ending;             /* its only holder frees its inode (`ext2_node_claim`) */
     struct sleep_lock lock; /* the node lock (`ext2_node_lock`) */
     /* The write lock of a regular file (`vfs_ops.lock_write`), taken before
      * `lock` and held across a whole write, truncation or fallocate; no
@@ -588,18 +596,26 @@ struct ext2_mount {
      * moment of the read. */
     struct spinlock count_lock;
     /* Keeps `writers`, `closing` and `holding`, which a writer
-     * without the big lock changes or reads on its admission (`em_enter`). */
+     * without the big lock changes or reads on its admission (`em_enter`),
+     * and the nodes left for later, `reap`, `reap_count` and each one's
+     * `queued` and `reap_next`, which count in `writers`. */
     struct spinlock admit_lock;
+    /* Keeps the nodes in memory, `nodes`, the hash, `node_count` and
+     * `nodes_gone`, as Linux's `s_inode_list_lock` and `inode_hash_lock` keep
+     * a mount's inodes and the hash of all (fs/inode.c:32-62): a node leaves
+     * the table under it before it is freed. A sync's walk of the cache takes
+     * it under the cache's locks (`table_names`), so nothing under it calls
+     * the cache. A node's `state_lock`, `admit_lock` and `share_lock` are
+     * taken inside it. */
+    struct spinlock table_lock;
     /* Keeps what an `fsync` reads of the lists of shared blocks: each
      * node's `shared`, `nshared`, `shared_over`, `writing`,
      * `table_writing`, `unlisted`, `lost_list` and `dirty_meta`, and the
      * mount's `shared_lost`, `device_lost` and `device_writes`, as Linux
      * keeps an inode's list of metadata buffers under the mapping's
-     * `i_private_lock` (fs/buffer.c:475-486); and the node hash's chains,
-     * which change under it and the big lock both, so that a sync's walk,
-     * which may run without the big lock, looks a node up under it alone.
-     * Taken under the cache's walks and its spinlock (`table_names`), so
-     * nothing under it calls the cache. */
+     * `i_private_lock` (fs/buffer.c:475-486). Taken under the cache's walks
+     * and its spinlock (`table_names`), so nothing under it calls the
+     * cache. */
     struct spinlock share_lock;
     /* Where a caller sleeps for a node that is loading or dying, and a
      * writer for admission while `closing` is set. */
@@ -745,12 +761,17 @@ struct ext2_link {
     } while (0)
 
 /* ext2.c */
+uint32_t ext2_table_lock(struct ext2_mount *em);
+void ext2_table_unlock(struct ext2_mount *em, uint32_t flags);
 struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
+int ext2_node_there(struct ext2_mount *em, uint32_t ino);
 uint32_t ext2_node_ref(struct ext2_node *n, int delta);
+int ext2_node_hold_live(struct ext2_node *n);
+int ext2_node_claim(struct ext2_node *n);
 void ext2_node_size_set(struct ext2_node *n, uint64_t size);
 void ext2_node_size_batch(struct ext2_node *n, uint64_t size);
 struct ext2_node *ext2_node_make(struct ext2_mount *em);
-void ext2_node_publish(struct ext2_mount *em, struct ext2_node *n, uint32_t ino);
+int ext2_node_publish(struct ext2_mount *em, struct ext2_node *n, uint32_t ino);
 void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n);
 void ext2_node_settle(struct ext2_mount *em, struct ext2_node *n, int rc);
 uint32_t ext2_le16(const uint8_t *p);

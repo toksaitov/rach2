@@ -11,7 +11,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
- * host-deps: tests/host/compat/spin_none.c
+ * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c
@@ -1502,22 +1502,6 @@ static void inode_size_irq_row(void)
               "the big-lock reader finishes with the whole new size before the deferred interrupt");
         bkl_host_free = bkl_host_elsewhere = 0;
     }
-}
-
-/** Take `lock` with interrupts off: one thread, so nothing waits. */
-uint32_t spin_lock_irqsave(struct spinlock *lock)
-{
-    uint32_t flags = kirq_save();
-
-    lock->locked = 1;
-    return flags;
-}
-
-/** Give `lock` back. */
-void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
-{
-    lock->locked = 0;
-    kirq_restore(flags);
 }
 
 /**

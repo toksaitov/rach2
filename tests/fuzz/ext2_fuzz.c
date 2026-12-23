@@ -17,7 +17,8 @@
  * fuzz-deps: tests/host/compat/bkl_held.c tests/host/compat/frames_host.c
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * fuzz-deps: tests/host/compat/kirq_none.c tests/host/compat/fsize_none.c
- * fuzz-deps: tests/host/compat/spin_none.c
+ * fuzz-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
+ * fuzz-deps: tests/host/compat/rcu_none.c
  * fuzz-deps: tests/host/compat/dcache_none.c
  * fuzz-deps: tests/host/compat/psi_none.c
  */
@@ -126,20 +127,6 @@ void filemap_evict_unlinked(struct vfs_mount *mnt, uint64_t ino, void *node)
 /** Take the check's progress tick, which draws nothing here. */
 void klog_boot_progress_tick(void)
 {}
-
-/** Take `lock` with interrupts off: one thread, so nothing waits. */
-uint32_t spin_lock_irqsave(struct spinlock *lock)
-{
-    lock->locked = 1;
-    return 0;
-}
-
-/** Give `lock` back. */
-void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
-{
-    (void)flags;
-    lock->locked = 0;
-}
 
 /** Exercise the driver over the input, cut to `FS_IMAGE_MAX` bytes and
  * padded with zeros to a whole sector. */
