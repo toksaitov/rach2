@@ -230,7 +230,7 @@ Written on `later/sleeps`, over `later/timer-lists`: 2c25907d2 and 3723e79f2. It
 
 The timer of a sleep went off on time, but the thread had to take the big lock again before its call could return. So it waited for whoever held that lock, spinning. Now `nanosleep` and `clock_nanosleep` run without it, native and i386, and so do the read and the last close of a timer descriptor. Linux takes no lock of the whole kernel in any of them (`hrtimer_nanosleep`, `kernel/time/hrtimer.c`; `timerfd_read_iter`, `fs/timerfd.c`). A sleep on a clock of processor time still takes it, since that clock's process is found under it.
 
-A guest of 4 processors, one boot each: a sleep of 1 ms while another processor holds the lock 60 ms at a time. Both kernels hold `later/drm-queues` too. Late by, us:
+A guest of 4 processors, one boot each: a sleep of 1 ms while another processor holds the lock 60 ms at a time. All were measured over `later/drm-queues` but the read after, on `later/sleeps` itself. Late by, us:
 
 | | Before, mean and longest | After, mean and longest |
 |---|---:|---:|
@@ -243,7 +243,7 @@ With nobody at the lock the sleeps end some 100 us late on both kernels, 50 of t
 
 * **Where it shows:** only where somebody holds the big lock long. `wakelatmusl` with a computing and a calling thread on each processor has none of 384 waits more than 10 ms late, before and after; the longest is 8.68 and 4.16 ms. In November it had 158, the longest 80.92.
 * **Not explained:** a few `nanosleep`s of that one run were up to 24 ms late. A second run, of 3,300, had none over 281 us.
-* **The answers stay:** 18 rows of whole, cut, stopped, killed, absolute and refused sleeps, and the three i386 calls. On the lock checker's kernel the races of the sleeps, 78,689 wakes, and of a timer descriptor read by two threads, set, closed and made anew, 455,012 reads: none lost, early or doubled, and no report.
+* **The answers stay,** over `later/drm-queues` but for the timer descriptor's: 18 rows of whole, cut, stopped, killed, absolute and refused sleeps, and the three i386 calls. On the lock checker's kernel the races of the sleeps, 78,689 wakes, and of a timer descriptor read by two threads, set, closed and made anew, 455,012 reads: none lost, early or doubled, and no report.
 * **Not checked:** i686 in a guest, a desktop, the LENOVO and the suites.
 * **What still takes the lock:** the making, setting and asking of a timer descriptor, all calls of the POSIX timers, `sigtimedwait` and `semtimedop`.
 
