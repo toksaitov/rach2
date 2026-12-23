@@ -204,6 +204,89 @@ The timer of the RTL8168 ran 131 times a second on an idle machine. The look too
 
 `ath9k`'s look does not have this fault: on a card with messages it reads no status, only the rings.
 
+## Packets beside each other
+
+The design of 94-7.4 to 94-7.7, written before its code on 24 December 2026, over the ninth system, f8c7f7197, which holds `later/net-paths`. The code is on `later/net-split`.
+
+### Two brackets
+
+`net_lock` stays what it is: in its bracket a processor has the stack to itself. Beside it comes a second one, `net_enter`, in which it has not.
+
+* Each processor has a lock of its own, on a cache line of its own. `net_enter` takes that lock and no other. Nobody else wants it, so entering is one exchange on a line the processor already has.
+* `net_lock` takes the locks of all processors in the order of their numbers, behind one lock for those who want them all. Whoever has them finds no packet under way anywhere.
+* `net_unlock` ends either. Brackets nest on a processor as before.
+
+A packet that enters so reads the interfaces, the addresses, the routes, the rules, the filters and the bound sockets, and takes nothing for it. A change has them to itself: it changes in place and frees at once.
+
+Linux publishes a new copy of a route or an address, changes come one at a time under `rtnl_mutex` (`net/core/rtnetlink.c:76`), and the old copy is freed after a grace period of RCU. A bracket here has interrupts off from its start to its end, which is a read section of our RCU already. To take each processor's lock in turn is therefore that grace period, waited for before the change in place of after it. For the packet both are the same: it writes no line that another processor reads. The price is on the other side. A change stops every packet while it lasts, some microseconds, where Linux's stops none. For that the hundred or so places that change these records in place stay right as they are, and each kind of record can go over to copies later without a change in its readers. Linux has the same scheme where it changes in place: `percpu_down_write` (`kernel/locking/percpu-rwsem.c:227`), and the replacer of an iptables table, which waits on every processor's `xt_recseq` (`net/netfilter/x_tables.c:1455-1464`).
+
+One thing must not be: a `net_lock` bracket inside a `net_enter` one. Two processors that did it at once would wait for each other for ever. So a path moves to `net_enter` only when all it can reach either reads, or has a lock of its own from the table below. Everything else stays in `net_lock` and is right without a change, since it still has the stack to itself. The lock checker's kernel stops at the first such nesting.
+
+### What moves, and what stays
+
+| Path | Bracket |
+|---|---|
+| a send and a receive of TCP and of UDP, TCP's timer | `net_enter` |
+| a TCP segment or a UDP datagram that the loopback delivers | `net_enter` |
+| any other delivery of the loopback: ICMP, fragments, a veth's frame | `net_lock` |
+| the arrivals of a card, the timers of the other layers | `net_lock` |
+| a change of an interface, an address, a route, a rule, a filter, a binding | `net_lock` |
+
+Router advertisements, neighbour discovery and its timers change addresses and routes. They come by a card or a timer, so they have the stack to themselves.
+
+### What a packet changes
+
+| What | Guarded by | Linux 6.18.67 |
+|---|---|---|
+| the loopback backlog | one for each processor, with a lock | `softnet_data`, `backlog_lock_irq_save` (`net/core/dev.c:231`, `5381`) |
+| `lo`'s counts, the stack's counts (`net_mib`) | one record for each processor, added up by who reads | `lstats` (`drivers/net/loopback.c:97`), `snmp_fold_field` (`net/ipv4/af_inet.c:1643`) |
+| the segment TCP builds | a buffer for each processor; the checksum is taken where the bytes lie | the packet's own buffer |
+| the search for a TCP block | a lock for each group of buckets | `inet_ehash_lockp` (`include/net/inet_hashtables.h:193`) |
+| TCP's list, ports and deadlines | `tcp_table_lock`, as before | a lock for each bucket, timers of each socket |
+| a datagram socket's queue and error | a lock in the socket | `sk_receive_queue.lock` (`net/ipv4/udp.c:1770`) |
+| the bindings of UDP | nothing: changed under `net_lock` alone, found by port | `udp_hslot`, RCU (`include/net/udp.h:60`) |
+| the identification of a datagram | with DF the processor's own count, without it one atomic count | `inet_id` (`include/net/ip.h:580`), `ip_idents_reserve` (`net/ipv4/route.c:470`) |
+| a tracked connection | found under RCU; `ct_lock` for what enters and leaves the table, a lock in each flow for its state | `nf_conntrack_locks` (`net/netfilter/nf_conntrack_core.c:57`), `ct->lock` (`nf_conntrack_proto_tcp.c:1029`) |
+| the counters of a filter's rule | one of a few locks, by the rule's address | one for each processor (`net/netfilter/nft_counter.c:46`) |
+| all that is behind a card: neighbours, datagrams held for them, the frame, the driver | `net_link`, one lock, taken when a datagram leaves by a card | `HARD_TX_LOCK` (`net/core/dev.c:4885`), `neigh->lock` (`net/core/neighbour.c:1083`) |
+
+Whoever is in a `net_lock` bracket needs none of these, since nobody else is in any bracket.
+
+### The order
+
+1. A call has a socket. It sleeps for it.
+2. The big lock.
+3. A bracket: the processor's own lock, or all of them.
+4. The spinlock in a socket, a listener's before its child's.
+5. `net_link`.
+6. `tcp_table_lock`, then a bucket's lock or `sockets_lock`; `ct_lock`, then a flow's; a datagram queue's; a backlog's.
+7. The cards' locks, wait queues, the heap.
+
+Nobody waits for the big lock, sleeps or copies from or to the user inside a bracket, of either kind. Nobody holds a lock of row 6 while it gives a packet to a socket or to a card.
+
+### Who frees when
+
+| What | Goes |
+|---|---|
+| an interface, an address, a route, a rule, a set of filters, a binding | in a `net_lock` bracket, at once: no packet is under way, and none keeps a pointer from one bracket to the next |
+| a socket, a TCP block | at the last hold, as before; a search takes its hold under the bucket's lock |
+| a datagram on a backlog | with its delivery; one whose namespace or interface has ended is emptied where it lies and freed in its turn |
+| a tracked connection | out of the table under `ct_lock`, and freed after a grace period, since a packet on another processor may have found it just before |
+
+### What a thread sends itself
+
+Each processor has a backlog, so a sender waits for no other processor's drain. What a thread puts there it still finds when its send returns: the thread keeps the number of the backlog it first put on in this call, puts the rest of the call there too, and drains that one on its return, on whatever processor it is by then. So the datagrams of one call stay in order. Only if the timer or an idle processor is in the middle of that same backlog does the return wait, as before.
+
+### The steps
+
+Each links both kernels and stands alone. The gain comes with the last, since a packet passes them all.
+
+1. The two brackets, with every path still in `net_lock`; the functions that only read take `net_enter`.
+2. What a packet writes: counts, buffers, identifications, the queue of a datagram socket, the buckets, `net_link`.
+3. Connection tracking and the filters' counters.
+4. A backlog for each processor.
+5. TCP, UDP and their deliveries by the loopback go to `net_enter`.
+
 ## What is left
 
 Under the big lock:
