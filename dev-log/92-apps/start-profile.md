@@ -15,6 +15,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh disarm` | puts the boot menu back, and the whole boot partition after a KERNEL |
 | `sh run.sh warm` | starts each once without a count, then three times |
 | `sh run.sh counting firefox code` | eight starts each, with and without the counting in turn |
+| `sh run.sh same` | starts Firefox and Chromium four times each, every time from one copy of their profiles, which the first run keeps in `profiles/`, so that two kernels compare although a profile is used between them |
 | `sh run.sh install` | has Steam's updater install its last update again from the packages it keeps |
 | `sh run.sh copies` | starts Steam with and without its container's old copy, in turn |
 | `sh run.sh memory` | starts Steam with its container's runtime on the disk and in memory, in turn |
@@ -138,12 +139,40 @@ Its kernel is a89b4f5356be of 59faf49c1, the join with the processor's rates, on
 | Chromium | 1.62 (1.57 to 1.64) | 1.70 (1.70 to 1.73) | 1.20 |
 | Blender | 1.54 (1.53 to 1.60) | 1.54 (1.53 to 1.54) | 1.39 |
 
-* Firefox and Chromium come later again, by 0.17 and 0.08 s. The kernel's time for them is that of d37cbf3af3 within 0.05 s, 2.05 and 1.75 s; their own code takes 0.17 and 0.48 s more. The profiles have been used since, so whether the kernel has a part in it is not shown. Only the same profile on both kernels tells.
+* Firefox and Chromium come later again, by 0.17 and 0.08 s. The kernel's time for them is that of d37cbf3af3 within 0.05 s, 2.05 and 1.75 s; their own code takes 0.17 and 0.48 s more. The next section compares two kernels from one profile.
 * `lost.sh -t 1 own` ran `xmap.py 25 4` with the system's own wlroots: 3,425 windows, none missing, the longest after 0.094 s.
 * `dialog.py`: the window stood 0.37 s after the question, polkit's helper waited for the password, and closing the window ended the check as dismissed. In a guest the same script fails on a kernel without `SO_PEERPIDFD`, with the helper's line in the journal.
 * `remote.sh`: two connections of 2.3 and 1.1 s, the second to the desktop of the first.
 * `seat.py`: the panel had loaded 5.7 s after Enter at the login window, and the window was back after the logout. At the end `dmesg` had no error of the kernel's and no unit had failed.
 * Around one start of IDEA without the profile and the samples, 24.6 s in all, the timer's part under the big lock ran 1,410 times a second and took 5.5% of a processor, half of it in the part that `bkl/tick` calls `load`, 20 us a time.
+
+### Firefox and Chromium from one profile
+
+`run.sh same` on the third installation's system, with its kernel and then with the second's, 0333df7565, in a trial: four starts each after an uncounted one, seconds to the drawn window.
+
+| | 0333df7565 | a89b4f5356 |
+|---|---|---|
+| Firefox | 2.95, 2.93, 2.92, 2.97 | 2.86, 2.87, 2.87, 2.88 |
+| Chromium | 2.17, 1.74, 1.77, 2.18 | 1.84, 1.75, 1.76, 2.09 |
+
+* Neither comes later on the third installation's kernel than on the second's. What made them later than on d37cbf3af3 is not shown: a change between that kernel and 0333df7565, the use of the profiles, or the system.
+* Chromium has two kinds of start on both kernels, about 1.75 s and 2.1 to 2.2 s. The slow kind has 0.9 s more of its own code; its cause is not known.
+* The starts on 0333df7565 began 99 s after the restart, the others after 1,042 s.
+
+### What the measurement costs
+
+On the same system, by turns with neither the samples of `waits.c` nor the profile and with both, two starts each way after an uncounted one, seconds to the drawn window:
+
+| | With neither | With both | Later by |
+|---|---:|---:|---:|
+| Steam | 11.44, 11.45 | 12.01, 12.27 | 0.69 |
+| IDEA | 9.52, 9.78 | 10.11, 10.21 | 0.51 |
+| VS Code | 4.28, 4.15 | 4.61, 4.45 | 0.32 |
+| Firefox | 2.78, 2.73 | 2.90, 2.86 | 0.12 |
+| Chromium | 1.76, 1.71 | 1.81, 1.71 | 0.02 |
+
+* The other tables of warm starts have both in them, Linux's too, where `waits.c` ran beside `kprof` and nobody measured what the two cost. So these differences cannot be taken off the gap to Linux.
+* Over the whole block, 450 s with 25 starts and their pauses, the timer's handler passed its locked part 1,334 times a second and all its parts took 21.9 s, 4.9% of a processor: `load` 11.1 s, 18.6 us a time, `usb` 2.9 s and `wake` 1.6 s.
 
 ### Steam's window under load
 
