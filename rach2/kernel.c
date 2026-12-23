@@ -486,9 +486,8 @@ static int timer_lock_take(int boot)
  * khda for a stream whose interrupts do not arrive under the stream lock,
  * and the HDMI codec's, which refills its stream under its own lock,
  * the lag device's answers under its lock, the block requests' deadlines
- * under the pool's lock, the end of a speaker's tone under the speaker's
- * lock, the i915's release of forcewake under its register lock, and
- * vkms's vblank timer under the device's locks and the core's vblank
+ * under the pool's lock, the i915's release of forcewake under its register
+ * lock, and vkms's vblank timer under the device's locks and the core's vblank
  * locks, and the core's vblank timers under their lock and the core's vblank
  * locks, as Linux runs a driver's timer under the driver's own lock
  * (`timer_list` and hrtimer callbacks, kernel/time/timer.c,
@@ -504,7 +503,6 @@ static uint64_t timer_own_work(uint64_t t)
     t = bkl_tick_charge(BKL_TICK_BLOCK_LAG, t);
     block_request_tick();
     t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
-    speaker_tick();
     kmsg_tick();
     t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
     i915_tick();
@@ -533,8 +531,8 @@ static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
  * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
  * whose services have timers of their own (sys/bkltimer.h) has none here. */
 static void (*const timer_locked_parts[])(void) = {
-    netdev_poll, netconsole_tick, ath9k_poll, NULL,       NULL,          NULL,
-    NULL,        ip_loop_drain,   usb_poll,   input_tick, platform_tick, tty_console_poll,
+    netdev_poll, netconsole_tick, ath9k_poll, NULL, NULL,          NULL,
+    NULL,        ip_loop_drain,   usb_poll,   NULL, platform_tick, tty_console_poll,
     klog_flush};
 
 /* The bit of row `row` in a set of rows. */
@@ -692,20 +690,12 @@ static const struct {
                        {ath9k_idle_ticks, BKL_TICK_ATH9K},
                        {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
                        {usb_idle_ticks, BKL_TICK_USB},
-                       {input_idle_ticks, BKL_TICK_INPUT},
-                       {ps2kbd_idle_ticks, BKL_TICK_PLATFORM},
-                       {alps_idle_ticks, BKL_TICK_PLATFORM},
-                       {itco_idle_ticks, BKL_TICK_PLATFORM},
                        {ata_idle_ticks, BKL_TICK_PLATFORM},
-#ifdef __x86_64__
-                       {iommu_idle_ticks, BKL_TICK_PLATFORM},
-#endif
                        {tty_idle_ticks, BKL_TICK_CONSOLE},
                        {blank_idle_ticks, BKL_TICK_CONSOLE},
                        {timerfd_idle_ticks, BKL_TICK_WAKE},
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
                        {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
-                       {speaker_idle_ticks, BKL_TICK_SPEAKER},
                        {kmsg_idle_ticks, BKL_TICK_SPEAKER},
                        {hda_idle_ticks, BKL_TICK_HDA},
                        {hdmi_audio_idle_ticks, BKL_TICK_HDA},
@@ -940,24 +930,21 @@ void timer_idle_work(void)
  * made the clock's pass makes the timer pass, which wakes the sleepers and
  * timerfds whose time has come (`timer_wake_pass`). On the boot processor
  * the periodic work that has locks of its own follows (`timer_own_work`): the
- * HDA tick, the lag device, the block requests' deadlines, the end of a
- * speaker's tone and the i915's release of forcewake. A signal the
- * accounting or the timer pass finds due, SIGALRM, SIGVTALRM, SIGPROF or a
- * POSIX timer's, is left for a holder of the big lock to post
- * (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since signals are
- * posted under it. The real-time timer is set again only once its SIGALRM
- * is posted; the timers of SIGVTALRM and SIGPROF and the POSIX timers are
- * set again at the tick, and expirations before the post go into the one
+ * HDA tick, the lag device, the block requests' deadlines and the i915's
+ * release of forcewake. A signal the accounting or the timer pass finds due,
+ * SIGALRM, SIGVTALRM, SIGPROF or a POSIX timer's, is left for a holder of the
+ * big lock to post (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since
+ * signals are posted under it. The real-time timer is set again only once its
+ * SIGALRM is posted; the timers of SIGVTALRM and SIGPROF and the POSIX timers
+ * are set again at the tick, and expirations before the post go into the one
  * signal, a POSIX timer's into its overrun.
  *
  * The second part takes the big lock, by a try, for the work that still needs
  * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
  * processor the kernel's periodic work that still needs the lock and has no
- * timer of its own runs: the network device that is polled, the TCP timers,
- * IPv6 neighbour discovery's and MLD's timers, the loopback delivery, the USB
- * controller's event ring, the keyboards' repeat, after the USB reports that
- * may press or release a key, the platform's devices and the console's serial
- * port; last it writes out the log records kept for a holder of the big lock
+ * timer of its own (bkltimer.h) runs: the network device that is polled, the
+ * loopback delivery, the USB controller's event ring, the ATA drives and the
+ * console; last it writes out the log records kept for a holder of the big lock
  * (`klog_flush`). A tick that does not get the lock leaves this part to a
  * later one, and a thread's own return to user mode posts its signals of the
  * tick (`isr_leave`).

@@ -507,8 +507,8 @@ sent or replaced by a later request before the thread sent them, where
 .Pa /proc/audio
 counts the tones the codec was sent.
 .It Li speaker-beep-retries
-Stops of the generator that the tick found the codec busy for and sent
-again at a later tick; 0 while the driver's thread sends the generator's
+Stops of the generator that the end of a tone found the codec busy for and
+sent again a tick later; 0 while the driver's thread sends the generator's
 commands.
 .El
 .It Pa /proc/diskstats

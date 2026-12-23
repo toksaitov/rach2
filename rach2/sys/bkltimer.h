@@ -42,6 +42,12 @@ void bkl_timer_in(struct bkl_timer *t, uint32_t ticks);
  * after that. A tick already counted is due at once. Any context. */
 void bkl_timer_tick(struct bkl_timer *t, uint64_t tick);
 
+/** Have the work of `t` run once at `ns`, nanoseconds since boot, in place of
+ * any time it had, and at most an eighth of a tick after that where the lock
+ * is free: for a deadline that is no whole number of ticks away. Any
+ * context. */
+void bkl_timer_at(struct bkl_timer *t, int64_t ns);
+
 /** Have the work of `t` run once the low half of the tick count is `due`,
  * within 2^31 ticks of now, unless it is to run sooner already, as Linux's
  * timer_reduce: at the next tick at the earliest, and at most an eighth of a

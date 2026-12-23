@@ -14,12 +14,18 @@
 #define BKL_TIMER_RETRY_NS 1000000
 #define BKL_TIMER_TRIES    16u
 
-/** Start the timer for the tick `t->due`, with little room to share another
- * interrupt: a processor whose tick is stopped wakes at the end of that room,
- * which would make each acknowledgement TCP holds a tick later. */
+/** A little room to share another interrupt and no more: a processor whose
+ * tick is stopped wakes at the end of that room, which would make each
+ * acknowledgement TCP holds a tick later. */
+void bkl_timer_at(struct bkl_timer *t, int64_t ns)
+{
+    hrtimer_start_range(&t->timer, ns, TICK_NS / 8);
+}
+
+/** Start the timer for the tick `t->due`. */
 static void bkl_timer_start_due(struct bkl_timer *t)
 {
-    hrtimer_start_range(&t->timer, timer_tick_at(t->due), TICK_NS / 8);
+    bkl_timer_at(t, timer_tick_at(t->due));
 }
 
 void bkl_timer_event(struct hrtimer *timer)

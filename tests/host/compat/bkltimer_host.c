@@ -51,6 +51,12 @@ void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
     bkl_timer_tick(t, tick_count() + (ticks != 0 ? ticks : 1u));
 }
 
+/** Give `t` the first tick at or past `ns`. */
+void bkl_timer_at(struct bkl_timer *t, int64_t ns)
+{
+    bkl_timer_tick(t, ((uint64_t)ns + TICK_NS - 1u) / TICK_NS);
+}
+
 /** Give `t` the time `due`, of the tick count's low half, unless it has a
  * sooner one. */
 void bkl_timer_by(struct bkl_timer *t, uint32_t due)
