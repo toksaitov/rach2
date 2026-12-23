@@ -845,7 +845,7 @@ struct virtio_gpu_object {
      * object's pages hold as well (`vgpu_backing_pages`). */
     struct virtio_map *pages_map;
     /* The zap of every program's mapping of the blob, or for a backing the
-     * device's unplug, queued to the commit worker when the transport takes
+     * device's unplug, queued as a driver's work when the transport takes
      * `pages_map`'s frames back, since the change notice that takes them
      * must not sleep; the map holds the frames until it is freed. */
     struct drm_work revoke_zap;

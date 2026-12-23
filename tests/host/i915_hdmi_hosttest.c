@@ -14,6 +14,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/i915_rpm_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  * host-inputs: tests/fixtures/lenovo-gpu/i915_vbt.bin
  *
  * The rows: the ports the VBT and the straps give, HDMI on B and DP++ on
