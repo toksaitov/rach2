@@ -162,6 +162,9 @@ COPY_DIRS = r"/save/d\.\d+(/e)?"
 CLOSED_DIRS = r"/closed(/old|/to(/d\.\d+)?|/at\.\d+(/new\.\d+(/a(/b)?)?)?)?"
 CLOSED = re.compile(r"/closed/(?:(?:old|to)/f\.(\d+)|to/d\.(\d+)/f|"
                     r"at\.\d+/new\.(\d+)(?:/a/b)?/f)")
+# Its logs, which grow in the block they have from LOG_BYTES bytes.
+CLOSED_LOG = re.compile(r"/closed/old/log\.(\d+)")
+LOG_BYTES = 1000
 
 
 def moved_from(i):
@@ -552,6 +555,10 @@ class Reader:
         m = CLOSED.fullmatch(path)
         if m:
             return pattern("c", 0, int(m.group(1) or m.group(2) or m.group(3)))
+        m = CLOSED_LOG.fullmatch(path)
+        if m:
+            whole = pattern("g", 0, int(m.group(1)))
+            return [whole[:LOG_BYTES], whole]
         m = RUNTIME.fullmatch(path)
         if m:
             r, i = m.group(1) or m.group(3), int(m.group(2) or m.group(4))

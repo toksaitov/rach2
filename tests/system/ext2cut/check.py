@@ -29,7 +29,9 @@ directory they are in, and then opens each again and syncs it alone, or moves
 synced files into new directories and syncs each directory alone, in every
 other twelve after 70,000 other lookups have pushed the files' nodes out of
 memory: from its sync on a file must be there with its bytes, at a cut after
-each write too. The case `runtime` sets up a runtime four times as Steam's
+each write too. Four synced logs beside each twelve grow in the block they
+have and are closed before those syncs: they may end where they did or hold
+the new bytes, but no zeros in their place. The case `runtime` sets up a runtime four times as Steam's
 container does at each start: it removes the last copy, links 120 synced files
 into a new one, makes files and a directory there and removes them, and then
 removes names of the copy, renames them out of it, or removes the file's older

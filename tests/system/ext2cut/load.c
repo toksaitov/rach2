@@ -69,13 +69,16 @@
  * inode, which the kernel writes as an int. */
 /* `closed`: the files of a batch; the empty files made between a batch's
  * directories and its files, whose inodes fill a table block; those of the
- * one batch with more files than ext2 keeps the lists of, 512; and the names
+ * one batch with more files than ext2 keeps the lists of, 512; the names
  * looked up in vain to push every other name out of the kernel's name cache,
- * whose limit is 65536. */
+ * whose limit is 65536; and the logs of a batch, with the bytes each has
+ * before it grows in the block it has. */
 #define CLOSED_BATCH 12
 #define CLOSED_PADS  16
 #define CLOSED_MANY  600
 #define CLOSED_NAMES 70000
+#define CLOSED_LOGS  4
+#define LOG_BYTES    1000
 
 #define FS_IOC_GETVERSION _IOR('v', 1, long)
 
@@ -326,16 +329,22 @@ unsigned long digest(int fd, long long size, const long long *chunks, int n)
     return crc;
 }
 
-/** Name the tree's file `path`, of the bytes of `kind`, `r` and `i`, as
- * synced, with its digest. */
-static void note_synced(const char *path)
+/** Name the file `path` of `size` bytes, at most a chunk, as synced, with its
+ * digest. */
+static void note_sized(const char *path, int size)
 {
     static const long long first = 0;
     int fd = open(path, O_RDONLY);
 
     require(fd >= 0, path);
-    say("ext2cut: synced f %s %d %08lx\n", path, FILE_BYTES, digest(fd, FILE_BYTES, &first, 1));
+    say("ext2cut: synced f %s %d %08lx\n", path, size, digest(fd, size, &first, 1));
     require(close(fd) == 0, path);
+}
+
+/** Name the file `path`, which holds FILE_BYTES bytes, as synced. */
+static void note_synced(const char *path)
+{
+    note_sized(path, FILE_BYTES);
 }
 
 /**
@@ -810,6 +819,27 @@ static int closed_way(long i)
     return (int)(i / CLOSED_BATCH / 2 % 8);
 }
 
+/** Write log `i` of `closed`, its first LOG_BYTES bytes, synced, or with `more`
+ * the rest at its end, with no sync: a larger size in the block it has, which
+ * must not reach the disk before the bytes. */
+static void log_write(long i, int more)
+{
+    static char buf[FILE_BYTES];
+    int from = more ? LOG_BYTES : 0, to = more ? FILE_BYTES : LOG_BYTES;
+    char path[64];
+    int fd;
+
+    snprintf(path, sizeof(path), VOLUME "/closed/old/log.%ld", i);
+    if (more)
+        change(path);
+    fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+    pattern(buf, 'g', 0, i);
+    require(fd >= 0 && write(fd, buf + from, to - from) == to - from, path);
+    require((more || fsync(fd) == 0) && close(fd) == 0, path);
+    if (!more)
+        note_sized(path, LOG_BYTES);
+}
+
 /** Make the empty file `path`. */
 static void make_empty(const char *path)
 {
@@ -889,6 +919,8 @@ static void close_file(long i, const char *dir, char *path, size_t room)
  * of the files have left memory before the first sync (`forget_names`), in one
  * of them after more than ext2 keeps the lists of. The console names each file
  * once its sync has returned: from then on it must be there with its bytes.
+ * Before the syncs CLOSED_LOGS logs, whose inodes lie beside the files', grow
+ * and are closed (`log_write`), and nobody syncs them.
  */
 static void closed(long n)
 {
@@ -906,6 +938,8 @@ static void closed(long n)
     }
     sync();
     for (i = 0; i + CLOSED_BATCH <= n; i += CLOSED_BATCH) {
+        for (k = 0; k < CLOSED_LOGS; k++)
+            log_write(i + k, 0);
         for (k = 0; k < CLOSED_BATCH; k++)
             close_dirs(i + k, dir[k], sizeof(dir[k]));
         pads = i / CLOSED_BATCH == 3 ? CLOSED_MANY : CLOSED_PADS;
@@ -915,6 +949,8 @@ static void closed(long n)
         }
         for (k = 0; k < CLOSED_BATCH; k++)
             close_file(i + k, dir[k], path[k], sizeof(path[k]));
+        for (k = 0; k < CLOSED_LOGS; k++)
+            log_write(i + k, 1);
         if (i / CLOSED_BATCH % 2 == 1)
             forget_names();
         for (k = CLOSED_BATCH - 1; k >= 0; k--) {

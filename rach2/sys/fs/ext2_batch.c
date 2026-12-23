@@ -573,6 +573,24 @@ static int writeback_prepare_data(struct ext2_mount *em, uint32_t owner, uint32_
 }
 
 /**
+ * List block `block` of `n`, whose size is about to grow over new bytes in it,
+ * when `n` has nothing listed. No bitmap is listed for a block the file has,
+ * and an unlisted file's blocks count as old (`table_names`), so the larger
+ * size could reach the disk before the bytes, and read as zeros after a stop.
+ * One block is enough, since the inode then waits for every block of the
+ * file; more would fill the list of a file that grows by small writes.
+ */
+static void node_list_grown(struct ext2_mount *em, struct ext2_node *n, uint32_t block)
+{
+    uint32_t flags = spin_lock_irqsave(&em->share_lock);
+
+    if (n->nshared == 0 && !n->shared_over) {
+        n->shared[n->nshared++] = block;
+    }
+    spin_unlock_irqrestore(&em->share_lock, flags);
+}
+
+/**
  * Commit a planned piece, with no I/O and nothing that can fail: the
  * reserved blocks taken in their bitmap and descriptor images and in the
  * free count, the pointer path and the inode's pointers and `i_blocks` set,
@@ -629,6 +647,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
     k_memcpy(plan->data->data + ((uint32_t)offset & 4095u), src, len);
     plan->data->dirty = 1;
     if (offset + len > n->size) {
+        node_list_grown(em, n, plan->block);
         ext2_node_size_batch(n, offset + len);
     }
     ext2_stamp_batch(n, T_MTIME | T_CTIME);
