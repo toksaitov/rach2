@@ -35,7 +35,12 @@ into a new one, makes files and a directory there and removes them, and then
 removes names of the copy, renames them out of it, or removes the file's older
 name first, while another process syncs the volume in three of the four rounds,
 so that the disk has none, some or all of the copy's names when they go; it is
-cut after each write too.
+cut after each write too. The case `again` gives names a second time: it
+removes the names of synced files that keep another, one block of the directory
+after another, lets a link take each one's room, and gives the name again in
+another block, to a new file or by the rename of a synced one, and takes the
+last name of every fourth file, whose inode a new file takes; no name may stand
+twice in the directory.
 The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
 in two processes, on a volume without `large_file`. The case `saves` syncs 300
@@ -80,10 +85,10 @@ a free name, over another file, there and back, and by an editor's save, each
 for an old name the device has and for one it never had, with and without an
 fsync of the file and of the directory after; the case `renames-beside` does
 the same beside two processes that make and remove files in that block. Those
-three and `saves-copy` are cut at every write, with each write since the last
-flush lost in turn, and each volume a cut leaves that e2fsck -fn passes is
-then mounted, as the installed system mounts it, so that the kernel's check
-repairs it, and judged again. Each case has a shape of the machine and the
+three, `again` and `saves-copy` are cut at every write, with each write since
+the last flush lost in turn, and each volume a cut leaves that e2fsck -fn
+passes is then mounted, as the installed system mounts it, so that the
+kernel's check repairs it, and judged again. Each case has a shape of the machine and the
 volume (SHAPE): the guest's memory and processors, the disk's bus and queue,
 and the volume's features, size, groups and inodes.
 
@@ -270,6 +275,7 @@ CASES = {
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
     "closed": ("cut.closed=192", {"mib": 16}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
+    "again": ("cut.again=40", {"mib": 16}, "every"),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "saves": ("cut.saves=300", {}, True),

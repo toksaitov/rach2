@@ -5,9 +5,9 @@
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, put in
  * their places as Steam puts an update's, linked into a new copy of a runtime
- * as Steam's container does, cut and made longer, or saved by a rename over
- * them, also beside a large copy that shares their inode table block; or, with
- * cut.load=ops,
+ * as Steam's container does, given a name a second time, cut and made longer,
+ * or saved by a rename over them, also beside a large copy that shares their
+ * inode table block; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
  * beside new directories and of renames in one directory block; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
@@ -42,6 +42,15 @@
  * blocks of the copy's directory, and that name, which replay.py has too. */
 #define COPY_FILES 120
 #define COPY_FILE  "a-file-of-the-runtime-with-a-long-name.%ld"
+
+/* The names that `again` gives twice, which replay.py has too: 20 of them
+ * fill a block of the directory, so that a name made again after another has
+ * taken its place goes into another block. */
+#define AGAIN_NAME  VOLUME "/again/d/%c-%0190ld"
+/* The last of the files of `again` that part the others' inodes, which
+ * replay.py has too, and how many they are: a block of the inode table. */
+#define AGAIN_LAST  999
+#define AGAIN_APART 16
 
 /* The sizes of `tails` and `large`, which replay.py has too: the block a file
  * fills, what a cut leaves of it, how long it is made after, and the size from
@@ -971,8 +980,8 @@ static pid_t syncer(void)
     _exit(1);
 }
 
-/** Remove the synced file `path`, its last name, which the host hears of
- * first. */
+/** Remove the name `path` of a synced file, which has no other or is made
+ * again; the host hears of it first. */
 static void remove_last(const char *path)
 {
     change(path);
@@ -1107,6 +1116,80 @@ static void runtime(long rounds)
     }
     require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end the syncs");
     say("ext2cut: set up\n");
+}
+
+/**
+ * Give `n` names a second time: `n` files have a name each in one directory
+ * and another outside it, all synced. Then, a file of another block after
+ * each, its name in the directory is removed. Of every fourth file the last
+ * name goes too, and a new synced file takes its inode. In place of the
+ * others' a link to one more file takes the room, and the name is made again
+ * in another block: for a new file, synced or written with all else by a
+ * sync, or by the rename of a file synced long before. So a name left on the
+ * disk would stand twice in the directory, and lead to the older file, or
+ * name an inode given again. The file of the links and those renamed have
+ * inodes in other blocks of the table than the `n`, whose counts wait for
+ * the removals, so that nothing but the directory's own order puts a removal
+ * before the rename. The console names each file synced and each change
+ * before it.
+ */
+static void again(long n)
+{
+    char name[256], keep[64], fill[64], other[256];
+    long i, k;
+
+    require(mkdir(VOLUME "/again", 0755) == 0 && mkdir(VOLUME "/again/d", 0755) == 0 &&
+                mkdir(VOLUME "/again/keep", 0755) == 0,
+            "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(keep, sizeof(keep), VOLUME "/again/keep/%ld", i);
+        snprintf(name, sizeof(name), AGAIN_NAME, 'a', i);
+        put(keep, 'a', 0, i, 0);
+        require(link(keep, name) == 0, name);
+    }
+    for (i = AGAIN_LAST - AGAIN_APART + 1; i <= AGAIN_LAST; i++) {
+        snprintf(fill, sizeof(fill), VOLUME "/again/w.%ld", i);
+        put(fill, 'w', 0, i, 0);
+    }
+    for (i = 0; i < n; i++) {
+        snprintf(other, sizeof(other), VOLUME "/again/t.%ld", i);
+        put(other, 'a', 1, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(keep, sizeof(keep), VOLUME "/again/keep/%ld", i);
+        snprintf(name, sizeof(name), AGAIN_NAME, 'a', i);
+        snprintf(other, sizeof(other), VOLUME "/again/t.%ld", i);
+        note_synced(keep);
+        note_synced(name);
+        note_synced(other);
+    }
+    for (k = 0; k < n; k++) {
+        i = k * 23 % n;
+        snprintf(keep, sizeof(keep), VOLUME "/again/keep/%ld", i);
+        snprintf(name, sizeof(name), AGAIN_NAME, 'a', i);
+        remove_last(name);
+        if (k % 4 == 3) {
+            remove_last(keep);
+            snprintf(other, sizeof(other), VOLUME "/again/w.%ld", i);
+            put(other, 'w', 0, i, 1);
+            note_synced(other);
+            continue;
+        }
+        snprintf(other, sizeof(other), AGAIN_NAME, 'h', i);
+        require(link(fill, other) == 0, other);
+        if (k % 4 == 2) {
+            snprintf(other, sizeof(other), VOLUME "/again/t.%ld", i);
+            move(other, name);
+            require(rename(other, name) == 0, name);
+            continue;
+        }
+        put(name, 'a', 1, i, k % 4 == 0);
+        if (k % 4 == 1)
+            sync();
+        note_synced(name);
+    }
+    say("ext2cut: given again\n");
 }
 
 /**
@@ -1350,15 +1433,15 @@ static void large(void)
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
  * `cut.closed=` it is `closed` of that many files; with
- * `cut.runtime=` it is `runtime` of that many rounds; with
- * `cut.sizes=` it is `tails` of that many files and `large`; with
- * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
- * `copies` with that many saves beside the copy; else `n` directories a
- * round for `rounds` rounds, with `every` between synced files, `per`
- * directories to the directory above, removed from the last back when
- * `cut.back` is given, the files behind lock files in place of the
- * directories when `cut.locks` is, and the temporary files beside them when
- * `cut.mix` is.
+ * `cut.runtime=` it is `runtime` of that many rounds; with `cut.again=` it
+ * is `again` of that many names; with `cut.sizes=` it is `tails` of that
+ * many files and `large`; with `cut.saves=` it is `saves` of that many
+ * files; with `cut.copy=` it is `copies` with that many saves beside the
+ * copy; else `n` directories a round for `rounds` rounds, with `every`
+ * between synced files, `per` directories to the directory above, removed
+ * from the last back when `cut.back` is given, the files behind lock files in
+ * place of the directories when `cut.locks` is, and the temporary files beside
+ * them when `cut.mix` is.
  */
 static void file_load(long n, long rounds, long every, long per)
 {
@@ -1368,6 +1451,7 @@ static void file_load(long n, long rounds, long every, long per)
     long copied = opt("cut.copy=", 0);
     long set_up = opt("cut.runtime=", 0);
     long shut = opt("cut.closed=", 0);
+    long given = opt("cut.again=", 0);
     pid_t mix = -1;
     long r;
 
@@ -1388,6 +1472,8 @@ static void file_load(long n, long rounds, long every, long per)
         closed(shut);
     if (set_up > 0)
         runtime(set_up);
+    if (given > 0)
+        again(given);
     if (sized > 0) {
         require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
         tails(sized);
@@ -1397,7 +1483,7 @@ static void file_load(long n, long rounds, long every, long per)
         saves(saved);
     if (copied > 0)
         copies(copied);
-    moved += sized + saved + copied + set_up + shut;
+    moved += sized + saved + copied + set_up + shut + given;
     for (r = 0; moved == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
