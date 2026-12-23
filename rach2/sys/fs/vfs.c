@@ -5786,6 +5786,23 @@ int vfs_sync_all(const struct vfs_mount *asked)
     return answer;
 }
 
+/* Covers each mount's `aged`, 64 bits, which i686 reads in two. */
+static struct spinlock aged_lock = SPINLOCK_INIT_NAMED("mount.aged");
+
+/** Whether the age of `m` (`aged`) is at or before a nonzero `before`, the
+ * age then cleared. */
+static int aged_take(struct vfs_mount *m, uint64_t before)
+{
+    uint32_t flags = spin_lock_irqsave(&aged_lock);
+    int due = before != 0 && m->aged != 0 && m->aged <= before;
+
+    if (due) {
+        m->aged = 0;
+    }
+    spin_unlock_irqrestore(&aged_lock, flags);
+    return due;
+}
+
 void vfs_writeback_all(uint64_t before, uint64_t since)
 {
     int i;
@@ -5797,8 +5814,7 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
             vfs_enter(m) != 0) {
             continue;
         }
-        if (before != 0 && m->aged != 0 && m->aged <= before) {
-            m->aged = 0; /* before the writes, so an age kept meanwhile stays */
+        if (aged_take(m, before)) { /* before the writes, so an age kept meanwhile stays */
             if (m->type->ops->writeback) {
                 (void)m->type->ops->writeback(m, ~(uint64_t)0);
             }
@@ -5813,22 +5829,16 @@ void vfs_writeback_all(uint64_t before, uint64_t since)
     }
 }
 
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born)
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born)
 {
-    const struct vfs_mount *base = vfs_mount_base(mnt);
-    int i;
+    struct vfs_mount *base = mount_base(mnt);
+    uint32_t flags = spin_lock_irqsave(&aged_lock);
 
     born = born ? born : 1u;
-    for (i = 0; i < mount_slots; i++) {
-        struct vfs_mount *m = mounts[i];
-
-        if (m == base) {
-            if (m->aged == 0 || born < m->aged) {
-                m->aged = born;
-            }
-            return;
-        }
+    if (base->aged == 0 || born < base->aged) {
+        base->aged = born;
     }
+    spin_unlock_irqrestore(&aged_lock, flags);
 }
 
 int vfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
