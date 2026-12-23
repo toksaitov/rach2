@@ -111,7 +111,8 @@ uint32_t rtc_step_count(void)
 const struct vfs_type vfs_krffs_type = {0, 0, 0, 1, 0, 0};
 static const struct vfs_type other_type = {0, 0, 0, 1, 0, 0};
 static const struct vfs_type plain_type = {0, 0, 0, 0, 0, 0};
-static const struct vfs_type unlocked_type = {.name = "unlocked", .reads_unlocked = 1};
+static const struct vfs_type unlocked_type = {
+    .name = "unlocked", .reads_unlocked = 1, .ends_unlocked = 1};
 static struct open_file *reader;
 static int old_node, new_node;
 static int pending, depth, waits, fails;
@@ -1732,6 +1733,63 @@ static void table_copies(void)
     check(allocations_held() == 0, "table copy releases every allocation");
 }
 
+static fd_table_t *socket_table; /* the table that `table_takes_socket` copies */
+static struct socket *socket_held;
+static int socket_refs, socket_ref_unlocked;
+
+/** Count the references a copy takes, and those it takes without the lock of
+ * the table it copies. */
+void socket_ref(struct socket *sock)
+{
+    socket_held = sock;
+    socket_refs++;
+    if (!socket_table || !socket_table->lock.locked) {
+        socket_ref_unlocked++;
+    }
+}
+
+/**
+ * Fork's copy of a table with one socket: the copy takes the socket's
+ * reference before it lets go of the table's lock, since a sharer's close may
+ * free the socket right after, and so does `fd_peek` with a reference.
+ */
+static void table_takes_socket(void)
+{
+    static process_t owner;
+    static int object;
+    fd_table_t table;
+    fd_table_t *copy;
+    fd_entry_t seen;
+    int fd, rc;
+
+    check(fd_table_init(&table) == 0 && (fd = fd_alloc(&table)) >= 0,
+          "a table with one descriptor");
+    fd_slot(&table, fd)->type = FD_TYPE_SOCKET;
+    fd_slot(&table, fd)->sock = (struct socket *)&object;
+    fd_install(&table, fd);
+    socket_table = &table;
+    copy = fd_table_copy(&table);
+    socket_table = NULL;
+    check(copy != NULL && socket_refs == 1 && socket_held == (struct socket *)&object,
+          "the copy takes one reference to the socket");
+    check(socket_ref_unlocked == 0, "and takes it under the table's lock");
+    socket_table = &table;
+    owner.fds = &table;
+    rc = fd_peek(&owner, fd, &seen, FD_PEEK_REF);
+    socket_table = NULL;
+    check(rc == 0 && socket_refs == 2 && socket_ref_unlocked == 0,
+          "and so does the copy of one descriptor");
+    fd_ofd_unref(seen.ofd);
+    if (copy) {
+        fd_ofd_unref(fd_slot(copy, fd)->ofd);
+        k_memset(fd_slot(copy, fd), 0, sizeof(*fd_slot(copy, fd)));
+        fd_table_delete(copy);
+    }
+    fd_free(&table, fd);
+    fd_table_free(&table);
+    check(allocations_held() == 0, "the copy with a socket releases every allocation");
+}
+
 /**
  * A descriptor the heap has no room for is ENOMEM, whether its description
  * or the table's growth fails, and leaves its slot free; a minimum at the
@@ -1926,6 +1984,7 @@ int main(void)
     child_allocations();
     shared_limits();
     table_copies();
+    table_takes_socket();
     allocation_errors();
     description_holders();
     description_watch();

@@ -290,6 +290,17 @@ int mq_root_made(struct ipcns *ns)
     return 0;
 }
 
+/** No row moves a record while another looks one up. */
+uint32_t pid_walk_begin(void)
+{
+    return 0;
+}
+
+int pid_walk_again(uint32_t mark)
+{
+    return mark != 0;
+}
+
 process_t *get_process(uint32_t pid)
 {
     (void)pid;

@@ -14,6 +14,7 @@
 #include "../lib/rcu.h"
 #include "../arch/arch.h"
 #include "../mm/kheap.h"
+#include "../network/socket/socket.h"
 
 /*
  * The reservations of one file, by the descriptions that hold them: Linux's
@@ -760,32 +761,30 @@ static uint32_t close_event(const struct open_file *ofd)
     return (ofd->watch_flags & OFD_WATCH_WRITE) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
 }
 
+/** Whether the end of a description takes the big lock for the node it has on
+ * `mnt`, NULL for none: unless the mount's type sets `ends_unlocked`. */
+static int node_end_big(const struct vfs_mount *mnt)
+{
+    return mnt && !vfs_mount_base(mnt)->type->ends_unlocked;
+}
+
 /**
  * Whether the end of description `ofd`, whose count reached 0, needs the
- * big lock: unless it names no file, or names a file or a directory of a
- * type that sets `reads_unlocked`, as ext2 does, with no pin and no
- * device or synthetic node, and in either case no inotify
- * watch may want its close (`inotify_desc_wanted`). Such a type's
- * `release` and `put` and the name record (`vfs_name_put`) take the big
- * lock where they need it, as Linux's last `fput` of a file takes no lock
- * but its own (`__fput`, fs/file_table.c:442). A type that also sets
- * `writes_unlocked` puts its access reservation under `ofd_lock` alone.
- * The description's record locks go under their list's lock (`lock_ofd_gone`).
+ * big lock: for a tree of mounts or a pin that it holds, for a node on a
+ * type whose `release` and `put` run under the lock (`ends_unlocked`), or
+ * for an inotify watch that may want its close (`inotify_desc_wanted`).
+ * Linux's last `fput` of a file takes no lock but its own (`__fput`,
+ * fs/file_table.c:442). The access reservation goes under `ofd_lock` alone,
+ * and the name record puts its directory as the description its file
+ * (`vfs_name_put`), except on the KRFFS root, whose description names no
+ * mount. The description's record locks go under their list's lock
+ * (`lock_ofd_gone`).
  */
 static int ofd_end_big(const struct open_file *ofd)
 {
-    if (ofd->tree ||
-        ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd)))) {
-        return 1;
-    }
-    if (ofd->vmnt) {
-        const struct vfs_type *type = vfs_mount_base(ofd->vmnt)->type;
-
-        return ofd->dev_mnt || ofd->synth_mnt || ofd->pin || !type->reads_unlocked ||
-               (ofd->access && !type->writes_unlocked);
-    }
-    return ofd->dev_mnt || ofd->synth_mnt || ofd->name || ofd->pin || ofd->access || ofd->opened ||
-           ofd->leaf;
+    return ofd->tree || ofd->pin || node_end_big(ofd->vmnt) || node_end_big(ofd->dev_mnt) ||
+           node_end_big(ofd->synth_mnt) || (!ofd->vmnt && (ofd->name || ofd->access)) ||
+           ((ofd->watch_flags & OFD_WATCH_OPEN) && inotify_desc_wanted(ofd, close_event(ofd)));
 }
 
 /**
@@ -1216,13 +1215,13 @@ static int slot_unready(const fd_entry_t *e)
  * Copy `src`'s entries into `dst`, a table nobody else has, under `src`'s
  * lock, first raising `dst` to `src`'s size; with `take`, clear in the copy
  * each slot that is closing and add a reference to each description the
- * copy names, before the lock goes, so that no closer of a sharer frees one
- * in between. A slot that is not ready is free, or reserved by an unfinished
- * open of a sharer, whose description the copy has no reference to, so it
- * is cleared in the copy either way. Whether it is ready is read before the
- * entry, since `fd_install` publishes a slot without the lock: a copy made
- * first could have part of the entry and find it published. 0, or -ENOMEM
- * when the heap has no room for `dst`'s growth.
+ * copy names, and to its socket, before the lock goes, so that no closer of a
+ * sharer frees one in between. A slot that is not ready is free, or reserved
+ * by an unfinished open of a sharer, whose description the copy has no
+ * reference to, so it is cleared in the copy either way. Whether it is ready
+ * is read before the entry, since `fd_install` publishes a slot without the
+ * lock: a copy made first could have part of the entry and find it published.
+ * 0, or -ENOMEM when the heap has no room for `dst`'s growth.
  */
 static int entries_copy(fd_table_t *dst, fd_table_t *src, int take)
 {
@@ -1244,6 +1243,9 @@ static int entries_copy(fd_table_t *dst, fd_table_t *src, int take)
             k_memset(d, 0, sizeof(*d));
         } else if (take) {
             fd_ofd_ref(d->ofd);
+            if (d->type == FD_TYPE_SOCKET) {
+                socket_ref(d->sock);
+            }
         }
     }
     fd_table_unlock(src, flags);
@@ -2420,6 +2422,9 @@ int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref)
             *out = *e;
             if (ref == FD_PEEK_REF) {
                 fd_ofd_ref(out->ofd);
+                if (out->type == FD_TYPE_SOCKET) {
+                    socket_ref(out->sock);
+                }
             }
             rc = 0;
         }

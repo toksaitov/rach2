@@ -120,7 +120,9 @@ void ptrace_syscall_stop(isr_params_t *tf, uint32_t nr, int leaving);
 /**
  * Attach the child `child` the current thread makes with the clone flags
  * `flags` to its tracer, when the options include the event this clone is;
- * the child then stops first. Returns the event to report, 0 for none.
+ * the child then stops first. The caller holds the list lock to write and the
+ * signal state's, so that a tracer that ends or detaches finds the child or
+ * is not given it. Returns the event to report, 0 for none.
  */
 int ptrace_fork_attach(process_t *child, uint32_t flags);
 

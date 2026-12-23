@@ -1302,6 +1302,7 @@ int ext2_truncate(struct vfs_mount *mnt, void *handle, uint64_t size, int stamp_
         ext2_stamp(n, T_MTIME | T_CTIME);
         rc = ext2_inode_store(em, n);
     }
+    n->data_changes++;
     ext2_node_unlock(n);
     return rc;
 }
@@ -1335,6 +1336,7 @@ static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
     k_memcpy(shared, n->shared, sizeof(shared));
     if (!ext2_batch_pending(em)) {
         n->nshared = 0;
+        ext2_node_relist(em, n);
     }
     n->writing++;
     spin_unlock_irqrestore(&em->share_lock, flags);
@@ -1347,6 +1349,7 @@ static int node_blocks_write(struct ext2_mount *em, struct ext2_node *n)
     flags = spin_lock_irqsave(&em->share_lock);
     if (rc != 0) {
         n->shared_over = 1;
+        ext2_node_relist(em, n);
     }
     last = --n->writing == 0;
     spin_unlock_irqrestore(&em->share_lock, flags);
@@ -1649,6 +1652,7 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
     if (rc != 0) {
         n->shared_over = 1;
         n->dirty_meta |= with_table;
+        ext2_node_relist(em, n);
     }
     spin_unlock_irqrestore(&em->share_lock, flags);
     if (rc != 0) {
@@ -1680,12 +1684,14 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
  * dirties a block before it lists it, as Linux's `mark_buffer_dirty_inode`
  * does. The look at the neighbours in
  * the node's table block takes the node table's lock (`table_unsynced`), and
- * the call no big lock.
+ * the call no big lock. A success notes the changes of the file it covers,
+ * those counted before it began (`n->data_synced`).
  */
 static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *n = handle;
+    uint32_t changes = n ? *(const volatile uint32_t *)&n->data_changes : 0;
     int rc;
 
     rc = ext2_writeback_drain(em);
@@ -1701,6 +1707,9 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
     if (rc == -EIO && n) {
         klog(KLOG_WARN, "ext2", "fsync: a write of the device failed");
         ext2_mark_error(em);
+    }
+    if (rc == 0 && n) {
+        n->data_synced = changes;
     }
     return rc;
 }

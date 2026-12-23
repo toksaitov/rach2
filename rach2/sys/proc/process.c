@@ -61,8 +61,10 @@ static struct pid_index *volatile pid_index;
 
 /* Odd while a writer moves records of the pid index from one chain to
  * another, by a growth or an exchange of ids, and counted up at the start
- * and at the end of each: a lookup without a lock that finds nothing while
- * it was odd, or that sees it changed, walks again. */
+ * and at the end of each: a lookup without a lock begins once it is even, and
+ * walks again when it found nothing and the count has changed
+ * (`pid_walk_begin`, `pid_walk_again`). Between the two a writer looks nothing
+ * up and takes no lock, since a lookup that waits for the end may hold it. */
 static volatile uint32_t pid_seq;
 
 /* The list lock (process.h). */
@@ -426,14 +428,18 @@ uint32_t proc_records(void)
     return *(volatile uint32_t *)&pid_records;
 }
 
-void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
+void proc_share_group(process_t *p, const process_t *with)
 {
     uint32_t flags = tasklist_write_lock();
 
     group_remove(p);
-    p->sid = sid;
-    p->pgid = pgid;
+    p->sid = with->sid;
+    p->pgid = with->pgid;
+    p->pgrp_serial = with->pgrp_serial;
     group_insert(p);
+    if (p->tg != with->tg) {
+        p->tg->tty_detached = with->tg->tty_detached;
+    }
     tasklist_write_unlock(flags);
 }
 
@@ -566,12 +572,16 @@ static int pid_reserve(void)
  * same PID namespace, with the `serial` of each id's lifetime, and the
  * leader's place with them, in one hold of the list lock, as Linux
  * 6.12.115's de_thread exchanges the whole PID objects and the leaders
- * (fs/exec.c:1112-1139). Neither allocation nor namespace counts change. */
+ * (fs/exec.c:1112-1139). Neither allocation nor namespace counts change. The
+ * report of a stop or a continue, which the leader's record keeps, moves in
+ * the same hold: a parent that looked between the two found a leader with
+ * nothing to report, and nobody woke it again. The signal lock, which whoever
+ * writes the report holds, is taken before the move begins (`pid_seq`). */
 void proc_exchange_pids(process_t *a, process_t *b)
 {
     uint32_t pid = a->pid;
     uint64_t serial = a->serial;
-    uint32_t flags = tasklist_write_lock();
+    uint32_t flags = tasklist_write_lock(), irq = signal_state_lock();
     process_t *led = key_of(a, KEY_PARENT) != 0 ? a : key_of(b, KEY_PARENT) != 0 ? b : NULL;
     struct pidns *ns;
     uint32_t i;
@@ -603,9 +613,11 @@ void proc_exchange_pids(process_t *a, process_t *b)
     }
     if (a->tg == b->tg && a->tg->leader == b) {
         a->tg->leader = a;
+        a->jc_status = b->jc_status;
         b->state = PROC_UNUSED;
     }
     pid_move();
+    signal_state_unlock(irq);
     tasklist_write_unlock(flags);
 }
 
@@ -1189,22 +1201,24 @@ static int32_t pid_next(uint32_t *pid)
  * starts, takes the next free pid here, as nothing finds a kernel thread by
  * its pid. `alloc_process` skips any pid that is still live, so a self-test's
  * record that outlived its test would push init to the next free number and
- * not collide with it.
+ * not collide with it. The new number is chosen before the move begins, since
+ * the choice looks records up (`pid_walk_begin`).
  */
 void proc_reclaim_boot_pids(void)
 {
-    uint32_t flags = tasklist_write_lock();
+    uint32_t pid, flags = tasklist_write_lock();
     process_t *p = get_process(1);
 
     if (p && p->tgid == 1 && !p->page_dir && !p->space_root) {
+        next_pid = 2;
+        if (pid_next(&pid) != 0) {
+            k_panic("process: no pid for a boot thread that holds pid 1");
+        }
         pid_move();
         pid_order_del(&init_pidns, p);
         pid_remove(p);
         group_remove(p);
-        next_pid = 2;
-        if (pid_next(&p->pid) != 0) {
-            k_panic("process: no pid for a boot thread that holds pid 1");
-        }
+        p->pid = pid;
         p->tgid = p->pid;
         p->sid = p->pid;
         p->pgid = p->pid;
@@ -1333,10 +1347,10 @@ static int process_parts(process_t *p, const process_t *parent, int thread, int 
     if (parent && share_fs) {
         ref_get(&parent->fs->refs);
         p->fs = parent->fs;
-    } else {
+    } else if (!parent) {
         p->fs = fs_new();
     }
-    return p->tg && p->cred && p->fs ? 0 : -ENOMEM;
+    return p->tg && p->cred && (p->fs || parent) ? 0 : -ENOMEM;
 }
 
 /** Give the standalone record `p` a table of descriptors with stdio: 0 or
@@ -1355,12 +1369,13 @@ static int process_stdio(process_t *p)
  * thread and share_fs reuse the parent's group and credentials, and its
  * directories, and are ignored without a parent; a child that is no thread
  * has a copy of the credentials, as Linux's copy_creds makes one, and a
- * standalone record the kernel's. The child has no files yet; a standalone
- * record has stdio. NULL on allocation failure, with no record published. The
+ * standalone record the kernel's. The child has no files yet, and no
+ * directories unless it shares them (`fork_fs`); a standalone record has
+ * stdio. NULL on allocation failure, with no record published. The
  * pid is `pid_next`'s, and when
  * every id is in use the result is NULL with `*error` -EAGAIN; any other
  * failure sets it to -ENOMEM. fork gives the child the parent's session
- * and process group in place of its own (`proc_set_group`).
+ * and process group in place of its own (`proc_share_group`).
  */
 static process_t *process_alloc(const process_t *parent, int thread, int share_fs, int32_t *error)
 {
@@ -1699,21 +1714,21 @@ void proc_thread_fold(process_t *t)
     ptimer_times_unlock(irq);
 }
 
-process_t *get_process(uint32_t pid)
+uint32_t pid_walk_begin(void)
 {
-    process_t *p;
+    uint32_t mark;
 
-    lockdep_assert_rcu_or_held(&tasklist_lock, INDEX_CALLER);
-    if (!pid_capacity) {
-        return NULL;
-    }
-    for (p = pid_table[pid & (pid_capacity - 1)]; p; p = p->pid_next) {
-        work_count[0]++;
-        if (p->pid == pid) {
-            return p;
-        }
-    }
-    return NULL;
+    do {
+        mark = pid_seq;
+    } while ((mark & 1u) != 0);
+    k_barrier();
+    return mark;
+}
+
+int pid_walk_again(uint32_t mark)
+{
+    k_barrier();
+    return pid_seq != mark;
 }
 
 /**
@@ -1723,34 +1738,37 @@ process_t *get_process(uint32_t pid)
  * its old chain, and the record stays in the heap until the walk's read
  * section ends (`proc_ref_put`). A growth or an exchange of ids moves
  * records between chains, which may take a walk off the chain it began on;
- * it marks `pid_seq`, and a walk that found nothing then walks again. A
- * record found is taken only while its count is above 0, as Linux's
- * get_task_struct is taken only on a task still in the pid's list.
+ * it marks `pid_seq`, and a walk that found nothing then walks again.
  */
-process_t *get_process_ref(uint32_t pid)
+process_t *get_process(uint32_t pid)
 {
     const struct pid_index *index;
     process_t *p;
-    uint32_t seq;
+    uint32_t mark;
 
-    rcu_read_lock();
-    for (;;) {
-        seq = pid_seq;
-        k_barrier();
+    lockdep_assert_rcu_or_held(&tasklist_lock, INDEX_CALLER);
+    do {
+        mark = pid_walk_begin();
         index = pid_index;
-        p = NULL;
-        if (index != NULL && (seq & 1u) == 0) {
-            for (p = index->pid[pid & (index->capacity - 1)]; p != NULL; p = p->pid_next) {
-                if (p->pid == pid) {
-                    break;
-                }
+        p = index != NULL ? index->pid[pid & (index->capacity - 1)] : NULL;
+        for (; p != NULL; p = p->pid_next) {
+            work_count[0]++;
+            if (p->pid == pid) {
+                return p;
             }
         }
-        k_barrier();
-        if (p != NULL || ((seq & 1u) == 0 && seq == pid_seq)) {
-            break;
-        }
-    }
+    } while (pid_walk_again(mark));
+    return NULL;
+}
+
+/** A record found is taken only while its count is above 0, as Linux's
+ * get_task_struct is taken only on a task still in the pid's list. */
+process_t *get_process_ref(uint32_t pid)
+{
+    process_t *p;
+
+    rcu_read_lock();
+    p = get_process(pid);
     if (p != NULL && !ref_get_live(&p->refs)) {
         p = NULL;
     }

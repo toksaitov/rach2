@@ -13,6 +13,7 @@
 #include "../../mm/mm.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/process.h"
+#include "../../proc/smp.h"
 
 /*
  * An address space's LDT is Linux's largest, LDT_ENTRIES descriptors of 8
@@ -123,8 +124,10 @@ int arch_mm_copy(struct mm *to, const struct mm *from)
     if (!to->ldt) {
         return -ENOMEM;
     }
+    bkl_enter(); /* a modify_ldt of another thread */
     k_memcpy(to->ldt, from->ldt, LDT_BYTES);
     to->ldt_entries = from->ldt_entries;
+    bkl_exit();
     return 0;
 }
 

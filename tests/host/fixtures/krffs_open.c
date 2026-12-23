@@ -41,6 +41,7 @@ static int mount_slots = 1;
  * size that differs from this one does not compile. */
 #define MOUNT_HASH 1024u
 static struct vfs_mount *mount_hash[MOUNT_HASH];
+static struct cred root_cred; /* root's, for both processes */
 static process_t writer, reader;
 static fd_table_t reader_files;
 static struct fs_struct dirs;
@@ -272,7 +273,7 @@ static const struct vfs_ops cache_ops = {
     .hold_unless_gone = cache_hold_unless_gone,
 };
 static const struct vfs_type cache_type = {
-    .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1};
+    .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1, .ends_unlocked = 1};
 
 /** Print `message` and exit 2: a lock or reference invariant of the kernel
  * code failed. */
@@ -893,15 +894,6 @@ int proc_is_kthread(const process_t *p)
  * (`walk_keep_take`), so no thread needs a spare keep. */
 static int walk_keep_spare(void)
 {
-    return 0;
-}
-
-/** No process of the fixture has a working directory or a root of its own. */
-int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
-{
-    (void)mnt;
-    (void)node;
-    (void)root;
     return 0;
 }
 
@@ -1572,6 +1564,7 @@ static void publication_open(int flags, int before)
 
     k_memset(&writer, 0, sizeof(writer));
     k_memset(&reader, 0, sizeof(reader));
+    writer.cred = reader.cred = &root_cred;
     writer.pid = 1;
     reader.pid = 2;
     writer.rlim[RLIM_NOFILE].cur = FD_TABLE_LIMIT;
@@ -2104,6 +2097,12 @@ static void visits(void)
     vfs_leave(&other);
     check(drain_wakes == 2, "and wakes who waits for any mount");
     drain_waiters[0] = 0;
+}
+
+/** No descriptor of the fixture is a socket. */
+void socket_ref(struct socket *sock)
+{
+    (void)sock;
 }
 
 /** Run the opens at relocation publication, then the locked walks once

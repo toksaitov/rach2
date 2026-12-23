@@ -437,7 +437,7 @@ int ptrace_fork_attach(process_t *child, uint32_t flags)
         return 0;
     }
     child->ptrace = self->ptrace & (PT_TRACED | PT_SEIZED);
-    proc_set_tracer(child, self->tracer);
+    proc_set_tracer_locked(child, self->tracer);
     child->ptrace_opts = self->ptrace_opts;
     if (child->ptrace & PT_SEIZED) {
         child->ptrace |= PT_START;
@@ -736,6 +736,28 @@ int ptrace_tracer_privileged(const process_t *t)
     return privileged;
 }
 
+/** Make the caller's process the tracer of `t`, which it may trace, with the
+ * options `opts`, and seized or not: 0, or -EPERM when `t` has ended or got a
+ * tracer meanwhile. */
+static int ptrace_take(process_t *t, int seize, uint32_t opts)
+{
+    uint32_t list = tasklist_write_lock();
+    uint32_t flags = signal_state_lock();
+    int rc = -EPERM;
+
+    if (t->state != PROC_ZOMBIE && t->state != PROC_UNUSED && !(t->ptrace & PT_TRACED)) {
+        proc_set_tracer_locked(t, current_proc->tgid);
+        t->ptrace_opts = opts;
+        t->ptrace_exit_seen = 0;
+        t->ptrace = PT_TRACED | (seize ? PT_SEIZED : 0);
+        proc_work_set(t, WORK_SIGNAL);
+        rc = 0;
+    }
+    signal_state_unlock(flags);
+    tasklist_write_unlock(list);
+    return rc;
+}
+
 /**
  * PTRACE_ATTACH and PTRACE_SEIZE: make the caller's process `t`'s tracer. The
  * caller's process needs privilege (`group_privileged`), or the caller its real
@@ -748,14 +770,16 @@ int ptrace_tracer_privileged(const process_t *t)
  * execve either, which sets the ids of its new image according to the tracer
  * the thread has (`exec_ids` in syscall_proc.c); Linux makes the attach wait
  * for the exec instead. No caller may attach to a thread of its own process, a
- * thread with no address space, or a thread already traced. ATTACH sends
- * the thread SIGSTOP; SEIZE takes the options in `opts` and stops nothing. 0,
- * -EPERM, or -EINVAL for an option SEIZE does not have.
+ * thread with no address space, or a thread already traced or ended. ATTACH
+ * sends the thread SIGSTOP; SEIZE takes the options in `opts` and stops
+ * nothing. The thread is found alive and untraced, and becomes the caller's,
+ * in one hold of the list lock and the signal state's, since it may end
+ * meanwhile without the big lock. 0, -EPERM, or -EINVAL for an option SEIZE
+ * does not have.
  */
 static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 {
     struct k_siginfo info;
-    uint32_t flags;
 
     if (t->tg == current_proc->tg || t->mm == NULL || (t->ptrace & PT_TRACED)) {
         return -EPERM;
@@ -770,13 +794,9 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
     if (seize && (opts & ~(unsigned long)PTRACE_O_MASK)) {
         return -EINVAL;
     }
-    proc_set_tracer(t, current_proc->tgid);
-    flags = signal_state_lock();
-    t->ptrace_opts = seize ? (uint32_t)opts : 0;
-    t->ptrace_exit_seen = 0;
-    t->ptrace = PT_TRACED | (seize ? PT_SEIZED : 0);
-    proc_work_set(t, WORK_SIGNAL);
-    signal_state_unlock(flags);
+    if (ptrace_take(t, seize, seize ? (uint32_t)opts : 0) != 0) {
+        return -EPERM;
+    }
     if (!seize) {
         k_memset(&info, 0, sizeof(info));
         info.code = SI_USER;

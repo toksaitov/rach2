@@ -368,10 +368,21 @@ struct ext2_node {
      * count as listed while a list is lost, as those of an inode with no node
      * do, whatever has the node since (`node_list_lost`, `table_names`). */
     int closed;
+    /* In the mount's table (`node_insert`), and then its place on
+     * `em->listed`, `listed_link` NULL off it (`ext2_node_relist`). */
+    int tabled;
+    struct ext2_node *listed_next, **listed_link;
     /* Set when a store changes a field of the inode other than its times,
      * and when the node is made, and cleared as an `fsync` writes the
      * table block: `fdatasync` writes that block only while it is set. */
     int dirty_meta;
+    /* The changes of the file's bytes and size, one for the load or the
+     * making of the node, counted under the node lock after each; and the
+     * count that the last `fsync` which succeeded read at its start. While
+     * they differ, what the file holds may not be on the medium, and a
+     * rename over another file writes all older changes first
+     * (`dir_replace`). */
+    uint32_t data_changes, data_synced;
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
@@ -590,6 +601,11 @@ struct ext2_mount {
      * (`bitmap_check` in ext2_alloc.c). */
     uint8_t *gd;
     struct ext2_node *nodes; /* the nodes in memory, from the heap, linked both ways */
+    /* Those of them with a list of shared blocks or a mark of one, the only
+     * ones a write of the whole device changes (`ext2_device_write_begin`):
+     * the name cache keeps some hundred thousand nodes, and a walk of all of
+     * them held interrupts off for milliseconds. */
+    struct ext2_node *listed;
     /* The same nodes by inode number: `node_buckets` chains, a power of
      * two, in `node_first` until the nodes outnumber them and in a table
      * from the heap after; NULL and 0 before the first node. The name cache
@@ -626,8 +642,9 @@ struct ext2_mount {
     struct spinlock table_lock;
     /* Keeps what an `fsync` reads of the lists of shared blocks: each
      * node's `shared`, `nshared`, `shared_over`, `writing`,
-     * `table_writing`, `unlisted`, `lost_list`, `closed` and `dirty_meta`,
-     * and the mount's `shared_lost`, `device_lost` and `device_writes`, as
+     * `table_writing`, `unlisted`, `lost_list`, `closed`, `dirty_meta`,
+     * `tabled` and place on `listed`, and the mount's `listed`,
+     * `shared_lost`, `device_lost` and `device_writes`, as
      * Linux keeps an inode's list of metadata buffers under the mapping's
      * `i_private_lock` (fs/buffer.c:475-486). Taken under the cache's walks
      * and its spinlock (`table_names`), so nothing under it calls the
@@ -859,6 +876,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
 int ext2_em_write_out(struct vfs_mount *mnt);

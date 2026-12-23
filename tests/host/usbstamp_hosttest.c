@@ -573,6 +573,22 @@ int proc_is_kthread(const process_t *p)
     return 0;
 }
 
+/** No row lists a thread for a later wake. */
+uintptr_t arch_atomic_cmpxchg_ptr(volatile uintptr_t *p, uintptr_t old, uintptr_t value)
+{
+    (void)p;
+    (void)value;
+    CHECK(0, "no list of wakes is made");
+    return old;
+}
+
+/** So none is held by such a list. */
+void proc_ref_get(process_t *p)
+{
+    (void)p;
+    CHECK(0, "no list of wakes is made");
+}
+
 /** Store `value` at `p` and return what was there: one thread. */
 unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int value)
 {

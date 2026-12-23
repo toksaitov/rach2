@@ -23,6 +23,7 @@
         {"assertion_id": "write", "checks": "while reclaim takes the file's pages, a finished write(2) shows in every shared read-only mapping, with no writable shared mapping of the file, and a private one holds bytes the file had since it was mapped and its own stores", "source": "scenario"},
         {"assertion_id": "store", "checks": "a store through a shared mapping shows in the others and outlives the page's reclaim", "source": "scenario"},
         {"assertion_id": "truncate", "checks": "after a truncation a page past the end gives SIGBUS in every mapping, one grown back reads as zeros until it is written, and none shows the bytes of the file that took the freed pages", "source": "scenario"},
+        {"assertion_id": "cut", "checks": "the same of a file that no mapping stores to, whose pages the faults have the file page cache read with no lock of the file held", "source": "scenario"},
         {"assertion_id": "punch", "checks": "a punched page of a tmpfs file reads as zeros in every shared mapping until it is written, and none shows the bytes of the file that took the freed pages", "source": "scenario"},
         {"assertion_id": "copy", "checks": "every word of an anonymous page that forks share is the one its process last stored, after the page went to the pool of compressed pages and came back", "source": "scenario"},
         {"assertion_id": "disk", "checks": "the same with the pool off, when the pages go to the partition", "source": "scenario"},

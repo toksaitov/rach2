@@ -498,9 +498,10 @@ fd_table_t *fd_table_new(void);
 fd_table_t *fd_table_dup(fd_table_t *src);
 
 /** `fd_table_dup` for fork: the copy also takes a reference to each
- * description it names, and drops each slot of `src` that is closing or
- * not yet published, as Linux's `dup_fd` drops a descriptor not yet
- * installed. Sockets' references are the caller's to add. */
+ * description it names and to each socket, so that the two tables release
+ * them independently and a seek through one is seen through the other, as
+ * POSIX says, and drops each slot of `src` that is closing or not yet
+ * published, as Linux's `dup_fd` drops a descriptor not yet installed. */
 fd_table_t *fd_table_copy(fd_table_t *src);
 
 /** Make `dst`, storage from `fd_table_dup`, a copy of `src` as it is now,
@@ -677,14 +678,16 @@ int fd_free_shared(fd_table_t *table, int fd, fd_entry_t *e);
  */
 fd_entry_t *fd_get(fd_table_t *table, int fd);
 
-/** `fd_peek`'s `ref`: a reference to the description. */
+/** `fd_peek`'s `ref`: a reference to the description and to its socket. */
 #define FD_PEEK_REF 1
 
 /** A copy of the entry for `fd` of `p`, another process or the caller, into
  * `*out`, taken under its table's lock (`fd_table_lock_of`), with a reference
- * to its description when `ref` is FD_PEEK_REF (0 for none), which the caller
- * gives back as a descriptor in flight is released; 0, or -EBADF when `p`
- * has no table or `fd_get` would find nothing. */
+ * to its description, and to the socket of one, when `ref` is FD_PEEK_REF (0
+ * for none), which the caller gives back as a descriptor in flight is
+ * released (`fd_peek_drop`): both are taken under the lock, since the owner
+ * may close the descriptor on another processor as soon as it goes. 0, or
+ * -EBADF when `p` has no table or `fd_get` would find nothing. */
 int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref);
 
 /** Whether `e`, an entry of a table whose lock the caller holds, is open:

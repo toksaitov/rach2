@@ -55,7 +55,7 @@ static void proc_set_tracer(struct process *p, uint32_t tgid);
 static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
-static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
+static void proc_share_group(struct process *p, const struct process *with);
 static uint32_t proc_user_records(const struct process *p);
 static void proc_tick_signal(struct process *p, int signo);
 static int proc_tick_signals_due(void);
@@ -553,9 +553,10 @@ static void exchange_rows(void)
     reap(b);
 }
 
-/* The record the waiting lookup looks for, and what it found. */
+/* The record the waiting lookup looks for, what it found, and whether it
+ * looks by `get_process_ref` or by `get_process`. */
 static process_t *wanted, *waited;
-static volatile int wait_started, wait_done;
+static volatile int wait_started, wait_done, wait_ref;
 
 /* The roles of the threads of a row, which `host_threads_run` passes. */
 static int role_reader = 0, role_writer = 1;
@@ -569,7 +570,7 @@ static void *move_thread(void *arg)
 
     if (arg == &role_reader) {
         wait_started = 1;
-        waited = get_process_ref(wanted->pid);
+        waited = wait_ref ? get_process_ref(wanted->pid) : get_process(wanted->pid);
         wait_done = 1;
         return 0;
     }
@@ -583,8 +584,9 @@ static void *move_thread(void *arg)
 }
 
 /** A lookup that begins while a move of records between chains is under
- * way walks again once it ends, and finds the record. */
-static void move_rows(void)
+ * way, with a reference or, with `ref` 0, without one, walks again once it
+ * ends, and finds the record. */
+static void move_rows(int ref)
 {
     void *args[2];
 
@@ -594,10 +596,13 @@ static void move_rows(void)
     if (!wanted) {
         return;
     }
+    wait_started = 0;
+    wait_done = 0;
+    wait_ref = ref;
     pid_move();
     check(host_threads_run(2, move_thread, args) == 0, "the threads of the move row run");
     check(waited == wanted && (pid_seq & 1u) == 0, "the lookup finds the record after the move");
-    if (waited) {
+    if (waited && ref) {
         proc_ref_put(waited);
     }
     reap(wanted);
@@ -737,7 +742,8 @@ int main(void)
     churn_rows();
     growth_rows();
     exchange_rows();
-    move_rows();
+    move_rows(1);
+    move_rows(0);
     if (failures) {
         printf("proc-ref-test: %d failures\n", failures);
         return 1;

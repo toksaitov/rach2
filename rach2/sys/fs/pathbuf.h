@@ -172,10 +172,6 @@ int fs_cwd_set(struct fs_struct *fs, const char *path);
 /** `fs_cwd_set` of the calling thread, or of one that a fork builds. */
 int proc_cwd_set(struct process *p, const char *path);
 
-/** Give `to` the working directory path of `from`, for fork: 0 or
- * -ENOMEM. */
-int proc_cwd_copy(struct process *to, const struct process *from);
-
 /** Free a record's path pages. The working directory's path, a long one in
  * the heap included, belongs to the `fs_struct` and is freed with it when
  * its last reference goes (`proc_fs_put`). */

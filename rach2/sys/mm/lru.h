@@ -168,6 +168,10 @@ void lru_remember(uint32_t a, uint32_t b, uint32_t bits);
  * recent. Returns 1 when it was recent, 0 otherwise. Any context. */
 int lru_refault(uint32_t a, uint32_t b, uintptr_t phys);
 
+/** `lru_refault` of each page `first + i` of the file `a` that bit i of
+ * `which` names, in the frame `phys[i]`. */
+void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t *phys);
+
 /** Whether the page named by `a` and `b`, about to be read from the disk,
  * went recently enough that `lru_refault` would activate it, so that the
  * read is a stall of memory (psi.h). Looks, and changes nothing. Any

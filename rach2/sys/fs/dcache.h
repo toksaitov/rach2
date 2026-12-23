@@ -54,18 +54,21 @@ struct walk_seen;
  */
 
 /* The bounds of the number of names kept, which grows with the machine's
- * memory. */
+ * memory. Each name of ext2 keeps the record of its inode in memory. A sync
+ * that writes the whole device visits, with interrupts off, only the records
+ * with a list of blocks for their fsync (`ext2_device_write_begin`), so the
+ * names kept add nothing to its time. */
 #define DCACHE_LEAST 8192u
 #define DCACHE_MOST  262144u
 
 /**
  * Size the cache for a kernel heap of `heap_pages` pages: a name for each
  * two of them, from DCACHE_LEAST to DCACHE_MOST. A short name of ext2 takes
- * 1152 bytes of the heap with the inode it holds, so a full cache is some 14
- * parts in 100 of the region. A desktop's programs name some 50,000 files, and
- * a cache with room for fewer keeps none of those a start asks for in turn.
- * Called once, before the first lookup; without
- * memory for the tables the cache stays at DCACHE_LEAST.
+ * 1152 bytes of the heap with the inode it holds, so a full cache is at most
+ * some 14 parts in 100 of the region. A desktop's programs name some 50,000
+ * files, and a cache with room for fewer keeps none of those a start asks for
+ * in turn. Called once, before the first lookup; without memory for the tables
+ * the cache stays at DCACHE_LEAST.
  */
 void dcache_init(uint32_t heap_pages);
 

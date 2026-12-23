@@ -15,6 +15,7 @@
 #include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/waketime.h"
+#include "../rtc.h"
 #include "../timer.h"
 #include "pressure.h"
 
@@ -31,9 +32,6 @@
 #define EXP_60s  1981u
 #define EXP_300s 2034u
 #define PSI_FREQ (2u * TICK_HZ + 1u)
-
-/* A span of ticks longer than `timer_now_us` measures safely. */
-#define CLOCK_SPAN (60u * TICK_HZ)
 
 /* The ticks between two samples of the groups' threads. */
 #define PSI_GROUP_TICKS 2u
@@ -110,11 +108,13 @@ struct psi_shares {
 static struct psi_shares shares;
 static uint32_t ready_seen;
 
-/* The clock: microseconds since the first reading, and the readings of
- * `timer_now_us` and the tick that moved it last. */
-static uint64_t clock_now;
-static uint32_t clock_us;
-static uint64_t clock_tick;
+/* Whether no state holds and no thread is marked, so that a change of the
+ * threads ready to run changes nothing while they are no more than the
+ * processors (`psi_sched_note`). Written under `psi_lock`, read without. */
+static volatile int quiet;
+
+/* The clock at the first reading, in microseconds of the monotonic clock. */
+static uint64_t clock_first;
 static int clock_started;
 
 /* The whole machine's states and the clock when their totals were last
@@ -149,26 +149,19 @@ static uint32_t lesser(uint32_t a, uint32_t b)
     return a < b ? a : b;
 }
 
-/** Move the clock to now and return it. The microsecond counter wraps
- * after 71 minutes, so a longer span is taken from the tick; a reading an
- * earlier caller passed moves nothing. Under `psi_lock`. */
+/** The clock: microseconds since the first reading, by the monotonic clock,
+ * as Linux's PSI counts cpu_clock (kernel/sched/psi.c), which reads the TSC
+ * and no device, since a wake and a switch read it under the run queues'
+ * lock. Under `psi_lock`. */
 static uint64_t psi_clock(void)
 {
-    uint32_t us = timer_now_us();
-    uint64_t ticks = tick_count();
+    uint64_t now = tick_div64((uint64_t)rtc_monotonic_ns(), 1000u, NULL);
 
     if (!clock_started) {
         clock_started = 1;
-    } else if (ticks - clock_tick > CLOCK_SPAN) {
-        clock_now += (ticks - clock_tick) * (1000000u / TICK_HZ);
-    } else if ((int32_t)(us - clock_us) > 0) {
-        clock_now += us - clock_us;
-    } else {
-        return clock_now;
+        clock_first = now;
     }
-    clock_us = us;
-    clock_tick = ticks;
-    return clock_now;
+    return now - clock_first;
 }
 
 /** Add `d` microseconds to each state of `a` that the shares `sh` of `of`
@@ -312,6 +305,7 @@ static void psi_change(void)
         shares = s;
         psi_sample_start();
     }
+    quiet = marked == NULL && !psi_held();
 }
 
 /** `decay` to the power `n` in the averages' fixed point, as Linux's
@@ -477,6 +471,9 @@ static void psi_mark(process_t *p, uint32_t f, int ready)
     psi_tally(f, 1u);
     psi_link(p, f);
     p->psi_flags = f;
+    if (marked) {
+        quiet = 0; /* before the shares read the threads ready to run */
+    }
     psi_change();
 }
 
@@ -582,13 +579,19 @@ void psi_memsleep_leave(int token)
     spin_unlock_irqrestore(&psi_lock, flags);
 }
 
+/** A change that comes between a mark's store of `quiet` and its count of the
+ * threads ready to run may find neither, and the sample of the next period
+ * then puts the shares right (`psi_sample`). */
 void psi_sched_note(struct process *p)
 {
     int ready = p->state == PROC_READY || p->state == PROC_RUNNING;
-    uint32_t f = p->psi_flags, flags;
+    uint32_t f = p->psi_flags, flags, n;
 
-    if (psi_woken(f, ready) == (f & PSI_TF_WOKEN) && sched_nr_runnable() == ready_seen) {
-        return; /* read without the lock: every change is noted after it */
+    if (psi_woken(f, ready) == (f & PSI_TF_WOKEN)) {
+        n = sched_nr_runnable();
+        if (n == ready_seen || (quiet && n <= (uint32_t)smp_cpu_count())) {
+            return; /* read without the lock: every change is noted after it */
+        }
     }
     flags = spin_lock_irqsave(&psi_lock);
     psi_mark(p, p->psi_flags, ready);
