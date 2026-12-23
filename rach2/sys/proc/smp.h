@@ -640,7 +640,9 @@ void smp_barrier(uint64_t cpus, int sync_core);
  * processor that is not online it does not run. Another processor runs it
  * in the interprocessor interrupt, or in a wait with interrupts off, which
  * answers requests: `fn` neither sleeps nor takes the big lock or a
- * spinlock its caller may hold. Any context but an NMI; interrupts are off
+ * spinlock its caller may hold, and never allocates or frees memory, since
+ * the wait may be the one for `heap_lock` in the middle of a kmalloc
+ * (`block_take`, mm/kheap.c). Any context but an NMI; interrupts are off
  * while the caller waits.
  */
 void smp_call(int cpu, void (*fn)(void *), void *arg);
