@@ -2,10 +2,11 @@
  * kprof.c: sample where Linux's kernel spends its time, until stdin closes, in
  * the form of Rach2's bkl/profile.
  *
- * Usage: kprof
+ * Usage: kprof [CYCLES]
  *
  * Each processor gives a sample for every 4 ms that it spends in the kernel
- * and not idle. Ten times a second the program prints `at SECONDS LOST`, the
+ * and not idle, or with CYCLES for every so many cycles of its kernel, by the
+ * counter's own interrupt, which code with interrupts off does not hold back. Ten times a second the program prints `at SECONDS LOST`, the
  * monotonic clock and the samples the kernel has dropped so far, and then a
  * line `KIND NUMBER PC PC PC PC COUNT` for each kind it saw since the last:
  * how the kernel was entered, `syscall` and the call's number, or 999 when the
@@ -228,7 +229,7 @@ static void flush(void)
     nrows = 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     static struct perf_event_mmap_page *rings[CPUS];
     struct perf_event_attr attr;
@@ -242,9 +243,9 @@ int main(void)
     }
     memset(&attr, 0, sizeof(attr));
     attr.size = sizeof(attr);
-    attr.type = PERF_TYPE_SOFTWARE;
-    attr.config = PERF_COUNT_SW_CPU_CLOCK;
-    attr.sample_period = PERIOD;
+    attr.type = argc > 1 ? PERF_TYPE_HARDWARE : PERF_TYPE_SOFTWARE;
+    attr.config = argc > 1 ? PERF_COUNT_HW_CPU_CYCLES : PERF_COUNT_SW_CPU_CLOCK;
+    attr.sample_period = argc > 1 ? strtoul(argv[1], NULL, 10) : PERIOD;
     attr.sample_type = PERF_SAMPLE_CALLCHAIN;
     attr.exclude_user = 1;
     attr.exclude_idle = 1;

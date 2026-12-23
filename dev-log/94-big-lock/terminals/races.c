@@ -17,7 +17,9 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,7 +31,8 @@ enum {
     SLAVE_WRITE,     /* the slave found alive, its bytes not yet written */
     SLAVE_TAKE,      /* a line found ready, not yet taken */
     MASTER_PIECE,    /* the first 512 bytes read, the next not yet taken */
-    SLAVE_OPEN       /* the pair found, the descriptor not yet made */
+    SLAVE_OPEN,      /* the pair found, the descriptor not yet made */
+    LIST_WALK        /* on another pair, on the way to the slave's own */
 };
 
 static int m, s, number;
@@ -88,6 +91,38 @@ static void say(const char *what, long n, int error)
 {
     printf("  %s: %ld%s%s, %.0f ms after the start\n", what, n, n < 0 ? " " : "",
            n < 0 ? strerror(error) : "", now() - began);
+}
+
+/* An fstat of the slave, as its type, its mode and its device's numbers. */
+static void look(const char *what)
+{
+    struct stat st;
+
+    if (fstat(s, &st) != 0) {
+        printf("  %s: %s\n", what, strerror(errno));
+        return;
+    }
+    printf("  %s: mode %o, device %u:%u\n", what, (unsigned)st.st_mode, major(st.st_rdev),
+           minor(st.st_rdev));
+}
+
+/* The other side of race 7: a pair of its own, last made and so first in the
+ * list, closed while the fstat stands on it, and its memory, 8 pages, taken by
+ * a call that fills it with 0. */
+static void other_pair(void)
+{
+    static const char zeros[30000];
+    int f = open("/tmp/f", O_RDWR | O_CREAT, 0600);
+    int other = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+
+    if (f < 0 || other < 0) {
+        printf("races: no other pair: %s\n", strerror(errno));
+    }
+    ready[1] = 1;
+    turn();
+    close(other);
+    fsetxattr(f, "user.race", zeros, sizeof(zeros), 0);
+    _exit(0);
 }
 
 static void gather(void)
@@ -223,6 +258,32 @@ int main(void)
     i = number;
     pair(0);
     printf("  the next pair has %s number\n", i == number ? "the same" : "another");
+    close(s);
+    close(m);
+
+    printf("races: 7: another pair closes beside an fstat of a slave that TIOCGPTPEER opened with "
+           "no devpts mounted\n");
+    mkdir("/tmp", 0755);
+    mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
+    if (umount("/dev/pts") != 0) {
+        printf("  the devpts stays: %s\n", strerror(errno));
+    }
+    m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    i = 0;
+    ioctl(m, TIOCSPTLCK, &i);
+    s = ioctl(m, TIOCGPTPEER, O_RDWR | O_NOCTTY);
+    look("alone");
+    *ready = 0;
+    if (fork() == 0) {
+        other_pair();
+    }
+    while (!ready[1]) {
+    }
+    hold(m, LIST_WALK);
+    look("beside the close");
+    say("the fstat", 0, 0);
+    gather();
+    look("after it");
     printf("races: done\n");
     i = open("/proc/lockdep_stats", O_RDONLY);
     n = i < 0 ? 0 : read(i, buf, sizeof(buf));

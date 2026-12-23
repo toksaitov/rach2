@@ -107,11 +107,24 @@ On 7c5becf93 the manager read 209 timer interrupts a second on the LENOVO at the
 * **The kernel itself makes 14, and 10 of them are one thread.** `kueventd` compares the tables of devices with `/sys` every 100 ms, 14 to 24 us a pass in the guest, under the big lock. The other 4 are the watch over the free memory, once a second, each processor's watchdog, the average load and the disk's writer.
 * **A listener adds 8 to 10.** While a program listens on a route socket, `watch_run` (`netlink.c`) compares every address and route with the last state, ten times a second.
 * **One wake of a sleeping program costs one interrupt,** no more: the tick that an idle processor may keep after a short sleep adds none.
-* **So the kernel's part of the 209 is some 20 to 30,** and the rest must be programs that sleep and wake, and drivers' timers that the guest has not. That is a conclusion from the guest. The count of each thread's wakes on the LENOVO, which the next trial can read, will name them.
+* **So the kernel's part of the 209 is some 20 to 30,** and the rest is programs that sleep and wake, and drivers' timers that the guest has not.
+
+**On the LENOVO the wired card makes half of them.** The manager read `bkl/tick` over 60 s of the idle login window, 262 timer interrupts a second. A row counts a function's runs, and one interrupt may run several:
+
+| Function | Runs a second |
+|---|---:|
+| The wired card's look for a missed message (`netdev`) | 131 |
+| USB | 46 |
+| Deadlines of threads and descriptors (`event`) | 45 |
+| Processor time | 27 |
+| `ath9k` | 20 |
+| `netlink` | 11 |
+
+All threads together wake 58 times a second, `kwlan` 15 and `kueventd` 10 of them. The card's look counts every bit of the status register as a missed message (`r8168_look`, `rtl8168.c:1643`), also those the driver has not enabled. One of these, that no descriptor is left to send, stands after each frame sent, and the look then comes back each millisecond until the next frame arrives. Its repair is #6915.
 
 **Linux has neither of the two comparisons.** Its driver core sends the event as a device comes or goes (`device_add`, `drivers/base/core.c`), and each change of a link, an address or a route tells its listeners itself (`rtmsg_ifinfo`, `net/core/rtnetlink.c`). **The cure for `kueventd`** is a kick, which it has already (`sysfs_dev_kick`), from each place that changes a table: the disks and their sizes, the interfaces and their names, the radio switches and the backlights. A place forgotten would leave a device without its event, so the pass stays at first, once in some seconds, and logs what it finds that no kick told of. The network's comparison has many more such places, the timers of addresses among them, and is a step of its own. Neither is built. Together they are 20 wakes a second; `kueventd` takes a quarter of a millisecond of each second in the guest, and what the network's comparison takes is not measured.
 
-**`sleep 0.5` takes 510 ms on the LENOVO; the timer is not the reason.** In the guest a sleep of 500 ms takes 500.12 to 500.20 ms, and a static program started for that sleep 500.4 to 500.5, from its start to the end of the wait for it. The 10 ms are then in the start of the dynamic program or in the way they were measured; `time sleep 0` on the LENOVO decides.
+**`sleep 0.5` takes 510 ms on the LENOVO; the timer is not the reason.** In the guest a sleep of 500 ms takes 500.12 to 500.20 ms, and a static program started for that sleep 500.4 to 500.5, from its start to the end of the wait for it. The 10 ms are the start of the dynamic program: `sleep 0` takes 9.4 ms there, and `sleep 0.5` 509.4.
 
 ## 2. All sleepers stand in one list, under the one lock of all run queues
 
@@ -226,9 +239,9 @@ The last row says nothing by itself: with a sleep of always 7.3 ms it depends on
 
 ### The sleeps without the big lock
 
-Written on `later/sleeps`, over `later/timer-lists`: 2c25907d2 and 3723e79f2. It is a part of 94-9.4 and touches no write to a disk.
+Written on `later/sleeps-signals`, 219e1fc16, over `later/drm-queues` and the seventh system: 2c25907d2, 3723e79f2, a168b00f7 and f75063023, with the repair 74ed61a0d, its test and its assertion. It is a part of 94-9.4 and touches no write to a disk.
 
-The timer of a sleep went off on time, but the thread had to take the big lock again before its call could return. So it waited for whoever held that lock, spinning. Now `nanosleep` and `clock_nanosleep` run without it, native and i386, and so do the read and the last close of a timer descriptor. Linux takes no lock of the whole kernel in any of them (`hrtimer_nanosleep`, `kernel/time/hrtimer.c`; `timerfd_read_iter`, `fs/timerfd.c`). A sleep on a clock of processor time still takes it, since that clock's process is found under it.
+The timer of a sleep went off on time, but the thread had to take the big lock again before its call could return. So it waited for whoever held that lock, spinning. Now `nanosleep` and `clock_nanosleep` run without it, native and i386, and so do the read, the setting, the asking and the last close of a timer descriptor. Linux takes no lock of the whole kernel in any of them (`hrtimer_nanosleep`, `kernel/time/hrtimer.c`; `timerfd_read_iter`, `fs/timerfd.c`). A sleep on a clock of processor time still takes it, since that clock's process is found under it.
 
 A guest of 4 processors, one boot each: a sleep of 1 ms while another processor holds the lock 60 ms at a time. All were measured over `later/drm-queues` but the read after, on `later/sleeps` itself. Late by, us:
 
@@ -239,13 +252,17 @@ A guest of 4 processors, one boot each: a sleep of 1 ms while another processor 
 | The read of a timer descriptor | 55,737, 55,824 | 77, 139 |
 | A timed futex, without the lock for long | 52, 179 | 50, 203 |
 
+A setting call beside that held lock takes 1 us in the mean and 3 at the longest; before, 25 and 47. An old setting is told once and never twice, in 300,000 settings by three threads.
+
+**The first form could stop the whole machine.** `sleep_until` asked `signal_pending` without the big lock. With an ignored signal at the thread that call drops the signal, and the drop of a timer's signal takes `timer_lock` under `sig_lock`; a timer's post takes the two the other way round (`ptimer_post_due`), and only the big lock keeps them apart. The comment at `sig_lock` says so, and it was missed when the call left the lock. Loop m found it by reading and forced it: the guest stops within a second. Now a sleep looks at the thread's signal flag alone and judges a raised one under the big lock (74ed61a0d). The host test fails without that, and the lock checker states the order in `ptimer_rearm` and `ptimer_discard` (219e1fc16), where the first form panics at its first such signal. No test had an ignored signal of a timer beside a sleep, so none had seen it. No installed system had the fault.
+
 With nobody at the lock the sleeps end some 100 us late on both kernels, 50 of them the slack that Linux gives too.
 
 * **Where it shows:** only where somebody holds the big lock long. `wakelatmusl` with a computing and a calling thread on each processor has none of 384 waits more than 10 ms late, before and after; the longest is 8.68 and 4.16 ms. In November it had 158, the longest 80.92.
-* **Not explained:** a few `nanosleep`s of that one run were up to 24 ms late. A second run, of 3,300, had none over 281 us.
+* **The few that were up to 24 ms late waited behind a kernel thread.** `kueventd` spins for the big lock on the processor where the sleeper woke, and a kernel thread is not preempted. With it kept on that processor 41 of 3,896 sleeps were over 5 ms late, the longest 24,121 us; with no kernel thread there, none of 4,736; let go again, none of 4,743 (`kernel-thread-pin.c`).
 * **The answers stay,** over `later/drm-queues` but for the timer descriptor's: 18 rows of whole, cut, stopped, killed, absolute and refused sleeps, and the three i386 calls. On the lock checker's kernel the races of the sleeps, 78,689 wakes, and of a timer descriptor read by two threads, set, closed and made anew, 455,012 reads: none lost, early or doubled, and no report.
-* **Not checked:** i686 in a guest, a desktop, the LENOVO and the suites.
-* **What still takes the lock:** the making, setting and asking of a timer descriptor, all calls of the POSIX timers, `sigtimedwait` and `semtimedop`.
+* **Not checked:** a desktop, the LENOVO and the suites.
+* **What still takes the lock:** the making of a timer descriptor, all calls of the POSIX timers, `sigtimedwait`, `semtimedop`, and `restart_syscall`, so a sleep that goes on after a stop waits for the lock at its end.
 
 ## 3. One lock for every buffer of the graphics
 
@@ -357,7 +374,8 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 * `sleepers.c` times a sleep of 200 us and a byte's way between two processors beside 0 to 3,000 threads asleep.
 * `sleep-races.c` is the races of a deadline with a signal, a wake, a step of real time and the end of the process. The hold and the faults are in no commit: 80 us of spinning at the start of `sleep_timer_run`, and 20 us before the `schedule` of a sleep on real time (`sleep_until`).
 * `sleep-held.c` times sleeps of 1 ms, alone and while the thread named `holdbkl` holds the big lock, on the test kernel that `look.c` needs. `sleep-answers.c` is each answer of the two calls, and `sleep-i386.c` those of the three i386 calls, by `int 0x80` and without a library; its first lines say how to build it.
-* `timerfd-read.c` times the reads of a timer descriptor in the same way, counts that two readers and a poller take each expiration once, and races the reads against settings, closes and new descriptors of the same number. The last two parts run on any kernel.
+* `timerfd-read.c` times the reads of a timer descriptor in the same way, counts that two readers and a poller take each expiration once, times the setting call, counts that each old setting is told once, and races the reads against settings, closes and new descriptors of the same number. All but the timed parts run on any kernel.
+* `kernel-thread-pin.c` times sleeps on one processor beside the held lock with every kernel thread kept off it, and with one kept on it. It needs the same test kernel.
 * `timer-races.c` is the races of a program's timers with a new setting, a close, an exec, a step of real time and the end of the process. The hold is 30 us of spinning at the start of `ktimer_run` and `alarm_run`, before the lock, in no commit. Three of its rows once counted a stall of the host as a fault ([eighth.md](eighth.md)).
 * `timer-heap.c` times a sleep of 200 us and the settings beside 0 to 16,000 timer descriptors that wait for an hour.
 * `wait-cost.c` is the price of a timeout that does not run out. Both threads run under `SCHED_FIFO`, so that each round has two sleeps.

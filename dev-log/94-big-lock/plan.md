@@ -37,7 +37,7 @@ The names' rows hold it for 1.08 s, 47%. Holds of 0.1 ms and more were a fifth o
 |---|---|---|
 | system calls that take the big lock at their entry, x86-64 | 222 of 321 | 0 |
 | places that take it inside a call that began without it | 154 in 56 files | 0 |
-| tables of file operations that run under it | 76 of 87 | 0 |
+| tables of file operations that run under it | 76 of 87; on `later/file-ops` 69 | 0 |
 | waits for it in a start of Steam | 0.48, 0.62 s | none, and the waits for the locks in its place under 0.1 s |
 | processors that run the network's stack at once | 1 | all |
 | the longest hold with interrupts off in a step of a driver's thread | the whole USB step; on `later/usb-lock` the wait for the big lock before a report | the interrupt's own part |
@@ -246,15 +246,17 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 ### 94-6 Descriptors (fault 1; 3 tasks; waits for 94-4 in `syscall_fs.c`)
 
-1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899).
-2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`.
-3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds.
+1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899). `dup`, `dup2` and `dup3` are done with the next step.
+2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. Signalfd, inotify, pidfd, the random devices, dma-bufs and sync files are done, a3abab036 on `later/file-ops`, over the seventh system and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
+3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds. `select`, `pselect6`, `epoll_create`, the making of a pipe and a seek in a memfd or another file of a tmpfs are done with step 2. Memfds wait for tmpfs, 94-4.4.
 
 ### 94-7 The network (fault 4; 8 tasks; waits for nothing)
 
 1. Sockets and their life. 2. TCP. 3. UDP, raw and packet sockets. 4. Routes, neighbours, addresses and devices. 5. IPv6. 6. Netlink. 7. Filters, connection tracking, translation and the bridge. 8. The cards and the wireless stack.
 
 Unix sockets, which stand beside these, are done, d96456a39 on `later/unix-sockets`, joined with the seventh system 39723e030 and not installed; [unix-sockets.md](unix-sockets.md) has the figures. Their big lock was one list of all sockets under one lock: a datagram beside 1000 idle sockets takes 0.53 us in place of 6.6. The inode number and the walk of a path still take the big lock and go with `later/sockets` and `later/one-walk`.
+
+Done on `later/sockets` and `later/net-paths`, not installed: 1, 2, 3, the calls of 5, and of 8 the wired cards, virtio, the loopback and the network's timers. A packet arrives and leaves under `net_lock` alone, a spinlock now, one processor at a time. [sockets.md](sockets.md) has the figures and what is left: 4, 6, 7, the wireless stack, and the splitting of `net_lock`, which pays only once a packet meets no lock that all processors share.
 
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 
@@ -266,7 +268,7 @@ Unix sockets, which stand beside these, are done, d96456a39 on `later/unix-socke
 
 ### 94-9 The rest (fault 1; 12 tasks)
 
-1. Signals. 2. Ids and limits. 3. Scheduling. 4. Time and timers. The sleeps and a timer descriptor's read are done, 3723e79f2 on `later/sleeps`, over `later/timer-lists` and not installed ([timers-graphics.md](timers-graphics.md), chapter 2): while another processor holds the lock 60 ms, a sleep of 1 ms ends 0.1 ms late in place of 59. 5. System V and message queues. 6. io_uring. 7. Reclaim, swap and the memory policies. 8. Mounts, after #6899. 9. FAT, exFAT, KRFFS, overlay and FUSE. 10. Terminals and input. Input is done, 4079e29af on `later/input-lock`, over `later/sixth` and not installed, and [input.md](input.md) has the figures: a USB report's longest wait for the big lock went from 15.4 and 48.7 ms to none. The terminals are done, b60b68fc6 on `later/tty-lock`, over the seventh system and not installed, but for the console's output and keys, the opens and last closes, and the sessions; [terminals.md](terminals.md) has the figures: 4000 bytes of output in each of four pseudo-terminals at once take 15 to 18 us in place of 122 to 128. 11. Cameras, the DRM's rest and the frame buffers; the queued pictures and the question for the master are done, a7a3f8a5c on `later/drm-queues`, over `later/timer-lists` and not installed ([timers-graphics.md](timers-graphics.md), chapter 4). 12. KVM and VFIO.
+1. Signals. 2. Ids and limits. 3. Scheduling. 4. Time and timers. The sleeps and a timer descriptor's read, setting and asking are done, 219e1fc16 on `later/sleeps-signals`, over the seventh system and not installed ([timers-graphics.md](timers-graphics.md), chapter 2): while another processor holds the lock 60 ms, a sleep of 1 ms ends 0.1 ms late in place of 59. 5. System V and message queues. 6. io_uring. 7. Reclaim, swap and the memory policies. 8. Mounts, after #6899. 9. FAT, exFAT, KRFFS, overlay and FUSE. 10. Terminals and input. Input is done, 4079e29af on `later/input-lock`, over `later/sixth` and not installed, and [input.md](input.md) has the figures: a USB report's longest wait for the big lock went from 15.4 and 48.7 ms to none. The terminals are done, b60b68fc6 on `later/tty-lock`, over the seventh system and not installed, but for the console's output and keys, the opens and last closes, and the sessions; [terminals.md](terminals.md) has the figures: 4000 bytes of output in each of four pseudo-terminals at once take 15 to 18 us in place of 122 to 128. 11. Cameras, the DRM's rest and the frame buffers; the queued pictures and the question for the master are done, a7a3f8a5c on `later/drm-queues`, over `later/timer-lists` and not installed ([timers-graphics.md](timers-graphics.md), chapter 4). 12. KVM and VFIO.
 
 ### 94-10 The lock (1 task; waits for all but 94-11)
 
@@ -276,16 +278,16 @@ Unix sockets, which stand beside these, are done, d96456a39 on `later/unix-socke
 
 `sched_lock` (`rach2/sys/proc/sched.c:41`) is one lock for the run queues of all processors. A wake or a switch on one processor stops every other one, whatever they run. The walk over all sleepers, which held it too, is gone (1b5bbfe59 on `later/sleepers`). Linux has a lock in each queue (`struct rq`, `kernel/sched/sched.h:1120`). This is a fault of design like fault 1, in a smaller place. [The page on timers](timers-graphics.md) has it as the last step of its chapter 2. It had to wait until the sleepers left their single list, since each interrupt walked them under this lock, and no lock of one queue covers threads of all.
 
-1. A lock for each thread, over its state, its policy and the processors it may use, as Linux's `pi_lock`. A wake takes it, waits until the thread has left its old processor, and only then chooses a queue (`try_to_wake_up`, `kernel/sched/core.c:4137`). What reads or moves a thread takes it and then the queue's lock, and looks again whether the thread is still there (`task_rq_lock`, `core.c:743`). The 28 takes of `sched_lock` in 11 files outside `sched.c` are sorted here: which need a thread, which a queue and which only a count.
+1. A lock for each thread, over its state, its timed wait, its policy and the processors it may use, as Linux's `pi_lock`. Done, 0f16aed9b on `later/run-queues`, over `later/sleepers` and the seventh system and not installed. [The page on the threads' locks](thread-lock.md) has the counts, two faults that went with it, and the takes of `sched_lock` outside `sched.c`, sorted by what each guards. A sleep with a time takes the shared lock 5 times in place of 7. One part goes with the second task, since it changes nothing while the queues share a lock: a wake that waits until the thread has left its old processor, and only then chooses a queue (`try_to_wake_up`, `kernel/sched/core.c:4137`).
 2. A lock for each queue. A switch takes its own processor's alone. The balance takes threads off the busier queue under that queue's lock, marks them as moving, and puts them on its own under its own, never both at once (`detach_tasks` and `attach_tasks`, `kernel/sched/fair.c:9823`, `9988`). Where two are needed, they are taken in the order of the processors (`double_rq_lock`, `core.c:703`). Our choice of a real-time thread reads the lists of all processors (`sched_find_rt`). It becomes Linux's push and pull between queues (`kernel/sched/rt.c`).
 
-The wait for `sched_lock` was counted first: in real starts it is a few milliseconds, so **the step waits** until forks have left the big lock or a machine has more processors. [The page on the run queues](run-queues.md) has the figures. The step is done when a wake and a switch take no lock that another processor's queue needs, and when the time of a byte's way between two processors stays the same beside other pairs that do the same.
+The wait for `sched_lock` was counted first: in real starts it is a few milliseconds, so **the second task waits** until forks have left the big lock or a machine has more processors. [The page on the run queues](run-queues.md) has the figures. The step is done when a wake and a switch take no lock that another processor's queue needs, and when the time of a byte's way between two processors stays the same beside other pairs that do the same.
 
 The heap's one lock, `heap_lock`, is the same fault in `kmalloc` and `kfree`. It waits for nothing and is written, on a branch of its own: [heap.md](heap.md).
 
 ### The order
 
-94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). 94-11 waits, by its measurement, and holds up no other step.
+94-0 and 94-1 are under way. 94-2 follows before every change of names, since names, processes and memory all rest on it, and in it ext2's inodes first, which both #6899 and #6897 need. Then 94-3, and 94-5.1, whose holds are the longest. 94-3, 94-6.2 and 94-7 can run beside them. 94-8 rests on a timer that each part owns and on one queue for work that may sleep, both written on `later/timers` (#6898). The second task of 94-11 waits, by its measurement, and holds up no other step.
 
 ## The proof
 

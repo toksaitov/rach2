@@ -3,7 +3,7 @@
 # run.sh: the starts of six programs, in an order that is always the same, so
 # that two kernels compare.
 #
-# Usage: run.sh first|cold|warm|counting|unwatched [PROGRAM...]
+# Usage: run.sh first|cold|warm|counting|unwatched|counters|stacks [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
@@ -21,10 +21,17 @@
 # what these cost. `unwatched` starts each four times, once without a count,
 # then with the profile alone, with the samples too, and with the profile
 # alone, to show what the samples add to each part of the kernel's time, also
-# on Linux. `install` has Steam's updater install its last update once
-# more, from the packages that it keeps (install.py). `copies` starts Steam
-# three times as it is and three times with the copies of its container's
-# files, which a start removes and makes anew, removed before it, in turn.
+# on Linux. `counters` starts each once without a count, then four times with
+# the processors' own count of cycles and instructions and twice each with
+# those of the page walks and of the cache misses (start.py -p), without the
+# profile and the samples, whose work they would count; `table.py -m run
+# -m walk -m miss` prints them. `stacks` starts each once without a count and
+# then three times with the kernel's stacks sampled by a counter's interrupt
+# (start.py -i). `install` has Steam's updater install its
+# last update once more, from the packages that it keeps (install.py).
+# `copies` starts Steam three times as it is and three times with the copies
+# of its container's files, which a start removes and makes anew, removed
+# before it, in turn.
 # `memory` starts it three times as it is and three times with the container's
 # runtime, the old copy in it, on a tmpfs bound over it, in turn; it says what
 # the tmpfs holds, and unmounts it after each start and when it is stopped.
@@ -80,7 +87,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | unwatched | install | copies | memory | same | without-* | ahead-*) ;;
+first | cold | warm | counting | unwatched | counters | stacks | install | copies | memory | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -149,6 +156,8 @@ if [ "$(uname -s)" = Linux ] && [ ! -e /sys/kernel/debug/bkl ] && [ ! -x kprof ]
 fi
 alone || { echo "start: somebody is signed in" >&2; exit 1; }
 systemctl is-system-running --wait > /dev/null
+# On Linux the counters' device is a module.
+[ "$mode" != counters ] || [ -e /dev/cpu/0/msr ] || modprobe msr || exit 1
 trap 'sh desk.sh down; [ ! -e $lock ] || echo 0 > $lock' EXIT
 trap 'exit 130' INT TERM HUP
 sh desk.sh up || exit 1
@@ -264,6 +273,18 @@ for program in ${*:-$PROGRAMS}; do
         one "$program-unwatched1" "$program" -k
         one "$program-watched1" "$program" -k -x
         one "$program-unwatched2" "$program" -k
+        ;;
+    counters)
+        one "$program-again" "$program"
+        for i in 1 2 3 4; do one "$program-run$i" "$program" -p run; done
+        for i in 1 2; do
+            one "$program-walk$i" "$program" -p walk
+            one "$program-miss$i" "$program" -p miss
+        done
+        ;;
+    stacks)
+        one "$program-again" "$program"
+        for i in 1 2 3; do one "$program-stacks$i" "$program" -i; done
         ;;
     counting)
         one "$program-again" "$program"

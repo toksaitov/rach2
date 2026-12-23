@@ -2,10 +2,15 @@
 """start.py: time one start of a program on desk.sh's desktop, from the command
 to its drawn window, and say what the machine did meanwhile.
 
-Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX] TAG COMMAND
+Usage: start.py [-n] [-k | -i] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX]
+                [-p SET] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
 -k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
+-i  profile the kernel by the interrupt of a counter that runs out each
+    million cycles of the kernel, which code with interrupts off does not
+    hold back: on Linux by kprof, on Rach2 by a test kernel with bkl/nmi,
+    which counts the waits for each spinlock too, as it does with -p
 -x  sample what the program's threads wait on, by waits
 -u  with -x on Rach2, follow the start: the names removed and made and each
     process's time every 0.1 s, and with -k the counts of each second, which
@@ -14,6 +19,8 @@ Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t R
 -s  the picture is the last once it stood still this long, 5 s without it
 -m  how long to watch the picture at most, 60 s without it
 -t  the title or the application id that the window must match
+-p  count SET, `run`, `walk` or `miss` of EVENTS, by the processors' own
+    counters, which only the LENOVO's kind of processor has as named there
 
 The window is the first toplevel that matches. It is drawn at the first
 picture of which nine tenths are the last one's. Every count ends there. The
@@ -43,6 +50,71 @@ OUT = HERE + "/out/"
 GROUP = "/sys/fs/cgroup/start6858/"
 BKL = "/sys/kernel/debug/bkl/"
 HZ = os.sysconf("SC_CLK_TCK")
+CYCLES = 1000000  # of the kernel's from one sample of -i to the next
+
+# The sets of -p: four events of a Haswell processor each, one for each
+# general counter that a thread has beside its sibling. An event has its name
+# here, its umask and code as tools/perf/pmu-events/arch/x86/haswell of Linux
+# 6.18 gives them, and the mode it counts in: 1 the programs', 2 the kernel's.
+EVENTS = {
+    "run": (("cycles, program", 0x003c, 1), ("instructions, program", 0x00c0, 1),
+            ("cycles, kernel", 0x003c, 2), ("instructions, kernel", 0x00c0, 2)),
+    "walk": (("cycles of walks for loads, program", 0x1008, 1), ("cycles of walks for stores, program", 0x1049, 1),
+             ("cycles of walks for code, program", 0x1085, 1),
+             ("100 MHz ticks beside an idle sibling, program", 0x023c, 1)),
+    "miss": (("misses of the second cache, program", 0x3f24, 1), ("misses of the last cache, program", 0x412e, 1),
+             ("misses of the first cache for code, program", 0x0280, 1), ("mispredicted branches, program", 0x00c5, 1)),
+}
+# What every set counts besides: the cycles at the rate without turbo and at
+# the rate of the moment, of which the quotient is the rate, and the
+# interrupts of the firmware.
+ALWAYS = (("cycles at the nominal rate", 0xe7), ("cycles at the real rate", 0xe8), ("firmware interrupts", 0x34))
+SELECT, COUNT, CONTROL = 0x186, 0xc1, 0x38f
+
+
+class Pmu:
+    """The processors' general counters with a set of EVENTS, without their
+    interrupt. Rach2's lockup detector holds a fixed counter, which stays on;
+    Linux uses the general ones only for perf."""
+
+    def __init__(self, name):
+        if not re.search(r"^model\s*: 69$", text("/proc/cpuinfo"), re.M):
+            sys.exit("start: -p: the events are those of processor model 69")
+        self.events = EVENTS[name]
+        self.cpus = [os.open("/dev/cpu/%d/msr" % n, os.O_RDWR) for n in range(os.cpu_count())]
+        self.kept = [self.get(cpu, CONTROL) for cpu in self.cpus]
+        for cpu, kept in zip(self.cpus, self.kept):
+            for n, (_, event, mode) in enumerate(self.events):
+                self.put(cpu, SELECT + n, 0)
+                self.put(cpu, COUNT + n, 0)
+                self.put(cpu, SELECT + n, event | mode << 16 | 1 << 22)
+            self.put(cpu, CONTROL, kept | 0xf)
+
+    @staticmethod
+    def get(cpu, register):
+        """A register of a processor."""
+        return int.from_bytes(os.pread(cpu, 8, register), "little")
+
+    @staticmethod
+    def put(cpu, register, value):
+        """Set a register of a processor."""
+        os.pwrite(cpu, value.to_bytes(8, "little"), register)
+
+    def read(self):
+        """Each count over all processors."""
+        rows = [(e[0], COUNT + n) for n, e in enumerate(self.events)] + list(ALWAYS)
+        return {name: sum(self.get(cpu, register) for cpu in self.cpus) for name, register in rows}
+
+    def stop(self):
+        """Leave the counters as they were found, stopped."""
+        for cpu, kept in zip(self.cpus, self.kept):
+            for n in range(len(self.events)):
+                self.put(cpu, SELECT + n, 0)
+            self.put(cpu, CONTROL, kept)
+            os.close(cpu)
+
+
+PMU = []  # the one that -p made
 
 
 class Grid:
@@ -86,7 +158,8 @@ def spent(group):
 
 
 def counters(profile):
-    """Every count that a start is judged by, as it stands now."""
+    """Every count that a start is judged by, as it stands now, with what the
+    file `profile` of bkl/ holds when it is named."""
     c = {"t": time.monotonic()}
     c["cpu"] = [int(x) / HZ for x in text("/proc/stat").split("\n", maxsplit=1)[0].split()[1:9]]
     disk = [0] * 4
@@ -113,8 +186,18 @@ def counters(profile):
         w = re.match(r"(.+?) \d+ \d+ \d+ (\d+) ", line)
         if w:
             c["locks"][w[1]] = int(w[2])
+    c["tick"] = {}
+    for line in text(BKL + "tick").splitlines()[1:]:
+        w = line.split()
+        if len(w) == 5:
+            c["tick"][w[0]] = [int(w[1]), int(w[3])]
+    for pmu in PMU:
+        c["pmu"] = pmu.read()
+    if PMU or profile == "nmi":
+        c["spin"] = {" ".join(w[1:5]): [int(x) for x in w[5:]] for w in
+                     (x.split() for x in text(BKL + "nmi").splitlines()) if len(w) == 8 and w[0] == "spin"}
     if profile:
-        c["profile"] = text(BKL + "profile")
+        c["profile"] = text(BKL + profile)
         c["long"] = text(BKL + "long")
     return c
 
@@ -134,8 +217,8 @@ def causes(profile):
     rows = {}
     for line in profile.splitlines():
         w = line.split()
-        if len(w) == 7:
-            rows[" ".join(w[:6])] = rows.get(" ".join(w[:6]), 0) + int(w[6])
+        if len(w) >= 7 and w[0] != "spin":
+            rows[" ".join(w[:-1])] = rows.get(" ".join(w[:-1]), 0) + int(w[-1])
     return rows
 
 
@@ -239,7 +322,7 @@ def launch(a, env):
 def second():
     """The counts that a second of a start is told by: the profile's samples
     by entry alone, the calls, and the pressure."""
-    c, rows = counters(True), {}
+    c, rows = counters("profile"), {}
     for line in c["profile"].splitlines():
         w = line.split()
         if len(w) == 7:
@@ -310,50 +393,64 @@ def close(desk, before):
 def main():
     """Time the start that the arguments name."""
     ap = argparse.ArgumentParser()
-    for flag in "nkxu":
+    for flag in "nkixu":
         ap.add_argument("-" + flag, action="store_true")
     for flag, default in (("w", 90), ("s", 5), ("m", 60)):
         ap.add_argument("-" + flag, type=float, default=default)
     ap.add_argument("-t", default=".")
+    ap.add_argument("-p", choices=EVENTS)
     ap.add_argument("tag")
     ap.add_argument("command")
     a = ap.parse_args()
-    linux = a.k and not os.path.exists(BKL + "profile")
-    a.k = a.k and not linux
+    linux = (a.k or a.i) and not os.path.exists(BKL + "profile")
+    a.k = "" if linux else "nmi" if a.i else "profile" if a.k else ""
+    if a.k and not os.path.exists(BKL + a.k):
+        sys.exit("start: -i: this kernel has no bkl/nmi")
     env = dict(x.split("=", 1) for x in text(RUN + "/env").split("\0") if "=" in x)
     desk = zoom.Desktop({k: env[k] for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
     before = dict(desk.tops)
     if a.k:
-        with open(BKL + "profile", "w", encoding="ascii") as f:
-            f.write("kernel")
+        with open(BKL + a.k, "w", encoding="ascii") as f:
+            f.write("cycles %d" % CYCLES if a.i else "kernel")
         with open(BKL + "long", "w", encoding="ascii") as f:
             f.write("0")
     samplers = {}
-    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"])):
+    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"] + [str(CYCLES)] * a.i)):
         if wanted:
             with open(OUT + a.tag + "." + name, "w", encoding="ascii") as f:
                 samplers[name] = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=f)
     if linux:
         time.sleep(0.5)  # kprof reads the kernel's symbols first
-    c0 = counters(False)
+    if a.p:
+        PMU.append(Pmu(a.p))
+        if os.path.exists(BKL + "nmi"):
+            with open(BKL + "nmi", "w", encoding="ascii") as f:
+                f.write("spinlocks")
+    c0 = counters("")
     t0 = time.monotonic()
     p = launch(a, env)
     seconds = [second()] if a.k and a.u else []
     found, seen = window(a, desk, before, t0, seconds)
     first = counters(a.k)
     drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
-    for sampler in samplers.values():
-        sampler.stdin.close()
-        sampler.wait()
+    while PMU:
+        PMU.pop().stop()
+    for one in samplers.values():
+        one.stdin.close()
+        one.wait()
+    if a.k == "nmi":
+        with open(BKL + a.k, "w", encoding="ascii") as f:
+            f.write("off")
     profile, held = last.pop("profile", ""), last.pop("long", "")
     if linux:
         profile = sampled(OUT + a.tag + ".kprof", t0, t0 + (drawn or a.w))
         os.remove(OUT + a.tag + ".kprof")
-    for spare in ("profile", "long"):
+    spins = last.pop("spin", {})
+    for spare in ("profile", "long", "spin"):
         first.pop(spare, None)
     r = {"tag": a.tag, "command": a.command, "kernel": text("/proc/version").strip(), "uptime": t0,
          "shut": a.n, "window": found and round(found - t0, 3), "drawn": drawn, "pictures": like,
-         "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile),
+         "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile), "spins": spins, "cycles": a.i and CYCLES,
          "long": longest(held), "lost": int((re.findall(r"^lost (\d+)", profile, re.M) or [0])[0]), "processes": program()}
     r["seconds"] = [dict(less(x, y), t=y["t"]) for x, y in zip(seconds, seconds[1:])]
     if a.x:

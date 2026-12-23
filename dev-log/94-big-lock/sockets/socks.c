@@ -4,8 +4,9 @@
  * and reset beside each other, a listener that comes and goes, descriptors
  * shared by threads, vectors of two writers on one socket, a receive onto pages
  * of a file, a network namespace that ends under its sockets, a card, an
- * address and a route that go under traffic, and readers of /proc/net/tcp
- * beside all of it.
+ * address and a route that go under traffic, datagrams that two readers of one
+ * socket take, threads with a connection each, buffers that go during a call, packet sockets on a card that
+ * goes, and readers of /proc/net/tcp beside all of it.
  *
  * so.cases=LETTERS on the kernel's line picks the parts (`parts`), and
  * so.ms=N how long each runs. Ends with "socks: done, N faults".
@@ -15,7 +16,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <net/if_arp.h>
+#include <net/ethernet.h>
+#include <net/route.h>
+#include <netinet/ip_icmp.h>
 #include <netinet/tcp.h>
+#include <netpacket/packet.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -878,6 +884,188 @@ static void *card(void *arg)
     return i == 0 ? mirror(0) : i == 1 ? breaker(0) : caller((void *)(intptr_t)(i - 2));
 }
 
+/* ---- g, a, k, h, u: what a packet's way reads goes away under it: a route
+ * (g), the card's address (a), the card (k), a neighbour's address (h), and a
+ * datagram socket that closes beside the datagrams for it (u) ----
+ *
+ * The card is a TAP device with two neighbours set by hand, and connections are
+ * begun through it, each of which sends one SYN from its connect. */
+
+static int w_tap = -1;
+static const char w_kinds[] = "gakhu";
+static volatile char w_kind;
+
+static int w_ioctl(unsigned long op, void *r)
+{
+    int rc, fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+    rc = ioctl(fd, op, r);
+    close(fd);
+    return rc;
+}
+
+static int w_card(unsigned long op, uint32_t addr, int flags)
+{
+    struct ifreq r;
+    struct sockaddr_in *a = (void *)&r.ifr_addr;
+
+    memset(&r, 0, sizeof(r));
+    strcpy(r.ifr_name, "tap7");
+    if (op == SIOCSIFFLAGS) {
+        r.ifr_flags = (short)flags;
+    } else {
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(addr);
+    }
+    return w_ioctl(op, &r);
+}
+
+static int w_neighbour(int last)
+{
+    struct arpreq r;
+    struct sockaddr_in *a = (void *)&r.arp_pa;
+
+    memset(&r, 0, sizeof(r));
+    a->sin_family = AF_INET;
+    a->sin_addr.s_addr = htonl(0x0A090002);
+    memset(r.arp_ha.sa_data, last, 6);
+    r.arp_ha.sa_data[0] = 2;
+    r.arp_ha.sa_family = 1; /* ARPHRD_ETHER */
+    r.arp_flags = ATF_COM | ATF_PERM;
+    strcpy(r.arp_dev, "tap7");
+    return w_ioctl(SIOCSARP, &r);
+}
+
+static int w_route(int n, int del)
+{
+    struct rtentry r;
+    struct sockaddr_in *dst = (void *)&r.rt_dst, *mask = (void *)&r.rt_genmask,
+                       *gw = (void *)&r.rt_gateway;
+
+    memset(&r, 0, sizeof(r));
+    dst->sin_family = mask->sin_family = gw->sin_family = AF_INET;
+    dst->sin_addr.s_addr = htonl(0x0A320000u + ((uint32_t)n << 8));
+    mask->sin_addr.s_addr = htonl(0xFFFFFF00);
+    gw->sin_addr.s_addr = htonl(0x0A090002);
+    r.rt_flags = RTF_UP | RTF_GATEWAY;
+    return w_ioctl(del ? SIOCDELRT : SIOCADDRT, &r);
+}
+
+/* Give the card a second address, or take it away, by rtnetlink: a request
+ * for the address 10.10.0.1/24 as IFA_LOCAL, acknowledged. The C library has no
+ * header for it. */
+static int w_address(int del)
+{
+    struct {
+        uint32_t len;
+        uint16_t type, flags;
+        uint32_t seq, pid;
+        uint8_t family, prefix, ifa_flags, scope;
+        uint32_t index;
+        uint16_t rta_len, rta_type;
+        uint32_t ip;
+    } m = {sizeof(m), (uint16_t)(del ? 21 : 20), (uint16_t)(del ? 5 : 0x605), 1, 0, AF_INET, 24};
+    struct sockaddr to = {AF_NETLINK};
+    int32_t back[128] = {0}; /* a header of 16 bytes, then the error */
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 0);
+
+    m.index = if_nametoindex("tap7");
+    m.rta_len = 8;
+    m.rta_type = 2;
+    m.ip = htonl(0x0A0A0001);
+    if (sendto(fd, &m, sizeof(m), 0, &to, 12) < 0 || recv(fd, back, sizeof(back), 0) < 20)
+        back[4] = -errno;
+    close(fd);
+    return back[4];
+}
+
+static int w_make(void)
+{
+    struct ifreq r;
+    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+
+    memset(&r, 0, sizeof(r));
+    strcpy(r.ifr_name, "tap7");
+    r.ifr_flags = 0x1002; /* IFF_TAP | IFF_NO_PI */
+    if (fd < 0 || ioctl(fd, 0x400454ca, &r) || w_card(SIOCSIFADDR, 0x0A090001, 0) ||
+        w_card(SIOCSIFNETMASK, 0xFFFFFF00, 0) ||
+        w_card(SIOCSIFFLAGS, 0, IFF_UP | IFF_RUNNING | IFF_BROADCAST) || w_neighbour(1)) {
+        fault("tap: %d: %s", fd, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Begin connections through the card, or for `u` send datagrams. */
+static void *w_caller(void *arg)
+{
+    int i = (int)(intptr_t)arg, fd = -1;
+
+    while (!stop) {
+        struct sockaddr_in a = loop(6800);
+
+        if (w_kind == 'u') {
+            if (fd < 0)
+                fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            count(sendto(fd, "datagram", 8, 0, (void *)&a, sizeof(a)) == 8 ? 0 : 1);
+            continue;
+        }
+        a.sin_addr.s_addr = htonl(w_kind == 'g' ? 0x0A320001u + ((uint32_t)i << 8) : 0x0A090002);
+        fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        count(connect(fd, (void *)&a, sizeof(a)) && errno != EINPROGRESS ? 1 : 0);
+        close(fd);
+    }
+    if (w_kind == 'u')
+        close(fd);
+    return 0;
+}
+
+static void *w_changer(void *arg)
+{
+    unsigned char b[2048];
+    unsigned n = 0;
+
+    while (!stop) {
+        struct sockaddr_in a = loop(6800);
+        int i, fd, one = 1;
+
+        switch (w_kind) {
+        case 'g': /* 40 routes make the table grow, and their going shrinks it */
+            for (i = 0; i < 40; i++)
+                if (w_route(i, n & 1))
+                    fault("route %d: %s", i, strerror(errno));
+            n++;
+            break;
+        case 'a':
+            if ((i = w_address((int)(n++ & 1))) != 0)
+                fault("address: %s", strerror(-i));
+            break;
+        case 'k':
+            close(w_tap);
+            w_tap = w_make();
+            break;
+        case 'h':
+            w_neighbour((int)(++n & 0x7f));
+            break;
+        default:
+            fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            if (bind(fd, (void *)&a, sizeof(a)))
+                fault("bind: %s", strerror(errno));
+            for (i = 0; i < 4; i++)
+                if (recv(fd, b, sizeof(b), 0) > 0 && memcmp(b, "datagram", 8))
+                    fault("a datagram with other bytes");
+            close(fd);
+            break;
+        }
+        count(2);
+        while (w_kind != 'u' && w_tap >= 0 && read(w_tap, b, sizeof(b)) > 0)
+            count(3);
+    }
+    return arg;
+}
+
 /* ---- r: round trips of one byte, and a stream's rate ---- */
 
 static void rate(void)
@@ -927,6 +1115,499 @@ static void rate(void)
     close(lfd);
 }
 
+/* What the counters of the big lock say of the calls, one line a call that
+ * held it, or nothing where there are none. */
+static void calls(const char *when)
+{
+    char l[256];
+    FILE *f = fopen("/sys/kernel/debug/bkl/calls", "r+");
+
+    if (!f)
+        return;
+    while (*when && fgets(l, sizeof(l), f))
+        printf("calls: %s: %s", when, l);
+    fclose(f);
+    if (!*when && (f = fopen("/sys/kernel/debug/bkl/calls", "w"))) {
+        fputs("0\n", f);
+        fclose(f);
+    }
+}
+
+/* ---- t, b: a fixed number of round trips of one byte, and 100 MiB, so that
+ * the count of the big lock's holds can be read for one of each ---- */
+
+static void amount(int trips, long bytes)
+{
+    static char b[65536];
+    int lfd = listener(6310), one = 1, a = dial(6310), c = accept(lfd, 0, 0), st;
+    double t0;
+    long n = 0, k;
+    pid_t p;
+
+    setsockopt(a, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    p = fork();
+    if (p == 0) {
+        close(a);
+        if (trips)
+            while (recv(c, b, 1, 0) == 1)
+                send(c, b, 1, 0);
+        else
+            while ((k = recv(c, b, sizeof(b), 0)) > 0)
+                n += k;
+        _exit(!trips && n != bytes);
+    }
+    close(c);
+    calls("");
+    t0 = now();
+    if (trips) {
+        for (n = 0; n < trips; n++) {
+            send(a, b, 1, 0);
+            if (recv(a, b, 1, 0) != 1) {
+                fault("round trip: %s", strerror(errno));
+                break;
+            }
+        }
+        t0 = now() - t0;
+        printf("socks: %ld round trips: %.2f us each\n", n, t0 * 1e3 / (double)n);
+        calls("trips");
+        close(a);
+    } else {
+        for (n = 0; n < bytes; n += k)
+            if ((k = send(a, b, bytes - n < 65536 ? bytes - n : 65536, 0)) <= 0) {
+                fault("stream: %s", strerror(errno));
+                break;
+            }
+        close(a);
+    }
+    waitpid(p, &st, 0);
+    if (!trips) {
+        t0 = now() - t0;
+        printf("socks: %ld bytes: %.0f MB/s\n", n, (double)n / 1e6 / (t0 / 1e3));
+        calls("stream");
+    }
+    if (st)
+        fault("the reader ended with %d", st);
+    close(lfd);
+}
+
+/* ---- i: round trips of datagrams on two connected sockets, of one byte by
+ * send and recv and of 8000 by sendmsg and recvmsg ---- */
+
+static int gram_socket(int port, int peer)
+{
+    struct sockaddr_in a = loop(port), b = loop(peer);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+    if (fd < 0 || bind(fd, (void *)&a, sizeof(a)) || connect(fd, (void *)&b, sizeof(b)))
+        fault("datagram socket %d: %s", port, strerror(errno));
+    return fd;
+}
+
+static ssize_t gram_msg(int fd, void *b, size_t n, int out)
+{
+    struct iovec v = {b, n};
+    struct msghdr m;
+
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    return out ? sendmsg(fd, &m, 0) : recvmsg(fd, &m, 0);
+}
+
+static void gram_trips(int trips)
+{
+    static char b[8000];
+    int a = gram_socket(6900, 6901), c = gram_socket(6901, 6900), turn;
+    pid_t p = fork();
+
+    if (p == 0) {
+        for (;;)
+            if (recv(c, b, 1, MSG_PEEK | MSG_TRUNC) > 1)
+                gram_msg(c, b, gram_msg(c, b, sizeof(b), 0), 1);
+            else
+                send(c, b, recv(c, b, 1, 0), 0);
+    }
+    for (turn = 0; turn < 2; turn++) {
+        long n, bytes = turn ? (long)sizeof(b) : 1;
+        double t;
+
+        calls("");
+        t = now();
+        for (n = 0; n < trips; n++) {
+            long sent = turn ? gram_msg(a, b, bytes, 1) : send(a, b, bytes, 0);
+            long got = turn ? gram_msg(a, b, bytes, 0) : recv(a, b, bytes, 0);
+
+            if (sent != bytes || got != bytes) {
+                fault("datagram: %ld out, %ld back: %s", sent, got, strerror(errno));
+                break;
+            }
+        }
+        t = now() - t;
+        printf("socks: %ld datagram trips of %ld: %.2f us each\n", n, bytes, t * 1e3 / (double)n);
+        calls(turn ? "grams8k" : "grams");
+    }
+    kill(p, SIGKILL);
+    waitpid(p, 0, 0);
+    close(a);
+    close(c);
+}
+
+/* ---- o: two senders and two readers on each of three datagram sockets, by
+ * every call there is, each datagram checked and taken once, while a sixth
+ * thread asks the sockets everything else ---- */
+
+#define GRAMS 3
+#define GRAM_SEQS (1u << 18)
+
+struct gram {
+    uint32_t key, seq, len;
+};
+
+static int o_in[GRAMS];
+static volatile uint32_t o_seq[GRAMS];
+static unsigned char o_taken[GRAMS][GRAM_SEQS / 8];
+
+static struct sockaddr_in6 o_addr(int i)
+{
+    struct sockaddr_in6 a;
+
+    memset(&a, 0, sizeof(a));
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_loopback;
+    a.sin6_port = htons(6910 + i);
+    return a;
+}
+
+static void *o_sender(void *arg)
+{
+    int self = (int)(intptr_t)arg, i = self % GRAMS, six = i == 1, kind = 0;
+    struct sockaddr_in a4 = loop(6910 + i);
+    struct sockaddr_in6 a6 = o_addr(i);
+    void *a = six ? (void *)&a6 : (void *)&a4;
+    socklen_t alen = six ? sizeof(a6) : sizeof(a4);
+    int far = socket(six ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    int near = socket(six ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    unsigned char b[4000];
+
+    if (connect(near, a, alen))
+        fault("connect of a datagram socket: %s", strerror(errno));
+    while (!stop) {
+        struct gram g = {(uint32_t)i, __sync_fetch_and_add(&o_seq[i], 1), 0};
+        struct iovec v[2];
+        ssize_t n;
+
+        if (g.seq >= GRAM_SEQS)
+            break;
+        g.len = sizeof(g) + (g.seq * 2654435761u >> 20) % (sizeof(b) - sizeof(g));
+        memcpy(b, &g, sizeof(g));
+        fill(b + sizeof(g), g.key + g.seq, 0, (int)(g.len - sizeof(g)));
+        v[0].iov_base = b;
+        v[0].iov_len = 7;
+        v[1].iov_base = b + 7;
+        v[1].iov_len = g.len - 7;
+        switch (kind++ & 3) {
+        case 0:
+            n = sendto(far, b, g.len, 0, a, alen);
+            break;
+        case 1:
+            n = write(near, b, g.len);
+            break;
+        case 2:
+            n = writev(near, v, 2);
+            break;
+        default:
+            n = gram_msg(near, b, g.len, 1);
+            break;
+        }
+        if (n != (ssize_t)g.len && errno != ENOBUFS)
+            fault("a send of %u gave %zd: %s", g.len, n, strerror(errno));
+        count(0);
+    }
+    close(far);
+    close(near);
+    return 0;
+}
+
+static void *o_reader(void *arg)
+{
+    int i = (int)(intptr_t)arg % GRAMS, fd = o_in[i], kind = (int)(intptr_t)arg;
+    unsigned char b[4000];
+
+    while (!stop) {
+        struct iovec v[2] = {{b, 5}, {b + 5, sizeof(b) - 5}};
+        double t0 = now();
+        int how = kind++ % 6;
+        struct gram g;
+        ssize_t n;
+
+        n = how == 0   ? recv(fd, b, sizeof(b), 0)
+            : how == 1 ? read(fd, b, sizeof(b))
+            : how == 2 ? readv(fd, v, 2)
+            : how == 3 ? gram_msg(fd, b, sizeof(b), 0)
+            : how == 4 ? recvfrom(fd, b, sizeof(b), 0, 0, 0)
+                       : recv(fd, b, sizeof(b), MSG_PEEK);
+        if (n < 0) {
+            if (errno != EAGAIN || now() - t0 < 90)
+                fault("receive %d ended after %.1f ms: %s", how, now() - t0, strerror(errno));
+            continue;
+        }
+        memcpy(&g, b, sizeof(g));
+        if (n < (ssize_t)sizeof(g) || g.key != (uint32_t)i || g.len != n || g.seq >= GRAM_SEQS) {
+            fault("receive %d on %d: %zd bytes, key %u seq %u len %u", how, i, n, g.key, g.seq,
+                  g.len);
+            continue;
+        }
+        check(b + sizeof(g), g.key + g.seq, 0, (int)(n - (ssize_t)sizeof(g)));
+        if (how != 5 && (__sync_fetch_and_or(&o_taken[i][g.seq / 8], 1 << (g.seq & 7)) &
+                         (1 << (g.seq & 7))))
+            fault("datagram %u of %d came twice", g.seq, i);
+        count(how == 5 ? 2 : 1);
+    }
+    return 0;
+}
+
+static void *o_asker(void *arg)
+{
+    int own = -1, turn = 0;
+
+    while (!stop) {
+        int fd = o_in[turn % GRAMS], n, one = 1;
+        struct sockaddr_in a = loop(6920), none;
+        struct sockaddr_storage at;
+        socklen_t len = sizeof(at);
+        struct pollfd p = {fd, POLLIN, 0};
+        struct timeval t;
+
+        getsockname(fd, (void *)&at, &len);
+        if (((struct sockaddr_in *)&at)->sin_port != htons(6910 + turn % GRAMS))
+            fault("the name of %d has another port", turn % GRAMS);
+        ioctl(fd, FIONREAD, &n);
+        ioctl(fd, 0x8906, &t); /* SIOCGSTAMP */
+        len = sizeof(n);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &n, &len) || n)
+            fault("SO_ERROR %d", n);
+        setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one));
+        poll(&p, 1, 0);
+        if (own < 0)
+            own = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        memset(&none, 0, sizeof(none));
+        if (bind(own, (void *)&a, sizeof(a)) || connect(own, (void *)&a, sizeof(a)) ||
+            send(own, "x", 1, 0) != 1 || connect(own, (void *)&none, sizeof(none)))
+            fault("a socket of its own: %s", strerror(errno));
+        shutdown(own, SHUT_RDWR);
+        if (send(own, "x", 1, 0) != -1)
+            fault("a send after its shutdown");
+        close(own);
+        own = -1;
+        turn++;
+        count(3);
+    }
+    return arg;
+}
+
+/* ---- m: a send from and a receive into a page that another thread takes
+ * away and puts back ---- */
+
+static char *m_page;
+
+static void *m_taker(void *arg)
+{
+    while (!stop) {
+        munmap(m_page, 4096);
+        if (mmap(m_page, 4096, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_POPULATE, -1, 0) != m_page)
+            fault("the page: %s", strerror(errno));
+        count(3);
+    }
+    return arg;
+}
+
+static void *m_caller(void *arg)
+{
+    int i = (int)(intptr_t)arg, fd = gram_socket(6930 + i, 6930 + i);
+    char b[1000];
+    ssize_t n;
+
+    memset(b, 'b', sizeof(b));
+    while (!stop) {
+        n = i & 1 ? send(fd, m_page, 1000, 0) : send(fd, b, 1000, 0);
+        if (n != 1000 && errno != EFAULT)
+            fault("a send: %zd: %s", n, strerror(errno));
+        count(n == 1000 ? 0 : 1);
+        n = i & 1 ? recv(fd, b, 1000, MSG_DONTWAIT) : recv(fd, m_page, 1000, MSG_DONTWAIT);
+        if (n != 1000 && errno != EFAULT && errno != EAGAIN)
+            fault("a receive: %zd: %s", n, strerror(errno));
+        count(n == 1000 ? 2 : 1);
+    }
+    close(fd);
+    return 0;
+}
+
+/* ---- y: what a thread sends to itself is there when the send returns, as a
+ * connection is when its connect does ---- */
+
+static void *y_caller(void *arg)
+{
+    int i = (int)(intptr_t)arg, fd = gram_socket(6940 + i, 6940 + i), lfd = listener(6950 + i);
+    char b[8];
+
+    fcntl(lfd, F_SETFL, O_NONBLOCK);
+    while (!stop) {
+        int a, c;
+
+        count(0);
+        if (send(fd, "x", 1, 0) == 1 && recv(fd, b, sizeof(b), MSG_DONTWAIT) != 1)
+            count(1);
+        if (count(0), (a = dial(6950 + i)) < 0)
+            continue;
+        if ((c = accept(lfd, 0, 0)) < 0)
+            count(2);
+        else {
+            if (send(a, "x", 1, 0) == 1 && recv(c, b, sizeof(b), MSG_DONTWAIT) != 1)
+                count(3);
+            close(c);
+        }
+        close(a);
+        while ((c = accept(lfd, 0, 0)) >= 0)
+            close(c);
+    }
+    close(fd);
+    close(lfd);
+    return 0;
+}
+
+/* ---- e: a byte sent and received by one thread on a connection of its own,
+ * with one, two and four such threads: how far the stack serves them side by
+ * side ---- */
+
+static void *e_caller(void *arg)
+{
+    int port = 6960 + (int)(intptr_t)arg, one = 1, lfd = listener(port), a = dial(port);
+    int c = accept(lfd, 0, 0);
+    char b[8];
+
+    setsockopt(a, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    while (!stop) {
+        if (send(a, "x", 1, 0) != 1 || recv(c, b, sizeof(b), 0) != 1) {
+            fault("a byte to itself: %s", strerror(errno));
+            break;
+        }
+        count((int)(intptr_t)arg);
+    }
+    close(a);
+    close(c);
+    close(lfd);
+    return 0;
+}
+
+static void each(void)
+{
+    pthread_t t[4];
+    int i, n;
+
+    for (n = 1; n <= 4; n *= 2) {
+        double t0 = now();
+
+        memset((void *)counts, 0, sizeof(counts));
+        stop = 0;
+        for (i = 0; i < n; i++)
+            pthread_create(&t[i], 0, e_caller, (void *)(intptr_t)i);
+        usleep(ms * 1000);
+        stop = 1;
+        for (i = 0; i < n; i++)
+            pthread_join(t[i], 0);
+        printf("socks: %d side by side: %.0f bytes a ms\n", n,
+               (double)(counts[0] + counts[1] + counts[2] + counts[3]) / (now() - t0));
+    }
+}
+
+/* ---- q: packet sockets, a raw one and a ping's on a card that goes ---- */
+
+static int q_index(void)
+{
+    struct ifreq r;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), i;
+
+    memset(&r, 0, sizeof(r));
+    strcpy(r.ifr_name, "tap7");
+    i = ioctl(fd, SIOCGIFINDEX, &r) ? 0 : r.ifr_ifindex;
+    close(fd);
+    return i;
+}
+
+static void *q_caller(void *arg)
+{
+    int i = (int)(intptr_t)arg, kind = i % 3;
+    unsigned char b[2048];
+
+    while (!stop) {
+        struct sockaddr_ll l;
+        struct sockaddr_in a = loop(0);
+        struct sockaddr_storage from;
+        socklen_t len = sizeof(from);
+        struct icmphdr e;
+        int fd, turn;
+
+        memset(&l, 0, sizeof(l));
+        l.sll_family = AF_PACKET;
+        l.sll_protocol = htons(ETH_P_IP);
+        l.sll_ifindex = q_index();
+        l.sll_halen = 6;
+        memset(l.sll_addr, 0xff, 6);
+        memset(&e, 0, sizeof(e));
+        e.type = ICMP_ECHO;
+        if (kind == 0)
+            fd = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
+        else
+            fd = socket(AF_INET, kind == 1 ? SOCK_RAW : SOCK_DGRAM, IPPROTO_ICMP);
+        if (fd < 0) {
+            fault("socket of kind %d: %s", kind, strerror(errno));
+            break;
+        }
+        if (kind == 0)
+            bind(fd, (void *)&l, sizeof(l));
+        else
+            connect(fd, (void *)&a, sizeof(a));
+        for (turn = 0; turn < 8; turn++) {
+            ssize_t n;
+
+            memcpy(b, &e, sizeof(e));
+            n = kind == 0 ? sendto(fd, b, 100, 0, (void *)&l, sizeof(l))
+                          : sendto(fd, b, 64, 0, (void *)&a, sizeof(a));
+            count(n > 0 ? 0 : 1);
+            getsockname(fd, (void *)&from, &len);
+            n = recvfrom(fd, b, sizeof(b), MSG_DONTWAIT | (turn & 1 ? MSG_PEEK : 0), (void *)&from,
+                         &len);
+            if (n > 0 && from.ss_family != (kind == 0 ? AF_PACKET : AF_INET))
+                fault("kind %d: a sender of family %d", kind, from.ss_family);
+        }
+        close(fd);
+    }
+    return 0;
+}
+
+static void *q_changer(void *arg)
+{
+    unsigned char b[2048];
+    int turn = 0;
+
+    while (!stop) {
+        ssize_t n;
+
+        while (w_tap >= 0 && (n = read(w_tap, b, sizeof(b))) > 0) {
+            count(3);
+            (void)!write(w_tap, b, (size_t)n); /* and back as an arrival */
+            if (++turn % 64 == 0)
+                break;
+        }
+        close(w_tap);
+        w_tap = w_make();
+        count(2);
+    }
+    return arg;
+}
+
 /* ---- the parts ---- */
 
 static void run(const char *name, int n, void *(*f)(void *), int m, void *(*g)(void *))
@@ -949,6 +1630,53 @@ static void run(const char *name, int n, void *(*f)(void *), int m, void *(*g)(v
         pthread_join(t[i], 0);
     printf("socks: %s: %ld %ld %ld %ld, proc %ld\n", name, counts[0], counts[1], counts[2],
            counts[3], counts[4]);
+}
+
+static void ways(char kind)
+{
+    static const char *const names[] = {
+        "a route that goes: sent, refused, changes, frames",
+        "an address that goes: sent, refused, changes, frames",
+        "a card that goes: sent, refused, changes, frames",
+        "a neighbour that changes: sent, refused, changes, frames",
+        "a datagram socket that closes: sent, refused, closes, -"};
+
+    w_kind = kind;
+    if (kind != 'u')
+        w_tap = w_make();
+    run(names[strchr(w_kinds, kind) - w_kinds], 3, w_caller, kind == 'u' ? 2 : 1, w_changer);
+    if (w_tap >= 0)
+        close(w_tap);
+    w_tap = -1;
+}
+
+static void grams(void)
+{
+    struct timeval t = {0, 100000};
+    pthread_t r[2 * GRAMS + 1];
+    int i;
+
+    for (i = 0; i < GRAMS; i++) {
+        struct sockaddr_in a4 = loop(6910 + i);
+        struct sockaddr_in6 a6 = o_addr(i);
+        int six = i == 1;
+
+        o_seq[i] = 0;
+        o_in[i] = socket(six ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+        if (bind(o_in[i], six ? (void *)&a6 : (void *)&a4, six ? sizeof(a6) : sizeof(a4)))
+            fault("bind of %d: %s", i, strerror(errno));
+        setsockopt(o_in[i], SOL_SOCKET, SO_RCVTIMEO, &t, sizeof(t));
+    }
+    memset(o_taken, 0, sizeof(o_taken));
+    stop = 0;
+    for (i = 0; i < 2 * GRAMS; i++)
+        pthread_create(&r[i], 0, o_reader, (void *)(intptr_t)i);
+    pthread_create(&r[i], 0, o_asker, 0);
+    run("datagrams: sent, taken, peeked, asked", 2 * GRAMS, o_sender, 0, 0);
+    for (i = 0; i <= 2 * GRAMS; i++)
+        pthread_join(r[i], 0);
+    for (i = 0; i < GRAMS; i++)
+        close(o_in[i]);
 }
 
 /* TCP's counters of loss and waits, since the start. */
@@ -1007,29 +1735,49 @@ static void part(char c)
         run("a card that goes: connections, datagrams, accepted, breaks", 6, card, 0, 0);
         close(d_tun);
         break;
+    case 'g':
+    case 'a':
+    case 'k':
+    case 'h':
+    case 'u':
+        ways(c);
+        break;
     case 'r':
         rate();
         break;
+    case 't':
+        amount(10000, 0);
+        break;
+    case 'b':
+        amount(0, 100L << 20);
+        break;
+    case 'i':
+        gram_trips(10000);
+        break;
+    case 'o':
+        grams();
+        break;
+    case 'm':
+        m_page = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        run("a buffer that goes: sent, failed, received, changes", 4, m_caller, 1, m_taker);
+        break;
+    case 'y':
+        run("sent to itself: tries, no datagram, no connection, no byte", 4, y_caller, 0, 0);
+        if (counts[1] || counts[2] || counts[3])
+            fault("what a thread sent to itself was not there");
+        break;
+    case 'e':
+        each();
+        break;
+    case 'q':
+        w_tap = w_make();
+        run("packet sockets on a card that goes: sent, refused, changes, frames", 6, q_caller, 1,
+            q_changer);
+        close(w_tap);
+        w_tap = -1;
+        break;
     default:
         break;
-    }
-}
-
-/* What the counters of the big lock say of the calls, one line a call that
- * held it, or nothing where there are none. */
-static void calls(const char *when)
-{
-    char l[256];
-    FILE *f = fopen("/sys/kernel/debug/bkl/calls", "r+");
-
-    if (!f)
-        return;
-    while (*when && fgets(l, sizeof(l), f))
-        printf("calls: %s: %s", when, l);
-    fclose(f);
-    if (!*when && (f = fopen("/sys/kernel/debug/bkl/calls", "w"))) {
-        fputs("0\n", f);
-        fclose(f);
     }
 }
 
@@ -1079,7 +1827,8 @@ int main(void)
 
         calls("");
         part(*p);
-        calls(cases);
+        if (*p != 't' && *p != 'b' && *p != 'i')
+            calls(cases);
         printf("socks: part %c: %.0f ms\n", *p, now() - t0);
     }
     printf("socks: done, %ld faults\n", faults);

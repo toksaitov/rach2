@@ -8,7 +8,10 @@ DIRECTORY holds the records PROGRAM-MODE*.json, out without it. Each MODE,
 of several, the one whose drawn window is the middle one; with `install` Steam's
 column ends at the end of its update's installation. The first table has
 the seconds of the whole machine up to the drawn window: the processors' time
-of the program, the kernel's part of it by cause, and the waits. The causes
+of the program, the kernel's part of it by cause, and the waits. Linux with
+IRQ_TIME_ACCOUNTING counts the time of the interrupts apart; on Rach2 it is
+in the time of whatever they interrupted, and bkl/tick has the timer's. The
+causes
 are the profile's samples, one for each 4 ms of kernel time, in the order of
 their sum over all columns. The second has the waits for the big lock by the
 entry that waited, and the third what each cause did. The fourth has the calls
@@ -55,6 +58,12 @@ SAVES = {
 CAUSE = {"syscall %d" % n: name for name, calls in CALLS.items() for n in calls}
 
 
+def unit(r):
+    """The seconds that one sample of a record's profile stands for: a tick, or
+    for start.py -i its cycles at the LENOVO's rate, 1.9 GHz."""
+    return r["cycles"] / 1.9e9 if r.get("cycles") else TICK
+
+
 def cause(entry):
     """The cause that an entry of the kernel counts to."""
     if entry in CAUSE:
@@ -63,6 +72,7 @@ def cause(entry):
     if entry == "vector 14":
         return "page faults"
     return {"ioctl": "ioctl", "syscall": "other calls", "vector": "interrupts", "take": "other calls",
+            "irq": "interrupts", "idle": "the idle loop",
             "slept": cause("syscall " + number) if kind == "slept" else ""}.get(kind, "kernel threads")
 
 
@@ -88,7 +98,7 @@ def split(r):
     desk, own = n.get("desk") or [0, 0], n.get("self") or [0, 0]
     kernel, lock, work = {}, {}, {}
     for key, count in r["profile"].items():
-        add(kernel, cause(" ".join(key.split()[:2])), count * TICK)
+        add(kernel, cause(" ".join(key.split()[:2])), count * unit(r))
     for entry, count in n.get("calls", {}).items():
         if entry.split()[0] == "ioctl":  # counted by its number, syscall 16
             continue
@@ -102,7 +112,7 @@ def split(r):
     for name, calls in SAVES.items():
         counts = [c for c in (n.get("calls", {}).get("syscall %d" % x) for x in calls) if c]
         slept = [c for c in (n.get("calls", {}).get("slept %d" % x) for x in calls) if c]
-        ran = sum(v for k, v in r["profile"].items() if k.split()[0] == "syscall" and int(k.split()[1]) in calls) * TICK
+        ran = sum(v for k, v in r["profile"].items() if k.split()[0] == "syscall" and int(k.split()[1]) in calls) * unit(r)
         wall = sum(c[1] for c in counts) / 1e6
         save[name + ": calls"] = sum(c[0] for c in counts)
         save[name + ": s"] = wall
@@ -114,6 +124,8 @@ def split(r):
     top = {
         "window": r["window"], "drawn": r["drawn"],
         "user": cpu[0] + cpu[1] - desk[0] - own[0], "kernel": cpu[2] - desk[1] - own[1],
+        "interrupts, where they are counted apart": cpu[5] + cpu[6], "idle": cpu[3] + cpu[4],
+        "the timer's interrupts, by bkl/tick": (n.get("tick", {}).get("interrupt") or [0, 0])[1] / 1e6,
         "watching": sum(desk) + sum(own),
         "disk, nothing of it ran": psi.get("io full", 0), "disk, some of it waited": psi.get("io some", 0),
         "a processor, some of it waited": psi.get("cpu some", 0),
@@ -163,7 +175,13 @@ def paths(name, r, symbols):
         w = key.split()
         add(dear, (cause(" ".join(w[:2])), named(w[2:])), count)
     for (what, at), count in sorted(dear.items(), key=lambda x: -x[1])[:10 if symbols else 0]:
-        print("  * %.3f s %s: %s" % (count * TICK, what, at))
+        print("  * %.3f s %s: %s" % (count * unit(r), what, at))
+    spins = {}
+    for at, (_, cycles, _) in r.get("spins", {}).items():
+        add(spins, named(at.split()), cycles)
+        add(spins, "all", cycles)
+    for at, cycles in sorted(spins.items(), key=lambda x: -x[1])[:12 if symbols else 0]:
+        print("  * %.3f s waiting for a spinlock: %s" % (cycles / 1.9e9, at))
 
 
 def show(title, head, rows, form):
@@ -210,7 +228,8 @@ def main(args):
 
     print("Seconds up to the drawn window.")
     show("**Time**", head,
-         rows(0, ("window", "drawn")) + rows(0, ("user", "kernel"), "processors: ")
+         rows(0, ("window", "drawn")) + rows(0, ("user", "kernel", "interrupts, where they are counted apart", "the timer's interrupts, by bkl/tick", "idle"),
+                "processors: ")
          + rows(1, ordered(1), "kernel: ")
          + rows(0, ("disk, nothing of it ran", "disk, some of it waited", "a processor, some of it waited",
                     "big lock, all threads", "locks and others' reads, all threads"), "wait: ")
@@ -218,6 +237,11 @@ def main(args):
     show("**Waits for the big lock, by who waited**", head, rows(2, ordered(2)), seconds)
     show("**Counts**", head, rows(0, ("requests", "MiB read", "minor faults")) + rows(3, ordered(3)),
          lambda v: "%d" % v)
+    pmu = [r["counts"].get("pmu", {}) for _, r in records]
+    if any(pmu):
+        show("**The processors' own counters, millions**", head,
+             [(name, [c.get(name) for c in pmu]) for name in dict.fromkeys(n for c in pmu for n in c)],
+             lambda v: "%.3f" % (v / 1e6))
     if ordered(4):
         show("**Calls that change a name or save a file**", head, rows(4, list(parts[0][4])),
              lambda v: "%d" % v if isinstance(v, int) else "%.2f" % v)
