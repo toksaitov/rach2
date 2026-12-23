@@ -941,6 +941,13 @@ static struct unix_msg *msg_alloc(uint32_t len)
     return m;
 }
 
+/** Whether every descriptor of the socket `s` is on a queue, by the count
+ * of its description. The caller holds flight_lock. */
+static int queued_only(const struct unix_sock *s)
+{
+    return s->inflight && *(const volatile uint32_t *)&s->ofd->refcount <= s->inflight;
+}
+
 /** Note that the search under way found the socket `s` alive, and put it on
  * the list `*work` of those whose messages it has yet to look at; nothing
  * when it was noted before, or when an earlier search took it: `found` has it
@@ -961,15 +968,20 @@ static void enliven(struct unix_sock *s, struct unix_sock **work)
  * such a socket, so its messages keep it for good unless they are freed here.
  *
  * A socket is alive when it has a descriptor that is on no queue, in a table
- * or in the hands of a call, which its description's count shows, or when a
- * message that a descriptor of a live one leads to carries it. The search
- * starts at the first kind and follows the messages, each once, so it takes
- * a time in proportion to the descriptors on queues, as Linux's walk of the
- * graph of them does (__unix_walk_scc, net/unix/garbage.c:451 in 6.18). It is
- * one hold of flight_lock, which the caller has: no descriptor joins or
- * leaves a queue meanwhile. A peek counts the copies it makes without the
- * lock, but its call keeps the receiver's own descriptor until it has taken
- * the lock, so what it copies is a live socket's.
+ * or in the hands of a call, or when a message that a descriptor of a live one
+ * leads to carries it. The search starts at the first kind and follows the
+ * messages, each once, so it takes a time in proportion to the descriptors on
+ * queues, as Linux's walk of the graph of them does (__unix_walk_scc,
+ * net/unix/garbage.c:451 in 6.18). It is one hold of flight_lock, which the
+ * caller has: no descriptor joins or leaves a queue meanwhile. A peek counts
+ * the copies it makes without the lock, but its call keeps the receiver's own
+ * descriptor until it has taken the lock, so what it copies is a live
+ * socket's.
+ *
+ * Every socket of a circle carries one and is on queues alone. While none is
+ * so, which a look at the few that carry one tells, there is nothing to
+ * search, as Linux walks no graph that it knows to have no cycle
+ * (garbage.c:614).
  *
  * Returns the ones of the circles that carry others, linked by `found`, each
  * with a reference, for the caller alone to end: a search beside this one
@@ -982,9 +994,14 @@ static struct unix_sock *circles(void)
     const struct unix_flight *f;
     uint32_t i;
 
+    for (s = carriers; s && !queued_only(s); s = s->carry_next) {
+    }
+    if (!s) {
+        return NULL;
+    }
     search++;
     for (s = carriers; s; s = s->carry_next) {
-        if (s->inflight == 0 || *(const volatile uint32_t *)&s->ofd->refcount > s->inflight) {
+        if (!queued_only(s)) {
             enliven(s, &work);
         }
     }
