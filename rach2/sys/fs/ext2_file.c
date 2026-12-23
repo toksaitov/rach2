@@ -1549,6 +1549,14 @@ static int node_table_write(struct ext2_mount *em, struct ext2_node *n, uint64_t
     return rc;
 }
 
+/** Whether an `fsync` of `n` must write the whole device: a list that
+ * overflowed or whose write failed, or one lost with its node or to a write
+ * of the whole device under way. Called under `em->share_lock`. */
+static int node_wants_device(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    return n->shared_over || n->unlisted || em->shared_lost || em->device_lost;
+}
+
 /**
  * Write what regular file `n` left dirty, with no lock held, and flush the
  * disk's cache: its shared blocks and its own (`node_blocks_write`), then
@@ -1568,18 +1576,21 @@ static int node_table_write(struct ext2_mount *em, struct ext2_node *n, uint64_t
  * neighbour made there whose inode went with it has its name too.
  *
  * Another call's write of `n`'s list is waited for first, so that this one
- * returns with those blocks on the device (`node_write_ready`). The table
- * block holds other inodes as they are in memory, and a neighbour's inode
- * may name blocks the device lacks, such as those of a file being copied.
- * So the block goes out in part (`bcache_sync_slot`): `n`'s inode as memory
- * has it, each neighbour that may name such a block (`table_names`) as the
- * device has it, and the rest as memory has them, which name only blocks
- * on the device. The block stays dirty for its whole write later, and the
- * call writes none of the neighbours' blocks. Where it cannot go so, as
- * while an older image of it waits for its write, the neighbours' blocks go
- * first (`table_write_ready`) and then the whole block. Either way a stop
- * after the call finds no neighbour's pointer to a block that is free or
- * unwritten, and after a failure no table block goes out.
+ * returns with those blocks on the device (`node_write_ready`), and once more
+ * after this call's own, since the other may have taken the list in between;
+ * one that failed, or a list that went to a write of the whole device
+ * meanwhile, makes it the whole device's here too. The table block holds other
+ * inodes as they are in memory, and a neighbour's inode may name blocks the
+ * device lacks, such as those of a file being copied. So the block goes out in
+ * part (`bcache_sync_slot`): `n`'s inode as memory has it, each neighbour that
+ * may name such a block (`table_names`) as the device has it, and the rest as
+ * memory has them, which name only blocks on the device. The block stays dirty
+ * for its whole write later, and the call writes none of the neighbours'
+ * blocks. Where it cannot go so, as while an older image of it waits for its
+ * write, the neighbours' blocks go first (`table_write_ready`) and then the
+ * whole block. Either way a stop after the call finds no neighbour's pointer to
+ * a block that is free or unwritten, and after a failure no table block goes
+ * out.
  *
  * A list that overflowed, or went with its node or to a write of the whole
  * device under way, makes it the whole device's `bcache_sync`, as a table
@@ -1601,7 +1612,7 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
 
     rc = node_write_ready(em, n, &whole);
     flags = spin_lock_irqsave(&em->share_lock);
-    whole |= n->shared_over || n->unlisted || em->shared_lost || em->device_lost;
+    whole |= node_wants_device(em, n);
     with_table = !data_only || n->dirty_meta || n->table_writing;
     if (with_table) {
         n->dirty_meta = 0;
@@ -1610,6 +1621,12 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
     spin_unlock_irqrestore(&em->share_lock, flags);
     if (rc == 0 && !whole) {
         rc = node_blocks_write(em, n);
+    }
+    if (rc == 0 && !whole) {
+        node_writes_wait(em, n);
+        flags = spin_lock_irqsave(&em->share_lock);
+        whole = node_wants_device(em, n);
+        spin_unlock_irqrestore(&em->share_lock, flags);
     }
     if (rc == 0 && !whole && with_table) {
         rc = node_table_write(em, n, table, &whole);
