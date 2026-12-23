@@ -38,10 +38,11 @@ void sched_priority_changed(process_t *p);
  * Give `p` the policy `policy`, the real-time priority `rt_priority`, the
  * inherited priority `pi_priority` and the nice value `nice`, and move it
  * between the classes' queues as `sched_priority_changed` does, all under
- * the run queues' lock, as Linux changes a task's policy and priority under
- * its run queue's lock (__sched_setscheduler, set_user_nice and
+ * the thread's lock and the run queues' (`sched_thread_lock`), as Linux
+ * changes a task's policy and priority under its `pi_lock` and its run
+ * queue's lock (__sched_setscheduler, set_user_nice and
  * rt_mutex_setprio, kernel/sched/syscalls.c and core.c): a selection on
- * another processor, which takes that lock, never finds a thread whose
+ * another processor, which takes the queues', never finds a thread whose
  * class has changed while it is still on the other class's queue. A
  * thread on a fair queue that enters or leaves SCHED_IDLE leaves the queue
  * under its old policy and comes back under its new one, so that the
@@ -97,7 +98,7 @@ int sched_is_enabled(void);
 void schedule(void);
 
 /**
- * Make `p`, new, blocked or stopped, ready to run: an ordinary thread on the
+ * Make `p`, new or stopped, ready to run: an ordinary thread on the
  * fair queue of the processor Linux's select_task_rq_fair gives it
  * (`fair_select_cpu`), a new one placed as wake_up_new_task places it, a
  * real-time one on the list of the processor it last ran on, or of one its
@@ -116,14 +117,29 @@ void schedule(void);
  * sent no kick and
  * switches at its next sleep or service point. An idle target records its
  * reschedule request for the idle loop, which checks it before halting.
- * The state is not tested again: this is for a new thread, and for a
- * stopped one, which only the big lock's holder stops and makes ready. A
- * blocked thread, which wakers without the big lock may race for, is woken
- * by `sched_wake_blocked`, `sched_wake_signal` or `sched_wake_due`, which
- * test the state under the run queues' lock, so that one of them makes it
- * ready.
+ * The state is not tested: this is for a new thread, and for a stopped one,
+ * which only the big lock's holder stops and makes ready. A blocked thread,
+ * which several may race for, is made ready the same way by
+ * `sched_wake_blocked`, `sched_wake_signal` or `sched_wake_due`, which test
+ * the state under the thread's lock, so that one of them makes it ready: two
+ * that queued it, the second when it was ready already, could leave it on
+ * one processor's queue and counted on another's.
  */
 void sched_make_ready(process_t *p);
+
+/**
+ * Turn interrupts off and take the lock of `p` and then the run queues', for
+ * a change of what a wake or a selection reads of a thread: its policy, its
+ * priorities, its affinity, its groups. What changes under both locks is
+ * still under either, as Linux's task_rq_lock has it
+ * (kernel/sched/core.c:578-592 and 744 of 6.18.67). The caller holds no
+ * thread's lock. Returns the flags `sched_thread_unlock` restores.
+ */
+uint32_t sched_thread_lock(process_t *p);
+
+/** Let the two locks of `sched_thread_lock` go and restore the interrupt
+ * flag `flags`. */
+void sched_thread_unlock(process_t *p, uint32_t flags);
 
 /** Whether the current thread's yield would select it again, read without
  * the run queues' lock, so that sched_yield returns at once. Any context
@@ -134,32 +150,33 @@ int sched_yield_alone(void);
  * Make `p` ready as `sched_make_ready` does, and mark it woken, if it is
  * blocked; a thread in any other state is left as it is. This is a wait
  * queue's wake, and a child's exit's wake of its parent. The state is
- * tested under the run queues' lock, as Linux's `try_to_wake_up` tests it
+ * tested under the thread's own lock, as Linux's `try_to_wake_up` tests it
  * under the task's `pi_lock` (kernel/sched/core.c:4191-4193), so that of two
  * wakers on two queues of one poller, or a queue's and a signal's or a
- * deadline's, one makes it ready. Returns the processor to interrupt, which
+ * deadline's, one makes it ready; a wake that finds the thread not blocked
+ * takes no lock of the run queues. Returns the processor to interrupt, which
  * the caller passes to `smp_kick`, or to `sched_kick_cpus` in a set, once it
- * has let its own spinlocks go, or -1 when none needs it. Interrupts may be
- * on or off.
+ * has let its own spinlocks go, or -1 when none needs it. The caller holds
+ * no spinlock that comes after the threads' own. Interrupts may be on or
+ * off.
  */
 int sched_wake_blocked(process_t *p);
 
 /**
  * Make `p` ready as `sched_make_ready` does if it is stopped, testing the
- * state under the run queues' lock, as Linux's `signal_wake_up_state` wakes
+ * state under the thread's own lock, as Linux's `signal_wake_up_state` wakes
  * a TASK_WAKEKILL sleeper through `try_to_wake_up`'s test: a SIGKILL posted
- * without the big lock and a holder of the big lock that ends the stop may
- * both try, and one makes it ready. A thread in any other state is left as
- * it is. Interrupts may be on or off; the caller holds no spinlock that
- * comes after `sched_lock`.
+ * without the big lock may end a stop at the same moment as a holder of it,
+ * and one of them makes the thread ready. A thread in any other state is
+ * left as it is. Interrupts may be on or off; the caller holds no spinlock
+ * that comes after the threads' own.
  */
 void sched_wake_stopped(process_t *p);
 
 /** Turn interrupts off and take the run queues' lock, for a caller that
- * tests a sleeper's deadline and wakes it in one hold, as a thread's timer
- * does (`sleep_wake`, process.c). A record is not freed meanwhile:
- * `free_process` takes the lock before it frees. Returns the flags
- * `sched_lock_give` restores. */
+ * reads the queues or changes a setting that they use. A record on a queue
+ * is not freed meanwhile: `free_process` takes the lock before it frees.
+ * Returns the flags `sched_lock_give` restores. */
 uint32_t sched_lock_take(void);
 
 /** Let the run queues' lock go and restore the interrupt flag `flags`. */
@@ -174,8 +191,11 @@ void sched_lock_give(uint32_t flags);
  * kernel/sched/core.c). Without the kick a thread running user code on
  * another processor took the signal only at its next entry to the kernel,
  * and a call it made then, such as a read of a pipe, ended with EINTR. The
- * test and the clearing are under the run queues' lock, as
+ * test and the clearing are under the thread's own lock, as
  * `sched_wake_blocked`'s; a wait that goes on arms its own deadline again.
+ * A thread found not blocked is looked for on its processor under no lock of
+ * the queues, as kick_process looks for it: one that is switched to
+ * meanwhile reads the work itself before it returns to user mode.
  * The thread is marked woken, as `sched_wake_blocked` marks it, so that the
  * current thread's slice gives way to it (`sched_tick`). The interrupt is
  * sent before this returns, so the caller holds no spinlock. Interrupts
@@ -187,24 +207,26 @@ void sched_wake_signal(process_t *p);
  * Make `p` ready, recording its expiry (`waketime_expire`) and clearing its
  * deadline, if it is blocked with a deadline at or before the tick `now`,
  * as Linux's `hrtimer_wakeup` wakes a sleeper through `wake_up_process`
- * (kernel/time/hrtimer.c:1981-1992). The test is under the run queues' lock,
+ * (kernel/time/hrtimer.c:1981-1992). The test is under the thread's own lock,
  * as `sched_wake_blocked`'s, and the thread is marked woken as there. The
  * interrupt is sent before this returns, so the caller holds no spinlock.
  */
 void sched_wake_due(process_t *p, uint64_t now);
 
-/** `sched_wake_due` for a caller that holds the run queues' lock
- * (`sched_lock_take`): the processor to interrupt, which the caller passes
- * to `sched_kick_cpus` once it has let the lock go, or -1. */
+/** `sched_wake_due` for a caller that holds the lock of `p` (`pi_lock`), as
+ * the thread's timer does (`sleep_wake`, process.c): the processor to
+ * interrupt, which the caller passes to `sched_kick_cpus` once it has let the
+ * lock go, or -1. */
 int sched_wake_due_locked(process_t *p, uint64_t now);
 
 /** Make `p` ready, clearing its deadline, and mark it woken, if it is
  * blocked with a deadline, for a timed wait whose end has come by another
- * measure than its tick: its time of the monotonic clock, or a setting of
- * the real-time clock that its wait must count again from (`rt_steps`). The
- * caller holds the run queues' lock (`sched_lock_take`) and passes the
+ * measure than its tick: its time of the monotonic clock, `late` nanoseconds
+ * ago, which is recorded (`waketime_expire_late`), or, with `late` -1, a
+ * setting of the real-time clock that its wait must count again from
+ * (`rt_steps`). The caller holds the lock of `p` (`pi_lock`) and passes the
  * processor returned, or -1, to `sched_kick_cpus` once it has let it go. */
-int sched_wake_time_locked(process_t *p);
+int sched_wake_time_locked(process_t *p, int64_t late);
 
 /** `smp_kick` each processor whose bit is set in `cpus`: the interrupts a
  * waker's `sched_wake_blocked` calls asked for, sent after its locks, as

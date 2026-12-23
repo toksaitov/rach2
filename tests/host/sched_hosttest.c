@@ -421,9 +421,8 @@ void switch_context(process_t *old, process_t *next)
  * the lock first. */
 static void (*sched_lock_first)(void);
 
-/** One processor: the run queues' lock is the interrupt flag alone, after
- * the work of `sched_lock_first`. */
-uint32_t spin_lock_irqsave(struct spinlock *lock)
+/** Do the work of `sched_lock_first`, once, when `lock` is the run queues'. */
+static void lock_first(const struct spinlock *lock)
 {
     void (*first)(void) = lock == &sched_lock ? sched_lock_first : NULL;
 
@@ -431,6 +430,13 @@ uint32_t spin_lock_irqsave(struct spinlock *lock)
         sched_lock_first = NULL;
         first();
     }
+}
+
+/** One processor: a lock is the interrupt flag alone, the run queues' after
+ * the work of `sched_lock_first`. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    lock_first(lock);
     return kirq_save();
 }
 
@@ -441,10 +447,11 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     kirq_restore(flags);
 }
 
-/** Nothing: one processor needs no lock. */
+/** One processor needs no lock; the run queues' is taken after the work of
+ * `sched_lock_first`. */
 void spin_lock(struct spinlock *lock)
 {
-    (void)lock;
+    lock_first(lock);
 }
 
 /** Nothing: one processor needs no lock. */

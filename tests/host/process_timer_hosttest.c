@@ -19,9 +19,9 @@
  * compiles only the functions under test; the globals stay external.
  * `signal_post` is a model that counts each signal sent to each process and,
  * unlike the kernel's, does not wake a blocked one; the run queues are a
- * model whose lock counts its takes and whose wake makes a blocked process
- * ready. The threads' timers are compat/hrtimer_host.c's, which run when a
- * row makes a pass.
+ * model whose wake makes a blocked process ready, and the takes of the
+ * threads' own locks are counted. The threads' timers are
+ * compat/hrtimer_host.c's, which run when a row makes a pass.
  *
  * The list has a blocked process ahead of a running one, each with a timer.
  * At its tick a due timer is marked, not posted: the pass runs without the
@@ -42,7 +42,7 @@
  * event of the processor that owns it.
  *
  * A sleeper is made runnable at its deadline tick and not before, under the
- * run queues' lock, and its timer is not started any more; a blocked process
+ * thread's own lock, and its timer is not started any more; a blocked process
  * with no deadline and a running one with a deadline have no timer. A thread
  * that a signal wakes has its timer stopped, and a function of it that ran
  * already and waited for the lock wakes neither a later wait without a deadline
@@ -62,7 +62,7 @@
  * A thread that starts a new wait between the test of its time and the record
  * of the expiry is not marked expired, since the record is the time tested. A
  * step of the clock between the two, which lets the thread leave its wait,
- * finds the function holding the run queues' lock, and the end of the wait,
+ * finds the function holding the thread's lock, and the end of the wait,
  * which takes that lock, reads the expiry recorded, so the wait ends at its
  * time.
  */
@@ -142,7 +142,7 @@ static int failures;
 static process_t sleeper, runner, follower;
 static process_t crowd[20];
 static int sleeper_posts, runner_posts, follower_posts, vtalrm_posts, prof_posts;
-static int sched_takes, sched_held;
+static int thread_takes;
 
 #define CHECK(c, detail)                                          \
     do {                                                          \
@@ -169,36 +169,39 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
 }
 
 /* A thread that leaves its wait and starts another, to the tick
- * `restart_tick` and the time `restart_ns`, 0 for none, just before the run
- * queues' lock is taken next: what one does whose timer's function waits for
- * that lock. */
+ * `restart_tick` and the time `restart_ns`, 0 for none, just before a
+ * thread's own lock is taken next: what one does whose timer's function
+ * waits for that lock. */
 static process_t *restart;
 static uint64_t restart_tick;
 static int64_t restart_ns;
 
-/** The model's run queues' lock: counted, one processor. */
-uint32_t sched_lock_take(void)
+extern void (*host_spin_hook)(struct spinlock *lock);
+
+/** Another processor's work just before `lock` is taken (`host_spin_hook`):
+ * when it is a thread's own lock, count the take and start the new wait of
+ * `restart`. */
+static void thread_lock_first(struct spinlock *lock)
 {
+    int i, own = lock == &sleeper.pi_lock || lock == &runner.pi_lock || lock == &follower.pi_lock;
+
+    for (i = 0; i < 20; i++) {
+        own |= lock == &crowd[i].pi_lock;
+    }
+    if (!own) {
+        return;
+    }
+    thread_takes++;
     if (restart) {
         restart->wakeup_tick = restart_tick;
         restart->wakeup_ns = restart_ns;
         proc_timer_update(restart);
         restart = NULL;
     }
-    sched_takes++;
-    sched_held++;
-    return 0;
-}
-
-/** Let the model's run queues' lock go. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
-    sched_held--;
 }
 
 /** The tick's wake, which tests the record again as the kernel's does under
- * the run queues' lock, makes a due sleeper ready and stops its timer, as
+ * the run queues' lock too, makes a due sleeper ready and stops its timer, as
  * `sched_ready_locked` does, and marks it woken; there is one
  * processor and no queue, so no interrupt is asked for. */
 int sched_wake_due_locked(process_t *p, uint64_t now)
@@ -214,10 +217,11 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 }
 
 /** The wake of a timed sleeper at its time or at a setting of the clock,
- * as the kernel's under the run queues' lock: ready, its timer stopped,
- * marked woken, its deadline cleared. */
-int sched_wake_time_locked(process_t *p)
+ * as the kernel's: ready, its timer stopped, marked woken, its deadline
+ * cleared. */
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
+    (void)late;
     if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
         return -1;
     }
@@ -267,13 +271,13 @@ static uint32_t step_count = 1;
 
 /* A record whose thread starts a new wait at the step count's reading this
  * many readings on, at `restart_ns` and the tick `restart_tick`, clearing
- * its expiry record, as a thread would that left its wait while the pass
- * held the run queues' lock, did the kernel not keep it waiting. */
+ * its expiry record, as a thread would that left its wait while the timer's
+ * function held its lock, did the kernel not keep it waiting. */
 static process_t *rearm;
 static int rearm_reads;
 
 /* The clock is stepped just after the step count's reading this many
- * readings on, and whether the run queues' lock was held then. */
+ * readings on, and whether the sleeper's own lock was held then. */
 static int step_reads, step_held;
 
 /** The model's step count of the real-time clock (`rtc_step_count`). */
@@ -286,7 +290,7 @@ uint32_t rtc_step_count(void)
         rearm = NULL;
     }
     if (step_reads > 0 && --step_reads == 0) {
-        step_held = sched_held > 0;
+        step_held = sleeper.pi_lock.locked != 0;
         return step_count++;
     }
     return step_count;
@@ -457,10 +461,10 @@ static void sleeper_rows(void)
     tick_at(1199);
     CHECK(sleeper.state == PROC_BLOCKED && sleeper.wakeup_tick == 1200,
           "a sleeper is not woken before its deadline");
-    sched_takes = 0;
+    thread_takes = 0;
     tick_at(1200);
     CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && sleeper.woken &&
-              sched_takes == 1,
+              thread_takes == 1,
           "and is made runnable and marked woken at its deadline tick, under the lock");
     CHECK(hrtimer_left(&sleeper.sleep_timer) == -1 && !sleeper.sleep_timed,
           "and has no timer any more");
@@ -583,19 +587,19 @@ static void step_rows(void)
     CHECK(sleeper.state == PROC_BLOCKED && sleeper.wakeup_tick == 9000,
           "a sleep to a time of real time waits while the clock is not set");
     step_count = 2;
-    sched_takes = 0;
+    thread_takes = 0;
     proc_clock_look();
-    CHECK(sched_takes == 1, "a step looks at the sleeps on real time alone");
+    CHECK(thread_takes == 1, "a step looks at the sleeps on real time alone");
     CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && !sleeper.sleep_timed &&
               sleeper.wakeup_fired == 0,
           "a setting of the clock wakes it before its deadline, not expired");
     CHECK(runner.state == PROC_BLOCKED && runner.wakeup_tick == 9000 && runner.sleep_timed,
           "and leaves a sleep on time since boot asleep");
 
-    sched_takes = 0;
+    thread_takes = 0;
     block_on(&sleeper, 9000, 0);
     proc_clock_look();
-    CHECK(sched_takes == 0 && sleeper.state == PROC_BLOCKED, "a second look finds no new step");
+    CHECK(thread_takes == 0 && sleeper.state == PROC_BLOCKED, "a second look finds no new step");
     unblock(&sleeper);
 
     sleeper.state = PROC_BLOCKED;
@@ -707,7 +711,7 @@ static void rearm_rows(void)
 
 /** A step of the clock back after the test of a sleeper's time and the reading
  * of the step count, and before the record of the expiry, lets the thread
- * leave its wait; the thread's end of the wait takes the run queues' lock,
+ * leave its wait; the thread's end of the wait takes the thread's own lock,
  * which the timer's function holds until its record is made, and reads that
  * record, the wait's own time, so the wait ends expired and does not count its
  * time again from the stepped clock. */
@@ -724,13 +728,13 @@ static void late_record_rows(void)
     clock_ns = t + 1000;
     (void)hrtimers_pass();
     CHECK(step_reads == 0 && step_held && sleeper.rt_steps != step_count,
-          "the clock is stepped after the test, while the run queues' lock is held");
+          "the clock is stepped after the test, while the thread's lock is held");
     CHECK(sleeper.state == PROC_READY && sleeper.wakeup_fired == t,
           "the timer ends the wait and records the time it tested");
     cpu_table[0].current = &sleeper;
     fired = proc_wait_set(0, 0, 0, 0);
     cpu_table[0].current = NULL;
-    CHECK(fired == t && sched_held == 0,
+    CHECK(fired == t && !sleeper.pi_lock.locked,
           "the end of the wait reads the expiry recorded across the step, so the wait ends");
     CHECK(sleeper.wakeup_tick == 0 && sleeper.wakeup_ns == 0 && sleeper.rt_steps == 0,
           "the end of the wait clears its time");
@@ -804,6 +808,7 @@ int main(int argc, char **argv)
 {
     int i;
 
+    host_spin_hook = thread_lock_first;
     hrtimer_init(&sleeper.sleep_timer, sleep_timer_run);
     hrtimer_init(&runner.sleep_timer, sleep_timer_run);
     hrtimer_init(&follower.sleep_timer, sleep_timer_run);

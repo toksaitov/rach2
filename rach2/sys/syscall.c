@@ -1499,7 +1499,7 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
  * with `rem` writes the remainder and returns -EINTR, or -EFAULT when the
  * write fails; a wake by one it does not act on sends it back to sleep with
  * the deadline stored again. A sleep with a time of the monotonic clock
- * (`wakeup_ns`) first ends its timed wait under the run queues' lock
+ * (`wakeup_ns`) first ends its timed wait under the thread's own lock
  * (`proc_wait_set`), and returns 0, with no remainder, when its timer on
  * another processor recorded its expiry (`wakeup_fired`) between the
  * sleep's look at the clock and its look for a signal: Linux's do_nanosleep
