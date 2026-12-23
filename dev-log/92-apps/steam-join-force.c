@@ -62,6 +62,7 @@ struct shared {
     volatile uint32_t busy;           /* the paths answered EBUSY beside an unmount */
     volatile uint32_t pivot_looks;    /* the readers' turns in all namespaces */
     volatile uint32_t passes;         /* the reads of row 5's whole file */
+    volatile uint32_t ended;          /* those the kernel's OOM rule ended */
     volatile uint32_t hog_stop;
 };
 
@@ -1913,6 +1914,30 @@ static void big_file(const char *path, uint32_t size, uint32_t which, int check)
     close(fd);
 }
 
+/** Compare the file `path` of READ bytes, whose words are those of 1, through
+ * a mapping. Its pages stay in memory until reclaim takes them, where a read
+ * on Rach2 goes through the buffer cache, which has a limit of its own. */
+static void big_mapped(const char *path)
+{
+    static uint32_t want[16384];
+    int fd = open(path, O_RDONLY);
+    uint32_t off;
+    char *at;
+
+    must(fd >= 0, path);
+    at = mmap(NULL, READ, PROT_READ, MAP_SHARED, fd, 0);
+    must(at != MAP_FAILED, "mmap");
+    for (off = 0; off < READ && !sh->hog_stop; off += sizeof(want)) {
+        words_at(want, sizeof(want), off, 1);
+        if (memcmp(want, at + off, sizeof(want)) != 0) {
+            errno = 0;
+            wrong("%s, mapped, holds other words after byte %u", path, off);
+        }
+    }
+    munmap(at, READ);
+    close(fd);
+}
+
 /** Make, look at or remove the MANY empty files, for `how` 0, 1 and 2. */
 static void many(int how)
 {
@@ -1953,12 +1978,11 @@ static void lines_of(const char *path, const char *const *name, int n)
 /** Print what memory is left and what reclaim has given back. */
 static void memory_say(void)
 {
-    static const char *const mem[] = {"MemTotal", "MemAvailable", "Shmem:"};
-    static const char *const vm[] = {"pgsteal_kswapd ", "pgsteal_direct ", "slabs_scanned ",
-                                     "oom_kill "};
+    static const char *const mem[] = {"MemTotal", "MemFree", "MemAvailable", "Shmem:"};
+    static const char *const vm[] = {"pgsteal_", "pageoutrun ", "oom_kill "};
 
-    lines_of("/proc/meminfo", mem, 3);
-    lines_of("/proc/vmstat", vm, 4);
+    lines_of("/proc/meminfo", mem, 4);
+    lines_of("/proc/vmstat", vm, 3);
 }
 
 /** Run the row `body` in a process of its own and wait for it. */
@@ -1978,13 +2002,30 @@ static void row_run(void (*body)(void))
     }
 }
 
-/** The process that keeps memory short until the rows beside it end. */
+/** The process that keeps memory short until the rows beside it end. Each
+ * pass is a child's, since Rach2 ends the largest process of a machine that
+ * has stalled on memory for 20 seconds, which is the one that maps the file. */
 static void hog(void)
 {
+    pid_t pid;
+    int status;
+
     while (!sh->hog_stop) {
-        big_file(at("big"), READ, 1, 1);
-        many(1);
-        sh->passes++;
+        pid = fork();
+        must(pid >= 0, "fork");
+        if (pid == 0) {
+            big_mapped(at("big"));
+            many(1);
+            _exit(0);
+        }
+        must(waitpid(pid, &status, 0) == pid, "waitpid");
+        if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) {
+            sh->ended++;
+        } else if (status != 0) {
+            wrong("a pass over the file ended with status %#x", (unsigned)status);
+        } else if (!sh->hog_stop) {
+            sh->passes++;
+        }
     }
 }
 
@@ -2012,7 +2053,7 @@ static void short_of_memory(void)
     do {
         row_run(numbers);
         row_run(names);
-    } while (sh->passes < 3);
+    } while (sh->passes + sh->ended < 1);
     sh->hog_stop = 1;
     if (waitpid(pid, &status, 0) != pid || status != 0) {
         wrong("the process that keeps memory short ended with status %#x", (unsigned)status);
@@ -2020,8 +2061,10 @@ static void short_of_memory(void)
     sh->hog_stop = 0;
     big_file(at("held/pages"), HELD, 2, 1);
     memory_say();
-    dprintf(1, "steam-join: row %s: %u whole passes over the file and the names\n", row,
-            sh->passes);
+    dprintf(1,
+            "steam-join: row %s: %u whole passes over the file and the names, %u ended by the "
+            "kernel\n",
+            row, sh->passes, sh->ended);
     many(2);
     must(unlink(at("held/pages")) == 0 && unlink(at("big")) == 0, "the end of the row");
     unmount("held");
