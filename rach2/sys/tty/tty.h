@@ -26,9 +26,10 @@
  * (`tty_lock`, `tty_unlock`). Linux has several, some of which sleep: a
  * terminal's termios_rwsem, flow.lock, ctrl.lock and winsize_mutex and its
  * discipline's output_lock. One is enough here, since what is done under it is
- * short, at most a piece of 1024 bytes read or of 256 fed or written. No copy
- * to or from the user, no sleep, no signal and no byte for the console's screen
- * or port is under it.
+ * short: at most a piece of 1024 bytes read or of 256 fed or written, and with
+ * a byte that ends or erases a line the whole of that line, 4096 bytes at most.
+ * No copy to or from the user, no sleep, no signal and no byte for the
+ * console's screen or port is under it.
  */
 
 /* N_TTY checks write job control at each 2 KiB boundary of the whole
