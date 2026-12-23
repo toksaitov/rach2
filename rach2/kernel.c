@@ -527,33 +527,47 @@ static void (*const timer_locked_parts[])(void) = {
     timer_ip_work,   ip6_tick,      timer_netlink_work, ip_loop_drain, usb_poll,
     input_tick,      platform_tick, tty_console_poll,   klog_flush};
 
-/* The bit of row `row` in a set of rows, and every row. */
+/* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
-#define TICK_ROWS_ALL     0xffffffffu
 
-/* The tick count of the last pass that ran every locked service, and the
- * rows of the services that asked for the next poll, a millisecond away,
- * when the deadlines were last read (`timer_service_ticks`). Both are kept
- * under the big lock. */
+/* The rows whose services only look, IDLE_LOOK_TICKS apart, for what a lost
+ * interrupt left, once their queries ask for no poll. Each look reads
+ * registers of a device, and every root port's of a USB controller. */
+#define TICK_ROWS_LOOK \
+    (TICK_ROW_BIT(BKL_TICK_NETDEV) | TICK_ROW_BIT(BKL_TICK_ATH9K) | TICK_ROW_BIT(BKL_TICK_USB))
+
+/* The tick count of the last pass that ran the locked services, that of the
+ * last look, and the rows of the services that asked for the next poll, a
+ * millisecond away, when the deadlines were last read
+ * (`timer_service_ticks`). All are kept under the big lock. */
 static uint32_t service_whole_at;
+static uint32_t service_look_at;
 static uint32_t service_polls;
 
 /**
  * The boot processor's work under the big lock, from the cycle count `t`:
  * the periodic services, each charged to its row, and the next deadline's
- * reading. The first pass at a tick count runs them all. A later one at the
- * same count, which a poll between two ticks makes, runs only those that
- * asked for it: the others count ticks or wait for one, and the walk of
- * every thread for the groups' pressure (`mem_tick`) alone would double the
- * poll's hold of the lock. The caller holds the lock.
+ * reading. The first pass at a tick count runs them all, but for the looks
+ * that are not due (TICK_ROWS_LOOK). A later one at the same count, which a
+ * poll between two ticks makes, runs only those that asked for it: the
+ * others count ticks or wait for one, and the walk of every thread for the
+ * groups' pressure (`mem_tick`) alone would double the poll's hold of the
+ * lock. The caller holds the lock.
  */
 static void timer_locked_work(uint64_t t)
 {
     uint32_t now = (uint32_t)kernel_ticks;
-    uint32_t rows = now != service_whole_at ? TICK_ROWS_ALL : service_polls;
+    uint32_t rows = service_polls;
     int row;
 
-    service_whole_at = now;
+    if (now != service_whole_at) {
+        service_whole_at = now;
+        rows |= ~TICK_ROWS_LOOK;
+    }
+    if (now - service_look_at >= IDLE_LOOK_TICKS) {
+        service_look_at = now;
+        rows |= TICK_ROWS_LOOK;
+    }
     for (row = BKL_TICK_LOAD; row <= BKL_TICK_KLOG; row++) {
         if (rows & TICK_ROW_BIT(row)) {
             timer_locked_parts[row - BKL_TICK_LOAD]();

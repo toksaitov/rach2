@@ -15,8 +15,9 @@
     } while (0)
 
 /* The ticks between two looks at a device whose interrupts work, a tenth of
- * a second: the look finds what a lost interrupt left. A busy boot processor
- * looks at every tick besides. */
+ * a second: the look finds what a lost interrupt left. A device that works
+ * again asks for the poll when the boot processor's tick, or an idle
+ * processor, next reads its query. */
 #define IDLE_LOOK_TICKS (TICK_HZ / 10)
 
 /* Each query returns the ticks until its next service, from 1 to TICK_HZ.
