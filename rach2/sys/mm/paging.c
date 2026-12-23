@@ -875,7 +875,8 @@ static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, const u
     long change[MM_RSS_KINDS] = {0, 0, 0};
     int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE);
     int kind = rss_file_kind(vma), list = rmap_kind_list(vma, kind);
-    uint32_t i, counted = 0, mapped = 0;
+    struct rmap_new recs[FAULT_AROUND];
+    uint32_t i, count = 0, mapped = 0;
 
     if (!e) {
         return 0;
@@ -889,11 +890,13 @@ static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, const u
         e[i] = PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
         change[kind]++;
         mapped |= 1u << i;
-        counted |= (uint32_t)(rmap_frame(e[i]) != 0) << i;
+        if (list >= 0 && rmap_frame(e[i])) {
+            recs[count].va = from + (uintptr_t)i * PAGE_SIZE;
+            recs[count].phys = phys[i];
+            recs[count++].list = list;
+        }
     }
-    if (list >= 0) {
-        rmap_add_run(mm->dir, from, phys, counted, list);
-    }
+    rmap_add_run(mm->dir, recs, count);
     mm_resident_add(mm->dir, change);
     return mapped;
 }
