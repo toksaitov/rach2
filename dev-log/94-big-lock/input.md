@@ -48,6 +48,9 @@ The order is `kbd_lock`, then `i8042_lock` or `input_lock`; that and `evdev_lock
 | fcc673526 | interrupts off while the console takes a key, which 15b2207ac had missed |
 | 2dbf80dee | the PS/2 keyboard's interrupt without the big lock |
 | 4079e29af | takes in the join's last branch |
+| ec317bb3f | takes in the seventh system, `later/seventh` at 39723e030 |
+
+The seventh system and the input step meet in one file of code, `display/blank.c`, where the seventh starts the unblanking timer once for each unblank asked for (cd1f58c5c). Both hold together: whoever sets `unblank_asked` starts the timer after it, and the unblank clears it under the console's lock.
 
 ## What it gave
 
@@ -102,6 +105,22 @@ Before an installation, a trial boot on the LENOVO: its keyboard is a PS/2 one, 
 
 A remark on the join said that `kusbd` makes a pass each millisecond while a mouse moves and for a second after. It does not: a report that ended well is no activity (`event_is_activity`, `usb/xhci.c`). 31 keys and 93 movements cost 171 passes.
 
+## A key without a person
+
+The 8042's command 0xD2 puts a byte into the controller's buffer as if the keyboard had sent it, so the whole path from the interrupt on runs. A throwaway kernel (`input/inject-0xD2.patch`) gives it a file, `/sys/kernel/debug/kbd/inject`. `input/kbdtry.c` presses and releases F13 through it 1000 times beside three programs that fork and a Caps Lock light that changes every 70 ms, then holds it for a second.
+
+Once each on the join with the seventh system, ec317bb3f, in a guest of four processors:
+
+| | Plain kernel | Lock checker's |
+|---|---:|---:|
+| events, lost, wrong | 2000, 0, 0 | 2000, 0, 0 |
+| half within, us | 173 | 300 |
+| longest, us | 6461 | 3157 |
+| repeats in the second, each after | 23, 33.0 ms | 23, 33.0 ms |
+| repeats after the release | 0 | 0 |
+
+No fault in either log. The load and the patch are the manager's, whose own runs on 2dbf80dee gave the same but for a half of 236 us.
+
 ## The programs
 
-In `usb/`, as [usb.md](usb.md) says. New in [`usbguest.py`](usb/usbguest.py): `HOGS=1` with `input 0`, `PS2=1`, `lamp N`, and `lost N`, which needs a kernel made to lose the controller's interrupts.
+The key's in `input/`: `kguest.sh KERNEL PROGRAM LOG` boots `kbdtry`, built with the host's compiler and `-static`. The others in `usb/`, as [usb.md](usb.md) says. New in [`usbguest.py`](usb/usbguest.py): `HOGS=1` with `input 0`, `PS2=1`, `lamp N`, and `lost N`, which needs a kernel made to lose the controller's interrupts.
