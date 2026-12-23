@@ -60,7 +60,7 @@ Each thread's record (`proc/process.h`) has:
 * `restart_kind`, which of Linux's restart codes the handler's EINTR stands for, `restart_due`, set when the dispatcher made that code, and `restart`, the restart block from which `restart_syscall` resumes a sleep, a `poll` or a timed `futex` wait;
 * `trap_nr`, `trap_err` and `trap_addr`, the vector, error code and fault address of its last processor exception, which a frame's `sigcontext` reports;
 * `stop_seen`, set once the thread has taken the stop in effect;
-* in the leader's record, `jc_status`, the stop or continue report for the parent's wait, and `alarm_tick`, `alarm_interval` and `alarm_last`, the real-time interval timer.
+* in the leader's record, `jc_status`, the stop or continue report for the parent's wait, and `alarm_timer`, `alarm_end`, `alarm_interval`, `alarm_last` and `alarm_due`, the real-time interval timer.
 
 A pending signal is one bit, with one `struct k_siginfo` beside it. A signal posted again while it is pending changes nothing, so instances merge, and the siginfo kept is the first one's.
 
@@ -180,7 +180,7 @@ The code and stack selectors are always the user's. On i686 a data selector stay
 
 * `SIGCHLD` to the parent at a child's end (`proc_exit_cleanup` in `proc/exit.c`), with `proc_child_info`'s siginfo: `CLD_EXITED` and the exit code, or `CLD_KILLED` or `CLD_DUMPED` and the signal, with the child's process ID and real user ID translated into the parent's namespaces; at its stop, with `CLD_STOPPED`; and at its continue, with `CLD_CONTINUED`. Init, or a child subreaper, gets one when it adopts a child that has already ended (`reparent_children` in `proc/process.c`), and a tracer one with `CLD_TRAPPED` for each ptrace stop.
 * The signal a process set with `PR_SET_PDEATHSIG`, when its parent ends, once its new parent has adopted it (`reparent_children`).
-* `SIGALRM` from the timer tick when the leader's real-time timer is due (`proc_alarm_pass`), and `SIGVTALRM` and `SIGPROF` when the process's processor-time timers run out (`sched_account_one` in `proc/sched.c`), each to the process; [setitimer(2)](../../../man/man2/setitimer.2) gives the rules.
+* `SIGALRM` when the leader's real-time timer has run (`alarm_run` in `proc/process.c`), and `SIGVTALRM` and `SIGPROF` when the process's processor-time timers run out (`sched_account_one` in `proc/sched.c`), each to the process; [setitimer(2)](../../../man/man2/setitimer.2) gives the rules.
 * A POSIX timer's signal with `SI_TIMER` ([the I/O Readme](../io/Readme.md)), and a message queue's notification with `SI_MESGQ` (`ipc/mqueue.c`).
 * `SIGPIPE` to the writing thread, with `SI_USER` from its own process, for a write to a pipe or FIFO with no reader (`ipc/pipe.c`) and a send on an `AF_UNIX` socket whose peer is gone, unless the flags have `MSG_NOSIGNAL` (`ipc/unix.c`). A TCP send posts none ([send(2)](../../../man/man2/send.2)).
 * `SIGXFSZ` to the writing thread for a write or a truncation past its `RLIMIT_FSIZE` (`fsize_refused` in `syscall_fs.c`).
@@ -217,7 +217,7 @@ Other suites, each with a line in [the suite inventory](../../../tests/system/su
 
 * `tests/run fault` requires `killed by signal 11` from three probes that touch memory they may not.
 * `tests/run conload` requires the interrupt character typed at the console to reach a foreground child under load, also behind 200 lines no one has read.
-* `tests/run host` ([the host tests](../../../tests/host/Readme.md)) runs `fpuframe_hosttest.c` and `fpuframe64_hosttest.c`, the frame's floating-point state and a return's checks on each architecture; `process_timer_hosttest.c`, `SIGALRM` from the tick; and `syscall_hosttest.c`, the sleeps and the interval timer, a signal posted as a sleeper blocks among them.
+* `tests/run host` ([the host tests](../../../tests/host/Readme.md)) runs `fpuframe_hosttest.c` and `fpuframe64_hosttest.c`, the frame's floating-point state and a return's checks on each architecture; `process_timer_hosttest.c`, `SIGALRM` from its timer; and `syscall_hosttest.c`, the sleeps and the interval timer, a signal posted as a sleeper blocks among them.
 
 `tests/musl/ctrlcmusl.c`, a program that Ctrl-C must end, is staged for a person to run, and no suite runs it.
 
