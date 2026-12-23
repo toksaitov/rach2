@@ -98,6 +98,8 @@ static struct place *places;
 
 static uint32_t entries;
 static uint32_t negatives;
+/* The hits of the threads of one processor, which alone add to it, with no
+ * lock: a thread leaves its processor only where it sleeps. */
 struct hit_count {
     volatile uint32_t value;
 } __attribute__((aligned(64)));
@@ -801,14 +803,9 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
 
 void dcache_count_hits(uint32_t n)
 {
-    uint32_t flags;
-
-    if (n == 0) {
-        return;
+    if (n != 0) {
+        hits[arch_cpu_id()].value += n;
     }
-    flags = kirq_save();
-    hits[arch_cpu_id()].value += n;
-    kirq_restore(flags);
 }
 
 /** The count of the chain of `name` in `dir`, or in the root of `mnt` for

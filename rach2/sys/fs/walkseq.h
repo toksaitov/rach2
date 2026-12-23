@@ -354,6 +354,13 @@ void walk_gate(int event);
  * `walk_gate` may sleep. */
 int walk_gate_armed(void);
 
+/* The thread the walk gate is armed for, or 0; walkseq.c changes it. */
+extern int walk_gate_pid;
+
+/* Whether the walk gate is armed for any thread, which a walk asks at each
+ * name before `walk_gate_armed`. */
+#define walk_gate_set() (*(volatile const int *)&walk_gate_pid != 0)
+
 /** Whether the walk gate's `fault` is armed for the calling thread, which this
  * disarms: the next hand-back of a type that takes the rest of a path, at its
  * mount's root, is then taken as one that used up nothing, the fault of a type

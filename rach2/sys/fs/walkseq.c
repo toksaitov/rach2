@@ -492,7 +492,7 @@ int vfs_stamp_begin(const struct vfs_stamp *st)
 }
 
 /*
- * The walk gate, /sys/kernel/debug/vfs/walk_gate. The thread `gate_pid`
+ * The walk gate, /sys/kernel/debug/vfs/walk_gate. The thread `walk_gate_pid`
  * counts each WALK_GATE_ event it reaches, and the first time it reaches
  * `gate_stop` sleeps there until a write of `release`, so that a test can
  * change the tree at a known point of a walk and then let it go on; all
@@ -504,7 +504,7 @@ int vfs_stamp_begin(const struct vfs_stamp *st)
 #define GATE_TOKENS 2
 
 static struct spinlock gate_lock = SPINLOCK_INIT_NAMED("walkgate");
-static int gate_pid;
+int walk_gate_pid;
 static int gate_stop = -1;
 static int gate_released;
 static int gate_waiting;
@@ -528,7 +528,7 @@ static int gate_open(void *arg)
 
 int walk_gate_armed(void)
 {
-    int pid = *(volatile int *)&gate_pid;
+    int pid = *(volatile int *)&walk_gate_pid;
 
     return pid && current_proc && pid == (int)current_proc->pid;
 }
@@ -538,11 +538,11 @@ void walk_gate(int event)
     uint32_t flags;
     int stop;
 
-    if (!gate_pid || !current_proc || event < 0 || event >= WALK_GATE_EVENTS) {
+    if (!walk_gate_pid || !current_proc || event < 0 || event >= WALK_GATE_EVENTS) {
         return;
     }
     flags = spin_lock_irqsave(&gate_lock);
-    stop = gate_pid == (int)current_proc->pid;
+    stop = walk_gate_pid == (int)current_proc->pid;
     if (stop) {
         gate_count[event]++;
         stop = event == gate_stop;
@@ -644,7 +644,7 @@ static int32_t gate_show(void *data, char *buf, uint32_t cap)
     struct gate_text t;
     uint32_t flags = spin_lock_irqsave(&gate_lock);
     uint32_t count[WALK_GATE_EVENTS];
-    int pid = gate_pid, stop = gate_stop, waiting = gate_waiting, tokens = gate_tokens;
+    int pid = walk_gate_pid, stop = gate_stop, waiting = gate_waiting, tokens = gate_tokens;
     uint32_t active;
     int i;
 
@@ -727,7 +727,7 @@ static void gate_let_go(int off)
     gate_released = 1;
     gate_stop = -1;
     if (off) {
-        gate_pid = 0;
+        walk_gate_pid = 0;
         gate_fault = 0;
         gate_ioerr = 0;
     }
@@ -825,7 +825,7 @@ static int gate_arm_text(const char *line, uint32_t n)
     for (i = 0; i < WALK_GATE_EVENTS; i++) {
         gate_count[i] = 0;
     }
-    gate_pid = (int)pid;
+    walk_gate_pid = (int)pid;
     gate_stop = ev;
     gate_released = 0;
     spin_unlock_irqrestore(&gate_lock, flags);

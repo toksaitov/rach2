@@ -729,7 +729,7 @@ struct vfs_mount {
      * does. `listed_on` is the mount whose list holds this one: its parent, or
      * NULL once that record is freed with this one still on it. Changed with
      * `parent` (`mount_attach` in vfs.c), under the big lock and the mount
-     * table's lock, under which a walk without the big lock reads the list. */
+     * table's lock; a walk without the big lock reads the list under RCU. */
     struct vfs_mount *children;
     struct vfs_mount *children_last;
     uint32_t nameless; /* of `children`, those that cover no node */
@@ -1336,13 +1336,9 @@ int vfs_mount_index(const struct vfs_mount *m);
 
 /* The mount namespaces' views of the table (vfs_ns.c). */
 
-/** Whether the caller's mount namespace sees the mount `m`. */
+/** Whether the caller's mount namespace sees the mount `m`. A caller without
+ * the big lock is in an RCU read section or has a spinlock. */
 int vfs_mount_seen(const struct vfs_mount *m);
-
-/** `vfs_mount_seen` for a caller without the big lock, which may read only
- * the set's first word, since its other words grow under the lock: 1 or 0,
- * or -1 when the caller's namespace id lies past that word. */
-int vfs_mount_seen_word(const struct vfs_mount *m);
 
 /** Begin a remount, which ends at the matching `vfs_mntns_release`: wait
  * for the remount under way to end, then hold off other remounts until the
