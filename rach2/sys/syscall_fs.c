@@ -4295,7 +4295,7 @@ static int32_t proc_fd_share(const struct vpath *vp, int flags)
     if (flags & PROC_FD_SHARE_PATH) {
         dst->flags = FD_FLAG_PATH | (dst->flags & FD_FLAG_CLOEXEC);
     }
-    fd_ofd_unref(src.ofd);
+    fd_peek_drop(&src);
     fd_install(current_proc->fds, fd);
     return fd;
 }
@@ -4353,13 +4353,7 @@ static int32_t proc_fd_hold(const struct vpath *vp, fd_entry_t *src)
 
 int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
-        return -EBADF;
-    }
-    if (out->type == FD_TYPE_SOCKET && out->sock) {
-        socket_ref(out->sock);
-    }
-    return 0;
+    return fd_peek(p, fd, out, FD_PEEK_REF);
 }
 
 void fd_peek_drop(struct fd_entry *copy)

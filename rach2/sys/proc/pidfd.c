@@ -16,7 +16,6 @@
 #include "../io/anon.h"
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
-#include "../network/socket/socket.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
 
@@ -461,8 +460,8 @@ static int32_t take_fd(process_t *t, int targetfd)
     if (fd < 0) {
         return fd;
     }
-    /* The descriptor is taken again, with its description, under its
-     * table's lock, since its owner may have closed it meanwhile. */
+    /* The descriptor is taken again, with its description and its socket,
+     * under its table's lock, since its owner may have closed it meanwhile. */
     if (fd_peek(t, targetfd, &src, FD_PEEK_REF) != 0) {
         fd_free(current_proc->fds, fd);
         return t->fds ? -EBADF : -ESRCH;
@@ -477,9 +476,6 @@ static int32_t take_fd(process_t *t, int targetfd)
     dst->dev = src.dev;
     dst->ofd = src.ofd;
     dst->flags = (src.flags & (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_PATH)) | FD_FLAG_CLOEXEC;
-    if (src.type == FD_TYPE_SOCKET && src.sock) {
-        socket_ref(src.sock);
-    }
     fd_install(current_proc->fds, fd);
     return fd;
 }

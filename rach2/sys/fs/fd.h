@@ -678,14 +678,16 @@ int fd_free_shared(fd_table_t *table, int fd, fd_entry_t *e);
  */
 fd_entry_t *fd_get(fd_table_t *table, int fd);
 
-/** `fd_peek`'s `ref`: a reference to the description. */
+/** `fd_peek`'s `ref`: a reference to the description and to its socket. */
 #define FD_PEEK_REF 1
 
 /** A copy of the entry for `fd` of `p`, another process or the caller, into
  * `*out`, taken under its table's lock (`fd_table_lock_of`), with a reference
- * to its description when `ref` is FD_PEEK_REF (0 for none), which the caller
- * gives back as a descriptor in flight is released; 0, or -EBADF when `p`
- * has no table or `fd_get` would find nothing. */
+ * to its description, and to the socket of one, when `ref` is FD_PEEK_REF (0
+ * for none), which the caller gives back as a descriptor in flight is
+ * released (`fd_peek_drop`): both are taken under the lock, since the owner
+ * may close the descriptor on another processor as soon as it goes. 0, or
+ * -EBADF when `p` has no table or `fd_get` would find nothing. */
 int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref);
 
 /** Whether `e`, an entry of a table whose lock the caller holds, is open:
