@@ -606,13 +606,16 @@ static int ct_nat_collision(const struct netns *ns, const struct ct_tuple *tuple
     return ct_find(ns, &reply, now) != NULL;
 }
 
-/** Choose a free TCP or UDP port or echo identifier for the new reply. */
+/** Choose a free TCP or UDP port or echo identifier for the new reply. The
+ * search for a source's begins at a random one of the range, as Linux's
+ * nf_nat_l4proto_unique_tuple does: two processors that search at once from the
+ * same one would take the same, and `ct_confirm` drops the second's packet. */
 static int ct_nat_port(const struct netns *ns, struct ct_tuple *tuple, int source,
                        const struct ct_nat_range *range, uint64_t now)
 {
     int ports = tuple->proto == IP_PROTO_TCP || tuple->proto == IP_PROTO_UDP;
     uint16_t *port = source || !ports ? &tuple->sport : &tuple->dport;
-    unsigned candidate, first, span, attempt;
+    unsigned first, span, start, attempt;
 
     if (range->ports && (!ports || range->last < range->first)) {
         return -EINVAL;
@@ -626,9 +629,9 @@ static int ct_nat_port(const struct netns *ns, struct ct_tuple *tuple, int sourc
     }
     first = range->ports ? range->first : ports ? 1024u : 0;
     span = (range->ports ? range->last : 65535u) - first + 1;
-    candidate = first;
-    for (attempt = 0; attempt < span && attempt <= CT_MAX; attempt++, candidate++) {
-        *port = (uint16_t)candidate;
+    start = source || !ports ? krandom_u32() % span : 0;
+    for (attempt = 0; attempt < span && attempt <= CT_MAX; attempt++) {
+        *port = (uint16_t)(first + (start + attempt) % span);
         if (!ct_nat_collision(ns, tuple, now)) {
             return 0;
         }
