@@ -495,50 +495,73 @@ static uint64_t timer_own_work(uint64_t t)
 
 static void timer_service_rearm(void);
 
-/**
- * The boot processor's work under the big lock, from the cycle count `t`:
- * the load average, kswapd's wake and the idle count of the loopback
- * backlog, then the periodic services, each charged to its row. The caller
- * holds the lock.
- */
-static void timer_locked_work(uint64_t t)
+/** The load average, kswapd's wake and the pressure averages, and the idle
+ * count of the loopback backlog, which count the kernel's ticks. */
+static void timer_load_work(void)
 {
     sched_load_tick();
     mem_tick();
     if (sched_all_idle()) {
         ip_loop_count_idle();
     }
-    t = bkl_tick_charge(BKL_TICK_LOAD, t);
+}
 
-    netdev_poll();
-    t = bkl_tick_charge(BKL_TICK_NETDEV, t);
-    netconsole_tick();
-    t = bkl_tick_charge(BKL_TICK_NETCONSOLE, t);
-    ath9k_poll();
-    t = bkl_tick_charge(BKL_TICK_ATH9K, t);
-    tcp_tick();
-    t = bkl_tick_charge(BKL_TICK_TCP, t);
+/** The ends of the fragment queues' and of the held datagrams' waits. */
+static void timer_ip_work(void)
+{
     ip_frag_tick();
     ip_hold_tick();
-    t = bkl_tick_charge(BKL_TICK_IP_FRAG, t);
-    ip6_tick();
-    t = bkl_tick_charge(BKL_TICK_IP6, t);
+}
+
+/** The link messages owed to netlink's listeners, and conntrack's ends. */
+static void timer_netlink_work(void)
+{
     netlink_tick();
     ct_tick();
-    t = bkl_tick_charge(BKL_TICK_NETLINK, t);
-    ip_loop_drain();
-    t = bkl_tick_charge(BKL_TICK_IP_LOOP, t);
-    usb_poll();
-    t = bkl_tick_charge(BKL_TICK_USB, t);
-    input_tick();
-    t = bkl_tick_charge(BKL_TICK_INPUT, t);
-    platform_tick();
-    t = bkl_tick_charge(BKL_TICK_PLATFORM, t);
-    tty_console_poll();
-    t = bkl_tick_charge(BKL_TICK_CONSOLE, t);
-    klog_flush();
-    (void)bkl_tick_charge(BKL_TICK_KLOG, t);
+}
+
+/* The services the boot processor runs under the big lock, from the row
+ * BKL_TICK_LOAD of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. */
+static void (*const timer_locked_parts[])(void) = {
+    timer_load_work, netdev_poll,   netconsole_tick,    ath9k_poll,    tcp_tick,
+    timer_ip_work,   ip6_tick,      timer_netlink_work, ip_loop_drain, usb_poll,
+    input_tick,      platform_tick, tty_console_poll,   klog_flush};
+
+/* The bit of row `row` in a set of rows, and every row. */
+#define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
+#define TICK_ROWS_ALL     0xffffffffu
+
+/* The tick count of the last pass that ran every locked service, and the
+ * rows of the services that asked for the next poll, a millisecond away,
+ * when the deadlines were last read (`timer_service_ticks`). Both are kept
+ * under the big lock. */
+static uint32_t service_whole_at;
+static uint32_t service_polls;
+
+/**
+ * The boot processor's work under the big lock, from the cycle count `t`:
+ * the periodic services, each charged to its row, and the next deadline's
+ * reading. The first pass at a tick count runs them all. A later one at the
+ * same count, which a poll between two ticks makes, runs only those that
+ * asked for it: the others count ticks or wait for one, and the walk of
+ * every thread for the groups' pressure (`mem_tick`) alone would double the
+ * poll's hold of the lock. The caller holds the lock.
+ */
+static void timer_locked_work(uint64_t t)
+{
+    uint32_t now = (uint32_t)kernel_ticks;
+    uint32_t rows = now != service_whole_at ? TICK_ROWS_ALL : service_polls;
+    int row;
+
+    service_whole_at = now;
+    for (row = BKL_TICK_LOAD; row <= BKL_TICK_KLOG; row++) {
+        if (rows & TICK_ROW_BIT(row)) {
+            timer_locked_parts[row - BKL_TICK_LOAD]();
+            t = bkl_tick_charge(row, t);
+        }
+    }
     timer_service_rearm();
+    (void)bkl_tick_charge(BKL_TICK_REARM, t);
 }
 
 /* The boot processor's next service tick while parked, written under the
@@ -618,38 +641,68 @@ static void timer_service_target(uint32_t wait)
     timer_service_install();
 }
 
+/* Each service's query and the row of `bkl/tick` its work is charged to. A
+ * row before BKL_TICK_LOCK is work with locks of its own, which every
+ * service event does. */
+static const struct {
+    uint32_t (*ticks)(void);
+    int row;
+} service_queries[] = {{netdev_idle_ticks, BKL_TICK_NETDEV},
+                       {ath9k_idle_ticks, BKL_TICK_ATH9K},
+                       {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
+                       {tcp_idle_ticks, BKL_TICK_TCP},
+                       {ip_frag_idle_ticks, BKL_TICK_IP_FRAG},
+                       {ip_hold_idle_ticks, BKL_TICK_IP_FRAG},
+                       {frag6_idle_ticks, BKL_TICK_IP6},
+                       {nd6_idle_ticks, BKL_TICK_IP6},
+                       {netlink_idle_ticks, BKL_TICK_NETLINK},
+                       {usb_idle_ticks, BKL_TICK_USB},
+                       {input_idle_ticks, BKL_TICK_INPUT},
+                       {ps2kbd_idle_ticks, BKL_TICK_PLATFORM},
+                       {alps_idle_ticks, BKL_TICK_PLATFORM},
+                       {itco_idle_ticks, BKL_TICK_PLATFORM},
+                       {ata_idle_ticks, BKL_TICK_PLATFORM},
+#ifdef __x86_64__
+                       {iommu_idle_ticks, BKL_TICK_PLATFORM},
+#endif
+                       {tty_idle_ticks, BKL_TICK_CONSOLE},
+                       {blank_idle_ticks, BKL_TICK_CONSOLE},
+                       {sched_load_idle_ticks, BKL_TICK_LOAD},
+                       {timerfd_idle_ticks, BKL_TICK_WAKE},
+                       {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
+                       {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
+                       {speaker_idle_ticks, BKL_TICK_SPEAKER},
+                       {kmsg_idle_ticks, BKL_TICK_SPEAKER},
+                       {hda_idle_ticks, BKL_TICK_HDA},
+                       {hdmi_audio_idle_ticks, BKL_TICK_HDA},
+                       {i915_idle_ticks, BKL_TICK_I915}};
+
 /** Read each service's next deadline, under the big lock with interrupts
- * off. The one-second bound extends the reference counter before it wraps
- * and carries timekeeping and NTP through each second. */
+ * off, and note the rows of those that ask for the next poll
+ * (`service_polls`). The one-second bound extends the reference counter
+ * before it wraps and carries timekeeping and NTP through each second. */
 static uint32_t timer_service_ticks(void)
 {
-    uint32_t wait = TICK_HZ, next;
-    static uint32_t (*const queries[])(void) = {
-        netdev_idle_ticks,  ath9k_idle_ticks,      netconsole_idle_ticks,    tcp_idle_ticks,
-        ip_frag_idle_ticks, frag6_idle_ticks,      nd6_idle_ticks,           netlink_idle_ticks,
-        usb_idle_ticks,     input_idle_ticks,      ps2kbd_idle_ticks,        alps_idle_ticks,
-        itco_idle_ticks,    ata_idle_ticks,        block_request_idle_ticks, block_lag_idle_ticks,
-        speaker_idle_ticks, hda_idle_ticks,        blank_idle_ticks,         i915_idle_ticks,
-        tty_idle_ticks,     sched_load_idle_ticks, timerfd_idle_ticks,       hdmi_audio_idle_ticks,
-        kmsg_idle_ticks,    ip_hold_idle_ticks};
+    uint32_t wait = TICK_HZ, next, polls = 0;
     unsigned int i;
 
-    if (ip_loop_pending() || klog_kept()) {
-        return 1;
+    if (ip_loop_pending()) {
+        polls |= TICK_ROW_BIT(BKL_TICK_IP_LOOP);
     }
-    for (i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
-        next = queries[i]();
+    if (klog_kept()) {
+        polls |= TICK_ROW_BIT(BKL_TICK_KLOG);
+    }
+    for (i = 0; i < sizeof(service_queries) / sizeof(service_queries[0]); i++) {
+        next = service_queries[i].ticks();
+        if (next <= 1u) {
+            polls |= TICK_ROW_BIT(service_queries[i].row);
+        }
         if (next < wait) {
             wait = next;
         }
     }
-#ifdef __x86_64__
-    next = iommu_idle_ticks();
-    if (next < wait) {
-        wait = next;
-    }
-#endif
-    return wait;
+    service_polls = polls;
+    return polls != 0 ? 1u : wait;
 }
 
 /** Arm the boot processor's earliest service under the big lock. IRQs are

@@ -330,7 +330,7 @@ static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
     "clock",      "account", "wake",     "hda",     "block_lag", "block_request", "speaker",
     "i915",       "vkms",    "vblank",   "lock",    "signals",   "load",          "netdev",
     "netconsole", "ath9k",   "tcp",      "ip_frag", "ip6",       "netlink",       "ip_loop",
-    "usb",        "input",   "platform", "console", "klog",      "nested"};
+    "usb",        "input",   "platform", "console", "klog",      "rearm",         "nested"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32
