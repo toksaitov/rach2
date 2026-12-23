@@ -8,7 +8,7 @@
  * (`proc_wait_set`) and a step of real time (`proc_clock_look`).
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c rach2/sys/lib/rbtree.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/cred_first.c
@@ -103,6 +103,7 @@ static struct process *get_process_ref(uint32_t pid);
 static void proc_ref_get(struct process *p);
 static void proc_ref_put(struct process *p);
 static void tgroup_get(struct tgroup *tg);
+static void proc_ended_wait(void);
 #include "proc/process.c"
 #include "compat/hrtimer_host.h"
 #include "ns_first.h"
@@ -163,6 +164,18 @@ void fpu_area_free(void *area)
 void kstack_free(uintptr_t top)
 {
     (void)top;
+}
+
+/** The pages of a heap that no row fills: no record is freed. */
+uint32_t kheap_region_pages(void)
+{
+    return 0xFFFFFFFFu;
+}
+
+/** Wake nobody: no fork waits for ended records. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
 }
 
 /** Wake nobody: no thread group is freed. */
