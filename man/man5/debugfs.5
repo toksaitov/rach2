@@ -230,9 +230,8 @@ which can count while most slots are free.
 The block layer takes no big lock: each disk driver serializes on locks
 of its own, and the AHCI, NVMe and ATA interrupts run without it.
 Two drivers take it under the block layer.
-USB storage takes it, only when it is free, to move a submitted request
-from its intake into the stick's queue and start it; when it is held,
-the USB pump, which runs under the lock, does that on its next pass.
+USB storage does not: it leaves a submitted request in its intake and
+wakes the USB thread, kusbd, which starts it under the lock.
 A loop device takes it around each operation of the file system its
 backing file is on, as a descriptor's call does, except a read of a file
 system that reads without it.
@@ -425,6 +424,7 @@ and a line follows for each part, in the order the tick runs them:
 .Ql i915 ,
 .Ql vkms ,
 .Ql vblank ,
+.Ql usb ,
 .Ql lock ,
 .Ql signals ,
 .Ql load ,
@@ -436,7 +436,6 @@ and a line follows for each part, in the order the tick runs them:
 .Ql ip6 ,
 .Ql netlink ,
 .Ql ip_loop ,
-.Ql usb ,
 .Ql input ,
 .Ql platform ,
 .Ql console ,
@@ -460,11 +459,7 @@ and a line follows for each part, in the order the tick runs them:
 and
 .Ql queue .
 .Pp
-The first seven run without the big lock, and so do
-.Ql i915 ,
-.Ql vkms
-and
-.Ql vblank :
+The first eleven run without the big lock:
 .Ql clock
 is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
@@ -475,11 +470,13 @@ and
 .Ql wake
 is the timer pass, the sleepers and timers whose time has come, on the
 tick that made the clock's pass;
-.Ql block_lag
+.Ql block_lag ,
+.Ql block_request
 and
-.Ql block_request ,
-the lag device's answers and the block requests' deadlines, are the boot
-processor's, on each of its ticks; and
+.Ql usb ,
+the lag device's answers, the block requests' deadlines and the look ten
+times a second for what a lost interrupt of a USB controller left, are the
+boot processor's, on each of its ticks; and
 .Ql speaker
 is the wake of the log's readers, on every tick, and the end of a
 speaker's tone.
@@ -510,8 +507,6 @@ without the lock; the kernel's other services, from
 to
 .Ql console ,
 all but
-.Ql usb
-and
 .Ql platform ,
 the ATA drives, by a timer of each; and
 .Ql klog ,
@@ -519,12 +514,11 @@ the log records kept for a holder of the lock; and
 .Ql rearm ,
 the boot processor's question to the services without a timer of their own
 when they are next due, at each idle entry and after each of their passes,
-which takes the lock only for USB.
+without the lock.
 A service runs only while something waits for it, and
-.Ql netdev ,
-.Ql ath9k
+.Ql netdev
 and
-.Ql usb
+.Ql ath9k
 ten times a second while interrupts announce all their devices do.
 .Ql nested
 counts the ticks whose locked part ran inside a hold that the code the
@@ -1023,22 +1017,25 @@ Each refused page goes to its slot on disk.
 .It Pa usb/pump
 Mode 0644; a Rach2 file with no Linux counterpart.
 The USB stack's passes, which drain the xHCI controllers' event rings
-and step the devices: the timer's, and those of the USB thread, kusbd,
-which the controllers' interrupt wakes.
+and step the devices, in the USB thread, kusbd, which the controllers'
+interrupt wakes.
 Lines of a name and a decimal number, the times in microseconds:
 .Ql interrupts ,
 the controllers' interrupts taken;
 .Ql passes ,
 the passes made;
+.Ql step_max_us ,
+the longest a pass took to step the devices after its drain, with
+interrupts on and without the big lock;
 .Ql hold_max_us ,
-the longest a pass held the big lock, which is the whole of a timer's
-pass and the step of a thread's, whose drain runs without it;
+the longest a pass held the big lock, which it takes for each call into
+the input layer or a class driver such as the camera's;
 .Ql wait_max_us ,
-the longest the thread waited for the big lock after its drain; and
+the longest a pass waited for the big lock before such a call; and
 .Ql delay_max_us ,
-the longest from the interrupt handler's entry to the end of the
-thread's pass that served it.
-A write of anything sets the three longest times back to zero.
+the longest from the interrupt handler's entry to the end of the pass
+that served it.
+A write of anything sets the four longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

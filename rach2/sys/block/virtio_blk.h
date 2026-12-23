@@ -45,8 +45,7 @@ void virtio_blk_start(void);
  * was held at its removal and that nothing holds any more, so that its
  * number is free again, and read the capacity after a configuration change
  * whose interrupt could not read it. Returns at once when there is none.
- * In process context under the big lock, at the entry of a system call, as
- * `usbdisk_service` is called.
+ * In process context under the big lock, at the entry of a system call.
  */
 void virtio_blk_service(void);
 

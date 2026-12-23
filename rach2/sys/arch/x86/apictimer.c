@@ -776,7 +776,6 @@ int timer_idle_enter(void)
 {
     struct hr_state *c = &hr_cpu[arch_cpu_id()];
     int64_t now;
-    int prepared;
 
     c->slice = 0; /* the idle task has none */
     if (!timer_wakes_between()) {
@@ -784,12 +783,8 @@ int timer_idle_enter(void)
         return 0;
     }
     timer_wake_hold();
-    prepared = timer_idle_prepare();
-    if (prepared <= 0) {
+    if (!timer_idle_prepare()) {
         timer_wake_release();
-        if (prepared == 0) {
-            timer_idle_exit();
-        }
         return c->idle;
     }
     now = c->oneshot ? rtc_monotonic_ns() : hr_oneshot(c);

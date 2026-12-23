@@ -49,9 +49,45 @@ static uint32_t last_scan;
 void usb_stamp_wake(void)
 {}
 
+/* Whether the driver is inside a call that has the big lock
+ * (`usb_call_begin`) and whether it has masked interrupts, and how often it
+ * broke the rule: a call begun inside another or masked, the input layer
+ * reached outside one, or given a report with interrupts on. */
+static int call_open, irq_masked, calls_wrong;
+
+/** Begin a call into the input layer. */
+void usb_call_begin(void)
+{
+    calls_wrong += call_open || irq_masked;
+    call_open = 1;
+}
+
+/** End it. */
+void usb_call_end(void)
+{
+    calls_wrong += !call_open || irq_masked;
+    call_open = 0;
+}
+
+/** Mask interrupts, and return whether they were on. */
+uint32_t kirq_save(void)
+{
+    uint32_t flags = !irq_masked;
+
+    irq_masked = 1;
+    return flags;
+}
+
+/** Put the mask back as `kirq_save` found it. */
+void kirq_restore(uint32_t flags)
+{
+    irq_masked = !flags;
+}
+
 /** Record a code in `codes`. */
 static void record(unsigned char code)
 {
+    calls_wrong += !call_open;
     if (n_codes < MAX_CODES) {
         codes[n_codes] = code;
         n_codes++;
@@ -135,6 +171,7 @@ static void copy_string(char *to, const char *from, unsigned size)
 struct evdev *mouse_register(const char *name, const char *phys, uint16_t bustype, uint16_t vendor,
                              uint16_t product, unsigned int caps)
 {
+    calls_wrong += !call_open;
     mouse_registrations++;
     copy_string(mouse_name, name, sizeof(mouse_name));
     copy_string(mouse_phys, phys, sizeof(mouse_phys));
@@ -148,6 +185,7 @@ struct evdev *mouse_register(const char *name, const char *phys, uint16_t bustyp
 /** Record the last mouse packet, and count the reports. */
 void mouse_report(struct evdev *dev, unsigned int buttons, int dx, int dy, int wheel, int hwheel)
 {
+    calls_wrong += !call_open || !irq_masked;
     mouse_dev = dev;
     mouse_dx = dx;
     mouse_dy = dy;
@@ -311,6 +349,7 @@ void hidinput_mt_feature_answer(struct hid_dev *hid, const uint8_t *data, int le
 /** Answer `model_inputs`, keeping the name and phys the driver gave. */
 int hidinput_connect(struct hid_dev *hid)
 {
+    calls_wrong += !call_open;
     copy_string(model_name, hid->name, sizeof(model_name));
     copy_string(model_phys, hid->phys, sizeof(model_phys));
     copy_string(model_uniq, hid->uniq, sizeof(model_uniq));
@@ -323,6 +362,7 @@ int hidinput_connect(struct hid_dev *hid)
 void hidinput_disconnect(struct hid_dev *hid)
 {
     (void)hid;
+    calls_wrong += !call_open;
     model_disconnects++;
 }
 
@@ -330,6 +370,7 @@ void hidinput_disconnect(struct hid_dev *hid)
 void hid_input_report(struct hid_dev *hid, const uint8_t *data, uint32_t size)
 {
     (void)data;
+    calls_wrong += !call_open || !irq_masked;
     model_reports++;
     model_report_size = size;
     copy_string(model_report_phys, hid->phys, sizeof(model_report_phys));
@@ -854,6 +895,9 @@ int main(void)
     report_rows();
 
     two_interface_rows();
+
+    CHECK("the input layer is reached under the big lock, and by a report with interrupts off",
+          calls_wrong == 0 && !call_open && !irq_masked);
 
     if (fails == 0) {
         printf("hid_hosttest: OK\n");

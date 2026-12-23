@@ -319,10 +319,8 @@ void timer_idle_retain(void);
 void timer_idle_exit(void);
 
 /** Collect the next idle watchdog and device events. Return one when
- * ready, zero when a service has to be asked under the big lock, which is
- * busy, and the tick must stay, or minus
- * one when ready work declines the halt without changing the tick state.
- * No lock is held; interrupts are off. */
+ * ready, or zero when ready work declines the halt without changing the tick
+ * state. No lock is held; interrupts are off. */
 int timer_idle_prepare(void);
 
 /** Set CPU0's service timer to the saved deadline after an interprocessor kick.
