@@ -541,6 +541,7 @@ struct loop_dgram {
     uint32_t mark;          /* its packet mark, `ip_mark` when put, which its
                                receive's hooks see */
     uint32_t len;           /* its bytes, which follow; 0 once `ip_loop_ns_gone` dropped it */
+    int alone;              /* whether its delivery has the stack to itself (`loop_alone`) */
 };
 
 /*
@@ -734,6 +735,23 @@ static void loop_ask_drain(struct loop_queue *q, process_t *p)
     }
 }
 
+/** Whether the datagram at `dg` is delivered in a `net_lock` bracket. A whole
+ * one of TCP or UDP is delivered beside other packets (`net_enter`), since all
+ * its way changes has a lock or is the processor's own. The rest are few, and
+ * change what those read or what has no lock: a fragment the unfinished
+ * datagrams, and ICMP the paths' MTUs, the neighbours and the echo sockets. */
+static int loop_alone(const uint8_t *dg)
+{
+    uint8_t proto;
+
+    if ((dg[0] >> 4) == 6) {
+        return dg[6] != IP6_NH_TCP && dg[6] != IP6_NH_UDP;
+    }
+    proto = dg[9];
+    return (read16be(dg + 6) & (IP_MF | IP_FRAG_OFFSET)) ||
+           (proto != IP_PROTO_TCP && proto != IP_PROTO_UDP);
+}
+
 /** Put `d` at the end of the input queue of `q`, which is `loop_queue_here`'s,
  * and have it drained, which the processor that drains it now does without
  * being asked. */
@@ -807,6 +825,7 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
     d->ifindex = ifindex;
     d->mark = ip_mark;
     d->len = total_len;
+    d->alone = loop_alone(at);
     loop_append(q, d);
     if (lo && lo->lo_cpus) {
         lo->lo_cpus[arch_cpu_id()].n.packets++;
@@ -834,6 +853,7 @@ int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len)
     d->ifindex = 0;
     d->mark = 0;
     d->len = len;
+    d->alone = 1;
     loop_append(q, d);
     return 0;
 }
@@ -1714,25 +1734,27 @@ static void loop_deliver(struct loop_queue *q)
 /**
  * Deliver up to `quota` datagrams of `q`, as Linux's process_backlog does: from
  * the process queue, and once it is empty from the whole input queue moved
- * onto it, until both are empty. Each delivery is followed by a reading of
- * the drain's stopwatch `watch`, and the bracket is given up and taken again
- * once it is LOOP_HOLD_US old. Returns the datagrams delivered.
+ * onto it, until both are empty, each in the bracket it asks for
+ * (`loop_alone`). Each delivery is followed by a reading of the drain's
+ * stopwatch `watch`, and the bracket is given up and taken again once it is
+ * LOOP_HOLD_US old. Returns the datagrams delivered.
  */
 static int loop_poll(struct loop_queue *q, int quota, struct timer_watch *watch)
 {
-    uint32_t flags = net_lock();
-    uint32_t since = timer_watch_us(watch), now;
-    int work = 0;
+    uint32_t flags = net_enter();
+    uint32_t since = timer_watch_us(watch), now = since;
+    int work = 0, alone = 0;
 
     while (work < quota && loop_take(q)) {
+        if (q->taken->alone != alone || now - since >= LOOP_HOLD_US) {
+            alone = q->taken->alone;
+            net_unlock(flags);
+            flags = alone ? net_lock() : net_enter();
+            since = now;
+        }
         loop_deliver(q);
         work++;
         now = timer_watch_us(watch);
-        if (now - since >= LOOP_HOLD_US) {
-            net_unlock(flags);
-            flags = net_lock();
-            since = now;
-        }
     }
     net_unlock(flags);
     return work;

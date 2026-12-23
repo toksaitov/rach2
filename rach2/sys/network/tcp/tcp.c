@@ -88,7 +88,7 @@ static void tcp_timers_run(void);
  * deadlines holds a block only while it serves it. `tcp_timer_tick` is the
  * tick count it is started for, 0 for none, and `tcp_timer_runs` is set while
  * its work runs, which starts it once at its end (`tcp_timer_by`). */
-static struct bkl_timer tcp_timer = NET_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
+static struct bkl_timer tcp_timer = NET_TIMER_BESIDE_INIT(tcp_timers_run, BKL_TICK_TCP);
 static uint64_t tcp_timer_tick;
 static int tcp_timer_runs;
 
@@ -785,7 +785,7 @@ static uint32_t tcp_route_mtus(const struct tcb *tcb, uint32_t *link)
  */
 static uint32_t tcp_mtus(const struct tcb *tcb, uint32_t *link)
 {
-    uint32_t flags = net_lock(), mtu;
+    uint32_t flags = net_enter(), mtu;
     const struct netns *was = ip_ns;
     uint32_t was_mark = ip_mark;
 
@@ -1160,17 +1160,20 @@ static void tcb_unbatch(struct tcb *tcb)
     tcb->batch_owed = 0;
 }
 
-/** Have `tcb` acknowledge what it holds at the batch's end. */
-static void tcb_batch(struct tcb *tcb)
+/** Have `tcb` acknowledge what it holds at the batch's end: 1, or 0 when the
+ * batch, which may be another processor's, has just ended. */
+static int tcb_batch(struct tcb *tcb)
 {
     uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
+    int open = tcp_batch_depth > 0;
 
-    if (!tcb->batch_owed && tcb->in_use) {
+    if (open && !tcb->batch_owed && tcb->in_use) {
         tcb->batch_owed = 1;
         tcb->batch_next = tcp_batch_list;
         tcp_batch_list = tcb;
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
+    return open;
 }
 
 void tcb_free(struct tcb *tcb)
@@ -2440,7 +2443,7 @@ static uint32_t ring_from_user(struct tcb *tcb, uint32_t at, const uint8_t __use
     return n - (uint32_t)copy_from_user_left(tcb->send_buf, buf + first, n - first);
 }
 
-/** The bytes are copied before `net_lock`, since the copy may sleep for a
+/** The bytes are copied before the bracket, since the copy may sleep for a
  * page: only the caller moves `send_tail`, and nobody reads the ring past
  * it. */
 int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
@@ -2466,7 +2469,7 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
     if (n == 0) {
         return -EFAULT;
     }
-    flags = net_lock();
+    flags = net_enter();
     tcb->send_tail += n;
     tcp_output(tcb);
     socket_publish(sock);
@@ -2476,7 +2479,7 @@ int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
 
 void tcp_push(struct socket *sock, int force)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct tcb *tcb = sock ? sock->tcb : NULL;
 
     if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
@@ -2696,7 +2699,6 @@ static int tcp_port_taken(const struct socket *sock, uint16_t port)
 int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
 {
     net_addr_t saved = sock->local_ip;
-    uint32_t held = net_lock(); /* for the random key of the search */
     uint32_t flags = spin_lock_irqsave(&tcp_table_lock);
     int rc = 0;
 
@@ -2713,7 +2715,6 @@ int tcp_bind(struct socket *sock, net_addr_t ip, uint16_t port)
         sock->local_port = port;
     }
     spin_unlock_irqrestore(&tcp_table_lock, flags);
-    net_unlock(held);
     return rc;
 }
 
@@ -3623,7 +3624,7 @@ static void tcp_work_do(struct tcb *tcb, unsigned int work)
 static void tcp_work_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcb *tcb = rb_entry(late, struct tcb, late);
-    uint32_t flags = net_lock(), held = sock_lock_spin(l);
+    uint32_t flags = net_enter(), held = sock_lock_spin(l);
     unsigned int work = tcb->late_work;
 
     tcb->late_work = 0;
@@ -3757,7 +3758,7 @@ int tcp_listen(struct socket *sock, uint16_t port)
     if (!tcb) {
         return -ENOBUFS;
     }
-    held = net_lock(); /* for the random key, and the namespace, which may end */
+    held = net_enter(); /* for the namespace, which may end */
     tcb->family = sock->family;
     tcb->ns = sock->ns;
     tcb->mark = sock->mark;
@@ -3853,7 +3854,7 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port)
     if (dst_ip.family == AF_INET && IP_IS_MULTICAST(dst_ip.v4)) {
         return -ENETUNREACH;
     }
-    flags = net_lock();
+    flags = net_enter();
     rc =
         net_addr_source_in(sock->ns, sock->mark, sock->local_ip, dst_ip, sock->bound_device, &from);
     if (rc < 0) {
@@ -4005,7 +4006,7 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
     if (wr) {
         sock->shutdown |= SOCK_SEND_SHUTDOWN;
         if (tcb && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT)) {
-            uint32_t flags = net_lock();
+            uint32_t flags = net_enter();
 
             tcb->fin_pending = 1;
             tcp_pump(tcb);
@@ -4033,7 +4034,7 @@ void tcp_forget_queued(struct socket *sock)
     if (!tcb) {
         return;
     }
-    flags = net_lock();
+    flags = net_enter();
     sock->tcb = NULL;
     tcb->sock = NULL;
     switch (tcb->state) {
@@ -4352,7 +4353,7 @@ void tcp_close(struct socket *sock)
         return;
     tcb = sock->tcb;
 
-    flags = net_lock();
+    flags = net_enter();
 
     sock->tcb = NULL;
     tcb->sock = NULL;
@@ -4515,7 +4516,7 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     uint32_t wnd, flags;
 
     if (tcp_read_acks(tcb)) {
-        flags = net_lock();
+        flags = net_enter();
         tcb->rcv_wnd = tcp_rcv_window(tcb);
         tcp_send_flags(tcb, TCP_ACK);
         net_unlock(flags);
@@ -4528,7 +4529,7 @@ static void tcp_cleanup_rbuf(struct socket *sock, struct tcb *tcb)
     }
     wnd = tcp_read_window(tcb);
     if (wnd != 0u) {
-        flags = net_lock();
+        flags = net_enter();
         tcb->rcv_wnd = wnd;
         tcp_send_flags(tcb, TCP_ACK);
         net_unlock(flags);
@@ -5666,10 +5667,9 @@ static int tcp_delack_hold(struct tcb *tcb, const uint8_t *data, uint32_t expect
     }
     owed = tcb->rcv_nxt - tcb->rcv_acked;
     if (tcp_ack_batch && tcp_batch_depth > 0) {
-        if (owed > TCP_BATCH_ACK_MAX) {
+        if (owed > TCP_BATCH_ACK_MAX || !tcb_batch(tcb)) {
             return 0;
         }
-        tcb_batch(tcb);
     } else if (!tcp_delack || owed > tcb->rcv_mss || (tcb->ack_quick && !tcb->pingpong)) {
         return 0;
     }
@@ -5721,7 +5721,7 @@ static struct tcb *tcb_batched(void)
 
 void tcp_batch_end(void)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct tcb *t;
     int last;
 
@@ -6555,7 +6555,7 @@ static void tcp_rx_late(struct sock_lock *l, struct sock_late *late)
 {
     struct tcp_late_seg *s = (struct tcp_late_seg *)late; /* its first member */
     struct tcb *tcb = s->tcb;
-    uint32_t flags = net_lock(), mark = ip_rx_mark;
+    uint32_t flags = net_enter(), mark = ip_rx_mark;
     const struct netns *ns = ip_ns;
     int ifindex = ip_rx_ifindex;
 

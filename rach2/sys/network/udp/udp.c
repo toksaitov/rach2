@@ -512,7 +512,7 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, uint
     }
 
     udp_len = (uint16_t)(UDP_HDR_SIZE + plen);
-    flags = net_lock();
+    flags = net_enter();
     was = ip_ns;
     was_mark = ip_mark;
     was_tos = ip_tos;
