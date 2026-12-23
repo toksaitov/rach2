@@ -2568,21 +2568,29 @@ int sched_yield_alone(void)
  * The outgoing thread's registers are saved once `switch_context` returns
  * here, so its pending moves complete (`affinity_complete`) and its `on_cpu`
  * clears, with the exchange's full barrier, before this thread takes the
- * big lock: a holder may be waiting for that `on_cpu` to free the thread's
- * stack (`sched_wait_off_cpu`). A switch made outside `schedule`, which
- * leaves no outgoing thread and keeps the processor's depth, takes
- * nothing.
+ * big lock: a holder may be waiting for that `on_cpu`
+ * (`sched_wait_off_cpu`). A thread that has ended (`proc_task_dead`) has
+ * done with its record and its stack then, and the processor drops the
+ * reference it had for running it, as Linux's finish_task_switch drops a
+ * TASK_DEAD task's (kernel/sched/core.c). The mark is read before `on_cpu`
+ * clears, as there. A switch made outside `schedule`, which leaves no
+ * outgoing thread and keeps the processor's depth, takes nothing.
  */
 void schedule_tail(void)
 {
     struct percpu *cpu = this_cpu();
     process_t *prev = cpu->switch_prev;
     process_t *self = cpu->current;
+    uint32_t dead;
 
     if (prev) {
+        dead = prev->task_dead;
         cpu->switch_prev = NULL;
         affinity_complete(prev);
         (void)arch_atomic_xchg(&prev->on_cpu, 0u);
+        if (dead) {
+            proc_ref_put(prev);
+        }
     }
     sched_slice_rearm();
     if (self->bkl_depth > 0 && cpu->bkl_depth == 0) {
@@ -2590,6 +2598,22 @@ void schedule_tail(void)
     }
     if (prev) {
         bkl_trace_sched(BKL_TRACE_RUN, self->pid, 0);
+    }
+}
+
+/**
+ * The switch selects another thread or the processor's idle task, since a
+ * thread that has ended is never ready again. Before a processor has an idle
+ * task the thread waits here for the next one to run.
+ */
+void proc_task_dead(void)
+{
+    arch_irq_disable();
+    current_proc->task_dead = 1;
+    for (;;) {
+        schedule();
+        idle_wait_irq_off();
+        arch_irq_disable();
     }
 }
 

@@ -263,6 +263,12 @@ void *fpu_area_alloc(void)
     return kzalloc(512);
 }
 
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
 /** Release the area `fpu_area_alloc` gave. */
 void fpu_area_free(void *area)
 {
