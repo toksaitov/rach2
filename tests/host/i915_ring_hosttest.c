@@ -6,6 +6,7 @@
  *
  * host-deps: rach2/sys/tick.c
  * host-deps: tests/host/compat/i915_time_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_ring.c rach2/sys/drm/i915/i915_irq.c
  * host-deps: rach2/sys/drm/i915/i915_firstlight.c
  * host-deps: rach2/sys/drm/i915/i915_ppgtt.c
@@ -50,6 +51,7 @@
 #include "proc/percpu.h"
 #include "rtc.h"
 #include "udelay.h"
+#include "compat/hrtimer_host.h"
 #include "i915_model.h"
 #include "i915_lenovo.h"
 #include "i915_model_base.h"
@@ -523,10 +525,8 @@ static void row_start(void)
                   ((i915->ggtt.total - 4u * (4096u + I915_RING_SIZE) - I915_PPGTT_PD_BYTES) &
                    ~(uint64_t)(I915_PPGTT_PD_ALIGN - 1u)) &&
               i915->gt.ggtt_bottom == i915->gt.ppgtt.pd_ggtt);
-    kernel_ticks++;
-    i915_uncore_tick(i915);
-    kernel_ticks++;
-    i915_uncore_tick(i915);
+    kernel_ticks += 2;
+    (void)hrtimers_pass();
     wake = at(&m, FORCEWAKE_MT, 0x00010001u);
     release = last_write(&m, FORCEWAKE_MT);
     first = at(&m, RING_MI_MODE(RENDER_RING_BASE), I915_MASKED_ENABLE(STOP_RING));

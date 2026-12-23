@@ -4,6 +4,7 @@
  * the Lenovo's step of 82-4b, run whole against the host model of the chip.
  *
  * host-deps: tests/host/compat/i915_time_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_pci.c rach2/sys/drm/i915/i915_handoff.c
  * host-deps: rach2/sys/drm/i915/i915_reset.c rach2/sys/drm/i915/i915_irq.c
  * host-deps: tests/host/i915_model.c rach2/sys/display/backlight.c
@@ -99,7 +100,6 @@
 #define KMS_MODEL_KERNEL
 #define KMS_MODEL_DEVICES
 #define KMS_MODEL_CLIENT
-#define KMS_MODEL_TIMER
 #include "drm_kms_model.c"
 #include "drm/i915/intel_display.c"
 #include "drm/i915/intel_plane.c"

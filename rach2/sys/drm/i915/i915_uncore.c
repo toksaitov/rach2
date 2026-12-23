@@ -7,10 +7,12 @@
 #include "i915.h"
 #include "i915_reg.h"
 
-#include "../../idle_timer.h"
-#include "../../rtc.h"
+#include "../../arch/arch.h"
+#include "../../hrtimer.h"
 #include "../../klog.h"
+#include "../../rtc.h"
 #include "../../lib/kerrno.h"
+#include "../../proc/smp.h"
 
 /* The bounds of Linux's waits: an acknowledgement of forcewake
  * (FORCEWAKE_ACK_TIMEOUT_MS), the GT's threads leaving C0's sleep, and
@@ -19,10 +21,9 @@
 #define I915_FW_THREAD_US 5000u
 #define I915_GT_FIFO_US   10000u
 
-/* Linux's one-millisecond forcewake timer allows a millisecond of slack.
- * Its two-millisecond deadline is served by the boot processor's separate
- * millisecond service event, independently of the scheduler tick. */
-#define I915_FW_TIMER_NS 2000000u
+/* The release timer's wait, and how much later it may run to share a wake of
+ * the processor: Linux's fw_domain_arm_timer gives NSEC_PER_MSEC for both. */
+#define I915_FW_TIMER_NS 1000000
 
 /* The GT's registers lie below 0x40000, the one range of Linux's
  * __gen6_fw_ranges, and need forcewake to read. A write waits for room in
@@ -42,6 +43,8 @@ static int i915_gt_fifo_reg(uint32_t reg)
 {
     return reg < I915_GT_REG_END || reg >= I915_GT_FIFO_HIGH;
 }
+
+static void i915_fw_timer_run(struct hrtimer *timer);
 
 void i915_uncore_init(struct drm_i915_private *i915)
 {
@@ -64,6 +67,7 @@ void i915_uncore_init(struct drm_i915_private *i915)
     i915->uncore.timer_armed = 0;
     i915->uncore.active = 0;
     i915->uncore.gone = 0;
+    hrtimer_init(&i915->uncore.timer, i915_fw_timer_run);
     i915->uncore.fifo_count = i915_read(hw, GTFIFOCTL) & GT_FIFO_FREE_ENTRIES_MASK;
 }
 
@@ -105,20 +109,15 @@ static int i915_fw_held(const struct i915_uncore *u)
     return u->wake_count != 0 || u->timer_armed;
 }
 
-/** Arm the release timer `ns` nanoseconds from now. Under the register lock. */
-static void i915_fw_timer_at(struct i915_uncore *u, uint32_t ns)
-{
-    u->timer_due = (uint64_t)rtc_monotonic_ns() + ns;
-    u->timer_armed = 1;
-}
-
-/** Arm the release timer, which withdraws the request two milliseconds
- * later unless a reference is held then (`i915_uncore_tick`), as Linux's
- * fw_domain_arm_timer. Under the register lock, with forcewake held. */
+/** Arm the release timer, which withdraws the request one to two
+ * milliseconds later unless a reference is held then (`i915_fw_timer_run`),
+ * as Linux's fw_domain_arm_timer. Under the register lock, with forcewake
+ * held. */
 static void i915_fw_arm_timer(struct i915_uncore *u)
 {
-    i915_fw_timer_at(u, I915_FW_TIMER_NS);
+    u->timer_armed = 1;
     u->active = 0;
+    hrtimer_start_range(&u->timer, rtc_monotonic_ns() + I915_FW_TIMER_NS, I915_FW_TIMER_NS);
 }
 
 /** Withdraw the kernel's request. Under the register lock, once nothing
@@ -126,6 +125,28 @@ static void i915_fw_arm_timer(struct i915_uncore *u)
 static void i915_fw_release(struct drm_i915_private *i915)
 {
     i915_write(&i915->hw, FORCEWAKE_MT, I915_MASKED_DISABLE(FORCEWAKE_KERNEL));
+}
+
+/** The release timer's function, Linux's intel_uncore_fw_release_timer: run
+ * once more when a reference was taken or dropped since the timer was armed,
+ * and otherwise withdraw the request unless one is held. A timer that a
+ * suspend or the teardown disarmed as it came changes nothing. */
+static void i915_fw_timer_run(struct hrtimer *timer)
+{
+    struct i915_uncore *u = rb_entry(timer, struct i915_uncore, timer);
+    uint64_t start = arch_cycles();
+    uint32_t flags = spin_lock_irqsave(&u->lock);
+
+    if (u->timer_armed && u->active) {
+        i915_fw_arm_timer(u);
+    } else if (u->timer_armed) {
+        u->timer_armed = 0;
+        if (u->wake_count == 0) {
+            i915_fw_release(rb_entry(u, struct drm_i915_private, uncore));
+        }
+    }
+    spin_unlock_irqrestore(&u->lock, flags);
+    (void)bkl_tick_charge(BKL_TICK_I915, start);
 }
 
 int32_t i915_forcewake_get(struct drm_i915_private *i915)
@@ -150,7 +171,6 @@ int32_t i915_forcewake_get(struct drm_i915_private *i915)
 
 void i915_forcewake_put(struct drm_i915_private *i915)
 {
-    int64_t release;
     struct i915_uncore *u = &i915->uncore;
     uint32_t flags = spin_lock_irqsave(&u->lock);
 
@@ -170,9 +190,7 @@ void i915_forcewake_put(struct drm_i915_private *i915)
             i915_fw_arm_timer(u);
         }
     }
-    release = u->timer_armed ? (int64_t)u->timer_due : 0;
     spin_unlock_irqrestore(&u->lock, flags);
-    timer_service_wake_at(release);
 }
 
 /**
@@ -202,7 +220,6 @@ static int32_t i915_fw_auto(struct drm_i915_private *i915)
 
 uint32_t i915_uncore_read(struct drm_i915_private *i915, uint32_t reg)
 {
-    int64_t release;
     struct i915_uncore *u = &i915->uncore;
     uint32_t flags, value = 0xffffffffu;
 
@@ -213,16 +230,13 @@ uint32_t i915_uncore_read(struct drm_i915_private *i915, uint32_t reg)
     if (i915_fw_auto(i915) == 0) {
         value = i915_read(&i915->hw, reg);
     }
-    release = u->timer_armed ? (int64_t)u->timer_due : 0;
     spin_unlock_irqrestore(&u->lock, flags);
-    timer_service_wake_at(release);
     return value;
 }
 
 int32_t i915_uncore_read64(struct drm_i915_private *i915, uint32_t lo, uint32_t hi, int whole,
                            uint64_t *val)
 {
-    int64_t release;
     struct i915_uncore *u = &i915->uncore;
     uint32_t flags = spin_lock_irqsave(&u->lock);
     int32_t err = i915_fw_auto(i915);
@@ -233,42 +247,8 @@ int32_t i915_uncore_read64(struct drm_i915_private *i915, uint32_t lo, uint32_t 
         *val = i915_read(&i915->hw, lo);
         *val |= (uint64_t)i915_read(&i915->hw, hi) << 32;
     }
-    release = u->timer_armed ? (int64_t)u->timer_due : 0;
     spin_unlock_irqrestore(&u->lock, flags);
-    timer_service_wake_at(release);
     return err;
-}
-
-void i915_uncore_tick(struct drm_i915_private *i915)
-{
-    int64_t release;
-    struct i915_uncore *u = &i915->uncore;
-    uint32_t flags = spin_lock_irqsave(&u->lock);
-
-    if (u->timer_armed && (uint64_t)rtc_monotonic_ns() >= u->timer_due) {
-        u->timer_armed = 0;
-        if (u->active) {
-            u->active = 0;
-            i915_fw_timer_at(u, 1000000u);
-        } else if (u->wake_count == 0) {
-            i915_fw_release(i915);
-        }
-    }
-    release = u->timer_armed ? (int64_t)u->timer_due : 0;
-    spin_unlock_irqrestore(&u->lock, flags);
-    timer_service_wake_at(release);
-}
-
-uint32_t i915_uncore_idle_ticks(struct drm_i915_private *i915)
-{
-    struct i915_uncore *u = &i915->uncore;
-    uint32_t wait = TICK_HZ, flags = spin_lock_irqsave(&u->lock);
-
-    if (u->timer_armed) {
-        wait = 1;
-    }
-    spin_unlock_irqrestore(&u->lock, flags);
-    return wait;
 }
 
 void i915_uncore_fini(struct drm_i915_private *i915)
@@ -284,6 +264,7 @@ void i915_uncore_fini(struct drm_i915_private *i915)
     u->active = 0;
     u->gone = 1;
     spin_unlock_irqrestore(&u->lock, flags);
+    (void)hrtimer_cancel(&u->timer);
 }
 
 int32_t i915_uncore_suspend(struct drm_i915_private *i915)
@@ -301,6 +282,7 @@ int32_t i915_uncore_suspend(struct drm_i915_private *i915)
     u->timer_armed = 0;
     u->active = 0;
     spin_unlock_irqrestore(&u->lock, flags);
+    (void)hrtimer_try_to_cancel(&u->timer);
     return 0;
 }
 

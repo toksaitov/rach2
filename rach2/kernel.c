@@ -483,15 +483,13 @@ static int timer_lock_take(int boot)
 
 /**
  * The boot processor's periodic work that takes only locks of its own, from
- * the cycle count `t`, each charged to its row: the lag
- * device's answers under its lock, the block requests' deadlines
- * under the pool's lock, the i915's release of forcewake under its register
- * lock, and vkms's vblank timer under the device's locks and the core's vblank
- * locks, and the core's vblank timers under their lock and the core's vblank
- * locks, as Linux runs a driver's timer under the driver's own lock
- * (`timer_list` and hrtimer callbacks, kernel/time/timer.c,
- * kernel/time/hrtimer.c). No lock is held and interrupts are off. Returns
- * the cycle count at its end.
+ * the cycle count `t`, each charged to its row: the lag device's answers under
+ * its lock, the block requests' deadlines under the pool's lock, and vkms's
+ * vblank timer under the device's locks and the core's vblank locks, and the
+ * core's vblank timers under their lock and the core's vblank locks, as Linux
+ * runs a driver's timer under the driver's own lock (`timer_list` and hrtimer
+ * callbacks, kernel/time/timer.c, kernel/time/hrtimer.c). No lock is held and
+ * interrupts are off. Returns the cycle count at its end.
  */
 static uint64_t timer_own_work(uint64_t t)
 {
@@ -501,8 +499,6 @@ static uint64_t timer_own_work(uint64_t t)
     t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
     kmsg_tick();
     t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
-    i915_tick();
-    t = bkl_tick_charge(BKL_TICK_I915, t);
     vkms_tick();
     t = bkl_tick_charge(BKL_TICK_VKMS, t);
     drm_vblank_timer_tick();
@@ -683,8 +679,7 @@ static const struct {
                        {timerfd_idle_ticks, BKL_TICK_WAKE},
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
                        {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
-                       {kmsg_idle_ticks, BKL_TICK_SPEAKER},
-                       {i915_idle_ticks, BKL_TICK_I915}};
+                       {kmsg_idle_ticks, BKL_TICK_SPEAKER}};
 
 /** Read each service's next deadline, under the big lock with interrupts
  * off, and note the rows of those that ask for the next poll
@@ -912,8 +907,8 @@ void timer_idle_work(void)
  * made the clock's pass makes the timer pass, which wakes the sleepers and
  * timerfds whose time has come (`timer_wake_pass`). On the boot processor
  * the periodic work that has locks of its own follows (`timer_own_work`): the
- * lag device, the block requests' deadlines and the i915's
- * release of forcewake. A signal the accounting or the timer pass finds due,
+ * lag device and the block requests' deadlines. A signal the accounting or the
+ * timer pass finds due,
  * SIGALRM, SIGVTALRM, SIGPROF or a POSIX timer's, is left for a holder of the
  * big lock to post (`proc_tick_signal`, `ptimer_fire_later`, timerfd.c), since
  * signals are posted under it. The real-time timer is set again only once its
