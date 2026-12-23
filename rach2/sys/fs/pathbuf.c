@@ -17,6 +17,17 @@
 /* A path buffer is one page from `kalloc_pages`, which has no header. */
 typedef char pathbuf_is_one_page[VFS_PATH_MAX == PAGE_SIZE ? 1 : -1];
 
+int path_buf_ready(int n)
+{
+    const process_t *p = current_proc;
+    int i;
+
+    for (i = 0; p && i < PATH_BUFS; i++) {
+        n -= p->path_bufs[i] && !(p->path_bufs_busy & (1u << i));
+    }
+    return n <= 0;
+}
+
 /**
  * A free page of the caller's set, or a new one added to it.
  *
@@ -29,17 +40,6 @@ typedef char pathbuf_is_one_page[VFS_PATH_MAX == PAGE_SIZE ? 1 : -1];
  * finds all `PATH_BUFS` in use has broken that count; it gets NULL, and
  * the kernel log a line.
  */
-int path_buf_ready(int n)
-{
-    const process_t *p = current_proc;
-    int i;
-
-    for (i = 0; p && i < PATH_BUFS; i++) {
-        n -= p->path_bufs[i] && !(p->path_bufs_busy & (1u << i));
-    }
-    return n <= 0;
-}
-
 char *path_buf_get(void)
 {
     process_t *p = current_proc;
