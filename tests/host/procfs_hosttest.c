@@ -654,6 +654,33 @@ int ns_map_text(const struct userns *ns, int which, const process_t *reader, cha
     return 0;
 }
 
+/** `get_process` of a record that has not let its id go. */
+process_t *get_process_now(uint32_t pid)
+{
+    process_t *p = get_process(pid);
+
+    return p && p->state != PROC_UNUSED ? p : NULL;
+}
+
+/** No row puts another leader in the place of a record. */
+int proc_pid_gone(const process_t *t)
+{
+    return !t || t->state == PROC_UNUSED;
+}
+
+/** The index of the model does not move. */
+uint32_t pid_walk_begin(void)
+{
+    return 0;
+}
+
+/** As `pid_walk_begin`. */
+int pid_walk_again(uint32_t mark)
+{
+    (void)mark;
+    return 0;
+}
+
 /** `get_process` with a reference to the record. */
 process_t *get_process_ref(uint32_t pid)
 {

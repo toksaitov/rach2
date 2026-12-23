@@ -1234,10 +1234,9 @@ process_t *proc_named_ref(uint32_t pid)
     process_t *p;
 
     rcu_read_lock();
-    p = proc_named(pid);
-    if (p != NULL && !ref_get_live(&p->refs)) {
-        p = NULL;
-    }
+    do {
+        p = proc_named(pid);
+    } while (p != NULL && !ref_get_live(&p->refs)); /* as `get_process_ref` */
     rcu_read_unlock();
     return p;
 }

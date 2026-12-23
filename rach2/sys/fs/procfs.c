@@ -75,6 +75,7 @@
 #include "../lib/kirq.h"
 #include "../lib/lockdep.h"
 #include "../lib/rcu.h"
+#include "../lib/refcount.h"
 #include "../proc/smp.h"
 #include "../mm/mm.h"
 #include "../mm/paging.h"
@@ -603,20 +604,14 @@ uint32_t procfs_pid_number(uint32_t kid, uint32_t pidns_ino)
     return nr;
 }
 
-int procfs_resolve_pid(int pid, uint32_t pidns_ino)
+/** The kernel's id of the record that has the number `pid` in the PID
+ * namespace `pidns_ino`, the caller's own for 0, or -1. The caller is in a
+ * read section of RCU and asks again when the index moved meanwhile. */
+static int procfs_number_id(int pid, uint32_t pidns_ino)
 {
     process_t *p;
     uint32_t flags;
 
-    if (pid == SYNTH_PID_SELF) {
-        return current_proc && procfs_pid_number(current_proc->tgid, pidns_ino)
-                   ? (int)current_proc->tgid
-                   : -1;
-    }
-    if (pid <= 0) {
-        return -1;
-    }
-    rcu_read_lock();
     if (!pidns_ino || pidns_ino == proc_pidns(current_proc)->c.inum) {
         p = proc_named((uint32_t)pid);
     } else if (pidns_ino == init_pidns.c.inum) {
@@ -635,9 +630,32 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
             ns_put(&ns->c);
         }
     }
-    pid = p && p->state != PROC_UNUSED ? (int)p->pid : -1;
+    return p && p->state != PROC_UNUSED ? (int)p->pid : -1;
+}
+
+/** An execve of a thread that does not lead exchanges two records' ids and
+ * numbers in one move of the index, so the record and its id are read between
+ * two moves. */
+int procfs_resolve_pid(int pid, uint32_t pidns_ino)
+{
+    uint32_t mark;
+    int id;
+
+    if (pid == SYNTH_PID_SELF) {
+        return current_proc && procfs_pid_number(current_proc->tgid, pidns_ino)
+                   ? (int)current_proc->tgid
+                   : -1;
+    }
+    if (pid <= 0) {
+        return -1;
+    }
+    rcu_read_lock();
+    do {
+        mark = pid_walk_begin();
+        id = procfs_number_id(pid, pidns_ino);
+    } while (pid_walk_again(mark));
     rcu_read_unlock();
-    return pid;
+    return id;
 }
 
 int procfs_resolve_id(const struct vpath *vp)
@@ -650,16 +668,15 @@ int procfs_resolve_id(const struct vpath *vp)
         return pid;
     }
     rcu_read_lock();
-    p = get_process((uint32_t)pid);
+    p = get_process_now((uint32_t)pid);
     if (vp->tid == SYNTH_PID_SELF) {
         t = procfs_pid_number(current_proc->pid, vp->view.pidns_ino) ? current_proc : NULL;
     } else {
         int tid = procfs_resolve_pid(vp->tid, vp->view.pidns_ino);
 
-        t = tid > 0 ? get_process((uint32_t)tid) : NULL;
+        t = tid > 0 ? get_process_now((uint32_t)tid) : NULL;
     }
-    if (!p || !t || t->state == PROC_UNUSED || t->tg != p->tg ||
-        (t->state == PROC_ZOMBIE && t != t->tg->leader)) {
+    if (!p || !t || t->tg != p->tg || (t->state == PROC_ZOMBIE && t != t->tg->leader)) {
         pid = -1;
     } else {
         pid = (int)t->pid;
@@ -943,21 +960,20 @@ static int procfs_is_idmap(int file)
  * is in a read section of RCU, which keeps it. */
 static process_t *procfs_proc(int pid)
 {
-    process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
-
-    return (p && p->state != PROC_UNUSED) ? p : NULL;
+    return pid < 0 ? NULL : get_process_now((uint32_t)pid);
 }
 
 /** `procfs_proc` with a reference, which the caller drops with
  * `proc_ref_put`, as Linux's get_proc_task gives one. */
 static process_t *procfs_proc_ref(int pid)
 {
-    process_t *p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
+    process_t *p;
 
-    if (p && p->state == PROC_UNUSED) {
-        proc_ref_put(p);
-        p = NULL;
-    }
+    rcu_read_lock();
+    do {
+        p = procfs_proc(pid);
+    } while (p != NULL && !ref_get_live(&p->refs)); /* as `get_process_ref` */
+    rcu_read_unlock();
     return p;
 }
 
@@ -2812,9 +2828,7 @@ static int maps_names_fill(const process_t *p, struct maps_names *mn)
  * names were made. */
 static int procfs_maps_names(const process_t *p, struct maps_names *mn)
 {
-    int rc = maps_names_fill(p, mn);
-
-    return rc == 0 && p->state == PROC_UNUSED ? -ENOENT : rc;
+    return proc_pid_gone(p) ? -ENOENT : procfs_may_read_mem(p) ? 0 : -EACCES;
 }
 
 /** Free the names of `mn` and drop its references to the files and its
@@ -3434,7 +3448,7 @@ static void ap_cred_ids(struct procfs_text *t, const struct cred *c)
 static process_t *leader_ref(const process_t *p)
 {
     uint32_t flags = tasklist_read_lock();
-    process_t *leader = p->state != PROC_UNUSED ? p->tg->leader : NULL;
+    process_t *leader = proc_pid_gone(p) ? NULL : p->tg->leader;
 
     if (leader) {
         proc_ref_get(leader);
