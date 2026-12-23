@@ -13236,12 +13236,7 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
         return -ENOENT;
     }
     if (is_dma_buf_file(e)) {
-        const struct dma_buf *b = e->priv;
-
-        named = b->named;
-        if (named) {
-            k_memcpy(name, b->name, sizeof(name));
-        }
+        named = dma_buf_name(e->priv, name);
     }
     nids = pidfd_fdinfo_ids(e, pidns_ino, ids);
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)

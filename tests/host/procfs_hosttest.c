@@ -129,6 +129,14 @@ int is_dma_buf_file(const fd_entry_t *e)
     return 0;
 }
 
+/** No dma-buf has a name in this model. */
+int dma_buf_name(struct dma_buf *buf, char *name)
+{
+    (void)buf;
+    (void)name;
+    return 0;
+}
+
 /** No backlight is registered in this model. */
 int backlight_count(void)
 {

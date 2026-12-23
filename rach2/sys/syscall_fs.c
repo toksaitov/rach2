@@ -7950,8 +7950,7 @@ int file_ops_unlocked(const fd_entry_t *e)
 
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && e->ops->llseek &&
-           ((e->ops->flags & FILE_OPS_SEEK_UNLOCKED) || file_ops_unlocked(e));
+    return file_ops_unlocked(e) && e->ops->llseek;
 }
 
 /** A stream socket of the network stack answers from the word its last
