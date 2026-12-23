@@ -1,6 +1,6 @@
 # What a file below an overlay costs beside Linux
 
-Steam starts its programs in containers whose files lie on an overlay: the lower layers on the ext2 disk, the changes on a tmpfs. Until now every call on such a file took the big lock and asked the layers anew. This page has the times of the calls on 24 December 2026, what was changed, what was checked and what is left. The code is on `later/overlay-names` 6b826dcea, over the twelfth system as far as 53661d2f6. It is in no system yet, nobody else has read it, and it has not run on the LENOVO. How it works is in [the overlay's Readme](../../rach2/sys/fs/overlay/Readme.md).
+Steam starts its programs in containers whose files lie on an overlay: the lower layers on the ext2 disk, the changes on a tmpfs. Until now every call on such a file took the big lock and asked the layers anew. This page has the times of the calls on 24 December 2026, what was changed, what was checked and what is left. The code is on `later/overlay-join` 715e12591, over the closed twelfth system, 98295ec1a. A second loop has read it and repaired two faults. It is in no system yet and has not run on the LENOVO. How it works is in [the overlay's Readme](../../rach2/sys/fs/overlay/Readme.md).
 
 ## Where the time went
 
@@ -11,7 +11,7 @@ Steam starts its programs in containers whose files lie on an overlay: the lower
 
 ## What the changes gave
 
-In a guest of x86-64 with 4 processors, on a busy host, ns for one call, the best of 15 rounds, one run. The changes go to a tmpfs. "Before" is the twelfth system without the branch.
+In a guest of x86-64 with 4 processors, on a busy host, ns for one call, the best of 15 rounds, one run, at 6b826dcea, before the reading. The changes go to a tmpfs. "Before" is the twelfth system without the branch.
 
 | On an overlay | Before | After | After, no overlay | Linux 6.18 |
 |---|---:|---:|---:|---:|
@@ -34,6 +34,8 @@ In a guest of x86-64 with 4 processors, on a busy host, ns for one call, the bes
 
 With the changes on ext2 as well, `stat` takes 903 ns in place of 5,359, `open` and `close` 1,561 in place of 7,065, and a name of a long listing 62 in place of 12,115. Each of these calls took the big lock once or twice and none takes it now. The start of a program took it 22 times and takes it 4 times, as without an overlay.
 
+At 715e12591, with the repairs of the reading and the closed twelfth, one run gave the same: `stat` 920 ns and 904 without an overlay, `open` and `close` 1,639 and 1,504, a page of a mapping 132 and 136. The start of a program took 41.9 to 45.4 us in twelve more runs, and it takes the big lock 3 times now, with an overlay or without, since the twelfth's `execve` takes it less.
+
 ## Faults found on the way
 
 Each was in the system before the branch, and each is repaired on it.
@@ -48,17 +50,27 @@ Each was in the system before the branch, and each is repaired on it.
 
 One fault came with the branch's first step, d13ca4054, and went with its second, c81f89e10: a write to an upper file was lost when the file was mapped for the first time beside it. With the moment held open it was lost 20 times of 20, and 0 of 20 since.
 
+**Two faults came with the branch and were found by its second reader,** loop m. Both are in `nodes.c`, and neither the twelfth nor any system before it has them.
+
+| Fault | Forced on 6b826dcea, x86-64 | With the repair | Commit |
+|---|---|---|---|
+| The end of an overlay could stop the machine. A node is freed a grace period after its last hold, and the callback that did it read the record of the overlay. Each processor has a list of callbacks of its own, and nothing orders one list after another, so the record could be freed first | a file closed on processor 3 right before the overlay ends on processor 0: a panic, a page fault in `node_free` | 3,000 overlays, no fault | a4e3f68a9 |
+| `getcwd` in a directory of an overlay answered `ENOENT` while that directory was renamed, since for a moment it was out of its table | the moment held open by a short loop: 206,192 wrong answers of 6.2 million | 0 of 6.2 million | aed06c77d |
+
+What follows from the first for every `call_rcu` in the kernel: a callback may read its own object and nothing that another callback frees.
+
 ## What was checked
 
-Each once, on the joined head 6b826dcea, on x86-64, on i686 and on the kernel with the lock-order checker unless the line says otherwise:
+Each once on 715e12591, the join with the closed twelfth, on x86-64, on i686 and on the kernel with the lock-order checker unless the line says otherwise:
 
 * The overlay's own check, `check.c`, with its new parts, with the layers on tmpfs and on ext2: passes in all six guests.
 * Mappings, reads and programs, and copies beside them, over four pairs of layers: 42 or 43 rows in each of 12 guests, no fault.
-* Walks, listings, mappings, changes and mounts beside each other, with little memory: 9 guests, no fault, no report of the checker.
+* Walks, listings, mappings, changes and mounts beside each other, with 128 MB of memory: 9 guests, no fault, no report of the checker.
 * Listings and seeks with buffers of every size, and removals while a directory is listed: 8,909 rows in each of 6 guests, no fault.
+* Overlays that end right after a close on another processor, 3,000 in each of 3 guests, and `getcwd` beside 200,000 renames of its directory: no fault, no wrong answer.
 * The lost write with its moment held open, on x86-64: 0 of 20.
-* **The disk gets the same writes in the same order** as from the twelfth: 351 writes and 349 flushes of the load `overlay-writes.c`, on x86-64. `e2fsck` finds nothing after it.
-* The host tests `corefile`, `open`, `filemap`, `filecache`, `fd`, `devmap` and `pagecache` pass. `ext2` fails in 15 rows that want a tool, `setidcheck`, which was not built there; the eleventh system fails in the same 15. `tmpfs` passed on eb6f308b8, before the join with the twelfth.
+* **The disk gets the same writes in the same order** as from the closed twelfth: 351 writes and 349 flushes of the load `overlay-writes.c`, on x86-64. `e2fsck` finds nothing after it.
+* The host tests `corefile`, `open`, `filemap`, `filecache`, `fd`, `devmap`, `pagecache`, `tmpfs` and `ext2` pass.
 
 **Not checked:** `tests/run overlay`, whose two cases run the same `check.c`; the power cuts of `ext2cut`; the LENOVO; Steam.
 
@@ -85,6 +97,7 @@ In [`overlay/`](overlay). Each `.c` runs as process 1 of a guest and powers it o
 
 * `overlay-cost.c`, started by `cost.sh`: the table above.
 * `overlay-mappings.c` by `omap.sh`, `overlay-races.c` by `races.sh`, `overlay-listing.c` by `olist.sh`: the checks above. `check.sh` runs the overlay's own check.
+* `overlay-end.c`, in a guest of 4 processors without a disk (`og.sh NAME KERNEL PROGRAM 60 ARCH none`): the two faults that the reading found.
 * `overlay-write-race.c` by `orace.sh`: the lost write. `overlay-write-hold.py` puts the sleeps that hold its moment open into a throwaway checkout, and stops when the source's text has changed.
 * `overlay-writes.c` by `ovwrites.sh`: each write that reaches the disk. `cutlog.py` reads the log of the writes and `cutsteps.py` puts each under the step that made it.
 * `setup.sh` comes first: it makes `build/tmp/overlay` here and `/tmp/6921` on the testing host. `send.sh`, `kb.sh`, `put.sh` and `on.sh` then send a working tree there and build it, as `sh build/tmp/overlay/send.sh x64 i686 dep`. `prog.sh`, `og.sh` and `lxg.sh` build a program and start a guest on Rach2 or on Linux. `host.sh` and `hostone.sh` build and run host tests. `sizes.sh` judges the lengths of the changed functions.
