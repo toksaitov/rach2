@@ -115,9 +115,8 @@ struct vdso_data {
 #define VCLOCK_READ_REAL 1
 #define VCLOCK_READ_RAW  2
 
-/* What `vclock_read` gave: a reading that may lie behind one another
- * processor made before it, by a TSC that nothing vouches for, or one that
- * lies behind none. */
+/* What `vclock_read` gave: a reading that may lie a little behind one that
+ * another processor made before it, or one that lies behind none. */
 #define VCLOCK_LOOSE   1
 #define VCLOCK_ORDERED 2
 
@@ -200,11 +199,10 @@ void vclock_watch_cpu(void);
  * the system call, the clock is carried on from the page's base by KVM's
  * clock read from the running processor's page, never behind a reading
  * before it, as the stop carries it, until the tick stops the clock. Returns
- * VCLOCK_ORDERED where the count is KVM's clock, or a TSC that runs at one
- * rate and that every processor's was found to agree with, so that no
- * reading is earlier than one made before it on any processor, and
- * VCLOCK_LOOSE where the TSC is watched because nothing vouches for it. Any
- * processor and any context may call it.
+ * VCLOCK_ORDERED where the processors' TSCs are known to be in order
+ * (`tsc_in_order`), so that no reading is earlier than one made before it on
+ * any processor, and VCLOCK_LOOSE where nothing says so: in a guest, and by
+ * a watched TSC. Any processor and any context may call it.
  */
 int vclock_read(int which, int coarse, int64_t *sec, int64_t *nsec);
 

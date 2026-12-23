@@ -216,9 +216,7 @@ static uint32_t watch_trials;
 static volatile int32_t tz_minuteswest, tz_dsttime;
 
 /* Whether the clock's readings are in the order they are made in on every
- * processor (VCLOCK_ORDERED), set at its start: the same at each start of a
- * boot, since a TSC that nothing vouches for never runs the clock where
- * KVM's pages are kept. */
+ * processor (`tsc_in_order`), found once every processor has started. */
 static int ordered;
 
 /* The count of the clock's stops and starts (`vclock_generation`), raised
@@ -589,7 +587,6 @@ static void vclock_begin(uint64_t *mono_ns, uint64_t *raw_ns)
     kvm_stopped = 0;
     watch_kvm = !kvm && before.kvm && timer_tsc_kvm() == TSC_KVM_WATCHED;
     watching = watch_kvm || (!kvm && tsc_counts_per_tick() == 0);
-    ordered = kvm || tsc_counts_per_tick() != 0;
     if (watch_kvm) {
         watch_refined = 1; /* the rate is KVM's, as Linux's TSC_KNOWN_FREQ */
     }
@@ -661,6 +658,7 @@ void vclock_start(void)
     const char *why;
 
     tsc_cpu_setup(0);
+    ordered = tsc_in_order();
     if (vclock_page() != 0 || vdso_build() != 0) {
         klog(KLOG_WARN, "vdso", "absent: no memory for its pages");
         return;

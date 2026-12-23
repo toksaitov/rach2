@@ -755,16 +755,12 @@ static int sched_dequeue(process_t *p, int why)
 
 /** Count the wait of `p`, which now runs on processor `me`, on the run
  * queues since it was made ready, as Linux's sched_info_arrive adds it to
- * run_delay, with sched_lock held and `me`'s clock moved to now. The wait
- * may have begun by another processor's clock, which can be ahead of `me`'s
- * where nothing vouches for the TSC: such a wait is none. */
+ * run_delay, with sched_lock held and `me`'s clock moved to now. */
 static void sched_arrive(process_t *p, int me)
 {
-    uint64_t now = sched_rq_clock(me);
-
     if (p->run_queued) {
         p->run_queued = 0;
-        p->run_delay += now > p->queued_ns ? now - p->queued_ns : 0u;
+        p->run_delay += sched_rq_clock(me) - p->queued_ns;
     }
 }
 
