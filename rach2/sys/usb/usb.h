@@ -48,8 +48,8 @@ int usb_init(void);
 void usb_thread_start(void);
 
 /**
- * Run the stack: advance each controller's clock by the ticks counted since
- * the last call, drain its events and step the devices.
+ * Run the stack: advance each controller's clock by the time since its last
+ * advance, drain its events and step the devices.
  *
  * Called from the boot processor's tick, with interrupts off, which skips
  * the call while another processor holds the big lock; it takes what the

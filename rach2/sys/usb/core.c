@@ -4877,6 +4877,35 @@ int usb_core_busy(void)
     return busy;
 }
 
+int usb_core_waiting(void)
+{
+    int i, k;
+
+    for (i = 0; i < USB_MAX_DEVICES; i++) {
+        const struct usb_device_state *d = dev_at(i);
+        const struct usb_cfg *cfg = d->cfg;
+
+        if (d->state == ST_FREE || d->state == ST_TOMBSTONE) {
+            continue;
+        }
+        if (d->state != ST_RUNNING || d->quiesce_stage != 0 || d->output_quiesce) {
+            return 1;
+        }
+        if (!cfg) {
+            continue;
+        }
+        if (cfg->queue || cfg->ep0_quiesce || cfg->attach_pending) {
+            return 1;
+        }
+        for (k = 0; k < cfg->functions; k++) {
+            if (cfg->fn[k].job.step != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int usb_core_count(void)
 {
     int i;

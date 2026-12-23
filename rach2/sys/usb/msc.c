@@ -984,6 +984,21 @@ int msc_starting(void)
     return starting;
 }
 
+int msc_waiting(void)
+{
+    int i;
+
+    for (i = 0; i < MSC_MAX_DEVICES; i++) {
+        const struct msc_device *m = &sticks[i];
+
+        if (m->used && (m->intake_count != 0 || m->queue_count != 0 || m->request != 0 ||
+                        m->stage != STAGE_IDLE || m->recover != RECOVER_NONE)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /**
  * A gone stick's completions are taken and dropped until its slot is given
  * back; after that the controller can post nothing of its own, and a

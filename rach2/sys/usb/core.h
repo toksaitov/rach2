@@ -139,9 +139,8 @@ int usb_parse_config(const uint8_t *buffer, int length, struct usb_interface_inf
  * (`usbdisk_step`). Called from the pump only.
  *
  * `elapsed_ms` is how much time has passed since the last call, which is what
- * the deadlines here are counted against: zero from the controller's
- * interrupt, ten from the timer's tick. The caller knows how long its turn is
- * and this module does not.
+ * the deadlines here are counted against. The timer's pump and the USB
+ * thread both call this, each with the time since the other's last call.
  */
 void usb_core_step(uint32_t elapsed_ms);
 
@@ -271,6 +270,15 @@ int usb_core_count(void);
  * whole or not at all.
  */
 int usb_core_busy(void);
+
+/**
+ * Whether a device has work that waits for the pump's next step and that no
+ * interrupt will announce: one being enumerated, recovered or closed, or
+ * waiting for a slot; and on a running one a class driver's request for
+ * endpoint zero not yet given to the controller, functions to be attached, a
+ * change of setting, or an endpoint to be quiesced. The big lock is held.
+ */
+int usb_core_waiting(void);
 
 /*
  * Class drivers beyond the hub, HID and storage drivers, which the core
