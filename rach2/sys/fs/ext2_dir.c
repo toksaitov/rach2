@@ -2004,8 +2004,10 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
  * copy, and after a `git gc` neither the branch's file nor the packed one it
  * went to. So every name given before that is the only one the medium could
  * find a file's bytes by goes first, with its path, its inode and the bytes
- * written to the file so far (`names_commit`). Linux's ext4 keeps the names in
- * this order by its journal, and leaves the bytes for later.
+ * written to the file so far (`names_commit`). So does every file closed since
+ * the last such removal, since bytes may follow a name that is there already
+ * (`ext2_closed_note`). Linux's ext4 keeps the names in this order by its
+ * journal, and leaves the bytes for later.
  *
  * Such a name is a symbolic link's, or a regular file's that has no other name
  * known to be on the medium (`name_only`): its first, and each more until
@@ -2093,29 +2095,141 @@ void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n)
 }
 
 /**
- * Put on the medium the names given so far that the removal of a file's last
- * one waits for (`name_only`), but for those in the cache block `blk` of the
- * removal itself, which go with it in one write. Nothing once the medium has
- * them. The caller holds the lock of the directory `blk` is of, so that nobody
- * else changes the block, and no buffer. 0, or -errno.
+ * List file `n`, which a description is letting go, for the next removal of a
+ * name (`names_commit`), when its bytes have changed since the last close that
+ * listed it and no `fsync` has covered them. The batch holds none of them any
+ * more (`ext2_writeback_close`). The fields are read without the file's lock:
+ * a write that races the close belongs to another description, whose own close
+ * lists the file, unless this one already has, with that write.
  */
-static int names_commit(struct ext2_mount *em, uint64_t blk)
+void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
+{
+    uint32_t changes = n->data_changes;
+    struct ext2_closed *e = 0;
+    uint64_t at;
+    uint32_t flags;
+    int i;
+
+    if (ext2_em_strict(em) || (n->mode & S_IFMT_) != S_IFREG_ || n->unlinked ||
+        changes == n->data_synced || changes == n->data_closed) {
+        return;
+    }
+    at = bcache_marks();
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    for (i = 0; i < EXT2_CLOSED && (!e || em->closed[i].ino != 0); i++) {
+        if (em->closed[i].ino == n->ino || (!e && em->closed[i].ino == 0)) {
+            e = &em->closed[i];
+        }
+    }
+    if (e) {
+        e->ino = n->ino;
+        e->at = at;
+    } else {
+        em->closed_over = at;
+    }
+    n->data_closed = changes; /* listed by now, for another close that reads it */
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/** Copy the files listed with bytes the medium may lack to `list`, of
+ * EXT2_CLOSED, and the mark of the last that had no place to `*over`. Whether
+ * there is one. */
+static int closed_look(struct ext2_mount *em, struct ext2_closed *list, uint64_t *over)
 {
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
-    uint64_t upto = em->only_at;
-    int done = upto <= em->only_sure || (upto <= em->only_done && em->only_but == blk);
-    int clean, rc = 0;
+    int i, any;
 
+    k_memcpy(list, em->closed, sizeof(em->closed));
+    *over = em->closed_over;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    if (done) {
+    any = *over != 0;
+    for (i = 0; i < EXT2_CLOSED; i++) {
+        any |= list[i].ino != 0;
+    }
+    return any;
+}
+
+/** Take the files `closed_look` gave, now on the medium, off the list, but for
+ * one closed again since. */
+static void closed_forget(struct ext2_mount *em, const struct ext2_closed *list, uint64_t over)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    int i;
+
+    for (i = 0; i < EXT2_CLOSED; i++) {
+        if (em->closed[i].ino == list[i].ino && em->closed[i].at == list[i].at) {
+            em->closed[i].ino = 0;
+        }
+    }
+    if (em->closed_over == over) {
+        em->closed_over = 0;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/**
+ * Write to the device what file `ino` left dirty at its last close: its part
+ * of its inode's table block, with the bitmaps and the new blocks that part
+ * names before it, then the bytes it changed or added inside a block it had,
+ * which no inode waits for. No lock of the file is held: a write that races
+ * this lands on either side. The caller flushes. 0; 1 when the part cannot go
+ * alone (`bcache_sync_slot`) and the caller writes the whole device; or
+ * -errno.
+ */
+static int closed_write(struct ext2_mount *em, uint32_t ino)
+{
+    int rc = bcache_sync_slot(em->dev, ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT, ino);
+
+    return rc != 0 ? rc : bcache_sync_owned(em->dev, ino);
+}
+
+/** Write to the device the files `closed_look` gave but `ino`, each alone, or
+ * the whole device as a sync does when one had no place in the list or cannot
+ * go alone. The caller flushes. 0, or -errno. */
+static int closed_commit(struct ext2_mount *em, const struct ext2_closed *list, uint64_t over,
+                         uint32_t ino)
+{
+    int i, rc = over != 0;
+
+    for (i = 0; rc == 0 && i < EXT2_CLOSED; i++) {
+        if (list[i].ino != 0 && list[i].ino != ino) {
+            rc = closed_write(em, list[i].ino);
+        }
+    }
+    return rc == 1 ? bcache_sync(em->dev) : rc;
+}
+
+/**
+ * Put on the medium what the removal of the last name of file `ino` waits for:
+ * the files closed since the last such removal, with their bytes
+ * (`ext2_closed_note`), and the names given so far (`name_only`), but for
+ * those in the cache block `blk` of the removal itself, which go with it in
+ * one write. Nothing once the medium has them. The caller holds the lock of
+ * the directory `blk` is of, so that nobody else changes the block, and no
+ * buffer. 0, or -errno.
+ */
+static int names_commit(struct ext2_mount *em, uint64_t blk, uint32_t ino)
+{
+    struct ext2_closed list[EXT2_CLOSED];
+    uint64_t over, upto;
+    int closed = closed_look(em, list, &over);
+    int clean, done, rc = 0;
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+
+    upto = em->only_at;
+    done = upto <= em->only_sure || (upto <= em->only_done && em->only_but == blk);
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    if (done && !closed) {
         return 0;
     }
     clean = bcache_dirtied(em->dev, blk) == 0;
-    if (bcache_only_pending(em->dev, upto, blk)) {
+    if (closed || bcache_only_pending(em->dev, upto, blk)) {
         rc = ext2_writeback_drain(em);
-        rc = rc != 0 ? rc : bcache_sync_only(em->dev, upto, blk);
+        rc = rc == 0 && closed ? closed_commit(em, list, over, ino) : rc;
+        rc = rc != 0 ? rc : bcache_sync_only(em->dev, upto, blk); /* which flushes */
     }
     if (rc == 0) {
+        closed_forget(em, list, over);
         flags = spin_lock_irqsave(&em->newdir_lock);
         if (clean && upto > em->only_sure) {
             em->only_sure = upto;
@@ -2672,7 +2786,7 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
     if (rc == 1) {
         rc = 0;
         if (last && name_keeps_bytes(em, gone)) {
-            rc = names_commit(em, off >> BCACHE_BLOCK_SHIFT);
+            rc = names_commit(em, off >> BCACHE_BLOCK_SHIFT, gone->ino);
         }
         if (rc == 0) {
             rc = ext2_write_bytes(em, off, raw, len, WRITE_THROUGH | WRITE_KIND(READ_DATA));
@@ -3000,7 +3114,9 @@ static int inode_new_acl(struct ext2_mount *em, struct ext2_node *dir, uint32_t 
  * holder of the inode shares (`ext2_node_for`), never a copy, so that a change
  * made here is the one an open file sees. The VFS locks the node of the
  * name in unlink, rmdir and rename before it calls the type, and this takes
- * that lock again by depth. 0, or the errors of `ext2_node_for`, a freed
+ * that lock again by depth. An overlay that removes a name here does not
+ * (`ovl_remove_real`), and this takes it below the directory's, as
+ * `vfs_child_lock` does. 0, or the errors of `ext2_node_for`, a freed
  * inode reported as damage (`ext2_stale`), since the caller holds the lock
  * of the directory that names it, or -EIO with nothing held for a fenced
  * node (`c->fenced`), whose entry stays and whose inode is neither stored
@@ -3014,7 +3130,9 @@ static int child_take(struct ext2_mount *em, uint32_t ino, struct ext2_node **ou
     if (!c) {
         return rc == -ESTALE ? ext2_stale(em, ino) : rc;
     }
+    sleep_lock_subclass(2);
     ext2_node_lock(c);
+    sleep_lock_subclass(0);
     if (c->fenced) {
         ext2_node_unlock(c);
         ext2_put(em->mnt, c);

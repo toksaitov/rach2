@@ -728,28 +728,6 @@ static int mq_wait_done(void *arg)
            (w->timed && (tick_count() >= w->target || w->steps != rtc_step_count()));
 }
 
-/** Whether a signal the process acts on is pending, judged under the big
- * lock, which `signal_pending` needs and which is taken here when the
- * caller runs without it; at once 0 while no post has marked the thread
- * (`sig_woken`). An ignored signal is discarded there. */
-static int mq_signal_pending(void)
-{
-    int big, pending;
-
-    if (!*(volatile uint32_t *)&current_proc->sig_woken) {
-        return 0;
-    }
-    big = !bkl_held();
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
 /**
  * Sleep on `q` for what `w` waits for: 0 for a change, -ETIMEDOUT at the
  * deadline, -EINTR for a signal, also one pending at the deadline, as
@@ -789,7 +767,7 @@ static int32_t mq_sleep(struct mqueue *q, struct mq_wait *w)
         if (q->gen != w->from) {
             return 0;
         }
-        if (rc != 0 || mq_signal_pending()) {
+        if (rc != 0 || signal_pending()) {
             return -EINTR;
         }
         if (fired) {

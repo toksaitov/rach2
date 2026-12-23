@@ -458,13 +458,6 @@ void netlink_note_recv(struct socket *sock, uint32_t len)
     (void)len;
 }
 
-/** Report that no message is queued for a netlink socket. */
-int netlink_ready(struct socket *sock)
-{
-    (void)sock;
-    return 0;
-}
-
 /** Read up to `len` bytes of the stream `sock` into `buf` as a nonblocking
  * read(2) does, one buffer: the bytes, or `socket_tcp_empty`'s answer. */
 static int stream_read(struct socket *sock, uint8_t *buf, uint32_t len)

@@ -66,16 +66,15 @@ struct syscall_def {
 int syscall_register(const struct syscall_def *def);
 
 /**
- * Whether the system call in `params` takes the big lock at its entry:
- * nonzero unless its handler is marked (`syscall_unlock`) and the thread
- * has nothing at the entry that needs the lock, a tracer's single step or
- * descriptor holds left from before. A traced thread's call is judged by its
- * number as an untraced one is: its stops take the lock only when they need
- * it, and the dispatcher takes it for the handler when the number the tracer
- * leaves at the entry stop needs it. A seccomp filter runs without the lock
- * and takes it only for an action that needs it (`seccomp_check`), and the
- * dispatcher judges the handler by the number a SECCOMP_RET_TRACE stop
- * leaves. Interrupts are off.
+ * Whether the system call in `params` takes the big lock at its entry: nonzero
+ * unless its number has no handler or a marked one (`syscall_unlock`), and the
+ * thread has no descriptor holds left from before. A traced thread's call is
+ * judged by its number as an untraced one is: its stops take no big lock, and
+ * the dispatcher takes it for the handler when the number the tracer leaves at
+ * the entry stop needs it. A seccomp filter runs without the lock and takes it
+ * only for an action that needs it (`seccomp_check`), and the dispatcher judges
+ * the handler by the number a SECCOMP_RET_TRACE stop leaves. Interrupts are
+ * off.
  */
 int syscall_entry_locked(const isr_params_t *params);
 

@@ -452,6 +452,15 @@ struct pci_resource {
 void pci_resource(uint8_t bus, uint8_t device, uint8_t function, int i, struct pci_resource *r);
 
 /**
+ * The bytes resource `i` of the function at bus:device.function decodes, 0 for
+ * one it lacks and for a function the walk did not list, and into `*prefetch`
+ * whether it is a BAR of prefetchable memory: both from the walk's list, with
+ * no register read, since a register read is slow and a listing of /sys asks
+ * this for each entry.
+ */
+uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i, int *prefetch);
+
+/**
  * Whether BAR `i` (0 to 5) of the listed function bus:device.function may
  * be claimed by its driver, as Linux's pci_claim_resource and request_region
  * find: it has an address (`pci_resource`), an I/O one within the 64 KiB of

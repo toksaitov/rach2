@@ -124,29 +124,39 @@ void ptimer_delete_all(struct tgroup *tg);
  * pending, as Linux's posixtimer_exec (fs/exec.c:1220-1229). */
 void ptimer_exec(struct process *self);
 
-/** Discard the waiting and not yet posted notifications of `tg`'s POSIX
- * timers of the signals `bits`, which have just been discarded from the
- * process and its threads, and free the deleted timers they kept; with
- * interrupts off. */
+/** Whether the process `tg` has a POSIX timer, or a deleted one whose
+ * notification still waits, so that the taking or the discard of its signals
+ * needs `ptimer_hold`. Read without a lock: asked again under the signals'
+ * lock, a no holds for the rest of that hold, since a timer made meanwhile
+ * posts nothing before the hold ends. */
+int ptimer_any(const struct tgroup *tg);
+
+/** Take the timers' lock for a hold of the signals' lock that begins next
+ * and in which `ptimer_rearm` or `ptimer_discard` may be called, with
+ * interrupts off and the signals' lock free. 1 when it took the lock, which
+ * `ptimer_release` lets go, or 0 when this processor has it already, since
+ * the signal is a timer's own. */
+int ptimer_hold(void);
+
+/** Let go of what `ptimer_hold` took, once the signals' lock is let go, with
+ * the interrupt flag `irq` from before both, and free the deleted timers
+ * whose notifications went meanwhile. */
+void ptimer_release(uint32_t irq);
+
+/** Discard the waiting notifications of `tg`'s POSIX timers of the signals
+ * `bits`, which have just been discarded from the process and its threads in
+ * this hold of the signals' lock, and let go of the deleted timers they kept.
+ * Without `ptimer_hold`'s lock it does nothing: the process has then no timer
+ * (`ptimer_any`). */
 void ptimer_discard(struct tgroup *tg, uint64_t bits);
 
 /** Drop the notifications of the POSIX timers that SIGEV_THREAD_ID aims at
- * the ending thread `self`, pending, waiting on it or not yet posted, and
- * free the deleted timers they kept, then publish its zombie state under
- * the same timer lock, as Linux 6.12.115 flushes an ending thread's pending
- * signals under its signal lock (kernel/exit.c:203-207). Called by the
- * thread under the list lock, after every release that may sleep; the big
- * lock is not needed. */
+ * the ending thread `self`, pending or waiting on it, and free the deleted
+ * timers they kept, then publish its zombie state under the same timer lock, as
+ * Linux 6.12.115 flushes an ending thread's pending signals under its signal
+ * lock (kernel/exit.c:203-207). Called by the thread under the list lock, after
+ * every release that may sleep; the big lock is not needed. */
 void ptimer_thread_exit(struct process *self);
-
-/** Nonzero while a POSIX timer has an expiration whose signal waits to be
- * posted; read without a lock by the timer's interrupt deciding whether to try
- * the big lock. */
-int ptimer_posts_due(void);
-
-/** Post the signals of the POSIX timers that expired since the last call,
- * in the order they expired. The caller holds the big lock. */
-void ptimer_post_due(void);
 
 struct k_siginfo;
 
@@ -161,10 +171,11 @@ struct k_siginfo;
  * which timer_overrun_to_int adds to si_overrun
  * (kernel/time/posix-timers.c:237-242, 270-274). Then the timers'
  * notifications that waited for that signal number are posted, oldest first.
- * Process context, with interrupts off from the signal's dequeue through the
- * call, so that nothing posts the timer's signal again before its overrun is
- * counted, as dequeue_signal calls posixtimer_rearm before it lets interrupts
- * on (kernel/signal.c:682-699). */
+ * Called in the hold of the signals' lock that took the signal, so that
+ * nothing posts the timer's signal again before its overrun is counted, as
+ * dequeue_signal calls posixtimer_rearm before it lets interrupts on
+ * (kernel/signal.c:682-699). Without `ptimer_hold`'s lock it does nothing:
+ * the process has then no timer (`ptimer_any`). */
 void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info);
 
 /** Start the timers of CLOCK_REALTIME again for their times on the clock as it
@@ -195,22 +206,20 @@ int32_t clock_cpu_target(int32_t clk, struct tgroup **tg, uint32_t *id, uint64_t
                          int *thread, int *user_only);
 
 /**
- * The clocks' part as well: the processor time, in nanoseconds, of the
- * target `clock_cpu_target` gave, the thread `id` of the process `tg`
- * whose `serial` is `serial` for `thread`, and the process `tg`, whose id
- * is `id`, otherwise, user time
- * alone for `user_only`, as Linux's posix_cpu_timer_set samples the task a
- * timer was made for and not the caller (kernel/time/posix-cpu-timers.c:
- * 719-751). The target is looked up by its id at every call and must still
- * be of `tg`, and a process's must still be its leader, so that a thread
- * that has ended, the leader among them, is sampled until it is reaped and
- * a process until its leader is, as Linux finds the task by its pid until
- * release_task detaches it; `tg` is held, and a thread given the id again
- * has another serial, so no other thread or process passes for it, as
- * Linux's timer keeps the struct pid, which a new thread of the same number
- * does not share. 0, or -ESRCH once the target is reaped, as Linux's
- * cpu_timer_task_rcu then finds no task. The caller holds the big lock and
- * `timer_lock`, under which the tick adds to the times
+ * The clocks' part as well: the processor time, in nanoseconds, of the target
+ * `clock_cpu_target` gave, the thread `id` of the process `tg` whose `serial`
+ * is `serial` for `thread`, and the process `tg`, whose id is `id`, otherwise,
+ * user time alone for `user_only`, as Linux's posix_cpu_timer_set samples the
+ * task a timer was made for and not the caller (kernel/time/posix-cpu-timers.c:
+ * 719-751). The target is looked up by its id at every call and must still be
+ * of `tg`, and a process's must still be its leader, so that a thread that has
+ * ended, the leader among them, is sampled until it is reaped and a process
+ * until its leader is, as Linux finds the task by its pid until release_task
+ * detaches it; `tg` is held, and a thread given the id again has another
+ * serial, so no other thread or process passes for it, as Linux's timer keeps
+ * the struct pid, which a new thread of the same number does not share. 0, or
+ * -ESRCH once the target is reaped, as Linux's cpu_timer_task_rcu then finds no
+ * task. The caller holds `timer_lock`, under which the tick adds to the times
  * (`ptimer_cpu_tick`).
  */
 int32_t clock_cpu_sample(const struct tgroup *tg, uint32_t id, uint64_t serial, int thread,
@@ -270,14 +279,13 @@ void ptimer_test_read(const struct process *p, int thread);
 
 /** Add a tick to the processor time of the thread `p`, to its user time
  * when `user` and its system time otherwise, and count it against the POSIX
- * timers that count it, leaving each signal due for `ptimer_post_due`, both
- * under `timer_lock`, so that a setting, which samples the clock and arms
- * the timer under it (`arm_locked`), finds each tick either in its sample
- * or taken off its time left, never neither nor both, as Linux's tick
- * compares the clock itself with the timer's absolute expiry
- * (run_posix_cpu_timers, kernel/time/posix-cpu-timers.c); called from the
- * timer tick of the processor that runs `p`, without the big lock and with
- * interrupts off. */
+ * timers that count it, posting the signal of each that runs out, both under
+ * `timer_lock`, so that a setting, which samples the clock and arms the timer
+ * under it (`arm_locked`), finds each tick either in its sample or taken off
+ * its time left, never neither nor both, as Linux's tick compares the clock
+ * itself with the timer's absolute expiry (run_posix_cpu_timers,
+ * kernel/time/posix-cpu-timers.c); called from the timer tick of the processor
+ * that runs `p`, without the big lock and with interrupts off. */
 void ptimer_cpu_tick(struct process *p, int user);
 
 #endif /* _TIMERFD_H_ */

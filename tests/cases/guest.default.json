@@ -4241,7 +4241,7 @@
     },
     {
       "case_id": "guest.default.sigwakemusl",
-      "behavior": "A thread woken in a pipe read by a SIGCHLD that the leader blocks and the thread ignores discards it and sleeps again unmarked, so that a SIGTERM the leader blocks still ends the process through that thread; a child wait that discards SIGWINCH, ignored at its default, while another processor posts the process's POSIX timer signal, discards it and waits on; and kill(-1, 0) from an unprivileged process that may signal none of the processes it selects returns 0, as Linux's kill_something_info.",
+      "behavior": "A thread woken in a pipe read by a SIGCHLD that the leader blocks and the thread ignores discards it and sleeps again unmarked, so that a SIGTERM the leader blocks still ends the process through that thread; a child wait that discards SIGWINCH, ignored at its default, while another processor posts the process's POSIX timer signal, discards it and waits on; kill(-1, 0) from an unprivileged process that may signal none of the processes it selects returns 0, as Linux's kill_something_info; and a setitimer that stops the real-time timer reports time left only when the timer sent no SIGALRM.",
       "units": ["default", "musl/sigwakemusl"],
       "domain": "guest",
       "architectures": ["i686", "x86_64"],
@@ -4253,7 +4253,8 @@
         {"assertion_id": "reader-asleep", "checks": "In a process whose leader blocks SIGCHLD and SIGTERM, a second thread that blocks neither is seen asleep in a read of a pipe nobody writes.", "source": "program"},
         {"assertion_id": "ignored-discarded", "checks": "The leader's child exits; the reader is seen asleep again with more voluntary switches, and SIGCHLD is pending neither for it nor for the process.", "source": "program"},
         {"assertion_id": "sigterm-ends", "checks": "SIGTERM to the process ends it, with the wait status of a death by SIGTERM, and the probe, a child subreaper, reaps the leader's child.", "source": "program"},
-        {"assertion_id": "wait-discard-timer", "checks": "On four processors, a process whose timer sends SIGUSR1 every 50 us has its leader, which blocks SIGWINCH and takes SIGUSR1, send SIGWINCH to the process without pause, while its other thread, which leaves SIGWINCH unblocked, waits for 2000 children in turn, each sleeping 1 ms; every child is reaped with status 0 and the leader takes the timer's signal.", "source": "program"}
+        {"assertion_id": "wait-discard-timer", "checks": "On four processors, a process whose timer sends SIGUSR1 every 50 us has its leader, which blocks SIGWINCH and takes SIGUSR1, send SIGWINCH to the process without pause, while its other thread, which leaves SIGWINCH unblocked, waits for 2000 children in turn, each sleeping 1 ms; every child is reaped with status 0 and the leader takes the timer's signal.", "source": "program"},
+        {"assertion_id": "timer-stopped", "checks": "With SIGALRM blocked, the real-time timer is set 40000 times to at most 30 us and stopped within 60 us; the old setting that setitimer returns has time left exactly when no SIGALRM is pending.", "source": "program"}
       ],
       "branches": [],
       "termination": {"end": "exited", "value": 0},

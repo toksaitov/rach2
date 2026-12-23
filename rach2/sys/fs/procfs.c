@@ -798,18 +798,12 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
 {
     uintptr_t vsize = 0, rss = 0, code[2] = {0, 0}, data[7] = {0, 0, 0, 0, 0, 0, 0}, stack = 0;
     int permitted = procfs_trace_begin(p, 0) == 0;
-    int running, sig, wchan, exit_signal, cpu, exit_code;
-    uint64_t pending, shared, blocked, ignored = 0, caught = 0, rt_priority, policy;
+    int running, i, wchan, exit_signal, cpu, exit_code;
+    uint64_t rt_priority, policy;
+    struct signal_sets sets;
     struct mm *mm = proc_get_mm(p);
 
-    signal_sets_of(p, &pending, &shared, &blocked);
-    for (sig = 1; sig <= KSIG_MAX; sig++) {
-        if (p->sigacts[sig].handler == KSIG_IGN) {
-            ignored |= KSIG_BIT(sig);
-        } else if (p->sigacts[sig].handler != KSIG_DFL) {
-            caught |= KSIG_BIT(sig);
-        }
-    }
+    signal_sets_of(p, &sets);
     running = p->state == PROC_RUNNING || p->state == PROC_READY;
     wchan = permitted && (!whole || p->tg->live < 2) && !running;
     exit_signal = p != p->tg->leader ? -1 : p->tg->no_child_signal ? 0 : SIGCHLD;
@@ -837,26 +831,26 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
         proc_exec_read_unlock(p);
     }
     mm_put(mm);
-    ap_sp_u64(t, (uint64_t)vsize);         /* 23 vsize */
-    ap_sp_u64(t, (uint64_t)rss);           /* 24 rss */
-    ap_sp_u64(t, (uint64_t)RLIM_INFINITY); /* 25 rsslim */
-    ap_sp_u64(t, (uint64_t)code[0]);       /* 26 startcode */
-    ap_sp_u64(t, (uint64_t)code[1]);       /* 27 endcode */
-    ap_sp_u64(t, (uint64_t)stack);         /* 28 startstack */
-    ap_str(t, " 0 0");                     /* 29 kstkesp, 30 kstkeip */
-    ap_sp_u64(t, pending & 0x7FFFFFFFu);   /* 31 signal */
-    ap_sp_u64(t, blocked & 0x7FFFFFFFu);   /* 32 blocked */
-    ap_sp_u64(t, ignored & 0x7FFFFFFFu);   /* 33 sigignore */
-    ap_sp_u64(t, caught & 0x7FFFFFFFu);    /* 34 sigcatch */
-    ap_sp_int(t, wchan);                   /* 35 wchan */
-    ap_str(t, " 0 0");                     /* 36 nswap, 37 cnswap */
-    ap_sp_int(t, exit_signal);             /* 38 exit_signal */
-    ap_sp_int(t, cpu);                     /* 39 processor */
-    ap_sp_u64(t, rt_priority);             /* 40 rt_priority */
-    ap_sp_u64(t, policy);                  /* 41 policy */
-    ap_str(t, " 0 0 0");                   /* 42 blkio delay, 43-44 guest times */
-    for (sig = 0; sig < 7; sig++) {        /* 45-51 start_data to env_end */
-        ap_sp_u64(t, (uint64_t)data[sig]);
+    ap_sp_u64(t, (uint64_t)vsize);            /* 23 vsize */
+    ap_sp_u64(t, (uint64_t)rss);              /* 24 rss */
+    ap_sp_u64(t, (uint64_t)RLIM_INFINITY);    /* 25 rsslim */
+    ap_sp_u64(t, (uint64_t)code[0]);          /* 26 startcode */
+    ap_sp_u64(t, (uint64_t)code[1]);          /* 27 endcode */
+    ap_sp_u64(t, (uint64_t)stack);            /* 28 startstack */
+    ap_str(t, " 0 0");                        /* 29 kstkesp, 30 kstkeip */
+    ap_sp_u64(t, sets.pending & 0x7FFFFFFFu); /* 31 signal */
+    ap_sp_u64(t, sets.blocked & 0x7FFFFFFFu); /* 32 blocked */
+    ap_sp_u64(t, sets.ignored & 0x7FFFFFFFu); /* 33 sigignore */
+    ap_sp_u64(t, sets.caught & 0x7FFFFFFFu);  /* 34 sigcatch */
+    ap_sp_int(t, wchan);                      /* 35 wchan */
+    ap_str(t, " 0 0");                        /* 36 nswap, 37 cnswap */
+    ap_sp_int(t, exit_signal);                /* 38 exit_signal */
+    ap_sp_int(t, cpu);                        /* 39 processor */
+    ap_sp_u64(t, rt_priority);                /* 40 rt_priority */
+    ap_sp_u64(t, policy);                     /* 41 policy */
+    ap_str(t, " 0 0 0");                      /* 42 blkio delay, 43-44 guest times */
+    for (i = 0; i < 7; i++) {                 /* 45-51 start_data to env_end */
+        ap_sp_u64(t, (uint64_t)data[i]);
     }
     ap_sp_int(t, exit_code); /* 52 exit_code */
     ap_ch(t, '\n');
@@ -3477,29 +3471,18 @@ static void ap_ns_pids(struct procfs_text *t, const char *head, const process_t 
 }
 
 /** The five signal sets of `p`'s status: pending for the thread and for
- * the process, blocked, ignored and caught. The first three are copied
- * together under the signal state's lock (`signal_sets_of`). */
+ * the process, blocked, ignored and caught, read together
+ * (`signal_sets_of`). */
 static void ap_signal_sets(struct procfs_text *t, const process_t *p)
 {
-    uint64_t pending, shared, blocked;
-    uint64_t ignored = 0;
-    uint64_t caught = 0;
-    int sig;
+    struct signal_sets sets;
 
-    signal_sets_of(p, &pending, &shared, &blocked);
-
-    for (sig = 1; sig <= KSIG_MAX; sig++) {
-        if (p->sigacts[sig].handler == KSIG_IGN) {
-            ignored |= KSIG_BIT(sig);
-        } else if (p->sigacts[sig].handler != KSIG_DFL) {
-            caught |= KSIG_BIT(sig);
-        }
-    }
-    ap_set(t, "SigPnd", pending);
-    ap_set(t, "ShdPnd", shared);
-    ap_set(t, "SigBlk", blocked);
-    ap_set(t, "SigIgn", ignored);
-    ap_set(t, "SigCgt", caught);
+    signal_sets_of(p, &sets);
+    ap_set(t, "SigPnd", sets.pending);
+    ap_set(t, "ShdPnd", sets.shared);
+    ap_set(t, "SigBlk", sets.blocked);
+    ap_set(t, "SigIgn", sets.ignored);
+    ap_set(t, "SigCgt", sets.caught);
 }
 
 /** Append the completed timed wakes and their stage times, in microseconds.
@@ -3768,8 +3751,11 @@ static int procfs_gen_limits(struct procfs_text *t, process_t *p)
                 {"Max nice priority", RLIM_NICE, 0},
                 {"Max realtime priority", RLIM_RTPRIO, 0},
                 {"Max realtime timeout", -1, "us"}};
-    uint32_t i;
+    struct proc_rlimit lim[RLIM_COUNT];
+    uint32_t i, flags = tasklist_read_lock();
 
+    k_memcpy(lim, p->rlim, sizeof(lim));
+    tasklist_read_unlock(flags);
     ap_left(t, "Limit", 26);
     ap_left(t, "Soft Limit", 21);
     ap_left(t, "Hard Limit", 21);
@@ -3779,8 +3765,8 @@ static int procfs_gen_limits(struct procfs_text *t, process_t *p)
 
         ap_ch(t, '\n');
         ap_left(t, rows[i].name, 26);
-        ap_limit(t, s < 0 ? RLIM_INFINITY : p->rlim[s].cur);
-        ap_limit(t, s < 0 ? RLIM_INFINITY : p->rlim[s].max);
+        ap_limit(t, s < 0 ? RLIM_INFINITY : lim[s].cur);
+        ap_limit(t, s < 0 ? RLIM_INFINITY : lim[s].max);
         if (rows[i].unit) {
             ap_left(t, rows[i].unit, 10);
         }
@@ -8222,38 +8208,37 @@ int sysfs_pci_is_vga(int key)
     return sysfs_pci_ident(key, &id) == 0 && (id.class >> 8) == 0x0300u;
 }
 
-uint64_t sysfs_pci_bar_size(int key, int bar)
+/** The length of BAR `bar` of the function `key`, 0 for none, with whether it
+ * is prefetchable memory in `*prefetch` (`pci_resource_size`). */
+static uint64_t pci_bar_of(int key, int bar, int *prefetch)
 {
-    struct pci_resource r;
-
     if (bar < 0 || bar >= SYSFS_PCI_BARS || !sysfs_pci_real(key)) {
         return 0;
     }
-    pci_resource((uint8_t)(key >> 8), (uint8_t)((key >> 3) & 31), (uint8_t)(key & 7), bar, &r);
-    return r.flags ? r.end - r.start + 1u : 0;
+    return pci_resource_size((uint8_t)(key >> 8), (uint8_t)((key >> 3) & 31), (uint8_t)(key & 7),
+                             bar, prefetch);
+}
+
+uint64_t sysfs_pci_bar_size(int key, int bar)
+{
+    int prefetch;
+
+    return pci_bar_of(key, bar, &prefetch);
 }
 
 int sysfs_pci_attr_present(int key, int attr)
 {
-    struct pci_resource r;
-    int bar;
+    int bar, prefetch;
 
     if (attr == SYSFS_PCI_BOOT_VGA) {
         return sysfs_pci_is_vga(key);
     }
     if (attr >= SYSFS_PCI_RESOURCE0 && attr < SYSFS_PCI_ATTRS) {
         bar = (attr - SYSFS_PCI_RESOURCE0) % SYSFS_PCI_BARS;
-        if (sysfs_pci_bar_size(key, bar) == 0) {
+        if (pci_bar_of(key, bar, &prefetch) == 0) {
             return 0;
         }
-        if (attr >= SYSFS_PCI_RESOURCE0_WC) {
-            pci_resource((uint8_t)(key >> 8), (uint8_t)((key >> 3) & 31), (uint8_t)(key & 7), bar,
-                         &r);
-            return arch_pte_wc() != PTE_NOCACHE &&
-                   (r.flags & (PCI_IORESOURCE_MEM | PCI_IORESOURCE_PREFETCH)) ==
-                       (PCI_IORESOURCE_MEM | PCI_IORESOURCE_PREFETCH);
-        }
-        return 1;
+        return attr < SYSFS_PCI_RESOURCE0_WC || (prefetch && arch_pte_wc() != PTE_NOCACHE);
     }
     return 1;
 }
@@ -10733,6 +10718,7 @@ static int procfs_gen_audio(struct procfs_text *t)
 /** Give a process node Linux's task_dump_owner ownership (procfs.h). */
 int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
 {
+    const struct cred *c;
     process_t *p;
     uint32_t flags;
     int own;
@@ -10749,8 +10735,9 @@ int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
     own = p->mm && p->mm->dumpable == 1u;
     task_unlock(p, flags);
     if (mode == 0040555u || own) {
-        *uid = proc_cred(p)->euid;
-        *gid = proc_cred(p)->egid;
+        c = proc_cred(p);
+        *uid = c->euid;
+        *gid = c->egid;
     }
     rcu_read_unlock();
     return 0;
@@ -11318,7 +11305,9 @@ static int procfs_gen_idmap(struct procfs_text *t, process_t *p, int file)
         t->nomem = 1;
         return t->len;
     }
+    rcu_read_lock();
     ns_map_text(proc_userns(p), idmap_which(file), current_proc, text, NS_MAP_TEXT_MAX);
+    rcu_read_unlock();
     ap_str(t, text);
     kfree(text);
     return t->len;

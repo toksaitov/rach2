@@ -167,17 +167,18 @@ static int rseq_fixup(process_t *p, isr_params_t *params)
 
 /** Post the current thread SIGSEGV for an area that failed during the
  * delivery of `signo`, 0 for none, as Linux's force_sigsegv: with `signo`
- * SIGSEGV its handler is reset first, so that it cannot loop. */
+ * SIGSEGV its handler is reset, so that it cannot loop. */
 static void rseq_fail(int signo)
 {
     struct k_siginfo info;
 
-    if (signo == SIGSEGV) {
-        current_proc->sigacts[SIGSEGV].handler = KSIG_DFL;
-    }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    signal_force(current_proc, SIGSEGV, &info);
+    if (signo == SIGSEGV) {
+        signal_force_default(SIGSEGV, &info);
+    } else {
+        signal_force(SIGSEGV, &info);
+    }
 }
 
 void rseq_preempt(process_t *p)
@@ -199,10 +200,12 @@ void rseq_migrate(process_t *p)
 }
 
 /**
- * The look repeats while it is asked for again, since a write to the area
- * may sleep bringing its page in, and the switch marks the thread anew.
+ * Abort the current thread's section and update its area when a notice asks for
+ * it: 0 when the work is done, or -1 when the area failed. The look repeats
+ * while it is asked for again, since a write to the area may sleep bringing its
+ * page in, and the switch marks the thread anew.
  */
-int rseq_return_unlocked(isr_params_t *params)
+static int rseq_resume(isr_params_t *params)
 {
     process_t *p = current_proc;
 
@@ -220,16 +223,11 @@ int rseq_return_unlocked(isr_params_t *params)
  * entry to the kernel, which a thread in a loop may make only at the next
  * tick.
  */
-void rseq_return_failed(isr_params_t *params)
-{
-    rseq_fail(0);
-    deliver_signals(params);
-}
-
 void rseq_return(isr_params_t *params)
 {
-    while (rseq_return_unlocked(params) != 0) {
-        rseq_return_failed(params);
+    while (rseq_resume(params) != 0) {
+        rseq_fail(0);
+        deliver_signals(params);
     }
 }
 

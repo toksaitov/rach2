@@ -12,17 +12,22 @@
 #include "synthfs.h"
 #include "walkseq.h"
 
-#define SLOT_BITS   16
-#define SLOT_MASK   ((1 << SLOT_BITS) - 1)
-#define SLOTS_FIRST 512 /* the table's first size, doubled when full */
+#define SLOT_BITS    16
+#define SLOT_MASK    ((1 << SLOT_BITS) - 1)
+#define SLOTS_FIRST  512 /* the table's first size, doubled when full */
+#define ANCHOR_HEADS 64  /* lists of anchors, a power of two */
 
 typedef char sysfs_slots_fit[SYSFS_NODES_MAX == (1 << SLOT_BITS) ? 1 : -1];
 
 /* An entry, from the heap; `parent` is the slot of its directory, -1 for an
- * anchor, which has its fixed node and key in `node` and `key`. */
+ * anchor, which has its fixed node and key in `node` and `key`. A directory
+ * and an anchor have a list of their entries, in the order of the slots. */
 struct sysfs_node {
     int kind; /* SYSFS_NODE_* */
     int parent;
+    int first; /* the slot of its first entry, or -1 */
+    int count; /* its entries */
+    int next;  /* the slot after it on its directory's list or its anchors' one, or -1 */
     char name[SYSFS_NAME_MAX];
     int node, key; /* an anchor's */
     uint32_t mode; /* an attribute's permission bits */
@@ -40,6 +45,10 @@ struct sysfs_node {
 static struct sysfs_node **nodes;
 static uint32_t *gens;
 static int slots;
+
+/* The slot of the first anchor of each list, by `anchor_head`, plus one, so
+ * that 0 is an empty list. */
+static int anchor_heads[ANCHOR_HEADS];
 
 struct pci_virtual {
     int used;
@@ -130,6 +139,42 @@ static int grow(void)
     return 0;
 }
 
+/** The list of the anchor of the fixed directory `node` of the device `key`. */
+static int *anchor_head(int node, int key)
+{
+    uint32_t h = ((uint32_t)node * 31u + (uint32_t)key) * 0x9E3779B1u;
+
+    return &anchor_heads[(h >> 16) & (ANCHOR_HEADS - 1u)];
+}
+
+/** Put the entry in `slot` on its directory's list, before the first of a
+ * higher slot. */
+static void link_entry(int slot)
+{
+    struct sysfs_node *n = nodes[slot], *dir = nodes[n->parent];
+    int *at = &dir->first;
+
+    while (*at >= 0 && *at < slot) {
+        at = &nodes[*at]->next;
+    }
+    n->next = *at;
+    *at = slot;
+    dir->count++;
+}
+
+/** Take the entry in `slot` off its directory's list. */
+static void unlink_entry(int slot)
+{
+    struct sysfs_node *dir = nodes[nodes[slot]->parent];
+    int *at = &dir->first;
+
+    while (*at != slot) {
+        at = &nodes[*at]->next;
+    }
+    *at = nodes[slot]->next;
+    dir->count--;
+}
+
 /** Take a free slot for `n`, whose `kind` is set, growing the table when
  * none is free: its handle, or -ENOSPC or -ENOMEM. */
 static int take_slot(struct sysfs_node *n)
@@ -150,10 +195,21 @@ static int take_slot(struct sysfs_node *n)
     }
 }
 
+/** Free the entry in `slot`, which is on no list, and the slot. */
+static void drop_slot(int slot)
+{
+    struct sysfs_node *n = nodes[slot];
+
+    nodes[slot] = NULL;
+    gens[slot]++;
+    kfree(n);
+}
+
 int sysfs_anchor(int node, int key)
 {
+    int *head = anchor_head(node, key);
     struct sysfs_node *n;
-    int h = sysfs_anchor_find(node, key);
+    int made, h = sysfs_anchor_find(node, key);
 
     if (h > 0) {
         return h;
@@ -163,23 +219,30 @@ int sysfs_anchor(int node, int key)
         return -ENOMEM;
     }
     n->kind = SYSFS_NODE_ANCHOR;
-    n->parent = -1;
+    n->parent = n->first = -1;
     n->node = node;
     n->key = key;
-    h = take_slot(n);
-    if (h < 0) {
+    made = take_slot(n);
+    if (made < 0) {
         kfree(n);
+        return made;
     }
-    return h;
+    h = sysfs_anchor_find(node, key); /* made while the heap slept */
+    if (h > 0) {
+        drop_slot(made & SLOT_MASK);
+        return h;
+    }
+    n->next = *head - 1;
+    *head = (made & SLOT_MASK) + 1;
+    return made;
 }
 
 int sysfs_anchor_find(int node, int key)
 {
     int slot;
 
-    for (slot = 0; slot < slots; slot++) {
-        if (nodes[slot] && nodes[slot]->kind == SYSFS_NODE_ANCHOR && nodes[slot]->node == node &&
-            nodes[slot]->key == key) {
+    for (slot = *anchor_head(node, key) - 1; slot >= 0; slot = nodes[slot]->next) {
+        if (nodes[slot]->node == node && nodes[slot]->key == key) {
             return handle_of(slot);
         }
     }
@@ -212,6 +275,7 @@ static int add_node(int parent, const char *name, int kind, struct sysfs_node **
     }
     n->kind = kind;
     n->parent = parent & SLOT_MASK;
+    n->first = -1;
     k_memcpy(n->name, name, len + 1);
     vfs_seq_begin_as(WALK_TABLES);
     h = take_slot(n);
@@ -220,6 +284,15 @@ static int add_node(int parent, const char *name, int kind, struct sysfs_node **
         kfree(n);
         return h;
     }
+    /* The heap may have slept, and the directory gone or got the name. */
+    if (!node_of(parent) || sysfs_node_child(parent, name, (int)len) > 0) {
+        int rc = node_of(parent) ? -EEXIST : -ENOENT;
+
+        drop_slot(h & SLOT_MASK);
+        vfs_seq_end_as(WALK_TABLES);
+        return rc;
+    }
+    link_entry(h & SLOT_MASK);
     *out = n;
     *handle = h;
     return 0;
@@ -292,19 +365,16 @@ int sysfs_add_link(int parent, const char *name, int target)
 static void remove_tree(int handle)
 {
     struct sysfs_node *n = node_of(handle);
-    int slot = handle & SLOT_MASK, i;
+    int slot = handle & SLOT_MASK;
 
     if (!n || n->kind == SYSFS_NODE_ANCHOR) {
         return;
     }
-    for (i = 0; i < slots; i++) {
-        if (nodes[i] && nodes[i]->parent == slot) {
-            remove_tree(handle_of(i));
-        }
+    while (n->first >= 0) {
+        remove_tree(handle_of(n->first));
     }
-    nodes[slot] = NULL;
-    gens[slot]++;
-    kfree(n);
+    unlink_entry(slot);
+    drop_slot(slot);
 }
 
 void sysfs_remove(int handle)
@@ -317,21 +387,29 @@ void sysfs_remove(int handle)
 void sysfs_anchor_release(int node, int key)
 {
     int h = sysfs_anchor_find(node, key), slot, own;
+    int *at = anchor_head(node, key);
 
     if (h <= 0) {
         return;
     }
     own = h & SLOT_MASK;
+    if (nodes[own]->first >= 0) {
+        return;
+    }
     for (slot = 0; slot < slots; slot++) {
-        if (nodes[slot] && (nodes[slot]->parent == own ||
-                            (nodes[slot]->kind == SYSFS_NODE_LINK && nodes[slot]->target == h))) {
+        if (nodes[slot] && nodes[slot]->kind == SYSFS_NODE_LINK && nodes[slot]->target == h) {
             return;
         }
     }
     vfs_seq_begin_as(WALK_TABLES);
-    kfree(nodes[own]);
-    nodes[own] = NULL;
-    gens[own]++;
+    if (*at == own + 1) {
+        *at = nodes[own]->next + 1;
+    } else {
+        for (slot = *at - 1; nodes[slot]->next != own; slot = nodes[slot]->next) {
+        }
+        nodes[slot]->next = nodes[own]->next;
+    }
+    drop_slot(own);
     vfs_seq_end_as(WALK_TABLES);
 }
 
@@ -344,15 +422,14 @@ int sysfs_node_kind(int handle)
 
 int sysfs_node_child(int dir, const char *name, int len)
 {
-    int slot, parent = dir & SLOT_MASK;
+    struct sysfs_node *d = node_of(dir);
+    int slot;
 
-    if (!is_dir(node_of(dir)) || len <= 0 || len >= SYSFS_NAME_MAX) {
+    if (!is_dir(d) || len <= 0 || len >= SYSFS_NAME_MAX) {
         return 0;
     }
-    for (slot = 0; slot < slots; slot++) {
-        struct sysfs_node *n = nodes[slot];
-
-        if (n && n->parent == parent && named(n, name, len)) {
+    for (slot = d->first; slot >= 0; slot = nodes[slot]->next) {
+        if (named(nodes[slot], name, len)) {
             return handle_of(slot);
         }
     }
@@ -361,32 +438,23 @@ int sysfs_node_child(int dir, const char *name, int len)
 
 int sysfs_node_count(int dir)
 {
-    int slot, count = 0, parent = dir & SLOT_MASK;
+    struct sysfs_node *d = node_of(dir);
 
-    if (!is_dir(node_of(dir))) {
-        return 0;
-    }
-    for (slot = 0; slot < slots; slot++) {
-        if (nodes[slot] && nodes[slot]->parent == parent) {
-            count++;
-        }
-    }
-    return count;
+    return is_dir(d) ? d->count : 0;
 }
 
 int sysfs_node_nth(int dir, int n)
 {
-    int slot, parent = dir & SLOT_MASK;
+    struct sysfs_node *d = node_of(dir);
+    int slot;
 
-    if (!is_dir(node_of(dir)) || n < 0) {
+    if (!is_dir(d) || n < 0) {
         return 0;
     }
-    for (slot = 0; slot < slots; slot++) {
-        if (nodes[slot] && nodes[slot]->parent == parent && n-- == 0) {
-            return handle_of(slot);
-        }
+    for (slot = d->first; slot >= 0 && n > 0; slot = nodes[slot]->next) {
+        n--;
     }
-    return 0;
+    return slot >= 0 ? handle_of(slot) : 0;
 }
 
 const char *sysfs_node_name(int handle)

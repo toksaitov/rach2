@@ -5,17 +5,18 @@
  * host-deps: rach2/sys/proc/child_signal.c rach2/sys/proc/siginfo.c
  * host-deps: tests/host/compat/proc_children_host.c
  *
- * A register-set request holds the stop across its iovec and payload
- * copies. During either copy a sibling request cannot resume the tracee,
- * and a pending SIGKILL cannot wake it before the hold ends. `schedule`
- * records and ends a stop, so the status and siginfo of a single step over a
- * system call can be checked without a guest; the guest test ptracemusl
- * checks the system call's result and the next instruction as well. The
- * namespace stubs translate an id by adding a different amount for the
- * tracer and the tracee, so that a siginfo shows whose view it was given in.
- * A detach of a thread that ended while traced frees its record, once and
- * after the list lock is let go, and a detach of a process that has ended
- * whole tells its parent, unless the parent is the tracer.
+ * A register-set request holds the stop across its iovec and payload copies.
+ * During either copy a sibling request cannot resume the tracee, and a pending
+ * SIGKILL cannot wake it before the hold ends. `schedule` records and ends a
+ * stop, so the status and siginfo of a single step over a system call can be
+ * checked without a guest; the guest test ptracemusl checks the system call's
+ * result and the next instruction as well. Where a stop ends, the thread looks
+ * for the signals sent during it. The namespace stubs translate an id by adding
+ * a different amount for the tracer and the tracee, so that a siginfo shows
+ * whose view it was given in. A detach of a thread that ended while traced
+ * frees its record, once and after the list lock is let go, and a detach of a
+ * process that has ended whole tells its parent, unless the parent is the
+ * tracer.
  */
 #include "proc/ptrace.c"
 

@@ -189,7 +189,7 @@ static int failures, masked, saves;
 static int audio_copy_fails, audio_writes;
 static int completion, immediate, waits;
 static uint32_t completion_error; /* the pending error the handshake's end records */
-static int judged_masked, big_lock, blocked_masked, sleeps, cut_short;
+static int judged_blocked, judged_locked, big_lock, blocked_masked, sleeps, cut_short;
 static uint64_t blocked_until;
 static int post_at_block, wake_at_deadline, tick_signals, wake_unacted;
 static int state_at_unmask = -1, unblocked_unmasks;
@@ -306,25 +306,26 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
     return current_proc->wakeup_fired;
 }
 
-/** Set the real-time timer as the kernel does, but start none, which
- * process_timer_hosttest checks. */
-void proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval)
-{
-    uint64_t now = (uint64_t)rtc_monotonic_ns();
-    uint64_t top = 0x7FFFFFFFFFFFFFFFull;
-
-    p->alarm_end = ns == 0 ? 0 : ns > top - now ? top : now + ns;
-    p->alarm_interval = ns != 0 ? interval : 0;
-    p->alarm_due = 0;
-}
-
-/** Read the real-time timer, one microsecond from its time to its mark. */
-uint64_t proc_alarm_read_ns(const process_t *p, uint64_t *interval)
+/** Read the real-time timer, one microsecond from its time to its signal. */
+uint64_t proc_alarm_read_ns(process_t *p, uint64_t *interval)
 {
     uint64_t now = (uint64_t)rtc_monotonic_ns();
 
     *interval = p->alarm_interval;
-    return p->alarm_due || p->alarm_end == 0 ? 0 : p->alarm_end > now ? p->alarm_end - now : 1000;
+    return p->alarm_end == 0 ? 0 : p->alarm_end > now ? p->alarm_end - now : 1000;
+}
+
+/** Read the real-time timer and set it as the kernel does, but start none,
+ * which process_timer_hosttest checks. */
+uint64_t proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval, uint64_t *was)
+{
+    uint64_t now = (uint64_t)rtc_monotonic_ns();
+    uint64_t top = 0x7FFFFFFFFFFFFFFFull;
+    uint64_t left = proc_alarm_read_ns(p, was);
+
+    p->alarm_end = ns == 0 ? 0 : ns > top - now ? top : now + ns;
+    p->alarm_interval = ns != 0 ? interval : 0;
+    return left;
 }
 
 /**
@@ -942,16 +943,21 @@ static int ignored;
 /**
  * Judge the thread's signal-work flag, which a post sets with a signal the
  * sleep acts on, or with one it ignores (`ignored`), which is dropped and the
- * flag cleared. The sleep asks only when the flag is set, under the big lock
- * and, since it may wait for that lock, with the mask of its first question
- * lifted. With `signal_moves_ns`, a question that finds a signal moves the
- * clock on by that much, once.
+ * flag cleared; a clear flag is no signal. The sleep asks with interrupts
+ * masked and the thread blocked, which `judged_blocked` keeps of the first
+ * question that finds the flag set, and without the big lock but on a CPU
+ * clock, whose readings hold it, which `judged_locked` keeps. With
+ * `signal_moves_ns`, a question that finds a signal moves the clock on by that
+ * much, once.
  */
 int signal_pending(void)
 {
-    CHECK(big_lock > 0, "a signal is judged under the big lock");
-    if (judged_masked < 0) {
-        judged_masked = masked;
+    if (!proc.sig_woken) {
+        return 0;
+    }
+    if (judged_blocked < 0) {
+        judged_blocked = masked && proc.state == PROC_BLOCKED;
+        judged_locked = big_lock > 0;
     }
     if (ignored) {
         ignored = 0;
@@ -1250,12 +1256,12 @@ static void sleeps_masked(void)
 
     ask_sleep(&p, 0, TICKS_NS(3));
     model_at(1000);
-    judged_masked = blocked_masked = -1;
+    judged_blocked = blocked_masked = -1;
     state_at_unmask = -1;
     CHECK(sleep_call(&p) == 0 && kernel_ticks == 1003,
           "a sleep with no signal runs to its deadline");
     CHECK(blocked_until == 1003, "a sleep of three ticks from tick 1000 blocks until 1003");
-    CHECK(judged_masked == -1, "and takes no big lock to judge a signal");
+    CHECK(judged_blocked == -1, "and finds no signal to judge");
     CHECK(blocked_masked == 0, "the yield runs with the mask lifted");
     CHECK(sleeps > 0 && unblocked_unmasks == 0,
           "and the mask is lifted with the sleeper already blocked");
@@ -1268,7 +1274,8 @@ static void sleeps_masked(void)
     model_at(2000);
     proc.sig_woken = 1;
     CHECK(sleep_call(&p) == -EINTR, "a signal already there ends the sleep at once");
-    CHECK(judged_masked == 0, "the signal is judged with the mask lifted");
+    CHECK(judged_blocked == 1 && !judged_locked,
+          "the signal is judged masked, without the big lock, the sleeper blocked already");
     CHECK(sleeps == 0, "with no yield");
     CHECK(cut_short == 1, "and the count of sleeps a signal cut short rises");
     rem = remainder();
@@ -1701,7 +1708,7 @@ static void timer_first_expiry(void)
     timer_at(1003);
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == 1,
-          "an expiry not yet collected reads as one microsecond");
+          "an expiry whose signal is not sent yet reads as one microsecond");
     CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_end == 0, "a value of zero disarms the timer");
 
     timer_at(1200);
@@ -1761,12 +1768,11 @@ static void timer_first_expiry(void)
  * `itimer_get_remtime` reads its stopped timer (kernel/time/itimer.c:29-45).
  *
  * A timer of 1 s, then every half second, set at tick 3000 is due at
- * 3000 + TICK_HZ. While its SIGALRM is marked (`alarm_due`) and its time still
- * stands, getitimer reads a value of 0 with the interval, and alarm returns 0.
- * Once the post has stopped it, its time 0 and its interval kept until the
- * SIGALRM is taken, getitimer reads the same.
+ * 3000 + TICK_HZ. Once its function has sent SIGALRM and stopped it, its time 0
+ * and its interval kept until the SIGALRM is taken, getitimer reads a value of
+ * 0 with the interval, and alarm returns 0.
  */
-static void timer_marked(void)
+static void timer_sent(void)
 {
     struct kernel_itimerval cur;
 
@@ -1774,22 +1780,13 @@ static void timer_marked(void)
     CHECK(set_timer(1, 0, 0, 500000) == 0 && proc.alarm_end == 3000ull * TICK_NS + 1000000000u,
           "set a timer of 1 s, then every 0.5 s, at tick 3000");
     timer_at(3000u + TICK_HZ + 1u);
-    proc.alarm_due = 1;
-    cur = read_timer();
-    CHECK(cur.value_sec == 0 && cur.value_usec == 0 && cur.interval_sec == 0 &&
-              cur.interval_usec == 500000,
-          "with its SIGALRM marked, getitimer reads no time left and the interval");
-    CHECK(call_alarm(0) == 0, "and alarm returns 0");
-    proc.alarm_due = 0;
-
-    CHECK(set_timer(1, 0, 0, 500000) == 0, "set the timer again");
     proc.alarm_end = 0;
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == 0 && cur.interval_sec == 0 &&
               cur.interval_usec == 500000,
-          "stopped at its SIGALRM's post, getitimer reads no time left and the interval");
-    CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_interval == 0,
-          "and a value of zero clears the interval");
+          "stopped as its SIGALRM is sent, getitimer reads no time left and the interval");
+    CHECK(call_alarm(0) == 0 && proc.alarm_interval == 0,
+          "and alarm returns 0 and clears the interval");
 }
 
 /**
@@ -2673,8 +2670,8 @@ int bkl_try_enter(void)
     return 0;
 }
 
-/** The big lock, which a CPU clock's reading (`clock_get`) and the judgement
- * of a sleeper's signal (`signal_pending`) take: one thread. */
+/** The big lock, which a CPU clock's reading (`clock_get`) takes: one
+ * thread. */
 void bkl_enter(void)
 {
     big_lock++;
@@ -2712,7 +2709,7 @@ int main(int argc, char **argv)
     sleep_between();
     sleep_expired_at_signal();
     timer_first_expiry();
-    timer_marked();
+    timer_sent();
     stream_sendmsg();
     raw_shutdown();
     audio_rows();
