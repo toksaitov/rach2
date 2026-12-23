@@ -1241,6 +1241,19 @@ static void bkl_rows(void)
           "a wake takes its bucket without the big lock");
 }
 
+/** No process here runs another program. */
+int proc_exec_read_lock(const struct process *t)
+{
+    (void)t;
+    return 0;
+}
+
+/** Nothing was taken. */
+void proc_exec_read_unlock(const struct process *t)
+{
+    (void)t;
+}
+
 /** Run the rows; 0 when every check passed, 1 otherwise. */
 int main(void)
 {

@@ -1952,6 +1952,27 @@ void vfs_unpin(struct vfs_mount *mnt, void *token)
     }
 }
 
+/** One thread runs here, so a sleeping lock is always free. */
+void rwsem_init_key(struct rwsem *s, const char *name, const struct lockdep_key *key)
+{
+    (void)s;
+    (void)name;
+    (void)key;
+}
+
+/** Free, as every lock here. */
+int down_read_killable(struct rwsem *s)
+{
+    (void)s;
+    return 0;
+}
+
+/** Nothing was taken. */
+void up_read(struct rwsem *s)
+{
+    (void)s;
+}
+
 /**
  * Run the rows of the functions above, then those of the description lock
  * and the namespace lock on one description:
