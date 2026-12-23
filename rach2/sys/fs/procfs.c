@@ -2828,7 +2828,9 @@ static int maps_names_fill(const process_t *p, struct maps_names *mn)
  * names were made. */
 static int procfs_maps_names(const process_t *p, struct maps_names *mn)
 {
-    return proc_pid_gone(p) ? -ENOENT : procfs_may_read_mem(p) ? 0 : -EACCES;
+    int rc = maps_names_fill(p, mn);
+
+    return rc == 0 && proc_pid_gone(p) ? -ENOENT : rc;
 }
 
 /** Free the names of `mn` and drop its references to the files and its
