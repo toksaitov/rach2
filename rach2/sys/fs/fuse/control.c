@@ -355,7 +355,7 @@ int fuse_control_register(void)
 {
     static struct vfs_ops ops;
     static const struct vfs_type type = {"fusectl", ctl_mount,       &ops, 1, 1, 0, 0, 0, 0,
-                                         0,         VFS_DIRECT_NONE, 0};
+                                         0,         VFS_DIRECT_NONE, 0,    0};
     int sys = sysfs_anchor(SYSFS_ROOT, 0);
     int fs = sys > 0 ? sysfs_node_child(sys, "fs", 2) : sys;
     int fuse;

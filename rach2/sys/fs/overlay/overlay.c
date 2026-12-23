@@ -814,8 +814,8 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 
 static struct vfs_ops ovl_ops;
 
-const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        1,   1, 0, 0, 0,
-                                          0,         0,         VFS_DIRECT_NONE, NULL};
+const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        1,    1, 0, 0, 0,
+                                          0,         0,         VFS_DIRECT_NONE, NULL, 0};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {

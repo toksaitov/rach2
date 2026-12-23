@@ -5350,4 +5350,4 @@ static const struct vfs_ops ext2_ops = {
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,
-                                       1,      1,          VFS_DIRECT_SECTOR, 0};
+                                       1,      1,          VFS_DIRECT_SECTOR, 0, 1};

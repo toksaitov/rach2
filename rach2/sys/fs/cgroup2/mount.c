@@ -538,8 +538,8 @@ static int cg2_option(const char *key, const char *value)
     return !value && cg2_options(key) > 0 ? 0 : -EINVAL;
 }
 
-static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,  0, 1, 0, 0, 0, 0,
-                                         0,         VFS_DIRECT_NONE, cg2_option};
+static const struct vfs_type cg2_type = {"cgroup2", cg2_mount,       &cg2_ops,   0, 1, 0, 0, 0, 0,
+                                         0,         VFS_DIRECT_NONE, cg2_option, 0};
 
 /** Notify on each independently mounted view of the changed events inode. */
 static void population_changed(struct cgroup *group)
