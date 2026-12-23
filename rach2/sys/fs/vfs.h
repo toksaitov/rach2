@@ -1569,13 +1569,12 @@ void vfs_fs_root_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node);
 void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
 
 /** Keep `name`, a text of `vfs_text_copy` that is the record's from here on,
- * as the path the root of `p` had at its chroot, for the link of /proc to
+ * as the path the root in `fs` had at its chroot, for the link of /proc to
  * show once the directory is removed and no file system can name it
  * (`procfs_readlink_dir`). NULL keeps none, and so does a change of the root
  * (`vfs_root_set`). Under the big lock and, for a reader without it
  * (`proc_root_name_of`), the lock of the `fs_struct`; it does not sleep. */
-void vfs_root_name(struct process *p, const char *name);
-struct fs_struct;
+void vfs_root_name(struct fs_struct *fs, const char *name);
 /** Give `p` the root of the record `from`, its parent's at a fork, with the
  * name kept of it. */
 void vfs_root_copy(struct process *p, const struct fs_struct *from);
@@ -1583,9 +1582,10 @@ void vfs_root_copy(struct process *p, const struct fs_struct *from);
  * own on the working directory and the root of `from`, and a copy of the name
  * kept of that root. */
 void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from);
-/** Let go of the working directory's and the root's holds of `fs`, whose
- * last holder has let it go, so that no record leads to it. May sleep, and
- * takes the big lock where a type or a detached mount needs it. */
+/** Let go of the working directory's and the root's holds of `fs`, and of the
+ * root's name, when its last holder has let it go, so that no record leads to
+ * it. May sleep, and takes the big lock where a type or a detached mount needs
+ * it. */
 void vfs_dirs_put(struct fs_struct *fs);
 
 /**

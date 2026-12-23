@@ -49,13 +49,71 @@ static void bkl_timer_start_next(struct bkl_timer *t)
 
 void bkl_timer_work(struct bkl_timer *t)
 {
-    t->tries = 0;
     t->due = 0;
     t->soon = 0;
     t->running = 1;
     t->run();
     t->running = 0;
     bkl_timer_start_next(t);
+}
+
+/** Give `t` to the thread, once however often it is given: whether threads
+ * run. Interrupts are off. */
+static int late_put(struct bkl_timer *t)
+{
+    if (!late_queue || !work_threads_run()) {
+        return 0;
+    }
+    spin_lock(&late_lock);
+    if (!t->late) {
+        t->late = 1;
+        t->late_next = late_first;
+        late_first = t;
+    }
+    spin_unlock(&late_lock);
+    (void)work_queue(late_queue, &late_work);
+    return 1;
+}
+
+/** Take a timer off the list, or NULL. One given again from now on is back on
+ * it, and its work runs once more. */
+static struct bkl_timer *late_take(void)
+{
+    uint32_t flags = spin_lock_irqsave(&late_lock);
+    struct bkl_timer *t = late_first;
+
+    if (t) {
+        late_first = t->late_next;
+        t->late = 0;
+    }
+    spin_unlock_irqrestore(&late_lock, flags);
+    return t;
+}
+
+/** The thread's work: run the timers on the list, each in a hold of its own.
+ * One that somebody started again meanwhile may have run, and then runs
+ * early, which its work expects. */
+static void late_run(struct work *work)
+{
+    struct bkl_timer *t;
+    uint64_t start;
+
+    (void)work;
+    while ((t = late_take()) != NULL) {
+        bkl_enter_open();
+        start = arch_cycles();
+        bkl_timer_work(t);
+        bkl_exit();
+        (void)bkl_tick_charge(t->row, start);
+        arch_irq_enable();
+    }
+}
+
+void bkl_timer_thread_make(void)
+{
+    if (!late_queue) {
+        late_queue = workq_create("kbkltimer", WORKQ_ORDERED | WORKQ_HIGH);
+    }
 }
 
 void bkl_timer_event(struct hrtimer *timer)
@@ -75,6 +133,7 @@ void bkl_timer_event(struct hrtimer *timer)
         }
         bkl_enter();
     }
+    t->tries = 0;
     bkl_timer_work(t);
     bkl_exit();
     (void)bkl_tick_charge(t->row, start);

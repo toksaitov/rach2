@@ -1596,9 +1596,8 @@ static int32_t netlink_addr_to_user(const uint8_t *nl, uintptr_t sa_ptr, uintptr
 }
 
 /** The SIGPIPE of a stream send that failed with EPIPE: SI_USER, from the
- * sender, to its thread, as Linux's sk_stream_error raises it. The signal state
- * is the big lock's, which the caller need not have; it does not have the
- * socket. */
+ * sender, to its thread, as Linux's sk_stream_error raises it. The caller
+ * need not have the big lock, and does not have the socket. */
 static void stream_sigpipe(void)
 {
     struct k_siginfo info;
@@ -1606,10 +1605,8 @@ static void stream_sigpipe(void)
     k_memset(&info, 0, sizeof(info));
     info.code = SI_USER;
     info.pid = current_proc->tgid;
-    info.uid = current_proc->ruid;
-    bkl_enter();
+    info.uid = current_proc->cred->ruid;
     signal_post_thread(current_proc, SIGPIPE, &info);
-    bkl_exit();
 }
 
 /** A socket's family never changes. */

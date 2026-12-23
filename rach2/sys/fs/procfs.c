@@ -1611,8 +1611,10 @@ int procfs_open_ns(int pid, int kind, int flags)
 
 /** The path of the root of `p`, which the caller holds, from the root of the
  * mount table, into the `cap` bytes at `out`: 0, -ENOENT for a process with
- * no root any more, or the error of the mount or of the path. May sleep. */
-static int root_path_of(const process_t *p, char *out, uint32_t cap)
+ * no root any more, or the error of the mount or of the path. With `gone`, a
+ * root that was removed has the path it had at its chroot, and `*gone` says
+ * so. May sleep. */
+static int root_path_of(const process_t *p, char *out, uint32_t cap, int *gone)
 {
     struct vfs_ref root;
     int rc = proc_dir_hold(p, 1, &root);
@@ -1623,12 +1625,37 @@ static int root_path_of(const process_t *p, char *out, uint32_t cap)
     }
     rc = vfs_enter(root.mnt);
     if (rc == 0) {
-        vfs_ns_lock(root.mnt);
-        rc = vfs_node_path(root.mnt, root.node, out, cap);
-        vfs_ns_unlock(root.mnt);
+        if (gone) {
+            *gone = vfs_dir_removed(root.mnt, root.node);
+        }
+        if (!gone || !*gone || proc_root_name_of(p, out, cap) != 0) {
+            vfs_ns_lock(root.mnt);
+            rc = vfs_node_path(root.mnt, root.node, out, cap);
+            vfs_ns_unlock(root.mnt);
+        }
         vfs_leave(root.mnt);
     }
     vfs_desc_close(root.mnt, root.node, NULL);
+    return rc;
+}
+
+/** The path of the working directory of `p`, which the caller holds, into
+ * `buf`, with " (deleted)" after that of a directory that was removed: its
+ * length, or -ENOENT for a process with none any more. May sleep. */
+static int cwd_path_of(const process_t *p, char *buf, int cap)
+{
+    struct vfs_ref cwd;
+    int rc = proc_dir_hold(p, 0, &cwd), gone;
+
+    if (rc != 0) {
+        return rc;
+    }
+    rc = proc_cwd_of(p, buf, cap);
+    if (cwd.mnt) {
+        gone = vfs_dir_removed(cwd.mnt, cwd.node);
+        vfs_desc_close(cwd.mnt, cwd.node, NULL);
+        rc = rc >= 0 && gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+    }
     return rc;
 }
 
@@ -1646,9 +1673,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
         return -EACCES;
     }
     if (!root) {
-        rc = proc_cwd_of(p, buf, cap);
-        gone = rc >= 0 && dir.mnt && vfs_dir_removed(dir.mnt, dir.node);
-        return gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
+        return cwd_path_of(p, buf, cap);
     }
     if (!dir.mnt) {
         return exe_put(buf, cap, 0, "/");
@@ -1657,7 +1682,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (!path) {
         return -ENOMEM;
     }
-    rc = root_path_of(p, path, VFS_PATH_MAX);
+    rc = root_path_of(p, path, VFS_PATH_MAX, &gone);
     if (rc == 0) {
         exe_relative(path);
         rc = exe_put(buf, cap, 0, path);
@@ -5800,7 +5825,7 @@ static char *mount_root_path(const process_t *p)
         k_strncpy(prefix, root.mnt->covered_path, VFS_COVERED_PATH_MAX);
         rc = 0;
     } else {
-        rc = root_path_of(p, prefix, VFS_COVERED_PATH_MAX);
+        rc = root_path_of(p, prefix, VFS_COVERED_PATH_MAX, NULL);
     }
     if (rc != 0 || (prefix[0] == '/' && prefix[1] == '\0')) {
         prefix[0] = '\0';

@@ -140,13 +140,13 @@ void dcache_init(uint32_t heap_pages)
 
 /** Whether `mnt` keeps its names in the cache: a type that sets
  * `name_cache` and whose `hold` and `hold_unless_gone` keep a node, with
- * `put_unless_last` and `getattr`. */
+ * `put_unless_last`. */
 static int cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_ops *ops = mnt->type->ops;
 
     return mnt->type->name_cache && ops->lookup && ops->hold && ops->hold_unless_gone && ops->put &&
-           ops->put_unless_last && ops->getattr;
+           ops->put_unless_last;
 }
 
 /** Whether `name` is "." or "..", which the cache never keeps: the first
@@ -700,15 +700,6 @@ static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, v
     return rc;
 }
 
-/** Whether the directory `dir` of `mnt` has been removed and no name is left
- * for it, so that none will come to be in it either. */
-static int dir_gone(struct vfs_mount *mnt, void *dir)
-{
-    struct vfs_stat st;
-
-    return mnt->type->ops->getattr(mnt, dir, &st) == 0 && st.nlink == 0;
-}
-
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
     const struct vfs_ops *ops = mnt->type->ops;
@@ -737,7 +728,7 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
     note_take(&note, dir, &key);
     spin_unlock_irqrestore(&dcache_lock, flags);
     rc = ops->lookup(mnt, dir, name, node);
-    if (rc == 0 || (rc == -ENOENT && !dir_gone(mnt, dir))) {
+    if (rc == 0 || rc == -ENOENT) {
         keep(mnt, dir, &key, rc == 0 ? *node : 0, &note);
     }
     return rc;

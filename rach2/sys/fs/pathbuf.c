@@ -434,6 +434,24 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
     return fs ? 0 : -ENOENT;
 }
 
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+    int rc = -ENOENT;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        if (fs->root_name && k_strlen(fs->root_name) < cap) {
+            k_memcpy(buf, fs->root_name, k_strlen(fs->root_name) + 1);
+            rc = 0;
+        }
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return rc;
+}
+
 int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
 {
     uint32_t flags = task_lock(p);

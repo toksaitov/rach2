@@ -227,6 +227,6 @@ void net_timer_event(struct hrtimer *timer);
  * charged to `row` of `bkl/tick`: a `struct bkl_timer` (../bkltimer.h) whose
  * lock is `net_lock` in place of the big lock, so that its starts, but
  * `bkl_timer_at` and the others of any context, are made inside one. */
-#define NET_TIMER_INIT(run, row) {HRTIMER_INIT(net_timer_event), (run), (row), 0, 0, 0, 0}
+#define NET_TIMER_INIT(run, row) {HRTIMER_INIT(net_timer_event), (run), (row), 0, 0, 0, 0, 0, 0}
 
 #endif /* _NET_H_ */

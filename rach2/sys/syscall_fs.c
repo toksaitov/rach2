@@ -2244,11 +2244,13 @@ static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 /**
  * The big lock for readv or writev of the descriptor `e`, held for the call
  * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a socket
- * `fd_net_unlocked` admits, whose operations run without it, as read and write
- * of one do, and taken for every other descriptor, whose vector paths still
- * need it. Returns whether it was taken, for `file_ops_unlock`.
+ * `fd_net_unlocked` admits, whose operations run without it, or for an end of
+ * a pseudo-terminal whose mode has the bit `free`, FD_MODE_READ_FREE or
+ * FD_MODE_WRITE_FREE (`rw_call_lock`), as read and write of one do, and taken
+ * for every other descriptor, whose vector paths still need it. Returns
+ * whether it was taken, for `file_ops_unlock`.
  */
-static int vec_call_lock(const fd_entry_t *e)
+static int vec_call_lock(fd_entry_t *e, uint32_t free)
 {
     if (fd_net_unlocked(e)) {
         return 0;
@@ -2271,7 +2273,7 @@ static int vec_call_lock(const fd_entry_t *e)
 long sys_writev(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = file_vfs_writes_unlocked(e) ? 0 : vec_call_lock(e);
+    int big = file_vfs_writes_unlocked(e) ? 0 : vec_call_lock(e, FD_MODE_WRITE_FREE);
     long rc = writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -4173,12 +4175,11 @@ static void dup_fill(fd_entry_t *dst, const fd_entry_t *src, int cloexec)
     }
 }
 
-/** Whether a duplicate of `src` needs the big lock: that of a socket, whose
- * reference count it guards, and of a file of the KRFFS root, whose holders
- * it counts. */
+/** Whether a duplicate of `src` needs the big lock: that of a file of the
+ * KRFFS root, whose holders it counts. */
 static int dup_big(const fd_entry_t *src)
 {
-    return src->type == FD_TYPE_SOCKET || src->node != NULL;
+    return src->node != NULL;
 }
 
 /* `proc_fd_share`'s flag for an O_PATH descriptor, above every O_ flag. */
@@ -8293,17 +8294,20 @@ int file_seek_unlocked(const fd_entry_t *e)
 }
 
 /** A stream of the network answers from the word its last change stored, and a
- * datagram, raw or packet socket from words of its own (`socket_poll`). */
+ * datagram, raw or packet socket from words of its own (`socket_poll`). What
+ * has no poll of its own and is neither a socket nor the console, a file or a
+ * directory above all, is always ready (`poll_fd`), and the answer reads
+ * nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
         return 0;
     }
-    if (!e->ops || !e->ops->poll) {
-        return fd_net_unlocked(e);
+    if (e->ops && e->ops->poll) {
+        return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
     }
     if (e->type == FD_TYPE_SOCKET) {
-        return e->sock && e->sock->type == SOCK_STREAM;
+        return fd_net_unlocked(e);
     }
     return e->type != FD_TYPE_CONSOLE;
 }
@@ -10846,7 +10850,7 @@ static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 long sys_readv(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
-    int big = vec_call_lock(e);
+    int big = vec_call_lock(e, FD_MODE_READ_FREE);
     long rc = readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
@@ -10941,7 +10945,7 @@ static int32_t dup_clear(int fd, const fd_entry_t *nw)
  * step (`dup_clear`), and a reference it took goes back when it is not.
  * The table's lock covers the publishing, and what the number had open is
  * released as close(2) releases it, so the call needs the big lock only
- * for a source whose count it guards (`dup_big`).
+ * for a file of the KRFFS root (`dup_big`).
  */
 static long dup_to(int oldfd, int newfd, int cloexec)
 {
@@ -11739,7 +11743,7 @@ static int32_t root_enter(const struct vfs_ref *ref, char *buf, const struct vfs
         (void)proc_cwd_set(current_proc, "/");
     }
     vfs_root_set(current_proc, ref->mnt, ref->node);
-    vfs_root_name(current_proc, name);
+    vfs_root_name(current_proc->fs, name);
     if (rc != 0) {
         vfs_cwd_set(current_proc, ref->mnt, ref->node);
     }
@@ -21308,9 +21312,8 @@ enum {
  * description, the record locks have their own (`fcntl_lock`), and
  * F_GETPIPE_SZ reads a word. The big lock is still taken for F_SETFL on a
  * file whose attributes need it, which `ofd_append_only` reads, for a
- * duplicate of a socket, whose reference count it guards, or of a file of
- * the KRFFS root, whose holders it counts, and for the seals and
- * F_SETPIPE_SZ, which charge and change what it guards.
+ * duplicate of a file of the KRFFS root, whose holders it counts, and for the
+ * seals and F_SETPIPE_SZ, which charge and change what it guards.
  */
 static int fcntl_big(const fd_entry_t *entry, int cmd)
 {

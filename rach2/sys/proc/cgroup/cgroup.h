@@ -93,20 +93,14 @@ void cgroup_change_end(void);
  * least as long as this group. */
 struct cgroup *cgroup_parent(const struct cgroup *group);
 
-/** Hold a group across operations that drop the big lock. The caller holds
- * the big lock, or has the group by a reference of another's that stays
- * meanwhile, as a connection has its listener's. Any context. */
+/** Take another reference to a group that the caller holds, or that a lock
+ * or a read section keeps with its last reference not gone. Any context. */
 void cgroup_get(struct cgroup *group);
 
 /** Drop a reference. The last one leaves the group to the hierarchy's
  * thread, which frees it, as Linux's css_release leaves it to work. Any
  * context, an interrupt among them, with or without the big lock. */
 void cgroup_put(struct cgroup *group);
-
-/** Drop a reference from any context, with the big lock or without it. The
- * group's state is freed in process context under that lock, so the
- * reference goes at the next cgroup_put of any group. */
-void cgroup_put_late(struct cgroup *group);
 
 /** Return nonzero if group is at or below ancestor. */
 int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group);

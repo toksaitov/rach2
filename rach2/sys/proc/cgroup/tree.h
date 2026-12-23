@@ -20,9 +20,27 @@ struct css_set {
     struct cgroup *group;
 };
 
-/* The big lock covers the tree and the number of live
- * threads. The scheduler lock also covers the membership pointers,
- * controller masks and CPU usage seen from the scheduler. */
+/*
+ * A group. Three locks keep the hierarchy, as in Linux
+ * (kernel/cgroup/cgroup.c:73-110), each taken inside the one before it:
+ *
+ * `cgroup_mutex` (`cgroup_lock`), which its holder may sleep with, is held by
+ * every change of the tree, of a name and of the controllers given to the
+ * children, with the big lock; a reader has either of the two.
+ * `cgroup_threadgroup_rwsem` is held to read by a fork from its admission to
+ * its success or failure (`group_can_fork`) and by a thread as it begins to end
+ * (`cgroup_change_begin`), and to write by a migration (`cgroup_attach_lock`),
+ * which so finds, moves and counts one set of threads.
+ * `css_set_lock` (`css_set_lock_take`), a spinlock, keeps which group each
+ * thread is in, the counts of threads and of groups below, the frozen state,
+ * a name for a reader without the others, and the list of groups whose
+ * events changed. The process list's lock is taken inside it.
+ *
+ * The scheduler reads a thread's group, the controllers and the CPU usage
+ * under its own lock, which a change of them takes too. `refs` is atomic. A
+ * group is freed a grace period of RCU after its last reference went, so that
+ * whoever finds one through a thread's record in a read section may read it.
+ */
 struct cgroup {
     struct css_set css;
     struct cgroup *parent;
@@ -31,15 +49,16 @@ struct cgroup {
     struct cgroup_node *nodes;
     uint64_t ino;
     uint64_t cpu_ns;
-    uint32_t refs;            /* Under a lock of its own, as the next two. */
-    uint32_t late;            /* References cgroup_put_late left to drop. */
-    struct cgroup *late_next; /* The next group with some. */
-    unsigned int threads;     /* Live threads directly in this group. */
-    unsigned int populated;   /* Live threads here and below. */
-    unsigned int descendants; /* Direct and indirect children. */
-    unsigned int dying;       /* Removed descendants still being held. */
-    unsigned int subtree;     /* Controllers distributed to the children. */
-    unsigned int frozen;      /* cgroup.events' frozen, which freezer.c sets. */
+    volatile unsigned int refs;  /* The holders, the tree among them. */
+    struct cgroup *dead_next;    /* The next group to free (`dead_lock`). */
+    struct cgroup *changed_next; /* The next group whose events changed. */
+    int changed;                 /* It is on that list, which holds it. */
+    unsigned int threads;        /* Live threads directly in this group. */
+    unsigned int populated;      /* Live threads here and below. */
+    unsigned int descendants;    /* Direct and indirect children. */
+    unsigned int dying;          /* Removed descendants still being held. */
+    unsigned int subtree;        /* Controllers distributed to the children. */
+    unsigned int frozen;         /* cgroup.events' frozen, which freezer.c sets. */
     int removed;
     void *psi; /* its pressure (mm/psi.c), NULL at the root, the machine's */
     void *states[CGROUP_CONTROLLERS];

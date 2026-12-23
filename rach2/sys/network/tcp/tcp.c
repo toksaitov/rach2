@@ -474,10 +474,9 @@ static uint32_t tcp_left(uint32_t due)
 /**
  * Draw the key for the initial sequence numbers from `krandom`, once.
  *
- * Called in system call context by `tcp_listen` and `tcp_connect`, since
- * `krandom` may not be called from an interrupt and a passive open chooses
- * its number in one; a passive open needs a listener, so the key is drawn
- * before its SYN can arrive. The caller holds `tcp_table_lock`.
+ * Called by `tcp_listen` and `tcp_connect`: a passive open, which chooses
+ * its number in an interrupt, needs a listener, so the key is drawn before
+ * its SYN can arrive. The caller holds `tcp_table_lock`.
  */
 static void tcp_isn_key(void)
 {

@@ -423,7 +423,7 @@ static void socket_end(struct socket *sock)
     sock_dgq_flush(&sock->rq);
     sock_dgq_flush(&sock->errq);
     if (sock->group) {
-        cgroup_put_late(sock->group); /* the tick may end a connection */
+        cgroup_put(sock->group);
         sock->group = NULL;
     }
     sock_filter_free(sock->filter);

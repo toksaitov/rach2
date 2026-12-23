@@ -11925,7 +11925,7 @@ void vfs_fs_root_set(struct fs_struct *fs, struct vfs_mount *mnt, void *node)
         vfs_mount_get(mnt);
     }
     if (!mnt || !was || node != was_node || mount_base(mnt) != mount_base(was)) {
-        vfs_root_name(p, NULL);
+        vfs_root_name(fs, NULL);
     }
     vfs_seq_begin_as(WALK_COUNTED);
     vfs_dirs_change(fs, 1);
@@ -11943,13 +11943,13 @@ void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node)
     vfs_fs_root_set(p->fs, mnt, node);
 }
 
-void vfs_root_copy(struct process *child, const struct process *parent)
+void vfs_root_name(struct fs_struct *fs, const char *name)
 {
-    uint32_t flags = spin_lock_irqsave(&p->fs->lock);
-    const char *was = p->fs->root_name;
+    uint32_t flags = spin_lock_irqsave(&fs->lock);
+    const char *was = fs->root_name;
 
-    p->fs->root_name = name;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
+    fs->root_name = name;
+    spin_unlock_irqrestore(&fs->lock, flags);
     vfs_text_free(was);
 }
 
@@ -11958,7 +11958,7 @@ void vfs_root_copy(struct process *p, const struct fs_struct *from)
     const char *name = from->root_name ? vfs_text_copy(from->root_name) : NULL;
 
     vfs_root_set(p, from->root_mnt, from->root_node);
-    vfs_root_name(p, name);
+    vfs_root_name(p->fs, name);
 }
 
 /** Take one more hold on the directory `node` of `mnt`, for another

@@ -225,7 +225,6 @@ void syscall_loop_drain(void)
     CHECK(closed && !cwd_released && child.state != PROC_ZOMBIE,
           "the ring is delivered after the files close and before death is published");
     loop_drained++;
-    return 1;
 }
 
 static int listed;      /* the list lock is held to write */

@@ -487,9 +487,8 @@ static void timer_clock_try(int late)
 /**
  * The services that want the big lock now, as their rows in `bkl/tick`: the
  * ATA drives while a transfer waits, which a lost interrupt would leave
- * waiting, the log while records are kept for a holder of the lock, and USB
- * while a controller runs, since only a holder may ask whether its pump has
- * work (`usb_idle_ticks`). Takes no lock.
+ * waiting, and the log while records are kept for a holder of the lock. Takes
+ * no lock.
  */
 static uint32_t timer_locked_rows(void)
 {

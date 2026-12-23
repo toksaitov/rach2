@@ -3389,6 +3389,9 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (file_ioctl_unlocked(entry)) {
         return ioctl_unlocked(entry, request, arg);
     }
+    if (fs_ioctl_none(entry, request)) {
+        return -ENOTTY;
+    }
     if (fd_net_unlocked(entry)) {
         int handled;
 
@@ -4152,8 +4155,8 @@ static void syscall_clock_unlock(void)
  * and signalfd nothing more, pipe on the list of pipes and inotify_init on
  * that of the instances under the list's lock, which inotify_rm_watch takes
  * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
- * dup2 and dup3 take the big lock themselves for a source whose count it
- * guards (`dup_big`). A program's threads make hundreds of these calls as
+ * dup2 and dup3 take the big lock themselves for a file of the KRFFS root
+ * (`dup_big`). A program's threads make hundreds of these calls as
  * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)
@@ -4441,11 +4444,11 @@ static void _syscall_handler(isr_params_t *params)
  * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
- * and readv and writev for a pipe end or Unix socket (`vec_call_lock`), and
- * each of them but close for a stream, datagram, raw or packet socket of the
- * network (`fd_net_unlocked`), or for a file or directory of a type that sets
- * `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such a directory,
- * fstatat,
+ * and readv and writev for a pipe end, a Unix socket or an end of a
+ * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
+ * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
+ * file or directory of a type that sets `reads_unlocked`
+ * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
  * fstat admits (`stat_at_unlocked`), and
  * open and openat make a read-only descriptor of such a file

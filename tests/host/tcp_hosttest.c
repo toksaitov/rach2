@@ -1564,6 +1564,7 @@ static void time_wait_reuse_rows(void)
     CHECK("from 65537 past the old connection's last sequence number",
           read32be(segs[0].data + 4) == old_nxt + 65537u &&
               read32be(segs[0].data + 8) == peer_seq + 100001u);
+    tcb_put(conn);
 
     reset_all();
     sock_pooled = 0;
@@ -1810,9 +1811,11 @@ static void timer_owed_rows(void)
     CHECK("the acknowledgement of the FIN is refused",
           conn->state == TCP_TIME_WAIT && conn->ack_owed && n_segs == 0);
     tcp_close(&sock);
-    CHECK("and the block joins the TIME_WAIT run", tw_first == conn && !conn->timed);
+    CHECK("and the block joins the TIME_WAIT run", tw_first == conn && conn->tw_listed);
+    CHECK("and waits for the next tick too", conn->timed);
     (void)passes_for(1);
-    CHECK("the next tick sends it", n_segs == 1 && last_flags() == F_ACK && !conn->ack_owed);
+    CHECK("which sends it", n_segs == 1 && last_flags() == F_ACK && !conn->ack_owed &&
+                                !conn->timed && tw_first == conn);
 
     reset_all();
     conn = open_conn(&sock, 146, &peer_seq, &lport);
