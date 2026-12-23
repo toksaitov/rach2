@@ -388,9 +388,10 @@ static void mm_end_files(struct mm *mm)
  * lock but for the ranges of drivers and the files. The directory goes with
  * the regions' lock held to write, which waits for a take of reclaim
  * (`rmap_unmap_as`), the one that may still have found the space, by its
- * record in the reverse map. After that nothing reaches the tables, and what
- * they give back, frames, records of the reverse map, swap slots and the
- * counts of huge pages, each has its own lock, as have the counts of the
+ * record in the reverse map; the counts of the pages are cleared after it,
+ * since such a take counts its page. After that nothing reaches the tables,
+ * and what they give back, frames, records of the reverse map, swap slots and
+ * the counts of huge pages, each has its own lock, as have the counts of the
  * files and the policies the regions name. A victim of the choice for want of
  * memory stays on its list until its pages are back, since the walk gives way
  * and the thread that makes it may be any user's, of any memory group.
@@ -406,10 +407,10 @@ static void mm_end(struct mm *mm)
     mmn_release(mm);
     arch_mm_release(mm);
     smp_space_release(dir);
-    rss_clear(mm);
     depth = bkl_pause();
     mmap_write_lock(mm);
     dir_forget(mm);
+    rss_clear(mm);
     mm->dir = NULL;
     mm->space_root = 0;
     mmap_unlock(mm);
