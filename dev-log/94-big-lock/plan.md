@@ -256,6 +256,8 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 Unix sockets, which stand beside these, are done, d96456a39 on `later/unix-sockets`, joined with the seventh system 39723e030 and not installed; [unix-sockets.md](unix-sockets.md) has the figures. Their big lock was one list of all sockets under one lock: a datagram beside 1000 idle sockets takes 0.53 us in place of 6.6. The inode number and the walk of a path still take the big lock and go with `later/sockets` and `later/one-walk`.
 
+Done on `later/sockets` and `later/net-paths`, not installed: 1, 2, 3, the calls of 5, and of 8 the wired cards, virtio, the loopback and the network's timers. A packet arrives and leaves under `net_lock` alone, a spinlock now, one processor at a time. [sockets.md](sockets.md) has the figures and what is left: 4, 6, 7, the wireless stack, and the splitting of `net_lock`, which pays only once a packet meets no lock that all processors share.
+
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 
 1. USB: a mutex for each device, a step in the thread alone with interrupts on. Done, 8d116a65b on `later/usb-lock`, on master 12771561b and not installed; [usb.md](usb.md) has the figures. The step left the tick before the mutexes came, since an interrupt cannot take one. In six pulls of a stick in use, stretches of more than 1 ms with interrupts off went from 92 to 250 down to 0 to 3, and an idle machine makes no pass where it made ten a second. The camera's driver (94-9.11) still takes the big lock. It is joined with the timers on `later/sixth`, 440242425 ([input.md](input.md)).
