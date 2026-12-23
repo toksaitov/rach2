@@ -80,8 +80,8 @@ void apic_hr_interrupt(isr_params_t *params);
 void apic_slice_interrupt(void);
 
 /** Serve the timers of this processor's tree in a local timer interrupt
- * (`timer_queue_pass`), before its other parts, and program the next. In
- * `apic_hr_interrupt`'s context. */
+ * (`timer_queue_pass`), before its other parts, and program the next, unless
+ * the timer is periodic. In `apic_hr_interrupt`'s context. */
 void apic_queue_interrupt(void);
 
 /** The shared tick and event vector, or zero before events are enabled. */

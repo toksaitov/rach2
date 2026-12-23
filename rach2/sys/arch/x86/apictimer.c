@@ -609,10 +609,18 @@ void apic_slice_interrupt(void)
     hr_program(&hr_cpu[arch_cpu_id()], rtc_monotonic_ns(), 0);
 }
 
+/** A periodic tick looks at the timers and leaves the device as it is: this
+ * would make it one-shot with no tick to count to, and at boot, before
+ * `apic_hr_init`, a time already past would then raise interrupt after
+ * interrupt. */
 void apic_queue_interrupt(void)
 {
+    struct hr_state *c = &hr_cpu[arch_cpu_id()];
+
     timer_queue_pass();
-    hr_program(&hr_cpu[arch_cpu_id()], rtc_monotonic_ns(), 0);
+    if (c->oneshot) {
+        hr_program(c, rtc_monotonic_ns(), 0);
+    }
 }
 
 /** Take the tick at `now` when it is due, or when the device, programmed for
