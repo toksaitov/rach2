@@ -232,6 +232,7 @@ static void chain_append(process_t **head, process_t *p, int index)
         return;
     }
     l->prev = key_link(*head, index)->prev;
+    k_barrier(); /* a walk under RCU finds the record whole */
     key_link(l->prev, index)->next = p;
     key_link(*head, index)->prev = p;
 }
@@ -250,7 +251,8 @@ static void key_insert(process_t *p, int index)
     }
 }
 
-/** Take `p` out of the chain at `head`, by its links of `index`. */
+/** Take `p` out of the chain at `head`, by its links of `index`. Its link to
+ * the next record stays, for a walk under RCU that stands on it. */
 static void chain_unlink(process_t **head, process_t *p, int index)
 {
     struct proc_link *l = key_link(p, index);
@@ -265,7 +267,6 @@ static void chain_unlink(process_t **head, process_t *p, int index)
     } else if (*head) {
         key_link(*head, index)->prev = l->prev;
     }
-    l->next = NULL;
     l->prev = NULL;
 }
 
@@ -316,13 +317,19 @@ static void key_hand(process_t *from, process_t *to)
     f->prev = NULL;
 }
 
+/** `proc_set_parent` for a caller that holds the list lock. */
+static void set_parent(process_t *p, uint32_t ppid)
+{
+    key_remove(p, KEY_PARENT);
+    p->parent_pid = ppid;
+    key_insert(p, KEY_PARENT);
+}
+
 void proc_set_parent(process_t *p, uint32_t ppid)
 {
     uint32_t flags = tasklist_write_lock();
 
-    key_remove(p, KEY_PARENT);
-    p->parent_pid = ppid;
-    key_insert(p, KEY_PARENT);
+    set_parent(p, ppid);
     tasklist_write_unlock(flags);
 }
 
@@ -346,6 +353,11 @@ process_t *proc_tracees(uint32_t tgid)
 {
     index_assert_held();
     return tgid != 0 && pid_capacity != 0 ? *key_head(tgid, KEY_TRACER) : NULL;
+}
+
+uint32_t proc_records(void)
+{
+    return *(volatile uint32_t *)&pid_records;
 }
 
 void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
@@ -455,7 +467,8 @@ static int pid_reserve(void)
     ppid_table = table + 3 * capacity;
     tracer_table = table + 4 * capacity;
     pid_capacity = capacity;
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         work_count[0]++;
         pid_insert(p);
         group_insert(p);
@@ -1657,11 +1670,13 @@ void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *s
 
     *user = tg->utime;
     *sys = tg->stime;
+    rcu_read_lock();
     tgroup_for_each(t, tg)
     {
         *user += t->utime;
         *sys += t->stime;
     }
+    rcu_read_unlock();
 }
 
 void tgroup_cpu_time(const struct tgroup *tg, uint64_t *user, uint64_t *sys)
@@ -1679,11 +1694,13 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
 
     *minor = tg->min_flt;
     *major = tg->maj_flt;
+    rcu_read_lock();
     tgroup_for_each(t, tg)
     {
         *minor += t->min_flt;
         *major += t->maj_flt;
     }
+    rcu_read_unlock();
 }
 
 void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *involuntary)
@@ -1693,11 +1710,13 @@ void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *
 
     *voluntary = tg->nvcsw;
     *involuntary = tg->nivcsw;
+    rcu_read_lock();
     tgroup_for_each(t, tg)
     {
         *voluntary += t->nvcsw;
         *involuntary += t->nivcsw;
     }
+    rcu_read_unlock();
 }
 
 void proc_thread_fold(process_t *t)
@@ -1821,6 +1840,26 @@ static process_t *proc_subreaper(uint32_t dead_pid)
     return NULL;
 }
 
+/** Give the process that `p` leads, a child of a process that ends, to
+ * `init`, every thread of it, and tell `init` of it when it has ended. The
+ * caller holds the list lock to write. */
+static void child_adopt(process_t *p, process_t *init)
+{
+    struct k_siginfo info;
+    process_t *t;
+
+    tgroup_for_each(t, p->tg)
+    {
+        set_parent(t, init->pid);
+    }
+    p->tg->no_child_signal = 0;
+    if (p->state == PROC_ZOMBIE && p->tg->live == 0) {
+        proc_child_info(p, init, &info);
+        signal_post_info(init, SIGCHLD, &info);
+        wq_wake_all(&init->tg->chld);
+    }
+}
+
 /**
  * A child left with a dead parent's pid would never be matched in `do_wait`,
  * and its frames, page directory and record would leak. Each child goes to
@@ -1835,54 +1874,45 @@ static process_t *proc_subreaper(uint32_t dead_pid)
  * child's or the ending process's own, is sent SIGHUP and SIGCONT
  * (`pgrp_orphan_signal`), as Linux 6.12.115's exit_notify sends them, for
  * each child from reparent_leader and then for its own group
- * (kernel/exit.c:687, 747).
+ * (kernel/exit.c:687, 747). The children are the chain of the index by
+ * parent, and the list lock is held to write throughout, as exit_notify
+ * holds `tasklist_lock`.
  */
 void reparent_children(uint32_t dead_pid)
 {
+    uint32_t reaper, flags = tasklist_write_lock();
     process_t *dead = get_process(dead_pid);
-    process_t *namespace_init = NULL;
-    process_t *subreaper = proc_subreaper(dead_pid);
-    process_t *p;
-    uint32_t reaper = dead != NULL ? ns_reaper(dead) : 0;
+    process_t *init = proc_subreaper(dead_pid);
+    process_t *p, *t, *next;
 
-    if (init_pid != 0 && dead_pid != init_pid) {
-        namespace_init = get_process(init_pid);
+    reaper = dead != NULL ? ns_reaper(dead) : 0;
+    if (init == NULL && reaper != 0 && reaper != dead_pid) {
+        init = get_process(reaper);
+    } else if (init == NULL && init_pid != 0 && dead_pid != init_pid) {
+        init = get_process(init_pid);
     }
-    if (reaper != 0 && reaper != dead_pid) {
-        namespace_init = get_process(reaper);
-    }
-    for (p = proc_list; p; p = p->next) {
-        process_t *init = namespace_init;
-
+    for (p = proc_children(dead_pid); p; p = next) {
+        next = p->ppid_link.next;
         if (p->parent_pid != dead_pid) {
             continue;
         }
-        if (subreaper != NULL) {
-            init = subreaper;
+        if (init != NULL) {
+            child_adopt(p, init);
+        }
+        tgroup_for_each(t, p->tg)
+        {
+            if (t->pdeath_signal != 0 && t->state != PROC_ZOMBIE) {
+                signal_post(t, (int)t->pdeath_signal);
+            }
         }
         if (init != NULL) {
-            proc_set_parent(p, init->pid);
-            if (p->pid == p->tgid) {
-                p->tg->no_child_signal = 0;
-            }
-            if (p->state == PROC_ZOMBIE && p->pid == p->tgid && p->tg->live == 0) {
-                struct k_siginfo info;
-
-                proc_child_info(p, init, &info);
-                signal_post_info(init, SIGCHLD, &info);
-                wq_wake_all(&init->tg->chld);
-            }
-        }
-        if (p->pdeath_signal != 0 && p->state != PROC_ZOMBIE) {
-            signal_post(p, (int)p->pdeath_signal);
-        }
-        if (init != NULL && p->pid == p->tgid) {
             pgrp_orphan_signal(p, dead, NULL);
         }
     }
     if (dead != NULL) {
         pgrp_orphan_signal(dead, get_process(dead->parent_pid), dead);
     }
+    tasklist_write_unlock(flags);
 }
 
 /**

@@ -71,6 +71,11 @@ int cgroup_path(struct cgroup *group, struct cgroup *root, char *buf, uint32_t c
 /** Return nonzero if the thread appears in a membership list. */
 int cgroup_live(const struct process *thread);
 
+/** The first live thread (`cgroup_live`) of the process of `p`, or NULL
+ * after its last exit. The caller holds the big lock or the list lock, which
+ * keeps the thread. */
+struct process *cgroup_live_thread(const struct process *p);
+
 /** Move all live threads in the target process. The caller checks access. */
 int cgroup_move(struct cgroup *to, struct process *thread);
 

@@ -726,6 +726,61 @@ struct mm *proc_get_mm(const struct process *p)
     return mm;
 }
 
+void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark)
+{
+    w->at = NULL;
+    w->mm = NULL;
+    w->member = member;
+    w->mark = mark;
+}
+
+struct mm *space_walk_next(struct space_walk *w)
+{
+    process_t *p, *was = w->at;
+    struct mm *mm = w->mm;
+    uint32_t list, flags, *mark;
+
+    w->mm = NULL;
+    mm_put(mm);
+    list = tasklist_read_lock();
+    p = was && was->state != PROC_UNUSED ? was->next : proc_list;
+    for (mm = NULL; p; p = p->next) {
+        flags = task_lock(p);
+        mm = p->mm;
+        mark = mm ? (uint32_t *)(void *)((char *)mm + w->member) : NULL;
+        if (mm && mm->dir && *mark != w->mark) {
+            *mark = w->mark;
+            mm_get(mm);
+        } else {
+            mm = NULL;
+        }
+        task_unlock(p, flags);
+        if (mm) {
+            proc_ref_get(p);
+            break;
+        }
+    }
+    tasklist_read_unlock(list);
+    if (was) {
+        proc_ref_put(was);
+    }
+    w->at = p;
+    w->mm = mm;
+    return mm;
+}
+
+void space_walk_end(struct space_walk *w)
+{
+    struct mm *mm = w->mm;
+
+    w->mm = NULL;
+    mm_put(mm);
+    if (w->at) {
+        proc_ref_put(w->at);
+    }
+    w->at = NULL;
+}
+
 struct mm *proc_hold_mm(const struct process *p)
 {
     uint32_t flags = task_lock(p);

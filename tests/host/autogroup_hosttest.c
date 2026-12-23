@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/lib/kctypes.c rach2/sys/tick.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The rows run threads on modeled processors whose clocks only the rows
@@ -131,7 +132,8 @@ static void setup(unsigned int ncpus)
 }
 
 /** Make thread `i` of thread group `g`, on processor `cpu`, nice `nice`,
- * linked on the process list; the first thread of a group leads it. */
+ * linked on the process list and its group's; the first thread of a group
+ * leads it. */
 static process_t *thread_new(int i, int g, int cpu, int nice)
 {
     process_t *p = &threads[i];
@@ -144,6 +146,8 @@ static process_t *thread_new(int i, int g, int cpu, int nice)
         groups[g].refs = 1;
     }
     groups[g].live++;
+    p->group_link.next = groups[g].threads;
+    groups[g].threads = p;
     p->state = PROC_READY;
     p->cpu = cpu;
     p->nice = nice;

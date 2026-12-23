@@ -64,18 +64,11 @@ void pgrp_orphan_signal(const process_t *member, const process_t *parent, const 
 {
     uint32_t pgid = member->pgid;
     uint64_t serial = member->pgrp_serial;
-    uint32_t flags;
-    int left;
 
-    if (!parent || pgrp_member(parent, pgid, serial) || parent->sid != member->sid) {
+    if (!parent || pgrp_member(parent, pgid, serial) || parent->sid != member->sid ||
+        !pgrp_orphaned(pgid, serial, ignored) || !pgrp_stopped(pgid, serial)) {
         return;
     }
-    flags = tasklist_read_lock();
-    left = pgrp_orphaned(pgid, serial, ignored) && pgrp_stopped(pgid, serial);
-    tasklist_read_unlock(flags);
-    if (!left) {
-        return;
-    }
-    tty_signal_group((int)pgid, serial, SIGHUP);
-    tty_signal_group((int)pgid, serial, SIGCONT);
+    tty_signal_group_locked((int)pgid, serial, SIGHUP);
+    tty_signal_group_locked((int)pgid, serial, SIGCONT);
 }
