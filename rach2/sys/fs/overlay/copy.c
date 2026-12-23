@@ -47,7 +47,9 @@ int ovl_link_real(const struct vfs_ref *dir, const char *name, void *node)
     file.mnt = dir->mnt;
     file.node = node;
     vfs_node_lock(dir);
+    sleep_lock_subclass(2); /* below its directory, as `vfs_child_lock` */
     vfs_node_lock(&file);
+    sleep_lock_subclass(0);
     rc = vfs_link(dir->mnt, dir->node, name, node);
     vfs_node_unlock(&file);
     vfs_node_unlock(dir);
@@ -125,19 +127,27 @@ int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const
     return rc;
 }
 
+int ovl_remove_real(const struct vfs_ref *dir, const char *name, int directory)
+{
+    struct vfs_ref child;
+    int rc;
+
+    vfs_node_lock(dir);
+    rc = vfs_child_lock(dir, name, &child);
+    if (!rc) {
+        rc = directory ? vfs_rmdir(dir->mnt, dir->node, name)
+                       : vfs_unlink_name(dir->mnt, dir->node, name, 0);
+    }
+    vfs_child_unlock(&child);
+    vfs_node_unlock(dir);
+    return rc;
+}
+
 /** Remove a temporary work entry and release its inode reference. */
 void ovl_unstage(struct ovl_fs *fs, const char *name, uint32_t mode, void *node)
 {
-    struct vfs_ref *work = &fs->work;
-
-    vfs_node_lock(work);
-    if ((mode & OVL_TYPE) == OVL_DIR) {
-        (void)vfs_rmdir(work->mnt, work->node, name);
-    } else {
-        (void)vfs_unlink_name(work->mnt, work->node, name, 0);
-    }
-    vfs_node_unlock(work);
-    ovl_put_real(work->mnt, node);
+    (void)ovl_remove_real(&fs->work, name, (mode & OVL_TYPE) == OVL_DIR);
+    ovl_put_real(fs->work.mnt, node);
 }
 
 /** Rename in the upper file system under its normal directory locks. */
@@ -242,7 +252,9 @@ static int copy_attr(const struct vfs_ref *lower, const struct vfs_ref *upper, c
     if (rc >= 0) {
         arg.size = (uint32_t)rc;
         arg.op = VFS_XATTR_SET;
+        vfs_node_lock(upper);
         rc = vfs_xattr(upper->mnt, upper->node, &arg);
+        vfs_node_unlock(upper);
     }
     kfree(arg.value);
     return rc;
@@ -277,7 +289,10 @@ static int copy_attrs(const struct vfs_ref *lower, const struct vfs_ref *upper)
     return rc;
 }
 
-/** Install the source metadata and sync the inode before publication. */
+/** Install the source metadata and sync the inode before publication. The
+ * lower inode's lock, which the read of an attribute takes, is never taken
+ * under the upper one's: both may be of one file system, which orders them
+ * for its own renames. */
 static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
                        const struct vfs_stat *st)
 {
@@ -289,13 +304,15 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
 
     vfs_node_lock(upper);
     rc = vfs_setattr(upper->mnt, upper->node, VFS_SET_UID | VFS_SET_GID, st);
+    vfs_node_unlock(upper);
     if (!rc) {
         rc = copy_attrs(lower, upper);
     }
     if (!rc) {
+        vfs_node_lock(upper);
         rc = vfs_setattr(upper->mnt, upper->node, what | (type == OVL_LINK ? 0 : VFS_SET_MODE), st);
+        vfs_node_unlock(upper);
     }
-    vfs_node_unlock(upper);
     if (rc || (type != OVL_REG && type != OVL_DIR)) {
         return rc;
     }

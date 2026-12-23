@@ -331,18 +331,6 @@ static int mark_pending(const struct ovl_fs *fs, void *dir, const char *name)
     return rc ? rc : set_pending(fs, dir, name);
 }
 
-/** Unlink an upper file or remove an upper directory under its parent lock. */
-static int drop_upper(const struct vfs_ref *upper, const char *name, int directory)
-{
-    int rc;
-
-    vfs_node_lock(upper);
-    rc = directory ? vfs_rmdir(upper->mnt, upper->node, name)
-                   : vfs_unlink_name(upper->mnt, upper->node, name, 0);
-    vfs_node_unlock(upper);
-    return rc;
-}
-
 /** Move a directory over a whiteout without exposing the lower name. */
 static int move_over_whiteout(struct ovl_fs *fs, const struct vfs_ref *dir, const char *name,
                               void *from, const char *oldname)
@@ -356,13 +344,13 @@ static int move_over_whiteout(struct ovl_fs *fs, const struct vfs_ref *dir, cons
         olddir.node = from;
         rc = ovl_move(fs, from, oldname, dir->node, name, VFS_RENAME_EXCHANGE);
         if (!rc) {
-            (void)drop_upper(&olddir, oldname, 0);
+            (void)ovl_remove_real(&olddir, oldname, 0);
         }
         return rc;
     }
     rc = mark_pending(fs, dir->node, name);
     if (!rc) {
-        rc = drop_upper(dir, name, 0);
+        rc = ovl_remove_real(dir, name, 0);
         if (!rc) {
             rc = ovl_move(fs, from, oldname, dir->node, name, 0);
         }
@@ -719,7 +707,7 @@ static int purge_whiteouts(struct ovl_fs *fs, struct ovl_node *node)
             node->end = 1;
             opaque = 1;
         }
-        rc = drop_upper(&upper, ent.name, 0);
+        rc = ovl_remove_real(&upper, ent.name, 0);
         if (rc) {
             break;
         }
@@ -738,7 +726,7 @@ static int hide_dir(struct ovl_fs *fs, const struct vfs_ref *dir, const char *na
     }
     rc = mark_pending(fs, dir->node, name);
     if (!rc) {
-        rc = drop_upper(dir, name, 1);
+        rc = ovl_remove_real(dir, name, 1);
         (void)settle_pending(fs, dir->node);
     }
     return rc;
@@ -762,7 +750,7 @@ static int remove_name(struct ovl_fs *fs, struct ovl_node *dir, const char *name
         return lower;
     }
     if (!lower) {
-        return drop_upper(&upper, name, directory);
+        return ovl_remove_real(&upper, name, directory);
     }
     return directory && n->real[0] ? hide_dir(fs, &upper, name) : hide_lower(fs, &upper, name, 0);
 }
