@@ -81,6 +81,8 @@ Each can be installed alone. RCU is there already with Linux's rules for readers
 | 5 | A miss takes the directory's lock, shared, and no big lock: ext2 first, then tmpfs, `/proc`, `/sys`, `/dev`. It needs ext2's inodes of 94-2 and a directory's lock that readers share, of #6897. | 0 takes for a call on a name; its 0.47 s of waiting goes |
 | 6 | The second walk is deleted: one walk, with a mode that reads and a mode that holds. | the same answers from half the rules |
 
+Step 6 has a page of its own, [one-walk.md](one-walk.md).
+
 **Step 4 and the disk.** A name that is kept holds its inode. Today the last close of a new file stores an inode that has an unstored change (`ext2.c:286`); with the hold that would wait for the write-back, as on Linux. So the step stores it at the last close as today, and only then keeps the name. If that cannot be done cleanly, the step stops and the question goes to the manager.
 
 ## What could break, and the proof

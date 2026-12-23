@@ -1,6 +1,6 @@
 # 94 big lock: the plan (draft)
 
-Drafted 2026-12-23 16:00 UTC+6 on task 6900, against `later/fourth` at f35a12855, whose lines a file and line below give. Linux 6.18.67 is the yardstick, and a Linux file and line is that tree's. The figures of a start are of the LENOVO on 2026-12-23, by tasks 6900 and 6901. This is the part on the big lock. Its chapters on names ([names.md](names.md), #6899), on the graphics and the timer (#6898) and on the order of ext2's writes (#6897) are written by those tasks. How the parts were put together for the eighth system is in [eighth.md](eighth.md).
+Drafted 2026-12-23 16:00 UTC+6 on task 6900, against `later/fourth` at f35a12855, whose lines a file and line below give. Linux 6.18.67 is the yardstick, and a Linux file and line is that tree's. The figures of a start are of the LENOVO on 2026-12-23, by tasks 6900 and 6901. This is the part on the big lock. Its chapters on names ([names.md](names.md), #6899), on the graphics and the timer (#6898) and on the order of ext2's writes (#6897) are written by those tasks. How the parts were put together is in [eighth.md](eighth.md) for the eighth system and in [ninth.md](ninth.md) for the ninth.
 
 ## Goal
 
