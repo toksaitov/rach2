@@ -54,6 +54,7 @@ Read in the diff of the two kernels, for whatever could keep a ready task waitin
 ## Limits
 
 * A login takes 0.2 s here and 0.7 to 1.2 s on the LENOVO, whose processors are slower and whose system does more at a login, so the case's bounds of 2 and 3 s say nothing here. The bounds in the table are the same place in the tail: the LENOVO's 9 and 17 logins are its slowest 1 and 2%.
+* The kernel took 70.6 and 69.0 hundredths a second of the four processors' 400 to spare, and 86.8 and 88.0 swapping. By cause it was read only as the flushes and the big lock's holds by system call, alike on both, and not as a profile of all its functions.
 * The programs are stand-ins, and the i915 is the kernel's fake one, with no GPU behind it.
 * The two logins over 2 s, 2.24 s on the old kernel and 2.62 s on the new, began within 4 ms of each other: at 07:13:52 both guests of that pair stood nearly still for some 2 s, their processors in the kernel waiting for the big lock. A third pair, on other processors of the host, went on. The cause was not traced, and it does not tell the kernels apart.
 * What made the LENOVO's longest logins was not found, only that these changes do not make them here.
