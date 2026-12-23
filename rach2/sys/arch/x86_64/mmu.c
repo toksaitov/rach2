@@ -502,12 +502,15 @@ unsigned long mmu_user_table_pages(const page_dir_t *dir)
 
 /**
  * The span an absent entry covers is 512 GiB in the PML4, 1 GiB in a page
- * directory pointer table and 2 MiB in a page directory; `va` comes back
- * when the walk reaches a page table, and also at or above USER_ADDR_MAX.
+ * directory pointer table and 2 MiB in a page directory. The absent entries
+ * after it in the same table are passed with it, up to `end`: a program that
+ * reserves gigabytes and uses few of them has long runs of them. `va` comes
+ * back when the walk reaches a page table, and also at or above
+ * USER_ADDR_MAX.
  */
-uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va)
+uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end)
 {
-    pte_t *table = dir->entries;
+    const volatile pte_t *table = dir->entries;
     int l;
 
     if (va >= USER_ADDR_MAX) {
@@ -522,7 +525,10 @@ uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va)
         if (!(e & PTE_P) || (e & PTE_PS)) {
             uintptr_t span = (uintptr_t)1 << (3 + 9 * l);
 
-            return (va & ~(span - 1)) + span;
+            do {
+                va = (va & ~(span - 1)) + span;
+            } while (va < end && LEVEL_INDEX(va, l) != 0 && !(table[LEVEL_INDEX(va, l)] & PTE_P));
+            return va;
         }
         table = MMU_VIRT(PTE_ADDR(e));
     }

@@ -3510,13 +3510,16 @@ static int cow_fault(struct mm *mm, uintptr_t addr)
 static int page_private(struct mm *mm, uintptr_t addr, int writable)
 {
     page_dir_t *dir = mm->dir;
-    const vma_t *r = vm_find(&mm->vm, addr);
+    vma_t *r = vm_find(&mm->vm, addr);
     struct page_change c;
     uintptr_t old_phys, new_phys;
     pte_t *e;
     pte_t pte;
     int rc, kind;
 
+    if (r) {
+        r->vacant = 0; /* a store by force may come where none is allowed */
+    }
     addr &= ~(uintptr_t)(PAGE_SIZE - 1);
 #if MMU_HUGE
     huge_split_mm(mm, addr);
@@ -5013,7 +5016,7 @@ static pte_t *user_span(page_dir_t *dir, uintptr_t va, uintptr_t end, uintptr_t 
 {
     pte_t *table = mmu_user_table(dir, va, 0);
 
-    *next = table ? (va & ~(MMU_TABLE_SPAN - 1)) + MMU_TABLE_SPAN : mmu_user_skip(dir, va);
+    *next = table ? (va & ~(MMU_TABLE_SPAN - 1)) + MMU_TABLE_SPAN : mmu_user_skip(dir, va, end);
     if (*next > end || *next <= va) {
         *next = end;
     }
@@ -5058,6 +5061,33 @@ void paging_user_frames(page_dir_t *dir, uintptr_t start, uintptr_t end,
             counts->anon += frame_is_anon(PTE_ADDR(e));
         }
     }
+}
+
+int paging_user_private(page_dir_t *dir, uintptr_t start, uintptr_t end, int file)
+{
+    uintptr_t va, next;
+
+    for (va = start; va < end; va = next) {
+        pte_t *table = user_span(dir, va, end, &next);
+
+        for (; table && va < next; va += PAGE_SIZE) {
+            pte_t e = table[MMU_INDEX(va)];
+
+            if (e == 0) {
+                continue;
+            }
+            if (PTE_IS_SWAP(e)) {
+                return 1;
+            }
+            if (!PTE_MAPPED(e) || PTE_IS_ZERO(e) || paging_frame_is_device(PTE_ADDR(e))) {
+                continue;
+            }
+            if (!file || frame_is_anon(PTE_ADDR(e))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 void paging_user_count(struct mm *mm, uintptr_t start, uintptr_t end, unsigned long *present,
@@ -5198,7 +5228,8 @@ int paging_swap_unuse(struct mm *mm, int area)
  * table among them, and count the resident pages by the kind their region
  * gives them (`rss_kind`), as each count was kept, and the mapped entries
  * outside every region, which no path makes. The counts by kind must equal
- * the walk's, the total their sum, and no entry may be outside a region.
+ * the walk's, the total their sum, and no entry may be outside a region; nor
+ * may a region marked `vacant` have a page of its own.
  */
 int paging_rss_check(struct mm *mm)
 {
@@ -5239,6 +5270,13 @@ int paging_rss_check(struct mm *mm)
     if (bkl) {
         bkl_exit();
     }
+    for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
+        if (r->vacant && paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
+            klog(KLOG_ERR, "mm", "region at %p: marked vacant with a page of its own",
+                 (void *)r->start);
+            return -1;
+        }
+    }
     for (k = 0; k < MM_RSS_KINDS && have[k] == kept[k]; k++) {
     }
     if (k == MM_RSS_KINDS && orphans == 0 &&
@@ -5258,10 +5296,11 @@ int paging_rss_check(struct mm *mm)
 #if MMU_HUGE
 /** The next user address after `va` at which `dir` may have a huge page:
  * the next 2 MiB boundary, or past the span of absent tables around `va`
- * (`mmu_user_skip`), so that a walk over a sparse region takes few steps. */
-static uintptr_t huge_next(page_dir_t *dir, uintptr_t va)
+ * (`mmu_user_skip`), so that a walk to `end` over a sparse region takes few
+ * steps. */
+static uintptr_t huge_next(page_dir_t *dir, uintptr_t va, uintptr_t end)
 {
-    uintptr_t skip = mmu_user_skip(dir, va);
+    uintptr_t skip = mmu_user_skip(dir, va, end);
 
     return skip > va ? skip : (va & ~(HUGE_SPAN - 1)) + HUGE_SPAN;
 }
@@ -5291,7 +5330,7 @@ unsigned long paging_user_huge(page_dir_t *dir, uintptr_t start, uintptr_t end)
 #if MMU_HUGE
     uintptr_t va, lo, hi;
 
-    for (va = start; va < end && va >= start; va = huge_next(dir, va)) {
+    for (va = start; va < end && va >= start; va = huge_next(dir, va, end)) {
         if (mmu_user_huge(dir, va) && !(mmu_user_huge(dir, va) & PTE_ZEROFILL)) {
             lo = va & ~(HUGE_SPAN - 1);
             hi = lo + HUGE_SPAN;
@@ -6724,13 +6763,25 @@ static void huge_chunk_promote(struct huge_chunk *c, struct flush_batch *b, page
 }
 #endif
 
+/** Take the big lock for the rest of a change of protections, once:
+ * `*held` says whether the change has it. */
+static void protect_lock(int *held)
+{
+    if (!*held) {
+        bkl_enter();
+        *held = 1;
+    }
+}
+
 /** Give the user page `addr`, whose entry is `e`, the protection `prot`,
  * for `paging_protect_range`, and add it to the batch `b` to flush when the
  * processor could reach it; a page not there is left alone, since its fault
  * reads the region's protection. No access makes the entry PROT_NONE, not
  * present to the processor (PTE_PROTNONE), and any access makes it present
- * again. */
-static void protect_page(struct flush_batch *b, pte_t *e, uintptr_t addr, uint32_t prot)
+ * again. The big lock is taken (`protect_lock`) before the first entry that
+ * loses what the kernel's own access asks of a page: that it is present,
+ * writable or of the same protection key. */
+static void protect_page(struct flush_batch *b, pte_t *e, uintptr_t addr, uint32_t prot, int *held)
 {
     pte_t pte, was;
     uintptr_t frame;
@@ -6759,6 +6810,10 @@ again:
             pte |= PTE_W;
         }
     }
+    if ((was & PTE_P) &&
+        ((was & ~pte & (pte_t)(PTE_P | PTE_W | PTE_U)) || ((was ^ pte) & (pte_t)PTE_PKEY))) {
+        protect_lock(held);
+    }
     /* An exchange, so that a dirty bit the processor sets meanwhile stays,
      * which tells a page stored into from one of zeros (PTE_IS_ZERO). */
     if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)e, (uintptr_t)was, (uintptr_t)pte) !=
@@ -6770,10 +6825,15 @@ again:
     }
 }
 
-/** The caller holds the space's lock to write; the big lock is taken over
- * the change of the entries, as `unmap_user_range` takes it over its first
- * walk, since a page made read-only is one a write under the big lock after
- * a residency check would otherwise fault on, and the flush follows. */
+/** The caller holds the space's lock to write, which keeps every other
+ * change of these entries out. The big lock is taken from the first entry
+ * that loses a right to the end of the walk (`protect_page`), as
+ * `unmap_user_range` takes it over its first walk, since a page made
+ * read-only is one a write under the big lock after a residency check would
+ * otherwise fault on, and the flush follows. A range with no page, as when
+ * an allocator opens a part of a large reservation, and one whose pages only
+ * gain rights do without it. A huge page's split changes no right and needs
+ * the regions' lock alone (`huge_split_held`). */
 void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint32_t prot)
 {
     struct mm *mm = current_proc ? current_proc->mm : NULL;
@@ -6783,8 +6843,8 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
 #if MMU_HUGE
     struct huge_chunk c;
 #endif
+    int held = 0;
 
-    bkl_enter();
     batch_start(&b, dir);
     if (mm && mm->dir == dir) {
         batch_late(&b, mm);
@@ -6798,14 +6858,16 @@ void paging_protect_range(page_dir_t *dir, uintptr_t start, uintptr_t end, uint3
         for (; addr < stop; addr = next) {
             table = user_span(dir, addr, stop, &next);
             for (; table && addr < next; addr += PAGE_SIZE) {
-                protect_page(&b, &table[MMU_INDEX(addr)], addr, prot);
+                protect_page(&b, &table[MMU_INDEX(addr)], addr, prot, &held);
             }
         }
 #if MMU_HUGE
         huge_chunk_promote(&c, &b, dir, NULL);
 #endif
     }
-    bkl_exit();
+    if (held) {
+        bkl_exit();
+    }
     batch_flush(&b);
 }
 
@@ -7324,7 +7386,7 @@ static uint32_t huge_shrink_underused(uint32_t want)
             }
             va = (r->start + HUGE_SPAN - 1) & ~(uintptr_t)(HUGE_SPAN - 1);
             for (; va >= r->start && va < r->end && r->end - va >= HUGE_SPAN && freed < want;
-                 va = huge_next(mm->dir, va)) {
+                 va = huge_next(mm->dir, va, r->end)) {
                 freed += huge_underused_split(mm, va);
             }
         }
