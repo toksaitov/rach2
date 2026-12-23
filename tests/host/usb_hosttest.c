@@ -7,6 +7,8 @@
  * camera's function given to a class driver, with its alternate settings,
  * its transfers and its removal.
  *
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/mutex_none.c
+ *
  * What a device says about itself arrives as a string of descriptors, each
  * giving its own length, and the walk has nothing but those lengths to go
  * by. QEMU's emulated keyboard and mouse send correct ones, as does every

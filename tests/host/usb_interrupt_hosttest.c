@@ -187,6 +187,12 @@ int mutex_trylock(struct mutex *m)
     return 1;
 }
 
+/** Take the passes' mutex, which nobody holds in a test of one thread. */
+void mutex_lock(struct mutex *m)
+{
+    CHECK("the passes' mutex is free for one who waits for it", mutex_trylock(m));
+}
+
 /** Give the passes' mutex back. */
 void mutex_unlock(struct mutex *m)
 {

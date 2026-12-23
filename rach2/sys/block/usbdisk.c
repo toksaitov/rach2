@@ -72,8 +72,8 @@ struct usbdisk {
 static struct usbdisk sticks[USBDISK_MAX];
 static uint32_t teardowns;
 
-/* The records' states, and `asked`. Taken with interrupts off, and nothing
- * is taken inside it. */
+/* The records' states, and `asked`. Taken with interrupts off, and only the
+ * class driver's lock is taken inside it (`msc_lun_device`). */
 static struct spinlock usbdisk_lock = SPINLOCK_INIT_NAMED("usbdisk_lock");
 
 /* Set by the step when it changed a record, and cleared as a pass begins. */

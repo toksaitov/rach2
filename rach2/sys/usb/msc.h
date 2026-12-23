@@ -96,11 +96,12 @@ struct usb_completion;
 int msc_completion(const struct usb_completion *completion);
 
 /** How many sticks are being brought up: from `msc_attach` until each unit
- * has answered or been passed over, or the stick is refused or gone. */
+ * has answered or been passed over, or the stick is refused or gone. In a
+ * pass, or with the passes kept out (`usb_busy`). */
 int msc_starting(void);
 
 /** Whether a stick has a command under way, or a request that waits for one.
- * The big lock is held. */
+ * In a pass. */
 int msc_waiting(void);
 
 /**

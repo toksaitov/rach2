@@ -64,6 +64,14 @@ void usb_thread_park(void);
 void usb_kick(void);
 
 /**
+ * How many devices the stack has not finished with, as `usb_core_busy` counts
+ * them, between two passes, so that one that moves a device from a count to
+ * the next is seen whole or not at all. For `/proc/usb`, in process context:
+ * sleeps for a pass under way.
+ */
+int usb_busy(void);
+
+/**
  * Serve the stack once, where no thread does: before init's first exec, and
  * in the kernel's own shell, where the scheduler is off. For a context that
  * waits for the stack, at each turn of its wait, with interrupts on. Does
