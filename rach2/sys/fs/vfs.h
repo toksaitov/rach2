@@ -799,8 +799,8 @@ struct vfs_mount {
      * sees that has no parent. */
     int ns_root;
     /* The inotify watches on the file system, counted on its base mount
-     * (`inotify_mount_watched`); changes under the big lock and is read
-     * without it as one word. */
+     * (`inotify_mount_watched`); changes under `mount_table_lock` and is
+     * read without it as one word. */
     int inotify_watched;
     /* For a bind mount, the mount whose file system it shows, never itself
      * a bind, and the path of its root within that file system; NULL and
@@ -1333,7 +1333,8 @@ struct vfs_mount *vfs_root_mount(void);
 void vfs_root_forget_names(void);
 
 /** Add `delta` to the count of inotify watches on the base mount `m`
- * (`inotify_watched`), whose record the table holds; under the big lock. */
+ * (`inotify_watched`), whose record the table holds. Takes
+ * `mount_table_lock`. */
 void vfs_mount_watches(const struct vfs_mount *m, int delta);
 
 /** Whether the device under `mnt` has gone, by its own flags or, for a

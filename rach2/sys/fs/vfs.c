@@ -470,14 +470,16 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
 
 void vfs_mount_watches(const struct vfs_mount *m, int delta)
 {
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
     int i;
 
     for (i = 0; i < mount_slots; i++) {
         if (mounts[i] == m) {
             mounts[i]->inotify_watched += delta;
-            return;
+            break;
         }
     }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
 }
 
 /* A base mount stores the superblock flags together with the mount flags,
