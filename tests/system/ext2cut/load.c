@@ -4,9 +4,10 @@
  * small file each, made and removed, or many files each written behind a lock
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, put in
- * their places as Steam puts an update's, cut and made longer, or saved by a
- * rename over them, also beside a large copy that shares their inode table
- * block; or, with cut.load=ops,
+ * their places as Steam puts an update's, linked into a new copy of a runtime
+ * as Steam's container does, cut and made longer, or saved by a rename over
+ * them, also beside a large copy that shares their inode table block; or, with
+ * cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
  * beside new directories and of renames in one directory block; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
@@ -36,6 +37,11 @@
 #define FILE_BYTES 2500
 #define GROUP      250 /* the directories to a directory, without `cut.group=` */
 #define PLACES     40  /* the directories `places` moves into, which replay.py has too */
+
+/* The files `runtime` links into each copy, enough that their names take two
+ * blocks of the copy's directory, and that name, which replay.py has too. */
+#define COPY_FILES 120
+#define COPY_FILE  "a-file-of-the-runtime-with-a-long-name.%ld"
 
 /* The sizes of `tails` and `large`, which replay.py has too: the block a file
  * fills, what a cut leaves of it, how long it is made after, and the size from
@@ -772,6 +778,180 @@ static void places(long n)
     say("ext2cut: placed\n");
 }
 
+/** What the process of `runtime` that syncs is asked: 's' a sync, 'w' one that
+ * it answers. */
+static int ask[2], answer[2];
+
+/**
+ * Have the other process of `runtime` sync the volume: with `wait` until it
+ * has, and else beside what this one does next.
+ */
+static void sync_beside(int wait)
+{
+    char c = wait ? 'w' : 's';
+
+    require(write(ask[1], &c, 1) == 1, "ask for a sync");
+    require(!wait || read(answer[0], &c, 1) == 1, "the sync's end");
+}
+
+/** Start the process that syncs the volume when asked (`sync_beside`), and
+ * return its PID. */
+static pid_t syncer(void)
+{
+    pid_t pid;
+    char c;
+
+    require(pipe(ask) == 0 && pipe(answer) == 0, "pipe");
+    pid = fork();
+    require(pid >= 0, "fork");
+    if (pid > 0)
+        return pid;
+    while (read(ask[0], &c, 1) == 1) {
+        sync();
+        if (c == 'w')
+            require(write(answer[1], &c, 1) == 1, "answer a sync");
+    }
+    _exit(1);
+}
+
+/** Remove the synced file `path`, its last name, which the host hears of
+ * first. */
+static void remove_last(const char *path)
+{
+    change(path);
+    require(unlink(path) == 0, path);
+}
+
+/**
+ * Change file `i` of `runtime`, linked into its copy as `name`, in the pass
+ * for the files of way `way`: remove the new name (1); rename it out of the
+ * copy, the file keeping its old name (2) or having lost it just before (4);
+ * remove the old name, so that the new one is the file's last (3); or do that,
+ * link the file out of the copy and remove the name in it (5).
+ */
+static void runtime_change(long i, int way, const char *name)
+{
+    char old[64], out[64];
+
+    snprintf(old, sizeof(old), VOLUME "/base/%ld", i);
+    snprintf(out, sizeof(out), VOLUME "/out/%ld", i);
+    if (way >= 3) {
+        move(old, name);
+        require(unlink(old) == 0, old);
+    }
+    if (way == 4 || way == 5)
+        move(name, out);
+    if (way == 2 || way == 4)
+        require(rename(name, out) == 0, out);
+    if (way == 5)
+        require(link(name, out) == 0, out);
+    if (way == 1 || way == 5)
+        require(unlink(name) == 0, name);
+}
+
+/**
+ * Remove copy `r` of `runtime` as its container removes the copy of the last
+ * start: the names of files that have others, those of files that have none
+ * and the directories.
+ */
+static void runtime_remove(long r)
+{
+    char dir[64], name[128];
+    long k;
+
+    for (k = 0; k < COPY_FILES; k++) {
+        snprintf(name, sizeof(name), VOLUME "/run.%ld/lib/" COPY_FILE, r, r * COPY_FILES + k);
+        if (k % 6 == 3)
+            remove_last(name);
+        else if (k % 6 == 0)
+            require(unlink(name) == 0, name);
+    }
+    snprintf(dir, sizeof(dir), VOLUME "/run.%ld/lib", r);
+    removing(dir);
+    require(rmdir(dir) == 0, dir);
+    snprintf(dir, sizeof(dir), VOLUME "/run.%ld", r);
+    removing(dir);
+    require(rmdir(dir) == 0, dir);
+}
+
+/**
+ * Set up a runtime `rounds` times as Steam's container does at each start:
+ * remove the last copy, make a new one of COPY_FILES links to files synced
+ * long before, make files and a directory in it and remove them again, and
+ * then change the links by the ways of `runtime_change`, a pass for each way.
+ * The disk has had no name of the new copy at the first removal of round
+ * `r % 4 == 0`; in the others another process syncs the volume meanwhile:
+ * beside the links (1), beside the removals (2), and to its end between the
+ * two (3), so that the disk has the names. After every sixth removed file a
+ * new one takes a freed inode, so that a name left on the disk would lead to
+ * another file's bytes. The console names each synced file and, before it
+ * begins, each step that takes a synced file's last old name, as for `moves`.
+ */
+static void runtime(long rounds)
+{
+    char dir[64], name[128], other[64];
+    pid_t pid;
+    long i, k, r;
+    int way;
+
+    require(mkdir(VOLUME "/base", 0755) == 0 && mkdir(VOLUME "/out", 0755) == 0, "mkdir");
+    for (i = 0; i < rounds * COPY_FILES; i++) {
+        snprintf(other, sizeof(other), VOLUME "/base/%ld", i);
+        put(other, 'b', 0, i, 0);
+    }
+    sync();
+    for (i = 0; i < rounds * COPY_FILES; i++) {
+        snprintf(other, sizeof(other), VOLUME "/base/%ld", i);
+        note_synced(other);
+    }
+    pid = syncer();
+    for (r = 0; r < rounds; r++) {
+        if (r > 0)
+            runtime_remove(r - 1);
+        snprintf(dir, sizeof(dir), VOLUME "/run.%ld", r);
+        require(mkdir(dir, 0755) == 0, dir);
+        snprintf(dir, sizeof(dir), VOLUME "/run.%ld/lib", r);
+        require(mkdir(dir, 0755) == 0, dir);
+        snprintf(dir, sizeof(dir), VOLUME "/run.%ld/lib/d", r);
+        require(mkdir(dir, 0755) == 0, dir);
+        for (k = 0; k < COPY_FILES; k++) {
+            i = r * COPY_FILES + k;
+            snprintf(other, sizeof(other), VOLUME "/base/%ld", i);
+            snprintf(name, sizeof(name), VOLUME "/run.%ld/lib/" COPY_FILE, r, i);
+            require(link(other, name) == 0, name);
+            if (k % 12 == 0) {
+                snprintf(name, sizeof(name), VOLUME "/run.%ld/lib/n.%ld", r, i);
+                put(name, 'n', 0, i, 0);
+            }
+            if (r % 4 == 1 && k % 40 == 20)
+                sync_beside(0);
+        }
+        if (r % 4 >= 2)
+            sync_beside(r % 4 == 3);
+        for (k = 0; k < COPY_FILES; k += 12) {
+            snprintf(name, sizeof(name), VOLUME "/run.%ld/lib/n.%ld", r, r * COPY_FILES + k);
+            require(unlink(name) == 0, name);
+        }
+        removing(dir);
+        require(rmdir(dir) == 0, dir);
+        for (way = 1; way < 6; way++) {
+            for (k = way; k < COPY_FILES; k += 6) {
+                i = r * COPY_FILES + k;
+                snprintf(name, sizeof(name), VOLUME "/run.%ld/lib/" COPY_FILE, r, i);
+                runtime_change(i, way, name);
+                if (way == 1 && k % 12 == 1) {
+                    snprintf(other, sizeof(other), VOLUME "/out/w.%ld", i);
+                    put(other, 'w', 0, i, 0);
+                }
+                if (r % 4 == 2 && k / 6 == 10)
+                    sync_beside(0);
+            }
+        }
+    }
+    require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end the syncs");
+    say("ext2cut: set up\n");
+}
+
 /**
  * Write `n` files and sync them, then save each SAVE_ROUNDS times as an
  * editor does: the next generation written to the file's name with `.new`
@@ -1012,6 +1192,7 @@ static void large(void)
  * Run on the mounted volume the load of files that the kernel's arguments
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
+ * `cut.runtime=` it is `runtime` of that many rounds; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
  * `copies` with that many saves beside the copy; else `n` directories a
@@ -1027,6 +1208,7 @@ static void file_load(long n, long rounds, long every, long per)
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
     long copied = opt("cut.copy=", 0);
+    long set_up = opt("cut.runtime=", 0);
     pid_t mix = -1;
     long r;
 
@@ -1043,6 +1225,8 @@ static void file_load(long n, long rounds, long every, long per)
         moves(moved);
     if (opt("cut.places=", 0) > 0)
         places(moved);
+    if (set_up > 0)
+        runtime(set_up);
     if (sized > 0) {
         require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
         tails(sized);
@@ -1052,7 +1236,8 @@ static void file_load(long n, long rounds, long every, long per)
         saves(saved);
     if (copied > 0)
         copies(copied);
-    for (r = 0; moved == 0 && sized == 0 && saved == 0 && copied == 0 && r < rounds; r++) {
+    moved += sized + saved + copied + set_up;
+    for (r = 0; moved == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
         else

@@ -37,7 +37,7 @@ under its old name until its move begins, and from then on under that name or
 the new one, until it changes. A rename of a directory that no later sync has
 covered at the cut may be on the disk or not, in any order with the others, so
 each such path may also be under another name of a directory above it, and the
-directory itself under both its names. The tree's load and `moves` name a file
+directory itself under both its names. The tree's load, `moves` and `runtime` name a file
 by its path; ops.c by the first part of its name, which each record of its
 bytes, of its target and of its attributes repeats. A file of `saves`, synced
 and then saved by renames over it, must be there from its first sync on and
@@ -137,6 +137,13 @@ SILENCE = 300
 # and those of its `places`, which moves its files into PLACES of them.
 MOVES_DIRS = r"/old|/new|/new/\d+(/a(/b)?)?|/old/\d+|/new/\d+/a/b/d|/stage|/place|/place/\d+"
 PLACES = 40
+# The directories that load.c's `runtime` makes, and its files: a synced one's
+# old name, its name in the copy of its round, which links COPY_FILES of them,
+# and its name outside; and those it makes in a copy and removes, and outside.
+RUNTIME_DIRS = r"/base|/out|/run\.\d+(/lib(/d)?)?"
+RUNTIME = re.compile(r"/(?:(?:base|out)/|run\.(\d+)/lib/a-file-of-the-runtime-with-a-long-name\.)"
+                     r"(\d+)|/(?:run\.(\d+)/lib/n|out/w)\.(\d+)")
+COPY_FILES = 120
 # The files of load.c's `saves`, and the generations each is saved in after
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
@@ -531,6 +538,11 @@ class Reader:
         m = re.fullmatch(r"/stage/(\d+)|/place/(\d+)/(\d+)", path)
         if m and (m.group(1) or int(m.group(3)) % PLACES == int(m.group(2))):
             return pattern("u", 0, int(m.group(1) or m.group(3)))
+        m = RUNTIME.fullmatch(path)
+        if m:
+            r, i = m.group(1) or m.group(3), int(m.group(2) or m.group(4))
+            if r is None or i // COPY_FILES == int(r):
+                return pattern("b" if m.group(2) else "n" if r else "w", 0, i)
         if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+|/trap", path):
             return b""
         if path == "/ballast":
@@ -612,7 +624,7 @@ class Reader:
                 continue
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
-                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + COPY_DIRS, p):
+                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:

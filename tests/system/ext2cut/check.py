@@ -23,13 +23,19 @@ too; its moves must take fewer flushes of the disk than one for each ten
 (`MOVE_FLUSHES`), and every case prints the flushes its moves took.
 `places-flusher` does the same with the flusher waking every 50 ms, so that
 the moves' old names are written and their files let go while the moves go
-on. The case `sizes` cuts synced files inside their block and makes them
+on. The case `runtime` sets up a runtime four times as Steam's container does
+at each start: it removes the last copy, links 120 synced files into a new one,
+makes files and a directory there and removes them, and then removes names of
+the copy, renames them out of it, or removes the file's older name first, while
+another process syncs the volume in three of the four rounds, so that the disk
+has none, some or all of the copy's names when they go; it is cut after each
+write too. The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
-in two processes, on a volume without `large_file`. The case
-`saves` syncs 300 files and saves each three times as an editor does, written
-to a second name and renamed over the first, with an fsync before the rename
-in every other save and a directory's fsync now and then; each file must be
-there at every cut from its first sync on, with one of its generations whole.
+in two processes, on a volume without `large_file`. The case `saves` syncs 300
+files and saves each three times as an editor does, written to a second name
+and renamed over the first, with an fsync before the rename in every other save
+and a directory's fsync now and then; each file must be there at every cut from
+its first sync on, with one of its generations whole.
 The case `saves-copy` grows a copy by 1 MiB, unsynced, before each of eight
 saves of four such files whose inodes share its inode table block, each
 synced before its rename, with the flusher's periodic write-back stopped and
@@ -244,6 +250,7 @@ CASES = {
     "moves": ("cut.moves=180", {}, False),
     "places": ("cut.places=600", {}, True),
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
+    "runtime": ("cut.runtime=4", {"volume": "data"}, True),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "saves": ("cut.saves=300", {}, True),
