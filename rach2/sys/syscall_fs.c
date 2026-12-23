@@ -17353,7 +17353,9 @@ static int32_t chown_synth(const struct vpath *vp, uint32_t uid, uint32_t gid)
  * into `*what`. The read, the plan and the store are one step under the
  * file's lock, for the reason `do_chown` gives, and with `st` the store is
  * CALL_AGAIN when what the walk of that stamp found changed before it
- * (`walk_handoff`). 0 or a negative errno.
+ * (`walk_handoff`). The call is a writer of the mount from before the file
+ * loses its capabilities, so that a remount read-only refuses both changes or
+ * neither. 0 or a negative errno.
  */
 static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, int *what,
                          const struct vfs_stamp *st)
@@ -17369,12 +17371,15 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
     }
     if (rc == 0) {
         *what = vfs_chown_plan(&vst, uid, gid);
-        rc = *what < 0 ? *what : 0;
-        if (rc == 0 && (vst.mode & S_IFMT) != S_IFDIR) {
-            rc = filecap_kill(ref->mnt, ref->node);
-        }
+        rc = *what < 0 ? *what : fd_mount_write_begin(ref->mnt);
         if (rc == 0) {
-            rc = attr_store(ref, *what, &vst);
+            if ((vst.mode & S_IFMT) != S_IFDIR) {
+                rc = filecap_kill(ref->mnt, ref->node);
+            }
+            if (rc == 0) {
+                rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+            }
+            fd_mount_write_end(ref->mnt);
         }
     }
     vfs_node_unlock(ref);
