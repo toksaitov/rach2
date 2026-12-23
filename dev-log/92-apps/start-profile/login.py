@@ -11,7 +11,8 @@ PROGRAM is firefox, chromium or steam. The system must have the service rach2-re
 account startbench through PAM, with the account's own manager, the desktop of
 the installed system and its autostart entries, on a headless output, so the
 panel shows nothing. A login without the reading has the service's autostart
-entry hidden. Each login follows a logout and drop.py.
+entry hidden, and each has the network applet's, whose dialog for a password
+would lie over the window. Each login follows a logout and drop.py.
 
 `click` logs in with the reading and without it, in turn, and starts the
 program one second after the desktop's own mark that its panel has loaded. It
@@ -114,7 +115,7 @@ def login(read):
     alone()
     entries = start.HOME + "/.config/autostart/"
     sh("runuser", "-u", start.USER, "--", "mkdir", "-p", entries)
-    for name, hide in (("xfce4-power-manager", True), ("rach2-read-ahead", not read)):
+    for name, hide in (("xfce4-power-manager", True), ("nm-applet", True), ("rach2-read-ahead", not read)):
         if hide:
             with open(entries + name + ".desktop", "w", encoding="ascii") as f:
                 f.write(HIDDEN)
