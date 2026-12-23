@@ -1,5 +1,7 @@
-"""holds.py SRC DST: unix.c with the test's holds, by a thread's name: never
-committed to a branch. A hold spins with interrupts on, off every lock."""
+"""holds.py SRC DST: write to DST the unix.c at SRC, of 12771561b or of any
+commit of later/unix-sockets, with a hold at each place a race is forced: a
+thread named for the place spins there for 60 ms, with interrupts on and no
+lock held. The kernel built from DST is for a test and goes into no branch."""
 import sys
 src, dst = sys.argv[1:3]
 t = open(src).read()
@@ -121,7 +123,8 @@ put("""    flight_sync(&e);
     fd_release_backing(&e);
 """)
 # the end of a circle, between two of its sockets
-put("""                purge(s);
+if "circles(void)" in t:
+    put("""                purge(s);
                 unix_put(s);
 """, """                purge(s);
                 race_hold("hcircle", 60);
