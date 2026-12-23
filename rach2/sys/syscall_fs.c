@@ -898,6 +898,21 @@ static void big_give(int taken)
     }
 }
 
+/** Report the events `mask` of the description `ofd` to inotify, under the
+ * big lock, which is taken unless the caller holds it, and only when a
+ * watch may want one of them (`inotify_desc_wanted`). */
+static void desc_told(struct open_file *ofd, uint32_t mask)
+{
+    int big;
+
+    if (!inotify_desc_wanted(ofd, mask)) {
+        return;
+    }
+    big = big_take();
+    inotify_desc(ofd, mask);
+    big_give(big);
+}
+
 /**
  * Whether the caller's RLIMIT_FSIZE refuses a truncate(2) that sets the size
  * of the file of `ofd` to `end` bytes: `vfs_newsize_ok` of the file's size,
@@ -1495,11 +1510,8 @@ static int32_t file_write(fd_entry_t *entry, const char __user *buf, uint32_t co
     written = file_write_locked(entry, buf, count, at, &state);
     file_unlock(&state.file, state.own);
     fd_ofd_unlock(ofd);
-    if (written > 0 && inotify_watches) {
-        if (!state.big) {
-            state.big = big_take();
-        }
-        inotify_desc(ofd, IN_MODIFY);
+    if (written > 0) {
+        desc_told(ofd, IN_MODIFY);
     }
     big_give(state.big);
     return (int32_t)write_synced(entry, written, &state);
@@ -1838,12 +1850,7 @@ static long ftruncate_fd(int fd, long long length)
         if (!own) {
             filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
         }
-        if (inotify_watches) {
-            if (!big) {
-                big = big_take();
-            }
-            inotify_desc(entry->ofd, IN_MODIFY);
-        }
+        desc_told(entry->ofd, IN_MODIFY);
     }
     big_give(big);
     return rc != 0 ? rc : kill;
@@ -6726,8 +6733,13 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
 }
 
 /**
- * Record in `ofd`, for inotify, the directory the open's `name` is in and
- * its last component, when they are the file opened (`named_parent`).
+ * Record in `ofd`, for inotify, the directory the file opened is in and its
+ * name there: those of the entry the open's walk recorded (`vfs_name_entry`),
+ * so that a file opened through a symbolic link reports to the directory it
+ * is in, as Linux's dentry has its parent, or for a description with no such
+ * entry, a directory's or a device's, those of the open's `name` when they
+ * are the file opened (`named_parent`). The first needs the big lock only
+ * where the type does; the second walks the path under it.
  */
 static void open_record_parent(struct open_file *ofd, const char *name)
 {
@@ -6735,9 +6747,15 @@ static void open_record_parent(struct open_file *ofd, const char *name)
     struct vfs_mount *mnt;
     uint64_t dir_ino, ino;
     uint32_t len;
+    int rc;
 
     mnt = inotify_desc_file(ofd, &ino);
-    if (!mnt || named_parent(name, mnt, ino, leaf, &dir_ino) != 0) {
+    if (!mnt) {
+        return;
+    }
+    rc = ofd->name ? vfs_name_entry(ofd->name, mnt, &dir_ino, leaf)
+                   : named_parent(name, mnt, ino, leaf, &dir_ino);
+    if (rc != 0) {
         return;
     }
     len = (uint32_t)k_strlen(leaf);
@@ -6896,12 +6914,14 @@ static void open_done(int fd, const char *name, int flags)
  * makes one for an existing node of a mounted type: the description takes
  * the hold, the record and a reference on the mount, and the entry is
  * published last. What `open_done` does for such an open, the description's
- * watch flags and inotify's report of the open, under the big lock while a
- * watch is on the file's file system (`inotify_mount_watched`), is done to
- * the description before the entry is published, as Linux's `vfs_open`
- * reports the open before `fd_install` (fs/open.c): once published, another
- * thread may close the descriptor and open another file in its slot. The
- * descriptor, or a negative errno with everything given back.
+ * watch flags, its directory while a watch is on the file's file system
+ * (`open_record_parent`) and inotify's report of the open (`desc_told`), is
+ * done to the description before the entry is published, as Linux's
+ * `vfs_open` reports the open before `fd_install` (fs/open.c): once
+ * published, another thread may close the descriptor and open another file
+ * in its slot. The big lock is taken for a directory's walk to its parent
+ * and for a report a watch may want. The descriptor, or a negative errno
+ * with everything given back.
  */
 static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry, int fd,
                                      const char *name, int flags, const struct vfs_stat *st)
@@ -6938,10 +6958,11 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
     if (inotify_mount_watched(ref->mnt)) {
-        bkl_enter();
+        int big = entry ? 0 : big_take();
+
         open_record_parent(e->ofd, name);
-        inotify_desc(e->ofd, IN_OPEN);
-        bkl_exit();
+        desc_told(e->ofd, IN_OPEN);
+        big_give(big);
     }
     fd_install(current_proc->fds, fd);
     return fd;
@@ -6985,9 +7006,9 @@ static int open_cached_check(const struct vfs_ref *ref, const struct vfs_name *e
  * descriptor is reserved before the walk, as `do_open` reserves it. The
  * descriptor or a negative errno; or CALL_LOCKED with nothing done, for
  * every other open, which `do_open` makes under the big lock. inotify's
- * report of the open takes the big lock while a watch is on the file's
- * file system (`open_install_unlocked`). An absolute `raw` is already
- * canonical with its ending in `end`.
+ * report of the open takes the big lock when a watch may want it
+ * (`open_install_unlocked`). An absolute `raw` is already canonical with its
+ * ending in `end`.
  */
 static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
 {
@@ -9416,8 +9437,8 @@ static int file_try_read_hit(fd_entry_t *entry, char __user *buf, uint32_t count
  *
  * A file `file_vfs_unlocked` admits is read without the big lock, which the
  * read takes from the first page a shared mapping may have stored into the
- * file's pages, to read them (`file_read_locked`), and for inotify's
- * report. A private
+ * file's pages, to read them (`file_read_locked`), and for a report to
+ * inotify that a watch may want (`desc_told`). A private
  * mapping of the file or a shared one through a descriptor open only for
  * reading, whose pages equal the file, or a mapping of another file does
  * not make the read take it: Linux's filemap_read finds
@@ -9459,12 +9480,8 @@ static int32_t file_read(fd_entry_t *entry, char __user *buf, uint32_t count, co
         ofd->offset += (uint64_t)bytes_read;
     }
     fd_ofd_unlock(ofd);
-    if (bytes_read > 0 && inotify_mount_watched(ofd->vmnt)) {
-        if (!bkl_held()) {
-            bkl_enter();
-            big = 1;
-        }
-        inotify_desc(ofd, IN_ACCESS);
+    if (bytes_read > 0) {
+        desc_told(ofd, IN_ACCESS);
     }
     if (big) {
         bkl_exit();
@@ -18274,11 +18291,8 @@ static long iov_file_write(fd_entry_t *entry, uintptr_t addr, int count, long lo
     }
     file_unlock(&state.file, state.own);
     fd_ofd_unlock(ofd);
-    if (rc > 0 && inotify_watches) {
-        if (!state.big) {
-            state.big = big_take();
-        }
-        inotify_desc(ofd, IN_MODIFY);
+    if (rc > 0) {
+        desc_told(ofd, IN_MODIFY);
     }
     big_give(state.big);
     rc = write_synced(entry, rc, &state);
@@ -18359,8 +18373,8 @@ static long iov_file_read_locked(fd_entry_t *entry, const struct kernel_iovec *i
         rc = iov_file_elements_read(ofd, iov, count, pos, &big);
     }
     fd_ofd_unlock(ofd);
-    if (rc > 0 && inotify_watches) {
-        inotify_desc(ofd, IN_ACCESS);
+    if (rc > 0) {
+        desc_told(ofd, IN_ACCESS);
     }
     if (big) {
         bkl_exit();
