@@ -1160,7 +1160,8 @@ struct drm_plane {
  * vblanks (drm_vblank.c), and one without sends a commit's events as the
  * commit ends. `enable_vblank` answers 0 or -errno; `disable_vblank` may be
  * called from inside `drm_crtc_handle_vblank`, which turns the interrupt
- * off from there once nobody has wanted vblanks for the off-delay. The CRC
+ * off from there once nobody has wanted vblanks for the off-delay, or at
+ * the first nobody wants with `vblank_disable_immediate`. The CRC
  * hooks serve debugfs's crc/control and crc/data (76-18b):
  * `set_crc_source` starts the source `name`, or stops it for NULL, after
  * which the driver adds one entry a frame with `drm_crtc_add_crc_entry`;
@@ -1986,10 +1987,14 @@ int drm_dev_work_cancel(struct drm_work *work);
  * count across a modeset. A holder of vblanks (`drm_crtc_vblank_get`)
  * turns the interrupt on; once the last has let go for
  * DRM_VBLANK_OFFDELAY_MS, the next vblank turns it off, as Linux's
- * drm_vblank_offdelay does. The core's commit turns a CRTC's vblanks off
- * after `atomic_disable` and on after `atomic_enable`, and arms each event
- * for the vblank after it programs the CRTC. A driver with
- * `commit_crtc_planes` turns vblanks on and arms the event in that hook.
+ * drm_vblank_offdelay does. On a device with `vblank_disable_immediate` the
+ * first vblank that comes with no holder turns it off, and one whose events
+ * let the last hold go leaves it on for the next, so that a program that
+ * flips at every frame leaves it on throughout. The core's commit turns a
+ * CRTC's vblanks off after `atomic_disable` and on after `atomic_enable`,
+ * and arms each event for the vblank after it programs the CRTC. A driver
+ * with `commit_crtc_planes` turns vblanks on and arms the event in that
+ * hook.
  */
 #define DRM_VBLANK_OFFDELAY_MS 5000
 
@@ -2200,6 +2205,11 @@ struct drm_device {
     struct drm_mmap_node *mmap_nodes;    /* drivers' further offsets, by offset */
     struct spinlock event_lock;          /* its files' events, its CRTCs' queued events and flips */
     struct spinlock vbl_lock;            /* its CRTCs' vblank counts, holds and interrupts */
+    /* The interrupt goes off at the first vblank nobody holds, without the
+     * off-delay, Linux's member of that name: set by a driver whose frame
+     * counter and scanout position give the count and the time of the
+     * vblanks that pass while it is off. */
+    int vblank_disable_immediate;
     struct drm_mode_config mode_config;
     int debugfs;              /* its debugfs directory is made (drm_debugfs.c) */
     struct mutex mode_lock;   /* the commit lock, `drm_modeset_lock`'s */
@@ -2331,8 +2341,9 @@ int32_t drm_aperture_remove_conflicting(uint64_t base, uint64_t size, const char
 
 /** Count a vblank of `crtc` and stamp it, wake its waiters and send its
  * due events; from the driver's vblank interrupt or timer, in any context.
- * When nobody has held vblanks for the off-delay it turns them off through
- * `disable_vblank`. 1 while vblanks are on, 0 when they are off. */
+ * When nobody has held vblanks for the off-delay, or nobody holds them as it
+ * begins and the device has `vblank_disable_immediate`, it turns them off
+ * through `disable_vblank`. 1 while vblanks are on, 0 when they are off. */
 int drm_crtc_handle_vblank(struct drm_crtc *crtc);
 /** Queue one frame's CRC values, `crc.values` of them, for crc/data, from
  * the driver's vblank path, in any context: 0, -EINVAL while crc/data is

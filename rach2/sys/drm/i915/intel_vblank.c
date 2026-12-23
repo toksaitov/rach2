@@ -463,6 +463,7 @@ int32_t intel_vblank_init(struct drm_i915_private *i915)
 {
     int32_t err = i915_irq_register(i915, I915_IRQ_DE, de_bits(), intel_de_irq, NULL);
 
+    i915->drm.vblank_disable_immediate = 1;
     if (err == 0) {
         i915->irq.deferred_display = intel_display_irq_work;
     }
