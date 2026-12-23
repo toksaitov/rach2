@@ -5,6 +5,7 @@
  * host model of the Lenovo's HD 4400.
  *
  * host-deps: tests/host/compat/i915_time_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_uncore.c rach2/sys/drm/i915/i915_power.c
  * host-deps: rach2/sys/drm/i915/i915_stolen.c rach2/sys/drm/i915/i915_gtt.c
  * host-deps: rach2/sys/drm/i915/i915_hw.c tests/host/i915_model.c
@@ -39,13 +40,14 @@
 
 #include "drm/i915/i915.h"
 #include "drm/i915/i915_reg.h"
-#include "idle_timer.h"
 #include "iommu.h"
 #include "lib/kerrno.h"
 #include "lib/kirq.h"
 #include "mm/frame.h"
 #include "mm/paging.h"
+#include "rtc.h"
 #include "udelay.h"
+#include "compat/hrtimer_host.h"
 #include "i915_model.h"
 #include "i915_lenovo.h"
 #include "i915_model_base.h"
@@ -233,7 +235,6 @@ const struct i915_id *i915_id_lookup(uint16_t device_id)
 /* ---- the device ---- */
 
 static struct drm_i915_private dev;
-extern struct spinlock *host_i915_register_lock;
 
 /** A fresh model on the bus and a device record over it, as the bind
  * makes one; the kernel's records cleared. */
@@ -242,7 +243,6 @@ static struct drm_i915_private *fresh(struct i915_model *m)
     CHECK("the model is made", i915_model_init(m) == 0);
     bus = m;
     k_memset(&dev, 0, sizeof(dev));
-    host_i915_register_lock = &dev.uncore.lock;
     dev.pci = m->pci;
     dev.hw = m->hw;
     dev.mmio_phys = LENOVO_GPU_BAR0;
@@ -267,24 +267,24 @@ static void done(struct i915_model *m)
 {
     i915_model_free(m);
     bus = 0;
-    host_i915_register_lock = NULL;
 }
 
 /* ---- forcewake ---- */
 
-/** Count the boot processor's next tick and run its tick work, as the
- * tick or the service event that ends a stopped tick does. */
-static void fw_tick(struct drm_i915_private *i915)
+/** Let a millisecond pass, and run the release timer if its time has come. */
+static void fw_ms(void)
 {
     kernel_ticks++;
-    i915_uncore_tick(i915);
+    (void)hrtimers_pass();
 }
 
-/** The ticks until the release timer runs, 0 when it is not armed. */
+/** The milliseconds until the release timer runs at the earliest, 0 when it
+ * is not started. */
 static uint32_t fw_left(const struct drm_i915_private *i915)
 {
-    return i915->uncore.timer_armed ? (uint32_t)(i915->uncore.timer_due / 1000000u - kernel_ticks)
-                                    : 0;
+    int64_t left = hrtimer_left(&i915->uncore.timer);
+
+    return left < 0 ? 0 : (uint32_t)((uint64_t)left / 1000000u);
 }
 
 /** The load: the firmware's errors cleared, every request released. */
@@ -348,19 +348,16 @@ static void row_forcewake(void)
           i915->uncore.wake_count == 1 && i915_model_forcewake(&m)->req == 1u);
     i915_forcewake_put(i915);
     CHECK("put: the last arms the release timer, the request kept",
-          i915->uncore.wake_count == 0 && fw_left(i915) == 2 &&
+          i915->uncore.wake_count == 0 && fw_left(i915) == 1 &&
               i915_model_forcewake(&m)->req == 1u &&
               i915_model_find_write(&m, FORCEWAKE_MT, 0x00010000u, 0) < 0);
-    fw_tick(i915);
-    CHECK("tick: the first keeps the request",
-          fw_left(i915) == 1 && i915_model_forcewake(&m)->req == 1u);
-    fw_tick(i915);
-    CHECK("tick: the second releases the request",
+    fw_ms();
+    CHECK("timer: a millisecond later it releases the request",
           i915->uncore.wake_count == 0 && fw_left(i915) == 0 &&
               i915_model_forcewake(&m)->req == 0 &&
               i915_model_find_write(&m, FORCEWAKE_MT, 0x00010000u, 0) >= 0);
-    fw_tick(i915);
-    CHECK("tick: with no timer armed, nothing",
+    fw_ms();
+    CHECK("timer: not armed, nothing",
           i915->uncore.wake_count == 0 &&
               i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 3);
     i915_forcewake_put(i915);
@@ -372,7 +369,7 @@ static void row_forcewake(void)
 }
 
 /** The release timer: a reference taken while it runs keeps the request
- * one tick more, a get under it makes no handshake, and an unbind lets go
+ * a millisecond more, a get under it makes no handshake, and an unbind lets go
  * at once. */
 static void row_forcewake_timer(void)
 {
@@ -382,30 +379,29 @@ static void row_forcewake_timer(void)
     i915_uncore_init(i915);
     CHECK("timer: woken", i915_forcewake_get(i915) == 0);
     i915_forcewake_put(i915);
-    fw_tick(i915);
     m.nlog = 0;
     CHECK("timer: a get under it makes no handshake",
           i915_forcewake_get(i915) == 0 && i915->uncore.wake_count == 1 &&
               i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 0);
     i915_forcewake_put(i915);
-    fw_tick(i915);
-    CHECK("timer: a reference taken meanwhile keeps the request a tick more",
+    fw_ms();
+    CHECK("timer: a reference taken meanwhile keeps the request a millisecond more",
           i915->uncore.wake_count == 0 && fw_left(i915) == 1 &&
               i915_model_forcewake(&m)->req == 1u);
-    fw_tick(i915);
+    fw_ms();
     CHECK("timer: then it releases", fw_left(i915) == 0 && i915_model_forcewake(&m)->req == 0);
     CHECK("timer: woken and armed",
-          i915_forcewake_get(i915) == 0 && (i915_forcewake_put(i915), fw_left(i915) == 2));
+          i915_forcewake_get(i915) == 0 && (i915_forcewake_put(i915), fw_left(i915) == 1));
     CHECK("timer: a reference taken under it", i915_forcewake_get(i915) == 0);
-    fw_tick(i915);
-    fw_tick(i915);
-    fw_tick(i915);
+    fw_ms();
+    fw_ms();
+    fw_ms();
     CHECK("timer: run out under a reference, the request kept",
           fw_left(i915) == 0 && i915->uncore.wake_count == 1 &&
               i915_model_forcewake(&m)->req == 1u);
     i915_forcewake_put(i915);
-    fw_tick(i915);
-    fw_tick(i915);
+    fw_ms();
+    fw_ms();
     CHECK("timer: the reference's put arms it again, and it releases",
           i915->uncore.wake_count == 0 && i915_model_forcewake(&m)->req == 0);
     CHECK("timer: woken again", i915_forcewake_get(i915) == 0);
@@ -422,9 +418,9 @@ static void row_forcewake_timer(void)
     CHECK("fini: the held reference revoked and the request released at once",
           i915->uncore.wake_count == 0 && fw_left(i915) == 0 && i915_model_forcewake(&m)->req == 0);
     i915_forcewake_put(i915);
-    fw_tick(i915);
-    fw_tick(i915);
-    CHECK("fini: the holder's later put and the ticks change nothing",
+    fw_ms();
+    fw_ms();
+    CHECK("fini: the holder's later put and the time change nothing",
           i915->uncore.wake_count == 0 && fw_left(i915) == 0 && i915_model_forcewake(&m)->req == 0);
     CHECK("fini: a get refused, a GT register all ones, the GT not woken",
           i915_forcewake_get(i915) == -ENODEV &&
@@ -433,45 +429,40 @@ static void row_forcewake_timer(void)
     done(&m);
 }
 
-/** The release timer as the boot processor's idle service: the query
- * gives its deadline, tick work run again within one tick leaves it, tick
- * work run late after a stopped tick releases once, and the deadline holds
- * across the tick count's wrap. */
-static void row_forcewake_idle(void)
+/** The release timer's time, Linux's 1 ms with 1 ms of slack: not started
+ * before forcewake is taken for an access, started once for the accesses
+ * after it, run late once, and stopped by a suspend, which refuses while a
+ * reference is held; a run that a suspend overtook changes nothing. */
+static void row_forcewake_time(void)
 {
     struct i915_model m;
     struct drm_i915_private *i915 = fresh(&m);
+    const struct hrtimer *t = &i915->uncore.timer;
+    int64_t at;
 
     i915_uncore_init(i915);
-    CHECK("idle: nothing armed, the query's bound",
-          i915_uncore_idle_ticks(i915) == TICK_HZ && i915_model_forcewake(&m)->req == 0);
-    CHECK("idle: armed, the query gives its two ticks",
-          i915_forcewake_get(i915) == 0 && (i915_forcewake_put(i915), fw_left(i915) == 2) &&
-              i915_uncore_idle_ticks(i915) == 1);
-    i915_uncore_tick(i915);
-    i915_uncore_tick(i915);
-    i915_uncore_tick(i915);
-    CHECK("idle: tick work run again within one tick changes nothing",
-          fw_left(i915) == 2 && i915_uncore_idle_ticks(i915) == 1 &&
-              i915_model_forcewake(&m)->req == 1u);
+    CHECK("time: nothing armed, not started", hrtimer_left(t) == -1);
+    at = rtc_monotonic_ns() + 1000000;
+    CHECK("time: armed for one to two milliseconds",
+          i915_forcewake_get(i915) == 0 &&
+              (i915_forcewake_put(i915), t->soft == at && t->expires == at + 1000000));
+    (void)i915_uncore_read(i915, RING_TIMESTAMP(RENDER_RING_BASE));
+    CHECK("time: an access under it leaves its time", t->soft == at);
     m.nlog = 0;
     kernel_ticks += 50;
-    CHECK("idle: a stopped tick past the deadline, the query asks for the next count",
-          i915_uncore_idle_ticks(i915) == 1 && i915_model_forcewake(&m)->req == 1u);
-    i915_uncore_tick(i915);
-    CHECK("idle: the late tick work releases once",
-          !i915->uncore.timer_armed && i915_model_forcewake(&m)->req == 0 &&
+    CHECK("time: late, it releases once",
+          hrtimers_pass() == 1 && hrtimer_left(t) == -1 && i915_model_forcewake(&m)->req == 0 &&
               i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 1);
-    kernel_ticks = 0xffffffffu;
-    CHECK("idle: armed across the counter's wrap",
-          i915_forcewake_get(i915) == 0 && (i915_forcewake_put(i915), fw_left(i915) == 2) &&
-              i915->uncore.timer_due == ((uint64_t)0xffffffffu + 2u) * 1000000u &&
-              i915_uncore_idle_ticks(i915) == 1);
-    fw_tick(i915);
-    CHECK("idle: one tick after, kept", fw_left(i915) == 1 && i915_model_forcewake(&m)->req == 1u);
-    fw_tick(i915);
-    CHECK("idle: released at its tick",
-          !i915->uncore.timer_armed && i915_model_forcewake(&m)->req == 0);
+    CHECK("suspend: refused under a reference",
+          i915_forcewake_get(i915) == 0 && i915_uncore_suspend(i915) == -EBUSY);
+    i915_forcewake_put(i915);
+    CHECK("suspend: forcewake released and the timer stopped",
+          i915_uncore_suspend(i915) == 0 && hrtimer_left(t) == -1 &&
+              i915_model_forcewake(&m)->req == 0);
+    m.nlog = 0;
+    i915->uncore.timer.fn(&i915->uncore.timer);
+    CHECK("suspend: a run it overtook writes nothing",
+          i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 0 && hrtimer_left(t) == -1);
     done(&m);
 }
 
@@ -490,8 +481,8 @@ static void row_forcewake_slow_stuck(void)
     CHECK("slow ack: no timeout", i915->hw.timeouts == 0);
     m.now_us = 0;
     i915_forcewake_put(i915);
-    fw_tick(i915);
-    fw_tick(i915);
+    fw_ms();
+    fw_ms();
     CHECK("slow release: the request withdrawn by the timer, no wait",
           m.now_us == 0 && i915_model_forcewake(&m)->req == 0);
     m.now_us = 0;
@@ -551,14 +542,13 @@ static void row_uncore_read(void)
     CHECK("read: taken for the release timer",
           i915_model_find_write(&m, FORCEWAKE_MT, 0x00010001u, 0) >= 0 &&
               i915_model_find_write(&m, FORCEWAKE_MT, 0x00010000u, 0) < 0 &&
-              i915->uncore.wake_count == 0 && fw_left(i915) == 2);
+              i915->uncore.wake_count == 0 && fw_left(i915) == 1);
     m.nlog = 0;
     CHECK("read: a second under the timer's reference, no handshake",
           i915_uncore_read(i915, RING_TIMESTAMP(RENDER_RING_BASE)) == 0x1234u &&
-              i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 0 && fw_left(i915) == 2);
-    fw_tick(i915);
-    fw_tick(i915);
-    CHECK("read: released by the timer's second tick",
+              i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 0 && fw_left(i915) == 1);
+    fw_ms();
+    CHECK("read: released by the timer",
           i915_model_find_write(&m, FORCEWAKE_MT, 0x00010000u, 0) >= 0 && fw_left(i915) == 0);
     m.nlog = 0;
     i915_model_poke(&m, DEIMR, 0x55u);
@@ -571,8 +561,8 @@ static void row_uncore_read(void)
           i915_uncore_read(i915, RING_TIMESTAMP(RENDER_RING_BASE)) == 0x1234u &&
               i915_model_count(&m, I915_MODEL_WRITE, FORCEWAKE_MT) == 0);
     i915_forcewake_put(i915);
-    fw_tick(i915);
-    fw_tick(i915);
+    fw_ms();
+    fw_ms();
     i915_model_forcewake(&m)->ack_stuck = 1;
     CHECK("read: a GT register without forcewake reads all ones",
           i915_uncore_read(i915, RING_TIMESTAMP(RENDER_RING_BASE)) == 0xffffffffu &&
@@ -1226,46 +1216,12 @@ void mutex_unlock(struct mutex *m)
 }
 
 /** Run every row; 0 when all pass. */
-extern int64_t host_i915_deadline;
-
-/** The release clock stays in milliseconds while the scheduler uses 4 ms. */
-static void row_forcewake_fine(void)
+int main(void)
 {
-    struct i915_model m;
-    struct drm_i915_private *i915 = fresh(&m);
-    uint64_t start = kernel_ticks;
-
-    i915_uncore_init(i915);
-    CHECK("fine: arm two milliseconds", i915_forcewake_get(i915) == 0);
-    i915_forcewake_put(i915);
-    CHECK("fine: published release timestamp",
-          host_i915_deadline == (int64_t)i915->uncore.timer_due);
-    CHECK("fine: deadline independent of HZ", i915->uncore.timer_due == (start + 2u) * 1000000u);
-    i915_uncore_tick(i915);
-    CHECK("fine: service before the deadline keeps forcewake", i915_model_forcewake(&m)->req == 1);
-    kernel_ticks++;
-    i915_uncore_tick(i915);
-    CHECK("fine: one millisecond is early", i915_model_forcewake(&m)->req == 1);
-    CHECK("fine: separate millisecond polling", i915_uncore_idle_ticks(i915) == 1);
-    kernel_ticks++;
-    i915_uncore_tick(i915);
-    CHECK("fine: two milliseconds release before a four-ms tick",
-          i915_model_forcewake(&m)->req == 0 && !i915->uncore.timer_armed);
-    done(&m);
-}
-
-int main(int argc, char **argv)
-{
-    if (argc == 2 && !__builtin_strcmp(argv[1], "--fine-forcewake")) {
-        row_forcewake_fine();
-        printf("i915 fine forcewake: %s\n", fails ? "FAIL" : "OK");
-        return fails != 0;
-    }
-    row_forcewake_fine();
     row_uncore_init();
     row_forcewake();
     row_forcewake_timer();
-    row_forcewake_idle();
+    row_forcewake_time();
     row_forcewake_slow_stuck();
     row_uncore_read();
     row_fifo();
