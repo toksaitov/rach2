@@ -7115,24 +7115,21 @@ long sys_pivot_root(isr_params_t *params)
 }
 
 /**
- * The removal rule for the name `leaf` in the directory `parent` of a type
- * other than the KRFFS root, which has its own copy of the rule beside its
- * node fields (`cred_sticky_ok`): write permission on the directory, and in
- * a sticky directory the entry's owner, the directory's owner, or a
- * privileged caller. A name the directory does not have passes, since no one
- * owns it. Returns 0, -EACCES, -EPERM, or the type's error.
+ * Who may remove the name `leaf` from the directory `parent` of a type other
+ * than the KRFFS root, which has its own copy of the rule beside its node
+ * fields (`cred_sticky_ok`): from a sticky directory the entry's owner, the
+ * directory's owner, or a privileged caller, and from any other whoever may
+ * write it, which the caller has just checked under the directory's lock
+ * (`dir_recheck`). A name the directory does not have passes, since no one
+ * owns it. Returns 0, -EPERM, or the type's error.
  */
 static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
 {
     struct vfs_stat pst, est;
     void *node;
-    int rc = cred_access_ref(parent, CRED_W, 0);
+    int rc = vfs_getattr(parent->mnt, parent->node, &pst);
 
-    if (rc != 0) {
-        return rc;
-    }
-    rc = vfs_getattr(parent->mnt, parent->node, &pst);
-    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
+    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == proc_fsuid(current_proc)) {
         return rc;
     }
     rc = parent->mnt->type->ops->lookup(parent->mnt, parent->node, leaf, &node);

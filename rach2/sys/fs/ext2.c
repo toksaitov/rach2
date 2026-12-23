@@ -2279,7 +2279,8 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
 
 /* ---- attributes ---- */
 
-/** Read the held inode's type, permissions and owner IDs for a path walk. */
+/** Read the held inode's type, permissions, owner IDs and the flags lsattr
+ * sees, for a path walk and the guards of a change (`walk_attrs`). */
 static void ext2_walk_attrs(void *node, struct vfs_stat *st)
 {
     const struct ext2_node *n = node;
@@ -2287,6 +2288,8 @@ static void ext2_walk_attrs(void *node, struct vfs_stat *st)
     st->mode = n->mode;
     st->uid = n->uid;
     st->gid = n->gid;
+    st->flags = n->flags & EXT2_FL_USER_VISIBLE;
+    st->flags_known = 1;
 }
 
 /**
@@ -2332,9 +2335,7 @@ static int ext2_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     st->ctime_nsec = n->ctime.nsec;
     st->blocks = n->blocks;
     st->blocks_known = 1;
-    st->flags = n->flags & EXT2_FL_USER_VISIBLE;
     st->generation = n->generation;
-    st->flags_known = 1;
     st->generation_known = 1;
     return 0;
 }
