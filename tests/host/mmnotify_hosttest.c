@@ -12,6 +12,8 @@
  * host-deps: tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
@@ -363,6 +365,18 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
         *rem = n % d;
     }
     return n / d;
+}
+
+/** The model's records stay for its whole run, so none is counted. */
+void proc_ref_get(process_t *p)
+{
+    (void)p;
+}
+
+/** Let go of a record that `proc_ref_get` did not count. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
 }
 
 /** NULL: no row looks a process up by its id. */

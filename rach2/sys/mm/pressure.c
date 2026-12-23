@@ -1880,6 +1880,19 @@ static void stall_note(size_t free)
     stall_wake();
 }
 
+/** Whether the ranking of the second `second` takes the space `mm` of `p`,
+ * which it meets for the first time: one that asked for a frame lately and
+ * that no choice has ended or spares. */
+static int rank_takes(struct mm *mm, const process_t *p, uint32_t second)
+{
+    if (mm->rank_scored == second) {
+        return 0;
+    }
+    mm->rank_scored = second;
+    return mm->rank_asked != 0 && second - mm->rank_asked < RANK_RECENT && !mm->oom_victim &&
+           !p->tg->exiting && !rank_spared(p);
+}
+
 /**
  * Rank the spaces once a second from the tick: of those a thread of which
  * asked for a frame in the last RANK_RECENT seconds (`rank_count`), the one
@@ -1891,12 +1904,12 @@ static void stall_note(size_t free)
  * runaway stays first while it asks, through the minute or more in which
  * swap is full and its faults are refused, and the space that waits at the
  * reserve is the one the rule ends. A spared process (`rank_spared`) never
- * ranks. The big lock is held.
+ * ranks.
  */
 static void rank_note(void)
 {
     uint64_t now = tick_count();
-    uint32_t second = rank_second;
+    uint32_t second = rank_second, list, flags;
     size_t total = frame_total_count();
     int64_t best = 0, score;
     const process_t *p;
@@ -1906,25 +1919,27 @@ static void rank_note(void)
         return;
     }
     rank_read_at = now;
-    for (p = proc_list; p; p = p->next) {
+    list = tasklist_read_lock();
+    proc_for_each(p)
+    {
+        flags = task_lock(p);
         mm = p->mm;
-        if (!mm || p->state == PROC_UNUSED || mm->rank_scored == second) {
-            continue;
+        if (mm && p->state != PROC_UNUSED && rank_takes(mm, p, second)) {
+            score = (int64_t)(mm_resident(mm) + mm_swapents(mm)) +
+                    (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
+            if (!first || score > best) {
+                best = score;
+                mm_hold(mm);
+                mm_unhold(first);
+                first = mm;
+            }
         }
-        mm->rank_scored = second;
-        if (mm->rank_asked == 0 || second - mm->rank_asked >= RANK_RECENT || mm->oom_victim ||
-            p->tg->exiting || rank_spared(p)) {
-            continue;
-        }
-        score = (int64_t)(mm_resident(mm) + mm_swapents(mm)) +
-                (int64_t)p->tg->oom_score_adj * (int64_t)(total / 1000u);
-        if (!first || score > best) {
-            best = score;
-            first = mm;
-        }
+        task_unlock(p, flags);
     }
+    tasklist_read_unlock(list);
     if (first) {
         first->rank_first = second + 1u;
+        mm_unhold(first);
     }
     rank_second = second + 1u;
 }
@@ -2214,34 +2229,45 @@ static int oom_protected(const process_t *p)
     return oom_system_task(p) || p->tg->oom_score_adj == OOM_SCORE_ADJ_MIN;
 }
 
-/** The thread with an address space for `p`'s process, or NULL. The
- * leader can have exited while other threads still use the space. */
-static const process_t *oom_thread(const process_t *p)
+/** The thread with an address space for `p`'s process, with its record's
+ * lock held and the flags for `task_unlock` in `*flags`, or NULL with none:
+ * Linux's find_lock_task_mm. The leader can have exited while other threads
+ * still use the space. The caller holds the list lock. */
+static const process_t *oom_lock_thread(const process_t *p, uint32_t *flags)
 {
     const process_t *t;
 
+    *flags = task_lock(p);
     if (p->mm) {
         return p;
     }
+    task_unlock(p, *flags);
     tgroup_for_each(t, p->tg)
     {
+        *flags = task_lock(t);
         if (t->mm) {
             return t;
         }
+        task_unlock(t, *flags);
     }
     return NULL;
 }
 
-/** The thread to score for `p`, or NULL when the process is ineligible. */
-static const process_t *oom_candidate(const process_t *p)
+/** `oom_lock_thread` for the thread to score for `p`, or NULL, with no lock
+ * held, when the process is ineligible. */
+static const process_t *oom_candidate(const process_t *p, uint32_t *flags)
 {
     const process_t *t;
 
     if (oom_protected(p)) {
         return NULL;
     }
-    t = oom_thread(p);
-    return t && t->mm->dir && !t->mm->reaped && !t->vfork_waiting ? t : NULL;
+    t = oom_lock_thread(p, flags);
+    if (t && (!t->mm->dir || t->mm->reaped || t->vfork_waiting)) {
+        task_unlock(t, *flags);
+        t = NULL;
+    }
+    return t;
 }
 
 /** Set the adjustment of `tg` and, for a privileged writer, its floor. */
@@ -2257,6 +2283,8 @@ int mem_oom_adjust(struct process *p, int value)
 {
     int privileged = ns_capable(current_proc, NULL, CAP_SYS_RESOURCE);
     const process_t *t, *q;
+    struct mm *mm = NULL;
+    uint32_t list, flags;
 
     if (value < OOM_SCORE_ADJ_MIN || value > OOM_SCORE_ADJ_MAX) {
         return -EINVAL;
@@ -2265,20 +2293,30 @@ int mem_oom_adjust(struct process *p, int value)
         return -EACCES;
     }
     oom_set_adjustment(p->tg, value, privileged);
-    t = oom_thread(p);
-    if (!t || p->vfork_waiting || t->mm->users == 1) {
-        return 0;
+    list = tasklist_read_lock();
+    t = oom_lock_thread(p, &flags);
+    if (t) {
+        if (!p->vfork_waiting && t->mm->users != 1) {
+            mm = t->mm;
+            mm_hold(mm);
+        }
+        task_unlock(t, flags);
     }
-    for (q = proc_list; q; q = q->next) {
-        if (q->mm == t->mm && q->tg != p->tg && !oom_system_task(q) && !q->vfork_waiting) {
-            oom_set_adjustment(q->tg, value, privileged);
+    if (mm) {
+        proc_for_each(q)
+        {
+            if (q->mm == mm && q->tg != p->tg && !oom_system_task(q) && !q->vfork_waiting) {
+                oom_set_adjustment(q->tg, value, privileged);
+            }
         }
     }
+    tasklist_read_unlock(list);
+    mm_unhold(mm);
     return 0;
 }
 
 /** Linux 6.12's badness in pages: the resident pages, the swap entries and
- * the page tables. */
+ * the page tables. The caller holds the record's lock. */
 static int64_t oom_badness(const process_t *p, size_t total)
 {
     struct mm *mm = p->mm;
@@ -2289,14 +2327,19 @@ static int64_t oom_badness(const process_t *p, size_t total)
 
 unsigned long mem_oom_score(const struct process *p)
 {
-    const process_t *t = oom_candidate(p);
+    uint32_t flags, list = tasklist_read_lock();
+    const process_t *t = oom_candidate(p, &flags);
     size_t total = frame_total_count();
-    int64_t points, scaled;
+    int64_t points = 0, scaled;
 
+    if (t) {
+        points = oom_badness(t, total) * 1000;
+        task_unlock(t, flags);
+    }
+    tasklist_read_unlock(list);
     if (!t || total == 0) {
         return 0;
     }
-    points = oom_badness(t, total) * 1000;
     scaled = (int64_t)tick_div64(points < 0 ? (uint64_t)-points : (uint64_t)points, total, NULL);
     return (unsigned long)((1000 + (points < 0 ? -scaled : scaled)) * 2 / 3);
 }
@@ -2492,7 +2535,7 @@ void mem_start(void)
 }
 
 /** Whether every process sharing `mm` may be killed with its owner. The
- * caller holds the big lock. */
+ * caller holds the list lock. */
 static int oom_may_kill_space(const struct mm *mm)
 {
     const process_t *p;
@@ -2500,7 +2543,8 @@ static int oom_may_kill_space(const struct mm *mm)
     if (mm->users == 1) {
         return 1;
     }
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         if (p->mm == mm && oom_protected(p)) {
             return 0;
         }
@@ -2514,14 +2558,69 @@ static int oom_group_of(const process_t *p)
     return charge_ops ? charge_ops->group_of(p) : 0;
 }
 
-/** End `victim` and other processes using its space for `reason`, and put
- * the space on the list a choice waits for, with the big lock held. A thread
- * group takes the signal once, even during a fork. */
-static void oom_kill(const process_t *victim, int reason)
+/* A victim chosen: the thread, with a reference to its record; its space,
+ * with a hold of the record alone; its score; and the pages of its tables,
+ * which are read while the thread keeps them. All 0 for none. */
+struct oom_choice {
+    process_t *thread;
+    struct mm *mm;
+    int64_t score;
+    unsigned long tables;
+};
+
+/** Let go of what `c` holds, which is then no choice. */
+static void oom_choice_drop(struct oom_choice *c)
 {
-    struct mm *mm = victim->mm;
+    if (c->thread) {
+        proc_ref_put(c->thread);
+    }
+    mm_unhold(c->mm);
+    k_memset(c, 0, sizeof(*c));
+}
+
+/** Make the process that the record `p` stands for the choice `c` if it may
+ * be ended for `reason` among `member`'s (`mem_oom_kill_in`) and scores
+ * above the choice so far. The caller holds the list lock. */
+static void oom_consider(process_t *p, int reason, int (*member)(int group, const void *arg),
+                         const void *arg, struct oom_choice *c)
+{
+    const process_t *t;
+    int64_t score;
+    uint32_t flags;
+
+    if (!signal_process_target(p) || p->tg->exiting || (member && !member(oom_group_of(p), arg))) {
+        return;
+    }
+    t = oom_candidate(p, &flags);
+    if (!t) {
+        return;
+    }
+    if (!t->mm->oom_victim &&
+        (reason != OOM_SWAP || mm_swapents(t->mm) * 20u > swap_total_pages())) {
+        score = oom_badness(t, frame_total_count());
+        if ((!c->thread || score > c->score) && oom_may_kill_space(t->mm)) {
+            oom_choice_drop(c);
+            c->thread = (process_t *)(unsigned long)t;
+            proc_ref_get(c->thread);
+            c->mm = t->mm;
+            mm_hold(c->mm);
+            c->score = score;
+            c->tables = mmu_user_table_pages(t->mm->dir);
+        }
+    }
+    task_unlock(t, flags);
+}
+
+/** End the victim `c` and other processes using its space for `reason`, and
+ * put the space on the list a choice waits for, with the big lock held. A
+ * thread group takes the signal once, even during a fork. */
+static void oom_kill(const struct oom_choice *c, int reason)
+{
+    const process_t *victim = c->thread;
+    struct mm *mm = c->mm;
     struct k_siginfo info = {0};
     process_t *p;
+    uint32_t flags;
 
     mm->oom_victim = 1;
     mm->oom_group = oom_group_of(victim);
@@ -2542,8 +2641,10 @@ static void oom_kill(const process_t *victim, int reason)
          "%lu kib page tables, oom_score_adj %d",
          victim->tgid, victim->comm, oom_reason_names[reason],
          mm_resident(mm) * (PAGE_SIZE / 1024u), mm_swapents(mm) * (PAGE_SIZE / 1024u),
-         mmu_user_table_pages(mm->dir) * (PAGE_SIZE / 1024u), victim->tg->oom_score_adj);
-    for (p = proc_list; p; p = p->next) {
+         c->tables * (PAGE_SIZE / 1024u), victim->tg->oom_score_adj);
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (signal_process_target(p)) {
             const process_t *t;
 
@@ -2556,6 +2657,7 @@ static void oom_kill(const process_t *victim, int reason)
             }
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 /** A region removed whole keeps every other region where it is
@@ -2618,15 +2720,18 @@ static int oom_space_dying(struct mm *mm)
     if (mm->reaped) {
         return 0;
     }
-    for (p = proc_list; p; p = p->next) {
+    irq = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (p->state != PROC_UNUSED && p->mm == mm) {
             if (!p->uninterruptible) {
-                return 1;
+                break;
             }
             users++;
         }
     }
-    if (!mm_get_live(mm)) {
+    tasklist_read_unlock(irq);
+    if (p || !mm_get_live(mm)) {
         return 1;
     }
     irq = kirq_save();
@@ -2763,59 +2868,58 @@ static int last_spares(int reason)
     return 1;
 }
 
+/** Choose the process that scores highest among those that may be ended for
+ * `reason` among `member`'s, in `*c`, which the caller drops: whether there
+ * is one. */
+static int oom_choose(int reason, int (*member)(int group, const void *arg), const void *arg,
+                      struct oom_choice *c)
+{
+    uint32_t flags = tasklist_read_lock();
+    process_t *p;
+
+    k_memset(c, 0, sizeof(*c));
+    proc_for_each(p)
+    {
+        oom_consider(p, reason, member, arg, c);
+    }
+    tasklist_read_unlock(flags);
+    return c->thread != NULL;
+}
+
 int mem_oom_kill_in(int reason, int (*member)(int group, const void *arg), const void *arg,
                     const struct process **victim)
 {
-    process_t *p;
-    const process_t *chosen = NULL;
-    int64_t best = 0;
-    size_t total = frame_total_count();
+    struct oom_choice c;
 
     if (mem_oom_dying_in(member, arg) || (!member && last_spares(reason))) {
         return 1;
     }
-    for (p = proc_list; p; p = p->next) {
-        const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
-        int64_t score;
-
-        if (!t || t->mm->oom_victim || p->tg->exiting ||
-            (member && !member(oom_group_of(p), arg)) ||
-            (reason == OOM_SWAP && mm_swapents(t->mm) * 20u <= swap_total_pages())) {
-            continue;
-        }
-        score = oom_badness(t, total);
-        if ((!chosen || score > best) && oom_may_kill_space(t->mm)) {
-            chosen = t;
-            best = score;
-        }
-    }
-    if (!chosen) {
+    if (!oom_choose(reason, member, arg, &c)) {
         if (reason != OOM_STALL && reason != OOM_SWAP) {
             oom_refuse(reason);
         }
         return 0;
     }
-    oom_kill(chosen, reason);
+    oom_kill(&c, reason);
     if (victim) {
-        *victim = chosen;
+        *victim = c.thread;
     }
+    oom_choice_drop(&c);
     return 2;
 }
 
+/** Each is chosen as `mem_oom_kill_in` chooses one, the highest score first;
+ * a space already ended is no choice, so the choices end. */
 unsigned int mem_oom_kill_all_in(int reason, int (*member)(int group, const void *arg),
                                  const void *arg)
 {
-    process_t *p;
+    struct oom_choice c;
     unsigned int n = 0;
 
-    for (p = proc_list; p; p = p->next) {
-        const process_t *t = signal_process_target(p) ? oom_candidate(p) : NULL;
-
-        if (t && !t->mm->oom_victim && !p->tg->exiting && member(oom_group_of(p), arg) &&
-            oom_may_kill_space(t->mm)) {
-            oom_kill(t, reason);
-            n++;
-        }
+    while (oom_choose(reason, member, arg, &c)) {
+        oom_kill(&c, reason);
+        oom_choice_drop(&c);
+        n++;
     }
     return n;
 }
