@@ -157,6 +157,16 @@ int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *nod
                    uint32_t cap);
 
 /**
+ * The directory the directory `node` of `mnt`, a mount's base, is in, into
+ * `*dir` with a hold, and its name there into `name`, as `dcache_name_of`
+ * gives it: the name's length, or -ENOENT with nothing held. A directory has
+ * one name, so its entry says both, as Linux's dentry does. Does not sleep,
+ * and may run without the big lock.
+ */
+int dcache_parent_of(const struct vfs_mount *mnt, const void *node, void **dir, char *name,
+                     uint32_t cap);
+
+/**
  * Forget the entry `name` of `dir` on `mnt`, a mount's base: before a mutator
  * removes the name, so that the type finds none of the cache's holds on what
  * it removes, and after one that failed or that made the name and gave no

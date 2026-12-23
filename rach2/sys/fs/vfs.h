@@ -2601,6 +2601,16 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 int vfs_node_path_unlocked(struct vfs_mount *mnt, void *node, char *out, uint32_t cap);
 
 /**
+ * The directory the directory `node` of `mnt`, which the caller holds, is in,
+ * its inode number into `*dir_ino`, and the name it has there, into `leaf` of
+ * VFS_NAME_MAX + 1 bytes, as the name cache has them (`dcache_parent_of`), as
+ * Linux reads a dentry's `d_parent` and `d_name`: 0, or -1 when the cache has
+ * no such name, on a type that keeps none there among others. Needs the big
+ * lock only for a type whose `put` does; may sleep.
+ */
+int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf);
+
+/**
  * The path of the caller's root from the root of the mount table, into `out`
  * of `cap` bytes, for a caller without the big lock, which judges it as it
  * does `vfs_node_path_unlocked`'s: "/" for a process with no root of its own.

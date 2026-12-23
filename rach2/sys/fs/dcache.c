@@ -1025,25 +1025,62 @@ void *dcache_forget_victim(struct vfs_mount *mnt, void *dir, const char *name)
     return node;
 }
 
+/** The positive entry of `mnt` that names `node`, in the directory `dir` or
+ * with NULL in any, its name shorter than `cap`, copied to `name`; or NULL.
+ * Under the cache lock. */
+static struct dentry *naming(const struct vfs_mount *mnt, const void *dir, const void *node,
+                             char *name, uint32_t cap)
+{
+    struct dentry *e;
+    uint32_t i;
+
+    for (e = nodes[chain_of(node)]; e; e = e->by_node.next) {
+        if (e->node == node && (!dir || e->dir == dir) && e->mnt == mnt && e->len < cap) {
+            for (i = 0; i <= e->len; i++) {
+                name[i] = e->name[i];
+            }
+            return e;
+        }
+    }
+    return 0;
+}
+
 /** Copy a positive entry's name under the cache lock. See dcache.h. */
 int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
                    uint32_t cap)
 {
     struct dentry *e;
-    uint32_t flags, i;
+    uint32_t flags;
+    int rc;
+
+    if (!node || entries == 0) {
+        return -ENOENT;
+    }
+    flags = spin_lock_irqsave(&dcache_lock);
+    e = naming(mnt, dir, node, name, cap);
+    rc = e ? (int)e->len : -ENOENT;
+    spin_unlock_irqrestore(&dcache_lock, flags);
+    return rc;
+}
+
+/** The entry holds its directory while it is in the cache, so that the hold
+ * for the caller is taken under the cache lock. See dcache.h. */
+int dcache_parent_of(const struct vfs_mount *mnt, const void *node, void **dir, char *name,
+                     uint32_t cap)
+{
+    struct dentry *e;
+    uint32_t flags;
     int rc = -ENOENT;
 
     if (!node || entries == 0) {
         return -ENOENT;
     }
     flags = spin_lock_irqsave(&dcache_lock);
-    for (e = nodes[chain_of(node)]; e && rc < 0; e = e->by_node.next) {
-        if (e->node == node && e->dir == dir && e->mnt == mnt && e->len < cap) {
-            for (i = 0; i <= e->len; i++) {
-                name[i] = e->name[i];
-            }
-            rc = (int)e->len;
-        }
+    e = naming(mnt, 0, node, name, cap);
+    if (e) {
+        e->mnt->type->ops->hold(e->mnt, e->dir);
+        *dir = e->dir;
+        rc = (int)e->len;
     }
     spin_unlock_irqrestore(&dcache_lock, flags);
     return rc;
