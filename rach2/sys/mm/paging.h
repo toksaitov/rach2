@@ -239,9 +239,9 @@ struct vm_spaces;
  * too, so the child faults in zero pages of its own, and so are the regions
  * of files with no page of the process's own, whose pages the child faults
  * in from the file. The caller has called `mm_note_anon` for the whole
- * space, and holds its regions' lock to write and the big lock, which the
- * walk lets go between two leaf tables. Returns 0,
- * or -1 when a page table of the child cannot be had.
+ * space, and holds its regions' lock to write, which it took with the big
+ * lock held; the walk lets the big lock go and takes it back at its end.
+ * Returns 0, or -1 when a page table of the child cannot be had.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child);
 
@@ -468,10 +468,11 @@ int mem_lock_room(unsigned long have, unsigned long pages);
  * The tables stay, for `free_page_directory`. The last user of an address
  * space calls it (`mm_put`), once no other processor translates through
  * `dir` (`smp_space_release`), so that one flush at the end, on this
- * processor alone, is enough. The walk gives way to the big lock's waiters
- * and the tick's switch every bounded batch of pages (`sched_give_way`), so
- * the caller has made `dir` unreachable first: no thread, address space or
- * processor names it. Each architecture's mmu.c defines it.
+ * processor alone, is enough. The walk needs no big lock, and gives way to
+ * its waiters, when the caller holds it, and to the tick's switch every
+ * bounded batch of pages (`sched_give_way`), so the caller has made `dir`
+ * unreachable first: no thread, address space or processor names it. Each
+ * architecture's mmu.c defines it.
  */
 void free_user_pages(page_dir_t *dir);
 
@@ -1122,11 +1123,15 @@ void frame_unpin(uintptr_t phys);
 int frame_pinned(uintptr_t phys);
 
 /**
- * Tell the reverse map (rmap.h) that the user entry `e` of `dir` at `va`
- * is taken away, before the frame's reference is dropped: for a walk that
- * frees a space's pages outside paging.c (`free_user_pages`).
+ * Free the pages of `table`, the leaf table at `phys` of the dead space of
+ * `dir`, whose first entry maps `va`, for `free_user_pages`: each user page,
+ * one with no access (PROT_NONE) too, loses its entry, its record in the
+ * reverse map (rmap.h) and then its reference, a run of them at a time, and
+ * a swap entry gives its slot back (`swap_entry_free`). An entry that names
+ * frame 0 or the table itself is corrupt and is cleared without touching a
+ * frame. Returns whether a page went, whose translation the caller flushes.
  */
-void paging_entry_gone(page_dir_t *dir, uintptr_t va, pte_t e);
+int paging_free_table(page_dir_t *dir, uintptr_t phys, pte_t *table, uintptr_t va);
 
 struct mm;
 

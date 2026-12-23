@@ -24,6 +24,7 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../mm/pressure.h"
 #include "../mm/usercopy.h"
 
 /* The big lock's word: 1 while a processor holds it. Which one does is in
@@ -2350,6 +2351,31 @@ void bkl_take_as(int depth, int key)
                              ? cpu->current->orig_nr
                              : -1;
         cpu->bkl_depth = depth;
+    }
+}
+
+int bkl_pause(void)
+{
+    uint32_t flags;
+    int depth;
+
+    if (!kirq_enabled() || in_interrupt()) {
+        return 0;
+    }
+    flags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(flags);
+    return depth;
+}
+
+void bkl_resume(int depth)
+{
+    uint32_t flags;
+
+    if (depth > 0) {
+        flags = kirq_save();
+        bkl_take(depth);
+        kirq_restore(flags);
     }
 }
 

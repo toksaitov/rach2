@@ -315,9 +315,12 @@ int mm_get_live(struct mm *mm);
  * kernel's with the last count; a thread that gives up its own space goes
  * there before its put (`mm_drop`), since another holder's may be the last.
  * The directory leaves the space, its count and the table of spaces by
- * directory before its pages are freed, so that the walks, which give way
- * every bounded batch (`free_user_pages`), work on tables nothing else
- * reaches: a holder that is not a user finds no directory, as after the put.
+ * directory, with the regions' lock held to write, before its pages are
+ * freed, so that the walks, which run without the big lock
+ * (`free_user_pages`), work on tables nothing else reaches: a holder that is
+ * not a user, as reclaim is, reads the directory under that lock and finds
+ * none, as after the put. The end takes the big lock itself for what needs
+ * it, the ranges and the files.
  * Linux's exit_mmap likewise frees the regions with preemption on and the
  * space unreachable (mm/mmap.c:1957-1969).
  */
@@ -364,8 +367,9 @@ void mm_unhold(struct mm *mm);
  * to read or, for a walk that changes them, to write. The change of
  * entries that takes a present page away or takes a right from it holds
  * the big lock as well (`unmap_user_range`, `paging_protect_range`,
- * `paging_move_range`), so that code under the big lock that does not
- * sleep may touch user memory after a residency check that let the
+ * `paging_move_range`), or, a fork's copy, has held it since it got the
+ * lock to write (`paging_fork_copy`), so that code under the big lock that
+ * does not sleep may touch user memory after a residency check that let the
  * regions' lock go, as the callers of `vm_resident` do. Code without the
  * big lock that maps what it read elsewhere, as KVM's fault does, holds
  * the regions' lock to read and counts on `changing` and `changes` for the

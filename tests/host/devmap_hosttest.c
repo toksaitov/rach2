@@ -326,6 +326,18 @@ void bkl_exit(void)
     }
 }
 
+/** 0: no other processor waits for the big lock here. */
+int bkl_pause(void)
+{
+    return 0;
+}
+
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
+{
+    (void)depth;
+}
+
 /** No hold of the big lock is measured here, so no scope is named. */
 const char *bkl_mem_scope(int kind, const char *site)
 {
@@ -396,6 +408,14 @@ void rmap_remove(struct page_dir *dir, uintptr_t va, uintptr_t phys)
     (void)dir;
     (void)va;
     (void)phys;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_remove_run(struct page_dir *dir, const struct rmap_old *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */

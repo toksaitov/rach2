@@ -234,6 +234,18 @@ void bkl_enter(void)
 void bkl_exit(void)
 {}
 
+/** 0: the test runs under the big lock throughout. */
+int bkl_pause(void)
+{
+    return 0;
+}
+
+/** Nothing: `bkl_pause` lets nothing go. */
+void bkl_resume(int depth)
+{
+    (void)depth;
+}
+
 /** Nothing: kmmput does not run here. */
 void arch_irq_enable(void)
 {}

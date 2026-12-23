@@ -542,6 +542,21 @@ void kirq_restore(uint32_t flags)
     irqs_off = flags;
 }
 
+/** Whether the model's interrupts are on. */
+int kirq_enabled(void)
+{
+    return !irqs_off;
+}
+
+/* Whether the caller stands for an interrupt's handler. */
+static int handling;
+
+/** What the row says (`handling`). */
+int in_interrupt(void)
+{
+    return handling;
+}
+
 /* ---- the rows ---- */
 
 /* Three directories, which smp.c only compares, so any distinct addresses
@@ -761,6 +776,41 @@ static void row_kthread_counts(void)
     (void)smp_calls_store(NULL, NULL, 1);
     text[smp_calls_show(NULL, text, sizeof(text) - 1)] = 0;
     check(!has_line(text, "kthread "), "a write zeroes the kernel threads' lines");
+}
+
+/**
+ * `bkl_pause` lets the big lock go whole, whatever its depth, and
+ * `bkl_resume` takes it back at that depth, both with interrupts on after;
+ * where the caller could not sleep, with interrupts off or in an interrupt,
+ * and where it holds nothing, neither does anything.
+ */
+static void row_bkl_pause(void)
+{
+    int depth;
+
+    bkl_tally[0] = tally_rows[0];
+    cpu_table[0].current = &self;
+    cpu_table[0].bkl_depth = 0;
+    irqs_off = 0;
+    check(bkl_pause() == 0 && !bkl_held(), "a caller without the big lock has nothing to pause");
+    bkl_enter();
+    bkl_enter();
+    depth = bkl_pause();
+    check(depth == 2 && bkl_word == 0u && !irqs_off, "a pause lets both holds go at once");
+    bkl_resume(depth);
+    check(cpu_table[0].bkl_depth == 2 && bkl_word == 1u && !irqs_off,
+          "and the resume takes both back");
+    irqs_off = 1;
+    check(bkl_pause() == 0 && bkl_word == 1u, "nothing goes with interrupts off");
+    irqs_off = 0;
+    handling = 1;
+    check(bkl_pause() == 0 && bkl_word == 1u, "or in an interrupt");
+    handling = 0;
+    bkl_resume(0);
+    check(cpu_table[0].bkl_depth == 2, "and a resume of nothing takes nothing");
+    bkl_exit();
+    bkl_exit();
+    bkl_tally[0] = bkl_tally_boot;
 }
 
 /* What the borrower of a loan of the big lock found while it held it, and
@@ -1074,6 +1124,7 @@ int main(void)
     row_sample_stack();
     row_bkl_counts();
     row_kthread_counts();
+    row_bkl_pause();
     row_bkl_lend();
     row_bkl_open();
     row_call();
