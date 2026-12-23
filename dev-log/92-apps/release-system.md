@@ -415,6 +415,22 @@ No program changes. The verbs of run.sh are the seventh install's. The way back 
 
 On 2026-12-24 `run.sh` ran once in the UEFI guest, from the eighth install's end, all in memory, and passed: `load` with the 20 paths deleted first in 9 s, `trial` in 32 s, `commit` in 151 s and `back` in 33 s. `commit` ended with `volumes` by the script changed after the eighth install, and `e2fsck` found nothing on either volume. The files at the four starts, and the slots, the menu, the profile and the record after `back`, were as in the eighth's walk. The 19 power cuts and `try` and `untry` with these values did not run.
 
+## The tenth install
+
+Task 6900 built the system of 3fb7b9877, `later/tenth-system`, with the ninth install as what it replaces. The LENOVO does not have it yet. That commit is one sentence of `nix/Readme.md` over 82a20f064, the closed head of `later/tenth`, whose changes are the kernel's alone: without it the system would have the ninth's path, and `rach2-generation publish` arms nothing for a system that runs already.
+
+| | |
+|---|---|
+| System | `/nix/store/aj5smx47a5rm3av40i2b3nqb8da69s35-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `3828a08442388f3968300c7083fe11d7266ddf26acbac15adce52d41a0ba16cd`, the same from either commit |
+| Store paths that `c46jn32c` lacks | 5: an export of 10,940,680 bytes, 13,484 KiB and 1,084 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `c46jn32c` with `755168249ecd`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-10/`.
+
+`try` and `untry` are for a kernel alone on the tenth system, as those of the ninth were on the ninth. They use its twin, `/nix/store/zg1y6bdl8ra485p6ga1bdg64bi35946b-nixos-system-rach2-27.05pre-git`, built from 3fb7b9877 in the same way: 5 paths, an export of 10,940,680 bytes, 13,484 KiB and 1,084 inodes.
+
+On 2026-12-24 `run.sh` ran once in the UEFI guest, from the ninth install's end, all in memory, and passed: `load` with the 5 paths deleted first in 3 s, `trial` in 28 s, `commit` in 141 s and `back` in 34 s. `commit` ended with `volumes`, and `e2fsck` found nothing on either volume. The 19 power cuts and `try` and `untry` with these values did not run.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:

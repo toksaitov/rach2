@@ -111,7 +111,7 @@ The directory's block could stay in the cache, with the file's lower count, and 
 
 The host was shared, so the times are rough; the counts are not. The window of the start of step 1 did not come (#6881); the container was ready by then. On the LENOVO the removals took 0.48 s more on the disk than in memory; by the count of the writes step 2 takes back about 0.4 s of it. No start on the LENOVO has shown it yet.
 
-**Why a last name may wait.** What a free changes follows the name's block by itself: the inode's part of the table block takes the order, the bitmaps go after the table block, and no block and no inode is given out before the bitmap with its clear bit is written. A pointer block and an attribute block take no order, so a file with either (from 48 KiB on) has its last name written at the call as before.
+**Why a last name may wait.** What a free changes follows the name's block by itself: the inode's part of the table block takes the order, the bitmaps go after the table block, and no block and no inode is given out before the bitmap with its clear bit is written. A pointer block and an attribute block take no order, so a file with either (above 48 KiB) has its last name written at the call as before.
 
 **What an fsync still promises.** It writes the removals made before it, by the records of their directories. Written as "every directory block older than the last removal", as step 1 had it, one `fdatasync` of Steam wrote the whole new copy of the runtime behind step 2, 4,932 writes; by the records it is 390 again.
 
@@ -135,4 +135,6 @@ The host was shared, so the times are rough; the counts are not. The window of t
 
 * `python3 steam-start/iolog.py` in a checkout adds `/sys/kernel/debug/bkl/iolog`: each request of a block device with its process and the functions that led to it. It is for measuring only.
 * `io.sh TAG PROCESSORS PORT` starts Steam twice in a guest and keeps the log of the second start; `io.py TAG ROWS` sorts it.
+* `sock-calls.c`, as process 1 of a guest, times the calls on Unix sockets, pipes, eventfds and cached files, and counts the switches of a client and a server that ask and answer. [name-calls.md](name-calls.md) says how such a program is built and started.
+* `poll-wakes.c`, in a guest or on Linux, puts a poll or a select to sleep on each kind of descriptor and makes the event it waits for. On Linux the row of a pty's room sometimes does not sleep, since the terminal is emptied behind the write; on ours the two rows of TCP's urgent data fail, which our TCP does not report, before the filter of `later/unix-calls` as after it.
 * `t.py` takes the means of the LENOVO's records, `d.py` names their samples, `cls.py` makes the table above and `ch.py` prints the chains of calls of one row. The records lie on the testing host, in the paths at the top of `t.py`. The scripts have that host's paths in them.
