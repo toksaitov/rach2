@@ -1032,6 +1032,66 @@ static void sack_recovery_rows(void)
     reset_all();
 }
 
+/** A SYN for a port nobody listens on is reset, and a reset is not answered. */
+static void closed_port_rows(void)
+{
+    reset_all();
+    rx(4000, 9999, 100, 0, F_SYN, 4096, (const char *)0, 0);
+    CHECK("a SYN for a closed port is answered", n_segs == 1);
+    CHECK("and the answer is a reset", (last_flags() & F_RST) != 0);
+
+    reset_all();
+    rx(4000, 9999, 100, 0, F_RST, 0, (const char *)0, 0);
+    CHECK("a reset for a closed port is not answered", n_segs == 0);
+}
+
+/**
+ * In a SACK recovery whose window lets no second hole go, a segment with data
+ * that acknowledges nothing new and reports more ranges has the next hole sent
+ * at once, before the acknowledgement of its data; one with data and no news
+ * sends that acknowledgement alone.
+ */
+static void sack_data_row(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 14000, s0;
+    uint16_t lport;
+    static uint8_t bytes[10 * TCP_MSS];
+
+    reset_all();
+    peer_sack = 1;
+    conn = open_conn(&sock, 98, &peer_seq, &lport);
+    peer_sack = 0;
+    grow_window(&sock, conn, 98, lport, peer_seq, 12 * TCP_MSS);
+    s0 = conn->snd_una;
+    CHECK("ten segments go out before a loss",
+          conn->sack_ok && tcp_send(&sock, bytes, (int)sizeof(bytes)) == (int)sizeof(bytes) &&
+              n_segs == 10);
+    rx(98, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    n_segs = 0;
+    peer_sacks[0] = s0 + 2 * TCP_MSS;
+    peer_sacks[1] = s0 + 5 * TCP_MSS;
+    peer_sacks[2] = s0 + 6 * TCP_MSS;
+    peer_sacks[3] = s0 + 6 * TCP_MSS + 100;
+    peer_sack_n = 2;
+    rx(98, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, (const char *)0, 0);
+    CHECK("a recovery sends the first hole and has no room for the second",
+          conn->sack_recovery && n_segs == 1 && read32be(segs[0].data + 4) == s0 + TCP_MSS);
+    n_segs = 0;
+    peer_sacks[3] = s0 + 10 * TCP_MSS;
+    rx(98, lport, peer_seq, s0 + TCP_MSS, F_ACK, 65535, "x", 1);
+    CHECK("ranges that come with data send the second hole at once",
+          n_segs == 2 && read32be(segs[0].data + 4) == s0 + 5 * TCP_MSS &&
+              segs[0].len == TCP_HDR_SIZE + TCP_MSS && read32be(segs[1].data + 8) == peer_seq + 1);
+    n_segs = 0;
+    rx(98, lport, peer_seq + 1, s0 + TCP_MSS, F_ACK, 65535, "y", 1);
+    CHECK("and with no news send no data",
+          n_segs <= 1 && (n_segs == 0 || segs[0].len == TCP_HDR_SIZE));
+    peer_sack_n = 0;
+    reset_all();
+}
+
 /**
  * A SACK recovery whose first resend the driver refuses owes that hole
  * alone: the refusal ends the attempt, and the next tick sends the hole
@@ -3761,14 +3821,7 @@ int main(void)
     }
     CHECK("thirty-nine remain after one is freed", i == 39);
 
-    reset_all();
-    rx(4000, 9999, 100, 0, F_SYN, 4096, (const char *)0, 0);
-    CHECK("a SYN for a closed port is answered", n_segs == 1);
-    CHECK("and the answer is a reset", (last_flags() & F_RST) != 0);
-
-    reset_all();
-    rx(4000, 9999, 100, 0, F_RST, 0, (const char *)0, 0);
-    CHECK("a reset for a closed port is not answered", n_segs == 0);
+    closed_port_rows();
 
     {
         struct socket sock;
@@ -3965,6 +4018,7 @@ int main(void)
     window_scale_rows();
     sack_rows();
     sack_recovery_rows();
+    sack_data_row();
     sack_refused_row();
     nagle_rows();
     half_close_rows();

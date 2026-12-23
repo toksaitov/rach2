@@ -27,7 +27,6 @@
  * a keyed hash of the connection's addresses and ports (RFC 6528).
  */
 
-#include "../../idle_timer.h"
 #include "../../klog.h"
 #include "../../lib/lockdep.h"
 #include "../../lib/kerrno.h"
@@ -5409,6 +5408,9 @@ static void tcp_dup_ack(struct tcb *tcb)
  * ESTABLISHED, which `tcp_rx_check` let on, or which the segment brought
  * there from SYN_RCVD, as Linux's tcp_rcv_state_process takes the data of
  * the acknowledgement that ends the handshake (`tcp_rx_addr` says how).
+ * SACK ranges that are news in a recovery let the pump send, whatever the
+ * segment brings, since data that came with them left the network's count
+ * (`tcp_pipe`) and no plain acknowledgement need follow.
  */
 static void tcp_rx_established(struct tcb *tcb, const uint8_t *data, uint16_t hdr_len, uint16_t len,
                                uint32_t window)
@@ -5423,8 +5425,8 @@ static void tcp_rx_established(struct tcb *tcb, const uint8_t *data, uint16_t hd
     if (flags & TCP_ACK) {
         int advances =
             (int32_t)(ack_num - tcb->snd_una) > 0 && (int32_t)(ack_num - tcb->snd_nxt) <= 0;
+        int news = tcp_sack_take(tcb, data, hdr_len, advances ? ack_num : tcb->snd_una);
 
-        (void)tcp_sack_take(tcb, data, hdr_len, advances ? ack_num : tcb->snd_una);
         if (advances) {
             tcp_take_ack(tcb, ack_num, window);
         } else if (ack_num == tcb->snd_una && payload_len == 0 && window == tcb->snd_wnd &&
@@ -5433,6 +5435,8 @@ static void tcp_rx_established(struct tcb *tcb, const uint8_t *data, uint16_t hd
         } else if (ack_num == tcb->snd_una && window != tcb->snd_wnd) {
             tcp_take_wnd(tcb, window);
             tcp_arm_zwp(tcb);
+            tcp_pump(tcb);
+        } else if (news && tcb->sack_recovery) {
             tcp_pump(tcb);
         }
     }
