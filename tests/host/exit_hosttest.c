@@ -136,7 +136,9 @@ static void wait_for_lock(void)
     CHECK(!wq_active(&lock_wait), "the wait leaves no queued record");
 }
 
-/** Close the child's files, after a wait for the lock when `fd_wait` is set. */
+/** Close the child's files, after a wait for the lock when `fd_wait` is set.
+ * What a close sends to this machine marks the thread, whose cleanup then
+ * delivers it. */
 void proc_files_put(process_t *p)
 {
     CHECK(p == &child, "cleanup closes the dying process's files");
@@ -145,6 +147,7 @@ void proc_files_put(process_t *p)
         wait_for_lock();
     }
     closed = 1;
+    p->work |= WORK_LOOP;
 }
 
 /** The keeps of the thread's walks: the child's walks keep none. */
@@ -221,6 +224,7 @@ void signal_state_unlock(uint32_t flags)
  * before death is published. */
 void syscall_loop_drain(void)
 {
+    child.work &= ~WORK_LOOP;
     CHECK(irq_off, "the ring is delivered with interrupts off");
     CHECK(closed && !cwd_released && child.state != PROC_ZOMBIE,
           "the ring is delivered after the files close and before death is published");
