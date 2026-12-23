@@ -2384,12 +2384,16 @@ int fd_can_alloc(fd_table_t *table)
     return i < limit;
 }
 
-void fd_table_repoint(fd_table_t *table, const void *from, void *to)
+void fd_table_repoint(const struct process *p, const void *from, void *to)
 {
-    uint32_t flags = fd_table_lock(table);
+    uint32_t flags;
+    fd_table_t *table = fd_table_lock_of(p, &flags);
     struct fd_gone *g;
     int i;
 
+    if (!table) {
+        return;
+    }
     for (i = 0; i < table->cap; i++) {
         fd_entry_t *e = fd_table_entry(table, i);
 

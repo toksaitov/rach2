@@ -206,32 +206,35 @@ static int fd_node_holders(const krffs_node_t *node, const fd_entry_t *except)
     const fd_entry_t *gone;
     int held = 0;
     process_t *pr;
+    fd_table_t *fds;
+    uint32_t list, flags;
     int i;
 
     if (!node) {
         return 0;
     }
-    for (pr = proc_list; pr; pr = pr->next) {
-        uint32_t flags;
-
-        if (!pr->fds) {
+    list = tasklist_read_lock();
+    proc_for_each(pr)
+    {
+        fds = fd_table_lock_of(pr, &flags);
+        if (!fds) {
             continue;
         }
-        flags = fd_table_lock(pr->fds);
-        for (i = 0; i < pr->fds->cap; i++) {
-            const fd_entry_t *e = fd_table_entry(pr->fds, i);
+        for (i = 0; i < fds->cap; i++) {
+            const fd_entry_t *e = fd_table_entry(fds, i);
 
             if (e != except && fd_root_node(e) == node) {
                 held++;
             }
         }
-        for (i = 0; (gone = fd_gone_entry(pr->fds, i)) != NULL; i++) {
+        for (i = 0; (gone = fd_gone_entry(fds, i)) != NULL; i++) {
             if (gone != except && fd_root_node(gone) == node) {
                 held++;
             }
         }
-        fd_table_unlock(pr->fds, flags);
+        fd_table_unlock(fds, flags);
     }
+    tasklist_read_unlock(list);
     if (unix_inflight_holds(node) || filemap_holds(node) || mm_exe_holds(vfs_root_mount(), node) ||
         fd_kept_holds(node) || vfs_bind_holds(node)) {
         held++;
@@ -6909,21 +6912,26 @@ static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldr
 }
 
 /** The first process of the mount namespace `ns` whose root is still the
- * old root, the root of `omnt` at `onode`, NULL for the machine's; or NULL
- * when none is. The search starts again after each move, since a move may
- * sleep and the list change meanwhile. */
+ * old root, the root of `omnt` at `onode`, NULL for the machine's, with a
+ * reference to its record; or NULL when none is. The search starts again
+ * after each move, since a move may sleep and the list change meanwhile. */
 static process_t *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
                              const void *onode)
 {
+    uint32_t flags = tasklist_read_lock();
+    struct vfs_ref at;
     process_t *q;
 
-    for (q = proc_list; q; q = q->next) {
-        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && q->fs && proc_mntns(q) == ns &&
-            q->fs->root_mnt == omnt && q->fs->root_node == onode) {
-            return q;
+    proc_for_each(q)
+    {
+        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_mntns(q) == ns &&
+            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode) {
+            proc_ref_get(q);
+            break;
         }
     }
-    return NULL;
+    tasklist_read_unlock(flags);
+    return q;
 }
 
 /**
@@ -6999,6 +7007,7 @@ long sys_pivot_root(isr_params_t *params)
     }
     while (rc == 0 && (q = pivot_next(ns, old.mnt, old.node)) != NULL) {
         pivot_one(q, &nref, oldroot, buf);
+        proc_ref_put(q);
     }
     if (rc == 0) {
         vfs_pivot_done();
@@ -22310,18 +22319,8 @@ long sys_mknodat(isr_params_t *params)
  */
 static int root_dir_in_use(const struct vfs_mount *mnt, const krffs_node_t *dir)
 {
-    process_t *pr;
-
-    if (fd_ofd_holders(mnt, dir, NULL) > 0 || vfs_walk_holds(mnt, dir)) {
-        return 1;
-    }
-    for (pr = proc_list; pr; pr = pr->next) {
-        if (pr->fs && pr->fs->cwd_mnt && vfs_mount_base(pr->fs->cwd_mnt) == vfs_mount_base(mnt) &&
-            pr->fs->cwd_node == dir) {
-            return 1;
-        }
-    }
-    return 0;
+    return fd_ofd_holders(mnt, dir, NULL) > 0 || vfs_walk_holds(mnt, dir) ||
+           proc_dir_held(mnt, dir, 0);
 }
 
 /**
@@ -23691,21 +23690,28 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
     }
     if (sd->kind == VNODE_PROC_TASK_DIR) {
         process_t *t;
+        uint32_t seen = 0, flags = tasklist_read_lock();
 
-        for (t = pp->tg->threads; t; t = t->group_link.next) {
+        tgroup_for_each(t, pp->tg)
+        {
             if (t->state == PROC_UNUSED || (t->state == PROC_ZOMBIE && t != pp->tg->leader)) {
                 continue;
             }
             if (c++ == n) {
-                synth_u32_str(name, procfs_pid_number(t->pid, sd->view.pidns_ino));
-                vp.kind = VNODE_PROC_PID;
                 vp.tid = (int)t->pid;
-                *ino = procfs_ino_node(&vp, (int)t->pid);
-                *dtype = DT_DIR;
-                return 1;
+                seen = procfs_pid_number(t->pid, sd->view.pidns_ino);
+                break;
             }
         }
-        return 0;
+        tasklist_read_unlock(flags);
+        if (!t) {
+            return 0;
+        }
+        synth_u32_str(name, seen);
+        vp.kind = VNODE_PROC_PID;
+        *ino = procfs_ino_node(&vp, vp.tid);
+        *dtype = DT_DIR;
+        return 1;
     }
     i = fd_next_open(pp, n);
     if (i < 0) {

@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/bkl_none.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/dir_held_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * `vfs_ns_lock` runs the operation queued in `waiting` before it gives the

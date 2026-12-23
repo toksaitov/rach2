@@ -602,6 +602,7 @@ uint32_t procfs_pid_number(uint32_t kid, uint32_t pidns_ino)
 int procfs_resolve_pid(int pid, uint32_t pidns_ino)
 {
     process_t *p;
+    uint32_t flags;
 
     if (pid == SYNTH_PID_SELF) {
         return current_proc && procfs_pid_number(current_proc->tgid, pidns_ino)
@@ -616,11 +617,14 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
     } else if (pidns_ino == init_pidns.c.inum) {
         p = get_process((uint32_t)pid);
     } else {
-        for (p = proc_list; p; p = p->next) {
+        flags = tasklist_read_lock();
+        proc_for_each(p)
+        {
             if (p->state != PROC_UNUSED && procfs_pid_number(p->pid, pidns_ino) == (uint32_t)pid) {
                 break;
             }
         }
+        tasklist_read_unlock(flags);
     }
     return p && p->state != PROC_UNUSED ? (int)p->pid : -1;
 }
@@ -1984,10 +1988,34 @@ static int procfs_gen_auxv(struct procfs_text *t, int pid)
     return t->len;
 }
 
+/** The children of the process `tgid` that the reader's PID namespace sees,
+ * in the order each became its child: their number, and the PIDs of the
+ * first `room` of them in `ids`. The list lock is held for the walk, under
+ * which the heap must not be asked for room. */
+static int children_seen(uint32_t tgid, uint32_t *ids, int room)
+{
+    uint32_t id, flags = tasklist_read_lock();
+    const process_t *c;
+    int n = 0;
+
+    for (c = proc_children(tgid); c; c = c->ppid_link.next) {
+        id = c->state != PROC_UNUSED && c->parent_pid == tgid ? pid_seen(c->pid) : 0;
+        if (id == 0) {
+            continue;
+        }
+        if (n < room) {
+            ids[n] = id;
+        }
+        n++;
+    }
+    tasklist_read_unlock(flags);
+    return n;
+}
+
 /**
  * /proc/<pid>/task/<tid>/children: the PID of each child of the process,
  * as the reader's PID namespace sees it, each followed by one space, in the
- * order of the process list. A child records the process that made it and
+ * order each became its child. A child records the process that made it and
  * not the thread, so the file of the leader, whose id `tid` is the
  * process's, lists every child, and the file of any other thread is empty;
  * Linux lists each thread's own.
@@ -1995,7 +2023,8 @@ static int procfs_gen_auxv(struct procfs_text *t, int pid)
 static int procfs_gen_children(struct procfs_text *t, int tid)
 {
     process_t *self = procfs_proc(tid);
-    process_t *c;
+    uint32_t *ids;
+    int i, n, room;
 
     if (!self) {
         return -ENOENT;
@@ -2003,13 +2032,21 @@ static int procfs_gen_children(struct procfs_text *t, int tid)
     if (self->pid != self->tgid) {
         return t->len;
     }
-    for (c = proc_list; c; c = c->next) {
-        if (c->state != PROC_UNUSED && c->pid == c->tgid && c->parent_pid == self->tgid &&
-            pid_seen(c->pid) != 0) {
-            ap_u32(t, pid_seen(c->pid));
-            ap_ch(t, ' ');
-        }
+    n = children_seen(self->tgid, NULL, 0);
+    if (n == 0) {
+        return t->len;
     }
+    ids = kmalloc((size_t)n * sizeof(*ids));
+    if (!ids) {
+        return -ENOMEM;
+    }
+    room = n;
+    n = children_seen((uint32_t)tid, ids, room);
+    for (i = 0; i < n && i < room; i++) {
+        ap_u32(t, ids[i]);
+        ap_ch(t, ' ');
+    }
+    kfree(ids);
     return t->len;
 }
 
@@ -4085,22 +4122,27 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 int procfs_nth_pid(int n, const struct synth_view *v)
 {
     const process_t *p;
-    int seen = 0;
+    uint32_t flags;
+    int seen = 0, id = -1;
 
     if (n < 0) {
         return -1;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (p->pid != p->tgid || p == proc_idle || procfs_pid_number(p->pid, v->pidns_ino) == 0 ||
             procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
             continue;
         }
         if (seen == n) {
-            return (int)procfs_pid_number(p->pid, v->pidns_ino);
+            id = (int)procfs_pid_number(p->pid, v->pidns_ino);
+            break;
         }
         seen++;
     }
-    return -1;
+    tasklist_read_unlock(flags);
+    return id;
 }
 
 uint32_t procfs_ino_dir(void)
@@ -5047,6 +5089,31 @@ static void procfs_vkms_counts(struct procfs_text *t)
 }
 #endif
 
+/** Append /proc/stat's `procs_running` and `procs_blocked`, the threads that
+ * run or are ready to and those in an uninterruptible sleep. */
+static void procfs_run_counts(struct procfs_text *t)
+{
+    const process_t *p;
+    uint32_t running = 0;
+    uint32_t blocked = 0;
+
+    rcu_read_lock();
+    proc_for_each(p)
+    {
+        if (p->state == PROC_RUNNING || p->state == PROC_READY) {
+            running++;
+        } else if (p->state == PROC_BLOCKED && p->uninterruptible) {
+            blocked++;
+        }
+    }
+    rcu_read_unlock();
+    ap_str(t, "procs_running ");
+    ap_u32(t, running);
+    ap_str(t, "\nprocs_blocked ");
+    ap_u32(t, blocked);
+    ap_ch(t, '\n');
+}
+
 /**
  * Render /proc/stat: the tick counters, the interrupt total, the boot epoch,
  * the process counts, and this kernel's own counters: the sleeps a signal
@@ -5102,9 +5169,6 @@ static int procfs_gen_statsys(struct procfs_text *t)
 {
     struct dcache_counts names;
     uint64_t user = 0, busy = 0, idle = 0, steal = 0, cu, cb, ci, cs;
-    const process_t *p;
-    uint32_t running = 0;
-    uint32_t blocked = 0;
     int c;
 
     for (c = 0; c < NR_CPUS; c++) {
@@ -5189,18 +5253,7 @@ static int procfs_gen_statsys(struct procfs_text *t)
     ap_str(t, "\next2_node_visits ");
     ap_u32(t, ext2_node_visits());
     ap_ch(t, '\n');
-    for (p = proc_list; p; p = p->next) {
-        if (p->state == PROC_RUNNING || p->state == PROC_READY) {
-            running++;
-        } else if (p->state == PROC_BLOCKED && p->uninterruptible) {
-            blocked++;
-        }
-    }
-    ap_str(t, "procs_running ");
-    ap_u32(t, running);
-    ap_str(t, "\nprocs_blocked ");
-    ap_u32(t, blocked);
-    ap_ch(t, '\n');
+    procfs_run_counts(t);
     return t->len;
 }
 

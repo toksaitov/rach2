@@ -32,6 +32,7 @@
  * host-deps: tests/host/compat/fd_flat.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *

@@ -230,18 +230,22 @@ int path_buf_cwd_retake(const char *path)
 
 int path_bufs_hold(const struct vfs_mount *mnt, const void *node)
 {
+    uint32_t flags = tasklist_read_lock();
     const process_t *pr;
-    int i;
+    int i, held = 0;
 
-    for (pr = proc_list; pr; pr = pr->next) {
-        for (i = 0; pr->paths_on_mounts && i < PATH_BUFS; i++) {
-            if (pr->path_mount[i] && pr->path_node[i] == node &&
-                vfs_mount_base(pr->path_mount[i]) == vfs_mount_base(mnt)) {
-                return 1;
-            }
+    proc_for_each(pr)
+    {
+        for (i = 0; pr->paths_on_mounts && i < PATH_BUFS && !held; i++) {
+            held = pr->path_mount[i] && pr->path_node[i] == node &&
+                   vfs_mount_base(pr->path_mount[i]) == vfs_mount_base(mnt);
+        }
+        if (held) {
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 void path_buf_set_mount(char *buf, struct vfs_mount *mnt)
@@ -423,6 +427,25 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
     }
     task_unlock(p, flags);
     return fs ? 0 : -ENOENT;
+}
+
+int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
+{
+    uint32_t flags = tasklist_read_lock();
+    const process_t *p;
+    struct vfs_ref at;
+    int held = 0;
+
+    proc_for_each(p)
+    {
+        held = proc_dir_of(p, root, &at) == 0 && at.mnt && at.node == node &&
+               vfs_mount_base(at.mnt) == vfs_mount_base(mnt);
+        if (held) {
+            break;
+        }
+    }
+    tasklist_read_unlock(flags);
+    return held;
 }
 
 int proc_cwd_of(const struct process *p, char *buf, int cap)

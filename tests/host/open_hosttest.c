@@ -15,6 +15,8 @@
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/swap_none.c tests/host/compat/reclaim_none.c
  * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/tasklist_none.c
+ * host-deps: tests/host/compat/dir_held_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The rows check:
