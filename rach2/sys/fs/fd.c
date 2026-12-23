@@ -1407,6 +1407,21 @@ static int hold_set(fd_table_t *table, process_t *p, int fd)
     return 0;
 }
 
+/** Take the calling thread's mark off descriptor `fd` of `table`, if it has
+ * one, since the number is free or no longer names what the call holds: a
+ * mark left there would have the next sharer to get the number and close it
+ * leave the release to the end of this call (`fd_close_claim`). The caller
+ * holds the lock. */
+static void hold_forget(fd_table_t *table, int fd)
+{
+    process_t *p = current_proc;
+    int w = fd / 32;
+
+    if (p && table == p->fds && p->fd_held && w < p->fd_held->words) {
+        p->fd_held->bits[w] &= ~(1u << (fd % 32));
+    }
+}
+
 /** Whether a call of a thread other than the caller that shares `table`
  * holds `fd`. The caller holds the lock, so each map is its thread's
  * newest, and has stored its own mark of the slot with a full barrier
@@ -1949,6 +1964,7 @@ int fd_free(fd_table_t *table, int fd)
     fd_ofd_unref(ofd);
     flags = fd_table_lock(table);
     slot_clear(e);
+    hold_forget(table, fd);
     if (fd < table->next_free) {
         table->next_free = fd;
     }
@@ -1979,6 +1995,7 @@ static void free_after_locked(fd_table_t *table, int fd, fd_entry_t *e)
         }
     } else {
         slot_clear(e);
+        hold_forget(table, fd);
         if (fd < table->next_free) {
             table->next_free = fd;
         }
@@ -2075,7 +2092,9 @@ static fd_entry_t *slot_home_unlocked(const fd_table_t *table, int fd)
  * slot found changing, by a close, a release or a dup2, a number that
  * leads to a spare, and a call that keeps an entry dup2 replaced, whose
  * `fd_slot` must follow the lookup (`gone_shadow`), are looked up again
- * under the lock; so is any other process's table.
+ * under the lock; so is any other process's table. A lookup that lost to a
+ * close takes its mark back, unless the close has left the release to the
+ * calls that hold the slot, of which this may be one.
  */
 fd_entry_t *fd_get(fd_table_t *table, int fd)
 {
@@ -2118,6 +2137,9 @@ fd_entry_t *fd_get(fd_table_t *table, int fd)
     if (fd < table->cap) {
         e = fd_table_entry(table, fd);
         if (slot_unready(e) || (e->flags & FD_FLAG_CLOSING)) {
+            if ((e->flags & (FD_FLAG_CLOSING | FD_FLAG_RELEASING)) != FD_FLAG_CLOSING) {
+                hold_forget(table, fd);
+            }
             e = NULL;
         } else {
             fd_hold(table, fd);
