@@ -678,9 +678,9 @@ struct ext2_mount {
      * the count at which an added one has those on the medium dropped
      * (`newdirs_sweep`). `linked_at` is a mark at which every `link` so far to
      * a file with a name was in place, and only grows. `named_at` is one at
-     * which every name so far was in place, or 0 when the medium has them all
-     * (`names_commit`). All five under `newdir_lock`, a spinlock, under which
-     * nothing calls the cache or the heap. */
+     * which every name so far of a regular file was in place, or 0 when the
+     * medium has them all (`names_commit`). All five under `newdir_lock`, a
+     * spinlock, under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
     uint64_t linked_at, named_at;
