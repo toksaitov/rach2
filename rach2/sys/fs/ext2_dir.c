@@ -2054,19 +2054,22 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
 }
 
 /**
- * Put on the medium every name given before the removal of a file's last one,
- * the entry at byte `at` of directory `d`, whose lock the caller holds: each
- * with its inode and the bytes written to the file so far. The removal reaches
- * the device before its call returns, and a new name else waits in the cache
- * half a minute, so that a power cut left neither the file copied nor its
- * copy, and after a `git gc` neither the branch's file nor the packed one it
- * went to. The names in the removal's own block go with it, in one write.
- * Linux's ext4 keeps the names in this order by its journal, and leaves the
- * bytes for later. Nothing once the medium has the names. 0, or -errno.
+ * Put on the medium every name given so far, each with its inode and the bytes
+ * written to the file so far, before a change of directory `d`'s block with
+ * its byte `at`: the removal of a file's last name, or a rename's name of a
+ * file whose bytes no `fsync` has covered. A removal reaches the device before
+ * its call returns, and names wait in the cache half a minute, so that a power
+ * cut left neither the file copied nor its copy, and after a `git gc` neither
+ * the branch's own file nor the packed one; and a name renamed into a block
+ * dirty for long went out ahead of older ones, a branch's before its commit's.
+ * The names in the changed block go with the change, in one write. Linux's
+ * ext4 keeps the names in this order by its journal, and leaves the bytes for
+ * later. Nothing once the medium has the names. The caller holds the lock of
+ * `d`, or gives NULL to pass over no block. 0, or -errno.
  */
 static int names_commit(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
 {
-    uint64_t upto, off;
+    uint64_t upto, off = 0, but = ~(uint64_t)0;
     uint32_t flags;
     int rc;
 
@@ -2076,10 +2079,11 @@ static int names_commit(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
     if (upto == 0) {
         return 0;
     }
-    rc = dir_block_at(em, d, at, &off);
+    rc = d ? dir_block_at(em, d, at, &off) : 0;
+    but = d ? off >> BCACHE_BLOCK_SHIFT : but;
     rc = rc != 0 ? rc : ext2_writeback_drain(em);
-    rc = rc != 0 ? rc : names_write(em, upto, off >> BCACHE_BLOCK_SHIFT);
-    if (rc == 0 && bcache_dirtied(em->dev, off >> BCACHE_BLOCK_SHIFT) == 0) {
+    rc = rc != 0 ? rc : names_write(em, upto, but);
+    if (rc == 0 && (!d || bcache_dirtied(em->dev, but) == 0)) {
         flags = spin_lock_irqsave(&em->newdir_lock);
         if (em->named_at == upto) {
             em->named_at = 0;
@@ -3815,6 +3819,23 @@ static int moved_order(struct ext2_mount *em, struct ext2_node *d)
 }
 
 /**
+ * Add the new name of a rename of file `n` to a free name, as `how` says
+ * (`dir_add`). When no `fsync` has covered the last change of its bytes, every
+ * name given before goes to the medium first (`names_commit`), as before a
+ * rename over a file (`dir_replace`). 0, or -errno.
+ */
+static int moved_add(const struct ext2_rename_names *r, struct ext2_node *n, int how)
+{
+    struct ext2_room room;
+    int rc = dir_find_room(r->em, r->nd, NULL, (uint32_t)k_strlen(r->newname), &room);
+
+    if (rc == 0 && n->data_changes != n->data_synced) {
+        rc = names_commit(r->em, room.found ? r->nd : NULL, room.at);
+    }
+    return rc == 0 ? dir_add(r->em, r->nd, r->newname, n, how, &room) : rc;
+}
+
+/**
  * The rename of file `n` from `r->oldname` in `r->od` to `r->newname` in
  * `r->nd`, over the file `victim` whose entry is `nsc` at `nat` when it is
  * not NULL, for `ext2_rename`, whose caller holds every lock: the count
@@ -3855,8 +3876,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
     }
-    rc = victim ? dir_replace(em, nd, nat, nsc, n)
-                : dir_add(em, nd, r->newname, n, move ? DIR_MOVE : DIR_ORDER, NULL);
+    rc = victim ? dir_replace(em, nd, nat, nsc, n) : moved_add(r, n, move ? DIR_MOVE : DIR_ORDER);
     if (rc != 0) {
         ext2_node_nlink_set(n, n->nlink - 1);
         return rc;
