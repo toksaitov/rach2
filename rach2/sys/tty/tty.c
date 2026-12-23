@@ -221,19 +221,37 @@ static int tty_pgrp_orphaned(int pgid)
 }
 
 /**
- * Linux's __tty_check_change: when another group is in the foreground of the
+ * Whether the calling process is in the background of `t`, its controlling
+ * terminal. Without the big lock another process's setpgid of the caller may
+ * be half seen, its group's number without its lifetime, which reads as the
+ * background, never as the foreground.
+ */
+static int tty_behind(struct tty *t, const process_t *self)
+{
+    uint32_t flags;
+    int behind;
+
+    if (!tty_is_ctty(t, self)) {
+        return 0;
+    }
+    flags = tty_lock(t);
+    behind = tty_is_background(t, (int)self->sid, (int)self->pgid, self->pgrp_serial);
+    tty_unlock(t, flags);
+    return behind;
+}
+
+/**
+ * `tty_job_check` of the process `self` under the big lock, as Linux's
+ * __tty_check_change: when another group is in the foreground of the
  * terminal `t` that controls the caller's session, a SIGTTOU the caller
  * blocks or ignores lets the change go ahead and a SIGTTIN so treated is
  * EIO; an orphaned group, which no shell would continue, is EIO; otherwise
  * the signal goes to the caller's group and the call is EINTR, which the
  * dispatcher restarts once the group is continued.
  */
-int tty_job_check(struct tty *t, int signo)
+static int tty_job_judge(struct tty *t, process_t *self, int signo)
 {
-    process_t *self = current_proc;
-
-    if (!self || !tty_is_ctty(t, self) ||
-        !tty_is_background(t, (int)self->sid, (int)self->pgid, self->pgrp_serial)) {
+    if (!tty_behind(t, self)) {
         return 0;
     }
     if ((self->sig_blocked & KSIG_BIT(signo)) || self->sigacts[signo].handler == KSIG_IGN) {
@@ -244,6 +262,28 @@ int tty_job_check(struct tty *t, int signo)
     }
     tty_signal_group((int)self->pgid, self->pgrp_serial, signo);
     return -EINTR;
+}
+
+/** A process in the foreground, or on another terminal, needs the terminal's
+ * lock alone; one that seems in the background is judged under the big lock,
+ * which its signal, its dispositions and its group's parents need. */
+int tty_job_check(struct tty *t, int signo)
+{
+    process_t *self = current_proc;
+    int big, rc;
+
+    if (!self || !tty_behind(t, self)) {
+        return 0;
+    }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
+    rc = tty_job_judge(t, self, signo);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 /**
@@ -860,6 +900,8 @@ static void tty_echo_serve(struct tty *t, uint32_t vhangups);
  * flushes echoes before it returns, so that a reader that exits at once
  * leaves no echo for its hangup to discard.
  *
+ * A terminal with no pump whose input is there is read at once, in one hold.
+ *
  * While the USB latency record is on, a reader about to park logs `latency:
  * reader waiting`, and a console reader arms the record, under the same
  * interrupt mask as its wait, so a key sent after that line cannot arrive
@@ -884,8 +926,8 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
     w.deadline = 0;
     w.armed = 0;
     w.vhangups = opened;
-    if (nonblock) {
-        if (tty_wait_hung(&w)) {
+    if (nonblock || !t->pump) {
+        if (nonblock && tty_wait_hung(&w)) {
             return 0;
         }
         if (t->pump) {
@@ -902,7 +944,9 @@ int tty_read(struct tty *t, unsigned char *kbuf, int count, int nonblock, uint32
         }
         hungup = hungup || t->hungup;
         tty_unlock(t, flags);
-        return hungup ? 0 : -EAGAIN;
+        if (nonblock) {
+            return hungup ? 0 : -EAGAIN;
+        }
     }
     for (;;) {
         flags = tty_lock(t);
@@ -1066,7 +1110,7 @@ static void tty_echo_serve(struct tty *t, uint32_t vhangups)
     uint32_t flags;
     int due;
 
-    for (;;) {
+    while (t->echo_kick) {
         flags = tty_lock(t);
         due = t->vhangups == vhangups && tty_echo_due(t);
         tty_unlock(t, flags);
