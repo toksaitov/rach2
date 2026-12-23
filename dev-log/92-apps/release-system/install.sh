@@ -1,10 +1,11 @@
 #!/bin/sh
 #
-# install.sh: install the fifth part of the fix-up of the release 5abdd7f231 on
-# the LENOVO: the system NEW with the kernel NEW_KERNEL in the place of the fourth
+# install.sh: install the sixth part of the fix-up of the release 5abdd7f231 on
+# the LENOVO: the system NEW with the kernel NEW_KERNEL in the place of the fifth
 # part's, OLD with OLD_KERNEL. The values are below, in one place. The new
 # system's paths and the kernel's file KERNEL are on the machine already. It
-# sends step.sh there, whose header has the verbs.
+# sends step.sh there, whose header has the verbs. While NEW is empty there is
+# nothing to install: every verb is refused, and trykernel.sh alone runs.
 #
 # Usage: install.sh before KERNEL DAY
 #        install.sh install KERNEL DAY [noncq]
@@ -103,24 +104,25 @@
 set -eu
 # What a later head of the branch changes: the digest of the kernel's file, the
 # system's path, and the head that both were built from, which goes into the
-# release's record. NEW must be another path than OLD.
-NEW_KERNEL=9c1c0ef648a998fb64f9b76182f376f1fd034b8803839354558f678c62838e20
-NEW=/nix/store/pihwm8jrsqsl2wc6x0ll0wcxls2h73kp-nixos-system-rach2-27.05pre-git
-COMMIT=12771561b72331fd1584dbb41715107ec410abf9
-# The end of the fourth install, where this one begins, and the system behind it.
-OLD=/nix/store/szmi5121x9687p65yczfp4455sinp3az-nixos-system-rach2-27.05pre-git
-OLD_KERNEL=98bd50d29fc803f9f1cf7871bffa373f625a14af3cf7087c4741a6b414aee82a
-PREVIOUS=/nix/store/md49iy0kz86wi12h71733ajc5r85dnx7-nixos-system-rach2-27.05pre-git
-NAME=fixup-5abdd7f231-5
+# release's record. NEW must be another path than OLD; empty, it is not built yet,
+# and the kernel is the one that run.sh's try starts.
+NEW_KERNEL=b0c9e5127e71a56d8738b4e51cee8b8d77c25640c260c150febd6ba0b12dc8c4
+NEW=
+COMMIT=50164a1880c44dc6103815d06ab0624341a94ff7
+# The end of the fifth install, where this one begins, and the system behind it.
+OLD=/nix/store/pihwm8jrsqsl2wc6x0ll0wcxls2h73kp-nixos-system-rach2-27.05pre-git
+OLD_KERNEL=9c1c0ef648a998fb64f9b76182f376f1fd034b8803839354558f678c62838e20
+PREVIOUS=/nix/store/szmi5121x9687p65yczfp4455sinp3az-nixos-system-rach2-27.05pre-git
+NAME=fixup-5abdd7f231-6
 me=install.sh
 # trykernel.sh tries one kernel, whose digest is TRYKERNEL, on OLD before this
-# install. NEW is then OLD under another path: built from its commit, f35a12855,
+# install. NEW is then OLD under another path: built from its commit, 12771561b,
 # with an empty line more at the end of nix/Readme.md. Once this install stands,
 # such a trial needs its values and a system of that kind.
 if [ -n "${TRYKERNEL:-}" ]; then
-    NEW=/nix/store/cbg3bsqy8pnw9dw2ccqkns31s16x5qjn-nixos-system-rach2-27.05pre-git
+    NEW=/nix/store/d5yk9mz3m1j7mp4g7ydfqmklifpdy6zh-nixos-system-rach2-27.05pre-git
     NEW_KERNEL=$TRYKERNEL
-    NAME=trykernel-szmi5121
+    NAME=trykernel-pihwm8jr
     me=trykernel.sh
 fi
 DIR=/data/nixos/$NAME
@@ -314,6 +316,7 @@ volumes()
     check new
 }
 
+[ -n "$NEW" ] || fail "the sixth install has no system yet; trykernel.sh tries its kernel alone"
 if [ -z "${RACH2_MACHINE_ADDRESS:-}" ] && [ -f ~/.config/rach2/machine ]; then
     # shellcheck source=/dev/null
     . ~/.config/rach2/machine

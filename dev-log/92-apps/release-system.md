@@ -338,6 +338,26 @@ In the UEFI guest, on the same day, from the fourth install's end, all passed. T
 
 The LENOVO has it since 17:22 on 2026-12-23; the [record of the install](../fixups/2026-12-23-fifth.md) has the steps and what is owed. Not checked here: `run.sh` by the shell of macOS; `nixcheck.sh` on this system. No suite ran.
 
+## The trial of the sixth kernel
+
+Task 6900 prepared one start of the kernel of 50164a188 of `later/sixth` on the fifth install. It is a trial alone: no system was built for it, and the install comes with a later head, whose values then go into install.sh. Until then install.sh and the verbs `load`, `trial`, `commit` and `back` of run.sh end at once.
+
+| | |
+|---|---|
+| Kernel, x86-64 | `b0c9e5127e71a56d8738b4e51cee8b8d77c25640c260c150febd6ba0b12dc8c4` |
+| `pihwm8jr` under a path of its own | `/nix/store/d5yk9mz3m1j7mp4g7ydfqmklifpdy6zh-nixos-system-rach2-27.05pre-git`, built from 12771561b with an empty line more at the end of `nix/Readme.md` |
+| Its export | 10,932,784 bytes, `8d07cada27d989412a132c63eeaa5c233bb3dfb37111cc4026c0f15f7a57a6e1` |
+| What it takes on the data partition | 5 paths, 13,472 KiB and 1,084 inodes |
+
+```
+sh run.sh try DAY      # the new kernel, for one start, on pihwm8jr under another path
+sh run.sh untry        # from that trial back to pihwm8jr with 9c1c0ef648a9
+```
+
+The files are in the testing host's `/tmp/rach2-6900-sixth`, in memory, and are lost when that host restarts. What `undo` needs goes to `/data/nixos/trykernel-pihwm8jr/` on the LENOVO.
+
+On 2026-12-23 the same tree built 12771561b to `9c1c0ef648a9`, the installed kernel. The new one ran once in a guest with 6 processors, a USB keyboard, mouse and stick on xHCI and a load of 16 processes for 5 s: it came up, found the three devices and powered off, with no fault. Not checked: the trial's steps with these values, which are the fifth install's but for the digests and paths; the kernel under the NixOS desktop; i686.
+
 ## The lock's trial
 
 [lockcheck.py](release-system/lockcheck.py) locks a remote desktop on a machine reached by SSH, in an account and by a listener that it makes and removes, and has clients of other sizes see the prompt. Its header has the steps and the status of each end. On the LENOVO, just before the release, it is one command from the testing host, which makes the client, takes the LENOVO's lock and starts only on the kernel and the system that the script names:

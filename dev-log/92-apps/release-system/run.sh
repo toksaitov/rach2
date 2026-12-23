@@ -1,7 +1,8 @@
 #!/bin/sh
 #
-# run.sh: the fifth install on the LENOVO in its verbs, by install.sh,
-# trykernel.sh and step.sh beside it, which hold the values and the steps.
+# run.sh: the sixth install on the LENOVO in its verbs, by install.sh,
+# trykernel.sh and step.sh beside it, which hold the values and the steps. While
+# install.sh names no new system, try and untry alone run.
 #
 # Usage: run.sh try DAY
 #        run.sh untry
@@ -37,7 +38,7 @@ cd "$(dirname "$0")"
 wsl=${WSL:-WSL}
 lenovo=${LENOVO:-LENOVO}
 # The files on the testing host: the kernel, and the export of each system.
-FILES=/home/toksaitov-m/rach2/build/trial/6900-fifth
+FILES=/tmp/rach2-6900-sixth
 
 fail()
 {
@@ -52,7 +53,7 @@ value()
 }
 
 old=$(value OLD) new=$(value NEW) twin=$(value NEW '    ') want=$(value NEW_KERNEL)
-[ -n "$old" ] && [ -n "$new" ] && [ -n "$twin" ] && [ ${#want} -eq 64 ] || fail "install.sh has not its values"
+[ -n "$old" ] && [ -n "$twin" ] && [ ${#want} -eq 64 ] || fail "install.sh has not its values"
 short=$(echo "$want" | cut -c1-12)
 file=/data/trial/kernel-$short
 
@@ -74,10 +75,15 @@ load()
     echo "run: loaded: $1 and $file"
 }
 
+case ${1:-} in
+    load | trial | commit | back)
+        [ -n "$new" ] || fail "the sixth install has no system yet; only try and untry run" ;;
+esac
+
 export NEW_KERNEL="$want"
 case "${1:-} $#" in
     "try 2")
-        load "$twin" 797a1062a3536f23aaf1d31752b1032b005a7f5edecac54628823913af1ae871 5 13472 1084
+        load "$twin" 8d07cada27d989412a132c63eeaa5c233bb3dfb37111cc4026c0f15f7a57a6e1 5 13472 1084
         sh trykernel.sh before "$file" "$2"
         sh trykernel.sh install "$file" "$2"
         sh trykernel.sh check trial ;;
@@ -86,7 +92,8 @@ case "${1:-} $#" in
         sh trykernel.sh check old
         sh trykernel.sh undo ;;
     "load 1")
-        load "$new" d311251fee878e7e58650187c6eaa4e1c74b29c0060ed7d08d7e850bef55de9a 5 13472 1084 ;;
+        # The digest of the new system's export comes with the system.
+        load "$new" none 5 13472 1084 ;;
     "trial 2")
         sh install.sh before "$file" "$2"
         sh install.sh install "$file" "$2"
