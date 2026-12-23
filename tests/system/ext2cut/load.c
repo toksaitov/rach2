@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -1719,6 +1720,9 @@ int main(void)
     require(pipe(token) == 0 && write(token[1], "c", 1) == 1, "the console's token");
     if (strstr(cmdline, "cut.check") != NULL)
         check_mount();
+    /* A line of the kernel would part a line the host waits for: it shows its
+     * warnings alone (SYSLOG_ACTION_CONSOLE_LEVEL). */
+    require(klogctl(8, NULL, 5) == 0, "the console's level");
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);
