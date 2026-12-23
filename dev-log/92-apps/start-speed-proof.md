@@ -28,3 +28,4 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | Named cases of the file systems on the lock checker's kernels | 08:11 | 34 of 35 on each architecture; `renlockmusl` was stopped for its silence on a busy disk, and runs again |
 | Named cases of memory, `memprobe-8192`, `zap-4096` and `textbusy` on the lock checker's kernels | 08:17 | all but `zap-8192`, whose long hold is `paging_rss_check`, which only that kernel makes |
 | `renlockmusl` on the lock checker's kernels, its disks in memory | 08:18 | passed on each architecture; no report in the first nine rows, whose console the stopped run kept, nor in 3000 rounds of the last, `freed`, by hand |
+| Power cuts of `ext2cut renames`, i686 | 08:19 | 2916 cuts at 1091 writes: `e2fsck -fn` passes and the volume mounts after each |
