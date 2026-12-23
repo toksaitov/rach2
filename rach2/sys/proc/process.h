@@ -863,6 +863,11 @@ struct process {
      * process, which a tracer may then have resumed it from; cleared when
      * the process continues. */
     uint32_t stop_seen;
+    /* Set as this thread takes a signal, and cleared by a SIGCONT for its
+     * process, so that the stop of a signal taken before the SIGCONT is not
+     * made after it (`sig_group_stop`): Linux's JOBCTL_STOP_DEQUEUED. Under
+     * the signal state's lock. */
+    uint32_t stop_due;
     /* ptrace (ptrace.h): the PT_ flags; the tracer's process id; the options
      * PTRACE_SETOPTIONS set; the wait status of the ptrace stop the thread is
      * in, 0 when it is in none; whether the tracer's wait reported that

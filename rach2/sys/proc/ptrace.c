@@ -271,22 +271,22 @@ int ptrace_signal_stop(int signo, struct k_siginfo *info)
     return sig;
 }
 
-int ptrace_group_stop(int signo)
+int ptrace_group_stop(void)
 {
     process_t *self = current_proc;
     uint32_t status, flags;
     int seized;
 
     flags = signal_state_lock();
-    if (!(self->ptrace & PT_TRACED) || self->stop_seen) {
+    if (!(self->ptrace & PT_TRACED) || self->stop_seen || self->tg->stop == 0) {
         signal_state_unlock(flags);
         return 0;
     }
     self->stop_seen = 1;
     self->ptrace &= ~PT_INTERRUPT;
     seized = (self->ptrace & PT_SEIZED) != 0;
+    status = (self->tg->stop << 8) | 0x7F;
     signal_state_unlock(flags);
-    status = ((uint32_t)signo << 8) | 0x7F;
     if (seized) {
         (void)ptrace_notify(status | (uint32_t)PTRACE_EVENT_STOP << 16);
     } else {
