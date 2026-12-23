@@ -249,10 +249,12 @@ void frame_ref(uintptr_t phys)
 }
 
 /** `frame_ref` of each frame of `phys` that `which` names. */
-void frame_ref_some(const uintptr_t *phys, uint32_t which)
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs_each)
 {
+    uint32_t n;
+
     for (; which != 0; which >>= 1, phys++) {
-        if (which & 1u) {
+        for (n = 0; (which & 1u) && n < refs_each; n++) {
             frame_ref(*phys);
         }
     }
@@ -1653,17 +1655,18 @@ static void walk_permission(void)
 
 /**
  * A run of frames joins the memory's pages (`shmem_adopt_run`) across the
- * end of a leaf: each page named keeps the caller's reference for the table
- * and one for a mapping; a page the memory has already is given in place of
- * the caller's frame, which goes back; a page past the last one a file in
+ * end of a leaf: each page named keeps the caller's two references, the
+ * table's and a mapping's; a page the memory has already is given in place
+ * of the caller's frame, which goes back; a page past the last one a file in
  * memory may have is 0, its frame given back; and a page not named is left
- * alone.
+ * alone. A look at the run (`shmem_resident_run`) finds the same pages, and
+ * none in a leaf the table does not have.
  */
 static void adopted_run(void)
 {
     struct shmem sh;
-    uintptr_t phys[4], had, frame[4];
-    uint32_t i, first = 1022;
+    uintptr_t phys[4], had, frame[4], seen[6];
+    uint32_t i, first = SHMEM_LEAF - 2u;
 
     k_memset(&sh, 0, sizeof(sh));
     had = alloc_user_frame();
@@ -1672,14 +1675,19 @@ static void adopted_run(void)
     for (i = 0; i < 4; i++) {
         phys[i] = frame[i] = alloc_user_frame();
     }
+    frame_ref_some(phys, 0xBu, 1);
     CHECK(shmem_adopt_run(&sh, first, 0xBu, phys) == 0xBu && sh.held == 3);
     CHECK(phys[0] == frame[0] && phys[1] == had && phys[3] == frame[3]);
     CHECK(refs[frame_index(frame[0])] == 2 && refs[frame_index(frame[3])] == 2);
     CHECK(refs[frame_index(had)] == 2 && refs[frame_index(frame[1])] == 0);
     CHECK(refs[frame_index(frame[2])] == 1 && shmem_resident(&sh, first + 2u) == 0);
     CHECK(shmem_resident(&sh, first + 3u) == frame[3]);
+    CHECK(shmem_resident_run(&sh, first - 1u, 6, seen) == 0x16u && seen[0] == 0);
+    CHECK(seen[1] == frame[0] && seen[2] == had && seen[3] == 0 && seen[4] == frame[3]);
+    CHECK(shmem_resident_run(&sh, 2u * SHMEM_LEAF - 1u, 2, seen) == 0 && seen[1] == 0);
     phys[0] = alloc_user_frame();
     phys[1] = frame[2];
+    frame_ref_some(phys, 2u, 1);
     CHECK(shmem_adopt_run(&sh, SHMEM_MAX_PAGES - 1u, 2u, phys) == 0 && phys[1] == 0);
     CHECK(refs[frame_index(frame[2])] == 0);
     free_frame(phys[0]);

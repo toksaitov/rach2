@@ -430,7 +430,7 @@ static uint32_t filemap_around(struct vm_file *f, uint32_t first, uint32_t count
             lent++;
         }
     }
-    frame_ref_some(phys, have);
+    frame_ref_some(phys, have, 1);
     return lent;
 }
 
@@ -1159,24 +1159,21 @@ static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
 }
 
 /** `disk_adopt` of each frame `phys[i]` that bit i of `which` names, lent by
- * the file cache, as page `first + i` of the disk file of `m`, which has none
- * of these pages; the `count` pages from `first` on lie in two leaves at
- * most. The leaves are looked at once and the references taken once for all
- * of them, since a fault adopts a window of pages (`filemap_around_disk`)
- * and a program's start makes thousands of such faults. Returns how many
- * pages the file has now, `phys[i]` 0 for one that got no leaf. */
+ * the file cache with a mapping's reference beside the file's, as page
+ * `first + i` of the disk file of `m`, which has none of these pages; the
+ * `count` pages from `first` on lie in two leaves at most. The leaves are
+ * looked at once for all of them, since a fault adopts a window of pages
+ * (`filemap_around_disk`) and a program's start makes thousands of such
+ * faults. Returns the pages the file has now, a bit each, with `phys[i]` 0
+ * for one that got no leaf. */
 static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t count, uint32_t which,
                                uintptr_t *phys)
 {
-    uint32_t i, got, n = 0;
+    uint32_t got;
     int big =
         !bkl_held() && !(shmem_has_leaf(m->sh, first) && shmem_has_leaf(m->sh, first + count - 1u));
 
-    for (i = 0; i < 32u && which >> i != 0; i++) {
-        if (which & (1u << i)) {
-            lru_refault(dshare_key(m->ds), first + i, phys[i]);
-        }
-    }
+    lru_refault_run(dshare_key(m->ds), first, which, phys);
     if (big) {
         bkl_enter();
     }
@@ -1184,10 +1181,7 @@ static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t count
     if (big) {
         bkl_exit();
     }
-    for (; got; got &= got - 1u) {
-        n++;
-    }
-    return n;
+    return got;
 }
 
 /* Linux's mmap read-around: the pages a fault that reads the file reads,
@@ -1410,7 +1404,7 @@ static int32_t disk_read_around(struct filemap *m, uint32_t pgoff, uint64_t size
         around[i] = i == own ? *phys : shmem_resident(m->sh, start + i);
         wanted |= around[i] ? 0 : 1u << i;
     }
-    (void)filecache_lend(&m->entry, start, n, around);
+    (void)filecache_lend(&m->entry, start, n, around, 1);
     wanted |= 1u << own;
     for (i = 0; i < n; i++) {
         if (i == own || !(wanted & (1u << i))) {
@@ -1501,7 +1495,7 @@ static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
         rc = -ENXIO;
     } else if ((*phys = shmem_resident(m->sh, pgoff)) != 0) {
         frame_ref(*phys);
-    } else if (!(cached = share && filecache_lend(&m->entry, pgoff, 1, phys) != 0) &&
+    } else if (!(cached = share && filecache_lend(&m->entry, pgoff, 1, phys, 1) != 0) &&
                (*phys = alloc_user_frame()) == 0) {
         rc = -ENOMEM;
     } else {
@@ -1657,7 +1651,7 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
 {
     struct filemap *m = (struct filemap *)f;
     struct vfs_ref file;
-    uint32_t flags = 0, i, lent = 0, missing = 0, have = 0;
+    uint32_t flags = 0, i, lent = 0, have;
     int entered = disk_call_begin(m, &flags);
 
     for (i = 0; i < count; i++) {
@@ -1669,23 +1663,14 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
     file.mnt = m->entry.ofd->vmnt;
     file.node = m->entry.ofd->vnode;
     vfs_node_lock(&file);
-    for (i = 0; i < count; i++) {
-        phys[i] = shmem_resident(m->sh, first + i);
-        if (phys[i]) {
-            have |= 1u << i;
-            lent++;
-        } else {
-            missing |= 1u << i;
-        }
+    have = shmem_resident_run(m->sh, first, count, phys);
+    frame_ref_some(phys, have, 1);
+    if (have != 0xFFFFFFFFu >> (32u - count) && !m->ds->stores &&
+        (i = filecache_lend(&m->entry, first, count, phys, 2)) != 0) {
+        have |= disk_adopt_run(m, first, count, i, phys);
     }
-    frame_ref_some(phys, have);
-    if (missing && !m->ds->stores && filecache_lend(&m->entry, first, count, phys) != 0) {
-        for (i = 0; i < count; i++) {
-            if (!phys[i]) {
-                missing &= ~(1u << i);
-            }
-        }
-        lent += disk_adopt_run(m, first, count, missing, phys);
+    for (; have; have &= have - 1u) {
+        lent++;
     }
     if (hits) {
         m->ds->misses = m->ds->misses > lent ? m->ds->misses - lent : 0;

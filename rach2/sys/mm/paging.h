@@ -1093,10 +1093,10 @@ extern size_t _frames_number; /* the words of the table, the map's top frame */
  */
 void frame_ref(uintptr_t phys);
 
-/** `frame_ref` of each `phys[i]` whose bit `i` of `which` is set, under one
- * hold of the frame lock. The caller keeps each frame from going meanwhile,
- * as `frame_ref`'s does. */
-void frame_ref_some(const uintptr_t *phys, uint32_t which);
+/** Take `refs` references, as `frame_ref` takes one, on each `phys[i]` whose
+ * bit `i` of `which` is set, under one hold of the frame lock. The caller
+ * keeps each frame from going meanwhile, as `frame_ref`'s does. */
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs);
 
 /**
  * Drop a reference on the frame at `phys`; the frame goes back to the pool

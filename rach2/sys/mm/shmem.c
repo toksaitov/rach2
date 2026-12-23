@@ -625,6 +625,23 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     return IS_SWAP(v) ? 0 : v;
 }
 
+uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count, uintptr_t *phys)
+{
+    const uintptr_t *frames = NULL;
+    uint32_t i, at, leaf, have = 0;
+
+    for (i = 0; i < count; i++) {
+        at = (first + i) % SHMEM_LEAF;
+        leaf = (first + i) / SHMEM_LEAF;
+        if (i == 0 || at == 0) {
+            frames = leaf < sh->nleaves ? sh->leaves[leaf] : NULL;
+        }
+        phys[i] = frames && !IS_SWAP(frames[at]) ? frames[at] : 0;
+        have |= (uint32_t)(phys[i] != 0) << i;
+    }
+    return have;
+}
+
 int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
 {
     uint32_t leaf = pgoff / SHMEM_LEAF;
@@ -674,11 +691,10 @@ uint64_t shmem_swapped_in(const struct shmem *sh, uint32_t first, uint32_t last)
 }
 
 /** `shmem_adopt` of the frame `phys`, which has the mapping's reference
- * beside the caller's; both are given back with the frame. */
-static uintptr_t adopt_held(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
+ * beside the caller's, both given back with the frame, at the page's entry
+ * `e`, NULL when the table cannot reach it. */
+static uintptr_t adopt_held(struct shmem *sh, uintptr_t *e, uint32_t pgoff, uintptr_t phys)
 {
-    uintptr_t *e = slot(sh, pgoff, 1);
-
     if (!e) {
         free_frame(phys);
         free_frame(phys);
@@ -709,17 +725,20 @@ static uintptr_t adopt_held(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
 {
     frame_ref(phys);
-    return adopt_held(sh, pgoff, phys);
+    return adopt_held(sh, slot(sh, pgoff, 1), pgoff, phys);
 }
 
 uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys)
 {
-    uint32_t i, got = 0;
+    uintptr_t *e = NULL;
+    uint32_t i, at, last = 0, got = 0;
 
-    frame_ref_some(phys, which);
     for (i = 0; i < 32u && which >> i != 0; i++) {
         if (which & (1u << i)) {
-            phys[i] = adopt_held(sh, first + i, phys[i]);
+            at = first + i;
+            e = e && at / SHMEM_LEAF == last / SHMEM_LEAF ? e + (at - last) : slot(sh, at, 1);
+            last = at;
+            phys[i] = adopt_held(sh, e, at, phys[i]);
             got |= (uint32_t)(phys[i] != 0) << i;
         }
     }
