@@ -270,14 +270,28 @@ struct unix_sock {
      * leads to, and the place on `carriers` while there are any; the copies
      * of its own descriptor on queues, and with one its description, whose
      * count has these and every other descriptor; the last search that found
-     * it alive, and the next on a list of that search. */
+     * it alive, or whether one took it to end it; and the next on a list of
+     * that search. */
     struct unix_flight *carries;
     struct unix_sock *carry_next;
     struct unix_sock **carry_pprev;
     uint32_t inflight;
     const struct open_file *ofd;
     uint64_t alive;
+    int taken;
     struct unix_sock *found;
+};
+
+/* A call that closes the descriptors of messages (`reap`), on its stack and
+ * on `reapers` while it does: its thread, the messages it has still to
+ * close, first to last, and whether a socket ended since it last searched for
+ * circles. Under flight_lock. */
+struct unix_reaper {
+    struct unix_reaper *next;
+    const process_t *who;
+    struct unix_msg *head;
+    struct unix_msg *tail;
+    int search_due;
 };
 
 /* What a send has besides its bytes: descriptors and credentials. */
@@ -347,22 +361,14 @@ static struct unix_bucket name_table[UNIX_BUCKETS] = {
     UNIX_64("unix_names", &names_key), UNIX_64("unix_names", &names_key),
     UNIX_64("unix_names", &names_key), UNIX_64("unix_names", &names_key)};
 
-/* The messages whose descriptors are being closed, first to last, and
- * whether a call is closing them now (`reap`); whether that call is to
- * search for circles, and how many searches there were (`circles`). All
- * under flight_lock. */
-static struct unix_msg *reap_head;
-static struct unix_msg *reap_tail;
-static int reaping;
-static int search_due;
+/* The calls that close descriptors of messages, and how many searches for
+ * circles there were (`circles`), under flight_lock. */
+static struct unix_reaper *reapers;
 static uint64_t search;
 
 void unix_init(void)
 {
-    reap_head = NULL;
-    reap_tail = NULL;
-    reaping = 0;
-    search_due = 0;
+    reapers = NULL;
     flights = NULL;
     carriers = NULL;
     carried = 0;
@@ -914,7 +920,7 @@ static void flight_empty(struct unix_flight *f)
  * receive is tracked from the hold in which it takes descriptors from a
  * message (`take_fds`); the registry also tracks sends from their first
  * descriptor (`get_rights`), and messages that have descriptors, on a
- * queue or on the reap list. */
+ * queue or left to `reap`. */
 static void transit_leave(struct unix_in *in)
 {
     flight_end(&in->flight);
@@ -965,7 +971,8 @@ static void enliven(struct unix_sock *s, struct unix_sock **work)
  * the lock, so what it copies is a live socket's.
  *
  * Returns the ones of the circles that carry others, linked by `found`, each
- * with a reference. They stay as they are, since nobody has a descriptor of
+ * with a reference, for the caller alone to end: a search beside this one
+ * passes over them. They stay as they are, since nobody has a descriptor of
  * one to give away.
  */
 static struct unix_sock *circles(void)
@@ -994,7 +1001,8 @@ static struct unix_sock *circles(void)
         }
     }
     for (s = carriers; s; s = s->carry_next) {
-        if (s->alive != search) {
+        if (s->alive != search && !s->taken) {
+            s->taken = 1;
             unix_get(s);
             s->found = dead;
             dead = s;
@@ -1007,34 +1015,62 @@ static void purge(struct unix_sock *s);
 static void drop_embryos(struct unix_sock *s);
 static void unix_put(struct unix_sock *s);
 
+/** Give the call `r` the message `m` to close, which leaves its queue's
+ * list, or with NULL a search for circles; the caller holds flight_lock. */
+static void reaper_add(struct unix_reaper *r, struct unix_msg *m)
+{
+    if (!m) {
+        r->search_due = 1;
+        return;
+    }
+    flight_off(&m->flight);
+    m->next = NULL;
+    if (r->tail) {
+        r->tail->next = m;
+    } else {
+        r->head = m;
+    }
+    r->tail = m;
+}
+
 /**
- * Close the descriptors of the messages on the reap list, one at a time,
- * and once it is empty search for circles when that is due, whose messages
- * then come on the list and take their sockets with them.
+ * Close the descriptors of the message `m`, which is off its queue, and free
+ * it, or with NULL search for circles, whose messages are then closed the
+ * same way and take their sockets with them. May sleep.
  *
  * Closing a descriptor in flight can close an AF_UNIX socket, whose queue
  * can have the only descriptor of another, and so on down a chain as long
  * as its senders made it. Freeing each queue inside the close of the socket
  * before it would take kernel stack for every socket in the chain, so the
- * outermost call alone closes from the list, while the closes it makes add
- * to the list and return. A close can sleep; a call that comes here meanwhile
- * leaves its message, or the search it asks for, to the call at work.
+ * thread's outermost call alone closes, one descriptor at a time, while the
+ * closes it makes leave their messages and their searches to it, as Linux's
+ * fput leaves each close to the end of its thread's call (fs/file_table.c).
+ * Each thread has its own, so that none waits for another's closes or does
+ * them, and a close returns once what was on its queue is closed.
  */
-static void reap(void)
+static void reap(struct unix_msg *m)
 {
+    struct unix_reaper mine, *r, **at;
     struct unix_sock *dead, *s;
-    struct unix_msg *m;
     uint32_t flags = spin_lock_irqsave(&flight_lock);
 
-    if (reaping) {
+    for (r = reapers; r && r->who != current_proc; r = r->next) {
+    }
+    if (!r) {
+        k_memset(&mine, 0, sizeof(mine));
+        mine.who = current_proc;
+        mine.next = reapers;
+        reapers = &mine;
+    }
+    reaper_add(r ? r : &mine, m);
+    if (r) {
         spin_unlock_irqrestore(&flight_lock, flags);
         return;
     }
-    reaping = 1;
-    while (reap_head || search_due) {
-        m = reap_head;
+    while (mine.head || mine.search_due) {
+        m = mine.head;
         if (!m) {
-            search_due = 0;
+            mine.search_due = 0;
             dead = circles();
             spin_unlock_irqrestore(&flight_lock, flags);
             while (dead) {
@@ -1048,9 +1084,9 @@ static void reap(void)
             spin_unlock_irqrestore(&flight_lock, flags);
             flight_drop(&m->flight);
         } else {
-            reap_head = m->next;
-            if (!reap_head) {
-                reap_tail = NULL;
+            mine.head = m->next;
+            if (!mine.head) {
+                mine.tail = NULL;
             }
             flight_unlist(&m->flight);
             spin_unlock_irqrestore(&flight_lock, flags);
@@ -1059,7 +1095,9 @@ static void reap(void)
         }
         flags = spin_lock_irqsave(&flight_lock);
     }
-    reaping = 0;
+    for (at = &reapers; *at != &mine; at = &(*at)->next) {
+    }
+    *at = mine.next;
     spin_unlock_irqrestore(&flight_lock, flags);
 }
 
@@ -1069,43 +1107,25 @@ static void reap(void)
  * time, which is read without the lock. No spinlock is held; may sleep. */
 static void reap_circles(void)
 {
-    uint32_t flags;
-
-    if (!carriers) {
-        return;
+    if (carriers) {
+        reap(NULL);
     }
-    flags = spin_lock_irqsave(&flight_lock);
-    search_due = 1;
-    spin_unlock_irqrestore(&flight_lock, flags);
-    reap();
 }
 
 /**
  * Free the message `m`, which is off its queue, and close the descriptors
- * sent with it (`reap`). It stays on the reap list, and its descriptors not
- * yet closed stay where `unix_inflight_holds` finds them, until the last is
- * closed. A message off the registry never had descriptors, or a receive
- * took them, and is freed at once.
+ * sent with it (`reap`). Those not yet closed stay where
+ * `unix_inflight_holds` finds them until the last is closed. A message off
+ * the registry never had descriptors, or a receive took them, and is freed
+ * at once.
  */
 static void msg_free(struct unix_msg *m)
 {
-    uint32_t flags;
-
-    if (!m->flight.pprev) {
-        kfree(m);
-        return;
-    }
-    flags = spin_lock_irqsave(&flight_lock);
-    flight_off(&m->flight);
-    m->next = NULL;
-    if (reap_tail) {
-        reap_tail->next = m;
+    if (m->flight.pprev) {
+        reap(m);
     } else {
-        reap_head = m;
+        kfree(m);
     }
-    reap_tail = m;
-    spin_unlock_irqrestore(&flight_lock, flags);
-    reap();
 }
 
 /** Whether one of the `n` descriptors in flight at `fds` is the KRFFS file
