@@ -485,7 +485,10 @@ is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
 Only the boot processor's tick tries, while a service that needs the lock
 has work, and it waits at its fourth failed try in a row.
-The rows after it run under the lock:
+The rows after it are the tick's part under the lock and the kernel's
+services, of which
+.Ql held
+tells the calls that ran under it:
 .Ql load ,
 the timers of the load average, of the samples of the pressure and of the
 watch over free memory, on whatever processor each runs, the first of them

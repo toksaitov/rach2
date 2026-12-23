@@ -1393,14 +1393,13 @@ static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_m
     uint32_t flags;
     int moved = ids_moved || grew;
     int apart = p->cred->euid != p->cred->ruid || p->cred->egid != p->cred->rgid;
-    uint32_t flags;
 
     mm->dumpable = apart || moved || unreadable ? 0u : 1u;
     if (secure || moved) {
         current_proc->pdeath_signal = 0;
     }
     if (secure) {
-        flags = tasklist_read_lock(); /* a prlimit64 of the process beside it */
+        flags = tasklist_read_lock();
         if (current_proc->rlim[RLIM_STACK].cur > RLIM_STACK_DEFAULT) {
             current_proc->rlim[RLIM_STACK].cur = RLIM_STACK_DEFAULT;
         }
@@ -2496,9 +2495,10 @@ static int exec_alone(void *arg)
  * the process id, and leads, with the stop or continue report the leader's
  * record keeps (`proc_exchange_pids`) and with its alarm, as Linux's
  * `de_thread` exchanges the two ids. A SIGALRM that the old leader's timer
- * sends meanwhile goes to whichever of the two leads then (`alarm_run`). A
- * tracer of the old leader alone is woken, since no wait of its reports that
- * thread any more (`ptrace_dropped`).
+ * sends meanwhile goes to whichever of the two leads then (`alarm_run`). The
+ * ids are exchanged under the big lock, so that a call that found the old
+ * leader under it is done with that record. A tracer of the old leader alone is
+ * woken, since no wait of its reports that thread any more (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
@@ -5757,6 +5757,9 @@ static void sig_post_process(process_t *target, int signo, const struct k_siginf
     }
     tg = target->tg;
     sig_post_begin(&h, target, signo);
+    if (!proc_pid_gone(target) && target->state == PROC_UNUSED) {
+        target = tg->leader;
+    }
     if (target->state != PROC_UNUSED && !proc_is_kthread(target) && tg->live != 0 &&
         sig_prepare(target, signo, info) && !(tg->pending & KSIG_BIT(signo))) {
         taker = sig_fatal_taker(target, signo, 1);
@@ -6159,7 +6162,7 @@ static int32_t do_kill(int pid, int signo)
         return kill_many(pid, signo);
     }
     target = sig_target(pid);
-    if (!target || target->state == PROC_UNUSED) {
+    if (proc_pid_gone(target)) {
         rc = -ESRCH;
     } else if (!cred_may_signal(target, signo)) {
         rc = -EPERM;
@@ -6175,12 +6178,14 @@ static int32_t do_kill(int pid, int signo)
  * tkill and tgkill: send `signo` to the thread `tid` alone, which must be a
  * thread of the process `tgid` unless `tgid` is 0. Both ids are positive: a
  * thread id is never a kill(2) group selector, so a zero or negative one is
- * -EINVAL, not a group. A thread that has ended but keeps its id
- * (`proc_tid_gone`) is checked and discards the signal. The checks run in the
- * order of Linux 6.12's do_tkill: -EINVAL for the ids, -ESRCH for no such
- * thread of that process, as do_send_specific finds and matches it, and only
- * then -EINVAL for a signal out of range and -EPERM from the permission, as
- * check_kill_permission tests them.
+ * -EINVAL, not a group. A thread that has ended is checked and discards the
+ * signal, one that let its id go since it was found among them, as
+ * do_send_specific has it, unless its process has gone too
+ * (`proc_pid_gone`). The checks run in the order of Linux 6.12's do_tkill:
+ * -EINVAL for the ids, -ESRCH for no such thread of that process, as
+ * do_send_specific finds and matches it, and only then -EINVAL for a signal
+ * out of range and -EPERM from the permission, as check_kill_permission tests
+ * them.
  */
 static int32_t do_tkill(int tgid, int tid, int signo)
 {
@@ -6192,7 +6197,7 @@ static int32_t do_tkill(int tgid, int tid, int signo)
         return -EINVAL;
     }
     t = sig_target(tid);
-    if (proc_tid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
+    if (proc_pid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -6323,7 +6328,7 @@ long sys_rt_sigqueueinfo(isr_params_t *params)
         return -EPERM;
     }
     target = sig_target(pid);
-    if (!target || target->state == PROC_UNUSED) {
+    if (proc_pid_gone(target)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -6462,8 +6467,8 @@ out:
  * looked for, as do_rt_tgsigqueueinfo has them; -ESRCH for no such thread of
  * that process; and only then -EINVAL for a signal out of range and -EPERM from
  * the permission, as do_send_specific's check_kill_permission tests them. A
- * thread that has ended but keeps its id (`proc_tid_gone`), an unreaped
- * process's leader among them, is checked and discards the signal.
+ * thread that has ended, an unreaped process's leader among them, is checked
+ * and discards the signal, as for `do_tkill`.
  */
 long sys_rt_tgsigqueueinfo(isr_params_t *params)
 {
@@ -6485,7 +6490,7 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
         return -EPERM;
     }
     t = sig_target(tid);
-    if (proc_tid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
+    if (proc_pid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;

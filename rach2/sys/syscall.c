@@ -4612,7 +4612,13 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone3);
     syscall_unlock(SYSCALL_ABI_IA32, sys_clone3);
+    /* An execve takes the big lock to find and open its files and for what
+     * its commit still needs it (`exec_commit`). */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_execve);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_execveat);
 #if defined(IA32_SYSCALL_TABLE_SIZE)
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_execve);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_execveat);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ptrace);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
 #endif

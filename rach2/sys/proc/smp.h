@@ -455,13 +455,16 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
  * own, `HDA` to `VBLANK`: `BLOCK_LAG` and `BLOCK_REQUEST` on the boot
  * processor's ticks, the wake of the log's readers in `SPEAKER` on every tick,
  * and the others by their timers. `LOCK` is the tick's try for the big lock, or
- * its wait, and the rows after it run under the lock: the timers of the load
- * average, the pressure and free memory, `LOAD`, and the other services,
- * `NETDEV` to `KLOG`, most by a timer of each. `REARM`, the boot processor's
- * question to those without one when they are next due, takes no big lock.
- * `NESTED` counts the ticks whose locked part ran inside a hold the interrupted
- * code already had, with that part's time, which the rows count too: such time
- * is the interrupted hold's, not vector 32's.
+ * its wait. `PLATFORM` and `KLOG` run under it. `LOAD`, the timers of the load
+ * average, the pressure and free memory, and the other services from `NETDEV`
+ * to `CONSOLE` run by timers, some under the big lock (sys/bkltimer.h) and the
+ * others under locks of their own, as the network's do; each row counts apart
+ * the calls that ran under the big lock (`bkl_tick_charge_held`). `REARM`, the
+ * boot processor's question to the services without a timer when they are next
+ * due, takes no big lock. `NESTED` counts the ticks and timers whose locked
+ * part ran inside a hold the interrupted code already had, with that part's
+ * time, which the rows count too: such time is the interrupted hold's, not
+ * vector 32's.
  *
  * The rows from `INTERRUPT` count the local timer's interrupts whole and by
  * their parts outside the lock, on every processor, and overlap the rows of

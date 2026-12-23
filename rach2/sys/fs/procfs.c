@@ -797,7 +797,8 @@ static void ap_sp_int(struct procfs_text *t, int v)
 static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
 {
     uintptr_t vsize = 0, rss = 0, code[2] = {0, 0}, data[7] = {0, 0, 0, 0, 0, 0, 0}, stack = 0;
-    int permitted = procfs_may_read_mem(p), running, i, wchan, exit_signal, cpu, exit_code;
+    int permitted = procfs_trace_begin(p, 0) == 0;
+    int running, i, wchan, exit_signal, cpu, exit_code;
     uint64_t rt_priority, policy;
     struct signal_sets sets;
     struct mm *mm = proc_get_mm(p);
