@@ -1430,8 +1430,8 @@ void proc_ref_get(process_t *p)
 
 void proc_ref_put(process_t *p)
 {
-    if (p != NULL && ref_put(&p->refs)) {
-        call_rcu_hurry(&p->rcu, proc_free_rcu);
+    if (ref_add(&p->refs, ~0u) == 1u) {
+        call_rcu(&p->rcu, proc_free_rcu);
     }
 }
 
