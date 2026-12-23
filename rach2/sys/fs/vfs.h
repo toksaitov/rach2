@@ -881,7 +881,7 @@ struct vfs_mount {
     struct vfs_ino_err *ino_errs;
     /* The tick since which what a write-back of shared mappings' pages put
      * in the file system may have been dirty, the oldest kept, on the base
-     * mount; 0 for none (`vfs_writeback_aged`). Under the big lock. */
+     * mount; 0 for none (`vfs_writeback_aged`). Under `aged_lock` (vfs.c). */
     uint64_t aged;
     /* On the base mount, the sessions whose programs have put files here that
      * the medium may lack, each the bit of its number modulo 32, and of them
@@ -2376,8 +2376,8 @@ int vfs_given_write(const struct vfs_mount *mnt);
  * old as the flusher's expiry, `vfs_writeback_all` writes the mount whole,
  * the type's pending writes and every dirty buffer of its device, as Linux
  * writes an expired inode's pages whatever their own age. The oldest of
- * the ticks given is kept. Under the big lock. */
-void vfs_writeback_aged(const struct vfs_mount *mnt, uint64_t born);
+ * the ticks given is kept. The caller keeps the mount. */
+void vfs_writeback_aged(struct vfs_mount *mnt, uint64_t born);
 
 /**
  * A description opened on `mnt`: the mount's reference count goes up; the
