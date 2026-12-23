@@ -5,9 +5,10 @@
  * shared by threads, vectors of two writers on one socket, a receive onto pages
  * of a file, a network namespace that ends under its sockets, a card, an
  * address and a route that go under traffic, datagrams that two readers of one
- * socket take, threads with a connection each, buffers that go during a call, packet sockets on a card that
- * goes, connections that find the accept queue full, and readers of
- * /proc/net/tcp beside all of it.
+ * socket take, threads with a connection each, buffers that go during a call,
+ * packet sockets on a card that goes, connections that find the accept queue
+ * full, connections that a rule translates and datagrams that one counts, and
+ * readers of /proc/net/tcp beside all of it.
  *
  * so.cases=LETTERS on the kernel's line picks the parts (`parts`), and
  * so.ms=N how long each runs. Ends with "socks: done, N faults".
@@ -98,6 +99,8 @@ static int listener(int port)
     }
     return fd;
 }
+
+static int shift; /* added to each stream's port, for a rule to take away */
 
 static int dial(int port)
 {
@@ -226,7 +229,7 @@ static void *stream(void *arg)
         struct pair a, b;
         pthread_t t;
 
-        a.fd = dial(5000 + i);
+        a.fd = dial(5000 + i + shift);
         b.fd = accept(lfd, 0, 0);
         if (a.fd < 0 || b.fd < 0) {
             fault("stream: %d %d: %s", a.fd, b.fd, strerror(errno));
@@ -1652,6 +1655,269 @@ static void *x_dialer(void *arg)
     }
 }
 
+/* ---- z: the streams of s and short connections, to ports that a rule turns
+ * into the listeners' and from source ports that another chooses, and datagrams
+ * that a third counts ---- */
+
+#define Z_SHIFT 2000
+/* A thread's connections. Each stays in the table for two minutes after its
+ * end, and Rach2's table holds 2048 of a namespace. */
+#define Z_DIALS 300
+
+static unsigned char z_buf[4096];
+static int z_len, z_at; /* bytes in z_buf, and where its last message starts */
+
+/* Start a netlink message for nftables, or for the batch around several. */
+static void z_message(int type, int flags)
+{
+    static uint32_t seq;
+    int batch = type < 32;
+    struct {
+        uint32_t len;
+        uint16_t type, flags;
+        uint32_t seq, port;
+        uint8_t family, version;
+        uint16_t subsystem;
+    } m = {20, (uint16_t)(batch ? type : 0xa00 | type - 32), (uint16_t)flags, ++seq, 0,
+           batch ? 0 : AF_INET, 0, batch ? htons(10) : 0};
+
+    memcpy(z_buf + (z_at = z_len), &m, sizeof(m));
+    z_len += sizeof(m);
+}
+
+/* Add an attribute of `n` bytes, or of none, whose length z_shut sets. Returns
+ * where it starts. */
+static int z_put(int type, const void *data, int n)
+{
+    uint16_t head[2] = {(uint16_t)(n + 4), (uint16_t)type};
+    int start = z_len;
+    uint32_t len;
+
+    memset(z_buf + z_len, 0, (size_t)(n + 7 & ~3));
+    memcpy(z_buf + z_len, head, 4);
+    if (n)
+        memcpy(z_buf + z_len + 4, data, (size_t)n);
+    z_len += n + 7 & ~3;
+    len = (uint32_t)(z_len - z_at);
+    memcpy(z_buf + z_at, &len, 4);
+    return start;
+}
+
+static void z_shut(int start)
+{
+    uint16_t len = (uint16_t)(z_len - start);
+
+    memcpy(z_buf + start, &len, 2);
+    z_buf[start + 3] |= 0x80;
+}
+
+static void z_name(int type, const char *s)
+{
+    z_put(type, s, (int)strlen(s) + 1);
+}
+
+static void z_number(int type, uint32_t v)
+{
+    v = htonl(v);
+    z_put(type, &v, 4);
+}
+
+/* A value of `n` bytes, as an immediate's or a comparison's data. */
+static void z_value(int type, const void *data, int n)
+{
+    int start = z_put(type, 0, 0);
+
+    z_put(1, data, n);
+    z_shut(start);
+}
+
+/* A base chain of the table: at `hook`, 3 for what is sent from here and 4 for
+ * what leaves. */
+static void z_chain(const char *name, const char *type, int hook, int priority)
+{
+    int start;
+
+    z_message(32 + 3, 0x401);
+    z_name(1, "socks");
+    z_name(3, name);
+    start = z_put(4, 0, 0);
+    z_number(1, (uint32_t)hook);
+    z_number(2, (uint32_t)priority);
+    z_shut(start);
+    z_number(5, 1);
+    z_name(7, type);
+}
+
+static int z_rule(const char *chain, int flags)
+{
+    z_message(32 + 6, 0xc01 | flags);
+    z_name(1, "socks");
+    z_name(2, chain);
+    return z_put(4, 0, 0);
+}
+
+/* Open an expression's list member and its data. */
+static int z_expr[2];
+
+static void z_open(const char *name)
+{
+    z_expr[0] = z_put(1, 0, 0);
+    z_name(1, name);
+    z_expr[1] = z_put(2, 0, 0);
+}
+
+static void z_close(void)
+{
+    z_shut(z_expr[1]);
+    z_shut(z_expr[0]);
+}
+
+/* Go on in the rule for what goes to `port` of `proto` alone. */
+static void z_match(int proto, int port)
+{
+    unsigned char p = (unsigned char)proto;
+    uint16_t n = htons(port);
+
+    z_open("meta");
+    z_number(1, 1);
+    z_number(2, 16);
+    z_close();
+    z_open("cmp");
+    z_number(1, 1);
+    z_number(2, 0);
+    z_value(3, &p, 1);
+    z_close();
+    z_open("payload");
+    z_number(1, 1);
+    z_number(2, 2);
+    z_number(3, 2);
+    z_number(4, 2);
+    z_close();
+    z_open("cmp");
+    z_number(1, 1);
+    z_number(2, 0);
+    z_value(3, &n, 2);
+    z_close();
+}
+
+static void z_load(int reg, int port)
+{
+    uint16_t n = htons(port);
+
+    z_open("immediate");
+    z_number(1, (uint32_t)reg);
+    z_value(2, &n, 2);
+    z_close();
+}
+
+/* Make the table `socks`: a port of a listener's plus Z_SHIFT becomes the
+ * listener's, every connection leaves from a port that no program gets by
+ * itself, and `count` counts the datagrams to port 7009. Returns the netlink
+ * socket, or -1. */
+static int z_make(void)
+{
+    static const int ports[] = {5000, 5001, 5002, 6000};
+    int nl = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 12), i, list, error = -1;
+    unsigned char b[512];
+
+    z_len = 0;
+    z_message(16, 1);
+    z_message(32 + 0, 0x401);
+    z_name(1, "socks");
+    z_chain("out", "nat", 3, -100);
+    z_chain("post", "nat", 4, 100);
+    z_chain("count", "filter", 3, 0);
+    for (i = 0; i < 4; i++) {
+        list = z_rule("out", 0);
+        z_match(IPPROTO_TCP, ports[i] + Z_SHIFT);
+        z_load(1, ports[i]);
+        z_open("nat");
+        z_number(1, 1);
+        z_number(2, AF_INET);
+        z_number(5, 1);
+        z_close();
+        z_shut(list);
+    }
+    list = z_rule("post", 0);
+    z_load(1, 1024);
+    z_load(2, 32767);
+    z_open("masq");
+    z_number(2, 1);
+    z_number(3, 2);
+    z_close();
+    z_shut(list);
+    list = z_rule("count", 4);
+    z_match(IPPROTO_UDP, 7009);
+    z_open("counter");
+    z_close();
+    z_shut(list);
+    z_message(17, 1);
+    if (nl >= 0 && send(nl, z_buf, (size_t)z_len, 0) == z_len && recv(nl, b, sizeof(b), 0) >= 36)
+        memcpy(&error, b + 16, 4);
+    if (error)
+        fault("rules: %d: %s", error, strerror(error < 0 ? -error : errno));
+    return nl;
+}
+
+/* The packets the rule of `count` has seen, or -1. */
+static long z_counted(int nl)
+{
+    unsigned char b[8192], *p;
+    ssize_t n;
+    long v = 0;
+    int i;
+
+    z_len = 0;
+    z_message(32 + 7, 0x301);
+    z_name(1, "socks");
+    z_name(2, "count");
+    send(nl, z_buf, (size_t)z_len, 0);
+    n = recv(nl, b, sizeof(b), 0);
+    p = n > 0 ? memmem(b, (size_t)n, "counter", 8) : 0;
+    if (!p || p + 36 > b + n)
+        return -1;
+    for (i = 28; i < 36; i++)
+        v = v << 8 | p[i];
+    return v;
+}
+
+static void *z_caller(void *arg)
+{
+    int i, a, b;
+    char c;
+
+    (void)arg;
+    for (i = 0; i < Z_DIALS && !stop; i++) {
+        double t = now();
+
+        a = dial(6000 + Z_SHIFT);
+        if (a < 0) {
+            fault("a translated connection: %s", strerror(errno));
+            return 0;
+        }
+        count(now() - t < 500 ? 0 : 1);
+        b = accept(c_listen, 0, 0);
+        if (send(a, "z", 1, MSG_NOSIGNAL) != 1 || recv(b, &c, 1, 0) != 1 || c != 'z')
+            fault("a translated byte: %s", strerror(errno));
+        close(a);
+        close(b);
+    }
+    return 0;
+}
+
+static void *z_sender(void *arg)
+{
+    struct sockaddr_in a = loop(7009);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+    (void)arg;
+    connect(fd, (void *)&a, sizeof(a));
+    while (!stop)
+        count(send(fd, "z", 1, 0) == 1 ? 0 : 1);
+    close(fd);
+    return 0;
+}
+
 /* ---- the parts ---- */
 
 static void run(const char *name, int n, void *(*f)(void *), int m, void *(*g)(void *))
@@ -1818,6 +2084,27 @@ static void part(char c)
         run("a full accept queue: begun, refused, closed for it, listeners", X_THREADS, x_dialer, 0,
             0);
         break;
+    case 'z': {
+        struct sockaddr_in a = loop(7009);
+        int nl = z_make(), fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        long n;
+
+        shift = Z_SHIFT;
+        run("translated streams, KB", 3, stream, 0, 0);
+        shift = 0;
+        c_listen = listener(6000);
+        run("translated connections: made, late", 4, z_caller, 0, 0);
+        close(c_listen);
+        bind(fd, (void *)&a, sizeof(a));
+        run("counted datagrams: sent, refused", 4, z_sender, 0, 0);
+        n = z_counted(nl);
+        printf("socks: counted: %ld\n", n);
+        if (n < counts[0] || n > counts[0] + counts[1])
+            fault("a rule counted %ld datagrams of %ld", n, counts[0]);
+        close(fd);
+        close(nl);
+        break;
+    }
     case 'q':
         w_tap = w_make();
         run("packet sockets on a card that goes: sent, refused, changes, frames", 6, q_caller, 1,

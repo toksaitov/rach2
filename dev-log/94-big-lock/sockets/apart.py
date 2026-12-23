@@ -23,6 +23,11 @@ protection out:
     race.flow     race.noflow    before the step of a flow, under its lock
     race.found    race.norcu     between a packet's search for a flow and its use,
                                  where flows end after a tick
+    race.port     race.first     between the choice of a port for a translation
+                                 and its flow's way into the table; with the
+                                 second word every search begins at the first of
+                                 the range
+    race.counter  race.nocounter in the middle of a rule's count of a packet
     race.backlog  race.noqueue   in the middle of a put on a backlog, where every
                                  processor puts on the first one's
     race.segment  race.nosock    before a segment's step of its block
@@ -234,6 +239,29 @@ sub(p, [
 ('''    f->expires = (uint32_t)now + seconds * TICK_HZ;
     spin_unlock(&f->lock);''', '''    f->expires = (uint32_t)now + (race_has("race.found") ? 1 : seconds * TICK_HZ);
     race_unlock(&f->lock, "race.noflow");'''),
+('    start = source || !ports ?', '    start = (source || !ports) && !race_has("race.first") ?'),
+('''    rc = nat_rewrite(pkt, &p, &to);
+    if (rc) {
+        return rc;
+    }
+    if (!ct->nat) {''', '''    ct_tuple_reverse(&reply, &to);
+    (void)race_window("race.port", (const void *)&buckets[ct_bucket(pkt->ns, &reply)], sizeof(buckets[0]));
+    rc = nat_rewrite(pkt, &p, &to);
+    if (rc) {
+        return rc;
+    }
+    if (!ct->nat) {'''),
+('    unsigned flag = source ? CT_NAT_SRC : CT_NAT_DST;\n    int rc;', '    unsigned flag = source ? CT_NAT_SRC : CT_NAT_DST;\n    struct ct_tuple reply;\n    int rc;'),
+])
+sub(N + 'filter/nfexpr.c', [('''            spin_lock(&e->arg.counter.lock);
+            e->arg.counter.packets++;''', '''            race_lock(&e->arg.counter.lock, "race.nocounter");
+            {
+                uint64_t n = e->arg.counter.packets;
+
+                (void)race_window("race.counter", &e->arg.counter.packets, 8);
+                e->arg.counter.packets = n + 1;
+            }'''),
+('            spin_unlock(&e->arg.counter.lock);', '            race_unlock(&e->arg.counter.lock, "race.nocounter");'),
 ])
 
 # a backlog

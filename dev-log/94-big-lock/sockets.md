@@ -247,7 +247,8 @@ Router advertisements, neighbour discovery and its timers change addresses and r
 | the bindings of UDP | nothing: changed under `net_lock` alone, found by port | `udp_hslot`, RCU (`include/net/udp.h:60`) |
 | the identification of a datagram | with DF the processor's own count, without it one atomic count | `inet_id` (`include/net/ip.h:580`), `ip_idents_reserve` (`net/ipv4/route.c:470`) |
 | a tracked connection | found under RCU; `ct_lock` for what enters and leaves the table, a lock in each flow for its state | `nf_conntrack_locks` (`net/netfilter/nf_conntrack_core.c:57`), `ct->lock` (`nf_conntrack_proto_tcp.c:1029`) |
-| the counters of a filter's rule | one of a few locks, by the rule's address | one for each processor (`net/netfilter/nft_counter.c:46`) |
+| the counters of a filter's rule | a lock in each counter | one for each processor (`net/netfilter/nft_counter.c:46`) |
+| the source port of a translated connection | free when chosen, and taken under `ct_lock`; the search begins at a random port, and the second of two packets that chose the same one is dropped and sent again | the same (`net/netfilter/nf_nat_core.c:649`) |
 | all that is behind a card: neighbours, datagrams held for them, the frame, the driver | `net_link`, one lock, taken when a datagram leaves by a card | `HARD_TX_LOCK` (`net/core/dev.c:4885`), `neigh->lock` (`net/core/neighbour.c:1083`) |
 
 Whoever is in a `net_lock` bracket needs none of these, since nobody else is in any bracket.
@@ -287,6 +288,45 @@ Each links both kernels and stands alone. The gain comes with the last, since a 
 4. A backlog for each processor.
 5. TCP, UDP and their deliveries by the loopback go to `net_enter`.
 
+### Its races, forced
+
+Each once with its protection and once without, by `sockets/apart.py` and `sockets/races.sh`, with a window of 30 us at the place, or 300 for a card. The first count is of the windows, the second of those in which what the packet used changed. The first fourteen rows are of 6b8d2bae5, the last two of 152fda051.
+
+| What meets a packet | Without, x86-64 | Without, i686 |
+|---|---|---|
+| a route that goes | 2 of 4, page fault | 14,021 of 24,576 |
+| an address that goes | page fault | 257 of 12,288 |
+| a card that goes | 80 of 256, a block freed twice | 91 of 256, a block freed twice |
+| a neighbour that changes | 13,926 of 20,480 | 17,576 of 20,480 |
+| a datagram socket that closes | 209 of 32,768 | 147 of 40,960 |
+| another put on a datagram socket's queue | 63 of 256, heap broken | 131 of 2,048, heap broken |
+| the end of the connection its segment is for | 9 of 1,024, a block freed twice | 4 of 1,024, a block freed twice |
+| another frame in the same buffer | 27,131 of 40,960 | 28,821 of 40,960 |
+| another flow on its way into conntrack's table | 2,270 of 4,096, page fault | 1,087 of 2,048, page fault |
+| another packet of its flow | 389 of 40,960 | 449 of 40,960 |
+| the end of the flow it found | 34 of 45,056 | 31 of 45,056 |
+| another put on the backlog | the guest stands still | the guest stands still |
+| another segment of its connection | 269 of 8,192, wrong bytes | 402 of 12,288, wrong bytes |
+| a full accept queue, for which a packet ends its connection | 0 faults | 0 faults |
+| another choice of the same port | 3 of 1,024, 3 connections a second late | 3 of 1,024, 3 connections a second late |
+| another count by the same rule | 43,423 of 65,536, 21,286 datagrams counted of 67,986 | 43,707 of 65,536, 21,238 counted of 67,886 |
+
+With the protection nothing changed in any window on x86-64, i686 and both lock checker's kernels, which reported nothing. The two exceptions are no faults. The accept queue moves by design, and its row is for the checker's kernels: without `socket_end`'s choice of bracket both stop with `net_lock inside net_enter`, and with it neither does. In the row of the port the window watches a bucket of the table, which another port may share: on the i686 checker's kernel it changed once in 2,048, and no connection was late.
+
+The parts `e y o s c n q u` of the load ran on all four kernels of 6b8d2bae5 with 0 faults, `l` on the two checker's kernels, and `z`, connections that a rule translates and datagrams that one counts, on all four of 152fda051.
+
+### What it gives
+
+The measure of "What one lock for the stack costs", in a guest of four processors, on a host with a load of 62 on 32 threads. The middle of three rounds in turn; i686 had one.
+
+| Threads | Before, f8c7f7197 | After, 6b8d2bae5 | Linux 6.18.67 | i686 before | i686 after |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 285 | 333 | 152 | 269 | 209 |
+| 2 | 288 | 585 | 305 | 170 | 372 |
+| 4 | 199 | 1010 | 547 | 200 | 735 |
+
+Four threads get three times what one gets, and in the three rounds 2.5 to 3.0 times. Linux gets 3.6 times from one that is half as fast.
+
 ## What is left
 
 Under the big lock:
@@ -296,11 +336,8 @@ Under the big lock:
 * The changes of routes, addresses, interfaces and rules, beside `net_lock`.
 * The wireless card's thread and vhost-net's.
 
-Under `net_lock`, one processor at a time:
+Under `net_lock`, with the stack to one processor and every other packet waiting:
 
-* Routes, neighbours, addresses and devices, which a packet should read without a lock while one mutex covers the changes, as Linux's RCU and `rtnl_lock` do (94-7.4).
-* The buckets of TCP's hash and of the datagram sockets, and a packet's buffers, which are one for the whole stack in TCP, ARP and ICMP.
-* Filters, connection tracking and translation, whose tables a packet changes (94-7.7).
-* The loopback backlog, one queue for all processors. Linux has one for each, which also ends the wait of a sender for another processor's drain.
-
-These do not help one by one. A packet passes all of them, so it runs beside another only when the last of them is off the one lock.
+* What arrives by a card, and the timers of ARP, neighbour discovery and fragments. A card with one queue is polled by one processor at a time anyway, and its driver holds one bracket over a batch, so two cards wait for each other and a card's batch holds up the loopback.
+* ICMP, fragments, raw sockets and a veth's frames.
+* The binding, connecting and closing of a datagram socket, the close of a listener, and every change of an interface, an address, a route, a rule or a filter.
