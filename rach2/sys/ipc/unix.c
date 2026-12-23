@@ -43,15 +43,18 @@
  * wpa_cli reads none while its action runs, so 10 lose events in a two-second
  * action. A stream send is queued in pieces of at most UNIX_CHUNK bytes, so a
  * reader drains the first while the rest waits. */
-#define UNIX_BUF        212992u
-#define UNIX_DGRAM_QLEN 512u
-#define UNIX_CHUNK      65536u
+#define UNIX_BUF          212992u
+#define UNIX_DGRAM_QLEN   512u
+#define UNIX_CHUNK        65536u
 /* Format: the descriptors one message may have, Linux's SCM_MAX_FD. */
-#define UNIX_MAX_FDS    253u
+#define UNIX_MAX_FDS      253u
+/* Policy: the sockets on queues past which a send of descriptors has the
+ * circles searched for, Linux's UNIX_INFLIGHT_TRIGGER_GC. */
+#define UNIX_CARRIED_MOST 16000u
 /* Policy: the connections a listener queues at most, Linux's somaxconn. */
-#define UNIX_SOMAXCONN  4096
+#define UNIX_SOMAXCONN    4096
 /* A socket time limit that waits not at all, which negative seconds set. */
-#define UNIX_TIMEO_NOW  (~(uint64_t)0)
+#define UNIX_TIMEO_NOW    (~(uint64_t)0)
 
 #define MSG_OOB          0x1
 #define MSG_PEEK         0x2
@@ -160,6 +163,13 @@ struct unix_flight {
                                    or not, under flight_lock */
     uint32_t nfds;
     fd_entry_t *fds;
+    /* For a message on a queue with a Unix socket among its descriptors,
+     * the socket whose descriptor alone leads to it, the queue's own or the
+     * listener of a connection not yet accepted, and the place on that
+     * socket's `carries`; NULL for any other flight. */
+    struct unix_sock *at;
+    struct unix_flight *at_next;
+    struct unix_flight **at_pprev;
 };
 
 /* A message on a receive queue: `len` bytes at `data`, after the record,
@@ -238,7 +248,9 @@ struct unix_sock {
     struct unix_sock *acc_tail;
     struct unix_sock *acc_next; /* the next on the listener's queue it is on */
     uint32_t acc_len;
-    uint32_t sndbuf; /* bytes */
+    struct unix_sock *listener; /* until its accept, the listener it is
+                                   queued on; under queue_lock once joined */
+    uint32_t sndbuf;            /* bytes */
     uint32_t rcvbuf;
     uint64_t rcvtimeo; /* ticks, 0 for none, UNIX_TIMEO_NOW for no wait */
     uint64_t sndtimeo;
@@ -253,6 +265,19 @@ struct unix_sock {
      * which a poll sets and the wake clears (`full_join`). */
     struct wq_waiter full;
     volatile int full_due;
+    /* What the search for circles reads (`circles`), under flight_lock: the
+     * messages that carry a Unix socket and that a descriptor of this one
+     * leads to, and the place on `carriers` while there are any; the copies
+     * of its own descriptor on queues, and with one its description, whose
+     * count has these and every other descriptor; the last search that found
+     * it alive, and the next on a list of that search. */
+    struct unix_flight *carries;
+    struct unix_sock *carry_next;
+    struct unix_sock **carry_pprev;
+    uint32_t inflight;
+    const struct open_file *ofd;
+    uint64_t alive;
+    struct unix_sock *found;
 };
 
 /* What a send has besides its bytes: descriptors and credentials. */
@@ -289,6 +314,8 @@ static const struct file_ops unix_ops = {unix_read,  unix_write, unix_poll, unix
  * copy, backing-file operation, reference release or sleep. */
 static struct spinlock flight_lock = SPINLOCK_INIT_NAMED("unix_flight");
 static struct unix_flight *flights;
+static struct unix_sock *carriers; /* the sockets with `carries` */
+static uint32_t carried;           /* the sum of every `inflight` */
 
 /* Policy: the buckets of each table, as many as Linux has for the abstract
  * names and as many for the paths (UNIX_HASH_SIZE / 2). The locks of a table
@@ -321,17 +348,24 @@ static struct unix_bucket name_table[UNIX_BUCKETS] = {
     UNIX_64("unix_names", &names_key), UNIX_64("unix_names", &names_key)};
 
 /* The messages whose descriptors are being closed, first to last, and
- * whether a call is closing them now (`msg_free`). */
+ * whether a call is closing them now (`reap`); whether that call is to
+ * search for circles, and how many searches there were (`circles`). All
+ * under flight_lock. */
 static struct unix_msg *reap_head;
 static struct unix_msg *reap_tail;
 static int reaping;
+static int search_due;
+static uint64_t search;
 
 void unix_init(void)
 {
     reap_head = NULL;
     reap_tail = NULL;
     reaping = 0;
+    search_due = 0;
     flights = NULL;
+    carriers = NULL;
+    carried = 0;
 }
 
 /** Add `by`, which may be the unsigned form of -1, to the count `n` in one
@@ -445,6 +479,94 @@ static void flight_unlist(struct unix_flight *f)
     }
     f->next = NULL;
     f->pprev = NULL;
+}
+
+/** The Unix socket whose descriptor `e`, a copy in flight, is, or NULL. */
+static struct unix_sock *socket_in(const fd_entry_t *e)
+{
+    return e->ops == &unix_ops ? (struct unix_sock *)e->priv : NULL;
+}
+
+/** Enter the flight `f` of a message that goes on the queue of `s`, or on
+ * that of a connection which waits on the listener `s`, with what the search
+ * for circles reads. The caller holds that queue's lock and flight_lock. */
+static void flight_on(struct unix_flight *f, struct unix_sock *s)
+{
+    uint32_t i;
+    int carries = 0;
+
+    for (i = 0; i < f->nfds; i++) {
+        struct unix_sock *t = socket_in(&f->fds[i]);
+
+        if (t) {
+            t->inflight++;
+            carried++;
+            t->ofd = f->fds[i].ofd;
+            carries = 1;
+        }
+    }
+    if (!carries) {
+        return;
+    }
+    if (!s->carries) {
+        s->carry_next = carriers;
+        s->carry_pprev = &carriers;
+        if (carriers) {
+            carriers->carry_pprev = &s->carry_next;
+        }
+        carriers = s;
+    }
+    f->at = s;
+    f->at_next = s->carries;
+    f->at_pprev = &s->carries;
+    if (s->carries) {
+        s->carries->at_pprev = &f->at_next;
+    }
+    s->carries = f;
+}
+
+/** Undo `flight_on` for a message that leaves its queue, or whose
+ * descriptors do; the caller holds flight_lock. */
+static void flight_off(struct unix_flight *f)
+{
+    struct unix_sock *s = f->at;
+    uint32_t i;
+
+    if (!s) {
+        return;
+    }
+    *f->at_pprev = f->at_next;
+    if (f->at_next) {
+        f->at_next->at_pprev = f->at_pprev;
+    }
+    f->at = NULL;
+    if (!s->carries) {
+        *s->carry_pprev = s->carry_next;
+        if (s->carry_next) {
+            s->carry_next->carry_pprev = s->carry_pprev;
+        }
+    }
+    for (i = 0; i < f->nfds; i++) {
+        struct unix_sock *t = socket_in(&f->fds[i]);
+
+        if (t) {
+            t->inflight--;
+            carried--;
+        }
+    }
+}
+
+/** Move the descriptors in flight `from` has to `to`, which has none, and
+ * with them the place on the registry; the caller holds flight_lock. */
+static void flight_move(struct unix_flight *from, struct unix_flight *to)
+{
+    flight_off(from);
+    to->nfds = from->nfds;
+    to->fds = from->fds;
+    from->nfds = 0;
+    from->fds = NULL;
+    flight_list(to);
+    flight_unlist(from);
 }
 
 /** Take `f` off the registry before its owner leaves or is freed. One that
@@ -813,21 +935,157 @@ static struct unix_msg *msg_alloc(uint32_t len)
     return m;
 }
 
+/** Note that the search under way found the socket `s` alive, and put it on
+ * the list `*work` of those whose messages it has yet to look at; nothing
+ * when it was noted before. */
+static void enliven(struct unix_sock *s, struct unix_sock **work)
+{
+    if (s->alive != search) {
+        s->alive = search;
+        s->found = *work;
+        *work = s;
+    }
+}
+
 /**
- * Free the message `m` and close the descriptors sent with it.
+ * Search for the circles: the sockets whose every descriptor is in a message
+ * that only a descriptor of another of them leads to, two that were sent
+ * over each other and closed the least of them. No call can receive from
+ * such a socket, so its messages keep it for good unless they are freed here.
+ *
+ * A socket is alive when it has a descriptor that is on no queue, in a table
+ * or in the hands of a call, which its description's count shows, or when a
+ * message that a descriptor of a live one leads to carries it. The search
+ * starts at the first kind and follows the messages, each once, so it takes
+ * a time in proportion to the descriptors on queues, as Linux's walk of the
+ * graph of them does (__unix_walk_scc, net/unix/garbage.c:451 in 6.18). It is
+ * one hold of flight_lock, which the caller has: no descriptor joins or
+ * leaves a queue meanwhile. A peek counts the copies it makes without the
+ * lock, but its call keeps the receiver's own descriptor until it has taken
+ * the lock, so what it copies is a live socket's.
+ *
+ * Returns the ones of the circles that carry others, linked by `found`, each
+ * with a reference. They stay as they are, since nobody has a descriptor of
+ * one to give away.
+ */
+static struct unix_sock *circles(void)
+{
+    struct unix_sock *work = NULL, *dead = NULL, *s;
+    const struct unix_flight *f;
+    uint32_t i;
+
+    search++;
+    for (s = carriers; s; s = s->carry_next) {
+        if (s->inflight == 0 || *(const volatile uint32_t *)&s->ofd->refcount > s->inflight) {
+            enliven(s, &work);
+        }
+    }
+    while (work) {
+        s = work;
+        work = s->found;
+        for (f = s->carries; f; f = f->at_next) {
+            for (i = 0; i < f->nfds; i++) {
+                struct unix_sock *t = socket_in(&f->fds[i]);
+
+                if (t) {
+                    enliven(t, &work);
+                }
+            }
+        }
+    }
+    for (s = carriers; s; s = s->carry_next) {
+        if (s->alive != search) {
+            unix_get(s);
+            s->found = dead;
+            dead = s;
+        }
+    }
+    return dead;
+}
+
+static void purge(struct unix_sock *s);
+static void drop_embryos(struct unix_sock *s);
+static void unix_put(struct unix_sock *s);
+
+/**
+ * Close the descriptors of the messages on the reap list, one at a time,
+ * and once it is empty search for circles when that is due, whose messages
+ * then come on the list and take their sockets with them.
  *
  * Closing a descriptor in flight can close an AF_UNIX socket, whose queue
  * can have the only descriptor of another, and so on down a chain as long
  * as its senders made it. Freeing each queue inside the close of the socket
- * before it would take kernel stack for every socket in the chain, so a
- * message with descriptors goes on the reap list instead, and the outermost
- * call closes them one at a time, from the list, while the closes it makes
- * add to the list and return. A close can sleep; a call that frees a
- * message meanwhile only adds it to the list, for the call at work to
- * close. A message stays on the list, and its descriptors not yet closed
- * stay where `unix_inflight_holds` finds them, until the last is closed.
- * A message off the registry never had descriptors, or a receive took
- * them, and is freed at once.
+ * before it would take kernel stack for every socket in the chain, so the
+ * outermost call alone closes from the list, while the closes it makes add
+ * to the list and return. A close can sleep; a call that comes here meanwhile
+ * leaves its message, or the search it asks for, to the call at work.
+ */
+static void reap(void)
+{
+    struct unix_sock *dead, *s;
+    struct unix_msg *m;
+    uint32_t flags = spin_lock_irqsave(&flight_lock);
+
+    if (reaping) {
+        spin_unlock_irqrestore(&flight_lock, flags);
+        return;
+    }
+    reaping = 1;
+    while (reap_head || search_due) {
+        m = reap_head;
+        if (!m) {
+            search_due = 0;
+            dead = circles();
+            spin_unlock_irqrestore(&flight_lock, flags);
+            while (dead) {
+                s = dead;
+                dead = s->found;
+                drop_embryos(s);
+                purge(s);
+                unix_put(s);
+            }
+        } else if (m->flight.nfds) {
+            spin_unlock_irqrestore(&flight_lock, flags);
+            flight_drop(&m->flight);
+        } else {
+            reap_head = m->next;
+            if (!reap_head) {
+                reap_tail = NULL;
+            }
+            flight_unlist(&m->flight);
+            spin_unlock_irqrestore(&flight_lock, flags);
+            kfree(m->flight.fds);
+            kfree(m);
+        }
+        flags = spin_lock_irqsave(&flight_lock);
+    }
+    reaping = 0;
+    spin_unlock_irqrestore(&flight_lock, flags);
+}
+
+/** Have the circles searched for, at the end of a socket as Linux does
+ * (af_unix.c:747 in 6.18): the last descriptor that led to one from outside
+ * may have gone since the last search. No queue has a Unix socket most of the
+ * time, which is read without the lock. No spinlock is held; may sleep. */
+static void reap_circles(void)
+{
+    uint32_t flags;
+
+    if (!carriers) {
+        return;
+    }
+    flags = spin_lock_irqsave(&flight_lock);
+    search_due = 1;
+    spin_unlock_irqrestore(&flight_lock, flags);
+    reap();
+}
+
+/**
+ * Free the message `m`, which is off its queue, and close the descriptors
+ * sent with it (`reap`). It stays on the reap list, and its descriptors not
+ * yet closed stay where `unix_inflight_holds` finds them, until the last is
+ * closed. A message off the registry never had descriptors, or a receive
+ * took them, and is freed at once.
  */
 static void msg_free(struct unix_msg *m)
 {
@@ -838,6 +1096,7 @@ static void msg_free(struct unix_msg *m)
         return;
     }
     flags = spin_lock_irqsave(&flight_lock);
+    flight_off(&m->flight);
     m->next = NULL;
     if (reap_tail) {
         reap_tail->next = m;
@@ -845,34 +1104,8 @@ static void msg_free(struct unix_msg *m)
         reap_head = m;
     }
     reap_tail = m;
-    if (reaping) {
-        spin_unlock_irqrestore(&flight_lock, flags);
-        return;
-    }
-    reaping = 1;
-    for (;;) {
-        m = reap_head;
-        if (!m) {
-            reaping = 0;
-            spin_unlock_irqrestore(&flight_lock, flags);
-            return;
-        }
-        if (m->flight.nfds) {
-            spin_unlock_irqrestore(&flight_lock, flags);
-            flight_drop(&m->flight);
-            flags = spin_lock_irqsave(&flight_lock);
-            continue;
-        }
-        reap_head = m->next;
-        if (!reap_head) {
-            reap_tail = NULL;
-        }
-        flight_unlist(&m->flight);
-        spin_unlock_irqrestore(&flight_lock, flags);
-        kfree(m->flight.fds);
-        kfree(m);
-        flags = spin_lock_irqsave(&flight_lock);
-    }
+    spin_unlock_irqrestore(&flight_lock, flags);
+    reap();
 }
 
 /** Whether one of the `n` descriptors in flight at `fds` is the KRFFS file
@@ -1017,7 +1250,8 @@ static struct unix_msg *dequeue(struct unix_sock *s)
 }
 
 /** Detach every message under queue_lock, then close its descriptors with
- * no socket lock held. The socket has ended, so no receive can be active. */
+ * no socket lock held. The socket has ended, or is one of a circle
+ * (`circles`), so no receive can be active. */
 static void purge(struct unix_sock *s)
 {
     struct unix_msg *head, *m;
@@ -1128,6 +1362,7 @@ static void unix_release(struct unix_sock *s, int embryo)
     s->bound = 0;
     spin_lock(&s->queue_lock);
     reset = s->rq_head != NULL || embryo;
+    s->listener = NULL;
     spin_unlock(&s->queue_lock);
     spin_unlock_irqrestore(&s->state_lock, flags);
     if (bound_fs) {
@@ -1149,6 +1384,7 @@ static void unix_release(struct unix_sock *s, int embryo)
     wq_wake_all(&s->wq);
     purge(s);
     unix_put(s);
+    reap_circles();
 }
 
 /** A socket call's time limit, taken once at the call's start as Linux's
@@ -2009,6 +2245,7 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
             c->uid = target->uid;
             c->name = target->name;
             c->passcred = target->passcred;
+            c->listener = target;
             join(s, c);
             s->peerid = peerid_get(target->peerid);
             spin_unlock(&c->state_lock);
@@ -2036,6 +2273,25 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
     }
     unix_release(c, 0);
     return rc;
+}
+
+/** Let the connection `c`, which an accept took off its listener's queue,
+ * lead to the messages on its own queue itself; the listener did till now. */
+static void embryo_taken(struct unix_sock *c)
+{
+    struct unix_msg *m;
+    uint32_t flags = spin_lock_irqsave(&c->queue_lock);
+
+    c->listener = NULL;
+    for (m = c->rq_head; m; m = m->next) {
+        if (m->flight.at) {
+            spin_lock(&flight_lock);
+            flight_off(&m->flight);
+            flight_on(&m->flight, c);
+            spin_unlock(&flight_lock);
+        }
+    }
+    spin_unlock_irqrestore(&c->queue_lock, flags);
 }
 
 /** Whether an accept waiting on the listener `l` can stop: a connection is
@@ -2105,6 +2361,7 @@ int32_t unix_accept(fd_entry_t *e, uintptr_t addr, uintptr_t addrlen_ptr, int fl
             return rc;
         }
     }
+    embryo_taken(c);
     wq_wake(&s->wq, 0);
     if (addr) {
         struct unix_sock *peer = peer_get(c);
@@ -2502,6 +2759,8 @@ static int iov_copy(const struct kernel_iovec *iov, uint32_t iovlen, uint32_t sk
 
 /** Add to `out` the `n` descriptors of one SCM_RIGHTS message, whose
  * numbers are at `data`, each with the references of a descriptor taken.
+ * Past UNIX_CARRIED_MOST sockets on queues it first has the circles among
+ * them ended, since a program that makes circles alone never ends a socket.
  * -EINVAL past UNIX_MAX_FDS in all, -EBADF for one not open, -ENOMEM,
  * -EFAULT; the ones added before an error stay in `out`. */
 static int32_t get_rights(uintptr_t data, uint32_t n, struct unix_out *out)
@@ -2511,6 +2770,9 @@ static int32_t get_rights(uintptr_t data, uint32_t n, struct unix_out *out)
 
     if (out->flight.nfds + n > UNIX_MAX_FDS) {
         return -EINVAL;
+    }
+    if (carried > UNIX_CARRIED_MOST) {
+        reap_circles();
     }
     grown = kmalloc(sizeof(fd_entry_t) * (out->flight.nfds + n + 1u));
     if (!grown) {
@@ -2682,9 +2944,10 @@ static struct unix_msg *build(struct unix_sock *s, const struct kernel_iovec *io
     return m;
 }
 
-/** Move the descriptors in flight `out` has into `m`, and with them its
- * place on the registry; a send that took none has nothing to move. */
-static void attach(struct unix_msg *m, struct unix_out *out)
+/** Move the descriptors in flight `out` has into `m`, which goes on the
+ * queue of `t` in the same hold of its queue_lock; a send that took none has
+ * nothing to move. */
+static void attach(struct unix_msg *m, struct unix_out *out, struct unix_sock *t)
 {
     uint32_t flags;
 
@@ -2692,12 +2955,8 @@ static void attach(struct unix_msg *m, struct unix_out *out)
         return;
     }
     flags = spin_lock_irqsave(&flight_lock);
-    m->flight.nfds = out->flight.nfds;
-    m->flight.fds = out->flight.fds;
-    out->flight.nfds = 0;
-    out->flight.fds = NULL;
-    flight_list(&m->flight);
-    flight_unlist(&out->flight);
+    flight_move(&out->flight, &m->flight);
+    flight_on(&m->flight, t->listener ? t->listener : t);
     spin_unlock_irqrestore(&flight_lock, flags);
 }
 
@@ -2812,7 +3071,7 @@ static int32_t send_conn(struct unix_sock *s, int nonblock, const struct kernel_
             spin_lock(&p->queue_lock);
             full = queue_full(p);
             if (!full && m) {
-                attach(m, out);
+                attach(m, out, p);
                 enqueue(p, m);
                 done += m->len;
                 m = NULL;
@@ -2953,7 +3212,7 @@ static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel
         if (!rc) {
             spin_lock(&t->queue_lock);
             if (!queue_full(t)) {
-                attach(m, out);
+                attach(m, out, t);
                 enqueue(t, m);
                 m = NULL;
             }
@@ -3083,12 +3342,7 @@ static int take_fds(struct unix_msg *m, struct unix_in *in, int peek)
     }
     if (!peek) {
         flags = spin_lock_irqsave(&flight_lock);
-        in->flight.fds = m->flight.fds;
-        in->flight.nfds = m->flight.nfds;
-        m->flight.fds = NULL;
-        m->flight.nfds = 0;
-        flight_list(&in->flight);
-        flight_unlist(&m->flight);
+        flight_move(&m->flight, &in->flight);
         spin_unlock_irqrestore(&flight_lock, flags);
         return 1;
     }
