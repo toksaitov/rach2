@@ -63,6 +63,7 @@
 #include "sys/rtc.h"
 #include "sys/fs/krffs.h"
 #include "sys/timer.h"
+#include "sys/hrtimer.h"
 #include "sys/platform.h"
 #include "sys/pstore/pstore.h"
 #include "sys/boot.h"
@@ -369,8 +370,6 @@ static void timer_wake_pass(void)
  * so that a holder elsewhere delays no wake and no tick here. Interrupts
  * are off and no lock is held.
  */
-static void timer_service_event(void);
-
 void timer_hr_pass(void)
 {
     uint64_t start = arch_cycles(), t;
@@ -393,12 +392,18 @@ void timer_hr_pass(void)
         }
     }
     t = bkl_tick_charge(BKL_TICK_EVENT_SIGNALS, t);
-    timer_service_event();
-    t = bkl_tick_charge(BKL_TICK_EVENT_SERVICE, t);
     sched_slice_rearm();
     (void)bkl_tick_charge(BKL_TICK_EVENT_SLICE, t);
     timer_wake_release();
     (void)bkl_tick_charge(BKL_TICK_EVENT, start);
+}
+
+void timer_queue_pass(void)
+{
+    if (timer_tick_shared() && rtc_pass_due()) {
+        (void)timer_clock_try(0);
+    }
+    hrtimer_run();
 }
 
 /**
@@ -601,6 +606,16 @@ static volatile uint32_t idle_boot_until;
 static volatile uint32_t idle_poll_us;   /* raw microsecond poll deadline, zero for none */
 static volatile uint32_t service_kicked; /* an earlier target awaits CPU0's IPI */
 
+/* The boot processor's one timer for its services that have none of their
+ * own: its function does what is due and asks each for its next time. Only
+ * that processor starts it, with interrupts off, so it is in no other tree.
+ * `service_timer_at` is the time it waits for, 0 for none, and
+ * `service_timer_tick` the tick that time stands for, or 0. */
+static void timer_service_event(struct hrtimer *timer);
+static struct hrtimer service_timer = {{0, 0, 0}, 0, timer_service_event, 0, 0};
+static int64_t service_timer_at;
+static uint64_t service_timer_tick;
+
 static struct spinlock service_fine_lock = SPINLOCK_INIT_NAMED("service_fine");
 static int64_t service_fine_at; /* monotonic deadline under service_fine_lock */
 static volatile uint32_t service_fine_pending;
@@ -636,6 +651,8 @@ static int timer_service_fine_take(void)
     return due;
 }
 
+static void timer_service_install(void);
+
 void timer_service_wake_at(int64_t ns)
 {
     uint32_t flags;
@@ -653,14 +670,14 @@ void timer_service_wake_at(int64_t ns)
     spin_unlock_irqrestore(&service_fine_lock, flags);
     if (changed) {
         if (arch_cpu_id() == 0) {
-            timer_wake_at(ns);
+            flags = kirq_save();
+            timer_service_install();
+            kirq_restore(flags);
         } else {
             smp_kick(0);
         }
     }
 }
-
-static void timer_service_install(void);
 
 /** Keep millisecond polling independent of the scheduler tick. The caller
  * holds the big lock with interrupts off. Longer deadlines keep their
@@ -746,24 +763,23 @@ static void timer_service_rearm(void)
 }
 
 /**
- * Run a due boot-processor service event without waiting for the big
- * lock. A fine deadline alone runs the work that takes only locks of its
- * own, whose devices published it, as Linux runs an hrtimer's callback in
- * its interrupt with no other work: vkms's vblank timer would otherwise
- * try the big lock just after waking the threads that take it, and retry
- * each millisecond until they let it go, several wakes of the processor a
- * frame. A due whole-tick target or poll runs the locked work too, where a
- * failed try leaves it due and retries in one millisecond. Interrupts are
- * off and no lock is held.
+ * Run the boot processor's due services without waiting for the big lock:
+ * the function of `service_timer`. A fine deadline alone runs the work that
+ * takes only locks of its own, whose devices published it, as Linux runs an
+ * hrtimer's callback in its interrupt with no other work: vkms's vblank
+ * timer would otherwise try the big lock just after waking the threads that
+ * take it, and retry each millisecond until they let it go, several wakes of
+ * the processor a frame. A due whole-tick target or poll runs the locked
+ * work too, where a failed try leaves it due and retries in one millisecond.
+ * Interrupts are off and no lock is held.
  */
-static void timer_service_event(void)
+static void timer_service_event(struct hrtimer *timer)
 {
-    uint64_t t;
+    uint64_t start = arch_cycles(), t;
     int fine, coarse;
 
-    if (arch_cpu_id() != 0) {
-        return;
-    }
+    (void)timer;
+    service_timer_at = 0;
     fine = timer_service_fine_take();
     coarse = (int32_t)((uint32_t)kernel_ticks - idle_boot_until) >= 0 ||
              (idle_poll_us != 0 && (int32_t)(timer_now_us() - idle_poll_us) >= 0);
@@ -781,35 +797,48 @@ static void timer_service_event(void)
         idle_poll_us = (timer_now_us() + 1000u) | 1u;
         timer_service_install();
     }
+    (void)bkl_tick_charge(BKL_TICK_EVENT_SERVICE, start);
 }
 
-/** Install the boot processor's service target after an interprocessor
- * notification, without the big lock. A due service gets an immediate
- * event; a future whole-tick target stays armed until its coarse expiry. */
+/** Start the boot processor's `service_timer` for the earliest of the
+ * published fine deadline and the poll or whole-tick target, without the big
+ * lock; other processors do nothing. A target that has passed gets an
+ * immediate event, and a whole tick still to come keeps the time it was
+ * first converted to. Interrupts are off. */
 static void timer_service_install(void)
 {
-    uint64_t now;
+    uint64_t now, tick = 0;
+    int64_t at, fine;
     int32_t left;
     uint32_t poll;
 
     if (arch_cpu_id() != 0) {
         return;
     }
-    if (service_fine_pending) {
-        timer_wake_at(timer_service_fine_get());
-    }
     poll = idle_poll_us;
-    if (poll != 0) {
-        left = (int32_t)(poll - timer_now_us());
-        timer_wake_at(rtc_monotonic_ns() + (left > 0 ? (int64_t)left * 1000 : 1));
-        return;
-    }
     now = tick_count();
-    left = (int32_t)(idle_boot_until - (uint32_t)now);
-    if (left > 0) {
-        timer_wake_tick(now + (uint32_t)left);
+    left =
+        poll != 0 ? (int32_t)(poll - timer_now_us()) : (int32_t)(idle_boot_until - (uint32_t)now);
+    if (left <= 0) {
+        at = rtc_monotonic_ns() + 1;
+    } else if (poll != 0) {
+        at = rtc_monotonic_ns() + (int64_t)left * 1000;
     } else {
-        timer_wake_at(rtc_monotonic_ns() + 1);
+        tick = now + (uint32_t)left;
+        at = service_timer_at != 0 && service_timer_tick == tick ? service_timer_at
+                                                                 : timer_tick_at(tick);
+    }
+    if (service_fine_pending) {
+        fine = timer_service_fine_get();
+        if (fine != 0 && fine < at) {
+            at = fine;
+            tick = 0;
+        }
+    }
+    service_timer_tick = tick;
+    if (at != service_timer_at) {
+        service_timer_at = at;
+        hrtimer_start(&service_timer, at);
     }
 }
 
@@ -820,11 +849,8 @@ void timer_service_ipi(void)
     if (arch_cpu_id() != 0) {
         return;
     }
-    if (service_kicked && arch_atomic_xchg(&service_kicked, 0u) != 0) {
+    if ((service_kicked && arch_atomic_xchg(&service_kicked, 0u) != 0) || service_fine_pending) {
         timer_service_install();
-    }
-    if (service_fine_pending) {
-        timer_wake_at(timer_service_fine_get());
     }
 }
 
@@ -5279,6 +5305,7 @@ void kernel_main(const struct boot_info *boot)
 
     platform_report();
 
+    hrtimer_setup();
     platform_timer_start(&timer_handler);
     klog(KLOG_DEBUG, "boot", "timer: ready");
 

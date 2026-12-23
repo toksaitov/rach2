@@ -1147,16 +1147,22 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
 
     irq_enter();
     bkl_entry_push(&saved, (uint32_t)params->vector, -1, 0, 0);
-    if (params->vector == IRQ_VECTOR(0) && (timer_kind & APIC_HR_EVENT) != 0) {
-        apic_hr_interrupt(params);
+    if (params->vector != IRQ_VECTOR(0)) {
+        _dispatch(params);
+    } else {
+        if ((timer_kind & APIC_HR_QUEUE) != 0) {
+            apic_queue_interrupt();
+            t = bkl_tick_charge(BKL_TICK_QUEUE, t);
+        }
+        if ((timer_kind & APIC_HR_EVENT) != 0) {
+            apic_hr_interrupt(params);
+        }
         if ((timer_kind & APIC_HR_TICK) != 0) {
             _dispatch(params);
+        } else if ((timer_kind & APIC_HR_SLICE) != 0) {
+            apic_slice_interrupt();
+            (void)bkl_tick_charge(BKL_TICK_SLICE_END, t);
         }
-    } else if (params->vector == IRQ_VECTOR(0) && timer_kind == APIC_HR_SLICE) {
-        apic_slice_interrupt();
-        (void)bkl_tick_charge(BKL_TICK_SLICE_END, t);
-    } else {
-        _dispatch(params);
     }
     bkl_entry_pop(&saved);
     irq_leave();

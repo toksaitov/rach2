@@ -495,6 +495,7 @@ enum bkl_tick_row {
     BKL_TICK_COUNT,
     BKL_TICK_VDSO,
     BKL_TICK_GAP,
+    BKL_TICK_QUEUE,
     BKL_TICK_ROWS
 };
 
