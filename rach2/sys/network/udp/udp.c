@@ -127,9 +127,9 @@ int udp_bind(uint16_t port, struct socket *sock)
  * top, past every port `udp_ports` counts a binding of, and stops at the
  * first failure to allocate, since no other port would help. A send from a
  * socket without a port (`dgram_send`), a `bind` to port 0 and a `connect`
- * call this, each in system call context, where `krandom_u32` may be
- * drawn. The port is recorded in `sock->local_port`, so that the socket's
- * later sends do not bind a fresh port each time and its close unbinds it.
+ * call this. The port is recorded in `sock->local_port`, so that the
+ * socket's later sends do not bind a fresh port each time and its close
+ * unbinds it.
  */
 uint16_t udp_bind_ephemeral(struct socket *sock)
 {

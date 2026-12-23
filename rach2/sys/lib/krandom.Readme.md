@@ -38,11 +38,11 @@ The boot calls `krandom_seed` after it has started the timer and read the clock 
 
 Without a complete key, `krandom_seed` reads the time-stamp counter (`arch_cycles`, RDTSC), the boot time in seconds that the CMOS clock gave (`rtc_boot_epoch` in `sys/clock.c`, 0 when the clock could not be read) and the tick count `kernel_ticks`, which the local APIC timer or the 8254 advances. It mixes them into four words for `krandom_reseed` and records `KRANDOM_SRC_JITTER`. These values differ between boots but an observer can estimate them, so the source is untrusted.
 
-The file has no code of its own for a host build. The host test gives `krandom_seed` the four values it reads, `arch_random`, `arch_cycles`, `rtc_boot_epoch` and `kernel_ticks`, from a model.
+The file has no code of its own for a host build. The host test gives `krandom_seed` the four values it reads, `arch_random`, `arch_cycles`, `rtc_boot_epoch` and `kernel_ticks`, from a model, and the draws a spinlock that counts its holds.
 
 ### Locking and context
 
-The state is static in `krandom.c` and has no lock. Every caller runs in process context, at boot or in a system call, and holds the big lock (`sys/proc/smp.h`), so two processors never draw at once. An interrupt handler nests inside the big lock on its own processor, and a draw from one could take bytes from the middle of a block another draw is reading; no handler calls `krandom`, and none may. For that reason TCP draws its key in `tcp_listen` and `tcp_connect`, in a system call, and not when a passive open chooses its sequence number, which happens in interrupt context as the SYN arrives.
+The state is static in `krandom.c`. A draw, of a word or of a buffer, holds a spinlock of its own (`cc_lock`) with interrupts off and takes nothing under it, so two processors never dispense the same bytes, and a caller needs no other lock, may hold any, and may be an interrupt handler, though not an NMI. The callers with a buffer to fill draw at most 256 bytes at a time, since interrupts are off meanwhile. `krandom_seed` takes no lock: the boot calls it once, before another processor or a program runs.
 
 ## Limits
 

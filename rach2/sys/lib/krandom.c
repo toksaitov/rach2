@@ -1,5 +1,6 @@
 /* The kernel CSPRNG, a ChaCha20 keystream, and its seeding at boot. */
 #include "krandom.h"
+#include "spinlock.h"
 
 /*
  * The 16-word input block is ChaCha20's standard layout: four constant
@@ -19,6 +20,9 @@ static uint32_t cc_state[16] = {
 };
 static uint32_t cc_out[16];       /* current keystream block */
 static uint32_t cc_byte_pos = 64; /* byte cursor into cc_out (64 == exhausted) */
+
+/* Keeps the three above for one draw at a time. Nothing is taken under it. */
+static struct spinlock cc_lock = SPINLOCK_INIT_NAMED("cc_lock");
 
 /* The entropy source the last krandom_seed() used (KRANDOM_SRC_*); the
  * fail-closed policy reads it. Starts at JITTER so a draw before seeding is
@@ -76,7 +80,8 @@ static void chacha_block(uint32_t out[16], const uint32_t in[16])
  * Install an eight-word key, reset the counter and nonce, and force a fresh
  * block on the next draw.
  *
- * Internal; krandom_reseed and krandom_seed are the entry points.
+ * Internal; krandom_reseed and krandom_seed are the entry points, which run
+ * before anyone else draws, so it takes no lock.
  */
 static void chacha_setup(const uint32_t key[8])
 {
@@ -102,6 +107,7 @@ static void chacha_setup(const uint32_t key[8])
  *
  * Both the u32 and byte draws pull from this one cursor, so the byte stream is
  * contiguous: bytes(1) then bytes(3) yields the same four bytes as bytes(4).
+ * Called with cc_lock held.
  */
 static uint8_t cc_next_byte(void)
 {
@@ -138,23 +144,25 @@ void krandom_reseed(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 
 uint32_t krandom_u32(void)
 {
-    uint32_t w = 0;
+    uint32_t w = 0, flags = spin_lock_irqsave(&cc_lock);
     int i;
 
     for (i = 0; i < 4; i++) {
         w |= (uint32_t)cc_next_byte() << (i * 8);
     }
+    spin_unlock_irqrestore(&cc_lock, flags);
     return w;
 }
 
 void krandom_bytes(void *buf, uint32_t n)
 {
     uint8_t *p = (uint8_t *)buf;
-    uint32_t i;
+    uint32_t i, flags = spin_lock_irqsave(&cc_lock);
 
     for (i = 0; i < n; i++) {
         p[i] = cc_next_byte();
     }
+    spin_unlock_irqrestore(&cc_lock, flags);
 }
 
 int krandom_source(void)
