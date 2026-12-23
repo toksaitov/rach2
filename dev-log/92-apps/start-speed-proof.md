@@ -134,3 +134,61 @@ Loop a found by reading that a directory's rename to a name just freed had the s
 The cuts ended at 10:34 (UTC+6), 865,772 in all over both architectures, and no part of the proof has failed on this head. The second installation is this commit with the reading ahead.
 
 A load for inotify, written after the proof, found on this head a fault older than the branch: `close` can return while another thread's open keeps the file open, so that a program just written and closed may fail to start with `ETXTBSY`. `later/freed-descriptor` repairs it for the installation after this one.
+
+## The join for the installation after the second
+
+`later/steam-start` joins loop d's paths kept in directories and summaries of directory blocks, Codex's opens without the namespace lock, loop a's walk of a tmpfs without the big lock and of a mount whose unmount is not decided, loop v's change to inotify and four more calls without that lock, and the repair of the late close. The proof ran on 08c12a851. 655b17e65, the head, gives the x86-64 system image one MiB more, without which `etude prepare` stopped, and changes no kernel source; the named cases ran on its tree.
+
+| Kernel of 08c12a851 | SHA-256 |
+|---|---|
+| x86-64 | `a8e50dba703c4781ab4f97a13b7c6fa278d70ee6db14fc1f525ea2844a659d4d` |
+| i686 | `2410d2783e3c4193eb5d1c18a3a5bbab0fafff7162395300580a49f2bc2d410e` |
+| x86-64, lock checker | `ee347a9b1c42c29907d28074440212a001fcb86c700de49cb5e76022ebe070f8` |
+| i686, lock checker | `ad581e101b15d9cd40f0f9267f6be4c237c9439dc1dee74e4889b00f18f6db86` |
+
+| Part | Ended | Result |
+|---|---|---|
+| Named cases of the file systems, plain | 11:42 | 35 of 35 on each architecture |
+| Named cases of the file systems on the lock checker's kernels | 11:43 | 35 of 35 on each architecture; the two older reports of the overlay |
+| `machine.ext2.probe-closeheldmusl`, plain and on the lock checker's kernels | 11:55 | passes on each architecture |
+| The same program with its row for `close_range`, on ext2 and on a tmpfs, on the four kernels | 11:50 | no file open after its close; the lock checker reports nothing |
+| `inotifyloadmusl` for 60 s on ext2, on a tmpfs, and on ext2 with no standing watcher, on the four kernels | 11:49 | no event lost, doubled or late, with 9015 to 34,787 watches added and removed in a run; the lock checker reports nothing |
+| `tmpwalkmusl` for 60 s, three times on each of the four kernels | 11:50 | 1.5 to 3.7 million walks in a run, each to a right file; nothing left in memory at 150 rests; the lock checker reports nothing |
+| `namesmusl` on ext2 with 192 MiB, swap and four processors, 20 minutes, x86-64 | 12:19 | 68,306 renames, 16,527 unlinks, 20,582 renames of directories, 609,267 opens and 207,729 forks beside each other, no wrong name; as little as 6 MiB free and up to 76 MiB swapped; `e2fsck -fn` finds the volume clean |
+| The same, i686 | 12:21 | 67,920 renames, 16,456 unlinks, 20,581 renames of directories, 573,660 opens and 201,826 forks, no wrong name; as little as 6 MiB free and up to 73 MiB swapped; `e2fsck -fn` finds the volume clean |
+| The whole ext2 host test, with the headers of each architecture | 12:25 | passes |
+| Loop a's random operations on names in it (`later/random-names`), with the headers of x86-64 | 12:25 | 300 sequences from five seeds, none with a fault |
+
+**The power cuts of names,** seed 6315, judged as on 95ec8b117. No cut lost a synced file or left two entries of one name:
+
+| Case | Cuts on x86-64 and on i686 |
+|---|---|
+| `ops-deep` | 10,170 and 10,658 |
+| `ops-moves` | 10,499 and 10,528 |
+| `ops-root` | 21,334 and 21,394 |
+| `ops` | 13,291 and 13,297 |
+| `ops-pressure` | 13,331 and 13,295 |
+| `saves` | 15,038 and 15,038 |
+| `names` | 3684 and 3684 |
+| `moves` | 6924 and 6924 |
+| `places` | 9933 and 9913 |
+| `swaps` | 800 and 800 |
+| `backups` | 1720 and 1720 |
+| `renames` | 2916 and 2916 |
+| `renames-beside` | 10,489 and 10,593 |
+| `update` | 1490 and 1490 |
+
+The cuts ended at 12:08 (UTC+6), 243,869 in all, and no part of the proof has failed on this head. What it leaves out: the seeds 101, 202 and 303, and the LENOVO, where the long memory case has to run again, since this kernel keeps a path and summaries for each directory in memory.
+
+**The late close.** `closeheldmusl` has three threads make one kind of call while a fourth writes a file, closes it and executes it; `ETXTBSY` says that the file was open after its `close`. Files so found, x86-64, of 2,000 closes, or of some 22,000 beside `close_range`:
+
+| The other threads' call | 58310f9c6 | 95ec8b117 | b812b93df | 08c12a851 |
+|---|---:|---:|---:|---:|
+| `open` of a new file, relative name | 314 | 463 | 345 | 0 |
+| `open` of a new file, whole path | 273 | 516 | 0 | 0 |
+| `open` of a missing name | 410 | 645 | 1476 | 0 |
+| `pipe` that fails | 0 | 0 | 0 | 0 |
+| `socketpair` that fails | 295 | 257 | 635 | 0 |
+| `close_range` | 120 | 177 | 54 | 0 |
+
+**`EBUSY` from a walk beside an `umount`.** On 95ec8b117 `unmount_mount` marks its mount as going and then waits for the calls inside it, and a walk under the big lock that comes to the mount meanwhile is answered `EBUSY`, where Linux finds the mount or what is under it. `tmpwalkmusl` meets it on the i686 kernel of 95ec8b117 in 3 runs of 3 within 25 s, and on none of the x86-64 runs. Loop a's 7f5375899, which this head has, lets the walk enter a mount whose unmount is not decided, for the first second of the wait; here the load passes 3 runs of 3 on each kernel.
