@@ -2465,8 +2465,11 @@ static void exec_take_leader(void)
  * already, has sent the caller SIGKILL too. The caller then sends nothing
  * and leaves `exec_task` to its owner: the exec returns -EAGAIN, and the
  * thread ends on its way back to user mode, as Linux's `de_thread` has its
- * exec give up. Only the caller that set `exec_task` clears it. Returns 0
- * or -EAGAIN; may sleep under the big lock.
+ * exec give up. The test and the mark are one hold of the signal state's
+ * lock, under which `exit_group` and a fatal signal begin the process's end
+ * without the big lock, so that of two that begin together one gives way.
+ * Only the caller that set `exec_task` clears it, under the same lock, and
+ * takes its own SIGKILL into account there. Returns 0 or -EAGAIN; may sleep.
  */
 static int32_t exec_one_thread(void)
 {
@@ -2474,13 +2477,15 @@ static int32_t exec_one_thread(void)
     struct k_siginfo info;
     process_t *t;
     uint32_t flags;
+    int killed;
 
-    if (tg->exiting || tg->exec_task != NULL) {
-        return -EAGAIN;
-    }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
     flags = sig_irq_save();
+    if (tg->exiting || tg->exec_task != NULL) {
+        sig_irq_restore(flags);
+        return -EAGAIN;
+    }
     tg->exec_task = current_proc;
     tgroup_for_each(t, tg)
     {
@@ -2490,8 +2495,11 @@ static int32_t exec_one_thread(void)
     }
     sig_irq_restore(flags);
     (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
+    flags = sig_irq_save();
     tg->exec_task = NULL;
-    return ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0 ? -EAGAIN : 0;
+    killed = ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    sig_irq_restore(flags);
+    return killed ? -EAGAIN : 0;
 }
 
 /**
