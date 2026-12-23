@@ -825,10 +825,8 @@ static struct unix_cred peercred_seen(struct unix_cred c, int peer)
 static void flight_hold(fd_entry_t *e)
 {
     fd_ofd_ref(e->ofd);
-    if (e->type == FD_TYPE_SOCKET && e->sock) {
-        bkl_enter();
+    if (e->type == FD_TYPE_SOCKET) {
         socket_ref(e->sock);
-        bkl_exit();
     }
 }
 

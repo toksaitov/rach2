@@ -4431,18 +4431,18 @@ static void _syscall_handler(isr_params_t *params)
  * declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`), and fstat for a
  * socket and for most files of /proc and devices as well (`fstat_unlocked`),
  * and readv and writev for a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`), and each of them but close for a stream,
- * datagram, raw or packet socket of the network (`fd_net_unlocked`), or for a
- * file or directory of a type that sets `reads_unlocked` (`file_vfs_unlocked`);
- * getdents64 lists such a directory, fstatat, newfstatat and statx stat a path
- * the name cache finishes or a descriptor fstat admits (`stat_at_unlocked`),
- * and open and openat make a read-only descriptor of such a file
- * (`open_unlocked`), and access, faccessat and faccessat2 check a path the name
- * cache finishes (`access_unlocked`), and readlink and readlinkat read a link
- * it finds (`readlink_unlocked`), each taking the big lock for anything else;
- * poll, ppoll, select and pselect6 scan their descriptors the same way and
- * sleep without it; flock and fcntl's lock commands take the advisory locks'
- * own lock (fs/lock.c), and the big lock only for a file keyed by its node
+ * pseudo-terminal (`vec_call_lock`), and each of them for a socket of the
+ * network (`fd_net_unlocked`) and, but for close, for a file or directory of a
+ * type that sets `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such
+ * a directory, fstatat, newfstatat and statx stat a path the name cache
+ * finishes or a descriptor fstat admits (`stat_at_unlocked`), and open and
+ * openat make a read-only descriptor of such a file (`open_unlocked`), and
+ * access, faccessat and faccessat2 check a path the name cache finishes
+ * (`access_unlocked`), and readlink and readlinkat read a link it finds
+ * (`readlink_unlocked`), each taking the big lock for anything else; poll,
+ * ppoll, select and pselect6 scan their descriptors the same way and sleep
+ * without it; flock and fcntl's lock commands take the advisory locks' own lock
+ * (fs/lock.c), and the big lock only for a file keyed by its node
  * (`fd_locks_by_node`), and fcntl takes it for the commands `fcntl_big` names;
  * lseek and _llseek take it for a descriptor `seek_unlocked` does not admit;
  * write, pwrite64 and writev write a regular file of a type that sets
@@ -4507,7 +4507,7 @@ static void syscall_epoll_unlock(void)
 
 /**
  * Mark socket entries unlocked: Unix sockets have their own locks and
- * socket_call takes the big lock for another family alone. Argument and
+ * socket_call takes the big lock for the kernel's ping alone. Argument and
  * message-vector conversions touch only the caller's state and use the
  * address space's lock for user copies.
  */

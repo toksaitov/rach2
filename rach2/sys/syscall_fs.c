@@ -601,8 +601,10 @@ static void fd_release_objects(fd_entry_t *e)
 static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
 
 /**
- * Whether the last release of `e` runs without the big lock: that of an
- * object marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
+ * Whether the last release of `e` runs without the big lock: that of a socket
+ * of the network, whose references are taken under the lock of a table that
+ * has it or by a holder of one (`socket_ref`); of an object
+ * marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
  * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
  * directory of a type that sets `ends_unlocked`; and of a synthetic directory
  * or node, whose record frees itself. The end of the description judges what
@@ -612,8 +614,11 @@ static int fd_ends_unlocked(const fd_entry_t *e)
 {
     const struct vfs_mount *m = file_type_mount(e);
 
-    if (e->type == FD_TYPE_SOCKET || e->node) {
+    if (e->node) {
         return 0;
+    }
+    if (e->type == FD_TYPE_SOCKET) {
+        return fd_net_unlocked(e);
     }
     if (e->ops) {
         return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
@@ -8514,10 +8519,8 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A socket of the network has a lock of its own for its calls, which ask
- * `fd_net_unlocked`, but its release, and a netlink socket's calls, are under
- * the big lock, which a fork and a dup of it rely on for the count of its
- * descriptors; a description that names a file, a device node or a
+ * A socket of the network has no operations, and its calls and its release ask
+ * `fd_net_unlocked`; a description that names a file, a device node or a
  * synthetic node is released by a file system; and the description lock that
  * guards an offset (`ops_offset_moves`) is a flag the big lock guards.
  */
@@ -8538,8 +8541,8 @@ int file_seek_unlocked(const fd_entry_t *e)
     return file_ops_unlocked(e) && e->ops->llseek;
 }
 
-/** A stream of the network answers from the word its last change stored, and a
- * datagram, raw or packet socket from words of its own (`socket_poll`). What
+/** A stream of the network answers from the word its last change stored, and
+ * any other socket of it from words of its own (`socket_poll`). What
  * has no poll of its own and is neither a socket nor the console, a file or a
  * directory above all, is always ready (`poll_fd`), and the answer reads
  * nothing but the entry. */
@@ -10849,7 +10852,7 @@ int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *
  * without which the call is -ENOMEM with the answer left queued. The buffers'
  * sum is noted as the size of a read, which sizes the socket's answers
  * (`netlink_note_recv`), as Linux's netlink_recvmsg notes the reader's length
- * (net/netlink/af_netlink.c:1944-1947 in 6.12). The caller holds the big lock.
+ * (net/netlink/af_netlink.c:1944-1947 in 6.12). The caller has the socket.
  */
 static int32_t netlink_readv(struct socket *sock, const struct kernel_iovec *iov, int iovcnt,
                              int peek, int32_t *whole)
