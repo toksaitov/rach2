@@ -807,6 +807,184 @@ static void async_unlink_pair_row(void)
     flush_row_end();
 }
 
+/** The inode that the entry `name` of the directory block `d` names, or 0. */
+static uint32_t async_entry_ino(const unsigned char *d, const char *name)
+{
+    uint32_t at = 0, len = (uint32_t)strlen(name);
+
+    while (at + 8 <= 4096) {
+        uint32_t rec = d[at + 4] | d[at + 5] << 8;
+        uint32_t ino = batch_word(d + at);
+
+        if (rec < 8) {
+            return 0;
+        }
+        if (ino && d[at + 6] == len && memcmp(d + at + 8, name, len) == 0) {
+            return ino;
+        }
+        at += rec;
+    }
+    return 0;
+}
+
+/**
+ * Judge the two blocks `blk` of a directory on the medium `img` for
+ * `async_reuse_row`: no name in both, and each inode of `ino` but 0 found by
+ * a lookup, which takes the first entry of a name. Returns whether both hold;
+ * a failure is printed after `when`.
+ */
+static int async_reuse_ok(const unsigned char *img, const uint64_t *blk, const uint32_t *ino,
+                          const char *when)
+{
+    static const char *const names[3] = {"cur", "old", "new"};
+    int i, k, ok = 1, found[2] = {0, 0};
+
+    for (i = 0; i < 3; i++) {
+        uint32_t a = async_entry_ino(img + blk[0] * 4096, names[i]);
+        uint32_t b = async_entry_ino(img + blk[1] * 4096, names[i]);
+
+        if (a && b) {
+            printf("  %s: two entries %s, of inodes %u and %u\n", when, names[i], a, b);
+            ok = 0;
+        }
+        for (k = 0; k < 2; k++) {
+            found[k] = found[k] || (a ? a : b) == ino[k];
+        }
+    }
+    for (k = 0; k < 2; k++) {
+        if (ino[k] && !found[k]) {
+            printf("  %s: no lookup finds inode %u\n", when, ino[k]);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
+/**
+ * Replay the captured writes over `durable`, the medium before them, as a
+ * disk with a volatile cache may keep them: of the writes since the last
+ * flush each alone, and the newest one, two and so on. Returns whether
+ * `async_reuse_ok` passes each state.
+ */
+static int async_reuse_replay(unsigned char *durable, const uint64_t *blk, const uint32_t *ino)
+{
+    unsigned char *trial = malloc(wbytes);
+    char when[64];
+    int i, k, begin = 0, ok = trial != 0;
+
+    for (i = 0; trial && i <= flush_n; i++) {
+        int end = i < flush_n ? flush_log[i] : wlog_n;
+
+        for (k = begin; k < end; k++) {
+            __builtin_memcpy(trial, durable, wbytes);
+            __builtin_memcpy(trial + wlog_lba[k] * 512, wlog_data[k], wlog_count[k] * 512);
+            snprintf(when, sizeof(when), "flush %d, write %d alone", i, k);
+            ok = async_reuse_ok(trial, blk, ino, when) && ok;
+        }
+        __builtin_memcpy(trial, durable, wbytes);
+        for (k = end - 1; k >= begin; k--) {
+            __builtin_memcpy(trial + wlog_lba[k] * 512, wlog_data[k], wlog_count[k] * 512);
+            snprintf(when, sizeof(when), "flush %d, writes %d to %d", i, k, end - 1);
+            ok = async_reuse_ok(trial, blk, ino, when) && ok;
+        }
+        for (k = begin; k < end; k++) {
+            __builtin_memcpy(durable + wlog_lba[k] * 512, wlog_data[k], wlog_count[k] * 512);
+        }
+        begin = end;
+    }
+    free(trial);
+    return ok;
+}
+
+/* What takes the freed name in `async_reuse_row`, and what freed it. */
+#define REUSE_CREATE 0 /* a new file, after a rename */
+#define REUSE_FILE   1 /* a synced file, after a rename */
+#define REUSE_DIR    2 /* a synced directory, after a rename of one */
+#define REUSE_RMDIR  3 /* a synced directory, after an rmdir */
+
+/**
+ * On a mount that writes back, a name freed in the first block of a synced
+ * directory and given at once to another inode, as `kind` says, whose entry
+ * goes into the second. The removal waits in the disk's own cache, so the
+ * new entry must reach the device after a flush, or a loss of power may
+ * leave both, and a lookup finds the old one. The moved inode's table block,
+ * which the new entry waits for, is another than the directory's, so that
+ * the store of the directory's times brings no flush. Judged at every state
+ * of the medium by `async_reuse_replay`.
+ */
+static void async_reuse_row(int kind)
+{
+    static const char *const what[4] = {
+        "a name a rename freed and a new file took names one inode at each loss of power",
+        "a name a rename freed and a synced file took names one inode at each loss of power",
+        "a name a rename freed and a synced directory took names one inode at each loss of power",
+        "a name an rmdir freed and a synced directory took names one inode at each loss of power"};
+    int dirs = kind == REUSE_DIR || kind == REUSE_RMDIR;
+    unsigned char *durable;
+    char name[201];
+    uint64_t blk[2];
+    uint32_t ino[2];
+    void *d = 0, *f = 0;
+    int i, rc, err;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    durable = malloc(wbytes);
+    rc = OPS->mkdir(&mnt, mnt.root, "d", 0755);
+    d = rc == 0 ? walk("/d", &err) : 0;
+    for (i = 0; d && rc == 0 && i < 72; i++) {
+        int apart = i > 20 && i < 71; /* files of the root, for their inodes alone */
+        const char *n = i == 0 ? "cur" : i == 71 ? "new" : name;
+
+        memset(name, 'x', 200);
+        name[0] = (char)('a' + i / 10);
+        name[1] = (char)('0' + i % 10);
+        name[apart ? 8 : 200] = '\0';
+        if (dirs && (i == 0 || i == 71)) {
+            rc = OPS->mkdir(&mnt, d, n, 0755);
+        } else if ((f = make_file(apart ? mnt.root : d, n, &rc)) != 0) {
+            OPS->put(&mnt, f);
+        }
+    }
+    f = 0;
+    check(d && rc == 0 && OPS->sync(&mnt) == 0, "a directory of two blocks is made and synced");
+    for (i = 0; i < 2; i++) {
+        blk[i] = d ? order_inode_word(lock_ino(d), (uint32_t)i) : 0;
+        ino[i] = d ? (uint32_t)names_ino(d, i ? "new" : "cur") : 0;
+    }
+    check(durable && blk[0] && blk[1] && ino[0] && ino[1] &&
+              (ino[1] - 1) / 32 != (uint32_t)(lock_ino(d) - 1) / 32 &&
+              fseek(image, 0, SEEK_SET_) == 0 && fread(durable, 1, wbytes, image) == wbytes,
+          "its blocks and inodes are known, and the medium is copied");
+    wlog_reset();
+    wlog_capture = 1;
+    if (kind == REUSE_RMDIR) {
+        rc = OPS->rmdir(&mnt, d, "cur");
+        ino[0] = 0;
+    } else {
+        rc = OPS->rename(&mnt, d, "cur", d, "old");
+    }
+    if (rc == 0 && kind == REUSE_CREATE) {
+        f = make_file(d, "cur", &rc);
+    } else if (rc == 0) {
+        rc = OPS->rename(&mnt, d, "new", d, "cur");
+    }
+    check(rc == 0 && OPS->sync(&mnt) == 0, "a name of it is freed and given again, and synced");
+    check(!wlog_overflow && durable && async_reuse_replay(durable, blk, ino), what[kind]);
+    wlog_capture = 0;
+    wlog_reset();
+    free(durable);
+    if (f) {
+        OPS->put(&mnt, f);
+    }
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    flush_row_end();
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
@@ -821,6 +999,10 @@ static void async_flush_rows(void)
     async_late_stop_row();
     async_rename_newdir_row();
     async_unlink_pair_row();
+    async_reuse_row(REUSE_CREATE);
+    async_reuse_row(REUSE_FILE);
+    async_reuse_row(REUSE_DIR);
+    async_reuse_row(REUSE_RMDIR);
 }
 
 /**
