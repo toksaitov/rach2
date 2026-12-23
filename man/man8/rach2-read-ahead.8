@@ -9,33 +9,36 @@
 .Ar list ...
 .Sh DESCRIPTION
 .Nm
-reads the parts of files that programs read as they start, so that their
-first start after a restart finds them in the page cache.
+has the kernel read the parts of files that programs read as they start, so
+that their first start after a restart finds them in the page cache.
 On the installed system the service
 .Li rach2-read-ahead
 of the account runs it after each login, at the machine or over the remote
 desktop, with a list for each of Firefox, Chromium, Visual Studio Code,
 IntelliJ IDEA, Steam and Blender that the system has.
 .Pp
-It reads one list after another and one file after another, at most 128 KiB
-at a time, and gives way when it sees other disk activity:
+It goes through one list after another and one file after another, asks for at
+most 128 KiB at a time with the
+.Dv POSIX_FADV_WILLNEED
+of
+.Xr readahead 2 ,
+and gives way when it sees other disk activity:
 .Bl -bullet
 .It
 It begins, and after sustained disk activity goes on, once the disks have
 read at most 32 KiB and written at most 128 KiB for others within half a
 second and have no request in progress.
-It looks after each of its own reads and allows the same amounts of other
-transfers in each half-second accounting window.
-These counts are estimates of the other programs' transfers.
+It allows the same amounts of other transfers in each half-second accounting
+window while it reads.
 .It
-When a request is still in progress after one of its reads, or more was read
-than it asked for, it looks again each millisecond until one has passed with no
-request in progress.
-The kernel may have started that request for the reader itself, since a page
-that another program's reading ahead has marked starts the next 128 KiB.
-Up to 128 KiB therefore count as the reader's own until that request ends.
-If others transfer more than the amounts above meanwhile, or a request is still
-in progress after 20 ms, the reader rests for half a second at a time as above.
+After each request it looks at the disk counts, and sleeps 0.1 ms between two
+looks, until no request is in progress, and only then makes the next.
+The kernel reads for it the pages it asked for that memory lacks and the blocks
+of the file system that say where they are, so what the disks read beyond those
+is another program's.
+The pages it asked for that memory had can hide as much of another's reads.
+If others transfer more than the amounts above, or the disks have no rest 20 ms
+after the request was made, it rests for half a second at a time as above.
 .It
 It ends two minutes after its start, whatever it has read by then.
 .It
@@ -47,8 +50,8 @@ memory.
 The service runs it under
 .Dv SCHED_IDLE ,
 so that it takes only the processor time that nobody else wants, and rests as
-above when a read or a rest of its own ends 20 ms late, since others then keep
-the machine busy.
+above when a request or a rest of its own ends 20 ms late, since others then
+keep the machine busy.
 .El
 .Pp
 A list has a line for each file: the file's size in bytes, the runs of its
@@ -73,25 +76,28 @@ turns the service off at the next switch.
 .Sh ENVIRONMENT
 .Bl -tag -width RACH2_READ_AHEAD_TRACE
 .It Ev RACH2_READ_AHEAD_TRACE
-When set, print the disk counts and elapsed time for each look that finds a
-request in progress or others' transfers, each pause and each rest that is not
-quiet.
+When set, print the disk counts and elapsed time at the look that begins each
+pause and after each rest that is not quiet.
 The counts are in sectors of 512 bytes, with read and write counts separate.
 .El
 .Sh EXIT STATUS
-0 when the lists were read, or the memory or the two minutes ended the reading,
-or another account's service holds the lock; 1 when a list,
-a file's data or the disk counts could not be read; 2 for a wrong usage.
+0 when the lists were gone through, or the memory or the two minutes ended the
+reading, or another account's service holds the lock; 1 when a list or the disk
+counts could not be read, or a list names pages that its file does not have; 2
+for a wrong usage.
+A disk's error is not reported here, since the requests are not waited for; the
+program that reads the page meets it.
 .Sh EXAMPLES
 What the last login read, and how often it gave way:
 .Pp
 .Dl journalctl --user -b -u rach2-read-ahead
 .Sh DIAGNOSTICS
 .Bl -diag
-.It read-ahead: LIST: N MiB of N files in N ms, N left out, N read errors, gave way N times for N ms, looked again N times for N ms
-The list was read, up to its end or until the reading stopped.
-The last two pairs are the pauses for others and the waits for a request that
-could have been the reader's own.
+.It read-ahead: LIST: N MiB of N files in N ms, N left out, N bad lines, gave way N times for N ms
+The list was gone through, up to its end or until the reading stopped.
+The first number is what was asked for, the pages that memory had included.
+A bad line names pages that its file does not have.
+The last pair is the pauses for others.
 .It read-ahead: stopped: less than a quarter of the memory is free
 The rest was not read.
 .It read-ahead: stopped: two minutes have passed
