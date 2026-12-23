@@ -23,6 +23,9 @@
  *                  namespace of its own, with the volume's home bound below it
  *   tc.cpu=1       give the processor's time of each call in place of the time
  *                  that passed
+ *   tc.cold=N      read N KiB of the program's own before each call, so that the
+ *                  call finds the processor's caches as one that follows other
+ *                  work does; the stages' times then have the reading in them
  *
  * For each round it prints a line per kind of call: the case, the kind, the
  * calls, their time in microseconds, the longest, and for each stage its wall
@@ -70,6 +73,8 @@ static struct {
 } kinds[KINDS];
 
 static int on_linux, profiling;
+static volatile char *cold; /* what tc.cold reads, or NULL */
+static size_t cold_size;
 static clockid_t call_clock = CLOCK_MONOTONIC;
 static const char *base = "/mnt" BASE;
 
@@ -90,6 +95,17 @@ static double call_now(void)
 
     clock_gettime(call_clock, &t);
     return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+
+/** The time at which a call begins, once the caches hold what tc.cold reads. */
+static double call_begin(void)
+{
+    size_t i;
+
+    for (i = 0; i < cold_size; i += 64) {
+        (void)cold[i];
+    }
+    return call_now();
 }
 
 /** The path `name` below the base, in a buffer that the fourth call after this
@@ -190,22 +206,22 @@ static void make(const char *top, const char *from)
     double t;
     int i, fd, rc;
 
-    t = call_now();
+    t = call_begin();
     charge(MKDIR, t, mkdir(top, 0755));
     for (i = 0; i < entries; i++) {
         snprintf(path, sizeof(path), "%s/%s", top, tree[i].path);
         if (tree[i].type == 'd') {
-            t = call_now();
+            t = call_begin();
             charge(MKDIR, t, mkdir(path, 0755));
         } else if (tree[i].type == 'l') {
-            t = call_now();
+            t = call_begin();
             charge(SYMLINK, t, symlink("libsample.so.1.0", path));
         } else if (from) {
             snprintf(source, sizeof(source), "%s/%s", from, tree[i].path);
-            t = call_now();
+            t = call_begin();
             charge(LINK, t, link(source, path));
         } else {
-            t = call_now();
+            t = call_begin();
             fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
             charge(CREATE, t, fd);
             rc = write(fd, text, sizeof(text)) == sizeof(text) ? close(fd) : -1;
@@ -229,7 +245,7 @@ static void clear(int at, const char *name)
         die(name);
     }
     for (;;) {
-        t = call_now();
+        t = call_begin();
         e = readdir(d);
         charge(LIST, t, 0);
         if (!e) {
@@ -241,12 +257,12 @@ static void clear(int at, const char *name)
         if (e->d_type == DT_DIR) {
             clear(fd, e->d_name);
         } else {
-            t = call_now();
+            t = call_begin();
             charge(UNLINK, t, unlinkat(fd, e->d_name, 0));
         }
     }
     closedir(d);
-    t = call_now();
+    t = call_begin();
     charge(RMDIR, t, unlinkat(at, name, AT_REMOVEDIR));
 }
 
@@ -290,7 +306,7 @@ static void make_at(const char *top, const char *from)
     const char *name;
     double t;
 
-    t = call_now();
+    t = call_begin();
     charge(MKDIR, t, mkdir(top, 0755));
     copy = open(top, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (source < 0 || copy < 0) {
@@ -299,7 +315,7 @@ static void make_at(const char *top, const char *from)
     for (i = 0; i < entries; i++) {
         at = open_parent(copy, tree[i].path, &name);
         if (tree[i].type == 'd') {
-            t = call_now();
+            t = call_begin();
             charge(MKDIR, t, mkdirat(at, name, 0755));
             fd = openat(at, name,
                         O_RDONLY | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY);
@@ -310,14 +326,14 @@ static void make_at(const char *top, const char *from)
             if (readlinkat(at, name, text, sizeof(text)) >= 0) {
                 die(tree[i].path);
             }
-            t = call_now();
+            t = call_begin();
             charge(SYMLINK, t, symlinkat("libsample.so.1.0", at, name));
         } else {
             if (openat(at, name, O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC) >= 0) {
                 die(tree[i].path);
             }
             snprintf(path, sizeof(path), "./%s", tree[i].path);
-            t = call_now();
+            t = call_begin();
             charge(LINK, t, linkat(source, path, at, name, 0));
             fd = openat(at, name, O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0 || fchmod(fd, 0644) != 0 || futimens(fd, times) != 0 || close(fd) != 0) {
@@ -343,13 +359,13 @@ static void replace(const char *top)
     for (i = 0; i < 2 * RENAMES; i++) {
         snprintf(path, sizeof(path), "%s/usr/bin/setting-%03d", top, i % RENAMES);
         snprintf(temp, sizeof(temp), "%s.KR3R03", path);
-        t = call_now();
+        t = call_begin();
         fd = open(temp, O_RDWR | O_CREAT | O_EXCL, 0666);
         charge(CREATE, t, fd);
         if (write(fd, text, sizeof(text)) != sizeof(text) || close(fd) != 0) {
             die(temp);
         }
-        t = call_now();
+        t = call_begin();
         charge(RENAME, t, rename(temp, path));
     }
 }
@@ -374,11 +390,11 @@ static void clear_at(int at, const char *name)
         if (e->d_type == DT_DIR) {
             clear_at(fd, e->d_name);
         } else {
-            t = call_now();
+            t = call_begin();
             charge(UNLINK, t, unlinkat(fd, e->d_name, 0));
         }
     }
-    t = call_now();
+    t = call_begin();
     charge(RMDIR, t, unlinkat(at, name, AT_REMOVEDIR));
     closedir(d);
 }
@@ -642,7 +658,7 @@ static void run(char c, int round)
     stage_end(c, round, "make");
     if (c == 'u') {
         stage_begin();
-        t = call_now();
+        t = call_begin();
         charge(UNLINK, t,
                unlink(below("/var/tmp-A1B2C3/usr/lib/x86_64-linux-gnu/libsample-0850.so.0.1.0")));
         stage_end(c, round, "first");
@@ -731,7 +747,7 @@ int main(void)
 {
     static const char *const disks[] = {"/dev/disk0", "/dev/vda", "/dev/sda"};
     char line[1024] = "", cases[16] = "sud", *p;
-    int rounds = 5, in_memory = 0, bwrap = 0, cpu = 0, i, k, fd;
+    int rounds = 5, in_memory = 0, bwrap = 0, cpu = 0, kib = 0, i, k, fd;
     ssize_t got;
 
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -761,6 +777,15 @@ int main(void)
         sscanf(p, "tc.tmpfs=%d", &in_memory);
         sscanf(p, "tc.bwrap=%d", &bwrap);
         sscanf(p, "tc.cpu=%d", &cpu);
+        sscanf(p, "tc.cold=%d", &kib);
+    }
+    if (kib > 0) {
+        cold_size = (size_t)kib * 1024;
+        cold = malloc(cold_size);
+        if (!cold) {
+            die("tc.cold");
+        }
+        memset((void *)cold, 1, cold_size);
     }
     if (cpu) {
         call_clock = CLOCK_THREAD_CPUTIME_ID;

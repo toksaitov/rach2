@@ -5,7 +5,8 @@
 # volume. It fails when a name was lost, doubled or wrong, or the volume is
 # damaged. Linux's own ext2 lists some names twice in this load. The guest has
 # four processors and 6 GiB; its disk is a file in TMPDIR, best on a tmpfs, and
-# goes at the end. It takes some 10 s.
+# goes at the end. WORDS goes on the kernel's line: with on.tmpfs=1 the names are
+# on a tmpfs. It takes some 10 s.
 top=$(git rev-parse --show-toplevel)
 krffs=${KRFFS:-$top/build/krffs}
 t=$(mktemp -d "${TMPDIR:-/tmp}/names-race.XXXXXX") || exit 1
@@ -15,13 +16,13 @@ mke2fs -q -t ext2 -b 4096 -N 120000 -E root_owner=0:0 -F "$t/ext2" || exit 1
 if [ -n "$3" ]; then
     mkdir "$t/root" && cp "$2" "$t/root/init" && cp -r "$3" "$t/root/m" || exit 1
     (cd "$t/root" && find . | cpio -o -H newc --quiet) >"$t/initrd"
-    append="console=ttyS0 mitigations=off"
+    append="console=ttyS0 mitigations=off ${WORDS:-}"
 else
     printf 'dir 0755 /sbin\ndir 0755 /mnt\nfile 0755 /sbin/init %s\n' "$2" >"$t/list"
     truncate -s 4M "$t/initrd" && "$krffs/mkfs.krffs" "$t/initrd" >/dev/null &&
         STAGEIMAGE_DEPS=/dev/null "$krffs/stageimage.krffs" "$t/list" "$t/initrd" >/dev/null ||
         exit 1
-    append="console=ttyS0"
+    append="console=ttyS0 ${WORDS:-}"
 fi
 timeout 60 qemu-system-x86_64 -nodefaults -accel kvm -cpu host -smp 4 -m 6G -kernel "$1" \
     -initrd "$t/initrd" -append "$append" -drive "file=$t/ext2,format=raw,if=virtio,cache=unsafe" \

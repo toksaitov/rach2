@@ -4,7 +4,9 @@
  *
  * A name that stays must be in every listing once and be found by each lookup;
  * a name that never was must not be found, and one a process has just made or
- * removed must be there or gone for that process. names-race.sh starts it.
+ * removed must be there or gone for that process. names-race.sh starts it. The
+ * directory is on the ext2 of the disk, or on a tmpfs with the word on.tmpfs=1 on
+ * the kernel's line.
  */
 
 #define _GNU_SOURCE
@@ -195,15 +197,30 @@ static void run(int me)
     _exit(0);
 }
 
+/** Whether the kernel's line asks for a tmpfs. */
+static int in_memory(void)
+{
+    char line[1024] = "";
+    int fd = open("/proc/cmdline", O_RDONLY);
+
+    if (fd >= 0) {
+        line[read(fd, line, sizeof(line) - 1)] = 0;
+        close(fd);
+    }
+    return strstr(line, "on.tmpfs=1") != NULL;
+}
+
 int main(void)
 {
-    const char *dev;
+    const char *dev, *type = "ext2";
     char name[128];
     int i;
 
     mkdir("/dev", 0755);
     mkdir("/mnt", 0755);
+    mkdir("/proc", 0555);
     mount("none", "/dev", "devtmpfs", 0, NULL);
+    mount("none", "/proc", "proc", 0, NULL);
     i = open("/dev/console", O_RDWR);
     if (i >= 0) {
         dup2(i, 1);
@@ -220,8 +237,11 @@ int main(void)
         }
     }
     dev = access("/m", F_OK) ? "/dev/disk0" : "/dev/vda";
+    if (in_memory()) {
+        dev = type = "tmpfs";
+    }
     shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (mount(dev, "/mnt", "ext2", 0, NULL) || mkdir("/mnt/d", 0755) || chdir("/mnt/d")) {
+    if (mount(dev, "/mnt", type, 0, NULL) || mkdir("/mnt/d", 0755) || chdir("/mnt/d")) {
         printf("names-race: volume: %s\n", strerror(errno));
         reboot(RB_POWER_OFF);
     }
@@ -229,7 +249,8 @@ int main(void)
         make(stay(name, i));
     }
     /* A new mount, whose directory has no summaries yet. */
-    if (chdir("/") || umount("/mnt") || mount(dev, "/mnt", "ext2", 0, NULL) || chdir("/mnt/d")) {
+    if (type != dev &&
+        (chdir("/") || umount("/mnt") || mount(dev, "/mnt", type, 0, NULL) || chdir("/mnt/d"))) {
         fail("mount again", "/mnt", errno);
     }
     for (i = 0; i < CHANGERS + LISTERS + FINDERS; i++) {

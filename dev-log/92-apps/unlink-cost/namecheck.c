@@ -1,7 +1,8 @@
 /*
- * namecheck.c: a root's init that checks, on the ext2 of the first disk, that
- * a directory's descriptor always names the directory where it now is, and
- * that a large directory has the names it was given and no others.
+ * namecheck.c: a root's init that checks, on a tmpfs, or with the word on.tmpfs=0
+ * on the ext2 of the first disk, that a directory's descriptor always names the
+ * directory where it now is, and that a large directory has the names it was
+ * given and no others.
  *
  * `paths` renames directories at every depth above and at an open one, within
  * a parent and across parents, and asks for the descriptor's path after each;
@@ -13,17 +14,9 @@
  * with the volume unmounted, so that e2fsck can read it.
  */
 #define _GNU_SOURCE
+#include "guest.h"
 #include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mount.h>
-#include <sys/reboot.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #define NAMES   4000
 #define CHANGES 30000
@@ -37,18 +30,6 @@ static void fault(const char *what, const char *is, const char *want)
     if (__atomic_add_fetch(&faults, 1, __ATOMIC_RELAXED) <= 20) {
         printf("namecheck: fault: %s: %s, not %s (errno %d)\n", what, is, want, errno);
         fflush(stdout);
-    }
-}
-
-/** End the program when a call that must succeed did not. */
-static void need(const char *what, int rc)
-{
-    if (rc < 0) {
-        printf("namecheck: %s: %s\n", what, strerror(errno));
-        fflush(stdout);
-        sync();
-        reboot(RB_POWER_OFF);
-        _exit(1);
     }
 }
 
@@ -294,18 +275,13 @@ static void names(void)
 
 int main(void)
 {
-    static const char *const disks[] = {"/dev/disk0", "/dev/vda", "/dev/sda"};
-    int i;
-
-    for (i = 0; i < 2 && access(disks[i], F_OK) != 0; i++) {
-    }
-    need("mount", mount(disks[i], "/mnt", "ext2", MS_RELATIME, 0));
+    guest_begin();
+    guest_mount(100000);
     paths();
     race();
     names();
     need("umount", umount("/mnt"));
     printf("namecheck: %s: %d faults\n", faults ? "FAILED" : "OK", faults);
-    fflush(stdout);
-    reboot(RB_POWER_OFF);
+    guest_end();
     return 0;
 }
