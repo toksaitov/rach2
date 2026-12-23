@@ -240,7 +240,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 ### 94-5 The start and end of processes (fault 2; 4 tasks; waits for 94-2)
 
 1. The copying of page tables in `fork` and the freeing of a dead address space, under that space's locks alone. Done, 93fa60430 on `later/address-spaces`, over `later/process-list` and not installed; [address-spaces.md](address-spaces.md) has the figures. A call beside forks of 64 MiB waits 0.13 us on average in place of 5.8. `vm_resident` did not stand in the way, since its check takes the regions' lock. A last put may begin with the big lock or without it, as 94-5.3 needs.
-2. `execve`. Begun, 23663a4f2 on `later/execve`, over `later/address-spaces` and not installed; [execve.md](execve.md) has the figures and the steps. The arguments are copied and the new stack is written without the big lock, which the call of a small program now holds for 13 us in place of 18.
+2. `execve`. Begun, e4b6b5c02 on `later/execve`, over `later/address-spaces` and not installed; [execve.md](execve.md) has the figures and the steps. The arguments are copied and the new space gets its regions and its stack without the big lock, which the call of a small program now holds for 12 us in place of 18.
 3. `clone`, exit and the wait for it, `unshare`, `setns` and the pidfds.
 4. Huge pages in `fork`: one entry copied for 2 MiB, as Linux's `copy_huge_pmd`, in place of a split into 512 and their copy, 415 us for 64 MiB where Linux needs 15 ([address-spaces.md](address-spaces.md)).
 
