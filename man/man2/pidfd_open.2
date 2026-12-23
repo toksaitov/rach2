@@ -46,7 +46,9 @@ makes one of the child as it is created, a pidfd of the one thread with
 .Dv CLONE_THREAD ,
 and
 .Dv SO_PEERPIDFD
-of an AF_UNIX socket one of the process at its other end
+of an AF_UNIX socket one of the process at its other end, and
+.Dv SO_PASSPIDFD
+one of the sender of each message
 .Pq Xr unix 7 .
 .Pp
 .Xr poll 2

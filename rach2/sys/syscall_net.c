@@ -2642,6 +2642,7 @@ static int32_t do_shutdown(int fd, int how)
 #define SO_ATTACH_BPF     50
 #define SO_COOKIE         57
 #define SO_PEERGROUPS     59
+#define SO_PASSPIDFD      76
 #define SO_PEERPIDFD      77
 #define SO_BINDTOIFINDEX  62
 
@@ -3728,7 +3729,8 @@ static int32_t sock_value_set(struct socket *sock, int optname, uintptr_t optval
  * Returns 0, -EINVAL for a value shorter than an int or out of range,
  * -EACCES or -EPERM without the privilege, -EDOM for a time limit's
  * microseconds out of range, the errors of the interface and the filter,
- * -EFAULT, or -ENOPROTOOPT for an option that is not carried out:
+ * -EFAULT, -EOPNOTSUPP for SO_PASSPIDFD, which only an AF_UNIX socket has,
+ * or -ENOPROTOOPT for an option that is not carried out:
  * SO_SNDLOWAT, as on Linux, SO_RCVLOWAT above 1, SO_DONTROUTE, SO_NO_CHECK
  * and the rest that Linux has and this stack does not, and an option that
  * reads only, SO_TYPE, SO_ERROR, SO_ACCEPTCONN, SO_PROTOCOL, SO_DOMAIN,
@@ -3770,6 +3772,8 @@ static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval
         return 0;
     }
     switch (optname) {
+    case SO_PASSPIDFD:
+        return -EOPNOTSUPP;
     case SO_REUSEADDR:
         sock->reuseaddr = val != 0;
         return 0;
@@ -3885,7 +3889,8 @@ static int32_t sock_int_get(struct socket *sock, int optname, int *v)
  * SO_PEERCRED a struct ucred of no process and the overflow ids, as Linux
  * gives on a socket of the network; and SO_COOKIE the socket's inode number
  * in 64 bits. Returns 0, -EINVAL for a SO_COOKIE length shorter than 8,
- * -ENODATA for SO_PEERGROUPS and SO_PEERPIDFD, which no socket here has, or
+ * -ENODATA for SO_PEERGROUPS and SO_PEERPIDFD, which no socket here has,
+ * -EOPNOTSUPP for SO_PASSPIDFD, which only an AF_UNIX one has, or
  * -ENOPROTOOPT.
  */
 static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uint8_t *out,
@@ -3938,6 +3943,8 @@ static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uin
             *width = (uint32_t)sizeof(cookie);
             return 0;
         }
+        case SO_PASSPIDFD:
+            return -EOPNOTSUPP;
         case SO_PEERGROUPS:
         case SO_PEERPIDFD:
             return -ENODATA;

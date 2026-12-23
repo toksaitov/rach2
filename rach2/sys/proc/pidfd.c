@@ -288,6 +288,22 @@ int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref)
  * runs: an exec by another thread takes the leader's place only once every
  * other thread has ended. The counts of the namespaces are the big lock's,
  * and the first namespace, which is never freed, needs none. */
+int32_t pidfd_ref_named(uint32_t pid, struct pidfd_ref *ref)
+{
+    process_t *p = proc_named(pid);
+
+    if (proc_tid_gone(p)) {
+        return -ESRCH;
+    }
+    ref->tg = p->tg;
+    tgroup_get(ref->tg);
+    ref->ns = pidns_get(proc_pidns(p));
+    ref->pid = p->pid;
+    ref->serial = p->serial;
+    ref->thread = 0;
+    return 0;
+}
+
 void pidfd_ref_self(struct pidfd_ref *ref)
 {
     ref->tg = current_proc->tg;

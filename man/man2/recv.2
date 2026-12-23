@@ -304,9 +304,10 @@ On an
 .Dv AF_UNIX
 socket of any type it receives data, the sender's name and the control
 messages
-.Dv SCM_RIGHTS
+.Dv SCM_RIGHTS ,
+.Dv SCM_CREDENTIALS
 and
-.Dv SCM_CREDENTIALS ,
+.Dv SCM_PIDFD ,
 and sets
 .Dv MSG_TRUNC
 and

@@ -83,6 +83,8 @@ same type.
 A bind with an address of the family alone, or a connect or send by a
 socket with
 .Dv SO_PASSCRED
+or
+.Dv SO_PASSPIDFD
 and no name, gives the socket an abstract name of five hexadecimal
 digits.
 .Xr getsockname 2
@@ -195,10 +197,27 @@ with every message: the sender's process id and real user and group ids,
 or those the sender gave, which must be its own process id, the one
 .Xr getpid 2
 returns in each of its threads, and its own real, effective or saved
-ids, unless it is root.
+ids, unless it is root; a process id that no process has fails with
+.Er ESRCH .
+A receiver with
+.Dv SO_PASSPIDFD
+gets
+.Dv SCM_PIDFD ,
+after the other control messages: the number of a new close-on-exec pidfd
+.Pq Xr pidfd_open 2
+of the process whose id the credentials have, also when it has ended and
+been reaped since it sent the message, or a negative error number,
+.Er EMFILE Ns 's
+with no descriptor free.
+A message queued before either end set the option comes with none, unless
+its receiver had yet to be accepted.
 On a stream with
-.Dv SO_PASSCRED ,
+.Dv SO_PASSCRED
+or
+.Dv SO_PASSPIDFD ,
 a read does not join the bytes of two senders.
+An accepted socket has both options as its listener had them at the
+connect.
 .Pp
 A datagram or sequenced-packet receiver that asked for
 .Dv SO_TIMESTAMP

@@ -4,23 +4,23 @@
 #include "../lib/kint.h"
 
 /*
- * pidfd: a descriptor that names a process, or with PIDFD_THREAD one thread
- * of it, which pidfd_open(2), clone's CLONE_PIDFD and, for the peer of an
- * AF_UNIX socket, SO_PEERPIDFD (ipc/unix.c) make. Unlike a pid, it
- * cannot come to name another process or thread once its own has let the
- * number go and it is given out again: it holds the process's thread group
- * (`tgroup.h`) and the `serial` of the id's lifetime (process.h), and finds
- * the thread by its id only while the record there is a thread of that
- * group with that serial. poll and epoll report a pidfd of a process
- * readable once every thread of the process has ended, and one of a thread
- * once that thread has, and each hung up as well once its thread has let
- * its id go: the process reaped, or the thread freed. A pidfd's pollers
- * are woken only by a change of its own id's lifetime, as Linux 6.12's
- * do_notify_pidfd wakes the queue of one struct pid. pidfd_send_signal(2)
- * signals the process, or the thread for a pidfd of a thread, waitid(2)
- * with P_PIDFD waits for it, and pidfd_getfd(2) copies one of the
- * descriptors of the pidfd's thread. Its fdinfo in /proc gives the Pid
- * and NSpid lines (`pidfd_fdinfo_ids`). A read or a write is EINVAL.
+ * pidfd: a descriptor that names a process, or with PIDFD_THREAD one thread of
+ * it, which pidfd_open(2), clone's CLONE_PIDFD and, for the peer of an AF_UNIX
+ * socket and the sender of a message, SO_PEERPIDFD and SCM_PIDFD (ipc/unix.c)
+ * make. Unlike a pid, it cannot come to name another process or thread once its
+ * own has let the number go and it is given out again: it holds the process's
+ * thread group (`tgroup.h`) and the `serial` of the id's lifetime (process.h),
+ * and finds the thread by its id only while the record there is a thread of
+ * that group with that serial. poll and epoll report a pidfd of a process
+ * readable once every thread of the process has ended, and one of a thread once
+ * that thread has, and each hung up as well once its thread has let its id go:
+ * the process reaped, or the thread freed. A pidfd's pollers are woken only by
+ * a change of its own id's lifetime, as Linux 6.12's do_notify_pidfd wakes the
+ * queue of one struct pid. pidfd_send_signal(2) signals the process, or the
+ * thread for a pidfd of a thread, waitid(2) with P_PIDFD waits for it, and
+ * pidfd_getfd(2) copies one of the descriptors of the pidfd's thread. Its
+ * fdinfo in /proc gives the Pid and NSpid lines (`pidfd_fdinfo_ids`). A read or
+ * a write is EINVAL.
  */
 
 struct fd_entry;
@@ -32,11 +32,12 @@ struct tgroup;
 
 /* A hold on a process or a thread that needs no descriptor. A call that may
  * sleep between finding a pidfd and acting on its process keeps one, since
- * the pidfd may be closed meanwhile, and a socket keeps one of its peer's
- * process, from which SO_PEERPIDFD makes a pidfd, also once the process has
- * ended. It is the thread group and the process's PID namespace, each held
- * by a reference, and the kernel id of the thread it names, the leader's
- * for a process, with the lifetime of that id. */
+ * the pidfd may be closed meanwhile; and a socket keeps one of its peer's
+ * process and a message one of its sender's, from which SO_PEERPIDFD and
+ * SCM_PIDFD make a pidfd, also once the process has ended. It is the thread
+ * group and the process's PID namespace, each held by a reference, and the
+ * kernel id of the thread it names, the leader's for a process, with the
+ * lifetime of that id. */
 struct pidfd_ref {
     struct tgroup *tg;
     struct pidns *ns;
@@ -102,6 +103,12 @@ struct process *pidfd_process(struct process *t);
  * -EBADF for a descriptor that is not open or is not a pidfd, which holds
  * nothing. */
 int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref);
+
+/** Hold in `*ref` the process, or the thread, whose id is `pid` in the
+ * caller's PID namespace, until `pidfd_ref_put`, as Linux's find_get_pid: 0,
+ * or -ESRCH for an id nothing has, which holds nothing. The caller holds
+ * the big lock. */
+int32_t pidfd_ref_named(uint32_t pid, struct pidfd_ref *ref);
 
 /** Hold in `*ref` the caller's process, until `pidfd_ref_put`. Process
  * context, with no spinlock held; the big lock is not needed. */

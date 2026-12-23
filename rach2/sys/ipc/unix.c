@@ -82,10 +82,12 @@
 #define SO_PROTOCOL    38
 #define SO_DOMAIN      39
 #define SO_COOKIE      57
+#define SO_PASSPIDFD   76
 #define SO_PEERPIDFD   77
 
 #define SCM_RIGHTS      1
 #define SCM_CREDENTIALS 2
+#define SCM_PIDFD       4
 
 #define POLLIN     0x001
 #define POLLOUT    0x004
@@ -118,10 +120,11 @@ struct unix_cred {
  * socketpair that gave it one: the credentials, and a hold on the process
  * they name, by which SO_PEERPIDFD gives a pidfd of it also once it has
  * ended, as Linux's sk_peer_cred and sk_peer_pid. The sockets given the
- * same share one record, `refs` of them and of the calls that use it. */
+ * same share one record, `refs` of them and of the calls that use it. A
+ * message keeps one of its sender for SCM_PIDFD. */
 struct unix_peerid {
     volatile unsigned int refs; /* changed atomically */
-    struct unix_cred cred;
+    struct unix_cred cred;      /* a socket's peer's; a message has its own */
     struct pidfd_ref proc;
 };
 
@@ -161,6 +164,8 @@ struct unix_msg {
     int64_t tsec;    /* when it was sent, by `rtc_realtime`: seconds */
     int32_t tnsec;   /* and nanoseconds */
     struct unix_cred cred;
+    struct unix_peerid *sender; /* the process of `cred`, or NULL when no
+                                   end asked for it (`sender_keep`) */
     struct unix_name from;
     struct unix_flight flight;
     uint8_t *data;
@@ -206,6 +211,10 @@ struct unix_sock {
     int shut; /* SHUT_RCV and SHUT_SEND */
     int err;  /* a pending positive errno, for SO_ERROR or the next call */
     int passcred;
+    /* SO_PASSPIDFD, and whether the socket waits on a listener's queue for
+     * its accept: a send reads both with no lock (`sender_keep`). */
+    volatile int passpidfd;
+    volatile int unaccepted;
     uint8_t tstamp;             /* SO_TIMESTAMP and SO_TIMESTAMPNS, as SOCK_RX_TS* bits */
     int priority;               /* SO_PRIORITY, kept for getsockopt; it orders nothing here */
     struct unix_peerid *peerid; /* what SO_PEERCRED and SO_PEERPIDFD give, or NULL */
@@ -226,6 +235,8 @@ struct unix_out {
     struct unix_flight flight;
     int has_cred;
     struct unix_cred cred;
+    struct unix_peerid *sender; /* the process of `cred` when it is not the
+                                   caller's, or NULL */
 };
 
 /* What a receive gives besides its bytes. */
@@ -233,6 +244,8 @@ struct unix_in {
     struct unix_name from;
     struct unix_cred cred;
     int has_cred;
+    int has_pidfd; /* SO_PASSPIDFD asks for a pidfd of `sender` */
+    struct unix_peerid *sender;
     uint8_t tstamp; /* the timestamp asked for, as SOCK_RX_TS* bits, or 0 */
     int64_t tsec;   /* the message's time, when `tstamp` */
     int32_t tnsec;
@@ -583,6 +596,52 @@ static void peerid_put(struct unix_peerid *id)
     }
 }
 
+/** Hold in `out` the process with the id `pid` in the caller's PID
+ * namespace, which the caller gives as a message's sender in place of its
+ * own, or nothing when it is the caller's, as Linux's __scm_send finds the
+ * struct pid (net/core/scm.c): 0, -ESRCH for no such process, or -ENOMEM. */
+static int32_t sender_named(uint32_t pid, int own, struct unix_out *out)
+{
+    struct unix_peerid *id = NULL;
+    int32_t rc = 0;
+
+    if (!own) {
+        id = kzalloc(sizeof(*id));
+        if (!id) {
+            return -ENOMEM;
+        }
+        id->refs = 1;
+        bkl_enter();
+        rc = pidfd_ref_named(pid, &id->proc);
+        bkl_exit();
+        if (rc != 0) {
+            kfree(id);
+            return rc;
+        }
+    }
+    peerid_put(out->sender);
+    out->sender = id;
+    return 0;
+}
+
+/** Keep in the message `m`, from `s` to `t` with what `out` has, a hold on
+ * the process its credentials name: when one end has SO_PASSPIDFD, when `t`
+ * has yet to be accepted, since the option may be set then, and when the
+ * sender named another process; as Linux's unix_maybe_add_creds
+ * (net/unix/af_unix.c:2051). 0 or -ENOMEM. Process context, with no
+ * spinlock held. */
+static int32_t sender_keep(struct unix_msg *m, const struct unix_sock *s, const struct unix_sock *t,
+                           const struct unix_out *out)
+{
+    if (out->sender) {
+        m->sender = peerid_get(out->sender);
+    } else if (s->passpidfd || t->passpidfd || t->unaccepted) {
+        m->sender = peerid_new();
+        return m->sender ? 0 : -ENOMEM;
+    }
+    return 0;
+}
+
 /** Credentials of kernel ids as the current process sees them in its user
  * and PID namespaces. */
 static struct unix_cred cred_seen(struct unix_cred c)
@@ -685,13 +744,16 @@ static void flight_drop(fd_entry_t *slot, uint32_t *count)
     file_ops_unlock(big);
 }
 
-/** Stop tracking a receive whose descriptors are installed or closed. A
+/** Let go of the sender a receive holds, and stop tracking the receive,
+ * whose descriptors are installed or closed. A
  * receive is tracked from the hold in which it takes descriptors from a
  * message (`take_fds`); the registry also tracks sends from their first
  * descriptor (`get_rights`), and messages that have descriptors, on a
  * queue or on the reap list. */
 static void transit_leave(struct unix_in *in)
 {
+    peerid_put(in->sender);
+    in->sender = NULL;
     flight_end(&in->flight);
 }
 
@@ -730,6 +792,8 @@ static void msg_free(struct unix_msg *m)
 {
     uint32_t flags;
 
+    peerid_put(m->sender);
+    m->sender = NULL;
     if (!m->flight.pprev) {
         kfree(m);
         return;
@@ -1507,13 +1571,13 @@ static void recv_unlock(struct unix_sock *s)
     mutex_unlock(&s->iolock);
 }
 
-/** Give a socket with SO_PASSCRED and no name the automatic one, before a
- * connect or a send, as Linux does; 0, or the error of `bind_lock` or
- * `autobind`. */
+/** Give a socket with SO_PASSCRED or SO_PASSPIDFD and no name the automatic
+ * one, before a connect or a send, as Linux does; 0, or the error of
+ * `bind_lock` or `autobind`. */
 static int32_t passcred_name(struct unix_sock *s)
 {
     uint32_t flags = spin_lock_irqsave(&s->state_lock);
-    int needed = s->passcred && !s->bound;
+    int needed = (s->passcred || s->passpidfd) && !s->bound;
     int32_t rc;
 
     spin_unlock_irqrestore(&s->state_lock, flags);
@@ -1836,6 +1900,8 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
             c->uid = target->uid;
             c->name = target->name;
             c->passcred = target->passcred;
+            c->passpidfd = target->passpidfd;
+            c->unaccepted = 1;
             join(s, c);
             s->peerid = peerid_get(target->peerid);
             spin_unlock(&c->state_lock);
@@ -1918,6 +1984,7 @@ int32_t unix_accept(fd_entry_t *e, uintptr_t addr, uintptr_t addrlen_ptr, int fl
                 s->acc_tail = NULL;
             }
             c->acc_next = NULL;
+            c->unaccepted = 0;
             s->acc_len--;
             spin_unlock_irqrestore(&s->state_lock, saved);
             break;
@@ -2091,6 +2158,9 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
     case SO_PASSCRED:
         s->passcred = v != 0;
         break;
+    case SO_PASSPIDFD:
+        s->passpidfd = v != 0;
+        break;
     case SO_TIMESTAMP_OLD:
     case SO_TIMESTAMPNS_OLD:
     case SO_TIMESTAMP_NEW:
@@ -2150,6 +2220,38 @@ static int32_t cookie_get(const struct unix_sock *s, int32_t given, uintptr_t va
                : 0;
 }
 
+/** Reserve a descriptor and make a pidfd of what `ref` holds, ended and
+ * reaped or not, as Linux's pidfd_prepare does with PIDFD_STALE: the
+ * descriptor, with the pidfd in `*pf`, for `pidfd_install` or
+ * `pidfd_unreserve`, or -EMFILE or -ENOMEM with NULL there. */
+static int pidfd_reserve(const struct pidfd_ref *ref, struct pidfd **pf)
+{
+    int fd = reserve();
+
+    *pf = NULL;
+    if (fd < 0) {
+        return fd;
+    }
+    bkl_enter();
+    *pf = pidfd_of_ref(ref);
+    bkl_exit();
+    if (!*pf) {
+        fd_free(table(), fd);
+        return -ENOMEM;
+    }
+    return fd;
+}
+
+/** Free the descriptor and the pidfd of `pidfd_reserve`, whose number did
+ * not reach the caller. */
+static void pidfd_unreserve(int fd, struct pidfd *pf)
+{
+    fd_free(table(), fd);
+    bkl_enter();
+    pidfd_free(pf);
+    bkl_exit();
+}
+
 /** SO_PEERPIDFD of `s`, as Linux's sk_getsockopt gives it on an AF_UNIX
  * socket (net/core/sock.c:1903): a new close-on-exec pidfd of the process
  * the peer's credentials name, ended and reaped or not and whatever PID
@@ -2169,29 +2271,30 @@ static int32_t peerpidfd_get(struct unix_sock *s, int32_t given, uintptr_t val, 
     if (!id) {
         return -ENODATA;
     }
-    fd = reserve();
-    if (fd < 0) {
-        peerid_put(id);
-        return fd;
-    }
-    bkl_enter();
-    pf = pidfd_of_ref(&id->proc);
-    bkl_exit();
+    fd = pidfd_reserve(&id->proc, &pf);
     peerid_put(id);
-    if (!pf) {
-        fd_free(table(), fd);
-        return -ENOMEM;
+    if (fd < 0) {
+        return fd;
     }
     if (copy_to_user((void __user *)val, &fd, n) != 0 ||
         copy_to_user((void __user *)len_ptr, &n, sizeof(n)) != 0) {
-        fd_free(table(), fd);
-        bkl_enter();
-        pidfd_free(pf);
-        bkl_exit();
+        pidfd_unreserve(fd, pf);
         return -EFAULT;
     }
     pidfd_install(pf, fd, 0);
     return 0;
+}
+
+/** The time limit SO_RCVTIMEO or SO_SNDTIMEO `name` of `s`, old or new, into
+ * `out` in the caller's layout: its bytes. The caller holds the socket's
+ * state lock. */
+static uint32_t timeo_put(const struct unix_sock *s, int name, uint8_t *out)
+{
+    int rcv = name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW;
+    int64_t tv[2];
+
+    ticks_timeval(rcv ? s->rcvtimeo : s->sndtimeo, tv);
+    return sock_timeo_put(name, tv, out);
 }
 
 int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintptr_t len_ptr)
@@ -2202,7 +2305,6 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
     uint32_t n = 4, saved;
     int32_t given, v = 0;
     int peer = 0;
-    int64_t tv[2];
 
     if (level != SOL_SOCKET) {
         return -ENOPROTOOPT;
@@ -2231,6 +2333,9 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
         break;
     case SO_PASSCRED:
         v = s->passcred;
+        break;
+    case SO_PASSPIDFD:
+        v = s->passpidfd;
         break;
     case SO_TIMESTAMP_OLD:
     case SO_TIMESTAMPNS_OLD:
@@ -2270,9 +2375,7 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
     case SO_RCVTIMEO_NEW:
     case SO_SNDTIMEO_OLD:
     case SO_SNDTIMEO_NEW:
-        ticks_timeval(
-            name == SO_RCVTIMEO_OLD || name == SO_RCVTIMEO_NEW ? s->rcvtimeo : s->sndtimeo, tv);
-        n = sock_timeo_put(name, tv, out);
+        n = timeo_put(s, name, out);
         break;
     default:
         spin_unlock(&s->queue_lock);
@@ -2380,19 +2483,24 @@ static int32_t get_rights(uintptr_t data, uint32_t n, struct unix_out *out)
  * sender's own process id, the thread group's and not a thread's, unless it
  * holds CAP_SYS_ADMIN, and ids, unless it holds CAP_SETUID or CAP_SETGID,
  * as Linux's scm_check_creds checks them. They are given in the
- * sender's namespaces and kept as the kernel's ids. -EINVAL for an id of
- * -1 or one its user namespace does not map, -EPERM, -EFAULT. */
+ * sender's namespaces and kept as the kernel's ids, with a hold on another
+ * process they name (`sender_named`). -EINVAL for an id of -1 or one its
+ * user namespace does not map, -EPERM, -ESRCH for a process id no process
+ * has, -ENOMEM, -EFAULT. */
 static int32_t get_cred(uintptr_t data, struct unix_out *out)
 {
     const process_t *p = current_proc;
     struct unix_cred c;
     int64_t uid;
     int64_t gid;
+    uint32_t given;
+    int32_t rc;
     int locked;
 
     if (copy_from_user(&c, (const void __user *)data, sizeof(c)) != 0) {
         return -EFAULT;
     }
+    given = c.pid;
     locked = proc_pidns(p) != &init_pidns || proc_userns(p) != &init_userns;
     if (locked) {
         bkl_enter();
@@ -2420,6 +2528,10 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
     }
     if (locked) {
         bkl_exit();
+    }
+    rc = sender_named(given, c.pid == p->tgid, out);
+    if (rc != 0) {
+        return rc;
     }
     out->cred = c;
     out->has_cred = 1;
@@ -2462,13 +2574,15 @@ static int32_t get_control(uintptr_t control, uint32_t controllen, struct unix_o
     return 0;
 }
 
-/** Close the descriptors in flight `out` has and forget them; a send that
- * took none is off the registry and has nothing to do. */
+/** Let go of the sender `out` names and close the descriptors in flight it
+ * has, and forget them; a send that took none is off the registry. */
 static void release_out(struct unix_out *out)
 {
     fd_entry_t *fds = out->flight.fds;
     uint32_t flags;
 
+    peerid_put(out->sender);
+    out->sender = NULL;
     if (!out->flight.pprev) {
         return;
     }
@@ -2684,6 +2798,10 @@ static int32_t send_conn(struct unix_sock *s, int nonblock, const struct kernel_
         if (!m) {
             break;
         }
+        rc = sender_keep(m, s, p, out);
+        if (rc) {
+            break;
+        }
     }
     if (m) {
         msg_free(m);
@@ -2785,10 +2903,11 @@ static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel
             return rc;
         }
     }
-    if (t->type != SOCK_DGRAM) {
+    rc = t->type != SOCK_DGRAM ? -EPROTOTYPE : sender_keep(m, s, t, out);
+    if (rc) {
         msg_free(m);
         unix_put(t);
-        return -EPROTOTYPE;
+        return rc;
     }
     for (;;) {
         flags = state_pair(s, t);
@@ -2940,10 +3059,20 @@ static int take_fds(struct unix_msg *m, struct unix_in *in, int peek)
     return 1;
 }
 
-/** Whether `a` and `b` are the same credentials. */
-static int same_cred(const struct unix_cred *a, const struct unix_cred *b)
+/** Whether the message `m` is from the sender whose bytes `in` has: the same
+ * credentials, and the same process where either keeps it, as Linux's
+ * unix_skb_scm_eq compares the struct pid, which outlives its number. */
+static int same_sender(const struct unix_in *in, const struct unix_msg *m)
 {
-    return a->pid == b->pid && a->uid == b->uid && a->gid == b->gid;
+    const struct unix_cred *a = &in->cred, *b = &m->cred;
+
+    if (a->pid != b->pid || a->uid != b->uid || a->gid != b->gid) {
+        return 0;
+    }
+    if (!in->sender || !m->sender) {
+        return in->sender == m->sender;
+    }
+    return in->sender->proc.tg == m->sender->proc.tg;
 }
 
 /** The message a stream read continues from after `copied` bytes, and the
@@ -2994,11 +3123,12 @@ struct stream_look {
     uint64_t timeo; /* SO_RCVTIMEO as the first look read it, less waits */
     uint32_t off;   /* where to read the message found */
     int passcred;   /* SO_PASSCRED at the look */
+    int passpidfd;  /* and SO_PASSPIDFD */
 };
 
 /**
  * One hold of `s`'s state lock for a stream receive that has read `copied`
- * bytes: the message to read next, with its offset and SO_PASSCRED in `l`,
+ * bytes: the message to read next, with its offset and the options in `l`,
  * or NULL with `*rc` 0 when the receive has enough, -EINVAL at the first
  * look of a socket not connected, or else `data_end`'s. The queue, and with
  * none queued the pending error and the shutdown, are read in the one
@@ -3023,6 +3153,7 @@ static struct unix_msg *stream_look(struct unix_sock *s, struct stream_look *l, 
         l->timeo = timeo_of(s->rcvtimeo, l->nonblock);
     }
     l->passcred = s->passcred;
+    l->passpidfd = s->passpidfd;
     spin_lock(&s->queue_lock);
     m = stream_at(s, copied, l->peek, &l->off);
     spin_unlock(&s->queue_lock);
@@ -3083,7 +3214,7 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
             }
             break;
         }
-        if (l.passcred && copied > 0 && !same_cred(&in->cred, &m->cred)) {
+        if ((l.passcred || l.passpidfd) && copied > 0 && !same_sender(in, m)) {
             break;
         }
         chunk = m->len - l.off;
@@ -3098,6 +3229,8 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
             in->from = m->from;
             in->cred = m->cred;
             in->has_cred = l.passcred;
+            in->sender = peerid_get(m->sender);
+            in->has_pidfd = l.passpidfd;
         }
         copied += chunk;
         had_fds = take_fds(m, in, l.peek);
@@ -3161,8 +3294,10 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
         }
         in->from = m->from;
         in->cred = m->cred;
+        in->sender = peerid_get(m->sender);
         saved = spin_lock_irqsave(&s->state_lock);
         in->has_cred = s->passcred;
+        in->has_pidfd = s->passpidfd;
         in->tstamp = s->tstamp;
         spin_unlock_irqrestore(&s->state_lock, saved);
         in->tsec = m->tsec;
@@ -3283,11 +3418,49 @@ static uint32_t put_rights(uintptr_t at, uint32_t room, struct unix_in *in, int 
     return given;
 }
 
+/** Write SCM_PIDFD at `at`, 0 for no buffer, which has `room` bytes: a new
+ * close-on-exec pidfd of the message's sender, or in its place the error
+ * that left none, as Linux's scm_pidfd_recv (net/core/scm.c:491) gives it.
+ * With no room for it MSG_CTRUNC is set, and a message that keeps no sender,
+ * queued before an end asked, has none. Returns the bytes used. */
+static uint32_t put_pidfd(uintptr_t at, uint32_t room, struct unix_in *in)
+{
+    struct kernel_cmsghdr hdr;
+    struct pidfd *pf;
+    uint32_t used;
+    int fd;
+
+    k_memset(&hdr, 0, sizeof(hdr));
+    hdr.cmsg_len = cmsg_hdr() + sizeof(fd);
+    hdr.cmsg_level = SOL_SOCKET;
+    hdr.cmsg_type = SCM_PIDFD;
+    if (!at || room < hdr.cmsg_len) {
+        in->flags |= MSG_CTRUNC;
+        return 0;
+    }
+    if (!in->sender) {
+        return 0;
+    }
+    fd = pidfd_reserve(&in->sender->proc, &pf);
+    if (cmsg_put(at, &hdr) != 0 ||
+        copy_to_user((void __user *)(at + cmsg_hdr()), &fd, sizeof(fd)) != 0) {
+        if (pf) {
+            pidfd_unreserve(fd, pf);
+        }
+        return 0;
+    }
+    if (pf) {
+        pidfd_install(pf, fd, 0);
+    }
+    used = cmsg_align((uint32_t)hdr.cmsg_len);
+    return used > room ? room : used;
+}
+
 /**
  * Write the control messages of a receive to the caller's buffer, in its
  * layout (`cmsg_put`), in Linux's order: the timestamp the socket asked for
- * (`sock_tstamp_put`), the credentials, and the descriptors, each installed
- * as a new descriptor.
+ * (`sock_tstamp_put`), the credentials, the descriptors, each installed as
+ * a new descriptor, and the sender's pidfd (`put_pidfd`).
  * Returns the bytes of the buffer used, a message's padding to the next
  * alignment counted only as far as the buffer goes, as Linux's `put_cmsg`
  * counts it, so that the length given back covers no byte past the buffer.
@@ -3297,7 +3470,7 @@ static uint32_t put_control(uintptr_t control, uint32_t controllen, struct unix_
     uint32_t head = cmsg_hdr();
     uint32_t used = 0;
     struct kernel_cmsghdr hdr;
-    uint32_t given;
+    uint32_t given = 0;
     struct unix_cred seen;
 
     k_memset(&hdr, 0, sizeof(hdr));
@@ -3328,13 +3501,12 @@ static uint32_t put_control(uintptr_t control, uint32_t controllen, struct unix_
             used = used > controllen ? controllen : used;
         }
     }
-    if (in->flight.nfds == 0) {
-        return used;
+    if (in->flight.nfds > 0) {
+        given = put_rights(
+            control + used,
+            (control && controllen > used + head) ? (uint32_t)(controllen - used - head) / 4u : 0u,
+            in, flags);
     }
-    given = put_rights(
-        control + used,
-        (control && controllen > used + head) ? (uint32_t)(controllen - used - head) / 4u : 0u, in,
-        flags);
     if (given > 0) {
         hdr.cmsg_len = head + 4u * given;
         hdr.cmsg_level = SOL_SOCKET;
@@ -3343,6 +3515,9 @@ static uint32_t put_control(uintptr_t control, uint32_t controllen, struct unix_
             used += cmsg_align((uint32_t)hdr.cmsg_len);
             used = used > controllen ? controllen : used;
         }
+    }
+    if (in->has_pidfd) {
+        used += put_pidfd(control ? control + used : 0, controllen - used, in);
     }
     return used;
 }

@@ -9,7 +9,8 @@
  * A message may have descriptors with it (SCM_RIGHTS), which the receiver
  * gets as new descriptors of the same open files, and the sender's
  * credentials (SCM_CREDENTIALS), which a receiver with SO_PASSCRED gets with
- * every message. See Readme.md.
+ * every message, as one with SO_PASSPIDFD gets a pidfd of the sender
+ * (SCM_PIDFD). See Readme.md.
  *
  * A socket is a descriptor of type FD_TYPE_UNIX whose `priv` is the socket;
  * read, write, poll, ioctl and the last close go through its file_ops, and
@@ -103,30 +104,30 @@ int32_t unix_getname(fd_entry_t *e, uintptr_t addr, uintptr_t addrlen_ptr, int p
 int32_t unix_shutdown(fd_entry_t *e, int how);
 
 /**
- * setsockopt(2) at SOL_SOCKET: SO_PASSCRED; SO_PRIORITY, 0 to 6 for anyone and
- * any value for a privileged caller, kept for getsockopt; SO_SNDBUF and
- * SO_RCVBUF, and their FORCE forms, which keep twice the value asked, as Linux
- * does; and SO_RCVTIMEO and SO_SNDTIMEO, old and new (`sock_timeo_get`),
- * whose negative seconds wait not at all, as Linux's do. SO_LINGER,
- * SO_REUSEADDR, SO_KEEPALIVE, SO_BROADCAST and the low marks are taken and
- * change nothing. -ENOPROTOOPT for another level or option, -EINVAL for a value
- * shorter than the option's, -EPERM for a priority past 6 without privilege,
- * -EDOM for a timeval out of range, -EFAULT.
+ * setsockopt(2) at SOL_SOCKET: SO_PASSCRED and SO_PASSPIDFD; SO_PRIORITY, 0 to
+ * 6 for anyone and any value for a privileged caller, kept for getsockopt;
+ * SO_SNDBUF and SO_RCVBUF, and their FORCE forms, which keep twice the value
+ * asked, as Linux does; and SO_RCVTIMEO and SO_SNDTIMEO, old and new
+ * (`sock_timeo_get`), whose negative seconds wait not at all, as Linux's do.
+ * SO_LINGER, SO_REUSEADDR, SO_KEEPALIVE, SO_BROADCAST and the low marks are
+ * taken and change nothing. -ENOPROTOOPT for another level or option, -EINVAL
+ * for a value shorter than the option's, -EPERM for a priority past 6 without
+ * privilege, -EDOM for a timeval out of range, -EFAULT.
  */
 int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint32_t len);
 
 /**
  * getsockopt(2) at SOL_SOCKET: an int for SO_TYPE, SO_ERROR, which it clears,
- * SO_PASSCRED, SO_PRIORITY, SO_SNDBUF, SO_RCVBUF, SO_ACCEPTCONN, SO_DOMAIN and
- * SO_PROTOCOL, 0 for SO_REUSEADDR, SO_KEEPALIVE and SO_BROADCAST, and 1 for the
- * low marks; SO_PEERCRED's struct ucred, as the caller's namespaces see it, pid
- * 0 and ids -1 when the socket has none; SO_PEERPIDFD's new close-on-exec
- * pidfd of the process those credentials name, also once it has ended,
- * -ENODATA when the socket has none, -EMFILE or -ENOMEM; SO_RCVTIMEO and
- * SO_SNDTIMEO, old and new, in the caller's layout (`sock_timeo_put`), 0 for
- * none; and SO_COOKIE's 64 bits, the socket's inode number, -EINVAL for less
- * room. Any other is cut to the length at `len_ptr`, where the length copied
- * is stored. -ENOPROTOOPT for another level or option, -EINVAL for a
+ * SO_PASSCRED, SO_PASSPIDFD, SO_PRIORITY, SO_SNDBUF, SO_RCVBUF, SO_ACCEPTCONN,
+ * SO_DOMAIN and SO_PROTOCOL, 0 for SO_REUSEADDR, SO_KEEPALIVE and SO_BROADCAST,
+ * and 1 for the low marks; SO_PEERCRED's struct ucred, as the caller's
+ * namespaces see it, pid 0 and ids -1 when the socket has none; SO_PEERPIDFD's
+ * new close-on-exec pidfd of the process those credentials name, also once it
+ * has ended, -ENODATA when the socket has none, -EMFILE or -ENOMEM; SO_RCVTIMEO
+ * and SO_SNDTIMEO, old and new, in the caller's layout (`sock_timeo_put`), 0
+ * for none; and SO_COOKIE's 64 bits, the socket's inode number, -EINVAL for
+ * less room. Any other is cut to the length at `len_ptr`, where the length
+ * copied is stored. -ENOPROTOOPT for another level or option, -EINVAL for a
  * negative length, -EFAULT.
  */
 int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintptr_t len_ptr);
@@ -167,11 +168,11 @@ int32_t unix_sendto(fd_entry_t *e, uintptr_t buf, uint32_t len, int flags, uintp
  *
  * A stream socket reads across messages, waiting for one byte, or with
  * MSG_WAITALL for `len`; it stops after a message that has descriptors, and
- * with SO_PASSCRED before a message of other credentials. A datagram or
- * sequenced-packet socket reads one message, cut to `len`, and with
- * MSG_TRUNC in `flags` returns its whole length. MSG_PEEK leaves what it
- * reads queued. The descriptors a message has are closed, since there is no
- * control buffer to give them in.
+ * with SO_PASSCRED or SO_PASSPIDFD before a message of another sender. A
+ * datagram or sequenced-packet socket reads one message, cut to `len`, and
+ * with MSG_TRUNC in `flags` returns its whole length. MSG_PEEK leaves what
+ * it reads queued. The descriptors a message has are closed, since there is
+ * no control buffer to give them in.
  *
  * -EINVAL for a length past 2^31 - 1 or a stream socket not connected,
  * -ENOTCONN for a sequenced-packet socket not connected, -EOPNOTSUPP for
@@ -206,7 +207,8 @@ int32_t unix_writev(fd_entry_t *e, const struct kernel_iovec *iov, int count, ui
  * vectors, to its name when it has one, as `unix_sendto` sends them, with
  * its control messages: SCM_RIGHTS, at most UNIX_MAX_FDS descriptors in
  * all, and SCM_CREDENTIALS, which a caller that is not privileged may give
- * only with its own process id and one of its own user and group ids.
+ * only with its own process id and one of its own user and group ids, and
+ * a privileged one with the id of another process, -ESRCH when none has it.
  * Besides `unix_sendto`'s errors, -EMSGSIZE for more than IOV_MAX_LOCAL
  * vectors, -EINVAL for a total past 2^31 - 1 or a bad control message,
  * -EBADF for a descriptor not open, -EPERM for credentials not the
@@ -217,12 +219,14 @@ int32_t unix_sendmsg(fd_entry_t *e, uintptr_t msg, int flags);
 /**
  * recvmsg(2) of the caller's struct msghdr at `msg`: the bytes into its
  * vectors as `unix_recvfrom` reads them, the sender's name, and in its
- * control buffer the credentials when SO_PASSCRED is set and the
- * descriptors received, installed as new ones, as many as the buffer has
- * room for. The others are closed and MSG_CTRUNC is set; MSG_TRUNC marks a
- * message cut. The lengths of the name and the control messages and the
- * flags are written back. Errors as `unix_recvfrom`'s, and -EMSGSIZE and
- * -EINVAL for the vectors as `unix_sendmsg` has them.
+ * control buffer the credentials when SO_PASSCRED is set, the descriptors
+ * received, installed as new ones, as many as the buffer has room for, and
+ * a pidfd of the sender when SO_PASSPIDFD is set. MSG_CTRUNC is set when
+ * the buffer lacks room for one of these, and the descriptors that do not
+ * fit are closed; MSG_TRUNC marks a message cut. The lengths of the name and
+ * the control messages and the flags are written back. Errors as
+ * `unix_recvfrom`'s, and -EMSGSIZE and -EINVAL for the vectors as
+ * `unix_sendmsg` has them.
  */
 int32_t unix_recvmsg(fd_entry_t *e, uintptr_t msg, int flags);
 

@@ -115,6 +115,13 @@ sender's credentials as
 .Dv SCM_CREDENTIALS
 .Pq Xr netlink 7 .
 Another socket keeps it and reads it back, as Linux does.
+.It Dv SO_PASSPIDFD
+Set or get whether an AF_UNIX socket's receives give a pidfd of each
+message's sender as
+.Dv SCM_PIDFD
+.Pq Xr unix 7 .
+Another socket fails with
+.Er EOPNOTSUPP .
 .It Dv SO_TYPE , SO_PROTOCOL , SO_DOMAIN , SO_ACCEPTCONN
 Get the socket's type, protocol, family, and whether it listens.
 An ICMP datagram socket reports
@@ -796,7 +803,10 @@ level's on that socket, as the lists above say.
 .It Bq Er EOPNOTSUPP
 .Dv ICMP6_FILTER
 was given a raw socket of
-.Dv IPPROTO_RAW .
+.Dv IPPROTO_RAW ,
+or
+.Dv SO_PASSPIDFD
+was set or asked of a socket other than an AF_UNIX one.
 .It Bq Er EPERM
 An unprivileged caller set
 .Dv SO_BINDTODEVICE

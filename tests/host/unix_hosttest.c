@@ -48,7 +48,8 @@
  * counted in flight. A descriptor in flight while its file moves is counted,
  * installed and released by the node the move gave its description. A
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
- * whose copy fails leaves neither it nor the pidfd. Each
+ * whose copy fails leaves neither it nor the pidfd. A message for a socket
+ * with SO_PASSPIDFD holds its sender until it is read or dropped. Each
  * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
  * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
  * lock takes for its holder, so a sibling would take a pipe's lock that the
@@ -1422,6 +1423,14 @@ void pidfd_ref_self(struct pidfd_ref *ref)
     process_holds++;
 }
 
+/** No other process has an id. */
+int32_t pidfd_ref_named(uint32_t pid, struct pidfd_ref *ref)
+{
+    (void)pid;
+    (void)ref;
+    return -ESRCH;
+}
+
 /** Let the row's process go. */
 void pidfd_ref_put(struct pidfd_ref *ref)
 {
@@ -2120,6 +2129,56 @@ static void peerpidfd_row(void)
     end_row("peer pidfd of a listener");
 }
 
+/** recvmsg(2) over descriptor 1 of one byte with `flags` and `room` bytes
+ * of control buffer on page 3, and the descriptor SCM_PIDFD gave, or -1. */
+static int message_pidfd(uint32_t room, int flags, int32_t *rc)
+{
+    set_header(AT(7, 0), AT(7, 64), AT(7, 96), AT(3, 0), room);
+    set_word(AT(3, CMSG_HDR), 0xFFFFFFFFu);
+    *rc = unix_recvmsg(fd_at(1), AT(7, 0), flags);
+    return (int)word(AT(3, CMSG_HDR));
+}
+
+/**
+ * A message for a socket with SO_PASSPIDFD holds the process that sent it:
+ * a peek and the receive after it each give a pidfd of it; a receive whose
+ * control buffer has no room, or cannot be written, takes the message and
+ * leaves no descriptor, pidfd or hold; and a close drops those of the
+ * messages still queued.
+ */
+static void message_pidfd_row(void)
+{
+    uint32_t one = 1;
+    int32_t rc;
+    int i, fd;
+
+    setup();
+    check(pair(SOCK_DGRAM) == 0, "message pidfd: a datagram pair");
+    k_memcpy(user(AT(6, 0)), &one, sizeof(one));
+    check(unix_setsockopt(fd_at(1), SOL_SOCKET, SO_PASSPIDFD, AT(6, 0), 4) == 0,
+          "SO_PASSPIDFD is set");
+    for (i = 0; i < 4; i++) {
+        check(unix_sendto(fd_at(0), AT(1, 0), 1, 0, 0, 0) == 1, "message pidfd: a send");
+    }
+    check(process_holds == 5, "each message holds its sender, and the pair its maker");
+    fd = message_pidfd(CMSG_HDR + 4u, MSG_PEEK, &rc);
+    check(rc == 1 && fd == 2 && fd_at(2)->ops == &model_pidfd_ops &&
+              (fd_at(2)->flags & FD_FLAG_CLOEXEC),
+          "a peek gives a close-on-exec pidfd of the sender");
+    fd = message_pidfd(CMSG_HDR + 4u, 0, &rc);
+    check(rc == 1 && fd == 3 && fd_at(3)->ops == &model_pidfd_ops && process_holds == 6,
+          "the receive after it gives another, and the message's hold goes");
+    (void)message_pidfd(CMSG_HDR + 3u, 0, &rc);
+    check(rc == 1 && (recv_flags() & MSG_CTRUNC) && !fd_at(4)->ofd && process_holds == 5,
+          "a receive with no room for the pidfd sets MSG_CTRUNC and leaves nothing");
+    pages[3] = PAGE_LOST;
+    set_header(AT(7, 0), AT(7, 64), AT(7, 96), AT(3, 0), CMSG_HDR + 4u);
+    rc = unix_recvmsg(fd_at(1), AT(7, 0), 0);
+    check(!fd_at(4)->ofd && process_holds == (rc == 1 ? 4 : 5),
+          "a receive whose control buffer cannot be written leaves nothing");
+    end_row("message pidfd");
+}
+
 /** Write at `vec` two elements of 1 GiB each, whose total passes
  * USER_RW_MAX, the first at `base`, and at `msg` a header that names them.
  * Only the bytes a call moves need to be in the model's pages. */
@@ -2618,6 +2677,7 @@ int main(int argc, char **argv)
     moved_row();
     flight_lock_row();
     peerpidfd_row();
+    message_pidfd_row();
     vector_row();
     vector_write_row();
     mutex_signal_row();
