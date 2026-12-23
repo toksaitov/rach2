@@ -1784,7 +1784,7 @@ static int mount_fd_path(const fd_entry_t *fd, const struct vfs_ref *ref, char *
     if (ref->node == mnt->root) {
         name = mnt->covered_path;
     } else if (file->synth_mnt) {
-        name = file->dirpath;
+        name = fd_opened_whole(file);
         if (!name && fd->type == FD_TYPE_SYNTH_DIR && fd->priv) {
             const struct synth_dir *sd = fd->priv;
 
@@ -3826,8 +3826,8 @@ static int queue_target(struct procfs_text *t, const fd_entry_t *e)
     if (!queue) {
         return 0;
     }
-    if (file->vmnt->bind_of && file->dirpath) {
-        ap_str(t, file->dirpath);
+    if (file->vmnt->bind_of && fd_opened_whole(file)) {
+        ap_str(t, fd_opened_whole(file));
     } else {
         ap_ch(t, '/');
         ap_str(t, queue);
@@ -3836,6 +3836,22 @@ static int queue_target(struct procfs_text *t, const fd_entry_t *e)
         ap_str(t, " (deleted)");
     }
     return 1;
+}
+
+/** Append to `t` the path `file` was opened by, which it has recorded; a heap
+ * with no room for it sets `t`'s `nomem`. */
+static void opened_target(struct procfs_text *t, const struct open_file *file)
+{
+    char *path = kmalloc(VFS_PATH_MAX);
+
+    if (path && fd_opened_path(file, path, VFS_PATH_MAX) == 0) {
+        ap_str(t, path);
+    } else if (path) {
+        ap_ch(t, '/');
+    } else {
+        t->nomem = 1;
+    }
+    kfree(path);
 }
 
 /**
@@ -3889,16 +3905,20 @@ static void procfs_file_target(struct procfs_text *t, const fd_entry_t *e)
     } else if (memfd_target(t, e)) {
     } else if (file && file->vmnt && (file->name || file->vmnt->type->ops->path) &&
                ((now = exe_file_path(file, &deleted, &err)) != NULL ||
-                (err == 0 && deleted && file->dirpath))) {
-        ap_str(t, now ? now : file->dirpath);
+                (err == 0 && deleted && file->opened))) {
+        if (now) {
+            ap_str(t, now);
+        } else {
+            opened_target(t, file);
+        }
         if (deleted) {
             ap_str(t, " (deleted)");
         }
         kfree(now);
     } else if (err != 0) {
         t->err = err;
-    } else if (file && file->vmnt && file->dirpath) {
-        ap_str(t, file->dirpath);
+    } else if (file && file->vmnt && file->opened) {
+        opened_target(t, file);
     } else {
         ap_ch(t, '/');
     }
@@ -3942,8 +3962,8 @@ static void synth_dir_target(struct procfs_text *t, const fd_entry_t *e)
     struct synth_dir *sd = (struct synth_dir *)e->priv;
     char path[64];
 
-    if (e->ofd && e->ofd->dirpath) {
-        table_path_target(t, e->ofd->dirpath);
+    if (e->ofd && fd_opened_whole(e->ofd)) {
+        table_path_target(t, fd_opened_whole(e->ofd));
     } else if (sd) {
         synth_dir_path(sd->kind, sd->pid, sd->tid, path, (int)sizeof(path));
         ap_str(t, path);
@@ -4118,7 +4138,7 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
         proc_file_target(t, e);
         break;
     case FD_TYPE_SYNTH_PATH:
-        table_path_target(t, e->ofd && e->ofd->dirpath ? e->ofd->dirpath : "/");
+        table_path_target(t, e->ofd && fd_opened_whole(e->ofd) ? fd_opened_whole(e->ofd) : "/");
         break;
     case FD_TYPE_FRAMEBUFFER:
     case FD_TYPE_MOUSE:
@@ -7926,14 +7946,34 @@ static int sysfs_usb_find(int key, struct usb_sys_row *r)
     return -1;
 }
 
-/** Whether the PCI function `key` answers: its vendor is not all ones, and
- * a function past the first is one of a device that has several. */
+/** Whether the PCI function `key` is one of the machine's, which the list of
+ * them says (pci.h). */
 static int sysfs_pci_real(int key)
 {
-    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31);
+    struct pci_identity id;
 
-    return pci_read_config16(bus, dev, (uint8_t)(key & 7), 0x00) != 0xFFFFu &&
-           ((key & 7) == 0 || (pci_read_config8(bus, dev, 0, 0x0E) & 0x80) != 0);
+    return pci_identity(key, &id);
+}
+
+/** Whether the function `key` is the one the firmware's display ran on: the
+ * first VGA function in bus order that decodes memory and I/O, as Linux's VGA
+ * arbiter takes it. The first that is found stays the answer, as Linux's
+ * default device does, whatever its driver does to the decoding later. */
+static int sysfs_pci_boot_vga(int key)
+{
+    static int found = -1;
+    struct pci_identity id;
+    int n, k;
+
+    for (n = 0; found < 0 && (k = pci_nth_key(n)) >= 0; n++) {
+        if (pci_identity(k, &id) && (id.class >> 8) == 0x0300u &&
+            (pci_read_config16((uint8_t)(k >> 8), (uint8_t)((k >> 3) & 31), (uint8_t)(k & 7),
+                               0x04) &
+             3u) == 3u) {
+            found = k;
+        }
+    }
+    return found == key;
 }
 
 /** Whether the PCI function `key` is there: a real one, or one a driver
@@ -7945,43 +7985,27 @@ static int sysfs_pci_present(int key)
 
 /**
  * The identity of the PCI function `key` into `*id`: the one a driver
- * reports for it (`sysfs_pci_virtual`), or else from its configuration
- * space. boot_vga is 1 for the first VGA function in bus order that decodes
- * memory and I/O, the one the firmware's display ran on, as Linux's VGA
- * arbiter takes it. 0, or -ENOENT for a function that is not there.
+ * reports for it (`sysfs_pci_virtual`), or else the list's (`pci_identity`).
+ * boot_vga is 1 for the function `sysfs_pci_boot_vga` finds. 0, or -ENOENT
+ * for a function that is not there.
  */
 static int sysfs_pci_ident(int key, struct sysfs_pci_ident *id)
 {
-    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31), fn = (uint8_t)(key & 7);
-    pci_device_t p;
-    uint32_t sub = 0, ids;
-    int n, k;
+    struct pci_identity p;
 
     if (sysfs_pci_virtual(key, id)) {
         return 0;
     }
-    if (!sysfs_pci_real(key)) {
+    if (!pci_identity(key, &p)) {
         return -ENOENT;
     }
-    ids = pci_read_config32(bus, dev, fn, 0x00);
-    if ((pci_read_config8(bus, dev, fn, 0x0E) & 0x7F) == 0) {
-        sub = pci_read_config32(bus, dev, fn, 0x2C);
-    }
-    id->vendor = (uint16_t)(ids & 0xFFFFu);
-    id->device = (uint16_t)(ids >> 16);
-    id->subsystem_vendor = (uint16_t)(sub & 0xFFFFu);
-    id->subsystem_device = (uint16_t)(sub >> 16);
-    id->class = pci_read_config32(bus, dev, fn, 0x08) >> 8;
-    id->revision = pci_read_config8(bus, dev, fn, 0x08);
-    id->boot_vga = 0;
-    for (n = 0; (id->class >> 8) == 0x0300u && pci_nth(n, &p); n++) {
-        k = p.bus << 8 | p.device << 3 | p.function;
-        if (p.class_code == 0x03 && p.subclass == 0x00 &&
-            (pci_read_config16(p.bus, p.device, p.function, 0x04) & 3u) == 3u) {
-            id->boot_vga = k == key;
-            break;
-        }
-    }
+    id->vendor = p.vendor;
+    id->device = p.device;
+    id->subsystem_vendor = p.subsystem_vendor;
+    id->subsystem_device = p.subsystem_device;
+    id->class = p.class;
+    id->revision = p.revision;
+    id->boot_vga = (p.class >> 8) == 0x0300u && sysfs_pci_boot_vga(key);
     return 0;
 }
 
@@ -8031,14 +8055,14 @@ int sysfs_pci_attr_present(int key, int attr)
 int sysfs_device_key(int node, int n)
 {
     struct usb_sys_row r;
-    pci_device_t p;
     int i, key, seen = 0;
 
     if (node == SYSFS_PCI_DEVICE) {
-        if (pci_nth(n, &p)) {
-            return p.bus << 8 | p.device << 3 | p.function;
+        key = pci_nth_key(n);
+        if (key >= 0) {
+            return key;
         }
-        for (i = 0; pci_nth(i, &p); i++) {
+        for (i = 0; pci_nth_key(i) >= 0; i++) {
         }
         n -= i;
         for (i = 0; (key = sysfs_pci_virtual_nth(i)) >= 0; i++) {

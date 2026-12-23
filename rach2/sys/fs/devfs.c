@@ -2553,7 +2553,7 @@ void devfs_disk_nodes(struct disk *d)
         klog(KLOG_WARN, "devfs", "disk%d: no nodes: the table is full", d->number);
         return;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     for (k = 0; k < DISK_NODE_WINDOWS; k++) {
         struct disk_node *node = &disk_nodes[disk_node_count++];
 
@@ -2566,14 +2566,14 @@ void devfs_disk_nodes(struct disk *d)
         node->entry.mode = 0400;
         node->entry.ops = &diskwin_ops;
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
 }
 
 void devfs_disk_part_nodes(struct disk *d)
 {
     int j, k;
 
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     for (j = 0; j < disk_node_count; j++) {
         struct disk_node *node = &disk_nodes[j];
 
@@ -2583,7 +2583,7 @@ void devfs_disk_part_nodes(struct disk *d)
         k = node->part - 1;
         disk_node_name(node, d->number, k < d->table.count ? d->table.parts[k].number : node->part);
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
 }
 
 /*
@@ -3316,7 +3316,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     if (!slot) {
         return reg_slot_count < DEVFS_SLOTS_MAX ? -ENOMEM : -ENOSPC;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     k_strncpy(slot->name, node->name, sizeof(slot->name) - 1);
     slot->name[sizeof(slot->name) - 1] = '\0';
     slot->entry.name = slot->name;
@@ -3328,7 +3328,7 @@ int32_t devfs_node_register(struct devfs_node *node)
     slot->node = node;
     reg_slot_free--;
     owned_drop(&slot->entry);
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     sysfs_dev_kick();
     return 0;
 }
@@ -3337,7 +3337,7 @@ void devfs_node_unregister(struct devfs_node *node)
 {
     struct reg_slot *slot;
 
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     for (slot = reg_head; slot; slot = slot->next) {
         if (slot->node == node) {
             slot->node = NULL;
@@ -3345,7 +3345,7 @@ void devfs_node_unregister(struct devfs_node *node)
             owned_drop(&slot->entry);
         }
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     sysfs_dev_kick();
 }
 
