@@ -620,6 +620,79 @@ void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to)
     spin_unlock_irqrestore(&ofd_lock, flags);
 }
 
+/** Let go of one reference to `t`, and of its base's with the last. */
+static void opened_put(struct open_text *t)
+{
+    while (t && count_add(&t->refs, -1) == 0) {
+        struct open_text *base = t->base;
+
+        kfree(t);
+        t = base;
+    }
+}
+
+void fd_opened_set(struct open_file *ofd, const struct open_file *below, const char *name,
+                   uint32_t len)
+{
+    struct open_text *base = below ? below->opened : NULL;
+    struct open_text *t = NULL;
+
+    if (!below || (base && base->depth < OPEN_TEXT_DEPTH)) {
+        t = kmalloc(sizeof(*t) + len + 1);
+    }
+    if (t) {
+        t->refs = 1;
+        t->depth = base ? base->depth + 1 : 0;
+        t->base = base;
+        t->len = len + 1;
+        t->text[0] = '/';
+        k_memcpy(t->text + 1, name, len);
+        t->text[len + 1] = '\0';
+        if (base) {
+            count_add(&base->refs, 1);
+        }
+    }
+    opened_put(ofd->opened);
+    ofd->opened = t;
+}
+
+void fd_opened_drop(struct open_file *ofd)
+{
+    opened_put(ofd->opened);
+    ofd->opened = NULL;
+}
+
+const char *fd_opened_whole(const struct open_file *ofd)
+{
+    return ofd->opened && !ofd->opened->base ? ofd->opened->text : NULL;
+}
+
+int fd_opened_path(const struct open_file *ofd, char *out, uint32_t cap)
+{
+    const struct open_text *part[OPEN_TEXT_DEPTH + 1];
+    const struct open_text *t;
+    uint32_t n = 0, len = 0;
+
+    for (t = ofd->opened; t && n <= OPEN_TEXT_DEPTH; t = t->base) {
+        part[n++] = t;
+    }
+    if (n == 0) {
+        return -ENOENT;
+    }
+    while (n-- > 0) {
+        t = part[n];
+        if (len == 1) { /* "/" alone: the next text has its own slash */
+            len = 0;
+        }
+        if (len + t->len + 1 > cap) {
+            return -ENAMETOOLONG;
+        }
+        k_memcpy(out + len, t->text, t->len + 1);
+        len += t->len;
+    }
+    return 0;
+}
+
 /** The event inotify reports at the end of the description `ofd`. */
 static uint32_t close_event(const struct open_file *ofd)
 {
@@ -650,7 +723,7 @@ static int ofd_end_big(const struct open_file *ofd)
         return ofd->dev_mnt || ofd->synth_mnt || ofd->pin || !type->reads_unlocked ||
                (ofd->access && !type->writes_unlocked);
     }
-    return ofd->dev_mnt || ofd->synth_mnt || ofd->name || ofd->pin || ofd->access || ofd->dirpath ||
+    return ofd->dev_mnt || ofd->synth_mnt || ofd->name || ofd->pin || ofd->access || ofd->opened ||
            ofd->leaf;
 }
 
@@ -689,8 +762,7 @@ void fd_ofd_unref(struct open_file *ofd)
             ofd->name = NULL;
             kfree(ofd->leaf);
             ofd->leaf = NULL;
-            kfree(ofd->dirpath);
-            ofd->dirpath = NULL;
+            fd_opened_drop(ofd);
             if (ofd->vmnt) {
                 struct vfs_mount *mnt = ofd->vmnt;
                 void *node = ofd->vnode;
@@ -1005,6 +1077,7 @@ int fd_table_init(fd_table_t *table)
     table->cap = 0;
     table->next_free = 0;
     table->sharers = NULL;
+    table->locked = 0;
     spin_lock_init(&table->lock, "fd_table->lock");
     return chunks_reach(table, FD_TABLE_FIRST) == 0 ? 0 : -1;
 }

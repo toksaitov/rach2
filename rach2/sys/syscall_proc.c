@@ -1477,7 +1477,10 @@ static int32_t exec_keep(struct exec_file *f, const struct vfs_ref *ref, struct 
         f->held = keep->interp_file ? keep->interp_file : keep->exe_file;
     }
     if (rc == 0 && keep->interp_file == NULL) {
-        mm_set_exe(keep, link != NULL && link->dirpath != NULL ? link->dirpath : name);
+        char *by = link != NULL ? path_buf_get() : NULL;
+
+        mm_set_exe(keep, by && fd_opened_path(link, by, VFS_PATH_MAX) == 0 ? by : name);
+        path_buf_put(by);
     }
     return rc;
 }

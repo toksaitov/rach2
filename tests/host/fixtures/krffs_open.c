@@ -569,6 +569,15 @@ static void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
     (void)name;
 }
 
+/** Nor to keep of what a call left of a name. */
+static void dcache_set(struct vfs_mount *mnt, void *dir, const char *name, void *node)
+{
+    (void)mnt;
+    (void)dir;
+    (void)name;
+    (void)node;
+}
+
 /** The name cache keeps nothing for later. */
 static void dcache_drain(void)
 {}
@@ -593,6 +602,15 @@ static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name,
     if (mnt->type == &cache_type) {
         return cache_find(dir, name, node);
     }
+    return dcache_lookup_cached(mnt, dir, name, node);
+}
+
+/** The model's names and KRFFS's are for the general step of the walk. */
+static int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len,
+                           void **node, struct walk_seen *s)
+{
+    (void)len;
+    (void)s;
     return dcache_lookup_cached(mnt, dir, name, node);
 }
 
@@ -772,6 +790,19 @@ void vfs_stamp_get(struct vfs_stamp *st)
 int vfs_stamp_still(const struct vfs_stamp *st)
 {
     return !st->on || vfs_seq_still(st->seq);
+}
+
+/** Whether `st` still holds, for a look before the hand-off. */
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    return vfs_stamp_still(st);
+}
+
+/** Note that a walk has gone again: nothing here, with no other thread whose
+ * changes could be kept back. */
+void vfs_seq_lost(uint32_t times)
+{
+    (void)times;
 }
 
 /** Start a description's cursor into its file's write-back error sequence at
@@ -1868,9 +1899,8 @@ static void cached_walks(void)
     check(cached_at("/data/pfx/../pfx/dosdevices/c:/win", NULL, &cnamed, C_WIN) == 0 &&
               cache_holds == 1,
           "and holds the last node alone, whatever it came through");
-    cache_holds = 0;
-    check(cached_at("/bin/none", NULL, &croot, C_TOOL) == VFS_CACHED_MISS && cache_holds == 0,
-          "and nothing for a path it leaves to the full walk");
+    check(cached_at("/bin/none", NULL, &croot, C_TOOL) == -ENOENT,
+          "and answers ENOENT for a name that is not there");
     check(cached_at("/rel", NULL, &croot, C_TOOL) == 0,
           "and follows a fast link's relative target from the link's directory");
     check(cached_at("/abs", NULL, &croot, C_TOOL) == 0, "and an absolute target from the root");
