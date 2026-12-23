@@ -775,6 +775,7 @@ do_workload()
     statuses=none
     if [ -z "$alone" ]; then
         [ -z "$prompt$full$idle" ] || kill -TERM "$unity_pid" 2> /dev/null
+        [ -z "$idle" ] || kill -TERM "$rider_pid" "$clion_pid" "$steam_pid" 2> /dev/null
         for p in $unity_pid $rider_pid $clion_pid $steam_pid; do
             wait "$p"
             eval "rc_$p=\$?"

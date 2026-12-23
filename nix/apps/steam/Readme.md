@@ -8,7 +8,14 @@ Start Steam from Games, or type `steam`. A first start shows the updater's "Upda
 
 ## Results
 
-On Rach2, on the installed desktop in QEMU with 4 CPUs and 8 GiB, Steam's first start reached its sign-in window, and so did every later start. The table gives the stages of a first start, from its start. The first column is a run alone on the testing host. The other two ran at the same time on that host and shared its network and disk; the second update's window of that Rach2 run did not show (see Limits).
+On Rach2, on the installed desktop in QEMU with 4 CPUs and 8 GiB, Steam's first start reached its sign-in window, and so did every later start. Since 2a42f0d43f, the repair of moves between directories in ext2, installing an update waits for far fewer flushes. On 23 December 2026 the two systems ran at the same time in QEMU on the testing host, with disk flushes kept from the host ([measurements in issue #6864](https://github.com/toksaitov/rach2/issues/6864#issuecomment-7973995853)).
+
+| Stage | Rach2 | Linux |
+|---|---|---|
+| First installation | 9 s | 7 s |
+| Second installation | 32 s | 7 s |
+
+The earlier table gives all stages of the first start before that repair, from its start. The first column is a run alone on the testing host. The other two ran at the same time on that host and shared its network and disk; the second update's window of that Rach2 run did not show (see Limits).
 
 | Stage | Rach2 | Rach2, beside Linux | Linux, beside Rach2 |
 |---|---|---|---|
@@ -31,7 +38,7 @@ The environment names the system's locale archive by its place in the store and 
 
 ## Limits
 
-Installing an update takes minutes on Rach2 where Linux takes seconds. The installer writes each file and renames it into place. A rename on Rach2's ext2 returns only after its ordered metadata writes, and in QEMU it took 11.5 ms on average: 545 renames took 6.3 s of a 10 s sample of the installer.
+The second installation still takes longer on Rach2. Moving a file to a free name in the same directory when the old name is on the disk can still wait for two flushes, and removing names of files just moved can wait for many directory blocks. Issue #6864 records these waits.
 
 Nothing is on screen for about 13 s while Steam restarts between its two updates, and for 25 to 40 s while the client starts before its sign-in window. Linux has the same two stretches, of 12 s and of 11 to 22 s.
 
