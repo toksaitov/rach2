@@ -27,9 +27,15 @@ second and have no request in progress.
 It looks after each of its own reads and allows the same amounts of other
 transfers in each half-second accounting window.
 These counts are estimates of the other programs' transfers.
-A request still in progress alone makes the reader rest for 20 ms.
-If it then finds the disks still busy, too many sectors transferred or the
-rest ended late, it rests for half a second at a time as above.
+.It
+When a request is still in progress after one of its reads, or more was read
+than it asked for, it looks again each millisecond until one has passed with no
+request in progress.
+The kernel may have started that request for the reader itself, since a page
+that another program's reading ahead has marked starts the next 128 KiB.
+Up to 128 KiB therefore count as the reader's own until that request ends.
+If others transfer more than the amounts above meanwhile, or a request is still
+in progress after 20 ms, the reader rests for half a second at a time as above.
 .It
 It ends two minutes after its start, whatever it has read by then.
 .It
@@ -67,8 +73,9 @@ turns the service off at the next switch.
 .Sh ENVIRONMENT
 .Bl -tag -width RACH2_READ_AHEAD_TRACE
 .It Ev RACH2_READ_AHEAD_TRACE
-When set, print the disk counts and elapsed time for each pause and each
-rest that is not quiet.
+When set, print the disk counts and elapsed time for each look that finds a
+request in progress or others' transfers, each pause and each rest that is not
+quiet.
 The counts are in sectors of 512 bytes, with read and write counts separate.
 .El
 .Sh EXIT STATUS
@@ -81,8 +88,10 @@ What the last login read, and how often it gave way:
 .Dl journalctl --user -b -u rach2-read-ahead
 .Sh DIAGNOSTICS
 .Bl -diag
-.It read-ahead: LIST: N MiB of N files in N ms, N left out, N read errors, gave way N times for N ms
+.It read-ahead: LIST: N MiB of N files in N ms, N left out, N read errors, gave way N times for N ms, looked again N times for N ms
 The list was read, up to its end or until the reading stopped.
+The last two pairs are the pauses for others and the waits for a request that
+could have been the reader's own.
 .It read-ahead: stopped: less than a quarter of the memory is free
 The rest was not read.
 .It read-ahead: stopped: two minutes have passed
