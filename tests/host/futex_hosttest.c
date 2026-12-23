@@ -170,7 +170,7 @@ static struct futex_sleeper waiter_s; /* the model's waiter's sleep */
 static int masked, failures, wakes, waits, cmpxchgs;
 /* The interrupts the wakes asked for that went out, and those that went
  * out while a bucket's lock was held. */
-static int kicks, kicks_held;
+static int wakes_held;
 /* The address space of the model's thread, which every row has but the
  * one that gives it another. */
 static struct mm self_mm;
@@ -567,11 +567,11 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
     return current_proc->wakeup_fired;
 }
 
-/** A named wait, which the model takes as `wq_wait_event`. */
-int wq_wait_event_as(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
+/** A wait on no queue, which the model takes as `wq_wait_event`. */
+int wq_wait_self(wq_cond_fn cond, void *arg, const char *name)
 {
     (void)name;
-    return wq_wait_event(wq, cond, arg);
+    return wq_wait_event(NULL, cond, arg);
 }
 
 /** The model completes a futex owner's exit before its waiter resumes. */
@@ -589,30 +589,31 @@ void wq_wake_all(wait_queue_t *wq)
     }
 }
 
-/** Count a wake made under a bucket's lock, which asks for an interrupt
- * to processor 1. */
-void wq_wake_all_deferred(wait_queue_t *wq, uint64_t *cpus)
+/** List the thread of a waiter taken off under a bucket's lock. */
+void sched_wake_list_add(struct wake_list *l, process_t *p)
 {
-    (void)wq;
-    wakes++;
-    *cpus |= 2u;
-}
-
-/** Count the interrupts of `cpus`, and those sent under a bucket's lock. */
-void sched_kick_cpus(uint64_t cpus)
-{
-    for (; cpus != 0; cpus >>= 1) {
-        if (cpus & 1u) {
-            kicks++;
-            kicks_held += !hb_all_free();
-        }
+    CHECK(!hb_all_free(), "a waiter is taken off under its bucket's lock");
+    if (l->last) {
+        l->last->wake_next = p;
+    } else {
+        l->first = p;
     }
+    l->last = p;
+    p->wake_next = WAKE_LIST_END;
 }
 
-/** A waiter's queue needs nothing in the model. */
-void wait_queue_init(wait_queue_t *wq)
+/** Count the wakes of the threads of `l`, and those made under a bucket's
+ * lock. */
+void sched_wake_list(const struct wake_list *l)
 {
-    (void)wq;
+    process_t *p = l->first, *next;
+
+    for (; p != NULL && p != WAKE_LIST_END; p = next) {
+        next = p->wake_next;
+        p->wake_next = NULL;
+        wakes++;
+        wakes_held += !hb_all_free();
+    }
 }
 
 /** The wall clock: 100 s, or where a step row set it; for the lag rows, on
@@ -698,7 +699,7 @@ static void waiter_file(uint32_t uaddr)
     waiter.s = &waiter_s;
     waiter.task = &self;
     futex_queue(&waiter, futex_hash(waiter.space, waiter.uaddr));
-    wakes = kicks = kicks_held = 0;
+    wakes = wakes_held = 0;
 }
 
 /** Take the model's waiter off its list when no wake did. */
@@ -741,7 +742,7 @@ static void owner_released(void)
     CHECK(word_at(272) == (FUTEX_WAITERS | FUTEX_OWNER_DIED),
           "the word keeps the waiters bit a waiter set during the fault");
     CHECK(waiter.woken && wakes == 1, "and the waiter is woken");
-    CHECK(kicks == 1 && kicks_held == 0, "with its interrupt sent after the bucket's lock");
+    CHECK(wakes_held == 0, "and is made after the bucket's lock is let go");
     CHECK(self.robust_list == 0, "and the thread's list is forgotten");
     if (!waiter.woken) {
         waiter_unfile();

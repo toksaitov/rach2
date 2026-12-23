@@ -598,12 +598,28 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
-/** Whether the last release of `e` runs without the big lock: an object
- * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
- * It takes no lock. */
+static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
+
+/**
+ * Whether the last release of `e` runs without the big lock: that of an
+ * object marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
+ * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
+ * directory of a type that sets `ends_unlocked`; and of a synthetic directory
+ * or node, whose record frees itself. The end of the description judges what
+ * it holds itself (`fd_ofd_unref`). It takes no lock.
+ */
 static int fd_ends_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+    const struct vfs_mount *m = file_type_mount(e);
+
+    if (e->type == FD_TYPE_SOCKET || e->node) {
+        return 0;
+    }
+    if (e->ops) {
+        return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
+    }
+    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
+           (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** The big lock is taken as `fd_teardown` takes it: a description that
@@ -4311,7 +4327,7 @@ static int32_t proc_fd_share(const struct vpath *vp, int flags)
     if (flags & PROC_FD_SHARE_PATH) {
         dst->flags = FD_FLAG_PATH | (dst->flags & FD_FLAG_CLOEXEC);
     }
-    fd_ofd_unref(src.ofd);
+    fd_peek_drop(&src);
     fd_install(current_proc->fds, fd);
     return fd;
 }
@@ -4369,13 +4385,7 @@ static int32_t proc_fd_hold(const struct vpath *vp, fd_entry_t *src)
 
 int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
-        return -EBADF;
-    }
-    if (out->type == FD_TYPE_SOCKET && out->sock) {
-        socket_ref(out->sock);
-    }
-    return 0;
+    return fd_peek(p, fd, out, FD_PEEK_REF);
 }
 
 void fd_peek_drop(struct fd_entry *copy)
@@ -8710,12 +8720,11 @@ static int fd_leaves_first(const fd_entry_t *e)
  * descriptor, and one that may hold an orphan (`fd_orphanable`).
  *
  * The release of a last one runs under the big lock, which the objects of
- * every type not marked unlocked still need; an object marked unlocked is
- * released without it, its last descriptor closing it as Linux's last
- * `fput` releases a file (`fd_release_objects`), and so is a file or
- * directory that `file_vfs_unlocked` admits, whose description's end takes
- * the big lock where it needs it (`fd_ofd_unref`). Without the big lock the
- * slot is cleared before the description ends, as Linux takes a file out of
+ * every type not marked unlocked still need. One that `fd_ends_unlocked`
+ * admits is released without it, as Linux's last `fput` releases a file
+ * (`fd_release_objects`), and its description's end takes the big lock
+ * where it needs it (`fd_ofd_unref`). Without the big lock the slot is
+ * cleared before the description ends, as Linux takes a file out of
  * the table before its `fput`, since a walk of the table under its lock
  * reads the description of every entry (`fd_node_holders`).
  */
@@ -10163,6 +10172,31 @@ static int file_read_cut(const struct open_file *ofd)
 }
 
 /**
+ * Read up to `count` bytes, and at most a page, of the file of `ofd` at `pos`
+ * into the user's `buf` by way of a kernel page, or of a smaller buffer on the
+ * stack when the heap has no room: the type then copies into memory that
+ * cannot go, and the copy to the user takes its faults with none of the type's
+ * locks held. The bytes read, which end before the first the caller cannot
+ * write, 0 at the end, -EFAULT when that is the first, or the type's error.
+ */
+static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_t count,
+                                uint64_t pos)
+{
+    char small[256];
+    char *page = kmalloc(PAGE_SIZE);
+    char *from = page ? page : small;
+    uint32_t room = page ? PAGE_SIZE : (uint32_t)sizeof(small), left;
+    int32_t r = vfs_read(ofd->vmnt, ofd->fhandle, from, count < room ? count : room, pos);
+
+    if (r > 0) {
+        left = (uint32_t)copy_to_user(buf, from, (uint32_t)r);
+        r = left < (uint32_t)r ? r - (int32_t)left : -EFAULT;
+    }
+    kfree(page);
+    return r;
+}
+
+/**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
  * `buf` through the file page cache (`filecache_file_read`), which may know
  * it by the file behind it (`file_cached`), or the file
@@ -10173,7 +10207,12 @@ static int file_read_cut(const struct open_file *ofd)
  * first the read stops when `file_read_cut` says the page must come from a
  * mapping's page in memory; the file system's read of an ext2 file, the one
  * type a shared mapping keeps pages in memory of, goes a page at a time for
- * that. The bytes read, 0 at the end, or the type's error.
+ * that. A type that answers -EFAULT found pages of `buf` absent at each of its
+ * copies, though they can be had: another thread's fork, mmap or madvise takes
+ * them between the fault and the copy (`vm_resident`), any number of times. The
+ * piece is then read by way of a kernel page (`file_read_copied`), whose copy
+ * says whether `buf` can be written. The bytes read, 0 at the end, or the
+ * type's error.
  */
 static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t count,
                                uint64_t pos)
@@ -10203,6 +10242,10 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
             break;
         }
         r = vfs_read(ofd->vmnt, ofd->fhandle, (char __force *)buf + done, piece, pos + done);
+        if (r == -EFAULT) {
+            r = file_read_copied(ofd, buf + done, piece, pos + done);
+            piece = r > 0 ? (uint32_t)r : piece;
+        }
         if (r <= 0) {
             break;
         }

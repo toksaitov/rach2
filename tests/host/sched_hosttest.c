@@ -391,12 +391,54 @@ void arch_debug_switch(const struct process *next)
 static unsigned int ref_puts;
 static process_t *ref_put_last;
 
-/** Count the reference and check that its thread has left the processor. */
+/** The exchange by which a list of wakes claims a thread; one thread runs
+ * here. */
+uintptr_t arch_atomic_cmpxchg_ptr(volatile uintptr_t *p, uintptr_t old, uintptr_t value)
+{
+    uintptr_t was = *p;
+
+    if (was == old) {
+        *p = value;
+    }
+    return was;
+}
+
+/* Whether a list of wakes holds the references, and those it took. */
+static int ref_listed;
+static unsigned int ref_gets;
+
+/** Count the reference a list of wakes takes. */
+void proc_ref_get(process_t *p)
+{
+    CHECK(ref_listed && p->wake_next == WAKE_LIST_END, "a thread is held once it is claimed");
+    ref_gets++;
+}
+
+/** Count the reference and check that its thread has left the processor, or
+ * its list of wakes. */
 void proc_ref_put(process_t *p)
 {
+    CHECK(!ref_listed || p->wake_next == NULL, "a list of wakes lets a thread go once it is off");
     CHECK(!p->on_cpu, "a processor's reference goes after the thread's last switch");
     ref_puts++;
     ref_put_last = p;
+}
+
+/** Check the running count of the threads that can run against the sum over
+ * the processors. */
+static void counts_hold(void)
+{
+    const process_t *cur;
+    unsigned int n = 0;
+    int c;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        cur = cpu_table[c].current;
+        n += run_queues[c].count + sched_fair_runnable(c);
+        n += cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
+             (cur->state == PROC_RUNNING || cur->state == PROC_READY);
+    }
+    CHECK(sched_nr_runnable() == n, "the count of threads that can run is the processors' sum");
 }
 
 /** Check the states of a dispatch from `old` to `next` and count it; the
@@ -410,6 +452,7 @@ void switch_context(process_t *old, process_t *next)
     CHECK(old == this_cpu()->idle || old->state != PROC_RUNNING, "outgoing process still running");
     CHECK(next == current_proc && next->state == PROC_RUNNING, "incoming state");
     CHECK(!next->woken, "wake mark survived selection");
+    counts_hold();
     switches++;
     if (affinity_step && old == &procs[0]) {
         int step = affinity_step;
@@ -1203,6 +1246,52 @@ static void ready_lists(void)
 }
 
 /**
+ * A list of wakes makes its blocked threads ready in the order they were
+ * listed, holding each once however often it is listed, by its own waker or
+ * another, whose list stays empty, and leaves the rest as they are: a thread
+ * that has left its wait, and one that has ended. Afterwards each may be
+ * listed again.
+ */
+static void wake_listed(void)
+{
+    struct wake_list l = {NULL, NULL}, other = {NULL, NULL};
+    int i;
+
+    setup();
+    for (i = 1; i <= 4; i++) {
+        sched_forget(&procs[i]);
+        procs[i].state = i == 3 ? PROC_RUNNING : i == 4 ? PROC_ZOMBIE : PROC_BLOCKED;
+        procs[i].rt_priority = 1;
+    }
+    ref_listed = 1;
+    ref_gets = ref_puts = 0;
+    sched_wake_list(&l);
+    CHECK(ref_puts == 0, "an empty list wakes nobody");
+    sched_wake_list_add(&l, &procs[2]);
+    sched_wake_list_add(&l, &procs[4]);
+    sched_wake_list_add(&l, &procs[3]);
+    sched_wake_list_add(&l, &procs[1]);
+    sched_wake_list_add(&l, &procs[2]);
+    sched_wake_list_add(&other, &procs[1]);
+    CHECK(ref_gets == 4 && other.first == NULL && other.last == NULL,
+          "a thread is on one list, once");
+    CHECK(procs[2].state == PROC_BLOCKED && procs[1].state == PROC_BLOCKED,
+          "a listed thread sleeps until the list is woken");
+    sched_wake_list(&l);
+    CHECK(procs[2].state == PROC_READY && procs[1].state == PROC_READY && procs[2].woken &&
+              run_queues[0].tail == &procs[1] && run_queues[0].count == 2,
+          "the list wakes its sleepers in order");
+    CHECK(procs[3].state == PROC_RUNNING && procs[4].state == PROC_ZOMBIE,
+          "and leaves a thread that does not sleep as it is");
+    CHECK(ref_puts == 4 && procs[1].wake_next == NULL && procs[2].wake_next == NULL,
+          "and lets each thread go");
+    l.first = l.last = NULL;
+    sched_wake_list_add(&l, &procs[1]);
+    CHECK(l.first == &procs[1] && l.last == &procs[1], "a thread may be listed again");
+    ref_listed = 0;
+}
+
+/**
  * Of two wakes of one blocked real-time record, the first makes it ready,
  * marks it woken and asks for an interrupt to the processor it outranks the
  * current thread of, whose `need_resched` it sets, as Linux's resched_curr
@@ -1538,9 +1627,8 @@ static void run_delay(void)
  * A hold of the run queues' lock reads the clock once for a processor, as
  * Linux's rq_clock gives what update_rq_clock read: a wake of a thread that
  * stays on its processor once, and a switch from one ready thread to
- * another twice, at the selection and where the incoming thread's slice
- * event is armed, with both threads' waits on the queue counted by those
- * readings.
+ * another once, the incoming thread's slice event found in the selection's
+ * hold, with both threads' waits on the queue counted by that reading.
  */
 static void clock_once(void)
 {
@@ -1555,7 +1643,7 @@ static void clock_once(void)
     schedule();
     CHECK(current_proc == &procs[1] && procs[0].state == PROC_READY && procs[0].run_queued,
           "the woken thread runs and the one before it waits");
-    CHECK(clock_reads - before == 2u, "a switch reads the clock twice");
+    CHECK(clock_reads - before == 1u, "a switch reads the clock once");
     CHECK(procs[1].run_delay == 3u * sysctl_sched_base_slice && procs[0].queued_ns == clock_ns,
           "and counts both threads' waits by it");
     before = clock_reads;
@@ -1754,6 +1842,7 @@ static void two_cpus(uint64_t affinity)
     procs[1].sched_policy = procs[2].sched_policy = SCHED_FIFO;
     procs[1].rt_priority = 99;
     procs[2].rt_priority = 50;
+    sched_count_current(1); /* made current by hand above */
     procs[2].affinity = affinity;
     clock_ns += 100000u;
     irq_flags = 0;
@@ -2745,6 +2834,7 @@ int main(int argc, char **argv)
     all_idle();
     ready_lists();
     wake_twice();
+    wake_listed();
     migration();
     wake_preempt();
     wake_place_core();

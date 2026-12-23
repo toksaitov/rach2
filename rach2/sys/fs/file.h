@@ -93,6 +93,14 @@ struct file_ops {
  */
 #define FILE_OPS_POSITIONED 4u
 
+/*
+ * The `close` operation alone is called without the big lock, the others
+ * with it, and takes it itself for a step that needs it: an open file of
+ * /proc or /sys frees a record and a text of its own, which nothing else
+ * reaches once its last descriptor has gone.
+ */
+#define FILE_OPS_ENDS_UNLOCKED 16u
+
 /** Whether a call on `e`, and the release of its last descriptor, may run
  * without the big lock: its operations are marked FILE_OPS_UNLOCKED, it is
  * no socket, its description names no file, device node or synthetic node,

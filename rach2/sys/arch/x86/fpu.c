@@ -20,6 +20,7 @@
 #define CR0_NE         0x00000020u
 #define CR4_OSFXSR     0x00000200u
 #define CR4_OSXMMEXCPT 0x00000400u
+#define CR4_FSGSBASE   0x00010000u
 #define CR4_OSXSAVE    0x00040000u
 #define CR4_PKE        0x00400000u
 
@@ -907,7 +908,8 @@ static uint64_t xstate_choose(int avx)
  * where the state it enables is saved and cleared where it is not, which
  * makes an instruction whose registers would leak an invalid opcode: so
  * CR4.PKE, which makes `rdpkru` and `wrpkru` run and the keys of the page
- * tables count, goes with PKRU in XCR0. */
+ * tables count, goes with PKRU in XCR0. CR4.FSGSBASE is cleared, since a
+ * switch keeps no base a program sets by `wrfsbase` (`arch_bases_save`). */
 void fpu_cpu_setup(void)
 {
     uintptr_t cr0, cr4;
@@ -916,7 +918,7 @@ void fpu_cpu_setup(void)
     cr0 = (cr0 | CR0_MP | CR0_NE) & ~(uintptr_t)(CR0_EM | CR0_TS);
     __asm__ __volatile__("mov %0, %%cr0" : : "r"(cr0));
     __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
-    cr4 &= ~(uintptr_t)(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE | CR4_PKE);
+    cr4 &= ~(uintptr_t)(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE | CR4_OSXSAVE | CR4_PKE);
     if (have_sse) {
         cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
     }

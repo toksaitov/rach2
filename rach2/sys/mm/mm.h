@@ -367,13 +367,14 @@ void mm_unhold(struct mm *mm);
  * to read or, for a walk that changes them, to write. The change of
  * entries that takes a present page away or takes a right from it holds
  * the big lock as well (`unmap_user_range`, `paging_protect_range`,
- * `paging_move_range`), or, a fork's copy, has held it since it got the
- * lock to write (`paging_fork_copy`), so that code under the big lock that
- * does not sleep may touch user memory after a residency check that let the
- * regions' lock go, as the callers of `vm_resident` do. Code without the
- * big lock that maps what it read elsewhere, as KVM's fault does, holds
- * the regions' lock to read and counts on `changing` and `changes` for the
- * page changes made by other holders of it to read (notify.h).
+ * `paging_move_range`), or, a fork's copy of a space with other users, has
+ * held it since it got the lock to write (`fork_settle`), so that code
+ * under the big lock that does not sleep may touch user memory after a
+ * residency check that let the regions' lock go, as the callers of
+ * `vm_resident` do. Code without the big lock that maps what it read
+ * elsewhere, as KVM's fault does, holds the regions' lock to read and counts
+ * on `changing` and `changes` for the page changes made by other holders of it
+ * to read (notify.h).
  */
 
 /** Take `mm`'s regions' lock to read, sleeping while a writer holds it or
@@ -392,6 +393,10 @@ int mmap_read_trylock(struct mm *mm);
 /** Take `mm`'s regions' lock to write, sleeping until no other thread holds
  * it; a thread that holds it to write already only counts the hold. */
 void mmap_write_lock(struct mm *mm);
+
+/** `mmap_write_lock` of the copy a fork makes, under the lock of the space it
+ * copies, as Linux's dup_mmap nests them (`mmap_write_lock_nested`). */
+void mmap_write_lock_child(struct mm *mm);
 
 /** `mmap_write_lock` that SIGKILL ends, as Linux's
  * `mmap_write_lock_killable`: 0 once held, or -EINTR with no hold taken. */

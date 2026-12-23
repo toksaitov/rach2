@@ -273,7 +273,7 @@ static const struct vfs_ops cache_ops = {
     .hold_unless_gone = cache_hold_unless_gone,
 };
 static const struct vfs_type cache_type = {
-    .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1};
+    .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1, .ends_unlocked = 1};
 
 /** Print `message` and exit 2: a lock or reference invariant of the kernel
  * code failed. */
@@ -894,15 +894,6 @@ int proc_is_kthread(const process_t *p)
  * (`walk_keep_take`), so no thread needs a spare keep. */
 static int walk_keep_spare(void)
 {
-    return 0;
-}
-
-/** No process of the fixture has a working directory or a root of its own. */
-int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
-{
-    (void)mnt;
-    (void)node;
-    (void)root;
     return 0;
 }
 
@@ -2106,6 +2097,12 @@ static void visits(void)
     vfs_leave(&other);
     check(drain_wakes == 2, "and wakes who waits for any mount");
     drain_waiters[0] = 0;
+}
+
+/** No descriptor of the fixture is a socket. */
+void socket_ref(struct socket *sock)
+{
+    (void)sock;
 }
 
 /** Run the opens at relocation publication, then the locked walks once

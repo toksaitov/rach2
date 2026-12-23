@@ -370,8 +370,11 @@ struct procfs_file {
  * keeps the owner `pid_revalidate` and `tid_fd_revalidate` set
  * (fs/proc/base.c:2066, fs/proc/fd.c:161) where no getattr works it out
  * again (base.c:776-778, fd.c:103-106, fd.c:350-366, fd.c:411-415,
- * base.c:3945-3958). */
+ * base.c:3945-3958). The list, and what its records say of their nodes, change
+ * under `procfs_owned_lock`, which is taken under the big lock by a lookup and
+ * without it by a close. */
 static struct synth_owner *procfs_owned;
+static struct spinlock procfs_owned_lock = SPINLOCK_INIT;
 
 static void procfs_own(struct synth_owner *o, const struct vpath *vp, int id);
 
@@ -5956,23 +5959,82 @@ static const char *mount_point_seen(const struct vfs_mount *m, const struct moun
     return path_seen(m->covered_path, root[0] == '/' && root[1] == '\0' ? "" : root);
 }
 
-/** The index of the mount the view `v` lists that was made next after the
- * one whose `seq` is `after`, or -1 when none was; with `first`, the one
- * made first. The tables list the mounts in the order they were made, so
- * that a mount over another's root follows it. */
-static int mount_next_made(const struct mount_view *v, uint32_t after, int first)
+/* A mount that a table lists: its slot in the mount table, and its number in
+ * the order the mounts were made (`seq`), which tells it from a mount that
+ * took the slot after it. */
+struct mount_place {
+    int slot;
+    uint32_t seq;
+};
+
+/** Sift the place at `root` down the heap of the `n` places at `a`, the one
+ * made last on top. */
+static void mount_place_sift(struct mount_place *a, int root, int n)
 {
-    int i, best = -1;
+    struct mount_place moving = a[root];
+    int child;
 
-    for (i = 0; i < vfs_mount_slots(); i++) {
-        struct vfs_mount *m = vfs_mount_at(i);
+    while ((child = 2 * root + 1) < n) {
+        if (child + 1 < n && a[child + 1].seq > a[child].seq) {
+            child++;
+        }
+        if (a[child].seq <= moving.seq) {
+            break;
+        }
+        a[root] = a[child];
+        root = child;
+    }
+    a[root] = moving;
+}
 
-        if (procfs_mount_listed(i, m, v->ns) && (first || m->seq > after) &&
-            (best < 0 || m->seq < vfs_mount_at(best)->seq)) {
-            best = i;
+/**
+ * The mounts the view `v` lists in the order they were made, so that a mount
+ * over another's root follows it: `*n` places, from the heap for the caller
+ * to free, or NULL when the heap has no room. The table has the mounts of
+ * every namespace and is walked once, then the places are put in order by a
+ * heap sort. May sleep before the walk. The caller holds the big lock.
+ */
+static struct mount_place *mounts_in_order(const struct mount_view *v, int *n)
+{
+    struct mount_place *a = NULL, last;
+    int room = 0, count = 0, i;
+
+    while (room < vfs_mount_slots()) { /* a mount may grow the table meanwhile */
+        kfree(a);
+        room = vfs_mount_slots();
+        a = kmalloc((uint32_t)room * sizeof(*a));
+        if (!a) {
+            return NULL;
         }
     }
-    return best;
+    for (i = 0; i < vfs_mount_slots(); i++) {
+        const struct vfs_mount *m = vfs_mount_at(i);
+
+        if (procfs_mount_listed(i, m, v->ns)) {
+            a[count].slot = i;
+            a[count++].seq = m->seq;
+        }
+    }
+    for (i = count / 2; i > 0; i--) {
+        mount_place_sift(a, i - 1, count);
+    }
+    for (i = count - 1; i > 0; i--) {
+        last = a[i];
+        a[i] = a[0];
+        a[0] = last;
+        mount_place_sift(a, 0, i);
+    }
+    *n = count;
+    return a;
+}
+
+/** The mount of the place `p` while the view `v` lists it still, or NULL: the
+ * text's buffer may sleep as it grows, and the mount go meanwhile. */
+static struct vfs_mount *mount_at_place(const struct mount_place *p, const struct mount_view *v)
+{
+    struct vfs_mount *m = vfs_mount_at(p->slot);
+
+    return procfs_mount_listed(p->slot, m, v->ns) && m->seq == p->seq ? m : NULL;
 }
 
 /** The source of entry `i`, `m`, as /proc/mounts names it; a bind's is that
@@ -6190,16 +6252,20 @@ static void ap_mount_type(struct procfs_text *t, const struct vfs_mount *m)
  */
 static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
 {
-    int i;
+    int n, k;
+    struct mount_place *places = mounts_in_order(v, &n);
 
-    for (i = mount_next_made(v, 0, 1); i >= 0; i = mount_next_made(v, vfs_mount_at(i)->seq, 0)) {
-        struct vfs_mount *m = vfs_mount_at(i);
-        const char *point = mount_point_seen(m, v);
+    if (!places) {
+        return -ENOMEM;
+    }
+    for (k = 0; k < n; k++) {
+        struct vfs_mount *m = mount_at_place(&places[k], v);
+        const char *point = m ? mount_point_seen(m, v) : NULL;
 
         if (!point) {
             continue;
         }
-        ap_mangled(t, procfs_mount_source(i, m));
+        ap_mangled(t, procfs_mount_source(places[k].slot, m));
         ap_ch(t, ' ');
         ap_mangled(t, point);
         ap_ch(t, ' ');
@@ -6208,6 +6274,7 @@ static int procfs_gen_mounts(struct procfs_text *t, const struct mount_view *v)
         ap_mount_options(t, m);
         ap_str(t, " 0 0\n");
     }
+    kfree(places);
     return t->nomem ? -1 : t->len;
 }
 
@@ -6347,16 +6414,20 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  */
 static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
-    int i;
+    int n, k;
+    struct mount_place *places = mounts_in_order(v, &n);
 
-    for (i = mount_next_made(v, 0, 1); i >= 0; i = mount_next_made(v, vfs_mount_at(i)->seq, 0)) {
-        struct vfs_mount *m = vfs_mount_at(i);
-        const char *point = mount_point_seen(m, v);
+    if (!places) {
+        return -ENOMEM;
+    }
+    for (k = 0; k < n; k++) {
+        struct vfs_mount *m = mount_at_place(&places[k], v);
+        const char *point = m ? mount_point_seen(m, v) : NULL;
 
         if (!point) {
             continue;
         }
-        ap_mount_ids(t, i, m);
+        ap_mount_ids(t, places[k].slot, m);
         ap_ch(t, ' ');
         ap_mangled(t, m->bind_of ? m->bind_root : "/");
         if (m->bind_of && vfs_dir_removed(m, m->root)) {
@@ -6372,13 +6443,14 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
         ap_str(t, " - ");
         ap_mount_type(t, m);
         ap_ch(t, ' ');
-        ap_mangled(t, procfs_mount_source(i, m));
+        ap_mangled(t, procfs_mount_source(places[k].slot, m));
         ap_str(t, vfs_sb_rdonly(m) ? " ro" : " rw");
         ap_flag_words(t, vfs_mount_base(m)->flags, sb_words,
                       (int)(sizeof(sb_words) / sizeof(sb_words[0])));
         ap_fs_options(t, m);
         ap_ch(t, '\n');
     }
+    kfree(places);
     return t->nomem ? -1 : t->len;
 }
 
@@ -9742,10 +9814,29 @@ static int32_t procfs_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
+/** Let go of the mounts and of the user namespace that the open file `f`
+ * keeps, under the big lock. */
+static void procfs_file_unpin(struct procfs_file *f)
+{
+    int big = !bkl_held();
+
+    if (big) {
+        bkl_enter();
+    }
+    mount_view_free(f->view);
+    if (f->userns) {
+        ns_put(&f->userns->c);
+    }
+    if (big) {
+        bkl_exit();
+    }
+}
+
 /** Free the descriptor's record and its text, drop its kept owner
  * (`procfs_owner_drop`), a mem descriptor's hold on its address space and
  * a /proc/sys/user descriptor's on its user namespace; at the
- * description's last close. */
+ * description's last close. It takes the big lock, unless the caller holds
+ * it, for a table of mounts and a namespace alone. */
 static void procfs_close(fd_entry_t *e)
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
@@ -9753,17 +9844,17 @@ static void procfs_close(fd_entry_t *e)
         procfs_owner_drop(&f->own);
         e->priv = NULL;
         mm_unhold(f->mm);
-        mount_view_free(f->view);
-        if (f->userns) {
-            ns_put(&f->userns->c);
+        if (f->view || f->userns) {
+            procfs_file_unpin(f);
         }
         kfree(f->data);
         kfree(f);
     }
 }
 
-static const struct file_ops procfs_file_ops = {
-    procfs_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+static const struct file_ops procfs_file_ops = {procfs_read,  procfs_write,          procfs_poll,
+                                                procfs_ioctl, procfs_close,          NULL,
+                                                NULL,         FILE_OPS_ENDS_UNLOCKED};
 
 static struct mm *procfs_mem_mm(const struct procfs_file *f);
 
@@ -9883,7 +9974,8 @@ static int32_t procfs_strings_read(fd_entry_t *e, char __user *buf, uint32_t cou
 }
 
 static const struct file_ops procfs_strings_ops = {
-    procfs_strings_read, procfs_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_strings_read, procfs_write, procfs_poll, procfs_ioctl,
+    procfs_close,        NULL,         NULL,        FILE_OPS_ENDS_UNLOCKED};
 
 /** Whether `vp` is a file of a process whose reads go to the process's
  * memory (`procfs_strings_read`), and so has no text at its open. */
@@ -9987,7 +10079,7 @@ static const struct file_ops procfs_pciconfig_ops = {procfs_pciconfig_read,
                                                      procfs_close,
                                                      NULL,
                                                      NULL,
-                                                     0};
+                                                     FILE_OPS_ENDS_UNLOCKED};
 
 /**
  * Whether the caller may open a /sys file, root's with the mode bits
@@ -10305,7 +10397,7 @@ static int32_t procfs_pcibar_mmap(fd_entry_t *e, struct vma *vma)
 
 static const struct file_ops procfs_pcibar_ops = {
     procfs_pcibar_read, procfs_pcibar_write, procfs_poll, procfs_ioctl,
-    procfs_close,       procfs_pcibar_mmap,  NULL,        0};
+    procfs_close,       procfs_pcibar_mmap,  NULL,        FILE_OPS_ENDS_UNLOCKED};
 
 /** Open a resourceN or resourceN_wc file, root's with mode 0600 as
  * Linux's, for the access `sysfs_file_may` allows, a write for O_TRUNC
@@ -10445,7 +10537,8 @@ static int32_t procfs_mem_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_mem_ops = {
-    procfs_mem_read, procfs_mem_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_mem_read,       procfs_mem_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 int procfs_is_mem(const fd_entry_t *e)
 {
@@ -10669,7 +10762,7 @@ static int procfs_set_owner(const int node[4])
 {
     struct synth_owner *o;
     uint32_t mode = 0100644u;
-    uint32_t uid = 0, gid = 0;
+    uint32_t uid = 0, gid = 0, flags;
 
     if (node[0] == VNODE_PROC_PID) {
         mode = 0040555u;
@@ -10688,13 +10781,16 @@ static int procfs_set_owner(const int node[4])
         uint32_t fd_mode;
 
         if (procfs_fd_link_mode(node[2], node[1], &fd_mode) != 0) {
-            uint64_t serial = ++procfs_detached_serial;
+            uint64_t serial;
 
+            flags = spin_lock_irqsave(&procfs_owned_lock);
+            serial = ++procfs_detached_serial;
             for (o = procfs_owned; o; o = o->next) {
                 if (!o->detached && procfs_same_node(o->node, node) && procfs_held_pid(o) >= 0) {
                     o->detached = serial;
                 }
             }
+            spin_unlock_irqrestore(&procfs_owned_lock, flags);
             return -ENOENT;
         }
         mode = node[0] == VNODE_PROC_FD_LINK ? fd_mode : 0100444u;
@@ -10702,6 +10798,7 @@ static int procfs_set_owner(const int node[4])
     if (procfs_pid_owner(node[2], mode, &uid, &gid) != 0) {
         return 0;
     }
+    flags = spin_lock_irqsave(&procfs_owned_lock);
     for (o = procfs_owned; o; o = o->next) {
         if (!o->detached && procfs_same_node(o->node, node) && procfs_held_pid(o) >= 0) {
             o->uid = uid;
@@ -10711,6 +10808,7 @@ static int procfs_set_owner(const int node[4])
             }
         }
     }
+    spin_unlock_irqrestore(&procfs_owned_lock, flags);
     return 0;
 }
 
@@ -10733,6 +10831,7 @@ void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, 
     struct synth_owner *o;
     int node[4];
     uint64_t detached = 0, serial;
+    uint32_t flags;
 
     if (held && held->kept) {
         k_memcpy(node, held->node, sizeof(node));
@@ -10745,12 +10844,14 @@ void procfs_owner_chown(const struct vpath *vp, const struct synth_owner *held, 
     } else if (!procfs_serial(node[2], &serial)) {
         return;
     }
+    flags = spin_lock_irqsave(&procfs_owned_lock);
     for (o = procfs_owned; o; o = o->next) {
         if (o->serial == serial && o->detached == detached && procfs_same_node(o->node, node)) {
             o->uid = uid != (uint32_t)-1 ? uid : o->uid;
             o->gid = gid != (uint32_t)-1 ? gid : o->gid;
         }
     }
+    spin_unlock_irqrestore(&procfs_owned_lock, flags);
 }
 
 int procfs_fd_link_mode(int pid, int fd, uint32_t *mode)
@@ -10777,25 +10878,41 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
 {
     struct synth_owner *o;
     uint64_t previous = 0;
+    uint32_t live = 0, flags;
     int node[4];
 
     if (!procfs_node_of(vp, id, node)) {
         return procfs_ino_node(vp, id);
     }
-    for (o = procfs_owned; o; o = o->next) {
+    flags = spin_lock_irqsave(&procfs_owned_lock);
+    for (o = procfs_owned; o && !live; o = o->next) {
         if (procfs_same_node(o->node, node)) {
             if (!o->detached && procfs_held_pid(o) < 0) {
                 o->detached = ++procfs_detached_serial;
             }
             if (!o->detached) {
-                return o->ino;
-            }
-            if (o->detached > previous) {
+                live = o->ino;
+            } else if (o->detached > previous) {
                 previous = o->detached;
             }
         }
     }
+    spin_unlock_irqrestore(&procfs_owned_lock, flags);
+    if (live) {
+        return live;
+    }
     return previous ? 0x80000000u | (uint32_t)previous : procfs_ino_node(vp, id);
+}
+
+/** Put `o`, which nothing else reaches yet, on the list of kept owners. */
+static void owner_list(struct synth_owner *o)
+{
+    uint32_t flags = spin_lock_irqsave(&procfs_owned_lock);
+
+    o->kept = 1;
+    o->next = procfs_owned;
+    procfs_owned = o;
+    spin_unlock_irqrestore(&procfs_owned_lock, flags);
 }
 
 /**
@@ -10816,9 +10933,7 @@ static void procfs_own(struct synth_owner *o, const struct vpath *vp, int id)
     } else {
         o->ino = procfs_ino_node(vp, id);
     }
-    o->kept = 1;
-    o->next = procfs_owned;
-    procfs_owned = o;
+    owner_list(o);
     if (procfs_set_owner(o->node) != 0) {
         procfs_owner_drop(o);
     }
@@ -10836,17 +10951,18 @@ void procfs_owner_keep(struct synth_owner *o, const struct vpath *vp)
 void procfs_owner_copy(struct synth_owner *to, const struct synth_owner *from)
 {
     *to = *from;
-    to->next = procfs_owned;
-    procfs_owned = to;
+    owner_list(to);
 }
 
 void procfs_owner_drop(struct synth_owner *o)
 {
     struct synth_owner **pp = &procfs_owned;
+    uint32_t flags;
 
     if (!o->kept) {
         return;
     }
+    flags = spin_lock_irqsave(&procfs_owned_lock);
     while (*pp && *pp != o) {
         pp = &(*pp)->next;
     }
@@ -10854,6 +10970,7 @@ void procfs_owner_drop(struct synth_owner *o)
         *pp = o->next;
     }
     o->kept = 0;
+    spin_unlock_irqrestore(&procfs_owned_lock, flags);
 }
 
 int procfs_lookup_owner(const struct vpath *vp)
@@ -11107,7 +11224,8 @@ static int32_t procfs_oom_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_oom_ops = {
-    procfs_oom_read, procfs_oom_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_oom_read,       procfs_oom_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 /** Which of the user namespace's files `file` is, NS_MAP_ (proc/ns.h). */
 static int idmap_which(int file)
@@ -11213,7 +11331,8 @@ static int32_t procfs_idmap_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 static const struct file_ops procfs_idmap_ops = {
-    procfs_idmap_read, procfs_idmap_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_idmap_read,     procfs_idmap_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 /**
  * Write /proc/<pid>/comm or /proc/<pid>/task/<tid>/comm as Linux's
@@ -11249,7 +11368,8 @@ static int32_t procfs_comm_write(fd_entry_t *e, const char __user *buf, uint32_t
 }
 
 static const struct file_ops procfs_comm_ops = {
-    procfs_idmap_read, procfs_comm_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_idmap_read,     procfs_comm_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 /** Write /proc/<pid>/sched or /proc/<pid>/task/<tid>/sched as Linux's
  * `sched_write` does: whatever `buf` holds, the thread's schedstats are
@@ -11265,7 +11385,8 @@ static int32_t procfs_sched_write(fd_entry_t *e, const char __user *buf, uint32_
 }
 
 static const struct file_ops procfs_sched_ops = {
-    procfs_idmap_read, procfs_sched_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_idmap_read,     procfs_sched_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 /* Linux's PROC_NUMBUF, the bytes of a number written to a /proc/<pid> file
  * with its NUL. */
@@ -11325,7 +11446,7 @@ static const struct file_ops procfs_autogroup_ops = {procfs_idmap_read,
                                                      procfs_close,
                                                      NULL,
                                                      NULL,
-                                                     0};
+                                                     FILE_OPS_ENDS_UNLOCKED};
 
 /**
  * Open /proc/<pid>/uid_map, gid_map, setgroups, comm or sched, `file` of
@@ -12677,14 +12798,9 @@ static int32_t procfs_sysctl_write(fd_entry_t *e, const char __user *buf, uint32
     return -EINVAL;
 }
 
-static const struct file_ops procfs_sysctl_ops = {procfs_sysctl_read,
-                                                  procfs_sysctl_write,
-                                                  procfs_poll,
-                                                  procfs_ioctl,
-                                                  procfs_close,
-                                                  NULL,
-                                                  NULL,
-                                                  0};
+static const struct file_ops procfs_sysctl_ops = {
+    procfs_sysctl_read,    procfs_sysctl_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 /** Read a writable /sys attribute opened for writing as well: its value at
  * this read, from the description's offset. */
@@ -12956,7 +13072,7 @@ static const struct file_ops procfs_sysattr_ops = {procfs_sysattr_read,
                                                    procfs_close,
                                                    NULL,
                                                    NULL,
-                                                   0};
+                                                   FILE_OPS_ENDS_UNLOCKED};
 
 /**
  * Open the writable attribute `attr` of the /sys directory `node` of the
@@ -13054,7 +13170,7 @@ static const struct file_ops procfs_acpicall_ops = {procfs_acpicall_read,
                                                     procfs_close,
                                                     NULL,
                                                     NULL,
-                                                    0};
+                                                    FILE_OPS_ENDS_UNLOCKED};
 
 /* The bytes a write open of an ELD file takes, as Linux's
  * snd_info_text_entry_write takes at most 16 KiB. */
@@ -13314,7 +13430,8 @@ static int32_t procfs_irq_write(fd_entry_t *e, const char __user *buf, uint32_t 
 }
 
 static const struct file_ops procfs_irq_ops = {
-    procfs_irq_read, procfs_irq_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL, 0};
+    procfs_irq_read,       procfs_irq_write, procfs_poll, procfs_ioctl, procfs_close, NULL, NULL,
+    FILE_OPS_ENDS_UNLOCKED};
 
 /** Open a live message's affinity file. Writes require the initial user
  * namespace's root privileges; effective_affinity accepts reads only. */

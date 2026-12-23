@@ -211,6 +211,7 @@ static syscall_fn_t _ia32_syscall_table[IA32_SYSCALL_TABLE_SIZE];
 
 /* The compat ioctl (arch/x86_64/ia32_ioctl.c), which restarts as ioctl does
  * (`syscall_restartable`). */
+long compat_sys_ia32_clone(isr_params_t *params);
 long compat_sys_ioctl(isr_params_t *params);
 
 /* These i386 entries (arch/x86_64/ia32_signal.c) call the native handlers
@@ -4614,12 +4615,22 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitpid);
     syscall_unlock(SYSCALL_ABI_IA32, sys_waitpid);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ptrace);
+    /* A fork takes the big lock for a new namespace, a group it is told to
+     * join, a mapped device and a directory of a type that needs it. */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_fork);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_fork);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_vfork);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_vfork);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone3);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_clone3);
     /* rt_sigprocmask takes the signal state's lock, and the big lock only
      * for a change that lock alone cannot make. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_rt_sigprocmask);
 #if defined(IA32_SYSCALL_TABLE_SIZE)
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_rt_sigprocmask);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ptrace);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);
 #endif
     unlock_file_calls();
     syscall_epoll_unlock();

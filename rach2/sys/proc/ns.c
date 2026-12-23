@@ -1802,7 +1802,6 @@ int32_t ns_fork_commit(process_t *child)
     struct pidns *ns = proc_pidns(child);
     struct pidns *at;
     int32_t rc = 0;
-    uint32_t flags = tasklist_write_lock();
 
     for (at = ns; at != &init_pidns; at = at->parent) {
         if (!at->adding) {
@@ -1813,7 +1812,6 @@ int32_t ns_fork_commit(process_t *child)
         ns->reaper = child->pid;
         child->tg->unkillable = 1;
     }
-    tasklist_write_unlock(flags);
     return rc;
 }
 

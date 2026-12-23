@@ -108,11 +108,7 @@ static void controller_names(struct read_text *out, unsigned int mask)
 /** Read the runtime charged to the group, including its descendants. */
 static uint64_t usage_usec(const struct cgroup *group)
 {
-    uint32_t irq = sched_lock_take();
-    uint64_t ns = group->cpu_ns;
-
-    sched_lock_give(irq);
-    return tick_div64(ns, 1000u, NULL);
+    return tick_div64(cgroup_cpu_ns(group), 1000u, NULL);
 }
 
 int32_t cgroup2_read_control(struct cgroup_node *node, void *buf, uint32_t count, uint64_t offset)

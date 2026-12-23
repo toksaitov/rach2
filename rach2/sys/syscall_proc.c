@@ -375,9 +375,45 @@ static struct fs_struct *fs_exchange(process_t *p, struct fs_struct *fs)
     return was;
 }
 
+/**
+ * Give `p`, the caller or a child being built, directories and an umask of
+ * its own, a copy of those of `from`: 0 or -ENOMEM. The big lock is held from
+ * the copy to the store only where the directories need it (`vfs_dirs_copy`),
+ * and what `p` had is given back after.
+ */
+static int fs_own(process_t *p, struct fs_struct *from)
+{
+    struct fs_struct *own = kzalloc(sizeof(*own)), *was = NULL;
+    int rc, big;
+
+    if (!own) {
+        return -ENOMEM;
+    }
+    spin_lock_init(&own->lock, "fs->lock");
+    own->refs = 1;
+    rc = vfs_dirs_copy(own, from);
+    big = rc == -EAGAIN;
+    if (big) {
+        bkl_enter();
+        rc = vfs_dirs_copy(own, from);
+    }
+    if (rc == 0) {
+        was = fs_exchange(p, own);
+    }
+    if (big) {
+        bkl_exit();
+    }
+    if (rc != 0) {
+        kfree(own);
+        return rc;
+    }
+    fs_put(was, 0);
+    return 0;
+}
+
 /** The pointer and the count go in one hold of the `fs_struct`'s lock, as
  * Linux's exit_fs has them go (fs/fs_struct.c), so that an execve beside it
- * never counts a sharer that no thread is (`exec_fs_shared`). */
+ * never counts a sharer that no thread is (`exec_fs_hold`). */
 void proc_fs_put(process_t *p)
 {
     uint32_t flags = task_lock(p);
@@ -394,42 +430,6 @@ void proc_fs_put(process_t *p)
     if (last) {
         fs_end(fs);
     }
-}
-
-/**
- * Make `table`, a copy `fd_table_copy` or `fd_table_take` made of another
- * table, a table of its own: each descriptor names the same open file
- * description, which the copy gave a reference, so a seek in one process is
- * seen by the other, as POSIX says, and a socket gains one here, so that
- * the two release it independently. The copy has dropped a descriptor a
- * sharer closed, which a call of another still holds, and a slot a sharer's
- * call has reserved and not yet published. The sockets are taken under the
- * big lock, which a socket's release takes (`file_ops_unlocked`), with no
- * sleep since the copy.
- */
-static void files_take(fd_table_t *table)
-{
-    int fdi;
-
-    for (fdi = 0; fdi < table->cap; fdi++) {
-        fd_entry_t *e = fd_table_entry(table, fdi);
-
-        if (e->type == FD_TYPE_SOCKET && e->sock) {
-            socket_ref(e->sock);
-        }
-    }
-}
-
-/** A copy of the descriptor table `src` for a child that does not share it,
- * as `files_take` makes one; NULL when the heap has no room. */
-static fd_table_t *files_copy(fd_table_t *src)
-{
-    fd_table_t *table = fd_table_copy(src);
-
-    if (table) {
-        files_take(table);
-    }
-    return table;
 }
 
 /**
@@ -1003,7 +1003,10 @@ static void exec_release(void)
         return;
     }
     if (s->fs_held != NULL) {
+        uint32_t flags = spin_lock_irqsave(&s->fs_held->lock);
+
         s->fs_held->in_exec--;
+        spin_unlock_irqrestore(&s->fs_held->lock, flags);
     }
     exec_file_close(&s->prog);
     uimage_release(&s->args);
@@ -1927,13 +1930,14 @@ static int exec_traced(void)
 }
 
 /**
- * Whether the calling thread's working directory, root and umask are shared
- * with a process outside its thread group, which could change them under
- * the new image once it had the ids its set-id bits give, as Linux's
- * `check_unsafe_exec` tests: more records share them than threads of the
- * caller's process do.
+ * Hold CLONE_FS off the calling thread's working directory, root and umask
+ * (`in_exec`), unless they are shared with a process outside its thread group,
+ * which could change them under the new image once it had the ids its set-id
+ * bits give, as Linux's `check_unsafe_exec` does in one hold of the lock: more
+ * records share them than threads of the caller's process do. Whether CLONE_FS
+ * is held off.
  */
-static int exec_fs_shared(void)
+static int exec_fs_hold(void)
 {
     struct fs_struct *fs = current_proc->fs;
     const process_t *t;
@@ -1946,9 +1950,12 @@ static int exec_fs_shared(void)
         sharers += t->fs == fs;
     }
     users = fs->refs - fs->guests;
+    if (users <= sharers) {
+        fs->in_exec++;
+    }
     spin_unlock(&fs->lock);
     tasklist_read_unlock(flags);
-    return users > sharers;
+    return users <= sharers;
 }
 
 /**
@@ -2022,10 +2029,9 @@ static int exec_gain(struct exec_state *s, process_t *p)
     int safe;
 
     bkl_enter();
-    safe = !p->no_new_privs && !exec_traced() && !exec_fs_shared();
+    safe = !p->no_new_privs && !exec_traced() && exec_fs_hold();
     if (safe) {
         s->fs_held = p->fs;
-        s->fs_held->in_exec++;
     }
     bkl_exit();
     if (safe) {
@@ -2070,7 +2076,7 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * An exec that applies set-id bits or grows the permitted set is unsafe
  * when the caller set no_new_privs, has a tracer without CAP_SYS_PTRACE
  * (`exec_traced`), or shares its directories and umask with another process
- * (`exec_fs_shared`), since each could change the image once it had the new
+ * (`exec_fs_hold`), since each could change the image once it had the new
  * ids: its permitted set is then kept within the caller's, and for a caller
  * without CAP_SETUID in its user namespace, or under no_new_privs, the
  * effective ids are the real ones. No tracer without that capability can
@@ -2547,7 +2553,7 @@ static int32_t exec_files_fit(struct exec_state *s)
 /**
  * Give the caller, as the exec commits, a descriptor table of its own in the
  * storage `exec_files_stage` set aside, when the table it shares still has
- * another sharer: a copy of the table as it is now, made as `files_copy`
+ * another sharer: a copy of the table as it is now, made as `fd_table_copy`
  * makes one, so the close-on-exec descriptors are closed for the new image
  * alone and the other sharers keep the table. A caller whose other sharers
  * have all gone keeps the table, and the storage goes back with the
@@ -2563,7 +2569,6 @@ static void exec_files(struct exec_state *s)
     if (own == NULL || shared->refs == 1 || fd_table_take(own, shared) != 0) {
         return;
     }
-    files_take(own);
     s->files = NULL;
     files_replace(own);
 }
@@ -2728,7 +2733,7 @@ int32_t proc_files_unshare(void)
     if (current_proc->fds->refs == 1) {
         return 0;
     }
-    own = files_copy(current_proc->fds);
+    own = fd_table_copy(current_proc->fds);
     if (!own) {
         return -ENOMEM;
     }
@@ -2738,30 +2743,9 @@ int32_t proc_files_unshare(void)
 
 int32_t proc_fs_unshare(void)
 {
-    struct fs_struct *was = current_proc->fs, *own;
+    struct fs_struct *was = current_proc->fs;
 
-    if (was->refs == 1) {
-        return 0;
-    }
-    own = kzalloc(sizeof(*own));
-    if (!own) {
-        return -ENOMEM;
-    }
-    spin_lock_init(&own->lock, "fs->lock");
-    if (was->cwd_long) {
-        own->cwd_long = kmalloc(k_strlen(was->cwd_long) + 1);
-        if (!own->cwd_long) {
-            kfree(own);
-            return -ENOMEM;
-        }
-        k_memcpy(own->cwd_long, was->cwd_long, k_strlen(was->cwd_long) + 1);
-    }
-    k_memcpy(own->cwd, was->cwd, sizeof(own->cwd));
-    own->refs = 1;
-    own->umask = was->umask;
-    vfs_dirs_copy(own, was);
-    fs_put(fs_exchange(current_proc, own), 0);
-    return 0;
+    return was->refs == 1 ? 0 : fs_own(current_proc, was);
 }
 
 /**
@@ -3133,32 +3117,53 @@ static int fork_commit_check(const vm_space_t *vm)
 }
 
 /**
- * The address space of the child `do_fork` makes: `mm` itself, with one
- * more reference, under CLONE_VM, and otherwise a copy-on-write copy of its
- * pages and regions; an empty one for a kernel thread's child. NULL when no
- * memory was left for a copy. The copy holds `mm`'s regions' lock to write,
- * as Linux's dup_mmap holds the parent's (kernel/fork.c:644), so that no
- * other thread changes the regions or faults a page in between the two,
- * and the copy joins the lists of the device objects it maps before the
- * lock goes (`paging_spaces_fork`). The big lock is let go inside
- * `paging_fork_copy` alone, and not from its end to the caller's store of
- * the copy in the child's record, so that a walk of the process list that
- * waited for `mm`'s lock finds the copy there.
+ * Wait out every step under the big lock that has found a page of `mm` present
+ * and writable and is still to use it (`vm_resident`), before a fork takes the
+ * right to write away. `mm`'s regions' lock is held to write, so no new step
+ * finds one, and a space with no other user has none.
  */
-static struct mm *fork_mm(struct mm *mm, uint32_t flags)
+static void fork_settle(struct mm *mm)
+{
+    if (!bkl_held() && *(volatile unsigned int *)&mm->users > 1) {
+        bkl_enter();
+        bkl_exit();
+    }
+}
+
+/**
+ * Give `child`, which `do_fork` makes, its address space: `mm` itself, with
+ * one more reference, under CLONE_VM, and otherwise a copy-on-write copy of
+ * its pages and regions; an empty one for a kernel thread's child. 0, or
+ * -ENOMEM when no memory was left for a copy. The copy holds `mm`'s regions'
+ * lock to write, as Linux's dup_mmap holds the parent's (kernel/fork.c:644), so
+ * that no other thread changes the regions or faults a page in between the
+ * two, and its own, which reclaim, once it finds a shared page by the reverse
+ * map, needs to look at the copy's regions. The copy joins the lists of the
+ * device objects it maps (`paging_spaces_fork`) and the child's record before
+ * `mm`'s lock goes, so that a walk of the process list that waited for that
+ * lock finds the copy there. The big lock is not needed.
+ */
+static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
 {
     struct mm *copy;
     int failed;
 
     if ((flags & CLONE_VM) && mm) {
         mm_get(mm);
-        return mm;
+        (void)proc_set_mm(child, mm);
+        return 0;
     }
     copy = mm_new();
-    if (!copy || !mm) {
-        return copy;
+    if (!copy) {
+        return -ENOMEM;
+    }
+    if (!mm) {
+        (void)proc_set_mm(child, copy);
+        return 0;
     }
     mmap_write_lock(mm);
+    fork_settle(mm);
+    mmap_write_lock_child(copy);
     mm_note_anon(mm, 0, ~(uintptr_t)0);
     failed = fork_commit_check(&mm->vm) != 0 || paging_fork_copy(mm, copy->dir) != 0 ||
              vm_copy(&copy->vm, &mm->vm) != 0 || paging_spaces_fork(copy) != 0;
@@ -3166,49 +3171,56 @@ static struct mm *fork_mm(struct mm *mm, uint32_t flags)
         mm_copy_info(copy, mm);
         failed = arch_mm_copy(copy, mm) != 0;
     }
+    mmap_unlock(copy);
+    if (!failed) {
+        (void)proc_set_mm(child, copy);
+    }
     mmap_unlock(mm);
     if (failed) {
         mm_put(copy);
-        return NULL;
+        return -ENOMEM;
     }
-    return copy;
+    return 0;
 }
 
 /**
  * Give `child` the directories and umask of `parent`: the same record under
- * CLONE_FS, and otherwise a copy, with holds of its own on the working
- * directory's mount and on the root. 0; -EAGAIN for CLONE_FS while a
- * thread without root that shares the record is in an exec that applies
- * set-id bits (`exec_ids`), as Linux's `copy_fs` fails during such an exec;
- * or -ENOMEM.
+ * CLONE_FS, whose count the child's record has already, and otherwise a copy
+ * (`fs_own`). 0; -EAGAIN for CLONE_FS while a thread without root that shares
+ * the record is in an exec that applies set-id bits (`exec_ids`), as Linux's
+ * `copy_fs` fails during such an exec; or -ENOMEM. The exec counts the sharers
+ * and holds CLONE_FS off in one hold of the lock (`exec_fs_hold`), so either it
+ * has seen this child's count or the child sees its hold here.
  */
 static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
 {
-    if (flags & CLONE_FS) {
-        if (parent->fs->in_exec != 0) {
-            return -EAGAIN;
-        }
-        return 0;
+    uint32_t held;
+    int busy;
+
+    if (!(flags & CLONE_FS)) {
+        return fs_own(child, parent->fs);
     }
-    child->fs->umask = parent->fs->umask;
-    vfs_cwd_set(child, parent->fs->cwd_mnt, parent->fs->cwd_node);
-    vfs_root_copy(child, parent->fs);
-    return proc_cwd_copy(child, parent) != 0 ? -ENOMEM : 0;
+    held = spin_lock_irqsave(&parent->fs->lock);
+    busy = parent->fs->in_exec != 0;
+    spin_unlock_irqrestore(&parent->fs->lock, held);
+    return busy ? -EAGAIN : 0;
 }
 
 /**
- * RLIMIT_NPROC for a fork or a clone by `parent`: the threads of its real
- * user, this one included, against its limit; root is not limited, nor a
- * thread with CAP_SYS_RESOURCE or CAP_SYS_ADMIN, as on Linux. Every
- * record counts, as Linux counts every task: each thread of a process, and
- * one that has ended until it is reaped. Counted by the real uid at the
- * time, so a thread that took a new identity with setuid counts for that
- * user. The check follows reclaim, which may sleep, and the new record
- * reserves its count before another building step can sleep. A
- * SCHED_DEADLINE parent without SCHED_RESET_ON_FORK may not fork at all, as
- * Linux's sched_fork refuses it. 0, or -EAGAIN.
+ * RLIMIT_NPROC for a fork or a clone by `parent`, whose new record is
+ * `child`: the threads of its real user, the child included, against its
+ * limit; root is not limited, nor a thread with CAP_SYS_RESOURCE or
+ * CAP_SYS_ADMIN, as on Linux. Every record counts, as Linux counts every
+ * task: each thread of a process, and one that has ended until it is reaped.
+ * Counted by the real uid at the time, so a thread that took a new identity
+ * with setuid counts for that user. The child is charged before it is judged,
+ * as Linux's copy_process looks at the limit after copy_creds, so that threads
+ * that fork at once cannot pass the limit together; two of them may both be
+ * refused where one had room. A SCHED_DEADLINE parent without
+ * SCHED_RESET_ON_FORK may not fork at all, as Linux's sched_fork refuses it.
+ * 0, or -EAGAIN.
  */
-static int32_t fork_nproc(const process_t *parent)
+static int32_t fork_nproc(const process_t *child, const process_t *parent)
 {
     if (parent->sched_policy == SCHED_DEADLINE && !parent->sched_reset) {
         return -EAGAIN; /* Linux's sched_fork refuses a deadline thread's child */
@@ -3217,28 +3229,31 @@ static int32_t fork_nproc(const process_t *parent)
         proc_capable(parent, CAP_SYS_RESOURCE) || proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
-    return proc_user_records(parent) >= parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
+    return proc_user_records(child) > parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
 }
 
 /**
  * What a child takes of `parent` besides its memory, files and signals: the
  * session and the process group, which it keeps until it or the parent calls
- * setsid or setpgid, the nice value, the scheduling policy with its
- * parameters, the I/O priority, the OOM score adjustment and its floor,
- * whether it left its controlling terminal, the persona, the no_new_privs
- * flag, the seccomp mode and filters, the limits, the memory policy, with a
- * reference that `mm_drop` gives back, and the program name, which `execve`
- * sets and a child that never execs would otherwise never have: a daemon
- * that forks itself into the background is such a child, and without it shows
- * in `ps` and in /proc/<pid>/stat with no name. The dumpable flag comes with
- * the address space (`fork_mm`). A thread shares its process's adjustment,
- * since the group it joins keeps it. The credentials came with the record
- * (`alloc_process_fork`).
+ * setsid or setpgid, and whether it left its controlling terminal
+ * (`proc_share_group`), the nice value, the scheduling policy with its
+ * parameters, the I/O priority, the OOM score adjustment and its floor, the
+ * persona, the limits, copied under the list lock, so that a `prlimit64` of
+ * the process reaches a thread being made too (`rlimit_set`), the memory
+ * policy, with a reference that `mm_drop` gives back, and the program name,
+ * which `execve` sets and a child that never execs would otherwise never have:
+ * a daemon that forks itself into the background is such a child, and without
+ * it shows in `ps` and in /proc/<pid>/stat with no name. The dumpable flag
+ * comes with the address space (`fork_mm`). A thread shares its process's
+ * adjustment, since the group it joins keeps it. The credentials came with the
+ * record (`alloc_process_fork`), and the seccomp filters come last
+ * (`fork_attach`).
  */
 static void fork_ids(process_t *child, const process_t *parent)
 {
-    proc_set_group(child, parent->sid, parent->pgid);
-    child->pgrp_serial = parent->pgrp_serial;
+    uint32_t flags;
+
+    proc_share_group(child, parent);
     child->nice = parent->nice;
     child->ioprio = parent->ioprio;
     child->sched_policy = parent->sched_policy;
@@ -3266,12 +3281,11 @@ static void fork_ids(process_t *child, const process_t *parent)
     if (child->tg != parent->tg) {
         child->tg->oom_score_adj = parent->tg->oom_score_adj;
         child->tg->oom_score_adj_min = parent->tg->oom_score_adj_min;
-        child->tg->tty_detached = parent->tg->tty_detached;
     }
     child->persona = parent->persona;
-    child->no_new_privs = parent->no_new_privs;
-    seccomp_inherit(child, parent);
+    flags = tasklist_read_lock();
     k_memcpy(child->rlim, parent->rlim, sizeof(child->rlim));
+    tasklist_read_unlock(flags);
     k_memcpy(child->comm, parent->comm, sizeof(child->comm));
     child->mempolicy = vm_policy_get(parent->mempolicy);
 }
@@ -3280,9 +3294,9 @@ static void fork_ids(process_t *child, const process_t *parent)
  * before any construction can sleep, unless `flags` has CLONE_THREAD,
  * as Linux 6.12.115's copy_process does (kernel/fork.c:2234-2244). Recompute
  * the caller's signal work and return nonzero when it must be taken before
- * the fork. The big lock is held; an interrupt may post a group signal, and
- * a post without the big lock may mark the caller, so the work is recomputed
- * under `sig_lock`. */
+ * the fork. An interrupt may post a group signal, and another thread may mark
+ * the caller, so the work is recomputed under `sig_lock`, which guards the
+ * group's list of forks too. */
 static int fork_delay_begin(process_t *parent, struct fork_pending *pending, uint32_t flags)
 {
     uint32_t f = sig_irq_save();
@@ -3317,59 +3331,26 @@ static void fork_delay_end(process_t *parent, struct fork_pending *pending)
 }
 
 /**
- * Make `parent`'s new thread or process `child` runnable. A fatal signal
- * an interrupt posts after `do_fork`'s test of the caller's end sends every
- * thread of the process SIGKILL (`sig_complete`), but passes over `child`
- * while it is still being built; so every child is sent SIGKILL here when
- * its caller's process's end has begun, with interrupts off as it becomes
- * runnable, as Linux 6.12.115's `copy_process` tests a fatal signal
- * under the lock `complete_signal` holds (kernel/fork.c:2564-2580).
- * A new process also takes the multiprocess signals that arrived during
- * its build from `pending`, as copy_process copies delayed.signal
- * (kernel/fork.c:2605, 2633). Their zeroed siginfo is SI_USER with pid and
- * uid 0, as collect_signal supplies for a bare bit (kernel/signal.c:598-608).
- */
-static void fork_start(process_t *child, process_t *parent, struct fork_pending *pending)
-{
-    struct k_siginfo info;
-    uint32_t f = sig_irq_save();
-
-    if (child->tg != parent->tg) {
-        child->tg->pending = pending->pending;
-        child->sig_woken = (pending->pending & ~child->sig_blocked) != 0;
-    }
-    fork_delay_end(parent, pending);
-    proc_work_set(child,
-                  WORK_EXIT | (child->seccomp_mode != SECCOMP_MODE_DISABLED ? WORK_SECCOMP : 0u));
-    sched_make_ready(child);
-    if (parent->tg->exiting) {
-        k_memset(&info, 0, sizeof(info));
-        info.code = SI_KERNEL;
-        sig_post_own(child, SIGKILL, &info);
-    }
-    sig_irq_restore(f);
-}
-
-/**
- * The signals of a child of `parent`: under CLONE_THREAD it joins the
- * parent's process, whose dispositions and signals it shares; otherwise its
- * process takes a copy of the dispositions. Either way it has the parent's
- * blocked mask and no inherited pending signal, as POSIX says of fork, and the
- * alternate stack unless it shares the memory and runs beside the parent, as
- * Linux's child does.
+ * The signals of a child of `parent` that `fork_attach` has not joined to its
+ * process yet: under CLONE_THREAD the parent's process, whose dispositions and
+ * signals it shares; otherwise its process takes a copy of the dispositions,
+ * under the signal state's lock, as Linux's `copy_sighand` takes one under
+ * siglock (kernel/fork.c). Either way it has the parent's blocked mask and no
+ * inherited pending signal, as POSIX says of fork, and the alternate stack
+ * unless it shares the memory and runs beside the parent, as Linux's child
+ * does.
  */
 static void fork_signals(process_t *child, const process_t *parent, uint32_t flags)
 {
     uint32_t irq;
 
     if (flags & CLONE_THREAD) {
-        irq = sig_irq_save();
-        child->tg->live++;
-        sig_irq_restore(irq);
         child->tgid = parent->tgid;
         child->sigacts = child->tg->action;
     } else {
+        irq = sig_irq_save();
         k_memcpy(child->tg->action, parent->tg->action, sizeof(child->tg->action));
+        sig_irq_restore(irq);
         child->tg->no_child_signal =
             (flags & CLONE_PARENT) ? parent->tg->no_child_signal : (flags & CSIGNAL) == 0;
         child->tg->parent_exec_generation = (flags & CLONE_PARENT)
@@ -3441,7 +3422,7 @@ static int32_t fork_files(process_t *child, process_t *parent, uint32_t flags)
     if (flags & CLONE_FILES) {
         return fd_table_share(parent->fds, child) != 0 ? -ENOMEM : 0;
     }
-    own = files_copy(parent->fds);
+    own = fd_table_copy(parent->fds);
     if (!own) {
         return -ENOMEM;
     }
@@ -3506,9 +3487,62 @@ static void fork_frame(process_t *child, const isr_params_t *params, const struc
 #endif
 }
 
-/** Give back every part of a child whose fork failed, with the big lock
- * held. The child has not run; the last steps release any allocated PID
- * numbers and free its record without an intervening sleep. */
+/** Whether `parent`'s process is ending or in the exec of another thread, or
+ * a SIGKILL is pending for the caller, so that a child attached now would
+ * outlive its process's end. Under the signal state's lock. */
+static int fork_ending(const process_t *parent)
+{
+    return ((parent->sig_pending | parent->tg->pending) & KSIG_BIT(SIGKILL)) != 0 ||
+           parent->tg->exiting || parent->tg->exec_task != NULL;
+}
+
+/**
+ * Attach the built `child` to its process, its PID namespace and its tracer,
+ * and publish it as PROC_NEW, in one hold of the list lock and the signal
+ * state's, as the last section of Linux 6.12.115's `copy_process` does under
+ * `tasklist_lock` and the parent's siglock (kernel/fork.c:2540-2650). From
+ * here the child is seen like any other thread, though it runs only once
+ * `do_fork` makes it ready: an end, an exec, a stop, the end of its namespace
+ * or a move of its groups that comes later finds it, a signal sent to it stays
+ * pending, and one that came first refuses it here. It takes the caller's
+ * seccomp filters, to which another thread may have added, and a new process
+ * the signals sent to several processes during the build, `pending`, whose
+ * recording ends; their zeroed siginfo is SI_USER with pid and uid 0, as
+ * collect_signal supplies for a bare bit (kernel/signal.c:598-608).
+ * `*event` is the event to report to the tracer, or 0. Returns 0; -EINTR for
+ * a caller whose process is ending (`fork_ending`); or the error of
+ * `ns_fork_commit`, with nothing attached.
+ */
+static int32_t fork_attach(process_t *child, process_t *parent, uint32_t clone_flags,
+                           struct fork_pending *pending, int *event)
+{
+    uint32_t list = tasklist_write_lock();
+    uint32_t irq = sig_irq_save();
+    int32_t rc = fork_ending(parent) ? -EINTR : ns_fork_commit(child);
+
+    if (rc == 0) {
+        child->no_new_privs = parent->no_new_privs;
+        seccomp_inherit(child, parent);
+        proc_work_set(
+            child, WORK_EXIT | (child->seccomp_mode != SECCOMP_MODE_DISABLED ? WORK_SECCOMP : 0u));
+        *event = ptrace_fork_attach(child, clone_flags);
+        if (clone_flags & CLONE_THREAD) {
+            child->tg->live++;
+        } else {
+            child->tg->pending = pending->pending;
+            child->sig_woken = (pending->pending & ~child->sig_blocked) != 0;
+        }
+        fork_delay_end(parent, pending);
+        child->state = PROC_NEW;
+    }
+    sig_irq_restore(irq);
+    tasklist_write_unlock(list);
+    return rc;
+}
+
+/** Give back every part of a child whose fork failed. The child has not run;
+ * the last steps release any allocated PID numbers and free its record without
+ * an intervening sleep. */
 static void fork_discard(process_t *child)
 {
     proc_files_put(child);
@@ -3518,14 +3552,28 @@ static void fork_discard(process_t *child)
     free_process(child);
 }
 
+/** Give `child` its namespaces (`ns_fork`), under the big lock when `flags`
+ * ask for a new one, whose making needs it. */
+static int32_t fork_namespaces(process_t *child, const process_t *parent, uint32_t flags)
+{
+    int32_t rc;
+
+    if (!(flags & CLONE_NEW_ANY)) {
+        return ns_fork(child, parent, flags);
+    }
+    bkl_enter();
+    rc = ns_fork(child, parent, flags);
+    bkl_exit();
+    return rc;
+}
+
 /** Build the memory, stack, identities, namespaces and shared or copied
  * files of a child of `parent`, as `req` asks, without starting it. The
- * caller holds the big lock and may sleep. Return the child, or NULL with
+ * caller may sleep. Return the child, or NULL with
  * negative errno in `*error` and every partial allocation released. */
 static process_t *fork_build(process_t *parent, const struct fork_req *req, int32_t *error)
 {
     process_t *child;
-    struct mm *mm;
     uintptr_t child_kstack_base;
     int32_t rc;
 
@@ -3534,14 +3582,18 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     if (!child) {
         return NULL;
     }
+    rc = fork_nproc(child, parent);
+    if (rc != 0) {
+        free_process(child);
+        *error = rc;
+        return NULL;
+    }
 
-    mm = fork_mm(parent->mm, req->flags);
-    if (!mm) {
+    if (fork_mm(child, parent->mm, req->flags) != 0) {
         free_process(child);
         *error = -ENOMEM;
         return NULL;
     }
-    (void)proc_set_mm(child, mm);
 
     child_kstack_base = kstack_alloc();
     if (!child_kstack_base) {
@@ -3566,7 +3618,7 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     if (rc != 0) {
         goto fail;
     }
-    rc = ns_fork(child, parent, req->flags);
+    rc = fork_namespaces(child, parent, req->flags);
     if (rc != 0) {
         goto fail;
     }
@@ -3602,20 +3654,26 @@ fail:
  *
  * The child is PROC_UNUSED while it is built, neither runnable nor seen by
  * the other calls, since the building may sleep and a switch to it before
- * its frame is laid out would run nothing; it becomes ready at the end. The
- * record starts without a descriptor table, since the child takes a copy
- * of the parent's table or the table itself. The result is -EINTR when a
- * SIGKILL is pending for the caller, which an exit_group or an exec by another
- * thread sends, or its process is ending or in another thread's exec, since
- * a child made then would outlive its process's end; nothing between that
- * test and the child's start sleeps, and a child whose caller's process's
- * end an interrupt began meanwhile is sent SIGKILL as it starts (`fork_start`).
- * A new process also takes the signals sent to several processes during
- * its build (`fork_delay_begin`, `fork_start`).
+ * its frame is laid out would run nothing. `fork_attach` then makes it one of
+ * its process, PROC_NEW, which the other calls see, or refuses it with -EINTR
+ * when the caller's process is ending; nothing fails after that, and the
+ * child becomes ready at the end. The record starts without a descriptor
+ * table, since the child takes a copy of the parent's table or the table
+ * itself. A new process also takes the signals sent to several processes
+ * during its build (`fork_delay_begin`, `fork_attach`).
  * The parts that follow processes in groups (proc_hooks.h) may refuse the
- * built child before that test, as Linux's copy_process calls
- * cgroup_can_fork, and are told of it before it joins the scheduler.
+ * built child before the attach, as Linux's copy_process calls
+ * cgroup_can_fork, and are told of it after, before it joins the scheduler, so
+ * that a move of its process between groups finds it (`group_fork`).
  * A failure gives back everything built for the child so far.
+ *
+ * It runs without the big lock, as Linux's copy_process does: each part is
+ * copied under the lock that guards it, and the attach under the list lock and
+ * the signal state's. The big lock is taken for a new namespace
+ * (`fork_namespaces`), CLONE_INTO_CGROUP, a mapped device (`spaces_join`), a
+ * directory of a type that needs it (`fs_own`), an LDT, and, for a moment, for
+ * an address space with other users (`fork_settle`). The child's first run
+ * holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
 {
@@ -3626,7 +3684,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     int32_t pidfd = -1;
     uint32_t pid, kid;
     int32_t rc;
-    int event;
+    int event = 0;
 
     if (!parent) {
         return -ESRCH;
@@ -3636,11 +3694,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         rc = -EINTR;
         goto out_delay;
     }
-    mem_balance();
-    rc = fork_nproc(parent);
-    if (rc != 0) {
-        goto out_delay;
-    }
+    regions_balance();
     child = fork_build(parent, req, &rc);
     if (!child) {
         goto out_delay;
@@ -3653,7 +3707,9 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         }
     }
     if (req->cgroup_fd >= 0) {
+        bkl_enter();
         rc = cgroup_clone_into(child, req->cgroup_fd);
+        bkl_exit();
         if (rc != 0) {
             goto fail_pidfd;
         }
@@ -3662,19 +3718,6 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     if (rc != 0) {
         goto fail_pidfd;
     }
-    if (((parent->sig_pending | parent->tg->pending) & KSIG_BIT(SIGKILL)) || parent->tg->exiting ||
-        parent->tg->exec_task) {
-        rc = -EINTR;
-        goto fail_hooks;
-    }
-    rc = ns_fork_commit(child);
-    if (rc != 0) {
-        goto fail_hooks;
-    }
-    if (pf) {
-        pidfd_install(pf, pidfd, 0);
-    }
-
     fork_signals(child, parent, req->flags);
     if (req->clear_sighand) {
         fork_clear_handlers(child);
@@ -3682,17 +3725,21 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     fork_frame(child, params, req);
     kid = child->pid;
     pid = pid_seen(kid);
-    if (req->flags & CLONE_VFORK) {
-        child->vfork_waiting = 1;
-    }
-    event = ptrace_fork_attach(child, req->flags);
+    child->vfork_waiting = (req->flags & CLONE_VFORK) != 0;
     child->cpu = parent->cpu;
     child->affinity = parent->affinity;
-    child->bkl_depth = 1;
-    child->bkl_frames = 1u;
+    child->bkl_depth = 0;
+    child->bkl_frames = 0;
+    rc = fork_attach(child, parent, req->flags, &pending, &event);
+    if (rc != 0) {
+        goto fail_hooks;
+    }
+    if (pf) {
+        pidfd_install(pf, pidfd, 0);
+    }
     proc_hook_fork(parent, child, req->flags);
     sched_fork(child, parent);
-    fork_start(child, parent, &pending);
+    sched_make_ready(child);
     if (event) {
         ptrace_event(event, pid);
     }

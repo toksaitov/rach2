@@ -32,6 +32,7 @@
 #define DEQUEUE_MIGRATE  0x10 /* Linux's task_on_rq_migrating */
 
 struct fair_rq fair_rqs[NR_CPUS];
+unsigned int fair_nr_runnable;
 struct fair_hooks fair_hooks;
 
 static struct sched_entity *root_se[NR_CPUS];
@@ -1075,6 +1076,16 @@ static void set_next_buddy(struct sched_entity *se)
     }
 }
 
+/** Add `n` threads to the runnable ones of the queue `se` is on, and to
+ * every processor's together where that is a processor's own queue. */
+static void count_runnable(const struct sched_entity *se, int n)
+{
+    se->cfs_rq->h_nr_runnable += (unsigned int)n;
+    if (!se->parent) {
+        fair_nr_runnable += (unsigned int)n;
+    }
+}
+
 /** Mark a thread's entity delayed, moving it from the runnable counts to
  * the delayed ones up the hierarchy; a group entity's counts follow its
  * threads'. */
@@ -1085,10 +1096,8 @@ static void set_delayed(struct sched_entity *se)
         return;
     }
     for (; se; se = se->parent) {
-        struct cfs_rq *cfs_rq = se->cfs_rq;
-
-        cfs_rq->h_nr_runnable--;
-        cfs_rq->h_nr_delayed++;
+        count_runnable(se, -1);
+        se->cfs_rq->h_nr_delayed++;
     }
 }
 
@@ -1100,10 +1109,8 @@ static void clear_delayed(struct sched_entity *se)
         return;
     }
     for (; se; se = se->parent) {
-        struct cfs_rq *cfs_rq = se->cfs_rq;
-
-        cfs_rq->h_nr_runnable++;
-        cfs_rq->h_nr_delayed--;
+        count_runnable(se, 1);
+        se->cfs_rq->h_nr_delayed--;
     }
 }
 
@@ -1319,7 +1326,7 @@ static int dequeue_entities(struct sched_entity *se, int flags, int notify)
             break;
         }
         if (!h_nr_delayed) {
-            cfs_rq->h_nr_runnable -= h_nr_queued;
+            count_runnable(se, -(int)h_nr_queued);
         }
         cfs_rq->h_nr_queued -= h_nr_queued;
         cfs_rq->idle_h_nr_running -= idle_h_nr_running;
@@ -1351,7 +1358,7 @@ static int dequeue_entities(struct sched_entity *se, int flags, int notify)
         }
         slice = cfs_rq_min_slice(cfs_rq);
         if (!h_nr_delayed) {
-            cfs_rq->h_nr_runnable -= h_nr_queued;
+            count_runnable(se, -(int)h_nr_queued);
         }
         cfs_rq->h_nr_queued -= h_nr_queued;
         cfs_rq->idle_h_nr_running -= idle_h_nr_running;
@@ -1419,7 +1426,7 @@ static void enqueue_task_fair(struct process *p, int flags)
         }
         enqueue_entity(cfs_rq, se, flags);
         slice = cfs_rq_min_slice(cfs_rq);
-        cfs_rq->h_nr_runnable++;
+        count_runnable(se, 1);
         cfs_rq->h_nr_queued++;
         cfs_rq->idle_h_nr_running += idle_h_nr_running;
         if (cfs_rq->idle > 0) {
@@ -1437,7 +1444,7 @@ static void enqueue_task_fair(struct process *p, int flags)
             min_vruntime_cb_propagate(&se->run_node, NULL);
         }
         slice = cfs_rq_min_slice(cfs_rq);
-        cfs_rq->h_nr_runnable++;
+        count_runnable(se, 1);
         cfs_rq->h_nr_queued++;
         cfs_rq->idle_h_nr_running += idle_h_nr_running;
         if (cfs_rq->idle > 0) {
@@ -1481,6 +1488,7 @@ void fair_init(unsigned int ncpus)
 
     /* 1 + log2(cpus), Linux's SCHED_TUNABLESCALING_LOG */
     sysctl_sched_base_slice = (uint64_t)factor * FAIR_BASE_SLICE_NS;
+    fair_nr_runnable = 0;
     for (cpu = 0; cpu < NR_CPUS; cpu++) {
         struct fair_rq *rq = &fair_rqs[cpu];
 

@@ -388,15 +388,24 @@ static void namespace_ids(void)
  * real parent still wakes, and a new parent image restores SIGCHLD. */
 static void clone_notifications(void)
 {
+    uint32_t list;
+    int event;
+
     setup();
     self.ptrace = PT_TRACED;
     self.tracer = 99;
     self.ptrace_opts = 1u << PTRACE_EVENT_CLONE;
     tracee.ptrace = 0;
     tracee.tracer = 0;
-    check(ptrace_fork_attach(&tracee, 0x00800000u) == 0 && !tracee.ptrace && !tracee.tracer,
+    list = tasklist_write_lock();
+    event = ptrace_fork_attach(&tracee, 0x00800000u);
+    tasklist_write_unlock(list);
+    check(event == 0 && !tracee.ptrace && !tracee.tracer,
           "CLONE_UNTRACED prevents inherited tracing");
-    check(ptrace_fork_attach(&tracee, 0) == PTRACE_EVENT_CLONE && tracee.tracer == 99,
+    list = tasklist_write_lock();
+    event = ptrace_fork_attach(&tracee, 0);
+    tasklist_write_unlock(list);
+    check(event == PTRACE_EVENT_CLONE && tracee.tracer == 99,
           "ordinary zero-signal clone inherits requested tracing");
 
     setup();

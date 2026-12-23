@@ -230,10 +230,39 @@ int sched_wake_due_locked(process_t *p, uint64_t now);
 int sched_wake_time_locked(process_t *p, int64_t late);
 
 /** `smp_kick` each processor whose bit is set in `cpus`: the interrupts a
- * waker's `sched_wake_blocked` calls asked for, sent after its locks, as
- * Linux's `wake_up_q` wakes after the futex bucket's lock
- * (kernel/futex/waitwake.c:198-199). */
+ * waker's `sched_wake_blocked` calls asked for, sent after its locks. */
 void sched_kick_cpus(uint64_t cpus);
+
+/* Threads to wake once a lock is let go, first come first, each held by a
+ * reference and linked by its `wake_next`, as Linux's struct wake_q_head
+ * (include/linux/sched/wake_q.h). A zeroed one is empty. */
+struct wake_list {
+    process_t *first, *last;
+};
+
+/* The end of a list of wakes in `wake_next`, which tells its last thread from
+ * one that is on no list. */
+#define WAKE_LIST_END ((process_t *)1)
+
+/**
+ * Put the blocked thread `p` at the end of `l`, with a reference to it, once
+ * the caller has changed what `p` waits for: the wake, whenever
+ * `sched_wake_list` makes it, then finds the change made. A thread on another
+ * waker's list stays there alone, and that waker's wake, which is still to
+ * come, serves for both, as in Linux's wake_q_add. The caller keeps `p` until
+ * this returns and guards `l`. Interrupts may be on or off.
+ */
+void sched_wake_list_add(struct wake_list *l, process_t *p);
+
+/**
+ * Wake every thread of `l` as `sched_wake_blocked` does, the interrupts sent
+ * after each few wakes, and drop the references, as Linux's wake_up_q. A thread
+ * may meanwhile have left the wait it was listed in, and even sleep in
+ * another one, whose loop tests its condition again and sleeps on. The
+ * caller holds no spinlock and leaves the interrupts on where it can, since
+ * the list has no bound.
+ */
+void sched_wake_list(const struct wake_list *l);
 
 /**
  * Bind `p` to the processors of `mask`, of which one is started at least,
