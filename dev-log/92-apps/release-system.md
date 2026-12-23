@@ -467,7 +467,7 @@ On 2026-12-24 `run.sh` ran once in the UEFI guest, from the eleventh install's e
 
 ## The thirteenth install
 
-Task 6899 built the system of 596069cf3, the closed head of `later/thirteenth`, with the twelfth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's alone, but for one sentence of `nix/Readme.md`, which gives the system a path of its own: 433fd7458, the head below it, gives the twelfth's.
+Task 6899 built the system of 596069cf3, the closed head of `later/thirteenth`, with the twelfth install as what it replaces. The LENOVO runs it since 05:45 on 24 December 2026 (UTC+6); the record is [2026-12-24-thirteenth.md](../fixups/2026-12-24-thirteenth.md). Its changes are the kernel's alone, but for one sentence of `nix/Readme.md`, which gives the system a path of its own: 433fd7458, the head below it, gives the twelfth's.
 
 | | |
 |---|---|
@@ -479,7 +479,23 @@ No program changes. The verbs of run.sh are the seventh install's. The way back 
 
 `try` and `untry` are for a kernel alone on the thirteenth system. They use its twin, `/nix/store/vb3hcbzgxxi0j9gz2xagybj2fz4r6iyc-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths, an export of 10,941,000 bytes, 13,484 KiB and 1,084 inodes.
 
-The build was checked against the twelfth's: the tree of 98295ec1a with the four files of `krffs/` from the twelfth's own sources gives `8hd7jxv2` again. In both exports each path comes after those it names. `run.sh` has not run with these values, in the guest or on the LENOVO.
+The build was checked against the twelfth's: the tree of 98295ec1a with the four files of `krffs/` from the twelfth's own sources gives `8hd7jxv2` again. In both exports each path comes after those it names. The manager walked `run.sh` in the UEFI guest and then ran it on the LENOVO.
+
+## The fourteenth install
+
+Task 6899 built the system of 28883a4b9, the closed head of `later/fourteenth`, with the thirteenth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's and one manual page of a system call, which is not among the system's sources, so one sentence of `nix/Readme.md` gives it a path of its own: 334e56790, the head below it, gives the thirteenth's.
+
+| | |
+|---|---|
+| System | `/nix/store/khchrdbbbp4b25h8gw9kamg1bg337y9k-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `21dc1c6c0460020a67ba01a593fa44b11f09e89743569ab3e42ae5516ad4dc75`, the same from either head |
+| Store paths that `x2hpp7m5` lacks | 5: an export of 10,941,152 bytes, 13,484 KiB and 1,084 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `x2hpp7m5` with `0838f347a7b2`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-14/`.
+
+`try` and `untry` are for a kernel alone on the fourteenth system. They use its twin, `/nix/store/bwcp858l5ix00mfqi3c494ldzk8vx9p9-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths, an export of 10,941,152 bytes, 13,484 KiB and 1,084 inodes.
+
+The build was checked against the thirteenth's: the tree of 596069cf3 with the four files of `krffs/` from the twelfth's own sources gives `x2hpp7m5` again. In both exports each path comes after those it names. `run.sh` has not run with these values, in the guest or on the LENOVO.
 
 ## The lock's trial
 
