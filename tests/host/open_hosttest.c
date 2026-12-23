@@ -3625,6 +3625,31 @@ int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     return 0;
 }
 
+/* Whether a removal on the file-locked model is to wait for a file its session
+ * gave another volume, and the write's answer (`vfs_given_write`). */
+static int given_waits, given_rc;
+
+/** Whether the row has a file on another volume that the removal waits for,
+ * asked under the locks of the directory and the file. */
+int vfs_removal_waits(struct vfs_mount *mnt, void *dir, void *node, const char *name)
+{
+    (void)name;
+    if (given_waits) {
+        check(mnt == &fl_mount && fl_holds(dir) && fl_holds(node),
+              "a removal asks for the files given under both locks");
+    }
+    return given_waits;
+}
+
+/** Write the file given to the other volume, which wakes nobody and takes no
+ * lock of this one: the log has it between the locks. */
+int vfs_given_write(const struct vfs_mount *mnt)
+{
+    check(mnt == &fl_mount && given_waits, "a removal waits only when it was told to");
+    fl_note("given");
+    return given_rc;
+}
+
 /** Free the file an unlink takes the name of, as the root does. */
 int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int missing)
 {
@@ -6115,6 +6140,20 @@ static void file_locked_orders(void)
     check(unlink_named("/fl/b/w", 0, 0) == 0 && fl_nodes[FL_W].nlink == 0,
           "an unlink on a file-locked type removes the file");
     fl_row_end("M L5 L12 M unlink U12 U5 ", "an unlink locks the parent, then the file");
+
+    fl_row_begin();
+    given_waits = 1;
+    check(unlink_named("/fl/b/w", 0, 0) == 0 && fl_nodes[FL_W].nlink == 0,
+          "an unlink of a file copied to another volume removes it");
+    fl_row_end("M L5 L12 M U12 U5 given L5 L12 M unlink U12 U5 ",
+               "once the copy is written, with no lock held, and asks once");
+
+    fl_row_begin();
+    given_rc = -EIO;
+    check(unlink_named("/fl/b/w", 0, 0) == -EIO && fl_nodes[FL_W].nlink == 1,
+          "an unlink whose copy cannot be written leaves the file");
+    fl_row_end("M L5 L12 M U12 U5 given ", "and takes no lock again");
+    given_waits = given_rc = 0;
 
     fl_row_begin();
     check(do_rmdir("/fl/b/d", 0, 0) == 0 && fl_nodes[FL_D].nlink == 0,

@@ -496,6 +496,67 @@ static void newname_ahead_row(void)
     newname_judge(newname_ahead, "no state has the later name without the earlier file");
 }
 
+/** Whether the file given to the volume is there, whole. */
+static int newname_there(void)
+{
+    return newname_is("/b/y", 0);
+}
+
+/**
+ * A file copied from another volume, whose removal there asks for the `give`
+ * of this one first. The close tells the VFS of it (`vfs_given`); `give`
+ * writes the file, its name and its directory's, and flushes the disk, so
+ * that a power cut right after it leaves the file whole; and a removal takes
+ * bytes from the medium (`removal_takes`) once the file is there, and none
+ * before, nor from an empty file.
+ */
+static void newname_given_row(void)
+{
+    unsigned char *kept = 0;
+    void *b = 0, *f = 0, *e = 0, *h = 0;
+    int k, rc, told, before = 1, after = 0, empty = 1, covered = 0;
+
+    if (flush_row_mount() && newname_capture()) {
+        b = newname_dir(mnt.root, "b", "/b");
+        told = given_told;
+        f = b ? make_file(b, "y", &rc) : 0;
+        rc = f ? OPS->open(&mnt, f, 1, &h) : -EINVAL;
+        if (rc == 0) {
+            rc = OPS->write(&mnt, h, newname_data(0), 4096, 0) == 4096 ? 0 : -EIO;
+            OPS->release(&mnt, h);
+        }
+        check(rc == 0 && given_told > told, "a file written and closed is told as given");
+        e = b ? make_file(b, "e", &rc) : 0;
+        if (f && e) {
+            before = OPS->removal_takes(&mnt, b, f);
+            check(OPS->give(&mnt) == 0, "and written for a removal on another volume");
+            covered = flush_n > 0 ? flush_log[flush_n - 1] : 0;
+            after = OPS->removal_takes(&mnt, b, f);
+            empty = OPS->removal_takes(&mnt, b, e);
+        }
+        check(!before && after && !empty,
+              "its own removal takes bytes from the medium once it is there");
+        kept = newname_before;
+        newname_before = 0;
+        for (k = 0; kept && k < covered; k++) {
+            newname_put(kept, k);
+        }
+        wlog_capture = 0;
+        if (f) {
+            OPS->put(&mnt, f);
+        }
+        if (e) {
+            OPS->put(&mnt, e);
+        }
+        newname_put_dir(b);
+    }
+    flush_row_end();
+    check(kept && covered > 0 && newname_state_ok(kept, newname_there),
+          "and a power cut after that write leaves the file whole");
+    free(kept);
+    wlog_reset();
+}
+
 /** The rows of the removal of names the device has never had, and of what
  * goes before the removal of one it has. */
 static void newname_rows(void)
@@ -509,6 +570,7 @@ static void newname_rows(void)
     newname_copied_row(1, 0);
     newname_copied_row(0, 1);
     newname_ahead_row();
+    newname_given_row();
 }
 
 #endif

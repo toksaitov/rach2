@@ -1,4 +1,4 @@
-.Dd November 19, 2026
+.Dd December 24, 2026
 .Dt LINK 2
 .Os
 .Sh NAME
@@ -173,6 +173,13 @@ since the attachment holds no descriptor there to keep the file.
 On every other file system the file loses its name and the loop device
 keeps it until the detach, as on Linux.
 .Pp
+The removal of the last name of a file with bytes waits until the files
+that programs of the caller's session put on other ext2 volumes, by a
+name or a close after a write, are on the disk.
+So a file moved to another volume, by a copy and a removal, is on one of
+the two after a loss of power.
+Linux keeps no such order.
+.Pp
 .Fn unlinkat
 resolves a relative
 .Fa path
@@ -302,6 +309,10 @@ was given a path whose last component is
 or the file system cannot supply required attributes.
 .It Bq Er EIO
 File system metadata could not be read or written, or the device was removed.
+An
+.Fn unlink
+also returns it once when a file that the session put on another volume
+could not be written there, and the name stays.
 .It Bq Er EISDIR
 .Fn unlink
 selected the root or a directory on the KRFFS boot root, a mounted KRFFS
