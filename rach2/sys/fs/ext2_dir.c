@@ -1019,35 +1019,107 @@ static int file_path_hinted(struct vfs_mount *mnt, const struct ext2_node *n, ch
     return 0;
 }
 
+/* The longest path a directory's node keeps, with its zero. */
+#define PATH_KEPT  512u
+/* Whose kept path a walk ended at (`dir_path_walk`). */
+#define PATH_ABOVE 1
+#define PATH_OWN   2
+
+/* A walk from a directory to the root for its path (`dir_path_walk`). */
+struct path_walk {
+    uint64_t moves; /* the count of the directories' moves when it began */
+    uint32_t epoch; /* the check's epoch then */
+    int kept;       /* whether a kept path may end it; after it, whose did, or 0 */
+    char *buf;      /* the path of the part walked, `len` bytes and a zero */
+    uint32_t cap, len;
+};
+
+/** The renames of directories begun and ended on the mount. */
+static uint64_t dir_moves(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    uint64_t moves = em->dir_moves;
+
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return moves;
+}
+
+/** Count the beginning or the end of a rename of a directory, whose locks
+ * the caller holds, so that no path kept before either is used after it. */
+static void dir_moved(struct ext2_mount *em)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+
+    em->dir_moves++;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
+/** Put the path that directory `d` keeps in front of what the walk `w` has,
+ * when it was found at the walk's count of moves and epoch: 1, or 0 when `d`
+ * keeps none or has lost its name, or the whole would pass `w->cap`. */
+static int path_recall(struct ext2_node *d, struct path_walk *w)
+{
+    int kept;
+
+    ext2_node_lock(d);
+    kept = d->path && d->path_moves == w->moves && d->path_epoch == w->epoch && !d->unlinked;
+    if (kept) {
+        uint32_t front = (uint32_t)k_strlen(d->path);
+
+        kept = w->len + front < w->cap;
+        if (kept) {
+            k_memmove(w->buf + front, w->buf, w->len + 1);
+            k_memcpy(w->buf, d->path, front);
+            w->len += front;
+        }
+    }
+    ext2_node_unlock(d);
+    return kept;
+}
+
+/** Have directory `d` keep the path that the walk `w` found for it; nothing
+ * for one that PATH_KEPT does not hold, or when the heap has no room. */
+static void path_keep(struct ext2_node *d, const struct path_walk *w)
+{
+    char *path = w->len < PATH_KEPT ? kmalloc(w->len + 1) : 0;
+
+    if (!path) {
+        return;
+    }
+    k_memcpy(path, w->buf, w->len + 1);
+    ext2_node_lock(d);
+    kfree(d->path);
+    d->path = path;
+    d->path_moves = w->moves;
+    d->path_epoch = w->epoch;
+    ext2_node_unlock(d);
+}
+
 /**
- * The `path` of `vfs_ops`: a regular file is found in the directory that
- * last named it, and otherwise by the bounded directory walk above. A
- * directory finds the parent by its `..` entry and the name by the parent's
- * entry that names the child's inode, up to the root, with one directory's
- * lock held at a time and each node on the way held. 0; -ENAMETOOLONG past
- * `cap` or PATH_DEPTH levels; -ENOENT without a live name; -ENOMEM for the
- * walk's stack; or the directory reader's error.
+ * The path of directory `n` for `ext2_path`, by its `..` entry and the
+ * parent's entry that names it, up to the root, or, when `w->kept` is set, up
+ * to the first directory whose kept path holds for `w`. `w->kept` then says
+ * whose it was: 0, PATH_ABOVE or, for `n` itself, PATH_OWN. 0 with the path
+ * in `w`, empty for the root, or as `ext2_path`.
  */
-int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+static int dir_path_walk(struct vfs_mount *mnt, struct ext2_node *n, struct path_walk *w)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
-    struct ext2_node *n = node;
     struct ext2_node *cur = n;
-    uint32_t len = 0;
+    int recall = w->kept;
     int depth, rc = 0;
 
-    if ((n->mode & S_IFMT_) != S_IFDIR_) {
-        if (!n->nlink) {
-            return -ENOENT;
-        }
-        rc = file_path_hinted(mnt, n, buf, cap);
-        return rc == -ENOENT ? ext2_file_path(em, n->ino, buf, cap) : rc;
-    }
-    buf[0] = '\0';
+    w->kept = 0;
+    w->len = 0;
+    w->buf[0] = '\0';
     for (depth = 0; cur->ino != EXT2_ROOT_INO && depth < PATH_DEPTH; depth++) {
         struct ext2_node *parent = 0;
         struct ext2_scan sc;
 
+        if (recall && path_recall(cur, w)) {
+            w->kept = cur == n ? PATH_OWN : PATH_ABOVE;
+            break;
+        }
         rc = dir_parent(em, cur, &parent);
         if (rc == 0) {
             ext2_node_lock(parent);
@@ -1063,29 +1135,72 @@ int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
             break;
         }
         rc = 0;
-        if (len + sc.name_len + 1 >= cap) {
+        if (w->len + sc.name_len + 1 >= w->cap) {
             rc = -ENAMETOOLONG;
             break;
         }
-        k_memmove(buf + sc.name_len + 1, buf, len + 1);
-        buf[0] = '/';
-        k_memcpy(buf + 1, sc.name, sc.name_len);
-        len += sc.name_len + 1;
+        k_memmove(w->buf + sc.name_len + 1, w->buf, w->len + 1);
+        w->buf[0] = '/';
+        k_memcpy(w->buf + 1, sc.name, sc.name_len);
+        w->len += sc.name_len + 1;
     }
     if (cur && cur != n) {
         ext2_put(mnt, cur);
     }
-    if (rc != 0) {
-        return rc;
+    return rc == 0 && depth == PATH_DEPTH ? -ENAMETOOLONG : rc;
+}
+
+/**
+ * The `path` of `vfs_ops`: a regular file is found in the directory that
+ * last named it, and otherwise by the bounded directory walk above. A
+ * directory finds the parent by its `..` entry and the name by the parent's
+ * entry that names the child's inode, up to the root, with one directory's
+ * lock held at a time and each node on the way held (`dir_path_walk`).
+ *
+ * Every call that names a file by a directory's descriptor asks for that
+ * directory's path, so the directory keeps the answer, and a walk stops at
+ * the first directory on its way that has one. Only a rename of a directory
+ * changes the path of a live one, and each counts its beginning and its end
+ * (`dir_moved`): a path is kept only when the count stood still during its
+ * walk, and used only while the count is the same. A walk that used one while
+ * the count moved is made again without, since the names it read below could
+ * be newer than those above. 0; -ENAMETOOLONG past `cap` or PATH_DEPTH
+ * levels; -ENOENT without a live name; -ENOMEM for the walk's stack; or the
+ * directory reader's error.
+ */
+int ext2_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    struct ext2_node *n = node;
+    struct path_walk w;
+    int rc;
+
+    if ((n->mode & S_IFMT_) != S_IFDIR_) {
+        if (!n->nlink) {
+            return -ENOENT;
+        }
+        rc = file_path_hinted(mnt, n, buf, cap);
+        return rc == -ENOENT ? ext2_file_path(em, n->ino, buf, cap) : rc;
     }
-    if (depth == PATH_DEPTH) {
-        return -ENAMETOOLONG;
+    w.moves = dir_moves(em);
+    w.epoch = em->dir_check_epoch;
+    w.kept = !(w.epoch & 1u);
+    w.buf = buf;
+    w.cap = cap;
+    rc = dir_path_walk(mnt, n, &w);
+    if (w.moves != dir_moves(em) || w.epoch != em->dir_check_epoch) {
+        if (w.kept) {
+            w.kept = 0;
+            rc = dir_path_walk(mnt, n, &w);
+        }
+    } else if (rc == 0 && w.len != 0 && w.kept != PATH_OWN && !(w.epoch & 1u)) {
+        path_keep(n, &w);
     }
-    if (len == 0) {
+    if (rc == 0 && w.len == 0) {
         buf[0] = '/';
         buf[1] = '\0';
     }
-    return 0;
+    return rc;
 }
 
 /* ---- directories, written ---- */
@@ -3388,7 +3503,9 @@ int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *
             }
         }
         if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
+            dir_moved(em);
             rc = rename_dir(&names, n, victim, &nsc, nat, nprev);
+            dir_moved(em);
         } else if (rc == 0) {
             rc = rename_file(&names, n, victim, &nsc, nat);
             if (rc == 0) {

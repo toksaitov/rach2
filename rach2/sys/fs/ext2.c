@@ -261,6 +261,7 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
     }
     em->node_count--;
     kfree(n->dir_hints);
+    kfree(n->path);
     kfree(n);
     em->nodes_gone++;
     wq_wake_all(&em->node_wq);

@@ -253,6 +253,13 @@ struct ext2_node {
     struct ext2_dir_hint *dir_hints; /* block summaries, under the directory lock */
     uint32_t dir_hints_count;
     uint32_t dir_hints_epoch; /* the volume check's epoch when the summaries were read */
+    /* A directory's path from the volume's root, from the heap, or NULL, as
+     * its last walk to the root found it: true while the mount's `dir_moves`
+     * and the check's epoch are what they were then (ext2_dir.c,
+     * `path_recall`). Under the node lock. */
+    char *path;
+    uint64_t path_moves;
+    uint32_t path_epoch;
     /* The inode of the directory that a file's last lookup, creation, link
      * or rename named it in, or 0: where `ext2_path` looks first for the
      * file's name, which it checks, before it walks the volume. One word,
@@ -622,6 +629,9 @@ struct ext2_mount {
     uint32_t newdir_count, newdir_sweep;
     uint64_t linked_at;
     struct spinlock newdir_lock;
+    /* The renames of directories begun and ended, under `newdir_lock`: a path
+     * a node keeps holds while no such rename has begun or ended since. */
+    uint64_t dir_moves;
 };
 
 /* ---- bytes off the volume, through the cache ---- */
