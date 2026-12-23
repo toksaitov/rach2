@@ -2169,6 +2169,66 @@ typedef char
                                                                                               : -1];
 
 /**
+ * Whether the overcommit policy takes the charges of the new image in `s`,
+ * which its regions have made: the committed memory must fit once the
+ * caller's image goes, whose charges go with it unless another process
+ * shares the address space, as Linux's exec drops the old mm before it maps
+ * the new image's segments (exec_mmap). 0, or -ENOMEM.
+ */
+static int exec_commit_check(const struct exec_state *s)
+{
+    const struct mm *old = current_proc->mm;
+    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
+
+    return commit_check(&s->mm->vm, 0, -leaving);
+}
+
+/**
+ * Give the new image's address space its regions, those of the image and its
+ * dynamic linker, the vDSO's and the stack's, write the stack as `aux` and the
+ * 16 random bytes `random16` have it, and map it. The caller holds the space's
+ * regions' lock to write and not the big lock: the space is the call's alone
+ * but for reclaim, which reaches a page of it by the reverse map and tries that
+ * lock first. 0, or -ENOMEM.
+ */
+static int32_t exec_space(struct exec_state *s, struct uimage_aux *aux, const uint8_t random16[16])
+{
+    uintptr_t bottom = uimage_bottom(&s->args);
+    uintptr_t vdso_at = s->mmap_base + PAGE_SIZE;
+    unsigned long limit = current_proc->rlim[RLIM_STACK].cur;
+    uintptr_t window, base;
+    int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
+    intptr_t ehdr = 0;
+
+    if (s->secure && limit > RLIM_STACK_DEFAULT) {
+        limit = RLIM_STACK_DEFAULT;
+    }
+    window = exec_stack_span(s->stack_top, s->mmap_base, bottom, limit, &base);
+    if (elf_setup_vmas(&s->mm->vm, &s->img, s->img.image_end + s->heap_shift,
+                       s->stack_top - PAGE_SIZE, window, s->mmap_base) != 0 ||
+        (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
+        (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
+        (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
+        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur) {
+        return -ENOMEM;
+    }
+    aux->sysinfo_ehdr = (uintptr_t)ehdr;
+    aux->hwcap = arch_hwcap();
+#if ELF_IA32
+    if (s->compat) {
+        aux->sysinfo = ehdr != 0 ? vdso32_vsyscall_at((uintptr_t)ehdr) : 0;
+    }
+#endif
+    s->mm->compat = (uint32_t)s->compat;
+    s->mm->vdso = (uintptr_t)ehdr;
+    if (uimage_write(&s->args, s->argc, s->envc, &s->img, random16, aux) != 0 ||
+        uimage_map(&s->args, s->mm->dir) != 0) {
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/**
  * Build the new image in `s`'s address space of its own while the caller's
  * still runs, as Linux's `load_elf_binary` builds one, in the layout
  * `exec_layout` chose for the program whose layout `exec_classify` read: the
@@ -2188,33 +2248,12 @@ typedef char
  * every failure is an error execve returns. 0, -ENOEXEC, -ENOMEM, -EIO, or an
  * error of `exec_interp` or of a mount's read.
  */
-/**
- * Whether the overcommit policy takes the charges of the new image in `s`,
- * which its regions have made: the committed memory must fit once the
- * caller's image goes, whose charges go with it unless another process
- * shares the address space, as Linux's exec drops the old mm before it maps
- * the new image's segments (exec_mmap). 0, or -ENOMEM.
- */
-static int exec_commit_check(const struct exec_state *s)
-{
-    const struct mm *old = current_proc->mm;
-    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
-
-    return commit_check(&s->mm->vm, 0, -leaving);
-}
-
 static int32_t exec_build(struct exec_state *s)
 {
     struct uimage_aux aux;
     uintptr_t bias = 0;
-    uintptr_t bottom = uimage_bottom(&s->args);
-    uintptr_t vdso_at = s->mmap_base + PAGE_SIZE;
-    unsigned long limit = current_proc->rlim[RLIM_STACK].cur;
-    uintptr_t window, base;
     uintptr_t dyn_floor = ELF_ET_DYN_BASE;
-    int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
     uint8_t random16[16];
-    intptr_t ehdr = 0;
     int depth;
     int32_t rc;
 
@@ -2242,27 +2281,6 @@ static int32_t exec_build(struct exec_state *s)
             return rc;
         }
     }
-    if (s->secure && limit > RLIM_STACK_DEFAULT) {
-        limit = RLIM_STACK_DEFAULT;
-    }
-    window = exec_stack_span(s->stack_top, s->mmap_base, bottom, limit, &base);
-    if (elf_setup_vmas(&s->mm->vm, &s->img, s->img.image_end + s->heap_shift,
-                       s->stack_top - PAGE_SIZE, window, s->mmap_base) != 0 ||
-        (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
-        (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
-        (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
-        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur || exec_commit_check(s) != 0) {
-        return -ENOMEM;
-    }
-    aux.sysinfo_ehdr = (uintptr_t)ehdr;
-    aux.hwcap = arch_hwcap();
-#if ELF_IA32
-    if (s->compat) {
-        aux.sysinfo = ehdr != 0 ? vdso32_vsyscall_at((uintptr_t)ehdr) : 0;
-    }
-#endif
-    s->mm->compat = (uint32_t)s->compat;
-    s->mm->vdso = (uintptr_t)ehdr;
     aux.uid = current_proc->cred->ruid;
     aux.euid = s->cred->euid;
     aux.gid = current_proc->cred->rgid;
@@ -2270,9 +2288,11 @@ static int32_t exec_build(struct exec_state *s)
     aux.secure = s->secure;
     krandom_bytes(random16, 16);
     depth = bkl_pause();
-    rc = uimage_write(&s->args, s->argc, s->envc, &s->img, random16, &aux);
+    mmap_write_lock(s->mm);
+    rc = exec_space(s, &aux, random16);
+    mmap_unlock(s->mm);
     bkl_resume(depth);
-    if (rc != 0 || uimage_map(&s->args, s->mm->dir) != 0) {
+    if (rc != 0 || exec_commit_check(s) != 0) {
         return -ENOMEM;
     }
     s->mm->arg_start = s->args.arg_start;
@@ -2746,11 +2766,11 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
  * returns to the caller with its image and its descriptor table intact. The
- * strings are copied and the new stack is written without the big lock
- * (`bkl_pause`), since its frames are the workspace's alone until they are
- * mapped. The vectors are of the caller's ABI, 4-byte pointers for an i386 call
- * (`exec_vec_get`). Returns 0 once the image is committed, with the return
- * frame at the new image's entry, or a negative errno.
+ * strings are copied and the new address space gets its regions and its stack
+ * without the big lock (`bkl_pause`), since both are the call's alone
+ * (`exec_space`). The vectors are of the caller's ABI, 4-byte pointers for an
+ * i386 call (`exec_vec_get`). Returns 0 once the image is committed, with the
+ * return frame at the new image's entry, or a negative errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
