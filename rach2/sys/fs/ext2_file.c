@@ -1677,16 +1677,67 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
 }
 
 /**
+ * Write what directory `n` left dirty, with no lock held, and flush the disk's
+ * cache: its blocks of entries, each after the inodes its new names wait for
+ * (`bcache_sync_block`), then its inode with the bits of those blocks
+ * (`bcache_sync_slot`), and the names on its path (`ext2_path_sync`), as
+ * Linux's `generic_buffers_fsync` writes the buffers and the inode of a
+ * directory as of a file. An entry's inode goes as it was when the entry was
+ * made, so a file's data has reached the disk only when the file was synced.
+ *
+ * No block of a directory is tagged as its inode's, so the blocks are found by
+ * the inode's pointers, read under the directory's lock. A directory with
+ * pointer blocks, one of more than EXT2_NDIR blocks, writes the whole device,
+ * and so does a path with a name not known. A block that another call writes
+ * is waited for. 0, or -errno.
+ */
+static int dir_write_out(struct vfs_mount *mnt, struct ext2_node *n)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    uint64_t table = ext2_inode_offset(em, n->ino) >> BCACHE_BLOCK_SHIFT;
+    uint32_t block[EXT2_NDIR];
+    uint32_t i;
+    int rc = 0, whole;
+
+    ext2_dir_share(n);
+    whole = n->size > (uint64_t)EXT2_NDIR * em->block_size;
+    k_memcpy(block, n->block, sizeof(block));
+    ext2_dir_unshare(n);
+    for (i = 0; rc == 0 && !whole && i < EXT2_NDIR; i++) {
+        if (block[i] != 0) {
+            rc = bcache_sync_block(em->dev,
+                                   (uint64_t)block[i] * em->block_size >> BCACHE_BLOCK_SHIFT);
+        }
+    }
+    if (rc == 0 && !whole) {
+        rc = bcache_sync_slot(em->dev, table, n->ino);
+        if (rc == 1) {
+            rc = bcache_sync_block(em->dev, table);
+        }
+    }
+    if (rc == 0 && !whole) {
+        rc = ext2_path_sync(em, n, &whole);
+    }
+    if (rc == 0 && whole) {
+        return ext2_em_write_out(mnt);
+    }
+    if (rc == 0) {
+        rc = block_flush(em->dev);
+    }
+    return rc != 0 ? ext2_writeback_error(em, rc) : 0;
+}
+
+/**
  * The body of `fsync` and `fdatasync`: the batch drained under `em->batch`,
  * the node stored when it has its mark (`ext2_node_write_marked`), as
  * Linux's `generic_buffers_fsync` writes a dirty inode
  * (`sync_inode_metadata`, fs/buffer.c:607), its failure returned as it
  * stands, since it was reported where it arose or is a device's, then a
- * regular file's blocks written as `node_write_out` says,
- * `data_only` for `fdatasync`. Any other file, a mount that is not
- * writable, and the sync of a whole mount (a NULL `handle`) write the
- * device's dirty buffers instead (`ext2_em_write_out`): a directory's entries
- * are not tagged as its own. A failure is recorded as the batch's error
+ * regular file's blocks written as `node_write_out` says, `data_only` for
+ * `fdatasync`, or a directory's (`dir_write_out`). Any other file, a mount
+ * that is not writable, and the sync of a whole mount (a NULL `handle`) write
+ * the device's dirty buffers instead (`ext2_em_write_out`). A failure is
+ * recorded as the batch's error
  * and returned, and an EIO of a file's fsync is also reported to the mount's
  * policy (`ext2_mark_error`), so that errors=panic stops the kernel, as Linux's
  * `ext2_fsync` reports one to `ext2_error` (fs/ext2/file.c:161); a failure
@@ -1712,10 +1763,12 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
         rc = ext2_writeback_error(em, rc);
     } else if (n && ext2_writes(em) && (rc = ext2_node_write_marked(em, n)) != 0) {
         return rc;
-    } else if (!n || (n->mode & S_IFMT_) != S_IFREG_ || !ext2_admits(em)) {
-        rc = ext2_em_write_out(mnt);
-    } else {
+    } else if (n && (n->mode & S_IFMT_) == S_IFREG_ && ext2_admits(em)) {
         rc = node_write_out(mnt, n, data_only);
+    } else if (n && (n->mode & S_IFMT_) == S_IFDIR_ && ext2_admits(em)) {
+        rc = dir_write_out(mnt, n);
+    } else {
+        rc = ext2_em_write_out(mnt);
     }
     if (rc == -EIO && n) {
         klog(KLOG_WARN, "ext2", "fsync: a write of the device failed");

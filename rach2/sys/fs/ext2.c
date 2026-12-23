@@ -310,9 +310,10 @@ static void node_memory_free(struct rcu_head *head)
 }
 
 /** Whether node `n` has a list of shared blocks that a later `fsync` needs:
- * a regular file's. The `fsync` of any other file writes the whole device, no
- * block but a regular file's is tagged as its inode's (`table_names`), and
- * the name of a new directory has a record of its own (`ext2_path_sync`). */
+ * a regular file's. A directory's finds its blocks by its pointers and those
+ * they wait for in the cache (`dir_write_out`), and its name by a record of
+ * its own (`ext2_path_sync`), and any other's writes the whole device. No
+ * block but a regular file's is tagged as its inode's (`table_names`). */
 static int node_list_needed(const struct ext2_node *n)
 {
     return (n->mode & S_IFMT_) == S_IFREG_ && (n->nshared || n->shared_over || n->unlisted);

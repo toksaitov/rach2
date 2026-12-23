@@ -1960,7 +1960,8 @@ static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
 /**
  * Write the names of the directories on the path of file `n` that the medium
  * may lack, for the file's `fsync`, which has written the file's own name and
- * flushes the disk after: a file synced in a directory just made is then found
+ * flushes the disk after, or of directory `n`, its own name among them, for
+ * its: a file synced in a directory just made is then found
  * by its path after a stop, as with Linux's ext4 driver on a volume without a
  * journal, whose `ext4_sync_parent` writes each parent made since
  * (fs/ext4/fsync.c:46 in Linux 6.18.67). Each name goes after the inode it
@@ -1976,13 +1977,14 @@ static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
  */
 int ext2_path_sync(struct ext2_mount *em, const struct ext2_node *n, int *whole)
 {
-    uint32_t ino = *(const volatile uint32_t *)&n->parent_hint, blk;
+    int dir = (n->mode & S_IFMT_) == S_IFDIR_;
+    uint32_t ino = dir ? n->ino : *(const volatile uint32_t *)&n->parent_hint, blk;
     int depth, rc = 0;
 
     if (n->unlinked) {
         return 0;
     }
-    if (ino == 0 || *(const volatile int *)&n->parent_unsure) {
+    if (ino == 0 || (!dir && *(const volatile int *)&n->parent_unsure)) {
         newdirs_sweep(em, 0);
         *whole |= em->newdir_count != 0;
         return 0;
