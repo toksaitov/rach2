@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""seat.py: one login of the account startbench at the login window.
+"""seat.py: a refused login and a good one of the account startbench at the
+login window.
 
 Usage: seat.py
 
-Gives the account a password made for this run, types its name and the
+Gives the account a password made for this run, types its name and another
 password at the window as a person does, with the machine's keyboard and a
-pointer of its own, and waits for the desktop on seat0. It prints the seconds
+pointer of its own, and waits until PAM has written that it refused it, with
+no session begun. Then it types the right one and waits for the desktop on
+seat0. It prints the seconds
 from Enter to the loaded panel, keeps a picture of the desktop, out/seat.png,
 and logs the account out, after which the login window must be back.
 
@@ -18,6 +21,7 @@ again. Runs as root on Rach2 and exits 0 when all is as it should be.
 import glob
 import os
 import pwd
+import re
 import secrets
 import signal
 import struct
@@ -58,10 +62,8 @@ def window():
     return front() == KEEPER.pw_name and glob.glob("/run/user/%d/rach2-shown.*" % KEEPER.pw_uid)
 
 
-def log_in():
-    """Type the name and the password, and take a picture of the desktop."""
-    password = secrets.token_hex(8)
-    subprocess.run(["chpasswd"], input="%s:%s\n" % (start.USER, password), text=True, check=True)
+def enter(password):
+    """Type the name and `password` and press Enter; returns the time of it."""
     keys = dict(zoom.KEYS, **DIGITS)
     device = zoom.keyboard()
     desk = zoom.Desktop({"XDG_RUNTIME_DIR": "/run/user/%d" % KEEPER.pw_uid, "WAYLAND_DISPLAY": "wayland-0"})
@@ -73,6 +75,32 @@ def log_in():
         zoom.press(device, [keys[c] for c in words])
     began = time.monotonic()
     zoom.press(device, [zoom.KEY_ENTER])
+    return began
+
+
+def refused():
+    """Type a password that is not the account's, and see it refused."""
+    cursor = login.sh("journalctl", "-b", "-q", "-n", "1", "-o", "cat", "--show-cursor").split("-- cursor: ")[-1].strip()
+
+    def said():
+        """PAM's line on the account since then."""
+        lines = login.sh("journalctl", "-b", "-q", "-o", "cat", "--after-cursor", cursor)
+        return re.search(r"authentication failure;.*\buser=%s\b" % start.USER, lines)
+
+    began = enter(secrets.token_hex(8))
+    until("refusal by PAM", 15, said)
+    print("seat: a wrong password is refused %.1f s after Enter" % (time.monotonic() - began))
+    time.sleep(4)  # PAM's delay after a failure, and the window's answer
+    if front() != KEEPER.pw_name or login.sh("loginctl", "list-sessions", "--no-legend").find(start.USER) >= 0:
+        sys.exit("seat: a session began on a wrong password")
+
+
+def log_in():
+    """Try a wrong password, log in, and take a picture of the desktop."""
+    password = secrets.token_hex(8)
+    subprocess.run(["chpasswd"], input="%s:%s\n" % (start.USER, password), text=True, check=True)
+    refused()
+    began = enter(password)
     until("session of the account on the seat", 30, lambda: front() == start.USER)
     until("panel", 30, lambda: glob.glob("/run/user/%d/rach2-shown.*" % start.UID))
     print("seat: the panel has loaded %.1f s after Enter" % (time.monotonic() - began))
