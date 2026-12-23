@@ -405,6 +405,14 @@ uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *bloc
     return 0;
 }
 
+/** Return 0 with nothing written: `bcache_entry_pending` finds no name. */
+int bcache_sync_entries(block_device_t *dev, uint64_t upto)
+{
+    (void)dev;
+    (void)upto;
+    return 0;
+}
+
 /** No row reads a file into page frames, which `read_frames` alone does. */
 int block_read_frames(block_device_t *dev, uint64_t lba, uint32_t count, const uintptr_t *frames)
 {

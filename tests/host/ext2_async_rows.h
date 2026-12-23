@@ -675,7 +675,9 @@ static int async_block_names(const unsigned char *d, const char *name)
  * lowers the file's count must reach the device after the root's block
  * without the old name with a flush between, though the removal went dirty
  * after the first order on that block, or a loss of power leaves the old
- * name over a count of one.
+ * name over a count of one. The raised count goes before the new name in
+ * the same way. A write of the table block in part for the new directory
+ * may go before both, with the file's count as the device had it.
  */
 static void async_rename_newdir_row(void)
 {
@@ -683,7 +685,7 @@ static void async_rename_newdir_row(void)
     uint64_t root = 0, table = 0;
     uint32_t slot = 0;
     void *f, *d = 0;
-    int i, rc, err, gone = -1, lowered = -1, flushed = 0;
+    int i, rc, err, raised = -1, added = -1, gone = -1, lowered = -1, before = 0, flushed = 0;
 
     if (!flush_row_mount()) {
         flush_row_end();
@@ -707,22 +709,34 @@ static void async_rename_newdir_row(void)
     for (i = 0; i < wlog_n; i++) {
         const unsigned char *r = async_write_block(i, root);
         const unsigned char *t = async_write_block(i, table);
+        const unsigned char *n = async_write_block(i, wlog_lba[i] / 8);
+        int count = t ? t[slot + 26] | t[slot + 27] << 8 : 0;
 
+        if (raised < 0 && count == 2) {
+            raised = i;
+        }
+        if (added < 0 && n && !r && async_block_names(n, "moved")) {
+            added = i;
+        }
         if (gone < 0 && r && async_block_names(r, "fresh") && !async_block_names(r, "moved")) {
             gone = i;
         }
-        if (lowered < 0 && t && (t[slot + 26] | t[slot + 27] << 8) == 1) {
+        if (lowered < 0 && raised >= 0 && count == 1) {
             lowered = i;
         }
     }
     for (i = 0; i < flush_n; i++) {
+        before = before || (raised < flush_log[i] && flush_log[i] <= added);
         flushed = flushed || (gone < flush_log[i] && flush_log[i] <= lowered);
     }
-    if (gone < 0 || lowered < 0 || !flushed) {
-        printf("  the root's block without the old name at write %d, the lowered count at %d, "
-               "%d flushes\n",
-               gone, lowered, flush_n);
+    if (raised < 0 || added < 0 || gone < 0 || lowered < 0 || !before || !flushed) {
+        printf("  the raised count at write %d, the new name at %d, the root's block without the "
+               "old name at %d, the lowered count at %d, %d flushes\n",
+               raised, added, gone, lowered, flush_n);
     }
+    check(raised >= 0 && added > raised && before && gone > added,
+          "the raised count reaches the device before the new name, with a flush between, and the "
+          "removal after it");
     check(gone >= 0 && lowered > gone && flushed && !wlog_overflow,
           "the lowered count reaches the device after the removal, with a flush between");
     wlog_capture = 0;
@@ -807,11 +821,112 @@ static void async_unlink_pair_row(void)
     flush_row_end();
 }
 
+/* The files `async_settle_flush_row` gives new names, and the pairs of
+ * directories they are in and get them in. */
+#define ASYNC_SETTLE       600
+#define ASYNC_SETTLE_PAIRS 30
+
+/** Give file `i` of `from` a name in `to` as well with `links`, or else in
+ * its place. 0, or -errno. */
+static int async_settle_name(void *from, void *to, int i, int links)
+{
+    char name[40];
+    void *n = 0;
+    int rc;
+
+    snprintf(name, sizeof name, "f%d", i);
+    if (!links) {
+        return OPS->rename(&mnt, from, name, to, name);
+    }
+    rc = OPS->lookup(&mnt, from, name, &n);
+    rc = rc ? rc : OPS->link(&mnt, to, name, n);
+    if (n) {
+        OPS->put(&mnt, n);
+    }
+    return rc;
+}
+
+/** Make directory `name` in the root and store a hold on it in `*d`. 0, or
+ * -errno with NULL there. */
+static int async_settle_dir(const char *name, void **d)
+{
+    int rc = OPS->mkdir(&mnt, mnt.root, name, 0755);
+
+    *d = 0;
+    return rc ? rc : OPS->lookup(&mnt, mnt.root, name, d);
+}
+
+/**
+ * The flushes of a removal behind ASYNC_SETTLE new names in the cache: files
+ * on the medium, in turn of ASYNC_SETTLE_PAIRS directories, are each moved to
+ * the directory's pair, or with `links` given a second name there, with no
+ * flush. Then the new name of the last of the moved, or the old name of the
+ * last of the linked, is removed, which puts the names of them all on the
+ * medium first (`ext2_moved_settle`, `links_commit`): a flush after the table
+ * blocks with the raised counts, one after the new names and, for the moved,
+ * one after the removals of the old. The blocks go together
+ * (`bcache_sync_entries`), where one after another each pair costs those
+ * flushes for itself. The flushes are printed, as `ext2-flush: result:`.
+ */
+static void async_settle_flush_row(int links)
+{
+    void *from[ASYNC_SETTLE_PAIRS], *to[ASYNC_SETTLE_PAIRS], *n;
+    char name[40];
+    int i, last = (ASYNC_SETTLE - 1) % ASYNC_SETTLE_PAIRS, rc = -EIO, sent = 0;
+
+    memset(from, 0, sizeof from);
+    memset(to, 0, sizeof to);
+    if (flush_row_mount()) {
+        for (rc = i = 0; rc == 0 && i < ASYNC_SETTLE_PAIRS; i++) {
+            snprintf(name, sizeof name, "from%d", i);
+            rc = async_settle_dir(name, &from[i]);
+            snprintf(name, sizeof name, "to%d", i);
+            rc = rc ? rc : async_settle_dir(name, &to[i]);
+        }
+        for (i = 0; rc == 0 && i < ASYNC_SETTLE; i++) {
+            snprintf(name, sizeof name, "f%d", i);
+            n = make_file(from[i % ASYNC_SETTLE_PAIRS], name, &rc);
+            if (n) {
+                OPS->put(&mnt, n);
+            }
+        }
+        rc = rc ? rc : OPS->sync(&mnt);
+        check(rc == 0, "600 files of 30 directories and 30 empty ones are on the medium");
+    }
+    if (rc == 0) {
+        sent = flushes_sent;
+        for (i = 0; rc == 0 && i < ASYNC_SETTLE; i++) {
+            rc = async_settle_name(from[i % ASYNC_SETTLE_PAIRS], to[i % ASYNC_SETTLE_PAIRS], i,
+                                   links);
+        }
+        check(rc == 0 && flushes_sent == sent, "the files take names in the others with no flush");
+        snprintf(name, sizeof name, "f%d", ASYNC_SETTLE - 1);
+        rc = OPS->unlink(&mnt, links ? from[last] : to[last], name);
+        check(rc == 0, "a name of the last is removed");
+        sent = flushes_sent - sent;
+        printf("ext2-flush: result: the unlink behind %d %s sent %d flushes\n", ASYNC_SETTLE,
+               links ? "links" : "moves", sent);
+        check(sent >= 1 && sent <= (links ? 2 : 3),
+              "with a flush for each level of the names' way, not for each block of them");
+    }
+    for (i = 0; i < ASYNC_SETTLE_PAIRS; i++) {
+        if (from[i]) {
+            OPS->put(&mnt, from[i]);
+        }
+        if (to[i]) {
+            OPS->put(&mnt, to[i]);
+        }
+    }
+    flush_row_end();
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
     async_flush_row();
     async_names_flush_row();
+    async_settle_flush_row(0);
+    async_settle_flush_row(1);
     async_temp_flush_row();
     async_lock_flush_row();
     async_late_space_row();

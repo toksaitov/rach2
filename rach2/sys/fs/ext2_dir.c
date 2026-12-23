@@ -1501,6 +1501,33 @@ static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
     return rc;
 }
 
+/**
+ * Put on the medium every directory block that went dirty at or before the
+ * count of marks `upto`, each after what it waits for, and flush the disk.
+ * The cache writes them together, a flush for each level of their waits
+ * (`bcache_sync_entries`), and what it left goes one block at a time.
+ * Nothing when the medium has them. 0, or -errno.
+ */
+static int entries_commit(struct ext2_mount *em, uint64_t upto)
+{
+    uint64_t blk;
+    int rc = 0;
+
+    if (upto == 0 || bcache_entry_pending(em->dev, upto, &blk) == 0) {
+        return 0;
+    }
+    if (blk != ~(uint64_t)0) {
+        rc = bcache_sync_entries(em->dev, upto);
+    }
+    while (rc == 0 && bcache_entry_pending(em->dev, upto, &blk) != 0) {
+        if (blk == ~(uint64_t)0) {
+            return bcache_flush(em->dev); /* covers every write before it: all of them */
+        }
+        rc = bcache_sync_block_ordered(em->dev, blk);
+    }
+    return rc;
+}
+
 /** Note that a `link` gave a file that had a name another, just written. */
 static void link_note(struct ext2_mount *em)
 {
@@ -1515,16 +1542,16 @@ static void link_note(struct ext2_mount *em)
  * Put on the medium the names that `n`, whose lock the caller holds, keeps
  * when the caller removes one of several, before that removal: every
  * directory block dirty since before the last `link` on the mount, each
- * after what it waits for, then the disk flushed. Those blocks hold the names
+ * after what it waits for, then the disk flushed (`entries_commit`). Those
+ * blocks hold the names
  * of `n` and of each directory above them, since a later rename of one takes
  * its new path to the medium itself. Nothing for a file with one name, or
  * when the medium has the blocks. 0, or -errno.
  */
 static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
 {
-    uint64_t upto, blk;
+    uint64_t upto;
     uint32_t flags;
-    int rc = 0;
 
     if (ext2_em_strict(em) || (n->mode & S_IFMT_) == S_IFDIR_ || n->nlink < 2) {
         return 0;
@@ -1532,13 +1559,7 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
     flags = spin_lock_irqsave(&em->newdir_lock);
     upto = em->linked_at;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    while (rc == 0 && upto != 0 && bcache_entry_pending(em->dev, upto, &blk) != 0) {
-        if (blk == ~(uint64_t)0) {
-            return bcache_flush(em->dev); /* covers every write before it: all of them */
-        }
-        rc = bcache_sync_block_ordered(em->dev, blk);
-    }
-    return rc;
+    return entries_commit(em, upto);
 }
 
 /*
@@ -1625,8 +1646,8 @@ static void moved_hold(struct ext2_mount *em, struct ext2_node *n)
  * removal among them, the hold goes, the node is marked, so that its next
  * store writes the lowered count, which then needs no order, and the list
  * of moved files gives back its hold. Blocks the medium lacks are written
- * first, each after what it waits for, and the disk flushed, as
- * `links_commit` writes them. For a change of the file's names, which may
+ * first, each after what it waits for, and the disk flushed
+ * (`entries_commit`). For a change of the file's names, which may
  * lower its count or free it, and for every store that settles a node
  * before it goes or before the valid bit. The caller holds `n`'s lock, or
  * owns the closed gate, and a hold on `n`, so that the list's hold, which
@@ -1635,16 +1656,8 @@ static void moved_hold(struct ext2_mount *em, struct ext2_node *n)
  */
 int ext2_moved_settle(struct ext2_mount *em, struct ext2_node *n)
 {
-    uint64_t blk;
-    int rc = 0;
+    int rc = n->moved ? entries_commit(em, n->moved_at) : 0;
 
-    while (rc == 0 && n->moved && bcache_entry_pending(em->dev, n->moved_at, &blk) != 0) {
-        if (blk == ~(uint64_t)0) {
-            rc = bcache_flush(em->dev); /* covers every write before it: all of them */
-            break;
-        }
-        rc = bcache_sync_block_ordered(em->dev, blk);
-    }
     if (rc == 0 && n->moved) {
         n->moved = 0;
         ext2_node_dirty(n);

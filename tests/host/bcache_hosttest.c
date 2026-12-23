@@ -2220,6 +2220,88 @@ static void met_order_rows(void)
     bcache_invalidate(&wide);
 }
 
+/** Change the entry block `blk` of `wide` after an order on its block
+ * `before`; 0, or -errno. */
+static int entry_after(uint64_t before, uint64_t blk, unsigned char byte)
+{
+    int rc = bcache_order_after(&wide, before);
+
+    rc = rc ? rc : change_entry(&wide, blk, byte);
+    bcache_order_end();
+    return rc;
+}
+
+/**
+ * Check on `wide`, a write-through disk, that `bcache_sync_entries` writes the
+ * entry blocks that went dirty by its mark a level at a time: two table
+ * blocks, a flush, the two names that wait for them, a flush, and the two
+ * removals that wait for the names, with the last level left in the disk's
+ * cache. An entry changed after the mark, its table block and a block of no
+ * entries stay dirty, for `sync_entries_fail_row`.
+ */
+static void sync_entries_rows(void)
+{
+    static const uint64_t order[6] = {10, 11, 30, 31, 20, 21};
+    static const int flushed[6] = {0, 0, 1, 1, 2, 2};
+    uint64_t upto, blk;
+    int i, ok = 1;
+
+    bcache_invalidate(&wide);
+    check(bcache_flush(&wide) == 0, "nothing on the disk waits for a flush");
+    dirty_for(&wide, 10, 0, 0);
+    dirty_for(&wide, 11, 0, 0);
+    check(entry_after(10, 30, 0x51) == 0 && entry_after(11, 31, 0x52) == 0 &&
+              entry_after(30, 20, 0x53) == 0 && entry_after(31, 21, 0x54) == 0,
+          "two removals behind two names behind two table blocks");
+    upto = bcache_marks();
+    dirty_for(&wide, 14, 0, 0);
+    dirty_for(&wide, 40, 0, 0);
+    check(entry_after(14, 34, 0x55) == 0, "and a name after the mark");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_entries(&wide, upto) == 0 && writes_made >= 3 && writes_made <= 6 &&
+              blockmax_flushes == 2,
+          "the entries up to the mark are written with a flush between their levels");
+    for (i = 0; i < writes_made && i < 6; i++) {
+        int at = 0;
+
+        while (at < 5 && order[at] * 8 != writes_lba[i]) {
+            at++;
+        }
+        ok = ok && writes_flushes[i] == flushed[at] && writes_flags[i] == BLOCK_REQ_NOFLUSH;
+    }
+    check(ok, "each block in the level it waits for");
+    check(!dirty_now(&wide, 20) && !dirty_now(&wide, 21) && dirty_now(&wide, 34) &&
+              dirty_now(&wide, 14) && dirty_now(&wide, 40),
+          "and what went dirty after the mark or holds no entry is left");
+    check(bcache_entry_pending(&wide, upto, &blk) != 0 && blk == ~(uint64_t)0 &&
+              bcache_flush(&wide) == 0 && bcache_entry_pending(&wide, upto, &blk) == 0,
+          "the last level is on the medium after the caller's flush");
+    writes_made = 0;
+    check(bcache_sync_entries(&wide, upto) == 0 && writes_made == 0,
+          "a second call for the mark writes nothing");
+}
+
+/**
+ * Check on `wide`, as `sync_entries_rows` leaves it, that a write that fails
+ * ends `bcache_sync_entries` with its errno, and that the entry behind that
+ * block stays dirty and pending until a call writes both.
+ */
+static void sync_entries_fail_row(void)
+{
+    uint64_t upto = bcache_marks(), blk;
+
+    fail_lba = 14 * 8;
+    check(bcache_sync_entries(&wide, upto) == -5 && dirty_now(&wide, 34) && dirty_now(&wide, 14) &&
+              bcache_entry_pending(&wide, upto, &blk) != 0 && blk == 34,
+          "a failed write of what a name waits for is told, and the name stays pending");
+    fail_lba = 0;
+    check(bcache_sync_entries(&wide, upto) == 0 && !dirty_now(&wide, 34),
+          "and the next call writes both");
+    bcache_sync(&wide);
+    bcache_invalidate(&wide);
+}
+
 /** Whether a flush came before each of the first `n` writes since the last
  * reset of the counts, and none came with them: each request without the
  * flush. */
@@ -2408,6 +2490,8 @@ static void order_flush_rows(void)
     bcache_invalidate(&wide);
     bcache_set_limit(300);
     wide.flags |= BLOCK_WRITE_THROUGH;
+    sync_entries_rows();
+    sync_entries_fail_row();
     order_flush_entry_rows();
     order_flush_run_rows();
     order_flush_image_rows();

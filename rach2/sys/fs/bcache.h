@@ -544,6 +544,24 @@ int bcache_sync_block(block_device_t *dev, uint64_t blk);
 int bcache_sync_block_ordered(block_device_t *dev, uint64_t blk);
 
 /**
+ * Write together the blocks of directory entries of `dev`
+ * (`bcache_dirty_entry`) that went dirty at or before the count of marks
+ * `upto`, each after what it waits for, as `bcache_sync_block_ordered`
+ * writes one: everything that needs no flush of the disk before it, for all
+ * of the blocks, then one flush, then what that flush made ready. So the
+ * blocks cost a flush for each level of their waits, where the calls one
+ * after another cost that many for each block. The blocks stay in the disk's
+ * own cache, and one that goes dirty after `upto` is left. The call ends
+ * after a bounded number of levels, or when others hold it up, and may then
+ * leave blocks dirty: the caller asks `bcache_entry_pending` for those,
+ * writes them one at a time and flushes. A holder of a block is waited for,
+ * and the caller's holds are bound as for `bcache_sync`.
+ *
+ * @return 0, or the first failure's -errno with its buffer still dirty.
+ */
+int bcache_sync_entries(block_device_t *dev, uint64_t upto);
+
+/**
  * Write, as `bcache_sync_block` writes each, the dirty blocks of `dev` that
  * wait by an order for block `blk` (`bcache_order_after`), so that a block
  * just written takes with it to the device what was ordered after it: an

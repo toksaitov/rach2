@@ -1335,7 +1335,12 @@ struct sync_scope {
     int hold;             /* it leaves the device's last blocks for a later sync */
     int hold_afters;      /* and its `after` blocks, which a `first` left must precede */
     int reclaim;          /* it leaves what a reclaim may not write (`write_barred`) */
+    int entries;          /* it writes directory blocks alone (`bcache_sync_entries`) */
     unsigned levels;      /* remaining rounds that may flush for the next level */
+    /* What a sync of directory blocks may still do for them (`entry_ready`):
+     * writes of what they wait for, and among those writes in part. */
+    unsigned steps;
+    unsigned parts;
 };
 
 /** Whether `b` is a block its device writes last (`bcache_sync_last`). */
@@ -1468,6 +1473,16 @@ static struct bbuf *wait_way(const struct bcache_wait *w)
         v = v->older;
     }
     return v->dirty && v->dirtied <= w->k ? v : 0;
+}
+
+/** Whether the wait `w` is on one owner's part of a block written last
+ * (`bcache_order_slot`), not met, and the block has no older image, so that
+ * a write of it in part can meet the wait. `wb_lock` is held. */
+static int wait_part(const struct bcache_wait *w)
+{
+    const struct bbuf *v = w->owner ? wait_way(w) : 0;
+
+    return v && v == w->t && block_last(v);
 }
 
 /** What `b` waits for by orders: the next older image of its block, or the
@@ -2406,9 +2421,11 @@ static void kin_meet(const struct bbuf *w, int last, uint64_t *out, int *n, int 
  * has that many, since the rest of the look could add none: a pointer
  * block of a file a gigabyte long would otherwise read every dirty block
  * of the file at each look, as `way_sweep` makes one for each WAY_LEVEL
- * blocks it writes. `wb_lock` is held.
+ * blocks it writes. With `parts`, an order on an owner's part of a block
+ * (`wait_part`) leads nowhere, since the caller has the block written in
+ * part. `wb_lock` is held.
  */
-static int way_level(struct bbuf *b, uint64_t *out)
+static int way_level(struct bbuf *b, uint64_t *out, int parts)
 {
     int n = 0, sp = 0;
 
@@ -2424,7 +2441,9 @@ static int way_level(struct bbuf *b, uint64_t *out)
         way_meet(w->older, out, &n, &sp);
         way_meet(w->version ? w->newer : 0, out, &n, &sp);
         for (i = 0; w->waits && i < w->waits->n; i++) {
-            way_meet(wait_way(&w->waits->w[i]), out, &n, &sp);
+            if (!parts || !wait_part(&w->waits->w[i])) {
+                way_meet(wait_way(&w->waits->w[i]), out, &n, &sp);
+            }
         }
         if (!follows_classes(w) || w->version) {
             continue;
@@ -2453,12 +2472,12 @@ static int way_level(struct bbuf *b, uint64_t *out)
  * its own block needs none. Each block, `b`'s own among them, is looked up
  * again and checked after every sleep, since a `b` the caller does not
  * hold may be written meanwhile, and an image of it freed. `any` and
- * `busy` are those of `write_follower`.
+ * `busy` are those of `write_follower`, and `parts` that of `way_level`.
  *
  * @return 0; 1 when a write met a buffer another process holds, given in
  *         `busy` (`held_met`); or the -errno of a failed write.
  */
-static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *any,
+static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *any, int parts,
                      struct buffer_wait *busy)
 {
     block_device_t *dev = b->dev;
@@ -2467,7 +2486,7 @@ static int way_sweep(struct bbuf *b, uint32_t flags, const struct sync_scope *an
     int n, i, wrote, image;
 
     for (;;) {
-        n = way_level(b, blk);
+        n = way_level(b, blk, parts);
         wrote = 0;
         image = 0;
         for (i = 0; i < n; i += !image) {
@@ -2577,7 +2596,7 @@ static int write_follower(struct bbuf *b, uint32_t flags, struct buffer_wait *me
             rc = -EIO;
         } else if (follows(d) && flush_due(b->dev, &d, 1) && writes_covered(b->dev) != swept) {
             swept = writes_covered(b->dev);
-            rc = way_sweep(b, way, &any, &busy);
+            rc = way_sweep(b, way, &any, 0, &busy);
         } else if (follows(d)) {
             rc = write_one_met(d, way, &busy);
         } else {
@@ -4342,12 +4361,14 @@ static void batch_sift_up(uint64_t *heap, int at)
 }
 
 /** Whether pass `pass` of a sync of `scope` writes `b`: dirty since before
- * the sync began, of its owner, and not left for a later sync. */
+ * the sync began, of its owner, a directory's entries when it writes those
+ * alone, and not left for a later sync. */
 static int sync_wants(const struct bbuf *b, int pass, const struct sync_scope *scope)
 {
     return b->dirty && (pass != 0 || b->order == BCACHE_ORDER_FIRST) &&
            (pass != 1 || !follows(b)) && (!scope->since || b->dirtied <= scope->since) &&
-           (!scope->owner || b->owner == scope->owner) && !sync_leaves(b, scope);
+           (!scope->owner || b->owner == scope->owner) && (!scope->entries || b->entry) &&
+           !sync_leaves(b, scope);
 }
 
 /**
@@ -4483,6 +4504,110 @@ static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
     }
 }
 
+static struct bbuf *slot_way(const struct bbuf *t, uint64_t keep, uint64_t first, uint64_t count);
+static int slot_flush_due(block_device_t *dev, const struct bbuf *t, uint64_t keep);
+static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep);
+
+/**
+ * Take one step towards the write in part that meets the wait `w`
+ * (`wait_part`), when it needs no flush of the disk before it: write the
+ * next block the part's write waits for (`slot_way`), in a run of its
+ * owner's when it waits for nothing, or, with none left, the block in part
+ * (`slot_write`), which meets the waits on every other part it carries too.
+ * A block that cannot be written so ends the writes in part of `scope`'s
+ * sync, and the look after waits for whole blocks. `*wrote` is raised for a
+ * write. `wb_lock` is held.
+ *
+ * @return 1 after a write or a wait, when the caller looks again;
+ *         WRITE_LATER with nothing done when the step needs a flush first;
+ *         or -errno.
+ */
+static int part_ready(const struct bcache_wait *w, struct sync_scope *scope, uint32_t *wrote)
+{
+    struct bbuf *t = w->t, *d;
+    block_device_t *dev = w->dev;
+    uint32_t way = unflushed_flags(dev);
+    uint64_t owner = w->owner, first, count, end;
+    struct sync_scope one;
+    int rc;
+
+    if (!dev->sync_owners || !dev->sync_owners(dev->sync_last_arg, w->blk, &first, &count)) {
+        scope->parts = 0;
+        return 1;
+    }
+    d = slot_way(t, owner, first, count);
+    if (d ? follows(d) && flush_due(dev, &d, 1) : slot_flush_due(dev, t, owner)) {
+        return WRITE_LATER;
+    }
+    if (!d) {
+        rc = slot_write(dev, w->blk, owner);
+        scope->parts = rc == 0 ? scope->parts - 1 : 0;
+        *wrote += rc == 0;
+        return rc < 0 ? rc : 1;
+    }
+    if (d->holder == caller_pid()) {
+        return -EIO;
+    }
+    k_memset(&one, 0, sizeof(one));
+    one.owner = d->owner;
+    rc = follows(d) || !d->owner ? write_one(d, way) : write_run(d, &end, way, &one);
+    scope->steps--;
+    *wrote += rc == 0;
+    return rc < 0 ? rc : 1;
+}
+
+/**
+ * Write the directory block `b`, which a sync of directory blocks alone
+ * wants (`scope`), as `write_ready` does, but with everything on its way
+ * that needs no flush of the disk before it written first, so that the
+ * flush after the scan serves it all (`way_sweep`). A wait on one inode's
+ * part of a table block is met by a write in part (`part_ready`), as
+ * `slot_waits` has it, so that the blocks of a file being copied beside it
+ * are not written, until the sync has spent its count of them
+ * (`scope->parts`). A directory block that `b` waits for and the sync wants
+ * too has its own turn in the scan, and `b` waits for the next one. Once the
+ * sync has spent its steps, which a writer that never stops could ask for
+ * without end, `b` is left. `wb_lock` is held.
+ *
+ * @return as `write_ready`.
+ */
+static int entry_ready(struct bbuf *b, uint64_t *last, struct sync_scope *scope, uint32_t *wrote)
+{
+    uint32_t way = unflushed_flags(b->dev), gen = write_gen, i;
+    struct sync_scope any;
+    struct buffer_wait busy;
+    int later = 0, rc;
+
+    if (scope->steps == 0) {
+        return WRITE_LATER;
+    }
+    for (i = 0; b->waits && i < b->waits->n; i++) {
+        const struct bcache_wait w = b->waits->w[i];
+        const struct bbuf *v = wait_way(&w);
+
+        if (v && v->entry && sync_wants(v, 2, scope)) {
+            later = 1;
+        } else if (scope->parts && wait_part(&w)) {
+            rc = part_ready(&w, scope, wrote);
+            if (rc != WRITE_LATER) {
+                return rc;
+            }
+            later = 1;
+        }
+    }
+    k_memset(&any, 0, sizeof(any));
+    rc = way_sweep(b, way, &any, scope->parts != 0, &busy);
+    if (rc != 0) {
+        return rc < 0 ? rc : met_wait(&busy, 0);
+    }
+    if (write_gen != gen) { /* a write, during which `b` may have been let go of */
+        scope->steps--;
+        (*wrote)++;
+        return 1;
+    }
+    return later ? WRITE_LATER : write_ready(b, last, way, scope, wrote);
+}
+
 /**
  * Flush `dev`, a disk that keeps a cache, at the end of a scan of a sync's
  * pass that left blocks for the next (`write_ready`), when the disk answered
@@ -4523,6 +4648,14 @@ struct sync_levels {
 /* Four rounds cover the common allocation, data, inode and name order
  * without repeating whole scans beside a steady writer. */
 #define SYNC_LEVELS 4
+
+/* The rounds of a sync of directory blocks alone, whose chains have a new
+ * name before the removal of an old one too, and the most writes it makes of
+ * what they wait for, and of blocks in part, each of which may take the
+ * record of another (`slot_records`). Its caller writes the blocks left. */
+#define ENTRY_LEVELS 8
+#define ENTRY_STEPS  4096
+#define ENTRY_PARTS  64
 
 /** End a scan of a pass: flush the disk once when the scan left blocks for
  * the next (`level_flush`), and end the levels after a scan that wrote
@@ -4568,6 +4701,24 @@ static struct bbuf *sync_next(block_device_t *dev, uint64_t blk, int pass,
     return v;
 }
 
+/** Write `next`, a buffer of `dev` that a pass of a sync of `scope` wants and
+ * nobody else holds, as the pass goes: with what a directory block waits for
+ * when it writes those alone (`entry_ready`), as far as no flush is needed
+ * while it goes a level a scan (`write_ready`), and else after all of it
+ * (`write_run`). `*last` and the return are those of `write_ready`. */
+static int batch_write(block_device_t *dev, struct bbuf *next, uint64_t *last,
+                       struct sync_scope *scope, struct sync_levels *lv)
+{
+    uint32_t how = next->order == BCACHE_ORDER_FIRST ? scope->first_flags : scope->flags;
+
+    check_sync_holds(next, dev);
+    if (scope->entries) {
+        return entry_ready(next, last, scope, &lv->wrote);
+    }
+    return lv->on ? write_ready(next, last, how, scope, &lv->wrote)
+                  : write_run(next, last, how, scope);
+}
+
 /** Whether a sync of `scope` gathers its batch again after a wait: it holds
  * the last blocks and not the afters, and a `first` went dirty meanwhile
  * (`sync_batches`). */
@@ -4608,6 +4759,9 @@ static int wait_gathers(const block_device_t *dev, const struct sync_scope *scop
  * Afters it left while the firsts were written meanwhile go in its next
  * round. Each block owed is written once, and one dirtied again since is
  * not owed, so the pass ends whatever other writers do.
+ *
+ * A pass over directory blocks alone (`scope->entries`) writes each with
+ * `entry_ready` and ends with its levels: its caller writes the rest.
  */
 static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope, uint64_t *batch,
                         int cap)
@@ -4629,7 +4783,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
         if (n == 0) {
             int rc = from == 0 ? 0 : scan_end(dev, &lv, scope);
 
-            if (from == 0 || rc != 0) {
+            if (from == 0 || rc != 0 || (scope->entries && !lv.on)) {
                 return rc;
             }
             from = 0;
@@ -4638,7 +4792,6 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
         for (i = 0; i < n; i++) {
             uint32_t flags = cache_lock();
             uint64_t last = 0;
-            uint32_t how;
             int rc, image;
             struct bbuf *next = sync_next(dev, batch[i], pass, scope, &image);
 
@@ -4651,10 +4804,7 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
                 rc = 1;
             } else {
                 cache_unlock(flags);
-                check_sync_holds(next, dev);
-                how = next->order == BCACHE_ORDER_FIRST ? scope->first_flags : scope->flags;
-                rc = lv.on ? write_ready(next, &last, how, scope, &lv.wrote)
-                           : write_run(next, &last, how, scope);
+                rc = batch_write(dev, next, &last, scope, &lv);
             }
             if (rc == WRITE_LATER) {
                 int held = wb_out();
@@ -4680,8 +4830,8 @@ static int sync_batches(block_device_t *dev, int pass, struct sync_scope *scope,
     }
 }
 
-/** The dirty buffers of `owner`, of any device. */
-static uint32_t owned_dirty(uint64_t owner)
+/** The dirty buffers of any device that a sync of `scope` wants. */
+static uint32_t scope_dirty(const struct sync_scope *scope)
 {
     const struct bbuf *b;
     uint32_t n = 0;
@@ -4690,7 +4840,7 @@ static uint32_t owned_dirty(uint64_t owner)
     for (list = 0; list < 2; list++) {
         for (b = list ? dirties.head : firsts.head; b; b = b->dirty_next) {
             stat_visits++;
-            if (b->owner == owner) {
+            if (sync_wants(b, 2, scope)) {
                 n++;
             }
         }
@@ -4706,9 +4856,9 @@ static uint32_t owned_dirty(uint64_t owner)
  * that holds them, since a run writes as many as 256 blocks and a batch of
  * `SYNC_BATCH` contiguous ones is spent by one run: with tens of thousands
  * dirty, a walk for each run would read every dirty buffer for every run.
- * Without the room it gathers `SYNC_BATCH` blocks a walk. An owner's sync
- * sizes the batch to the owner's blocks, however many its neighbours have
- * dirty.
+ * Without the room it gathers `SYNC_BATCH` blocks a walk. A sync of one
+ * owner's blocks, or of directory blocks alone, sizes the batch to those,
+ * however many others are dirty.
  */
 static int sync_pass(block_device_t *dev, int pass, struct sync_scope *scope)
 {
@@ -4718,8 +4868,8 @@ static int sync_pass(block_device_t *dev, int pass, struct sync_scope *scope)
     uint32_t count = ndirty;
     int rc;
 
-    if (scope->owner && count > SYNC_BATCH) {
-        count = owned_dirty(scope->owner);
+    if ((scope->owner || scope->entries) && count > SYNC_BATCH) {
+        count = scope_dirty(scope);
     }
     if (count > SYNC_BATCH) {
         pages = (count + PAGE_SIZE / 8u - 1u) / (PAGE_SIZE / 8u);
@@ -4935,6 +5085,34 @@ int bcache_sync_owned(block_device_t *dev, uint64_t owner)
     scope.flags = unflushed_flags(dev);
     scope.levels = SYNC_LEVELS;
     rc = sync_passes(dev, &scope);
+    wb_give();
+    big_back(big);
+    return rc;
+}
+
+/* A device whose write failed is not left out: a sync tries its blocks
+ * again, and the caller is told when the write fails again. */
+int bcache_sync_entries(block_device_t *dev, uint64_t upto)
+{
+    struct sync_scope scope;
+    int rc, big;
+
+    if (dev->flags & BLOCK_WRITES_HALTED) {
+        return -EIO;
+    }
+    if (upto == 0) {
+        return 0;
+    }
+    k_memset(&scope, 0, sizeof(scope));
+    big = big_out();
+    wb_take();
+    scope.since = upto;
+    scope.entries = 1;
+    scope.flags = scope.first_flags = unflushed_flags(dev);
+    scope.levels = ENTRY_LEVELS;
+    scope.steps = ENTRY_STEPS;
+    scope.parts = ENTRY_PARTS;
+    rc = sync_pass(dev, 2, &scope);
     wb_give();
     big_back(big);
     return rc;
@@ -5451,10 +5629,9 @@ static int slot_waits(struct bbuf *b)
 
     for (i = 0; b->dirty && b->waits && i < b->waits->n; i++) {
         struct bcache_wait w = b->waits->w[i];
-        struct bbuf *v = w.owner ? wait_way(&w) : 0;
         int rc;
 
-        if (!v || v != w.t || !block_last(v)) {
+        if (!wait_part(&w)) {
             continue;
         }
         rc = slot_write(w.dev, w.blk, w.owner);
@@ -5944,7 +6121,7 @@ uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
     uint32_t want = n < limit ? n : limit;
     uint32_t ready = 0;
     int budget = (int)want * 2;
-    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0};
+    const struct sync_scope reclaim = {0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0};
     int big = big_out();
 
     wb_take();
