@@ -500,8 +500,7 @@ static int timer_clock_try(int late)
  * ATA drives while a transfer waits, which a lost interrupt would leave
  * waiting, the log while records are kept for a holder of the lock, and USB
  * while a controller runs, since only a holder may ask whether its pump has
- * work (`usb_idle_ticks`). The lock checker's kernel wants it at each tick,
- * for the look at the sockets. Takes no lock.
+ * work (`usb_idle_ticks`). Takes no lock.
  */
 static uint32_t timer_locked_rows(void)
 {
@@ -516,9 +515,6 @@ static uint32_t timer_locked_rows(void)
     if (klog_owed()) {
         rows |= TICK_ROW_BIT(BKL_TICK_KLOG);
     }
-#ifdef RACH2_LOCKDEP
-    rows |= TICK_ROW_BIT(BKL_TICK_REARM);
-#endif
     return rows;
 }
 
@@ -611,9 +607,6 @@ static uint64_t timer_locked_work(uint64_t t)
         klog_flush();
         t = bkl_tick_charge(BKL_TICK_KLOG, t);
     }
-#ifdef RACH2_LOCKDEP
-    socket_ready_check();
-#endif
     return t;
 }
 

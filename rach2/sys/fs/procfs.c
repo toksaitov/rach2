@@ -7176,6 +7176,7 @@ static int procfs_gen_netsnmp(struct procfs_text *t)
  * whole, the fast recoveries without SACK and with it and the segments they
  * sent again, the retransmission timeouts, the connections ended by data no
  * program will read, by a close with data unread and by the timeouts, the
+ * segments dropped while a call had their socket, the
  * connections that skipped TIME_WAIT for a full table of them, the challenge
  * acknowledgements and SYNs challenged, the SYNs and SYN-ACKs sent again, the
  * answers to unacceptable segments held back, the keepalive probes, and the
@@ -7188,7 +7189,8 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
 
     ap_str(t, "TcpExt: DelayedACKLost TCPRenoRecovery TCPSackRecovery TCPFastRetrans "
               "TCPTimeouts TCPAbortOnData TCPAbortOnClose "
-              "TCPAbortOnTimeout TCPTimeWaitOverflow TCPChallengeACK TCPSYNChallenge "
+              "TCPAbortOnTimeout TCPBacklogDrop TCPTimeWaitOverflow TCPChallengeACK "
+              "TCPSYNChallenge "
               "TCPSynRetrans TCPACKSkippedSynRecv "
               "TCPACKSkippedSeq TCPACKSkippedTimeWait TCPACKSkippedChallenge TCPKeepAlive "
               "TCPMTUPFail "
@@ -7202,6 +7204,7 @@ static int procfs_gen_netnetstat(struct procfs_text *t)
     ap_mib(t, m->tcp_abort_on_data);
     ap_mib(t, m->tcp_abort_on_close);
     ap_mib(t, m->tcp_abort_on_timeout);
+    ap_mib(t, m->tcp_backlog_drop);
     ap_mib(t, m->tcp_time_wait_overflow);
     ap_mib(t, m->tcp_challenge_ack);
     ap_mib(t, m->tcp_syn_challenge);

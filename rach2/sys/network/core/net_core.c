@@ -5,6 +5,7 @@
  */
 
 #include "../../lib/kirq.h"
+#include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
 #include "../net.h"
@@ -153,4 +154,18 @@ uint32_t net_lock(void)
 void net_unlock(uint32_t flags)
 {
     kirq_restore(flags);
+}
+
+/** The big lock comes first, since a processor may wait for it only with no
+ * spinlock held, and answers the others while it does. */
+uint32_t net_enter(void)
+{
+    bkl_enter();
+    return net_lock();
+}
+
+void net_leave(uint32_t flags)
+{
+    net_unlock(flags);
+    bkl_exit();
 }

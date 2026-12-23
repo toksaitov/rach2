@@ -131,9 +131,11 @@ struct net_mib {
      * yet ended, of a segment outside the receive window, of one to a
      * connection in TIME_WAIT and of a challenge held back by
      * TCP_INVALID_RATELIMIT, the keepalive probes sent, and
-     * the probes of a larger segment lost and taken; and the fast
+     * the probes of a larger segment lost and taken; the fast
      * recoveries without SACK and with it, and the segments they sent
-     * again. */
+     * again; and the segments dropped because a call had the socket and
+     * too much was left to it already, or there was no memory to leave
+     * them. */
     uint32_t tcp_delayed_ack_lost;
     uint32_t tcp_reno_recovery;
     uint32_t tcp_sack_recovery;
@@ -142,6 +144,7 @@ struct net_mib {
     uint32_t tcp_abort_on_data;
     uint32_t tcp_abort_on_close;
     uint32_t tcp_abort_on_timeout;
+    uint32_t tcp_backlog_drop;
     uint32_t tcp_time_wait_overflow;
     uint32_t tcp_challenge_ack;
     uint32_t tcp_syn_challenge;
@@ -193,5 +196,17 @@ void net_print_info(void);
  */
 uint32_t net_lock(void);
 void net_unlock(uint32_t flags);
+
+/**
+ * Enter the parts of the network that the big lock and `net_lock` still guard,
+ * for a call that has a stream (socket/socket.h): to send, to ask a route or to
+ * draw a random number. Returns the flags for `net_leave`. Brackets nest, and
+ * so do these inside an arrival's or a timer's. The caller holds no spinlock
+ * unless it holds the big lock already.
+ */
+uint32_t net_enter(void);
+
+/** Leave what `net_enter` entered. */
+void net_leave(uint32_t flags);
 
 #endif /* _NET_H_ */

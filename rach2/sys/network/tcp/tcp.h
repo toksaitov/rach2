@@ -4,13 +4,14 @@
 #include "../../lib/kint.h"
 #include "../../lib/rbtree.h"
 #include "../socket/address.h"
+#include "../socket/socklock.h"
 #include "../../timer.h"
 
 /*
  * tcp: the Transmission Control Protocol. Each connection, and each
  * listener, is a control block (`struct tcb`) from the kernel heap, on one
  * list. The socket layer opens, sends on and closes connections through the
- * calls below, which take `net_lock` themselves; `ip_rx` gives each segment
+ * calls below, each on a socket it has; `ip_rx` gives each segment
  * received to `tcp_rx`, and one timer (sys/bkltimer.h) runs at the first
  * deadline any connection waits for, both with interrupts off.
  */
@@ -375,7 +376,7 @@ struct tcb {
      * tcp_try_coalesce can (net/ipv4/tcp_input.c:4930-4963, 5208-5216),
      * which depends on how the sk_buffs are laid out and shared, so it may
      * keep fewer bounds than these. An end at or before `recv_head` has been
-     * read, and is dropped when next looked at. Changed with interrupts off.
+     * read, and is dropped when next looked at.
      */
     uint32_t recv_seg_first, recv_seg_count;
     uint32_t recv_seg_cap;   /* entries of `recv_seg_heap`; 0 while unused */
@@ -578,6 +579,14 @@ struct tcb {
     /* The socket the block was made for, attached or not, whose record it
      * holds (`socket_hold`) until its own goes. */
     struct socket *sk;
+    /* What the timer, the end of a batch and a router's report left to the
+     * call that has the socket (`tcp_put_off`): `late_work`, bits of the work,
+     * and `late_mtu`, the least MTU reported, both under the socket's
+     * spinlock. While a bit is set `late` is in the socket's queue and the
+     * block has a hold for it. */
+    struct sock_late late;
+    unsigned int late_work;
+    uint16_t late_mtu;
 
     /*
      * The owner and the socket's inode number, for /proc/net/tcp, copied
@@ -627,7 +636,8 @@ void tcp_batch_begin(void);
 /**
  * End a batch. At the outermost, each connection that held an
  * acknowledgement for the batch sends it, or keeps holding it as
- * `tcp_delack` would for the data received. The caller holds the big lock.
+ * `tcp_delack` would for the data received; one whose socket a call has
+ * leaves that to the call. The caller holds the big lock.
  */
 void tcp_batch_end(void);
 
@@ -644,8 +654,9 @@ void tcp_init(void);
  * unacknowledged is sent again from the oldest byte, as after a timeout. The
  * largest size black-hole probing may return to falls with it, even when the
  * segments are already smaller. A report for no connection or one still in
- * its handshake, or whose sequence is not in flight, changes nothing. Called
- * with interrupts off, from ICMP's receive path.
+ * its handshake, or whose sequence is not in flight, changes nothing. A call
+ * that has the socket takes the report when it lets the socket go, as Linux's
+ * tcp_v4_mtu_reduced. Called with interrupts off, from ICMP's receive path.
  */
 void tcp_path_mtu(uint32_t local_ip, uint32_t remote_ip, uint16_t local_port, uint16_t remote_port,
                   uint32_t seq, uint16_t mtu);
@@ -670,18 +681,26 @@ int tcp_in_flight(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip
  * in SYN_SENT or SYN_RCVD, ends with `error`, counted in AttemptFails, so that
  * connect fails at once instead of sending its SYN again until the limit; and
  * an established connection keeps going and only records `error` as the one
- * a later timeout reports. A passive open in SYN_RCVD is left alone. Called
- * with interrupts off, from ICMP's receive path.
+ * a later timeout reports, and so does one in its handshake while a call has
+ * its socket. A passive open in SYN_RCVD is left alone. Called with interrupts
+ * off, from ICMP's receive path.
  */
 void tcp_icmp_error(net_addr_t local_ip, uint16_t local_port, net_addr_t remote_ip,
                     uint16_t remote_port, uint32_t seq, uint32_t error);
 
+/*
+ * Of the functions below, one that takes a `struct socket` is for a caller that
+ * has it: a call, by `socket_lock`, or, for `tcp_close` and
+ * `tcp_forget_queued`, the code of a segment or of a timer. What sends takes
+ * the big lock itself (`net_enter`).
+ */
+
 /** Set or clear SO_KEEPALIVE on `sock`; setting it where it was clear starts
- * the idle time of its connection anew. The caller holds the big lock. */
+ * the idle time of its connection anew. */
 void tcp_keepalive_set(struct socket *sock, int on);
 
 /** Have a new keepalive value of `sock`, which it keeps already, apply to its
- * connection at the next tick. The caller holds the big lock. */
+ * connection at the next tick. */
 void tcp_keepalive_changed(struct socket *sock);
 
 /** A control block from the heap, zeroed but for the starting values of a
@@ -696,12 +715,13 @@ void tcb_free(struct tcb *tcb);
 
 /**
  * Take the segment of `len` bytes at `data`, header included, sent from
- * `src_ip` to `dst_ip`: check it, find its connection or else its listener,
- * and step that block's state machine (RFC 9293). A malformed segment is
- * dropped, and one that matches no block is answered with a reset unless it
- * is a reset. Counts in `net_mib`. Called with interrupts off, from `ip_rx`:
- * in a card's interrupt, the timer's poll of a card, or a delivery from the
- * loopback backlog.
+ * `src_ip` to `dst_ip`: check it, find its connection or else its listener, and
+ * step that block's state machine (RFC 9293). A malformed segment is dropped,
+ * and one that matches no block is answered with a reset unless it is a reset.
+ * A segment for a socket that a call has is left to that call, or dropped and
+ * counted in TCPBacklogDrop when too much is left already. Counts in `net_mib`.
+ * Called with interrupts off, from `ip_rx`: in a card's interrupt, the timer's
+ * poll of a card, or a delivery from the loopback backlog.
  */
 void tcp_rx(uint32_t src_ip, uint32_t dst_ip, const uint8_t *data, uint16_t len);
 
@@ -728,7 +748,7 @@ void tcp_port_unhold(uint16_t port);
  * the next ephemeral port when `port` is 0, and set `sock->local_port` to
  * the port. Returns 0, -EADDRINUSE when a listener has the port at an
  * address that meets this one or no ephemeral port is free, or -ENOBUFS with
- * no memory for a control block. Takes `net_lock` itself.
+ * no memory for a control block.
  */
 int tcp_listen(struct socket *sock, uint16_t port);
 
@@ -743,7 +763,6 @@ int tcp_listen(struct socket *sock, uint16_t port);
  * connection reaches, as on Linux, -EADDRINUSE when the socket's port already
  * has a connection to that peer, -EADDRNOTAVAIL when no ephemeral port is
  * free, or -ENOBUFS with no memory for a control block or its receive ring.
- * Takes `net_lock` itself.
  */
 int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port);
 
@@ -752,15 +771,16 @@ int tcp_connect(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port);
 #define TCP_SEND_CONNECTING (-2)
 
 /**
- * Queue up to `len` bytes of `buf` on the send ring of `sock`'s connection,
- * and send what the windows allow; the bytes stay in the ring until they are
- * acknowledged. Returns the bytes queued, 0 when the ring is full,
- * TCP_SEND_CONNECTING for a connection in SYN_SENT or SYN_RCVD, or -1 for a
- * socket with no connection, a negative `len`, or a connection in another
- * state than ESTABLISHED or CLOSE_WAIT or whose sending half is shut. Takes
- * `net_lock` itself.
+ * Queue up to `len` bytes of the user buffer `buf` on the send ring of `sock`'s
+ * connection, and send what the windows allow; the bytes stay in the ring until
+ * they are acknowledged. Returns the bytes queued, fewer when the ring has less
+ * room or a page of `buf` cannot be read, 0 when the ring is full,
+ * TCP_SEND_CONNECTING for a connection in SYN_SENT or SYN_RCVD, -EFAULT when no
+ * byte of `buf` can be read, or -1 for a socket with no connection, a negative
+ * `len`, or a connection in another state than ESTABLISHED or CLOSE_WAIT or
+ * whose sending half is shut. The caller may sleep.
  */
-int tcp_send(struct socket *sock, const uint8_t *buf, int len);
+int tcp_send(struct socket *sock, const uint8_t __user *buf, int len);
 
 /**
  * Detach `sock` from its connection and begin closing it. A connection
@@ -771,8 +791,7 @@ int tcp_send(struct socket *sock, const uint8_t *buf, int len);
  * in FIN_WAIT_1, CLOSING, LAST_ACK or TIME_WAIT, after a shutdown, the
  * block finishes as it is; in any other state it is freed, and a
  * listener's close first frees the blocks still in their handshake on its
- * port, with their sockets. The caller keeps `sock`. Takes `net_lock`
- * itself, so it may be called with interrupts on or off.
+ * port, with their sockets. The caller keeps `sock`.
  */
 void tcp_close(struct socket *sock);
 
@@ -780,7 +799,7 @@ void tcp_close(struct socket *sock);
  * The bytes a send may queue on `tcb` now: what its ring has free, or with
  * SO_SNDBUF set on its socket, what half the buffer leaves, as Linux's
  * sk_stream_memory_free judges the bytes queued, data and overhead,
- * against the doubled value. The caller holds `net_lock`.
+ * against the doubled value. The caller has the socket.
  */
 uint32_t tcp_send_room(const struct tcb *tcb);
 
@@ -789,7 +808,7 @@ uint32_t tcp_send_room(const struct tcb *tcb);
  * tcp_push_pending_frames does when TCP_NODELAY is set or TCP_CORK
  * cleared: with `force` past Nagle's algorithm and the cork, once, as
  * setting TCP_NODELAY flushes, else under them. Only ESTABLISHED and
- * CLOSE_WAIT send. Takes `net_lock` itself.
+ * CLOSE_WAIT send.
  */
 void tcp_push(struct socket *sock, int force);
 
@@ -803,7 +822,6 @@ void tcp_push(struct socket *sock, int force);
  * listener shut for receiving stops listening, its queued connections
  * reset. Returns 0, or -ENOTCONN for a socket with no connection, or one
  * whose block is CLOSED or in TIME_WAIT, which still takes the flags.
- * Takes `net_lock` itself.
  */
 int tcp_shutdown(struct socket *sock, int rd, int wr);
 
@@ -811,7 +829,7 @@ int tcp_shutdown(struct socket *sock, int rd, int wr);
  * End the connection of `sock`, queued on a closing or stopped listener and
  * never accepted, as Linux's tcp_disconnect ends it: with a reset from a
  * synchronized state, whether or not its data was read, and its block
- * freed, leaving `sock` with none. Takes `net_lock` itself.
+ * freed, leaving `sock` with none.
  */
 void tcp_forget_queued(struct socket *sock);
 
@@ -833,7 +851,7 @@ int tcp_is_connected(struct socket *sock);
  * acknowledged or sent. A connection in its handshake and a socket with
  * no connection count 0, and one whose connection has ended counts only
  * the bytes still unread. Stores the count in `*out` and returns 0, or
- * returns -EINVAL for a listener. Takes `net_lock` itself.
+ * returns -EINVAL for a listener.
  */
 int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out);
 
@@ -842,8 +860,7 @@ int tcp_queue_bytes(struct socket *sock, int which, uint32_t *out);
  * that the read makes due, or announce a receive window that reopened.
  * Sends at most one bare ACK, and only in ESTABLISHED, FIN_WAIT_1 and
  * FIN_WAIT_2, where the peer may still send. Safe to call after every read: it
- * stays quiet until the window has grown enough to be worth a segment. Takes
- * `net_lock` itself.
+ * stays quiet until the window has grown enough to be worth a segment.
  */
 void tcp_window_update(struct socket *sock);
 
@@ -852,18 +869,18 @@ void tcp_window_update(struct socket *sock);
  * card of index `ifindex`, 0 for none (SO_BINDTODEVICE), so that the
  * connection's later segments leave by that card and only those that come
  * by it are its own, matched by their addresses without IPv6 scopes, as
- * Linux matches a bound socket. The caller holds net_lock.
+ * Linux matches a bound socket.
  */
 void tcp_bind_device(struct socket *sock, int ifindex);
 
 /** Set TCP_QUICKACK on the stream socket `sock`: 0 holds acknowledgements
  * for this side's answers to carry, any other value acknowledges as a read
  * would and ends that; a socket with no connection keeps the mode for the
- * one `tcp_connect` opens. Takes `net_lock` itself. */
+ * one `tcp_connect` opens. */
 void tcp_quickack_set(struct socket *sock, int val);
 
 /** Read TCP_QUICKACK: 0 while the connection of `sock` is in ping-pong
- * mode, else 1. Takes `net_lock` itself. */
+ * mode, else 1. */
 int tcp_quickack_get(const struct socket *sock);
 
 /** Move the connections and listeners of the network namespace `ns`, which
@@ -975,7 +992,7 @@ int tcp_state_to_linux(int state);
  * the segments in flight; a socket with no connection the state CLOSE and
  * a new connection's values. What this stack does not keep (the pacing
  * rate, the receive round trip, the times limited by window or buffer) is
- * 0, and the most pacing allows all ones. Takes `net_lock` itself.
+ * 0, and the most pacing allows all ones.
  */
 void tcp_info_get(const struct socket *sock, uint8_t out[TCP_INFO_SIZE]);
 

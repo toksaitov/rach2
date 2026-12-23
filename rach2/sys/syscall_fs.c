@@ -1727,11 +1727,8 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
             return -EBADF;
         }
         if (entry->sock->type == SOCK_STREAM) {
-            if (!user_buffer_ok((__force uintptr_t)buf, count, 0)) {
-                return -EFAULT;
-            }
             return sock_stream_sent(
-                socket_tcp_send(entry->sock, (const uint8_t __force *)buf, (int)count,
+                socket_tcp_send(entry->sock, (const uint8_t __user *)buf, (int)count,
                                 entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK)),
                 sigpipe);
         }
