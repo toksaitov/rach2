@@ -202,7 +202,7 @@ void usb_core_hub_failed(int index, const char *why);
 /**
  * The location of the device at entry `index` in `out`. Returns 0, or -1 for
  * an index whose entry is free, which is how the hub driver learns that a
- * hub's entry has closed.
+ * hub's entry has closed. In a pass.
  */
 int usb_core_location(int index, struct usb_location *out);
 
@@ -263,9 +263,8 @@ int usb_core_count(void);
  * that `/proc/usb` reports. A change a hub has not yet reported is not
  * counted.
  *
- * Called by `usb_init` at boot, between its passes, and by `/proc/usb` under
- * the big lock, so a pass that moves a device from one count to another is
- * seen whole or not at all.
+ * Called where no pass can run: by `usb_init` at boot, between its passes, and
+ * under the passes' mutex for `/proc/usb` (`usb_busy`).
  */
 int usb_core_busy(void);
 
@@ -274,7 +273,7 @@ int usb_core_busy(void);
  * interrupt will announce: one being enumerated, recovered or closed, or
  * waiting for a slot; and on a running one a class driver's request for
  * endpoint zero not yet given to the controller, functions to be attached, a
- * change of setting, or an endpoint to be quiesced. The big lock is held.
+ * change of setting, or an endpoint to be quiesced. In a pass.
  */
 int usb_core_waiting(void);
 
@@ -315,8 +314,11 @@ int usb_core_waiting(void);
  * what may sleep in the driver's cleanup runs later, in process context,
  * when the driver's last reference goes.
  *
- * The calls from process context are made under the big lock, as every
- * system call's are, which keeps the passes out.
+ * The calls from process context may run beside a pass, which they and the
+ * core keep apart by a lock of the core's own: once a call of a function's
+ * has been refused with -ENODEV every later one is, and no transfer is taken
+ * that the removal does not retire. The driver keeps `detach` out while it
+ * enters one with the function's record, by the big lock.
  */
 
 /* The longest data stage of a control request a class driver sends: one
@@ -560,26 +562,27 @@ struct usb_sys_device {
 };
 
 /** The generation of the running device of table entry `index`, which
- * `usb_core_sys_device` gives; 0 for an entry that is not one. */
+ * `usb_core_sys_device` gives; 0 for an entry that is not one. Any
+ * context. */
 uint32_t usb_core_generation(int index);
 
 /** Fill `out` with the device of table entry `index`, every interface of
  * its configuration among them; 0, or -1 when the entry is not a running
- * device. The big lock is held, so a device a pass takes away is read whole
- * or not at all. */
+ * device. In process context, outside a pass: the device's mutex is taken, so
+ * a device a pass takes away is read whole or not at all. */
 int usb_core_sys_device(int index, struct usb_sys_device *out);
 
 /** Fill `row` for the device of table entry `index`, with the first
  * interface it drives, a HID device's first that was not given up; 0, or -1
- * when that entry is not a running device.
- * The big lock is held, so a device a pass takes away is read whole or not
- * at all. */
+ * when that entry is not a running device. Takes the device's mutex, as
+ * `usb_core_sys_device` does. */
 int usb_core_row(int index, struct usb_sys_row *row);
 
 /** Fill `row` as `usb_core_row` does, with the interface whose
  * bInterfaceNumber is `ifnum` of those the device drives, or with the one
  * `usb_core_row` gives for a negative `ifnum`; 0, or -1 when the entry is
- * not a running device or does not drive that interface. */
+ * not a running device or does not drive that interface. Takes the device's
+ * mutex too. */
 int usb_core_interface(int index, int ifnum, struct usb_sys_row *row);
 
 /**
@@ -592,8 +595,8 @@ int usb_core_interface(int index, int ifnum, struct usb_sys_row *row);
  * since it was entered.
  *
  * Returns the number of bytes written, or zero when `index` names no running
- * device or `size` is less than 8. Called in process context, under the big
- * lock, which keeps the entry and the path buffer the records share still.
+ * device or `size` is less than 8. Takes the device's mutex, as
+ * `usb_core_sys_device` does.
  */
 int usb_core_describe(int index, char *out, int size);
 

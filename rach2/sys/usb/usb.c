@@ -554,6 +554,16 @@ static void usb_pass(void)
     bkl_exit();
 }
 
+int usb_busy(void)
+{
+    int busy;
+
+    mutex_lock(&usb_pass_mutex);
+    busy = usb_core_busy();
+    mutex_unlock(&usb_pass_mutex);
+    return busy;
+}
+
 void usb_serve_idle(void)
 {
     if (!usb_up || (usb_threaded && sched_is_enabled()) || !mutex_trylock(&usb_pass_mutex)) {

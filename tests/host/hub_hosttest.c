@@ -2,7 +2,7 @@
  * hub_hosttest.c: the hub driver and the core's tree against a model of a
  * hub with devices behind it.
  *
- * host-deps:
+ * host-deps: tests/host/compat/spinlock_host.c
  *
  * The core and the hub driver are included whole, and the controller under
  * them is a model: a slot is given out for a location, and what answers on
@@ -38,6 +38,7 @@
  */
 
 #include "../../rach2/sys/lib/kstring.h"
+#include "../../rach2/sys/proc/mutex.h"
 #include "../../rach2/sys/usb/core.h"
 #include "../../rach2/sys/usb/hid.h"
 #include "../../rach2/sys/usb/hcd.h"
@@ -1209,23 +1210,58 @@ int xhci_submit(struct xhci_ctrl *hc, int device, int endpoint, const struct usb
     return 0;
 }
 
-/* The times the core masked interrupts, and how many masks are in force. */
-static int irq_saves;
-static int irq_depth;
-
-/** Count a mask and return 0: the host has no interrupts to mask. */
+/** Return 0: the host has no interrupts to mask. */
 uint32_t kirq_save(void)
 {
-    irq_saves++;
-    irq_depth++;
     return 0;
 }
 
-/** Count the mask's end. */
+/** Do nothing, as `kirq_save` does. */
 void kirq_restore(uint32_t flags)
 {
     (void)flags;
-    irq_depth--;
+}
+
+/* The devices' mutexes: the takes, how many are held and the most that were,
+ * and the takes of one held already or at another subclass than the count of
+ * those held, which the lock-order checker would report. */
+static int mutex_takes;
+static int mutex_depth;
+static int mutex_deepest;
+static int mutex_wrong;
+
+/** Make `m` free. */
+void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key *key)
+{
+    (void)name;
+    (void)key;
+    m->owner = 0;
+}
+
+/** Take `m`, which must be free, as the `subclass`th held at once. */
+void mutex_lock_nested(struct mutex *m, unsigned int subclass)
+{
+    mutex_wrong += m->owner != 0 || (int)subclass != mutex_depth;
+    m->owner = 1;
+    mutex_takes++;
+    mutex_depth++;
+    if (mutex_depth > mutex_deepest) {
+        mutex_deepest = mutex_depth;
+    }
+}
+
+/** Take `m`, which must be free, with no other held. */
+void mutex_lock(struct mutex *m)
+{
+    mutex_lock_nested(m, 0);
+}
+
+/** Give `m` back. */
+void mutex_unlock(struct mutex *m)
+{
+    mutex_wrong += m->owner != 1;
+    m->owner = 0;
+    mutex_depth--;
 }
 
 /** Copy `n` bytes from `src` to `dst`, as the kernel's `k_memcpy`. */
@@ -1595,7 +1631,7 @@ static void proc_usb_lines(void)
     int i;
     int found = 0;
     int kbd = -1;
-    int saves = irq_saves;
+    int takes = mutex_takes;
 
     line[0] = '\0';
     for (i = 0; i < USB_MAX_DEVICES; i++) {
@@ -1605,8 +1641,8 @@ static void proc_usb_lines(void)
         }
     }
     CHECK("/proc/usb gives the keyboard's location as 1.2", found);
-    CHECK("and reads the device table with interrupts off",
-          irq_saves == saves + USB_MAX_DEVICES && irq_depth == 0);
+    CHECK("and reads each entry under its own mutex, given back",
+          mutex_takes == takes + USB_MAX_DEVICES && mutex_depth == 0);
     if (kbd < 0) {
         return;
     }
@@ -1628,13 +1664,12 @@ static void proc_usb_lines(void)
 /**
  * Check that the stack counts itself busy on every pass from the hub's
  * arrival until the hub's scan has ended and the two devices it found run,
- * and idle after, with the records read with interrupts off.
+ * and idle after.
  */
 static void busy_until_settled(void)
 {
     uint32_t t;
     int early = 0;
-    int saves;
 
     model_reset();
     model.port_kind[1] = KIND_KBD;
@@ -1647,9 +1682,7 @@ static void busy_until_settled(void)
     }
     CHECK("the stack is busy until the hub and the two devices below it run",
           running_count() == 3 && !early);
-    saves = irq_saves;
-    CHECK("and idle once they do, read with interrupts off",
-          usb_core_busy() == 0 && irq_saves == saves + 1 && irq_depth == 0);
+    CHECK("and idle once they do", usb_core_busy() == 0);
 }
 
 /** Pull a keyboard whose report endpoint halted before it is quiesced. */
@@ -1779,6 +1812,13 @@ static void swap_rows(void)
           closes == 1 && close_order[0] == kbd);
     CHECK("before a new one is enumerated in its place",
           slots_given == 3 && slot_of[3].kind == KIND_KBD && slot_of[3].open);
+}
+
+/** Judge the devices' mutexes over every row before. */
+static void mutexes_kept(void)
+{
+    CHECK("each device moved under its own mutex, taken once and under its hub's at most",
+          mutex_wrong == 0 && mutex_depth == 0 && mutex_deepest >= 2);
 }
 
 int main(void)
@@ -2332,6 +2372,7 @@ int main(void)
     detached_record(0);
     detached_record(1);
     concurrent_changes();
+    mutexes_kept();
 
     if (fails == 0) {
         printf("hub_hosttest: OK\n");
