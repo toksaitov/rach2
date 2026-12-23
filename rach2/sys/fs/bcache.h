@@ -40,7 +40,7 @@
  * their walks of the dirty buffers hold up no caller of the lock. A get that
  * finds its block cached, or a clean buffer to fill, a release, a share, an
  * invalidation and the questions `bcache_cached`, `bcache_state`,
- * `bcache_copy_cached`, `bcache_copy_written`, `bcache_busy`,
+ * `bcache_copy_cached`, `bcache_ready`, `bcache_busy`,
  * `bcache_wait_unheld` and `bcache_wait_unheld_killable` take the cache's
  * spinlock for their bookkeeping. A dirty mark, a write, a sync, a
  * reserve, the writes of a shrink, the removal of a device, the release of
@@ -94,7 +94,7 @@ struct bbuf {
     int discard;
     int holder;                 /* pid holding it, or -1 */
     int writing;                /* its holder only writes it out and stores
-                                 * nothing in it (`bcache_copy_written`) */
+                                 * nothing in it (`bcache_share`) */
     volatile uint32_t readers;  /* those who read it in place (`bcache_share`),
                                  * marked for the last (bcache.c, `shared`) */
     uint64_t releases;          /* holds ended, under cache_spin; kept across reuse */
@@ -201,7 +201,12 @@ void bcache_release(struct bbuf *b);
  * for by one, which `bcache_get` then serves. The bytes stay as they are
  * until then: a get of the block waits for its readers, as Linux's writer of
  * an rw_semaphore does, and the buffer is not reused. A write-out goes on
- * beside them, since it stores nothing in it. A share counts as a use for the
+ * beside them, since it stores nothing in it, and does not keep them out: it
+ * holds a block that waits for others until all of them are written and the
+ * disk is flushed (`write_follower`), seconds for the block of a directory
+ * that names a new large file, and a reader has no part in that order, as
+ * Linux's `sb_bread` returns a buffer under write-back at once when it is up
+ * to date. A share counts as a use for the
  * release order. Never sleeps. Until the caller gives it back it must not
  * sleep, take a buffer or wait for a lock whose holder may, since that holder
  * may be waiting for the readers.
@@ -686,26 +691,14 @@ uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
 int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
                        uint32_t count);
 
-/**
- * Copy bytes [offset, offset + count) of `dev`'s block `blk` into `out` when
- * the block is held by a write-out alone, which stores nothing in it: 1, or 0
- * for a block held by nobody, by a fill or by a caller that may change it, an
- * absent or discarded one, or a range outside its valid bytes, which
- * `bcache_get` then serves. A write-out keeps a block that waits for others
- * held until all of them are written and the disk is flushed
- * (`write_follower`), seconds for the block of a directory that names a new
- * large file, whose inode waits for its data. A reader has no part in that
- * order, as Linux's `sb_bread` returns a buffer under write-back at once when
- * it is up to date. One step under the cache's spinlock, so any context may
- * call it.
- */
-int bcache_copy_written(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
-                        uint32_t count);
-
 /** Whether `dev`'s block `blk` is in the cache and held, by a write, a fill
  * or a caller, so that a `bcache_get` of it would sleep until the holder
  * lets it go, the length of a disk request when that is a write or a fill. */
 int bcache_busy(block_device_t *dev, uint64_t blk);
+
+/** Whether a get of `dev`'s block `blk` would find it in the cache and wait
+ * for nobody, `bcache_cached` and not `bcache_busy` in one look. */
+int bcache_ready(block_device_t *dev, uint64_t blk);
 
 /**
  * Sleep until nobody holds `dev`'s block `blk`, or at once when the cache

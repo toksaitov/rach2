@@ -1020,17 +1020,12 @@ static void hold(struct bbuf *b)
     *head = b;
 }
 
-/* The buffers held by a write-out alone, under `cache_spin`; read without it
- * as a hint that there is none (`bcache_copy_written`). */
-static volatile uint32_t nwriting;
-
 /** `hold` for a write-out, which stores nothing in `b` until it lets it go,
- * so that a reader may copy its bytes meanwhile; `cache_spin` is held. */
+ * so that readers may share it meanwhile; `cache_spin` is held. */
 static void hold_writing(struct bbuf *b)
 {
     hold(b);
     b->writing = 1;
-    nwriting++;
 }
 
 static int write_barred(const struct bbuf *b);
@@ -1085,10 +1080,7 @@ static void unhold(struct bbuf *b)
     }
     b->hold_next = 0;
     b->holder = -1;
-    if (b->writing) {
-        b->writing = 0;
-        nwriting--;
-    }
+    b->writing = 0;
     b->releases++;
     stat_ready++;
 }
@@ -3370,26 +3362,6 @@ int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void 
     return copied;
 }
 
-int bcache_copy_written(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
-                        uint32_t count)
-{
-    uint32_t flags;
-    struct bbuf *b;
-    int copied = 0;
-
-    if (nwriting == 0) {
-        return 0;
-    }
-    flags = cache_lock();
-    b = index_find(dev, blk);
-    if (b && b->writing && !b->discard && offset <= b->bytes && count <= b->bytes - offset) {
-        k_memcpy(out, b->data + offset, count);
-        copied = 1;
-    }
-    cache_unlock(flags);
-    return copied;
-}
-
 int bcache_busy(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
@@ -3398,6 +3370,16 @@ int bcache_busy(block_device_t *dev, uint64_t blk)
 
     cache_unlock(flags);
     return busy;
+}
+
+int bcache_ready(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+    int ready = b != 0 && !taken(b);
+
+    cache_unlock(flags);
+    return ready;
 }
 
 /** Sleep until nobody holds `dev`'s block `blk`, for `bcache_wait_unheld`

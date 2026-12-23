@@ -134,7 +134,7 @@ static int window_move(struct ext2_mount *em, const struct ext2_node *d, struct 
         if (rc != 0) {
             return rc;
         }
-        w->shared = b ? ext2_block_share(em, b, &w->data) : 0;
+        w->shared = b ? ext2_block_share(em, READ_DATA, b, &w->data) : 0;
     }
     if (!w->shared && (w->how & WINDOW_COPY)) {
         if (!w->copy) {

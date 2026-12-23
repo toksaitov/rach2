@@ -467,18 +467,29 @@ int bcache_copy_cached(block_device_t *dev, uint64_t block, uint32_t offset, voi
     return 1;
 }
 
-/** Copy the bytes of a block another process holds, since every holder of
- * the model is a write-out, which stores nothing in it. */
-int bcache_copy_written(block_device_t *dev, uint64_t block, uint32_t offset, void *out,
-                        uint32_t count)
+/** Share the buffer of a block another process holds, since every holder of
+ * the model is a write-out, which stores nothing in it. A block nobody holds is
+ * left to a get, whose refusals the rows count. */
+struct bbuf *bcache_share(block_device_t *dev, uint64_t block)
 {
     (void)dev;
-    if (block >= TEST_BLOCKS || !busy[block] || offset > BCACHE_BLOCK_BYTES ||
-        count > BCACHE_BLOCK_BYTES - offset) {
+    if (block >= TEST_BLOCKS || !busy[block]) {
         return 0;
     }
-    k_memcpy(out, buffers[block].data + offset, count);
-    return 1;
+    buffers[block].writing = 1;
+    return &buffers[block];
+}
+
+/** Do nothing: the model counts no readers. */
+void bcache_unshare(struct bbuf *buffer)
+{
+    (void)buffer;
+}
+
+/** Whether a get of `block` finds it cached and waits for nobody. */
+int bcache_ready(block_device_t *dev, uint64_t block)
+{
+    return bcache_cached(dev, block) && !bcache_busy(dev, block);
 }
 
 /** Whether another process holds block `block`, as the model says. */
@@ -575,20 +586,6 @@ struct bbuf *bcache_get_status(block_device_t *dev, uint64_t block, int blank, i
     b = blank ? bcache_get_blank(dev, block) : bcache_get(dev, block);
     *error = b ? 0 : (block < TEST_BLOCKS ? -ENOMEM : -EIO);
     return b;
-}
-
-/** The model shares no block, so that every read of one is a copy. */
-struct bbuf *bcache_share(block_device_t *dev, uint64_t block)
-{
-    (void)dev;
-    (void)block;
-    return 0;
-}
-
-/** Do nothing: no block is shared. */
-void bcache_unshare(struct bbuf *buffer)
-{
-    (void)buffer;
 }
 
 /** Note the call and the buffers asked for; the model has every one. */
@@ -1119,7 +1116,7 @@ static void miss_rows(void)
  * it: by a plan that meets the bitmap held, which starts again, by a
  * drain whose bitmap and inode table blocks are held when it would copy, and
  * by an allocation, though its search could read the held bitmap
- * (`bcache_copy_written`), since it goes on to change it.
+ * (`bcache_share`), since it goes on to change it.
  */
 static void busy_rows(void)
 {

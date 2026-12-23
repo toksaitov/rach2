@@ -1479,48 +1479,52 @@ static void pointer_order_rows(void)
     bcache_sync(&vast);
 }
 
-/* What `read_in_write` copied, in the write of block 72 for block 61. */
-static int copied_named, copied_way, copied_past, busy_named;
-static unsigned char copied_byte;
+/* What `read_in_write` read, in the write of block 72 for block 61. */
+static int shared_way, busy_named;
+static unsigned char shared_byte;
 
 /** Another process's reads while the data block 72 of `vast` is on its way
  * for the pointer block 61 that waits for it. */
 static void read_in_write(void)
 {
-    unsigned char byte = 0, two[2];
+    struct bbuf *b;
 
-    busy_named = bcache_busy(&vast, 61);
-    copied_named = bcache_copy_written(&vast, 61, 0, &copied_byte, 1);
-    copied_way = bcache_copy_written(&vast, 72, 0, &byte, 1);
-    copied_past = bcache_copy_written(&vast, 61, BCACHE_BLOCK_BYTES - 1u, two, 2);
+    busy_named = bcache_busy(&vast, 61) && !bcache_ready(&vast, 61);
+    b = bcache_share(&vast, 61);
+    if (b) {
+        shared_byte = b->data[0];
+        bcache_unshare(b);
+    }
+    b = bcache_share(&vast, 72);
+    shared_way = b != 0;
+    if (b) {
+        bcache_unshare(b);
+    }
 }
 
 /**
- * Check that a block a write-out holds is read meanwhile
- * (`bcache_copy_written`), on `vast`: a pointer block held while the data it
- * waits for is written gives its bytes, as the data block in the request
- * does, and a range past its end none; once the write has ended, and while a
- * caller that may change the block holds it, the copy leaves it to a get.
+ * Check that a block a write-out holds is read meanwhile (`bcache_share`), on
+ * `vast`: a pointer block held while the data it waits for is written gives
+ * its bytes, as the data block in the request does; and while a caller that
+ * may change the block holds it, it is left to a get.
  */
 static void written_read_rows(void)
 {
-    unsigned char byte = 0;
     struct bbuf *b;
 
     bcache_invalidate(&vast);
     dirty_for(&vast, 72, 7, 0);
     dirty_pointer_for(&vast, 61, 7, 1);
-    check(bcache_copy_written(&vast, 61, 0, &byte, 1) == 0,
-          "a block nobody holds is left to a get");
+    check(bcache_ready(&vast, 61) && !bcache_ready(&vast, 60),
+          "a cached block nobody holds is ready for a get, and one the cache lacks is not");
     writes_made = 0;
     write_hook = read_in_write;
     check(bcache_sync_block(&vast, 61) == 0 && writes_made == 2 && writes_lba[0] == 72 * 8 &&
-              busy_named && copied_named && copied_byte == 0xC1 && copied_way,
+              busy_named && shared_byte == 0xC1 && shared_way,
           "a pointer block held while the data before it is written is read without a wait");
-    check(!copied_past, "and no byte past its end is");
     b = bcache_get(&vast, 61);
-    check(bcache_copy_written(&vast, 61, 0, &byte, 1) == 0,
-          "a block held by a caller that may change it is not copied");
+    check(bcache_share(&vast, 61) == 0 && !bcache_ready(&vast, 61),
+          "a block held by a caller that may change it is not shared");
     bcache_release(b);
     bcache_invalidate(&vast);
 }
