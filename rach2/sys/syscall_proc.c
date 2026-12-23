@@ -3225,18 +3225,20 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
 }
 
 /**
- * RLIMIT_NPROC for a fork or a clone by `parent`: the threads of its real
- * user, this one included, against its limit; root is not limited, nor a
- * thread with CAP_SYS_RESOURCE or CAP_SYS_ADMIN, as on Linux. Every
- * record counts, as Linux counts every task: each thread of a process, and
- * one that has ended until it is reaped. Counted by the real uid at the
- * time, so a thread that took a new identity with setuid counts for that
- * user. The check follows reclaim, which may sleep, and the new record
- * reserves its count before another building step can sleep. A
- * SCHED_DEADLINE parent without SCHED_RESET_ON_FORK may not fork at all, as
- * Linux's sched_fork refuses it. 0, or -EAGAIN.
+ * RLIMIT_NPROC for a fork or a clone by `parent`, whose new record is
+ * `child`: the threads of its real user, the child included, against its
+ * limit; root is not limited, nor a thread with CAP_SYS_RESOURCE or
+ * CAP_SYS_ADMIN, as on Linux. Every record counts, as Linux counts every
+ * task: each thread of a process, and one that has ended until it is reaped.
+ * Counted by the real uid at the time, so a thread that took a new identity
+ * with setuid counts for that user. The child is charged before it is judged,
+ * as Linux's copy_process looks at the limit after copy_creds, so that threads
+ * that fork at once cannot pass the limit together; two of them may both be
+ * refused where one had room. A SCHED_DEADLINE parent without
+ * SCHED_RESET_ON_FORK may not fork at all, as Linux's sched_fork refuses it.
+ * 0, or -EAGAIN.
  */
-static int32_t fork_nproc(const process_t *parent)
+static int32_t fork_nproc(const process_t *child, const process_t *parent)
 {
     if (parent->sched_policy == SCHED_DEADLINE && !parent->sched_reset) {
         return -EAGAIN; /* Linux's sched_fork refuses a deadline thread's child */
@@ -3245,31 +3247,31 @@ static int32_t fork_nproc(const process_t *parent)
         proc_capable(parent, CAP_SYS_RESOURCE) || proc_capable(parent, CAP_SYS_ADMIN)) {
         return 0;
     }
-    return proc_user_records(parent) >= parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
+    return proc_user_records(child) > parent->rlim[RLIM_NPROC].cur ? -EAGAIN : 0;
 }
 
 /**
  * What a child takes of `parent` besides its memory, files and signals: the
  * session and the process group, which it keeps until it or the parent calls
- * setsid or setpgid, the nice value, the scheduling policy with its
- * parameters, the I/O priority, the OOM score adjustment and its floor,
- * whether it left its controlling terminal, the persona, the limits, copied
- * under the list lock, so that a `prlimit64` of the process reaches a thread
- * being made too (`rlimit_set`), the memory policy, with a reference that
- * `mm_drop` gives back, and the program name, which `execve` sets and a child
- * that never execs would otherwise never have: a daemon that forks itself
- * into the background is such a child, and without it shows in `ps` and in
- * /proc/<pid>/stat with no name. The dumpable flag comes with the address
- * space (`fork_mm`). A thread shares its process's adjustment, since the group
- * it joins keeps it. The credentials came with the record
- * (`alloc_process_fork`), and the seccomp filters come last (`fork_attach`).
+ * setsid or setpgid, and whether it left its controlling terminal
+ * (`proc_share_group`), the nice value, the scheduling policy with its
+ * parameters, the I/O priority, the OOM score adjustment and its floor, the
+ * persona, the limits, copied under the list lock, so that a `prlimit64` of
+ * the process reaches a thread being made too (`rlimit_set`), the memory
+ * policy, with a reference that `mm_drop` gives back, and the program name,
+ * which `execve` sets and a child that never execs would otherwise never have:
+ * a daemon that forks itself into the background is such a child, and without
+ * it shows in `ps` and in /proc/<pid>/stat with no name. The dumpable flag
+ * comes with the address space (`fork_mm`). A thread shares its process's
+ * adjustment, since the group it joins keeps it. The credentials came with the
+ * record (`alloc_process_fork`), and the seccomp filters come last
+ * (`fork_attach`).
  */
 static void fork_ids(process_t *child, const process_t *parent)
 {
     uint32_t flags;
 
-    proc_set_group(child, parent->sid, parent->pgid);
-    child->pgrp_serial = parent->pgrp_serial;
+    proc_share_group(child, parent);
     child->nice = parent->nice;
     child->ioprio = parent->ioprio;
     child->sched_policy = parent->sched_policy;
@@ -3297,7 +3299,6 @@ static void fork_ids(process_t *child, const process_t *parent)
     if (child->tg != parent->tg) {
         child->tg->oom_score_adj = parent->tg->oom_score_adj;
         child->tg->oom_score_adj_min = parent->tg->oom_score_adj_min;
-        child->tg->tty_detached = parent->tg->tty_detached;
     }
     child->persona = parent->persona;
     flags = tasklist_read_lock();
@@ -3599,6 +3600,12 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     if (!child) {
         return NULL;
     }
+    rc = fork_nproc(child, parent);
+    if (rc != 0) {
+        free_process(child);
+        *error = rc;
+        return NULL;
+    }
 
     if (fork_mm(child, parent->mm, req->flags) != 0) {
         free_process(child);
@@ -3706,10 +3713,6 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         goto out_delay;
     }
     regions_balance();
-    rc = fork_nproc(parent);
-    if (rc != 0) {
-        goto out_delay;
-    }
     child = fork_build(parent, req, &rc);
     if (!child) {
         goto out_delay;

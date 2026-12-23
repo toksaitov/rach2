@@ -428,14 +428,18 @@ uint32_t proc_records(void)
     return *(volatile uint32_t *)&pid_records;
 }
 
-void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
+void proc_share_group(process_t *p, const process_t *with)
 {
     uint32_t flags = tasklist_write_lock();
 
     group_remove(p);
-    p->sid = sid;
-    p->pgid = pgid;
+    p->sid = with->sid;
+    p->pgid = with->pgid;
+    p->pgrp_serial = with->pgrp_serial;
     group_insert(p);
+    if (p->tg != with->tg) {
+        p->tg->tty_detached = with->tg->tty_detached;
+    }
     tasklist_write_unlock(flags);
 }
 
@@ -1371,7 +1375,7 @@ static int process_stdio(process_t *p)
  * pid is `pid_next`'s, and when
  * every id is in use the result is NULL with `*error` -EAGAIN; any other
  * failure sets it to -ENOMEM. fork gives the child the parent's session
- * and process group in place of its own (`proc_set_group`).
+ * and process group in place of its own (`proc_share_group`).
  */
 static process_t *process_alloc(const process_t *parent, int thread, int share_fs, int32_t *error)
 {

@@ -55,7 +55,7 @@ static void proc_set_tracer(struct process *p, uint32_t tgid);
 static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
-static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
+static void proc_share_group(struct process *p, const struct process *with);
 static uint32_t proc_user_records(const struct process *p);
 static void proc_tick_signal(struct process *p, int signo);
 static int proc_tick_signals_due(void);

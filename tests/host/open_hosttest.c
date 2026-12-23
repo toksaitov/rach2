@@ -1952,6 +1952,11 @@ void vm_file_put(struct vm_file *f)
     check(0, "unexpected put of a mapping");
 }
 
+/* The caller's buffer that `vfs_read` finds absent at every copy, and the
+ * times it did, for the refused-buffer row. */
+static const char *absent_buf;
+static uint32_t absent_len, absent_reads;
+
 /** Read the race row's disk, whose first page is all 'a' and second all
  * 'b'; a read of the first page sleeps for the disk, and the other thread
  * maps the file and stores into its second page then (`race_map`). Fail
@@ -1975,6 +1980,10 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
         return -EIO;
     }
     check(mnt == &race_mount, "a racing read reads its own file");
+    if (absent_buf && (char *)buf >= absent_buf && (char *)buf < absent_buf + absent_len) {
+        absent_reads++;
+        return -EFAULT;
+    }
     race_reads++;
     if (offset >= sizeof(resident_pages)) {
         return 0;
@@ -6275,6 +6284,44 @@ static void resident_race_once(int cache, const char *how)
     row_end();
 }
 
+/**
+ * A read whose buffer the file system finds absent at each of its copies, as
+ * beside threads that fork and map, returns the file's bytes by way of a
+ * kernel page, or with `full` set, which leaves the heap no room, of a smaller
+ * buffer on the stack, and gives the page back.
+ */
+static void absent_buffer_once(int full, const char *how)
+{
+    static char out[2 * PAGE_SIZE];
+    struct open_file ofd;
+    int before;
+
+    row_begin();
+    k_memset(&ofd, 0, sizeof(ofd));
+    race_mount.type = &vfs_ext2_type;
+    ofd.vmnt = &race_mount;
+    ofd.vnode = &node;
+    ofd.ino = 77;
+    k_memset(out, 0, sizeof(out));
+    race_row = race_mapped = 1;
+    race_reads = absent_reads = 0;
+    absent_buf = out;
+    absent_len = sizeof(out);
+    before = allocations;
+    fail_after = full ? 0 : -1;
+    check(file_read_plain(&ofd, (char __user *)out, sizeof(out), 0) == (int32_t)sizeof(out), how);
+    fail_after = -1;
+    check(out[0] == 'a' && out[PAGE_SIZE - 1] == 'a' && out[PAGE_SIZE] == 'b' &&
+              out[2 * PAGE_SIZE - 1] == 'b',
+          "a read by way of a kernel buffer returns the file's bytes in order");
+    check(absent_reads == race_reads && race_reads == (full ? sizeof(out) / 256u : 2u),
+          "each piece is tried in the caller's buffer first");
+    check(allocations == before, "the kernel page is given back");
+    absent_buf = NULL;
+    race_row = race_mapped = 0;
+    row_end();
+}
+
 /** Writes update a mapping made during refault, and core writes do likewise. */
 static void mapped_writers(void)
 {
@@ -6399,6 +6446,8 @@ static void resident_race(void)
 {
     resident_race_once(0, "a read through the file system returns both pages");
     resident_race_once(1, "a read through the file page cache returns both pages");
+    absent_buffer_once(0, "a read whose buffer is absent at each copy returns both pages");
+    absent_buffer_once(1, "it returns both pages when the heap has no room");
 }
 
 /**

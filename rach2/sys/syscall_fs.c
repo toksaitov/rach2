@@ -10104,6 +10104,31 @@ static int file_read_cut(const struct open_file *ofd)
 }
 
 /**
+ * Read up to `count` bytes, and at most a page, of the file of `ofd` at `pos`
+ * into the user's `buf` by way of a kernel page, or of a smaller buffer on the
+ * stack when the heap has no room: the type then copies into memory that
+ * cannot go, and the copy to the user takes its faults with none of the type's
+ * locks held. The bytes read, which end before the first the caller cannot
+ * write, 0 at the end, -EFAULT when that is the first, or the type's error.
+ */
+static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_t count,
+                                uint64_t pos)
+{
+    char small[256];
+    char *page = kmalloc(PAGE_SIZE);
+    char *from = page ? page : small;
+    uint32_t room = page ? PAGE_SIZE : (uint32_t)sizeof(small), left;
+    int32_t r = vfs_read(ofd->vmnt, ofd->fhandle, from, count < room ? count : room, pos);
+
+    if (r > 0) {
+        left = (uint32_t)copy_to_user(buf, from, (uint32_t)r);
+        r = left < (uint32_t)r ? r - (int32_t)left : -EFAULT;
+    }
+    kfree(page);
+    return r;
+}
+
+/**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
  * `buf` through the file page cache (`filecache_file_read`) or the file
  * system, which a caller without the big lock reaches with it, since the
@@ -10113,7 +10138,12 @@ static int file_read_cut(const struct open_file *ofd)
  * first the read stops when `file_read_cut` says the page must come from a
  * mapping's page in memory; the file system's read of an ext2 file, the one
  * type a shared mapping keeps pages in memory of, goes a page at a time for
- * that. The bytes read, 0 at the end, or the type's error.
+ * that. A type that answers -EFAULT found pages of `buf` absent at each of its
+ * copies, though they can be had: another thread's fork, mmap or madvise takes
+ * them between the fault and the copy (`vm_resident`), any number of times. The
+ * piece is then read by way of a kernel page (`file_read_copied`), whose copy
+ * says whether `buf` can be written. The bytes read, 0 at the end, or the
+ * type's error.
  */
 static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t count,
                                uint64_t pos)
@@ -10140,6 +10170,10 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
             break;
         }
         r = vfs_read(ofd->vmnt, ofd->fhandle, (char __force *)buf + done, piece, pos + done);
+        if (r == -EFAULT) {
+            r = file_read_copied(ofd, buf + done, piece, pos + done);
+            piece = r > 0 ? (uint32_t)r : piece;
+        }
         if (r <= 0) {
             break;
         }
