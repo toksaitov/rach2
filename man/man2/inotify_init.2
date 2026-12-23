@@ -83,8 +83,8 @@ made reports of itself.
 A rename of it.
 .It Dv IN_DELETE_SELF
 The removal of its last link, or of the directory.
-A watch added after that, through a descriptor still open on the file,
-reports it at the last close.
+On ext2 a watch added after that, through a descriptor still open on the
+file, reports it at the last close.
 .El
 .Pp
 A watch of a directory reports the same of the directory, and these of
