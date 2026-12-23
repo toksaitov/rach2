@@ -211,8 +211,9 @@ void ovl_names_ops(struct vfs_ops *ops);
 int ovl_link_real(const struct vfs_ref *dir, const char *name, void *node);
 
 /** Remove the file, or the directory, `name` from the directory `dir` of the
- * upper file system, whose lock and the inode's it takes: 0 or a negative
- * errno. */
+ * upper file system, whose lock it takes: 0 or a negative errno. The type locks
+ * the inode, and no hold here keeps one with no other name past the call, since
+ * its blocks and its number would then be given back after other writes. */
 int ovl_remove_real(const struct vfs_ref *dir, const char *name, int directory);
 
 /** Link a backing node to a free temporary name in the work directory. */

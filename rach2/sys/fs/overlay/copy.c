@@ -129,16 +129,11 @@ int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const
 
 int ovl_remove_real(const struct vfs_ref *dir, const char *name, int directory)
 {
-    struct vfs_ref child;
     int rc;
 
     vfs_node_lock(dir);
-    rc = vfs_child_lock(dir, name, &child);
-    if (!rc) {
-        rc = directory ? vfs_rmdir(dir->mnt, dir->node, name)
-                       : vfs_unlink_name(dir->mnt, dir->node, name, 0);
-    }
-    vfs_child_unlock(&child);
+    rc = directory ? vfs_rmdir(dir->mnt, dir->node, name)
+                   : vfs_unlink_name(dir->mnt, dir->node, name, 0);
     vfs_node_unlock(dir);
     return rc;
 }
