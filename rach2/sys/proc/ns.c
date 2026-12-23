@@ -25,6 +25,7 @@
 #include "../klog.h"
 #include "../lib/ksignal.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
 #include "../mm/usercopy.h"
@@ -113,7 +114,7 @@ static int ns_first(const struct ns_common *c)
 
 void ns_get(struct ns_common *c)
 {
-    c->refs++;
+    ref_get(&c->refs);
 }
 
 /** Free the copies from the heap of the map `m`. */
@@ -160,7 +161,7 @@ static void mntns_gone(struct mntns *m)
 
 void ns_put(struct ns_common *c)
 {
-    if (!c || ns_first(c) || --c->refs != 0) {
+    if (!c || ns_first(c) || !ref_put(&c->refs)) {
         return;
     }
     switch (c->kind) {
@@ -1215,7 +1216,7 @@ static struct pidns *pidns_new(struct pidns *parent, struct userns *owner, int32
 /** Drop a reference to the set `s`, and with the last its namespaces. */
 static void nsset_put(struct nsset *s)
 {
-    if (!s || s == &init_nsset || --s->refs != 0) {
+    if (!s || s == &init_nsset || !ref_put(&s->refs)) {
         return;
     }
     ns_put(&s->mnt->c);
@@ -1627,7 +1628,7 @@ int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags)
             return err;
         }
     } else if (set != &init_nsset) {
-        set->refs++;
+        ref_get(&set->refs);
     }
     child->nsset = set == &init_nsset ? NULL : set;
     if (flags & CLONE_NEWNS) {

@@ -69,8 +69,12 @@ struct cow_copy;
 #define MM_RSS_KINDS 3
 
 struct mm {
-    uint32_t users;
-    uint32_t holds;
+    /* Two counts (refcount.h), as Linux's mm_users and mm_count: the
+     * threads and the readers that use the space's memory (`mm_get`), and
+     * the holders of the record alone (`mm_hold`), of which the users
+     * together are one. */
+    volatile unsigned int users;
+    volatile unsigned int holds;
     /* The regions' lock, as Linux's mmap_lock: held to read by a fault, a
      * copy, a pin and a walk of the regions, and to write by every change
      * of the regions (`mmap_read_lock`, `mmap_write_lock`). */
@@ -305,14 +309,16 @@ int mm_get_live(struct mm *mm);
  * releases the pins charged to the space (`mmn_release`), frees the pages,
  * the page tables, the directory and the regions, lets go of the program's
  * file and releases the files its regions mapped, either of which may
- * sleep, and then drops the users' hold. Its directory must not be the one
- * in use, which the caller switches away from first. The directory leaves
- * the space, its count and the table of spaces by directory before its
- * pages are freed, so that the walks, which give way every bounded batch
- * (`free_user_pages`), work on tables nothing else reaches: a holder that
- * is not a user finds no directory, as after the put. Linux's exit_mmap
- * likewise frees the regions with preemption on and the space unreachable
- * (mm/mmap.c:1957-1969).
+ * sleep, and then drops the users' hold. A caller that still runs on the
+ * directory, as a reader of another process's space may, goes to the
+ * kernel's with the last count; a thread that gives up its own space goes
+ * there before its put (`mm_drop`), since another holder's may be the last.
+ * The directory leaves the space, its count and the table of spaces by
+ * directory before its pages are freed, so that the walks, which give way
+ * every bounded batch (`free_user_pages`), work on tables nothing else
+ * reaches: a holder that is not a user finds no directory, as after the put.
+ * Linux's exit_mmap likewise frees the regions with preemption on and the
+ * space unreachable (mm/mmap.c:1957-1969).
  */
 void mm_put(struct mm *mm);
 
@@ -454,12 +460,12 @@ struct process;
  */
 void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end);
 
-/** Take `p`'s address space from it and drop its user's count, loading the
- * kernel's directory first when this is the last user and its directory is
- * the one in use. `p` is left with none, as a kernel thread has none, and
- * without the memory policy set_mempolicy gave it. The
- * last user records the space's peak resident size in the thread group's
- * `maxrss_kb` when it is the largest yet, for `ru_maxrss`. */
+/** Take `p`'s address space from it and drop its user's count, once the
+ * calling thread, when it is `p`, runs on the kernel's directory. `p` is
+ * left with none, as a kernel thread has none, and without the memory policy
+ * set_mempolicy gave it. The space's peak resident size becomes the thread
+ * group's `maxrss_kb` when it is the largest yet, for `ru_maxrss`: noted by
+ * each thread, where Linux's do_exit notes it at the last one's end. */
 void mm_drop(struct process *p);
 
 /** The pages of `mm` in memory: the present user pages of its page tables,

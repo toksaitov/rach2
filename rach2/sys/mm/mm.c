@@ -12,6 +12,7 @@
 #include "../fs/vfs.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/refcount.h"
 #include "../panic.h"
 #include "../proc/process.h"
 #include "../proc/smp.h"
@@ -347,16 +348,12 @@ static void rss_clear(struct mm *mm)
 
 void mm_get(struct mm *mm)
 {
-    mm->users++;
+    ref_get(&mm->users);
 }
 
 int mm_get_live(struct mm *mm)
 {
-    if (mm->users == 0) {
-        return 0;
-    }
-    mm->users++;
-    return 1;
+    return ref_get_live(&mm->users);
 }
 
 /** A victim's space stays on the list that the choice of a victim waits for
@@ -366,8 +363,11 @@ void mm_put(struct mm *mm)
 {
     struct page_dir *dir;
 
-    if (!mm || --mm->users != 0) {
+    if (!mm || !ref_put(&mm->users)) {
         return;
+    }
+    if (_curr_dir == mm->dir) {
+        switch_page_directory(_kernel_dir);
     }
     mmn_release(mm);
     arch_mm_release(mm);
@@ -397,12 +397,12 @@ void mm_put(struct mm *mm)
 
 void mm_hold(struct mm *mm)
 {
-    mm->holds++;
+    ref_get(&mm->holds);
 }
 
 void mm_unhold(struct mm *mm)
 {
-    if (!mm || --mm->holds != 0) {
+    if (!mm || !ref_put(&mm->holds)) {
         return;
     }
     kfree(mm->exe);
@@ -723,18 +723,18 @@ void mm_drop(struct process *p)
     if (!mm) {
         return;
     }
-    if (mm->users == 1 && p->tg) {
+    if (p->tg) {
         unsigned long kb = mm_resident_peak(mm) * (PAGE_SIZE / 1024u);
 
         if (kb > p->tg->maxrss_kb) {
             p->tg->maxrss_kb = kb;
         }
     }
-    if (mm->users == 1 && _curr_dir == mm->dir) {
-        switch_page_directory(_kernel_dir);
-    }
     p->mm = NULL;
     p->space_root = 0;
     p->page_dir = NULL;
+    if (p == current_proc) {
+        switch_page_directory(_kernel_dir);
+    }
     mm_put(mm);
 }

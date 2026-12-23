@@ -44,7 +44,7 @@
 /* What every namespace has: its references, its inode number in nsfs, its
  * kind, and the user namespace that owns it, NULL for the first. */
 struct ns_common {
-    uint32_t refs;
+    volatile unsigned int refs; /* refcount.h */
     uint32_t inum;
     uint32_t kind;
     struct userns *owner;
@@ -172,7 +172,7 @@ struct cgroupns {
  * the processes that inherit them and changed by a copy, as Linux's nsproxy
  * is: `pid_children` is the PID namespace its next children are made in. */
 struct nsset {
-    uint32_t refs;
+    volatile unsigned int refs; /* refcount.h */
     struct mntns *mnt;
     struct netns *net;
     struct utsns *uts;

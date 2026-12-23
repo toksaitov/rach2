@@ -75,6 +75,7 @@
 #include "mm/vm.h"
 #include "lib/kuser.h"
 #include "lib/kstring.h"
+#include "lib/refcount.h"
 #include "display/fb.h"
 #include "speaker.h"
 #include "audio/audio.h"
@@ -311,22 +312,25 @@ void proc_files_put(process_t *p)
     }
 }
 
+/** Drop a holder's count of the directories and umask `fs`, or nothing for
+ * NULL; the last lets go of the two directories' holds, which may sleep,
+ * and frees them. */
+static void fs_put(struct fs_struct *fs)
+{
+    if (!fs || !ref_put(&fs->refs)) {
+        return;
+    }
+    vfs_dirs_put(fs);
+    kfree(fs->cwd_long);
+    kfree(fs);
+}
+
 void proc_fs_put(process_t *p)
 {
     struct fs_struct *fs = p->fs;
 
-    if (!fs) {
-        return;
-    }
-    if (fs->refs == 1) {
-        vfs_cwd_clear(p);
-        vfs_root_clear(p);
-        kfree(fs->cwd_long);
-        kfree(fs);
-    } else {
-        fs->refs--;
-    }
     p->fs = NULL;
+    fs_put(fs);
 }
 
 /**
@@ -1849,7 +1853,7 @@ static int exec_traced(void)
 static int exec_fs_shared(void)
 {
     const process_t *t;
-    int sharers = 0;
+    unsigned int sharers = 0;
 
     for (t = proc_list; t; t = t->next) {
         if (t->tg == current_proc->tg && t->fs == current_proc->fs) {
@@ -2604,7 +2608,7 @@ int32_t proc_fs_unshare(void)
     current_proc->fs = own;
     vfs_cwd_set(current_proc, was->cwd_mnt, was->cwd_node);
     vfs_root_set(current_proc, was->root_mnt, was->root_node);
-    was->refs--;
+    fs_put(was);
     return 0;
 }
 
