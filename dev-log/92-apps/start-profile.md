@@ -110,9 +110,22 @@ One thread's calls in microseconds with warm caches, the first of two runs that 
 
 The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory is free, so with 3 GiB of 16 free it reads nothing.
 
+`login.py` on the system that has the service, by logins of the account in turn, seconds to the drawn window:
+
+| | With the service | Without |
+|---|---:|---:|
+| Chromium, 1 s after the panel | 3.00, 3.09, 3.41 | 3.07, 3.09, 3.17 |
+| Chromium, 1 s after the reader began | 3.95, 3.97, 4.03 | 3.75, 3.86, 3.97 |
+| Steam, 1 s after the reader began | 20.1, 20.8 | 19.5, 20.7 |
+
+* The reader begins 11 to 15 s after the login and needs some 20 s when nothing else runs, so a program started sooner gains nothing. The panel is loaded after 2.4 to 2.6 s with the service and without it.
+* Beside an open Chromium it rested a second after each piece and gave up after two minutes, though the disks were idle during most rests.
+* With Chromium running and the memory taken down to 1 GiB while it read, it ended by itself, and no page was swapped or taken back.
+
 ## Limits
 
 * Under Linux what is written goes to a tmpfs above the read-only partitions, so a rename, an unlink and an fsync wait for no disk there. Reads, page faults, opens and the processors' time compare.
 * The calls of a 32-bit program count under their i386 numbers and so under a wrong cause. Steam's client is of 64 bits, but for a few of its helpers.
 * `waits.c` reads `/proc`, which takes the big lock on Rach2, so a hold of its own can be the longest of a start. The table names the process.
 * Linux's `kernel` row leaves out interrupts, which the rows by cause have.
+* A session of `login.py` is not at the seat, so the network applet's scan asks for a password in a dialog, which fails on Rach2 for want of `SO_PEERPIDFD`. Each login leaves three failed units of `polkit-agent-helper@`, which `systemctl reset-failed` clears.
