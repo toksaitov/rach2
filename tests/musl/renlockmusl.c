@@ -11,10 +11,10 @@
  *
  *   inside  one renames a directory in p, the other p itself
  *   rmdir   one renames a directory in p, the other tries to remove p
- *   move    one moves a mount to t and back, the other tries to remove t,
- *           beside a process whose working directory is on the mount and
- *           whose root, r, is not, and which makes and removes a file in r,
- *           so that the move waits for the lock of r
+ *   move    one moves a mount from r/s to r/t and back, the other tries to
+ *           remove r/t, beside a process whose root is r and whose working
+ *           directory is on the mount, and which makes and removes a file in
+ *           r, so that the move, which asks for the path of r, waits for it
  *   order   a mount is below p/a: one renames a and the other p at once
  *   placed  one mounts below p while the other renames p
  *   copied  one takes a mount namespace of its own while the other renames
@@ -75,10 +75,10 @@ static void fail(const char *what)
 static void cleanup(void)
 {
     static const char *const mounts[] = {"/x",   "/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m",
-                                         "/p/m", "/q/m",   "/s",     "/t"};
+                                         "/p/m", "/q/m",   "/s",     "/r/s",   "/r/t"};
     static const char *const dirs[] = {"/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m", "/p/a", "/p/b",
                                        "/q/a",   "/q/b",   "/p/m",   "/q/m",   "/p",   "/q",
-                                       "/x",     "/s",     "/t/k",   "/t",     "/r"};
+                                       "/x",     "/s",     "/r/s",   "/r/t/k", "/r/t", "/r"};
     char path[64];
     size_t i;
 
@@ -258,21 +258,21 @@ static void remove_outer(int i)
     }
 }
 
-/** Move the mount from s to t and back. */
+/** Move the mount to r/t and back. */
 static void move_mount(int i)
 {
     (void)i;
-    if (mount(TOP "/s", TOP "/t", NULL, MS_MOVE, NULL) != 0 ||
-        mount(TOP "/t", TOP "/s", NULL, MS_MOVE, NULL) != 0) {
+    if (mount(TOP "/r/s", TOP "/r/t", NULL, MS_MOVE, NULL) != 0 ||
+        mount(TOP "/r/t", TOP "/r/s", NULL, MS_MOVE, NULL) != 0) {
         fail("move a mount");
     }
 }
 
-/** Try to remove t, which a mount is on or a directory in. */
+/** Try to remove r/t, which a mount is on or a directory in. */
 static void remove_target(int i)
 {
     (void)i;
-    if (rmdir(TOP "/t") == 0 || (errno != EBUSY && errno != ENOTEMPTY)) {
+    if (rmdir(TOP "/r/t") == 0 || (errno != EBUSY && errno != ENOTEMPTY)) {
         fail("rmdir of a mount's target");
     }
 }
@@ -457,9 +457,8 @@ static void names_reset(void)
     }
 }
 
-/** Start the process of the row `move`: its working directory is on the
- * mount at s and its root is r, where it works, so that a move of the mount
- * asks for the path of r and waits for its lock. */
+/** Start the process of the row `move`, with its root at r, where it works,
+ * and its working directory on the mount at r/s. */
 static void dweller_start(void)
 {
     int ready[2];
@@ -469,7 +468,7 @@ static void dweller_start(void)
         fail("fork");
     }
     if (dweller == 0) {
-        if (chdir(TOP "/s") != 0 || chroot(TOP "/r") != 0 || write(ready[1], "r", 1) != 1) {
+        if (chroot(TOP "/r") != 0 || chdir("/s") != 0 || write(ready[1], "r", 1) != 1) {
             _exit(1);
         }
         for (;;) {
@@ -507,10 +506,16 @@ static void rows(void)
     names_reset();
     pair_run("rmdir", &rmdir_pair);
     make("/r");
-    make("/t");
-    make("/t/k");
+    make("/r/s");
+    make("/r/t");
+    make("/r/t/k");
+    mount_on("renlock", "/r/s");
     dweller_start();
     pair_run("move", &move_pair);
+    if (waitpid(dweller, NULL, WNOHANG) != 0) {
+        dweller = 0;
+        fail("the process on the mount ended");
+    }
     cleanup();
 
     make("/p");
