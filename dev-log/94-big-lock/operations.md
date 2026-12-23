@@ -56,7 +56,7 @@ c4d24dd23 is a repair on the way: the boot's check of the tick counted five halt
 
 **In a whole start in a guest none of this shows.** Two rounds of three warm starts each gave 4.30 and 3.87 thousand million cycles of the kernel before and 4.04 and 3.96 after: the rounds of one kernel differ more than the kernels do.
 
-**The 16-page fault is still ten times Linux's.** The plugin below gives some 710 instructions for each page, in many small steps: the page's count, the record of its mapping, the group's charge, the list for reclaim. Linux does each once for a folio, a run of pages that lie together in memory. For the start of IDEA that is worth some 7 ms of processor time, so it waits.
+**The 16-page fault is still ten times Linux's.** The plugin below gives some 710 instructions for each page, in many small steps: the page's count, the record of its mapping, the group's charge, the list for reclaim. Linux does each once for a folio, a run of pages that lie together in memory. On the LENOVO the mapping of the pages around a fault (`share_around`) took 114 ms of processor time in a start of IDEA before 29fad22e7, by its stacks, so Linux's way is worth up to some 80 ms there.
 
 **The end of a thread.** `proc_ref_put` freed the record by `call_rcu_hurry`, which wakes the thread of the grace periods at once, by an interrupt to another processor, for every record. It was kept when `call_rcu` was changed to wait for the tick, because `cowregrant` read the record of a dead process as a leak. That test waits until `RcuPending` is 0 since 958d3c4ad, as `ofdprobe` does. The other tests that fork and read the memory in use allow for a fall only, and a record that comes back late cannot cause one that counts.
 
