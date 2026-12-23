@@ -1,6 +1,6 @@
 # The copy of an address space and its end
 
-94-5.1 of [plan.md](plan.md): the copying of page tables in `fork` and the freeing of a dead address space without the big lock. Written on 23 December 2026 on `later/address-spaces`, e7602edd4, four commits over `later/held-counts` 9c1f8bf21, and not installed. The programs are `address-spaces/spaces.c` and `address-spaces/fork-recv.c`.
+94-5.1 of [plan.md](plan.md): the copying of page tables in `fork` and the freeing of a dead address space without the big lock. Written on 23 December 2026 on `later/address-spaces`, 93fa60430, with `later/process-list` 166e20382 merged in, and not installed. The programs are in `address-spaces/`.
 
 * **Both ran whole under the big lock.** A fork of a program with 64 MiB of small pages held it for 0.9 ms, and the child's end for 0.5 ms more. It was let go for a moment after each page table when another processor asked.
 * **Neither needs it.** The parent's regions' lock keeps the parent's tables still, and nothing else reaches the child's, nor those of a space that nobody uses any more.
@@ -37,7 +37,12 @@ Ours have no such walk yet. Reclaim takes the regions' lock to read, by a try, b
 
 The same holds for `munmap`, `mprotect` and `mremap`, with one difference: they take the regions' lock without the big lock. They need one take of the big lock after it, or the check without a fault that step 3 below brings.
 
-**Reclaim's takes stand in the way of one more step, not of these.** Reclaim finds a space through the directory of a record in the reverse map (`mm_dir_call`). The space stays while reclaim looks at it only because the big lock is held and nothing sleeps. `mm_put` takes the directory out of the table of spaces under the big lock and only then lets it go, so a look either comes before or finds nothing. An `mm_put` that begins without the big lock, as the end of a process will (94-5.3), needs step 2 below first.
+**Who finds a space without being its user stood in the way of the rest of its end.** There are two:
+
+* Reclaim comes by a record of the reverse map, which names the directory (`mm_dir_call`).
+* The walks that take a file's or a device's pages back, or write access to them, come by the object's list of spaces (`paging_zap_spaces`, `paging_wrprotect_spaces`).
+
+Both read the directory and then took the regions' lock, and only the big lock kept the space from ending in between. A walk that had to wait for the lock even took a user's count of the space. For one that was ending, that count was the first after the last, and its put ended the space a second time. Now the end takes the directory away with the regions' lock held to write. Both hold the record, take the lock and read the directory under it.
 
 ## The steps
 
@@ -47,9 +52,10 @@ The same holds for `munmap`, `mprotect` and `mremap`, with one difference: they 
 | | The copy without it (`paging_fork_copy`) | 20974f834 |
 | | References, records of the reverse map and counts for 16 pages at a time, in place of three locks for each page | d35d0cf50 |
 | | A cache line for each of the reverse map's 64 locks of chains | e7602edd4 |
-| 2 | Reclaim holds the space it finds, and `mm_put` takes the directory away under the regions' lock held to write, as `exit_mmap` frees the tables. Then an `mm_put` may begin without the big lock | next, wanted by 94-5.3 |
+| 2 | Reclaim and the walks of an object's spaces hold the space they find, and its end takes the directory away under the regions' lock held to write, as `exit_mmap` frees the tables. The end takes the big lock itself for the ranges of drivers and the files alone, so an `mm_put` may begin with it or without it | 93fa60430 |
 | 3 | A copy to a program's page that ends short in place of a check beforehand, as Linux's `copy_page_to_iter` with faults off: ext2's reads (94-4), the sockets, whose `recv_lock` sleeps, so that their copy may simply fault, as Linux's `tcp_recvmsg` does (94-7). `vm_resident` goes, and with it the last need of `unmap_user_range`, `paging_protect_range` and `paging_move_range` for the big lock | with 94-4 and 94-7 |
 | 4 | The rest of `fork_mm`: the regions' copy (`vm_copy`) and the lists of the files it joins | with 94-5.3 |
+| 5 | The list of the spaces that keep a program's file (`exe_list`), for which each end still takes the big lock, by a lock of its own; the close of the file comes with 94-6 | open |
 
 ## What it gives
 
@@ -77,7 +83,7 @@ A neighbour on another processor that calls `umask` without a pause, while a pro
 **What is left, by the profile of four at once:**
 
 * **The reverse map.** A record for each entry comes from one pool under one lock, and each frame's chain is under one of 64. In four forks of 4 MiB the waits for the two were 49 of 100 samples; since each chain's lock has a cache line of its own, such a fork is a tenth faster. Linux keeps no record for an entry: a region finds its pages by arithmetic, through its `anon_vma`. That is a change of the reverse map's design and belongs with reclaim, 94-9.7. A small stock of records for each processor would take the pool's lock out before it.
-* **Huge pages.** A fork splits each into 512 entries, copies them and makes the parent's huge again. Linux copies one entry (`copy_huge_pmd`, `mm/huge_memory.c:1786`): 15 us where we need 415. No step has it yet.
+* **Huge pages.** A fork splits each into 512 entries, copies them and makes the parent's huge again. Linux copies one entry (`copy_huge_pmd`, `mm/huge_memory.c:1786`): 15 us where we need 415. That is 94-5.4.
 * **Small programs.** What four at once wait for is the big lock around the rest of `fork`, the end and `wait4`: 94-5.3.
 
 ## What proves it
@@ -85,8 +91,9 @@ A neighbour on another processor that calls `umask` without a pause, while a pro
 Each once, in guests in memory.
 
 * **A store with no fault expected beside a fork.** `fork-recv.c`: two threads receive from a TCP connection while a third forks, with a wait of 300 us in the kernel between the check and the store, and a line for each store that faults. A kernel whose check does not try the regions' lock: 319 such stores in 620 forks. The branch: none in 642.
-* **Every other change beside a fork.** `forkyieldmusl`, kinds `small` and `huge`, with a wait of 2 ms after each page table of a program with a second thread: 41 cases, `munmap`, `mremap`, `mprotect`, a truncation, a pin, stores of the program and by `process_vm_writev`, an exit, an `exec` and the memory's take-back among them. In all but 3 of the 328 rounds the change began inside the fork. All pass. On i686 the kind `small` passes on the kernel as built.
-* **The lock checker** has nothing to report under `spaces.c` and `fork-recv.c`.
-* **The host test of the processors** has a row for `bkl_pause` and passes. The other host tests that include these files link, but for `devmap_hosttest` and `paging_hosttest`, which missed a stub before and get it from `later/process-list`.
+* **Every other change beside a fork.** `forkyieldmusl`, all three kinds, with a wait of 2 ms after each page table: 62 cases, `munmap`, `mremap`, `mprotect`, a truncation, a pin, stores of the program and by `process_vm_writev`, an exit, an `exec`, the memory's take-back and `swapoff` among them. In all but 3 of the 496 rounds the change began inside the fork. The kind `out` has some 580 of the program's 4,096 pages in a swap area at the fork. All pass. On i686 the kind `small` passes on the kernel as built.
+* **An end beside who finds the space.** `end-reclaim.c`: programs that map a file and end without a pause, in a group too small for the file, while another process syncs it, with waits that make them meet. A kernel whose walk takes a user's count, as before, stops at the first wait for a space that is ending. With the repair reclaim met 778 spaces that had ended under its look and the walk waited 5 times for one that was ending; every page was right. Without reclaim's hold nothing broke either, since the end still takes the big lock for its files before its record goes. The hold is there for the day it does not.
+* **The lock checker** has nothing to report under `spaces.c`, `fork-recv.c` and `end-reclaim.c`.
+* **The host test of the processors** has a row for `bkl_pause` and passes. The other host tests that include these files link and were not run.
 
-**Not checked:** `forkyieldmusl` of the kind `out`, a fork while reclaim takes the pages to a swap area; the suites; the LENOVO.
+**Not checked:** the suites; the LENOVO.
