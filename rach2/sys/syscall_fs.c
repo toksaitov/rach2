@@ -3478,8 +3478,6 @@ struct handle_want {
 
 static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want);
 static int32_t open_path(const char *name, int flags, const struct handle_want *want);
-static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, const char *name,
-                            int flags);
 static int32_t proc_fd_open_path(const struct vpath *vp, int flags);
 
 static int32_t open_named(const char *name, int flags, uint32_t mode, int end, int reserved);
@@ -7104,35 +7102,79 @@ static int32_t open_cached_file(int fd, const char *path, struct unlocked_path *
 }
 
 /**
- * Resolve an O_PATH name by the cached walk. Only mounted types whose
- * attributes may be read without the big lock and whose node needs no pin
- * may finish here. The description takes the walk's holds, without opening
- * the node or checking its access mode. The full walk handles other types.
+ * Publish a naming descriptor in the reserved slot `fd`. The description
+ * takes the walk's node hold and name record, and its own mount reference.
+ * The caller has checked the node type and taken any pin it needs.
+ */
+static int32_t path_publish(struct vfs_ref *ref, struct vfs_name *name_entry, const char *name,
+                            int flags, int fd, int is_dir)
+{
+    fd_entry_t *entry = fd_slot(current_proc->fds, fd);
+    krffs_node_t *node = ref->node;
+
+    entry->type = is_dir ? FD_TYPE_DIR : FD_TYPE_FILE;
+    entry->node = (mnt_is_root(ref->mnt) && node != krffs_fs->node) ? node : NULL;
+    if (!mnt_is_root(ref->mnt)) {
+        ofd_record_path(entry->ofd, name);
+    }
+    entry->ofd->name = name_entry;
+    entry->ofd->vmnt = ref->mnt;
+    entry->ofd->vnode = ref->node;
+    entry->ofd->fhandle = NULL;
+    vfs_desc_open(ref->mnt);
+    vfs_leave(ref->mnt);
+    entry->flags = FD_FLAG_PATH | ((flags & O_CLOEXEC) ? FD_FLAG_CLOEXEC : 0);
+    fd_install(current_proc->fds, fd);
+    return fd;
+}
+
+/**
+ * Resolve an O_PATH name by the cached walk. A directory needs no name
+ * record or namespace lock, and may finish on a type whose walk alone
+ * reads attributes without the big lock. Other files need the entry the
+ * full walk records. Neither opens the node or takes a file access right.
+ * Leave a node that needs a pin to the full walk.
  */
 static int32_t open_cached_path(const char *path, struct unlocked_path *up, const char *name,
                                 int flags)
 {
     struct vfs_name *entry = NULL;
     struct vfs_ref ref;
+    struct vfs_stat st;
     const struct vfs_type *type;
-    int rc;
+    int directory = (flags & O_DIRECTORY) != 0;
+    int walk = (flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0;
+    int is_dir, rc;
 
     if (!fd_can_alloc(current_proc->fds)) {
         vfs_cached_release(&up->start);
         return -EMFILE;
     }
-    rc = resolve_unlocked(path, up, VFS_WALK_LOCK | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0),
-                          &ref, &entry);
+    rc = resolve_unlocked(path, up, walk | (directory ? 0 : VFS_WALK_LOCK), &ref,
+                          directory ? NULL : &entry);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
     type = vfs_mount_base(ref.mnt)->type;
-    if (type->reads_unlocked && !type->ops->pin) {
-        return path_install(&ref, entry, name, flags);
+    rc = CALL_LOCKED;
+    if (!type->ops->pin) {
+        if (type->ops->walk_attrs) {
+            type->ops->walk_attrs(ref.node, &st);
+            rc = 0;
+        } else if (type->reads_unlocked && vfs_getattr(ref.mnt, ref.node, &st) == 0) {
+            rc = 0;
+        }
+    }
+    if (rc == 0) {
+        is_dir = (st.mode & S_IFMT) == S_IFDIR;
+        rc = directory && !is_dir ? -ENOTDIR : fd_alloc(current_proc->fds);
+        if (rc >= 0) {
+            return path_publish(&ref, entry, name, flags, rc, is_dir);
+        }
     }
     vfs_name_put(entry);
-    vfs_ref_release(&ref);
-    return CALL_LOCKED;
+    vfs_cached_release(&ref);
+    return rc;
 }
 
 /**
@@ -12611,7 +12653,6 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
                             int flags)
 {
     krffs_node_t *node = ref->node;
-    fd_entry_t *entry;
     int is_dir;
     int fd;
 
@@ -12644,9 +12685,8 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
         vfs_ref_release(ref);
         return fd;
     }
-    entry = fd_slot(current_proc->fds, fd);
     if (!mnt_is_root(ref->mnt)) {
-        int rc = vfs_pin(ref->mnt, ref->node, &entry->ofd->pin);
+        int rc = vfs_pin(ref->mnt, ref->node, &fd_slot(current_proc->fds, fd)->ofd->pin);
 
         if (rc != 0) {
             fd_free(current_proc->fds, fd);
@@ -12655,20 +12695,7 @@ static int32_t path_install(struct vfs_ref *ref, struct vfs_name *name_entry, co
             return rc;
         }
     }
-    entry->type = is_dir ? FD_TYPE_DIR : FD_TYPE_FILE;
-    entry->node = (mnt_is_root(ref->mnt) && node != krffs_fs->node) ? node : NULL;
-    if (!mnt_is_root(ref->mnt)) {
-        ofd_record_path(entry->ofd, name);
-    }
-    entry->ofd->name = name_entry;
-    entry->ofd->vmnt = ref->mnt;
-    entry->ofd->vnode = ref->node;
-    entry->ofd->fhandle = NULL;
-    vfs_desc_open(ref->mnt);
-    vfs_leave(ref->mnt);
-    entry->flags = FD_FLAG_PATH | ((flags & O_CLOEXEC) ? FD_FLAG_CLOEXEC : 0);
-    fd_install(current_proc->fds, fd);
-    return fd;
+    return path_publish(ref, name_entry, name, flags, fd, is_dir);
 }
 
 static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_entry_t *src,
