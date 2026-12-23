@@ -33,3 +33,19 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | `latemusl` (i686), `shmswapmusl`, `swapoffmusl` and `swapvmamusl` with two processors on the lock checker's kernels | 08:24 | all pass, no report |
 | Power cuts `ops-moves`, `moves`, `saves`, `names`, `places` and `rename_x86_64`, x86-64, seed 6315 | 08:27 | 10,042, 5394, 15,038, 3684 and 881 cuts, none loses a synced file or leaves a volume `e2fsck` complains of |
 | `swapmusl` and `swapvmamusl` with one processor, both architectures, and `forkyieldmusl huge` (x86-64) on the lock checker's kernels | 08:25 | all pass, no report |
+
+## The head with the repair of rmdir
+
+Loop v found that a file moved out of a directory lost its only name when the directory was removed at once and the power went before the cache had written the new one (#6873). `later/moved-out`, 72c024d67, is the installation's branch with the repair, 42 lines in `ext2_dir.c`, and a line of progress in `renlockmusl`. The kernels proved here were built from the same sources under another commit and differ from its own in the 12 bytes of the commit's name.
+
+The repair is in `rmdir` and in a rename of a directory over an emptied one, on ext2 alone, so the cuts of names and the cases of the file systems run on this head. The loads, the cuts `renames` and `renames-beside`, and the cases that boot the RAM image do not reach it, and stand as proved above.
+
+| Kernel of 72c024d67 | SHA-256 |
+|---|---|
+| x86-64 | `1d0de7a41fe649a6a81c22da1f72f005abcf51fa09443aab1762a78d18840660` |
+| i686 | `f18ed694bfee09427de79c43c5e598da89aad7d9c1fa8ebbc6d9fbe1a64c4e73` |
+
+| Part | Ended | Result |
+|---|---|---|
+| Power cut `ops-deep`, seed 6315 | 08:33 | 10,084 cuts on x86-64 and 9835 on i686, no synced file lost |
+| Power cut `ops`, seed 6315, x86-64 | 08:34 | 13,315 cuts, no synced file lost |
