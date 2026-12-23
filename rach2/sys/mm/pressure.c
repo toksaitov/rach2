@@ -2104,6 +2104,11 @@ static int reserve_entitled(void)
     return reserve_floor(1) == 0 && frame_free_count() > mem_reserve_frames() / 2u;
 }
 
+int mem_balance_due(void)
+{
+    return stall_due || mem_short();
+}
+
 /** A victim of a sustained stall is ended first when one is due
  * (`stall_act`). Below the min watermark the caller reclaims for itself,
  * and chooses a victim when reclaim has made no progress

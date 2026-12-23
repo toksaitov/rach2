@@ -796,6 +796,12 @@ void mem_balance(void)
 {}
 
 /** 0: memory is never short. */
+int mem_balance_due(void)
+{
+    return 0;
+}
+
+/** 0: memory is never short. */
 int mem_short(void)
 {
     return 0;
