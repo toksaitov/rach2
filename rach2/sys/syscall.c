@@ -4033,6 +4033,29 @@ static void syscall_clock_unlock(void)
 }
 
 /**
+ * Mark the calls that touch only what has a lock of its own or belongs to
+ * the calling thread to run without the big lock, native and i386: getrandom
+ * draws under the generator's lock (lib/krandom.c), getcwd copies the path
+ * under the working directory's, eventfd and eventfd2 fill a description of
+ * their own in a slot of the descriptor table, and prctl takes the big lock
+ * itself for the options that change more than the thread (`sys_prctl`). A
+ * program's threads make hundreds of these as they start, and on Linux none
+ * of them waits for another processor's call.
+ */
+static void syscall_own_unlock(void)
+{
+    static syscall_fn_t const calls[] = {
+        sys_getrandom, sys_getcwd, sys_eventfd, sys_eventfd2, sys_prctl,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/**
  * Mark the mmap family to run without the big lock, native and i386, as
  * Linux's take mmap_lock alone: each holds its address space's regions'
  * lock to write across its change (`regions_begin`, mm/regions.h) and
@@ -4469,6 +4492,7 @@ void init_syscall(void)
     syscall_socket_unlock();
     syscall_mm_unlock();
     syscall_clock_unlock();
+    syscall_own_unlock();
     syscall_futex_unlock();
     syscall_ids_unlock();
     syscall_signal_unlock();

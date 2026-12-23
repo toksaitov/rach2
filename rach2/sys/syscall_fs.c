@@ -11422,8 +11422,9 @@ long sys_swapoff(isr_params_t *params)
  * be had.
  *
  * The path is copied into a path page before the copy out, which may sleep
- * on a fault: a thread that shares the working directory (CLONE_FS) may
- * chdir meanwhile, which frees a long path's string.
+ * on a fault, and under its own lock (`proc_cwd_read`), since a thread that
+ * shares the working directory (CLONE_FS) may chdir meanwhile, which frees a
+ * long path's string. Needs no big lock.
  */
 long sys_getcwd(isr_params_t *params)
 {
@@ -11446,8 +11447,8 @@ long sys_getcwd(isr_params_t *params)
     if (!cwd) {
         return -ENOMEM;
     }
-    cwd_len = (uint32_t)k_strlen(proc_cwd(current_proc));
-    k_memcpy(cwd, proc_cwd(current_proc), cwd_len + 1);
+    proc_cwd_read(current_proc, cwd);
+    cwd_len = (uint32_t)k_strlen(cwd);
     if (cwd_outside(cwd)) {
         rc = -ENOENT;
     } else if (cwd_len + 1 > size) {
