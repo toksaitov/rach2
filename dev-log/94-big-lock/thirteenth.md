@@ -50,7 +50,7 @@ Each ran once in guests of four processors with their disks in memory, on the he
 | Writes and flushes of the two counted loads | 22 and 11; 5,002 and 2,193 | the same |
 | `runtime` of ext2cut, seed 6315 | passes, 6,218 power cuts | not run |
 | The overlay's 33 guests and its two forced faults, by the overlay's author | pass | not run |
-| The programs of [signals](signals), 32 runs each on x86-64, i686, i386 programs on x86-64 and both lock checkers | not run | pass, no report |
+| The programs of [signals](signals), 32 runs each on x86-64, i686, i386 programs on x86-64 and the lock checker's | not run | pass, no report |
 
 The twelfth's second load took 4,997 writes and 2,187 flushes. The list of closed files adds five and six.
 
