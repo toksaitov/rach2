@@ -431,16 +431,21 @@ def main():
     p = launch(a, env)
     seconds = [second()] if a.k and a.u else []
     found, seen = window(a, desk, before, t0, seconds)
-    first = counters(a.k)
+    kept = {}
+    if a.k == "nmi":  # a read of its table holds the big lock most of a second
+        with open(BKL + a.k, "w", encoding="ascii") as f:
+            f.write("off")
+        first = counters(a.k)
+        kept, a.k = {k: first[k] for k in ("profile", "long", "spin") if k in first}, ""
+    else:
+        first = counters(a.k)
     drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
+    last.update(kept)
     while PMU:
         PMU.pop().stop()
     for one in samplers.values():
         one.stdin.close()
         one.wait()
-    if a.k == "nmi":
-        with open(BKL + a.k, "w", encoding="ascii") as f:
-            f.write("off")
     profile, held = last.pop("profile", ""), last.pop("long", "")
     if linux:
         profile = sampled(OUT + a.tag + ".kprof", t0, t0 + (drawn or a.w))
