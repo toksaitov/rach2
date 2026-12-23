@@ -62,6 +62,25 @@ void sched_lock_give(uint32_t flags)
     lock_depth--;
 }
 
+/* The depth of the signal state's lock, which the model only counts. */
+static int state_depth;
+
+/** The signal state's lock, which keeps the groups of the threads; taken
+ * before sched_lock and never under it. */
+uint32_t signal_state_lock(void)
+{
+    CHECK(lock_depth == 0, "the signal state's lock is taken before sched_lock");
+    state_depth++;
+    return 0;
+}
+
+/** Let the signal state's lock go. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
+    state_depth--;
+}
+
 /** The lock of `p` and sched_lock, counted as one take. */
 uint32_t sched_thread_lock(process_t *p)
 {

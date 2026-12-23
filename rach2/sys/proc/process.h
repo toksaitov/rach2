@@ -1063,6 +1063,9 @@ struct process {
      * stopped since (`proc_timer_update`); under the run queues' lock. */
     struct hrtimer sleep_timer;
     int sleep_timed;
+    /* The record's lock (`task_lock`), over the pointers `mm`, with
+     * `space_root` and `page_dir`, `fds`, `fs` and `nsset`. */
+    struct spinlock alloc_lock;
     /* The thread's own lock, Linux's `pi_lock`. A wake tests `state` and
      * makes the thread ready under it, so that of several wakes one does,
      * and it covers `wait_wakeups` and the timed wait that the thread's
@@ -1548,7 +1551,7 @@ void proc_alarm_taken(process_t *p);
  * the task's own return (kernel/time/posix-cpu-timers.c:1274). The tick and
  * the real-time timer's function call it without the big lock, with interrupts
  * off; `p` is alive because it is the processor's current thread, or because
- * `free_process` waits for the function.
+ * `proc_free_parts` waits for the function.
  */
 void proc_tick_signal(process_t *p, int signo);
 

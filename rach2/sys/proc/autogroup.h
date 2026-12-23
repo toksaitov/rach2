@@ -29,10 +29,11 @@ struct autogroup {
 };
 
 /*
- * The calls the rest of the kernel makes. Each runs under the big lock in
- * process context, with no thread's lock and sched_lock not held: autogroup
- * takes both to move a thread between queues (`sched_thread_lock`), and
- * allocates and frees outside them.
+ * The calls the rest of the kernel makes, from process context, with the
+ * signal state's lock and those after it free: autogroup takes the list lock,
+ * then that one, then the thread's lock and sched_lock (`sched_thread_lock`) to
+ * move a thread between queues. It allocates outside them. `autogroup_nice` and
+ * `autogroup_show` are asked about a process the caller holds.
  */
 
 /** Give the caller's session, which `setsid` has just made, a new group

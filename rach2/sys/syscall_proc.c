@@ -443,9 +443,9 @@ static void proc_end_others(void)
 }
 
 /** The three parts change nothing when the process has none of them. The
- * console goes first of the terminals, since the timer's serial drain
- * (`tty_console_poll`) would keep taking COM1's bytes for the ending session,
- * a ^C among them, that the kernel's debug shell should read. */
+ * console goes first of the terminals, since its interrupt-side drain
+ * (sys/tty/tty.c) would keep taking COM1's bytes for the ending session, a
+ * ^C among them, that the kernel's debug shell should read. */
 void proc_session_end(void)
 {
     fb_release_if_owner(current_proc->tgid);
@@ -4934,14 +4934,14 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
  * without the big lock: a post to one process or thread runs without the big
  * lock (`sig_hold_take`), and so do rt_sigprocmask, the waits and ptrace's
  * requests on a stopped tracee (`signal_state_lock`). It comes after the
- * list lock, which a post without the big lock takes first, and before the
+ * list lock, under which an end is told and a wait looks, and before the
  * wait queues', the threads' own and the run queues' locks, which a post
- * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under
- * it to discard or rearm a timer's signal, and the holder of `timer_lock`
- * posts a timer's signal under the big lock, so the two orders meet only
- * under the big lock, and a post without it takes no `timer_lock`: a
- * job-control signal, whose discard reaches the timers, is posted under the
- * big lock (`sig_post_needs_bkl`). It is taken without the lock-order checker
+ * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under it
+ * to discard or rearm a timer's signal, and the holder of `timer_lock` posts a
+ * timer's signal under the big lock, so the two orders meet only under the big
+ * lock, and a post without it takes no `timer_lock`: a job-control signal,
+ * whose discard reaches the timers, is posted under the big lock
+ * (`sig_post_needs_bkl`). It is taken without the lock-order checker
  * (`raw_spin_lock`), which would see it both above and below `timer_lock`. */
 static struct spinlock sig_lock = SPINLOCK_INIT_NAMED("sig_lock");
 

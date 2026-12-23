@@ -821,7 +821,7 @@ static int32_t inotify_open(uint32_t flags)
     in->anon.name = "inotify";
     wait_queue_init(&in->wq);
     in->next_wd = 1;
-    in->uid = current_proc->ruid;
+    in->uid = current_proc->cred->ruid;
     rc = enlist(in);
     if (rc != 0) {
         kfree(in);

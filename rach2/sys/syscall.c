@@ -3165,12 +3165,12 @@ long sys_vhangup(isr_params_t *params)
  * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
  * every request but those three go to its own `ioctl` without it, as
  * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE and a Unix
- * socket's interface requests (`ioctl_unlocked`); the type answers the
- * rest of the list itself, if it is a terminal. Those three need no big lock
- * either, nor does a request that no file system answers on a file or a
- * directory (`fs_ioctl_none`), such as the TCGETS by which a C library asks
- * of each file it opens whether it is a terminal. Every other type's
- * requests run under the big lock.
+ * socket's interface requests (`ioctl_unlocked`). A pseudo-terminal's go
+ * through the whole list, without the big lock where the pair's is enough
+ * (`pty_ioctl`). Those three need no big lock either, nor does a request that
+ * no file system answers on a file or a directory (`fs_ioctl_none`), such as
+ * the TCGETS by which a C library asks of each file it opens whether it is a
+ * terminal. Every other type's requests run under the big lock.
  */
 long sys_ioctl(isr_params_t *params)
 {
@@ -4126,7 +4126,7 @@ void syscall_loop_drain(void)
  * without a lock, as Linux's does. A reading that falls back from the vDSO to
  * the HPET is an exit to the hypervisor of some microseconds, which no other
  * processor's call then waits for. nanosleep and clock_nanosleep sleep on those
- * clocks, and the thread's wait is under the run queues' lock and the signal
+ * clocks, and the thread's wait is under its own lock and the signal
  * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
  * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
  * waiting for the big lock; a sleep on a CPU clock takes it
@@ -4142,29 +4142,6 @@ static void syscall_clock_unlock(void)
         sys_clock_gettime,     sys_clock_gettime64,   sys_gettimeofday,    sys_time,
         sys_nanosleep,         sys_clock_nanosleep,   sys_timerfd_settime, sys_timerfd_gettime,
         sys_timerfd_settime64, sys_timerfd_gettime64,
-    };
-    uint32_t i;
-
-    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
-        syscall_unlock(SYSCALL_ABI_NATIVE, calls[i]);
-        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
-    }
-}
-
-/**
- * Mark the calls that touch only what has a lock of its own or belongs to
- * the calling thread to run without the big lock, native and i386: getrandom
- * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, eventfd and eventfd2 fill a description of
- * their own in a slot of the descriptor table, and prctl takes the big lock
- * itself for the options that change more than the thread (`sys_prctl`). A
- * program's threads make hundreds of these as they start, and on Linux none
- * of them waits for another processor's call.
- */
-static void syscall_own_unlock(void)
-{
-    static syscall_fn_t const calls[] = {
-        sys_getrandom, sys_getcwd, sys_eventfd, sys_eventfd2, sys_prctl,
     };
     uint32_t i;
 
@@ -4274,9 +4251,9 @@ static void syscall_ids_unlock(void)
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
  * spinlock, and the PI operations take the big lock themselves before a
- * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list keeps the
- * big lock, since it looks another thread up. The i386 forms with their own
- * timespec are marked as their tables are filled (`arch_syscall_init`,
+ * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list, which reads
+ * another thread's record under RCU, is not marked. The i386 forms with their
+ * own timespec are marked as their tables are filled (`arch_syscall_init`,
  * `ia32_syscall_init`).
  */
 static void syscall_futex_unlock(void)
@@ -4515,7 +4492,9 @@ static void unlock_file_calls(void)
         sys_openat,    sys_readv,     sys_writev,    sys_flock,      sys_fcntl64,    sys_lseek,
         sys__llseek,   sys_access,    sys_faccessat, sys_faccessat2, sys_readlink,   sys_readlinkat,
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
-        sys_stat64,    sys_lstat64,   sys_statx,     sys_select,     sys__newselect, sys_pselect6,
+        sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
+        sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
+        sys_rename,    sys_renameat,  sys_renameat2, sys_select,     sys__newselect, sys_pselect6,
     };
     uint32_t i;
 

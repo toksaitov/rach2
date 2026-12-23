@@ -21,8 +21,8 @@
  * `signal_post` is a model that counts each signal sent to each process and,
  * unlike the kernel's, does not wake a blocked one; the run queues are a
  * model whose wake makes a blocked process ready, and the takes of the
- * threads' own locks are counted. The threads' timers are
- * compat/hrtimer_host.c's, which run when a row makes a pass.
+ * threads' own locks are counted. The timers are compat/hrtimer_host.c's, which
+ * run when a row makes a pass.
  *
  * The list has a blocked process ahead of a running one, each with a timer.
  * At its time a timer's function marks SIGALRM and posts nothing, since it
@@ -139,7 +139,7 @@ void ptimer_times_unlock(uint32_t irq)
 static int failures;
 
 /** The rows' records are static and keep a reference, so none is freed. */
-void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
+void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
 {
     (void)head;
     (void)func;
@@ -903,22 +903,16 @@ int main(void)
 {
     int i;
 
+    sleeper.refs = runner.refs = follower.refs = 1;
     host_spin_hook = thread_lock_first;
     hrtimer_init(&sleeper.sleep_timer, sleep_timer_run);
     hrtimer_init(&runner.sleep_timer, sleep_timer_run);
     hrtimer_init(&follower.sleep_timer, sleep_timer_run);
+    hrtimer_init(&sleeper.alarm_timer, alarm_run);
+    hrtimer_init(&runner.alarm_timer, alarm_run);
+    hrtimer_init(&follower.alarm_timer, alarm_run);
     for (i = 0; i < 20; i++) {
         hrtimer_init(&crowd[i].sleep_timer, sleep_timer_run);
-    }
-    if (argc == 2 && __builtin_strcmp(argv[1], "--fine-alarm") == 0) {
-        fine_alarm_rows();
-        printf("process-timer-test: fine alarm: %s\n", failures ? "fail" : "pass");
-        return failures != 0;
-    }
-    if (argc == 2 && __builtin_strcmp(argv[1], "--event-owner") == 0) {
-        event_owner_rows();
-        printf("process-timer-test: event owner: %s\n", failures ? "fail" : "pass");
-        return failures != 0;
     }
     fine_alarm_rows();
     alarm_rows();

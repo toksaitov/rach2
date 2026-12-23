@@ -700,7 +700,7 @@ static int sleep_wake(process_t *p)
 
 /** The function of a thread's timer: end its timed wait, as Linux's
  * hrtimer_wakeup and process_timeout do. The record stays while it runs, since
- * `free_process` waits for it. */
+ * `proc_free_parts` waits for it. */
 static void sleep_timer_run(struct hrtimer *timer)
 {
     process_t *p = (process_t *)(void *)((char *)timer - offsetof(process_t, sleep_timer));
@@ -812,7 +812,8 @@ static void alarm_start(process_t *p, uint64_t end)
  * of the big lock (`proc_tick_signal`), since a signal is posted under that
  * lock. The timer counts as due (`alarm_due`) until it is posted. A timer set
  * anew or stopped while its function waited for the lock is taken as it is
- * now. The record stays while this runs, since `free_process` waits for it. */
+ * now. The record stays while this runs, since `proc_free_parts` waits
+ * for it. */
 static void alarm_run(struct hrtimer *timer)
 {
     process_t *p = (process_t *)(void *)((char *)timer - offsetof(process_t, alarm_timer));
@@ -931,12 +932,12 @@ void proc_alarm_taken(process_t *p)
 /**
  * Post the signals `sigs` of the tick to `p`, SIGVTALRM and SIGPROF as
  * they come and SIGALRM followed by the stop of its timer (`alarm_stop`),
- * as the tick would have posted them had it held the big lock. A periodic
- * timer runs again only once a SIGALRM is taken (`proc_alarm_taken`), so
- * while its SIGALRM is pending no tick marks another, and getitimer
- * reports no time left with the interval, as Linux does. The caller holds
- * the big lock, a reference to `p` unless it is the current thread, and no
- * spinlock.
+ * as the tick and the timer would have posted them had they held the big
+ * lock. A periodic timer runs again only once a SIGALRM is taken
+ * (`proc_alarm_taken`), so while its SIGALRM is pending it marks no other,
+ * and getitimer reports no time left with the interval, as Linux does. The
+ * caller holds the big lock, a reference to `p` unless it is the current
+ * thread, and no spinlock.
  */
 static void tick_signals_send(process_t *p, uint32_t sigs)
 {
@@ -1294,7 +1295,7 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         process_unmake(p);
         return NULL;
     }
-    k_memset(p, 0, sizeof(*p));
+    spin_lock_init(&p->alloc_lock, "alloc_lock");
     spin_lock_init(&p->pi_lock, "p->pi_lock");
     hrtimer_init(&p->sleep_timer, sleep_timer_run);
     hrtimer_init(&p->alarm_timer, alarm_run);
@@ -1402,7 +1403,8 @@ void proc_free_parts(process_t *p)
     struct fs_struct *fs;
     uint32_t flags;
 
-    proc_timer_update(p);
+    (void)hrtimer_cancel(&p->sleep_timer);
+    (void)hrtimer_cancel(&p->alarm_timer);
     flags = spin_lock_irqsave(&tick_post_lock);
     (void)tick_post_unlink(p);
     spin_unlock_irqrestore(&tick_post_lock, flags);
