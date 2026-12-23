@@ -4151,14 +4151,12 @@ static __inline__ int walk_plain_search(const struct walk *w, struct vfs_mount *
            may_search_as(w->cur.mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, w->real, NULL) == 0;
 }
 
-/** Whether a plain step may go to `found` on `mnt`, with the attributes `st`:
- * no mount stands on it, and it is a directory, or for the path's `last` name
- * anything but a link to follow, for which `follow` is set. */
-static __inline__ int walk_plain_to(const struct vfs_mount *mnt, const void *found,
-                                    const struct vfs_stat *st, int last, int follow)
+/** Whether a plain step may go to a node with the attributes `st`: a directory,
+ * or for the path's `last` name anything but a link to follow, for which
+ * `follow` is set. */
+static __inline__ int walk_plain_to(const struct vfs_stat *st, int last, int follow)
 {
-    return (last ? !follow || (st->mode & VFS_S_IFMT) != VFS_S_IFLNK : VFS_IS_DIR(st->mode)) &&
-           !node_covered(mnt, found);
+    return last ? !follow || (st->mode & VFS_S_IFMT) != VFS_S_IFLNK : VFS_IS_DIR(st->mode);
 }
 
 /** The name p[0..len) of the path in the directory where the walk stands, on
@@ -4186,15 +4184,34 @@ static __inline__ int walk_plain_name(struct walk *w, struct vfs_mount *base, co
     return rc;
 }
 
+/** The plain step to `found`, with the attributes `st`, the path's last name
+ * p[0..len), of which the caller keeps something: as `walk_found` ends a
+ * path. */
+static int walk_plain_last(struct walk *w, void *found, const char *p, size_t len,
+                           const struct vfs_stat *st)
+{
+    int rc;
+
+    k_memcpy(w->comp, p, len);
+    w->comp[len] = '\0';
+    rc = walk_keep_last(w, found, w->comp, st);
+    if (rc != 0) {
+        walk_put(w, w->cur.mnt, found);
+        return rc;
+    }
+    return walk_down(w, found, 0);
+}
+
 /**
  * The plain steps of a walk that reads, which are nearly all of a path's: down
  * through directories whose names are in memory (`walk_plain_name`), on one
- * mount, and to the last name when nothing of it is to be kept
- * (`walk_keep_last`). Each reads and notes what `walk_step` does. It stops
- * before a step with something to it: a link, `.` or `..`, a mount, a name that
- * is not in memory, a search that memory does not allow. For a walk that has no
- * rules and records no path (`w->plain`), with the path at the beginning of a
- * name; so it is after 0, or at its end. -ENOENT for a name known to be absent.
+ * mount, and to the last name. Each reads and notes what `walk_step` does. It
+ * stops before a step with something to it: a link, `.` or `..`, a name that is
+ * not in memory, a search that memory does not allow; and once it is on another
+ * mount. For a walk that has no rules and records no path (`w->plain`), with
+ * the path at the beginning of a name. 0 with the path there again, after its
+ * slashes or at its end; -ENOENT for a name known to be absent; or what
+ * `walk_keep_last` and `walk_down` return.
  */
 static int walk_plain(struct walk *w)
 {
@@ -4216,11 +4233,12 @@ static int walk_plain(struct walk *w)
 
         for (rest = p + len; *rest == '/'; rest++) {
         }
-        if ((!*rest && keeps) || (w->last && p >= w->last) || len > VFS_NAME_MAX ||
-            w->dots.n == WALK_DOTS || (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
+        if ((w->last && p >= w->last) || len > VFS_NAME_MAX || w->dots.n == WALK_DOTS ||
+            (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
             !walk_plain_search(w, base, &st)) {
             return 0;
         }
+        w->dir_mode = st.mode;
         rc = walk_plain_name(w, base, p, len, &found);
         if (rc != 0) {
             rc = rc == -ENOENT && !w->leaf ? rc : 0;
@@ -4228,14 +4246,20 @@ static int walk_plain(struct walk *w)
             return rc;
         }
         ops->walk_attrs(found, &st);
-        if (!walk_plain_to(mnt, found, &st, !*rest, follow)) {
+        if (!walk_plain_to(&st, !*rest, follow)) {
             w->seen->n--;
             return 0;
         }
         w->hits += cached;
+        w->p = rest;
+        if (!*rest && keeps) {
+            return walk_plain_last(w, found, p, len, &st);
+        }
         w->dots.up[w->dots.n++] = w->cur;
         w->cur.node = found;
-        w->p = rest;
+        if (node_covered(mnt, found)) {
+            return walk_cross(w);
+        }
     } while (*w->p != '\0');
     return 0;
 }
@@ -4247,6 +4271,7 @@ static int walk_plain(struct walk *w)
  * takes the rest of a path is asked under it. */
 static int walk_path(struct walk *w)
 {
+    const struct vfs_mount *mnt;
     int rc = 0;
 
     while (rc == 0) {
@@ -4267,9 +4292,13 @@ static int walk_path(struct walk *w)
             return -EIO;
         }
         if (w->plain && w->mode == WALK_READS) {
+            mnt = w->cur.mnt;
             rc = walk_plain(w);
             if (rc != 0 || *w->p == '\0' || (w->last && w->p >= w->last)) {
                 return rc;
+            }
+            if (w->cur.mnt != mnt || w->mode != WALK_READS) {
+                continue;
             }
         }
         if (w->cur.mnt->type->ops->lookup_rest && !walk_tables(w)) {
