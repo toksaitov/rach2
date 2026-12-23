@@ -484,12 +484,8 @@ static int timer_lock_take(int boot)
 /**
  * The boot processor's periodic work that takes only locks of its own, from
  * the cycle count `t`, each charged to its row: the lag device's answers under
- * its lock, the block requests' deadlines under the pool's lock, and vkms's
- * vblank timer under the device's locks and the core's vblank locks, and the
- * core's vblank timers under their lock and the core's vblank locks, as Linux
- * runs a driver's timer under the driver's own lock (`timer_list` and hrtimer
- * callbacks, kernel/time/timer.c, kernel/time/hrtimer.c). No lock is held and
- * interrupts are off. Returns the cycle count at its end.
+ * its lock, and the block requests' deadlines under the pool's lock. No lock
+ * is held and interrupts are off. Returns the cycle count at its end.
  */
 static uint64_t timer_own_work(uint64_t t)
 {
@@ -498,11 +494,7 @@ static uint64_t timer_own_work(uint64_t t)
     block_request_tick();
     t = bkl_tick_charge(BKL_TICK_BLOCK_REQUEST, t);
     kmsg_tick();
-    t = bkl_tick_charge(BKL_TICK_SPEAKER, t);
-    vkms_tick();
-    t = bkl_tick_charge(BKL_TICK_VKMS, t);
-    drm_vblank_timer_tick();
-    return bkl_tick_charge(BKL_TICK_VBLANK, t);
+    return bkl_tick_charge(BKL_TICK_SPEAKER, t);
 }
 
 static void timer_service_rearm(void);

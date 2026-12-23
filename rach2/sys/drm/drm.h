@@ -11,6 +11,7 @@
 #include "../lib/kint.h"
 #include "../lib/spinlock.h"
 #include "../fs/fd.h"
+#include "../hrtimer.h"
 #include "../mm/shmem.h"
 #include "../mm/vm.h"
 #include "../pci.h"
@@ -1210,10 +1211,8 @@ struct drm_crtc_funcs {
  * duration can be calculated. The `timer_` members are the vblank timer
  * of a CRTC without a vblank interrupt (`drm_crtc_vblank_start_timer`), which
  * drm_vblank.c's timer lock guards: on while `timer_on`, a frame of
- * `timer_period_ns` long, next firing at `timer_next_ns` of
- * CLOCK_MONOTONIC; `timer_link` chains the CRTCs whose timers are on, and
- * `timer_busy` is set while the tick handles this CRTC's vblank outside the
- * lock.
+ * `timer_period_ns` long, `timer` next firing at `timer_next_ns` of
+ * CLOCK_MONOTONIC.
  */
 struct drm_vblank {
     uint32_t seq; /* odd while `count` and `time_ns` change, Linux's seqlock */
@@ -1229,9 +1228,9 @@ struct drm_vblank {
     int64_t put_ns;
     struct drm_pending_event *events, *events_tail;
     wait_queue_t wait;
-    int timer_on, timer_busy;
+    int timer_on;
     int64_t timer_period_ns, timer_next_ns;
-    struct drm_crtc *timer_link;
+    struct hrtimer timer;
 };
 
 /* One frame's CRC entry, which debugfs's crc/data reads, and the entries
@@ -2074,11 +2073,10 @@ void drm_crtc_vblank_cleanup(struct drm_crtc *crtc);
  * apart for a display without a vblank interrupt, so that a compositor
  * paces its frames by them, as it does on hardware. The vblanks are not
  * those of the screen, which such a display cannot tell; their rate is the
- * mode's, and a commit's event comes at the next of them. The boot
- * processor's tick runs the timers (`drm_vblank_timer_tick`) at each
- * expiry, which it asks for as a fine service deadline, and stamps each
- * vblank with its expiry less a frame, the end of the frame it closes, so
- * that a late pass of the tick moves no stamp. A driver gives its CRTC
+ * mode's, and a commit's event comes at the next of them. Each CRTC's timer
+ * runs at its expiry, and stamps the vblank with the next expiry less a
+ * frame, the end of the frame it closes, so that a late run moves no stamp. A
+ * driver gives its CRTC
  * the three helpers below as `enable_vblank`, `disable_vblank` and
  * `get_vblank_timestamp`, Linux's DRM_CRTC_VBLANK_TIMER_FUNCS.
  */
@@ -2089,8 +2087,8 @@ void drm_crtc_vblank_cleanup(struct drm_crtc *crtc);
  * Returns 0, or -ERANGE if the first deadline cannot be represented. */
 int32_t drm_crtc_vblank_start_timer(struct drm_crtc *crtc);
 /** Stop `crtc`'s timer, Linux's drm_crtc_vblank_cancel_timer; from a commit
- * or from inside the tick's vblank. Does not wait for a vblank the tick is
- * handling. */
+ * or from inside the timer's own vblank. Does not wait for a vblank the timer
+ * is handling. */
 void drm_crtc_vblank_cancel_timer(struct drm_crtc *crtc);
 /** The time of `crtc`'s latest simulated vblank in `*time_ns`, Linux's
  * drm_crtc_vblank_get_vblank_timeout: the timer's next expiry less a
@@ -2106,13 +2104,9 @@ void drm_crtc_vblank_helper_disable_vblank_timer(struct drm_crtc *crtc);
  * vblank's time while the vblanks are on, else the clock now. 1. */
 int drm_crtc_vblank_helper_get_vblank_timestamp_from_timer(struct drm_crtc *crtc, int64_t *time_ns,
                                                            int in_vblank_irq);
-/** Run the vblank timers, from the boot processor's tick with interrupts
- * off and no lock held: one vblank for each CRTC whose timer has expired,
- * a frame passed or more, then the next expiry asked for. */
-void drm_vblank_timer_tick(void);
-/** The frames past the first that the vblank timers' late passes found
- * gone since boot, for /proc/stat: frames that got no vblank of their own,
- * since the boot processor's tick came more than a frame late. */
+/** The frames past the first that the vblank timers' late runs found gone
+ * since boot, for /proc/stat: frames that got no vblank of their own, since
+ * the timer ran more than a frame late. */
 uint32_t drm_vblank_timer_skipped(void);
 
 /*
@@ -2608,10 +2602,6 @@ int32_t virtio_gpu_bind(struct virtio_dev *vdev);
 int32_t vkms_probe(void);
 /** Register vgem, buffers in memory with no display; 1 or -errno. */
 int32_t vgem_probe(void);
-/** vkms's vblank timer, from the boot processor's tick with interrupts
- * off: each vblank due on its CRTC since the last call. Nothing while no
- * vkms device holds vblanks. */
-void vkms_tick(void);
 /** vkms's counts since boot, zero without the device: the vblank timer's
  * passes that found more than one frame gone, the frames past the first
  * they found, the frames that got no CRC request while the CRC source was
