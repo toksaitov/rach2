@@ -239,9 +239,9 @@ struct vm_spaces;
  * too, so the child faults in zero pages of its own, and so are the regions
  * of files with no page of the process's own, whose pages the child faults
  * in from the file. The caller has called `mm_note_anon` for the whole
- * space, and holds its regions' lock to write and the big lock, which the
- * walk lets go between two leaf tables. Returns 0,
- * or -1 when a page table of the child cannot be had.
+ * space, and holds its regions' lock to write, which it took with the big
+ * lock held; the walk lets the big lock go and takes it back at its end.
+ * Returns 0, or -1 when a page table of the child cannot be had.
  */
 int paging_fork_copy(struct mm *from, page_dir_t *child);
 
