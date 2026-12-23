@@ -4593,6 +4593,22 @@ static int attr_read_only(struct vfs_mount *mnt)
     return mnt && (halted_root_mount(mnt) || vfs_mount_rdonly(mnt));
 }
 
+/** Store in the file `ref` those attributes of `st` that `what` selects
+ * (`vfs_setattr`), as a writer of the mount: one that a remount has made
+ * read-only since the call began is -EROFS here too, and none becomes so
+ * before the store is made (`fd_mount_write_begin`). The caller holds the
+ * file's lock and has made the call's checks. 0 or a negative errno. */
+static int32_t attr_store(const struct vfs_ref *ref, int what, const struct vfs_stat *st)
+{
+    int32_t rc = fd_mount_write_begin(ref->mnt);
+
+    if (rc == 0) {
+        rc = vfs_setattr(ref->mnt, ref->node, what, st);
+        fd_mount_write_end(ref->mnt);
+    }
+    return rc;
+}
+
 static int open_want(int flags);
 
 /**
@@ -17164,7 +17180,7 @@ static int32_t chmod_vfs(const struct vfs_ref *ref, uint32_t mode, int link_refu
             mode &= ~02000u;
         }
         vst.mode = mode;
-        rc = vfs_setattr(ref->mnt, ref->node, VFS_SET_MODE, &vst);
+        rc = attr_store(ref, VFS_SET_MODE, &vst);
     }
     vfs_node_unlock(ref);
     return rc;
@@ -17359,7 +17375,7 @@ static int32_t chown_vfs(const struct vfs_ref *ref, uint32_t uid, uint32_t gid, 
             rc = filecap_kill(ref->mnt, ref->node);
         }
         if (rc == 0) {
-            rc = vfs_setattr(ref->mnt, ref->node, *what, &vst);
+            rc = attr_store(ref, *what, &vst);
         }
     }
     vfs_node_unlock(ref);
@@ -23991,7 +24007,7 @@ static int32_t utimes_node(struct vfs_mount *mnt, void *node, const struct utime
             rc = walk_handoff(st);
         }
         if (rc == 0) {
-            rc = vfs_setattr(mnt, node, what, &vst);
+            rc = attr_store(&ref, what, &vst);
         }
         vfs_node_unlock(&ref);
         return rc;
