@@ -27,14 +27,22 @@
  *   recv, read     the waiter does not sleep: it receives without waiting
  *                  until the byte is there
  *   room           the waiter fills the connection until a send would wait
- *                  and polls for output, and the sender reads
+ *                  and polls for output, and the sender reads; one read
+ *                  brings several acknowledgements, each with a wake, so
+ *                  this row shows that room is reported, and a wake lost
+ *                  before another does not stop it
  *   conn           the waiter polls a listener until a connection comes,
  *                  accepts it, and polls that for its end, a FIN and a reset
  *                  in turn
+ *   swap           the waiter polls, receives and asks an epoll set without
+ *                  waiting, over and over, while the sender puts one new
+ *                  connection after another in the descriptor's place, which
+ *                  ends the one before, perhaps under the waiter's call
  *
- * After every wait for a byte the byte is read without waiting, and the read
- * after it is EAGAIN: a wait that says ready is followed by data, and a read
- * that took the last byte leaves the socket empty.
+ * The last has no steps in turn, and none of its calls sleeps. In the rows
+ * that carry a byte a round, the byte is read without waiting after the
+ * wait, and the read after it is EAGAIN: a wait that says ready is followed
+ * by data, and a read that took the last byte leaves the socket empty.
  *
  * An argument is how many times the usual rounds are played, 1 without it.
  *
@@ -66,6 +74,7 @@
 #define BYTE_ROUNDS 4000
 #define ROOM_ROUNDS 200
 #define CONN_ROUNDS 400
+#define SWAP_ROUNDS 1000
 /* The looks at the other thread between two yields. */
 #define SPINS       256
 /* The steps of each kind that are timed, with no delay. */
@@ -75,10 +84,21 @@
 /* The longest delay, since a busy host's first steps may take milliseconds. */
 #define DELAY_NS    200000
 
-enum { ROW_POLL, ROW_SELECT, ROW_LEVEL, ROW_EDGE, ROW_RECV, ROW_READ, ROW_ROOM, ROW_CONN, ROWS };
+enum {
+    ROW_POLL,
+    ROW_SELECT,
+    ROW_LEVEL,
+    ROW_EDGE,
+    ROW_RECV,
+    ROW_READ,
+    ROW_ROOM,
+    ROW_CONN,
+    ROW_SWAP,
+    ROWS
+};
 
-static const char *const row_names[ROWS] = {"poll", "select", "level", "edge",
-                                            "recv", "read",   "room",  "conn"};
+static const char *const row_names[ROWS] = {"poll", "select", "level", "edge", "recv",
+                                            "read", "room",   "conn",  "swap"};
 
 struct pair {
     int index;
@@ -87,7 +107,7 @@ struct pair {
     int waits;    /* the waiter's end of the connection */
     int sends;    /* the sender's */
     int listener; /* `conn`: what the sender connects to */
-    int set;      /* `level` and `edge`: the waiter's epoll set */
+    int set;      /* `level`, `edge` and `swap`: the waiter's epoll set */
     struct sockaddr_in addr;
     /* For the odd and the even steps, which in `conn` are of two kinds: the
      * quickest of those timed, in nanoseconds, and the longest delay, in
@@ -97,9 +117,11 @@ struct pair {
     long long began; /* when the waiter began a timed step */
     /* The step the waiter is about to ask in, and the last one it ended. */
     atomic_long asked, ended;
-    atomic_long left; /* `room`: the last step the sender stopped reading in */
-    long slept;       /* the waiter's voluntary switches in its waits */
-    long empty;       /* the receives that found nothing */
+    /* `room`: the last step the sender stopped reading in; `swap`: the
+     * connections it has put in place. */
+    atomic_long left;
+    long slept; /* the waiter's voluntary switches in its waits */
+    long empty; /* the receives that found nothing */
 };
 
 /* The nanoseconds TURNS turns of `delay` take, the least of eight tries. */
@@ -443,6 +465,68 @@ static void conn_sender(struct pair *p)
     }
 }
 
+/** The waiter of `swap`: a call finds the old connection or the new one,
+ * each with a byte or empty, and the old one perhaps with its peer's FIN,
+ * which reads as input and as 0 bytes. */
+static void swap_waiter(struct pair *p)
+{
+    struct epoll_event ev;
+    struct pollfd one;
+    ssize_t n;
+    char byte;
+
+    while (atomic_load(&p->left) != p->rounds) {
+        one.fd = p->waits;
+        one.events = POLLIN;
+        one.revents = 0;
+        if (poll(&one, 1, 0) < 0 || (one.revents & ~POLLIN) != 0) {
+            fail(p, "poll reported what neither connection has");
+        }
+        n = recv(p->waits, &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+        if (n < 0 && errno != EAGAIN) {
+            fail(p, "a receive failed otherwise than by EAGAIN");
+        }
+        p->empty += n < 0;
+        n = epoll_wait(p->set, &ev, 1, 0);
+        if (n < 0 || (n == 1 && ev.events != EPOLLIN)) {
+            fail(p, "epoll_wait reported what neither connection has");
+        }
+    }
+}
+
+/** Its sender, which gives every other connection a byte. */
+static void swap_sender(struct pair *p)
+{
+    struct epoll_event ev;
+    int peer = -1;
+    long r;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    for (r = 1; r <= p->rounds; r++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0), last = peer;
+
+        if (fd < 0 || connect(fd, (struct sockaddr *)&p->addr, sizeof(p->addr)) != 0) {
+            fail(p, "connect");
+        }
+        (void)ask(p, p->listener, POLLIN);
+        peer = accept(p->listener, NULL, NULL);
+        if (peer < 0 || (r % 2 != 0 && send(peer, "x", 1, 0) != 1)) {
+            fail(p, "accept or send");
+        }
+        if (dup2(fd, p->waits) != p->waits ||
+            epoll_ctl(p->set, EPOLL_CTL_ADD, p->waits, &ev) != 0) {
+            fail(p, "a connection could not take the other's place");
+        }
+        close(fd);
+        if (last >= 0) {
+            close(last);
+        }
+        atomic_store(&p->left, r);
+    }
+    close(peer);
+}
+
 /** The thread of the waiter of the pair `arg`. */
 static void *waiter(void *arg)
 {
@@ -453,6 +537,8 @@ static void *waiter(void *arg)
         room_waiter(p);
     } else if (p->row == ROW_CONN) {
         conn_waiter(p);
+    } else if (p->row == ROW_SWAP) {
+        swap_waiter(p);
     } else {
         byte_waiter(p);
     }
@@ -469,6 +555,8 @@ static void *sender(void *arg)
         room_sender(p);
     } else if (p->row == ROW_CONN) {
         conn_sender(p);
+    } else if (p->row == ROW_SWAP) {
+        swap_sender(p);
     } else {
         byte_sender(p);
     }
@@ -495,7 +583,7 @@ static void open_pair(struct pair *p)
         setsockopt(p->sends, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
         fail(p, "a connection could not be made");
     }
-    if (p->row == ROW_LEVEL || p->row == ROW_EDGE) {
+    if (p->row == ROW_LEVEL || p->row == ROW_EDGE || p->row == ROW_SWAP) {
         struct epoll_event ev;
 
         memset(&ev, 0, sizeof(ev));
@@ -543,6 +631,7 @@ static void play(int row, long times)
         pairs[i].set = -1;
         pairs[i].rounds = times * (row == ROW_ROOM   ? ROOM_ROUNDS
                                    : row == ROW_CONN ? CONN_ROUNDS
+                                   : row == ROW_SWAP ? SWAP_ROUNDS
                                                      : BYTE_ROUNDS);
         open_pair(&pairs[i]);
     }
@@ -555,7 +644,7 @@ static void play(int row, long times)
     for (i = 0; i < PAIRS; i++) {
         pthread_join(threads[i][0], NULL);
         pthread_join(threads[i][1], NULL);
-        steps += pairs[i].ended;
+        steps += row == ROW_SWAP ? pairs[i].left : pairs[i].ended;
         slept += pairs[i].slept;
         empty += pairs[i].empty;
         close(pairs[i].waits);
@@ -565,7 +654,7 @@ static void play(int row, long times)
             close(pairs[i].set);
         }
     }
-    if (row == ROW_RECV || row == ROW_READ) {
+    if (row == ROW_RECV || row == ROW_READ || row == ROW_SWAP) {
         printf("tcpready: %s: result: %ld steps, %ld receives of nothing\n", row_names[row], steps,
                empty);
         if (empty == 0) {

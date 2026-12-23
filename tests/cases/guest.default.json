@@ -8747,7 +8747,7 @@
     },
     {
       "case_id": "guest.default.tcpreadymusl",
-      "behavior": "A wait that finds a TCP socket not ready loses no wake to the segment that makes it ready, as on Linux 6.12: with two pairs of a waiter and a sender on four processors, and delays that move the segment across the wait, each poll, select and epoll_wait without a time limit ends once the byte, the room, the connection or its end is there, and each receive that does not wait gives the byte or EAGAIN",
+      "behavior": "A wait that finds a TCP socket not ready loses no wake to the segment that makes it ready, as on Linux 6.12: with two pairs of a waiter and a sender on four processors, and delays that move the segment across the wait, each poll, select and epoll_wait without a time limit ends once the byte, the room, the connection or its end is there, and each receive that does not wait gives the byte or EAGAIN; a descriptor replaced by another connection under such calls answers for one of the two",
       "units": [
         "default",
         "musl/tcpreadymusl"
@@ -8829,6 +8829,11 @@
         {
           "assertion_id": "conn",
           "checks": "400 polls of a listener end when a connection comes, whose accept succeeds and is followed by EAGAIN; a poll of each accepted connection ends at its peer's FIN with POLLRDHUP alone and a receive of 0, and at its peer's reset with POLLHUP or POLLERR and a receive of ECONNRESET, in turn",
+          "source": "program"
+        },
+        {
+          "assertion_id": "swap",
+          "checks": "while 1000 new connections, every other one with a byte, take each other's place under one descriptor and the one before ends, a poll of it gives input or nothing, a receive gives a byte, the end or EAGAIN, and an epoll_wait of a set it is added to gives input alone or nothing",
           "source": "program"
         }
       ],
