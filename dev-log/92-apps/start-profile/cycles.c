@@ -7,8 +7,8 @@
  *
  * The events are those of Intel's Haswell, the LENOVO's i3-4030U, by the names
  * of Intel's manual, volume 3, chapter 19. A processor has four counters for
- * twelve events, so three sets of four take turns, and each event is counted a
- * third of the time. Instructions and the reference cycles have counters of
+ * sixteen events, so four sets of four take turns, and each event is counted a
+ * quarter of the time. Instructions and the reference cycles have counters of
  * their own. Ten times a second the program prints `at SECONDS PROCESSORS`, the
  * monotonic clock, and then for each event `NAME COUNT SECONDS`, the count so
  * far over all processors and the processor seconds it was counted for; start.py
@@ -30,7 +30,7 @@
 #include <unistd.h>
 
 #define CPUS  64
-#define SETS  3
+#define SETS  4
 #define WIDTH 4 /* the counters of a processor with two threads a core */
 #define OWN   0
 #define KERN  1
@@ -64,8 +64,12 @@ static const struct event {
                           {"code-miss.own", 0x0280, OWN}},
                          {{"cycles.kernel", 0x003C, KERN},
                           {"load-walk.kernel", 0x1008, KERN},
+                          {"code-walk.kernel", 0x1085, KERN},
+                          {"flushes.kernel", 0x20BD, KERN}},
+                         {{"instructions.kernel", 0x00C0, KERN},
                           {"store-walk.kernel", 0x1049, KERN},
-                          {"flushes.kernel", 0x20BD, KERN}}},
+                          {"l2-miss.kernel", 0x3F24, KERN},
+                          {"llc-miss.kernel", 0x412E, KERN}}},
   fixed[2] = {{"instructions.own", 0x00C0, OWN}, {"reference.own", 0x0300, OWN}};
 
 static double counted[SETS][WIDTH][2], always[2][2]; /* the count and its seconds */
