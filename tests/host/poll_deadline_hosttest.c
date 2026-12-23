@@ -18,6 +18,9 @@
  * leave a poll asleep without its record.
  * The `enrollment` argument runs that row alone.
  *
+ * A poll's record takes a wake of the kinds its events ask for (POLL_KINDS),
+ * or a hangup, and passes over any other.
+ *
  * A wait ends at the first tick at or after its end, measured from where in
  * the tick in progress it began, so a timeout of three ticks begun as tick
  * 1000 starts ends at 1003: `poll`'s milliseconds, `ppoll`'s and `pselect6`'s
@@ -624,6 +627,37 @@ static void enrollment(void)
 }
 
 /** Run every check; 0 when each passes, 1 otherwise. */
+/** Whether a wake of the kinds `woken` marks the waiter through a record
+ * for the kinds `asked`. */
+static int kind_marks(uint32_t asked, uint32_t woken)
+{
+    struct wq_waiter rec;
+    uint64_t cpus = 0;
+
+    current_proc = &waiter;
+    waiter.state = PROC_RUNNING;
+    waiter.poll_woken = 0;
+    poll_rec_init(&rec, 0, asked);
+    (void)rec.func(&rec, woken, 0, &cpus);
+    return waiter.poll_woken != 0;
+}
+
+/** The rows of the kinds a poll's record takes (`POLL_KINDS`). */
+static void kind_rows(void)
+{
+    CHECK(!kind_marks(POLL_KINDS(POLLIN), WQ_ROOM), "a poll for input passes over a wake of room");
+    CHECK(kind_marks(POLL_KINDS(POLLIN), WQ_DATA) && kind_marks(POLL_KINDS(POLLIN), WQ_HANGUP),
+          "and is woken by input and by a hangup");
+    CHECK(!kind_marks(POLL_KINDS(POLLOUT), WQ_DATA), "a poll for room passes over a wake of input");
+    CHECK(kind_marks(POLL_KINDS(POLLOUT), WQ_ROOM) && kind_marks(POLL_KINDS(POLLOUT), WQ_HANGUP),
+          "and is woken by room and by a hangup");
+    CHECK(kind_marks(POLL_KINDS(0), WQ_HANGUP), "a poll for no event is woken by a hangup");
+    CHECK(kind_marks(POLL_KINDS(POLLIN), WQ_DATA | WQ_ROOM), "one kind of a wake's two is enough");
+    CHECK(kind_marks(0, WQ_ROOM) && kind_marks(0, WQ_DATA) && !kind_marks(0, WQ_FREE),
+          "a record for no kind takes each wake but its queue's end");
+    waiter.poll_woken = 0;
+}
+
 int main(int argc, char **argv)
 {
     struct poll_timespec ts;
@@ -641,6 +675,7 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     enrollment();
+    kind_rows();
     hrtimer();
     kernel_ticks = 1000;
     CHECK(ms_tick(TICKS_MS(3), &has) == 1003 && has == 1,
