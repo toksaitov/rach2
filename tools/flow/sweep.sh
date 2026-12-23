@@ -15,10 +15,9 @@
 # runs and holds no task; and runs `scratch.pl` with the stems of master's
 # scratch names, here on this checkout's build/tmp and on that of the Mac's
 # release copy, build/machines/mac/tree, with the release runs' directories
-# there that hold no KEPT, and as root on the testing host on its /tmp and
-# /dev/shm and on the build/tmp of the owner's copy and of each account's
-# clone, which removes the scratch of tests that were killed before their
-# traps ran.
+# there that hold no KEPT, and as root on the testing host on its /tmp and on
+# the build/tmp of the owner's copy and of each account's clone,
+# which removes the scratch of tests that were killed before their traps ran.
 # It then runs `leftovers.pl`, through `leftovers` in lib.sh, on the host and
 # here, which removes failed tests' directories, loose scratch in home
 # directories and copies of the repository whose work master has; and runs
@@ -332,7 +331,7 @@ main()
     perl "$(dirname "$0")/scratch.pl" -r -d "$repo/build/tmp" \
         -d "$repo/build/machines/mac/tree/build/tmp" "$age" $stems 2>&1 |
         sed "s/^/$(hostname -s): /"
-    dirs='-d /tmp -d /dev/shm'
+    dirs='-d /tmp'
     for h in $HOMES; do
         dirs="$dirs -d $h/rach2/build/tmp"
     done
