@@ -2254,6 +2254,14 @@ int proc_child_signal(process_t *child, const process_t *parent);
  */
 int signal_pending(void);
 
+/** Set or clear the current thread's mark of signal work (`sig_woken`) by
+ * what waits for it: a signal it does not block, pending for it or for its
+ * process, or a stop or a freeze to take, as Linux's recalc_sigpending. A
+ * thread that slept in a stop calls it once it runs again, since a signal
+ * sent meanwhile passed it over. Takes the signal state's lock, which the
+ * caller may hold. */
+void signal_recalc(void);
+
 /** Open a region of the signal state's lock, `sig_lock`, with interrupts
  * off, for a reader or writer of the signal sets, masks, dispositions or
  * stops outside syscall_proc.c, with or without the big lock. Regions nest

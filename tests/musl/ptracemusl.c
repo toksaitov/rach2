@@ -29,7 +29,9 @@
  * a read a signal interrupted has -ERESTARTSYS, -512, in eax, as Linux's, whose
  * exit stop comes before signal delivery; -1 in orig_eax there keeps the read
  * from being restarted after a handler with SA_RESTART, and the read returns
- * the code the tracer left, errno 512. PTRACE_O_TRACEEXEC stops the child after
+ * the code the tracer left, errno 512. A signal sent to a process whose only
+ * thread is at an entry stop is delivered once the thread runs on.
+ * PTRACE_O_TRACEEXEC stops the child after
  * an execve with the exec event, which waitid reports in si_status above the
  * signal, and a /proc/PID/mem descriptor opened before the execve reads nothing
  * of the new image. DR6 reads 0xFFFF0FF0 and DR7 0 before a tracer writes them
@@ -132,7 +134,8 @@
  * `changes-write-not-run`,
  * `kill-entry-stop`, `kill-entry-sigkill`, `kill-entry-no-write`,
  * `restart-read-entry`, `restart-read-eintr`, `restart-signal`,
- * `restart-cancelled`, `attach-stops`, `detach`, `detach-runs-on`,
+ * `restart-cancelled`, `stop-process-signal`, `attach-stops`, `detach`,
+ * `detach-runs-on`,
  * `seize-stopped-event`, `seize-detach`, `seize-stays-stopped`,
  * `seize-sigcont-runs`, `listen-group-stop`, `listen-interrupt`,
  * `listen-cont-before`, `listen-sigcont-stop`, `listen-delivery-eio`,
@@ -990,6 +993,40 @@ static int restart_cancelled(void)
     held();
     close(p[0]);
     close(p[1]);
+    return 0;
+}
+
+/**
+ * Check that a signal sent to a process whose only thread its tracer holds at
+ * a system call's entry stop, where no thread can take it, is delivered when
+ * the thread runs on, as Linux's ptrace_stop looks for the signals that passed
+ * the stopped thread over (kernel/signal.c:2578-2583). Returns 0, or 1 after
+ * the failure is printed.
+ */
+static int signal_in_stop(void)
+{
+    struct user_regs_struct regs;
+    int status;
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        ptrace(PTRACE_TRACEME, 0, NULL, NULL);
+        raise(SIGSTOP);
+        syscall(SYS_getpid);
+        _exit(0);
+    }
+    if (!stopped_by(pid, SIGSTOP) || syscall_entry(pid, SYS_getpid, &regs) != 0) {
+        return fail("the entry stop of getpid before a signal");
+    }
+    if (kill(pid, SIGUSR1) != 0 || ptrace(PTRACE_CONT, pid, NULL, NULL) != 0 ||
+        !stopped_by(pid, SIGUSR1)) {
+        return fail("the process's signal sent during a stop was not delivered");
+    }
+    if (ptrace(PTRACE_CONT, pid, NULL, NULL) != 0 || waitpid(pid, &status, 0) != pid ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        return fail("the end of the process signalled during a stop");
+    }
+    held();
     return 0;
 }
 
@@ -4107,8 +4144,8 @@ static int thread_pointer(void)
 static int first_rows(void)
 {
     return memory_and_registers() || mem_after_end() || syscalls_and_exec() || syscall_changes() ||
-           killed_at_entry() || restart_cancelled() || attach() || attach_stopped() ||
-           listen_and_continue() || interrupt_read();
+           killed_at_entry() || restart_cancelled() || signal_in_stop() || attach() ||
+           attach_stopped() || listen_and_continue() || interrupt_read();
 }
 
 /**
@@ -4166,6 +4203,7 @@ static const char *const later_rows[] = {
     "restart-read-eintr",
     "restart-signal",
     "restart-cancelled",
+    "stop-process-signal",
     "attach-stops",
     "detach",
     "detach-runs-on",

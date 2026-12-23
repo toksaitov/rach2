@@ -78,7 +78,10 @@ static int kill_pending(const process_t *t)
  * `info`, as from Linux's ptrace_stop: the signal of a signal's stop, and at a
  * system call's with PTRACE_O_TRACESYSGOOD a number that no signal has. A
  * thread whose tracer is ending stops, and the tracer's end resumes it
- * (`ptrace_tracer_gone`).
+ * (`ptrace_tracer_gone`). A signal sent during the stop marks no stopped
+ * thread (`sig_wants`), so the thread looks for one at the stop's end
+ * (`signal_recalc`), as Linux 6.18.67's ptrace_stop does
+ * (kernel/signal.c:2578-2583).
  *
  * The caller may hold the big lock or not. Without it the stop takes only
  * the signal state's lock and those the tracer's notice takes, as Linux's
@@ -154,6 +157,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
             sig = self->ptrace_status == 0 ? self->ptrace_signo : 0;
             self->ptrace_status = 0;
             self->state = PROC_RUNNING;
+            signal_recalc();
             signal_state_unlock(flags);
             break;
         }
