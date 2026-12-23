@@ -23727,7 +23727,8 @@ static int synth_small_proc_dirent(const struct synth_dir *sd, int n, char *name
  * entry is the first at `*pos` or after it (`synth_proc_dirent`); `*pos` is
  * set to the position of the entry given.
  *
- * /dev, the root of the devfs mount `dev`, lists first the mounts that
+ * /dev, the root of the devfs mount `dev`, NULL outside it
+ * (`synth_dev_mount`), lists first the mounts that
  * stand on `dev` by name, /dev/shm; then
  * `log`, the link to the syslog daemon's socket; then the caller's
  * descriptors, `fd` and the three standard ones (`synth_classify`), each
@@ -23913,11 +23914,17 @@ static long dirent_put(char *buf, uint32_t count, const struct vfs_dirent *de, u
     return copy_to_user((void __user *)buf, rec.bytes, len) == 0 ? (long)len : -EFAULT;
 }
 
-/** The devfs mount whose root the synthetic directory of `ofd` lists: the
- * mount its open by path found, or, for a directory a followed magic link
- * opened, the caller's /dev (the system's or its namespace's copy). */
-static const struct vfs_mount *synth_dev_mount(const struct open_file *ofd)
+/** The devfs mount whose root the synthetic directory `sd` of `ofd` lists:
+ * the mount its open by path found, or, for a directory a followed magic
+ * link opened, the caller's /dev (the system's or its namespace's copy),
+ * which takes a search of the mounts. NULL for a directory outside /dev,
+ * whose listing asks for none. */
+static const struct vfs_mount *synth_dev_mount(const struct synth_dir *sd,
+                                               const struct open_file *ofd)
 {
+    if (sd->kind != VNODE_DEV_DIR && sd->kind != VNODE_DEV_SUBDIR && sd->kind != VNODE_DEV_MADE) {
+        return NULL;
+    }
     if (ofd && ofd->synth_mnt && ofd->synth_mnt->type == &vfs_devfs_type) {
         return ofd->synth_mnt;
     }
@@ -23944,7 +23951,7 @@ static int32_t synth_getdents(fd_entry_t *e, char *buf, uint32_t count, int form
     struct vfs_dirent de;
     uint8_t dtype;
 
-    while (synth_dirent_at(sd, synth_dev_mount(e->ofd), &idx, de.name, &de.ino, &dtype)) {
+    while (synth_dirent_at(sd, synth_dev_mount(sd, e->ofd), &idx, de.name, &de.ino, &dtype)) {
         long n;
         uint32_t flags;
 
