@@ -151,9 +151,9 @@ Not checked: the script on a Mac, and anything on the LENOVO. The guest has its 
 
 ## The second install
 
-Task 6866 made the system of the fix-up's second install, which brings VS Code's font caches and the reading ahead after a login beside the kernel with the faster starts. It is `/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git`, of `nix/system/lenovo.nix` and `nix/system/owner.nix` at d15663539 on `later/second-system`, built by `make nix-release` with the four key files of `32cf2zjg`. Two commits under `nix/` part it from the first install's sources, besides a Readme that master changed: 7c9b91bc9 for the font caches, and d15663539 for the reading ahead, which is what `later/start-read-tried` has under `nix/` and `man/` at b0b2a956c, in one commit.
+Task 6866 made the system of the fix-up's second install, which brings VS Code's font caches and the reading ahead after a login beside the kernel with the faster starts. It is `/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git`, of `nix/system/lenovo.nix` and `nix/system/owner.nix` at 26a331fd5 on `later/second-installation`, built by `make nix-release` with the four key files of `32cf2zjg`. Two commits under `nix/` part it from the first install's sources, besides a Readme that master changed: 7c9b91bc9 for the font caches, and 26a331fd5 for the reading ahead, which is what `later/start-read-tried` has under `nix/` and `man/` at b0b2a956c, in one commit.
 
-Each part can be left out alone. Without the reading ahead the system is `/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git`, which 1c74d2048, the commit before d15663539, builds.
+Each part can be left out alone. Without the reading ahead the system is `/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git`, which 95ec8b117, the commit before 26a331fd5, builds.
 
 | | `ra9s49in`, the font caches | `lzng0ym9`, the reading ahead too |
 |---|---:|---:|
@@ -164,7 +164,13 @@ Each part can be left out alone. Without the reading ahead the system is `/nix/s
 
 Most of the inodes are links: the reader is one of the system's programs, so the directory that gathers those is made anew.
 
-The kernel is `7200f5bfda117eb4525284497c52688167c44594829b26d0c303dd81ce612514` of 1c74d2048, where ext2 again writes the removal of a moved file's old name before the move goes on. It is the same file with either system, since it names the last commit that changed what it is built from, and a commit under `nix/` or `dev-log/` is none. Two earlier kernels were tried here and do not go in: `848a52a68ac0` of 7c9b91bc9, whose ext2 could lose a file's only name in a power cut, and `1d0de7a41fe6` of 72c024d67, whose repair left a second way to such a loss.
+The kernel is `0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b` of 95ec8b117, and names itself 4df9f3b51, the last commit that changed what it is built from. It is the same file with either system, since a commit under `nix/` or `dev-log/` changes nothing in it. Three earlier kernels were tried here and do not go in, each for a way in which its ext2 could lose data in a power cut:
+
+| Kernel | Commit | The fault |
+|---|---|---|
+| `848a52a68ac0` | 7c9b91bc9 | the removal of a moved file's old name waited in the cache, and the file's only name could go |
+| `1d0de7a41fe6` | 72c024d67 | the repair of that left a second way to such a loss |
+| `7200f5bfda11` | 1c74d2048 | the removal is written at once again, but a directory renamed to a name just freed could leave two entries of that name |
 
 `install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` and `COMMIT`.
 
@@ -172,8 +178,8 @@ A trial of the second system for a long run, before its install, is the first ha
 
 In the UEFI guest, on 2026-12-23 and from the disk that the first install's walks had left, accepted with the word on:
 
-* One trial of `lzng0ym9` with `7200f5bfda11` by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, and back to `32cf2zjg` with both slots, the menu and the records as before. After a login the reading ahead read the lists and its service ended with `success`. That disk has no GNU root and lacks the files of VS Code and IDEA, so those three lists were read in part. The restarts of the greeter at the end of `desktop` left one session's scope failed, whose process had ended before systemd made it; no other unit failed.
-* The same trial of `ra9s49in` with each of the two earlier kernels, with no failed unit.
+* One trial of `lzng0ym9` with `0333df75656b` and one with `7200f5bfda11` by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, and back to `32cf2zjg` with both slots, the menu and the records as before. After a login the reading ahead read the lists and its service ended with `success`. That disk has no GNU root and lacks the files of VS Code and IDEA, so those three lists were read in part. No unit failed but, with `7200f5bfda11`, the scope of one greeter's session: the check restarts the greeter at its end, and that session's process had ended before systemd made the scope.
+* The same trial of `ra9s49in` with each of the first two kernels of the table, with no failed unit.
 * The whole install of `ra9s49in` with `848a52a68ac0` by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`, once with `rach2.noncq` left on and once with it taken off. `grub.cfg` was the old one at the end, read from the disk. With the word taken off, `commit` changed its 4 lines and no other byte, and `undo` put it back.
 * `undo` from the trial and, after a second install, from the committed system, in both forms.
 * The trial start and the way back by a plain restart and by a reset, with `ra9s49in` and `1d0de7a41fe6`, and what each step wrote.
