@@ -1465,7 +1465,61 @@ int fd_held_elsewhere(fd_table_t *table, int fd)
     return 0;
 }
 
+/**
+ * An entry dup2 replaced leaves `gone` and is freed when it is a spare or
+ * cleared when it is the slot's own, which the number may then lead back
+ * to (`slot_settle`); the number's own entry is cleared in place. This is
+ * `fd_free_after` under the table's lock, which the caller holds.
+ */
+static void free_after_locked(fd_table_t *table, int fd, fd_entry_t *e)
+{
+    struct fd_gone **link;
+
+    for (link = &table->gone; *link && (*link)->entry != e; link = &(*link)->next) {
+    }
+    if (*link) {
+        struct fd_gone *g = *link;
+
+        *link = g->next;
+        kfree(g);
+        if (!spare_drop(table, e)) {
+            slot_clear(e);
+        }
+    } else {
+        slot_clear(e);
+        hold_forget(table, fd);
+        if (fd < table->next_free) {
+            table->next_free = fd;
+        }
+    }
+    slot_settle(table, fd);
+}
+
+/** Whether a call of another sharer holds the open entry `e` of descriptor
+ * `fd`, which this marks closing first, held then for this call too. When none
+ * does, the entry is marked releasing for the caller. The caller holds the
+ * lock. */
+static int close_left(fd_table_t *table, int fd, fd_entry_t *e)
+{
+    (void)arch_atomic_xchg(&e->flags, e->flags | FD_FLAG_CLOSING);
+    if (fd_held_elsewhere(table, fd)) {
+        fd_hold(table, fd);
+        return 1;
+    }
+    if (current_proc && current_proc->fd_gone) {
+        gone_shadow(table, fd);
+    }
+    e->flags |= FD_FLAG_RELEASING;
+    return 0;
+}
+
 int fd_close_claim(fd_table_t *table, int fd, fd_entry_t **claimed)
+{
+    return fd_close_take(table, fd, NULL, NULL, claimed);
+}
+
+int fd_close_take(fd_table_t *table, int fd, int (*at_once)(const fd_entry_t *), fd_entry_t *taken,
+                  fd_entry_t **claimed)
 {
     uint32_t flags;
     fd_entry_t *e;
@@ -1483,20 +1537,14 @@ int fd_close_claim(fd_table_t *table, int fd, fd_entry_t **claimed)
     if (slot_unready(e) || (e->flags & FD_FLAG_CLOSING)) {
         rc = -EBADF;
     } else {
-        (void)arch_atomic_xchg(&e->flags, e->flags | FD_FLAG_CLOSING);
-        if (fd_held_elsewhere(table, fd)) {
-            fd_hold(table, fd);
-            rc = 0;
-        } else {
-            if (current_proc && current_proc->fd_gone) {
-                gone_shadow(table, fd);
-            }
-            e->flags |= FD_FLAG_RELEASING;
-            rc = 1;
-        }
-    }
-    if (rc >= 0) {
         *claimed = e;
+        rc = close_left(table, fd, e) ? 0 : 1;
+        if (rc == 1 && at_once && at_once(e)) {
+            *taken = *e;
+            *claimed = taken;
+            free_after_locked(table, fd, e);
+            rc = 2;
+        }
     }
     fd_table_unlock(table, flags);
     return rc;
@@ -1890,6 +1938,18 @@ static int free_slot(fd_table_t *table, int from, int limit)
     return i;
 }
 
+/** Whether `table` has no free slot at or above `minfd` and below `limit`,
+ * which an open that fails for another reason reports first, as Linux
+ * reserves the number before it makes the file (`do_sys_openat2`). */
+static int table_full(fd_table_t *table, int minfd, int limit)
+{
+    uint32_t flags = fd_table_lock(table);
+    int i = free_slot(table, minfd > table->next_free ? minfd : table->next_free, limit);
+
+    fd_table_unlock(table, flags);
+    return i >= limit;
+}
+
 /**
  * A slot is free when it has no type and no description; one with a
  * description and no type is reserved by an open that has not finished. The
@@ -1901,7 +1961,8 @@ static int free_slot(fd_table_t *table, int from, int limit)
  * The description comes from the heap before the slot is chosen, and goes
  * back when there is no slot; the slot is chosen, grown to and reserved
  * under the table's lock in one step, so that two sharers never reserve
- * one slot.
+ * one slot. That is the one time an open takes the lock, as Linux's
+ * `alloc_fd` does (fs/file.c:577).
  */
 int fd_alloc_from(fd_table_t *table, int minfd)
 {
@@ -1914,18 +1975,12 @@ int fd_alloc_from(fd_table_t *table, int minfd)
     if (!table || minfd < 0 || minfd >= limit) {
         return -EMFILE;
     }
-    flags = fd_table_lock(table);
-    i = free_slot(table, minfd > table->next_free ? minfd : table->next_free, limit);
-    fd_table_unlock(table, flags);
-    if (i >= limit) {
-        return -EMFILE;
-    }
     if (ofd_count >= fd_file_max && current_proc && !proc_privileged(current_proc)) {
-        return -ENFILE;
+        return table_full(table, minfd, limit) ? -EMFILE : -ENFILE;
     }
     ofd = ofd_alloc();
     if (!ofd) {
-        return -ENOMEM;
+        return table_full(table, minfd, limit) ? -EMFILE : -ENOMEM;
     }
     flags = fd_table_lock(table);
     i = free_slot(table, minfd > table->next_free ? minfd : table->next_free, limit);
@@ -1952,12 +2007,19 @@ int fd_alloc(fd_table_t *table)
     return fd_alloc_from(table, 0);
 }
 
+/**
+ * One store, with no lock, as Linux's `fd_install` stores the file's pointer
+ * under RCU alone (fs/file.c:660). The caller has the slot to itself until
+ * then: no other call takes, moves or frees a reserved one. x86 keeps its
+ * stores in order, so whoever finds the slot published, with the lock or
+ * without it, finds it filled.
+ */
 void fd_install(fd_table_t *table, int fd)
 {
-    uint32_t flags = fd_table_lock(table);
+    volatile fd_entry_t *e = fd_table_entry(table, fd);
 
-    fd_table_entry(table, fd)->pending = 0;
-    fd_table_unlock(table, flags);
+    k_barrier();
+    e->pending = 0;
 }
 
 /**
@@ -1993,36 +2055,6 @@ int fd_free(fd_table_t *table, int fd)
     slot_settle(table, fd);
     fd_table_unlock(table, flags);
     return 0;
-}
-
-/**
- * An entry dup2 replaced leaves `gone` and is freed when it is a spare or
- * cleared when it is the slot's own, which the number may then lead back
- * to (`slot_settle`); the number's own entry is cleared in place.
- */
-/** `fd_free_after` under the table's lock, which the caller holds. */
-static void free_after_locked(fd_table_t *table, int fd, fd_entry_t *e)
-{
-    struct fd_gone **link;
-
-    for (link = &table->gone; *link && (*link)->entry != e; link = &(*link)->next) {
-    }
-    if (*link) {
-        struct fd_gone *g = *link;
-
-        *link = g->next;
-        kfree(g);
-        if (!spare_drop(table, e)) {
-            slot_clear(e);
-        }
-    } else {
-        slot_clear(e);
-        hold_forget(table, fd);
-        if (fd < table->next_free) {
-            table->next_free = fd;
-        }
-    }
-    slot_settle(table, fd);
 }
 
 void fd_free_after(fd_table_t *table, int fd, fd_entry_t *e)
