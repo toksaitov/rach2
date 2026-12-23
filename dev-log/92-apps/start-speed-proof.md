@@ -22,3 +22,4 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | `namesmusl` on ext2 with 192 MiB, swap and four processors, 20 minutes, x86-64 | 08:06 | 60,430 renames, 14,761 unlinks, 18,042 renames of directories, 285,911 opens and 138,721 forks beside each other, no wrong name; `e2fsck -fn` finds the volume clean |
 | The same, i686 | 08:06 | 56,098 renames, 13,766 unlinks, 17,118 renames of directories, 234,602 opens and 131,569 forks, no wrong name; `e2fsck -fn` finds the volume clean |
 | Named cases of `default` on the lock checker's kernels | 08:07 | 60 of 60 on each architecture, no report |
+| `zap-8192` on x86-64 and `zap-4096` on i686, by hand in turn with 58310f9c6, five runs of each | 08:08 | 20 of 20 on both kernels, no hold of 16 ms |
