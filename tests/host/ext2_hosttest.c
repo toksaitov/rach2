@@ -11238,6 +11238,7 @@ static void time_rows(void)
 #include "ext2_newname_rows.h"
 #include "ext2_dir_hint_rows.h"
 #include "ext2_dir_room_rows.h"
+#include "ext2_dir_share_rows.h"
 
 /* The options that run some rows alone, each with the rows it runs. */
 static const struct {
@@ -11257,6 +11258,7 @@ static const struct {
     {"--dir-hints-only", dir_hint_rows},
     {"--dir-scale-only", dir_hint_scale_row},
     {"--dir-room-only", dir_room_rows},
+    {"--dir-share-only", dir_share_rows},
     {"--times-only", time_rows},
     {"--cache-partial-only", cache_partial_row},
     {"--pressure-only", pressure_writeback_row},
@@ -11453,6 +11455,7 @@ int main(int argc, char **argv)
     names_rows();
     dir_hint_rows();
     dir_room_rows();
+    dir_share_rows();
     fence_rows();
     newname_rows();
     long_finish(pids);

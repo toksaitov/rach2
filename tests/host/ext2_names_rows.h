@@ -597,6 +597,13 @@ out:
     names_end_volume(d, 0, "e2fsck finds the volume of the resumed listings clean");
 }
 
+/** Whether any process holds the lock of process B's directory, alone or with
+ * others: a lookup shares it. */
+static int names_dir_locked(void)
+{
+    return ((struct ext2_node *)names_b_dir)->lock.state != SLEEP_LOCK_FREE;
+}
+
 /** Replace a and b with a longer name once lookup has its inode and has
  * let the directory lock go. The hook runs at the node table's big-lock
  * release, with no node lock held, and disables itself before any change. */
@@ -605,7 +612,7 @@ static void names_lookup_reuse(void)
     void *n;
     int rc;
 
-    if (sleep_lock_held(&((struct ext2_node *)names_b_dir)->lock)) {
+    if (names_dir_locked()) {
         return;
     }
     bkl_host_gone = 0;
@@ -677,8 +684,7 @@ static void names_lookup_churn(void)
     void *n;
     int rc;
 
-    if (names_churns >= NAMES_CHURN_MAX ||
-        sleep_lock_held(&((struct ext2_node *)names_b_dir)->lock)) {
+    if (names_churns >= NAMES_CHURN_MAX || names_dir_locked()) {
         return;
     }
     bkl_host_gone = 0;

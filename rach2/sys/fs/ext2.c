@@ -414,6 +414,22 @@ void ext2_node_unlock(struct ext2_node *n)
     sleep_lock_give(&n->lock);
 }
 
+/** Take the lock of directory `n` to read its entries, together with any others
+ * that do (`sleep_lock_share`), as Linux takes a directory's `i_rwsem` for a
+ * lookup and a listing. The caller changes nothing the lock covers but the
+ * summaries of the blocks (`dir_hint_fill`) and takes the lock in no other way
+ * before `ext2_dir_unshare`; the holder of the lock may call it too. */
+void ext2_dir_share(struct ext2_node *n)
+{
+    sleep_lock_share(&n->lock);
+}
+
+/** Give back one `ext2_dir_share` of `n`. */
+void ext2_dir_unshare(struct ext2_node *n)
+{
+    sleep_lock_unshare(&n->lock);
+}
+
 /** Panic unless the caller may change node `n`: it holds `n`'s lock. */
 void ext2_assert_node_locked(const struct ext2_node *n)
 {
@@ -4791,7 +4807,7 @@ static const struct vfs_ops ext2_ops = {
     admit_truncate,
     open_fsync,
     ext2_readdir,
-    0, /* iterate */
+    ext2_iterate,
     admit_create,
     admit_unlink,
     admit_mkdir,
