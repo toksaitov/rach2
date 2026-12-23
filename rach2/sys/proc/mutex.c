@@ -7,6 +7,7 @@
 #include "tgroup.h"
 #include "smp.h"
 #include "../lib/kerrno.h"
+#include "../lib/kirq.h"
 #include "../lib/ksignal.h"
 #include "../panic.h"
 #include "../arch/arch.h"
@@ -516,6 +517,51 @@ static unsigned int state_change(struct rwsem *s, unsigned int clear, unsigned i
     }
 }
 
+/* What a waiter for a rwsem spends before it sleeps: one for each look, with
+ * a pause, while the writer that holds the lock runs, some 100 us in all,
+ * and RWSEM_SPIN_BLIND for each look at readers, some 20 us in all, as long
+ * as Linux lets a writer spin on them (`rwsem_rspin_threshold`,
+ * kernel/locking/rwsem.c). */
+#define RWSEM_SPINS      2500
+#define RWSEM_SPIN_BLIND 5
+
+/**
+ * Spin for `s` a short time: 1 once no bit of `busy` is set in its state,
+ * for the caller to try it, or 0 for the caller to sleep. A page fault or an
+ * mmap holds its regions' lock for less than a sleep and a wake take. The
+ * spin ends early when the writer that holds `s` does not run on another
+ * processor or the caller must give way, a claim of the big lock it holds
+ * among the reasons (`sched_spin_on`). Readers leave no record, so one that
+ * sleeps with `s` costs a waiter the whole spin. Only a thread that no
+ * interrupt switches spins, and with interrupts on, since the holder may
+ * wait for this processor to drop its translations.
+ */
+static int rwsem_spin(const struct rwsem *s, unsigned int busy)
+{
+    const process_t *writer = NULL, *now;
+    unsigned int state;
+    int left, cpu = -1;
+
+    if (!sched_spin_pinned() || !kirq_enabled()) {
+        return 0;
+    }
+    for (left = RWSEM_SPINS; left > 0; left -= writer ? 1 : RWSEM_SPIN_BLIND) {
+        state = s->state;
+        if ((state & busy) == 0) {
+            return 1;
+        }
+        now = (state & RWSEM_WRITER) != 0 ? (const process_t *)s->wowner : NULL;
+        if (now != writer) {
+            writer = now;
+            cpu = sched_running_cpu(writer);
+        }
+        if (!sched_spin_on(writer, cpu)) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
 /** Take `s` to read if no writer holds or waits for it: 1 when taken. One
  * exchange, retried only when another reader's changed the count. */
 static int read_take(struct rwsem *s)
@@ -546,7 +592,9 @@ void down_read(struct rwsem *s)
 {
     DEP_ACQUIRE(&s->dep);
     while (!read_take(s)) {
-        wq_wait_event_nointr(&s->wq, rwsem_readable, s);
+        if (!rwsem_spin(s, RWSEM_WRITER | RWSEM_WAITING)) {
+            wq_wait_event_nointr(&s->wq, rwsem_readable, s);
+        }
     }
 }
 
@@ -567,8 +615,10 @@ int down_read_killable(struct rwsem *s)
             DEP_RELEASE(&s->dep);
             return -EINTR;
         }
-        (void)wq_wait_event_killable(&s->wq, rwsem_readable_or_killed, s,
-                                     "rwsem_down_read_slowpath");
+        if (!rwsem_spin(s, RWSEM_WRITER | RWSEM_WAITING)) {
+            (void)wq_wait_event_killable(&s->wq, rwsem_readable_or_killed, s,
+                                         "rwsem_down_read_slowpath");
+        }
     }
     return 0;
 }
@@ -593,9 +643,9 @@ static int write_take(struct rwsem *s)
 
 /**
  * A free lock is taken by one exchange. Otherwise the writer counts itself
- * waiting, under the spinlock, for its whole wait, so that readers that come
- * meanwhile queue behind it (RWSEM_WAITING), and the last waiting writer to
- * take the lock clears the bit.
+ * waiting, under the spinlock, for its whole wait, a spin or a sleep, so that
+ * readers that come meanwhile queue behind it (RWSEM_WAITING), and the last
+ * waiting writer to take the lock clears the bit.
  */
 void down_write(struct rwsem *s)
 {
@@ -612,7 +662,9 @@ void down_write(struct rwsem *s)
     }
     while (!write_take(s)) {
         spin_unlock_irqrestore(&s->spin, flags);
-        wq_wait_event_nointr(&s->wq, rwsem_free, s);
+        if (!rwsem_spin(s, RWSEM_READERS | RWSEM_WRITER)) {
+            wq_wait_event_nointr(&s->wq, rwsem_free, s);
+        }
         flags = spin_lock_irqsave(&s->spin);
     }
     if (--s->writers == 0) {
@@ -650,7 +702,10 @@ int down_write_killable(struct rwsem *s)
             break;
         }
         spin_unlock_irqrestore(&s->spin, flags);
-        (void)wq_wait_event_killable(&s->wq, rwsem_free_or_killed, s, "rwsem_down_write_slowpath");
+        if (!rwsem_spin(s, RWSEM_READERS | RWSEM_WRITER)) {
+            (void)wq_wait_event_killable(&s->wq, rwsem_free_or_killed, s,
+                                         "rwsem_down_write_slowpath");
+        }
         flags = spin_lock_irqsave(&s->spin);
     }
     if (--s->writers == 0) {

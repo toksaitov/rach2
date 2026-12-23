@@ -60,7 +60,11 @@ struct mutex {
  * count of waiting writers and its bit. A reader waits while a writer
  * waits too, so that readers that keep coming do not keep a writer out, as
  * Linux's readers queue behind a waiting writer
- * (`rwsem_down_read_slowpath`).
+ * (`rwsem_down_read_slowpath`). A waiter of either kind spins
+ * shortly before it sleeps, unless the writer that holds the lock does not
+ * run (`rwsem_spin`): the holds of an address space's regions are mostly
+ * shorter than a sleep and a wake, and its page faults, which Linux serves
+ * under a lock of the region alone, take this one.
  */
 #define RWSEM_READERS 0x3FFFFFFFu
 #define RWSEM_WRITER  0x40000000u
@@ -142,8 +146,8 @@ int mutex_held(const struct mutex *m);
 /** Make `s` a free rwsem of the checker's class `key`, as `mutex_init_key`. */
 void rwsem_init_key(struct rwsem *s, const char *name, const struct lockdep_key *key);
 
-/** Take `s` to read, sleeping while a writer holds it or waits for it, as
- * Linux's `down_read` (rwsem.c:1521). */
+/** Take `s` to read, spinning shortly and then sleeping while a writer holds
+ * it or waits for it, as Linux's `down_read` (rwsem.c:1521) sleeps. */
 void down_read(struct rwsem *s);
 
 /** `down_read` that SIGKILL pending for the thread or its process ends, as
@@ -156,8 +160,8 @@ int down_read_killable(struct rwsem *s);
  * return 0 at once. */
 int down_read_trylock(struct rwsem *s);
 
-/** Take `s` to write, sleeping until no reader or writer holds it, as
- * Linux's `down_write` (rwsem.c:1574). */
+/** Take `s` to write, spinning shortly and then sleeping until no reader or
+ * writer holds it, as Linux's `down_write` (rwsem.c:1574). */
 void down_write(struct rwsem *s);
 
 /** `down_write` that SIGKILL pending for the thread or its process ends,
