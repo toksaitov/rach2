@@ -852,16 +852,17 @@ static void flight_sync(fd_entry_t *e)
 /**
  * Hold still what a descriptor in flight, `e`, needs as it leaves its
  * place, for a table or its close, until `flight_moved`. One of the KRFFS
- * root needs the big lock, under which a write moves its node
- * (`flight_sync`), and the root's namespace lock, returned in `*locked`
+ * root needs the root's namespace lock, returned in `*locked`
  * (`fd_release_lock`): a release of the file's last descriptor elsewhere
  * counts this one until then, and the count and any reclaim of the file its
- * own close makes come in the same hold. Any other needs nothing. Returns
- * whether the big lock was taken. May sleep.
+ * own close makes come in the same hold. The big lock comes before that one,
+ * for a file, whose node a write moves under it (`flight_sync`), and for the
+ * end of a FIFO, whose release takes it (`fd_release_backing`). Any other
+ * needs nothing. Returns whether the big lock was taken. May sleep.
  */
 static int flight_moving(const fd_entry_t *e, struct vfs_mount **locked)
 {
-    int big = e->node != NULL;
+    int big = e->node != NULL || (e->type == FD_TYPE_PIPE && e->ofd && e->ofd->vmnt);
 
     if (big) {
         bkl_enter();
