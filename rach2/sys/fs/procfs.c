@@ -660,29 +660,32 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
 
 int procfs_resolve_id(const struct vpath *vp)
 {
-    int pid = procfs_resolve_pid(vp->pid, vp->view.pidns_ino);
-    process_t *p;
-    process_t *t;
+    int pid = procfs_resolve_pid(vp->pid, vp->view.pidns_ino), id;
+    process_t *p, *t;
+    uint32_t mark;
 
     if (pid < 0 || vp->tid == 0) {
         return pid;
     }
     rcu_read_lock();
-    p = get_process_now((uint32_t)pid);
-    if (vp->tid == SYNTH_PID_SELF) {
-        t = procfs_pid_number(current_proc->pid, vp->view.pidns_ino) ? current_proc : NULL;
-    } else {
-        int tid = procfs_resolve_pid(vp->tid, vp->view.pidns_ino);
+    do {
+        mark = pid_walk_begin(); /* an execve changes the id and the leader */
+        p = get_process_now((uint32_t)pid);
+        if (vp->tid == SYNTH_PID_SELF) {
+            t = procfs_pid_number(current_proc->pid, vp->view.pidns_ino) ? current_proc : NULL;
+        } else {
+            int tid = procfs_resolve_pid(vp->tid, vp->view.pidns_ino);
 
-        t = tid > 0 ? get_process_now((uint32_t)tid) : NULL;
-    }
-    if (!p || !t || t->tg != p->tg || (t->state == PROC_ZOMBIE && t != t->tg->leader)) {
-        pid = -1;
-    } else {
-        pid = (int)t->pid;
-    }
+            t = tid > 0 ? get_process_now((uint32_t)tid) : NULL;
+        }
+        if (!p || !t || t->tg != p->tg || (t->state == PROC_ZOMBIE && t != t->tg->leader)) {
+            id = -1;
+        } else {
+            id = (int)t->pid;
+        }
+    } while (pid_walk_again(mark));
     rcu_read_unlock();
-    return pid;
+    return id;
 }
 
 /** The state letter of `p` in its stat file, which the State line of its
