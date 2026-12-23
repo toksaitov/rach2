@@ -425,7 +425,7 @@ tests/host/ip6link_hosttest.c:frag6_output params 10 a stub of the kernel's, who
 
 tests/host/kd_hosttest.c:translating lines 102 a test's rows, each a case, read as one table
 
-tests/host/kheap_hosttest.c:main lines 109 a test's rows, each a case, read as one table
+tests/host/kheap_hosttest.c:main lines 115 a test's rows, each a case, read as one table
 
 tests/host/klog_hosttest.c:main lines 268 a test's rows, each a case, read as one table
 
