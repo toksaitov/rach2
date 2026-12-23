@@ -888,7 +888,10 @@ static int is_canceled(const struct ktimer *t)
  * clock was set since its last read or setting (`stepped`), as Linux's
  * `ticks` counts both (fs/timerfd.c:258, 279). A timerfd canceled and then
  * set to disarmed is not readable, as in Linux, whose setting zeroes
- * `ticks` and keeps the cancel mark (fs/timerfd.c:200-201, 215-228). */
+ * `ticks` and keeps the cancel mark (fs/timerfd.c:200-201, 215-228). The
+ * wait tests it without `timer_lock`, on i686 by two loads of `count`:
+ * whoever makes the timer readable wakes the queue after the change, and a
+ * read that finds nothing under the lock waits again. */
 static int readable(void *arg)
 {
     const struct ktimer *t = (const struct ktimer *)arg;
@@ -919,8 +922,9 @@ static int readable(void *arg)
  * a one-shot timer's read returns its count of one. When a step of the
  * clock back leaves a periodic timer no count, the read returns -EAGAIN for
  * a nonblocking descriptor and 0 otherwise, as Linux's does
- * (fs/timerfd.c:276-279, 315-321). Returns 8, -EINVAL for a
- * buffer under eight bytes, -ECANCELED, -EAGAIN, -EINTR, -EFAULT or 0.
+ * (fs/timerfd.c:276-279, 315-321). It runs without the big lock. Returns 8,
+ * -EINVAL for a buffer under eight bytes, -ECANCELED, -EAGAIN, -EINTR,
+ * -EFAULT or 0.
  */
 static int32_t timerfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -984,10 +988,9 @@ static int32_t timerfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 }
 
 /** poll of a timerfd: POLLIN among `events` while it is readable (`readable`),
- * and its wait queue. It runs without the big lock (FILE_OPS_POLL_UNLOCKED)
- * and reads the count under the timers' lock, which an expiry holds as it adds
- * to it, as Linux's timerfd_poll reads `ticks` under the wait queue's lock
- * (fs/timerfd.c:249-263). */
+ * and its wait queue. It reads the count under the timers' lock, which an
+ * expiry holds as it adds to it, as Linux's timerfd_poll reads `ticks` under
+ * the wait queue's lock (fs/timerfd.c:249-263). */
 static short timerfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct ktimer *t = (struct ktimer *)e->priv;
@@ -1003,8 +1006,9 @@ static short timerfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     return (short)(ready ? (events & POLLIN) : 0);
 }
 
-/** The last close of a timerfd: the timer is disarmed, taken off
- * `cancelable` and freed. */
+/** The last close of a timerfd, without the big lock: the timer is disarmed,
+ * taken off `cancelable` and freed. No call on the descriptor is left, since
+ * a close waits for the calls that hold it (`fd_get`). */
 static void timerfd_close(fd_entry_t *e)
 {
     struct ktimer *t = (struct ktimer *)e->priv;
@@ -1017,16 +1021,26 @@ static void timerfd_close(fd_entry_t *e)
     e->priv = NULL;
 }
 
+/* Every operation runs without the big lock, under the timers' lock and the
+ * wait queue's, as Linux's timerfd_read and timerfd_release take only
+ * ctx->wqh.lock (fs/timerfd.c:235-247, 265-322): an event loop takes the
+ * expirations of its timer whoever holds the big lock. */
 static const struct file_ops timerfd_ops = {
-    timerfd_read, NULL, timerfd_poll, NULL, timerfd_close, NULL, NULL, FILE_OPS_POLL_UNLOCKED};
+    timerfd_read,  NULL, timerfd_poll, NULL,
+    timerfd_close, NULL, NULL,         FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
-/** The timer of the caller's descriptor `fd`, or NULL when `fd` is not open
- * or not a timerfd. */
-static struct ktimer *timer_of(int fd)
+/** The timer of the caller's descriptor `fd`, which the call holds to its end
+ * (`fd_get`), or NULL with -EBADF in `*err` when `fd` is not open and -EINVAL
+ * when it is no timerfd. */
+static struct ktimer *timer_of(int fd, int32_t *err)
 {
     fd_entry_t *e = fd_get(current_proc->fds, fd);
 
-    return (e && e->ops == &timerfd_ops) ? (struct ktimer *)e->priv : NULL;
+    if (!e || e->ops != &timerfd_ops) {
+        *err = e ? -EINVAL : -EBADF;
+        return NULL;
+    }
+    return (struct ktimer *)e->priv;
 }
 
 long sys_timerfd_create(struct isr_params *params)
@@ -1074,7 +1088,7 @@ long sys_timerfd_create(struct isr_params *params)
  * armed, has passed by its reading `clock` while a periodic one stood: a
  * timerfd's, which is started again, less the one it counted at its expiry, as
  * Linux's `ticks`, and a POSIX timer's into its setting's count
- * (`current_setting`). The caller holds `timer_lock`, and the big lock for a
+ * (`setting_locked`). The caller holds `timer_lock`, and the big lock for a
  * POSIX timer. */
 static void catch_up(struct ktimer *t, int64_t clock)
 {
@@ -1114,10 +1128,10 @@ static void catch_up(struct ktimer *t, int64_t clock)
  * ends between two readings cannot leave a forwarded timer reported as due. A
  * timer of processor time whose thread or process has been reaped reports
  * nothing, as Linux's posix_cpu_timer_get finds no task (`clock_cpu_sample`).
- * The caller of a POSIX timer's holds the big lock. */
-static void current_setting(struct ktimer *t, struct setting *s)
+ * The caller holds `timer_lock`, and the big lock for a POSIX timer, and lets
+ * the first go by `timer_unlock`. */
+static void setting_locked(struct ktimer *t, struct setting *s)
 {
-    uint32_t irq = spin_lock_irqsave(&timer_lock);
     int64_t clock = 0;
 
     k_memset(s, 0, sizeof(*s));
@@ -1132,7 +1146,6 @@ static void current_setting(struct ktimer *t, struct setting *s)
         uint64_t ns;
 
         if (clock_cpu_sample(t->cpu_tg, t->cpu_tid, t->cpu_serial, t->cpu_thread, 0, &ns) != 0) {
-            timer_unlock(irq);
             return;
         }
         s->vsec = (int64_t)div64(t->cpu_left, NS_PER_SEC, &ns);
@@ -1155,6 +1168,15 @@ static void current_setting(struct ktimer *t, struct setting *s)
         s->isec = (int64_t)div64(t->ins, NS_PER_SEC, &ns);
         s->insec = (int32_t)ns;
     }
+}
+
+/** `setting_locked` in a hold of `timer_lock` of its own. The caller of a
+ * POSIX timer's holds the big lock. */
+static void current_setting(struct ktimer *t, struct setting *s)
+{
+    uint32_t irq = spin_lock_irqsave(&timer_lock);
+
+    setting_locked(t, s);
     timer_unlock(irq);
 }
 
@@ -1288,8 +1310,8 @@ static int32_t cpu_time_left(const struct ktimer *t, int flags, const struct set
 }
 
 /**
- * Arm the timer of processor time `t`, which `arm` has disarmed, for the
- * interval of the setting `s` and the time `left` that `cpu_time_left`
+ * Arm the timer of processor time `t`, which `arm_locked` has disarmed, for
+ * the interval of the setting `s` and the time `left` that `cpu_time_left`
  * found, or that 0 and the clock `over` nanoseconds past an absolute time.
  * It keeps its time left and interval to the nanosecond, as Linux's
  * posix-cpu-timers keep them, and expires at the tick charged that uses its
@@ -1354,29 +1376,30 @@ static void cpu_arm(struct ktimer *t, const struct setting *s, uint64_t left, ui
  * of a step (`stepped`) and of an expiration (`expired`), and a disarming one
  * keeps its interval, as Linux's timerfd_setup zeroes `ticks` and `expired`
  * and stores `tintv` whatever the time (fs/timerfd.c:199-202).
+ *
+ * The caller holds `timer_lock`, and the big lock for a POSIX timer, and lets
+ * the first go by `timer_unlock`; `*test` is `cpu_time_left`'s, for
+ * `test_arm_check` after that.
  */
-static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
+static int32_t arm_locked(struct ktimer *t, int flags, const struct setting *s,
+                          struct arm_test *test)
 {
     int on = s->vsec != 0 || s->vnsec != 0;
     int base =
         t->clock == CLOCK_REALTIME && !(flags & TFD_TIMER_ABSTIME) ? CLOCK_MONOTONIC : t->clock;
     uint64_t left = 0, over = 0;
-    struct arm_test test = {0, 0};
     int64_t clock = 0;
     int32_t rc = 0;
-    uint32_t irq;
 
     if (s->vsec < 0 || s->vnsec < 0 || s->vnsec >= NS_PER_SEC) {
         return -EINVAL;
     }
-    irq = spin_lock_irqsave(&timer_lock);
     if (t->cpu_tg) {
-        rc = cpu_time_left(t, flags, s, &left, &over, &test);
+        rc = cpu_time_left(t, flags, s, &left, &over, test);
     } else if (on) {
         rc = clock_ns(base, &clock);
     }
     if (rc != 0) {
-        spin_unlock_irqrestore(&timer_lock, irq);
         return rc;
     }
     if (!t->tg) {
@@ -1401,10 +1424,6 @@ static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
         cpu_arm(t, s, left, over);
     } else if (on) {
         rc = arm_clock(t, base, flags, s, clock);
-    }
-    timer_unlock(irq);
-    if (test.waited) {
-        test_arm_check(t, test.before);
     }
     return rc;
 }
@@ -1473,18 +1492,28 @@ static int32_t put_setting(uintptr_t u, int wide, const struct setting *s)
 /** Arm `t` from the setting at `want_u`, which `flags` may make absolute,
  * and write the setting it had to `old_u` when that is not 0; 0, or the
  * error of the read, the arming or the write. The timer stays as it was
- * armed when the write of the old setting fails. */
+ * armed when the write of the old setting fails. The old setting is read and
+ * the new one made in one hold of `timer_lock`, as Linux's do_timerfd_settime
+ * does both under ctx->wqh.lock, so that of two settings at once one reports
+ * the other. The caller of a POSIX timer's holds the big lock. */
 static int32_t set_and_report(struct ktimer *t, int flags, uintptr_t want_u, uintptr_t old_u,
                               int wide)
 {
+    struct arm_test test = {0, 0};
     struct setting now, want;
     int32_t rc = get_setting(want_u, wide, &want);
+    uint32_t irq;
 
     if (rc != 0) {
         return rc;
     }
-    current_setting(t, &now);
-    rc = arm(t, flags, &want);
+    irq = spin_lock_irqsave(&timer_lock);
+    setting_locked(t, &now);
+    rc = arm_locked(t, flags, &want, &test);
+    timer_unlock(irq);
+    if (test.waited) {
+        test_arm_check(t, test.before);
+    }
     if (rc == 0 && old_u) {
         rc = put_setting(old_u, wide, &now);
     }
@@ -1495,13 +1524,14 @@ static int32_t set_and_report(struct ktimer *t, int flags, uintptr_t want_u, uin
  * `sys_timerfd_settime` does. */
 static int32_t settime(struct isr_params *params, int wide)
 {
-    struct ktimer *t = timer_of((int)SC_ARG(params, 0));
+    int32_t err = 0;
+    struct ktimer *t = timer_of((int)SC_ARG(params, 0), &err);
     int flags = (int)SC_ARG(params, 1);
 
-    if (!fd_get(current_proc->fds, (int)SC_ARG(params, 0))) {
-        return -EBADF;
+    if (!t) {
+        return err;
     }
-    if (!t || (flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET))) {
+    if (flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) {
         return -EINVAL;
     }
     return set_and_report(t, flags, SC_ARG(params, 2), SC_ARG(params, 3), wide);
@@ -1511,14 +1541,12 @@ static int32_t settime(struct isr_params *params, int wide)
  * `sys_timerfd_gettime` does. */
 static int32_t gettime(struct isr_params *params, int wide)
 {
-    struct ktimer *t = timer_of((int)SC_ARG(params, 0));
+    int32_t err = 0;
+    struct ktimer *t = timer_of((int)SC_ARG(params, 0), &err);
     struct setting now;
 
-    if (!fd_get(current_proc->fds, (int)SC_ARG(params, 0))) {
-        return -EBADF;
-    }
     if (!t) {
-        return -EINVAL;
+        return err;
     }
     current_setting(t, &now);
     return put_setting(SC_ARG(params, 1), wide, &now);

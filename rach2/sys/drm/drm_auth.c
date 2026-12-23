@@ -12,11 +12,16 @@
 #include "../proc/percpu.h"
 #include "../proc/process.h"
 
-/** Make `file` the device's master, and tell the listeners. */
+/** Give the role to `file`, or to nobody for NULL, and tell the listeners.
+ * Under the big lock, which orders the changes; `drm_is_current_master` reads
+ * the two words without it. */
 static void set_master(struct drm_device *dev, struct drm_file *file)
 {
+    dev->master_record = file ? file->master_id : 0;
     dev->master = file;
-    file->was_master = 1;
+    if (file) {
+        file->was_master = 1;
+    }
     drm_master_changed(dev, file);
 }
 
@@ -51,8 +56,7 @@ void drm_master_release(struct drm_file *file)
      * lessee holds the role through its lessor's record, which keeps it. */
     file->magic = 0;
     if (dev->master == file) {
-        dev->master = NULL;
-        drm_master_changed(dev, NULL);
+        set_master(dev, NULL);
     }
 }
 
@@ -160,7 +164,6 @@ int32_t drm_dropmaster_ioctl(struct drm_device *dev, void *data, struct drm_file
     if (!drm_is_current_master(file) || file->lessor_id) {
         return -EINVAL;
     }
-    dev->master = NULL;
-    drm_master_changed(dev, NULL);
+    set_master(dev, NULL);
     return 0;
 }

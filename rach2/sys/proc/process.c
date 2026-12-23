@@ -1038,7 +1038,7 @@ uint32_t process_forks_since_boot(void)
 }
 
 /* The sleeps a signal ended before their deadline; see process.h. */
-static uint32_t _sleeps_cut_short = 0;
+static volatile unsigned int _sleeps_cut_short;
 
 uint32_t process_sleeps_cut_short(void)
 {
@@ -1047,7 +1047,11 @@ uint32_t process_sleeps_cut_short(void)
 
 void process_count_sleep_cut_short(void)
 {
-    ++_sleeps_cut_short;
+    unsigned int old;
+
+    do {
+        old = _sleeps_cut_short;
+    } while (arch_atomic_cmpxchg(&_sleeps_cut_short, old, old + 1u) != old);
 }
 
 void process_count_fork(void)
@@ -1092,11 +1096,11 @@ static int32_t pid_next(uint32_t *pid)
  * `next_pid` starts at 0 and the boot self-tests spawn processes before init
  * exists, but init must be pid 1: `kill(1, ...)` is how BusyBox's `halt`,
  * `poweroff` and `reboot` ask for a shutdown. A kernel thread made during
- * the boot that holds pid 1, such as the DRM commit worker a display
- * driver starts at its bind, takes the next free pid here, as nothing finds
- * a kernel thread by its pid. `alloc_process` skips any pid that is still
- * live, so a self-test's record that outlived its test would push init to
- * the next free number and not collide with it.
+ * the boot that holds pid 1, such as one of a queue a display driver's bind
+ * starts, takes the next free pid here, as nothing finds a kernel thread by
+ * its pid. `alloc_process` skips any pid that is still live, so a self-test's
+ * record that outlived its test would push init to the next free number and
+ * not collide with it.
  */
 void proc_reclaim_boot_pids(void)
 {

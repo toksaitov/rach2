@@ -5,6 +5,7 @@
  *
  * host-deps: tests/host/compat/i915_time_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  * host-deps: rach2/sys/drm/i915/i915_pci.c rach2/sys/drm/i915/i915_handoff.c
  * host-deps: rach2/sys/drm/i915/i915_reset.c rach2/sys/drm/i915/i915_irq.c
  * host-deps: tests/host/i915_model.c rach2/sys/display/backlight.c

@@ -458,9 +458,6 @@ int32_t intel_hotplug_init(struct drm_i915_private *i915)
         return err;
     }
     hp->ready = 1;
-    /* The first run starts the worker from process context, so that an
-     * interrupt finds it running. */
-    drm_dev_work_later(&i915->drm, &hp->work);
     i915_irq_unmask(i915, I915_IRQ_SDE, pin_irqs(i915, 1));
     return 0;
 }

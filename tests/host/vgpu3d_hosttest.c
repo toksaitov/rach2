@@ -5,6 +5,7 @@
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  * Returns 0 when the new 3D rows pass. The included 2D rows do not run, and
  * a test that defines VGPU_BLOB_TEST brings its own main. */
 #define VGPU_3D_TEST 1

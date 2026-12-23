@@ -101,7 +101,7 @@ int32_t virtio_gpu_probe(void)
 }
 
 /** The commit worker, which no row here needs. */
-int32_t drm_atomic_worker_start(void)
+int32_t drm_atomic_queues_start(void)
 {
     return 0;
 }
@@ -1169,8 +1169,8 @@ static void test_dispatch(void)
 /**
  * The locks a row runs under: the big lock unless the row is DRM_UNLOCKED,
  * and a KMS row's DRM_UNLOCKED only on a device with DRIVER_KMS_UNLOCKED;
- * the master rule's check under the big lock, let go before the handler;
- * the mode lock across a DRM_MODESET_LOCK row; and on an unplugged device
+ * the master rule's check of an unlocked row under neither lock; the mode
+ * lock across a DRM_MODESET_LOCK row; and on an unplugged device
  * the row refused with both locks let go.
  */
 static void test_locks(void)
@@ -1214,10 +1214,12 @@ static void test_locks(void)
               ioc(&card, &user_a, DRM_IOCTL_MODE_GETRESOURCES, &res) == -EOPNOTSUPP &&
                   core_mode_big == 0 && core_mode_held == 1);
     }
+    bkl_enters = 0;
     CHECK("locks: ATOMIC's row runs under the mode lock alone with DRIVER_KMS_UNLOCKED",
           ioc(&card, &user_a, FAKE_IOCTL_KMS, &l) == 0 && l.big == 0 && l.mode == 1);
     CHECK("locks: the master rule refuses a client before the mode lock",
           ioc(&other, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES);
+    CHECK("locks: the master rule asks without the big lock", bkl_enters == 0);
     fake_dev.features &= ~DRIVER_KMS_UNLOCKED;
     fake_dev.unplugged = 1;
     CHECK("locks: an unplugged device refuses a KMS row",
@@ -1304,6 +1306,8 @@ static void test_master(void)
     CHECK("the first opener is master",
           fake_dev.master == fa && fa->authenticated && fa->is_master && fa->was_master);
     CHECK("the listener saw it", master_changes == 1 && master_seen == fa);
+    CHECK("the device names the master's record",
+          fa->master_id != 0 && fake_dev.master_record == fa->master_id);
     open_node("dri/card0", &user_b, 0, &b);
     fb = (struct drm_file *)b.priv;
     CHECK("the second opener is not", fake_dev.master == fa && !fb->authenticated &&
@@ -1335,6 +1339,7 @@ static void test_master(void)
     master_changes = 0;
     CHECK("DROP_MASTER", ioc(&a, &user_a, DRM_IOCTL_DROP_MASTER, NULL) == 0 && !fake_dev.master);
     CHECK("the listener saw the drop", master_changes == 1 && master_seen == NULL);
+    CHECK("the device names no record after it", fake_dev.master_record == 0);
     CHECK("DROP_MASTER again", ioc(&a, &user_a, DRM_IOCTL_DROP_MASTER, NULL) == -EINVAL);
     CHECK("AUTH_MAGIC needs the master", ioc(&a, &user_a, DRM_IOCTL_AUTH_MAGIC, &auth) == -EACCES);
 
@@ -1342,21 +1347,47 @@ static void test_master(void)
     dup_node(&b, &b2);
     CHECK("SET_MASTER by root through a passed descriptor",
           ioc(&b2, &root_proc, DRM_IOCTL_SET_MASTER, NULL) == 0 && fake_dev.master == fb);
-    CHECK("a new master record",
-          fb->is_master && fb->master_id != fa->master_id && master_seen == fb);
+    CHECK("a new master record", fb->is_master && fb->master_id != fa->master_id &&
+                                     master_seen == fb && fake_dev.master_record == fb->master_id);
     CHECK("SET_MASTER while another is master",
           ioc(&a, &user_a, DRM_IOCTL_SET_MASTER, NULL) == -EBUSY);
     close_node(&b2);
     CHECK("one descriptor's close keeps the file", fake_dev.master == fb);
     master_changes = 0;
     close_node(&b);
-    CHECK("the master's close drops the role",
-          !fake_dev.master && master_changes == 1 && master_seen == NULL);
+    CHECK("the master's close drops the role", !fake_dev.master && master_changes == 1 &&
+                                                   master_seen == NULL &&
+                                                   fake_dev.master_record == 0);
     CHECK("a former master's process takes it back",
           ioc(&a, &user_a, DRM_IOCTL_SET_MASTER, NULL) == 0 && fake_dev.master == fa);
     ioc(&a, &user_a, DRM_IOCTL_DROP_MASTER, NULL);
     CHECK("a former master's descriptor in another process is refused",
           ioc(&a, &user_b, DRM_IOCTL_SET_MASTER, NULL) == -EACCES);
+    close_node(&a);
+}
+
+/** A lessee holds the role while its lessor's record does, and no longer. */
+static void test_lessee(void)
+{
+    fd_entry_t a, b;
+    struct drm_file *fa, *fb;
+    struct fake_locks l;
+
+    open_node("dri/card0", &user_a, 0, &a);
+    open_node("dri/card0", &user_b, 0, &b);
+    fa = (struct drm_file *)a.priv;
+    fb = (struct drm_file *)b.priv;
+    fb->lessor_id = fa->master_id;
+    CHECK("a lessee of the master's record holds the role",
+          drm_is_current_master(fb) && ioc(&b, &user_b, FAKE_IOCTL_KMS, &l) == 0);
+    fb->lessor_id = fa->master_id + 1u;
+    CHECK("a lessee of another record does not", !drm_is_current_master(fb));
+    fb->lessor_id = fa->master_id;
+    ioc(&a, &user_a, DRM_IOCTL_DROP_MASTER, NULL);
+    CHECK("the role goes from the lessee with the master",
+          !drm_is_current_master(fb) && ioc(&b, &user_b, FAKE_IOCTL_KMS, &l) == -EACCES);
+    fb->lessor_id = 0;
+    close_node(&b);
     close_node(&a);
 }
 
@@ -2100,6 +2131,7 @@ int main(int argc, char **argv)
     test_dispatch();
     test_locks();
     test_master();
+    test_lessee();
     test_dumb_create();
     test_dumb_map();
     test_dumb_names();

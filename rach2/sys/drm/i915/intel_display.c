@@ -568,7 +568,7 @@ static void cursor_retire(struct intel_crtc *c)
 }
 
 /** Run cursor_retire until the list is empty, every millisecond. Runs in
- * the DRM worker; the commit lock protects the list against cursor
+ * a driver's work; the commit lock protects the list against cursor
  * updates and teardown. */
 static void cursor_retire_work(struct drm_work *work)
 {
@@ -818,7 +818,7 @@ static int32_t atomic_commit(struct drm_device *dev, struct drm_atomic_state *st
 
 /* The fast cursor's registers, the pins' GTT and the vblank counters are
  * the device's, as Linux's intel_atomic_commit holds its wakeref; a
- * nonblocking commit's tail holds the device again on the worker. */
+ * nonblocking commit's tail holds the device again in its thread. */
 int32_t intel_atomic_commit(struct drm_device *dev, struct drm_atomic_state *state, int nonblock)
 {
     int32_t err;
@@ -1693,9 +1693,10 @@ int32_t intel_display_commit_pipe(struct intel_crtc *c)
     int32_t rc;
 
     drm_modeset_lock_nointr(dev);
-    /* A blocking commit waits for a pending flip, which the worker this
-     * runs in may be the one to finish; tested under the lock, so that no
-     * flip is queued between the test and the commit. */
+    /* A blocking commit would wait for a pending flip and its fence with
+     * the commit lock held, so the caller's work tries again instead; tested
+     * under the lock, so that no flip is queued between the test and the
+     * commit. */
     if (c->base.flip_pending) {
         drm_modeset_unlock(dev);
         return -EBUSY;

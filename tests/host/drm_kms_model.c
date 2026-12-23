@@ -18,6 +18,7 @@
 #include "drm/drm_legacy.c"
 #include "drm/drm_edid.c"
 #include "compat/hrtimer_host.h"
+#include "compat/work_host.h"
 #include "proc/smp.h"
 
 extern int printf(const char *format, ...);
@@ -118,6 +119,16 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 #define UPTR(p) ((uint64_t)(uintptr_t)(p))
 
 /* ---- time and waits: one thread, so the commit lock is always free ---- */
+
+/** Run what the display has queued, and return how many commits' tails,
+ * drivers' works and hotplug events ran. */
+int drm_atomic_commit_work(void)
+{
+    int was = drm_works_ran;
+
+    works_pass();
+    return drm_works_ran - was;
+}
 
 /* The monotonic time, 5.25 s unless the test moves it. */
 static int64_t model_now_ns = 5250000000ll;

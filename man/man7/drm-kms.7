@@ -127,9 +127,7 @@ CRTC; without it such a commit is
 .Er EINVAL .
 .It Dv DRM_MODE_ATOMIC_NONBLOCK
 Return before the new state reaches the screen.
-A commit whose in-fences have not signalled is finished by the kernel's
-.Ql kdrm
-thread once they have.
+A commit whose in-fences have not signalled is finished by a thread of the kernel once they have.
 .It Dv DRM_MODE_PAGE_FLIP_EVENT
 Queue a
 .Dv DRM_EVENT_FLIP_COMPLETE

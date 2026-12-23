@@ -41,14 +41,14 @@ struct sysfs_pci_ident;
  * table, the framebuffers' and blobs' references, the committed states,
  * the connectors' probes, modes and EDIDs, and the leases, as Linux's
  * mode_config.mutex and modeset locks do. Each KMS row holds it
- * (DRM_MODESET_LOCK), as do the commit worker, the console client, the
+ * (DRM_MODESET_LOCK), as do the queued commits, the console client, the
  * probes of hotplug, sysfs and debugfs, a file's release of its
  * framebuffers and blobs, and the unplug's mark. A commit takes it before
  * it reads the state it replaces and keeps it until the new state is the
  * device's. ATOMIC and PAGE_FLIP hold it without the big lock on a device
  * whose driver declares DRIVER_KMS_UNLOCKED (DRM_KMS), whose display hooks
- * then take only their own locks, and so does the commit worker for such a
- * device's tails (`drm_atomic_commit_work`). WAIT_VBLANK holds none of it: the
+ * then take only their own locks, and so does a queued commit's tail on
+ * such a device (`commit_run`, drm_atomic.c). WAIT_VBLANK holds none of it: the
  * vblanks are under the two locks below, as Linux's drm_wait_vblank_ioctl
  * takes no modeset lock (drm_vblank.c:1733-1873). User memory is copied
  * under it, so it comes before an address space's `mmap_lock`, as Linux's
@@ -79,8 +79,8 @@ struct sysfs_pci_ident;
  *     (drm_device.h:242), then the driver's interrupt locks;
  *   * a CRTC's CRC `lock` (`struct drm_crtc_crc`) over its entries,
  *     alone or after `event_lock`, Linux's `crc->lock`;
- *   * the commit worker's `work_lock` over its queues of commits, device
- *     work and hotplug events, under which no fence is called and no
+ *   * `drm_work_lock` over the queued commits, the drivers' works and the
+ *     hotplug events that wait, under which no fence is called and no
  *     sleeper woken (drm_atomic.c);
  *   * a syncobj's `lock` over its fence and its lists of waits and
  *     eventfds, Linux's (drm_syncobj.c:266-396), under which a fence's lock
@@ -859,10 +859,12 @@ struct drm_file {
 };
 
 /** Whether `file` holds its device's master role now: it is the master, or
- * a lessee of the master's record, as Linux's drm_is_current_master. */
-#define drm_is_current_master(file)                                                             \
-    ((file)->dev->master == (file) || ((file)->lessor_id != 0 && (file)->dev->master != NULL && \
-                                       (file)->dev->master->master_id == (file)->lessor_id))
+ * a lessee of the master's record, as Linux's drm_is_current_master. It
+ * follows no pointer to the master's file, so it needs no lock; the role may
+ * go right after, as after Linux's, which lets its lock go. */
+#define drm_is_current_master(file)   \
+    ((file)->dev->master == (file) || \
+     ((file)->lessor_id != 0 && (file)->dev->master_record == (file)->lessor_id))
 
 /*
  * Events, Linux's drm_event_reserve, drm_send_event and
@@ -1262,7 +1264,7 @@ struct drm_crtc_crc {
 };
 
 /* A commit's flip on a CRTC, from the swap of its state until its event is
- * sent at the vblank that shows it: queued while the commit worker has yet
+ * sent at the vblank that shows it: queued while a queue's thread has yet
  * to program it, armed once it waits only for the vblank. */
 #define DRM_FLIP_NONE   0
 #define DRM_FLIP_ARMED  1
@@ -1422,7 +1424,7 @@ struct drm_atomic_state {
  * fb_create does: it may give a legacy framebuffer its object's modifier,
  * and an error refuses it; `fb_destroy` lets go what it took, before the
  * last put of the framebuffer drops its objects. `commit_fence_wait`, when
- * set, is called for each pending plane fence when the commit worker
+ * set, is called for each pending plane fence when the queued commit
  * reaches it, in Linux's wait order, so the driver can do what its wait
  * would, as i915's boosts the request. Called in process context without
  * the driver's interrupt or engine locks, with interrupts masked. It may
@@ -1744,16 +1746,16 @@ int drm_edid_parse_modes(const uint8_t *edid, uint32_t len,
 
 /* ---- The commit lock and the atomic commit, in drm_atomic.c ---- */
 
-/** Start the commit worker, kdrm, which runs the queued commits, the
- * hotplug events and the drivers' works, once: 0, or -ENOMEM. Process
- * context; `drm_dev_register` calls it, so that an interrupt handler that
- * queues a work only wakes it. */
-int32_t drm_atomic_worker_start(void);
+/** Make the two queues that finish the nonblocking commits, once: kdrm_flip,
+ * whose threads run ahead of the programs, for pictures, and kdrm_modeset for
+ * mode sets. 0, or -ENOMEM. Process context; `drm_dev_register` calls it, and
+ * a commit that needs a queue calls it again if that failed. */
+int32_t drm_atomic_queues_start(void);
 /** Take `dev`'s commit lock, its `mode_lock`, sleeping while another
  * thread holds it: 0, or -EINTR for a signal. A holder may take it again,
  * and lets it go as often, as Linux's acquire context takes a modeset lock
  * it holds already; so a handler the dispatcher runs under the lock, or
- * the worker under a work's device's lock, takes it as any caller does. */
+ * a queued commit's tail, takes it as any caller does. */
 int32_t drm_modeset_lock(struct drm_device *dev);
 /** Take the commit lock with signals ignored, as Linux's acquire context
  * without DRM_MODESET_ACQUIRE_INTERRUPTIBLE: for a release that must take
@@ -1860,8 +1862,9 @@ int32_t drm_atomic_helper_check(struct drm_device *dev, struct drm_atomic_state 
  * vblank, or send it now on a CRTC without vblanks or that went off, and
  * free the old states. A blocking commit then waits for its flips, at most
  * 100 ms; a nonblocking one returns before them, and when an in-fence has
- * not signalled it leaves the tail to the commit worker, which runs it once
- * the fences signal. A nonblocking mode set always queues its tail. Each
+ * not signalled it leaves the tail to a thread of kdrm_flip, which runs it
+ * once the fences signal. A nonblocking mode set always leaves its tail to
+ * kdrm_modeset. Each
  * CRTC the commit leaves or makes active has an event, the caller's or
  * one of the core's, whose sending ends its pending flip; a legacy cursor
  * update has none and waits for no flip of its own.
@@ -1924,29 +1927,25 @@ int32_t drm_atomic_commit_config(struct drm_atomic_state *state);
  * no flush (`fb_dirty` unset), or the commit's error. May sleep. */
 int32_t drm_framebuffer_dirty(struct drm_device *dev, struct drm_framebuffer *fb,
                               const struct drm_mode_rect *rect);
-/** Run the queued device work and hotplug events, then advance each
- * nonblocking commit's plane waits in order and finish those whose waits
- * ended. Process context without the big lock or driver locks: it takes the
- * big lock for the device works, the hotplug events and the tails of a
- * device without DRIVER_KMS_UNLOCKED. Returns how many works, events and
- * commit tails ran. May sleep in driver hooks. */
-int drm_atomic_commit_work(void);
 #ifdef RACH2_HOSTTEST
-/* The takes of the big lock `drm_atomic_commit_work` would make, which the
- * host tests count, having no big lock. */
-extern int drm_worker_bkl_takes;
+/* What the host tests count: the takes of the big lock that the queued
+ * commits and the late work would make, since a test has none, and the
+ * commits' tails, drivers' works and hotplug events that ran. */
+extern int drm_worker_bkl_takes, drm_works_ran;
 #endif
-/** Have the commit worker send `connector`'s hotplug event, to user space
+/** Have the late work send `connector`'s hotplug event, to user space
  * and the console, as Linux's modeset retry work does after a link failed
  * to train: for a driver's commit, which holds the commit lock the
  * console's answer takes. Once while one waits; any context. */
 void drm_connector_hotplug_later(struct drm_connector *connector);
 
 /*
- * A driver's work for the commit worker, which runs `fn` in process context
- * with the big kernel lock held and no commit lock, as Linux's drivers
- * queue work on their own workqueues: a hotplug's probe, which may sleep on
- * the sink and may commit, as Linux's delayed work too. `queued` and `due`
+ * A driver's work, whose `fn` runs in process context with the big kernel
+ * lock held and no commit lock, one after the other on the shared queue
+ * (work.h), as Linux's drivers queue work on their own workqueues: a
+ * hotplug's probe, which may sleep on the sink and may commit, as Linux's
+ * delayed work too. A work.h work of its own would not do while its owners
+ * rely on the big lock: `drm_dev_work_cancel` does not wait. `queued` and `due`
  * are the core's: set while the work waits, and the tick of rtc_ticks_now
  * it waits for, 0 for none; `dev` holds a reference to its device
  * meanwhile.
@@ -1959,9 +1958,8 @@ struct drm_work {
     uint64_t due;
 };
 
-/** Have the commit worker run `work` once, before the hotplug events it
- * sends; a work already waiting stays queued once, and runs now. Any
- * context. */
+/** Have `work` run once, before the hotplug events it sends; a work already
+ * waiting stays queued once, and runs now. Any context. */
 void drm_dev_work_later(struct drm_device *dev, struct drm_work *work);
 
 /** The same, `ms` milliseconds from now at the soonest, as Linux's
@@ -1969,10 +1967,10 @@ void drm_dev_work_later(struct drm_device *dev, struct drm_work *work);
  * and this one. Any context. */
 void drm_dev_work_later_ms(struct drm_device *dev, struct drm_work *work, uint32_t ms);
 
-/** Take `work` off the worker's queue if it waits; for a driver going
- * away, or an owner that does the work's job itself. 1 when this call took
- * it off, 0 when it was not queued, as when the worker has taken it to run.
- * A caller under the big lock that sees 0 for a work the worker took sees
+/** Take `work` off the queue if it waits; for a driver going away, or an
+ * owner that does the work's job itself. 1 when this call took it off, 0 when
+ * it was not queued, as when a thread has taken it to run.
+ * A caller under the big lock that sees 0 for a work a thread took sees
  * it after its `fn` has begun, and does not wait for it to end, so an `fn`
  * that sleeps holds a reference to its owner. Any context. */
 int drm_dev_work_cancel(struct drm_work *work);
@@ -2190,6 +2188,7 @@ struct drm_device {
      * 0 for its PCI function's, or a platform device's without one. */
     int sysfs_parent;
     struct drm_file *master;
+    volatile uint32_t master_record; /* `master`'s `master_id`, 0 for none */
     /* The lease whose file CREATE_LEASE is opening, under the commit lock,
      * or NULL; `drm_node_open` gives it to the file its opener opens. */
     struct drm_lease_open *lease_open;
@@ -2577,7 +2576,7 @@ void drm_client_dev_hotplug(struct drm_device *dev);
 /** The last open file of `dev`'s primary node has been released, as
  * Linux's drm_lastclose comes after the device's last: the console lights
  * its outputs at once on its buffer cleared to black, and two seconds
- * later, through the commit worker, takes back the screen, /fb and the
+ * later, through a work, takes back the screen, /fb and the
  * keyboard that it gave a master of its device, unless a master comes by
  * then. Files of the render node, which cannot hold the screen, count for
  * neither. Process context; may sleep. */

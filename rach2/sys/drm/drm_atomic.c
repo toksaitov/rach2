@@ -14,13 +14,12 @@
 #include "../mm/usercopy.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
+#include "../proc/work.h"
 #include "../klog.h"
 #include "../lib/kirq.h"
 #include "../rtc.h"
 #include "../timer.h"
 #ifndef RACH2_HOSTTEST
-#include "../arch/arch.h"
-#include "../proc/sched.h"
 #include "../proc/smp.h"
 #endif
 
@@ -1442,19 +1441,24 @@ static void commit_tail(struct drm_atomic_state *state)
 }
 
 /* ------------------------------------------------------------------------
- * The commit worker
+ * The queued commits and the late work
  */
 
 /*
- * A nonblocking commit whose in-fences had not all signalled, which the
- * worker, or a blocking commit of the same objects, finishes once they
- * have: the commit's states, moved from the caller's after the swap, a
- * callback on the current plane's fence, whether it has yet to signal,
- * the last plane reached (`waited`, -1 before the first wait and
- * DRM_MAX_PLANES after the last), the tick at which that wait times out
+ * A nonblocking commit that a thread of a queue finishes, or a blocking
+ * commit of the same objects: one that sets a mode, or whose in-fences had
+ * not all signalled. It holds the commit's states, moved from the caller's
+ * after the swap, a callback on the current plane's fence, whether it has
+ * yet to signal, the last plane reached (`waited`, -1 before the first wait
+ * and DRM_MAX_PLANES after the last), the tick at which that wait times out
  * under the driver's `commit_fence_timeout_ms` (`deadline`, 0 for none),
- * whether its tail has begun, and a hold on the device. The queue keeps
- * commit order, and a work stays on it until its tail ends.
+ * whether its tail has begun, and a hold on the device. `works` keeps commit
+ * order, and a commit stays on it until its tail ends.
+ *
+ * `work` runs `commit_run` on `queue`: once from the start, once when the
+ * fence it waits for signals or times out, and once more after the tail
+ * (`done`), which frees the record. That last run alone may, since `work`'s
+ * timer and any earlier run are over when it begins.
  */
 struct commit_work;
 struct commit_fence_cb {
@@ -1469,50 +1473,76 @@ struct commit_work {
     uint64_t deadline;
     int timed_out; /* once set, no later plane is waited for */
     int running;
+    int done; /* under the device's commit lock */
+    struct work work;
+    struct workq *queue;
     struct commit_work *next;
 };
 
 /*
- * `work_lock` keeps the three queues below (`works`, `hotplugs` and
- * `dev_works`), their counts and each queued commit's wait state
- * (`waiting`, `waited`, `deadline`, `timed_out`, `running`), against the
- * fence callbacks and the interrupt handlers that queue works, on any
- * processor. It is taken with interrupts off, and no fence is called and
- * no queue woken under it, since a fence's enabling takes the signaller's
- * locks, under which the callbacks run. A queued commit's waits advance
- * and its tail runs only under its device's commit lock, whoever runs
- * them, the worker or a blocking commit of the same objects, so that one
- * at a time does.
+ * `work_lock` keeps the three lists below (`works`, `hotplugs` and
+ * `dev_works`), their counts, when the late work runs, and each queued
+ * commit's wait state (`waiting`, `waited`, `deadline`, `timed_out`,
+ * `running`), against the fence callbacks and the interrupt handlers that
+ * queue works, on any processor. It is taken with interrupts off, and no
+ * fence is called and no thread woken under it, since a fence's enabling
+ * takes the signaller's locks, under which the callbacks run; a work may be
+ * given a later time under it. A queued commit's waits advance and its tail
+ * runs only under its device's commit lock, whoever runs them, its own work
+ * or a blocking commit of the same objects, so that one at a time does.
  */
 static struct spinlock work_lock = SPINLOCK_INIT_NAMED("drm_work_lock");
 static struct commit_work *works;
-/* The worker sleeps here; static storage starts it empty. */
-static wait_queue_t work_wait;
 /* A commit stalled on a queued one sleeps here, woken as a queued
  * commit's fences signal or its tail ends; static storage starts it
  * empty. */
 static wait_queue_t work_done_wait;
 
+/* The queues of the commits, Linux's `i915_flip` and `i915_modeset`
+ * (intel_display_driver.c:241-245): a picture's threads run ahead of the
+ * programs, each commit beside the others, and the mode sets run one at a
+ * time in their order. NULL until `drm_atomic_queues_start`. */
+static struct workq *flip_queue, *modeset_queue;
+
+/** Have a thread look at `w` as soon as one is free. Any context, without
+ * `work_lock`. */
+static void commit_kick(struct commit_work *w)
+{
+    (void)work_queue(w->queue, &w->work);
+}
+
+/** Have a thread look at `w` once its deadline, later than `now`, has come,
+ * unless `commit_kick` has one look sooner. `work_lock` is held. */
+static void commit_kick_late(struct commit_work *w, uint64_t now)
+{
+    (void)work_delay(w->queue, &w->work, (int64_t)(w->deadline - now) * TICK_NS);
+}
+
 static void work_fence_done(struct dma_fence *fence, struct dma_fence_cb *cb);
 
 /**
- * Arm `w`'s wait on plane `i`'s fence, `fence`: the wait recorded first,
- * since the callback may run at once on another processor and must find
- * it, then the callback added and the fence handed to the driver's
- * `commit_fence_wait`. 1 once armed, or 0 when the fence had signalled.
+ * Arm `w`'s wait on plane `i`'s fence, `fence`: the wait and its timeout
+ * first, since the callback may run at once on another processor, must find
+ * the one and brings the other forward, then the callback added and the
+ * fence handed to the driver's `commit_fence_wait`. 1 once armed, or 0 when
+ * the fence had signalled.
  */
 static int work_fence_arm(struct commit_work *w, int i, struct dma_fence *fence)
 {
     const struct drm_mode_config *mc = &w->state.dev->mode_config;
+    uint64_t now;
     uint32_t flags;
 
     w->cbs[i].work = w;
     flags = spin_lock_irqsave(&work_lock);
+    now = rtc_ticks_now();
     w->waiting = 1;
     w->waited = i;
-    w->deadline = mc->commit_fence_timeout_ms
-                      ? rtc_ticks_now() + MS_TO_TICKS(mc->commit_fence_timeout_ms) + 1u
-                      : 0;
+    w->deadline =
+        mc->commit_fence_timeout_ms ? now + MS_TO_TICKS(mc->commit_fence_timeout_ms) + 1u : 0;
+    if (w->deadline) {
+        commit_kick_late(w, now);
+    }
     spin_unlock_irqrestore(&work_lock, flags);
     drm_frame_trace(DRM_FRAME_FENCE_WAIT, (uint32_t)i, fence->context, fence->seqno, 1);
     if (dma_fence_add_callback(fence, &w->cbs[i].cb, work_fence_done) != 0) {
@@ -1571,10 +1601,11 @@ static int work_due(const struct commit_work *w, uint64_t now)
     return due;
 }
 
-/** Record completion and whether it missed the deadline, then wake the
- * worker to advance in process context without the signaller's locks.
+/** Record completion and whether it missed the deadline, then have a thread
+ * advance the commit in process context without the signaller's locks.
  * dma_fence_signal runs this with interrupts masked, perhaps under the
- * signaller's locks and without the big lock. */
+ * signaller's locks and without the big lock. The record stays meanwhile,
+ * since `work_finish` takes the callback back, which waits for this. */
 static void work_fence_done(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
     struct commit_fence_cb *fcb = (struct commit_fence_cb *)cb;
@@ -1586,7 +1617,7 @@ static void work_fence_done(struct dma_fence *fence, struct dma_fence_cb *cb)
     w->deadline = 0;
     w->waiting = 0;
     spin_unlock_irqrestore(&work_lock, flags);
-    wq_wake_all(&work_wait);
+    commit_kick(w);
     wq_wake_all(&work_done_wait);
 }
 
@@ -1614,19 +1645,54 @@ static int work_fence_progress(struct commit_work *w)
     }
 }
 
-/* The connectors whose hotplug event waits for the worker, each with a
+/*
+ * The late work: the drivers' works and the hotplug events, which one work of
+ * the shared queue runs, one after the other, under the big lock, so that no
+ * picture waits for them. `late_at` is the tick it runs at, 0 for at once,
+ * while `late_set`; both are under `work_lock`.
+ */
+static void late_run(struct work *work);
+static struct work late_work = WORK_INIT(late_run);
+static int late_set;
+static uint64_t late_at;
+
+/** Have the late work run at tick `due`, 0 for at once, unless it runs
+ * sooner. Under `work_lock`, under which no thread is woken, so when this
+ * returns 1 the caller calls `late_kick` once it has let the lock go. */
+static int late_arm(uint64_t due)
+{
+    uint64_t now = rtc_ticks_now();
+
+    if (late_set && late_at <= due) {
+        return 0;
+    }
+    late_set = 1;
+    late_at = due;
+    if (due > now) {
+        (void)work_delay(work_shared, &late_work, (int64_t)(due - now) * TICK_NS);
+    }
+    return due <= now;
+}
+
+/** Have the late work run at once when `due`, `late_arm`'s answer. */
+static void late_kick(int due)
+{
+    if (due) {
+        (void)work_queue(work_shared, &late_work);
+    }
+}
+
+/* The connectors whose hotplug event waits for the late work, each with a
  * hold on its device, under `work_lock`; static storage starts it
  * empty. */
 #define HOTPLUG_QUEUE 8
 static struct drm_connector *hotplugs[HOTPLUG_QUEUE];
 static int nhotplugs;
 
-static int32_t commit_worker_start(void);
-
 void drm_connector_hotplug_later(struct drm_connector *connector)
 {
     uint32_t flags = spin_lock_irqsave(&work_lock);
-    int i;
+    int i, kick;
 
     for (i = 0; i < nhotplugs; i++) {
         if (hotplugs[i] == connector) {
@@ -1641,47 +1707,35 @@ void drm_connector_hotplug_later(struct drm_connector *connector)
     }
     drm_dev_get(connector->dev);
     hotplugs[nhotplugs++] = connector;
+    kick = late_arm(0);
     spin_unlock_irqrestore(&work_lock, flags);
-    wq_wake_all(&work_wait);
+    late_kick(kick);
 }
 
-/* The drivers' works that wait for the worker, in the order queued, under
+/* The drivers' works that wait for the late work, in the order queued, under
  * `work_lock`; static storage starts it empty. */
 static struct drm_work *dev_works, **dev_works_tail = &dev_works;
-
-/* Counts the works queued, the drivers' and the commits', so that the
- * worker's wait ends on a new one whose time may come before the deadline
- * it armed. */
-static uint32_t dev_works_gen;
 
 void drm_dev_work_later_ms(struct drm_device *dev, struct drm_work *work, uint32_t ms)
 {
     uint64_t due = ms ? rtc_ticks_now() + MS_TO_TICKS(ms) + 1u : 0;
     uint32_t flags = spin_lock_irqsave(&work_lock);
+    int kick;
 
-    if (work->queued) {
-        int earlier = work->due > due;
-
-        if (earlier) {
-            work->due = due;
-            dev_works_gen++;
-        }
-        spin_unlock_irqrestore(&work_lock, flags);
-        if (earlier) {
-            wq_wake_all(&work_wait);
-        }
-        return;
+    if (!work->queued) {
+        drm_dev_get(dev);
+        work->dev = dev;
+        work->next = NULL;
+        work->queued = 1;
+        work->due = due;
+        *dev_works_tail = work;
+        dev_works_tail = &work->next;
+    } else if (work->due > due) {
+        work->due = due;
     }
-    drm_dev_get(dev);
-    work->dev = dev;
-    work->next = NULL;
-    work->queued = 1;
-    work->due = due;
-    *dev_works_tail = work;
-    dev_works_tail = &work->next;
-    dev_works_gen++;
+    kick = late_arm(work->due);
     spin_unlock_irqrestore(&work_lock, flags);
-    wq_wake_all(&work_wait);
+    late_kick(kick);
 }
 
 void drm_dev_work_later(struct drm_device *dev, struct drm_work *work)
@@ -1727,8 +1781,14 @@ int drm_dev_work_cancel(struct drm_work *work)
 }
 
 #ifndef RACH2_HOSTTEST
-/** Take the big lock in the worker, which runs without it, for code that
- * still needs it, when `needed`. */
+/** Note that `n` works, events or tails ran: the host tests count them. */
+static void works_count(int n)
+{
+    (void)n;
+}
+
+/** Take the big lock in a work, which runs without it, for code that still
+ * needs it, when `needed`. */
 static void worker_bkl_enter(int needed)
 {
     if (needed) {
@@ -1744,10 +1804,10 @@ static void worker_bkl_exit(int needed)
     }
 }
 #else
-int drm_worker_bkl_takes;
+int drm_worker_bkl_takes, drm_works_ran;
 
-/** Count a take the worker would make, for the host tests, which have no
- * big lock. */
+/** Count a take a work would make, for the host tests, which have no big
+ * lock. */
 static void worker_bkl_enter(int needed)
 {
     drm_worker_bkl_takes += needed != 0;
@@ -1758,18 +1818,24 @@ static void worker_bkl_exit(int needed)
 {
     (void)needed;
 }
+
+/** Count `n` works, events or tails that ran. */
+static void works_count(int n)
+{
+    drm_works_ran += n;
+}
 #endif
 
 /** Run the queued drivers' works whose time has come, each once, under the
  * big lock, which a driver's work, such as i915's hotplug probe, still
- * needs; the number run. A work that queues itself again waits for the
- * next round. The lock is taken before a work leaves the queue, so that an
- * owner's free, which cancels its work under the lock, either takes the
- * work off the queue or runs once `fn` has begun, never between them.
- * drm_dev_work_cancel does not wait for a running `fn`, as Linux's
- * cancel_work_sync does (kernel/workqueue.c:4423-4424), so an `fn` that
- * sleeps holds a reference to its owner across the sleep. */
-static int dev_work_run(void)
+ * needs. A work that queues itself again waits for the next run. The lock
+ * is taken before a work leaves the queue, so that an owner's free, which
+ * cancels its work under the lock, either takes the work off the queue or
+ * runs once `fn` has begun, never between them. drm_dev_work_cancel does not
+ * wait for a running `fn`, as Linux's cancel_work_sync does
+ * (kernel/workqueue.c:4423-4424), so an `fn` that sleeps holds a reference to
+ * its owner across the sleep. */
+static void dev_work_run(void)
 {
     struct drm_work *work;
     struct drm_device *dev;
@@ -1802,24 +1868,22 @@ static int dev_work_run(void)
         drm_dev_put(dev);
         n++;
     }
-    return n;
+    works_count(n);
 }
 
 /** Send the queued hotplug events, Linux's
  * drm_kms_helper_connector_hotplug_event for each, under the big lock,
- * which the uevent and the console's client take the lock for; the number
- * sent. */
-static int hotplug_work(void)
+ * which the uevent and the console's client take the lock for. */
+static void hotplug_work(void)
 {
     struct drm_connector *connector;
     uint32_t flags;
-    int n = 0;
 
     for (;;) {
         flags = spin_lock_irqsave(&work_lock);
         if (nhotplugs == 0) {
             spin_unlock_irqrestore(&work_lock, flags);
-            return n;
+            return;
         }
         connector = hotplugs[0];
         nhotplugs--;
@@ -1832,18 +1896,44 @@ static int hotplug_work(void)
         }
         worker_bkl_exit(1);
         drm_dev_put(connector->dev);
-        n++;
+        works_count(1);
     }
+}
+
+/** The late work: the drivers' works whose time has come, then the hotplug
+ * events, those of the works among them. What came meanwhile runs it once
+ * more, and the soonest work that waits for its time sets it to that. */
+static void late_run(struct work *work)
+{
+    const struct drm_work *dw, *first = NULL;
+    uint32_t flags = spin_lock_irqsave(&work_lock);
+    int kick = 0;
+
+    (void)work;
+    late_set = 0;
+    spin_unlock_irqrestore(&work_lock, flags);
+    dev_work_run();
+    hotplug_work();
+    flags = spin_lock_irqsave(&work_lock);
+    for (dw = dev_works; dw; dw = dw->next) {
+        if (!first || dw->due < first->due) {
+            first = dw;
+        }
+    }
+    if (first) {
+        kick = late_arm(first->due);
+    }
+    spin_unlock_irqrestore(&work_lock, flags);
+    late_kick(kick);
 }
 
 /** Run the tail of `w`, a queued commit that `work_due` lets run, its
  * callbacks on fences that have not signalled taken back, then take it off
- * the queue and free it. Under its device's commit lock; may sleep in the
- * drivers' hooks. */
+ * the list and have its work free it. Under its device's commit lock; may
+ * sleep in the drivers' hooks. */
 static void work_finish(struct commit_work *w)
 {
     struct commit_work **link;
-    struct drm_device *dev = w->state.dev;
     uint32_t flags;
     int i;
 
@@ -1865,214 +1955,105 @@ static void work_finish(struct commit_work *w)
     }
     *link = w->next;
     spin_unlock_irqrestore(&work_lock, flags);
-    drm_dev_put(dev);
-    kfree(w);
+    w->done = 1;
+    commit_kick(w);
     wq_wake_all(&work_done_wait);
+    works_count(1);
 }
 
-/** The first queued commit whose waits may advance or whose tail may run
- * now (`work_due`), or NULL, with a hold on its device in `*dev` when `dev`
- * is not NULL; a pointer that only its device's commit lock, taken after,
- * keeps from being finished and freed. A wait predicate may call it. */
-static struct commit_work *work_next_ready(struct drm_device **dev)
+/** Whether `w` may advance now (`work_due`); when it waits for a fence with a
+ * timeout, its work looks again at the deadline. Under its device's commit
+ * lock. */
+static int commit_due(struct commit_work *w)
 {
-    struct commit_work *w;
+    uint32_t flags = spin_lock_irqsave(&work_lock);
     uint64_t now = rtc_ticks_now();
-    uint32_t flags = spin_lock_irqsave(&work_lock);
+    int due = work_due_locked(w, now);
 
-    for (w = works; w && !work_due_locked(w, now); w = w->next) {
-    }
-    if (w && dev) {
-        *dev = w->state.dev;
-        drm_dev_get(*dev);
+    if (!due && w->deadline) {
+        commit_kick_late(w, now);
     }
     spin_unlock_irqrestore(&work_lock, flags);
-    return w;
-}
-
-/** Whether `w` is still on the queue: a work found without the commit
- * lock may have been finished by a blocking commit since. */
-static int work_queued(const struct commit_work *w)
-{
-    const struct commit_work *q;
-    uint32_t flags = spin_lock_irqsave(&work_lock);
-
-    for (q = works; q && q != w; q = q->next) {
-    }
-    spin_unlock_irqrestore(&work_lock, flags);
-    return q != NULL;
-}
-
-int drm_atomic_commit_work(void)
-{
-    struct commit_work *w;
-    struct drm_device *dev;
-    int n = dev_work_run(), big;
-
-    n += hotplug_work();
-    while ((w = work_next_ready(&dev)) != NULL) {
-        /* A tail reaches the driver's display hooks, which take only their
-         * own locks on a device with DRIVER_KMS_UNLOCKED and need the big
-         * lock on any other, as the ATOMIC ioctl's dispatch decides
-         * (`ioctl_call`, drm.c). The commit lock orders this with a
-         * blocking commit of the device, which may finish the work
-         * meanwhile; the hold keeps the device. */
-        big = !drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED);
-        worker_bkl_enter(big);
-        drm_modeset_lock_nointr(dev);
-        if (work_queued(w) && w->state.dev == dev && work_due(w, rtc_ticks_now()) &&
-            work_fence_progress(w)) {
-            work_finish(w);
-            n++;
-        }
-        drm_modeset_unlock(dev);
-        worker_bkl_exit(big);
-        drm_dev_put(dev);
-    }
-    return n;
-}
-
-#ifndef RACH2_HOSTTEST
-static process_t *commit_thread;
-
-/* What the worker's sleep began with: the generation of the queues and
- * the tick it wakes at, 0 for none. */
-struct worker_wait {
-    uint32_t gen;
-    uint64_t tick;
-};
-
-/** Whether a queued commit may run, a hotplug event or a driver's work
- * waits whose time has come, a work was queued since the wait began, or
- * the tick the wait armed has passed, all of which `arg`, the sleep's
- * `struct worker_wait`, holds. */
-static int work_ready(void *arg)
-{
-    const struct worker_wait *ww = (const struct worker_wait *)arg;
-    const struct drm_work *dw;
-    uint64_t now = rtc_ticks_now();
-    uint32_t flags = spin_lock_irqsave(&work_lock);
-    int ready = nhotplugs != 0 || dev_works_gen != ww->gen || (ww->tick && now >= ww->tick);
-
-    for (dw = dev_works; dw && !ready; dw = dw->next) {
-        ready = dev_work_due(dw, now);
-    }
-    spin_unlock_irqrestore(&work_lock, flags);
-    return ready || work_next_ready(NULL) != NULL;
+    return due;
 }
 
 /**
- * The worker, kdrm: sleep in an idle wait until a queued commit may run, then
- * finish what is ready. It gives up the big lock it starts with, as Linux's
- * commit work runs the tail on a workqueue under no global lock
- * (drm_atomic_helper.c:1876-1882 and 2099 of 6.12.115), and takes the big
- * lock back only for what still needs it:
- * a driver's work, a hotplug event, and a commit's tail on a device without
- * DRIVER_KMS_UNLOCKED (`drm_atomic_commit_work`). So a nonblocking commit's
- * tail on i915 runs under the device's commit lock alone, as a blocking one
- * does in the ATOMIC ioctl. Like every kernel thread, it is not switched by
- * the tick (`no_tick_switch`, which `setup_process_stack` sets): a commit's
- * tail and a driver's work run here as they run inline in a system call, and
- * give way only where they sleep, so a driver's state, such as the transport
- * a virtio-gpu card sits on, never changes under them; the worker also gives
- * way between passes.
+ * A queued commit's work, Linux's commit_work (drm_atomic_helper.c:1876-1882
+ * of 6.12.115) and intel_atomic_commit_work: begin its fence waits, or go on
+ * with them, and run its tail once they are over, unless a blocking commit of
+ * the same objects has. The thread sleeps in no wait for a fence, whose
+ * callback queues the work again.
+ *
+ * A tail reaches the driver's display hooks, which take only their own locks
+ * on a device with DRIVER_KMS_UNLOCKED and need the big lock on any other, as
+ * the ATOMIC ioctl's dispatch decides (`ioctl_call`, drm.c). So a nonblocking
+ * commit's tail on i915 runs under the device's commit lock alone, as a
+ * blocking one does in the ioctl. Like every kernel thread, the queue's is
+ * not switched by the tick (`no_tick_switch`): a tail runs here as it runs
+ * inline in a system call and gives way only where it sleeps, so a driver's
+ * state, such as the transport a virtio-gpu card sits on, never changes
+ * under it.
  */
-static void commit_thread_main(void)
+static void commit_run(struct work *work)
 {
-    const struct drm_work *dw;
-    const struct commit_work *w;
-    struct worker_wait ww;
-    uint32_t flags;
+    struct commit_work *w =
+        (struct commit_work *)(void *)((char *)work - offsetof(struct commit_work, work));
+    struct drm_device *dev = w->state.dev;
+    int big = !drm_core_check_feature(dev, DRIVER_KMS_UNLOCKED), last;
 
-    bkl_exit();
-    arch_irq_enable();
-    for (;;) {
-        sched_service_point();
-        /* Sleep until the soonest delayed work's tick or commit's fence
-         * timeout at the latest. */
-        flags = spin_lock_irqsave(&work_lock);
-        ww.gen = dev_works_gen;
-        ww.tick = 0;
-        for (dw = dev_works; dw; dw = dw->next) {
-            if (dw->due && (ww.tick == 0 || dw->due < ww.tick)) {
-                ww.tick = dw->due;
-            }
-        }
-        for (w = works; w; w = w->next) {
-            if (!w->running && w->deadline && (ww.tick == 0 || w->deadline < ww.tick)) {
-                ww.tick = w->deadline;
-            }
-        }
-        spin_unlock_irqrestore(&work_lock, flags);
-        current_proc->wakeup_tick = ww.tick;
-        (void)wq_wait_event_idle(&work_wait, work_ready, &ww);
-        current_proc->wakeup_tick = 0;
-        (void)drm_atomic_commit_work();
+    worker_bkl_enter(big);
+    drm_modeset_lock_nointr(dev);
+    /* A run that began before the tail ended has one more behind it. */
+    last = w->done && !work_pending(work);
+    if (!w->done && commit_due(w) && work_fence_progress(w)) {
+        work_finish(w);
+    }
+    drm_modeset_unlock(dev);
+    worker_bkl_exit(big);
+    if (last) {
+        kfree(w);
+        drm_dev_put(dev);
     }
 }
 
-/** Start the worker, once, under the big lock, which keeps the process
- * table: 0, or -ENOMEM. Process context; `drm_dev_register` starts it,
- * and a commit that defers to it tries again if that failed. */
-static int32_t commit_worker_start(void)
+int32_t drm_atomic_queues_start(void)
 {
-    process_t *p;
-    uintptr_t base;
-    uint32_t flags;
-
-    if (commit_thread) {
+    if (flip_queue && modeset_queue) {
         return 0;
     }
-    bkl_enter();
-    if (commit_thread) {
-        bkl_exit();
-        return 0;
+    worker_bkl_enter(1);
+    if (!flip_queue) {
+        flip_queue = workq_create("kdrm_flip", WORKQ_HIGH);
     }
-    flags = kirq_save();
-    base = kstack_alloc();
-    p = base ? alloc_process() : NULL;
-    if (!p) {
-        if (base) {
-            kstack_free(base + KERNEL_STACK_SIZE);
-        }
-        kirq_restore(flags);
-        bkl_exit();
-        klog(KLOG_ERR, "drm", "worker: refused: no record or stack for it");
-        return -ENOMEM;
+    if (!modeset_queue) {
+        modeset_queue = workq_create("kdrm_modeset", WORKQ_ORDERED);
     }
-    p->kernel_stack = base + KERNEL_STACK_SIZE;
-    p->space_root = 0;
-    p->page_dir = NULL;
-    p->parent_pid = 0;
-    proc_set_comm(p, "kdrm");
-    setup_process_stack(p, commit_thread_main);
-    commit_thread = p;
-    sched_make_ready(p);
-    kirq_restore(flags);
-    bkl_exit();
-    klog(KLOG_DEBUG, "drm", "worker: kdrm is pid %d", (int)p->pid);
-    return 0;
-}
-#else
-/** The host tests run the queue themselves (`drm_atomic_commit_work`). */
-static int32_t commit_worker_start(void)
-{
-    return 0;
-}
-#endif
-
-int32_t drm_atomic_worker_start(void)
-{
-    return commit_worker_start();
+    worker_bkl_exit(1);
+    return flip_queue && modeset_queue ? 0 : -ENOMEM;
 }
 
-/** Queue the commit `state`, swapped in, for the worker: its states move
- * to `w`, and the worker begins its fence waits in process context. */
-static void work_queue(struct commit_work *w, struct drm_atomic_state *state)
+/** Whether `state` sets the mode of a CRTC. */
+static int sets_mode(const struct drm_atomic_state *state)
+{
+    int i, sets = 0;
+
+    for (i = 0; i < DRM_MAX_CRTCS; i++) {
+        const struct drm_crtc_state *cs = state->crtcs_new[i];
+
+        sets |= cs && drm_atomic_crtc_needs_modeset(cs);
+    }
+    return sets;
+}
+
+/** Queue the commit `state`, swapped in: its states move to `w`, whose work
+ * begins its fence waits in process context. */
+static void commit_queue(struct commit_work *w, struct drm_atomic_state *state)
 {
     struct commit_work **link;
     uint32_t flags;
 
+    work_init(&w->work, commit_run);
+    w->queue = sets_mode(state) ? modeset_queue : flip_queue;
     w->state = *state;
     state->commit_pages = 0;
     k_memset(state->planes_old, 0, sizeof(state->planes_old));
@@ -2084,14 +2065,12 @@ static void work_queue(struct commit_work *w, struct drm_atomic_state *state)
     w->waited = -1;
     drm_dev_get(w->state.dev);
     flags = spin_lock_irqsave(&work_lock);
-    /* The worker's sleep looks again, to begin this commit's waits. */
-    dev_works_gen++;
     for (link = &works; *link; link = &(*link)->next) {
     }
     w->next = NULL;
     *link = w;
     spin_unlock_irqrestore(&work_lock, flags);
-    wq_wake_all(&work_wait);
+    commit_kick(w);
 }
 
 /** Give each CRTC the commit leaves or makes active an event, the caller's
@@ -2233,8 +2212,8 @@ static int overlap_ready(void *arg)
  * Linux's stall on the commits of a state's objects, which a queued commit
  * has yet to finish: EBUSY for a nonblocking commit; a blocking one waits
  * for the queued commit's fences and runs its tail itself, or waits for the
- * worker to end a tail it began, since the worker's other works may want
- * the commit lock the caller holds. 0, -EBUSY or -EINTR.
+ * end of a tail that has begun, since the queue's thread needs the commit
+ * lock the caller holds. 0, -EBUSY or -EINTR.
  */
 static int32_t stall_on_works(struct drm_atomic_state *state, int nonblock)
 {
@@ -2359,19 +2338,14 @@ static int32_t implicit_fences(struct drm_atomic_state *state)
 }
 
 /** Allocate `*work` to defer a nonblocking mode set or an unsignalled
- * in-fence, or leave it NULL for an inline tail. 0, -ENOMEM or the
- * worker's start error; failure leaves the state unchanged. */
+ * in-fence, or leave it NULL for an inline tail. 0, or -ENOMEM for it or the
+ * queues, which leaves the state unchanged. */
 static int32_t defer_work(struct drm_atomic_state *state, int nonblock, struct commit_work **work)
 {
     int32_t rc;
-    int i, defer = 0;
+    int i, defer = nonblock && sets_mode(state);
 
     *work = NULL;
-    for (i = 0; i < DRM_MAX_CRTCS && nonblock; i++) {
-        struct drm_crtc_state *cs = state->crtcs_new[i];
-
-        defer |= cs && drm_atomic_crtc_needs_modeset(cs);
-    }
     for (i = 0; i < DRM_MAX_PLANES && nonblock; i++) {
         struct drm_plane_state *ps = state->planes_new[i];
 
@@ -2382,7 +2356,7 @@ static int32_t defer_work(struct drm_atomic_state *state, int nonblock, struct c
         if (!*work) {
             return -ENOMEM;
         }
-        rc = commit_worker_start();
+        rc = drm_atomic_queues_start();
         if (rc != 0) {
             kfree(*work);
             *work = NULL;
@@ -2435,7 +2409,7 @@ int32_t drm_atomic_helper_commit(struct drm_device *dev, struct drm_atomic_state
         }
     }
     if (w) {
-        work_queue(w, state);
+        commit_queue(w, state);
         return 0;
     }
     commit_tail(state);
