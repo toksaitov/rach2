@@ -3212,18 +3212,21 @@ static int32_t fork_nproc(const process_t *parent)
  * session and the process group, which it keeps until it or the parent calls
  * setsid or setpgid, the nice value, the scheduling policy with its
  * parameters, the I/O priority, the OOM score adjustment and its floor,
- * whether it left its controlling terminal, the persona, the no_new_privs
- * flag, the seccomp mode and filters, the limits, the memory policy, with a
- * reference that `mm_drop` gives back, and the program name, which `execve`
- * sets and a child that never execs would otherwise never have: a daemon
- * that forks itself into the background is such a child, and without it shows
- * in `ps` and in /proc/<pid>/stat with no name. The dumpable flag comes with
- * the address space (`fork_mm`). A thread shares its process's adjustment,
- * since the group it joins keeps it. The credentials came with the record
- * (`alloc_process_fork`).
+ * whether it left its controlling terminal, the persona, the limits, copied
+ * under the list lock, so that a `prlimit64` of the process reaches a thread
+ * being made too (`rlimit_set`), the memory policy, with a reference that
+ * `mm_drop` gives back, and the program name, which `execve` sets and a child
+ * that never execs would otherwise never have: a daemon that forks itself
+ * into the background is such a child, and without it shows in `ps` and in
+ * /proc/<pid>/stat with no name. The dumpable flag comes with the address
+ * space (`fork_mm`). A thread shares its process's adjustment, since the group
+ * it joins keeps it. The credentials came with the record
+ * (`alloc_process_fork`), and the seccomp filters come last (`fork_attach`).
  */
 static void fork_ids(process_t *child, const process_t *parent)
 {
+    uint32_t flags;
+
     proc_set_group(child, parent->sid, parent->pgid);
     child->pgrp_serial = parent->pgrp_serial;
     child->nice = parent->nice;
@@ -3256,9 +3259,9 @@ static void fork_ids(process_t *child, const process_t *parent)
         child->tg->tty_detached = parent->tg->tty_detached;
     }
     child->persona = parent->persona;
-    child->no_new_privs = parent->no_new_privs;
-    seccomp_inherit(child, parent);
+    flags = tasklist_read_lock();
     k_memcpy(child->rlim, parent->rlim, sizeof(child->rlim));
+    tasklist_read_unlock(flags);
     k_memcpy(child->comm, parent->comm, sizeof(child->comm));
     child->mempolicy = vm_policy_get(parent->mempolicy);
 }
@@ -3304,59 +3307,26 @@ static void fork_delay_end(process_t *parent, struct fork_pending *pending)
 }
 
 /**
- * Make `parent`'s new thread or process `child` runnable. A fatal signal
- * an interrupt posts after `do_fork`'s test of the caller's end sends every
- * thread of the process SIGKILL (`sig_complete`), but passes over `child`
- * while it is still being built; so every child is sent SIGKILL here when
- * its caller's process's end has begun, with interrupts off as it becomes
- * runnable, as Linux 6.12.115's `copy_process` tests a fatal signal
- * under the lock `complete_signal` holds (kernel/fork.c:2564-2580).
- * A new process also takes the multiprocess signals that arrived during
- * its build from `pending`, as copy_process copies delayed.signal
- * (kernel/fork.c:2605, 2633). Their zeroed siginfo is SI_USER with pid and
- * uid 0, as collect_signal supplies for a bare bit (kernel/signal.c:598-608).
- */
-static void fork_start(process_t *child, process_t *parent, struct fork_pending *pending)
-{
-    struct k_siginfo info;
-    uint32_t f = sig_irq_save();
-
-    if (child->tg != parent->tg) {
-        child->tg->pending = pending->pending;
-        child->sig_woken = (pending->pending & ~child->sig_blocked) != 0;
-    }
-    fork_delay_end(parent, pending);
-    proc_work_set(child,
-                  WORK_EXIT | (child->seccomp_mode != SECCOMP_MODE_DISABLED ? WORK_SECCOMP : 0u));
-    sched_make_ready(child);
-    if (parent->tg->exiting) {
-        k_memset(&info, 0, sizeof(info));
-        info.code = SI_KERNEL;
-        sig_post_own(child, SIGKILL, &info);
-    }
-    sig_irq_restore(f);
-}
-
-/**
- * The signals of a child of `parent`: under CLONE_THREAD it joins the
- * parent's process, whose dispositions and signals it shares; otherwise its
- * process takes a copy of the dispositions. Either way it has the parent's
- * blocked mask and no inherited pending signal, as POSIX says of fork, and the
- * alternate stack unless it shares the memory and runs beside the parent, as
- * Linux's child does.
+ * The signals of a child of `parent` that `fork_attach` has not joined to its
+ * process yet: under CLONE_THREAD the parent's process, whose dispositions and
+ * signals it shares; otherwise its process takes a copy of the dispositions,
+ * under the signal state's lock, as Linux's `copy_sighand` takes one under
+ * siglock (kernel/fork.c). Either way it has the parent's blocked mask and no
+ * inherited pending signal, as POSIX says of fork, and the alternate stack
+ * unless it shares the memory and runs beside the parent, as Linux's child
+ * does.
  */
 static void fork_signals(process_t *child, const process_t *parent, uint32_t flags)
 {
     uint32_t irq;
 
     if (flags & CLONE_THREAD) {
-        irq = sig_irq_save();
-        child->tg->live++;
-        sig_irq_restore(irq);
         child->tgid = parent->tgid;
         child->sigacts = child->tg->action;
     } else {
+        irq = sig_irq_save();
         k_memcpy(child->tg->action, parent->tg->action, sizeof(child->tg->action));
+        sig_irq_restore(irq);
         child->tg->no_child_signal =
             (flags & CLONE_PARENT) ? parent->tg->no_child_signal : (flags & CSIGNAL) == 0;
         child->tg->parent_exec_generation = (flags & CLONE_PARENT)
@@ -3493,6 +3463,59 @@ static void fork_frame(process_t *child, const isr_params_t *params, const struc
 #endif
 }
 
+/** Whether `parent`'s process is ending or in the exec of another thread, or
+ * a SIGKILL is pending for the caller, so that a child attached now would
+ * outlive its process's end. Under the signal state's lock. */
+static int fork_ending(const process_t *parent)
+{
+    return ((parent->sig_pending | parent->tg->pending) & KSIG_BIT(SIGKILL)) != 0 ||
+           parent->tg->exiting || parent->tg->exec_task != NULL;
+}
+
+/**
+ * Attach the built `child` to its process, its PID namespace and its tracer,
+ * and publish it as PROC_NEW, in one hold of the list lock and the signal
+ * state's, as the last section of Linux 6.12.115's `copy_process` does under
+ * `tasklist_lock` and the parent's siglock (kernel/fork.c:2540-2650). From
+ * here the child is seen like any other thread, though it runs only once
+ * `do_fork` makes it ready: an end, an exec, a stop, the end of its namespace
+ * or a move of its groups that comes later finds it, a signal sent to it stays
+ * pending, and one that came first refuses it here. It takes the caller's
+ * seccomp filters, to which another thread may have added, and a new process
+ * the signals sent to several processes during the build, `pending`, whose
+ * recording ends; their zeroed siginfo is SI_USER with pid and uid 0, as
+ * collect_signal supplies for a bare bit (kernel/signal.c:598-608).
+ * `*event` is the event to report to the tracer, or 0. Returns 0; -EINTR for
+ * a caller whose process is ending (`fork_ending`); or the error of
+ * `ns_fork_commit`, with nothing attached.
+ */
+static int32_t fork_attach(process_t *child, process_t *parent, uint32_t clone_flags,
+                           struct fork_pending *pending, int *event)
+{
+    uint32_t list = tasklist_write_lock();
+    uint32_t irq = sig_irq_save();
+    int32_t rc = fork_ending(parent) ? -EINTR : ns_fork_commit(child);
+
+    if (rc == 0) {
+        child->no_new_privs = parent->no_new_privs;
+        seccomp_inherit(child, parent);
+        proc_work_set(
+            child, WORK_EXIT | (child->seccomp_mode != SECCOMP_MODE_DISABLED ? WORK_SECCOMP : 0u));
+        *event = ptrace_fork_attach(child, clone_flags);
+        if (clone_flags & CLONE_THREAD) {
+            child->tg->live++;
+        } else {
+            child->tg->pending = pending->pending;
+            child->sig_woken = (pending->pending & ~child->sig_blocked) != 0;
+        }
+        fork_delay_end(parent, pending);
+        child->state = PROC_NEW;
+    }
+    sig_irq_restore(irq);
+    tasklist_write_unlock(list);
+    return rc;
+}
+
 /** Give back every part of a child whose fork failed, with the big lock
  * held. The child has not run; the last steps release any allocated PID
  * numbers and free its record without an intervening sleep. */
@@ -3589,19 +3612,17 @@ fail:
  *
  * The child is PROC_UNUSED while it is built, neither runnable nor seen by
  * the other calls, since the building may sleep and a switch to it before
- * its frame is laid out would run nothing; it becomes ready at the end. The
- * record starts without a descriptor table, since the child takes a copy
- * of the parent's table or the table itself. The result is -EINTR when a
- * SIGKILL is pending for the caller, which an exit_group or an exec by another
- * thread sends, or its process is ending or in another thread's exec, since
- * a child made then would outlive its process's end; nothing between that
- * test and the child's start sleeps, and a child whose caller's process's
- * end an interrupt began meanwhile is sent SIGKILL as it starts (`fork_start`).
- * A new process also takes the signals sent to several processes during
- * its build (`fork_delay_begin`, `fork_start`).
+ * its frame is laid out would run nothing. `fork_attach` then makes it one of
+ * its process, PROC_NEW, which the other calls see, or refuses it with -EINTR
+ * when the caller's process is ending; nothing fails after that, and the
+ * child becomes ready at the end. The record starts without a descriptor
+ * table, since the child takes a copy of the parent's table or the table
+ * itself. A new process also takes the signals sent to several processes
+ * during its build (`fork_delay_begin`, `fork_attach`).
  * The parts that follow processes in groups (proc_hooks.h) may refuse the
- * built child before that test, as Linux's copy_process calls
- * cgroup_can_fork, and are told of it before it joins the scheduler.
+ * built child before the attach, as Linux's copy_process calls
+ * cgroup_can_fork, and are told of it after, before it joins the scheduler, so
+ * that a move of its process between groups finds it (`group_fork`).
  * A failure gives back everything built for the child so far.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
@@ -3613,7 +3634,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     int32_t pidfd = -1;
     uint32_t pid, kid;
     int32_t rc;
-    int event;
+    int event = 0;
 
     if (!parent) {
         return -ESRCH;
@@ -3649,19 +3670,6 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     if (rc != 0) {
         goto fail_pidfd;
     }
-    if (((parent->sig_pending | parent->tg->pending) & KSIG_BIT(SIGKILL)) || parent->tg->exiting ||
-        parent->tg->exec_task) {
-        rc = -EINTR;
-        goto fail_hooks;
-    }
-    rc = ns_fork_commit(child);
-    if (rc != 0) {
-        goto fail_hooks;
-    }
-    if (pf) {
-        pidfd_install(pf, pidfd, 0);
-    }
-
     fork_signals(child, parent, req->flags);
     if (req->clear_sighand) {
         fork_clear_handlers(child);
@@ -3669,17 +3677,21 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     fork_frame(child, params, req);
     kid = child->pid;
     pid = pid_seen(kid);
-    if (req->flags & CLONE_VFORK) {
-        child->vfork_waiting = 1;
-    }
-    event = ptrace_fork_attach(child, req->flags);
+    child->vfork_waiting = (req->flags & CLONE_VFORK) != 0;
     child->cpu = parent->cpu;
     child->affinity = parent->affinity;
     child->bkl_depth = 1;
     child->bkl_frames = 1u;
+    rc = fork_attach(child, parent, req->flags, &pending, &event);
+    if (rc != 0) {
+        goto fail_hooks;
+    }
+    if (pf) {
+        pidfd_install(pf, pidfd, 0);
+    }
     proc_hook_fork(parent, child, req->flags);
     sched_fork(child, parent);
-    fork_start(child, parent, &pending);
+    sched_make_ready(child);
     if (event) {
         ptrace_event(event, pid);
     }

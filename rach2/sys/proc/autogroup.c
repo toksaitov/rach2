@@ -84,14 +84,14 @@ static struct autogroup *autogroup_set_thread(struct process *p, struct autogrou
     return old;
 }
 
-/** Whether `t`, a thread of its process, runs in user mode: one that has
- * not ended or begun to, Linux's test of PF_EXITING. A thread that a clone
- * still builds, PROC_UNUSED, is none: it has no group until the clone's
- * `autogroup_fork`, after the clone's last failure, joins it to its thread
- * group's, as Linux's autogroup_move_group moves only the threads on the
- * thread group's list, which a clone joins after its last failure
- * (kernel/sched/autogroup.c:184-185, kernel/fork.c:2578-2626). A clone that
- * fails therefore leaves no group a member it never gives back. */
+/** Whether `t`, a thread of its process, is one a move takes along: one that
+ * has not ended or begun to, Linux's test of PF_EXITING. A thread that a clone
+ * still builds, PROC_UNUSED, is none: Linux's autogroup_move_group moves only
+ * the threads on the thread group's list, which a clone joins after its last
+ * failure (kernel/sched/autogroup.c:184-185, kernel/fork.c:2578-2626), so that
+ * a clone that fails leaves no group a member it never gives back. One it has
+ * attached, PROC_NEW, is moved, and takes the group as it is by then when the
+ * clone comes to it (`autogroup_fork`). */
 static int autogroup_member(const struct process *t)
 {
     return t->state != PROC_ZOMBIE && t->state != PROC_UNUSED && t->futex_exit_state == 0;
