@@ -162,7 +162,7 @@ The services with no timer of their own, the block layer's deadlines, the ATA dr
 * `fxsave`, 512 bytes of the x87 and XMM registers and MXCSR, where the processor has FXSR.
 * `fnsave`, the x87 state in 108 bytes, on i686 without FXSR or under `rach2.nofxsr`. `CR4.OSFXSR` is then clear, so an SSE instruction, whose registers would not be saved, is an invalid opcode.
 
-x86-64 uses the 64-bit forms of the instructions. `fpu_cpu_setup` writes CR0, CR4 and `XCR0` for the format on each processor. The state is saved and loaded at every switch, so `CR0.TS` is never set, and a save area comes from the heap aligned to 64 bytes. `fpu.h` gives the layouts of the signal frame's state and of the register sets `NT_PRFPREG`, `NT_PRXFPREG` and `NT_X86_XSTATE`, as Linux has them on each architecture.
+x86-64 uses the 64-bit forms of the instructions. `fpu_cpu_setup` writes CR0, CR4 and `XCR0` for the format on each processor. It also clears CR4.FSGSBASE, which a loader may leave set, so that `wrfsbase` and `wrgsbase`, whose bases a switch does not save, are invalid opcodes. The state is saved and loaded at every switch, so `CR0.TS` is never set, and a save area comes from the heap aligned to 64 bytes. `fpu.h` gives the layouts of the signal frame's state and of the register sets `NT_PRFPREG`, `NT_PRXFPREG` and `NT_X86_XSTATE`, as Linux has them on each architecture.
 
 ### The power controller and the stops
 

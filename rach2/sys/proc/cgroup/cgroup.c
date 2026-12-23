@@ -512,6 +512,10 @@ int cgroup_remove(struct cgroup *group)
         parent->dying++;
     }
     css_set_lock_give(flags);
+    flags = sched_lock_take();
+    group->parent->cpu_ns += group->cpu_ns;
+    group->cpu_folded = 1;
+    sched_lock_give(flags);
     link = &group->parent->children;
     while (*link != group) {
         link = &(*link)->next;
@@ -519,6 +523,30 @@ int cgroup_remove(struct cgroup *group)
     *link = group->next;
     cgroup_put(group);
     return 0;
+}
+
+uint64_t cgroup_cpu_ns(const struct cgroup *group)
+{
+    const struct cgroup *g = group;
+    uint32_t irq = sched_lock_take();
+    uint64_t ns = 0;
+
+    for (;;) {
+        ns += g->cpu_ns;
+        if (g->children) {
+            g = g->children;
+            continue;
+        }
+        while (g != group && !g->next) {
+            g = g->parent;
+        }
+        if (g == group) {
+            break;
+        }
+        g = g->next;
+    }
+    sched_lock_give(irq);
+    return ns;
 }
 
 void cgroup_rename(struct cgroup *group, const char *name)
@@ -852,16 +880,17 @@ static void group_release(struct process *thread)
     }
 }
 
-/** Account runtime to the thread's group and every ancestor. */
+/** Account runtime to the thread's group, or to the nearest one above it that
+ * is not removed: a thread on its way to its end may outlive its group. */
 static void group_charge_time(struct process *thread, uint64_t ns)
 {
     struct cgroup *group = cgroup_member(thread);
     struct cgroup *p;
     unsigned int i;
 
-    for (p = group; p; p = p->parent) {
-        p->cpu_ns += ns;
+    for (p = group; p->cpu_folded; p = p->parent) {
     }
+    p->cpu_ns += ns;
     for (i = 0; i < controller_count; i++) {
         if (controllers[i]->charge_time) {
             controllers[i]->charge_time(group, thread, ns);

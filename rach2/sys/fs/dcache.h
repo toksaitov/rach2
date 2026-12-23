@@ -54,11 +54,12 @@ struct walk_seen;
  */
 
 /* The bounds of the number of names kept, which grows with the machine's
- * memory. Each name of ext2 keeps the record of its inode in memory, and a
- * sync that writes the whole device walks all of these twice with interrupts
- * off (`ext2_device_write_begin`), so the most is what such a walk may cost. */
+ * memory. Each name of ext2 keeps the record of its inode in memory. A sync
+ * that writes the whole device visits, with interrupts off, only the records
+ * with a list of blocks for their fsync (`ext2_device_write_begin`), so the
+ * names kept add nothing to its time. */
 #define DCACHE_LEAST 8192u
-#define DCACHE_MOST  65536u
+#define DCACHE_MOST  262144u
 
 /**
  * Size the cache for a kernel heap of `heap_pages` pages: a name for each

@@ -146,6 +146,7 @@ static const struct sole {
      {{"write", "maprace: write passed"},
       {"store", "maprace: store passed"},
       {"truncate", "maprace: truncate passed"},
+      {"cut", "maprace: cut passed"},
       {"punch", "maprace: punch passed"},
       {"copy", "maprace: copy passed"},
       {"disk", "maprace: disk passed"},
