@@ -4,7 +4,8 @@
  *
  * host-deps: rach2/sys/tty/n_tty.c rach2/sys/wcwidth.c
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_held.c
- * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
@@ -88,6 +89,13 @@
  * point after each and no more than a 16550's FIFO of bytes written with
  * interrupts off, and a writer's hangup or a VSTOP at that service point
  * ends or stops the write.
+ *
+ * Another processor's call may come between any two holds of the pair's lock.
+ * The last rows run one just before each take of it in turn: the last words
+ * of an end that closes beside the other's reads are read before the end is, a
+ * change of the settings that flushes the input makes no end of file of a
+ * line, nothing of a writer's bytes stays behind a vhangup, and a flush
+ * between two pieces of a master's read leaves the ring's count whole.
  */
 #define WAIT_QUEUE_HOSTTEST
 #define wq_wait_event model_wait_event
@@ -988,9 +996,9 @@ static void console_ring_rest(void)
     serial_len = 3 * TTY_PUMP_BUDGET;
     console_service();
     CHECK(serial_pos == 0 && console_ticks(TICK_HZ) == 0, "no session's bytes stay in the ring");
-    tty_set_session(&console_tty, 77, 77, 1);
+    tty_make_sole_ctty(&console_tty, 77, 77, 1);
     CHECK(console_ticks(1) == 1 && serial_pos == TTY_PUMP_BUDGET,
-          "a session that takes the console has them from the next tick on");
+          "a session that takes the console, as TIOCSCTTY does, has them from the next tick on");
     CHECK(console_ticks(1) == 1 && serial_pos == 2 * TTY_PUMP_BUDGET, "a budget at each tick");
     CHECK(console_ticks(TICK_HZ) == 1 && serial_pos == serial_len,
           "until the ring is empty and the timer stops");
@@ -2882,6 +2890,146 @@ static void hangup_writer_waits(void)
     tty_set_session(&console_tty, 0, 0, 0);
 }
 
+/* What the other processor calls (`beside_take`), and the takes of the pair's
+ * lock until it does. */
+static void (*beside_action)(void);
+static int beside_left;
+
+extern void (*host_spin_hook)(struct spinlock *lock);
+
+/** Before a take of `lock`: run `beside_action` once its turn has come. The
+ * wait queues' locks, taken under the pair's as well, are no such place. */
+static void beside_take(struct spinlock *lock)
+{
+    if (lock != &pair.slave.lock || --beside_left > 0) {
+        return;
+    }
+    host_spin_hook = NULL;
+    current_proc = &producer;
+    beside_action();
+    current_proc = &consumer;
+}
+
+/** A fresh pair, both ends nonblocking, the slave in canonical mode when
+ * `canonical`. */
+static void beside_pair(int canonical)
+{
+    setup_pair();
+    nonblocking_ofd.status_flags = OFD_NONBLOCK;
+    nonblocking_ofd.tty_hangups = pair.slave.vhangups;
+    master.ofd = slave.ofd = &nonblocking_ofd;
+    if (canonical) {
+        pair.slave.ldisc.tio.c_lflag |= ICANON;
+    }
+}
+
+/** Have `action` run just before the take number `at` of the pair's lock from
+ * here on. */
+static void beside(void (*action)(void), int at)
+{
+    beside_action = action;
+    beside_left = at;
+    host_spin_hook = beside_take;
+}
+
+/** The slave writes its last words and closes. */
+static void slave_ends(void)
+{
+    CHECK(pts_write(&slave, "last", 4) == 4, "the slave writes before it closes");
+    pts_close(&slave);
+}
+
+/** The master writes its last line and closes. */
+static void master_ends(void)
+{
+    CHECK(ptm_write(&master, "line\n", 5) == 5, "the master writes before it closes");
+    ptm_close(&master);
+}
+
+/** TCSETSF with the settings the slave has. */
+static void settings_flush(void)
+{
+    struct ktermios tio;
+
+    tty_termios_of(&pair.slave, &tio);
+    tty_set_termios(&pair.slave, &tio, 1);
+}
+
+/** A vhangup of the slave. */
+static void slave_hangs(void)
+{
+    tty_vhangup(&pair.slave);
+}
+
+/** TCFLSH of the master's input. */
+static void ring_flush(void)
+{
+    CHECK(ptm_flush(&pair, 0) == 0, "the master flushes its input");
+}
+
+/** Read the end that `master_reads` names until its reads end, with -EIO or 0,
+ * and return the bytes read before, or -1 when they do not end. */
+static int read_to_end(int master_reads)
+{
+    char out[8];
+    int i, rc, got = 0;
+
+    for (i = 0; i < 16; i++) {
+        rc =
+            master_reads ? ptm_read(&master, out, sizeof(out)) : pts_read(&slave, out, sizeof(out));
+        if (rc == (master_reads ? -EIO : 0)) {
+            return got;
+        }
+        got += rc > 0 ? rc : 0;
+    }
+    return -1;
+}
+
+/** Each of the first takes of the pair's lock in turn with the other
+ * processor's call just before it. */
+static void beside_rows(void)
+{
+    static char long_piece[1000];
+    int at, rc;
+
+    for (at = 1; at <= 6; at++) {
+        beside_pair(0);
+        beside(slave_ends, at);
+        CHECK(read_to_end(1) == 4, "the master reads the slave's last words before its close");
+
+        beside_pair(1);
+        beside(master_ends, at);
+        CHECK(read_to_end(0) == 5, "the slave reads the master's last line before its close");
+    }
+    for (at = 1; at <= 2; at++) {
+        beside_pair(1);
+        CHECK(ptm_write(&master, "abc\n", 4) == 4, "a line is there to read");
+        beside(settings_flush, at);
+        rc = pts_read(&slave, long_piece, sizeof(long_piece));
+        CHECK(rc == (at == 1 ? -EAGAIN : 4), "a flush beside a read takes the line or leaves it");
+    }
+    for (at = 1; at <= 4; at++) {
+        beside_pair(0);
+        beside(slave_hangs, at);
+        rc = pts_write(&slave, "old", 3);
+        CHECK(rc == (at < 4 ? -EIO : 3) && pty_m_avail(&pair) == 0,
+              "a vhangup beside a write leaves none of its bytes");
+    }
+    for (at = 1; at <= 3; at++) {
+        beside_pair(0);
+        CHECK(pts_write(&slave, bytes, 500) == 500 && pts_write(&slave, bytes, 500) == 500,
+              "the slave writes two pieces of a master's read");
+        beside(ring_flush, at);
+        rc = ptm_read(&master, long_piece, sizeof(long_piece));
+        host_spin_hook = NULL;
+        CHECK(rc == (at == 1   ? -EAGAIN
+                     : at == 2 ? 512
+                               : 1000) &&
+                  pty_m_avail(&pair) == 0,
+              "a flush beside a master's read ends it, with the ring's count whole");
+    }
+}
+
 int main(void)
 {
     read_wakes_poll();
@@ -2936,6 +3084,7 @@ int main(void)
     echo_batches();
     hangup_read_rest();
     hangup_writer_waits();
+    beside_rows();
     printf("tty-test: result: %d failures\n", failures);
     return failures ? 1 : 0;
 }
