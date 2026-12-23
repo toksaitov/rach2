@@ -1606,14 +1606,17 @@ static void remount_writers(void)
     check(fd_ofd_access(n, &ref2, 1) == -EROFS, "and the base itself does not");
     ref2.mnt = &bind2;
     base.mnt_rdonly = 0;
-    check(fd_ofd_access(w, &ref2, 1) == 0 && bind.writers == 0 && bind2.writers == 2,
-          "a reservation asked again through another bind counts through that one alone");
+    check(fd_ofd_access(w, &ref2, 1) == 0 && bind.writers == 0 && bind2.writers == 2 &&
+              base.writers == 0 && base.fs_writers == 2,
+          "a reservation asked again through another bind counts through that one alone, and once "
+          "for the file system");
     check(fd_mount_readonly_begin(&bind, 1) == 0 && fd_mount_readonly_begin(&bind2, 1) == -EBUSY,
           "so the first bind may go read-only and the other may not");
     fd_mount_readonly_end(&bind);
     fd_ofd_access_drop(n);
     fd_ofd_access_drop(w);
-    check(bind2.writers == 0 && base.writers == 0, "and no mount keeps a writer after the drops");
+    check(bind2.writers == 0 && base.writers == 0 && base.fs_writers == 0,
+          "and neither a mount nor the file system keeps a writer after the drops");
     check(fd_mount_readonly_begin(&base, 0) == 0 && fd_mount_readonly_begin(&base, 0) == -EBUSY,
           "with no writer the base's remount begins, and a second one is refused");
     check(fd_ofd_access(n, &ref, 1) == -EROFS, "a writer through a bind of the base is refused");
