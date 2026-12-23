@@ -832,11 +832,20 @@ static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
 {
     struct exec_file *f = ctx;
     int page = f->ref.mnt != NULL && count == PAGE_SIZE && off % PAGE_SIZE == 0;
-    uint32_t epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    const fd_entry_t *behind = page ? overlay_behind(f->ref.mnt, f->handle) : NULL;
+    struct vfs_ref at = f->ref; /* the file as the page cache knows it */
+    uint32_t epoch = 0;
     int32_t got;
 
-    if (page && filecache_read_node(f->ref.mnt, f->ref.node, off / PAGE_SIZE, dst)) {
-        return (int)count;
+    if (behind) {
+        at.mnt = behind->ofd->vmnt;
+        at.node = behind->ofd->vnode;
+    }
+    if (page) {
+        epoch = filecache_epoch(at.mnt, at.node);
+        if (filecache_read_node(at.mnt, at.node, off / PAGE_SIZE, dst)) {
+            return (int)count;
+        }
     }
     if (exec_reads_unlocked(f)) {
         got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
@@ -850,7 +859,7 @@ static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
         return -1;
     }
     if (page && got == PAGE_SIZE) {
-        filecache_store_node(f->ref.mnt, f->ref.node, off / PAGE_SIZE, dst, epoch);
+        filecache_store_node(at.mnt, at.node, off / PAGE_SIZE, dst, epoch);
     }
     return (int)got;
 }
@@ -1609,7 +1618,8 @@ static int32_t exec_keep(struct exec_file *f, const struct vfs_ref *ref, struct 
  * from the open file. The mapping keeps a description of the file open for
  * reading, in a copy of a descriptor no table has, so the image keeps its
  * file through a close, a rename or an unlink, as a mapping by mmap does.
- * An ext2 file's mapping borrows the file's pages in memory, copied only at
+ * The mapping of an ext2 file, one behind a file of an overlay among them,
+ * borrows the file's pages in memory, copied only at
  * a store, as a private mmap of it does (`filemap_private`) and as Linux's
  * `filemap_fault` maps the page cache's pages, so that each program started
  * does not read its text again through the file system; another file's
@@ -1624,6 +1634,7 @@ int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, str
     uint32_t type;
     struct open_file *ofd;
     fd_entry_t e;
+    int disk;
     int32_t rc;
 
     if (root && krffs_node_head(ref->node, &head) != 0) {
@@ -1654,7 +1665,9 @@ int32_t exec_map_file(const struct vfs_ref *ref, const struct vfs_stat *vst, str
     e.flags = FD_FLAG_READ;
     e.ofd = ofd;
     e.node = root ? ref->node : NULL;
-    *map = filemap_private(&e, NULL, !root && ref->mnt->type == &vfs_ext2_type);
+    disk = !root && (filemap_mapped(&e)->ofd->vmnt->type == &vfs_ext2_type ||
+                     overlay_map_upper(ref->mnt, ofd->fhandle));
+    *map = filemap_private(&e, NULL, disk);
     fd_ofd_unref(ofd);
     return *map ? 0 : -ENOMEM;
 }
@@ -9171,12 +9184,16 @@ static uint32_t mmap_never(const fd_entry_t *e, int shared, int served)
  * A file of memfd_secret maps as `mmap_secret` says. The file's path is
  * built at each reading of /proc/PID/maps (`procfs_maps_names`), as Linux's
  * d_path at that read. A file on ext2 is aligned as MAP_THP_FILE, as
- * Linux's ext2 and ext4 align theirs. A FUSE file that passes through to a
- * backing file maps that file in its place (`fuse_map_backing`), as
- * Linux's `backing_file_mmap` does, keeping the noexec of the FUSE mount.
+ * Linux's ext2 and ext4 align theirs and its overlay does not. A FUSE file
+ * that passes through to a backing file maps that file in its place
+ * (`fuse_map_backing`), as Linux's `backing_file_mmap` does, keeping the
+ * noexec of the FUSE mount. A file of an overlay maps the pages of the file
+ * behind it (`filemap_mapped`), and the overlay's mount and the descriptor
+ * alone say what the mapping may do.
  */
 static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
 {
+    const fd_entry_t *mapped;
     struct open_file *via;
     struct shmem *sh;
     int disk;
@@ -9193,12 +9210,14 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
         src->prot |= mmap_never(e, shared, 0) & VM_PROT_NOEXEC;
         return mmap_file(&backing, shared, src);
     }
-    sh = (e->ofd->vmnt->type == &vfs_tmpfs_type) ? tmpfs_shmem(e->ofd->vnode) : NULL;
-    rc = mmap_secret(e, sh, shared, src);
+    mapped = filemap_mapped(e);
+    sh = mapped->ofd->vmnt->type == &vfs_tmpfs_type ? tmpfs_shmem(mapped->ofd->vnode) : NULL;
+    rc = mmap_secret(mapped, sh, shared, src);
     if (rc != 0) {
         return rc;
     }
-    disk = e->ofd->vmnt->type == &vfs_ext2_type || overlay_map_upper(e->ofd->vmnt, e->ofd->fhandle);
+    disk = mapped->ofd->vmnt->type == &vfs_ext2_type ||
+           overlay_map_upper(mapped->ofd->vmnt, mapped->ofd->fhandle);
     if (shared && !sh && !disk && (src->prot & VM_PROT_WRITE)) {
         return -ENODEV;
     }
@@ -9212,7 +9231,7 @@ static int32_t mmap_file(fd_entry_t *e, int shared, struct map_source *src)
                 : disk  ? filemap_disk_shared(e)
                         : filemap_new(e);
     src->type = shared && (sh || disk) ? VM_SHARED : VM_FILE;
-    src->thp = disk ? MAP_THP_FILE : MAP_THP_NONE;
+    src->thp = e->ofd->vmnt->type == &vfs_ext2_type ? MAP_THP_FILE : MAP_THP_NONE;
     return src->file ? 0 : -ENOMEM;
 }
 

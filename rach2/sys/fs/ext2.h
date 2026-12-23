@@ -53,6 +53,16 @@ int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node);
  */
 void ext2_name_held(void *node, int delta, int made);
 
+/**
+ * Take a hold on `node`, which the caller holds too, for an overlay that keeps
+ * a name of the inode in memory, or with `delta` -1 say that one is about to
+ * be put. The last close of the inode passes over such a hold as over one of
+ * the name cache, whether a call made the name or not (`ext2_put`), since an
+ * overlay finds its inodes without the name cache. Takes a spinlock and does
+ * not sleep.
+ */
+void ext2_kept(void *node, int delta);
+
 /** The nodes in memory that every ext2 mount's search for an inode by its
  * number has read since boot, for /proc/stat: one or two for each search
  * while the mounts' hashes keep their chains short. */

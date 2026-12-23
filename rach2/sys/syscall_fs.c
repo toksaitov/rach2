@@ -1016,8 +1016,21 @@ static uint32_t fsize_fit(uint64_t pos, uint32_t count)
 }
 
 /**
+ * Whether a change of a file on `mnt` takes the file's lock
+ * (`vfs_node_lock`) of its own: on a type that locks each file
+ * (`file_locked`), and on an overlay, where it is the mount's namespace
+ * lock, which no description's lock takes with it since the reads go
+ * without (`reads_unlocked`).
+ */
+static int file_locks_changes(const struct vfs_mount *mnt)
+{
+    return vfs_file_locked(mnt) || vfs_mount_base(mnt)->type->reads_unlocked;
+}
+
+/**
  * Take the locks of the file the description `ofd` is open on for a write
- * or a change of its size, on a type that sets `file_locked`, into `file`:
+ * or a change of its size, on a type whose changes take them
+ * (`file_locks_changes`), into `file`:
  * its write lock (`vfs_write_lock`), held to the end of the call, and then
  * its node lock (`vfs_node_lock`), which a write lets go around a fault on
  * its buffer (`file_write_pieces`). 1 when taken, which `file_unlock` gives
@@ -1029,7 +1042,7 @@ static int file_lock(const struct open_file *ofd, struct vfs_ref *file)
 {
     file->mnt = ofd->vmnt;
     file->node = ofd->vnode;
-    if (!vfs_file_locked(ofd->vmnt)) {
+    if (!file_locks_changes(ofd->vmnt)) {
         return 0;
     }
     vfs_write_lock(file);
@@ -1049,7 +1062,7 @@ static void file_unlock(const struct vfs_ref *file, int own)
 /**
  * Take the namespace lock of the mount of `ofd` for a change of the file's
  * size on a type that neither takes it with the description's lock
- * (`ns_serialised`) nor locks each file (`file_locked`): FAT32 and exFAT,
+ * (`ns_serialised`) nor locks the file (`file_lock`): FAT32 and exFAT,
  * whose `truncate` takes it only for itself. Held from before the size is
  * read for the RLIMIT_FSIZE check to after the change, it keeps another
  * truncation from moving the size between the two, as Linux holds the
@@ -1059,7 +1072,7 @@ static void file_unlock(const struct vfs_ref *file, int own)
  */
 static int size_ns_lock(const struct open_file *ofd)
 {
-    if (ofd->vmnt->type->ns_serialised || vfs_file_locked(ofd->vmnt)) {
+    if (ofd->vmnt->type->ns_serialised || file_locks_changes(ofd->vmnt)) {
         return 0;
     }
     vfs_ns_lock(ofd->vmnt);
@@ -1307,8 +1320,9 @@ static int32_t file_write_piece(const struct open_file *ofd, struct file_write_s
  * buffer's or a smaller stack buffer's when the heap has no room. Returns
  * the bytes written, or the first write's error when none were.
  *
- * On a type that sets `file_locked`, `state` names the file whose locks
- * the caller holds (`file_lock`), with `own` clear on another type. The
+ * On a type whose changes take the file's locks (`file_locks_changes`),
+ * `state` names the file whose locks the caller holds (`file_lock`), with
+ * `own` clear on another type. The
  * file system copies from `buf` only while its pages are present
  * (`vm_resident`), answering a short count at the first that is not, 0
  * bytes when that is the first, since a fault under the node's lock could
@@ -1397,7 +1411,8 @@ static int halted_root_mount(struct vfs_mount *mnt)
  * is written, as Linux's file_remove_privs does, and a clear that fails is
  * the write's error with nothing written (`write_kill_setid`).
  *
- * On a type that does not set `file_locked` the description's lock orders
+ * On a type whose changes do not take the file's lock
+ * (`file_locks_changes`) the description's lock orders
  * only the writes through that description, so an append there, and a
  * write to a file shared mappings hold, takes the mount's namespace lock
  * (`vfs_node_lock`) from before the size is read to after the bytes are
@@ -1500,15 +1515,16 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
  * Returns the bytes written, or a negative errno: -EBADF for a descriptor
  * not open for writing or not on a file of a mount, -EFAULT, -EBUSY, -EFBIG,
  * -EINVAL for that end past 2^63-1, or the file system's error. Takes the
- * description's lock, then the file's (`vfs_node_lock`): on a type that sets
- * `file_locked` always, and on another, where it is the mount's namespace
- * lock, for an O_APPEND write and for a file shared mappings hold; each from
- * before the size O_APPEND reads to after the write. May sleep.
+ * description's lock, then the file's (`vfs_node_lock`): always on a type
+ * whose changes take it (`file_locks_changes`), and on another, where it is
+ * the mount's namespace lock, for an O_APPEND write and for a file shared
+ * mappings hold; each from before the size O_APPEND reads to after the
+ * write. May sleep.
  *
  * With O_APPEND every write lands at the current end of the file, whatever
  * the offset says and whatever `at` asks for, as Linux's pwrite does. The
  * file system reads the user buffer directly, so its pages are range-checked
- * and faulted in first, and on a type that sets `file_locked` brought in
+ * and faulted in first, and where the file's lock is always taken brought in
  * again with the file's node lock let go and its write lock held when one
  * goes, before or after bytes have moved, and the write goes on
  * (`file_write_pieces`). A file
@@ -1819,7 +1835,7 @@ static int rw_call_lock(const fd_entry_t *e, uint32_t free);
  * the file backs a loop device before taking the description's lock and again
  * under it, since an attachment can publish itself while the call waits. Shared
  * mappings lose pages past the new end (`filemap_file_truncated`), under the
- * file's lock on a type that sets `file_locked` (`file_lock`), so that no
+ * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
  * fault brings one in again; the pages are cut under the big lock, taken when
  * the caller lacks it, as is inotify's report. A length that grows the file
@@ -6112,7 +6128,7 @@ static void open_copy_up_ino(const struct vfs_ref *ref, struct open_file *ofd)
 {
     struct vfs_stat st;
 
-    if (overlay_map_upper(ref->mnt, ofd->fhandle) && vfs_getattr(ref->mnt, ref->node, &st) == 0) {
+    if (overlay_upper(ref->mnt, ofd->fhandle) && vfs_getattr(ref->mnt, ref->node, &st) == 0) {
         ofd->ino = st.ino;
     }
 }
@@ -7405,7 +7421,7 @@ static void open_done(int fd, const char *name, int flags)
                 (e->flags & FD_FLAG_WRITE) && e->type == FD_TYPE_FILE;
     ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
                        (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
-    if (truncated && !vfs_file_locked(ofd->vmnt)) {
+    if (truncated && !file_locks_changes(ofd->vmnt)) {
         filemap_file_truncated(ofd->vmnt, ofd->ino, 0); /* else under the file's lock */
     }
     if (!inotify_mount_watched(ofd->vmnt)) {
@@ -9060,6 +9076,17 @@ long sys_syncfs(isr_params_t *params)
     return rc ? rc : seen;
 }
 
+/** The description by which the file page cache reads and keeps the file of
+ * `ofd`, and which has the readahead of its reads: that of the file behind an
+ * overlay's (`overlay_behind`), as Linux's `ovl_read_iter` reads through its
+ * backing file, and `ofd` itself on any other type. */
+static struct open_file *file_cached(struct open_file *ofd)
+{
+    const struct fd_entry *behind = ofd->vmnt ? overlay_behind(ofd->vmnt, ofd->fhandle) : NULL;
+
+    return behind ? behind->ofd : ofd;
+}
+
 /* The advice of posix_fadvise(2), as x86 numbers it. */
 #define POSIX_FADV_NORMAL_     0u
 #define POSIX_FADV_RANDOM_     1u
@@ -9104,7 +9131,8 @@ long sys_readahead(isr_params_t *params)
  * RANDOM. WILLNEED queues the range's reads and DONTNEED drops its pages
  * from the file page cache (`filecache_willneed`, `filecache_dontneed`);
  * NOREUSE changes nothing, as on Linux, whose flag only its page ageing
- * reads.
+ * reads. A file of an overlay passes its advice to the file behind it
+ * (`file_cached`), as Linux's `ovl_fadvise` does.
  */
 long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
 {
@@ -9124,7 +9152,7 @@ long ksys_fadvise64(int fd, long long offset, long long len, uint32_t advice)
     if (len < 0 || advice > POSIX_FADV_NOREUSE_) {
         return -EINVAL;
     }
-    ofd = e->ofd;
+    ofd = e->ofd ? file_cached(e->ofd) : NULL;
     if (!ofd) {
         return 0;
     }
@@ -10193,7 +10221,8 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
 
 /**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
- * `buf` through the file page cache (`filecache_file_read`) or the file
+ * `buf` through the file page cache (`filecache_file_read`), which may know
+ * it by the file behind it (`file_cached`), or the file
  * system, which a caller without the big lock reaches with it, since the
  * type then writes the user's buffer itself. An O_DIRECT read of a type
  * whose O_DIRECT goes to the device (`direct_to_device`) goes around the
@@ -10211,16 +10240,19 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
 static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t count,
                                uint64_t pos)
 {
+    struct open_file *cached = file_cached(ofd);
+    struct filecache_cut cut;
     uint32_t done = 0, piece;
     int32_t r = 0;
     int big, paged;
 
-    if (!direct_to_device(ofd) && filecache_file_read(ofd, buf, count, pos, &r, file_read_cut)) {
+    cut.ask = file_read_cut;
+    cut.of = ofd;
+    if (!direct_to_device(ofd) && filecache_file_read(cached, buf, count, pos, &r, &cut)) {
         return r;
     }
     big = !bkl_held();
-    paged = vfs_mount_base(ofd->vmnt)->type == &vfs_ext2_type ||
-            overlay_map_upper(ofd->vmnt, ofd->fhandle);
+    paged = vfs_mount_base(cached->vmnt)->type == &vfs_ext2_type;
     if (big) {
         bkl_enter();
     }
@@ -10372,7 +10404,8 @@ static int file_try_read_hit(fd_entry_t *entry, char __user *buf, uint32_t count
         *got = -EINVAL;
         return 1;
     }
-    if (!file_read_cut(ofd) && filecache_read_hit(ofd, buf, count, at ? *at : ofd->offset, got)) {
+    if (!file_read_cut(ofd) &&
+        filecache_read_hit(file_cached(ofd), buf, count, at ? *at : ofd->offset, got)) {
         return 1;
     }
     fd_ofd_unlock(ofd);
@@ -25599,8 +25632,9 @@ int32_t fs_socket_lookup(const char *path, struct vfs_ref *ref, uint32_t *ino)
 /**
  * Write a shared file mapping's bytes back: -ENODEV for a descriptor that
  * is not open on a file. It takes the mount's namespace lock, which a type
- * that moves a file's bytes needs, or the file's own on a type that sets
- * `file_locked`, and not the description's lock, as `fs_read_at` does.
+ * that moves a file's bytes needs, or the file's own on a type whose changes
+ * take it (`file_locks_changes`), and not the description's lock, as
+ * `fs_read_at` does.
  */
 int32_t fs_write_at(fd_entry_t *e, const void *buf, uint32_t count, uint64_t off)
 {
@@ -25614,7 +25648,7 @@ int32_t fs_write_at(fd_entry_t *e, const void *buf, uint32_t count, uint64_t off
     }
     file.mnt = ofd->vmnt;
     file.node = ofd->vnode;
-    locked = ofd->vmnt->type->ns_serialised || vfs_file_locked(ofd->vmnt);
+    locked = ofd->vmnt->type->ns_serialised || file_locks_changes(ofd->vmnt);
     if (locked) {
         vfs_node_lock(&file);
     }

@@ -2077,12 +2077,14 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 #
 # `tests/run overlay`: the overlay file system from process 1 of a machine of
 # its own, over tmpfs and over an ext2 disk: layers merged in lookup and
-# listing, opaque directories, a file copied up with its data and attributes on
-# its first change or shared mapping, a copy that finds the upper file system
-# full and leaves the lower file visible, names removed, renamed and replaced
-# that stay so after a remount, and, on ext2, a whiteout that a crash left
-# pending. They are the cases of tests/cases/machine.overlay.json, with check.c
-# of tests/system/containers/overlay as the /sbin/init of their RAM root.
+# listing, opaque directories, a merged directory emptied as it is listed, a
+# lower file mapped across its copy-up, a program of a lower layer run, a file
+# copied up with its data and attributes on its first change or shared mapping,
+# a copy that finds the upper file system full and leaves the lower file
+# visible, names removed, renamed and replaced that stay so after a remount,
+# and, on ext2, a whiteout that a crash left pending. They are the cases of
+# tests/cases/machine.overlay.json, with check.c of
+# tests/system/containers/overlay as the /sbin/init of their RAM root.
 #
 # `tests/run uring`: io_uring by its system calls and shared rings, from process
 # 1 of a machine of its own: the structures' sizes and the refusals, invalid

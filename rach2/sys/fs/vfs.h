@@ -634,14 +634,14 @@ struct vfs_type {
      * claims no sectors, and /proc/filesystems marks it `nodev`. */
     int nodev;
     /* Nonzero for a type whose names the name cache keeps (dcache.h): one
-     * whose `hold` keeps a node at one address, takes no lock and may run
-     * without the big lock on a node already held, whose names compare byte
-     * for byte, and whose namespace changes only through the wrappers of
-     * vfs.c. Its `getattr` of a held node reads only the node, so a walk may
-     * judge a search permission without the big lock, and it has
-     * `put_unless_last`. Or a type of tables, sysfs or devtmpfs, whose
-     * `lookup_name` says which names may be kept, and whose nodes never
-     * change. */
+     * whose `hold` keeps a node at one address, takes at most a spinlock of
+     * the type's own and may run without the big lock on a node already held,
+     * whose names compare byte for byte, and whose namespace changes only
+     * through the wrappers of vfs.c. Its `getattr` of a held node reads only
+     * the node, so a walk may judge a search permission without the big lock,
+     * and it has `put_unless_last`. ext2 and the overlay are such types. Or a
+     * type of tables, sysfs or devtmpfs, whose `lookup_name` says which names
+     * may be kept, and whose nodes never change. */
     int name_cache;
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
      * place of the mount's namespace lock: a change locks the nodes it
@@ -654,8 +654,10 @@ struct vfs_type {
      * lock itself for a step that needs it, as Linux's ext2 reads under the
      * inode's own lock alone; the file calls then run without it on the type's
      * regular files, directories and links, and a walk looks a name up for the
-     * first time without it. A type that sets it sets `file_locked` and
-     * `name_cache`. */
+     * first time without it. A type that sets it sets `name_cache`. One that
+     * does not set `file_locked`, the overlay, makes its changes under the big
+     * lock and the mount's namespace lock, and keeps them from its own readers
+     * itself. */
     int reads_unlocked;
     /* Nonzero for a type whose `write`, `truncate`, `fallocate`, `fsync`
      * and `fdatasync` of a regular file run without the big lock under the

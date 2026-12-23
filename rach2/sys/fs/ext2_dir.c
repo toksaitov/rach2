@@ -2843,7 +2843,9 @@ static int inode_new_acl(struct ext2_mount *em, struct ext2_node *dir, uint32_t 
  * holder of the inode shares (`ext2_node_for`), never a copy, so that a change
  * made here is the one an open file sees. The VFS locks the node of the
  * name in unlink, rmdir and rename before it calls the type, and this takes
- * that lock again by depth. 0, or the errors of `ext2_node_for`, a freed
+ * that lock again by depth. An overlay that removes a name here does not
+ * (`ovl_remove_real`), and this takes it below the directory's, as
+ * `vfs_child_lock` does. 0, or the errors of `ext2_node_for`, a freed
  * inode reported as damage (`ext2_stale`), since the caller holds the lock
  * of the directory that names it, or -EIO with nothing held for a fenced
  * node (`c->fenced`), whose entry stays and whose inode is neither stored
@@ -2857,7 +2859,9 @@ static int child_take(struct ext2_mount *em, uint32_t ino, struct ext2_node **ou
     if (!c) {
         return rc == -ESTALE ? ext2_stale(em, ino) : rc;
     }
+    sleep_lock_subclass(2);
     ext2_node_lock(c);
+    sleep_lock_subclass(0);
     if (c->fenced) {
         ext2_node_unlock(c);
         ext2_put(em->mnt, c);
