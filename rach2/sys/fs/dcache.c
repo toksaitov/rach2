@@ -42,7 +42,17 @@ struct dentry {
     char name[1]; /* `len` bytes and a NUL */
 };
 
-/* Guards the writers of the buckets, the lists, `pending`, the entry
+/* Where a walk over a directory's chain of `dirs`, or with `ages` over the
+ * list of ages, goes on once it has the lock again (`forget_where`): the
+ * next entry, which whoever takes that entry off the chain or the list moves
+ * to the one after it. On `places` for as long as the walk lasts. */
+struct place {
+    struct dentry *next;
+    struct place *link;
+    int ages;
+};
+
+/* Guards the writers of the buckets, the lists, `pending`, `places`, the entry
  * counts and the generation. A reader of a bucket takes no lock: it reads
  * the chain under RCU, as Linux's `__d_lookup_rcu` does (fs/dcache.c:2283),
  * an entry is whole before a chain has it and is freed a grace period after
@@ -69,6 +79,7 @@ static struct dentry *oldest;
 /* Entries out of the cache whose holds wait for a caller that holds no
  * other mount's namespace lock (`release`). */
 static struct dentry *pending;
+static struct place *places;
 
 static uint32_t entries;
 static uint32_t negatives;
@@ -171,6 +182,19 @@ static void chain_push(struct dentry **chain, struct dentry *e, int by_node)
     l->at = chain;
 }
 
+/** Move the walks that would go on at `e` on to `next`, as `e` leaves the
+ * list of ages, with `ages`, or its chain of `dirs`. */
+static void places_move(const struct dentry *e, struct dentry *next, int ages)
+{
+    struct place *at;
+
+    for (at = places; at; at = at->link) {
+        if (at->next == e && at->ages == ages) {
+            at->next = next;
+        }
+    }
+}
+
 /** Take `e` off the chain it is on by its link of `by_node`, if any. */
 static void chain_drop(struct dentry *e, int by_node)
 {
@@ -178,6 +202,9 @@ static void chain_drop(struct dentry *e, int by_node)
 
     if (!l->at) {
         return;
+    }
+    if (!by_node) {
+        places_move(e, l->next, 0);
     }
     *l->at = l->next;
     if (l->next) {
@@ -212,6 +239,7 @@ static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const c
 /** Take `e` off the list of ages. */
 static void age_unlink(struct dentry *e)
 {
+    places_move(e, e->newer, 1);
     if (e->newer) {
         e->newer->older = e->older;
     } else {
@@ -627,18 +655,22 @@ void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
  * of the cache, and put them: a directory's from its chain of `dirs`, a
  * mount's from the list of ages. The lock is let go of for a moment after
  * each DCACHE_FORGETS entries, so that interrupts are not held off for the
- * length of the list; the big lock, which every writer of the lists holds,
- * keeps the place in it. May sleep. */
+ * length of the list, with the place kept on `places`. May sleep. */
 static void forget_where(struct vfs_mount *mnt, const void *dir)
 {
     struct dentry *out = 0;
-    struct dentry *e, *next;
+    struct dentry *e;
+    struct place at, **pp;
     uint32_t seen = 0;
     uint32_t flags = spin_lock_irqsave(&dcache_lock);
 
     generation++;
-    for (e = dir ? *chain_of(dirs, dir) : oldest; e; e = next) {
-        next = dir ? e->by_dir.next : e->newer;
+    at.next = dir ? *chain_of(dirs, dir) : oldest;
+    at.ages = !dir;
+    at.link = places;
+    places = &at;
+    while ((e = at.next) != 0) {
+        at.next = dir ? e->by_dir.next : e->newer;
         if (e->mnt == mnt && (!dir || e->dir == dir)) {
             take_out(e);
             e->out = out;
@@ -649,6 +681,9 @@ static void forget_where(struct vfs_mount *mnt, const void *dir)
             flags = spin_lock_irqsave(&dcache_lock);
         }
     }
+    for (pp = &places; *pp != &at; pp = &(*pp)->link) {
+    }
+    *pp = at.link;
     spin_unlock_irqrestore(&dcache_lock, flags);
     release_list(out);
 }
