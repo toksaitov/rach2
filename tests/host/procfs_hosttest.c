@@ -1701,11 +1701,30 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
 }
 
 /** The bus has no function to list. */
-bool pci_nth(int nth, pci_device_t *out)
+int pci_nth_key(int nth)
 {
     (void)nth;
-    (void)out;
-    return false;
+    return -1;
+}
+
+/** The identity of the one function that answers, by its registers. */
+bool pci_identity(int key, struct pci_identity *id)
+{
+    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31), fn = (uint8_t)(key & 7);
+    uint32_t ids = pci_read_config32(bus, dev, fn, 0x00);
+
+    if (ids == 0xFFFFFFFFu) {
+        return false;
+    }
+    id->vendor = (uint16_t)(ids & 0xFFFFu);
+    id->device = (uint16_t)(ids >> 16);
+    ids = pci_read_config32(bus, dev, fn, 0x2C);
+    id->subsystem_vendor = (uint16_t)(ids & 0xFFFFu);
+    id->subsystem_device = (uint16_t)(ids >> 16);
+    ids = pci_read_config32(bus, dev, fn, 0x08);
+    id->class = ids >> 8;
+    id->revision = (uint8_t)ids;
+    return true;
 }
 
 /* While set, the USB stack's entry 0 runs a boot-protocol mouse, 0627:0001,
