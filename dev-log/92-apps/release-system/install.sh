@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # install.sh: install the second part of the fix-up of the release 5abdd7f231 on
-# the LENOVO: the system lzng0ym9 with the kernel 0333df75656b in the place of
+# the LENOVO: the system ra9s49in with the kernel 0333df75656b in the place of
 # the first part's, 32cf2zjg with 698c5e7fb443. The new system's paths and the
 # kernel's file KERNEL are on the machine already. It sends step.sh there, whose
 # header has the verbs.
@@ -65,7 +65,7 @@
 # again.
 #
 # What starts next when the power goes, or when a check fails and nothing more
-# is run; "old" is 32cf2zjg with 698c5e7fb443 and "new" lzng0ym9 with
+# is run; "old" is 32cf2zjg with 698c5e7fb443 and "new" ra9s49in with
 # 0333df75656b:
 #
 #   before    old: nothing of the boot was written.
@@ -103,11 +103,11 @@
 
 set -eu
 OLD=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
-NEW=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
+NEW=/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git
 PREVIOUS=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
 OLD_KERNEL=698c5e7fb443f987af568cf8ba17c5dc9b52565eec49bc9e64b4ca242e276413
 NEW_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
-COMMIT=26a331fd532ee80feb89411f973f7dcd91ec6100
+COMMIT=95ec8b1176b6ce41dc39cd61093dd3d61d0c02e1
 NAME=fixup-5abdd7f231-2
 DIR=/data/nixos/$NAME
 # The services that a release waits for, of `lenovo system-units` in
