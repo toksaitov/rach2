@@ -2603,13 +2603,18 @@ static int cached_lookup(const struct vfs_ref *cur, const char *comp, void **fou
     return rc;
 }
 
-/** Drop the cached walk's hold on `node` of `mnt`: without the big lock
- * when it is not the last, and under it otherwise. May sleep. */
+/** Drop the cached walk's hold on `node` of `mnt`: the last of a type whose
+ * `put` needs the big lock (`reads_unlocked`) under it, and any other
+ * without. May sleep. */
 static void cached_put(struct vfs_mount *mnt, void *node)
 {
-    if (!mnt->type->ops->put_unless_last(mount_base(mnt), node)) {
+    const struct vfs_type *type = mnt->type;
+
+    if (type->reads_unlocked) {
+        type->ops->put(mount_base(mnt), node);
+    } else if (!type->ops->put_unless_last(mount_base(mnt), node)) {
         bkl_enter();
-        mnt->type->ops->put(mount_base(mnt), node);
+        type->ops->put(mount_base(mnt), node);
         bkl_exit();
     }
 }

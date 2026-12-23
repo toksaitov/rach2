@@ -363,9 +363,10 @@ struct vfs_ops {
                       struct vfs_cachestat *cs);
     /* Drop a hold on `node` without the big lock when it is not the last
      * and the put has nothing else to do: 1 when it did, 0 with nothing
-     * changed when the caller must `put` under the big lock. A type that
-     * sets `name_cache` or has `lookup_held` has it, for the cached walk
-     * (`resolve_path`); NULL for any other type. */
+     * changed when the caller must `put`, under the big lock unless the
+     * type sets `reads_unlocked`. A type that sets `name_cache` or has
+     * `lookup_held` has it, for the cached walk (`resolve_path`); NULL for
+     * any other type. */
     int (*put_unless_last)(struct vfs_mount *mnt, void *node);
     /* Copy the target of the symbolic link `node` into `buf` of `cap` bytes,
      * with a NUL, when the node in memory holds it, as Linux's `i_link`
@@ -1107,7 +1108,8 @@ int vfs_resolve_cached(const struct vfs_ref *start, uint64_t seq, const char *pa
 int vfs_cwd_take(char *text, struct vfs_ref *start);
 
 /** Give back what `vfs_cwd_take` or `vfs_resolve_cached` took, if anything;
- * may sleep, for a last put, which takes the big lock. */
+ * may sleep, for a last put, which takes the big lock for a type that does
+ * not set `reads_unlocked`. */
 void vfs_cached_release(struct vfs_ref *ref);
 
 /**
