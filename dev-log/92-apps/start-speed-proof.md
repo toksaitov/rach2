@@ -32,3 +32,4 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | `namesmusl` on the lock checker's kernels, 5 minutes with memory full, both architectures | 08:23 | no wrong name, no report, both volumes clean |
 | `latemusl` (i686), `shmswapmusl`, `swapoffmusl` and `swapvmamusl` with two processors on the lock checker's kernels | 08:24 | all pass, no report |
 | Power cuts `ops-moves`, `moves`, `saves`, `names`, `places` and `rename_x86_64`, x86-64, seed 6315 | 08:27 | 10,042, 5394, 15,038, 3684 and 881 cuts, none loses a synced file or leaves a volume `e2fsck` complains of |
+| `swapmusl` and `swapvmamusl` with one processor, both architectures, and `forkyieldmusl huge` (x86-64) on the lock checker's kernels | 08:25 | all pass, no report |
