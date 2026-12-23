@@ -6376,7 +6376,7 @@ static int zap_lock(struct mm *mm, int *taken)
     mm_get(mm);
     mmap_write_lock(mm);
     mmap_unlock(mm);
-    mm_put(mm);
+    mm_put_async(mm); /* the caller may hold a file's lock */
     return -1;
 }
 
