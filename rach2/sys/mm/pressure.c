@@ -225,7 +225,8 @@ static volatile uint32_t kswapd_failures;
 static volatile int kswapd_busy;
 
 /* The watch over the free count (`watch_run`), and the free count below which
- * a frame taken starts it at once (`mem_watch_low`): 0 while it looks at every
+ * a frame taken starts it at once (`mem_watch_low`), as a page the kernel heap
+ * takes while it is short does whatever the count: 0 while it looks at every
  * tick, the low watermark while it looks once a second. Written with an
  * exchange, read under the frames' lock. */
 static void watch_run(void);
@@ -1558,20 +1559,26 @@ static uint64_t reclaim_churn(struct churn_seen *seen)
 #define HEAP_TICKS (TICK_HZ / 10u)
 static uint64_t heap_next;
 
-/** Wake kswapd for the kernel heap when its region is nearly full. The free
- * frames say nothing of it: the region is an eighth of memory, and the
- * buffer cache, whose pages come from it, may hold half of it while a
- * request of the heap is refused. With nothing past what the cache keeps
- * (`bcache_heap_spare`) no wake helps the heap, and kswapd, which reclaims
- * frames up to the high watermark at each, would throw out the last file
- * pages ten times a second with the free count above the low one, where it
- * otherwise sleeps. Whether the heap was short, which has the watch look
- * again after HEAP_TICKS. */
+/** Whether the kernel heap's region is nearly full while the buffer cache,
+ * whose pages come from it, has some to give. The free frames say nothing of
+ * it: the region is an eighth of memory, and the cache may hold half of it
+ * while a request of the heap is refused. With nothing past what the cache
+ * keeps (`bcache_heap_spare`) no wake of kswapd helps the heap, and kswapd,
+ * which reclaims frames up to the high watermark at each, would throw out the
+ * last file pages ten times a second with the free count above the low one,
+ * where it otherwise sleeps. */
+static int heap_short(void)
+{
+    return kheap_lacks(KHEAP_LOW_SHARE) != 0 && bcache_heap_spare() != 0;
+}
+
+/** Wake kswapd for the kernel heap when it is short. Whether it was, which
+ * has the watch look again after HEAP_TICKS. */
 static int heap_note(void)
 {
     uint64_t now = tick_count();
 
-    if (kheap_lacks(KHEAP_LOW_SHARE) == 0 || bcache_heap_spare() == 0) {
+    if (!heap_short()) {
         return 0;
     }
     if (now >= heap_next) {
@@ -1602,7 +1609,7 @@ static void heap_balance(void)
     int taken = !bkl_held();
     const char *previous;
 
-    if (kheap_lacks(KHEAP_LOW_SHARE) == 0 || bcache_heap_spare() == 0) {
+    if (!heap_short()) {
         return;
     }
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, "heap");
@@ -1948,8 +1955,9 @@ static void rank_note(void)
  * the function of `watch`, and ask for the next look: at the next tick while
  * the free count is under the high watermark or a row of direct reclaims
  * without progress is open, after HEAP_TICKS while the kernel heap is short,
- * and in a second otherwise. The free count is read again once the limit of
- * `mem_watch_low` stands, so that a frame taken before it is not missed. */
+ * and in a second otherwise. The free count, and the heap's room when it was
+ * found, are read again once the limit of `mem_watch_low` stands, so that a
+ * frame or a page of the heap taken before it is not missed. */
 static void watch_run(void)
 {
     size_t free = frame_free_count();
@@ -1966,7 +1974,7 @@ static void watch_run(void)
     }
     bkl_timer_in(&watch, wait);
     (void)arch_atomic_xchg(&mem_watch_below, (uint32_t)wmark_low);
-    if (frame_free_count() < wmark_low) {
+    if (frame_free_count() < wmark_low || (wait == TICK_HZ && heap_short())) {
         mem_watch_low();
     }
 }

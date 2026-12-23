@@ -143,15 +143,18 @@ size_t mem_wmark_low(void);
 size_t mem_wmark_high(void);
 
 /* The free count below which a frame taken calls `mem_watch_low`: 0 while the
- * watch looks at every tick already. */
+ * watch looks at every tick already, and nothing need call it. */
 extern volatile uint32_t mem_watch_below;
 
 /**
  * Have the watch over the free count look at the next tick, since a frame was
- * taken with fewer than `mem_watch_below` free. The watch has a timer of its
- * own (pressure.c, `watch_run`), which looks once a second while memory is
- * plentiful, and at every tick from here until the free count is back at the
- * high watermark. Any context, under the frames' lock.
+ * taken with fewer than `mem_watch_below` free, or the kernel heap took a page
+ * with less than one in KHEAP_LOW_SHARE of its region left (kheap.c), whose
+ * room the free count says nothing of. The watch has a timer of its own
+ * (pressure.c, `watch_run`), which looks once a second while memory is
+ * plentiful, at every tick from here until the free count is back at the high
+ * watermark, and ten times a second while the heap alone is short. Any
+ * context, under the frames' lock or the heap's.
  *
  * It wakes kswapd if the free count is below the low watermark,
  * for an allocation that passed no `mem_short`, and judges the rule of a
