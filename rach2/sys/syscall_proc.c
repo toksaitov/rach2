@@ -624,9 +624,7 @@ int32_t exit_current(int32_t code)
         return 0;
     }
     if (current_proc->ptrace & PT_TRACED) {
-        bkl_enter(); /* the stop's ids, outside the first namespaces */
         ptrace_event(PTRACE_EVENT_EXIT, (uint32_t)code);
-        bkl_exit();
     }
     signal_exit_begin();
     exiting_pid = current_proc->tgid;
@@ -4705,10 +4703,9 @@ static uint32_t siginfo_chld_bytes(void)
 }
 
 /** The thread id `*id` of the process the pidfd `fd` names, for waitid's
- * P_PIDFD, and in `*nonblock` whether the pidfd is non-blocking, under the
- * big lock, which the pidfd's look-up needs; 0, -EINVAL for a negative
- * `fd`, -EBADF for a descriptor that is no pidfd, or -ECHILD for a process
- * already reaped. */
+ * P_PIDFD, and in `*nonblock` whether the pidfd is non-blocking; 0, -EINVAL for
+ * a negative `fd`, -EBADF for a descriptor that is no pidfd, or -ECHILD for a
+ * process already reaped. */
 static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
 {
     process_t *named = NULL;
@@ -4717,13 +4714,11 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
     if (fd < 0) {
         return -EINVAL;
     }
-    bkl_enter();
     rc = pidfd_lookup((int)fd, &named, nonblock);
     *id = rc == 0 && named ? named->pid : 0;
     if (rc == 0) {
         proc_ref_put(named);
     }
-    bkl_exit();
     if (rc == 0 && *id == 0) {
         rc = -ECHILD;
     }
@@ -4735,13 +4730,11 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
  *
  * Its arguments are idtype, id, siginfo_t *, options and struct rusage *,
  * Linux's fifth argument. P_ALL selects every child, P_PID the child with a
- * positive id, P_PGID the group with a nonnegative id, 0 being the
- * caller's, and P_PIDFD the child the pidfd `id` names, which a non-blocking
- * pidfd waits for as WNOHANG does, with -EAGAIN for no event, as on Linux.
- * At least one of WEXITED, WSTOPPED and WCONTINUED must be given,
- * beside which WNOHANG, WNOWAIT and Linux's three thread bits are accepted;
- * `wait_find` has what each means. The call takes the big lock for the
- * look-up of a pidfd alone (`waitid_pidfd`).
+ * positive id, P_PGID the group with a nonnegative id, 0 being the caller's,
+ * and P_PIDFD the child the pidfd `id` names, which a non-blocking pidfd waits
+ * for as WNOHANG does, with -EAGAIN for no event, as on Linux. At least one of
+ * WEXITED, WSTOPPED and WCONTINUED must be given, beside which WNOHANG, WNOWAIT
+ * and Linux's three thread bits are accepted; `wait_find` has what each means.
  *
  * Returns 0 when a child was reported, with the siginfo's si_signo SIGCHLD,
  * si_code, si_pid, si_uid (the child's real uid) and si_status filled and
@@ -4908,52 +4901,20 @@ long sys_getrusage(isr_params_t *params)
     return 0;
 }
 
-/**
- * Take the big lock for an identity call that runs without it
- * (`syscall_ids_unlock` in syscall.c) when its answer needs more than the
- * caller's own record: when `lookup` is set, for a call that looks another
- * process up in the process table, or when the caller's user or PID namespace
- * is not the first; there the waits alone go without it. In the first
- * namespaces an id is the record's own word, read once. The caller's own
- * numbers (`pid_seen_of`) and the user and group ids (`uid_seen`) need no lock
- * in any namespace. Returns whether the lock was taken, for `ids_unlock`; the
- * lock nests, so a caller that holds it may call this.
- */
-static int ids_lock(int lookup)
-{
-    if (!lookup && proc_userns(current_proc) == &init_userns &&
-        proc_pidns(current_proc) == &init_pidns) {
-        return 0;
-    }
-    bkl_enter();
-    return 1;
-}
-
-/** Give back what `ids_lock` took when `taken` says it took the lock. */
-static void ids_unlock(int taken)
-{
-    if (taken) {
-        bkl_exit();
-    }
-}
-
 /** The PID of another process, or of a group or a session, in the word `kid`
- * of the caller's record as the caller's PID namespace sees it
- * (`pid_seen`). A parent that ends and is reaped between the read of the word
- * and its translation leaves a PID that no namespace maps, which would make
- * getppid give 0. Its end has moved the caller to another parent before that,
- * without the big lock, so a word that gives 0 and has changed is read
- * again. */
-static uint32_t pid_seen_free(const volatile uint32_t *kid)
+ * of the caller's record as the caller's PID namespace sees it (`pid_seen`). A
+ * parent that ends and is reaped between the read of the word and its
+ * translation leaves a PID that no namespace maps, which would make getppid
+ * give 0. Its end has moved the caller to another parent before that, so a word
+ * that gives 0 and has changed is read again. */
+static uint32_t pid_seen_now(const volatile uint32_t *kid)
 {
-    int taken = ids_lock(0);
     uint32_t id, pid;
 
     do {
         id = *kid;
         pid = pid_seen(id);
     } while (pid == 0 && *kid != id);
-    ids_unlock(taken);
     return pid;
 }
 
@@ -5996,19 +5957,18 @@ static int cred_may_signal(const process_t *target, int signo)
  * list, which stays empty once its group is gone, even when the id has
  * been given to another group since. 0 if any member may be signalled,
  * -ESRCH if the group is empty, -EINVAL if it is not and the signal is out
- * of range, and -EPERM if members exist but none may be signalled. signo 0
- * only probes. A member that has ended and is not yet reaped counts and
- * discards the signal, as on Linux. A kernel thread is in no group of a
- * process. The list lock is held throughout, as Linux's callers of
- * __kill_pgrp_info hold `tasklist_lock`. */
-static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, uint64_t serial)
+ * of range, and -EPERM if members exist but none may be signalled. signo 0 only
+ * probes. A member that has ended and is not yet reaped counts and discards the
+ * signal, as on Linux. A kernel thread is in no group of a process. The caller
+ * holds the list lock from before it finds the group's id, as Linux's callers
+ * of __kill_pgrp_info hold `tasklist_lock`. */
+static int32_t kill_group(uint32_t pgid, int signo, const struct k_siginfo *given, uint64_t serial)
 {
     int found = 0;
     int allowed = 0;
     process_t *p;
-    uint32_t flags = tasklist_read_lock();
 
-    pgrp_for_each(p, (uint32_t)pgid)
+    pgrp_for_each(p, pgid)
     {
         process_t *target = signal_process_target(p);
 
@@ -6031,7 +5991,6 @@ static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, ui
             signal_post_multi(target, signo, &info);
         }
     }
-    tasklist_read_unlock(flags);
     if (!found) {
         return -ESRCH;
     }
@@ -6042,21 +6001,19 @@ static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, ui
 }
 
 /** Post `signo` to every process the caller sees and may signal, but its
- * own and the init of its PID namespace, which kill(2) selects with a pid
- * of -1; an init ends the others so at a shutdown. Each process is posted
- * to once, through its leader (`signal_process_target`), whose
- * credentials the permission check reads. As Linux 6.12.115's
- * kill_something_info counts each such process, a zombie and a kernel
- * thread included, and fails only when it counts none (kernel/signal.c:
- * 1632-1645), the result is 0 when any process is found, permitted or
- * not, and -ESRCH when none is. A kernel thread and a process whose
- * threads have all ended take nothing. The list lock is held throughout, as
- * kill_something_info holds `tasklist_lock`. */
+ * own and the init of its PID namespace, which kill(2) selects with a pid of
+ * -1; an init ends the others so at a shutdown. Each process is posted to once,
+ * through its leader (`signal_process_target`), whose credentials the
+ * permission check reads. As Linux 6.12.115's kill_something_info counts each
+ * such process, a zombie and a kernel thread included, and fails only when it
+ * counts none (kernel/signal.c: 1632-1645), the result is 0 when any process is
+ * found, permitted or not, and -ESRCH when none is. A kernel thread and a
+ * process whose threads have all ended take nothing. The caller holds the list
+ * lock, as kill_something_info holds `tasklist_lock`. */
 static int32_t kill_all(int signo)
 {
     int found = 0;
     process_t *p;
-    uint32_t flags = tasklist_read_lock();
 
     proc_for_each(p)
     {
@@ -6074,95 +6031,53 @@ static int32_t kill_all(int signo)
             signal_post_multi(target, signo, &info);
         }
     }
-    tasklist_read_unlock(flags);
     return found ? 0 : -ESRCH;
 }
 
-/** Whether `p` is in the first PID and user namespaces, where a pid is the
- * kernel's and an id the record's own word, read without the big lock. */
-static int sig_first_ns(const process_t *p)
+/** The process or thread that `pid`, in the caller's PID namespace, names for
+ * a signal, with a reference that the caller drops with `proc_ref_put`, as
+ * Linux 6.12's kill finds its target under RCU (kernel/signal.c,
+ * kill_proc_info); NULL for none, a `pid` not above 0 among them. */
+static process_t *sig_target(int pid)
 {
-    return proc_pidns(p) == &init_pidns && proc_userns(p) == &init_userns;
-}
-
-/**
- * The process or thread that `pid`, in the caller's PID namespace, names for
- * a signal, with a reference that keeps its record until `sig_target_put`;
- * NULL for none. A caller without the big lock is in the first namespaces,
- * as `ids_lock` leaves it, and finds a target of the same namespaces without
- * the lock (`get_process_ref`), as Linux 6.12's kill finds its target under
- * RCU (kernel/signal.c, kill_proc_info): the sender's siginfo is then the
- * records' own words (`sender_info`) and the post takes the locks it needs
- * (`sig_hold_take`). For a target in another namespace, whose numbers the
- * big lock guards, the big lock is taken, and `*locked` says so. A caller
- * that holds the big lock keeps it.
- */
-static process_t *sig_target_get(int pid, int *locked)
-{
-    process_t *t;
-
-    *locked = 0;
-    if (pid <= 0) {
-        return NULL;
-    }
-    if (!bkl_held()) {
-        t = get_process_ref((uint32_t)pid);
-        if (t == NULL || sig_first_ns(t)) {
-            return t;
-        }
-        proc_ref_put(t);
-        bkl_enter();
-        *locked = 1;
-    }
-    return proc_named_ref((uint32_t)pid);
-}
-
-/** Drop the reference `sig_target_get` gave to `t`, which may be NULL, and
- * the big lock when `locked` says it took it. */
-static void sig_target_put(process_t *t, int locked)
-{
-    proc_ref_put(t);
-    if (locked) {
-        bkl_exit();
-    }
+    return pid > 0 ? proc_named_ref((uint32_t)pid) : NULL;
 }
 
 /** kill(2) of several processes: pid == 0 the caller's process group, pid
  * < -1 the group (-pid), pid == -1 every process the caller sees but its own
- * and its PID namespace's init (`kill_all`). The walks hold the big lock.
- * 0, -ESRCH or -EPERM. */
+ * and its PID namespace's init (`kill_all`). The group's id is found and its
+ * members posted to in one hold of the list lock, as in Linux's
+ * kill_something_info. 0, -ESRCH or -EPERM. */
 static int32_t kill_many(int pid, int signo)
 {
+    uint32_t flags, pgid;
     int32_t rc;
 
-    bkl_enter();
-    if (pid == 0) {
-        rc = kill_group((int)current_proc->pgid, signo, NULL, 0);
-    } else if (pid == -1) {
-        rc = kill_all(signo);
-    } else if (pid == -2147483647 - 1) {
-        rc = -ESRCH; /* INT_MIN: -pid would overflow */
-    } else {
-        rc = pid_named((uint32_t)-pid) ? kill_group((int)pid_named((uint32_t)-pid), signo, NULL, 0)
-                                       : -ESRCH;
+    if (pid == -2147483647 - 1) {
+        return -ESRCH; /* INT_MIN: -pid would overflow */
     }
-    bkl_exit();
+    flags = tasklist_read_lock();
+    if (pid == -1) {
+        rc = kill_all(signo);
+    } else {
+        pgid = pid == 0 ? current_proc->pgid : pid_named_locked((uint32_t)-pid);
+        rc = pgid != 0 ? kill_group(pgid, signo, NULL, 0) : -ESRCH;
+    }
+    tasklist_read_unlock(flags);
     return rc;
 }
 
 /** kill(2): pid > 0 a single process, which the id of any of its threads
- * names, looked up and posted to without the big lock in the first
- * namespaces (`sig_target_get`); pid 0 or below several (`kill_many`).
- * signo 0 just probes existence and permission. A process whose threads
- * have all ended exists until its parent reaps it, and takes a signal and
- * discards it, as on Linux, where `kill -0` of a zombie succeeds. 0,
- * -EINVAL, -ESRCH or -EPERM. The caller holds the lock `ids_lock` takes. */
+ * names (`sig_target`); pid 0 or below several (`kill_many`). signo 0 just
+ * probes existence and permission. A process whose threads have all ended
+ * exists until its parent reaps it, and takes a signal and discards it, as on
+ * Linux, where `kill -0` of a zombie succeeds. 0,
+ * -EINVAL, -ESRCH or -EPERM. */
 static int32_t do_kill(int pid, int signo)
 {
     process_t *target;
     struct k_siginfo info;
     int32_t rc = 0;
-    int locked;
 
     if (signo < 0 || signo > KSIG_MAX) {
         return -EINVAL;
@@ -6170,7 +6085,7 @@ static int32_t do_kill(int pid, int signo)
     if (pid <= 0) {
         return kill_many(pid, signo);
     }
-    target = sig_target_get(pid, &locked);
+    target = sig_target(pid);
     if (!target || target->state == PROC_UNUSED) {
         rc = -ESRCH;
     } else if (!cred_may_signal(target, signo)) {
@@ -6179,7 +6094,7 @@ static int32_t do_kill(int pid, int signo)
         sender_info(&info, SI_USER, target);
         signal_post_info(target, signo, &info);
     }
-    sig_target_put(target, locked);
+    proc_ref_put(target);
     return rc;
 }
 
@@ -6188,25 +6103,22 @@ static int32_t do_kill(int pid, int signo)
  * thread of the process `tgid` unless `tgid` is 0. Both ids are positive: a
  * thread id is never a kill(2) group selector, so a zero or negative one is
  * -EINVAL, not a group. A thread that has ended but keeps its id
- * (`proc_tid_gone`) is checked and discards the signal. The checks run in
- * the order of Linux 6.12's do_tkill: -EINVAL for the ids, -ESRCH for no
- * such thread of that process, as do_send_specific finds and matches it,
- * and only then -EINVAL for a signal out of range and -EPERM from the
- * permission, as check_kill_permission tests them. The thread is found and
- * posted to without the big lock in the first namespaces
- * (`sig_target_get`); the caller holds the lock `ids_lock` takes.
+ * (`proc_tid_gone`) is checked and discards the signal. The checks run in the
+ * order of Linux 6.12's do_tkill: -EINVAL for the ids, -ESRCH for no such
+ * thread of that process, as do_send_specific finds and matches it, and only
+ * then -EINVAL for a signal out of range and -EPERM from the permission, as
+ * check_kill_permission tests them.
  */
 static int32_t do_tkill(int tgid, int tid, int signo)
 {
     process_t *t;
     struct k_siginfo info;
     int32_t rc = 0;
-    int locked;
 
     if (tid <= 0 || tgid < 0) {
         return -EINVAL;
     }
-    t = sig_target_get(tid, &locked);
+    t = sig_target(tid);
     if (proc_tid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
@@ -6217,46 +6129,30 @@ static int32_t do_tkill(int tgid, int tid, int signo)
         sender_info(&info, SI_TKILL, t);
         signal_post_thread(t, signo, &info);
     }
-    sig_target_put(t, locked);
+    proc_ref_put(t);
     return rc;
 }
 
-/** kill takes pid and signal (`do_kill`). It runs without the big lock
- * (`syscall_signal_unlock` in syscall.c), and takes it for a caller outside
- * the first namespaces (`ids_lock`). */
+/** kill takes pid and signal (`do_kill`). */
 long sys_kill(isr_params_t *params)
 {
-    int taken = ids_lock(0);
-    long rc = do_kill((int)SC_ARG(params, 0), (int)SC_ARG(params, 1));
-
-    ids_unlock(taken);
-    return rc;
+    return do_kill((int)SC_ARG(params, 0), (int)SC_ARG(params, 1));
 }
 
-/** tkill takes tid and signal; it runs as kill does. */
+/** tkill takes tid and signal (`do_tkill`). */
 long sys_tkill(isr_params_t *params)
 {
-    int taken = ids_lock(0);
-    long rc = do_tkill(0, (int)SC_ARG(params, 0), (int)SC_ARG(params, 1));
-
-    ids_unlock(taken);
-    return rc;
+    return do_tkill(0, (int)SC_ARG(params, 0), (int)SC_ARG(params, 1));
 }
 
 /** tgkill takes tgid, tid and signal; a tgid that is not positive is
- * -EINVAL. It runs as kill does. */
+ * -EINVAL. */
 long sys_tgkill(isr_params_t *params)
 {
-    int taken;
-    long rc;
-
     if ((int)SC_ARG(params, 0) <= 0) {
         return -EINVAL;
     }
-    taken = ids_lock(0);
-    rc = do_tkill((int)SC_ARG(params, 0), (int)SC_ARG(params, 1), (int)SC_ARG(params, 2));
-    ids_unlock(taken);
-    return rc;
+    return do_tkill((int)SC_ARG(params, 0), (int)SC_ARG(params, 1), (int)SC_ARG(params, 2));
 }
 
 void siginfo_to_caller(uint8_t *out, int signo, const struct k_siginfo *info)
@@ -6318,11 +6214,10 @@ static int queued_reserved(const struct k_siginfo *info)
 }
 
 /** Whether `pid`, in the caller's PID namespace, names the calling thread,
- * as Linux's `task_pid_vnr(current) == pid`, under the lock `ids_lock`
- * takes: none in the first namespaces, where a pid is the kernel's. */
+ * as Linux's `task_pid_vnr(current) == pid`. */
 static int named_self(int pid)
 {
-    return pid > 0 && pid_named((uint32_t)pid) == current_proc->pid;
+    return pid > 0 && pid_seen_of(current_proc) == (uint32_t)pid;
 }
 
 /**
@@ -6335,10 +6230,9 @@ static int named_self(int pid)
  * copied first, read as one of the call's signal, valid or not (-EFAULT,
  * -E2BIG); a code that only the kernel or tkill gives (`queued_reserved`)
  * is then -EPERM unless pid is the calling thread's own, whether or not pid
- * exists, as do_rt_sigqueueinfo compares them; then -ESRCH for no such
- * process, and only then -EINVAL for a signal out of range and -EPERM from
- * the permission, as group_send_sig_info's check_kill_permission tests them.
- * It runs as kill does, without the big lock in the first namespaces.
+ * exists, as do_rt_sigqueueinfo compares them; then -ESRCH for no such process,
+ * and only then -EINVAL for a signal out of range and -EPERM from the
+ * permission, as group_send_sig_info's check_kill_permission tests them.
  */
 long sys_rt_sigqueueinfo(isr_params_t *params)
 {
@@ -6347,18 +6241,15 @@ long sys_rt_sigqueueinfo(isr_params_t *params)
     process_t *target;
     struct k_siginfo info;
     int32_t rc;
-    int taken, locked;
 
     rc = siginfo_from_caller(SC_ARG(params, 2), signo, NULL, &info);
     if (rc != 0) {
         return rc;
     }
-    taken = ids_lock(0);
     if (queued_reserved(&info) && !named_self(pid)) {
-        ids_unlock(taken);
         return -EPERM;
     }
-    target = sig_target_get(pid, &locked);
+    target = sig_target(pid);
     if (!target || target->state == PROC_UNUSED) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
@@ -6368,8 +6259,7 @@ long sys_rt_sigqueueinfo(isr_params_t *params)
     } else if (signo != 0 && target->tg->live != 0) {
         signal_post_info(target, signo, &info);
     }
-    sig_target_put(target, locked);
-    ids_unlock(taken);
+    proc_ref_put(target);
     return rc;
 }
 
@@ -6433,6 +6323,7 @@ long sys_pidfd_send_signal(isr_params_t *params)
     struct pidfd_ref ref;
     process_t *target;
     struct k_siginfo info;
+    uint32_t irq;
     int32_t given;
     int32_t rc;
 
@@ -6463,7 +6354,9 @@ long sys_pidfd_send_signal(isr_params_t *params)
         (target != current_proc || flags == PIDFD_SIGNAL_PROCESS_GROUP)) {
         rc = -EPERM;
     } else if (flags == PIDFD_SIGNAL_PROCESS_GROUP) {
-        rc = kill_group((int)ref.pid, signo, uinfo ? &info : NULL, ref.tg->serial);
+        irq = tasklist_read_lock();
+        rc = kill_group(ref.pid, signo, uinfo ? &info : NULL, ref.tg->serial);
+        tasklist_read_unlock(irq);
     } else if (!target) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
@@ -6490,16 +6383,14 @@ out:
  * rt_tgsigqueueinfo takes tgid, tid, signal and the siginfo, posted to the
  * thread alone, as tgkill posts. The checks run in the order of Linux
  * 6.12's rt_tgsigqueueinfo: the siginfo is copied first, read as one of the
- * call's signal, valid or not (-EFAULT, -E2BIG); then -EINVAL for a tgid or
- * tid not above zero; -EPERM for a code that only the kernel or tkill gives
- * (`queued_reserved`) unless tid is the calling thread's, before the thread
- * is looked for, as do_rt_tgsigqueueinfo has them; -ESRCH for no such
- * thread of that process; and only then -EINVAL for a signal out of range
- * and -EPERM from the permission, as do_send_specific's
- * check_kill_permission tests them. A thread that has ended but keeps its
- * id (`proc_tid_gone`), an unreaped process's leader among them, is checked
- * and discards the signal. It runs as kill does, without the big lock in
- * the first namespaces.
+ * call's signal, valid or not (-EFAULT, -E2BIG); then -EINVAL for a tgid or tid
+ * not above zero; -EPERM for a code that only the kernel or tkill gives
+ * (`queued_reserved`) unless tid is the calling thread's, before the thread is
+ * looked for, as do_rt_tgsigqueueinfo has them; -ESRCH for no such thread of
+ * that process; and only then -EINVAL for a signal out of range and -EPERM from
+ * the permission, as do_send_specific's check_kill_permission tests them. A
+ * thread that has ended but keeps its id (`proc_tid_gone`), an unreaped
+ * process's leader among them, is checked and discards the signal.
  */
 long sys_rt_tgsigqueueinfo(isr_params_t *params)
 {
@@ -6509,7 +6400,6 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
     process_t *t;
     struct k_siginfo info;
     int32_t rc;
-    int taken, locked;
 
     rc = siginfo_from_caller(SC_ARG(params, 3), signo, NULL, &info);
     if (rc != 0) {
@@ -6518,12 +6408,10 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
     if (tgid <= 0 || tid <= 0) {
         return -EINVAL;
     }
-    taken = ids_lock(0);
     if (queued_reserved(&info) && !named_self(tid)) {
-        ids_unlock(taken);
         return -EPERM;
     }
-    t = sig_target_get(tid, &locked);
+    t = sig_target(tid);
     if (proc_tid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
@@ -6533,8 +6421,7 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
     } else if (signo != 0) {
         signal_post_thread(t, signo, &info);
     }
-    sig_target_put(t, locked);
-    ids_unlock(taken);
+    proc_ref_put(t);
     return rc;
 }
 
@@ -7734,13 +7621,13 @@ long sys_signalfd4(isr_params_t *params)
 }
 
 /**
- * The calling process's PID (getpid(2)), which is its thread group's id, in
- * its PID namespace (`pid_seen`), as every id these calls give and take is.
- * getpid and gettid take no lock (`pid_seen_of`): the leader's record lasts
- * until its process is reaped, and an exec that puts the caller in its place
- * is the caller's own, made when the other threads have ended
- * (`exec_take_leader`). getppid and getpgrp name another process and take
- * the big lock below the first namespaces (`pid_seen_free`).
+ * The calling process's PID (getpid(2)), which is its thread group's id, in its
+ * PID namespace (`pid_seen`), as every id these calls give and take is. getpid
+ * and gettid take no lock (`pid_seen_of`): the leader's record lasts until its
+ * process is reaped, and an exec that puts the caller in its place is the
+ * caller's own, made when the other threads have ended (`exec_take_leader`).
+ * getppid and getpgrp name another process, which may go meanwhile
+ * (`pid_seen_now`).
  */
 long sys_getpid(isr_params_t *params)
 {
@@ -7824,12 +7711,13 @@ long sys_setsid(isr_params_t *params)
     return (int32_t)pid_seen(current_proc->tgid);
 }
 
-/** Move the process of `target`, NULL for none, to the process group
- * `pgid`, 0 for one of its own, for the caller: what `sys_setpgid` returns.
- * The caller holds the list lock to write. */
-static int32_t setpgid_locked(process_t *target, uint32_t pgid)
+/** Move the process of `target`, NULL for none, to the process group the
+ * caller names `named`, 0 for one of its own: what `sys_setpgid` returns. The
+ * caller holds the list lock to write. */
+static int32_t setpgid_locked(process_t *target, uint32_t named)
 {
     uint64_t serial;
+    uint32_t pgid;
 
     if (!target || target->state == PROC_UNUSED || target->tg->live == 0) {
         return -ESRCH;
@@ -7848,8 +7736,9 @@ static int32_t setpgid_locked(process_t *target, uint32_t pgid)
     if (target->sid == target->tgid) {
         return -EPERM;
     }
+    pgid = named == 0 ? target->tgid : pid_named_locked(named);
     if (pgid == 0) {
-        pgid = target->tgid;
+        return -EPERM;
     }
     serial = pgid == target->tgid ? target->tg->serial : pgrp_serial_in_session(pgid, target->sid);
     if (serial == 0) {
@@ -7888,12 +7777,6 @@ long sys_setpgid(isr_params_t *params)
     if (pgid < 0) {
         return -EINVAL;
     }
-    if (pgid != 0) {
-        pgid = (int)pid_named((uint32_t)pgid);
-        if (pgid == 0) {
-            return -EPERM;
-        }
-    }
     flags = tasklist_write_lock();
     rc = setpgid_locked(pid == 0 ? current_proc : proc_named((uint32_t)pid), (uint32_t)pgid);
     tasklist_write_unlock(flags);
@@ -7911,7 +7794,10 @@ static int32_t pgrp_of(int pid, int session)
     rcu_read_lock();
     p = pid == 0 ? current_proc : proc_named((uint32_t)pid);
     if (p) {
-        id = (int32_t)pid_seen(session ? p->sid : p->pgid);
+        id = (int32_t)pid_seen_now(session ? &p->sid : &p->pgid);
+        if (id == 0 && p->state == PROC_UNUSED) {
+            id = -ESRCH; /* reaped meanwhile, its group's number with it */
+        }
     }
     rcu_read_unlock();
     return id;
@@ -7923,16 +7809,7 @@ static int32_t pgrp_of(int pid, int session)
  */
 long sys_getpgid(isr_params_t *params)
 {
-    int pid = (int)SC_ARG(params, 0), taken;
-    long r;
-
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    taken = ids_lock(pid != 0);
-    r = pgrp_of(pid, 0);
-    ids_unlock(taken);
-    return r;
+    return current_proc ? pgrp_of((int)SC_ARG(params, 0), 0) : -ESRCH;
 }
 
 /** The caller's process-group id (getpgrp(2), the no-arg form). */
@@ -7943,7 +7820,7 @@ long sys_getpgrp(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    return (int32_t)pid_seen_free(&current_proc->pgid);
+    return (int32_t)pid_seen_now(&current_proc->pgid);
 }
 
 /**
@@ -7952,22 +7829,13 @@ long sys_getpgrp(isr_params_t *params)
  */
 long sys_getsid(isr_params_t *params)
 {
-    int pid = (int)SC_ARG(params, 0), taken;
-    long r;
-
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    taken = ids_lock(pid != 0);
-    r = pgrp_of(pid, 1);
-    ids_unlock(taken);
-    return r;
+    return current_proc ? pgrp_of((int)SC_ARG(params, 0), 1) : -ESRCH;
 }
 
 /** The parent's PID (getppid(2)). The parent's exit moves the caller to a
- * new parent under the list lock, and a call beside it reads the old PID or
- * the new one, as Linux's reads `real_parent` under RCU alone; below the
- * first PID namespace one already freed is read again (`pid_seen_free`). */
+ * new parent under the list lock, and a call beside it reads the old PID or the
+ * new one, as Linux's reads `real_parent` under RCU alone; below the first PID
+ * namespace one already freed is read again (`pid_seen_now`). */
 long sys_getppid(isr_params_t *params)
 {
     (void)params;
@@ -7975,7 +7843,7 @@ long sys_getppid(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    return (int32_t)pid_seen_free(&current_proc->parent_pid);
+    return (int32_t)pid_seen_now(&current_proc->parent_pid);
 }
 
 /**
@@ -12270,29 +12138,21 @@ static long securebits_set(uint32_t bits)
 
 /**
  * prctl's PR_SET_THP_DISABLE: set the address space's `thp_disable` to `on`
- * under the regions' lock held to write, taken without the big lock, as the
- * regions' lock comes first, and ended by SIGKILL, as Linux's
+ * under the regions' lock held to write, whose wait SIGKILL ends, as Linux's
  * `mmap_write_lock_killable`, so that no fault or collapse maps a huge page
- * across the change. 0, or -EINTR, which restarts nothing, when SIGKILL
- * ended the wait.
+ * across the change. 0, or -EINTR, which restarts nothing, when SIGKILL ended
+ * the wait.
  */
 static long prctl_thp_disable(int on)
 {
-    uint32_t flags = kirq_save();
-    int depth = bkl_drop();
-    long rc;
+    long rc = mmap_write_lock_killable(current_proc->mm);
 
-    kirq_restore(flags);
-    rc = mmap_write_lock_killable(current_proc->mm);
     if (rc == 0) {
         current_proc->mm->thp_disable = on;
         mmap_unlock(current_proc->mm);
     } else {
         current_proc->restart_kind = RESTART_NONE;
     }
-    flags = kirq_save();
-    bkl_take(depth);
-    kirq_restore(flags);
     return rc;
 }
 
@@ -12406,13 +12266,12 @@ static long prctl_bset(unsigned long option, unsigned long cap)
  * returns SECBIT_KEEP_CAPS, 0 or 1, and PR_SET_KEEPCAPS sets it
  * (`prctl_keepcaps`).
  *
- * PR_SET_THP_DISABLE, with the last three arguments 0, turns transparent
- * huge pages off in the address space when the second argument is not 0
- * and back on when it is, under the regions' lock held to write and
- * without the big lock, as Linux sets it, so that no fault or collapse
- * under way maps a huge page after it returns, -EINTR when SIGKILL ends the
- * wait for that lock; PR_GET_THP_DISABLE, with every argument 0, returns
- * the setting, 0 or 1 (mm.h, `thp_disable`).
+ * PR_SET_THP_DISABLE, with the last three arguments 0, turns transparent huge
+ * pages off in the address space when the second argument is not 0 and back on
+ * when it is, under the regions' lock held to write, as Linux sets it, so that
+ * no fault or collapse under way maps a huge page after it returns, -EINTR when
+ * SIGKILL ends the wait for that lock; PR_GET_THP_DISABLE, with every argument
+ * 0, returns the setting, 0 or 1 (mm.h, `thp_disable`).
  *
  * PR_SET_TIMERSLACK sets the thread's timer slack to the second argument in
  * nanoseconds, or with 0 to its default, the slack it had at fork, and
@@ -12423,7 +12282,10 @@ static long prctl_bset(unsigned long option, unsigned long cap)
  * past 64, a dumpable value other than 0 and 1, or arguments not as above;
  * -EFAULT for a pointer that cannot be read or written.
  *
- * The caller holds the big lock for an option `prctl_big` names.
+ * An option reads or stores a word or the name of the calling thread, its
+ * process or its address space, which other threads read as Linux's do, or
+ * replaces the thread's own credentials. The caller holds the big lock for
+ * PR_SET_SECCOMP.
  */
 static long prctl_do(isr_params_t *params)
 {
@@ -12525,36 +12387,13 @@ static long prctl_do(isr_params_t *params)
     }
 }
 
-/** Whether the prctl option `option` needs the big lock: those that change
- * the credentials, the seccomp state, the process's or its address space's,
- * and the timer slack, two words on i686 that /proc reads. The rest read or
- * store a word or the name of the calling thread, which other threads read
- * as Linux's do, the signal of a parent's end under the list lock, or are no
- * option at all. */
-static int prctl_big(unsigned long option)
-{
-    switch (option) {
-    case PR_SET_CHILD_SUBREAPER:
-    case PR_SET_DUMPABLE:
-    case PR_SET_SECCOMP:
-    case PR_CAPBSET_DROP:
-    case PR_CAP_AMBIENT:
-    case PR_SET_SECUREBITS:
-    case PR_SET_KEEPCAPS:
-    case PR_SET_THP_DISABLE:
-    case PR_SET_TIMERSLACK:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
 /** prctl(2), whose options `prctl_do` carries out: a thread that names
- * itself or its memory (PR_SET_NAME, PR_SET_VMA, which is -EINVAL here), as
- * a browser's do at each start, waits for no other processor's call. */
+ * itself or its memory (PR_SET_NAME, PR_SET_VMA, which is -EINVAL here), as a
+ * browser's do at each start, waits for no other processor's call. A filter's
+ * making holds the big lock, as seccomp(2)'s does. */
 long sys_prctl(isr_params_t *params)
 {
-    int big = prctl_big(SC_ARG(params, 0));
+    int big = SC_ARG(params, 0) == PR_SET_SECCOMP;
     long rc;
 
     if (big) {
