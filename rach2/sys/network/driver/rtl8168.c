@@ -164,8 +164,9 @@ static const char *r8168_err = "no RTL8168 present";
 /* Set once the start has finished; transmit, the service routine and the
  * tally commands do nothing without it. */
 static int r8168_up;
-/* Serializes runtime ring and interrupt state. `net_lock` precedes this
- * lock when both are needed. No call into the network stack holds it. */
+/* Serializes runtime ring and interrupt state. The bracket and `net_link_lock`
+ * (net.h) precede this lock when both are needed. No call into the network
+ * stack holds it. */
 static struct spinlock r8168_lock = SPINLOCK_INIT_NAMED("rtl8168");
 static uint32_t r8168_generation; /* incremented before stopping a card */
 static volatile int r8168_pending;

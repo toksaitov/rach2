@@ -29,9 +29,10 @@
  *
  * The transport, virtio-pci, and the queues are virtio/'s, reached through
  * virtio.h alone, so the host test runs the driver against a model device.
- * A send, a handler's reap and the timer's poll each run inside a `net_lock`
- * bracket, which is all a handler takes (`irq_lock`), so no queue is reaped by
- * two processors at once and its frames keep their order. The probe, a bind
+ * A handler's reap and the timer's poll each run inside a `net_lock` bracket,
+ * which is all a handler takes (`irq_lock`), and a send with what lies behind
+ * the cards its own (`net_link_enter`), so no queue is reaped by two processors
+ * at once and its frames keep their order. The probe, a bind
  * and a stop run under the big kernel lock, and wait for the handlers in
  * `virtio_teardown`, outside every bracket.
  */

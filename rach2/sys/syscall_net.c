@@ -1134,9 +1134,9 @@ struct dgram_msg {
 /**
  * Copy the buffers of `m`, in order, to a block of the heap, `*out`, after
  * `room` bytes that the caller fills; the caller frees the block. A send makes
- * the copy last, once it has read the address, and before `net_lock`, since a
- * copy may sleep on a page and what the bracket reads must not. Returns 0, or
- * -ENOMEM or -EFAULT with `*out` NULL.
+ * the copy last, once it has read the address, and before the bracket it sends
+ * in, where nothing may sleep, as a copy may on a page. Returns 0, or -ENOMEM
+ * or -EFAULT with `*out` NULL.
  */
 static int32_t msg_copy(const struct dgram_msg *m, uint32_t room, uint8_t **out)
 {
@@ -1732,8 +1732,8 @@ static int32_t send_message(struct socket *sock, const struct kernel_iovec *iov,
  * IP_MTU_DISCOVER, up to the largest IPv4 payload. An AF_INET6 one sends as
  * `raw6_sendto` says, and a packet socket as `packet_sendto` does.
  *
- * Every message is copied into a block of the heap before the send takes
- * `net_lock` (`msg_copy`), and a stream's bytes into its send ring, as much as
+ * Every message is copied into a block of the heap before the send enters its
+ * bracket (`msg_copy`), and a stream's bytes into its send ring, as much as
  * it takes and can be read (`socket_tcp_send`).
  */
 static int32_t do_sendto(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,

@@ -336,9 +336,9 @@ struct ip_tx_context *ip_tx_here(void);
 #define ip_rx_to_host (ip_tx_here()->rx_to_host)
 #define ip6_rx_link   (ip_tx_here()->rx_link)
 
-/** Drop the datagrams on the loopback backlog of the network namespace `ns`,
- * which has ended, so that none reaches a namespace made at its address
- * later. Called in a `net_lock` bracket. */
+/** Drop the datagrams of the network namespace `ns`, which has ended, on every
+ * processor's loopback backlog, so that none reaches a namespace made at its
+ * address later. Called in a `net_lock` bracket. */
 void ip_loop_ns_gone(const struct netns *ns);
 
 /** Free the unfinished datagrams of the network namespace `ns`, which has
@@ -387,8 +387,8 @@ int ip_loop_put_parts(const uint8_t *hdr, uint32_t hlen, const uint8_t *payload,
  */
 int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);
 
-/** Drop the frames on the loopback backlog for `nd`, which is leaving its
- * namespace or the stack. Called in a `net_lock` bracket. */
+/** Drop the frames for `nd`, which is leaving its namespace or the stack, on
+ * every processor's loopback backlog. Called in a `net_lock` bracket. */
 void ip_loop_dev_gone(const struct netdev *nd);
 
 /** Make the processors' backlogs, at boot, from `init_network`. */
@@ -415,7 +415,7 @@ void ip_loop_init(void);
  * thread's return to user mode (WORK_LOOP), the idle wait or the backlog's
  * own timer, which runs at the first tick after a datagram was put on it.
  *
- * Called with interrupts off and outside every `net_lock` bracket, with the
+ * Called with interrupts off and outside every bracket (net.h), with the
  * big lock or without it, since it delivers in brackets of its own. The
  * callers are a timer's function, the idle wait, the return to user mode
  * of a thread that put a datagram on the backlog (`syscall_loop_drain`) and a

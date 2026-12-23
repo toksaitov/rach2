@@ -792,7 +792,8 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
  * reads them. With a unicast route, returns its interface with the route in
  * `*best`; otherwise NULL, with `best->type` the type of the route or rule
  * that ended the lookup, NETDEV_RTN_BLACKHOLE, NETDEV_RTN_UNREACHABLE or
- * NETDEV_RTN_PROHIBIT, or 0 when nothing covers `dst`. Takes net_lock.
+ * NETDEV_RTN_PROHIBIT, or 0 when nothing covers `dst`. Enters a bracket
+ * itself (`net_enter`), and the caller is in one, to use what it returns.
  */
 struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
                                   struct netdev_rt *best);

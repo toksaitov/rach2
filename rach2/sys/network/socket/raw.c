@@ -334,9 +334,10 @@ void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint
     }
 }
 
-/** `ip_rx` runs with interrupts off, so the list and the queues are touched
- * without taking `net_lock`. Only the sockets of the datagram's network
- * namespace, `ip_ns`, take it. An ICMP datagram socket takes only the echo
+/** `ip_rx` is in a bracket, so no socket joins the list or leaves it, and each
+ * queue has its socket's `rx_lock`, since another processor may deliver to the
+ * same socket. Only the sockets of the datagram's network namespace, `ip_ns`,
+ * take it. An ICMP datagram socket takes only the echo
  * replies that carry its identifier and whose ICMP checksum holds, without
  * the IP header, as Linux's icmp_rcv drops a message with a bad checksum
  * before a ping socket sees it; a raw socket takes the datagram whatever
