@@ -1,0 +1,159 @@
+# How ext2 makes, renames and removes names, and the order of its writes
+
+What the driver's changes of names cost at f35a128555 and by which design, read on 23 December 2026 beside Linux 6.18.67: a chapter for each fault of design, in the order of how much rests on it, with what Linux has in its place, what suffers from it, the cure and the proof. [plan.md](plan.md) is the plan for the big lock; chapter 3 is its part on ext2's names. The programs are in `writes/`.
+
+* **The order of writes is a fault of design, and a journal is its cure** (chapter 1). Whether it is built is the owner's decision; nothing of it is begun. At 14:53 of the same day task 6897 advised against a journal, for the sake of Steam's start alone; this page takes the place of that advice.
+* **"Cheaper names" is not one piece of work but the sum of five faults.** Only chapter 4 is a piece of its own that stays right after the cures of the others, and it is done.
+* **Names do not scale.** Four processes that work in directories of their own do together little more than one.
+
+## Where the time goes
+
+Two starts of Steam on the LENOVO without the programs that watch it, by task 6901: 21,700 calls, 706 ms on all processors (Linux 190). Each sample counts for the innermost function that belongs to a class.
+
+| Part | ms | Belongs to |
+|---|---:|---|
+| Writes to the disk, begun and waited for in the call | 116 | chapter 1 |
+| Orders between blocks, kept in memory | 60 | chapter 1 |
+| The cache's buffers: found, held, copied, marked | 90 | chapter 2 |
+| The path as text, and its walk | 132 | #6899, its faults 1 and 2 |
+| `rmdir` asks every process | 64 | #6900, its fault 5 |
+| Search of the directory's block | 90 | chapter 4; partly chapter 2 |
+| The inode, the entry of the call, the rest | 144 | partly chapter 3 |
+| Waits for the big lock; its own counter says 9 and 22 | 10 | chapter 3 |
+
+So the lock is not what makes one start slow.
+
+**What the starts do not show: names do not scale.** `writes/names-scale.c` on each kernel, the same guest, 4 processors, disk in memory, one run each. Each process works in directories of its own, 2,000 names, 1,000 for the directories; all of them list one directory of 42 names. Microseconds a call; the same figure for 1 and 4 means that four processes do four times the work.
+
+| | ours, 1 | ours, 4 | Linux ext2, 1 | 4 | Linux ext4, 1 | 4 |
+|---|---:|---:|---:|---:|---:|---:|
+| create and close | 8.3 | **27** | 4.0 | 3.9 | 4.6 | 20 |
+| `link` | 8.8 | **25** | 1.6 | 2.2 | 3.1 | 3.6 |
+| `mkdir` | 29 | **140** | 6.4 | 5.1 | 6.8 | 12 |
+| `rename` in a directory, a file with two names | **506** | 531 | 2.1 | 2.2 | 4.5 | 4.7 |
+| `unlink` of one of the two | **102** | 95 | 0.5 | 0.5 | 1.4 | 1.7 |
+| `unlink` of the last | **106** | 94 | 0.8 | 1.1 | 2.2 | 2.7 |
+| `rmdir` | **317** | 336 | 1.4 | 2.0 | 3.4 | 4.5 |
+| list one directory | 6.6 | **104** | 0.9 | 1.0 | 3.4 | 3.5 |
+
+* Four processes that create or link do together a little more than one, and four that make directories do less than one. Four that only read one directory do a quarter of what one does.
+* `rename`, `unlink` and `rmdir` wait for the disk in the call, so four gain there.
+* Linux is not free of it either: four creates on its ext4 (20) and four listings of its tmpfs (15 against 1.3). Why was not traced.
+
+`sh writes/names-scale.sh KERNEL PROGRAM [MODULES]` makes the table again in some 10 s; the head of the script says how. It is the measure for each step below and for the tasks of plan.md that touch names: four should cost what one does. The samples of functions named below are of an earlier form of the program, with the profile of kernel time on.
+
+## 1. The order of writes is told by each call, block by block
+
+**Ours.** Each call says which block must be on the disk before which. What is right for one call therefore depends on what all others left in the cache: before an old name goes, `links_commit` (`ext2_dir.c:1710`) writes every directory block with a newer link of the whole volume. Eight sets of rules came about, each after a fault or a wait. The repairs are those since 1 December, sorted by their commit messages:
+
+| Rules | Functions | Lines | Repairs | With a journal |
+|---|---:|---:|---:|---|
+| Orders between blocks, with older images of a block; six for each call | 45 | 1,218 | 3 | go |
+| Classes: data and bitmaps before the inode | 29 | 489 | 2 | one stays: a file's data before the commit |
+| One inode's part of its block | 21 | 490 | 0 | go |
+| Which writes still need a flush | 12 | 275 | 2 | go; the commit flushes |
+| Turns of a bitmap, frees kept back | 13 | 336 | 2 | one stays: a freed block is given out only after the commit |
+| A name's path and the file's other names | 13 | 261 | 5 | go |
+| A file's list for its `fsync` | 9 | 254 | 0 | go; `fsync` commits |
+| Names the disk never had | 9 | 208 | 1 | go |
+| **All,** of 18,028 lines in `bcache.c` and four files of ext2 | **151** | **3,531** | **15** | |
+
+* Of the 76 commits to these files and the flusher since 1 December, 15 repair a state that a power cut could leave, four of them from today. 18 only take waits out again that the order had made. **Four of the 15 repair one of those 18.** So each shortcut costs safety first and lines afterwards.
+* The tests of it are 6,100 lines of power cuts beside the host rows.
+
+**What it cannot give, however well it is written:** a call that is on the disk whole or not at all; an earlier change kept whenever a later one is; and an `fsync` of a new file that also keeps the new directories above it.
+
+**Linux.** One rule: what changes together goes into one transaction, and the commit record goes last (`ext4/namei.c:3257`, `jbd2/commit.c`). No call waits and none knows of another. The rules it needs instead: a call reserves its blocks first (`transaction.c:312`); a freed block waits for the commit (`ext4/mballoc.c:4016`) and is struck from the replay (`jbd2/revoke.c:326`); a full journal is emptied first (`checkpoint.c`).
+
+**What else suffers.** The power cut: most of the 15 could lose or double a name or a block. The next change: whoever adds a call has to know all eight sets. Programs that rename or remove linked files, as Nix and Steam's container do: they wait for the disk in each call, 0.5 ms for a `rename` in the guest, with a disk of memory. BSD went our way with its soft updates and later put a small journal beside them, since recovery after a crash took too long ([McKusick and Roberson](https://rcs.uwaterloo.ca/~ali/cs854-f17/papers/sujournal.pdf); I read only an extract).
+
+**What a user has of a journal.** After a cut the volume is as it was at one moment, at most some 5 s before, and holds all that `fsync` promised. The mount reads the journal and not the volume:
+
+| Mount after a cut, guest, disk in memory | |
+|---|---:|
+| ours, the check of a volume with 202,000 files | 559 ms |
+| ours, the same volume when clean | 2 ms |
+| Linux, 9 MiB of journal replayed | 94 ms |
+
+The check grows with the volume, a replay only with the journal. On the LENOVO's `/data` neither is measured, and its disk is slower than memory.
+
+**Recommendation: yes, a journal, as a milestone of its own, in ext3's form.** `tune2fs -j` adds it to a volume and `^has_journal` takes it away. It is 2,500 to 3,500 lines and 10 to 15 hours of one loop before reader and trial; both are guesses. Three things belong to the decision:
+
+1. **The code shrinks only at the end.** As long as volumes without a journal keep the present order, there are both, and more to test. So the last step takes the old order out, and such volumes are written in the strict way that `sync` mounts have today (`ext2_em_strict`): safe and slow. What that costs a stick is not measured.
+2. **The replay goes first,** into both boot slots and recovery, before any volume gets a journal. Until then a cut would leave a volume that the older kernel refuses.
+3. **What only makes the present order cheaper then falls away,** such as `task/6897-old-names`, 300 lines of a ninth set of rules, which rests unjoined. The price: some 0.3 to 0.4 s of Steam's start stay until the journal is there.
+
+If the answer is no, that branch comes back, and nothing further is done to the order.
+
+## 2. Who only reads locks others out as if they wrote
+
+**Ours.**
+* A directory's lock knows one holder (`ext2_node_lock`, `ext2.c:406`). A listing takes it once for each entry (`ext2_readdir`), so 42 times in the call above. A lookup that misses takes it too and, by the code, waits there while a `rename` in that directory waits for the disk.
+* A block of the cache has one holder, also to be read (`bcache.c:3523`). For a block that is being written there is an exception by a copy (`:3338`), made on 22 December after a program's start had waited up to 2 s for it.
+* All marks and writes of all disks go through one mutex (`wb_lock`, `:89`), all searches of the cache through one spinlock with interrupts off (`:71`). In the run above, 121 of 258 samples of `rmdir` and 24 of 114 of `mkdir` spin for the mutex, and 193 of 219 of the listing are in the directory's lock.
+
+**Linux.** A directory's `i_rwsem` is shared for a lookup and a listing, taken once for the whole call (`readdir.c:101`, `namei.c:1832`). A block is held by a count; only a change locks it, for its own length (`ext2/dir.c:189`, `505`).
+
+**What else suffers.** Everything that reads one directory at once: a build, a file manager, a game that looks for its files. A copy to a stick and the system's own disk share the mutex.
+
+**Cure.** The directory's lock becomes our own `rwsem` (`proc/mutex.h:73`): shared for a listing and a lookup, alone for a change, one take for each `getdents`. Then a count for the readers of a buffer. The mutex waits for the decision on chapter 1, since a journal rewrites that side of the cache.
+
+## 3. A change of a name asks the big lock who has the inode
+
+Since milestone 84 ext2's own work on names runs under Linux's locks and no big lock (`names_begin`, `ext2.c:4215`). What is left is the table of inodes, and the calls around it. This is the part for 94-4 of plan.md.
+
+| Call | Linux holds, outermost first (`fs/namei.c`) | Ours |
+|---|---|---|
+| all | a writer's count of the mount, for each processor (`4222`, `4594`, `4723`, `5309`) | ext2's own count of writers, a spinlock |
+| `create`, `mkdir`, `symlink` | the directory (`4229`; an open `3891`) | the same |
+| `link` | the directory, then the file (`4935`) | the same |
+| `unlink`, `rmdir` | the directory (`4727`, `4598`), then what goes (`4665`, `4540`) | the same |
+| `rename` | for two directories the volume's rename mutex (`3364`), both, an ancestor first (`3330-3346`), then the files (`5182-5188`) | the same |
+| a new inode | the group's spinlock for the bit (`ext2/ialloc.c:486`), then its place in the table under `inode_hash_lock` (`567`) | the group's sleeping lock; **the big lock for the whole of it** (`inode_new`, `ext2_dir.c:2545`) |
+| the inode a name leads to | none: the name holds it | **the big lock** (`ext2_node_for`, `ext2.c:1546`) |
+| the last name or hold goes | `i_lock` and a mark that it is being freed (`inode.c:1886`), after the directory is unlocked (`namei.c:4747`) | **the big lock** (`child_unlinked`, `ext2_dir.c:2641`; `ext2_put`, `ext2.c:1692`) |
+| the way back to the caller | none | **the big lock taken again** (`names_end`, `ext2.c:4232`), since the VFS forgets the name and lets the parent go under it |
+
+**In the big lock's place ours needs:**
+1. A lock for the table, and in each inode a small lock for its count and its state. The states are there already (`N_LOADING`, `N_LIVE`, `N_DYING`). "I am the last holder" must be decided under the lock that gives out new holds. This is 94-2.
+2. A new inode's number must be free in the table as well as in the bitmap: a caller that meets the old one waits for its end, as `insert_inode_locked` does.
+3. The last hold given back after the directories are unlocked. Then the list of inodes left for later (`em->reap`) is no longer needed by these calls.
+4. From #6899: the parent, the name and the mount held by a count after the walk. Then the entry of these calls takes no big lock either.
+
+The order: rename mutex, directories, file, batch, group, buffer, then the table's lock, then the inode's.
+
+**What else suffers.** Creating and linking by several programs at once: in the run above, 24 of 49 samples of create and 29 of 52 of `link` are at the takes of this lock, and 16 of 114 of `mkdir`. (Code with interrupts off is sampled where they come on again, so these are read by that place.)
+
+## 4. What one step has found, the next one searches again
+
+To make a name the directory is searched three times: by the VFS, by ext2 for the same name, and for room (`link_add`, `ext2_dir.c:3134`). Linux searches twice, and its second search finds a double and the room at once (`ext2/dir.c:486`).
+
+**Done** in b872f93db on `later/names-made`: ext2's two searches are one. From the same image, 4,000 random steps leave the same image as before, byte by byte, with the same 4,483 writes and 7 flushes. In the table above a create with one process falls from 8.3 to 7.2 us and a `link` from 8.8 to 7.1; with four processes nothing changes, since they wait for chapter 3. The gain is in directories of one block. In larger ones the summaries of the blocks had already spared the search for the name.
+
+The path that goes from a descriptor to text and back is #6899's.
+
+## The steps
+
+| Step | What | Waits for |
+|---|---|---|
+| A | A directory's lock with readers, one take for each listing (chapter 2) | #6899's word, whose lookups that miss need this lock too |
+| B | One search for a double and for room (chapter 4) | done |
+| C | ext2's names without the big lock (chapter 3), as 94-4 of plan.md | 94-2, and #6899's walk |
+| D | A count for a buffer's readers (chapter 2) | |
+| E | The journal: replay alone; transactions; `fsync` as a commit; the installer; the old order out (chapter 1) | the owner's decision |
+
+A to D change no write, no flush and no order.
+
+| Danger | Step | Proof, minutes, in guests |
+|---|---|---|
+| A search meets a half-written entry, or a second writer comes in | A | make, rename and remove in one directory beside listings and lookups; every name that stays is listed once |
+| A lock taken twice by its holder: today's allows it, a shared one does not | A | the lock checker's kernel; each such place listed first |
+| An inode freed while another finds it, or one number in use twice | C | `unlink` of the last name beside `open` and `link` of it; freed records filled with a pattern |
+| Written otherwise than today | A to D | the image, the writes and the flushes of one set-up before and after; the case `runtime` once |
+
+## Not known
+
+* What a volume without a journal costs once the old order is out, on a stick above all.
+* How long the check of the LENOVO's `/data` takes after a cut, and what a replay there would.
+* The repairs in the table of chapter 1 are sorted by their commit messages; none was read again for it.
+* Every figure is of one run. Linux ran without its guards against processor faults (`mitigations=off`). Nothing of this ran on the LENOVO but the starts of Steam.
