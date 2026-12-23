@@ -24,6 +24,7 @@
 #include "../timer.h"
 #include "../rtc.h"
 #include "../udelay.h"
+#include "../block/usbdisk.h"
 #include "core.h"
 #include "hcd.h"
 #include "msc.h"
@@ -400,6 +401,35 @@ static uint32_t thread_grace(void)
 #endif
 }
 
+int usb_thread_runs(void)
+{
+#ifndef RACH2_HOSTTEST
+    return usb_thread != NULL && sched_is_enabled();
+#else
+    return 0;
+#endif
+}
+
+/** Ask the USB thread for a pass when a stick waits for its farewell, which
+ * the tick that found it gone may not make (`usbdisk_farewell`). */
+static void ask_farewell(void)
+{
+#ifndef RACH2_HOSTTEST
+    uint32_t flags;
+
+    if (!usb_thread || !usbdisk_leaving()) {
+        return;
+    }
+    flags = spin_lock_irqsave(&usb_lock);
+    if (!usb_work) {
+        work_entry = timer_now_us();
+    }
+    usb_work = 1;
+    spin_unlock_irqrestore(&usb_lock, flags);
+    wq_wake_all(&usb_wq);
+#endif
+}
+
 /**
  * The timer's pump: advance every controller's clock, drain its event ring
  * and step the devices, under the big lock, which the boot processor's tick
@@ -464,6 +494,7 @@ static int usb_pump(void)
         pump_saw_pending = noted || interrupt_pending();
     }
     usb_core_step(usb_passed(&core_clock));
+    ask_farewell();
     if (taken > 0 && !pump_saw_pending) {
         pump_saw_pending = interrupt_pending();
     }
@@ -627,6 +658,21 @@ static void usb_serve(uint32_t entry)
     bkl_exit();
 }
 
+/** Make the farewell to the sticks the step found gone, with interrupts on,
+ * since it may sleep, and return with them off as `usb_serve` does. While it
+ * sleeps, the timer's pump serves the controllers. */
+static void usb_farewell(void)
+{
+    if (!usbdisk_waiting) {
+        return;
+    }
+    arch_irq_enable();
+    bkl_enter();
+    usbdisk_farewell();
+    bkl_exit();
+    arch_irq_disable();
+}
+
 /**
  * The USB thread, kusbd: sleep until an interrupt leaves work, then take it
  * and make a pass (`usb_serve`), as Linux completes a host controller's
@@ -637,8 +683,9 @@ static void usb_serve(uint32_t entry)
  * after each pass (`sched_service_point`).
  *
  * From a pass's drain to the switch of its sleep interrupts stay off
- * (`usb_serve`); the wait files the thread and switches with them off, and
- * they go on again when it returns.
+ * (`usb_serve`), but for a farewell to a stick (`usb_farewell`); the wait
+ * files the thread and switches with them off, and they go on again when it
+ * returns.
  */
 static void usb_thread_main(void)
 {
@@ -654,6 +701,7 @@ static void usb_thread_main(void)
         usb_work = 0;
         spin_unlock_irqrestore(&usb_lock, flags);
         usb_serve(entry);
+        usb_farewell();
         sched_service_point();
     }
 }
