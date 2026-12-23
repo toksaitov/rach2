@@ -21,6 +21,18 @@ void osl_set_root(uint64_t rsdp);
  */
 void osl_drain(void);
 
+/**
+ * Let go of the big lock before a driver waits for a device by reading its
+ * status, and return the depth for `osl_poll_end`: 0, with the lock kept,
+ * where the caller may not sleep, as at boot. What the driver waits on is
+ * kept by a semaphore of the driver's own. The wait is a sleep to the
+ * caller: whatever only the big lock guards may have changed at its end.
+ */
+int osl_poll_begin(void);
+
+/** Take the big lock again at the depth `osl_poll_begin` returned. */
+void osl_poll_end(int depth);
+
 /*
  * A work for ACPICA's thread that is queued once however often it is asked
  * before it runs, and is never refused, as Linux's work_struct on its
