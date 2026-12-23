@@ -544,9 +544,11 @@ static void shutdown_rows(void)
     tcp.tcb = NULL;
     tcp.shutdown = 0;
     tcp.so_error = ECONNRESET;
+    socket_lock(&tcp);
     CHECK(socket_tcp_send(&tcp, bytes, sizeof(bytes), 0) == -ECONNRESET,
           "a send after a shutdown in SYN_SENT gives the recorded ECONNRESET");
     CHECK(socket_tcp_send(&tcp, bytes, sizeof(bytes), 0) == -EPIPE, "and then EPIPE");
+    socket_unlock(&tcp);
 
     k_memset(&tcp, 0, sizeof(tcp));
     tcp.type = SOCK_STREAM;

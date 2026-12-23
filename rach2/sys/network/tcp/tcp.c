@@ -3724,14 +3724,13 @@ int tcp_listen(struct socket *sock, uint16_t port)
     if (!tcb) {
         return -ENOBUFS;
     }
+    held = net_enter(); /* for the random key, and the namespace, which may end */
     tcb->family = sock->family;
     tcb->ns = sock->ns;
     tcb->mark = sock->mark;
     tcb->local_ip = sock->local_ip;
     tcb->ifindex = sock->bound_device;
     tcb_own(tcb, sock);
-
-    held = net_enter(); /* for the random key */
     flags = spin_lock_irqsave(&tcp_table_lock);
     tcp_isn_key();
     if (port == 0) {

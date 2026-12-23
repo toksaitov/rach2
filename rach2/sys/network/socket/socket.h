@@ -874,19 +874,18 @@ void socket_tcp_connected(struct socket *sock);
 void socket_tcp_writable(struct socket *sock);
 /**
  * Queue the `len` bytes at `buf` on the stream, waiting for room in the send
- * ring as long as none is free, and for a connection still in its handshake
- * to be established, each as long as SO_SNDTIMEO allows from the call's
- * start, and return the count queued, never 0 for a nonzero `len`. Returns
- * SOCK_EAGAIN instead of waiting when `nonblock` is set or when the time ran
- * out, -EINTR on a signal, the error recorded for a connection that has one, or
- * for a socket a shutdown in SYN_SENT left with none, and -EPIPE for one
- * past its handshake and no longer in a sending state or shut for sending.
- * `buf` is a user buffer, from which what can be read is sent, or -EFAULT
- * returned when its first byte cannot, as Linux's tcp_sendmsg does. The
- * caller does not have the socket: this takes it for the call but for the
+ * ring as long as none is free, and for a connection still in its handshake to
+ * be established, each until `deadline` (`socket_deadline`), and return the
+ * count queued, never 0 for a nonzero `len`. Returns SOCK_EAGAIN instead of
+ * waiting for SOCK_TIMEO_NOW or when the time ran out, -EINTR on a signal, the
+ * error recorded for a connection that has one, or for a socket a shutdown in
+ * SYN_SENT left with none, and -EPIPE for one past its handshake and no longer
+ * in a sending state or shut for sending. `buf` is a user buffer, from which
+ * what can be read is sent, or -EFAULT returned when its first byte cannot, as
+ * Linux's tcp_sendmsg does. The caller has the socket, which is let go for the
  * waits.
  */
-int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int nonblock);
+int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, uint64_t deadline);
 /** Copy in-order stream bytes into the receive ring and wake a reader;
  * returns the count taken, less than `len` when the ring was nearly full, so
  * that the caller advances `rcv_nxt` by only what fit and the peer sends the

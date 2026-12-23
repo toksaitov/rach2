@@ -780,14 +780,14 @@ static int file_rw_unlocked(const fd_entry_t *e);
  * offset, a raw window's own or the description's; whether that offset is
  * unsigned; whether an ops-backed transfer holds the description
  * (`ops_offset_moves`); and whether a read, and a write, runs without the
- * big lock: an object `file_rw_unlocked` admits, a file or directory
- * `file_vfs_unlocked` admits for a read, and a file
- * `file_vfs_writes_unlocked` admits for a write.
+ * big lock: an object `file_rw_unlocked` admits and a stream of the network
+ * (`fd_is_stream`), a file or directory `file_vfs_unlocked` admits for a read,
+ * and a file `file_vfs_writes_unlocked` admits for a write.
  */
 static uint32_t fd_mode_of(fd_entry_t *e)
 {
     uint32_t mode = FD_MODE_SET;
-    int unlocked = file_rw_unlocked(e);
+    int unlocked = file_rw_unlocked(e) || fd_is_stream(e);
 
     if (pio_seekable_of(e)) {
         mode |= FD_MODE_PREAD;
@@ -1710,20 +1710,18 @@ static int32_t write_allowed(const fd_entry_t *entry)
  * and rw_offset_end the end at the description's offset, -EINVAL past
  * 2^63-1, before USER_RW_MAX limits the transfer.
  *
- * It dispatches by backing kind. An object with operations (a pipe, a
- * terminal, a pty, a device) writes through them once `write_ops` has
- * checked that the descriptor was opened for writing, as Linux does. A stream
- * socket's send copies from the user buffer itself and sleeps for room in
- * its ring unless the description is non-blocking, and its EPIPE posts
- * SIGPIPE when `sigpipe` is set (`sock_stream_sent`). A UDP socket sends
- * to the peer it connected to, -EDESTADDRREQ without one, and a datagram
- * past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket sends as
- * `socket_writev` says.
- * A file of a mount or of the KRFFS root is `file_write`'s. The framebuffer
- * has operations of its own (display/fbdev.c), and the console is
- * `console_write`'s.
+ * It dispatches by backing kind. An object with operations (a pipe, a terminal,
+ * a pty, a device) writes through them once `write_ops` has checked that the
+ * descriptor was opened for writing, as Linux does. A stream socket's send
+ * copies from the user buffer itself and sleeps for room in its ring unless the
+ * description is non-blocking, and its EPIPE posts SIGPIPE (`stream_writev`). A
+ * UDP socket sends to the peer it connected to, -EDESTADDRREQ without one, and
+ * a datagram past 65535 bytes is -EMSGSIZE; a raw, packet or netlink socket
+ * sends as `socket_writev` says. A file of a mount or of the KRFFS root is
+ * `file_write`'s. The framebuffer has operations of its own (display/fbdev.c),
+ * and the console is `console_write`'s.
  */
-static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested, int sigpipe)
+static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t requested)
 {
     struct kernel_iovec one;
     uint32_t count;
@@ -1754,11 +1752,10 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
         if (!entry->sock) {
             return -EBADF;
         }
+        one.iov_base = (__force uintptr_t)buf;
+        one.iov_len = count;
         if (entry->sock->type == SOCK_STREAM) {
-            return sock_stream_sent(
-                socket_tcp_send(entry->sock, (const uint8_t __user *)buf, (int)count,
-                                entry->ofd && (entry->ofd->status_flags & OFD_NONBLOCK)),
-                sigpipe);
+            return stream_writev(entry, &one, 1, 0);
         }
         if (entry->sock->type == SOCK_DGRAM &&
             (entry->sock->family == AF_INET || entry->sock->family == AF_INET6)) {
@@ -1774,8 +1771,6 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
             return dgram_send(entry->sock, entry->sock->remote_ip, entry->sock->remote_port,
                               (const uint8_t __force *)buf, (uint16_t)count);
         }
-        one.iov_base = (__force uintptr_t)buf;
-        one.iov_len = count;
         return socket_writev(entry, &one, 1);
     }
 
@@ -1791,29 +1786,25 @@ static int32_t write_entry(fd_entry_t *entry, const char __user *buf, size_t req
 }
 
 /** `write_entry` for descriptor `fd`, which it looks up. */
-static int32_t write_fd(int fd, const char __user *buf, size_t requested, int sigpipe)
+static int32_t write_fd(int fd, const char __user *buf, size_t requested)
 {
-    return write_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested,
-                       sigpipe);
+    return write_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested);
 }
 
 /**
- * Whether descriptor `fd` takes a write, asked without writing, for a
- * writev(2) of no bytes, which Linux answers with 0 once the file is known
- * to be open for writing and to have a write (`vfs_writev`), never calling
- * the write itself: /dev/full and an unconnected datagram socket return 0
- * there. Returns 0, or -EBADF for a descriptor that is not open, is an
- * O_PATH one, is not open for writing, or is of a kind with no write, and
- * -EINVAL for one open for writing whose object has no write method, as an
- * epoll set has none, which Linux tests after the mode (FMODE_CAN_WRITE):
- * the refusals `write_fd` gives before it writes.
+ * Whether descriptor `entry`, NULL for one that is not open, takes a write,
+ * asked without writing, for a writev(2) of no bytes, which Linux answers with
+ * 0 once the file is known to be open for writing and to have a write
+ * (`vfs_writev`), never calling the write itself: /dev/full and an unconnected
+ * datagram socket return 0 there. Returns 0, or -EBADF for a descriptor that is
+ * not open, is an O_PATH one, is not open for writing, or is of a kind with no
+ * write, and -EINVAL for one open for writing whose object has no write method,
+ * as an epoll set has none, which Linux tests after the mode (FMODE_CAN_WRITE):
+ * the refusals `write_entry` gives before it writes.
  */
-static int32_t write_check(int fd)
+static int32_t write_check(const fd_entry_t *entry)
 {
-    if (!current_proc) {
-        return -ESRCH;
-    }
-    return write_allowed(fd_get(current_proc->fds, fd));
+    return current_proc ? write_allowed(entry) : -ESRCH;
 }
 
 static int size_guarded(struct vfs_mount *mnt, void *node);
@@ -1934,7 +1925,7 @@ long sys_write(isr_params_t *params)
 {
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
     int big = rw_call_lock(e, FD_MODE_WRITE_FREE);
-    long rc = write_entry(e, (const char __user *)SC_ARG(params, 1), SC_ARG(params, 2), 1);
+    long rc = write_entry(e, (const char __user *)SC_ARG(params, 1), SC_ARG(params, 2));
 
     file_ops_unlock(big);
     return rc;
@@ -2048,7 +2039,7 @@ static int32_t iov_seal_grow(const struct open_file *ofd, uint64_t pos, uint32_t
 
 /**
  * Write the `iovcnt` elements of the vector at `iov_user`, which
- * `iov_import` checked, to `fd`, one at a time by `write_fd`, and return
+ * `iov_import` checked, to `entry`, one at a time by `write_entry`, and return
  * the bytes written. A short write ends the call, as writev does. A fault
  * or a failed write ends the call too: with the error when nothing was
  * written yet, and otherwise with the bytes before it, as a short write
@@ -2056,7 +2047,7 @@ static int32_t iov_seal_grow(const struct open_file *ofd, uint64_t pos, uint32_t
  * again. No more than `cap` bytes are written, the total `iov_import` gave
  * or less, which ends the call as a short write does.
  */
-static int32_t writev_elements(int fd, uintptr_t iov_user, int iovcnt, uint32_t cap)
+static int32_t writev_elements(fd_entry_t *entry, uintptr_t iov_user, int iovcnt, uint32_t cap)
 {
     struct kernel_iovec iov;
     int32_t total = 0;
@@ -2076,7 +2067,7 @@ static int32_t writev_elements(int fd, uintptr_t iov_user, int iovcnt, uint32_t 
         if (!user_access_ok(iov.iov_base, len)) {
             return (total > 0) ? total : -EFAULT;
         }
-        r = write_fd(fd, (const char __user *)iov.iov_base, len, total == 0);
+        r = write_entry(entry, (const char __user *)iov.iov_base, len);
         if (r < 0) {
             return (total > 0) ? total : r;
         }
@@ -2158,15 +2149,15 @@ static long iov_file_read(fd_entry_t *entry, uintptr_t addr, int count, long lon
 static uint32_t iov_prefix(struct kernel_iovec *iov, int count, int into);
 
 /** Import the vector once and write it whole to a terminal, the console
- * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write
- * lock, to a pty master, under the pair's lock (`pty_master_writev`), or
- * to a pipe end as one write
- * (`pipe_writev`), a Unix socket as one send (`unix_writev`), another
- * socket that is no stream as one message (`socket_writev`), a tap as
- * one frame (`tap_writev`), /dev/kmsg as one record (`kmsg_writev`), or
- * /dev/fuse as one reply (`fuse_device_writev`).
- * `entry` is held and open for writing, and `count` is in
- * range. Return the bytes written or an import, allocation or write error. */
+ * (`console_writev`) or a pty slave (`pty_slave_writev`), under its write lock,
+ * to a pty master, under the pair's lock (`pty_master_writev`), or to a pipe
+ * end as one write (`pipe_writev`), a Unix socket as one send (`unix_writev`),
+ * a stream of the network in one hold of it (`stream_writev`), another socket
+ * as one message (`socket_writev`), a tap as one frame (`tap_writev`),
+ * /dev/kmsg as one record (`kmsg_writev`), or /dev/fuse as one reply
+ * (`fuse_device_writev`). `entry` is held and open for writing, and `count` is
+ * in range. Return the bytes written or an import, allocation or write
+ * error. */
 static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
 {
     struct kernel_iovec local[8], *iov = local;
@@ -2184,7 +2175,9 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
     } else if (rc > 0 && fuse_device_is(entry)) {
         rc = fuse_device_writev(entry, iov, count, (uint32_t)rc);
     } else if (rc > 0) {
-        if (entry->type == FD_TYPE_SOCKET) {
+        if (fd_is_stream(entry)) {
+            rc = stream_writev(entry, iov, (uint32_t)count, 0);
+        } else if (entry->type == FD_TYPE_SOCKET) {
             rc = socket_writev(entry, iov, count);
         } else if (entry->type == FD_TYPE_CONSOLE) {
             rc = console_writev(entry, iov, count);
@@ -2207,50 +2200,46 @@ static long writev_whole(fd_entry_t *entry, uintptr_t addr, int count)
 }
 
 /**
- * writev(2) takes fd, the vector and its count. A file of a mount is written
- * under its description's lock, held across the vector and the check of the
- * vector's end at the offset, as Linux holds f_pos_lock, and a vector that
- * would grow a sealed tmpfs file is cut to the whole 2 MiB chunks before its
- * end (`iov_file_write`). A terminal, the console or a pty slave, and a
- * pty master import the vector once and hold their write lock across it,
- * as Linux's tty_write holds atomic_write_lock over its iterator, and a
- * pipe end takes it as one write, as Linux's `pipe_write` takes it;
- * /dev/kmsg makes one record of it; a Unix socket, and any other that is no
- * stream, sends the vector as one send, as Linux's sock_write_iter does, and
+ * writev(2) takes the descriptor `entry`, NULL for one that is not open, the
+ * vector and its count. A file of a mount is written under its description's
+ * lock, held across the vector and the check of the vector's end at the offset,
+ * as Linux holds f_pos_lock, and a vector that would grow a sealed tmpfs file
+ * is cut to the whole 2 MiB chunks before its end (`iov_file_write`). A
+ * terminal, the console or a pty slave, and a pty master import the vector once
+ * and hold their write lock across it, as Linux's tty_write holds
+ * atomic_write_lock over its iterator, and a pipe end takes it as one write, as
+ * Linux's `pipe_write` takes it; /dev/kmsg makes one record of it; a socket of
+ * any kind sends the vector as one send, as Linux's sock_write_iter does, and
  * /dev/fuse takes it as one reply, as Linux's fuse_dev_write does
  * (`writev_whole`). Otherwise elements are written in order
- * (`writev_elements`). The vector is checked whole first
- * (`iov_import`), and its total cut at MAX_RW_COUNT. The descriptor is
- * checked before the count and the vector, as Linux tests FMODE_WRITE
- * first, and a vector of no bytes then returns 0 without a write
- * (`write_check`). Returns the bytes written, or a negative errno: -EBADF
- * or -EINVAL for a descriptor `write_check` refuses, -EINVAL for a count
- * below 0 or past IOV_MAX_LOCAL, a negative length or a total whose end at
- * the description's offset passes 2^63-1 (`rw_offset_end`), -EFAULT for a
- * vector or a range outside user space, -EPERM for a vector of which the
- * seal lets no byte in, or a transfer error when no byte was written. A
- * buffer fault after a positive transfer returns the bytes written before
- * the fault.
+ * (`writev_elements`). The vector is checked whole first (`iov_import`), and
+ * its total cut at MAX_RW_COUNT. The descriptor is checked before the count and
+ * the vector, as Linux tests FMODE_WRITE first, and a vector of no bytes then
+ * returns 0 without a write (`write_check`). Returns the bytes written, or a
+ * negative errno: -EBADF or -EINVAL for a descriptor `write_check` refuses,
+ * -EINVAL for a count below 0 or past IOV_MAX_LOCAL, a negative length or a
+ * total whose end at the description's offset passes 2^63-1 (`rw_offset_end`),
+ * -EFAULT for a vector or a range outside user space, -EPERM for a vector of
+ * which the seal lets no byte in, or a transfer error when no byte was written.
+ * A buffer fault after a positive transfer returns the bytes written before the
+ * fault.
  */
-static long writev(int fd, uintptr_t iov_user, int iovcnt)
+static long writev(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 {
-    fd_entry_t *entry;
     long wanted;
     int32_t rc;
 
-    rc = write_check(fd);
+    rc = write_check(entry);
     if (rc != 0) {
         return rc;
     }
     if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) {
         return -EINVAL;
     }
-    entry = fd_get(current_proc->fds, fd);
     if (entry && (entry->type == FD_TYPE_PTM || entry->type == FD_TYPE_UNIX || pipe_is(entry) ||
                   tap_is(entry) || fuse_device_is(entry) || entry->type == FD_TYPE_CONSOLE ||
                   pty_slave_tty(entry) || kmsg_is(entry) ||
-                  (entry->type == FD_TYPE_SOCKET && entry->sock && !entry->ops &&
-                   entry->sock->type != SOCK_STREAM))) {
+                  (entry->type == FD_TYPE_SOCKET && entry->sock && !entry->ops))) {
         return writev_whole(entry, iov_user, iovcnt);
     }
     if (iov_mount_file(entry)) {
@@ -2268,22 +2257,21 @@ static long writev(int fd, uintptr_t iov_user, int iovcnt)
     if (block_vec_misaligned(entry, iov_user, iovcnt, -1)) {
         return -EINVAL;
     }
-    return writev_elements(fd, iov_user, iovcnt, (uint32_t)wanted);
+    return writev_elements(entry, iov_user, iovcnt, (uint32_t)wanted);
 }
 
 /**
- * The big lock for readv or writev of descriptor `fd`, held for the call
- * (`fd_get`): none for a pipe end or a Unix socket, whose operations run
- * without it (`file_ops_lock`), or for an end of a pseudo-terminal whose mode
- * has the bit `free`, FD_MODE_READ_FREE or FD_MODE_WRITE_FREE
- * (`rw_call_lock`), as read and write of one do, and taken for every other
- * descriptor, whose vector paths still need it. Returns whether it was
- * taken, for `file_ops_unlock`.
+ * The big lock for readv or writev of the descriptor `e`, held for the call
+ * (`fd_get`): none for a pipe end, a Unix socket (`file_ops_lock`) or a
+ * stream of the network, whose operations run without it, as read and write of
+ * one do, and taken for every other descriptor, whose vector paths still need
+ * it. Returns whether it was taken, for `file_ops_unlock`.
  */
-static int vec_call_lock(int fd, uint32_t free)
+static int vec_call_lock(const fd_entry_t *e)
 {
-    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
-
+    if (fd_is_stream(e)) {
+        return 0;
+    }
     if (e && (pipe_is(e) || e->type == FD_TYPE_UNIX)) {
         return file_ops_lock(e);
     }
@@ -2295,16 +2283,15 @@ static int vec_call_lock(int fd, uint32_t free)
 }
 
 /** writev(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`) or a file whose writes run without it
- * (`file_vfs_writes_unlocked`). */
+ * under the big lock unless `vec_call_lock` leaves it out or it is a file whose
+ * writes run without it (`file_vfs_writes_unlocked`). The descriptor is looked
+ * up once, so that a dup2 by another sharer of the table cannot put a file
+ * that needs the lock in its place after that choice. */
 long sys_writev(isr_params_t *params)
 {
-    int fd = (int)SC_ARG(params, 0);
-    int big = file_vfs_writes_unlocked(current_proc ? fd_get(current_proc->fds, fd) : NULL)
-                  ? 0
-                  : vec_call_lock(fd, FD_MODE_WRITE_FREE);
-    long rc = writev(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
+    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    int big = file_vfs_writes_unlocked(e) ? 0 : vec_call_lock(e);
+    long rc = writev(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
     return rc;
@@ -8297,10 +8284,12 @@ long sys_openat2(isr_params_t *params)
 }
 
 /**
- * A socket's calls and release are the network stack's, which runs under the
- * big lock; a description that names a file, a device node or a synthetic
- * node is released by a file system; and the description lock that guards
- * an offset (`ops_offset_moves`) is a flag the big lock guards.
+ * A stream of the network has a lock of its own for its calls, which ask
+ * `fd_is_stream`, but its release, with that of the other sockets and their
+ * calls, is under the big lock, which a fork and a dup of it rely on for the
+ * count of its descriptors; a description that names a file, a device node or a
+ * synthetic node is released by a file system; and the description lock that
+ * guards an offset (`ops_offset_moves`) is a flag the big lock guards.
  */
 int file_ops_unlocked(const fd_entry_t *e)
 {
@@ -8329,8 +8318,8 @@ int file_poll_unlocked(const fd_entry_t *e)
     if (!e) {
         return 0;
     }
-    if (e->ops && e->ops->poll) {
-        return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
+    if (!e->ops || !e->ops->poll) {
+        return fd_is_stream(e);
     }
     if (e->type == FD_TYPE_SOCKET) {
         return e->sock && e->sock->type == SOCK_STREAM;
@@ -10245,7 +10234,7 @@ static int32_t socket_readv(fd_entry_t *entry, const struct kernel_iovec *iov, i
 }
 
 /** Read up to `count` bytes of the socket of `entry` into the user's `buf`,
- * for `read_fd`: a vector of one (`socket_readv`). */
+ * for `read_entry`: a vector of one (`socket_readv`). */
 static int32_t socket_read(fd_entry_t *entry, char __user *buf, uint32_t count)
 {
     struct kernel_iovec one[1];
@@ -10260,8 +10249,8 @@ static int32_t socket_read(fd_entry_t *entry, char __user *buf, uint32_t count)
 
 /**
  * Read up to `count` bytes of the console into the user's `buf`, for
- * `read_fd`, whose descriptor `entry` is the console's; -EBADF when it is not
- * open for reading.
+ * `read_entry`, whose descriptor `entry` is the console's; -EBADF when it is
+ * not open for reading.
  *
  * A console read returns one line, or one burst of raw bytes of at most
  * N_TTY_READ_CHUNK, and the caller loops for more raw bytes. A line longer
@@ -10447,12 +10436,6 @@ static int32_t read_entry(fd_entry_t *entry, char __user *buf, size_t requested)
     return -EBADF;
 }
 
-/** `read_entry` for descriptor `fd`, which it looks up. */
-static int32_t read_fd(int fd, char __user *buf, size_t requested)
-{
-    return read_entry(current_proc ? fd_get(current_proc->fds, fd) : NULL, buf, requested);
-}
-
 /**
  * Whether a read(2) of `requested` bytes of `e` at `buf` finds a TCP socket
  * empty and does not wait, by O_NONBLOCK: the answer is -EAGAIN. Takes no
@@ -10506,13 +10489,13 @@ long sys_read(isr_params_t *params)
  * answers `poll`. No other process can take the bytes between the question
  * and the read: kernel code runs under the big lock, the switch an
  * interrupt asks for waits for the system call's exit, and an interrupt
- * only adds bytes. Any other descriptor is read by `read_fd`.
+ * only adds bytes. Any other descriptor is read by `read_entry`.
  *
  * A terminal answers 0 whatever it has. Its read returns one line, and a
  * second line in the next buffer would answer a question the reader did not
  * ask.
  */
-static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t count)
+static int32_t read_ready(fd_entry_t *entry, char __user *buf, uint32_t count)
 {
     if (!entry) {
         return 0;
@@ -10533,7 +10516,7 @@ static int32_t read_ready(fd_entry_t *entry, int fd, char __user *buf, uint32_t 
         return read_ops(entry, buf, count, count);
     }
 
-    return read_fd(fd, buf, count);
+    return read_entry(entry, buf, count);
 }
 
 /* The datagram bytes `readv_dgram` copies on its stack; a larger copy is
@@ -10737,7 +10720,7 @@ static uint32_t readv_room(const struct kernel_iovec *iov, uint32_t left)
  * walk stops at the first buffer it does not fill, and once a byte has been
  * read, a later failure ends it with the total.
  */
-static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec *iov, int count,
+static long readv_elements(fd_entry_t *entry, const struct kernel_iovec *iov, int count,
                            uint32_t wanted)
 {
     uint32_t total = 0;
@@ -10777,7 +10760,7 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
             break;
         }
         if (total > 0 && !walk) {
-            r = read_ready(entry, fd, buf, len);
+            r = read_ready(entry, buf, len);
             if (r <= 0) {
                 break;
             }
@@ -10785,7 +10768,7 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
             if (len == 0) {
                 len = iov[i].iov_len < wanted ? (uint32_t)iov[i].iov_len : wanted;
             }
-            r = read_fd(fd, buf, len);
+            r = read_entry(entry, buf, len);
             if (r < 0) {
                 return (total > 0) ? (long)total : r;
             }
@@ -10800,11 +10783,11 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
 }
 
 /**
- * readv(2): read from the descriptor in argument 0 into the buffers of the
- * user's iovec array in argument 1, of the count in argument 2, in order;
- * the total bytes read, or a negative errno. musl's stdio reads through
- * this call whenever it asks for more than one byte, so `fgets`, `fread`
- * and `scanf` depend on it.
+ * readv(2): read from the descriptor `entry`, NULL for one that is not open,
+ * into the buffers of the user's iovec array at `iov_user`, of the count
+ * `iovcnt`, in order; the total bytes read, or a negative errno. musl's stdio
+ * reads through this call whenever it asks for more than one byte, so `fgets`,
+ * `fread` and `scanf` depend on it.
  *
  * The descriptor is checked first (`read_allowed`), as Linux's vfs_readv
  * checks it, so a vector that asks for nothing returns 0 only from a
@@ -10828,20 +10811,18 @@ static long readv_elements(fd_entry_t *entry, int fd, const struct kernel_iovec 
  * The call returns less than was asked whenever a buffer is not filled,
  * which is what a reader must handle; musl's stdio loops.
  */
-static long readv(int fd, uintptr_t iov_user, int iovcnt)
+static long readv(fd_entry_t *entry, uintptr_t iov_user, int iovcnt)
 {
     struct kernel_iovec local[8], *iov = local;
-    fd_entry_t *entry;
     long wanted;
 
-    wanted = read_allowed(current_proc ? fd_get(current_proc->fds, fd) : (fd_entry_t *)0);
+    wanted = read_allowed(entry);
     if (wanted != 0) {
         return wanted;
     }
     if (iovcnt < 0 || iovcnt > IOV_MAX_LOCAL) {
         return -EINVAL;
     }
-    entry = fd_get(current_proc->fds, fd);
     if (iov_mount_file(entry)) {
         return iov_file_read(entry, iov_user, iovcnt, -1);
     }
@@ -10857,7 +10838,7 @@ static long readv(int fd, uintptr_t iov_user, int iovcnt)
         wanted = -EINVAL;
     }
     if (wanted > 0) {
-        wanted = readv_elements(entry, fd, iov, iovcnt, (uint32_t)wanted);
+        wanted = readv_elements(entry, iov, iovcnt, (uint32_t)wanted);
     }
     if (iov != local) {
         kfree(iov);
@@ -10866,13 +10847,13 @@ static long readv(int fd, uintptr_t iov_user, int iovcnt)
 }
 
 /** readv(2): the descriptor, vector and count in the caller's registers,
- * under the big lock unless it is a pipe end, a Unix socket or an end of a
- * pseudo-terminal (`vec_call_lock`). */
+ * under the big lock unless `vec_call_lock` leaves it out. The descriptor is
+ * looked up once, as `sys_writev` does. */
 long sys_readv(isr_params_t *params)
 {
-    int fd = (int)SC_ARG(params, 0);
-    int big = vec_call_lock(fd, FD_MODE_READ_FREE);
-    long rc = readv(fd, SC_ARG(params, 1), (int)SC_ARG(params, 2));
+    fd_entry_t *e = current_proc ? fd_get(current_proc->fds, (int)SC_ARG(params, 0)) : NULL;
+    int big = vec_call_lock(e);
+    long rc = readv(e, SC_ARG(params, 1), (int)SC_ARG(params, 2));
 
     file_ops_unlock(big);
     return rc;
@@ -19349,7 +19330,7 @@ int32_t fd_ring_rw(fd_entry_t *e, uintptr_t addr, uint32_t count, int64_t pos, i
         return write ? (int32_t)pwrite_at(e, (const char __user *)addr, count, pos)
                      : (int32_t)pread_at(e, (char __user *)addr, count, pos);
     }
-    return write ? write_entry(e, (const char __user *)addr, count, 0)
+    return write ? write_entry(e, (const char __user *)addr, count)
                  : read_entry(e, (char __user *)addr, count);
 }
 
@@ -19457,7 +19438,7 @@ static long rwv2_transfer(isr_params_t *params, fd_entry_t *entry, uintptr_t add
         !entry->ops && entry->ofd && entry->ofd->vmnt) {
         rc = iov_file_write(entry, addr, count, pos, (flags & RWF_APPEND) != 0);
     } else if (pos == -1) {
-        rc = write ? writev(fd, addr, count) : readv(fd, addr, count);
+        rc = write ? writev(entry, addr, count) : readv(entry, addr, count);
     } else {
         rc = iov_at(fd, addr, count, pos, write);
     }
@@ -20064,7 +20045,7 @@ static int32_t copy_put(fd_entry_t *out, int out_fd, const char *buf, uint32_t n
     if (at) {
         return file_write(out, (const char __force __user *)buf, n, at, n);
     }
-    return write_fd(out_fd, (const char __force __user *)buf, n, 1);
+    return write_fd(out_fd, (const char __force __user *)buf, n);
 }
 
 /**
@@ -20270,7 +20251,7 @@ long sys_splice(isr_params_t *params)
 }
 
 /** Receive up to `n` bytes of the socket `in` into a copy's buffer `buf`
- * with the MSG_ flags `flags`, as read(2) of the socket does (`read_fd`):
+ * with the MSG_ flags `flags`, as read(2) of the socket does (`read_entry`):
  * the bytes received, 0 at the end of input, or a negative errno. A message
  * socket's one message is cut to `n`, and takes no flags. */
 static int32_t splice_recv(fd_entry_t *in, char *buf, uint32_t n, int flags)

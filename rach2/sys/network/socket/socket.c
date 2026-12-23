@@ -1183,8 +1183,6 @@ static int tcp_dead_error(struct tcb *tcb, int fallback)
 }
 
 /**
- * `socket_tcp_send` for a caller that has the socket.
- *
  * `tcp_send` copies what fits without waiting: 0 for a full ring,
  * TCP_SEND_CONNECTING for a connection still in its handshake, and -1 for a
  * block that is gone or not sending. A blocking socket sleeps for room,
@@ -1201,10 +1199,8 @@ static int tcp_dead_error(struct tcb *tcb, int fallback)
  * (net/core/stream.c:63-67), and tcp_sendmsg_locked waits there in every
  * state but ESTABLISHED and CLOSE_WAIT (net/ipv4/tcp.c:1106-1111).
  */
-static int stream_send(struct socket *sock, const uint8_t __user *buf, int len, int nonblock)
+int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, uint64_t deadline)
 {
-    uint64_t deadline = nonblock ? SOCK_TIMEO_NOW : socket_deadline(sock, 1);
-
     for (;;) {
         int rc, sent = tcp_send(sock, buf, len);
 
@@ -1228,19 +1224,6 @@ static int stream_send(struct socket *sock, const uint8_t __user *buf, int len, 
             return rc;
         }
     }
-}
-
-int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int nonblock)
-{
-    int sent;
-
-    if (!sock) {
-        return -1;
-    }
-    socket_lock(sock);
-    sent = stream_send(sock, buf, len, nonblock);
-    socket_unlock(sock);
-    return sent;
 }
 
 /** Copy the `n` bytes at `src` into the receive ring of `tcb` at the count
