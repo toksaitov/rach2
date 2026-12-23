@@ -42,7 +42,7 @@ The file has no code of its own for a host build. The host test gives `krandom_s
 
 ### Locking and context
 
-The state is static in `krandom.c`. A draw, of a word or of a buffer, holds a spinlock of its own (`cc_lock`) with interrupts off and takes nothing under it, so two processors never dispense the same bytes, and a caller needs no other lock, may hold any, and may be an interrupt handler, though not an NMI. The callers with a buffer to fill draw at most 256 bytes at a time, since interrupts are off meanwhile. `krandom_seed` takes no lock: the boot calls it once, before another processor or a program runs.
+The state is static in `krandom.c`, under a spinlock of its own, `krandom`, taken with interrupts off, with nothing taken under it, so that no two draws get one byte: `getrandom`, an execve's layout and stack and a UDP socket's choice of a port draw without the big lock (`sys/proc/smp.h`). `krandom_bytes` lets the lock go after each 256 bytes, so a long draw beside another processor's is pieces of the stream. Any context but an NMI may draw, with any lock held, an interrupt handler among them; TCP draws its key in `tcp_listen` and `tcp_connect` all the same, before the first SYN needs it. `krandom_seed` is called once, at boot, before another processor or a program runs.
 
 ## Limits
 

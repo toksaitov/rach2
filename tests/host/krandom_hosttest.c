@@ -367,8 +367,8 @@ static void check_seed_sources(void)
     CHECK(memcmp(got, other, sizeof(other)) != 0, "another cycle count gives another stream");
 }
 
-/** Run the rows; the count of failures, at most 120. */
-/** Each draw, of a word or of a buffer, is one hold of the lock. */
+/** Each draw, of a word or of a buffer of 256 bytes at most, is one hold of
+ * the lock. */
 static void check_draw_lock(void)
 {
     uint8_t buf[100];
@@ -381,6 +381,7 @@ static void check_draw_lock(void)
     CHECK(lock_faults == 0, "the lock is taken free and given back with its flags");
 }
 
+/** Run the rows; the count of failures, at most 120. */
 int main(void)
 {
     check_seed_sources();
