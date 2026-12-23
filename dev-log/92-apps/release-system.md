@@ -340,7 +340,7 @@ The LENOVO has it since 17:22 on 2026-12-23; the [record of the install](../fixu
 
 ## The trial of the sixth kernel
 
-Task 6900 prepared one start of the kernel of 50164a188 of `later/sixth` on the fifth install. It is a trial alone: no system was built for it, and the install comes with a later head, whose values then go into install.sh. Until then install.sh and the verbs `load`, `trial`, `commit` and `back` of run.sh end at once.
+Task 6900 prepared one start of the kernel of 50164a188 of `later/sixth` on the fifth install. It was a trial alone: no system was built for it, and the install came with a later head, the seventh's below, whose values the scripts hold now. It ran on the LENOVO from 19:47 on 2026-12-23 and passed.
 
 | | |
 |---|---|
@@ -357,6 +357,24 @@ sh run.sh untry        # from that trial back to pihwm8jr with 9c1c0ef648a9
 The files are in the testing host's `/tmp/rach2-6900-sixth`, in memory, and are lost when that host restarts. What `undo` needs goes to `/data/nixos/trykernel-pihwm8jr/` on the LENOVO.
 
 On 2026-12-23 the same tree built 12771561b to `9c1c0ef648a9`, the installed kernel. The new one ran once in a guest with 6 processors, a USB keyboard, mouse and stick on xHCI and a load of 16 processes for 5 s: it came up, found the three devices and powered off, with no fault. Not checked: the trial's steps with these values, which are the fifth install's but for the digests and paths; the kernel under the NixOS desktop; i686.
+
+## The seventh install
+
+Task 6900 built the system of 39723e030 of `later/seventh`, with the fifth install as what it replaces. The [record of the install](../fixups/2026-12-23-seventh.md) has its commits, its digests, what it changes on a disk and what is owed.
+
+| | |
+|---|---|
+| System | `/nix/store/907qqb4lil05hk238vhhqchzbca2fm1i-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `aacdccc15c52a02d60fc53fc3fb5bea5ba78601d3f82b828404b08d66eb2c16a` |
+| Store paths that `pihwm8jr` lacks | 20: an export of 24,901,352 bytes, 94,236 KiB and 19,941 inodes on the data partition |
+
+No program changes, and still there are 20 paths where the fifth had five: `mk/host-fixtures.mk` is among the sources of the RDP server, so a change of that file for the host tests gives the server, and each list of programs and services that names it, a path of its own.
+
+The verbs of run.sh are the fifth install's. The way back is `pihwm8jr` with `9c1c0ef648a9`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-7/`. `try` and `untry` use `d5yk9mz3`, the sixth trial's.
+
+On 2026-12-23 `run.sh` ran once in the UEFI guest, from the fifth install's end, all in memory, and passed: `load` with the 20 paths deleted first in 9 s, `trial` in 31 s, `commit` in 121 s and `back` in 24 s. At the four starts that were compared, the files were the image's and the partition's as in the fifth install's walk. After `back` the slots, the menu, the profile and the record were as before. The 19 power cuts did not run, since neither the scripts nor the choice of what boots changed, nor did `try` and `untry` with this kernel.
+
+The LENOVO has it since 21:19 on 2026-12-23.
 
 ## The lock's trial
 
