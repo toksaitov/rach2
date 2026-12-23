@@ -10,11 +10,13 @@
 #include "../arch/x86/portio.h"
 #include "../lib/kirq.h"
 #include "../pci.h"
+#include "../proc/sched.h"
 
 #include "acpi.h"
 
 #include "devices.h"
 #include "ecio.h"
+#include "osl.h"
 
 /* The most queries one SCI_EVT runs before the work gives the queue back;
  * an EC that keeps SCI_EVT set past them is asked again on its next GPE. */
@@ -33,9 +35,12 @@ static void ec_out(uint16_t port, uint8_t value)
     outb(port, value);
 }
 
+/** The pause between two reads of the status, after which the processor
+ * goes to a thread that waits for it. */
 static void ec_delay(uint32_t us)
 {
     k_udelay(us);
+    sched_give_way();
 }
 
 static struct {
@@ -55,19 +60,26 @@ static struct {
  * process that met a spin lock taken by kacpid would spin in its system
  * call, which nothing preempts, and kacpid would never run to give it
  * back. The GPE's handler only reads the status, so interrupts stay on
- * while a slow EC is waited for. */
+ * while a slow EC is waited for. It guards the two ports and `ec.io`. */
 static ACPI_SEMAPHORE ec_lock;
 
-/** Take the EC for one transaction. */
-static void ec_take(void)
+/**
+ * Take the EC for one transaction, which runs without the big lock, since
+ * each of its steps may wait 500 ms for the EC; Linux's runs under the EC's
+ * mutex alone (acpi_ec_transaction, drivers/acpi/ec.c:828). Returns the
+ * big lock's depth for `ec_give`.
+ */
+static int ec_take(void)
 {
     (void)AcpiOsWaitSemaphore(ec_lock, 1, ACPI_WAIT_FOREVER);
+    return osl_poll_begin();
 }
 
-/** Give the EC back. */
-static void ec_give(void)
+/** Give the EC back, then take the big lock again at `depth`. */
+static void ec_give(int depth)
 {
     (void)AcpiOsSignalSemaphore(ec_lock, 1);
+    osl_poll_end(depth);
 }
 
 /** Log a transaction that timed out, the first four times. */
@@ -90,7 +102,7 @@ static ACPI_STATUS ec_space(UINT32 function, ACPI_PHYSICAL_ADDRESS address, UINT
 {
     UINT32 i, bytes = (width + 7) / 8;
     uint8_t byte;
-    int rc = 0;
+    int rc = 0, depth;
 
     (void)context;
     (void)region;
@@ -100,7 +112,7 @@ static ACPI_STATUS ec_space(UINT32 function, ACPI_PHYSICAL_ADDRESS address, UINT
     if (function == ACPI_READ) {
         *value = 0;
     }
-    ec_take();
+    depth = ec_take();
     for (i = 0; i < bytes && rc == 0; i++) {
         if (function == ACPI_READ) {
             rc = ec_read(&ec.io, (uint8_t)(address + i), &byte);
@@ -111,7 +123,7 @@ static ACPI_STATUS ec_space(UINT32 function, ACPI_PHYSICAL_ADDRESS address, UINT
             rc = ec_write(&ec.io, (uint8_t)(address + i), (uint8_t)(*value >> (8 * i)));
         }
     }
-    ec_give();
+    ec_give(depth);
     if (rc != 0) {
         ec_timed_out(function == ACPI_READ ? "read" : "write", (unsigned)(address + i - 1));
         return AE_TIME;
@@ -148,16 +160,16 @@ static int ec_run_queries(void)
     static const char hex[] = "0123456789ABCDEF";
     uint8_t query;
     ACPI_STATUS status;
-    int n, rc;
+    int n, rc, depth;
 
     for (n = 0; n < EC_QUERIES; n++) {
-        ec_take();
+        depth = ec_take();
         if (!(ec_status(&ec.io) & EC_SCI_EVT)) {
-            ec_give();
+            ec_give(depth);
             return 1;
         }
         rc = ec_query(&ec.io, &query);
-        ec_give();
+        ec_give(depth);
         if (rc != 0) {
             ec_timed_out("query", EC_QUERY);
             return 0;

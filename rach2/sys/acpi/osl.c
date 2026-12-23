@@ -24,6 +24,7 @@
 #include "../proc/percpu.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
+#include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 
 #include "acpi.h"
@@ -319,6 +320,28 @@ static int osl_can_block(void)
 {
     return sched_is_enabled() && !in_interrupt() && current_proc != NULL &&
            current_proc != proc_idle && current_proc != this_cpu()->idle;
+}
+
+int osl_poll_begin(void)
+{
+    uint32_t flags;
+    int depth;
+
+    if (!osl_can_block()) {
+        return 0;
+    }
+    flags = kirq_save();
+    depth = bkl_drop();
+    kirq_restore(flags);
+    return depth;
+}
+
+void osl_poll_end(int depth)
+{
+    uint32_t flags = kirq_save();
+
+    bkl_take(depth);
+    kirq_restore(flags);
 }
 
 /** The tick a wait of `ms` milliseconds that begins now ends at: the
