@@ -16,6 +16,41 @@
  * rows left, and every frame must be back in the pool after the unmount.
  */
 
+#include "lib/spinlock.h"
+
+/* What another processor does wherever the code under test lets one in:
+ * before each take of a spinlock and after each release. */
+static void (*between)(void);
+
+/** Run `between`, whose own takes and releases let nobody in. */
+static void let_in(void)
+{
+    void (*other)(void) = between;
+
+    if (other) {
+        between = 0;
+        other();
+        between = other;
+    }
+}
+
+/** `spin_lock_irqsave`, with another processor let in first. */
+static uint32_t lock_let_in(struct spinlock *lock)
+{
+    let_in();
+    return spin_lock_irqsave(lock);
+}
+
+/** `spin_unlock_irqrestore`, with another processor let in after it. */
+static void unlock_let_in(struct spinlock *lock, uint32_t flags)
+{
+    spin_unlock_irqrestore(lock, flags);
+    let_in();
+}
+
+#define spin_lock_irqsave      lock_let_in
+#define spin_unlock_irqrestore unlock_let_in
+
 #include "fs/tmpfs.c"
 #include "mm/shmem.c"
 
@@ -1466,6 +1501,77 @@ static void walk_operations(void)
     CHECK(tmpfs_rmdir(&mnt, NULL, "walk") == 0);
 }
 
+static struct tmpfs_node *judged; /* the node of `walk_permission` */
+static unsigned changes, let;     /* the lists `change_list` set, the callers `judge` let in */
+
+/** As the owner, give `judged` the list whose mask lets the group write while
+ * the group's own entry does not, and the three entries of mode 0640, in
+ * turn. */
+static void change_list(void)
+{
+    unsigned char v[44];
+    uint32_t caller = process.euid, size = acl_of(v, 6, 6);
+
+    if (changes++ % 2) {
+        k_memcpy(v + 12, v + 20, 8);
+        k_memcpy(v + 20, v + 36, 8);
+        size = 28;
+    }
+    process.euid = 0;
+    CHECK(xattr(judged, VFS_XATTR_SET, POSIX_ACL_ACCESS_NAME, v, size, 0) == 0);
+    process.euid = caller;
+}
+
+/** Count in `let` whether a member of group 0 may write `judged`. */
+static void judge(void)
+{
+    process.euid = 300;
+    let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
+    process.euid = 0;
+}
+
+/**
+ * A caller judged without the big lock while another processor changes what
+ * the judgement reads: a member of the file's group, whom no state of the
+ * file lets write, is refused with the access ACL set or replaced by the mode
+ * alone at each place the judgement lets the change in, and at each place
+ * such a change, or one of the mode and the group together, lets the
+ * judgement in.
+ */
+static void walk_permission(void)
+{
+    struct vfs_stat st;
+    unsigned i;
+
+    judged = make(NULL, "judged", 0640);
+    process.euid = 300;
+    CHECK(tmpfs_permission(&mnt, judged, 4, 0) == 0);
+    for (i = 0; i < 8; i++) {
+        change_list(); /* so that each judgement begins at the other state */
+        between = change_list;
+        CHECK(tmpfs_permission(&mnt, judged, 2, 0) == -EACCES);
+        between = 0;
+    }
+    CHECK(changes > 8);
+    process.euid = 0;
+    between = judge;
+    for (i = 0; i < 4; i++) {
+        change_list();
+    }
+    between = 0;
+    CHECK(tmpfs_getattr(&mnt, judged, &st) == 0 && st.mode == (T_IFREG | 0640u));
+    st.mode = 0600;
+    CHECK(tmpfs_setattr(&mnt, judged, VFS_SET_MODE, &st) == 0);
+    st.mode = 0660;
+    st.gid = 7;
+    between = judge;
+    CHECK(tmpfs_setattr(&mnt, judged, VFS_SET_MODE | VFS_SET_GID, &st) == 0);
+    between = 0;
+    CHECK(let == 0);
+    tmpfs_put(&mnt, judged);
+    CHECK(tmpfs_unlink(&mnt, NULL, "judged") == 0);
+}
+
 /**
  * Mount with mode= and size= and check the root's mode and links, mount
  * again with no options, whose root is 01777, and run the rows on that
@@ -1498,6 +1604,7 @@ int main(void)
     flags();
     attributes();
     acls();
+    walk_permission();
     inodes();
     limit_options();
     allocation();

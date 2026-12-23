@@ -9,6 +9,18 @@ int cap_holds(const process_t *p, uint32_t cap)
     return p->euid == 0;
 }
 
+/** Word `i` of the permitted set: every capability for root. */
+uint32_t cap_word(const process_t *p, uint32_t i)
+{
+    return i < 2 && p->euid == 0 ? CAP_FULL_WORD(i) : 0u;
+}
+
+/** Word `i` of the effective set, the permitted one. */
+uint32_t cap_eff_word(const process_t *p, uint32_t i)
+{
+    return cap_word(p, i);
+}
+
 /** The first namespace maps every id. */
 int ns_uid_mapped(const struct userns *ns, uint32_t uid)
 {

@@ -10,6 +10,7 @@
 #include "../irq.h"
 #include "fd.h"
 #include "krffs.h"
+#include "permission.h"
 #include "posixacl.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
@@ -88,10 +89,11 @@ struct tmpfs_dirent {
  * were made or renamed into it; a symbolic link's target is in `target`,
  * NULL for any other node, and does not change once the link has a name.
  *
- * A walk without the big lock reads `entries` and `acl.access` and gives
- * back a last hold under the mount's `walk`, so these and `links` change
- * under it, besides the big lock; `refs` changes in atomic steps
- * (`node_ref`).
+ * A walk without the big lock reads `entries` and judges by `mode`, `uid`,
+ * `gid` and `acl.access` and gives back a last hold under the mount's
+ * `walk`, so these and `links` change under it, besides the big lock, and
+ * what one call changes of the four that judge changes in one hold; `refs`
+ * changes in atomic steps (`node_ref`).
  */
 struct tmpfs_node {
     struct tmpfs_node *parent; /* a directory's own, held; the root's is itself */
@@ -651,8 +653,9 @@ static int tmpfs_put_unless_last(struct vfs_mount *mnt, void *node)
     return put;
 }
 
-/** The `walk_attrs` of tmpfs. Each field is one word, read as Linux's
- * `generic_permission` reads an inode's with no lock. */
+/** The `walk_attrs` of tmpfs, for a walk's questions of a node's type and of
+ * who owns a link and its directory. Each field is one word, read with no
+ * lock; the search permission is `tmpfs_permission`'s. */
 static void tmpfs_walk_attrs(void *node, struct vfs_stat *st)
 {
     const volatile struct tmpfs_node *n = (const volatile struct tmpfs_node *)node;
@@ -660,6 +663,57 @@ static void tmpfs_walk_attrs(void *node, struct vfs_stat *st)
     st->mode = n->mode;
     st->uid = n->uid;
     st->gid = n->gid;
+}
+
+/** The answer of `n`'s access ACL for the `want` bits, as `check_acl` gives
+ * it. The caller holds the mount's `walk`. */
+static int acl_judge(const struct tmpfs_node *n, int want, int use_real)
+{
+    if (!n->acl.access.count) {
+        return -EAGAIN;
+    }
+    return posix_acl_permission(n->uid, n->gid, &n->acl.access, (uint32_t)want, use_real);
+}
+
+/** The `check_acl` of tmpfs, for an overlay on it: `vfs_may_access` asks
+ * `tmpfs_permission`. */
+static int tmpfs_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
+{
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
+    uint32_t flags = spin_lock_irqsave(&tm->walk);
+    int rc = acl_judge((const struct tmpfs_node *)node, want, use_real);
+
+    spin_unlock_irqrestore(&tm->walk, flags);
+    return rc;
+}
+
+/**
+ * The `permission` of a tmpfs mount: `vfs_may_access`'s rule over the mode,
+ * the owner, the group and the access ACL as one hold of the mount's `walk`
+ * reads them. The group bits of a node with an ACL are its mask, so a walk
+ * without the big lock that read the mode before a change of the ACL and the
+ * ACL after it could let in the owning group, which neither state does.
+ */
+static int tmpfs_permission(struct vfs_mount *mnt, void *node, int want, int use_real)
+{
+    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
+    const struct tmpfs_node *n = (const struct tmpfs_node *)node;
+    uint32_t caller = use_real ? current_proc->ruid : proc_fsuid(current_proc);
+    uint32_t flags = spin_lock_irqsave(&tm->walk);
+    uint32_t mode = n->mode, uid = n->uid, gid = n->gid;
+    int rc = -EAGAIN;
+
+    if (caller != uid && (mode & 0070u)) {
+        rc = acl_judge(n, want, use_real);
+    }
+    spin_unlock_irqrestore(&tm->walk, flags);
+    if (rc == -EAGAIN) {
+        return inode_may_access(uid, gid, mode, (uint32_t)want, use_real) ? 0 : -EACCES;
+    }
+    if (rc == -EACCES && inode_dac_override(uid, gid, mode, (uint32_t)want, use_real)) {
+        return 0;
+    }
+    return rc;
 }
 
 /** The `getattr` of tmpfs. A directory has two links and one for each
@@ -763,20 +817,22 @@ static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const stru
         }
         stamp(n, STAMP_M);
     }
-    if (what & VFS_SET_MODE) {
+    if (what & (VFS_SET_MODE | VFS_SET_UID | VFS_SET_GID)) {
         uint32_t flags = spin_lock_irqsave(&n->tm->walk);
 
-        n->mode = (n->mode & T_IFMT) | (st->mode & 07777u);
-        if (n->acl.access.count) {
-            (void)posix_acl_chmod_masq(&n->acl.access, n->mode);
+        if (what & VFS_SET_MODE) {
+            n->mode = (n->mode & T_IFMT) | (st->mode & 07777u);
+            if (n->acl.access.count) {
+                (void)posix_acl_chmod_masq(&n->acl.access, n->mode);
+            }
+        }
+        if (what & VFS_SET_UID) {
+            n->uid = st->uid;
+        }
+        if (what & VFS_SET_GID) {
+            n->gid = st->gid;
         }
         spin_unlock_irqrestore(&n->tm->walk, flags);
-    }
-    if (what & VFS_SET_UID) {
-        n->uid = st->uid;
-    }
-    if (what & VFS_SET_GID) {
-        n->gid = st->gid;
     }
     if (what & VFS_SET_ATIME) {
         n->atime = st->atime_sec;
@@ -1965,6 +2021,7 @@ static int tmpfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flag
     tm->root = root;
     mnt->root = root;
     mnt->sb_posixacl = 1;
+    mnt->permission = tmpfs_permission;
     mnt->show_options = tmpfs_options;
     return 0;
 }
@@ -2238,12 +2295,14 @@ static int xattr_set(struct tmpfs_node *n, const struct vfs_xattr *arg)
  * xattr form, -ENODATA for none and -EOPNOTSUPP on a symbolic link, and a
  * change is judged by `posix_acl_take`, fits the mode to a new access ACL
  * (`posix_acl_update_mode`) and sets the change time, as simple_set_acl.
+ * The mode and the ACL change in one hold of the mount's `walk`
+ * (`tmpfs_permission`).
  */
 static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *arg)
 {
     struct posix_acl *kept = index == POSIX_ACL_ACCESS ? &n->acl.access : &n->acl.dflt;
     struct posix_acl a, was;
-    uint32_t flags;
+    uint32_t flags, mode = n->mode;
     int rc;
 
     if (arg->op == VFS_XATTR_GET) {
@@ -2254,7 +2313,7 @@ static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *ar
     }
     rc = posix_acl_take(arg, index, 1, n->mode, n->uid, &a);
     if (rc == 0 && index == POSIX_ACL_ACCESS && a.count) {
-        rc = posix_acl_update_mode(&a, n->uid, n->gid, &n->mode);
+        rc = posix_acl_update_mode(&a, n->uid, n->gid, &mode);
     }
     if (rc != 0) {
         posix_acl_free(&a);
@@ -2263,30 +2322,11 @@ static int acl_xattr(struct tmpfs_node *n, int index, const struct vfs_xattr *ar
     flags = spin_lock_irqsave(&n->tm->walk);
     was = *kept;
     *kept = a;
+    n->mode = mode;
     spin_unlock_irqrestore(&n->tm->walk, flags);
     posix_acl_free(&was);
     stamp(n, STAMP_C);
     return 0;
-}
-
-/** The `check_acl` of tmpfs, under the mount's `walk`, which a change of the
- * ACL takes too, for a node that has one. */
-static int tmpfs_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
-{
-    struct tmpfs_mount *tm = (struct tmpfs_mount *)mnt->priv;
-    const struct tmpfs_node *n = (const struct tmpfs_node *)node;
-    uint32_t flags;
-    int rc = -EAGAIN;
-
-    if (!*(const volatile uint32_t *)&n->acl.access.count) {
-        return rc;
-    }
-    flags = spin_lock_irqsave(&tm->walk);
-    if (n->acl.access.count) {
-        rc = posix_acl_permission(n->uid, n->gid, &n->acl.access, (uint32_t)want, use_real);
-    }
-    spin_unlock_irqrestore(&tm->walk, flags);
-    return rc;
 }
 
 /**
