@@ -1320,8 +1320,8 @@ int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone
 
 /** Whether this processor's current process is inside a system call; no
  * for the idle process, a kernel thread and no process at all. The ATA
- * driver's wait and reclaim's writeback sleep only inside a call, and the
- * USB disk settles a stick only outside one. */
+ * driver's wait, reclaim's writeback and the read of a USB stick's table
+ * sleep only inside a call. */
 int proc_in_syscall(void);
 
 /** Empty the process list, with no current process on this processor, and

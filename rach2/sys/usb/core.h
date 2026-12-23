@@ -135,8 +135,7 @@ int usb_parse_config(const uint8_t *buffer, int length, struct usb_interface_inf
  * driver and the devices they name; takes down each device whose port has
  * gone empty; gives an entry to the device on each connected root or hub
  * port that has none and was not refused; moves every device one step; and
- * then steps the stick driver, the hub driver and the disk layer
- * (`usbdisk_step`). Called from the pump only.
+ * then steps the stick driver and the hub driver. Called from the pump only.
  *
  * `elapsed_ms` is how much time has passed since the last call, which is what
  * the deadlines here are counted against. The timer's pump and the USB

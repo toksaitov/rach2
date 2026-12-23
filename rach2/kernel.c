@@ -75,6 +75,7 @@
 #include "sys/block/ahci.h"
 #include "sys/block/nvme.h"
 #include "sys/block/virtio_blk.h"
+#include "sys/block/usbdisk.h"
 #include "sys/audio/audio.h"
 #include "sys/audio/audio_debug.h"
 #include "sys/audio/hda.h"
@@ -4765,8 +4766,9 @@ void shell_reset_input(void)
  * cmd_buffer (`shell_input_char`), and from the serial port, which it polls
  * here so piped commands work; serial CR is folded to newline. Waits for an
  * interrupt only when no command or serial input is ready, testing both with
- * interrupts off so that input arriving at the check wakes the wait. Does
- * not return.
+ * interrupts off so that input arriving at the check wakes the wait. No
+ * thread runs here, so the shell looks after the USB sticks itself
+ * (`usbdisk_service`). Does not return.
  */
 void shell_loop(void)
 {
@@ -4827,6 +4829,7 @@ void shell_loop(void)
             }
         }
 
+        (void)usbdisk_service();
         flags = kirq_save();
         if (!cmd_ready && !serial_data_available()) {
             idle_wait_irq_off();

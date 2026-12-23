@@ -41,20 +41,12 @@ int usb_init(void);
 /**
  * Start the USB thread, kusbd, which the controllers' interrupts wake to
  * drain their event rings without the big lock and to step the devices
- * under it. Called once init has its pid, as the other kernel threads are,
- * under the big lock; does nothing when no controller came up. Until it
- * runs, the timer's pump drains what each interrupt was raised for.
+ * under it, and `usb-storage`, which makes disks of the sticks (usbdisk.h).
+ * Called once init has its pid, as the other kernel threads are, under the
+ * big lock; does nothing when no controller came up. Until kusbd runs, the
+ * timer's pump drains what each interrupt was raised for.
  */
 void usb_thread_start(void);
-
-/** Whether a controller runs, so that the pump may have work, which only a
- * holder of the big lock may ask (`usb_idle_ticks`). Any context, with no
- * lock. */
-int usb_running(void);
-
-/** Whether the USB thread has started and the scheduler can run it, which it
- * cannot under the kernel's debug shell. Any context. */
-int usb_thread_runs(void);
 
 /**
  * Run the stack: advance each controller's clock by the time since its last
