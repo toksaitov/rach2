@@ -6,6 +6,7 @@
 # Usage: run.sh first|cold|warm|counting [PROGRAM...]
 #        run.sh install
 #        run.sh copies
+#        run.sh memory
 #        run.sh arm [KERNEL]
 #        run.sh disarm
 #        run.sh clean
@@ -20,6 +21,9 @@
 # more, from the packages that it keeps (install.py). `copies` starts Steam
 # three times as it is and three times with the copies of its container's
 # files, which a start removes and makes anew, removed before it, in turn.
+# `memory` starts it three times as it is and three times with the container's
+# runtime, the old copy in it, on a tmpfs bound over it, in turn; it says what
+# the tmpfs holds, and unmounts it after each start and when it is stopped.
 # `arm` has the next start of Rach2, and that one alone, carry
 # `rach2.cycleaccount`, with which the kernel counts each call's time, and
 # leaves the restart to the caller; with KERNEL, a file of this directory,
@@ -63,7 +67,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | install | copies | without-* | ahead-*) ;;
+first | cold | warm | counting | install | copies | memory | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -150,6 +154,47 @@ if [ "$mode" = copies ]; then
             sync
             sleep 2
             one "steam-$way$i" steam -k -x
+        done
+    done
+    exit
+fi
+if [ "$mode" = memory ]; then
+    runtime=/home/startbench/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt
+    store=/home/startbench/.cache/start-memory
+
+    # let_go: unmount the runtime in memory once Steam's processes have ended.
+    let_go()
+    {
+        for at in "$runtime" "$store"; do
+            tries=0
+            while mountpoint -q "$at" && ! umount "$at" 2> /dev/null; do
+                tries=$((tries + 1))
+                [ $tries -lt 60 ] || { echo "start: $at stays mounted" >&2; return 1; }
+                sleep 0.5
+            done
+        done
+        [ ! -d "$store" ] || rmdir "$store"
+    }
+    trap 'sh desk.sh down; let_go; [ ! -e $lock ] || echo 0 > $lock' EXIT
+    one steam-again steam
+    for i in 1 2 3; do
+        for way in disk memory; do
+            alone || exit 1
+            if [ $way = memory ]; then
+                mkdir -p "$store"
+                mount -t tmpfs -o size=2G,mode=0700 tmpfs "$store" || exit 1
+                chown startbench:users "$store"
+                mkdir "$store/runtime"
+                cp -a "$runtime/." "$store/runtime/" || exit 1
+                mount --bind "$store/runtime" "$runtime" || exit 1
+            fi
+            sync
+            sleep 2
+            one "steam-$way$i" steam -k -x
+            if [ $way = memory ]; then
+                df -k "$store" | awk 'NR == 2 { printf "start: the tmpfs holds %d MiB\n", $3 / 1024 }'
+                let_go || exit 1
+            fi
         done
     done
     exit
