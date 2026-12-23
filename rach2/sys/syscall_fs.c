@@ -8092,6 +8092,23 @@ static int fd_change_lock(int fd)
     return file_vfs_writes_unlocked(e) ? 0 : big_take();
 }
 
+/** Whether the last release of `e` runs without the big lock: an object
+ * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
+ * It takes no lock. */
+static int fd_ends_unlocked(const fd_entry_t *e)
+{
+    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+}
+
+/** Whether a close may empty the slot of `e` before it releases `e`, from a
+ * copy: its release needs no big lock, and it is no holder of an orphan,
+ * whose last one the releases find by the slots still filled
+ * (`fd_release_orphan`). It takes no lock. */
+static int fd_leaves_first(const fd_entry_t *e)
+{
+    return fd_ends_unlocked(e) && !fd_orphanable(e);
+}
+
 /**
  * Release `e`, an entry of descriptor `fd` of `table` that the caller has
  * marked closing and releasing (`fd_close_claim`, `fd_holds_claim`,
@@ -8127,7 +8144,7 @@ static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
     if (e->ofd && e->type != FD_TYPE_SOCKET && !fd_orphanable(e) && fd_free_shared(table, fd, e)) {
         return;
     }
-    if (file_ops_unlocked(e) || file_vfs_unlocked(e)) {
+    if (fd_ends_unlocked(e)) {
         last = fd_release_held(e);
         fd_free_after(table, fd, e);
         fd_ofd_unref(last);
@@ -8140,38 +8157,41 @@ static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
 }
 
 /**
- * Close descriptor `fd` of the caller's table. The table's record locks on
- * the file go as soon as the descriptor is claimed, as Linux drops them at
- * every close. Then the entry
- * is released and its slot freed (`fd_teardown`), or, while a call of
- * another thread sharing the table holds it, marked closing, so that the
- * call ends with what it had and the slot is released as that call ends
- * (`fd_holds_release`), which drops no locks: that may be the call of
- * another process sharing the table, or a call of the caller's own that
- * ends after it took a lock again. Linux keeps the file for such a call
- * through the reference `fdget` takes. The choice is made under the table's
- * lock (`fd_close_claim`), so of two closes of one descriptor one answers
- * EBADF. The locks go after the claim, as Linux's close takes the file out
- * of the table before `filp_close` drops its locks (fs/file.c:654-665), so
- * that a lock command of another sharer either finds the descriptor closing
- * after it sets its lock or has set it before the close looks
- * (`fd_lock_still_open`). An epoll_wait holds only its set's descriptor,
- * since a registration polls through its own copy of the descriptor it was
- * made of (io/epoll.c), as Linux's epoll takes no reference to what it
- * watches. Runs without the big lock but where a step needs it. 0, -EBADF,
- * or the error of the file's flush, with the descriptor closed all the
- * same, as Linux's close returns `filp_flush`'s.
+ * Close descriptor `fd` of the caller's table. The table's record locks on the
+ * file go as soon as the descriptor is claimed, as Linux drops them at every
+ * close. Then the entry is released and its slot freed (`fd_teardown`), or,
+ * while a call of another thread sharing the table holds it, marked closing,
+ * so that the call ends with what it had and the slot is released as that call
+ * ends (`fd_holds_release`), which drops no locks: that may be the call of
+ * another process sharing the table, or a call of the caller's own that ends
+ * after it took a lock again. Linux keeps the file for such a call through the
+ * reference `fdget` takes. The choice is made under the table's lock
+ * (`fd_close_claim`), so of two closes of one descriptor one answers EBADF.
+ * The locks go after the claim, as Linux's close takes the file out of the
+ * table before `filp_close` drops its locks (fs/file.c:654-665), so that a
+ * lock command of another sharer either finds the descriptor closing after it
+ * sets its lock or has set it before the close looks (`fd_lock_still_open`).
+ * An entry that `fd_leaves_first` admits leaves its slot with the claim
+ * (`fd_close_take`) and is released from a copy, so that the close takes the
+ * table's lock once. An epoll_wait holds only its set's descriptor, since a
+ * registration polls through its own copy of the descriptor it was made of
+ * (io/epoll.c), as Linux's epoll takes no reference to what it watches. Runs
+ * without the big lock but where a step needs it. 0, -EBADF, or the error of
+ * the file's flush, with the descriptor closed all the same, as Linux's close
+ * returns `filp_flush`'s.
  */
 static int32_t close_fd(int fd)
 {
     fd_table_t *table = current_proc->fds;
-    fd_entry_t *e;
-    int rc = fd_close_claim(table, fd, &e), flushed = 0;
+    fd_entry_t *e, taken;
+    int rc = fd_close_take(table, fd, fd_leaves_first, &taken, &e), flushed = 0;
 
     if (rc >= 0) {
         flushed = fd_close_locks(e, 1);
     }
-    if (rc == 1) {
+    if (rc == 2) {
+        fd_release_objects(e);
+    } else if (rc == 1) {
         fd_teardown(table, fd, e);
     }
     return rc < 0 ? rc : flushed;
