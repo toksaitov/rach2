@@ -913,6 +913,7 @@ static void between_rows(void)
     CHECK(timer.count == 1, "tick 1003 finds its time come");
 
     reset();
+    kernel_ticks = TICK_HZ;
     timer.clock = CLOCK_REALTIME;
     real_step_ns = 5 * (int64_t)NS_PER_SEC;
     model_phase_ns = NS_PER_TICK / 2;
