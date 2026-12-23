@@ -271,11 +271,12 @@ void ptimer_test_read(const struct process *p, int thread);
  * when `user` and its system time otherwise, and count it against the POSIX
  * timers that count it, leaving each signal due for `ptimer_post_due`, both
  * under `timer_lock`, so that a setting, which samples the clock and arms
- * the timer under it (`arm`), finds each tick either in its sample or taken
- * off its time left, never neither nor both, as Linux's tick compares the
- * clock itself with the timer's absolute expiry (run_posix_cpu_timers,
- * kernel/time/posix-cpu-timers.c); called from the timer tick of the
- * processor that runs `p`, without the big lock and with interrupts off. */
+ * the timer under it (`arm_locked`), finds each tick either in its sample
+ * or taken off its time left, never neither nor both, as Linux's tick
+ * compares the clock itself with the timer's absolute expiry
+ * (run_posix_cpu_timers, kernel/time/posix-cpu-timers.c); called from the
+ * timer tick of the processor that runs `p`, without the big lock and with
+ * interrupts off. */
 void ptimer_cpu_tick(struct process *p, int user);
 
 #endif /* _TIMERFD_H_ */

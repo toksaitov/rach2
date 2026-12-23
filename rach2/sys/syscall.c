@@ -4016,27 +4016,32 @@ void syscall_loop_drain(void)
 }
 
 /**
- * Mark the calls that read real time or a clock since boot to run without
- * the big lock, native and i386, as Linux reads its timekeeper under a
- * sequence count alone: clock_gettime and clock_gettime64, gettimeofday
- * and time read clock.c's clocks, each under that clock's own lock or
- * sequence count, and take the big lock only for a CPU clock
- * (`clock_get`); gettimeofday reads the time zone without a lock, as
- * Linux's does. A reading that falls back from the vDSO to the HPET is an
- * exit to the hypervisor of some microseconds, which no other processor's
- * call then waits for. nanosleep and clock_nanosleep sleep on those clocks,
- * and the thread's wait is under the run queues' lock and the signal
+ * Mark the calls that read real time or a clock since boot, that sleep on one
+ * and that set or ask a timer descriptor of one, to run without the big
+ * lock, native and i386, as Linux reads its timekeeper under a sequence count
+ * alone:
+ * clock_gettime and clock_gettime64, gettimeofday and time read clock.c's
+ * clocks, each under that clock's own lock or sequence count, and take the big
+ * lock only for a CPU clock (`clock_get`); gettimeofday reads the time zone
+ * without a lock, as Linux's does. A reading that falls back from the vDSO to
+ * the HPET is an exit to the hypervisor of some microseconds, which no other
+ * processor's call then waits for. nanosleep and clock_nanosleep sleep on those
+ * clocks, and the thread's wait is under the run queues' lock and the signal
  * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
  * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
  * waiting for the big lock; a sleep on a CPU clock takes it
- * (`clock_nanosleep_cpu`). The i386 forms with their own timespec and timeval
- * are marked as their table is filled (`ia32_syscall_init`).
+ * (`clock_nanosleep_cpu`). timerfd_settime and timerfd_gettime hold the
+ * descriptor and take the timers' lock (io/timerfd.c), as Linux's take the
+ * timer's wait-queue lock (fs/timerfd.c). The i386 forms with their own
+ * timespec and timeval are marked as their table is filled
+ * (`ia32_syscall_init`).
  */
 static void syscall_clock_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_clock_gettime, sys_clock_gettime64, sys_gettimeofday,
-        sys_time,          sys_nanosleep,       sys_clock_nanosleep,
+        sys_clock_gettime,     sys_clock_gettime64,   sys_gettimeofday,    sys_time,
+        sys_nanosleep,         sys_clock_nanosleep,   sys_timerfd_settime, sys_timerfd_gettime,
+        sys_timerfd_settime64, sys_timerfd_gettime64,
     };
     uint32_t i;
 
