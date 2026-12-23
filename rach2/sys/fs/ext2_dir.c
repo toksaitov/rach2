@@ -1971,20 +1971,32 @@ static void name_mark(struct ext2_mount *em, uint64_t *last)
 /** Put on the medium every directory block dirty since before the mark `upto`,
  * 0 for none, but the block `but`, each after what it waits for, the inodes it
  * names and their bytes, then flush the disk. Nothing when the medium has
- * them. 0, or -errno. */
-static int names_write(struct ext2_mount *em, uint64_t upto, uint64_t but)
+ * them. Each block may take a flush of its own, so when more than `most` are
+ * found the whole device is written instead, as `sync` writes it, in passes
+ * with one flush between them. 0, or -errno. */
+static int names_write(struct ext2_mount *em, uint64_t upto, uint64_t but, uint32_t most)
 {
     uint64_t blk;
+    uint32_t found = 0;
     int rc = 0;
 
     while (rc == 0 && upto != 0 && bcache_entry_pending(em->dev, upto, but, &blk) != 0) {
-        if (blk == ~(uint64_t)0) {
-            return bcache_flush(em->dev); /* covers every write before it: all of them */
+        if (blk != ~(uint64_t)0 && found++ == most) {
+            rc = bcache_sync(em->dev);
+            blk = ~(uint64_t)0;
+        }
+        if (rc != 0 || blk == ~(uint64_t)0) {
+            return rc != 0 ? rc : bcache_flush(em->dev); /* covers every write before it */
         }
         rc = bcache_sync_block_ordered(em->dev, blk);
     }
     return rc;
 }
+
+/* The directory blocks `names_commit` writes one by one before it writes the
+ * whole device: a program that copies a tree and then removes a name has one
+ * for each directory of the tree, a `git gc` a handful. */
+#define NAMES_ALONE 8
 
 /**
  * Put on the medium the names that `n`, whose lock the caller holds, keeps
@@ -2006,7 +2018,7 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
     flags = spin_lock_irqsave(&em->newdir_lock);
     upto = em->linked_at;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    return names_write(em, upto, ~(uint64_t)0);
+    return names_write(em, upto, ~(uint64_t)0, ~0u);
 }
 
 /**
@@ -2040,7 +2052,7 @@ static int names_commit(struct ext2_mount *em, struct ext2_node *d, uint32_t at)
     rc = d ? dir_block_at(em, d, at, &off) : 0;
     but = d ? off >> BCACHE_BLOCK_SHIFT : but;
     rc = rc != 0 ? rc : ext2_writeback_drain(em);
-    rc = rc != 0 ? rc : names_write(em, upto, but);
+    rc = rc != 0 ? rc : names_write(em, upto, but, NAMES_ALONE);
     if (rc == 0 && (!d || bcache_dirtied(em->dev, but) == 0)) {
         flags = spin_lock_irqsave(&em->newdir_lock);
         if (em->named_at == upto) {
