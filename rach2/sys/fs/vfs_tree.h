@@ -105,16 +105,9 @@ void vfs_tree_abort(struct vfs_mount *top);
  * `parent`, NULL for a name of a synthetic directory, at the place `path`,
  * and copy it to the mounts that receive from `parent`. The namespace that
  * sees `parent` sees the tree from then on. The caller has made
- * the checks and holds the covered node's lock. 0 with the place `m` had in
- * `*was`, for `vfs_tree_moved`, or -ENOMEM with nothing moved. */
-int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
-                  const char **was);
-
-/** Have the paths of the working directories in the tree `m`, which
- * `vfs_tree_move` moved from the place `was`, follow it, and free `was`. The
- * caller holds `m`, and no lock of a node, since the path of a process's
- * root takes those above it. May sleep. */
-void vfs_tree_moved(struct vfs_mount *m, const char *was);
+ * the checks and holds the covered node's lock. 0, or -ENOMEM with nothing
+ * moved. May sleep once the tree has moved. */
+int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path);
 
 /** Link the mount `top` through `tree_next` to the mounts below it that the
  * namespace which sees it sees, each after the one it is on, or with a zero

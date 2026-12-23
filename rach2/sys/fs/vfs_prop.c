@@ -777,9 +777,7 @@ static void cwds_follow(struct vfs_mount *top, const char *was)
             vfs_ref_release(&at);
         }
         if (rc == 0 && cwd_next(top, pid) == p) {
-            vfs_seq_begin();
             cwd_follow(p, root, was, top->covered_path, a, b);
-            vfs_seq_end();
         }
         pid = was_pid;
     }
@@ -845,15 +843,14 @@ static void places_take(struct vfs_mount *top)
     }
 }
 
-int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path,
-                  const char **was)
+int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, const char *path)
 {
-    const char *place = vfs_text_copy(m->covered_path);
+    const char *was = vfs_text_copy(m->covered_path);
     uint32_t id = (uint32_t)vfs_mount_ns_id(m);
     int rc;
 
     tree_gather(m, NULL, 0);
-    rc = place ? places_make(m, path) : -ENOMEM;
+    rc = was ? places_make(m, path) : -ENOMEM;
     m->trees = NULL;
     vfs_seq_begin();
     if (rc == 0) {
@@ -866,7 +863,7 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
         (void)tree_view(m, id);
         vfs_seq_end();
         places_drop(m);
-        vfs_text_free(place);
+        vfs_text_free(was);
         if (m->trees) {
             vfs_tree_abort(m->trees);
         }
@@ -876,15 +873,10 @@ int vfs_tree_move(struct vfs_mount *m, struct vfs_mount *parent, void *covered, 
     vfs_mount_put_on(m, parent, covered);
     places_take(m);
     trees_publish(m);
-    vfs_seq_end();
-    *was = place;
-    return 0;
-}
-
-void vfs_tree_moved(struct vfs_mount *m, const char *was)
-{
     cwds_follow(m, was);
+    vfs_seq_end();
     vfs_text_free(was);
+    return 0;
 }
 
 /* Unmounting. */

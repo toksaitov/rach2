@@ -6609,7 +6609,6 @@ long sys_pivot_root(isr_params_t *params)
         since.on = 1;
         omnt = current_proc->fs->root_mnt;
         onode = current_proc->fs->root_node;
-        vfs_rename_settle(omnt ? omnt : vfs_root_mount());
         rc = omnt ? vfs_node_path(omnt, onode, oldroot, VFS_PATH_MAX) : 0;
         if (rc == 0 && !omnt) {
             k_strncpy(oldroot, "/", VFS_PATH_MAX);
@@ -21848,7 +21847,7 @@ static int32_t rename_root_names(const struct vfs_ref *opar, const char *oleaf,
     }
     if (flags & RENAME_NOREPLACE) {
         rc = walk_handoff(st);
-        return rc != 0 ? rc : vfs_rename(opar, oleaf, npar, nleaf, NULL);
+        return rc != 0 ? rc : vfs_rename(opar->mnt, opar->node, oleaf, npar->node, nleaf);
     }
     rc = npar->mnt->type->ops->lookup(npar->mnt, npar->node, nleaf, &found);
     if (rc == 0) {
@@ -21873,7 +21872,7 @@ static int32_t rename_root_names(const struct vfs_ref *opar, const char *oleaf,
         }
     }
     rc = walk_handoff(st);
-    return rc != 0 ? rc : vfs_rename(opar, oleaf, npar, nleaf, NULL);
+    return rc != 0 ? rc : vfs_rename(opar->mnt, opar->node, oleaf, npar->node, nleaf);
 }
 
 /**
@@ -21974,9 +21973,9 @@ static int32_t rename_mounted_names(const struct vfs_ref *opar, const char *olea
         rc = walk_handoff(st);
     }
     if (rc == 0 && (flags & (RENAME_EXCHANGE | RENAME_WHITEOUT))) {
-        rc = vfs_rename_flags(opar, oleaf, npar, nleaf, (uint32_t)flags, &h);
+        rc = vfs_rename_flags(opar->mnt, opar->node, oleaf, npar->node, nleaf, (uint32_t)flags);
     } else if (rc == 0) {
-        rc = vfs_rename(opar, oleaf, npar, nleaf, &h);
+        rc = vfs_rename(opar->mnt, opar->node, oleaf, npar->node, nleaf);
     }
     vfs_rename_unlock(&h);
     return rc;

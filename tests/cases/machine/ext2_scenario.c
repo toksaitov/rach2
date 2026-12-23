@@ -44,7 +44,6 @@ static const struct probe probes[] = {
     {"vfsprobe", "/vfsprobe"},
     {"mapmusl", "/musl/mapmusl"},
     {"inodechurnmusl", "/musl/inodechurnmusl"},
-    {"renlockmusl", "/musl/renlockmusl"},
     {"tmpfilemusl", "/musl/tmpfilemusl"},
 };
 

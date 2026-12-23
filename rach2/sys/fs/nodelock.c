@@ -318,8 +318,7 @@ static int rename_children(const struct rename_names *r, struct vfs_rename_hold 
 
     rename_child(base, r->opar, r->oleaf, &c, &c2, &cdir);
     rename_child(base, r->npar, r->nleaf, &t, &t2, &tdir);
-    h->dirs = cdir || tdir;
-    if (h->dir[1].mnt && (c2 != seen->cino || t2 != seen->tino)) {
+    if (h->renaming && (c2 != seen->cino || t2 != seen->tino)) {
         if (c.node) {
             put_node(base, c.node);
         }
@@ -363,7 +362,6 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
     uint64_t oino = 0, nino = 0;
     struct rename_names r;
     struct rename_seen seen;
-    int alone = 0; /* the rename lock is taken for a rename in one directory too */
     int rc;
 
     r.base = base;
@@ -386,10 +384,10 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
             return rc;
         }
         k_memset(&seen, 0, sizeof(seen));
-        if (oino != nino || alone) {
+        if (oino != nino) {
             sleep_lock_take(&base->rename);
             h->renaming = base;
-            rc = oino != nino ? rename_order(&r, oino, nino, h, &seen) : 0;
+            rc = rename_order(&r, oino, nino, h, &seen);
             if (rc != 0) {
                 sleep_lock_give(&base->rename);
                 return rc;
@@ -402,10 +400,7 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
             sleep_lock_subclass(0);
         }
         if (rename_children(&r, h, &seen) == 0) {
-            if (!h->dirs || h->renaming) {
-                return 0;
-            }
-            alone = 1;
+            return 0;
         }
         vfs_rename_unlock(h);
     }
@@ -418,33 +413,19 @@ void vfs_rename_unlock(struct vfs_rename_hold *h)
     for (i = 1; i >= 0; i--) {
         vfs_child_unlock(&h->child[i]);
     }
-    if (vfs_file_locked(h->dir[0].mnt)) {
+    if (!vfs_file_locked(h->dir[0].mnt)) {
+        vfs_ns_unlock(h->dir[0].mnt);
+    } else {
         for (i = 1; i >= 0; i--) {
             if (h->dir[i].mnt) {
                 vfs_node_unlock(&h->dir[i]);
             }
         }
     }
-    if (h->moved) {
-        vfs_places_renamed(base_of(h->dir[0].mnt));
-    }
-    if (!vfs_file_locked(h->dir[0].mnt)) {
-        vfs_ns_unlock(h->dir[0].mnt);
-    }
     if (h->renaming) {
         sleep_lock_give(&h->renaming->rename);
     }
     k_memset(h, 0, sizeof(*h));
-}
-
-void vfs_rename_settle(struct vfs_mount *mnt)
-{
-    struct vfs_mount *base = base_of(mnt);
-
-    if (base->type->file_locked) {
-        sleep_lock_take(&base->rename);
-        sleep_lock_give(&base->rename);
-    }
 }
 
 int vfs_cover_lock(const struct vfs_ref *tref)
