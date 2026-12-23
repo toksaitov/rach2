@@ -314,19 +314,25 @@ int net_trylock(uint32_t *flags)
     return 1;
 }
 
+/** The depth falls last, when the locks are given back: an NMI on the way,
+ * whose record goes to netconsole, finds the processor in a bracket that it may
+ * not use, and `net_trylock` fails. */
 void net_unlock(uint32_t flags)
 {
     struct percpu *me = this_cpu();
 
-    if (--me->net_depth == 0 && !k_panicking()) {
+    if (me->net_depth == 1 && !k_panicking()) {
         lockdep_release(&net_all.dep, NET_CALLER);
         if (me->net_alone) {
             me->net_alone = 0;
+            k_barrier();
             net_give_all(net_cpu_end);
         } else {
             raw_spin_unlock(&net_cpus[arch_cpu_id()].own.lock);
         }
+        k_barrier();
     }
+    me->net_depth--;
     kirq_restore(flags);
 }
 
