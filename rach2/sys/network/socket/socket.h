@@ -2,10 +2,11 @@
 #define _SOCKET_H_
 
 #include "../../lib/kint.h"
+#include "../../lib/spinlock.h"
 #include "address.h"
+#include "socklock.h"
 #include "../../proc/process.h"
 #include "../../proc/wait_queue.h"
-#include "../../fs/sleeplock.h"
 
 /*
  * socket: the kernel object behind a descriptor of type FD_TYPE_SOCKET, for
@@ -14,6 +15,13 @@
  * the live sockets. Its reference count has one for each descriptor that refers
  * to it, which fork, dup and a descriptor passed over a local socket add to,
  * and the socket is torn down when the last goes.
+ *
+ * A stream is guarded by its own lock (socklock.h): a call takes it with
+ * `socket_lock`, a segment or a timer with `socket_lock_spin`, and what those
+ * find of a socket that a call has they leave to that call. What a stream sends
+ * goes through the parts of the network that the big lock guards, so a call
+ * takes that lock too, for as long as it sends (`net_enter`). The big lock and
+ * `net_lock` guard every other type.
  */
 
 #define SOCK_STREAM         1 /* TCP */
@@ -243,6 +251,10 @@ struct sock_fprog_k; /* defined in sockfilter.h */
 typedef struct socket {
     struct socket *next; /* the list of live sockets */
     int in_use;
+    /* A stream's: it guards the members below that a call or a segment
+     * changes, and the control block, `tcb`; not the list's, the counts' or
+     * those `accept_lock` guards. */
+    struct sock_lock lock;
     /* Who uses the socket: its descriptors, a call that sleeps on it, and a
      * listener's queue before accept (`socket_ref`). With the last the socket
      * is closed. */
@@ -377,10 +389,16 @@ typedef struct socket {
 
     /* A listener's connections not yet accepted: a ring with `accept_head`
      * the oldest and `accept_tail` the next free place, empty when the two
-     * are equal. */
+     * are equal. `accept_lock` guards the ring, `listening`, which only the
+     * call that has the socket changes, and each store of `ready`. It is
+     * Linux's rskq_lock: a connection whose handshake ends has its own lock and
+     * may not take its listener's, and `accept` need not wait for a call that
+     * has the listener. It comes after a socket's lock, and nothing is taken
+     * under it. */
+    struct spinlock accept_lock;
     struct socket *accept_queue[SOCK_ACCEPT_BACKLOG];
     int accept_head, accept_tail;
-    int listening;
+    volatile int listening;
 
     /* The halves shut by shutdown(2), as Linux's sk_shutdown. On a stream
      * SOCK_RCV_SHUTDOWN, from SHUT_RD, makes a read of an empty stream the
@@ -391,16 +409,16 @@ typedef struct socket {
      * SOCK_RCV_SHUTDOWN ends a blocking receive of an empty queue with 0
      * and has poll report POLLIN and POLLRDHUP, SOCK_SEND_SHUTDOWN has a
      * send fail with EPIPE and no SIGPIPE, and both bits have poll report
-     * POLLHUP. A raw socket's send still goes. Written under `net_lock`. */
+     * POLLHUP. A raw socket's send still goes. */
     int shutdown;
 
     /*
      * Identity, for the files that report sockets. `inode` is this socket's
      * number in the one namespace `/proc/net/tcp`, `/proc/<pid>/fd/N` and
-     * `fstat` all report it by (`socket_inode_next`). `uid` is the owner: the
-     * effective uid of the process that made the socket, or for a passive
-     * connection, which is allocated in receive context with no process to
-     * ask, the listener's.
+     * `fstat` all report it by (`socket_number`), and 0 for a connection not
+     * yet accepted, as on Linux. `uid` is the owner: the effective uid of the
+     * process that made the socket, or for a passive connection, which is
+     * allocated in receive context with no process to ask, the listener's.
      */
     uint32_t inode;
     uint32_t uid;
@@ -432,14 +450,14 @@ typedef struct socket {
      * that a reader with no lock loads one consistent answer, once. 0 and
      * unused for the other types. */
     volatile uint32_t ready;
+    /* Counts the stores of `ready`: a call that waits for the stream gives
+     * up its lock, and a count that has moved says that what it waits for may
+     * have come (`socket_stream_wait`). */
+    volatile uint32_t changes;
     /* The processes and pollers waiting for data, room, a connection or an
      * accept. A wake from the receive path wakes every one; each checks its
      * own condition again. */
     wait_queue_t waiters;
-    /* Held by a stream receive from its start to its return but for its
-     * waits for data, as Linux's lock_sock, so that no other reader takes
-     * bytes while it brings in a destination (`stream_readv`). */
-    struct sleep_lock recv_lock;
 
     /* AF_NETLINK only: the socket's port id and its queue of answers
      * (netlink.c). */
@@ -496,6 +514,29 @@ typedef struct socket {
  * a byte that comes the moment after is the next receive's. */
 #define SOCKET_EMPTY(sock) ((sock)->type == SOCK_STREAM && ((sock)->ready & SOCK_READY_EMPTY) != 0)
 
+/**
+ * Take the stream `sock` for a call, as Linux's lock_sock, waiting while
+ * another call has it; nothing for a socket of another type, which the big lock
+ * guards. The caller may sleep, holds no spinlock, and may sleep and copy to
+ * and from user memory while it has the socket.
+ */
+void socket_lock(struct socket *sock);
+
+/** Let go of what `socket_lock` took, after the segments and the timer's work
+ * that came meanwhile. The caller has a reference to `sock` or a hold on it. */
+void socket_unlock(struct socket *sock);
+
+/** Take the spinlock of the stream `sock` in the code of a segment or of a
+ * timer, and return the flags for `socket_unlock_spin`. The socket is the
+ * caller's only when `sock_owned` then says 0. */
+uint32_t socket_lock_spin(struct socket *sock);
+
+/** `socket_lock_spin` for a new connection under its listener's lock. */
+uint32_t socket_lock_spin_nested(struct socket *sock);
+
+/** Let go of what `socket_lock_spin` took. */
+void socket_unlock_spin(struct socket *sock, uint32_t flags);
+
 /** Have `sock`, which has none yet, belong to the cgroup `group`, holding a
  * reference to it until the socket's end; NULL leaves it with none. The
  * caller holds the big lock. */
@@ -506,7 +547,7 @@ void socket_set_group(struct socket *sock, struct cgroup *group);
  * its values, the give-up, the interface, the mark, the buffers, the
  * priority, the linger, the time limits, the flags, the hop limits, the
  * class or type of service, the lock of the filter and the cgroup; TCP
- * gives it a copy of the filter itself. The caller holds `net_lock`. */
+ * gives it a copy of the filter itself. The caller has `from`. */
 void socket_take_options(struct socket *to, const struct socket *from);
 
 /** The interface a datagram the IP layer is delivering came in on: the
@@ -543,6 +584,15 @@ uint64_t socket_deadline(const struct socket *sock, int send);
 int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline);
 
 /**
+ * `socket_wait` for a call that has the stream `sock`: the socket is let go for
+ * each sleep and taken again after it, as Linux's sk_wait_event, and `cond` is
+ * asked only while the caller has it. Whatever the caller read of the
+ * connection before may have changed when this returns, whether or not it
+ * slept.
+ */
+int socket_stream_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline);
+
+/**
  * Before the last close of `sock` by a process, obey SO_LINGER as Linux's
  * tcp_close does: a stream whose linger is on with 0 seconds is reset and
  * its queued data dropped (`tcp_forget_queued`); with more, and no unread
@@ -573,13 +623,19 @@ void socket_init(void);
 /**
  * Allocate a socket of `type`, SOCK_STREAM, SOCK_DGRAM or SOCK_RAW, from the
  * heap and put it on the list: AF_INET, one reference, the default hop limit
- * and a new inode number. Returns NULL with no memory. The caller sets the
+ * and no inode number. Returns NULL with no memory. The caller sets the
  * family, the protocol and the owner's uid, since whether there is a process
  * to take the uid from depends on the caller's context. Takes the list's lock
  * itself, and may be called from the receive path, where an incoming SYN
  * allocates one.
  */
 struct socket *socket_alloc(int type);
+
+/** Give `sock`, which gets its first descriptor, its inode number
+ * (`socket_inode_next`), as Linux numbers a socket at socket(2) or accept(2)
+ * and no connection before. The caller may sleep and does not have the
+ * socket. */
+void socket_number(struct socket *sock);
 
 /** Whether `s` was made in a network namespace other than the first. A raw
  * or packet socket of one takes nothing and sends nothing; a TCP or UDP
@@ -670,10 +726,16 @@ void socket_leave_groups6(struct socket *sock);
  * socket's state, remove a packet, raw or UDP socket's binding, or close a
  * stream's connection (`tcp_close`, after which the block finishes the close
  * on its own); release a listener's connections not yet accepted; and take
- * the socket off the list and free it. NULL is ignored. Takes `net_lock`
- * itself, and may be called from the receive path.
+ * the socket off the list and free it. NULL is ignored. The caller may sleep
+ * and does not have the socket.
  */
 void socket_unref(struct socket *sock);
+
+/** `socket_unref` for a stream the caller has, by `socket_lock` or
+ * `socket_lock_spin`, and whose record it holds past this (`socket_hold`, or
+ * a block of the socket's), so that it can let the lock go. Any context, under
+ * the big lock (`net_enter`). */
+void socket_unref_locked(struct socket *sock);
 
 /**
  * Queue the UDP payload of `len` bytes at `data`, from `src_ip`:`src_port`,
@@ -778,23 +840,34 @@ void socket_dgram_sender(struct socket *sock, net_addr_t *src_ip, uint16_t *src_
 /*
  * The stream side. The TCP layer calls `socket_tcp_accept`,
  * `socket_tcp_connected`, `socket_tcp_writable`, `socket_tcp_deliver`,
- * `socket_tcp_hold`, `socket_tcp_release` and `socket_tcp_fin` with
- * interrupts off, from its receive path, its timers and a change of this
- * machine's addresses; the send and the receives are for system calls. Each
- * ignores a NULL socket, and a send or a receive returns -1 for one.
+ * `socket_tcp_hold`, `socket_tcp_release` and `socket_tcp_fin` from its
+ * receive path and its timers, with interrupts off; the send and the receives
+ * are for system calls. The caller of each has the socket but where it says
+ * otherwise. Each ignores a NULL socket, and a send returns -1 for one.
  */
 
-/** Whether the accept queue of `listen_sock` has no room for a connection. */
+/** Whether the accept queue of `listen_sock` has no room for a connection. A
+ * look with no lock, good for the moment: `socket_tcp_accept` judges again. */
 int socket_accept_full(const struct socket *listen_sock);
 
-/** Queue the established connection `conn_sock` on the listener
- * `listen_sock` and wake its waiters. With the queue full the connection is
- * closed and freed instead (`socket_unref`). */
+/** Have the stream `sock`, whose block is in LISTEN, take connections. */
+void socket_listen(struct socket *sock);
+
+/** Stop the listener `sock`: it takes no more connections, its block goes
+ * with the handshakes it began (`tcp_close`), and each connection not yet
+ * accepted is reset and its socket released. */
+void socket_unlisten(struct socket *sock);
+
+/** Queue the established connection `conn_sock`, which the caller has and holds
+ * past this, on the listener `listen_sock`, whose record the caller holds, and
+ * wake its waiters. With the queue full the connection is closed instead, and
+ * reset when the listener has stopped since the SYN. */
 void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock);
-/** Empty the accept queue of `listen_sock`, which is closing or stopping:
- * each connection is reset (`tcp_forget_queued`) and its socket released.
- * Takes `net_lock` itself. */
-void socket_tcp_forget_queue(struct socket *listen_sock);
+
+/** Take the oldest connection off the accept queue of `listen_sock`, with the
+ * reference it was queued with; NULL when none waits or the socket no longer
+ * listens. The caller need not have the listener. */
+struct socket *socket_tcp_dequeue(struct socket *listen_sock);
 /** Wake every waiter of `sock` when its connection is established or ends. */
 void socket_tcp_connected(struct socket *sock);
 /** Wake a writer or a poller for output when an ACK frees send-ring room. */
@@ -808,11 +881,12 @@ void socket_tcp_writable(struct socket *sock);
  * out, -EINTR on a signal, the error recorded for a connection that has one, or
  * for a socket a shutdown in SYN_SENT left with none, and -EPIPE for one
  * past its handshake and no longer in a sending state or shut for sending.
- * `buf` is a user buffer the caller has brought in (`user_buffer_ok`);
- * after a wait this brings it in again, and returns -EFAULT, with nothing
- * queued, when it no longer can.
+ * `buf` is a user buffer, from which what can be read is sent, or -EFAULT
+ * returned when its first byte cannot, as Linux's tcp_sendmsg does. The
+ * caller does not have the socket: this takes it for the call but for the
+ * waits.
  */
-int socket_tcp_send(struct socket *sock, const uint8_t *buf, int len, int nonblock);
+int socket_tcp_send(struct socket *sock, const uint8_t __user *buf, int len, int nonblock);
 /** Copy in-order stream bytes into the receive ring and wake a reader;
  * returns the count taken, less than `len` when the ring was nearly full, so
  * that the caller advances `rcv_nxt` by only what fit and the peer sends the
@@ -825,28 +899,26 @@ uint16_t socket_tcp_hold(struct socket *sock, uint32_t offset, const uint8_t *da
 /** Make `n` bytes kept past the receive ring's tail readable, once the hole
  * before them is filled, and wake a reader. */
 void socket_tcp_release(struct socket *sock, uint32_t n);
-/**
- * Wait for stream bytes, the peer's FIN or the connection's end, until
- * `deadline`, which the call took once at its start (`socket_deadline`), and
- * copy up to `len` bytes to `buf`, or SOCK_EAGAIN
- * when the time ran out first. Returns the count copied; 0 at the end of input,
- * the FIN with nothing buffered or a block a shutdown detached; with
- * nothing buffered on a reset or closed connection, the error recorded for
- * it or -ECONNRESET; -ENOTCONN for a stream that never connected; -EINTR;
- * or -EFAULT, with the bytes left in the ring, when `buf`, a user buffer,
- * can no longer be brought in after the wait. With `peek` the bytes stay in
- * the ring for the next receive (MSG_PEEK), and the window does not change.
- */
-int socket_tcp_recv(struct socket *sock, uint8_t *buf, int len, int peek, uint64_t deadline);
-/** `socket_tcp_recv` without the wait (MSG_DONTWAIT): SOCK_EAGAIN where it
- * would wait. */
-int socket_tcp_try_recv(struct socket *sock, uint8_t *buf, int len, int peek);
-/** Copy queued stream bytes from `off` past the next unread one, leaving
- * them queued; 0 when there are none. */
-int socket_tcp_peek_at(struct socket *sock, uint32_t off, uint8_t *buf, int len);
-/** The stream bytes queued for a read of `sock`, which a read takes without
- * waiting; 0 for a socket with no connection or a listener. */
-uint32_t socket_tcp_queued(const struct socket *sock);
+/** What a receive of the stream `sock` answers with no byte queued: 0 at the
+ * end of input, the peer's FIN or a socket shut for receiving; the error
+ * recorded for the connection, which this takes, or -ECONNRESET for a closed
+ * one with none; -ENOTCONN for a listener or a stream that never connected; or
+ * SOCK_EAGAIN, for which a receive waits. */
+int socket_tcp_empty(struct socket *sock);
+/** Wait, for a receive that found nothing (`socket_tcp_empty`), until bytes
+ * are queued, the input or the connection ends, or `deadline`, which the call
+ * took once at its start (`socket_deadline`), with the socket let go for the
+ * sleep. Returns 0, SOCK_EAGAIN when the time ran out, or -EINTR. */
+int socket_tcp_wait(struct socket *sock, uint64_t deadline);
+/** Copy the `len` queued bytes of `sock` that lie `off` bytes past the next
+ * unread one to the user buffer `buf`, leaving them queued: 0, or -EFAULT when
+ * `buf` cannot be written whole. The caller has seen that they are queued
+ * (`socket_tcp_buffer`) since it took the socket. */
+int socket_tcp_copy(const struct socket *sock, uint32_t off, uint8_t __user *buf, uint32_t len);
+/** Take the `n` bytes just copied off the receive queue of `sock`. The caller
+ * then tells the peer of the room (`tcp_window_update`) before it waits or
+ * returns. */
+void socket_tcp_take(struct socket *sock, uint32_t n);
 /** The bytes from `off` past the next unread one of `sock` to the end of the
  * receive buffer they lie in, the most a stream receive takes from there
  * as one copy, as Linux's tcp_recvmsg_locked copies one sk_buff at a time;
@@ -871,17 +943,11 @@ void socket_tcp_fin(struct socket *sock);
  * Whoever changes what the answer is made of (the connection's state, error,
  * end of input, receive counts or send room, the halves shut, the accept
  * queue, `listening`, or whether the socket has a block) publishes before
- * the `net_lock` bracket of the change ends and before it wakes a waiter.
- * The caller holds the big lock.
+ * it lets the socket go and before it wakes a waiter; the lock checker's kernel
+ * judges `ready` at each release of the lock and panics when a change was not
+ * published. The caller has the socket.
  */
 void socket_publish(struct socket *sock);
-
-#ifdef RACH2_LOCKDEP
-/** Panic when the `ready` of a live stream is not what its state answers: a
- * change was not published. The tick calls it in the lock checker's kernel,
- * under the big lock with interrupts off. */
-void socket_ready_check(void);
-#endif
 
 /**
  * The events among `events` that `sock` is ready for now, with POLLERR and

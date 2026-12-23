@@ -22,8 +22,8 @@
  *     sleeping lock may stand over, until `sock_unlock`.
  *   - An arrival takes the spinlock (`sock_lock_spin`) and asks
  *     `sock_owned`. When no call has the socket it does its work there, under
- *     the spinlock. When one has, it leaves the work to that call: a packet
- *     on the queue (`sock_later`), anything else as a bit (`sock_put_off`).
+ *     the spinlock. When one has, it leaves the work to that call
+ *     (`sock_later`).
  *   - `sock_unlock` does what was left, and only then lets the socket go.
  *
  * So whoever reads or writes what the lock guards holds the spinlock with
@@ -52,37 +52,31 @@ struct sock_lock {
     volatile int owned;         /* a call has the socket; under `slock` */
     const void *volatile owner; /* that call's thread, for the checks */
     wait_queue_t wq;            /* the calls that wait for the socket */
-    /* What was left meanwhile, in the order it came, its bytes, and the bits
-     * of `sock_put_off`; under `slock`. */
+    /* What was left meanwhile, in the order it came, and its bytes; under
+     * `slock`. */
     struct sock_late *late, *late_last;
     uint32_t late_bytes;
-    unsigned int put_off;
-    /* Does what the bits `bits` stand for, as `run` above; NULL for a socket
-     * nobody leaves any. Linux's `release_cb`. */
-    void (*release)(struct sock_lock *l, unsigned int bits);
 #ifdef RACH2_LOCKDEP
     struct lockdep_map dep; /* stands for "a call has the socket" */
 #endif
 };
 
-/** Make `l` the free lock of a new socket, with `release` for the bits of
- * `sock_put_off` or NULL. The locks made at one place are of one class for
- * the lock checker, named `name`, a string constant. */
+/** Make `l` the free lock of a new socket. The locks made at one place are of
+ * one class for the lock checker, named `name`, a string constant. */
 #ifdef RACH2_LOCKDEP
-#define sock_lock_init(l, name, release)                                   \
+#define sock_lock_init(l, name)                                            \
     do {                                                                   \
         static struct lockdep_key sock_key_, sock_spin_key_;               \
-        sock_lock_init_key((l), (release));                                \
+        sock_lock_init_key(l);                                             \
         lockdep_init_map(&(l)->slock.dep, "slock-" name, &sock_spin_key_); \
         lockdep_init_map(&(l)->dep, "sk_lock-" name, &sock_key_);          \
     } while (0)
 #else
-#define sock_lock_init(l, name, release) sock_lock_init_key((l), (release))
+#define sock_lock_init(l, name) sock_lock_init_key(l)
 #endif
 
 /** `sock_lock_init` but for the checker's classes. */
-void sock_lock_init_key(struct sock_lock *l,
-                        void (*release)(struct sock_lock *l, unsigned int bits));
+void sock_lock_init_key(struct sock_lock *l);
 
 /**
  * Take the socket for a call, sleeping while another call has it; a signal
@@ -123,10 +117,5 @@ int sock_owned(const struct sock_lock *l);
  * held and `sock_owned` said yes.
  */
 int sock_later(struct sock_lock *l, struct sock_late *late, uint32_t limit);
-
-/** Have the call that has the socket do what the bits `bits` stand for in
- * `release`, once, however often it is asked. The spinlock is held and
- * `sock_owned` said yes. */
-void sock_put_off(struct sock_lock *l, unsigned int bits);
 
 #endif /* _SOCKLOCK_H_ */

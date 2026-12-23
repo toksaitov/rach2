@@ -188,10 +188,11 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
 
 static int forget_queues; /* the accept queues emptied */
 
-/** Count an accept queue emptied by a listener's stop. */
-void socket_tcp_forget_queue(struct socket *listen_sock)
+/** Stop a listener as socket.c does, and count its accept queue emptied. */
+void socket_unlisten(struct socket *sock)
 {
-    (void)listen_sock;
+    sock->listening = 0;
+    tcp_close(sock);
     forget_queues++;
 }
 
@@ -282,26 +283,15 @@ uint16_t ip_checksum(const uint8_t *buf, uint16_t len)
     return (uint16_t)~sum;
 }
 
-/* The interrupt flag net_lock saves and clears, and an interrupt a row arms
-   to arrive just before the next net_lock masks interrupts. */
+/* The interrupt flag net_lock saves and clears. */
 static uint32_t irq_enabled = 1;
-static void (*before_net_lock)(void);
 
-/**
- * Take the network lock: when interrupts are enabled, run the interrupt
- * `before_net_lock` once, as one arriving just before the mask would; then
- * clear `irq_enabled` and return what it was.
- */
+/** Take the network lock: clear `irq_enabled` and return what it was. */
 uint32_t net_lock(void)
 {
     uint32_t flags = irq_enabled;
-    void (*interrupt)(void) = before_net_lock;
 
     irq_enabled = 0;
-    if (flags && interrupt) {
-        before_net_lock = 0;
-        interrupt();
-    }
     return flags;
 }
 
@@ -575,25 +565,11 @@ static void grow_window(struct socket *sock, struct tcb *conn, uint16_t port, ui
     n_segs = 0;
 }
 
-static struct tcb *reset_on_lock; /* the connection receive_reset resets */
-
-/**
- * Give `reset_on_lock` a reset from its peer at its next sequence number; armed
- * as `before_net_lock`, it arrives just before the next net_lock.
- */
-static void receive_reset(void)
-{
-    rx(reset_on_lock->remote_port, reset_on_lock->local_port, reset_on_lock->rcv_nxt,
-       reset_on_lock->snd_nxt, F_RST, 65535, NULL, 0);
-}
-
 /**
  * Check that tcp_send rejects a missing socket or connection, a negative length
  * and a closed connection; takes zero bytes, nothing into a full ring, and data
  * in ESTABLISHED and CLOSE_WAIT; and puts the interrupt flag back each time,
- * enabled or not. A reset that arrives just before tcp_send masks interrupts
- * fails the send, closes the connection, and leaves the ring and the wire
- * untouched.
+ * enabled or not.
  */
 static void test_send_checks(void)
 {
@@ -637,18 +613,34 @@ static void test_send_checks(void)
         conn->state = TCP_ESTABLISHED;
     }
     reset_all();
+}
+
+/**
+ * What arrives while a call has the socket waits for the call's end: data and a
+ * reset change nothing, are neither delivered nor answered, and leave the
+ * call's own send as it was; the end then delivers the data and closes the
+ * connection, in the order they came.
+ */
+static void test_send_owned(void)
+{
+    struct socket sock;
+    struct tcb *conn;
+    uint32_t peer_seq = 5000;
+    uint16_t lport;
+    const uint8_t byte = 'x', data[3] = {'a', 'b', 'c'};
+
+    reset_all();
     conn = open_conn(&sock, 80, &peer_seq, &lport);
-    reset_on_lock = conn;
-    before_net_lock = receive_reset;
-    CHECK("send rejects a reset before masking", tcp_send(&sock, &byte, 1) == -1);
-    CHECK("the pending reset was delivered", before_net_lock == NULL);
-    CHECK("reset closes the attached connection",
-          sock.tcb == conn && conn->state == TCP_CLOSED && conn->so_error == ECONNRESET);
-    CHECK("reset before send leaves the ring unchanged",
-          conn->send_ack == 0 && conn->send_head == 0 && conn->send_tail == 0);
-    CHECK("reset before send transmits nothing", n_segs == 0);
-    CHECK("reset refusal restores interrupts", irq_enabled == 1);
-    reset_on_lock = NULL;
+    model_owned = 1;
+    rx(80, lport, peer_seq, conn->snd_nxt, F_ACK, 65535, data, sizeof(data));
+    rx(80, lport, peer_seq + sizeof(data), conn->snd_nxt, F_RST, 65535, NULL, 0);
+    CHECK("what comes for a socket a call has waits",
+          conn->state == TCP_ESTABLISHED && conn->rcv_nxt == peer_seq && n_segs == 0);
+    CHECK("the call's own send goes out", tcp_send(&sock, &byte, 1) == 1 && n_segs == 1);
+    model_release(&sock);
+    CHECK("the call's end takes the data and then the reset",
+          conn->rcv_nxt == peer_seq + sizeof(data) && sock.tcb == conn &&
+              conn->state == TCP_CLOSED && conn->so_error == ECONNRESET);
     reset_all();
 }
 
@@ -3806,6 +3798,7 @@ int main(void)
 
     tcp_init();
     test_send_checks();
+    test_send_owned();
     reset_all();
     t = 0;
     for (i = 0; i < 40; i++) {

@@ -788,6 +788,25 @@ uint64_t socket_deadline(const struct socket *sock, int send)
     return 0;
 }
 
+/** Have the socket: one thread runs, and nothing arrives by itself. */
+void socket_lock(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** Let the socket go. */
+void socket_unlock(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** A stream's wait, whose socket the model does not let go. */
+int socket_stream_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
+}
+
 /** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
 int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
 {

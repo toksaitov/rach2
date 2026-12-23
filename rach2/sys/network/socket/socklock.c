@@ -30,8 +30,7 @@ static const void *sock_me(void)
     return current_proc ? (const void *)current_proc : (const void *)this_cpu();
 }
 
-void sock_lock_init_key(struct sock_lock *l,
-                        void (*release)(struct sock_lock *l, unsigned int bits))
+void sock_lock_init_key(struct sock_lock *l)
 {
     l->slock.locked = 0;
     l->owned = 0;
@@ -39,8 +38,6 @@ void sock_lock_init_key(struct sock_lock *l,
     wait_queue_init(&l->wq);
     l->late = l->late_last = NULL;
     l->late_bytes = 0;
-    l->put_off = 0;
-    l->release = release;
 }
 
 /** Take the socket `arg`, a `struct sock_lock`, when no call has it: 1 when
@@ -111,17 +108,12 @@ void sock_unlock(struct sock_lock *l)
         k_panic("socket: a thread lets go a socket it does not have");
     }
     flags = spin_lock_irqsave(&l->slock);
-    while (l->late || l->put_off) {
+    while (l->late) {
         struct sock_late *list = l->late;
-        unsigned int bits = l->put_off;
 
         l->late = l->late_last = NULL;
-        l->put_off = 0;
         spin_unlock_irqrestore(&l->slock, flags);
         sock_late_run(l, list);
-        if (bits && l->release) {
-            l->release(l, bits);
-        }
         flags = spin_lock_irqsave(&l->slock);
     }
     l->late_bytes = 0;
@@ -176,9 +168,4 @@ int sock_later(struct sock_lock *l, struct sock_late *late, uint32_t limit)
     l->late_last = late;
     l->late_bytes += late->bytes;
     return 1;
-}
-
-void sock_put_off(struct sock_lock *l, unsigned int bits)
-{
-    l->put_off |= bits;
 }

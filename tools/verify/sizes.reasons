@@ -247,11 +247,10 @@ rach2/sys/syscall_fs.c:copy_from_file params 8 the parameters are one copy's two
 rach2/sys/syscall_fs.c:copy_from_pipe params 7 the parameters are one copy's two ends, its count, whether it may wait and its buffer, as splice and copy_file_range give them
 rach2/sys/syscall_fs.c:sys_copy_file_range complexity 27 one system call's contract, its checks in the order the manual page lists the errors
 
-rach2/sys/syscall_net.c:do_connect complexity 32 one system call's contract, its checks in the order the manual page lists the errors
-rach2/sys/syscall_net.c:do_getsockopt complexity 51 a dispatcher, one arm per command, read as a table
+rach2/sys/syscall_net.c:sock_option_get complexity 42 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_net.c:do_recvfrom complexity 29 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:do_recvmsg complexity 41 one system call's contract, its checks in the order the manual page lists the errors
-rach2/sys/syscall_net.c:do_setsockopt complexity 67 a dispatcher, one arm per command, read as a table
+rach2/sys/syscall_net.c:sock_option_set complexity 31 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_net.c:socket_kind complexity 37 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_net.c:do_sendto_opt params 7 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:put_cmsg params 8 the parameters are the fields of one message; a struct for them would be filled and unpacked once

@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
+ * host-deps: rach2/sys/network/socket/socklock.c
  *
  * A datagram delivered to a UDP socket, and data delivered to a TCP
  * connection, wake the socket's queue for data alone, and data a full TCP
@@ -192,13 +193,43 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return -EINTR;
 }
 
-/** Make `l` free: no row reads a stream, which alone takes it. */
-void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags)
+/** As `wq_wait_event`: no row waits for a socket another call has. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
-    (void)record;
-    l->holder = -1;
-    l->depth = 0;
-    l->flags = flags;
+    return wq_wait_event(wq, cond, arg);
+}
+
+/** Nothing: the model has no other thread to offer the processor to. */
+void sched_give_way(void)
+{}
+
+/** Whether a call waits for a socket: never, with one thread. */
+int wq_active(const wait_queue_t *wq)
+{
+    (void)wq;
+    return 0;
+}
+
+/** Wake nobody, since nobody waits. */
+void wq_wake_first(wait_queue_t *wq, void (*fn)(struct process *first, void *arg), void *arg)
+{
+    (void)wq;
+    (void)fn;
+    (void)arg;
+}
+
+/** End the test: the kernel's own checks found a fault. */
+void k_panic(const char *why)
+{
+    printf("socket-wake-hosttest: panic: %s\n", why);
+    __builtin_trap();
+}
+
+/** Copy to the row's own memory, all of which can be written. */
+int copy_to_user(void __user *dst, const void *src, size_t n)
+{
+    k_memcpy((void *)dst, src, n);
+    return 0;
 }
 
 /** The wall clock `sock_dgq_put` stamps a datagram with: the epoch, since
@@ -219,6 +250,18 @@ uint32_t net_lock(void)
 void net_unlock(uint32_t flags)
 {
     (void)flags;
+}
+
+/** The network lock alone: the model has no other processor. */
+uint32_t net_enter(void)
+{
+    return net_lock();
+}
+
+/** Release what `net_enter` took. */
+void net_leave(uint32_t flags)
+{
+    net_unlock(flags);
 }
 
 /** Discard a kernel log record. */
@@ -275,7 +318,7 @@ uint32_t raw_head_src(struct socket *sock)
 
 /** Return -1 for a socket with no block, as the kernel's does; fail the row
  * otherwise, since no row sends on a connection. */
-int tcp_send(struct socket *sock, const uint8_t *buf, int len)
+int tcp_send(struct socket *sock, const uint8_t __user *buf, int len)
 {
     (void)buf;
     (void)len;
@@ -454,6 +497,26 @@ int netlink_ready(struct socket *sock)
     return 0;
 }
 
+/** Read up to `len` bytes of the stream `sock` into `buf` as a nonblocking
+ * read(2) does, one buffer: the bytes, or `socket_tcp_empty`'s answer. */
+static int stream_read(struct socket *sock, uint8_t *buf, uint32_t len)
+{
+    uint32_t n;
+    int rc;
+
+    socket_lock(sock);
+    n = socket_tcp_buffer(sock, 0);
+    if (n == 0) {
+        rc = socket_tcp_empty(sock);
+    } else {
+        rc = (int)(n < len ? n : len);
+        CHECK(socket_tcp_copy(sock, 0, buf, (uint32_t)rc) == 0, "the bytes queued can be copied");
+        socket_tcp_take(sock, (uint32_t)rc);
+    }
+    socket_unlock(sock);
+    return rc;
+}
+
 /**
  * The answers of a stream, a UDP socket and a listener after shutdown(2) or
  * a close, as the file's comment lists them.
@@ -474,9 +537,9 @@ static void shutdown_rows(void)
     block.so_error = ECONNRESET;
     tcp.tcb = &block;
     tcp.shutdown = SOCK_RCV_SHUTDOWN;
-    CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ECONNRESET,
+    CHECK(stream_read(&tcp, buf, sizeof(buf)) == -ECONNRESET,
           "a read after SHUT_RD of a reset connection gives ECONNRESET");
-    CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == 0, "and then the end of input");
+    CHECK(stream_read(&tcp, buf, sizeof(buf)) == 0, "and then the end of input");
 
     tcp.tcb = NULL;
     tcp.shutdown = 0;
@@ -488,8 +551,7 @@ static void shutdown_rows(void)
     k_memset(&tcp, 0, sizeof(tcp));
     tcp.type = SOCK_STREAM;
     socket_publish(&tcp);
-    CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ENOTCONN &&
-              socket_tcp_recv(&tcp, buf, sizeof(buf), 0, 0) == -ENOTCONN,
+    CHECK(stream_read(&tcp, buf, sizeof(buf)) == -ENOTCONN,
           "a read of a stream that never connected is ENOTCONN");
     CHECK(socket_poll(&tcp, (short)(POLLIN | POLLOUT | POLLRDHUP), NULL) ==
               (short)(POLLHUP | POLLOUT),
@@ -498,11 +560,9 @@ static void shutdown_rows(void)
     tcp.so_error = ECONNRESET;
     socket_publish(&tcp);
     CHECK((socket_poll(&tcp, 0, NULL) & POLLERR) != 0, "a recorded error polls POLLERR");
-    CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == -ECONNRESET,
+    CHECK(stream_read(&tcp, buf, sizeof(buf)) == -ECONNRESET,
           "shut for receiving, it reads a recorded error first");
-    CHECK(socket_tcp_try_recv(&tcp, buf, sizeof(buf), 0) == 0 &&
-              socket_tcp_recv(&tcp, buf, sizeof(buf), 0, 0) == 0,
-          "and then the end of input, with or without a wait");
+    CHECK(stream_read(&tcp, buf, sizeof(buf)) == 0, "and then the end of input");
     CHECK(socket_poll(&tcp, (short)(POLLIN | POLLOUT | POLLRDHUP), NULL) ==
               (short)(POLLHUP | POLLOUT | POLLIN | POLLRDHUP),
           "and polls POLLIN and POLLRDHUP beside POLLHUP and POLLOUT");
@@ -583,11 +643,11 @@ static void ready_rows(void)
     CHECK(socket_tcp_deliver(sock, bytes, sizeof(bytes)) == sizeof(bytes) &&
               answers(sock, POLLIN | POLLOUT, 0),
           "data polls POLLIN");
-    CHECK(socket_tcp_try_recv(sock, buf, 2, 0) == 2 && answers(sock, POLLIN | POLLOUT, 0),
+    CHECK(stream_read(sock, buf, 2) == 2 && answers(sock, POLLIN | POLLOUT, 0),
           "a read of a part leaves POLLIN");
-    CHECK(socket_tcp_try_recv(sock, buf, sizeof(buf), 0) == 2 && answers(sock, POLLOUT, 1),
+    CHECK(stream_read(sock, buf, sizeof(buf)) == 2 && answers(sock, POLLOUT, 1),
           "a read of the rest takes POLLIN back");
-    CHECK(socket_tcp_try_recv(sock, buf, sizeof(buf), 0) == SOCK_EAGAIN,
+    CHECK(stream_read(sock, buf, sizeof(buf)) == SOCK_EAGAIN,
           "where a receive finds nothing, as the word says");
     CHECK(socket_poll(sock, POLLIN, NULL) == 0, "and a poll for input alone answers nothing");
 
@@ -596,7 +656,7 @@ static void ready_rows(void)
     socket_tcp_fin(sock);
     CHECK(answers(sock, POLLIN | POLLRDHUP | POLLOUT | POLLHUP | POLLERR, 0),
           "a reset polls every event");
-    CHECK(socket_tcp_try_recv(sock, buf, sizeof(buf), 0) == -ECONNRESET &&
+    CHECK(stream_read(sock, buf, sizeof(buf)) == -ECONNRESET &&
               answers(sock, POLLIN | POLLRDHUP | POLLOUT | POLLHUP, 0),
           "and the read that takes its error takes POLLERR back");
 
@@ -606,8 +666,8 @@ static void ready_rows(void)
     CHECK(answers(sock, 0, 0), "a listener with no connection polls nothing");
     socket_tcp_accept(sock, conn);
     CHECK(answers(sock, POLLIN, 0), "and POLLIN with one");
-    socket_tcp_forget_queue(sock);
-    CHECK(answers(sock, 0, 0), "and nothing once the queue is empty");
+    CHECK(socket_tcp_dequeue(sock) == conn && answers(sock, 0, 0),
+          "and nothing once the queue is empty");
     CHECK(wakes == 5 && late == 0, "every wake came after its change was published");
     socket_unref(sock);
 }

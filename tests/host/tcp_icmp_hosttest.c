@@ -158,10 +158,11 @@ void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
 
 static int forget_queues; /* the accept queues emptied */
 
-/** Count an accept queue emptied by a listener's stop. */
-void socket_tcp_forget_queue(struct socket *listen_sock)
+/** Stop a listener as socket.c does, and count its accept queue emptied. */
+void socket_unlisten(struct socket *sock)
 {
-    (void)listen_sock;
+    sock->listening = 0;
+    tcp_close(sock);
     forget_queues++;
 }
 
