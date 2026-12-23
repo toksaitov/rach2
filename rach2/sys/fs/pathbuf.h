@@ -28,6 +28,10 @@ struct vfs_ref;
  */
 char *path_buf_get(void);
 
+/** Whether the calling thread has `n` pages that `path_buf_get` would give
+ * without asking the heap for one, which may sleep. */
+int path_buf_ready(int n);
+
 /** Keep a relative proc pathname on its directory's mount until buf is put. */
 void path_buf_set_mount(char *buf, struct vfs_mount *mnt);
 
@@ -114,8 +118,8 @@ void proc_cwd_read(const struct process *p, char *out);
  * Make `path` the working directory's path: 0, `-ENAMETOOLONG` past
  * `VFS_PATH_MAX`, or `-ENOMEM`, when the old path is kept. `path` may be the
  * current one. A caller that changes the directory too brackets both with
- * the walk sequence (`vfs_seq_begin`), so that a walk without the big lock
- * never takes the new path with the old directory.
+ * the walk sequence and the record's count (`vfs_dirs_change`), so that a
+ * walk without the big lock never takes the new path with the old directory.
  */
 int proc_cwd_set(struct process *p, const char *path);
 

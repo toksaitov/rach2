@@ -142,6 +142,7 @@ static void batch_description_row(void)
     ofd->vmnt = &mnt;
     ofd->vnode = node;
     ofd->fhandle = handle;
+    fd_install(&parent, fd);
     child = fd_table_dup(&parent);
     check(child != NULL, "fork copies the description pointer");
     if (!child) {

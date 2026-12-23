@@ -51,7 +51,7 @@ int vfs_mount_seen_word(const struct vfs_mount *m)
 
 int vfs_mount_unseen(const struct vfs_mount *m)
 {
-    return m->ns_seen.count == 0;
+    return *(volatile const uint32_t *)&m->ns_seen.count == 0;
 }
 
 int vfs_mount_ns_id(const struct vfs_mount *m)

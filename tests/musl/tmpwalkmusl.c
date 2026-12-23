@@ -14,20 +14,23 @@
  *              or a long target and a file are replaced by a rename over
  *              them, a directory is covered by a bind mount and uncovered, by
  *              umount and by MNT_DETACH, an access ACL is replaced by another
- *              that grants the same, and a tmpfs with a file is mounted and
- *              detached;
+ *              that grants the same, one that shuts out the directory's group
+ *              is set and taken away again, as setfacl -b does, and a tmpfs
+ *              with a file is mounted and detached;
  *     MOVERS   processes that make, rename, exchange, link and unlink files,
  *              symbolic links and directories of random names;
  *     WALKERS  processes that take these paths by stat, access, open and
  *              readlink, one of them as a user whom only the ACL lets
- *              through, and keep some files open past their removal.
+ *              through, who also tries to reach DEVICE by way of the shut
+ *              directory, and keep some files open past their removal.
  *
  * A path that is always there must be found by every walk, and lead to one of
- * the files that it may name, whole; an unmount that waits for a call in the
- * mount or is refused is no reason for EBUSY. None of these paths climbs out
- * of the bind mount, since `..` stays in one that was detached during the
- * walk. A random name is found or is ENOENT, and a file opened by it holds
- * its own bytes. A name never made is ENOENT.
+ * the files that it may name, whole; the shut directory must refuse its group
+ * at every moment, since neither state lets it in; an unmount that waits for a
+ * call in the mount or is refused is no reason for EBUSY. None of these paths
+ * climbs out of the bind mount, since `..` stays in one that was detached
+ * during the walk. A random name is found or is ENOENT, and a file opened by
+ * it holds its own bytes. A name never made is ENOENT.
  *
  * Every BUSY_MS all rest: the walkers close their files, the random names are
  * removed, and the tmpfs must have as many blocks and inodes free as at the
@@ -71,6 +74,7 @@
 #define NAMES    20u
 #define CROWD    200u /* the names of a directory too large to be read with interrupts off */
 #define HELD     24u  /* the files a walker keeps open */
+#define SHUTS    100u /* how often one change shuts ROOT/shut, a few microseconds each */
 #define BUSY_MS  400
 #define USER     1000u
 #define NO_ID    0xFFFFFFFFu
@@ -226,31 +230,54 @@ static void judge(int fd, const char *path, uint32_t tags)
     }
 }
 
-/** Give ROOT/acl the access ACL number `k` of two: only root and USER may
- * search it by either. */
-static void set_acl(unsigned k)
+/* An entry of an access ACL, as acl(5) numbers the tags: 1 the owner, 2 the
+ * user `id`, 4 the group, 16 the mask and 32 the others. */
+struct entry {
+    uint16_t tag, perm;
+    uint32_t id;
+};
+
+/** Give `path` the access ACL of the `n` entries at `e`, at most six. */
+static void put_acl(const char *path, const struct entry *e, unsigned n)
 {
-    /* The owner, USER, another user in one of the two, the group, the mask
-     * and the others, as acl(5) numbers them. */
-    static const struct entry {
-        uint16_t tag, perm;
-        uint32_t id;
-    } ENTRY[6] = {{1, 7, NO_ID}, {2, 5, USER},   {2, 7, USER + 1},
-                  {4, 0, NO_ID}, {16, 7, NO_ID}, {32, 0, NO_ID}};
     struct {
         uint32_t version;
         struct entry e[6];
     } a;
-    unsigned i, n = 0;
 
     a.version = 2;
-    for (i = 0; i < 6; i++) {
-        if (i != 2 || k) {
-            a.e[n++] = ENTRY[i];
-        }
+    memcpy(a.e, e, n * sizeof(*e));
+    if (setxattr(path, "system.posix_acl_access", &a, 4 + 8 * n, 0) != 0) {
+        fail("setxattr of the ACL of %s: errno %d", path, errno);
     }
-    if (setxattr(ROOT "/acl", "system.posix_acl_access", &a, 4 + 8 * n, 0) != 0) {
-        fail("setxattr of the ACL: errno %d", errno);
+}
+
+/** Give ROOT/acl the access ACL number `k` of two: only root and USER may
+ * search it by either. */
+static void set_acl(unsigned k)
+{
+    static const struct entry ONE[] = {
+        {1, 7, NO_ID}, {2, 5, USER}, {4, 0, NO_ID}, {16, 7, NO_ID}, {32, 0, NO_ID}};
+    static const struct entry TWO[] = {{1, 7, NO_ID}, {2, 5, USER},   {2, 7, USER + 1},
+                                       {4, 0, NO_ID}, {16, 7, NO_ID}, {32, 0, NO_ID}};
+
+    put_acl(ROOT "/acl", k ? TWO : ONE, k ? 6 : 5);
+}
+
+/** Give ROOT/shut an access ACL, whose mask is then the mode's group bits,
+ * and take it away by one of three entries that equals the mode 0700, SHUTS
+ * times. Its group, USER's, may not search it by either. */
+static void shut(void)
+{
+    static const struct entry LIST[] = {
+        {1, 7, NO_ID}, {2, 7, USER + 1}, {4, 0, NO_ID}, {16, 7, NO_ID}, {32, 0, NO_ID}};
+    static const struct entry MODE[] = {{1, 7, NO_ID}, {4, 0, NO_ID}, {32, 0, NO_ID}};
+
+    unsigned i;
+
+    for (i = 0; i < SHUTS; i++) {
+        put_acl(ROOT "/shut", LIST, 5);
+        put_acl(ROOT "/shut", MODE, 3);
     }
 }
 
@@ -308,6 +335,7 @@ static void change(unsigned self)
             break;
         }
         set_acl(draw(2));
+        shut();
         count(&board->acls);
         break;
     case 4:
@@ -453,6 +481,20 @@ static void walk_kept(int held[HELD], int user)
     count(&board->walks);
 }
 
+/** Try, as USER, a file of the volume by way of ROOT/shut, where the volume is
+ * bound: a walk that ends on ext2 goes through a tmpfs without the big lock. */
+static void walk_shut(void)
+{
+    struct stat st;
+
+    if (stat(ROOT "/shut/in/keep", &st) == 0) {
+        fail("stat went through shut, which refuses its group");
+    } else if (errno != EACCES) {
+        fail("stat through shut: errno %d", errno);
+    }
+    count(&board->walks);
+}
+
 /** Walk a random name, or one that no process makes. */
 static void walk_random(int held[HELD])
 {
@@ -539,6 +581,9 @@ static void run(unsigned self)
             move(self);
         } else if (user || draw(3) != 0) {
             walk_kept(held, user);
+            if (user && have_disk) {
+                walk_shut();
+            }
         } else {
             walk_random(held);
         }
@@ -599,8 +644,9 @@ static void prepare(const char *device)
         {"m/keep", T_M},     {"n/keep", T_N}, {"m/a/b/keep", T_M},   {"n/a/b/keep", T_N},
         {"acl/keep", T_ACL}, {"f", T_F},      {"many/keep", T_MANY},
     };
-    static const char *const NEW[] = {"x",   "y",     "v0",    "v1",  "m",    "n", "m/a",
-                                      "n/a", "m/a/b", "n/a/b", "acl", "many", "t", "disk"};
+    static const char *const NEW[] = {"x",   "y",    "v0",    "v1",     "m",   "n",
+                                      "m/a", "n/a",  "m/a/b", "n/a/b",  "acl", "many",
+                                      "t",   "disk", "shut",  "shut/in"};
     char path[96];
     unsigned i;
 
@@ -612,6 +658,8 @@ static void prepare(const char *device)
         snprintf(path, sizeof(path), ROOT "/%s", NEW[i]);
         must(mkdir(path, 0755), path);
     }
+    must(chmod(ROOT "/shut", 0700), "chmod");
+    must(chown(ROOT "/shut", 0, USER), "chown");
     for (i = 0; i < DIRS; i++) {
         snprintf(path, sizeof(path), ROOT "/d%u", i);
         must(mkdir(path, 0755), path);
@@ -635,6 +683,7 @@ static void prepare(const char *device)
         make(ROOT "/disk/f", T_F, 1);
         must(symlink(ROOT, ROOT "/disk/up"), "symlink");
         must(symlink(FAR, ROOT "/disk/far"), "symlink");
+        must(mount(ROOT "/disk", ROOT "/shut/in", NULL, MS_BIND, NULL), "bind of the volume");
         have_disk = 1;
     }
 }
@@ -733,6 +782,7 @@ int main(int argc, char **argv)
     }
     counts(ms);
     if (have_disk) {
+        must(umount(ROOT "/shut/in"), "umount of the volume's bind");
         must(umount(ROOT "/disk"), "umount of the volume");
     }
     must(umount(ROOT), "umount");

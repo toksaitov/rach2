@@ -4967,7 +4967,8 @@ static const struct debugfs_text_ops lockdep_inject_ops = {lockdep_inject_show,
 
 /** Start the processors past the first (`smp_start`), register their
  * devices (`platform_cpus_started`), give virtio-net a queue pair for each
- * (`virtio_net_cpus_started`), and start the lockup detectors on all of them
+ * (`virtio_net_cpus_started`) and each mount a line of visits for each
+ * (`vfs_cpus_started`), and start the lockup detectors on all of them
  * (`watchdog_init`), the grace-period thread (`rcu_init`), the flusher
  * (`writeback_init`) and khugepaged (`thp_init`), then register bkl/calls,
  * bkl/profile, bkl/long, bkl/tick, bkl/trace, cputime_test, the scheduler's
@@ -4981,6 +4982,7 @@ static void start_processors(void)
     platform_cpus_started();
     pci_msi_rebalance();
     virtio_net_cpus_started();
+    vfs_cpus_started();
     watchdog_init();
     rcu_init();
     writeback_init();

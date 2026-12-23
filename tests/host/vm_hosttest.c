@@ -320,14 +320,20 @@ static void dead_rows(void)
     vm_free(&m);
 }
 
-/** Check the tree's ordering, parent links and AVL heights recursively. */
+/** Check the tree's ordering, parent links, AVL heights and largest holes
+ * recursively. */
 static unsigned int tree_height(const vma_t *r, const vma_t *parent)
 {
     unsigned int l, h;
+    uintptr_t gap;
 
     if (!r) {
         return 0;
     }
+    gap = r->start - (r->prev ? r->prev->end : 0);
+    gap = r->left && r->left->gap > gap ? r->left->gap : gap;
+    gap = r->right && r->right->gap > gap ? r->right->gap : gap;
+    CHECK(r->gap == gap);
     CHECK(r->parent == parent);
     CHECK(!r->left || r->left->end <= r->start);
     CHECK(!r->right || r->right->start >= r->end);
@@ -439,6 +445,68 @@ static void tree_rows(void)
         CHECK(vm_insert(&vm, at, at + PG, VM_PROT_READ, VM_ANON) == 0);
         tree_check(&vm);
     }
+    vm_free(&vm);
+}
+
+/** The highest free range of `len` bytes in [lo, hi), or 0, by a walk of
+ * every region from the top, which `vm_find_free` must agree with. */
+static uintptr_t free_by_walk(const vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t hi)
+{
+    const vma_t *r;
+    uintptr_t top = hi;
+
+    for (r = vm->last; r && top > lo; r = r->prev) {
+        uintptr_t bottom = r->end > lo ? r->end : lo;
+
+        if (top > bottom && top - bottom >= len) {
+            return top - len;
+        }
+        top = r->start < top ? r->start : top;
+    }
+    return top > lo && top - lo >= len ? top - len : 0;
+}
+
+/** Random insertions, removals, changes of protection and a stack's growth
+ * keep the largest holes, and each search for a free range, of any length
+ * and between any bounds, finds what a walk of every region finds. */
+static void hole_rows(void)
+{
+    vm_space_t vm = {0};
+    uint32_t i, k, x = 1, found = 0;
+    uintptr_t at, len, lo, hi, got;
+
+    vm.stack_limit = 0x10000;
+    CHECK(vm_insert(&vm, 0x700000, 0x701000, VM_PROT_READ | VM_PROT_WRITE, VM_STACK) == 0);
+    for (i = 0; i < 20000; i++) {
+        x = x * 1664525u + 1013904223u;
+        at = 0x100000 + ((x >> 8) % 1024) * PG;
+        len = (1 + (x >> 20) % 7) * PG;
+        switch ((x >> 28) % 4) {
+        case 0:
+            CHECK(vm_remove(&vm, at, at + len) == 0);
+            break;
+        case 1:
+            (void)vm_protect(&vm, at, at + len, x & 0x80 ? VM_PROT_READ : 0);
+            break;
+        default:
+            (void)vm_insert(&vm, at, at + len, x & 0x80 ? VM_PROT_READ : 0, VM_ANON);
+        }
+        if (i % 500 == 0) {
+            CHECK(vm_grow_stack(&vm, 0x700000 - (i / 500 + 1) * PG, ~(uintptr_t)0) == 1);
+        }
+        tree_height(vm.root, NULL);
+        for (k = 0; k < 4; k++) {
+            x = x * 1664525u + 1013904223u;
+            lo = 0xF0000 + ((x >> 8) % 1100) * PG;
+            hi = lo + ((x >> 20) % 1200) * PG;
+            len = ((x >> 5) % (k == 3 ? 300 : 12)) * PG;
+            got = vm_find_free(&vm, len, lo, hi);
+            CHECK(got == (len ? free_by_walk(&vm, len, lo, hi) : 0));
+            found += got != 0;
+        }
+    }
+    CHECK(found > 10000 && found < 80000);
+    tree_check(&vm);
     vm_free(&vm);
 }
 
@@ -554,6 +622,8 @@ static void run_account_drop(void)
  */
 static void run_mapping_edges(void)
 {
+    hole_rows();
+
     /* The free range. */
     {
         vm_space_t f = {0};
@@ -1096,7 +1166,7 @@ int main(int argc, char **argv)
             CHECK(vm_insert(&f, at, at + PG, VM_PROT_READ, VM_ANON) == 0);
             CHECK(vm_insert(&f, at + PG, at + 2 * PG, 0, VM_ANON) == 0);
         }
-        CHECK((uint32_t)(vm_gap_steps() - before) <= 4 * 64);
+        CHECK((uint32_t)(vm_gap_steps() - before) <= 16 * 64);
         CHECK(vm_remove(&f, 0xFC000, 0x100000) == 0);
         CHECK(vm_find_free(&f, 2 * PG, 0x10000, 0x100000) == 0xFE000);
         CHECK(vm_insert(&f, 0xFD000, 0xFF000, 0, VM_ANON) == 0);

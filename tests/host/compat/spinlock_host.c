@@ -12,6 +12,9 @@
 /* Called with the lock about to be taken, when not NULL. A row clears it in
  * the call, so that what it runs there takes locks of its own. */
 void (*host_spin_hook)(struct spinlock *lock);
+/* The spinlocks held now: a hook that gives another process the turn does so
+ * at 0 alone, since a process that sleeps holds none. */
+int host_spin_held;
 
 /** Take `lock`; trap if it is already held. */
 void spin_lock(struct spinlock *lock)
@@ -23,6 +26,7 @@ void spin_lock(struct spinlock *lock)
         __builtin_trap();
     }
     lock->locked = 1;
+    host_spin_held++;
 }
 
 /** Take `lock` as one of a nest of its class, which one processor takes as
@@ -40,6 +44,7 @@ int spin_trylock(struct spinlock *lock)
         return 0;
     }
     lock->locked = 1;
+    host_spin_held++;
     return 1;
 }
 
@@ -47,6 +52,7 @@ int spin_trylock(struct spinlock *lock)
 void spin_unlock(struct spinlock *lock)
 {
     lock->locked = 0;
+    host_spin_held--;
 }
 
 /** Save the interrupt flag with `kirq_save`, take `lock`, and return the

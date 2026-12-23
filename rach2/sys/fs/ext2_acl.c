@@ -209,6 +209,8 @@ int ext2_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
 
     if (!n->file_acl || n->acl_absent)
         return -EAGAIN;
+    if (want & VFS_MAY_NOT_BLOCK)
+        return -ECHILD;
     rc = acl_get(ext2_em_of(mnt), n, POSIX_ACL_ACCESS, &a);
     if (!rc)
         rc = a.count ? posix_acl_permission(n->uid, n->gid, &a, (uint32_t)want, use_real) : -EAGAIN;

@@ -130,10 +130,14 @@ static void cnode_set(int i, int parent, const char *name, uint32_t mode, const 
     cn[i].refs = 0;
 }
 
+/* The holds taken on nodes of the model since a row cleared it. */
+static int cache_holds;
+
 /** Take a hold on a model node. */
 static void cache_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
+    cache_holds++;
     ((struct cnode *)node)->refs++;
 }
 
@@ -157,6 +161,21 @@ static int cache_put_unless_last(struct vfs_mount *mnt, void *node)
         return 1;
     }
     return 0;
+}
+
+/** Hold a node the walk found with none: every node of the model lives. */
+static int cache_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    cache_hold(mnt, node);
+    return 1;
+}
+
+/** What a walk asks of a node: its mode and root's ownership. */
+static void cache_walk_attrs(void *node, struct vfs_stat *st)
+{
+    st->mode = ((struct cnode *)node)->mode;
+    st->uid = 0;
+    st->gid = 0;
 }
 
 /** A node's attributes: its mode and root's ownership. */
@@ -215,15 +234,14 @@ static int cache_same(const char *a, const char *b)
     return *a == *b;
 }
 
-/** The name cache's entry for `name` in `dir` of the model, held: 0, or
+/** The name cache's entry for `name` in `dir` of the model, not held: 0, or
  * -EAGAIN for a name it does not keep. */
-static int cache_hit(void *dir, const char *name, void **node)
+static int cache_find(void *dir, const char *name, void **node)
 {
     int i;
 
     for (i = 0; i < C_NODES; i++) {
         if (cn[i].parent == dir && cn[i].name && cache_same(cn[i].name, name)) {
-            cn[i].refs++;
             *node = &cn[i];
             return 0;
         }
@@ -235,8 +253,11 @@ static int cache_hit(void *dir, const char *name, void **node)
  * the two walks take: the model's names, held. 0, or -ENOENT. */
 static int cache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node)
 {
-    (void)mnt;
-    return cache_hit(dir, name, node) == 0 ? 0 : -ENOENT;
+    if (cache_find(dir, name, node) != 0) {
+        return -ENOENT;
+    }
+    cache_hold(mnt, *node);
+    return 0;
 }
 
 static const struct vfs_ops cache_ops = {
@@ -247,6 +268,8 @@ static const struct vfs_ops cache_ops = {
     .readlink = cache_readlink,
     .put_unless_last = cache_put_unless_last,
     .readlink_cached = cache_readlink_cached,
+    .walk_attrs = cache_walk_attrs,
+    .hold_unless_gone = cache_hold_unless_gone,
 };
 static const struct vfs_type cache_type = {
     .name = "cache", .ops = &cache_ops, .name_cache = 1, .reads_unlocked = 1};
@@ -353,6 +376,13 @@ static struct spinlock loop_lock = SPINLOCK_INIT;
 static char *path_buf_get(void)
 {
     return calloc(1, VFS_PATH_MAX);
+}
+
+/** The host heap gives a page without a sleep. */
+static int path_buf_ready(int n)
+{
+    (void)n;
+    return 1;
 }
 
 /** Every path in this fixture starts at the model root. */
@@ -553,14 +583,42 @@ static int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *na
     return -EAGAIN;
 }
 
-/** The cached walk's lookup: the model's names, and none of KRFFS's, which
- * keeps no names in the cache. */
-static int dcache_lookup_hit(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+/** The cached walk's lookup: the model's names, not held, and none of
+ * KRFFS's, which keeps no names in the cache. No name is noted, since every
+ * change here moves the places. */
+static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
+                             struct walk_seen *s)
 {
+    (void)s;
     if (mnt->type == &cache_type) {
-        return cache_hit(dir, name, node);
+        return cache_find(dir, name, node);
     }
     return dcache_lookup_cached(mnt, dir, name, node);
+}
+
+/** Every name may be noted, and none is. */
+static int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
+{
+    (void)s;
+    (void)dir;
+    (void)name;
+    return 1;
+}
+
+/** Without a name cache a change of a name has no count to move. */
+static void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    (void)mnt;
+    (void)dir;
+    (void)name;
+}
+
+/** Nor has its end. */
+static void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name)
+{
+    (void)mnt;
+    (void)dir;
+    (void)name;
 }
 
 /** The cached walk's hits are not counted here. */
@@ -582,25 +640,65 @@ const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type;
 
-/** No fixture mount is detached, so a closed description reaps nothing,
- * whatever count `left` its put returned. */
-static void reap_if_detached(const struct vfs_mount *mnt, uint32_t left)
+/** No fixture mount is detached, so a closed description's put of its
+ * mount reaps nothing. */
+static void mount_put_reap(struct vfs_mount *mnt)
 {
-    (void)mnt;
-    (void)left;
+    (void)vfs_mount_put(mnt);
 }
 
-/** Begin a change of what a path names: the walk sequence moves. No row's
- * change is under way while a walk reads the sequence. */
-void vfs_seq_begin(void)
+/** Begin a change of what a path names: the walk sequence moves, whatever
+ * the `kind`. No row's change is under way while a walk reads the sequence. */
+void vfs_seq_begin_as(int kind)
 {
+    (void)kind;
     walk_seq++;
 }
 
 /** End a change: the walk sequence moves again. */
+void vfs_seq_end_as(int kind)
+{
+    (void)kind;
+    walk_seq++;
+}
+
+/** Begin a change of WALK_PLACES. */
+void vfs_seq_begin(void)
+{
+    vfs_seq_begin_as(WALK_PLACES);
+}
+
+/** End one. */
 void vfs_seq_end(void)
 {
-    walk_seq++;
+    vfs_seq_end_as(WALK_PLACES);
+}
+
+/** Begin what a walk has read: the walk sequence alone. */
+int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
+{
+    (void)own;
+    s->seq = walk_seq;
+    s->n = 0;
+    return 1;
+}
+
+/** Whether the walk sequence is still what `s` began at. */
+int walk_seen_places_still(const struct walk_seen *s)
+{
+    return walk_seq == s->seq;
+}
+
+/** The same, for all the walk has read. */
+int walk_seen_still(struct walk_seen *s)
+{
+    return walk_seq == s->seq;
+}
+
+/** No row's stamp fails before a walk. */
+int vfs_stamp_failed(void)
+{
+    return 0;
 }
 
 /** The walk sequence into `*seq`, with no change ever under way. */
@@ -626,6 +724,12 @@ void vfs_seq_wait(uint64_t *seq)
 void walk_gate(int event)
 {
     (void)event;
+}
+
+/** No row arms the walk gate. */
+int walk_gate_armed(void)
+{
+    return 0;
 }
 
 /** The walk gate's fault, which no row arms. */
@@ -681,12 +785,12 @@ uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
 
 /** Capture a regular file's last name for the cached walk: the model's one
  * record, counted. */
-int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, uint64_t seq,
+int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                         struct vfs_name **out)
 {
     (void)parent;
     (void)leaf;
-    (void)seq;
+    (void)seen;
     names_taken++;
     *out = (struct vfs_name *)&name_record;
     return 0;
@@ -719,7 +823,25 @@ static uint64_t fixture_hop_store[64];
 #define hop_memos ((struct hop_memo *)fixture_hop_store)
 
 struct walk_check;
-static int cached_cross(struct vfs_ref *cur);
+static int cached_cross(struct vfs_ref *cur, int held);
+
+/* The waiters for a mount's operations and the clock: no row unmounts. */
+#define TICK_HZ 250u
+static volatile uint64_t kernel_ticks;
+static uint32_t drain_waiters[64];
+static wait_queue_t drain_wq;
+unsigned int host_cpu;           /* the processor the rows run on, for `arch_cpu_id` */
+static unsigned int drain_wakes; /* the wakes of `drain_wq` */
+
+/** Count a wake of the queue the extracted `vfs_leave` wakes. */
+static void drain_wake(wait_queue_t *wq)
+{
+    drain_wakes += wq == &drain_wq;
+}
+#define wq_wake_all drain_wake
+
+/* The kernel keeps slot 0's record apart from the table, which may move. */
+#define root_record (mounts[0])
 static int walk_keep_take(const struct vfs_ref *ref, int locked, const struct walk_check *wc);
 
 /** Both fixture processes make system calls; neither is a kernel thread. */
@@ -1091,12 +1213,21 @@ const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 }
 
 /** No fixture name is a mount point. */
-struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {
     (void)mnt;
     (void)node;
     (void)name;
-    return NULL;
+    return 0;
+}
+
+/** No name enters a nameless mount. */
+int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
+{
+    (void)mnt;
+    (void)node;
+    (void)name;
+    return 0;
 }
 
 /** No fixture directory is a process's root. */
@@ -1473,7 +1604,7 @@ static void publication_open(int flags, int before)
     fd_free(reader.fds, opened_fd);
     fd_table_free(reader.fds);
     teardown();
-    check(mount.refs == 0 && mount.inprogress == 0 && mount.ns.depth == 0,
+    check(mount.refs == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
           "open releases every mount reference and lock");
 }
 
@@ -1511,7 +1642,7 @@ static void locked_walks(void)
     mount.state = VFS_ACTIVE;
     mount.ns.holder = -1;
     fd = do_open("created", 2 | O_CREAT | O_EXCL, 0644, NULL);
-    check(fd >= 0 && mount.ns.depth == 0 && mount.inprogress == 0,
+    check(fd >= 0 && mount.ns.depth == 0 && vfs_mount_visits(&mount) == 0,
           "creating open registers and releases lock");
     if (fd >= 0) {
         fd_free(writer.fds, fd);
@@ -1551,13 +1682,14 @@ static void locked_walks(void)
     vfs_ns_unlock(ref.mnt);
     vfs_ref_release(&ref);
     check(vfs_resolve(NULL, "covered/absent", VFS_WALK_LOCK, &ref, NULL, 0) == -ENOENT &&
-              mount.ns.depth == 0 && child.ns.depth == 0 && child.inprogress == 0,
+              mount.ns.depth == 0 && child.ns.depth == 0 && vfs_mount_visits(&child) == 0,
           "failed walk releases the child mount lock and reference");
     mount_slots = 1;
     mount.children = NULL;
     k_memset(mount_hash, 0, sizeof(mount_hash));
     teardown();
-    check(mount.inprogress == 0 && mount.ns.depth == 0, "failed opens release all references");
+    check(vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
+          "failed opens release all references");
 }
 
 /** Lay out the model: its root with a directory and its file, links to
@@ -1653,11 +1785,11 @@ static void cache_layout(void)
 static int cached_at(const char *path, struct vfs_name **entry, struct vfs_mount *mnt, int node)
 {
     struct vfs_ref out = {NULL, NULL};
-    uint64_t seq;
+    struct walk_seen seen;
     int rc;
 
-    vfs_seq_read(&seq);
-    rc = vfs_resolve_cached(NULL, seq, path, 0, &out, entry);
+    (void)vfs_walk_begin(&seen);
+    rc = vfs_resolve_cached(NULL, &seen, path, 0, &out, entry);
 
     if (rc == 0) {
         rc = out.mnt == mnt && out.node == &cn[node] ? 0 : -1;
@@ -1689,7 +1821,7 @@ static int cache_quiet(void)
         held += cn[i].refs;
     }
     for (i = 0; i < C_MOUNTS; i++) {
-        held += (int)cache_table[i]->inprogress;
+        held += (int)vfs_mount_visits(cache_table[i]);
     }
     return held == 0;
 }
@@ -1699,7 +1831,7 @@ static int cache_quiet(void)
  * (fs/namei.c): it follows a link whose target the node holds, relative
  * from the link's directory and absolute from the root, as pick_link and
  * nd_jump_root (fs/namei.c:970-1000, 1877-1882), "/" among them, and
- * leaves any other link to the full walk (fs/namei.c:1860-1870); it
+ * reads any other link once it has its holds (fs/namei.c:1860-1870); it
  * crosses a covering mount its namespace sees, as __follow_mount_rcu
  * (fs/namei.c:1521-1563), stays on the directory under one it does not,
  * and leaves to the full walk one it cannot judge. A file bind's crossing
@@ -1732,13 +1864,21 @@ static void cached_walks(void)
     mounts = cache_table;
     mount_slots = C_MOUNTS;
     check(cached_at("/bin/tool", NULL, &croot, C_TOOL) == 0, "the cached walk finds a file");
+    cache_holds = 0;
+    check(cached_at("/data/pfx/../pfx/dosdevices/c:/win", NULL, &cnamed, C_WIN) == 0 &&
+              cache_holds == 1,
+          "and holds the last node alone, whatever it came through");
+    cache_holds = 0;
+    check(cached_at("/bin/none", NULL, &croot, C_TOOL) == VFS_CACHED_MISS && cache_holds == 0,
+          "and nothing for a path it leaves to the full walk");
     check(cached_at("/rel", NULL, &croot, C_TOOL) == 0,
           "and follows a fast link's relative target from the link's directory");
     check(cached_at("/abs", NULL, &croot, C_TOOL) == 0, "and an absolute target from the root");
     check(cached_at("/top/bin/tool", NULL, &croot, C_TOOL) == 0,
           "and a link to \"/\", whose spliced path begins with two slashes");
-    check(cached_at("/slow", NULL, &croot, C_TOOL) == VFS_CACHED_MISS,
-          "and leaves a link whose target the node does not hold to the full walk");
+    cache_holds = 0;
+    check(cached_at("/slow", NULL, &croot, C_TOOL) == 0 && cache_holds > 1,
+          "and takes its holds to read a link whose target the node does not hold");
     check(cached_at("/cover/inner", NULL, &cother, C_INNER) == 0,
           "it crosses a covering mount onto that mount's root");
     check(cached_at("/unseen/here", NULL, &croot, C_HERE) == 0,
@@ -1858,9 +1998,64 @@ static void departed_proc_walks(void)
             vfs_ref_release(&found);
     }
     vfs_ref_release(&start);
-    check(!ns.refs && !pid.refs && root.refs == 1 && !proc.inprogress,
+    check(!ns.refs && !pid.refs && root.refs == 1 && !vfs_mount_visits(&proc),
           "every walk releases its inode, parents and mount");
     mounts[0] = saved;
+}
+
+/**
+ * The operations in flight on a mount, counted by the processor each enters
+ * and leaves on: one that leaves on another processor than it entered, one on
+ * a processor the mount has no line for, and one the mount refuses. A leave
+ * wakes only who waits for its own mount or for any.
+ */
+static void visits(void)
+{
+    static struct vfs_visits lines[2];
+    static struct vfs_mount m, other;
+
+    m.id = 7;
+    other.id = 8;
+    m.state = other.state = VFS_ACTIVE;
+    m.visits = lines;
+    m.visit_lines = 2;
+    host_cpu = 0;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 1, "an operation enters on processor 0");
+    host_cpu = 1;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 2, "and one on processor 1");
+    host_cpu = 2;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 3 && m.visits_shared.entered == 1,
+          "and one on processor 2, which has no line");
+    host_cpu = 1;
+    vfs_leave(&m);
+    vfs_leave(&m);
+    check(vfs_mount_visits(&m) == 1 && lines[1].left == 2, "two leave on processor 1");
+    host_cpu = 0;
+    vfs_leave(&m);
+    check(vfs_mount_visits(&m) == 0 && lines[0].entered == 1 && lines[0].left == 1,
+          "and the last on processor 0");
+    lines[0].left = lines[0].entered = 0xFFFFFFFFu;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 1, "a count that wraps stays right");
+    vfs_leave(&m);
+    m.state = VFS_UNMOUNTING;
+    check(vfs_enter(&m) == -EBUSY && vfs_mount_visits(&m) == 0,
+          "a mount on its way out refuses, and counts nothing");
+
+    drain_wakes = 0;
+    m.state = VFS_ACTIVE;
+    drain_waiters[drain_slot(&m)] = 1;
+    check(vfs_enter(&other) == 0, "an operation enters another mount");
+    vfs_leave(&other);
+    check(drain_wakes == 0, "its end wakes no unmount of the first");
+    check(vfs_enter(&m) == 0, "one enters the first");
+    vfs_leave(&m);
+    check(drain_wakes == 1, "whose end wakes it");
+    drain_waiters[drain_slot(&m)] = 0;
+    drain_waiters[0] = 1;
+    check(vfs_enter(&other) == 0, "one enters the other again");
+    vfs_leave(&other);
+    check(drain_wakes == 2, "and wakes who waits for any mount");
+    drain_waiters[0] = 0;
 }
 
 /** Run the opens at relocation publication, then the locked walks once
@@ -1869,6 +2064,7 @@ int main(void)
 {
     loops = loop_table;
     departed_proc_walks();
+    visits();
     publication_open(0, 0);
     publication_open(O_CREAT, 0);
     publication_open(0, 1);
