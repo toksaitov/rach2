@@ -48,7 +48,9 @@
  * counted in flight. A descriptor in flight while its file moves is counted,
  * installed and released by the node the move gave its description. A
  * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
- * whose copy fails leaves neither it nor the pidfd. Each
+ * whose copy fails leaves neither it nor the pidfd. A datagram send that finds
+ * its peer's queue full and does not wait, or waits no longer, has the next
+ * receive wake the sender's pollers once, though none of them polled. Each
  * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
  * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
  * lock takes for its holder, so a sibling would take a pipe's lock that the
@@ -2604,6 +2606,40 @@ static void sndtimeo_lookup_row(void)
     end_row("timeo taken before the lookup");
 }
 
+/**
+ * A datagram send that ends with EAGAIN at its peer's full queue, without a
+ * wait or, with `limit`, at the end of its SO_SNDTIMEO: the next receive
+ * wakes the sender's pollers for room, as in Linux 6.18
+ * (net/unix/af_unix.c:2301-2317), and the one after it does not. No poll asks
+ * for that wake: an edge-triggered epoll that reported the socket makes none
+ * before it.
+ */
+static void room_row(int limit)
+{
+    const uint32_t *wakes;
+    uint32_t before;
+    int32_t rc;
+    int n;
+
+    setup();
+    check(pair(SOCK_DGRAM) == 0 && set_timeo(0, SO_SNDTIMEO_OLD, limit ? 100000 : 0) == 0,
+          "room: a datagram pair");
+    set_bytes(AT(2, 0), "r");
+    for (n = 0; n < 1024 && !queue_full(sock_at(1)); n++) {
+        (void)unix_sendto(fd_at(0), AT(2, 0), 1, MSG_DONTWAIT, 0, 0);
+    }
+    own_wait = wait_out;
+    rc = unix_sendto(fd_at(0), AT(2, 0), 1, limit ? 0 : MSG_DONTWAIT, 0, 0);
+    check(rc == -EAGAIN && own_waits == limit, "room: a send to the full queue ends with EAGAIN");
+    wakes = &sock_at(0)->wq.wakes[1]; /* WQ_ROOM's */
+    before = *wakes;
+    check(unix_recvfrom(fd_at(1), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 && *wakes == before + 1u,
+          "a receive wakes the pollers of a sender whose send found the queue full");
+    check(unix_recvfrom(fd_at(1), AT(3, 0), 1, MSG_DONTWAIT, 0, 0) == 1 && *wakes == before + 1u,
+          "a receive after that wakes none of them, since nobody asked again");
+    end_row("room");
+}
+
 /** The rows of the time limits and signals of a socket call's waits. */
 static void timeo_row(void)
 {
@@ -2673,6 +2709,8 @@ int main(int argc, char **argv)
     vector_write_row();
     mutex_signal_row();
     timeo_row();
+    room_row(0);
+    room_row(1);
     dprintf(1, "unix-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
     return failures ? 1 : 0;
 }

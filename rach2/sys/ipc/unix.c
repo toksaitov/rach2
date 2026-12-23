@@ -256,13 +256,14 @@ struct unix_sock {
     uint64_t sndtimeo;
     wait_queue_t wq;
     /* A datagram socket's alone: the senders asleep until its queue has
-     * room, and the `full` of each socket connected to it that a poll left
-     * waiting for that. */
+     * room, and the `full` of each socket connected to it that a poll or a
+     * send left waiting for that. */
     wait_queue_t room;
-    /* The socket's record on its peer's `room`, there from the first poll
-     * that finds the peer's queue full until the peer is left, under
-     * state_lock; and whether the next room is to wake the pollers of `wq`,
-     * which a poll sets and the wake clears (`full_join`). */
+    /* The socket's record on its peer's `room`, there from the first poll or
+     * send without a wait that finds the peer's queue full until the peer is
+     * left, under state_lock; and whether the next room is to wake the
+     * pollers of `wq`, which either sets and the wake clears
+     * (`full_join`). */
     struct wq_waiter full;
     volatile int full_due;
     /* What the search for circles reads (`circles`), under flight_lock: the
@@ -1233,7 +1234,7 @@ static void wake_writers(struct unix_sock *s)
 }
 
 /** The wake of a socket's `full`, under the lock of its peer's `room`: the
- * pollers of the socket are woken once for each poll that asked, as Linux's
+ * pollers of the socket are woken once for each call that asked, as Linux's
  * unix_dgram_peer_wake_relay takes its record off after one
  * (af_unix.c:499-517 in 6.18). */
 static int full_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
@@ -1248,10 +1249,11 @@ static int full_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uin
 }
 
 /** Have the next room in the queue of `p`, the peer of the datagram socket
- * `s`, wake the pollers of `s`. The caller holds `s`'s state lock and looks
- * at that queue again after this, under its lock, whose take is a full
- * barrier: either the look sees the room, or the receive that makes it finds
- * the record and `full_due`. */
+ * `s`, wake the pollers of `s`. The caller holds `s`'s state lock. Either it
+ * still has the hold of that queue's lock in which it found the queue full,
+ * so that the room comes after this; or it looks at the queue again after
+ * this, under that lock, whose take is a full barrier: then the look sees the
+ * room, or the receive that makes it finds the record and `full_due`. */
 static void full_join(struct unix_sock *s, struct unix_sock *p)
 {
     s->full_due = 1;
@@ -3194,7 +3196,11 @@ static int32_t dgram_refusal(struct unix_sock *s, struct unix_sock *t, const str
 
 /** A send of one message of `total` bytes of `iov` on a datagram socket, to
  * `to` or to the connected peer, with what `out` has; `total`, or
- * `unix_sendto`'s errors for its kind. */
+ * `unix_sendto`'s errors for its kind. One that finds the connected peer's
+ * queue full and has no time to wait has the next room there wake the pollers
+ * of `s`, as Linux's has (af_unix.c:2301-2317 in 6.18): an edge-triggered
+ * epoll that reported the socket polls it again only after a wake, so no poll
+ * would ask for that room. */
 static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                           uint32_t iovlen, uint32_t total, const struct unix_name *to,
                           struct unix_out *out)
@@ -3253,6 +3259,8 @@ static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel
                 attach(m, out, t);
                 enqueue(t, m);
                 m = NULL;
+            } else if (timeo == UNIX_TIMEO_NOW && s->peer == t) {
+                full_join(s, t);
             }
             spin_unlock(&t->queue_lock);
         }
