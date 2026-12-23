@@ -284,7 +284,7 @@ All of it runs in guests with their disks in memory, on 2 and 4 processors and o
 * `kirq_save` as the only guard, in 357 places: on one processor it excludes the interrupt, on another nothing. Each task lists those of its files.
 * A walk of processes that sleeps cannot hold `tasklist_lock`; it holds the process it stands on and finds its place again.
 * An end of a file system's object now runs beside others. Neither its writes nor their order may change; a task that would change one stops and asks.
-* A lock in the place of the big lock can be fought over as much. `bkl/calls` and `/proc/lock_stat` before and after each task show it.
+* A lock in the place of the big lock can be fought over as much. `bkl/calls` and `/proc/fs/lockwait` before and after each task show it.
 
 ## Not known
 
