@@ -946,6 +946,13 @@ int path_buf_cwd_retake(const char *path)
 }
 
 #define vfs_name_put fixture_name_put
+/** Every file of a table that a path goes on past is there. */
+static int synth_past_present(const struct vpath *vp)
+{
+    (void)vp;
+    return 1;
+}
+
 #include "vfs_open.inc"
 #undef vfs_name_put
 #undef hop_memos

@@ -784,7 +784,7 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
 }
 
 /** Note in `s` the chain of the hash `h`, as `dcache_seen` says. */
-static int seen_add(struct walk_seen *s, uint32_t h)
+static __inline__ int seen_add(struct walk_seen *s, uint32_t h)
 {
     struct walk_seen_name *at = &s->names[s->n];
 
@@ -834,7 +834,7 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
     key.len = len;
     key.hash = k_bytes_hash((uintptr_t)dir, name, len);
     rc = seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EBUSY;
-    if (rc != 0) {
+    if (rc != 0 && rc != -ENOENT) {
         s->n = n;
     }
     return rc;

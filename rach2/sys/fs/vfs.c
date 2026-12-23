@@ -2437,7 +2437,7 @@ static void walk_record_clear(struct walk_record *record, int release)
  * looks up one at a time (`lookup_name`): sysfs or devtmpfs. */
 static int walk_by_table(const struct vfs_mount *mnt)
 {
-    return mnt->type->name_cache && mnt->type->ops->lookup_name;
+    return mnt->type->ops->lookup_name && mnt->type->name_cache;
 }
 
 /** Whether a walk without the big lock may stand on `mnt`: a type whose names
@@ -3859,6 +3859,22 @@ static int walk_up(struct walk *w)
     return w->big ? WALK_OTHER : walk_whole(w);
 }
 
+static int synth_past_present(const struct vpath *vp);
+
+/** The error of a path that goes on past the file of /sys or /dev the walk
+ * stands on: -ENOTDIR, or -ENOENT for a file that is not there, since a name of
+ * /dev is looked up as a device's whether or not the device is there. Or
+ * WALK_AGAIN. Takes the big lock, under which devices come and go. */
+static int walk_past_file(struct walk *w)
+{
+    int rc = walk_big(w, NULL);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return synth_past_present(vfs_synth_vpath(w->cur.mnt, w->cur.node)) ? -ENOTDIR : -ENOENT;
+}
+
 /**
  * Take one name of the path, after the search check of the directory the walk
  * stands on: `.`, `..` (`walk_up`), a nameless mount (`walk_named`), or a name
@@ -3875,7 +3891,7 @@ static int walk_step(struct walk *w)
     int len, rc = walk_search(w);
 
     if (rc != 0) {
-        return rc;
+        return rc == -ENOTDIR && walk_tables(w) ? walk_past_file(w) : rc;
     }
     len = walk_component(&w->p, comp);
     if (len < 0) {
@@ -4118,72 +4134,117 @@ static int node_covered(const struct vfs_mount *mnt, const void *node)
 
 /** Whether a walk that reads may take plain steps where it stands
  * (`walk_plain`): on a type whose attributes and names are read in the RCU
- * section, with no rule of the mount's own on a search, no armed gate, and not
- * at a root that a nameless mount is entered from. */
+ * section, with no armed gate, and not at a root that a nameless mount is
+ * entered from. */
 static __inline__ int walk_plain_here(const struct vfs_mount *mnt, const void *node)
 {
-    const struct vfs_ops *ops = mnt->type->ops;
+    return mnt->type->ops->walk_attrs && !mnt->type->ops->lookup_name && current_proc &&
+           !walk_gate_set() && (node != mnt->root || !*(volatile const uint32_t *)&mnt->nameless);
+}
 
-    return ops->walk_attrs && !ops->lookup_rcu && !walk_by_table(mnt) &&
-           !vfs_mount_base(mnt)->permission && current_proc && !walk_gate_set() &&
-           !vfs_mount_gone(mnt) &&
-           (node != mnt->root || !*(volatile const uint32_t *)&mnt->nameless);
+/** Whether the walk may search the directory it stands on, with the attributes
+ * `st`, by what is in memory; 0 also when that does not say. */
+static __inline__ int walk_plain_search(const struct walk *w, struct vfs_mount *base,
+                                        const struct vfs_stat *st)
+{
+    return (!base->permission && search_by_all(base, w->cur.node, st)) ||
+           may_search_as(w->cur.mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, w->real, NULL) == 0;
+}
+
+/** Whether a plain step may go to `found` on `mnt`, with the attributes `st`:
+ * no mount stands on it, and it is a directory, or for the path's `last` name
+ * anything but a link to follow, for which `follow` is set. */
+static __inline__ int walk_plain_to(const struct vfs_mount *mnt, const void *found,
+                                    const struct vfs_stat *st, int last, int follow)
+{
+    return (last ? !follow || (st->mode & VFS_S_IFMT) != VFS_S_IFLNK : VFS_IS_DIR(st->mode)) &&
+           !node_covered(mnt, found);
+}
+
+/** The name p[0..len) of the path in the directory where the walk stands, on
+ * the mount `base`, for `walk_plain`: from the name cache, where it stands in
+ * the path, or by the type's `lookup_rcu`, which takes a copy. As
+ * `dcache_step_rcu` answers and notes it. */
+static __inline__ int walk_plain_name(struct walk *w, struct vfs_mount *base, const char *p,
+                                      size_t len, void **found)
+{
+    const struct vfs_ops *ops = base->type->ops;
+    uint32_t n = w->seen->n;
+    int rc;
+
+    if (!ops->lookup_rcu) {
+        return dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, found, w->seen);
+    }
+    k_memcpy(w->comp, p, len);
+    w->comp[len] = '\0';
+    rc = dcache_seen(w->seen, w->cur.node, w->comp)
+             ? ops->lookup_rcu(base, w->cur.node, w->comp, found)
+             : -EBUSY;
+    if (rc != 0 && rc != -ENOENT) {
+        w->seen->n = n;
+    }
+    return rc;
 }
 
 /**
  * The plain steps of a walk that reads, which are nearly all of a path's: down
- * through each directory whose name is in the name cache and which more of the
- * path comes after, on one mount, with the name looked up where it stands in
- * the path. Each reads and notes what `walk_step` does. It stops before the
- * last name and before a step with something to it: a link, `.` or `..`, a
- * mount, a name the cache lacks, a search permission that must be judged. For
- * a walk that has no rules and records no path (`w->plain`).
+ * through directories whose names are in memory (`walk_plain_name`), on one
+ * mount, and to the last name when nothing of it is to be kept
+ * (`walk_keep_last`). Each reads and notes what `walk_step` does. It stops
+ * before a step with something to it: a link, `.` or `..`, a mount, a name that
+ * is not in memory, a search that memory does not allow. For a walk that has no
+ * rules and records no path (`w->plain`), with the path at the beginning of a
+ * name; so it is after 0, or at its end. -ENOENT for a name known to be absent.
  */
-static void walk_plain(struct walk *w)
+static int walk_plain(struct walk *w)
 {
     struct vfs_mount *mnt = w->cur.mnt, *base = mount_base(mnt);
     const struct vfs_ops *ops = mnt->type->ops;
+    const struct walk_record *r = w->record;
+    int keeps = r && (r->entry || r->dir), follow = !(w->flags & VFS_WALK_NOFOLLOW);
+    int cached = !ops->lookup_rcu, rc;
     struct vfs_stat st;
     void *found;
 
     if (!walk_plain_here(mnt, w->cur.node)) {
-        return;
+        return 0;
     }
     ops->walk_attrs(w->cur.node, &st);
-    for (;;) {
+    do {
         const char *p = w->p, *rest;
-        size_t len;
+        size_t len = k_part_len(p);
 
-        while (*p == '/') {
-            p++;
-        }
-        len = k_part_len(p);
         for (rest = p + len; *rest == '/'; rest++) {
         }
-        if (!*rest || (w->last && p >= w->last) || len > VFS_NAME_MAX || w->dots.n == WALK_DOTS ||
-            (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
-            (!search_by_all(base, w->cur.node, &st) &&
-             may_search_as(mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, w->real, NULL) != 0) ||
-            dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, &found, w->seen) != 0) {
-            return;
+        if ((!*rest && keeps) || (w->last && p >= w->last) || len > VFS_NAME_MAX ||
+            w->dots.n == WALK_DOTS || (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
+            !walk_plain_search(w, base, &st)) {
+            return 0;
+        }
+        rc = walk_plain_name(w, base, p, len, &found);
+        if (rc != 0) {
+            rc = rc == -ENOENT && !w->leaf ? rc : 0;
+            w->hits += rc != 0 && cached;
+            return rc;
         }
         ops->walk_attrs(found, &st);
-        if (!VFS_IS_DIR(st.mode) || node_covered(mnt, found)) {
+        if (!walk_plain_to(mnt, found, &st, !*rest, follow)) {
             w->seen->n--;
-            return;
+            return 0;
         }
-        w->hits++;
+        w->hits += cached;
         w->dots.up[w->dots.n++] = w->cur;
         w->cur.node = found;
         w->p = rest;
-    }
+    } while (*w->p != '\0');
+    return 0;
 }
 
 /** Walk from where the walk starts to the end of its path, by `walk_plain`
- * and one step of `walk_rest` or `walk_step` at a time: 0, WALK_AGAIN, or a
- * negative errno. Under the big lock each step begins only while nothing has
- * changed in the sleeps of the last, and a type that takes the rest of a path
- * is asked under it. */
+ * where it can and by one step of `walk_rest` or `walk_step` at a time where
+ * not: 0, WALK_AGAIN, or a negative errno. Under the big lock each step begins
+ * only while nothing has changed in the sleeps of the last, and a type that
+ * takes the rest of a path is asked under it. */
 static int walk_path(struct walk *w)
 {
     int rc = 0;
@@ -4194,8 +4255,6 @@ static int walk_path(struct walk *w)
             if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
                 return WALK_AGAIN;
             }
-        } else if (w->plain && w->mode == WALK_READS) {
-            walk_plain(w);
         }
         while (*w->p == '/') {
             w->p++;
@@ -4206,6 +4265,12 @@ static int walk_path(struct walk *w)
         }
         if (vfs_mount_gone(w->cur.mnt)) {
             return -EIO;
+        }
+        if (w->plain && w->mode == WALK_READS) {
+            rc = walk_plain(w);
+            if (rc != 0 || *w->p == '\0' || (w->last && w->p >= w->last)) {
+                return rc;
+            }
         }
         if (w->cur.mnt->type->ops->lookup_rest && !walk_tables(w)) {
             rc = walk_big(w, NULL);
@@ -4252,6 +4317,9 @@ static int walk_end(struct walk *w)
             vfs_stamp_set(w->seen->seq, 1);
         }
         return rc;
+    }
+    if (w->mode == WALK_KEEPS && !lock) { /* never on a KRFFS */
+        return walk_answer(w->seen) ? 0 : WALK_AGAIN;
     }
     if (lock) {
         rc = walk_big(w, NULL);
@@ -4565,8 +4633,8 @@ void vfs_cached_release(struct vfs_ref *ref)
  * by the walk `w`, whose `seen`, `cached` and `kept_big` the caller has set. A
  * text too long to go on with after a link is a miss, since it may have
  * slashes and dots that the canonical path has not. */
-static int resolve_once(struct walk *w, const struct vfs_ref *start, const char *path, int flags,
-                        struct vfs_ref *out, struct vfs_name **entry)
+static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, const char *path,
+                                   int flags, struct vfs_ref *out, struct vfs_name **entry)
 {
     struct walk_record record;
     struct vfs_ref held;
