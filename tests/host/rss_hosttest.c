@@ -170,11 +170,28 @@ static void cow_rows(void)
           "a copy of a page of a file in memory moves it to anonymous");
 }
 
+/** Tell the regions of `mm` that have pages of their own, as `mm_note_anon`
+ * does before a fork. */
+static void note_anon(struct mm *mm)
+{
+    vma_t *r;
+
+    for (r = vm_lower(&mm->vm, 0); r; r = vm_next(r)) {
+        if (!r->anon && r->type != VM_SHARED &&
+            paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
+            vm_anon_prepare(&mm->vm, r);
+        }
+    }
+}
+
 /**
  * A fork's child counts its pages as its parent does, from none, but for
  * its copy of a pinned page of a private region, which is anonymous
  * whatever its source was, as Linux's copy_present_page makes it: here a
- * page of the file in memory, which the parent counts as shared memory.
+ * page of the file in memory, which the parent counts as shared memory. The
+ * regions that have pages of their own are told from those that have none
+ * first, as `mm_note_anon` tells them, since the shared mapping, which has
+ * none, is left to the child's faults, as Linux's vma_needs_copy leaves it.
  */
 static void fork_rows(void)
 {
@@ -183,14 +200,16 @@ static void fork_rows(void)
     touch(&mm_a, PT + P, 0);
     check(frame_pin(tmp.page[1]) == 0 && counts(&mm_a, 6, 1, 3),
           "a private page of the file in memory read and pinned counts as shared memory");
+    note_anon(&mm_a);
     check(paging_fork_copy(&mm_a, &dir_b) == 0 && vm_copy(&mm_b.vm, &mm_a.vm) == 0, "fork copies");
     copy = PTE_ADDR(pte_of(&dir_b, PT + P));
     check(copy != 0 && copy != tmp.page[1] && frame_is_anon(copy) && !frame_is_anon(tmp.page[1]),
           "the child has an anonymous copy of the pinned page, and the parent's is not marked");
-    check(counts(&mm_b, 7, 1, 2) && counts(&mm_a, 6, 1, 3),
-          "the child counts the copy as anonymous, and the rest by the parent's kinds");
+    check(counts(&mm_b, 7, 1, 0) && counts(&mm_a, 6, 1, 3),
+          "the child counts the copy as anonymous, the rest by the parent's kinds, and no page "
+          "of a region left to its faults");
     touch(&mm_b, PF + P, 1);
-    check(counts(&mm_b, 8, 0, 2) && counts(&mm_a, 6, 1, 3),
+    check(counts(&mm_b, 8, 0, 0) && counts(&mm_a, 6, 1, 3),
           "a write in the child copies a file page and moves the child's alone");
     unmap_user_range(&mm_b, WIN_BASE, END);
     check(counts(&mm_b, 0, 0, 0), "the child's pages all go");

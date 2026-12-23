@@ -1,0 +1,46 @@
+/*
+ * bkltimer.h: a timer (hrtimer.h) whose function runs under the big lock, for
+ * periodic work whose state has no lock of its own yet. Work that gets one
+ * uses a plain timer, and with the last of them this file goes.
+ */
+#ifndef _BKLTIMER_H_
+#define _BKLTIMER_H_
+
+#include "hrtimer.h"
+#include "lib/kint.h"
+
+/* Such a timer, a static record: nobody frees it. */
+struct bkl_timer {
+    struct hrtimer timer;
+    void (*run)(void);  /* the work, with the big lock held and interrupts
+                         * off; it may start its own timer again */
+    int row;            /* the row of `bkl/tick` its time is charged to */
+    unsigned int tries; /* the tries for the lock that failed, in a row; the
+                         * function's own */
+};
+
+/** The value of a timer that is not started and runs `run`, charged to
+ * `row`. */
+#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0}
+
+/** The function of every such timer: take the lock and run the work, or try
+ * again a millisecond later when another processor holds it, and wait for it
+ * at the BKL_TIMER_TRIES'th try, so that the work is at most that late. */
+void bkl_timer_event(struct hrtimer *timer);
+
+/** Have the work of `t` run about `ticks` ticks from now, one at the least,
+ * in place of any time it had: at that tick of the processor that calls, or
+ * half a tick after it where its tick is stopped. Any context, as
+ * `hrtimer_start`; the work can run early when the lock was busy at its last
+ * time, so it looks at what is due. */
+void bkl_timer_in(struct bkl_timer *t, uint32_t ticks);
+
+/** Have the work of `t` run once the tick count is `tick`, and at most a tick
+ * after that. A tick already counted is due at once. Any context. */
+void bkl_timer_tick(struct bkl_timer *t, uint64_t tick);
+
+/** Stop `t`. Its work may still run once when it has begun, or waits for the
+ * lock. Any context. */
+void bkl_timer_stop(struct bkl_timer *t);
+
+#endif /* _BKLTIMER_H_ */

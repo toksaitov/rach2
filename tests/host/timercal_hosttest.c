@@ -492,7 +492,7 @@ static unsigned queue_passes;
 void timer_queue_pass(void)
 {
     queue_passes++;
-    timer_queue_at(queue_next);
+    timer_queue_at(queue_next, queue_next);
 }
 
 static int64_t slice_next;
@@ -1028,7 +1028,7 @@ static void hr_queue_rows(void)
     now_ns = EDGE(47);
     apic_timer_start(TICK_NS, TICK_HZ);
     now_ns = EDGE(47.1);
-    timer_queue_at(0);
+    timer_queue_at(0, 0);
     CHECK(!c->oneshot && take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK,
           "no timer leaves a periodic tick alone");
     c->queue = (int64_t)EDGE(47.5);
@@ -1037,10 +1037,10 @@ static void hr_queue_rows(void)
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 1,
           "while the tick is periodic it looks at the timers");
     c->queue = 0;
-    timer_queue_at((int64_t)EDGE(47.5));
+    timer_queue_at((int64_t)EDGE(47.5), (int64_t)EDGE(47.5));
     CHECK(c->oneshot && c->want == 0 && apic_initial == APIC_COUNTS(EDGE(0.4)),
           "a timer makes the device one-shot and is counted to");
-    timer_queue_at((int64_t)EDGE(47.8));
+    timer_queue_at((int64_t)EDGE(47.8), (int64_t)EDGE(47.8));
     CHECK(apic_initial == APIC_COUNTS(EDGE(0.7)), "a later first timer takes its place");
 
     timer_wake_at((int64_t)EDGE(47.9));
@@ -1063,7 +1063,7 @@ static void hr_queue_rows(void)
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_QUEUE | APIC_HR_SLICE) &&
               queue_passes == 2 && slice_ends == 1 && c->queue == 0,
           "a slice's end at its time is served too");
-    timer_queue_at((int64_t)EDGE(49));
+    timer_queue_at((int64_t)EDGE(49), (int64_t)EDGE(49));
     now_ns = EDGE(49);
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 3 &&
               c->tick == (int64_t)EDGE(50),
@@ -1072,7 +1072,7 @@ static void hr_queue_rows(void)
     now_ns = EDGE(49.1);
     writes = apic_writes;
     timer_wake_hold();
-    timer_queue_at((int64_t)EDGE(49.4));
+    timer_queue_at((int64_t)EDGE(49.4), (int64_t)EDGE(49.4));
     CHECK(apic_writes == writes, "a time given during a pass programs nothing");
     timer_wake_release();
     CHECK(apic_writes == writes + 1u && apic_initial == APIC_COUNTS(EDGE(0.3)),
@@ -1084,6 +1084,15 @@ static void hr_queue_rows(void)
           "and serves it with the tick stopped");
     CHECK(timer_idle_enter() && lapic_timer_current() == 0, "with none left its timer stops");
     timer_idle_exit();
+
+    writes = apic_writes;
+    timer_queue_at((int64_t)EDGE(49.5), (int64_t)EDGE(50.5));
+    CHECK(apic_writes == writes && c->programmed == (int64_t)EDGE(50),
+          "a timer that may be late leaves the tick's interrupt alone");
+    now_ns = EDGE(50);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == (APIC_HR_TICK | APIC_HR_QUEUE) && queue_passes == 5 &&
+              c->queue == 0 && c->programmed == (int64_t)EDGE(51),
+          "and is served by it");
 }
 
 /** Timer interrupts whose handlers end past the next expiry, from a start

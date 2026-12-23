@@ -17,8 +17,9 @@
  * Linux folds them.
  *
  * A cgroup's pressure, its memory.pressure, io.pressure and cpu.pressure,
- * is taken from samples of its threads' states every second tick, since
- * the scheduler keeps no count by group, and from the start and end of
+ * is taken from samples of its threads' states every second tick while some
+ * state of stall holds, since the scheduler keeps no count by group, by a
+ * timer that runs from the first stall on, and from the start and end of
  * each of its threads' stalls on memory, so that a short one counts; the
  * root group's is the machine's.
  */
@@ -95,7 +96,7 @@ void psi_group_free(void *group);
 /** Write the text of resource `res` that /proc/pressure shows, or, for a
  * group's record, its cgroup's file shows, into `buf`, which has room for
  * PSI_TEXT_MAX bytes; returns its length. NULL is the machine's. */
-uint32_t psi_text(const void *group, int res, char *buf);
+uint32_t psi_text(void *group, int res, char *buf);
 
 /** The per cent of the last ten seconds in which some processor was full
  * of memory's stall, whatever the other processors ran: a thread stalled on
@@ -124,12 +125,6 @@ uint32_t psi_mem_full_avg10(void);
  * lock and reads no clock.
  */
 void psi_sched_note(struct process *p);
-
-/** Count the time since the last change, read again how many threads are
- * ready and how many processors spun for the big lock, fold the averages
- * when two seconds have passed, and sample the groups' threads every second
- * call. From the tick, with the big lock held. */
-void psi_tick(void);
 
 /** Append /proc/pressure's text of resource `res`, PSI_IO, PSI_MEM or
  * PSI_CPU, to `t`: a "some" line and a "full" line, each with the averages

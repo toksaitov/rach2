@@ -49,6 +49,5 @@ uint32_t kmsg_idle_ticks(void);
 uint32_t i915_idle_ticks(void);
 uint32_t tcp_idle_ticks(void);
 uint32_t tty_idle_ticks(void);
-uint32_t sched_load_idle_ticks(void);
 uint32_t timerfd_idle_ticks(void);
 #endif

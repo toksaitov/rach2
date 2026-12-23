@@ -570,10 +570,10 @@ void sched_account_start(void);
  * theirs. */
 void sched_cache_join(uint64_t shared, uint64_t core);
 
-/** Fold the processes running or ready to run into the load averages every
- * five seconds and a tick (`sched_loadavg`). Called by the boot
- * processor's timer tick alone. */
-void sched_load_tick(void);
+/** Fold the threads running or ready to run into the load averages when five
+ * seconds and a tick have passed (`sched_loadavg`), and return the ticks until
+ * the next time. Called by the load's timer alone; it takes no lock. */
+uint32_t sched_load_tick(void);
 
 /** The load averages over one, five and fifteen minutes into `avg`, in
  * fixed point with SCHED_LOAD_SHIFT bits of fraction, as Linux keeps them. */
@@ -589,5 +589,12 @@ void sched_task_counts(uint32_t *active, uint32_t *total);
  * without the run queues' lock, a change on another processor may leave a
  * thread off; under it, the count is exact. Any context. */
 unsigned int sched_nr_runnable(void);
+
+/** Call `fn` for each thread that is queued on a processor or runs there, the
+ * idle tasks left out and the threads whose sleep EEVDF delays among them, so
+ * that a look at the threads with work costs nothing for those that sleep.
+ * `fn` runs under the run queues' lock, which is let go between two
+ * processors: a thread that moves meanwhile is met twice or not at all. */
+void sched_each_active(void (*fn)(struct process *p));
 
 #endif

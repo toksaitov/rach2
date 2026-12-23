@@ -1068,7 +1068,7 @@ static void accounting_held(void)
  */
 static void load_phase(void)
 {
-    uint32_t active, total, avg, i;
+    uint32_t active, avg, i;
     uint64_t want;
 
     load_tick = (uint32_t)kernel_ticks;
@@ -1076,8 +1076,7 @@ static void load_phase(void)
     kernel_ticks += 12;
     sched_load_tick();
     CHECK(load_wait == LOAD_FREQ - 2, "a sample two ticks late leaves the next two ticks sooner");
-    sched_task_counts(&active, &total);
-    active *= LOAD_ONE;
+    active = sched_nr_runnable() * LOAD_ONE;
     load_avg[0] = 3u * LOAD_ONE;
     avg = load_avg[0];
     for (i = 0; i < 3; i++) {
@@ -1979,12 +1978,12 @@ static void nohz_accounting(void)
           "a stopped span ends at the edge of its own period, not of a tick");
     this_cpu()->tick_stopped = 0;
     this_cpu()->idle_wait = 0;
-    load_tick = 1000;
-    load_wait = 5001;
-    kernel_ticks = 5999;
-    CHECK(sched_load_idle_ticks() == 2, "the next load sample keeps its phase");
-    kernel_ticks = 6001;
-    CHECK(sched_load_idle_ticks() == 1, "a load sample already due is serviced at once");
+    load_tick = 6000u - LOAD_FREQ;
+    load_wait = LOAD_FREQ;
+    kernel_ticks = 5998;
+    CHECK(sched_load_tick() == 2, "a call before the next load sample asks for its time");
+    kernel_ticks += 3;
+    CHECK(sched_load_tick() == LOAD_FREQ - 1u, "and one after it for the period's next");
 }
 
 /** Keep the tick stopped across a wake that returns to idle, and restart

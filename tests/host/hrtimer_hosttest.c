@@ -54,7 +54,8 @@ static int fails;
     } while (0)
 
 static int64_t clock_ns = 1000;
-static int64_t asked[CPUS]; /* what each processor last asked of its timer */
+static int64_t asked[CPUS];  /* what each processor last asked of its timer */
+static int64_t softly[CPUS]; /* from when it takes any other interrupt */
 static unsigned int asks[CPUS];
 
 /** The word that holds the number of the processor the thread is. */
@@ -70,9 +71,10 @@ int64_t rtc_monotonic_ns(void)
     return __atomic_load_n(&clock_ns, __ATOMIC_SEQ_CST);
 }
 
-void timer_queue_at(int64_t ns)
+void timer_queue_at(int64_t soft, int64_t ns)
 {
     asked[host_cpu] = ns;
+    softly[host_cpu] = soft;
     asks[host_cpu]++;
 }
 
@@ -156,6 +158,36 @@ static void order_rows(void)
     CHECK(hrtimer_try_to_cancel(&t[1].timer) == 0, "a stop of a timer that has run");
     hrtimer_run();
     CHECK(ran == 0 && asked[0] == 0, "a stopped timer does not run");
+}
+
+/** Timers that may be late: what they ask for, and when they run. */
+static void slack_rows(void)
+{
+    static const int first[] = {0}, both[] = {2, 1};
+    struct noted t[3];
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        t[i].id = i;
+        hrtimer_init(&t[i].timer, note);
+    }
+    clock_ns = 10000;
+    hrtimer_start_range(&t[0].timer, 11000, 4000);
+    CHECK(asked[0] == 15000 && softly[0] == 11000, "a timer that may be late asks for its latest");
+    hrtimer_start_range(&t[1].timer, 11500, 8000);
+    CHECK(asked[0] == 15000, "one that may be later still asks for nothing");
+    clock_ns = 10999;
+    hrtimer_run();
+    CHECK(ran == 0 && asked[0] == 15000 && softly[0] == 11000, "neither runs before its time");
+    clock_ns = 11000;
+    hrtimer_run();
+    CHECK(ran_were(first, 1) && asked[0] == 19500 && softly[0] == 11500,
+          "an interrupt at its time runs it early in its slack");
+    hrtimer_start(&t[2].timer, 12000);
+    CHECK(asked[0] == 12000 && softly[0] == 12000, "an exact timer comes before its latest");
+    clock_ns = 12000;
+    hrtimer_run();
+    CHECK(ran_were(both, 2) && asked[0] == 0, "whose interrupt serves both");
 }
 
 static int again_runs;
@@ -367,6 +399,7 @@ int main(void)
 {
     hrtimer_setup();
     order_rows();
+    slack_rows();
     function_rows();
     processor_rows();
     if (fails) {
