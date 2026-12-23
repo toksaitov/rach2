@@ -18,3 +18,4 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | Named cases of `default`: fork, copy on write, mremap, names, rename, namespaces, mounts | 07:48 | 60 of 60 on each architecture |
 | Named cases of `fdlock`, `ext2`, `ext2stop`, `mount`, `overlay`, `fuse`, `loopdev`, `krffsmount`, `uring`, `renlockmusl` among them | 07:53 | 35 of 35 on each architecture |
 | Named cases of `cgroup2`, `memory`, `mempressure`, `smp`, `maprace`, `stress` | 07:55 | 16 of 16 on each architecture |
+| `memprobe-8192` of `bigmem` on x86-64, and `bindhold` and `exclusion` of `textbusy` | 07:56 | 3 of 3 |
