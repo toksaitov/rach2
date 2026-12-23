@@ -212,7 +212,7 @@ static int scan_free(void *arg)
  * moved, since `disk_rescan` refuses while anything is open, and the rest
  * are dropped here.
  */
-void disk_set_table(struct disk *d, const struct part_table *table, block_device_t *backing)
+static void set_table(struct disk *d, block_device_t *backing)
 {
     int i;
 
@@ -223,9 +223,6 @@ void disk_set_table(struct disk *d, const struct part_table *table, block_device
         d->views[i].present = 0;
     }
     d->backing = backing;
-    if (table != &d->table) {
-        d->table = *table;
-    }
     for (i = 0; i < d->table.count; i++) {
         const struct part_entry *e = &d->table.parts[i];
 
@@ -239,12 +236,12 @@ void disk_set_table(struct disk *d, const struct part_table *table, block_device
 /**
  * The scan sleeps, so the views go out of use before it, and their cached
  * blocks go with them: the table about to be read may put a view somewhere
- * else on the medium, and `disk_set_table` no longer sees these views as
+ * else on the medium, and `set_table` no longer sees these views as
  * present to drop them itself. The table is read through the device itself,
  * which answers at boot where no process could sleep on the lag device; the
  * views go over `backing`.
  */
-int disk_scan(struct disk *d, block_device_t *backing)
+int disk_scan_by(struct disk *d, block_device_t *backing, part_read_fn read)
 {
     int i, rc;
 
@@ -259,14 +256,14 @@ int disk_scan(struct disk *d, block_device_t *backing)
         wq_wait_event_nointr(&scan_wq, scan_free, 0);
     }
     scan_busy = 1;
-    rc = part_scan(&d->table, read_backing, d->dev, block_sectors(d->dev), scan_work);
+    rc = part_scan(&d->table, read, d->dev, block_sectors(d->dev), scan_work);
     scan_busy = 0;
     wq_wake_all(&scan_wq);
     if (rc != 0) {
         klog(KLOG_WARN, "disk", "disk%d: the first sector could not be read", d->number);
         return -EIO;
     }
-    disk_set_table(d, &d->table, backing);
+    set_table(d, backing);
     if (d->table.refused != 0) {
         klog(KLOG_WARN, "disk", "disk%d: %d partition entries refused", d->number,
              d->table.refused);
@@ -278,6 +275,11 @@ int disk_scan(struct disk *d, block_device_t *backing)
         klog(KLOG_WARN, "disk", "disk%d: a GPT whose headers both fail; no partitions", d->number);
     }
     return 0;
+}
+
+int disk_scan(struct disk *d, block_device_t *backing)
+{
+    return disk_scan_by(d, backing, read_backing);
 }
 
 int disk_rescan(struct disk *d)

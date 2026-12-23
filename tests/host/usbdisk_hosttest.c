@@ -8,15 +8,15 @@
  * host-deps: rach2/sys/lib/crc32.c
  *
  * The class driver, the block request layer, devfs and the caches are
- * stubs: a medium in memory answers the requests the scan starts, one per
- * pass of the pump, and counters stand for the holds. What is judged is
- * the layer's own work: a unit that arrives is registered with the lowest
- * free number and its table read through the pump, a GUID table across
- * several requests; a stick that is pulled is closed at once and reclaimed
- * only when the last hold goes; a stick pulled while its table is being
- * read is reclaimed too; a plug after a pull takes the number back; and
- * two units of one device are two disks. One row checks disk.c's limit on a
- * device's size.
+ * stubs: a medium in memory answers the requests the scan starts, and
+ * counters stand for the holds. What is judged is the layer's own work: a
+ * unit that arrives is registered with the lowest free number and its table
+ * read, a GUID table across several requests; a stick that is pulled is
+ * closed at once and reclaimed only when the last hold goes; a stick pulled
+ * while its table is being read is reclaimed too; a plug after a pull takes
+ * the number back; two units of one device are two disks; and the stack's
+ * step only notes what the thread's pass then does. One row checks disk.c's
+ * limit on a device's size.
  */
 extern int printf(const char *fmt, ...);
 extern void *memset(void *p, int c, unsigned long n);
@@ -26,6 +26,8 @@ extern void *memset(void *p, int c, unsigned long n);
 #include "../../rach2/sys/proc/wait_queue.h"
 #include "../../rach2/sys/block/diskinfo.h"
 #include "../../rach2/sys/block/usbdisk.h"
+#include "../../rach2/sys/lib/spinlock.h"
+#include "../../rach2/sys/proc/mutex.h"
 #include "../../rach2/sys/usb/msc.h"
 
 static int fails;
@@ -85,15 +87,19 @@ void msc_release(int index)
     }
 }
 
-/* The request layer: one request in flight, answered at the next pass of the
-   pump. `device_holds` is its holds of a device. */
+/* The request layer: one request in flight, answered at the second look.
+   `device_holds` is its holds of a device, and `during`, when set, runs once
+   at the first look after the request it counts down to. */
 static struct block_request the_request;
 static int request_live;
 static uint64_t request_lba;
 static uint32_t request_count;
 static int request_lun;
 static int requests_started;
+static int requests_slept;
 static int device_holds;
+static void (*during)(void);
+static int looks;
 
 /** Start a read of `count` sectors at `lba` of `device`, or return NULL while
  *  a request is in flight. A request's generation is its number. */
@@ -113,6 +119,7 @@ struct block_request *block_request_begin(block_device_t *device, uint64_t lba, 
         }
     }
     request_live = 1;
+    looks = 0;
     request_lba = lba;
     request_count = count;
     requests_started++;
@@ -121,8 +128,9 @@ struct block_request *block_request_begin(block_device_t *device, uint64_t lba, 
 }
 
 /**
- * End the request in flight, copying its sectors from the medium of its unit
- * on device 0, and return 1: every call finds an end.
+ * End the request in flight at the second look, copying its sectors from the
+ * medium of its unit on device 0, and return 1; the first look returns 0,
+ * after it has run what a row left in `during`.
  *
  * The status is -5 (EIO) when the unit is gone or the range runs past the
  * medium, and 0 otherwise.
@@ -137,6 +145,15 @@ int block_request_ended(struct block_request *r, uint32_t generation, void *buff
     if (!request_live) {
         return 1;
     }
+    if (looks++ == 0) {
+        void (*run)(void) = during;
+
+        during = 0;
+        if (run) {
+            run();
+        }
+        return 0;
+    }
     request_live = 0;
     if (!unit_present[0][request_lun] || request_lba + request_count > MEDIUM_SECTORS) {
         *status = -5;
@@ -149,15 +166,28 @@ int block_request_ended(struct block_request *r, uint32_t generation, void *buff
     return 1;
 }
 
-/** A request in the call, which fails with -5 (EIO). */
+/** A request that sleeps its caller: read `count` sectors from the medium
+ *  of the unit `device` is on device 0, and count it. */
 int block_request(block_device_t *device, int write, uint64_t lba, uint32_t count, void *buffer)
 {
-    (void)device;
-    (void)write;
-    (void)lba;
-    (void)count;
-    (void)buffer;
-    return -5;
+    unsigned char *out = (unsigned char *)buffer;
+    uint32_t i;
+
+    requests_slept++;
+    if (write || device < &unit[0][0] || device >= &unit[0][MSC_MAX_LUNS] ||
+        lba + count > MEDIUM_SECTORS) {
+        return -5;
+    }
+    for (i = 0; i < count * SECTOR; i++) {
+        out[i] = medium[device - &unit[0][0]][lba * SECTOR + i];
+    }
+    return 0;
+}
+
+/** A millisecond between two looks passes at once. */
+void k_udelay(uint32_t usec)
+{
+    (void)usec;
 }
 
 /** Drop a moved view's cached blocks, which the disk layer's scan does under
@@ -177,10 +207,53 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return 0;
 }
 
-/** Wake nobody. */
+/* The wakes of the thread, which the rows run as calls of its pass. */
+static int wakes;
+
+/** Count a wake. */
 void wq_wake_all(wait_queue_t *wq)
 {
     (void)wq;
+    wakes++;
+}
+
+/** Take nothing: the rows run on one processor. */
+uint32_t spin_lock_irqsave(struct spinlock *lock)
+{
+    (void)lock;
+    return 0;
+}
+
+/** Give back nothing. */
+void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
+{
+    (void)lock;
+    (void)flags;
+}
+
+/** Take `m` when it is free. */
+int mutex_trylock(struct mutex *m)
+{
+    if (m->owner) {
+        return 0;
+    }
+    m->owner = 1;
+    return 1;
+}
+
+/** Free `m`. */
+void mutex_unlock(struct mutex *m)
+{
+    m->owner = 0;
+}
+
+/** The exchange `sched_mb` makes its barrier of. */
+unsigned int arch_atomic_xchg(volatile unsigned int *p, unsigned int v)
+{
+    unsigned int old = *p;
+
+    *p = v;
+    return old;
 }
 
 /** The request layer's holds of a device: `device_holds`. */
@@ -290,30 +363,18 @@ int vfs_device_holds(block_device_t *dev)
 }
 
 static int in_syscall;
-static int thread_runs;
+static int sched_on;
 
-/** Whether the USB thread runs: `thread_runs`. */
-int usb_thread_runs(void)
+/** Whether the scheduler is on: `sched_on`. */
+int sched_is_enabled(void)
 {
-    return thread_runs;
+    return sched_on;
 }
 
 /** Whether the caller is in a system call: `in_syscall`. */
 int proc_in_syscall(void)
 {
     return in_syscall;
-}
-
-/** Interrupts are never masked here: return 0. */
-uint32_t kirq_save(void)
-{
-    return 0;
-}
-
-/** Nothing to restore. */
-void kirq_restore(uint32_t flags)
-{
-    (void)flags;
 }
 
 /** The kernel log; the records are dropped. */
@@ -456,39 +517,6 @@ static void gpt_medium(int lun)
     }
 }
 
-/** Return 1 while a stick's table is being read, and 0 otherwise. */
-static int scanning(void)
-{
-    int i;
-
-    for (i = 0; i < USBDISK_MAX; i++) {
-        if (sticks[i].state == STICK_SCANNING) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/** Run the pump, and after each pass the farewell the USB thread makes, until
- *  nothing is pending or `limit` passes have run, and return the passes
- *  run. */
-static int passes(int limit)
-{
-    int n = 0;
-
-    while (n < limit) {
-        usbdisk_step();
-        if (usbdisk_leaving()) {
-            usbdisk_farewell();
-        }
-        n++;
-        if (scan_n < 0 && !usbdisk_waiting && !scanning()) {
-            break;
-        }
-    }
-    return n;
-}
-
 /** Plug unit `lun` of device `slot`: make it present with the medium's size,
  *  and tell the layer it arrived. */
 static void plug(int slot, int lun)
@@ -513,65 +541,102 @@ static void two_unit_rows(void)
     mbr_medium(1);
     plug(0, 0);
     plug(0, 1);
-    passes(80);
+    (void)usbdisk_service();
     CHECK("two units are two disks", disk_at(0) != 0 && disk_at(1) != 0 &&
                                          disk_at(0)->location == 0 && disk_at(1)->location == 1);
     CHECK("each with its table", disk_at(0)->table.count == 2 && disk_at(1)->table.count == 2);
     usbdisk_left(0);
-    passes(8);
+    (void)usbdisk_service();
     CHECK("the device's pull takes both",
           usbdisk_free() == USBDISK_MAX && disk_at(0) == 0 && disk_at(1) == 0);
 }
 
 /**
- * Check where a stick is registered from: the pump's settle waits for a
- * syscall to end, and the syscall entry's does not.
+ * Check what the step does and what is left to the pass: an arrival and a
+ * departure are noted and the thread woken, and only a pass registers,
+ * tells the caches and reclaims. In a call with the scheduler on the pass
+ * sleeps for the table; elsewhere it polls.
  */
-static void settle_rows(void)
+static void step_rows(void)
 {
+    int told, freed, polled, slept;
+
+    mbr_medium(0);
+    wakes = 0;
+    plug(0, 0);
+    CHECK("an arrival wakes the thread", wakes == 1);
+    CHECK("and registers nothing", disk_at(0) == 0 && usbdisk_free() == USBDISK_MAX - 1);
+    polled = requests_started;
+    slept = requests_slept;
+    in_syscall = 1;
+    sched_on = 1;
+    CHECK("the pass leaves nothing to wait for", usbdisk_service() == 0);
+    CHECK("the thread sleeps for the table", requests_slept > slept && requests_started == polled);
+    CHECK("which it reads", disk_at(0) != 0 && disk_at(0)->table.count == 2);
+    in_syscall = 0;
+
+    told = gone_told;
+    freed = releases;
+    wakes = 0; /* the scan woke the next one's queue */
+    usbdisk_left(0);
+    CHECK("a departure wakes the thread", wakes == 1);
+    CHECK("the stick's own device is marked gone at once", (unit[0][0].flags & BLOCK_GONE) != 0);
+    CHECK("the step makes no farewell", gone_told == told && disk_at(0)->present);
+    CHECK("and reclaims nothing", releases == freed && disk_at(0) != 0);
+    (void)usbdisk_service();
+    CHECK("the pass tells the caches", gone_told > told);
+    CHECK("and reclaims the stick", releases == freed + 1 && disk_at(0) == 0);
+
+    slept = requests_slept;
     mbr_medium(0);
     plug(0, 0);
-    in_syscall = 1;
-    usbdisk_step();
-    CHECK("the pump leaves a syscall alone", usbdisk_waiting && disk_at(0) == 0);
-    usbdisk_service();
-    CHECK("the syscall entry registers the stick", disk_at(0) != 0);
-    in_syscall = 0;
-    passes(40);
-    CHECK("and the pump reads its table", disk_at(0)->table.count == 2);
+    (void)usbdisk_service();
+    CHECK("outside a call the table is polled for",
+          requests_slept == slept && disk_at(0)->table.count == 2);
+    usbdisk_left(0);
+    (void)usbdisk_service();
+    sched_on = 0;
+}
+
+/** Pull device 0. */
+static void pull_now(void)
+{
+    usbdisk_left(0);
+}
+
+/** Plug unit 1 of device 0, and try a pass inside the one under way. */
+static void plug_beside(void)
+{
+    plug(0, 1);
+    CHECK("a pass inside a pass does nothing", usbdisk_service() == 0 && disk_at(1) == 0);
 }
 
 /**
- * Check who makes the farewell to a stick that has gone: not the pump, whose
- * passes may be a tick's, nor a system call's entry while the USB thread
- * runs, but the thread; the stick is not reclaimed before it.
+ * Check what the step brings while a pass reads a table: a pull leaves the
+ * stick unpublished and reclaimed, and another arrival is registered by the
+ * same pass.
  */
-static void farewell_rows(void)
+static void during_rows(void)
 {
-    int told = gone_told, freed = releases;
+    int freed = releases;
 
-    usbdisk_left(0);
-    CHECK("the stick's own device is marked gone at once", (unit[0][0].flags & BLOCK_GONE) != 0);
-    usbdisk_step();
-    usbdisk_step();
-    CHECK("the pump makes no farewell", gone_told == told && usbdisk_leaving());
-    thread_runs = 1;
-    usbdisk_service();
-    CHECK("nor does a syscall's entry beside the thread", gone_told == told && usbdisk_leaving());
-    CHECK("the stick stays until it is made", releases == freed && disk_at(0) != 0);
-    usbdisk_farewell();
-    CHECK("the thread tells the caches", gone_told > told && !usbdisk_leaving());
-    usbdisk_step();
-    CHECK("and the pump reclaims the stick", releases == freed + 1 && disk_at(0) == 0);
-    thread_runs = 0;
+    published = 0;
     mbr_medium(0);
     plug(0, 0);
-    passes(40);
-    told = gone_told;
+    during = pull_now;
+    CHECK("a stick pulled mid-scan is not held", usbdisk_service() == 0);
+    CHECK("it is reclaimed", releases == freed + 1 && usbdisk_free() == USBDISK_MAX);
+    CHECK("and nothing was published for it", published == 0);
+
+    mbr_medium(0);
+    mbr_medium(1);
+    plug(0, 0);
+    during = plug_beside;
+    (void)usbdisk_service();
+    CHECK("a stick that arrives mid-scan is registered by the same pass",
+          disk_at(1) != 0 && disk_at(1)->table.count == 2);
     usbdisk_left(0);
-    usbdisk_service();
-    CHECK("without the thread the entry makes it and reclaims",
-          gone_told > told && releases == freed + 2 && usbdisk_free() == USBDISK_MAX);
+    (void)usbdisk_service();
 }
 
 /**
@@ -594,14 +659,13 @@ static void size_rows(void)
 /**
  * Run the rows, and return 1 when any check failed.
  *
- * An MBR stick is registered as disk 0, and its table read through the pump
- * in one request. Pulled under a mount, it is closed at once and reclaimed
- * when the hold goes. A GPT stick plugged after it takes number 0 again, and
- * its table takes several requests. Ten plugs and pulls of a stick nobody
- * holds leave every record free, one registry record serving them all. A
- * stick pulled while its table is being read is reclaimed with nothing
- * published. Then the rows of two units, of where a stick is registered
- * from, of who makes the farewell, and of the registry's size limit.
+ * An MBR stick is registered as disk 0, and its table read in one request.
+ * Pulled under a mount, it is closed at once and reclaimed when the hold
+ * goes. A GPT stick plugged after it takes number 0 again, and its table
+ * takes several requests. Ten plugs and pulls of a stick nobody holds leave
+ * every record free, one registry record serving them all. Then the rows of
+ * two units, of what the step leaves to the pass, of what it brings while a
+ * pass reads, and of the registry's size limit.
  */
 int main(void)
 {
@@ -612,8 +676,7 @@ int main(void)
 
     mbr_medium(0);
     plug(0, 0);
-    CHECK("an arrival is pending", usbdisk_waiting);
-    passes(40);
+    (void)usbdisk_service();
     d = disk_at(0);
     CHECK("the stick is disk 0", d != 0 && d->number == 0 && d->present);
     CHECK("as a removable usb disk", d && d->removable && d->transport[0] == 'u');
@@ -623,18 +686,17 @@ int main(void)
     CHECK("and its whole window", d && d->whole.present);
     CHECK("its nodes were made and named", nodes_made == 1 && parts_named >= 1);
     CHECK("the model is the inquiry strings", d && d->model[0] == 'Q' && d->model[2] == 'S');
-    CHECK("and nothing is pending", !usbdisk_waiting && scan_n < 0);
     CHECK("one record is taken", usbdisk_free() == USBDISK_MAX - 1);
 
     mount_holds = 1;
     usbdisk_left(0);
-    passes(4);
+    (void)usbdisk_service();
     CHECK("a pulled stick's nodes are hidden", d && !d->present);
     CHECK("the caches were told", gone_told >= 1);
     CHECK("but it is not reclaimed while a mount holds it",
-          releases == 0 && disk_at(0) == d && usbdisk_holds(0) >= 1);
+          usbdisk_service() == 1 && releases == 0 && disk_at(0) == d && usbdisk_holds(0) >= 1);
     mount_holds = 0;
-    passes(4);
+    (void)usbdisk_service();
     CHECK("it is reclaimed when the last hold goes",
           releases == 1 && usbdisk_free() == USBDISK_MAX);
     CHECK("and its number is free", disk_count() == 1 && disk_at(0) == 0);
@@ -642,7 +704,7 @@ int main(void)
     gpt_medium(0);
     before = requests_started;
     plug(0, 0);
-    passes(60);
+    (void)usbdisk_service();
     d = disk_at(0);
     CHECK("the next stick takes number 0 again", d != 0 && d->number == 0);
     CHECK("its GUID table was read", d && d->table.kind == PART_GPT && d->table.count == 6);
@@ -651,32 +713,21 @@ int main(void)
     CHECK("and no node was made again", nodes_made == 1);
 
     usbdisk_left(0);
-    passes(4);
+    (void)usbdisk_service();
     for (i = 0; i < 10; i++) {
         mbr_medium(0);
         plug(0, 0);
-        passes(40);
+        (void)usbdisk_service();
         usbdisk_left(0);
-        passes(4);
+        (void)usbdisk_service();
     }
     CHECK("ten plugs and pulls leave every record free", usbdisk_free() == USBDISK_MAX);
     CHECK("and each was reclaimed", releases == 12 && usbdisk_teardowns() == 12);
     CHECK("and one registry record served them all", disk_count() == 1);
 
-    published = 0;
-    mbr_medium(0);
-    plug(0, 0);
-    usbdisk_step();
-    usbdisk_step();
-    CHECK("the scan is in progress", scan_n == 0 && request_live);
-    usbdisk_left(0);
-    passes(8);
-    CHECK("a stick pulled mid-scan is reclaimed", releases == 13 && usbdisk_free() == USBDISK_MAX);
-    CHECK("and nothing was published for it", published == 0);
-
     two_unit_rows();
-    settle_rows();
-    farewell_rows();
+    step_rows();
+    during_rows();
     size_rows();
 
     if (fails == 0) {

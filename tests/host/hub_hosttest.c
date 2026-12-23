@@ -246,10 +246,6 @@ int msc_starting(void)
     return 0;
 }
 
-/** Do nothing: there is no disk. */
-void usbdisk_step(void)
-{}
-
 /** Do nothing: there is no mouse. */
 void input_mouse_found(void)
 {}

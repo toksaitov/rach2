@@ -237,6 +237,12 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     kirq_restore(flags);
 }
 
+/** Do nothing: there is no disk. */
+int usbdisk_service(void)
+{
+    return 0;
+}
+
 /** Return the number of controllers the row set up. */
 int xhci_controllers(void)
 {

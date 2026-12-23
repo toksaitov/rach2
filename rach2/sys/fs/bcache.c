@@ -6083,7 +6083,7 @@ int bcache_drop(block_device_t *dev)
  * for its write. The callers have stopped every use of `dev` before: an
  * unmount, a mount the file system refused (`mount_refused`), a loop
  * device's detach, and a disk whose partition table is set or read again
- * (`disk_set_table`, `disk_scan`). The failed-write mark is cleared under
+ * (`disk_scan`). The failed-write mark is cleared under
  * `cache_spin`, as every change of it is made. */
 int bcache_invalidate(block_device_t *dev)
 {

@@ -34,7 +34,6 @@
 #include "hid.h"
 #include "hub.h"
 #include "msc.h"
-#include "../block/usbdisk.h"
 #include "xhci.h"
 #ifndef RACH2_HOSTTEST
 #include "../proc/wait_queue.h"
@@ -4735,7 +4734,6 @@ void usb_core_step(uint32_t elapsed_ms)
 
     msc_step(elapsed_ms);
     hub_step(elapsed_ms);
-    usbdisk_step();
 }
 
 void usb_core_reset(void)

@@ -638,10 +638,6 @@ int hub_port_reset_done(struct xhci_ctrl *hc, int owner, int port)
     return -1;
 }
 
-/** Do nothing: there is no disk. */
-void usbdisk_step(void)
-{}
-
 /** Do nothing: the mass-storage driver is not under test here. */
 void msc_step(uint32_t elapsed_ms)
 {
