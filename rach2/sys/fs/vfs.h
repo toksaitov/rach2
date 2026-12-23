@@ -772,7 +772,7 @@ struct vfs_mount {
     int draining;
     uint32_t drain_since;
     /* A lazy unmount has waited its second for the operations on this
-     * mount to end (`reap_after_walks`). Under the big lock. */
+     * mount to end (`reap_waiting`). Under the big lock. */
     int outwaited;
     /* The namespace lock (`vfs_ns_lock`). */
     struct sleep_lock ns;
@@ -1092,8 +1092,9 @@ void vfs_walk_keeps_back(const void *mark);
 /** Give back the keeps of the calling thread's walks, and the spare its
  * next walk would keep its answer in, at the end of its system call or of
  * the thread: a node one kept that lost its name and that nothing else
- * holds is freed. Takes the big lock when the caller has
- * not; the caller holds no namespace lock. May sleep. */
+ * holds is freed. Then reap the detached mounts the call left to its end
+ * (`vfs_reap_detached`). Takes the big lock when the caller has not; the caller
+ * holds no namespace lock and is on no mount. May sleep. */
 void vfs_walk_keeps_end(void);
 
 struct fd_kept;
@@ -1878,8 +1879,9 @@ int vfs_do_detach(const char *target, int how);
  * holds any more: the mounts a lazy unmount took from the last view of
  * them, and those a namespace's end left busy. A hold's or a description's
  * end on such a mount calls it, and so does the end of a namespace. The
- * operations in progress on such a mount are waited for, for a second at most.
- * Under the big lock; may sleep.
+ * operations in progress on such a mount are waited for, for a second at most,
+ * which a caller that is on a mount itself (`vfs_enter`) leaves to the end of
+ * its system call. Under the big lock; may sleep.
  */
 void vfs_reap_detached(void);
 
