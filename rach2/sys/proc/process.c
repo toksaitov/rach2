@@ -1837,31 +1837,6 @@ static void child_adopt(process_t *p, process_t *init)
     }
 }
 
-/** Whether the end of the process `dead` has signals to post that need the
- * big lock (`sig_post_needs_bkl`): a parent-death signal, whose number is the
- * child's choice, or the SIGHUP and SIGCONT of a process group left orphaned.
- * The caller holds the list lock. */
-static int reparent_needs_bkl(const process_t *dead)
-{
-    const process_t *p, *t;
-
-    for (p = proc_children(dead->tgid); p; p = p->ppid_link.next) {
-        if (p->parent_pid != dead->tgid) {
-            continue;
-        }
-        tgroup_for_each(t, p->tg)
-        {
-            if (t->pdeath_signal != 0) {
-                return 1;
-            }
-        }
-        if (pgrp_may_orphan(p, dead)) {
-            return 1;
-        }
-    }
-    return pgrp_may_orphan(dead, get_process(dead->parent_pid));
-}
-
 /**
  * A child left with a dead parent's pid would never be matched in `do_wait`,
  * and its frames, page directory and record would leak. Each child goes to
@@ -1878,22 +1853,14 @@ static int reparent_needs_bkl(const process_t *dead)
  * each child from reparent_leader and then for its own group
  * (kernel/exit.c:687, 747). The children are the chain of the index by
  * parent, and the list lock is held to write throughout, as exit_notify
- * holds `tasklist_lock`. The big lock comes before that, so whether a signal
- * needs it is asked first (`reparent_needs_bkl`), and without it no group is
- * judged: one stopped since then was stopped after this end.
+ * holds `tasklist_lock`.
  */
 void reparent_children(uint32_t dead_pid)
 {
     uint32_t reaper, flags = tasklist_write_lock();
     process_t *dead = get_process(dead_pid);
     process_t *init, *p, *t, *next;
-    int big = dead != NULL && reparent_needs_bkl(dead);
 
-    if (big) {
-        tasklist_write_unlock(flags);
-        bkl_enter();
-        flags = tasklist_write_lock();
-    }
     init = proc_subreaper(dead_pid);
     reaper = dead != NULL ? ns_reaper(dead) : 0;
     if (init == NULL && reaper != 0 && reaper != dead_pid) {
@@ -1915,17 +1882,14 @@ void reparent_children(uint32_t dead_pid)
                 signal_post(t, (int)t->pdeath_signal);
             }
         }
-        if (big && init != NULL) {
+        if (dead != NULL && init != NULL) {
             pgrp_orphan_signal(p, dead, NULL);
         }
     }
-    if (big) {
+    if (dead != NULL) {
         pgrp_orphan_signal(dead, get_process(dead->parent_pid), dead);
     }
     tasklist_write_unlock(flags);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /**

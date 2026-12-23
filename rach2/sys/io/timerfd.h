@@ -124,10 +124,30 @@ void ptimer_delete_all(struct tgroup *tg);
  * pending, as Linux's posixtimer_exec (fs/exec.c:1220-1229). */
 void ptimer_exec(struct process *self);
 
+/** Whether the process `tg` has a POSIX timer, or a deleted one whose
+ * notification still waits, so that the taking or the discard of its signals
+ * needs `ptimer_hold`. Read without a lock: asked again under the signals'
+ * lock, a no holds for the rest of that hold, since a timer made meanwhile
+ * posts nothing before the hold ends. */
+int ptimer_any(const struct tgroup *tg);
+
+/** Take the timers' lock for a hold of the signals' lock that begins next
+ * and in which `ptimer_rearm` or `ptimer_discard` may be called, with
+ * interrupts off and the signals' lock free. 1 when it took the lock, which
+ * `ptimer_release` lets go, or 0 when this processor has it already, since
+ * the signal is a timer's own. */
+int ptimer_hold(void);
+
+/** Let go of what `ptimer_hold` took, once the signals' lock is let go, with
+ * the interrupt flag `irq` from before both, and free the deleted timers
+ * whose notifications went meanwhile. */
+void ptimer_release(uint32_t irq);
+
 /** Discard the waiting and not yet posted notifications of `tg`'s POSIX
  * timers of the signals `bits`, which have just been discarded from the
- * process and its threads, and free the deleted timers they kept; with
- * interrupts off. */
+ * process and its threads in this hold of the signals' lock, and let go of
+ * the deleted timers they kept. Without `ptimer_hold`'s lock it does
+ * nothing: the process has then no timer (`ptimer_any`). */
 void ptimer_discard(struct tgroup *tg, uint64_t bits);
 
 /** Drop the notifications of the POSIX timers that SIGEV_THREAD_ID aims at
@@ -161,10 +181,11 @@ struct k_siginfo;
  * which timer_overrun_to_int adds to si_overrun
  * (kernel/time/posix-timers.c:237-242, 270-274). Then the timers'
  * notifications that waited for that signal number are posted, oldest first.
- * Process context, with interrupts off from the signal's dequeue through the
- * call, so that nothing posts the timer's signal again before its overrun is
- * counted, as dequeue_signal calls posixtimer_rearm before it lets interrupts
- * on (kernel/signal.c:682-699). */
+ * Called in the hold of the signals' lock that took the signal, so that
+ * nothing posts the timer's signal again before its overrun is counted, as
+ * dequeue_signal calls posixtimer_rearm before it lets interrupts on
+ * (kernel/signal.c:682-699). Without `ptimer_hold`'s lock it does nothing:
+ * the process has then no timer (`ptimer_any`). */
 void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info);
 
 /** Start the timers of CLOCK_REALTIME again for their times on the clock as it

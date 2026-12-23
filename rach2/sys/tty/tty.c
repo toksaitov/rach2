@@ -148,24 +148,17 @@ void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
 }
 
 /** The list lock is held throughout, as Linux's kill_pgrp holds
- * `tasklist_lock`, and the big lock is taken before it. */
+ * `tasklist_lock`. */
 void tty_signal_group(int pgid, uint64_t serial, int signo)
 {
-    int big = !bkl_held();
     uint32_t flags;
 
     if (pgid == 0) {
         return;
     }
-    if (big) {
-        bkl_enter();
-    }
     flags = tasklist_read_lock();
     tty_signal_group_locked(pgid, serial, signo);
     tasklist_read_unlock(flags);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /**

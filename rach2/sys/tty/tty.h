@@ -201,8 +201,7 @@ uint32_t tty_lock(struct tty *t);
  * Let the lock of `t` go, restore the interrupt flag from `flags`, and then do
  * what the hold left for its end: set the console's Scroll Lock LED, and post
  * the signals of the signal characters received to the group that was then in
- * the foreground (`tty_signal_group`), under the big lock, taken if this
- * processor does not have it. The caller holds no other spinlock.
+ * the foreground (`tty_signal_group`). The caller holds no other spinlock.
  */
 void tty_unlock(struct tty *t, uint32_t flags);
 
@@ -226,12 +225,10 @@ void tty_console_thread_start(void);
 
 /** Post `signo` to every live user process of process group `pgid` whose
  * `pgrp_serial` (process.h) is `serial`, the lifetime of the id that the
- * caller holds; a `pgid` of 0 posts nothing. Takes the big lock when this
- * processor does not have it; called with no spinlock held. */
+ * caller holds; a `pgid` of 0 posts nothing. Takes the list lock. */
 void tty_signal_group(int pgid, uint64_t serial, int signo);
 
-/** `tty_signal_group` for a caller that holds the big lock and the list lock,
- * under which a post would wait for the big lock. */
+/** `tty_signal_group` for a caller that holds the list lock. */
 void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
 
 /**
