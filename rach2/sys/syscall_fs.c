@@ -5098,7 +5098,7 @@ static int node_make(const struct vfs_ref *parent, const char *leaf, uint32_t mo
 /* What `dir_recheck` checks again under a directory's lock. */
 #define RECHECK_WRITE 1 /* write and search permission on the directory */
 #define RECHECK_MOUNT 2 /* a mount on the name is -EBUSY */
-#define RECHECK_NEW   4 /* a mount on the name is -EEXIST, for a new name */
+#define RECHECK_NEW   4 /* a nameless mount of the name is -EEXIST, for a new name */
 #define RECHECK_ROOT  8 /* a process root or a bind's root at the name is -EBUSY */
 
 /**
@@ -5131,9 +5131,11 @@ static int32_t dir_recheck(const struct vfs_ref *parent, const char *leaf, int w
     if (!locked) {
         return rc;
     }
-    if (rc == 0 && (what & (RECHECK_MOUNT | RECHECK_NEW)) &&
-        vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
-        rc = (what & RECHECK_NEW) ? -EEXIST : -EBUSY;
+    if (rc == 0 && (what & RECHECK_MOUNT) && vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
+        rc = -EBUSY;
+    }
+    if (rc == 0 && (what & RECHECK_NEW) && vfs_leaf_named(parent->mnt, parent->node, leaf)) {
+        rc = -EEXIST;
     }
     if (rc == 0 && (what & RECHECK_ROOT) && vfs_leaf_root(parent->mnt, parent->node, leaf)) {
         rc = -EBUSY;
@@ -17316,7 +17318,7 @@ static int32_t make_dir_end(const struct vfs_ref *parent, const char *leaf, int 
     if (vfs_synth_vpath(parent->mnt, parent->node)) {
         return synth_name_exists(path);
     }
-    if (vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
+    if (vfs_leaf_named(parent->mnt, parent->node, leaf)) {
         return -EEXIST;
     }
     rc = parent->mnt->type->ops->lookup(parent->mnt, parent->node, leaf, &found);
@@ -17332,11 +17334,11 @@ static int32_t make_dir_end(const struct vfs_ref *parent, const char *leaf, int 
 /**
  * Whether the new name `leaf` in the held directory `parent`, the last name
  * of `path`, is taken, for a call that makes a node there: -EEXIST when a
- * node has it, or a mount stands at it, whatever the type's own lookup says
- * (a KRFFS /dev would shadow the synthetic mount), 0 when nothing does, or
- * the lookup's error. Linux's walk to a new name answers this first, so a
- * name that exists is -EEXIST before the refusals of a read-only mount, of
- * /dev, /proc and /sys, of another mount, of a file system without the
+ * node has it, or a nameless mount enters by it, whatever the type's own
+ * lookup says (a KRFFS /dev would shadow the synthetic mount), 0 when nothing
+ * does, or the lookup's error. Linux's walk to a new name answers this first,
+ * so a name that exists is -EEXIST before the refusals of a read-only mount,
+ * of /dev, /proc and /sys, of another mount, of a file system without the
  * kind, and of the write permission. A directory of /dev, /proc or /sys has
  * the name looked up by `path` (`synth_name_exists`).
  */
@@ -17348,7 +17350,7 @@ static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, co
         rc = synth_name_exists(path);
         return rc == -ENOENT ? 0 : rc;
     }
-    if (vfs_leaf_mount(parent->mnt, parent->node, leaf)) {
+    if (vfs_leaf_named(parent->mnt, parent->node, leaf)) {
         return -EEXIST;
     }
     rc = name_present(parent->mnt, parent->node, leaf);

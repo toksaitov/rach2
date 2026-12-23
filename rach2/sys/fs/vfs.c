@@ -1147,40 +1147,98 @@ int vfs_named_mount(const struct vfs_mount *parent, int n, const char **name, ui
     return 0;
 }
 
-struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
-{
-    void *found;
-    struct vfs_mount *m = mount_named(mnt, node, name), *c;
-
-    if (m) {
-        return m;
-    }
-    for (c = mnt->children; c && !c->covered; c = c->sibling) {
-    }
-    if (!c) {
-        return NULL;
-    }
-    if (!mnt->type->ops->lookup ||
-        mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
-        return 0;
-    }
-    for (c = *mount_chain(mnt, found); c && !m; c = c->hash_next) {
-        if (c->state != VFS_FREE && c->parent == mnt && c->covered == found && mount_in_view(c)) {
-            m = c;
-        }
-    }
-    if (mnt->type->ops->put) {
-        mnt->type->ops->put(mount_base(mnt), found);
-    }
-    return m;
-}
-
 /** Put a node a lookup returned, on a type that counts holds. */
 static void node_put(struct vfs_mount *mnt, void *node)
 {
     if (mnt->type->ops->put) {
         mnt->type->ops->put(mount_base(mnt), node);
     }
+}
+
+/** `mount_in_view` for a caller without the big lock, which reads one word
+ * of a mount's set (`vfs_mount_seen_word`): 1, 0, or -1 when that word does
+ * not say, for a namespace whose id is past it and for a mount on a parent
+ * that the caller's namespace does not see. */
+static int mount_in_view_word(const struct vfs_mount *m)
+{
+    int seen = vfs_mount_seen_word(m);
+
+    return seen == 0 && m->parent && !vfs_mount_seen_word(m->parent) ? -1 : seen;
+}
+
+/** Whether a mount on `mnt` that the caller sees stands over the node
+ * `covered`, one being made included, or with NULL is a nameless one that
+ * `name` enters from the root directory (`mount_named_at`): 1, 0, or for a
+ * caller without the big lock -1 as `mount_in_view_word` says. */
+static int leaf_mounted(struct vfs_mount *mnt, const char *name, const void *covered)
+{
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
+    struct vfs_mount *m = covered ? *mount_chain(mnt, covered) : mnt->children;
+    int is = 0;
+
+    for (; m && is == 0; m = covered ? m->hash_next : m->sibling) {
+        int at = covered ? m->state != VFS_FREE && m->parent == mnt && m->covered == covered
+                         : (m->state == VFS_ACTIVE || m->draining) && !m->covered &&
+                               streq(mount_entry_name(m), name);
+
+        if (at) {
+            is = bkl_held() ? mount_in_view(m) : mount_in_view_word(m);
+        }
+    }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+    return is;
+}
+
+/** `leaf_mounted`, asked again under the big lock when it does not say. */
+static int leaf_mounted_sure(struct vfs_mount *mnt, const char *name, const void *covered)
+{
+    int is = leaf_mounted(mnt, name, covered);
+
+    if (is < 0) {
+        bkl_enter();
+        is = leaf_mounted(mnt, name, covered);
+        bkl_exit();
+    }
+    return is;
+}
+
+/** Whether a mount on `mnt` covers a node, and is not nameless. */
+static int mount_covers_any(const struct vfs_mount *mnt)
+{
+    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
+    const struct vfs_mount *m = mnt->children;
+
+    while (m && !m->covered) {
+        m = m->sibling;
+    }
+    spin_unlock_irqrestore(&mount_table_lock, flags);
+    return m != NULL;
+}
+
+int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
+{
+    return node == mnt->root && *(const volatile uint32_t *)&mnt->nameless &&
+           leaf_mounted_sure(mnt, name, NULL);
+}
+
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+{
+    void *found;
+    int is;
+
+    if (!*(struct vfs_mount *const volatile *)&mnt->children) {
+        return 0;
+    }
+    if (vfs_leaf_named(mnt, node, name)) {
+        return 1;
+    }
+    if (!mount_covers_any(mnt) || !mnt->type->ops->lookup ||
+        mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
+        return 0;
+    }
+    is = leaf_mounted_sure(mnt, name, found);
+    node_put(mnt, found);
+    return is;
 }
 
 /** Whether a bind shows the file system of `mnt` from `node`. */
