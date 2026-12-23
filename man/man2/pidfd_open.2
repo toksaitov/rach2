@@ -1,4 +1,4 @@
-.Dd December 8, 2026
+.Dd December 23, 2026
 .Dt PIDFD_OPEN 2
 .Os
 .Sh NAME
@@ -43,7 +43,11 @@ whose value it has, as on Linux 6.9 and later.
 .Xr fork 2 Ns 's
 .Dv CLONE_PIDFD
 makes one of the child as it is created, a pidfd of the one thread with
-.Dv CLONE_THREAD .
+.Dv CLONE_THREAD ,
+and
+.Dv SO_PEERPIDFD
+of an AF_UNIX socket one of the process at its other end
+.Pq Xr unix 7 .
 .Pp
 .Xr poll 2
 and

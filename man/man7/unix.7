@@ -1,4 +1,4 @@
-.Dd September 28, 2026
+.Dd December 23, 2026
 .Dt UNIX 7
 .Os
 .Sh NAME
@@ -215,6 +215,20 @@ gives; a stream accepts the options and gives no timestamp.
 reports the process id and effective ids of the peer when it connected,
 or of the listener when it began to listen; with no peer, pid 0 and ids
 -1.
+.Dv SO_PEERPIDFD
+gets a new close-on-exec pidfd
+.Pq Xr pidfd_open 2
+of the process those credentials name, which goes on naming it when it
+runs another program, and also when it has ended and been reaped: the
+pidfd then polls readable and hung up.
+A caller in another PID namespace gets one too, though it cannot signal
+the process by it.
+With no peer the call fails with
+.Er ENODATA ,
+as on a datagram socket that
+.Xr connect 2
+gave its peer, and with no descriptor free, with
+.Er EMFILE .
 .Dv SO_TYPE ,
 .Dv SO_DOMAIN ,
 .Dv SO_PROTOCOL ,
@@ -275,5 +289,6 @@ and the socket's inode, the number
 shows as
 .Dq socket:[inode] .
 .Sh SEE ALSO
+.Xr pidfd_open 2 ,
 .Xr socket 2 ,
 .Xr socketcall 2

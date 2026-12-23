@@ -120,12 +120,14 @@ int32_t unix_setsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uint3
  * SO_PASSCRED, SO_PRIORITY, SO_SNDBUF, SO_RCVBUF, SO_ACCEPTCONN, SO_DOMAIN and
  * SO_PROTOCOL, 0 for SO_REUSEADDR, SO_KEEPALIVE and SO_BROADCAST, and 1 for the
  * low marks; SO_PEERCRED's struct ucred, as the caller's namespaces see it, pid
- * 0 and ids -1 when the socket has none; SO_RCVTIMEO and SO_SNDTIMEO, old and
- * new, in the caller's layout (`sock_timeo_put`), 0 for none; and SO_COOKIE's
- * 64 bits, the socket's inode number, -EINVAL for less room. Any other is
- * cut to the length at `len_ptr`, where the length copied is stored.
- * -ENOPROTOOPT for another level or option, -EINVAL for a negative length,
- * -EFAULT.
+ * 0 and ids -1 when the socket has none; SO_PEERPIDFD's new close-on-exec
+ * pidfd of the process those credentials name, also once it has ended,
+ * -ENODATA when the socket has none, -EMFILE or -ENOMEM; SO_RCVTIMEO and
+ * SO_SNDTIMEO, old and new, in the caller's layout (`sock_timeo_put`), 0 for
+ * none; and SO_COOKIE's 64 bits, the socket's inode number, -EINVAL for less
+ * room. Any other is cut to the length at `len_ptr`, where the length copied
+ * is stored. -ENOPROTOOPT for another level or option, -EINVAL for a
+ * negative length, -EFAULT.
  */
 int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintptr_t len_ptr);
 

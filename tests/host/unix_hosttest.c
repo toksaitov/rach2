@@ -46,7 +46,9 @@
  * the release of a descriptor in flight that is its file's last holder
  * frees the file; and a descriptor the receive has installed is no longer
  * counted in flight. A descriptor in flight while its file moves is counted,
- * installed and released by the node the move gave its description. Each
+ * installed and released by the node the move gave its description. A
+ * getsockopt of SO_PEERPIDFD reserves its descriptor as accept does, and one
+ * whose copy fails leaves neither it nor the pidfd. Each
  * row ends with nothing allocated. A pipe's sleeping lock is the kernel's
  * (`fs/sleeplock.c`). The sibling runs as the row's own process, which that
  * lock takes for its holder, so a sibling would take a pipe's lock that the
@@ -1409,9 +1411,72 @@ static void finish_sibling(const char *name)
     parked = 0;
 }
 
+/* The holds on the row's process that sockets' peers and pidfds have. */
+static int process_holds;
+
+/** Hold the row's process, as `proc/pidfd.c` does, in a count. */
+void pidfd_ref_self(struct pidfd_ref *ref)
+{
+    k_memset(ref, 0, sizeof(*ref));
+    ref->pid = current_proc->tgid;
+    process_holds++;
+}
+
+/** Let the row's process go. */
+void pidfd_ref_put(struct pidfd_ref *ref)
+{
+    ref->pid = 0;
+    process_holds--;
+}
+
+/* A pidfd: the process it names. */
+struct pidfd {
+    uint32_t pid;
+};
+
+/** A model pidfd with a hold of its own. */
+struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref)
+{
+    struct pidfd *pf = kmalloc(sizeof(*pf));
+
+    if (pf) {
+        pf->pid = ref->pid;
+        process_holds++;
+    }
+    return pf;
+}
+
+/** Free `pf` and its hold. */
+void pidfd_free(struct pidfd *pf)
+{
+    process_holds--;
+    kfree(pf);
+}
+
+/** The last close of a model pidfd. */
+static void model_pidfd_close(fd_entry_t *e)
+{
+    pidfd_free((struct pidfd *)e->priv);
+}
+
+static const struct file_ops model_pidfd_ops = {NULL, NULL, NULL, NULL, model_pidfd_close,
+                                                NULL, NULL, 0};
+
+/** Give the reserved descriptor `fd` the pidfd `pf`. */
+void pidfd_install(struct pidfd *pf, int fd, int nonblock)
+{
+    fd_entry_t *e = fd_slot(&shared, fd);
+
+    (void)nonblock;
+    e->ops = &model_pidfd_ops;
+    e->priv = pf;
+    e->flags = FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_CLOEXEC;
+    e->type = FD_TYPE_ANON;
+}
+
 /** The end of the row `name`: the sibling's call is over, every descriptor
- * is closed, and nothing is left, no socket, pipe, message, receive or
- * socket file held. */
+ * is closed, and nothing is left, no socket, pipe, message, receive,
+ * socket file or process held. */
 static void end_row(const char *name)
 {
     int i;
@@ -1426,7 +1491,8 @@ static void end_row(const char *name)
             break;
         }
     }
-    if (socks || pipes || flights || reap_head || live != 0 || i < SOCKFILES || root_depth != 0) {
+    if (socks || pipes || flights || reap_head || live != 0 || i < SOCKFILES || root_depth != 0 ||
+        process_holds != 0) {
         dprintf(2, "unix-hosttest: fail: the %s row leaves something allocated\n", name);
         failures++;
     }
@@ -1996,6 +2062,64 @@ static void flight_lock_row(void)
     end_row("flight lock");
 }
 
+/** The sibling's close of the socket asked for its peer, 0, and of the
+ * number the call reserved, 2. */
+static void close_asked(void)
+{
+    sibling_rc[0] = do_close(reserved[0]);
+    sibling_rc[1] = do_close(1);
+}
+
+/**
+ * SO_PEERPIDFD reserves its descriptor while the number is copied out: a
+ * sibling's close of the number finds nothing, the other end's close
+ * meanwhile leaves the pidfd, and a copy that fails, of the number or of
+ * the length, frees the descriptor and the pidfd. A listen that follows
+ * another replaces what the socket holds of its process.
+ */
+static void peerpidfd_row(void)
+{
+    uint32_t len = 4;
+    int32_t rc;
+
+    setup();
+    check(pair(SOCK_STREAM) == 0, "peer pidfd: a stream pair");
+    k_memcpy(user(AT(6, 0)), &len, sizeof(len));
+    pages[0] = PAGE_MISSING;
+    reserved[0] = 2;
+    page_sibling = close_asked;
+    rc = unix_getsockopt(fd_at(0), SOL_SOCKET, SO_PEERPIDFD, AT(0, 0), AT(6, 0));
+    check(ran == 1 && sibling_rc[0] == -EBADF && sibling_rc[1] == 0,
+          "a sibling's close of the number SO_PEERPIDFD reserved finds nothing while its copy "
+          "sleeps");
+    check(rc == 0 && word(AT(0, 0)) == 2 && word(AT(6, 0)) == 4 &&
+              fd_at(2)->ops == &model_pidfd_ops && (fd_at(2)->flags & FD_FLAG_CLOEXEC) &&
+              ((struct pidfd *)fd_at(2)->priv)->pid == self.tgid,
+          "SO_PEERPIDFD gives a close-on-exec pidfd of the pair's maker, whose end closed "
+          "meanwhile");
+    end_row("peer pidfd");
+
+    setup();
+    check(pair(SOCK_STREAM) == 0, "failed peer pidfd: a stream pair");
+    k_memcpy(user(AT(6, 0)), &len, sizeof(len));
+    pages[0] = PAGE_LOST;
+    rc = unix_getsockopt(fd_at(0), SOL_SOCKET, SO_PEERPIDFD, AT(0, 0), AT(6, 0));
+    check(rc == -EFAULT && !fd_at(2)->ofd && process_holds == 1,
+          "SO_PEERPIDFD whose copy fails frees the descriptor it reserved and the pidfd");
+    end_row("failed peer pidfd");
+
+    setup();
+    check(unix_socket(SOCK_STREAM, 0, 0) == 0 &&
+              unix_bind(fd_at(0), AT(1, 0), path_at(AT(1, 0), "/tmp/again")) == 0,
+          "peer pidfd: a bound socket");
+    k_memcpy(user(AT(6, 0)), &len, sizeof(len));
+    check(unix_getsockopt(fd_at(0), SOL_SOCKET, SO_PEERPIDFD, AT(3, 0), AT(6, 0)) == -ENODATA,
+          "SO_PEERPIDFD of a socket with no peer is ENODATA");
+    check(unix_listen(fd_at(0), 1) == 0 && unix_listen(fd_at(0), 2) == 0 && process_holds == 1,
+          "a second listen replaces what the socket holds of its process");
+    end_row("peer pidfd of a listener");
+}
+
 /** Write at `vec` two elements of 1 GiB each, whose total passes
  * USER_RW_MAX, the first at `base`, and at `msg` a header that names them.
  * Only the bytes a call moves need to be in the model's pages. */
@@ -2493,6 +2617,7 @@ int main(int argc, char **argv)
     transit_row();
     moved_row();
     flight_lock_row();
+    peerpidfd_row();
     vector_row();
     vector_write_row();
     mutex_signal_row();

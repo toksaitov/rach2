@@ -2642,6 +2642,7 @@ static int32_t do_shutdown(int fd, int how)
 #define SO_ATTACH_BPF     50
 #define SO_COOKIE         57
 #define SO_PEERGROUPS     59
+#define SO_PEERPIDFD      77
 #define SO_BINDTOIFINDEX  62
 
 #define IFNAMSIZ 16
@@ -3884,7 +3885,8 @@ static int32_t sock_int_get(struct socket *sock, int optname, int *v)
  * SO_PEERCRED a struct ucred of no process and the overflow ids, as Linux
  * gives on a socket of the network; and SO_COOKIE the socket's inode number
  * in 64 bits. Returns 0, -EINVAL for a SO_COOKIE length shorter than 8,
- * -ENODATA for SO_PEERGROUPS, which no socket here has, or -ENOPROTOOPT.
+ * -ENODATA for SO_PEERGROUPS and SO_PEERPIDFD, which no socket here has, or
+ * -ENOPROTOOPT.
  */
 static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uint8_t *out,
                               uint32_t *width)
@@ -3937,6 +3939,7 @@ static int32_t sol_socket_get(struct socket *sock, int optname, int32_t len, uin
             return 0;
         }
         case SO_PEERGROUPS:
+        case SO_PEERPIDFD:
             return -ENODATA;
         default:
             return -ENOPROTOOPT;

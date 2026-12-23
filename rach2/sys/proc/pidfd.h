@@ -5,7 +5,8 @@
 
 /*
  * pidfd: a descriptor that names a process, or with PIDFD_THREAD one thread
- * of it, which pidfd_open(2) and clone's CLONE_PIDFD make. Unlike a pid, it
+ * of it, which pidfd_open(2), clone's CLONE_PIDFD and, for the peer of an
+ * AF_UNIX socket, SO_PEERPIDFD (ipc/unix.c) make. Unlike a pid, it
  * cannot come to name another process or thread once its own has let the
  * number go and it is given out again: it holds the process's thread group
  * (`tgroup.h`) and the `serial` of the id's lifetime (process.h), and finds
@@ -29,11 +30,13 @@ struct pidfd;
 struct pidns;
 struct tgroup;
 
-/* A hold on the process a pidfd names that outlasts the descriptor, for a
- * call that may sleep between finding the pidfd and acting on its process:
- * the pidfd's thread group and the process's PID namespace, each held by a
- * reference, and the kernel id of the thread it names, the leader's for a
- * pidfd of a process, with the lifetime of that id. */
+/* A hold on a process or a thread that needs no descriptor. A call that may
+ * sleep between finding a pidfd and acting on its process keeps one, since
+ * the pidfd may be closed meanwhile, and a socket keeps one of its peer's
+ * process, from which SO_PEERPIDFD makes a pidfd, also once the process has
+ * ended. It is the thread group and the process's PID namespace, each held
+ * by a reference, and the kernel id of the thread it names, the leader's
+ * for a process, with the lifetime of that id. */
 struct pidfd_ref {
     struct tgroup *tg;
     struct pidns *ns;
@@ -46,6 +49,13 @@ struct pidfd_ref {
  * is not zero, holding its thread group, not yet given a descriptor; NULL
  * when the heap has no room. */
 struct pidfd *pidfd_new(struct process *p, int thread);
+
+/** A pidfd of what `ref` holds, also of a process or a thread that has let
+ * its id go, as Linux's pidfd_prepare makes one with PIDFD_STALE: it then
+ * polls readable and hung up. It takes holds of its own, and has no
+ * descriptor yet; NULL when the heap has no room. The caller holds the big
+ * lock. */
+struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref);
 
 /** Put `pf` in the reserved descriptor `fd` of the current process, which
  * `fd_alloc` gave, close-on-exec, non-blocking when `nonblock` is not zero,
@@ -93,6 +103,10 @@ struct process *pidfd_process(struct process *t);
  * nothing. */
 int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref);
 
+/** Hold in `*ref` the caller's process, until `pidfd_ref_put`. Process
+ * context, with no spinlock held; the big lock is not needed. */
+void pidfd_ref_self(struct pidfd_ref *ref);
+
 /** The thread `ref` holds, the leader for a pidfd of a process, or NULL
  * once it has let its id go. */
 struct process *pidfd_ref_task(const struct pidfd_ref *ref);
@@ -101,7 +115,8 @@ struct process *pidfd_ref_task(const struct pidfd_ref *ref);
  * `ref` holds, reaped or not, as Linux's access_pidfd_pidns asks. */
 int pidfd_ref_seen(const struct pidfd_ref *ref);
 
-/** Let go of the thread group and the namespace `ref` holds. */
+/** Let go of the thread group and the namespace `ref` holds. Process
+ * context, with no spinlock held; the big lock is not needed. */
 void pidfd_ref_put(struct pidfd_ref *ref);
 
 /**
