@@ -7,7 +7,7 @@
  *
  * Works in /renlock, which it makes and removes, on the root, or with DEVICE,
  * an ext2 volume, on that volume mounted there. Two threads run each row, or
- * ROW alone, ROUNDS times, 300 by default:
+ * ROW alone, ROUNDS times, 300 by default, and `freed` ten times that:
  *
  *   inside  one renames a directory in p, the other p itself
  *   rmdir   one renames a directory in p, the other tries to remove p
@@ -23,13 +23,19 @@
  *           other's rename of p shows it
  *   refused one renames the directory above a mount, the other is refused an
  *           unmount of the mount that both are in
+ *   freed   one unmounts a bind whose target the other removes as soon as it
+ *           may, beside a thread that renames a directory and one that reads
+ *           the root of a process in the volume, whose namespace lock the
+ *           unmount then waits for
  *   made    a mount below p stands at the walk gate, made and not yet
  *           active, while p is renamed (once)
  *
  * The first three end only if no two calls wait for each other: before the
  * repair each stood still within seconds, a directory's lock held by one and
  * wanted by the other. After each round of the others the place that
- * mountinfo gives the mount must be the path that leads to it. Prints
+ * mountinfo gives the mount must be the path that leads to it; `freed` ends
+ * unless the rename takes a hold on the target while the unmount's put frees
+ * it, which stops the kernel or gives a rename EBUSY. Prints
  * `renlockmusl: ROW: N rounds` for each row and RENLOCKMUSL OK, or what
  * failed and RENLOCKMUSL FAIL with status 1. Needs root, and debugfs for
  * the last row.
@@ -78,11 +84,11 @@ static void cleanup(void)
 {
     static const char *const mounts[] = {"/x",     "/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m",
                                          "/p/m",   "/q/m",   "/s",     "/r/s",   "/r/t",
-                                         "/w/p/m", "/w/q/m", "/w"};
-    static const char *const dirs[] = {"/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m", "/p/a", "/p/b",
-                                       "/q/a",   "/q/b",   "/p/m",   "/q/m",   "/p",   "/q",
-                                       "/x",     "/s",     "/r/s",   "/r/t/k", "/r/t", "/r",
-                                       "/w/p/m", "/w/q/m", "/w/p",   "/w/q",   "/w"};
+                                         "/w/p/m", "/w/q/m", "/w/on",  "/w"};
+    static const char *const dirs[] = {
+        "/p/a/m", "/p/b/m", "/q/a/m", "/q/b/m", "/p/a", "/p/b",    "/q/a",   "/q/b", "/p/m",
+        "/q/m",   "/p",     "/q",     "/x",     "/s",   "/r/s",    "/r/t/k", "/r/t", "/r",
+        "/w/p/m", "/w/q/m", "/w/p",   "/w/q",   "/w/r", "/w/from", "/w/on",  "/w"};
     char path[64];
     size_t i;
 
@@ -410,6 +416,114 @@ static void refused_check(int i)
     place_check(at, i & 1 ? TOP "/w/p/m" : TOP "/w/q/m", i);
 }
 
+/* The rounds of the row `freed` for each of another row: one in about a
+ * thousand has the rename read the target while the put frees it. */
+#define FREED_TIMES 10
+
+static volatile int freed_done; /* the row `freed` is over */
+
+/** Before a round of `freed`: a directory bound over another. */
+static void freed_ready(void)
+{
+    make("/w/on");
+    if (mount(TOP "/w/from", TOP "/w/on", NULL, MS_BIND, NULL) != 0) {
+        fail("bind a directory");
+    }
+}
+
+/** Unmount the bind. */
+static void unmount_bind(int i)
+{
+    (void)i;
+    if (umount(TOP "/w/on") != 0) {
+        fail("umount a bind");
+    }
+}
+
+/** Remove the target as soon as the unmount has hidden the bind, so that the
+ * unmount's put of it is the last and frees it. */
+static void remove_covered(int i)
+{
+    (void)i;
+    while (rmdir(TOP "/w/on") != 0) {
+        if (errno != EBUSY) {
+            fail("rmdir of an unmount's target");
+        }
+    }
+}
+
+/** The thread that renames a directory for all of the row `freed`. */
+static void *renamer_main(void *arg)
+{
+    (void)arg;
+    while (!freed_done) {
+        if (rename(TOP "/w/p", TOP "/w/q") != 0 || rename(TOP "/w/q", TOP "/w/p") != 0) {
+            fail("rename beside an unmount");
+        }
+    }
+    return NULL;
+}
+
+/** The thread that reads the root of the process of `dweller`. */
+static void *reader_main(void *arg)
+{
+    char link[64], root[4096];
+
+    (void)arg;
+    snprintf(link, sizeof(link), "/proc/%d/root", (int)dweller);
+    while (!freed_done) {
+        if (readlink(link, root, sizeof(root)) < 0) {
+            fail("read a process's root");
+        }
+    }
+    return NULL;
+}
+
+/** After round `i` of `freed`: ready the next. */
+static void freed_check(int i)
+{
+    if (i + 1 < rounds) {
+        freed_ready();
+    }
+}
+
+/** The row `freed`, of the pair `p`. */
+static void freed_row(const struct pair *p)
+{
+    pthread_t renamer, reader;
+
+    if (!row_begin("freed")) {
+        return;
+    }
+    make("/w");
+    make("/w/p");
+    make("/w/r");
+    make("/w/from");
+    dweller = fork();
+    if (dweller == 0) {
+        if (chroot(TOP "/w/r") != 0) {
+            _exit(1);
+        }
+        for (;;) {
+            pause();
+        }
+    }
+    if (dweller < 0) {
+        fail("fork");
+    }
+    freed_ready();
+    if (pthread_create(&renamer, NULL, renamer_main, NULL) != 0 ||
+        pthread_create(&reader, NULL, reader_main, NULL) != 0) {
+        fail("pthread_create");
+    }
+    rounds *= FREED_TIMES;
+    pair_run("freed", p);
+    rounds /= FREED_TIMES;
+    freed_done = 1;
+    pthread_join(renamer, NULL);
+    pthread_join(reader, NULL);
+}
+
 /** Write `text` to the walk gate. */
 static void gate_write(const char *text)
 {
@@ -531,6 +645,7 @@ static void rows(void)
     static const struct pair copied_pair = {copy_mounts, rename_outer, copied_check, 0};
     static const struct pair bound_pair = {bind_new, rename_outer, bound_check, 0};
     static const struct pair refused_pair = {rename_bound, unmount_busy, refused_check, 0};
+    static const struct pair freed_pair = {unmount_bind, remove_covered, freed_check, 0};
 
     make("/p");
     make("/p/a");
@@ -587,6 +702,9 @@ static void rows(void)
     make("/w/p/m");
     mount_on("renlock", "/w/p/m");
     pair_run("refused", &refused_pair);
+    cleanup();
+
+    freed_row(&freed_pair);
 }
 
 int main(int argc, char **argv)
