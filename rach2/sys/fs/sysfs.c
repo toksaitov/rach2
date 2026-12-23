@@ -189,7 +189,7 @@ int sysfs_anchor_find(int node, int key)
 /** Make an entry of `kind` named `name` below `parent`, for the caller to
  * fill: 0 with the entry in `*out` and its handle in `*handle`, or -errno.
  * On 0 the entry is in the table inside a change of what paths name
- * (`vfs_seq_begin`), which the caller ends once the entry is filled, so
+ * (`vfs_seq_begin_as`), which the caller ends once the entry is filled, so
  * that no walk takes a half-made entry. */
 static int add_node(int parent, const char *name, int kind, struct sysfs_node **out, int *handle)
 {
@@ -213,10 +213,10 @@ static int add_node(int parent, const char *name, int kind, struct sysfs_node **
     n->kind = kind;
     n->parent = parent & SLOT_MASK;
     k_memcpy(n->name, name, len + 1);
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     h = take_slot(n);
     if (h < 0) {
-        vfs_seq_end();
+        vfs_seq_end_as(WALK_TABLES);
         kfree(n);
         return h;
     }
@@ -233,7 +233,7 @@ int sysfs_add_dir(int parent, const char *name)
     if (rc < 0) {
         return rc;
     }
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     return h;
 }
 
@@ -250,7 +250,7 @@ int sysfs_add_attr(int parent, const struct sysfs_attr *attr, void *obj, int arg
     n->store = attr->store;
     n->obj = obj;
     n->arg = arg;
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     return h;
 }
 
@@ -284,7 +284,7 @@ int sysfs_add_link(int parent, const char *name, int target)
         return rc;
     }
     n->target = target;
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
     return h;
 }
 
@@ -309,9 +309,9 @@ static void remove_tree(int handle)
 
 void sysfs_remove(int handle)
 {
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     remove_tree(handle);
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
 }
 
 void sysfs_anchor_release(int node, int key)
@@ -328,11 +328,11 @@ void sysfs_anchor_release(int node, int key)
             return;
         }
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(WALK_TABLES);
     kfree(nodes[own]);
     nodes[own] = NULL;
     gens[own]++;
-    vfs_seq_end();
+    vfs_seq_end_as(WALK_TABLES);
 }
 
 int sysfs_node_kind(int handle)

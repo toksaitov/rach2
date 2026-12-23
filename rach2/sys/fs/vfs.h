@@ -555,13 +555,19 @@ struct vfs_ops {
      * `readlink_cached` and `check_acl` read a grace period after they went.
      * NULL for any other type. */
     int (*hold_unless_gone)(struct vfs_mount *mnt, void *node);
-    /* Whether the held directory `dir` has lost its name, by an rmdir or a
-     * rename over it, as Linux's S_DEAD and d_unlinked say: it reads the
-     * node in memory alone, takes no lock and does not sleep. NULL for a
-     * type that keeps no removed directory, or does not know of one
-     * (`vfs_dir_removed`). */
-    int (*dir_removed)(const void *dir);
+    /* Look `name`, neither `.` nor `..`, up in the directory `dir` for the
+     * cached walk (`resolve_path`), on a type with `lookup_rest` that sets
+     * `name_cache`: 0 with the node held in `*node`, which the name cache may
+     * keep for as long as no table of /sys or /dev changes
+     * (`vfs_tables_still`); VFS_NAME_ONCE with one it may not keep; -ENOENT;
+     * or -EAGAIN for a name the full walk must take, a link to an object or a
+     * place with a mount on it among them. Called without the big lock, which
+     * it takes, and may sleep. NULL for any other type. */
+    int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 };
+
+/* `lookup_name`'s answer for a node whose name the name cache may not keep. */
+#define VFS_NAME_ONCE 1
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
  * right for a type that keeps nothing to write; by syncfs(2) of a file of it
@@ -626,7 +632,9 @@ struct vfs_type {
      * byte for byte, and whose namespace changes only through the wrappers
      * of vfs.c. Its `getattr` of a held node reads only the node, so the
      * cached walk may judge a search permission without the big lock, and
-     * it has `put_unless_last`. */
+     * it has `put_unless_last`. Or a type of tables, sysfs or devtmpfs, whose
+     * `lookup_name` says which names may be kept, and whose nodes never
+     * change. */
     int name_cache;
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
      * place of the mount's namespace lock: a change locks the nodes it
@@ -966,6 +974,9 @@ struct vfs_ref {
 #define VFS_WALK_TREE     0x400
 /* The caller has tried the cached walk already. */
 #define VFS_WALK_FULL     0x800
+/* The caller of the cached walk takes a node of /sys or /dev from it, whose
+ * use needs the big lock (`vfs_synth_vpath`); any other gets none. */
+#define VFS_WALK_TABLES   0x1000
 
 /* openat2(2)'s RESOLVE_ restrictions, with Linux's values, which
  * `vfs_resolve_scoped` applies to its walk. BENEATH and IN_ROOT scope the

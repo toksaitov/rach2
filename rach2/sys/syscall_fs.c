@@ -7395,6 +7395,14 @@ static int name_opens_locked(const char *name)
            path_starts(name, "dev/");
 }
 
+/** Whether an open of the name `name` goes to the big lock before its walk:
+ * those of `name_opens_locked` but for a name of /dev, which the cached walk
+ * takes to a device (`open_cached_table`); a file of /dev/shm it does not. */
+static int name_walks_locked(const char *name)
+{
+    return name_opens_locked(name) && (!path_starts(name, "dev/") || path_starts(name, "dev/shm/"));
+}
+
 /**
  * Make `path`, whose walk a cached open has made from `up`, the name the
  * description keeps (`unlocked_path_text`), and judge by it what the name
@@ -7405,6 +7413,39 @@ static int32_t open_name_unlocked(char *path, struct unlocked_path *up)
     int32_t rc = unlocked_path_text(path, up);
 
     return rc == 0 && up->at.mnt && name_opens_locked(path_name(path)) ? CALL_LOCKED : rc;
+}
+
+/**
+ * Open the node of /sys or /dev in `ref`, which the cached walk found by
+ * `path`, as `open_file` opens one the full walk found (`open_found`), with
+ * the big lock from here on. `ref` is let go of. The descriptor or a negative
+ * errno; or CALL_LOCKED with nothing done for a walk that something has
+ * passed since, which the full walk answers.
+ */
+static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
+{
+    struct vpath vp = *vfs_synth_vpath(ref->mnt, ref->node);
+    const char *name = path_name(path);
+    struct vfs_stamp first;
+    int permanent = mount_permanent_at(ref->mnt);
+    int32_t rc;
+
+    vfs_stamp_get(&first);
+    bkl_enter();
+    current_proc->walk_consume = &first;
+    rc = synth_read_only(ref, flags);
+    if (rc == 0) {
+        rc = vfs_stamp_still(&first) ? open_synth_node(ref, &vp, flags) : CALL_LOCKED;
+    }
+    current_proc->walk_consume = NULL;
+    synth_mount_record(rc, ref, &vp, flags);
+    vfs_cached_release(ref);
+    synth_path_record(rc, &vp, flags, permanent, name);
+    if (rc >= 0) {
+        open_done(rc, name, flags);
+    }
+    bkl_exit();
+    return rc == CALL_AGAIN ? CALL_LOCKED : rc;
 }
 
 /**
@@ -7423,11 +7464,21 @@ static int32_t open_cached_file(int fd, char *path, struct unlocked_path *up, in
     int32_t rc;
 
     rc = resolve_unlocked(path, up,
-                          VFS_WALK_LOCK | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) |
+                          VFS_WALK_LOCK | VFS_WALK_TABLES |
+                              ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) |
                               (create ? VFS_WALK_CREATE : 0),
                           &ref, &entry);
-    if (rc == 0) {
-        rc = open_cached_check(&ref, entry, flags, &st);
+    if (rc == 0 && vfs_synth_vpath(ref.mnt, ref.node)) {
+        rc = unlocked_path_text(path, up);
+        if (rc == 0) {
+            fd_free(current_proc->fds, fd);
+            return open_cached_table(&ref, path, flags);
+        }
+        vfs_cached_release(&ref);
+    } else if (rc == 0) {
+        rc = !up->at.mnt && name_opens_locked(path_name(path))
+                 ? CALL_LOCKED
+                 : open_cached_check(&ref, entry, flags, &st);
         if (rc == 0) {
             rc = open_name_unlocked(path, up);
         }
@@ -7582,7 +7633,8 @@ static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *rese
     if (end) {
         flags = (flags | O_DIRECTORY) & ~O_NOFOLLOW;
     }
-    if (!up.at.mnt && name_opens_locked(path_name(path))) {
+    if (!up.at.mnt && ((flags & O_PATH) ? name_opens_locked(path_name(path))
+                                        : name_walks_locked(path_name(path)))) {
         unlocked_path_drop(joined, &up);
         return CALL_LOCKED;
     }
@@ -13555,13 +13607,16 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
  * directory (`vfs_resolve_cached`, `path_from_text_unlocked`), whose
  * `readlink` needs no lock of the mount's (`vfs_attrs_unlocked`), as Linux's
  * readlinkat walks a path under RCU first and reads an ext2 link under no
- * global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). The count copied, a
+ * global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). A link a driver
+ * added to /sys is read from its node, and a device's fixed one under the big
+ * lock, since that asks whether the device is there. The count copied, a
  * negative errno, or CALL_LOCKED with nothing done, for `do_readlink` under
  * the big lock: a path that names a directory by its end among them.
  */
 static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, uint32_t bufsiz)
 {
     const struct vfs_ops *ops;
+    const struct vpath *vp;
     struct vfs_ref ref;
     char *path, *link;
     int dir = 0, n;
@@ -13576,21 +13631,35 @@ static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, 
         unlocked_path_drop(path, &up);
         return CALL_LOCKED;
     }
-    rc = resolve_unlocked(path, &up, VFS_WALK_NOFOLLOW, &ref, NULL);
+    rc = resolve_unlocked(path, &up, VFS_WALK_NOFOLLOW | VFS_WALK_TABLES, &ref, NULL);
     path_buf_put(path);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
     ops = ref.mnt->type->ops;
     link = NULL;
-    if (vfs_attrs_unlocked(ref.mnt) && ops->readlink) {
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    if (vp && vp->kind != VNODE_SYS_LINK) {
+        vfs_cached_release(&ref);
+        return -EINVAL;
+    }
+    if (vfs_attrs_unlocked(ref.mnt) ? ops->readlink != NULL : vp != NULL) {
         link = path_buf_get();
         if (!link) {
             vfs_cached_release(&ref);
             return -ENOMEM;
         }
     }
-    n = link ? ops->readlink(ref.mnt, ref.node, link, VFS_PATH_MAX) : CALL_LOCKED;
+    if (vp) {
+        n = vp->sysreg ? ops->readlink_cached(ref.mnt, ref.node, link, VFS_PATH_MAX) : -1;
+        if (n < 0) {
+            bkl_enter();
+            n = synth_readlink(vp, link);
+            bkl_exit();
+        }
+    } else {
+        n = link ? ops->readlink(ref.mnt, ref.node, link, VFS_PATH_MAX) : CALL_LOCKED;
+    }
     vfs_cached_release(&ref);
     return link ? readlink_put(n, link, ubuf, bufsiz) : CALL_LOCKED;
 }
@@ -13828,6 +13897,8 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
                                 int *root);
 static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
                                 struct kstat *kst, int *root);
+
+static int stat_mount_root(const struct kstat *st);
 
 /** Stat a path copied once. An absolute path is canonicalized in place;
  * a relative path is joined again if the walk needs the big lock. The
@@ -14984,16 +15055,29 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
 static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
                                 struct kstat *kst, int *root)
 {
+    const struct vpath *vp;
     struct vfs_ref ref;
-    int32_t rc = resolve_unlocked(path, up, follow || dir ? 0 : VFS_WALK_NOFOLLOW, &ref, NULL);
+    int32_t rc = resolve_unlocked(
+        path, up, VFS_WALK_TABLES | (follow || dir ? 0 : VFS_WALK_NOFOLLOW), &ref, NULL);
 
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
-    rc = vfs_fill_stat64(kst, &ref);
-    kst->st_mnt_id = procfs_mount_id(ref.mnt);
-    if (rc == 0 && root) {
-        *root = mount_root_is(ref.mnt, kst->st_ino);
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    if (vp) {
+        k_memset(kst, 0, sizeof(*kst));
+        bkl_enter();
+        rc = ref_stat(&ref, follow || dir, kst);
+        if (rc == 0 && root) {
+            *root = stat_mount_root(kst);
+        }
+        bkl_exit();
+    } else {
+        rc = vfs_fill_stat64(kst, &ref);
+        kst->st_mnt_id = procfs_mount_id(ref.mnt);
+        if (rc == 0 && root) {
+            *root = mount_root_is(ref.mnt, kst->st_ino);
+        }
     }
     vfs_cached_release(&ref);
     if (rc == 0 && dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
@@ -15840,6 +15924,7 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
 {
     int real = !(flags & AT_EACCESS);
     int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+    const struct vpath *vp;
     struct vfs_ref ref;
     struct vfs_stat st;
     char *path;
@@ -15855,11 +15940,20 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
         return rc;
     }
     rc = resolve_unlocked(path, &up,
-                          (real ? VFS_WALK_REAL_IDS : 0) | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
+                          VFS_WALK_TABLES | (real ? VFS_WALK_REAL_IDS : 0) |
+                              (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
                           &ref, NULL);
     path_buf_put(path);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
+    }
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    if (vp) {
+        bkl_enter();
+        rc = access_synth_ref(&ref, vp, NULL, mode, dir, flags);
+        bkl_exit();
+        vfs_cached_release(&ref);
+        return rc;
     }
     if (dir) {
         rc = vfs_getattr(ref.mnt, ref.node, &st);
