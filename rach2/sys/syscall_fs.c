@@ -14337,7 +14337,10 @@ static int mount_root_is(struct vfs_mount *m, uint64_t ino)
  * directory (`path_from_text_unlocked`), as Linux's `vfs_statx` walks a path
  * under RCU first (fs/namei.c:2651-2653). `*root`, unless `root` is NULL,
  * takes whether the file is the root of its mount, as `stat_mount_root`
- * gives it. 0, a negative errno, or CALL_LOCKED with nothing done, for
+ * gives it. A file of /proc or /dev is one only on a bind mount, since the
+ * root of any other mount of theirs is a directory, and is then left to
+ * `stat_mount_root`, as is one whose description records no mount. 0, a
+ * negative errno, or CALL_LOCKED with nothing done but `*kst` written, for
  * `stat_at` under the big lock.
  */
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst, int *root)
@@ -14355,10 +14358,18 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
             return CALL_LOCKED;
         }
         rc = fstat_getattr(entry, kst);
-        if (rc == 0 && root) {
-            *root = file_vfs_unlocked(entry) && mount_root_is(entry->ofd->vmnt, kst->st_ino);
+        if (rc != 0 || !root) {
+            return rc;
         }
-        return rc;
+        if (file_vfs_unlocked(entry)) {
+            *root = mount_root_is(entry->ofd->vmnt, kst->st_ino);
+        } else if (kst->st_mnt_id == 0 ||
+                   (entry->ofd && entry->ofd->synth_mnt && !entry->ofd->synth_mnt->bind_of)) {
+            *root = 0;
+        } else {
+            return CALL_LOCKED;
+        }
+        return 0;
     }
     if (!raw) {
         return -EFAULT;
