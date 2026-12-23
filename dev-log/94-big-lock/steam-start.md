@@ -5,6 +5,7 @@ One start of Steam to its painted sign-in window, on the LENOVO, for [issue #689
 * **Ours takes 8.31 s and Linux 7.34.** 0.82 s of the 0.97 pass before Steam's first window.
 * **About 0.7 s are the disk, and Linux's record has no disk in it:** its files lay in memory over a disk that was read only.
 * **8,937 names removed in a row are 8,937 writes that the calls wait for,** half a second on the LENOVO.
+* **`later/removals-in-order` makes 996 of them,** behind the same order: [The repair](#the-repair). It is in no version; the owner decides.
 * **What is left beside the disk:** sockets, pipes, reads and writes 0.24 s of processor time, page faults 0.18, names 0.11.
 
 ## The start
@@ -22,7 +23,7 @@ The seventh system was measured with its files on the disk and in memory:
 | the first window | 6.16 | 5.45 |
 | the picture | 8.74 | 8.02 |
 
-The ninth, 945080ef7, took 8.26, 8.34 and 8.18 s to the picture, on the disk; the manager started it.
+The ninth, 945080ef7, took 8.26, 8.34 and 8.18 s to the picture on the disk, and 7.19 and 7.37 s in memory, where Linux takes 7.28 and 7.40; the manager started it, without the watcher. So the two are level but for the disk.
 
 **Processor time of the kernel, all processors, in s,** from a sample each 4 ms. Linux's sampler files 0.54 s under no call (the entry of every call, `writev`, `mmap`, the calls of 32-bit programs), so both sides are sorted by function here (`cls.py`). A row of 0.10 s is some 25 samples a start and can be off by a fifth.
 
@@ -92,6 +93,43 @@ The directory's block could stay in the cache, with the file's lower count, and 
 **What changes for a user:** after a loss of power a name removed in the last seconds can be there again, with its file whole.
 
 **The proof it needs:** power cuts in memory (`later/cuts-in-memory`) after each write of a load that removes links, last names and directories and makes the same names again, beside a synced file, with `e2fsck` after each cut; then one start on the LENOVO.
+
+## The repair
+
+`later/removals-in-order`, over `later/sync-own-file` (#6926), in two steps. The first keeps back the removal of a name whose file has another, the second that of a last name and of a directory.
+
+**The writes of the second start of Steam in a guest,** counted as above, one start each:
+
+| Who writes | `later/sync-own-file` | Step 1 | Step 2 |
+|---|---:|---:|---:|
+| the container removes names | 7,637 | 1,714 | 83 |
+| the container removes directories | 1,300 | 1,920 | 913 |
+| **all its removals** | **8,937** | **3,634** | **996** |
+| their time in the guest, ms | 1,835 | 1,060 | 474 |
+| new inodes of the container | 1,863 | 1,865 | 1,875 |
+| `fsync` and `fdatasync` of Steam and others | 394 | 387 | 390 |
+
+The host was shared, so the times are rough; the counts are not. The window of the start of step 1 did not come (#6881); the container was ready by then. On the LENOVO the removals took 0.48 s more on the disk than in memory; by the count of the writes step 2 takes back about 0.4 s of it. No start on the LENOVO has shown it yet.
+
+**Why a last name may wait.** What a free changes follows the name's block by itself: the inode's part of the table block takes the order, the bitmaps go after the table block, and no block and no inode is given out before the bitmap with its clear bit is written. A pointer block and an attribute block take no order, so a file with either (from 48 KiB on) has its last name written at the call as before.
+
+**What an fsync still promises.** It writes the removals made before it, by the records of their directories. Written as "every directory block older than the last removal", as step 1 had it, one `fdatasync` of Steam wrote the whole new copy of the runtime behind step 2, 4,932 writes; by the records it is 390 again.
+
+**Power cuts,** at every write with each write since the last flush lost in turn, or after each write and at drawn points (`ops`, `runtime`, `closed`):
+
+| Case of `ext2cut` | Kernel | Cuts | Result |
+|---|---|---:|---|
+| `again`: names and directories removed and given again in another block | step 2 | 2,699 | passes |
+| the same, a new name not waiting for the removal: the trap of 1c74d2048 | step 1 less the wait | 1,304 | fails: a name twice in its directory |
+| the same, the free not waiting for the name | step 2 less the wait | 2,579 | fails: a name on a freed inode |
+| `ops` | step 2 | 13,820 | passes |
+| `runtime` | step 2 | 5,991 | passes |
+| `closed` | step 2 | 6,019 | passes |
+| `renames-beside` | step 1 | 12,173 | passes |
+
+**What a power cut could do then that it cannot do today:** a file or an empty directory removed in the last half minute can be there again, the file whole, if nothing was synced since. **What stays:** a synced file is there under its name with its bytes, no name leads to another file or to a freed inode, no name stands twice, and what was removed before an `fsync` is gone after it.
+
+**What is left of the container's writes:** 913 for the directories, one for each before it goes, and 1,875 for new inodes. Some 900 of those are repeats: a bitmap block cannot hold a cleared and a set bit at once, so 200 times a new symlink after a removal writes it first.
 
 ## Making it again
 
