@@ -7719,6 +7719,22 @@ int file_vfs_unlocked(const fd_entry_t *e)
            vfs_mount_base(ofd->vmnt)->type->reads_unlocked;
 }
 
+/**
+ * Whether an fstat of `e` runs without the big lock: that of a file or a
+ * directory `file_vfs_unlocked` admits and of an object `file_ops_unlocked`
+ * does, and of a descriptor whose attributes are words of what it holds,
+ * which stay as its making set them or have a lock of their own: a socket,
+ * a file of /proc (`procfs_fd_stat_unlocked`) and a device
+ * (`devfs_fd_stat_unlocked`). The id of the mount a file of /proc or /dev is
+ * on is that of the mount its description holds (`fstat_fill`). Linux's
+ * fstat reads the inode of any file under no lock (fs/stat.c, vfs_fstat).
+ */
+static int fstat_unlocked(const fd_entry_t *e)
+{
+    return file_vfs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
+           e->type == FD_TYPE_UNIX || procfs_fd_stat_unlocked(e) || devfs_fd_stat_unlocked(e);
+}
+
 /** The big lock for a read of `e`: none for a file `file_vfs_unlocked`
  * admits, and `file_ops_lock`'s answer otherwise. */
 static int file_read_lock(const fd_entry_t *e)
@@ -13080,9 +13096,10 @@ static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __us
     return stat64_put(st, &kst);
 }
 
-static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst);
+static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst,
+                                int *root);
 static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
-                                struct kstat *kst);
+                                struct kstat *kst, int *root);
 
 /** Stat a path copied once. An absolute path is canonicalized in place;
  * a relative path is joined again if the walk needs the big lock. The
@@ -13115,10 +13132,10 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
     if (big) {
         if (absolute) {
             if (vfs_seq_read(&up.seq)) {
-                rc = stat_cached_path(raw, &up, dir, follow, &kst);
+                rc = stat_cached_path(raw, &up, dir, follow, &kst, NULL);
             }
         } else {
-            rc = stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst);
+            rc = stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL);
         }
     }
     if (rc == CALL_LOCKED) {
@@ -14010,9 +14027,9 @@ long sys_sync_file_range(isr_params_t *params)
  * descriptor's included, to the user's buffer in argument 1, with the
  * owner and group the caller's user namespace sees; 0, -EBADF for a
  * descriptor that is not open, -EFAULT for a NULL or bad buffer, or the
- * error of a mounted type's getattr. The call holds the big lock unless the
- * descriptor's type runs without it (`fd_call_lock`); i386's fstat calls
- * come here too (arch/x86_64/ia32_fs.c).
+ * error of a mounted type's getattr. The call holds the big lock unless
+ * `fstat_unlocked` says it needs none; i386's fstat calls come here too
+ * (arch/x86_64/ia32_fs.c).
  */
 long sys_fstat64(isr_params_t *params)
 {
@@ -14030,9 +14047,9 @@ long sys_fstat64(isr_params_t *params)
     if (!entry) {
         return -EBADF;
     }
-    big = file_read_lock(entry);
+    big = fstat_unlocked(entry) ? 0 : big_take();
     rc = fstat_getattr(entry, &kst);
-    file_ops_unlock(big);
+    big_give(big);
     if (rc != 0) {
         return rc;
     }
@@ -14169,15 +14186,28 @@ static int32_t stat_at(int dirfd, const char __user *upath, int flags, struct ks
     return rc;
 }
 
+/** Whether the inode `ino` of the mount `m`, which the caller holds and whose
+ * type sets `reads_unlocked`, is the mount's root, which stays the same while
+ * the mount lasts. The big lock is not needed. */
+static int mount_root_is(struct vfs_mount *m, uint64_t ino)
+{
+    struct vfs_stat st;
+
+    k_memset(&st, 0, sizeof(st));
+    return vfs_getattr(m, m->root, &st) == 0 && st.ino == ino;
+}
+
 /**
  * `stat_at` for a caller without the big lock: a descriptor with
- * AT_EMPTY_PATH that `file_vfs_unlocked` admits, or a path the name cache
+ * AT_EMPTY_PATH that `fstat_unlocked` admits, or a path the name cache
  * finishes (`vfs_resolve_cached`), absolute or relative to the working
  * directory (`path_from_text_unlocked`), as Linux's `vfs_statx` walks a path
- * under RCU first (fs/namei.c:2651-2653). 0, a negative errno, or
- * CALL_LOCKED with nothing done, for `stat_at` under the big lock.
+ * under RCU first (fs/namei.c:2651-2653). `*root`, unless `root` is NULL,
+ * takes whether the file is the root of its mount, as `stat_mount_root`
+ * gives it. 0, a negative errno, or CALL_LOCKED with nothing done, for
+ * `stat_at` under the big lock.
  */
-static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst)
+static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst, int *root)
 {
     int follow = !(flags & AT_SYMLINK_NOFOLLOW);
     char *pathbuf;
@@ -14188,10 +14218,14 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
     if (empty) {
         fd_entry_t *entry = dirfd == AT_FDCWD ? NULL : fd_get(current_proc->fds, dirfd);
 
-        if (!entry || !file_vfs_unlocked(entry)) {
+        if (!entry || !fstat_unlocked(entry)) {
             return CALL_LOCKED;
         }
-        return fstat_getattr(entry, kst);
+        rc = fstat_getattr(entry, kst);
+        if (rc == 0 && root) {
+            *root = file_vfs_unlocked(entry) && mount_root_is(entry->ofd->vmnt, kst->st_ino);
+        }
+        return rc;
     }
     if (!raw) {
         return -EFAULT;
@@ -14200,15 +14234,16 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
     if (rc != 0) {
         return rc;
     }
-    rc = stat_cached_path(pathbuf, &up, dir, follow, kst);
+    rc = stat_cached_path(pathbuf, &up, dir, follow, kst, root);
     path_buf_put(pathbuf);
     return rc;
 }
 
-/** Read the attributes of the cached walk's answer, or CALL_LOCKED for
- * a miss. The caller owns the path page. */
+/** Read the attributes of the cached walk's answer, and `*root` as
+ * `stat_at_unlocked` does, or CALL_LOCKED for a miss. The caller owns the
+ * path page. */
 static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
-                                struct kstat *kst)
+                                struct kstat *kst, int *root)
 {
     struct vfs_ref ref;
     int32_t rc = resolve_unlocked(path, up, VFS_WALK_LOCK | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
@@ -14219,6 +14254,9 @@ static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int 
     }
     rc = vfs_fill_stat64(kst, &ref);
     kst->st_mnt_id = procfs_mount_id(ref.mnt);
+    if (rc == 0 && root) {
+        *root = mount_root_is(ref.mnt, kst->st_ino);
+    }
     vfs_walk_unlock(ref.mnt);
     vfs_ref_release(&ref);
     if (rc == 0 && dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
@@ -14257,7 +14295,8 @@ long sys_fstatat64(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    rc = bkl_held() ? CALL_LOCKED : stat_at_unlocked((int)SC_ARG(params, 0), raw, flags, &kst);
+    rc =
+        bkl_held() ? CALL_LOCKED : stat_at_unlocked((int)SC_ARG(params, 0), raw, flags, &kst, NULL);
     if (rc == CALL_LOCKED) {
         int big = !bkl_held();
 
@@ -14370,18 +14409,15 @@ static void statx_from_kstat(struct linux_statx *sx, const struct kstat *st)
 }
 
 /** Whether the file of the attributes `st` is the root of the mount it is
- * on, by its inode number, which no other node of the mount has. */
+ * on, by its inode number, which no other node of the mount has. The caller
+ * holds the big lock since the attributes were read. */
 static int stat_mount_root(const struct kstat *st)
 {
     struct vfs_mount *m;
     struct kstat root;
     struct vfs_ref ref;
-    int big = !bkl_held();
     int is = 0;
 
-    if (big) {
-        bkl_enter();
-    }
     m = st->st_mnt_id ? vfs_mount_at((int)st->st_mnt_id - 1) : NULL;
     if (m && vfs_enter(m) == 0) {
         ref.mnt = m;
@@ -14392,9 +14428,6 @@ static int stat_mount_root(const struct kstat *st)
         is = ref_stat(&ref, 0, &root) == 0 && root.st_ino == st->st_ino;
         vfs_ns_unlock(m);
         vfs_ref_release(&ref);
-    }
-    if (big) {
-        bkl_exit();
     }
     return is;
 }
@@ -14411,7 +14444,8 @@ static int stat_mount_root(const struct kstat *st)
  * two sync flags are accepted and change nothing; both at once, a flag
  * fstatat64 does not take, or STATX__RESERVED in `mask` is EINVAL. On i386
  * GNU libc and musl call this first for every stat and fall back to the
- * stat64 calls on ENOSYS alone.
+ * stat64 calls on ENOSYS alone. The call takes the big lock where
+ * fstatat64 does, for what `stat_at_unlocked` leaves.
  */
 long sys_statx(isr_params_t *params)
 {
@@ -14419,7 +14453,9 @@ long sys_statx(isr_params_t *params)
     void __user *out = (void __user *)SC_ARG(params, 4);
     struct kstat kst;
     struct linux_statx sx;
+    char *raw;
     int32_t rc;
+    int root = 0;
 
     if (!current_proc) {
         return -EFAULT;
@@ -14429,13 +14465,26 @@ long sys_statx(isr_params_t *params)
         (SC_ARG(params, 3) & STATX_RESERVED)) {
         return -EINVAL;
     }
-    rc = stat_at((int)SC_ARG(params, 0), (const char __user *)SC_ARG(params, 1), flags, &kst);
+    rc = user_text((const char __user *)SC_ARG(params, 1), &raw);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = bkl_held() ? CALL_LOCKED
+                    : stat_at_unlocked((int)SC_ARG(params, 0), raw, flags, &kst, &root);
+    if (rc == CALL_LOCKED) {
+        int big = big_take();
+
+        rc = stat_at_text((int)SC_ARG(params, 0), raw, flags, &kst);
+        root = rc == 0 && stat_mount_root(&kst);
+        big_give(big);
+    }
+    path_buf_put(raw);
     if (rc != 0) {
         return rc;
     }
     statx_from_kstat(&sx, &kst);
     sx.stx_attributes_mask = STATX_MOUNT_ROOT;
-    sx.stx_attributes = stat_mount_root(&kst) ? STATX_MOUNT_ROOT : 0u;
+    sx.stx_attributes = root ? STATX_MOUNT_ROOT : 0u;
     return copy_to_user(out, &sx, sizeof(sx)) != 0 ? -EFAULT : 0;
 }
 

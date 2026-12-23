@@ -4297,10 +4297,13 @@ static void _syscall_handler(isr_params_t *params)
  * handlers (`syscall_unlock`): read, write, pread64, pwrite64, ioctl, fstat
  * and close run a descriptor's operations without the big lock only for a
  * type that declares FILE_OPS_UNLOCKED (`fd_call_lock`, `file_ops_lock`),
+ * and fstat for a socket and for most files of /proc and devices as well
+ * (`fstat_unlocked`),
  * and readv and writev for a pipe end or Unix socket (`vec_call_lock`),
  * or for a file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat and
- * newfstatat stat a path the name cache finishes (`stat_at_unlocked`), and
+ * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
+ * newfstatat and statx stat a path the name cache finishes or a descriptor
+ * fstat admits (`stat_at_unlocked`), and
  * open and openat make a read-only descriptor of such a file
  * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
  * name cache finishes (`access_unlocked`), and readlink and readlinkat
@@ -4333,7 +4336,7 @@ static void unlock_file_calls(void)
         sys_openat,    sys_readv,     sys_writev,    sys_flock,      sys_fcntl64,    sys_lseek,
         sys__llseek,   sys_access,    sys_faccessat, sys_faccessat2, sys_readlink,   sys_readlinkat,
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
-        sys_stat64,    sys_lstat64,
+        sys_stat64,    sys_lstat64,   sys_statx,
     };
     uint32_t i;
 
