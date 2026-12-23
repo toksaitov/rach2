@@ -975,12 +975,13 @@ static void hr_hold_rows(void)
 }
 
 /** The end of the running thread's slice (`timer_slice_at`), from a start
- * again at 45 ticks: each replaces the last, an earlier one too; its interrupt
- * runs the scheduler's step alone; and a tick that comes with it takes it
- * along. */
+ * again at 45 ticks: each replaces the last, and only an earlier one writes
+ * the device; its interrupt runs the scheduler's step alone; and a tick that
+ * comes with it takes it along. */
 static void hr_slice_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
+    unsigned writes;
 
     now_ns = EDGE(45);
     timer_start_again();
@@ -990,12 +991,13 @@ static void hr_slice_rows(void)
     timer_slice_at((int64_t)EDGE(45.5));
     CHECK(c->oneshot && apic_initial == APIC_COUNTS(EDGE(0.4)),
           "a slice's end makes the timer one-shot and is counted to");
+    writes = apic_writes;
     timer_slice_at((int64_t)EDGE(45.8));
-    CHECK(apic_initial == APIC_COUNTS(EDGE(0.7)), "a later one takes its place");
     timer_slice_at(0);
-    CHECK(apic_initial == APIC_COUNTS(EDGE(0.9)), "none counts to the tick");
+    CHECK(c->slice == 0 && apic_writes == writes, "a later one, or none, leaves the device alone");
 
     timer_slice_at((int64_t)EDGE(45.3));
+    CHECK(apic_initial == APIC_COUNTS(EDGE(0.2)), "an earlier one is counted to at once");
     timer_first((int64_t)EDGE(45.6));
     slice_ends = 0;
     slice_next = (int64_t)EDGE(45.9);
@@ -1013,6 +1015,17 @@ static void hr_slice_rows(void)
     CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && slice_ends == 1 && c->slice == 0 &&
               apic_initial == APIC_COUNTS(EDGE(0.99)),
           "a tick that comes with a slice's end is the tick alone");
+
+    now_ns = EDGE(46.1);
+    timer_slice_at((int64_t)EDGE(46.5));
+    timer_slice_at((int64_t)EDGE(46.7));
+    now_ns = EDGE(46.5);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == 0 && slice_ends == 1 &&
+              c->slice == (int64_t)EDGE(46.7) && apic_initial == APIC_COUNTS(EDGE(0.2)),
+          "the interrupt of an end that moved on serves nothing and counts to the new one");
+    now_ns = EDGE(46.7);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_SLICE && slice_ends == 2,
+          "whose interrupt is the scheduler's");
 }
 
 /** The processor's timers from a start again at 47 ticks, before the timer is

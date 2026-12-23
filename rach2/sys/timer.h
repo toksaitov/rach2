@@ -230,9 +230,10 @@ void timer_wake_at(int64_t ns);
 /**
  * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s
  * clock, when the slice of the thread it runs ends, in place of the last
- * such time, or at none when `ns` is 0. A thread that gives the processor
- * up early so leaves no interrupt behind. The interrupt of a slice's end alone
- * looks at no timer. Where the timer has no interrupt between ticks
+ * such time, or at none when `ns` is 0. An end that moves on leaves the
+ * device at the earlier time, whose interrupt then serves nothing, so that a
+ * switch writes no timer. The interrupt of a slice's end alone looks at no
+ * timer. Where the timer has no interrupt between ticks
  * (`timer_wakes_between`) this does nothing, and the tick ends the slice. Any
  * context; interrupts are left as they were.
  */

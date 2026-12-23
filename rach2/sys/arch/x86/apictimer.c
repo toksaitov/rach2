@@ -436,6 +436,11 @@ static void hr_release(struct hr_state *c)
     }
 }
 
+/** A device that is to fire before the new expiry is left alone: its
+ * interrupt then serves nothing and counts to the expiry (`apic_hr_entry`).
+ * Each switch between threads that compete moves the end of the slice on, and
+ * a write of the timer costs more than the rest of a switch where it leaves a
+ * guest; so there is at most one such interrupt for each slice's length. */
 void timer_slice_at(int64_t ns)
 {
     uint32_t flags = kirq_save();
@@ -443,7 +448,9 @@ void timer_slice_at(int64_t ns)
 
     if (c->slice != ns && timer_wakes_between()) {
         c->slice = ns;
-        hr_given(c);
+        if (c->programmed <= 0 || c->programmed >= hr_expiry(c)) {
+            hr_given(c);
+        }
     }
     kirq_restore(flags);
 }
