@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/nd6_timer_none.c
  *
  * A wrong address here is not a crash; it is a machine that comes up on a
  * network nobody asked for, which on a remote board is indistinguishable from

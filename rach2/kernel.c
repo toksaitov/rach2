@@ -533,7 +533,7 @@ static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
  * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
  * whose services have timers of their own (sys/bkltimer.h) has none here. */
 static void (*const timer_locked_parts[])(void) = {
-    netdev_poll, netconsole_tick, ath9k_poll, tcp_tick,   NULL,          ip6_tick,
+    netdev_poll, netconsole_tick, ath9k_poll, tcp_tick,   NULL,          NULL,
     NULL,        ip_loop_drain,   usb_poll,   input_tick, platform_tick, tty_console_poll,
     klog_flush};
 
@@ -690,7 +690,6 @@ static const struct {
                        {ath9k_idle_ticks, BKL_TICK_ATH9K},
                        {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
                        {tcp_idle_ticks, BKL_TICK_TCP},
-                       {nd6_idle_ticks, BKL_TICK_IP6},
                        {usb_idle_ticks, BKL_TICK_USB},
                        {input_idle_ticks, BKL_TICK_INPUT},
                        {ps2kbd_idle_ticks, BKL_TICK_PLATFORM},

@@ -21,6 +21,7 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/netdev_handover_none.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
+ * host-deps: tests/host/compat/nd6_timer_none.c
  */
 #include "network/wireless/wiphy.h"
 #include "network/wireless/data.h"

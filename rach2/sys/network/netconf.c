@@ -1174,6 +1174,7 @@ int netconf_insert_address6(struct netdev *nd, const uint8_t *addr, int prefix, 
         a->flags |= NETDEV_A6_TENTATIVE;
         nd6_dad_start(a);
     }
+    nd6_by_count(0);
     net_unlock(lock);
     ip6_format(addr, text);
     klog(KLOG_INFO, "net", "%s: IPv6 %s/%d added", nd->name, text, prefix);

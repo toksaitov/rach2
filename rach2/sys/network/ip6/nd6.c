@@ -4,12 +4,13 @@
  * describes them.
  */
 
-#include "../../idle_timer.h"
+#include "../../bkltimer.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/krandom.h"
 #include "../../lib/ksha256.h"
 #include "../../mm/kheap.h"
+#include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../timer.h"
 #include "nd6.h"
@@ -36,6 +37,7 @@
 #define MAX_RTR_SOLICITATIONS     3
 #define RTR_SOLICITATION_INTERVAL 4
 #define RTR_SOLICIT_MAX_TICKS     (3600 * TICK_HZ)
+#define RTR_SOLICIT_MIN_TICKS     MS_TO_TICKS(100) /* for an interval of 0 or less */
 #define MAX_RTR_SOLICIT_DELAY     TICK_HZ
 #define MAX_MULTICAST_SOLICIT     3
 #define MAX_UNICAST_SOLICIT       3
@@ -202,8 +204,16 @@ static void hold_free(struct nd6_hold *h)
 static uint8_t rand_key[32];
 static uint32_t rand_count;
 
-/* The tick the timers run next. */
-static uint32_t nd6_next;
+/* The timer of the next deadline here, in route6.c and in mld6.c, and the one
+ * a driver starts at a change of a card's link, where the big lock need not be
+ * held. Both run the same pass over all that waits. */
+static void nd6_pass(void);
+static struct bkl_timer nd6_timer = BKL_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
+static struct bkl_timer nd6_link_timer = BKL_TIMER_INIT(nd6_pass, BKL_TICK_IP6);
+
+/* The most ticks ahead a deadline is given to the timer, which counts the low
+ * half of the ticks; the pass that comes early names it again. */
+#define ND6_FAR 0x3fffffffu
 
 /* The messages being sent. */
 static uint8_t nd6_msg[64];
@@ -249,6 +259,26 @@ uint32_t nd6_random_below(uint32_t n)
 static int due(uint32_t t)
 {
     return (int32_t)(NOW - t) >= 0;
+}
+
+void nd6_by(uint32_t tick)
+{
+    uint32_t lock = net_lock();
+
+    bkl_timer_by(&nd6_timer, tick);
+    net_unlock(lock);
+}
+
+void nd6_by_count(uint64_t tick)
+{
+    uint64_t now = tick_count();
+
+    nd6_by((uint32_t)(tick > now + ND6_FAR ? now + ND6_FAR : tick > now ? tick : now));
+}
+
+void nd6_link_changed(void)
+{
+    bkl_timer_tick(&nd6_link_timer, tick_count() + 1);
 }
 
 /** The base reachable time of `ni` drawn again between half and one and a
@@ -499,6 +529,7 @@ static void if_set(struct netdev *nd, int key, int32_t value)
         route6_ra_metric(nd, (uint32_t)value);
         net_unlock(lock);
     }
+    nd6_by_count(0);
 }
 
 /** `forwarding` and `disable_ipv6` of `all` are written to every interface
@@ -928,6 +959,7 @@ static int miss(struct netdev *out, const uint8_t *hop, struct nd6_entry *e, uin
         e->state = ND6_INCOMPLETE;
         e->probes = 1;
         e->timer = NOW + if_of(out)->retrans;
+        nd6_by(e->timer);
         resolve(e, src);
     }
     return 0;
@@ -943,6 +975,7 @@ int nd6_output(struct netdev *out, const uint8_t *hop, const uint8_t *dgram, uin
         if (e->state == ND6_STALE) {
             e->state = ND6_DELAY;
             e->timer = NOW + DELAY_FIRST_PROBE_TICKS;
+            nd6_by(e->timer);
         }
         e->used = NOW;
         return xmit(out, e->mac, dgram, len);
@@ -1020,6 +1053,7 @@ void nd6_confirm(struct netdev *nd, const uint8_t *addr)
     if (e && (e->state & (ND6_REACHABLE | ND6_STALE | ND6_DELAY | ND6_PROBE))) {
         e->state = ND6_REACHABLE;
         e->timer = NOW + if_of(nd)->reachable;
+        nd6_by(e->timer);
     }
 }
 
@@ -1255,6 +1289,7 @@ static void renew(struct netdev_addr6 *a, uint32_t valid, uint32_t preferred)
     a->valid = valid;
     a->preferred = preferred;
     a->since = tick_count();
+    nd6_by_count(0);
     if (preferred == 0) {
         a->flags |= NETDEV_A6_DEPRECATED;
     } else {
@@ -1493,6 +1528,7 @@ static void rx_na(struct netdev *nd, struct nd6_if *ni, const uint8_t *dst, cons
         k_memcpy(e->mac, o.tlla, 6);
         e->state = (flags & NA_SOLICITED) ? ND6_REACHABLE : ND6_STALE;
         e->timer = NOW + if_of(nd)->reachable;
+        nd6_by(e->timer);
         e->router = (flags & NA_ROUTER) != 0;
         e->used = NOW;
         release(e);
@@ -1511,6 +1547,7 @@ static void rx_na(struct netdev *nd, struct nd6_if *ni, const uint8_t *dst, cons
     if (flags & NA_SOLICITED) {
         e->state = ND6_REACHABLE;
         e->timer = NOW + if_of(nd)->reachable;
+        nd6_by(e->timer);
     } else if (!kept) {
         e->state = ND6_STALE;
     }
@@ -1624,7 +1661,8 @@ void nd6_rx(struct netdev *nd, const uint8_t *src, const uint8_t *dst, uint8_t h
 
 /* ---- The interface's life ---- */
 
-/** Start soliciting routers on `nd` when it takes advertisements. */
+/** Start soliciting routers on `nd` when it takes advertisements. The
+ * caller has the timer make a pass, or is one. */
 static void solicit_routers(struct netdev *nd, struct nd6_if *ni)
 {
     if (nd->loopback || !accepts_ra(ni)) {
@@ -1634,7 +1672,7 @@ static void solicit_routers(struct netdev *nd, struct nd6_if *ni)
     ni->rs_left = ni->conf.v[ND6_RTR_SOLICITS];
     ni->rs_wait = ni->conf.v[ND6_RTR_SOLICIT_INTERVAL] > 0
                       ? (uint32_t)ni->conf.v[ND6_RTR_SOLICIT_INTERVAL] * TICK_HZ
-                      : 0;
+                      : RTR_SOLICIT_MIN_TICKS;
     ni->rs_at = NOW + nd6_random_below(MAX_RTR_SOLICIT_DELAY + 1);
 }
 
@@ -1721,6 +1759,7 @@ void nd6_if_up(struct netdev *nd)
         netdev_join6(nd, all_routers);
     }
     solicit_routers(nd, ni);
+    nd6_by_count(0);
     net_unlock(lock);
 }
 
@@ -1832,11 +1871,22 @@ static void entry_timer(struct nd6_entry *e)
     }
 }
 
+/** Have the timer run at the end of the lifetime `life` of `a`, which may be
+ * FOREVER, less `early` seconds. */
+static void lifetime_by(const struct netdev_addr6 *a, uint32_t life, uint32_t early)
+{
+    if (life != NETDEV_LIFETIME_FOREVER) {
+        nd6_by_count(a->since + (uint64_t)(life > early ? life - early : 0) * TICK_HZ);
+    }
+}
+
 /**
  * The lifetimes of `nd`'s addresses: an address whose valid lifetime ended
  * is removed, one whose preferred lifetime ended is deprecated, and a
  * temporary address near the end of its preferred lifetime has a successor
- * made, with what is left of its prefix's lifetimes.
+ * made, with what is left of its prefix's lifetimes. What is still to come
+ * is named to the timer; the successor's turn waits for the end of duplicate
+ * detection, whose own pass sees it.
  */
 static void address_timers(struct netdev *nd, struct nd6_if *ni)
 {
@@ -1867,7 +1917,15 @@ static void address_timers(struct netdev *nd, struct nd6_if *ni)
 
                 k_memcpy(prefix, a->addr, IP6_ADDR_LEN);
                 add_temp(nd, prefix, left(s, s->valid), left(s, s->preferred), 0);
+                a = &nd->addr6[i];
             }
+        }
+        lifetime_by(a, a->valid, 0);
+        if (!(a->flags & NETDEV_A6_DEPRECATED)) {
+            lifetime_by(a, a->preferred, 0);
+        }
+        if ((a->flags & NETDEV_A6_TEMPORARY) && !a->regen && rp > REGEN_ADVANCE) {
+            lifetime_by(a, a->preferred, REGEN_ADVANCE);
         }
     }
 }
@@ -1881,13 +1939,17 @@ static void dad_timers(struct netdev *nd)
     for (i = 0; i < nd->naddr6; i++) {
         struct netdev_addr6 *a = &nd->addr6[i];
 
-        if (!(a->flags & NETDEV_A6_TENTATIVE) || (a->flags & NETDEV_A6_DADFAILED) ||
-            !due(a->dad_at)) {
+        if (!(a->flags & NETDEV_A6_TENTATIVE) || (a->flags & NETDEV_A6_DADFAILED)) {
+            continue;
+        }
+        if (!due(a->dad_at)) {
+            nd6_by(a->dad_at);
             continue;
         }
         if (a->dad_left > 0) {
             a->dad_left--;
             a->dad_at = NOW + if_of(nd)->retrans;
+            nd6_by(a->dad_at);
             send_ns(nd, a->addr, 0, 0);
         } else {
             a->flags &= (uint8_t)~NETDEV_A6_TENTATIVE;
@@ -1898,7 +1960,9 @@ static void dad_timers(struct netdev *nd)
 }
 
 /** Drop unresolved neighbours on carrier loss. Keep addresses and routes
- * until their own lifetimes end or the device is taken down. */
+ * until their own lifetimes end or the device is taken down. A solicitation
+ * that is due waits for a link-local address, which the pass that ends its
+ * duplicate detection finds. */
 static void if_timers(struct netdev *nd, struct nd6_if *ni)
 {
     uint8_t ll[IP6_ADDR_LEN];
@@ -1923,18 +1987,31 @@ static void if_timers(struct netdev *nd, struct nd6_if *ni)
             }
             send_rs(nd, ll);
         }
+        if (ni->rs_left != 0 && !due(ni->rs_at)) {
+            nd6_by(ni->rs_at);
+        }
     }
     address_timers(nd, ni);
 }
 
-void nd6_tick(void)
+/** Whether `e` waits for its timer. */
+static int waits(const struct nd6_entry *e)
+{
+    return e->nd && (e->state & (ND6_INCOMPLETE | ND6_REACHABLE | ND6_DELAY | ND6_PROBE)) != 0;
+}
+
+/**
+ * Do what is due: the solicitations of resolution, of unreachability
+ * detection, of duplicate detection and of routers, the ends of the
+ * lifetimes of addresses and routes (`route6_pass`), and MLD's reports
+ * (`mld6_pass`); and look at each card's link. Each names what it waits for
+ * next, so that no pass is made while nothing waits. The timers run it, under
+ * the big lock with interrupts off.
+ */
+static void nd6_pass(void)
 {
     int i;
 
-    if (!due(nd6_next)) {
-        return;
-    }
-    nd6_next = NOW + MS_TO_TICKS(100);
     for (i = 0; i < netdev_count(); i++) {
         struct netdev *nd = netdev_at(i);
         struct nd6_if *ni = if_of(nd);
@@ -1946,13 +2023,15 @@ void nd6_tick(void)
     for (i = 0; i < ND6_CACHE_SIZE; i++) {
         struct nd6_entry *e = &cache6[i];
 
-        if (e->nd && (e->state & (ND6_INCOMPLETE | ND6_REACHABLE | ND6_DELAY | ND6_PROBE)) &&
-            due(e->timer)) {
+        if (waits(e) && due(e->timer)) {
             entry_timer(e);
         }
+        if (waits(e)) {
+            nd6_by(e->timer);
+        }
     }
-    route6_tick();
-    mld6_tick();
+    route6_pass();
+    mld6_pass();
 }
 
 /* ---- For the tools ---- */
@@ -2025,13 +2104,4 @@ int nd6_forget(struct netdev *nd, const uint8_t *addr)
     }
     net_unlock(lock);
     return e ? 0 : -ENOENT;
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t nd6_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ;
-
-    IDLE_TIMER_MIN(wait, nd6_next, NOW);
-    return wait;
 }

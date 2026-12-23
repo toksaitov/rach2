@@ -1131,8 +1131,11 @@ int netdev_reclaim(struct netdev *nd, const char *driver);
 void netdev_sys_start(void);
 
 /** Forget the carrier `nd`'s last reading kept, so that the next
- * `netdev_running` asks the card: a driver calls it at a link change's
- * interrupt. Nothing for NULL. */
+ * `netdev_running` asks the card, and have IPv6 look at the links at the next
+ * tick (`nd6_link_changed`). A driver calls it at each change of the link,
+ * which nothing else looks for; a change that follows from another
+ * interface's, as a bridge's from its port's, needs no call. Any context;
+ * nothing for NULL. */
 void netdev_carrier_changed(struct netdev *nd);
 
 /** The interface of index `index`, a card's or `lo`, or NULL. */

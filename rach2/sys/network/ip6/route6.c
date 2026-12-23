@@ -349,6 +349,26 @@ static int free_slot(void)
     return i;
 }
 
+/** Set the end of `r`'s life, a tick count, or 0 for none, and tell the
+ * timer. */
+static void set_expires(struct route6 *r, uint64_t expires)
+{
+    r->expires = expires;
+    if (expires != 0) {
+        nd6_by_count(expires);
+    }
+}
+
+/** Free the entry `r`. A table that has grown is looked at again by the
+ * timer, which may give it back; not here, where a caller walks it. */
+static void drop(struct route6 *r)
+{
+    r->nd = 0;
+    if (table6 != initial_routes) {
+        nd6_by_count(0);
+    }
+}
+
 /** Give back the grown table once its routes fit the first entries. */
 static void trim_table(void)
 {
@@ -456,7 +476,7 @@ static void remove_row6(const struct netns *ns, const struct route6_row *r)
     if (!generated_local(ns, nd, r, 1)) {
         i = selected_slot(nd, r);
         if (i >= 0)
-            table6[i].nd = 0;
+            drop(&table6[i]);
     }
 }
 
@@ -619,7 +639,7 @@ static void add_prefix(struct netdev *nd, const uint8_t *dst, int plen, uint32_t
     i = find(NET_TABLE_MAIN, nd, prefix, plen, ip6_any, metric);
     if (i >= 0) {
         if (table6[i].expires)
-            table6[i].expires = expires;
+            set_expires(&table6[i], expires);
         return;
     }
     i = free_slot();
@@ -633,7 +653,7 @@ static void add_prefix(struct netdev *nd, const uint8_t *dst, int plen, uint32_t
     table6[i].table = NET_TABLE_MAIN;
     table6[i].proto = ROUTE6_PROTO_KERNEL;
     table6[i].metric = metric;
-    table6[i].expires = expires;
+    set_expires(&table6[i], expires);
 }
 
 /** Update the selected direct route for a former permanent address.
@@ -647,10 +667,10 @@ static void update_prefix(struct netdev *nd, const struct netdev_addr6 *a, const
     int i = modify ? prefix_slot(nd, dst, a->prefix, 1) : -1;
     if (i >= 0) {
         if (table6[i].metric == metric) {
-            table6[i].expires = expires;
+            set_expires(&table6[i], expires);
             return;
         }
-        table6[i].nd = 0;
+        drop(&table6[i]);
     }
     add_prefix(nd, dst, a->prefix, metric, expires);
 }
@@ -677,9 +697,9 @@ static void cleanup_prefix(struct netdev *nd, const struct netdev_addr6 *a)
     if (i < 0)
         return;
     if (!expires)
-        table6[i].nd = 0;
+        drop(&table6[i]);
     else if (!table6[i].expires)
-        table6[i].expires = expires;
+        set_expires(&table6[i], expires);
 }
 
 void route6_address_ready(struct netdev *nd, const struct netdev_addr6 *a)
@@ -697,7 +717,7 @@ void route6_address_update(struct netdev *nd, const struct netdev_addr6 *old,
     if (old && !ip6_is_unspecified(old->peer) && !ip6_equal(old->peer, a->peer)) {
         int i = prefix_slot(nd, old->peer, old->prefix, 1);
         if (i >= 0)
-            table6[i].nd = 0;
+            drop(&table6[i]);
     }
     if (!a->noprefix) {
         update_prefix(nd, a, a->addr, modify);
@@ -720,7 +740,7 @@ void route6_address_removed(struct netdev *nd, int slot)
     if (!ip6_is_unspecified(a->peer)) {
         i = prefix_slot(nd, a->peer, 128, 0);
         if (i >= 0)
-            table6[i].nd = 0;
+            drop(&table6[i]);
     }
     if ((a->flags & NETDEV_A6_PERMANENT) && !a->noprefix)
         cleanup_prefix(nd, a);
@@ -760,7 +780,7 @@ void route6_learn(struct netdev *nd, const uint8_t *dst, int plen, const uint8_t
     }
     if (lifetime == 0) {
         if (i >= 0) {
-            table6[i].nd = 0;
+            drop(&table6[i]);
         }
         return;
     }
@@ -784,7 +804,7 @@ void route6_learn(struct netdev *nd, const uint8_t *dst, int plen, const uint8_t
     if (lifetime == NETDEV_LIFETIME_FOREVER) {
         table6[i].expires = 0;
     } else {
-        table6[i].expires = tick_count() + (uint64_t)lifetime * TICK_HZ;
+        set_expires(&table6[i], tick_count() + (uint64_t)lifetime * TICK_HZ);
     }
 }
 
@@ -794,7 +814,7 @@ void route6_forget(struct netdev *nd, int proto)
 
     for (i = 0; i < table_size; i++) {
         if (table6[i].nd == nd && (proto < 0 || table6[i].proto == proto)) {
-            table6[i].nd = 0;
+            drop(&table6[i]);
         }
     }
 }
@@ -817,21 +837,26 @@ void route6_ra_metric(struct netdev *nd, uint32_t metric)
         }
         if (table6[j].learned && table6[j].expires != 0 &&
             (r->expires == 0 || r->expires > table6[j].expires)) {
-            table6[j].expires = r->expires;
+            set_expires(&table6[j], r->expires);
         }
-        r->nd = 0;
+        drop(r);
     }
 }
 
-void route6_tick(void)
+void route6_pass(void)
 {
     int i;
 
     for (i = 0; i < table_size; i++) {
         struct route6 *r = &table6[i];
 
-        if (r->nd && r->expires != 0 && tick_count() >= r->expires) {
+        if (!r->nd || r->expires == 0) {
+            continue;
+        }
+        if (tick_count() >= r->expires) {
             r->nd = 0;
+        } else {
+            nd6_by_count(r->expires);
         }
     }
     trim_table();

@@ -50,7 +50,7 @@ struct mld6_slot {
 struct mld6_if {
     struct mld6_slot *slot;
     int nslot;
-    uint8_t live;        /* whether the card could send, at the last tick */
+    uint8_t live;        /* whether the card could send, at the last pass */
     uint32_t general_at; /* an answer to a general query is due, 0 for none */
     uint32_t v1_until;   /* an MLDv1 querier is present until, 0 for none */
 };
@@ -77,6 +77,14 @@ static int due(uint32_t t)
     return t != 0 && (int32_t)(NOW - t) >= 0;
 }
 
+/** Name the time `t` to the timer, unless it is 0, none. */
+static void by(uint32_t t)
+{
+    if (t != 0) {
+        nd6_by(t);
+    }
+}
+
 /** Whether a member of `group` reports it: not ff02::1 nor of scope 0 or
  * 1 (RFC 3810, 6). */
 static int reportable(const uint8_t *group)
@@ -95,7 +103,7 @@ static void forget(struct mld6_if *m)
 
 /** A free slot of `m`, made by doubling its array when every slot is used;
  * NULL when the heap has no room, which leaves the group unreported until
- * the next tick tries again. */
+ * a pass a tenth of a second later tries again. */
 static struct mld6_slot *free_slot(struct mld6_if *m)
 {
     struct mld6_slot *more;
@@ -276,6 +284,7 @@ static void reconcile(struct netdev *nd, struct mld6_if *m)
             s = free_slot(m);
         }
         if (!s) {
+            nd6_by(NOW + MS_TO_TICKS(100));
             continue;
         }
         k_memset(s, 0, sizeof(*s));
@@ -299,7 +308,7 @@ static void reconcile(struct netdev *nd, struct mld6_if *m)
 
 /** A card that cannot send forgets what it reported, so that it reports
  * every group again once it can. */
-void mld6_tick(void)
+void mld6_pass(void)
 {
     int i, j;
 
@@ -323,6 +332,7 @@ void mld6_tick(void)
             m->general_at = 0;
             report_all(nd, m);
         }
+        by(m->general_at);
         for (j = 0; j < m->nslot; j++) {
             struct mld6_slot *s = &m->slot[j];
 
@@ -342,6 +352,8 @@ void mld6_tick(void)
                 s->answer = 0;
                 report_one(nd, m, s->group, MODE_IS_EXCLUDE);
             }
+            by(s->answer);
+            by(s->left > 0 ? s->at : 0);
         }
     }
 }
@@ -367,6 +379,7 @@ static void schedule(uint32_t *answer, uint32_t limit)
 
     if (*answer == 0 || (int32_t)(t - *answer) < 0) {
         *answer = t;
+        by(t);
     }
 }
 

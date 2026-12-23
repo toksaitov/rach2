@@ -669,6 +669,7 @@ void netdev_carrier_changed(struct netdev *nd)
 {
     if (nd) {
         nd->carrier_kept = 0;
+        nd6_link_changed();
     }
 }
 
@@ -861,6 +862,7 @@ void netdev_withdraw(struct netdev *nd)
 
     strip(nd);
     netdev_unregister(nd);
+    nd6_link_changed();
     net_unlock(flags);
 }
 
@@ -1387,6 +1389,7 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
         port->master = 0;
         was->link_kind->release(was, port);
         klog(KLOG_INFO, "net", "%s: left %s", port->name, was->name);
+        nd6_link_changed();
     }
     if (!master) {
         return 0;
@@ -1398,6 +1401,7 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
         return rc;
     }
     klog(KLOG_INFO, "net", "%s: joined %s", port->name, master->name);
+    nd6_link_changed();
     return 0;
 }
 

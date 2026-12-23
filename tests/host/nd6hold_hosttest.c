@@ -238,7 +238,7 @@ uint32_t krandom_u32(void)
     return 0x12345678u;
 }
 
-void mld6_tick(void)
+void mld6_pass(void)
 {}
 
 uint32_t net_lock(void)
@@ -413,7 +413,7 @@ void route6_ra_metric(struct netdev *nd, uint32_t metric)
     (void)metric;
 }
 
-void route6_tick(void)
+void route6_pass(void)
 {}
 
 uint64_t tick_count(void)
@@ -493,7 +493,7 @@ static void failed_row(void)
                  card.mtu);
     for (i = 0; i < 8; i++) {
         kernel_ticks += TICK_HZ;
-        nd6_tick();
+        (void)bkl_timers_pass();
     }
     CHECK(frames == 0 && unreachables == 1,
           "a neighbour that never answers gets the held datagram one address unreachable");
@@ -524,7 +524,7 @@ static void failed_many_row(void)
     CHECK(solicits == 1 && frames == 0, "40 datagrams to one cold neighbour ask once");
     for (i = 0; i < 8; i++) {
         kernel_ticks += TICK_HZ;
-        nd6_tick();
+        (void)bkl_timers_pass();
     }
     CHECK(solicits == 3 && unreachables == 40 && unreach_sum == 40 * 41 / 2,
           "and when it never answers each gets its own address unreachable");
@@ -665,7 +665,7 @@ static void failed_full_row(void)
     answer_via = other;
     for (i = 0; i < 8; i++) {
         kernel_ticks += TICK_HZ;
-        nd6_tick();
+        (void)bkl_timers_pass();
     }
     answer_via = 0;
     e = find(&card, hop);

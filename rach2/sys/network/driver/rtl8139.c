@@ -168,7 +168,7 @@ int rtl8139_init(struct netdev *nd, int nth)
     /* ISR bits are cleared by writing them as 1. */
     pci_io_write16(iobase + RTL_ISR, 0xFFFF);
     pci_io_write16(iobase + RTL_IMR, RTL_ISR_ROK | RTL_ISR_TOK | RTL_ISR_RER | RTL_ISR_TER |
-                                         RTL_ISR_RXOVW | RTL_ISR_FOVW);
+                                         RTL_ISR_RXOVW | RTL_ISR_LINK | RTL_ISR_FOVW);
 
     register_isr_handler((uint8_t)IRQ_VECTOR(rtl_pci.irq), rtl8139_irq, "rtl8139");
 
@@ -410,8 +410,9 @@ static void rtl8139_rx(void)
 }
 
 /* The sources unmasked at bring-up; TOK needs no work. */
-#define RTL_ISR_HANDLED \
-    (RTL_ISR_ROK | RTL_ISR_TOK | RTL_ISR_RER | RTL_ISR_TER | RTL_ISR_RXOVW | RTL_ISR_FOVW)
+#define RTL_ISR_HANDLED                                                                     \
+    (RTL_ISR_ROK | RTL_ISR_TOK | RTL_ISR_RER | RTL_ISR_TER | RTL_ISR_RXOVW | RTL_ISR_LINK | \
+     RTL_ISR_FOVW)
 
 /**
  * The card's interrupt handler: service the card until its status reads
@@ -433,7 +434,8 @@ static void rtl8139_rx(void)
  * would lose frames that arrived since. A ring read out of step is caught by
  * the header check in the drain, which does reset. A receive error is
  * counted and a transmit error logged; TOK needs nothing, since the driver
- * does not follow transmit completion.
+ * does not follow transmit completion. A link change is told to the
+ * interface (`netdev_carrier_changed`).
  */
 static void rtl8139_irq(isr_params_t *params)
 {
@@ -467,6 +469,9 @@ static void rtl8139_irq(isr_params_t *params)
         }
         if (isr_val & RTL_ISR_TER) {
             klog(KLOG_WARN, "rtl8139", "tx: the card reported an error");
+        }
+        if (isr_val & RTL_ISR_LINK) {
+            netdev_carrier_changed(rtl8139_iface);
         }
     }
 }
