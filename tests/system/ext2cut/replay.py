@@ -154,6 +154,10 @@ SAVE_ROUNDS = 3
 # each made just before the generation of that number, of BACKUP_ROUNDS.
 BACKUP = re.compile(r"/back/saved-with-a-backup-beside-it-[a-z-]+\.(\d+)(?:\.(\d+))?")
 BACKUP_ROUNDS = 3
+# The directories of load.c's `swaps`, and the file in each: the old one's,
+# generation 0, or the new one's, 1.
+SWAP_DIRS = r"/dirs|/from|/dirs/dir\.\d+(\.old|\.new)?|/from/dir\.\d+"
+SWAP = re.compile(r"/(?:dirs|from)/dir\.(\d+)(\.old|\.new)?/f")
 # The copies of load.c's `copies`, beside which it saves the first files of
 # `saves`; the empty files before them; and the directory it makes there.
 COPY = re.compile(r"/save/copy\.(\d)")
@@ -520,8 +524,12 @@ class Reader:
         if m:
             whole = pattern("p", 0, int(m.group(2)))
             return [whole, whole[:-1]]
-        if re.fullmatch(r"/size/between\.\d+|/save/pad\.\d+", path):
+        if re.fullmatch(r"/size/between\.\d+|/(save|dirs)/pad\.\d+", path):
             return b""
+        m = SWAP.fullmatch(path)
+        if m:
+            i = int(m.group(1))
+            return [pattern("d", g, i) for g in (0, 1)]
         m = COPY.fullmatch(path)
         if m:
             return ("copy", int(m.group(1)))
@@ -643,7 +651,8 @@ class Reader:
                 continue
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/back|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
-                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS, p):
+                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" +
+                                    COPY_DIRS + "|" + SWAP_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
