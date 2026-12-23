@@ -381,6 +381,9 @@ static void sleep_own(struct sleep_lock *l, int me)
     l->holder = me;
     l->owner = current_proc;
     l->owner_cpu = arch_cpu_id();
+    if ((l->flags & SLEEP_LOCK_NS) && current_proc) {
+        current_proc->ns_locks++;
+    }
     l->depth = 1;
     l->timed = *(volatile int *)&sleep_lock_stat != 0;
     if (l->timed) {
@@ -545,6 +548,9 @@ void sleep_lock_give(struct sleep_lock *l)
     l->depth = 0;
     l->owner = 0;
     l->holder = -1;
+    if ((l->flags & SLEEP_LOCK_NS) && current_proc) {
+        current_proc->ns_locks--;
+    }
 #ifdef RACH2_LOCKDEP
     if (l->dep_tried) {
         l->dep_tried = 0;
