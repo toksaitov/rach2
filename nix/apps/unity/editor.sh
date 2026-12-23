@@ -162,7 +162,7 @@ cleanup()
         awk -v w="$work/" 'index($2, w) == 1 { print $2 }' /proc/mounts | sort -r |
             while read -r m; do umount -l "$m" 2> /dev/null; done
         rm -rf --one-file-system "$work" 2> /dev/null
-    } || [ $i -ge 15 ]; do
+    } || [ "$i" -ge 15 ]; do
         i=$((i + 1))
         sleep 1
     done
@@ -324,7 +324,12 @@ chown -R "$account:" "$work" "$out" || fail "the scratch directory could not be 
 kernel_lines=$(dmesg | wc -l)
 
 # The sound server, the PulseAudio the remote desktop runs, with a null sink.
-pa=$(ls /nix/store/*-pulseaudio-*/bin/pulseaudio 2> /dev/null | head -n 1)
+pa=''
+for f in /nix/store/*-pulseaudio-*/bin/pulseaudio; do
+    [ -e "$f" ] || continue
+    pa=$f
+    break
+done
 [ -n "$pa" ] || fail "no PulseAudio in the store for a null sink, and the editor could play aloud"
 printf '%s\n' "load-module module-native-protocol-unix socket=$work/sound" \
     'load-module module-null-sink sink_name=editor rate=48000 channels=2' \
@@ -337,7 +342,7 @@ pulse=$!
 i=0
 until [ -S "$work/sound" ]; do
     i=$((i + 1))
-    [ $i -lt 100 ] && kill -0 "$pulse" 2> /dev/null || fail "the null sink did not start: $(tail -n 1 "$out/pulse.log")"
+    { [ $i -lt 100 ] && kill -0 "$pulse" 2> /dev/null; } || fail "the null sink did not start: $(tail -n 1 "$out/pulse.log")"
     sleep 0.1
 done
 
@@ -345,6 +350,7 @@ done
 # desktop runs in a process group of its own, so that all of it can be stopped.
 {
     echo "echo \$\$ > $(quote "$work/editor.pid")"
+    echo "echo \$\$ > $(quote "$out/program.pid")"
     echo "export XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache")"
     echo "export PULSE_SERVER=unix:$work/sound"
     # A crash would otherwise leave a core of some 20 GiB in the project.
@@ -393,7 +399,6 @@ begin=\$(date +%s)
 touch '$work/begin'
 setsid sh '$work/editor.sh' > '$out/editor.out' 2>&1 &
 editor=\$!
-echo \$editor > '$out/program.pid'
 hubbed=''
 # The keyring's prompt asks for the account's password: picture it and stop.
 asked()

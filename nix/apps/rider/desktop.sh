@@ -230,14 +230,19 @@ esac
 x11=$(library '/nix/store/*-libx11-*/lib/libX11.so.6')
 xtst=$(library '/nix/store/*-libxtst-*/lib/libXtst.so.6')
 [ -n "$x11" ] && [ -n "$xtst" ] || fail "no libX11 or libXtst in the store for xtest.py"
-pa=$(ls /nix/store/*-pulseaudio-*/bin/pulseaudio 2> /dev/null | head -n 1)
+pa=''
+for f in /nix/store/*-pulseaudio-*/bin/pulseaudio; do
+    [ -e "$f" ] || continue
+    pa=$f
+    break
+done
 [ -n "$pa" ] || fail "no PulseAudio in the store for a null sink, and the program could play aloud"
 before=$(remote_sessions)
 
 # A control group of the run's own, which every process it starts inherits,
 # so that a daemon that leaves its session is still found at the end.
 group=/rach2-desktop-$$
-mkdir "/sys/fs/cgroup$group" && echo $$ > "/sys/fs/cgroup$group/cgroup.procs" ||
+{ mkdir "/sys/fs/cgroup$group" && echo $$ > "/sys/fs/cgroup$group/cgroup.procs"; } ||
     fail "no control group of the run's own"
 
 mkdir "$out" || exit 1
@@ -258,12 +263,13 @@ pulse=$!
 i=0
 until [ -S "$work/sound" ]; do
     i=$((i + 1))
-    [ $i -lt 100 ] && kill -0 "$pulse" 2> /dev/null || fail "the null sink did not start: $(tail -n 1 "$out/pulse.log")"
+    { [ $i -lt 100 ] && kill -0 "$pulse" 2> /dev/null; } || fail "the null sink did not start: $(tail -n 1 "$out/pulse.log")"
     sleep 0.1
 done
 
 # The program's command, with the session's environment.
 {
+    echo "echo \$\$ > $(quote "$out/program.pid")"
     echo "export XDG_CONFIG_HOME=$(quote "$config") XDG_CACHE_HOME=$(quote "$cache")"
     echo "export PULSE_SERVER=unix:$work/sound"
     echo "ulimit -c 0"
@@ -290,7 +296,6 @@ cd
 begin=\$(date +%s)
 setsid sh '$work/program.sh' > '$out/program.out' 2>&1 &
 program=\$!
-echo \$program > '$out/program.pid'
 while kill -0 \$program 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds ] && [ ! -e '$out/stop' ]; do
     sleep 1
 done

@@ -451,7 +451,7 @@ sshfig()
 # Percentiles use nearest rank, except the median averages the middle pair.
 logintimes()
 {
-    awk -v s="$1" -v e="$2" -v turn="$3" '$1 >= s && $1 < e && $2 <= e {
+    awk -v s="$1" -v e="$2" -v turn="$3" '$1 >= s && $1 < e {
         print ($1 < turn ? 1 : 2), $2 - $1, $3 }' "$out/ssh.log" |
         sort -k1,1n -k2,2n | awk '
         { n[$1]++; t[$1,n[$1]] = $2; failed[$1] += ($3 != 0)
