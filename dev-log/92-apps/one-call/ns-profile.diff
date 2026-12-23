@@ -1,0 +1,163 @@
+diff --git a/rach2/sys/fs/sleeplock.c b/rach2/sys/fs/sleeplock.c
+index 60ca99e0da..38685d752a 100644
+--- a/rach2/sys/fs/sleeplock.c
++++ b/rach2/sys/fs/sleeplock.c
+@@ -392,6 +392,9 @@ static void sleep_own(struct sleep_lock *l, int me)
+     if ((l->flags & SLEEP_LOCK_FILE) && current_proc) {
+         current_proc->file_locks++;
+     }
++    if ((l->flags & SLEEP_LOCK_NS) && current_proc) {
++        current_proc->ns_locks++;
++    }
+ }
+ 
+ /**
+@@ -542,6 +545,9 @@ void sleep_lock_give(struct sleep_lock *l)
+     if ((l->flags & SLEEP_LOCK_FILE) && current_proc) {
+         current_proc->file_locks--;
+     }
++    if ((l->flags & SLEEP_LOCK_NS) && current_proc) {
++        current_proc->ns_locks--;
++    }
+     l->depth = 0;
+     l->owner = 0;
+     l->holder = -1;
+diff --git a/rach2/sys/fs/sleeplock.h b/rach2/sys/fs/sleeplock.h
+index 2de8b75fba..d02cf879fe 100644
+--- a/rach2/sys/fs/sleeplock.h
++++ b/rach2/sys/fs/sleeplock.h
+@@ -69,6 +69,9 @@ extern int sleep_lock_stat;
+  * file system. */
+ #define SLEEP_LOCK_FILE 1
+ 
++/* A mount namespace lock, counted in its holder's `ns_locks`. */
++#define SLEEP_LOCK_NS 2
++
+ /* The states of a lock (`state` in `struct sleep_lock`), a bit for a lock
+  * held and one for waiters listed: free, held with no waiter, let go with
+  * waiters listed and so there for the first thread that takes it, and held
+@@ -143,7 +146,7 @@ struct sleep_lock {
+     int timed; /* the hold is stamped, for its record */
+     uint32_t taken_waits;
+     volatile unsigned int takes;      /* the timed takes, modulo 2^32 */
+-    int flags;                        /* SLEEP_LOCK_FILE or 0 */
++    int flags;                        /* SLEEP_LOCK_FILE, SLEEP_LOCK_NS or 0 */
+     struct sleep_lock_record *record; /* its kind's, or NULL */
+ #ifdef RACH2_LOCKDEP
+     struct lockdep_map dep; /* its class: its kind's, for the checker */
+@@ -168,7 +171,7 @@ struct sleep_lock {
+ #endif
+ 
+ /** Make `l` a free lock of the kind `record`, which may be NULL for a lock
+- * whose holds are not recorded, with `flags` SLEEP_LOCK_FILE or 0. The
++ * whose holds are not recorded, with `flags` SLEEP_LOCK_FILE, SLEEP_LOCK_NS or 0. The
+  * record is listed the first time a lock names it. */
+ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags);
+ 
+diff --git a/rach2/sys/fs/vfs.c b/rach2/sys/fs/vfs.c
+index 9269e389fd..0f5871b0c5 100644
+--- a/rach2/sys/fs/vfs.c
++++ b/rach2/sys/fs/vfs.c
+@@ -12,6 +12,7 @@
+ 
+ #include "../arch/arch.h"
+ #include "../klog.h"
++#include "../timer.h"
+ #include "../lib/kerrno.h"
+ #include "../lib/kstring.h"
+ #include "../mm/pagecache.h"
+@@ -638,7 +639,7 @@ static struct sleep_lock_record mount_lock_record = SLEEP_LOCK_RECORD("mount");
+  * queue empty. */
+ static void mount_lock_init(struct vfs_mount *m)
+ {
+-    sleep_lock_init(&m->ns, &mount_lock_record, 0);
++    sleep_lock_init(&m->ns, &mount_lock_record, SLEEP_LOCK_NS);
+     rwsem_init(&m->name_walk, "name_walk");
+     vfs_rename_lock_init(m);
+     wait_queue_init(&m->drain_wq);
+@@ -648,8 +649,8 @@ int vfs_ns_held_by_caller(void)
+ {
+     int i;
+ 
+-    if (current_proc && current_proc->file_locks > 0) {
+-        return 1;
++    if (current_proc) {
++        return current_proc->file_locks > 0 || current_proc->ns_locks > 0;
+     }
+     for (i = 0; i < mount_slots; i++) {
+         if (mounts[i] && mounts[i]->state != VFS_FREE && sleep_lock_held(&mounts[i]->ns)) {
+@@ -659,7 +660,24 @@ int vfs_ns_held_by_caller(void)
+     return 0;
+ }
+ 
+-int vfs_ns_held_other(const struct vfs_mount *mnt)
++static int ns_counted(const struct vfs_mount *mnt)
++{
++    const struct vfs_mount *base = vfs_mount_base(mnt);
++    int i;
++
++    if (current_proc) {
++        return current_proc->file_locks > 0 || current_proc->ns_locks > 1 ||
++               (current_proc->ns_locks == 1 && !sleep_lock_held(&base->ns));
++    }
++    for (i = 0; i < mount_slots; i++) {
++        if (mounts[i] && mounts[i]->state != VFS_FREE && mounts[i] != base &&
++            sleep_lock_held(&mounts[i]->ns)) {
++            return 1;
++        }
++    }
++    return 0;
++}
++static int ns_scanned(const struct vfs_mount *mnt)
+ {
+     const struct vfs_mount *base = vfs_mount_base(mnt);
+     int i;
+@@ -676,6 +694,36 @@ int vfs_ns_held_other(const struct vfs_mount *mnt)
+     return 0;
+ }
+ 
++static unsigned ns_checks;
++static uint64_t ns_scan_time, ns_count_time;
++
++int vfs_ns_held_other(const struct vfs_mount *mnt)
++{
++    int wanted, scanned;
++    uint64_t start, middle, end;
++
++    if (!current_proc || current_proc->pid != 1) {
++        return ns_counted(mnt);
++    }
++    start = arch_cycles();
++    wanted = ns_counted(mnt);
++    middle = arch_cycles();
++    scanned = ns_scanned(mnt);
++    end = arch_cycles();
++    if (wanted != scanned) {
++        k_panic("namespace lock accounting differs from mount scan");
++    }
++    ns_scan_time += end - middle;
++    ns_count_time += middle - start;
++    if (++ns_checks == 1024) {
++        klog(KLOG_INFO, "onecall", "namespace query: %u scan %u us count %u us", ns_checks,
++             (unsigned)timer_cycles_us(ns_scan_time), (unsigned)timer_cycles_us(ns_count_time));
++        ns_checks = 0;
++        ns_scan_time = ns_count_time = 0;
++    }
++    return wanted;
++}
++
+ /** A bind's lock is its base's (`mount_base`); the lock itself is
+  * sleeplock.h's. */
+ void vfs_ns_lock(struct vfs_mount *mnt)
+diff --git a/rach2/sys/proc/process.h b/rach2/sys/proc/process.h
+index 1b4d660f64..ce54eb39a9 100644
+--- a/rach2/sys/proc/process.h
++++ b/rach2/sys/proc/process.h
+@@ -1035,6 +1035,7 @@ struct process {
+      * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
+     uint32_t disk_waits;
+     int file_locks;
++    int ns_locks; /* distinct mount namespace locks this thread holds */
+     uint32_t fs_written;
+     void *fs_writeback;
+     /* The ext2 mount whose allocator this thread plans for, or NULL: a read

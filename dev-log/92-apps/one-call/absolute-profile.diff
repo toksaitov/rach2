@@ -1,0 +1,208 @@
+diff --git a/rach2/sys/syscall_fs.c b/rach2/sys/syscall_fs.c
+index e714249cef..64791efb23 100644
+--- a/rach2/sys/syscall_fs.c
++++ b/rach2/sys/syscall_fs.c
+@@ -3308,6 +3308,12 @@ static void path_expand_links(char *path)
+  * without the last "." that `path_put_dot` put back, in a copy from the heap
+  * that replaces the one `ofd` had, and none when the heap has no room.
+  */
++enum { P_COPY, P_TRY, P_ALLOC, P_WALK, P_CHECK, P_INSTALL, P_PATH, P_NODE, P_LOCK, P_NOTICE, P_CLOSE, P_TOTAL, P_N };
++static unsigned p_active, p_count;
++static uint64_t p_time[P_N];
++#define P_EXPR(i, x) __extension__ ({ uint64_t p0 = p_active ? arch_cycles() : 0; __typeof__(x) pv = (x); if (p_active) p_time[i] += arch_cycles() - p0; pv; })
++#define P_VOID(i, x) do { uint64_t p0 = p_active ? arch_cycles() : 0; x; if (p_active) p_time[i] += arch_cycles() - p0; } while (0)
++
+ static void ofd_record_path(struct open_file *ofd, const char *name)
+ {
+     char *full = NULL;
+@@ -5588,7 +5594,7 @@ static int open_install_kind(const struct vfs_ref *ref, struct open_file *ofd, c
+         }
+         *type = (vst.mode & 0170000u) == 0040000u ? FD_TYPE_DIR : FD_TYPE_FILE;
+         ofd->ino = vst.ino;
+-        ofd_record_path(ofd, name);
++        P_VOID(P_PATH, ofd_record_path(ofd, name));
+         return 0;
+     }
+     if (ref->node == krffs_fs->node) {
+@@ -5670,7 +5676,7 @@ static int32_t open_install(struct vfs_ref *ref, int fd, const char *name, int f
+         rc = -EINVAL;
+     }
+     if (rc == 0) {
+-        rc = vfs_open_node(ref->mnt, node, flags, &entry->ofd->fhandle);
++        rc = P_EXPR(P_NODE, vfs_open_node(ref->mnt, node, flags, &entry->ofd->fhandle));
+     }
+     if (rc != 0) {
+         fd_free(current_proc->fds, fd);
+@@ -5986,18 +5992,18 @@ static int32_t open_file(const char *name, int flags, uint32_t mode, const struc
+     int fd;
+     int rc;
+ 
+-    fd = fd_alloc(current_proc->fds);
++    fd = P_EXPR(P_ALLOC, fd_alloc(current_proc->fds));
+     if (fd < 0) {
+         return fd;
+     }
+ again:
+     vfs_walk_keeps_back(keeps);
+-    rc = vfs_resolve_entry(name,
++    rc = P_EXPR(P_WALK, vfs_resolve_entry(name,
+                            VFS_WALK_LOCK |
+                                (((flags & O_NOFOLLOW) || ((flags & O_CREAT) && (flags & O_EXCL)))
+                                     ? VFS_WALK_NOFOLLOW
+                                     : 0),
+-                           &ref, NULL, &entry, &dir);
++                           &ref, NULL, &entry, &dir));
+     vfs_stamp_get(&st);
+     if (!current_proc->walk_consume) {
+         first = st;
+@@ -6038,18 +6044,18 @@ again:
+         flags &= ~O_TRUNC;
+         fd_slot(current_proc->fds, fd)->ofd->watch_flags = OFD_WATCH_MADE;
+     } else if (rc != 0 || (rc = handle_check(&ref, want)) != 0 ||
+-               (rc = open_found(&ref, &dir, flags, entry, &fd, name)) != OPEN_GO) {
++               (rc = P_EXPR(P_CHECK, open_found(&ref, &dir, flags, entry, &fd, name))) != OPEN_GO) {
+         goto checked;
+     }
+     locked = ref.mnt;
+     fd_slot(current_proc->fds, fd)->ofd->name = entry;
+     entry = NULL;
+-    rc = open_install(&ref, fd, name, flags, &first);
++    rc = P_EXPR(P_INSTALL, open_install(&ref, fd, name, flags, &first));
+     fd = -1;
+     vfs_walk_unlock(locked);
+ checked:
+     if (rc == CALL_AGAIN) {
+-        fd = fd_alloc(current_proc->fds);
++        fd = P_EXPR(P_ALLOC, fd_alloc(current_proc->fds));
+         if (fd < 0) {
+             rc = fd;
+             goto out;
+@@ -6917,8 +6923,8 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
+         rc = fd_ofd_access(e->ofd, ref, 1);
+     }
+     if (rc == 0) {
+-        ofd_record_path(e->ofd, name);
+-        rc = vfs_open_node(ref->mnt, ref->node, flags, &e->ofd->fhandle);
++        P_VOID(P_PATH, ofd_record_path(e->ofd, name));
++        rc = P_EXPR(P_NODE, vfs_open_node(ref->mnt, ref->node, flags, &e->ofd->fhandle));
+     }
+     if (rc != 0) {
+         fd_free(current_proc->fds, fd);
+@@ -6938,9 +6944,9 @@ static int32_t open_install_unlocked(struct vfs_ref *ref, struct vfs_name *entry
+     e->ofd->watch_flags = OFD_WATCH_OPEN | ((e->flags & FD_FLAG_WRITE) ? OFD_WATCH_WRITE : 0u) |
+                           (e->type == FD_TYPE_DIR ? OFD_WATCH_DIR : 0u);
+     if (inotify_mount_watched(ref->mnt)) {
+-        bkl_enter();
+-        open_record_parent(e->ofd, name);
+-        inotify_desc(e->ofd, IN_OPEN);
++        P_VOID(P_LOCK, bkl_enter());
++        P_VOID(P_NOTICE, open_record_parent(e->ofd, name));
++        P_VOID(P_NOTICE, inotify_desc(e->ofd, IN_OPEN));
+         bkl_exit();
+     }
+     fd_install(current_proc->fds, fd);
+@@ -7030,21 +7036,21 @@ static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
+         unlocked_path_drop(joined, &up);
+         return CALL_LOCKED;
+     }
+-    fd = fd_alloc(current_proc->fds);
++    fd = P_EXPR(P_ALLOC, fd_alloc(current_proc->fds));
+     if (fd < 0) {
+         unlocked_path_drop(joined, &up);
+         return fd;
+     }
+-    rc = resolve_unlocked(path, &up,
++    rc = P_EXPR(P_WALK, resolve_unlocked(path, &up,
+                           VFS_WALK_LOCK | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) |
+                               (create ? VFS_WALK_CREATE : 0),
+-                          &ref, &entry);
++                          &ref, &entry));
+     if (rc != 0) {
+         fd_free(current_proc->fds, fd);
+         path_buf_put(joined);
+         return rc == VFS_CACHED_MISS || (create && rc == -ENOENT) ? CALL_LOCKED : rc;
+     }
+-    rc = open_cached_check(&ref, entry, flags, &st);
++    rc = P_EXPR(P_CHECK, open_cached_check(&ref, entry, flags, &st));
+     if (rc != 0) {
+         vfs_name_put(entry);
+         vfs_ref_release(&ref);
+@@ -7052,7 +7058,7 @@ static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
+         path_buf_put(joined);
+         return rc;
+     }
+-    rc = open_install_unlocked(&ref, entry, fd, name, flags, &st);
++    rc = P_EXPR(P_INSTALL, open_install_unlocked(&ref, entry, fd, name, flags, &st));
+     path_buf_put(joined);
+     return rc;
+ }
+@@ -7081,6 +7087,7 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
+     char *path;
+     int end = 0, big, absolute;
+     int32_t rc;
++    uint64_t begin = arch_cycles(), copied;
+ 
+     if ((flags & (O_CREAT | O_DIRECTORY | O_PATH)) == (O_CREAT | O_DIRECTORY)) {
+         return -EINVAL;
+@@ -7096,30 +7103,36 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
+     if (rc != 0) {
+         return rc;
+     }
++    copied = arch_cycles();
++    p_active = current_proc->pid == 1 && (flags & (O_ACCMODE | O_CREAT)) == 0 && path[0] == '/' &&
++        (path[1] == 'e' || path[1] == 'm');
++    if (p_active) p_time[P_COPY] += copied - begin;
+     absolute = path[0] == '/';
+     if (absolute) {
+         (void)canonicalize_named(path, &end);
+     }
+     big = !bkl_held();
+-    rc = big ? open_unlocked(dirfd, path, flags, end) : CALL_LOCKED;
++    rc = big ? P_EXPR(P_TRY, open_unlocked(dirfd, path, flags, end)) : CALL_LOCKED;
+     if (rc != CALL_LOCKED) {
+         path_buf_put(path);
++        if (p_active) p_time[P_TOTAL] += arch_cycles() - begin;
+         return rc;
+     }
+     if (big) {
+-        bkl_enter();
++        P_VOID(P_LOCK, bkl_enter());
+     }
+     rc = absolute ? 0 : join_path_at(path, VFS_PATH_MAX, dirfd, (int)k_strlen(path), &end);
+     if (rc >= 0) {
+         rc = open_named(path_name(path), flags, mode, end);
+         if (rc >= 0 && !open_is_tmpfile(flags)) {
+-            open_done(rc, path_name(path), flags);
++            P_VOID(P_NOTICE, open_done(rc, path_name(path), flags));
+         }
+     }
+     path_buf_put(path);
+     if (big) {
+         bkl_exit();
+     }
++    if (p_active) p_time[P_TOTAL] += arch_cycles() - begin;
+     return rc;
+ }
+ 
+@@ -7937,7 +7950,20 @@ long sys_close(isr_params_t *params)
+     if (!current_proc) {
+         return -ESRCH;
+     }
+-    return close_fd((int)SC_ARG(params, 0));
++    {
++        int rc = P_EXPR(P_CLOSE, close_fd((int)SC_ARG(params, 0)));
++        if (p_active && ++p_count == 11968) {
++            unsigned i;
++            klog(KLOG_INFO, "onecall", "absolute: count %u", p_count);
++            for (i = 0; i < P_N; i++) {
++                klog(KLOG_INFO, "onecall", "stage %u us %u", i, (unsigned)timer_cycles_us(p_time[i]));
++                p_time[i] = 0;
++            }
++            p_count = 0;
++        }
++        p_active = 0;
++        return rc;
++    }
+ }
+ 
+ /**
