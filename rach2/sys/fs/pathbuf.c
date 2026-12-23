@@ -400,9 +400,14 @@ void path_buf_put(char *buf)
     kfree_pages(buf, 1);
 }
 
+const char *fs_cwd(const struct fs_struct *fs)
+{
+    return fs->cwd_long ? fs->cwd_long : fs->cwd;
+}
+
 const char *proc_cwd(const struct process *p)
 {
-    return p->fs->cwd_long ? p->fs->cwd_long : p->fs->cwd;
+    return fs_cwd(p->fs);
 }
 
 void proc_cwd_read(const struct process *p, char *out)
@@ -423,6 +428,25 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
         spin_lock(&fs->lock);
         out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
         out->node = root ? fs->root_node : fs->cwd_node;
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return fs ? 0 : -ENOENT;
+}
+
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        if (out->mnt) {
+            vfs_ref_hold(out);
+            vfs_desc_open(out->mnt);
+        }
         spin_unlock(&fs->lock);
     }
     task_unlock(p, flags);
@@ -484,7 +508,7 @@ int proc_umask_of(const struct process *p)
  * point at either, and the switch is made under the `fs_struct`'s lock, so
  * that `proc_cwd_read` reads one path or the other whole.
  */
-int proc_cwd_set(struct process *p, const char *path)
+int fs_cwd_set(struct fs_struct *fs, const char *path)
 {
     uint32_t len = (uint32_t)k_strlen(path);
     char *heap = NULL, *old;
@@ -493,22 +517,27 @@ int proc_cwd_set(struct process *p, const char *path)
     if (len + 1 > VFS_PATH_MAX) {
         return -ENAMETOOLONG;
     }
-    if (len + 1 > sizeof(p->fs->cwd)) {
+    if (len + 1 > sizeof(fs->cwd)) {
         heap = kmalloc(len + 1);
         if (!heap) {
             return -ENOMEM;
         }
         k_memcpy(heap, path, len + 1);
     }
-    flags = spin_lock_irqsave(&p->fs->lock);
+    flags = spin_lock_irqsave(&fs->lock);
     if (!heap) {
-        k_memmove(p->fs->cwd, path, len + 1);
+        k_memmove(fs->cwd, path, len + 1);
     }
-    old = p->fs->cwd_long;
-    p->fs->cwd_long = heap;
-    spin_unlock_irqrestore(&p->fs->lock, flags);
+    old = fs->cwd_long;
+    fs->cwd_long = heap;
+    spin_unlock_irqrestore(&fs->lock, flags);
     kfree(old);
     return 0;
+}
+
+int proc_cwd_set(struct process *p, const char *path)
+{
+    return fs_cwd_set(p->fs, path);
 }
 
 int proc_cwd_copy(struct process *to, const struct process *from)

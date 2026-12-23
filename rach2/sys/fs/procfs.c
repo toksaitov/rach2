@@ -1270,6 +1270,8 @@ int procfs_exe_file(int pid, struct vfs_ref *out, int use_real)
     } else {
         out->mnt = mm->exe_file->vmnt;
         out->node = mm->exe_file->vnode;
+        vfs_ref_hold(out);
+        vfs_desc_open(out->mnt);
     }
     mm_put(mm);
     proc_ref_put(p);
@@ -1603,6 +1605,29 @@ int procfs_open_ns(int pid, int kind, int flags)
     return fd;
 }
 
+/** The path of the root of `p`, which the caller holds, from the root of the
+ * mount table, into the `cap` bytes at `out`: 0, -ENOENT for a process with
+ * no root any more, or the error of the mount or of the path. May sleep. */
+static int root_path_of(const process_t *p, char *out, uint32_t cap)
+{
+    struct vfs_ref root;
+    int rc = proc_dir_hold(p, 1, &root);
+
+    if (rc != 0 || !root.mnt) {
+        k_strncpy(out, "/", cap);
+        return rc;
+    }
+    rc = vfs_enter(root.mnt);
+    if (rc == 0) {
+        vfs_ns_lock(root.mnt);
+        rc = vfs_node_path(root.mnt, root.node, out, cap);
+        vfs_ns_unlock(root.mnt);
+        vfs_leave(root.mnt);
+    }
+    vfs_desc_close(root.mnt, root.node, NULL);
+    return rc;
+}
+
 /** `procfs_readlink_dir` of the process `p`, which the caller holds. */
 static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
 {
@@ -1626,14 +1651,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     if (!path) {
         return -ENOMEM;
     }
-    rc = vfs_enter(dir.mnt);
-    if (rc == 0) {
-        vfs_ref_hold(&dir);
-        vfs_ns_lock(dir.mnt);
-        rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
-        vfs_ns_unlock(dir.mnt);
-        vfs_ref_release(&dir);
-    }
+    rc = root_path_of(p, path, VFS_PATH_MAX);
     if (rc == 0) {
         exe_relative(path);
         rc = exe_put(buf, cap, 0, path);
@@ -1652,12 +1670,12 @@ int procfs_readlink_dir(int pid, int root, char *buf, int cap)
 }
 
 /** The working directory of `p` for a jump through its cwd link: 0 with its
- * mount and node in `out`, as a walk goes on from a held directory of any
- * type; the length of its path in `buf` for one with no mount; or -ENOENT
- * when `p` has none. */
+ * mount and node in `out`, held (`proc_dir_hold`), as a walk goes on from a
+ * held directory of any type; the length of its path in `buf` for one with no
+ * mount; or -ENOENT when `p` has none. */
 static int procfs_cwd_target(const process_t *p, struct vfs_ref *out, char *buf, int cap)
 {
-    if (proc_dir_of(p, 0, out) != 0) {
+    if (proc_dir_hold(p, 0, out) != 0) {
         return -ENOENT;
     }
     return out->mnt ? 0 : proc_cwd_of(p, buf, cap);
@@ -1680,10 +1698,11 @@ static int procfs_dir_target(const struct synth_dir *sd, const struct vfs_mount 
     return exe_put(buf, cap, 0, path);
 }
 
-/** Get the object of a descriptor link under the table lock: 0 with its
- * mount and node in `out`, that of a synthetic directory among them when its
- * description holds one, or 1 for a synthetic directory with none, which the
- * caller names after unlocking. */
+/** Get the object of a descriptor link under the table lock: 0 with its mount
+ * and node in `out`, that of a synthetic directory among them when its
+ * description holds one, which the caller holds before it lets the lock go, or
+ * 1 for a synthetic directory with none, which the caller names after
+ * unlocking. */
 static int procfs_fd_target(const fd_entry_t *e, struct vfs_ref *out, struct synth_dir *sd)
 {
     if (!e || !fd_entry_open(e))
@@ -1725,10 +1744,12 @@ static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs
         return -EACCES;
     }
     if (vp->kind == VNODE_PROC_ROOT) {
-        rc = proc_dir_of(p, 1, out);
+        rc = proc_dir_hold(p, 1, out);
         if (rc == 0 && !out->mnt) {
             out->mnt = vfs_root_mount();
             out->node = out->mnt->root;
+            vfs_ref_hold(out);
+            vfs_desc_open(out->mnt);
         }
         return rc;
     }
@@ -1744,6 +1765,10 @@ static int link_target_of(const process_t *p, const struct vpath *vp, struct vfs
     }
     e = vp->procfd < table->cap ? fd_table_entry(table, vp->procfd) : NULL;
     rc = procfs_fd_target(e, out, &sd);
+    if (rc == 0) {
+        vfs_ref_hold(out);
+        vfs_desc_open(out->mnt);
+    }
     fd_table_unlock(table, flags);
     if (rc == 1) {
         return procfs_dir_target(&sd, out->mnt, buf, cap);
@@ -5770,12 +5795,8 @@ static char *mount_root_path(const process_t *p)
     if (root.node == root.mnt->root) {
         k_strncpy(prefix, root.mnt->covered_path, VFS_COVERED_PATH_MAX);
         rc = 0;
-    } else if (vfs_enter(root.mnt) == 0) {
-        vfs_ref_hold(&root);
-        vfs_ns_lock(root.mnt);
-        rc = vfs_node_path(root.mnt, root.node, prefix, VFS_COVERED_PATH_MAX);
-        vfs_ns_unlock(root.mnt);
-        vfs_ref_release(&root);
+    } else {
+        rc = root_path_of(p, prefix, VFS_COVERED_PATH_MAX);
     }
     if (rc != 0 || (prefix[0] == '/' && prefix[1] == '\0')) {
         prefix[0] = '\0';

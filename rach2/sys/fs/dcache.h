@@ -83,7 +83,9 @@ struct dcache_counts {
  * Look `name` up in `dir` of `mnt`, a mount's base, as the type's `lookup`
  * does and with its results: 0 with the node held in `*node`, -ENOENT, or
  * the type's error. `dir` NULL is the mount's root. A type that does not set
- * `name_cache`, and the names "." and "..", go to the type every time.
+ * `name_cache`, and the names "." and "..", go to the type every time. A name
+ * that a removed directory does not have is not kept, since its entry would
+ * hold the directory's inode and blocks.
  */
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 
