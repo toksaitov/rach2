@@ -23,13 +23,21 @@ too; its moves must take fewer flushes of the disk than one for each ten
 (`MOVE_FLUSHES`), and every case prints the flushes its moves took.
 `places-flusher` does the same with the flusher waking every 50 ms, so that
 the moves' old names are written and their files let go while the moves go
-on. The case `runtime` sets up a runtime four times as Steam's container does
-at each start: it removes the last copy, links 120 synced files into a new one,
-makes files and a directory there and removes them, and then removes names of
-the copy, renames them out of it, or removes the file's older name first, while
-another process syncs the volume in three of the four rounds, so that the disk
-has none, some or all of the copy's names when they go; it is cut after each
-write too. The case `sizes` cuts synced files inside their block and makes them
+on. The case `closed` writes and closes files with no sync, twelve at a time,
+in a directory the disk has or in three nested new ones, renames some, or links
+them under a second name with the first removed or kept, or renames the new
+directory they are in, and then opens each again and syncs it alone, or moves
+synced files into new directories and syncs each directory alone, in every
+other twelve after 70,000 other lookups have pushed the files' nodes out of
+memory: from its sync on a file must be there with its bytes, at a cut after
+each write too. The case `runtime` sets up a runtime four times as Steam's
+container does at each start: it removes the last copy, links 120 synced files
+into a new one, makes files and a directory there and removes them, and then
+removes names of the copy, renames them out of it, or removes the file's older
+name first, while another process syncs the volume in three of the four rounds,
+so that the disk has none, some or all of the copy's names when they go; it is
+cut after each write too.
+The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
 in two processes, on a volume without `large_file`. The case `saves` syncs 300
 files and saves each three times as an editor does, written to a second name
@@ -261,6 +269,7 @@ CASES = {
     "moves": ("cut.moves=180", {}, False),
     "places": ("cut.places=600", {}, True),
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
+    "closed": ("cut.closed=192", {"mib": 16}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),

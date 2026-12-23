@@ -67,6 +67,16 @@
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
+/* `closed`: the files of a batch; the empty files made between a batch's
+ * directories and its files, whose inodes fill a table block; those of the
+ * one batch with more files than ext2 keeps the lists of, 512; and the names
+ * looked up in vain to push every other name out of the kernel's name cache,
+ * whose limit is 65536. */
+#define CLOSED_BATCH 12
+#define CLOSED_PADS  16
+#define CLOSED_MANY  600
+#define CLOSED_NAMES 70000
+
 #define FS_IOC_GETVERSION _IOR('v', 1, long)
 
 char cmdline[4096];
@@ -778,6 +788,153 @@ static void places(long n)
     say("ext2cut: placed\n");
 }
 
+/** Look up CLOSED_NAMES names that are not there, so that the names of the
+ * files made before leave the name cache, and their nodes leave memory. */
+static void forget_names(void)
+{
+    char path[64];
+    struct stat st;
+    long i;
+
+    for (i = 0; i < CLOSED_NAMES; i++) {
+        snprintf(path, sizeof(path), VOLUME "/keep/none.%ld", i);
+        require(stat(path, &st) != 0 && errno == ENOENT, path);
+    }
+}
+
+/** The way of file `i` of `closed` (`close_file`), 0 to 7: one for all files
+ * of two batches, since a rename or an unlink may write to the disk what the
+ * files of another way wait for. */
+static int closed_way(long i)
+{
+    return (int)(i / CLOSED_BATCH / 2 % 8);
+}
+
+/** Make the empty file `path`. */
+static void make_empty(const char *path)
+{
+    int fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+
+    require(fd >= 0 && close(fd) == 0, path);
+}
+
+/** Make the new directories of file `i` of `closed`, for the ways that have
+ * some (`close_file`), below one the disk has, `at`, of its place in the
+ * batch, so that no other file's sync writes their names. The first's name
+ * goes into `dir` of `room` bytes. */
+static void close_dirs(long i, char *dir, size_t room)
+{
+    int way = closed_way(i);
+
+    snprintf(dir, room, VOLUME "/closed/at.%ld/new.%ld", i % CLOSED_BATCH, i);
+    if (way == 1 || way >= 4)
+        make_new(dir, way != 5);
+}
+
+/**
+ * Write and close file `i` of `closed` and give it the name it is synced
+ * under, into `path` of `room` bytes, with no sync. By way (`closed_way`)
+ * the file is made in a directory the disk has (0) or in the last of three
+ * new ones below `dir` (1); renamed into another directory the disk has (2);
+ * given a name there by `link`, its first removed (3); given one in the last
+ * of three new directories, its first kept (4); made in a new directory that
+ * is then renamed into another (5); and synced, then renamed into the last of
+ * three new directories, or made there empty, for the caller to sync that
+ * directory alone (6, 7).
+ */
+static void close_file(long i, const char *dir, char *path, size_t room)
+{
+    char first[64], to[64];
+    int way = closed_way(i);
+
+    snprintf(first, sizeof(first), VOLUME "/closed/old/f.%ld", i);
+    snprintf(to, sizeof(to), VOLUME "/closed/to/d.%ld", i);
+    if (way == 0)
+        snprintf(path, room, "%s", first);
+    else if (way == 1 || way == 4 || way == 6)
+        snprintf(path, room, "%s/a/b/f", dir);
+    else if (way == 7)
+        snprintf(path, room, "%s/a/b/e", dir);
+    else if (way == 5)
+        snprintf(path, room, "%s/f", dir);
+    else
+        snprintf(path, room, VOLUME "/closed/to/f.%ld", i);
+    if (way == 7) {
+        make_empty(path);
+        return;
+    }
+    put(way == 1 || way == 5 ? path : first, 'c', 0, i, way == 6);
+    if (way == 6) {
+        note_synced(first);
+        move(first, path);
+    }
+    if (way == 2 || way == 6)
+        require(rename(first, path) == 0, path);
+    if (way == 3 || way == 4)
+        require(link(first, path) == 0, path);
+    if (way == 3)
+        require(unlink(first) == 0, first);
+    if (way == 5) {
+        dir_move(dir, to);
+        require(rename(dir, to) == 0, to);
+        snprintf(path, room, "%s/f", to);
+    }
+}
+
+/**
+ * Write and close `n` files, CLOSED_BATCH at a time (`close_file`), then open
+ * each of the batch again and sync it alone, by fsync and by fdatasync in
+ * turn, the last first, or by an fsync of its directory alone when the file
+ * was synced before it moved there or is empty. In every other batch the nodes
+ * of the files have left memory before the first sync (`forget_names`), in one
+ * of them after more than ext2 keeps the lists of. The console names each file
+ * once its sync has returned: from then on it must be there with its bytes.
+ */
+static void closed(long n)
+{
+    static char path[CLOSED_BATCH][96], dir[CLOSED_BATCH][64];
+    char pad[64];
+    long i, k, pads;
+    int fd;
+
+    require(mkdir(VOLUME "/closed", 0755) == 0 && mkdir(VOLUME "/closed/old", 0755) == 0 &&
+                mkdir(VOLUME "/closed/to", 0755) == 0,
+            "mkdir");
+    for (k = 0; k < CLOSED_BATCH; k++) {
+        snprintf(pad, sizeof(pad), VOLUME "/closed/at.%ld", k);
+        require(mkdir(pad, 0755) == 0, pad);
+    }
+    sync();
+    for (i = 0; i + CLOSED_BATCH <= n; i += CLOSED_BATCH) {
+        for (k = 0; k < CLOSED_BATCH; k++)
+            close_dirs(i + k, dir[k], sizeof(dir[k]));
+        pads = i / CLOSED_BATCH == 3 ? CLOSED_MANY : CLOSED_PADS;
+        for (k = 0; k < pads; k++) {
+            snprintf(pad, sizeof(pad), VOLUME "/closed/pad.%ld.%ld", i, k);
+            make_empty(pad);
+        }
+        for (k = 0; k < CLOSED_BATCH; k++)
+            close_file(i + k, dir[k], path[k], sizeof(path[k]));
+        if (i / CLOSED_BATCH % 2 == 1)
+            forget_names();
+        for (k = CLOSED_BATCH - 1; k >= 0; k--) {
+            if (closed_way(i) >= 6) {
+                snprintf(pad, sizeof(pad), "%s/a/b", dir[k]);
+                sync_dir(pad);
+                if (closed_way(i) == 6)
+                    note_synced(path[k]);
+                else
+                    say("ext2cut: synced f %s 0 %08lx\n", path[k], 0UL);
+                continue;
+            }
+            fd = open(path[k], O_RDONLY);
+            require(fd >= 0 && (k % 2 ? fsync(fd) : fdatasync(fd)) == 0 && close(fd) == 0, path[k]);
+            note_synced(path[k]);
+        }
+    }
+    say("ext2cut: closed\n");
+}
+
 /** What the process of `runtime` that syncs is asked: 's' a sync, 'w' one that
  * it answers. */
 static int ask[2], answer[2];
@@ -1192,6 +1349,7 @@ static void large(void)
  * Run on the mounted volume the load of files that the kernel's arguments
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
+ * `cut.closed=` it is `closed` of that many files; with
  * `cut.runtime=` it is `runtime` of that many rounds; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
@@ -1209,6 +1367,7 @@ static void file_load(long n, long rounds, long every, long per)
     long saved = opt("cut.saves=", 0);
     long copied = opt("cut.copy=", 0);
     long set_up = opt("cut.runtime=", 0);
+    long shut = opt("cut.closed=", 0);
     pid_t mix = -1;
     long r;
 
@@ -1225,6 +1384,8 @@ static void file_load(long n, long rounds, long every, long per)
         moves(moved);
     if (opt("cut.places=", 0) > 0)
         places(moved);
+    if (shut > 0)
+        closed(shut);
     if (set_up > 0)
         runtime(set_up);
     if (sized > 0) {
@@ -1236,7 +1397,7 @@ static void file_load(long n, long rounds, long every, long per)
         saves(saved);
     if (copied > 0)
         copies(copied);
-    moved += sized + saved + copied + set_up;
+    moved += sized + saved + copied + set_up + shut;
     for (r = 0; moved == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);

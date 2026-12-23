@@ -158,6 +158,12 @@ COPY = re.compile(r"/save/copy\.(\d)")
 COPY_DIRS = r"/save/d\.\d+(/e)?"
 
 
+# The directories and the files of load.c's `closed`, each file by its number.
+CLOSED_DIRS = r"/closed(/old|/to(/d\.\d+)?|/at\.\d+(/new\.\d+(/a(/b)?)?)?)?"
+CLOSED = re.compile(r"/closed/(?:(?:old|to)/f\.(\d+)|to/d\.(\d+)/f|"
+                    r"at\.\d+/new\.(\d+)(?:/a/b)?/f)")
+
+
 def moved_from(i):
     """The path of the synced file of thing `i` of load.c's `moves` before
     its move."""
@@ -518,7 +524,8 @@ class Reader:
         if m:
             whole = pattern("p", 0, int(m.group(2)))
             return [whole, whole[:-1]]
-        if re.fullmatch(r"/size/between\.\d+|/save/pad\.\d+", path):
+        if re.fullmatch(r"/size/between\.\d+|/save/pad\.\d+|/closed/pad\.\d+\.\d+|"
+                        r"/closed/at\.\d+/new\.\d+/a/b/e", path):
             return b""
         m = COPY.fullmatch(path)
         if m:
@@ -542,6 +549,9 @@ class Reader:
         m = re.fullmatch(r"/stage/(\d+)|/place/(\d+)/(\d+)", path)
         if m and (m.group(1) or int(m.group(3)) % PLACES == int(m.group(2))):
             return pattern("u", 0, int(m.group(1) or m.group(3)))
+        m = CLOSED.fullmatch(path)
+        if m:
+            return pattern("c", 0, int(m.group(1) or m.group(2) or m.group(3)))
         m = RUNTIME.fullmatch(path)
         if m:
             r, i = m.group(1) or m.group(3), int(m.group(2) or m.group(4))
@@ -628,7 +638,8 @@ class Reader:
                 continue
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
-                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS, p):
+                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS + "|" +
+                                    CLOSED_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
