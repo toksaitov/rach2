@@ -21,7 +21,7 @@ int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, uint64_t
 /* Bracket an unlink, rmdir or rename, from the name cache's first forget to
  * the records' update, with the walk sequence (`vfs_seq_begin`), so that a
  * record captured without the big lock across it is refused
- * (`vfs_name_capture_at`). Under the big lock; may nest. */
+ * (`vfs_name_capture_at`). Any context but an interrupt handler; may nest. */
 void vfs_name_change_begin(void);
 void vfs_name_change_end(void);
 /** Admit an unlink, rmdir or rename before it takes its inode locks. On a
