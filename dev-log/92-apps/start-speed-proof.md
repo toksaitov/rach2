@@ -62,3 +62,5 @@ The repair is in `rmdir` and in a rename of a directory over an emptied one, on 
 | Power cut `ops-moves`, seed 6315 | 08:36 | 9892 cuts on x86-64 and 9833 on i686, no synced file lost |
 | Named cases of the file systems, plain | 08:37 | 35 of 35 on each architecture |
 | Power cut `ops-pressure`, seed 6315 | 08:42 | 13,103 cuts on x86-64 and 13,256 on i686, no synced file lost |
+| Power cuts `ops`, `ops-moves`, `ops-root`, `ops-pressure`, `ops-deep`, `moves`, `names`, `places` and `saves`, seed 6315, both architectures | 08:47 | 185,283 cuts in 18 runs, no synced file lost |
+| The same `ops-deep` on d37cbf3af, without the repair, x86-64 | 08:48 | fails as it must: at least 3 of 9801 cuts lose a synced file, the first at entry 3381 |
