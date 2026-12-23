@@ -2003,7 +2003,7 @@ static void walk_name_add(struct walk_name *wn, const char *c, uint32_t clen)
  * takes the rest of a path used up, to the record `wn`. */
 static void walk_name_text(struct walk_name *wn, const char *p, const char *end)
 {
-    while (p < end) {
+    while (wn->len >= 0 && p < end) {
         const char *c = p;
 
         while (p < end && *p != '/') {
@@ -2956,6 +2956,7 @@ struct walk {
     int plain;          /* `walk_plain` may take steps for it */
     int cwd;            /* its relative path starts at the working directory */
     int cached;         /* it never takes the big lock (`vfs_resolve_cached`) */
+    int no_page;        /* its path is known to be no page (`path_buf_start`) */
     int *kept_big;      /* 1 there when its answer leaves the big lock with the
                          * caller (`vfs_resolve_attrs`), or NULL */
     int flags;          /* VFS_WALK_ flags, WALK_UNMOUNT and WALK_SYNTH */
@@ -3234,41 +3235,45 @@ static void walk_root_of(const struct walk *w, struct vfs_ref *root)
     }
 }
 
-/**
- * Step from the caller's root, when that is the KRFFS boot root, on which only
- * a walk under the big lock stands, into the mount that the first name of an
- * absolute path enters (`cached_hop`). 0 with the walk moved there; WALK_OTHER
- * for a name that no mount takes, for a parent walk's leaf, for a walk with
- * rules, which judge each step, and for a caller that holds the big lock
- * anyway; or WALK_AGAIN. May sleep.
- */
-static int walk_hop(struct walk *w)
+/** Whether `walk_hop` may take the next name of the walk, on the caller's root
+ * `root`, found in its RCU read section: that is the KRFFS boot root, on which
+ * only a walk under the big lock stands, and the walk has no rules, which judge
+ * each step, is not at a parent walk's leaf, and is not made by a caller that
+ * holds the big lock anyway. */
+static int walk_hops(const struct walk *w, const struct vfs_ref *root)
 {
     const char *p = w->p;
-    struct vfs_ref root, next;
-    int rc;
+
+    if (!cached_hop_root(root->mnt, root->node) || w->rules.scope || w->rules.replay) {
+        return 0;
+    }
+    while (*p == '/') {
+        p++;
+    }
+    return !(w->last && p >= w->last) && !bkl_held();
+}
+
+/**
+ * Step from the KRFFS boot root into the mount that the first name of an
+ * absolute path enters (`cached_hop`). `root`, the caller's root mount, which
+ * `walk_hops` allowed, is entered, and is left here. 0 with the walk moved
+ * there; WALK_OTHER for a name that no mount takes; or WALK_AGAIN. May sleep.
+ */
+static int walk_hop(struct walk *w, struct vfs_mount *root)
+{
+    const char *p = w->p;
+    struct vfs_ref next;
+    int rc = walk_take_holds(w, NULL, 0); /* `walk_seen_still` is asked at the end */
 
     while (*p == '/') {
         p++;
     }
-    if (bkl_held() || (w->last && p >= w->last) || w->rules.scope || w->rules.replay) {
-        return WALK_OTHER;
+    if (rc == 0) {
+        rc = cached_hop(root, &p, &next) == 0 ? 0 : WALK_OTHER;
     }
-    rc = walk_take_holds(w, NULL, 0); /* the mount's check is below */
+    vfs_leave(root);
     if (rc != 0) {
         return rc;
-    }
-    rcu_read_lock();
-    walk_root(&root);
-    rc = walk_seen_places_still(w->seen) && vfs_enter(root.mnt) == 0 ? 0 : WALK_AGAIN;
-    rcu_read_unlock();
-    if (rc != 0) {
-        return rc;
-    }
-    rc = cached_hop(root.mnt, &p, &next);
-    vfs_leave(root.mnt);
-    if (rc != 0) {
-        return WALK_OTHER;
     }
     walk_dots_drop(w);
     walk_drop(w, &w->cur);
@@ -3302,14 +3307,18 @@ static int walk_to_root(struct walk *w)
         } else if (cached_stands(&root)) {
             rc = w->mode == WALK_READS || walk_grab(&root) ? 0 : WALK_AGAIN;
         }
-        hop = rc == WALK_OTHER && cached_hop_root(root.mnt, root.node);
+        hop = rc == WALK_OTHER && walk_hops(w, &root);
+        if (hop && vfs_enter(root.mnt) != 0) {
+            hop = 0;
+            rc = WALK_AGAIN;
+        }
         rcu_read_unlock();
         if (rc == 0) {
             walk_dots_drop(w);
             walk_drop(w, &w->cur);
             w->cur = root;
         } else if (hop) {
-            rc = walk_hop(w);
+            rc = walk_hop(w, root.mnt);
         }
         if (rc != WALK_OTHER) {
             return rc;
@@ -4401,7 +4410,7 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
         }
     } else {
         rcu_read_lock();
-        if (!*start && !w->cached) { /* `resolve_once` has asked */
+        if (!*start && !w->no_page) {
             (void)path_buf_start(path, held, &path);
         }
     }
@@ -4576,6 +4585,7 @@ static int resolve_path(const struct vfs_ref *start, const char *path, int flags
     w.seen = &seen;
     w.cwd = 0;
     w.cached = 0;
+    w.no_page = 0;
     w.kept_big = NULL;
     w.flags = flags;
     w.real = (flags & VFS_WALK_REAL_IDS) != 0;
@@ -4682,6 +4692,7 @@ static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, 
     record.dir = NULL;
     w->flags = flags;
     w->cwd = !start && path[0] != '/';
+    w->no_page = 1;
     w->real = (flags & VFS_WALK_REAL_IDS) != 0;
     w->leaf = NULL;
     w->leafcap = 0;
