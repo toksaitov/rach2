@@ -737,6 +737,79 @@ static void async_rename_newdir_row(void)
 }
 
 /**
+ * On a mount that writes back, the one file of a directory, synced, moved to
+ * another directory, and the first then removed (`over` 0) or replaced by the
+ * rename of an empty one. The move leaves the old name's removal in the cache
+ * after the new name (`dir_remove_kept`), so the root's block without the
+ * emptied directory must reach the device after the new name with a flush
+ * between (`emptied_order`), or a loss of power leaves the file no path.
+ */
+static void async_emptied_row(int over)
+{
+    static unsigned char data[4096];
+    uint64_t root = 0, to = 0;
+    void *f = 0, *from = 0, *d = 0;
+    int i, rc, err, added = -1, gone = -1, flushed = 0;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    memset(data, 0x4f, sizeof(data));
+    if (OPS->mkdir(&mnt, mnt.root, "from", 0755) == 0 &&
+        OPS->mkdir(&mnt, mnt.root, "to", 0755) == 0 &&
+        OPS->mkdir(&mnt, mnt.root, "next", 0755) == 0) {
+        from = walk("/from", &err);
+        d = walk("/to", &err);
+    }
+    f = from && d ? make_file(from, "moved", &rc) : 0;
+    check(f && write_at(f, data, sizeof(data), 0) == 0 && OPS->sync(&mnt) == 0,
+          "three directories made, a file written in the first and the volume synced");
+    (void)debugfs_numbers("stat /", "(0):", &root, 1);
+    (void)debugfs_numbers("stat /to", "(0):", &to, 1);
+    wlog_reset();
+    wlog_capture = 1;
+    rc = f && root != 0 && to != 0 ? OPS->rename(&mnt, from, "moved", d, "moved") : -1;
+    if (rc == 0) {
+        rc = over ? OPS->rename(&mnt, mnt.root, "next", mnt.root, "from")
+                  : OPS->rmdir(&mnt, mnt.root, "from");
+    }
+    check(rc == 0 && OPS->sync(&mnt) == 0,
+          over ? "the file moved to the second, the third renamed over the first and a sync"
+               : "the file moved to the second, the first removed and a sync");
+    for (i = 0; i < wlog_n; i++) {
+        const unsigned char *r = async_write_block(i, root);
+        const unsigned char *n = async_write_block(i, to);
+
+        added = added < 0 && n && async_block_names(n, "moved") ? i : added;
+        gone = gone < 0 && r && !async_block_names(r, "from") ? i : gone;
+    }
+    for (i = 0; i < flush_n; i++) {
+        flushed = flushed || (added < flush_log[i] && flush_log[i] <= gone);
+    }
+    if (added < 0 || gone < 0 || !flushed) {
+        printf("  the new name at write %d, the root's block without the emptied directory at %d, "
+               "%d flushes\n",
+               added, gone, flush_n);
+    }
+    check(added >= 0 && gone > added && flushed && !wlog_overflow,
+          "the emptied directory's name leaves the device after the file's new name is there, with "
+          "a flush between");
+    wlog_capture = 0;
+    wlog_reset();
+    if (f) {
+        OPS->put(&mnt, f);
+    }
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    if (from) {
+        OPS->put(&mnt, from);
+    }
+    flush_row_end();
+}
+
+/**
  * On a mount that writes back, two synced files of one directory block and
  * one table block removed one after the other, with a flush of the disk
  * between, as another process's fsync makes: each removal writes the
@@ -821,6 +894,8 @@ static void async_flush_rows(void)
     async_late_stop_row();
     async_rename_newdir_row();
     async_unlink_pair_row();
+    async_emptied_row(0);
+    async_emptied_row(1);
 }
 
 /**
