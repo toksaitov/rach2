@@ -6376,7 +6376,7 @@ static int zap_lock(struct mm *mm, int *taken)
     mm_get(mm);
     mmap_write_lock(mm);
     mmap_unlock(mm);
-    mm_put(mm);
+    mm_put_async(mm);
     return -1;
 }
 
@@ -6524,7 +6524,7 @@ static void walk_where(int (*match)(const struct vma *r, void *arg, uintptr_t *l
     bkl_assert_held();
 again:
     zap_walks = SPACE_MARK_NEXT(zap_walks);
-    space_walk_begin(&w, offsetof(struct mm, zap_walk), zap_walks);
+    space_walk_begin(&w, offsetof(struct mm, zap_walk), zap_walks, mm_put_async);
     while ((mm = space_walk_next(&w)) != NULL) {
         held = zap_lock(mm, &taken);
         if (held < 0) {
@@ -7496,7 +7496,7 @@ static uint32_t huge_shrink_underused(uint32_t want)
         return 0;
     }
     pass = SPACE_MARK_NEXT(pass);
-    space_walk_begin(&w, offsetof(struct mm, thp_shrink), pass);
+    space_walk_begin(&w, offsetof(struct mm, thp_shrink), pass, mm_put_async);
     while (freed < want && (mm = space_walk_next(&w)) != NULL) {
         if (mmap_held(mm, 0) || !mmap_write_trylock(mm)) {
             continue;

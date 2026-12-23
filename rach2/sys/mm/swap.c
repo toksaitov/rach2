@@ -1547,7 +1547,7 @@ int swap_area_drain(int index)
         }
         pass++;
         _drain_mark = SPACE_MARK_NEXT(_drain_mark);
-        space_walk_begin(&w, offsetof(struct mm, swap_pass), _drain_mark);
+        space_walk_begin(&w, offsetof(struct mm, swap_pass), _drain_mark, mm_put);
         while (rc == 0 && (mm = space_walk_next(&w)) != NULL) {
             rc = paging_swap_unuse(mm, index);
         }

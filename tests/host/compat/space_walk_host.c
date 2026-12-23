@@ -5,12 +5,14 @@
 #include "proc/process.h"
 
 /** Begin a walk that marks what it gives with `mark` at `member`. */
-void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark)
+void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark,
+                      void (*put)(struct mm *mm))
 {
     w->at = NULL;
     w->mm = NULL;
     w->member = member;
     w->mark = mark;
+    w->put = put;
 }
 
 /** The next space that has a directory and lacks the walk's mark, or NULL. */
@@ -36,4 +38,10 @@ void space_walk_end(struct space_walk *w)
 {
     w->at = NULL;
     w->mm = NULL;
+}
+
+/** Drop a count by the test's own `mm_put`: no lock is in its way. */
+void mm_put_async(struct mm *mm)
+{
+    mm_put(mm);
 }
