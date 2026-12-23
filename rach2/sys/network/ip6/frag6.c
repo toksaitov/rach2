@@ -487,6 +487,7 @@ static void frag6_expire(void)
         }
         frag6_free(q);
     }
+    ip_loop_drain();
 }
 
 void ip6_frag_ns_gone(const struct netns *ns)

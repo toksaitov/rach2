@@ -330,6 +330,7 @@ static void ip_frag_expire(void)
         }
         ip_frag_free(q);
     }
+    ip_loop_drain();
 }
 
 void ip_frag_ns_gone(const struct netns *ns)

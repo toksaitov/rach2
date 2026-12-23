@@ -382,7 +382,9 @@ int ip_loop_put_frame(struct netdev *to, const uint8_t *frame, uint32_t len);
 void ip_loop_dev_gone(const struct netdev *nd);
 
 /** `ip_loop_drain_from` for the tick, which calls it once a tick from the
- * timer interrupt. */
+ * timer interrupt, and for the work of a timer of the network's, which calls
+ * it last, as Linux's softirq receives what its timers sent: the thread the
+ * timer interrupted may sleep before it returns to user mode. */
 void ip_loop_drain(void);
 
 /* Who drains the loopback: the tick, the idle wait, or the return to user

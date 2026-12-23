@@ -44,10 +44,11 @@ void bkl_timer_tick(struct bkl_timer *t, uint64_t tick);
 
 /** Have the work of `t` run once the low half of the tick count is `due`,
  * within 2^31 ticks of now, unless it is to run sooner already, as Linux's
- * timer_reduce: at the next tick at the earliest, and at most a tick late. So
- * whoever gives one of many things a deadline names that one alone, and the
- * work names the deadlines that are left. The caller holds the big lock with
- * interrupts off, and starts this timer in no other way. */
+ * timer_reduce: at the next tick at the earliest, and at most an eighth of a
+ * tick late where the lock is free. So whoever gives one of many things a
+ * deadline names that one alone, and the work names the deadlines that are
+ * left. The caller holds the big lock with interrupts off, and starts this
+ * timer in no other way. */
 void bkl_timer_by(struct bkl_timer *t, uint32_t due);
 
 /** Stop `t`. Its work may still run once when it has begun, or waits for the
