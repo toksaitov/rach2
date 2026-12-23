@@ -118,6 +118,17 @@
  * at each call while the peer ends, runs another program and is reaped, 90
  * times, and while its own listener listens again 2000 times.
  *
+ * With SO_PASSPIDFD a message received on an AF_UNIX socket of each type
+ * comes with SCM_PIDFD, after its credentials: a new close-on-exec pidfd of
+ * its sender, also of one that has ended or been reaped. A stream read does
+ * not join the bytes of two processes. A byte sent before the accept has one
+ * for a socket that asks only then, an accepted socket has its listener's
+ * option, and a message queued on a pair before either end asked has none.
+ * SCM_CREDENTIALS in which root names a child give a pidfd of the child, and
+ * are ESRCH once it is reaped. With no room for it MSG_CTRUNC is set and no
+ * descriptor left, with no descriptor free its number is -EMFILE, and a
+ * socket of the network refuses the option with EOPNOTSUPP.
+ *
  * Touching 64 new pages raises getrusage's ru_minflt by at least 64; a
  * mapping of 64 pages made with MAP_POPULATE raises it by at least 64 in the
  * mmap call and by fewer than 64 when they are then written. A child that
@@ -142,9 +153,11 @@
  * `last-pid-read`, `last-pid-cap`, `fork-eagain`, `fdinfo-live`,
  * `fdinfo-zombie`, `fdinfo-reaped`, `fdinfo-inherited`, `fdinfo-mounted`,
  * `fdinfo-outside`, `peer-pair`, `peer-connect`, `peer-ended`, `peer-exec`,
- * `peer-errors`, `peer-namespace` and `peer-race`. The first failure
- * fails its assertion and leaves the rest not run. The program runs as
- * root, which the writes of ns_last_pid and pid_max need.
+ * `peer-errors`, `peer-namespace`, `peer-race`, `message-pidfd`,
+ * `message-senders`, `message-accept`, `message-given` and
+ * `message-errors`. The first failure fails its assertion and leaves the
+ * rest not run. The program runs as root, which the writes of ns_last_pid
+ * and pid_max need.
  */
 
 #define _GNU_SOURCE
@@ -190,6 +203,12 @@
 
 #ifndef SO_PEERPIDFD
 #define SO_PEERPIDFD 77
+#endif
+#ifndef SO_PASSPIDFD
+#define SO_PASSPIDFD 76
+#endif
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 4
 #endif
 
 #define CLONE_PIDFD_FLAG    0x00001000ull
@@ -2365,6 +2384,353 @@ static int peer_race(int proc, int l)
     return peer_asked(&p) && ok && peer_is(proc, l, getpid());
 }
 
+/* What a receive of a message gave besides its bytes. */
+struct message_got {
+    ssize_t n; /* recvmsg's return */
+    int flags; /* its msg_flags */
+    int fd;    /* SCM_PIDFD's number, or -1 with none */
+    pid_t pid; /* the pid of SCM_CREDENTIALS, or -1 with none */
+    int count; /* the control messages, the pidfd the last of them */
+};
+
+/** Receive up to `len` bytes of `s` with `flags` and `room` bytes of
+ * control buffer into `*g`. */
+static void message_take(int s, size_t len, int flags, size_t room, struct message_got *g)
+{
+    union {
+        struct cmsghdr align;
+        char bytes[128];
+    } ctl;
+    char data[8];
+    struct iovec v;
+    struct msghdr m;
+    struct cmsghdr *c;
+
+    memset(&ctl, 0, sizeof(ctl));
+    memset(&m, 0, sizeof(m));
+    v.iov_base = data;
+    v.iov_len = len;
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = room ? ctl.bytes : NULL;
+    m.msg_controllen = (socklen_t)room;
+    g->fd = -1;
+    g->pid = -1;
+    g->count = 0;
+    g->n = recvmsg(s, &m, flags);
+    g->flags = m.msg_flags;
+    for (c = g->n >= 0 ? CMSG_FIRSTHDR(&m) : NULL; c != NULL; c = CMSG_NXTHDR(&m, c)) {
+        struct ucred cr;
+
+        g->count++;
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
+            memcpy(&cr, CMSG_DATA(c), sizeof(cr));
+            g->pid = cr.pid;
+        } else if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_PIDFD &&
+                   c->cmsg_len == CMSG_LEN(sizeof(int)) && CMSG_NXTHDR(&m, c) == NULL) {
+            memcpy(&g->fd, CMSG_DATA(c), sizeof(int));
+        }
+    }
+}
+
+/** Set the option `name` of `s` to `on`: whether it reads back so. */
+static int message_option(int s, int name, int on)
+{
+    int v = -1;
+    socklen_t len = sizeof(v);
+
+    return setsockopt(s, SOL_SOCKET, name, &on, sizeof(on)) == 0 &&
+           getsockopt(s, SOL_SOCKET, name, &v, &len) == 0 && v == on;
+}
+
+/** Whether the next byte of `s`, received with `flags`, comes with the
+ * credentials of `sender` and after them a close-on-exec pidfd whose fdinfo
+ * names `pid`. */
+static int message_from(int proc, int s, int flags, pid_t sender, pid_t pid)
+{
+    struct message_got g;
+    char nums[16];
+    int ok;
+
+    message_take(s, 1, flags, 128, &g);
+    snprintf(nums, sizeof(nums), "%d", (int)pid);
+    ok = g.n == 1 && !(g.flags & MSG_CTRUNC) && g.count == 2 && g.pid == sender && g.fd >= 0 &&
+         fcntl(g.fd, F_GETFD) == FD_CLOEXEC && fdinfo_has(proc, g.fd, (int)pid, nums) &&
+         polls(g.fd, POLLIN | POLLHUP, 0) == (pid == -1);
+    if (g.fd >= 0) {
+        close(g.fd);
+    }
+    return ok;
+}
+
+/** On a pair of each type, the messages of a child name it while it runs,
+ * peeked at and received, while it is a zombie, and by -1 once reaped. */
+static int message_ends(int proc)
+{
+    static const int types[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    unsigned i;
+    int ok = 1;
+
+    for (i = 0; i < 3 && ok; i++) {
+        int sv[2], gate[2];
+        siginfo_t si;
+        pid_t pid;
+        char c;
+
+        if (socketpair(AF_UNIX, types[i], 0, sv) != 0 || pipe(gate) != 0 ||
+            !message_option(sv[1], SO_PASSPIDFD, 1) || !message_option(sv[1], SO_PASSCRED, 1)) {
+            return 0;
+        }
+        pid = fork();
+        if (pid == 0) {
+            close(gate[1]);
+            _exit(send(sv[0], "1", 1, 0) == 1 && send(sv[0], "2", 1, 0) == 1 &&
+                          send(sv[0], "3", 1, 0) == 1 && read(gate[0], &c, 1) == 0
+                      ? 0
+                      : 1);
+        }
+        ok = pid > 0 && message_from(proc, sv[1], MSG_PEEK, pid, pid) &&
+             message_from(proc, sv[1], 0, pid, pid);
+        close(gate[1]);
+        ok = ok && waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0 &&
+             message_from(proc, sv[1], 0, pid, pid);
+        ok = waitpid(pid, NULL, 0) == pid && ok && message_from(proc, sv[1], 0, pid, -1);
+        close(gate[0]);
+        close(sv[0]);
+        close(sv[1]);
+    }
+    return ok;
+}
+
+/** With SO_PASSPIDFD alone, a stream read does not join the bytes of two
+ * processes, and joins those of one. */
+static int message_senders(int proc)
+{
+    struct message_got g;
+    int sv[2], ok;
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0 || !message_option(sv[1], SO_PASSPIDFD, 1)) {
+        return 0;
+    }
+    pid = fork();
+    if (pid == 0) {
+        _exit(send(sv[0], "a", 1, 0) == 1 && send(sv[0], "b", 1, 0) == 1 ? 0 : 1);
+    }
+    ok = pid > 0 && waitpid(pid, NULL, 0) == pid && send(sv[0], "c", 1, 0) == 1;
+    message_take(sv[1], 8, 0, 128, &g);
+    ok = ok && g.n == 2 && g.count == 1 && g.fd >= 0 && fdinfo_has(proc, g.fd, -1, "-1");
+    close(g.fd);
+    message_take(sv[1], 8, 0, 128, &g);
+    ok = ok && g.n == 1 && g.fd >= 0 && polls(g.fd, POLLIN, 0) == 0;
+    close(g.fd);
+    close(sv[0]);
+    close(sv[1]);
+    return ok;
+}
+
+/** A child that connects to the rows' listener, sends a byte, says so on
+ * the pipe `said` and waits for the end of the connection: its pid, once it
+ * has said so, or -1. */
+static pid_t message_early(void)
+{
+    struct sockaddr_un a;
+    socklen_t len = peer_addr(&a);
+    int said[2], s;
+    pid_t pid;
+    char c;
+
+    if (pipe(said) != 0) {
+        return -1;
+    }
+    pid = fork();
+    if (pid == 0) {
+        close(said[0]);
+        s = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, len) != 0 || send(s, "q", 1, 0) != 1 ||
+            write(said[1], "q", 1) != 1) {
+            _exit(1);
+        }
+        _exit(read(s, &c, 1) == 0 ? 0 : 1);
+    }
+    close(said[1]);
+    if (pid > 0 && read(said[0], &c, 1) != 1) {
+        pid = -1;
+    }
+    close(said[0]);
+    return pid;
+}
+
+/** A byte sent before the accept comes with a pidfd when the accepted
+ * socket asks for one only then; an accepted socket has the option its
+ * listener had; and a message queued on a pair before either end asked
+ * comes with none. */
+static int message_accept(int proc, int l)
+{
+    struct message_got g;
+    int on, sv[2], conn, v = -1, ok = 1;
+    socklen_t len = sizeof(v);
+
+    for (on = 0; on < 2 && ok; on++) {
+        pid_t pid;
+
+        ok = message_option(l, SO_PASSPIDFD, on);
+        pid = message_early();
+        conn = pid > 0 ? accept4(l, NULL, NULL, SOCK_CLOEXEC) : -1;
+        ok = ok && conn >= 0 && getsockopt(conn, SOL_SOCKET, SO_PASSPIDFD, &v, &len) == 0 &&
+             v == on && message_option(conn, SO_PASSPIDFD, 1) &&
+             message_option(conn, SO_PASSCRED, 1) && message_from(proc, conn, 0, pid, pid);
+        close(conn);
+        ok = pid > 0 && waitpid(pid, NULL, 0) == pid && ok;
+    }
+    if (!ok || !message_option(l, SO_PASSPIDFD, 0) || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+        return 0;
+    }
+    ok = send(sv[0], "o", 1, 0) == 1 && message_option(sv[1], SO_PASSPIDFD, 1);
+    message_take(sv[1], 1, 0, 128, &g);
+    ok = ok && g.n == 1 && g.count == 0 && !(g.flags & MSG_CTRUNC);
+    close(sv[0]);
+    close(sv[1]);
+    return ok;
+}
+
+/** sendmsg(2) of one byte on `s` with SCM_CREDENTIALS that name `pid`. */
+static ssize_t message_give(int s, pid_t pid)
+{
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(struct ucred))];
+    } ctl;
+    char data = 'g';
+    struct iovec v;
+    struct msghdr m;
+    struct cmsghdr *c;
+    struct ucred cr;
+
+    memset(&ctl, 0, sizeof(ctl));
+    memset(&m, 0, sizeof(m));
+    v.iov_base = &data;
+    v.iov_len = 1;
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl.bytes;
+    m.msg_controllen = sizeof(ctl.bytes);
+    c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_CREDENTIALS;
+    c->cmsg_len = CMSG_LEN(sizeof(cr));
+    cr.pid = pid;
+    cr.uid = getuid();
+    cr.gid = getgid();
+    memcpy(CMSG_DATA(c), &cr, sizeof(cr));
+    return sendmsg(s, &m, 0);
+}
+
+/** A privileged sender that gives a child's pid as its own has the receiver
+ * get a pidfd of the child, which kills it; once the child is reaped the
+ * send is ESRCH and queues nothing. */
+static int message_given(int proc)
+{
+    struct message_got g;
+    char nums[16];
+    int sv[2], st = 0, ok;
+    pid_t pid;
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0 || !message_option(sv[1], SO_PASSPIDFD, 1) ||
+        !message_option(sv[1], SO_PASSCRED, 1)) {
+        return 0;
+    }
+    pid = fork();
+    if (pid == 0) {
+        for (;;) {
+            pause();
+        }
+    }
+    snprintf(nums, sizeof(nums), "%d", (int)pid);
+    ok = pid > 0 && message_give(sv[0], pid) == 1;
+    message_take(sv[1], 1, MSG_DONTWAIT, 128, &g);
+    ok = ok && g.n == 1 && g.count == 2 && g.pid == pid && g.fd >= 0 &&
+         fdinfo_has(proc, g.fd, (int)pid, nums) &&
+         syscall(SYS_pidfd_send_signal, g.fd, SIGKILL, NULL, 0) == 0;
+    close(g.fd);
+    if (!ok) {
+        kill(pid, SIGKILL);
+    }
+    ok = waitpid(pid, &st, 0) == pid && ok && WIFSIGNALED(st) && message_give(sv[0], pid) == -1 &&
+         errno == ESRCH;
+    message_take(sv[1], 1, MSG_DONTWAIT, 128, &g);
+    ok = ok && g.n == -1;
+    close(sv[0]);
+    close(sv[1]);
+    return ok;
+}
+
+/** With no room for the pidfd, or no control buffer, MSG_CTRUNC is set and
+ * no descriptor left, as none is by a read; with no descriptor free,
+ * SCM_PIDFD has -EMFILE in place of one; and a socket of the network
+ * refuses the option with EOPNOTSUPP. */
+static int message_errors(void)
+{
+    struct message_got g;
+    struct rlimit was, low;
+    int sv[2], inet = socket(AF_INET, SOCK_DGRAM, 0), before, after, i, v = 1, ok = 1;
+    socklen_t len = sizeof(v);
+    char c;
+
+    if (inet < 0 || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0 ||
+        !message_option(sv[1], SO_PASSPIDFD, 1) || getrlimit(RLIMIT_NOFILE, &was) != 0) {
+        return 0;
+    }
+    for (i = 0; i < 4; i++) {
+        ok = ok && send(sv[0], "e", 1, 0) == 1;
+    }
+    before = dup(0);
+    close(before);
+    message_take(sv[1], 1, MSG_DONTWAIT, CMSG_LEN(sizeof(int)) - 1, &g);
+    ok = ok && g.n == 1 && g.count == 0 && (g.flags & MSG_CTRUNC);
+    message_take(sv[1], 1, MSG_DONTWAIT, 0, &g);
+    ok = ok && g.n == 1 && g.count == 0 && (g.flags & MSG_CTRUNC) && read(sv[1], &c, 1) == 1;
+    after = dup(0);
+    close(after);
+    low = was;
+    low.rlim_cur = (rlim_t)after;
+    ok = ok && before >= 0 && after == before && setrlimit(RLIMIT_NOFILE, &low) == 0;
+    message_take(sv[1], 1, MSG_DONTWAIT, 128, &g);
+    ok = setrlimit(RLIMIT_NOFILE, &was) == 0 && ok && g.n == 1 && g.count == 1 && g.fd == -EMFILE &&
+         setsockopt(inet, SOL_SOCKET, SO_PASSPIDFD, &v, len) == -1 && errno == EOPNOTSUPP &&
+         getsockopt(inet, SOL_SOCKET, SO_PASSPIDFD, &v, &len) == -1 && errno == EOPNOTSUPP;
+    close(sv[0]);
+    close(sv[1]);
+    close(inet);
+    return ok;
+}
+
+/** The SCM_PIDFD rows, with the peer rows' listener `l`. */
+static int message_rows(int proc, int l)
+{
+    if (!message_ends(proc)) {
+        return fail("a message did not come with a pidfd of its sender, running, ended or reaped");
+    }
+    report_held();
+    if (!message_senders(proc)) {
+        return fail("a stream read with SO_PASSPIDFD did not end where the sender changes");
+    }
+    report_held();
+    if (!message_accept(proc, l)) {
+        return fail("SO_PASSPIDFD set at the accept, or by the listener, gave no pidfd");
+    }
+    report_held();
+    if (!message_given(proc)) {
+        return fail("SCM_CREDENTIALS of another process gave no pidfd of it, or took a reaped one");
+    }
+    report_held();
+    if (!message_errors()) {
+        return fail("SCM_PIDFD with no room or no descriptor was not as on Linux");
+    }
+    report_held();
+    return 0;
+}
+
 /** The SO_PEERPIDFD rows. */
 static int peer_rows(void)
 {
@@ -2398,6 +2764,9 @@ static int peer_rows(void)
         return fail("SO_PEERPIDFD gave no pidfd while its peer ended or ran another program");
     }
     report_held();
+    if (message_rows(proc, l) != 0) {
+        return 1;
+    }
     close(l);
     close(proc);
     return 0;
@@ -2464,7 +2833,12 @@ static void plan(void)
                                       "peer-exec",
                                       "peer-errors",
                                       "peer-namespace",
-                                      "peer-race"};
+                                      "peer-race",
+                                      "message-pidfd",
+                                      "message-senders",
+                                      "message-accept",
+                                      "message-given",
+                                      "message-errors"};
     unsigned i;
 
     report_begin(report_case(environ, "guest.default.pidfdmusl"));
