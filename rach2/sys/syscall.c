@@ -1483,15 +1483,36 @@ static int64_t sleep_ns(int64_t sec, int64_t nsec)
     return sec * 1000000000ll + nsec;
 }
 
+/** Judge a sleeper's signal-work flag (`sig_woken`) under the big lock:
+ * `signal_pending` drops an ignored signal, and the drop of a POSIX timer's
+ * takes `timer_lock` under `sig_lock` (`ptimer_rearm`), which only a holder
+ * of the big lock may do, since a timer's post takes the two the other way
+ * round (`ptimer_post_due`). The caller holds no spinlock. */
+static int sleep_signal_pending(void)
+{
+    int big = !bkl_held();
+    int pending;
+
+    if (big) {
+        bkl_enter();
+    }
+    pending = signal_pending();
+    if (big) {
+        bkl_exit();
+    }
+    return pending;
+}
+
 /**
  * Block until the tick `target`, or until a signal the process acts on.
  *
  * Marks the process PROC_BLOCKED on its wakeup_tick and yields; its timer,
  * which the switch away starts (`proc_timer_update`), wakes it at the deadline.
- * The process is marked blocked before the deadline and the pending signals are
- * tested, with interrupts off, so neither a signal nor the deadline's tick can
- * come between the test and the block unseen; the halt after a yield that ran
- * nothing is masked for the same reason.
+ * The process is marked blocked before the deadline and the signal-work flag
+ * are tested, with interrupts off, so neither a signal nor the deadline's tick
+ * can come between the test and the block unseen; the halt after a yield that
+ * ran nothing is masked for the same reason. Only a sleep that finds the flag
+ * set takes the big lock, awake, to judge it (`sleep_signal_pending`).
  *
  * Once the deadline tick has come the sleep is over, and the call returns 0
  * whether or not a signal is pending. A signal the process acts on, found
@@ -1541,12 +1562,15 @@ static int32_t sleep_until(uint64_t target, int rem, const char *wchan)
             kirq_restore(flags);
             break;
         }
-        if (signal_pending()) {
+        if (*(volatile uint32_t *)&current_proc->sig_woken) {
             int64_t end = current_proc->wakeup_ns;
 
             current_proc->wakeup_tick = 0;
             current_proc->state = PROC_RUNNING;
             kirq_restore(flags);
+            if (!sleep_signal_pending()) {
+                continue;
+            }
             if (end != 0 && proc_wait_set(0, 0, 0, 0) == end) {
                 return 0;
             }
