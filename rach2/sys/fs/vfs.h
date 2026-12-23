@@ -1680,6 +1680,8 @@ struct vfs_rename_hold {
     struct vfs_mount *renaming; /* the mount whose rename lock is held, or NULL */
     struct vfs_ref dir[2];      /* the directories, in the order locked */
     struct vfs_ref child[2];    /* the nodes of the names, in the order locked */
+    void *from;                 /* that of the old name; NULL when both name one file */
+    void *to;                   /* that of the new name, or NULL */
     int dirs;                   /* one of those nodes is a directory */
     int moved;                  /* the rename moved the places of mounts (`vfs_rename`) */
 };

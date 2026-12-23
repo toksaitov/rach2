@@ -5852,6 +5852,20 @@ static void names_end(struct vfs_mount *mnt, int kind)
     vfs_seq_end_as(mount_base(mnt)->type == &vfs_krffs_type ? WALK_PLACES : kind);
 }
 
+/** Give the name cache what a call has left of the name `name` in `dir` when
+ * that is `known`: `node`, or NULL for a name removed (`dcache_set`).
+ * Otherwise, as after a failure, forget the name, and the next lookup asks
+ * the type. The caller is inside the change of the name (`name_begin`). May
+ * sleep. */
+static void name_left(struct vfs_mount *mnt, void *dir, const char *name, void *node, int known)
+{
+    if (known) {
+        dcache_set(mount_base(mnt), dir, name, node);
+    } else {
+        dcache_forget(mount_base(mnt), dir, name);
+    }
+}
+
 /** The body of `vfs_create`, and of `vfs_create_open` when `flags` is not
  * NULL. */
 static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
@@ -5875,7 +5889,7 @@ static int create_named(struct vfs_mount *mnt, void *dir, const char *name, uint
         rc = ops->create(mount_base(mnt), dir, name, mode, node);
     }
     names_begin(mnt, 0, WALK_COUNTED);
-    dcache_forget(mount_base(mnt), dir, name);
+    name_left(mnt, dir, name, rc == 0 ? *node : NULL, rc == 0);
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0) {
@@ -5958,7 +5972,7 @@ int vfs_unlink_name(struct vfs_mount *mnt, void *dir, const char *name, int miss
     dcache_forget(mount_base(mnt), dir, name);
     rc = mnt->type->ops->unlink(mount_base(mnt), dir, name);
     names_begin(mnt, 0, WALK_COUNTED);
-    dcache_forget(mount_base(mnt), dir, name);
+    name_left(mnt, dir, name, NULL, rc == 0);
     if (rc == 0) {
         vfs_name_unlink(mnt, dir, name);
     }
@@ -6018,7 +6032,7 @@ int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     victim = dcache_forget_victim(mount_base(mnt), dir, name);
     rc = mnt->type->ops->rmdir(mount_base(mnt), dir, name);
     names_begin(mnt, 0, WALK_COUNTED);
-    dcache_forget(mount_base(mnt), dir, name);
+    name_left(mnt, dir, name, NULL, rc == 0);
     dcache_forget_dir(mount_base(mnt), victim);
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
@@ -6233,6 +6247,42 @@ static void rename_note(struct vfs_mount *mnt, int dir, struct vfs_rename_hold *
     }
 }
 
+/** Forget the two names of a rename before the type's call, and what is in
+ * the directory it replaces, which is returned as `dcache_forget_victim`
+ * returns it; NULL with `swap`, an exchange, which replaces nothing. */
+static void *renamed_forget(const struct vfs_ref *opar, const char *oldname,
+                            const struct vfs_ref *npar, const char *newname, int swap)
+{
+    struct vfs_mount *base = mount_base(opar->mnt);
+
+    dcache_forget(base, opar->node, oldname);
+    if (!swap) {
+        return dcache_forget_victim(base, npar->node, newname);
+    }
+    dcache_forget(base, npar->node, newname);
+    return NULL;
+}
+
+/**
+ * `name_left` for the two names of a rename: the new one has the node the old
+ * one had, and the old one is gone, or under VFS_RENAME_EXCHANGE has the
+ * other's, as Linux's `d_move` and `d_exchange` change the dentries. `h` has
+ * the nodes and is NULL after a failure. Both names are forgotten then, and
+ * when they are two of one file, which a rename leaves as they are, and for
+ * a whiteout, whose node the type does not give.
+ */
+static void renamed_left(const struct vfs_ref *opar, const char *oldname,
+                         const struct vfs_ref *npar, const char *newname, uint32_t flags,
+                         const struct vfs_rename_hold *h)
+{
+    struct vfs_mount *mnt = opar->mnt;
+    int swap = (flags & VFS_RENAME_EXCHANGE) != 0;
+    int known = h && h->from && (!swap || h->to) && !(flags & VFS_RENAME_WHITEOUT);
+
+    name_left(mnt, opar->node, oldname, known && swap ? h->to : NULL, known);
+    name_left(mnt, npar->node, newname, known ? h->from : NULL, known);
+}
+
 /**
  * The rename of `vfs_rename` and `vfs_rename_flags`: with `flags` 0 the
  * type's `rename`, and otherwise its `rename_flags`, which a type without
@@ -6281,21 +6331,14 @@ static int rename_names(const struct vfs_ref *opar, const char *oldname, const s
     name_begin(mnt, newdir, newname);
     names_begin(mnt, 1, WALK_RENAME);
     same = vfs_name_same(mnt, olddir, oldname, newdir, newname);
-    dcache_forget(mount_base(mnt), olddir, oldname);
-    if (swap) {
-        dcache_forget(mount_base(mnt), newdir, newname);
-        victim = NULL;
-    } else {
-        victim = dcache_forget_victim(mount_base(mnt), newdir, newname);
-    }
+    victim = renamed_forget(opar, oldname, npar, newname, swap);
     if (flags) {
         rc = mnt->type->ops->rename_flags(mount_base(mnt), olddir, oldname, newdir, newname, flags);
     } else {
         rc = mnt->type->ops->rename(mount_base(mnt), olddir, oldname, newdir, newname);
     }
     names_begin(mnt, 0, WALK_RENAME);
-    dcache_forget(mount_base(mnt), olddir, oldname);
-    dcache_forget(mount_base(mnt), newdir, newname);
+    renamed_left(opar, oldname, npar, newname, flags, rc == 0 ? h : NULL);
     dcache_forget_dir(mount_base(mnt), victim);
     if (rc == 0 && !same) {
         if (swap) {
@@ -6367,7 +6410,7 @@ int vfs_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     names_begin(mnt, 1, WALK_COUNTED);
     rc = mnt->type->ops->link(mount_base(mnt), dir, name, node);
     names_begin(mnt, 0, WALK_COUNTED);
-    dcache_forget(mount_base(mnt), dir, name);
+    name_left(mnt, dir, name, node, rc == 0);
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0 && inotify_watches && watched_node(mnt, node, &st) == 0) {
@@ -6423,7 +6466,7 @@ int vfs_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode,
     names_begin(mnt, 1, WALK_COUNTED);
     rc = mnt->type->ops->mknod(mount_base(mnt), dir, name, mode, rdev, node);
     names_begin(mnt, 0, WALK_COUNTED);
-    dcache_forget(mount_base(mnt), dir, name);
+    name_left(mnt, dir, name, rc == 0 ? *node : NULL, rc == 0);
     name_end(mnt, dir, name);
     names_end(mnt, WALK_COUNTED);
     if (rc == 0) {
