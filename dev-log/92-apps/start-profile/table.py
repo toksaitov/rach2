@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""table.py: say where the time of the starts goes, from start.py's records.
+
+Usage: table.py [-m MODE]... [-s SYMBOLS] [DIRECTORY]
+
+DIRECTORY holds the records PROGRAM-MODE*.json, out without it. Each MODE,
+`cold` and `warm` without one, gives a program one column: its only start or,
+of several, the one whose drawn window is the middle one. The first table has
+the seconds of the whole machine up to the drawn window: the processors' time
+of the program, the kernel's part of it by cause, and the waits. The causes
+are the profile's samples, one for each 4 ms of kernel time, in the order of
+their sum over all columns. The second has the waits for the big lock by the
+entry that waited, and the third what each cause did. The lines after them
+give the longest hold of the big lock among those of 16 ms or more, and with
+SYMBOLS, what `nm -n` prints of the kernel, its path and for each column the
+paths that took the most kernel time.
+"""
+
+import bisect
+import glob
+import json
+import os
+import sys
+
+PROGRAMS = ("firefox", "chromium", "code", "steam", "idea", "blender")
+TICK = 0.004
+CALLS = {
+    "read, write": (0, 1, 5, 8, 17, 18, 19, 20, 40, 275, 295, 296, 326, 327, 328),
+    "ioctl": (16,),
+    "names: open, stat, access, close": (2, 3, 4, 6, 21, 79, 89, 217, 257, 262, 267, 269, 332, 436, 437, 439),
+    "rename, unlink, make a name": (82, 83, 84, 86, 87, 88, 133, 258, 263, 264, 265, 266, 316),
+    "fork, exec, exit": (56, 57, 58, 59, 60, 61, 231, 247, 322, 435),
+    "sockets": tuple(range(41, 56)) + (288, 299, 307),
+    "poll, epoll, select": (7, 23, 213, 232, 233, 270, 271, 281, 291, 441),
+    "futex": (202, 230, 449),
+    "fsync": (26, 74, 75, 162, 277, 306),
+    "mmap, mprotect, munmap, madvise": (9, 10, 11, 12, 25, 28),
+    "mounts": (155, 161, 165, 166, 272, 308, 428, 429, 430, 431, 432, 442),
+}
+CAUSE = {"syscall %d" % n: name for name, calls in CALLS.items() for n in calls}
+
+
+def cause(entry):
+    """The cause that an entry of the kernel counts to."""
+    if entry in CAUSE:
+        return CAUSE[entry]
+    kind, _, number = entry.partition(" ")
+    if entry == "vector 14":
+        return "page faults"
+    return {"ioctl": "ioctl", "syscall": "other calls", "vector": "interrupts", "take": "other calls",
+            "slept": cause("syscall " + number) if kind == "slept" else ""}.get(kind, "kernel threads")
+
+
+def add(row, name, value):
+    """Add to one cell."""
+    row[name] = row.get(name, 0) + value
+
+
+def load(top, program, mode):
+    """The record that stands for a program's starts of a mode."""
+    rows = []
+    for path in glob.glob("%s/%s-%s*.json" % (top, program, mode)):
+        with open(path, encoding="ascii") as f:
+            rows.append(json.load(f))
+    rows = sorted((r for r in rows if r["drawn"]), key=lambda r: r["drawn"])
+    return rows[(len(rows) - 1) // 2] if rows else None
+
+
+def split(r):
+    """A record's seconds by row."""
+    n = r["counts"]
+    cpu = n["cpu"]
+    desk, own = n.get("desk") or [0, 0], n.get("self") or [0, 0]
+    kernel, lock, work = {}, {}, {}
+    for key, count in r["profile"].items():
+        add(kernel, cause(" ".join(key.split()[:2])), count * TICK)
+    for entry, count in n.get("calls", {}).items():
+        if entry.split()[0] == "ioctl":  # counted by its number, syscall 16
+            continue
+        if entry != "take 1":  # the `slept` lines divide it
+            add(lock, cause(entry), count[4] / 1e6)
+        if entry.split()[0] in ("syscall", "vector"):
+            add(work, cause(entry), count[0])
+    for kind, count in n.get("locks", {}).items():
+        add(work, "waits for a lock: " + kind, count)
+    psi, waits = n.get("psi", {}), r.get("waits", {})
+    asleep = sum(v for k, v in waits.get("all", {}).items() if k.startswith("D"))
+    top = {
+        "window": r["window"], "drawn": r["drawn"],
+        "user": cpu[0] + cpu[1] - desk[0] - own[0], "kernel": cpu[2] - desk[1] - own[1],
+        "watching": sum(desk) + sum(own),
+        "disk, nothing of it ran": psi.get("io full", 0), "disk, some of it waited": psi.get("io some", 0),
+        "a processor, some of it waited": psi.get("cpu some", 0),
+        "big lock, all threads": sum(lock.values()),
+        "locks and others' reads, all threads": max(0, asleep - waits.get("disk", 0)),
+        "MiB read": n["disk"][1] / 2048 if n.get("disk") else 0,
+        "requests": n["disk"][0] if n.get("disk") else 0,
+        "minor faults": sum(p["minor"] for p in r["processes"]),
+        "sampled": sum(kernel.values()),
+    }
+    return top, kernel, lock, work
+
+
+def paths(name, r, symbols):
+    """Print the longest hold of a column's start and its dearest paths."""
+    where = [a for a, _ in symbols]
+
+    def named(at):
+        """The functions of addresses, the innermost first."""
+        found = [bisect.bisect_right(where, int(a, 16)) - 1 for a in at if int(a, 16)]
+        return " < ".join(symbols[i][1] for i in found if i >= 0) if symbols else " ".join(at)
+
+    held = r.get("long")
+    if held:
+        print("* %s: %d holds of 16 ms or more, the longest %.0f ms, %s in %s: %s"
+              % (name, held["holds"], held["ms"], held["name"], cause(held["entry"].replace("128 ", "syscall ")
+                 if held["entry"].startswith("128") else "vector " + held["entry"].split()[0]), named(held["at"])))
+    else:
+        print("* %s: no hold of 16 ms" % name)
+    dear = {}
+    for key, count in r["profile"].items():
+        w = key.split()
+        add(dear, (cause(" ".join(w[:2])), named(w[2:])), count)
+    for (what, at), count in sorted(dear.items(), key=lambda x: -x[1])[:10 if symbols else 0]:
+        print("  * %.3f s %s: %s" % (count * TICK, what, at))
+
+
+def show(title, head, rows, form):
+    """Print one Markdown table."""
+    print("\n%s\n\n| | %s |\n|---|%s" % (title, " | ".join(head), "---:|" * len(head)))
+    for name, cells in rows:
+        print("| %s | %s |" % (name, " | ".join(form(c) if c is not None else "" for c in cells)))
+
+
+def main(args):
+    """Print the tables of the directory that `args` name."""
+    modes = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-m"] or ["cold", "warm"]
+    symbols = []
+    for i, a in enumerate(args[:-1]):
+        if a == "-s":
+            with open(args[i + 1], encoding="ascii") as f:
+                symbols = [(int(w[0], 16), w[2]) for w in map(str.split, f) if len(w) == 3 and w[1] in "tTwW"]
+    names = [a for i, a in enumerate(args) if a not in ("-m", "-s") and (i == 0 or args[i - 1] not in ("-m", "-s"))]
+    top = names[0] if names else os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
+    columns = [(p, m, load(top, p, m)) for p in PROGRAMS for m in modes]
+    records = [(p + ", " + m, r) for p, m, r in columns if r]
+    columns = [(name, split(r)) for name, r in records]
+    if not columns:
+        print("table: no records in " + top, file=sys.stderr)
+        return 1
+    head = [name for name, _ in columns]
+    parts = [c for _, c in columns]
+
+    def ordered(at):
+        """The causes of one part, those of the greatest sum first."""
+        total = {}
+        for c in parts:
+            for name, value in c[at].items():
+                add(total, name, value)
+        return sorted((n for n in total if total[n]), key=lambda n: -total[n])
+
+    def rows(at, names, prefix=""):
+        """The rows `names` of one part."""
+        return [(prefix + name, [c[at].get(name) for c in parts]) for name in names]
+
+    def seconds(value):
+        """Seconds with two decimals."""
+        return "%.2f" % value
+
+    print("Seconds up to the drawn window.")
+    show("**Time**", head,
+         rows(0, ("window", "drawn")) + rows(0, ("user", "kernel"), "processors: ")
+         + rows(1, ordered(1), "kernel: ")
+         + rows(0, ("disk, nothing of it ran", "disk, some of it waited", "a processor, some of it waited",
+                    "big lock, all threads", "locks and others' reads, all threads"), "wait: ")
+         + rows(0, ("sampled", "watching")), seconds)
+    show("**Waits for the big lock, by who waited**", head, rows(2, ordered(2)), seconds)
+    show("**Counts**", head, rows(0, ("requests", "MiB read", "minor faults")) + rows(3, ordered(3)),
+         lambda v: "%d" % v)
+    print("\n**The longest holds of the big lock**\n")
+    for name, r in records:
+        paths(name, r, symbols)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

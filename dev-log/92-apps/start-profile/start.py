@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""start.py: time one start of a program on desk.sh's desktop, from the command
+to its drawn window, and say what the machine did meanwhile.
+
+Usage: start.py [-n] [-k] [-x] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX] TAG COMMAND
+
+-n  shut the network: the program has the loopback alone
+-k  profile the kernel, on Rach2 by bkl/profile
+-x  sample what the program's threads wait on, by waits
+-w  how long to wait for the window, 90 s without it
+-s  the picture is the last once it stood still this long, 5 s without it
+-m  how long to watch the picture at most, 60 s without it
+-t  the title or the application id that the window must match
+
+The window is the first toplevel that matches. It is drawn at the first
+picture of which nine tenths are the last one's. Every count ends there. The
+start's record goes to out/TAG.json, its last picture to out/TAG.png and what
+the program printed to out/TAG.log. table.py reads the records.
+
+Runs as root on Rach2 and on Linux, which has no counts of the big lock.
+"""
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
+import zoom  # noqa: E402  pylint: disable=wrong-import-position
+
+UID, GID, USER, HOME = 1622, 100, "startbench", "/home/startbench"
+RUN = "/run/start6858"
+OUT = HERE + "/out/"
+GROUP = "/sys/fs/cgroup/start6858/"
+BKL = "/sys/kernel/debug/bkl/"
+HZ = os.sysconf("SC_CLK_TCK")
+
+
+class Grid:
+    """A capture's every eighth pixel of every eighth row, taken from the
+    compositor's buffer without unpacking the rest."""
+
+    def __init__(self, stride, data):
+        words = memoryview(data).cast("I")
+        wide = stride // 4
+        self.cells = [c & 0xffffff for y in range(4, len(words) // wide, 8)
+                      for c in words[y * wide + 4:(y + 1) * wide:8]]
+
+
+def text(path):
+    """What a file holds, nothing when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def stat(path):
+    """The name and the fields from the state on of a stat file, or None."""
+    s = text(path)
+    if not s:
+        return None
+    return s[s.index("(") + 1:s.rindex(")")], s[s.rindex(")") + 2:].split()
+
+
+def members(group):
+    """The processes of a cgroup and those below it."""
+    return [int(p) for d, _, _ in os.walk(GROUP + group) for p in text(d + "/cgroup.procs").split()]
+
+
+def spent(group):
+    """The user and system time of the processes of `group` that still run
+    and of the children they have waited for, in seconds."""
+    rows = [s[1] for s in (stat("/proc/%d/stat" % p) for p in members(group)) if s]
+    return [sum(int(w[11]) + int(w[13]) for w in rows) / HZ, sum(int(w[12]) + int(w[14]) for w in rows) / HZ]
+
+
+def counters(profile):
+    """Every count that a start is judged by, as it stands now."""
+    c = {"t": time.monotonic()}
+    c["cpu"] = [int(x) / HZ for x in text("/proc/stat").split("\n", maxsplit=1)[0].split()[1:9]]
+    disk = [0] * 4
+    for line in text("/proc/diskstats").splitlines():
+        w = line.split()
+        if re.fullmatch(r"disk\d+|sd[a-z]", w[2]):
+            disk = [x + int(w[n]) for x, n in zip(disk, (3, 5, 6, 7 + 2))]
+    c["disk"] = disk
+    c["vm"] = {k: int(v) for k, v in (x.split() for x in text("/proc/vmstat").splitlines())}
+    for what in ("cpu", "io", "memory"):
+        for line in text(GROUP + "run/%s.pressure" % what).splitlines():
+            w = line.split()
+            c.setdefault("psi", {})[what + " " + w[0]] = int(w[-1].split("=")[1]) / 1e6
+    c["usage"] = int((text(GROUP + "run/cpu.stat").split() or [0, 0])[1]) / 1e6
+    c["desk"], own = spent("desk"), os.times()
+    c["self"] = [own.user, own.system]
+    c["calls"] = {}
+    for line in text(BKL + "calls").splitlines()[1:]:
+        w = line.split()
+        if len(w) >= 7:
+            c["calls"][" ".join(w[:2])] = [int(x) for x in w[2:7]]
+    c["locks"] = {}
+    for line in text("/proc/fs/lockwait").splitlines():
+        w = re.match(r"(.+?) \d+ \d+ \d+ (\d+) ", line)
+        if w:
+            c["locks"][w[1]] = int(w[2])
+    if profile:
+        c["profile"] = text(BKL + "profile")
+        c["long"] = text(BKL + "long")
+    return c
+
+
+def less(a, b):
+    """The counts `b` less `a`, whose shape is the same."""
+    if isinstance(b, dict):
+        return {k: d for k, d in ((k, less(a.get(k), v)) for k, v in b.items()) if d not in (0, {}, None)}
+    if isinstance(b, list):
+        d = [y - x for x, y in zip(a or [0] * len(b), b)]
+        return d if any(d) else 0
+    return b - (a or 0)
+
+
+def causes(profile):
+    """A profile's samples by entry and by entry with its innermost frames."""
+    rows = {}
+    for line in profile.splitlines():
+        w = line.split()
+        if len(w) == 7:
+            rows[" ".join(w[:6])] = rows.get(" ".join(w[:6]), 0) + int(w[6])
+    return rows
+
+
+def longest(rows):
+    """The oldest hold of the big lock among those that bkl/long sampled at 16
+    ms or more, and how many it has, of which it keeps the last 32."""
+    found = [line.split() for line in rows.splitlines()]
+    found = [w for w in found if len(w) >= 17 and w[0].isdigit() and w[1].isdigit()]
+    if not found:
+        return None
+    w = max(found, key=lambda w: int(w[1]))
+    return {"holds": len(found), "ms": int(w[1]) / 1000, "stolen": int(w[2]) / 1000, "name": " ".join(w[6:-10]),
+            "entry": " ".join(w[-10:-8]), "at": w[-8:]}
+
+
+def waits(path, end):
+    """The samples of waits up to the time `end`: the thread-seconds of each
+    state and place over all threads, those that the threads' waits for the
+    disk took, and the main thread of each process by state and place."""
+    every, mains, disk = {}, {}, 0
+    for line in text(path).splitlines():
+        w = line.split()
+        if w[0] == "at":
+            if float(w[1]) > end + 0.1:
+                break
+            disk = int(w[2]) / HZ
+            continue
+        found = re.fullmatch(r"(\d+) (main|all) (\d+) (.*) ([A-Z]) (\S*)", line)
+        n, what, pid, name, state, place = found.groups()
+        if what == "all":
+            every[state + " " + place] = every.get(state + " " + place, 0) + int(n) / 10
+        else:
+            row = mains.setdefault(pid, {"name": name})
+            row["name"] = name
+            row[state + " " + place] = row.get(state + " " + place, 0) + int(n) / 100
+    return {"all": every, "disk": disk, "mains": mains}
+
+
+def program():
+    """The program's processes with their times and faults."""
+    out = []
+    for pid in members("run"):
+        s = stat("/proc/%d/stat" % pid)
+        if s:
+            run = [int(x) / 1e9 for x in text("/proc/%d/schedstat" % pid).split()[:2]]
+            out.append({"pid": pid, "name": s[0], "minor": int(s[1][7]), "major": int(s[1][9]),
+                        "user": int(s[1][11]) / HZ, "system": int(s[1][12]) / HZ, "threads": int(s[1][17]),
+                        "main": run})
+    return sorted(out, key=lambda p: -(p["user"] + p["system"]))
+
+
+def launch(a, env):
+    """Start the command as the account, in the cgroup `run`."""
+    net = os.open("/proc/%s/ns/net" % text(RUN + "/net").strip(), os.O_RDONLY) if a.n else None
+
+    def child():
+        """Take the program's place, outside this process's own group."""
+        with open(GROUP + "run/cgroup.procs", "w", encoding="ascii") as f:
+            f.write("0")
+        if net is not None:
+            os.setns(net, os.CLONE_NEWNET)
+        os.setsid()
+        os.initgroups(USER, GID)
+        os.setgid(GID)
+        os.setuid(UID)
+        os.chdir(HOME)
+
+    with open(OUT + a.tag + ".log", "wb") as log:
+        return subprocess.Popen(["/bin/sh", "-c", a.command], env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log, preexec_fn=child)
+
+
+def window(a, desk, before, t0):
+    """Wait for the window; returns its time and every toplevel's."""
+    seen, want = {}, re.compile(a.t)
+    while time.monotonic() - t0 < a.w:
+        desk.wl.dispatch(0.25)
+        now = time.monotonic()
+        for h, top in desk.tops.items():
+            if h in before:
+                continue
+            seen.setdefault(h, [round(now - t0, 3), "", ""])[1:] = [top["title"], top["app_id"]]
+            if (top["title"] or top["app_id"]) and want.search(top["title"] + "\t" + top["app_id"]):
+                return now, seen
+    return None, seen
+
+
+def watch(a, desk, t0, first):
+    """Follow the picture until it stands still; returns the time of the drawn
+    window, its counts and the pictures' times, likeness and colours."""
+    frames, marks, last = [], [], None
+    still = begin = time.monotonic()
+    whole, zoom.Image.of_shm = zoom.Image.of_shm, lambda _f, _w, _h, stride, data, _i: Grid(stride, data)
+    try:
+        while time.monotonic() < begin + a.m and time.monotonic() - still < a.s:
+            now = time.monotonic()
+            cells = desk.capture().cells
+            if cells != last:
+                if last is None or sum(x != y for x, y in zip(cells, last)) > len(cells) // 500:
+                    still = now
+                    frames.append((round(now - t0, 3), cells))
+                    marks.append(counters(a.k))
+                last = cells
+            time.sleep(0.06)
+    finally:
+        zoom.Image.of_shm = whole
+    like = [(t, sum(x == y for x, y in zip(c, frames[-1][1])) / len(c), len(set(c))) for t, c in frames]
+    for (t, same, _), mark in zip(like, marks):
+        if same >= 0.9:
+            return t, mark, like
+    return None, first, like
+
+
+def close(desk, before):
+    """End the program as its close button does, then whatever is left;
+    returns how many processes that were."""
+    for _ in range(3):
+        for h in [h for h in desk.tops if h not in before]:
+            desk.wl.send(h, 5)
+        desk.wl.roundtrip()
+        end = time.monotonic() + 3
+        while time.monotonic() < end and members("run"):
+            desk.wl.dispatch(0.2)
+    left = len(members("run"))
+    with open(GROUP + "run/cgroup.kill", "w", encoding="ascii") as f:
+        f.write("1")
+    return left
+
+
+def main():
+    """Time the start that the arguments name."""
+    ap = argparse.ArgumentParser()
+    for flag in "nkx":
+        ap.add_argument("-" + flag, action="store_true")
+    for flag, default in (("w", 90), ("s", 5), ("m", 60)):
+        ap.add_argument("-" + flag, type=float, default=default)
+    ap.add_argument("-t", default=".")
+    ap.add_argument("tag")
+    ap.add_argument("command")
+    a = ap.parse_args()
+    a.k = a.k and os.path.exists(BKL + "profile")
+    env = dict(x.split("=", 1) for x in text(RUN + "/env").split("\0") if "=" in x)
+    desk = zoom.Desktop({k: env[k] for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY")})
+    before = set(desk.tops)
+    if a.k:
+        with open(BKL + "profile", "w", encoding="ascii") as f:
+            f.write("kernel")
+        with open(BKL + "long", "w", encoding="ascii") as f:
+            f.write("0")
+    sampler = None
+    if a.x:
+        with open(OUT + a.tag + ".waits", "w", encoding="ascii") as f:
+            sampler = subprocess.Popen([HERE + "/waits", GROUP + "run"], stdin=subprocess.PIPE, stdout=f)
+    c0 = counters(False)
+    t0 = time.monotonic()
+    p = launch(a, env)
+    found, seen = window(a, desk, before, t0)
+    first = counters(a.k)
+    drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
+    if sampler:
+        sampler.stdin.close()
+        sampler.wait()
+    profile, held = last.pop("profile", ""), last.pop("long", "")
+    for spare in ("profile", "long"):
+        first.pop(spare, None)
+    r = {"tag": a.tag, "command": a.command, "kernel": text("/proc/version").strip(), "uptime": t0,
+         "shut": a.n, "window": found and round(found - t0, 3), "drawn": drawn, "pictures": like,
+         "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile),
+         "long": longest(held), "lost": int((re.findall(r"^lost (\d+)", profile, re.M) or [0])[0]), "processes": program()}
+    if sampler:
+        r["waits"] = waits(OUT + a.tag + ".waits", t0 + (drawn or a.w))
+        os.remove(OUT + a.tag + ".waits")
+    with open(OUT + a.tag + ".png", "wb") as f:
+        f.write(desk.capture().png())
+    r["left"] = close(desk, before)
+    p.wait()
+    with open(OUT + a.tag + ".json", "w", encoding="ascii") as f:
+        json.dump(r, f)
+    print("start: %s: window %s s, drawn %s s, %s" % (a.tag, r["window"], drawn, [t[1:] for t in r["tops"]]))
+    return 0 if drawn else 1
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.exit(main())
