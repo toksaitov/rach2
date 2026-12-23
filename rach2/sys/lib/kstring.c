@@ -12,6 +12,37 @@ size_t k_strlen(const char *str)
 }
 
 /**
+ * The bytes to the first word boundary and those after the last whole word go
+ * one at a time, and the words between at once: `word - ones` borrows into the
+ * top bit of a byte only from a NUL there or below it, and `~word` drops the
+ * bytes that had that bit themselves, as Linux's `has_zero` finds a NUL.
+ */
+size_t k_strnlen(const char *str, size_t n)
+{
+    const unsigned long ones = ~0UL / 0xFFu;
+    size_t i = 0;
+
+    while (i < n && ((uintptr_t)(str + i) & (sizeof(ones) - 1u)) != 0) {
+        if (str[i] == '\0') {
+            return i;
+        }
+        i++;
+    }
+    while (n - i >= sizeof(ones)) {
+        unsigned long word = *(const unsigned long *)(const void *)(str + i);
+
+        if (((word - ones) & ~word & (ones << 7)) != 0) {
+            break;
+        }
+        i += sizeof(ones);
+    }
+    while (i < n && str[i] != '\0') {
+        i++;
+    }
+    return i;
+}
+
+/**
  * An empty string is left untouched; without that guard the length-minus-one
  * upper index would wrap to SIZE_MAX and walk off the buffer.
  */

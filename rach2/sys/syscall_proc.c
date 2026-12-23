@@ -763,33 +763,59 @@ static int exec_held_read(const struct open_file *ofd, void *dst, uint32_t count
     return got;
 }
 
-/**
- * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
- * page's offset, which is what the loader reads of a segment, comes from the
- * file page cache when it has it, and is kept there when it has not, so a
- * program started again reads no page of its text from the disk. The count
- * read, or a negative value; a failed read of a mount is -1 and leaves its
- * error in `f->err`.
- */
-static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
+/** `exec_file_read` of a file that needs the big lock, which the caller
+ * holds. */
+static int exec_file_read_locked(struct exec_file *f, void *dst, uint32_t count, uint32_t off)
 {
-    struct exec_file *f = ctx;
-    int page = count == PAGE_SIZE && off % PAGE_SIZE == 0;
-    uint32_t epoch;
-    int32_t got;
-
     if (f->held != NULL) {
         return exec_held_read(f->held, dst, count, off);
     }
     if (f->ref.mnt == NULL) {
         return krffs_read(f->path, (char *)dst, count, off);
     }
-    epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    return vfs_read(f->ref.mnt, f->handle, dst, count, off);
+}
+
+/** Whether a read of `f` runs without the big lock: that of a mount whose
+ * type sets `reads_unlocked`, as `filemap_reads_unlocked` judges a fault's. */
+static int exec_reads_unlocked(const struct exec_file *f)
+{
+    const struct vfs_type *t;
+
+    if (f->held != NULL || f->ref.mnt == NULL) {
+        return 0;
+    }
+    t = vfs_mount_base(f->ref.mnt)->type;
+    return t->reads_unlocked && !t->ns_serialised;
+}
+
+/**
+ * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
+ * page's offset, which is what the loader reads of a segment, comes from the
+ * file page cache when it has it, and is kept there when it has not, so a
+ * program started again reads no page of its text from the disk. The count
+ * read, or a negative value; a failed read of a mount is -1 and leaves its
+ * error in `f->err`. The caller need not hold the big lock; a file that needs
+ * it is read under it.
+ */
+static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
+{
+    struct exec_file *f = ctx;
+    int page = f->ref.mnt != NULL && count == PAGE_SIZE && off % PAGE_SIZE == 0;
+    uint32_t epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    int32_t got;
+
     if (page && filecache_read_node(f->ref.mnt, f->ref.node, off / PAGE_SIZE, dst)) {
         return (int)count;
     }
-    got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
-    if (got < 0) {
+    if (exec_reads_unlocked(f)) {
+        got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
+    } else {
+        bkl_enter();
+        got = exec_file_read_locked(f, dst, count, off);
+        bkl_exit();
+    }
+    if (got < 0 && f->ref.mnt != NULL) {
         f->err = got;
         return -1;
     }
@@ -1798,8 +1824,9 @@ static int32_t exec_open(struct exec_file *f, const char *path, int end, int how
  * allows; one more, as a chain that loops reaches, is -ELOOP once its
  * interpreter is open. A script execveat reached through a close-on-exec
  * descriptor is -ENOENT, since its interpreter could not open it, as Linux's
- * BINPRM_FLAGS_PATH_INACCESSIBLE has it. 0, -ENOEXEC, -ENOENT, -ELOOP, or an
- * error of the open or the read.
+ * BINPRM_FLAGS_PATH_INACCESSIBLE has it. The caller need not hold the big
+ * lock, which the change of one file for the other takes. 0, -ENOEXEC,
+ * -ENOENT, -ELOOP, or an error of the open or the read.
  */
 static int32_t exec_script(struct exec_state *s)
 {
@@ -1819,8 +1846,6 @@ static int32_t exec_script(struct exec_state *s)
         if (rc == 0 && s->prog.err) {
             rc = s->prog.err; /* the line's read failed: no script, no ENOEXEC */
         }
-        exec_file_close(&s->prog);
-        mm_exe_close(s->mm);
         if (rc <= 0) {
             return rc < 0 ? rc : -ENOEXEC;
         }
@@ -1829,7 +1854,11 @@ static int32_t exec_script(struct exec_state *s)
         }
         s->id.mode = 0;
         k_memset(&s->id.cap, 0, sizeof(s->id.cap));
+        bkl_enter();
+        exec_file_close(&s->prog);
+        mm_exe_close(s->mm);
         rc = exec_open(&s->prog, s->path, s->path_end, EXEC_WALK, NULL, s->mm);
+        bkl_exit();
         if (rc != 0) {
             return rc;
         }
@@ -1934,15 +1963,22 @@ static uint32_t exec_owner_ids(struct exec_state *s, const process_t *p)
  * Settle an exec that applies set-id bits or grows the permitted set, as
  * `exec_ids` says: an unsafe one, whose permitted set in `s` is kept within
  * `p`'s and whose ids may go back to the real ones, gains nothing and is 0;
- * a safe one holds off CLONE_FS and is 1.
+ * a safe one holds off CLONE_FS and is 1. The tracer and the sharers of the
+ * directories are judged, and CLONE_FS held off, in one hold of the big lock.
  */
 static int exec_gain(struct exec_state *s, process_t *p)
 {
     uint32_t i;
+    int safe;
 
-    if (!p->no_new_privs && !exec_traced() && !exec_fs_shared()) {
+    bkl_enter();
+    safe = !p->no_new_privs && !exec_traced() && !exec_fs_shared();
+    if (safe) {
         s->fs_held = p->fs;
         s->fs_held->in_exec++;
+    }
+    bkl_exit();
+    if (safe) {
         return 1;
     }
     if (p->no_new_privs || !id_capable(CAP_SETUID)) {
@@ -1991,7 +2027,9 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * attach while the exec runs (`ptrace_attach`), and an exec that applies the
  * bits or grows the set holds off CLONE_FS in the threads that share its
  * directories (`fork_fs`) until its workspace goes, so the choice made here
- * holds until the image is the process's.
+ * holds until the image is the process's. The caller need not hold the big
+ * lock: only this thread changes its credentials, and `exec_gain` takes the
+ * lock for the rest.
  */
 static void exec_ids(struct exec_state *s)
 {
@@ -2104,12 +2142,29 @@ static void exec_layout(struct exec_state *s)
 }
 
 /**
+ * Load the open file of `s` at `bias` above its own addresses into the new
+ * address space, as `img` then says, which takes the file's mapping over.
+ * The caller need not hold the big lock: nobody else knows the space's page
+ * tables but reclaim, which leaves a page alone while no region covers it,
+ * and the regions come later (`exec_space`). What `elf_load_image_at` returns.
+ */
+static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
+{
+    int rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, img);
+
+    s->prog.map = NULL;
+    return rc;
+}
+
+/**
  * Load the interpreter the program's PT_INTERP names into the new address
  * space, as Linux's `load_elf_interp` loads it: a position-independent one,
  * which every dynamic linker is, at the top of the range mmap places mappings
  * in, just below the image's mmap base, and one with fixed addresses at those.
  * Its own PT_INTERP is ignored. The new image starts at its entry, and `*base`,
- * AT_BASE, is the distance it was moved by.
+ * AT_BASE, is the distance it was moved by. The interpreter's file takes the
+ * program's place in `s->prog`, under the big lock, which the caller need not
+ * hold.
  *
  * The path is held to the rule execve's own is (`canonicalize_named`), in
  * the one walk of the open: one that names a directory by its end must
@@ -2131,7 +2186,10 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (rc < 0) {
         return rc;
     }
+    bkl_enter();
+    exec_file_close(&s->prog);
     rc = exec_open(&s->prog, s->layout.interp, end, EXEC_WALK, NULL, s->mm);
+    bkl_exit();
     if (rc != 0) {
         return rc;
     }
@@ -2151,12 +2209,10 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (s->ilayout.lo + bias < s->img.image_end && s->ilayout.hi + bias > s->img.segs[0].start) {
         return -ENOMEM;
     }
-    rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, &s->iimg);
-    s->prog.map = NULL;
+    rc = exec_load(s, bias, &s->iimg);
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ELIBBAD);
     }
-    exec_file_close(&s->prog);
     s->entry = s->iimg.entry;
     *base = bias;
     return 0;
@@ -2167,6 +2223,66 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
 typedef char
     mm_auxv_holds_uimage[sizeof(((struct mm *)0)->auxv) == sizeof(((struct uimage *)0)->auxv) ? 1
                                                                                               : -1];
+
+/**
+ * Whether the overcommit policy takes the charges of the new image in `s`,
+ * which its regions have made: the committed memory must fit once the
+ * caller's image goes, whose charges go with it unless another process
+ * shares the address space, as Linux's exec drops the old mm before it maps
+ * the new image's segments (exec_mmap). 0, or -ENOMEM.
+ */
+static int exec_commit_check(const struct exec_state *s)
+{
+    const struct mm *old = current_proc->mm;
+    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
+
+    return commit_check(&s->mm->vm, 0, -leaving);
+}
+
+/**
+ * Give the new image's address space its regions, those of the image and its
+ * dynamic linker, the vDSO's and the stack's, write the stack as `aux` and the
+ * 16 random bytes `random16` have it, and map it. The caller holds the space's
+ * regions' lock to write and need not hold the big lock: nobody else reaches
+ * the space but reclaim, which finds a page of it by the reverse map and tries
+ * that lock first. 0, or -ENOMEM.
+ */
+static int32_t exec_space(struct exec_state *s, struct uimage_aux *aux, const uint8_t random16[16])
+{
+    uintptr_t bottom = uimage_bottom(&s->args);
+    uintptr_t vdso_at = s->mmap_base + PAGE_SIZE;
+    unsigned long limit = current_proc->rlim[RLIM_STACK].cur;
+    uintptr_t window, base;
+    int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
+    intptr_t ehdr = 0;
+
+    if (s->secure && limit > RLIM_STACK_DEFAULT) {
+        limit = RLIM_STACK_DEFAULT;
+    }
+    window = exec_stack_span(s->stack_top, s->mmap_base, bottom, limit, &base);
+    if (elf_setup_vmas(&s->mm->vm, &s->img, s->img.image_end + s->heap_shift,
+                       s->stack_top - PAGE_SIZE, window, s->mmap_base) != 0 ||
+        (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
+        (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
+        (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
+        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur) {
+        return -ENOMEM;
+    }
+    aux->sysinfo_ehdr = (uintptr_t)ehdr;
+    aux->hwcap = arch_hwcap();
+#if ELF_IA32
+    if (s->compat) {
+        aux->sysinfo = ehdr != 0 ? vdso32_vsyscall_at((uintptr_t)ehdr) : 0;
+    }
+#endif
+    s->mm->compat = (uint32_t)s->compat;
+    s->mm->vdso = (uintptr_t)ehdr;
+    if (uimage_write(&s->args, s->argc, s->envc, &s->img, random16, aux) != 0 ||
+        uimage_map(&s->args, s->mm->dir) != 0) {
+        return -ENOMEM;
+    }
+    return 0;
+}
 
 /**
  * Build the new image in `s`'s address space of its own while the caller's
@@ -2185,36 +2301,16 @@ typedef char
  * keeps it until `exec_release`. The stack may grow to the soft RLIMIT_STACK,
  * lowered to 8 MiB for an image that runs with ids its caller lacks, and the
  * regions may cover no more than RLIMIT_AS. The caller's image is untouched, so
- * every failure is an error execve returns. 0, -ENOEXEC, -ENOMEM, -EIO, or an
- * error of `exec_interp` or of a mount's read.
+ * every failure is an error execve returns. The caller need not hold the big
+ * lock. The file read last stays open in `s->prog`. 0, -ENOEXEC, -ENOMEM, -EIO,
+ * or an error of `exec_interp` or of a mount's read.
  */
-/**
- * Whether the overcommit policy takes the charges of the new image in `s`,
- * which its regions have made: the committed memory must fit once the
- * caller's image goes, whose charges go with it unless another process
- * shares the address space, as Linux's exec drops the old mm before it maps
- * the new image's segments (exec_mmap). 0, or -ENOMEM.
- */
-static int exec_commit_check(const struct exec_state *s)
-{
-    const struct mm *old = current_proc->mm;
-    long leaving = old && old->users == 1 ? (long)(vm_committed(&old->vm) / PAGE_SIZE) : 0;
-
-    return commit_check(&s->mm->vm, 0, -leaving);
-}
-
 static int32_t exec_build(struct exec_state *s)
 {
     struct uimage_aux aux;
     uintptr_t bias = 0;
-    uintptr_t bottom = uimage_bottom(&s->args);
-    uintptr_t vdso_at = s->mmap_base + PAGE_SIZE;
-    unsigned long limit = current_proc->rlim[RLIM_STACK].cur;
-    uintptr_t window, base;
     uintptr_t dyn_floor = ELF_ET_DYN_BASE;
-    int abi = s->compat ? VDSO_IA32 : VDSO_NATIVE;
     uint8_t random16[16];
-    intptr_t ehdr = 0;
     int32_t rc;
 
     k_memset(&aux, 0, sizeof(aux));
@@ -2226,13 +2322,11 @@ static int32_t exec_build(struct exec_state *s)
     if (s->layout.type == ET_DYN && s->layout.lo < dyn_floor) {
         bias = s->dyn_base - s->layout.lo;
     }
-    rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, &s->img);
-    s->prog.map = NULL;
+    rc = exec_load(s, bias, &s->img);
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ENOEXEC);
     }
     s->unreadable = !s->prog.readable;
-    exec_file_close(&s->prog);
     s->entry = s->img.entry;
     aux.base = 0;
     if (s->layout.interp[0] != '\0') {
@@ -2241,36 +2335,17 @@ static int32_t exec_build(struct exec_state *s)
             return rc;
         }
     }
-    if (s->secure && limit > RLIM_STACK_DEFAULT) {
-        limit = RLIM_STACK_DEFAULT;
-    }
-    window = exec_stack_span(s->stack_top, s->mmap_base, bottom, limit, &base);
-    if (elf_setup_vmas(&s->mm->vm, &s->img, s->img.image_end + s->heap_shift,
-                       s->stack_top - PAGE_SIZE, window, s->mmap_base) != 0 ||
-        (s->layout.interp[0] != '\0' && elf_add_vmas(&s->mm->vm, &s->iimg) != 0) ||
-        (ehdr = vdso_map(&s->mm->vm, vdso_at, abi)) < 0 ||
-        (base < s->stack_top - PAGE_SIZE && !vm_grow_stack(&s->mm->vm, base, RLIM_INFINITY)) ||
-        vm_total(&s->mm->vm) > current_proc->rlim[RLIM_AS].cur || exec_commit_check(s) != 0) {
-        return -ENOMEM;
-    }
-    aux.sysinfo_ehdr = (uintptr_t)ehdr;
-    aux.hwcap = arch_hwcap();
-#if ELF_IA32
-    if (s->compat) {
-        aux.sysinfo = ehdr != 0 ? vdso32_vsyscall_at((uintptr_t)ehdr) : 0;
-    }
-#endif
-    s->mm->compat = (uint32_t)s->compat;
-    s->mm->vdso = (uintptr_t)ehdr;
     aux.uid = current_proc->cred->ruid;
     aux.euid = s->cred->euid;
     aux.gid = current_proc->cred->rgid;
     aux.egid = s->cred->egid;
     aux.secure = s->secure;
     krandom_bytes(random16, 16);
-    if (uimage_write(&s->args, s->argc, s->envc, &s->img, random16, &aux) != 0 ||
-        uimage_map(&s->args, s->mm->dir) != 0) {
-        return -ENOMEM;
+    mmap_write_lock(s->mm);
+    rc = exec_space(s, &aux, random16);
+    mmap_unlock(s->mm);
+    if (rc != 0) {
+        return rc;
     }
     s->mm->arg_start = s->args.arg_start;
     s->mm->arg_end = s->args.env_start;
@@ -2732,6 +2807,37 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
 }
 
 /**
+ * Build the image of the program `s` has open in its address space: copy the
+ * strings of the call `c`, with `name` for the path when it is not NULL, go on
+ * from a `#!` script to its interpreter, choose the ids and the layout, and
+ * load it (`exec_build`). The caller need not hold the big lock, since the
+ * address space and the stack are the call's alone (`exec_space`); what needs
+ * the lock takes it: a file whose type is read under it, the change to a
+ * script's interpreter or to the dynamic linker, and the judgement of a program
+ * that gains rights (`exec_gain`). 0 or a negative errno.
+ */
+static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
+{
+    int32_t rc = exec_copy_args(s, c, name);
+
+    if (rc == 0) {
+        rc = exec_script(s);
+    }
+    if (rc == 0) {
+        rc = exec_classify(s);
+    }
+    if (rc == 0 && exec_cap_withheld(&s->id.cap, current_proc->cred)) {
+        rc = -EPERM;
+    }
+    if (rc == 0) {
+        exec_ids(s);
+        exec_layout(s);
+        rc = uimage_place(&s->args, s->argc, s->envc);
+    }
+    return rc == 0 ? exec_build(s) : rc;
+}
+
+/**
  * Replace the current process image with the program the call `c` names,
  * in the workspace `s`; the body of `sys_execve` and `sys_execveat`.
  *
@@ -2742,15 +2848,16 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
  * linker it names, in that address space, sets aside the storage of a
  * descriptor table of the caller's own, ends the process's other threads,
  * and only then commits, so every refusal and every failure of the load
- * returns to the caller with its image and its descriptor table intact. The
- * vectors are of the caller's ABI, 4-byte pointers for an i386 call
- * (`exec_vec_get`). Returns 0 once the image is committed, with the return
- * frame at the new image's entry, or a negative errno.
+ * returns to the caller with its image and its descriptor table intact. From
+ * the copy of the strings to the end of the build it lets the big lock go
+ * once (`exec_prepare`). The vectors are of the caller's ABI, 4-byte pointers
+ * for an i386 call (`exec_vec_get`). Returns 0 once the image is committed,
+ * with the return frame at the new image's entry, or a negative errno.
  */
 static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct exec_call *c)
 {
     char *name = NULL;
-    int how;
+    int how, depth;
     int32_t rc;
 
     rc = exec_name(s, c, &how, &name);
@@ -2770,25 +2877,14 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         rc = exec_link_name(s);
     }
     if (rc == 0) {
-        rc = exec_copy_args(s, c, name);
+        depth = bkl_pause();
+        rc = exec_prepare(s, c, name);
+        bkl_resume(depth);
     }
     path_buf_put(name);
-    if (rc == 0) {
-        rc = exec_script(s);
-    }
-    if (rc == 0) {
-        rc = exec_classify(s);
-    }
-    if (rc == 0 && exec_cap_withheld(&s->id.cap, current_proc->cred)) {
-        rc = -EPERM;
-    }
-    if (rc == 0) {
-        exec_ids(s);
-        exec_layout(s);
-        rc = uimage_place(&s->args, s->argc, s->envc);
-    }
-    if (rc == 0) {
-        rc = exec_build(s);
+    exec_file_close(&s->prog);
+    if (rc == 0 && exec_commit_check(s) != 0) {
+        rc = -ENOMEM;
     }
     if (rc == 0) {
         rc = exec_files_stage(s);

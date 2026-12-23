@@ -38,11 +38,11 @@ The boot calls `krandom_seed` after it has started the timer and read the clock 
 
 Without a complete key, `krandom_seed` reads the time-stamp counter (`arch_cycles`, RDTSC), the boot time in seconds that the CMOS clock gave (`rtc_boot_epoch` in `sys/clock.c`, 0 when the clock could not be read) and the tick count `kernel_ticks`, which the local APIC timer or the 8254 advances. It mixes them into four words for `krandom_reseed` and records `KRANDOM_SRC_JITTER`. These values differ between boots but an observer can estimate them, so the source is untrusted.
 
-The file has no code of its own for a host build. The host test gives `krandom_seed` the four values it reads, `arch_random`, `arch_cycles`, `rtc_boot_epoch` and `kernel_ticks`, from a model.
+The file has no code of its own for a host build. The host test gives `krandom_seed` the four values it reads, `arch_random`, `arch_cycles`, `rtc_boot_epoch` and `kernel_ticks`, from a model, and the draws a spinlock that counts its holds.
 
 ### Locking and context
 
-The state is static in `krandom.c`, under a spinlock of its own, `krandom`, taken with interrupts off, so that no two draws get one byte: `getrandom` and a UDP socket's choice of a port draw without the big lock (`sys/proc/smp.h`). `krandom_bytes` lets the lock go after each 256 bytes, so a long draw beside another processor's is pieces of the stream. Any context may draw, an interrupt handler among them; TCP draws its key in `tcp_listen` and `tcp_connect` all the same, before the first SYN needs it.
+The state is static in `krandom.c`, under a spinlock of its own, `krandom`, taken with interrupts off, with nothing taken under it, so that no two draws get one byte: `getrandom`, an execve's layout and stack and a UDP socket's choice of a port draw without the big lock (`sys/proc/smp.h`). `krandom_bytes` lets the lock go after each 256 bytes, so a long draw beside another processor's is pieces of the stream. Any context but an NMI may draw, with any lock held, an interrupt handler among them; TCP draws its key in `tcp_listen` and `tcp_connect` all the same, before the first SYN needs it. `krandom_seed` is called once, at boot, before another processor or a program runs.
 
 ## Limits
 

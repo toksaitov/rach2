@@ -339,13 +339,17 @@ static void uimage_keep_auxv(struct uimage *u, const unsigned long *aux)
 static int uimage_next(struct uwin *w, uintptr_t *str)
 {
     while (*str < w->u->top) {
-        uint8_t *p = uwin_at(w, *str);
+        uint32_t room = PAGE_SIZE - (uint32_t)(*str & (PAGE_SIZE - 1u));
+        const char *p = (const char *)uwin_at(w, *str);
+        uint32_t len;
 
         if (p == NULL) {
             return -1;
         }
-        (*str)++;
-        if (*p == 0) {
+        len = (uint32_t)k_strnlen(p, room);
+        *str += len;
+        if (len < room) {
+            (*str)++;
             break;
         }
     }
