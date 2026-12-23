@@ -1,5 +1,5 @@
 # Microsoft's Stable build and its browser callback entry.
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   version = "1.150.0";
   package = pkgs.runCommand "vscode-${version}-upstream" {
@@ -17,6 +17,13 @@ let
   '';
 in
 {
+  fonts.fontconfig.confPackages = lib.mkIf config.fonts.fontconfig.enable [
+    (import ./font-cache.nix {
+      inherit pkgs package;
+      fonts = config.fonts.packages;
+    })
+  ];
+
   rach2.apps.code = {
     inherit package;
     program = "usr/share/code/bin/code";
