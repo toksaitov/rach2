@@ -29,6 +29,13 @@
 /* The most file data that one read asks for. */
 #define CHUNK (128u * 1024u)
 
+/* The most sectors that the kernel reads ahead of a chunk. A page in memory can
+ * carry the mark that an earlier program's reading ahead left on it. A read
+ * that meets the mark starts the next window of up to 128 KiB,
+ * POSIX_FADV_RANDOM or not, and marks that window's first page in turn, so the
+ * next chunk's read starts one too, and so on to the file's end. */
+#define AHEAD (128u * 1024u / SECTOR)
+
 /* An inode of ext2 names the first 12 blocks of its file, and each block of
  * its map 1024 more, or 1024 blocks of the map. The cache of the disk's blocks
  * fills a run of 128 KiB when it lacks one of them. */
@@ -41,7 +48,9 @@
 #define OTHER_READS  64u
 #define OTHER_WRITES 256u
 
-/* A request in progress alone calls for a short rest first. */
+/* While a request is in progress, or more came than was asked for, it looks
+ * again after each STEP_MS, for PROBE_MS at most. */
+#define STEP_MS  1
 #define PROBE_MS 20
 
 /* How long the disks must rest from sustained activity before it goes on. */
@@ -64,6 +73,14 @@ struct disk_sample {
     unsigned long busy; /* requests in progress */
 };
 
+/* What the disks did during a rest. */
+struct moved {
+    uint64_t reads;   /* sectors read */
+    uint64_t writes;  /* sectors written */
+    uint64_t elapsed; /* the rest's length in ms */
+    int late;         /* it ended LATE_MS late or more */
+};
+
 struct reader {
     struct disk_sample seen; /* disk counts at the last look */
     uint64_t other_reads;  /* unmatched read sectors in the current window */
@@ -79,7 +96,9 @@ struct reader {
     unsigned errors;  /* files whose reads failed */
     unsigned waits;   /* times it gave way */
     unsigned waited;  /* milliseconds it gave way */
-    int trace;       /* print each pause and unsuccessful rest */
+    unsigned probes;  /* times it looked again */
+    unsigned probed;  /* milliseconds it looked again */
+    int trace;       /* print each look and rest that found others */
 };
 
 static unsigned char buffer[CHUNK];
@@ -171,7 +190,7 @@ static int active(uint64_t reads, uint64_t writes)
     return reads > OTHER_READS || writes > OTHER_WRITES;
 }
 
-/** Trace the conditions of a pause or a rest that was not quiet. */
+/** Trace a look after a read, or a rest, that did not find the disks quiet. */
 static void trace_activity(const struct reader *r, const char *event,
                            const struct disk_sample *was, uint64_t elapsed,
                            uint64_t own, uint64_t reads, uint64_t writes, int late)
@@ -186,45 +205,67 @@ static void trace_activity(const struct reader *r, const char *event,
     }
 }
 
-/**
- * Sleep for `delay` ms, and for QUIET_MS thereafter until the disks are quiet
- * and a rest has ended on time. Returns 0, -1 when memory is no longer plenty,
- * -2 if the disk counts cannot be read, or -3 at the time limit.
- */
-static int wait_quiet(struct reader *r, unsigned delay)
+/** Take `reads` sectors from `*own`, those that this program may have caused,
+ * and return the ones beyond it. */
+static uint64_t beyond(uint64_t *own, uint64_t reads)
 {
-    struct disk_sample was;
-    uint64_t start, elapsed, reads, writes;
-    int late, again;
+    uint64_t mine = reads < *own ? reads : *own;
 
+    *own -= mine;
+    return reads - mine;
+}
+
+/** Sleep for `delay` ms and give what the disks did meanwhile in `*m`. Returns
+ * 0, -2 if the disk counts cannot be read, or -3 at the time limit. */
+static int rest(struct reader *r, unsigned delay, struct moved *m)
+{
+    const struct timespec t = {0, delay * 1000000L};
+    struct disk_sample was = r->seen;
+    uint64_t start = now_ms();
+
+    nanosleep(&t, NULL);
+    r->at = now_ms();
+    if (r->at >= r->end) {
+        return -3;
+    }
     if (disk_sample(&r->seen) != 0) {
         return -2;
     }
-    do {
-        const struct timespec rest = {0, delay * 1000000L};
+    m->reads = r->seen.reads - was.reads;
+    m->writes = r->seen.writes - was.writes;
+    m->elapsed = r->at - start;
+    m->late = m->elapsed > delay + LATE_MS;
+    return 0;
+}
 
+/**
+ * Rest for QUIET_MS at a time until the disks were quiet in one rest that
+ * ended on time. `own` is the most sectors that a request of this program's
+ * may still bring. Returns 0, -1 when memory is no longer plenty, -2 if the
+ * disk counts cannot be read, or -3 at the time limit.
+ */
+static int wait_quiet(struct reader *r, uint64_t own)
+{
+    struct disk_sample was;
+    struct moved m;
+    uint64_t reads;
+    int again, rc;
+
+    do {
         was = r->seen;
-        start = now_ms();
-        nanosleep(&rest, NULL);
-        r->at = now_ms();
-        if (!memory_is_plenty()) {
-            return -1;
+        rc = rest(r, QUIET_MS, &m);
+        if (rc == 0 && !memory_is_plenty()) {
+            rc = -1;
         }
-        if (r->at >= r->end) {
-            return -3;
+        if (rc != 0) {
+            return rc;
         }
-        if (disk_sample(&r->seen) != 0) {
-            return -2;
-        }
-        elapsed = r->at - start;
-        reads = r->seen.reads - was.reads;
-        writes = r->seen.writes - was.writes;
-        late = elapsed > delay + LATE_MS;
-        again = r->seen.busy || active(reads, writes) || late;
+        reads = beyond(&own, m.reads);
+        own = 0;
+        again = r->seen.busy || active(reads, m.writes) || m.late;
         if (again) {
-            trace_activity(r, "rest", &was, elapsed, 0, reads, writes, late);
+            trace_activity(r, "rest", &was, m.elapsed, m.reads - reads, reads, m.writes, m.late);
         }
-        delay = QUIET_MS;
     } while (again);
     r->other_reads = 0;
     r->other_writes = 0;
@@ -232,28 +273,70 @@ static int wait_quiet(struct reader *r, unsigned delay)
     return 0;
 }
 
-/** Rest after finding other activity and account for the whole pause. */
-static int pause_reader(struct reader *r, unsigned delay)
+/** Give way to others, by wait_quiet, and account for the whole pause. `late`
+ * says whether a read or a rest had ended late. */
+static int pause_reader(struct reader *r, uint64_t own, int late)
 {
     uint64_t start = now_ms();
-    int rc = wait_quiet(r, delay);
+    int rc;
 
+    trace_activity(r, "pause", &r->seen, 0, own, r->other_reads, r->other_writes, late);
+    rc = wait_quiet(r, own);
     r->waits++;
     r->waited += (unsigned)(now_ms() - start);
     return rc;
 }
 
 /**
- * Look, after a chunk, at what others do, `own` being the most sectors that
- * this program has had read since the last look: give way while they use the
- * disks or keep it waiting. Returns 0, -1 when memory is no longer plenty,
- * -2 if the disk counts cannot be read, or -3 at the time limit.
+ * Tell a request of the kernel's reading ahead, which the last read started,
+ * from another program's: look each STEP_MS until one of them has passed with
+ * no request in progress. Of what the disks read, `own` sectors at most are
+ * this program's, and none once no request is in progress, since it asks for
+ * nothing meanwhile. Give way when others transfer too much, a step ends late
+ * or a request is still in progress after PROBE_MS. Returns what wait_quiet does.
  */
-static int give_way(struct reader *r, uint64_t own)
+static int probe(struct reader *r, uint64_t own)
+{
+    uint64_t start = now_ms(), took = 0;
+    struct moved m = {0};
+    int done = 0, idle, rc;
+
+    while (!done && !m.late && (!r->seen.busy || took < PROBE_MS) &&
+           !active(r->other_reads, r->other_writes)) {
+        idle = !r->seen.busy;
+        if (idle) {
+            own = 0;
+        }
+        rc = rest(r, STEP_MS, &m);
+        if (rc != 0) {
+            return rc;
+        }
+        r->other_reads += beyond(&own, m.reads);
+        r->other_writes += m.writes;
+        done = idle && !r->seen.busy;
+        took = r->at - start;
+    }
+    r->probes++;
+    r->probed += (unsigned)took;
+    if (done && !m.late && !active(r->other_reads, r->other_writes)) {
+        return 0;
+    }
+    return pause_reader(r, own, m.late);
+}
+
+/**
+ * Look, after a chunk, at what others do, `asked` being the most sectors that
+ * this program has asked for since the last look: give way while they use the
+ * disks or keep it waiting. The kernel can have read AHEAD sectors more, which
+ * are taken for its own only when probe then sees the disks rest. Returns 0,
+ * -1 when memory is no longer plenty, -2 if the disk counts cannot be read, or
+ * -3 at the time limit.
+ */
+static int give_way(struct reader *r, uint64_t asked)
 {
     struct disk_sample was = r->seen;
-    uint64_t reads, start, elapsed;
-    int late, sustained;
+    uint64_t reads, others, start, elapsed, own = asked;
+    int late;
 
     if (disk_sample(&r->seen) != 0) {
         return -2;
@@ -271,20 +354,22 @@ static int give_way(struct reader *r, uint64_t own)
         r->other_reads = 0;
         r->other_writes = 0;
     }
-    r->other_reads += reads > own ? reads - own : 0;
-    r->other_writes += r->seen.writes - was.writes;
     if (r->bytes - r->looked >= MEMORY_STEP) {
         r->looked = r->bytes;
         if (!memory_is_plenty()) {
             return -1;
         }
     }
-    sustained = active(r->other_reads, r->other_writes);
-    if (!r->seen.busy && !late && !sustained) {
+    others = beyond(&own, reads);
+    r->other_writes += r->seen.writes - was.writes;
+    if (!r->seen.busy && !late && !active(r->other_reads + others, r->other_writes)) {
+        r->other_reads += others;
         return 0;
     }
-    trace_activity(r, "pause", &was, elapsed, own, r->other_reads, r->other_writes, late);
-    return pause_reader(r, late || sustained ? QUIET_MS : PROBE_MS);
+    own = asked + AHEAD;
+    r->other_reads += beyond(&own, reads);
+    trace_activity(r, "look", &was, elapsed, asked, r->other_reads, r->other_writes, late);
+    return late ? pause_reader(r, own, late) : probe(r, own);
 }
 
 /** Give the block of a file's map that names page `page`, counted from 1, or 0
@@ -412,8 +497,8 @@ static int read_file(struct reader *r, const char *path, uint64_t size, char *ru
         return -2;
     }
     if (r->seen.busy) {
-        trace_activity(r, "open pause", &r->seen, 0, 0, r->other_reads, r->other_writes, 0);
-        rc = pause_reader(r, PROBE_MS);
+        trace_activity(r, "open", &r->seen, 0, 0, r->other_reads, r->other_writes, 0);
+        rc = probe(r, 0);
     }
     r->at = now_ms();
     for (run = strtok(runs, ","); run && rc == 0; run = strtok(NULL, ",")) {
@@ -480,10 +565,11 @@ static int read_list(struct reader *r, const char *path)
     fclose(f);
     fprintf(stderr,
             "read-ahead: %s: %" PRIu64 " MiB of %u files in %" PRIu64
-            " ms, %u left out, %u read errors, gave way %u times for %u ms\n",
+            " ms, %u left out, %u read errors, gave way %u times for %u ms"
+            ", looked again %u times for %u ms\n",
             name, (r->bytes - was.bytes) >> 20, r->files - was.files, now_ms() - start,
             r->changed - was.changed, r->errors - was.errors, r->waits - was.waits,
-            r->waited - was.waited);
+            r->waited - was.waited, r->probes - was.probes, r->probed - was.probed);
     return rc < 0 ? rc : rc || r->errors != was.errors;
 }
 
@@ -510,7 +596,7 @@ int main(int argc, char **argv)
     }
     r.trace = getenv("RACH2_READ_AHEAD_TRACE") != NULL;
     r.end = now_ms() + LIMIT_MS;
-    rc = memory_is_plenty() ? wait_quiet(&r, QUIET_MS) : -1;
+    rc = !memory_is_plenty() ? -1 : disk_sample(&r.seen) != 0 ? -2 : wait_quiet(&r, 0);
     for (i = 1; i < argc && rc >= 0; i++) {
         rc = read_list(&r, argv[i]);
         status |= rc > 0;
