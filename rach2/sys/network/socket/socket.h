@@ -19,10 +19,16 @@
  * A stream is guarded by its own lock (socklock.h): a call takes it with
  * `socket_lock`, a segment or a timer with `socket_lock_spin`, and what those
  * find of a socket that a call has they leave to that call. What a stream sends
- * goes through the parts of the network that `net_lock` guards, so a call
- * takes that lock too, for as long as it sends. Every other type is changed by
- * its calls under the big lock and `net_lock` both, and by an arrival under
- * `net_lock` alone.
+ * goes through the rest of the network, so a call enters a bracket too
+ * (`net_enter`), for as long as it sends.
+ *
+ * The calls of a datagram, raw or packet socket take the same lock. An arrival
+ * does not: what it reads, the socket's addresses and its filter among it,
+ * changes under `net_lock` alone, while no packet is in the stack, and what it
+ * writes, the queue, the error and the count of drops, has a lock of its own,
+ * `rx_lock`, since two processors may deliver to one socket. A netlink socket
+ * is guarded by the big lock and `net_lock` both, and what the kernel queues on
+ * it by `net_lock`.
  */
 
 #define SOCK_STREAM         1 /* TCP */
@@ -526,8 +532,8 @@ typedef struct socket {
  * Take `sock` for a call, as Linux's lock_sock, waiting while another call has
  * it; nothing for a netlink socket, which the big lock guards. The caller may
  * sleep, holds no spinlock, and may sleep and copy to and from user memory
- * while it has the socket. What an arrival reads or writes of a datagram, raw
- * or packet socket changes under `net_lock` as well.
+ * while it has the socket. What an arrival reads of a datagram, raw or packet
+ * socket changes under `net_lock` as well, and what it writes under `rx_lock`.
  */
 void socket_lock(struct socket *sock);
 
@@ -727,7 +733,7 @@ uint8_t socket_hops6(const struct socket *sock, const uint8_t *dst, int ifindex)
 
 /** Give back every multicast membership `sock` holds (IPV6_JOIN_GROUP),
  * one join of its interface each, as the socket's end does. The caller
- * holds `net_lock`. */
+ * holds `net_lock`, or with no membership to give back is in any bracket. */
 void socket_leave_groups6(struct socket *sock);
 
 /**
@@ -743,8 +749,9 @@ void socket_unref(struct socket *sock);
 
 /** `socket_unref` for a stream the caller has, by `socket_lock` or
  * `socket_lock_spin`, and whose record it holds past this (`socket_hold`, or
- * a block of the socket's), so that it can let the lock go. Any context, under
- * `net_lock`. */
+ * a block of the socket's), so that it can let the lock go. The stream is a
+ * connection no descriptor has, so it listens to nothing and is in no group.
+ * Any context, inside a bracket of either kind. */
 void socket_unref_locked(struct socket *sock);
 
 /**

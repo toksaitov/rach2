@@ -5234,10 +5234,10 @@ static void procfs_run_counts(struct procfs_text *t)
  *
  * `loopback_dropped` is the datagrams dropped on a full loopback backlog,
  * the sum of /proc/net/softnet_stat's second column, of which the first is
- * logged, and `loopback_peak` is the most it has held at once; the
- * `loopback_delivered_` counts are its datagrams
- * delivered by the tick, by the idle wait and at the exit of a system call,
- * and `loopback_left_idle` is those a tick found on it while every processor
+ * logged, and `loopback_peak` is the most one processor's has held at once;
+ * the `loopback_delivered_` counts are the backlogs' datagrams
+ * delivered by their timers, by the idle wait and at the exit of a system
+ * call, and `loopback_left_idle` is those a timer found while every processor
  * was halted in an idle wait, which waited for the timer.
  *
  * `drm_vblank_timer_skipped` is the frames the DRM core's vblank timers
