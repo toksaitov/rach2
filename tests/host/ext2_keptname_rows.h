@@ -132,7 +132,8 @@ static int kept_whole(void)
 
 /**
  * A file of `bytes` that loses both its names, the first removal kept back
- * and the second its last, and a new file that takes its inode and blocks: no
+ * and the second its last, kept back too but for a file with a pointer
+ * block, and a new file that takes its inode and blocks: no
  * state has a name on the inode cleared, on the new file or on a file cut
  * short. One with a pointer block is judged at stops of the kernel alone: its
  * pointers are cleared after the names' removals with no flush between, so a
@@ -159,8 +160,9 @@ static void kept_last_row(uint32_t bytes)
         made = writes_made;
         check(rc == 0 && OPS->unlink(&mnt, a, "x") == 0 && writes_made == made,
               "the removal of one writes nothing");
-        check(rc == 0 && OPS->unlink(&mnt, b, "x") == 0 && writes_made >= made + 2,
-              "that of its last writes both");
+        check(rc == 0 && OPS->unlink(&mnt, b, "x") == 0 &&
+                  (newname_stops ? writes_made >= made + 2 : writes_made == made),
+              "that of its last writes both, or nothing where the free follows it");
         check(newname_file(b, "new", 1) == 0 && OPS->sync(&mnt) == 0, "a new file made and synced");
         newname_put_dir(b);
         newname_put_dir(a);
@@ -260,7 +262,7 @@ static void kept_crossed_unlink(struct spinlock *lock)
     for (e = em->newdirs[crossed.first & (EXT2_NEWDIR_HASH - 1u)]; e && e->ino != crossed.first;
          e = e->next) {
     }
-    if (e && e->cut_at == ~(uint64_t)0) {
+    if (e && e->cutting) {
         host_spin_hook = 0;
         crossed.rc = OPS->unlink(&mnt, crossed.dir, "x");
     }

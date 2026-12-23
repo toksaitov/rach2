@@ -1737,16 +1737,16 @@ static int inode_order(struct ext2_mount *em, uint32_t ino)
  * (`bcache_sync_block_ordered`), as Linux's `ext2_handle_dirsync` writes a
  * directory's pages after every change of its entries (fs/ext2/dir.c:440-447,
  * called at 470, 557, 611 and 650 in Linux 6.12.115). The removal of an
- * inode's last name takes it, so that the name is on the device before the
- * inode is freed, gives up its blocks or is given to another file: those
- * changes are not all of blocks that carry orders. The write stays in the
- * disk's own cache, and the operation's later changes of inode tables and
- * directories are ordered after it, so that the disk is flushed before one
- * of them is written and a loss of power never leaves the name on an inode
- * already cleared. `fsync`, `sync` and an unmount flush the rest. The
- * removal of a name of a file that keeps another takes DIR_ORDER
- * (`removal_keep`): only the file's lower count follows it, in its table
- * block, which carries orders.
+ * inode's last name takes it where the free changes a block that carries no
+ * order (`free_follows`), so that the name is on the device before the inode
+ * is freed, gives up its blocks or is given to another file. The write
+ * stays in the disk's own cache, and the operation's later changes of inode
+ * tables and directories are ordered after it, so that the disk is flushed
+ * before one of them is written and a loss of power never leaves the name on
+ * an inode already cleared. `fsync`, `sync` and an unmount flush the rest. The
+ * removal of any other name the device has takes DIR_ORDER (`removal_keep`):
+ * only the inode's lower count or its free follows it, in its table block,
+ * which carries orders.
  *
  * A name added takes DIR_ORDER when the operation's next step depends on
  * it, as a rename's removal of the old name does, and DIR_BACK when it is
@@ -1838,7 +1838,7 @@ static void newdirs_sweep(struct ext2_mount *em, int all)
             struct ext2_newdir *e = *link;
             uint64_t at = e->at > e->cut_at ? e->at : e->cut_at;
 
-            if (all || (at != ~(uint64_t)0 && (pending == 0 || at < pending))) {
+            if (all || (!e->cutting && at != ~(uint64_t)0 && (pending == 0 || at < pending))) {
                 *link = e->next;
                 e->next = gone;
                 gone = e;
@@ -1910,17 +1910,19 @@ static void newdir_named(struct ext2_mount *em, uint32_t ino, uint32_t dir, uint
 }
 
 /*
- * The removals kept back. The removal of a name of a file that keeps another
- * waits in the cache, its block written once for all the names removed from
- * it, where a write for each made a tree of links slow to remove. The file's
- * lower count waits for the block (`dir_commit`), so no stop leaves a count
- * below the names. A power cut may leave the name, on its file, as ext4 on
- * Linux may until its journal commits; what follows on the name's absence
- * otherwise finds it on the device, as if each removal had been written at
- * its call: the free of an inode and the fsync of any file, by the mark of
- * the last one (`ext2_removals_commit`), and the removal of its directory
- * and a name added in another block of it, which may be the same name, by the
- * directory's record (`removal_settle`, `removal_order`).
+ * The removals kept back. The removal of a name of a file that keeps another,
+ * and of the last name of a file or a directory whose free may follow it
+ * (`free_follows`), waits in the cache, its block written once for all the
+ * names removed from it, where a write for each made a tree slow to remove.
+ * The inode's lower count, or its free, waits for the block (`dir_commit`),
+ * so no stop leaves a count below the names or a name on a freed inode. A
+ * power cut may leave the name, on its file whole or its directory empty, as
+ * ext4 on Linux may until its journal commits; what follows on the name's
+ * absence otherwise finds it on the device, as if each removal had been
+ * written at its call: the free of any other inode and the fsync of any file,
+ * by the records of all directories (`ext2_removals_commit`), and the removal
+ * of its directory and a name added in another block of it, which may be the
+ * same name, by the directory's record (`removal_settle`, `removal_order`).
  */
 
 /** The cache block of the removals kept back from directory `ino`, or 0. It
@@ -1976,7 +1978,7 @@ static int removal_keep(struct ext2_mount *em, const struct ext2_node *d, uint64
         e = *newdir_link(em, d->ino);
         if (e) {
             e->cut = (uint32_t)blk;
-            e->cut_at = ~(uint64_t)0;
+            e->cutting = 1;
         }
         spin_unlock_irqrestore(&em->newdir_lock, flags);
         if (e) {
@@ -1998,6 +2000,7 @@ static void removal_kept(struct ext2_mount *em, const struct ext2_node *d)
 
     if (e) {
         e->cut_at = at;
+        e->cutting = 0;
     }
     if (at > em->removed_at) {
         em->removed_at = at;
@@ -2005,27 +2008,67 @@ static void removal_kept(struct ext2_mount *em, const struct ext2_node *d)
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
 
+/** The directory of the least number above `after` in the chain `bucket` with
+ * removals kept back that no `ext2_removals_commit` has written, with their
+ * block in `*blk` and the mark of the last in `*at`, or 0 for none. */
+static uint32_t removal_next(struct ext2_mount *em, uint32_t bucket, uint32_t after, uint32_t *blk,
+                             uint64_t *at)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock), ino = 0;
+    const struct ext2_newdir *e;
+
+    for (e = em->newdirs[bucket]; e; e = e->next) {
+        if (e->cut_at != 0 && e->cut_at != e->cut_written && e->ino > after &&
+            (ino == 0 || e->ino < ino)) {
+            ino = e->ino;
+            *blk = e->cut;
+            *at = e->cut_at;
+        }
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return ino;
+}
+
+/** Note in the record of directory `ino`, when it has one still, that its
+ * removals kept back by the mark `at` are written. */
+static void removal_written(struct ext2_mount *em, uint32_t ino, uint64_t at)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    struct ext2_newdir *e = *newdir_link(em, ino);
+
+    if (e) {
+        e->cut_written = at;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+}
+
 /**
- * Write every removal kept back on the mount, with the other directory blocks
- * dirty since before the last of them, each after what it waits for, and
- * leave them in the disk's cache: before an inode is freed, one of whose
- * names may be among them, and before an fsync, so that what was removed
- * before it is gone once it returns. It finds none once they are written. 0,
- * or -errno.
+ * Write every removal kept back on the mount, by the records of the
+ * directories, each block after what it waits for, and leave them in the
+ * disk's cache: before an inode is freed whose free may not follow them
+ * (`free_follows`), one of whose names may be among them, and before an
+ * fsync, so that what was removed before it is gone once it returns. No other
+ * directory block goes, since the names of a tree just made may be thousands
+ * and wait for as many inodes. Each directory is written once, however fast
+ * others remove names from it meanwhile. It finds none once they are written.
+ * 0, or -errno.
  */
 int ext2_removals_commit(struct ext2_mount *em)
 {
-    uint64_t upto, blk;
+    uint64_t upto, at = 0;
     uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    uint32_t i, ino, blk = 0;
     int rc = 0;
 
-    upto = em->removed_at;
+    upto = em->removed_at; /* 0 when none has been kept back since the last call */
     spin_unlock_irqrestore(&em->newdir_lock, flags);
-    if (upto == 0) {
-        return 0;
-    }
-    while (rc == 0 && bcache_entry_pending(em->dev, upto, &blk) != 0 && blk != ~(uint64_t)0) {
-        rc = bcache_sync_block_ordered(em->dev, blk);
+    for (i = 0; rc == 0 && upto != 0 && i < EXT2_NEWDIR_HASH; i++) {
+        for (ino = 0; rc == 0 && (ino = removal_next(em, i, ino, &blk, &at)) != 0;) {
+            rc = bcache_sync_block_ordered(em->dev, blk);
+            if (rc == 0) {
+                removal_written(em, ino, at);
+            }
+        }
     }
     flags = spin_lock_irqsave(&em->newdir_lock);
     if (rc == 0 && em->removed_at == upto) {
@@ -2249,6 +2292,37 @@ static int name_unwritten(struct ext2_mount *em, struct ext2_node *d, const stru
     d->named_ino[i] = 0;
     return d->named_blk == off >> BCACHE_BLOCK_SHIFT &&
            bcache_dirtied(em->dev, d->named_blk) == dirtied;
+}
+
+/** Whether `name_unwritten` may answer yes for the removal of a name of `n`
+ * from `d`, with the notes left as they are: a write of the block between
+ * this look and the removal has it answer no. */
+static int name_noted(struct ext2_mount *em, const struct ext2_node *d, const struct ext2_node *n)
+{
+    int i;
+
+    for (i = 0; i < EXT2_NAMED && d->named_ino[i] != n->ino; i++) {
+    }
+    return i < EXT2_NAMED && d->named_dirtied != 0 &&
+           bcache_dirtied(em->dev, d->named_blk) == d->named_dirtied;
+}
+
+/**
+ * Whether the free of `n`, a file or a directory about to lose its last name,
+ * may follow the removal of that name in the cache: what it changes is then
+ * its part of the inode table, which takes the operation's orders, and the
+ * bitmaps and descriptors, which go after that part (`bit_turn`), so nothing
+ * gives its inode or a block of it to another file before the name is off the
+ * medium. A pointer block and an attribute block take no order, so a file
+ * with either has the removal written at its call.
+ */
+static int free_follows(const struct ext2_mount *em, const struct ext2_node *n)
+{
+    if (ext2_em_strict(em) || n->file_acl != 0) {
+        return 0;
+    }
+    return ext2_fast_link(em, n) || (n->block[EXT2_NDIR] == 0 && n->block[EXT2_NDIR + 1] == 0 &&
+                                     n->block[EXT2_NDIR + 2] == 0);
 }
 
 /**
@@ -2739,9 +2813,10 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
 }
 
 /** Remove an entry as `dir_remove_at` does that names a file with other
- * names, and keep the removal back in the cache, with the operation's later
- * changes ordered after it (`removal_keep`), or write it at once without
- * memory for that. 0, or -errno. */
+ * names, or one whose free may follow (`free_follows`), and keep the removal
+ * back in the cache, with the operation's later changes ordered after it
+ * (`removal_keep`), or write it at once without memory for that. 0, or
+ * -errno. */
 static int dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
                            uint32_t prev_at, const struct ext2_scan *sc)
 {
@@ -3116,15 +3191,18 @@ static int child_unlinked(struct ext2_mount *em, struct ext2_node *c)
  * again at the last put, which logs one that fails there. Either failure
  * was reported where it arose or is a device's. An inode with no name left
  * goes once the removals of its other names are written, which may have been
- * kept back (`ext2_removals_commit`).
+ * kept back (`ext2_removals_commit`), but where `follows` says that its table
+ * block waits for them all and its free for that (`free_follows`).
  */
-static void child_drop_link(struct ext2_mount *em, struct ext2_node *c)
+static void child_drop_link(struct ext2_mount *em, struct ext2_node *c, int follows)
 {
     if (c->nlink > 0) {
         ext2_node_nlink_set(c, c->nlink - 1);
     }
     if (c->nlink == 0) {
-        (void)ext2_removals_commit(em);
+        if (!follows) {
+            (void)ext2_removals_commit(em);
+        }
         (void)child_unlinked(em, c);
     } else {
         c->parent_unsure = 1;
@@ -3353,7 +3431,8 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * has had no name in goes in the cache alone (`dir_remove_new`). For any
  * other, a file with other names loses this one after those are on the
  * medium (`links_commit`), and the removal is kept back in the cache
- * (`removal_keep`), but for a file whose lower count the file-write batch
+ * (`removal_keep`), the last name's too where the free may follow it
+ * (`free_follows`), but for a file whose lower count the file-write batch
  * would store later with no order after it. Once the entry is gone the
  * call has happened, and a failed store of the times or of the count fails
  * nothing (`child_drop_link`); that of a count to follow a removal kept back
@@ -3389,7 +3468,8 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : dir_remove_new(em, d, at, prev, &sc, gone);
     if (rc == 1) {
         rc = links_commit(em, n);
-        keep = n->nlink > 1 && !ext2_em_strict(em) && !ext2_writeback_keeps(em, n);
+        keep = (gone ? free_follows(em, n) && !name_noted(em, d, n) : !ext2_em_strict(em)) &&
+               !ext2_writeback_keeps(em, n);
         if (rc == 0) {
             rc = keep ? dir_remove_kept(em, d, at, prev, &sc)
                       : dir_remove_at(em, d, at, prev, &sc, gone);
@@ -3398,7 +3478,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == 0) {
         ext2_stamp(d, T_MTIME | T_CTIME);
         (void)ext2_inode_times_later(em, d);
-        child_drop_link(em, n);
+        child_drop_link(em, n, keep);
         if (keep && n->unstored && removal_settle(em, d->ino) == 0) {
             (void)bcache_flush(em->dev);
         }
@@ -3530,8 +3610,11 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * Linux. Once the entry is gone the call has happened, and a failed store
  * of the parent or the free of the inode fails nothing (`dir_lose_parent`,
  * `child_unlinked`). A name the device has never had goes in the cache
- * alone (`dir_remove_new`). The batch is drained first. The caller holds the
- * parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
+ * alone (`dir_remove_new`), and the removal of any other is kept back there
+ * where the free may follow it (`free_follows`), once the removals kept back
+ * from the directory itself are written. The batch is drained first. The
+ * caller holds the parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS,
+ * or -errno.
  */
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
@@ -3540,7 +3623,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     struct ext2_node *c = 0;
     struct ext2_scan sc;
     uint32_t at, prev;
-    int rc, empty = 0;
+    int rc, empty = 0, keep = 0;
 
     rc = ext2_assert_writable(mnt, em);
     if (rc != 0) {
@@ -3567,13 +3650,19 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     }
     if (rc == 0) {
         rc = dir_remove_new(em, d, at, prev, &sc, 0);
-        rc = rc == 1 ? dir_remove_at(em, d, at, prev, &sc, 0) : rc;
+        keep = rc == 1 && free_follows(em, c);
+    }
+    if (rc == 1) {
+        rc = keep ? dir_remove_kept(em, d, at, prev, &sc) : dir_remove_at(em, d, at, prev, &sc, 0);
     }
     if (rc == 0) {
         ext2_node_nlink_set(c, 0);
         c->unlinked = 1;
         dir_lose_parent(em, d, 1);
         (void)child_unlinked(em, c);
+        if (keep && (d->unstored || c->unstored) && removal_settle(em, d->ino) == 0) {
+            (void)bcache_flush(em->dev);
+        }
     }
     child_give(em, c);
     return rc;
@@ -3966,7 +4055,7 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
         return rc;
     }
     if (victim) {
-        child_drop_link(em, victim);
+        child_drop_link(em, victim, 0);
     }
     rc = od != nd ? path_commit(em, nd) : 0;
     if (rc != 0) {

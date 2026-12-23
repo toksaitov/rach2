@@ -521,12 +521,15 @@ struct ext2_turn {
  * in the cache block `blk`, in place at the mark `at` (`bcache_marks`), or ~0
  * until it is written, and 0 for a directory with its name on the medium (see
  * `path_commit`). And the names removed from it that are kept back, all in
- * its cache block `cut`, the last at the mark `cut_at`, ~0 while one is being
- * removed and 0 for none (see `removal_keep`). */
+ * its cache block `cut`, the last at the mark `cut_at`, 0 for none, with
+ * `cutting` set while one is being removed (see `removal_keep`), and
+ * `cut_written` the mark up to which `ext2_removals_commit` has written
+ * them. */
 struct ext2_newdir {
     struct ext2_newdir *next;
     uint32_t ino, dir, blk, cut;
-    uint64_t at, cut_at;
+    int cutting;
+    uint64_t at, cut_at, cut_written;
 };
 
 /* The chains of a mount's new directories, a power of two, and how many it

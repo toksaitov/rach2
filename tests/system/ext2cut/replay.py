@@ -151,9 +151,10 @@ COPY_FILES = 120
 # The directories and the files of load.c's `again`: a file's name outside the
 # directory, the new file that takes an inode; its name in the directory, which
 # a second file is given, and the link to file AGAIN_LAST that takes its place
-# there; and the name of a file renamed to it.
-AGAIN_DIRS = r"/again(/d|/keep)?"
-AGAIN = re.compile(r"/again/(?:(keep/|w\.|t\.)(\d+)|d/([ah])-(\d{190}))")
+# there; the name of a file renamed to it; and the same of a directory, with
+# the file in it.
+AGAIN_DIRS = r"/again(/d|/keep|/e(/a-\d{190})?)?"
+AGAIN = re.compile(r"/again/(?:(keep/|w\.|t\.|u\.)(\d+)|[de]/([ah])-(\d{190})(/f)?)")
 AGAIN_LAST = 999
 # The files of load.c's `saves`, and the generations each is saved in after
 # its first, SAVE_ROUNDS there.
@@ -571,7 +572,7 @@ class Reader:
                 return [pattern("a", 0, i), pattern("a", 1, i)]
             if m.group(3) == "h":
                 return pattern("w", 0, AGAIN_LAST)
-            return pattern("w" if m.group(1) == "w." else "a", int(m.group(1) == "t."), i)
+            return pattern("w" if m.group(1) == "w." else "a", int(m.group(1) in ("t.", "u.")), i)
         if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+|/trap", path):
             return b""
         if path == "/ballast":

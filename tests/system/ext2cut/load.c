@@ -47,6 +47,7 @@
  * fill a block of the directory, so that a name made again after another has
  * taken its place goes into another block. */
 #define AGAIN_NAME  VOLUME "/again/d/%c-%0190ld"
+#define AGAIN_DIR   VOLUME "/again/e/%c-%0190ld"
 /* The last of the files of `again` that part the others' inodes, which
  * replay.py has too, and how many they are: a block of the inode table. */
 #define AGAIN_LAST  999
@@ -1119,6 +1120,56 @@ static void runtime(long rounds)
 }
 
 /**
+ * The same with the names of `n` directories, for `again`: each holds a
+ * synced file, which is removed with its only name, and then the directory.
+ * A link takes the room of its name, which is given again in another block, to
+ * a new directory with a new synced file in it, to a new synced file, or by
+ * the rename of a file synced long before.
+ */
+static void again_dirs(long n)
+{
+    char dir[256], file[264], fill[64], other[256];
+    long i, k;
+
+    snprintf(fill, sizeof(fill), VOLUME "/again/w.%d", AGAIN_LAST);
+    require(mkdir(VOLUME "/again/e", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(dir, sizeof(dir), AGAIN_DIR, 'a', i);
+        snprintf(file, sizeof(file), AGAIN_DIR "/f", 'a', i);
+        snprintf(other, sizeof(other), VOLUME "/again/u.%ld", i);
+        require(mkdir(dir, 0755) == 0, dir);
+        put(file, 'a', 0, i, 0);
+        put(other, 'a', 1, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(file, sizeof(file), AGAIN_DIR "/f", 'a', i);
+        snprintf(other, sizeof(other), VOLUME "/again/u.%ld", i);
+        note_synced(file);
+        note_synced(other);
+    }
+    for (k = 0; k < n; k++) {
+        i = k * 23 % n;
+        snprintf(dir, sizeof(dir), AGAIN_DIR, 'a', i);
+        snprintf(file, sizeof(file), AGAIN_DIR "/f", 'a', i);
+        remove_last(file);
+        removing(dir);
+        require(rmdir(dir) == 0, dir);
+        snprintf(other, sizeof(other), AGAIN_DIR, 'h', i);
+        require(link(fill, other) == 0, other);
+        if (k % 3 == 2) {
+            snprintf(other, sizeof(other), VOLUME "/again/u.%ld", i);
+            move(other, dir);
+            require(rename(other, dir) == 0, dir);
+            continue;
+        }
+        require(k % 3 == 1 || mkdir(dir, 0755) == 0, dir);
+        put(k % 3 == 1 ? dir : file, 'a', 1, i, 1);
+        note_synced(k % 3 == 1 ? dir : file);
+    }
+}
+
+/**
  * Give `n` names a second time: `n` files have a name each in one directory
  * and another outside it, all synced. Then, a file of another block after
  * each, its name in the directory is removed. Of every fourth file the last
@@ -1131,7 +1182,7 @@ static void runtime(long rounds)
  * inodes in other blocks of the table than the `n`, whose counts wait for
  * the removals, so that nothing but the directory's own order puts a removal
  * before the rename. The console names each file synced and each change
- * before it.
+ * before it. Then the names of directories go the same way (`again_dirs`).
  */
 static void again(long n)
 {
@@ -1189,6 +1240,7 @@ static void again(long n)
             sync();
         note_synced(name);
     }
+    again_dirs(n / 2);
     say("ext2cut: given again\n");
 }
 

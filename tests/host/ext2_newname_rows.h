@@ -353,17 +353,21 @@ static void newname_written_row(void)
     newname_judge(newname_moved, "each state keeps one of its two names");
 }
 
-/** Whether neither name shows the older file. */
+/** Whether the name the device never had does not show the older file, and the
+ * one it had, whose removal is kept back, shows either file whole or none. */
 static int newname_newer(void)
 {
-    return (newname_absent("/a/cfg") || newname_is("/a/cfg", 1)) &&
+    return (newname_absent("/a/cfg") || newname_is("/a/cfg", 0) || newname_is("/a/cfg", 1)) &&
            (newname_absent("/b/cfg") || newname_is("/b/cfg", 1)) && newname_is("/a/new", 1);
 }
 
 /**
  * An older file under the name of a newer one: `cfg`, on the medium and as a
  * link in a new directory, is removed in both and given to a newer file.
- * From the return of the removals on, no state has the older file there.
+ * From the return of the removals on, no state has the older file under the
+ * name in the new directory, and none under the other once the sync has
+ * returned; before that its removal may be in the cache still, and the name
+ * then leads to the older file, whole.
  */
 static void newname_older_row(void)
 {
@@ -386,7 +390,12 @@ static void newname_older_row(void)
         newname_put_dir(b);
         newname_put_dir(a);
     }
-    newname_judge(newname_newer, "no state has the older file under a name given to the newer");
+    newname_judge(newname_newer, "no state has the older file under a name given to the newer, "
+                                 "but the one the device had, whole");
+    use_image(wimg, wbytes);
+    check(mount_ro() == 0 && newname_is("/a/cfg", 1) && newname_is("/b/cfg", 1),
+          "and the volume synced has the newer under both");
+    unmount_image();
 }
 
 /** The rows of the removal of names the device has never had. */

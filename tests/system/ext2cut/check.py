@@ -39,8 +39,9 @@ cut after each write too. The case `again` gives names a second time: it
 removes the names of synced files that keep another, one block of the directory
 after another, lets a link take each one's room, and gives the name again in
 another block, to a new file or by the rename of a synced one, and takes the
-last name of every fourth file, whose inode a new file takes; no name may stand
-twice in the directory.
+last name of every fourth file, whose inode a new file takes; then it does so
+with directories, each with a synced file that goes first; no name may stand
+twice in its directory.
 The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
 in two processes, on a volume without `large_file`. The case `saves` syncs 300
