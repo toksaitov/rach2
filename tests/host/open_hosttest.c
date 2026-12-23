@@ -377,6 +377,8 @@ static struct vfs_mount mount;
 static struct vfs_mount cwd_proc = {.type = &vfs_procfs_type};
 static struct vpath proc_root = {.kind = VNODE_PROC_DIR};
 static int cwd_refs, reused_pid, queue_flushes;
+/* A row follows the link of a descriptor of the model's process. */
+static int proc_links;
 static struct synth_owner cwd_owner;
 static int node, handle, moved;
 static int failures, allocations, opens, releases, refs, leaves, truncates;
@@ -2955,11 +2957,13 @@ const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 }
 
 /** The model exposes no proc namespace links. */
-uint32_t procfs_ns_ino(int pid, int kind)
+int procfs_ns_hold(int pid, int kind, int use_real, struct ns_common **out)
 {
     (void)pid;
     (void)kind;
-    return 0;
+    (void)use_real;
+    *out = NULL;
+    return -ENOENT;
 }
 
 /** No namespace link can be opened in the model. */
@@ -3096,6 +3100,9 @@ static void resolve_closes(const struct vpath *vp)
  * the directory descriptor as its task lookup fails. */
 int procfs_resolve_id(const struct vpath *vp)
 {
+    if (proc_links && vp->kind == VNODE_PROC_FD_LINK) {
+        return vp->pid;
+    }
     if (reused_pid && vp->pid == reused_pid && vp->kind == VNODE_PROC_FD_DIR)
         return reused_pid;
     resolve_closes(vp);
@@ -3171,14 +3178,24 @@ uint32_t procfs_fd_link_ino(const struct vpath *vp, int id)
     return 0;
 }
 
-/** Fail the row: no row's path is of /proc. */
+/** An open descriptor's link in the rows that follow one (`proc_links`); any
+ * other row fails, whose path is not of /proc. */
 int procfs_fd_link_mode(int pid, int fd, uint32_t *mode)
 {
     (void)pid;
     (void)fd;
     (void)mode;
-    check(0, "unexpected /proc lookup");
-    return -ENOENT;
+    check(proc_links, "unexpected /proc lookup");
+    return proc_links ? 0 : -ENOENT;
+}
+
+/** The copy of a descriptor of the caller's in the rows that follow its link
+ * (`proc_links`); any other row fails, whose path is not of /proc. */
+int procfs_fd_hold(int pid, int fd, int use_real, struct fd_entry *out)
+{
+    (void)use_real;
+    check(proc_links && pid == (int)proc.pid, "unexpected /proc lookup");
+    return proc_links && fd_peek_hold(&proc, fd, out) == 0 ? 0 : -ENOENT;
 }
 
 /** Fail the row: no row's path is of /proc. */
@@ -3302,7 +3319,7 @@ int procfs_fd_dir_access(int kind, int pid, int want, int use_real)
     (void)pid;
     (void)want;
     (void)use_real;
-    return -ENOENT;
+    return proc_links ? 0 : -ENOENT;
 }
 
 /** No descriptor is of /proc, so a lookup has no owner to set. */
@@ -4551,6 +4568,20 @@ static void read_only_order(void)
     row_end();
 }
 
+/** The stat of what /proc/PID/fd/`fd` of the model's process names. */
+static int32_t followed_stat(int fd, struct kstat *st)
+{
+    struct vpath link = {.kind = VNODE_PROC_FD_LINK};
+    int32_t rc;
+
+    link.pid = (int)proc.pid;
+    link.procfd = fd;
+    proc_links = 1;
+    rc = proc_fd_follow_stat(&link, st, 0);
+    proc_links = 0;
+    return rc;
+}
+
 /**
  * A followed /proc/PID/fd link returns a mounted file's getattr error and
  * releases its temporary description reference on success and failure.
@@ -4572,12 +4603,12 @@ static void proc_fd_stat_errors(void)
             fd_slot(proc.fds, fd)->type = directory ? FD_TYPE_DIR : FD_TYPE_FILE;
             ofd = fd_slot(proc.fds, fd)->ofd;
             getattr_error = -EIO;
-            check(synth_fd_stat((int)proc.pid, fd, &st) == -EIO,
+            check(followed_stat(fd, &st) == -EIO,
                   "a followed descriptor stat returns the getattr error");
             check(ofd->refcount == 1 && releases == 0,
                   "a failed followed stat releases only its temporary reference");
             getattr_error = 0;
-            check(synth_fd_stat((int)proc.pid, fd, &st) == 0 && st.st_mode == 0106777,
+            check(followed_stat(fd, &st) == 0 && st.st_mode == 0106777,
                   "a successful followed stat reports the file's attributes");
             check(ofd->refcount == 1 && releases == 0,
                   "a successful followed stat releases only its temporary reference");
@@ -4633,7 +4664,7 @@ static void proc_fd_stat_closed(void)
         stat_closed_fd = fd;
         held = allocations_held();
         before = allocations;
-        rc = synth_fd_stat((int)proc.pid, fd, &st);
+        rc = followed_stat(fd, &st);
         check(failing ? rc == -ENOENT : rc == 0 && st.st_mode == 010666 && st.st_ino == 77,
               failing ? "a followed stat of a gone process's fd directory is ENOENT"
                       : "a followed stat reports the pipe");
@@ -6695,7 +6726,6 @@ static void departed_proc_open(void)
     char buf[64];
     int outside, fd;
     struct vfs_ref ref = {&cwd_proc, &proc_root};
-    struct vpath link = {.kind = VNODE_PROC_FD_LINK};
     fd_entry_t *entry;
 
     proc_root.kind = VNODE_PROC_NS_DIR;
@@ -6714,7 +6744,7 @@ static void departed_proc_open(void)
                   !__builtin_strcmp(buf, "/proc/7/ns/..") && openat2_dir(fd, buf, &outside) == 0,
               "both at walks keep the departed descriptor as their anchor");
         proc_root.kind = VNODE_PROC_PID;
-        check(proc_fd_open_from(&link, entry, 0) == -ESRCH,
+        check(proc_fd_open_from(entry, 0) == -ESRCH,
               "a proc link reopen checks read permission on its original inode");
         check(root_check(&ref) == -ESRCH && cred_access_ref(&ref, CRED_R, 0) == -ESRCH,
               "root and inode checks use the permission hook");
