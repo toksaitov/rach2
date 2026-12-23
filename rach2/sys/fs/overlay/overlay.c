@@ -915,5 +915,6 @@ void overlay_start(void)
     ovl_ops.handle_node = ovl_handle_node;
     ovl_node_ops(&ovl_ops);
     ovl_names_ops(&ovl_ops);
+    ovl_listing_ops(&ovl_ops);
     (void)vfs_register_type(&vfs_overlay_type);
 }

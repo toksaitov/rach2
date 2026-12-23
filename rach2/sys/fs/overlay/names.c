@@ -1,4 +1,4 @@
-/* Merged directory streams and updates to the upper namespace. */
+/* Changes of names, made in the upper layer. */
 
 #include "overlay.h"
 
@@ -14,8 +14,7 @@ static const char *pending_attr(const struct ovl_fs *fs)
     return fs->userxattr ? "user.overlay.rach2.whiteout" : "trusted.overlay.rach2.whiteout";
 }
 
-/** Read a directory's pending whiteout into a VFS_NAME_MAX + 1 byte buffer. */
-static int get_pending(const struct ovl_fs *fs, unsigned level, void *dir, char *name)
+int ovl_pending_name(const struct ovl_fs *fs, unsigned level, void *dir, char *name)
 {
     struct vfs_xattr arg = {VFS_XATTR_GET, NULL, NULL, VFS_NAME_MAX, 0};
     int rc, i;
@@ -49,7 +48,7 @@ int ovl_pending_at(const struct ovl_fs *fs, unsigned level, void *dir, const cha
 {
     char pending[VFS_NAME_MAX + 1];
     const char *at = pending;
-    int rc = get_pending(fs, level, dir, pending);
+    int rc = ovl_pending_name(fs, level, dir, pending);
 
     if (rc) {
         return rc;
@@ -59,279 +58,6 @@ int ovl_pending_at(const struct ovl_fs *fs, unsigned level, void *dir, const cha
         at++;
     }
     return *name == *at;
-}
-
-/** Return a directory record's visibility when read from level i. */
-static int visible(const struct ovl_fs *fs, const struct ovl_node *dir, unsigned i,
-                   const struct vfs_dirent *ent)
-{
-    struct vfs_stat st;
-    void *node = NULL;
-    unsigned j;
-    int rc;
-
-    if (ent->type == VFS_DT_OF(OVL_CHR) || ent->type == VFS_DT_UNKNOWN) {
-        rc = ovl_child(fs->layer[i].mnt, dir->real[i], ent->name, &node, &st);
-        if (rc) {
-            return rc == -ENOENT ? 0 : rc;
-        }
-        ovl_put_real(fs->layer[i].mnt, node);
-        if (ovl_whiteout(&st)) {
-            return 0;
-        }
-    }
-    for (j = dir->first; j < i; j++) {
-        rc = ovl_child(fs->layer[j].mnt, dir->real[j], ent->name, &node, NULL);
-        if (!rc) {
-            ovl_put_real(fs->layer[j].mnt, node);
-            return 0;
-        }
-        if (rc != -ENOENT) {
-            return rc;
-        }
-        rc = ovl_pending_at(fs, j, dir->real[j], ent->name);
-        if (rc) {
-            return rc < 0 ? rc : 0;
-        }
-    }
-    return 1;
-}
-
-/** Reset or discard a directory stream's current backing handle. */
-void ovl_dir_reset(const struct ovl_fs *fs, struct ovl_file *f)
-{
-    if (f->dir_handle) {
-        vfs_release(fs->layer[f->dir_level].mnt, f->dir_handle);
-        f->dir_handle = NULL;
-    }
-    f->dir_level = f->node->first;
-    f->dir_cursor = 0;
-    f->dir_pos = 0;
-}
-
-/** The next record of the layer the stream `f` stands in, whose directory
- * there is `node`, opened when the stream has no handle on it: 1, 0 at its
- * end, or a negative errno. */
-static int layer_next(const struct ovl_fs *fs, struct ovl_file *f, void *node,
-                      struct vfs_dirent *ent)
-{
-    struct vfs_mount *real = fs->layer[f->dir_level].mnt;
-    int rc = 0, entered = ovl_layer_enter(real);
-
-    if (!f->dir_handle) {
-        rc = vfs_open_node(real, node, 0, &f->dir_handle);
-    }
-    if (!rc) {
-        rc = vfs_readdir(real, f->dir_handle, &f->dir_cursor, ent);
-    }
-    ovl_layer_leave(real, entered);
-    return rc;
-}
-
-/** Advance a stream to the next name whose layer wins the lookup. */
-static int dir_next(const struct ovl_fs *fs, struct ovl_file *f, struct vfs_dirent *ent)
-{
-    void *node;
-    int rc;
-
-    while (f->dir_level < f->node->end) {
-        node = f->node->real[f->dir_level];
-        rc = node ? layer_next(fs, f, node, ent) : 0;
-        if (rc < 0) {
-            return rc;
-        }
-        if (rc == 0) {
-            if (f->dir_handle) {
-                vfs_release(fs->layer[f->dir_level].mnt, f->dir_handle);
-                f->dir_handle = NULL;
-            }
-            f->dir_cursor = 0;
-            f->dir_level++;
-        } else if (!ovl_dots(ent->name)) {
-            rc = visible(fs, f->node, f->dir_level, ent);
-            if (rc) {
-                ent->ino |= (uint64_t)f->dir_level << 56;
-                return rc;
-            }
-        }
-    }
-    return 0;
-}
-
-/** The entry of the directory at `*cursor`: 0 is ".", 1 is "..", and each
- * name shown follows. The stream `f` goes on from its last place, or for one
- * before that from the start. 1, 0 at the end, or a negative errno. The caller
- * holds `fs->tree` to read. */
-static int entry_at(const struct ovl_fs *fs, struct ovl_file *f, uint32_t *cursor,
-                    struct vfs_dirent *ent)
-{
-    const struct ovl_node *n;
-    struct vfs_stat st;
-    int rc;
-
-    if (*cursor < f->dir_pos || *cursor == 0) {
-        ovl_dir_reset(fs, f);
-    }
-    if (*cursor < 2) {
-        n = *cursor && f->node->parent ? f->node->parent : f->node;
-        rc = vfs_getattr(fs->layer[n->first].mnt, n->real[n->first], &st);
-        if (!rc) {
-            k_memcpy(ent->name, *cursor ? ".." : ".", *cursor ? 3 : 2);
-            ent->ino = st.ino | (uint64_t)n->first << 56;
-            ent->type = VFS_DT_DIR;
-            ent->is_dir = 1;
-            f->dir_pos = ++*cursor;
-            rc = 1;
-        }
-        return rc;
-    }
-    if (f->dir_pos < 2) {
-        f->dir_pos = 2;
-    }
-    do {
-        rc = dir_next(fs, f, ent);
-        if (rc <= 0) {
-            return rc;
-        }
-    } while (f->dir_pos++ < *cursor);
-    *cursor = f->dir_pos;
-    return rc;
-}
-
-/** The entry of a merged directory at the cursor. The description's lock keeps
- * the stream to one reader, and `fs->tree` keeps what the layers show still
- * for the length of a record. */
-static int ovl_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
-                       struct vfs_dirent *ent)
-{
-    struct ovl_fs *fs = mnt->priv;
-    int rc;
-
-    down_read(&fs->tree);
-    rc = entry_at(fs, handle, cursor, ent);
-    up_read(&fs->tree);
-    return rc;
-}
-
-/* A listing in one call (`ovl_iterate`): the stream, and the caller's cursor
- * and function. */
-struct listing {
-    struct ovl_file *f;
-    uint32_t *cursor;
-    vfs_dirent_put put;
-    void *arg;
-    int ended; /* the function refused an entry */
-};
-
-/** The `vfs_dirent_put` of a layer's directory whose names no layer above can
- * hide: give the caller's function the entry, or end the layer's listing
- * before one that may be a whiteout, which takes a look at its inode
- * (`visible`), or that the function refuses. */
-static int pass_entry(void *arg, const struct vfs_dirent *ent, uint32_t next)
-{
-    struct listing *l = arg;
-    struct ovl_file *f = l->f;
-    struct vfs_dirent out;
-
-    (void)next;
-    if (ovl_dots(ent->name)) {
-        return 0;
-    }
-    if (ent->type == VFS_DT_OF(OVL_CHR) || ent->type == VFS_DT_UNKNOWN) {
-        return 1;
-    }
-    out = *ent;
-    out.ino |= (uint64_t)f->dir_level << 56;
-    l->ended = l->put(l->arg, &out, f->dir_pos + 1);
-    if (!l->ended) {
-        *l->cursor = ++f->dir_pos;
-    }
-    return l->ended;
-}
-
-/** Give the entries of the first layer that shows the directory, from the
- * stream's place on, in one call of that layer: 0 at their end or where
- * `pass_entry` ended them, or a negative errno. */
-static int first_layer(const struct ovl_fs *fs, struct listing *l)
-{
-    struct ovl_file *f = l->f;
-    struct vfs_mount *real = fs->layer[f->dir_level].mnt;
-    int rc = 0, entered = ovl_layer_enter(real);
-
-    if (!f->dir_handle) {
-        rc = vfs_open_node(real, f->node->real[f->dir_level], 0, &f->dir_handle);
-    }
-    if (!rc) {
-        rc = vfs_iterate(real, f->dir_handle, &f->dir_cursor, pass_entry, l);
-    }
-    ovl_layer_leave(real, entered);
-    return rc;
-}
-
-/** Give the entry at the caller's cursor by a look at each layer above it: 1,
- * 0 at the end or when the caller's function refused it, or a negative errno.
- * After a refusal the stream is back before the entry, so that the next call
- * finds its place without reading the directory from the start again. */
-static int one_entry(const struct ovl_fs *fs, struct listing *l)
-{
-    struct ovl_file *f = l->f;
-    struct vfs_dirent ent;
-    unsigned level = f->dir_level;
-    uint32_t at = f->dir_cursor, pos = f->dir_pos, next = *l->cursor;
-    int rc;
-
-    k_memset(&ent, 0, sizeof(ent));
-    rc = entry_at(fs, f, &next, &ent);
-    if (rc <= 0) {
-        return rc;
-    }
-    l->ended = l->put(l->arg, &ent, next);
-    if (!l->ended) {
-        *l->cursor = next;
-        return 1;
-    }
-    if (pos == *l->cursor && pos >= 2) {
-        if (f->dir_level != level && f->dir_handle) {
-            vfs_release(fs->layer[f->dir_level].mnt, f->dir_handle);
-            f->dir_handle = NULL;
-        }
-        f->dir_level = level;
-        f->dir_cursor = at;
-        f->dir_pos = pos;
-    }
-    return 0;
-}
-
-/** The `iterate` of `vfs_ops`: the entries `ovl_readdir` would give one by
- * one, in one hold of `fs->tree`. Those of the first layer that shows the
- * directory, which are all of most directories, come in one call of that
- * layer, as Linux's `ovl_iterate` hands a directory of one layer to it
- * (fs/overlayfs/readdir.c). */
-static int ovl_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
-                       void *arg)
-{
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_file *f = handle;
-    struct listing l;
-    int rc;
-
-    l.f = f;
-    l.cursor = cursor;
-    l.put = put;
-    l.arg = arg;
-    l.ended = 0;
-    down_read(&fs->tree);
-    do {
-        rc = 0;
-        if (*cursor >= 2 && *cursor == f->dir_pos && f->dir_level == f->node->first) {
-            rc = first_layer(fs, &l);
-        }
-        if (rc == 0 && !l.ended) {
-            rc = one_entry(fs, &l);
-        }
-    } while (rc > 0);
-    up_read(&fs->tree);
-    return rc;
 }
 
 /** Return whether the underlying layers have an entry at this name. */
@@ -438,7 +164,7 @@ static int settle_pending(const struct ovl_fs *fs, void *dir)
     struct vfs_ref upper;
     char name[VFS_NAME_MAX + 1];
     void *node;
-    int rc = get_pending(fs, 0, dir, name);
+    int rc = ovl_pending_name(fs, 0, dir, name);
 
     if (rc || !name[0]) {
         return rc;
@@ -763,21 +489,6 @@ static int make_node(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     return make_entry(mnt, dir, &make, node);
 }
 
-/** Check a directory for any visible entry besides dot and dot-dot. */
-static int empty_dir(struct ovl_fs *fs, struct ovl_node *node)
-{
-    struct ovl_file f;
-    struct vfs_dirent ent;
-    int rc;
-
-    k_memset(&f, 0, sizeof(f));
-    f.node = node;
-    f.dir_level = node->first;
-    rc = dir_next(fs, &f, &ent);
-    ovl_dir_reset(fs, &f);
-    return rc > 0 ? -ENOTEMPTY : rc;
-}
-
 /** Hide a lower name by renaming a staged whiteout into the upper layer. */
 static int hide_lower(struct ovl_fs *fs, const struct vfs_ref *dir, const char *name, int exchange)
 {
@@ -906,7 +617,7 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
         rc = directory ? -ENOTDIR : -EISDIR;
     }
     if (!rc && directory) {
-        rc = empty_dir(fs, n);
+        rc = ovl_dir_empty(fs, n);
     }
     if (!rc) {
         rc = ovl_copy_up(mnt, dir);
@@ -997,7 +708,7 @@ static int rename_target(struct vfs_mount *mnt, const struct vfs_stat *src, stru
     if (directory != ((dst.mode & OVL_TYPE) == OVL_DIR)) {
         return directory ? -ENOTDIR : -EISDIR;
     }
-    return directory ? empty_dir(mnt->priv, old) : 0;
+    return directory ? ovl_dir_empty(mnt->priv, old) : 0;
 }
 
 /** Return whether the destination sits below the directory being moved. */
@@ -1172,8 +883,6 @@ static int rename_entry(struct vfs_mount *mnt, void *oldparent, const char *oldn
 /** Install the directory and namespace operations on the overlay type. */
 void ovl_names_ops(struct vfs_ops *ops)
 {
-    ops->readdir = ovl_readdir;
-    ops->iterate = ovl_iterate;
     ops->create = create_file;
     ops->mkdir = make_dir;
     ops->symlink = make_link;

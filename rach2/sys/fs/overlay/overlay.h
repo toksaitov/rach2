@@ -79,10 +79,13 @@ struct ovl_file {
     unsigned layer;
     struct open_file real;
     fd_entry_t behind; /* a descriptor on `real`, for reading, in no table */
-    void *dir_handle;  /* open handle of the current directory layer */
-    unsigned dir_level;
-    uint32_t dir_cursor; /* backing directory position */
-    uint32_t dir_pos;    /* merged directory position */
+    /* The listing of a directory (listing.c). */
+    void *dir_handle;    /* the open directory of the layer it stands in, or NULL */
+    unsigned dir_level;  /* that layer */
+    int dir_merges;      /* a layer below that one has the directory too */
+    uint32_t dir_cursor; /* the place in that layer's directory */
+    uint32_t dir_pos;    /* the names given, "." and ".." among them */
+    struct ovl_met *met; /* the names of the layers above; NULL for none */
 };
 
 extern const struct vfs_type vfs_overlay_type;
@@ -174,14 +177,25 @@ const char *ovl_opaque_name(const struct ovl_fs *fs);
 /** Read a backing directory's opaque marker or return a negative errno. */
 int ovl_opaque(const struct ovl_fs *fs, unsigned level, void *dir);
 
+/** Read the name of a directory's pending whiteout into a VFS_NAME_MAX + 1 byte
+ * buffer, "" for none: 0 or a negative errno. */
+int ovl_pending_name(const struct ovl_fs *fs, unsigned level, void *dir, char *name);
+
 /** Return whether a pending whiteout hides an absent backing name. */
 int ovl_pending_at(const struct ovl_fs *fs, unsigned level, void *dir, const char *name);
 
 /** Return the base mount, with the type's private state. */
 struct vfs_mount *ovl_base(struct vfs_mount *mnt);
 
-/** Close a directory stream's active backing layer and reset its position. */
+/** Bring a directory's listing back to its start, with nothing open. */
 void ovl_dir_reset(const struct ovl_fs *fs, struct ovl_file *f);
+
+/** Whether the merged directory `dir` shows no name but "." and "..": 0,
+ * -ENOTEMPTY, or another negative errno. The caller holds `fs->tree`. */
+int ovl_dir_empty(const struct ovl_fs *fs, struct ovl_node *dir);
+
+/** Add the listing of a directory to the overlay type. */
+void ovl_listing_ops(struct vfs_ops *ops);
 
 /** Whether an overlay handle is backed by its writable upper layer. */
 int overlay_upper(const struct vfs_mount *mnt, const void *handle);
