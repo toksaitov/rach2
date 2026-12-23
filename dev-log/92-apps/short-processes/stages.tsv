@@ -1,0 +1,155 @@
+kernel	cpus	program	create	stage	calls	elapsed_us	held_us	wait_us
+rach	1	static	fork	syscall 57	1000	9889	10319	0
+rach	1	static	fork	syscall 59	1000	32507	32641	0
+rach	1	static	fork	syscall 9	1	3	0	0
+rach	1	static	fork	vector 14	7106	0	361	0
+rach	1	static	fork	syscall 231	0	0	16115	0
+rach	1	static	fork	syscall 61	1000	14212	2478	0
+rach	1	static	vfork	syscall 58	1000	37200	5241	0
+rach	1	static	vfork	syscall 59	1000	24741	25569	0
+rach	1	static	vfork	syscall 9	1	3	0	0
+rach	1	static	vfork	vector 14	4116	0	367	0
+rach	1	static	vfork	syscall 231	0	0	19557	0
+rach	1	static	vfork	syscall 61	1000	23163	1905	0
+rach	1	dynamic	fork	syscall 57	1000	12667	12711	0
+rach	1	dynamic	fork	syscall 59	1000	40809	40927	0
+rach	1	dynamic	fork	syscall 257	34000	64244	46439	0
+rach	1	dynamic	fork	syscall 9	132001	123839	43288	0
+rach	1	dynamic	fork	syscall 10	33000	22547	3459	0
+rach	1	dynamic	fork	vector 14	248588	0	21891	0
+rach	1	dynamic	fork	syscall 231	0	0	101118	0
+rach	1	dynamic	fork	syscall 61	1000	82992	11654	0
+rach	1	dynamic	vfork	syscall 58	1000	75920	8981	0
+rach	1	dynamic	vfork	syscall 59	1000	40565	41951	0
+rach	1	dynamic	vfork	syscall 257	34000	78896	56164	0
+rach	1	dynamic	vfork	syscall 9	132001	143744	50192	0
+rach	1	dynamic	vfork	syscall 10	33000	27332	4242	0
+rach	1	dynamic	vfork	vector 14	245627	0	26635	0
+rach	1	dynamic	vfork	syscall 231	0	0	125577	0
+rach	1	dynamic	vfork	syscall 61	1000	160463	13434	0
+linux	1	static	fork	__x64_sys_execve	1000	37258.810	-	-
+linux	1	static	fork	kernel_clone	1000	18263.940	-	-
+linux	1	static	fork	__x64_sys_wait4	1000	18132.580	-	-
+linux	1	static	fork	do_wait	1000	17713.510	-	-
+linux	1	static	fork	copy_process	1000	17019.160	-	-
+linux	1	static	fork	do_wp_page	3003	3528.196	-	-
+linux	1	static	fork	filemap_map_pages	2000	1654.179	-	-
+linux	1	static	fork	do_anonymous_page	1687	1637.199	-	-
+linux	1	static	fork	release_task	1000	1321.284	-	-
+linux	1	static	fork	exit_files	1000	512.230	-	-
+linux	1	static	fork	do_exit	1000	0.000	-	-
+linux	1	static	vfork	kernel_clone	1000	42991.660	-	-
+linux	1	static	vfork	__x64_sys_execve	1000	32642.930	-	-
+linux	1	static	vfork	__x64_sys_wait4	1000	20438.100	-	-
+linux	1	static	vfork	do_wait	1000	19982.240	-	-
+linux	1	static	vfork	copy_process	1000	6105.292	-	-
+linux	1	static	vfork	do_anonymous_page	1710	2450.440	-	-
+linux	1	static	vfork	release_task	1000	1244.334	-	-
+linux	1	static	vfork	filemap_map_pages	1000	606.227	-	-
+linux	1	static	vfork	exit_files	1000	562.387	-	-
+linux	1	static	vfork	do_exit	1000	0.000	-	-
+linux	1	dynamic	fork	__x64_sys_mmap	132000	475516.200	-	-
+linux	1	dynamic	fork	filemap_map_pages	153943	113668.700	-	-
+linux	1	dynamic	fork	__x64_sys_mprotect	33000	104226.100	-	-
+linux	1	dynamic	fork	__x64_sys_execve	1000	85226.070	-	-
+linux	1	dynamic	fork	__x64_sys_openat	34000	84316.300	-	-
+linux	1	dynamic	fork	__x64_sys_wait4	1000	64745.500	-	-
+linux	1	dynamic	fork	do_wait	1000	63797.500	-	-
+linux	1	dynamic	fork	do_wp_page	37003	63637.090	-	-
+linux	1	dynamic	fork	do_anonymous_page	23220	33887.120	-	-
+linux	1	dynamic	fork	kernel_clone	1000	31928.180	-	-
+linux	1	dynamic	fork	copy_process	1000	29987.520	-	-
+linux	1	dynamic	fork	release_task	1000	2847.007	-	-
+linux	1	dynamic	fork	exit_files	1000	1035.376	-	-
+linux	1	dynamic	fork	do_exit	1000	0.000	-	-
+linux	1	dynamic	vfork	__x64_sys_mmap	132000	457539.000	-	-
+linux	1	dynamic	vfork	__x64_sys_wait4	1000	193679.500	-	-
+linux	1	dynamic	vfork	do_wait	1000	192808.600	-	-
+linux	1	dynamic	vfork	kernel_clone	1000	123141.700	-	-
+linux	1	dynamic	vfork	filemap_map_pages	152914	118947.900	-	-
+linux	1	dynamic	vfork	__x64_sys_mprotect	33000	97743.750	-	-
+linux	1	dynamic	vfork	__x64_sys_openat	34000	94014.650	-	-
+linux	1	dynamic	vfork	__x64_sys_execve	1000	74073.450	-	-
+linux	1	dynamic	vfork	do_wp_page	34000	53489.520	-	-
+linux	1	dynamic	vfork	do_anonymous_page	23248	32445.480	-	-
+linux	1	dynamic	vfork	copy_process	1000	11169.170	-	-
+linux	1	dynamic	vfork	release_task	1001	2657.281	-	-
+linux	1	dynamic	vfork	exit_files	1001	1027.368	-	-
+linux	1	dynamic	vfork	do_exit	1001	0.000	-	-
+rach	4	static	fork	syscall 57	1000	34614	34921	0
+rach	4	static	fork	syscall 59	1000	80343	80263	279
+rach	4	static	fork	syscall 9	1	2	0	0
+rach	4	static	fork	vector 14	7115	0	742	3
+rach	4	static	fork	syscall 231	0	0	40328	30
+rach	4	static	fork	syscall 61	1000	61843	20309	6383
+rach	4	static	vfork	syscall 58	1000	92701	19253	0
+rach	4	static	vfork	syscall 59	1000	45706	45807	2
+rach	4	static	vfork	syscall 9	1	3	0	0
+rach	4	static	vfork	vector 14	4129	0	346	19
+rach	4	static	vfork	syscall 231	0	0	19358	13
+rach	4	static	vfork	syscall 61	1000	33224	16396	414
+rach	4	dynamic	fork	syscall 57	1000	43408	43421	2
+rach	4	dynamic	fork	syscall 59	1000	42361	42502	4
+rach	4	dynamic	fork	syscall 257	34000	49195	35045	185
+rach	4	dynamic	fork	syscall 9	132001	93440	30873	128
+rach	4	dynamic	fork	syscall 10	33000	21131	2298	127
+rach	4	dynamic	fork	vector 14	248575	0	16738	26
+rach	4	dynamic	fork	syscall 231	0	0	111884	14
+rach	4	dynamic	fork	syscall 61	1000	176471	61270	11525
+rach	4	dynamic	vfork	syscall 58	1000	190146	27868	0
+rach	4	dynamic	vfork	syscall 59	1000	56565	56747	0
+rach	4	dynamic	vfork	syscall 257	34000	47446	33870	396
+rach	4	dynamic	vfork	syscall 9	132001	94646	32326	1375
+rach	4	dynamic	vfork	syscall 10	33000	21225	2762	144
+rach	4	dynamic	vfork	vector 14	245569	0	15004	2125
+rach	4	dynamic	vfork	syscall 231	0	0	97476	34
+rach	4	dynamic	vfork	syscall 61	1000	140597	55507	1733
+linux	4	static	fork	__x64_sys_execve	1000	75088.690	-	-
+linux	4	static	fork	kernel_clone	1000	58071.580	-	-
+linux	4	static	fork	copy_process	1000	32719.076	-	-
+linux	4	static	fork	do_wp_page	5003	9614.085	-	-
+linux	4	static	fork	__x64_sys_wait4	1000	21117.081	-	-
+linux	4	static	fork	do_wait	1000	20424.362	-	-
+linux	4	static	fork	do_anonymous_page	1722	3892.415	-	-
+linux	4	static	fork	filemap_map_pages	2000	2564.663	-	-
+linux	4	static	fork	release_task	1000	2189.378	-	-
+linux	4	static	fork	exit_files	1000	1151.298	-	-
+linux	4	static	fork	do_exit	1000	0.000	-	-
+linux	4	static	vfork	kernel_clone	1000	155072.670	-	-
+linux	4	static	vfork	__x64_sys_execve	1000	80236.270	-	-
+linux	4	static	vfork	__x64_sys_wait4	1000	23675.805	-	-
+linux	4	static	vfork	do_wait	1000	23013.449	-	-
+linux	4	static	vfork	copy_process	1000	14758.760	-	-
+linux	4	static	vfork	do_anonymous_page	1735	4217.263	-	-
+linux	4	static	vfork	release_task	1000	2037.133	-	-
+linux	4	static	vfork	exit_files	1000	1073.787	-	-
+linux	4	static	vfork	filemap_map_pages	1000	906.750	-	-
+linux	4	static	vfork	do_exit	1000	0.000	-	-
+linux	4	dynamic	fork	__x64_sys_wait4	1000	170460.738	-	-
+linux	4	dynamic	fork	do_wait	1000	169037.389	-	-
+linux	4	dynamic	fork	__x64_sys_mmap	132000	465976.960	-	-
+linux	4	dynamic	fork	kernel_clone	1000	81996.982	-	-
+linux	4	dynamic	fork	copy_process	1000	45445.119	-	-
+linux	4	dynamic	fork	filemap_map_pages	153941	111578.370	-	-
+linux	4	dynamic	fork	__x64_sys_execve	1000	102497.500	-	-
+linux	4	dynamic	fork	__x64_sys_mprotect	33000	97144.290	-	-
+linux	4	dynamic	fork	do_wp_page	39003	68279.340	-	-
+linux	4	dynamic	fork	__x64_sys_openat	34000	82699.660	-	-
+linux	4	dynamic	fork	do_anonymous_page	23212	35981.386	-	-
+linux	4	dynamic	fork	release_task	1001	3691.786	-	-
+linux	4	dynamic	fork	exit_files	1001	1242.407	-	-
+linux	4	dynamic	fork	do_exit	1001	0.000	-	-
+linux	4	dynamic	vfork	kernel_clone	1000	403836.120	-	-
+linux	4	dynamic	vfork	__x64_sys_wait4	1000	159501.360	-	-
+linux	4	dynamic	vfork	do_wait	1000	158246.330	-	-
+linux	4	dynamic	vfork	__x64_sys_mmap	132000	455423.820	-	-
+linux	4	dynamic	vfork	__x64_sys_execve	1000	127116.100	-	-
+linux	4	dynamic	vfork	filemap_map_pages	152938	113392.440	-	-
+linux	4	dynamic	vfork	__x64_sys_mprotect	33000	95509.560	-	-
+linux	4	dynamic	vfork	__x64_sys_openat	34000	80071.830	-	-
+linux	4	dynamic	vfork	copy_process	1000	21730.960	-	-
+linux	4	dynamic	vfork	do_wp_page	34000	56806.204	-	-
+linux	4	dynamic	vfork	do_anonymous_page	23241	36581.456	-	-
+linux	4	dynamic	vfork	release_task	1000	3540.254	-	-
+linux	4	dynamic	vfork	exit_files	1000	1482.369	-	-
+linux	4	dynamic	vfork	do_exit	1000	0.000	-	-
