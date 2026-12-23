@@ -3294,16 +3294,16 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk)
     return dirtied;
 }
 
-/** The earliest dirtied of `dev`'s directory blocks on `list` that went dirty
- * at `upto` or before, or NULL. `wb_lock` is held. */
+/** The earliest dirtied of `dev`'s directory blocks but `but` on `list` that
+ * went dirty at `upto` or before, or NULL. `wb_lock` is held. */
 static const struct bbuf *entry_oldest(const struct dirty_list *list, const block_device_t *dev,
-                                       uint64_t upto)
+                                       uint64_t upto, uint64_t but)
 {
     const struct bbuf *b;
 
     for (b = list->tail; b && b->dirtied <= upto; b = b->dirty_prev) {
         stat_visits++;
-        if (b->dev == dev && b->entry) {
+        if (b->dev == dev && b->entry && b->blk != but) {
             return b;
         }
     }
@@ -3314,7 +3314,7 @@ static const struct bbuf *entry_oldest(const struct dirty_list *list, const bloc
  * each is its oldest; a write the disk answered without its flush is looked
  * for only when no dirty block is left. A block written in two classes may
  * have held entries at either. */
-uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t but, uint64_t *blk)
 {
     const struct bbuf *b, *f;
     uint64_t at = 0;
@@ -3323,8 +3323,8 @@ uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk)
 
     *blk = ~(uint64_t)0;
     wb_take();
-    b = entry_oldest(&dirties, dev, upto);
-    f = entry_oldest(&firsts, dev, upto);
+    b = entry_oldest(&dirties, dev, upto, but);
+    f = entry_oldest(&firsts, dev, upto, but);
     if (!b || (f && f->dirtied < b->dirtied)) {
         b = f;
     }

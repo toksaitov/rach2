@@ -679,9 +679,10 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk);
  * 0, is so on the medium. `*blk` is that block, for `bcache_sync_block`, or
  * ~0 when every one is written and the disk's cache may hold it still, for
  * `bcache_flush`; a disk with more unflushed writes than the cache lists
- * answers the mark 1.
+ * answers the mark 1. The dirty block `but` is passed over, for a caller about
+ * to write it, or ~0 for none.
  */
-uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *blk);
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t but, uint64_t *blk);
 
 /** Copy a resident buffer's bytes [offset, offset + count) into `out`
  * without a disk read, a wait or a hold. Return 1, or 0 for an absent,

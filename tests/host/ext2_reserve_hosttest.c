@@ -398,10 +398,11 @@ uint64_t bcache_dirtied(block_device_t *dev, uint64_t block)
 }
 
 /** Return 0: the device has every name, as `bcache_dirtied` says. */
-uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t *block)
+uint64_t bcache_entry_pending(block_device_t *dev, uint64_t upto, uint64_t but, uint64_t *block)
 {
     (void)dev;
     (void)upto;
+    (void)but;
     *block = ~(uint64_t)0;
     return 0;
 }

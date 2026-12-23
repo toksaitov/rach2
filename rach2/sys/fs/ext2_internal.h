@@ -689,11 +689,14 @@ struct ext2_mount {
      * (`newdirs_sweep`). `linked_at` is a mark at which every `link` so far to
      * a file with a name was in place, and only grows; `removed_at` is that at
      * which the last removal kept back was, 0 once all are written
-     * (`ext2_removals_commit`). All five under `newdir_lock`, a spinlock,
-     * under which nothing calls the cache or the heap. */
+     * (`ext2_removals_commit`); and `named_at` is one at which every name so
+     * far was in place, 0 when the medium has them all. The names up to the
+     * mark `named_done` are all there but those in the cache block
+     * `named_but` (`names_commit`). All of them under `newdir_lock`, a
+     * spinlock, under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
-    uint64_t linked_at, removed_at;
+    uint64_t linked_at, removed_at, named_at, named_done, named_but;
     struct spinlock newdir_lock;
     /* The renames of directories begun and ended, under `newdir_lock`: a path
      * a node keeps holds while no such rename has begun or ended since. */
