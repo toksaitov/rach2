@@ -114,19 +114,20 @@ The starts of the seventh that gave the card its 9.20 to 9.65 s were profiled, a
 
 ## Firefox and Chromium on the LENOVO
 
-Warm starts to the drawn window, on `k-d9984becce43` of c422971a4, 24 December, 01:16 to 01:25: four with the profile and cache on the disk and four with them on a tmpfs, in turn (`run.sh profiles`). Linux, three starts, keeps all files in memory. Means, in seconds; the last three rows are for all four processors together.
+Warm starts to the drawn window, on `k-d9984becce43` of c422971a4, 24 December, 01:16 to 01:25: four with the profile and cache on the disk and four with them on a tmpfs, in turn (`run.sh profiles`). Linux, three starts, keeps all files in memory. Means, in seconds; the last two rows are for all four processors together, and the first of them has the interrupts in it on both systems.
 
 | | Firefox, disk | Memory | Linux | Chromium, disk | Memory | Linux |
 |---|---:|---:|---:|---:|---:|---:|
 | Drawn | 2.38 | 2.39 | 2.49 | 1.41 | 1.40 | 1.35 |
 | From | 2.32 | 2.35 | 2.46 | 1.38 | 1.37 | 1.32 |
 | To | 2.43 | 2.42 | 2.54 | 1.47 | 1.44 | 1.42 |
-| The programs | 3.99 | 4.01 | 4.18 | 2.74 | 2.77 | 2.62 |
-| The kernel with its interrupts | 1.00 | 1.02 | 1.16 | 0.87 | 0.85 | 0.83 |
+| Busy | 4.63 | 4.66 | 5.04 | 3.46 | 3.42 | 3.35 |
 | Idle | 4.70 | 4.72 | 4.70 | 2.22 | 2.18 | 2.10 |
 
 * **The disk makes no difference.** On the disk some thread of Chromium waits for it for 27 ms of a start, and in memory for none, but nothing that the window needs waits with it.
-* **The kernel's time is Linux's.** Chromium's programs take 0.13 s more than on Linux, spread over the processors, and Firefox's 0.18 s less. The cause of Chromium's is not known. The processor's counts of its start on Linux would be the next thing to read.
+* **Firefox's lead is sure, Chromium's lag is not.** Over the eight starts of ours and the three of Linux Firefox is 0.11 s faster, with an error of 0.03, and Chromium 0.05 s slower, with an error of 0.03 too.
+* **The split into programs and kernel is left out,** since our tick books most of its interrupts to the program and Linux books them apart.
+* **Chromium's own code costs the same on both,** by the processor's counts of six warm starts of each in a guest: 2.56 thousand million cycles on ours and 2.66 on Linux, with the same instructions. The misses of the address translations and of the second cache differ by less than a tenth, one higher and the others lower.
 
 ## The programs
 
