@@ -10,6 +10,7 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/nd6_timer_none.c
+ * host-deps: tests/host/compat/bkl_none.c
  * host-deps: tests/host/compat/net_beside_none.c
  * host-deps: tests/host/compat/netdev_stats_host.c
  */

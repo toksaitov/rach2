@@ -282,6 +282,9 @@ struct nl_group {
     uint32_t id;
 };
 
+/* The part of a socket that is netlink's. The members set at its making,
+ * `sock`, `protocol`, `seen` and `ns`, do not change; the others change under
+ * net_lock, and are read in a bracket, or alone as one word. */
 struct netlink_state {
     struct netlink_state *next; /* every netlink socket's, for the port ids */
     struct socket *sock;
@@ -307,10 +310,13 @@ struct netlink_state {
     struct nl_group *extra_groups; /* memberships numbered above 32 */
     /* The datagrams queued, oldest first, answers and notifications, and
      * their bytes. The queue changes under net_lock, since the timer tick
-     * and the receive path queue notifications. */
+     * and the receive path queue notifications. Their count is the socket's
+     * `rq.count`, which a wait and a poll read. */
     struct nl_dgram *head, *tail;
     uint32_t queued;
-    uint32_t last_group; /* the `group` of the datagram read last */
+    /* The `group`, the sender's port and its ids of the datagram read last,
+     * for the receive that read it, which has the socket. */
+    uint32_t last_group;
     uint32_t last_portid;
     int32_t last_cred[3];
 };
@@ -447,9 +453,17 @@ void netlink_close(struct socket *sock)
     struct netlink_state *st = state_of(sock);
     struct netlink_state **link = &states;
     uint32_t flags;
+    int big;
 
     if (!st) {
         return;
+    }
+    /* A release and the end of a namespace change what the big lock guards. It
+     * is taken before the port is free, so that no request of a socket that is
+     * given the port next comes before the release of this one. */
+    big = st->protocol == NETLINK_GENERIC || proto_of(st->protocol) || st->ns != &init_netns;
+    if (big) {
+        bkl_enter();
     }
     flags = net_lock();
     while (*link && *link != st) {
@@ -459,11 +473,16 @@ void netlink_close(struct socket *sock)
         *link = st->next;
     }
     sock->netlink = 0;
+    sock->rq.count = 0;
     net_unlock(flags);
     if (st->protocol == NETLINK_GENERIC && st->pid) {
         genl_release(st->pid);
     } else if (st->pid && proto_of(st->protocol) && proto_of(st->protocol)->release) {
         proto_of(st->protocol)->release(st->pid);
+    }
+    ns_put(&st->ns->c);
+    if (big) {
+        bkl_exit();
     }
     while (st->head) {
         struct nl_dgram *d = st->head;
@@ -477,7 +496,6 @@ void netlink_close(struct socket *sock)
         st->extra_groups = g->next;
         kfree(g);
     }
-    ns_put(&st->ns->c);
     kfree(st);
 }
 
@@ -534,6 +552,19 @@ int netlink_bind(struct socket *sock, uint32_t pid, uint32_t groups)
     watch_start();
     net_unlock(flags);
     return 0;
+}
+
+/** Bind `sock` as by `netlink_bind` with 0, keeping its groups, when it has
+ * had no bind, in one bracket, so that no group joined meanwhile is lost. */
+static void bind_unbound(struct socket *sock)
+{
+    const struct netlink_state *st = state_of(sock);
+    uint32_t flags = net_lock();
+
+    if (!st->bound) {
+        (void)netlink_bind(sock, 0, st->groups);
+    }
+    net_unlock(flags);
 }
 
 uint32_t netlink_memberships(struct socket *sock, uint32_t *words, uint32_t max)
@@ -620,15 +651,16 @@ int32_t netlink_setsockopt(struct socket *sock, int optname, int val, int optlen
 
 void netlink_name(struct socket *sock, uint8_t *sa)
 {
-    struct netlink_state *st = state_of(sock);
+    const struct netlink_state *st = state_of(sock);
+    uint32_t flags;
 
-    if (!st->bound) {
-        (void)netlink_bind(sock, 0, st->groups);
-    }
+    bind_unbound(sock);
     k_memset(sa, 0, SOCKADDR_NL_LEN);
     put16(sa, AF_NETLINK);
+    flags = net_enter();
     put32(sa + 4, st->pid);
     put32(sa + 8, st->groups);
+    net_unlock(flags);
 }
 
 /** Queue a copy of the `len` bytes at `data` on `st` as one datagram sent
@@ -671,6 +703,7 @@ static int enqueue_group(struct netlink_state *st, const uint8_t *data, uint32_t
     }
     st->tail = d;
     st->queued += len;
+    st->sock->rq.count++;
     wq_wake(&st->sock->waiters, WQ_DATA);
     return 0;
 }
@@ -4095,7 +4128,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
         int unicast = dst->pid != 0 && st->pid == dst->pid;
         struct nl_dgram *was = st->tail;
 
-        if (st->protocol != NETLINK_KOBJECT_UEVENT || st->seen != from->seen ||
+        if (st->protocol != NETLINK_KOBJECT_UEVENT || st->ns != from->ns ||
             (!unicast &&
              !(dst->group && dst->group <= 32 && (st->groups & GROUP_BIT(dst->group))))) {
             continue;
@@ -4149,24 +4182,16 @@ int32_t netlink_send(struct socket *sock, const uint8_t *buf, uint32_t len)
     return netlink_send_to(sock, buf, len, 0);
 }
 
-/** `netlink_send_to` for the state `st` of `sock`, in the namespace the
- * caller acts in. */
+/** Answer the requests in the `len` bytes at `buf`, sent on `sock`, whose state
+ * is `st`, bound, in the namespace the caller acts in, as `netlink_send` says.
+ * The caller holds the big lock. */
 static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint8_t *buf,
-                       uint32_t len, const struct nl_dest *dst)
+                       uint32_t len)
 {
     struct nl_build *b;
     uint32_t at = 0;
     int failed;
 
-    if (!st->bound) {
-        (void)netlink_bind(sock, 0, st->groups);
-    }
-    if (st->protocol == NETLINK_KOBJECT_UEVENT) {
-        if (!dst || (dst->pid == 0 && dst->group == 0)) {
-            return (int32_t)len;
-        }
-        return uevent_pass(st, buf, len, dst);
-    }
     if (st->protocol == NETLINK_GENERIC) {
         return dispatch_each(sock, st->pid, buf, len, genl_dispatch);
     }
@@ -4214,20 +4239,29 @@ static int32_t send_in(struct socket *sock, struct netlink_state *st, const uint
     return failed ? -ENOMEM : (int32_t)len;
 }
 
+/** The requests are answered under the big lock, as Linux answers most under
+ * its RTNL: one changes the configuration, or lists a table of it a bracket at
+ * a time, and must find it unchanged in the next. A uevent passed on reads the
+ * sockets alone. */
 int32_t netlink_send_to(struct socket *sock, const uint8_t *buf, uint32_t len,
                         const struct nl_dest *dst)
 {
     struct netlink_state *st = state_of(sock);
-    int lent = net_ns_lend(st->ns);
+    int lent;
     int32_t rc;
 
-    if (lent < 0) {
-        return lent;
+    bind_unbound(sock);
+    if (st->protocol == NETLINK_KOBJECT_UEVENT) {
+        return !dst || (dst->pid == 0 && dst->group == 0) ? (int32_t)len
+                                                          : uevent_pass(st, buf, len, dst);
     }
-    rc = send_in(sock, st, buf, len, dst);
-    if (lent) {
+    bkl_enter();
+    lent = net_ns_lend(st->ns);
+    rc = lent < 0 ? lent : send_in(sock, st, buf, len);
+    if (lent > 0) {
         net_ns_return();
     }
+    bkl_exit();
     return rc;
 }
 
@@ -4334,15 +4368,9 @@ void netlink_consume(struct socket *sock)
         st->tail = 0;
     }
     st->queued -= d->len;
+    sock->rq.count--;
     net_unlock(flags);
     kfree(d);
-}
-
-int netlink_ready(struct socket *sock)
-{
-    struct netlink_state *st = state_of(sock);
-
-    return st && st->head != 0;
 }
 
 void netlink_note_recv(struct socket *sock, uint32_t len)

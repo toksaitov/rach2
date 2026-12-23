@@ -623,7 +623,7 @@ int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *
  * call takes; or -EFAULT when any copy of the datagram fails, as Linux's
  * udp_recvmsg fails at any element (net/ipv4/udp.c:1932-1949), the datagram
  * consumed, or kept with MSG_PEEK. The caller has the socket (`socket_lock`),
- * which the wait lets go, or for a netlink socket the big lock.
+ * which the wait lets go.
  *
  * A datagram is a message, so it is taken once and copied out in pieces: the
  * buffers are filled in order until the datagram runs out, and what is left
@@ -671,9 +671,9 @@ int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t
  */
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags);
 
-/** Whether `e`, NULL for none, is a descriptor of a socket of the network
- * whose calls but its close run without the big lock: a stream, datagram, raw
- * or packet socket, and no netlink one. */
+/** Whether `e`, NULL for none, is a descriptor of a socket of the network, a
+ * stream, datagram, raw, packet or netlink one, whose calls and last close run
+ * without the big lock and take it where they reach what it guards. */
 int fd_net_unlocked(const fd_entry_t *e);
 
 /* The flags of a receive that leaves what it reads queued, and of a send or a
