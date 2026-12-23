@@ -106,15 +106,27 @@ Loop a found by reading that a directory's rename to a name just freed had the s
 |---|---|---|
 | Power cut `swaps` (`later/cut-directories`), 20 directories put in the place of others by five ways | 09:05 | 800 cuts on each architecture, each mounted again: every name leads to a directory with its own synced file |
 | The same on d37cbf3af and on 1c74d2048 | 09:04, 09:05 | fails as it must on each architecture: at least 12 of 754 cuts leave two entries of one name, and a lookup finds the old directory |
-| Power cut `ops-deep`, seed 6315, x86-64 | 09:08 | 10,514 cuts, no synced file lost, no two entries of one name |
 | Named cases of the file systems, plain | 09:09 | 35 of 35 on each architecture |
 | Power cut `backups` | 09:13 | 1720 cuts on each architecture, each mounted again, no two entries of one name |
 | Named cases of the file systems on the lock checker's kernels | 09:17 | 35 of 35 on each architecture; the two older reports of the overlay |
-| Power cut `ops-deep`, seed 6315, i686 | 09:19 | 10,599 cuts, no synced file lost, no two entries of one name |
-| Power cut `ops-root`, seed 6315 | 09:28, 09:29 | passes on each architecture, 21,456 cuts on i686 |
 | Loop a's random operations on names in the ext2 host test (`later/random-names`), with the headers of x86-64 | 09:29 | 300 sequences from five seeds, none with a fault; on 1c74d2048 17 of the first 60 have one |
 | The whole ext2 host test, with the headers of each architecture | 09:33 | passes |
-| Power cut `ops`, seed 6315, x86-64 | 09:34 | 13,309 cuts, no synced file lost, no two entries of one name |
-| Power cut `renames`, seed 6315, x86-64 | 09:37 | 2916 cuts, each mounted again |
 | `namesmusl` on ext2 with 192 MiB, swap and four processors, 20 minutes, x86-64 | 09:37 | 41,517 renames, 10,131 unlinks, 12,481 renames of directories, 240,907 opens and 145,368 forks beside each other, no wrong name; `e2fsck -fn` finds the volume clean |
 | The same, i686 | 09:38 | 41,588 renames, 10,132 unlinks, 12,486 renames of directories, 229,345 opens and 124,511 forks, no wrong name; `e2fsck -fn` finds the volume clean |
+
+**The power cuts of names,** by seed, as cuts on x86-64 and on i686. `e2fsck` judges the volume each cut leaves, and every directory is read for two entries of one name, as `later/cut-backups` does; the cuts of `renames`, `renames-beside` and `update` are then mounted and judged again. No cut lost a synced file or left two entries of one name or a fault that a stop may not leave:
+
+| Case | Seed 6315 | Seed 101 |
+|---|---|---|
+| `ops-deep` | 10,514 and 10,599 | 11,378 and 11,305 |
+| `ops-moves` | 10,333 and 10,742 | 10,150 and 10,018 |
+| `ops-root` | 21,405 and 21,456 | 21,274 and 21,375 |
+| `ops` | 13,309 and 13,274 | 13,444 and 13,426 |
+| `ops-pressure` | 13,288 and 13,329 | 13,410 and 13,584 |
+| `renames` | 2916 and 2916 |  |
+| `renames-beside` | 9913 and 9964 |  |
+| `saves` | 15,038 and 15,038 | 15,038 and 15,038 |
+| `names` | 3684 and 3684 | 3684 and 3684 |
+| `moves` | 6924 and 6924 | 6924 and 6924 |
+| `places` | 9912 and 9937 | 9936 and 9917 |
+| `update` | 1490 and 1490 |  |
