@@ -63,8 +63,8 @@ static struct pid_index *volatile pid_index;
  * another, by a growth or an exchange of ids, and counted up at the start
  * and at the end of each: a lookup without a lock begins once it is even, and
  * walks again when it found nothing and the count has changed
- * (`pid_walk_begin`, `pid_walk_again`). A writer looks nothing up between the
- * two. */
+ * (`pid_walk_begin`, `pid_walk_again`). Between the two a writer looks nothing
+ * up and takes no lock, since a lookup that waits for the end may hold it. */
 static volatile uint32_t pid_seq;
 
 /* The list lock (process.h). */
@@ -568,12 +568,16 @@ static int pid_reserve(void)
  * same PID namespace, with the `serial` of each id's lifetime, and the
  * leader's place with them, in one hold of the list lock, as Linux
  * 6.12.115's de_thread exchanges the whole PID objects and the leaders
- * (fs/exec.c:1112-1139). Neither allocation nor namespace counts change. */
+ * (fs/exec.c:1112-1139). Neither allocation nor namespace counts change. The
+ * report of a stop or a continue, which the leader's record keeps, moves in
+ * the same hold: a parent that looked between the two found a leader with
+ * nothing to report, and nobody woke it again. The signal lock, which whoever
+ * writes the report holds, is taken before the move begins (`pid_seq`). */
 void proc_exchange_pids(process_t *a, process_t *b)
 {
     uint32_t pid = a->pid;
     uint64_t serial = a->serial;
-    uint32_t flags = tasklist_write_lock();
+    uint32_t flags = tasklist_write_lock(), irq = signal_state_lock();
     process_t *led = key_of(a, KEY_PARENT) != 0 ? a : key_of(b, KEY_PARENT) != 0 ? b : NULL;
     struct pidns *ns;
     uint32_t i;
@@ -605,9 +609,11 @@ void proc_exchange_pids(process_t *a, process_t *b)
     }
     if (a->tg == b->tg && a->tg->leader == b) {
         a->tg->leader = a;
+        a->jc_status = b->jc_status;
         b->state = PROC_UNUSED;
     }
     pid_move();
+    signal_state_unlock(irq);
     tasklist_write_unlock(flags);
 }
 
