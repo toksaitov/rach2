@@ -1541,7 +1541,7 @@ static void end_row(const char *name)
             break;
         }
     }
-    if (unix_count() || pipes || flights || reap_head || live != 0 || i < SOCKFILES ||
+    if (unix_count() || pipes || flights || reapers || live != 0 || i < SOCKFILES ||
         files_found != 0 || root_depth != 0 || process_holds != 0) {
         dprintf(2, "unix-hosttest: fail: the %s row leaves something allocated\n", name);
         failures++;
