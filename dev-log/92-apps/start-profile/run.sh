@@ -19,7 +19,7 @@
 # of Rach2, and that one alone, carry `rach2.cycleaccount`, with which the
 # kernel counts each call's time, and leaves the restart to the caller;
 # `disarm` puts the menu back. `clean` removes the account, its home and this
-# directory.
+# directory. ahead.sh gives it modes of its own, each one start of a PROGRAM.
 #
 # The records are out/PROGRAM-MODE*.json, which table.py reads. A run ends
 # before its next program when somebody is signed in. Nobody signs in to a
@@ -54,7 +54,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | install) ;;
+first | cold | warm | counting | install | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -117,7 +117,7 @@ fi
 for program in ${*:-$PROGRAMS}; do
     alone || { echo "start: somebody signed in" >&2; exit 1; }
     case $mode in
-    first | cold) one "$program-$mode" "$program" -k -x ;;
+    first | cold | without-* | ahead-*) one "$program-$mode" "$program" -k -x ;;
     warm)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-warm$i" "$program" -k -x; done
