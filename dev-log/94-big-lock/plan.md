@@ -239,7 +239,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 ### 94-5 The start and end of processes (fault 2; 3 tasks; waits for 94-2)
 
-1. The copying of page tables in `fork` and the freeing of a dead address space, under that space's locks alone. It needs `vm_resident` and reclaim's takes on the page-table lock.
+1. The copying of page tables in `fork` and the freeing of a dead address space, under that space's locks alone. Done, e7602edd4 on `later/address-spaces`, over `later/held-counts` and not installed; [address-spaces.md](address-spaces.md) has the figures. A call beside forks of 64 MiB waits 0.13 us on average in place of 5.8. `vm_resident` did not stand in the way, since its check takes the regions' lock; reclaim must hold the space it finds before a last put may begin without the big lock, which 94-5.3 needs.
 2. `execve`.
 3. `clone`, exit and the wait for it, `unshare`, `setns` and the pidfds.
 
