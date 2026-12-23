@@ -540,19 +540,26 @@ fd_entry_t *fd_get(fd_table_t *table, int fd)
 static int epoll_tfd;
 static const struct open_file *epoll_file;
 
-/* The holds KCMP_EPOLL_TFD takes on a set's descriptor and has not given
- * back, the lookups that took one, the copy the newest hold fills, and the
+/* The holds KCMP_EPOLL_TFD takes on the file's and the set's descriptors and
+ * has not given back, those it took, the copy the newest hold fills, and the
  * calls of epoll_target made without a hold on the entry they read. */
 static int epoll_holds;
 static int epoll_lookups;
 static const struct fd_entry *epoll_held;
 static int epoll_unheld;
 
+/* The processes kept from an exec now, and the looks into a set and the
+ * copies given back meanwhile, each of which may wait for a lock that comes
+ * before exec_update_lock. */
+static int exec_holds;
+static int exec_waits;
+
 /** The target of a registration in the model's set. The entry `e` must be
  * the copy a live hold fills, as the kernel's lookup reads only a set it
  * holds; a call without one is counted and fails with -EIO. */
 int32_t epoll_target(const fd_entry_t *e, int tfd, uint32_t toff, const struct open_file **ofd)
 {
+    exec_waits += exec_holds != 0;
     if (epoll_holds <= 0 || e != epoll_held) {
         epoll_unheld++;
         return -EIO;
@@ -591,6 +598,7 @@ void fd_peek_drop(struct fd_entry *copy)
     if (copy == epoll_held) {
         epoll_held = NULL;
     }
+    exec_waits += exec_holds != 0;
     epoll_holds--;
 }
 
@@ -2083,8 +2091,9 @@ static void test_kcmp(void)
     CHECK("a set that is not one", KCMP(200, 201, KCMP_EPOLL_TFD, 4, (uintptr_t)&slot) == -EINVAL);
     slot.efd = 6;
     CHECK("a set not open", KCMP(200, 201, KCMP_EPOLL_TFD, 4, (uintptr_t)&slot) == -EBADF);
-    CHECK("each lookup of an open set holds it", epoll_lookups == 4 && epoll_unheld == 0);
-    CHECK("every lookup gives back the set it held", epoll_holds == 0);
+    CHECK("each lookup of an open set holds it", epoll_lookups == 9 && epoll_unheld == 0);
+    CHECK("every lookup gives back what it held", epoll_holds == 0);
+    CHECK("no lookup or last close with an exec kept out", exec_waits == 0 && exec_holds == 0);
 done:
     CHECK("a slot that faults", KCMP(200, 201, KCMP_EPOLL_TFD, 4, 16) == -EFAULT);
 #undef KCMP
@@ -2095,6 +2104,30 @@ done:
     }
     user_a.fds = NULL;
     child_proc.fds = NULL;
+}
+
+/** Free, as every lock here, and counted. */
+int down_read_killable(struct rwsem *s)
+{
+    (void)s;
+    exec_holds++;
+    return 0;
+}
+
+/** The end of one count. */
+void proc_exec_read_unlock(const struct process *t)
+{
+    (void)t;
+    exec_holds--;
+}
+
+/** Free, as every lock here, and counted. */
+int down_read_killable_nested(struct rwsem *s, unsigned int subclass)
+{
+    (void)s;
+    (void)subclass;
+    exec_holds++;
+    return 0;
 }
 
 int main(int argc, char **argv)

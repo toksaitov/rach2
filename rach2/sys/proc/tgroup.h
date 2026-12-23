@@ -5,6 +5,7 @@
 #include "../lib/spinlock.h"
 #include "../lib/kint.h"
 #include "../lib/ksignal.h"
+#include "mutex.h"
 #include "process.h"
 #include "wait_queue.h"
 
@@ -68,6 +69,22 @@ struct tgroup {
     uint32_t core_dumping;     /* its core is being written; the others park */
     int32_t exit_code;         /* the wait status the process ends with then */
     struct process *exec_task; /* the thread whose execve ends the others */
+    /* Held by an exec from its look at what the new image's rights depend
+     * on, the thread's tracer and its no_new_privs, until it commits or
+     * fails, by an attach to a thread of the process, and by a thread that
+     * gives all the others its filter, as Linux's signal->cred_guard_mutex:
+     * neither comes between the choice of the rights and the image. It comes
+     * before `exec_update_lock`, and every wait for it ends at a SIGKILL,
+     * which the exec that holds it sends the other threads. */
+    struct mutex cred_guard_mutex;
+    /* Held to write while an exec gives the process its new credentials and
+     * its new address space, and to read by a thread of another process
+     * from its look at the credentials until it has what they allow, the
+     * address space or an open file, as Linux's signal->exec_update_lock:
+     * rights judged on the old program never reach into the new one. No
+     * reader waits for a user's memory with it. It comes before the
+     * record's lock and a descriptor table's (`proc_exec_read_lock`). */
+    struct rwsem exec_update_lock;
     /* An init, which a signal left at its default does not end, as Linux's
      * SIGNAL_UNKILLABLE: the system's real init and the first process of a
      * PID namespace below the first. A forced signal at its default clears
@@ -169,6 +186,15 @@ struct tgroup {
 /** A new group with `leader` as its one thread; NULL when the heap has no
  * room. */
 struct tgroup *tgroup_new(struct process *leader);
+
+/** Keep the process of `t`, whose record the caller holds, from changing its
+ * credentials and its address space by an exec until
+ * `proc_exec_read_unlock`: 0, or -EINTR when a SIGKILL ends the wait, as
+ * Linux's `down_read_killable` of exec_update_lock. May sleep. */
+int proc_exec_read_lock(const struct process *t);
+
+/** End what `proc_exec_read_lock` of `t` began. */
+void proc_exec_read_unlock(const struct process *t);
 
 /** Whether the process that `leader` leads has ended whole: the leader is a
  * zombie and every other thread's record has gone, as Linux asks for

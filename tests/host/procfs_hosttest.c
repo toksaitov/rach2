@@ -51,7 +51,6 @@ struct fd_entry;
 struct vfs_ref;
 struct vfs_name;
 struct vfs_mount;
-static struct vfs_name *procfs_exe_entry(int pid, int use_real);
 struct synth_owner;
 struct synth_view;
 static int procfs_lookup_owner(const struct vpath *vp);
@@ -71,7 +70,8 @@ static int procfs_readlink_fd(int pid, int fd, char *buf, int cap);
 static int procfs_readlink_exe(int pid, char *buf, int cap);
 static int procfs_exe_name(int pid, char *buf, int cap);
 static int procfs_readlink_dir(int pid, int root, char *buf, int cap);
-static int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
+static int procfs_exe_file(int pid, struct vfs_ref *out, struct vfs_name **entry, int use_real);
+static int procfs_fd_hold(int pid, int fd, int use_real, struct fd_entry *out);
 static int procfs_next_pid(uint32_t *number, const struct synth_view *v);
 static int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 static uint32_t procfs_ino_dir(void);
@@ -651,6 +651,33 @@ int ns_map_text(const struct userns *ns, int which, const process_t *reader, cha
     (void)reader;
     (void)buf;
     (void)cap;
+    return 0;
+}
+
+/** `get_process` of a record that has not let its id go. */
+process_t *get_process_now(uint32_t pid)
+{
+    process_t *p = get_process(pid);
+
+    return p && p->state != PROC_UNUSED ? p : NULL;
+}
+
+/** No row puts another leader in the place of a record. */
+int proc_pid_gone(const process_t *t)
+{
+    return !t || t->state == PROC_UNUSED;
+}
+
+/** The index of the model does not move. */
+uint32_t pid_walk_begin(void)
+{
+    return 0;
+}
+
+/** As `pid_walk_begin`. */
+int pid_walk_again(uint32_t mark)
+{
+    (void)mark;
     return 0;
 }
 
@@ -1250,24 +1277,20 @@ void fd_peek_drop(struct fd_entry *copy)
         fd_ofd_unref(copy->ofd);
     }
 }
-/* A kept copy, as syscall_fs.c's `fd_keep`: a peek with a hold, which
- * `fd_unkeep` gives back. */
+/* A kept copy, as syscall_fs.c's `fd_keep_copy`, which `fd_unkeep` gives
+ * back. */
 struct fd_kept {
     struct fd_entry e;
 };
-struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
+struct fd_kept *fd_keep_copy(struct fd_entry *copy, struct fd_entry **entry)
 {
     struct fd_kept *k = kmalloc(sizeof(*k));
 
     if (!k) {
-        *err = -ENOMEM;
+        fd_peek_drop(copy);
         return NULL;
     }
-    if (fd_peek_hold(p, fd, &k->e) != 0) {
-        kfree(k);
-        *err = -EBADF;
-        return NULL;
-    }
+    k->e = *copy;
     *entry = &k->e;
     return k;
 }
@@ -1278,11 +1301,27 @@ void fd_unkeep(struct fd_kept *k)
         kfree(k);
     }
 }
+/* The readers a process's exec would wait for. */
+static int exec_reads;
+int proc_exec_read_lock(const struct process *t)
+{
+    (void)t;
+    exec_reads++;
+    return 0;
+}
+void proc_exec_read_unlock(const struct process *t)
+{
+    (void)t;
+    if (--exec_reads < 0) {
+        __builtin_trap();
+    }
+}
+/* A namespace lock comes before the lock an exec waits for. */
 void vfs_ns_lock(struct vfs_mount *mnt)
 {
     (void)mnt;
     mount_locks++;
-    if (mount_locks != 1) {
+    if (mount_locks != 1 || exec_reads != 0) {
         __builtin_trap();
     }
 }
@@ -2736,7 +2775,7 @@ static void exe_links(void)
     check(procfs_readlink_exe(7, buf, 3) == 3 && __builtin_memcmp(buf, "/tm", 3) == 0,
           "a short buffer takes the first bytes");
     refs = mount_refs(&root_mount);
-    check(procfs_exe_file(7, &ref, 0) == 0 && ref.mnt == &root_mount && ref.node == &program,
+    check(procfs_exe_file(7, &ref, NULL, 0) == 0 && ref.mnt == &root_mount && ref.node == &program,
           "the resolver goes on from the program's file itself");
     check(mount_refs(&root_mount) == refs + 1, "the file's mount comes counted for the resolver");
     vfs_desc_close(ref.mnt, ref.node, NULL);
@@ -2766,19 +2805,21 @@ static void exe_links(void)
 static void entry_expect(struct vfs_name *name, void *node, const char *want)
 {
     char text[128];
-    struct vfs_name *held;
+    struct vfs_name *held = NULL;
+    struct vfs_ref ref;
     int n;
 
     exe_ofd.name = name;
     exe_ofd.vnode = node;
-    held = procfs_exe_entry(7, 0);
-    check(held == name, "an exec of the proc link shares its exact selected entry");
+    check(procfs_exe_file(7, &ref, &held, 0) == 0 && held == name,
+          "an exec of the proc link shares its exact selected entry");
+    vfs_desc_close(ref.mnt, ref.node, NULL);
     vfs_name_put(held);
     n = procfs_readlink_exe(7, text, sizeof(text));
     check(n == (int)k_strlen(want) && __builtin_memcmp(text, want, (unsigned)n) == 0,
           "procfs keeps the selected entry's exact path and deleted state");
-    check(file_holds == 0 && mount_locks == 0 && space.holds == 1,
-          "a named executable read releases its temporary holds and lock");
+    check(file_holds == 0 && mount_locks == 0 && exec_reads == 0 && space.holds == 1,
+          "a named executable read releases its temporary holds and locks");
 }
 
 /** Selected entries use the reader's root after releasing the file lock. */

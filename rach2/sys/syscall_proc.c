@@ -976,6 +976,7 @@ struct exec_state {
     elf_image_t iimg;          /* the interpreter's */
     fd_table_t *files;         /* the caller's own table (`exec_files`) */
     struct fs_struct *fs_held; /* holds off CLONE_FS (`exec_ids`) */
+    int guarded;               /* holds cred_guard_mutex (`exec_guard`) */
     int path_end;              /* how `path` named a directory by its end */
     char path[VFS_PATH_MAX];
     /* `path` in a path page that keeps the directory a relative path starts
@@ -988,11 +989,38 @@ struct exec_state {
     char shebang_line[EXEC_SHEBANG_MAX + 1];
 };
 
-/** Give back the current process's exec workspace, if it has one: the
- * file held open, the frames of a stack no page directory took, the
- * address space of an image that did not commit, the references to the
- * files the images map, which their regions hold on their own, the
- * storage of a descriptor table it did not install, which holds no
+/**
+ * Keep every tracer and every filter for all threads out of the caller's
+ * process until the exec of `s` commits or fails (`exec_unguard`), as Linux's
+ * `prepare_bprm_creds` does, so that the rights `exec_ids` chooses are right
+ * when the image gets them. A second thread's exec waits here too, and the
+ * SIGKILL of the first (`exec_one_thread`) ends its wait. 0, or -EINTR for a
+ * signal, after which the call starts again with or without a handler.
+ */
+static int32_t exec_guard(struct exec_state *s)
+{
+    if (mutex_lock_interruptible(&current_proc->tg->cred_guard_mutex) != 0) {
+        current_proc->restart_kind = RESTART_NOINTR;
+        return -EINTR;
+    }
+    s->guarded = 1;
+    return 0;
+}
+
+/** End what `exec_guard` began for `s`, if it did. */
+static void exec_unguard(struct exec_state *s)
+{
+    if (s->guarded) {
+        s->guarded = 0;
+        mutex_unlock(&current_proc->tg->cred_guard_mutex);
+    }
+}
+
+/** Give back the current process's exec workspace, if it has one: the hold
+ * on tracers and filters, the file held open, the frames of a stack no page
+ * directory took, the address space of an image that did not commit, the
+ * references to the files the images map, which their regions hold on their
+ * own, the storage of a descriptor table it did not install, which holds no
  * references, the hold on CLONE_FS, the credentials of an image that did not
  * commit, and the workspace itself. */
 static void exec_release(void)
@@ -1002,6 +1030,7 @@ static void exec_release(void)
     if (s == NULL) {
         return;
     }
+    exec_unguard(s);
     if (s->fs_held != NULL) {
         uint32_t flags = spin_lock_irqsave(&s->fs_held->lock);
 
@@ -2079,13 +2108,13 @@ static int exec_gain(struct exec_state *s, process_t *p)
  * (`exec_fs_hold`), since each could change the image once it had the new
  * ids: its permitted set is then kept within the caller's, and for a caller
  * without CAP_SETUID in its user namespace, or under no_new_privs, the
- * effective ids are the real ones. No tracer without that capability can
- * attach while the exec runs (`ptrace_attach`), and an exec that applies the
- * bits or grows the set holds off CLONE_FS in the threads that share its
- * directories (`fork_fs`) until its workspace goes, so the choice made here
- * holds until the image is the process's. The caller need not hold the big
- * lock: only this thread changes its credentials, and `exec_gain` takes the
- * lock for the rest.
+ * effective ids are the real ones. The caller has taken `exec_guard`, so that
+ * no tracer can attach and no other thread can set the caller's no_new_privs
+ * while the exec runs, and an exec that applies the bits or grows the set
+ * holds off CLONE_FS in the threads that share its directories (`fork_fs`)
+ * until its workspace goes, so the choice made here holds until the image is
+ * the process's. The caller need not hold the big lock: only this thread
+ * changes its credentials, and `exec_gain` takes the lock for the rest.
  */
 static void exec_ids(struct exec_state *s)
 {
@@ -2478,8 +2507,11 @@ static void exec_take_leader(void)
  * already, has sent the caller SIGKILL too. The caller then sends nothing
  * and leaves `exec_task` to its owner: the exec returns -EAGAIN, and the
  * thread ends on its way back to user mode, as Linux's `de_thread` has its
- * exec give up. Only the caller that set `exec_task` clears it. Returns 0
- * or -EAGAIN; may sleep under the big lock.
+ * exec give up. The test and the mark are one hold of the signal state's
+ * lock, under which `exit_group` and a fatal signal begin the process's end
+ * without the big lock, so that of two that begin together one gives way.
+ * Only the caller that set `exec_task` clears it, under the same lock, and
+ * takes its own SIGKILL into account there. Returns 0 or -EAGAIN; may sleep.
  */
 static int32_t exec_one_thread(void)
 {
@@ -2487,13 +2519,15 @@ static int32_t exec_one_thread(void)
     struct k_siginfo info;
     process_t *t;
     uint32_t flags;
+    int killed;
 
-    if (tg->exiting || tg->exec_task != NULL) {
-        return -EAGAIN;
-    }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
     flags = sig_irq_save();
+    if (tg->exiting || tg->exec_task != NULL) {
+        sig_irq_restore(flags);
+        return -EAGAIN;
+    }
     tg->exec_task = current_proc;
     tgroup_for_each(t, tg)
     {
@@ -2503,21 +2537,11 @@ static int32_t exec_one_thread(void)
     }
     sig_irq_restore(flags);
     (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
+    flags = sig_irq_save();
     tg->exec_task = NULL;
-    return ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0 ? -EAGAIN : 0;
-}
-
-/**
- * Whether the program of `s` was to gain rights (`exec_gain`) and the caller
- * has no_new_privs since: another thread of the process gave it that with a
- * filter of its own (seccomp(2), SECCOMP_FILTER_FLAG_TSYNC) while the image was
- * built, and the program must not have its rights under such a filter. Asked
- * once `exec_one_thread` has ended the other threads, so that no filter can
- * follow. Linux makes that seccomp wait for the exec, by cred_guard_mutex.
- */
-static int exec_gain_lost(const struct exec_state *s)
-{
-    return s->fs_held != NULL && current_proc->no_new_privs;
+    killed = ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    sig_irq_restore(flags);
+    return killed ? -EAGAIN : 0;
 }
 
 /**
@@ -2592,7 +2616,10 @@ static void exec_files(struct exec_state *s)
  * POSIX says), the alternate signal stack, the debug registers a tracer set,
  * the TLS base and the floating-point state, and deletes the POSIX timers, as
  * POSIX says, with their pending signals (`ptimer_exec`), as Linux's
- * posixtimer_exec does (fs/exec.c:1220-1229). Then it switches to the new
+ * posixtimer_exec does (fs/exec.c:1220-1229). The new credentials and the new
+ * address space come in one hold of the process's exec_update_lock, for which
+ * the thread may sleep, so that nobody who judged the old ones reaches the
+ * new. Then it switches to the new
  * address space and puts the old one, which the parent of a vfork child keeps,
  * lets that parent go, and points the return frame at the entry with the stack
  * pointer at argc. A fresh image has no TLS until its libc calls
@@ -2624,6 +2651,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     proc_exec_generation(current_proc);
     exec_files(s);
     close_cloexec_fds();
+    down_write(&current_proc->tg->exec_update_lock);
     s->cred->suid = s->cred->euid;
     s->cred->sgid = s->cred->egid;
     s->cred->fs_own = 0;
@@ -2659,6 +2687,7 @@ static void exec_commit(isr_params_t *params, struct exec_state *s)
     proc_work_set(current_proc, WORK_DEBUGREG);
 
     (void)proc_set_mm(current_proc, s->mm);
+    up_write(&current_proc->tg->exec_update_lock);
     s->mm = NULL;
     switch_page_directory(current_proc->page_dir);
     mm_put(old);
@@ -2849,18 +2878,22 @@ static int32_t exec_name(struct exec_state *s, const struct exec_call *c, int *h
 
 /**
  * Build the image of the program `s` has open in its address space: copy the
- * strings of the call `c`, with `name` for the path when it is not NULL, go on
- * from a `#!` script to its interpreter, choose the ids and the layout, and
- * load it (`exec_build`). The caller need not hold the big lock, since the
- * address space and the stack are the call's alone (`exec_space`); what needs
- * the lock takes it: a file whose type is read under it, the change to a
- * script's interpreter or to the dynamic linker, and the judgement of a program
- * that gains rights (`exec_gain`). 0 or a negative errno.
+ * strings of the call `c`, with `name` for the path when it is not NULL, keep
+ * tracers and filters out (`exec_guard`), go on from a `#!` script to its
+ * interpreter, choose the ids and the layout, and load it (`exec_build`). The
+ * caller need not hold the big lock, since the address space and the stack are
+ * the call's alone (`exec_space`); what needs the lock takes it: a file whose
+ * type is read under it, the change to a script's interpreter or to the dynamic
+ * linker, and the judgement of a program that gains rights (`exec_gain`). 0 or
+ * a negative errno.
  */
 static int32_t exec_prepare(struct exec_state *s, const struct exec_call *c, const char *name)
 {
     int32_t rc = exec_copy_args(s, c, name);
 
+    if (rc == 0) {
+        rc = exec_guard(s);
+    }
     if (rc == 0) {
         rc = exec_script(s);
     }
@@ -2933,9 +2966,6 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
     if (rc == 0) {
         rc = exec_one_thread();
     }
-    if (rc == 0 && exec_gain_lost(s)) {
-        rc = -EAGAIN;
-    }
     if (rc == 0) {
         rc = exec_files_fit(s);
     }
@@ -2943,6 +2973,7 @@ static int32_t exec_run(isr_params_t *params, struct exec_state *s, const struct
         uint32_t tid = current_proc->pid;
 
         exec_commit(params, s);
+        exec_unguard(s);
         ptrace_exec(tid);
     }
     return rc;
@@ -5760,7 +5791,9 @@ static void sig_hold_give(struct sig_hold *h)
  * before the post, or end the whole process when the signal is fatal to it
  * (`sig_complete`). Any thread that does not block the signal may take it. A
  * process whose threads have all ended takes nothing, and neither does a kernel
- * thread (`proc_is_kthread`). SIGKILL and SIGSTOP cannot be caught, so a
+ * thread (`proc_is_kthread`). When `target` has left the list and its process
+ * lives on, as the old leader does whose place another thread's execve took,
+ * the leader of now stands for it. SIGKILL and SIGSTOP cannot be caught, so a
  * pending SIGKILL is honored even before delivery by leaving it pending for the
  * default path. A multiprocess send (`multi`) also reaches children being built
  * (`sig_fork_pending`); a single-process send does not. The caller holds the
@@ -5777,6 +5810,9 @@ static void sig_post_process(process_t *target, int signo, const struct k_siginf
     }
     tg = target->tg;
     sig_hold_take(&h, target, signo, multi);
+    if (!proc_pid_gone(target) && target->state == PROC_UNUSED) {
+        target = tg->leader;
+    }
     if (target->state != PROC_UNUSED && !proc_is_kthread(target) && tg->live != 0 &&
         sig_prepare(target, signo, info) && !(tg->pending & KSIG_BIT(signo))) {
         taker = sig_fatal_taker(target, signo, 1);
@@ -6205,7 +6241,7 @@ static int32_t do_kill(int pid, int signo)
         return kill_many(pid, signo);
     }
     target = sig_target_get(pid, &locked);
-    if (!target || target->state == PROC_UNUSED) {
+    if (proc_pid_gone(target)) {
         rc = -ESRCH;
     } else if (!cred_may_signal(target, signo)) {
         rc = -EPERM;
@@ -6221,8 +6257,10 @@ static int32_t do_kill(int pid, int signo)
  * tkill and tgkill: send `signo` to the thread `tid` alone, which must be a
  * thread of the process `tgid` unless `tgid` is 0. Both ids are positive: a
  * thread id is never a kill(2) group selector, so a zero or negative one is
- * -EINVAL, not a group. A thread that has ended but keeps its id
- * (`proc_tid_gone`) is checked and discards the signal. The checks run in
+ * -EINVAL, not a group. A thread that has ended is checked and discards the
+ * signal, one that let its id go since it was found among them, as
+ * do_send_specific has it, unless its process has gone too
+ * (`proc_pid_gone`). The checks run in
  * the order of Linux 6.12's do_tkill: -EINVAL for the ids, -ESRCH for no
  * such thread of that process, as do_send_specific finds and matches it,
  * and only then -EINVAL for a signal out of range and -EPERM from the
@@ -6241,7 +6279,7 @@ static int32_t do_tkill(int tgid, int tid, int signo)
         return -EINVAL;
     }
     t = sig_target_get(tid, &locked);
-    if (proc_tid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
+    if (proc_pid_gone(t) || (tgid != 0 && t->tgid != pid_named((uint32_t)tgid))) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -6393,7 +6431,7 @@ long sys_rt_sigqueueinfo(isr_params_t *params)
         return -EPERM;
     }
     target = sig_target_get(pid, &locked);
-    if (!target || target->state == PROC_UNUSED) {
+    if (proc_pid_gone(target)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -6530,9 +6568,9 @@ out:
  * is looked for, as do_rt_tgsigqueueinfo has them; -ESRCH for no such
  * thread of that process; and only then -EINVAL for a signal out of range
  * and -EPERM from the permission, as do_send_specific's
- * check_kill_permission tests them. A thread that has ended but keeps its
- * id (`proc_tid_gone`), an unreaped process's leader among them, is checked
- * and discards the signal. It runs as kill does, without the big lock in
+ * check_kill_permission tests them. A thread that has ended, an unreaped
+ * process's leader among them, is checked and discards the signal, as for
+ * `do_tkill`. It runs as kill does, without the big lock in
  * the first namespaces.
  */
 long sys_rt_tgsigqueueinfo(isr_params_t *params)
@@ -6558,7 +6596,7 @@ long sys_rt_tgsigqueueinfo(isr_params_t *params)
         return -EPERM;
     }
     t = sig_target_get(tid, &locked);
-    if (proc_tid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
+    if (proc_pid_gone(t) || t->tgid != pid_named((uint32_t)tgid)) {
         rc = -ESRCH;
     } else if (signo < 0 || signo > KSIG_MAX) {
         rc = -EINVAL;
@@ -8367,7 +8405,7 @@ long sys_getresgid(isr_params_t *params)
  * keeps them, so that getgroups gives them back in order. -EINVAL for a
  * longer list, -1 or an ID the user namespace does not map, -EPERM for a caller
  * without CAP_SETGID there (`id_capable`) or one whose namespace denies
- * setgroups (`ns_setgroups_denied`), -EFAULT, or -ENOMEM.
+ * setgroups or has no group map yet (`ns_may_setgroups`), -EFAULT, or -ENOMEM.
  */
 long sys_setgroups(isr_params_t *params)
 {
@@ -8380,7 +8418,7 @@ long sys_setgroups(isr_params_t *params)
     if (size > NGROUPS_MAX) {
         return -EINVAL; /* sized before privilege, the order Linux reports */
     }
-    if (!id_capable(CAP_SETGID) || ns_setgroups_denied(current_proc)) {
+    if (!id_capable(CAP_SETGID) || !ns_may_setgroups(proc_userns(current_proc))) {
         return -EPERM;
     }
     list = proc_groups_alloc(size);
@@ -8574,7 +8612,7 @@ static int rlimit_target(uint32_t pid, process_t **out)
         return 0;
     }
     p = proc_named_ref(pid);
-    if (!p || p->state == PROC_UNUSED) {
+    if (proc_pid_gone(p)) {
         proc_ref_put(p);
         return -ESRCH;
     }
@@ -12673,7 +12711,7 @@ static int32_t cap_read(uint32_t pid, struct cap_data *d)
 
     rcu_read_lock();
     p = pid == 0 ? current_proc : proc_named(pid);
-    if (p && p->state != PROC_UNUSED) {
+    if (!proc_pid_gone(p)) {
         c = proc_cred(p);
         for (i = 0; i < 2; i++) {
             d[i].permitted = cred_cap_prm(c, i);

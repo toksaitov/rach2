@@ -66,6 +66,12 @@ process_t *get_process_ref(uint32_t pid)
     return get_process(pid);
 }
 
+/** No row puts another leader in the place of a record. */
+int proc_pid_gone(const process_t *t)
+{
+    return !t || t->state == PROC_UNUSED;
+}
+
 /** The records stay alive throughout a row. */
 void proc_ref_get(process_t *p)
 {
@@ -567,6 +573,19 @@ struct userns *proc_userns(const process_t *p)
 uint32_t ns_uid_from_kernel(const struct userns *ns, uint32_t id)
 {
     return id + (ns == &tracee_ns ? 1000 : 2000);
+}
+
+/** No exec of the model holds the tracee's mutex. */
+int mutex_lock_interruptible(struct mutex *m)
+{
+    (void)m;
+    return 0;
+}
+
+/** End what `mutex_lock_interruptible` began. */
+void mutex_unlock(struct mutex *m)
+{
+    (void)m;
 }
 
 /** Make `tgid` the tracer of `p`; the model keeps no index. */

@@ -257,33 +257,33 @@ static const struct row rows[] = {
      "unlocked-shared", STATFS_MAGIC_EXT2},
     {"the walk gate counts the one walk given up", "unlocked-shared", STATFS_MAGIC_EXT2},
     {"stop the walk gate", "unlocked-shared", STATFS_MAGIC_EXT2},
-    {"a full walk that a chroot of a thread sharing the record came between starts again in the "
+    {"a walk that a chroot of a thread sharing the record came between starts again in the "
      "new root",
      "full-shared", STATFS_MAGIC_EXT2},
-    {"a full walk that a chdir of a thread sharing the record came between starts again from the "
+    {"a walk that a chdir of a thread sharing the record came between starts again from the "
      "new directory",
      "full-shared", STATFS_MAGIC_EXT2},
-    {"the walk gate counts the full walk's restart", "full-shared", STATFS_MAGIC_EXT2},
-    {"a full walk that a chroot of a thread sharing the record came between at a .. starts again "
+    {"the walk gate counts the walk's restart", "full-shared", STATFS_MAGIC_EXT2},
+    {"a walk that a chroot of a thread sharing the record came between at a .. starts again "
      "in the new root",
      "shared-points", STATFS_MAGIC_EXT2},
-    {"a full walk that a chroot of a thread sharing the record came between at an absolute link "
+    {"a walk that a chroot of a thread sharing the record came between at an absolute link "
      "starts again in the new root",
      "shared-points", STATFS_MAGIC_EXT2},
-    {"a full walk that a chroot of a thread sharing the record came between at its end starts "
+    {"a walk that a chroot of a thread sharing the record came between at its end starts "
      "again in the new root",
      "shared-points", STATFS_MAGIC_EXT2},
     {"a change elsewhere while the child's walk is stopped", "shared-links", STATFS_MAGIC_EXT2},
-    {"a walk of 40 links that the walk without the big lock gives to the full walk reaches its "
+    {"a walk of 40 links that the walk without the big lock gives up reaches its "
      "file",
      "shared-links", STATFS_MAGIC_EXT2},
-    {"a walk of 41 links that the walk without the big lock gives to the full walk is ELOOP",
-     "shared-links", STATFS_MAGIC_EXT2},
+    {"a walk of 41 links that the walk without the big lock gives up is ELOOP", "shared-links",
+     STATFS_MAGIC_EXT2},
     {"a walk of 40 links, a jump through /proc among them, that the walk without the big lock "
-     "gives to the full walk reaches its file",
+     "gives up reaches its file",
      "shared-links", STATFS_MAGIC_EXT2},
     {"a walk of 41 links, a jump through /proc among them, that the walk without the big lock "
-     "gives to the full walk is ELOOP",
+     "gives up is ELOOP",
      "shared-links", STATFS_MAGIC_EXT2},
     {"remove the files of the shared-record rows", "shared-links", STATFS_MAGIC_EXT2},
     {"a handle of an unlinked ext2 file whose inode a new file took is ESTALE", "handle-ext2",
@@ -924,11 +924,11 @@ static const char *shared_path; /* the path the child opens */
 static int shared_cached = -1;  /* the links the walk without the big lock
                                    must follow, or -1 for any */
 
-/** The child of a shared-record row: on its go from `in`, open
- * `shared_path` relative to the working directory, with O_CREAT and O_DIRECT
- * when `full`, which take the full walk whatever the name cache has, and exit
- * with the count it reads, 97 for ELOOP, 98 for a file other than
- * `shared_ino`, or 100 and more. */
+/** The child of a shared-record row: on its go from `in`, open `shared_path`
+ * relative to the working directory, with O_CREAT and O_DIRECT when `full`,
+ * which are made under the big lock whatever the name cache has, and exit with
+ * the count it reads, 97 for ELOOP, 98 for a file other than `shared_ino`, or
+ * 100 and more. */
 static void shared_child_run(int in, int full)
 {
     char byte, got[8];
@@ -976,16 +976,16 @@ static int shared_change(int change)
 }
 
 /**
- * Run one shared-record row: a child that shares the working directory and
- * the root (CLONE_FS) opens `shared_path` from the working directory
- * /vp/s/a, by the full walk when `full`; the walk gate stops the child at
- * `event`; the parent makes the change `change` (`shared_change`) and lets
- * the walk go on. The child must exit with
- * `want`, a count of bytes it read from `shared_ino` or 97 for ELOOP, and
- * the gate must count the full walk's restart, for `count` "restart", or
- * the one walk without the big lock given up, for "miss", and the links
- * that walk followed, when `shared_cached` is not -1; else the row fails
- * `why`. Returns with the root and the working directory /vp/s/a as before.
+ * Run one shared-record row: a child that shares the working directory and the
+ * root (CLONE_FS) opens `shared_path` from the working directory /vp/s/a,
+ * under the big lock when `full`; the walk gate stops the child at `event`;
+ * the parent makes the change `change` (`shared_change`) and lets the walk go
+ * on. The child must exit with `want`, a count of bytes it read from
+ * `shared_ino` or 97 for ELOOP, and the gate must count the walk's restart,
+ * for `count` "restart", or the one walk without the big lock given up, for
+ * "miss", and the links that walk followed, when `shared_cached` is not -1;
+ * else the row fails `why`. Returns with the root and the working directory
+ * /vp/s/a as before.
  */
 static void shared_run(const char *event, int full, int change, int want, const char *count,
                        const char *why)
@@ -1031,7 +1031,7 @@ static void shared_run(const char *event, int full, int change, int want, const 
     }
     n = gate_count(count);
     if (count[0] == 'r' ? n == 0 : n != 1) {
-        fail(count[0] == 'r' ? "the walk gate counts the full walk's restart"
+        fail(count[0] == 'r' ? "the walk gate counts the walk's restart"
                              : "the walk gate counts the one walk given up");
     }
     if (shared_cached >= 0 && gate_count("cached") != (unsigned)shared_cached) {
@@ -1058,10 +1058,10 @@ static void shared_run(const char *event, int full, int change, int want, const 
  * /vp/s/b, which moves the shared working directory there too, or with `cd`
  * changes to it. The walk goes again from the new directory, whose f or g
  * holds 3 bytes and is the file the child must open, by its inode: under the
- * big lock, and the gate counts that one walk given up, or for the full walk
- * from its start, and the gate counts the restart. Read past the change, the
- * old directory's pair would give f's 2 bytes, or make an empty g of another
- * inode.
+ * big lock, and the gate counts that one walk given up, or for the walk under
+ * it from its start, and the gate counts the restart. Read past the change,
+ * the old directory's pair would give f's 2 bytes, or make an empty g of
+ * another inode.
  */
 static void shared_row(int cd, int full)
 {
@@ -1070,9 +1070,9 @@ static void shared_row(int cd, int full)
         "goes again in the new root",
         "a walk without the big lock that a chdir of a thread sharing the record came between "
         "goes again from the new directory",
-        "a full walk that a chroot of a thread sharing the record came between starts again in "
+        "a walk that a chroot of a thread sharing the record came between starts again in "
         "the new root",
-        "a full walk that a chdir of a thread sharing the record came between starts again from "
+        "a walk that a chdir of a thread sharing the record came between starts again from "
         "the new directory"};
 
     shared_path = full ? "g" : "f";
@@ -1085,17 +1085,16 @@ static void shared_row(int cd, int full)
 }
 
 /**
- * The shared-record rows at the later points of the full walk: a chroot to
- * /vp/s/b by the thread sharing the record, while the walk gate holds the
- * child's walk at a `..` (`dotdot`), of ../b/f, after it has read
- * the absolute link l (`follow`), and at its end before its last check
+ * The shared-record rows at the later points of a walk that may take the big
+ * lock: a chroot to /vp/s/b by the thread sharing the record, while the walk
+ * gate holds the child's walk at a `..` (`dotdot`), of ../b/f, after it has
+ * read the absolute link l (`follow`), and at its end before its last check
  * (`done`), of g, sends the walk round from its start, in the new root and
- * from the new working directory, its root: ../b/f and l, which is
- * /vp/s/b/l there, a link to /b/f, then reach /vp/s/b/b/f, 4 bytes, and g
- * reaches /vp/s/b/g, 3 bytes. Each is the full walk of an open that would make
- * its file. Read on from the old root and directory,
- * the first would reach /vp/s/b/f, 3 bytes, and the others would make an
- * empty /vp/s/b/b/g and /vp/s/a/g.
+ * from the new working directory, its root: ../b/f and l, which is /vp/s/b/l
+ * there, a link to /b/f, then reach /vp/s/b/b/f, 4 bytes, and g reaches
+ * /vp/s/b/g, 3 bytes. Each is the walk of an open that would make its file.
+ * Read on from the old root and directory, the first would reach /vp/s/b/f, 3
+ * bytes, and the others would make an empty /vp/s/b/b/g and /vp/s/a/g.
  */
 static void shared_point_rows(void)
 {
@@ -1114,11 +1113,11 @@ static void shared_point_rows(void)
     shared_ino = bb;
     shared_path = "../b/f";
     shared_run("dotdot", 1, SHARED_CHROOT, 4, "restart",
-               "a full walk that a chroot of a thread sharing the record came between at a .. "
+               "a walk that a chroot of a thread sharing the record came between at a .. "
                "starts again in the new root");
     shared_path = "l";
     shared_run("follow", 1, SHARED_CHROOT, 4, "restart",
-               "a full walk that a chroot of a thread sharing the record came between at an "
+               "a walk that a chroot of a thread sharing the record came between at an "
                "absolute link starts again in the new root");
     if (xstat("/vp/s/b/g") != 0) {
         fail("the files of the shared-record rows");
@@ -1126,7 +1125,7 @@ static void shared_point_rows(void)
     shared_ino = st_field(KSTAT_INO);
     shared_path = "g";
     shared_run("done", 1, SHARED_CHROOT, 3, "restart",
-               "a full walk that a chroot of a thread sharing the record came between at its end "
+               "a walk that a chroot of a thread sharing the record came between at its end "
                "starts again in the new root");
 }
 
@@ -1161,20 +1160,20 @@ static void shared_links_run(const char *path, int cached, int want, const char 
 }
 
 /**
- * A walk of a chain of links that the walk without the big lock begins and
- * the full walk ends has 40 links in all, not 40 in each nor 40 after the
- * hand-over: k1 to k41 in /vp/s/a, each a link to the next and k41 to f; m39
- * to /proc/self/cwd/k6 and m40 to /proc/self/cwd/k5, jumps through /proc,
- * whose links only the full walk takes; and p40 to m39, p41 to m40. Each
- * chain is walked once first, so that its names and targets are in memory.
- * The walk gate stops the child's walk of k2, k1, p40 and p41 once the walk
- * without the big lock has followed the first link (`cached`), while the
- * parent makes and removes /vp/s/z elsewhere; that walk goes on, follows
- * the links it can, and gives the path to the full walk: at its end, since
- * the sequence moved, after 40 links for k2; at the 41st for k1; and at
- * /proc after p40 or p41 and the m link for the p chains. k2 reaches f's 2
- * bytes through 40 links, and p40 through p40, m39, /proc/self, the jump
- * through cwd and 36 more; k1 and p41, a link more each, are ELOOP.
+ * A walk of a chain of links that the walk without the big lock begins and the
+ * walk under the big lock ends has 40 links in all, not 40 in each nor 40
+ * after the hand-over: k1 to k41 in /vp/s/a, each a link to the next and k41
+ * to f; m39 to /proc/self/cwd/k6 and m40 to /proc/self/cwd/k5, jumps through
+ * /proc, whose links only a walk under the big lock takes; and p40 to m39, p41
+ * to m40. Each chain is walked once first, so that its names and targets are
+ * in memory. The walk gate stops the child's walk of k2, k1, p40 and p41 once
+ * the walk without the big lock has followed the first link (`cached`), while
+ * the parent makes and removes /vp/s/z elsewhere; that walk goes on, follows
+ * the links it can, and gives the path up: at its end, since the sequence
+ * moved, after 40 links for k2; at the 41st for k1; and at /proc after p40 or
+ * p41 and the m link for the p chains. k2 reaches f's 2 bytes through 40
+ * links, and p40 through p40, m39, /proc/self, the jump through cwd and 36
+ * more; k1 and p41, a link more each, are ELOOP.
  */
 static void shared_links_row(void)
 {
@@ -1199,28 +1198,27 @@ static void shared_links_row(void)
     shared_link_warm("m39", "p40");
     shared_link_warm("m40", "p41");
     shared_links_run("k2", 40, 2,
-                     "a walk of 40 links that the walk without the big lock gives to the full walk "
+                     "a walk of 40 links that the walk without the big lock gives up "
                      "reaches its file");
     shared_links_run("k1", 40, 97,
-                     "a walk of 41 links that the walk without the big lock gives to the full walk "
+                     "a walk of 41 links that the walk without the big lock gives up "
                      "is ELOOP");
     shared_links_run("p40", 2, 2,
                      "a walk of 40 links, a jump through /proc among them, that the walk without "
-                     "the big lock gives to the full walk reaches its file");
+                     "the big lock gives up reaches its file");
     shared_links_run("p41", 2, 97,
                      "a walk of 41 links, a jump through /proc among them, that the walk without "
-                     "the big lock gives to the full walk is ELOOP");
+                     "the big lock gives up is ELOOP");
 }
 
 /**
  * On an ext2 root, whose names a walk without the big lock finishes, a chroot
- * and a chdir by a thread that shares the record (CLONE_FS) between the
- * start of such a walk and its end send the walk again, under the big lock,
- * and the full walk again from its start (`shared_row`), as Linux's walk
+ * and a chdir by a thread that shares the record (CLONE_FS) between the start
+ * of such a walk and its end send the walk again, under the big lock, and the
+ * walk under the big lock again from its start (`shared_row`), as Linux's walk
  * restarts when `fs->seq` or the mount sequence moved (fs/namei.c
- * `try_to_unlazy` in 6.12). A root of another
- * type, `magic`, has no such rows. A failure undoes what the rows made
- * (`shared_undo`).
+ * `try_to_unlazy` in 6.12). A root of another type, `magic`, has no such rows.
+ * A failure undoes what the rows made (`shared_undo`).
  */
 static void shared_rows(unsigned magic)
 {
@@ -1767,19 +1765,18 @@ static void gated_swap(void)
 }
 
 /**
- * A full walk that a change comes between at a sleep starts again from its
- * root, as Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in
- * 6.12). The gate stops a child's O_CREAT open of ../x/f, whose `..`, which
- * stays at the child's root, only the full walk takes for a creation, where
+ * A walk that a change comes between at a sleep starts again from its root, as
+ * Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in 6.12).
+ * The gate stops a child's O_CREAT open of ../x/f, whose `..`, which stays at
+ * the child's root, only a walk under the big lock takes for a creation, where
  * the lookup of x may sleep, as one of ext2 does when it reads the directory
  * from the disk, and the parent swaps x and y: the walk goes again and reads
  * the 3 bytes of the new x's f, where going on in the directory it held would
- * read the 2 of the old. Then the gate stops
- * an O_CREAT open of m/f, with a tmpfs over m, where the walk has entered the
- * tmpfs and waits for its namespace lock, and the parent detaches the tmpfs:
- * the walk goes again and opens the 3 bytes of the f the tmpfs covered, where
- * going on would make an empty f in the detached tmpfs. The gate counts the
- * restarts.
+ * read the 2 of the old. Then the gate stops an O_CREAT open of m/f, with a
+ * tmpfs over m, where the walk has entered the tmpfs and waits for its
+ * namespace lock, and the parent detaches the tmpfs: the walk goes again and
+ * opens the 3 bytes of the f the tmpfs covered, where going on would make an
+ * empty f in the detached tmpfs. The gate counts the restarts.
  */
 static void gated_restart_rows(void)
 {
@@ -1940,22 +1937,22 @@ static int file_holds(const char *path, const char *text, int n)
 /**
  * A lookup that reads the disk, which the gate's `cold` forces by writing
  * every dirty block and dropping the root's names and the clean blocks, needs
- * no big lock: an open of x/f finishes without the full walk (`miss` 0). It
- * sleeps in ext2's load of the inode it found with the directory's lock let
- * go (`load`). The gate stops a child's open of x/f there, with x/f "xx"
- * and y/f "yyy", and the parent swaps x and y: the walk gives up for the full
- * one (`miss` 1), and the open reaches the new x's f, by its inode and its
- * bytes, where going on would open the old. An open with O_TRUNC, which takes
- * the full walk, starts again there (`restart`), empties the new x's f and
- * leaves the old one's bytes. A cold lookup whose read the gate
- * fails (`ioerr`) is EIO, makes nothing, and leaves the directory to the
- * next walk. The gate counts the reads of the disk.
+ * no big lock: an open of x/f finishes there (`miss` 0). It sleeps in ext2's
+ * load of the inode it found with the directory's lock let go (`load`). The
+ * gate stops a child's open of x/f there, with x/f "xx" and y/f "yyy", and the
+ * parent swaps x and y: the walk gives up for the one under the big lock
+ * (`miss` 1), and the open reaches the new x's f, by its inode and its bytes,
+ * where going on would open the old. An open with O_TRUNC, which walks under
+ * the big lock, starts again there (`restart`), empties the new x's f and
+ * leaves the old one's bytes. A cold lookup whose read the gate fails
+ * (`ioerr`) is EIO, makes nothing, and leaves the directory to the next walk.
+ * The gate counts the reads of the disk.
  */
 static void gated_cold_rows(void)
 {
     int pid;
 
-    gated_why = gate_why = "a lookup that reads the disk finishes without the full walk";
+    gated_why = gate_why = "a lookup that reads the disk finishes without the big lock";
     shared_file("/vp/g/x/f", "xx", 2, gated_why);
     gated_ino = 0;
     gated_text = "xx";
@@ -2244,16 +2241,15 @@ static void gated_op_rows(void)
 }
 
 /**
- * On an ext2 root, the rows that stop a walk at the walk gate and change
- * the tree under it: a full walk's restarts (`gated_restart_rows`), a
- * change's retry after its walk (`gated_handoff_row`), the sequence's width
- * (`gated_width_row`), overlapping changes (`gated_overlap_row`), the
- * fault of a hand-back (`gated_fault_row`), cold lookups and a failed read
- * (`gated_cold_rows`), failures in an open's preparation of a link to
- * create through (`gated_link_rows`), O_TRUNC (`gated_trunc_row`), and the
- * other changes'
- * retries (`gated_op_rows`). A root of another type, `magic`, has no such
- * rows. A failure undoes them (`gated_undo`).
+ * On an ext2 root, the rows that stop a walk at the walk gate and change the
+ * tree under it: a walk's restarts (`gated_restart_rows`), a change's retry
+ * after its walk (`gated_handoff_row`), the sequence's width
+ * (`gated_width_row`), overlapping changes (`gated_overlap_row`), the fault of
+ * a hand-back (`gated_fault_row`), cold lookups and a failed read
+ * (`gated_cold_rows`), failures in an open's preparation of a link to create
+ * through (`gated_link_rows`), O_TRUNC (`gated_trunc_row`), and the other
+ * changes' retries (`gated_op_rows`). A root of another type, `magic`, has no
+ * such rows. A failure undoes them (`gated_undo`).
  */
 static void gated_rows(unsigned magic)
 {

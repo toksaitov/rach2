@@ -39,16 +39,6 @@ int vfs_mount_seen(const struct vfs_mount *m)
     return idset_has(&m->ns_seen, caller_id());
 }
 
-int vfs_mount_seen_word(const struct vfs_mount *m)
-{
-    uint32_t id = caller_id();
-
-    if (id >= 32u) {
-        return -1;
-    }
-    return (int)((*(volatile const uint32_t *)&m->ns_seen.low >> id) & 1u);
-}
-
 int vfs_mount_unseen(const struct vfs_mount *m)
 {
     return *(volatile const uint32_t *)&m->ns_seen.count == 0;

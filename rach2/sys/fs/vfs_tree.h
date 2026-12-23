@@ -9,8 +9,9 @@
  * A record's strings. They are copies from the heap, but for the empty one
  * and "/", `vfs_text_root`, which are constants, so that most records need no
  * heap for the strings they do not use. A string changes under the big lock
- * and the mount table's, under which a walk without the big lock reads it,
- * and is never edited in place.
+ * and the mount table's, is never edited in place, and goes a grace period
+ * after it is given back, so a walk without the big lock reads it under the
+ * table's lock or in an RCU read section.
  */
 
 /** The string of a record that has none. */

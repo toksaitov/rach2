@@ -18,6 +18,9 @@
  * leave a poll asleep without its record.
  * The `enrollment` argument runs that row alone.
  *
+ * A poll's record takes a wake of the kinds its events ask for (POLL_KINDS),
+ * or a hangup, and passes over any other.
+ *
  * A wait ends at the first tick at or after its end, measured from where in
  * the tick in progress it began, so a timeout of three ticks begun as tick
  * 1000 starts ends at 1003: `poll`'s milliseconds, `ppoll`'s and `pselect6`'s
@@ -69,7 +72,8 @@ struct wait_queue;
 static short poll_fd(struct fd_entry *e, short events, struct wait_queue **wq);
 static short poll_fd_held(struct fd_entry *e, short events, struct wait_queue **wq);
 struct poll_deadline;
-static int poll_wait(int (*scan)(void *ctx, struct wait_queue **wqs), void *ctx, uint32_t n,
+static int poll_wait(int (*scan)(void *ctx, struct wait_queue **wqs),
+                     uint32_t (*kinds)(void *ctx, uint32_t i), void *ctx, uint32_t n,
                      struct poll_deadline *d, const char *wchan);
 static int poll_wait_queue(struct wait_queue *wq, int (*ready)(void *ctx), void *ctx,
                            struct poll_deadline *d, const char *wchan);
@@ -532,7 +536,7 @@ static void hrtimer(void)
     timed_begin();
     begun = rtc_monotonic_ns();
     poll_ms_deadline(1, &d);
-    rc = poll_wait(timed_scan, NULL, 1, &d, "hrtimer");
+    rc = poll_wait(timed_scan, NULL, NULL, 1, &d, "hrtimer");
     CHECK(rc == 0 && timed_sleeps == 1, "a poll of 1 ms ends at its timeout after one sleep");
     CHECK(arms == 1 && armed_ns == begun + 1000000 + 50000,
           "its timer is armed for its end and the slack of 50 us");
@@ -555,34 +559,34 @@ static void hrtimer(void)
     ts.tv_sec = 0;
     ts.tv_nsec = 2500000;
     ts_deadline(&ts, &d);
-    rc = poll_wait(timed_scan, NULL, 1, &d, "hrtimer");
+    rc = poll_wait(timed_scan, NULL, NULL, 1, &d, "hrtimer");
     CHECK(rc == 0 && rtc_monotonic_ns() - begun == 2550000,
           "a ppoll of 2.5 ms ends 2.55 ms after it began");
 
     timed_begin();
     poll_ms_deadline(0, &d);
-    rc = poll_wait(timed_scan, NULL, 1, &d, "hrtimer");
+    rc = poll_wait(timed_scan, NULL, NULL, 1, &d, "hrtimer");
     CHECK(rc == 0 && timed_sleeps == 0 && arms == 0,
           "a zero timeout ends at once, without a sleep or a timer");
 
     timed_begin();
     d.set = 0;
     timed_event = 2;
-    rc = poll_wait(timed_scan, NULL, 1, &d, "hrtimer");
+    rc = poll_wait(timed_scan, NULL, NULL, 1, &d, "hrtimer");
     CHECK(rc == 1 && arms == 0 && disarms == 0 && kernel_ticks == 1000,
           "a wait without a timeout arms no timer and ends at the descriptor's readiness");
 
     timed_begin();
     poll_ms_deadline(1000, &d);
     timed_event = 2;
-    rc = poll_wait(timed_scan, NULL, 1, &d, "hrtimer");
+    rc = poll_wait(timed_scan, NULL, NULL, 1, &d, "hrtimer");
     CHECK(rc == 1 && arms == 1 && disarms == 1 && kernel_ticks == 1000,
           "a ready descriptor ends a timed wait at once, its timer cleared");
 
     timed_begin();
     poll_ms_deadline(1000, &d);
     timed_event = 1;
-    rc = poll_wait(timed_scan, NULL, 1, &d, "hrtimer");
+    rc = poll_wait(timed_scan, NULL, NULL, 1, &d, "hrtimer");
     CHECK(rc == -EINTR && disarms == 1 && waiter.wakeup_ns == 0 && kernel_ticks == 1000,
           "a signal ends a timed wait at once, its timer cleared");
 
@@ -612,7 +616,7 @@ static void enrollment(void)
         filing_kind = kind ? WQ_ROOM : 0;
         invalid_sleeps = scans = 0;
         d.set = 0;
-        CHECK(poll_wait(enrollment_scan, NULL, 1, &d, "enrollment") == 1,
+        CHECK(poll_wait(enrollment_scan, NULL, NULL, 1, &d, "enrollment") == 1,
               "a data arrival after an unrelated filing wake completes the wait");
         CHECK(!invalid_sleeps, "no sleep after an unrelated wake removed the record");
         CHECK(!watched.head, "the completed wait withdraws its queue records");
@@ -623,6 +627,37 @@ static void enrollment(void)
 }
 
 /** Run every check; 0 when each passes, 1 otherwise. */
+/** Whether a wake of the kinds `woken` marks the waiter through a record
+ * for the kinds `asked`. */
+static int kind_marks(uint32_t asked, uint32_t woken)
+{
+    struct wq_waiter rec;
+    uint64_t cpus = 0;
+
+    current_proc = &waiter;
+    waiter.state = PROC_RUNNING;
+    waiter.poll_woken = 0;
+    poll_rec_init(&rec, 0, asked);
+    (void)rec.func(&rec, woken, 0, &cpus);
+    return waiter.poll_woken != 0;
+}
+
+/** The rows of the kinds a poll's record takes (`POLL_KINDS`). */
+static void kind_rows(void)
+{
+    CHECK(!kind_marks(POLL_KINDS(POLLIN), WQ_ROOM), "a poll for input passes over a wake of room");
+    CHECK(kind_marks(POLL_KINDS(POLLIN), WQ_DATA) && kind_marks(POLL_KINDS(POLLIN), WQ_HANGUP),
+          "and is woken by input and by a hangup");
+    CHECK(!kind_marks(POLL_KINDS(POLLOUT), WQ_DATA), "a poll for room passes over a wake of input");
+    CHECK(kind_marks(POLL_KINDS(POLLOUT), WQ_ROOM) && kind_marks(POLL_KINDS(POLLOUT), WQ_HANGUP),
+          "and is woken by room and by a hangup");
+    CHECK(kind_marks(POLL_KINDS(0), WQ_HANGUP), "a poll for no event is woken by a hangup");
+    CHECK(kind_marks(POLL_KINDS(POLLIN), WQ_DATA | WQ_ROOM), "one kind of a wake's two is enough");
+    CHECK(kind_marks(0, WQ_ROOM) && kind_marks(0, WQ_DATA) && !kind_marks(0, WQ_FREE),
+          "a record for no kind takes each wake but its queue's end");
+    waiter.poll_woken = 0;
+}
+
 int main(int argc, char **argv)
 {
     struct poll_timespec ts;
@@ -640,6 +675,7 @@ int main(int argc, char **argv)
         return failures != 0;
     }
     enrollment();
+    kind_rows();
     hrtimer();
     kernel_ticks = 1000;
     CHECK(ms_tick(TICKS_MS(3), &has) == 1003 && has == 1,

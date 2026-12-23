@@ -179,8 +179,7 @@ int main(void)
         check(do_old_stat(paths[i], &old, 1) == 0 && old.st_ino == 1 &&
                   (old.st_mode & 0170000) == S_IFDIR,
               "root old stat inode is 1");
-        check(stat64_locked(paths[i], 0, &wide, 1, 0) == 0 && wide.st_ino == 1 &&
-                  wide.__st_ino == 1,
+        check(stat64_locked(paths[i], 0, &wide, 1) == 0 && wide.st_ino == 1 && wide.__st_ino == 1,
               "root stat64 inode is 1");
         krffs_fill_stat64(&node, krffs_resolve(paths[i]));
         check(node.st_ino == 1, "root node stat64 inode is 1");

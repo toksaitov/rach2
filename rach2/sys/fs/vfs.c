@@ -63,15 +63,15 @@
  * unmounted; a NULL slot is free. The first VFS_PERMANENT entries are made
  * at boot and last the life of the kernel, seen or not.
  *
- * The table changes under the big lock. `mount_table_lock` guards the
- * array, its length and what each slot holds, so that a walk without the
- * big lock may read the table under it (`resolve_cached`): an old array and
- * a record that left its slot are freed after the lock is let go of. So
- * does a record's `covered_path`, a string such a walk follows, and so do
- * the links of the hash's chains and of the lists of children, which a
- * record leaves before its slot (`mount_attach`). The other fields change
- * under the big lock alone, and the walk reads them as single words, seeing
- * a mount being made or unmade either way.
+ * The table changes under the big lock. `mount_table_lock` guards the array,
+ * its length and what each slot holds, so that a walk without the big lock may
+ * read the table under it (`cached_named`): an old array and a record that
+ * left its slot are freed after the lock is let go of. So does a record's
+ * `covered_path`, a string such a walk follows, and so do the links of the
+ * hash's chains and of the lists of children, which a record leaves before its
+ * slot (`mount_attach`). The other fields change under the big lock alone, and
+ * the walk reads them as single words, seeing a mount being made or unmade
+ * either way.
  */
 static struct vfs_mount **mounts;
 static int mount_slots;
@@ -105,10 +105,17 @@ static void mount_table_init(void)
 const char vfs_text_none[] = "";
 const char vfs_text_root[] = "/";
 
+/* A record's string on the heap; the record has the address of `s`. */
+struct vfs_text {
+    struct rcu_head rcu; /* first, so that the callback's head is the block */
+    char s[1];
+};
+#define VFS_TEXT_AT offsetof(struct vfs_text, s)
+
 const char *vfs_text_join(const char *a, const char *b)
 {
     uint32_t al = (uint32_t)k_strlen(a), bl;
-    char *t;
+    struct vfs_text *t;
 
     if (al && b[0] == '/' && b[1] == '\0') {
         b = "";
@@ -120,12 +127,13 @@ const char *vfs_text_join(const char *a, const char *b)
     if (al + bl >= VFS_COVERED_PATH_MAX) {
         return NULL;
     }
-    t = kmalloc(al + bl + 1);
-    if (t) {
-        k_memcpy(t, a, al);
-        k_memcpy(t + al, b, bl + 1);
+    t = kmalloc(VFS_TEXT_AT + al + bl + 1);
+    if (!t) {
+        return NULL;
     }
-    return t;
+    k_memcpy(t->s, a, al);
+    k_memcpy(t->s + al, b, bl + 1);
+    return t->s;
 }
 
 const char *vfs_text_copy(const char *s)
@@ -133,10 +141,16 @@ const char *vfs_text_copy(const char *s)
     return s[0] == '\0' ? vfs_text_none : vfs_text_join("", s);
 }
 
+/** Free a string a grace period after no record has it. */
+static void text_memory_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
 void vfs_text_free(const char *s)
 {
     if (s && s != vfs_text_none && s != vfs_text_root) {
-        kfree((void *)(uintptr_t)s);
+        call_rcu((struct rcu_head *)((uintptr_t)s - VFS_TEXT_AT), text_memory_free);
     }
 }
 
@@ -216,27 +230,31 @@ void vfs_cpus_started(void)
     }
 }
 
+/** Give back the string `*text` of a record, which has none from then on. */
+static void text_drop(const char **text)
+{
+    const char *was = *text;
+
+    rcu_assign_pointer(*text, vfs_text_none);
+    vfs_text_free(was);
+}
+
 /** Give back the strings of the record `m`. */
 static void mount_texts_free(struct vfs_mount *m)
 {
-    vfs_text_free(m->covered_path);
-    vfs_text_free(m->source);
-    vfs_text_free(m->bind_root);
-    vfs_text_free(m->subtype);
-    m->covered_path = vfs_text_none;
-    m->source = vfs_text_none;
-    m->bind_root = vfs_text_none;
-    m->subtype = vfs_text_none;
+    text_drop(&m->covered_path);
+    text_drop(&m->source);
+    text_drop(&m->bind_root);
+    text_drop(&m->subtype);
 }
 
-/* The chains of the mounts that cover a node, by the pair of their parent
- * and that node (`vfs_mount_chain`), so that a walk finds the mount it
- * enters without a search of the table. A power of two. The chains and the
- * lists of children change under the big lock and `mount_table_lock`
- * both, so that the full walk reads them under the one and the cached walk
- * the lists under the other. It reads a chain under RCU, as Linux's
- * `__lookup_mnt` does (fs/namespace.c:808), and checks the walk sequence,
- * which every change of a chain moves. */
+/* The chains of the mounts that cover a node, by the pair of their parent and
+ * that node (`vfs_mount_chain`), so that a walk finds the mount it enters
+ * without a search of the table. A power of two. The chains and the lists of
+ * children change under the big lock and `mount_table_lock` both, so that
+ * either keeps them. A walk without the big lock reads both under RCU, as
+ * Linux's `__lookup_mnt` reads a chain (fs/namespace.c:808), and checks the
+ * walk sequence, which every change of either moves. */
 #define MOUNT_HASH 1024u
 static struct vfs_mount *mount_hash[MOUNT_HASH];
 
@@ -268,9 +286,9 @@ static void chain_off(struct vfs_mount *m)
     m->hash_at = NULL;
 }
 
-/** Take `m` off the list of children it is on, if it is on one. Under the
- * big lock and the table's lock, which the cached walk reads the lists
- * under. */
+/** Take `m` off the list of children it is on, if it is on one. Under the big
+ * lock and the table's lock. Its own link stays as it was, for a walk on
+ * it. */
 static void list_off(struct vfs_mount *m)
 {
     struct vfs_mount *on = m->listed_on;
@@ -279,9 +297,9 @@ static void list_off(struct vfs_mount *m)
         return;
     }
     if (m->sibling_prev) {
-        m->sibling_prev->sibling = m->sibling;
+        rcu_assign_pointer(m->sibling_prev->sibling, m->sibling);
     } else {
-        on->children = m->sibling;
+        rcu_assign_pointer(on->children, m->sibling);
     }
     if (m->sibling) {
         m->sibling->sibling_prev = m->sibling_prev;
@@ -289,7 +307,6 @@ static void list_off(struct vfs_mount *m)
         on->children_last = m->sibling_prev;
     }
     on->nameless -= !m->covered;
-    m->sibling = NULL;
     m->sibling_prev = NULL;
     m->listed_on = NULL;
 }
@@ -314,12 +331,12 @@ static void mount_unlist(struct vfs_mount *m)
     spin_unlock_irqrestore(&mount_table_lock, flags);
 }
 
-/** Put `m` on `parent`, or on none, over the node `covered`, or none: last
- * on the parent's list of children when it was not on it already, and on
- * the chain of the pair in the hash. Under the big lock; the links change
- * under the table's lock too. A move of a mount over a cacheable type
- * must change the walk sequence, since the cached walk can see the empty
- * hash bucket between the removal and insertion without that lock. */
+/** Put `m` on `parent`, or on none, over the node `covered`, or none: last on
+ * the parent's list of children when it was not on it already, and on the
+ * chain of the pair in the hash. Under the big lock; the links change under
+ * the table's lock too. A move of a mount over a cacheable type must change
+ * the walk sequence, since a walk without the big lock can see the empty hash
+ * bucket between the removal and the insertion. */
 static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *covered)
 {
     struct vfs_mount **chain;
@@ -332,11 +349,12 @@ static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *co
     m->parent = parent;
     m->covered = covered;
     if (parent && m->listed_on != parent) {
+        m->sibling = NULL;
         m->sibling_prev = parent->children_last;
         if (parent->children_last) {
-            parent->children_last->sibling = m;
+            rcu_assign_pointer(parent->children_last->sibling, m);
         } else {
-            parent->children = m;
+            rcu_assign_pointer(parent->children, m);
         }
         parent->children_last = m;
         parent->nameless += !covered;
@@ -603,10 +621,9 @@ void vfs_mounts_changed(void)
     vfs_seq_end();
 }
 
-/** Move the walk sequence for a change of what is mounted where: a change
- * of one mount's state or place, made under the big lock and read by the
- * cached walk under the table's lock, so that a walk without the big lock
- * that began before it goes again. */
+/** Move the walk sequence for a change of what is mounted where: a change of
+ * one mount's state or place, made under the big lock and the table's, so that
+ * a walk that began before it goes again. */
 static void mounts_moved(void)
 {
     vfs_mounts_changed();
@@ -1023,34 +1040,26 @@ static int may_follow_link(struct vfs_mount *mnt, void *dir, const struct vfs_st
 
 /* The resolver. */
 
-/** Whether the sets `a` and `b` of mount namespace ids are the same. */
-static int views_same(const struct idset *a, const struct idset *b)
-{
-    uint32_t i, n = a->words > b->words ? a->words : b->words;
-
-    if (a->count != b->count || a->low != b->low) {
-        return 0;
-    }
-    for (i = 0; i < n; i++) {
-        if ((i < a->words ? a->more[i] : 0u) != (i < b->words ? b->more[i] : 0u)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 /**
  * Whether a walk on the parent of the mount `m` crosses or enters `m`: when
  * the caller's mount namespace sees `m`, and on a parent it does not see,
  * which a walk from a descriptor or a working directory on another
  * namespace's mount stands on (`path_buf_set_dir`), when `m` is seen by the
  * namespaces that see its parent, the tree that parent is in, as Linux's
- * walk follows the mounts attached to the one it is on.
+ * walk follows the mounts attached to the one it is on. A caller without the
+ * big lock is in an RCU read section or has the mount table's lock, and checks
+ * the places' sequence, which each change of a view moves, before it uses the
+ * answer.
  */
 static int mount_in_view(const struct vfs_mount *m)
 {
-    return vfs_mount_seen(m) || (m->parent && !vfs_mount_seen(m->parent) &&
-                                 views_same(&m->ns_seen, &m->parent->ns_seen));
+    const struct vfs_mount *parent;
+
+    if (vfs_mount_seen(m)) {
+        return 1;
+    }
+    parent = rcu_dereference(const struct vfs_mount, m->parent);
+    return parent && !vfs_mount_seen(parent) && idset_same(&m->ns_seen, &parent->ns_seen);
 }
 
 /**
@@ -1118,17 +1127,17 @@ static const char *path_last(const char *path)
  * The name a nameless mount is entered by from its parent's root directory:
  * its recorded path below its parent's, such as "shm" for /dev/shm, or
  * "kernel/debug", of more than one name, for /sys/kernel/debug inside /sys;
- * the last component of its path when that is not below its parent's.
+ * the last component of its path when that is not below its parent's. A caller
+ * without the big lock is where `mount_in_view` says.
  */
 static const char *mount_entry_name(const struct vfs_mount *m)
 {
-    uint32_t pl = vfs_place_len(m->parent);
+    const struct vfs_mount *parent = rcu_dereference(const struct vfs_mount, m->parent);
+    const char *above = rcu_dereference(const char, parent->covered_path);
+    const char *path = rcu_dereference(const char, m->covered_path);
+    uint32_t pl = above[0] == '/' && above[1] == '\0' ? 0 : (uint32_t)k_strlen(above);
 
-    if ((pl == 0 || path_under(m->covered_path, m->parent->covered_path, pl)) &&
-        m->covered_path[pl] == '/' && m->covered_path[pl + 1] != '\0') {
-        return m->covered_path + pl + 1;
-    }
-    return path_last(m->covered_path);
+    return path_under(path, above, pl) && path[pl + 1] != '\0' ? path + pl + 1 : path_last(path);
 }
 
 /** Whether a nameless mount's entry name has more than one name in it. */
@@ -1204,25 +1213,12 @@ static void node_put(struct vfs_mount *mnt, void *node)
     }
 }
 
-/** `mount_in_view` for a caller without the big lock, which reads one word
- * of a mount's set (`vfs_mount_seen_word`): 1, 0, or -1 when that word does
- * not say, for a namespace whose id is past it and for a mount on a parent
- * that the caller's namespace does not see, as one below the root of a process
- * in another namespace, which chroot reaches through /proc. The caller holds
- * the mount table's lock, or is in an RCU read section and checks the places'
- * sequence after it. */
-static int mount_in_view_word(const struct vfs_mount *m)
-{
-    const struct vfs_mount *parent = rcu_dereference(struct vfs_mount, m->parent);
-    int seen = vfs_mount_seen_word(m);
-
-    return seen == 0 && parent && !vfs_mount_seen_word(parent) ? -1 : seen;
-}
-
 /** Whether a mount on `mnt` that the caller sees stands over the node
  * `covered`, one being made included, or with NULL is a nameless one that
- * `name` enters from the root directory (`mount_named_at`): 1, 0, or for a
- * caller without the big lock -1 as `mount_in_view_word` says. */
+ * `name` enters from the root directory (`mount_named_at`): 1, 0, or -1 for a
+ * caller without the big lock on a mount its namespace does not see, where the
+ * answer takes a compare of two sets (`mount_in_view`), which a change may be
+ * at. */
 static int leaf_mounted(struct vfs_mount *mnt, const char *name, const void *covered)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
@@ -1235,7 +1231,10 @@ static int leaf_mounted(struct vfs_mount *mnt, const char *name, const void *cov
                                streq(mount_entry_name(m), name);
 
         if (at) {
-            is = bkl_held() ? mount_in_view(m) : mount_in_view_word(m);
+            is = bkl_held()            ? mount_in_view(m)
+                 : vfs_mount_seen(m)   ? 1
+                 : vfs_mount_seen(mnt) ? 0
+                                       : -1;
         }
     }
     spin_unlock_irqrestore(&mount_table_lock, flags);
@@ -1523,69 +1522,50 @@ void vfs_walk_unlock(struct vfs_mount *mnt)
 }
 
 /**
- * Move the walk at `cur` to `node` of `mnt`, a covered directory or a
- * mount's root: hold the node, put the old one, and when the mount changes,
- * enter the new mount before the old one is left. The put, which may sleep,
- * comes before the old mount is left, and a locked walk releases the old
- * mount's lock before it waits for the new one, where the walk gate's
- * WALK_GATE_NSLOCK comes. 0, or -EBUSY for a mount that is not active, with
- * `cur` as it was. The full walk checks its sequence after it
- * (`walk_check_ok`) before it uses what it reached.
+ * Move `cur`, a held node of a mount that is entered, onto the root of the
+ * mount that covers it, and on through each mount over that root in turn, to
+ * the last, which is the one a path through this place reaches. With `locked`
+ * the caller holds the namespace lock of the mount it stands on as `walk_lock`
+ * takes it, and holds the last mount's in its place afterwards: each goes back
+ * before the next is awaited. 0, or -EBUSY for a mount that is not active, with
+ * `cur` on the last one reached. The caller holds the big lock. May sleep.
  */
-static int walk_move(struct vfs_ref *cur, struct vfs_mount *mnt, void *node, int locked)
+static int ref_cross(struct vfs_ref *cur, int locked)
 {
-    struct vfs_ref next = {NULL, NULL};
+    struct vfs_mount *m;
 
-    next.mnt = mnt;
-    next.node = node;
-    if (mnt != cur->mnt) {
-        if (vfs_enter(mnt) != 0) {
+    while ((m = mount_covering(cur->mnt, cur->node)) != NULL) {
+        struct vfs_mount *was = cur->mnt;
+        struct vfs_ref next;
+
+        if (vfs_enter(m) != 0) {
             return -EBUSY;
         }
-    }
-    vfs_ref_hold(&next);
-    {
-        struct vfs_mount *was = cur->mnt;
-
+        next.mnt = m;
+        next.node = m->root;
+        vfs_ref_hold(&next);
         vfs_ref_put(cur);
-        if (mnt != was) {
-            walk_unlock(was, locked);
-            vfs_leave(was);
-            walk_gate(WALK_GATE_NSLOCK);
-            walk_lock(mnt, locked);
-        }
+        walk_unlock(was, locked);
+        vfs_leave(was);
+        walk_lock(m, locked);
+        *cur = next;
     }
-    *cur = next;
     return 0;
 }
 
-/**
- * Move the walk at `cur` onto the root of the mount covering its node, and
- * on through each mount made over that mount's root in turn, to the last,
- * which is the one a path through this place reaches. 0, or the error of
- * `walk_move`.
- */
-static int walk_cross(struct vfs_ref *cur, int locked)
-{
-    struct vfs_mount *m;
-    int rc = 0;
-
-    while (rc == 0 && (m = mount_covering(cur->mnt, cur->node)) != 0) {
-        rc = walk_move(cur, m, m->root, locked);
-    }
-    return rc;
-}
-
 /** Where an absolute path starts, into `r`: the calling process's root,
- * which chroot set, or the root of the root mount. */
+ * which chroot set, or the root of the root mount. Neither is held, and for a
+ * caller without the big lock the two words of either belong together only
+ * while no change of them has begun since (`walk_seen_places_still`). */
 static void walk_root(struct vfs_ref *r)
 {
-    if (current_proc && current_proc->fs->root_mnt) {
-        r->mnt = current_proc->fs->root_mnt;
-        r->node = current_proc->fs->root_node;
-    } else {
-        r->mnt = mounts[0];
-        r->node = mounts[0]->root;
+    const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
+
+    r->mnt = fs ? rcu_dereference(struct vfs_mount, fs->root_mnt) : NULL;
+    r->node = fs ? rcu_dereference(void, fs->root_node) : NULL;
+    if (!r->mnt) {
+        r->mnt = rcu_dereference(struct vfs_mount, root_record);
+        r->node = rcu_dereference(void, r->mnt->root);
     }
 }
 
@@ -1625,20 +1605,6 @@ void vfs_root_forget_names(void)
     bkl_exit();
 }
 
-/*
- * The check of one attempt of the full walk: the walk sequence it began at,
- * read with no other thread's change under way (walkseq.h), and whether it
- * is checked at all, which only a walk with no thread, at boot, is not.
- * Every step that may sleep is followed by the check before its answer is
- * used (`walk_check_ok`), and so is the end, and a walk that fails it lets
- * go of all it holds and starts again from its start, as Linux's walk does
- * when `legitimize_path` or `try_to_unlazy` fails (fs/namei.c in 6.12).
- */
-struct walk_check {
-    uint64_t seq;
-    int on;
-};
-
 /** Ask for the calling thread's call to run again from its start once it
  * has let go of everything: -EINTR with RESTART_NOINTR, as Linux restarts
  * a call with -ERESTARTNOINTR, or -EAGAIN for a kernel thread, which no
@@ -1657,36 +1623,25 @@ int vfs_call_again(void)
     return walk_call_again();
 }
 
-/** The part of `walk_check_begin` when another thread's change is under
- * way: sleep until none is, or ask for the call to run again. */
-static int walk_check_wait(struct walk_check *wc)
-{
-    if (vfs_seq_mine() || vfs_ns_held_by_caller()) {
-        return walk_call_again();
-    }
-    vfs_seq_wait(&wc->seq);
-    return 0;
-}
-
 static int walk_keep_spare(void);
 
 /**
- * Begin the check `wc` of an attempt, once the thread has a spare keep for
- * the answer (`walk_keep_spare`), which may sleep until no other thread's
- * change is under way (`vfs_seq_wait`): 0, -ENOMEM, or, for a caller that
- * may not wait since it holds what such a change may wait for, a namespace
- * or file lock or a change of its own, -EINTR with the call marked to run
- * again from the start once it has let go of everything (RESTART_NOINTR),
- * as Linux restarts a call with -ERESTARTNOINTR; a kernel thread, which no
- * call restarts, is answered -EAGAIN. `page`, when not NULL, is the path
- * page the walk takes its start from, whose working directory is taken
- * again here when it moved (`path_buf_cwd_retake`), once the sequence is
- * read, so that the attempt takes the root and the working directory
- * together; a move from or to a working directory with no pair, whose walk
- * is the text the call joined, asks for the call to run again, which joins
- * its path to the new one.
+ * Begin `seen` for a walk under the big lock that asks the one sequence
+ * (`walk_seen_begin_all`), once the thread has a spare keep for the answer
+ * (`walk_keep_spare`), which may sleep until no other thread's change is under
+ * way (`vfs_seq_wait`): 0, -ENOMEM, or, for a caller that may not wait since
+ * it holds what such a change may wait for, a namespace or file lock or a
+ * change of its own, -EINTR with the call marked to run again from the start
+ * once it has let go of everything (RESTART_NOINTR), as Linux restarts a call
+ * with -ERESTARTNOINTR; a kernel thread, which no call restarts, is answered
+ * -EAGAIN. `page`, when not NULL, is the path page the walk takes its start
+ * from, whose working directory is taken again here when it moved
+ * (`path_buf_cwd_retake`), once the sequence is read, so that the walk takes
+ * the root and the working directory together; a move from or to a working
+ * directory with no pair, whose walk is the text the call joined, asks for the
+ * call to run again, which joins its path to the new one.
  */
-static int walk_check_begin(struct walk_check *wc, const char *page)
+static int walk_seen_take(struct walk_seen *seen, const char *page)
 {
     int rc = walk_keep_spare();
 
@@ -1694,44 +1649,36 @@ static int walk_check_begin(struct walk_check *wc, const char *page)
         return rc;
     }
     (void)vfs_stamp_failed();
-    wc->seq = 0;
-    wc->on = current_proc != NULL;
-    if (wc->on && !vfs_seq_read(&wc->seq)) {
-        rc = walk_check_wait(wc);
-        if (rc != 0) {
-            return rc;
+    if (!walk_seen_begin_all(seen)) {
+        if (vfs_seq_mine() || vfs_ns_held_by_caller()) {
+            return walk_call_again();
         }
+        vfs_seq_wait(&seen->seq);
     }
     return path_buf_cwd_retake(page) == 0 ? 0 : walk_call_again();
 }
 
-/** Count in `*lost` that a full walk starts again, for the walk gate and for
- * the changes that made it (`vfs_seq_lost`). */
+/** Count in `*lost` that a walk starts again, for the walk gate and for the
+ * changes that made it (`vfs_seq_lost`). */
 static void walk_goes_again(uint32_t *lost)
 {
     walk_gate(WALK_GATE_RESTART);
     vfs_seq_lost(++*lost);
 }
 
-/** Whether nothing has changed what a path names since `wc` began. */
-static int walk_check_ok(const struct walk_check *wc)
+/** Whether the walk that read `seen` may give its answer, a node or an error:
+ * nothing it has read has changed since (`walk_seen_still`), and then its stamp
+ * is left with the thread (`vfs_stamp_set`); 0 sends it again. */
+static int walk_answer(struct walk_seen *seen)
 {
-    return !wc->on || vfs_seq_still(wc->seq);
-}
-
-/** Whether the walk `wc` may give its answer, a node or an error: nothing
- * has changed what a path names since it began (`walk_check_ok`), and then
- * its stamp is left with the thread (`vfs_stamp_set`); 0 sends it again. */
-static int walk_answer(const struct walk_check *wc)
-{
-    if (!walk_check_ok(wc)) {
+    if (!walk_seen_still(seen)) {
         return 0;
     }
-    vfs_stamp_set(wc->seq, wc->on);
+    vfs_stamp_set(seen->seq, seen->ask != WALK_ASK_NONE);
     return 1;
 }
 
-static int walk_keep_take(const struct vfs_ref *ref, int locked, const struct walk_check *wc);
+static int walk_keep_take(const struct vfs_ref *ref, int locked, struct walk_seen *seen);
 static int walk_keeps_hold(const struct vfs_mount *mnt, const void *node);
 
 /** Register `r`, a reference in the calling thread's walk, among its walk's
@@ -1810,30 +1757,6 @@ static struct vfs_mount *walk_top(void)
     return mounts[0];
 }
 
-/**
- * Whether `root`, the root a walk started from, is still the calling
- * process's root. A thread that shares the root (CLONE_FS) may chroot while
- * the walk sleeps in a lookup, and the walk then starts over from the new
- * root rather than judge one path by two roots. While the answer is yes, the
- * process's root holds the node, so the walk may move to it.
- */
-static int root_current(const struct vfs_ref *root)
-{
-    struct vfs_ref now;
-
-    walk_root(&now);
-    return now.mnt == root->mnt && now.node == root->node;
-}
-
-/** Whether `..` at `cur` stays there: at the walk's root, and at the root of
- * a mount with no parent, the root mount or a mount namespace's copy of it,
- * above which there is nothing, whatever root the walk has. */
-static int dotdot_stays(const struct vfs_ref *cur, const struct vfs_ref *root)
-{
-    return (cur->mnt == root->mnt && cur->node == root->node) ||
-           (!cur->mnt->parent && cur->node == cur->mnt->root);
-}
-
 /** Replace the node `cur` holds with `node`, held already, on the same mount:
  * the put clears the reference, so the mount is kept across it. */
 static void ref_move_node(struct vfs_ref *cur, void *node)
@@ -1852,7 +1775,7 @@ static void ref_move_node(struct vfs_ref *cur, void *node)
  * the ordinary step (`climbs`, `named_in_rest`), which a walk left on
  * another directory of the mount would hand the type again, round and round.
  * Afterwards `cur` is at the mount's root, and a hand-back there that uses
- * up nothing is the type's fault, which `resolve_full` answers with -EIO.
+ * up nothing is the type's fault, which `walk_rest_back` answers with -EIO.
  */
 static void walk_to_mount_root(struct vfs_ref *cur)
 {
@@ -1957,86 +1880,8 @@ static int walk_splice(char *linkpath, const char *target, int tlen, const char 
     return target[0] == '/';
 }
 
-/**
- * Splice the target of the link `found` on `mnt` in front of `rest`, the
- * part of the path after the link, in the path page `*linkpath`, taking it
- * and `*target` at the first link of the walk; `found` is put. The walk goes
- * on at `*linkpath`: 1 when the target is absolute, so from the root, 0 when
- * it is relative, or -ELOOP past VFS_LINK_MAX links, -ENOENT for an empty
- * target, -ENAMETOOLONG, -ENOMEM, or the type's error.
- */
-static int walk_link(struct vfs_mount *mnt, void *found, const char *rest, char **linkpath,
-                     char **target, int *links)
-{
-    int tlen;
-
-    if (++*links > VFS_LINK_MAX) {
-        node_put(mnt, found);
-        return -ELOOP;
-    }
-    if (walk_pages(linkpath, target) != 0) {
-        node_put(mnt, found);
-        return -ENOMEM;
-    }
-    tlen = mnt->type->ops->readlink(mount_base(mnt), found, *target, VFS_PATH_MAX);
-    node_put(mnt, found);
-    if (tlen < 0) {
-        return tlen;
-    }
-    return walk_splice(*linkpath, *target, tlen, rest);
-}
-
-/**
- * Follow the text link `found` that a type taking the rest of a path found
- * in the part of it from `from` to `link_end`, as `walk_link` does with the
- * rest of the path, from `link_end` on. The walk goes on from where it
- * handed that part over, so a relative target, which Linux reads from the
- * link's directory, gets the part before the link's name in front of it,
- * as a link made under /dev, /dev/char/13:64 to ../input/event0, needs.
- * Returns what `walk_link` does, or -ENAMETOOLONG.
- */
-static int walk_rest_link(struct vfs_mount *mnt, void *found, const char *from,
-                          const char *link_end, char **linkpath, char **target, int *links)
-{
-    char dir[256];
-    const char *s = link_end;
-    uint32_t dlen, tl;
-    int rc;
-
-    while (s > from && s[-1] == '/') {
-        s--;
-    }
-    while (s > from && s[-1] != '/') {
-        s--;
-    }
-    dlen = (uint32_t)(s - from);
-    if (dlen >= sizeof(dir)) {
-        node_put(mnt, found);
-        return -ENAMETOOLONG;
-    }
-    k_memcpy(dir, from, dlen);
-    rc = walk_link(mnt, found, link_end, linkpath, target, links);
-    if (rc != 0) {
-        return rc;
-    }
-    tl = (uint32_t)k_strlen(*linkpath);
-    if (dlen + tl + 1 > VFS_PATH_MAX) {
-        return -ENAMETOOLONG;
-    }
-    k_memmove(*linkpath + dlen, *linkpath, tl + 1);
-    k_memcpy(*linkpath, dir, dlen);
-    return 0;
-}
-
-static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_name **entry,
-                    int use_real);
 static int synth_object_link(const struct vpath *vp);
 static int synth_dir_kind(int kind);
-static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char **linkpath,
-                       char **target, int flags);
-
-/* What `walk_object` returns when the walk has moved to the link's object. */
-#define WALK_AT_OBJECT 2
 
 /* Flags of `resolve_path` beside the VFS_WALK_ ones: for an unmount's
  * walk, and for a scoped walk through an anchor of a type that takes the
@@ -2164,7 +2009,7 @@ static void walk_name_add(struct walk_name *wn, const char *c, uint32_t clen)
  * takes the rest of a path used up, to the record `wn`. */
 static void walk_name_text(struct walk_name *wn, const char *p, const char *end)
 {
-    while (p < end) {
+    while (wn->len >= 0 && p < end) {
         const char *c = p;
 
         while (p < end && *p != '/') {
@@ -2219,33 +2064,6 @@ static int nameless_up(const struct vfs_mount *m, struct walk_name *wn, const ch
         *last_comp = walk_last_comp(*linkpath);
     }
     return 1;
-}
-
-/**
- * Finish `..` at the root of the nameless mount `cur` stands on, once
- * `nameless_up` has prepared the path and answered `spliced`: move to the
- * parent's root directory, and for a mount entered by one name, `spliced`
- * 0, cross the mounts over it (`walk_cross`), as Linux's `handle_dots`
- * steps into the parent through `handle_mounts` (fs/namei.c:2040-2056). For
- * one entered by more names the parent's type takes the names put in front
- * from there, and the crossing, if any, comes at the directory they reach.
- * 0, or the error of `walk_move` or `walk_cross`.
- */
-static int nameless_climb(struct vfs_ref *cur, int spliced, int locked)
-{
-    int rc = walk_move(cur, cur->mnt->parent, cur->mnt->parent->root, locked);
-
-    return rc == 0 && !spliced ? walk_cross(cur, locked) : rc;
-}
-
-/** Move the walk at `cur` onto the root of the mount `m`, and on through
- * the mounts made over that root (`walk_cross`). 0, or `walk_move`'s
- * error. */
-static int walk_enter(struct vfs_ref *cur, struct vfs_mount *m, int locked)
-{
-    int rc = walk_move(cur, m, m->root, locked);
-
-    return rc == 0 ? walk_cross(cur, locked) : rc;
 }
 
 /** End the record `wn` of a walk that succeeded: its path, "/" for the root,
@@ -2383,17 +2201,11 @@ static int walk_anchor_root(const struct walk_rules *rules)
     return rules->scoped && !rules->synth;
 }
 
-/**
- * Begin the walk under `rules` of the path `p`: a scoped walk's root is its
- * anchor, and the record `wn` starts at the anchor for a path that starts
- * there.
- */
-static void walk_scope_begin(const struct walk_rules *rules, struct vfs_ref *root,
-                             struct walk_name *wn, const char *p)
+/** Start the record `wn` of the walk under `rules` of the path `p` at the
+ * anchor when the path starts there: a relative one, and every one of a scoped
+ * walk, whose root the anchor is. */
+static void walk_scope_begin(const struct walk_rules *rules, struct walk_name *wn, const char *p)
 {
-    if (walk_anchor_root(rules)) {
-        *root = rules->scope->anchor;
-    }
     if (rules->scope && !rules->synth && (p[0] != '/' || rules->scoped)) {
         walk_name_anchor(wn, wn->buf, rules);
     }
@@ -2401,9 +2213,12 @@ static void walk_scope_begin(const struct walk_rules *rules, struct vfs_ref *roo
 
 /** Set the mount NO_XDEV keeps the walk under `rules` on: the one it starts
  * on, `mnt`, or for a walk through the anchor's real path, the anchor's,
- * from when the walk reaches it. */
+ * from when the walk reaches it. Nothing for a walk without NO_XDEV. */
 static void walk_xdev_begin(struct walk_rules *rules, struct vfs_mount *mnt)
 {
+    if (!(rules->resolve & VFS_RESOLVE_NO_XDEV)) {
+        return;
+    }
     if (rules->replay && current_proc->walk_replay_mnt) {
         rules->xdev = current_proc->walk_replay_mnt;
         rules->xdev_armed = 0;
@@ -2417,31 +2232,21 @@ static void walk_xdev_begin(struct walk_rules *rules, struct vfs_mount *mnt)
  * it has left its mount, else 0. */
 static int walk_xdev(struct walk_rules *rules, struct vfs_mount *mnt)
 {
+    if (!(rules->resolve & VFS_RESOLVE_NO_XDEV)) {
+        return 0;
+    }
     rules->xdev_armed |= mnt == rules->xdev;
-    return (rules->resolve & VFS_RESOLVE_NO_XDEV) && rules->xdev_armed && mnt != rules->xdev
-               ? -EXDEV
-               : 0;
-}
-
-/** Whether the walk under `rules` must start again for a jump to its root
- * or a `..`, since the caller's root has moved; a scoped walk's root is its
- * anchor, which the caller holds. The walk gate's `event` comes first,
- * WALK_GATE_FOLLOW for a jump and WALK_GATE_DOTDOT for a `..`. */
-static int walk_root_moved(const struct walk_rules *rules, const struct vfs_ref *root, int event)
-{
-    walk_gate(event);
-    return !walk_anchor_root(rules) && !root_current(root);
+    return rules->xdev_armed && mnt != rules->xdev ? -EXDEV : 0;
 }
 
 /**
  * Whether the walk under `rules` may take `..` from `cur`, whose root is
- * `root`, `still` when nothing has changed what a path names since the
- * attempt began (`walk_check_ok`): -EXDEV for a walk through the anchor's
- * real path, which met a `..` the text did not have, and at the anchor
- * under BENEATH; for a scoped walk that is not `still`, -EAGAIN, which the
- * check of the walk's answer turns into another attempt (`walk_answer`),
- * so that the `..` never climbs past the anchor by a path that no longer
- * exists; else 0.
+ * `root`, `still` when nothing it has read has changed since it began: -EXDEV
+ * for a walk through the anchor's real path, which met a `..` the text did not
+ * have, and at the anchor under BENEATH; for a scoped walk that is not
+ * `still`, -EAGAIN, which the check of the walk's answer turns into another
+ * attempt (`walk_answer`), so that the `..` never climbs past the anchor by a
+ * path that no longer exists; else 0.
  */
 static int walk_dotdot_ok(const struct walk_rules *rules, const struct vfs_ref *cur,
                           const struct vfs_ref *root, int still)
@@ -2454,15 +2259,6 @@ static int walk_dotdot_ok(const struct walk_rules *rules, const struct vfs_ref *
         return -EXDEV;
     }
     return still ? 0 : -EAGAIN;
-}
-
-/** Look `name` up in `dir` as the walk under `rules` does: from the name
- * cache alone under CACHED (`dcache_lookup_cached`). */
-static int walk_lookup(const struct walk_rules *rules, struct vfs_mount *mnt, void *dir,
-                       const char *name, void **out)
-{
-    return (rules->resolve & VFS_RESOLVE_CACHED) ? dcache_lookup_cached(mnt, dir, name, out)
-                                                 : dcache_lookup(mnt, dir, name, out);
 }
 
 /**
@@ -2622,92 +2418,6 @@ static int walk_rest_follow_ok(const struct walk_rules *rules, const struct vfs_
     return rc;
 }
 
-/**
- * Judge the answer `*rc` a type that takes the rest of a path gave for the
- * rest `p` below `cur`, with the node `found` held for 0, VFS_STEP and
- * VFS_LINK: 1, with `found` put, when the walk's check `wc` finds that what
- * a path names changed while the type slept, as it may in its page
- * allocation, for the walk to start again; else 0, with `*rc` VFS_CLIMB,
- * `*left` at `p` and `found` put when the walk gate's fault is armed for
- * the caller at its mount's root (`walk_gate_fault`), which
- * `walk_rest_back` then answers with -EIO.
- */
-static int walk_rest_judge(const struct vfs_ref *cur, const struct walk_check *wc, int *rc,
-                           void *found, const char **left, const char *p)
-{
-    int stale;
-
-    if (*rc < 0) {
-        return 0;
-    }
-    stale = !walk_check_ok(wc);
-    if (!stale && (cur->node != cur->mnt->root || !walk_gate_fault())) {
-        return 0;
-    }
-    if (*rc == 0 || *rc == VFS_STEP || *rc == VFS_LINK) {
-        node_put(cur->mnt, found);
-    }
-    if (stale) {
-        return 1;
-    }
-    *rc = VFS_CLIMB;
-    *left = p;
-    return 0;
-}
-
-/**
- * Go on at `left`, which a type that takes the rest of a path handed back
- * with VFS_CLIMB or VFS_ROOT, from the root of the mount of `cur`
- * (`walk_to_mount_root`): 0 with `*p` at `left`, or -EIO when the walk was
- * at that root already and the type used up nothing of `*p`, a fault of
- * the type that would hand the same back for ever.
- */
-static int walk_rest_back(struct vfs_ref *cur, const char **p, const char *left)
-{
-    if (left == *p && cur->node == cur->mnt->root) {
-        return -EIO;
-    }
-    *p = left;
-    walk_to_mount_root(cur);
-    return 0;
-}
-
-/**
- * Capture the final entry of a file that is neither a directory nor a link
- * before its parent hold is released: a regular file, FIFO, socket or device
- * node, whose descriptor rebuilds its path from the entry, as an O_PATH one
- * that a bind names through /proc/self/fd does. A directory has its own path
- * (`vfs_node_path`), and a link is followed past or names no file. Use
- * `attrs` when the walk has already read the node's type to find links.
- */
-static int walk_record_entry(struct walk_record *record, const struct vfs_ref *parent, void *found,
-                             const char *leaf, const char *rest, const struct vfs_stat *attrs)
-{
-    struct vfs_stat st;
-    int rc;
-
-    if (!record || !record->entry) {
-        return 0;
-    }
-    while (*rest == '/') {
-        rest++;
-    }
-    if (*rest || (mount_base(parent->mnt) == mounts[0] && parent->mnt->type == &vfs_krffs_type)) {
-        return 0;
-    }
-    if (!attrs) {
-        rc = vfs_getattr(parent->mnt, found, &st);
-        if (rc != 0) {
-            return rc;
-        }
-        attrs = &st;
-    }
-    if (VFS_IS_DIR(attrs->mode) || (attrs->mode & VFS_S_IFMT) == VFS_S_IFLNK) {
-        return 0;
-    }
-    return vfs_name_capture(parent, leaf, record->entry);
-}
-
 /** Release an unsuccessful walk's entry, or initialize its empty slot, and
  * mark its directory's attributes as not read. */
 static void walk_record_clear(struct walk_record *record, int release)
@@ -2723,103 +2433,26 @@ static void walk_record_clear(struct walk_record *record, int release)
     }
 }
 
-/** Move to a looked-up node after recording its final directory entry and,
- * for the last name of the path, its directory's attributes. */
-static int walk_record_move(struct walk_record *record, struct vfs_ref *cur, void *found,
-                            const char *leaf, const char *rest, const struct vfs_stat *attrs)
-{
-    int rc = walk_record_entry(record, cur, found, leaf, rest, attrs);
+/* How a step of a walk ends that neither did what it is for, 0, nor found an
+ * error: */
+#define WALK_AGAIN 16 /* the walk cannot go on from here, and must begin again */
+#define WALK_ENDS  17 /* the walk has reached the end of its path */
+#define WALK_OTHER 18 /* nothing was done, and another step takes the name */
 
-    if (rc == 0 && record && record->dir) {
-        while (*rest == '/') {
-            rest++;
-        }
-        if (*rest == '\0') {
-            rc = vfs_getattr(cur->mnt, cur->node, record->dir);
-        }
-    }
-
-    if (rc != 0) {
-        node_put(cur->mnt, found);
-    } else {
-        ref_move_node(cur, found);
-    }
-    return rc;
-}
-
-/**
- * Cross the mounts over the node the walk has just moved to (`walk_cross`).
- * A file bound over the recorded entry is the bind's root, on another mount,
- * which the entry does not name, so a crossing drops the record. 0, or
- * `walk_cross`'s error.
- */
-static int walk_record_cross(struct walk_record *record, struct vfs_ref *cur, int locked)
-{
-    struct vfs_mount *from = cur->mnt;
-    int rc = walk_cross(cur, locked);
-
-    if (rc == 0 && cur->mnt != from) {
-        walk_record_clear(record, 1);
-    }
-    return rc;
-}
-
-/** Release the current node before dropping its namespace lock and mount. */
-static void walk_release(struct vfs_ref *cur, int locked)
-{
-    struct vfs_mount *mnt = cur->mnt;
-
-    vfs_ref_put(cur);
-    walk_unlock(mnt, locked);
-    vfs_leave(mnt);
-}
-
-/** Validate the final node, including a parent walk's search permission. */
-static int walk_finish(const struct vfs_ref *cur, int flags)
-{
-    if (vfs_mount_gone(cur->mnt) && !(flags & WALK_UNMOUNT)) {
-        return -EIO;
-    }
-    return (flags & VFS_WALK_PARENT)
-               ? may_search(cur->mnt, cur->node, (flags & VFS_WALK_REAL_IDS) != 0, NULL)
-               : 0;
-}
-
-/* The cached walk's answer when the full walk must take the path, and the
- * full walk's end's when the walk goes again (`walk_done`). */
-#define WALK_FULL 1
-
-/** The end of a full walk under `rules` of `flags` at `cur`, checked by
- * `wc`: `walk_finish`, `walk_end_ok`, then the last check and the keep of a
- * KRFFS answer for the rest of the call, with nothing between them that
- * sleeps (`walk_keep_take`), the walk gate's WALK_GATE_DONE before them. 0,
- * WALK_FULL when the check fails and the walk goes again, or an error of
- * theirs. */
-static int walk_done(const struct walk_rules *rules, const struct vfs_ref *cur, int flags,
-                     const struct walk_check *wc)
-{
-    int rc;
-
-    walk_gate(WALK_GATE_DONE);
-    rc = walk_finish(cur, flags);
-    rc = rc == 0 ? walk_end_ok(rules, cur->mnt) : rc;
-    return rc == 0 ? walk_keep_take(cur, (flags & VFS_WALK_LOCK) != 0, wc) : rc;
-}
-
-/** Whether `mnt` is of a type of tables whose names the cached walk looks up
- * one at a time (`lookup_name`): sysfs or devtmpfs. */
+/** Whether `mnt` is of a type of tables whose names a walk without the big lock
+ * looks up one at a time (`lookup_name`): sysfs or devtmpfs. */
 static int walk_by_table(const struct vfs_mount *mnt)
 {
-    return mnt->type->name_cache && mnt->type->ops->lookup_name;
+    return mnt->type->ops->lookup_name && mnt->type->name_cache;
 }
 
-/** Whether the cached walk may stand on `mnt`: a type whose names the name
- * cache keeps, which a walk needs no namespace lock for and which looks
- * names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and `put`
- * run without the big lock (`reads_unlocked`), since the walk calls them
- * without it; or a type that looks a name up for the walk itself, tmpfs
- * (`lookup_rcu`), or sysfs and devtmpfs (`lookup_name`), on which the walk
- * ends only as `cached_end_ok` says. */
+/** Whether a walk without the big lock may stand on `mnt`: a type whose names
+ * the name cache keeps, which a walk needs no namespace lock for and which
+ * looks names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and
+ * `put` run without the big lock (`reads_unlocked`), since the walk calls them
+ * without it; or a type that looks a name up for such a walk itself, tmpfs
+ * (`lookup_rcu`), or sysfs and devtmpfs (`lookup_name`), where the walk goes on
+ * so only for a caller that takes one of their nodes (`walk_tables`). */
 static int walk_cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_type *t = mnt->type;
@@ -2832,20 +2465,21 @@ static int walk_cacheable(const struct vfs_mount *mnt)
            t->ops->walk_attrs;
 }
 
-/** Whether the cached walk may start at `node` of `mnt`, or enter the mount
- * there: on a type of tables at the mount's root alone, since only from there
- * does it look for a nameless mount deeper than the root's names
+/** Whether a walk without the big lock may start at `node` of `mnt`, or enter
+ * the mount there: on a type of tables at the mount's root alone, since only
+ * from there does it look for a nameless mount deeper than the root's names
  * (`cached_named`). */
 static int walk_starts(const struct vfs_mount *mnt, const void *node)
 {
     return walk_cacheable(mnt) && (!walk_by_table(mnt) || node == mnt->root);
 }
 
-/** Whether the cached walk under `flags` may give its caller a node of
- * `mnt`: not one of a type that sets `ns_serialised` to a caller that asks
- * for the namespace lock or, with `record`, for the name's entry, since the
- * walk takes no such lock and the caller goes on to use the file; and one of
- * sysfs or devtmpfs only to a caller that asks for it (VFS_WALK_TABLES). */
+/** Whether a walk that never takes the big lock, under `flags`, may give its
+ * caller a node of `mnt`: not one of a type that sets `ns_serialised` to a
+ * caller that asks for the namespace lock or, with `record`, for the name's
+ * entry, since the walk takes no such lock and the caller goes on to use the
+ * file; and one of sysfs or devtmpfs only to a caller that asks for it
+ * (VFS_WALK_TABLES). */
 static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
 {
     if (walk_by_table(mnt)) {
@@ -2854,9 +2488,25 @@ static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
     return !mnt->type->ns_serialised || (!(flags & VFS_WALK_LOCK) && !record);
 }
 
-/** Drop the cached walk's hold on `node` of `mnt`: the last of a type whose
- * `put` needs the big lock (`reads_unlocked`) under it, and any other
- * without. May sleep. */
+/** Whether a walk for a file's attributes (`vfs_resolve_attrs`) that ends on
+ * `mnt` leaves the namespace lock with its caller: on a type whose attributes
+ * are read under it, KRFFS and its boot root among them, and not on tmpfs,
+ * whose own locks serve, nor on /sys and /dev, whose nodes never change. */
+static int attrs_ns_locked(const struct vfs_mount *mnt)
+{
+    return mnt->type->ns_serialised && !mnt->type->ops->lookup_rcu && !walk_by_table(mnt);
+}
+
+void vfs_attrs_unlock(struct vfs_mount *mnt)
+{
+    if (attrs_ns_locked(mnt)) {
+        vfs_walk_unlock(mnt);
+    }
+}
+
+/** Drop a hold on `node` of `mnt` that a walk without the big lock took: the
+ * last of a type whose `put` needs the big lock (`reads_unlocked`) under it,
+ * and any other without. May sleep. */
 static void cached_put(struct vfs_mount *mnt, void *node)
 {
     const struct vfs_type *type = mnt->type;
@@ -2888,14 +2538,14 @@ int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, ch
     return 0;
 }
 
-/** Enter `mnt` and hold `node` on it for the cached walk, into `cur`, when
- * the walk may stand there: 0, or WALK_FULL with nothing taken. The caller
- * holds a lock or a hold that keeps both while this runs, and may hold a
- * spinlock: nothing here sleeps. */
+/** Enter `mnt` and hold `node` on it for a walk without the big lock, into
+ * `cur`, when the walk may stand there: 0, or WALK_AGAIN with nothing taken.
+ * The caller holds a lock or a hold that keeps both while this runs, and may
+ * hold a spinlock: nothing here sleeps. */
 static int cached_take(struct vfs_mount *mnt, void *node, struct vfs_ref *cur)
 {
     if (!mnt || !node || !walk_starts(mnt, node) || vfs_enter(mnt) != 0) {
-        return WALK_FULL;
+        return WALK_AGAIN;
     }
     mnt->type->ops->hold(mount_base(mnt), node);
     cur->mnt = mnt;
@@ -2903,297 +2553,9 @@ static int cached_take(struct vfs_mount *mnt, void *node, struct vfs_ref *cur)
     return 0;
 }
 
-/* The root the cached walk took first: its mount and node, which it does
- * not hold. `taken` is 0 until the walk reads the root, at the start of an
- * absolute path or at its first absolute link. */
-struct cached_root {
-    int taken;
-    struct vfs_mount *mnt;
-    void *node;
-};
-
-/* How many of the directories above it the cached walk keeps for `..`. */
-#define CACHED_DOTS 24
-
-/* The directories the cached walk came down through, nearest last, so that
- * a `..` climbs to the one it came from, as Linux's walk under RCU climbs to
- * `d_parent` (fs/namei.c:1968-2006). The oldest is let go when there is no
- * room, and a `..` above the rest goes to the full walk. */
-struct cached_dots {
-    int n;
-    struct vfs_ref up[CACHED_DOTS];
-};
-
-/* What the cached walk keeps while it follows links: the two path pages,
- * taken at the first link (`walk_pages`), the count of links, and the root
- * it took first, which an absolute link must find where it was. */
-struct cached_links {
-    char *linkpath;
-    char *target;
-    int links;
-    struct cached_root root;
-};
-
-/* How a cached walk keeps the mounts and nodes it looks at: */
-#define CACHED_READS 0 /* by its RCU read section, which writes nothing and may not sleep */
-#define CACHED_HOLDS 1 /* each by a hold, with its mount entered, so that it may sleep */
-#define CACHED_ENDED 2 /* not at all: the walk gave up and holds nothing */
-
-/*
- * The cached walk: where it stands and what it keeps. It begins under RCU
- * and takes no hold and no lock, as Linux's walk with LOOKUP_RCU does, and
- * goes on with holds from a step that may sleep (`cached_unlazy`), as
- * Linux's does after `try_to_unlazy` (fs/namei.c:840). Nothing keeps a name,
- * a mount or a root as the walk found it: `seen` has the counts of their
- * changes, which the walk checks before it uses its answer.
- */
-struct cached_walk {
-    struct vfs_ref cur;
-    int mode;               /* CACHED_READS, CACHED_HOLDS or CACHED_ENDED */
-    struct walk_seen *seen; /* what it has read (`walk_seen_still`) */
-    uint32_t hits;          /* the answers of the name cache, counted when it ends */
-    struct cached_links links;
-    struct cached_dots dots;
-};
-
-/* The last name's optional entry and the current directory's mode. */
-struct cached_record {
-    struct vfs_name **entry;
-    uint32_t mode;
-};
-
-/** Let go of `at`, its node's hold and its mount's entry, when the walk
- * holds what it keeps. May sleep then (`cached_put`). */
-static void cached_drop(const struct cached_walk *w, const struct vfs_ref *at)
-{
-    if (w->mode == CACHED_HOLDS) {
-        cached_put(at->mnt, at->node);
-        vfs_leave(at->mnt);
-    }
-}
-
-/** Let go of `found`, a node of the mount the walk stands on, when the walk
- * holds what it keeps. May sleep then (`cached_put`). */
-static void cached_give(const struct cached_walk *w, void *found)
-{
-    if (w->mode == CACHED_HOLDS) {
-        cached_put(w->cur.mnt, found);
-    }
-}
-
-/** Enter the mount of `at` and hold its node, both found in the caller's RCU
- * read section, as Linux's `legitimize_path` does (fs/namei.c:768): 1, or 0
- * with nothing taken for a mount being unmounted or a node that is going. */
-static int cached_grab(const struct vfs_ref *at)
-{
-    if (vfs_enter(at->mnt) != 0) {
-        return 0;
-    }
-    if (!at->mnt->type->ops->hold_unless_gone(mount_base(at->mnt), at->node)) {
-        vfs_leave(at->mnt);
-        return 0;
-    }
-    return 1;
-}
-
-/**
- * Take the walk `w` out of RCU: hold where it stands, each directory it
- * keeps for `..` and, when not NULL, `found`, a node it found on the mount
- * it stands on, and check that nothing the walk has read has changed since
- * (`walk_seen_still`), as Linux's `try_to_unlazy` does (fs/namei.c:840). 0,
- * with the walk in CACHED_HOLDS, where it may have been already; or WALK_FULL,
- * with the walk in CACHED_ENDED. Nothing before the last hold sleeps, and
- * nothing after it relies on the read section. May sleep, to let go of what it
- * took.
- */
-static int cached_unlazy(struct cached_walk *w, void *found)
-{
-    struct cached_dots *dd = &w->dots;
-    int stands, kept = 0, all;
-
-    if (w->mode == CACHED_HOLDS) {
-        return 0;
-    }
-    stands = cached_grab(&w->cur);
-    while (stands && kept < dd->n && cached_grab(&dd->up[kept])) {
-        kept++;
-    }
-    all = stands && kept == dd->n &&
-          (!found || w->cur.mnt->type->ops->hold_unless_gone(mount_base(w->cur.mnt), found));
-    rcu_read_unlock();
-    if (all && walk_seen_still(w->seen)) {
-        w->mode = CACHED_HOLDS;
-        return 0;
-    }
-    w->mode = CACHED_ENDED;
-    if (all && found) {
-        cached_put(w->cur.mnt, found);
-    }
-    while (kept > 0) {
-        kept--;
-        cached_put(dd->up[kept].mnt, dd->up[kept].node);
-        vfs_leave(dd->up[kept].mnt);
-    }
-    if (stands) {
-        cached_put(w->cur.mnt, w->cur.node);
-        vfs_leave(w->cur.mnt);
-    }
-    return WALK_FULL;
-}
-
-/** The end of the walk `w` where it stands: its last check, that nothing it
- * has read has changed, once it holds the node (`cached_unlazy`). 0, or
- * WALK_FULL as that returns it, or with what the walk holds still held. */
-static int cached_finish(struct cached_walk *w)
-{
-    if (w->mode == CACHED_HOLDS) {
-        return walk_seen_still(w->seen) ? 0 : WALK_FULL;
-    }
-    return cached_unlazy(w, NULL);
-}
-
-/** The search check of the directory the walk stands on (`may_search`), its
- * mode into `*mode`: 0; an error, which the full walk reports; or WALK_FULL.
- * An ACL that must be read from the disk takes the walk out of RCU first. */
-static int cached_search(struct cached_walk *w, int use_real, uint32_t *mode)
-{
-    int rc = -ECHILD;
-
-    if (w->mode == CACHED_READS) {
-        rc = may_search_as(w->cur.mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, use_real, mode);
-    }
-    if (rc == -ECHILD) {
-        rc = cached_unlazy(w, NULL);
-        rc = rc != 0 ? rc : may_search(w->cur.mnt, w->cur.node, use_real, mode);
-    }
-    return rc;
-}
-
-/** The name `comp`, which the name cache does not have, in the directory the
- * walk stands on, from the type's `lookup`, whose answer the cache then keeps
- * (`dcache_lookup`). A lookup may sleep, so the walk takes its holds first
- * and goes on with them, as Linux's leaves RCU before `lookup_slow`
- * (`lookup_fast`, fs/namei.c). The name is in `w->seen` already, so a
- * change of it while the type looks sends the walk to the full one. The type
- * runs without the big lock (`reads_unlocked`). 0 with the node held in
- * `*found`, the lookup's -errno, or WALK_FULL as `cached_unlazy` returns it. */
-static int cached_miss(struct cached_walk *w, const char *comp, void **found)
-{
-    int rc = cached_unlazy(w, NULL);
-
-    if (rc != 0) {
-        return rc;
-    }
-    rc = dcache_lookup(mount_base(w->cur.mnt), w->cur.node, comp, found);
-    return rc == -EAGAIN && walk_by_table(w->cur.mnt) ? WALK_FULL : rc;
-}
-
-/** The name `comp` in the directory the walk stands on, by the type's
- * `lookup_rcu` or from the name cache, whose answers `w->hits` counts, or for
- * a name the cache does not have from the type (`cached_miss`), noted in
- * `w->seen` before it is read: 0 with the node in `*found`, held when the
- * walk holds what it keeps, -ENOENT for a name that is not there, the -errno
- * of a lookup that failed, or WALK_FULL, for a name that is being changed
- * among others (`dcache_seen`), and for one of /sys or /dev under `flags`
- * whose caller takes none (VFS_WALK_TABLES). May sleep. */
-static int cached_lookup(struct cached_walk *w, const char *comp, int flags, void **found)
-{
-    struct vfs_mount *base = mount_base(w->cur.mnt);
-    const struct vfs_ops *ops = base->type->ops;
-    int rc;
-
-    if (walk_by_table(base) && !(flags & VFS_WALK_TABLES)) {
-        return WALK_FULL;
-    }
-    rcu_read_lock();
-    if (ops->lookup_rcu) {
-        rc = dcache_seen(w->seen, w->cur.node, comp)
-                 ? ops->lookup_rcu(base, w->cur.node, comp, found)
-                 : -EBUSY;
-    } else {
-        rc = dcache_lookup_rcu(base, w->cur.node, comp, found, w->seen);
-        w->hits += rc == 0 || rc == -ENOENT;
-    }
-    if (rc == 0 && w->mode == CACHED_HOLDS && !ops->hold_unless_gone(base, *found)) {
-        rc = -EAGAIN;
-    }
-    rcu_read_unlock();
-    if (rc == 0 || rc == -ENOENT) {
-        return rc;
-    }
-    return rc == -EAGAIN && !ops->lookup_rcu ? cached_miss(w, comp, found) : WALK_FULL;
-}
-
-static void synth_walk_mode(const void *node, struct vfs_stat *st);
-
-/* The cached walk's answer for a symbolic link it follows (`cached_found`). */
-#define WALK_LINK 2
-
-/**
- * The cached walk's checks on `found`, the node of the name `leaf` it just
- * looked up where it stands, with `rest` the path after it: 0, with a regular
- * file's entry recorded at the last name as `rec` asks, on a type the walk
- * may end on with one (`cached_end_ok`), since elsewhere only a mount over
- * the file lets the walk go on, which drops the entry (`cached_move`);
- * WALK_LINK, with `found` kept, for a symbolic link the walk follows,
- * which fs.protected_symlinks allows at the last name (`may_follow_link`),
- * as Linux's pick_link asks (fs/namei.c:1837); or WALK_FULL, with `found`
- * let go of, for a link it refuses, a failed `getattr` or an entry it cannot
- * record, including a lookup for O_CREAT in a sticky directory. An entry
- * comes from the heap and holds the directory, so the walk takes its holds
- * first, but none for a `..`, which no path has after its last name.
- */
-static int cached_found(struct cached_walk *w, void *found, const char *leaf, const char *rest,
-                        int flags, const struct cached_record *rec)
-{
-    struct vfs_mount *mnt = w->cur.mnt;
-    struct vfs_stat st;
-    int record = rec->entry && !*rest && !walk_by_table(mnt);
-
-    if (mnt->type->ops->readlink || record) {
-        if (walk_by_table(mnt)) {
-            synth_walk_mode(found, &st);
-        } else if (walk_attrs(mnt, found, &st) != 0) {
-            goto full;
-        }
-        if (mnt->type->ops->readlink && (st.mode & VFS_S_IFMT) == VFS_S_IFLNK &&
-            (*rest || !(flags & VFS_WALK_NOFOLLOW))) {
-            if (mount_link_ok(mnt) == 0 &&
-                (*rest ||
-                 may_follow_link(mnt, w->cur.node, &st, (flags & VFS_WALK_REAL_IDS) != 0) == 0)) {
-                return WALK_LINK;
-            }
-            goto full;
-        }
-    }
-    if (record && (st.mode & VFS_S_IFMT) == VFS_S_IFREG) {
-        if ((flags & VFS_WALK_CREATE) && (rec->mode & 01000u)) {
-            goto full;
-        }
-        if (cached_end_ok(mnt, flags, 1)) {
-            if (w->mode == CACHED_READS) {
-                w->dots.n = 0;
-            }
-            if (cached_unlazy(w, found) != 0) {
-                return WALK_FULL;
-            }
-            if (vfs_name_capture_at(&w->cur, leaf, w->seen, rec->entry) != 0) {
-                goto full;
-            }
-        }
-    }
-    return 0;
-
-full:
-    cached_give(w, found);
-    return WALK_FULL;
-}
-
-static int cached_cross(struct vfs_ref *cur, int held);
-
-/** Whether `mnt` with its node `node` is the root directory of the KRFFS
- * boot root at the top of the mount table, or of a namespace's copy or a
- * bind of it, where the cached walk may step to a mount without a lookup
+/** Whether `mnt` with its node `node` is the root directory of the KRFFS boot
+ * root at the top of the mount table, or of a namespace's copy or a bind of
+ * it, where a walk without the big lock steps to a mount by itself
  * (`cached_hop`). The caller holds a lock that keeps `mnt`. */
 static int cached_hop_root(const struct vfs_mount *mnt, const void *node)
 {
@@ -3288,7 +2650,7 @@ static int cached_hop_match(const struct vfs_mount *m, const struct vfs_mount *r
  * up, or when that is NULL the one an entry of `hop_memos` made at the
  * lookup count that reads now gives. 0; HOP_LOOKUP with nothing taken, when
  * neither gives the node, no nameless mount takes the name and a mount
- * covers a node of the root directory; or WALK_FULL with nothing taken.
+ * covers a node of the root directory; or WALK_AGAIN with nothing taken.
  */
 static int cached_hop_take(struct vfs_mount *root, const char *comp, const void *node,
                            struct vfs_ref *cur, int *stacked)
@@ -3297,26 +2659,24 @@ static int cached_hop_take(struct vfs_mount *root, const char *comp, const void 
     uint64_t stamp = krffs_names_stamp();
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);
     int covers = 0;
-    int i, rc = 0;
+    int i, rc;
 
     node = node ? node : hop_memo_find(comp, stamp);
-    for (i = 1; i < mount_slots && !named && rc == 0; i++) {
+    for (i = 1; i < mount_slots && !named; i++) {
         struct vfs_mount *m = mounts[i];
-        int seen = cached_hop_match(m, root, comp, node) ? vfs_mount_seen_word(m) : 0;
 
         covers |= m && m->state != VFS_FREE && m->parent == root && m->covered;
-        if (seen < 0) {
-            rc = WALK_FULL;
-        } else if (seen) {
+        if (cached_hop_match(m, root, comp, node) && mount_in_view(m)) {
             *(m->covered ? &over : &named) = m;
         }
     }
     over = named ? named : over;
     *stacked = over && mount_stacked(over);
-    if (rc == 0 && !over && !node && covers) {
-        rc = HOP_LOOKUP;
+    if (over) {
+        rc = cached_take(over, over->root, cur);
+    } else {
+        rc = !node && covers ? HOP_LOOKUP : WALK_AGAIN;
     }
-    rc = rc != 0 ? rc : !over ? WALK_FULL : cached_take(over, over->root, cur);
     spin_unlock_irqrestore(&mount_table_lock, flags);
     return rc;
 }
@@ -3352,36 +2712,35 @@ static void *cached_hop_node(struct vfs_mount *root, const char *comp, uint32_t 
     return found;
 }
 
+static int cached_cross(struct vfs_ref *cur, int held);
+
 /**
- * The cached walk's first step from `root`, the root directory of the
- * KRFFS boot root (`cached_hop_root`), whose names the name cache does not
- * keep: into the mount that the first name of the absolute `*path` enters,
- * as the full walk would after its lookup of that name, with `*path` moved
+ * The first step of a walk without the big lock from `root`, the root
+ * directory of the KRFFS boot root (`cached_hop_root`), whose names the name
+ * cache does not keep: into the mount that `*path`, past its first slashes,
+ * begins with the name of, as a lookup of that name would, with `*path` moved
  * past the name. That is a nameless mount entered by the name, as
- * `cached_named` finds one, or else the mount that covers the node the
- * name names now, which an entry of `hop_memos` gives while no name of
- * the boot root has changed since its lookup, and which is looked up
- * (`cached_hop_node`) only when no entry does and some mount covers a node
- * of the root directory; then the mounts over its root in turn
- * (`cached_cross`), which the hash, under the table's lock, finds whether
- * there are. A mount's recorded path is not trusted, since a
- * rename through a namespace that does not see the mount, or through a
- * bind of the root, can move the node it covers. The search check of the
- * root directory, whose mode is 0755 whatever its header says
- * (`kfs_getattr`), passes for every caller. `root`, the caller's root
- * mount, a namespace's copy or a bind of the boot root among them, is
- * entered by the caller (`vfs_enter`), which keeps it from being freed. 0
- * with `cur` entered and held, or WALK_FULL with nothing taken, for a name
- * no mount takes, `.` and `..` among them, a
- * mount the walk may not judge (`vfs_mount_seen_word`) or stand on
- * (`cached_take`), and what `cached_cross` leaves to the full walk. The
- * caller checks the places' sequence, which a change of a name of the boot
- * root moves too, before using the answer. May sleep
- * (`cached_hop_node`, `cached_put`).
+ * `cached_named` finds one, or else the mount that covers the node the name
+ * names now, which an entry of `hop_memos` gives while no name of the boot
+ * root has changed since its lookup, and which is looked up
+ * (`cached_hop_node`) only when no entry does and some mount covers a node of
+ * the root directory; then the mounts over its root in turn (`cached_cross`),
+ * which the hash, under the table's lock, finds whether there are. A mount's
+ * recorded path is not trusted, since a rename through a namespace that does
+ * not see the mount, or through a bind of the root, can move the node it
+ * covers. The search check of the root directory, whose mode is 0755 whatever
+ * its header says (`kfs_getattr`), passes for every caller. `root`, the
+ * caller's root mount, a namespace's copy or a bind of the boot root among
+ * them, is entered by the caller (`vfs_enter`), which keeps it from being
+ * freed. 0 with `cur` entered and held, or WALK_AGAIN with nothing taken, for
+ * a name no mount takes, `.` and `..` among them, a mount the walk may not
+ * stand on (`cached_take`), and what `cached_cross` gives up. The caller
+ * checks the places' sequence, which a change of a name of the boot root moves
+ * too, before using the answer. May sleep (`cached_hop_node`, `cached_put`).
  */
 static int cached_hop(struct vfs_mount *root, const char **path, struct vfs_ref *cur)
 {
-    const char *p = *path + 1;
+    const char *p = *path;
     char comp[VFS_NAME_MAX + 1];
     uint32_t len = 0;
     void *node;
@@ -3391,111 +2750,27 @@ static int cached_hop(struct vfs_mount *root, const char **path, struct vfs_ref 
         len++;
     }
     if (len == 0 || len > VFS_NAME_MAX) {
-        return WALK_FULL;
+        return WALK_AGAIN;
     }
     k_memcpy(comp, p, len);
     comp[len] = '\0';
     if (streq(comp, ".") || streq(comp, "..")) {
-        return WALK_FULL;
+        return WALK_AGAIN;
     }
     rc = cached_hop_take(root, comp, NULL, cur, &stacked);
     if (rc == HOP_LOOKUP) {
         node = cached_hop_node(root, comp, len);
-        rc = node ? cached_hop_take(root, comp, node, cur, &stacked) : WALK_FULL;
+        rc = node ? cached_hop_take(root, comp, node, cur, &stacked) : WALK_AGAIN;
     }
     if (rc != 0) {
-        return WALK_FULL;
+        return WALK_AGAIN;
     }
     if (stacked && cached_cross(cur, 1) != 0) {
         cached_put(cur->mnt, cur->node);
         vfs_leave(cur->mnt);
-        return WALK_FULL;
+        return WALK_AGAIN;
     }
     *path = p + len;
-    return 0;
-}
-
-/**
- * Where the cached walk of `path` starts, entered and held into `cur`: the
- * caller's `start` for a relative path, which the caller holds, else the
- * calling process's root, read under its lock, or the root mount's, read
- * under the table's, as Linux's `set_root` reads `fs->root` under its
- * sequence (fs/namei.c:943-965). The root is recorded in `seen` the first
- * time; once recorded, another root, which a chroot of a thread that shares
- * it (CLONE_FS) or a new root mount gives, is WALK_FULL, for the full walk
- * to start over at the new root, since Linux's walk keeps the `nd->root` it
- * began with to its end (fs/namei.c:970-1000). Such a change moves the
- * count of the walk's `fs_struct` or the places' sequence too, which
- * `resolve_cached` checks before it answers. 0, or WALK_FULL with nothing
- * taken, for a path the full walk starts at the root
- * of the root mount, one that begins with two slashes, and for a start on a
- * mount the caller's namespace may not see, whose mounts the cached walk
- * does not judge, among others. A root that is the KRFFS boot root's root
- * directory, which the walk cannot stand on, it enters, under the lock it
- * was read under, so that no unmount frees it while the step looks its
- * first name up, and leaves for the mount that name enters (`cached_hop`),
- * with `*path` moved past the name. May sleep, to drop a root that moved
- * (`cached_put`).
- */
-static int cached_start(const struct vfs_ref *start, const char **path, struct vfs_ref *cur,
-                        struct cached_root *seen)
-{
-    struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
-    struct vfs_ref root = {NULL, NULL};
-    const char *p = *path;
-    uint32_t flags;
-    int hop = 0;
-    int rc = -1;
-
-    if (p[0] != '/' && start) {
-        return vfs_mount_seen_word(start->mnt) == 1 ? cached_take(start->mnt, start->node, cur)
-                                                    : WALK_FULL;
-    }
-    if (p[0] == '/' && p[1] == '/') {
-        return WALK_FULL;
-    }
-    if (fs) {
-        flags = spin_lock_irqsave(&fs->lock);
-        if (fs->root_mnt) {
-            root.mnt = fs->root_mnt;
-            root.node = fs->root_node;
-            hop = p[0] == '/' && cached_hop_root(root.mnt, root.node);
-            rc = !hop                       ? cached_take(root.mnt, root.node, cur)
-                 : vfs_enter(root.mnt) == 0 ? 0
-                                            : WALK_FULL;
-        }
-        spin_unlock_irqrestore(&fs->lock, flags);
-    }
-    if (rc < 0) {
-        flags = spin_lock_irqsave(&mount_table_lock);
-        root.mnt = mounts[0];
-        root.node = mounts[0]->root;
-        hop = p[0] == '/' && cached_hop_root(root.mnt, root.node);
-        rc = !hop                       ? cached_take(root.mnt, root.node, cur)
-             : vfs_enter(root.mnt) == 0 ? 0
-                                        : WALK_FULL;
-        spin_unlock_irqrestore(&mount_table_lock, flags);
-    }
-    if (rc != 0) {
-        return rc;
-    }
-    if (seen->taken && (seen->mnt != root.mnt || seen->node != root.node)) {
-        if (!hop) {
-            cached_put(cur->mnt, cur->node);
-        }
-        vfs_leave(hop ? root.mnt : cur->mnt);
-        return WALK_FULL;
-    }
-    if (hop) {
-        rc = cached_hop(root.mnt, path, cur);
-        vfs_leave(root.mnt);
-        if (rc != 0) {
-            return WALK_FULL;
-        }
-    }
-    seen->taken = 1;
-    seen->mnt = root.mnt;
-    seen->node = root.node;
     return 0;
 }
 
@@ -3507,85 +2782,9 @@ static int cached_stands(const struct vfs_ref *at)
            *(volatile const int *)&at->mnt->state == VFS_ACTIVE;
 }
 
-/* `cached_start_rcu`'s answer for a root on the KRFFS boot root, which the
- * walk leaves by `cached_hop`, with holds. */
-#define WALK_HOP 4
-
-/**
- * Where the cached walk `w`, in CACHED_READS, starts on `path`, into `at`: the
- * caller's `start` for a relative path, which the caller holds, or with none
- * the calling process's working directory, and for an absolute path its root
- * or the root mount's. The root's or the working directory's mount and node
- * are two words, read with no lock and only taken when neither the count of
- * the process's directories nor the places' sequence, one of which every
- * change of either moves before it stores one, has moved since the walk began
- * (`walk_seen_places_still`), as Linux's `set_root` and `path_init` read
- * `fs->root` and `fs->pwd` under `fs->seq` (fs/namei.c:943-965); so every
- * absolute link of the walk finds the same root. 0; WALK_HOP; or WALK_FULL as
- * `cached_start` returns it.
- */
-static int cached_start_rcu(struct cached_walk *w, const struct vfs_ref *start, const char *path,
-                            struct vfs_ref *at)
-{
-    const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
-
-    if (path[0] != '/') {
-        if (start) {
-            *at = *start;
-        } else {
-            at->mnt = fs ? rcu_dereference(struct vfs_mount, fs->cwd_mnt) : NULL;
-            at->node = fs ? rcu_dereference(void, fs->cwd_node) : NULL;
-            if (!at->mnt || !at->node || !walk_seen_places_still(w->seen)) {
-                return WALK_FULL;
-            }
-        }
-        return vfs_mount_seen_word(at->mnt) == 1 && cached_stands(at) ? 0 : WALK_FULL;
-    }
-    if (path[0] == '/' && path[1] == '/') {
-        return WALK_FULL;
-    }
-    at->mnt = fs ? rcu_dereference(struct vfs_mount, fs->root_mnt) : NULL;
-    at->node = fs ? rcu_dereference(void, fs->root_node) : NULL;
-    if (!at->mnt) {
-        at->mnt = root_record;
-        at->node = rcu_dereference(void, root_record->root);
-    }
-    if (!walk_seen_places_still(w->seen)) {
-        return WALK_FULL;
-    }
-    if (at->mnt->type == &vfs_krffs_type) {
-        return WALK_HOP;
-    }
-    w->links.root.taken = 1;
-    w->links.root.mnt = at->mnt;
-    w->links.root.node = at->node;
-    return cached_stands(at) ? 0 : WALK_FULL;
-}
-
-/** Begin the cached walk `w` of `*path`, as `cached_start_rcu` says, or with
- * holds from the KRFFS boot root (`cached_start`), which moves `*path` past
- * its first name. 0, or WALK_FULL. May sleep. */
-static int cached_begin(struct cached_walk *w, const struct vfs_ref *start, const char **path)
-{
-    int rc;
-
-    w->mode = CACHED_READS;
-    rcu_read_lock();
-    rc = cached_start_rcu(w, start, *path, &w->cur);
-    if (rc == 0) {
-        return 0;
-    }
-    rcu_read_unlock();
-    if (rc == WALK_HOP) {
-        rc = cached_start(start, path, &w->cur, &w->links.root);
-    }
-    w->mode = rc == 0 ? CACHED_HOLDS : CACHED_ENDED;
-    return rc;
-}
-
 /** Move onto the root of `mnt`, found under a lock or in an RCU read section
  * that keeps the record, into `next`: entered and held with `held` set
- * (`cached_take`), and only looked at otherwise. 0, or WALK_FULL with
+ * (`cached_take`), and only looked at otherwise. 0, or WALK_AGAIN with
  * nothing taken for a mount the walk may not stand on, one being made or
  * unmounted among them. */
 static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
@@ -3597,7 +2796,7 @@ static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
     }
     next->mnt = mnt;
     next->node = root;
-    return cached_stands(next) ? 0 : WALK_FULL;
+    return cached_stands(next) ? 0 : WALK_AGAIN;
 }
 
 /* `cached_named`'s answer for a nameless mount it found. */
@@ -3617,84 +2816,77 @@ static int name_begins(const char *at, const char *comp)
 
 /**
  * Find the nameless mount that `comp` names from the root directory of
- * `mnt`, as the full walk's `mount_named` does, for the cached walk: the
+ * `mnt`, as `mount_named` does, for a walk without the big lock: the
  * mount and its root, into `next` as `cached_reach` gives them. The mounts on
- * `mnt` are read from its list under the table's lock, which keeps a record
- * on the list and in its slot while the walk enters it; a mount with no
- * nameless one on it, which most are, takes no lock. WALK_NAMED with `next`
- * given; 0 when no such mount is there, and the name is looked up as any
- * other; or WALK_FULL, with nothing taken, for a mount the walk may not judge
- * (`mount_in_view_word`) or stand on, and for two that the caller's
- * namespace sees, which the full walk chooses between.
+ * `mnt` are read from its list with no lock, and only when it has a nameless
+ * one: the read section keeps the records and their names, and the places'
+ * sequence, which the caller checks before using the answer, moves with each
+ * change of the list, a name or a view. WALK_NAMED with `next` given; 0 when no
+ * such mount is there, and the name is looked up as any other; or WALK_AGAIN,
+ * with nothing taken, for a mount the walk may not stand on, one being
+ * unmounted among them, which may stay, and for two that the caller's
+ * namespace sees, between which `mount_named` chooses.
  */
 static int cached_named(struct vfs_mount *mnt, const char *comp, int held, struct vfs_ref *next)
 {
     struct vfs_mount *m, *found = NULL;
-    uint32_t flags;
-    int seen, rc = 0;
+    int rc = 0;
 
     if (!*(volatile const uint32_t *)&mnt->nameless) {
         return 0;
     }
-    flags = spin_lock_irqsave(&mount_table_lock);
-    for (m = mnt->nameless ? mnt->children : NULL; m && rc == 0; m = m->sibling) {
+    rcu_read_lock();
+    for (m = rcu_dereference(struct vfs_mount, mnt->children); m && rc == 0;
+         m = rcu_dereference(struct vfs_mount, m->sibling)) {
+        int state = *(volatile const int *)&m->state;
         int takes = m->covered ? 0 : name_begins(mount_entry_name(m), comp);
 
-        if (m->state != VFS_ACTIVE || m->parent != mnt || !takes) {
+        if (state == VFS_FREE || state == VFS_MOUNTING || m->parent != mnt || !takes ||
+            !mount_in_view(m)) {
             continue;
         }
-        seen = mount_in_view_word(m);
-        if (seen < 0 || (seen && (found || takes < 0))) {
-            rc = WALK_FULL;
-        } else if (seen) {
-            found = m;
-        }
+        rc = found || takes < 0 ? WALK_AGAIN : 0;
+        found = m;
     }
     if (found && rc == 0) {
-        rc = cached_reach(found, held, next) == 0 ? WALK_NAMED : WALK_FULL;
+        rc = cached_reach(found, held, next) == 0 ? WALK_NAMED : WALK_AGAIN;
     }
-    spin_unlock_irqrestore(&mount_table_lock, flags);
+    rcu_read_unlock();
     return rc;
 }
 
 /**
- * Move the cached walk at `cur` onto the root of the mount covering its
- * node, and on through each mount made over that root in turn, as
- * `walk_cross` moves the full walk and Linux's `__follow_mount_rcu` moves
- * a walk under RCU (fs/namei.c:1521-1563). The mount is found on the chain
- * of the hash for its parent and node (`mount_chain`), as `mount_covering`
- * finds it, with no lock: the read section keeps the records of the chain,
- * and with `held` set, for a walk that holds `cur`, the one it moves to
- * stays because it is entered (`cached_reach`). A chain that changed
- * meanwhile, or an empty one, is no answer until the places' sequence has
- * been checked.
- * 0, with `cur` where a path through this place arrives; or
- * WALK_FULL, with `cur` on the last mount reached, for a mount the walk may
- * not judge (`mount_in_view_word`) or stand on, one being
- * made or unmounted among them, and for two that the caller's namespace
- * sees, which the full walk chooses between. The caller checks that sequence
- * before using the answer. With `held` it may sleep, to drop a
- * hold it moved off (`cached_put`).
+ * Move a walk without the big lock from `cur` onto the root of the mount
+ * covering its node, and on through each mount made over that root in turn, as
+ * Linux's `__follow_mount_rcu` does (fs/namei.c:1521-1563). The mount is found
+ * on the chain of the hash for its parent and node (`mount_chain`), as
+ * `mount_covering` finds it, with no lock: the read section keeps the records
+ * of the chain, and with `held` set, for a walk that holds `cur`, the one it
+ * moves to stays because it is entered (`cached_reach`). A chain that changed
+ * meanwhile, or an empty one, is no answer until the places' sequence has been
+ * checked. 0, with `cur` where a path through this place arrives; or
+ * WALK_AGAIN, with `cur` on the last mount reached, for a mount the walk may
+ * not stand on, one being unmounted among them, and for two that the caller's
+ * namespace sees, between which `mount_covering` chooses under the big lock.
+ * The caller checks that sequence before using the answer. With `held` it may
+ * sleep, to drop a hold it moved off (`cached_put`).
  */
 static int cached_cross(struct vfs_ref *cur, int held)
 {
     for (;;) {
         struct vfs_mount *m, *over = NULL;
         struct vfs_ref next = {NULL, NULL};
-        int seen, rc = 0;
+        int rc = 0;
 
         rcu_read_lock();
         for (m = rcu_dereference(struct vfs_mount, *mount_chain(cur->mnt, cur->node)); m && rc == 0;
              m = rcu_dereference(struct vfs_mount, m->hash_next)) {
-            if (m->state == VFS_FREE || m->parent != cur->mnt || m->covered != cur->node) {
+            if (m->state == VFS_FREE || m->state == VFS_MOUNTING || m->parent != cur->mnt ||
+                m->covered != cur->node || !mount_in_view(m)) {
                 continue;
             }
-            seen = mount_in_view_word(m);
-            if (seen < 0 || (seen && over)) {
-                rc = WALK_FULL;
-            } else if (seen) {
-                over = m;
-            }
+            rc = over ? WALK_AGAIN : 0;
+            over = m;
         }
         if (over && rc == 0) {
             rc = cached_reach(over, held, &next);
@@ -3711,262 +2903,6 @@ static int cached_cross(struct vfs_ref *cur, int held)
     }
 }
 
-/** Let go of every directory the walk keeps for `..`. May sleep. */
-static void cached_dots_drop(struct cached_walk *w)
-{
-    while (w->dots.n > 0) {
-        w->dots.n--;
-        cached_drop(w, &w->dots.up[w->dots.n]);
-    }
-}
-
-/** Keep where the walk stands, with its hold and its mount's entry if it has
- * them, for a `..`, letting the oldest go when there is no room. May
- * sleep. */
-static void cached_dots_push(struct cached_walk *w)
-{
-    struct cached_dots *dd = &w->dots;
-
-    if (dd->n == CACHED_DOTS) {
-        cached_drop(w, &dd->up[0]);
-        k_memmove(&dd->up[0], &dd->up[1], sizeof(dd->up[0]) * (CACHED_DOTS - 1));
-        dd->n--;
-    }
-    dd->up[dd->n] = w->cur;
-    dd->n++;
-}
-
-/**
- * Move the cached walk to `found`, which it keeps, on the mount it stands
- * on, and cross the mounts over it (`cached_cross`); the directory it leaves
- * is kept for a `..` with `keep` set and let go of otherwise, in which case
- * one entry on the mount covers both nodes. A file bound over the last
- * name's entry in `*entry` moves the walk onto another mount, which the
- * entry does not name, so the entry is dropped, as the full walk's
- * `walk_record_cross` drops it and Linux's `__follow_mount_rcu` replaces the
- * mount and the dentry together (fs/namei.c:1544-1556). 0, or WALK_FULL as
- * `cached_cross` returns it, or with `found` let go of when the mount cannot
- * be entered again. May sleep when the walk holds what it keeps.
- */
-static int cached_move(struct cached_walk *w, void *found, struct vfs_name **entry, int keep)
-{
-    struct vfs_mount *from = w->cur.mnt;
-
-    if (keep) {
-        if (w->mode == CACHED_HOLDS && vfs_enter(from) != 0) {
-            cached_put(from, found);
-            return WALK_FULL;
-        }
-        cached_dots_push(w);
-    } else {
-        cached_give(w, w->cur.node);
-    }
-    w->cur.node = found;
-    if (cached_cross(&w->cur, w->mode == CACHED_HOLDS) != 0) {
-        return WALK_FULL;
-    }
-    if (entry && w->cur.mnt != from) {
-        vfs_name_put(*entry);
-        *entry = NULL;
-    }
-    return 0;
-}
-
-/**
- * Whether a `..` at `cur` stays there, as the full walk's `dotdot_stays`
- * says: at the caller's root, or at the root of a mount with no parent.
- * The root and the parent are read with no lock: the answer stands only when
- * the caller finds neither changed after it (`walk_seen_places_still`), so
- * that they are what the walk began with. 1 or 0.
- */
-static int cached_dots_stay(const struct vfs_ref *cur)
-{
-    const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
-    const struct vfs_mount *mnt = fs ? rcu_dereference(struct vfs_mount, fs->root_mnt) : NULL;
-
-    return (mnt && cur->mnt == mnt && cur->node == rcu_dereference(void, fs->root_node)) ||
-           (!rcu_dereference(struct vfs_mount, cur->mnt->parent) &&
-            cur->node == rcu_dereference(void, cur->mnt->root));
-}
-
-/**
- * Take a `..` in the cached walk: stay at the root (`cached_dots_stay`), or
- * climb to the directory the walk came down from and cross the mounts over
- * it (`cached_cross`), as Linux's `handle_dots` steps into the parent
- * (fs/namei.c:2040-2056). At the root of a mount over a directory that
- * directory is the one the covered directory was found in, as the full walk
- * reaches it by the covered directory; at a nameless mount's root it is the
- * parent mount's root, as `nameless_up` uses the `..` up. The kept directory
- * is the parent only while the name the walk came down by, and no mount, has
- * changed since, which the walk's end checks with the rest of what it has
- * read (`walk_seen_still`), as Linux checks the directory's sequence and
- * `mount_lock` (fs/namei.c:1994). 0; WALK_FULL, with the walk
- * where it was, for such a change, a moved root among them, or a walk that
- * kept no directory above, having started there or let it go for room; or
- * WALK_FULL as `cached_cross` returns it.
- */
-static int cached_dotdot(struct cached_walk *w)
-{
-    int stay = cached_dots_stay(&w->cur);
-
-    if (!walk_seen_places_still(w->seen)) {
-        return WALK_FULL;
-    }
-    if (stay) {
-        return 0;
-    }
-    if (w->dots.n == 0) {
-        return WALK_FULL;
-    }
-    cached_drop(w, &w->cur);
-    w->dots.n--;
-    w->cur = w->dots.up[w->dots.n];
-    return cached_cross(&w->cur, w->mode == CACHED_HOLDS);
-}
-
-/**
- * Take the name `comp` in the cached walk when it names no entry of the
- * directory: `.`, `..` (`cached_dotdot`), or a nameless mount, from its
- * parent's root (`cached_named`), whose root the walk moves to, keeping
- * the directory for a `..` with `keep` set, and crosses the mounts over that
- * root (`cached_cross`), as the full walk's `walk_enter` does and Linux's
- * `__follow_mount_rcu` follows
- * mounts stacked on a mount's root (fs/namei.c:1544). 0 when taken; -1 for
- * any other name, which the caller looks up; or WALK_FULL, with the walk
- * where it reached and keeping what it kept, for the caller to let go of.
- * Without `keep`, `..` goes to the full walk.
- */
-static int cached_dots_step(struct cached_walk *w, const char *comp, int keep)
-{
-    struct vfs_ref next = {NULL, NULL};
-    int held = w->mode == CACHED_HOLDS;
-    int rc;
-
-    if (streq(comp, ".")) {
-        return 0;
-    }
-    if (streq(comp, "..")) {
-        return keep ? cached_dotdot(w) : WALK_FULL;
-    }
-    rc = w->cur.node == w->cur.mnt->root ? cached_named(w->cur.mnt, comp, held, &next) : 0;
-    if (rc == WALK_NAMED) {
-        if (keep) {
-            cached_dots_push(w);
-        } else {
-            cached_drop(w, &w->cur);
-        }
-        w->cur = next;
-        return cached_cross(&w->cur, held);
-    }
-    return rc != 0 ? rc : -1;
-}
-
-/**
- * The target of the link `found`, on the mount the walk stands on, into the
- * path page `target`, without the big lock: from the node when it holds the
- * target (`readlink_cached`), as Linux's walk under RCU reads `i_link`, and
- * otherwise by the type's `readlink` when that runs so (`reads_unlocked`),
- * for which the walk takes its holds and `found`'s, as Linux's walk leaves
- * RCU for a link that is not in memory (fs/namei.c:1860-1870). Its
- * length, or negative for a target the full walk must read, with `found`
- * kept while the walk is not in CACHED_ENDED. May sleep.
- */
-static int cached_link_target(struct cached_walk *w, void *found, char *target)
-{
-    struct vfs_mount *mnt = w->cur.mnt;
-    const struct vfs_type *t = mnt->type;
-    int tlen = -1;
-
-    if (t->ops->readlink_cached) {
-        tlen = t->ops->readlink_cached(mount_base(mnt), found, target, VFS_PATH_MAX);
-    }
-    if (tlen < 0 && t->reads_unlocked && cached_unlazy(w, found) == 0) {
-        tlen = t->ops->readlink(mount_base(mnt), found, target, VFS_PATH_MAX);
-    }
-    return tlen;
-}
-
-/** The caller's root for an absolute link, into `root`, kept as the walk
- * keeps where it stands: 0, or WALK_FULL with nothing taken, for a root that
- * has moved among others. From the KRFFS boot root the walk goes on with
- * holds. May sleep. */
-static int cached_link_root(struct cached_walk *w, struct vfs_ref *root)
-{
-    const char *slash = "/";
-    int rc = WALK_HOP;
-
-    if (w->mode == CACHED_READS) {
-        rc = cached_start_rcu(w, NULL, slash, root);
-    }
-    if (rc == WALK_HOP) {
-        rc = cached_unlazy(w, NULL);
-        rc = rc != 0 ? rc : cached_start(NULL, &slash, root, &w->links.root);
-    }
-    return rc;
-}
-
-/**
- * Splice the target of the link `found`, on the mount the walk stands on, in
- * front of `rest` in `w->links.linkpath`, as `walk_link` does for the full
- * walk; `found` is let go of.
- * An absolute target moves the walk to the caller's root, as the full walk's
- * `walk_move` does and Linux's pick_link calls `nd_jump_root`
- * (fs/namei.c:970-1000, 1877-1882), whatever slashes the spliced path
- * begins with: a target of "/" splices to "//rest", which
- * `cached_start` would leave to the full walk. That root must be the one
- * the walk took first (`w->links.root`), as `nd_jump_root` jumps to the
- * `nd->root` the walk began with. A relative target goes on from where the
- * walk stands. The walk gate's WALK_GATE_CACHED comes once the link is
- * followed. 0,
- * with the walk to go on at `w->links.linkpath`, and after an absolute
- * target with the directories it kept let go, since a `..` climbs from the
- * root now; or WALK_FULL, with the walk where it was, past VFS_LINK_MAX
- * links, for a target `cached_link_target` does not give, a root it cannot
- * take or that has moved, or an error, which the full walk reports. The walk
- * takes its holds before a page it must ask the heap for and before a gate
- * that may stop it. May sleep.
- */
-static int cached_link(struct cached_walk *w, void *found, const char *rest)
-{
-    struct cached_links *lk = &w->links;
-    struct vfs_ref root = {NULL, NULL};
-    int tlen = -1, rc;
-
-    if ((walk_gate_armed() || (!lk->linkpath && !path_buf_ready(2))) &&
-        cached_unlazy(w, found) != 0) {
-        return WALK_FULL;
-    }
-    if (++lk->links <= VFS_LINK_MAX && walk_pages(&lk->linkpath, &lk->target) == 0) {
-        tlen = cached_link_target(w, found, lk->target);
-    }
-    cached_give(w, found);
-    rc = tlen < 0 ? -1 : walk_splice(lk->linkpath, lk->target, tlen, rest);
-    if (rc < 0 || (rc == 1 && cached_link_root(w, &root) != 0)) {
-        return WALK_FULL;
-    }
-    if (rc == 1) {
-        cached_drop(w, &w->cur);
-        cached_dots_drop(w);
-        w->cur = root;
-    }
-    walk_gate(WALK_GATE_CACHED);
-    return 0;
-}
-
-/** End the cached walk: let go of the directories it kept, its read section
- * and its path pages. Where it stands is the caller's to let go of before.
- * May sleep when the walk holds what it keeps. */
-static void cached_walk_end(struct cached_walk *w)
-{
-    if (w->mode == CACHED_READS) {
-        rcu_read_unlock();
-    }
-    cached_dots_drop(w);
-    w->mode = CACHED_ENDED;
-    path_buf_put(w->links.linkpath);
-    path_buf_put(w->links.target);
-}
-
 /** Copy one component, advance the path and return its length or an error. */
 static int walk_component(const char **path, char *comp)
 {
@@ -3979,6 +2915,1212 @@ static int walk_component(const char **path, char *comp)
     comp[len] = '\0';
     *path = p + len;
     return (int)len;
+}
+
+/* How a walk keeps the mounts and nodes it looks at: */
+#define WALK_READS 0 /* by its RCU read section, which writes nothing and may not sleep */
+#define WALK_KEEPS 1 /* each by a hold, with its mount entered, so that it may sleep */
+#define WALK_BIG   2 /* so too, and under the big lock */
+#define WALK_DONE  3 /* not at all: the walk has ended or given up, and holds nothing */
+
+/* How many of the directories above it a walk keeps for `..`. */
+#define WALK_DOTS 24
+
+/* The directories a walk came down through without the big lock, nearest last,
+ * so that a `..` climbs to the one it came from, as Linux's walk under RCU
+ * climbs to `d_parent` (fs/namei.c:1968-2006). The oldest is let go when there
+ * is no room. */
+struct walk_dots {
+    int n;
+    struct vfs_ref up[WALK_DOTS];
+};
+
+/* What a walk keeps while it follows links: the two path pages, taken at the
+ * first link (`walk_pages`), and the count of links. */
+struct walk_links {
+    char *linkpath;
+    char *target;
+    int count;
+};
+
+/*
+ * One attempt at a path (`walk_run`): where it stands, what is left of the
+ * path, and what it keeps. It begins under RCU and takes no hold and no lock,
+ * as Linux's walk with LOOKUP_RCU does; it goes on with holds from a step that
+ * may sleep (`walk_unlazy`), as Linux's does after `try_to_unlazy`
+ * (fs/namei.c:840); and it takes the big lock for a step that needs it
+ * (`walk_big`) and gives it back once it stands where it needs none
+ * (`walk_small`). Without the big lock it stands only on a mount of a type
+ * `walk_cacheable` admits. Nothing keeps a name, a mount or a root as the walk
+ * found it: `seen` tells of their changes, and each answer, an error too,
+ * stands only if there was none.
+ */
+struct walk {
+    struct vfs_ref cur; /* where it stands; no mount before it has started */
+    int mode;           /* WALK_READS, WALK_KEEPS, WALK_BIG or WALK_DONE */
+    int big;            /* it began under the big lock and stays there */
+    int plain;          /* `walk_plain` may take steps for it */
+    int cwd;            /* its relative path starts at the working directory */
+    int cached;         /* it never takes the big lock (`vfs_resolve_cached`) */
+    int no_page;        /* its path is known to be no page (`path_buf_start`) */
+    int *kept_big;      /* 1 there when its answer leaves the big lock with the
+                         * caller (`vfs_resolve_attrs`), or NULL */
+    int flags;          /* VFS_WALK_ flags, WALK_UNMOUNT and WALK_SYNTH */
+    int real;           /* judge the search checks by the real ids */
+    int missing;        /* it ends at the missing name in `leaf` (VFS_WALK_CREATE) */
+    struct walk_seen *seen;
+    const char *p;    /* the path that is left */
+    const char *last; /* in it, the leaf a parent walk ends before, or NULL */
+    char *leaf;       /* the caller's room for a leaf or a missing name, or NULL */
+    uint32_t leafcap;
+    char comp[VFS_NAME_MAX + 1]; /* the name of the step under way (`walk_step`) */
+    uint32_t dir_mode;           /* of the directory it stands on, from its search check */
+    uint32_t hits;               /* the answers of the name cache, counted when it ends */
+    struct walk_record *record;  /* or NULL */
+    struct walk_rules rules;
+    struct walk_name name;
+    struct walk_links links;
+    struct walk_dots dots;
+};
+
+/** Let go of `node`, on `mnt`, when the walk holds what it keeps. May sleep
+ * then. */
+static void walk_put(const struct walk *w, struct vfs_mount *mnt, void *node)
+{
+    if (w->mode == WALK_BIG) {
+        node_put(mnt, node);
+    } else if (w->mode == WALK_KEEPS) {
+        cached_put(mnt, node);
+    }
+}
+
+/** Let go of `at`, its node's hold and its mount's entry, when the walk holds
+ * what it keeps, or do nothing for no mount. May sleep then. */
+static void walk_drop(const struct walk *w, const struct vfs_ref *at)
+{
+    if (at->mnt && (w->mode == WALK_BIG || w->mode == WALK_KEEPS)) {
+        walk_put(w, at->mnt, at->node);
+        vfs_leave(at->mnt);
+    }
+}
+
+/** Let go of the directories the walk holds for `..`. May sleep. */
+static void walk_dots_put(struct walk *w)
+{
+    while (w->dots.n > 0) {
+        w->dots.n--;
+        walk_drop(w, &w->dots.up[w->dots.n]);
+    }
+}
+
+/** Let go of every directory the walk keeps for `..`. May sleep when it holds
+ * what it keeps. */
+static void walk_dots_drop(struct walk *w)
+{
+    if (w->mode == WALK_READS) {
+        w->dots.n = 0;
+    } else if (w->dots.n > 0) {
+        walk_dots_put(w);
+    }
+}
+
+/** Let go of the oldest directory the walk keeps for `..`. May sleep. */
+static void walk_dots_shift(struct walk *w)
+{
+    struct walk_dots *dd = &w->dots;
+
+    walk_drop(w, &dd->up[0]);
+    k_memmove(&dd->up[0], &dd->up[1], sizeof(dd->up[0]) * (WALK_DOTS - 1));
+    dd->n--;
+}
+
+/** Keep where the walk stands, with its hold and its mount's entry if it has
+ * them, for a `..`, letting the oldest go when there is no room. May
+ * sleep. */
+static __inline__ void walk_dots_push(struct walk *w)
+{
+    if (w->dots.n == WALK_DOTS) {
+        walk_dots_shift(w);
+    }
+    w->dots.up[w->dots.n] = w->cur;
+    w->dots.n++;
+}
+
+/** Enter the mount of `at` and hold its node, both found in the caller's RCU
+ * read section, as Linux's `legitimize_path` does (fs/namei.c:768): 1, or 0
+ * with nothing taken for a mount being unmounted or a node that is going. */
+static int walk_grab(const struct vfs_ref *at)
+{
+    if (vfs_enter(at->mnt) != 0) {
+        return 0;
+    }
+    if (!at->mnt->type->ops->hold_unless_gone(mount_base(at->mnt), at->node)) {
+        vfs_leave(at->mnt);
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * `walk_unlazy`, which with `check` 0 leaves the check of what the walk has
+ * read to a caller that makes it before it uses anything but the holds.
+ */
+static int walk_take_holds(struct walk *w, void *found, int check)
+{
+    struct walk_dots *dd = &w->dots;
+    int stands, kept = 0, all;
+
+    if (w->mode != WALK_READS) {
+        return 0;
+    }
+    stands = !w->cur.mnt || walk_grab(&w->cur);
+    while (stands && kept < dd->n && walk_grab(&dd->up[kept])) {
+        kept++;
+    }
+    all = stands && kept == dd->n &&
+          (!found || w->cur.mnt->type->ops->hold_unless_gone(mount_base(w->cur.mnt), found));
+    rcu_read_unlock();
+    w->mode = WALK_KEEPS;
+    if (all && (!check || walk_seen_still(w->seen))) {
+        return 0;
+    }
+    if (all && found) {
+        walk_put(w, w->cur.mnt, found);
+    }
+    dd->n = kept;
+    walk_dots_drop(w);
+    if (stands) {
+        walk_drop(w, &w->cur);
+    }
+    w->mode = WALK_DONE;
+    return WALK_AGAIN;
+}
+
+/**
+ * Take the walk `w` out of RCU: hold where it stands, each directory it keeps
+ * for `..` and, when not NULL, `found`, a node it found on the mount it stands
+ * on, and check that nothing the walk has read has changed since
+ * (`walk_seen_still`), as Linux's `try_to_unlazy` does (fs/namei.c:840). 0,
+ * with the walk in WALK_KEEPS, or where it was when it held them already; or
+ * WALK_AGAIN, with the walk in WALK_DONE and `found` let go of. Nothing before
+ * the last hold sleeps, and nothing after it relies on the read section. May
+ * sleep, to let go of what it took.
+ */
+static int walk_unlazy(struct walk *w, void *found)
+{
+    return walk_take_holds(w, found, 1);
+}
+
+/**
+ * Take the big lock for the walk `w`, with holds on where it stands and on
+ * `found` as `walk_unlazy` takes them; the directories it keeps for `..` go,
+ * since under the lock it climbs by the type's own `..`. Where it stands is
+ * then registered among the thread's walk holders (`walk_hold_add`), and a keep
+ * is at hand for an answer on a KRFFS (`walk_keep_spare`). What the walk has
+ * read is asked for once, under the lock, and only by the one sequence, since
+ * every answer asks in full (`walk_answer`). 0, at once for a walk that has the
+ * lock; WALK_AGAIN for one that never takes it, which stays as it was, and when
+ * something it has read changed while it waited; or -ENOMEM. `found` stays held
+ * but when the walk is in WALK_DONE. May sleep.
+ */
+static int walk_big(struct walk *w, void *found)
+{
+    int rc;
+
+    if (w->mode == WALK_BIG) {
+        return 0;
+    }
+    if (w->cached) {
+        return WALK_AGAIN;
+    }
+    walk_dots_drop(w);
+    rc = walk_take_holds(w, found, 0);
+    if (rc != 0) {
+        return rc;
+    }
+    bkl_enter();
+    w->mode = WALK_BIG;
+    walk_hold_add(&w->cur);
+    rc = walk_keep_spare();
+    return rc != 0 ? rc : walk_seen_calm(w->seen) ? 0 : WALK_AGAIN;
+}
+
+/** Give the big lock back when the walk, which is under it, took it for a step
+ * (`walk_big`) and now stands where it needs none, but on a type of tables,
+ * where a name sent it there. */
+static void walk_small(struct walk *w)
+{
+    if (!w->big && walk_cacheable(w->cur.mnt) && !walk_by_table(w->cur.mnt)) {
+        walk_hold_drop(&w->cur);
+        w->mode = WALK_KEEPS;
+        bkl_exit();
+    }
+}
+
+/** Send the walk round again under the big lock, to ask the one sequence
+ * (`walk_seen_begin_all`), since what it is about to read has no count:
+ * WALK_AGAIN. */
+static int walk_whole(struct walk *w)
+{
+    w->seen->full = 1;
+    return WALK_AGAIN;
+}
+
+/**
+ * The walk gate's `event`, for a walk that may take the big lock; one that the
+ * gate may stop takes its holds first, on `found` too (`walk_unlazy`). 0, or
+ * WALK_AGAIN as that returns it. May sleep for a thread the gate is armed for.
+ */
+static int walk_event(struct walk *w, void *found, int event)
+{
+    if (!walk_gate_set() || w->cached || !walk_gate_armed()) {
+        return 0;
+    }
+    if (walk_unlazy(w, found) != 0) {
+        return WALK_AGAIN;
+    }
+    walk_gate(event);
+    return 0;
+}
+
+/** Move a walk under the big lock to `node` of `mnt`, a covered directory or a
+ * mount's root: enter and hold it, then let go of where the walk stood, whose
+ * put may sleep. 0, or -EBUSY for a mount that is not active, with the walk
+ * where it was. */
+static int walk_go(struct walk *w, struct vfs_mount *mnt, void *node)
+{
+    struct vfs_ref was = w->cur, next;
+
+    if (vfs_enter(mnt) != 0) {
+        return -EBUSY;
+    }
+    next.mnt = mnt;
+    next.node = node;
+    vfs_ref_hold(&next);
+    w->cur = next;
+    walk_drop(w, &was);
+    return 0;
+}
+
+/** `walk_cross` from the first mount that the walk may not judge or stand on
+ * without the big lock: under it. */
+static int walk_cross_big(struct walk *w)
+{
+    struct vfs_mount *m;
+    int rc = walk_big(w, NULL);
+
+    while (rc == 0 && (m = mount_covering(w->cur.mnt, w->cur.node)) != NULL) {
+        rc = walk_go(w, m, m->root);
+    }
+    return rc;
+}
+
+/**
+ * Move the walk, on a node it has just arrived at, onto the root of the mount
+ * that covers it, and on through each mount over that root in turn, as Linux's
+ * `__follow_mount_rcu` and `__traverse_mounts` do (fs/namei.c:1521-1563):
+ * without the big lock while it can (`cached_cross`), and else under it. 0,
+ * WALK_AGAIN, or -EBUSY for a mount that is not active.
+ */
+static __inline__ int walk_cross(struct walk *w)
+{
+    if (w->mode != WALK_BIG && cached_cross(&w->cur, w->mode == WALK_KEEPS) == 0) {
+        return 0;
+    }
+    return walk_cross_big(w);
+}
+
+/** The root of the walk into `root`, not held: its anchor for a scoped walk,
+ * else the caller's (`walk_root`). */
+static void walk_root_of(const struct walk *w, struct vfs_ref *root)
+{
+    if (walk_anchor_root(&w->rules)) {
+        *root = w->rules.scope->anchor;
+    } else {
+        walk_root(root);
+    }
+}
+
+/** Whether `walk_hop` may take the next name of the walk, on the caller's root
+ * `root`, found in its RCU read section: that is the KRFFS boot root, on which
+ * only a walk under the big lock stands, and the walk has no rules, which judge
+ * each step, is not at a parent walk's leaf, and is not made by a caller that
+ * holds the big lock anyway. */
+static int walk_hops(const struct walk *w, const struct vfs_ref *root)
+{
+    const char *p = w->p;
+
+    if (!cached_hop_root(root->mnt, root->node) || w->rules.scope || w->rules.replay) {
+        return 0;
+    }
+    while (*p == '/') {
+        p++;
+    }
+    return !(w->last && p >= w->last) && !bkl_held();
+}
+
+/**
+ * Step from the KRFFS boot root into the mount that the first name of an
+ * absolute path enters (`cached_hop`). `root`, the caller's root mount, which
+ * `walk_hops` allowed, is entered, and is left here. 0 with the walk moved
+ * there; WALK_OTHER for a name that no mount takes; or WALK_AGAIN. May sleep.
+ */
+static int walk_hop(struct walk *w, struct vfs_mount *root)
+{
+    const char *p = w->p;
+    struct vfs_ref next;
+    int rc = walk_take_holds(w, NULL, 0); /* `walk_seen_still` is asked at the end */
+
+    while (*p == '/') {
+        p++;
+    }
+    if (rc == 0) {
+        rc = cached_hop(root, &p, &next) == 0 ? 0 : WALK_OTHER;
+    }
+    vfs_leave(root);
+    if (rc != 0) {
+        return rc;
+    }
+    walk_dots_drop(w);
+    walk_drop(w, &w->cur);
+    w->cur = next;
+    walk_name_text(&w->name, w->p, p);
+    w->p = p;
+    return 0;
+}
+
+/**
+ * Put the walk at its root, for an absolute path or link, with what it kept for
+ * `..` let go, since a `..` climbs from the root now. The root's mount and node
+ * are two words, read with no lock and taken only when neither the count of the
+ * process's directories nor the places' sequence, one of which every change of
+ * a root moves before it stores either, has moved since the walk began
+ * (`walk_seen_places_still`), as Linux's `set_root` reads `fs->root` under
+ * `fs->seq` (fs/namei.c:943-965); so every absolute link of a walk finds the
+ * same root, as Linux's jumps to the `nd->root` it began with
+ * (fs/namei.c:970-1000). 0, WALK_AGAIN, or -EBUSY. May sleep.
+ */
+static int walk_to_root(struct walk *w)
+{
+    struct vfs_ref root;
+    int hop, rc = WALK_OTHER;
+
+    if (w->mode != WALK_BIG) {
+        rcu_read_lock();
+        walk_root_of(w, &root);
+        if (!walk_seen_places_still(w->seen)) {
+            rc = WALK_AGAIN;
+        } else if (cached_stands(&root)) {
+            rc = w->mode == WALK_READS || walk_grab(&root) ? 0 : WALK_AGAIN;
+        }
+        hop = rc == WALK_OTHER && walk_hops(w, &root);
+        if (hop && vfs_enter(root.mnt) != 0) {
+            hop = 0;
+            rc = WALK_AGAIN;
+        }
+        rcu_read_unlock();
+        if (rc == 0) {
+            walk_dots_drop(w);
+            walk_drop(w, &w->cur);
+            w->cur = root;
+        } else if (hop) {
+            rc = walk_hop(w, root.mnt);
+        }
+        if (rc != WALK_OTHER) {
+            return rc;
+        }
+        rc = walk_big(w, NULL);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    walk_root_of(w, &root);
+    return walk_seen_places_still(w->seen) ? walk_go(w, root.mnt, root.node) : WALK_AGAIN;
+}
+
+/** Put the walk, which reads, at the working directory of its process, two
+ * words read as `walk_to_root` reads the root's, as Linux's `path_init` reads
+ * `fs->pwd` under `fs->seq`: 0, or WALK_AGAIN for one that such a walk may not
+ * stand on. */
+static int walk_from_cwd(struct walk *w)
+{
+    const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
+    struct vfs_ref at;
+
+    at.mnt = fs ? rcu_dereference(struct vfs_mount, fs->cwd_mnt) : NULL;
+    at.node = fs ? rcu_dereference(void, fs->cwd_node) : NULL;
+    if (!walk_seen_places_still(w->seen) || !cached_stands(&at)) {
+        return WALK_AGAIN;
+    }
+    w->cur = at;
+    return 0;
+}
+
+/**
+ * Put the walk where its path starts: at `start`, which the caller holds, for a
+ * relative path when that is given, or at the working directory (`w->cwd`), at
+ * the root of the mount table for one that begins with two slashes
+ * (`walk_top`), and else at the walk's root (`walk_to_root`). 0, WALK_AGAIN, or
+ * -EBUSY. May sleep.
+ */
+static int walk_start(struct walk *w, const struct vfs_ref *start)
+{
+    int top = w->p[0] == '/' && w->p[1] == '/' && !w->rules.scope;
+    struct vfs_mount *m;
+    int rc;
+
+    if (w->cwd) {
+        return walk_from_cwd(w);
+    }
+    if (!top && (w->p[0] == '/' || !start)) {
+        return walk_to_root(w);
+    }
+    if (!top && w->mode == WALK_READS && cached_stands(start)) {
+        w->cur = *start;
+        return 0;
+    }
+    rc = walk_big(w, NULL);
+    if (rc != 0) {
+        return rc;
+    }
+    if (top) {
+        m = walk_top();
+        return walk_go(w, m, m->root);
+    }
+    return walk_go(w, start->mnt, start->node);
+}
+
+/** `walk_search` once the walk holds where it stands. */
+static int walk_search_held(struct walk *w)
+{
+    int rc = walk_unlazy(w, NULL);
+
+    return rc != 0 ? rc : may_search(w->cur.mnt, w->cur.node, w->real, &w->dir_mode);
+}
+
+/** The search check of the directory the walk stands on (`may_search`), whose
+ * mode goes into `w->dir_mode`: 0, its error, or WALK_AGAIN. An ACL that must
+ * be read from the disk takes the walk out of RCU first. */
+static __inline__ int walk_search(struct walk *w)
+{
+    int rc = -ECHILD;
+
+    if (w->mode == WALK_READS) {
+        rc = may_search_as(w->cur.mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, w->real, &w->dir_mode);
+    }
+    return rc != -ECHILD ? rc : walk_search_held(w);
+}
+
+/**
+ * The name `comp` in the directory a walk without the big lock stands on, noted
+ * in `w->seen` before it is read: by the type's `lookup_rcu`, or from the name
+ * cache, whose answers `w->hits` counts, or for a name the cache does not have
+ * from the type's `lookup`, whose answer the cache then keeps
+ * (`dcache_lookup`), but under CACHED. That lookup may sleep, so the walk takes
+ * its holds first and goes on with them, as Linux's leaves RCU before
+ * `lookup_slow` (fs/namei.c `lookup_fast`). 0 with the node in `*found`, held
+ * when the walk holds what it keeps; -ENOENT, another errno of the lookup, or
+ * -EAGAIN for a name not in memory under CACHED and for one of /sys or /dev
+ * that the walk cannot take by itself (`lookup_name`); or WALK_AGAIN for a name
+ * that is being changed (`dcache_seen`). May sleep.
+ */
+static int walk_lookup_free(struct walk *w, const char *comp, void **found)
+{
+    struct vfs_mount *base = mount_base(w->cur.mnt);
+    const struct vfs_ops *ops = base->type->ops;
+    int rc;
+
+    rcu_read_lock();
+    if (ops->lookup_rcu) {
+        rc = dcache_seen(w->seen, w->cur.node, comp)
+                 ? ops->lookup_rcu(base, w->cur.node, comp, found)
+                 : -EBUSY;
+    } else {
+        rc = dcache_lookup_rcu(base, w->cur.node, comp, found, w->seen);
+        w->hits += rc == 0 || rc == -ENOENT;
+    }
+    if (rc == 0 && w->mode == WALK_KEEPS && !ops->hold_unless_gone(base, *found)) {
+        rc = -EAGAIN;
+    }
+    rcu_read_unlock();
+    if (rc == 0 || rc == -ENOENT) {
+        return rc;
+    }
+    if (rc != -EAGAIN || ops->lookup_rcu) {
+        return WALK_AGAIN;
+    }
+    if (w->rules.resolve & VFS_RESOLVE_CACHED) {
+        return -EAGAIN;
+    }
+    rc = walk_unlazy(w, NULL);
+    return rc != 0 ? rc : dcache_lookup(base, w->cur.node, comp, found);
+}
+
+/** The name `comp` in the directory a walk under the big lock stands on, from
+ * the name cache or the type, from the cache alone under CACHED
+ * (`dcache_lookup_cached`), noted in `w->seen` before it is read, a name of the
+ * KRFFS root by its changes, which are of WALK_PLACES. As `walk_lookup_free`
+ * returns. May sleep. */
+static int walk_lookup_big(struct walk *w, const char *comp, void **found)
+{
+    struct vfs_mount *base = mount_base(w->cur.mnt);
+    int noted = base->type == &vfs_krffs_type ||
+                (walk_cacheable(base) ? dcache_seen(w->seen, w->cur.node, comp)
+                                      : walk_seen_others(w->seen));
+
+    if (!noted) {
+        return WALK_AGAIN;
+    }
+    return (w->rules.resolve & VFS_RESOLVE_CACHED)
+               ? dcache_lookup_cached(base, w->cur.node, comp, found)
+               : dcache_lookup(base, w->cur.node, comp, found);
+}
+
+/** Look the name `comp` up where the walk stands, `walk_lookup_free` or
+ * `walk_lookup_big`, with the walk gate's WALK_GATE_LOOKUP after it. Under the
+ * big lock the answer is used only when nothing changed while the type
+ * slept. */
+static int walk_lookup(struct walk *w, const char *comp, void **found)
+{
+    int rc =
+        w->mode == WALK_BIG ? walk_lookup_big(w, comp, found) : walk_lookup_free(w, comp, found);
+
+    if (rc == WALK_AGAIN || walk_event(w, rc == 0 ? *found : NULL, WALK_GATE_LOOKUP) != 0) {
+        return WALK_AGAIN;
+    }
+    if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
+        if (rc == 0) {
+            walk_put(w, w->cur.mnt, *found);
+        }
+        return WALK_AGAIN;
+    }
+    return rc;
+}
+
+/**
+ * Go on at the path in `w->links.linkpath`, a link's target in front of the
+ * path after the link, from the walk's root for an `absolute` target, with the
+ * walk gate's WALK_GATE_FOLLOW before the jump, and else from where the walk
+ * stands. 0, WALK_AGAIN, or the errors of `walk_target` and `walk_to_root`.
+ */
+static int walk_spliced(struct walk *w, int absolute)
+{
+    int rc = walk_target(&w->rules, &w->name, w->links.linkpath, absolute);
+
+    if (rc != 0) {
+        return rc;
+    }
+    w->p = w->links.linkpath;
+    if (w->last) {
+        w->last = walk_last_comp(w->p);
+    }
+    if (!absolute) {
+        return 0;
+    }
+    rc = walk_event(w, NULL, WALK_GATE_FOLLOW);
+    return rc != 0 ? rc : walk_to_root(w);
+}
+
+/**
+ * The target of the link `found`, on the mount the walk stands on, into the
+ * path page `w->links.target`, its length into `*len`: from the node when it
+ * holds the target (`readlink_cached`), as Linux's walk under RCU reads
+ * `i_link`, and otherwise by the type's `readlink`, for which the walk takes
+ * its holds, as Linux's leaves RCU for a link that is not in memory
+ * (fs/namei.c:1860-1870), and the big lock for a type that needs it. 0,
+ * WALK_AGAIN, or a negative errno; `found` stays kept but when the walk is in
+ * WALK_DONE. May sleep.
+ */
+static int walk_link_text(struct walk *w, void *found, int *len)
+{
+    struct vfs_mount *mnt = w->cur.mnt;
+    const struct vfs_type *t = mnt->type;
+    int n = -1, rc;
+
+    if (w->mode != WALK_BIG && t->ops->readlink_cached) {
+        n = t->ops->readlink_cached(mount_base(mnt), found, w->links.target, VFS_PATH_MAX);
+    }
+    if (n < 0) {
+        rc = t->reads_unlocked ? walk_unlazy(w, found) : walk_big(w, found);
+        if (rc != 0) {
+            return rc;
+        }
+        n = t->ops->readlink(mount_base(mnt), found, w->links.target, VFS_PATH_MAX);
+    }
+    *len = n;
+    return n < 0 ? n : 0;
+}
+
+/**
+ * Put the target of the link `found`, on the mount the walk stands on, in front
+ * of `rest`, the path after the link, in `w->links.linkpath`, with the walk's
+ * path pages taken at its first link; `found` is let go of. The walk takes its
+ * holds before a page it must ask the heap for and before a gate that may stop
+ * it. 1 when the target is absolute, 0 when it is relative; WALK_AGAIN; or
+ * -ELOOP past VFS_LINK_MAX links, -ENOENT for an empty target, -ENAMETOOLONG,
+ * -ENOMEM, or the type's error. May sleep.
+ */
+static int walk_link_read(struct walk *w, void *found, const char *rest)
+{
+    struct walk_links *lk = &w->links;
+    int len = 0, rc = 0;
+
+    if (++lk->count > VFS_LINK_MAX) {
+        rc = -ELOOP;
+    } else if (walk_gate_armed() || (!lk->linkpath && !path_buf_ready(2))) {
+        rc = walk_unlazy(w, found);
+    }
+    if (rc == 0 && walk_pages(&lk->linkpath, &lk->target) != 0) {
+        rc = -ENOMEM;
+    }
+    rc = rc != 0 ? rc : walk_link_text(w, found, &len);
+    walk_put(w, w->cur.mnt, found);
+    return rc != 0 ? rc : walk_splice(lk->linkpath, lk->target, len, rest);
+}
+
+/** Follow the symbolic link `found` of attributes `st`, which the walk found
+ * where it stands and named in its record, with `rest` the path after it, when
+ * the walk's rules let it (`walk_follow_ok`). The walk gate's WALK_GATE_CACHED
+ * comes once a walk that never takes the big lock has followed it. 0,
+ * WALK_AGAIN, or a negative errno, with `found` let go of. May sleep. */
+static int walk_follow(struct walk *w, void *found, const struct vfs_stat *st, const char *rest)
+{
+    int rc = walk_follow_ok(&w->rules, &w->cur, st, *rest != '\0', w->real);
+
+    if (rc != 0) {
+        walk_put(w, w->cur.mnt, found);
+        return rc;
+    }
+    rc = walk_link_read(w, found, rest);
+    if (rc != 0 && rc != 1) {
+        return rc;
+    }
+    walk_name_add(&w->name, "..", 2);
+    rc = walk_spliced(w, rc);
+    if (rc == 0 && w->cached) {
+        walk_gate(WALK_GATE_CACHED);
+    }
+    return rc;
+}
+
+/**
+ * Keep what the caller asked for of the path's last name `leaf`, which is
+ * `found` in the directory the walk stands on, with the attributes `st` when
+ * the walk has read them: the entry of a file that is neither a directory nor
+ * a link, a regular file, FIFO, socket or device node, whose descriptor
+ * rebuilds its path from the entry, as an O_PATH one that a bind names through
+ * /proc/self/fd does, and the attributes of the directory. A directory has its
+ * own path (`vfs_node_path`), and a link is followed past or names no file. A
+ * walk that never takes the big lock leaves an entry on a type that sets
+ * `ns_serialised` (`cached_end_ok`), and a file in a sticky directory that
+ * O_CREAT opens, which the open judges by that directory, to one that may. The
+ * entry comes from the heap and holds the directory, so the walk takes its
+ * holds first, but none for a `..`, which no path has after its last name. 0,
+ * WALK_AGAIN, or a negative errno, with `found` kept but when the walk is in
+ * WALK_DONE. May sleep.
+ */
+static int walk_keep_last(struct walk *w, void *found, const char *leaf, const struct vfs_stat *st)
+{
+    const struct walk_record *r = w->record;
+    struct vfs_mount *mnt = w->cur.mnt;
+    struct vfs_stat own;
+    int boot = mnt->type == &vfs_krffs_type && mount_base(mnt) == vfs_root_mount();
+    int entry = r && r->entry && !boot;
+    int rc = 0;
+
+    if (entry && !st) {
+        rc = walk_attrs(mnt, found, &own);
+        st = &own;
+    }
+    entry = entry && rc == 0 && !VFS_IS_DIR(st->mode) && (st->mode & VFS_S_IFMT) != VFS_S_IFLNK;
+    if (entry && w->cached) {
+        if ((w->flags & VFS_WALK_CREATE) && (w->dir_mode & 01000u)) {
+            return WALK_AGAIN;
+        }
+        entry = cached_end_ok(mnt, w->flags, 1);
+    }
+    if (rc != 0 || (!entry && !(r && r->dir))) {
+        return rc;
+    }
+    walk_dots_drop(w);
+    rc = walk_take_holds(w, found, !entry); /* the capture checks */
+    if (rc == 0 && entry) {
+        rc = vfs_name_capture_at(&w->cur, leaf, w->seen, r->entry);
+        rc = rc == -EAGAIN ? WALK_AGAIN : rc;
+    }
+    if (rc == 0 && r->dir) {
+        rc = vfs_getattr(mnt, w->cur.node, r->dir);
+    }
+    return rc;
+}
+
+static int proc_walk_dot(const struct vfs_ref *cur, const char *p);
+static int proc_walk_parent(struct vfs_ref *cur);
+static int proc_walk_rest(const struct vfs_ref *cur, const char *p, uint32_t len, void **node,
+                          const char **left, int real);
+
+/**
+ * Move the walk to `found`, which it keeps, on the mount it stands on, and
+ * across the mounts over it (`walk_cross`). The directory it leaves is kept for
+ * a `..` when `more` of the path comes and the walk has not the big lock, and
+ * let go of otherwise. A file bound over the last name is the bind's root, on
+ * another mount, which the entry recorded for the name does not name, so a
+ * crossing drops what was recorded, as Linux's `__follow_mount_rcu` replaces
+ * the mount and the dentry together (fs/namei.c:1544-1556). 0, or as
+ * `walk_cross` returns, with `found` let go of when the walk could not move.
+ */
+static int walk_down(struct walk *w, void *found, int more)
+{
+    struct vfs_mount *from = w->cur.mnt;
+    int rc;
+
+    if (!more || w->mode == WALK_BIG) {
+        walk_put(w, from, w->cur.node);
+    } else if (w->mode == WALK_KEEPS && vfs_enter(from) != 0) {
+        walk_put(w, from, found);
+        return WALK_AGAIN;
+    } else {
+        walk_dots_push(w);
+    }
+    w->cur.node = found;
+    rc = walk_cross(w);
+    if (rc == 0 && w->cur.mnt != from) {
+        walk_record_clear(w->record, 1);
+    }
+    return rc;
+}
+
+/** Whether the walk looks up the names of the tables of /sys or /dev it stands
+ * on by itself, one at a time and without the big lock (`lookup_name`): for a
+ * caller that takes a node of theirs (VFS_WALK_TABLES), until a name sends it
+ * to that lock (`walk_step`). */
+static int walk_tables(const struct walk *w)
+{
+    return w->mode != WALK_BIG && (w->flags & VFS_WALK_TABLES) && walk_by_table(w->cur.mnt);
+}
+
+static void synth_walk_mode(const void *node, struct vfs_stat *st);
+
+/**
+ * Go on from `found`, the node of the name `comp` that the walk looked up
+ * where it stands: through a symbolic link when more of the path comes after
+ * it, or at the end unless the walk has VFS_WALK_NOFOLLOW (`walk_follow`), and
+ * else to the node, once what the caller asked for of the last name is kept
+ * (`walk_keep_last`). 0, WALK_AGAIN, or a negative errno, with `found` let go
+ * of.
+ */
+static int walk_found(struct walk *w, const char *comp, void *found)
+{
+    const struct vfs_ops *ops = w->cur.mnt->type->ops;
+    const struct vfs_stat *known = NULL;
+    const char *rest = w->p;
+    struct vfs_stat st;
+    int rc = 0;
+
+    while (*rest == '/') {
+        rest++;
+    }
+    if (ops->readlink && ops->getattr) {
+        if (walk_tables(w)) {
+            synth_walk_mode(found, &st);
+        } else {
+            rc = walk_attrs(w->cur.mnt, found, &st);
+        }
+        known = &st;
+        if (rc == 0 && (st.mode & VFS_S_IFMT) == VFS_S_IFLNK &&
+            (*rest || !(w->flags & VFS_WALK_NOFOLLOW))) {
+            return walk_follow(w, found, &st, rest);
+        }
+    }
+    if (rc == 0 && !*rest) {
+        rc = walk_keep_last(w, found, comp, known);
+    }
+    if (rc != 0) {
+        walk_put(w, w->cur.mnt, found);
+        return rc;
+    }
+    return walk_down(w, found, *rest != '\0');
+}
+
+/**
+ * Enter the nameless mount that `comp` names from its parent's root directory,
+ * when the walk stands on one, and cross the mounts over its root, as /dev/shm
+ * is entered from /dev: without the big lock while it can (`cached_named`), and
+ * under it (`mount_named`) for one the walk may not judge or stand on so. 0;
+ * WALK_OTHER for a name of no such mount; -EAGAIN for one that the walk of a
+ * table cannot take by itself; WALK_AGAIN; or -EBUSY.
+ */
+static int walk_named(struct walk *w, const char *comp)
+{
+    struct vfs_ref next = {NULL, NULL};
+    struct vfs_mount *m;
+    int rc;
+
+    if (w->cur.node != w->cur.mnt->root) {
+        return WALK_OTHER;
+    }
+    if (w->mode != WALK_BIG) {
+        rc = cached_named(w->cur.mnt, comp, w->mode == WALK_KEEPS, &next);
+        if (rc == 0) {
+            return WALK_OTHER;
+        }
+        if (rc == WALK_NAMED) {
+            walk_name_add(&w->name, comp, (uint32_t)k_strlen(comp));
+            walk_dots_push(w);
+            w->cur = next;
+            return walk_cross(w);
+        }
+        rc = walk_tables(w) ? -EAGAIN : walk_big(w, NULL);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    m = mount_named(w->cur.mnt, w->cur.node, comp);
+    if (!m) {
+        return WALK_OTHER;
+    }
+    walk_name_add(&w->name, comp, (uint32_t)k_strlen(comp));
+    rc = walk_go(w, m, m->root);
+    return rc != 0 ? rc : walk_cross(w);
+}
+
+/**
+ * Take a `..` at the root of a mount that is not the walk's root and that the
+ * walk did not come to from above. At a mount over a directory the `..` runs
+ * again at that directory, in the parent mount, since the mount's root replaces
+ * it; the names above the directory are not among those the walk has read, so
+ * the walk goes under the big lock and asks the one sequence (`walk_whole`). A
+ * nameless mount is entered by name from its parent's root directory, so `..`
+ * at its root is that directory and is used up there: the walk crosses the
+ * mounts over it, as Linux's `handle_dots` steps into the parent through
+ * `handle_mounts` (fs/namei.c:2040-2056), but for a mount entered by more than
+ * one name, whose names before its last the parent's type takes from there
+ * (`nameless_up`). 0, WALK_AGAIN, or a negative errno.
+ */
+static int walk_up_mount(struct walk *w)
+{
+    struct vfs_mount *m = w->cur.mnt;
+    int rc, spliced;
+
+    if (m->covered) {
+        if (!w->big) {
+            return walk_whole(w);
+        }
+        w->p -= 2;
+        return walk_go(w, m->parent, m->covered);
+    }
+    rc = walk_big(w, NULL);
+    if (rc != 0) {
+        return rc;
+    }
+    spliced = nameless_up(m, &w->name, &w->p, &w->last, &w->links.linkpath, &w->links.target);
+    if (spliced < 0) {
+        return spliced;
+    }
+    rc = walk_go(w, m->parent, m->parent->root);
+    return rc != 0 || spliced ? rc : walk_cross(w);
+}
+
+/**
+ * Take a `..`, which the walk's rules may refuse (`walk_dotdot_ok`), with the
+ * walk gate's WALK_GATE_DOTDOT before it: stay at the walk's root, and at the
+ * root of a mount with no parent, the root mount or a mount namespace's copy
+ * of it, above which there is nothing, whatever root the walk has; go to the
+ * parent a directory of /proc keeps (`proc_walk_parent`); climb to the
+ * directory the walk came down from and cross the mounts over it, as Linux's
+ * `handle_dots` does (fs/namei.c:2040-2056); or leave a mount by its root
+ * (`walk_up_mount`). A kept directory is the parent only while neither the
+ * name the walk came down by nor a mount has changed since, which the walk's
+ * end checks with the rest of what it has read, as Linux checks the
+ * directory's sequence and `mount_lock` (fs/namei.c:1994). 0; WALK_AGAIN; a
+ * negative errno; or WALK_OTHER for a `..` the caller looks up as a name,
+ * which only a walk that asks the one sequence does, since the names above
+ * where a walk began are not among those it has read.
+ */
+static int walk_up(struct walk *w)
+{
+    struct vfs_ref root;
+    int rc = walk_event(w, NULL, WALK_GATE_DOTDOT);
+
+    if (rc != 0) {
+        return rc;
+    }
+    walk_root_of(w, &root);
+    if (!walk_seen_places_still(w->seen)) {
+        return WALK_AGAIN;
+    }
+    rc = walk_dotdot_ok(&w->rules, &w->cur, &root, !w->rules.scoped || walk_seen_still(w->seen));
+    if (rc != 0) {
+        return rc;
+    }
+    if ((w->cur.mnt == root.mnt && w->cur.node == root.node) ||
+        (!w->cur.mnt->parent && w->cur.node == w->cur.mnt->root)) {
+        return 0;
+    }
+    if (proc_walk_parent(&w->cur)) {
+        walk_name_add(&w->name, "..", 2);
+        return 0;
+    }
+    if (w->dots.n > 0) {
+        walk_name_add(&w->name, "..", 2);
+        walk_drop(w, &w->cur);
+        w->dots.n--;
+        w->cur = w->dots.up[w->dots.n];
+        return walk_cross(w);
+    }
+    if (w->cur.node == w->cur.mnt->root) {
+        return walk_up_mount(w);
+    }
+    return w->big ? WALK_OTHER : walk_whole(w);
+}
+
+static int synth_past_present(const struct vpath *vp);
+
+/** The error of a path that goes on past the file of /sys or /dev the walk
+ * stands on: -ENOTDIR, or -ENOENT for a file that is not there, since a name of
+ * /dev is looked up as a device's whether or not the device is there. Or
+ * WALK_AGAIN. Takes the big lock, under which devices come and go. */
+static int walk_past_file(struct walk *w)
+{
+    int rc = walk_big(w, NULL);
+
+    if (rc != 0) {
+        return rc;
+    }
+    return synth_past_present(vfs_synth_vpath(w->cur.mnt, w->cur.node)) ? -ENOTDIR : -ENOENT;
+}
+
+/**
+ * Take one name of the path, after the search check of the directory the walk
+ * stands on: `.`, `..` (`walk_up`), a nameless mount (`walk_named`), or a name
+ * the walk looks up and goes on from (`walk_found`). A last name that is not
+ * there ends a walk that may create it, with the name in `w->leaf`. A name of a
+ * table that the walk cannot take by itself is left to the type, which takes it
+ * with the rest of the path under the big lock (`walk_rest`). 0, WALK_ENDS,
+ * WALK_AGAIN, or a negative errno.
+ */
+static int walk_step(struct walk *w)
+{
+    char *comp = w->comp;
+    void *found;
+    int len, rc = walk_search(w);
+
+    if (rc != 0) {
+        return rc == -ENOTDIR && walk_tables(w) ? walk_past_file(w) : rc;
+    }
+    len = walk_component(&w->p, comp);
+    if (len < 0) {
+        return len;
+    }
+    if (comp[0] == '.' && comp[1] == '\0') {
+        return 0;
+    }
+    rc = comp[0] == '.' && comp[1] == '.' && comp[2] == '\0' ? walk_up(w) : walk_named(w, comp);
+    if (rc != WALK_OTHER && !(rc == -EAGAIN && walk_tables(w))) {
+        return rc;
+    }
+    rc = rc == WALK_OTHER ? walk_lookup(w, comp, &found) : rc;
+    if (rc == -EAGAIN && walk_tables(w)) {
+        w->p -= len;
+        return walk_big(w, NULL);
+    }
+    if (w->leaf && walk_creates(rc, w->flags, w->p)) {
+        k_memcpy(w->leaf, comp, (uint32_t)len + 1); /* VFS_NAME_MAX + 1 bytes */
+        w->missing = 1;
+        return WALK_ENDS;
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (w->name.buf) {
+        walk_name_add(&w->name, comp, (uint32_t)len);
+    }
+    return walk_found(w, comp, found);
+}
+
+static int walk_exe(struct walk *w, void *found);
+static int walk_object(struct walk *w, void *found);
+
+/**
+ * Judge the answer `*rc` a type that takes the rest of a path gave for the
+ * path that is left, with the node `found` held for 0, VFS_STEP and VFS_LINK:
+ * 1, with `found` put, when something the walk has read changed while the type
+ * slept, as it may in its page allocation, for the walk to start again; else 0,
+ * with `*rc` VFS_CLIMB, `*left` at what is left and `found` put when the walk
+ * gate's fault is armed for the caller at its mount's root (`walk_gate_fault`),
+ * which `walk_rest_back` then answers with -EIO.
+ */
+static int walk_rest_judge(const struct walk *w, int *rc, void *found, const char **left)
+{
+    int stale;
+
+    if (*rc < 0) {
+        return 0;
+    }
+    stale = !walk_seen_calm(w->seen);
+    if (!stale && (w->cur.node != w->cur.mnt->root || !walk_gate_fault())) {
+        return 0;
+    }
+    if (*rc == 0 || *rc == VFS_STEP || *rc == VFS_LINK) {
+        node_put(w->cur.mnt, found);
+    }
+    if (stale) {
+        return 1;
+    }
+    *rc = VFS_CLIMB;
+    *left = w->p;
+    return 0;
+}
+
+/**
+ * Go on at `left`, which a type that takes the rest of a path handed back
+ * with VFS_CLIMB or VFS_ROOT, from the root of its mount
+ * (`walk_to_mount_root`): 0, or -EIO when the walk was at that root already and
+ * the type used up nothing, a fault of the type that would hand the same back
+ * for ever.
+ */
+static int walk_rest_back(struct walk *w, const char *left)
+{
+    if (left == w->p && w->cur.node == w->cur.mnt->root) {
+        return -EIO;
+    }
+    w->p = left;
+    walk_to_mount_root(&w->cur);
+    return 0;
+}
+
+/**
+ * Follow the text link `found` that a type taking the rest of a path found in
+ * the part of it from `from` to where the path that is left begins. The walk
+ * goes on from where it handed that part over, so a relative target, which
+ * Linux reads from the link's directory, gets the part before the link's name
+ * in front of it, as a link made under /dev, /dev/char/13:64 to
+ * ../input/event0, needs. 0, WALK_AGAIN, or the errors of `walk_link_read` and
+ * `walk_spliced`.
+ */
+static int walk_rest_link(struct walk *w, void *found, const char *from)
+{
+    char dir[256];
+    const char *s = w->p;
+    char *linkpath;
+    uint32_t dlen, tl;
+    int rc;
+
+    while (s > from && s[-1] == '/') {
+        s--;
+    }
+    while (s > from && s[-1] != '/') {
+        s--;
+    }
+    dlen = (uint32_t)(s - from);
+    if (dlen >= sizeof(dir)) {
+        node_put(w->cur.mnt, found);
+        return -ENAMETOOLONG;
+    }
+    k_memcpy(dir, from, dlen);
+    rc = walk_link_read(w, found, w->p);
+    if (rc != 0 && rc != 1) {
+        return rc;
+    }
+    linkpath = w->links.linkpath;
+    if (rc == 0) {
+        tl = (uint32_t)k_strlen(linkpath);
+        if (dlen + tl + 1 > VFS_PATH_MAX) {
+            return -ENAMETOOLONG;
+        }
+        k_memmove(linkpath + dlen, linkpath, tl + 1);
+        k_memcpy(linkpath, dir, dlen);
+    }
+    return walk_spliced(w, rc);
+}
+
+/**
+ * Go on from the node `found` that a type taking the rest of a path gave with
+ * `how`, 0 or VFS_LINK, for the part of it from `from` to where the path that
+ * is left begins: to the object or the program of a link of /proc, through a
+ * link the walk follows, or to the node, where the walk ends
+ * (`walk_rest_kind`). 0, WALK_ENDS, WALK_AGAIN, or a negative errno, with
+ * `found` let go of.
+ */
+static int walk_rest_found(struct walk *w, const char *from, void *found, int how)
+{
+    struct vfs_mount *mnt = w->cur.mnt;
+    const struct vpath *vp = vfs_synth_vpath(mnt, found);
+    int kept = walk_sys_link_kept(vp, how, w->flags, w->p);
+    int kind = kept ? 0 : walk_rest_kind(vp, how, mnt, found, w->last != NULL, w->flags);
+    int program = kind == WALK_REST_LINK && vp->kind == VNODE_PROC_EXE;
+    int rc = walk_rest_follow_ok(&w->rules, mnt, vp, kind, w->flags, &w->links.count);
+
+    if (rc != 0) {
+        node_put(mnt, found);
+        return rc;
+    }
+    if (kind == WALK_REST_THROUGH || (kind == WALK_REST_LINK && !program)) {
+        return walk_rest_link(w, found, from);
+    }
+    walk_name_text(&w->name, from, w->p);
+    if (kind == WALK_REST_OBJECT) {
+        return walk_object(w, found);
+    }
+    if (program) {
+        rc = walk_exe(w, found);
+        return rc != 0 ? rc : WALK_ENDS;
+    }
+    ref_move_node(&w->cur, found);
+    return WALK_ENDS;
+}
+
+/**
+ * Hand what is left of the path to the type the walk stands on, which takes it
+ * in one call: all of it, or for a parent walk the part before the leaf, and
+ * when that part is empty the walk ends where it stands. On the type's
+ * VFS_CLIMB or VFS_ROOT the walk goes on at the mount's root directory with
+ * what the type left: a `..` that climbs, or the name of a nameless mount
+ * there. 0, WALK_ENDS, WALK_AGAIN, or a negative errno.
+ */
+static int walk_rest(struct walk *w)
+{
+    const char *from = w->p, *left = NULL;
+    uint32_t len = walk_rest_len(from, w->last);
+    struct vfs_mount *m;
+    void *found;
+    int rc;
+
+    if (len == 0) {
+        return WALK_ENDS;
+    }
+    rc = proc_walk_rest(&w->cur, from, len, &found, &left, w->real);
+    if (walk_rest_judge(w, &rc, found, &left)) {
+        return WALK_AGAIN;
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    if (rc == VFS_CLIMB || rc == VFS_ROOT) {
+        return walk_rest_back(w, left);
+    }
+    if (rc == VFS_STEP || rc == VFS_ENTER) {
+        walk_name_text(&w->name, from, left);
+        w->p = left;
+        if (rc == VFS_STEP) {
+            ref_move_node(&w->cur, found);
+            return 0;
+        }
+        m = found;
+        rc = walk_go(w, m, m->root);
+        return rc != 0 ? rc : walk_cross(w);
+    }
+    w->p = rc == VFS_LINK ? left : from + len;
+    return walk_rest_found(w, from, found, rc);
+}
+
+/** Whether the type the walk stands on takes what is left of the path in one
+ * call: not the name of a nameless mount or a `..` at its mount's root, nor a
+ * `.` or `..` in a directory of /proc, which the ordinary step takes. */
+static int walk_takes_rest(const struct walk *w)
+{
+    return w->cur.mnt->type->ops->lookup_rest && !walk_tables(w) && !named_in_rest(&w->cur, w->p) &&
+           !climbs(&w->cur, w->p) && !proc_walk_dot(&w->cur, w->p);
 }
 
 /** Whether every caller may search the directory `node` of `base`, a mount's
@@ -4005,690 +4147,355 @@ static int node_covered(const struct vfs_mount *mnt, const void *node)
     return m != NULL;
 }
 
+/** Whether a walk that reads may take plain steps where it stands
+ * (`walk_plain`): on a type whose attributes and names are read in the RCU
+ * section, with no armed gate, and not at a root that a nameless mount is
+ * entered from. */
+static __inline__ int walk_plain_here(const struct vfs_mount *mnt, const void *node)
+{
+    return mnt->type->ops->walk_attrs && !mnt->type->ops->lookup_name && current_proc &&
+           !walk_gate_set() && (node != mnt->root || !*(volatile const uint32_t *)&mnt->nameless);
+}
+
+/** Whether the walk may search the directory it stands on, with the attributes
+ * `st`, by what is in memory; 0 also when that does not say. */
+static __inline__ int walk_plain_search(const struct walk *w, struct vfs_mount *base,
+                                        const struct vfs_stat *st)
+{
+    return (!base->permission && search_by_all(base, w->cur.node, st)) ||
+           may_search_as(w->cur.mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, w->real, NULL) == 0;
+}
+
+/** Whether a plain step may go to a node with the attributes `st`: a directory,
+ * or for the path's `last` name anything but a link to follow, for which
+ * `follow` is set. */
+static __inline__ int walk_plain_to(const struct vfs_stat *st, int last, int follow)
+{
+    return last ? !follow || (st->mode & VFS_S_IFMT) != VFS_S_IFLNK : VFS_IS_DIR(st->mode);
+}
+
+/** The name p[0..len) of the path in the directory where the walk stands, on
+ * the mount `base`, for `walk_plain`: from the name cache, where it stands in
+ * the path, or by the type's `lookup_rcu`, which takes a copy. As
+ * `dcache_step_rcu` answers and notes it. */
+static __inline__ int walk_plain_name(struct walk *w, struct vfs_mount *base, const char *p,
+                                      size_t len, void **found)
+{
+    const struct vfs_ops *ops = base->type->ops;
+    uint32_t n = w->seen->n;
+    int rc;
+
+    if (!ops->lookup_rcu) {
+        return dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, found, w->seen);
+    }
+    k_memcpy(w->comp, p, len);
+    w->comp[len] = '\0';
+    rc = dcache_seen(w->seen, w->cur.node, w->comp)
+             ? ops->lookup_rcu(base, w->cur.node, w->comp, found)
+             : -EBUSY;
+    if (rc != 0 && rc != -ENOENT) {
+        w->seen->n = n;
+    }
+    return rc;
+}
+
+/** The plain step to `found`, with the attributes `st`, the path's last name
+ * p[0..len), of which the caller keeps something: as `walk_found` ends a
+ * path. */
+static int walk_plain_last(struct walk *w, void *found, const char *p, size_t len,
+                           const struct vfs_stat *st)
+{
+    int rc;
+
+    k_memcpy(w->comp, p, len);
+    w->comp[len] = '\0';
+    rc = walk_keep_last(w, found, w->comp, st);
+    if (rc != 0) {
+        walk_put(w, w->cur.mnt, found);
+        return rc;
+    }
+    return walk_down(w, found, 0);
+}
+
 /**
- * The plain steps of the cached walk `w` in CACHED_READS, which are nearly all
- * of a path's: from `p`, down through each directory whose name is in the
- * name cache and which more of the path comes after, on one mount. Returns
- * where the path goes on, for `resolve_cached` to take the next step, which is
- * the last name's or one with something to it: a link, `.` or `..`, a mount, a
- * name the cache lacks, a search permission that must be judged. Each step
- * reads and notes what `resolve_cached`'s does, `keep` as there. The name is
- * looked up where it stands in the path.
+ * The plain steps of a walk that reads, which are nearly all of a path's: down
+ * through directories whose names are in memory (`walk_plain_name`), on one
+ * mount, and to the last name. Each reads and notes what `walk_step` does. It
+ * stops before a step with something to it: a link, `.` or `..`, a name that is
+ * not in memory, a search that memory does not allow; and once it is on another
+ * mount. For a walk that has no rules and records no path (`w->plain`), with
+ * the path at the beginning of a name. 0 with the path there again, after its
+ * slashes or at its end; -ENOENT for a name known to be absent; or what
+ * `walk_keep_last` and `walk_down` return.
  */
-static const char *cached_run(struct cached_walk *w, const char *p, int use_real, int keep)
+static int walk_plain(struct walk *w)
 {
     struct vfs_mount *mnt = w->cur.mnt, *base = mount_base(mnt);
     const struct vfs_ops *ops = mnt->type->ops;
+    const struct walk_record *r = w->record;
+    int keeps = r && (r->entry || r->dir), follow = !(w->flags & VFS_WALK_NOFOLLOW);
+    int cached = !ops->lookup_rcu, rc;
     struct vfs_stat st;
     void *found;
 
-    if (!ops->walk_attrs || ops->lookup_rcu || walk_by_table(mnt) || base->permission ||
-        !current_proc || vfs_mount_gone(mnt) ||
-        (w->cur.node == mnt->root && *(volatile const uint32_t *)&mnt->nameless)) {
-        return p;
+    if (!walk_plain_here(mnt, w->cur.node)) {
+        return 0;
     }
     ops->walk_attrs(w->cur.node, &st);
-    for (;;) {
-        const char *rest;
-        size_t len;
+    do {
+        const char *p = w->p, *rest;
+        size_t len = k_part_len(p);
 
-        while (*p == '/') {
-            p++;
-        }
-        len = k_part_len(p);
         for (rest = p + len; *rest == '/'; rest++) {
         }
-        if (!*rest || len > VFS_NAME_MAX || w->dots.n == CACHED_DOTS ||
+        if ((w->last && p >= w->last) || len > VFS_NAME_MAX || w->dots.n == WALK_DOTS ||
             (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
-            (!search_by_all(base, w->cur.node, &st) &&
-             may_search_as(mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, use_real, NULL) != 0) ||
-            dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, &found, w->seen) != 0) {
-            return p;
+            !walk_plain_search(w, base, &st)) {
+            return 0;
         }
-        ops->walk_attrs(found, &st);
-        if (!VFS_IS_DIR(st.mode) || node_covered(mnt, found)) {
-            w->seen->n--;
-            return p;
-        }
-        w->hits++;
-        if (keep) {
-            w->dots.up[w->dots.n++] = w->cur;
-        }
-        w->cur.node = found;
-        p = rest;
-    }
-}
-
-/**
- * Resolve `path` without the big lock, from the names in memory and, where
- * the name cache lacks one, from its type's `lookup` (`cached_miss`), as
- * Linux first walks a path under RCU and goes on with references where that
- * cannot (`filename_lookup`, fs/namei.c:2651-2653). 0 with `out` held and its
- * mount entered, as the full walk returns it; -ENOENT for a name that is not
- * there, or the -errno of a lookup that failed, as a read of the disk may;
- * or WALK_FULL, with nothing held, for the full walk to take the path whole.
- *
- * The walk begins in an RCU read section and writes to nothing that another
- * walk reads: it takes no lock and holds no directory it comes through, and
- * at the end enters the last mount and holds the last node alone
- * (`cached_unlazy`), as Linux's `complete_walk` does (fs/namei.c:872). A step
- * that may sleep, a name the cache lacks, an ACL or a link to be read from
- * the disk or the entry of an open's name, makes it take its holds there and
- * go on with them.
- *
- * Each step must stand on a mount of a type `walk_cacheable` admits, find
- * its name by `cached_lookup`, a tmpfs's in the directory itself, and
- * pass the search check, which reads the directory's node alone
- * (`cached_search`, `walk_attrs`). A symbolic link it reads without the big
- * lock it follows (`cached_link`), from the root for an absolute target
- * and from the link's directory for a relative one, a directory a mount
- * covers it crosses (`cached_move`), a nameless mount it enters by its name
- * from its parent's root (`cached_named`), as the full walk does, and a
- * `..` it climbs to the directory it came down from (`cached_dotdot`), as
- * Linux's walk under RCU climbs to the parent, so that Wine's links of
- * `dosdevices`, `c:` to `../drive_c`, stay off the big lock. Anything else,
- * a `..` above where the walk began, any other link and a failed search
- * check among them, goes to the full walk, which gives the same answer for
- * every path this one finishes. The walk takes no namespace lock: it ends
- * only on a mount whose type needs none, which is the one `walk_unlock`
- * leaves, or for a caller that asks for none (`cached_end_ok`), and a path
- * that ends on a tmpfs for any other goes to the full walk.
- *
- * `seen` is what the caller began (`vfs_walk_begin`) before it took `start`,
- * the directory a relative path starts at. Each answer, a found node and an
- * error alike, stands only if nothing the walk has read has changed
- * since (`walk_seen_still`), as Linux's walk under RCU checks `mount_lock`
- * and the sequences it read before it leaves RCU (fs/namei.c
- * `try_to_unlazy` and `complete_walk` in 6.12): a mount anywhere, a change
- * of a name the walk came through, or a chroot or chdir of a thread that
- * shares the caller's root and working directory sends the path to the full
- * walk, and a change of any other name does not. With VFS_WALK_CREATE, this is
- * the positive lookup for O_CREAT. It uses the full walk for `..` so it can
- * reuse the same mount entry across components.
- */
-static int resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
-                          int flags, struct vfs_ref *out, struct vfs_name **entry)
-{
-    const char *p = path;
-    struct cached_walk w;
-    struct cached_record rec;
-    int use_real = (flags & VFS_WALK_REAL_IDS) != 0;
-    int keep = !(flags & VFS_WALK_CREATE);
-    int rc;
-
-    k_memset(&w.links, 0, sizeof(w.links));
-    w.dots.n = 0;
-    w.seen = seen;
-    w.hits = 0;
-    rec.entry = entry;
-    rec.mode = 0;
-    if (cached_begin(&w, start, &p) != 0) {
-        return WALK_FULL;
-    }
-    for (;;) {
-        char comp[VFS_NAME_MAX + 1];
-        const char *rest;
-        void *found;
-
-        if (w.mode == CACHED_READS) {
-            p = cached_run(&w, p, use_real, keep);
-        }
-        while (*p == '/') {
-            p++;
-        }
-        if (*p == '\0') {
-            break;
-        }
-        if (vfs_mount_gone(w.cur.mnt) || cached_search(&w, use_real, &rec.mode) != 0) {
-            goto full;
-        }
-        if (walk_component(&p, comp) < 0) {
-            goto full;
-        }
-        rc = cached_dots_step(&w, comp, keep);
-        if (rc == 0) {
-            continue;
-        }
-        if (rc > 0) {
-            goto full;
-        }
-        rc = cached_lookup(&w, comp, flags, &found);
-        if (rc < 0 && walk_seen_still(seen)) {
-            dcache_count_hits(w.hits);
-            cached_drop(&w, &w.cur);
-            cached_walk_end(&w);
+        w->dir_mode = st.mode;
+        rc = walk_plain_name(w, base, p, len, &found);
+        if (rc != 0) {
+            rc = rc == -ENOENT && !w->leaf ? rc : 0;
+            w->hits += rc != 0 && cached;
             return rc;
         }
-        if (rc != 0) {
-            goto full;
+        ops->walk_attrs(found, &st);
+        if (!walk_plain_to(&st, !*rest, follow)) {
+            w->seen->n--;
+            return 0;
         }
-        for (rest = p; *rest == '/'; rest++) {
+        w->hits += cached;
+        w->p = rest;
+        if (!*rest && keeps) {
+            return walk_plain_last(w, found, p, len, &st);
         }
-        rc = cached_found(&w, found, comp, rest, flags, &rec);
-        if (rc == WALK_LINK) {
-            rc = cached_link(&w, found, rest);
-            p = w.links.linkpath;
-            if (rc == 0) {
+        w->dots.up[w->dots.n++] = w->cur;
+        w->cur.node = found;
+        if (node_covered(mnt, found)) {
+            return walk_cross(w);
+        }
+    } while (*w->p != '\0');
+    return 0;
+}
+
+/** Walk from where the walk starts to the end of its path, by `walk_plain`
+ * where it can and by one step of `walk_rest` or `walk_step` at a time where
+ * not: 0, WALK_AGAIN, or a negative errno. Under the big lock each step begins
+ * only while nothing has changed in the sleeps of the last, and a type that
+ * takes the rest of a path is asked under it. */
+static int walk_path(struct walk *w)
+{
+    const struct vfs_mount *mnt;
+    int rc = 0;
+
+    while (rc == 0) {
+        if (w->mode == WALK_BIG) {
+            walk_small(w);
+            if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
+                return WALK_AGAIN;
+            }
+        }
+        while (*w->p == '/') {
+            w->p++;
+        }
+        rc = walk_xdev(&w->rules, w->cur.mnt);
+        if (rc != 0 || *w->p == '\0' || (w->last && w->p >= w->last)) {
+            return rc;
+        }
+        if (vfs_mount_gone(w->cur.mnt)) {
+            return -EIO;
+        }
+        if (w->plain && w->mode == WALK_READS) {
+            mnt = w->cur.mnt;
+            rc = walk_plain(w);
+            if (rc != 0 || *w->p == '\0' || (w->last && w->p >= w->last)) {
+                return rc;
+            }
+            if (w->cur.mnt != mnt || w->mode != WALK_READS) {
                 continue;
             }
         }
-        if (rc != 0) {
-            goto full;
+        if (w->cur.mnt->type->ops->lookup_rest && !walk_tables(w)) {
+            rc = walk_big(w, NULL);
         }
-        if (cached_move(&w, found, entry, keep && *rest) != 0) {
-            goto full;
-        }
+        rc = rc != 0 ? rc : walk_takes_rest(w) ? walk_rest(w) : walk_step(w);
     }
-    if (w.mode == CACHED_READS) {
-        w.dots.n = 0;
-    }
-    if (vfs_mount_gone(w.cur.mnt) || !cached_end_ok(w.cur.mnt, flags, entry != NULL) ||
-        cached_finish(&w) != 0) {
-        goto full;
-    }
-    dcache_count_hits(w.hits);
-    *out = w.cur;
-    cached_walk_end(&w);
-    return 0;
-
-full:
-    cached_drop(&w, &w.cur);
-    cached_walk_end(&w);
-    if (entry) {
-        vfs_name_put(*entry);
-        *entry = NULL;
-    }
-    return WALK_FULL;
-}
-
-/** Enter and hold the starting directory of a full walk, then take its
- * namespace lock. The walk gate's WALK_GATE_FULL comes between, so that a
- * thread stopped there holds no lock a mount by the test needs. */
-static int walk_begin(struct walk_rules *rules, struct vfs_ref *cur, struct vfs_ref root,
-                      const struct vfs_ref *start, const char *p, int locked)
-{
-    *cur = (p[0] == '/' || !start) ? root : *start;
-    if (p[0] == '/' && p[1] == '/' && !rules->scope) {
-        cur->mnt = walk_top();
-        cur->node = cur->mnt->root;
-    }
-    walk_xdev_begin(rules, cur->mnt);
-    if (vfs_enter(cur->mnt) != 0) {
-        return -EBUSY;
-    }
-    vfs_ref_hold(cur);
-    walk_gate(WALK_GATE_FULL);
-    walk_lock(cur->mnt, locked);
-    return 0;
-}
-
-static int proc_walk_dot(const struct vfs_ref *cur, const char *p);
-static int proc_walk_parent(struct vfs_ref *cur);
-static int proc_walk_rest(const struct vfs_ref *cur, const char *p, uint32_t len, void **node,
-                          const char **left, int real);
-
-/** Choose a held proc mount for a relative pathname copied from user space. */
-static const struct vfs_ref *walk_proc_start(const struct vfs_ref *start, const char **path,
-                                             struct vfs_ref *held)
-{
-    held->mnt = !start ? path_buf_mount(path, &held->node) : NULL;
-    if (!held->mnt) {
-        return start;
-    }
-    return held;
+    return rc == WALK_ENDS ? 0 : rc;
 }
 
 /**
- * Resolve one path, as `vfs_resolve` says; with WALK_UNMOUNT, for an unmount,
- * the walk may end on a mount whose device has gone, though it looks up no
- * name inside one, so that the unmount can release that mount.
- *
- * The loop takes one component at a time and handles five cases: `.`, `..`,
- * a mount whose type takes the rest of the path in one call, a nameless
- * mount entered by name from the root directory, and the ordinary lookup of
- * one name, after which a symbolic link is followed and a covering mount is
- * crossed.
- *
- * A type that takes the rest is handed the rest of the path; with
- * VFS_WALK_PARENT, the part before the leaf, and when that part is empty the
- * walk ends at the mount's root. On its VFS_CLIMB or VFS_ROOT the walk goes
- * on at the mount's root directory with what the type left: a `..` that
- * climbs, or the name of a nameless mount there. A `..` at that root is
- * never handed to the type; the ordinary step takes it, as at the root of
- * any other mount.
- *
- * On a type with symbolic links, a component that is one is followed when
- * more of the path comes after it, and at the last component unless the
- * caller passed VFS_WALK_NOFOLLOW, where fs.protected_symlinks may refuse it
- * (`may_follow_link`). Its target replaces the component, an
- * absolute target restarts at the root, and the walk goes on from the
- * directory the link was found in. A mount covers a directory, so a link is
- * never a covered node. /proc/<pid>/exe is followed to the program's file
- * itself (`walk_exe`) rather than by its text, and /proc/<pid>/fd/<n>, cwd
- * and root to the file or directory they refer to (`walk_object`): on the
- * type's VFS_LINK, when more of the path comes after the link, and for the
- * last component of a parent walk; cwd and root also at the last component
- * unless VFS_WALK_NOFOLLOW. A /proc/<pid>/fd/<n> at the last component stays
- * the link's node, which the system call layer opens and reports itself. The
- * walk goes on from the object as from a directory it looked up, though a
- * mount over it is not crossed, as Linux crosses none there.
- *
- * The target and the path it is joined to are in two path pages, taken at
- * the first link and given back on every return; a walk that meets no link
- * takes none.
- *
- * `..` at the root of a mount over a directory runs again at the covered
- * directory, in the parent mount, since the mount's root replaces that
- * directory. A nameless mount is entered by name from its parent's root
- * directory, as /dev/shm is from /dev's, so `..` at its root is that
- * directory and is used up there: run again, the synthetic type would climb
- * once more. The walk crosses the mounts over that directory, as Linux's
- * `handle_dots` steps into the parent through `handle_mounts`
- * (fs/namei.c:2040-2056), unless the mount is entered by more than one
- * name, whose names before its last the parent's type takes from there.
- *
- * The walk keeps the root it starts from, held (`walk_root_take`): `..`
- * stops there, and at the root of the root mount whatever the root, and an
- * absolute link's target starts there.
- *
- * Each attempt begins at a walk sequence read with no change under way
- * (`walk_check_begin`), and after each step that may sleep, a lookup, a
- * namespace lock, a link read or a type's lookup of the rest, and at the
- * end, the walk checks that nothing has changed what a path names since
- * (`walk_check_ok`): a mount, a rename or removal, a chroot or chdir, a
- * KRFFS relocation or a change of /dev or /sys. One that has lets go of
- * all the attempt holds and starts again from the start, the root read
- * again, as Linux's walk does when its sequences fail (fs/namei.c in 6.12);
- * the walk gate counts WALK_GATE_RESTART, and one that starts again too often
- * keeps the changes of names back (`vfs_seq_lost`). An error is an answer
- * too, and is checked so before it is returned: a missing name that a rename
- * came between is looked for again. The stamp of the attempt that finishes,
- * with a node or an error, is left with the thread (`vfs_stamp_set`) for the
- * call that consumes the answer, as a creation consumes a missing name.
- * While the walk sleeps, its root and where it stands are registered as the
- * thread's walk holders, which a KRFFS relocation moves and a removal finds
- * in use (`vfs_walk_holds`). A walk also sees a chroot of a thread that
- * shares the root at its next `..` or absolute link (`root_current`), and
- * starts over from the new root, so no walk mixes two.
- * A path that begins with two slashes, which the system call layer makes
- * for a name relative to a descriptor's directory outside the caller's
- * root, starts at the root of the root mount, and keeps the caller's root
- * for `..` and for links.
- *
- * The walk is bounded as Linux's is, by the links it follows: each one, a
- * jump through a link of /proc to its object or program among them, counts
- * toward VFS_LINK_MAX for the attempt, and the 41st is -ELOOP; a final link
- * left unfollowed counts none. No other bound is needed: every other step
- * uses up a component of the text, climbs from the root of a mount to the
- * directory it covers, which ends since a mount's parent was attached
- * before it, or moves to the root of a type that takes the rest of a path
- * on its VFS_CLIMB or VFS_ROOT, where the ordinary step uses the component
- * up. A hand-back at that root that uses up nothing would go round for
- * ever, and is -EIO, a fault of the type.
- *
- * VFS_WALK_LOCK holds one namespace lock at a time and returns with the
- * final mount locked when its type sets `ns_serialised`, so an open can
- * register its description before a relocation.
- *
- * With `record->real` not NULL the walk records the path it takes in it, as
- * `vfs_resolve_real` says. Each name is recorded when it is looked up or
- * entered, and a symbolic link found so is dropped again for its target,
- * whose components are recorded as the walk takes them. What a type that
- * takes the rest uses up is recorded as text: its links of /proc are objects
- * or names, not paths of files, so the record keeps the components that
- * named them, and a text link it follows goes on at the mount's root, as the
- * walk does.
+ * End the walk where it stands, with the walk gate's WALK_GATE_DONE first: the
+ * search check of a directory that is the answer of a parent walk or of one
+ * that ends at a missing name, the namespace lock VFS_WALK_LOCK asks for on a
+ * type that sets `ns_serialised`, or a walk for attributes
+ * (`attrs_ns_locked`), with WALK_GATE_NSLOCK before it, and the last check,
+ * with nothing after it that sleeps but the keep of a KRFFS answer, which is
+ * taken with it (`walk_keep_take`). 0 with the walk holding where it stands
+ * and, when it took it, the lock; WALK_AGAIN; or a negative errno. May sleep.
  */
-static int resolve_full(const struct vfs_ref *start, const char *path, int flags,
-                        struct vfs_ref *out, char *leaf, uint32_t leafcap,
-                        struct walk_record *record)
+static int walk_end(struct walk *w)
 {
-    struct walk_name name;
-    struct vfs_ref held_root;
-    const char *spelling = path;
-    const struct vfs_ref *given = start;
-    struct walk_rules rules;
-    struct walk_check wc;
-    struct vfs_ref cur = {NULL, NULL};
-    struct vfs_ref root;
-    struct vfs_ref taken = {NULL, NULL};
-    const char *p;
-    const char *leaf_comp = 0;
-    const char *last_comp;
-    int use_real = (flags & VFS_WALK_REAL_IDS) ? 1 : 0;
-    int links;
-    int kind;
-    int locked = (flags & VFS_WALK_LOCK) != 0;
-    int missing;
-    char *linkpath = 0;
-    char *target = 0;
-    uint32_t lost = 0;
-    int rc;
+    struct vfs_mount *mnt = w->cur.mnt;
+    int lock =
+        w->kept_big ? attrs_ns_locked(mnt) : (w->flags & VFS_WALK_LOCK) && mnt->type->ns_serialised;
+    int rc = walk_event(w, NULL, WALK_GATE_DONE);
 
-    walk_record_clear(record, 0);
-    if (!path || !out) {
-        return -EINVAL;
+    if (w->cached && !cached_end_ok(mnt, w->flags, w->record && w->record->entry)) {
+        return WALK_AGAIN;
     }
-    if (mounts[0]->state != VFS_ACTIVE) {
-        return -ENOENT;
+    if (rc == 0 && vfs_mount_gone(mnt) && !(w->flags & WALK_UNMOUNT)) {
+        return -EIO;
     }
-    walk_hold_add(&taken);
-    walk_hold_add(&cur);
-
-begin:
-    rc = walk_check_begin(&wc, given ? NULL : spelling);
+    if (rc == 0 && ((w->flags & VFS_WALK_PARENT) || w->missing)) {
+        rc = walk_search(w);
+    }
+    rc = rc == 0 ? walk_end_ok(&w->rules, mnt) : rc;
     if (rc != 0) {
-        goto out_bare;
+        return rc;
     }
-    path = spelling;
-    start = walk_proc_start(given, &path, &held_root);
-    start = walk_rules_init(&rules, record, flags, start);
-    leaf_comp = 0;
-    if (flags & VFS_WALK_PARENT) {
-        rc = walk_leaf(path, leaf, leafcap, &leaf_comp);
-        if (rc != 0) {
-            goto out_bare;
-        }
-    }
-    p = path;
-    last_comp = leaf_comp;
-    links = 0;
-    missing = 0;
-    walk_name_root(&name, record ? record->real : NULL);
-    walk_root_take(&taken);
-    root = taken;
-    walk_scope_begin(&rules, &root, &name, p);
-    if (held_root.mnt) {
-        walk_name_text(&name, spelling, path);
-    }
-    rc = walk_begin(&rules, &cur, root, start, p, locked);
-    if (rc != 0) {
-        cur.mnt = NULL;
-        goto out_bare;
-    }
-
-    for (;;) {
-        char comp[VFS_NAME_MAX + 1];
-        struct vfs_stat lst;
-        const struct vfs_stat *attrs = NULL;
-        uint32_t len;
-        void *found;
-        struct vfs_mount *m;
-
-        if (!walk_check_ok(&wc)) {
-            goto restart;
-        }
-        while (*p == '/') {
-            p++;
-        }
-        rc = walk_xdev(&rules, cur.mnt);
-        if (rc != 0) {
-            goto out_err;
-        }
-        if (*p == '\0' || (last_comp && p >= last_comp)) {
-            break;
-        }
-        if (vfs_mount_gone(cur.mnt)) {
-            rc = -EIO;
-            goto out_err;
-        }
-
-        if (cur.mnt->type->ops->lookup_rest && !named_in_rest(&cur, p) && !climbs(&cur, p) &&
-            !proc_walk_dot(&cur, p)) {
-            const char *from = p;
-            const char *left = 0;
-            const struct vpath *vp;
-            uint32_t rlen = walk_rest_len(p, last_comp);
-
-            if (rlen == 0) {
-                break;
-            }
-            rc = proc_walk_rest(&cur, p, rlen, &found, &left, use_real);
-            if (walk_rest_judge(&cur, &wc, &rc, found, &left, p)) {
-                goto restart;
-            }
-            if (rc == VFS_CLIMB || rc == VFS_ROOT) {
-                rc = walk_rest_back(&cur, &p, left);
-                if (rc != 0) {
-                    goto out_err;
-                }
-                continue;
-            }
-            if (rc == VFS_STEP || rc == VFS_ENTER) {
-                walk_name_text(&name, from, left);
-                p = left;
-                if (rc == VFS_STEP) {
-                    ref_move_node(&cur, found);
-                } else if ((rc = walk_enter(&cur, found, locked)) != 0) {
-                    goto out_err;
-                }
-                continue;
-            }
-            if (rc < 0) {
-                goto out_err;
-            }
-            p = rc == VFS_LINK ? left : p + rlen;
-            vp = vfs_synth_vpath(cur.mnt, found);
-            kind = walk_sys_link_kept(vp, rc, flags, p)
-                       ? 0
-                       : walk_rest_kind(vp, rc, cur.mnt, found, last_comp != 0, flags);
-            rc = walk_rest_follow_ok(&rules, cur.mnt, vp, kind, flags, &links);
-            if (rc != 0) {
-                node_put(cur.mnt, found);
-                goto out_err;
-            }
-            if (kind == WALK_REST_OBJECT) {
-                walk_name_text(&name, from, p);
-                rc = walk_object(&cur, found, p, &linkpath, &target, flags);
-            } else if (kind == WALK_REST_THROUGH || kind == WALK_REST_LINK) {
-                if (kind == WALK_REST_LINK && vp->kind == VNODE_PROC_EXE) {
-                    walk_name_text(&name, from, p);
-                    rc = walk_exe(&cur, found, locked, record ? record->entry : NULL, use_real);
-                    if (rc != 0) {
-                        goto out_err;
-                    }
-                    break;
-                }
-                rc = walk_rest_link(cur.mnt, found, from, p, &linkpath, &target, &links);
-            } else {
-                walk_name_text(&name, from, p);
-                ref_move_node(&cur, found);
-                break;
-            }
-            if (rc < 0) {
-                goto out_err;
-            }
-            if (rc == WALK_AT_OBJECT) {
-                continue;
-            }
-            kind = rc;
-            rc = walk_target(&rules, &name, linkpath, kind);
-            if (rc != 0) {
-                goto out_err;
-            }
-            p = linkpath;
-            if (last_comp) {
-                last_comp = walk_last_comp(linkpath);
-            }
-            if (kind == 1) {
-                if (walk_root_moved(&rules, &root, WALK_GATE_FOLLOW)) {
-                    goto restart;
-                }
-                rc = walk_move(&cur, root.mnt, root.node, locked);
-                if (rc != 0) {
-                    goto out_err;
-                }
-            }
-            continue;
-        }
-
-        rc = may_search(cur.mnt, cur.node, use_real, NULL);
-        if (rc != 0) {
-            goto out_err;
-        }
-
-        rc = walk_component(&p, comp);
-        if (rc < 0)
-            goto out_err;
-        len = (uint32_t)rc;
-        if (comp[0] == '.' && comp[1] == '\0') {
-            continue;
-        }
-        if (comp[0] == '.' && comp[1] == '.' && comp[2] == '\0') {
-            if (walk_root_moved(&rules, &root, WALK_GATE_DOTDOT)) {
-                goto restart;
-            }
-            rc = walk_dotdot_ok(&rules, &cur, &root, walk_check_ok(&wc));
-            if (rc != 0) {
-                goto out_err;
-            }
-            if (dotdot_stays(&cur, &root)) {
-                continue;
-            }
-            if (proc_walk_parent(&cur)) {
-                walk_name_add(&name, "..", 2);
-                continue;
-            }
-            if (cur.node == cur.mnt->root && cur.mnt->covered) {
-                p -= 2;
-                rc = walk_move(&cur, cur.mnt->parent, cur.mnt->covered, locked);
-                if (rc != 0) {
-                    goto out_err;
-                }
-                continue;
-            }
-            if (cur.node == cur.mnt->root) {
-                rc = nameless_up(cur.mnt, &name, &p, &last_comp, &linkpath, &target);
-                rc = rc >= 0 ? nameless_climb(&cur, rc, locked) : rc;
-                if (rc != 0) {
-                    goto out_err;
-                }
-                continue;
-            }
-        }
-
-        m = mount_named(cur.mnt, cur.node, comp);
-        if (m) {
-            walk_name_add(&name, comp, len);
-            rc = walk_enter(&cur, m, locked);
-            if (rc != 0) {
-                goto out_err;
-            }
-            continue;
-        }
-
-        rc = walk_lookup(&rules, mount_base(cur.mnt), cur.node, comp, &found);
-        walk_gate(WALK_GATE_LOOKUP);
-        if (!walk_check_ok(&wc)) {
-            if (rc == 0) {
-                node_put(cur.mnt, found);
-            }
-            goto restart;
-        }
-        if (walk_creates(rc, flags, p)) {
-            k_memcpy(leaf, comp, len + 1); /* VFS_NAME_MAX + 1 bytes */
-            missing = 1;
-            break;
-        }
-        if (rc != 0) {
-            goto out_err;
-        }
-        walk_name_add(&name, comp, len);
-        if (cur.mnt->type->ops->readlink && cur.mnt->type->ops->getattr) {
-            const char *rest = p;
-            int more;
-
-            while (*rest == '/') {
-                rest++;
-            }
-            more = *rest != '\0';
-            rc = cur.mnt->type->ops->getattr(mount_base(cur.mnt), found, &lst);
-            if (rc != 0) {
-                node_put(cur.mnt, found);
-                goto out_err;
-            }
-            attrs = &lst;
-            if ((lst.mode & 0170000u) == 0120000u && (more || !(flags & VFS_WALK_NOFOLLOW))) {
-                int absolute = walk_follow_ok(&rules, &cur, &lst, more, use_real);
-
-                if (absolute != 0) {
-                    node_put(cur.mnt, found);
-                    rc = absolute;
-                    goto out_err;
-                }
-                absolute = walk_link(cur.mnt, found, rest, &linkpath, &target, &links);
-
-                if (absolute < 0) {
-                    rc = absolute;
-                    goto out_err;
-                }
-                walk_name_add(&name, "..", 2);
-                rc = walk_target(&rules, &name, linkpath, absolute);
-                if (rc != 0) {
-                    goto out_err;
-                }
-                if (last_comp) {
-                    last_comp = walk_last_comp(linkpath);
-                }
-                p = linkpath;
-                if (absolute) {
-                    if (walk_root_moved(&rules, &root, WALK_GATE_FOLLOW)) {
-                        goto restart;
-                    }
-                    rc = walk_move(&cur, root.mnt, root.node, locked);
-                    if (rc != 0) {
-                        goto out_err;
-                    }
-                }
-                continue;
-            }
-        }
-        rc = walk_record_move(record, &cur, found, comp, p, attrs);
+    walk_dots_drop(w);
+    if (w->mode == WALK_READS && !lock) {
+        rc = walk_unlazy(w, NULL);
         if (rc == 0) {
-            rc = walk_record_cross(record, &cur, locked);
+            vfs_stamp_set(w->seen->seq, 1);
         }
+        return rc;
+    }
+    if (w->mode == WALK_KEEPS && !lock) { /* never on a KRFFS */
+        return walk_answer(w->seen) ? 0 : WALK_AGAIN;
+    }
+    if (lock) {
+        rc = walk_big(w, NULL);
         if (rc != 0) {
-            goto out_err;
+            return rc;
+        }
+        walk_gate(WALK_GATE_NSLOCK);
+        vfs_ns_lock(mnt);
+    }
+    rc = walk_keep_take(&w->cur, lock, w->seen);
+    if (rc != 0 && lock) {
+        vfs_ns_unlock(mnt);
+    }
+    return rc;
+}
+
+/**
+ * Begin the walk `w` of `path` and what it reads: under the big lock, to ask
+ * the one sequence, with `big` (`walk_seen_take`), else in an RCU read section
+ * with `w->seen` begun by the caller. The path starts at `*start`, or when that
+ * is NULL and `path` is a page that keeps a directory at that one, which goes
+ * into `*held`, with the path after the directory's own; a scoped walk's starts
+ * at its anchor. Finds the leaf of a parent walk. 0 with the start in `*start`,
+ * or an errno the call returns as it is. May sleep with `big`.
+ */
+static int walk_open(struct walk *w, const struct vfs_ref **start, const char *path, int big,
+                     struct vfs_ref *held)
+{
+    struct walk_record *r = w->record;
+    const char *from = path;
+    int rc = 0;
+
+    w->mode = big ? WALK_BIG : WALK_READS;
+    w->big = big;
+    w->missing = 0;
+    w->last = NULL;
+    w->dir_mode = 0;
+    w->hits = 0;
+    w->dots.n = 0;
+    w->links.linkpath = w->links.target = NULL;
+    w->links.count = 0;
+    w->cur.mnt = held->mnt = NULL;
+    w->cur.node = held->node = NULL;
+    if (big) {
+        bkl_enter();
+        walk_hold_add(&w->cur);
+        rc = walk_seen_take(w->seen, *start ? NULL : path);
+        if (rc == 0 && !*start) {
+            held->mnt = path_buf_mount(&path, &held->node);
+        }
+    } else {
+        rcu_read_lock();
+        if (!*start && !w->no_page) {
+            (void)path_buf_start(path, held, &path);
         }
     }
-
-    rc = walk_done(&rules, &cur, missing ? flags | VFS_WALK_PARENT : flags, &wc);
-    if (rc == WALK_FULL) {
-        goto restart;
+    *start = walk_rules_init(&w->rules, r, w->flags, held->mnt ? held : *start);
+    if (rc == 0 && (w->flags & VFS_WALK_PARENT)) {
+        rc = walk_leaf(path, w->leaf, w->leafcap, &w->last);
     }
+    w->p = path;
+    walk_name_root(&w->name, r ? r->real : NULL);
+    walk_scope_begin(&w->rules, &w->name, path);
+    if (held->mnt) {
+        walk_name_text(&w->name, from, path);
+    }
+    w->plain = !big && !w->rules.scope && !w->rules.replay && !w->name.buf;
+    return rc;
+}
+
+/** End the walk `w`: let go of what it keeps, of where it stands too unless
+ * `answered`, of its path pages, and of the read section or the big lock, which
+ * an answer leaves with a caller that asks for it (`kept_big`). May sleep when
+ * it holds what it keeps. */
+static void walk_close(struct walk *w, int answered)
+{
+    if (w->mode == WALK_READS) {
+        rcu_read_unlock();
+    }
+    walk_dots_drop(w);
+    if (!answered) {
+        walk_drop(w, &w->cur);
+    }
+    path_buf_put(w->links.linkpath);
+    path_buf_put(w->links.target);
+    if (w->mode == WALK_BIG) {
+        walk_hold_drop(&w->cur);
+        if (answered && w->kept_big) {
+            *w->kept_big = 1;
+        } else {
+            bkl_exit();
+        }
+    }
+    w->mode = WALK_DONE;
+}
+
+/**
+ * Walk `path` once from `start`, as `walk_open` takes both, with the walk's
+ * flags, record, leaf, `cached` and `seen` set by the caller. 0 with the answer
+ * in `w->cur`, held and its mount entered, and with `w->missing` for a missing
+ * name; a negative errno; or WALK_AGAIN with nothing held, when something the
+ * walk has read has changed or it could not go on. Each answer is checked and
+ * leaves its stamp with the thread (`walk_answer`). May sleep.
+ */
+static int walk_run(struct walk *w, const struct vfs_ref *start, const char *path, int big)
+{
+    struct vfs_ref held;
+    int rc = walk_open(w, &start, path, big, &held);
+
     if (rc != 0) {
-        goto out_err;
+        walk_close(w, 0);
+        return rc;
     }
-    path_buf_put(linkpath);
-    path_buf_put(target);
-    walk_name_end(&name);
-    *out = cur;
-    walk_hold_drop(&cur);
-    walk_hold_drop(&taken);
-    walk_root_drop(&taken);
-    return missing ? VFS_MISSING : 0;
-
-restart:
-    walk_record_clear(record, 1);
-    walk_release(&cur, locked);
-    cur.mnt = NULL;
-    walk_root_drop(&taken);
-    walk_goes_again(&lost);
-    goto begin;
-
-out_err:
-    if (!walk_answer(&wc)) {
-        goto restart;
+    rc = walk_start(w, start);
+    if (rc == 0) {
+        walk_xdev_begin(&w->rules, w->cur.mnt);
+        rc = walk_event(w, NULL, WALK_GATE_FULL);
     }
-    walk_record_clear(record, 1);
-    walk_release(&cur, locked);
-    cur.mnt = NULL;
-out_bare:
-    path_buf_put(linkpath);
-    path_buf_put(target);
-    walk_hold_drop(&cur);
-    walk_hold_drop(&taken);
-    walk_root_drop(&taken);
+    rc = rc != 0 ? rc : walk_path(w);
+    rc = rc != 0 ? rc : walk_end(w);
+    if (rc < 0 && !walk_answer(w->seen)) {
+        rc = WALK_AGAIN;
+    }
+    if (rc != WALK_AGAIN) {
+        dcache_count_hits(w->hits);
+    }
+    if (rc == 0) {
+        walk_name_end(&w->name);
+    } else {
+        walk_record_clear(w->record, 1);
+    }
+    walk_close(w, rc == 0);
     return rc;
 }
 
@@ -4701,38 +4508,112 @@ int vfs_walk_begin(struct walk_seen *seen)
 }
 
 /**
- * Resolve one path, as `vfs_resolve` says: from the name cache alone
- * without the big lock (`resolve_cached`) when the walk records nothing,
- * has no scope, replay or parent and makes nothing, unless VFS_WALK_FULL
- * says the caller has tried it already, and otherwise, or when that walk
- * cannot finish, by the full walk under the big lock
- * (`resolve_full`). A path page that keeps its directory as a node and a
- * prefix (`path_buf_start`) is walked from that pair by either.
+ * Resolve one path, as `vfs_resolve` says; with WALK_UNMOUNT, for an unmount,
+ * the walk may end on a mount whose device has gone, though it looks up no name
+ * inside one, so that the unmount can release that mount.
+ *
+ * The walk takes the path from its left, one name at a time (`walk_step`), and
+ * on a type that takes the rest of a path in one call, /proc's, /sys's and
+ * /dev's, as much as that call uses up (`walk_rest`). It is one walk for every
+ * caller and every type, as Linux's `link_path_walk` is, and goes on in the
+ * cheapest way each step allows (`struct walk`): as a reader under RCU that
+ * writes to nothing another walk reads; with holds, from a step that may sleep;
+ * and under the big lock for a step on a type that needs it, so that a path to
+ * /proc takes the lock for the part below /proc alone.
+ *
+ * On a type with symbolic links, a name that is one is followed when more of
+ * the path comes after it, and at the end unless the caller passed
+ * VFS_WALK_NOFOLLOW, where fs.protected_symlinks may refuse it
+ * (`may_follow_link`). Its target replaces the name, an absolute one starting
+ * at the root again and a relative one going on from the directory the link
+ * was found in. A mount covers a directory, so a link is never a covered node.
+ * /proc/PID/exe is followed to the program's file itself (`walk_exe`) rather
+ * than by its text, and /proc/PID/fd/N, cwd and root to the file or directory
+ * they refer to (`walk_object`): when more of the path comes after the link
+ * and for the last name of a parent walk, and cwd and root also at the end
+ * unless VFS_WALK_NOFOLLOW. A /proc/PID/fd/N at the end stays the link's node,
+ * which the system call layer opens and reports itself. The walk goes on from
+ * the object as from a directory it looked up, though a mount over it is not
+ * crossed, as Linux crosses none there.
+ *
+ * Each attempt reads the root anew and notes the count of whatever else it
+ * reads (`struct walk_seen`), and its answer, an error too, stands only while
+ * none of it has changed: a mount, a name it came through, a chroot or chdir, a
+ * KRFFS relocation or a change of /dev or /sys. The first attempt asks of its
+ * own path alone, so that no change elsewhere sends it round. When a change on
+ * its path did, or it must read what no count tells of, a `..` above its start
+ * or more than WALK_SEEN_NAMES names, or the caller's last stamp no longer held
+ * (`vfs_stamp_failed`), the next is made under the big lock, once no change is
+ * under way anywhere, and asks the one sequence, as Linux's walk goes again
+ * with references and then under `rename_lock`'s. The two take turns while each
+ * loses, which the walk gate counts as WALK_GATE_RESTART, and a walk that loses
+ * often keeps the changes of names back (`vfs_seq_lost`). The stamp of the
+ * attempt that finishes, with a node or an error, is left with the thread
+ * (`vfs_stamp_set`) for the call that consumes the answer, as a creation
+ * consumes a missing name.
+ *
+ * The walk is bounded as Linux's is, by the links it follows: each one, a jump
+ * through a link of /proc to its object or program among them, counts toward
+ * VFS_LINK_MAX for the attempt, and the 41st is -ELOOP; a final link left
+ * unfollowed counts none. No other bound is needed: every other step uses up a
+ * name of the text, climbs from the root of a mount to the directory it
+ * covers, which ends since a mount's parent was attached before it, or moves
+ * to the root of a type that takes the rest of a path, where the ordinary step
+ * uses the name up. A hand-back at that root that uses up nothing would go
+ * round for ever, and is -EIO, a fault of the type.
+ *
+ * With `record->real` not NULL the walk records the path it takes in it, as
+ * `vfs_resolve_real` says. Each name is recorded when it is looked up or
+ * entered, and a symbolic link found so is dropped again for its target, whose
+ * names are recorded as the walk takes them. What a type that takes the rest
+ * uses up is recorded as text: its links of /proc are objects or names, not
+ * paths of files, so the record keeps the names that named them, and a text
+ * link it follows goes on at the mount's root, as the walk does.
  */
 static int resolve_path(const struct vfs_ref *start, const char *path, int flags,
                         struct vfs_ref *out, char *leaf, uint32_t leafcap,
                         struct walk_record *record)
 {
-    struct vfs_ref held;
-    const char *rest = path;
     struct walk_seen seen;
-    int kept = start ? 0 : path_buf_start(path, &held, &rest);
-    int rc;
+    struct vfs_ref held;
+    const char *rest;
+    struct walk w;
+    uint32_t lost = 0;
+    int big, full, rc;
 
-    if (path && out && !record && kept >= 0 && vfs_root_mounted() &&
-        !(flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK)) &&
-        !(current_proc && current_proc->walk_replay) && vfs_walk_begin(&seen) &&
-        !path_buf_cwd_moved(path)) {
-        rc = resolve_cached(kept ? &held : start, &seen, kept ? rest : path, flags, out, NULL);
-        if (rc != WALK_FULL) {
-            vfs_stamp_set(seen.seq, 1);
-            return rc;
-        }
+    walk_record_clear(record, 0);
+    if (!path || !out) {
+        return -EINVAL;
     }
-    bkl_enter();
-    rc = resolve_full(start, path, flags, out, leaf, leafcap, record);
-    bkl_exit();
-    return rc;
+    if (!vfs_root_mounted()) {
+        return -ENOENT;
+    }
+    w.seen = &seen;
+    w.cwd = 0;
+    w.cached = 0;
+    w.no_page = 0;
+    w.kept_big = NULL;
+    w.flags = flags;
+    w.real = (flags & VFS_WALK_REAL_IDS) != 0;
+    w.leaf = leaf;
+    w.leafcap = leafcap;
+    w.record = record;
+    full = !start && path_buf_start(path, &held, &rest) < 0;
+    big = 0;
+    for (;;) {
+        big = full || big || !vfs_walk_begin(&seen) || path_buf_cwd_moved(path);
+        rc = walk_run(&w, start, path, big);
+        if (rc != WALK_AGAIN) {
+            break;
+        }
+        walk_goes_again(&lost);
+        full |= seen.full;
+        big = !big;
+    }
+    if (rc == 0) {
+        *out = w.cur;
+    }
+    return rc == 0 && w.missing ? VFS_MISSING : rc;
 }
 
 int vfs_cwd_take(char *text, struct vfs_ref *start)
@@ -4743,7 +4624,7 @@ int vfs_cwd_take(char *text, struct vfs_ref *start)
     int rc;
 
     k_memcpy(text, cwd, k_strlen(cwd) + 1);
-    rc = fs->cwd_mnt ? cached_take(fs->cwd_mnt, fs->cwd_node, start) : WALK_FULL;
+    rc = fs->cwd_mnt ? cached_take(fs->cwd_mnt, fs->cwd_node, start) : WALK_AGAIN;
     spin_unlock_irqrestore(&fs->lock, flags);
     if (rc != 0) {
         start->mnt = NULL;
@@ -4793,27 +4674,68 @@ void vfs_cached_release(struct vfs_ref *ref)
     }
 }
 
-int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
-                       int flags, struct vfs_ref *out, struct vfs_name **entry)
+/** One attempt at `path`, as `vfs_resolve_cached` says and with its arguments,
+ * by the walk `w`, whose `seen`, `cached` and `kept_big` the caller has set. A
+ * text too long to go on with after a link is a miss, since it may have
+ * slashes and dots that the canonical path has not. */
+static __inline__ int resolve_once(struct walk *w, const struct vfs_ref *start, const char *path,
+                                   int flags, struct vfs_ref *out, struct vfs_name **entry)
 {
+    struct walk_record record;
     struct vfs_ref held;
     const char *rest;
     int rc;
 
-    if (entry) {
-        *entry = NULL;
-    }
     if (!path || !vfs_root_mounted() || path_buf_start(path, &held, &rest) != 0 ||
         (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK | VFS_WALK_CREATE |
                    VFS_WALK_TABLES)) ||
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
-    rc = resolve_cached(start, seen, path, flags, out, entry);
-    if (rc != WALK_FULL) {
-        vfs_stamp_set(seen->seq, 1);
+    record.real = NULL;
+    record.entry = entry;
+    record.scope = NULL;
+    record.dir = NULL;
+    w->flags = flags;
+    w->cwd = !start && path[0] != '/';
+    w->no_page = 1;
+    w->real = (flags & VFS_WALK_REAL_IDS) != 0;
+    w->leaf = NULL;
+    w->leafcap = 0;
+    w->record = &record;
+    rc = walk_run(w, start, path, 0);
+    if (rc == 0) {
+        *out = w->cur;
     }
-    return rc == WALK_FULL ? VFS_CACHED_MISS : rc;
+    return rc == WALK_AGAIN || rc == -ENAMETOOLONG ? VFS_CACHED_MISS : rc;
+}
+
+int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                       int flags, struct vfs_ref *out, struct vfs_name **entry)
+{
+    struct walk w;
+
+    if (entry) {
+        *entry = NULL;
+    }
+    w.seen = seen;
+    w.cached = 1;
+    w.kept_big = NULL;
+    return resolve_once(&w, start, path, flags, out, entry);
+}
+
+int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                      int flags, struct vfs_ref *out, int *big)
+{
+    struct walk w;
+
+    *big = 0;
+    w.seen = seen;
+    w.cached = 0;
+    w.kept_big = big;
+    return resolve_once(&w, start, path,
+                        (flags & (VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS)) | VFS_WALK_TABLES, out,
+                        NULL);
 }
 
 int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct vfs_ref *out,
@@ -4823,15 +4745,15 @@ int vfs_resolve(const struct vfs_ref *start, const char *path, int flags, struct
 }
 
 /* `cwd_take`'s answer for a working directory with no pair, which must
- * differ from WALK_FULL's. */
+ * differ from WALK_AGAIN's. */
 #define CWD_NO_PAIR 2
 
-/** One attempt of `vfs_resolve_cwd` checked by `wc`: hold the pair in
- * `ref`, with the namespace lock of a serialised type, and make the last
+/** One attempt of `vfs_resolve_cwd`, whose reads `seen` checks: hold the pair
+ * in `ref`, with the namespace lock of a serialised type, and make the last
  * check with the keep of a KRFFS answer (`walk_keep_take`). 0, CWD_NO_PAIR
- * when the pair is NULL, WALK_FULL when the pair or the sequence moved,
+ * when the pair is NULL, WALK_AGAIN when the pair or the sequence moved,
  * which lets go of all it took, or an error. */
-static int cwd_take(int flags, struct vfs_ref *ref, const struct walk_check *wc)
+static int cwd_take(int flags, struct vfs_ref *ref, struct walk_seen *seen)
 {
     struct fs_struct *fs = current_proc->fs;
     int rc;
@@ -4844,11 +4766,11 @@ static int cwd_take(int flags, struct vfs_ref *ref, const struct walk_check *wc)
         return rc;
     }
     walk_lock(ref->mnt, 1);
-    rc = WALK_FULL;
+    rc = WALK_AGAIN;
     if (ref->mnt == fs->cwd_mnt) {
         ref->node = fs->cwd_node;
         vfs_ref_hold(ref);
-        rc = walk_keep_take(ref, 1, wc);
+        rc = walk_keep_take(ref, 1, seen);
         if (rc == 0) {
             if (!(flags & VFS_WALK_LOCK)) {
                 vfs_walk_unlock(ref->mnt);
@@ -4866,16 +4788,16 @@ static int cwd_take(int flags, struct vfs_ref *ref, const struct walk_check *wc)
 
 int vfs_resolve_cwd(int flags, struct vfs_ref *ref)
 {
-    struct walk_check wc;
+    struct walk_seen seen;
     int rc;
 
     do {
-        rc = walk_check_begin(&wc, NULL);
+        rc = walk_seen_take(&seen, NULL);
         if (rc != 0) {
             return rc;
         }
-        rc = cwd_take(flags, ref, &wc);
-    } while (rc == WALK_FULL);
+        rc = cwd_take(flags, ref, &seen);
+    } while (rc == WALK_AGAIN);
     return rc == CWD_NO_PAIR ? 1 : rc;
 }
 
@@ -5869,9 +5791,9 @@ static uint32_t guard_node(struct vfs_mount *mnt, void *node)
 }
 
 /** The immutable and append-only flags of the entry `name` of `dir`, whose
- * names the caller's lock keeps; 0 for no such entry. On a type the cached walk
- * reads, the name's node is read where that walk would find it, under RCU and
- * with no hold taken. */
+ * names the caller's lock keeps; 0 for no such entry. On a type a walk reads
+ * without the big lock, the name's node is read where that walk would find it,
+ * under RCU and with no hold taken. */
 static uint32_t guard_entry(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct vfs_mount *base = mount_base(mnt);
@@ -6104,6 +6026,19 @@ static void name_end(struct vfs_mount *mnt, const void *dir, const char *name)
     }
 }
 
+/** The kind of a change of a name on `mnt` that is `kind` where the names have
+ * counts (`name_begin`): on another type also WALK_OTHERS, which a walk asks of
+ * such a name (`walk_lookup_big`), and on the KRFFS root WALK_PLACES, since a
+ * walk without the big lock crosses that root by its names (`cached_hop`). */
+static int names_kind(struct vfs_mount *mnt, int kind)
+{
+    const struct vfs_mount *base = mount_base(mnt);
+
+    return base->type == &vfs_krffs_type ? WALK_PLACES
+           : walk_cacheable(base)        ? kind
+                                         : kind | WALK_OTHERS;
+}
+
 /**
  * Begin the same change for every other walk, with the walk sequence: before
  * the type's call, `first`, and after it on a mount that sets
@@ -6122,14 +6057,14 @@ static void name_end(struct vfs_mount *mnt, const void *dir, const char *name)
 static void names_begin(struct vfs_mount *mnt, int first, int kind)
 {
     if (!mount_base(mnt)->names_after_call == !!first) {
-        vfs_seq_begin_as(mount_base(mnt)->type == &vfs_krffs_type ? WALK_PLACES : kind);
+        vfs_seq_begin_as(names_kind(mnt, kind));
     }
 }
 
 /** End the change `names_begin` began. May sleep (`vfs_seq_end`). */
 static void names_end(struct vfs_mount *mnt, int kind)
 {
-    vfs_seq_end_as(mount_base(mnt)->type == &vfs_krffs_type ? WALK_PLACES : kind);
+    vfs_seq_end_as(names_kind(mnt, kind));
 }
 
 /** Give the name cache what a call has left of the name `name` in `dir` when
@@ -7542,9 +7477,9 @@ static void synth_root_drop(struct synth_node *n)
 }
 
 /** The `put` of the synthetic types: one reference fewer, and the record
- * freed with the last: a grace period later on a type the cached walk stands
- * on, since a walk may still read it. It takes the big lock, unless the caller
- * holds it, for a mount's root alone. */
+ * freed with the last: a grace period later on a type a walk stands on without
+ * the big lock, since one may still read it. It takes that lock, unless the
+ * caller holds it, for a mount's root alone. */
 static void synth_put(struct vfs_mount *mnt, void *node)
 {
     struct synth_node *n = node;
@@ -8201,10 +8136,10 @@ static int synth_names_stand(const struct vpath *dir)
     }
 }
 
-/** Whether the cached walk may have a node of class `vp`: a directory, a
- * file or a link of /sys, or a device or a directory of /dev. The links of
- * /dev to a process's descriptors, the terminals and what root made there are
- * the full walk's. */
+/** Whether a walk without the big lock may have a node of class `vp`: a
+ * directory, a file or a link of /sys, or a device or a directory of /dev. The
+ * links of /dev to a process's descriptors, the terminals and what root made
+ * there are looked up under it. */
 static int synth_walk_kind(const struct vpath *vp)
 {
     return vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE || vp->kind == VNODE_SYS_LINK ||
@@ -8213,8 +8148,8 @@ static int synth_walk_kind(const struct vpath *vp)
 
 /** Keep in the node `n` the text of the link of /sys it is, for the walks that
  * follow it, which stands while no table changes, as the node's name does.
- * Without memory, or for a device that is not there, the link is left to the
- * full walk. */
+ * Without memory, or for a device that is not there, the link is read
+ * under the big lock. */
 static void synth_target(struct synth_node *n)
 {
     char *text = n->vp.kind == VNODE_SYS_LINK ? path_buf_get() : NULL;
@@ -8278,8 +8213,8 @@ static int synth_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, u
     return (int)len;
 }
 
-/** What the cached walk asks of the node `node` of sysfs or devtmpfs: whether
- * it is a directory or a link the walk follows, by its class alone. */
+/** What a walk by the tables asks of the node `node` of sysfs or devtmpfs:
+ * whether it is a directory or a link the walk follows, by its class alone. */
 static void synth_walk_mode(const void *node, struct vfs_stat *st)
 {
     const struct vpath *vp = &((const struct synth_node *)node)->vp;
@@ -8467,131 +8402,123 @@ static int synth_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t
     return procfs_readlink_exe(pid, buf, (int)cap);
 }
 
-/** Move the walk at `cur` to the root of the mount of `to`, an object that a
- * link of /proc gave held, and give the object back: 0, or -EBUSY with `cur`
- * as it was (`walk_move`). The mount's count keeps it until the walk has
- * entered it. */
-static int walk_to_mount(struct vfs_ref *cur, struct vfs_ref *to, int locked)
+/** Move the walk to the root of the mount of `to`, an object that a link of
+ * /proc gave held, and give the object back: 0, or -EBUSY with the walk where
+ * it was (`walk_go`). The mount's count keeps it until the walk has entered
+ * it. */
+static int walk_to_mount(struct walk *w, struct vfs_ref *to)
 {
     struct vfs_mount *mnt = to->mnt;
     int rc;
 
     vfs_ref_put(to);
-    rc = walk_move(cur, mnt, mnt->root, locked);
+    rc = walk_go(w, mnt, mnt->root);
     mount_put_reap(mnt);
     return rc;
 }
 
-/** Move the walk at `cur` to the node of `to`, an object on the same mount
- * that a link of /proc gave held: the walk takes its hold over, and the
- * mount's count, which the walk's entry makes needless, is given back. */
-static void walk_take_node(struct vfs_ref *cur, struct vfs_ref *to)
+/** Move the walk to the node of `to`, an object on the mount it stands on that
+ * a link of /proc gave held: the walk takes its hold over, and the mount's
+ * count, which the walk's entry makes needless, is given back. */
+static void walk_take_node(struct walk *w, struct vfs_ref *to)
 {
-    ref_move_node(cur, to->node);
+    ref_move_node(&w->cur, to->node);
     mount_put_reap(to->mnt);
 }
 
 /**
- * Go on from the file the /proc/<pid>/exe link `found`, on `cur`'s mount,
- * reaches: the program the process runs, which its address space keeps
- * (`mm_exe_open`), wherever a rename or a relocation has put the file and
- * whether a path reaches it still, as Linux's link reaches the file and not a
- * path. `found` is put. The walk first moves to the root of the file's mount,
- * taking that mount's lock for a locked walk, and reads the file again there,
- * since the wait for the lock may let the file move or the process run another
- * program. The node comes held, and the walk takes that hold over. 0, or
- * -ENOENT for a process with no program, -EACCES for a caller that may not read
- * its memory (`procfs_exe_file`), or -EBUSY.
+ * Go on from the file the /proc/<pid>/exe link `found`, where the walk
+ * stands, reaches: the program the process runs, which its address space
+ * keeps (`mm_exe_open`), wherever a rename or a relocation has put the file
+ * and whether a path reaches it still, as Linux's link reaches the file and
+ * not a path. `found` is put. The walk first moves to the root of the file's
+ * mount and reads the file again there, since letting go of where it stood may
+ * sleep and let the file move or the process run another program. The node
+ * comes held, and the walk takes that hold over. 0, or -ENOENT for a process
+ * with no program, -EACCES for a caller that may not read its memory
+ * (`procfs_exe_file`), or -EBUSY.
  */
-static int walk_exe(struct vfs_ref *cur, void *found, int locked, struct vfs_name **entry,
-                    int use_real)
+static int walk_exe(struct walk *w, void *found)
 {
     struct vpath vp = ((struct synth_node *)found)->vp;
+    int named = w->record && w->record->entry;
+    struct vfs_name *name = NULL;
     struct vfs_ref exe;
     int rc, pid;
 
-    node_put(cur->mnt, found);
+    node_put(w->cur.mnt, found);
     for (;;) {
         pid = procfs_resolve_id(&vp);
 
-        rc = pid < 0 ? -ENOENT : procfs_exe_file(pid, &exe, use_real);
-        if (rc != 0 || exe.mnt == cur->mnt) {
+        rc = pid < 0 ? -ENOENT : procfs_exe_file(pid, &exe, named ? &name : NULL, w->real);
+        if (rc != 0 || exe.mnt == w->cur.mnt) {
             break;
         }
-        rc = walk_to_mount(cur, &exe, locked);
+        vfs_name_put(name);
+        name = NULL;
+        rc = walk_to_mount(w, &exe);
         if (rc != 0) {
             return rc;
         }
     }
     if (rc == 0) {
-        if (entry) {
-            *entry = procfs_exe_entry(pid, use_real);
+        if (named) {
+            *w->record->entry = name;
         }
-        walk_take_node(cur, &exe);
+        walk_take_node(w, &exe);
     }
     return rc;
 }
 
 /**
- * Go on from the object the link `found` of /proc, on `cur`'s mount, refers
- * to (`synth_object_link`), as Linux's walk goes to it and does not read its
- * text: the file or directory a descriptor is open on, or a process's working
- * directory or root (`procfs_link_target`), wherever a rename has put it and
- * whether a path reaches it still. `found` is put. The walk moves to a node
- * as `walk_exe` moves to a program's file: to the root of the node's mount
- * first, taking that mount's lock for a locked walk, and reads the object
- * again there, since the wait may let it move or the descriptor close. A
- * directory of /dev, /proc or /sys, and a working directory with no node, has
- * only a path from the root, which is put in front of `rest`, the part of the
- * path after the link, in `*linkpath`, as an absolute link's target is, with
- * the walk's pages taken at its first link (`walk_pages`). The caller counts
- * the jump against VFS_LINK_MAX, as Linux counts a magic link's (fs/namei.c
- * `pick_link` in 6.12). WALK_AT_OBJECT at the node; 1 with the path in
- * `*linkpath`; or a negative errno: -ENOMEM, -ENAMETOOLONG, -EBUSY, or
- * `procfs_link_target`'s.
+ * Go on from the object the link `found` of /proc, where the walk stands,
+ * refers to (`synth_object_link`), as Linux's walk goes to it and does not
+ * read its text: the file or directory a descriptor is open on, or a process's
+ * working directory or root (`procfs_link_target`), wherever a rename has put
+ * it and whether a path reaches it still. `found` is put. The walk moves to a
+ * node as `walk_exe` moves to a program's file: to the root of the node's mount
+ * first, and reads the object again there. A directory of /dev, /proc or /sys,
+ * and a working directory with no node, has only a path from the root, which is
+ * put in front of the path that is left, as an absolute link's target is
+ * (`walk_spliced`), with the walk's pages taken at its first link
+ * (`walk_pages`). The caller counts the jump against VFS_LINK_MAX, as Linux
+ * counts a magic link's (fs/namei.c `pick_link` in 6.12). 0, WALK_AGAIN, or a
+ * negative errno: -ENOMEM, -ENAMETOOLONG, -EBUSY, or `procfs_link_target`'s.
  */
-static int walk_object(struct vfs_ref *cur, void *found, const char *rest, char **linkpath,
-                       char **target, int flags)
+static int walk_object(struct walk *w, void *found)
 {
     struct vpath vp = ((struct synth_node *)found)->vp;
+    struct walk_links *lk = &w->links;
+    const char *rest = w->p;
     struct vfs_ref to;
     int rc;
-    int locked = (flags & VFS_WALK_LOCK) != 0;
-    int use_real = (flags & VFS_WALK_REAL_IDS) != 0;
 
-    node_put(cur->mnt, found);
-    if (walk_pages(linkpath, target) != 0) {
+    node_put(w->cur.mnt, found);
+    if (walk_pages(&lk->linkpath, &lk->target) != 0) {
         return -ENOMEM;
     }
     for (;;) {
-        rc = procfs_link_target(&vp, &to, *target, VFS_PATH_MAX, use_real);
-        if (rc < 0 || !to.mnt || to.mnt == cur->mnt) {
+        rc = procfs_link_target(&vp, &to, lk->target, VFS_PATH_MAX, w->real);
+        if (rc < 0 || !to.mnt || to.mnt == w->cur.mnt) {
             break;
         }
-        rc =
-            rc > 0 ? walk_move(cur, to.mnt, to.mnt->root, locked) : walk_to_mount(cur, &to, locked);
+        rc = rc > 0 ? walk_go(w, to.mnt, to.mnt->root) : walk_to_mount(w, &to);
         if (rc != 0) {
             return rc;
         }
     }
     if (rc > 0) {
-        if (to.mnt && cur->node != cur->mnt->root) {
-            struct vfs_ref base;
-
-            base.mnt = cur->mnt;
-            base.node = base.mnt->root;
-            vfs_ref_hold(&base);
-            ref_move_node(cur, base.node);
+        if (to.mnt) {
+            walk_to_mount_root(&w->cur);
         }
         while (*rest == '/') {
             rest++;
         }
-        rc = walk_splice(*linkpath, *target, rc, rest);
-        return rc < 0 ? rc : to.mnt ? 0 : 1;
+        rc = walk_splice(lk->linkpath, lk->target, rc, rest);
+        return rc < 0 ? rc : walk_spliced(w, !to.mnt);
     }
     if (rc == 0) {
-        walk_take_node(cur, &to);
-        rc = WALK_AT_OBJECT;
+        walk_take_node(w, &to);
     }
     return rc;
 }
@@ -9115,9 +9042,9 @@ static int root_installed;
 
 /**
  * The root's record is read from its own word and not from the table, since a
- * caller without the big lock, the cached walk and getdents64 among them, may
- * run while a mount grows the array and frees the old one (`mount_new_slot`)
- * or a new root takes entry zero (`vfs_root_over_image`).
+ * caller without the big lock, a walk and getdents64 among them, may run while
+ * a mount grows the array and frees the old one (`mount_new_slot`) or a new
+ * root takes entry zero (`vfs_root_over_image`).
  */
 int vfs_root_mounted(void)
 {
@@ -9687,7 +9614,7 @@ static int fd_walk_end(struct vfs_ref *object, int flags, struct vfs_ref *ref, s
     walk_lock(object->mnt, locked);
     object->node = fd_kept_node(fw->kept, object->mnt, object->node);
     if (flags & VFS_WALK_COVER) {
-        rc = walk_cross(object, locked);
+        rc = ref_cross(object, locked);
     }
     if (rc == 0 && (flags & VFS_WALK_MOUNT) && !vfs_mount_seen(object->mnt) &&
         !((flags & VFS_WALK_TREE) && vfs_mount_detached(object->mnt))) {
@@ -10540,8 +10467,8 @@ static int walk_keeps_needed(const struct vfs_mount *mnt)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
 
-    return current_proc && !proc_is_kthread(current_proc) &&
-           ((base == mounts[0] && base->type == &vfs_krffs_type) || mnt->type->ops->pin);
+    return ((base == mounts[0] && base->type == &vfs_krffs_type) || mnt->type->ops->pin) &&
+           current_proc && !proc_is_kthread(current_proc);
 }
 
 /**
@@ -10561,7 +10488,7 @@ static int walk_keep_spare(void)
 }
 
 /**
- * Make the last check `wc` of a walk of the calling thread, whose answer is
+ * Make the last check of `seen`, a walk of the calling thread whose answer is
  * `ref`, and keep that answer for the rest of the call (`struct walk_keep`)
  * in the thread's spare (`walk_keep_spare`). Nothing between the check and
  * the hold sleeps: a node the check finds in place cannot be removed, and
@@ -10569,16 +10496,16 @@ static int walk_keep_spare(void)
  * removal has to count the walk's own registration of it. A pin of mounted
  * KRFFS is taken under the namespace lock of `ref->mnt`, which `locked`
  * says the walk holds and which this takes otherwise, with the check made
- * under it. 0, WALK_FULL when the check fails, or -ENOMEM.
+ * under it. 0, WALK_AGAIN when the check fails, or -ENOMEM.
  */
-static int walk_keep_take(const struct vfs_ref *ref, int locked, const struct walk_check *wc)
+static int walk_keep_take(const struct vfs_ref *ref, int locked, struct walk_seen *seen)
 {
     struct walk_keep *k = current_proc ? current_proc->walk_spare : NULL;
     int lock;
     int rc;
 
     if (!ref->mnt || !walk_keeps_needed(ref->mnt) || ref->node == ref->mnt->root) {
-        return walk_answer(wc) ? 0 : WALK_FULL;
+        return walk_answer(seen) ? 0 : WALK_AGAIN;
     }
     if (!k) {
         return -ENOMEM;
@@ -10587,7 +10514,7 @@ static int walk_keep_take(const struct vfs_ref *ref, int locked, const struct wa
     if (lock) {
         vfs_ns_lock(ref->mnt);
     }
-    rc = walk_answer(wc) ? hold_take(&k->hold, ref) : WALK_FULL;
+    rc = walk_answer(seen) ? hold_take(&k->hold, ref) : WALK_AGAIN;
     if (lock) {
         vfs_ns_unlock(ref->mnt);
     }

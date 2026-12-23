@@ -110,7 +110,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     process_t *self = current_proc;
     uint32_t tpid = self->tracer;
     process_t *tracer = get_process_ref(tpid);
-    int gone = tracer == NULL || tracer->tg->live == 0 || tracer->state == PROC_UNUSED;
+    int gone = proc_pid_gone(tracer) || tracer->tg->live == 0;
     struct k_siginfo chld;
     uint32_t irq, flags;
     int sig, big = 0;
@@ -766,36 +766,44 @@ static int ptrace_take(process_t *t, int seize, uint32_t opts)
  * caller's permitted set lacks (`proc_cred_covers`), as Linux's
  * `__ptrace_may_access` and `cap_ptrace_access_check` require when the caller
  * lacks CAP_SYS_PTRACE: a root thread that gave up its capabilities may not
- * trace one that has them. Such a caller may not attach to a thread inside
- * execve either, which sets the ids of its new image according to the tracer
- * the thread has (`exec_ids` in syscall_proc.c); Linux makes the attach wait
- * for the exec instead. No caller may attach to a thread of its own process, a
- * thread with no address space, or a thread already traced or ended. ATTACH
- * sends the thread SIGSTOP; SEIZE takes the options in `opts` and stops
- * nothing. The thread is found alive and untraced, and becomes the caller's,
- * in one hold of the list lock and the signal state's, since it may end
- * meanwhile without the big lock. 0, -EPERM, or -EINVAL for an option SEIZE
- * does not have.
+ * trace one that has them. No caller may attach to a thread of its own
+ * process, a thread with no address space, or a thread already traced or
+ * ended. ATTACH sends the thread SIGSTOP; SEIZE takes the options in `opts` and
+ * stops nothing.
+ *
+ * An exec sets the ids of its new image according to the tracer its thread has
+ * (`exec_ids` in syscall_proc.c), so the attach waits for one in `t`'s process
+ * to end, as Linux's does (`cred_guard_mutex`), and then judges what `t` runs.
+ * The thread is found alive and untraced, and becomes the caller's, in one hold
+ * of the list lock and the signal state's, since it may end meanwhile without
+ * the big lock. 0, -EPERM, -EINVAL for an option SEIZE does not have, or
+ * -EINTR for a signal in the wait, after which the call starts again.
  */
 static int ptrace_attach(process_t *t, int seize, unsigned long opts)
 {
+    struct mutex *guard = &t->tg->cred_guard_mutex;
     struct k_siginfo info;
+    int rc;
 
-    if (t->tg == current_proc->tg || t->mm == NULL || (t->ptrace & PT_TRACED)) {
+    if (t->tg == current_proc->tg) {
         return -EPERM;
     }
-    if (!group_privileged(current_proc->tg, NULL) && t->exec_ws != NULL) {
-        return -EPERM;
+    if (mutex_lock_interruptible(guard) != 0) {
+        current_proc->restart_kind = RESTART_NOINTR;
+        return -EINTR;
     }
-    if (!group_privileged(current_proc->tg, NULL) &&
-        (!proc_cred_covers(t, 0) || !proc_dumpable(t))) {
-        return -EPERM;
+    if (t->mm == NULL || (t->ptrace & PT_TRACED) ||
+        (!group_privileged(current_proc->tg, NULL) &&
+         (!proc_cred_covers(t, 0) || !proc_dumpable(t)))) {
+        rc = -EPERM;
+    } else if (seize && (opts & ~(unsigned long)PTRACE_O_MASK)) {
+        rc = -EINVAL;
+    } else {
+        rc = ptrace_take(t, seize, seize ? (uint32_t)opts : 0);
     }
-    if (seize && (opts & ~(unsigned long)PTRACE_O_MASK)) {
-        return -EINVAL;
-    }
-    if (ptrace_take(t, seize, seize ? (uint32_t)opts : 0) != 0) {
-        return -EPERM;
+    mutex_unlock(guard);
+    if (rc != 0) {
+        return rc;
     }
     if (!seize) {
         k_memset(&info, 0, sizeof(info));

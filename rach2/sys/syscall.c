@@ -36,6 +36,7 @@
 #include "lib/kirq.h"
 #include "lib/ksignal.h"
 #include "lib/rcu.h"
+#include "lib/refcount.h"
 #include "timer.h"
 #include "vdso.h"
 #include "fs/fd.h"
@@ -660,7 +661,8 @@ struct kclock {
  */
 static int32_t clock_resolve(int32_t clk, struct kclock *out)
 {
-    uint32_t id;
+    process_t *p;
+    uint32_t id, mark;
 
     out->proc = current_proc;
     out->held = NULL;
@@ -703,13 +705,21 @@ static int32_t clock_resolve(int32_t clk, struct kclock *out)
     if (id == 0) {
         return 0;
     }
-    out->proc = out->held = get_process_ref(id);
-    if (!out->proc || (out->thread && out->proc->tg != current_proc->tg) ||
-        (!out->thread && out->proc->pid != out->proc->tgid)) {
-        proc_ref_put(out->held);
-        return -EINVAL;
+    /* An execve gives a process's id to another thread in one move of the
+     * index, so whom the id names is read between two moves. */
+    rcu_read_lock();
+    do {
+        mark = pid_walk_begin();
+        p = get_process_now(id);
+        if (p != NULL && (out->thread ? p->tg != current_proc->tg : p->pid != p->tgid)) {
+            p = NULL;
+        }
+    } while (pid_walk_again(mark) || (p != NULL && !ref_get_live(&p->refs)));
+    rcu_read_unlock();
+    if (p != NULL) {
+        out->proc = out->held = p;
     }
-    return 0;
+    return out->held != NULL ? 0 : -EINVAL;
 }
 
 /** Let go of the process of the clock `c`, which `clock_resolve` found. */
@@ -843,7 +853,7 @@ int32_t clock_cpu_sample(const struct tgroup *tg, uint32_t id, uint64_t serial, 
 
     rcu_read_lock();
     p = get_process(id);
-    found = p && p->tg == tg && (thread ? p->serial == serial : p == tg->leader);
+    found = p && p->tg == tg && (!thread || p->serial == serial);
     if (found && thread) {
         user = p->utime;
         sys = p->stime;

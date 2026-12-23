@@ -103,9 +103,9 @@ int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **nod
 
 /**
  * `dcache_lookup_rcu` of the `len` bytes at `name`, one part of a path and
- * neither `.` nor `..`, on a type that keeps its names here: 0 with the node,
- * or an error, for which `s` is left as it was, but for a chain that is being
- * changed.
+ * neither `.` nor `..`, on a type that keeps its names here: 0 with the node;
+ * -ENOENT for a name kept as absent; or another error, for which `s` is left as
+ * it was, but for a chain that is being changed.
  */
 int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len, void **node,
                     struct walk_seen *s);
@@ -139,9 +139,9 @@ void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const cha
 void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name);
 
 /** Note in `s` the name `name` in the directory `dir`, before the walk reads
- * what it names, for a type whose names the cache does not keep: 1, or 0 with
- * a change of it under way or no room in `s`, for the walk to go to the
- * lock. */
+ * what it names, when the walk asks of its own path (WALK_ASK_PATH): 1, or 0
+ * with a change of it under way or no room in `s`, for the walk to go
+ * again. */
 int dcache_seen(struct walk_seen *s, const void *dir, const char *name);
 
 /** Whether no name noted in `s` has changed since. */
