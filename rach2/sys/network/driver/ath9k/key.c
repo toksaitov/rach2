@@ -17,7 +17,6 @@
 
 #include "ath9k.h"
 #include "../../../lib/kerrno.h"
-#include "../../../lib/kirq.h"
 #include "../../../lib/kstring.h"
 
 /* An entry's MIC half, 64 above it (ath's key.c). */
@@ -223,7 +222,8 @@ static int make_copy(struct ath9k_key *k, const uint8_t peer[6], const struct wl
     return 0;
 }
 
-/** Clear entry `slot`, which no frame names, and forget its copy. */
+/** Clear entry `slot`, which no frame names, and forget its copy. The
+ * card's lock is held. */
 static void clear_entry(struct ath9k *ah, int slot)
 {
     struct ath9k_key *k = &ah->keys.entry[slot];
@@ -248,9 +248,13 @@ static void clear_entry(struct ath9k *ah, int slot)
  */
 static void forget(struct ath9k *ah, int slot)
 {
+    uint32_t flags;
+
     if (ah->bus.started && ath9k_tx_flush_key(ah, slot) != 0)
         (void)ath9k_reset(ah, ATH9K_RESET_TX_HANG);
+    flags = spin_lock_irqsave(&ah->lock);
     clear_entry(ah, slot);
+    spin_unlock_irqrestore(&ah->lock, flags);
 }
 
 /**
@@ -258,11 +262,13 @@ static void forget(struct ath9k *ah, int slot)
  * key at the entry of its index, replacing the key there; a pairwise key
  * of index 0 at a free entry. Returns 0 and *slot; -EOPNOTSUPP for another
  * cipher, an integrity key or a pairwise key of another index, which stay
- * in software; -ENOSPC when the cache is full.
+ * in software; -ENOSPC when the cache is full. The worker alone installs,
+ * so an entry `forget` cleared stays free until it is taken here.
  */
 int ath9k_key_set(struct ath9k *ah, const uint8_t peer[6], const struct wlan_key *key, int *slot)
 {
     struct ath9k_key copy;
+    uint32_t flags;
     int idx;
 
     if (make_copy(&copy, peer, key) != 0)
@@ -273,17 +279,22 @@ int ath9k_key_set(struct ath9k *ah, const uint8_t peer[6], const struct wlan_key
         idx = (int)key->index;
         if (ah->keys.entry[idx].used != ATH9K_KEY_FREE)
             forget(ah, idx);
+        flags = spin_lock_irqsave(&ah->lock);
     } else {
         if (key->index != 0)
             return -EOPNOTSUPP;
+        flags = spin_lock_irqsave(&ah->lock);
         idx = reserve(ah, copy.type);
-        if (idx < 0)
+        if (idx < 0) {
+            spin_unlock_irqrestore(&ah->lock, flags);
             return -ENOSPC;
+        }
     }
     ah->keys.entry[idx] = copy;
     if (copy.type == AR_KEYTABLE_TYPE_TKIP)
         ah->keys.entry[idx + MIC_OFFSET].used = ATH9K_KEY_MIC;
     write_entry(ah, (unsigned)idx, &copy);
+    spin_unlock_irqrestore(&ah->lock, flags);
     *slot = idx;
     return 0;
 }
@@ -307,18 +318,18 @@ void ath9k_key_clear(struct ath9k *ah, int slot, const uint8_t peer[6], const st
     unsigned i;
     int named;
 
-    if (slot < 0 || slot >= AR_KEY_CACHE_SIZE || ah->keys.entry[slot].used != ATH9K_KEY_USED)
+    if (slot < 0 || slot >= AR_KEY_CACHE_SIZE || (key && make_copy(&copy, peer, key) != 0))
         return;
+    flags = spin_lock_irqsave(&ah->lock);
+    if (ah->keys.entry[slot].used != ATH9K_KEY_USED)
+        goto out;
     if (key) {
-        if (make_copy(&copy, peer, key) != 0)
-            return;
         a = (const uint8_t *)&copy;
         b = (const uint8_t *)&ah->keys.entry[slot];
         for (i = 0; i < sizeof(copy); i++)
             if (a[i] != b[i])
-                return;
+                goto out;
     }
-    flags = kirq_save();
     ah->keys.freed = (unsigned)slot;
     named = ah->bus.started && ath9k_tx_names_key(ah, slot);
     if (named) {
@@ -328,7 +339,8 @@ void ath9k_key_clear(struct ath9k *ah, int slot, const uint8_t peer[6], const st
     } else {
         clear_entry(ah, slot);
     }
-    kirq_restore(flags);
+out:
+    spin_unlock_irqrestore(&ah->lock, flags);
 }
 
 void ath9k_key_reap(struct ath9k *ah)
@@ -344,13 +356,16 @@ void ath9k_key_reap(struct ath9k *ah)
  * Clear all 128 entries, as ath9k's ath9k_cmn_init_crypto does, then
  * write each key the copy holds, so that a reset that lost the cache
  * leaves the station's keys where its frames name them. The drain before
- * a reset or a start left no frame, so no dying entry stays.
+ * a reset or a start left no frame, so no dying entry stays. The chip's
+ * interrupts are off, so nothing else writes the cache meanwhile.
  */
 void ath9k_key_restore(struct ath9k *ah)
 {
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
     unsigned i;
 
     ath9k_key_reap(ah);
+    spin_unlock_irqrestore(&ah->lock, flags);
     for (i = 0; i < AR_KEY_CACHE_SIZE; i++)
         reset_entry(ah, i, 0);
     for (i = 0; i < AR_KEY_CACHE_SIZE; i++)

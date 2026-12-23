@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/net_beside_none.c
  */
 #include "network/ip/icmp.h"
 #include "network/ip/ip.h"
@@ -26,7 +27,6 @@ extern int printf(const char *format, ...);
 
 static process_t proc;
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
-struct net_mib net_mib;
 volatile uint64_t kernel_ticks;
 
 /** The tick count as the kernel reads it whole: the model's `kernel_ticks`. */

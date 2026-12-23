@@ -85,7 +85,7 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
  * `opt` that is not this machine's or an interface that disagrees, and
  * -ENODEV for an interface of `opt` that does not exist. A
  * payload past UDP_PAYLOAD_MAX, or UDP6_PAYLOAD_MAX over IPv6, is
- * -EMSGSIZE. Takes `net_lock` itself.
+ * -EMSGSIZE. Enters a bracket itself (`net_enter`).
  */
 int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, uint8_t *dgram,
            uint16_t plen, const struct net_txopt *opt);
@@ -111,7 +111,7 @@ void udp_unbind(struct socket *sock);
  * `ifindex`, after verifying its mandatory checksum, with the datagram's
  * destination, hop limit and class kept for the receive's ancillary data.
  * Returns -1 for no binding, zero for delivery or a malformed message.
- * The caller holds net_lock. */
+ * The caller is in a bracket. */
 int udp6_rx(int ifindex, const uint8_t *ip6h, const uint8_t *data, uint16_t len);
 
 #endif /* _UDP_H_ */

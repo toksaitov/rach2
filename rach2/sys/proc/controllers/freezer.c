@@ -186,10 +186,9 @@ static void park_count(int parked)
 }
 
 /**
- * The park of a thread in a frozen group, as Linux's do_freezer_trap: wait
- * for the thaw or a SIGKILL, with the thread counted frozen meanwhile.
- * Returns 1 when it waited. With the big lock held, at the thread's
- * return to user mode.
+ * The park of a thread in a frozen group, as Linux's do_freezer_trap: wait for
+ * the thaw or a SIGKILL, with the thread counted frozen meanwhile. Returns 1
+ * when it waited. At the thread's return to user mode, with no lock held.
  */
 int freezer_park(void)
 {

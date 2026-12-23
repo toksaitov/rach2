@@ -114,7 +114,7 @@ struct tap;
 
 /*
  * A backend that takes the frames the interface sends in place of its
- * reader, as /dev/vhost-net does. Both calls are made under the big lock.
+ * reader, as /dev/vhost-net does.
  */
 struct tap_backend {
     /* Take the frame of `len` bytes, as a read of the descriptor would give
@@ -122,7 +122,10 @@ struct tap_backend {
      * ring until `tap_backend_drain`. Called with the ring's lock held and
      * interrupts off; it does not sleep. */
     int (*rx)(struct tap_backend *b, const uint8_t *frame, uint16_t len);
-    /* The interface's descriptor closed; the backend has been let go. */
+    /* The interface's descriptor closed, or its network namespace ended; the
+     * backend has been let go. Under the big lock, which it does not give
+     * up: a sleep would let the backend's own close and the descriptor's
+     * run before the interface has gone. */
     void (*gone)(struct tap_backend *b);
 };
 
@@ -156,7 +159,8 @@ void tap_backend_drain(struct tap *t);
  * than the packet information, the header or a TAP's Ethernet header, for
  * a header Linux's virtio_net_hdr_to_skb refuses or one of UDP
  * segmentation, counted as an error, or for a TUN's datagram of no IP
- * version with IFF_NO_PI, counted as dropped.
+ * version with IFF_NO_PI, counted as dropped; -EBADFD once the interface's
+ * namespace has ended.
  */
 int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len);
 

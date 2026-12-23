@@ -276,9 +276,8 @@ void tss_set_double_fault_dir(uint32_t dir)
 static int segvs; /* SIGSEGVs the fault handler forced since a row began */
 
 /** Count a SIGSEGV; the process is not touched. */
-void signal_force(process_t *target, int signo, const struct k_siginfo *info)
+void signal_force(int signo, const struct k_siginfo *info)
 {
-    (void)target;
     (void)info;
     segvs += signo == SIGSEGV;
 }

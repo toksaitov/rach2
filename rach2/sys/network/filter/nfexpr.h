@@ -49,7 +49,7 @@ unsigned nft_program_nat(const struct nft_program *p);
 void nft_program_dump(const struct nft_program *p, struct genl_msg *msg, unsigned type,
                       const uint8_t *wire);
 
-/** Run one rule under net_lock. A jump also supplies a chain name. */
+/** Run one rule inside a bracket. A jump also supplies a chain name. */
 int nft_program_run(struct nft_program *p, struct nft_set *sets, struct net_pkt *pkt,
                     unsigned family, int point, const char **jump);
 

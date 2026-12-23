@@ -242,6 +242,8 @@ static int raw_refused(const struct raw_binding *b, const struct sock_dgram *met
 static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint8_t *data,
                       uint32_t len, const uint8_t *nh, uint32_t nh_len)
 {
+    int kept, first;
+
     if (raw_refused(b, meta, data, len, nh, nh_len)) {
         return;
     }
@@ -266,13 +268,17 @@ static void raw_queue(struct raw_binding *b, struct sock_dgram *meta, const uint
             len = keep;
         }
     }
+    spin_lock(&b->sock->rx_lock);
     meta->info.drops = b->sock->drops;
-    if (!sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, meta, data, len)) {
-        b->sock->drops++;
-        if (!b->reported) {
-            b->reported = 1;
-            klog(KLOG_WARN, "raw", "rx: the queue is full, dropping datagrams");
-        }
+    kept = sock_dgq_put(&b->sock->rq, b->sock->rcvbuf, meta, data, len) != NULL;
+    b->sock->drops += !kept;
+    first = !kept && !b->reported;
+    b->reported |= !kept;
+    spin_unlock(&b->sock->rx_lock);
+    if (first) {
+        klog(KLOG_WARN, "raw", "rx: the queue is full, dropping datagrams");
+    }
+    if (!kept) {
         return;
     }
     wq_wake(&b->sock->waiters, WQ_DATA);
@@ -328,9 +334,10 @@ void raw_icmp_error(net_addr_t local, const struct sock_dgram *quote, const uint
     }
 }
 
-/** `ip_rx` runs with interrupts off, so the list and the queues are touched
- * without taking `net_lock`. Only the sockets of the datagram's network
- * namespace, `ip_ns`, take it. An ICMP datagram socket takes only the echo
+/** `ip_rx` is in a bracket, so no socket joins the list or leaves it, and each
+ * queue has its socket's `rx_lock`, since another processor may deliver to the
+ * same socket. Only the sockets of the datagram's network namespace, `ip_ns`,
+ * take it. An ICMP datagram socket takes only the echo
  * replies that carry its identifier and whose ICMP checksum holds, without
  * the IP header, as Linux's icmp_rcv drops a message with a bad checksum
  * before a ping socket sees it; a raw socket takes the datagram whatever

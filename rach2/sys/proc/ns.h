@@ -368,6 +368,10 @@ uint32_t pidns_number(const process_t *p, const struct pidns *ns);
  * first PID namespace. */
 uint32_t pid_named(uint32_t pid);
 
+/** `pid_named` for a caller that holds the list lock, under which the id
+ * still names what it found: a group's signal, a move into a group. */
+uint32_t pid_named_locked(uint32_t pid);
+
 /** The process or thread the current process names `pid`, or NULL for none
  * it can see. No `pid` names the idle process, so 0 gives NULL. The caller
  * holds the list lock or is in a read section of RCU, and the record stays

@@ -104,7 +104,7 @@ static void late_run(struct work *work)
         start = arch_cycles();
         bkl_timer_work(t);
         bkl_exit();
-        (void)bkl_tick_charge(t->row, start);
+        (void)bkl_tick_charge_held(t->row, start);
         arch_irq_enable();
     }
 }
@@ -136,9 +136,9 @@ void bkl_timer_event(struct hrtimer *timer)
     t->tries = 0;
     bkl_timer_work(t);
     bkl_exit();
-    (void)bkl_tick_charge(t->row, start);
+    (void)bkl_tick_charge_held(t->row, start);
     if (nested) {
-        (void)bkl_tick_charge(BKL_TICK_NESTED, start);
+        (void)bkl_tick_charge_held(BKL_TICK_NESTED, start);
     }
 }
 

@@ -557,9 +557,8 @@ static int sent_signo;
 static struct k_siginfo sent_info;
 
 /** Record the signal. */
-void signal_force(process_t *target, int signo, const struct k_siginfo *info)
+void signal_force(int signo, const struct k_siginfo *info)
 {
-    (void)target;
     sent_signo = signo;
     sent_info = *info;
 }

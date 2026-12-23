@@ -5,7 +5,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/net_beside_none.c
  *
  * When the search for a next hop fails, the address unreachable about a
  * datagram this machine sent goes from its own address to itself round the
@@ -24,9 +24,6 @@
 extern int printf(const char *fmt, ...);
 
 #include "../../rach2/sys/network/ip6/ip6.c"
-
-int ip_rx_ifindex;
-int ip_rx_to_host;
 
 static int failures;
 

@@ -39,7 +39,7 @@
  * Redirects are counted and ignored.
  *
  * Everything here runs with interrupts off: from the receive path, from
- * the timer, or under net_lock in a system call. The random
+ * the timer, or in a bracket (net.h) in a system call. The random
  * delays, nonces and identifiers come from SHA-256 over a key drawn from
  * krandom at boot, since krandom may not be drawn from in an interrupt.
  */
@@ -279,7 +279,7 @@ void nd6_if_remove(struct netdev *nd);
 
 /** Have the timer of neighbour discovery run by the tick whose low half is
  * `tick`, within 2^31 of now, for a deadline that was set; one that has passed
- * is the next tick's. The caller holds `net_lock`. */
+ * is the next tick's. The caller is in a bracket. */
 void nd6_by(uint32_t tick);
 
 /** The same by the whole tick count `tick`, however far away, or for 0 at the

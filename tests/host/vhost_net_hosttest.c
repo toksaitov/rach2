@@ -4,9 +4,12 @@
  * ring filled in the sender's context and the transmit ring taken by the
  * thread's pass, a page the pin does not hold brought in by the thread
  * while the frame waits, and the descriptors the device holds, with the
- * tap, the eventfds, the pins and the guest's memory stood in for, and
+ * tap, the eventfds, the pins and the guest's memory stood in for,
  * another thread's request while VHOST_RESET_OWNER waits for the thread's
- * refill.
+ * refill, and one that takes the tap away while the thread gives it a
+ * frame. The stand-ins check that each page of the guest's memory is looked
+ * up under the device's spinlock, that a frame goes to the stack without
+ * it, in the device's turn, and that only a refill has the big lock.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
@@ -94,7 +97,56 @@ static struct {
     uint8_t inject[2048];      /* the last frame given to the stack */
     uint8_t queue[4][64];      /* frames waiting in the tap, 60 bytes each */
     int queued;
+    int big;                      /* the thread's depth of the big lock */
+    void (*in_inject)(void);      /* runs once as the stack takes a frame */
+    int unlocked, locked, unheld; /* uses of a page, a tap and a pin out of turn */
 } k;
+
+/* A request another thread makes while the device's work is under way, a
+ * row's, and where a take of a held mutex goes back to, as another thread
+ * that blocks gives the processor back. */
+static struct {
+    void (*hook)(void);
+    void *jump[5];
+    int in_hook, blocked;
+} other;
+#define BY_THREAD 2 /* the owner of a `turn` the thread has, for a row */
+
+/** Run `hook` as another thread, until it ends or blocks. */
+static void run_other(void (*hook)(void))
+{
+    other.in_hook = 1;
+    if (__builtin_setjmp(other.jump) == 0) {
+        hook();
+    } else {
+        other.blocked = 1;
+    }
+    other.in_hook = 0;
+}
+
+extern int host_spin_held; /* compat/spinlock_host.c's count */
+
+/** Whether a device's spinlock is held. */
+static int device_locked(void)
+{
+    const struct vnet *n = vn_devs;
+
+    while (n && !n->lock.locked) {
+        n = n->next;
+    }
+    return n != 0;
+}
+
+/** Whether the thread has its turn at a device. */
+static int in_turn(void)
+{
+    const struct vnet *n = vn_devs;
+
+    while (n && !n->turn.owner) {
+        n = n->next;
+    }
+    return n != 0;
+}
 
 struct percpu cpu_table[NR_CPUS];
 static process_t self;
@@ -174,6 +226,18 @@ int tap_backend_set(struct tap *t, struct tap_backend *b)
     return 0;
 }
 
+/** The thread takes the big lock. */
+void bkl_enter(void)
+{
+    k.big++;
+}
+
+/** The thread gives the big lock back. */
+void bkl_exit(void)
+{
+    k.big--;
+}
+
 /** Offer the frames waiting in the tap to its backend, in order. */
 void tap_backend_drain(struct tap *t)
 {
@@ -186,7 +250,16 @@ void tap_backend_drain(struct tap *t)
 /** Keep the frame the stack is given. */
 int32_t tap_inject(struct tap *t, const uint8_t *frame, uint32_t len)
 {
+    void (*hook)(void) = k.in_inject;
+
     (void)t;
+    if (k.big || host_spin_held || !in_turn()) {
+        k.locked++;
+    }
+    k.in_inject = 0;
+    if (hook) {
+        run_other(hook);
+    }
     k.injected++;
     k.inject_len = (int)len;
     k_memcpy(k.inject, frame, len < sizeof(k.inject) ? len : sizeof(k.inject));
@@ -322,6 +395,9 @@ int pin_live(const struct pin *pin)
  * for a page not held. */
 uintptr_t pin_phys(const struct pin *pin, uint32_t i)
 {
+    if (!host_spin_held || !device_locked()) {
+        k.unlocked++;
+    }
     return pin->live && i < pin->pages && (pin->held >> i & 1u) ? pin->base + 4096u * i : 0;
 }
 
@@ -329,6 +405,9 @@ uintptr_t pin_phys(const struct pin *pin, uint32_t i)
 int pin_refill(struct pin *pin, uint32_t i)
 {
     k.refills++;
+    if (k.big != 1 || host_spin_held || !in_turn()) {
+        k.unheld++;
+    }
     if (k.refill_error) {
         return k.refill_error;
     }
@@ -405,39 +484,10 @@ void wq_wake(wait_queue_t *wq, uint32_t kinds)
     k.wakes++;
 }
 
-/** Nothing to wake: a wait for a refill returns once its row is done. */
-void wq_wake_all(wait_queue_t *wq)
-{
-    (void)wq;
-}
-
-/* A request another thread makes while a wait sleeps, a row's, and where a
- * take of a held mutex goes back to: the wait's hook, as another thread
- * that blocks gives the processor back. */
-static struct {
-    void (*hook)(void);
-    void *jump[5];
-    int in_hook, blocked;
-} other;
-
-/** A wait for a refill: the hook a row set runs once, as another thread
- * runs while this one sleeps; then the refill ends and the wait with it. */
+/** Not reached: the thread's loop, whose passes the rows make. */
 int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
-    void (*hook)(void) = other.hook;
-
     (void)wq;
-    other.hook = 0;
-    if (hook) {
-        other.in_hook = 1;
-        if (__builtin_setjmp(other.jump) == 0) {
-            hook();
-        } else {
-            other.blocked = 1;
-        }
-        other.in_hook = 0;
-    }
-    ((struct vnet *)arg)->refilling = 0;
     return cond(arg) ? 0 : -EINTR;
 }
 
@@ -450,12 +500,24 @@ void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key 
 }
 
 /** Take `m`. A take of a held one in another thread's request goes back
- * to the wait that ran it, as that thread would sleep until the holder lets
- * it go; any other is a fault of the device's. */
+ * to where that ran, as that thread would sleep until the holder lets it
+ * go. A request that waits for the thread's turn, which a row marks
+ * `BY_THREAD`, lets the hook the row set run once, as another thread runs
+ * while this one sleeps, and then the turn ends. Any other take of a held
+ * one is a fault of the device's. */
 void mutex_lock(struct mutex *m)
 {
+    void (*hook)(void) = other.hook;
+
     if (m->owner && other.in_hook) {
         __builtin_longjmp(other.jump, 1);
+    }
+    if (m->owner == BY_THREAD) {
+        other.hook = 0;
+        if (hook) {
+            run_other(hook);
+        }
+        m->owner = 0;
     }
     CHECK(!m->owner, "a mutex the one thread holds is not taken again");
     m->owner = 1;
@@ -1050,7 +1112,7 @@ static void test_reset_race(void)
     printf("reset race\n");
     ready(&race_e);
     n = (struct vnet *)race_e.priv;
-    n->refilling = 1;
+    n->turn.owner = BY_THREAD;
     other.hook = race_table;
     other.blocked = 0;
     race_r = 1;
@@ -1065,6 +1127,158 @@ static void test_reset_race(void)
           "so the next owner finds no table of the last one's");
     vn_ops.close(&race_e);
     CHECK(k.pins_made == k.pins_freed, "every pin let go");
+}
+
+static fd_entry_t gone_e;
+static int gone_released; /* the descriptors let go as the request blocked */
+
+/** Another thread of the owner's takes both rings' tap away. */
+static void take_tap(void)
+{
+    gone_released = k.released;
+    (void)ring2(&gone_e, VHOST_NET_SET_BACKEND, 1, VN_UNBIND);
+    CHECK(0, "a request that takes the tap away waits for the thread's turn");
+}
+
+/** The tap taken from the transmit ring while the thread gives the stack a
+ * frame of it: the request waits for the turn, and the thread takes no
+ * chain after the one in hand, whose interrupt it raises; the request, run
+ * again once the turn has ended, lets the tap's descriptor go. */
+static void test_tap_race(void)
+{
+    struct vnet *n;
+    int calls;
+
+    printf("tap race\n");
+    ready(&gone_e);
+    n = (struct vnet *)gone_e.priv;
+    frame(mem + BUFS + 12, 7);
+    desc(TX_DESC, 0, BUFS, 72, 0, 0);
+    desc(TX_DESC, 1, BUFS, 72, 0, 0);
+    offer(TX_AVAIL, TXNUM, 0);
+    offer(TX_AVAIL, TXNUM, 1);
+    CHECK(ring2(&gone_e, VHOST_NET_SET_BACKEND, 0, VN_UNBIND) == 0, "the receive ring unbound");
+    k.injected = 0;
+    k.in_inject = take_tap;
+    other.blocked = 0;
+    calls = k.ev[4].signals;
+    eventfd_signal(&k.ev[3]);
+    vn_pass();
+    CHECK(other.blocked && k.injected == 1 && get16(TX_USED + 2) == 1 && !n->vq[VN_TX].backend,
+          "the thread stops after the frame in hand");
+    CHECK(k.ev[4].signals == calls + 1, "and raises the ring's interrupt for it");
+    CHECK(k.released == gone_released && n->tap && n->has_tapfile,
+          "the tap stays the device's while the request waits");
+    n->mutex.owner = 0; /* the blocked request's */
+    CHECK(ring2(&gone_e, VHOST_NET_SET_BACKEND, 1, VN_UNBIND) == 0 && !n->tap && !n->has_tapfile &&
+              k.released == gone_released + 1,
+          "and goes once the turn has ended");
+    eventfd_signal(&k.ev[3]);
+    vn_pass();
+    CHECK(k.injected == 1, "no frame after it");
+    vn_ops.close(&gone_e);
+    CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
+}
+
+static int gone_ended; /* the end of the tap's namespace came back */
+
+/** The tap's namespace ends, in another thread, and then the owner lets the
+ * device go. */
+static void end_ns(void)
+{
+    struct vnet *n = (struct vnet *)gone_e.priv;
+
+    k.tap[0].b = 0;
+    n->tb.gone(&n->tb);
+    gone_ended = 1;
+    gone_released = k.released;
+    (void)ioc(&gone_e, VHOST_RESET_OWNER, 0);
+    CHECK(0, "a reset waits for the thread's turn");
+}
+
+/** The tap's network namespace ends while the thread gives the stack a frame
+ * of it: that end does not wait, since the big lock it runs under keeps the
+ * device and the tap's record, and the tap's descriptor is let go only once
+ * the turn has ended. */
+static void test_gone_race(void)
+{
+    struct vnet *n;
+
+    printf("gone race\n");
+    ready(&gone_e);
+    n = (struct vnet *)gone_e.priv;
+    frame(mem + BUFS + 12, 7);
+    desc(TX_DESC, 0, BUFS, 72, 0, 0);
+    desc(TX_DESC, 1, BUFS, 72, 0, 0);
+    offer(TX_AVAIL, TXNUM, 0);
+    offer(TX_AVAIL, TXNUM, 1);
+    k.injected = 0;
+    k.in_inject = end_ns;
+    other.blocked = gone_ended = 0;
+    eventfd_signal(&k.ev[3]);
+    vn_pass();
+    CHECK(gone_ended, "the namespace's end does not wait for the turn");
+    CHECK(other.blocked && k.injected == 1 && !n->tap, "the thread stops after the frame in hand");
+    CHECK(k.released == gone_released && n->has_tapfile,
+          "the tap's descriptor stays the device's while the reset waits");
+    n->mutex.owner = 0; /* the blocked request's */
+    CHECK(ioc(&gone_e, VHOST_RESET_OWNER, 0) == 0 && !n->has_tapfile &&
+              k.released > gone_released && tapofd[0].refcount == 0,
+          "and goes once the turn has ended");
+    vn_ops.close(&gone_e);
+    CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
+}
+
+/** A ring is given another tap after the first one's network namespace has
+ * ended: the device lets go of the first one's descriptor and holds the
+ * second one's, whose close by its program then leaves the ring its tap. */
+static void test_gone_next(void)
+{
+    struct vnet *n;
+
+    printf("gone, then another tap\n");
+    ready(&gone_e);
+    n = (struct vnet *)gone_e.priv;
+    k.tap[0].b = 0;
+    n->tb.gone(&n->tb);
+    CHECK(tapofd[0].refcount == 1, "the ended tap's descriptor is held");
+    CHECK(ring2(&gone_e, VHOST_NET_SET_BACKEND, 1, TAPFD2) == 0 && n->tap == &k.tap[1],
+          "the transmit ring takes another tap");
+    CHECK(tapofd[0].refcount == 0, "the ended tap's descriptor is let go");
+    CHECK(tapofd[1].refcount == 1 && n->tapfile.ofd == &tapofd[1], "the other's is held");
+    CHECK(ring2(&gone_e, VHOST_NET_SET_BACKEND, 1, VN_UNBIND) == 0 && !n->tap &&
+              tapofd[1].refcount == 0,
+          "and goes with the ring's tap");
+    vn_ops.close(&gone_e);
+    CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
+}
+
+/** A device closed between the thread's coming to it and its turn is freed
+ * by the thread, once. */
+static void test_close_race(void)
+{
+    fd_entry_t e, f;
+    struct vnet *n;
+
+    printf("close race\n");
+    k_memset(&e, 0, sizeof(e));
+    CHECK(k.node->open(k.node, &e, 0) == 0, "a second device");
+    ready(&f);
+    vn_round++;
+    n = vn_visit();
+    CHECK(n == f.priv && n->refs == 2, "the thread holds the device it comes to");
+    vn_ops.close(&f);
+    CHECK(vn_devs == e.priv && n->refs == 1, "a close leaves it the thread's");
+    mutex_lock(&n->turn);
+    vn_serve(n);
+    CHECK(vn_refill(n) == 0, "in whose turn nothing is left to do");
+    mutex_unlock(&n->turn);
+    vn_put(n);
+    n = vn_visit();
+    CHECK(n == e.priv && vn_visit() == 0, "the round goes on with the devices left");
+    vn_put(n);
+    vn_ops.close(&e);
+    CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
 }
 
 /** Start the device and run the rows. */
@@ -1088,6 +1302,14 @@ int main(void)
     test_teardown();
     test_refill();
     test_reset_race();
+    test_tap_race();
+    test_gone_race();
+    test_gone_next();
+    test_close_race();
+    CHECK(k.unlocked == 0, "every page looked up under the device's lock");
+    CHECK(k.locked == 0, "every frame given to the stack in the turn alone");
+    CHECK(k.unheld == 0, "every refill in the turn, with the big lock");
+    CHECK(k.big == 0, "the big lock given back");
     printf("%d failed\n", fails);
     return fails > 255 ? 255 : fails;
 }

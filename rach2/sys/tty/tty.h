@@ -91,10 +91,11 @@ struct tty {
      * terminal whose receipt gives its echo to the sink, a pty slave's. */
     void (*echo_kick)(struct tty *t);
     /* What a hold of the lock leaves for its end (`tty_unlock`), since a
-     * signal takes the big lock and the LED the keyboard's: the signals of
-     * the signal characters received, a KSIG_BIT for each, with the
-     * foreground group they are for; and whether the console's Scroll Lock
-     * LED is to follow output's flow. */
+     * signal to a group takes the process list's lock, which comes before
+     * this one, and the LED the keyboard's: the signals of the signal
+     * characters received, a KSIG_BIT for each, with the foreground group they
+     * are for; and whether the console's Scroll Lock LED is to follow output's
+     * flow. */
     uint64_t sig_due;
     uint64_t sig_serial;
     int sig_pgid;
@@ -201,8 +202,7 @@ uint32_t tty_lock(struct tty *t);
  * Let the lock of `t` go, restore the interrupt flag from `flags`, and then do
  * what the hold left for its end: set the console's Scroll Lock LED, and post
  * the signals of the signal characters received to the group that was then in
- * the foreground (`tty_signal_group`), under the big lock, taken if this
- * processor does not have it. The caller holds no other spinlock.
+ * the foreground (`tty_signal_group`). The caller holds no other spinlock.
  */
 void tty_unlock(struct tty *t, uint32_t flags);
 
@@ -226,12 +226,10 @@ void tty_console_thread_start(void);
 
 /** Post `signo` to every live user process of process group `pgid` whose
  * `pgrp_serial` (process.h) is `serial`, the lifetime of the id that the
- * caller holds; a `pgid` of 0 posts nothing. Takes the big lock when this
- * processor does not have it; called with no spinlock held. */
+ * caller holds; a `pgid` of 0 posts nothing. Takes the list lock. */
 void tty_signal_group(int pgid, uint64_t serial, int signo);
 
-/** `tty_signal_group` for a caller that holds the big lock and the list lock,
- * under which a post would wait for the big lock. */
+/** `tty_signal_group` for a caller that holds the list lock. */
 void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
 
 /**

@@ -97,7 +97,7 @@ static uint32_t next_inum = NS_FIRST_DYNAMIC;
 
 /* The ids of the mount namespaces that exist, the first's 0, and the list
  * of those but the first. */
-static struct idset mnt_ids = {1u, NULL, 0, 1};
+static struct idset mnt_ids = {1u, NULL, 1};
 static struct mntns *mnt_list;
 
 /* The live user namespaces but the first, which `userns_charged` counts,
@@ -834,12 +834,12 @@ int ns_may_setgroups(const struct userns *ns)
 int ns_capable_with(const process_t *p, const struct userns *ns, int held)
 {
     const struct userns *own;
-    uint32_t euid;
+    const struct cred *c;
     int able = -1;
 
     rcu_read_lock();
-    own = proc_cred(p)->userns;
-    euid = proc_cred(p)->euid;
+    c = proc_cred(p);
+    own = c->userns;
     if (!own) {
         own = &init_userns;
     }
@@ -851,7 +851,7 @@ int ns_capable_with(const process_t *p, const struct userns *ns, int held)
             able = held;
         } else if (ns->level <= own->level) {
             able = 0;
-        } else if (ns->parent == own && ns->owner_uid == euid) {
+        } else if (ns->parent == own && ns->owner_uid == c->euid) {
             able = 1;
         }
         ns = ns->parent;
@@ -1196,25 +1196,36 @@ static process_t *named_in(const struct pidns *v, uint32_t pid)
     return NULL;
 }
 
-uint32_t pid_named(uint32_t pid)
+uint32_t pid_named_locked(uint32_t pid)
 {
     const struct pidns *v = proc_pidns(current_proc);
     const struct pid_held *h;
     const process_t *p;
-    uint32_t flags, kid;
 
     if (v == &init_pidns || pid == 0) {
         return pid;
     }
-    flags = tasklist_read_lock();
     p = pid_order_from(v, pid);
-    kid = p && p->state != PROC_UNUSED && pid_in(p, v) == pid ? p->pid : 0;
-    for (h = kid == 0 ? pids_held : NULL; h; h = h->next) {
+    if (p && p->state != PROC_UNUSED && pid_in(p, v) == pid) {
+        return p->pid;
+    }
+    for (h = pids_held; h; h = h->next) {
         if (pid_number(h->ns, h->nr, h->kid, v) == pid && pid_held_by_group(h->kid)) {
-            kid = h->kid;
-            break;
+            return h->kid;
         }
     }
+    return 0;
+}
+
+uint32_t pid_named(uint32_t pid)
+{
+    uint32_t flags, kid;
+
+    if (proc_pidns(current_proc) == &init_pidns) {
+        return pid;
+    }
+    flags = tasklist_read_lock();
+    kid = pid_named_locked(pid);
     tasklist_read_unlock(flags);
     return kid;
 }
@@ -1305,7 +1316,6 @@ void ns_reaper_gone(const process_t *p)
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    bkl_enter();                   /* for a SIGKILL to the init of a namespace below */
     flags = tasklist_write_lock(); /* as Linux's zap_pid_ns_processes */
     ns->reaper = 0;
     ns->adding = 0;
@@ -1316,7 +1326,6 @@ void ns_reaper_gone(const process_t *p)
         }
     }
     tasklist_write_unlock(flags);
-    bkl_exit();
 }
 
 /* ---- making namespaces ---- */

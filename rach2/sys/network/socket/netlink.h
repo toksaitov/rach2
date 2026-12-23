@@ -130,7 +130,10 @@ struct netlink_proto {
  */
 int netlink_register_proto(const struct netlink_proto *proto);
 
-/** Free the state of a netlink socket and what is queued on it. */
+/** Free the state of a netlink socket and what is queued on it, once the
+ * family or protocol that keeps something for its port has heard of the close,
+ * under the big lock, which this takes. Process context without net_lock; may
+ * sleep. */
 void netlink_close(struct socket *sock);
 
 /** Bind `sock` to the port id `pid` and the multicast `groups`, a bit for
@@ -178,7 +181,10 @@ void netlink_name(struct socket *sock, uint8_t *sa);
  * left, and what follows is ignored, as Linux ignores it: iproute2's ip sends
  * a request in a buffer longer than the request, with zeros after it. An
  * unbound socket is bound first, as by `netlink_bind` with 0. On a socket of
- * NETLINK_KOBJECT_UEVENT a datagram to the kernel is dropped. */
+ * NETLINK_KOBJECT_UEVENT a datagram to the kernel is dropped. The caller has a
+ * reference to the socket but does not have it, since a request may sleep and
+ * another thread reads the answers meanwhile, as Linux's netlink_sendmsg takes
+ * no lock_sock. Takes the big lock for the requests. */
 int32_t netlink_send(struct socket *sock, const uint8_t *buf, uint32_t len);
 
 /* The destination of a datagram a program sends, from its sockaddr_nl:
@@ -233,11 +239,13 @@ int netlink_protocol(struct socket *sock);
 
 /** The nl_groups of the sender's address of the datagram `sock` read or
  * peeked at last: the bit of the group it was sent to, as Linux's
- * netlink_group_mask gives it, and 0 for an answer or a group above 32. */
+ * netlink_group_mask gives it, and 0 for an answer or a group above 32. The
+ * caller has had the socket (`socket_lock`) since that read. */
 uint32_t netlink_last_group(struct socket *sock);
 
 /** The sender's port of that datagram, 0 for the kernel, and its process,
- * user and group ids into `cred`, all 0 for the kernel. */
+ * user and group ids into `cred`, all 0 for the kernel, for the same
+ * caller. */
 uint32_t netlink_last_sender(struct socket *sock, int32_t cred[3]);
 
 /** Bytes in the oldest queued datagram, or -1 when none is queued. */
@@ -249,9 +257,6 @@ int netlink_peek(struct socket *sock, uint32_t offset, uint8_t *buf, int len);
 
 /** Drop the oldest queued datagram. */
 void netlink_consume(struct socket *sock);
-
-/** Whether a datagram is queued. */
-int netlink_ready(struct socket *sock);
 
 /** Note a read of `len` bytes on `sock`: the largest read so far sizes the
  * answers built after it, as Linux sizes a dump's buffers by its reader's

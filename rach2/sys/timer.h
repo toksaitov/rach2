@@ -219,11 +219,10 @@ uint32_t timer_late_passes(void);
  * Have an interrupt of this processor's timer by `ns`, nanoseconds since boot
  * on the monotonic clock, for work that is no timer's function: the caller
  * finds what is due after the interrupt and asks again for what is not, since
- * the processor keeps the earliest time asked alone. The interrupt posts the
- * signals that wait (`timer_queue_pass`), runs an idle processor's watchdog
- * and ends a virtual machine's run. Where the timer has none between ticks
- * (`timer_wakes_between`), the first tick at or past `ns` stands for it. Any
- * context; interrupts are left as they were.
+ * the processor keeps the earliest time asked alone. The interrupt runs an idle
+ * processor's watchdog and ends a virtual machine's run. Where the timer has
+ * none between ticks (`timer_wakes_between`), the first tick at or past `ns`
+ * stands for it. Any context; interrupts are left as they were.
  */
 void timer_wake_at(int64_t ns);
 
@@ -254,9 +253,8 @@ void timer_queue_at(int64_t soft, int64_t ns);
  * The part of a timer interrupt that serves the processor's tree: run the
  * timers whose time has come (`hrtimer_run`), after the clock's pass where a
  * tick may have gone by, so that a timer that counts ticks finds them counted,
- * and if any ran post the signals they left and look at the slice of the
- * current thread again. kernel.c defines it; the caller holds no lock, with
- * interrupts off.
+ * and if any ran look at the slice of the current thread again. kernel.c
+ * defines it; the caller holds no lock, with interrupts off.
  */
 void timer_queue_pass(void);
 

@@ -919,7 +919,7 @@ struct netdev *ip6_route(const uint8_t *dst, int ifindex, uint8_t *via)
     return nd;
 }
 
-/** Resolve the route and next hop under the caller's net_lock. */
+/** Resolve the route and next hop inside the caller's bracket. */
 static struct netdev *route_find(const uint8_t *dst, int ifindex, uint8_t *via)
 {
     struct netdev *nd = 0, *first;
@@ -961,7 +961,7 @@ static struct netdev *route_find(const uint8_t *dst, int ifindex, uint8_t *via)
 
 struct netdev *ip6_route_find(const uint8_t *dst, int ifindex, uint8_t *via)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct netdev *nd = route_find(dst, ifindex, via);
 
     net_unlock(flags);

@@ -261,6 +261,17 @@ static uint32_t model_read(void *ctx, uint32_t reg)
 }
 
 /** io.h's write: store, apply the model's behaviour, then the hook. */
+/** Take a write of the key cache's `reg`: the first of a pair, or the
+ * second, which must follow its first. */
+static void key_write(struct ath9k_model *m, uint32_t reg)
+{
+    int second = (reg & 4) != 0;
+
+    if (m->key_half != (second ? reg - 4 : 0))
+        m->key_torn++;
+    m->key_half = second ? 0 : reg;
+}
+
 static void model_write(void *ctx, uint32_t reg, uint32_t value)
 {
     struct ath9k_model *m = ctx;
@@ -276,6 +287,8 @@ static void model_write(void *ctx, uint32_t reg, uint32_t value)
     old = m->reg[reg / 4];
     m->reg[reg / 4] = value;
     special_write(m, reg, value, old);
+    if (reg >= AR_KEYTABLE(0) && reg < AR_KEYTABLE(AR_KEY_CACHE_SIZE))
+        key_write(m, reg);
     if (m->hooks.write)
         m->hooks.write(m, reg, value);
 }

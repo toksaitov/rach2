@@ -3,4 +3,6 @@
 
 OVERLAY_C_SRC = sys/fs/overlay/overlay.c \
     sys/fs/overlay/copy.c \
-    sys/fs/overlay/names.c
+    sys/fs/overlay/listing.c \
+    sys/fs/overlay/names.c \
+    sys/fs/overlay/nodes.c

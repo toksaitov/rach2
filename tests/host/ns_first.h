@@ -113,6 +113,12 @@ uint32_t pid_named(uint32_t pid)
     return pid;
 }
 
+/** `pid_named` for a caller that holds the list lock: the PID itself. */
+uint32_t pid_named_locked(uint32_t pid)
+{
+    return pid;
+}
+
 /** The kernel id `kid` itself, whatever `viewer`. */
 uint32_t pid_seen_by(const process_t *viewer, uint32_t kid)
 {

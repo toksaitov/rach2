@@ -38,6 +38,13 @@ int32_t filemap_check(const fd_entry_t *e, int shared, uint32_t prot);
  * its path (`synth_mnt`), as Linux judges the open's f_path. */
 int filemap_noexec(const fd_entry_t *e);
 
+/** The open file whose pages a mapping through `e` maps, which `e` keeps: `e`
+ * itself, or for a file of an overlay the file of the layer behind it, as
+ * Linux's `ovl_mmap` maps it (fs/overlayfs/file.c), but where the overlay has
+ * pages of its own (`overlay_map_upper`). `e` says still who may map it and
+ * how, and names it. */
+const fd_entry_t *filemap_mapped(const fd_entry_t *e);
+
 /**
  * A mapped file for the open descriptor `e`, for a private mapping, with one
  * reference, which the caller puts once a region has taken its own; NULL
@@ -46,8 +53,8 @@ int filemap_noexec(const fd_entry_t *e);
 struct vm_file *filemap_new(const fd_entry_t *e);
 
 /** A private mapping through `e`, borrowing `sh` for tmpfs, or with `disk`
- * the ext2 file's pages, until its first store makes a copy. Other file
- * systems use `filemap_new`.
+ * the ext2 file's pages, until its first store makes a copy: those of the
+ * file `filemap_mapped` answers. Other file systems use `filemap_new`.
  * Returns one reference, or NULL when the heap has no room. */
 struct vm_file *filemap_private(const fd_entry_t *e, struct shmem *sh, int disk);
 

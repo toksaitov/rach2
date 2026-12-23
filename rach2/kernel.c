@@ -345,26 +345,11 @@ static void timer_clock_pass(void)
     (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
-/** Whether signals wait for a holder of the big lock to post them: those of
- * the interval timers and the accounting, or of the POSIX timers. No lock. */
-static int timer_signals_due(void)
-{
-    return proc_tick_signals_due() || ptimer_posts_due();
-}
-
-/** Post the signals `timer_signals_due` finds. The caller holds the big lock,
- * with interrupts off. */
-static void timer_signals_post(void)
-{
-    proc_tick_signals_post();
-    ptimer_post_due();
-}
-
 /* Each processor's timer for an interrupt that somebody wants there and that
- * the timer itself has no other work for: the signals that wait for the big
- * lock, the watchdog of an idle processor and the timers of a virtual
- * machine's processor. `at` is the time it waits for, 0 for none. Only its
- * processor starts it, with interrupts off, so it is in no other tree. */
+ * the timer itself has no other work for: the watchdog of an idle processor and
+ * the timers of a virtual machine's processor. `at` is the time it waits for, 0
+ * for none. Only its processor starts it, with interrupts off, so it is in no
+ * other tree. */
 static struct timer_wake {
     struct hrtimer timer;
     int64_t at;
@@ -389,41 +374,14 @@ void timer_wake_at(int64_t ns)
     kirq_restore(flags);
 }
 
-/** Have this processor's timer come again in a millisecond for the signals
- * that wait, since the big lock was not free: its tick may stop before the
- * next one. Interrupts are off. */
-static void timer_signals_retry(void)
-{
-    timer_wake_at(rtc_monotonic_ns() + 1000000);
-}
-
-/** Post the signals that wait, if any, when the big lock is free, and
- * otherwise try again in a millisecond. Interrupts are off and no lock is
- * held. */
-static void timer_signals_try(void)
-{
-    if (!timer_signals_due()) {
-        return;
-    }
-    if (bkl_try_enter()) {
-        timer_signals_post();
-        bkl_exit();
-    } else {
-        timer_signals_retry();
-    }
-}
-
 /**
  * The clock's pass, which reads the reference counter three times, is made only
  * when a tick may have gone by (`rtc_pass_due`), since between two edges it
  * counts nothing. The timers' functions take only locks of their own, as those
- * of Linux's hrtimer_interrupt do (kernel/time/hrtimer.c:1849, 1860). They may
- * have left signals to post, SIGALRM or a POSIX timer's, which are posted under
- * the big lock, taken by a try, as the tick takes it (`timer_lock_take`): when
- * another processor holds it, they retry in a millisecond
- * (`timer_signals_try`), so that a holder elsewhere delays no wake and no tick
- * here. Or they have woken a thread that competes with the one this processor
- * runs, whose slice then has an end (`sched_slice_rearm`).
+ * of Linux's hrtimer_interrupt do (kernel/time/hrtimer.c:1849, 1860), and post
+ * the signals of alarms and POSIX timers themselves. They may have woken a
+ * thread that competes with the one this processor runs, whose slice then has
+ * an end (`sched_slice_rearm`).
  */
 void timer_queue_pass(void)
 {
@@ -431,7 +389,6 @@ void timer_queue_pass(void)
         timer_clock_try(0);
     }
     if (hrtimer_run() != 0) {
-        timer_signals_try();
         sched_slice_rearm();
     }
 }
@@ -504,35 +461,26 @@ static uint32_t timer_locked_rows(void)
 }
 
 /**
- * Take the big lock for the tick's locked part, or return 0 when nothing
- * waits for it, or to leave that part to a later tick. It is wanted for the
- * signals the passes left, and on the boot processor for the services
- * `timer_locked_rows` names, and it is only tried; but the boot processor
- * waits for it at the BOOT_TICK_SKIPS'th tick in a row that did not get it, so
- * that the work is at most that late. Interrupts are off.
+ * Take the big lock for the locked part of the boot processor's tick, or return
+ * 0 when nothing waits for it, or to leave that part to a later tick. It is
+ * wanted for the services `timer_locked_rows` names, and it is only tried; but
+ * the tick waits for it when it is the BOOT_TICK_SKIPS'th in a row that did not
+ * get it, so that the work is at most that late. Interrupts are off.
  */
-static int timer_lock_take(int boot)
+static int timer_lock_take(void)
 {
-    int signals = timer_signals_due();
-    int wanted = signals || (boot && timer_locked_rows() != 0);
-
-    if (wanted && bkl_try_enter()) {
-        if (boot) {
-            boot_ticks_skipped = 0;
+    if (timer_locked_rows() == 0) {
+        boot_ticks_skipped = 0;
+        return 0;
+    }
+    if (!bkl_try_enter()) {
+        if (++boot_ticks_skipped < BOOT_TICK_SKIPS) {
+            return 0;
         }
-        return 1;
-    }
-    if (boot && !wanted) {
-        boot_ticks_skipped = 0;
-    } else if (boot && ++boot_ticks_skipped >= BOOT_TICK_SKIPS) {
-        boot_ticks_skipped = 0;
         bkl_enter();
-        return 1;
     }
-    if (signals) {
-        timer_signals_retry();
-    }
-    return 0;
+    boot_ticks_skipped = 0;
+    return 1;
 }
 
 /**
@@ -577,11 +525,11 @@ static uint64_t timer_locked_work(uint64_t t)
 
     if (rows & TICK_ROW_BIT(BKL_TICK_PLATFORM)) {
         platform_tick();
-        t = bkl_tick_charge(BKL_TICK_PLATFORM, t);
+        t = bkl_tick_charge_held(BKL_TICK_PLATFORM, t);
     }
     if (rows & TICK_ROW_BIT(BKL_TICK_KLOG)) {
         klog_flush();
-        t = bkl_tick_charge(BKL_TICK_KLOG, t);
+        t = bkl_tick_charge_held(BKL_TICK_KLOG, t);
     }
     return t;
 }
@@ -830,29 +778,25 @@ void timer_idle_work(void)
  * processor's tick makes it only when the boot processor's is late
  * (`timer_pass_late`), and none makes it while another is in it. Every tick
  * then accounts itself as idle or busy (`sched_account_tick`) and reads the
- * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`),
- * and one that came in user mode is a quiescent state of its processor
+ * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`), and
+ * one that came in user mode is a quiescent state of its processor
  * (`rcu_tick`). On the boot processor the periodic work that has locks of its
- * own follows (`timer_own_work`): the lag device, the block requests'
- * deadlines and the look for a lost interrupt of a USB controller. No tick
- * walks a list of timers: every sleeper, alarm and program's timer of a clock
- * is in a processor's tree (hrtimer.h). A signal the accounting finds due,
- * SIGVTALRM, SIGPROF or that of a POSIX timer of processor time, is left for a
- * holder of the big lock to post (`proc_tick_signal`, `ptimer_fire_later`,
- * timerfd.c), since signals are posted under it, as is SIGALRM by its timer.
- * The timers of SIGVTALRM and SIGPROF and the POSIX timers of processor time
- * are set again at the tick, and expirations before the post go into the one
- * signal, a POSIX timer's into its overrun.
+ * own follows (`timer_own_work`): the lag device, the block requests' deadlines
+ * and the look for a lost interrupt of a USB controller. No tick walks a list
+ * of timers: every sleeper, alarm and program's timer of a clock is in a
+ * processor's tree (hrtimer.h). A signal the accounting finds due, SIGVTALRM,
+ * SIGPROF or that of a POSIX timer of processor time, is posted there
+ * (`cpu_timer_tick`, `ptimer_cpu_tick`), and the timer set again, as Linux's
+ * run_posix_cpu_timers does (kernel/time/posix-cpu-timers.c).
  *
- * The second part takes the big lock, by a try, only when something waits for
- * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
- * processor the services that need the lock and have no timer of their own
- * (bkltimer.h) run where they have work (`timer_locked_work`): the ATA drives
- * and the log records kept for a holder of the big lock. A tick that does not
- * get the lock leaves this part to a later one, and a thread's own return to
- * user mode posts its signals of the tick (`isr_leave`). On an idle machine no
- * tick and no idle entry takes the lock. Then each processor wakes the log's
- * readers when the log has grown (`kmsg_tick`).
+ * The second part is the boot processor's alone and takes the big lock, by a
+ * try, only when something waits for it (`timer_lock_take`): the services that
+ * need the lock and have no timer of their own (bkltimer.h) run where they have
+ * work (`timer_locked_work`): the ATA drives and the log records kept for a
+ * holder of the big lock. A tick that does not get the lock leaves this part to
+ * a later one. On an idle machine no tick and no idle entry takes the lock.
+ * Then each processor wakes the log's readers when the log has grown
+ * (`kmsg_tick`).
  *
  * The tick is accounted as idle or busy before a signal it posts can wake a
  * process: the accounting records what the processor was doing when this tick
@@ -876,9 +820,10 @@ void timer_idle_work(void)
  * console byte, as process 0 is while the debug shell prints a line; such a
  * thread gives way at a later tick.
  *
- * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`); a
- * locked part that ran inside a hold of the code the tick interrupted is also
- * charged to `nested`, since its time is that hold's.
+ * Each part's time is charged to its row of `bkl/tick` (`bkl_tick_charge`, or
+ * `bkl_tick_charge_held` for one under the big lock); a locked part that ran
+ * inside a hold of the code the tick interrupted is also charged to `nested`,
+ * since its time is that hold's.
  */
 static void timer_handler(isr_params_t *params)
 {
@@ -902,15 +847,11 @@ static void timer_handler(isr_params_t *params)
         t = timer_own_work(t);
     }
 
-    if (timer_lock_take(boot)) {
+    if (boot && timer_lock_take()) {
         start = t = bkl_tick_charge(BKL_TICK_LOCK, t);
-        timer_signals_post();
-        t = bkl_tick_charge(BKL_TICK_SIGNALS, t);
-        if (boot) {
-            (void)timer_locked_work(t);
-        }
+        (void)timer_locked_work(t);
         if (nested) {
-            (void)bkl_tick_charge(BKL_TICK_NESTED, start);
+            (void)bkl_tick_charge_held(BKL_TICK_NESTED, start);
         }
         bkl_exit();
     }
@@ -957,30 +898,36 @@ static void shell_lockup(const char *args)
 }
 
 /**
- * Write the core file of the current process, which the signal `signo`
- * ends, and let the threads parked for it go (`core_release`). Returns the
- * status the process ends with: `signo` with WCOREFLAG, which WCOREDUMP
- * reads, only when the whole file was written and no SIGKILL came during
- * the dump, and `signo` otherwise. A SIGKILL to the process during the dump
- * stops the file and makes the process's status SIGKILL's (`sig_complete`),
- * which WCOREFLAG then is not added to, as Linux 6.12.115's
- * `coredump_finish` leaves out 0x80 (fs/coredump.c:473-474). The
- * caller has set `in_syscall` and enabled interrupts, as a system call
- * writing the file would: the timer does not switch away in the middle of
- * the file system's work, and a disk that answers only by interrupt, as a
- * USB stick does, can be waited for.
+ * Write the core file of the current process, which the signal `signo` ends,
+ * and let the threads parked for it go (`core_release`). Returns the status the
+ * process ends with: `signo` with WCOREFLAG, which WCOREDUMP reads, only when
+ * the whole file was written and no SIGKILL came during the dump, and `signo`
+ * otherwise. A SIGKILL to the process during the dump stops the file and makes
+ * the process's status SIGKILL's (`sig_complete`), which WCOREFLAG then is not
+ * added to, as Linux 6.12.115's `coredump_finish` leaves out 0x80
+ * (fs/coredump.c:473-474). The look for that SIGKILL and the status are one
+ * region of the signals' lock, as there, and the file is written under the big
+ * lock, which the file systems need. The caller has set `in_syscall` and
+ * enabled interrupts, as a system call writing the file would: the timer does
+ * not switch away in the middle of the file system's work, and a disk that
+ * answers only by interrupt, as a USB stick does, can be waited for.
  */
 static int32_t terminate_core(int32_t signo)
 {
-    int32_t rc = fs_core_file(signo, current_proc->rlim[RLIM_CORE].cur);
-    uint32_t flags = kirq_save();
-    int dumped = rc == 0 && !(current_proc->sig_pending & KSIG_BIT(SIGKILL));
+    uint32_t flags;
+    int32_t rc;
+    int dumped;
 
+    bkl_enter();
+    rc = fs_core_file(signo, current_proc->rlim[RLIM_CORE].cur);
+    bkl_exit();
+    flags = signal_state_lock();
+    dumped = rc == 0 && !(current_proc->sig_pending & KSIG_BIT(SIGKILL));
     if (dumped) {
         current_proc->tg->exit_code = signo | WCOREFLAG;
     }
     current_proc->tg->core_dumping = 0;
-    kirq_restore(flags);
+    signal_state_unlock(flags);
     core_release();
     return dumped ? signo | WCOREFLAG : signo;
 }
@@ -1015,22 +962,20 @@ void init_end_line(uint32_t pid, int32_t status)
  * one itself, or 0 when another thread's execve ends this one. Only the
  * dumper's event includes WCOREFLAG (fs/coredump.c:472-476).
  *
- * A core file is written (`terminate_core`) only when no other thread has
- * begun to end the process: the group's `core_dumping` is set before the
- * others are sent SIGKILL, each of them parks before it releases anything
- * (`core_park`), the file is written once all have parked (`core_notes`
- * waits for them) and before this thread releases anything, and the others
- * go on to their end after it, as Linux's `do_coredump` and `coredump_wait`
- * have it.
+ * A core file is written (`terminate_core`) only when no other thread has begun
+ * to end the process, which `proc_group_exit` judges in the region that begins
+ * the end: the group's `core_dumping` is set there before the others are sent
+ * SIGKILL, each of them parks before it releases anything (`core_park`), the
+ * file is written once all have parked (`core_notes` waits for them) and before
+ * this thread releases anything, and the others go on to their end after it, as
+ * Linux's `do_coredump` and `coredump_wait` have it.
  *
- * The teardown runs as a system call does, with `in_syscall` set and
- * interrupts on, also when the signal is acted on at an interrupt's return,
- * which comes here with them off: what it releases and writes may sleep on a
- * disk that answers only by interrupt, and the timer must not switch away in
- * the middle. Interrupts go off again once the process's end is published,
- * before its record can be freed or the processor given up. The choice of a
- * core and `proc_group_exit` run with interrupts off, since a fatal signal
- * posted from an interrupt begins the process's end too (`sig_complete`).
+ * The teardown runs as a system call does, with `in_syscall` set and interrupts
+ * on, also when the signal is acted on at an interrupt's return, which comes
+ * here with them off: what it releases and writes may sleep on a disk that
+ * answers only by interrupt, and the timer must not switch away in the middle.
+ * Interrupts go off again once the process's end is published, before its
+ * record can be freed or the processor given up.
  *
  * This thread releases the descriptor table and
  * its reference to the address space, switching off it before its page
@@ -1060,16 +1005,12 @@ void terminate_current_process(int32_t signo)
     pid = current_proc->tgid;
     is_init = (pid == init_pid && init_pid != 0);
     current_proc->in_syscall = 1;
-    arch_irq_disable();
-    core = (signo & WCOREFLAG) && !current_proc->tg->exiting && !current_proc->tg->exec_task &&
-           current_proc->mm->dumpable && current_proc->rlim[RLIM_CORE].cur >= PAGE_SIZE;
-    signo &= 0x7F;
-    if (core) {
-        current_proc->tg->core_dumping = 1;
-    }
-    proc_group_exit(signo);
-    event_status = current_proc->tg->exiting ? current_proc->tg->exit_code : 0;
     arch_irq_enable();
+    core = (signo & WCOREFLAG) && current_proc->mm->dumpable &&
+           current_proc->rlim[RLIM_CORE].cur >= PAGE_SIZE;
+    signo &= 0x7F;
+    core = proc_group_exit(signo, core) && core;
+    event_status = current_proc->tg->exiting ? current_proc->tg->exit_code : 0;
     if (core) {
         (void)terminate_core(signo);
         event_status = current_proc->tg->exit_code;

@@ -1087,13 +1087,16 @@ static void cal_run(struct wlan_work *work)
     struct ath9k *ah = ((struct ath9k_cal_work *)(void *)work)->ah;
     struct ath9k_cal *cal = &ah->cal;
     uint64_t now = tick_count(), interval;
-    int longcal = 0, shortcal = 0, ret;
+    int longcal = 0, shortcal = 0, ret, off;
+    uint32_t flags;
 
     if (!cal->running)
         return;
+    flags = spin_lock_irqsave(&ah->lock);
+    off = !ah->mac.irq_on || ah->recover.resetting || ah->recover.pending;
+    spin_unlock_irqrestore(&ah->lock, flags);
     /* A scan's channels say nothing of the home channel's. */
-    if (!ah->mac.irq_on || ah->recover.resetting || ah->recover.pending ||
-        (ah->rx.filters & WLAN_FILTER_OTHER_BSS)) {
+    if (off || (ah->rx.filters & WLAN_FILTER_OTHER_BSS)) {
         cal_queue(cal, now + MS_TO_TICKS(ATH9K_ANI_MS));
         return;
     }
@@ -1124,7 +1127,9 @@ static void cal_run(struct wlan_work *work)
         if (ret < 0) {
             cal->done = 0;
             klog(KLOG_WARN, "ath9k", "cal: noise floor not loaded; resetting");
+            flags = spin_lock_irqsave(&ah->lock);
             ath9k_reset_schedule(ah, ATH9K_RESET_CAL);
+            spin_unlock_irqrestore(&ah->lock, flags);
             return;
         }
         cal->done = (uint8_t)ret;

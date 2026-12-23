@@ -107,10 +107,9 @@ void wait_queue_init_key(wait_queue_t *wq, const char *name, const struct lockde
  * sleep. On return the process is off the queue and RUNNING, and the
  * caller's interrupt flag is as it was.
  *
- * A caller may hold the big lock or not, but no spinlock. One without it
- * sleeps until the signal-work flag is set, as `wq_wait_event_sigflag`
- * does, and the wait takes the big lock to learn whether a signal ends it
- * (`signal_pending`), which goes back to sleep when the signal is ignored.
+ * A caller may hold the big lock or not, but no spinlock. A signal the
+ * process ignores does not end the wait (`signal_pending`), which goes back
+ * to sleep.
  *
  * A deadline the caller armed in `wakeup_tick` before the call is armed again
  * before each block, since `signal_post` clears it when it wakes the process.
@@ -168,24 +167,19 @@ int wq_wait_event_killable(wait_queue_t *wq, wq_cond_fn cond, void *arg, const c
 int wq_wait_event_idle(wait_queue_t *wq, wq_cond_fn cond, void *arg);
 
 /**
- * `wq_wait_event` for a caller that judges a signal itself, under the big
- * lock and after letting go of its own locks: the wait ends with -EINTR
- * when the thread's signal-work flag (`sig_woken`) is set, read without a
- * lock and changing nothing, as Linux's kvm_vcpu_check_block reads
+ * `wq_wait_event` for a caller that judges a signal itself: the wait ends
+ * with -EINTR when the thread's signal-work flag (`sig_woken`) is set, and
+ * changes nothing of the signal state, as Linux's kvm_vcpu_check_block reads
  * TIF_SIGPENDING through signal_pending (virt/kvm/kvm_main.c:3738,
  * include/linux/sched/signal.h:404-415). A signal wakes the sleeper as it
- * wakes one of `wq_wait_event`. The caller learns under the big lock which
- * signal, if any, is taken; an ignored signal's flag is cleared there, as
- * the flag's recomputation in `signal_pending` does. `name` is the wait's
- * name for /proc/PID/wchan.
+ * wakes one of `wq_wait_event`, and the caller learns from `signal_pending`
+ * whether one is to be taken. `name` is the wait's name for /proc/PID/wchan.
+ *
+ * `*waited`, unless NULL, is 1 when the thread switched out blocked or
+ * entered the idle wait, else 0, and `*wakeups`, unless NULL, grows by one
+ * each time a queue or deadline wake makes it ready, but not at a signal's
+ * wake. Both stay live until the call returns.
  */
-int wq_wait_event_sigflag(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name);
-
-/** `wq_wait_event_sigflag` with optional accounting. Set `*waited` to 1
- * if the thread switched out blocked or entered the idle wait, else 0.
- * Add to `*wakeups` each time a queue or deadline wake makes it ready.
- * A signal can end the wait but does not increment the counter. Keep both
- * destinations live until the call returns. */
 int wq_wait_event_sigflag_counted(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name,
                                   int *waited, uint64_t *wakeups);
 

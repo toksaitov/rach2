@@ -26,6 +26,8 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/kstd.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/bkl_none.c
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/crc32.c
  */

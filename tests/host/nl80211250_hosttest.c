@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/network/wireless/elems.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/park_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  * host-deps: rach2/sys/tick.c
  */
 #define main nl80211_rows

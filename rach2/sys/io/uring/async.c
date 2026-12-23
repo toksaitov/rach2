@@ -173,13 +173,20 @@ static void worker_main(void)
     }
 }
 
-/** Cancel the requests of a thread leaving its address space. */
+/** Cancel the requests of the calling thread `p`, which leaves its address
+ * space. It takes the big lock, which the list is under, and only when there
+ * is a request: one of `p`'s own was made by an earlier call of its. */
 static void async_task_end(struct process *p)
 {
     struct uring_pending **link = &pending;
     struct uring_pending *req;
     int changed = 0;
 
+    k_barrier();
+    if (pending == NULL) {
+        return;
+    }
+    bkl_enter();
     while ((req = *link) != NULL) {
         if (req->owner == p) {
             pending_take(link);
@@ -194,6 +201,7 @@ static void async_task_end(struct process *p)
     if (changed) {
         uring_async_kick();
     }
+    bkl_exit();
 }
 
 int uring_async_start(void)

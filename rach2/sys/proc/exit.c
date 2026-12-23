@@ -167,9 +167,8 @@ static void exit_drop_bkl(void)
  * is something it guards: a PI futex held (`proc_thread_gone`), a file or an
  * object whose release needs it (`fd_end`, `vfs_dirs_put`), datagrams on the
  * loopback backlog, semaphore adjustments (`sysv_exit`), a session's
- * terminals (`proc_session_end`), a set of namespaces with no other holder
- * (`ns_exit`), a PID namespace's init (`ns_reaper_gone`), and a parent-death
- * signal or a stopped group left orphaned (`reparent_children`).
+ * terminals (`proc_session_end`), and a set of namespaces with no other
+ * holder (`ns_exit`).
  *
  * The thread's own part comes first: its robust futexes and the word
  * CLONE_CHILD_CLEARTID names, which are in its address space; then the
@@ -219,7 +218,9 @@ int proc_exit_cleanup(int32_t status)
     mm_drop(self);
     proc_files_put(self);
     flags = kirq_save();
-    syscall_loop_drain();
+    if (self->work & WORK_LOOP) {
+        syscall_loop_drain();
+    }
     kirq_restore(flags);
     vfs_walk_keeps_end();
     proc_fs_put(self);

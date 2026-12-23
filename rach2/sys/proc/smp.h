@@ -455,13 +455,16 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
  * own, `HDA` to `VBLANK`: `BLOCK_LAG` and `BLOCK_REQUEST` on the boot
  * processor's ticks, the wake of the log's readers in `SPEAKER` on every tick,
  * and the others by their timers. `LOCK` is the tick's try for the big lock, or
- * its wait, and the rows after it run under the lock: the signals of the tick
- * posted, the timers of the load average, the pressure and free memory, `LOAD`,
- * and the other services, `NETDEV` to `KLOG`, most by a timer of each. `REARM`,
- * the boot processor's question to those without one when they are next due,
- * takes no big lock. `NESTED` counts the ticks whose locked part ran inside a
- * hold the interrupted code already had, with that part's time, which the rows
- * count too: such time is the interrupted hold's, not vector 32's.
+ * its wait. `PLATFORM` and `KLOG` run under it. `LOAD`, the timers of the load
+ * average, the pressure and free memory, and the other services from `NETDEV`
+ * to `CONSOLE` run by timers, some under the big lock (sys/bkltimer.h) and the
+ * others under locks of their own, as the network's do; each row counts apart
+ * the calls that ran under the big lock (`bkl_tick_charge_held`). `REARM`, the
+ * boot processor's question to the services without a timer when they are next
+ * due, takes no big lock. `NESTED` counts the ticks and timers whose locked
+ * part ran inside a hold the interrupted code already had, with that part's
+ * time, which the rows count too: such time is the interrupted hold's, not
+ * vector 32's.
  *
  * The rows from `INTERRUPT` count the local timer's interrupts whole and by
  * their parts outside the lock, on every processor, and overlap the rows of
@@ -484,7 +487,6 @@ enum bkl_tick_row {
     BKL_TICK_VBLANK,
     BKL_TICK_USB,
     BKL_TICK_LOCK,
-    BKL_TICK_SIGNALS,
     BKL_TICK_LOAD,
     BKL_TICK_NETDEV,
     BKL_TICK_NETCONSOLE,
@@ -518,10 +520,15 @@ enum bkl_tick_row {
  * off; no lock is needed, since each processor keeps its own rows. */
 uint64_t bkl_tick_charge(int row, uint64_t start);
 
+/** As `bkl_tick_charge`, for a part that ran under the big lock: the call
+ * counts in the row's `held` too. The lock may be given back by now. */
+uint64_t bkl_tick_charge_held(int row, uint64_t start);
+
 /** Write the tick's counts as debugfs's `bkl/tick` shows them: for each row,
- * its calls, their time in TSC cycles and in microseconds, and the longest
- * in microseconds, summed over the processors, each one's rows read whole
- * inside its sequence count. The caller holds the big lock. */
+ * its calls, their time in TSC cycles and in microseconds, the longest in
+ * microseconds, and the calls that ran under the big lock, summed over the
+ * processors, each one's rows read whole inside its sequence count. The caller
+ * holds the big lock. */
 int32_t smp_tick_show(void *data, char *buf, uint32_t cap);
 
 /** Zero the tick's counts: each processor zeroes its own rows at its next

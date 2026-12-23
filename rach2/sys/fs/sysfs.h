@@ -11,7 +11,7 @@
 
 /*
  * An entry is known by its handle, a positive number that names it until it
- * is removed and never again after: the slot in bits 0 to 9 and the slot's
+ * is removed and never again after: the slot in bits 0 to 15 and the slot's
  * generation above. A fixed directory of /sys, a node of synthfs.h's
  * SYSFS_* with its key, takes a handle of its own, an anchor, by which
  * entries are added below it (`sysfs_anchor`); an anchor stays until the

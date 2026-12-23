@@ -21,8 +21,8 @@ struct ath9k;
  * A register window and its waits. `ctx` is the `io_ctx` of the
  * `struct ath9k` that holds the table. `udelay` waits at least `usec`
  * microseconds: every use is a poll interval or a settle time from ath9k,
- * and a longer wait is always safe. All three may be called with the
- * kernel lock held and from the card's interrupt handler; none sleeps.
+ * and a longer wait is always safe. All three may be called under the
+ * card's lock and from its interrupt handler; none sleeps.
  */
 struct ath9k_io {
     uint32_t (*read)(void *ctx, uint32_t reg);

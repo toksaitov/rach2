@@ -7,6 +7,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c rach2/sys/lib/rbtree.c
@@ -32,7 +33,8 @@
  * leaves the index and the list at once, so neither lookup finds it, but
  * its memory and its thread group stay until the reference goes and a grace
  * period passes after it; a record found in the index whose count has
- * reached 0 is not taken; a growth of the pid index keeps every record
+ * reached 0 is not taken; a fork waits while too many ended records wait for
+ * their grace period; a growth of the pid index keeps every record
  * findable and frees the old index only after a grace period; an exchange
  * of ids at exec gives the lookup of each id the other record; a lookup
  * that finds nothing while a move of records between chains is under way
@@ -52,19 +54,14 @@ static void tasklist_read_unlock(uint32_t flags);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_set_parent(struct process *p, uint32_t ppid);
 static void proc_set_tracer(struct process *p, uint32_t tgid);
-static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
 static void proc_share_group(struct process *p, const struct process *with);
 static uint32_t proc_user_records(const struct process *p);
-static void proc_tick_signal(struct process *p, int signo);
-static int proc_tick_signals_due(void);
-static void proc_alarm_set_ns(struct process *p, uint64_t ns, uint64_t interval);
-static uint64_t proc_alarm_read_ns(const struct process *p, uint64_t *interval);
+static uint64_t proc_alarm_set_ns(struct process *p, uint64_t ns, uint64_t interval, uint64_t *was);
+static uint64_t proc_alarm_read_ns(struct process *p, uint64_t *interval);
 static void proc_alarm_take(struct process *to, struct process *from);
 static void proc_alarm_taken(struct process *p);
-static void proc_tick_signals_post(void);
-static void proc_tick_signals_own(void);
 static int proc_in_syscall(void);
 static uint32_t proc_last_pid(void);
 static void proc_set_last_pid(uint32_t pid);
@@ -291,6 +288,35 @@ void wait_queue_init(wait_queue_t *wq)
     (void)wq;
 }
 
+/* The heap's region, so large that only the row of the ended records has a
+ * fork wait, and that row's waits and wakes. */
+static uint32_t region = 0xFFFFFFFFu;
+static int ended_waits, ended_wakes;
+
+uint32_t kheap_region_pages(void)
+{
+    return region;
+}
+
+/** The wake of the forks that wait for ended records, counted. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
+    ended_wakes++;
+}
+
+static int grace(void);
+
+/** The wait of a fork: grace periods pass until its condition holds. */
+int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
+{
+    (void)wq;
+    ended_waits++;
+    while (!cond(arg) && grace() != 0) {
+    }
+    return 0;
+}
+
 /** No signalfd is registered on a group's queue. */
 void wq_wake_free(wait_queue_t *wq)
 {
@@ -474,6 +500,34 @@ static void reap_rows(void)
     check(grace() == 1 && allocations == before && last_freed == (void *)p,
           "a grace period frees the record, its area and its group");
     reap(keep);
+}
+
+/** A fork waits while more ended records than the heap's share for them wait
+ * for their grace period, is woken once as the last too many goes, and waits
+ * no more after it. */
+static void ended_rows(void)
+{
+    process_t *p[3];
+    int i;
+
+    region = 2u * 4u * 2u * (KERNEL_STACK_SIZE / PAGE_SIZE); /* two may wait */
+    for (i = 0; i < 3; i++) {
+        p[i] = make();
+        if (!p[i]) {
+            return;
+        }
+    }
+    free_process(p[0]);
+    free_process(p[1]);
+    proc_ended_wait();
+    check(ended_waits == 0 && !none_queued(), "a fork passes two ended records");
+    free_process(p[2]);
+    proc_ended_wait();
+    check(ended_waits == 1 && ended_wakes == 1 && none_queued(),
+          "a third has it wait for the grace period, whose frees wake it once");
+    proc_ended_wait();
+    check(ended_waits == 1, "it waits no more after the frees");
+    region = 0xFFFFFFFFu;
 }
 
 /** A growth of the pid index keeps every record findable, and frees the
@@ -818,6 +872,7 @@ int main(void)
 {
     lookup_rows();
     reap_rows();
+    ended_rows();
     churn_rows();
     growth_rows();
     exchange_rows();

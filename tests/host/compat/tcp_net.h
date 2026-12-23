@@ -38,18 +38,6 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
-/** The network's lock alone: the model has no other processor. */
-uint32_t net_enter(void)
-{
-    return net_lock();
-}
-
-/** Give back what `net_enter` took. */
-void net_leave(uint32_t flags)
-{
-    net_unlock(flags);
-}
-
 /* Whether a call has the row's socket, which a row sets, and what arrived
  * meanwhile, in its order. */
 static int model_owned;
@@ -153,14 +141,6 @@ void socket_put(struct socket *sock)
 int socket_accept_full(const struct socket *sock)
 {
     return ((sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == sock->accept_head;
-}
-
-static unsigned loop_drains; /* the calls of ip_loop_drain */
-
-/** Count the call: the test's segments reach no loopback. */
-void ip_loop_drain(void)
-{
-    loop_drains++;
 }
 
 /** -EINVAL: the model's sockets hold no filter to copy. */
@@ -319,10 +299,6 @@ struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark
     model_card.mtu = 1500;
     return &model_card;
 }
-
-/* The card the segment being delivered came by: none, since the model's
- * segments come off no card, which every binding takes. */
-int ip_rx_ifindex;
 
 /** Send as the test's `ip_tx_from` does: the model has one card, so the
  * binding and the path MTU discovery mode change nothing. */

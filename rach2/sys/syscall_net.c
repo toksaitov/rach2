@@ -212,7 +212,7 @@ static int32_t dgram_sent(int r, int32_t len)
  * (`netconf_is_broadcast`), whose interfaces the datagram leaves by. */
 static int dgram_to_broadcast(const struct socket *sock, uint32_t dst)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     const struct netns *was = ip_ns;
     int yes;
 
@@ -548,7 +548,7 @@ static int inet_endpoint_in(const struct socket *sock, uintptr_t ptr, int len, i
             addr->scope = (uint32_t)sock->mif6; /* IPV6_MULTICAST_IF */
         if (!addr->scope)
             return -EINVAL;
-        flags = net_lock();
+        flags = net_enter();
         rc = socket_iface6(sock, (int)addr->scope) ? 0 : -ENODEV;
         net_unlock(flags);
         if (rc)
@@ -747,9 +747,7 @@ static int32_t do_socket(int domain, int type, int protocol)
         sock->ns = proc_netns(current_proc);
     }
     if (domain == AF_INET || domain == AF_INET6) {
-        bkl_enter(); /* a thread's group is the big lock's */
-        socket_set_group(sock, cgroup_member(current_proc));
-        bkl_exit();
+        sock->group = cgroup_member_get(current_proc); /* socket_end puts it */
     }
     if (domain == AF_NETLINK) {
         int opened = netlink_open(sock, protocol);
@@ -836,7 +834,7 @@ static int32_t netlink_bind_user(struct socket *sock, uintptr_t sa_ptr, int addr
     return netlink_bind(sock, SC_LE32(nl + 4), SC_LE32(nl + 8));
 }
 
-/** `socket_ns_reaches` inside the `net_lock` bracket it needs, since a
+/** `socket_ns_reaches` inside the bracket it needs, since a
  * namespace ends and its interfaces change in one. A socket of the first
  * namespace stays one and reaches any address. */
 static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
@@ -847,7 +845,7 @@ static int sock_reaches(const struct socket *sock, net_addr_t a, int up)
     if (!socket_outside(sock)) {
         return 1;
     }
-    flags = net_lock();
+    flags = net_enter();
     reaches = socket_ns_reaches(sock, a, up);
     net_unlock(flags);
     return reaches;
@@ -864,7 +862,7 @@ static int sock_may_bind(const struct socket *sock, net_addr_t ip)
     if (net_addr_any(ip)) {
         return 1;
     }
-    flags = net_lock();
+    flags = net_enter();
     local = sock->type == SOCK_RAW ? net_addr_local(ip)
                                    : net_addr_local_in(sock->ns, ip, sock->type == SOCK_DGRAM);
     net_unlock(flags);
@@ -1134,9 +1132,9 @@ struct dgram_msg {
 /**
  * Copy the buffers of `m`, in order, to a block of the heap, `*out`, after
  * `room` bytes that the caller fills; the caller frees the block. A send makes
- * the copy last, once it has read the address, and before `net_lock`, since a
- * copy may sleep on a page and what the bracket reads must not. Returns 0, or
- * -ENOMEM or -EFAULT with `*out` NULL.
+ * the copy last, once it has read the address, and before the bracket it sends
+ * in, where nothing may sleep, as a copy may on a page. Returns 0, or -ENOMEM
+ * or -EFAULT with `*out` NULL.
  */
 static int32_t msg_copy(const struct dgram_msg *m, uint32_t room, uint8_t **out)
 {
@@ -1609,10 +1607,9 @@ static void stream_sigpipe(void)
     signal_post_thread(current_proc, SIGPIPE, &info);
 }
 
-/** A socket's family never changes. */
 int fd_net_unlocked(const fd_entry_t *e)
 {
-    return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops && e->sock->family != AF_NETLINK;
+    return e && e->type == FD_TYPE_SOCKET && e->sock && !e->ops;
 }
 
 /**
@@ -1732,8 +1729,8 @@ static int32_t send_message(struct socket *sock, const struct kernel_iovec *iov,
  * IP_MTU_DISCOVER, up to the largest IPv4 payload. An AF_INET6 one sends as
  * `raw6_sendto` says, and a packet socket as `packet_sendto` does.
  *
- * Every message is copied into a block of the heap before the send takes
- * `net_lock` (`msg_copy`), and a stream's bytes into its send ring, as much as
+ * Every message is copied into a block of the heap before the send enters its
+ * bracket (`msg_copy`), and a stream's bytes into its send ring, as much as
  * it takes and can be read (`socket_tcp_send`).
  */
 static int32_t do_sendto(fd_entry_t *entry, uintptr_t buf_ptr, int len, int flags, uintptr_t sa_ptr,
@@ -2012,7 +2009,7 @@ static int accept_ready(void *arg)
  * send chooses it: by the socket's address, the card SO_BINDTODEVICE names
  * and, for an IPv4 group, IP_MULTICAST_IF's (`net_addr_mcast4`), by the
  * routes of its namespace and its mark. Returns `net_addr_source`'s answer.
- * The caller holds net_lock.
+ * The caller is in a bracket.
  */
 static int sock_source(const struct socket *sock, net_addr_t dst, net_addr_t *from)
 {
@@ -2457,7 +2454,7 @@ static int32_t do_getsockname(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t sal
         sll[SOCKADDR_LL_PROTOCOL] = (uint8_t)((entry->sock->protocol >> 8) & 0xff);
         sll[SOCKADDR_LL_PROTOCOL + 1] = (uint8_t)(entry->sock->protocol & 0xff);
         SC_WLE32(sll + SOCKADDR_LL_IFINDEX, (uint32_t)ifindex);
-        flags = net_lock();
+        flags = net_enter();
         nd = netdev_by_index(ifindex);
         if (nd) {
             sll[SOCKADDR_LL_HATYPE] = (uint8_t)(NETDEV_TYPE(nd) & 0xff);
@@ -2482,7 +2479,7 @@ static int32_t do_getsockname(fd_entry_t *entry, uintptr_t sa_ptr, uintptr_t sal
         local_port = entry->sock->local_port;
         socket_unlock(entry->sock);
     } else if (net_addr_any(entry->sock->local_ip) && entry->sock->connected) {
-        uint32_t flags = net_lock();
+        uint32_t flags = net_enter();
         int rc = sock_source(entry->sock, entry->sock->remote_ip, &local_ip);
 
         net_unlock(flags);
@@ -2997,6 +2994,16 @@ static uint8_t ipv6_rx_bit(int optname)
     }
 }
 
+/** Whether `sock` may name the interface of index `ifindex` now. */
+static int sock_has_iface6(const struct socket *sock, int ifindex)
+{
+    uint32_t flags = net_enter();
+    int has = socket_iface6(sock, ifindex) != NULL;
+
+    net_unlock(flags);
+    return has;
+}
+
 /**
  * setsockopt at SOL_IPV6 of an option `ipv6_option_known` names, on the
  * AF_INET6 socket `sock`, with `val` the int at `optval_ptr` when `optlen`
@@ -3042,7 +3049,7 @@ static int32_t ipv6_set(struct socket *sock, int optname, uintptr_t optval_ptr, 
         sock->mloop6 = (uint8_t)val;
         return 0;
     case IPV6_MULTICAST_IF:
-        if (val != 0 && !socket_iface6(sock, val)) {
+        if (val != 0 && !sock_has_iface6(sock, val)) {
             return -ENODEV;
         }
         if (val != 0 && sock->bound_device && val != sock->bound_device) {
@@ -3282,19 +3289,26 @@ static int sock_buf_size(int val, int force, int most, int least)
 /** Whether the caller holds CAP_NET_RAW or CAP_NET_ADMIN in the user
  * namespace that owns the network namespace of `sock`, as Linux's
  * sockopt_ns_capable asks before SO_MARK and a SO_PRIORITY above 6. A
- * netlink socket keeps no namespace here and takes the caller's. */
+ * netlink socket keeps no namespace here and takes the caller's. The answer is
+ * made in a bracket, in which the socket's namespace, and with it its owner,
+ * does not end (`net_ns_gone`). */
 static int sock_net_capable(const struct socket *sock)
 {
     const struct netns *ns;
     const struct userns *owner;
+    uint32_t flags;
+    int able;
 
     if (!current_proc) {
         return 0;
     }
+    flags = net_enter();
     ns = sock->family == AF_NETLINK ? proc_netns(current_proc) : sock->ns;
     owner = ns ? ns->c.owner : NULL;
-    return ns_capable(current_proc, owner, CAP_NET_RAW) ||
+    able = ns_capable(current_proc, owner, CAP_NET_RAW) ||
            ns_capable(current_proc, owner, CAP_NET_ADMIN);
+    net_unlock(flags);
+    return able;
 }
 
 /** Whether the caller holds CAP_NET_ADMIN in the first user namespace, as
@@ -3371,8 +3385,9 @@ static int32_t bind_index_set(struct socket *sock, int index)
 static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int optlen)
 {
     char name[IFNAMSIZ];
-    struct netdev *nd;
-    uint32_t take = (optlen < 0) ? 0u : (uint32_t)optlen;
+    const struct netdev *nd;
+    uint32_t take = (optlen < 0) ? 0u : (uint32_t)optlen, flags;
+    int index = 0;
 
     if (take == 0) {
         return -EINVAL;
@@ -3385,14 +3400,16 @@ static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int op
         return -EFAULT;
     }
     name[IFNAMSIZ - 1] = '\0';
-    nd = 0;
     if (name[0] != '\0') {
+        flags = net_enter();
         nd = netdev_by_name(name);
-        if (!nd) {
+        index = nd ? nd->index : -1;
+        net_unlock(flags);
+        if (index < 0) {
             return -ENODEV;
         }
     }
-    return bind_index_set(sock, nd ? nd->index : 0);
+    return bind_index_set(sock, index);
 }
 
 /**
@@ -3407,19 +3424,24 @@ static int32_t bound_device_get(const struct socket *sock, uintptr_t optval_ptr,
                                 uintptr_t optlen_ptr, int32_t len)
 {
     char name[IFNAMSIZ];
-    struct netdev *nd;
+    const struct netdev *nd;
+    uint32_t flags;
     int32_t give = 0;
 
     if (sock->bound_device) {
         if (len < IFNAMSIZ) {
             return -EINVAL;
         }
+        k_memset(name, 0, sizeof(name));
+        flags = net_enter();
         nd = netdev_by_index(sock->bound_device);
+        if (nd) {
+            k_strncpy(name, nd->name, sizeof(name) - 1);
+        }
+        net_unlock(flags);
         if (!nd) {
             return -ENODEV;
         }
-        k_memset(name, 0, sizeof(name));
-        k_strncpy(name, nd->name, sizeof(name) - 1);
         give = (int32_t)k_strlen(name) + 1;
         if (!optval_ptr || copy_to_user((void __user *)optval_ptr, name, (uint32_t)give) != 0) {
             return -EFAULT;
@@ -4044,7 +4066,7 @@ static int32_t mcast_if_set(struct socket *sock, uintptr_t optval_ptr, int optle
 {
     uint8_t mreq[IP_MREQN_LEN];
     const struct netns *was;
-    struct netdev *nd;
+    const struct netdev *nd;
     uint32_t addr, flags;
     int ifindex, n;
 
@@ -4075,15 +4097,16 @@ static int32_t mcast_if_set(struct socket *sock, uintptr_t optval_ptr, int optle
     } else {
         nd = netdev_holder(addr);
     }
+    ifindex = nd ? nd->index : 0;
     ip_ns = was;
     net_unlock(flags);
-    if (!nd) {
+    if (ifindex == 0) {
         return -EADDRNOTAVAIL;
     }
-    if (sock->bound_device && nd->index != sock->bound_device) {
+    if (sock->bound_device && ifindex != sock->bound_device) {
         return -EINVAL;
     }
-    sock->mc_index = nd->index;
+    sock->mc_index = ifindex;
     sock->mc_addr = addr;
     return 0;
 }
@@ -4199,34 +4222,15 @@ static int32_t raw_option_get(struct socket *sock, int optname, uint8_t *out)
 }
 
 /**
- * Whether the option `optname` of `level` may reach what the big lock guards:
- * an interface, a filter's program, a group, an address, or the user namespace
- * that owns a network namespace, by which SO_MARK and SO_PRIORITY are judged.
- * The other options of SOL_SOCKET and those of IPPROTO_TCP are words of the
- * socket and of its connection, which the call that has the stream reads and
- * sets.
+ * Whether the option `optname` of `level` reaches what the big lock guards: the
+ * eBPF program of a descriptor, which SO_ATTACH_BPF takes a reference to
+ * (`devbpf_sock_filter`). The others are words of the socket and of its
+ * connection, which the call that has the socket reads and sets, or are found
+ * and changed in a bracket: an interface, a filter, a group and an address.
  */
 static int option_needs_big(int level, int optname)
 {
-    if (level == IPPROTO_TCP) {
-        return 0;
-    }
-    if (level != SOL_SOCKET) {
-        return 1;
-    }
-    switch (optname) {
-    case SO_PRIORITY:
-    case SO_BINDTODEVICE:
-    case SO_ATTACH_FILTER:
-    case SO_DETACH_FILTER:
-    case SO_MARK:
-    case SO_LOCK_FILTER:
-    case SO_ATTACH_BPF:
-    case SO_BINDTOIFINDEX:
-        return 1;
-    default:
-        return 0;
-    }
+    return level == SOL_SOCKET && optname == SO_ATTACH_BPF;
 }
 
 /**
@@ -4982,7 +4986,6 @@ static int32_t tx_control_socket(const struct socket *sock, int type, uintptr_t 
                                  struct net_txopt *opt)
 {
     uint32_t mark;
-    int allowed;
 
     if (type == SCM_RIGHTS || type == SCM_CREDENTIALS) {
         return 0;
@@ -4990,10 +4993,7 @@ static int32_t tx_control_socket(const struct socket *sock, int type, uintptr_t 
     if (type != SO_MARK) {
         return -EINVAL;
     }
-    bkl_enter(); /* the namespace's owner is the big lock's */
-    allowed = sock_net_capable(sock);
-    bkl_exit();
-    if (!allowed) {
+    if (!sock_net_capable(sock)) {
         return -EPERM;
     }
     if (dlen != sizeof(mark)) {
@@ -5654,6 +5654,9 @@ int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int cou
     if (cut_off(entry->sock)) {
         return -ENETUNREACH;
     }
+    if (entry->sock->family == AF_NETLINK) {
+        return send_message(entry->sock, iov, (uint32_t)count, 0, 0, 0);
+    }
     socket_lock(entry->sock);
     rc = send_message(entry->sock, iov, (uint32_t)count, 0, 0, 0);
     socket_unlock(entry->sock);
@@ -6094,9 +6097,7 @@ static int cmsg_compat_refused(int call, const unsigned long *args)
 }
 
 /** Run sub-call `call` with its arguments `args` on the socket of the
- * network that `e` is a descriptor of, NULL for a call that takes none: a
- * netlink socket's under the big lock, any other's without it
- * (`socket_call`). */
+ * network that `e` is a descriptor of, NULL for a call that takes none. */
 static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
 {
     switch (call) {
@@ -6158,24 +6159,26 @@ static int32_t socket_run(int call, fd_entry_t *e, const unsigned long *args)
     }
 }
 
-/** Whether sub-call `call` on the datagram, raw or packet socket of `e` has
- * the socket for the whole of it, so that what one call finds, takes and
- * reports is of one state of it. A stream's calls take their socket
- * themselves, and so do shutdown, getpeername and the options. */
+/** Whether sub-call `call` on the datagram, raw, packet or netlink socket of
+ * `e` has the socket for the whole of it, so that what one call finds, takes
+ * and reports is of one state of it. A stream's calls take their socket
+ * themselves, and so do shutdown, getpeername and the options, and a netlink
+ * send goes without (`netlink_send`). */
 static int call_has_socket(int call, const fd_entry_t *e)
 {
     if (!fd_net_unlocked(e) || e->sock->type == SOCK_STREAM) {
         return 0;
     }
     switch (call) {
+    case SC_SEND:
+    case SC_SENDTO:
+    case SC_SENDMSG:
+        return e->sock->family != AF_NETLINK;
     case SC_BIND:
     case SC_CONNECT:
     case SC_GETSOCKNAME:
-    case SC_SEND:
     case SC_RECV:
-    case SC_SENDTO:
     case SC_RECVFROM:
-    case SC_SENDMSG:
     case SC_RECVMSG:
         return 1;
     default:
@@ -6221,15 +6224,6 @@ static int32_t socket_unlocked(int call, fd_entry_t *e, const unsigned long *arg
     return rc;
 }
 
-/** Whether sub-call `call` with `args` makes a socket that `fd_net_unlocked`
- * admits. */
-static int makes_unlocked(int call, const unsigned long *args)
-{
-    uint32_t family = (uint32_t)args[0];
-
-    return call == SC_SOCKET && (family == AF_INET || family == AF_INET6 || family == AF_PACKET);
-}
-
 /**
  * Whether sub-call `call` with the arguments `args` on the descriptor `e` is
  * a recv(2), or a recvfrom(2) with no address, that finds a TCP socket empty
@@ -6255,10 +6249,9 @@ static int recv_finds_empty(int call, const unsigned long *args, const fd_entry_
  * -EINVAL for an unknown sub-call or for a native message call whose flags
  * have MSG_CMSG_COMPAT (`cmsg_compat_refused`). The descriptor is looked up
  * once, so that a dup2 by another sharer of the table cannot put another kind
- * of socket under a call already begun. The calls of local sockets and of
- * the sockets `fd_net_unlocked` admits run without the big lock
- * (`socket_unlocked`), and the others, a netlink socket's and the kernel's
- * ping among them, take it around their body.
+ * of socket under a call already begun. The making of a socket and the calls of
+ * those `fd_net_unlocked` admits run without the big lock (`socket_unlocked`),
+ * and the others, the kernel's ping among them, take it around their body.
  */
 int32_t socket_call(int call, unsigned long *args)
 {
@@ -6289,7 +6282,7 @@ int32_t socket_call(int call, unsigned long *args)
     if (recv_finds_empty(call, args, e)) {
         return -EAGAIN;
     }
-    if (fd_net_unlocked(e) || makes_unlocked(call, args)) {
+    if (fd_net_unlocked(e) || call == SC_SOCKET) {
         return socket_unlocked(call, e, args, 0);
     }
 

@@ -114,7 +114,8 @@ int rtl8139_init(struct netdev *nd, int nth);
  * Returns `NETDEV_TX_DROPPED`, with a warning in the log, for a frame of
  * more than RTL_TX_BUF_SIZE bytes, and `NETDEV_TX_OK` otherwise. The slot is
  * not checked for a frame still being sent: QEMU's card finishes each one as
- * its length is written. Takes `net_lock`, and may be called with it held.
+ * its length is written. Takes `net_link_enter`, inside a bracket or outside
+ * one.
  */
 int rtl8139_tx(void *dev, const uint8_t *data, uint16_t len);
 

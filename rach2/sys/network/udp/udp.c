@@ -1,5 +1,5 @@
 /*
- * udp.c: UDP, as udp.h describes it: the list of bindings, which maps a port
+ * udp.c: UDP, as udp.h describes it: the table of bindings, which maps a port
  * at an address of this machine, or at any (`local_ip` 0), to a socket, and
  * the datagrams received and sent. The 8-byte header is, big-endian, the
  * source port, destination port, length and checksum.
@@ -22,17 +22,22 @@
 #include "../../mm/kheap.h"
 
 /* A destination port and the socket that receives its datagrams: one record
-   from the heap for each binding, on a list, the newest first. */
+   from the heap for each binding. */
 typedef struct udp_binding {
     struct udp_binding *next;
     uint16_t port;
     struct socket *sock;
 } udp_binding_t;
 
-static udp_binding_t *bindings;
+/* The bindings, each in the chain of its port, the newest first, as Linux's
+ * udp_table keeps them. They change in a `net_lock` bracket alone, so a
+ * datagram walks its port's chain beside others and takes no lock. */
+#define UDP_HASH_SIZE 1024
+static udp_binding_t *udp_hash[UDP_HASH_SIZE];
+#define UDP_CHAIN(port) (udp_hash[(port) & (UDP_HASH_SIZE - 1)])
 
 /* The bindings of each port, indexed by port, which `udp_bind_ephemeral`
- * reads in place of the list. Every port is counted, since a write of
+ * reads in place of the chains. Every port is counted, since a write of
  * ip_local_port_range may move the ephemeral range over ports bound
  * before it. */
 static uint32_t udp_ports[65536];
@@ -78,7 +83,7 @@ static int udp_may_share(const struct socket *b, const struct socket *s)
 
 /** Two bindings to different addresses do not meet, as on Linux:
  * 127.0.0.1 and an interface's address may each have a server on port 53.
- * Two that meet must be allowed to share (`udp_may_share`). The list is
+ * Two that meet must be allowed to share (`udp_may_share`). The chain is
  * searched only for a port `udp_ports` counts a binding of, so that an
  * ephemeral bind reads no other socket's binding. */
 int udp_bind(uint16_t port, struct socket *sock)
@@ -89,7 +94,7 @@ int udp_bind(uint16_t port, struct socket *sock)
 
     flags = net_lock();
 
-    for (b = udp_ports[port] ? bindings : NULL; b; b = b->next) {
+    for (b = udp_ports[port] ? UDP_CHAIN(port) : NULL; b; b = b->next) {
         if (b->port == port && (!b->sock || socket_bind_conflict(b->sock, sock)) &&
             !udp_may_share(b->sock, sock)) {
             met = 1;
@@ -109,8 +114,8 @@ int udp_bind(uint16_t port, struct socket *sock)
     }
     b->port = port;
     b->sock = sock;
-    b->next = bindings;
-    bindings = b;
+    b->next = UDP_CHAIN(port);
+    UDP_CHAIN(port) = b;
     udp_port_count(port, 1);
     net_unlock(flags);
     return 0;
@@ -157,7 +162,8 @@ uint16_t udp_bind_ephemeral(struct socket *sock)
 /**
  * Bindings are matched by socket and not by port: two sockets may share a
  * port, and releasing the first entry with that port would take the other
- * one's binding away and leave this one's behind.
+ * one's binding away and leave this one's behind. The socket's are all in the
+ * chain of its `local_port`.
  */
 void udp_unbind(struct socket *sock)
 {
@@ -165,7 +171,7 @@ void udp_unbind(struct socket *sock)
     uint32_t flags;
 
     flags = net_lock();
-    link = &bindings;
+    link = &UDP_CHAIN(sock->local_port);
     while (*link) {
         udp_binding_t *b = *link;
 
@@ -239,7 +245,7 @@ static struct socket *udp_reuseport_pick(struct socket *first, net_addr_t dst, u
     const udp_binding_t *b;
     uint32_t n = 0, pick, h, i;
 
-    for (b = bindings; b; b = b->next) {
+    for (b = UDP_CHAIN(dst_port); b; b = b->next) {
         if (b->port == dst_port && udp_reuseport_member(b->sock, first, dst)) {
             n++;
         }
@@ -253,7 +259,7 @@ static struct socket *udp_reuseport_pick(struct socket *first, net_addr_t dst, u
     }
     h *= 0x9E3779B1u;
     pick = (uint32_t)(((uint64_t)h * n) >> 32);
-    for (b = bindings; b; b = b->next) {
+    for (b = UDP_CHAIN(dst_port); b; b = b->next) {
         if (b->port == dst_port && udp_reuseport_member(b->sock, first, dst) && pick-- == 0) {
             return b->sock;
         }
@@ -303,7 +309,7 @@ static int udp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *nh, 
         uint16_t src_port = read16be(data + 0);
         const udp_binding_t *b;
 
-        for (b = bindings; b; b = b->next) {
+        for (b = UDP_CHAIN(dst_port); b; b = b->next) {
             struct socket *cand = b->sock;
 
             if (b->port != dst_port || !cand || !socket_address_matches(cand, dst_ip)) {
@@ -364,7 +370,7 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
     if (udp_len < UDP_HDR_SIZE) {
         return;
     }
-    for (b = udp_ports[local_port] ? bindings : NULL; b; b = b->next) {
+    for (b = UDP_CHAIN(local_port); b; b = b->next) {
         struct socket *cand = b->sock;
 
         if (b->port != local_port || !cand || !socket_address_matches(cand, local)) {
@@ -403,7 +409,7 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
 /**
  * Choose the interface and source of a datagram from `sock` to the IPv6
  * `dst` under the control messages `opt`, into `*dst` and `*from`, as
- * `udp_tx` says. Returns 0 or a negative errno. The caller holds net_lock.
+ * `udp_tx` says. Returns 0 or a negative errno. The caller is in a bracket.
  */
 static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct net_txopt *opt,
                       net_addr_t *from)
@@ -441,7 +447,7 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
  * and its source, which must be this machine's, or with none the socket's
  * bound address, else for a group IP_MULTICAST_IF's (`net_addr_mcast4`), as
  * Linux's udp_sendmsg chooses them. Returns 0 or a negative errno. The caller
- * holds net_lock.
+ * is in a bracket.
  */
 static int udp_route4(const struct socket *sock, net_addr_t dst, const struct net_txopt *opt,
                       net_addr_t *from, int *oif)
@@ -469,7 +475,7 @@ static int udp_route4(const struct socket *sock, net_addr_t dst, const struct ne
  * Sum and send the IPv6 datagram of `len` bytes at `buf`, its UDP header
  * first, from `from` to `dst` with the hop limit and class of the control
  * messages `opt`, else the socket's, and its multicast loop, as `udp_tx`
- * says. Returns what `ip6_tx_opts` returned. The caller holds net_lock.
+ * says. Returns what `ip6_tx_opts` returned. The caller is in a bracket.
  */
 static int udp_tx6(const struct socket *sock, net_addr_t from, net_addr_t dst, uint8_t *buf,
                    uint16_t len, const struct net_txopt *opt)
@@ -506,7 +512,7 @@ int udp_tx(const struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, uint
     }
 
     udp_len = (uint16_t)(UDP_HDR_SIZE + plen);
-    flags = net_lock();
+    flags = net_enter();
     was = ip_ns;
     was_mark = ip_mark;
     was_tos = ip_tos;

@@ -1,4 +1,13 @@
-/* Track confirmed IPv4 and IPv6 flows, with both directions indexed. */
+/*
+ * Track confirmed IPv4 and IPv6 flows, with both directions indexed.
+ *
+ * Packets run here beside each other (net.h), as in Linux's nf_conntrack. A
+ * packet finds its flow in the table under RCU and takes no lock; `ct_lock`
+ * guards every change of the table and of what counts it, and a flow's own
+ * lock what its packets change of it. A flow leaves the table once, and its
+ * memory after a grace period, so whoever found it may go on with it in the
+ * same bracket. `ct_lock` comes before a flow's, and nobody takes both.
+ */
 
 #include "conntrack.h"
 #include "../net_hook.h"
@@ -12,6 +21,8 @@
 #include "../../lib/krandom.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/rcu.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../proc/smp.h"
 #include "../../timer.h"
@@ -20,6 +31,7 @@
 #define CT_SWEEP       512u /* buckets looked at once a second */
 #define CT_SWEEP_ALL   64u  /* ticks between two sweeps of a full table */
 #define CT_MAX         8192u
+#define CT_NEW_TICKS   (30u * TICK_HZ) /* until the flow's first packet sets its own */
 #define CT_NS_MAX      2048u
 #define IPS_SEEN_REPLY 2u
 #define IPS_ASSURED    4u
@@ -40,41 +52,53 @@ struct ct_domain {
 struct ct_key {
     struct ct_tuple tuple;
     struct ct_flow *flow;
-    struct ct_key *next;
+    struct ct_key *next; /* read under RCU, and kept when the key leaves */
     struct ct_key **prev;
 };
 
 struct ct_flow {
     struct ct_key dir[2]; /* original, then reply */
+    const struct netns *ns;
     struct ct_domain *domain;
     struct ct_flow *next;
     struct ct_flow **prev;
-    uint64_t expires; /* timer tick at which the entry stops matching */
+    struct rcu_head rcu;
+    int gone; /* out of the table, under `ct_lock` */
     uint32_t id;
+    unsigned nat; /* address or port bindings made in each direction */
+    /* The tick at which the entry stops matching, and the mark: a word each,
+     * which a packet writes and reads whole. */
+    uint32_t expires;
     uint32_t mark;
+    /* What `lock` guards, changed by the flow's packets. */
+    struct spinlock lock;
     uint32_t syn_end[2]; /* first sequence after each direction's SYN */
     uint32_t fin_end[2]; /* first sequence after each direction's FIN */
     unsigned syn;        /* directions whose SYN has passed */
     unsigned ack;        /* directions whose SYN has been acknowledged */
     unsigned fin;        /* directions whose FIN has passed */
     unsigned fin_ack;    /* directions whose FIN has been acknowledged */
-    unsigned nat;        /* address or port bindings made in each direction */
     int seen_reply;
     int reset;
 };
 
 static struct ct_key *buckets[CT_BUCKETS];
+static uint32_t salt;
+
+/* What guards the chains of `buckets`, the domains and their lists, a flow's
+ * `gone`, and all of the counts below. A packet of a flow that is there takes
+ * it never, so one is enough for the whole table. */
+static struct spinlock ct_lock = SPINLOCK_INIT_NAMED("conntrack");
 static struct ct_domain *domains;
 static unsigned count;
-static unsigned translated;
+static unsigned translated; /* also read without the lock (`ct_nat_active`) */
 static unsigned sweep;
 static uint64_t swept_all; /* the tick of the last sweep of a full table */
+static uint32_t last_id;
 
 /* The timer of the sweeps, which runs while there is a flow. */
 static void ct_sweep(void);
-static struct bkl_timer sweeper = NET_TIMER_INIT(ct_sweep, BKL_TICK_NETLINK);
-static uint32_t salt;
-static uint32_t last_id;
+static struct bkl_timer sweeper = NET_TIMER_BESIDE_INIT(ct_sweep, BKL_TICK_NETLINK);
 
 /** Add one byte to a Jenkins one-at-a-time hash. */
 static uint32_t ct_hash_byte(uint32_t h, uint8_t b)
@@ -120,8 +144,17 @@ static int ct_same(const struct ct_tuple *a, const struct ct_tuple *b)
            ip6_equal(a->dst, b->dst);
 }
 
+/** Whether `f` has ended by the tick `now`. The longest flow is far shorter
+ * than the 2^31 ticks in which the difference keeps its sign, and one that has
+ * ended is swept out in seconds. */
+static int ct_ended(const struct ct_flow *f, uint64_t now)
+{
+    return (int32_t)(f->expires - (uint32_t)now) <= 0;
+}
+
 /** Unlink a key if it was indexed. A tuple identical to its own reverse
- * uses only its original key. */
+ * uses only its original key. The key keeps its `next`, along which a packet
+ * that is at it goes on. */
 static void ct_unlink(struct ct_key *key)
 {
     if (key->prev) {
@@ -132,11 +165,23 @@ static void ct_unlink(struct ct_key *key)
     }
 }
 
-/** Free a confirmed flow and, when it was the last, its empty domain. */
+/** Free the flow that left the table a grace period ago. */
+static void ct_free(struct rcu_head *head)
+{
+    kfree((char *)head - offsetof(struct ct_flow, rcu));
+}
+
+/** Take a confirmed flow out of the table and, when it was the last, free its
+ * empty domain; nothing when another processor took it out first. The caller
+ * holds `ct_lock`, and may use the flow until its bracket ends. */
 static void ct_remove(struct ct_flow *f)
 {
     struct ct_domain *d = f->domain;
 
+    if (f->gone) {
+        return;
+    }
+    f->gone = 1;
     ct_unlink(&f->dir[0]);
     ct_unlink(&f->dir[1]);
     *f->prev = f->next;
@@ -144,7 +189,7 @@ static void ct_remove(struct ct_flow *f)
         f->next->prev = f->prev;
     }
     translated -= f->nat != 0;
-    kfree(f);
+    call_rcu(&f->rcu, ct_free);
     count--;
     if (--d->count == 0) {
         *d->prev = d->next;
@@ -155,22 +200,24 @@ static void ct_remove(struct ct_flow *f)
     }
 }
 
-/** Look up a live key under net_lock. The returned key stays in the table
- * until the next removal. */
+/** Look up a live key in a bracket, whose read section keeps the key returned
+ * and its flow until it ends, though another processor may take them out of
+ * the table meanwhile. */
 static struct ct_key *ct_find(const struct netns *ns, const struct ct_tuple *tuple, uint64_t now)
 {
     struct ct_key *key;
 
-    for (key = buckets[ct_bucket(ns, tuple)]; key; key = key->next) {
-        if (key->flow->expires > now && key->flow->domain->ns == ns &&
-            ct_same(tuple, &key->tuple)) {
+    for (key = rcu_dereference(struct ct_key, buckets[ct_bucket(ns, tuple)]); key;
+         key = rcu_dereference(struct ct_key, key->next)) {
+        if (!ct_ended(key->flow, now) && key->flow->ns == ns && ct_same(tuple, &key->tuple)) {
             return key;
         }
     }
     return NULL;
 }
 
-/** Find an occupied namespace's connection table. */
+/** Find an occupied namespace's connection table. The caller holds `ct_lock`,
+ * or the stack to itself. */
 static struct ct_domain *ct_domain_find(const struct netns *ns)
 {
     struct ct_domain *d;
@@ -183,8 +230,8 @@ static struct ct_domain *ct_domain_find(const struct netns *ns)
     return NULL;
 }
 
-/** Find a namespace's record or allocate an empty one. Its caller adds
- * the first flow before releasing the lock. */
+/** Find a namespace's record or allocate an empty one. The caller holds
+ * `ct_lock`, and adds the first flow before it lets go. */
 static struct ct_domain *ct_domain_get(const struct netns *ns)
 {
     struct ct_domain *d = ct_domain_find(ns);
@@ -205,11 +252,12 @@ static struct ct_domain *ct_domain_get(const struct netns *ns)
     return d;
 }
 
-/** Index a directional key. */
+/** Index a directional key of a flow whose members a packet reads are all
+ * set, since another processor may find it at once. */
 static void ct_link(struct ct_flow *f, unsigned dir)
 {
     struct ct_key *key = &f->dir[dir];
-    struct ct_key **head = &buckets[ct_bucket(f->domain->ns, &key->tuple)];
+    struct ct_key **head = &buckets[ct_bucket(f->ns, &key->tuple)];
 
     key->flow = f;
     key->prev = head;
@@ -217,10 +265,11 @@ static void ct_link(struct ct_flow *f, unsigned dir)
     if (*head) {
         (*head)->prev = &key->next;
     }
-    *head = key;
+    rcu_assign_pointer(*head, key);
 }
 
-/** Free the flows of the next `n` buckets that ended by the tick `now`. */
+/** Take out the flows of the next `n` buckets that ended by the tick `now`.
+ * The caller holds `ct_lock`. */
 static void ct_reap(unsigned n, uint64_t now)
 {
     while (n-- != 0) {
@@ -229,7 +278,7 @@ static void ct_reap(unsigned n, uint64_t now)
         while (key) {
             struct ct_key *next = key->next;
 
-            if (key->flow->expires <= now) {
+            if (ct_ended(key->flow, now)) {
                 if (next && next->flow == key->flow) {
                     next = next->next;
                 }
@@ -246,15 +295,18 @@ static void ct_reap(unsigned n, uint64_t now)
  * its place in the counts wait for this. */
 static void ct_sweep(void)
 {
+    spin_lock(&ct_lock);
     ct_reap(CT_SWEEP, tick_count());
     if (count) {
         bkl_timer_in(&sweeper, TICK_HZ);
     }
+    spin_unlock(&ct_lock);
 }
 
 /** Return whether `ns` may have one more flow. A full table is first rid of
  * the flows that have ended, at most once in CT_SWEEP_ALL ticks, since a
- * sender of many flows could ask for it with each. */
+ * sender of many flows could ask for it with each. The caller holds
+ * `ct_lock`. */
 static int ct_room(const struct netns *ns)
 {
     const struct ct_domain *d = ct_domain_find(ns);
@@ -272,37 +324,22 @@ static int ct_room(const struct netns *ns)
     return count < CT_MAX && (!d || d->count < CT_NS_MAX);
 }
 
-/** Add an original and reply key, bounded per namespace and for the whole
- * machine. No key found before may be used after it, since it may free flows
- * that have ended. The caller supplies a live deadline before dropping the
- * lock. */
-static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *original,
-                                 const struct ct_tuple *reply, unsigned nat)
+/** Add the new flow `f`, whose tuples, namespace and deadline are set, bounded
+ * per namespace and for the whole machine. Returns 1, or 0 with no room or no
+ * memory. The caller holds `ct_lock`. */
+static int ct_insert(struct ct_flow *f)
 {
-    struct ct_flow *f;
-    struct ct_domain *d;
+    struct ct_domain *d = ct_room(f->ns) ? ct_domain_get(f->ns) : NULL;
 
-    if (!ct_room(ns)) {
-        return NULL;
-    }
-    f = kzalloc(sizeof(*f));
-    if (!f) {
-        return NULL;
-    }
-    d = ct_domain_get(ns);
     if (!d) {
-        kfree(f);
-        return NULL;
+        return 0;
     }
     f->domain = d;
     if (last_id == (uint32_t)-1) {
         last_id = 0;
     }
     f->id = ++last_id;
-    f->nat = nat;
-    translated += nat != 0;
-    f->dir[0].tuple = *original;
-    f->dir[1].tuple = *reply;
+    translated += f->nat != 0;
     ct_link(f, 0);
     if (!ct_same(&f->dir[0].tuple, &f->dir[1].tuple)) {
         ct_link(f, 1);
@@ -317,7 +354,7 @@ static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *
     if (count++ == 0) {
         bkl_timer_in(&sweeper, TICK_HZ);
     }
-    return f;
+    return 1;
 }
 
 /** Whether this ICMP message may report an error from another flow. */
@@ -438,7 +475,7 @@ static unsigned ct_classify(const struct net_pkt *pkt, struct ct_packet *p, stru
 {
     const uint8_t *seg;
     struct ct_flow *f;
-    int rc;
+    int rc, reopens = 0, valid = 1;
     unsigned dir;
 
     *key = NULL;
@@ -461,15 +498,25 @@ static unsigned ct_classify(const struct net_pkt *pkt, struct ct_packet *p, stru
     *key = ct_packet_key(pkt, &p->tuple, now);
     f = *key ? (*key)->flow : NULL;
     dir = f && *key == &f->dir[1];
-    if (f && p->tuple.proto == IP_PROTO_TCP && ct_tcp_reopens(f, dir, seg)) {
+    if (f && p->tuple.proto == IP_PROTO_TCP) {
+        spin_lock(&f->lock);
+        reopens = ct_tcp_reopens(f, dir, seg);
+        valid = ct_tcp_valid(f, dir, seg);
+        spin_unlock(&f->lock);
+    }
+    if (reopens) {
+        spin_lock(&ct_lock);
         ct_remove(f);
+        spin_unlock(&ct_lock);
         f = NULL;
         *key = NULL;
         dir = 0;
     }
-    if ((p->tuple.proto == IP_PROTO_TCP && !ct_tcp_valid(f, dir, seg)) ||
-        (!f && ((p->tuple.proto == IP_PROTO_ICMP && p->tuple.icmp_type == 0) ||
-                (p->tuple.proto == IP6_NH_ICMP6 && p->tuple.icmp_type == 129)))) {
+    if (!f && p->tuple.proto == IP_PROTO_TCP) {
+        valid = ct_tcp_valid(NULL, 0, seg);
+    }
+    if (!valid || (!f && ((p->tuple.proto == IP_PROTO_ICMP && p->tuple.icmp_type == 0) ||
+                          (p->tuple.proto == IP6_NH_ICMP6 && p->tuple.icmp_type == 129)))) {
         *key = NULL;
         return CT_INVALID;
     }
@@ -559,13 +606,16 @@ static int ct_nat_collision(const struct netns *ns, const struct ct_tuple *tuple
     return ct_find(ns, &reply, now) != NULL;
 }
 
-/** Choose a free TCP or UDP port or echo identifier for the new reply. */
+/** Choose a free TCP or UDP port or echo identifier for the new reply. The
+ * search for a source's begins at a random one of the range, as Linux's
+ * nf_nat_l4proto_unique_tuple does: two processors that search at once from the
+ * same one would take the same, and `ct_confirm` drops the second's packet. */
 static int ct_nat_port(const struct netns *ns, struct ct_tuple *tuple, int source,
                        const struct ct_nat_range *range, uint64_t now)
 {
     int ports = tuple->proto == IP_PROTO_TCP || tuple->proto == IP_PROTO_UDP;
     uint16_t *port = source || !ports ? &tuple->sport : &tuple->dport;
-    unsigned candidate, first, span, attempt;
+    unsigned first, span, start, attempt;
 
     if (range->ports && (!ports || range->last < range->first)) {
         return -EINVAL;
@@ -579,9 +629,9 @@ static int ct_nat_port(const struct netns *ns, struct ct_tuple *tuple, int sourc
     }
     first = range->ports ? range->first : ports ? 1024u : 0;
     span = (range->ports ? range->last : 65535u) - first + 1;
-    candidate = first;
-    for (attempt = 0; attempt < span && attempt <= CT_MAX; attempt++, candidate++) {
-        *port = (uint16_t)candidate;
+    start = source || !ports ? krandom_u32() % span : 0;
+    for (attempt = 0; attempt < span && attempt <= CT_MAX; attempt++) {
+        *port = (uint16_t)(first + (start + attempt) % span);
         if (!ct_nat_collision(ns, tuple, now)) {
             return 0;
         }
@@ -623,7 +673,7 @@ int ct_nat_bind(struct net_pkt *pkt, int source, const struct ct_nat_range *rang
 
 /** Advance the TCP opening and closing state after an accepted segment of
  * `len` bytes at `seg`. Returns the number of seconds to keep the refreshed
- * entry. */
+ * entry. The caller holds the flow's lock. */
 static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *seg, uint32_t len)
 {
     unsigned flags = seg[13];
@@ -658,20 +708,46 @@ static unsigned ct_tcp_refresh(struct ct_flow *f, unsigned dir, const uint8_t *s
     return f->seen_reply ? 60 : 120;
 }
 
-/** Index a new connection with the original tuple and the wire reply.
- * A translated packet must have a binding before being sent or delivered. */
-static struct ct_flow *ct_confirm_new(const struct net_pkt *pkt, const struct ct_tuple *tuple,
-                                      uint64_t now)
+/** Index a new connection with the original tuple and the wire reply, and
+ * return its original key, or NULL with no room. A translated packet must have
+ * a binding before being sent or delivered. Another processor may have indexed
+ * the connection since the packet was classified, from its first packet in
+ * either direction: the packet is then one of that flow, and its key is
+ * returned, but for a translated one, whose binding the other has taken. */
+static struct ct_key *ct_confirm_new(const struct net_pkt *pkt, const struct ct_tuple *tuple,
+                                     uint64_t now)
 {
     const struct ct_path *ct = pkt->ct;
-    const struct ct_tuple *original = ct && ct->nat ? &ct->tuple : tuple;
-    struct ct_tuple reply;
+    unsigned nat = ct ? ct->nat : 0;
+    struct ct_flow *f = kzalloc(sizeof(*f));
+    struct ct_key *key;
+    int added = 0;
 
-    ct_tuple_reverse(&reply, tuple);
-    if (ct && ct->nat && (ct_find(pkt->ns, original, now) || ct_find(pkt->ns, &reply, now))) {
+    if (!f) {
         return NULL;
     }
-    return ct_insert(pkt->ns, original, &reply, ct ? ct->nat : 0);
+    spin_lock_init(&f->lock, "ct_flow");
+    f->ns = pkt->ns;
+    f->nat = nat;
+    f->dir[0].tuple = nat ? ct->tuple : *tuple;
+    ct_tuple_reverse(&f->dir[1].tuple, tuple);
+    f->expires = (uint32_t)now + CT_NEW_TICKS;
+    spin_lock(&ct_lock);
+    key = ct_find(f->ns, &f->dir[0].tuple, now);
+    if (!key && nat) {
+        key = ct_find(f->ns, &f->dir[1].tuple, now);
+    }
+    if (!key) {
+        added = ct_insert(f);
+        key = added ? &f->dir[0] : NULL;
+    } else if (nat) {
+        key = NULL;
+    }
+    spin_unlock(&ct_lock);
+    if (!added) {
+        kfree(f);
+    }
+    return key;
 }
 
 /** Confirm an accepted datagram at the end of LOCAL_IN or POST_ROUTING.
@@ -681,7 +757,7 @@ static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
     struct ct_key *key;
     struct ct_packet p;
     struct ct_flow *f;
-    unsigned state, dir, seconds;
+    unsigned state, dir, seconds = 30;
     uint64_t now = tick_count();
 
     (void)priv;
@@ -690,36 +766,41 @@ static int ct_confirm(void *priv, struct net_pkt *pkt, int point)
     if (state != CT_NEW && state != CT_ESTABLISHED) {
         return NET_ACCEPT;
     }
-    f = key ? key->flow : ct_confirm_new(pkt, &p.tuple, now);
-    if (!f) {
+    if (!key) {
+        key = ct_confirm_new(pkt, &p.tuple, now);
+    }
+    if (!key) {
         return pkt->ct && pkt->ct->nat ? NET_DROP : NET_ACCEPT;
     }
+    f = key->flow;
     if (pkt->ct && pkt->ct->marked) {
         f->mark = pkt->ct->mark;
     }
     dir = key == &f->dir[1];
+    spin_lock(&f->lock);
     f->seen_reply |= dir;
-    seconds = 30;
     if (p.tuple.proto == IP_PROTO_TCP) {
         seconds = ct_tcp_refresh(f, dir, pkt->data + p.offset, p.len);
     } else if (p.tuple.proto == IP_PROTO_UDP && f->seen_reply) {
         seconds = 120;
     }
-    f->expires = now + (uint64_t)seconds * TICK_HZ;
+    f->expires = (uint32_t)now + seconds * TICK_HZ;
+    spin_unlock(&f->lock);
     return NET_ACCEPT;
 }
 
 void ct_ns_gone(const struct netns *ns)
 {
-    struct ct_domain *d = ct_domain_find(ns);
-    struct ct_flow *f = d ? d->flows : NULL;
+    struct ct_domain *d;
+    struct ct_flow *f, *next;
 
-    while (f) {
-        struct ct_flow *next = f->next;
-
+    spin_lock(&ct_lock);
+    d = ct_domain_find(ns);
+    for (f = d ? d->flows : NULL; f; f = next) {
+        next = f->next;
         ct_remove(f);
-        f = next;
     }
+    spin_unlock(&ct_lock);
 }
 
 int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows)
@@ -745,7 +826,7 @@ int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows)
     }
     now = tick_count();
     for (f = d->flows; f; f = f->next) {
-        if (f->expires <= now || (family != -1 && f->dir[0].tuple.family != family)) {
+        if (ct_ended(f, now) || (family != -1 && f->dir[0].tuple.family != family)) {
             continue;
         }
         out[n].tuple[0] = f->dir[0].tuple;
@@ -758,7 +839,7 @@ int ct_snapshot(const struct netns *ns, int family, struct ct_row **rows)
         if (f->ack == 3 || (f->dir[0].tuple.proto == IP_PROTO_UDP && f->seen_reply)) {
             out[n].status |= IPS_ASSURED;
         }
-        out[n].seconds = (uint32_t)tick_div(f->expires - now + TICK_HZ - 1, TICK_HZ, 0);
+        out[n].seconds = (f->expires - (uint32_t)now + TICK_HZ - 1) / TICK_HZ;
         n++;
     }
     net_unlock(lock);
@@ -773,7 +854,9 @@ int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32
     if (!key || (id && *id != key->flow->id)) {
         return -ENOENT;
     }
+    spin_lock(&ct_lock);
     ct_remove(key->flow);
+    spin_unlock(&ct_lock);
     return 0;
 }
 

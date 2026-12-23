@@ -58,12 +58,11 @@ int cpu_bandwidth_stat(struct cgroup *group, uint32_t *periods, uint32_t *thrott
 int freezer_register(void);
 
 /** The CPU cap's park: wait out the period of a throttled thread's group.
- * Returns 1 when it waited. With the big lock held, at a return to user
- * mode. */
+ * Returns 1 when it waited. At a return to user mode, with no lock held. */
 int cpu_park(void);
 
 /** The freezer's park: wait for a frozen thread's thaw or SIGKILL. Returns
- * 1 when it waited. With the big lock held, at a return to user mode. */
+ * 1 when it waited. At a return to user mode, with no lock held. */
 int freezer_park(void);
 
 #endif

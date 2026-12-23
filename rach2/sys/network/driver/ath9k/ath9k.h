@@ -18,10 +18,10 @@
  * member of `struct ath9k` named after it and the calls declared under
  * its name below, and reaches the chip only through io.h.
  *
- * Every call below runs with the kernel lock held. "Worker" means the
- * wireless worker of ../../wireless/work.h, which may sleep; "interrupt"
- * means the card's interrupt handler or the timer's look that stands in for
- * it, which may not. Calls return 0 or a negative errno unless they say
+ * "Worker" below means the wireless worker of ../../wireless/work.h, which
+ * may sleep; "interrupt" means the card's interrupt handler or the timer's
+ * look that stands in for it, which may not and which holds the card's lock,
+ * `lock` of struct ath9k. Calls return 0 or a negative errno unless they say
  * otherwise.
  *
  * The EEPROM's layout at the end of this file is ath9k's ar9003_eeprom.h
@@ -45,6 +45,7 @@
 #define _ATH9K_H_
 
 #include "../../../lib/kint.h"
+#include "../../../lib/spinlock.h"
 #include "../../../pci.h"
 #include "../../wireless/wireless.h"
 #include "reg.h"
@@ -992,6 +993,9 @@ struct ath9k_stats {
 
 /* The card. One exists, pci.c's; a host test makes its own. */
 struct ath9k {
+    /* What the message's handler and the looks share with the worker
+     * (Readme.md, "The card's lock"). */
+    struct spinlock lock;
     const struct ath9k_io *io; /* io.h's indirection */
     void *io_ctx;
     struct wlan_radio radio; /* registered with radio.priv pointing here */
@@ -1243,7 +1247,7 @@ void ath9k_dma_free(struct ath9k *ah, void *page);
 void ath9k_mac_init_queues(struct ath9k *ah);
 
 /** Push the descriptor chain at `bus` to queue `qnum`'s FIFO and start it.
- * Interrupt or worker. */
+ * The card's lock is held. */
 void ath9k_mac_tx_push(struct ath9k *ah, unsigned qnum, uint32_t bus);
 
 /** Stop queue `qnum`, waiting for its frames to leave. -ETIMEDOUT on a
@@ -1269,8 +1273,8 @@ void ath9k_mac_set_filter(struct ath9k *ah, unsigned filters);
 void ath9k_mac_set_address(struct ath9k *ah);
 void ath9k_mac_set_bssid(struct ath9k *ah, const uint8_t bssid[6], unsigned aid);
 
-/** Enable the interrupts of mac.imask; disable all, waiting for none to be
- * in flight. Interrupt or worker. */
+/** Enable the interrupts of mac.imask; disable all. The card's lock is held,
+ * so no handler runs, and one that comes after a disable touches nothing. */
 void ath9k_mac_intr_enable(struct ath9k *ah);
 void ath9k_mac_intr_disable(struct ath9k *ah);
 
@@ -1305,7 +1309,7 @@ int ath9k_rx_start(struct ath9k *ah);
 int ath9k_rx_stop(struct ath9k *ah, int keep);
 
 /** Hand each completed buffer of FIFO `hp` to wlan_radio_rx and give it
- * back to the chip. Interrupt. Returns the frames delivered. */
+ * back to the chip. The card's lock is held. Returns the frames delivered. */
 unsigned ath9k_rx_service(struct ath9k *ah, int hp);
 
 /** The length of the 802.11 header of a frame whose frame control is
@@ -1326,8 +1330,8 @@ void ath9k_tx_free(struct ath9k *ah);
 int ath9k_tx(struct ath9k *ah, const uint8_t *frame, unsigned len, const struct wlan_tx_info *info);
 
 /** Read the status ring and report each finished frame with
- * wlan_radio_tx_status, an aggregate's through ampdu.c. Interrupt. Returns
- * the chains finished. */
+ * wlan_radio_tx_status, an aggregate's through ampdu.c. The card's lock is
+ * held. Returns the chains finished. */
 unsigned ath9k_tx_service(struct ath9k *ah);
 
 /** Report every accepted frame as failed and empty the queues, after the
@@ -1342,8 +1346,8 @@ int ath9k_tx_ok(const struct ar9003_txs *ts, int ack);
  * for at most 20 ms; 0, or -ETIMEDOUT while one still does. Worker. */
 int ath9k_tx_flush_key(struct ath9k *ah, int keyix);
 
-/** Whether a frame accepted for transmit names key entry `keyix`.
- * Interrupts off. */
+/** Whether a frame accepted for transmit names key entry `keyix`. The
+ * card's lock is held. */
 int ath9k_tx_names_key(struct ath9k *ah, int keyix);
 
 /** Say whether every accepted frame has finished, dropping none. `hold` != 0
@@ -1363,22 +1367,23 @@ int ath9k_rate_index(const struct ath9k *ah, unsigned code, uint8_t *flags);
 #define ATH9K_TX_STALE 0x04 /* never sent: its key was replaced */
 
 /** Report slot `s` finished, ATH9K_TX_* in `how`, with status `ts` of
- * `chain`, and count it; the driver's own frames go to nobody. Interrupt. */
+ * `chain`, and count it; the driver's own frames go to nobody. The card's
+ * lock is held. */
 void ath9k_tx_report(struct ath9k *ah, const struct ath9k_tx_slot *s,
                      const struct ath9k_tx_chain *chain, const struct ar9003_txs *ts, unsigned how);
 
 /** Report `chain`'s tries to rate control with no frame, for a chain whose
- * frames all stay in the ring. Interrupt. */
+ * frames all stay in the ring. The card's lock is held. */
 void ath9k_tx_report_tries(struct ath9k *ah, const struct ath9k_tx_chain *chain,
                            const struct ar9003_txs *ts);
 
 /** Retire the oldest chain of queue `q` after its status: its slots whose
  * bit is set in `keep` stay, in order, to be pushed again after the chains
- * the FIFO still holds; the rest leave the ring. Interrupt. */
+ * the FIFO still holds; the rest leave the ring. The card's lock is held. */
 void ath9k_tx_retire(struct ath9k *ah, struct ath9k_txq *q, uint32_t keep);
 
 /** Queue the driver's own frame of `len` bytes on info->ac's queue, as
- * ath9k_tx does, with no status to the station. Any context. */
+ * ath9k_tx does, with no status to the station. The card's lock is held. */
 int ath9k_tx_own(struct ath9k *ah, const uint8_t *frame, unsigned len,
                  const struct wlan_tx_info *info);
 
@@ -1394,8 +1399,8 @@ int ath9k_key_set(struct ath9k *ah, const uint8_t peer[6], const struct wlan_key
  * replaced it. Worker. */
 void ath9k_key_clear(struct ath9k *ah, int slot, const uint8_t peer[6], const struct wlan_key *key);
 
-/** Clear the dying entries no frame names any more. Interrupts off, from
- * the completions that end those frames. */
+/** Clear the dying entries no frame names any more, from the completions
+ * that end those frames. The card's lock is held. */
 void ath9k_key_reap(struct ath9k *ah);
 
 /** Clear the whole cache, then write back each entry in use; a dying entry
@@ -1414,19 +1419,20 @@ int ath9k_intr_attach(struct ath9k *ah);
 void ath9k_intr_detach(struct ath9k *ah);
 
 /** Serve the chip's interrupt causes: receive, transmit, beacon miss, and
- * the fatal causes, which ask recover.c for a reset. Interrupt, with the
- * processor's interrupts off. */
+ * the fatal causes, which ask recover.c for a reset. The card's lock is
+ * held. */
 void ath9k_intr(struct ath9k *ah);
 
 /** A look at the card: the whole handler on a card without messages, and
  * the rings alone, counted in stats.look_work when they held work, on one
- * with them. The timer that ath9k_look_start starts calls it. Interrupt. */
+ * with them. The timer that ath9k_look_start starts calls it. The card's
+ * lock is held. */
 void ath9k_look(struct ath9k *ah);
 
 /** Start the timer of the looks for the card's next one: a millisecond from
  * now, or IDLE_LOOK_TICKS apart while its messages announce every frame. A
- * look starts the next itself, and stops while the card is off. Under the big
- * lock. */
+ * look starts the next itself, and stops while the card is off. The card's
+ * lock, which is the timer's, is held. */
 void ath9k_look_start(struct ath9k *ah);
 
 /* recover.c */
@@ -1435,7 +1441,7 @@ void ath9k_look_start(struct ath9k *ah);
  * filter, BSSID, queues and receive. Worker. Counts `why`. */
 int ath9k_reset(struct ath9k *ah, enum ath9k_reset_reason why);
 
-/** Ask the worker for a reset, from interrupt context. */
+/** Ask the worker for a reset. The card's lock is held. */
 void ath9k_reset_schedule(struct ath9k *ah, enum ath9k_reset_reason why);
 
 /** Start the periodic hang check; stop it and any reset asked for.
@@ -1464,7 +1470,8 @@ void ath9k_ant_init(struct ath9k *ah);
 void ath9k_ant_set(struct ath9k *ah);
 
 /** Count a received frame's signal on the main and alternate LNAs, and
- * change the configuration when diversity decides to. Interrupt. */
+ * change the configuration when diversity decides to. The card's lock is
+ * held. */
 void ath9k_ant_rx(struct ath9k *ah, const struct ar9003_rxs *rxs);
 
 /* power.c */
@@ -1477,13 +1484,15 @@ void ath9k_power_init(struct ath9k *ah);
 void ath9k_rfkill_poll(struct ath9k *ah);
 
 /** Stop the station before suspend to idle; start it after if it was wanted.
- * Process context, no net_lock. Repeated calls are safe. A blocked station
- * stays stopped until rfkill permits it. A failed resume may be retried. */
+ * Process context under the station's lock, no net_lock. Repeated calls are
+ * safe. A blocked station stays stopped until rfkill permits it. A failed
+ * resume may be retried. */
 void ath9k_suspend(struct ath9k *ah);
 int ath9k_resume(struct ath9k *ah);
 
-/** Suspend or resume the one attached card, if any. Process context under
- * the kernel lock, no net_lock; used by suspend_to_idle. */
+/** Suspend or resume the one attached card, if any. Process context without
+ * net_lock and the station's lock, which these take; used by
+ * suspend_to_idle. */
 void ath9k_suspend_all(void);
 int ath9k_resume_all(void);
 
@@ -1506,7 +1515,7 @@ void ath9k_ampdu_sta(struct ath9k *ah, const struct wlan_bss *bss);
  * places past its head: set *aggr_len and the slots' ndelim, enter new
  * frames in their window, and return how many slots, 1 for a frame sent
  * alone and 0 when the next frame must wait for its window. Fills `rates`
- * with the series the push goes at. Interrupt or worker, interrupts off. */
+ * with the series the push goes at. The card's lock is held. */
 unsigned ath9k_ampdu_form(struct ath9k *ah, struct ath9k_txq *q, unsigned *aggr_len,
                           struct wlan_tx_rate rates[WLAN_TX_RATE_SERIES]);
 
@@ -1517,19 +1526,19 @@ int ath9k_ampdu_owns(const struct ath9k *ah, const struct ath9k_txq *q);
 /** Finish the oldest chain of `q` with status `ts`, as ath_tx_complete_aggr
  * does: a frame the BlockAck acknowledged is done, a hole goes again until
  * its tries run out, and a frame given up leaves its window behind a
- * BlockAckReq. Interrupt. */
+ * BlockAckReq. The card's lock is held. */
 void ath9k_ampdu_status(struct ath9k *ah, struct ath9k_txq *q, const struct ar9003_txs *ts);
 
 /** Forget the frames of every window after ath9k_tx_drain dropped them, and
- * owe the AP a BlockAckReq past them. Worker. */
+ * owe the AP a BlockAckReq past them. The card's lock is held. */
 void ath9k_ampdu_drain(struct ath9k *ah);
 
 /** Queue the BlockAckReqs owed, as room allows, and ask the worker to end
- * the sessions they gave up on. Any context. */
+ * the sessions they gave up on. The card's lock is held. */
 void ath9k_ampdu_bar(struct ath9k *ah);
 
 /** Take the status of the driver's BlockAckReq in slot `s`, acknowledged
- * when `ok`. Interrupt. */
+ * when `ok`. The card's lock is held. */
 void ath9k_ampdu_bar_done(struct ath9k *ah, const struct ath9k_tx_slot *s, int ok);
 
 #endif

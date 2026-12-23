@@ -152,7 +152,7 @@ static int irq_early_ok;
  * interrupts windows took. */
 static int irq_pending;
 static unsigned int irq_taken;
-/* A loopback datagram waiting (`ip_loop_pending`), and the drains made. */
+/* A loopback datagram waiting, and the drains made. */
 static int loop_pending;
 static unsigned int loop_drains;
 /* Nonzero to make a thread ready when the idle wait lets the big lock go,
@@ -307,14 +307,6 @@ void signal_post(process_t *target, int signo)
     (void)signo;
 }
 
-/** Nothing: no process arms a timer of processor time, whose signal the
- * tick would leave for a holder of the big lock. */
-void proc_tick_signal(process_t *p, int signo)
-{
-    (void)p;
-    (void)signo;
-}
-
 /** 1: no suspend to idle holds a process. */
 int suspend_lets_run(const struct process *p)
 {
@@ -360,12 +352,17 @@ int copy_to_user(void __user *to, const void *from, size_t size)
 }
 
 /** No valid area should force a signal. */
-void signal_force(process_t *p, int signo, const struct k_siginfo *info)
+void signal_force(int signo, const struct k_siginfo *info)
 {
-    (void)p;
     (void)signo;
     (void)info;
     CHECK(0, "rseq forced a signal");
+}
+
+/** No valid area should force a signal. */
+void signal_force_default(int signo, const struct k_siginfo *info)
+{
+    signal_force(signo, info);
 }
 
 /** No row has a pending signal to deliver. */
@@ -638,16 +635,14 @@ int signal_pending(void)
     return 0;
 }
 
-/** Whether the row left a loopback datagram waiting. */
-int ip_loop_pending(void)
-{
-    return loop_pending;
-}
-
-/** Deliver the waiting datagram, which an idle wait does with interrupts
- * off, with the big lock or without it, and count the drain: 1. */
+/** Deliver the loopback datagram the row left waiting, which an idle wait does
+ * with interrupts off, with the big lock or without it, and count the drain: 1,
+ * or 0 with nothing done when none waits. */
 int ip_loop_drain_from(int from)
 {
+    if (!loop_pending) {
+        return 0;
+    }
     CHECK(from == IP_LOOP_FROM_IDLE && !irq_flags && !this_cpu()->idle_wait,
           "an idle wait drains the loopback backlog with interrupts off, unmarked");
     loop_pending = 0;

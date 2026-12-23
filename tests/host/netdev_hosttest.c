@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/network/ip6/mld6.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/nd6_timer_none.c
+ * host-deps: tests/host/compat/net_beside_none.c
  *
  * The table is small and it decides three things no single driver can be
  * asked about: which card a machine with more than one gets, what happens to
@@ -43,7 +44,6 @@ extern void (*kheap_host_freeing)(void *p);
 
 static int fails;
 static int mld_reports, mld_frees;
-struct net_mib6 net_mib6;
 
 /* The tick count netdev.c keeps a carrier reading by; the test moves it. */
 volatile uint64_t kernel_ticks;

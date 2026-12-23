@@ -190,7 +190,7 @@ int raw_register(struct socket *s, uint8_t proto, int echo)
 }
 
 /** The group of a new socket: none here. */
-struct cgroup *cgroup_member(const struct process *thread)
+struct cgroup *cgroup_member_get(const struct process *thread)
 {
     (void)thread;
     return NULL;
@@ -619,12 +619,6 @@ uint32_t net_lock(void)
 uint32_t net_enter(void)
 {
     return 0;
-}
-
-/** Nothing: `net_enter` took nothing. */
-void net_leave(uint32_t flags)
-{
-    (void)flags;
 }
 
 /** Release the network lock: a no-op. */

@@ -4,6 +4,7 @@
 
 #include "dcache.h"
 #include "ext2.h"
+#include "overlay/overlay.h"
 #include "vfs.h"
 #include "walkseq.h"
 #include "../lib/kerrno.h"
@@ -99,6 +100,8 @@ static struct place *places;
 
 static uint32_t entries;
 static uint32_t negatives;
+/* The hits of the threads of one processor, which alone add to it, with no
+ * lock: a thread leaves its processor only where it sleeps. */
 struct hit_count {
     volatile uint32_t value;
 } __attribute__((aligned(64)));
@@ -282,8 +285,9 @@ static void age_push(struct dentry *e)
 
 /** Tell the type of `mnt` of a hold on `node` that an entry has taken, or
  * with `delta` -1 is about to lose, `made` for a name a call has just made
- * (`ext2_name_held`). The type is asked by its name, since ext2 alone sets
- * `name_cache`. The caller holds `dcache_lock`. */
+ * (`ext2_name_held`). The type is asked by its name, since ext2 alone acts on
+ * the last close of a node that the cache still holds. The caller holds
+ * `dcache_lock`. */
 static void hold_count(const struct vfs_mount *mnt, void *node, int delta, int made)
 {
     if (mnt->type == &vfs_ext2_type) {
@@ -490,16 +494,14 @@ static void trim(struct dentry **out)
     }
 }
 
-/** Whether the puts of the holds of `e` write nothing, as those of a name
- * from a table never do. The other type is asked by its name, since ext2
- * alone sets `name_cache` beside those. */
-static int put_writes_nothing(const struct dentry *e)
+/** Whether a put of the held `node` of `mnt`, were it the last, would write
+ * nothing, as one of a node from a table never does. */
+static int put_writes_nothing(const struct vfs_mount *mnt, const void *node)
 {
-    if (e->mnt->type->ops->lookup_name) {
-        return 1;
+    if (mnt->type == &vfs_ext2_type) {
+        return ext2_put_writes_nothing(mnt, node);
     }
-    return e->mnt->type == &vfs_ext2_type && ext2_put_writes_nothing(e->mnt, e->dir) &&
-           (!e->node || ext2_put_writes_nothing(e->mnt, e->node));
+    return mnt->type != &vfs_overlay_type || overlay_put_writes_nothing(node);
 }
 
 uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
@@ -510,7 +512,8 @@ uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
 
     for (seen = 0; seen < scan && entries > DCACHE_LEAST; seen++) {
         e = oldest;
-        if (take_recent(e) || !put_writes_nothing(e)) {
+        if (take_recent(e) || !put_writes_nothing(e->mnt, e->dir) ||
+            (e->node && !put_writes_nothing(e->mnt, e->node))) {
             age_unlink(e);
             age_push(e);
             continue;
@@ -782,11 +785,15 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
 }
 
 /** Note in `s` the chain of the hash `h`, as `dcache_seen` says. */
-static int seen_add(struct walk_seen *s, uint32_t h)
+static __inline__ int seen_add(struct walk_seen *s, uint32_t h)
 {
     struct walk_seen_name *at = &s->names[s->n];
 
+    if (s->ask != WALK_ASK_PATH) {
+        return 1;
+    }
     if (s->n == WALK_SEEN_NAMES) {
+        s->full = 1;
         return 0;
     }
     at->chain = h & chain_mask;
@@ -828,7 +835,7 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
     key.len = len;
     key.hash = k_bytes_hash((uintptr_t)dir, name, len);
     rc = seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EBUSY;
-    if (rc != 0) {
+    if (rc != 0 && rc != -ENOENT) {
         s->n = n;
     }
     return rc;
@@ -849,14 +856,9 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
 
 void dcache_count_hits(uint32_t n)
 {
-    uint32_t flags;
-
-    if (n == 0) {
-        return;
+    if (n != 0) {
+        hits[arch_cpu_id()].value += n;
     }
-    flags = kirq_save();
-    hits[arch_cpu_id()].value += n;
-    kirq_restore(flags);
 }
 
 /** The count of the chain of `name` in `dir`, or in the root of `mnt` for

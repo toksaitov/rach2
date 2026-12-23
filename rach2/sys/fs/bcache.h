@@ -113,6 +113,9 @@ struct bbuf {
     int entry;                  /* a directory's entries, which no rule of the
                                  * classes waits for: only an order does
                                  * (`bcache_dirty_entry`); clear while clean */
+    int only;                   /* one of them is a file's only name, which the
+                                 * removal of another file's last one waits for
+                                 * (`bcache_entry_only`); clear while clean */
     uint64_t nameless;          /* the mark at which a new directory block held
                                  * no name yet, while the device has had none of
                                  * the names put in since, or 0
@@ -315,6 +318,32 @@ int bcache_entry_noted(block_device_t *dev, uint64_t blk);
  * no write of a held buffer starts. Panics when the caller does not hold `b`.
  */
 int bcache_entry_unwritten(const struct bbuf *b);
+
+/**
+ * Note that `dev`'s directory block `blk` holds a name just put in that the
+ * medium may not lack once another file's last name has gone from it
+ * (`bcache_sync_only`): the only name of a file, or a directory's on the path
+ * of one. The note ends with the write of the block. Returns whether the block
+ * had the note already; a clean block and one the cache lacks get none.
+ */
+int bcache_entry_only(block_device_t *dev, uint64_t blk);
+
+/**
+ * Whether the medium of `dev` lacks a block with the note of
+ * `bcache_entry_only` as it stood at the mark `upto` (`bcache_marks`), but for
+ * the dirty block `but`, which the caller is about to write, or ~0 for none.
+ * A directory's block the disk answered and has not flushed counts as one.
+ */
+int bcache_only_pending(block_device_t *dev, uint64_t upto, uint64_t but);
+
+/**
+ * Put on the medium the blocks `bcache_only_pending` asks for, each after what
+ * it waits for, the inode of each name and the bytes that inode names: in one
+ * pass of a sync, which flushes the disk once for each level of their order
+ * and not once for each block, and with a flush at the end. No other dirty
+ * block is written but as a neighbour in a run. 0, or -errno.
+ */
+int bcache_sync_only(block_device_t *dev, uint64_t upto, uint64_t but);
 
 /**
  * Mark the held buffer `b` clean without a write: its block went dirty at

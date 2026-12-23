@@ -19,10 +19,17 @@
  * A stream is guarded by its own lock (socklock.h): a call takes it with
  * `socket_lock`, a segment or a timer with `socket_lock_spin`, and what those
  * find of a socket that a call has they leave to that call. What a stream sends
- * goes through the parts of the network that `net_lock` guards, so a call
- * takes that lock too, for as long as it sends. Every other type is changed by
- * its calls under the big lock and `net_lock` both, and by an arrival under
- * `net_lock` alone.
+ * goes through the rest of the network, so a call enters a bracket too
+ * (`net_enter`), for as long as it sends.
+ *
+ * The calls of a datagram, raw, packet or netlink socket take the same lock,
+ * but a netlink send, whose request may sleep (`netlink_send`). An arrival
+ * does not: what it reads, the socket's addresses and its filter among it,
+ * changes under `net_lock` alone, while no packet is in the stack, and what it
+ * writes, the queue, the error and the count of drops, has a lock of its own,
+ * `rx_lock`, since two processors may deliver to one socket. What the kernel
+ * queues on a netlink socket, and the port and the groups it goes by, change
+ * under `net_lock`.
  */
 
 #define SOCK_STREAM         1 /* TCP */
@@ -219,7 +226,7 @@ struct sock_dgq {
  * Append a copy of the `len` bytes at `data` to `q`, with the record
  * `meta`'s fields beside it, under the budget `rcvbuf`. Returns the record
  * queued, or NULL when the budget is spent or there is no memory, which
- * drops the datagram. Called with interrupts off.
+ * drops the datagram. The caller has the queue, and interrupts off.
  */
 struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct sock_dgram *meta,
                                 const uint8_t *data, uint32_t len);
@@ -228,16 +235,16 @@ struct sock_dgram *sock_dgq_put(struct sock_dgq *q, int rcvbuf, const struct soc
 #define SOCK_DGRAM_DATA(d) ((uint8_t *)((d) + 1))
 
 /** Unlink the oldest datagram of `q` and return it for the caller to free
- * with `kfree`, or NULL when `q` is empty. Called under `net_lock`. */
+ * with `kfree`, or NULL when `q` is empty. The caller has the queue: the
+ * socket's `rx_lock`, or the stack to itself. */
 struct sock_dgram *sock_dgq_pop(struct sock_dgq *q);
 
-/** Free every datagram of `q` and leave it empty. Called under
- * `net_lock`. */
+/** Free every datagram of `q` and leave it empty. The caller has the queue. */
 void sock_dgq_flush(struct sock_dgq *q);
 
 /** Copy up to `len` bytes of the oldest datagram of `q`, from `offset`
  * bytes into it: the count copied, 0 at or past its end or for a negative
- * `len`, or -1 when `q` is empty. Called under `net_lock`. */
+ * `len`, or -1 when `q` is empty. The caller has the queue. */
 int sock_dgq_peek(const struct sock_dgq *q, uint32_t offset, uint8_t *buf, int len);
 
 struct cgroup;       /* defined in ../../proc/cgroup */
@@ -255,7 +262,8 @@ typedef struct socket {
     /* A stream's guards the members below that a call or a segment changes,
      * and the control block, `tcb`; not the list's, the counts' or those
      * `accept_lock` guards. A datagram, raw or packet socket's orders its
-     * calls, and what an arrival reads or writes of one is `net_lock`'s. */
+     * calls; what an arrival reads of one changes in a `net_lock` bracket, and
+     * what it writes has `rx_lock`. */
     struct sock_lock lock;
     /* Who uses the socket: its descriptors, a call that sleeps on it, and a
      * listener's queue before accept (`socket_ref`). With the last the socket
@@ -425,9 +433,15 @@ typedef struct socket {
     uint32_t inode;
     uint32_t uid;
 
-    /* The UDP receive queue (`sock_dgq`); a raw or packet socket keeps its
-     * own beside its registration, under the same budget. `rcvbuf` is
-     * SO_RCVBUF, the bytes a datagram socket's queue may hold. */
+    /* What an arrival and a call both change of a datagram, raw or packet
+     * socket, `rq`, `errq`, `so_error` and `drops`, as Linux's
+     * sk_receive_queue.lock guards its queue. Only whoever has the stack to
+     * itself (net.h) may go without. It comes after every lock of a table,
+     * and only the heap's are taken under it. */
+    struct spinlock rx_lock;
+    /* The queue of received datagrams (`sock_dgq`). `rcvbuf` is SO_RCVBUF,
+     * the bytes it may hold. A netlink socket's queue is its own
+     * (netlink.c), and `rq.count` alone is of that one. */
     struct sock_dgq rq;
     struct sock_dgq errq; /* ICMP errors about sent datagrams */
     uint8_t recverr;      /* SOCK_ERR_V4 and SOCK_ERR_V6 */
@@ -475,7 +489,8 @@ typedef struct socket {
      * (`net_group_refuses_rx`, net_hook.h): that of the process that made it,
      * which a move of the process does not change, as on Linux, or for a
      * connection accepted its listener's. The socket holds a reference
-     * (`socket_set_group`). NULL for a family the policy does not judge. */
+     * (`cgroup_member_get`, `socket_set_group`). NULL for a family the policy
+     * does not judge. */
     struct cgroup *group;
     /* The mark its datagrams and segments carry, Linux's SO_MARK, which a
      * send puts in `ip_mark` (ip.h) for the route lookup and the packet
@@ -518,10 +533,10 @@ typedef struct socket {
 
 /**
  * Take `sock` for a call, as Linux's lock_sock, waiting while another call has
- * it; nothing for a netlink socket, which the big lock guards. The caller may
- * sleep, holds no spinlock, and may sleep and copy to and from user memory
- * while it has the socket. What an arrival reads or writes of a datagram, raw
- * or packet socket changes under `net_lock` as well.
+ * it. The caller may sleep, holds no spinlock, and may sleep and copy to and
+ * from user memory while it has the socket. What an arrival reads of a
+ * datagram, raw or packet socket changes under `net_lock` as well, and what it
+ * writes under `rx_lock`.
  */
 void socket_lock(struct socket *sock);
 
@@ -698,7 +713,8 @@ int socket_count(int type);
 uint32_t socket_inode_next(void);
 
 /** Add a reference, for a descriptor that comes to share the socket. NULL
- * is ignored. */
+ * is ignored. The caller holds the descriptor it shares it with, or the lock of
+ * a table that has that one open, so that the count is not 0. */
 void socket_ref(struct socket *sock);
 
 /** Keep the record of `sock` until `socket_put`, through its close if that
@@ -715,13 +731,13 @@ void socket_put(struct socket *sock);
  * leaving in the scope `ifindex`: IPV6_MULTICAST_HOPS for a group, else
  * IPV6_UNICAST_HOPS, or with that at -1 the hop limit routers advertised
  * for the interface the route takes (`nd6_hop_limit`), 64 without one. The
- * caller holds `net_lock`.
+ * caller is in a bracket.
  */
 uint8_t socket_hops6(const struct socket *sock, const uint8_t *dst, int ifindex);
 
 /** Give back every multicast membership `sock` holds (IPV6_JOIN_GROUP),
  * one join of its interface each, as the socket's end does. The caller
- * holds `net_lock`. */
+ * holds `net_lock`, or with no membership to give back is in any bracket. */
 void socket_leave_groups6(struct socket *sock);
 
 /**
@@ -737,8 +753,9 @@ void socket_unref(struct socket *sock);
 
 /** `socket_unref` for a stream the caller has, by `socket_lock` or
  * `socket_lock_spin`, and whose record it holds past this (`socket_hold`, or
- * a block of the socket's), so that it can let the lock go. Any context, under
- * `net_lock`. */
+ * a block of the socket's), so that it can let the lock go. The stream is a
+ * connection no descriptor has, so it listens to nothing and is in no group.
+ * Any context, inside a bracket of either kind. */
 void socket_unref_locked(struct socket *sock);
 
 /**
@@ -762,7 +779,7 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
  * has the socket (`socket_lock`) from the wait to the end of the copy, so the
  * datagram taken is the one the wait found, and what `rx_last` and
  * `packet_last_addr` then report is of that datagram. A netlink socket's
- * answers are taken by netlink.h's calls under the big lock instead.
+ * answers are taken by netlink.h's calls, in the same hold.
  */
 
 /** Wait for a datagram, as long as SO_RCVTIMEO allows, letting the socket go

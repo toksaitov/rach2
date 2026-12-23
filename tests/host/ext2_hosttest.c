@@ -26,7 +26,7 @@
  * host-deps: tests/host/compat/mutex_none.c tests/host/compat/kirq_on.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/fsize_none.c
  * host-deps: tests/host/compat/ids_root.c tests/host/compat/walkseq_host.c
- * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/psi_none.c tests/host/compat/overlay_none.c
  * host-first: its interruption matrices run for minutes
  *
  * The volumes are made here from a staged tree by the host's mke2fs with the
@@ -1366,10 +1366,10 @@ static uint64_t build_image(const char *img, int block, int inode, const char *f
 }
 
 /**
- * The links the cached walk reads without the node's lock
+ * The links a walk without the big lock reads without the node's
  * (`readlink_cached`): a fast link's target from the pointer words, which a
- * buffer one byte short refuses, and none of a slow link's, which it leaves
- * to the full walk.
+ * buffer one byte short refuses, and none of a slow link's, which it leaves to
+ * `readlink`.
  */
 static void cached_link_rows(void)
 {
@@ -1380,20 +1380,20 @@ static void cached_link_rows(void)
     n = walk("/fast", &err);
     check(n && OPS->readlink_cached(&mnt, n, linkbuf, sizeof(linkbuf)) == 9 &&
               streq(linkbuf, "hello.txt") && OPS->readlink_cached(&mnt, n, linkbuf, 9) == -1,
-          "the cached walk reads a fast link's target without its lock");
+          "a walk reads a fast link's target without its lock");
     if (n) {
         OPS->put(&mnt, n);
     }
     n = walk("/slow", &err);
     check(n && OPS->readlink_cached(&mnt, n, linkbuf, sizeof(linkbuf)) == -1,
-          "and leaves a slow link to the full walk");
+          "and leaves a slow link to readlink");
     if (n) {
         OPS->put(&mnt, n);
     }
 }
 
 /** The rows of the profile's volume alone: the host's reader against the
- * driver (`against_reader`), and the cached walk's links. */
+ * driver (`against_reader`), and the links a walk reads from their nodes. */
 static void profile_rows(const char *img)
 {
     against_reader(img);
@@ -9422,7 +9422,7 @@ static void attr_rows(void)
           "a fast link with an attribute block reads its target from the pointer words");
     check(n && OPS->readlink_cached(&mnt, n, linkbuf, sizeof(linkbuf)) == 9 &&
               streq(linkbuf, "hello.txt"),
-          "and the cached walk reads it too");
+          "and a walk reads it from the node too");
     if (n) {
         OPS->put(&mnt, n);
     }
@@ -9430,7 +9430,7 @@ static void attr_rows(void)
     n = walk("/quick", &rc);
     check(n && OPS->readlink_cached(&mnt, n, linkbuf, sizeof(linkbuf)) == 9 &&
               streq(linkbuf, "hello.txt"),
-          "and the cached walk reads the link it made from the pointer words");
+          "and a walk reads the link it made from the pointer words");
     if (n) {
         OPS->put(&mnt, n);
     }

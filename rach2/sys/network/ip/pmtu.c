@@ -23,8 +23,14 @@ struct pmtu {
 
 static struct pmtu pmtu_table[PMTU_ENTRIES];
 
-/** The entry of `dst` in the namespace `ip_ns`, or NULL; an entry found
- * aged out is freed on the way. */
+/** Whether `e` holds an estimate that has not aged out. */
+static int pmtu_live(const struct pmtu *e)
+{
+    return e->mtu != 0 && (int32_t)((uint32_t)kernel_ticks - e->expires) < 0;
+}
+
+/** The entry of `dst` in the namespace `ip_ns`, or NULL. It changes nothing,
+ * since packets on several processors look at once. */
 static struct pmtu *pmtu_find(uint32_t dst)
 {
     int i;
@@ -32,11 +38,7 @@ static struct pmtu *pmtu_find(uint32_t dst)
     for (i = 0; i < PMTU_ENTRIES; i++) {
         struct pmtu *e = &pmtu_table[i];
 
-        if (e->mtu == 0) {
-            continue;
-        }
-        if ((int32_t)((uint32_t)kernel_ticks - e->expires) >= 0) {
-            e->mtu = 0;
+        if (!pmtu_live(e)) {
             continue;
         }
         if (e->dst == dst && e->ns == ip_ns) {
@@ -84,7 +86,7 @@ void ip_pmtu_lower(uint32_t dst, uint32_t mtu)
     for (i = 0; i < PMTU_ENTRIES; i++) {
         struct pmtu *t = &pmtu_table[i];
 
-        if (t->mtu == 0) {
+        if (!pmtu_live(t)) {
             e = t;
             break;
         }

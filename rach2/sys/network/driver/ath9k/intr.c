@@ -5,7 +5,9 @@
  * The causes are read as ath9k's ar9003_hw_get_isr reads them and served
  * as its ath_isr and ath9k_tasklet serve them (Linux v6.16), but in the
  * handler itself: receive and transmit are bounded by their rings, and the
- * causes that need a reset hand it to the worker through recover.c.
+ * causes that need a reset hand it to the worker through recover.c. The
+ * handler and the looks take the card's lock and no other: neither holds the
+ * big lock.
  * Rach2 routes no INTx line of a PCI card, since it evaluates no _PRT, so
  * a card whose messages cannot be enabled is served by the looks alone, as
  * the RTL8168's is; with messages on, the looks still serve the rings, as
@@ -17,7 +19,7 @@
 #include "../../../klog.h"
 #include "../../../cmdline.h"
 #include "../../../bkltimer.h"
-#include "../../../lib/kirq.h"
+#include "../../../arch/arch.h"
 #include "../../../proc/smp.h"
 #include "../../../timer.h"
 
@@ -54,9 +56,12 @@
 /* The card the message vector serves; the driver has one. */
 static struct ath9k *msi_card;
 
-/* The timer of the looks, and the card they look at. */
+/* The timer of the looks, whose lock is the card's, and the card they look
+ * at, set before the timer first starts. */
 static void look_run(void);
-static struct bkl_timer look_timer = BKL_TIMER_INIT(look_run, BKL_TICK_ATH9K);
+static void look_event(struct hrtimer *timer);
+static struct bkl_timer look_timer = {
+    HRTIMER_INIT(look_event), look_run, BKL_TICK_ATH9K, 0, 0, 0, 0, 0, 0};
 static struct ath9k *look_card;
 
 /**
@@ -74,12 +79,18 @@ static void intx_off(struct ath9k *ah)
                        (uint16_t)(command | PCI_CMD_INTERRUPT_DIS));
 }
 
-/** The vector's handler. */
+/** The vector's handler, which runs without the big lock (ISR_UNLOCKED). */
 static void ath9k_msi(isr_params_t *params)
 {
+    struct ath9k *ah = msi_card;
+    uint32_t flags;
+
     (void)params;
-    if (msi_card)
-        ath9k_intr(msi_card);
+    if (!ah)
+        return;
+    flags = spin_lock_irqsave(&ah->lock);
+    ath9k_intr(ah);
+    spin_unlock_irqrestore(&ah->lock, flags);
 }
 
 /**
@@ -113,6 +124,7 @@ int ath9k_intr_attach(struct ath9k *ah)
 {
     int vector;
 
+    look_card = ah;
     ah->bus.vector = 0;
     ah->mac.msi = 0;
     ah->mac.missed = 0;
@@ -134,6 +146,7 @@ int ath9k_intr_attach(struct ath9k *ah)
     }
     msi_card = ah;
     register_isr_handler((uint8_t)vector, ath9k_msi, "ath9k");
+    isr_register_flags((uint8_t)vector, ath9k_msi, ISR_UNLOCKED);
     if (pci_msi_enable(&ah->bus.dev, (uint8_t)vector) != 0) {
         isr_free_vector(vector);
         msi_card = 0;
@@ -148,7 +161,7 @@ int ath9k_intr_attach(struct ath9k *ah)
 }
 
 /** Disable the card's messages, mask its INTx line and give the vector
- * back. */
+ * back once no processor runs its handler. */
 void ath9k_intr_detach(struct ath9k *ah)
 {
     if (!ah->bus.vector) {
@@ -157,6 +170,7 @@ void ath9k_intr_detach(struct ath9k *ah)
     }
     pci_msi_disable(&ah->bus.dev);
     intx_off(ah);
+    isr_vector_sync(ah->bus.vector);
     isr_free_vector(ah->bus.vector);
     msi_card = 0;
     ah->bus.vector = 0;
@@ -317,6 +331,7 @@ void ath9k_intr(struct ath9k *ah)
 {
     int served;
 
+    lockdep_assert_held(&ah->lock);
     ah->stats.interrupts++;
     ah->mac.missed = 0;
     if (!ah->mac.irq_on)
@@ -390,17 +405,13 @@ void ath9k_look(struct ath9k *ah)
  */
 void ath9k_look_start(struct ath9k *ah)
 {
-    uint32_t flags;
-
+    lockdep_assert_held(&ah->lock);
     if (!look_allowed(ah))
         return;
-    flags = kirq_save();
-    look_card = ah;
     if (!ah->mac.msi || ah->mac.missed || ah->rx.held[0] || ah->rx.held[1])
         bkl_timer_soon(&look_timer);
     else
         bkl_timer_look(&look_timer);
-    kirq_restore(flags);
 }
 
 /** The work of `look_timer`: a look, and the next one's time. */
@@ -408,4 +419,19 @@ static void look_run(void)
 {
     ath9k_look(look_card);
     ath9k_look_start(look_card);
+}
+
+/** The function of `look_timer`: its work under the card's lock, which no
+ * holder sleeps with, so the look runs at its time and never tries again
+ * later, as `net_timer_event` does for the network's timers. */
+static void look_event(struct hrtimer *timer)
+{
+    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
+    struct ath9k *ah = look_card;
+    uint64_t start = arch_cycles();
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
+
+    bkl_timer_work(t);
+    spin_unlock_irqrestore(&ah->lock, flags);
+    (void)bkl_tick_charge(t->row, start);
 }

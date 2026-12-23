@@ -47,7 +47,9 @@ int ovl_link_real(const struct vfs_ref *dir, const char *name, void *node)
     file.mnt = dir->mnt;
     file.node = node;
     vfs_node_lock(dir);
+    sleep_lock_subclass(2); /* below its directory, as `vfs_child_lock` */
     vfs_node_lock(&file);
+    sleep_lock_subclass(0);
     rc = vfs_link(dir->mnt, dir->node, name, node);
     vfs_node_unlock(&file);
     vfs_node_unlock(dir);
@@ -125,19 +127,22 @@ int ovl_stage(struct ovl_fs *fs, char *name, uint32_t mode, uint32_t rdev, const
     return rc;
 }
 
+int ovl_remove_real(const struct vfs_ref *dir, const char *name, int directory)
+{
+    int rc;
+
+    vfs_node_lock(dir);
+    rc = directory ? vfs_rmdir(dir->mnt, dir->node, name)
+                   : vfs_unlink_name(dir->mnt, dir->node, name, 0);
+    vfs_node_unlock(dir);
+    return rc;
+}
+
 /** Remove a temporary work entry and release its inode reference. */
 void ovl_unstage(struct ovl_fs *fs, const char *name, uint32_t mode, void *node)
 {
-    struct vfs_ref *work = &fs->work;
-
-    vfs_node_lock(work);
-    if ((mode & OVL_TYPE) == OVL_DIR) {
-        (void)vfs_rmdir(work->mnt, work->node, name);
-    } else {
-        (void)vfs_unlink_name(work->mnt, work->node, name, 0);
-    }
-    vfs_node_unlock(work);
-    ovl_put_real(work->mnt, node);
+    (void)ovl_remove_real(&fs->work, name, (mode & OVL_TYPE) == OVL_DIR);
+    ovl_put_real(fs->work.mnt, node);
 }
 
 /** Rename in the upper file system under its normal directory locks. */
@@ -242,7 +247,9 @@ static int copy_attr(const struct vfs_ref *lower, const struct vfs_ref *upper, c
     if (rc >= 0) {
         arg.size = (uint32_t)rc;
         arg.op = VFS_XATTR_SET;
+        vfs_node_lock(upper);
         rc = vfs_xattr(upper->mnt, upper->node, &arg);
+        vfs_node_unlock(upper);
     }
     kfree(arg.value);
     return rc;
@@ -277,7 +284,10 @@ static int copy_attrs(const struct vfs_ref *lower, const struct vfs_ref *upper)
     return rc;
 }
 
-/** Install the source metadata and sync the inode before publication. */
+/** Install the source metadata and sync the inode before publication. The
+ * lower inode's lock, which the read of an attribute takes, is never taken
+ * under the upper one's: both may be of one file system, which orders them
+ * for its own renames. */
 static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
                        const struct vfs_stat *st)
 {
@@ -289,13 +299,15 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
 
     vfs_node_lock(upper);
     rc = vfs_setattr(upper->mnt, upper->node, VFS_SET_UID | VFS_SET_GID, st);
+    vfs_node_unlock(upper);
     if (!rc) {
         rc = copy_attrs(lower, upper);
     }
     if (!rc) {
+        vfs_node_lock(upper);
         rc = vfs_setattr(upper->mnt, upper->node, what | (type == OVL_LINK ? 0 : VFS_SET_MODE), st);
+        vfs_node_unlock(upper);
     }
-    vfs_node_unlock(upper);
     if (rc || (type != OVL_REG && type != OVL_DIR)) {
         return rc;
     }
@@ -309,10 +321,11 @@ static int finish_copy(const struct vfs_ref *lower, const struct vfs_ref *upper,
     return rc;
 }
 
-/** Stage one copy and give it its final name in a single backing rename. */
-static int copy_one(struct ovl_fs *fs, struct ovl_node *node)
+/** Stage one copy and give it its final name in a single backing rename: 0 with
+ * the new inode held in `*copy`, or a negative errno. */
+static int copy_one(struct ovl_fs *fs, struct ovl_node *node, struct vfs_ref *copy)
 {
-    struct vfs_ref lower, upper;
+    struct vfs_ref lower, upper, parent;
     struct vfs_stat st;
     char name[OVL_TEMP_LEN];
     char *target = NULL;
@@ -351,18 +364,26 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node)
         rc = finish_copy(&lower, &upper, &st);
     }
     if (!rc) {
-        rc = ovl_move(fs, fs->work.node, name, node->parent->real[0], node->name, 0);
+        ovl_upper_hold(fs, node->parent, &parent);
+        down_write(&fs->tree);
+        rc = ovl_move(fs, fs->work.node, name, parent.node, node->name, 0);
+        if (!rc) {
+            ovl_real_set(node, 0, upper.node);
+            k_barrier(); /* the node before the word that shows it */
+            node->first = 0;
+        }
+        up_write(&fs->tree);
+        vfs_ref_put(&parent);
     }
     if (rc) {
         ovl_unstage(fs, name, st.mode, upper.node);
     } else {
-        node->real[0] = upper.node;
-        node->first = 0;
+        *copy = upper;
     }
     return rc;
 }
 
-int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node)
+int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node, struct vfs_ref *upper)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *p;
@@ -377,10 +398,12 @@ int ovl_copy_up(struct vfs_mount *mnt, struct ovl_node *node)
         if (!p->prev || !p->parent) {
             return -ENOENT;
         }
-        rc = copy_one(fs, p);
-        if (rc) {
+        rc = copy_one(fs, p, upper);
+        if (rc || p == node) {
             return rc;
         }
+        vfs_ref_put(upper);
     }
+    ovl_upper_hold(fs, node, upper);
     return 0;
 }

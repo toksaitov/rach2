@@ -825,10 +825,8 @@ static struct unix_cred peercred_seen(struct unix_cred c, int peer)
 static void flight_hold(fd_entry_t *e)
 {
     fd_ofd_ref(e->ofd);
-    if (e->type == FD_TYPE_SOCKET && e->sock) {
-        bkl_enter();
+    if (e->type == FD_TYPE_SOCKET) {
         socket_ref(e->sock);
-        bkl_exit();
     }
 }
 
@@ -1216,7 +1214,9 @@ static void enqueue(struct unix_sock *s, struct unix_msg *m)
  * (af_unix.c:2644-2647 in 6.18). A stream or sequenced-packet socket has one
  * peer, which state_lock pins: its senders sleep on `s`'s own queue, where
  * the room changes none of `s`'s own events, and its pollers on its own,
- * where it is room to write.
+ * where it is room to write. A receive calls this only when it found the
+ * queue full: each of those judges the room by `queue_full` under queue_lock,
+ * so none of them waits on a queue that was not.
  */
 static void wake_writers(struct unix_sock *s)
 {
@@ -1457,23 +1457,6 @@ static int timed_ready(void *arg)
     return t->cond(t->arg) || (t->timed && tick_count() >= t->deadline);
 }
 
-/** Test the signal-work flag's pending signal under the big lock, which
- * protects signal_pending's queue changes, with no socket lock held. */
-static int unix_signal_pending(void)
-{
-    int big = !bkl_held();
-    int pending;
-
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
 /**
  * Wait on `wq` until `cond(arg)`, a signal, or the end of the time left to
  * the socket call, `*timeo`, which `timeo_of` took at the call's start, and
@@ -1489,12 +1472,6 @@ static int unix_signal_pending(void)
  * when it has a limit, and lets the dispatcher restart it when it has none,
  * as Linux's sock_intr_errno gives -ERESTARTSYS only for a wait with no
  * limit (include/net/sock.h:2542-2545).
- *
- * The wait tests only the signal-work flag, as Linux tests TIF_SIGPENDING;
- * signal_pending runs after it under the big lock, since it changes the
- * signal queues (unix_signal_pending). The deadline is armed again before
- * each retry, since the signal's wake cleared it (sched_wake_signal) and
- * the signal may have gone to a sibling thread.
  */
 static int unix_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, uint64_t *timeo)
 {
@@ -1512,13 +1489,9 @@ static int unix_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, uint64_t *tim
     if (t.timed) {
         /* the tick under way is partial, so the wait ends a tick later */
         t.deadline = tick_count() + *timeo + 1u;
+        current_proc->wakeup_tick = t.deadline;
     }
-    do {
-        if (t.timed) {
-            current_proc->wakeup_tick = t.deadline;
-        }
-        rc = wq_wait_event_sigflag(wq, timed_ready, &t, "unix_wait");
-    } while (rc == -EINTR && !unix_signal_pending());
+    rc = wq_wait_event_as(wq, timed_ready, &t, "unix_wait");
     if (t.timed) {
         current_proc->wakeup_tick = 0;
         now = tick_count();
@@ -2864,21 +2837,13 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
     struct unix_cred c;
     int64_t uid;
     int64_t gid;
-    int locked;
 
     if (copy_from_user(&c, (const void __user *)data, sizeof(c)) != 0) {
         return -EFAULT;
     }
-    locked = proc_pidns(p) != &init_pidns || proc_userns(p) != &init_userns;
-    if (locked) {
-        bkl_enter();
-    }
     uid = uid_named(c.uid);
     gid = gid_named(c.gid);
     if (c.uid == 0xFFFFFFFFu || c.gid == 0xFFFFFFFFu || uid < 0 || gid < 0) {
-        if (locked) {
-            bkl_exit();
-        }
         return -EINVAL;
     }
     c.pid = pid_named(c.pid);
@@ -2889,13 +2854,7 @@ static int32_t get_cred(uintptr_t data, struct unix_out *out)
          !proc_capable(p, CAP_SETUID)) ||
         (c.gid != p->cred->rgid && c.gid != p->cred->egid && c.gid != p->cred->sgid &&
          !proc_capable(p, CAP_SETGID))) {
-        if (locked) {
-            bkl_exit();
-        }
         return -EPERM;
-    }
-    if (locked) {
-        bkl_exit();
     }
     out->cred = c;
     out->has_cred = 1;
@@ -3433,11 +3392,13 @@ static struct unix_msg *stream_at(struct unix_sock *s, uint32_t copied, int peek
 }
 
 /** Consume `chunk` bytes of the stream message `m` at the head of `s`'s
- * queue, and the message once they are all read. */
-static void stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chunk)
+ * queue, and the message once they are all read, and return whether the queue
+ * was full, when the caller wakes who waits for room (`wake_writers`). */
+static int stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chunk)
 {
     struct unix_msg *dead = NULL;
     uint32_t flags = spin_lock_irqsave(&s->queue_lock);
+    int full = queue_full(s);
 
     m->off += chunk;
     m->charge -= chunk;
@@ -3450,6 +3411,7 @@ static void stream_consume(struct unix_sock *s, struct unix_msg *m, uint32_t chu
     if (dead) {
         msg_free(dead);
     }
+    return full;
 }
 
 /* What a stream receive carries from one look at its socket to the next
@@ -3507,11 +3469,11 @@ static struct unix_msg *stream_look(struct unix_sock *s, struct stream_look *l, 
  * past a change of credentials when they are asked for; the bytes read, or
  * `unix_recvfrom`'s errors before any. The receive lock is held throughout
  * but for a wait for data; a receive that may not wait keeps it then too.
- * Each consumption wakes the writers. Each turn looks at the socket once
- * (`stream_look`). The message found stays after the look, since only a
- * holder of the receive lock takes the head off while a call holds the
- * socket. SO_RCVTIMEO is read once, at the first look, and each wait for
- * data has what the waits before it left (af_unix.c:2841-2848).
+ * A consumption that found the queue full wakes the writers. Each turn looks
+ * at the socket once (`stream_look`). The message found stays after the look,
+ * since only a holder of the receive lock takes the head off while a call
+ * holds the socket. SO_RCVTIMEO is read once, at the first look, and each wait
+ * for data has what the waits before it left (af_unix.c:2841-2848).
  */
 static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                            uint32_t iovlen, uint32_t total, int flags, struct unix_in *in)
@@ -3569,8 +3531,7 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
         }
         copied += chunk;
         had_fds = take_fds(m, in, l.peek);
-        if (!l.peek) {
-            stream_consume(s, m, chunk);
+        if (!l.peek && stream_consume(s, m, chunk)) {
             wake_writers(s);
         }
         if (had_fds || copied >= total) {
@@ -3591,7 +3552,7 @@ static int32_t recv_stream(struct unix_sock *s, int nonblock, const struct kerne
 static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_iovec *iov,
                         uint32_t iovlen, uint32_t total, int flags, struct unix_in *in)
 {
-    int peek = (flags & MSG_PEEK) != 0;
+    int peek = (flags & MSG_PEEK) != 0, full = 0;
     struct unix_msg *m;
     uint64_t timeo;
     uint32_t chunk, saved;
@@ -3613,6 +3574,7 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
         saved = spin_lock_irqsave(&s->queue_lock);
         m = s->rq_head;
         if (m && !peek) {
+            full = queue_full(s);
             dequeue(s);
         }
         spin_unlock_irqrestore(&s->queue_lock, saved);
@@ -3641,6 +3603,8 @@ static int32_t recv_msg(struct unix_sock *s, int nonblock, const struct kernel_i
     recv_unlock(s);
     if (!peek) {
         msg_free(m);
+    }
+    if (full) {
         wake_writers(s);
     }
     return rc;

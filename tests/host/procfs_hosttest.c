@@ -34,6 +34,7 @@
  * host-deps: tests/host/compat/swap_none.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: tests/host/compat/cred_first.c
+ * host-deps: tests/host/compat/netdev_stats_host.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -DTICK_HZ=1000
  *
@@ -403,10 +404,17 @@ const char *timer_clocksource(int n)
     return n < 0 ? "tsc" : n == 0 ? "tsc" : n == 1 ? "hpet" : 0;
 }
 
-/* The counters /proc/net/snmp reports, which net_core.c defines, and those
- * /proc/net/snmp6 reports, which ip6.c defines. */
-struct net_mib net_mib;
-struct net_mib6 net_mib6;
+/** The counters /proc/net/snmp reports, which net_core.c adds up: none. */
+void net_mib_read(struct net_counts *sum)
+{
+    k_memset(sum, 0, sizeof(*sum));
+}
+
+/** Those /proc/net/snmp6 reports, which ip6.c adds up: none. */
+void net_mib6_read(struct net_counts6 *sum)
+{
+    k_memset(sum, 0, sizeof(*sum));
+}
 
 /* The one interface, `eth0` of index 2, while the counter row runs, and
  * NULL in every other row, which see /sys/class/net empty. Its driver keeps
@@ -741,11 +749,20 @@ process_t *pid_order_next(const struct pidns *ns, const process_t *p)
     return pid_order_from(ns, pidns_number(p, ns) + 1u);
 }
 
-/** The model's threads have no signal pending or blocked. */
-void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uint64_t *blocked)
+/** The model's threads have no signal pending or blocked; their dispositions
+ * are read as the kernel's `signal_sets_of` reads them. */
+void signal_sets_of(const process_t *t, struct signal_sets *sets)
 {
-    (void)t;
-    *pending = *shared = *blocked = 0;
+    int sig;
+
+    k_memset(sets, 0, sizeof(*sets));
+    for (sig = 1; sig <= KSIG_MAX; sig++) {
+        if (t->sigacts[sig].handler == KSIG_IGN) {
+            sets->ignored |= KSIG_BIT(sig);
+        } else if (t->sigacts[sig].handler != KSIG_DFL) {
+            sets->caught |= KSIG_BIT(sig);
+        }
+    }
 }
 
 /** Whether `p` is a kernel thread, as process.c judges it. */
@@ -1695,6 +1712,16 @@ void pci_resource(uint8_t bus, uint8_t device, uint8_t function, int i, struct p
     if (pci_no_prefetch) {
         r->flags &= ~PCI_IORESOURCE_PREFETCH;
     }
+}
+
+/** The length and kind of the same resources, as the walk's list has them. */
+uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i, int *prefetch)
+{
+    struct pci_resource r;
+
+    pci_resource(bus, device, function, i, &r);
+    *prefetch = (r.flags & PCI_IORESOURCE_MEM) && (r.flags & PCI_IORESOURCE_PREFETCH);
+    return r.flags ? r.end - r.start + 1u : 0;
 }
 
 /* The last port access of the resourceN rows: its port, width and value,

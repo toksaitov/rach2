@@ -5,17 +5,18 @@
  * host-deps: rach2/sys/proc/child_signal.c rach2/sys/proc/siginfo.c
  * host-deps: tests/host/compat/proc_children_host.c
  *
- * A register-set request holds the stop across its iovec and payload
- * copies. During either copy a sibling request cannot resume the tracee,
- * and a pending SIGKILL cannot wake it before the hold ends. `schedule`
- * records and ends a stop, so the status and siginfo of a single step over a
- * system call can be checked without a guest; the guest test ptracemusl
- * checks the system call's result and the next instruction as well. The
- * namespace stubs translate an id by adding a different amount for the
- * tracer and the tracee, so that a siginfo shows whose view it was given in.
- * A detach of a thread that ended while traced frees its record, once and
- * after the list lock is let go, and a detach of a process that has ended
- * whole tells its parent, unless the parent is the tracer.
+ * A register-set request holds the stop across its iovec and payload copies.
+ * During either copy a sibling request cannot resume the tracee, and a pending
+ * SIGKILL cannot wake it before the hold ends. `schedule` records and ends a
+ * stop, so the status and siginfo of a single step over a system call can be
+ * checked without a guest; the guest test ptracemusl checks the system call's
+ * result and the next instruction as well. Where a stop ends, the thread looks
+ * for the signals sent during it. The namespace stubs translate an id by adding
+ * a different amount for the tracer and the tracee, so that a siginfo shows
+ * whose view it was given in. A detach of a thread that ended while traced
+ * frees its record, once and after the list lock is let go, and a detach of a
+ * process that has ended whole tells its parent, unless the parent is the
+ * tracer.
  */
 #include "proc/ptrace.c"
 
@@ -124,6 +125,15 @@ uint32_t signal_state_lock(void)
 void signal_state_unlock(uint32_t flags)
 {
     (void)flags;
+}
+
+static int recalcs; /* a stopped thread's looks for signals at its stop's end */
+
+/** Count the thread's look for the signals sent during its stop. */
+void signal_recalc(void)
+{
+    check(current_proc->state == PROC_RUNNING, "signals are looked for once the thread runs");
+    recalcs++;
 }
 
 /** The model invokes the handler without the big lock. */
@@ -551,9 +561,11 @@ int main(void)
     cpu_table[0].current = &tracee;
     tracee.ptrace |= PT_STEP;
     tracee.ptrace_opts = PTRACE_O_TRACESYSGOOD;
+    recalcs = 0;
     ptrace_syscall_stop(&frame, 20, 1);
     check(stop_status == ((SIGTRAP << 8) | 0x7f) && stop_info.code == TRAP_TRACE,
           "syscall single step reports TRAP_TRACE without syscall marker");
+    check(recalcs == 1, "the thread looks for signals where its stop ends");
     return_stops();
     namespace_ids();
     clone_notifications();
@@ -590,12 +602,6 @@ void mutex_unlock(struct mutex *m)
 
 /** Make `tgid` the tracer of `p`; the model keeps no index. */
 void proc_set_tracer(process_t *p, uint32_t tgid)
-{
-    p->tracer = tgid;
-}
-
-/** `proc_set_tracer` under the list lock. */
-void proc_set_tracer_locked(process_t *p, uint32_t tgid)
 {
     check(listed, "the tracing link goes under the list lock");
     p->tracer = tgid;

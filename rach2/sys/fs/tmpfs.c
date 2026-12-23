@@ -1218,19 +1218,35 @@ static int tmpfs_fsync(struct vfs_mount *mnt, void *handle)
     return 0;
 }
 
+/** Fill `ent` with the entry at place `at` of the directory `d`: "." or "..",
+ * or for a later place that of the name `e`. */
+static void entry_fill(const struct tmpfs_node *d, uint32_t at, const struct tmpfs_dirent *e,
+                       struct vfs_dirent *ent)
+{
+    const struct tmpfs_node *n = at == 0 ? d : at == 1 ? d->parent : e->node;
+
+    k_memset(ent, 0, sizeof(*ent));
+    k_strncpy(ent->name, at == 0 ? "." : at == 1 ? ".." : e->name, VFS_NAME_MAX);
+    ent->ino = n->ino;
+    ent->is_dir = is_dir(n);
+    ent->type = (int)VFS_DT_OF(n->mode);
+}
+
 /**
- * The name at or after `*cursor` in the directory `handle`: 0 is ".", 1 is
- * "..", and the names follow at their places, which removing a name does not
- * change, so a program that removes names while it lists them, as `rm -r`
- * does, misses none. The cursor goes past the place of the name returned.
- * 1 with `ent` filled, 0 at the end, -ENOTDIR, or -ENOENT for a removed
+ * Give `put` the names at or after `*cursor` in the directory `handle`, until
+ * it refuses one: 0 is ".", 1 is "..", and the names follow at their places,
+ * which removing a name does not change, so a program that removes names while
+ * it lists them, as `rm -r` does, misses none. The cursor goes past the place
+ * of each name taken. The names are in one list in the order of their places,
+ * which is walked once a call. 0, -ENOTDIR, or -ENOENT for a removed
  * directory, as Linux lists a directory it marks dead.
  */
-static int tmpfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
-                         struct vfs_dirent *ent)
+static int tmpfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                         void *arg)
 {
     struct tmpfs_node *d = (struct tmpfs_node *)handle;
     struct tmpfs_dirent *e;
+    struct vfs_dirent ent;
 
     (void)mnt;
     if (!is_dir(d)) {
@@ -1239,27 +1255,57 @@ static int tmpfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
     if (removed(d)) {
         return -ENOENT;
     }
-    k_memset(ent, 0, sizeof(*ent));
-    if (*cursor < 2) {
-        ent->name[0] = '.';
-        ent->name[1] = *cursor == 1 ? '.' : '\0';
-        ent->ino = *cursor == 0 ? d->ino : d->parent->ino;
-        ent->is_dir = 1;
-        ent->type = VFS_DT_DIR;
-        (*cursor)++;
+    for (; *cursor < 2; (*cursor)++) {
+        entry_fill(d, *cursor, NULL, &ent);
+        if (put(arg, &ent, *cursor + 1u)) {
+            return 0;
+        }
+    }
+    for (e = d->entries; e; e = e->next) {
+        if (e->off < *cursor) {
+            continue;
+        }
+        entry_fill(d, e->off, e, &ent);
+        if (put(arg, &ent, e->off + 1u)) {
+            break;
+        }
+        *cursor = e->off + 1u;
+    }
+    return 0;
+}
+
+/* The one entry of a `readdir`. */
+struct one_entry {
+    struct vfs_dirent *ent;
+    int got;
+};
+
+/** The `vfs_dirent_put` that takes one entry. */
+static int take_one(void *arg, const struct vfs_dirent *ent, uint32_t next)
+{
+    struct one_entry *one = arg;
+
+    (void)next;
+    if (one->got) {
         return 1;
     }
-    for (e = d->entries; e && e->off < *cursor; e = e->next) {
-    }
-    if (!e) {
-        return 0;
-    }
-    k_strncpy(ent->name, e->name, VFS_NAME_MAX);
-    ent->ino = e->node->ino;
-    ent->is_dir = is_dir(e->node);
-    ent->type = (int)VFS_DT_OF(e->node->mode);
-    *cursor = e->off + 1u;
-    return 1;
+    *one->ent = *ent;
+    one->got = 1;
+    return 0;
+}
+
+/** The `readdir` of tmpfs, the first entry of `tmpfs_iterate`: 1 with `ent`
+ * filled, 0 at the end, or a negative errno. */
+static int tmpfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
+                         struct vfs_dirent *ent)
+{
+    struct one_entry one;
+    int rc;
+
+    one.ent = ent;
+    one.got = 0;
+    rc = tmpfs_iterate(mnt, handle, cursor, take_one, &one);
+    return rc ? rc : one.got;
 }
 
 /**
@@ -2692,7 +2738,7 @@ static const struct vfs_ops tmpfs_ops = {
     tmpfs_truncate,
     tmpfs_fsync,
     tmpfs_readdir,
-    0, /* iterate */
+    tmpfs_iterate,
     tmpfs_create,
     tmpfs_unlink,
     tmpfs_mkdir,

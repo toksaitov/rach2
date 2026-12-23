@@ -6,7 +6,8 @@
  * host-deps: rach2/sys/network/driver/ath9k/eeprom.c
  * host-deps: rach2/sys/network/driver/ath9k/chips.c
  * host-deps: rach2/sys/network/driver/ath9k/io.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/kirq_none.c
  *
  * The recorded chip is the Lenovo G50-70's AR9565 as Linux 6.18's ath9k
  * found it under mmiotrace (dev-log/70-wifi-chip/linux/): its revision

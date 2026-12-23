@@ -1,6 +1,7 @@
 #ifndef _IP6_H_
 #define _IP6_H_
 
+#include "../../arch/arch.h"
 #include "../../lib/kint.h"
 
 /*
@@ -66,10 +67,10 @@ struct netdev;
 
 /*
  * The counters of RFC 4293 and RFC 4292 for IPv6 and ICMPv6, which Linux
- * reports in /proc/net/snmp6 under these names. Every path that changes one
- * runs with interrupts off, as net.h has it.
+ * reports in /proc/net/snmp6 under these names, each processor's its own, as
+ * net.h's `net_mib` are.
  */
-struct net_mib6 {
+struct net_counts6 {
     uint32_t ip6_in_receives;
     uint32_t ip6_in_hdr_errors;     /* a bad version or length, or a hop limit run out */
     uint32_t ip6_in_too_big_errors; /* to forward, past the outgoing link's MTU */
@@ -129,7 +130,19 @@ struct net_mib6 {
     uint32_t udp6_out_datagrams;
 };
 
-extern struct net_mib6 net_mib6;
+/* One processor's counts, on cache lines of their own. */
+union net_mib6_cpu {
+    struct net_counts6 mib;
+    char pad[(sizeof(struct net_counts6) + 63u) / 64u * 64u];
+};
+
+extern union net_mib6_cpu net_mib6_cpus[];
+
+/* The running processor's counts, with interrupts off. */
+#define net_mib6 (net_mib6_cpus[arch_cpu_id()].mib)
+
+/** Add up every processor's counts into `*sum`, as `net_mib_read` does. */
+void net_mib6_read(struct net_counts6 *sum);
 
 /* The addresses every layer names: ::, ::1, and the all-nodes group,
  * ff02::1. */
@@ -222,11 +235,6 @@ int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src);
  */
 void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len);
 
-/* While `ip6_loop_rx` delivers a datagram about a card's link
- * (IP6_TXF_LINK), the card's index, in whose scope an ICMPv6 error takes
- * the link-local peer it quotes; 0 otherwise. */
-extern int ip6_rx_link;
-
 /**
  * Check the IPv6 datagram of `len` bytes at `data`, received on `nd`, and
  * give it to its protocol. `nd` is NULL for a datagram from the loopback
@@ -287,7 +295,7 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * driver did not take a frame.
  *
  * The datagram is built in a buffer of this file's, so the caller has
- * interrupts off (`net_lock` in a system call).
+ * interrupts off (a bracket of net.h in a system call).
  */
 int ip6_tx(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh, const uint8_t *payload,
            uint16_t plen, uint8_t hlim);

@@ -33,7 +33,8 @@
 
 /*
  * A group's share and cap. The big lock covers the settings; `sched_lock`
- * covers the period's account, which the scheduler charges.
+ * covers the cap and the period's account, which the scheduler charges and a
+ * throttled thread reads.
  */
 struct cpu_state {
     struct task_group *tg; /* the scheduler's group, NULL at the root */
@@ -286,14 +287,17 @@ static int throttle_over(void *arg)
 
 /**
  * The park of a thread whose group ran its quota: wait to the end of the
- * period, and of each period after it whose quota the group's debt takes
- * whole (`period_roll`), then let the thread go back to user mode, which
- * charges it again. Returns 1 when it waited, 0 when the period had ended
- * already. With the big lock held, at the thread's return to user mode.
+ * period, and of each period after it whose quota the group's debt takes whole
+ * (`period_roll`), then let the thread go back to user mode, which charges it
+ * again. Returns 1 when it waited, 0 when the period had ended already. At the
+ * thread's return to user mode, with no lock held: a reference keeps the group,
+ * and those above it, while their accounts are read, since a write of
+ * cgroup.procs may move the thread meanwhile.
  */
 int cpu_park(void)
 {
     struct process *self = current_proc;
+    struct cgroup *group;
     uint64_t end, now, due;
     uint32_t irq;
     int waited = 0;
@@ -302,10 +306,12 @@ int cpu_park(void)
         return 0;
     }
     for (;;) {
+        group = cgroup_member_get(self);
         irq = sched_lock_take();
-        end = throttle_end(cgroup_member(self));
+        end = throttle_end(group);
         self->cgroup_throttle = 0;
         sched_lock_give(irq);
+        cgroup_put(group);
         now = (uint64_t)rtc_monotonic_ns();
         if (end <= now || signal_kill_pending()) {
             return waited;

@@ -52,14 +52,6 @@ extern void exit(int status);
 volatile uint32_t init_pid;
 volatile uint64_t kernel_ticks;
 
-/** Whether an end leaves a process group orphaned: never in the model. */
-int pgrp_may_orphan(const process_t *member, const process_t *parent)
-{
-    (void)member;
-    (void)parent;
-    return 0;
-}
-
 /** Signal an orphaned process group: none is left orphaned in the model. */
 void pgrp_orphan_signal(const process_t *member, const process_t *parent, const process_t *ignored)
 {
@@ -494,6 +486,12 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     check(cond(arg), "description wait ends idle");
     waits++;
     return 0;
+}
+
+/** A heap so large that no fork waits for ended records. */
+uint32_t kheap_region_pages(void)
+{
+    return 0xFFFFFFFFu;
 }
 
 /** Check that a wake follows the description's release, once the rows of

@@ -334,7 +334,7 @@ static void _exception_handler(isr_params_t *params)
         current_proc->trap_nr = params->vector;
         current_proc->trap_err = params->error_code;
         current_proc->trap_addr = 0;
-        signal_force(current_proc, signo, &info);
+        signal_force(signo, &info);
         if (current_proc->sigacts[signo].handler == KSIG_DFL &&
             !(current_proc->ptrace & PT_TRACED)) {
 #if defined(__x86_64__)

@@ -657,9 +657,9 @@ static void realtime_steps(void)
  * A caught signal pending when the deadline has come ends the wait with
  * EINTR, not ETIMEDOUT, as Linux's wq_sleep tests signal_pending before the
  * timeout (ipc/mqueue.c): one posted as the timer ends the sleep at its
- * time, and one pending when a wait whose time has passed begins. The
- * signal is judged under the big lock, which the wait takes and gives
- * back. A signal not pending leaves the timeout ETIMEDOUT.
+ * time, and one pending when a wait whose time has passed begins. The wait
+ * takes no big lock to judge it. A signal not pending leaves the timeout
+ * ETIMEDOUT.
  */
 static void signal_rows(void)
 {
@@ -672,8 +672,8 @@ static void signal_rows(void)
     w.q = &q;
     signal_in_wait = 1;
     bkl_takes = 0;
-    CHECK(mq_sleep(&q, &w) == -EINTR && waits == 1 && bkl_takes == 1 && bkl_depth == 0,
-          "a signal posted as the timer ends the wait is EINTR, judged under the big lock");
+    CHECK(mq_sleep(&q, &w) == -EINTR && waits == 1 && bkl_takes == 0,
+          "a signal posted as the timer ends the wait is EINTR, judged without the big lock");
     fine_wakes = 0;
     mono_phase_ns = 0;
 

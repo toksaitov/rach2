@@ -117,12 +117,13 @@ static uint32_t tap_ifr_size(void)
 struct tap {
     struct netdev nd;
     struct tap *next; /* on `taps`, every record registered once */
-    int used;         /* the interface is registered */
+    int used;         /* the interface is registered, or `gone` */
     int attached;     /* a descriptor holds it, so it has a carrier */
     int persist;      /* TUNSETPERSIST: it outlives its descriptor */
     /* Its network namespace ended (`tap_ns_gone`), which withdrew the
      * interface while a descriptor held it: the descriptor has none, and
-     * its close gives the record back. */
+     * its close gives the record back. Set before the interface goes, so
+     * that a frame given under `net_lock` finds either it or this. */
     int gone;
     /* TAP_IFF_TUN or TAP_IFF_TAP, which the interface was made as, and the
      * TAP_KEPT flags of the TUNSETIFF that last attached it. */
@@ -1101,12 +1102,16 @@ static int32_t tap_offload(struct tap *t, const uint8_t *pkt, uint32_t n, uint16
 /** Give the stack the packet of `n` bytes at `pkt`, of protocol `proto`,
  * that a write gave behind the virtio header `h`, or NULL for none: through
  * `tap_offload` for a header that asks for a checksum or a segmentation, or
- * as it is. 0, or `tap_offload`'s -EINVAL. The caller holds net_lock. */
+ * as it is. 0, `tap_offload`'s -EINVAL, or -EBADFD once the interface's
+ * namespace has ended. The caller holds net_lock. */
 static int32_t tap_give(struct tap *t, const uint8_t *pkt, uint32_t n, uint16_t proto,
                         const uint8_t *h)
 {
     uint32_t m;
 
+    if (t->gone) {
+        return -EBADFD;
+    }
     if (h && (h[0] || h[1])) {
         return tap_offload(t, pkt, n, proto, h);
     }
@@ -1415,6 +1420,7 @@ void tap_ns_gone(const struct netns *ns)
         }
         flags = spin_lock_irqsave(&tap_lock);
         held = t->attached;
+        t->gone = held;
         t->attached = 0;
         t->count = 0;
         b = t->backend;
@@ -1426,7 +1432,6 @@ void tap_ns_gone(const struct netns *ns)
         wq_wake_all(&t->wq);
         tap_remove(t);
         t->used = held;
-        t->gone = held;
     }
 }
 
