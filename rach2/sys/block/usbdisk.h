@@ -38,23 +38,40 @@ void usbdisk_arrived(int slot, int lun);
 
 /**
  * The stick in the class driver's slot `slot` has gone: mark each record of
- * its units closing, or, when it has none, give the slot back to the class
- * driver at once. Called from the pump.
+ * its units closing and the unit's own device gone, so that every call on a
+ * mount of it answers `-EIO` from here on (`vfs_mount_gone`), though the
+ * caches are told only at the farewell; or, when it has no record, give the
+ * slot back to the class driver at once. Called from the pump.
  */
 void usbdisk_left(int slot);
 
 /**
  * One pass of the pump: advance the table being read, and register and
- * reclaim when the pass did not interrupt a system call.
+ * reclaim when the pass did not interrupt a system call. It never sleeps; a
+ * stick that has gone waits for its farewell (`usbdisk_leaving`).
  */
 void usbdisk_step(void);
+
+/** Whether a stick that has gone waits for its farewell. Under the big
+ * lock. */
+int usbdisk_leaving(void);
+
+/**
+ * Bid each stick that has gone farewell: hide its nodes, and tell the loop
+ * devices and the buffer cache that each of its views has gone, after which
+ * it may be reclaimed. Called by the USB thread under the big lock with
+ * interrupts on, since the cache's write lock may be waited for.
+ */
+void usbdisk_farewell(void);
 
 /**
  * Register and reclaim what is waiting for a process context.
  *
  * The system call entry calls it before every dispatch, with interrupts on.
  * It returns at once when there is nothing to do and never sleeps: the
- * reading is the pump's, and what is left is bookkeeping.
+ * reading is the pump's, the farewell the USB thread's, and what is left is
+ * bookkeeping. Where that thread does not run, as under the debug shell, it
+ * makes the farewell too; no writer runs there to be waited for.
  */
 void usbdisk_service(void);
 

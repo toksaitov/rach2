@@ -1268,7 +1268,8 @@ static void slot_order_rows(void)
 /**
  * Check, on `vast` written through, that two orders of one operation on two
  * owners' parts of block 40, an older image of it and a failed read of it
- * leave the write in part out; then end the rows of block 40.
+ * leave the write in part out, and that the sync of a block that waits for a
+ * part ends when the device goes at that read; then end the rows of block 40.
  */
 static void slot_refusal_rows(void)
 {
@@ -1308,6 +1309,16 @@ static void slot_refusal_rows(void)
     check(bcache_sync_slot(&vast, 40, slot_keep) == 1 && !written_to(40) && dirty_now(&vast, 40),
           "a block whose read back fails is not written in part");
     fail_reads = 0;
+
+    check(bcache_order_slot(&vast, 40, slot_keep) == 0 && slot_entry(114) == 0,
+          "a block of entries changes after an order on an owner's part");
+    writes_made = 0;
+    gone_during_read = 1;
+    (void)bcache_sync_block(&vast, 114);
+    check(!gone_during_read && !written_to(40) && !written_to(114),
+          "a device that goes while the block is read back for that part ends the block's sync");
+    check(!dirty_now(&vast, 114) && !dirty_now(&vast, 40), "with nothing of the device left");
+    vast.flags &= ~BLOCK_GONE;
 
     vast.flags &= ~BLOCK_WRITE_THROUGH;
     bcache_sync(&vast);
@@ -2220,6 +2231,38 @@ static void met_order_rows(void)
     bcache_invalidate(&wide);
 }
 
+/** Take `wide` away from inside a write of it, and give the buffers this
+ * empties back to the heap, as a shrink does. */
+static void gone_and_freed(void)
+{
+    uint32_t written = 0;
+
+    bcache_device_gone(&wide);
+    (void)bcache_shrink(300, 0, &written);
+}
+
+/**
+ * Check on `wide` that a sync looks a block up again after the write of the
+ * block it waits for, since nobody holds the first meanwhile: the device
+ * goes during that write, and the buffer goes back to the heap.
+ */
+static void gone_order_rows(void)
+{
+    dirty_for(&wide, 40, 0, BCACHE_ORDER_AFTER);
+    check(bcache_order_after(&wide, 40) == 0 && change_entry(&wide, 23, 0x35) == 0,
+          "an entry changed after an order on an `after`");
+    bcache_order_end();
+    writes_made = 0;
+    write_hook = gone_and_freed;
+    (void)bcache_sync(&wide);
+    check(!write_hook && writes_made == 1 && writes_lba[0] == 40 * 8,
+          "a device that goes while the `after` is written ends the sync, the entry unwritten");
+    wide.flags &= ~BLOCK_GONE;
+    check(!bcache_cached(&wide, 23) && !bcache_cached(&wide, 40),
+          "with neither left for a device that comes in its place");
+    check(bcache_invalidate(&wide) == 0, "and nothing held or dirty");
+}
+
 /** Whether a flush came before each of the first `n` writes since the last
  * reset of the counts, and none came with them: each request without the
  * flush. */
@@ -2519,6 +2562,7 @@ static void writeback_rows(void)
     run_flush_rows();
     sort_rows();
     met_order_rows();
+    gone_order_rows();
     order_flush_rows();
     image_victim_rows();
 }

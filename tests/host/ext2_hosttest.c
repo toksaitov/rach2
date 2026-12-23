@@ -357,6 +357,12 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     wb_err_last = rc;
 }
 
+/** Whether the mount's device has gone, by the device's own mark. */
+int vfs_mount_gone(const struct vfs_mount *m)
+{
+    return m->dev && (m->dev->flags & BLOCK_GONE);
+}
+
 /* The inode numbers whose files have a write-back error no description has
  * reported, as the VFS keeps each file's own sequence (`vfs_ino_err_set`):
  * `reused_ino_row` records one, and the free of the inode forgets it. */

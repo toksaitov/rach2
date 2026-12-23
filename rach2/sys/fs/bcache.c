@@ -2262,7 +2262,10 @@ static int order_flush(block_device_t *dev, struct bbuf *const *run, int n)
     return flush_due(dev, run, n) ? cache_flush(dev) : 0;
 }
 
-/** Let go of `b`, held by the caller, and wake whoever waits for it. */
+/** Let go of `b`, held by the caller for a write, and wake whoever waits for
+ * it. One whose device went during the write, or was dropped, is emptied, as
+ * at a release (`bcache_release`), so that a device made later at the same
+ * address finds no block of the old one. `wb_lock` is held. */
 static void let_go(struct bbuf *b)
 {
     uint64_t cpus = 0;
@@ -2270,6 +2273,9 @@ static void let_go(struct bbuf *b)
     int done;
 
     unhold_wake(b, &cpus);
+    if (b->discard) {
+        make_empty(b);
+    }
     done = version_done(b);
     cache_unlock(flags);
     sched_kick_cpus(cpus);
@@ -4481,6 +4487,25 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
     }
 }
 
+/** Whether `b`, which was the dirty buffer of block `blk` of `dev` or a dirty
+ * image of it before a sleep, still is. The device may have gone meanwhile,
+ * or an allocation settled a bitmap (`bcache_settle`), and a shrink may then
+ * have given `b` back to the heap, so `b` is read only once it is found among
+ * the block's buffers. `wb_lock` is held. */
+static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
+{
+    uint32_t flags = cache_lock();
+    const struct bbuf *v = index_find(dev, blk);
+    int dirty;
+
+    while (v && v != b) {
+        v = v->older;
+    }
+    dirty = v && v->dirty;
+    cache_unlock(flags);
+    return dirty;
+}
+
 /* `write_ready`'s answer for a block left for the next scan of its pass. */
 #define WRITE_LATER 2
 
@@ -4494,17 +4519,21 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
  * one flush for every block so left (`sync_batches`); one another process
  * holds is waited for, as the pass waits for `b`. `*last` receives the last
  * block of `b`'s run, and `*wrote` is raised for each request. `wb_lock` is
- * held.
+ * held, and `b` is not, so each write on the way is followed by a look for
+ * it (`still_dirty`).
  *
- * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait;
- *         or the -errno of a failed write, or -EIO for a block on the way
- *         that the caller holds itself.
+ * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait, or
+ *         with `b` clean or gone after a write on the way; or the -errno of
+ *         a failed write, or -EIO for a block on the way that the caller
+ *         holds itself.
  */
 static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
                        const struct sync_scope *scope, uint32_t *wrote)
 {
+    block_device_t *dev = b->dev;
+    uint64_t blk = b->blk;
     struct sync_scope any;
-    uint32_t way = unflushed_flags(b->dev);
+    uint32_t way = unflushed_flags(dev);
 
     k_memset(&any, 0, sizeof(any));
     for (;;) {
@@ -4532,6 +4561,9 @@ static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
             return rc;
         }
         (*wrote)++;
+        if (!still_dirty(dev, blk, b)) {
+            return 1;
+        }
     }
 }
 
@@ -5491,17 +5523,21 @@ void bcache_sync_slots(block_device_t *dev, uint32_t bytes)
 /**
  * Write in part (`slot_write`), for its owner, a block written last that
  * the dirty `b` waits for by an order on an owner's part not met
- * (`bcache_order_slot`), the first such that can be written so: 1 after
- * that write, which met the wait, or found nothing to write; 0 when `b`
- * keeps no such wait, or none can be written so; or the -errno of a failed
- * write. The caller looks at `b` again after 1. `wb_lock` is held, and no
- * buffer.
+ * (`bcache_order_slot`): the first such of `b`'s waits from `*from` on.
+ *
+ * The try sleeps with `wb_lock` let go, even one that writes nothing, and
+ * the device may go meanwhile, which empties `b`. So the caller looks at `b`
+ * again after each. `wb_lock` is held, and no buffer.
+ *
+ * @return 0 when `b` keeps no such wait, with no sleep; 1 after a try, with
+ *         `*from` 0 when the wait is met, or else past the wait whose block
+ *         cannot be written so; or the -errno of a failed write.
  */
-static int slot_waits(struct bbuf *b)
+static int slot_waits(const struct bbuf *b, uint32_t *from)
 {
     uint32_t i;
 
-    for (i = 0; b->dirty && b->waits && i < b->waits->n; i++) {
+    for (i = *from; b->waits && i < b->waits->n; i++) {
         struct bcache_wait w = b->waits->w[i];
         struct bbuf *v = w.owner ? wait_way(&w) : 0;
         int rc;
@@ -5510,9 +5546,8 @@ static int slot_waits(struct bbuf *b)
             continue;
         }
         rc = slot_write(w.dev, w.blk, w.owner);
-        if (rc <= 0) {
-            return rc < 0 ? rc : 1;
-        }
+        *from = rc > 0 ? i + 1 : 0;
+        return rc < 0 ? rc : 1;
     }
     return 0;
 }
@@ -5533,6 +5568,7 @@ static int slot_waits(struct bbuf *b)
 static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
 {
     int rc = 1, parts = 0;
+    uint32_t from = 0;
 
     wb_take();
     while (rc > 0) {
@@ -5550,8 +5586,8 @@ static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
         }
         cache_unlock(flags);
         check_sync_holds(b, dev);
-        if (parts < SLOT_TRIES && (rc = slot_waits(b)) != 0) {
-            parts++;
+        if (parts < SLOT_TRIES && (rc = slot_waits(b, &from)) != 0) {
+            parts += from == 0;
             continue;
         }
         rc = write_one(b, quiet || b->order != BCACHE_ORDER_FIRST ? unflushed_flags(dev) : 0);
