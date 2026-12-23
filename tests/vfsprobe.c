@@ -1768,23 +1768,27 @@ static void gated_swap(void)
 
 /**
  * A full walk that a change comes between at a sleep starts again from its
- * root, as Linux's does when its sequences fail (fs/namei.c `try_to_unlazy`
- * in 6.12). The gate stops a child's O_CREAT open of x/f where the lookup of
- * x sleeps, as a lookup of ext2 does when it reads the directory from the
- * disk, and the parent swaps x and y: the walk goes again and reads the 3
- * bytes of the new x's f, where going on in the directory it held would read
- * the 2 of the old. Then the gate stops an O_CREAT open of m/f, with a
- * tmpfs over m, where the walk has entered the tmpfs and waits for its
- * namespace lock, and the parent detaches the tmpfs: the walk goes again and
- * opens the 3 bytes of the f the tmpfs covered, where going on would make an
- * empty f in the detached tmpfs. The gate counts the restarts.
+ * root, as Linux's does when its sequences fail (fs/namei.c `try_to_unlazy` in
+ * 6.12). The gate stops a child's O_CREAT open of x/f where the lookup of x
+ * sleeps, as a lookup of ext2 does when it reads the directory from the disk,
+ * and the parent swaps x and y: the walk goes again and reads the 3 bytes of
+ * the new x's f, where going on in the directory it held would read the 2 of
+ * the old. The gate's `cold` drops the names first, since a walk that finds
+ * them all in the name cache never comes to the full one. Then the gate stops
+ * an O_CREAT open of m/f, with a tmpfs over m, where the walk has entered the
+ * tmpfs and waits for its namespace lock, and the parent detaches the tmpfs:
+ * the walk goes again and opens the 3 bytes of the f the tmpfs covered, where
+ * going on would make an empty f in the detached tmpfs. The gate counts the
+ * restarts.
  */
 static void gated_restart_rows(void)
 {
-    int pid = gated_start("a walk that a rename came between at a lookup's sleep starts again and "
-                          "opens the new name",
-                          "x/f", GATED_CREATE, "lookup", 0);
+    int pid;
 
+    gated_why = gate_why = "a walk that a rename came between at a lookup's sleep starts again and "
+                           "opens the new name";
+    gate_write("cold", gated_why);
+    pid = gated_start(gated_why, "x/f", GATED_CREATE, "lookup", 0);
     gated_swap();
     if (gated_end(pid) != 3 || gate_count("restart") == 0) {
         fail(gated_why);
