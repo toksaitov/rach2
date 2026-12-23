@@ -1,6 +1,6 @@
 # A futex call and a switch between threads
 
-What they cost beside Linux 6.18.67, and what was done about it. Written on 23 December 2026 on `later/futex-switch`, six commits over the ninth system at fc38ca48e with `later/idea-start` 4ca5040ba merged; its head is 6d0845a20. It is not installed, no suite has run on it, and it has not run on the LENOVO. The programs are in `switch/`; `descriptors/build.sh` builds the C ones. Linux ran without its mitigations, as ours has none of them. "Before" is the join, 2edc484ec, which reads the clock once a hold already.
+What they cost beside Linux 6.18.67, and what was done about it. Written on 23 December 2026 on `later/futex-switch`, six commits over the ninth system at fc38ca48e with `later/idea-start` 4ca5040ba merged; they end at 6d0845a20, and every figure here is from there. The head, cd3bacf4e, is their join with the ninth system at 4fd0b8778. It is not installed, no suite has run on it, and it has not run on the LENOVO. The programs are in `switch/`; `descriptors/build.sh` builds the C ones. Linux ran without its mitigations, as ours has none of them. "Before" is the join, 2edc484ec, which reads the clock once a hold already.
 
 * **On the LENOVO each futex wait, and each wake and switch, read the HPET.** Two thirds of the samples of IDEA's start stood where these two calls let interrupts in again. In a guest whose reference is an HPET a wait whose word differs took 34.4 us and takes 0.07, and a round of two threads 161 us and takes 12.5. A guest with KVM's clock never showed this.
 * **A round of two threads on one processor costs 23% fewer cycles than before,** 6,552, and Linux's 4,983. A wait whose word differs costs less than Linux's. A yield is still 1.5 times Linux's.
@@ -135,9 +135,10 @@ Without a host the clock's readings need no floor when the counters are in order
 
 ## What ran, and what did not
 
-* **Both kernels link** at the head.
+* **Both kernels link** at 6d0845a20 and at the join.
+* **On the join** the late wake and the threads' load pass once more on x86-64 and on i686, and a round is 10,735 instructions. One row of a Readme was all that conflicted. The host tests have not run on it.
 * **The late wake,** once each: on x86-64, on i686, as an i386 program on x86-64, on Linux, in the kernel with the window held open, and on the lock checker's kernel with no report. The threads' load ([thread-lock.md](thread-lock.md), `load.c`) passes on the checker's kernel, with no report.
-* **The host tests that model the changed files pass,** among them `sched`, `futex`, `futex_pi`, `wait_queue`, `fair`, `autogroup`, `balance`, `epoll`, `exit`, `ptrace`, `vclock` and `timerfd`. `sched` and `wait_queue` ran again at the head, the others before the last changes.
+* **The host tests that model the changed files pass,** among them `sched`, `futex`, `futex_pi`, `wait_queue`, `fair`, `autogroup`, `balance`, `epoll`, `exit`, `ptrace`, `vclock` and `timerfd`. `sched` and `wait_queue` ran again at 6d0845a20, the others before the last changes.
 * **The probes pass on both kernels:** `clonemusl`, `fsbaseprobe`, `futex2probe`, `futexvprobe`, `lockstressmusl`, `pifutexmusl`, `restartprobe`, `wchanmusl`; `tlsprobe` on i686; `mixprobe` and `ptracemusl` on x86-64. The control groups' check (`tests/system/limits`) passes whole on x86-64.
 * **`wow64probe` did not go to its end:** in the bare guest it stops at its row on directories, on the seventh system too. Its futex row, before that, passes.
 * **No suite has run, and nothing on the LENOVO.** What IDEA's, Steam's and VS Code's starts now cost there is not known.
