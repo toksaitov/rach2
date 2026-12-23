@@ -8746,6 +8746,159 @@
       }
     },
     {
+      "case_id": "guest.default.tcpreadymusl",
+      "behavior": "A wait that finds a TCP socket not ready loses no wake to the segment that makes it ready, as on Linux 6.12: with two pairs of a waiter and a sender on four processors, and delays that move the segment across the wait, each poll, select and epoll_wait without a time limit ends once the byte, the room, the connection or its end is there, and each receive that does not wait gives the byte or EAGAIN",
+      "units": [
+        "default",
+        "musl/tcpreadymusl"
+      ],
+      "domain": "guest",
+      "architectures": [
+        "i686",
+        "x86_64"
+      ],
+      "workload": {
+        "arguments": [],
+        "inputs": {},
+        "repetitions": 1,
+        "seed": null
+      },
+      "requirements": {
+        "host_api": "c",
+        "tools": [],
+        "features": {},
+        "qemu": {
+          "kernel": "kernel",
+          "initrd": "test-image",
+          "disks": [],
+          "cpu": "max",
+          "processors": 4,
+          "memory_bytes": 536870912,
+          "firmware": "direct",
+          "devices": [
+            "virtio-net-pci"
+          ],
+          "boot_options": []
+        }
+      },
+      "execution": {
+        "program": "tcpreadymusl",
+        "stdin": null,
+        "role": "ordinary",
+        "privileges": "any",
+        "isolation": [],
+        "children": "reaped",
+        "cleanup": "the program joins its threads and closes its sockets"
+      },
+      "assertions": [
+        {
+          "assertion_id": "poll",
+          "checks": "4000 polls of a connection in each of two pairs end when one byte comes, report POLLIN alone, and find the byte, after which a receive gives EAGAIN; some of the waits slept and some did not",
+          "source": "program"
+        },
+        {
+          "assertion_id": "select",
+          "checks": "the same for select",
+          "source": "program"
+        },
+        {
+          "assertion_id": "level",
+          "checks": "the same for epoll_wait with a level-triggered interest",
+          "source": "program"
+        },
+        {
+          "assertion_id": "edge",
+          "checks": "the same for epoll_wait with an edge-triggered interest, whose byte comes after the read that found nothing",
+          "source": "program"
+        },
+        {
+          "assertion_id": "recv",
+          "checks": "recv with MSG_DONTWAIT, called over and over from before each of 4000 bytes is sent, gives EAGAIN until it gives the byte, and EAGAIN again after it",
+          "source": "program"
+        },
+        {
+          "assertion_id": "read",
+          "checks": "the same for read of a descriptor with O_NONBLOCK",
+          "source": "program"
+        },
+        {
+          "assertion_id": "room",
+          "checks": "200 polls for output of a connection filled until a send gave EAGAIN end once the peer has read, report POLLOUT alone, and a send then finds room",
+          "source": "program"
+        },
+        {
+          "assertion_id": "conn",
+          "checks": "400 polls of a listener end when a connection comes, whose accept succeeds and is followed by EAGAIN; a poll of each accepted connection ends at its peer's FIN with POLLRDHUP alone and a receive of 0, and at its peer's reset with POLLHUP or POLLERR and a receive of ECONNRESET, in turn",
+          "source": "program"
+        }
+      ],
+      "branches": [],
+      "termination": {
+        "end": "exited",
+        "value": 0
+      },
+      "progress": [],
+      "bounds": {
+        "case": {
+          "floor_us": 1000000,
+          "initial_us": 300000000,
+          "ceiling_us": 900000000
+        },
+        "gap": {
+          "floor_us": 1000000,
+          "initial_us": 120000000,
+          "ceiling_us": 600000000
+        },
+        "stages": {
+          "boot": {
+            "floor_us": 1000000,
+            "initial_us": 60000000,
+            "ceiling_us": 300000000
+          }
+        }
+      },
+      "resources": {
+        "cpu_millis": 4000,
+        "cpu_ceiling_millis": 4000,
+        "memory_bytes": 1073741824,
+        "disk_bytes": 0,
+        "locks": [],
+        "ports": 0,
+        "loop_devices": 0
+      },
+      "prepare": [
+        {
+          "name": "tcpreadymusl",
+          "node": "tests/musl/tcpreadymusl",
+          "per_architecture": true
+        },
+        {
+          "name": "kernel",
+          "node": "rach2/kernel",
+          "per_architecture": true
+        },
+        {
+          "name": "etude-guest",
+          "node": "tools/etude/guest/etude-guest",
+          "per_architecture": true
+        },
+        {
+          "name": "test-image",
+          "node": "images/test.krffs",
+          "per_architecture": true
+        }
+      ],
+      "timing": [],
+      "native": {
+        "plan": "native",
+        "fixtures": [
+          {
+            "fixture": "workspace"
+          }
+        ]
+      }
+    },
+    {
       "case_id": "guest.default.privatefilemusl",
       "behavior": "Clean private tmpfs pages see shared stores and descriptor writes; private writes and fork copies stay isolated, truncation removes copies past EOF with SIGBUS, and mappings survive close and unlink.",
       "units": ["default", "musl/privatefilemusl"],
