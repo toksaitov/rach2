@@ -173,20 +173,13 @@ static void worker_main(void)
     }
 }
 
-/** Cancel the requests of a thread that ends. The end of every thread comes
- * here, without the big lock, which guards the list of every program's
- * requests; it is taken only while some request waits. The thread alone puts
- * its own there, so an empty list, read without the lock, has none of them. */
+/** Cancel the requests of a thread leaving its address space. */
 static void async_task_end(struct process *p)
 {
     struct uring_pending **link = &pending;
     struct uring_pending *req;
     int changed = 0;
 
-    if (!*(struct uring_pending *const volatile *)&pending) {
-        return;
-    }
-    bkl_enter();
     while ((req = *link) != NULL) {
         if (req->owner == p) {
             pending_take(link);
@@ -201,7 +194,6 @@ static void async_task_end(struct process *p)
     if (changed) {
         uring_async_kick();
     }
-    bkl_exit();
 }
 
 int uring_async_start(void)
