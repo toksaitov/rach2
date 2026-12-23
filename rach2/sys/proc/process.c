@@ -13,6 +13,7 @@
 #include "../lib/spinlock.h"
 #include "../lib/lockdep.h"
 #include "../lib/refcount.h"
+#include "../lib/rbtree.h"
 #include "sched.h"
 #include "smp.h"
 #include "tgroup.h"
@@ -146,6 +147,65 @@ static void pid_insert(process_t *p)
     p->pid_next = pid_table[slot];
     k_barrier();
     pid_table[slot] = p;
+}
+
+/** The number of `p` in its PID namespace of level `level`: the kernel's id
+ * at 0, which is the first namespace's. */
+static uint32_t level_number(const process_t *p, uint32_t level)
+{
+    return level == 0 ? p->pid : p->nspid[level];
+}
+
+/** The record whose place in a tree of level `level` is `n`. */
+static process_t *order_record(struct rb_node *n, uint32_t level)
+{
+    return rb_entry(n - level, process_t, pid_order);
+}
+
+process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
+{
+    struct rb_node *n = ns->pids.rb_node;
+    process_t *best = NULL;
+
+    lockdep_assert_held(&tasklist_lock);
+    while (n) {
+        process_t *p = order_record(n, ns->level);
+
+        if (level_number(p, ns->level) >= nr) {
+            best = p;
+            n = n->rb_left;
+        } else {
+            n = n->rb_right;
+        }
+    }
+    return best;
+}
+
+process_t *pid_order_next(const struct pidns *ns, const process_t *p)
+{
+    struct rb_node *n = rb_next(&p->pid_order[ns->level]);
+
+    lockdep_assert_held(&tasklist_lock);
+    return n ? order_record(n, ns->level) : NULL;
+}
+
+void pid_order_add(struct pidns *ns, process_t *p)
+{
+    struct rb_node **link = &ns->pids.rb_node, *parent = NULL;
+    uint32_t nr = level_number(p, ns->level);
+
+    while (*link) {
+        parent = *link;
+        link = nr < level_number(order_record(parent, ns->level), ns->level) ? &parent->rb_left
+                                                                             : &parent->rb_right;
+    }
+    rb_link_node(&p->pid_order[ns->level], parent, link);
+    rb_insert_color(&p->pid_order[ns->level], &ns->pids);
+}
+
+void pid_order_del(struct pidns *ns, process_t *p)
+{
+    rb_erase(&p->pid_order[ns->level], &ns->pids);
 }
 
 /** Insert a record in the buckets of its process group and its session. */
@@ -505,9 +565,14 @@ void proc_exchange_pids(process_t *a, process_t *b)
     uint64_t serial = a->serial;
     uint32_t flags = tasklist_write_lock();
     process_t *led = key_of(a, KEY_PARENT) != 0 ? a : key_of(b, KEY_PARENT) != 0 ? b : NULL;
+    struct pidns *ns;
     uint32_t i;
 
     pid_move();
+    for (ns = proc_pidns(a); ns; ns = ns->parent) {
+        pid_order_del(ns, a);
+        pid_order_del(ns, b);
+    }
     pid_remove(a);
     pid_remove(b);
     a->pid = b->pid;
@@ -521,6 +586,10 @@ void proc_exchange_pids(process_t *a, process_t *b)
     }
     pid_insert(a);
     pid_insert(b);
+    for (ns = proc_pidns(a); ns; ns = ns->parent) {
+        pid_order_add(ns, a);
+        pid_order_add(ns, b);
+    }
     if (led != NULL && key_of(led, KEY_PARENT) == 0) {
         key_hand(led, led == a ? b : a);
     }
@@ -1121,6 +1190,7 @@ void proc_reclaim_boot_pids(void)
 
     if (p && p->tgid == 1 && !p->page_dir && !p->space_root) {
         pid_move();
+        pid_order_del(&init_pidns, p);
         pid_remove(p);
         group_remove(p);
         next_pid = 2;
@@ -1131,6 +1201,7 @@ void proc_reclaim_boot_pids(void)
         p->sid = p->pid;
         p->pgid = p->pid;
         pid_insert(p);
+        pid_order_add(&init_pidns, p);
         group_insert(p);
         pid_move();
     }
@@ -1202,6 +1273,7 @@ static int32_t proc_publish(process_t *p)
     }
     proc_tail = p;
     pid_insert(p);
+    pid_order_add(&init_pidns, p);
     group_insert(p);
     irq = signal_state_lock();
     chain_append(&p->tg->threads, p, KEY_GROUP);
@@ -1374,6 +1446,7 @@ void proc_unlist(process_t *p)
     ns_ids_release(p);
     k_barrier();
     pid_remove(p);
+    pid_order_del(&init_pidns, p);
     group_remove(p);
     key_remove(p, KEY_PARENT);
     key_remove(p, KEY_TRACER);

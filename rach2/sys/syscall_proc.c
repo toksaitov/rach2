@@ -3096,7 +3096,7 @@ static int fork_fs(process_t *child, process_t *parent, uint32_t flags)
     }
     child->fs->umask = parent->fs->umask;
     vfs_cwd_set(child, parent->fs->cwd_mnt, parent->fs->cwd_node);
-    vfs_root_copy(child, parent);
+    vfs_root_copy(child, parent->fs);
     return proc_cwd_copy(child, parent) != 0 ? -ENOMEM : 0;
 }
 

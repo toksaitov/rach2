@@ -1,18 +1,19 @@
 /**
- * procprobe: the /proc snapshot, taken once at open and served whole, and the
- * files of /proc and /sys in the forms their readers parse.
+ * procprobe: the /proc snapshot, taken once at the first read and served
+ * whole, and the files of /proc and /sys in the forms their readers parse.
  *
- * A /proc file here is generated into a buffer when it is opened and read back
+ * A /proc file here is generated into a buffer at its first read and read on
  * from there, so every read of one descriptor sees one moment. That is worth a
  * probe because the alternative is not obviously wrong: regenerating the text
  * on each read would answer the same bytes for a table nothing is changing,
  * and would splice two states of it together for a table something is.
  *
  * So the probe changes the thing under the file while a descriptor is open. It
- * forks a child, opens `/proc/<child>/stat`, kills and reaps the child, and
- * only then reads. The pid no longer names a process at all, so a generator
- * asked at that moment could answer nothing; a snapshot answers what it took.
- * Reading twice with nothing changing would prove neither. A read from
+ * forks a child, opens `/proc/<child>/stat` twice, reads two bytes of one,
+ * kills and reaps the child, and reads on. The pid no longer names a process
+ * at all, so a generator asked at that moment can answer nothing: a snapshot
+ * answers what it took, and the descriptor that was never read ESRCH, as on
+ * Linux. Reading twice with nothing changing would prove neither. A read from
  * offset 0 after the first makes the text again, as Linux's does, so the
  * same descriptor read there answers ESRCH, and /proc/self/maps read with
  * pread64 at 0 shows a region mapped since its first read.
@@ -153,6 +154,7 @@ static const struct row {
             {"snapshot-entry-gone", ROW_PLAIN},
             {"snapshot-reads", ROW_PLAIN},
             {"snapshot-starts-with-pid", ROW_PLAIN},
+            {"snapshot-unread-gone", ROW_PLAIN},
             {"snapshot-reread-gone", ROW_PLAIN},
             {"fd-dir-gone", ROW_PLAIN},
             {"cmdline-newline", ROW_PLAIN},
@@ -3070,15 +3072,16 @@ static void pool_full_rows(void)
 }
 
 /**
- * The snapshot: a child exists when its stat file is opened and not when the
- * descriptor is read, and the read still answers what the open took. The
- * child sleeps in pause until it is killed.
+ * The snapshot: a child exists when its stat file is first read and not when
+ * the descriptor is read on, and the read still answers what the first took;
+ * a descriptor not read before is ESRCH. The child sleeps in pause until it
+ * is killed.
  */
 static void snapshot_rows(void)
 {
     static unsigned char st_path[KSTAT_SIZE], st_fd[KSTAT_SIZE];
     static char fd_dir[40], names[1024];
-    int pid, status, fd, dir_fd, n, i;
+    int pid, status, fd, unread, dir_fd, n, i;
 
     pid = syscall1(SYS_FORK, 0);
     check("snapshot-fork", pid >= 0, "fork");
@@ -3090,7 +3093,13 @@ static void snapshot_rows(void)
     if (pid > 0) {
         stat_path_of(path, pid);
         fd = syscall3(SYS_OPEN, (long)path, O_RDONLY, 0);
-        check("snapshot-open", fd >= 0, "open /proc/<child>/stat while the child is alive");
+        unread = syscall3(SYS_OPEN, (long)path, O_RDONLY, 0);
+        check("snapshot-open", fd >= 0 && unread >= 0,
+              "open /proc/<child>/stat while the child is alive");
+        check("snapshot-starts-with-pid",
+              fd >= 0 && syscall3(SYS_READ, fd, (long)buf, 2) == 2 && buf[0] >= '0' &&
+                  buf[0] <= '9',
+              "the snapshot starts with the pid");
         sleeping_child_rows(path);
         /* The fd directory's size is its count of open descriptors, as
          * Linux's proc_fd_getattr gives it, by path and by descriptor. */
@@ -3119,15 +3128,16 @@ static void snapshot_rows(void)
         /* The pid names no process; a snapshot answers what it took. */
         check("snapshot-entry-gone", syscall3(SYS_OPEN, (long)path, O_RDONLY, 0) < 0,
               "the dead child's /proc entry is gone, so the read below is a snapshot");
+        check("snapshot-unread-gone",
+              unread >= 0 && syscall3(SYS_READ, unread, (long)buf, 64) == -ESRCH,
+              "the first read of a descriptor whose process is gone is ESRCH");
+        if (unread >= 0) {
+            syscall1(SYS_CLOSE, unread);
+        }
         if (fd >= 0) {
             n = syscall3(SYS_READ, fd, (long)buf, (int)sizeof(buf) - 1);
             check("snapshot-reads", n > 0,
-                  "the open descriptor still reads after its process is gone");
-            if (n > 0) {
-                buf[n] = '\0';
-                check("snapshot-starts-with-pid", buf[0] >= '0' && buf[0] <= '9',
-                      "the snapshot starts with the pid");
-            }
+                  "a descriptor read before still reads after its process is gone");
             check("snapshot-reread-gone", probe_pread(fd, buf, 64, 0) == -ESRCH,
                   "and a read from offset 0, which makes the text again, is ESRCH");
             syscall1(SYS_CLOSE, fd);

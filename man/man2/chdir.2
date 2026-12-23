@@ -150,7 +150,7 @@ The path is the one from the process's root directory, which
 may have moved.
 .Fa size
 is the buffer capacity in bytes and must include room for that byte.
-A working directory outside the root gives
+A working directory outside the root, and one that has been removed, gives
 .Er ENOENT .
 With a non-null buffer, size zero gives
 .Er EINVAL
@@ -234,7 +234,7 @@ The directory
 .Fn fchdir
 names was removed by ext2 or tmpfs, or the working directory
 .Fn getcwd
-names is outside the process's root.
+names has been removed or is outside the process's root.
 .It Er ENOMEM
 Path lookup cannot allocate a file-system node, a mounted KRFFS volume
 cannot allocate the open record that keeps the directory during the

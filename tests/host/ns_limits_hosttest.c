@@ -290,6 +290,27 @@ process_t *get_process(uint32_t pid)
     return NULL;
 }
 
+/* The trees of the PID namespaces' numbers and their lock: no row makes a PID
+ * namespace. */
+process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
+{
+    (void)ns;
+    (void)nr;
+    return NULL;
+}
+
+void pid_order_add(struct pidns *ns, process_t *p)
+{
+    (void)ns;
+    (void)p;
+}
+
+void pid_order_del(struct pidns *ns, process_t *p)
+{
+    (void)ns;
+    (void)p;
+}
+
 /** No row walks the process list. */
 uint32_t tasklist_write_lock(void)
 {

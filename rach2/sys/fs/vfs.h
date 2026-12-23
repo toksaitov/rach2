@@ -555,6 +555,12 @@ struct vfs_ops {
      * `readlink_cached` and `check_acl` read a grace period after they went.
      * NULL for any other type. */
     int (*hold_unless_gone)(struct vfs_mount *mnt, void *node);
+    /* Whether the held directory `dir` has lost its name, by an rmdir or a
+     * rename over it, as Linux's S_DEAD and d_unlinked say: it reads the
+     * node in memory alone, takes no lock and does not sleep. NULL for a
+     * type that keeps no removed directory, or does not know of one
+     * (`vfs_dir_removed`). */
+    int (*dir_removed)(const void *dir);
 };
 
 /* Whether a mount with no device is synced (`nodev_sync`): never, which is
@@ -812,6 +818,9 @@ struct vfs_mount {
      * very mount (`fd_ofd_access`), as Linux's mnt_writers; a base does not
      * count those through its binds. Under the same lock. */
     uint32_t writers;
+    /* On a base mount, those through it and through every bind of it, in a
+     * namespace or in none; 0 on a bind. Under the same lock. */
+    uint32_t fs_writers;
     /* The write-back errors of the file system, on the base mount, as
      * Linux's errseq_t (lib/errseq.c): the last error's errno in the low
      * twelve bits, a bit set once a sync has reported it, and above them a
@@ -1539,6 +1548,11 @@ void vfs_dirs_change(struct fs_struct *fs, int begin);
  */
 void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node);
 
+/** Whether the directory `dir` of `mnt`, which the caller holds, has lost its
+ * name and lives for its holders alone, as Linux's d_unlinked says. 0 on a
+ * type that cannot say (`dir_removed`). It does not sleep. */
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir);
+
 /**
  * Make `node` of `mnt` the root directory of `p`, as chroot does: where the
  * resolver starts an absolute path, stops `..` and restarts an absolute
@@ -1548,14 +1562,25 @@ void vfs_cwd_set(struct process *p, struct vfs_mount *mnt, void *node);
  * root of the mount table itself, leaves the process with that root.
  */
 void vfs_root_set(struct process *p, struct vfs_mount *mnt, void *node);
-/** Give `child`, of fork, the root of `parent`. */
-void vfs_root_copy(struct process *child, const struct process *parent);
+
+/** Keep `name`, a text of `vfs_text_copy` that is the record's from here on,
+ * as the path the root of `p` had at its chroot, for the link of /proc to
+ * show once the directory is removed and no file system can name it
+ * (`procfs_readlink_dir`). NULL keeps none, and so does a change of the root
+ * (`vfs_root_set`). Under the big lock and, for a reader without it
+ * (`proc_root_name_of`), the lock of the `fs_struct`; it does not sleep. */
+void vfs_root_name(struct process *p, const char *name);
 struct fs_struct;
+/** Give `p` the root of the record `from`, its parent's at a fork, with the
+ * name kept of it. */
+void vfs_root_copy(struct process *p, const struct fs_struct *from);
 /** Give `to`, which no record leads to yet and which has none, holds of its
- * own on the working directory and the root of `from`. */
+ * own on the working directory and the root of `from`, and a copy of the name
+ * kept of that root. */
 void vfs_dirs_copy(struct fs_struct *to, const struct fs_struct *from);
-/** Let go of the working directory's and the root's holds of `fs`, whose
- * last holder has let it go, so that no record leads to it. May sleep. */
+/** Let go of the working directory's and the root's holds of `fs`, and of the
+ * root's name, when its last holder has let it go, so that no record leads to
+ * it. May sleep. */
 void vfs_dirs_put(struct fs_struct *fs);
 
 /**
@@ -2516,12 +2541,14 @@ int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name);
 int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name);
 
 /**
- * Whether the node at `name` inside directory `node` of `mnt` is a
- * process's root or the root of a bind of `mnt`'s file system, which rmdir
- * answers EBUSY for as it does for a mount point: the resolver starts at
- * the root's node, which the KRFFS root and a KRFFS volume do not count, so
- * it may not be freed from under the process. Takes the big lock, unless the
- * caller holds it, to look at every process.
+ * Whether rmdir must keep the directory `name` of `node` on `mnt` because a
+ * process has its root there or a bind of the file system begins there, on a
+ * type that counts no holds of its nodes, the KRFFS root's and a KRFFS
+ * volume's, which would free it from under them: rmdir answers EBUSY then,
+ * as for a mount point. On a type with `hold` the answer is 0 and nobody is
+ * asked: the root and the bind hold the directory, which keeps its node
+ * after its name is gone, as on Linux. Takes the big lock where it does
+ * ask, unless the caller holds it, to look at every process.
  */
 int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name);
 

@@ -11,27 +11,28 @@
  * /proc/sys and /proc/sys/fs/inotify and a directory the probe makes must
  * report the type lstat gives it, the mode's type bits shifted down, or
  * DT_UNKNOWN, and never DT_REG for anything but a regular file; /dev/null,
- * /proc/self, /proc/meminfo, /proc/cpuinfo, /proc/net and /proc/sys have
- * their own types by name. /proc/cpuinfo is a record of processor 0 with its
- * flags, /proc/self/mounts reads as /proc/mounts, /proc/loadavg has three
- * loads with two decimals, the running and all tasks, the probe among them,
- * and a last process ID no lower than its own, /proc has no process 0,
+ * /proc/self, /proc/meminfo, /proc/cpuinfo, /proc/net and /proc/sys have their
+ * own types by name. /proc/cpuinfo is a record of processor 0 with its flags,
+ * /proc/self/mounts reads as /proc/mounts, /proc/loadavg has three loads with
+ * two decimals, the running and all tasks, the probe among them, and a last
+ * process ID no lower than its own, /proc has no process 0,
  * /proc/sys/fs/inotify/max_user_watches reads 8192,
  * /proc/sys/kernel/core_pattern the name of a core file, and a working
  * directory of /proc/sys/kernel is named so by getcwd. Each listing must end
  * without an error from readdir and check at least one entry, and lstat may
  * fail only with ENOENT, only in /proc and /dev/pts, whose entries come and
- * go. A path that names a directory by its end is followed there, by lstat
- * and by the old lstat, and a file named that way is ENOTDIR. The probe's own
- * directory and /proc/self, read to their end, list as many entries again
- * after rewinddir, and seekdir to the place telldir gave after the first
- * entry lists the second next. In a directory of ext2, whose places are
- * bytes, the place a listing gave after a, once a and b are removed and a
- * name of twelve bytes is made in their space, is taken by lseek and by
- * seekdir and lists c and then the end, as Linux's ext2 does; lseek there
- * also takes SEEK_END and a place past 4 GiB, from which nothing is listed,
- * and the volume's largest file offset, and refuses a byte past it with
- * EINVAL from each origin; an empty ext2 directory removed while open is
+ * go. A listing of /proc goes on from the process it gave last, so the end of
+ * others meanwhile hides no living one. A path that names a directory by its
+ * end is followed there, by lstat and by the old lstat, and a file named that
+ * way is ENOTDIR. The probe's own directory and /proc/self, read to their end,
+ * list as many entries again after rewinddir, and seekdir to the place telldir
+ * gave after the first entry lists the second next. In a directory of ext2,
+ * whose places are bytes, the place a listing gave after a, once a and b are
+ * removed and a name of twelve bytes is made in their space, is taken by lseek
+ * and by seekdir and lists c and then the end, as Linux's ext2 does; lseek
+ * there also takes SEEK_END and a place past 4 GiB, from which nothing is
+ * listed, and the volume's largest file offset, and refuses a byte past it
+ * with EINVAL from each origin; an empty ext2 directory removed while open is
  * ENOENT to getdents64 past 4 GiB.
  *
  * The other calls that take a path answer one that names a directory by its end
@@ -99,7 +100,9 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -253,7 +256,7 @@ static const char *const shm_ids[] = {"shm-open-enotdir",
                                       "shm-umount-slash",
                                       "shm-link-followed",
                                       "shm-link-unlink-enotdir"};
-static const char *const types_ids[] = {"dev-types", "proc-types"};
+static const char *const types_ids[] = {"dev-types", "proc-types", "proc-list-ended"};
 static const char *const given_ids[] = {"root-bin-types"};
 static const char *const texts_ids[] = {"cpuinfo",     "self-mounts",     "loadavg",
                                         "no-proc-0",   "inotify-watches", "core-pattern",
@@ -1786,12 +1789,57 @@ static int own_rows(int given, int *links)
 }
 
 /**
+ * Make five sleeping processes, read /proc a record at a time to the third,
+ * end the first, the third and the fourth, and read on: how many times the
+ * fifth is listed, or -1 for a failed call. A listing by a count of the
+ * processes would pass over three that live.
+ */
+static int ended_listed(void)
+{
+    union {
+        long align;
+        char bytes[64];
+    } record;
+    static const int ends[] = {0, 2, 3, 1, 4};
+    const char *name = record.bytes + 19;
+    int id[5], i, times = 0, third = 0;
+    int fd = open("/proc", O_RDONLY | O_DIRECTORY);
+
+    for (i = 0; i < 5; i++) {
+        id[i] = fork();
+        if (id[i] == 0) {
+            for (;;) {
+                pause();
+            }
+        }
+    }
+    while (!third && syscall(SYS_getdents64, fd, record.bytes, 40) > 0) {
+        third = atoi(name) == id[2];
+    }
+    for (i = 0; i < 5; i++) {
+        if (i == 3) {
+            while (syscall(SYS_getdents64, fd, record.bytes, 40) > 0) {
+                times += atoi(name) == id[4];
+            }
+        }
+        if (id[ends[i]] > 0) {
+            kill(id[ends[i]], SIGKILL);
+            waitpid(id[ends[i]], NULL, 0);
+        }
+    }
+    close(fd);
+    return third ? times : -1;
+}
+
+/**
  * Check the types /dev and /proc list, those of the root and /bin when the
  * directory is `given`, and the texts of /proc (`proc_texts`). Returns 0, or
  * 1 once the failure is reported.
  */
 static int system_rows(int given)
 {
+    int left;
+
     group_start(&group_types);
     if (type_of("/dev", "null") != DT_CHR || !types_agree("/dev", 0) ||
         !types_agree("/dev/pts", 1)) {
@@ -1805,6 +1853,12 @@ static int system_rows(int given)
         !types_agree("/proc/self", 0) || !types_agree("/proc/self/fd", 0) ||
         !types_agree("/proc/net", 0)) {
         return fail("/proc");
+    }
+    held();
+    left = ended_listed();
+    if (left != 1) {
+        printf("direntmusl: /proc: a living process listed %d times\n", left);
+        return fail("a listing of /proc during which processes end");
     }
     held();
     group_start(&group_given);

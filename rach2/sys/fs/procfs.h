@@ -287,10 +287,13 @@ int procfs_fd_ref(const struct vpath *vp, struct vfs_ref *out, char *path, int h
  * names: -EBADF when it is not open. */
 int procfs_own_fd_ref(int fd, struct vfs_ref *out, char *path, int how, struct fd_kept **kept);
 
-/** PID-directory enumeration: the pid in the caller's PID namespace of the
- * `n`th process it sees, counting from 0, one for each thread group, or -1
- * past the end. */
-int procfs_nth_pid(int n, const struct synth_view *v);
+/** The listing of the process directories: the kernel's id of the process
+ * with the least number at or above `*number` in the PID namespace of the
+ * view `v`, among those the caller sees there, one for each thread group;
+ * `*number` is set to its number. -1 past the last. A listing goes on from
+ * the number after the one it gave, so a process that ends meanwhile moves
+ * no other, as with Linux's `next_tgid`. The caller holds the big lock. */
+int procfs_next_pid(uint32_t *number, const struct synth_view *v);
 
 /*
  * The inode numbers stat gives /proc and its files outside /proc/<pid>, one

@@ -353,12 +353,9 @@ struct procfs_file {
     /* A snapshot's path, with the process or thread `procfs_resolve_id`
      * gave at the open, by which a read from offset 0 makes it again
      * (`procfs_read`); `fresh` while no read has used the text since it was
-     * made, and `gen` counts the times it was made. `stale` when the open
-     * made the text only for its checks, and the first read, at any
-     * offset, makes it again: /proc/<pid>/syscall's, and a mount table's,
-     * which Linux makes at the read from the namespace the open took, so
-     * that a mount made between the open and the read is in it, as
-     * fusermount3's check of a mount from a namespace of its own needs. */
+     * made, and `gen` counts the times it was made. `stale` while the open
+     * has left the text to the first read, at any offset
+     * (`procfs_text_at_read`). */
     struct vpath vp;
     int gen_pid;
     int fresh;
@@ -622,14 +619,18 @@ int procfs_resolve_pid(int pid, uint32_t pidns_ino)
     } else if (pidns_ino == init_pidns.c.inum) {
         p = get_process((uint32_t)pid);
     } else {
-        flags = tasklist_read_lock();
-        proc_for_each(p)
-        {
-            if (p->state != PROC_UNUSED && procfs_pid_number(p->pid, pidns_ino) == (uint32_t)pid) {
-                break;
+        struct pidns *ns = pidns_of_ino(pidns_ino);
+
+        p = NULL;
+        if (ns) {
+            flags = tasklist_read_lock();
+            p = pid_order_from(ns, (uint32_t)pid);
+            if (p && pidns_number(p, ns) != (uint32_t)pid) {
+                p = NULL;
             }
+            tasklist_read_unlock(flags);
+            ns_put(&ns->c);
         }
-        tasklist_read_unlock(flags);
     }
     pid = p && p->state != PROC_UNUSED ? (int)p->pid : -1;
     rcu_read_unlock();
@@ -1350,6 +1351,9 @@ static void exe_relative(char *path)
     vfs_ns_lock(root.mnt);
     rc = vfs_node_path(root.mnt, root.node, prefix, VFS_PATH_MAX);
     vfs_ns_unlock(root.mnt);
+    if (rc == -ENOENT && vfs_dir_removed(root.mnt, root.node)) {
+        rc = proc_root_name_of(current_proc, prefix, VFS_PATH_MAX);
+    }
     vfs_ref_release(&root);
     if (rc == 0) {
         n = 0;
@@ -1608,7 +1612,7 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
 {
     struct vfs_ref dir;
     char *path;
-    int rc;
+    int rc, gone = 0;
 
     if (proc_dir_of(p, root, &dir) != 0) {
         return -ENOENT;
@@ -1617,7 +1621,9 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
         return -EACCES;
     }
     if (!root) {
-        return proc_cwd_of(p, buf, cap);
+        rc = proc_cwd_of(p, buf, cap);
+        gone = rc >= 0 && dir.mnt && vfs_dir_removed(dir.mnt, dir.node);
+        return gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
     }
     if (!dir.mnt) {
         return exe_put(buf, cap, 0, "/");
@@ -1629,14 +1635,18 @@ static int readlink_dir_of(const process_t *p, int root, char *buf, int cap)
     rc = vfs_enter(dir.mnt);
     if (rc == 0) {
         vfs_ref_hold(&dir);
-        vfs_ns_lock(dir.mnt);
-        rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
-        vfs_ns_unlock(dir.mnt);
+        gone = vfs_dir_removed(dir.mnt, dir.node);
+        if (!gone || proc_root_name_of(p, path, VFS_PATH_MAX) != 0) {
+            vfs_ns_lock(dir.mnt);
+            rc = vfs_node_path(dir.mnt, dir.node, path, VFS_PATH_MAX);
+            vfs_ns_unlock(dir.mnt);
+        }
         vfs_ref_release(&dir);
     }
     if (rc == 0) {
         exe_relative(path);
         rc = exe_put(buf, cap, 0, path);
+        rc = gone ? exe_put(buf, cap, rc, " (deleted)") : rc;
     }
     kfree(path);
     return rc;
@@ -4148,35 +4158,32 @@ int procfs_readlink_fd(int pid, int fd, char *buf, int cap)
 }
 
 /**
- * The processes are counted in the order of the process list. A process is
- * listed once, by its leader; the ids of its other threads are not listed,
- * as on Linux, though /proc/<tid> still opens. The idle process, pid 0, is
- * not listed, as Linux lists no pid 0, nor is a process outside the
- * mount's PID namespace or one the mount hides.
+ * A process is listed once, by its leader; the ids of its other threads are
+ * not listed, as on Linux, though /proc/<tid> still opens. The idle process,
+ * pid 0, is not listed, as Linux lists no pid 0, nor is a process outside the
+ * mount's PID namespace, one the mount hides, or a fork that has not ended.
  */
-int procfs_nth_pid(int n, const struct synth_view *v)
+int procfs_next_pid(uint32_t *number, const struct synth_view *v)
 {
+    struct pidns *ns = pidns_of_ino(v->pidns_ino);
     const process_t *p;
     uint32_t flags;
-    int seen = 0, id = -1;
+    int id = -1;
 
-    if (n < 0) {
+    if (!ns) {
         return -1;
     }
     flags = tasklist_read_lock();
-    proc_for_each(p)
-    {
-        if (p->pid != p->tgid || p == proc_idle || procfs_pid_number(p->pid, v->pidns_ino) == 0 ||
-            procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
-            continue;
-        }
-        if (seen == n) {
-            id = (int)procfs_pid_number(p->pid, v->pidns_ino);
+    for (p = pid_order_from(ns, *number); p; p = pid_order_next(ns, p)) {
+        if (p->pid == p->tgid && p->state != PROC_UNUSED && p != proc_idle &&
+            !procfs_hides(v, (int)p->pid, PROC_HIDE_INVISIBLE, 0)) {
+            *number = pidns_number(p, ns);
+            id = (int)p->pid;
             break;
         }
-        seen++;
     }
     tasklist_read_unlock(flags);
+    ns_put(&ns->c);
     return id;
 }
 
@@ -6272,7 +6279,8 @@ static void ap_mount_ids(struct procfs_text *t, int i, const struct vfs_mount *m
  * its own parent; one whose parent is hidden, as after pivot_root, gives
  * the hidden parent's id, as Linux gives the id of a parent outside the
  * process's view. A bind mount has the device of the mount it shows and the
- * path of its root within that file system.
+ * path of its root within that file system, with "//deleted" after it once
+ * that directory is removed, as Linux's `seq_dentry` writes it.
  */
 static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *v)
 {
@@ -6288,6 +6296,9 @@ static int procfs_gen_mountinfo(struct procfs_text *t, const struct mount_view *
         ap_mount_ids(t, i, m);
         ap_ch(t, ' ');
         ap_mangled(t, m->bind_of ? m->bind_root : "/");
+        if (m->bind_of && vfs_dir_removed(m, m->root)) {
+            ap_str(t, "//deleted");
+        }
         ap_ch(t, ' ');
         ap_mangled(t, point);
         ap_ch(t, ' ');
@@ -9566,8 +9577,9 @@ static int sysctl_numeric(int entry);
  * or the error of making it again. A read from offset 0 makes the snapshot
  * again unless it is the first read of the text an open or a read made, so
  * a reader that seeks back to the start, or reads with pread64 at 0, sees
- * the file as it is then, as Linux's seq_file files are made again. A
- * `stale` text is made again at the first read, from any offset.
+ * the file as it is then, as Linux's seq_file files are made again. A text
+ * the open left to the read (`stale`) is made at the first one, from any
+ * offset.
  *
  * A numeric /proc/sys file reads nothing past offset 0, as on Linux
  * (`sysctl_numeric`), so that a reader taking a byte at a time gets only
@@ -13907,6 +13919,52 @@ static int procfs_is_mounts(const struct vpath *vp)
             (vp->procfile == SYNTH_PROC_PIDMOUNTS || vp->procfile == SYNTH_PROC_MOUNTINFO));
 }
 
+/**
+ * Whether the open of `vp` leaves the text to the first read, as Linux's
+ * seq_file makes it there: a file of the whole system, a table of mounts,
+ * which is made from the namespace the open took, so that a mount made
+ * between the open and the read is in it, as fusermount3's check of a mount
+ * from a namespace of its own needs, and a file of a process whose open
+ * asks only for the process. The open of any other makes the text, since it
+ * answers what the generator refuses: the caller's right to the process's
+ * memory, as Linux's `proc_maps_open` judges it, a descriptor or a device
+ * that has gone; or since the text is of the opener's namespaces, as the
+ * network's, System V's and the ID maps'.
+ */
+static int procfs_text_at_read(const struct vpath *vp)
+{
+    switch (vp->kind) {
+    case VNODE_PROC_FILE:
+        break;
+    case VNODE_PROC_NET_DEV:
+    case VNODE_PROC_NET_ROUTE:
+    case VNODE_PROC_NET_ARP:
+        return 0;
+    default:
+        return procfs_is_mounts(vp) || procfs_plain_gen(vp->kind) != NULL;
+    }
+    switch (vp->procfile) {
+    case SYNTH_PROC_CMDLINE:
+    case SYNTH_PROC_ENVIRON:
+    case SYNTH_PROC_PIDMOUNTS:
+    case SYNTH_PROC_MOUNTINFO:
+    case SYNTH_PROC_STAT:
+    case SYNTH_PROC_STATUS:
+    case SYNTH_PROC_STATM:
+    case SYNTH_PROC_COMM:
+    case SYNTH_PROC_LIMITS:
+    case SYNTH_PROC_CHILDREN:
+    case SYNTH_PROC_SYSCALL:
+    case SYNTH_PROC_WCHAN:
+    case SYNTH_PROC_SCHEDSTAT:
+    case SYNTH_PROC_SCHED:
+    case SYNTH_PROC_AUTOGROUP:
+        return 1;
+    default:
+        return synth_proc_def(vp->procfile) != NULL;
+    }
+}
+
 /** Let go of what `f`, whose open is refused, has. */
 static void procfs_file_drop(struct procfs_file *f)
 {
@@ -13917,28 +13975,22 @@ static void procfs_file_drop(struct procfs_file *f)
 }
 
 /** Fill the new `f` for an open of `vp`, a file of process `pid` when it is
- * one of a process: its first text, unless its reads take none, and what it
- * is made from. 0, or the open's error. */
+ * one of a process: what its text is made from, and the text unless the
+ * first read makes it (`procfs_text_at_read`). 0, or the open's error. */
 static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int pid)
 {
     struct procfs_text text;
-    int len, key = pid;
+    int len = 0, key = pid;
 
     text.buf = NULL;
-    f->stale = procfs_is_strings(vp) || procfs_is_mounts(vp) ||
-               (vp->kind == VNODE_PROC_FILE && vp->procfile == SYNTH_PROC_SYSCALL);
+    f->stale = procfs_text_at_read(vp);
     if (procfs_is_strings(vp)) {
         len = procfs_open_strings(f, vp, pid);
-    } else {
-        len = !procfs_is_mounts(vp)           ? 0
-              : vp->kind == VNODE_PROC_MOUNTS ? mount_view_new(current_proc, &f->view)
-                                              : mount_view_of(pid, &f->view);
-        len = len < 0 ? len : procfs_render(&text, vp, pid, &key, f->view);
-        if (len == -EPERM && f->stale) {
-            /* The ptrace check is the read's, as Linux's lock_trace. */
-            text.buf = NULL;
-            len = 0;
-        }
+    } else if (procfs_is_mounts(vp)) {
+        len = vp->kind == VNODE_PROC_MOUNTS ? mount_view_new(current_proc, &f->view)
+                                            : mount_view_of(pid, &f->view);
+    } else if (!f->stale) {
+        len = procfs_render(&text, vp, pid, &key, NULL);
     }
     if (len < 0) {
         return len;
@@ -13959,9 +14011,9 @@ static int procfs_open_text(struct procfs_file *f, const struct vpath *vp, int p
  * create is -EACCES, as is a read of a /sys file that
  * `sysfs_read_refused` refuses.
  *
- * `/proc/disk` is rendered from the record taken at boot, so opening it
+ * `/proc/disk` is rendered from the record taken at boot, so reading it
  * issues no command to the device. `diskinfo_format` truncates to the size
- * it is given, so a text that reached it is refused with -EOVERFLOW.
+ * it is given, so a read of a text that reached it is -EOVERFLOW.
  */
 int procfs_open(const struct vpath *vp, int flags)
 {
