@@ -1,6 +1,6 @@
 # Descriptors: which kinds and calls still need the big lock
 
-Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`: eleven commits over master 12771561b up to 3e61c12fc, then the seventh system, `later/seventh` 39723e030, merged into them, repairs of four host tests and one step more. Its head is be00c8b12. It is not installed, no suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
+Step 94-6.2 of [plan.md](plan.md), with what of 94-6.1 and 94-6.3 stands in the same code. Written on 23 December 2026 on `later/file-ops`: eleven commits over master 12771561b up to 3e61c12fc, then the seventh system, `later/seventh` 39723e030, merged into them, repairs of four host tests and two steps more. Its head is a3abab036. It is not installed, no suite has run on it, and it has not run on the LENOVO. A Linux line is of 6.18.67. The programs are in `descriptors/`.
 
 * **A signalfd, an inotify instance and a pidfd leave the big lock.** Before, each making, read, poll and close of one took it. One thing is left, the taking of a signal by a signalfd's read.
 * **So do the buffers that programs share with the compositor,** dma-bufs, and the sync files that say when their contents are ready: poll, close and every request. Two polls of one buffer could lose a wake, on master too; that is repaired with it.
@@ -100,6 +100,7 @@ Each stands alone. The first two are other loops' commits, taken over whole.
 | 5a44c7697 | `select`, `pselect6` and the masks of the calls that wait |
 | 3e61c12fc | dma-bufs, sync files and the files of syncobjs |
 | be00c8b12 | a seek from the end of a file of a tmpfs, a memfd among them, and to its data or a hole: it asks the size alone, which `fstat` reads without the lock since the seventh system |
+| c57c1f6db, a3abab036 | an inotify watch does not outlive its file on ext2, below |
 
 ## The races
 
@@ -123,14 +124,25 @@ Each stands alone. The first two are other loops' commits, taken over whole.
 
 Six more cases, a close beside a sleeping read or poll of each kind, went well without the repairs too, since the call holds the descriptor.
 
+**An inotify watch could pass to another file. The seventh system has this fault, and so the LENOVO.** A watch names its file by the inode number, and the removal of the last name ends the watches it finds. ext2 gives a freed number to the next file. A watch that came after the removal stayed on the number, and its owner never heard that the file had gone. `stale.c` shows three ways there, each once, on ext2:
+
+| Case | Before | Now |
+|---|---|---|
+| a file is removed while it is open, watched through `/proc/self/fd/N`, then closed | no end; then `IN_OPEN` and `IN_MODIFY` of the file made next | `IN_DELETE_SELF` and `IN_IGNORED` at the close, then nothing |
+| the same of a directory | no end; then the name of a file made in the directory that got the number, one for its owner alone | the same |
+| a file is removed while `inotify_add_watch` stands between its walk and its watch, 10 ms on a test kernel (`hold.py watch`) | as the first | the same |
+
+So a program could hear the names of files in a directory it may not read: the watch asks for permission once, when it is made, and an event asks for none. That is read in the code; `stale.c` runs as root. The first two ways are on master from before; the third came with the seventh system, whose removals on ext2 take no big lock. ext2 now ends the watches left on a number as it frees it (`vfs_ino_forget`). Nobody can add one then, since who adds one holds the file. Linux does it at the same place, a file's last put (`fs/dcache.c:460-480`).
+
 ## What ran
 
 * Both kernels and the lock checker's link at the last commit.
 * **The lock checker's kernel,** once with the races, waits through an epoll set and the four cases of a signal mask, and once with the count: 95 classes, 89 direct orders, no report.
 * The count on master's kernel and on the branch's.
 * **Once more on the seventh system.** At 41373efde the two test kernels answer as the table above says, each repair needed. At be00c8b12 both kernels and the checker's link, and all 27 cases of `races.c` pass: on x86-64; on the checker's kernel, with no report; on i686; and as an i386 program on x86-64, the checker's too. The last two cases seek from the end of a memfd and of a file of a tmpfs beside a thread that cuts it to a page and grows it past 4 GiB. Each seek gives one of the two sizes, on i686 too, where a size is two words. 100 such seeks took the lock 100 times before and never now.
+* **At c57c1f6db** the three link again. The 27 cases and the three of `stale.c` pass on x86-64, on i686 and on the checker's kernel, with no report. a3abab036 changes two documents only.
 
-**Not run:** the suites and the host tests. Those that include the changed files link by hand. Four did not on the seventh system: `vgpublob` and `vgpublob64` lacked the model of the timers that a display's vertical blank starts there, and `unix` had `kirq_enabled` twice, from two loops' repairs of one fault. These are repaired here; for `poll_deadline` the branch has the commit of another loop. The buffers were tried with those of `/dev/udmabuf` and the kernel's own test fences, not with the graphics chip's.
+**Not run:** the suites and the host tests. Those that include the changed files link by hand. Four did not on the seventh system: `vgpublob` and `vgpublob64` lacked the model of the timers that a display's vertical blank starts there, and `unix` had `kirq_enabled` twice, from two loops' repairs of one fault. These are repaired here; for `poll_deadline` the branch has the commit of another loop. The ext2 tests and the ext2 fuzzer link with the new name. The buffers were tried with those of `/dev/udmabuf` and the kernel's own test fences, not with the graphics chip's.
 
 ## Beside the other branches
 
@@ -145,7 +157,7 @@ Tried by `git merge-tree` at 21:44 from the head on the seventh system, with not
 
 * **A memfd and every file of a tmpfs:** read, write, making and close. Making one changes the mount's space and next number (`new_node`).
 * **The close of `/dev/null` and its like** takes it to let go of the mount of `/dev` (`ofd_end_big`, `fs/fd.c`).
-* **`inotify_add_watch`** walks a path, and follows 94-4.
+* **`inotify_add_watch`** walks a path. The walk without the lock is in the seventh system; 142 holds of a start and 1.8 ms of waiting would go with it, so it can wait. Before a tmpfs changes its names without the lock, it must end the watches of a node as it frees it (`settle`, `rach2/sys/fs/tmpfs.c`), as ext2 does now: until then the lock keeps the removal out of the call.
 * **A signalfd's taking of a signal** follows the signals, 94-9.1.
 * **`GEM_CLOSE` and `PRIME`,** 94-9.11. The i915's objects have their lock, and what these calls do to them runs without the big lock on other ways already. An import first needs a lock in the open file around its search for the buffer's handle and the making of one, Linux's `prime.lock` (`drivers/gpu/drm/drm_prime.c:303-336`): without it two imports at once give one buffer two handles. The chip's part can be tried on the LENOVO alone.
 * `/dev/udmabuf` and the software timelines still take it.
@@ -169,6 +181,6 @@ Seen while reading, and left as they are:
 
 ## The programs
 
-* `kinds.c` is the count and `races.c` the races. Each runs as process 1 and turns the guest off at its end.
+* `kinds.c` is the count, `races.c` the races and `stale.c` the watch of a removed file. Each runs as process 1 and turns the guest off at its end.
 * `build.sh OUT SOURCE` builds one for Rach2, for i686 with `ARCH=i686`, and `guest.sh KERNEL PROGRAM OUT com1` boots it on 4 processors with its disk in `TMPDIR`.
-* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 3e61c12fc or be00c8b12, make the sources of the two test kernels. They are never committed.
+* `hold.py with` and `hold.py without`, run at the top of a copy of the tree at 3e61c12fc or later, make the sources of the two test kernels, and `hold.py watch` those of the one for `stale.c`. They are never committed.

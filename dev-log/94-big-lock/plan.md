@@ -247,7 +247,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 ### 94-6 Descriptors (fault 1; 3 tasks; waits for 94-4 in `syscall_fs.c`)
 
 1. The table: `dup`, `close_range` and the rest; an `open` and a `close` together take its lock twice and not six times (#6899). `dup`, `dup2` and `dup3` are done with the next step.
-2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. Signalfd, inotify, pidfd, the random devices, dma-bufs and sync files are done, be00c8b12 on `later/file-ops`, over the seventh system and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
+2. The 76 tables of operations, first timerfd, inotify, signalfd, pidfd and `/proc`. Signalfd, inotify, pidfd, the random devices, dma-bufs and sync files are done, a3abab036 on `later/file-ops`, over the seventh system and not installed; [descriptors.md](descriptors.md) has the count of what each kind takes, the races and what is left. A start's calls that this branch frees waited 120 of its 886 ms, 116 of them in `getrandom`, `getcwd`, `eventfd2` and `prctl`.
 3. The calls of file data, `pselect6`, `epoll_create`, pipes and memfds. `select`, `pselect6`, `epoll_create`, the making of a pipe and a seek in a memfd or another file of a tmpfs are done with step 2. Memfds wait for tmpfs, 94-4.4.
 
 ### 94-7 The network (fault 4; 8 tasks; waits for nothing)

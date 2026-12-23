@@ -1,5 +1,7 @@
-# hold.py with|without: turn the copy's sources into a test kernel with a hold of
-# 3 ms at each race, and for "without" take the repair away again. Never committed.
+# hold.py with|without|watch: turn the copy's sources into a test kernel with a
+# hold of 3 ms at each race, and for "without" take the repair away again; for
+# "watch" with a hold of 10 ms between the walk of inotify_add_watch and its
+# watch, for stale.c. Never committed.
 import sys
 without = sys.argv[1] == 'without'
 
@@ -9,6 +11,14 @@ def sub(path, pairs):
         assert s.count(a) == 1, (path, s.count(a), a[:80])
         s = s.replace(a, b)
     open(path, 'w').write(s)
+
+if sys.argv[1] == 'watch':
+    sub('rach2/sys/syscall_fs.c', [
+        ('#include "syscall.h"\n', '#include "syscall.h"\n#include "udelay.h"\n'),
+        ('        rc = inotify_watch(fd, ref.mnt, ino, isdir, mask);\n',
+         '        k_udelay(10000);\n        rc = inotify_watch(fd, ref.mnt, ino, isdir, mask);\n'),
+    ])
+    sys.exit()
 
 HOLD = 'k_udelay(3000);'
 sub('rach2/sys/proc/pidfd.c', [
