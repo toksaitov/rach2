@@ -52,6 +52,7 @@ struct dentry {
     uint32_t len;
     int recent;   /* set by a hit with no lock, cleared on a pass of the age list */
     int node_put; /* the hold on `node` is given back, the entry out of the cache */
+    int entered;  /* out of the cache with an operation on `mnt` for its puts */
     char name[1]; /* `len` bytes and a NUL */
 };
 
@@ -357,29 +358,40 @@ static int put_entry_light(struct dentry *e)
     return 1;
 }
 
+/** Leave the puts of `e`, out of the cache, for `drain`. The caller holds
+ * `dcache_lock`. */
+static void put_later(struct dentry *e)
+{
+    e->out = pending;
+    pending = e;
+}
+
 /**
  * Put the holds of `e`, out of the cache, now, or later when the caller
  * holds a file lock or the namespace lock of another mount: a type's `put`
  * takes its own mount's lock, and two callers that each held one mount's lock
  * and waited for the other's would wait for good. A put that is not the last
  * takes none and is made at once, as that of a name about to be removed, whose
- * node and directory the caller holds.
+ * node and directory the caller holds. An operation begun on the mount for the
+ * entry (`take_to_put`) ends after the puts, or once the entry is on `pending`,
+ * where the mount's unmount finds it.
  */
 static void release(struct dentry *e)
 {
+    struct vfs_mount *mnt = e->mnt;
+    int entered = e->entered;
     uint32_t flags;
 
-    if (vfs_ns_held_other(e->mnt)) {
-        if (put_entry_light(e)) {
-            return;
-        }
+    if (!vfs_ns_held_other(mnt)) {
+        put_entry(e);
+    } else if (!put_entry_light(e)) {
         flags = spin_lock_irqsave(&dcache_lock);
-        e->out = pending;
-        pending = e;
+        put_later(e);
         spin_unlock_irqrestore(&dcache_lock, flags);
-        return;
     }
-    put_entry(e);
+    if (entered) {
+        vfs_leave(mnt);
+    }
 }
 
 /** `release` each entry of the list `out`, out of the cache. May sleep. */
@@ -393,10 +405,12 @@ static void release_list(struct dentry *out)
     }
 }
 
-/** Put what `release` left for later, as far as the caller's locks let it:
- * the entries the caller may put leave the list under the lock, and are put
- * after it, since a put may sleep. When `mnt` is not NULL, every entry of
- * that mount goes, for its unmount. */
+/** Put what `release` and `take_to_put` left for later, as far as the
+ * caller's locks let it: the entries the caller may put leave the list under
+ * the lock, and are put after it, since a put may sleep, each with an
+ * operation on its mount meanwhile, as `take_to_put` says; an entry whose mount
+ * is being unmounted stays. When `mnt` is not NULL, every entry of that mount
+ * goes, for its unmount. */
 static void drain(const struct vfs_mount *mnt)
 {
     struct dentry **pp;
@@ -406,19 +420,48 @@ static void drain(const struct vfs_mount *mnt)
 
     pp = &pending;
     while ((e = *pp) != 0) {
-        if (mnt ? e->mnt != mnt : vfs_ns_held_other(e->mnt)) {
+        if (mnt ? e->mnt != mnt : vfs_ns_held_other(e->mnt) || vfs_enter(e->mnt) != 0) {
             pp = &e->out;
             continue;
         }
+        e->entered = !mnt;
         *pp = e->out;
         e->out = out;
         out = e;
     }
     spin_unlock_irqrestore(&dcache_lock, flags);
     while ((e = out) != 0) {
+        struct vfs_mount *entered = e->entered ? e->mnt : 0;
+
         out = e->out;
         put_entry(e);
+        if (entered) {
+            vfs_leave(entered);
+        }
     }
+}
+
+/**
+ * Take `e`, an entry of any mount, out of the cache, onto the list `*out` for
+ * `release_list`, with an operation begun on its mount (`vfs_enter`): once the
+ * entry is out, nothing else keeps an unmount from freeing the mount and its
+ * nodes before the puts, as Linux takes a volume's `s_umount` by a try before
+ * it prunes the volume's dentries (`super_cache_scan`, fs/super.c:178-197). An
+ * entry whose mount is being unmounted goes to `pending`, where the unmount
+ * finds it, since it forgets the mount's names, under `dcache_lock`, before it
+ * takes the mount's entries from there (`dcache_forget_mount`). The caller
+ * holds `dcache_lock`.
+ */
+static void take_to_put(struct dentry *e, struct dentry **out)
+{
+    take_out(e);
+    if (vfs_enter(e->mnt) != 0) {
+        put_later(e);
+        return;
+    }
+    e->entered = 1;
+    e->out = *out;
+    *out = e;
 }
 
 /** Whether `e` was hit since the last call for it, whose mark this clears.
@@ -450,9 +493,7 @@ static void trim(struct dentry **out)
             age_push(e);
             continue;
         }
-        take_out(e);
-        e->out = *out;
-        *out = e;
+        take_to_put(e, out);
     }
 }
 
@@ -477,9 +518,7 @@ uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
             age_push(e);
             continue;
         }
-        take_out(e);
-        e->out = out;
-        out = e;
+        take_to_put(e, &out);
         given++;
     }
     spin_unlock_irqrestore(&dcache_lock, flags);
@@ -539,6 +578,7 @@ static struct dentry *entry_new(struct vfs_mount *mnt, void *dir, const struct l
     e->len = key->len;
     e->recent = 0;
     e->node_put = 0;
+    e->entered = 0;
     k_memcpy(e->name, key->name, key->len + 1);
     e->by_node.next = 0;
     e->by_node.at = 0;

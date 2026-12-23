@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/network/ip6/addr6.c
@@ -65,6 +66,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 #include "../../rach2/sys/arch/x86/kcpu.h"
 #include "../../rach2/sys/cmdline.h"
 #include "../../rach2/sys/vdso.h"
+#include "compat/bkltimer_host.h"
 
 /* ---- what the layers under the parsers record ---- */
 
@@ -1040,6 +1042,20 @@ static void test_tx_mtu(void)
 
 volatile uint64_t kernel_ticks; /* the clock, TICK_HZ ticks to a second */
 
+static int all_idle; /* every processor is halted in an idle wait */
+
+/** What the row says of the processors. */
+int sched_all_idle(void)
+{
+    return all_idle;
+}
+
+/** The count, which one thread moves and reads. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
 /** A datagram sent while its next hop is missing from the ARP cache waits,
  * and leaves when the mapping is learned, once. */
 static void test_tx_hold(void)
@@ -1068,7 +1084,7 @@ static void hold_ticks(uint32_t n)
 {
     while (n-- > 0) {
         kernel_ticks++;
-        ip_hold_tick();
+        (void)bkl_timers_pass();
     }
 }
 
@@ -1130,6 +1146,10 @@ static void test_tx_hold_fails(void)
     hold_ticks(5 * TICK_HZ);
     CHECK("and leaves at its answer, which ends the search",
           tx_frames == 2 && arp_requests == 7 && unreachables == 2);
+    ip_tx(0x0A000265u, IP_PROTO_UDP, first, 40, IP_TTL_DEFAULT);
+    hold_ticks(3 * TICK_HZ);
+    CHECK("a search for one datagram alone ends in three seconds too",
+          arp_requests == 10 && unreachables == 3);
     kernel_ticks = 1000;
 }
 
@@ -1394,7 +1414,7 @@ static void test_tx_group_lo(void)
           net_addr_source(net_addr4(loop), net_addr4(group), 7, &from) == 0 && from.v4 == loop);
     CHECK("and one by a card is EINVAL",
           net_addr_source(net_addr4(loop), net_addr4(group), the_iface.index, &from) == -EINVAL);
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     CHECK("and the drain delivers neither",
           the_lo.rx_packets == 2 && to_udp == 0 && to_raw == 0 && !ip_loop_pending());
     the_lo.index = 0;
@@ -1495,7 +1515,7 @@ static void test_loop_full(void)
     CHECK("one line records the drops, not one a datagram", loop_lines == 1);
     CHECK("a datagram to this machine reaches no driver and asks no ARP",
           tx_frames == 0 && arp_queries == 0);
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("the drained backlog delivers what it held", to_udp == 9 && !ip_loop_pending() &&
                                                            loop_qlen == 0 && sn.processed == 9 &&
@@ -1542,7 +1562,7 @@ static void test_loop_budget(void)
     for (i = 0; i < 400; i++) {
         (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
     }
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("a drain ends after the turn of 64 that spends its budget of 300 and counts the squeeze",
           to_udp == 320 && sn.squeezed == 1);
@@ -1555,7 +1575,7 @@ static void test_loop_budget(void)
     CHECK("the limit holds the input queue alone, whatever the process queue holds",
           sent == 10 && loop_qlen == 9 && loop_proc == 80 && ip_loop_dropped() == 1);
     netdev_max_backlog = 1000;
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("and the next drain delivers the rest, the process queue first",
           to_udp == 409 && !ip_loop_pending() && sn.squeezed == 1);
@@ -1584,7 +1604,7 @@ static void test_loop_echo_zero(void)
     echo_replies = 0;
     sent = ip_tx(net_ip_addr, IP_PROTO_ICMP, request, sizeof(request), IP_TTL_DEFAULT) == 0;
     CHECK("a limit of 0 takes an echo request onto an empty backlog", sent && loop_qlen == 1);
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("and its reply, sent while it is delivered, is taken and delivered",
           echo_replies == 1 && to_icmp == 2 && sn.dropped == 0 && sn.processed == 2 &&
@@ -1592,7 +1612,7 @@ static void test_loop_echo_zero(void)
     (void)ip_tx(net_ip_addr, IP_PROTO_ICMP, request, sizeof(request), IP_TTL_DEFAULT);
     (void)ip_tx(net_ip_addr, IP_PROTO_ICMP, request, sizeof(request), IP_TTL_DEFAULT);
     CHECK("a second request while one waits is dropped", loop_qlen == 1 && ip_loop_dropped() == 1);
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     CHECK("and the one taken is answered", echo_replies == 2);
     echo_back = 0;
     netdev_max_backlog = 1000;
@@ -1631,7 +1651,7 @@ static void test_loop_time(void)
         (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
     }
     thread.work = 0;
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("a drain of deliveries of 100 us ends after its first turn past 1000 us",
           to_udp == 64 && sn.squeezed == 1 && loop_proc == 136);
@@ -1646,7 +1666,7 @@ static void test_loop_time(void)
     for (i = 0; i < 10; i++) {
         (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
     }
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("a limit of 0 counts a squeeze after a turn that emptied the backlog",
           to_udp == 210 && sn.squeezed == 2 && !ip_loop_pending());
@@ -1656,7 +1676,7 @@ static void test_loop_time(void)
         (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
     }
     thread.work = 0;
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     ip_loop_softnet(0, &sn);
     CHECK("a drain of 10 s ends after its second turn of 6.4 s, each past the PM timer's wrap",
           to_udp == 338 && sn.squeezed == 3 && loop_proc == 72 && (thread.work & WORK_LOOP) != 0);
@@ -1671,14 +1691,13 @@ static void test_loop_time(void)
 }
 
 /**
- * Count what a tick finds on the loopback backlog while the machine is idle.
- *
- * `ip_loop_count_idle` adds the datagrams the backlog holds, those a
- * delivery has taken not among them, and an empty one adds nothing, so the
- * count is the datagrams that waited for the timer and not the ticks that
- * looked.
+ * The backlog's own timer: a datagram put on the backlog is delivered at the
+ * next tick when nobody has by then, and so is what a drain's budget left.
+ * The timer runs once for a tick's datagrams and stops with the backlog
+ * empty. What it finds with every processor halted in an idle wait it counts
+ * as left for it (`ip_loop_left_idle`), and nothing else.
  */
-static void test_loop_left_idle(void)
+static void test_loop_timer(void)
 {
     uint8_t payload[16] = {0};
     unsigned i;
@@ -1686,17 +1705,43 @@ static void test_loop_left_idle(void)
     reset();
     loop_reset();
     loop_left_idle = 0;
-    ip_loop_count_idle();
-    CHECK("an empty backlog leaves nothing for the timer", ip_loop_left_idle() == 0);
+    kernel_ticks++;
+    (void)bkl_timers_pass();
+    CHECK("an empty backlog waits for no timer", bkl_timer_left(&loop_timer) == -1);
     for (i = 0; i < 2; i++) {
         (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
     }
-    ip_loop_count_idle();
-    CHECK("a tick that finds two datagrams on the backlog counts two", ip_loop_left_idle() == 2);
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
-    ip_loop_count_idle();
-    CHECK("and a tick after the backlog was delivered counts none more",
-          ip_loop_left_idle() == 2 && !ip_loop_pending());
+    CHECK("two datagrams wait for the next tick", bkl_timer_left(&loop_timer) == 1);
+    kernel_ticks++;
+    CHECK("and one run of the timer delivers them",
+          bkl_timers_pass() == 1 && to_udp == 2 && !ip_loop_pending());
+    CHECK("which counts none of a busy machine's and stops",
+          ip_loop_left_idle() == 0 && bkl_timer_left(&loop_timer) == -1);
+    all_idle = 1;
+    for (i = 0; i < 2; i++) {
+        (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
+    }
+    kernel_ticks++;
+    (void)bkl_timers_pass();
+    CHECK("it counts the two an idle machine left", ip_loop_left_idle() == 2 && to_udp == 4);
+    (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
+    ip_loop_drain_from(IP_LOOP_FROM_IDLE);
+    kernel_ticks++;
+    (void)bkl_timers_pass();
+    CHECK("and none the idle wait delivered", ip_loop_left_idle() == 2 && to_udp == 5);
+    all_idle = 0;
+    netdev_budget = 64;
+    for (i = 0; i < 100; i++) {
+        (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
+    }
+    kernel_ticks++;
+    (void)bkl_timers_pass();
+    CHECK("what a budget left waits for the next tick",
+          to_udp == 5 + 64 && loop_proc == 36 && bkl_timer_left(&loop_timer) == 1);
+    kernel_ticks++;
+    (void)bkl_timers_pass();
+    CHECK("which delivers it", to_udp == 105 && !ip_loop_pending());
+    netdev_budget = 300;
     loop_reset();
 }
 
@@ -1714,7 +1759,7 @@ static void test_loop_big(void)
     CHECK("the largest UDP datagram to this machine goes onto the backlog whole",
           ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT) == 0 &&
               loop_qlen == 1 && loop_first->len == 65535u);
-    ip_loop_drain_from(IP_LOOP_FROM_TICK);
+    ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     CHECK("and is delivered whole",
           to_udp == 1 && udp_seen[0].number == 0xBEEF && udp_seen[0].len == sizeof(payload));
     CHECK("and its block is freed", loop_first == 0 && !ip_loop_pending());
@@ -1826,7 +1871,7 @@ int main(void)
     test_loop_budget();
     test_loop_echo_zero();
     test_loop_time();
-    test_loop_left_idle();
+    test_loop_timer();
     test_loop_big();
     test_broadcast_iface();
 
@@ -1942,7 +1987,9 @@ int main(void)
     CHECK("fragments that overlap give the datagram up",
           to_udp == 0 && net_mib.ip_reasm_fails == 1);
     kernel_ticks += (uint64_t)IP_FRAG_TIMEOUT_SECONDS * TICK_HZ + 1u;
-    ip_frag_tick();
+    CHECK("the reassembly's timer is due", bkl_timer_left(&ip_frag_timer) == 0);
+    (void)bkl_timers_pass();
+    CHECK("and is not started again", bkl_timer_left(&ip_frag_timer) == -1);
     for (i = 0; i < IP_FRAG_QUEUES && !ip_frag_queues[i].used; i++) {
     }
     CHECK("and its queue is freed, uncounted, when its time is out",

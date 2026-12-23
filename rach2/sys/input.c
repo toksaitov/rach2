@@ -10,10 +10,9 @@
  * the HID driver.
  */
 
-#include "idle_timer.h"
-#include "proc/suspend.h"
 #include "input.h"
 
+#include "bkltimer.h"
 #include "display/blank.h"
 #include "evdev.h"
 #include "kd.h"
@@ -21,7 +20,8 @@
 #include "lib/kstring.h"
 #include "lib/spinlock.h"
 #include "kbd.h"
-#include "timer.h"
+#include "proc/smp.h"
+#include "proc/suspend.h"
 #include "rtc.h"
 
 /* Linux's key codes of the modifiers and locks, which do not repeat. */
@@ -53,11 +53,15 @@ static struct input_keyboard *keyboards;
  * hold it. */
 static int modifier_count[8];
 
-/* The key that repeats, NULL `repeat_kb` for none, and when its next repeat
- * is due, in milliseconds of the tick's count. */
+static void repeat_run(void);
+
+/* The key that repeats, NULL `repeat_kb` for none, when its next repeat is
+ * due, in nanoseconds since boot, and the timer that sends it, started for
+ * that time under `input_lock`. */
 static struct input_keyboard *repeat_kb;
 static unsigned int repeat_key;
-static uint32_t repeat_due;
+static int64_t repeat_due;
+static struct bkl_timer repeat_timer = BKL_TIMER_INIT(repeat_run, BKL_TICK_INPUT);
 
 /* The repeat's times in milliseconds, as `input_set_repeat` sets them; a
  * period of 0 is no repeat. */
@@ -67,10 +71,11 @@ static int repeat_period_ms = 33;
 /* Whether a mouse of any kind was found. */
 static int mouse_present;
 
-/** The tick's count in milliseconds, which wraps after 49 days. */
-static uint32_t now_ms(void)
+/** Let no key repeat. The caller holds `input_lock`. */
+static void repeat_stop(void)
 {
-    return (uint32_t)tick_div64((uint64_t)rtc_monotonic_ns(), 1000000u, NULL);
+    repeat_kb = NULL;
+    bkl_timer_stop(&repeat_timer);
 }
 
 /** The evdev LED bits, 1 << LED_*, of `mask`, LED_* of kd.h. */
@@ -119,19 +124,24 @@ void input_cancel_repeat(void)
     uint32_t flags;
 
     flags = spin_lock_irqsave(&input_lock);
-    repeat_kb = NULL;
+    repeat_stop();
     spin_unlock_irqrestore(&input_lock, flags);
 }
 
 void input_set_leds(unsigned int mask)
 {
     struct input_keyboard *kb;
+    unsigned int was;
     uint32_t flags;
 
     flags = spin_lock_irqsave(&input_lock);
+    was = leds_wanted;
     leds_wanted = mask & (LED_SCR | LED_NUM | LED_CAP);
     for (kb = keyboards; kb; kb = kb->next) {
         evdev_report_leds(kb->dev, evdev_leds(leds_wanted));
+        if (kb->leds && leds_wanted != was) {
+            kb->leds();
+        }
     }
     spin_unlock_irqrestore(&input_lock, flags);
 }
@@ -309,7 +319,8 @@ static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int key
         } else if (keycode != KEY_CAPSLOCK && keycode != KEY_NUMLOCK && keycode != KEY_SCROLLLOCK) {
             repeat_kb = kb;
             repeat_key = keycode;
-            repeat_due = now_ms() + (uint32_t)repeat_delay_ms;
+            repeat_due = rtc_monotonic_ns() + (int64_t)repeat_delay_ms * 1000000;
+            bkl_timer_at(&repeat_timer, repeat_due);
         }
     } else {
         *held &= (uint8_t)~bit;
@@ -317,7 +328,7 @@ static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int key
             modifier_count[mod]--;
         }
         if (repeat_kb == kb && repeat_key == keycode) {
-            repeat_kb = NULL;
+            repeat_stop();
         }
     }
     spin_unlock_irqrestore(&input_lock, flags);
@@ -354,10 +365,19 @@ int input_keyboard_release(struct evdev *dev, unsigned int keycode)
     return held;
 }
 
-void input_tick(void)
+/**
+ * Send the repeats of the held key due by now, the function of
+ * `repeat_timer`: a repeat goes out as `input_key_event`'s events do, with the
+ * value KD_KEY_REPEAT, and the next is due a period after the last was due,
+ * not after the run that sent it, so that a late run keeps a 33 ms period on
+ * average. A run that comes late sends at most four and starts the count again
+ * from now. A key whose repeat comes due while the period is 0 repeats no more
+ * until it is pressed again, as on Linux, whose timer is not started then.
+ */
+static void repeat_run(void)
 {
     struct input_keyboard *kb;
-    uint32_t now = now_ms();
+    int64_t now = rtc_monotonic_ns(), period;
     unsigned int key;
     uint32_t flags;
     int sent;
@@ -366,19 +386,22 @@ void input_tick(void)
         flags = spin_lock_irqsave(&input_lock);
         kb = repeat_kb;
         key = repeat_key;
-        if (!kb || repeat_period_ms <= 0 || (int32_t)(now - repeat_due) < 0) {
-            spin_unlock_irqrestore(&input_lock, flags);
-            return;
+        period = (int64_t)repeat_period_ms * 1000000;
+        if (!kb || period <= 0) {
+            break;
         }
-        if (sent == 4) {
-            repeat_due = now + (uint32_t)repeat_period_ms;
-            spin_unlock_irqrestore(&input_lock, flags);
-            return;
+        if (now < repeat_due || sent == 4) {
+            if (now >= repeat_due) {
+                repeat_due = now + period;
+            }
+            bkl_timer_at(&repeat_timer, repeat_due);
+            break;
         }
-        repeat_due += (uint32_t)repeat_period_ms;
+        repeat_due += period;
         spin_unlock_irqrestore(&input_lock, flags);
         deliver(kb, key, KD_KEY_REPEAT, 0, 0);
     }
+    spin_unlock_irqrestore(&input_lock, flags);
 }
 
 void input_keyboard_attach(struct input_keyboard *kb, const char *name, const char *phys,
@@ -422,7 +445,7 @@ void input_keyboard_detach(struct input_keyboard *kb)
     }
     kb->next = NULL;
     if (repeat_kb == kb) {
-        repeat_kb = NULL;
+        repeat_stop();
     }
     spin_unlock_irqrestore(&input_lock, flags);
     for (code = 1; code < INPUT_KEY_BYTES * 8; code++) {
@@ -519,23 +542,4 @@ void input_set1_event(struct input_keyboard *kb, uint8_t code)
     }
     input_key_event(kb, scan, kb->keymap ? kb->keymap[scan] : (unsigned int)set1_keycode(scan),
                     !(code & 0x80));
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t input_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ;
-    uint32_t flags = spin_lock_irqsave(&input_lock);
-
-    if (repeat_kb && repeat_period_ms > 0) {
-        uint32_t now = now_ms();
-        uint32_t left = repeat_due - now;
-        uint32_t due = (int32_t)left <= 0 ? 1u : left >= 1000u ? TICK_HZ : MS_TO_TICKS(left);
-
-        if (due < wait) {
-            wait = due;
-        }
-    }
-    spin_unlock_irqrestore(&input_lock, flags);
-    return wait;
 }

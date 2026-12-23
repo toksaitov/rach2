@@ -6,6 +6,8 @@
  * host-deps: rach2/sys/tick.c rach2/sys/kbd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c
+ * host-cflags: -DTICK_HZ=1000
  *
  * The file is included whole. Its consumers are models: the event devices,
  * the console's keyboard and the console's raw view record what they are
@@ -13,6 +15,7 @@
  */
 
 #include "input.c"
+#include "compat/bkltimer_host.h"
 
 int printf(const char *format, ...);
 
@@ -32,6 +35,12 @@ static uint64_t clock_ms;
 int64_t rtc_monotonic_ns(void)
 {
     return (int64_t)clock_ms * 1000000u;
+}
+
+/** The timers' ticks are the model's milliseconds. */
+uint64_t tick_count(void)
+{
+    return clock_ms;
 }
 
 /** No interrupts to mask on the host: nothing to save. */
@@ -218,22 +227,23 @@ static int kd_count(int value)
 /* The tick count `ms` milliseconds past 10 s, where the repeat rows run. */
 #define AT(ms) ((10000u + (ms)))
 
-/** Run the tick once at each count from the one after now to `to`. */
+/** Run the timers that are due at each millisecond from the one after now to
+ * `to`. */
 static void tick_to(uint32_t to)
 {
     while (clock_ms != to) {
         clock_ms++;
-        input_tick();
+        (void)bkl_timers_pass();
     }
 }
 
-/** Run the tick once every 10 ms from now to `to`, so that a repeat comes
- * only at those ticks, as it would when ticks are late. */
+/** Run the timers that are due every 10 ms from now to `to`, so that a repeat
+ * comes only at those times, as it would when interrupts are late. */
 static void tick_by_10ms(uint32_t to)
 {
     while (clock_ms != to) {
         clock_ms += 10u;
-        input_tick();
+        (void)bkl_timers_pass();
     }
 }
 
@@ -558,8 +568,8 @@ static void test_repeat(struct input_keyboard *kb1, struct input_keyboard *kb2)
     key(kb1, KEY_A, 1);
     tick_to(AT(4250));
     clock_ms = AT(5250);
-    input_tick();
-    CHECK("a late tick sends at most four", kd_count(KD_KEY_REPEAT) == 5);
+    CHECK("a late run comes once", bkl_timers_pass() == 1);
+    CHECK("and sends at most four", kd_count(KD_KEY_REPEAT) == 5);
     tick_to(AT(5280));
     CHECK("and counts again from then", kd_count(KD_KEY_REPEAT) == 5);
     tick_to(AT(5290));
@@ -578,19 +588,46 @@ static void test_repeat(struct input_keyboard *kb1, struct input_keyboard *kb2)
     tick_to(AT(5790));
     CHECK("the first repeat comes at the set delay", kd_count(KD_KEY_REPEAT) == 1);
     key(kb1, KEY_A, 0);
+}
+
+/** A period of 0, after `test_repeat`: a key held then repeats no more, also
+ * under a period set later, and the next one pressed does. */
+static void test_repeat_off(struct input_keyboard *kb1)
+{
     input_set_repeat(250, 0);
     clear();
     key(kb1, KEY_A, 1);
     tick_to(AT(8000));
     CHECK("a period of 0 is no repeat", kd_count(KD_KEY_REPEAT) == 0);
-    key(kb1, KEY_A, 0);
     input_set_repeat(250, 33);
+    CHECK("whose timer has ended", bkl_timer_left(&repeat_timer) < 0);
+    tick_to(AT(8500));
+    CHECK("a period set later repeats no key held before", kd_count(KD_KEY_REPEAT) == 0);
+    key(kb1, KEY_A, 0);
+    key(kb1, KEY_A, 1);
+    tick_to(AT(8783));
+    CHECK("but the next one pressed", kd_count(KD_KEY_REPEAT) == 2);
+    CHECK("the timer waits for one repeat", bkl_timer_left(&repeat_timer) > 0);
+    key(kb1, KEY_A, 0);
+    CHECK("and is stopped at the release", bkl_timer_left(&repeat_timer) < 0);
+}
+
+/* The times a keyboard's driver was told that the LEDs changed. */
+static int leds_told;
+
+/** Count one. */
+static void tell_leds(void)
+{
+    leds_told++;
 }
 
 /** A keyboard that goes. */
 static void test_detach(struct input_keyboard *kb1, struct input_keyboard *kb2)
 {
+    kb1->leds = tell_leds;
     input_set_leds(LED_CAP);
+    input_set_leds(LED_CAP);
+    CHECK("a driver that asked is told of a change, and of nothing else", leds_told == 1);
     CHECK("the LEDs reach every keyboard",
           leds[slot_of(kb1->dev)] == 1u << LED_CAPSL && leds[slot_of(kb2->dev)] == 1u << LED_CAPSL);
     clear();
@@ -623,6 +660,7 @@ int main(void)
     test_keymap(&kb1);
     test_raw();
     test_repeat(&kb1, &kb2);
+    test_repeat_off(&kb1);
     test_written(&kb1);
     test_detach(&kb1, &kb2);
 

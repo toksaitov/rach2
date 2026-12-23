@@ -360,6 +360,29 @@ static long pvm_advise(struct mm *mm, uintptr_t start, uintptr_t len, uint32_t a
 }
 
 /**
+ * Advise the `cnt` buffers of `v` in order until one fails, and answer the
+ * bytes advised, or the failure when none were. The space is held until the
+ * last buffer, since the wait for its regions' lock may outlast the process
+ * it was found in.
+ */
+static long pvm_advise_all(struct mm *mm, const struct pvm_vec *v, unsigned long cnt,
+                           uint32_t advice)
+{
+    unsigned long i;
+    long rc = 0, done = 0;
+
+    mm_get(mm);
+    for (i = 0; rc == 0 && i < cnt; i++) {
+        rc = pvm_advise(mm, v[i].base, v[i].len, advice);
+        if (rc == 0) {
+            done += (long)v[i].len;
+        }
+    }
+    mm_put(mm);
+    return done > 0 ? done : rc;
+}
+
+/**
  * process_madvise(pidfd, iovec, vlen, advice, flags), in Linux 6.12's order
  * of checks: flags other than 0 are -EINVAL; the vector is read and checked
  * as readv's (`pvm_import`, `pvm_local_total`); a descriptor that is no
@@ -376,10 +399,9 @@ long sys_process_madvise(isr_params_t *params)
     struct pvm_vec *v = NULL;
     unsigned long cnt = SC_ARG(params, 2);
     uint32_t advice = (uint32_t)SC_ARG(params, 3);
-    unsigned long i;
     process_t *t;
     struct mm *mm;
-    long rc, done = 0;
+    long rc;
 
     if ((uint32_t)SC_ARG(params, 4) != 0) {
         return -EINVAL;
@@ -410,14 +432,11 @@ long sys_process_madvise(isr_params_t *params)
     } else if (rc == 0 && mm != current_proc->mm && !proc_capable(current_proc, CAP_SYS_NICE)) {
         rc = -EPERM;
     }
-    for (i = 0; rc == 0 && i < cnt; i++) {
-        rc = pvm_advise(mm, v[i].base, v[i].len, advice);
-        if (rc == 0) {
-            done += (long)v[i].len;
-        }
+    if (rc == 0) {
+        rc = pvm_advise_all(mm, v, cnt, advice);
     }
     kfree(v);
-    return done > 0 ? done : rc;
+    return rc;
 }
 
 /** Whether the thread group `tg` is dying and will free its memory, as

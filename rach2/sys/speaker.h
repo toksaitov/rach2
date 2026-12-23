@@ -19,7 +19,7 @@
 struct speaker_counters {
     uint32_t tones;        /* KDMKTONE tones begun */
     uint32_t sounds;       /* KIOCSOUND sounds begun */
-    uint32_t ends;         /* tones the tick ended at their length */
+    uint32_t ends;         /* tones the timer ended at their length */
     uint32_t cuts;         /* tones and sounds a later request ended or replaced */
     uint32_t divisor;      /* the last tone's or sound's divisor */
     uint32_t ms;           /* the last tone's length in ms; 0 for a sound */
@@ -28,8 +28,8 @@ struct speaker_counters {
                               thread, sent or replaced before it sent them */
     uint32_t beep_divider; /* the generator's divider as last given, sent or
                               handed to its driver's thread; 0 silent */
-    uint32_t beep_retries; /* stops the tick found the generator busy for and
-                              sent again at a later tick */
+    uint32_t beep_retries; /* stops the timer found the generator busy for and
+                              sent again a tick later */
 };
 
 /** Drive the speaker at `frequency` Hz, until `speaker_off`; 0 silences it.
@@ -52,17 +52,12 @@ void speaker_off(void);
  * Each call ends the tone or sound before it, and sounds or stops the beep
  * generator too, where there is one (speaker_set_beep): its driver hands
  * the divider to its own thread, or, while that does not run, sends it here,
- * waiting for the device with interrupts off. Takes the speaker's lock with
- * interrupts off; any context but the tick's.
+ * waiting for the device with interrupts off. A timer (hrtimer.h) ends the
+ * tone, at most a tick late, and stops the generator: through its driver's
+ * thread, or in a try, again a tick later while the generator is busy. Takes
+ * the speaker's lock with interrupts off; any context.
  */
 void speaker_tone(uint32_t divisor, uint32_t ms);
-
-/** End a tone whose length has passed, and stop the beep generator, which
- * its driver sends from its own thread or the tick sends in a try, and again
- * at the next tick while the generator is busy: the boot processor's tick
- * calls it once a tick, with interrupts off. A tick that finds a request
- * holding the speaker's lock tries again at the next. */
-void speaker_tick(void);
 
 /**
  * Give the speaker a beep generator, audio.h's `beep`, which every request

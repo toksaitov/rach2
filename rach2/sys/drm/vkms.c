@@ -1,8 +1,8 @@
 /*
  * vkms.c: Linux's vkms, a display in software for IGT's tests: one CRTC
  * with a primary plane, a cursor plane and, when asked, eight overlay
- * planes, a virtual connector, vblanks at the mode's rate from a fine
- * service deadline, each stamped with the time its frame ends, and a CRC of
+ * planes, a virtual connector, vblanks at the mode's rate from a kernel
+ * timer, each stamped with the time its frame ends, and a CRC of
  * each frame composed in memory. `rach2.vkms` starts it.
  */
 
@@ -17,13 +17,12 @@
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
+#include "../proc/smp.h"
 #include "../rtc.h"
 
 #ifndef RACH2_HOSTTEST
-#include "../arch/arch.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
-#include "../proc/smp.h"
 #endif
 
 /* Linux's limits (vkms_drv.h): the modes' sizes, the one preferred, the
@@ -65,12 +64,13 @@ struct vkms_scene {
 /*
  * The device, Linux's vkms_device and vkms_output. The planes are the
  * primary, the overlays and the cursor, in the order Linux makes them,
- * which is their order from the bottom up. `timer_on`, `period_ns` and
- * `next_ns` are the vblank timer: on while the core holds vblanks, a frame
- * of the mode long, firing at `next_ns` of CLOCK_MONOTONIC, which the tick
- * moves on past the clock by whole periods before it handles the vblank,
- * as Linux's hrtimer_forward_now does, so that the latest vblank ended at
- * `next_ns - period_ns`; `overruns` counts the passes that found more than
+ * which is their order from the bottom up. `timer`, `timer_on`,
+ * `period_ns` and `next_ns` are the vblank timer: on while the core holds
+ * vblanks, a frame of the mode long, firing at `next_ns` of CLOCK_MONOTONIC,
+ * which its function moves on past the clock by whole periods before it
+ * handles the vblank, as Linux's hrtimer_forward_now does, so that the latest
+ * vblank ended at `next_ns - period_ns`; `overruns` counts the runs that found
+ * more than
  * one period gone, and `skipped` the periods past the first they found.
  * `scene` is what
  * the last commit programmed. While `composer_enabled`, the CRC source is
@@ -95,10 +95,10 @@ struct vkms_scene {
  * to fall (`flush_wait`), and the composer thread for it to fall with a
  * request pending (`composer_wait`).
  *
- * The tick runs without the big lock, as Linux's hrtimer callback runs in
- * an interrupt, so two spinlocks guard what it shares. `timer_lock` guards
- * the timer, `timer_on`, `period_ns`, `next_ns`, `overruns` and `skipped`,
- * as an hrtimer's base lock does, and is taken last, since the core calls
+ * The timer runs in an interrupt without the big lock, as Linux's hrtimer
+ * callback does, so two spinlocks guard what it shares. `timer_lock` guards
+ * `timer_on`, `period_ns`, `next_ns`, `overruns` and `skipped`, orders the
+ * timer's starts and stops, and is taken last, since the core calls
  * `enable_vblank`, `disable_vblank` and `get_vblank_timestamp` under its
  * `vbl_lock`. `lock`, Linux's vkms_output.lock, guards `scene`,
  * `composer_enabled`, the request, `crc_next`, `crc_missed`, `catchups`
@@ -114,6 +114,7 @@ struct vkms_device {
     struct drm_connector connector;
     struct spinlock timer_lock, lock;
     int timer_on;
+    struct hrtimer timer;
     int64_t period_ns, next_ns;
     uint32_t overruns, skipped, crc_missed, catchups;
     uint32_t crc_late, crc_lag_us_most, compose_us_most;
@@ -129,7 +130,7 @@ struct vkms_device {
 
 #define to_vkms(dev) ((struct vkms_device *)(dev)->driver_priv)
 
-/* The device, once registered, for the tick. */
+/* The device, once registered. */
 static struct vkms_device *vkms_dev;
 
 /* The formats of every plane, Linux 6.12's vkms_formats. */
@@ -908,18 +909,17 @@ static void vkms_vblank(struct vkms_device *v)
     }
 }
 
-void vkms_tick(void)
+/** The timer's function, Linux's vkms_vblank_simulate: move the expiry past
+ * the clock by whole frames, handle a vblank, and start the timer for the
+ * next, unless the vblanks were turned off meanwhile. */
+static void vkms_timer_run(struct hrtimer *timer)
 {
-    struct vkms_device *v = vkms_dev;
-    int64_t now, next;
-    uint64_t n;
+    struct vkms_device *v = rb_entry(timer, struct vkms_device, timer);
+    uint64_t start = arch_cycles(), n;
+    int64_t now = vkms_now();
     uint32_t flags;
     int due = 0;
 
-    if (!v) {
-        return;
-    }
-    now = vkms_now();
     flags = spin_lock_irqsave(&v->timer_lock);
     if (v->timer_on && now >= v->next_ns) {
         n = drm_div64((uint64_t)(now - v->next_ns), (uint64_t)v->period_ns) + 1u;
@@ -935,18 +935,19 @@ void vkms_tick(void)
         vkms_vblank(v);
     }
     flags = spin_lock_irqsave(&v->timer_lock);
-    next = v->timer_on ? v->next_ns : 0;
+    if (v->timer_on) {
+        hrtimer_start(timer, v->next_ns);
+    }
     spin_unlock_irqrestore(&v->timer_lock, flags);
-    timer_service_wake_at(next);
+    (void)bkl_tick_charge(BKL_TICK_VKMS, start);
 }
 
 /**
  * The time of the latest vblank, Linux's vkms_get_vblank_timestamp: while
- * the vblanks are on, the timer's expiry less a frame, since the tick moves
+ * the vblanks are on, the timer's expiry less a frame, since the timer moves
  * the expiry on before it handles the vblank, so that each vblank is
- * stamped with the end of its period and not with the time the tick ran,
- * which a tick of 4 ms puts 16 or 20 ms apart for a frame of 16.67 ms, and
- * the core counts the frames a late pass skipped from the stamps; otherwise
+ * stamped with the end of its period and not with the time the timer ran, and
+ * the core counts the frames a late run skipped from the stamps; otherwise
  * the clock now. Under the device's `vbl_lock`. Answers 1.
  */
 static int vkms_get_vblank_timestamp(struct drm_crtc *crtc, int64_t *time_ns, int in_vblank_irq)
@@ -976,12 +977,12 @@ static int32_t vkms_enable_vblank(struct drm_crtc *crtc)
     v->period_ns = period;
     v->next_ns = next;
     v->timer_on = 1;
+    hrtimer_start(&v->timer, next);
     spin_unlock_irqrestore(&v->timer_lock, flags);
-    timer_service_wake_at(next);
     return 0;
 }
 
-/** Stop the timer; from a commit or from inside the tick's vblank. */
+/** Stop the timer; from a commit or from inside its own vblank. */
 static void vkms_disable_vblank(struct drm_crtc *crtc)
 {
     struct vkms_device *v = to_vkms(crtc->dev);
@@ -989,6 +990,7 @@ static void vkms_disable_vblank(struct drm_crtc *crtc)
 
     flags = spin_lock_irqsave(&v->timer_lock);
     v->timer_on = 0;
+    (void)hrtimer_try_to_cancel(&v->timer);
     spin_unlock_irqrestore(&v->timer_lock, flags);
 }
 
@@ -1292,6 +1294,7 @@ static void vkms_release(struct drm_device *dev)
 
     scene_put(&v->scene);
     drm_mode_config_cleanup(dev);
+    (void)hrtimer_cancel(&v->timer);
     kfree(v);
 }
 
@@ -1348,6 +1351,7 @@ int32_t vkms_probe(void)
     }
     drm_dev_init(&v->drm, &vkms_driver);
     v->drm.driver_priv = v;
+    hrtimer_init(&v->timer, vkms_timer_run);
     spin_lock_init(&v->timer_lock, "vkms_timer_lock");
     spin_lock_init(&v->lock, "vkms_lock");
     wait_queue_init(&v->composer_wait);

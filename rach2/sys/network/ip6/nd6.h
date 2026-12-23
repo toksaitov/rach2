@@ -39,7 +39,7 @@
  * Redirects are counted and ignored.
  *
  * Everything here runs with interrupts off: from the receive path, from
- * the tick (`nd6_tick`), or under net_lock in a system call. The random
+ * the timer, or under net_lock in a system call. The random
  * delays, nonces and identifiers come from SHA-256 over a key drawn from
  * krandom at boot, since krandom may not be drawn from in an interrupt.
  */
@@ -238,7 +238,8 @@ uint32_t nd6_link_mtu(const struct netdev *nd);
 /**
  * Start duplicate address detection for the address `a` of a card, which
  * `netconf_add_address6` has made tentative: one solicitation after a
- * random wait of up to a second, then a second's wait for an objection.
+ * random wait of up to a second, then a second's wait for an objection. The
+ * caller has the timer make a pass (`nd6_by_count`), which names the first.
  */
 void nd6_dad_start(struct netdev_addr6 *a);
 
@@ -276,13 +277,18 @@ void nd6_if_down(struct netdev *nd);
  * whatever keep_addr_on_down says. Called as its interface leaves. */
 void nd6_if_remove(struct netdev *nd);
 
-/**
- * Run the timers: the solicitations of resolution, of unreachability
- * detection, of duplicate detection and of routers, the lifetimes of
- * addresses and routes, and MLD's (`mld6_tick`). Called every tick from
- * the timer interrupt; does its work ten times a second.
- */
-void nd6_tick(void);
+/** Have the timer of neighbour discovery run by the tick whose low half is
+ * `tick`, within 2^31 of now, for a deadline that was set; one that has passed
+ * is the next tick's. The caller holds the big lock. */
+void nd6_by(uint32_t tick);
+
+/** The same by the whole tick count `tick`, however far away, or for 0 at the
+ * next tick, after a change of the addresses, groups or routes. */
+void nd6_by_count(uint64_t tick);
+
+/** Have the timer look at the cards' links at the next tick: a card's carrier
+ * may have changed (`netdev_carrier_changed`). Any context. */
+void nd6_link_changed(void);
 
 /** Copy at most `max` cached neighbours into `out` and return how many.
  * Takes net_lock. */

@@ -167,6 +167,15 @@ void ethernet_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
     }
 }
 
+/* The link changes the driver reported (`netdev_carrier_changed`). */
+static int link_changes;
+
+/** Count a link change on the one interface. */
+void netdev_carrier_changed(struct netdev *nd)
+{
+    link_changes += nd == &iface;
+}
+
 /** Count a receive error on `nd`. */
 void ethernet_note_rx_error(struct netdev *nd)
 {
@@ -226,8 +235,8 @@ uintptr_t mem_reserve(size_t size, bool align)
 
 /**
  * Raise 1024 interrupts, each with one frame and one of the two overflow
- * sources, then a receive error, then send a frame; return 0 when every row
- * passes.
+ * sources, then a receive error and a link change, then send a frame; return 0
+ * when every row passes.
  */
 int main(void)
 {
@@ -258,6 +267,9 @@ int main(void)
     pending = RTL_ISR_RER;
     rtl8139_irq(0);
     check(warnings == 2 && iface.rx_errors == 1, "a receive error still reports its warning");
+    pending = RTL_ISR_LINK;
+    rtl8139_irq(0);
+    check(link_changes == 1 && pending == 0, "a link change is told to the interface");
     check(rtl8139_tx(0, ring, 60) == NETDEV_TX_OK, "a transmit still completes");
     check(tx_starts == 1 && bad_locks == 0 && lock_depth == 0,
           "transmit starts under the saved interrupt flag and restores it");

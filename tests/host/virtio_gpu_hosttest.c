@@ -10,6 +10,7 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstd.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/resv_host.c
  * host-deps: tests/host/compat/mutex_none.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * The rows: a bind with EDID, which reads the EDID and then the displays,
  * fences each command with the next id, and lists Linux's 26 modes of QEMU's
@@ -217,16 +218,29 @@ void rtc_monotonic(int64_t *sec, int64_t *nsec)
     *nsec = now_ns % 1000000000ll;
 }
 
+/** The model's monotonic time, for the timers. */
+int64_t rtc_monotonic_ns(void)
+{
+    return now_ns;
+}
+
+/** No cycles are counted. */
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
+/** Nothing is charged. */
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
+}
+
 /** Ticks of a millisecond. */
 uint64_t rtc_ticks_now(void)
 {
     return (uint64_t)(now_ns / TICK_NS);
-}
-
-/** The vblank timer's fine service deadline, which no row reads. */
-void timer_service_wake_at(int64_t ns)
-{
-    (void)ns;
 }
 
 /** A busy wait: the clock advances and nothing else runs. */

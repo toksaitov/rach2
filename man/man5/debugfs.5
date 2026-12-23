@@ -230,9 +230,8 @@ which can count while most slots are free.
 The block layer takes no big lock: each disk driver serializes on locks
 of its own, and the AHCI, NVMe and ATA interrupts run without it.
 Two drivers take it under the block layer.
-USB storage takes it, only when it is free, to move a submitted request
-from its intake into the stick's queue and start it; when it is held,
-the USB pump, which runs under the lock, does that on its next pass.
+USB storage does not: it leaves a submitted request in its intake and
+wakes the USB thread, kusbd, which starts it under the lock.
 A loop device takes it around each operation of the file system its
 backing file is on, as a descriptor's call does, except a read of a file
 system that reads without it.
@@ -425,6 +424,7 @@ and a line follows for each part, in the order the tick runs them:
 .Ql i915 ,
 .Ql vkms ,
 .Ql vblank ,
+.Ql usb ,
 .Ql lock ,
 .Ql signals ,
 .Ql load ,
@@ -436,7 +436,6 @@ and a line follows for each part, in the order the tick runs them:
 .Ql ip6 ,
 .Ql netlink ,
 .Ql ip_loop ,
-.Ql usb ,
 .Ql input ,
 .Ql platform ,
 .Ql console ,
@@ -455,11 +454,12 @@ and a line follows for each part, in the order the tick runs them:
 .Ql event_slice ,
 .Ql sched ,
 .Ql count ,
-.Ql vdso
+.Ql vdso ,
+.Ql gap
 and
-.Ql gap .
+.Ql queue .
 .Pp
-The first ten run without the big lock:
+The first eleven run without the big lock:
 .Ql clock
 is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
@@ -469,48 +469,57 @@ is the time charged to the process the tick interrupted, on every tick;
 and
 .Ql wake
 is the timer pass, the sleepers and timers whose time has come, on the
-tick that made the clock's pass; and
-.Ql hda ,
+tick that made the clock's pass;
 .Ql block_lag ,
-.Ql block_request ,
-.Ql speaker ,
+.Ql block_request
+and
+.Ql usb ,
+the lag device's answers, the block requests' deadlines and the look ten
+times a second for what a lost interrupt of a USB controller left, are the
+boot processor's, on each of its ticks; and
+.Ql speaker
+is the wake of the log's readers, on every tick, and the end of a
+speaker's tone.
+.Ql hda ,
 .Ql i915 ,
 .Ql vkms
 and
-.Ql vblank ,
-the core's vblank timers of the CRTCs without a vblank interrupt,
-are the boot processor's periodic services that take only locks of their
-own, on each of its ticks.
+.Ql vblank
+are timers' runs: of the sound, of the i915's release of forcewake, of the
+virtual display and of the CRTCs without a vblank interrupt.
+Each runs on the processor that started it, only while something waits
+for it.
 .Ql lock
 is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
-The boot processor's tick tries at every tick and waits at its fourth
-failed try in a row, and another processor's tries only while signals of
-the tick wait to be posted.
+A tick tries only while signals of the tick wait to be posted or, on the
+boot processor, a service that needs the lock has work, and that
+processor's waits at its fourth failed try in a row.
 The rows after it run under the lock:
 .Ql signals ,
 the posting of the signals of the tick, SIGALRM, SIGVTALRM, SIGPROF and
 the POSIX timers', that the accounting and the timer pass left;
 .Ql load ,
-the load average and the idle count of the loopback backlog; and the boot
-processor's other periodic services, from
+the timers of the load average, of the samples of the pressure and of the
+watch over free memory, on whatever processor each runs, the first of them
+without the lock; the kernel's other services, from
 .Ql netdev
 to
 .Ql console ,
-and
+all but
+.Ql platform ,
+the ATA drives, by a timer of each; and
 .Ql klog ,
 the log records kept for a holder of the lock; and
 .Ql rearm ,
-the reading of their next deadlines.
-A pass between two ticks, for a service that polls each millisecond, runs
-that service and
-.Ql rearm
-alone, and
-.Ql netdev ,
-.Ql ath9k
+the boot processor's question to the services without a timer of their own
+when they are next due, at each idle entry and after each of their passes,
+without the lock.
+A service runs only while something waits for it, and
+.Ql netdev
 and
-.Ql usb
-run ten times a second while interrupts announce all their devices do.
+.Ql ath9k
+ten times a second while interrupts announce all their devices do.
 .Ql nested
 counts the ticks whose locked part ran inside a hold that the code the
 tick interrupted already had, with that part's time, which the other rows
@@ -527,7 +536,7 @@ charges to vector 32, from the take to the give-back; the wait that
 .Ql lock
 counts is not in it.
 .Pp
-The last fourteen rows count each interrupt of the local timer, on every
+The last fifteen rows count each interrupt of the local timer, on every
 processor, and their time lies partly in the rows above:
 .Ql interrupt
 is one that served something, from the kernel's entry to the end of its
@@ -540,17 +549,21 @@ the timer's next time;
 .Ql slice_end
 the handler of one that came for the end of a thread's slice alone;
 .Ql event
-the pass of one that came for a sleeper, a timer or a service between two
+the pass of one that came for a sleeper or a program's timer between two
 ticks, whose parts are
 .Ql event_clock ,
 the clock's pass,
 .Ql event_wake ,
 the sleepers and timers,
-.Ql event_signals ,
-.Ql event_service ,
-the boot processor's services, with those under the lock, and
+.Ql event_signals
+and
 .Ql event_slice ,
-the end of the running thread's slice; and
+the end of the running thread's slice;
+.Ql event_service
+the run of the boot processor's services by their timer, with those under
+the lock, which lies in
+.Ql queue ;
+and
 .Ql sched
 the scheduler's part of a tick.
 .Ql count ,
@@ -558,7 +571,10 @@ the scheduler's part of a tick.
 and
 .Ql gap
 are the three parts of the clock's pass, of a tick or an event: the count
-of the ticks, the vDSO's clock and the time since the last pass.
+of the ticks, the vDSO's clock and the time since the last pass; and
+.Ql queue
+is the part of an interrupt that runs the timers of the processor's tree,
+those that the kernel's own parts have started.
 The microseconds are 0 without an invariant time-stamp counter; the cycles
 are not.
 A write of anything zeroes the counts: each processor zeroes its own at
@@ -1005,22 +1021,25 @@ Each refused page goes to its slot on disk.
 .It Pa usb/pump
 Mode 0644; a Rach2 file with no Linux counterpart.
 The USB stack's passes, which drain the xHCI controllers' event rings
-and step the devices: the timer's, and those of the USB thread, kusbd,
-which the controllers' interrupt wakes.
+and step the devices, in the USB thread, kusbd, which the controllers'
+interrupt wakes.
 Lines of a name and a decimal number, the times in microseconds:
 .Ql interrupts ,
 the controllers' interrupts taken;
 .Ql passes ,
 the passes made;
+.Ql step_max_us ,
+the longest a pass took to step the devices after its drain, with
+interrupts on and without the big lock;
 .Ql hold_max_us ,
-the longest a pass held the big lock, which is the whole of a timer's
-pass and the step of a thread's, whose drain runs without it;
+the longest a pass held the big lock, which it takes for each call into
+the input layer or a class driver such as the camera's;
 .Ql wait_max_us ,
-the longest the thread waited for the big lock after its drain; and
+the longest a pass waited for the big lock before such a call; and
 .Ql delay_max_us ,
-the longest from the interrupt handler's entry to the end of the
-thread's pass that served it.
-A write of anything sets the three longest times back to zero.
+the longest from the interrupt handler's entry to the end of the pass
+that served it.
+A write of anything sets the four longest times back to zero.
 .It Pa exits
 Mode 0444, on a PC booted with
 .Ql rach2.exits ,

@@ -4699,7 +4699,8 @@ int paging_copy_frame(uintptr_t dst, uintptr_t src)
  * The frame allocator's lock: the frame table, the free counts and the
  * hints the scans start from, against an allocation or a release on any
  * processor and in any interrupt. It is taken with interrupts off, after
- * the big lock and the heap's lock, and nothing under it takes another.
+ * the big lock and the heap's lock, and nothing under it takes another but
+ * that of a processor's timers (`mem_watch_low`).
  */
 static struct spinlock frame_lock = SPINLOCK_INIT_NAMED("frame_lock");
 
@@ -4743,6 +4744,9 @@ static void frame_take(uintptr_t frame)
             _free_window_min = _free_window_frames;
         }
         frame_index_take(frame);
+        if (_free_frames < mem_watch_below) {
+            mem_watch_low();
+        }
     }
     _frames[frame] = 1;
     _frame_anon[frame / 8u] &= (uint8_t)~(1u << (frame % 8u));
@@ -6376,7 +6380,7 @@ static int zap_lock(struct mm *mm, int *taken)
     mm_get(mm);
     mmap_write_lock(mm);
     mmap_unlock(mm);
-    mm_put(mm);
+    mm_put_async(mm); /* the caller may hold a file's lock */
     return -1;
 }
 

@@ -3,9 +3,10 @@
  * fragmenting of a datagram sent is `ip_tx_opts`'s, in ip.c.
  */
 
-#include "../../idle_timer.h"
+#include "../../bkltimer.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/smp.h"
 #include "../../timer.h"
 #include "ip.h"
 #include "icmp.h"
@@ -43,6 +44,11 @@ struct ip_frag_queue {
 };
 
 static struct ip_frag_queue ip_frag_queues[IP_FRAG_QUEUES];
+
+/* The timer that gives reassemblies up, started for the first to do so. */
+static void ip_frag_expire(void);
+static struct bkl_timer ip_frag_timer = BKL_TIMER_INIT(ip_frag_expire, BKL_TICK_IP_FRAG);
+
 /* The bytes of the heap every queue holds, at most IP_FRAG_MEM_MAX. */
 static uint32_t ip_frag_mem;
 
@@ -132,6 +138,7 @@ static struct ip_frag_queue *ip_frag_queue_of(uint32_t src, uint32_t dst, uint16
     q->src = src;
     q->dst = dst;
     q->expires = (uint32_t)kernel_ticks + IP_FRAG_TIMEOUT_SECONDS * TICK_HZ;
+    bkl_timer_by(&ip_frag_timer, q->expires);
     q->total = 0;
     return q;
 }
@@ -286,14 +293,24 @@ void ip_frag_input(const uint8_t *data, uint16_t len, uint16_t hdr_len, int to_b
     }
 }
 
-void ip_frag_tick(void)
+/**
+ * Give up the reassemblies whose time is out, each counted in ReasmTimeout
+ * and ReasmFails; one whose first fragment came is answered with a time
+ * exceeded of code 1 (`icmp_time_exceeded`), as Linux answers it. The
+ * others name their times to the timer.
+ */
+static void ip_frag_expire(void)
 {
     int i;
 
     for (i = 0; i < IP_FRAG_QUEUES; i++) {
         struct ip_frag_queue *q = &ip_frag_queues[i];
 
-        if (!q->used || (int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
+        if (!q->used) {
+            continue;
+        }
+        if ((int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
+            bkl_timer_by(&ip_frag_timer, q->expires);
             continue;
         }
         if (!q->dead) {
@@ -313,6 +330,7 @@ void ip_frag_tick(void)
         }
         ip_frag_free(q);
     }
+    ip_loop_drain();
 }
 
 void ip_frag_ns_gone(const struct netns *ns)
@@ -324,18 +342,4 @@ void ip_frag_ns_gone(const struct netns *ns)
             ip_frag_free(&ip_frag_queues[i]);
         }
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t ip_frag_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ, now = (uint32_t)kernel_ticks;
-    int i;
-
-    for (i = 0; i < IP_FRAG_QUEUES; i++) {
-        if (ip_frag_queues[i].used) {
-            IDLE_TIMER_MIN(wait, ip_frag_queues[i].expires, now);
-        }
-    }
-    return wait;
 }

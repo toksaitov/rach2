@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  *
  * The model is written from the VT-d specification. Each unit has its
  * register file, the root and remapping table pointers it latched, and
@@ -42,6 +43,7 @@
 #include "../../rach2/sys/arch/x86/pciconf.h"
 #include "../../rach2/sys/lib/kirq.h"
 #include "acpi_qemu_tables.h"
+#include "compat/hrtimer_host.h"
 
 #include <stdarg.h>
 
@@ -1225,6 +1227,25 @@ static uint32_t now_ms;
 uint32_t vtd_hw_ms(void)
 {
     return now_ms;
+}
+
+/** The model's clock for the timers. */
+int64_t rtc_monotonic_ns(void)
+{
+    return (int64_t)now_ms * 1000000;
+}
+
+/** No cycles are counted here. */
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
+/** Nothing is charged here. */
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
 }
 
 /** The boot processor. */
@@ -2496,7 +2517,7 @@ static void row_fault_limit(void)
 }
 
 /** A device that keeps faulting refills the one record as fast as it is
- * read: a pass stops at its bound and the next tick reads the rest. */
+ * read: a pass stops at its bound and a timer reads the rest a tick later. */
 static void row_fault_bound(void)
 {
     struct iommu_domain *d;
@@ -2513,12 +2534,13 @@ static void row_fault_bound(void)
     check(iommu_dma_faults() == 32 && vtd_units[0].fault_again == 1 &&
               (m_fsts(M(0)) & VTD_FSTS_PPF) != 0,
           "a pass reads 32 records and leaves the full one");
-    iommu_tick();
-    check(iommu_dma_faults() == 41 && vtd_units[0].fault_again == 0 &&
+    check(hrtimers_pass() == 0 && iommu_dma_faults() == 32, "nothing reads it at once");
+    now_ms += 4u;
+    check(hrtimers_pass() == 1 && iommu_dma_faults() == 41 && vtd_units[0].fault_again == 0 &&
               (m_fsts(M(0)) & VTD_FSTS_PPF) == 0,
-          "the tick reads the other 9");
-    iommu_tick();
-    check(iommu_dma_faults() == 41, "and the next tick none");
+          "the timer reads the other 9 a tick later");
+    now_ms += 4u;
+    check(hrtimers_pass() == 0 && iommu_dma_faults() == 41, "and runs no more");
     check(log_count("vtd: fault: dmar0: dma read from 0:3.0") == 10, "10 logged");
     now_ms += 5001u;
     (void)m_dma(M(0), 0, DF(3, 0), 0x800000, 0, &phys);

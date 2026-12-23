@@ -550,12 +550,6 @@ void platform_mouse_init(void)
 void platform_tick(void)
 {
     ata_tick();
-    ps2kbd_tick();
-    alps_tick();
-    itco_tick();
-#if defined(__x86_64__)
-    iommu_tick();
-#endif
 }
 
 void platform_disks_probe(void)

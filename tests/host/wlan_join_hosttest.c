@@ -210,6 +210,16 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
     return cond(arg) ? 0 : -EINTR;
 }
 
+static struct netdev *iface;
+static int link_changes; /* the calls of netdev_carrier_changed */
+
+/** Count the changes of the interface's link the stack was told of. */
+void netdev_carrier_changed(struct netdev *nd)
+{
+    CHECK(!iface || nd == iface);
+    link_changes++;
+}
+
 /** A request carried to the worker, or an interface going down: run the
  * worker until it has run. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
@@ -239,7 +249,6 @@ int copy_to_user(void __user *dst, const void *src, size_t len)
 
 /* ---- the network stack below the interface ---- */
 
-static struct netdev *iface;
 static uint8_t delivered[ETH_HDR_SIZE + ETH_MTU];
 static unsigned delivered_len, n_delivered;
 
@@ -874,7 +883,7 @@ static void row_join(void)
     flags[0] = flags[1] = 1u << NL80211_STA_FLAG_AUTHORIZED;
     rq_put(NL80211_ATTR_STA_FLAGS2, flags, 8);
     CHECK(rq_send() == 0);
-    CHECK(wlan->state == WLAN_STA_AUTHORIZED);
+    CHECK(wlan->state == WLAN_STA_AUTHORIZED && link_changes > 0);
 }
 
 /** An IP datagram each way through the authorized port: out as a ToDS
@@ -1064,8 +1073,10 @@ static void row_down(void)
     struct netdev_link link;
 
     n_events = 0;
+    link_changes = 0;
     CHECK(netconf_set_up(iface, 0) == 0);
     CHECK(!iface->up && !wlan->started && wlan->state == WLAN_STA_NONE && !wlan->bss);
+    CHECK(link_changes > 0);
     CHECK(wlan->frequency == 0);
     CHECK(find_event(GROUP_MLME, NL80211_CMD_DEAUTHENTICATE) != 0);
     CHECK(find_event(GROUP_MLME, NL80211_CMD_DISCONNECT) != 0);

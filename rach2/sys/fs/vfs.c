@@ -1164,12 +1164,16 @@ static void node_put(struct vfs_mount *mnt, void *node)
 /** `mount_in_view` for a caller without the big lock, which reads one word
  * of a mount's set (`vfs_mount_seen_word`): 1, 0, or -1 when that word does
  * not say, for a namespace whose id is past it and for a mount on a parent
- * that the caller's namespace does not see. */
+ * that the caller's namespace does not see, as one below the root of a process
+ * in another namespace, which chroot reaches through /proc. The caller holds
+ * the mount table's lock, or is in an RCU read section and checks the places'
+ * sequence after it. */
 static int mount_in_view_word(const struct vfs_mount *m)
 {
+    const struct vfs_mount *parent = rcu_dereference(struct vfs_mount, m->parent);
     int seen = vfs_mount_seen_word(m);
 
-    return seen == 0 && m->parent && !vfs_mount_seen_word(m->parent) ? -1 : seen;
+    return seen == 0 && parent && !vfs_mount_seen_word(parent) ? -1 : seen;
 }
 
 /** Whether a mount on `mnt` that the caller sees stands over the node
@@ -2714,7 +2718,7 @@ static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
  * nameless one on it, which most are, takes no lock. WALK_NAMED with `next`
  * given; 0 when no such mount is there, and the name is looked up as any
  * other; or WALK_AGAIN, with nothing taken, for a mount the walk may not judge
- * (`vfs_mount_seen_word`) or stand on, and for two that the caller's
+ * (`mount_in_view_word`) or stand on, and for two that the caller's
  * namespace sees, between which `mount_named` chooses.
  */
 static int cached_named(struct vfs_mount *mnt, const char *comp, int held, struct vfs_ref *next)
@@ -2732,7 +2736,7 @@ static int cached_named(struct vfs_mount *mnt, const char *comp, int held, struc
             !streq(mount_entry_name(m), comp)) {
             continue;
         }
-        seen = vfs_mount_seen_word(m);
+        seen = mount_in_view_word(m);
         if (seen < 0 || (seen && found)) {
             rc = WALK_AGAIN;
         } else if (seen) {
@@ -2757,7 +2761,7 @@ static int cached_named(struct vfs_mount *mnt, const char *comp, int held, struc
  * meanwhile, or an empty one, is no answer until the places' sequence has been
  * checked. 0, with `cur` where a path through this place arrives; or
  * WALK_AGAIN, with `cur` on the last mount reached, for a mount the walk may
- * not judge (`vfs_mount_seen_word`) or stand on, one being made or unmounted
+ * not judge (`mount_in_view_word`) or stand on, one being made or unmounted
  * among them, and for two that the caller's namespace sees, between which
  * `mount_covering` chooses under the big lock. The caller checks that sequence
  * before using the answer. With `held` it may sleep, to drop a hold it moved
@@ -2777,7 +2781,7 @@ static int cached_cross(struct vfs_ref *cur, int held)
                 m->covered != cur->node) {
                 continue;
             }
-            seen = vfs_mount_seen_word(m);
+            seen = mount_in_view_word(m);
             if (seen < 0 || (seen && over)) {
                 rc = WALK_AGAIN;
             } else if (seen) {
@@ -10999,10 +11003,12 @@ static int reap_pass(void)
     return left;
 }
 
-/** Reap the detached mounts (`reap_pass`). See vfs.h. */
+/** Reap the detached mounts, once the operations on them have ended
+ * (`reap_after_walks`), since the name cache may be putting an old entry of a
+ * mount as its last reference goes (`take_to_put` in dcache.c). See vfs.h. */
 void vfs_reap_detached(void)
 {
-    (void)reap_pass();
+    reap_after_walks();
 }
 
 /** The wait condition of `reap_after_walks`: the tick at `arg` has come, or

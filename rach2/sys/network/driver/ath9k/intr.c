@@ -1,14 +1,14 @@
 /*
  * intr.c: the AR9003's interrupts, by message where the machine can route
- * one and from the timer tick otherwise, and the service of their causes.
+ * one and from a timer's looks otherwise, and the service of their causes.
  *
  * The causes are read as ath9k's ar9003_hw_get_isr reads them and served
  * as its ath_isr and ath9k_tasklet serve them (Linux v6.16), but in the
  * handler itself: receive and transmit are bounded by their rings, and the
  * causes that need a reset hand it to the worker through recover.c.
  * Rach2 routes no INTx line of a PCI card, since it evaluates no _PRT, so
- * a card whose messages cannot be enabled is served by the tick alone, as
- * the RTL8168's is; with messages on, the tick still serves the rings, as
+ * a card whose messages cannot be enabled is served by the looks alone, as
+ * the RTL8168's is; with messages on, the looks still serve the rings, as
  * the fallback for a message that did not come.
  */
 
@@ -16,7 +16,10 @@
 #include "../../../irq.h"
 #include "../../../klog.h"
 #include "../../../cmdline.h"
-#include "../../../idle_timer.h"
+#include "../../../bkltimer.h"
+#include "../../../lib/kirq.h"
+#include "../../../proc/smp.h"
+#include "../../../timer.h"
 
 /* The baseband watchdog's states that ath9k's ar9003_hw_bb_watchdog_check
  * knows: one it clears by a touch of the radar detector's power, one it
@@ -25,15 +28,15 @@
 #define BB_WD_HARMLESS  0x1300000au
 
 /* Messages in a row that found no cause, or messages in a burst, before
- * the card is served by the tick alone, as Linux's
+ * the card is served by the looks alone, as Linux's
  * spurious-interrupt check gives up on a line; a card hearing beacons
  * sends a few messages in a kernel tick. */
 #define EMPTY_MAX 1000
 #define BURST_MAX 1000
 
-/* The ticks within which BURST_MAX messages are too many: the looks of the
- * tick may lie further apart (`ath9k_tick_wait`), and a card at full rate
- * sends more than BURST_MAX messages between two of them. */
+/* The ticks within which BURST_MAX messages are too many: the looks may lie
+ * further apart (`ath9k_look_start`), and a card at full rate sends more than
+ * BURST_MAX messages between two of them. */
 #define BURST_TICKS 5u
 
 /* The chip writes its message number into the low bits of the message
@@ -51,9 +54,14 @@
 /* The card the message vector serves; the driver has one. */
 static struct ath9k *msi_card;
 
+/* The timer of the looks, and the card they look at. */
+static void look_run(void);
+static struct bkl_timer look_timer = BKL_TIMER_INIT(look_run, BKL_TICK_ATH9K);
+static struct ath9k *look_card;
+
 /**
  * Mask the card's INTx line with the command word's Interrupt Disable bit,
- * for a card served by the tick: no handler takes the line, so a level
+ * for a card served by the looks: no handler takes the line, so a level
  * interrupt nobody clears would hold its pin, unmasked or shared, for
  * ever. A card with messages needs no mask, since MSI suppresses INTx.
  */
@@ -265,7 +273,7 @@ static int serve(struct ath9k *ah)
  * Give up on the card's messages after EMPTY_MAX in a row found no cause
  * or BURST_MAX came in a burst: disable them at the bus, so that
  * the card can send no more, mask its INTx line, which the card raises
- * once messages are off, and serve the card from the tick, whose service
+ * once messages are off, and serve the card by the looks, whose service
  * reads the same causes, with the chip's message engine off.
  */
 static void messages_off(struct ath9k *ah, const char *why)
@@ -279,7 +287,7 @@ static void messages_off(struct ath9k *ah, const char *why)
 }
 
 /** Count a message of the card: nonzero when it is the BURST_MAX'th within
- * BURST_TICKS and between two ticks. */
+ * BURST_TICKS and between two looks. */
 static int burst_over(struct ath9k *ah)
 {
     uint64_t now = tick_count();
@@ -318,7 +326,7 @@ void ath9k_intr(struct ath9k *ah)
         return;
     }
     if (ah->mac.msi && burst_over(ah)) {
-        messages_off(ah, "too many messages between two ticks");
+        messages_off(ah, "too many messages between two looks");
         return;
     }
     served = serve(ah);
@@ -335,22 +343,29 @@ void ath9k_intr(struct ath9k *ah)
         messages_off(ah, "messages found no cause");
 }
 
+/** Whether a look at the card may touch it: its interrupts are on, which
+ * leaves out every start, reset and retune, no reset is asked for, and it
+ * receives or sends. */
+static int look_allowed(const struct ath9k *ah)
+{
+    return ah->mac.irq_on && !ah->recover.resetting && !ah->recover.pending &&
+           (ah->rx.running || ah->tx.running);
+}
+
 /**
- * The tick: the causes, served as the handler serves them, for a card
- * without messages, whose interrupts stay on since no line carries them;
- * on one with messages, a look at the rings for what a missed message
- * left there, as on any card for frames the station had no room for, which
- * raise no cause of their own. Work found with no such frame left is work
- * no message has announced yet (`missed`). Nothing while interrupts are off,
- * which covers every start, reset and retune.
+ * A look at the card: the causes, served as the handler serves them, for a
+ * card without messages, whose interrupts stay on since no line carries them;
+ * on one with messages, the rings, for what a missed message left there, as
+ * on any card for frames the station had no room for, which raise no cause of
+ * their own. Work found with no such frame left is work no message has
+ * announced yet (`missed`). Nothing while `look_allowed` says no.
  */
-void ath9k_tick(struct ath9k *ah)
+void ath9k_look(struct ath9k *ah)
 {
     int held = ah->rx.held[0] || ah->rx.held[1];
 
     ah->mac.burst = 0;
-    if (!ah->mac.irq_on || ah->recover.resetting || ah->recover.pending ||
-        (!ah->rx.running && !ah->tx.running))
+    if (!look_allowed(ah))
         return;
     if (!ah->mac.msi) {
         (void)serve(ah);
@@ -358,27 +373,39 @@ void ath9k_tick(struct ath9k *ah)
             return;
     }
     if (serve_rings(ah, AR_ISR_HP_RXOK | AR_ISR_LP_RXOK | AR_ISR_TXOK, 0)) {
-        ah->stats.tick_work++;
+        ah->stats.look_work++;
         if (ah->mac.msi && !held)
             ah->mac.missed = 1;
     }
 }
 
 /**
- * The ticks until the card needs its next tick: a poll a millisecond away
- * for a card without messages, for frames the station had no room for, and
- * from a look that found what no message had announced until the next
- * message; IDLE_LOOK_TICKS while messages announce every frame, when the
- * tick only looks for what a lost one left; and TICK_HZ while the card is
- * off or in a reset, when the tick does nothing. Linux's ath9k has no poll
- * of its rings beside its interrupts.
+ * Have the next look at the card run when the card needs it: a millisecond
+ * from now for a card without messages, for frames the station had no room
+ * for, and from a look that found what no message had announced until the next
+ * message; otherwise messages announce every frame, and the looks only find
+ * what a lost one left. Nothing while the card is off or in a reset, which
+ * ends by enabling the interrupts (`ath9k_mac_intr_enable`), and with them
+ * the looks. Linux's ath9k has no poll of its rings beside its interrupts.
  */
-uint32_t ath9k_tick_wait(const struct ath9k *ah)
+void ath9k_look_start(struct ath9k *ah)
 {
-    if (!ah->mac.irq_on || ah->recover.resetting || ah->recover.pending ||
-        (!ah->rx.running && !ah->tx.running))
-        return TICK_HZ;
+    uint32_t flags;
+
+    if (!look_allowed(ah))
+        return;
+    flags = kirq_save();
+    look_card = ah;
     if (!ah->mac.msi || ah->mac.missed || ah->rx.held[0] || ah->rx.held[1])
-        return 1;
-    return IDLE_LOOK_TICKS;
+        bkl_timer_soon(&look_timer);
+    else
+        bkl_timer_look(&look_timer);
+    kirq_restore(flags);
+}
+
+/** The work of `look_timer`: a look, and the next one's time. */
+static void look_run(void)
+{
+    ath9k_look(look_card);
+    ath9k_look_start(look_card);
 }
