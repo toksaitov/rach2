@@ -1,8 +1,8 @@
 /*
  * smptlbmusl: count the TLB shootdowns that page faults, an unmap and an
  * mprotect cost while a second thread runs on another processor, and the
- * timer passes other processors make while the boot processor's tick waits
- * for the big lock.
+ * passes of the clock other processors make while the boot processor's tick
+ * is late.
  *
  * The main thread runs on processor 0 and a spinner on processor 1, so that
  * every change of an entry this address space had present must be dropped
@@ -76,15 +76,14 @@
 #define BIG                (64u << 20)
 #define WAITS              200
 #define WAIT_NS            2000000L
-#define NKEYS              5
+#define NKEYS              4
 #define SHOOT              0
 #define IPIS               1
 #define LATE               2
-#define PASSES             3
-#define DEFERRED           4
+#define DEFERRED           3
 
 static const char *keys[NKEYS] = {"tlb_shootdowns", "tlb_shootdown_ipis", "timer_passes_late",
-                                  "process_timer_passes", "tlb_shootdown_deferred"};
+                                  "tlb_shootdown_deferred"};
 /* The reading of /proc/stat, made before the first row. */
 static char text[16384];
 static volatile int spin_stop, spin_ready, hold_stop;
@@ -579,8 +578,8 @@ int main(void)
             hold_stop = 1;
             pthread_join(hold, &rc);
             counts(b);
-            printf("smptlbmusl: timeouts: late passes %u of %u, most overrun %lld us\n",
-                   b[LATE] - a[LATE], b[PASSES] - a[PASSES], over / 1000);
+            printf("smptlbmusl: timeouts: late passes %u, most overrun %lld us\n",
+                   b[LATE] - a[LATE], over / 1000);
             if (w != 0 || rc != NULL) {
                 report_fail("timeouts", "a wait did not end by its timeout");
                 failed = 1;

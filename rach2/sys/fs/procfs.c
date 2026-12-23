@@ -4939,10 +4939,6 @@ static void procfs_work_counts(struct procfs_text *t)
     ap_u32(t, proc_work_count(0));
     ap_str(t, "\nprocess_uid_steps ");
     ap_u32(t, proc_work_count(1));
-    ap_str(t, "\nprocess_timer_steps ");
-    ap_u32(t, proc_work_count(2));
-    ap_str(t, "\nprocess_timer_passes ");
-    ap_u32(t, proc_work_count(3));
     ap_str(t, "\ntimer_passes_late ");
     ap_u32(t, timer_late_passes());
     ap_str(t, "\ntlb_shootdowns ");

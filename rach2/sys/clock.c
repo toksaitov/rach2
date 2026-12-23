@@ -19,6 +19,7 @@
 #include "io/timerfd.h"
 #include "lib/kirq.h"
 #include "lib/spinlock.h"
+#include "proc/process.h"
 #include "proc/smp.h"
 
 /* The uptime the timer handler keeps (kernel.c). */
@@ -889,6 +890,7 @@ int rtc_set_realtime(int64_t seconds, int32_t nanoseconds)
     rc = rtc_step_locked(msec, mnsec, seconds, nanoseconds, 1);
     spin_unlock_irqrestore(&rtc_realtime_lock, flags);
     timerfd_clock_was_set();
+    proc_clock_look();
     return rc;
 }
 
@@ -908,6 +910,7 @@ int rtc_shift_realtime(int64_t seconds, int32_t nanoseconds)
     rc = rtc_step_locked(msec, mnsec, now, nsec, valid);
     spin_unlock_irqrestore(&rtc_realtime_lock, flags);
     timerfd_clock_was_set();
+    proc_clock_look();
     return rc;
 }
 

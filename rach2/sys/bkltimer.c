@@ -7,15 +7,27 @@
 #include "arch/arch.h"
 #include "idle_timer.h"
 #include "panic.h"
+#include "lib/spinlock.h"
 #include "proc/percpu.h"
 #include "proc/smp.h"
+#include "proc/work.h"
 #include "rtc.h"
 #include "timer.h"
 
 /* The wait of `bkl_timer_soon` and between two tries for the lock, and the
- * try that waits for it. */
+ * try that is the last. */
 #define BKL_TIMER_SOON_NS 1000000
 #define BKL_TIMER_TRIES   16u
+
+static void late_run(struct work *work);
+
+/* The timers whose last try failed, their lock, row 14 of the lock order, and
+ * the work that runs them. Its queue is their own: it is ordered, so that it
+ * asks for no memory, which the watch over the free count could wait for. */
+static struct bkl_timer *late_first;
+static struct spinlock late_lock = SPINLOCK_INIT_NAMED("bkl_timer_late");
+static struct work late_work = WORK_INIT(late_run);
+static struct workq *late_queue;
 
 /** A little room to share another interrupt and no more: a processor whose
  * tick is stopped wakes at the end of that room, which would make each
@@ -35,6 +47,77 @@ static void bkl_timer_start_next(struct bkl_timer *t)
     }
 }
 
+/** Run the work of `t`, under the big lock with interrupts off, and start its
+ * timer for what the work named. */
+static void bkl_timer_run(struct bkl_timer *t)
+{
+    t->due = 0;
+    t->soon = 0;
+    t->running = 1;
+    t->run();
+    t->running = 0;
+    bkl_timer_start_next(t);
+}
+
+/** Give `t` to the thread, once however often it is given: whether threads
+ * run. Interrupts are off. */
+static int late_put(struct bkl_timer *t)
+{
+    if (!late_queue || !work_threads_run()) {
+        return 0;
+    }
+    spin_lock(&late_lock);
+    if (!t->late) {
+        t->late = 1;
+        t->late_next = late_first;
+        late_first = t;
+    }
+    spin_unlock(&late_lock);
+    (void)work_queue(late_queue, &late_work);
+    return 1;
+}
+
+/** Take a timer off the list, or NULL. One given again from now on is back on
+ * it, and its work runs once more. */
+static struct bkl_timer *late_take(void)
+{
+    uint32_t flags = spin_lock_irqsave(&late_lock);
+    struct bkl_timer *t = late_first;
+
+    if (t) {
+        late_first = t->late_next;
+        t->late = 0;
+    }
+    spin_unlock_irqrestore(&late_lock, flags);
+    return t;
+}
+
+/** The thread's work: run the timers on the list, each in a hold of its own.
+ * One that somebody started again meanwhile may have run, and then runs
+ * early, which its work expects. */
+static void late_run(struct work *work)
+{
+    struct bkl_timer *t;
+    uint64_t start;
+
+    (void)work;
+    while ((t = late_take()) != NULL) {
+        bkl_enter_open();
+        start = arch_cycles();
+        bkl_timer_run(t);
+        bkl_exit();
+        (void)bkl_tick_charge(t->row, start);
+        arch_irq_enable();
+    }
+}
+
+void bkl_timer_thread_make(void)
+{
+    if (!late_queue) {
+        late_queue = workq_create("kbkltimer", WORKQ_ORDERED | WORKQ_HIGH);
+    }
+}
+
 void bkl_timer_event(struct hrtimer *timer)
 {
     struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
@@ -46,15 +129,14 @@ void bkl_timer_event(struct hrtimer *timer)
             hrtimer_start(timer, rtc_monotonic_ns() + BKL_TIMER_SOON_NS);
             return;
         }
+        if (late_put(t)) {
+            t->tries = 0;
+            return;
+        }
         bkl_enter();
     }
     t->tries = 0;
-    t->due = 0;
-    t->soon = 0;
-    t->running = 1;
-    t->run();
-    t->running = 0;
-    bkl_timer_start_next(t);
+    bkl_timer_run(t);
     bkl_exit();
     (void)bkl_tick_charge(t->row, start);
     if (nested) {

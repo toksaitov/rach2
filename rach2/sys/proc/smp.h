@@ -32,6 +32,13 @@ struct page_dir;
  * processor's requests (`smp_service`). Never under a spinlock. */
 void bkl_enter(void);
 
+/** Take the big lock, for a kernel thread that does not hold it and has
+ * interrupts on: they stay on while it waits, so that the wait, however long,
+ * holds up nothing else on this processor, and are off on return. The thread
+ * claims its turn as `bkl_enter` does. No statistic counts the wait, which
+ * takes in the interrupts served meanwhile. */
+void bkl_enter_open(void);
+
 /** Nonzero when the running thread holds the big lock: this processor's
  * depth, which goes with the thread across a switch. Any context. */
 int bkl_held(void);
@@ -430,35 +437,33 @@ int32_t smp_profile_show(void *data, char *buf, uint32_t cap);
 int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
 
 /* The rows of the tick's counts (`bkl_tick_charge`, debugfs's `bkl/tick`):
- * the parts of a tick in the order it runs them. `CLOCK`, `ACCOUNT` and
- * `WAKE` run without the big lock, on every processor for the accounting
- * and on the one that makes the clock's pass for the other two, and so do
- * the services with locks of their own, `HDA` to `VBLANK`: `BLOCK_LAG` and
- * `BLOCK_REQUEST` on the boot processor's ticks, the wake of the log's readers
- * in `SPEAKER` on every tick, and the others by their timers. `LOCK` is the
- * tick's try for the big lock, or its wait, and
- * the rows after it run under the lock: the signals of the tick posted, the
- * timers of the load average, the pressure and free memory, `LOAD`, the other
- * services, `NETDEV` to `KLOG`, most by a timer of each, and `REARM`, the boot
- * processor's question to those without one when they are next due, which
- * takes the lock only for USB. `NESTED` counts
- * the ticks whose locked part ran inside a hold the interrupted code
- * already had, with that part's time, which the rows count too: such time
- * is the interrupted hold's, not vector 32's.
+ * the parts of a tick in the order it runs them. `CLOCK` and `ACCOUNT` run
+ * without the big lock, the second on every processor and the first on the one
+ * whose tick makes the clock's pass, and so do the services with locks of their
+ * own, `HDA` to `VBLANK`: `BLOCK_LAG` and `BLOCK_REQUEST` on the boot
+ * processor's ticks, the wake of the log's readers in `SPEAKER` on every tick,
+ * and the others by their timers. `LOCK` is the tick's try for the big lock, or
+ * its wait, and the rows after it run under the lock: the signals of the tick
+ * posted, the timers of the load average, the pressure and free memory, `LOAD`,
+ * the other services, `NETDEV` to `KLOG`, most by a timer of each, and `REARM`,
+ * the boot processor's question to those without one when they are next due,
+ * which takes the lock only for USB. `NESTED` counts the ticks whose locked
+ * part ran inside a hold the interrupted code already had, with that part's
+ * time, which the rows count too: such time is the interrupted hold's, not
+ * vector 32's.
  *
  * The rows from `INTERRUPT` count the local timer's interrupts whole and by
  * their parts outside the lock, on every processor, and overlap the rows of
  * the tick: `INTERRUPT` from the router's entry to its handler's end,
  * `STALE` one that served nothing, `ENTER` the part before the handler,
- * `SLICE_END` the handler of a slice's end alone, `EVENT` the pass of an
- * event (`timer_hr_pass`) and `EVENT_CLOCK` to `EVENT_SLICE` its parts,
- * `SCHED` the tick's step of the scheduler, and `COUNT`, `VDSO` and `GAP`
- * the three parts of the clock's pass, whoever makes it, each of which
- * reads the reference counter. */
+ * `SLICE_END` the handler of a slice's end alone, `SERVICE` the run of the
+ * boot processor's services by their timer, `SCHED` the tick's step of the
+ * scheduler, `COUNT`, `VDSO` and `GAP` the three parts of the clock's pass,
+ * whoever makes it, each of which reads the reference counter, and `QUEUE` the
+ * pass over the processor's timers (`timer_queue_pass`). */
 enum bkl_tick_row {
     BKL_TICK_CLOCK,
     BKL_TICK_ACCOUNT,
-    BKL_TICK_WAKE,
     BKL_TICK_HDA,
     BKL_TICK_BLOCK_LAG,
     BKL_TICK_BLOCK_REQUEST,
@@ -488,12 +493,7 @@ enum bkl_tick_row {
     BKL_TICK_STALE,
     BKL_TICK_ENTER,
     BKL_TICK_SLICE_END,
-    BKL_TICK_EVENT,
-    BKL_TICK_EVENT_CLOCK,
-    BKL_TICK_EVENT_WAKE,
-    BKL_TICK_EVENT_SIGNALS,
-    BKL_TICK_EVENT_SERVICE,
-    BKL_TICK_EVENT_SLICE,
+    BKL_TICK_SERVICE,
     BKL_TICK_SCHED,
     BKL_TICK_COUNT,
     BKL_TICK_VDSO,

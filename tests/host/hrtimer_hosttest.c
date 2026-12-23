@@ -145,6 +145,7 @@ static void order_rows(void)
     CHECK(ran_were(due, 3), "a pass runs what is due, by time and then by start");
     CHECK(asked[0] == 7000, "a pass asks for the next time");
     CHECK(!hrtimer_active(&t[0].timer) && hrtimer_active(&t[4].timer), "a timer runs once");
+    CHECK(!hrtimer_queued(&t[0].timer) && hrtimer_queued(&t[4].timer), "and waits no more");
     hrtimer_start(&t[4].timer, 9000);
     hrtimer_start(&t[2].timer, 8000);
     hrtimer_start(&t[4].timer, 6000);
@@ -199,7 +200,9 @@ static void again(struct hrtimer *timer)
     again_runs++;
     CHECK(hrtimer_try_to_cancel(timer) == -1 && hrtimer_active(timer),
           "a stop within the function");
+    CHECK(!hrtimer_queued(timer), "a timer whose function runs does not wait");
     hrtimer_start(timer, clock_ns - 500);
+    CHECK(hrtimer_queued(timer), "until the function starts it");
     hrtimer_start(&early.timer, clock_ns + 10);
 }
 

@@ -327,14 +327,11 @@ struct bkl_tick_cpu {
 static struct bkl_tick_cpu bkl_ticks[NR_CPUS];
 static volatile uint32_t bkl_tick_gen;
 static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
-    "clock",         "account",     "wake",    "hda",         "block_lag",  "block_request",
-    "speaker",       "i915",        "vkms",    "vblank",      "usb",        "lock",
-    "signals",       "load",        "netdev",  "netconsole",  "ath9k",      "tcp",
-    "ip_frag",       "ip6",         "netlink", "ip_loop",     "input",      "platform",
-    "console",       "klog",        "rearm",   "nested",      "interrupt",  "stale",
-    "enter",         "slice_end",   "event",   "event_clock", "event_wake", "event_signals",
-    "event_service", "event_slice", "sched",   "count",       "vdso",       "gap",
-    "queue"};
+    "clock",  "account", "hda",    "block_lag", "block_request", "speaker", "i915",       "vkms",
+    "vblank", "usb",     "lock",   "signals",   "load",          "netdev",  "netconsole", "ath9k",
+    "tcp",    "ip_frag", "ip6",    "netlink",   "ip_loop",       "input",   "platform",   "console",
+    "klog",   "rearm",   "nested", "interrupt", "stale",         "enter",   "slice_end",  "service",
+    "sched",  "count",   "vdso",   "gap",       "queue"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32
@@ -2201,12 +2198,16 @@ int bkl_spin_ok(int cpu)
     return bkl_claim == 0 && (cpu < 0 || cpu >= NR_CPUS || !cpu_table[cpu].wake_bkl_waiting);
 }
 
-int bkl_try_enter(void)
+/** `bkl_try_enter`, which also takes a lock that `me` has claimed: the number
+ * plus one of this processor, or 0 for a caller that has claimed nothing. */
+static int bkl_try(unsigned int me)
 {
     struct percpu *cpu = this_cpu();
 
     if (cpu->bkl_depth == 0) {
-        if (bkl_word || bkl_claim || arch_atomic_xchg(&bkl_word, 1u) != 0) {
+        unsigned int claim = bkl_claim;
+
+        if (bkl_word || (claim != 0 && claim != me) || arch_atomic_xchg(&bkl_word, 1u) != 0) {
             return 0;
         }
         cpu->bkl_since = arch_cycles();
@@ -2216,6 +2217,38 @@ int bkl_try_enter(void)
     }
     cpu->bkl_depth++;
     return 1;
+}
+
+int bkl_try_enter(void)
+{
+    return bkl_try(0);
+}
+
+/** An interrupt in the wait may take the lock, and this processor's claim with
+ * it, which a later round makes again. The tick does not switch a kernel
+ * thread and it does not sleep here, so it stays on the processor it claims
+ * for. */
+void bkl_enter_open(void)
+{
+    unsigned int me;
+    uint32_t spins = 0;
+
+    arch_irq_disable();
+    lockdep_bkl_acquire((uintptr_t)(const char *)__builtin_return_address(0));
+    me = (unsigned int)arch_cpu_id() + 1u;
+    while (!bkl_try(me)) {
+        if (spins < BKL_CLAIM_AFTER) {
+            spins++;
+        } else if (bkl_claim == 0) {
+            (void)arch_atomic_cmpxchg(&bkl_claim, 0u, me);
+        }
+        arch_irq_enable();
+        arch_relax();
+        arch_irq_disable();
+    }
+    if (bkl_claim == me) {
+        (void)arch_atomic_cmpxchg(&bkl_claim, me, 0u);
+    }
 }
 
 /** Let go of the lock this processor holds: give a loan back to its lender,

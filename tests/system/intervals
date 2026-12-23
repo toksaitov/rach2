@@ -112,7 +112,6 @@ tests/musl/clonemusl.c: the count of woken sleepers is read every 1 ms
 tests/musl/ndwatchmusl.c: the tentative address is tried again every 100 ms
 tests/musl/ip6optmusl.c: the tentative address is tried again every 100 ms
 tests/musl/fwdmusl.c: the machine's ICMPv6 errors come back at one a second
-tests/musl/threadscaling.c: the parent sleeps through 20 ms of ticks
 tests/limitprobe.c: the clone is given 100 ms to fall asleep in its read
 tests/drmprobe.c: the master holds the screen for the seconds asked
 tests/ldtprobe.c: a nap of 10 ms switches the probe out and back in

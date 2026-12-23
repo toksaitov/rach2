@@ -1,7 +1,7 @@
 /* The kernel's timers (hrtimer.h) for a host test: they keep their times on
  * the clock the test defines, `rtc_monotonic_ns`, and run when the test makes
- * a pass, at the earliest time their starts allow, so that a part which
- * forgets to start its timer fails the test. */
+ * a pass, at the earliest time their starts allow and in the kernel's order, so
+ * that a part which forgets to start its timer fails the test. */
 #include "hrtimer_host.h"
 
 #include "../../../rach2/sys/rtc.h"
@@ -11,14 +11,21 @@
 #define TIMERS 32
 
 static struct hrtimer *started[TIMERS];
+/* When each was last started, in the order of the starts, and the last of
+ * them. */
+static unsigned long order[TIMERS], starts;
+/* The clock's reading of the pass under way, or -1: a time not past it that a
+ * function gives waits for the next pass. */
+static int64_t pass_now = -1;
 
-/** Put `timer` among the started ones, once. */
+/** Put `timer` among the started ones, once, as the last started. */
 static void hold(struct hrtimer *timer)
 {
     int i, free = TIMERS;
 
     for (i = 0; i < TIMERS; i++) {
         if (started[i] == timer) {
+            order[i] = ++starts;
             return;
         }
         if (!started[i] && free == TIMERS) {
@@ -27,6 +34,7 @@ static void hold(struct hrtimer *timer)
     }
     if (free < TIMERS) {
         started[free] = timer;
+        order[free] = ++starts;
     }
 }
 
@@ -55,6 +63,9 @@ void hrtimer_init(struct hrtimer *timer, void (*fn)(struct hrtimer *timer))
 /** Give `timer` the time `ns`. */
 void hrtimer_start_range(struct hrtimer *timer, int64_t ns, int64_t slack)
 {
+    if (ns <= pass_now) {
+        ns = pass_now + 1;
+    }
     timer->soft = ns;
     timer->expires = ns + slack;
     timer->queued = 1;
@@ -99,20 +110,38 @@ int64_t hrtimer_left(const struct hrtimer *timer)
     return timer->soft > now ? timer->soft - now : 0;
 }
 
+/** The slot of the timer that runs next of those due by `now`: the first by its
+ * latest time, of equal ones the first started, or -1 for none. */
+static int next_due(int64_t now)
+{
+    int i, best = -1;
+
+    for (i = 0; i < TIMERS; i++) {
+        const struct hrtimer *t = started[i];
+
+        if (t && t->queued && t->soft <= now &&
+            (best < 0 || t->expires < started[best]->expires ||
+             (t->expires == started[best]->expires && order[i] < order[best]))) {
+            best = i;
+        }
+    }
+    return best;
+}
+
 int hrtimers_pass(void)
 {
     int64_t now = rtc_monotonic_ns();
     int i, n = 0;
 
-    for (i = 0; i < TIMERS; i++) {
+    pass_now = now;
+    while ((i = next_due(now)) >= 0) {
         struct hrtimer *timer = started[i];
 
-        if (timer && timer->queued && timer->soft <= now) {
-            timer->queued = 0;
-            started[i] = NULL;
-            timer->fn(timer);
-            n++;
-        }
+        timer->queued = 0;
+        started[i] = NULL;
+        timer->fn(timer);
+        n++;
     }
+    pass_now = -1;
     return n;
 }

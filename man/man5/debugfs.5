@@ -416,7 +416,6 @@ The first line is
 and a line follows for each part, in the order the tick runs them:
 .Ql clock ,
 .Ql account ,
-.Ql wake ,
 .Ql hda ,
 .Ql block_lag ,
 .Ql block_request ,
@@ -446,12 +445,7 @@ and a line follows for each part, in the order the tick runs them:
 .Ql stale ,
 .Ql enter ,
 .Ql slice_end ,
-.Ql event ,
-.Ql event_clock ,
-.Ql event_wake ,
-.Ql event_signals ,
-.Ql event_service ,
-.Ql event_slice ,
+.Ql service ,
 .Ql sched ,
 .Ql count ,
 .Ql vdso ,
@@ -459,17 +453,13 @@ and a line follows for each part, in the order the tick runs them:
 and
 .Ql queue .
 .Pp
-The first eleven run without the big lock:
+The first ten run without the big lock:
 .Ql clock
 is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
 and none while another processor is in it;
 .Ql account
 is the time charged to the process the tick interrupted, on every tick;
-and
-.Ql wake
-is the timer pass, the sleepers and timers whose time has come, on the
-tick that made the clock's pass;
 .Ql block_lag ,
 .Ql block_request
 and
@@ -497,8 +487,8 @@ boot processor, a service that needs the lock has work, and that
 processor's waits at its fourth failed try in a row.
 The rows after it run under the lock:
 .Ql signals ,
-the posting of the signals of the tick, SIGALRM, SIGVTALRM, SIGPROF and
-the POSIX timers', that the accounting and the timer pass left;
+the posting of the signals SIGALRM, SIGVTALRM, SIGPROF and the POSIX
+timers', that the accounting and the timers left;
 .Ql load ,
 the timers of the load average, of the samples of the pressure and of the
 watch over free memory, on whatever processor each runs, the first of them
@@ -536,7 +526,7 @@ charges to vector 32, from the take to the give-back; the wait that
 .Ql lock
 counts is not in it.
 .Pp
-The last fifteen rows count each interrupt of the local timer, on every
+The last ten rows count each interrupt of the local timer, on every
 processor, and their time lies partly in the rows above:
 .Ql interrupt
 is one that served something, from the kernel's entry to the end of its
@@ -548,18 +538,7 @@ the part before its handler, in which the kernel reads the clock and sets
 the timer's next time;
 .Ql slice_end
 the handler of one that came for the end of a thread's slice alone;
-.Ql event
-the pass of one that came for a sleeper or a program's timer between two
-ticks, whose parts are
-.Ql event_clock ,
-the clock's pass,
-.Ql event_wake ,
-the sleepers and timers,
-.Ql event_signals
-and
-.Ql event_slice ,
-the end of the running thread's slice;
-.Ql event_service
+.Ql service
 the run of the boot processor's services by their timer, with those under
 the lock, which lies in
 .Ql queue ;
@@ -570,11 +549,12 @@ the scheduler's part of a tick.
 .Ql vdso
 and
 .Ql gap
-are the three parts of the clock's pass, of a tick or an event: the count
+are the three parts of the clock's pass, wherever it is made: the count
 of the ticks, the vDSO's clock and the time since the last pass; and
 .Ql queue
-is the part of an interrupt that runs the timers of the processor's tree,
-those that the kernel's own parts have started.
+is the part of an interrupt that runs the timers of the processor's tree:
+the sleepers', the programs' and those that the kernel's own parts have
+started.
 The microseconds are 0 without an invariant time-stamp counter; the cycles
 are not.
 A write of anything zeroes the counts: each processor zeroes its own at

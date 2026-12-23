@@ -22,7 +22,8 @@
  * fences are the kernel's own, with sync files in a model descriptor table
  * and a sw_sync timeline the test advances. The rows: a modeset whose
  * blocking commit returns after the flip's event at the next vblank, and
- * the interrupt turned off five seconds after the last holder (76-5b.1);
+ * the interrupt turned off five seconds after the last holder, or at the
+ * first vblank nobody holds on a device that asks for that (76-5b.1);
  * WAIT_VBLANK relative, absolute, next on a miss, by the high CRTC bits
  * and SECONDARY, and its refusals; CRTC_GET_SEQUENCE and
  * CRTC_QUEUE_SEQUENCE; VBLANK, CRTC_SEQUENCE and FLIP_COMPLETE events read
@@ -507,12 +508,48 @@ static void row_offdelay(void)
     CHECK(wait_vblank(&w, _DRM_VBLANK_RELATIVE, 0, 0) == 0 && w.reply.sequence == count &&
               timer_on[0],
           "a query turns it on again and answers the count");
+    CHECK(drm_crtc_vblank_get(&crtc[0]) == 0, "a hold");
+    ticks(400);
+    CHECK(timer_on[0], "a holder keeps it on past the off-delay of the hold before");
+    drm_crtc_vblank_put(&crtc[0]);
     enable_rc = -EIO;
     ticks(400);
     CHECK(!timer_on[0], "off again");
     CHECK(wait_vblank(&w, _DRM_VBLANK_RELATIVE, 1, 0) == -EIO && crtc[0].vblank.refs == 0,
           "the driver's refusal to turn it on, with no hold kept");
     enable_rc = 0;
+}
+
+/** With `vblank_disable_immediate` the first vblank that comes with no
+ * holder turns the interrupt off; one whose event lets the last hold go
+ * leaves it on for the next, so that a program that asks for an event at
+ * each frame turns it on once. */
+static void row_immediate(void)
+{
+    union drm_wait_vblank w;
+    int i, base = nsent, starts = timer_starts[0], stops = timer_stops[0];
+
+    dev.vblank_disable_immediate = 1;
+    for (i = 0; i < 4; i++) {
+        CHECK(wait_vblank(&w, _DRM_VBLANK_RELATIVE | _DRM_VBLANK_EVENT, 1, 0) == 0,
+              "immediate: an event of the next vblank asked for");
+        tick();
+        CHECK(nsent == base + i + 1 && crtc[0].vblank.refs == 0 && timer_on[0],
+              "immediate: the vblank that sends it lets the last hold go and stays on");
+    }
+    CHECK(timer_starts[0] == starts + 1 && timer_stops[0] == stops,
+          "immediate: an event at each frame turns the interrupt on once");
+    tick();
+    CHECK(!timer_on[0] && timer_stops[0] == stops + 1,
+          "immediate: the next vblank, which nobody holds, turns it off");
+    CHECK(drm_crtc_vblank_get(&crtc[0]) == 0 && timer_on[0], "immediate: a hold turns it on");
+    ticks(3);
+    CHECK(timer_on[0], "immediate: and keeps it on");
+    drm_crtc_vblank_put(&crtc[0]);
+    CHECK(timer_on[0], "immediate: letting go leaves it to the vblank");
+    tick();
+    CHECK(!timer_on[0] && timer_stops[0] == stops + 2, "immediate: which turns it off");
+    dev.vblank_disable_immediate = 0;
 }
 
 /** WAIT_VBLANK's forms and refusals. */
@@ -1442,6 +1479,7 @@ int main(void)
     device_init();
     row_modeset();
     row_offdelay();
+    row_immediate();
     row_wait();
     row_get_sequence();
     row_events();

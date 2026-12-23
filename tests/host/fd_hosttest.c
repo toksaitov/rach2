@@ -3,6 +3,7 @@
  * rach2/sys/fs/fd.c, and the process allocation of rach2/sys/proc/process.c
  * that makes a table, with the boot's numbering that leaves pid 1 to init.
  *
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/vfs_name_none.c
  * host-deps: rach2/sys/fs/fd.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c
@@ -33,6 +34,7 @@
 struct process;
 static void setup_process_stack(struct process *proc, void (*entry_point)(void));
 static struct process *kthread_create(const char *name, void (*entry)(void));
+static struct process *kthread_create_data(const char *name, void (*entry)(void), void *data);
 #include "fs/vfs.h"
 #include "io/inotify.h"
 #include "compat/waketime_none.h"
@@ -276,6 +278,19 @@ uint32_t sched_lock_take(void)
 void sched_lock_give(uint32_t flags)
 {
     (void)flags;
+}
+
+/** No process of the rows sleeps, so no timer asks for a tick's time. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    (void)tick;
+    return 0;
+}
+
+/** The same: no timer is started. */
+int timer_wakes_between(void)
+{
+    return 1;
 }
 
 /** A timed wake makes a due blocked process ready, as `sched_wake_due`. */
@@ -1958,10 +1973,4 @@ int main(void)
                "shared closes, chunks, allocation errors and open descriptions\n");
     }
     return fails != 0;
-}
-
-/** Nothing: descriptor rows do not model the timer's hardware arming. */
-void timer_wake_tick(uint64_t tick)
-{
-    (void)tick;
 }

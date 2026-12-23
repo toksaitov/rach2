@@ -755,10 +755,10 @@ static int mq_signal_pending(void)
  * deadline, -EINTR for a signal, also one pending at the deadline, as
  * Linux's wq_sleep tests signal_pending before the timeout (ipc/mqueue.c).
  * A step of the real-time clock, a setting or a leap second, wakes the
- * sleep at the next tick (`rt_steps`), which counts the deadline's tick
- * again from the clock as it then is and sleeps on while the time is still
- * to come, as Linux's wq_sleep waits on an hrtimer of CLOCK_REALTIME that
- * clock_was_set moves (ipc/mqueue.c:728-729, kernel/time/hrtimer.c:
+ * sleep (`rt_steps`), which counts the deadline's tick again from the clock
+ * as it then is and sleeps on while the time is still to come, as Linux's
+ * wq_sleep waits on an hrtimer of CLOCK_REALTIME that clock_was_set
+ * moves (ipc/mqueue.c:728-729, kernel/time/hrtimer.c:
  * 951-987); so does the deadline's tick when the clock, read within the
  * tick, has not reached the time by it, since Linux's hrtimer never expires
  * before its clock reaches its time. The sleep ends with -ETIMEDOUT when
@@ -766,7 +766,7 @@ static int mq_signal_pending(void)
  * ticks, as that hrtimer ends it, and not at the tick; once it has
  * (`mq_fired`), a later step does not count the time again. The expiry is
  * judged by the record the end of the timed wait reads under the run
- * queues' lock (`proc_wait_set`), since a pass on another processor may
+ * queues' lock (`proc_wait_set`), since its timer on another processor may
  * hold that lock between its test of the time and its record of the expiry
  * while a step of the clock lets the thread leave its wait, as Linux's
  * schedule_hrtimeout_range_clock cancels its hrtimer, waiting out a running

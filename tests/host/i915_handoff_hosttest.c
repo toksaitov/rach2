@@ -2407,7 +2407,7 @@ static uint32_t lit_fb;                   /* and its framebuffer */
  * A full mode set of the panel by a master's SETCRTC of its own
  * framebuffer on object `k`: the panel powered no sooner than its power
  * cycle after the reset, the link trained, the pipe, the plane and the
- * backlight on, and ten frames counted.
+ * backlight on, and ten frames counted while a hold keeps the vblanks on.
  */
 static void row_mode_set(int k)
 {
@@ -2416,7 +2416,7 @@ static void row_mode_set(int k)
     uint64_t count;
     uint32_t fb;
     int32_t err;
-    int i;
+    int i, held;
 
     master_open();
     if (!i915 || !fa_dev) {
@@ -2433,8 +2433,12 @@ static void row_mode_set(int k)
     if (err != 0) {
         printf("i915-handoff-test: mode set: SETCRTC: error %d\n", (int)err);
     }
+    held = err == 0 && drm_crtc_vblank_get(&i915->display.crtc[0].base) == 0;
     for (i = 0; i < 10; i++) {
         frame();
+    }
+    if (held) {
+        drm_crtc_vblank_put(&i915->display.crtc[0].base);
     }
     CHECK(
         err == 0 && display_lit() && !i915_model_power(&model)->on &&

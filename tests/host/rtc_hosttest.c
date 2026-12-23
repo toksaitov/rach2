@@ -272,6 +272,10 @@ void vclock_set_wall(int64_t sec, int32_t nsec)
 void timerfd_clock_was_set(void)
 {}
 
+/** No thread here sleeps on real time. */
+void proc_clock_look(void)
+{}
+
 /** The command line here is empty. */
 int kcmdline_has(const char *flag)
 {
