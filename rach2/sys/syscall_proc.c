@@ -8385,7 +8385,7 @@ long sys_getresgid(isr_params_t *params)
  * keeps them, so that getgroups gives them back in order. -EINVAL for a
  * longer list, -1 or an ID the user namespace does not map, -EPERM for a caller
  * without CAP_SETGID there (`id_capable`) or one whose namespace denies
- * setgroups (`ns_setgroups_denied`), -EFAULT, or -ENOMEM.
+ * setgroups or has no group map yet (`ns_may_setgroups`), -EFAULT, or -ENOMEM.
  */
 long sys_setgroups(isr_params_t *params)
 {
@@ -8398,7 +8398,7 @@ long sys_setgroups(isr_params_t *params)
     if (size > NGROUPS_MAX) {
         return -EINVAL; /* sized before privilege, the order Linux reports */
     }
-    if (!id_capable(CAP_SETGID) || ns_setgroups_denied(current_proc)) {
+    if (!id_capable(CAP_SETGID) || !ns_may_setgroups(proc_userns(current_proc))) {
         return -EPERM;
     }
     list = proc_groups_alloc(size);

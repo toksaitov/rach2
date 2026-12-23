@@ -317,13 +317,17 @@ int ns_map_text(const struct userns *ns, int which, const process_t *reader, cha
  * when it was not denied, before the group map is written, from a writer
  * privileged in `ns`. The first namespace's files are not written. The length,
  * or -EPERM, -ENOMEM, or -EINVAL, for more than NS_EXTENTS lines among others.
+ * It may sleep.
  */
 int32_t ns_map_write(struct userns *ns, int which, const char *text, uint32_t len,
                      const process_t *writer);
 
-/** Whether setgroups(2) is denied to `p`, in its user namespace or an
- * ancestor. */
-int ns_setgroups_denied(const process_t *p);
+/** Whether setgroups(2) is allowed in `ns`, the running thread's namespace, as
+ * Linux's userns_may_setgroups: once the group map is written, unless `ns` or
+ * an ancestor denies it. Before the map is written nobody has said which
+ * groups may be let go, and a user who could drop one there would pass a file
+ * whose mode shuts that group out. It may sleep. */
+int ns_may_setgroups(const struct userns *ns);
 
 /** The same for the current process's user namespace: what it sees of a
  * kernel id, and the kernel id of what it names, -1 for none. The first two

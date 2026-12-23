@@ -9,6 +9,7 @@
  * host-deps: tests/host/compat/tasklist_none.c
  * host-deps: rach2/sys/proc/cred.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/bkl_none.c
+ * host-deps: tests/host/compat/mutex_none.c
  *
  * The test includes both sources whole. Its mount table holds the boot's
  * permanent mounts and the records the rows make, and its unmount lets a
