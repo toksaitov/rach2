@@ -8096,7 +8096,7 @@ long sys_close_range(isr_params_t *params)
         fd_entry_t *e = fd_get(current_proc->fds, (int)fd);
 
         if (e && (flags & CLOSE_RANGE_CLOEXEC)) {
-            e->flags |= FD_FLAG_CLOEXEC;
+            fd_set_flags(current_proc->fds, e, 0, FD_FLAG_CLOEXEC);
         } else if (e) {
             (void)close_fd((int)fd);
         }
