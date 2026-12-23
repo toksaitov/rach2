@@ -117,7 +117,7 @@ Linux counts its flush as a write of no sectors too.
 
 * So the fear above, that the removals would go with the next `fdatasync` and Steam would wait for them there, has not come true: a sync writes each directory's block once for all its removals.
 * **A power cut can bring a removed file or an empty directory back,** whole, for up to 35 s, until any program syncs. On Linux's ext4 it can for some 5 s. Nothing else changes beside today.
-* **Checked, once each:** 16 cases of `ext2cut`, 95,000 cuts, all right but for `packs`, at least 24 of 3,680, as without the branch. 20 cuts of `gitlike.c`, all whole. The host tests `ext2`, `bcache` and `ext2_reserve`. The lock checker's kernel under `names-mix`, `locks` and `runtime`. The case `again` ran without its mount after every cut.
+* **Checked, once each:** 16 cases of `ext2cut` pass, 99,720 cuts. `packs` fails, at least 24 of 3,680, as without the branch. 20 cuts of `gitlike.c`, all whole. The host tests `ext2`, `bcache` and `ext2_reserve`. The lock checker's kernel under `names-mix`, `locks` and `runtime`. The case `again` ran without its mount after every cut.
 * **Not checked:** the LENOVO, and i686 beyond the link.
 
 ## 2. An `fdatasync` writes the whole device after any file was closed unsynced
