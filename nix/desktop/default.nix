@@ -189,10 +189,11 @@ let
   # protection from the OOM killer, and sends relative motion for an absolute
   # pointer, the remote desktop's and a tablet's, which a program that locks
   # the pointer reads, on a wlroots that brings back an output without a
-  # fixed mode and shows an X11 window whose picture came before its pairing,
-  # and starts its programs without a copy of its memory map; the patches say
-  # why. It takes the place of NixOS's everywhere, the remote desktop's and
-  # the login window's too. wlroots 0.20.3 has the change for the output.
+  # fixed mode, shows an X11 window whose picture came before its pairing and
+  # leaves no X11 event in xcb's queue, and starts its programs without a copy
+  # of its memory map; the patches say why. It takes the place of NixOS's
+  # everywhere, the remote desktop's and the login window's too. wlroots
+  # 0.20.3 has the change for the output.
   # xfce4-session, which also takes NixOS's place everywhere, gives the
   # programs it starts no protection either.
   labwcPatched = final: prev: {
@@ -201,6 +202,7 @@ let
         patches = (old.patches or [ ]) ++ [
           ./wlroots-mode-clients.patch
           ./wlroots-first-buffer.patch
+          ./wlroots-queued-events.patch
         ];
       });
     }).overrideAttrs (old: {

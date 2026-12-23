@@ -1,0 +1,26 @@
+Rach2's change to wlroots 0.20.2: the X11 events that libxcb has already read
+from the socket are handled in the same round of the event loop.
+
+libxcb reads the socket also while it writes a request or waits for a reply,
+and keeps the events that it meets in a queue of its own, after which the
+socket is no longer readable. wlroots has the event loop check for them at the
+end of each round, by a call of the handler with an empty mask, and the
+handler read events only for WL_EVENT_READABLE. Such an event stayed in the
+queue until the X server sent another. When it was a window's request to be
+mapped and its client then waited, as one that connects while Xwayland starts
+may, the window stayed off the screen.
+---
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -2095,8 +2095,10 @@
+ 		return 0;
+ 	}
+ 
++	// The check at the end of a round comes with an empty mask, for the
++	// events that xcb read into its queue while it wrote or awaited a reply
+ 	int count = 0;
+-	if (mask & WL_EVENT_READABLE) {
++	if (mask == 0 || (mask & WL_EVENT_READABLE)) {
+ 		count = read_x11_events(xwm);
+ 		if (count) {
+ 			xwm_schedule_flush(xwm);
