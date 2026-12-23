@@ -4,13 +4,14 @@
  * small file each, made and removed, or many files each written behind a lock
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, put in
- * their places as Steam puts an update's, cut and made longer, or saved by a
- * rename over them, also beside a large copy that shares their inode table
- * block; or, with cut.load=ops,
- * the operations of ops.c by several processes, or its loads of truncates
- * beside new directories and of renames in one directory block; or, with
- * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
- * its fill.
+ * their places as Steam puts an update's, also over older ones in directories
+ * up to six deep, cut and made longer, or saved by a rename over them, also
+ * beside a large copy that shares their inode table block; or, with
+ * cut.load=ops, the operations of ops.c by several processes, or its loads of
+ * truncates beside new directories and of renames in one directory block; or,
+ * with `cut.check`, the mount of a volume a cut left, which the kernel checks,
+ * and its fill. With `cut.inside` the volume of a load is the file root.img of
+ * the disk's volume, behind a loop device, as the installed root is.
  */
 
 #define _GNU_SOURCE
@@ -33,9 +34,10 @@
 
 #include "cut.h"
 
-#define FILE_BYTES 2500
-#define GROUP      250 /* the directories to a directory, without `cut.group=` */
-#define PLACES     40  /* the directories `places` moves into, which replay.py has too */
+#define FILE_BYTES  2500
+#define GROUP       250 /* the directories to a directory, without `cut.group=` */
+#define PLACES      40  /* the directories `places` moves into, which replay.py has too */
+#define UPDATE_DEEP 6   /* the depths of `update`'s directories, which replay.py has too */
 
 /* The sizes of `tails` and `large`, which replay.py has too: the block a file
  * fills, what a cut leaves of it, how long it is made after, and the size from
@@ -772,6 +774,79 @@ static void places(long n)
     say("ext2cut: placed\n");
 }
 
+/** The path of file `i` of `update`, in the directory of its depth, with
+ * `suffix` after it. */
+static void update_path(char *buf, size_t size, long i, const char *suffix)
+{
+    char dir[2 * UPDATE_DEEP + 1] = "";
+    long k;
+
+    for (k = 0; k <= i % UPDATE_DEEP; k++)
+        memcpy(dir + 2 * k, "/d", 3);
+    snprintf(buf, size, VOLUME "/up%s/%ld%s", dir, i, suffix);
+}
+
+/** Remove the older file `i` of `update`, moved to its name with `.old`. */
+static void update_drop(long i)
+{
+    char old[64];
+
+    update_path(old, sizeof(old), i, ".old");
+    change(old);
+    require(unlink(old) == 0, old);
+}
+
+/**
+ * Update `n` files as Steam does, in directories one to UPDATE_DEEP deep, all
+ * made and synced before: each file is renamed to its name with `.old` beside
+ * it, the new one moved to its name from the directory fresh, and in the end
+ * each old one is removed; of every eight, one is removed while the moves go
+ * on. There is no sync from the first rename to the last removal. The console
+ * names each synced file, and each move and removal before it begins, which
+ * waits for the host's answer: an old file must be under one of its two names
+ * until its removal begins, and a new one under one of its two at every cut.
+ */
+static void update(long n)
+{
+    char path[64], other[64];
+    long i;
+
+    require(mkdir(VOLUME "/up", 0755) == 0 && mkdir(VOLUME "/fresh", 0755) == 0, "mkdir");
+    for (i = 0; i < UPDATE_DEEP; i++) {
+        update_path(path, sizeof(path), i, "");
+        *strrchr(path, '/') = '\0';
+        require(mkdir(path, 0755) == 0, path);
+    }
+    for (i = 0; i < n; i++) {
+        update_path(path, sizeof(path), i, "");
+        put(path, 'v', 0, i, 0);
+        snprintf(path, sizeof(path), VOLUME "/fresh/%ld", i);
+        put(path, 'v', 1, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        update_path(path, sizeof(path), i, "");
+        note_synced(path);
+        snprintf(path, sizeof(path), VOLUME "/fresh/%ld", i);
+        note_synced(path);
+    }
+    for (i = 0; i < n; i++) {
+        update_path(path, sizeof(path), i, "");
+        update_path(other, sizeof(other), i, ".old");
+        move(path, other);
+        require(rename(path, other) == 0, other);
+        snprintf(other, sizeof(other), VOLUME "/fresh/%ld", i);
+        move(other, path);
+        require(rename(other, path) == 0, path);
+        if (i % 8 == 7)
+            update_drop(i - 3);
+    }
+    for (i = 0; i < n; i++)
+        if (i % 8 != 4 || i + 3 >= n)
+            update_drop(i);
+    say("ext2cut: updated\n");
+}
+
 /**
  * Write `n` files and sync them, then save each SAVE_ROUNDS times as an
  * editor does: the next generation written to the file's name with `.new`
@@ -1012,6 +1087,7 @@ static void large(void)
  * Run on the mounted volume the load of files that the kernel's arguments
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
+ * `cut.update=` it is `update` of that many files; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
  * `copies` with that many saves beside the copy; else `n` directories a
@@ -1023,7 +1099,7 @@ static void large(void)
  */
 static void file_load(long n, long rounds, long every, long per)
 {
-    long moved = opt("cut.moves=", 0) + opt("cut.places=", 0);
+    long moved = opt("cut.moves=", 0) + opt("cut.places=", 0) + opt("cut.update=", 0);
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
     long copied = opt("cut.copy=", 0);
@@ -1043,6 +1119,8 @@ static void file_load(long n, long rounds, long every, long per)
         moves(moved);
     if (opt("cut.places=", 0) > 0)
         places(moved);
+    if (opt("cut.update=", 0) > 0)
+        update(moved);
     if (sized > 0) {
         require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
         tails(sized);
@@ -1062,8 +1140,30 @@ static void file_load(long n, long rounds, long every, long per)
         require(kill(mix, SIGKILL) == 0 && waitpid(mix, NULL, 0) == mix, "end the loop");
 }
 
+/** Write `line` to the control file of the loop devices, whole. */
+static void loop_control(const char *line)
+{
+    int fd = open("/dev/loop-control", O_WRONLY);
+
+    require(fd >= 0 && write(fd, line, strlen(line)) == (ssize_t)strlen(line) && close(fd) == 0,
+            line);
+}
+
+/** The device of the load's volume: the first disk, or with `cut.inside`
+ * the first loop device, attached to the file root.img of the volume on that
+ * disk, which is mounted at DISK. */
+static const char *volume_device(void)
+{
+    if (strstr(cmdline, "cut.inside") == NULL)
+        return "/dev/disk0";
+    require(mkdir(DISK, 0755) == 0 && mount("/dev/disk0", DISK, "ext2", 0, NULL) == 0,
+            "mount the disk's volume");
+    loop_control("attach 0 " DISK "/root.img");
+    return "/dev/loop0";
+}
+
 /**
- * Mount the volume, the whole of the first disk, run the load that the
+ * Mount the volume (`volume_device`), run the load that the
  * kernel's arguments name, then unmount the volume and power off. With
  * cut.load=ops, cut.load=truncs or cut.load=renames it is one of ops.c's,
  * else a load of files (`file_load`) of
@@ -1098,7 +1198,7 @@ int main(void)
     }
     /* A trap's failed read stops the mount, which `errors=remount-ro` asks. */
     require(mkdir(VOLUME, 0755) == 0 &&
-                mount("/dev/disk0", VOLUME, "ext2", 0,
+                mount(volume_device(), VOLUME, "ext2", 0,
                       strstr(cmdline, "cut.trap") != NULL ? "errors=remount-ro" : NULL) == 0,
             "mount the volume");
     if (strstr(cmdline, "cut.load=ops") != NULL)
@@ -1112,6 +1212,10 @@ int main(void)
     sync();
     say("ext2cut: done\n");
     require(umount(VOLUME) == 0, "unmount the volume");
+    if (strstr(cmdline, "cut.inside") != NULL) {
+        loop_control("detach 0");
+        require(umount(DISK) == 0, "unmount the disk's volume");
+    }
     say("ext2cut: unmounted\n");
     reboot(RB_POWER_OFF);
     require(0, "power off");

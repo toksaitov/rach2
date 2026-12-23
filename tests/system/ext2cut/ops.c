@@ -33,17 +33,19 @@
 
 /* A file's bytes are records of RECORD bytes, each naming the file, the
  * generation of its write and its own offset, as replay.py reads them. */
-#define RECORD   32
+#define RECORD    32
 /* A file's bytes lie below FLAT, or in the chunks of SLOT. */
-#define FLAT     65536
-#define NSLOT    3
-#define MAXOBJ   96
-#define MAXHELD  3
-#define MAXFILL  2048
-#define MAXSHARE 8
-#define NAREA    3
-/* The most directories of ours from an area down to a file. */
-#define MAXDEPTH 3
+#define FLAT      65536
+#define NSLOT     3
+#define MAXOBJ    96
+#define MAXHELD   3
+#define MAXFILL   2048
+#define MAXSHARE  8
+#define NAREA     3
+/* The most directories of ours from an area down to a file, without
+ * `cut.deep=`, and the most that one may ask for. */
+#define MAXDEPTH  3
+#define DEEPDEPTH 6
 
 /* The first chunk behind the single, the double and the triple indirect
  * block, with blocks of 4 KiB. */
@@ -67,7 +69,7 @@ static int held[MAXHELD] = {-1, -1, -1};
 static unsigned long long rng;
 static unsigned next_id = 1;
 static char who;
-static long procs, me, nfill[2], nshare;
+static long procs, me, nfill[2], nshare, deepest = MAXDEPTH;
 static unsigned char filled[2][MAXFILL];
 static unsigned char unshared[MAXSHARE];
 
@@ -351,14 +353,14 @@ static int height(int k)
 
 /** A parent for directory `k`, or for a new one when `k` is -1: an area,
  * or now and then a directory of ours that `k` does not hold and under which
- * the tree stays within MAXDEPTH. */
+ * the tree stays within `deepest`. */
 static int dir_place(int k)
 {
     int d = pick(2) ? any('d', NULL) : -1;
 
     if (d >= 0 && k >= 0 && below(d, k))
         d = -1;
-    if (d >= 0 && depth(d) + (k >= 0 ? height(k) : 1) > MAXDEPTH)
+    if (d >= 0 && depth(d) + (k >= 0 ? height(k) : 1) > deepest)
         d = -1;
     return d >= 0 ? d : -1 - (int)pick(NAREA);
 }
@@ -711,7 +713,7 @@ static void op_rename_over_dir(void)
     struct obj was;
     int e = any('d', empty), m = any('d', NULL);
 
-    if (e < 0 || m < 0 || e == m || below(e, m) || depth(e) - 1 + height(m) > MAXDEPTH)
+    if (e < 0 || m < 0 || e == m || below(e, m) || depth(e) - 1 + height(m) > deepest)
         return;
     path(m, p, sizeof(p));
     path(e, q, sizeof(q));
@@ -747,16 +749,17 @@ static void sync_file(int k)
     note(k);
 }
 
-/** Make one or two new directories, the second in the first, and with no
- * sync between move a synced file into the last: by rename, by a link and
- * the removal of the old name, or by a link and a new file renamed over the
- * old name; or rename a directory of ours there. A stop must leave the file
- * a path, which the medium may lack for every new directory on it. */
+/** Make one or two new directories, or up to one fewer than `cut.deep=`, each
+ * in the one before, and with no sync between move a synced file into the
+ * last: by rename, by a link and the removal of the old name, or by a link and
+ * a new file renamed over the old name; or rename a directory of ours there. A
+ * stop must leave the file a path, which the medium may lack for every new
+ * directory on it. */
 static void op_movenew(void)
 {
     char p[192], q[192];
     struct obj was;
-    int way = (int)pick(4), n = 1 + (int)pick(2), top, k, i, j, last = -1;
+    int way = (int)pick(4), n = 1 + (int)pick(deepest - 1), top, k, i, j, last = -1;
 
     k = way == 3 ? any('d', NULL) : any('f', is_synced);
     if (k < 0 && way != 3) {
@@ -767,14 +770,14 @@ static void op_movenew(void)
     if (k < 0)
         return;
     if (way == 3) {
-        if (height(k) + n > MAXDEPTH)
-            n = MAXDEPTH - height(k);
+        if (height(k) + n > deepest)
+            n = (int)deepest - height(k);
         if (n < 1)
             return;
         top = -1 - (int)pick(NAREA);
     } else {
         top = place();
-        if (top >= 0 && depth(top) + n > MAXDEPTH)
+        if (top >= 0 && depth(top) + n > deepest)
             top = -1 - (int)pick(NAREA);
     }
     for (i = 0; i < n; i++) {
@@ -2001,30 +2004,13 @@ void renames_load(void)
     say("ext2cut: renames done\n");
 }
 
-/**
- * The load of cut.load=ops: `cut.procs=` processes of `cut.ops=` operations
- * each, drawn from `cut.seed=`, on two shared directories, /v/s0 and /v/s1,
- * filled first with `cut.fill0=` and `cut.fill1=` names of one file so that
- * each spans blocks, and one directory each. `cut.leave=` KiB leaves the
- * volume nearly full; `cut.hog=` MiB of memory taken and given back without
- * end, and `cut.flusher`, which has the flusher write back every 50 ms,
- * make the cache write by itself. `cut.only=` narrows the operations to
- * those it names. `cut.coda` ends the load with `coda`.
- */
-void ops_load(void)
+/** Make the directories the processes work in, one of each and the two they
+ * share, with the names of /fill that `nfill` asks for in those two. */
+static void areas_make(void)
 {
-    long seed = opt("cut.seed=", 6315), n = opt("cut.ops=", 300), hogmib = opt("cut.hog=", 0);
-    long leave = opt("cut.leave=", -1), p, a, i;
-    pid_t hogger = -1, pid;
     char q[64];
-    int status;
+    long p, a, i;
 
-    procs = opt("cut.procs=", 4);
-    nfill[0] = opt("cut.fill0=", 0);
-    nfill[1] = opt("cut.fill1=", 0);
-    require(procs > 0 && procs <= 8 && n > 0 && nfill[0] <= MAXFILL && nfill[1] <= MAXFILL,
-            "the load's arguments");
-    say("ext2cut: seed %ld, %ld processes of %ld operations\n", seed, procs, n);
     require(mkdir(VOLUME "/s0", 0755) == 0 && mkdir(VOLUME "/s1", 0755) == 0, "mkdir");
     for (p = 0; p < procs; p++) {
         snprintf(q, sizeof(q), VOLUME "/p%ld", p);
@@ -2040,6 +2026,35 @@ void ops_load(void)
             snprintf(q, sizeof(q), VOLUME "/s%ld/fill.%04ld", a, i);
             require(link(VOLUME "/fill", q) == 0, q);
         }
+}
+
+/**
+ * The load of cut.load=ops: `cut.procs=` processes of `cut.ops=` operations
+ * each, drawn from `cut.seed=`, on two shared directories, /v/s0 and /v/s1,
+ * filled first with `cut.fill0=` and `cut.fill1=` names of one file so that
+ * each spans blocks, and one directory each. `cut.leave=` KiB leaves the
+ * volume nearly full; `cut.hog=` MiB of memory taken and given back without
+ * end, and `cut.flusher`, which has the flusher write back every 50 ms,
+ * make the cache write by itself. `cut.only=` narrows the operations to
+ * those it names, and `cut.deep=` lets directories nest deeper than MAXDEPTH.
+ * `cut.coda` ends the load with `coda`.
+ */
+void ops_load(void)
+{
+    long seed = opt("cut.seed=", 6315), n = opt("cut.ops=", 300), hogmib = opt("cut.hog=", 0);
+    long leave = opt("cut.leave=", -1), p;
+    pid_t hogger = -1, pid;
+    int status;
+
+    procs = opt("cut.procs=", 4);
+    nfill[0] = opt("cut.fill0=", 0);
+    nfill[1] = opt("cut.fill1=", 0);
+    deepest = opt("cut.deep=", MAXDEPTH);
+    require(procs > 0 && procs <= 8 && n > 0 && nfill[0] <= MAXFILL && nfill[1] <= MAXFILL &&
+                deepest >= MAXDEPTH && deepest <= DEEPDEPTH,
+            "the load's arguments");
+    say("ext2cut: seed %ld, %ld processes of %ld operations\n", seed, procs, n);
+    areas_make();
     nshare = count_shared();
     if (leave >= 0)
         ballast(leave);
