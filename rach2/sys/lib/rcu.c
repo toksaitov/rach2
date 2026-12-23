@@ -132,14 +132,17 @@ static void list_join(struct rcu_head **head, struct rcu_head **tail, struct rcu
 }
 
 #ifndef RACH2_HOSTTEST
-static void gp_kick(void);
+static void gp_kick(int hurry);
 #else
 /** The host tests run the grace periods themselves. */
-static void gp_kick(void)
-{}
+static void gp_kick(int hurry)
+{
+    (void)hurry;
+}
 #endif
 
-void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
+/** Queue `head` on the running processor with `func` to call. */
+static void callback_queue(struct rcu_head *head, void (*func)(struct rcu_head *head))
 {
     struct rcu_cpu *c = &rcu_cpus[arch_cpu_id()];
     uint32_t flags;
@@ -147,10 +150,21 @@ void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
     head->func = func;
     head->next = NULL;
     flags = spin_lock_irqsave(&c->lock);
-    pending_add(1);
     list_join(&c->next, &c->next_last, head, head);
+    pending_add(1); /* a full barrier between the list and `gp_kick`'s look */
     spin_unlock_irqrestore(&c->lock, flags);
-    gp_kick();
+}
+
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    callback_queue(head, func);
+    gp_kick(0);
+}
+
+void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    callback_queue(head, func);
+    gp_kick(1);
 }
 
 /**
@@ -254,11 +268,29 @@ void rcu_gp_finish(void)
 static process_t *gp_thread;
 static wait_queue_t gp_wait;
 
-/** Wake the grace-period thread for a callback; a wake it does not need
- * costs it one look. */
-static void gp_kick(void)
+/* 1 while the thread sleeps, or is about to, with no callback queued: the
+ * first `call_rcu` then takes it back to 0 and wakes the thread. */
+static volatile unsigned int gp_asleep;
+
+/* Set by `call_rcu_hurry`, for the thread to begin its next grace period
+ * without waiting for the tick. */
+static volatile unsigned int gp_hurry;
+
+/** Wake the grace-period thread for a callback just queued: always with
+ * `hurry`, and otherwise for the first one after it went to sleep. It finds
+ * every later one itself, since it looks at the lists again before it sleeps.
+ * The thread stores `gp_asleep` and the caller its callback, each with a full
+ * barrier before it looks at the other's, so that one of the two sees the
+ * other's. */
+static void gp_kick(int hurry)
 {
-    if (gp_thread) {
+    if (!gp_thread) {
+        return;
+    }
+    if (hurry) {
+        (void)arch_atomic_xchg(&gp_hurry, 1);
+    }
+    if (hurry || (gp_asleep && arch_atomic_xchg(&gp_asleep, 0))) {
         wq_wake(&gp_wait, 0);
     }
 }
@@ -285,28 +317,55 @@ static int gp_tick_due(void *arg)
     return tick_count() >= *(const uint64_t *)arg;
 }
 
+/** Whether the tick `*arg` has come or a callback does not wait for it. */
+static int gp_begin_due(void *arg)
+{
+    return gp_hurry || gp_tick_due(arg);
+}
+
+/** Sleep until the next tick, or until `due` says otherwise, `gp_tick_due` or
+ * `gp_begin_due`. */
+static void gp_sleep_tick(wq_cond_fn due)
+{
+    uint64_t next;
+    uint32_t flags = kirq_save();
+
+    next = tick_count() + 1u;
+    current_proc->wakeup_tick = next;
+    kirq_restore(flags);
+    (void)wq_wait_event_idle(&gp_wait, due, &next);
+    current_proc->wakeup_tick = 0;
+}
+
 /**
  * The grace-period thread, Linux's `rcu_gp_kthread`
  * (kernel/rcu/tree.c:2229): sleep until a callback is queued, begin a grace
- * period, look at each tick whether it has ended, and run its callbacks. It
+ * period at the next tick, look at each tick whether it has ended, and run its
+ * callbacks. The wait for the tick gathers the callbacks of a program that
+ * makes and removes files, one or two a call, which would otherwise wake the
+ * thread for each, as Linux's `call_rcu` leaves the start of a grace period to
+ * the tick (`rcu_sched_clock_irq`, kernel/rcu/tree.c:2654); a callback of
+ * `call_rcu_hurry` ends the wait. The thread
  * gives up the big lock it starts with, since no step needs it. Its own
  * sleeps are its processor's quiescent states, and so is the point just
  * after it begins a grace period: the thread is in no read section, and no
  * other thread can be in one on its processor, since none is switched out
  * inside one. With one processor online, or the others idle, the grace
  * period then ends at once, as Linux's `rcu_blocking_is_gp` takes the
- * caller's own context for the grace period on one processor, and does not
- * wait for a tick while the callbacks' memory waits with it.
+ * caller's own context for the grace period on one processor.
  */
 static void gp_main(void)
 {
-    uint64_t due;
     uint32_t flags;
 
     bkl_exit();
     arch_irq_enable();
     for (;;) {
+        (void)arch_atomic_xchg(&gp_asleep, 1);
         (void)wq_wait_event_idle(&gp_wait, gp_wanted, NULL);
+        gp_asleep = 0;
+        gp_sleep_tick(gp_begin_due);
+        (void)arch_atomic_xchg(&gp_hurry, 0);
         if (!rcu_gp_begin()) {
             continue;
         }
@@ -314,12 +373,7 @@ static void gp_main(void)
         rcu_qs();
         kirq_restore(flags);
         while (!rcu_gp_ended()) {
-            flags = kirq_save();
-            due = tick_count() + 1u;
-            current_proc->wakeup_tick = due;
-            kirq_restore(flags);
-            (void)wq_wait_event_idle(&gp_wait, gp_tick_due, &due);
-            current_proc->wakeup_tick = 0;
+            gp_sleep_tick(gp_tick_due);
         }
         rcu_gp_finish();
     }
@@ -360,7 +414,7 @@ void synchronize_rcu(void)
     }
     k_memset(&s, 0, sizeof(s));
     wait_queue_init(&s.wq);
-    call_rcu(&s.head, sync_done);
+    call_rcu_hurry(&s.head, sync_done);
     (void)wq_wait_event_nointr(&s.wq, sync_ended, &s);
 }
 
