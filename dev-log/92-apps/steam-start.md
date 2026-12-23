@@ -213,6 +213,58 @@ Group the sampled stacks for `unlink`, `rmdir` and `unlinkat` by the innermost g
 
 Around one third of the 0.207 ms was sampled at the end of `vfs_name_unlink`, which used to examine the whole list of open-file names in `name.c` for each removal. The start-speed profile had only two samples in that stack. More than a third was sampled in the block-request path. This is work to submit a write and finish the request rather than the sleep while the device writes it. The largest stack was `kirq_restore`, `vblk_submit`, `block_partition_submit`, `block_request_flags`, and 0.640 s of the 2.108 s sampled over the initial trace's removals was there. Ext2's scans of the directory, lookup of the inode, change of its count and marking of its directory block were the next group. The repeated pinned Linux trace totalled 0.064 s of samples for these calls, and the isolated synced removal took 0.244 s. The VFS name change therefore deserves the earlier place it now has in start-speed. The block requests have another source in the synchronous write of every removed name and are the reason deferred removals can also save some kernel work. A real medium has a different submission path, so the QEMU split gives no exact number of CPU seconds on the Lenovo.
 
+## Thirty starts on the installation kernel
+
+The manager supplied the joined kernel for the fix-up `2026-12-23-speed`, SHA256 `848a52a68ac06e8961bcdebf0a4ce8eb1939607252c1b1c701a4500b81e893cc`. It ran on a child of the cleanly stopped second disk, with four processors, 8 GiB, free flushes and QEMU pinned to 12-21. The guest booted once, started one benchmark desktop and ran Steam 30 times from disk. Each start had a 60-second window limit. [keep-desktop.patch](steam-start/keep-desktop.patch) keeps labwc and Xwayland output outside the desktop's working directory, and leaves the processes alive for inspection if a window fails to draw. No window failed. All the Steam processes ended after each start. The first row includes the first start after boot.
+
+| Start | Drawn seconds | Host load |
+| --- | ---: | --- |
+| 1 | 23.776 | 37.12, 36.20, 31.88 |
+| 2 | 16.157 | 42.35, 37.61, 32.53 |
+| 3 | 17.553 | 40.11, 37.53, 32.67 |
+| 4 | 14.012 | 44.91, 38.96, 33.33 |
+| 5 | 12.085 | 39.34, 38.25, 33.27 |
+| 6 | 13.372 | 34.99, 37.30, 33.09 |
+| 7 | 13.040 | 31.77, 36.32, 32.90 |
+| 8 | 16.302 | 32.51, 36.07, 32.90 |
+| 9 | 16.701 | 32.72, 35.70, 32.90 |
+| 10 | 12.058 | 36.23, 36.25, 33.17 |
+| 11 | 14.037 | 35.55, 36.07, 33.19 |
+| 12 | 23.058 | 34.36, 35.79, 33.19 |
+| 13 | 25.190 | 32.55, 35.12, 33.07 |
+| 14 | 12.560 | 38.43, 36.23, 33.52 |
+| 15 | 14.396 | 41.32, 37.14, 33.91 |
+| 16 | 13.359 | 47.21, 38.96, 34.62 |
+| 17 | 25.191 | 48.32, 39.92, 35.05 |
+| 18 | 21.881 | 49.27, 41.24, 35.70 |
+| 19 | 16.046 | 48.60, 42.01, 36.17 |
+| 20 | 12.816 | 48.53, 42.71, 36.62 |
+| 21 | 22.256 | 45.97, 42.57, 36.74 |
+| 22 | 26.560 | 47.60, 43.44, 37.28 |
+| 23 | 16.022 | 43.23, 42.90, 37.36 |
+| 24 | 15.115 | 41.11, 42.40, 37.40 |
+| 25 | 16.827 | 41.41, 42.36, 37.55 |
+| 26 | 12.021 | 38.53, 41.64, 37.46 |
+| 27 | 17.381 | 33.96, 40.21, 37.12 |
+| 28 | 13.767 | 31.18, 38.96, 36.80 |
+| 29 | 11.730 | 29.08, 37.84, 36.49 |
+| 30 | 12.938 | 27.60, 36.65, 36.14 |
+| Median | 15.569 | |
+
+The range is 11.730 to 26.560 s and the mean is 16.607 s. The retained compositor log contains 29 reports of `Failed to get window property` and XCB DeleteProperty errors during the run; every sign-in window drew. Those messages alone do not account for the failed start on the older kernel. The guest was shut down after its records were taken.
+
+Before this series the study attempted 38 launches on 2109e501ce (15 in the first guest, five in the control child, 18 in the second guest). Of these, 37 drew the window, including the attempts whose elapsed times were withdrawn. There were five on the first start-speed child and ten on Linux, all successful. The joined trial therefore had zero missing windows in 30, and the study through that trial had one in 83. The lost window recorded in [window-failure.md](steam-start/window-failure.md) did not recur, so its cause is still open.
+
+## A memory runtime for the installed system
+
+Use logind's per-account tmpfs at `$XDG_RUNTIME_DIR`, with a private directory of mode 0700. A launcher running as the account stages the active platform and pressure-vessel, preserving hard links, and selects a variable directory on the same mount. The login creates the mount; each launch needs no privileged command. Leave out older, unused platforms. The active platform and tool took about 325 MiB on disk, against 628 MiB of pages in the trial with both platforms.
+
+The updater must see the persistent runtime below the home. Stage and verify the exact version after its update, then publish the complete cache by renaming a directory. The generated `run` takes its source beside itself and forces a copy. The supported variable-directory setting selects only scratch; establish a supported way to select the staged source at container launch before shipping this form. A new update selects a new cache, leaving old versions while in use. Serialise each fill and keep a reference from selection until the container exits, including pressure-vessel's own `.ref` locks. Two sessions of the same account share this cache. One logout must leave the other's live versions alone. Drop idle versions on the last logout even if the account's manager lingers; logind removes the mount when the account stops.
+
+On the Lenovo, 628 MiB is 3.8% of 16 GiB before metadata. The tmpfs limit does not reserve RAM. Its pages can swap under pressure, losing the gain. Check available memory, mount bytes and inodes before a fill, discard idle versions on memory pressure, and never remove a live copy. If staging fails or space is short, select the persistent runtime and Steam starts as before. An update failure retains the persistent runtime for Steam's retry.
+
+Moving scratch alone cost 267 MiB because hard links cannot cross mounts; its one start showed no gain. A read-only source with private overrides, or a supported private overlay with a tmpfs upper, could share the source bytes. The old hard-linked tree had only 7.3 MiB of private allocated data, plus metadata. Measure that smaller form, the fill, update, concurrent sessions, logout and low-memory fallback before changing `nix/apps/steam/default.nix` and its Readme.
+
 ## Removing names without waiting for the disk
 
 ### The promise after a cut
@@ -242,11 +294,11 @@ The gains below overlap. Times from a profile bound processor work that may be s
 | Change | Gain | Files and risk |
 | --- | --- | --- |
 | Use memory for the client runtime's source and temporary copies | 7.381 s at the median of five alternating pairs on the old kernel in QEMU. The Lenovo's measured ceiling from the two copy stages is 5.5 s. | `nix/apps/steam/default.nix` and the runtime's launcher. Stage the active version after the persistent update, keep it per account, and give back unused versions under pressure. Failure must fall back to the disk. The installed form needs a supported source selector as well as the variable-directory setting. |
-| Existing start-speed changes | The profile contains only two samples in `vfs_name_unlink` on start-speed against 170 in the valid old profile. The elapsed times of the old direct comparison were discarded; the joined kernel is being timed again. | `name.c`, `paging.c`, `syscall_fs.c`, `syscall_proc.c`, the TCP socket and polling code. The name, fork, memory and socket changes have their own proof. |
+| Existing start-speed changes | The profile contains only two samples in `vfs_name_unlink` on start-speed against 170 in the valid old profile. The elapsed times of the old direct comparison were discarded. The 30 joined-kernel launches drew in a median of 15.569 s. | `name.c`, `paging.c`, `syscall_fs.c`, `syscall_proc.c`, the TCP socket and polling code. The name, fork, memory and socket changes have their own proof. |
 | Batch the pending link and move blocks, already in the separate plan of #6864 | The old trace's 0.4 to 2.2 s loader unlink, less the remaining writes. The new control paid 1.43 s, or 3.78 s at a flush cost of 5 ms, before the first unlink of a multiply linked file. | `links_commit`, `ext2_moved_settle` and `bcache.c`. The same dependencies and flush order as today, a bounded set of pending blocks. Low risk relative to deferring the removals themselves. |
 | The rest of opens, stat and readlink | In the pinned profile-only pair, 2.928 s for open and close against Linux's 0.424 s (1.192 s of the Rach2 figure names a PCI config read); 0.864 against 0.220 s for stat and 0.448 against 0.260 s for readlink. The difference beyond the PCI reads is about 2.14 processor-seconds, an upper bound, with some unmatched calls. | `syscall_fs.c`, `fs/name.c`, `fs/vfs.c`, `fs/fd.c`, `procfs.c`. Count the calls by their paths first, separate the procfs and sysfs opens from disk files, then measure the remaining cached walks. Risk to lookup, lifetime and access checks. No further repair was isolated. |
 | Avoid unneeded PCI configuration reads in sysfs | The stack ending at `pci_nth` is 0.920 to 1.084 processor-seconds per profile-only start. The actual boot_vga value still needs some configuration reads. | In `procfs.c`, calculate boot_vga only when its attribute is read, and let `sysfs_pci_is_vga` test just the class. For enumeration add a PCI interface in `pci.c` and `pci.h` that reads a function's cached place and class and the list's count, without changing `pci_nth`'s existing interface. Keep dynamic reads of the command register when selecting the enabled VGA function. Risk is a bad PCI identity or stale function after hotplug. Prove that every attribute and list still agrees with the real configuration on a QEMU boot, including a device added and removed, and repeat the 500 opens and Steam's start. No such change was made here, since its caller is in the synthetic file system. |
-| Defer ext2's removals, starting with a single name of a multiply linked file | Up to 0.46 to 0.78 s of waits on the Lenovo. Some of the work submitting and finishing a block request can go too. That work took 0.071 to 0.096 ms per removal in the repeated pinned QEMU profiles. | The plan above, `ext2_dir.c`, `ext2.c`, `ext2_internal.h`, eventually the allocator and cache. Risk to durable names and the allocator. The first step holds a count; last removals and replacements need the new holds. |
+| Defer ext2's removals, starting with a single name of a multiply linked file | Up to 0.46 to 0.78 s of waits on the Lenovo. Some of the work submitting and finishing a block request can go too. That work took 0.0712 ms per removal in the pinned control profile. | The plan above, `ext2_dir.c`, `ext2.c`, `ext2_internal.h`, eventually the allocator and cache. Risk to durable names and the allocator. The first step holds a count; last removals and replacements need the new holds. |
 | Replace a file after the directory block is dirty, step 3 above | 55 flushes of the earlier Steam start at 5 ms, about 0.275 s of flush waits, plus some of the work of writing those blocks. | Same hold as last unlink, `ext2_dir.c`, `ext2.c`, `ext2_internal.h`, `bcache.c`. The cut proof includes the previous victim and the new name. |
 | Further page fault and mapping costs | The pinned profile-only Rach2 and Linux times for mapping were 0.316 and 0.188 s, and for faults 1.056 and 1.228 s. The prior fork and COW work is in the joined kernel. | `mm/paging.c`, `mm/mm.c`, `syscall_proc.c`. Measure the remaining faults by source and by number of pages before changing them. Risk of a missed invalidation or a store to the wrong frame. |
 
