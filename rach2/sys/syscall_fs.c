@@ -8384,12 +8384,18 @@ static int file_attrs_unlocked(const fd_entry_t *e)
  * does, and of a descriptor whose attributes are words of what it holds,
  * which stay as its making set them or have a lock of their own: a socket,
  * a file of /proc (`procfs_fd_stat_unlocked`) and a device
- * (`devfs_fd_stat_unlocked`). The id of the mount a file of /proc or /dev is
- * on is that of the mount its description holds (`fstat_fill`). Linux's
- * fstat reads the inode of any file under no lock (fs/stat.c, vfs_fstat).
+ * (`devfs_fd_stat_unlocked`). A pseudo-terminal's slave keeps the big lock,
+ * though its operations run without it: its node is looked up in the list of
+ * the pairs, which that lock guards (`pts_node_at`). The id of the mount a
+ * file of /proc or /dev is on is that of the mount its description holds
+ * (`fstat_fill`). Linux's fstat reads the inode of any file under no lock
+ * (fs/stat.c, vfs_fstat).
  */
 static int fstat_unlocked(const fd_entry_t *e)
 {
+    if (e->type == FD_TYPE_PTS) {
+        return 0;
+    }
     return file_attrs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
            e->type == FD_TYPE_UNIX || procfs_fd_stat_unlocked(e) || devfs_fd_stat_unlocked(e);
 }
