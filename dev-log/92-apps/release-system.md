@@ -164,6 +164,8 @@ In the UEFI guest, on 2026-12-23 and from the disk that the first install's walk
 * One trial of the system with that kernel by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, no failed unit, and back to `32cf2zjg` with both slots, the menu and the records as before.
 * The whole install by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`, once with `rach2.noncq` left on and once with it taken off. `grub.cfg` was the old one at the end, read from the disk. With the word taken off, `commit` changed its 4 lines and no other byte, and `undo` put it back.
 * `undo` from the trial and, after a second install, from the committed system, in both forms.
+* The same trial with the kernel `1d0de7a41fe6` of `later/moved-out`, 72c024d67, which adds the repair of a name that ext2 could lose. The system built there is the same path. An install with that kernel changes `NEW_KERNEL` and `COMMIT` in install.sh and nothing else.
+* A home that Code had used on `32cf2zjg`: the start of `ra9s49in` left all of its files as they were, and Code's use of it there left its font caches so. [first-start.md](first-start.md) has the times of first starts.
 
 Not checked: `nixcheck.sh`'s `apps` and the native cases, since that disk has neither Blender nor LibreOffice; power cuts with these values, since only names and digests in install.sh differ from the walked ones; and anything on the LENOVO.
 
