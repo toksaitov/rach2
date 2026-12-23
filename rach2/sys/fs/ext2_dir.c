@@ -1755,6 +1755,34 @@ void ext2_moved_old(struct ext2_mount *em, int flush)
 }
 
 /**
+ * Order the operation's later changes, the removal of the name of directory
+ * `c` first, after the removals that moves of files out of `c` left in the
+ * cache (`dir_remove_kept`), and so after the new names of those files, which
+ * these wait for: else a stop leaves a file whose old name is in a directory
+ * with no path and whose new one the medium lacks. `c` is empty and has a
+ * block dirty since such a move only while the mount lists a moved file
+ * (`em->moved`); a clean block was written after the names it waited for. The
+ * caller holds `c`'s lock. 0, or -errno.
+ */
+static int emptied_order(struct ext2_mount *em, const struct ext2_node *c)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    int moves = em->moved != 0, rc = 0;
+    uint32_t at;
+
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    for (at = 0; moves && rc == 0 && at < c->size; at += em->block_size) {
+        uint64_t off;
+
+        rc = dir_block_at(em, c, at, &off);
+        if (rc == 0 && bcache_dirtied(em->dev, off >> BCACHE_BLOCK_SHIFT) != 0) {
+            rc = order_after(em, off >> BCACHE_BLOCK_SHIFT);
+        }
+    }
+    return rc;
+}
+
+/**
  * Note in directory `d` the entry just written there for `n`, bytes
  * [off, off + len) of the volume, when the entry is the only name of a new
  * inode, kept back (DIR_BACK), in one cache block that holds one block of
@@ -3047,17 +3075,17 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
 
 /**
  * The `rmdir` of `vfs_ops`: the empty directory `name` in `dir` removed: the
- * entry, then the parent's count lowered, then the inode freed. The
- * directory's own lock is held from the check that it is empty until it is
- * marked as having no name, with a link count of 0, so that no entry is
- * added to it meanwhile (`dir_add`) and a mount on it is refused after
- * (`vfs_cover_lock`). One that a working directory or an open description
- * holds keeps its inode and its blocks until its last put, as an open file
- * does; nothing can be added to it, and a listing of it is -ENOENT, as on
- * Linux. Once the entry is gone the call has happened, and a failed store
- * of the parent or the free of the inode fails nothing (`dir_lose_parent`,
- * `child_unlinked`). The batch is drained first. The caller holds the
- * parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
+ * entry, after the new names of files moved out of it (`emptied_order`), then
+ * the parent's count lowered, then the inode freed. The directory's own lock is
+ * held from the check that it is empty until it is marked as having no name,
+ * with a link count of 0, so that no entry is added to it meanwhile (`dir_add`)
+ * and a mount on it is refused after (`vfs_cover_lock`). One that a working
+ * directory or an open description holds keeps its inode and its blocks until
+ * its last put, as an open file does; nothing can be added to it, and a listing
+ * of it is -ENOENT, as on Linux. Once the entry is gone the call has happened,
+ * and a failed store of the parent or the free of the inode fails nothing
+ * (`dir_lose_parent`, `child_unlinked`). The batch is drained first. The caller
+ * holds the parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
  */
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
 {
@@ -3088,6 +3116,7 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc == 0 && !empty) {
         rc = -ENOTEMPTY;
     }
+    rc = rc == 0 ? emptied_order(em, c) : rc;
     if (rc == 0) {
         rc = dir_remove_at(em, d, at, prev, &sc, 0);
     }
@@ -3375,7 +3404,8 @@ static int rename_dir(const struct ext2_rename_names *r, struct ext2_node *n,
         return -EMLINK;
     }
     if (victim) {
-        rc = dir_remove_at(em, nd, nat, nprev, nsc, 0);
+        rc = emptied_order(em, victim);
+        rc = rc == 0 ? dir_remove_at(em, nd, nat, nprev, nsc, 0) : rc;
         if (rc != 0) {
             return rc;
         }
