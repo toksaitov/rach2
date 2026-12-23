@@ -6,7 +6,9 @@ Usage: compare.py [-m MODE]... BEFORE[,BEFORE...] AFTER[,AFTER...]
 Each side is one directory of records or several, whose starts count together.
 For each program and each MODE, `cold` and `warm` without one, a cell gives the
 middle value of all starts of the first side and of the second, each row by
-itself; `drawn, least to most` shows how far they scatter. The rows are those
+itself. A MODE written ONE=OTHER takes ONE's starts for the first side and
+OTHER's for the second, such as `without-free=ahead-free` with one directory
+given twice. `drawn, least to most` shows how far they scatter. The rows are those
 of table.py, the kernel's causes in the order of their sum, and the longest
 hold of the big lock is the longest of all starts of a side.
 """
@@ -59,7 +61,7 @@ def main(args):
     head, cells, total = [], [], {}
     for program in table.PROGRAMS:
         for mode in modes:
-            both = [[rows_of(r) for r in starts(side, program, mode)] for side in sides]
+            both = [[rows_of(r) for r in starts(side, program, m)] for side, m in zip(sides, (mode.split("=") * 2)[:2])]
             if not all(both):
                 continue
             head.append("%s, %s, %s" % (program, mode, " and ".join(str(len(b)) for b in both)))

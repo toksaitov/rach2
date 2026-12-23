@@ -22,12 +22,13 @@
 # files, which a start removes and makes anew, removed before it, in turn.
 # `arm` has the next start of Rach2, and that one alone, carry
 # `rach2.cycleaccount`, with which the kernel counts each call's time, and
-# leaves the restart to the caller; with KERNEL, a file of this directory, that start is of KERNEL and both kernels of
-# the boot partition stay. GRUB reads it from the data partition, for which
-# linux/ holds bootpart.sh and p1runs.py of tools/lenovo/debian-ref and GRUB's
-# linux.mod, ext2.mod and fshelp.mod. `disarm` puts the menu back, and the
-# whole boot partition after a KERNEL. `clean` removes the account, its home
-# and this directory. ahead.sh gives it modes of its own, each one start of a PROGRAM.
+# leaves the restart to the caller; with KERNEL, a file of this directory,
+# that start is of KERNEL and both kernels of the boot partition stay. GRUB
+# reads it from the data partition, for which linux/ holds bootpart.sh and
+# p1runs.py of tools/lenovo/debian-ref and GRUB's linux.mod, ext2.mod and
+# fshelp.mod. `disarm` puts the menu back, and the whole boot partition after
+# a KERNEL. `clean` removes the account, its home and this directory. ahead.sh
+# gives it modes of its own, each one start of a PROGRAM.
 #
 # The records are out/PROGRAM-MODE*.json, which table.py reads. A run ends
 # before its next program when somebody is signed in. Nobody signs in to a

@@ -6,10 +6,11 @@
 # Usage: ahead.sh [-r ROUNDS] free|short [PROGRAM...]
 #
 # ahead/ holds read-ahead.c, lists.py and lists/ of nix/read-ahead. A round
-# drops the programs' files from memory and starts each PROGRAM once, or each of those below,
-# then drops it again, runs the reader on all lists as its service does, as
-# the account startbench with the idle classes and for 2 min at most, and
-# starts them again; the next round has the two ways the other way round.
+# drops the programs' files from memory and starts each PROGRAM once, or each
+# of those below, then drops them again, runs the reader on all lists as its
+# service does, as the account startbench with the idle classes and for 2 min
+# at most, and starts them again; the next round has the two ways the other
+# way round.
 # `short` first has a process take memory until 3 GiB are free, or START_FREE
 # MiB, and hold it. The records are out/PROGRAM-without-free1.json,
 # PROGRAM-ahead-free1.json and so on, and the reader's lines
