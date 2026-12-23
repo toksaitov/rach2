@@ -187,6 +187,7 @@ struct pci_place {
     uint32_t class_rev;           /* the dword of the class and the revision */
     uint32_t subsystem;           /* the subsystem's IDs, 0 for a bridge */
     uint64_t size[PCI_RESOURCES]; /* bytes each BAR and the ROM decode; 0 for none */
+    uint8_t prefetch;             /* a bit for each BAR of prefetchable memory */
 };
 
 /* The list starts in `pci_first` and moves to the heap, twice as long each
@@ -258,6 +259,7 @@ static void pci_list_size(struct pci_place *p)
     for (i = 0; i < PCI_RESOURCES; i++) {
         p->size[i] = 0;
     }
+    p->prefetch = 0;
     if (quiet) {
         cmd = pci_read_config16(p->bus, p->device, p->function, PCI_COMMAND);
         if (cmd & (PCI_CMD_IO_SPACE | PCI_CMD_MEMORY_SPACE)) {
@@ -269,6 +271,9 @@ static void pci_list_size(struct pci_place *p)
         off = (uint8_t)(PCI_BAR0 + 4 * i);
         v = pci_read_config32(p->bus, p->device, p->function, off);
         lo = pci_answered(pci_size_reg(p->bus, p->device, p->function, off, 0xFFFFFFFFu));
+        if ((v & 0x09u) == 0x08u) {
+            p->prefetch |= (uint8_t)(1u << i);
+        }
         if (v & 0x01) {
             p->size[i] = pci_decode_size(lo, 0xFFFCu);
         } else if (pci_bar_is_64bit(v) && i + 1 < bars) {
@@ -464,6 +469,8 @@ static int pci_list_count(void)
     return pci_list_len;
 }
 
+static int pci_list_find(uint8_t bus, uint8_t device, uint8_t function);
+
 /** Fill `out` from the list's entry `i`, reading its registers now. */
 static void pci_list_take(int i, pci_device_t *out)
 {
@@ -590,6 +597,18 @@ void pci_resource(uint8_t bus, uint8_t device, uint8_t function, int i, struct p
         r->flags |= PCI_IORESOURCE_SIZEALIGN;
     }
     r->end = r->start + p->size[i] - 1;
+}
+
+uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i, int *prefetch)
+{
+    int k = pci_list_find(bus, device, function);
+
+    *prefetch = 0;
+    if (k < 0 || i < 0 || i >= PCI_RESOURCES || pci_list[k].size[i] == 0) {
+        return 0;
+    }
+    *prefetch = (pci_list[k].prefetch >> i) & 1;
+    return pci_list[k].size[i];
 }
 
 bool pci_find_nth_by_id(uint16_t vendor_id, uint16_t device_id, int nth, pci_device_t *out)
