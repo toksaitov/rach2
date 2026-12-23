@@ -663,11 +663,21 @@ void vfs_ref_hold(const struct vfs_ref *r)
     node_holds++;
 }
 
+/* Run by a put that leaves the record's hold alone, as ext2's put of a
+ * removed file is then its record's to answer; or NULL. */
+static void (*model_put_hook)(const struct vfs_ref *r);
+
 /** Count the put of a node's hold. */
 void vfs_ref_put(struct vfs_ref *r)
 {
+    void (*hook)(const struct vfs_ref *r) = model_put_hook;
+
     check(node_holds > 0, "a node's hold is put once");
     node_holds--;
+    if (hook && node_holds == 1) {
+        model_put_hook = NULL;
+        hook(r);
+    }
     r->mnt = 0;
     r->node = 0;
 }
@@ -2269,6 +2279,68 @@ static void evict_rows(void)
           "the record go");
 }
 
+/* The file of `evict_in_pass_row`. */
+static struct vfs_mount *late_mount;
+static void *late_node;
+static uint64_t model_ino;
+
+/** The put of a removed file that leaves only its record's holds, as
+ * `ext2_put` makes it. */
+static void put_leaves_record(const struct vfs_ref *r)
+{
+    filemap_evict_unlinked(r->mnt, model_ino, r->node);
+}
+
+/** Another holder's last put of the file, inside a pass: the pass's hold
+ * stays, so the put is not the one that leaves the record's alone. */
+static void put_in_pass(void)
+{
+    struct vfs_ref file;
+
+    file.mnt = late_mount;
+    file.node = late_node;
+    vfs_ref_put(&file);
+    check(dshare_count == 1 && node_holds == 2, "a put inside a pass leaves the pass's hold");
+}
+
+/**
+ * The last put of a removed file inside a pass whose write fails: the put
+ * leaves the pages to the pass, whose own put after it is then the last and
+ * drops them with the record, as Linux's evict waits for the write-back of
+ * an inode (fs/inode.c:800). Without the pass's hold nothing would ask
+ * again, and the file would keep its inode until a later pass could write.
+ */
+static void evict_in_pass_row(void)
+{
+    struct vfs_mount mnt;
+    struct open_file ofd;
+    struct vfs_ref other;
+    struct vm_file *f;
+
+    k_memset(&mnt, 0, sizeof(mnt));
+    k_memset(&ofd, 0, sizeof(ofd));
+    f = writeback_file(&mnt, &ofd);
+    if (!f) {
+        return;
+    }
+    late_mount = other.mnt = &mnt;
+    late_node = other.node = record_of(f)->wr_node;
+    model_ino = ofd.ino;
+    disk_error = -EIO;
+    vm_file_put(f);
+    vm_file_reap();
+    vfs_ref_hold(&other);
+    model_write_hook = put_in_pass;
+    model_put_hook = put_leaves_record;
+    check(filemap_sync_mount(&mnt) != 0, "a pass over a removed file fails");
+    disk_error = 0;
+    check(!model_write_hook && !model_put_hook && dshare_count == 0 && writers_open() == 0 &&
+              node_holds == 0,
+          "and its own put, the last, lets the page and the record go");
+    model_write_hook = NULL;
+    model_put_hook = NULL;
+}
+
 /**
  * A page stored to through a bind mount, whose last write failed with
  * ENOSPC, survives the bind: the record's writer is opened on the base, the
@@ -2746,6 +2818,7 @@ int main(int argc, char **argv)
     unmount_rows();
     remount_rows();
     evict_rows();
+    evict_in_pass_row();
     bind_rows();
     two_pass_rows();
     writeback_tail_rows();

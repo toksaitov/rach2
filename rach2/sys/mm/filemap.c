@@ -1004,7 +1004,11 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
  * written through the record's writer (`wr_handle`), a word of `stored` at
  * a time (`dshare_write_word`), which takes write access from the pages'
  * entries and clears their bits before it writes them, whether or not a
- * writable mapping lives. `passes` keeps the writer while the pass sleeps.
+ * writable mapping lives. `passes` keeps the writer while the pass sleeps,
+ * and the pass holds the file, as Linux's write-back holds the inode
+ * (`I_SYNC`, which evict waits for, fs/inode.c:800): the last put of a removed
+ * file that comes meanwhile leaves its pages alone
+ * (`filemap_evict_unlinked`), and the pass's own is then the last.
  * A page whose write fails keeps its bit for a later pass, as Rach2 retries
  * a failed write where Linux drops the folio's dirty bit
  * (fs/buffer.c:1959-1996). A refusal of memory leaves the page dirty and
@@ -1031,12 +1035,16 @@ static int dshare_write_word(struct dshare *ds, uint32_t from, uint32_t end, uin
 static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
 {
     uint64_t start = tick_count();
+    struct vfs_ref file;
     uint32_t i, next;
     int rc = 0, wrote = 0;
 
     if (!ds->wr_handle) {
         return 0;
     }
+    file.mnt = ds->mnt;
+    file.node = ds->wr_node;
+    vfs_ref_hold(&file);
     ds->passes++;
     end = end < ds->sh.npages ? end : ds->sh.npages;
     for (i = first; i < end; i = next) {
@@ -1066,6 +1074,7 @@ static int dshare_pass(struct dshare *ds, uint32_t first, uint32_t end)
         dshare_drop(ds);
     }
     ds->passes--;
+    vfs_ref_put(&file);
     return rc;
 }
 
