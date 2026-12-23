@@ -577,6 +577,20 @@ struct bbuf *bcache_get_status(block_device_t *dev, uint64_t block, int blank, i
     return b;
 }
 
+/** The model shares no block, so that every read of one is a copy. */
+struct bbuf *bcache_share(block_device_t *dev, uint64_t block)
+{
+    (void)dev;
+    (void)block;
+    return 0;
+}
+
+/** Do nothing: no block is shared. */
+void bcache_unshare(struct bbuf *buffer)
+{
+    (void)buffer;
+}
+
 /** Note the call and the buffers asked for; the model has every one. */
 uint32_t bcache_reserve(block_device_t *dev, uint32_t n)
 {
