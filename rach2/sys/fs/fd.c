@@ -923,9 +923,8 @@ static int entry_free(const fd_entry_t *e)
 }
 
 /** Clear entry `e` under the table's lock: its type first, so that a
- * lookup without the lock, which reads the flags and the reservation
- * before the type (`slot_open_unlocked`), never takes an entry half
- * cleared for open. */
+ * lookup without the lock, which reads the flags before the type
+ * (`slot_open_unlocked`), never takes an entry half cleared for open. */
 static void slot_clear(fd_entry_t *e)
 {
     ((volatile fd_entry_t *)e)->type = FD_TYPE_NONE;
@@ -1089,12 +1088,14 @@ static int slot_unready(const fd_entry_t *e)
 /**
  * Copy `src`'s entries into `dst`, a table nobody else has, under `src`'s
  * lock, first raising `dst` to `src`'s size; with `take`, clear in the copy
- * each slot that is not ready or is closing and add a reference to each
- * description the copy names, before the lock goes, so that no closer of a
- * sharer frees one in between. A slot with no type is free or reserved by
- * an unfinished open of a sharer, whose description the copy has no
- * reference to, so it is cleared in the copy either way. 0, or -ENOMEM when
- * the heap has no room for `dst`'s growth.
+ * each slot that is closing and add a reference to each description the
+ * copy names, before the lock goes, so that no closer of a sharer frees one
+ * in between. A slot that is not ready is free, or reserved by an unfinished
+ * open of a sharer, whose description the copy has no reference to, so it
+ * is cleared in the copy either way. Whether it is ready is read before the
+ * entry, since `fd_install` publishes a slot without the lock: a copy made
+ * first could have part of the entry and find it published. 0, or -ENOMEM
+ * when the heap has no room for `dst`'s growth.
  */
 static int entries_copy(fd_table_t *dst, fd_table_t *src, int take)
 {
@@ -1107,9 +1108,12 @@ static int entries_copy(fd_table_t *dst, fd_table_t *src, int take)
     }
     for (i = 0; i < src->cap; i++) {
         fd_entry_t *d = slot_home(dst, i);
+        const fd_entry_t *e = fd_table_entry(src, i);
+        int unready = slot_unready(e);
 
-        *d = *fd_table_entry(src, i);
-        if (d->type == FD_TYPE_NONE || (take && (d->pending || (d->flags & FD_FLAG_CLOSING)))) {
+        k_barrier();
+        *d = *e;
+        if (unready || (take && (d->flags & FD_FLAG_CLOSING))) {
             k_memset(d, 0, sizeof(*d));
         } else if (take) {
             fd_ofd_ref(d->ofd);
@@ -2101,20 +2105,21 @@ static int fd_table_alone(const fd_table_t *table)
 
 /**
  * Whether entry `e` is open, read without the table's lock: published, not
- * closing and of a type. The flags and the reservation are read before the
- * type, and a release clears the type before the rest (`slot_clear`) and a
- * dup2 into a free entry fills it last (`slot_fill`), so an entry being
- * cleared or filled is never taken for open. An entry being filled after
- * `fd_alloc` keeps its reservation until `fd_install` publishes it, after
- * the fill's stores.
+ * closing and of a type. The flags are read before the type, and a release
+ * clears the type before the rest (`slot_clear`) and a dup2 into a free entry
+ * fills it last (`slot_fill`), so an entry being cleared or filled is never
+ * taken for open. The reservation is read after the type: an entry being
+ * filled after `fd_alloc` keeps it until `fd_install` publishes the entry,
+ * after the fill's stores, and a slot that was free at an earlier read may
+ * have been reserved and given its type since.
  */
 static int slot_open_unlocked(const fd_entry_t *e)
 {
     const volatile fd_entry_t *v = e;
     uint32_t flags = v->flags;
-    uint32_t pending = v->pending;
+    int typed = v->type != FD_TYPE_NONE;
 
-    return !(flags & FD_FLAG_CLOSING) && !pending && v->type != FD_TYPE_NONE;
+    return !(flags & FD_FLAG_CLOSING) && typed && !v->pending;
 }
 
 /** The slot's own entry of descriptor `fd` < `fd_table_cap(table)` when
