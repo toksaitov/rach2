@@ -1,11 +1,17 @@
 # Sockets, TCP and packets: whose lock covers what
 
-The design of tasks 94-7.1 and 94-7.2 of [plan.md](plan.md), written before the code on 23 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The code is on `later/sockets`, over `later/timers`, aa503fbbd to 8d45f6d66. A line of ours is of f8966c15d, in `rach2/sys/network/` unless it says otherwise.
+The network left the big lock and was then split, so that packets of several processors run beside each other: four threads that each talk on a connection of their own over `lo` get three times what one gets, where before they got less than one. Each design was written before its code, on 23 and 24 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The work has three parts, and so has this page; each says what held when it was written, and a later one what changed since.
 
-What followed on the same day, packets that arrive and leave without the big lock and the calls of datagram, raw and packet sockets, is on `later/net-paths`, a51d59431 to 8c1716855, over 8d45f6d66 joined with the seventh system. It is the second half of this page, from "Packets without the big lock" on; the first half says what held before it.
+| Part of the page | Tasks of [plan.md](plan.md) | Branch | Commits | State |
+|---|---|---|---|---|
+| Sockets and TCP, down to "The races" | 94-7.1, 94-7.2 | `later/sockets`, over `later/timers` | aa503fbbd to 8d45f6d66 | in the ninth system |
+| "Packets without the big lock" and what follows it | 94-7.3, the calls of 94-7.5, the wired cards and the timers of 94-7.8 | `later/net-paths`, over 8d45f6d66 joined with the seventh system | a51d59431 to 8c1716855 | in the ninth system |
+| "Packets beside each other" | the reading of 94-7.4 and 94-7.5, and 94-7.7 | `later/net-split`, over the ninth system, f8c7f7197 | 8d5a2de71 to 6eb875237 | joined with nothing, not run on the LENOVO |
+
+In the first part a line of ours is of f8966c15d, in `rach2/sys/network/` unless it says otherwise. It decides three things:
 
 * **A call keeps its socket for its whole work, and no packet waits for it.** What arrives meanwhile is left to that call, which does it before it lets the socket go. This is Linux's `lock_sock`.
-* **Only sockets and TCP leave the big lock here.** UDP, raw and packet sockets, routes, addresses, IPv6, netlink, the filters and the cards stay under it until the steps after it. Until then a call that sends takes it around the whole of what it can send at once (`net_enter`), and for a question to the routes, and a call that sends nothing does not take it, but for the close and the options that reach what stays under it (`option_needs_big`).
+* **Only sockets and TCP leave the big lock here.** UDP, raw and packet sockets, routes, addresses, IPv6, netlink, the filters and the cards stay under it until the steps after it. Until then a call that sends takes it around the whole of what it can send at once (a `net_enter` of that time, not the bracket of the third part), and for a question to the routes, and a call that sends nothing does not take it, but for the close and the options that reach what stays under it (`option_needs_big`).
 * **Nothing here touches a disk.**
 
 ## What is there now
@@ -47,7 +53,7 @@ A lookup takes the table's lock, finds the block, takes a hold, lets the table g
 
 One spinlock, `tcp_table_lock`, covers the list of blocks, the hash, the run of blocks in TIME_WAIT, the ports in use, the tree of deadlines and the list of what is owed at the end of a batch. A second, `sockets_lock`, covers the list of all sockets. Both are held for a search or a link and never across a send.
 
-Linux has a lock for each bucket of its hashes. One lock is enough while packets still come one at a time, first under the big lock and now under `net_lock`; the buckets' locks belong with the splitting of that one. The deadline of the timer is set from calls that do not have the big lock, so it is guarded by the table's lock, and the timer's function takes the big lock before any socket, as a packet does.
+Linux has a lock for each bucket of its hashes. One lock is enough while packets still come one at a time, first under the big lock and now under `net_lock`; the buckets' locks came with the splitting of that one, in the third part. The deadline of the timer is set from calls that do not have the big lock, so it is guarded by the table's lock, and the timer's function takes the big lock before any socket, as a packet does.
 
 ## The order
 
@@ -179,7 +185,7 @@ Threads that share nothing, each sending a byte to itself on a connection of its
 | 2 | 346 | 449 | 342 |
 | 4 | 301 | 297 | 674 |
 
-One thread gets 2.5 times as much as on Linux. Four get less than one alone, where on Linux they get four times as much. So these steps took the stack off the big lock, where it held up everything else, and what is left to gain for the network itself is in splitting `net_lock`.
+One thread gets 2.5 times as much as on Linux. Four get less than one alone, where on Linux they get four times as much. So these steps took the stack off the big lock, where it held up everything else, and what is left to gain for the network itself is in splitting `net_lock`, which the third part does.
 
 ## The races of a packet
 
@@ -206,7 +212,7 @@ The timer of the RTL8168 ran 131 times a second on an idle machine. The look too
 
 ## Packets beside each other
 
-The design of 94-7.4 to 94-7.7, written before its code on 24 December 2026, over the ninth system, f8c7f7197, which holds `later/net-paths`. The code is on `later/net-split`.
+The design, written before its code on 24 December 2026, over the ninth system, f8c7f7197, which holds `later/net-paths`. The code is on `later/net-split`.
 
 ### Two brackets
 
@@ -288,6 +294,16 @@ Each links both kernels and stands alone. The gain comes with the last, since a 
 4. A backlog for each processor.
 5. TCP, UDP and their deliveries by the loopback go to `net_enter`.
 
+| Step | Commit |
+|---|---|
+| 1 | 8d5a2de71 |
+| 2 | 3bd780672 |
+| 3 | 2ee6e5bff, and 152fda051 for the port of a translated connection |
+| 4 | c9a045b46 |
+| 5 | 6b8d2bae5 |
+| the host tests | 381bbd540 |
+| the comments, the Readmes and the manual pages | 6eb875237 |
+
 ### Its races, forced
 
 Each once with its protection and once without, by `sockets/apart.py` and `sockets/races.sh`, with a window of 30 us at the place, or 300 for a card. The first count is of the windows, the second of those in which what the packet used changed. The first fourteen rows are of 6b8d2bae5, the last two of 152fda051.
@@ -327,6 +343,15 @@ The measure of "What one lock for the stack costs", in a guest of four processor
 
 Four threads get three times what one gets, and in the three rounds 2.5 to 3.0 times. Linux gets 3.6 times from one that is half as fast.
 
+### What was checked, and what it meets
+
+* **Both kernels and the lock checker's two link** at 6eb875237. The two last commits change no code of the kernel, only its comments, so the runs above hold for them.
+* **The host tests compile.** Of the 389 that are built for the machine they run on, 16 fail on the Mac, and the same 16 on f8c7f7197, for want of Linux's headers or an unpacked project; `vhost_net` and `virtio_console` are among them. Two have new rows and were run, and pass: `packet_hosttest`, a thread that changes its processor between two sends, and `conntrack_hosttest`, two packets that meet in the table and the choice of a port. No other was run.
+* **The packet fuzzer links again.** It had not since the stack's timers left the tick, for want of their model. It was not run.
+* **Not known:** its times and its answers on the LENOVO, and a card's traffic beside the loopback's on real hardware.
+* **Joins, tried on 24 December and not made.** The eleventh system, 6a93defa4, meets it with one conflict, in `rach2/sys/proc/Readme.md`. `later/net-cards`, 2b6259c86, meets it in two Readmes, in comments of `wireless/data.c`, `wireless/data.h` and `wireless/wiphy.c`, and in the host tests' `bkltimer_host.c` and `wlan_dev_hosttest.c`. In `bkltimer_host.c` a timer's work runs by `t->run()` for all three kinds, `bkl_timer_event`, `net_timer_event` and `net_timer_event_beside`, and the drain follows the last two. In `wlan_dev_hosttest.c` `ip_rx_ifindex` and `ip_rx_to_host` stay out, since both are now names for a processor's own record.
+* **Code of another branch keeps its meaning,** since a `net_lock` bracket still has the stack to itself. What it must not do is take one inside `net_enter`, where the checker's kernel stops.
+
 ## What is left
 
 Under the big lock:
@@ -334,7 +359,7 @@ Under the big lock:
 * The close of a socket, since `fork`, `dup` and a peek at a descriptor still rely on it, and the making of an IPv4 or IPv6 socket, for its group.
 * Netlink, `sendfile` and `splice` on a stream, `FIONBIO`, and SO_MARK given with a message.
 * The changes of routes, addresses, interfaces and rules, beside `net_lock`.
-* The wireless card's thread and vhost-net's.
+* The wireless card's thread and vhost-net's, until `later/net-cards` joins, where neither takes it.
 
 Under `net_lock`, with the stack to one processor and every other packet waiting:
 
