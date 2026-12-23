@@ -131,9 +131,9 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 * The heap's one lock, a quarter of `link`'s samples after this, has a page of its own, [heap.md](heap.md).
 * Not checked: the races on i686, the suites, the LENOVO.
 
-**The third part, `cache_spin`, is in work** (23 December, 19:00). It takes the lock out of every reader's way, writes nothing to a disk and changes no order.
+**The third part, `cache_spin`, is done** on `later/ext2-names`, b4ca5ded3 (23 December, 19:15). It takes the lock out of every reader's way, writes nothing to a disk and changes no order.
 
-*Ours.* `cache_spin` guards the index of the buffers of all disks, their keys, holders and the order in which they were last used. A reader takes it with interrupts off to find its buffer, to count itself, and to move the buffer to the end of that order. The last alone is a write to lines that all processors share. With the heap cured, four that create wait for this lock in 18 of 100 samples and four that link in 15. Readers cause 12 of the 18 and 11 of the 15, through `bcache_share` and the look before a group's lock (`bcache_ready`).
+*Ours, before.* `cache_spin` guards the index of the buffers of all disks, their keys, holders and the order in which they were last used. A reader took it with interrupts off to find its buffer, to count itself, and to move the buffer to the end of that order. The last alone is a write to lines that all processors share. With the heap cured, four that create waited for this lock in 18 of 100 samples and four that link in 15. Readers caused 12 of the 18 and 11 of the 15, through `bcache_share` and the look before a group's lock (`bcache_ready`).
 
 *Linux.* A reader takes no lock that others share. It looks among the 16 buffers its processor used last (`lookup_bh_lru`, `fs/buffer.c:1332`). Otherwise it finds the page under RCU, counts itself if the page is not being freed, and looks again whether it is still the right one (`filemap_get_entry`, `mm/filemap.c:1917`); only the search among a page's buffers takes a lock, the device's own (`fs/buffer.c:204`). It moves nothing: a mark says that the page was used (`folio_mark_accessed`, `mm/swap.c:481`), and reclaim reads the mark later.
 
@@ -142,17 +142,36 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 1. **Find:** the reader walks the index under RCU. A buffer's record is freed a grace period after it left the index, and so is an index that a larger one replaced. A walk that a change led astray finds nothing, and the caller goes the old way with the lock.
 2. **Count:** one step on the buffer's count of readers. The count gets a second mark, `READERS_SHUT`: whoever stores in a buffer, gives it to another block, empties or frees it sets the mark first, in one step that only a count of zero allows. A buffer with the mark takes no reader.
 3. **Look again:** the key cannot change once the reader is counted. If it is another block's by then, or its device has gone, the reader leaves.
-4. **Mark:** the reader marks the buffer as used, and only when it is not marked yet. A search for a victim and the shrink clear the mark and send the buffer to the end of the order once, where today each reader sends it there.
+4. **Mark:** the reader marks the buffer as used, and only when it is not marked yet. A search for a victim and the shrink clear the mark and send the buffer to the end of the order once, where before each reader sent it there.
 
 *What stays true, and what proves it:*
 
 | | Proof |
 |---|---|
-| Nobody reads a buffer while its holder stores in it, or while it is filled for another block | the row of three readers beside a writer, a sync and a shrink in `bcache_lock_hosttest`; without the mark in the get it must fail |
-| No record is read after it was freed | the same row with the shrink, under the address sanitizer; without the grace period it must fail |
+| Nobody reads a buffer while its holder stores in it, or while it is filled for another block | new rows of `bcache_lock_hosttest` put the other processor's step at the very place between a look and the count or mark after it: the buffer is taken, given to another block or freed under a reader's look, and a reader comes under a get's, a miss's and a shrink's. Without the mark, the refusal, the second look at the key or the victim's own step, each taken out alone, they fail |
+| No record is read after it was freed | the row that frees the buffer, under the address sanitizer; with the record freed at once it reports the read |
 | A change waits for the readers and is woken by the last | the rows of `bcache_hosttest`, unchanged |
-| A block that is read often stays when room is made | a new row: the least used goes first, the marked one stays once |
-| The writes are the same | the writes of 2,500 calls, one by one, before and after |
+| A block that is read often stays when room is made | a new row: the least used goes first, the marked one stays once; without the mark it fails |
+| The writes are the same | the writes of 2,500 calls, one by one: all 3,255 the same, in the same order, as at 615a94ff3 |
+
+*What it brings,* the better of two runs each, one after the other:
+
+| us a call, 1 process and 4 | 615a94ff3 | with this | 615a94ff3 and the heap | both |
+|---|---:|---:|---:|---:|
+| create and close | 6.2, 10.3 | 6.0, 8.6 | 5.8, 10.5 | 6.0, 8.9 |
+| `link` | 4.6, 7.1 | 4.6, 6.6 | 4.6, 7.4 | 4.6, 6.3 |
+
+* **Waits for `cache_spin`** fell from 18 to 6 of 100 samples of create, and from 15 to 3 of `link`, by one profile each. What is left are gets and marks; no reader is among them but the look before a group's lock when it must answer no.
+* `rename`, `unlink` and `rmdir` are as before. They wait for the disk.
+* The other rows, tmpfs among them, are within the runs' noise. The heap alone moves nothing here, as [heap.md](heap.md) says.
+* **What four that create now wait for** is the lock of a group's bitmaps, `ext2_group_lock`, 12 to 17 of 100 samples. It is a lock that sleeps, held from the look for a free inode or block to the mark in the cache. Linux's ext2 sets the bit in the buffer by one atomic step and takes the group's spinlock only for the counts (`fs/ext2/balloc.c:707`, `ialloc.c:78`). After it comes the name cache's one lock, 8 to 12.
+* The races of names and of shared buffers ran on the lock checker's kernel: no name lost, no report. Both kernels link.
+
+**One run is not explained.** A run of the table on the joined kernel, this and the heap, was ended by its limit of 58 s; it takes 6. The console was not kept. The launcher waits for room on the machine without a word, and another loop's build began in that minute, so it may be that and no hang. 21 more runs of the same kernel ended, 5 of them with the guest's four processors on two of the host's. Since then every run writes the stacks of all processors when it has not ended after 25 s.
+
+*Not checked:* i686 beyond the link, a guest short of memory beyond the host tests' rows, the suites, the LENOVO.
+
+**The writes of the 2,500 calls changed before this,** with the names that stay in the cache (5a7f91e76): 2,360 writes and 895 flushes in place of 2,381 and 889. When a file was closed, its inode left memory, and with it the list of its new blocks. The next `fsync` of any file then wrote the whole device (`shared_lost`). Now the inode stays with its name, and the `fsync` writes its own file and what that needs. The first write that is missing is of a block overwritten in place, of a file that nobody synced. I followed that one and no other.
 
 *What it does not cure:* a get that may change its block, a release and a dirty mark still take the lock, and the mutex over all writes stays. That side is the journal's (chapter 1).
 
