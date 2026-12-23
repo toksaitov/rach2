@@ -20,7 +20,7 @@ struct css_set {
     struct cgroup *group;
 };
 
-/* The big lock covers the tree, its references and the number of live
+/* The big lock covers the tree and the number of live
  * threads. The scheduler lock also covers the membership pointers,
  * controller masks and CPU usage seen from the scheduler. */
 struct cgroup {
@@ -31,7 +31,7 @@ struct cgroup {
     struct cgroup_node *nodes;
     uint64_t ino;
     uint64_t cpu_ns;
-    uint32_t refs;            /* Changed with interrupts off. */
+    uint32_t refs;            /* Under a lock of its own, as the next two. */
     uint32_t late;            /* References cgroup_put_late left to drop. */
     struct cgroup *late_next; /* The next group with some. */
     unsigned int threads;     /* Live threads directly in this group. */

@@ -7,8 +7,8 @@
 #include "../../fs/procfs.h"
 #include "../../fs/synthfs.h"
 #include "../../lib/kerrno.h"
-#include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/psi.h"
 #include "../../panic.h"
@@ -51,14 +51,18 @@ struct cgroup *cgroup_parent(const struct cgroup *group)
     return group->parent;
 }
 
+/* The lock of every group's `refs`, `late` and `late_next` and of
+ * `late_groups`. Nothing is taken inside it. */
+static struct spinlock refs_lock = SPINLOCK_INIT_NAMED("cgroup_refs");
+
 void cgroup_get(struct cgroup *group)
 {
     uint32_t flags;
 
     if (group != &root) {
-        flags = kirq_save();
+        flags = spin_lock_irqsave(&refs_lock);
         group->refs++;
-        kirq_restore(flags);
+        spin_unlock_irqrestore(&refs_lock, flags);
     }
 }
 
@@ -72,12 +76,12 @@ void cgroup_put_late(struct cgroup *group)
     if (group == &root) {
         return;
     }
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&refs_lock);
     if (group->late++ == 0) {
         group->late_next = late_groups;
         late_groups = group;
     }
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&refs_lock, flags);
 }
 
 /** Drop one controller's state for a group before freeing the group. */
@@ -101,10 +105,10 @@ static int refs_drop(struct cgroup *group, uint32_t count)
     if (group == &root) {
         return 0;
     }
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&refs_lock);
     group->refs -= count;
     left = group->refs;
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&refs_lock, flags);
     return left == 0;
 }
 
@@ -134,13 +138,13 @@ static void refs_put(struct cgroup *group, uint32_t count)
 void cgroup_put(struct cgroup *group)
 {
     while (late_groups) {
-        uint32_t flags = kirq_save();
+        uint32_t flags = spin_lock_irqsave(&refs_lock);
         struct cgroup *late = late_groups;
         uint32_t count = late->late;
 
         late_groups = late->late_next;
         late->late = 0;
-        kirq_restore(flags);
+        spin_unlock_irqrestore(&refs_lock, flags);
         refs_put(late, count);
     }
     refs_put(group, 1);

@@ -18,7 +18,6 @@
 #include "../../fs/file.h"
 #include "../../io/anon.h"
 #include "../../lib/kerrno.h"
-#include "../../lib/kirq.h"
 #include "../../lib/ksha256.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
@@ -31,6 +30,7 @@
 #include "../../syscall.h"
 #include "../cgroup/cgroup.h"
 #include "../process.h"
+#include "../smp.h"
 
 /* The commands, program types, attach types and flags of Linux's
  * include/uapi/linux/bpf.h that the call takes. */
@@ -87,12 +87,12 @@
 
 /* A loaded program, the object of each of its descriptors, of each group
  * it is attached to and of each socket it filters. The big lock covers it,
- * but for `late` and `late_next`, which change with interrupts off. */
+ * but for `late` and `late_next`, which change under `devbpf_lock`. */
 struct devbpf_prog {
     struct anon_obj anon;          /* "bpf-prog"; first, as fd.h's objects have it */
     uint32_t refs;                 /* open descriptions plus attachments and sockets */
-    uint32_t late;                 /* references of sockets freed in an interrupt,
-                                      which `late_drop` drops */
+    uint32_t late;                 /* references of sockets freed without the big
+                                      lock, which `late_drop` drops */
     struct devbpf_prog *late_next; /* on `late_progs` while `late` is not 0 */
     uint32_t id;
     uint32_t type; /* BPF_PROG_TYPE_ */
@@ -114,8 +114,9 @@ struct devbpf_link {
 /* A group's programs of one attach type, in the order they were attached,
  * and the flags they were attached with: 0, BPF_F_ALLOW_OVERRIDE or
  * BPF_F_ALLOW_MULTI, one for all of them, as Linux keeps cgrp->bpf.flags.
- * `revision` counts the changes, as BPF_PROG_QUERY reports it. A receive
- * interrupt walks the links, so they change with interrupts off. */
+ * `revision` counts the changes, as BPF_PROG_QUERY reports it. A packet's
+ * way walks the links without the big lock, so they change under
+ * `devbpf_lock`. */
 struct devbpf_list {
     uint32_t flags;
     uint32_t count;
@@ -280,18 +281,18 @@ static void prog_put(struct devbpf_prog *prog)
     prog_free(prog);
 }
 
-/** Drop the references that sockets freed in an interrupt left, in process
- * context, where the list of programs may change. */
+/** Drop the references that sockets freed without the big lock left, in
+ * process context under it, where the list of programs may change. */
 static void late_drop(void)
 {
     while (late_progs) {
-        uint32_t irq = kirq_save();
+        uint32_t irq = devbpf_lock();
         struct devbpf_prog *p = late_progs;
         uint32_t n = p->late;
 
         late_progs = p->late_next;
         p->late = 0;
-        kirq_restore(irq);
+        devbpf_unlock(irq);
         while (n-- != 0) {
             prog_put(p);
         }
@@ -312,49 +313,49 @@ static uint32_t sock_run(const struct sock_fprog_k *f, const struct sock_filter_
     on.data = pkt->data;
     on.len = pkt->len;
     on.protocol = pkt->protocol;
-    irq = kirq_save();
+    irq = devbpf_lock();
     keep = devbpf_run(&p->code, NULL, &on);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     return keep;
 }
 
 /** One more socket shares the filter `f`, a connection its listener
- * accepted, which an interrupt may add. */
+ * accepted, which an arrival adds. */
 static void sock_hold(struct sock_fprog_k *f)
 {
-    uint32_t irq = kirq_save();
+    uint32_t irq = devbpf_lock();
 
     f->shares++;
-    kirq_restore(irq);
+    devbpf_unlock(irq);
 }
 
 /** End a socket's share of the filter `f`. The last frees it and drops its
- * reference to the program: at once in process context, and from an
- * interrupt, where the tick may free a connection's socket, at the next
- * bpf(2) call or attachment, since the list of programs changes only in
- * process context. */
+ * reference to the program: at once in process context under the big lock, and
+ * from an interrupt or an arrival, which may free a connection's socket, at the
+ * next bpf(2) call or attachment, since the list of programs changes only in
+ * process context under that lock. */
 static void sock_put(struct sock_fprog_k *f)
 {
     struct devbpf_prog *p = (struct devbpf_prog *)f->ebpf;
-    uint32_t irq = kirq_save();
+    uint32_t irq = devbpf_lock();
     int last = --f->shares == 0;
 
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     if (!last) {
         return;
     }
     kfree(f);
-    if (!in_interrupt()) {
+    if (!in_interrupt() && bkl_held()) {
         late_drop();
         prog_put(p);
         return;
     }
-    irq = kirq_save();
+    irq = devbpf_lock();
     if (p->late++ == 0) {
         p->late_next = late_progs;
         late_progs = p;
     }
-    kirq_restore(irq);
+    devbpf_unlock(irq);
 }
 
 static const struct sock_filter_ops sock_ops = {sock_run, sock_hold, sock_put};
@@ -464,7 +465,7 @@ static struct devbpf_prog *prog_by_id(uint32_t id)
 
 /** Set the packet policy while a packet program is attached anywhere, and
  * clear it when none is, after the count changed by `by` for a change of
- * list `list`. Called with interrupts off. */
+ * list `list`. Called under `devbpf_lock`. */
 static void packet_links_add(int list, int by);
 
 /** Start a new group's state with no programs. */
@@ -484,12 +485,12 @@ static int group_online(struct cgroup *group, void *state)
 static void link_drop(struct devbpf_list *s, int list, struct devbpf_link **at)
 {
     struct devbpf_link *l = *at;
-    uint32_t irq = kirq_save();
+    uint32_t irq = devbpf_lock();
 
     *at = l->next;
     s->count--;
     packet_links_add(list, -1);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     prog_put(l->prog);
     kfree(l);
 }
@@ -582,9 +583,9 @@ static int devbpf_policy(int block, uint32_t major, uint32_t minor, unsigned acc
     on.ctx[1] = major;
     on.ctx[2] = minor;
     on.pkt = NULL;
-    irq = kirq_save();
+    irq = devbpf_lock();
     refused = effective(cgroup_member(current_proc), LIST_DEVICE, NULL, 0, &on);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     return refused ? -EPERM : 0;
 }
 
@@ -594,10 +595,14 @@ static int devbpf_policy(int block, uint32_t major, uint32_t minor, unsigned acc
 static int packet_policy(struct cgroup *group, int egress, const struct net_group_pkt *pkt)
 {
     struct devbpf_subject on;
+    uint32_t irq, refused;
 
     k_memset(on.ctx, 0, sizeof(on.ctx));
     on.pkt = pkt;
-    return !effective(group, egress ? LIST_EGRESS : LIST_INGRESS, NULL, 0, &on);
+    irq = devbpf_lock();
+    refused = effective(group, egress ? LIST_EGRESS : LIST_INGRESS, NULL, 0, &on);
+    devbpf_unlock(irq);
+    return !refused;
 }
 
 /** As its declaration above says. */
@@ -949,12 +954,12 @@ static long map_elem(const uint8_t *a, int update)
     } else {
         const void *found;
 
-        irq = kirq_save();
+        irq = devbpf_lock();
         found = devbpf_map_find(map, key);
         if (found) {
             k_memcpy(value, found, map->value_size);
         }
-        kirq_restore(irq);
+        devbpf_unlock(irq);
         rc = !found ? -ENOENT : copy_to_user(uptr(a, 16), value, map->value_size) ? -EFAULT : 0;
     }
     devbpf_map_put(map);
@@ -1034,11 +1039,11 @@ static int attach_add(struct devbpf_list *s, int list, struct devbpf_prog *prog)
     prog->refs++;
     for (end = &s->links; *end; end = &(*end)->next) {
     }
-    irq = kirq_save();
+    irq = devbpf_lock();
     *end = l;
     s->count++;
     packet_links_add(list, 1);
-    kirq_restore(irq);
+    devbpf_unlock(irq);
     return 0;
 }
 
@@ -1101,9 +1106,13 @@ static long prog_attach(const uint8_t *a)
         return rc;
     }
     if (l) {
+        uint32_t irq;
+
         prog->refs++;
+        irq = devbpf_lock();
         old = l->prog;
         l->prog = prog;
+        devbpf_unlock(irq);
         prog_put(old);
     } else {
         rc = attach_add(s, list, prog);

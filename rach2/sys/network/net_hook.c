@@ -56,8 +56,9 @@ int net_hook_run(int family, int point, struct net_pkt *pkt)
     return NET_ACCEPT;
 }
 
-/* The policy of a socket's cgroup, or NULL. */
-static net_group_fn net_group_policy;
+/* The policy of a socket's cgroup, or NULL. A packet's way reads it once,
+ * since another processor may clear it meanwhile. */
+static net_group_fn volatile net_group_policy;
 
 void net_group_set(net_group_fn fn)
 {
@@ -94,23 +95,25 @@ static void group_pkt(struct net_group_pkt *pkt, net_addr_t src, net_addr_t dst,
 int net_group_refuses_tx(struct cgroup *group, net_addr_t src, net_addr_t dst, uint8_t proto,
                          const uint8_t *data, uint32_t len)
 {
+    net_group_fn policy = net_group_policy;
     struct net_group_pkt pkt;
 
-    if (!group || !net_group_policy) {
+    if (!group || !policy) {
         return 0;
     }
     group_pkt(&pkt, src, dst, proto, data, len);
-    return !net_group_policy(group, 1, &pkt);
+    return !policy(group, 1, &pkt);
 }
 
 int net_group_refuses_rx(struct cgroup *group, net_addr_t src, net_addr_t dst, uint8_t proto,
                          const uint8_t *data, uint32_t len)
 {
+    net_group_fn policy = net_group_policy;
     struct net_group_pkt pkt;
 
-    if (!group || !net_group_policy) {
+    if (!group || !policy) {
         return 0;
     }
     group_pkt(&pkt, src, dst, proto, data, len);
-    return !net_group_policy(group, 0, &pkt);
+    return !policy(group, 0, &pkt);
 }

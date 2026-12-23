@@ -79,15 +79,16 @@ struct cgroup *cgroup_member(const struct process *thread);
 struct cgroup *cgroup_parent(const struct cgroup *group);
 
 /** Hold a group across operations that drop the big lock. The caller holds
- * the big lock and may be an interrupt. */
+ * the big lock, or has the group by a reference of another's that stays
+ * meanwhile, as a connection has its listener's. Any context. */
 void cgroup_get(struct cgroup *group);
 
 /** Drop a reference with the big lock held, in process context. The last
  * one frees a removed group. */
 void cgroup_put(struct cgroup *group);
 
-/** Drop a reference with the big lock held from any context, an interrupt
- * among them. The group's state is freed in process context, so the
+/** Drop a reference from any context, with the big lock or without it. The
+ * group's state is freed in process context under that lock, so the
  * reference goes at the next cgroup_put of any group. */
 void cgroup_put_late(struct cgroup *group);
 
