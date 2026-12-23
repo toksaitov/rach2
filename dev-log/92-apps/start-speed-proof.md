@@ -64,3 +64,42 @@ The repair is in `rmdir` and in a rename of a directory over an emptied one, on 
 | Power cut `ops-pressure`, seed 6315 | 08:42 | 13,103 cuts on x86-64 and 13,256 on i686, no synced file lost |
 | Power cuts `ops`, `ops-moves`, `ops-root`, `ops-pressure`, `ops-deep`, `moves`, `names`, `places` and `saves`, seed 6315, both architectures | 08:47 | 185,283 cuts in 18 runs, no synced file lost |
 | The same `ops-deep` on d37cbf3af, without the repair, x86-64 | 08:48 | fails as it must: at least 3 of 9801 cuts lose a synced file, the first at entry 3381 |
+| Power cut `ops-deep-inside`, the volume in a file behind a loop device, seed 6315 | 08:49 | 11,172 cuts on x86-64 and 11,178 on i686, no synced file lost |
+| Power cut `ops-deep`, seed 101, x86-64 | 08:49 | 10,858 cuts, no synced file lost |
+
+The other cuts with new seeds were stopped at 08:49, when the head changed.
+
+## The head that takes the change of 19 December back
+
+A second loss came from the same change, 2a42f0d43: a file renamed away whose old name a new file takes at once. The new entry could reach the disk before the removal of the old one, so a lookup found the old file after a loss of power, also when the new one was synced. `later/moves-back`, 1c74d2048, takes the change back whole. A move again writes its old name's removal before it goes on.
+
+| Kernel of 1c74d2048 | SHA-256 |
+|---|---|
+| x86-64 | `7200f5bfda117eb4525284497c52688167c44594829b26d0c303dd81ce612514` |
+| i686 | `4b8ff5e96c2e04216ffa521e59eccf2091f54796b2aa14345e18b89ebdc966b3` |
+
+| Part | Ended | Result |
+|---|---|---|
+| Named cases of the file systems on the lock checker's kernels | 08:56 | 35 of 35 on each architecture; the two older reports of the overlay |
+| The same, plain | 08:57 | 35 of 35 on each architecture |
+| A load of saves under a name freed by a rename beside it, by one into another directory, by one with the new file renamed there, and by an unlink, x86-64 and i686 | 08:55, 08:59 | 1420 cuts on each, each mounted again: no two entries of one name, each synced file under its name |
+| The same load on d37cbf3af | 08:55, 08:58 | fails as it must: at least 24 of 1456 cuts leave two entries of one name, and in at least 17 a lookup finds the old file |
+| Loop v's two host rows of the first loss, with the headers of each architecture | 09:00 | pass; on the sources of 7c9b91bc9 both fail |
+| Power cut `ops-deep`, seed 6315 | 09:01, 09:03 | 10,242 cuts on x86-64 and 10,121 on i686, no synced file lost, no two entries of one name; on d37cbf3af at least 3 of 10,141 cuts on x86-64 and 3 of 10,091 on i686 lose `a.27` |
+| Power cut `ops-moves`, seed 6315, x86-64 | 09:03 | 10,126 cuts, no synced file lost |
+
+From here on the cuts look for two entries of one name in every directory, which `e2fsck` does not report.
+
+## The head with the repair for directories
+
+Loop a found by reading that a directory's rename to a name just freed had the same fault, older than 19 December (#6880): the moved directory's inode did not change before its new entry, so the entry waited for nothing. `later/renamed-directory`, 95ec8b117, stores the inode first. It is `later/moves-back` with 13 lines more in `rename_dir`, eight of them its comment.
+
+| Kernel of 95ec8b117 | SHA-256 |
+|---|---|
+| x86-64 | `0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b` |
+| i686 | `8882f3c6adae01ca460f01714310d3436cb6e1801a84a4b9c09024d996d96dca` |
+
+| Part | Ended | Result |
+|---|---|---|
+| Power cut `swaps` (`later/cut-directories`), 20 directories put in the place of others by five ways | 09:05 | 800 cuts on each architecture, each mounted again: every name leads to a directory with its own synced file |
+| The same on d37cbf3af and on 1c74d2048 | 09:04, 09:05 | fails as it must on each architecture: at least 12 of 754 cuts leave two entries of one name, and a lookup finds the old directory |
