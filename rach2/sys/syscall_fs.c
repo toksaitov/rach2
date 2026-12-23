@@ -3149,7 +3149,7 @@ static int unlocked_path_begin(struct unlocked_path *up)
 
 /**
  * The directory the descriptor `dirfd` is open on, as the start of a walk
- * without the big lock of the relative path `raw`, into `*at`, held by the
+ * without the big lock of the relative path `raw`, into `*up`, held by the
  * descriptor, which `fd_get` keeps to the end of the call: 1; or 0 for the
  * walk under the big lock, which has the answer for a descriptor on anything
  * else, for a directory of the KRFFS root or a synthetic one, and for a path
@@ -3339,13 +3339,18 @@ static void unlocked_path_drop(char *path, struct unlocked_path *up)
 }
 
 /** Where the walk of `path`, which `path_from_text_unlocked` made with `*up`,
- * starts, NULL for the caller's root, with the text it walks in `*walk`. */
+ * or with `path` NULL of the text `walk_text_begin` left there, starts, NULL
+ * for the caller's root or its working directory, with the text it walks in
+ * `*walk`. */
 static const struct vfs_ref *unlocked_path_from(const char *path, const struct unlocked_path *up,
                                                 const char **walk)
 {
     const struct vfs_ref *from = up->at.mnt ? &up->at : up->start.mnt ? &up->start : NULL;
 
-    *walk = !from ? path : up->rel < (uint32_t)k_strlen(path) ? path + up->rel : ".";
+    *walk = !path                                ? up->walk
+            : !from                              ? path
+            : up->rel < (uint32_t)k_strlen(path) ? path + up->rel
+                                                 : ".";
     return from;
 }
 
@@ -3384,22 +3389,34 @@ static int resolve_unlocked(const char *path, struct unlocked_path *up, int flag
 }
 
 /**
- * `resolve_unlocked` for a call that reads the file's attributes, or a link's
- * target, alone (`vfs_resolve_attrs`): one walk also for a path on a KRFFS or
- * to /proc, /sys or /dev, whose answer comes with the big lock held and 1 in
- * `*big`, and with the lock `vfs_attrs_unlock` gives back. What it found goes
+ * `resolve_unlocked`, of the text `walk_text_begin` left in `*up`, for a call
+ * that reads the file's attributes, or a link's target, alone
+ * (`vfs_resolve_attrs`): one walk also for a path on a KRFFS or to /proc, /sys
+ * or /dev. Its answer comes with the big lock held and 1 in `*big`, and with
+ * the lock `vfs_attrs_unlock` gives back, or without either, as for a node of
+ * /sys or /dev, whose use needs the big lock (`attrs_big`). What it found goes
  * back with `attrs_release` after that.
  */
-static int resolve_attrs(const char *path, struct unlocked_path *up, int flags, struct vfs_ref *out,
-                         int *big)
+static int resolve_attrs(struct unlocked_path *up, int flags, struct vfs_ref *out, int *big)
 {
     const char *walk;
-    const struct vfs_ref *from = unlocked_path_from(path, up, &walk);
+    const struct vfs_ref *from = unlocked_path_from(NULL, up, &walk);
     int rc;
 
     walk_gate(WALK_GATE_UNLOCKED);
     rc = vfs_resolve_attrs(from, &up->seen, walk, flags, out, big);
     return resolve_unlocked_end(up, rc);
+}
+
+/** Take the big lock for a node of /sys or /dev that `resolve_attrs` found in
+ * `ref` without it, and note it in `*big`: what `*big` then is. */
+static int attrs_big(const struct vfs_ref *ref, int *big)
+{
+    if (!*big && vfs_synth_vpath(ref->mnt, ref->node)) {
+        bkl_enter();
+        *big = 1;
+    }
+    return *big;
 }
 
 /** Give back `ref`, which `resolve_attrs` found with `big` as it left it, and
@@ -3483,11 +3500,10 @@ static void name_put_back(const struct name_cut *cut)
 }
 
 /**
- * One try of `name_walk`: the path is made as for any call without the big
- * lock (`path_from_text_unlocked`), and its last name cut off (`name_cut`), so
- * that the walk ends in the directory once it has checked that it is one and
- * may be searched, as a walk with VFS_WALK_PARENT does. 0, a negative errno,
- * or CALL_LOCKED with nothing taken.
+ * One try of `name_walk`: the walk of the caller's own text
+ * (`walk_text_begin`), or with `text` of the path made as for any call without
+ * the big lock (`path_from_text_unlocked`), without its last name
+ * (`name_cut`). 0, a negative errno, or CALL_LOCKED with nothing taken.
  */
 static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
 {
@@ -3523,17 +3539,19 @@ static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
 }
 
 /**
- * Walk to the directory of the last name of `raw`, a path copied once from the
- * caller (`user_text`) and relative to `dirfd`, for a call that changes that
- * name without the big lock, as Linux's `filename_parentat` walks there under
- * RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
- * `name_walk_end`, and with `text` the whole path too. The directory is on a
- * type whose files have locks of their own (`file_locked`), ext2, whose
- * changes need no big lock. A negative errno, the walk's -ENOENT among them;
- * CALL_AGAIN when a change on its own path came meanwhile (`walk_seen_raced`),
- * for another try; or CALL_LOCKED for a path that needs the big lock, a last
- * name of "." or "..", and another type, each of which the call takes under
- * that lock.
+ * Walk to the directory of the last name of `raw`, a path copied once from
+ * the caller (`user_text`) and relative to `dirfd`, for a call that changes
+ * that name, without the big lock, as Linux's `filename_parentat` walks there
+ * under RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
+ * `name_walk_end`. `raw` is as it was again when this returns. The directory
+ * is on a type whose files have locks of their own (`file_locked`), ext2, whose
+ * changes need no big lock, or on a tmpfs, for whose change the caller takes it
+ * (`name_big_take`). With `text` the whole path comes too, and the directory is
+ * on the first alone. A negative errno, the walk's -ENOENT among them;
+ * CALL_AGAIN when a change on its own path came meanwhile
+ * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk
+ * does not finish without the big lock, a last name of "." or "..", and
+ * another type, each of which the call takes under that lock.
  */
 static int name_walk(int dirfd, char *raw, int text, struct name_walk *w)
 {
@@ -7497,8 +7515,9 @@ static int name_opens_locked(const char *name)
 }
 
 /** Whether an open of the name `name` goes to the big lock before its walk:
- * those of `name_opens_locked` but for a name of /dev, which the cached walk
- * takes to a device (`open_cached_table`); a file of /dev/shm it does not. */
+ * those of `name_opens_locked`, a file of /dev/shm among them, but for any
+ * other name of /dev, whose device the walk finds without the lock
+ * (`open_cached_table`). */
 static int name_walks_locked(const char *name)
 {
     return name_opens_locked(name) && (!path_starts(name, "dev/") || path_starts(name, "dev/shm/"));
@@ -7570,11 +7589,11 @@ static int32_t open_name_unlocked(struct open_file *ofd, const struct vfs_mount 
 }
 
 /**
- * Open the node of /sys or /dev in `ref`, which the cached walk found by
- * `path`, as `open_file` opens one the full walk found (`open_found`), with
- * the big lock from here on. `ref` is let go of. The descriptor or a negative
+ * Open the node of /sys or /dev in `ref`, which a walk without the big lock
+ * found by `path`, as `open_file` opens one it finds (`open_found`), with the
+ * big lock from here on. `ref` is let go of. The descriptor or a negative
  * errno; or CALL_LOCKED with nothing done for a walk that something has
- * passed since, which the full walk answers.
+ * passed since, which the open under the lock answers.
  */
 static int32_t open_cached_table(struct vfs_ref *ref, char *path, int flags)
 {
@@ -7736,24 +7755,24 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
 
 /**
  * `open_from_user` for a caller without the big lock: an open of an existing
- * regular file or a read-only open of an existing directory on a type that
- * sets `reads_unlocked`, whose path a walk without the big lock finishes
- * (`vfs_resolve_cached`), absolute or relative to the working or a
- * descriptor's directory (`path_from_text_unlocked`), as Linux's `path_openat`
+ * regular file or a read-only open of an existing directory on a type that sets
+ * `reads_unlocked`, whose path the name cache finishes (`vfs_resolve_cached`),
+ * absolute or relative to the working or a descriptor's directory
+ * (`path_from_text_unlocked`, `open_below_begin`), as Linux's `path_openat`
  * walks under RCU first and again with references when that fails
  * (fs/namei.c:4055-4057, `do_filp_open`). The checks are those
- * `open_mounted_node` makes for such an open: ENOTDIR for O_DIRECTORY on a
- * file and the inode permission for the access mode and append flag. Writes
- * require `writes_unlocked` and reserve write access under `ofd_lock`. An
- * O_CREAT cache miss or an O_CREAT in a sticky directory goes through the full
- * open. The descriptor is reserved before the walk, as `do_open` reserves it.
- * The descriptor or a negative errno; or CALL_LOCKED for every other open,
- * which `open_from_user` makes under the big lock. When an absolute path
- * already reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that
- * open to use. inotify's report of the open takes the big lock when a watch
- * may want it (`open_install_unlocked`). An absolute `raw` is already
- * canonical with its ending in `end`. O_PATH takes the same walk with no file
- * open (`open_cached_path`).
+ * `open_mounted_node` makes for such an open: ENOTDIR for O_DIRECTORY on a file
+ * and the inode permission for the access mode and append flag. Writes require
+ * `writes_unlocked` and reserve write access under `ofd_lock`. An O_CREAT cache
+ * miss or an O_CREAT in a sticky directory goes through the full open. The
+ * descriptor is reserved before the walk, as `do_open` reserves it. The
+ * descriptor or a negative errno; or CALL_LOCKED for every other open, which
+ * `do_open` makes under the big lock. When an absolute path already
+ * reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that walk to
+ * use. inotify's report of the open takes the big lock when a watch may want it
+ * (`open_install_unlocked`). An absolute `raw` is already canonical with its
+ * ending in `end`. O_PATH takes the same walk with no file open
+ * (`open_cached_path`).
  */
 static int32_t open_unlocked(int dirfd, char *raw, int flags, int end, int *reserved)
 {
@@ -13812,34 +13831,31 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
 /**
  * `do_readlink` for a caller without the big lock: a link that one walk finds
  * by a path absolute or relative to the working or a descriptor's directory
- * (`resolve_attrs`, `path_from_text_unlocked`), whose `readlink` needs no lock
- * of the mount's (`vfs_attrs_unlocked`), or one of a KRFFS, /proc, /sys or
- * /dev, read under the big lock the walk took, as Linux's readlinkat walks a
- * path under RCU first and reads an ext2 link under no global lock
- * (fs/stat.c:504-538, fs/namei.c:2651-2653). The count copied, a negative
- * errno, or CALL_LOCKED with nothing done, for `do_readlink` under the big
- * lock: a path that names a directory by its end among them.
+ * (`resolve_attrs`, `walk_text_begin`), whose `readlink` needs no lock of the
+ * mount's (`vfs_attrs_unlocked`), or one of a KRFFS, /proc, /sys or /dev, read
+ * under the big lock, as Linux's readlinkat walks a path under RCU first and
+ * reads an ext2 link under no global lock (fs/stat.c:504-538,
+ * fs/namei.c:2651-2653). A link a driver added to /sys is read from its node,
+ * and a device's fixed one under the big lock, since that asks whether the
+ * device is there. The count copied, a negative errno, or CALL_LOCKED with
+ * nothing done, for `do_readlink` under the big lock: a path that names a
+ * directory by its end among them.
  */
 static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, uint32_t bufsiz)
 {
     const struct vfs_ops *ops;
     const struct vpath *vp;
-    struct vfs_ref ref;
-    char *path, *link;
-    int dir = 0, big, n;
     struct unlocked_path up;
+    struct vfs_ref ref;
+    char *link;
+    int dir = 0, big, n = -1;
     int32_t rc;
 
     rc = walk_text_begin(dirfd, raw, &dir, &up);
     if (rc != 0 || dir) {
         return rc != 0 ? rc : CALL_LOCKED;
     }
-    if (dir) {
-        unlocked_path_drop(path, &up);
-        return CALL_LOCKED;
-    }
-    rc = resolve_attrs(path, &up, VFS_WALK_NOFOLLOW, &ref, &big);
-    path_buf_put(path);
+    rc = resolve_attrs(&up, VFS_WALK_NOFOLLOW, &ref, &big);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
@@ -13851,13 +13867,22 @@ static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, 
         attrs_release(&ref, big);
         return -ENOMEM;
     }
-    if (big) {
-        n = readlink_found(&ref, link);
-        bkl_exit();
-    } else {
-        ops = ref.mnt->type->ops;
+    ops = ref.mnt->type->ops;
+    vp = vfs_synth_vpath(ref.mnt, ref.node);
+    if (!big && !vp) {
         n = ops->readlink ? ops->readlink(ref.mnt, ref.node, link, VFS_PATH_MAX) : -EINVAL;
         vfs_cached_release(&ref);
+        return readlink_put(n, link, ubuf, bufsiz);
+    }
+    if (!big && vp->kind == VNODE_SYS_LINK && vp->sysreg) {
+        n = ops->readlink_cached(ref.mnt, ref.node, link, VFS_PATH_MAX);
+    }
+    if (n >= 0) {
+        vfs_cached_release(&ref);
+    } else {
+        (void)attrs_big(&ref, &big);
+        n = readlink_found(&ref, link);
+        bkl_exit();
     }
     return readlink_put(n, link, ubuf, bufsiz);
 }
@@ -14094,8 +14119,10 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
 static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, struct kstat *kst,
                                 int *root);
 
-/** Stat a path copied once. An absolute path is canonicalized in place;
- * a relative path is joined again if the walk needs the big lock. */
+static int stat_mount_root(const struct kstat *st);
+
+/** Stat a path copied once, by the walk without the big lock and, for what
+ * that leaves, by the walk of the canonical path under it. */
 static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
 {
     struct kstat kst;
@@ -14119,7 +14146,7 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
         }
         rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
         if (rc == 0) {
-            rc = stat64_locked(absolute ? raw : joined, dir, st, follow);
+            rc = stat64_locked(full, dir, st, follow);
         }
         path_buf_put(full);
         if (big) {
@@ -15161,8 +15188,6 @@ static int32_t stat_at(int dirfd, const char __user *upath, int flags, struct ks
     return rc;
 }
 
-static int stat_mount_root(const struct kstat *st);
-
 /** Whether the inode `ino` of the mount `m`, which the caller holds and whose
  * type's attributes need no lock (`vfs_attrs_unlocked`), is the mount's root,
  * which stays the same while the mount lasts. The big lock is not needed. */
@@ -15221,23 +15246,23 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
     return rc != 0 ? rc : stat_cached_path(&up, dir, follow, kst, root);
 }
 
-/** Read the attributes of the file one walk finds (`resolve_attrs`), and
- * `*root` as `stat_at_unlocked` does, or CALL_LOCKED for a miss and for the
- * root directory of the boot root, whose fixed identity `fstatat_path` knows.
- * Any other file of a KRFFS, /proc, /sys or /dev is read as that reads it,
- * under the locks the walk took. The caller owns the path page. */
-static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
-                                struct kstat *kst, int *root)
+/** Read the attributes of the file one walk finds, by the text that `up` has
+ * begun (`walk_text_begin`, `resolve_attrs`), and `*root` as `stat_at_unlocked`
+ * does, or CALL_LOCKED for a miss and for the root directory of the boot root,
+ * whose fixed identity `fstatat_path` knows. Any other file of a KRFFS, /proc,
+ * /sys or /dev is read as that reads it, under the big lock and the locks the
+ * walk took. */
+static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, struct kstat *kst,
+                                int *root)
 {
-    const struct vpath *vp;
     struct vfs_ref ref;
     int big;
-    int32_t rc = resolve_attrs(path, up, follow || dir ? 0 : VFS_WALK_NOFOLLOW, &ref, &big);
+    int32_t rc = resolve_attrs(up, follow || dir ? 0 : VFS_WALK_NOFOLLOW, &ref, &big);
 
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
-    if (big) {
+    if (attrs_big(&ref, &big)) {
         int top = mnt_is_root(ref.mnt) && (krffs_node_t *)ref.node == krffs_fs->node;
 
         k_memset(kst, 0, sizeof(*kst));
@@ -16018,10 +16043,9 @@ static int32_t access_found(struct vfs_ref *ref, int mode, int dir, int flags)
     int32_t rc;
 
     if (vp && vp->kind == VNODE_PROC_FD_LINK && (dir || !(flags & AT_SYMLINK_NOFOLLOW))) {
-        process_t *p;
         fd_entry_t src;
 
-        rc = proc_fd_follow(vp, &p, &src, real);
+        rc = proc_fd_follow(vp, &src, real);
         if (rc == 0) {
             rc = access_fd(&src, mode, flags, dir);
             fd_peek_drop(&src);
@@ -16086,9 +16110,9 @@ static int32_t do_access(const char *name, int mode, int dir, int flags)
 /**
  * `do_access` for a caller without the big lock: a path that one walk finishes
  * (`resolve_attrs`), absolute or relative to the working or a descriptor's
- * directory (`path_from_text_unlocked`), to a file whose attributes and
- * permission need no lock of the mount's (`vfs_attrs_unlocked`), or to one of
- * a KRFFS, /proc, /sys or /dev, judged under the locks the walk took, as
+ * directory (`walk_text_begin`), to a file whose attributes and permission need
+ * no lock of the mount's (`vfs_attrs_unlocked`), or to one of a KRFFS, /proc,
+ * /sys or /dev, judged under the big lock and the locks the walk took, as
  * Linux's faccessat walks a path under RCU first (fs/open.c:465-535,
  * fs/namei.c:2651-2653). The walk charges search permission to the real ids
  * unless `flags` has AT_EACCESS, as `do_access`'s does. 0, a negative errno, or
@@ -16099,12 +16123,10 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
 {
     int real = !(flags & AT_EACCESS);
     int follow = !(flags & AT_SYMLINK_NOFOLLOW);
-    const struct vpath *vp;
+    struct unlocked_path up;
     struct vfs_ref ref;
     struct vfs_stat st;
-    char *path;
     int dir = 0, big;
-    struct unlocked_path up;
     int32_t rc;
 
     if (mode & ~(R_OK | W_OK | X_OK)) {
@@ -16114,14 +16136,12 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
     if (rc != 0) {
         return rc;
     }
-    rc = resolve_attrs(path, &up,
-                       (real ? VFS_WALK_REAL_IDS : 0) | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
-                       &ref, &big);
-    path_buf_put(path);
+    rc = resolve_attrs(
+        &up, (real ? VFS_WALK_REAL_IDS : 0) | (follow || dir ? 0 : VFS_WALK_NOFOLLOW), &ref, &big);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
-    if (big) {
+    if (attrs_big(&ref, &big)) {
         rc = access_found(&ref, mode, dir, flags);
         vfs_attrs_unlock(ref.mnt);
     } else {

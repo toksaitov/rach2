@@ -1,7 +1,6 @@
 /*
  * kirq.c: the interrupt flag saved and restored around a short region, as
- * ../../lib/kirq.h describes: read from the pushed flags register, and set or
- * cleared by its own instruction.
+ * ../../lib/kirq.h describes.
  *
  * On x86-64 the flags register is RFLAGS, pushed whole; its upper half is
  * reserved and zero, so the 32 bits kept are all of it.
@@ -9,8 +8,6 @@
 
 #include "../../lib/kirq.h"
 #include "../../lib/lockdep.h"
-
-#define EFLAGS_IF 0x200u /* interrupts are on */
 
 uint32_t kirq_save(void)
 {
@@ -27,22 +24,22 @@ uint32_t kirq_save(void)
 #endif
 }
 
-/** Only the interrupt flag is put back, by `sti` or `cli`, since `popf` takes
- * several times as long, as Linux's `arch_local_irq_restore` does since 5.12.
- * The other flags are the compiler's to lose at a call, and the direction flag
- * is clear at each. In the lock-order checker's build, the checker hears when
- * interrupts come on, with them still off (lib/lockdep.h). */
+/** By `sti` or `cli` as the flag kept says, and not by a pop of the whole
+ * register, which made an open and its close some 70 ns longer: no other flag
+ * changes in such a region. Linux has done so since 5.12
+ * (`arch_local_irq_restore`). In the lock-order checker's build, the checker
+ * hears when interrupts come on, with them still off (lib/lockdep.h). */
 void kirq_restore(uint32_t flags)
 {
 #ifdef RACH2_LOCKDEP
-    if ((flags & EFLAGS_IF) != 0 && !kirq_enabled()) {
+    if ((flags & 0x200u) != 0 && !kirq_enabled()) {
         lockdep_irqs_on((uintptr_t)(const char *)__builtin_return_address(0));
     }
 #endif
-    if (flags & EFLAGS_IF) {
-        __asm__ __volatile__("sti" : : : "memory");
+    if (flags & 0x200u) { /* EFLAGS.IF */
+        __asm__ __volatile__("sti" : : : "memory", "cc");
     } else {
-        __asm__ __volatile__("cli" : : : "memory");
+        __asm__ __volatile__("cli" : : : "memory", "cc");
     }
 }
 
@@ -57,5 +54,5 @@ int kirq_enabled(void)
 
     __asm__ __volatile__("pushfl; popl %0" : "=r"(flags) : : "memory");
 #endif
-    return (flags & EFLAGS_IF) != 0;
+    return (flags & 0x200u) != 0; /* EFLAGS.IF */
 }

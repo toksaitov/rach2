@@ -2885,6 +2885,23 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
     return 0;
 }
 
+/** The walk for a call on attributes: as `vfs_resolve_cached`, and never with
+ * the big lock. */
+int vfs_resolve_attrs(const struct vfs_ref *start, struct walk_seen *seen, const char *path,
+                      int flags, struct vfs_ref *out, int *big)
+{
+    struct vfs_name *entry;
+
+    *big = 0;
+    return vfs_resolve_cached(start, seen, path, flags, out, &entry);
+}
+
+/** The namespace lock such a walk may leave: none is left here. */
+void vfs_attrs_unlock(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 /** The working directory's path, which no unlocked row asks for, since the
  * unlocked open's row names an absolute path: "/". */
 void proc_cwd_read(const struct process *p, char *out)

@@ -83,7 +83,6 @@ enum {
     C_UNDER,
     C_UNSEEN,
     C_HERE,
-    C_UNSURE,
     C_TARGET,
     C_ALIAS,
     C_MOVING,
@@ -110,9 +109,9 @@ enum {
 };
 
 static struct cnode cn[C_NODES];
-#define C_MOUNTS 9
-static struct vfs_mount croot, cother, cunseen, cunsure, cbind, cnamed, cdcover, cdbind, crcover;
-static struct vfs_mount *cache_table[C_MOUNTS] = {&croot,  &cother,  &cunseen, &cunsure, &cbind,
+#define C_MOUNTS 8
+static struct vfs_mount croot, cother, cunseen, cbind, cnamed, cdcover, cdbind, crcover;
+static struct vfs_mount *cache_table[C_MOUNTS] = {&croot,  &cother,  &cunseen, &cbind,
                                                   &cnamed, &cdcover, &cdbind,  &crcover};
 /* The model's walk sequence, which reading `moving` or `d:` moves. */
 static uint64_t walk_seq;
@@ -535,19 +534,18 @@ const char *proc_cwd(const struct process *p)
     return "/";
 }
 
-/** Every mount is in the fixture's one mount namespace. */
+/** Every mount is in the fixture's one mount namespace but the model's
+ * `cunseen`, which is another's. */
 int vfs_mount_seen(const struct vfs_mount *m)
 {
-    (void)m;
-    return 1;
+    return m != &cunseen;
 }
 
-/** And a walk without the big lock reads that namespace's view in the set's
- * first word: of the model's mounts, `cunseen` is another namespace's and
- * whether this one sees `cunsure` the word cannot say. */
-int vfs_mount_seen_word(const struct vfs_mount *m)
+/** Whether two sets of namespaces are the same, which only a mount below one
+ * out of view asks: no row has one. */
+int idset_same(const struct idset *a, const struct idset *b)
 {
-    return m == &cunseen ? 0 : m == &cunsure ? -1 : 1;
+    return a == b;
 }
 
 /** The fixture's types keep no name cache: each lookup goes to the type. */
@@ -564,7 +562,7 @@ static void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
     (void)name;
 }
 
-/** Nor anything to keep. */
+/** Nor to keep of what a call left of a name. */
 static void dcache_set(struct vfs_mount *mnt, void *dir, const char *name, void *node)
 {
     (void)mnt;
@@ -732,6 +730,15 @@ int walk_seen_still(struct walk_seen *s)
     return walk_seq == s->seq;
 }
 
+/** The same, between two steps of a walk. */
+int walk_seen_calm(struct walk_seen *s)
+{
+    return walk_seq == s->seq;
+}
+
+/* No row arms the walk gate. */
+int walk_gate_pid;
+
 /** A walk that goes again keeps no change back here. */
 void vfs_seq_lost(uint32_t times)
 {
@@ -817,7 +824,7 @@ int vfs_stamp_still(const struct vfs_stamp *st)
     return !st->on || vfs_seq_still(st->seq);
 }
 
-/** The same, for a look before the hand-off. */
+/** Whether `st` still holds, for a look before the hand-off. */
 int vfs_stamp_holds(const struct vfs_stamp *st)
 {
     return vfs_stamp_still(st);
@@ -1762,7 +1769,7 @@ static void locked_walks(void)
 /** Lay out the model: its root with a directory and its file, links to
  * that file relative, absolute and through "/", a slow link, a directory
  * another mount of the model covers, one another namespace's mount covers,
- * one under a mount the namespace word cannot judge, a file a file bind
+ * a file a file bind
  * covers with a link to it, the link that moves the root, and links that
  * climb a `..` from the root, from a covering mount's root and from a
  * nameless mount's root. That mount, entered as /data, holds Wine's prefix
@@ -1786,7 +1793,6 @@ static void cache_layout(void)
     cnode_set(C_UNDER, C_COVER, "inner", 0100644u, NULL, 0);
     cnode_set(C_UNSEEN, C_ROOT, "unseen", 0040755u, NULL, 0);
     cnode_set(C_HERE, C_UNSEEN, "here", 0100644u, NULL, 0);
-    cnode_set(C_UNSURE, C_ROOT, "unsure", 0040755u, NULL, 0);
     cnode_set(C_TARGET, C_ROOT, "target", 0100644u, NULL, 0);
     cnode_set(C_ALIAS, C_ROOT, "alias", 0120777u, "/target", 1);
     cnode_set(C_MOVING, C_ROOT, "moving", 0120777u, "/bin/tool", 1);
@@ -1822,8 +1828,6 @@ static void cache_layout(void)
     cother.covered = &cn[C_COVER];
     cunseen.root = &cn[C_OROOT];
     cunseen.covered = &cn[C_UNSEEN];
-    cunsure.root = &cn[C_OROOT];
-    cunsure.covered = &cn[C_UNSURE];
     cbind.root = &cn[C_SOURCE];
     cbind.covered = &cn[C_TARGET];
     croot.covered_path = "/";
@@ -1948,7 +1952,7 @@ static void cached_walks_covered(void)
  * (fs/namei.c:970-1000, 1877-1882), "/" among them, and reads any other link
  * once it has its holds (fs/namei.c:1860-1870); it crosses a covering mount
  * its namespace sees, as __follow_mount_rcu (fs/namei.c:1521-1563), stays on
- * the directory under one it does not, and gives up at one it cannot judge. A
+ * the directory under one it does not. A
  * file bind's crossing drops the last name's record, which names the covered
  * file. An absolute link met after the root moved gives up. It enters a
  * nameless mount by its name from its parent's root, as mount_named does, and
@@ -2002,10 +2006,6 @@ static void cached_walks(void)
           "it crosses a covering mount onto that mount's root");
     check(cached_at("/unseen/here", NULL, &croot, C_HERE) == 0,
           "and stays under a mount that another namespace sees");
-    check(cached_at("/unsure/here", NULL, &croot, C_HERE) == VFS_CACHED_MISS,
-          "and gives up at a mount whose namespace it cannot judge");
-    check(one_at("/unsure/here", &croot, C_HERE) == full_at("/unsure/here", &croot, C_HERE),
-          "which the walk that takes the big lock for the step judges as one under it does");
     check(cached_at("/bin/tool", &entry, &croot, C_TOOL) == 0 && entry != NULL &&
               names_taken == 1 && names_put == 0,
           "it records a regular file's last name");

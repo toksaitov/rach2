@@ -62,6 +62,9 @@ void vfs_seq_end(void);
 #define WALK_PLACES  0x1 /* the places': a mount, and any change not below */
 #define WALK_RENAME  0x2 /* the renames', for a path made from a directory up */
 #define WALK_OTHERS  0x4 /* the others': a name on a type whose names have no counts */
+#define WALK_TABLES                                                 \
+    0x9 /* the places' and the tables': an entry of /sys, a node of \
+         * /dev or a name made under /dev */
 
 /** `vfs_seq_begin` and `vfs_seq_end`, which are of WALK_PLACES, for a change
  * of `kind`, the same at both. WALK_COUNTED is a change that the count of a
