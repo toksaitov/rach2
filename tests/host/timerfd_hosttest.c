@@ -506,6 +506,20 @@ static void blank(struct ktimer *t)
     hrtimer_init(&t->hr, ktimer_run);
 }
 
+/** Arm `t` from `s` in a hold of the timers' lock, as `set_and_report` does. */
+static int32_t arm(struct ktimer *t, int flags, const struct setting *s)
+{
+    struct arm_test test = {0, 0};
+    uint32_t irq = spin_lock_irqsave(&timer_lock);
+    int32_t rc = arm_locked(t, flags, s, &test);
+
+    timer_unlock(irq);
+    if (test.waited) {
+        test_arm_check(t, test.before);
+    }
+    return rc;
+}
+
 /** A nonblocking descriptor over a timer armed as tick 1000 begins to
  * expire every tick from the next, and the tick of its first expiration,
  * with the clock left at the start of that tick, so that a read finds that
