@@ -1,6 +1,6 @@
 # How the eleventh system is put together
 
-The eleventh system is a kernel alone, over the tenth, 3fb7b9877 ([tenth.md](tenth.md)). It is `later/eleventh`, and is not closed yet. A branch goes in when a second reader has said yes to it. Written on 24 December 2026; times are UTC+6.
+The eleventh system is a kernel alone, over the tenth, 3fb7b9877 ([tenth.md](tenth.md)). It is `later/eleventh`, closed at 03:33 at 216144a3e, kernel `b914ef089133`. A branch went in when a second reader had said yes to it. Written on 24 December 2026; times are UTC+6.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
@@ -9,8 +9,10 @@ The eleventh system is a kernel alone, over the tenth, 3fb7b9877 ([tenth.md](ten
 | One sentence in ext2's Readme on the bytes of a shared mapping, a5b434102 | |
 | `later/exec-commit` 801a3cabe: Linux's `exec_update_lock` and `cred_guard_mutex` | 03:22, with the repair below |
 | `later/unix-calls` d3ed887d2: a poll wakes only for the kinds of change it asks for | 03:22 |
+| `later/first-repairs` a30f05c8a: `setgroups` waits for the group map, and `kill` finds a process beside another thread's `execve` | 03:33, with the second repair below |
+| One sentence in `nix/Readme.md`, 24a580b5a, which gives the system a path of its own | |
 
-Still to come: `later/first-repairs`, two faults of the installed tenth, and the one walk ([one-walk.md](one-walk.md)).
+The one walk ([one-walk.md](one-walk.md)) waits for the version after.
 
 ## A holder of `exec_update_lock` waits for nothing
 
@@ -32,6 +34,34 @@ a534618ae has both take a reference in the hold, and look in the set or make the
 
 The first form of the program hung on a good kernel. Its tracer did not wait for a tracee that `PTRACE_INTERRUPT` answered `ESRCH` for. An ended tracee answers that here and 0 on Linux, so the tracer kept it, and its parent was never told. This difference is for the later list.
 
+## A thread that is still built is not an old leader
+
+de5411d66 has `kill` go on when the record it found is off the list and its process lives, since another thread's `execve` may have taken the leader's place. A thread that its `clone` still builds looks the same: its record is not in use yet, and its process lives. `clone` stores the thread's number for its siblings before it makes the thread one of the process, so a sibling could send to it. `tgkill` then answered 0 and dropped the signal, where the tenth answered `ESRCH`.
+
+a30f05c8a tells the two apart by `exit_begun`, which every thread sets as it ends and a thread being built has not. The same commit has `procfs_resolve_id` read a thread and its leader between two moves of the index; that gap is by the code alone.
+
+[eleventh/early-tid.c](eleventh/early-tid.c) sends to each thread the moment its number is stored, for 8 s or until `clone` fails (below), on x86-64:
+
+| Kernel | Sends answered 0 | Of them lost | `ESRCH` |
+|---|---:|---:|---:|
+| The tenth | 3,375 | 0 | 6,318 |
+| de5411d66 alone, `33a3b27e4b8a` | 9,601 | 3,612 | 0 |
+| de5411d66 in the eleventh, `8f38b9ff6084` | 21,168 | 8,852 | 0 |
+| The closed head | 59,748 | 0 | 58,747 |
+| The closed head, lock checker's | 2,631 | 0 | 2,070 |
+
+[eleventh/leader-exec.c](eleventh/leader-exec.c) has a process run itself again from its second thread, some 20,000 times in 20 s, while three threads of its parent call it by its number. The process lives throughout:
+
+| Answered `ESRCH` | The tenth | The closed head |
+|---|---:|---:|
+| `kill`, 106 to 108 million calls | 154 | 0 |
+| `tgkill`, 136 million | 195 | 0 |
+| `prlimit`, 63 to 64 million | 0 | 0 |
+
+## `ENOMEM` from `clone` on a small guest
+
+For the later list; the tenth has it too. `early-tid.c` alone on a guest of 512 MiB often ends after 1 to 3 s with `ENOMEM`, with 277 MB of memory free. It then makes some 22,000 threads a second. The records and stacks of ended threads wait for a grace period, 4,582 of them in the run that was measured, and they fill the heap's region of 256 MiB. All were back 20 ms later, and nothing leaks. The region is an eighth of memory above 2 GiB, so a PC of 16 GiB has eight times the room. Linux's allocator waits where this heap answers at once.
+
 ## Checked
 
 Once each, on 6a93defa4 unless said, on x86-64, i686 and the lock checker's kernel:
@@ -45,4 +75,13 @@ Once each, on 6a93defa4 unless said, on x86-64, i686 and the lock checker's kern
 | Paths beside renames, the short race of names and mounts, the race of names on ext2, the timers and the sleeps, before the join of `later/unix-calls` | 0 faults, no report |
 | The writes of a small file and of a set-up, before that join too | the tenth's, 22 and 4,996 |
 
-Not checked: `exec-locks.c` on i686, the LENOVO, a desktop, the suites, and `runtime` of ext2cut, which runs once on the closed head.
+Once each on the code of the closed head:
+
+| Check | Result |
+|---|---|
+| The three kernels link | yes |
+| `runtime` of ext2cut, in memory | pass, 6,295 cuts |
+| `exec-locks.c` on the lock checker's kernel | 0 `EINTR`, no report |
+| The host tests `proc_ref`, `procfs`, `open`, `ptrace`, `syscall` and `corefile` | pass |
+
+Not checked: the forced programs on i686, the closed head on the LENOVO, a desktop, the suites.
