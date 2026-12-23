@@ -15,6 +15,7 @@
  * counted, which a suspend waits for the count to move past; and the queue
  * the suspender sleeps on, made at the first suspend. */
 static struct process *suspender;
+static const struct process *kept; /* the thread a suspend does not hold (`suspend_keep`) */
 static volatile uint32_t wakes;
 static wait_queue_t suspend_wq;
 static int suspend_ready;
@@ -62,7 +63,12 @@ int suspend_to_idle(void)
 
 int suspend_lets_run(const struct process *p)
 {
-    return !suspender || p == suspender;
+    return !suspender || p == suspender || p == kept;
+}
+
+void suspend_keep(const struct process *p)
+{
+    kept = p;
 }
 
 void suspend_wake(void)

@@ -2597,15 +2597,6 @@ unsigned int arch_atomic_cmpxchg(volatile unsigned int *p, unsigned int old, uns
     return was;
 }
 
-/** 0: no USB disk has work. */
-int usbdisk_pending(void)
-{
-    return 0;
-}
-
-/* No USB disk has work for the entry's choice of the big lock. */
-volatile int usbdisk_waiting;
-
 /** The loopback backlog is empty in these rows, so the drain at a return to
  * user mode (`syscall_loop_drain`) takes no lock. */
 int ip_loop_pending(void)
