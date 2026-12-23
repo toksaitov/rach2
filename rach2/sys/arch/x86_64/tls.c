@@ -393,9 +393,12 @@ uintptr_t tls_selector_base(const process_t *t, unsigned int sel)
     unsigned int entry = sel >> 3;
 
     if ((sel & 4u) != 0) {
-        const uint64_t *ldt = t->mm ? t->mm->ldt : NULL;
+        struct mm *mm = proc_get_mm(t);
+        const uint64_t *ldt = mm ? mm->ldt : NULL;
+        uintptr_t base = ldt && entry < mm->ldt_entries ? desc_base(ldt[entry]) : 0;
 
-        return ldt && entry < t->mm->ldt_entries ? desc_base(ldt[entry]) : 0;
+        mm_put(mm);
+        return base;
     }
     if (entry < GDT_TLS_MIN || entry > GDT_TLS_MAX) {
         return 0;

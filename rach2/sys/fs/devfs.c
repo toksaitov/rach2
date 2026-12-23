@@ -1175,7 +1175,7 @@ static int32_t loop_node_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
             return -EINVAL;
         }
     }
-    if (fd_peek_hold(current_proc->fds, (int)fd, &file) != 0) {
+    if (fd_peek_hold(current_proc, (int)fd, &file) != 0) {
         return -EBADF;
     }
     rc = file.type == FD_TYPE_FILE && file.ofd ? 0 : -EBADF;

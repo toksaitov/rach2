@@ -660,8 +660,8 @@ static int may_inspect(const process_t *t)
     }
     return current_proc->ruid == t->ruid && current_proc->ruid == t->euid &&
            current_proc->ruid == t->suid && current_proc->rgid == t->rgid &&
-           current_proc->rgid == t->egid && current_proc->rgid == t->sgid &&
-           (!t->mm || t->mm->dumpable) && proc_caps_cover(current_proc, t, 0);
+           current_proc->rgid == t->egid && current_proc->rgid == t->sgid && proc_dumpable(t) &&
+           proc_caps_cover(current_proc, t, 0);
 }
 
 /**
@@ -860,14 +860,13 @@ long sys_move_pages(isr_params_t *params)
             return -EPERM;
         }
     }
-    mm = t->mm;
+    mm = proc_get_mm(t);
     if (!mm) {
         return -EINVAL;
     }
     user[0] = SC_ARG(params, 2);
     user[1] = SC_ARG(params, 3);
     user[2] = SC_ARG(params, 4);
-    mm_get(mm);
     rc = user[1] ? pages_move(mm, SC_ARG(params, 1), user)
                  : pages_stat(mm, SC_ARG(params, 1), user[0], user[2]);
     mm_put(mm);

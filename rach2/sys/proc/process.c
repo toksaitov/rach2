@@ -1166,6 +1166,7 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         ruid = parent->ruid;
     }
     k_memset(p, 0, sizeof(*p));
+    spin_lock_init(&p->alloc_lock, "alloc_lock");
     p->start_ticks = tick_count();
     p->fpu = fpu_area_alloc();
     if (!p->fpu) {
@@ -1282,6 +1283,7 @@ void proc_ref_put(process_t *p)
 
 void free_process(process_t *proc)
 {
+    struct fs_struct *fs;
     uint32_t flags;
 
     if (!proc) {
@@ -1324,14 +1326,18 @@ void free_process(process_t *proc)
     if (proc == proc_idle) {
         proc_idle = NULL;
     }
-    if (proc->fds && fd_table_put(proc)) {
-        fd_table_delete(proc->fds);
+    if (fd_table_put(proc)) {
+        fd_table_drop(proc);
     }
     kfree(proc->fd_held);
     proc->fd_held = NULL;
-    if (proc->fs && ref_put(&proc->fs->refs)) {
-        kfree(proc->fs->cwd_long);
-        kfree(proc->fs);
+    flags = task_lock(proc);
+    fs = proc->fs;
+    proc->fs = NULL;
+    task_unlock(proc, flags);
+    if (fs && ref_put(&fs->refs)) {
+        kfree(fs->cwd_long);
+        kfree(fs);
     }
     seccomp_release(proc);
     ns_release(proc);

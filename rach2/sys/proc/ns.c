@@ -218,7 +218,9 @@ struct pidns *proc_pidns(const process_t *p)
     return p && p->pidns ? p->pidns : &init_pidns;
 }
 
-/** The set of `p`'s other namespaces, the first set where it has none. */
+/** The set of `p`'s other namespaces, the first set where it has none: the
+ * calling thread's own, or another's while the caller holds the lock of its
+ * record (`task_lock`). */
 static struct nsset *proc_nsset(const process_t *p)
 {
     return p && p->nsset ? p->nsset : &init_nsset;
@@ -1228,6 +1230,19 @@ static void nsset_put(struct nsset *s)
     kfree(s);
 }
 
+/** Make `set`, whose reference is the caller's to give, or NULL the set of
+ * `p`'s other namespaces, under the lock of its record, and drop the
+ * reference to the one it had, as Linux's switch_task_namespaces does. */
+static void nsset_give(process_t *p, struct nsset *set)
+{
+    uint32_t flags = task_lock(p);
+    struct nsset *was = p->nsset;
+
+    p->nsset = set;
+    task_unlock(p, flags);
+    nsset_put(was);
+}
+
 /** Half the threads Linux would allow the machine's memory, `max_threads`
  * as fork.c's set_max_threads takes it: the first user namespace's limits
  * of each kind, as Linux's `init_user_ns` has them. */
@@ -1630,7 +1645,7 @@ int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags)
     } else if (set != &init_nsset) {
         ref_get(&set->refs);
     }
-    child->nsset = set == &init_nsset ? NULL : set;
+    nsset_give(child, set == &init_nsset ? NULL : set);
     if (flags & CLONE_NEWNS) {
         vfs_mntns_moved(child);
     }
@@ -1660,8 +1675,7 @@ void ns_release(process_t *p)
         ns_put(&p->pidns->c);
         p->pidns = NULL;
     }
-    nsset_put(p->nsset);
-    p->nsset = NULL;
+    nsset_give(p, NULL);
 }
 
 /** Whether `uid` is root in `p`'s user namespace. */
@@ -1791,8 +1805,7 @@ long sys_unshare(isr_params_t *params)
         ns_caps_fill(self);
     }
     if (set) {
-        nsset_put(self->nsset);
-        self->nsset = set;
+        nsset_give(self, set);
     }
     if (flags & CLONE_NEWNS) {
         vfs_mntns_moved(self);
@@ -1959,7 +1972,8 @@ int32_t nsfs_open(struct ns_common *c, uint32_t oflag)
 
 struct ns_common *ns_of(const process_t *p, int kind)
 {
-    struct ns_common *c;
+    struct ns_common *c = NULL;
+    uint32_t flags = task_lock(p);
 
     switch (kind) {
     case NS_USER:
@@ -1984,9 +1998,12 @@ struct ns_common *ns_of(const process_t *p, int kind)
         c = &proc_cgroupns(p)->c;
         break;
     default:
-        return NULL;
+        break;
     }
-    ns_get(c);
+    if (c) {
+        ns_get(c);
+    }
+    task_unlock(p, flags);
     return c;
 }
 
@@ -2093,8 +2110,7 @@ static int32_t setns_commit(process_t *self, struct ns_common *const ns[NS_KINDS
         }
         ns_get(c);
     }
-    nsset_put(self->nsset);
-    self->nsset = set;
+    nsset_give(self, set);
     if (ns[NS_MNT]) {
         vfs_mntns_joined(self);
     }

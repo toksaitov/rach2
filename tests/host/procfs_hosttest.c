@@ -777,13 +777,37 @@ int mm_get_live(struct mm *mm)
     return 1;
 }
 
-/** Drop a user's count of `mm`. The users together have one hold, which
- *  the last user's put gives back. */
+/** Drop a user's count of `mm`, or nothing for NULL. The users together have
+ *  one hold, which the last user's put gives back. */
 void mm_put(struct mm *mm)
 {
-    if (--mm->users == 0) {
+    if (mm && --mm->users == 0) {
         mm_unhold(mm);
     }
+}
+
+/** The address space of `p` with a user's count, or NULL, as mm.c gives it. */
+struct mm *proc_get_mm(const struct process *p)
+{
+    if (p->mm) {
+        mm_get(p->mm);
+    }
+    return p->mm;
+}
+
+/** The address space of `p` with a hold on its record alone, or NULL. */
+struct mm *proc_hold_mm(const struct process *p)
+{
+    if (p->mm) {
+        mm_hold(p->mm);
+    }
+    return p->mm;
+}
+
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
+{
+    return !p->mm || p->mm->dumpable == 1u;
 }
 
 /** Make `dir` the current page directory. */
@@ -858,12 +882,6 @@ int copy_from_user(void *dst, const void __user *src, size_t n)
     }
     k_memcpy(dst, (const void __force *)src, n);
     return 0;
-}
-
-/** The descriptor table's size, as fd.c reports it. */
-int fd_table_cap(const fd_table_t *t)
-{
-    return t ? t->cap : 0;
 }
 
 /** Whether descriptor `fd` of `t` is open and not closing, as fd.c has it. */
@@ -978,11 +996,33 @@ struct vfs_mount *vfs_root_mount(void)
     return &root_mount;
 }
 
-/** The working directory of `p`, "/", which no row reads. */
-const char *proc_cwd(const struct process *p)
+/** The path of the working directory of `p`, "/", which no row reads. */
+int proc_cwd_of(const struct process *p, char *buf, int cap)
 {
-    (void)p;
-    return "/";
+    if (!p->fs) {
+        return -ENOENT;
+    }
+    if (cap > 0) {
+        buf[0] = '/';
+    }
+    return cap > 0;
+}
+
+/** The root or the working directory of `p`, as pathbuf.c reads them. */
+int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
+{
+    if (!p->fs) {
+        return -ENOENT;
+    }
+    out->mnt = root ? p->fs->root_mnt : p->fs->cwd_mnt;
+    out->node = root ? p->fs->root_node : p->fs->cwd_node;
+    return 0;
+}
+
+/** The file-creation mask of `p`, or -1. */
+int proc_umask_of(const struct process *p)
+{
+    return p->fs ? (int)p->fs->umask : -1;
 }
 
 /** Model path reconstruction on a mounted file system and the reader's root. */
@@ -1041,9 +1081,9 @@ void fd_ofd_unref(struct open_file *file)
 }
 /* A peek with a hold, as syscall_fs.c's: the copy and a hold on its
  * description, which the matching drop gives back. */
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    if (fd_peek(table, fd, out, FD_PEEK_REF) != 0) {
+    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
         return -EBADF;
     }
     if (out->ofd) {
@@ -1062,7 +1102,7 @@ void fd_peek_drop(struct fd_entry *copy)
 struct fd_kept {
     struct fd_entry e;
 };
-struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry, int *err)
+struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
 {
     struct fd_kept *k = kmalloc(sizeof(*k));
 
@@ -1070,7 +1110,7 @@ struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry,
         *err = -ENOMEM;
         return NULL;
     }
-    if (fd_peek_hold(table, fd, &k->e) != 0) {
+    if (fd_peek_hold(p, fd, &k->e) != 0) {
         kfree(k);
         *err = -EBADF;
         return NULL;

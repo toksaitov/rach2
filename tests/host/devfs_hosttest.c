@@ -245,9 +245,9 @@ block_device_t *loop_node_device(int index, int write, int32_t *err)
 }
 
 /** No row passes a descriptor to a loop ioctl: -EBADF. */
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    (void)table;
+    (void)p;
     (void)fd;
     (void)out;
     return -EBADF;

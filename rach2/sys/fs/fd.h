@@ -485,11 +485,21 @@ void fd_table_delete(fd_table_t *table);
  * its sharers; the reference is the caller's, the one a new table has. */
 void fd_table_join(fd_table_t *table, struct process *p);
 
-/** Give up `p`'s reference to its table: 1 when it is the last, which the
- * caller then releases and deletes, `p` still its sharer; 0 when other
- * sharers keep it, with `p` taken off its list and its `fds` cleared, and
- * when `p` has no table. */
+/** Give up `p`'s reference to its table: 1 when it is the last, whose
+ * descriptors the caller then releases and which it frees by
+ * `fd_table_drop`, `p` still its sharer; 0 when other sharers keep it, with
+ * `p` taken off its list and its `fds` cleared, and when `p` has no table. */
 int fd_table_put(struct process *p);
+
+/** Take from `p` the table whose last reference `fd_table_put` said it has,
+ * and free it. */
+void fd_table_drop(struct process *p);
+
+/** Make `own`, a table of no sharer, the table of `p` in place of the one it
+ * has, in one step, so that no reader finds `p` with none. The table it had,
+ * when `p` was its last sharer, for the caller to release and delete; NULL
+ * when other sharers keep it. */
+fd_table_t *fd_table_replace(fd_table_t *own, struct process *p);
 
 /** Take another reference to `table` for the CLONE_FILES child `child`,
  * make it `child`'s table and list `child` among its sharers, first giving
@@ -528,6 +538,13 @@ const fd_entry_t *fd_gone_entry(const fd_table_t *table, int i);
 /** Take and give back `table`'s lock, for a walk over its slots; the walk
  * does not sleep. */
 uint32_t fd_table_lock(fd_table_t *table);
+
+/** The table of `p`, any thread, with its lock held and the flags for
+ * `fd_table_unlock` in `*flags`; NULL, with no lock held, when `p` has none.
+ * The table is found under the record's lock (`task_lock`), which goes once
+ * the table's is had, since `p` leaves a table only under both: Linux's
+ * fget_task reads `files` under task_lock likewise. */
+fd_table_t *fd_table_lock_of(const struct process *p, uint32_t *flags);
 void fd_table_unlock(fd_table_t *table, uint32_t flags);
 
 /**
@@ -631,21 +648,21 @@ fd_entry_t *fd_get(fd_table_t *table, int fd);
 /** `fd_peek`'s `ref`: a reference to the description. */
 #define FD_PEEK_REF 1
 
-/** A copy of the entry for `fd` in `table`, another process's or the
- * caller's own, into `*out`, taken under the lock, with a reference to its
- * description when `ref` is FD_PEEK_REF (0 for none), which the caller
- * gives back as a descriptor in flight is released; 0, or -EBADF when
- * `fd_get` would find nothing. */
-int fd_peek(fd_table_t *table, int fd, fd_entry_t *out, int ref);
+/** A copy of the entry for `fd` of `p`, another process or the caller, into
+ * `*out`, taken under its table's lock (`fd_table_lock_of`), with a reference
+ * to its description when `ref` is FD_PEEK_REF (0 for none), which the caller
+ * gives back as a descriptor in flight is released; 0, or -EBADF when `p`
+ * has no table or `fd_get` would find nothing. */
+int fd_peek(const struct process *p, int fd, fd_entry_t *out, int ref);
 
 /** Whether `e`, an entry of a table whose lock the caller holds, is open:
  * published and not closing, as `fd_get` and `fd_peek` find it. Its
  * description and objects stay while the lock is held. */
 int fd_entry_open(const fd_entry_t *e);
 
-/** The lowest open descriptor (`fd_entry_open`) of `table` at or above
- * `from`, or -1 for none; the table's lock is taken. */
-int fd_next_open(fd_table_t *table, int from);
+/** The lowest open descriptor (`fd_entry_open`) of `p` at or above `from`,
+ * or -1 for none or no table; its table's lock is taken. */
+int fd_next_open(const struct process *p, int from);
 
 /** Change the flags of `e`, a slot of `table`: clear `clear`, then set
  * `set`, under the lock, so that no close's mark is lost. */

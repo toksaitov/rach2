@@ -592,10 +592,16 @@ int32_t siginfo_from_caller(uintptr_t from, int sig, int32_t *given, struct k_si
     return 0;
 }
 
-/** Nothing: the tracee's address space is static. */
-void mm_get(struct mm *mm)
+/** Whether the address space of `p` is dumpable, as mm.c has it. */
+int proc_dumpable(const struct process *p)
 {
-    (void)mm;
+    return !p->mm || p->mm->dumpable == 1u;
+}
+
+/** The tracee's address space, which is static: no count is taken. */
+struct mm *proc_get_mm(const struct process *p)
+{
+    return p->mm;
 }
 
 /** Nothing: the tracee's address space is static. */

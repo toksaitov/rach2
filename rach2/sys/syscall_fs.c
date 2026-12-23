@@ -3424,7 +3424,8 @@ static void path_expand_links(char *path)
             break;
         }
         if (vp.kind == VNODE_PROC_FD_LINK) {
-            fd_entry_t *own = p->fds == current_proc->fds ? fd_get(p->fds, vp.procfd) : NULL;
+            fd_entry_t *own =
+                p->fds == current_proc->fds ? fd_get(current_proc->fds, vp.procfd) : NULL;
 
             if (own && (own->type == FD_TYPE_DIR || own->type == FD_TYPE_SYNTH_DIR)) {
                 n = fd_dir_path(own, text, VFS_PATH_MAX, NULL) == 0 ? (int)k_strlen(text) : -1;
@@ -3981,13 +3982,13 @@ static void dup_fill(fd_entry_t *dst, const fd_entry_t *src, int cloexec)
 
 /**
  * A new descriptor that shares the description of descriptor `procfd` of
- * the table `fds`, as dup(2) shares it, close-on-exec where `flags` has
+ * the process `p`, as dup(2) shares it, close-on-exec where `flags` has
  * O_CLOEXEC, and an O_PATH descriptor where it has PROC_FD_SHARE_PATH. The
  * source is looked up again once the slot is had, under its table's lock
  * and with a reference to its description, since its owner may have closed
  * it meanwhile. Returns the descriptor or a negative errno.
  */
-static int32_t proc_fd_share(fd_table_t *fds, int procfd, int flags)
+static int32_t proc_fd_share(const process_t *p, int procfd, int flags)
 {
     fd_entry_t src;
     fd_entry_t *dst;
@@ -3996,7 +3997,7 @@ static int32_t proc_fd_share(fd_table_t *fds, int procfd, int flags)
     if (fd < 0) {
         return fd;
     }
-    if (fd_peek(fds, procfd, &src, FD_PEEK_REF) != 0) {
+    if (fd_peek(p, procfd, &src, FD_PEEK_REF) != 0) {
         fd_free(current_proc->fds, fd);
         return -ENOENT;
     }
@@ -4047,17 +4048,16 @@ static int32_t proc_fd_hold(const struct vpath *vp, process_t **owner, fd_entry_
     int pid = procfs_resolve_id(vp);
     process_t *p = pid < 0 ? NULL : get_process((uint32_t)pid);
 
-    if (!p || p->state == PROC_UNUSED || !p->fds || vp->procfd < 0 ||
-        fd_peek_hold(p->fds, vp->procfd, src) != 0) {
+    if (!p || p->state == PROC_UNUSED || vp->procfd < 0 || fd_peek_hold(p, vp->procfd, src) != 0) {
         return -ENOENT;
     }
     *owner = p;
     return 0;
 }
 
-int fd_peek_hold(struct fd_table *table, int fd, struct fd_entry *out)
+int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
 {
-    if (fd_peek(table, fd, out, FD_PEEK_REF) != 0) {
+    if (fd_peek(p, fd, out, FD_PEEK_REF) != 0) {
         return -EBADF;
     }
     if (out->type == FD_TYPE_SOCKET && out->sock) {
@@ -4071,7 +4071,7 @@ void fd_peek_drop(struct fd_entry *copy)
     fd_release_objects(copy);
 }
 
-struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry, int *err)
+struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
 {
     struct fd_kept *k = kmalloc(sizeof(*k));
     uint32_t flags;
@@ -4080,7 +4080,7 @@ struct fd_kept *fd_keep(struct fd_table *table, int fd, struct fd_entry **entry,
         *err = -ENOMEM;
         return NULL;
     }
-    if (fd_peek_hold(table, fd, &k->e) != 0) {
+    if (fd_peek_hold(p, fd, &k->e) != 0) {
         kfree(k);
         *err = -EBADF;
         return NULL;
@@ -4371,7 +4371,7 @@ static int32_t proc_fd_open_from(const struct vpath *vp, process_t *p, fd_entry_
     if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
         return -ENOTDIR;
     }
-    return proc_fd_share(p->fds, vp->procfd, flags);
+    return proc_fd_share(p, vp->procfd, flags);
 }
 
 int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held)
@@ -11757,7 +11757,7 @@ static int32_t synth_fd_stat(int pid, int fd, struct kstat *kst)
     fd_entry_t e;
     int32_t rc;
 
-    if (!p || !p->fds || fd_peek_hold(p->fds, fd, &e) != 0) {
+    if (!p || fd_peek_hold(p, fd, &e) != 0) {
         return -ENOENT;
     }
     rc = fstat_getattr(&e, kst);
@@ -12892,7 +12892,7 @@ static int32_t proc_fd_open_path_from(const struct vpath *vp, process_t *p, fd_e
     if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
         return -ENOTDIR;
     }
-    fd = proc_fd_share(p->fds, vp->procfd, flags | PROC_FD_SHARE_PATH);
+    fd = proc_fd_share(p, vp->procfd, flags | PROC_FD_SHARE_PATH);
     return fd;
 }
 
@@ -23204,7 +23204,7 @@ static int synth_proc_dirent(const struct synth_dir *sd, int *at, char *name, ui
         }
         return 0;
     }
-    i = fd_next_open(pp->fds, n);
+    i = fd_next_open(pp, n);
     if (i < 0) {
         return 0;
     }
