@@ -2352,7 +2352,7 @@ void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n)
  * listed it and no `fsync` has covered them. The batch holds none of them any
  * more (`ext2_writeback_close`). The fields are read without the file's lock:
  * a write that races the close belongs to another description, whose own close
- * lists the file.
+ * lists the file, unless this one already has, with that write.
  */
 void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
 {
@@ -2366,7 +2366,6 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
         changes == n->data_synced || changes == n->data_closed) {
         return;
     }
-    n->data_closed = changes;
     at = bcache_marks();
     flags = spin_lock_irqsave(&em->newdir_lock);
     for (i = 0; i < EXT2_CLOSED && (!e || em->closed[i].ino != 0); i++) {
@@ -2380,6 +2379,7 @@ void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n)
     } else {
         em->closed_over = at;
     }
+    n->data_closed = changes; /* listed by now, for another close that reads it */
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
 
