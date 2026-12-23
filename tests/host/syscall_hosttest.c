@@ -279,7 +279,7 @@ static void clock_to_ns(int64_t at);
  * records it first, once. */
 static int pass_at_end;
 
-/** Timer list membership is checked by process_timer_hosttest. */
+/** The timer of a sleep is checked by process_timer_hosttest. */
 void proc_timer_update(process_t *p)
 {
     (void)p;
@@ -540,19 +540,7 @@ int64_t rtc_monotonic_ns(void)
     return sec * 1000000000 + nsec;
 }
 
-/* The earliest time the interrupt between ticks is armed for, 0 for none,
- * which `schedule` brings with `wake_between`. */
-static int64_t armed_ns;
-
-/** Keep the earliest time the interrupt between ticks is armed for, as a
- * processor's timer keeps it (`timer_wake_at`). */
-void timer_wake_at(int64_t ns)
-{
-    if (armed_ns == 0 || ns < armed_ns) {
-        armed_ns = ns;
-    }
-}
-
+/* Whether `schedule` ends a sleep at its time of the monotonic clock. */
 static int wake_between;
 
 /** Whether a sleep ends between ticks: in the rows that say so
@@ -917,9 +905,9 @@ int signal_pending(void)
     return pending;
 }
 
-/* With `wake_between`, the yield of a sleeper with a time armed between
- * ticks moves the clock to that time and the interrupt there wakes it; the
- * sleep's `wakeup_ns` at the last block is `blocked_ns`. */
+/* With `wake_between`, the yield of a sleeper with a time of the monotonic
+ * clock moves the clock to that time, where its timer wakes it; the sleep's
+ * `wakeup_ns` at the last block is `blocked_ns`. */
 static int64_t blocked_ns;
 
 /**
@@ -949,9 +937,9 @@ static void ticks_pass(uint64_t n)
 
 /** One tick of the model's clock, and the timer's wake of a due sleeper, or
  * of a sleeper on real time whose clock was set since it counted its tick
- * (`rt_steps`), as `proc_wake_sleepers` wakes them; with `sibling_runs`,
- * another thread of the process runs in the tick, which the timer charges to
- * the process. */
+ * (`rt_steps`), as its timer and `proc_clock_look` wake them; with
+ * `sibling_runs`, another thread of the process runs in the tick, which the
+ * timer charges to the process. */
 static void tick(void)
 {
     ticks_pass(1);
@@ -1030,10 +1018,9 @@ void schedule(void)
     if (blocks++ == 0) {
         first_blocked_until = blocked_until;
     }
-    if (wake_between && armed_ns != 0) {
-        int64_t at = armed_ns;
+    if (wake_between && blocked_ns != 0) {
+        int64_t at = blocked_ns;
 
-        armed_ns = 0;
         clock_to_ns(at);
         wake(0);
         if (step_after_wake != 0) {
@@ -1153,7 +1140,7 @@ static void model_at(uint64_t tick)
     unarmed_unmasks = 0;
     blocked_until = first_blocked_until = 0;
     mono_held_ns = 0;
-    armed_ns = blocked_ns = 0;
+    blocked_ns = 0;
     wake_between = 0;
     signal_moves_ns = 0;
     pass_at_end = 0;
@@ -1628,7 +1615,7 @@ static void sleep_between(void)
     kernel_second_ticks = 0;
     wake_between = 1;
     tick_signals = 1;
-    CHECK(sleep_call(&p) == -EINTR && blocks == 1 && blocked_ns == 0 && armed_ns == 0,
+    CHECK(sleep_call(&p) == -EINTR && blocks == 1 && blocked_ns == 0,
           "a sleep of 10,000,000,000 s keeps no time between ticks");
     pending = 0;
     tick_signals = 0;

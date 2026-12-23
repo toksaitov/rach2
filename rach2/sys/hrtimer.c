@@ -196,10 +196,11 @@ int hrtimer_queued(struct hrtimer *timer)
     return queued;
 }
 
-void hrtimer_run(void)
+int hrtimer_run(void)
 {
     struct hrtimer_base *base = &bases[arch_cpu_id()];
     int64_t now = rtc_monotonic_ns(), soft = 0, next = 0;
+    int ran = 0;
     struct hrtimer *timer;
     void (*fn)(struct hrtimer *timer);
 
@@ -218,10 +219,12 @@ void hrtimer_run(void)
         fn = timer->fn;
         spin_unlock(&base->lock);
         fn(timer);
+        ran = 1;
         spin_lock(&base->lock);
         base->running = NULL;
     }
     base->pass = 0;
     spin_unlock(&base->lock);
     timer_queue_at(soft, next);
+    return ran;
 }

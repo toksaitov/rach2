@@ -654,7 +654,7 @@ static int hr_take(int64_t *at, int64_t now, int64_t programmed, int alone)
 /** A slice's end that comes with a tick is the tick's, which charges the
  * thread and looks at its slice too (`sched_tick`), and one that comes with
  * an event is its pass's (`timer_hr_pass`). A timer of the tree brings no
- * event, since its interrupt needs no pass over the sleepers. */
+ * event, since its interrupt needs no pass over the alarms and timerfds. */
 int apic_hr_entry(uint32_t vector)
 {
     struct hr_state *c;

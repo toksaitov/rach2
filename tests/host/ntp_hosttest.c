@@ -126,6 +126,10 @@ void timerfd_clock_was_set(void)
     cancels++;
 }
 
+/** No thread here sleeps on real time. */
+void proc_clock_look(void)
+{}
+
 /** The raw ticks the handler has not counted and the place within the
  * tick, which a row sets; none between the rows' passes. */
 void timer_phase(int *pending, uint32_t *phase)

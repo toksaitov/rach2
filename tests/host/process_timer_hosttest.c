@@ -1,13 +1,16 @@
 /**
- * Check the timer tick's part of `proc/process.c`: `proc_wake_sleepers`,
+ * Check the timers of `proc/process.c`: the alarms' pass (`proc_alarm_pass`),
  * the signals of the tick it leaves for a holder of the big lock
  * (`proc_tick_signal`, `proc_tick_signals_post`, `proc_tick_signals_own`),
- * `proc_alarm_set`, `proc_alarm_taken`, `proc_alarm_due_tick`,
- * `proc_alarm_at`, and `proc_wake_due`, the interrupt between ticks' part.
+ * `proc_alarm_set`, `proc_alarm_taken`, `proc_alarm_due_tick` and
+ * `proc_alarm_at`; and the timer of each sleeping thread
+ * (`proc_timer_update`), its function, the end of a timed wait
+ * (`proc_wait_set`) and a step of real time (`proc_clock_look`).
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * The functions `process.c` exports that the tick does not use are made
@@ -17,7 +20,8 @@
  * `signal_post` is a model that counts each signal sent to each process and,
  * unlike the kernel's, does not wake a blocked one; the run queues are a
  * model whose lock counts its takes and whose wake makes a blocked process
- * ready.
+ * ready. The threads' timers are compat/hrtimer_host.c's, which run when a
+ * row makes a pass.
  *
  * The list has a blocked process ahead of a running one, each with a timer.
  * At its tick a due timer is marked, not posted: the pass runs without the
@@ -32,36 +36,35 @@
  * once it has sent SIGALRM until the signal is taken. A setting made
  * between the mark and the post posts the marked SIGALRM, once, as Linux
  * sends it at expiry. A thread's own return posts its SIGVTALRM and SIGPROF
- * and takes it off the list. A sleeper is made
- * runnable at its deadline tick and not before, under the run queues' lock,
- * a blocked process with no deadline is never made runnable by the tick,
- * and a running process is left as it is whatever its wakeup tick says. A
- * tick that wakes a sleeper still marks the sleeper's alarm and a later
- * process's. More sleepers due than one hold of the lock wakes are all
- * woken by one pass, which still marks a timer linked behind them. The
- * count is 64 bits wide: a timer armed again across 2^32 ticks is due at
- * 2^32, the tick before serves nothing due after it, and tick 2^32 + 5
- * marks that timer and wakes the sleeper, whose deadline it is.
- * `proc_alarm_at` gives a tick past 2^32 whole. A sleep to a time of real
- * time (`rt_steps`) waits while the clock's step count stays, and a setting
- * of the clock wakes it at the next tick, before its deadline, for it to
- * count its tick again; a sleep on time since boot stays asleep.
+ * and takes it off the list. The count is 64 bits wide: a timer armed again
+ * across 2^32 ticks is due at 2^32, and `proc_alarm_at` gives a tick past 2^32
+ * whole. A pass on another processor marks an alarm that is due and arms no
+ * event of the processor that owns it.
  *
- * A sleep with a time of the monotonic clock (`wakeup_ns`) has the interrupt
- * between ticks armed for it at every pass, however far the time, whatever
- * its deadline tick, which counts from a clock that runs ahead of the tick
- * count; that interrupt, or a tick whose clock has passed the time, makes it
- * ready before its deadline tick, under the run queues' lock, and an
- * interrupt that comes before the time arms it again. A sleeper the pass
- * collected that leaves its wait and starts another before the wake, as a
- * thread whose condition came true does without the run queues' lock,
- * keeps the new wait's deadline: the wake tests the record again. One that
- * starts a new wait between the wake's test of its time and its record of
- * the expiry is not marked expired, since the record is the time tested.
- * A step of the clock between the wake's test and its record, which lets
- * the thread leave its wait, finds the pass holding the run queues' lock,
- * and the end of the wait (`proc_wait_set`), which takes that lock, reads
- * the expiry the pass recorded, so the wait ends at its time.
+ * A sleeper is made runnable at its deadline tick and not before, under the
+ * run queues' lock, and its timer is not started any more; a blocked process
+ * with no deadline and a running one with a deadline have no timer. A thread
+ * that a signal wakes has its timer stopped, and a function of it that ran
+ * already and waited for the lock wakes neither a later wait without a deadline
+ * nor one whose deadline is still to come, for which it starts the timer.
+ *
+ * A sleep with a time of the monotonic clock (`wakeup_ns`) ends at that time,
+ * before its deadline tick, and is marked expired. One whose time is later than
+ * its tick, by a poll's slack, may end from the tick on and asks for an
+ * interrupt only at its time. A timer that runs before its tick is counted
+ * starts again. Where only ticks interrupt, the tick meant ends the sleep
+ * though it comes a little before its computed time.
+ *
+ * A step of real time wakes the sleeps counted on it (`rt_steps`), for them to
+ * count again, and no other, also a thread that is marked blocked and has not
+ * switched away yet; and without a new step nothing is walked.
+ *
+ * A thread that starts a new wait between the test of its time and the record
+ * of the expiry is not marked expired, since the record is the time tested. A
+ * step of the clock between the two, which lets the thread leave its wait,
+ * finds the function holding the run queues' lock, and the end of the wait,
+ * which takes that lock, reads the expiry recorded, so the wait ends at its
+ * time.
  */
 #include "lib/kint.h"
 #include "compat/waketime_none.h"
@@ -103,6 +106,7 @@ static void proc_groups_set(struct process *p, struct group_list *list);
 static struct group_list *proc_groups_get(struct group_list *list);
 static void proc_groups_put(struct group_list *list);
 #include "proc/process.c"
+#include "compat/hrtimer_host.h"
 #include "ns_first.h"
 
 volatile uint64_t kernel_ticks;
@@ -164,9 +168,23 @@ uint64_t tick_div64(uint64_t n, uint64_t d, uint64_t *rem)
     return n / d;
 }
 
+/* A thread that leaves its wait and starts another, to the tick
+ * `restart_tick` and the time `restart_ns`, 0 for none, just before the run
+ * queues' lock is taken next: what one does whose timer's function waits for
+ * that lock. */
+static process_t *restart;
+static uint64_t restart_tick;
+static int64_t restart_ns;
+
 /** The model's run queues' lock: counted, one processor. */
 uint32_t sched_lock_take(void)
 {
+    if (restart) {
+        restart->wakeup_tick = restart_tick;
+        restart->wakeup_ns = restart_ns;
+        proc_timer_update(restart);
+        restart = NULL;
+    }
     sched_takes++;
     sched_held++;
     return 0;
@@ -180,8 +198,8 @@ void sched_lock_give(uint32_t flags)
 }
 
 /** The tick's wake, which tests the record again as the kernel's does under
- * the run queues' lock, makes a due sleeper ready and takes it off the timer
- * list, as `sched_ready_locked` does, and marks it woken; there is one
+ * the run queues' lock, makes a due sleeper ready and stops its timer, as
+ * `sched_ready_locked` does, and marks it woken; there is one
  * processor and no queue, so no interrupt is asked for. */
 int sched_wake_due_locked(process_t *p, uint64_t now)
 {
@@ -196,7 +214,7 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 }
 
 /** The wake of a timed sleeper at its time or at a setting of the clock,
- * as the kernel's under the run queues' lock: ready, off the timer list and
+ * as the kernel's under the run queues' lock: ready, its timer stopped,
  * marked woken, its deadline cleared. */
 int sched_wake_time_locked(process_t *p)
 {
@@ -216,12 +234,6 @@ static int64_t clock_ns;
 static int64_t wake_ns;
 static int wake_arms;
 
-/* A record the next arming moves to a new wait, at this tick and time,
- * as its thread would that left its wait while the pass walked the list. */
-static process_t *restart;
-static uint64_t restart_tick;
-static int64_t restart_ns;
-
 /** The model's monotonic clock. */
 int64_t rtc_monotonic_ns(void)
 {
@@ -233,11 +245,21 @@ void timer_wake_at(int64_t ns)
 {
     wake_ns = ns;
     wake_arms++;
-    if (restart) {
-        restart->wakeup_tick = restart_tick;
-        restart->wakeup_ns = restart_ns;
-        restart = NULL;
-    }
+}
+
+/** The time a tick is counted at in the model. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    return (int64_t)(tick * TICK_NS);
+}
+
+/* Whether the model's timer interrupts between ticks. */
+static int between = 1;
+
+/** Whether the model's timer interrupts between ticks. */
+int timer_wakes_between(void)
+{
+    return between;
 }
 
 /* The real-time clock's step count, which the step row moves. */
@@ -296,12 +318,38 @@ void signal_post(process_t *target, int signo)
     }
 }
 
-/** A tick at `now`: the pass without the big lock, and the post under it. */
+/** A tick at `now`, on the clock too: the threads' timers and the alarms'
+ * pass without the big lock, and the post under it. */
 static void tick_at(uint64_t now)
 {
     kernel_ticks = now;
-    proc_wake_sleepers(now);
+    clock_ns = (int64_t)(now * TICK_NS);
+    (void)hrtimers_pass();
+    proc_alarm_pass(now);
     proc_tick_signals_post();
+}
+
+/** Have `p` block with the deadline tick `tick` and the time `ns`, each 0 for
+ * none, as the switch away leaves it. */
+static void block_on(process_t *p, uint64_t tick, int64_t ns)
+{
+    p->state = PROC_BLOCKED;
+    p->woken = 0;
+    p->wakeup_fired = 0;
+    p->wakeup_tick = tick;
+    p->wakeup_ns = ns;
+    proc_timer_update(p);
+}
+
+/** Have `p` run, its wait over, with no timer. */
+static void unblock(process_t *p)
+{
+    p->state = PROC_RUNNING;
+    p->wakeup_tick = 0;
+    p->wakeup_ns = 0;
+    p->wakeup_fired = 0;
+    p->rt_steps = 0;
+    proc_timer_update(p);
 }
 
 /** A due real-time timer is marked by the pass and posted by a holder,
@@ -321,7 +369,7 @@ static void alarm_rows(void)
           "a timer not yet due is not marked");
     CHECK(proc_alarm_due_tick(&runner) == 1004, "an armed timer reports its due tick");
     kernel_ticks = 1004;
-    proc_wake_sleepers(1004);
+    proc_alarm_pass(1004);
     CHECK(runner_posts == 0 && sleeper_posts == 0 && runner.alarm_due && sleeper.alarm_due &&
               (runner.tick_sigs & (1u << SIGALRM)) && proc_tick_signals_due(),
           "a due timer is marked for a holder of the big lock, not posted");
@@ -329,9 +377,8 @@ static void alarm_rows(void)
           "and is not armed again before its post");
     CHECK(proc_alarm_due_tick(&runner) == 0,
           "a marked timer reports no time left, as Linux's inactive timer does");
-    CHECK(sched_takes > 0, "the pass takes the run queues' lock");
     kernel_ticks = 1005;
-    proc_wake_sleepers(1005);
+    proc_alarm_pass(1005);
     proc_tick_signals_post();
     CHECK(runner_posts == 1, "the post sends SIGALRM to a process that is running");
     CHECK(sleeper_posts == 1, "and to one that is asleep, once though two passes saw it due");
@@ -368,7 +415,7 @@ static void alarm_take_rows(void)
 
     proc_alarm_set(&runner, 1110, 3);
     kernel_ticks = 1110;
-    proc_wake_sleepers(1110);
+    proc_alarm_pass(1110);
     kernel_ticks = 1117;
     proc_tick_signals_post();
     proc_alarm_taken(&runner);
@@ -377,7 +424,7 @@ static void alarm_take_rows(void)
 
     proc_alarm_set(&runner, 1130, 5);
     kernel_ticks = 1130;
-    proc_wake_sleepers(1130);
+    proc_alarm_pass(1130);
     proc_alarm_set(&runner, 1150, 0);
     CHECK(runner_posts == 4 && runner.alarm_tick == 1150 && !runner.tick_sigs &&
               !runner.tick_post_linked,
@@ -406,28 +453,32 @@ static void own_rows(void)
 /** Sleepers wake at their deadline, and only blocked ones. */
 static void sleeper_rows(void)
 {
+    block_on(&sleeper, 1200, 0);
     tick_at(1199);
     CHECK(sleeper.state == PROC_BLOCKED && sleeper.wakeup_tick == 1200,
           "a sleeper is not woken before its deadline");
+    sched_takes = 0;
     tick_at(1200);
-    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && sleeper.woken,
-          "and is made runnable and marked woken at its deadline tick");
+    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && sleeper.woken &&
+              sched_takes == 1,
+          "and is made runnable and marked woken at its deadline tick, under the lock");
+    CHECK(hrtimer_left(&sleeper.sleep_timer) == -1 && !sleeper.sleep_timed,
+          "and has no timer any more");
 
-    sleeper.state = PROC_BLOCKED;
-    sleeper.woken = 0;
-    sleeper.wakeup_tick = 0;
-    proc_timer_update(&sleeper);
+    block_on(&sleeper, 0, 0);
+    CHECK(hrtimer_left(&sleeper.sleep_timer) == -1,
+          "a blocked process with no deadline has no timer");
     tick_at(1300);
-    CHECK(sleeper.state == PROC_BLOCKED, "a blocked process with no deadline is not made runnable");
-    runner.wakeup_tick = 1300;
+    CHECK(sleeper.state == PROC_BLOCKED, "and is not made runnable");
+    runner.wakeup_tick = 1301;
     proc_timer_update(&runner);
-    tick_at(1300);
-    CHECK(runner.state == PROC_RUNNING && runner.wakeup_tick == 1300,
-          "a running process is left as it is whatever its wakeup tick says");
+    CHECK(hrtimer_left(&runner.sleep_timer) == -1, "nor has a running one with a deadline");
+    tick_at(1301);
+    CHECK(runner.state == PROC_RUNNING && runner.wakeup_tick == 1301,
+          "which is left as it is whatever its wakeup tick says");
     runner.wakeup_tick = 0;
 
-    sleeper.state = PROC_BLOCKED;
-    sleeper.wakeup_tick = 1400;
+    block_on(&sleeper, 1400, 0);
     proc_alarm_set(&sleeper, 1400, 1);
     proc_alarm_set(&runner, 1400, 0);
     tick_at(1400);
@@ -435,14 +486,55 @@ static void sleeper_rows(void)
           "a tick that wakes a sleeper still marks its alarm and a later process's");
     proc_alarm_taken(&sleeper);
     CHECK(sleeper.alarm_tick == 1401, "an interval of one tick runs again at the next tick");
+    proc_alarm_set(&sleeper, 0, 0);
+}
+
+/** A thread woken before its deadline has its timer stopped, and a function
+ * that ran already touches no later wait that is not due. */
+static void stop_rows(void)
+{
+    int64_t later = 1520 * (int64_t)TICK_NS;
+
+    clock_ns = 1500 * (int64_t)TICK_NS;
+    kernel_ticks = 1500;
+    block_on(&sleeper, 1510, 0);
+    CHECK(sleeper.sleep_timed && hrtimer_left(&sleeper.sleep_timer) == 10 * (int64_t)TICK_NS,
+          "a wait of ten ticks starts its timer for the tenth");
+    sleeper.wakeup_tick = 0;
+    sleeper.state = PROC_READY;
+    proc_timer_update(&sleeper);
+    CHECK(!sleeper.sleep_timed && hrtimer_left(&sleeper.sleep_timer) == -1,
+          "a wake by a signal stops it");
+
+    block_on(&sleeper, 0, 0);
+    sleep_timer_run(&sleeper.sleep_timer);
+    CHECK(sleeper.state == PROC_BLOCKED && hrtimer_left(&sleeper.sleep_timer) == -1,
+          "a late function leaves a next wait without a deadline asleep");
+    block_on(&sleeper, 0, 1490 * (int64_t)TICK_NS);
+    sleep_timer_run(&sleeper.sleep_timer);
+    CHECK(sleeper.state == PROC_BLOCKED && sleeper.wakeup_fired == 0,
+          "and records no expiry for one whose tick a signal cleared");
+
+    block_on(&sleeper, 1510, 0);
+    restart = &sleeper;
+    restart_tick = 1522;
+    restart_ns = later;
+    tick_at(1510);
+    CHECK(restart == NULL && sleeper.state == PROC_BLOCKED && sleeper.wakeup_tick == 1522 &&
+              !sleeper.woken && sleeper.wakeup_fired == 0,
+          "a late function leaves a next wait asleep whose end is still to come");
+    CHECK(hrtimer_left(&sleeper.sleep_timer) == 10 * (int64_t)TICK_NS,
+          "and has the timer run at that wait's own time");
+    tick_at(1520);
+    CHECK(sleeper.state == PROC_READY && sleeper.woken && sleeper.wakeup_fired == later,
+          "which ends it");
+    unblock(&sleeper);
 }
 
 /** Timers and sleepers across 2^32 ticks, and `proc_alarm_at`. */
 static void wide_rows(void)
 {
-    sleeper.state = PROC_BLOCKED;
-    sleeper.wakeup_tick = 0x100000005ull;
-    proc_alarm_set(&sleeper, 0, 0);
+    block_on(&sleeper, 0x100000005ull, 0);
     proc_alarm_set(&runner, 0xFFFFFFFEu, 2);
     tick_at(0xFFFFFFFEu);
     proc_alarm_taken(&runner);
@@ -458,205 +550,183 @@ static void wide_rows(void)
     CHECK(proc_alarm_at(0xFFFFFFFFu, 1) == 0x100000000ull, "an alarm past 2^32 ticks is due whole");
 }
 
-/** More sleepers due than one hold of the run queues' lock wakes. */
+/** Many sleepers due at one tick, and an alarm of the same. */
 static void crowd_rows(void)
 {
     int i, woken;
 
     proc_alarm_set(&runner, 0, 0);
-    /* linked first, so the twenty put at the list's head come before it */
     follower.state = PROC_RUNNING;
     proc_alarm_set(&follower, 1600, 0);
+    clock_ns = 1599 * (int64_t)TICK_NS;
     for (i = 0; i < 20; i++) {
-        crowd[i].state = PROC_BLOCKED;
-        crowd[i].wakeup_tick = 1600;
-        proc_timer_update(&crowd[i]);
+        block_on(&crowd[i], 1600, 0);
     }
     tick_at(1600);
     for (i = 0, woken = 0; i < 20; i++) {
-        woken += crowd[i].state == PROC_READY && !crowd[i].timer_linked;
+        woken += crowd[i].state == PROC_READY && !crowd[i].sleep_timed;
     }
-    CHECK(woken == 20, "more sleepers due than one hold wakes are all woken by one pass");
-    CHECK(follower_posts == 1 && !follower.timer_linked,
-          "and the pass still reaches the timer after them");
+    CHECK(woken == 20, "twenty sleepers due at one tick are all woken by it");
+    CHECK(follower_posts == 1 && !follower.timer_linked, "and an alarm of that tick is posted");
 }
 
-/** A sleep to a time of real time waits while the clock's step count stays,
- * and a setting of the clock wakes it at the next tick, before its deadline;
- * a sleep on time since boot stays asleep. */
+/** A sleep to a time of real time waits while the clock is not stepped; a step
+ * wakes it before its deadline and leaves a sleep on time since boot asleep. */
 static void step_rows(void)
 {
-    proc_alarm_set(&follower, 0, 0);
-    proc_alarm_set(&sleeper, 0, 0);
-    proc_alarm_set(&runner, 0, 0);
-    sleeper.state = PROC_BLOCKED;
-    sleeper.wakeup_tick = 9000;
-    sleeper.rt_steps = 1;
-    runner.state = PROC_BLOCKED;
-    runner.wakeup_tick = 9000;
-    proc_timer_update(&sleeper);
-    proc_timer_update(&runner);
+    tick_at(1999);
+    sleeper.rt_steps = step_count;
+    block_on(&sleeper, 9000, 0);
+    block_on(&runner, 9000, 0);
+    proc_clock_look();
     tick_at(2000);
     CHECK(sleeper.state == PROC_BLOCKED && sleeper.wakeup_tick == 9000,
           "a sleep to a time of real time waits while the clock is not set");
     step_count = 2;
-    tick_at(2001);
-    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && !sleeper.timer_linked,
-          "a setting of the clock wakes it at the next tick, before its deadline");
-    CHECK(runner.state == PROC_BLOCKED && runner.wakeup_tick == 9000 && runner.timer_linked,
+    sched_takes = 0;
+    proc_clock_look();
+    CHECK(sched_takes == 1, "a step looks at the sleeps on real time alone");
+    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && !sleeper.sleep_timed &&
+              sleeper.wakeup_fired == 0,
+          "a setting of the clock wakes it before its deadline, not expired");
+    CHECK(runner.state == PROC_BLOCKED && runner.wakeup_tick == 9000 && runner.sleep_timed,
           "and leaves a sleep on time since boot asleep");
-    sleeper.rt_steps = 0;
+
+    sched_takes = 0;
+    block_on(&sleeper, 9000, 0);
+    proc_clock_look();
+    CHECK(sched_takes == 0 && sleeper.state == PROC_BLOCKED, "a second look finds no new step");
+    unblock(&sleeper);
+
+    sleeper.state = PROC_BLOCKED;
+    sleeper.wakeup_tick = 9000;
+    sleeper.rt_steps = step_count++;
+    proc_clock_look();
+    CHECK(sleeper.state == PROC_READY,
+          "a step wakes a thread that is marked blocked and has not switched away yet");
+    sleeper.rt_steps = step_count - 1;
+    block_on(&sleeper, 9000, 1990 * (int64_t)TICK_NS);
+    CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_READY && sleeper.wakeup_fired == 0,
+          "a sleep whose time comes after a step it has not seen is not marked expired");
+    unblock(&sleeper);
+    unblock(&runner);
 }
 
-/** A sleep with a time between ticks: armed at every pass, however far,
- * woken by the interrupt between ticks once the clock reaches it, or by a
- * tick whose clock has passed it, before its deadline tick. */
+/** A sleep with a time ends at it, before its deadline tick. */
 static void between_rows(void)
 {
     int64_t t = 3001 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
 
-    sleeper.state = PROC_BLOCKED;
-    sleeper.wakeup_tick = 3003;
-    sleeper.wakeup_ns = t;
-    runner.state = PROC_RUNNING;
-    runner.wakeup_tick = 0;
-    proc_timer_update(&sleeper);
-    proc_timer_update(&runner);
-    wake_arms = 0;
-    clock_ns = 2998 * (int64_t)TICK_NS + (int64_t)TICK_NS / 2;
     tick_at(2998);
-    CHECK(sleeper.state == PROC_BLOCKED && wake_arms == 1 && wake_ns == t,
-          "a time more than two ticks off is armed between ticks");
-    clock_ns = 2999 * (int64_t)TICK_NS + (int64_t)TICK_NS / 2;
-    tick_at(2999);
-    CHECK(sleeper.state == PROC_BLOCKED && wake_arms == 2 && wake_ns == t,
-          "and armed again by the next tick, its deadline tick four off");
-    clock_ns = t - 1000;
-    proc_wake_due();
-    CHECK(sleeper.state == PROC_BLOCKED && wake_arms == 3 && wake_ns == t,
-          "an interrupt before the time arms it again");
+    block_on(&sleeper, 3003, t);
+    CHECK(sleeper.sleep_timer.soft == t && sleeper.sleep_timer.expires == t,
+          "a sleep with a time has its timer run at that time");
+    clock_ns = t - 1;
+    CHECK(hrtimers_pass() == 0 && sleeper.state == PROC_BLOCKED, "and not before");
+    kernel_ticks = 3001;
     clock_ns = t;
-    proc_wake_due();
-    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && !sleeper.timer_linked &&
-              sleeper.woken,
-          "the interrupt at the time makes it ready and woken, before its deadline tick");
+    CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 &&
+              sleeper.woken && sleeper.wakeup_fired == t,
+          "which makes it ready, woken and expired, before its deadline tick");
 
-    sleeper.state = PROC_BLOCKED;
-    sleeper.wakeup_tick = 3003;
-    proc_timer_update(&sleeper);
-    clock_ns = t + 1000;
-    tick_at(3001);
-    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0,
-          "a tick whose clock has passed the time makes it ready too");
-    sleeper.wakeup_ns = 0;
+    t = 3012 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
+    block_on(&sleeper, 3010, t);
+    CHECK(sleeper.sleep_timer.soft == 3010 * (int64_t)TICK_NS && sleeper.sleep_timer.expires == t,
+          "a time after the tick, a poll's slack, lets the timer run from the tick on");
+    tick_at(3009);
+    CHECK(sleeper.state == PROC_BLOCKED, "but not at the tick before");
+    tick_at(3010);
+    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_fired == 0,
+          "an interrupt at the tick ends the sleep, short of its time");
+
+    block_on(&sleeper, 3020, 0);
+    kernel_ticks = 3019;
+    clock_ns = 3020 * (int64_t)TICK_NS;
+    CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_BLOCKED && sleeper.sleep_timer.queued,
+          "a timer that runs before its tick is counted starts again");
+    kernel_ticks = 3020;
+    CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_READY, "and ends the sleep once it is");
+
+    t = 3032 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
+    block_on(&sleeper, 3030, t);
+    clock_ns = 3030 * (int64_t)TICK_NS;
+    CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_BLOCKED && sleeper.sleep_timer.soft == t &&
+              sleeper.sleep_timer.expires == t,
+          "one with a time then waits for that time alone");
+    unblock(&sleeper);
 }
 
-/** A sleeper the pass collected that leaves its wait and starts another
- * before the wake keeps the new wait's deadline: the list's head is
- * collected, and the arming for the record behind it moves the head to a
- * later wait before the wake. */
-static void restart_rows(void)
+/** Where only ticks interrupt, a sleep ends at the tick meant. */
+static void tick_only_rows(void)
 {
-    int64_t t = 4001 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
-    int64_t later = 4099 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
+    between = 0;
+    tick_at(3035);
+    block_on(&sleeper, 3040, 0);
+    tick_at(3039);
+    CHECK(sleeper.state == PROC_BLOCKED, "with ticks alone a sleep does not end a tick early");
+    kernel_ticks = 3040;
+    clock_ns = 3040 * (int64_t)TICK_NS - 1000;
+    CHECK(hrtimers_pass() == 1 && sleeper.state == PROC_READY,
+          "a tick a little before its computed time ends the sleep to it");
 
-    /* linked first, so the sleeper put at the list's head comes before it */
-    runner.state = PROC_BLOCKED;
-    runner.wakeup_tick = 5000;
-    runner.wakeup_ns = 4999 * (int64_t)TICK_NS;
-    proc_timer_update(&runner);
-    sleeper.state = PROC_BLOCKED;
-    sleeper.woken = 0;
-    sleeper.wakeup_tick = 4003;
-    sleeper.wakeup_ns = t;
-    proc_timer_update(&sleeper);
-    restart = &sleeper;
-    restart_tick = 4101;
-    restart_ns = later;
-    clock_ns = t + 1000;
-    proc_wake_due();
-    CHECK(restart == NULL, "the pass arms the record behind the one it collected");
-    CHECK(sleeper.state == PROC_BLOCKED && sleeper.wakeup_tick == 4101 &&
-              sleeper.wakeup_ns == later && sleeper.timer_linked && !sleeper.woken,
-          "a sleeper collected that starts a new wait before the wake keeps its deadline");
-    clock_ns = later;
-    proc_wake_due();
-    CHECK(sleeper.state == PROC_READY && sleeper.wakeup_tick == 0 && sleeper.woken,
-          "and the new wait ends at its own time");
-    sleeper.wakeup_ns = 0;
-    runner.state = PROC_RUNNING;
-    runner.wakeup_tick = 0;
-    runner.wakeup_ns = 0;
-    proc_timer_update(&runner);
+    block_on(&sleeper, 3042, 3040 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4);
+    tick_at(3040);
+    CHECK(sleeper.state == PROC_BLOCKED, "a tick before a sleep's time leaves it asleep");
+    tick_at(3041);
+    CHECK(sleeper.state == PROC_READY, "and the first after its time ends it");
+    between = 1;
+    unblock(&sleeper);
 }
 
-/** A new wait started between the pass's test of a sleeper's time and its
- * record of the expiry is not marked expired: the record is the time the
- * pass tested, which the new wait does not accept as its own. The sleep is
- * on real time, so the pass reads the step count once for the pass and
- * once more at the wake, after its test and its reading of the lateness;
- * the second reading moves the sleeper to the new wait. */
+/** A new wait started between the test of a sleeper's time and the record of
+ * the expiry is not marked expired: the record is the time tested, which the
+ * new wait does not accept as its own. The sleep is on real time, so the
+ * function reads the step count after its reading of the clock; that reading
+ * moves the sleeper to the new wait. */
 static void rearm_rows(void)
 {
     int64_t t = 5001 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
     int64_t later = 5099 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
 
-    sleeper.state = PROC_BLOCKED;
-    sleeper.woken = 0;
-    sleeper.wakeup_cpu = 0;
+    tick_at(5000);
     sleeper.rt_steps = step_count;
-    sleeper.wakeup_fired = 0;
-    sleeper.wakeup_tick = 5003;
-    sleeper.wakeup_ns = t;
-    proc_timer_update(&sleeper);
+    block_on(&sleeper, 5003, t);
     rearm = &sleeper;
-    rearm_reads = 2;
+    rearm_reads = 1;
     restart_tick = 5101;
     restart_ns = later;
     clock_ns = t + 1000;
-    proc_wake_due();
+    (void)hrtimers_pass();
     CHECK(rearm == NULL, "the new wait starts between the test and the record");
     CHECK(sleeper.wakeup_ns == later && sleeper.wakeup_fired != later,
-          "a new wait started after the pass's test is not marked expired");
+          "a new wait started after the test is not marked expired");
     CHECK(sleeper.wakeup_fired == 0 || sleeper.wakeup_fired == t,
-          "the record names only the time the pass tested");
-    sleeper.state = PROC_RUNNING;
-    sleeper.wakeup_tick = 0;
-    sleeper.wakeup_ns = 0;
-    sleeper.wakeup_fired = 0;
-    sleeper.rt_steps = 0;
-    proc_timer_update(&sleeper);
+          "the record names only the time tested");
+    unblock(&sleeper);
 }
 
-/** A step of the clock back after the pass tested a sleeper's time and read
- * the step count, and before it records the expiry, lets the thread leave
- * its wait; the thread's end of the wait takes the run queues' lock, which
- * the pass holds until its record is made, and reads that record, the
- * wait's own time, so the wait ends expired and does not count its time
- * again from the stepped clock. The pass reads the step count once for the
- * pass and once more at the wake, after its test; the clock is stepped
- * just after the second reading. */
+/** A step of the clock back after the test of a sleeper's time and the reading
+ * of the step count, and before the record of the expiry, lets the thread
+ * leave its wait; the thread's end of the wait takes the run queues' lock,
+ * which the timer's function holds until its record is made, and reads that
+ * record, the wait's own time, so the wait ends expired and does not count its
+ * time again from the stepped clock. */
 static void late_record_rows(void)
 {
     int64_t t = 6001 * (int64_t)TICK_NS + (int64_t)TICK_NS / 4;
     int64_t fired;
 
-    sleeper.state = PROC_BLOCKED;
-    sleeper.woken = 0;
-    sleeper.wakeup_cpu = 0;
+    tick_at(6000);
     sleeper.rt_steps = step_count;
-    sleeper.wakeup_fired = 0;
-    sleeper.wakeup_tick = 6003;
-    sleeper.wakeup_ns = t;
-    proc_timer_update(&sleeper);
-    step_reads = 2;
+    block_on(&sleeper, 6003, t);
+    step_reads = 1;
     step_held = 0;
     clock_ns = t + 1000;
-    proc_wake_due();
+    (void)hrtimers_pass();
     CHECK(step_reads == 0 && step_held && sleeper.rt_steps != step_count,
-          "the clock is stepped after the pass's test, while it holds the run queues' lock");
+          "the clock is stepped after the test, while the run queues' lock is held");
     CHECK(sleeper.state == PROC_READY && sleeper.wakeup_fired == t,
-          "the pass ends the wait and records the time it tested");
+          "the timer ends the wait and records the time it tested");
     cpu_table[0].current = &sleeper;
     fired = proc_wait_set(0, 0, 0, 0);
     cpu_table[0].current = NULL;
@@ -664,33 +734,29 @@ static void late_record_rows(void)
           "the end of the wait reads the expiry recorded across the step, so the wait ends");
     CHECK(sleeper.wakeup_tick == 0 && sleeper.wakeup_ns == 0 && sleeper.rt_steps == 0,
           "the end of the wait clears its time");
-    sleeper.state = PROC_RUNNING;
-    sleeper.wakeup_fired = 0;
-    proc_timer_update(&sleeper);
+    unblock(&sleeper);
 }
 
-/** A remote pass expires a due sleep but rearms no other CPU's future event. */
+/** A pass on another processor marks a due alarm but arms no event of the
+ * alarm's own processor. */
 static void event_owner_rows(void)
 {
-    sleeper.state = PROC_BLOCKED;
-    sleeper.wakeup_tick = 100;
-    sleeper.wakeup_ns = 10000000;
-    sleeper.wakeup_cpu = 1;
-    proc_timer_update(&sleeper);
+    clock_ns = 0;
+    proc_alarm_set_ns(&runner, 10000000, 0);
+    runner.alarm_cpu = 1;
     wake_arms = 0;
     clock_ns = 9000000;
-    proc_wake_due();
-    CHECK(wake_arms == 0 && sleeper.state == PROC_BLOCKED,
+    proc_alarm_pass(kernel_ticks);
+    CHECK(wake_arms == 0 && !runner.alarm_due,
           "a remote pass does not copy a future event onto this processor");
-    sleeper.wakeup_cpu = 0;
-    proc_wake_due();
-    CHECK(wake_arms == 1 && wake_ns == sleeper.wakeup_ns,
-          "the owning processor rearms its pending event");
-    sleeper.wakeup_cpu = 1;
-    clock_ns = sleeper.wakeup_ns;
-    proc_wake_due();
-    CHECK(sleeper.state == PROC_READY && !sleeper.timer_linked,
-          "a remote processor can still expire the sleep once its time comes");
+    runner.alarm_cpu = 0;
+    proc_alarm_pass(kernel_ticks);
+    CHECK(wake_arms == 1 && wake_ns == 10000000, "the owning processor arms its event again");
+    runner.alarm_cpu = 1;
+    clock_ns = 10000000;
+    proc_alarm_pass(kernel_ticks);
+    CHECK(runner.alarm_due, "a remote processor can still expire the alarm once its time comes");
+    proc_alarm_set(&runner, 0, 0);
 }
 
 /** Fine alarms expire and retain their grid without advancing a coarse tick. */
@@ -707,12 +773,12 @@ static void fine_alarm_rows(void)
     CHECK(proc_alarm_read_ns(&runner, &interval) == 300000 && interval == 500000,
           "a fine alarm reports sub-tick time and interval");
     clock_ns = 10499999;
-    proc_wake_due();
+    proc_alarm_pass(kernel_ticks);
     CHECK(!runner.alarm_due && runner_posts == 0, "a fine alarm never expires early");
     clock_ns = 10500000;
     CHECK(proc_alarm_read_ns(&runner, &interval) == 1000,
           "a callback still pending reports one microsecond as Linux does");
-    proc_wake_due();
+    proc_alarm_pass(kernel_ticks);
     CHECK(proc_alarm_read_ns(&runner, &interval) == 0,
           "an expiry already collected reports zero time left");
     CHECK(runner.alarm_due && kernel_ticks == 0, "its expiry needs no coarse tick");
@@ -736,6 +802,14 @@ static void fine_alarm_rows(void)
 /** Run every check; 0 when each passes, 1 otherwise. */
 int main(int argc, char **argv)
 {
+    int i;
+
+    hrtimer_init(&sleeper.sleep_timer, sleep_timer_run);
+    hrtimer_init(&runner.sleep_timer, sleep_timer_run);
+    hrtimer_init(&follower.sleep_timer, sleep_timer_run);
+    for (i = 0; i < 20; i++) {
+        hrtimer_init(&crowd[i].sleep_timer, sleep_timer_run);
+    }
     if (argc == 2 && __builtin_strcmp(argv[1], "--fine-alarm") == 0) {
         fine_alarm_rows();
         printf("process-timer-test: fine alarm: %s\n", failures ? "fail" : "pass");
@@ -751,23 +825,24 @@ int main(int argc, char **argv)
     alarm_take_rows();
     own_rows();
     sleeper_rows();
+    stop_rows();
     wide_rows();
     crowd_rows();
     step_rows();
     between_rows();
-    restart_rows();
+    tick_only_rows();
     rearm_rows();
     late_record_rows();
     event_owner_rows();
     if (failures) {
         return 1;
     }
-    printf("process-timer-test: pass: the tick's timers and sleepers\n");
+    printf("process-timer-test: pass: the alarms and the sleepers' timers\n");
     return 0;
 }
 
 /** Whole-tick arming is checked by the timer's model; these rows check the
- * timer list's expiry and the wakes it selects. */
+ * list's expiry. */
 void timer_wake_tick(uint64_t tick)
 {
     (void)tick;

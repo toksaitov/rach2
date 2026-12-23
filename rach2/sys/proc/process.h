@@ -8,6 +8,7 @@
 #include "../lib/kdef.h"
 #include "../lib/kint.h"
 #include "../lib/ksignal.h"
+#include "../hrtimer.h"
 #include "../lib/rcu.h"
 #include "../fs/fd.h"
 #include "../fs/walkseq.h"
@@ -354,7 +355,6 @@ struct process {
     uintptr_t tls_base;           /* The thread pointer (arch_tls_set) */
     struct mm *mm;                /* The address space, shared by CLONE_VM (mm/mm.h) */
     uint64_t wakeup_tick;         /* The tick a timed sleep ends at, 0 for none */
-    unsigned int wakeup_cpu;      /* processor which owns the sleep's event */
     struct wake_record wake_time; /* timed wakes through the return to user mode */
     /* Signal state: the dispositions, `sigacts[signo]` with index 0 unused,
      * which are the thread group's (`tg->action`), and this thread's 64-bit
@@ -1035,8 +1035,8 @@ struct process {
     struct proc_link tracer_link;
     struct proc_link group_link; /* in tg->threads */
     struct proc_user_count *user_count;
-    /* Active timed waits and real alarms only; timer_linked marks
-     * membership. Under the timer list's spinlock in process.c. */
+    /* Real alarms only; timer_linked marks membership. Under the timer
+     * list's spinlock in process.c. */
     struct process *timer_prev, *timer_next;
     int timer_linked;
     /* The waits for the disk this thread has finished in the block layer,
@@ -1082,17 +1082,16 @@ struct process {
      * after changing its mask or taking signals. */
     uint32_t sig_woken;
     /* With `wakeup_tick` counted to an absolute time of real time, the
-     * clock's step count it was counted at (`rtc_step_count`), else 0: the
-     * timer tick wakes the sleep once the clock is stepped, by a setting
-     * or a leap second, so that it counts its tick again. */
+     * clock's step count it was counted at (`rtc_step_count`), else 0: a
+     * step of the clock, by a setting or a leap second, wakes the sleep
+     * (`proc_clock_look`), so that it counts its tick again. */
     uint32_t rt_steps;
     /* With `wakeup_tick`, the time of the monotonic clock in nanoseconds
-     * since boot at which the sleep ends, before that tick, or 0 for a
-     * sleep that ends at its tick: the interrupt `timer_wake_at` arms makes
-     * it ready then (`proc_wake_sleepers`). */
+     * since boot at which the sleep ends, or 0 for a sleep that ends at
+     * its tick; `sleep_timer` makes it ready then. */
     int64_t wakeup_ns;
-    /* The `wakeup_ns` the monotonic clock was found to have reached, by a
-     * pass of the timer that woke the sleep or by the sleeper, with no step
+    /* The `wakeup_ns` the monotonic clock was found to have reached, by the
+     * timer that woke the sleep or by the sleeper, with no step
      * of real time since `rt_steps`; 0 for none. It is the expiry of
      * Linux's hrtimer, whose callback clears the sleeper's task
      * (`hrtimer_wakeup`, kernel/time/hrtimer.c), and a wait keeps it across
@@ -1127,6 +1126,11 @@ struct process {
      * whose count is 0 is being freed, and no lookup takes it. */
     volatile unsigned int refs;
     struct rcu_head rcu;
+    /* The timer that ends this thread's timed wait, in the tree of the
+     * processor it blocked on, and whether it was started for the wait and not
+     * stopped since (`proc_timer_update`); under the run queues' lock. */
+    struct hrtimer sleep_timer;
+    int sleep_timed;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are
@@ -1500,10 +1504,11 @@ int proc_set_ruid(process_t *p, uint32_t uid);
 /** Records charged to p's real uid, under the big kernel lock. */
 uint32_t proc_user_records(const process_t *p);
 
-/** Refresh membership after changing a deadline, alarm or state. The
- * list has a spinlock of its own, which this takes with interrupts off, and
- * which comes after the run queues' lock: the caller may hold that lock, or
- * none, or the big lock. */
+/** Start the timer of `p`'s timed wait on this processor if `p` is blocked with
+ * a deadline (`wakeup_tick`), for the end the wait has now, and stop it
+ * otherwise. The switch away from a thread that blocked and every wake call it
+ * under the run queues' lock. A thread that blocks where no switch can be made
+ * calls it for itself, with interrupts off. */
 void proc_timer_update(process_t *p);
 
 /**
@@ -1833,25 +1838,26 @@ void proc_vfork_wait(uint32_t pid);
 void proc_set_comm(process_t *p, const char *path);
 
 /**
- * Make ready each process BLOCKED in a timed sleep whose `wakeup_tick` has
- * come by the tick `now`, or whose `rt_steps` the real-time clock's setting
- * has left behind, or whose `wakeup_ns` the monotonic clock has reached,
- * clearing it, and mark the SIGALRM of each process whose real-time timer
- * is due for a holder of the big lock to post (`proc_tick_signal`), which
- * arms the timer again for its interval or leaves a single alarm disarmed.
- * The tick that makes the clock's pass calls it, without the big lock and
- * with interrupts off.
+ * Mark the SIGALRM of each process whose real-time timer is due at the tick
+ * `now`, or by the monotonic clock for one set in nanoseconds, for a holder of
+ * the big lock to post (`proc_tick_signal`), which arms the timer again for its
+ * interval or leaves a single alarm disarmed, and arm the events of the others
+ * that are this processor's. The tick that makes the clock's pass calls it, and
+ * the interrupt between ticks, with interrupts off and no lock held.
  */
-void proc_wake_sleepers(uint64_t now);
+void proc_alarm_pass(uint64_t now);
 
 /**
- * Make ready each process BLOCKED in a timed sleep whose `wakeup_ns` the
- * monotonic clock has reached, before its tick, and arm the time of each
- * other again on its owning CPU (`timer_wake_at`). This time-only form
- * takes its own locks, with interrupts off; the kernel's event uses the
- * combined time and tick pass after advancing the clock.
+ * Wake every thread in a timed wait for a time of real time whose clock was
+ * stepped since it counted its deadline (`rt_steps`), so that it counts again,
+ * as Linux's clock_was_set moves the hrtimers of its real-time base
+ * (kernel/time/hrtimer.c:951-987). Without a step since the last call it
+ * returns at once. A setting of the clock calls it, and each pass of the clock,
+ * for a leap second. Such a wait reads the step count after its thread is
+ * marked blocked, with a full barrier between, and does not sleep if it moved
+ * on. The caller holds no spinlock.
  */
-void proc_wake_due(void);
+void proc_clock_look(void);
 
 /**
  * Set the current thread's timed wait: its tick `tick`, its time of the
@@ -1859,14 +1865,14 @@ void proc_wake_due(void);
  * it was counted at (`rt_steps`), each 0 for none; all 0 ends it. With
  * `fresh`, the expiry record of the waits before it (`wakeup_fired`) is
  * cleared too. The fields change under the run queues' lock, which the
- * timer's pass holds from its test of a sleeper's deadline to its record of
- * the expiry (`timer_wake`), so that the pass records only a deadline it
- * tested, as Linux's sleeper waits for its timer's callback to finish
+ * wait's timer holds from its test of the deadline to its record of the
+ * expiry (`sleep_wake`), so that it records only a deadline it tested, as
+ * Linux's sleeper waits for its timer's callback to finish
  * (`hrtimer_cancel` in `do_nanosleep`) before it sleeps again. Returns the
  * expiry record as it stands after the change, read under the same lock:
- * once a wait has ended its time so, no pass records an expiry for it, so
+ * once a wait has ended its time so, no timer records an expiry for it, so
  * a wait decides whether its time expired by this value and not by a
- * reading taken before the end, which a pass held between its test and its
+ * reading taken before the end, which a timer held between its test and its
  * record would leave short. The caller holds no spinlock that comes after
  * `sched_lock`.
  */

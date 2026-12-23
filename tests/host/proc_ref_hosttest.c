@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/host_threads.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -pthread
@@ -74,8 +75,8 @@ static void process_count_sleep_cut_short(void);
 static void proc_reclaim_boot_pids(void);
 static struct process *alloc_process_fork(const struct process *parent, int thread, int share_fs,
                                           int32_t *error);
-static void proc_wake_sleepers(uint64_t now);
-static void proc_wake_due(void);
+static void proc_alarm_pass(uint64_t now);
+static void proc_clock_look(void);
 static int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
 static uint64_t proc_alarm_at(uint64_t now, uint64_t ticks);
 static void proc_cpu_time(const struct process *p, uint64_t *user, uint64_t *sys);
@@ -147,6 +148,64 @@ void kfree(void *ptr)
         last_freed = ptr;
     }
     free(ptr);
+}
+
+/** No record of the rows sleeps, so its timer reads no clock. */
+int64_t rtc_monotonic_ns(void)
+{
+    return 0;
+}
+
+/** The same: no sleep counts the steps of real time. */
+uint32_t rtc_step_count(void)
+{
+    return 1;
+}
+
+/** The same: no sleep ends at a tick. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    (void)tick;
+    return 0;
+}
+
+/** The same: no timer is started. */
+int timer_wakes_between(void)
+{
+    return 1;
+}
+
+/** No record is on a run queue. */
+uint32_t sched_lock_take(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `sched_lock_take` took nothing. */
+void sched_lock_give(uint32_t flags)
+{
+    (void)flags;
+}
+
+/** No record sleeps to a tick. */
+int sched_wake_due_locked(process_t *p, uint64_t now)
+{
+    (void)p;
+    (void)now;
+    return -1;
+}
+
+/** No record sleeps to a time. */
+int sched_wake_time_locked(process_t *p)
+{
+    (void)p;
+    return -1;
+}
+
+/** No processor to interrupt. */
+void sched_kick_cpus(uint64_t cpus)
+{
+    (void)cpus;
 }
 
 /** The floating-point area, from the counted heap. */

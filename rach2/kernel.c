@@ -288,7 +288,7 @@ static void test_preempt(void);
 static void exec_program(int argc, char *argv[]);
 static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uintptr_t sp);
 
-/* The tick count of the last pass over the sleepers and timers
+/* The tick count of the last pass over the alarms and timerfds
  * (`timer_wake_pass`), whichever processor made it; for each processor past
  * the boot one, what its last tick read there, and how many of its ticks since
  * read the same (`timer_pass_late`); and the passes those processors made
@@ -346,8 +346,8 @@ static void timer_clock_pass(void)
     (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
-/** Wake the timed sleepers and expire the timerfds whose tick has come; a
- * second pass at the same tick finds none. Each has a lock of its own, and
+/** Mark the alarms and expire the timerfds whose tick has come; a second
+ * pass at the same tick finds none. Each has a lock of its own, and
  * the caller holds no lock, the big lock included, with interrupts off. The
  * interrupt between ticks is programmed once, for the earliest time still
  * to come (`timer_wake_hold`). */
@@ -356,7 +356,7 @@ static void timer_wake_pass(void)
     uint64_t now = tick_count();
 
     timer_wake_hold();
-    proc_wake_sleepers(now);
+    proc_alarm_pass(now);
     timerfd_tick(now);
     timer_wake_release();
     timer_passed = (uint32_t)now;
@@ -402,7 +402,7 @@ static void timer_signals_try(void)
 }
 
 /**
- * The pass of an interrupt between ticks: the sleepers and timers whose
+ * The pass of an interrupt between ticks: the alarms and timerfds whose
  * time of their clock has come before their tick, with the interrupt
  * programmed once for the earliest time still to come. The clock's pass,
  * which reads the reference counter three times, is made only when a tick
@@ -436,12 +436,16 @@ void timer_hr_pass(void)
     (void)bkl_tick_charge(BKL_TICK_EVENT, start);
 }
 
+/** A timer's function may have woken a thread that competes with the one this
+ * processor runs, whose slice then has an end (`sched_slice_rearm`). */
 void timer_queue_pass(void)
 {
     if (timer_tick_shared() && rtc_pass_due()) {
         (void)timer_clock_try(0);
     }
-    hrtimer_run();
+    if (hrtimer_run() != 0) {
+        sched_slice_rearm();
+    }
 }
 
 /**
@@ -451,10 +455,10 @@ void timer_queue_pass(void)
  * interrupts off; and a reference keeps the clock, so that any processor
  * may count the tick (`timer_tick_shared`), whose count then comes from the
  * reference and not from this processor's ticks. The count alone does not
- * tell, since a processor's own timers count the tick too and wake no
- * sleeper (`timer_queue_pass`). Linux's timers fire from
- * whichever processor's tick comes, and no futex, poll, epoll or timerfd
- * timeout waits on one processor's tick here either.
+ * tell, since a processor's own timers count the tick too and expire no
+ * alarm (`timer_queue_pass`). So no alarm and no timerfd waits on one
+ * processor's tick; a sleeping thread has its timer on the processor it
+ * blocked on.
  */
 static int timer_pass_late(void)
 {
@@ -478,8 +482,9 @@ uint32_t timer_late_passes(void)
     return timer_passes_late;
 }
 
-/** Make the clock's pass unless another processor is making it; 1 when
- * this tick made it. `late` counts a pass made for a late boot processor. */
+/** Make the clock's pass unless another processor is making it, and wake the
+ * sleepers of real time if it brought a leap second; 1 when this tick made it.
+ * `late` counts a pass made for a late boot processor. */
 static int timer_clock_try(int late)
 {
     if (!spin_trylock(&clock_pass_lock)) {
@@ -490,6 +495,7 @@ static int timer_clock_try(int late)
     }
     timer_clock_pass();
     spin_unlock(&clock_pass_lock);
+    proc_clock_look();
     return 1;
 }
 

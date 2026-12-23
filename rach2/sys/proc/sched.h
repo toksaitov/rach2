@@ -156,9 +156,10 @@ int sched_wake_blocked(process_t *p);
 void sched_wake_stopped(process_t *p);
 
 /** Turn interrupts off and take the run queues' lock, for a caller that
- * must keep the records it wakes from being freed across several wakes, as
- * the timer pass does (`proc_wake_sleepers`): `free_process` takes the lock
- * before it frees. Returns the flags `sched_lock_give` restores. */
+ * tests a sleeper's deadline and wakes it in one hold, as a thread's timer
+ * does (`sleep_wake`, process.c). A record is not freed meanwhile:
+ * `free_process` takes the lock before it frees. Returns the flags
+ * `sched_lock_give` restores. */
 uint32_t sched_lock_take(void);
 
 /** Let the run queues' lock go and restore the interrupt flag `flags`. */

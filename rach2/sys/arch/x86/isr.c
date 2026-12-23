@@ -1138,11 +1138,15 @@ void isr_local_router(isr_params_t *params)
 /**
  * Run the chain of a device's interrupt with the depth `in_interrupt` reads
  * kept around it: an allocation made by a handler is the kernel's, whoever
- * was running.
+ * was running. The timers of the processor's tree come before a tick's other
+ * work, but after it where only the tick's own handler counts the ticks, since
+ * a timer may stand for one.
  */
 static void irq_dispatch(isr_params_t *params, int timer_kind)
 {
     struct bkl_entry_saved saved;
+    int queue = (timer_kind & APIC_HR_QUEUE) != 0;
+    int after = queue && (timer_kind & APIC_HR_TICK) != 0 && !timer_tick_shared();
     uint64_t t = arch_cycles();
 
     irq_enter();
@@ -1150,7 +1154,7 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
     if (params->vector != IRQ_VECTOR(0)) {
         _dispatch(params);
     } else {
-        if ((timer_kind & APIC_HR_QUEUE) != 0) {
+        if (queue && !after) {
             apic_queue_interrupt();
             t = bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
@@ -1162,6 +1166,11 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
         } else if ((timer_kind & APIC_HR_SLICE) != 0) {
             apic_slice_interrupt();
             (void)bkl_tick_charge(BKL_TICK_SLICE_END, t);
+        }
+        if (after) {
+            t = arch_cycles();
+            apic_queue_interrupt();
+            (void)bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
     }
     bkl_entry_pop(&saved);
