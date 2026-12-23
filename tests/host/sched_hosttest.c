@@ -424,6 +424,23 @@ void proc_ref_put(process_t *p)
     ref_put_last = p;
 }
 
+/** Check the running count of the threads that can run against the sum over
+ * the processors. */
+static void counts_hold(void)
+{
+    const process_t *cur;
+    unsigned int n = 0;
+    int c;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        cur = cpu_table[c].current;
+        n += run_queues[c].count + sched_fair_runnable(c);
+        n += cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
+             (cur->state == PROC_RUNNING || cur->state == PROC_READY);
+    }
+    CHECK(sched_nr_runnable() == n, "the count of threads that can run is the processors' sum");
+}
+
 /** Check the states of a dispatch from `old` to `next` and count it; the
  * test stays on its own stack. An affinity row runs what comes next on the
  * processors here, after the incoming thread's tail, which on the machine
@@ -435,6 +452,7 @@ void switch_context(process_t *old, process_t *next)
     CHECK(old == this_cpu()->idle || old->state != PROC_RUNNING, "outgoing process still running");
     CHECK(next == current_proc && next->state == PROC_RUNNING, "incoming state");
     CHECK(!next->woken, "wake mark survived selection");
+    counts_hold();
     switches++;
     if (affinity_step && old == &procs[0]) {
         int step = affinity_step;
@@ -1825,6 +1843,7 @@ static void two_cpus(uint64_t affinity)
     procs[1].sched_policy = procs[2].sched_policy = SCHED_FIFO;
     procs[1].rt_priority = 99;
     procs[2].rt_priority = 50;
+    sched_count_current(1); /* made current by hand above */
     procs[2].affinity = affinity;
     clock_ns += 100000u;
     irq_flags = 0;

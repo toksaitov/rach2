@@ -340,6 +340,9 @@ struct fair_rq {
 };
 
 extern struct fair_rq fair_rqs[NR_CPUS];
+/* The threads runnable on every processor's own queue, the sum of their
+ * `cfs.h_nr_runnable`; under the run queues' lock. */
+extern unsigned int fair_nr_runnable;
 extern struct task_group root_task_group;
 
 /* The base slice, which base_slice_ns shows and an entity without a slice

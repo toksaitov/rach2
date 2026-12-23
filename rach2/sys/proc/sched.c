@@ -47,12 +47,18 @@ struct ready_queue {
     process_t *head, *tail;
     unsigned int count;    /* ready records, excluding the current and idle tasks */
     unsigned int rt_count; /* queued threads with an effective RT priority */
+    unsigned int curr_rt;  /* 1 while the current thread counts in `rt_running` */
 };
 static struct ready_queue run_queues[NR_CPUS];
 /* The queued threads with an effective RT priority on every queue, the sum
  * of the queues' `rt_count`, for the yield that takes no lock
  * (`sched_yield_alone`). */
 static unsigned int rt_queued;
+/* The ready records on every list, the sum of the lists' `count`, and the
+ * processors whose current thread is a real-time one that can run: with the
+ * fair class's `fair_nr_runnable`, the answer of `sched_nr_runnable`, which
+ * every wake and switch asks for. */
+static unsigned int ready_queued, rt_running;
 static uint32_t pick_count, pick_steps; /* selection attempts and entries examined, modulo 2^32 */
 /* Each processor's run-queue schedstats (`sched_rq_debug`), counted while
  * `fair_schedstats` is set, each by its own processor with interrupts off. */
@@ -195,6 +201,19 @@ static void sched_move(process_t *p, int cpu)
     }
 }
 
+/** Count processor `c`'s current thread again in `rt_running`, after another
+ * became current there, its class changed or it blocked. With sched_lock
+ * held. */
+static void sched_count_current(int c)
+{
+    const process_t *cur = cpu_table[c].current;
+    unsigned int rt = cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
+                      (cur->state == PROC_RUNNING || cur->state == PROC_READY);
+
+    rt_running += rt - run_queues[c].curr_rt;
+    run_queues[c].curr_rt = rt;
+}
+
 /** Unlink a queued process in constant work, with sched_lock held. */
 static void sched_remove(process_t *p)
 {
@@ -215,6 +234,7 @@ static void sched_remove(process_t *p)
         q->tail = p->ready_prev;
     }
     q->count--;
+    ready_queued--;
     q->rt_count -= p->ready_rt;
     rt_queued -= p->ready_rt;
     p->ready_rt = 0;
@@ -658,6 +678,7 @@ static void sched_link(process_t *p, int head)
         q->tail = p;
     }
     q->count++;
+    ready_queued++;
     p->ready_rt = sched_priority(p) != 0;
     q->rt_count += p->ready_rt;
     rt_queued += p->ready_rt;
@@ -915,6 +936,7 @@ void sched_adopt(process_t *p)
     p->state = PROC_RUNNING;
     p->on_cpu = 1;
     cpu_table[me].current = p;
+    sched_count_current(me);
     if (sched_fair_class(p) && p != cpu_table[me].idle) {
         sched_entity_init(p);
         fair_enqueue(p, FAIR_ENQ_RESTORE);
@@ -1070,7 +1092,7 @@ void init_sched(void)
     waits_held = 0;
     held_threads = NULL;
     pick_count = pick_steps = 0;
-    rt_queued = 0;
+    rt_queued = ready_queued = rt_running = 0;
     fair_init(NR_CPUS);
     fair_group_init();
     pelt_init();
@@ -1082,6 +1104,7 @@ void init_sched(void)
     for (c = 0; c < NR_CPUS; c++) {
         run_queues[c].head = run_queues[c].tail = NULL;
         run_queues[c].count = run_queues[c].rt_count = 0;
+        run_queues[c].curr_rt = 0;
         k_memset(&task_clocks[c], 0, sizeof(task_clocks[c]));
         k_memset(&fair_servers[c], 0, sizeof(fair_servers[c]));
         fair_servers[c].runtime = FAIR_SERVER_RUNTIME_NS;
@@ -1816,6 +1839,7 @@ static int sched_changed_locked(process_t *p)
         fair_reweight(p);
     }
     if (running && !idle) {
+        sched_count_current(c);
         kick = sched_class_running(p, c, fair);
     } else if (p->state == PROC_READY && (p->ready_linked || p->se.on_rq || p->sched_held)) {
         kick = sched_class_queued(p, c, fair);
@@ -2637,6 +2661,7 @@ void schedule(void)
     if (!next) {
         if (old == cpu->idle || old->state == PROC_RUNNING || !cpu->idle) {
             sched_stay(old, me);
+            sched_count_current(me);
             psi_sched_note(old);
             spin_unlock_irqrestore(&sched_lock, saved_flags);
             return;
@@ -2657,6 +2682,7 @@ void schedule(void)
     next->woken = 0;
     if (next == old) {
         next->state = PROC_RUNNING;
+        sched_count_current(me);
         psi_sched_note(old);
         spin_unlock_irqrestore(&sched_lock, saved_flags);
         return;
@@ -2679,6 +2705,7 @@ void schedule(void)
     }
     cpu->current = next;
     cpu->switch_prev = old;
+    sched_count_current(me);
     cpu->slice_due = 0;
     if (next != cpu->idle) {
         cpu->slice_event = sched_slice_event(me, next, &cpu->slice_due);
@@ -3555,21 +3582,11 @@ static uint32_t load_avg[3];
 static uint32_t load_wait = LOAD_FREQ;
 static uint32_t load_tick; /* the tick count at the last call */
 
+/** Three counts kept where the threads come and go, since a sum over the
+ * processors read lines of each that it writes at its own every switch. */
 unsigned int sched_nr_runnable(void)
 {
-    const process_t *cur;
-    unsigned int n = 0;
-    int c, cpus = smp_cpu_count();
-
-    for (c = 0; c < cpus && c < NR_CPUS; c++) {
-        cur = cpu_table[c].current;
-        n += run_queues[c].count + sched_fair_runnable(c);
-        if (cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
-            (cur->state == PROC_RUNNING || cur->state == PROC_READY)) {
-            n++;
-        }
-    }
-    return n;
+    return fair_nr_runnable + ready_queued + rt_running;
 }
 
 void sched_each_active(void (*fn)(process_t *p))
