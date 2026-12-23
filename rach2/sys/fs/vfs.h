@@ -714,9 +714,10 @@ struct vfs_mount {
      * takes it exclusively. */
     struct rwsem name_walk;
     /* On a type that sets `file_locked`, the lock a rename between two
-     * directories takes before either directory's (`vfs_rename_lock`), so
-     * that no other such rename changes which is above the other while it
-     * asks. A bind's is its base's. */
+     * directories, or of a directory, takes before any directory's
+     * (`vfs_rename_lock`), so that no other such rename changes which is
+     * above the other while it asks, nor the paths of the mounts' places
+     * while it brings them up to date. A bind's is its base's. */
     struct sleep_lock rename;
     wait_queue_t drain_wq;
     void *root; /* the mount's root node, held for the mount's life */
@@ -1577,6 +1578,8 @@ struct vfs_rename_hold {
     struct vfs_mount *renaming; /* the mount whose rename lock is held, or NULL */
     struct vfs_ref dir[2];      /* the directories, in the order locked */
     struct vfs_ref child[2];    /* the nodes of the names, in the order locked */
+    int dirs;                   /* one of those nodes is a directory */
+    int moved;                  /* the rename moved the places of mounts (`vfs_rename`) */
 };
 
 /**
@@ -1587,7 +1590,10 @@ struct vfs_rename_hold {
  * On one with it, two directories take the mount's rename lock first and
  * find which is above the other by walking up from each through `..`, then
  * lock the one above first, or the lower inode number first when neither
- * is; then the nodes of both names, by inode number, each once. A node of a
+ * is; then the nodes of both names, by inode number, each once. A rename
+ * within one directory takes the rename lock first too when a name is a
+ * directory's, so that no two renames move directories of one file system
+ * at once and `vfs_rename_unlock` finds the tree at rest. A node of a
  * name that is a directory above the other directory is left unlocked,
  * since the rename is refused (EINVAL for the source, ENOTEMPTY for the
  * target) and its lock would come after a directory below it. A name that
@@ -1598,8 +1604,31 @@ struct vfs_rename_hold {
  */
 int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct vfs_ref *npar,
                     const char *nleaf, struct vfs_rename_hold *h);
-/** Give back what `vfs_rename_lock` took into `h`. */
+/**
+ * Give back what `vfs_rename_lock` took into `h`. After a rename that moved
+ * the places of mounts, those are brought up to date once the nodes' locks
+ * are given back, since a path is read upwards, each directory under its
+ * own lock, and before the rename lock is (`vfs_places_renamed`). May sleep.
+ */
 void vfs_rename_unlock(struct vfs_rename_hold *h);
+
+/**
+ * Wait until the places of the mounts on the file system `mnt` shows follow
+ * every rename there whose change a walk that has ended may have met: for a
+ * bind, which reads the mounts below its source by their places. The caller
+ * holds no lock of a node and checks its walk's stamp after it, which finds
+ * the renames that come later. Nothing on a type without `file_locked`,
+ * whose rename sleeps nowhere between its change and the places. May sleep.
+ */
+void vfs_rename_settle(struct vfs_mount *mnt);
+
+/**
+ * Bring up to date the places of the mounts below the directories that
+ * renames on the file system of `base` have moved. The caller holds the
+ * rename lock of `base`, or its namespace lock on a type without
+ * `file_locked`, and no lock of a node. Takes the big lock. May sleep.
+ */
+void vfs_places_renamed(struct vfs_mount *base);
 
 /** Make the rename lock of `m` a free one, of the kind `rename`. */
 void vfs_rename_lock_init(struct vfs_mount *m);
@@ -2291,28 +2320,30 @@ int vfs_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode)
  * append-only, or the type's error. */
 int vfs_rmdir(struct vfs_mount *mnt, void *dir, const char *name);
 /**
- * The type's rename of `oldname` in `olddir` to `newname` in `newdir`: 0,
+ * The type's rename of `oldname` in `opar` to `newname` in `npar`: 0,
  * -EROFS for a type without `rename`, -EPERM by Linux's rules for the
  * immutable and append-only flags (`rename_guarded`), or the type's error.
  * A replaced file that backs a loop device is kept by the attachment's
  * open, as an unlinked one is (`vfs_unlink_name`). The caller holds the
- * rename's locks (`vfs_rename_lock`).
+ * rename's locks in `h` (`vfs_rename_lock`), where a directory moved from
+ * above a mount is noted for `vfs_rename_unlock`; NULL is for the KRFFS
+ * root under its namespace lock, whose directories no rename moves.
  * inotify is told IN_MOVED_FROM and IN_MOVED_TO with one cookie to the two
  * directories, IN_MOVE_SELF to the file moved, and to a file the new name
  * replaced what its removal would have told.
  */
-int vfs_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-               const char *newname);
+int vfs_rename(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
+               const char *newname, struct vfs_rename_hold *h);
 /**
  * renameat2(2)'s VFS_RENAME_EXCHANGE or VFS_RENAME_WHITEOUT in `flags`, with
  * VFS_RENAME_NOREPLACE beside the second, through the type's
  * `rename_flags`: `vfs_rename`'s answers, and -EINVAL for a type without
  * `rename_flags`. An exchange swaps the names in the records of open files
  * too, and tells inotify of two moves. The caller holds the rename's locks
- * and has found the two names of two nodes for an exchange.
+ * in `h` and has found the two names of two nodes for an exchange.
  */
-int vfs_rename_flags(struct vfs_mount *mnt, void *olddir, const char *oldname, void *newdir,
-                     const char *newname, uint32_t flags);
+int vfs_rename_flags(const struct vfs_ref *opar, const char *oldname, const struct vfs_ref *npar,
+                     const char *newname, uint32_t flags, struct vfs_rename_hold *h);
 /** The type's link of `node` as `name` in `dir`: 0, -EPERM for a type
  * without `link`, for an immutable or append-only file or for an immutable
  * directory, or the type's error. */
