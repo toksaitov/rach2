@@ -1682,6 +1682,80 @@ int diskinfo_u64_dec(char *out, int cap, uint64_t v)
     return n;
 }
 
+/* The model's big-lock hold counts and the number of times they were read. */
+static uint64_t entry_us[BKL_ENTRY_KEYS];
+static uint32_t entry_hold_count[BKL_ENTRY_KEYS];
+static int entry_reads;
+
+/** Read one entry's counts. */
+void smp_entry_hold(int key, uint64_t *us, uint32_t *holds)
+{
+    entry_reads++;
+    *us = entry_us[key];
+    *holds = entry_hold_count[key];
+}
+
+/** Check the hold lines' order, the limit, the counts and one read per key. */
+static void entry_hold_rows(void)
+{
+    struct procfs_text t;
+    const char *want;
+    int i;
+
+    entry_us[0] = 18446744073709551615ull;
+    entry_us[8] = 18446744073709551615ull;
+    entry_hold_count[8] = 4294967295u;
+    entry_us[BKL_ENTRY_SYSCALLS] = 23;
+    entry_hold_count[BKL_ENTRY_SYSCALLS] = 2;
+    entry_us[BKL_KEY_BIGCALL] = 23;
+    entry_hold_count[BKL_KEY_BIGCALL] = 3;
+    entry_hold_count[BKL_KEY_IDLE] = 4;
+    entry_hold_count[BKL_KEY_SWITCH] = 5;
+    want = "\nbkl_hold_entry syscall 8 4294967295 18446744073709551615"
+           "\nbkl_hold_entry vector 0 2 23"
+           "\nbkl_hold_entry syscall -1 3 23"
+           "\nbkl_hold_entry take 0 4 0"
+           "\nbkl_hold_entry take 1 5 0";
+    procfs_text_init(&t);
+    entry_reads = 0;
+    procfs_entry_holds(&t);
+    check(t.len == (int)__builtin_strlen(want) && __builtin_memcmp(t.buf, want, (size_t)t.len) == 0,
+          "hold lines retain their counts, keys and order at 64-bit limits");
+    check(entry_reads == BKL_ENTRY_KEYS, "hold counts are each read once");
+    kfree(t.buf);
+
+    k_memset(entry_us, 0, sizeof(entry_us));
+    k_memset(entry_hold_count, 0, sizeof(entry_hold_count));
+    for (i = 0; i < 20; i++) {
+        entry_us[i] = 1;
+        entry_hold_count[i] = 1;
+    }
+    entry_us[19] = 2;
+    want = "\nbkl_hold_entry syscall 19 1 2"
+           "\nbkl_hold_entry syscall 0 1 1"
+           "\nbkl_hold_entry syscall 1 1 1"
+           "\nbkl_hold_entry syscall 2 1 1"
+           "\nbkl_hold_entry syscall 3 1 1"
+           "\nbkl_hold_entry syscall 4 1 1"
+           "\nbkl_hold_entry syscall 5 1 1"
+           "\nbkl_hold_entry syscall 6 1 1"
+           "\nbkl_hold_entry syscall 7 1 1"
+           "\nbkl_hold_entry syscall 8 1 1"
+           "\nbkl_hold_entry syscall 9 1 1"
+           "\nbkl_hold_entry syscall 10 1 1"
+           "\nbkl_hold_entry syscall 11 1 1"
+           "\nbkl_hold_entry syscall 12 1 1"
+           "\nbkl_hold_entry syscall 13 1 1"
+           "\nbkl_hold_entry syscall 14 1 1";
+    procfs_text_init(&t);
+    entry_reads = 0;
+    procfs_entry_holds(&t);
+    check(t.len == (int)__builtin_strlen(want) && __builtin_memcmp(t.buf, want, (size_t)t.len) == 0,
+          "only the sixteen longest holds, in key order on ties");
+    check(entry_reads == BKL_ENTRY_KEYS, "the limit needs one read per key");
+    kfree(t.buf);
+}
+
 /** /proc/uptime gives the idle sum in seconds at its full 64 bits, and a
  * sum under a second with its leading zero. A hundredth of a second is
  * TICK_HZ / 100 ticks. */
@@ -5862,6 +5936,11 @@ static void irq_rows(void)
 /** Run a named group of rows. Return -1 for an unknown option. */
 static int selected_rows(const char *arg)
 {
+    if (__builtin_strcmp(arg, "--entry-holds-only") == 0) {
+        entry_hold_rows();
+        printf("procfs-hosttest: entry holds: %s\n", failures ? "fail" : "pass");
+        return failures != 0;
+    }
     if (__builtin_strcmp(arg, "--descriptor-search-only") == 0) {
         held_task_dirs();
         descriptor_search_ids();
@@ -5928,6 +6007,7 @@ int main(int argc, char **argv)
     kfree(text.buf);
     thread_times();
     uptime_rows();
+    entry_hold_rows();
     netdev_rows();
     descriptor_rows();
     task_ids();
