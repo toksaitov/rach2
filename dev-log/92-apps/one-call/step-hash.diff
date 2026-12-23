@@ -1,0 +1,42 @@
+diff --git a/rach2/sys/fs/dcache.c b/rach2/sys/fs/dcache.c
+index 8a786a1523..46a5f069a6 100644
+--- a/rach2/sys/fs/dcache.c
++++ b/rach2/sys/fs/dcache.c
+@@ -106,18 +106,16 @@ static int dot_name(const char *name)
+     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+ }
+ 
+-/** The FNV-1a hash of `dir` and `name`, with the name's length into
+- * `*len`. */
++/** Hash the directory address and then the name with FNV-1a, with the
++ * name's length into `*len`. Fold the pointer's high bits into the word
++ * and mix it before the name, as `chain_of` does for a directory. */
+ static uint32_t hash_of(const void *dir, const char *name, uint32_t *len)
+ {
+-    uintptr_t d = (uintptr_t)dir;
+-    uint32_t h = 2166136261u;
++    uintptr_t d = (uintptr_t)dir >> 4;
++    uint32_t h = ((uint32_t)d ^ (uint32_t)((uint64_t)d >> 32)) * 2654435761u;
+     uint32_t i;
+ 
+-    for (i = 0; i < sizeof(d); i++) {
+-        h = (h ^ (uint32_t)(d & 0xffu)) * 16777619u;
+-        d >>= 8;
+-    }
++    h ^= h >> 16;
+     for (i = 0; name[i] != '\0'; i++) {
+         h = (h ^ (uint8_t)name[i]) * 16777619u;
+     }
+@@ -432,10 +430,10 @@ static int hit(struct vfs_mount *mnt, void *dir, const struct lookup_key *key, v
+             rc = 0;
+         }
+     }
+-    spin_unlock_irqrestore(lock, flags);
+     if (count && rc != -EAGAIN) {
+-        dcache_count_hits(1);
++        hits[arch_cpu_id()].value++;
+     }
++    spin_unlock_irqrestore(lock, flags);
+     return rc;
+ }
+ 
