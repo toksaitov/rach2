@@ -767,6 +767,9 @@ struct vfs_mount {
      * very mount (`fd_ofd_access`), as Linux's mnt_writers; a base does not
      * count those through its binds. Under the same lock. */
     uint32_t writers;
+    /* On a base mount, those through it and through every bind of it, in a
+     * namespace or in none; 0 on a bind. Under the same lock. */
+    uint32_t fs_writers;
     /* The write-back errors of the file system, on the base mount, as
      * Linux's errseq_t (lib/errseq.c): the last error's errno in the low
      * twelve bits, a bit set once a sync has reported it, and above them a

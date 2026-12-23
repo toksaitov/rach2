@@ -387,12 +387,15 @@ static void access_leave(struct ofd_rec *rec, const struct vfs_mount *mnt, const
 }
 
 /** Count the write or swap reservation `ofd` holds, if it holds one, among
- * the writers of the mount it is through, or with `by` -1 no longer. The
- * caller holds `ofd_lock`. */
+ * the writers of the mount it is through and of that mount's file system, or
+ * with `by` -1 no longer. The caller holds `ofd_lock`. */
 static void access_count_writer(const struct open_file *ofd, int by)
 {
+    struct vfs_mount *mnt = ofd->access_mnt;
+
     if (ofd->access == 1 || ofd->access_writes) {
-        ofd->access_mnt->writers += (uint32_t)by;
+        mnt->writers += (uint32_t)by;
+        (mnt->bind_of ? mnt->bind_of : mnt)->fs_writers += (uint32_t)by;
     }
 }
 
@@ -451,26 +454,18 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
 }
 
 /**
- * The writers of one mount are its count, so that a program that makes
- * hundreds of binds read-only one by one, as bwrap does, does not walk every
- * description of the system for each. Those of a superblock are looked for
- * among the descriptions, since a writer may be through a bind no longer in
- * any namespace.
+ * The writers of a mount and those of a file system are counts, so that no
+ * description is asked: a program that makes hundreds of binds read-only one
+ * by one, as bwrap does, would walk every one of the system for each. The
+ * file system's count holds a writer through a bind that is no longer in any
+ * namespace too, as Linux's list of a superblock's mounts does.
  */
 int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone)
 {
-    struct ofd_rec *rec;
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
-    int own = mnt->bind_of || alone;
-    int rc = mnt->readonly_pending || (own && mnt->writers > 0) ? -EBUSY : 0;
+    uint32_t writers = mnt->bind_of || alone ? mnt->writers : mnt->fs_writers;
+    int rc = mnt->readonly_pending || writers > 0 ? -EBUSY : 0;
 
-    for (rec = own ? NULL : ofds; rec && rc == 0; rec = rec->next) {
-        struct open_file *f = &rec->ofd;
-
-        if ((f->access == 1 || f->access_writes) && vfs_mount_base(f->access_mnt) == mnt) {
-            rc = -EBUSY;
-        }
-    }
     if (rc == 0) {
         mnt->readonly_pending = alone && !mnt->bind_of ? 2 : 1;
     }
