@@ -63,6 +63,7 @@ static void frame_take(uintptr_t frame);
 static void frame_make_anon(uintptr_t phys);
 static int frame_is_anon(uintptr_t phys);
 static int rss_kind(const vma_t *r, uintptr_t phys);
+static int rss_file_kind(const vma_t *r);
 static void rss_count(const page_dir_t *dir, int kind, long pages);
 static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int list);
 static uintptr_t rmap_frame(pte_t e);
@@ -861,40 +862,38 @@ static int file_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int write
 /**
  * Map each frame `phys[i]`, 0 for none, of the `n` pages of the region `vma`
  * from `from` on, at most FAULT_AROUND, whose entry is empty and which is no
- * guard page, with the entry bits `flags`, and clear `phys[i]`, whose
- * reference the entry then has. The reverse map and the resident counts take
- * the pages in one call each. The page-table lock is held, and one table,
- * which is there, holds the pages. Returns the pages mapped, a bit each.
+ * guard page, with the entry bits `flags`; the entry takes the caller's
+ * reference on the frame. The frames are pages of the region's file, so
+ * they are of one kind. The reverse map and the resident counts take them
+ * in one call each. The page-table lock is held, and one table, which is
+ * there, holds the pages. Returns the pages mapped, a bit each.
  */
-static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, uintptr_t *phys,
+static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, const uintptr_t *phys,
                         uint32_t n, pte_t flags)
 {
-    pte_t *table = mmu_user_table(mm->dir, from, 0);
-    struct rmap_new recs[FAULT_AROUND];
+    pte_t *e = mmu_user_table(mm->dir, from, 0);
     long change[MM_RSS_KINDS] = {0, 0, 0};
-    int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE), kind;
-    uint32_t i, count = 0, mapped = 0;
+    int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE);
+    int kind = rss_file_kind(vma), list = rmap_kind_list(vma, kind);
+    uint32_t i, counted = 0, mapped = 0;
 
-    for (i = 0; table && i < n; i++) {
-        uintptr_t va = from + (uintptr_t)i * PAGE_SIZE;
-        pte_t *e = &table[MMU_INDEX(va)];
-
-        if (!phys[i] || *e != 0 || (guards && vm_guarded(&mm->vm, va))) {
+    if (!e) {
+        return 0;
+    }
+    e += MMU_INDEX(from);
+    for (i = 0; i < n; i++) {
+        if (!phys[i] || e[i] != 0 ||
+            (guards && vm_guarded(&mm->vm, from + (uintptr_t)i * PAGE_SIZE))) {
             continue;
         }
-        *e = PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
-        kind = rss_kind(vma, phys[i]);
+        e[i] = PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
         change[kind]++;
-        recs[count].list = rmap_kind_list(vma, kind);
-        if (rmap_frame(*e) && recs[count].list >= 0) {
-            recs[count].va = va;
-            recs[count].phys = phys[i];
-            count++;
-        }
-        phys[i] = 0;
         mapped |= 1u << i;
+        counted |= (uint32_t)(rmap_frame(e[i]) != 0) << i;
     }
-    rmap_add_run(mm->dir, recs, count);
+    if (list >= 0) {
+        rmap_add_run(mm->dir, from, phys, counted, list);
+    }
     mm_resident_add(mm->dir, change);
     return mapped;
 }
@@ -932,7 +931,8 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     uintptr_t from, to, last;
     uint32_t prot, pgoff, seq, n, i, lock;
     pte_t *table;
-    int bkl, mapped = 0;
+    uint32_t mapped = 0;
+    int bkl;
 
     if (!vma || vma->file != f || !f->around) {
         return 0;
@@ -973,20 +973,23 @@ static int share_around(struct mm *mm, uintptr_t page, struct vm_file *f, pte_t 
     if (vma && i != 0 && region_same(mm, from, f, prot, pgoff, seq) && vma->end >= to) {
         lock = mm_ptl_lock(mm);
         if (mm->zaps == seq) {
-            mapped = (map_run(mm, vma, from, phys, n, flags) >> ((page - from) / PAGE_SIZE)) & 1u;
+            mapped = map_run(mm, vma, from, phys, n, flags);
         }
         mm_ptl_unlock(mm, lock);
     }
     for (i = 0; i < n; i++) {
-        if (phys[i]) {
+        if (phys[i] && !(mapped & (1u << i))) {
             free_frame(phys[i]);
         }
     }
     vm_file_put(f);
-    if (mapped && hits) {
+    if (!(mapped & (1u << ((page - from) / PAGE_SIZE)))) {
+        return 0;
+    }
+    if (hits) {
         fault_count(0);
     }
-    return mapped;
+    return 1;
 }
 
 /**
@@ -2110,6 +2113,13 @@ static int rss_kind(const vma_t *r, uintptr_t phys)
         ((!r->file && r->type != VM_CODE && r->type != VM_DATA) || frame_is_anon(phys))) {
         return MM_RSS_ANON;
     }
+    return rss_file_kind(r);
+}
+
+/** The kind of resident page (`rss_kind`) that a page of the file of the
+ * region `r` makes there, no private copy of one. */
+static int rss_file_kind(const vma_t *r)
+{
     return filemap_in_memory(r->file) ? MM_RSS_SHMEM : MM_RSS_FILE;
 }
 
@@ -5855,31 +5865,24 @@ void frame_ref(uintptr_t phys)
     (void)frame_get(phys);
 }
 
-/** `frame_get` with `frame_lock` held. */
-static int frame_get_locked(uintptr_t phys)
-{
-    uintptr_t frame = phys / PAGE_SIZE;
-
-    if (frame < _frames_number && _frames[frame] != 0 && _frames[frame] < FRAME_REF_MAX - 1) {
-        _frames[frame]++;
-        return 1;
-    }
-    return 0;
-}
-
 /** `frame_ref`, saying whether it took the reference: 1, or 0 for a frame
  * it leaves alone, which a later `frame_unref` must then not drop. */
 static int frame_get(uintptr_t phys)
 {
+    uintptr_t frame = phys / PAGE_SIZE;
     uint32_t flags = spin_lock_irqsave(&frame_lock);
-    int taken = frame_get_locked(phys);
+    int taken = frame < _frames_number && _frames[frame] != 0 && _frames[frame] < FRAME_REF_MAX - 1;
 
+    if (taken) {
+        _frames[frame]++;
+    }
     spin_unlock_irqrestore(&frame_lock, flags);
     return taken;
 }
 
-void frame_ref_some(const uintptr_t *phys, uint32_t which)
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs)
 {
+    uintptr_t frame;
     uint32_t flags;
 
     if (which == 0) {
@@ -5887,8 +5890,10 @@ void frame_ref_some(const uintptr_t *phys, uint32_t which)
     }
     flags = spin_lock_irqsave(&frame_lock);
     for (; which != 0; which >>= 1, phys++) {
-        if (which & 1u) {
-            (void)frame_get_locked(*phys);
+        frame = *phys / PAGE_SIZE;
+        if ((which & 1u) && frame < _frames_number && _frames[frame] != 0 &&
+            _frames[frame] < FRAME_REF_MAX - refs) {
+            _frames[frame] += refs;
         }
     }
     spin_unlock_irqrestore(&frame_lock, flags);
