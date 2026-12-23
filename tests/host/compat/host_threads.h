@@ -12,4 +12,14 @@
  */
 int host_threads_run(int n, void *(*fn)(void *), void *const *args);
 
+/** Start one thread that runs `fn(arg)` beside the caller and that nobody
+ * joins, as a thread of the kernel: 0, or -1 when it could not be made. */
+int host_thread_go(void *(*fn)(void *), void *arg);
+
+/** Sleep until `*token` is set, and clear it. A token has one sleeper. */
+void host_park(int *token);
+
+/** Set `*token` and wake its sleeper. */
+void host_unpark(int *token);
+
 #endif

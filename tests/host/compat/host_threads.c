@@ -1,5 +1,6 @@
-/* host_threads.c: host threads that start together, on the host's
- * <pthread.h>, which this file includes apart from the kernel's headers. */
+/* host_threads.c: host threads that start together, and threads that sleep
+ * until another wakes them, on the host's <pthread.h>, which this file
+ * includes apart from the kernel's headers. */
 #include <pthread.h>
 #include <stdlib.h>
 
@@ -50,4 +51,33 @@ int host_threads_run(int n, void *(*fn)(void *), void *const *args)
     }
     free(t);
     return made == n && joined == n ? 0 : -1;
+}
+
+int host_thread_go(void *(*fn)(void *), void *arg)
+{
+    pthread_t id;
+
+    return pthread_create(&id, NULL, fn, arg) == 0 && pthread_detach(id) == 0 ? 0 : -1;
+}
+
+/* Over every token, whose sleepers all wait on the one condition. */
+static pthread_mutex_t token_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t token_set = PTHREAD_COND_INITIALIZER;
+
+void host_park(int *token)
+{
+    (void)pthread_mutex_lock(&token_lock);
+    while (!*token) {
+        (void)pthread_cond_wait(&token_set, &token_lock);
+    }
+    *token = 0;
+    (void)pthread_mutex_unlock(&token_lock);
+}
+
+void host_unpark(int *token)
+{
+    (void)pthread_mutex_lock(&token_lock);
+    *token = 1;
+    (void)pthread_cond_broadcast(&token_set);
+    (void)pthread_mutex_unlock(&token_lock);
 }
