@@ -7826,16 +7826,13 @@ static int sysfs_pci_present(int key)
 /**
  * The identity of the PCI function `key` into `*id`: the one a driver
  * reports for it (`sysfs_pci_virtual`), or else from its configuration
- * space. boot_vga is 1 for the first VGA function in bus order that decodes
- * memory and I/O, the one the firmware's display ran on, as Linux's VGA
- * arbiter takes it. 0, or -ENOENT for a function that is not there.
+ * space, with boot_vga 0, which `sysfs_pci_boot_vga` finds. 0, or -ENOENT
+ * for a function that is not there.
  */
 static int sysfs_pci_ident(int key, struct sysfs_pci_ident *id)
 {
     uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31), fn = (uint8_t)(key & 7);
-    pci_device_t p;
     uint32_t sub = 0, ids;
-    int n, k;
 
     if (sysfs_pci_virtual(key, id)) {
         return 0;
@@ -7854,13 +7851,30 @@ static int sysfs_pci_ident(int key, struct sysfs_pci_ident *id)
     id->class = pci_read_config32(bus, dev, fn, 0x08) >> 8;
     id->revision = pci_read_config8(bus, dev, fn, 0x08);
     id->boot_vga = 0;
-    for (n = 0; (id->class >> 8) == 0x0300u && pci_nth(n, &p); n++) {
-        k = p.bus << 8 | p.device << 3 | p.function;
-        if (p.class_code == 0x03 && p.subclass == 0x00 &&
-            (pci_read_config16(p.bus, p.device, p.function, 0x04) & 3u) == 3u) {
-            id->boot_vga = k == key;
-            break;
+    return 0;
+}
+
+/**
+ * Whether the VGA function `key` is the one the firmware's display ran on:
+ * the first VGA function in bus order that decodes memory and I/O, as
+ * Linux's VGA arbiter takes it. A function a driver reports has its own
+ * answer. The search reads the registers of the VGA functions alone.
+ */
+static int sysfs_pci_boot_vga(int key)
+{
+    struct sysfs_pci_ident id;
+    pci_device_t p, last;
+    int more;
+
+    if (sysfs_pci_virtual(key, &id)) {
+        return id.boot_vga;
+    }
+    for (more = pci_find_device(0x03, 0x00, &p); more;
+         more = pci_find_device_skip(0x03, 0x00, &last, &p)) {
+        if ((pci_read_config16(p.bus, p.device, p.function, 0x04) & 3u) == 3u) {
+            return (p.bus << 8 | p.device << 3 | p.function) == key;
         }
+        last = p;
     }
     return 0;
 }
@@ -9249,7 +9263,7 @@ static int procfs_gen_pciattr(struct procfs_text *t, int key, int attr)
         if ((id.class >> 8) != 0x0300u) {
             return -ENOENT;
         }
-        ap_str(t, id.boot_vga ? "1\n" : "0\n");
+        ap_str(t, sysfs_pci_boot_vga(key) ? "1\n" : "0\n");
         return t->len;
     }
     v = attr == SYSFS_PCI_VENDOR             ? id.vendor
