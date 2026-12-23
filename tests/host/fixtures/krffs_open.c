@@ -889,6 +889,15 @@ static int walk_keep_spare(void)
     return 0;
 }
 
+/** No process of the fixture has a working directory or a root of its own. */
+int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
+{
+    (void)mnt;
+    (void)node;
+    (void)root;
+    return 0;
+}
+
 /** No page keeps a working directory, so none has moved. */
 int path_buf_cwd_moved(const char *path)
 {
