@@ -597,10 +597,17 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
+/** Whether the last release of `e` runs without the big lock: an object
+ * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
+ * It takes no lock. */
+static int fd_ends_unlocked(const fd_entry_t *e)
+{
+    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+}
+
 /** The big lock is taken as `fd_teardown` takes it: a description that
- * another descriptor has is let go in one atomic step, and the last one of an
- * object marked unlocked, or of a file `file_vfs_unlocked` admits, ends
- * without it. */
+ * another descriptor has is let go in one atomic step, and the last one of
+ * what `fd_ends_unlocked` admits ends without it. */
 void fd_release_backing(fd_entry_t *e)
 {
     int big;
@@ -613,7 +620,7 @@ void fd_release_backing(fd_entry_t *e)
         fd_ofd_unref_unless_last(e->ofd)) {
         return;
     }
-    big = !file_ops_unlocked(e) && !file_vfs_unlocked(e);
+    big = !fd_ends_unlocked(e);
     if (big) {
         bkl_enter();
     }
@@ -8470,14 +8477,6 @@ static int fd_change_lock(int fd)
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
 
     return file_vfs_writes_unlocked(e) ? 0 : big_take();
-}
-
-/** Whether the last release of `e` runs without the big lock: an object
- * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
- * It takes no lock. */
-static int fd_ends_unlocked(const fd_entry_t *e)
-{
-    return file_ops_unlocked(e) || file_vfs_unlocked(e);
 }
 
 /** Whether a close may empty the slot of `e` before it releases `e`, from a
