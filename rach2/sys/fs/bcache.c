@@ -4481,11 +4481,11 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
     }
 }
 
-/** Whether `b`, which the caller met as the buffer of block `blk` of `dev`
- * or an image of it and did not hold across a sleep, is that still, and
- * dirty. Another sync may have written it meanwhile, and a shrink given it
- * back to the heap, or the device may have gone, so `b` is read only once
- * it is found again. `wb_lock` is held. */
+/** Whether `b`, which was the dirty buffer of block `blk` of `dev` or a dirty
+ * image of it before a sleep, still is. The device may have gone meanwhile,
+ * or an allocation settled a bitmap (`bcache_settle`), and a shrink may then
+ * have given `b` back to the heap, so `b` is read only once it is found among
+ * the block's buffers. `wb_lock` is held. */
 static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
 {
     uint32_t flags = cache_lock();
@@ -4517,10 +4517,9 @@ static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
  * it (`still_dirty`).
  *
  * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait, or
- *         when `b` was written, dropped or its device lost during a write
- *         on the way, for the caller to look again; or the -errno of a
- *         failed write, or -EIO for a block on the way that the caller holds
- *         itself.
+ *         with `b` clean or gone after a write on the way; or the -errno of
+ *         a failed write, or -EIO for a block on the way that the caller
+ *         holds itself.
  */
 static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
                        const struct sync_scope *scope, uint32_t *wrote)
