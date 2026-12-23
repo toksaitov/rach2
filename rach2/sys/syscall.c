@@ -218,6 +218,8 @@ long compat_sys_ioctl(isr_params_t *params);
 /* These i386 entries (arch/x86_64/ia32_signal.c) call the native handlers
  * and enter without the big lock as they do (`init_syscall`). */
 long compat_sys_ptrace(isr_params_t *params);
+long compat_sys_execve(isr_params_t *params);
+long compat_sys_execveat(isr_params_t *params);
 long compat_sys_rt_sigprocmask(isr_params_t *params);
 long compat_sys_rt_sigqueueinfo(isr_params_t *params);
 long compat_sys_rt_tgsigqueueinfo(isr_params_t *params);
@@ -4634,10 +4636,16 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_clone3);
     syscall_unlock(SYSCALL_ABI_IA32, sys_clone3);
+    /* An execve takes the big lock to find and open its files and for what
+     * its commit still needs it (`exec_commit`). */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_execve);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_execveat);
     /* rt_sigprocmask takes the signal state's lock, and the big lock only
      * for a change that lock alone cannot make. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_rt_sigprocmask);
 #if defined(IA32_SYSCALL_TABLE_SIZE)
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_execve);
+    syscall_unlock(SYSCALL_ABI_IA32, compat_sys_execveat);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_rt_sigprocmask);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ptrace);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_clone);

@@ -1973,10 +1973,12 @@ void reparent_children(uint32_t dead_pid)
 /**
  * The rest of `comm` is cleared since prctl's PR_GET_NAME and a core file's
  * prpsinfo copy all of it: a shorter name must leave nothing of a longer one
- * behind it.
+ * behind it. The name is made beside the record and copied into it whole,
+ * since `ps` and the like read it under no lock and must not find it empty.
  */
 void proc_set_comm(process_t *p, const char *path)
 {
+    char comm[sizeof(p->comm)];
     const char *base;
     const char *q;
     int i;
@@ -1990,10 +1992,11 @@ void proc_set_comm(process_t *p, const char *path)
             base = q + 1;
         }
     }
-    k_memset(p->comm, 0, sizeof(p->comm));
-    for (i = 0; i < (int)sizeof(p->comm) - 1 && base[i]; i++) {
-        p->comm[i] = base[i];
+    k_memset(comm, 0, sizeof(comm));
+    for (i = 0; i < (int)sizeof(comm) - 1 && base[i]; i++) {
+        comm[i] = base[i];
     }
+    k_memcpy(p->comm, comm, sizeof(comm));
 }
 
 /** A kernel thread's first code after its first switch: the switch's tail,
