@@ -907,10 +907,12 @@ enum {
     REUSE_RENAME,
     REUSE_LINK
 };
-#define REUSE_FROM_ROOT 1 /* `new` is in the root */
-#define REUSE_DIRS      2 /* `cur` and `new` are directories */
-#define REUSE_REMOVED   4 /* `cur` is removed, not renamed */
-#define REUSE_OVER      8 /* `cur` stays, and the rename replaces it */
+#define REUSE_FROM_ROOT 1  /* `new` is in the root */
+#define REUSE_DIRS      2  /* `cur` and `new` are directories */
+#define REUSE_REMOVED   4  /* `cur` is removed, not renamed */
+#define REUSE_OVER      8  /* `cur` stays, and the rename replaces it */
+#define REUSE_TWO       16 /* `cur` has another name in the root */
+#define REUSE_NEXT      32 /* a name of two in the second block goes after it */
 
 /** Give the name `cur` of `d` to another inode as `take` says, from `new` of
  * `from`; 0, or -errno. */
@@ -955,7 +957,10 @@ static int async_reuse_take(void *d, void *from, int take)
  * a loss of power may leave both, and a lookup finds the old one. The other
  * inode's table block, which the new entry waits for, is another than the
  * directory's, so that the store of the directory's times brings no flush.
- * Judged at every state of the medium by `async_reuse_replay`.
+ * With REUSE_TWO the removal stays in the cache instead (`removal_keep`), and
+ * the new entry waits for its block, also when the entry's is written alone
+ * first, as a reclaim of the cache may write it. Judged at every state of the
+ * medium by `async_reuse_replay`.
  */
 static void async_reuse_row(const char *what, int take, int how)
 {
@@ -986,6 +991,9 @@ static void async_reuse_row(const char *what, int take, int how)
         if ((how & REUSE_DIRS) && (i == 0 || i == 71)) {
             rc = OPS->mkdir(&mnt, in, n, 0755);
         } else if ((f = make_file(in, n, &rc)) != 0) {
+            if (((how & REUSE_TWO) && i == 0) || ((how & REUSE_NEXT) && i == 20)) {
+                rc = OPS->link(&mnt, mnt.root, i == 0 ? "cur" : "next", f);
+            }
             OPS->put(&mnt, f);
         }
     }
@@ -1009,7 +1017,17 @@ static void async_reuse_row(const char *what, int take, int how)
     } else if (!(how & REUSE_OVER)) {
         rc = OPS->rename(&mnt, d, "cur", d, "old");
     }
+    if (rc == 0 && (how & REUSE_NEXT)) {
+        memset(name, 'x', 200);
+        name[0] = 'c';
+        name[1] = '0';
+        name[200] = '\0';
+        rc = OPS->unlink(&mnt, d, name);
+    }
     rc = rc == 0 && d ? async_reuse_take(d, from, take) : -1;
+    if (rc == 0 && (how & REUSE_TWO)) {
+        rc = bcache_sync_block_ordered(&dev, blk[1]);
+    }
     check(rc == 0 && OPS->sync(&mnt) == 0, "a name of it is freed and given again, and synced");
     check(!wlog_overflow && durable && async_reuse_replay(durable, blk, ino), what);
     wlog_capture = 0;
