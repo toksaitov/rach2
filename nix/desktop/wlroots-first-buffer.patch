@@ -1,0 +1,29 @@
+Rach2's change to wlroots 0.20.2: an X11 window whose first buffer is
+committed before the window is associated with its surface is mapped at the
+association.
+
+Xwayland sends the buffer on the Wayland socket and the message that pairs the
+window with its surface on the window manager's X11 socket, and a compositor
+that finds both readable may take the buffer first. wlroots maps the surface
+at a commit it hears of only after the pairing. No other commit comes, since
+Xwayland waits for the frame callback of the first, which only a mapped
+surface gets, so a window that draws nothing more meanwhile stayed off the
+screen for good, as Steam's sign-in window now and then on a busy machine.
+---
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -1237,6 +1237,14 @@
+ 	}
+ 
+ 	wl_signal_emit_mutable(&xsurface->events.associate, NULL);
++
++	// The X11 and Wayland connections are separate sockets, so the first
++	// buffer may have been committed before the surface was associated. No
++	// other commit follows it: Xwayland waits for its frame callback, which
++	// only a mapped surface gets.
++	if (xsurface->surface == surface && wlr_surface_has_buffer(surface)) {
++		wlr_surface_map(surface);
++	}
+ }
+ 
+ static void xwm_handle_create_notify(struct wlr_xwm *xwm,
