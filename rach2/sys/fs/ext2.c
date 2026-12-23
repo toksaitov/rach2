@@ -1753,6 +1753,23 @@ static int ext2_put_unless_last(struct vfs_mount *mnt, void *node)
     return 1;
 }
 
+/** The `hold_unless_gone` of `vfs_ops`: one more hold on a node found with
+ * none, unless the count is 0, which it leaves only under the big lock. */
+static int ext2_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    volatile unsigned int *p = (volatile unsigned int *)&((struct ext2_node *)node)->refs;
+    unsigned int old;
+
+    (void)mnt;
+    do {
+        old = *p;
+        if (old == 0) {
+            return 0;
+        }
+    } while (arch_atomic_cmpxchg(p, old, old + 1u) != old);
+    return 1;
+}
+
 int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node)
 {
     const struct ext2_mount *em = mnt->priv;
@@ -4849,6 +4866,7 @@ static const struct vfs_ops ext2_ops = {
     admit_bmap,
     ext2_node_lock_of,
     0, /* lookup_held */
+    ext2_hold_unless_gone,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

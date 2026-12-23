@@ -19,9 +19,11 @@
  * reads `mount_lock` and `rename_lock` (fs/namei.c `path_init` and
  * `legitimize_path` in 6.12).
  *
- * The count is 64 bits, read and moved under one spinlock, which is held
- * only for that and is the last in the lock order, so that i686 never reads
- * half of it and no value comes round again in a machine's life.
+ * The count is 64 bits, so that no value comes round again in a machine's
+ * life, and moves under one spinlock, which is held only for that and is the
+ * last in the lock order. A reader takes no lock and writes nothing: i686,
+ * which reads the count in two halves, reads the high one again after the
+ * low one.
  *
  * A thread's own changes are taken out of what it reads: it counts the
  * changes it has under way and the moves they made (`walk_tokens` and

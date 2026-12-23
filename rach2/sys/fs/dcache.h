@@ -24,15 +24,14 @@ struct vfs_mount;
  * type lets the mount go. A lookup that sleeps while a mutator runs
  * keeps its answer out of the cache (`dcache_lookup`).
  *
- * The lists, generation and entry counts are under the cache lock.
- * A bucket has a stripe lock, taken after the cache lock by writers and
- * alone by a lookup that holds a found node. Hits are counted by processor.
+ * The lists, the buckets, the generation and the entry counts change under the
+ * cache lock. A lookup reads its bucket under RCU, with no lock, and holds a
+ * found node only while the node lives. Hits are counted by processor.
  * `dcache_lookup_hit`, `dcache_name_of`, `dcache_count_hits` and
- * `dcache_counts` may run without
- * the big lock; every other function runs under it, since it calls the
- * type's `lookup` or `put`, which may sleep and come after the entry has
- * left the lists, and since a forget keeps its place in them across a
- * moment without the cache lock.
+ * `dcache_counts` may run without the big lock; every other function runs
+ * under it, since it calls the type's `lookup` or `put`, which may sleep and
+ * come after the entry has left the lists, and since a forget keeps its place
+ * in them across a moment without the cache lock.
  */
 
 /* The bounds of the number of names kept, which grows with the machine's

@@ -160,10 +160,16 @@ static const char *log_path(const char *path)
     return end - LOG_PATH_MAX;
 }
 
-/** Clear the record `m`, new from the heap or whose strings are no one's. */
-static void mount_clear(struct vfs_mount *m)
+/* The record in slot 0, the root's, which stays for good, for a reader that
+ * takes no lock: the array it is in moves as the table grows. */
+static struct vfs_mount *root_record;
+
+/** Clear the record `m` of the mount numbered `id`, new from the heap or
+ * whose strings are no one's. */
+static void mount_clear(struct vfs_mount *m, uint32_t id)
 {
     k_memset(m, 0, sizeof(*m));
+    m->id = id;
     m->covered_path = vfs_text_none;
     m->source = vfs_text_none;
     m->bind_root = vfs_text_none;
@@ -188,7 +194,9 @@ static void mount_texts_free(struct vfs_mount *m)
  * enters without a search of the table. A power of two. The chains and the
  * lists of children change under the big lock and `mount_table_lock`
  * both, so that the full walk reads them under the one and the cached walk
- * under the other. */
+ * the lists under the other. It reads a chain under RCU, as Linux's
+ * `__lookup_mnt` does (fs/namespace.c:808), and checks the walk sequence,
+ * which every change of a chain moves. */
 #define MOUNT_HASH 1024u
 static struct vfs_mount *mount_hash[MOUNT_HASH];
 
@@ -207,17 +215,16 @@ struct vfs_mount *vfs_mount_chain(const struct vfs_mount *parent, const void *co
 }
 
 /** Take `m` off its chain of the hash, if it is on one. Under the big lock
- * and the table's lock, which the cached walk reads the chains under. */
+ * and the table's lock. Its own link stays as it was, for a walk on it. */
 static void chain_off(struct vfs_mount *m)
 {
     if (!m->hash_at) {
         return;
     }
-    *m->hash_at = m->hash_next;
+    rcu_assign_pointer(*m->hash_at, m->hash_next);
     if (m->hash_next) {
         m->hash_next->hash_at = m->hash_at;
     }
-    m->hash_next = NULL;
     m->hash_at = NULL;
 }
 
@@ -301,7 +308,7 @@ static void mount_attach(struct vfs_mount *m, struct vfs_mount *parent, void *co
         if (*chain) {
             (*chain)->hash_at = &m->hash_next;
         }
-        *chain = m;
+        rcu_assign_pointer(*chain, m);
         m->hash_at = chain;
     }
     spin_unlock_irqrestore(&mount_table_lock, flags);
@@ -320,10 +327,11 @@ static struct vfs_mount *mount_record(int idx)
         if (!m) {
             return NULL;
         }
-        mount_clear(m);
+        mount_clear(m, (uint32_t)idx + 1);
         flags = spin_lock_irqsave(&mount_table_lock);
         if (!mounts[idx]) {
             mounts[idx] = m;
+            root_record = idx == 0 ? m : root_record;
             m = NULL;
         }
         spin_unlock_irqrestore(&mount_table_lock, flags);
@@ -3002,19 +3010,23 @@ static int cached_start(const struct vfs_ref *start, const char **path, struct v
  * `mnt`, as the full walk's `mount_named` finds it, for the cached walk:
  * the mount and its root, entered and held, into `next`. The mounts on
  * `mnt` are read from its list under the table's lock, which keeps a
- * record on the list and in its slot while the walk enters it, as
- * `cached_cross` reads a chain. WALK_NAMED with `next` taken; 0 when no
- * such mount is there, and the name is looked up as any other; or
- * WALK_FULL, with nothing taken, for a mount the walk may not judge
- * (`vfs_mount_seen_word`) or stand on (`cached_take`), and for two that
- * the caller's namespace sees, which the full walk chooses between.
+ * record on the list and in its slot while the walk enters it; a mount with
+ * no nameless one on it, which most are, takes no lock. WALK_NAMED with
+ * `next` taken; 0 when no such mount is there, and the name is looked up as
+ * any other; or WALK_FULL, with nothing taken, for a mount the walk may not
+ * judge (`vfs_mount_seen_word`) or stand on (`cached_take`), and for two
+ * that the caller's namespace sees, which the full walk chooses between.
  */
 static int cached_named(struct vfs_mount *mnt, const char *comp, struct vfs_ref *next)
 {
-    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
     struct vfs_mount *m, *found = NULL;
+    uint32_t flags;
     int seen, rc = 0;
 
+    if (!*(volatile const uint32_t *)&mnt->nameless) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&mount_table_lock);
     for (m = mnt->nameless ? mnt->children : NULL; m && rc == 0; m = m->sibling) {
         if (m->state != VFS_ACTIVE || m->parent != mnt || m->covered ||
             !streq(mount_entry_name(m), comp)) {
@@ -3040,11 +3052,10 @@ static int cached_named(struct vfs_mount *mnt, const char *comp, struct vfs_ref 
  * `walk_cross` moves the full walk and Linux's `__follow_mount_rcu` moves
  * a walk under RCU (fs/namei.c:1521-1563). The mount is found on the chain
  * of the hash for its parent and node (`mount_chain`), as `mount_covering`
- * finds it, under the table's lock, which keeps a record on its chain and
- * in its slot while the walk enters it, as `cached_start` takes the root
- * mount. An empty bucket is read as one word without the lock, checked
- * again by the walk sequence before the answer can be used. No mount
- * record is read without the table's lock here.
+ * finds it, with no lock: the read section keeps the records of the chain,
+ * and the one the walk enters stays because it is entered (`cached_take`).
+ * A chain that changed meanwhile, or an empty one, is no answer until the
+ * walk sequence has been checked.
  * 0, with `cur` where a path through this place arrives; or
  * WALK_FULL, with `cur` on the last mount reached, for a mount the walk may
  * not judge (`vfs_mount_seen_word`) or stand on (`cached_take`), one being
@@ -3058,17 +3069,11 @@ static int cached_cross(struct vfs_ref *cur)
     for (;;) {
         struct vfs_mount *m, *over = NULL;
         struct vfs_ref next = {NULL, NULL};
-        uint32_t flags;
         int seen, rc = 0;
 
-        struct vfs_mount **chain = mount_chain(cur->mnt, cur->node);
-
-        /* The final walk sequence check also covers an empty bucket. */
-        if (!*(struct vfs_mount *volatile const *)chain) {
-            return 0;
-        }
-        flags = spin_lock_irqsave(&mount_table_lock);
-        for (m = *chain; m && rc == 0; m = m->hash_next) {
+        rcu_read_lock();
+        for (m = rcu_dereference(struct vfs_mount, *mount_chain(cur->mnt, cur->node)); m && rc == 0;
+             m = rcu_dereference(struct vfs_mount, m->hash_next)) {
             if (m->state == VFS_FREE || m->parent != cur->mnt || m->covered != cur->node) {
                 continue;
             }
@@ -3082,7 +3087,7 @@ static int cached_cross(struct vfs_ref *cur)
         if (over && rc == 0) {
             rc = cached_take(over, over->root, &next);
         }
-        spin_unlock_irqrestore(&mount_table_lock, flags);
+        rcu_read_unlock();
         if (rc != 0 || !over) {
             return rc;
         }
@@ -6477,6 +6482,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* bmap */
     0,                           /* node_lock */
     0,                           /* lookup_held */
+    0,                           /* hold_unless_gone */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -7573,6 +7579,7 @@ static const struct vfs_ops devfs_vops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_held */
+    0, /* hold_unless_gone */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -7637,6 +7644,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_held */
+    0, /* hold_unless_gone */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -7701,6 +7709,7 @@ static const struct vfs_ops sysfs_vops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_held */
+    0, /* hold_unless_gone */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory
@@ -8009,11 +8018,9 @@ static int root_installed;
  */
 int vfs_root_mounted(void)
 {
-    uint32_t flags = spin_lock_irqsave(&mount_table_lock);
-    int active = mounts && mounts[0] && mounts[0]->state == VFS_ACTIVE;
+    const struct vfs_mount *root = rcu_dereference(struct vfs_mount, root_record);
 
-    spin_unlock_irqrestore(&mount_table_lock, flags);
-    return active;
+    return root && *(const volatile int *)&root->state == VFS_ACTIVE;
 }
 
 void vfs_init(void)
@@ -8058,7 +8065,7 @@ int vfs_init_root(const struct vfs_type *type, struct block_device *dev, const c
     if (!m) {
         return -ENOMEM;
     }
-    mount_clear(m);
+    mount_clear(m, m->id);
     vfs_mount_view_new(m);
     m->type = type;
     m->state = VFS_MOUNTING;
@@ -8067,14 +8074,14 @@ int vfs_init_root(const struct vfs_type *type, struct block_device *dev, const c
     m->covered_path = vfs_text_root;
     m->source = vfs_text_copy(source);
     if (!m->source) {
-        mount_clear(m);
+        mount_clear(m, m->id);
         return -ENOMEM;
     }
     mount_device(m, dev);
     rc = type->mount(m, dev, 0, 0);
     if (rc != 0) {
         mount_texts_free(m);
-        mount_clear(m);
+        mount_clear(m, m->id);
         mount_refused(dev);
         return rc;
     }

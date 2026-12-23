@@ -691,6 +691,7 @@ const struct vfs_ops debugfs_vops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_held */
+    0, /* hold_unless_gone */
 };
 
 struct dfs_options {

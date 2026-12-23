@@ -12,21 +12,58 @@
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 
-/* The sequence and the count of changes under way, under `seq_lock`; the
- * waiters of `vfs_seq_wait` on `seq_wq`, which a zeroed queue serves. */
+/* The sequence and the count of changes under way, which change under
+ * `seq_lock` and are read without it (`seq_load`), as Linux reads
+ * `mount_lock` and `rename_lock`; the waiters of `vfs_seq_wait` on `seq_wq`,
+ * which a zeroed queue serves. */
 static struct spinlock seq_lock = SPINLOCK_INIT_NAMED("walkseq");
 static uint64_t seq_now;
 static uint32_t seq_active;
 static wait_queue_t seq_wq;
 
+/** The sequence, read without its lock. An i686 reads its halves apart,
+ * the high one again after the low one, since a store of it may come
+ * between. */
+static uint64_t seq_load(void)
+{
+#if defined(__x86_64__)
+    return *(volatile const uint64_t *)&seq_now;
+#else
+    const volatile uint32_t *half = (const volatile uint32_t *)(const void *)&seq_now;
+    uint32_t low, high;
+
+    do {
+        high = half[1];
+        low = half[0];
+    } while (half[1] != high);
+    return (uint64_t)high << 32 | low;
+#endif
+}
+
+/** Move the sequence by one, under `seq_lock`. On i686 the high half is
+ * stored first, so that no reader finds a value the sequence has had. */
+static void seq_step(void)
+{
+#if defined(__x86_64__)
+    *(volatile uint64_t *)&seq_now = seq_now + 1;
+#else
+    volatile uint32_t *half = (volatile uint32_t *)(void *)&seq_now;
+    uint64_t next = seq_now + 1;
+
+    half[1] = (uint32_t)(next >> 32);
+    half[0] = (uint32_t)next;
+#endif
+}
+
 /** Begin a change, for a thread or for the walk gate, which holds one for
- * a test (`gate_store`). */
+ * a test (`gate_store`). The count goes up before the sequence moves, and
+ * both before anything the change stores, which x86 keeps in order. */
 static void seq_begin(void)
 {
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
-    seq_active++;
-    seq_now++;
+    *(volatile uint32_t *)&seq_active = seq_active + 1;
+    seq_step();
     spin_unlock_irqrestore(&seq_lock, flags);
 }
 
@@ -36,8 +73,8 @@ static void seq_end(void)
 {
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
-    seq_active--;
-    seq_now++;
+    *(volatile uint32_t *)&seq_active = seq_active - 1;
+    seq_step();
     spin_unlock_irqrestore(&seq_lock, flags);
     wq_wake(&seq_wq, 0);
 }
@@ -103,24 +140,19 @@ static uint64_t own_moves(const process_t *p)
 int vfs_seq_read(uint64_t *seq)
 {
     uint32_t mine = own_tokens(current_proc);
-    uint64_t moves = own_moves(current_proc);
-    uint32_t flags = spin_lock_irqsave(&seq_lock);
-    int calm = seq_active == mine;
+    uint64_t now = seq_load();
+    int calm = *(volatile uint32_t *)&seq_active == mine;
 
-    *seq = seq_now - moves;
-    spin_unlock_irqrestore(&seq_lock, flags);
+    k_barrier();
+    *seq = now - own_moves(current_proc);
     return calm;
 }
 
 int vfs_seq_still(uint64_t seq)
 {
-    uint32_t mine = own_tokens(current_proc);
-    uint64_t moves = own_moves(current_proc);
-    uint32_t flags = spin_lock_irqsave(&seq_lock);
-    int still = seq_active == mine && seq_now - moves == seq;
-
-    spin_unlock_irqrestore(&seq_lock, flags);
-    return still;
+    k_barrier();
+    return *(volatile uint32_t *)&seq_active == own_tokens(current_proc) &&
+           seq_load() - own_moves(current_proc) == seq;
 }
 
 int vfs_seq_begin_if(uint64_t seq)
@@ -131,8 +163,8 @@ int vfs_seq_begin_if(uint64_t seq)
     int still = seq_active == mine && seq_now - moves == seq;
 
     if (still) {
-        seq_active++;
-        seq_now++;
+        *(volatile uint32_t *)&seq_active = seq_active + 1;
+        seq_step();
     }
     spin_unlock_irqrestore(&seq_lock, flags);
     if (still && current_proc) {

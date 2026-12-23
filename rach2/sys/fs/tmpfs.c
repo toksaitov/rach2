@@ -2492,6 +2492,7 @@ static const struct vfs_ops tmpfs_ops = {
     0, /* bmap */
     0, /* node_lock */
     tmpfs_lookup_held,
+    0, /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_tmpfs_type = {"tmpfs", tmpfs_mount,    &tmpfs_ops,  1, 1, 0, 0, 0, 0,
