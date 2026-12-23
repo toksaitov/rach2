@@ -45,13 +45,21 @@ let
     install -Dm644 ${../../man/man8/rach2-read-ahead.8} $out/share/man/man8/rach2-read-ahead.8
   '';
 
+  # A session over the remote desktop has a bus and a runtime directory of its
+  # own, where systemctl finds no manager, so the account's are named.
+  start = pkgs.writeShellScript "rach2-read-ahead-start" ''
+    unset DBUS_SESSION_BUS_ADDRESS
+    export XDG_RUNTIME_DIR=/run/user/$UID
+    exec ${pkgs.systemd}/bin/systemctl --user --no-block start rach2-read-ahead.service
+  '';
+
   # Every session of Xfce starts it, at the machine and over the remote desktop,
   # whose sessions reach no target of the account's manager.
   autostart = pkgs.makeDesktopItem {
     name = "rach2-read-ahead";
     desktopName = "Reading Ahead";
     comment = "Read the files of large programs into memory for their first start";
-    exec = "${pkgs.systemd}/bin/systemctl --user --no-block start rach2-read-ahead.service";
+    exec = "${start}";
     icon = "drive-harddisk";
     onlyShowIn = [ "XFCE" ];
   };
