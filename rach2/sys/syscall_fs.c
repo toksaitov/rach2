@@ -9814,15 +9814,16 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
  * Whether a seek of descriptor `e` by `whence` runs without the big lock,
  * as Linux's llseek takes none but the file's own
  * (`generic_file_llseek_size`, fs/read_write.c:159-185): an object whose
- * `llseek` is marked to run without it (`file_seek_unlocked`), a file or a
- * directory that `file_vfs_unlocked` admits, whose size and listing its type
- * reads under the file's lock and whose offset the description's lock
- * covers, a file whose attributes the seek does not need
- * (`seek_needs_attrs`), a device whose every seek is to 0, and any
+ * `llseek` is marked to run without it (`file_seek_unlocked`); a file whose
+ * attributes the seek does not need (`seek_needs_attrs`) or whose size, all
+ * that a seek from its end, to its data or to a hole asks, is read as fstat
+ * reads it (`file_attrs_unlocked`), the description's lock over its offset;
+ * a directory that `file_vfs_unlocked` admits, whose listing its type reads
+ * under the directory's lock; a device whose every seek is to 0; and any
  * descriptor the call refuses without looking at its object, an O_PATH one,
  * a pipe, a socket or a terminal among them. Another device, the
- * framebuffer, a /dev or /proc listing and every other seek of a file take
- * it.
+ * framebuffer, a /dev or /proc listing and every other seek of a file or a
+ * directory take it.
  */
 static int seek_unlocked(fd_entry_t *e, int whence)
 {
@@ -9832,10 +9833,10 @@ static int seek_unlocked(fd_entry_t *e, int whence)
     if (e->ops && e->ops->llseek) {
         return file_seek_unlocked(e);
     }
-    if (e->type == FD_TYPE_FILE && e->ofd && !seek_needs_attrs(e->ofd, whence)) {
-        return 1;
+    if (e->type == FD_TYPE_FILE) {
+        return (e->ofd && !seek_needs_attrs(e->ofd, whence)) || file_attrs_unlocked(e);
     }
-    if (e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) {
+    if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
     }
     if (e->type == FD_TYPE_DEVICE) {
