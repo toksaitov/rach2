@@ -14,7 +14,7 @@
  * stopped, when another member keeps a parent in another group of the
  * session, or when its parent was in another session. A process that ends
  * as the last link of its own group to the session orphans that group, its
- * own record left out; a member whose threads have all ended, or a member
+ * own record left out; a member that has ended whole, or a member
  * of an earlier group that had the same id, keeps no link.
  */
 #include "proc/process.h"
@@ -110,6 +110,7 @@ static process_t *add(int i, uint32_t pid, uint32_t pgid, uint64_t serial, uint3
     p->tg = &groups[i];
     p->tg->leader = p;
     p->tg->live = 1;
+    p->tg->threads = p;
     p->next = proc_list;
     proc_list = p;
     return p;
@@ -219,7 +220,7 @@ static void ending_rows(void)
     zombie->state = PROC_ZOMBIE;
     zombie->tg->live = 0;
     pgrp_orphan_signal(ending, shell, ending);
-    CHECK(hup_cont(30, 30), "ending: a member whose threads have ended keeps no link");
+    CHECK(hup_cont(30, 30), "ending: a member that has ended whole keeps no link");
 
     reset();
     add(0, 1, 1, 1, 1, 0);

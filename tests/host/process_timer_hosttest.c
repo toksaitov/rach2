@@ -81,6 +81,9 @@ static struct process *alloc_process(void);
 static struct process *alloc_process_fork(const struct process *parent, int thread, int share_fs,
                                           int32_t *error);
 static void free_process(struct process *proc);
+static void proc_unlist(struct process *p);
+static void proc_free_parts(struct process *p);
+static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *get_process(uint32_t pid);
 static void reparent_children(uint32_t dead_pid);
 static void proc_set_comm(struct process *p, const char *path);
@@ -134,6 +137,40 @@ void ptimer_times_unlock(uint32_t irq)
 }
 
 static int failures;
+
+/** The rows' records are static and keep a reference, so none is freed. */
+void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    (void)head;
+    (void)func;
+    dprintf(2, "process-timer-test: fail: a record is freed\n");
+    failures++;
+}
+
+/** Take back nothing: no record is freed. */
+void kfree(void *ptr)
+{
+    (void)ptr;
+}
+
+/** Take back nothing: no record is freed. */
+void fpu_area_free(void *area)
+{
+    (void)area;
+}
+
+/** Take back nothing: no record is freed. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
+/** Wake nobody: no thread group is freed. */
+void wq_wake_free(wait_queue_t *wq)
+{
+    (void)wq;
+}
+
 static process_t sleeper, runner, follower;
 static process_t crowd[20];
 static int sleeper_posts, runner_posts, follower_posts, vtalrm_posts, prof_posts;
@@ -862,6 +899,7 @@ int main(void)
 {
     int i;
 
+    sleeper.refs = runner.refs = follower.refs = 1;
     hrtimer_init(&sleeper.sleep_timer, sleep_timer_run);
     hrtimer_init(&runner.sleep_timer, sleep_timer_run);
     hrtimer_init(&follower.sleep_timer, sleep_timer_run);

@@ -263,6 +263,12 @@ void *fpu_area_alloc(void)
     return kzalloc(512);
 }
 
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
 /** Release the area `fpu_area_alloc` gave. */
 void fpu_area_free(void *area)
 {
@@ -340,10 +346,6 @@ void path_bufs_free(process_t *p)
 {
     (void)p;
 }
-
-/** These process fixtures run on no processor's TLB shootdown. */
-void smp_record_quiesce(void)
-{}
 
 /** These process fixtures have no seccomp filter. */
 void seccomp_release(process_t *p)
@@ -513,7 +515,7 @@ int wq_active(const wait_queue_t *wq)
 }
 
 /** No row opens a pidfd, so a freed record has none to wake. */
-void pidfd_id_gone(process_t *p)
+void pidfd_notify(const process_t *p)
 {
     (void)p;
 }

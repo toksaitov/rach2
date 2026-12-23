@@ -28,10 +28,11 @@ struct process;
  * exit: the thread `p` ends, after it leaves its autogroup and before it
  *   becomes a zombie (`proc_exit_cleanup`), as Linux's do_exit calls
  *   cgroup_exit.
- * release: the record of `p` is freed (`free_process`), with the big lock
- *   held. This comes for every record, whether its thread ran or its fork
- *   failed before can_fork or after it, so the hook reads its own state in
- *   the record (`cgroups` in process.h) to know what to undo.
+ * release: the record of `p` is freed (`proc_free_parts`), in process
+ *   context with no spinlock held, with or without the big lock. This comes
+ *   for every record, whether its thread ran or its fork failed before
+ *   can_fork or after it, so the hook reads its own state in the record
+ *   (`cgroups` in process.h) to know what to undo.
  * charge_time: `p` ran `ns` nanoseconds more on its processor's task clock,
  *   charged as the scheduler adds them to its `se.sum_exec_runtime`. The
  *   run queues' lock is held with interrupts off, so the hook may not sleep

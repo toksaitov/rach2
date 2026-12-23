@@ -52,6 +52,7 @@ static void tasklist_read_unlock(uint32_t flags);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_set_parent(struct process *p, uint32_t ppid);
 static void proc_set_tracer(struct process *p, uint32_t tgid);
+static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
 static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
@@ -84,6 +85,9 @@ static void proc_faults(const struct process *p, unsigned long *minor, unsigned 
 static void proc_switches(const struct process *p, unsigned long *voluntary,
                           unsigned long *involuntary);
 static void proc_thread_fold(struct process *t);
+struct child_usage;
+static void proc_children_usage(const struct tgroup *tg, struct child_usage *u);
+static void proc_children_add(struct tgroup *tg, const struct child_usage *u);
 static int proc_tid_gone(const struct process *t);
 static int proc_is_kthread(const struct process *p);
 static void reparent_children(uint32_t dead_pid);
@@ -103,6 +107,18 @@ extern int printf(const char *format, ...);
 
 volatile uint32_t init_pid;
 volatile uint64_t kernel_ticks;
+
+/** The rows run no tick, so the times are read without the timers' lock. */
+uint32_t ptimer_times_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `ptimer_times_lock` took nothing. */
+void ptimer_times_unlock(uint32_t irq)
+{
+    (void)irq;
+}
 
 static int failures;
 
@@ -211,6 +227,12 @@ void *fpu_area_alloc(void)
     return kzalloc(512);
 }
 
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
 /** Take back the floating-point area. */
 void fpu_area_free(void *area)
 {
@@ -287,7 +309,7 @@ void wq_wake_free(wait_queue_t *wq)
 }
 
 /** No pidfd names a record. */
-void pidfd_id_gone(struct process *p)
+void pidfd_notify(const struct process *p)
 {
     (void)p;
 }
@@ -309,10 +331,6 @@ void path_bufs_free(struct process *p)
 {
     (void)p;
 }
-
-/** No TLB shootdown reads a record here. */
-void smp_record_quiesce(void)
-{}
 
 /** No interrupt to mask in the model. */
 uint32_t kirq_save(void)

@@ -3411,14 +3411,16 @@ long sys_times(isr_params_t *params)
     } t;
 
     if (SC_ARG(params, 0)) {
+        struct child_usage children;
         uint64_t user;
         uint64_t sys;
 
         proc_cpu_time(current_proc, &user, &sys);
+        proc_children_usage(current_proc->tg, &children);
         t.tms_utime = (long)TICKS_TO_CLOCK(user);
         t.tms_stime = (long)TICKS_TO_CLOCK(sys);
-        t.tms_cutime = (long)TICKS_TO_CLOCK(current_proc->tg->cutime);
-        t.tms_cstime = (long)TICKS_TO_CLOCK(current_proc->tg->cstime);
+        t.tms_cutime = (long)TICKS_TO_CLOCK(children.utime);
+        t.tms_cstime = (long)TICKS_TO_CLOCK(children.stime);
         if (copy_to_user((void __user *)SC_ARG(params, 0), &t, sizeof(t)) != 0) {
             return -EFAULT;
         }
@@ -4189,9 +4191,9 @@ static void syscall_ids_unlock(void)
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
  * spinlock, and the PI operations take the big lock themselves before a
- * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list keeps the
- * big lock, since it looks another thread up. The i386 forms with their own
- * timespec are marked as their tables are filled (`arch_syscall_init`,
+ * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list, which reads
+ * another thread's record under RCU, is not marked. The i386 forms with their
+ * own timespec are marked as their tables are filled (`arch_syscall_init`,
  * `ia32_syscall_init`).
  */
 static void syscall_futex_unlock(void)
@@ -4491,19 +4493,17 @@ static void syscall_socket_unlock(void)
 }
 
 /**
- * Mark the calls that send a signal to one process or thread to run without
- * the big lock, native and i386, as Linux 6.12's kill_proc_info and
- * do_send_specific find the target under RCU and post under its siglock:
- * kill of one process, tkill, tgkill, rt_sigqueueinfo and
- * rt_tgsigqueueinfo find the target with a reference (`get_process_ref`)
- * and post under the list lock as a reader and `sig_lock`
+ * Mark the calls that send a signal to one process or thread to run without the
+ * big lock, native and i386, as Linux 6.12's kill_proc_info and
+ * do_send_specific find the target under RCU and post under its siglock: kill
+ * of one process, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo find the
+ * target with a reference (`get_process_ref`) and post under `sig_lock`
  * (`sig_hold_take`, syscall_proc.c). Each takes the big lock itself for a
- * caller or a target outside the first PID and user namespaces, whose
- * numbers it guards (`ids_lock`, `sig_target_get`), for kill of a process
- * group or of every process, which walks the list (`kill_many`), and for a
- * stop signal, SIGCONT and a SIGKILL to an init, whose job control reaches
- * what the big lock covers (`sig_post_needs_bkl`). The i386 queueing calls
- * call the native ones.
+ * caller or a target outside the first PID and user namespaces, whose numbers
+ * it guards (`ids_lock`, `sig_target_get`), for kill of a process group or of
+ * every process, which walks the list (`kill_many`), and for a stop signal,
+ * SIGCONT and a SIGKILL to an init, whose job control reaches what the big lock
+ * covers (`sig_post_needs_bkl`). The i386 queueing calls call the native ones.
  */
 static void syscall_signal_unlock(void)
 {
@@ -4539,11 +4539,11 @@ void init_syscall(void)
     /* The calls that take no lock but the scheduler's. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
-    /* getrusage takes the big lock itself for any target but the thread. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
-    /* The waits look under the list lock and the signal state's, and take
-     * the big lock themselves for an end they take (`wait_find`). */
+    /* The waits look, and reap, under the list lock and the signal state's,
+     * and take the big lock themselves for a signal they judge
+     * (`wait_find`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_wait4);
     syscall_unlock(SYSCALL_ABI_IA32, sys_wait4);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitid);

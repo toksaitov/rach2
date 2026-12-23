@@ -62,11 +62,11 @@ static int leave_memhigh(process_t *p, int locked)
 }
 
 /**
- * The return to user mode's work, which the thread's work bits or threads
- * ended and not yet freed (`proc_dead_threads`) call for, with interrupts
- * off and the big lock held when `locked` says the entry took it, which
- * this gives back, as Linux's `exit_to_user_mode_loop` acts only on the
- * work its flags name (kernel/entry/common.c:90-127). The bits are cleared
+ * The return to user mode's work, which the thread's work bits call for,
+ * with interrupts off and the big lock held when `locked` says the entry
+ * took it, which this gives back, as Linux's `exit_to_user_mode_loop` acts
+ * only on the work its flags name (kernel/entry/common.c:90-127). The bits
+ * are cleared
  * before the work they stand for is tested, so a bit set meanwhile stays
  * for the next return. In order: the loopback backlog's datagrams
  * (`syscall_loop_drain`) and a switch the thread owes
