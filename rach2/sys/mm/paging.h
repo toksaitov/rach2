@@ -552,13 +552,16 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count);
  * `pgoff` to `pgoff + count - 1` of `obj` alone. A space with no such
  * region left, or whose last user has gone, leaves the list. Each space is
  * changed under its regions' lock held to write, which the walk may wait
- * for, and its count of zaps moves, as `paging_zap_where` says. The caller
- * holds the big lock.
+ * for, or as it stands when the caller holds that lock to read, and its
+ * count of zaps moves. It needs no big lock. The caller has already made
+ * the object's `page` refuse or answer anew, by its state or by a lock that
+ * `page` takes and the caller holds across the call: no fault that asks the
+ * object after the walk began may be given a page of the range.
  */
 void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count);
 
 /** Let go of the spaces on the list `s` and of its array, for the free of
- * an object that no region maps. Takes the big lock. */
+ * an object that no region maps and nothing else reaches. */
 void paging_spaces_free(struct vm_spaces *s);
 
 /**
@@ -585,10 +588,8 @@ void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo
  * so that a fault that marked a page before the walk makes it writable only
  * by marking it again; a store's fault joins the list before it marks, so
  * the walk meets every such fault. A space with no region of the file left,
- * or whose last user has gone, leaves the list. After a wait the walk
- * starts again from the first space, and lets the big lock go first once
- * it has held it 2 ms. The caller holds the big lock, and holds the file's
- * lock, under which its `mkwrite` marks a page.
+ * or whose last user has gone, leaves the list. The caller holds the file's
+ * lock, under which its `mkwrite` marks a page; the walk needs no big lock.
  */
 void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end);
 

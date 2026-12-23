@@ -186,7 +186,7 @@ struct dshare {
      * description open for writing, which a store's fault joins before its
      * mark and a pass's walk alone visits (`paging_wrprotect_spaces`), as
      * Linux reaches a folio's mappings through its file's tree of regions.
-     * Freed with the record. Under the big lock. */
+     * Freed with the record; it has a lock of its own. */
     struct vm_spaces spaces;
 };
 
@@ -1752,6 +1752,7 @@ static struct vm_file *filemap_disk_map(const fd_entry_t *e, int shared)
             return NULL;
         }
         spin_lock_init(&ds->bits, "dshare.bits");
+        vm_spaces_init(&ds->spaces);
         ds->mnt = base;
         ds->ino = file->ino;
         ds->users = 1;            /* this call's, until the mapping has its own */
