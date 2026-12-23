@@ -1268,7 +1268,8 @@ static void slot_order_rows(void)
 /**
  * Check, on `vast` written through, that two orders of one operation on two
  * owners' parts of block 40, an older image of it and a failed read of it
- * leave the write in part out; then end the rows of block 40.
+ * leave the write in part out, and that the sync of a block that waits for a
+ * part ends when the device goes at that read; then end the rows of block 40.
  */
 static void slot_refusal_rows(void)
 {
@@ -1308,6 +1309,16 @@ static void slot_refusal_rows(void)
     check(bcache_sync_slot(&vast, 40, slot_keep) == 1 && !written_to(40) && dirty_now(&vast, 40),
           "a block whose read back fails is not written in part");
     fail_reads = 0;
+
+    check(bcache_order_slot(&vast, 40, slot_keep) == 0 && slot_entry(114) == 0,
+          "a block of entries changes after an order on an owner's part");
+    writes_made = 0;
+    gone_during_read = 1;
+    (void)bcache_sync_block(&vast, 114);
+    check(!gone_during_read && !written_to(40) && !written_to(114),
+          "a device that goes while the block is read back for that part ends the block's sync");
+    check(!dirty_now(&vast, 114) && !dirty_now(&vast, 40), "with nothing of the device left");
+    vast.flags &= ~BLOCK_GONE;
 
     vast.flags &= ~BLOCK_WRITE_THROUGH;
     bcache_sync(&vast);

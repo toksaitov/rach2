@@ -5491,17 +5491,21 @@ void bcache_sync_slots(block_device_t *dev, uint32_t bytes)
 /**
  * Write in part (`slot_write`), for its owner, a block written last that
  * the dirty `b` waits for by an order on an owner's part not met
- * (`bcache_order_slot`), the first such that can be written so: 1 after
- * that write, which met the wait, or found nothing to write; 0 when `b`
- * keeps no such wait, or none can be written so; or the -errno of a failed
- * write. The caller looks at `b` again after 1. `wb_lock` is held, and no
- * buffer.
+ * (`bcache_order_slot`): the first such of `b`'s waits from `*from` on.
+ *
+ * The try sleeps with `wb_lock` let go, even one that writes nothing, and
+ * the device may go meanwhile, which empties `b`. So the caller looks at `b`
+ * again after each. `wb_lock` is held, and no buffer.
+ *
+ * @return 0 when `b` keeps no such wait, with no sleep; 1 after a try, with
+ *         `*from` 0 when the wait is met, or else past the wait whose block
+ *         cannot be written so; or the -errno of a failed write.
  */
-static int slot_waits(struct bbuf *b)
+static int slot_waits(const struct bbuf *b, uint32_t *from)
 {
     uint32_t i;
 
-    for (i = 0; b->dirty && b->waits && i < b->waits->n; i++) {
+    for (i = *from; b->waits && i < b->waits->n; i++) {
         struct bcache_wait w = b->waits->w[i];
         struct bbuf *v = w.owner ? wait_way(&w) : 0;
         int rc;
@@ -5510,9 +5514,8 @@ static int slot_waits(struct bbuf *b)
             continue;
         }
         rc = slot_write(w.dev, w.blk, w.owner);
-        if (rc <= 0) {
-            return rc < 0 ? rc : 1;
-        }
+        *from = rc > 0 ? i + 1 : 0;
+        return rc < 0 ? rc : 1;
     }
     return 0;
 }
@@ -5533,6 +5536,7 @@ static int slot_waits(struct bbuf *b)
 static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
 {
     int rc = 1, parts = 0;
+    uint32_t from = 0;
 
     wb_take();
     while (rc > 0) {
@@ -5550,8 +5554,8 @@ static int sync_block(block_device_t *dev, uint64_t blk, int quiet)
         }
         cache_unlock(flags);
         check_sync_holds(b, dev);
-        if (parts < SLOT_TRIES && (rc = slot_waits(b)) != 0) {
-            parts++;
+        if (parts < SLOT_TRIES && (rc = slot_waits(b, &from)) != 0) {
+            parts += from == 0;
             continue;
         }
         rc = write_one(b, quiet || b->order != BCACHE_ORDER_FIRST ? unflushed_flags(dev) : 0);
