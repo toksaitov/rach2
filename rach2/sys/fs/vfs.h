@@ -2441,7 +2441,8 @@ int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name);
  * process's root or the root of a bind of `mnt`'s file system, which rmdir
  * answers EBUSY for as it does for a mount point: the resolver starts at
  * the root's node, which the KRFFS root and a KRFFS volume do not count, so
- * it may not be freed from under the process.
+ * it may not be freed from under the process. Takes the big lock, unless the
+ * caller holds it, to look at every process.
  */
 int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name);
 
