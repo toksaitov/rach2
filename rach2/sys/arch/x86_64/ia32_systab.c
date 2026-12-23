@@ -138,16 +138,52 @@ static void ia32_unlock_mm_calls(void)
     syscall_unlock(SYSCALL_ABI_IA32, sys_get_thread_area);
 }
 
-/** Mark the i386 id getters with 16-bit ids to run without the big lock,
- * as the native handlers they call are (`syscall_ids_unlock` in
- * syscall.c); their conversion uses the thread's own window
- * (`ia32_native`). */
+/** Mark the i386 id calls with 16-bit ids and the calls on limits with
+ * 32-bit ones to run without the big lock, as the native handlers they call do
+ * (`syscall_ids_unlock` and `syscall_limits_unlock` in syscall.c); their
+ * conversion uses the thread's own window (`ia32_native`). */
 static void ia32_unlock_id_calls(void)
 {
     static syscall_fn_t const calls[] = {
         compat_sys_getuid16,    compat_sys_geteuid16,   compat_sys_getgid16,
         compat_sys_getegid16,   compat_sys_getresuid16, compat_sys_getresgid16,
-        compat_sys_getgroups16,
+        compat_sys_getgroups16, compat_sys_setuid16,    compat_sys_setgid16,
+        compat_sys_setreuid16,  compat_sys_setregid16,  compat_sys_setresuid16,
+        compat_sys_setresgid16, compat_sys_setgroups16, sys_setfsuid16,
+        sys_setfsgid16,         compat_sys_getrlimit,   compat_sys_setrlimit,
+    };
+    uint32_t i;
+
+    for (i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        syscall_unlock(SYSCALL_ABI_IA32, calls[i]);
+    }
+}
+
+/** Mark the i386 signal calls with structures of their own, and those that call
+ * the native handler, to run without the big lock, as the native ones do
+ * (`syscall_signal_unlock` in syscall.c). */
+static void ia32_unlock_signal_calls(void)
+{
+    static syscall_fn_t const calls[] = {
+        compat_sys_signal,
+        compat_sys_sigaction,
+        compat_sys_rt_sigaction,
+        compat_sys_sgetmask,
+        compat_sys_ssetmask,
+        compat_sys_sigprocmask,
+        compat_sys_rt_sigprocmask,
+        compat_sys_sigsuspend,
+        compat_sys_rt_sigsuspend,
+        compat_sys_sigpending,
+        compat_sys_rt_sigpending,
+        compat_sys_rt_sigtimedwait_time32,
+        compat_sys_rt_sigtimedwait_time64,
+        compat_sys_sigaltstack,
+        compat_sys_sigreturn,
+        compat_sys_rt_sigreturn,
+        compat_sys_rt_sigqueueinfo,
+        compat_sys_rt_tgsigqueueinfo,
+        compat_sys_pidfd_send_signal,
     };
     uint32_t i;
 
@@ -180,6 +216,7 @@ static void ia32_unlock_calls(void)
     ia32_unlock_file_calls();
     ia32_unlock_mm_calls();
     ia32_unlock_id_calls();
+    ia32_unlock_signal_calls();
     ia32_unlock_clock_calls();
 }
 
