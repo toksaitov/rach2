@@ -4481,6 +4481,24 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
     }
 }
 
+/** Whether `b`, which was the dirty buffer of block `blk` of `dev` or a dirty
+ * image of it before a sleep, still is. `b` itself is read only once it is
+ * found among the block's buffers, since a device's loss may have given it
+ * back to the heap. `wb_lock` is held. */
+static int still_dirty(block_device_t *dev, uint64_t blk, const struct bbuf *b)
+{
+    uint32_t flags = cache_lock();
+    const struct bbuf *v = index_find(dev, blk);
+    int still;
+
+    while (v && v != b) {
+        v = v->older;
+    }
+    still = v && v->dirty;
+    cache_unlock(flags);
+    return still;
+}
+
 /* `write_ready`'s answer for a block left for the next scan of its pass. */
 #define WRITE_LATER 2
 
@@ -4492,19 +4510,23 @@ static void check_sync_holds(const struct bbuf *b, block_device_t *dev)
  * (`write_run`). A block of them that needs a flush first (`flush_due`)
  * leaves `b` dirty for the pass's next scan, which comes after
  * one flush for every block so left (`sync_batches`); one another process
- * holds is waited for, as the pass waits for `b`. `*last` receives the last
- * block of `b`'s run, and `*wrote` is raised for each request. `wb_lock` is
- * held.
+ * holds is waited for, as the pass waits for `b`. `b` is not held while the
+ * blocks on its way are written, and stays dirty, since it waits for them,
+ * unless its device goes or its buffers are dropped (`still_dirty`). `*last`
+ * receives the last block of `b`'s run, and `*wrote` is raised for each
+ * request. `wb_lock` is held.
  *
- * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait;
- *         or the -errno of a failed write, or -EIO for a block on the way
- *         that the caller holds itself.
+ * @return 0 with `b` written; WRITE_LATER with `b` dirty; 1 after a wait, or
+ *         with `b` gone from the cache; or the -errno of a failed write, or
+ *         -EIO for a block on the way that the caller holds itself.
  */
 static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
                        const struct sync_scope *scope, uint32_t *wrote)
 {
+    block_device_t *dev = b->dev;
+    uint64_t blk = b->blk;
     struct sync_scope any;
-    uint32_t way = unflushed_flags(b->dev);
+    uint32_t way = unflushed_flags(dev);
 
     k_memset(&any, 0, sizeof(any));
     for (;;) {
@@ -4532,6 +4554,9 @@ static int write_ready(struct bbuf *b, uint64_t *last, uint32_t flags,
             return rc;
         }
         (*wrote)++;
+        if (!still_dirty(dev, blk, b)) {
+            return 1;
+        }
     }
 }
 

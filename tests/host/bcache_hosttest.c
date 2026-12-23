@@ -2411,6 +2411,42 @@ static void order_flush_stick_rows(void)
           "is written with no flush");
 }
 
+/** Let `wide` go once the device has made the second write of a sync, and
+ * before the cache hears of it. */
+static void gone_at_second(void)
+{
+    if (writes_made == 0) {
+        write_hook = gone_at_second;
+    } else {
+        bcache_device_gone(&wide);
+    }
+}
+
+/**
+ * Check on `wide` that a sync ends when the device goes as it answers the
+ * write of block 30, which block 20 waits for and which waited for block 12
+ * itself: the loss empties block 20 before the sync comes back to it.
+ */
+static void sync_way_gone_row(void)
+{
+    int ok;
+
+    dirty_for(&wide, 12, 0, 0);
+    ok = bcache_order_after(&wide, 12) == 0 && change_entry(&wide, 30, 0x51) == 0;
+    bcache_order_end();
+    ok = ok && bcache_order_after(&wide, 30) == 0 && change_entry(&wide, 20, 0x52) == 0;
+    bcache_order_end();
+    check(ok, "a block that waits for a block that waits for a third");
+    writes_made = 0;
+    write_hook = gone_at_second;
+    (void)bcache_sync(&wide);
+    check(writes_made == 2 && writes_lba[0] == 12 * 8 && writes_lba[1] == 30 * 8,
+          "a device that goes at the second's write ends the sync of the first");
+    check(!dirty_now(&wide, 12) && !dirty_now(&wide, 20) && !dirty_now(&wide, 30),
+          "with nothing of the device left");
+    wide.flags &= ~BLOCK_GONE;
+}
+
 /** The rows of the flush before a block that waits by an order, on `wide`
  * made a write-through disk for them. */
 static void order_flush_rows(void)
@@ -2425,6 +2461,7 @@ static void order_flush_rows(void)
     wide.flags &= ~BLOCK_WRITE_THROUGH;
     order_flush_stick_rows();
     bcache_sync(&wide);
+    sync_way_gone_row();
     bcache_invalidate(&wide);
     bcache_set_limit(BCACHE_BUFFERS);
 }
