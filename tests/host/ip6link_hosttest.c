@@ -260,9 +260,6 @@ void frag6_forget(const struct netdev *nd)
     (void)nd;
 }
 
-void frag6_tick(void)
-{}
-
 int net_hook_any(int family, int point)
 {
     (void)family;

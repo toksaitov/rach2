@@ -17,11 +17,14 @@ struct bkl_timer {
     int row;            /* the row of `bkl/tick` its time is charged to */
     unsigned int tries; /* the tries for the lock that failed, in a row; the
                          * function's own */
+    uint64_t due;       /* the tick count `bkl_timer_by` had it run at, or 0;
+                         * under the big lock */
+    int running;        /* the work runs now; under the big lock */
 };
 
 /** The value of a timer that is not started and runs `run`, charged to
  * `row`. */
-#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0}
+#define BKL_TIMER_INIT(run, row) {HRTIMER_INIT(bkl_timer_event), (run), (row), 0, 0, 0}
 
 /** The function of every such timer: take the lock and run the work, or try
  * again a millisecond later when another processor holds it, and wait for it
@@ -38,6 +41,14 @@ void bkl_timer_in(struct bkl_timer *t, uint32_t ticks);
 /** Have the work of `t` run once the tick count is `tick`, and at most a tick
  * after that. A tick already counted is due at once. Any context. */
 void bkl_timer_tick(struct bkl_timer *t, uint64_t tick);
+
+/** Have the work of `t` run once the low half of the tick count is `due`,
+ * within 2^31 ticks of now, unless it is to run sooner already, as Linux's
+ * timer_reduce: at the next tick at the earliest, and at most a tick late. So
+ * whoever gives one of many things a deadline names that one alone, and the
+ * work names the deadlines that are left. The caller holds the big lock with
+ * interrupts off, and starts this timer in no other way. */
+void bkl_timer_by(struct bkl_timer *t, uint32_t due);
 
 /** Stop `t`. Its work may still run once when it has begun, or waits for the
  * lock. Any context. */

@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c rach2/sys/arch/x86/pit.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/kirq_none.c tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/network/net_hook.c rach2/sys/network/socket/address.c
  * host-deps: rach2/sys/network/ip6/addr6.c
@@ -65,6 +66,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 #include "../../rach2/sys/arch/x86/kcpu.h"
 #include "../../rach2/sys/cmdline.h"
 #include "../../rach2/sys/vdso.h"
+#include "compat/bkltimer_host.h"
 
 /* ---- what the layers under the parsers record ---- */
 
@@ -1040,6 +1042,12 @@ static void test_tx_mtu(void)
 
 volatile uint64_t kernel_ticks; /* the clock, TICK_HZ ticks to a second */
 
+/** The count, which one thread moves and reads. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
 /** A datagram sent while its next hop is missing from the ARP cache waits,
  * and leaves when the mapping is learned, once. */
 static void test_tx_hold(void)
@@ -1068,7 +1076,7 @@ static void hold_ticks(uint32_t n)
 {
     while (n-- > 0) {
         kernel_ticks++;
-        ip_hold_tick();
+        (void)bkl_timers_pass();
     }
 }
 
@@ -1130,6 +1138,10 @@ static void test_tx_hold_fails(void)
     hold_ticks(5 * TICK_HZ);
     CHECK("and leaves at its answer, which ends the search",
           tx_frames == 2 && arp_requests == 7 && unreachables == 2);
+    ip_tx(0x0A000265u, IP_PROTO_UDP, first, 40, IP_TTL_DEFAULT);
+    hold_ticks(3 * TICK_HZ);
+    CHECK("a search for one datagram alone ends in three seconds too",
+          arp_requests == 10 && unreachables == 3);
     kernel_ticks = 1000;
 }
 
@@ -1942,7 +1954,9 @@ int main(void)
     CHECK("fragments that overlap give the datagram up",
           to_udp == 0 && net_mib.ip_reasm_fails == 1);
     kernel_ticks += (uint64_t)IP_FRAG_TIMEOUT_SECONDS * TICK_HZ + 1u;
-    ip_frag_tick();
+    CHECK("the reassembly's timer is due", bkl_timer_left(&ip_frag_timer) == 0);
+    (void)bkl_timers_pass();
+    CHECK("and is not started again", bkl_timer_left(&ip_frag_timer) == -1);
     for (i = 0; i < IP_FRAG_QUEUES && !ip_frag_queues[i].used; i++) {
     }
     CHECK("and its queue is freed, uncounted, when its time is out",

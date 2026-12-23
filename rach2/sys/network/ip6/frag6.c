@@ -3,11 +3,12 @@
  * fragments received and the fragmenting of a datagram past its path MTU.
  */
 
-#include "../../idle_timer.h"
+#include "../../bkltimer.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/krandom.h"
 #include "../../mm/kheap.h"
+#include "../../proc/smp.h"
 #include "../../timer.h"
 #include "ip6.h"
 #include "icmp6.h"
@@ -50,6 +51,11 @@ struct frag6_queue {
 };
 
 static struct frag6_queue frag6_queues[FRAG6_QUEUES];
+
+/* The timer that gives reassemblies up, started for the first to do so. */
+static void frag6_expire(void);
+static struct bkl_timer frag6_timer = BKL_TIMER_INIT(frag6_expire, BKL_TICK_IP6);
+
 /* The bytes of the heap every queue holds, at most FRAG6_MEM_MAX. */
 static uint32_t frag6_mem;
 
@@ -143,6 +149,7 @@ static struct frag6_queue *frag6_queue_of(struct netdev *nd, const uint8_t *src,
     k_memcpy(q->src, src, IP6_ADDR_LEN);
     k_memcpy(q->dst, dst, IP6_ADDR_LEN);
     q->expires = (uint32_t)kernel_ticks + FRAG6_TIMEOUT_SECONDS * TICK_HZ;
+    bkl_timer_by(&frag6_timer, q->expires);
     q->total = 0;
     return q;
 }
@@ -439,7 +446,13 @@ void frag6_forget(const struct netdev *nd)
     }
 }
 
-void frag6_tick(void)
+/**
+ * Give up the reassemblies whose time is out, each counted as a timeout and
+ * a failure. One whose first fragment came is answered with a time exceeded
+ * of code 1, quoting that fragment, as RFC 8200, 4.5 says, in the network
+ * namespace the datagram was for. The others name their times to the timer.
+ */
+static void frag6_expire(void)
 {
     const struct netns *was;
     int i;
@@ -448,7 +461,11 @@ void frag6_tick(void)
         struct frag6_queue *q = &frag6_queues[i];
         uint32_t n;
 
-        if (!q->used || (int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
+        if (!q->used) {
+            continue;
+        }
+        if ((int32_t)((uint32_t)kernel_ticks - q->expires) < 0) {
+            bkl_timer_by(&frag6_timer, q->expires);
             continue;
         }
         if (!q->dead) {
@@ -481,18 +498,4 @@ void ip6_frag_ns_gone(const struct netns *ns)
             frag6_free(&frag6_queues[i]);
         }
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t frag6_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ, now = (uint32_t)kernel_ticks;
-    int i;
-
-    for (i = 0; i < FRAG6_QUEUES; i++) {
-        if (frag6_queues[i].used) {
-            IDLE_TIMER_MIN(wait, frag6_queues[i].expires, now);
-        }
-    }
-    return wait;
 }

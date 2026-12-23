@@ -522,7 +522,6 @@ void ip6_forget_dev(struct netdev *nd)
 
 void ip6_tick(void)
 {
-    frag6_tick();
     nd6_tick();
 }
 

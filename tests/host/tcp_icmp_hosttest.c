@@ -19,7 +19,7 @@
  * error for a later timeout to report. An error whose sequence is not
  * between the oldest unacknowledged and the next is ignored, since any host
  * can forge one. The same error ends a connect when this machine's own
- * search for the peer's station address fails (`ip_hold_tick`), some three
+ * search for the peer's station address fails (`ip_hold_step`), some three
  * seconds after the SYN, which has been sent again meanwhile.
  *
  * `tcp.c` is included, as in `tcp_reset_hosttest.c`, with the layer under it

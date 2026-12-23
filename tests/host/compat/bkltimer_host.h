@@ -8,7 +8,7 @@
  * return how many ran. */
 int bkl_timers_pass(void);
 
-/** The ticks until `t` runs, or -1 when it is not started. */
+/** The ticks until `t` runs, 0 when it is due, or -1 when it is not started. */
 int64_t bkl_timer_left(const struct bkl_timer *t);
 
 #endif
