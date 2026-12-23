@@ -638,7 +638,7 @@ static struct sleep_lock_record mount_lock_record = SLEEP_LOCK_RECORD("mount");
  * queue empty. */
 static void mount_lock_init(struct vfs_mount *m)
 {
-    sleep_lock_init(&m->ns, &mount_lock_record, 0);
+    sleep_lock_init(&m->ns, &mount_lock_record, SLEEP_LOCK_NS);
     rwsem_init(&m->name_walk, "name_walk");
     vfs_rename_lock_init(m);
     wait_queue_init(&m->drain_wq);
@@ -648,8 +648,8 @@ int vfs_ns_held_by_caller(void)
 {
     int i;
 
-    if (current_proc && current_proc->file_locks > 0) {
-        return 1;
+    if (current_proc) {
+        return current_proc->file_locks > 0 || current_proc->ns_locks > 0;
     }
     for (i = 0; i < mount_slots; i++) {
         if (mounts[i] && mounts[i]->state != VFS_FREE && sleep_lock_held(&mounts[i]->ns)) {
@@ -664,8 +664,9 @@ int vfs_ns_held_other(const struct vfs_mount *mnt)
     const struct vfs_mount *base = vfs_mount_base(mnt);
     int i;
 
-    if (current_proc && current_proc->file_locks > 0) {
-        return 1;
+    if (current_proc) {
+        return current_proc->file_locks > 0 || current_proc->ns_locks > 1 ||
+               (current_proc->ns_locks == 1 && !sleep_lock_held(&base->ns));
     }
     for (i = 0; i < mount_slots; i++) {
         if (mounts[i] && mounts[i]->state != VFS_FREE && mounts[i] != base &&

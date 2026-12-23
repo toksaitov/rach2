@@ -69,6 +69,9 @@ extern int sleep_lock_stat;
  * file system. */
 #define SLEEP_LOCK_FILE 1
 
+/* A mount namespace lock, counted in its holder's `ns_locks`. */
+#define SLEEP_LOCK_NS 2
+
 /* The states of a lock (`state` in `struct sleep_lock`), a bit for a lock
  * held and one for waiters listed: free, held with no waiter, let go with
  * waiters listed and so there for the first thread that takes it, and held
@@ -143,7 +146,7 @@ struct sleep_lock {
     int timed; /* the hold is stamped, for its record */
     uint32_t taken_waits;
     volatile unsigned int takes;      /* the timed takes, modulo 2^32 */
-    int flags;                        /* SLEEP_LOCK_FILE or 0 */
+    int flags;                        /* SLEEP_LOCK_FILE, SLEEP_LOCK_NS or 0 */
     struct sleep_lock_record *record; /* its kind's, or NULL */
 #ifdef RACH2_LOCKDEP
     struct lockdep_map dep; /* its class: its kind's, for the checker */
@@ -168,8 +171,8 @@ struct sleep_lock {
 #endif
 
 /** Make `l` a free lock of the kind `record`, which may be NULL for a lock
- * whose holds are not recorded, with `flags` SLEEP_LOCK_FILE or 0. The
- * record is listed the first time a lock names it. */
+ * whose holds are not recorded, with `flags` SLEEP_LOCK_FILE, SLEEP_LOCK_NS
+ * or 0. The record is listed the first time a lock names it. */
 void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int flags);
 
 /**
