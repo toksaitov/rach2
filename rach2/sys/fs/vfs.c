@@ -7431,6 +7431,22 @@ static int synth_count(struct synth_node *n, unsigned int least, int by)
     return 1;
 }
 
+/** Give back one hold of the node `n`: whether it was the last. One step
+ * counts and decides, since a walk without the big lock may take a hold on a
+ * node that has one left, and the holder that comes after gives that back. */
+static int synth_count_last(struct synth_node *n)
+{
+    unsigned int old;
+
+    do {
+        old = *(volatile unsigned int *)&n->refs;
+        if (old == 0) {
+            return 0;
+        }
+    } while (arch_atomic_cmpxchg(&n->refs, old, old - 1) != old);
+    return old == 1;
+}
+
 /** The `hold` of the synthetic types: one more reference to `node`. */
 static void synth_hold(struct vfs_mount *mnt, void *node)
 {
@@ -7488,7 +7504,7 @@ static void synth_put(struct vfs_mount *mnt, void *node)
 {
     struct synth_node *n = node;
 
-    if (!synth_count(n, 1, -1) && synth_count(n, 0, -1)) {
+    if (synth_count_last(n)) {
         if (synth_dir_of_proc(n->vp.kind)) {
             procfs_owner_drop((struct synth_owner *)(n + 1));
         }
