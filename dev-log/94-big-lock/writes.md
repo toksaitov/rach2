@@ -131,6 +131,31 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 * The heap's one lock, a quarter of `link`'s samples after this, has a page of its own, [heap.md](heap.md).
 * Not checked: the races on i686, the suites, the LENOVO.
 
+**The third part, `cache_spin`, is in work** (23 December, 19:00). It takes the lock out of every reader's way, writes nothing to a disk and changes no order.
+
+*Ours.* `cache_spin` guards the index of the buffers of all disks, their keys, holders and the order in which they were last used. A reader takes it with interrupts off to find its buffer, to count itself, and to move the buffer to the end of that order. The last alone is a write to lines that all processors share. With the heap cured, four that create wait for this lock in 18 of 100 samples and four that link in 15. Readers cause 12 of the 18 and 11 of the 15, through `bcache_share` and the look before a group's lock (`bcache_ready`).
+
+*Linux.* A reader takes no lock that others share. It looks among the 16 buffers its processor used last (`lookup_bh_lru`, `fs/buffer.c:1332`). Otherwise it finds the page under RCU, counts itself if the page is not being freed, and looks again whether it is still the right one (`filemap_get_entry`, `mm/filemap.c:1917`); only the search among a page's buffers takes a lock, the device's own (`fs/buffer.c:204`). It moves nothing: a mark says that the page was used (`folio_mark_accessed`, `mm/swap.c:481`), and reclaim reads the mark later.
+
+*The cure,* as `filemap_get_entry`:
+
+1. **Find:** the reader walks the index under RCU. A buffer's record is freed a grace period after it left the index, and so is an index that a larger one replaced. A walk that a change led astray finds nothing, and the caller goes the old way with the lock.
+2. **Count:** one step on the buffer's count of readers. The count gets a second mark, `READERS_SHUT`: whoever stores in a buffer, gives it to another block, empties or frees it sets the mark first, in one step that only a count of zero allows. A buffer with the mark takes no reader.
+3. **Look again:** the key cannot change once the reader is counted. If it is another block's by then, or its device has gone, the reader leaves.
+4. **Mark:** the reader marks the buffer as used, and only when it is not marked yet. A search for a victim and the shrink clear the mark and send the buffer to the end of the order once, where today each reader sends it there.
+
+*What stays true, and what proves it:*
+
+| | Proof |
+|---|---|
+| Nobody reads a buffer while its holder stores in it, or while it is filled for another block | the row of three readers beside a writer, a sync and a shrink in `bcache_lock_hosttest`; without the mark in the get it must fail |
+| No record is read after it was freed | the same row with the shrink, under the address sanitizer; without the grace period it must fail |
+| A change waits for the readers and is woken by the last | the rows of `bcache_hosttest`, unchanged |
+| A block that is read often stays when room is made | a new row: the least used goes first, the marked one stays once |
+| The writes are the same | the writes of 2,500 calls, one by one, before and after |
+
+*What it does not cure:* a get that may change its block, a release and a dirty mark still take the lock, and the mutex over all writes stays. That side is the journal's (chapter 1).
+
 ## 3. A change of a name asks the big lock who has the inode
 
 Since milestone 84 ext2's own work on names runs under Linux's locks and no big lock (`names_begin`, `ext2.c:4215`). What is left is the table of inodes, and the calls around it. This is the part for 94-4 of plan.md.
