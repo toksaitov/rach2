@@ -18,6 +18,7 @@
 #include "apicdiag.h"
 #include "apictimer.h"
 #include "board.h"
+#include "cpufreq.h"
 #include "itco.h"
 #include "diag.h"
 #include "efirt.h"
@@ -476,6 +477,7 @@ void platform_firmware_start(void)
 void platform_cpus_started(void)
 {
     msrdev_start();
+    cpufreq_start();
 }
 
 void platform_threads_start(void)

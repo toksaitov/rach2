@@ -616,9 +616,7 @@ uint64_t cpuinfo_llc_shared(int cpu)
     return shared ? shared : cpuinfo_siblings(cpu, CPUINFO_PACKAGE) | (uint64_t)1 << cpu;
 }
 
-/** The TSC's rate in kHz, as Linux's tsc_khz, or 0 when the kernel has none
- * (`tsc_counts_per_tick`). */
-static uint32_t tsc_khz(void)
+uint32_t cpuinfo_tsc_khz(void)
 {
     uint32_t per_tick = tsc_counts_per_tick();
 
@@ -629,7 +627,7 @@ static uint32_t tsc_khz(void)
  * there is one. */
 static void put_mhz(struct text *t)
 {
-    uint32_t khz = tsc_khz();
+    uint32_t khz = cpuinfo_tsc_khz();
 
     if (khz) {
         put(t, "cpu MHz\t\t: ");
@@ -643,7 +641,7 @@ static void put_mhz(struct text *t)
  * HZ on a TSC. */
 static void put_bogomips(struct text *t)
 {
-    uint32_t khz = tsc_khz();
+    uint32_t khz = cpuinfo_tsc_khz();
 
     if (khz) {
         put(t, "bogomips\t: ");

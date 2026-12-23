@@ -18,6 +18,7 @@ PC_C_SRC = sys/arch/x86/boot.c \
     sys/arch/x86/userfix.c \
     sys/arch/x86/aesni.c \
     sys/arch/x86/cpuinfo.c \
+    sys/arch/x86/cpufreq.c \
     sys/arch/x86/msrdev.c \
     sys/arch/x86/debugreg.c \
     sys/arch/x86/serial.c \

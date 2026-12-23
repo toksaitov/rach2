@@ -1,4 +1,4 @@
-.Dd December 21, 2026
+.Dd December 23, 2026
 .Dt SYSFS 5
 .Os
 .Sh NAME
@@ -1324,9 +1324,10 @@ each the processors started, as Linux lists a set of them, such as
 empty;
 .Pa kernel_max ,
 .Ql 63 ,
-the highest number a processor may have; and a directory
+the highest number a processor may have; a directory
 .Pa cpuN
-for each processor started.
+for each processor started; and, where the processor states its rates,
+.Pa cpufreq .
 .It Pa /sys/devices/system/cpu/cpuN/topology
 Where the processor sits, which
 .Xr lscpu 1
@@ -1364,6 +1365,41 @@ glibc's
 .Xr sysconf 3
 counts the processors that are online from
 .Pa online .
+.It Pa /sys/devices/system/cpu/cpufreq/policyN
+The rates of processor N, in kHz, to which
+.Pa cpuN/cpufreq
+is a link:
+.Pa cpuinfo_max_freq ,
+the highest, with turbo when it is on;
+.Pa cpuinfo_min_freq ,
+the lowest;
+.Pa scaling_max_freq
+and
+.Pa scaling_min_freq ,
+the same two; and
+.Pa scaling_cur_freq ,
+the TSC's rate, which
+.Pa /proc/cpuinfo
+gives as
+.Li cpu MHz .
+.Pa affected_cpus
+and
+.Pa related_cpus
+are N.
+The highest and the lowest are those the model-specific registers of an
+Intel processor from Sandy Bridge on state.
+Another processor and a virtual machine have no
+.Pa cpufreq .
+Every file is read-only and there is no
+.Pa scaling_governor
+or
+.Pa scaling_driver ,
+since the kernel sets no rate.
+.Xr lscpu 1
+reads these, and so does Steam, which measures the rate for up to a second
+at each start when
+.Pa cpuinfo_max_freq
+is missing.
 .It Pa /sys/devices/system/cpu/cpuN/cache
 A directory
 .Pa indexM
@@ -1971,7 +2007,7 @@ The backlights.
 .It Pa /sys/power/state
 The sleep states.
 .It Pa /sys/devices/system/cpu
-The processors and their caches.
+The processors, their rates and their caches.
 .It Pa /sys/devices/system/node
 The one NUMA node.
 .It Pa /sys/devices/system/clocksource/clocksource0
