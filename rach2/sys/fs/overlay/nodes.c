@@ -93,15 +93,22 @@ static void name_in(struct ovl_node *n)
     *chain = n;
 }
 
-/** Free a node a grace period after its last hold (`drop`). */
+/** Free a node a grace period after its last hold (`drop`). The overlay's own
+ * record may be gone by then: its callback can run before this one, on another
+ * processor's list. */
 static void node_free(struct rcu_head *head)
 {
-    struct ovl_node *n = (struct ovl_node *)head;
+    kfree(head);
+}
 
-    if (n->name != first_name(n)) {
-        kfree(n->name);
+/** Free `name`, which was that of `n`, unless it is the one made with the
+ * node. No reader is left once it is out of the table or changed, since a name
+ * is read under `fs->lock` or with a hold that keeps it. */
+static void name_free(struct ovl_node *n, char *name)
+{
+    if (name != first_name(n)) {
+        kfree(name);
     }
-    kfree(n);
 }
 
 /** Give back a hold on `n`. The last takes the name out of the table, puts the
@@ -117,6 +124,7 @@ static void drop(struct ovl_node *n)
 
         name_out(n);
         spin_unlock_irqrestore(&fs->lock, flags);
+        name_free(n, n->name);
         for (i = 0; i < fs->layers; i++) {
             if (n->real[i] && closes(fs, i)) {
                 ext2_kept(n->real[i], -1);
@@ -220,9 +228,7 @@ void ovl_node_move(struct ovl_node *node, struct ovl_node *dir, char *name)
     node->name = name;
     name_in(node);
     spin_unlock_irqrestore(&fs->lock, flags);
-    if (was != first_name(node)) {
-        kfree(was);
-    }
+    name_free(node, was);
     drop(old);
 }
 

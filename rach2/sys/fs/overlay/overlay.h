@@ -189,7 +189,8 @@ struct vfs_mount *ovl_base(struct vfs_mount *mnt);
 void ovl_dir_reset(const struct ovl_fs *fs, struct ovl_file *f);
 
 /** Whether the merged directory `dir` shows no name but "." and "..": 0,
- * -ENOTEMPTY, or another negative errno. The caller holds `fs->tree`. */
+ * -ENOTEMPTY, or another negative errno. The caller holds the mount's
+ * namespace lock, under which every name of an overlay changes. */
 int ovl_dir_empty(const struct ovl_fs *fs, struct ovl_node *dir);
 
 /** Add the listing of a directory to the overlay type. */
