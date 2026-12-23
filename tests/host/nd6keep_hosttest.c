@@ -7,7 +7,7 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/ip_tx_none.c
  *
  * netconf.c inserts and deletes the addresses and netdev_room.c holds them
@@ -16,6 +16,7 @@
  * here as a count that does not return.
  */
 #include "../../rach2/sys/network/ip6/nd6.c"
+#include "compat/bkltimer_host.h"
 
 extern int printf(const char *format, ...);
 
@@ -25,6 +26,9 @@ volatile uint64_t kernel_ticks;
 struct net_mib6 net_mib6;
 static struct netdev lo, eth0;
 static int failures, lock_depth;
+static int carrier = 1;    /* whether eth0 has its link */
+static int solicits;       /* the router solicitations sent */
+static int neighbour_asks; /* the neighbour solicitations sent */
 
 #define CHECK(x)                                                                  \
     do {                                                                          \
@@ -96,11 +100,11 @@ struct netdev *netif_lo_of(const struct netns *ns)
     return netdev_loopback();
 }
 
-/** Every card of the model has its link. */
+/** The link the row gave the model's card. */
 int netdev_running(const struct netdev *nd)
 {
     (void)nd;
-    return 1;
+    return carrier;
 }
 
 /** The address `addr` of `nd`, as netdev.c finds it. */
@@ -154,10 +158,11 @@ uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope)
     return 0;
 }
 
-/** A change of a card's state forgets its carrier: nothing to do. */
+/** Tell neighbour discovery of the change, as netdev.c does. */
 void netdev_carrier_changed(struct netdev *nd)
 {
     (void)nd;
+    nd6_link_changed();
 }
 
 /** No IPv4 neighbour is known in this model. */
@@ -182,17 +187,18 @@ int ethernet_tx(struct netdev *out, const uint8_t *dst_mac, uint16_t ethertype,
     return 0;
 }
 
-/** Messages are dropped. */
+/** Messages are counted and dropped. */
 int icmp6_send_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t *msg, uint16_t len,
                     uint8_t hlim, int opts)
 {
     (void)src;
     (void)dst;
     (void)ifindex;
-    (void)msg;
     (void)len;
     (void)hlim;
     (void)opts;
+    solicits += msg[0] == ND6_ROUTER_SOLICIT;
+    neighbour_asks += msg[0] == ND6_NEIGHBOR_SOLICIT;
     return 0;
 }
 
@@ -244,7 +250,7 @@ int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
 }
 
 /** MLD has nothing to send. */
-void mld6_tick(void)
+void mld6_pass(void)
 {}
 
 /** The options of advertisements are not reported. */
@@ -275,6 +281,10 @@ void krandom_bytes(void *buf, uint32_t n)
         p[i] = (uint8_t)(i * 37u + 11u);
     }
 }
+
+/** Nothing: no message here goes over a loopback. */
+void ip_loop_drain(void)
+{}
 
 /** The tick count is the model's clock. */
 uint64_t tick_count(void)
@@ -524,6 +534,118 @@ static void retained_dad(int l3, int nodad)
     CHECK(nd6_conf_set(eth0.index, ND6_KEEP_ADDR_ON_DOWN, 0) == 0);
 }
 
+/** Let `ticks` ticks pass, with the timers alone doing the work, and return
+ * the passes they made. */
+static int run_for(uint32_t ticks)
+{
+    int passes = 0;
+
+    while (ticks-- != 0) {
+        kernel_ticks++;
+        passes += bkl_timers_pass();
+    }
+    return passes;
+}
+
+/** Whether a timer of neighbour discovery is started. */
+static int timed(void)
+{
+    return bkl_timer_left(&nd6_timer) >= 0 || bkl_timer_left(&nd6_link_timer) >= 0;
+}
+
+/**
+ * Everything neighbour discovery waits for happens at its time by the timers
+ * alone, in few passes: an address's duplicate detection, the solicitations of
+ * routers, the ends of an address's and of a route's life, a neighbour that
+ * does not answer and one that did, the loss and return of the link, and a
+ * temporary address's successor. When
+ * nothing is left to wait for, no timer is.
+ */
+static void by_the_timers(void)
+{
+    static const uint8_t global[IP6_ADDR_LEN] = {0x20, 1, 0xd, 0xb8, [15] = 0x21};
+    static const uint8_t peer[IP6_ADDR_LEN] = {0xfe, 0x80, [15] = 0x99};
+    static const uint8_t far[IP6_ADDR_LEN] = {0x20, 1, 0xd, 0xb8, 9};
+    uint8_t dgram[IP6_HDR_SIZE + 8], via[IP6_ADDR_LEN], ll[IP6_ADDR_LEN];
+    struct nd6_entry *e;
+    uint32_t regen;
+    int passes;
+
+    (void)run_for(TICK_HZ);
+    CHECK(nd6_conf_set(eth0.index, ND6_RTR_SOLICITS, 3) == 0);
+    solicits = neighbour_asks = 0;
+    CHECK(netconf_set_up(&eth0, 1) == 0 && !link_local(&eth0, ll));
+    passes = run_for(3 * TICK_HZ);
+    CHECK(link_local(&eth0, ll) && neighbour_asks == 1 && solicits == 1);
+    passes += run_for(27 * TICK_HZ);
+    CHECK(solicits == 3 && passes < 12 && !timed());
+
+    /* With no group joined and no route, only the address has the timer run. */
+    eth0.l3 = 1;
+    CHECK(netconf_add_address6(&eth0, global, 64, NETDEV_A6_NODAD, 20, 10) == 0);
+    route6_forget(&eth0, -1);
+    (void)run_for(10 * TICK_HZ - 1);
+    CHECK(!(netdev_addr6_of(&eth0, global)->flags & NETDEV_A6_DEPRECATED));
+    (void)run_for(1);
+    CHECK(netdev_addr6_of(&eth0, global)->flags & NETDEV_A6_DEPRECATED);
+    (void)run_for(10 * TICK_HZ - 1);
+    CHECK(netdev_addr6_of(&eth0, global) != 0);
+    (void)run_for(1);
+    CHECK(netdev_addr6_of(&eth0, global) == 0);
+    (void)run_for(1);
+    CHECK(!timed());
+    eth0.l3 = 0;
+
+    route6_learn(&eth0, far, 64, 0, 5, 30);
+    CHECK(route6_lookup(far, eth0.index, via) == &eth0);
+    CHECK(run_for(30 * TICK_HZ - 1) == 0 && route6_lookup(far, eth0.index, via) == &eth0);
+    CHECK(run_for(1) == 1 && !route6_lookup(far, eth0.index, via) && !timed());
+
+    k_memset(dgram, 0, sizeof(dgram));
+    CHECK(nd6_output(&eth0, peer, dgram, sizeof(dgram), 1500) == 0);
+    e = find(&eth0, peer);
+    CHECK(e && e->state == ND6_INCOMPLETE);
+    CHECK(run_for(3 * TICK_HZ - 1) == 2 && e->state == ND6_INCOMPLETE);
+    CHECK(run_for(1) == 1 && e->state == ND6_FAILED && !timed());
+
+    CHECK(nd6_set(&eth0, peer, eth0.mac, 0) == 0 && e->state == ND6_STALE);
+    CHECK(nd6_output(&eth0, peer, dgram, sizeof(dgram), 1500) == 0 && e->state == ND6_DELAY);
+    nd6_confirm(&eth0, peer);
+    CHECK(e->state == ND6_REACHABLE);
+    (void)run_for(50 * TICK_HZ);
+    CHECK(e->state == ND6_STALE && !timed());
+    CHECK(nd6_output(&eth0, peer, dgram, sizeof(dgram), 1500) == 0);
+    (void)run_for(5 * TICK_HZ);
+    CHECK(e->state == ND6_PROBE);
+    (void)run_for(3 * TICK_HZ);
+    CHECK(e->state == ND6_FAILED && !timed());
+
+    solicits = 0;
+    carrier = 0;
+    netdev_carrier_changed(&eth0);
+    CHECK(run_for(1) == 1 && !e->nd && !timed());
+    carrier = 1;
+    netdev_carrier_changed(&eth0);
+    (void)run_for(30 * TICK_HZ);
+    CHECK(solicits == 3 && !timed());
+
+    CHECK(nd6_conf_set(eth0.index, ND6_USE_TEMPADDR, 1) == 0);
+    CHECK(nd6_conf_set(eth0.index, ND6_TEMP_PREFERED_LFT, 100) == 0);
+    slaac(&eth0, if_of(&eth0), global, 4000, 3000);
+    CHECK(eth0.naddr6 == 3 && (eth0.addr6[2].flags & NETDEV_A6_TEMPORARY));
+    regen = eth0.addr6[2].preferred - REGEN_ADVANCE;
+    (void)run_for(regen * TICK_HZ - 1);
+    CHECK(eth0.naddr6 == 3);
+    (void)run_for(1);
+    CHECK(eth0.naddr6 == 4 && (eth0.addr6[3].flags & NETDEV_A6_TEMPORARY));
+    CHECK(nd6_conf_set(eth0.index, ND6_USE_TEMPADDR, 0) == 0);
+
+    CHECK(netconf_set_up(&eth0, 0) == 0);
+    withdraw();
+    (void)run_for(2);
+    CHECK(!timed());
+}
+
 int main(void)
 {
     card(&lo, 1, "lo");
@@ -535,6 +657,7 @@ int main(void)
     retained_dad(1, 0);
     retained_dad(0, 0);
     retained_dad(0, 1);
+    by_the_timers();
     CHECK(lock_depth == 0);
 
     if (failures) {

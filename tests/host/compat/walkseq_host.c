@@ -14,6 +14,9 @@ static uint32_t own_tokens;
 static uint64_t own_moves;
 static int seq_other;
 
+/* The changes of WALK_PLACES, as fs/walkseq.c counts them apart. */
+static struct walk_count places;
+
 /** Make the changes that begin and end from now another thread's when `on`
  * is set, and the test thread's own, as at the start, when it is clear. */
 void walkseq_host_other(int on)
@@ -21,9 +24,39 @@ void walkseq_host_other(int on)
     seq_other = on;
 }
 
-/** Begin a change: one more under way, and the sequence moves. */
-void vfs_seq_begin(void)
+/** Begin a change counted by `c`. */
+void walk_count_begin(struct walk_count *c)
 {
+    c->active++;
+    c->moves++;
+}
+
+/** End a change counted by `c`. */
+void walk_count_end(struct walk_count *c)
+{
+    c->moves++;
+    c->active--;
+}
+
+/** The count `c` into `*moves`: 1 when no change is under way. */
+int walk_count_read(const struct walk_count *c, uint32_t *moves)
+{
+    *moves = c->moves;
+    return c->active == 0;
+}
+
+/** Whether no change of `c` has begun since it read `moves`. */
+int walk_count_still(const struct walk_count *c, uint32_t moves)
+{
+    return c->active == 0 && c->moves == moves;
+}
+
+/** Begin a change of `kind`: one more under way, and the sequence moves. */
+void vfs_seq_begin_as(int kind)
+{
+    if (kind == WALK_PLACES) {
+        walk_count_begin(&places);
+    }
     seq_active++;
     seq_now++;
     if (!seq_other) {
@@ -32,15 +65,30 @@ void vfs_seq_begin(void)
     }
 }
 
-/** End a change: one fewer under way, and the sequence moves. */
-void vfs_seq_end(void)
+/** Begin a change of what no count of its own tells of. */
+void vfs_seq_begin(void)
 {
+    vfs_seq_begin_as(WALK_PLACES);
+}
+
+/** End a change of `kind`: one fewer under way, and the sequence moves. */
+void vfs_seq_end_as(int kind)
+{
+    if (kind == WALK_PLACES) {
+        walk_count_end(&places);
+    }
     if (!seq_other && own_tokens > 0) {
         own_tokens--;
         own_moves++;
     }
     seq_active--;
     seq_now++;
+}
+
+/** End a change `vfs_seq_begin` began. */
+void vfs_seq_end(void)
+{
+    vfs_seq_end_as(WALK_PLACES);
 }
 
 /** The sequence into `*seq`, less the moves of the thread's own changes,
@@ -59,14 +107,43 @@ int vfs_seq_still(uint64_t seq)
     return seq_active == own_tokens && seq_now - own_moves == seq;
 }
 
-/** `vfs_seq_still` and `vfs_seq_begin` as one step. */
-int vfs_seq_begin_if(uint64_t seq)
+/** `vfs_seq_still` and `vfs_seq_begin_as` as one step. */
+int vfs_seq_begin_if(uint64_t seq, int kind)
 {
     if (!vfs_seq_still(seq)) {
         return 0;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(kind);
     return 1;
+}
+
+/** Begin what a walk has read, as fs/walkseq.c does. */
+int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
+{
+    uint32_t moves;
+    int calm = walk_count_read(&places, &moves);
+
+    s->places = moves;
+    s->seq = s->renames = 0;
+    s->n = 0;
+    s->own = own;
+    s->own_moves = 0;
+    return calm && own_tokens == 0 && (!own || walk_count_read(own, &s->own_moves));
+}
+
+/** Whether no mount and neither directory of the walk's thread changed. */
+int walk_seen_places_still(const struct walk_seen *s)
+{
+    return walk_count_still(&places, (uint32_t)s->places) &&
+           (!s->own || walk_count_still(s->own, s->own_moves));
+}
+
+/** Whether nothing the walk has read has changed: these tests' walks note
+ * no name, which only the name cache could judge. */
+int walk_seen_still(struct walk_seen *s)
+{
+    (void)vfs_seq_read(&s->seq);
+    return walk_seen_places_still(s);
 }
 
 /** The sequence into `*seq`, with no other thread's change to wait for. */
@@ -79,6 +156,19 @@ void vfs_seq_wait(uint64_t *seq)
 int vfs_seq_mine(void)
 {
     return own_tokens != 0;
+}
+
+/** Note that a walk has gone again: nothing here, with no clock to keep the
+ * changes of another thread back by. */
+void vfs_seq_lost(uint32_t times)
+{
+    (void)times;
+}
+
+/** Whether the changes of names take the big lock for a walk that lost: no. */
+int vfs_seq_crowded(void)
+{
+    return 0;
 }
 
 /* The last walk's stamp, the single thread's. */
@@ -110,14 +200,41 @@ int vfs_consume_still(void)
     return 1;
 }
 
-/** `vfs_stamp_still` and the beginning of a change as one step. */
-int vfs_stamp_begin(const struct vfs_stamp *st)
+/** Whether `st` still holds, for a look before the hand-off. */
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    return vfs_stamp_still(st);
+}
+
+/** Make `st` the stamp of a full walk at `seq`, checked when `on`. */
+void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
+{
+    st->seq = seq;
+    st->on = on;
+    st->path = 0;
+    st->also = 0;
+}
+
+/** `vfs_stamp_still` and the beginning of a change of `kind` as one step. */
+int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind)
 {
     if (!vfs_stamp_still(st)) {
         return 0;
     }
-    vfs_seq_begin();
+    vfs_seq_begin_as(kind);
     return 1;
+}
+
+/** `vfs_stamp_begin_as` of a change no count of its own tells of. */
+int vfs_stamp_begin(const struct vfs_stamp *st)
+{
+    return vfs_stamp_begin_as(st, WALK_PLACES);
+}
+
+/** Whether the last stamp asked of moved: never, with no other thread. */
+int vfs_stamp_failed(void)
+{
+    return 0;
 }
 
 /** The walk gate, which no host test arms. */

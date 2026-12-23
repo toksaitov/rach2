@@ -4,7 +4,7 @@ A Nix binary cache on the Mac's 1 TB disk, which gives the machines on its netwo
 
 ## Use
 
-The programs run on the Mac from the repository's root, with Homebrew's `python3`, 3.14 or later, and `openssl`. The cache is `/Volumes/storage/nix-cache`. A run that stops, or that Ctrl-C stops, goes on where it was when the same command is given again.
+The programs run on the Mac from the repository's root, with Homebrew's `python3`, 3.14 or later, and `openssl`. The cache is `/Volumes/projects/rach2/nix-cache`. A run that stops, or that Ctrl-C stops, goes on where it was when the same command is given again.
 
 | To | Command |
 |---|---|

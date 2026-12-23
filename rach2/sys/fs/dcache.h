@@ -5,6 +5,7 @@
 #include "../lib/kint.h"
 
 struct vfs_mount;
+struct walk_seen;
 
 /*
  * The cache keeps the answers of a type's `lookup` for the types that set
@@ -18,21 +19,31 @@ struct vfs_mount;
  *
  * The cache answers only for the resolver, after the resolver has checked
  * the caller's search permission on the directory, so a cached entry lets
- * nobody through who could not search there. Each mutator of vfs.c forgets
- * the names it changes, one that removes a name before the type's call as
- * well as after it, and an unmount forgets the mount's entries before the
- * type lets the mount go. A lookup that sleeps while a mutator runs
- * keeps its answer out of the cache (`dcache_lookup`).
+ * nobody through who could not search there. Each mutator of vfs.c gives the
+ * cache what its call left of the names it changed (`dcache_set`): the node of
+ * one made or moved, nothing for one removed, as Linux's `d_instantiate`,
+ * `d_delete` and `d_move` change the dentry; it forgets them when the call
+ * failed or gave no node. One that removes a name forgets it before the
+ * type's call as well, and an unmount forgets the mount's entries before the
+ * type lets the mount go.
  *
- * The lists, generation and entry counts are under the cache lock.
- * A bucket has a stripe lock, taken after the cache lock by writers and
- * alone by a lookup that holds a found node. Hits are counted by processor.
- * `dcache_lookup_hit`, `dcache_name_of`, `dcache_count_hits` and
- * `dcache_counts` may run without
- * the big lock; every other function runs under it, since it calls the
- * type's `lookup` or `put`, which may sleep and come after the entry has
- * left the lists, and since a forget keeps its place in them across a
- * moment without the cache lock.
+ * Each chain of names has a count of the changes of the names that hash to
+ * it, in the cache or not (`struct walk_count` in walkseq.h), which a mutator
+ * moves around the whole of its change (`dcache_change_begin`). A walk
+ * without the big lock notes the count of each name it comes through and
+ * asks at its end whether all stand (`dcache_seen`, `dcache_seen_still`), as
+ * Linux's compares each dentry's sequence, so a change of another name does
+ * not send it to the lock but for one name in some thousands, which shares
+ * the chain. A lookup that sleeps while a mutator of its name runs keeps its
+ * answer out of the cache by the same count (`dcache_lookup`).
+ *
+ * The lists, the chains, their counts and the entry counts change under the
+ * cache lock. A lookup reads its chain under RCU, with no lock, and holds a
+ * found node only while the node lives. Hits are counted by processor. No
+ * function here needs the big lock for itself; one that calls the type's
+ * `lookup` or `put`, which may sleep and come after the entry has left the
+ * lists, needs it for a type whose own calls do, any but one that sets
+ * `file_locked`.
  */
 
 /* The bounds of the number of names kept, which grows with the machine's
@@ -77,15 +88,42 @@ struct dcache_counts {
 int dcache_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **node);
 
 /**
- * The answer of the cache alone for `name` in `dir` of `mnt`, a mount's
- * base, without the big lock: 0 with the node held in `*node`, -ENOENT for
- * a negative entry, or -EAGAIN when the cache has no entry, the type keeps
- * no names there, or the name is "." or "..". The answer is not counted
- * (`dcache_count_hits`). Does not sleep; the caller holds no spinlock.
+ * The answer of the cache alone for `name` in the directory `dir` of `mnt`,
+ * a mount's base, in the caller's RCU read section, without the big lock: 0
+ * with the node in `*node`, which only the section keeps until the caller
+ * takes a hold (`hold_unless_gone` in vfs.h), -ENOENT for a negative entry,
+ * -EAGAIN when the cache has no entry, the type keeps no names there, or the
+ * name is "." or "..", or -EBUSY when the name could not be noted in `s`,
+ * which it is first, as `dcache_seen` notes it. After -EAGAIN for a name the
+ * cache may keep, `s` so tells of a change since for an answer of the type
+ * too. Nothing need hold `dir`. The answer is not counted
+ * (`dcache_count_hits`). Takes no lock and does not sleep.
  */
-int dcache_lookup_hit(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
+                      struct walk_seen *s);
 
-/** Count `n` answers of `dcache_lookup_hit` as hits, once the walk that
+/**
+ * Begin a change of the name `name` in `dir`, NULL for the root, of `mnt`, a
+ * mount's base, before the type's call that makes it, and end it after the
+ * cache and the records of open files (name.h) have the change: every walk
+ * without the big lock that comes through the name between the two, or came
+ * through it before the first and has not ended, goes to the lock. A change
+ * of two names begins both before the type changes either. Changes may
+ * overlap. Neither takes the big lock or sleeps.
+ */
+void dcache_change_begin(const struct vfs_mount *mnt, const void *dir, const char *name);
+void dcache_change_end(const struct vfs_mount *mnt, const void *dir, const char *name);
+
+/** Note in `s` the name `name` in the directory `dir`, before the walk reads
+ * what it names, for a type whose names the cache does not keep: 1, or 0 with
+ * a change of it under way or no room in `s`, for the walk to go to the
+ * lock. */
+int dcache_seen(struct walk_seen *s, const void *dir, const char *name);
+
+/** Whether no name noted in `s` has changed since. */
+int dcache_seen_still(const struct walk_seen *s);
+
+/** Count `n` answers of `dcache_lookup_rcu` as hits, once the walk that
  * asked has used them, so that a walk begun again under the big lock
  * counts each name once. */
 void dcache_count_hits(uint32_t n);
@@ -102,20 +140,34 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
  * The name of `node` in the directory `dir` of `mnt`, a mount's base, as a
  * positive entry has it, into `name` of `cap` bytes with its NUL: the
  * name's length, or -ENOENT when the cache has no such entry or the name
- * does not fit. The name is a current one, since every mutator forgets the
- * names it changes; a node with several names gives any one of them. Does
+ * does not fit. The name is a current one, since every mutator changes its
+ * names here too; a node with several names gives any one of them. Does
  * not sleep, and may run without the big lock.
  */
 int dcache_name_of(const struct vfs_mount *mnt, const void *dir, const void *node, char *name,
                    uint32_t cap);
 
 /**
- * Forget the entry `name` of `dir` on `mnt`, a mount's base, around a
- * mutator that adds, removes or replaces the name, whether or not it
- * succeeded. It also turns away every lookup under way, whose answer may
- * predate the change. May sleep in the type's `put`.
+ * Forget the entry `name` of `dir` on `mnt`, a mount's base: before a mutator
+ * removes the name, so that the type finds none of the cache's holds on what
+ * it removes, and after one that failed or that made the name and gave no
+ * node (`dcache_set`). Inside the change of the name (`dcache_change_begin`),
+ * which turns away the lookups under way, whose answers may predate it. May
+ * sleep in the type's `put`.
  */
 void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name);
+
+/**
+ * Have the cache answer for `name` of `dir` on `mnt`, a mount's base, what a
+ * mutator that succeeded has left there: `node`, which the caller holds, for a
+ * name made or moved to it, or NULL for one removed. After the type's call
+ * and inside the change of the name (`dcache_change_begin`), which turns away
+ * the walks that came through its entry before and the answers of the lookups
+ * under way, so that an entry changes in place. Without memory the name is
+ * forgotten. An inode whose name was put here so is stored at its last close
+ * all the same (`ext2_name_held`). May sleep.
+ */
+void dcache_set(struct vfs_mount *mnt, void *dir, const char *name, void *node);
 
 /**
  * Before a mutator that removes or replaces `name` of `dir` on `mnt`, a

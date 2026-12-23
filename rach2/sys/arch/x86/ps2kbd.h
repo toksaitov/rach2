@@ -34,21 +34,4 @@ void kbd_init(void);
  */
 void kbd_stop(void);
 
-/**
- * Move the LED command one step, from the tick (`platform_tick`): start
- * one, 50 ms after the last ended, when `input_leds` differs from what the
- * keyboard shows; write a byte the controller could not take before; and
- * write a byte again when its answer has not come in 100 ms. A byte written
- * three times without an ACK, or one the controller has refused for 500 ms,
- * ends the command, and the next starts only when the LEDs wanted change. The
- * keyboard's answers are taken from its interrupt (`input_ps2_reply`), which
- * writes the LED byte after the command's ACK. Writes only when the
- * controller's input buffer is empty, so it never waits, and a byte refused
- * counts no write. While a reconnect or a probe of serio0 runs, it moves that
- * on in place of the LED command; a reconnect a BAT left due starts when the
- * LED command under way ends, and none starts meanwhile; with no driver bound
- * it does nothing. Nothing before `kbd_init`.
- */
-void ps2kbd_tick(void);
-
 #endif /* _PS2KBD_H_ */

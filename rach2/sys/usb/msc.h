@@ -4,15 +4,14 @@
  * A flash drive is a SCSI target reached through two bulk endpoints. Every
  * command is three transfers: a 31-byte command block wrapper out, the data
  * in or out when there is any, and a 13-byte status wrapper in. This driver
- * is a state machine over those three, stepped from the one pump the timer
- * and the controller's interrupt share, with one command in flight per
- * device.
+ * is a state machine over those three, stepped by the USB thread's passes
+ * (`usb_pass`, usb.c), with one command in flight per device.
  *
  * Nothing here waits. The block layer's sleeping side waits on the request,
  * not on this driver. The core's calls, from attach to the completions, run
- * in the pump with interrupts off; the disk layer's run in the pump or in a
- * process; and the block device's submit and flush run in the caller's
- * process, with interrupts off.
+ * in a pass; the disk layer's in its own thread, and the block device's
+ * submit and flush in the caller's process, beside a pass. No call needs the
+ * big lock: what more than the passes changes has a lock of the driver's.
  */
 #ifndef _USB_MSC_H_
 #define _USB_MSC_H_
@@ -80,7 +79,7 @@ void msc_slot_closed(struct xhci_ctrl *hc, int device);
  * Step every stick by `elapsed_ms`: send each one's next command, act on
  * each command that ended, run recovery, and charge every deadline.
  *
- * Called from the USB pump after the controller's completions have been
+ * Called in a pass after the controller's completions have been
  * drained, so a completion and the transfer it allows are one pass apart at
  * most.
  */
@@ -97,11 +96,12 @@ struct usb_completion;
 int msc_completion(const struct usb_completion *completion);
 
 /** How many sticks are being brought up: from `msc_attach` until each unit
- * has answered or been passed over, or the stick is refused or gone. */
+ * has answered or been passed over, or the stick is refused or gone. In a
+ * pass, or with the passes kept out (`usb_busy`). */
 int msc_starting(void);
 
 /** Whether a stick has a command under way, or a request that waits for one.
- * The big lock is held. */
+ * In a pass. */
 int msc_waiting(void);
 
 /**

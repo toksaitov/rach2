@@ -5,6 +5,7 @@
  * host-deps: rach2/sys/network/driver/netdev_room.c
  * host-deps: rach2/sys/network/ip6/mld6.c rach2/sys/network/ip6/addr6.c
  * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/nd6_timer_none.c
  *
  * The table is small and it decides three things no single driver can be
  * asked about: which card a machine with more than one gets, what happens to
@@ -66,7 +67,6 @@ struct model {
     int inits;
     int stops;
     int txs;
-    int polls;
     /* What this model's `link` answers: whether it can say at all, and what
        it says when it can. */
     int can_say;
@@ -190,13 +190,6 @@ static int third_tx(void *dev, const uint8_t *d, uint16_t n)
     return NETDEV_TX_OK;
 }
 
-/** Count a poll of the second model, the one driver with a poll. */
-static void second_poll(void *dev)
-{
-    (void)dev;
-    m_second.polls++;
-}
-
 /** Give the first model's link state and return 1, or return 0 when
  * `can_say` is clear. */
 static int first_link(void *dev, struct netdev_link *out)
@@ -260,17 +253,18 @@ static int virtio_init(struct netdev *nd, int nth)
    files; here they are these models, which is what puts the walk under test
    rather than any card. The virtio driver, last in the table, is a model
    with no card, so the three before it are the ones the rows set. */
-const struct netdev_ops virtio_net_netdev = {"virtio", virtio_init, 0, 0, 0, 0, 0, 0};
-const struct netdev_ops rtl8139_netdev = {"first",    first_init, first_tx,    0,
-                                          first_stop, first_link, first_error, nothing};
-const struct netdev_ops e1000_netdev = {"second",    second_init, second_tx,    second_poll,
-                                        second_stop, second_link, second_error, nothing};
+const struct netdev_ops virtio_net_netdev = {"virtio", virtio_init, 0, 0, 0, 0, 0};
+const struct netdev_ops rtl8139_netdev = {"first",    first_init,  first_tx, first_stop,
+                                          first_link, first_error, nothing};
+const struct netdev_ops e1000_netdev = {"second",    second_init,  second_tx, second_stop,
+                                        second_link, second_error, nothing};
 /* The third has no `link`, which is a driver that cannot report one and is
    the case the interface has to answer for as well. */
-const struct netdev_ops rtl8168_netdev = {"third",    third_init, third_tx,    0,
-                                          third_stop, 0,          third_error, nothing};
+const struct netdev_ops rtl8168_netdev = {"third", third_init,  third_tx, third_stop,
+                                          0,       third_error, nothing};
 
 #include "network/driver/netdev.c"
+#include "compat/nd6_timer_none.h"
 
 /** The model has only the first network namespace, NULL. */
 const struct netns *net_ns_here(void)
@@ -335,7 +329,6 @@ static void reset(int a, int b, int c)
     m_first.inits = m_second.inits = m_third.inits = 0;
     m_first.stops = m_second.stops = m_third.stops = 0;
     m_first.txs = m_second.txs = m_third.txs = 0;
-    m_first.polls = m_second.polls = m_third.polls = 0;
     m_first.can_say = 1;
     m_second.can_say = 1;
     m_third.can_say = 1;
@@ -1051,13 +1044,31 @@ static void check_mld_withdraw(void)
     reset(NETDEV_UP, NETDEV_ABSENT, NETDEV_ABSENT);
     CHECK(netdev_probe() == 1, "one card for MLD");
     nd = netdev_first();
+    nd6_timer_set = 0;
     for (i = 0; i < 12; i++) {
         group[15] = (uint8_t)(20 + i);
         CHECK(netdev_join6(nd, group) == 0, "join a reportable IPv6 group");
     }
+    CHECK(nd6_timer_set && nd6_timer_tick == (uint32_t)kernel_ticks + 1,
+          "a group joined asks for a pass at the next tick");
     kernel_ticks++;
-    mld6_tick();
+    nd6_timer_set = 0;
+    mld6_pass();
     CHECK(mld_reports == 12, "MLD reported all twelve groups");
+    for (i = 0; nd6_timer_set && i < 100; i++) {
+        kernel_ticks = nd6_timer_tick;
+        nd6_timer_set = 0;
+        mld6_pass();
+    }
+    CHECK(mld_reports == 24 && i <= 24,
+          "and again at the times it named, after which it names none");
+    netdev_leave6(nd, group);
+    for (i = 0; nd6_timer_set && i < 100; i++) {
+        kernel_ticks = nd6_timer_tick;
+        nd6_timer_set = 0;
+        mld6_pass();
+    }
+    CHECK(mld_reports == 26 && i <= 4, "a group left is reported twice as left");
     kheap_host_freeing = mld_freed;
     netdev_withdraw(nd);
     kheap_host_freeing = 0;
@@ -1117,19 +1128,16 @@ int main(void)
 
     CHECK(netdev_tx(netdev_first(), frame, (uint16_t)sizeof(frame)) == NETDEV_TX_DROPPED,
           "a frame sent with no card is reported dropped, not quietly swallowed");
-    netdev_poll();
     netdev_stop(netdev_first());
     netdev_print_info(netdev_first());
-    CHECK(m_first.txs == 0 && m_second.txs == 0 && m_third.txs == 0 && m_second.polls == 0 &&
-              m_first.stops == 0 && m_second.stops == 0 && m_third.stops == 0 && info_calls == 0,
+    CHECK(m_first.txs == 0 && m_second.txs == 0 && m_third.txs == 0 && m_first.stops == 0 &&
+              m_second.stops == 0 && m_third.stops == 0 && info_calls == 0,
           "and no driver is called at all");
 
     reset(NETDEV_UP, NETDEV_UP, NETDEV_UP);
     CHECK(netdev_probe() == 1, "a card is bound again");
     CHECK(netdev_tx(netdev_first(), frame, (uint16_t)sizeof(frame)) == NETDEV_TX_OK,
           "the bound driver's verdict is the one that comes back");
-    netdev_poll();
-    CHECK(m_first.polls == 0, "a driver with no poll is not polled");
     netdev_stop(netdev_first());
     CHECK(m_first.stops == 1, "the bound driver is the one silenced");
 
@@ -1187,8 +1195,6 @@ int main(void)
     CHECK(netdev_probe() == 1, "the second card is bound");
     CHECK(netdev_tx(netdev_first(), frame, (uint16_t)sizeof(frame)) == NETDEV_TX_DROPPED,
           "a driver that refuses a frame has its refusal passed up");
-    netdev_poll();
-    CHECK(m_second.polls == 1, "a driver that needs polling is polled");
 
     if (!fails) {
         printf("netdev-hosttest: result: pass\n");

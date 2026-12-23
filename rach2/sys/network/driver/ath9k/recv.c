@@ -104,7 +104,7 @@ static void give(struct ath9k *ah, int hp, unsigned i)
  * from a reset, which forgets what was pushed before. The pushes go on
  * from the last kept buffer round the ring, so that the chip fills the
  * buffers in the ring's order; a FIFO with kept buffers is marked held, for
- * the tick to read them, since no cause is raised for them. Returns 0, or
+ * the looks to read them, since no cause is raised for them. Returns 0, or
  * -ENOMEM before ath9k_rx_init.
  */
 int ath9k_rx_start(struct ath9k *ah)
@@ -370,8 +370,8 @@ static int deliver(struct ath9k *ah, uint8_t *buf, int hp, unsigned frequency, i
  * unread. At most a FIFO's depth of buffers are read, so that a chip
  * filling them as fast as they return cannot hold the handler. A frame the
  * station has no room for stays in the FIFO, which the chip has acknowledged
- * it from, and the tick reads on. A buffer kept across a reset is read with
- * the channel it came on.
+ * it from, and the next look reads on. A buffer kept across a reset is read
+ * with the channel it came on.
  */
 unsigned ath9k_rx_service(struct ath9k *ah, int hp)
 {

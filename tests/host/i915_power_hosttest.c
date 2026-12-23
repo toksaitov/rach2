@@ -6,6 +6,7 @@
  * and down interrupts.
  *
  * host-deps: tests/host/compat/i915_time_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_rc6.c rach2/sys/drm/i915/i915_rps.c
  * host-deps: rach2/sys/drm/i915/i915_irq.c rach2/sys/drm/i915/i915_uncore.c
  * host-deps: rach2/sys/drm/i915/i915_hw.c tests/host/i915_model.c
@@ -46,6 +47,7 @@
 #include "lib/kirq.h"
 #include "mm/paging.h"
 #include "udelay.h"
+#include "compat/hrtimer_host.h"
 #include "i915_model.h"
 #include "i915_lenovo.h"
 #include "i915_model_rc6.h"
@@ -317,18 +319,15 @@ static void done(struct i915_model *m)
     bus = 0;
 }
 
-/** The ticks until forcewake's release timer runs, 0 when it is not armed. */
-static uint32_t fw_left(const struct drm_i915_private *i915)
+/** Whether forcewake's release timer is started. */
+static int fw_armed(const struct drm_i915_private *i915)
 {
-    return i915->uncore.timer_armed ? (uint32_t)(i915->uncore.timer_due / 1000000u - kernel_ticks)
-                                    : 0;
+    return hrtimer_active((struct hrtimer *)&i915->uncore.timer);
 }
 
-/** Let `ms` milliseconds pass on the model's clock, the boot processor's
- * 1000 Hz tick at the end of each, which runs forcewake's release timer as
- * `i915_tick` does. The tick is modelled here, outside the driver's waits,
- * since a wait under the register lock never sees the tick on its own
- * processor. */
+/** Let `ms` milliseconds pass on the model's clock and the timers', which
+ * run at the end of each, outside the driver's waits, since a wait under the
+ * register lock never sees the timer's interrupt on its own processor. */
 static void pass_ms(struct i915_model *m, uint32_t ms)
 {
     uint32_t i;
@@ -336,21 +335,21 @@ static void pass_ms(struct i915_model *m, uint32_t ms)
     for (i = 0; i < ms; i++) {
         i915_delay_us(&m->hw, 1000);
         kernel_ticks++;
-        i915_uncore_tick(&dev);
+        (void)hrtimers_pass();
     }
 }
 
-/** Let the ticks pass that forcewake's release timer waits for, so that
- * nothing holds the GT awake: two, or three when the timer was renewed. */
+/** Let the time pass that forcewake's release timer waits for, so that
+ * nothing holds the GT awake: a millisecond, or two when it was renewed. */
 static void fw_settle(struct i915_model *m)
 {
     uint32_t n;
 
-    for (n = 0; n < 8 && fw_left(&dev) != 0; n++) {
+    for (n = 0; n < 8 && fw_armed(&dev); n++) {
         pass_ms(m, 1);
     }
     CHECK("forcewake: released by the timer",
-          dev.uncore.wake_count == 0 && fw_left(&dev) == 0 &&
+          dev.uncore.wake_count == 0 && !fw_armed(&dev) &&
               (i915_model_peek(m, FORCEWAKE_ACK_HSW) & 1u) == 0);
 }
 
@@ -392,7 +391,7 @@ static void row_rc6_enable(void)
     CHECK("rc6 init: the firmware's RC6 turned off under forcewake",
           i915_model_peek(&m, GEN6_RC_CONTROL) == 0 && i915_model_peek(&m, GEN6_RC_STATE) == 0 &&
               at(&m, FORCEWAKE_MT, 0x00010001u) < at(&m, GEN6_RC_CONTROL, 0) &&
-              i915->uncore.wake_count == 0 && fw_left(i915) != 0);
+              i915->uncore.wake_count == 0 && fw_armed(i915));
 
     fw_settle(&m);
     m.nlog = 0;
@@ -422,7 +421,7 @@ static void row_rc6_enable(void)
           i915_model_count(&m, I915_MODEL_WRITE, GEN6_RC_CONTROL) == 0);
     CHECK("rc6 enable: the pcode's voltages read, under forcewake, left to the timer",
           i915_model_rc6(&m)->last_cmd == GEN6_PCODE_READ_RC6VIDS && i915->uncore.wake_count == 0 &&
-              fw_left(i915) != 0 &&
+              fw_armed(i915) &&
               at(&m, FORCEWAKE_MT, 0x00010001u) < at(&m, GEN6_RC6_THRESHOLD, 50000) &&
               at(&m, FORCEWAKE_MT, 0x00010000u) == 1L << 30);
     fw_settle(&m);
@@ -488,12 +487,11 @@ static void row_rc6_idle(void)
     CHECK("rc6: not while forcewake holds the GT awake",
           !r->in_rc6 && i915_rc6_residency_ms(i915) == before);
     i915_forcewake_put(i915);
+    CHECK("rc6: not after the put, the timer holding the GT awake",
+          !r->in_rc6 && fw_armed(i915) && i915_rc6_residency_ms(i915) == before);
     pass_ms(&m, 1);
-    CHECK("rc6: not for a tick after the put, the timer holding the GT awake",
-          !r->in_rc6 && fw_left(i915) == 1 && i915_rc6_residency_ms(i915) == before);
-    pass_ms(&m, 1);
-    CHECK("forcewake: released by the timer two ticks after the put",
-          fw_left(i915) == 0 && (i915_model_peek(&m, FORCEWAKE_ACK_HSW) & 1u) == 0 &&
+    CHECK("forcewake: released by the timer a millisecond after the put",
+          !fw_armed(i915) && (i915_model_peek(&m, FORCEWAKE_ACK_HSW) & 1u) == 0 &&
               i915_rc6_residency_ms(i915) == before);
     pass_ms(&m, 300);
     CHECK("rc6: again once it is released", i915_rc6_residency_ms(i915) == before + 300);

@@ -507,8 +507,8 @@ sent or replaced by a later request before the thread sent them, where
 .Pa /proc/audio
 counts the tones the codec was sent.
 .It Li speaker-beep-retries
-Stops of the generator that the tick found the codec busy for and sent
-again at a later tick; 0 while the driver's thread sends the generator's
+Stops of the generator that the end of a tone found the codec busy for and
+sent again a tick later; 0 while the driver's thread sends the generator's
 commands.
 .El
 .It Pa /proc/diskstats
@@ -847,9 +847,10 @@ The final lines are
 .Ql SPU: COUNT spurious
 and
 .Ql FBK: COUNT usb fallback ,
-for APIC spurious interrupts and USB timer drains that found work without
-an observed pending USB interrupt after any USB interrupt source was enabled.
-The USB pump checks each configured controller's MSI vector or PCI IRQ.
+for APIC spurious interrupts and passes of the USB stack that found work
+without an observed pending USB interrupt after any USB interrupt source was
+enabled.
+A pass checks each configured controller's MSI vector or PCI IRQ.
 A message still in transit can also increase the fallback count.
 .It Pa /proc/irq/N/smp_affinity
 The requested processor mask of enabled PCI message vector N, in hexadecimal,
@@ -2115,8 +2116,8 @@ Scheduler selections since boot, and the entries of the real-time threads'
 ready lists they examined, modulo 2^32.
 Blocked and ordinary threads add no entries to examine.
 .It Li vm_gap_steps
-Candidate gaps examined by the virtual memory free-range search since boot,
-modulo 2^32.
+Regions looked at by the searches for a free range of virtual memory since
+boot, modulo 2^32.
 .It Li clock_calls
 System calls of the clock since boot, modulo 2^32:
 .Fn clock_gettime ,
@@ -2380,14 +2381,15 @@ second column of
 .It Li loopback_peak
 Maximum number of datagrams in the loopback backlog at once.
 .It Li loopback_delivered_tick
-Datagrams delivered by the timer tick's loopback drain.
+Datagrams delivered by the loopback drain of a timer, which runs at the first
+tick after a datagram was put on the backlog.
 .It Li loopback_delivered_idle
 Datagrams delivered by the idle wait's loopback drain.
 .It Li loopback_delivered_call
 Datagrams delivered by the loopback drain at system call exit, and at the
 end of a thread, once its descriptors are closed.
 .It Li loopback_left_idle
-Datagrams a timer tick found on the loopback backlog while every processor was
+Datagrams that timer found on the loopback backlog while every processor was
 halted in an idle wait.
 The idle wait of a blocked process delivers the backlog before it halts, so
 these are datagrams that waited for the timer with nothing running.

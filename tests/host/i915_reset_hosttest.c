@@ -6,6 +6,7 @@
  * whose GEN6_GDRST resets them.
  *
  * host-deps: tests/host/compat/i915_time_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_hangcheck.c
  * host-deps: rach2/sys/drm/i915/i915_reset.c
  * host-deps: rach2/sys/drm/i915/i915_gpu_error.c

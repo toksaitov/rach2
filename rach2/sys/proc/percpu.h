@@ -140,11 +140,14 @@ struct percpu {
     /* The lock-order checker's (lib/lockdep.c): the spinlocks this
      * processor holds, in interrupts and out, since a spinlock is held
      * across no switch; the sleeping locks taken before it runs a process;
-     * and how deep it is in the checker, which takes no note of the locks
-     * it takes itself. */
+     * how deep it is in the checker, which takes no note of the locks
+     * it takes itself; and how deep in RCU read sections, which are on one
+     * processor from end to end, and where the outermost began. */
     struct lockdep_held lockdep_spin;
     struct lockdep_held lockdep_sleep;
     unsigned int lockdep_busy;
+    unsigned int lockdep_rcu;
+    uintptr_t lockdep_rcu_ip;
 #endif
 };
 

@@ -436,7 +436,7 @@ static void proc_end_others(void)
  * group (`tty_disassociate`), so a later session can claim them. The
  * console goes before the process is published as a zombie while the
  * teardown runs with interrupts on;
- * otherwise the timer-IRQ serial drain (tty_console_poll) keeps draining
+ * otherwise the console's interrupt-side drain (sys/tty/tty.c) keeps draining
  * COM1 against the vanishing session, dropping a ^C/^Z and stealing bytes
  * the kernel debug shell should read. shell_reset_input on the init path
  * releases the console again, which changes nothing.
@@ -5122,10 +5122,8 @@ static void sig_discard(process_t *target, uint64_t bits)
     process_t *t;
 
     target->tg->pending &= ~bits;
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == target->tg) {
-            t->sig_pending &= ~bits;
-        }
+    for (t = target->tg->threads; t; t = t->group_link.next) {
+        t->sig_pending &= ~bits;
     }
     ptimer_discard(target->tg, bits);
 }
@@ -5214,8 +5212,8 @@ static process_t *sig_taker(process_t *target, int signo)
     if (sig_wants(target, KSIG_BIT(signo))) {
         return target;
     }
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == target->tg && sig_wants(t, KSIG_BIT(signo))) {
+    for (t = target->tg->threads; t; t = t->group_link.next) {
+        if (sig_wants(t, KSIG_BIT(signo))) {
             return t;
         }
     }
@@ -5231,8 +5229,8 @@ static void sig_retarget(const process_t *self, uint64_t moved)
 {
     process_t *t;
 
-    for (t = proc_list; t && moved != 0; t = t->next) {
-        if (t != self && t->tg == self->tg && sig_wants(t, moved)) {
+    for (t = self->tg->threads; t && moved != 0; t = t->group_link.next) {
+        if (t != self && sig_wants(t, moved)) {
             sig_wake(t, moved);
             moved &= t->sig_blocked;
         }
@@ -5355,8 +5353,8 @@ static process_t *sig_fatal_taker(process_t *target, int signo, int whole)
     if (sig_wants_now(target, signo)) {
         return target;
     }
-    for (t = proc_list; t && whole; t = t->next) {
-        if (t->tg == target->tg && sig_wants_now(t, signo)) {
+    for (t = target->tg->threads; t && whole; t = t->group_link.next) {
+        if (sig_wants_now(t, signo)) {
             return t;
         }
     }
@@ -10789,6 +10787,21 @@ static uint32_t prio_who(int which, uint32_t who)
     return uid >= 0 ? (uint32_t)uid : 0xFFFFFFFFu;
 }
 
+/** The first record a priority call of kind `which` for `who`, as `prio_who`
+ * gives it, looks at: the one process PRIO_PROCESS names, found by its id, or
+ * the head of the list. `prio_next` gives the ones after it. */
+static process_t *prio_first(int which, uint32_t who)
+{
+    return which != PRIO_PROCESS ? proc_list : who != 0 ? get_process(who) : current_proc;
+}
+
+/** The record after `p` in the walk `prio_first` began: none for
+ * PRIO_PROCESS. */
+static process_t *prio_next(const process_t *p, int which)
+{
+    return which == PRIO_PROCESS ? NULL : p->next;
+}
+
 /**
  * Read a priority (getpriority).
  *
@@ -10807,7 +10820,7 @@ long sys_getpriority(isr_params_t *params)
     if (which < PRIO_PROCESS || which > PRIO_USER) {
         return -EINVAL;
     }
-    for (p = proc_list; p; p = p->next) {
+    for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (prio_target(p, which, who) && 20 - p->nice > best) {
             best = 20 - p->nice;
         }
@@ -10852,7 +10865,7 @@ long sys_setpriority(isr_params_t *params)
     if (nice > NICE_MAX) {
         nice = NICE_MAX;
     }
-    for (p = proc_list; p; p = p->next) {
+    for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (!prio_target(p, which, who)) {
             continue;
         }

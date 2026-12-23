@@ -12,10 +12,10 @@
  * A driver is a table of operations, `struct netdev_ops`, and every layer
  * above the drivers works with an interface, `struct netdev`, never with a
  * driver. The four drivers differ in how frames arrive: the virtio network
- * device, the RTL8139 and the e1000 deliver from their interrupt handlers
- * and have no `poll`; the RTL8168GU delivers from its message handler where
- * the machine routes its messages, and from its `poll`, which the timer
- * tick calls through `netdev_poll`.
+ * device, the RTL8139 and the e1000 deliver from their interrupt handlers;
+ * the RTL8168GU delivers from a thread that its message handler wakes where
+ * the machine routes its messages, and that a timer of its own wakes
+ * otherwise, as the virtio driver's polls a device with no interrupt.
  */
 
 /* NETDEV_CARDS, the cards the probe brings up, NETDEV_MAX, the interfaces
@@ -103,13 +103,6 @@ struct netdev_counters {
  * calls and from interrupt handlers, with `net_lock` held or not, and each
  * driver takes `net_lock` itself around its ring.
  *
- * `poll` is NULL for a card that interrupts; otherwise the timer tick calls
- * it, with interrupts off, to service the card. `poll_wait` returns the
- * ticks until the card needs its next `poll`, from 1, a poll a millisecond
- * away, to TICK_HZ, under the big lock with interrupts off; NULL stands for
- * 1. A card whose messages work asks for a look every IDLE_LOOK_TICKS, which
- * finds what a lost message left.
- *
  * `stop` stops the card: receiver and transmitter off, interrupts masked,
  * and PCI bus mastering cleared, which ends the card's DMA whatever its
  * state. It must be safe on a card that never finished starting, because
@@ -143,14 +136,12 @@ struct netdev_ops {
     const char *name;
     int (*init)(struct netdev *nd, int nth);
     int (*tx)(void *dev, const uint8_t *data, uint16_t len);
-    void (*poll)(void *dev);
     void (*stop)(void *dev);
     int (*link)(void *dev, struct netdev_link *out);
     const char *(*error)(void);
     void (*print_info)(void *dev);
     int (*counters)(void *dev, struct netdev_counters *out);
     int (*set_up)(void *dev, int up);
-    uint32_t (*poll_wait)(void *dev);
 };
 
 /* An IPv6 address's scope, in Linux's numbers for `ifa_scope`: the machine
@@ -1055,10 +1046,6 @@ int netdev_probe(void);
  */
 int netdev_tx(struct netdev *nd, const uint8_t *data, uint16_t len);
 
-/** Call the `poll` of every card whose driver has one. The boot
- * processor's timer tick calls this, with interrupts off. */
-void netdev_poll(void);
-
 /** The name of `nd`'s driver, such as "e1000" or "loopback", or "none" for
  * NULL. */
 const char *netdev_name(struct netdev *nd);
@@ -1131,8 +1118,11 @@ int netdev_reclaim(struct netdev *nd, const char *driver);
 void netdev_sys_start(void);
 
 /** Forget the carrier `nd`'s last reading kept, so that the next
- * `netdev_running` asks the card: a driver calls it at a link change's
- * interrupt. Nothing for NULL. */
+ * `netdev_running` asks the card, and have IPv6 look at the links at the next
+ * tick (`nd6_link_changed`). A driver calls it at each change of the link,
+ * which nothing else looks for; a change that follows from another
+ * interface's, as a bridge's from its port's, needs no call. Any context;
+ * nothing for NULL. */
 void netdev_carrier_changed(struct netdev *nd);
 
 /** The interface of index `index`, a card's or `lo`, or NULL. */

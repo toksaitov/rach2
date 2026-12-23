@@ -461,6 +461,18 @@ void tcp_quickack_set(struct socket *sock, int val)
     (void)val;
 }
 
+/** Keep SO_KEEPALIVE's value, which getsockopt reads. */
+void tcp_keepalive_set(struct socket *sock, int on)
+{
+    sock->keepalive = on != 0;
+}
+
+/** Nothing: no row's stream has a connection for a new value to reach. */
+void tcp_keepalive_changed(struct socket *sock)
+{
+    (void)sock;
+}
+
 /** Send what a stream holds: no row sends on a stream. */
 void tcp_push(struct socket *sock, int force)
 {

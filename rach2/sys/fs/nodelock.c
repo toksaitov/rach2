@@ -332,10 +332,12 @@ static int rename_children(const struct rename_names *r, struct vfs_rename_hold 
         put_node(base, c.node);
         c.node = NULL;
     }
+    h->from = t2 == c2 ? NULL : c.node;
     if (((skip & 2) || (c.node && t2 == c2)) && t.node) {
         put_node(base, t.node);
         t.node = NULL;
     }
+    h->to = t.node;
     if (c.node && t.node && (tdir != cdir ? tdir : t2 < c2)) {
         tmp = c;
         c = t;

@@ -52,7 +52,6 @@
 #include "fs/devfs.h"
 #include "fs/synthfs.h"
 #include "fs/vfs.h"
-#include "block/usbdisk.h"
 #include "block/virtio_blk.h"
 #include "fs/procfs.h"
 #include "mm/paging.h"
@@ -346,7 +345,7 @@ int syscall_entry_locked(const isr_params_t *params)
 {
     const process_t *p = current_proc;
 
-    if (!p || p->fd_holding || usbdisk_waiting) {
+    if (!p || p->fd_holding) {
         return 1;
     }
     if ((p->work & WORK_ENTRY) && (p->ptrace & PT_STEP)) {
@@ -4185,10 +4184,9 @@ static void syscall_futex_unlock(void)
  * not reschedule a process while in_syscall is set. Interrupts are off again
  * for the epilogue, which restores the trapframe, and the return to user
  * mode restores the caller's interrupt flag. Before the dispatch,
- * `usbdisk_service` publishes the USB sticks that arrived and reclaims those
- * that left, and `virtio_blk_service` lets go of a removed virtio disk whose
- * last holder has gone, work that waits for a process context; each returns
- * at once when there is none.
+ * `virtio_blk_service` lets go of a removed virtio disk whose last holder has
+ * gone, work that waits for a process context; it returns at once when there
+ * is none.
  *
  * A tracer's stop at the entry may change the call through orig_nr, as
  * Linux's `syscall_trace_enter` lets it: the number is read again after the
@@ -4220,11 +4218,10 @@ static void syscall_futex_unlock(void)
  * (kernel/signal.c:2233-2382). The tracer may change the number at the
  * entry stop, so the handler runs under the lock when the number it leaves
  * needs it (`syscall_nr_locked`), as Linux's syscall_trace_enter returns
- * the number the call then runs (kernel/entry/common.c:28-75). The USB
- * sticks wait for a call that holds the lock. The entry's work, the
- * tracer's stop and the filters, is behind the thread's WORK_ENTRY bits,
- * and the exit's tracer stop behind WORK_TRACE, so that a call with none
- * tests one word at each end.
+ * the number the call then runs (kernel/entry/common.c:28-75). The entry's
+ * work, the tracer's stop and the filters, is behind the thread's
+ * WORK_ENTRY bits, and the exit's tracer stop behind WORK_TRACE, so that a
+ * call with none tests one word at each end.
  *
  * The rest of the exit's work is the return's (`isr_leave`): a switch an
  * interrupt asked for, and whatever the loopback backlog holds, a lone
@@ -4252,7 +4249,6 @@ static void _syscall_handler(isr_params_t *params)
 
     if (!p) {
         arch_irq_enable();
-        usbdisk_service();
         virtio_blk_service();
         if (syscall_num < size && table[syscall_num]) {
             ret = table[syscall_num](params);
@@ -4271,7 +4267,6 @@ static void _syscall_handler(isr_params_t *params)
     arch_irq_enable();
 
     if (p->bkl_frames & 1u) {
-        usbdisk_service();
         virtio_blk_service();
     }
     if (p->work & WORK_ENTRY) {
@@ -4369,7 +4364,10 @@ static void _syscall_handler(isr_params_t *params)
  * ftruncate, fallocate, fsync and fdatasync run without it for such a file
  * alone (`fd_change_lock`); splice between two pipes and tee need only the
  * pipes' locks, and splice takes the big lock for any other pair
- * (`splice_file`). Every
+ * (`splice_file`); mkdir, rmdir, unlink, symlink, link, rename and their
+ * forms with a descriptor, and an open that makes its file, take it only for
+ * a name whose directory the walk without it does not find or that is on a
+ * type without `file_locked` (`name_walk`). Every
  * other step those calls make takes the locks of what it touches; the
  * user-memory copies take the big lock until address spaces have locks of
  * their own. The forms of an architecture's own, i686's split offsets and
@@ -4384,7 +4382,9 @@ static void unlock_file_calls(void)
         sys_openat,    sys_readv,     sys_writev,    sys_flock,      sys_fcntl64,    sys_lseek,
         sys__llseek,   sys_access,    sys_faccessat, sys_faccessat2, sys_readlink,   sys_readlinkat,
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
-        sys_stat64,    sys_lstat64,   sys_statx,     sys_select,     sys__newselect, sys_pselect6,
+        sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
+        sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
+        sys_rename,    sys_renameat,  sys_renameat2, sys_select,     sys__newselect, sys_pselect6,
     };
     uint32_t i;
 

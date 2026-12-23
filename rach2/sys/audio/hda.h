@@ -319,14 +319,15 @@ typedef struct {
 #define HDA_JACKS    2
 
 /*
- * A jack the driver polls (hda_tick): a pin in a jack with presence detect.
- * `state` changes when a reading that differs from it is seen twice in a
- * row, or by one reading at a start. A reading that fails changes nothing.
+ * A jack the driver polls (hda_poll_jacks): a pin in a jack with presence
+ * detect. `state` changes when a reading that differs from it is seen twice
+ * in a row, or by one reading at a start. A reading that fails changes
+ * nothing.
  */
 typedef struct {
     uint8_t pin;      /* its pin; 0 when there is none to watch */
     int8_t state;     /* HDA_JACK_IN, HDA_JACK_OUT or HDA_JACK_UNKNOWN */
-    uint32_t polls;   /* readings of its sense, from the tick and at starts */
+    uint32_t polls;   /* readings of its sense, polls and at starts */
     uint32_t failed;  /* readings whose verbs failed or found the
                          interface busy */
     uint32_t changes; /* changes of `state` */
@@ -404,30 +405,13 @@ int hda_card(pci_device_t *out);
  */
 uint32_t hda_delay_frames(void);
 
-/** Ask for the refill of the periods the stream has played since the last
- * refill and the handing over of the input stream's finished periods, for
- * each stream only until its first interrupt, while an interrupt that came
- * before its period's end is pending, or while its next interrupt is late;
- * every quarter second for the jacks' poll, which moves the output and the
- * microphone recorded as a plug goes in or out; and for the turning off of
- * the pins a beep opened, when it is due. The boot processor's tick calls
- * this, with interrupts off and the big lock held, so playback goes on
- * where the controller's interrupt does not arrive, while a stream whose
- * interrupts come is asked for by them alone, as Linux's `azx_interrupt`
- * acknowledges the stream and wakes its writer. The services run in the
- * driver's thread, which the tick only wakes, for a stream when its
- * position has passed into another period, and here while the thread does
- * not run them; the tick sends no verb while the thread runs. The jacks'
- * clock counts the ticks since the last call, since a tick that does not
- * take the big lock skips the call (timer_lock_take, kernel.c). */
-void hda_tick(void);
-
 /** Make the driver's thread, khda, which refills the output stream and
  * hands the input stream's periods over in process context, under
  * SCHED_FIFO at priority 50, once the first program has its pid, so that
  * init is process 1; nothing when no controller is set up or the thread is
  * made. Until then, and while the scheduler is off, the interrupt and the
- * tick run the service themselves. Process context, with the big lock. */
+ * driver's timer run the service themselves. Process context, with the big
+ * lock. */
 void hda_thread_start(void);
 
 /*

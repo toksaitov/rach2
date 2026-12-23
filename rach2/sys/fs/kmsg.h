@@ -57,9 +57,9 @@ int32_t kmsg_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg);
 /** Free the open's place. */
 void kmsg_close(fd_entry_t *e);
 
-/** Wake the readers when the log has grown since the last call. The boot
- * processor's tick calls it, since a record may come from any context and
- * so wakes no one itself. */
+/** Wake the readers when the log has grown since the last call. Each
+ * processor's tick and idle entry call it, since a record may come from any
+ * context and so wakes no one itself. No lock is wanted; interrupts are off. */
 void kmsg_tick(void);
 
 #endif /* _KMSG_H_ */

@@ -10,7 +10,6 @@
  * points `card_io` at its chip model.
  */
 
-#include "../../../idle_timer.h"
 #include "ath9k.h"
 #include "../../../klog.h"
 #include "../../../timer.h"
@@ -36,7 +35,6 @@
 
 static struct ath9k card;
 static struct wlan_minstrel card_minstrel;
-static int card_registered; /* the probe registered the card's radio */
 
 /** io.h's read for the kernel: a load from the window. */
 static uint32_t mmio_read(void *ctx, uint32_t reg)
@@ -123,7 +121,7 @@ static void radio_stop(struct wlan_radio *radio)
 
     if (!ah->bus.started)
         return;
-    /* Interrupts off first, so that no message or tick queues a reset
+    /* Interrupts off first, so that no message or look queues a reset
      * after the checks are cancelled. */
     ath9k_mac_intr_disable(ah);
     ah->bus.started = 0;
@@ -476,30 +474,8 @@ int ath9k_probe(void)
 {
     pci_device_t dev;
     const struct ath9k_chip *chip = find_card(&dev);
-    int rc;
 
     if (!chip)
         return -ENODEV;
-    rc = probe_card(&card, chip, &dev);
-    card_registered = rc == 0;
-    return rc;
-}
-
-/**
- * The timer tick's service of the card, as intr.c's ath9k_tick gives it:
- * the whole handler on a card without messages, the rings alone on one
- * with them. Nothing before the probe has registered the card. Interrupt,
- * from the tick.
- */
-void ath9k_poll(void)
-{
-    if (card_registered)
-        ath9k_tick(&card);
-}
-
-/** The ticks until the card needs its next tick (`ath9k_tick_wait`), and
- * TICK_HZ with no card. */
-uint32_t ath9k_idle_ticks(void)
-{
-    return card_registered ? ath9k_tick_wait(&card) : TICK_HZ;
+    return probe_card(&card, chip, &dev);
 }

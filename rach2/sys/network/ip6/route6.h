@@ -154,8 +154,8 @@ void route6_forget(struct netdev *nd, int proto);
  */
 void route6_ra_metric(struct netdev *nd, uint32_t metric);
 
-/** Remove the learned routes whose time has run out. Called from
- * `nd6_tick`. */
-void route6_tick(void);
+/** Remove the routes whose time has run out and name the next end. Called from
+ * the timer's pass in nd6.c. */
+void route6_pass(void);
 
 #endif /* _ROUTE6_H_ */

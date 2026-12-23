@@ -3681,6 +3681,7 @@ static const struct vfs_ops vfat_ops = {
     fat_truncate,
     fat_fsync,
     fat_readdir,
+    0, /* iterate */
     fat_create,
     fat_unlink,
     fat_mkdir,
@@ -3728,7 +3729,8 @@ static const struct vfs_ops vfat_ops = {
     0,                /* create_open */
     0,                /* bmap */
     0,                /* node_lock */
-    0,                /* lookup_held */
+    0,                /* lookup_rcu */
+    0,                /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_vfat_type = {"vfat", fat_mount, &vfat_ops,         0, 0, 0, 0, 0,

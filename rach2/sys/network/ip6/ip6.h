@@ -390,11 +390,6 @@ void ip6_pmtu_ns_gone(const struct netns *ns);
  * later completes one. Called with interrupts off. */
 void ip6_frag_ns_gone(const struct netns *ns);
 
-/** Run the layer's timers, once a tick, from the timer interrupt:
- * reassemblies that ran out of time (`frag6_tick`), and neighbour
- * discovery's and MLD's (`nd6_tick`). */
-void ip6_tick(void);
-
 /** Forget what the layer keeps of the interface `nd`, which is being
  * withdrawn: its reassemblies (`frag6_forget`). Called with interrupts off,
  * before `netdev_unregister`. */

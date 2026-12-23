@@ -203,9 +203,14 @@ int netconf_add_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uin
  */
 int netconf_del_address(struct netdev *nd, uint32_t ip, uint32_t mask, const uint32_t *dst);
 
-/** Deprecate or delete IPv4 addresses whose lifetime has ended at now.
- * The network timer calls with interrupts disabled. */
-void netconf_expire_addresses(uint64_t now);
+/** Deprecate or delete the IPv4 addresses whose lifetime has ended by the
+ * tick `now`, and return the tick at which the next ends, or 0 for none. The
+ * big lock is held with interrupts off. */
+uint64_t netconf_expire_addresses(uint64_t now);
+
+/** Have a timer end the lifetimes of the IPv4 addresses, after an address was
+ * given one: it waits for the first that ends, and for none it does not run. */
+void netconf_lifetimes_start(void);
 
 /** Insert the IPv6 address record and start duplicate address detection.
  * The caller sets up its prefix route from netlink options or an

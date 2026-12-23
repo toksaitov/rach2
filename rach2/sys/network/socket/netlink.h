@@ -156,11 +156,6 @@ uint32_t netlink_memberships(struct socket *sock, uint32_t *words, uint32_t max)
  * group, or -ENOMEM. Takes net_lock. */
 int32_t netlink_setsockopt(struct socket *sock, int optname, int val, int optlen);
 
-/** Compare the state notifications are made from with the last, ten times
- * a second, and send the differences. Called every tick from the timer
- * interrupt. */
-void netlink_tick(void);
-
 struct netdev;
 
 /** Send the option of `len` bytes at `opt`, of a router advertisement from

@@ -207,9 +207,11 @@ The defaults, 7200 seconds, 75 seconds and 9 probes, are those of
 .Pa tcp_keepalive_intvl
 and
 .Pa tcp_keepalive_probes ;
-a socket's own values replace them, and a new value applies at once,
-measured from the last acknowledgement or data that restarted the idle
-time.
+a socket's own values replace them, and a new value of its own applies at
+once, measured from the last acknowledgement or data that restarted the
+idle time.
+A new default applies to a connection that waits already when that wait
+ends, as on Linux.
 A connection
 .Xr accept 2
 gives takes the listener's settings.

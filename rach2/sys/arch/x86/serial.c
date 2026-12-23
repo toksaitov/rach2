@@ -394,8 +394,9 @@ int serial_rx_service(int budget)
  * take, and a full ring masks the interrupt first. A console that
  * discards COM1's input, as one in a raw keyboard mode does, empties the
  * ring at each pass, so its flood is bounded by the passes alone; the
- * handler then leaves the line high (`serial_rx_line_high`), and the
- * tick's reading every fifth of a second takes what is left. Linux's
+ * handler then leaves the line high (`serial_rx_line_high`) and notifies once
+ * more, so that the console's timer, which reads the port every fifth of a
+ * second then, takes what is left. Linux's
  * PASS_LIMIT of 512 bounds its handler the same way
  * (drivers/tty/serial/8250/8250_core.c). */
 #define SERIAL_RX_PASSES 256
@@ -430,6 +431,9 @@ static void _serial_rx_handler(isr_params_t *params)
         }
     }
     _rx_line_high = 1;
+    if (_rx_notify) {
+        _rx_notify();
+    }
 }
 
 void serial_enable_rx_irq(void)

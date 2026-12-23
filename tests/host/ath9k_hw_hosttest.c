@@ -449,12 +449,6 @@ void ath9k_intr_detach(struct ath9k *ah)
     note("intr_detach");
 }
 
-void ath9k_tick(struct ath9k *ah)
-{
-    (void)ah;
-    note("tick");
-}
-
 void ath9k_rfkill_poll(struct ath9k *ah)
 {
     (void)ah;
@@ -853,8 +847,6 @@ static void test_recorded(void)
     lenovo_model(1);
     model.log_reads = 1;
     bus_ready();
-    ath9k_poll(); /* no card yet: nothing */
-    CHECK(n_calls == 0);
     build_trace();
     CHECK(trace_len == 1628);
     rc = ath9k_probe();
@@ -885,12 +877,6 @@ static void test_recorded(void)
     CHECK(streq(card.radio.name, "ath9k"));
     CHECK(minstrel_calls == 1);
     CHECK(calls_are(order));
-    notes_clear();
-    ath9k_poll();
-    {
-        static const char *const tick[] = {"tick", NULL};
-        CHECK(calls_are(tick));
-    }
     CHECK(card.bus.flags == (ATH9K_PCI_2ANT | ATH9K_PCI_BT_ANT_DIV));
     CHECK(card.bus.subsys_vendor == 0x17aa && card.bus.subsys_device == 0x4026);
     CHECK(mapped_at == 0xc0400000u && mapped_len == 0x80000);
@@ -1227,8 +1213,8 @@ static void test_refusals(void)
     CHECK(logged("ath9k: probe: failed: 02:00.0: attach: -5"));
     CHECK(registered == NULL);
 
-    /* A refused registration gives the interrupt back, leaves the chip
-     * asleep and the tick idle. */
+    /* A refused registration gives the interrupt back and leaves the chip
+     * asleep. */
     lenovo_model(1);
     bus_ready();
     register_rc = -ENOSPC;
@@ -1237,9 +1223,6 @@ static void test_refusals(void)
     CHECK(call_index("intr_detach") != ~0u);
     CHECK(card.hw.power == ATH9K_PM_FULL_SLEEP);
     CHECK(!rx_held && !tx_held);
-    notes_clear();
-    ath9k_poll();
-    CHECK(n_calls == 0);
 
     /* A part that fails after attach leaves the chip asleep. */
     lenovo_model(1);

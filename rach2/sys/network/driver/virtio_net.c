@@ -36,6 +36,7 @@
 
 #include "virtio_net.h"
 
+#include "../../bkltimer.h"
 #include "../../fs/synthfs.h"
 #include "../../fs/sysfs.h"
 #include "../../klog.h"
@@ -106,7 +107,7 @@ struct vnet {
     int sys_link;     /* the interface's `device` link in /sys, or 0 */
     int mrg;          /* VIRTIO_NET_F_MRG_RXBUF was taken */
     uint32_t hdr;     /* the header's bytes, VNET_HDR or VNET_HDR_LEGACY */
-    int polled;       /* no interrupt: the tick reaps the queues */
+    int polled;       /* no interrupt: `vnet_timer` reaps the queues */
     int polls;        /* polls since a polled device's link was read */
     uint8_t mac[6];   /* the station address */
     int link_up;      /* the link, as the configuration last said */
@@ -123,6 +124,9 @@ struct vnet {
 static struct vnet vnets[VNET_MAX];
 static const char *vnet_err = "no virtio network device";
 static int vnet_registered;
+
+static void vnet_poll_all(void);
+static struct bkl_timer vnet_timer = BKL_TIMER_INIT(vnet_poll_all, BKL_TICK_NETDEV);
 
 static int vnet_init(struct netdev *nd, int nth);
 static void vnet_interface(struct vnet *v, struct netdev *nd);
@@ -216,7 +220,7 @@ static void vnet_rx_more(struct vnet_pair *p, const uint8_t *data, uint32_t len)
  * The receive queue's `done`: the device has filled the buffer `token` with
  * `len` bytes. The frame goes to the stack and the buffer back to the
  * queue; `vnet_rx_batch` tells the device once the reap is over. Called
- * from the interrupt handler, or from the tick on a polled device, with
+ * from the interrupt handler, or from a polled device's poll, with
  * interrupts off, as `ethernet_rx` asks.
  */
 static void vnet_rx_done(struct virtqueue *vq, void *token, uint32_t len)
@@ -732,6 +736,7 @@ static int vnet_sysfs_link(struct vnet *v, struct netdev *nd)
 static int vnet_start(struct vnet *v, struct netdev *nd)
 {
     struct virtio_dev *d = v->vdev;
+    uint32_t flags;
     int rc, k;
 
     d->priv = v;
@@ -785,6 +790,11 @@ static int vnet_start(struct vnet *v, struct netdev *nd)
     d->config_changed = vnet_config_changed;
     (void)vnet_link_read(v);
     virtio_driver_bound(d);
+    if (v->polled) {
+        flags = net_lock();
+        bkl_timer_soon(&vnet_timer);
+        net_unlock(flags);
+    }
     return 0;
 }
 
@@ -955,27 +965,37 @@ static int vnet_tx(void *dev, const uint8_t *data, uint16_t len)
 }
 
 /**
- * The polled table's `poll`: reap every queue, for a device that cannot
- * interrupt, and every VNET_LINK_POLLS polls read its link, which no
- * interrupt reports, so that a cable put in or pulled out is seen as on a
- * device that interrupts. The status word itself is read, not the
- * configuration's generation, which virtio 1.2, 4.1.4.3.1 requires to
- * change only after a changed field has been read. The tick calls it, with
- * interrupts off.
+ * Poll a device that cannot interrupt: reap every queue, and every
+ * VNET_LINK_POLLS polls read its link, which no interrupt reports, so that a
+ * cable put in or pulled out is seen as on a device that interrupts. The
+ * status word itself is read, not the configuration's generation, which
+ * virtio 1.2, 4.1.4.3.1 requires to change only after a changed field has
+ * been read.
  */
-static void vnet_poll(void *dev)
+static void vnet_poll(struct vnet *v)
 {
-    struct vnet *v = (struct vnet *)dev;
     int k;
 
-    if (v && v->up) {
-        for (k = 0; k < v->npairs; k++) {
-            (void)virtqueue_reap(v->pairs[k].rx);
-            vnet_tx_reclaim(&v->pairs[k]);
-        }
-        if (v->vdev->config_atomic && ++v->polls >= VNET_LINK_POLLS) {
-            v->polls = 0;
-            vnet_link_refresh(v);
+    for (k = 0; k < v->npairs; k++) {
+        (void)virtqueue_reap(v->pairs[k].rx);
+        vnet_tx_reclaim(&v->pairs[k]);
+    }
+    if (v->vdev->config_atomic && ++v->polls >= VNET_LINK_POLLS) {
+        v->polls = 0;
+        vnet_link_refresh(v);
+    }
+}
+
+/** The work of `vnet_timer`: poll each device that is up and cannot
+ * interrupt, and run again a millisecond later while there is one. */
+static void vnet_poll_all(void)
+{
+    int i;
+
+    for (i = 0; i < VNET_MAX; i++) {
+        if (vnets[i].up && vnets[i].polled) {
+            vnet_poll(&vnets[i]);
+            bkl_timer_soon(&vnet_timer);
         }
     }
 }
@@ -1039,19 +1059,14 @@ static int vnet_link(void *dev, struct netdev_link *out)
     return 1;
 }
 
-/* The device's entry in the driver table, and the table of an interface
- * whose device cannot interrupt, which differs in its `poll` alone. */
+/* The device's entry in the driver table. */
 const struct netdev_ops virtio_net_netdev = {
-    "virtio_net", vnet_init,       vnet_tx, 0, vnet_stop, vnet_link,
-    vnet_error,   vnet_print_info, 0,       0, 0};
-static const struct netdev_ops vnet_polled_netdev = {
-    "virtio_net", vnet_init,       vnet_tx, vnet_poll, vnet_stop, vnet_link,
-    vnet_error,   vnet_print_info, 0,       0,         0};
+    "virtio_net", vnet_init, vnet_tx, vnet_stop, vnet_link, vnet_error, vnet_print_info, 0, 0};
 
 /**
  * Give the interface `nd` what the device of `v` says of itself, at the
- * probe and at each bind, before a frame moves: the table with a `poll`
- * or without, the address, and the largest MTU, which is the interface's
+ * probe and at each bind, before a frame moves: the driver's table, the
+ * address, and the largest MTU, which is the interface's
  * limit when it is below the stack's 1500 and no limit otherwise, as
  * Linux's virtnet_probe sets max_mtu from VIRTIO_NET_F_MTU each time it
  * runs. An MTU above the limit comes down to it: the probe's 1500 to the
@@ -1062,7 +1077,7 @@ static void vnet_interface(struct vnet *v, struct netdev *nd)
 {
     uint32_t limit = v->mtu_max < NETDEV_ETH_MTU_MAX ? v->mtu_max : 0;
 
-    nd->ops = v->polled ? &vnet_polled_netdev : &virtio_net_netdev;
+    nd->ops = &virtio_net_netdev;
     k_memcpy(nd->mac, v->mac, 6);
     nd->mtu_max = limit;
     if (limit != 0 && nd->mtu > limit) {
@@ -1078,8 +1093,7 @@ static void vnet_interface(struct vnet *v, struct netdev *nd)
  * address and, with VIRTIO_NET_F_MTU, its largest MTU as the interface's
  * limit. NETDEV_ABSENT when there is no such device; NETDEV_FAILED, with
  * `vnet_error` giving the reason and the device given back, when it did
- * not come up; NETDEV_UP otherwise. On a device without interrupts the
- * interface takes the table whose `poll` the tick calls.
+ * not come up; NETDEV_UP otherwise.
  */
 static int vnet_init(struct netdev *nd, int nth)
 {

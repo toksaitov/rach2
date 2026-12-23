@@ -250,8 +250,7 @@ static int bridge_link(void *dev, struct netdev_link *out)
     return 1;
 }
 
-static const struct netdev_ops bridge_ops = {"bridge", 0, bridge_tx, 0, 0, bridge_link,
-                                             0,        0, 0,         0, 0};
+static const struct netdev_ops bridge_ops = {"bridge", 0, bridge_tx, 0, bridge_link, 0, 0, 0, 0};
 
 /**
  * The kind's `port_rx`: take the frame `port` received, as Linux's

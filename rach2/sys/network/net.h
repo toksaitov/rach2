@@ -23,7 +23,7 @@
  *
  *   * Interrupt context: a card's receive handler, which may answer with an
  *     acknowledgement, a reset, an ARP reply or an ICMP message, and the
- *     timer tick, which drives `tcp_tick`. Handlers run with interrupts off
+ *     timers, TCP's and the others'. Handlers run with interrupts off
  *     and do not nest, so two of them never interleave.
  *   * System call context: `sendto`, `connect`, `listen`, a ping and the
  *     rest, which run with interrupts on, so that the timer and audio keep

@@ -643,6 +643,7 @@ const struct vfs_ops debugfs_vops = {
     dfs_truncate, /* truncate */
     0,            /* fsync */
     dfs_readdir,
+    0,            /* iterate */
     0,            /* create */
     0,            /* unlink */
     0,            /* mkdir */
@@ -690,7 +691,8 @@ const struct vfs_ops debugfs_vops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
-    0, /* lookup_held */
+    0, /* lookup_rcu */
+    0, /* hold_unless_gone */
 };
 
 struct dfs_options {

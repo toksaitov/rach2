@@ -5,35 +5,34 @@
  * under memory pressure, least-recently-released replacement, and the two
  * hold rules checked on every acquisition.
  *
- * Two locks guard the state, and neither is the big lock. `cache_spin`
- * covers what a reader touches: the index and each buffer's key, the release
- * order, the empties and the list of all buffers, each buffer's holder,
- * release count, waiters, stamp and discard mark, and the run state of a
- * fill. It is held only while those change or are read for a decision,
- * never across a request
- * or a wait. `wb_lock`, a mutex, covers the write side: the dirty lists and
- * every field of the order the dirty marks give, and so every dirty mark,
- * write, sync, reserve and eviction of a dirty buffer. It is given up around
- * every sleep, a request, a wait for a buffer, a service point, and taken
- * again after, as the big lock it replaces was given up at each, so a step
- * between two sleeps sees the lists whole and the code after a sleep looks
- * again. A field a holder of `cache_spin` alone reads, a buffer's dirty bit,
- * failed write and level, a device's `BLOCK_WRITE_FAILED` and
- * `BLOCK_WRITES_HALTED` and the blocks it writes last, changes under both
- * locks. Linux's `mark_buffer_dirty` takes no global lock either: it sets
- * the buffer's bit, the folio's under the mapping's `i_pages` lock, and the
- * inode's place on the writeback list under `wb->list_lock`
- * (fs/buffer.c:1179-1210, mm/page-writeback.c:2789-2802,
+ * Two locks guard the state, and neither is the big lock. `cache_spin` covers
+ * what a reader touches: the index and each buffer's key, the release order,
+ * the empties and the list of all buffers, each buffer's holder, release
+ * count, waiters, stamp and discard mark, the start of a share and the end of
+ * a marked one (`shared`), and the run state of a fill. It is held only while
+ * those change or are read for a decision, never across a request or a wait.
+ * `wb_lock`, a mutex, covers the write side: the dirty lists and every field
+ * of the order the dirty marks give, and so every dirty mark, write, sync,
+ * reserve and eviction of a dirty buffer. It is given up around every sleep, a
+ * request, a wait for a buffer, a service point, and taken again after, as the
+ * big lock it replaces was given up at each, so a step between two sleeps sees
+ * the lists whole and the code after a sleep looks again. A field a holder of
+ * `cache_spin` alone reads, a buffer's dirty bit, failed write and level, a
+ * device's `BLOCK_WRITE_FAILED` and `BLOCK_WRITES_HALTED` and the blocks it
+ * writes last, changes under both locks. Linux's `mark_buffer_dirty` takes no
+ * global lock either: it sets the buffer's bit, the folio's under the
+ * mapping's `i_pages` lock, and the inode's place on the writeback list under
+ * `wb->list_lock` (fs/buffer.c:1179-1210, mm/page-writeback.c:2789-2802,
  * fs/fs-writeback.c:2654), and writeback lets `list_lock` go around each
- * inode's write (fs/fs-writeback.c:2003-2016). The block layer's requests
- * need no lock of the cache's: a miss reads with neither, and a driver that
- * needs the big lock, USB storage or loop, takes it itself (block/block.h).
- * A sync and a reserve let a caller's big lock go for their length
- * (`big_out`), since their walks of the dirty lists, under `wb_lock`, can
- * take tens of milliseconds between two requests. A holder marks its
- * buffer dirty only under `wb_lock` and `cache_spin`, so a buffer that no
- * one holds keeps its dirty bit while either is held, and a dirty one
- * keeps its key while `wb_lock` is.
+ * inode's write (fs/fs-writeback.c:2003-2016). The block layer's requests need
+ * no lock of the cache's: a miss reads with neither, and a driver that needs
+ * the big lock, USB storage or loop, takes it itself (block/block.h). A sync
+ * and a reserve let a caller's big lock go for their length (`big_out`), since
+ * their walks of the dirty lists, under `wb_lock`, can take tens of
+ * milliseconds between two requests. A holder marks its buffer dirty only
+ * under `wb_lock` and `cache_spin`, so a buffer that no one holds keeps its
+ * dirty bit while either is held, and a dirty one keeps its key while
+ * `wb_lock` is.
  */
 
 #include "bcache.h"
@@ -1021,20 +1020,45 @@ static void hold(struct bbuf *b)
     *head = b;
 }
 
-/* The buffers held by a write-out alone, under `cache_spin`; read without it
- * as a hint that there is none (`bcache_copy_written`). */
-static volatile uint32_t nwriting;
-
 /** `hold` for a write-out, which stores nothing in `b` until it lets it go,
- * so that a reader may copy its bytes meanwhile; `cache_spin` is held. */
+ * so that readers may share it meanwhile; `cache_spin` is held. */
 static void hold_writing(struct bbuf *b)
 {
     hold(b);
     b->writing = 1;
-    nwriting++;
 }
 
 static int write_barred(const struct bbuf *b);
+
+/* The mark in a buffer's `readers` that its last reader must take
+ * `cache_spin` to leave, since someone waits for the readers' end or passed
+ * the buffer over for them. */
+#define READERS_TOLD 0x80000000u
+
+/** Whether others read `b` in place (`bcache_share`), under `cache_spin`,
+ * which new readers take. The last of those found leaves under it too
+ * (READERS_TOLD) and does what the end of a hold does. */
+static int shared(struct bbuf *b)
+{
+    uint32_t seen = b->readers;
+
+    while (seen != 0 && !(seen & READERS_TOLD)) {
+        uint32_t was = arch_atomic_cmpxchg(&b->readers, seen, seen | READERS_TOLD);
+
+        if (was == seen) {
+            return 1;
+        }
+        seen = was;
+    }
+    return seen != 0;
+}
+
+/** Whether a caller that may change `b`, or take its buffer, has to wait: it is
+ * held, or read in place (`shared`). `cache_spin` is held. */
+static int taken(struct bbuf *b)
+{
+    return b->holder != -1 || shared(b);
+}
 
 /** Take `b` off the caller's list and mark it unheld, counted in `fit_gos`
  * when it is not kept for a fill and is clean or dirty with a write that is
@@ -1056,10 +1080,7 @@ static void unhold(struct bbuf *b)
     }
     b->hold_next = 0;
     b->holder = -1;
-    if (b->writing) {
-        b->writing = 0;
-        nwriting--;
-    }
+    b->writing = 0;
     b->releases++;
     stat_ready++;
 }
@@ -1286,12 +1307,12 @@ static void wait_unheld(struct bbuf *b, uint32_t flags)
     wait_unheld_how(b, flags, 0);
 }
 
-/** Hold `b` for the caller when nobody holds it, under `cache_spin`: 1 when
- * held, 0 when another holds it. */
+/** Hold `b` for the caller when nobody holds it or reads it in place, under
+ * `cache_spin`: 1 when held, 0 otherwise. */
 static int try_hold(struct bbuf *b)
 {
     uint32_t flags = cache_lock();
-    int got = b->holder == -1;
+    int got = !taken(b);
 
     if (got) {
         hold(b);
@@ -2265,7 +2286,9 @@ static int order_flush(block_device_t *dev, struct bbuf *const *run, int n)
 /** Let go of `b`, held by the caller for a write, and wake whoever waits for
  * it. One whose device went during the write, or was dropped, is emptied, as
  * at a release (`bcache_release`), so that a device made later at the same
- * address finds no block of the old one. `wb_lock` is held. */
+ * address finds no block of the old one; with readers in it, whom a write does
+ * not keep out, the last of them empties it (`bcache_unshare`). `wb_lock` is
+ * held. */
 static void let_go(struct bbuf *b)
 {
     uint64_t cpus = 0;
@@ -2273,7 +2296,7 @@ static void let_go(struct bbuf *b)
     int done;
 
     unhold_wake(b, &cpus);
-    if (b->discard) {
+    if (b->discard && !shared(b)) {
         make_empty(b);
     }
     done = version_done(b);
@@ -2851,12 +2874,12 @@ struct first_ask {
  * as a directory's block and its inode's table block do after the
  * directory grows, has no victim until one is written.
  */
-static int victim_fit(const struct bbuf *b, block_device_t *filling, struct first_ask *ask,
-                      int clean, struct bbuf **image)
+static int victim_fit(struct bbuf *b, block_device_t *filling, struct first_ask *ask, int clean,
+                      struct bbuf **image)
 {
     struct bbuf *d;
 
-    if (b->holder != -1 || b == fill_keep) {
+    if (b == fill_keep || taken(b)) {
         return 0;
     }
     if (!b->dirty) {
@@ -3117,7 +3140,7 @@ static struct bbuf *victim_clean(int look)
     }
     for (b = lru_head; b && n < CLEAN_LOOK; b = b->lru_next, n++) {
         stat_visits++;
-        if (b->holder == -1 && b != fill_keep && !b->dirty) {
+        if (b != fill_keep && !b->dirty && !taken(b)) {
             return b;
         }
     }
@@ -3191,7 +3214,7 @@ void bcache_forget(block_device_t *dev, uint64_t blk)
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
 
-    if (b && b->holder == -1 && !b->dirty) {
+    if (b && !b->dirty && !taken(b)) {
         make_empty(b);
     }
     cache_unlock(flags);
@@ -3341,34 +3364,24 @@ int bcache_copy_cached(block_device_t *dev, uint64_t blk, uint32_t offset, void 
     return copied;
 }
 
-int bcache_copy_written(block_device_t *dev, uint64_t blk, uint32_t offset, void *out,
-                        uint32_t count)
-{
-    uint32_t flags;
-    struct bbuf *b;
-    int copied = 0;
-
-    if (nwriting == 0) {
-        return 0;
-    }
-    flags = cache_lock();
-    b = index_find(dev, blk);
-    if (b && b->writing && !b->discard && offset <= b->bytes && count <= b->bytes - offset) {
-        k_memcpy(out, b->data + offset, count);
-        copied = 1;
-    }
-    cache_unlock(flags);
-    return copied;
-}
-
 int bcache_busy(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
     struct bbuf *b = index_find(dev, blk);
-    int busy = b != 0 && b->holder != -1;
+    int busy = b != 0 && taken(b);
 
     cache_unlock(flags);
     return busy;
+}
+
+int bcache_ready(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+    int ready = b != 0 && !taken(b);
+
+    cache_unlock(flags);
+    return ready;
 }
 
 /** Sleep until nobody holds `dev`'s block `blk`, for `bcache_wait_unheld`
@@ -3380,7 +3393,7 @@ static int wait_block_unheld(block_device_t *dev, uint64_t blk, int killable)
         uint32_t flags = cache_lock();
         struct bbuf *b = index_find(dev, blk);
 
-        if (!b || b->holder == -1) {
+        if (!b || !taken(b)) {
             cache_unlock(flags);
             return 0;
         }
@@ -3547,7 +3560,7 @@ again:
     flags = cache_lock();
     b = index_find(dev, blk);
     if (b) {
-        if (b->holder != -1) {
+        if (taken(b)) {
             stat_waits++;
             wait_unheld(b, flags);
             goto again;
@@ -3778,6 +3791,72 @@ again:
     if (wb) {
         wb_give();
     }
+    sched_kick_cpus(cpus);
+}
+
+/* A buffer marked for its last reader (READERS_TOLD) takes no more, so that
+ * whoever waits for its readers is not passed by new ones for ever. */
+struct bbuf *bcache_share(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+    uint32_t seen;
+
+    if (!b || b->discard || (b->holder != -1 && !b->writing) || (b->readers & READERS_TOLD)) {
+        cache_unlock(flags);
+        return 0;
+    }
+    do {
+        seen = b->readers;
+    } while (arch_atomic_cmpxchg(&b->readers, seen, seen + 1) != seen);
+    stat_hits++;
+    b->stamp = ++clock_stamp;
+    lru_del(b);
+    lru_add_tail(b);
+    cache_unlock(flags);
+    return b;
+}
+
+/* A share ends with one step on the count, and under `cache_spin` only when
+ * the buffer is marked (`shared`): then the last reader counts the end of a
+ * hold and empties a discarded buffer, as `bcache_release` does. A dirty one
+ * keeps its discard mark for the next release, since the mark that makes it
+ * dirty is `wb_lock`'s. */
+void bcache_unshare(struct bbuf *b)
+{
+    uint64_t cpus = 0;
+    uint32_t flags, seen = b->readers;
+
+    while (!(seen & READERS_TOLD)) {
+        uint32_t was;
+
+        if (seen == 0) {
+            k_panic("bcache: hold rule: the end of a share that nobody has");
+            return;
+        }
+        was = arch_atomic_cmpxchg(&b->readers, seen, seen - 1);
+        if (was == seen) {
+            return;
+        }
+        seen = was;
+    }
+    flags = cache_lock();
+    b->readers--;
+    if (b->readers == READERS_TOLD) {
+        b->readers = 0;
+        b->releases++;
+        stat_ready++;
+        if (b->holder == -1) {
+            fit_gos++;
+            if (b->discard && !b->dirty) {
+                make_empty(b);
+            }
+        }
+        if (b->waiters > 0) {
+            wq_wake_all_deferred(&b->wq, &cpus);
+        }
+    }
+    cache_unlock(flags);
     sched_kick_cpus(cpus);
 }
 
@@ -5476,7 +5555,7 @@ static int slot_write(block_device_t *dev, uint64_t blk, uint64_t keep)
             rc = 0;
             break;
         }
-        if (t->holder != -1 && t->holder != caller_pid()) {
+        if ((t->holder != -1 && t->holder != caller_pid()) || shared(t)) {
             wait_unheld(t, lf);
             continue;
         }
@@ -5697,7 +5776,7 @@ void bcache_device_gone(block_device_t *dev)
         }
         (void)versions_drop(b, &reap);
         set_clean(b);
-        if (b->holder != -1) {
+        if (taken(b)) {
             b->discard = 1;
             continue;
         }
@@ -5718,7 +5797,7 @@ int bcache_device_holds(block_device_t *dev)
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
-        if (b->dev == dev && b->holder != -1) {
+        if (b->dev == dev && (b->holder != -1 || b->readers != 0)) {
             held++;
         }
     }
@@ -5794,7 +5873,7 @@ static int shrink_written(struct bbuf *b, int wrote)
         }
         return done;
     }
-    if (!wrote || b->dirty || b->holder != -1 || b->waiters > 0 || !b->dev) {
+    if (!wrote || b->dirty || b->holder != -1 || b->waiters > 0 || !b->dev || b->readers != 0) {
         cache_unlock(flags);
         return 0;
     }
@@ -5886,7 +5965,7 @@ static uint32_t scan_clean(uint32_t want, uint32_t scan, uint32_t *got, uint32_t
         next = b->lru_next;
         stat_visits++;
         (*seen)++;
-        if (!b->dirty && b->holder == -1 && b->waiters == 0) {
+        if (!b->dirty && b->holder == -1 && b->waiters == 0 && b->readers == 0) {
             buffer_unlink(b, reap);
             (*got)++;
         }
@@ -6093,7 +6172,7 @@ int bcache_drop(block_device_t *dev)
             dropped++;
             set_clean(b);
         }
-        if (b->holder != -1) {
+        if (taken(b)) {
             b->discard = 1;
             continue;
         }
@@ -6115,7 +6194,7 @@ int bcache_drop(block_device_t *dev)
  * for its write. The callers have stopped every use of `dev` before: an
  * unmount, a mount the file system refused (`mount_refused`), a loop
  * device's detach, and a disk whose partition table is set or read again
- * (`disk_set_table`, `disk_scan`). The failed-write mark is cleared under
+ * (`disk_scan`). The failed-write mark is cleared under
  * `cache_spin`, as every change of it is made. */
 int bcache_invalidate(block_device_t *dev)
 {
@@ -6124,7 +6203,7 @@ int bcache_invalidate(block_device_t *dev)
 
     for (b = bufs; b; b = bufs_next(b, &n, &flags)) {
         stat_visits++;
-        if (b->dev == dev && (b->holder != -1 || b->dirty)) {
+        if (b->dev == dev && (b->holder != -1 || b->readers != 0 || b->dirty)) {
             cache_unlock(flags);
             return -EBUSY;
         }
@@ -6134,7 +6213,7 @@ int bcache_invalidate(block_device_t *dev)
         if (b->dev != dev) {
             continue;
         }
-        if (b->holder != -1) {
+        if (taken(b)) {
             b->discard = 1;
         } else if (!b->dirty) {
             make_empty(b);

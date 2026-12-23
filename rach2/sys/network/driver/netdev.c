@@ -13,7 +13,6 @@
  * its first interface.
  */
 
-#include "../../idle_timer.h"
 #include "netdev.h"
 #include "e1000.h"
 #include "rtl8139.h"
@@ -139,7 +138,7 @@ static int loopback_tx(void *dev, const uint8_t *data, uint16_t len)
     return NETDEV_TX_DROPPED;
 }
 
-static const struct netdev_ops loopback_ops = {"loopback", 0, loopback_tx, 0, 0, 0, 0, 0, 0, 0, 0};
+static const struct netdev_ops loopback_ops = {"loopback", 0, loopback_tx, 0, 0, 0, 0, 0, 0};
 
 void netdev_loopback_init(struct netdev *nd, int index)
 {
@@ -571,18 +570,6 @@ int netdev_tx(struct netdev *nd, const uint8_t *data, uint16_t len)
     return NETDEV_TX_DROPPED;
 }
 
-void netdev_poll(void)
-{
-    struct netdev *nd;
-    int i;
-
-    for (i = 0; (nd = netdev_at(i)) != 0 && !nd->loopback; i++) {
-        if (nd->ops->poll) {
-            nd->ops->poll(nd->dev);
-        }
-    }
-}
-
 const char *netdev_name(struct netdev *nd)
 {
     return nd ? nd->ops->name : "none";
@@ -669,6 +656,7 @@ void netdev_carrier_changed(struct netdev *nd)
 {
     if (nd) {
         nd->carrier_kept = 0;
+        nd6_link_changed();
     }
 }
 
@@ -861,6 +849,7 @@ void netdev_withdraw(struct netdev *nd)
 
     strip(nd);
     netdev_unregister(nd);
+    nd6_link_changed();
     net_unlock(flags);
 }
 
@@ -939,24 +928,6 @@ void netdev_ns_gone(const struct netns *ns)
         netdev_addr_free(nd);
     }
     net_unlock(flags);
-}
-
-/** The ticks until the first card with a `poll` needs it. */
-uint32_t netdev_idle_ticks(void)
-{
-    struct netdev *nd;
-    uint32_t wait = TICK_HZ, next;
-    int i;
-
-    for (i = 0; (nd = netdev_at(i)) != 0 && !nd->loopback; i++) {
-        if (nd->ops->poll) {
-            next = nd->ops->poll_wait ? nd->ops->poll_wait(nd->dev) : 1u;
-            if (next < wait) {
-                wait = next;
-            }
-        }
-    }
-    return wait;
 }
 
 /** The `tx` of a card that is away: every frame is dropped. */
@@ -1387,6 +1358,7 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
         port->master = 0;
         was->link_kind->release(was, port);
         klog(KLOG_INFO, "net", "%s: left %s", port->name, was->name);
+        nd6_link_changed();
     }
     if (!master) {
         return 0;
@@ -1398,6 +1370,7 @@ int netdev_set_master(struct netdev *port, struct netdev *master)
         return rc;
     }
     klog(KLOG_INFO, "net", "%s: joined %s", port->name, master->name);
+    nd6_link_changed();
     return 0;
 }
 

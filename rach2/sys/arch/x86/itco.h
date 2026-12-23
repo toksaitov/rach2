@@ -5,7 +5,9 @@
 /** Probe once after board_init and paging, under the big lock. Register
  * /dev/watchdog only when the chipset and its registers answer: halted, or
  * running for the kernel to feed when firmware left it so or the line has
- * `rach2.itco.arm`. */
+ * `rach2.itco.arm`. A timer feeds it then until a program opens the device,
+ * and the feed stops when the kernel's timers or its threads stop running, so
+ * that a kernel stopped by a panic or a hang is reset by the chipset. */
 void itco_init(void);
 
 /** Make the thread watchdogd, which feeds a running timer that no program
@@ -13,15 +15,6 @@ void itco_init(void);
  * platform's other threads, when the first program starts; a no-op when no
  * watchdog was registered or the thread runs. */
 void itco_thread_start(void);
-
-/** Count down to the next feed of a running timer that no program holds,
- * every half timeout, as Linux's watchdog core does before user space takes
- * over, and wake watchdogd to do it; during boot and in the kernel debug
- * shell, where the scheduler runs no thread, feed it here. From the boot
- * processor's tick, with interrupts off. The feed stops when the tick stops
- * or the threads stop running, so that a kernel stopped by a panic or a
- * hang is reset by the chipset. */
-void itco_tick(void);
 
 /** Halt a registered watchdog for an orderly stop, under the big lock. */
 void itco_shutdown(void);
