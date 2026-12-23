@@ -1,10 +1,10 @@
 #!/bin/sh
 #
-# install.sh: install the second part of the fix-up of the release 5abdd7f231 on
-# the LENOVO: the system lzng0ym9 with the kernel 0333df75656b in the place of
-# the first part's, 32cf2zjg with 698c5e7fb443. The new system's paths and the
-# kernel's file KERNEL are on the machine already. It sends step.sh there, whose
-# header has the verbs.
+# install.sh: install the third part of the fix-up of the release 5abdd7f231 on
+# the LENOVO: the system NEW with the kernel NEW_KERNEL in the place of the second
+# part's, OLD with OLD_KERNEL. The values are below, in one place. The new
+# system's paths and the kernel's file KERNEL are on the machine already. It
+# sends step.sh there, whose header has the verbs.
 #
 # Usage: install.sh before KERNEL DAY
 #        install.sh install KERNEL DAY [noncq]
@@ -52,9 +52,9 @@
 # volumes  starts recovery once, runs `e2fsck -fn` there on the data partition
 #          and partition 3, which writes nothing, starts the system again and
 #          runs check.
-# undo     back to 32cf2zjg with 698c5e7fb443 in both slots and its record. It
-#          restarts the machine when the old system does not run yet, and once
-#          more undo then ends it.
+# undo     back to OLD with OLD_KERNEL in both slots and its record. It restarts
+#          the machine when the old system does not run yet, and once more undo
+#          then ends it.
 # restart  the restart alone, for a step that ended before its own since somebody
 #          was signed in, and to leave recovery.
 # last     what the last step said, once it has ended, and which start runs now.
@@ -65,8 +65,7 @@
 # again.
 #
 # What starts next when the power goes, or when a check fails and nothing more
-# is run; "old" is 32cf2zjg with 698c5e7fb443 and "new" lzng0ym9 with
-# 0333df75656b:
+# is run; "old" is OLD with OLD_KERNEL and "new" NEW with NEW_KERNEL:
 #
 #   before    old: nothing of the boot was written.
 #   install   old, until its last write, which arms the trial. After it the
@@ -102,13 +101,28 @@
 # ssh did not reach the machine.
 
 set -eu
-OLD=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
-NEW=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
-PREVIOUS=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
-OLD_KERNEL=698c5e7fb443f987af568cf8ba17c5dc9b52565eec49bc9e64b4ca242e276413
-NEW_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
-COMMIT=26a331fd532ee80feb89411f973f7dcd91ec6100
-NAME=fixup-5abdd7f231-2
+# What a later head of the branch changes: the digest of the kernel's file, the
+# system's path, and the head that both were built from, which goes into the
+# release's record. NEW must be another path than OLD.
+NEW_KERNEL=a89b4f5356beca4a88d3ccce438819ab72c0b6e33d4576de2eea956bafc0ef06
+NEW=/nix/store/md49iy0kz86wi12h71733ajc5r85dnx7-nixos-system-rach2-27.05pre-git
+COMMIT=59faf49c1888fbc5b130832ea570870e878476e0
+# The end of the second install, where this one begins, and the system behind it.
+OLD=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
+OLD_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
+PREVIOUS=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
+NAME=fixup-5abdd7f231-3
+me=install.sh
+# trykernel.sh tries one kernel, whose digest is TRYKERNEL, on the system above
+# once that is installed. NEW is then the same system under another path: built
+# from COMMIT with an empty line more at the end of nix/Readme.md.
+if [ -n "${TRYKERNEL:-}" ]; then
+    PREVIOUS=$OLD OLD=$NEW OLD_KERNEL=$NEW_KERNEL
+    NEW=/nix/store/3lg728f13g8335bj8x27q5lcgm3r0shp-nixos-system-rach2-27.05pre-git
+    NEW_KERNEL=$TRYKERNEL
+    NAME=trykernel-md49iy0k
+    me=trykernel.sh
+fi
 DIR=/data/nixos/$NAME
 # The services that a release waits for, of `lenovo system-units` in
 # tools/flow/machines.
@@ -160,7 +174,7 @@ start()
     id=$(date +%s).$$
     steps=''
     for words; do steps="$steps '$words'"; done
-    on "sh $at/step.sh start $at $id$steps" || fail "that step was not begun, or the connection was lost; see: install.sh last"
+    on "sh $at/step.sh start $at $id$steps" || fail "that step was not begun, or the connection was lost; see: $me last"
     begin=$(date +%s) told='' have=0
     until echo "$told" | grep -q '^step: end: '; do
         if said=$(on "sed -n '$((have + 1)),\$p' $at/said.$id" 2> /dev/null); then
@@ -173,7 +187,7 @@ $said"
                 continue
             fi
         fi
-        [ $(($(date +%s) - begin)) -lt 600 ] || fail "nothing answered in 10 minutes; when it does: install.sh last"
+        [ $(($(date +%s) - begin)) -lt 600 ] || fail "nothing answered in 10 minutes; when it does: $me last"
         sleep 1
     done
     [ "$(echo "$told" | sed -n 's/^step: end: //p')" = 0 ] || fail "that step failed"
@@ -204,7 +218,7 @@ next()
     begin=$(date +%s)
     until now=$(on 'cat /proc/sys/kernel/random/boot_id' 2> /dev/null) && [ -n "$now" ] && [ "$now" != "$1" ]; do
         [ $(($(date +%s) - begin)) -lt 600 ] ||
-            fail "no start answered in 10 minutes; press the reset, wait for the machine, then: install.sh check old"
+            fail "no start answered in 10 minutes; press the reset, wait for the machine, then: $me check old"
         sleep 1
     done
     slot=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=//p"')
@@ -254,9 +268,13 @@ check()
             step "judge $NEW $OLD"
             what=new ;;
         "candidate $OLD ")
+            # After an undo the checks of this boot write the fallback's record,
+            # so they end before it is read.
+            back=$(on 'systemctl start rach2-health > /dev/null 2>&1 || :
+                rach2-generation status | sed -n "s/^fallback: //p"')
             step "judge $OLD $back"
             what=old ;;
-        "fallback "*) fail "partition 3 runs, since the starts before it failed; next: install.sh undo" ;;
+        "fallback "*) fail "partition 3 runs, since the starts before it failed; next: $me undo" ;;
         *) fail "this boot is none of the three: $(echo "$said" | tr '\n' ' ')" ;;
     esac
     # shellcheck disable=SC2310 # a boot before the first install has none
@@ -269,6 +287,31 @@ check()
     done
     [ "$what" = "$1" ] || fail "this start passed, but it is $what and not $1"
     echo "install: passed: $what"
+}
+
+# commit, accept, volumes: as the header says.
+commit()
+{
+    check trial
+    start $DIR "commit $NEW $NEW_KERNEL $OLD_KERNEL $DIR" alone restart
+    echo "install: next: $me check new"
+}
+
+accept()
+{
+    check new
+    start $DIR "accept $NEW $OLD $NEW_KERNEL $COMMIT $NAME"
+    echo "install: accepted; next: $me volumes"
+}
+
+volumes()
+{
+    check new
+    start $DIR recovery alone restart
+    [ "$slot" = recovery ] || fail "the start is not recovery's"
+    echo "install: while this fails, the machine stays in recovery, which wrote nothing, until: $me restart"
+    start $RECOVERY "volumes $(echo "$told" | sed -n 's/^step: volumes: //p')" restart
+    check new
 }
 
 if [ -z "${RACH2_MACHINE_ADDRESS:-}" ] && [ -f ~/.config/rach2/machine ]; then
@@ -290,28 +333,16 @@ case "${1:-} $#" in
         esac
         before "$2" "$3"
         start $DIR "keep $OLD_KERNEL $DIR" "try $NEW $2 $NEW_KERNEL $OLD_KERNEL $less" alone restart
-        echo "install: next: install.sh check trial" ;;
+        echo "install: next: $me check trial" ;;
     "restart 1")
         slot=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=//p"')
         if [ "$slot" = recovery ]; then start $RECOVERY alone restart; else start $DIR alone restart; fi ;;
     "last 1") last ;;
     "check 2")
         case $2 in trial | new | old) check "$2" ;; *) usage ;; esac ;;
-    "commit 1")
-        check trial
-        start $DIR "commit $NEW $NEW_KERNEL $OLD_KERNEL $DIR" alone restart
-        echo "install: next: install.sh check new" ;;
-    "accept 1")
-        check new
-        start $DIR "accept $NEW $OLD $NEW_KERNEL $COMMIT $NAME"
-        echo "install: accepted; next: install.sh volumes" ;;
-    "volumes 1")
-        check new
-        start $DIR recovery alone restart
-        [ "$slot" = recovery ] || fail "the start is not recovery's"
-        echo "install: while this fails, the machine stays in recovery, which wrote nothing, until: install.sh restart"
-        start $RECOVERY "volumes $(echo "$told" | sed -n 's/^step: volumes: //p')" restart
-        check new ;;
+    "commit 1" | "accept 1" | "volumes 1")
+        [ -z "${TRYKERNEL:-}" ] || fail "a trial of a kernel alone is never committed; next: $me restart"
+        "$1" ;;
     "undo 1") start $DIR "undo $OLD $OLD_KERNEL $NEW $DIR" alone restart ;;
     *) usage ;;
 esac

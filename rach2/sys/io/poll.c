@@ -419,6 +419,10 @@ static void poll_sleep(struct poll_deadline *d, const char *wchan)
     current_proc->wakeup_tick = 0;
 }
 
+/* Eight descriptors' two queue pointers and one waiter each occupy 448
+ * bytes on x86-64, 224 on i686. */
+#define POLL_INLINE 8u
+
 /**
  * The scan runs with interrupts on and the thread RUNNING, its woken mark
  * cleared first (`poll_woken_clear`). When the first finds nothing ready
@@ -438,18 +442,26 @@ static void poll_sleep(struct poll_deadline *d, const char *wchan)
  */
 int poll_wait(poll_scan_fn scan, void *ctx, uint32_t n, struct poll_deadline *d, const char *wchan)
 {
+    struct wait_queue *inline_wqs[2u * POLL_INLINE];
+    struct wq_waiter inline_recs[POLL_INLINE];
     struct wait_queue **wqs, **again;
     struct wq_waiter *recs;
     uint32_t m = n ? n : 1;
     int rc, filed = 0, armed = 0;
     uint32_t i;
 
-    wqs = kzalloc(sizeof(*wqs) * 2u * m);
-    recs = kzalloc(sizeof(*recs) * m);
-    if (!wqs || !recs) {
-        kfree(wqs);
-        kfree(recs);
-        return -ENOMEM;
+    if (m <= POLL_INLINE) {
+        wqs = inline_wqs;
+        recs = inline_recs;
+        k_memset(wqs, 0, sizeof(*wqs) * m);
+    } else {
+        wqs = kzalloc(sizeof(*wqs) * 2u * m);
+        recs = kzalloc(sizeof(*recs) * m);
+        if (!wqs || !recs) {
+            kfree(wqs);
+            kfree(recs);
+            return -ENOMEM;
+        }
     }
     again = wqs + m;
     for (;;) {
@@ -499,8 +511,10 @@ int poll_wait(poll_scan_fn scan, void *ctx, uint32_t n, struct poll_deadline *d,
         proc_wait_set(0, 0, 0, 0);
     }
     current_proc->state = PROC_RUNNING;
-    kfree(wqs);
-    kfree(recs);
+    if (m > POLL_INLINE) {
+        kfree(wqs);
+        kfree(recs);
+    }
     return rc;
 }
 

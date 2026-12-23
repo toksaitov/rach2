@@ -75,7 +75,7 @@ No walk ran on a real machine.
 
 ## The fix-up's install
 
-[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842). The file has the values of the second install, below; at 67603ad42 it has those of the first, which this section describes: from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
+[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842). The file has the values of the third install, below; at 957fe30c0 it has those of the second and at 67603ad42 those of the first, which this section describes: from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
 
 ```
 sh install.sh before KERNEL DAY     # KERNEL is the file on the machine, DAY the day the sign-ins were copied
@@ -172,7 +172,7 @@ The kernel is `0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b`
 | `1d0de7a41fe6` | 72c024d67 | the repair of that left a second way to such a loss |
 | `7200f5bfda11` | 1c74d2048 | the removal is written at once again, but a directory renamed to a name just freed could leave two entries of that name |
 
-`install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` to `ra9s49in` and `COMMIT` to 95ec8b117.
+`install.sh` has the values of this install at 957fe30c0, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` to `ra9s49in` and `COMMIT` to 95ec8b117.
 
 A trial of the second system for a long run, before its install, is the first half of the same order: `before`, `install`, `check trial`. A plain restart leads back, and `undo` then puts the slot and the menu as they were; until it has run, `before` and `install` refuse. The step `keep` writes no sector of the boot partition. `try` writes 4 sectors of `boot.cfg`, 1 of `grubenv` and those of the kernel in the candidate slot, and `undo` the same ones back. The fallback slot, `grub.cfg` and partition 3 are not written.
 
@@ -191,6 +191,57 @@ The LENOVO's `grub.cfg` has 6 lines with the word and the guest's 4. `step.sh`'s
 On the LENOVO, as the manager reports, the trial of `lzng0ym9` with `0333df75656b` began at 09:43 (UTC+6) on 2026-12-23 by the same commands, which printed what they print in the guest but for the count of menu lines, and the long memory case passed on it. The install had not begun when this was written.
 
 Not checked here: `nixcheck.sh`'s `apps` and the native cases, since that disk lacks the largest programs; `install.sh` by the shell of macOS with these values, though the first install's walks ran it with bash 3.2; the torn writes and the lost callers of the first install's walks, whose code has not changed; and `commit`, `accept` and `volumes` on the LENOVO. No suite ran.
+
+## The third install
+
+Task 6888 prepared the install that follows the second. It brings the kernel with the faster start of Steam, `SO_PEERPIDFD`, which the desktop's password dialog needs, and wlroots' two repairs of X11 windows that stayed off the screen. It begins at the second install's end, `lzng0ym9` with `0333df75656b`, and is built from 59faf49c1 on `task/6897`, one commit on ae3562d5b of `later/third-final`. That contains the second install's head, 26a331fd5, so that master can go to it by fast-forward.
+
+| | |
+|---|---|
+| System | `/nix/store/md49iy0kz86wi12h71733ajc5r85dnx7-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `a89b4f5356beca4a88d3ccce438819ab72c0b6e33d4576de2eea956bafc0ef06`, which names itself 59faf49c1888 |
+| Kernel, i686, linked alone | `03cd3493bcbdcfe88c1b9a7249510d9ca0e84be62707c9f6f620f79716f7010f` |
+| Store paths that `lzng0ym9` lacks | 25: an export of 28,020,936 bytes, 28,504 KiB and 20,247 inodes on the data partition |
+
+The 25 paths take the place of 25. Compared file by file, with the hashes of the pairs made the same, two pairs differ. In wlroots it is `lib/libwlroots-0.20.so` alone. In the sources under `/etc/nixos/rach2` it is the two new files `nix/desktop/wlroots-first-buffer.patch` and `wlroots-queued-events.patch`, `nix/desktop/default.nix`, `nix/Readme.md` and `mk/host-fixtures.mk`. The other 23, labwc and the remote desktop's server among them, hold what they held and name a path of the 25.
+
+The last commit came once ae3562d5b, with the kernel `a7daa46ab9a1`, had passed all that is below. It shows an Intel processor's lowest and highest rate in `/sys/devices/system/cpu/cpufreq` and changes nothing else in the kernel. The system built from it is the same, and so is its export, byte for byte. A guest states no such rates, so the walks run that commit's code only as far as the test for a guest.
+
+A new kernel does not give the system another path by itself: with an earlier state of the join the system built was `lzng0ym9` again. Such an install cannot be made, since `rach2-generation publish` of the system that runs arms nothing: there would be no candidate to judge and no generation behind it. `install.sh before` ends with status 2 on such values, without a reason but before anything of the boot is written. A sentence in `nix/Readme.md`, which is among the system's sources, says so and gives a kernel alone a system of another path.
+
+`install.sh` has its values in one place. A new kernel changes `NEW_KERNEL` and `COMMIT`, a new program of the system `NEW` and `COMMIT`; the other four are the second install's end. The commands are 957fe30c0's. One of them is repaired: `check old` waits for the checks of its start before it reads the fallback's record, which they write after an `undo` of the kept system. The second install's `check old` reads it as soon as the machine answers, so right after that restart it may refuse a good start with `the fallback is` and the new system's path; run again, it passes.
+
+What is different from the second install:
+
+* The way back is `lzng0ym9` with `0333df75656b`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-3/`.
+* `32cf2zjg` is the fallback until the new system has passed its first start after `commit`, and `lzng0ym9` from then on. Until then `undo` leaves the records as they were, and the second install's `undo` still leads on to `32cf2zjg` with `698c5e7fb443`. Afterwards it does not, even once the third install was undone, since the fallback record is then the third system: the second install's `undo` refuses and writes nothing. `32cf2zjg` then comes back by an install in the other direction, with its values as `NEW`. Its files stay: `before` pins it as the fallback of that moment, and `/data/nixos/fixup-5abdd7f231-2/` has its kernel.
+* The second install took `rach2.noncq` off the lines, so no line changes any more: each `check` says `no word differs`, and `commit` finds every byte of `grub.cfg` as installed and writes none.
+
+In 22 of the second install's 39 power cuts the power goes while the old system runs: the 3 of `try`, the 9 of `undo` before the trial's restart, and the 10 of `undo` after its own. After 20 of them the old system starts again, and they hold for any new kernel. After the first two of `undo` before the trial's restart the trial is still armed and starts, so these two ran again with `a7daa46ab9a1`. The other 17 go while the new kernel runs: 4 of `undo` on the trial, 4 of `commit`, 6 of `undo` on the committed system and 3 of `accept`. No cut depends on the system's value but for the text of its path, whose length is always the same; that is by reading.
+
+In the UEFI guest, on 2026-12-23, with `md49iy0k` and `a7daa46ab9a1` where no other is named, all passed:
+
+* The second install by its own `install.sh` from the first one's end to the end of `volumes`. Its disk is where the third begins.
+* The whole install to the end of `volumes`, both runs of `undo`, and `check old`; `undo` from the trial and from the committed system, and after the latter the second install's `undo`, which refused; the trial start and the way back by a plain restart and by a reset; and the second install's `undo` after a trial that was undone, which led to `32cf2zjg` with `698c5e7fb443`.
+* On a trial: the seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, no failed unit but the one below, the new wlroots and no other in labwc after a login, and the reading ahead. That disk lacks some of the files of Chromium, VS Code and IDEA, so their lists were read in part.
+* The 19 power cuts that the new kernel has a part in. The 20 others, with `555d2638179c` and `f50zhca9`, built from b812b93df, a state of the join. After each the machine started by itself, a second `accept` ended the first, and `undo` led back from the others.
+* The commands that the manager gets for the LENOVO, word for word: the install to the end of `volumes`, and back.
+* With `a89b4f5356be`: the whole install and back, the trial start and the way back by a plain restart and by a reset, and those commands. The cuts did not run again.
+* `check old` the moment that the restart of `undo` answers: the second install's refused the good start and passed when run again, the repaired one passed. Both ran from the end of an install of `91br6i8q`, below.
+* `before` and `install` with the running system as `NEW`, which refused, with an earlier state of the join.
+
+The second install was also prepared with the window repairs, as `91br6i8qhagw0vsqvzr92j6fin02wwlp` from 55e8516b6 with `0333df75656b`, by the second install's `install.sh` with another `NEW` and `COMMIT`. Begun where a trial of `lzng0ym9` had been undone, it passed the checks, the whole install and each way back, without the cuts. It was not installed on the LENOVO. Its programs are the third system's: the two differ in `nix/Readme.md` and `mk/host-fixtures.mk` alone.
+
+On this computer's Linux, `x11-lost-window/check.sh` with the labwc of each system, windows lost of 4:
+
+| | Nothing forced | X socket read 20 ms late | Events left in libxcb's queue | New Xwayland for each client |
+|---|---:|---:|---:|---:|
+| `lzng0ym9` | 0 | 4 | 3 | 3 |
+| `md49iy0k` and `91br6i8q`, the same labwc | 0 | 0 | 0 | 0 |
+
+After 2 of the first 4 rounds of `nixcheck.sh`'s checks one unit was failed, the scope of a session of the login window, as in the second install's trials. systemd makes that scope once the account's manager has started, and `desktop` ended with a restart of the window that did not wait for it. In a guest 5 of 8 such restarts right after the session began left a failed scope, and none of 8 that waited. `desktop` now waits, and four more rounds left no failed unit. On a trial such a unit has `check trial` and `commit` refuse a good start.
+
+Not checked here: the processor's rates, which the LENOVO shows; the power cuts with `a89b4f5356be`; `nixcheck.sh`'s `apps` and the native cases; `install.sh` by the shell of macOS with these values; and anything on the LENOVO. No suite ran.
 
 ## The lock's trial
 

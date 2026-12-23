@@ -97,6 +97,15 @@ undo()
         else
             rm -f "$last"
         fi
+        # systemd makes the scope of the login window's session once the
+        # account's manager has started. A restart of the window before that
+        # leaves a scope with no process, which counts as a failed unit.
+        i=0
+        while systemctl is-active -q desktop-greeter.service && [ "$i" -lt 30 ] &&
+            ! systemctl is-active -q "session-$(loginctl show-seat seat0 -P ActiveSession 2> /dev/null).scope"; do
+            sleep 1
+            i=$((i + 1))
+        done
         systemctl reset-failed desktop-greeter.service 2> /dev/null
         systemctl restart desktop-greeter.service
     fi

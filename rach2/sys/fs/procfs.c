@@ -4769,30 +4769,43 @@ static void procfs_wlan_refused(struct procfs_text *t)
 
 /** Append to `t` the `bkl_hold_entry` lines: the entries that held the big
  * lock longest since boot, as many as `PROCFS_HOLD_ENTRIES`, each with its
- * kind, its number, its holds and their sum in microseconds. */
+ * kind, its number, its holds and their sum in microseconds. Read each
+ * entry once, retaining the longest, in key order when their sums tie. */
 static void procfs_entry_holds(struct procfs_text *t)
 {
-    static unsigned char shown[BKL_ENTRY_KEYS];
-    uint64_t us, best_us;
-    uint32_t holds, best_holds = 0;
-    int n, key, best;
+    struct {
+        uint64_t us;
+        uint32_t holds;
+        int key;
+    } entries[PROCFS_HOLD_ENTRIES];
+    int count = 0, key, pos, i;
 
-    k_memset(shown, 0, sizeof(shown));
-    for (n = 0; n < PROCFS_HOLD_ENTRIES; n++) {
-        best = -1;
-        best_us = 0;
-        for (key = 0; key < BKL_ENTRY_KEYS; key++) {
-            smp_entry_hold(key, &us, &holds);
-            if (!shown[key] && holds != 0 && (best < 0 || us > best_us)) {
-                best = key;
-                best_us = us;
-                best_holds = holds;
-            }
+    for (key = 0; key < BKL_ENTRY_KEYS; key++) {
+        uint64_t us;
+        uint32_t holds;
+
+        smp_entry_hold(key, &us, &holds);
+        if (!holds) {
+            continue;
         }
-        if (best < 0) {
-            break;
+        for (pos = 0; pos < count && entries[pos].us >= us; pos++) {
         }
-        shown[best] = 1;
+        if (pos == PROCFS_HOLD_ENTRIES) {
+            continue;
+        }
+        if (count < PROCFS_HOLD_ENTRIES) {
+            count++;
+        }
+        for (i = count - 1; i > pos; i--) {
+            entries[i] = entries[i - 1];
+        }
+        entries[pos].us = us;
+        entries[pos].holds = holds;
+        entries[pos].key = key;
+    }
+    for (i = 0; i < count; i++) {
+        int best = entries[i].key;
+
         ap_str(t, "\nbkl_hold_entry ");
         if (best < BKL_ENTRY_SYSCALLS) {
             ap_str(t, "syscall ");
@@ -4806,9 +4819,9 @@ static void procfs_entry_holds(struct procfs_text *t)
             ap_str(t, best == BKL_KEY_IDLE ? "take 0" : "take 1");
         }
         ap_ch(t, ' ');
-        ap_u32(t, best_holds);
+        ap_u32(t, entries[i].holds);
         ap_ch(t, ' ');
-        ap_u64(t, best_us);
+        ap_u64(t, entries[i].us);
     }
 }
 
