@@ -400,20 +400,19 @@ static void stream_end(struct socket *sock)
  * What the socket holds of others goes here; the record itself may stay for a
  * connection that finishes its close, or a search that found it (`holds`). Each
  * connection a listener has queued is a socket that is not listening, so that
- * its own end, inside this one, is one level deep. A connection ends beside
- * other packets, since an arrival may end one (`socket_tcp_accept`). A
- * listener, a member of a group and a datagram socket change what packets
- * read, and end with the stack to themselves.
+ * its own end, inside this one, is one level deep. A netlink socket's part
+ * comes before the bracket, since a family it tells of the close may sleep.
  */
 static void socket_end(struct socket *sock)
 {
-    int beside = sock->type == SOCK_STREAM && !sock->listening && sock->ngroups6 == 0;
-    uint32_t flags = beside ? net_enter() : net_lock();
+    uint32_t flags;
 
-    socket_leave_groups6(sock);
     if (sock->family == AF_NETLINK) {
         netlink_close(sock);
-    } else if (sock->family == AF_PACKET) {
+    }
+    flags = net_lock();
+    socket_leave_groups6(sock);
+    if (sock->family == AF_PACKET) {
         packet_unbind(sock);
     } else if (sock->type == SOCK_RAW) {
         raw_unregister(sock);
