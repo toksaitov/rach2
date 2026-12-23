@@ -44,13 +44,7 @@ void ovl_put_real(struct vfs_mount *layer, void *node)
     }
     r.mnt = layer;
     r.node = node;
-    if (layer->type->reads_unlocked) {
-        vfs_ref_put(&r);
-    } else if (!layer->type->ops->put_unless_last(ovl_base(layer), node)) {
-        bkl_enter();
-        vfs_ref_put(&r);
-        bkl_exit();
-    }
+    vfs_ref_put(&r);
 }
 
 /** Look `name` up in the directory `dir` of a layer whose type finds names in
@@ -888,10 +882,11 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 
 static struct vfs_ops ovl_ops;
 
-/* Reads run without the big lock; each change takes the mount's namespace lock
- * and, for the steps that change the layers' names, `fs->tree`. */
-const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,   1, 1, 0, 1,
-                                          0,         0,         VFS_DIRECT_NONE, NULL};
+/* Reads and closes run without the big lock; each change takes the mount's
+ * namespace lock and, for the steps that change the layers' names,
+ * `fs->tree`. */
+const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,    1, 1, 0, 1,
+                                          0,         0,         VFS_DIRECT_NONE, NULL, 1};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {

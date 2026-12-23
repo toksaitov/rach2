@@ -162,8 +162,8 @@ void ovl_layer_leave(struct vfs_mount *layer, int entered);
 int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
               struct vfs_stat *st);
 
-/** Release a hold on a backing node, none for NULL. Takes the big lock where
- * the last hold of a type needs it. */
+/** Release a hold on a backing node, none for NULL. The layers' types take the
+ * big lock themselves where a last hold needs it (`ends_unlocked`). */
 void ovl_put_real(struct vfs_mount *layer, void *node);
 
 /** Return whether this stat describes a native whiteout. */

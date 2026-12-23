@@ -638,11 +638,10 @@ struct vfs_type {
      * the type's own and may run without the big lock on a node already held,
      * whose names compare byte for byte, and whose namespace changes only
      * through the wrappers of vfs.c. Its `getattr` of a held node reads only
-     * the node, so the cached walk may judge a search permission without the
-     * big lock, and it has `put_unless_last`. ext2 and the overlay are such
-     * types. Or a type of tables, sysfs or devtmpfs, whose
-     * `lookup_name` says which names may be kept, and whose nodes never
-     * change. */
+     * the node, so a walk may judge a search permission without the big lock,
+     * and it has `put_unless_last`. ext2 and the overlay are such types. Or a
+     * type of tables, sysfs or devtmpfs, whose `lookup_name` says which names
+     * may be kept, and whose nodes never change. */
     int name_cache;
     /* Nonzero for a type that locks each file on its own (`lock_node`) in
      * place of the mount's namespace lock: a change locks the nodes it
