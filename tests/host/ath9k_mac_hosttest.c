@@ -14,6 +14,7 @@
  * host-deps: rach2/sys/network/driver/ath9k/ampdu.c
  * host-deps: tests/host/ath9k_model.c rach2/sys/lib/kstring.c
  * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/spinlock_host.c
  *
  * The test stands in for the parts it does not link: hw.c's reset gives
  * a channel with no noise floor the quiet noise level, resets the model
@@ -166,6 +167,20 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     (void)vector;
     (void)name;
     msi_handler = handler;
+}
+
+/* The handler was marked to run without the big lock. */
+static int msi_unlocked;
+
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    (void)vector;
+    msi_unlocked = handler == msi_handler && flags == ISR_UNLOCKED;
+}
+
+void isr_vector_sync(int vector)
+{
+    (void)vector;
 }
 
 int pci_msi_enable(const pci_device_t *dev, uint8_t vector)
@@ -770,6 +785,7 @@ static void test_rx(void)
 
     setup(1);
     CHECK(msi_handler != 0 && ah.mac.msi && ah.bus.vector == 0x60 && !INTX_OFF());
+    CHECK(msi_unlocked);
     CHECK(model.rx[0].count == ATH9K_RX_HP_DEPTH && model.rx[1].count == ATH9K_RX_LP_DEPTH);
     CHECK(ath9k_model_peek(&model, AR_DATABUF_SIZE) == ATH9K_RX_BUF_LEN - 48);
     CHECK(!(ath9k_model_peek(&model, AR_DIAG_SW) & (AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT)));

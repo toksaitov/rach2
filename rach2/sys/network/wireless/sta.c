@@ -358,21 +358,12 @@ static void sta_log_leave(struct wlan *wlan, const struct wlan_event *ev)
 static void sta_event(struct wlan *wlan, const struct wlan_event *ev)
 {
     struct wlan_sta *s = sta_of(wlan);
-    struct wlan_counters *c = &wlan->counters;
-    struct wlan_counters was;
 
     if (ev->type == WLAN_EVENT_ASSOCIATE && ev->frame && ev->status == WLAN_STATUS_SUCCESS) {
         s->assoc_at = tick_count();
         s->csa = 0;
         s->ds = 0;
-        was = *c;
-        k_memset(c, 0, sizeof(*c));
-        c->signal = was.signal;
-        c->noise = was.noise;
-        c->quality = was.quality;
-        k_memcpy(c->rescues, was.rescues, sizeof(c->rescues));
-        c->rescue_saved = was.rescue_saved;
-        c->rx_old_far = was.rx_old_far;
+        wlan_data_count_anew(wlan);
         if (!s->control_port) {
             (void)wlan_queue_work(&s->authorize_work, 0);
         }

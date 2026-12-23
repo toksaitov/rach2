@@ -343,7 +343,7 @@ struct hop {
     int done;
 };
 
-static struct sta *stations[MAX_STATIONS];
+static struct sta *stations[MAX_STATIONS]; /* all here is under the station's lock */
 static wait_queue_t hop_wq;
 static uint32_t generation = 1; /* changes when an interface comes or goes */
 static uint64_t next_cookie;    /* scans and transmitted frames */
@@ -488,7 +488,9 @@ static struct genl_family family = {"nl80211",
                                     groups,
                                     sizeof(groups) / sizeof(groups[0]),
                                     0,
-                                    nl_release};
+                                    nl_release,
+                                    wlan_lock,
+                                    wlan_unlock};
 
 /* ---- small helpers ---- */
 
@@ -701,7 +703,8 @@ static void hop_unlink(struct hop *h)
     }
 }
 
-/** Run a carried request on the worker and wake its handler. */
+/** Run a carried request on the worker and wake its handler, which goes on
+ * once the callback has ended and given the station's lock back. */
 static void hop_run(struct wlan_work *work)
 {
     struct hop *h = (struct hop *)work;
@@ -718,15 +721,16 @@ static int hop_done(void *arg)
 }
 
 /**
- * Run fn(sta, arg) on the wireless worker from tick due, 0 for now, and
- * return its result, sleeping until it has run. arg stays the caller's. The
- * handler must not use sta afterwards when the result is -ENODEV:
- * nl80211_detach ends a request that is waiting, or has run while its handler
- * has not yet woken, with -ENODEV and frees the station, and refuses with
- * -ENODEV one made or due to run once it has begun. Any other result leaves
- * sta live until the handler next sleeps. A worker that failed to start is
- * made again first; -ENOMEM when it still cannot be, since no request may
- * wait for a worker that does not exist.
+ * Run fn(sta, arg) on the wireless worker from tick due, 0 for now, and return
+ * its result, sleeping until it has run, without the station's lock, which the
+ * caller holds and the worker needs. arg stays the caller's. The handler must
+ * not use sta afterwards when the result is -ENODEV: nl80211_detach ends a
+ * request that is waiting, or has run while its handler has not yet woken,
+ * with -ENODEV and frees the station, and refuses with -ENODEV one made or due
+ * to run once it has begun. Any other result leaves sta live until the handler
+ * gives the lock up. A worker that failed to start is made again first;
+ * -ENOMEM when it still cannot be, since no request may wait for a worker that
+ * does not exist.
  */
 static int on_worker_at(struct sta *sta, hop_fn fn, void *arg, uint64_t due)
 {
@@ -746,17 +750,15 @@ static int on_worker_at(struct sta *sta, hop_fn fn, void *arg, uint64_t due)
     h.sta = sta;
     h.fn = fn;
     h.arg = arg;
-    h.next = sta->hops;
-    sta->hops = &h;
     rc = wlan_queue_work(&h.work, due);
     if (rc) {
-        hop_unlink(&h);
         return rc;
     }
+    h.next = sta->hops;
+    sta->hops = &h;
+    wlan_unlock();
     (void)wq_wait_event_nointr(&hop_wq, hop_done, &h);
-    /* The queue reads this record as running until the worker is back from
-     * hop_run, and the next hop of this call chain has the same address. */
-    wlan_cancel_work(&h.work);
+    wlan_lock();
     if (h.sta) {
         hop_unlink(&h);
     }
@@ -2971,9 +2973,8 @@ void nl80211_detach(struct wlan *wlan)
         }
     }
     ++generation;
-    /* Set before the first wait, so that a handler that runs during one
-     * links no new hop, perhaps at the address of one ended here, and a hop
-     * already queued runs nothing that could queue conn_work again. */
+    /* A handler that waits for its hop finds it ended once this gives the
+     * station's lock back, and touches nothing of the station. */
     s->detaching = 1;
     while (s->hops) {
         struct hop *h = s->hops;

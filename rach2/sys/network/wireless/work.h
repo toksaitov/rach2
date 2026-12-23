@@ -35,7 +35,7 @@
 #define WLAN_SCAN_COOKIE ((uint64_t)1 << 62)
 
 /** Start the wireless worker's kernel thread, `kwlan`, if it is not running.
- * Process context under the kernel lock; the registry calls it before its
+ * Process context under the station's lock; the registry calls it before its
  * first radio starts. Before the first program has its pid the thread is
  * only marked wanted, so that init takes pid 1, and wlan_work_threads_start
  * makes it. Returns 0 or -ENOMEM. Work queued before the thread exists
@@ -56,8 +56,9 @@ void wlan_work_threads_start(void);
  * due ticks runs in the order it was queued. Since immediate work is due at
  * the tick it was queued, work that queues more at once never holds up a
  * timer already due: that timer runs before any callback queued after it
- * came due. The worker thread calls it with the kernel lock; the host test
- * calls it to stand in for the thread. In the kernel a service point
+ * came due. Each callback runs in a hold of the station's lock of its own.
+ * The worker thread calls it with no lock; the host test calls it to stand in
+ * for the thread. In the kernel a service point
  * (`sched_service_point`) follows each callback, once its end is published
  * and its cancellation waiters woken, since the thread takes the tick's
  * switch only at its sleeps and service points, as Linux's worker calls
@@ -94,7 +95,7 @@ void wlan_bss_destroy(struct wlan_bss_table *table);
  * earlier probe response gave the entry. When the table is full the oldest
  * entry nobody holds makes room.
  *
- * Worker only, kernel lock held. The frame and status are borrowed until
+ * Worker only. The frame and status are borrowed until
  * return. Returns 0, -EINVAL for a frame that is not a well-formed beacon or
  * probe response or whose elements exceed WLAN_MAX_BSS_IES, -ENOSPC when
  * every entry is held, or -ENOMEM.
@@ -123,8 +124,8 @@ void wlan_bss_hold(struct wlan_bss *bss);
 void wlan_bss_put(struct wlan_bss *bss);
 
 /** Remove every entry nobody holds that was last heard more than `max_age`
- * ticks before `now`. Worker or process context under the kernel lock,
- * never in an interrupt; nl80211 calls it before a scan dump. */
+ * ticks before `now`. Under the station's lock; nl80211 calls it before a
+ * scan dump. */
 void wlan_bss_expire(struct wlan_bss_table *table, uint64_t now, uint64_t max_age);
 
 /** Remove every entry nobody holds, as a scan with the flush flag asks. */
@@ -213,8 +214,8 @@ void wlan_scan_attach(struct wlan_scan *scan, struct wlan *wlan, wlan_event_fn e
                       struct wlan_bss_table *table);
 
 /** Cancel the scan's work and forget a running scan, emitting nothing, at
- * unregistration once the radio is stopped. Process context, kernel lock,
- * no net_lock; may sleep. Not from the worker. */
+ * unregistration once the radio is stopped. Process context, the station's
+ * lock, no net_lock; may sleep. Not from the worker. */
 void wlan_scan_detach(struct wlan_scan *scan);
 
 /**
@@ -226,8 +227,8 @@ void wlan_scan_detach(struct wlan_scan *scan);
  * listens on the rest. No SSIDs make a passive scan. The radio's own
  * `scan_start` is tried first; -EOPNOTSUPP from it selects the software scan.
  *
- * The request is copied. Worker or process context under the kernel lock,
- * no net_lock, never in an interrupt. Returns 0, -EBUSY while a scan runs,
+ * The request is copied. Process context under the station's lock,
+ * no net_lock. Returns 0, -EBUSY while a scan runs,
  * or -EINVAL for an SSID longer than 32 bytes, too many SSIDs or frequencies,
  * a frequency outside the band, no channel left to visit, or elements longer
  * than WLAN_MAX_SCAN_IE.
@@ -273,8 +274,8 @@ void wlan_scan_go_home(struct wlan_scan *scan);
 void wlan_scan_retuned(struct wlan_scan *scan);
 
 /** The registry's `wlan_radio_scan_done` calls it for the radio's scan: it
- * records the outcome and queues the completion. IRQ-safe under the kernel
- * lock; a completion with no hardware scan running is ignored. */
+ * records the outcome and queues the completion. IRQ-safe; a completion with
+ * no hardware scan running is ignored. */
 void wlan_scan_hw_done(struct wlan_scan *scan, int aborted);
 
 #endif

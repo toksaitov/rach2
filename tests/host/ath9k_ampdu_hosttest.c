@@ -137,8 +137,8 @@ void ath9k_look_start(struct ath9k *card)
 }
 
 /* The kirq_save regions open, with interrupts off while it is nonzero, and
- * its value at the last push of a BlockAckReq. */
-static unsigned irq_off, bar_irq_off;
+ * whether the card's lock was held at the last push of a BlockAckReq. */
+static unsigned irq_off, bar_locked;
 
 uint32_t kirq_save(void)
 {
@@ -476,7 +476,7 @@ static void model_write(struct ath9k_model *m, uint32_t reg, uint32_t value)
         return;
     f = frame_of(desc_at(value));
     if (f && f[0] == 0x84)
-        bar_irq_off = irq_off;
+        bar_locked = ah.lock.locked;
 }
 
 /** The sequence number of the QoS data frame a descriptor sends. */
@@ -1296,9 +1296,9 @@ static void test_gaps(void)
     CHECK(ah.ampdu.bars == 1 && model.tx[1].count == 2 && chain_of(1, 1, dc, 40) == 1);
     f = frame_of(dc[0]);
     CHECK(f && f[0] == 0x84 && (((unsigned)f[18] | (unsigned)f[19] << 8) >> 4) == s);
-    /* The worker chose and queued it with interrupts off before its queue
-     * took them off again, so that no completion came between. */
-    CHECK(bar_irq_off >= 2 && irq_off == 0);
+    /* The worker chose and queued it in one hold of the card's lock, so that
+     * no completion came between. */
+    CHECK(bar_locked && !ah.lock.locked && irq_off == 0);
     finish_all();
 
     /* After a stop the frames go alone, outside any window. */

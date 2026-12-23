@@ -108,7 +108,8 @@ struct wlan_rx_status {
     int hw_key;         /* hardware key slot, -1 if unavailable */
 };
 
-/* Called on the wireless worker, with the kernel lock and no net_lock.
+/* Called under the station's lock (wireless.h), on the wireless worker but for
+ * start and stop, without net_lock.
  * Operations may sleep. Input pointers borrow caller storage until return.
  * Return 0 or a negative errno unless specified. NULL optional operations
  * mean -EOPNOTSUPP; start, stop, config and tx are mandatory. */
@@ -195,8 +196,10 @@ struct wlan_radio {
 
 /**
  * Queue a received MPDU without FCS, copying frame and status before return.
- * May be called from interrupts under the kernel lock; never sleeps or takes
- * net_lock. Returns 0, -EINVAL, or -ENOBUFS; caller retains both buffers.
+ * May be called from interrupts, and under a spinlock of the driver's, as each
+ * call below that says IRQ-safe; never sleeps or takes net_lock. The driver
+ * lets no call outlast its stop. Returns 0, -EINVAL, or -ENOBUFS; caller
+ * retains both buffers.
  */
 int wlan_radio_rx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
                   const struct wlan_rx_status *status);
@@ -204,10 +207,10 @@ int wlan_radio_rx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
 /** Say whether the receive queue is full, for a radio to leave its next frame
  * in its own buffers and read it on a later tick. A frame a radio has
  * acknowledged is the AP's to forget, so it must not be dropped for want of a
- * slot. Counts a full queue in rx_held; IRQ-safe under the kernel lock. */
+ * slot. Counts a full queue in rx_held; IRQ-safe. */
 int wlan_radio_rx_full(struct wlan_radio *radio);
 
-/** Queue a completion, copying status; IRQ-safe under the kernel lock.
+/** Queue a completion, copying status; IRQ-safe.
  * A completion must not be lost when the RX queue is full: a frame's status
  * has a slot for each frame the radio can hold, and a report of tries alone
  * (WLAN_TX_NO_FRAME) that finds its own queue full is merged into a queued
@@ -219,12 +222,12 @@ void wlan_radio_tx_status(struct wlan_radio *radio, const struct wlan_tx_status 
  * the session is active. Worker. */
 void wlan_radio_ba_stop(struct wlan_radio *radio, unsigned tid);
 
-/** Queue one scan completion (aborted != 0 on cancellation); IRQ-safe under
- * the kernel lock. The worker emits the matching nl80211 scan event. */
+/** Queue one scan completion (aborted != 0 on cancellation); IRQ-safe. The
+ * worker emits the matching nl80211 scan event. */
 void wlan_radio_scan_done(struct wlan_radio *radio, int aborted);
 
-/** Report a hardware rfkill state; IRQ-safe under the kernel lock. The worker
- * stops or restarts the radio, and reports the switch change. */
+/** Report a hardware rfkill state; IRQ-safe. The worker stops or restarts the
+ * radio, and reports the switch change. */
 void wlan_radio_rfkill(struct wlan_radio *radio, int blocked);
 
 #endif

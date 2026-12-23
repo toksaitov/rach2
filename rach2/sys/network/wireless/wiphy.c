@@ -13,24 +13,26 @@
 #include "../../lib/kstring.h"
 #include "../../lib/kstd.h"
 #include "../../mm/kheap.h"
+#include "../../proc/smp.h"
 #include "../../proc/wait_queue.h"
 
+/* Changed under both the big lock and the station's, so that a reader needs
+ * either. */
 static struct wlan *radios[WLAN_MAX_RADIOS];
 static unsigned next_phy;
 static wlan_event_fn event_handler;
-static wait_queue_t request_wq; /* a request ended, or removal may go on */
+static wait_queue_t request_wq; /* a request ended */
 
-/* A request to bring the interface up or take it down, linked on its radio
- * from the call until its caller resumes. The record is on the caller's
- * stack, and the way down carries it to the worker. */
+/* A request to take the interface down, which the worker runs, linked on its
+ * radio from the call until its caller resumes, on whose stack it is. */
 struct wlan_request {
     struct wlan_work work; /* first: wlan_down_run finds the record from it */
     struct wlan_request *next;
-    int done; /* the worker has run the way down */
-    int gone; /* removal ran meanwhile: the radio is freed or going */
+    int done; /* the way down has run */
+    int gone; /* removal ran it: the radio is freed or going */
 };
 
-/** Install the server's event consumer under the kernel lock. */
+/** Install the server's event consumer; the station's lock is held. */
 void wlan_set_event_handler(wlan_event_fn handler)
 {
     event_handler = handler;
@@ -50,7 +52,7 @@ void wlan_radio_scan_done(struct wlan_radio *radio, int aborted)
         wlan_scan_hw_done(&radio->wlan->scan, aborted);
 }
 
-/** Return the nth registered station under the kernel lock. */
+/** Return the nth registered station under the big lock or the station's. */
 struct wlan *wlan_at(unsigned n)
 {
     unsigned i;
@@ -61,7 +63,7 @@ struct wlan *wlan_at(unsigned n)
     return 0;
 }
 
-/** Find a radio by its stable phy number under the kernel lock. */
+/** Find a radio by its stable phy number, as wlan_at. */
 struct wlan *wlan_by_index(unsigned index)
 {
     unsigned i;
@@ -72,7 +74,7 @@ struct wlan *wlan_by_index(unsigned index)
     return 0;
 }
 
-/** Find the station whose Ethernet interface is nd. */
+/** Find the station whose Ethernet interface is nd, as wlan_at. */
 struct wlan *wlan_from_netdev(const struct netdev *nd)
 {
     unsigned i;
@@ -83,8 +85,10 @@ struct wlan *wlan_from_netdev(const struct netdev *nd)
     return 0;
 }
 
-/** Enqueue through the data worker, without sleeping: the caller is in a
- * bracket. */
+/** Enqueue through the data worker without sleeping: the caller is in a
+ * bracket. What it reads of the station the worker may change meanwhile: a
+ * frame that passes the port as it closes is judged again before it is sent
+ * (data_send_tx). */
 static int wireless_tx(void *dev, const uint8_t *data, uint16_t len)
 {
     struct wlan *wlan = dev;
@@ -113,15 +117,16 @@ static int wireless_link(void *dev, struct netdev_link *out)
 /** Stop at shutdown, which runs in process context without net_lock. */
 static void wireless_stop(void *dev)
 {
+    wlan_lock();
     wlan_stop(dev);
+    wlan_unlock();
 }
 
-/** On the worker, end a scan, deauthenticate, sending the frame, and stop the
- * radio; then let go of the radio and wake the caller and removal. */
-static void wlan_down_run(struct wlan_work *work)
+/** Run the way down in `req`: end a scan, deauthenticate, sending the frame,
+ * and stop the radio; then wake the caller. */
+static void wlan_down(struct wlan_request *req)
 {
-    struct wlan_request *req = (struct wlan_request *)work;
-    struct wlan *wlan = work->wlan;
+    struct wlan *wlan = req->work.wlan;
 
     if (wlan_scan_running(&wlan->scan)) {
         (void)wlan_scan_abort(&wlan->scan);
@@ -129,9 +134,14 @@ static void wlan_down_run(struct wlan_work *work)
     }
     wlan_sta_leave(wlan, 1);
     wlan_stop(wlan);
-    --wlan->busy;
     req->done = 1;
     wq_wake_all(&request_wq);
+}
+
+/** The way down on the worker. */
+static void wlan_down_run(struct wlan_work *work)
+{
+    wlan_down((struct wlan_request *)work);
 }
 
 /** Whether the way down in request arg has run. */
@@ -140,13 +150,7 @@ static int wlan_down_done(void *arg)
     return ((const struct wlan_request *)arg)->done;
 }
 
-/** Whether no request holds the radio arg. */
-static int wlan_idle(void *arg)
-{
-    return ((const struct wlan *)arg)->busy == 0;
-}
-
-/** Take request req off its radio's list; kernel lock held. */
+/** Take request req off its radio's list; the station's lock is held. */
 static void wlan_request_unlink(struct wlan *wlan, struct wlan_request *req)
 {
     struct wlan_request **link;
@@ -158,67 +162,92 @@ static void wlan_request_unlink(struct wlan *wlan, struct wlan_request *req)
         }
 }
 
+/** Whether `wlan` is still the station of the interface `index`, for a call
+ * that slept with nothing that keeps it; the station's lock is held. */
+static int wlan_kept(const struct wlan *wlan, int index)
+{
+    unsigned i;
+
+    for (i = 0; i < WLAN_MAX_RADIOS; ++i)
+        if (radios[i] == wlan)
+            return !wlan->removing && wlan->netdev.index == index;
+    return 0;
+}
+
+/** The way up: start the radio, unless the switch blocks it, also when the
+ * block comes while the driver's start sleeps. */
+static int wlan_up(struct wlan *wlan)
+{
+    int rc;
+
+    if (wlan->soft_blocked || wlan->hw_blocked)
+        return -ERFKILL;
+    if (wlan_work_start() != 0)
+        return -ENOMEM;
+    rc = wlan_start(wlan);
+    if (rc == -ERFKILL)
+        rc = 0;
+    if (rc == 0 && (wlan->soft_blocked || wlan->hw_blocked)) {
+        wlan_stop(wlan);
+        rc = -ERFKILL;
+    }
+    return rc;
+}
+
+/** The way down on the worker, waited for without the station's lock, or,
+ * with no worker or a block applied, the radio's stop alone, here. */
+static int wlan_ask_down(struct wlan *wlan)
+{
+    struct wlan_request req;
+
+    k_memset(&req, 0, sizeof(req));
+    req.work.wlan = wlan;
+    req.work.run = wlan_down_run;
+    if (wlan->blocked || wlan_work_start() != 0 || wlan_queue_work(&req.work, 0) != 0) {
+        wlan_stop(wlan);
+        return 0;
+    }
+    req.next = wlan->requests;
+    wlan->requests = &req;
+    wlan_unlock();
+    (void)wq_wait_event_nointr(&request_wq, wlan_down_done, &req);
+    wlan_lock();
+    if (req.gone)
+        return -ENODEV;
+    wlan_request_unlink(wlan, &req);
+    return 0;
+}
+
 /**
  * Start the radio as its interface comes up, and leave the network and stop
  * it as the interface goes down, as cfg80211 does on dev_open and dev_close.
- * The switch's blocks refuse the way up with -ERFKILL, as Linux's do, also
- * when one is set while the driver's start sleeps. A release whose block the
- * worker has not yet cleared lets the interface up, and the worker starts
- * the radio as it clears the block, so that an up which follows the
- * release's CHANGE event at once is not lost. A worker that failed to start
- * is made again first: without one the interface stays down with -ENOMEM.
- * The way down stops the radio itself, instead of waiting, when there is no
- * worker or the block is applied: the block has left the network already,
- * and its worker closes the interface through here. Process context without
- * net_lock; the driver's start may sleep, and the way down may wait for the
- * worker. Returns 0, -ENOMEM, -ERFKILL, the driver's error from its start,
- * or -ENODEV when the radio was removed meanwhile, in which case nothing of
- * it may be touched: removal waits for the worker to run the way down and
- * for the driver's start or stop to return, but not for the caller.
+ * The switch's blocks refuse the way up with -ERFKILL, as Linux's do. A
+ * release whose block the worker has not yet cleared lets the interface up,
+ * and the worker starts the radio as it clears the block, so that an up
+ * which follows the release's CHANGE event at once is not lost. A worker that
+ * failed to start is made again first: without one the interface stays down
+ * with -ENOMEM. The way down stops the radio itself, instead of waiting, when
+ * there is no worker or the block is applied: the block has left the network
+ * already, and its worker closes the interface through here.
+ *
+ * Process context without net_lock, with the big lock, which every sleep
+ * gives up; takes the station's lock. Returns 0, -ENOMEM, -ERFKILL, the
+ * driver's error from its start, or -ENODEV when the radio was removed while
+ * this slept, in which case nothing of it may be touched.
  */
 static int wireless_set_up(void *dev, int up)
 {
     struct wlan *wlan = dev;
-    struct wlan_request req;
-    int rc = 0, worker;
+    int index = wlan->netdev.index, rc;
 
     if (wlan->removing)
         return 0;
-    if (up && (wlan->soft_blocked || wlan->hw_blocked))
-        return -ERFKILL;
-    worker = wlan_work_start() == 0;
-    if (up && !worker)
-        return -ENOMEM;
-    k_memset(&req, 0, sizeof(req));
-    req.work.wlan = wlan;
-    req.work.run = wlan_down_run;
-    req.next = wlan->requests;
-    wlan->requests = &req;
-    ++wlan->busy;
-    if (up) {
-        rc = wlan_start(wlan);
-        if (rc == -ERFKILL)
-            rc = 0;
-        if (rc == 0 && !req.gone && (wlan->soft_blocked || wlan->hw_blocked)) {
-            wlan_stop(wlan);
-            rc = -ERFKILL;
-        }
-    } else if (worker && !wlan->blocked && wlan_queue_work(&req.work, 0) == 0) {
-        (void)wq_wait_event_nointr(&request_wq, wlan_down_done, &req);
-        if (req.gone)
-            return -ENODEV;
-        wlan_request_unlink(wlan, &req);
-        return 0;
-    } else {
-        wlan_stop(wlan);
-    }
-    /* Held until here, since the driver's stop may sleep too. */
-    --wlan->busy;
-    if (req.gone) {
-        wq_wake_all(&request_wq);
-        return -ENODEV;
-    }
-    wlan_request_unlink(wlan, &req);
+    wlan_lock();
+    if (!wlan_kept(wlan, index))
+        rc = -ENODEV;
+    else
+        rc = up ? wlan_up(wlan) : wlan_ask_down(wlan);
+    wlan_unlock();
     return rc;
 }
 
@@ -228,6 +257,22 @@ static const struct netdev_ops wireless_ops = {
 int wlan_netdev_is(const struct netdev *nd)
 {
     return nd && nd->ops == &wireless_ops;
+}
+
+/** Close the interface of a blocked station from the worker, without the
+ * station's lock, which `wireless_set_up` takes in it, and with the big lock,
+ * which the interfaces' configuration needs. The station stays: removal waits
+ * for the record that runs this (`wlan_cancel_work`). */
+static int wlan_close(struct wlan *wlan)
+{
+    int rc;
+
+    wlan_unlock();
+    bkl_enter();
+    rc = netconf_set_up(&wlan->netdev, 0);
+    bkl_exit();
+    wlan_lock();
+    return rc;
 }
 
 /**
@@ -267,7 +312,7 @@ static void wlan_rfkill_apply(struct wlan_work *work)
                     wlan->resume = 1;
                 continue;
             }
-            if (netconf_set_up(&wlan->netdev, 0) != 0)
+            if (wlan_close(wlan) != 0)
                 return;
         } else if (!want && wlan->blocked) {
             resume = wlan->resume;
@@ -283,7 +328,7 @@ static void wlan_rfkill_apply(struct wlan_work *work)
 
 /** Queue the block's application: the first record, or the second when the
  * first is pending or running, so that a change the running one has passed
- * is not lost. IRQ-safe under the kernel lock. */
+ * is not lost: the queue's lock orders it after the change. IRQ-safe. */
 static void wlan_rfkill_queue(struct wlan *wlan)
 {
     if (wlan_queue_work(&wlan->rfkill_work[0], 0) == -EBUSY)
@@ -291,7 +336,7 @@ static void wlan_rfkill_queue(struct wlan *wlan)
 }
 
 /** The switch's soft block, from /dev/rfkill or sysfs; the worker applies
- * it. Process context under the kernel lock. */
+ * it. Process context under the big lock, which orders two of them. */
 static int wlan_rfkill_set_block(void *data, int blocked)
 {
     struct wlan *wlan = data;
@@ -368,8 +413,8 @@ static int radio_valid(const struct wlan_radio *radio)
     return radio_name_valid(radio->name) && band_valid(&radio->band);
 }
 
-/** Validate and register a borrowed radio, leaving it down on success. */
-int wlan_register_radio(struct wlan_radio *radio, struct wlan **out)
+/** `wlan_register_radio` under the station's lock. */
+static int radio_add(struct wlan_radio *radio, struct wlan **out)
 {
     struct wlan *wlan;
     unsigned i, slot;
@@ -448,6 +493,17 @@ int wlan_register_radio(struct wlan_radio *radio, struct wlan **out)
     return 0;
 }
 
+/** Validate and register a borrowed radio, leaving it down on success. */
+int wlan_register_radio(struct wlan_radio *radio, struct wlan **out)
+{
+    int rc;
+
+    wlan_lock();
+    rc = radio_add(radio, out);
+    wlan_unlock();
+    return rc;
+}
+
 /** Start an unblocked radio in process context without net_lock. */
 int wlan_start(struct wlan *wlan)
 {
@@ -509,25 +565,36 @@ void wlan_stop(struct wlan *wlan)
     netdev_carrier_changed(&wlan->netdev);
 }
 
-/** Stop and drain a radio, withdraw its interface and free station storage.
- * The interface's requests in flight are marked gone first, and removal
- * waits until the worker has run each way down and each driver start or
- * stop has returned, so that nothing still running holds the radio it frees. */
+/**
+ * Stop and drain a radio, withdraw its interface and free station storage.
+ * The ways down not yet run are run here, and their callers, once they have
+ * the station's lock again, touch nothing of the radio. The switch's records
+ * are cancelled without that lock, since the one that runs may wait for it
+ * (`wlan_close`); with it no other callback runs, so the rest of the station
+ * goes in one hold. The interface is withdrawn between holds, because its
+ * routes and neighbours need no station.
+ */
 void wlan_unregister_radio(struct wlan *wlan)
 {
-    unsigned i;
     struct wlan_request *req;
+    unsigned i;
 
     if (!wlan || wlan->removing)
         return;
+    wlan_lock();
     wlan->removing = 1;
-    for (req = wlan->requests; req; req = req->next)
+    for (req = wlan->requests; req; req = req->next) {
         req->gone = 1;
+        wlan_cancel_work(&req->work);
+        if (!req->done)
+            wlan_down(req);
+    }
     wlan->requests = 0;
-    (void)wq_wait_event_nointr(&request_wq, wlan_idle, wlan);
+    wlan_unlock();
     rfkill_unregister(wlan->rfkill);
     wlan_cancel_work(&wlan->rfkill_work[0]);
     wlan_cancel_work(&wlan->rfkill_work[1]);
+    wlan_lock();
     wlan_sta_detach(wlan);
     if (wlan->scan.state == WLAN_SCAN_HARDWARE && wlan->radio->ops->scan_cancel)
         wlan->radio->ops->scan_cancel(wlan->radio);
@@ -536,16 +603,20 @@ void wlan_unregister_radio(struct wlan *wlan)
     if (wlan->quiesce)
         wlan->quiesce(wlan);
     wlan_data_detach(wlan);
+    wlan_unlock();
     netdev_withdraw(&wlan->netdev);
+    wlan_lock();
     for (i = 0; i < WLAN_MAX_RADIOS; ++i)
         if (radios[i] == wlan)
             radios[i] = 0;
     wlan->radio->wlan = 0;
     wlan_bss_destroy(&wlan->bss_table);
+    wlan_unlock();
     kfree(wlan);
 }
 
-/** Copy the counters under the kernel lock without retaining pointers. */
+/** Copy the counters, some of which may move meanwhile, without retaining
+ * pointers. */
 void wlan_get_counters(const struct wlan *wlan, struct wlan_counters *out)
 {
     if (wlan && out)

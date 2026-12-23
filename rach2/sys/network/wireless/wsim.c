@@ -7,6 +7,7 @@
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/kheap.h"
 #include "../../mm/usercopy.h"
 #include "../../proc/wait_queue.h"
@@ -28,13 +29,17 @@ struct wsim_pending {
     uint8_t no_ack; /* no acknowledgement asked: NO_ACK or group addressed */
 };
 
-/* One radio. All of it is under the kernel lock. */
+/* One radio. The first fields do not change once it is registered; the rest
+ * is shared by the station's worker, which tunes it and sends, and the medium's
+ * calls, under `lock`, a spinlock taken before those of the station's queues
+ * (radio.h). `wsim_radios` and who may take a radio are under the big lock. */
 struct wsim {
     struct wlan_radio radio;
     struct wlan *wlan; /* the registry's record, from registration */
     unsigned index;    /* N of wsimN */
     unsigned boot;     /* made by rach2.wsim; stays when its medium closes */
-    unsigned held;     /* a descriptor of /dev/wsim carries it */
+    struct spinlock lock;
+    unsigned held; /* a descriptor of /dev/wsim carries it */
     unsigned started;
     uint16_t frequency;         /* MHz, 0 before the first configuration */
     unsigned filters;           /* WLAN_FILTER_* */
@@ -146,7 +151,8 @@ static unsigned wsim_record_rate(const struct wsim *w, const struct wlan_tx_rate
     return w->radio.band.rates[r->index];
 }
 
-/** Take the oldest queued record off the queue; its length in *len. */
+/** Take the oldest queued record off the queue; its length in *len. The
+ * radio's lock is held, as for each call below up to its operations. */
 static uint8_t *wsim_dequeue(struct wsim *w, unsigned *len)
 {
     uint8_t *record = w->queue[w->head];
@@ -237,9 +243,11 @@ static void wsim_fail_all(struct wsim *w)
 static int wsim_start(struct wlan_radio *radio)
 {
     struct wsim *w = (struct wsim *)radio->priv;
+    uint32_t irq = spin_lock_irqsave(&w->lock);
 
     w->started = 1;
     w->start_tick = tick_count();
+    spin_unlock_irqrestore(&w->lock, irq);
     return 0;
 }
 
@@ -247,9 +255,11 @@ static int wsim_start(struct wlan_radio *radio)
 static void wsim_stop(struct wlan_radio *radio)
 {
     struct wsim *w = (struct wsim *)radio->priv;
+    uint32_t irq = spin_lock_irqsave(&w->lock);
 
     w->started = 0;
     wsim_fail_all(w);
+    spin_unlock_irqrestore(&w->lock, irq);
 }
 
 /** Tune to a channel of the band and keep the filters. */
@@ -258,17 +268,22 @@ static int wsim_config(struct wlan_radio *radio, const struct wlan_channel *chan
 {
     struct wsim *w = (struct wsim *)radio->priv;
     const struct wlan_channel *c = wsim_channel(w, channel->frequency);
+    uint32_t irq;
 
     if (!c || (c->flags & WLAN_CHANNEL_DISABLED)) {
         return -EINVAL;
     }
+    irq = spin_lock_irqsave(&w->lock);
     w->frequency = c->frequency;
     w->filters = filters;
+    spin_unlock_irqrestore(&w->lock, irq);
     return 0;
 }
 
 /**
- * Queue a frame for the medium as a record of the relay format.
+ * Queue a frame for the medium as a record of the relay format, in `record`,
+ * zeroed room for one of the frame's length, which the queue keeps on success,
+ * or NULL when memory is out. The radio's lock is held.
  *
  * The record's cookie is wsim's own, so that a status names a frame of this
  * radio whatever cookies the station uses; the station's comes back in the
@@ -278,13 +293,11 @@ static int wsim_config(struct wlan_radio *radio, const struct wlan_channel *chan
  * cannot send, -ENOBUFS when the queue or the pending table is full, or
  * -ENOMEM.
  */
-static int wsim_tx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
-                   const struct wlan_tx_info *info)
+static int wsim_send(struct wsim *w, uint8_t *record, const uint8_t *frame, unsigned len,
+                     const struct wlan_tx_info *info)
 {
-    struct wsim *w = (struct wsim *)radio->priv;
     struct wsim_pending *p = 0;
     unsigned flags, rate, frequency, i, tail;
-    uint8_t *record;
 
     if (!w->started) {
         return -ENETDOWN;
@@ -311,7 +324,6 @@ static int wsim_tx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
     if (!p || w->count == WSIM_QUEUE) {
         return -ENOBUFS;
     }
-    record = (uint8_t *)kzalloc(WLAN_RELAY_HEADER_LEN + len);
     if (!record) {
         return -ENOMEM;
     }
@@ -348,12 +360,35 @@ static int wsim_tx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
     return 0;
 }
 
+/** Send a frame by `wsim_send`, its record allocated before the lock. */
+static int wsim_tx(struct wlan_radio *radio, const uint8_t *frame, unsigned len,
+                   const struct wlan_tx_info *info)
+{
+    struct wsim *w = (struct wsim *)radio->priv;
+    uint8_t *record = 0;
+    uint32_t irq;
+    int rc;
+
+    if (len <= IEEE80211_MAX_FRAME_LEN) {
+        record = (uint8_t *)kzalloc(WLAN_RELAY_HEADER_LEN + len);
+    }
+    irq = spin_lock_irqsave(&w->lock);
+    rc = wsim_send(w, record, frame, len, info);
+    spin_unlock_irqrestore(&w->lock, irq);
+    if (rc != 0) {
+        kfree(record);
+    }
+    return rc;
+}
+
 /** The TSF, microseconds since the radio started. */
 static int wsim_get_tsf(struct wlan_radio *radio, uint64_t *tsf)
 {
     struct wsim *w = (struct wsim *)radio->priv;
+    uint32_t irq = spin_lock_irqsave(&w->lock);
 
     *tsf = (tick_count() - w->start_tick) * TICK_US;
+    spin_unlock_irqrestore(&w->lock, irq);
     return 0;
 }
 
@@ -381,6 +416,7 @@ static int wsim_make(unsigned index, unsigned boot, struct wsim **out)
     w->index = index;
     w->boot = boot;
     w->held = 1; /* until a boot radio is registered */
+    spin_lock_init(&w->lock, "wsim");
     wait_queue_init(&w->wq);
     w->radio.ops = &wsim_ops;
     w->radio.priv = w;
@@ -450,6 +486,19 @@ int wsim_attach(const struct wsim_station *station)
 
 /* ---- /dev/wsim ---- */
 
+/** Say whether a descriptor carries the radio, which `wsim_send` asks; one
+ * that no longer does leaves its frames failed. */
+static void wsim_hold(struct wsim *w, unsigned held)
+{
+    uint32_t irq = spin_lock_irqsave(&w->lock);
+
+    if (!held) {
+        wsim_fail_all(w);
+    }
+    w->held = held;
+    spin_unlock_irqrestore(&w->lock, irq);
+}
+
 int32_t wsim_open(fd_entry_t *e)
 {
     struct wsim *w = 0;
@@ -462,7 +511,7 @@ int32_t wsim_open(fd_entry_t *e)
     for (i = 0; i < WSIM_MAX_RADIOS && !w; i++) {
         if (wsim_radios[i] && wsim_radios[i]->boot && !wsim_radios[i]->held) {
             w = wsim_radios[i];
-            w->held = 1;
+            wsim_hold(w, 1);
         } else if (!wsim_radios[i] && unused < 0) {
             unused = (int)i;
         }
@@ -492,20 +541,26 @@ int32_t wsim_read(fd_entry_t *e, char __user *buf, uint32_t count)
     struct wsim_pending *p;
     uint8_t *record;
     unsigned len;
+    uint32_t irq;
 
     for (;;) {
-        if (w->count > 0) {
-            if (count < w->queue_len[w->head]) {
-                return -EINVAL;
-            }
-            /* Off the queue before the copy, which may sleep while a stop
-             * empties the queue. */
-            record = wsim_dequeue(w, &len);
+        irq = spin_lock_irqsave(&w->lock);
+        if (w->count > 0 && count < w->queue_len[w->head]) {
+            spin_unlock_irqrestore(&w->lock, irq);
+            return -EINVAL;
+        }
+        /* Off the queue before the copy, which may sleep while a stop
+         * empties the queue. */
+        record = w->count > 0 ? wsim_dequeue(w, &len) : 0;
+        spin_unlock_irqrestore(&w->lock, irq);
+        if (record) {
             if (copy_to_user(buf, record, len) != 0) {
+                irq = spin_lock_irqsave(&w->lock);
                 p = wsim_pending_of(w, wsim_get64(record + WLAN_RELAY_OFF_COOKIE));
                 if (p) {
                     wsim_complete(w, p, WLAN_RELAY_F_FAILED, 0, 0);
                 }
+                spin_unlock_irqrestore(&w->lock, irq);
                 kfree(record);
                 return -EFAULT;
             }
@@ -653,6 +708,7 @@ int32_t wsim_write(fd_entry_t *e, const char __user *buf, uint32_t count)
     struct wsim *w = (struct wsim *)e->priv;
     struct wlan_rx_status status;
     uint8_t *r;
+    uint32_t irq;
     int32_t rc;
     int type;
 
@@ -668,6 +724,7 @@ int32_t wsim_write(fd_entry_t *e, const char __user *buf, uint32_t count)
         return -EFAULT;
     }
     type = wsim_check_header(w, r, count);
+    irq = spin_lock_irqsave(&w->lock);
     if (type == WLAN_RELAY_TX_STATUS) {
         rc = wsim_take_status(w, r);
     } else if (type < 0 || wsim_rx_status(w, r, &status) != 0) {
@@ -683,6 +740,7 @@ int32_t wsim_write(fd_entry_t *e, const char __user *buf, uint32_t count)
                  ? (int32_t)count
                  : 0;
     }
+    spin_unlock_irqrestore(&w->lock, irq);
     kfree(r);
     return rc;
 }
@@ -699,16 +757,19 @@ int32_t wsim_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg)
 {
     struct wsim *w = (struct wsim *)e->priv;
     struct wsim_info info;
+    uint32_t irq;
 
     if (request != WSIM_IOC_INFO) {
         return -ENOTTY;
     }
     k_memset(&info, 0, sizeof(info));
     info.radio = (uint16_t)w->index;
-    info.frequency = w->frequency;
     k_memcpy(info.mac, w->radio.mac, 6);
+    irq = spin_lock_irqsave(&w->lock);
+    info.frequency = w->frequency;
     info.started = (uint8_t)w->started;
     info.filters = (uint8_t)w->filters;
+    spin_unlock_irqrestore(&w->lock, irq);
     return copy_to_user((void __user *)arg, &info, sizeof(info)) != 0 ? -EFAULT : 0;
 }
 
@@ -720,12 +781,10 @@ void wsim_close(fd_entry_t *e)
         return;
     }
     e->priv = 0;
-    wsim_fail_all(w);
+    wsim_hold(w, 0);
     if (w->boot) {
-        w->held = 0;
         return;
     }
-    /* Unregistering stops the radio, which fails what was sent since. */
     wsim_station->unregister_radio(w->wlan);
     wsim_radios[w->index] = 0;
     kfree(w);

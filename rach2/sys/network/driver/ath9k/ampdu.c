@@ -15,7 +15,6 @@
 #include "ath9k.h"
 #include "../../../cmdline.h"
 #include "../../../lib/kerrno.h"
-#include "../../../lib/kirq.h"
 #include "../../../lib/kstring.h"
 
 #define SN_MASK 0xfff
@@ -486,11 +485,11 @@ static void stop_run(struct wlan_work *w)
 {
     struct ath9k *ah =
         (struct ath9k *)(void *)((char *)w - offsetof(struct ath9k, ampdu.stop_work));
-    uint32_t flags = kirq_save();
+    uint32_t flags = spin_lock_irqsave(&ah->lock);
     unsigned ending = ah->ampdu.ending, i;
 
     ah->ampdu.ending = 0;
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&ah->lock, flags);
     for (i = 0; i < 8; i++)
         if ((ending >> i) & 1)
             wlan_radio_ba_stop(&ah->radio, i);
@@ -505,9 +504,8 @@ static void stop_run(struct wlan_work *w)
  * its cookie names the session. It stays owed until its status: one that
  * finds no room is tried again, and one that failed waits for an
  * acknowledged frame, as mac80211's bar_pending does, since the recipient
- * has heard nothing else meanwhile. Each is chosen and queued with
- * interrupts off, as the windows are moved. A session ath9k_ampdu_bar_done
- * ended goes to the worker from here, which any completion reaches.
+ * has heard nothing else meanwhile. A session ath9k_ampdu_bar_done ended
+ * goes to the worker from here, which any completion reaches.
  */
 void ath9k_ampdu_bar(struct ath9k *ah)
 {
@@ -516,21 +514,16 @@ void ath9k_ampdu_bar(struct ath9k *ah)
     uint8_t f[BAR_LEN];
     struct wlan_tx_info info;
     unsigned i, ctl;
-    uint32_t flags;
 
+    lockdep_assert_held(&ah->lock);
     if (ah->tx.hold)
         return;
     for (i = 0; i < 8; i++) {
         struct ath9k_tid *t = &ah->ampdu.tid[i];
 
-        /* A completion between the check and the queueing could owe a
-         * later BlockAckReq that this one would wipe out. */
-        flags = kirq_save();
         if (!t->active || !t->bar_owed || t->bar_sent || t->bar_hold ||
-            sn_less(t->seq_start, t->bar_seq)) {
-            kirq_restore(flags);
+            sn_less(t->seq_start, t->bar_seq))
             continue;
-        }
         k_memset(f, 0, sizeof(f));
         f[0] = (uint8_t)(IEEE80211_FTYPE_CTL | IEEE80211_STYPE_BACK_REQ);
         k_memcpy(f + 4, ah->ampdu.peer, 6);
@@ -552,7 +545,6 @@ void ath9k_ampdu_bar(struct ath9k *ah)
             t->bar_sent = 1;
             ah->ampdu.bars++;
         }
-        kirq_restore(flags);
     }
     if (ah->ampdu.ending) {
         ah->ampdu.stop_work.wlan = ah->radio.wlan;
@@ -607,20 +599,20 @@ void ath9k_ampdu_sta(struct ath9k *ah, const struct wlan_bss *bss)
     while (bss && at + 2 <= bss->ies_len && at + 2 + bss->ies[at + 1] <= bss->ies_len) {
         if (bss->ies[at] == WLAN_EID_HT_CAPABILITY && bss->ies[at + 1] >= 3) {
             params = bss->ies[at + 4];
-            flags = kirq_save();
+            flags = spin_lock_irqsave(&ah->lock);
             ah->ampdu.max_len = (uint16_t)((1u << (13 + (params & 3))) - 1);
             ah->ampdu.density = (uint8_t)density_us(params >> 2);
             ah->mac.ht = 1;
-            kirq_restore(flags);
+            spin_unlock_irqrestore(&ah->lock, flags);
             return;
         }
         at += 2 + bss->ies[at + 1];
     }
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&ah->lock);
     ah->ampdu.max_len = CAUTIOUS_LEN;
     ah->ampdu.density = CAUTIOUS_DENSITY;
     ah->mac.ht = 0;
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&ah->lock, flags);
 }
 
 /**
@@ -644,15 +636,15 @@ int ath9k_ampdu_action(struct ath9k *ah, enum wlan_ampdu_action action, const ui
     if (tid >= 8)
         return -EINVAL;
     t = &ah->ampdu.tid[tid];
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&ah->lock);
     if (action == WLAN_AMPDU_TX_STOP) {
         t->active = 0;
         bar_clear(t);
-        kirq_restore(flags);
+        spin_unlock_irqrestore(&ah->lock, flags);
         return 0;
     }
     if ((ah->options & ATH9K_OPT_NO_AMPDU) || !peer || window == 0) {
-        kirq_restore(flags);
+        spin_unlock_irqrestore(&ah->lock, flags);
         return (ah->options & ATH9K_OPT_NO_AMPDU) ? -EOPNOTSUPP : -EINVAL;
     }
     k_memcpy(ah->ampdu.peer, peer, 6);
@@ -666,6 +658,6 @@ int ath9k_ampdu_action(struct ath9k *ah, enum wlan_ampdu_action action, const ui
     t->seq_start = t->seq_next = (uint16_t)(ssn & SN_MASK);
     t->out = 0;
     bar_clear(t);
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&ah->lock, flags);
     return 0;
 }

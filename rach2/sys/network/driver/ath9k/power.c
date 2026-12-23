@@ -65,9 +65,9 @@ void ath9k_power_init(struct ath9k *ah)
 /** Sample the hard switch and queue a change through the station layer,
  * with the chip woken for the read and put back as it was, as ath9k's
  * ath9k_rfkill_poll_state does with ath9k_ps_wakeup and ath9k_ps_restore;
- * a chip that does not wake keeps the last sample. Worker or probe, under
- * the kernel lock. Restore the input direction after a reset. An
- * unreadable card is treated as blocked. */
+ * a chip that does not wake keeps the last sample. Under the station's
+ * lock, or in the probe before the worker runs. Restore the input direction
+ * after a reset. An unreadable card is treated as blocked. */
 void ath9k_rfkill_poll(struct ath9k *ah)
 {
     struct ath9k_power_state *p = &ah->power;
@@ -105,7 +105,7 @@ void ath9k_rfkill_poll(struct ath9k *ah)
 }
 
 /** Stop the station before processes freeze, remembering whether it ran
- * or was waiting for rfkill. Process context under the kernel lock. */
+ * or was waiting for rfkill. Process context under the station's lock. */
 void ath9k_suspend(struct ath9k *ah)
 {
     struct wlan *wlan = ah->radio.wlan;
@@ -117,7 +117,8 @@ void ath9k_suspend(struct ath9k *ah)
     wlan_stop(wlan);
 }
 
-/** Sample the switch and restart the wanted station after processes thaw.
+/** Sample the switch and restart the wanted station after processes thaw,
+ * under the station's lock.
  * A hard or soft block defers restart to rfkill. Other start errors leave
  * the restart request set, so a later call can retry. */
 int ath9k_resume(struct ath9k *ah)
@@ -146,12 +147,22 @@ int ath9k_resume(struct ath9k *ah)
 /** Stop the attached card, if any, before suspend to idle. */
 void ath9k_suspend_all(void)
 {
-    if (power_card)
-        ath9k_suspend(power_card);
+    if (!power_card)
+        return;
+    wlan_lock();
+    ath9k_suspend(power_card);
+    wlan_unlock();
 }
 
 /** Resume the attached card after suspend to idle; return its start error. */
 int ath9k_resume_all(void)
 {
-    return power_card ? ath9k_resume(power_card) : 0;
+    int rc;
+
+    if (!power_card)
+        return 0;
+    wlan_lock();
+    rc = ath9k_resume(power_card);
+    wlan_unlock();
+    return rc;
 }

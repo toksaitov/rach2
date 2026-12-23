@@ -3,6 +3,7 @@
  * interface up or down sleeps.
  * host-deps: rach2/sys/network/wireless/wiphy.c
  * host-deps: rach2/sys/rfkill.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/bkl_none.c
  * host-deps: tests/host/compat/park_host.c
  * host-deps: rach2/sys/network/wireless/wlan.c
  * host-deps: rach2/sys/network/wireless/reg.c
@@ -64,6 +65,10 @@ static unsigned run_work(void);
 static struct netdev *call_nd;
 static int call_up, call_rc, park_in_start, park_in_stop;
 static unsigned work_ran; /* the runs of the parked model worker */
+/* The stack that holds the station's lock, and the record the model worker
+ * runs. */
+static enum { HELD_BY_NONE, HELD_BY_ROW, HELD_BY_CALL } held_by;
+static struct wlan_work *work_running;
 
 int park_run(void (*fn)(void));
 int park_resume(void);
@@ -322,6 +327,31 @@ int copy_from_user(void *dst, const void __user *src, size_t len)
     return -EFAULT;
 }
 
+/** Take the station's lock. While the other stack holds it, let that stack
+ * run, as a sleeping mutex does; a second take by its holder could never
+ * end. */
+void wlan_lock(void)
+{
+    int me = park_active() ? HELD_BY_CALL : HELD_BY_ROW;
+
+    CHECK(lock_depth == 0 && held_by != me);
+    while (held_by != HELD_BY_NONE && held_by != me) {
+        if (park_active()) {
+            park();
+        } else {
+            (void)park_resume();
+        }
+    }
+    held_by = me;
+}
+
+/** Give the station's lock back; only its holder may. */
+void wlan_unlock(void)
+{
+    CHECK(held_by == (park_active() ? HELD_BY_CALL : HELD_BY_ROW));
+    held_by = HELD_BY_NONE;
+}
+
 /** The spinlocks need no interrupt state on the host. */
 uint32_t kirq_save(void)
 {
@@ -333,11 +363,11 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
-/** Queue work in the model worker, refusing a record already queued. */
+/** Queue work in the model worker, refusing a record queued or running. */
 int wlan_queue_work(struct wlan_work *work, uint64_t due)
 {
     (void)due;
-    if (work->pending)
+    if (work->pending || work == work_running)
         return -EBUSY;
     CHECK(work_count < sizeof(work_queue) / sizeof(work_queue[0]));
     if (work_count >= sizeof(work_queue) / sizeof(work_queue[0]))
@@ -347,11 +377,14 @@ int wlan_queue_work(struct wlan_work *work, uint64_t due)
     return 0;
 }
 
-/** Take a queued record off the model queue. */
+/** Take a queued record off the model queue, and let a parked worker that
+ * runs it finish. */
 void wlan_cancel_work(struct wlan_work *work)
 {
     unsigned i, j;
 
+    while (work == work_running && !park_active() && park_waiting())
+        (void)park_resume();
     for (i = 0; i < work_count; ++i) {
         if (work_queue[i] == work) {
             for (j = i + 1; j < work_count; ++j)
@@ -363,9 +396,10 @@ void wlan_cancel_work(struct wlan_work *work)
     }
 }
 
-/** Run the model worker's queue until it is empty; returns the runs. The
- * worker is one thread, so a record that waits for it from inside it
- * would wait for ever: that is a failure, and runs nothing. */
+/** Run the model worker's queue until it is empty, each record in a hold of
+ * the station's lock; returns the runs. The worker is one thread, so a
+ * record that waits for it from inside it would wait for ever: that is a
+ * failure, and runs nothing. */
 static unsigned run_work(void)
 {
     static int in_work;
@@ -376,15 +410,22 @@ static unsigned run_work(void)
     if (in_work)
         return 0;
     in_work = 1;
-    while (work_count) {
+    for (;;) {
+        wlan_lock();
+        if (!work_count)
+            break;
         work = work_queue[0];
         for (i = 1; i < work_count; ++i)
             work_queue[i - 1] = work_queue[i];
         --work_count;
         work->pending = 0;
+        work_running = work;
         work->run(work);
+        work_running = 0;
         ++ran;
+        wlan_unlock();
     }
+    wlan_unlock();
     in_work = 0;
     return ran;
 }
@@ -611,12 +652,13 @@ void wlan_bss_destroy(struct wlan_bss_table *table)
     CHECK(table->count == 0);
 }
 
-/** Start only outside net_lock, optionally failing before any state changes,
- * and sleeping once when asked, as a driver loading its firmware does. */
+/** Start only outside net_lock, with the station's lock, optionally failing
+ * before any state changes, and sleeping once when asked, as a driver loading
+ * its firmware does. */
 static int radio_start(struct wlan_radio *radio)
 {
     (void)radio;
-    CHECK(lock_depth == 0);
+    CHECK(lock_depth == 0 && held_by != HELD_BY_NONE);
     if (park_in_start && park_active()) {
         park_in_start = 0;
         park();
@@ -625,11 +667,12 @@ static int radio_start(struct wlan_radio *radio)
     return start_error;
 }
 
-/** Stop only outside net_lock, sleeping once when asked. */
+/** Stop only outside net_lock, with the station's lock, sleeping once when
+ * asked. */
 static void radio_stop(struct wlan_radio *radio)
 {
     (void)radio;
-    CHECK(lock_depth == 0);
+    CHECK(lock_depth == 0 && held_by != HELD_BY_NONE);
     if (park_in_stop && park_active()) {
         park_in_stop = 0;
         park();
@@ -646,6 +689,25 @@ static int radio_config(struct wlan_radio *radio, const struct wlan_channel *cha
     (void)filters;
     CHECK(lock_depth == 0);
     return 0;
+}
+
+/** Start the radio in a hold of the station's lock. */
+static int start_held(struct wlan *wlan)
+{
+    int rc;
+
+    wlan_lock();
+    rc = wlan_start(wlan);
+    wlan_unlock();
+    return rc;
+}
+
+/** Stop the radio in a hold of the station's lock. */
+static void stop_held(struct wlan *wlan)
+{
+    wlan_lock();
+    wlan_stop(wlan);
+    wlan_unlock();
 }
 
 /** Copy the MPDU exactly as a lower radio must before returning. */
@@ -764,12 +826,12 @@ static void station(void)
     CHECK(netdev_by_index(lo_index) == netdev_loopback());
     CHECK(!netdev_running(&wlan->netdev));
     wlan->blocked = 1;
-    CHECK(wlan_start(wlan) == -ERFKILL);
+    CHECK(start_held(wlan) == -ERFKILL);
     wlan->blocked = 0;
     start_error = -EIO;
-    CHECK(wlan_start(wlan) == -EIO && !wlan->started);
+    CHECK(start_held(wlan) == -EIO && !wlan->started);
     start_error = 0;
-    CHECK(wlan_start(wlan) == 0 && wlan_start(wlan) == 0 && starts == 2);
+    CHECK(start_held(wlan) == 0 && start_held(wlan) == 0 && starts == 2);
     wlan->netdev.up = 1;
     wlan->tx_ethernet = enqueue;
     bss.bssid[0] = 2;
@@ -874,14 +936,14 @@ static void blocking(void)
     index = (int)rfkill_index(wlan->rfkill);
     CHECK(rfkill_present(index) && rfkill_phy(index) == (int)radio.index);
     CHECK(shows(index, RFKILL_ATTR_NAME, "phy2\n") && shows(index, RFKILL_ATTR_TYPE, "wlan\n"));
-    CHECK(!wlan->blocked && wlan_start(wlan) == 0 && starts == before_starts + 1);
+    CHECK(!wlan->blocked && start_held(wlan) == 0 && starts == before_starts + 1);
     /* The soft block stops the radio on the worker, aborting a scan. */
     wlan->scan.state = WLAN_SCAN_SOFTWARE;
     CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "1", 1) == 0);
     CHECK(wlan->started && !wlan->blocked && work_count == 1);
     CHECK(run_work() == 1 && !wlan->started && wlan->blocked && aborts == 1);
     CHECK(stops == before_stops + 1 && shows(index, RFKILL_ATTR_STATE, "0\n"));
-    CHECK(wlan_start(wlan) == -ERFKILL && starts == before_starts + 1);
+    CHECK(start_held(wlan) == -ERFKILL && starts == before_starts + 1);
     /* The hard block holds the radio off after the soft one is released. */
     wlan_radio_rfkill(&radio, 1);
     CHECK(run_work() == 1 && wlan->blocked && shows(index, RFKILL_ATTR_STATE, "2\n"));
@@ -897,13 +959,13 @@ static void blocking(void)
     CHECK(work_count == 2 && run_work() == 2 && wlan->started && !wlan->blocked);
     CHECK(stops == before_stops + 1 && starts == before_starts + 2);
     /* A stopped radio stays stopped across a block. */
-    wlan_stop(wlan);
+    stop_held(wlan);
     CHECK(rfkill_store(index, RFKILL_ATTR_STATE, "0", 1) == 0 && run_work() == 1);
     CHECK(rfkill_store(index, RFKILL_ATTR_STATE, "1", 1) == 0 && run_work() == 1);
     CHECK(!wlan->started && !wlan->blocked && starts == before_starts + 2);
     /* A start refused while blocked happens when the block lifts. */
     CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "1", 1) == 0 && run_work() == 1);
-    CHECK(wlan_start(wlan) == -ERFKILL && !wlan->started);
+    CHECK(start_held(wlan) == -ERFKILL && !wlan->started);
     CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "0", 1) == 0 && run_work() == 1);
     CHECK(wlan->started && starts == before_starts + 3);
     /* Removal withdraws the switch and its queued work. */
@@ -963,8 +1025,8 @@ static void closing_race(struct wlan *wlan, int index)
     CHECK(!wlan->blocked && !nd->up && !wlan->started && starts == closing_starts + 3);
 }
 
-/** A block while the driver's start sleeps: the up is refused, and the
- * radio the start left running is stopped. */
+/** A block while the driver's start sleeps: the worker waits for the up,
+ * which is refused, with the radio the start left running stopped. */
 static void closing_in_start(struct wlan *wlan, int index)
 {
     struct netdev *nd = &wlan->netdev;
@@ -972,11 +1034,11 @@ static void closing_in_start(struct wlan *wlan, int index)
     call_nd = nd;
     call_up = 1;
     park_in_start = 1;
-    CHECK(park_run(call_set_up) == 0 && wlan->busy == 1 && !wlan->started);
-    CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "1", 1) == 0 && run_work() == 1);
-    CHECK(wlan->blocked && park_waiting());
-    CHECK(park_resume() == 1 && call_rc == -ERFKILL && !nd->up && !wlan->started);
-    CHECK(starts == closing_starts + 4 && stops == closing_stops + 4 && !wlan->busy);
+    CHECK(park_run(call_set_up) == 0 && !wlan->started);
+    CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "1", 1) == 0 && park_waiting());
+    CHECK(run_work() == 1 && wlan->blocked && !park_waiting());
+    CHECK(call_rc == -ERFKILL && !nd->up && !wlan->started);
+    CHECK(starts == closing_starts + 4 && stops == closing_stops + 4);
 }
 
 /** A release while the worker's stop for the block sleeps: the up that
@@ -994,7 +1056,7 @@ static void closing_in_stop(struct wlan *wlan, int index)
     CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "0", 1) == 0 && work_count == 1);
     CHECK(netconf_set_up(nd, 1) == 0 && nd->up);
     CHECK(park_resume() == 1 && work_ran == 2 && stops == closing_stops + 5);
-    CHECK(nd->up && wlan->started && !wlan->blocked && !wlan->resume && !wlan->busy);
+    CHECK(nd->up && wlan->started && !wlan->blocked && !wlan->resume);
     CHECK(starts == closing_starts + 6 && work_count == 0);
 }
 
@@ -1024,7 +1086,7 @@ static void closing(void)
     wlan->scan.state = WLAN_SCAN_SOFTWARE;
     CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "1", 1) == 0 && run_work() == 1);
     CHECK(!nd->up && !wlan->started && wlan->blocked && wlan->scan.state == WLAN_SCAN_IDLE);
-    CHECK(stops == closing_stops + 1 && work_count == 0 && !wlan->busy && !wlan->requests);
+    CHECK(stops == closing_stops + 1 && work_count == 0 && !wlan->requests);
     CHECK(netconf_set_up(nd, 1) == -ERFKILL && !nd->up && !wlan->started);
     CHECK(rfkill_store(index, RFKILL_ATTR_SOFT, "0", 1) == 0 && run_work() == 1);
     CHECK(!wlan->blocked && !nd->up && !wlan->started && starts == closing_starts + 1);
@@ -1037,7 +1099,8 @@ static void closing(void)
     CHECK(netdev_count() == 0);
 }
 
-/** Remove a radio while a way up sleeps inside the driver's start. */
+/** Remove a radio while a way up sleeps inside the driver's start: the up
+ * ends first, and the removal stops the radio it started. */
 static void removal_in_start(unsigned before_starts, unsigned before_stops)
 {
     struct wlan_radio radio;
@@ -1052,18 +1115,18 @@ static void removal_in_start(unsigned before_starts, unsigned before_stops)
     index = call_nd->index;
     call_up = 1;
     park_in_start = 1;
-    CHECK(park_run(call_set_up) == 0 && wlan->busy == 1 && !wlan->started);
+    CHECK(park_run(call_set_up) == 0 && !wlan->started);
     wlan_unregister_radio(wlan);
     CHECK(!park_waiting());
     if (park_waiting())
         (void)park_resume();
-    CHECK(call_rc == -ENODEV && starts == before_starts + 3);
+    CHECK(call_rc == 0 && starts == before_starts + 3);
     CHECK(stops == before_stops + 3 && radio.wlan == 0 && !netdev_by_index(index));
     CHECK(netdev_count() == 0);
 }
 
 /** Remove a radio while a way up sleeps inside the stop that a block during
- * the start asks for. */
+ * the start asks for: the up ends first, refused. */
 static void removal_in_stop(unsigned before_starts, unsigned before_stops)
 {
     struct wlan_radio radio;
@@ -1078,23 +1141,24 @@ static void removal_in_stop(unsigned before_starts, unsigned before_stops)
     index = call_nd->index;
     call_up = 1;
     park_in_start = 1;
-    CHECK(park_run(call_set_up) == 0 && wlan->busy == 1);
+    CHECK(park_run(call_set_up) == 0 && !wlan->started);
     CHECK(rfkill_store((int)rfkill_index(wlan->rfkill), RFKILL_ATTR_SOFT, "1", 1) == 0);
     park_in_stop = 1;
-    CHECK(park_resume() == 0 && wlan->busy == 1 && starts == before_starts + 4);
+    CHECK(park_resume() == 0 && starts == before_starts + 4);
     wlan_unregister_radio(wlan);
     CHECK(!park_waiting());
     if (park_waiting())
         (void)park_resume();
-    CHECK(call_rc == -ENODEV && stops == before_stops + 4 && radio.wlan == 0);
+    CHECK(call_rc == -ERFKILL && stops == before_stops + 4 && radio.wlan == 0);
     CHECK(!netdev_by_index(index) && netdev_count() == 0 && work_count == 0);
 }
 
 /** Bring an interface up and down, then remove its radio while another
  * process's request sleeps: a way down waiting for the worker, a way up
  * inside the driver's start, and a way up inside the stop that a block
- * during the start asks for. Removal lets each finish on the live radio,
- * and the request answers -ENODEV without touching the freed interface. */
+ * during the start asks for. Removal runs the way down itself, whose caller
+ * then answers -ENODEV without touching the freed interface, and waits for
+ * the ways up, which hold the station's lock. */
 static void removal(void)
 {
     struct wlan_radio radio;
@@ -1109,12 +1173,12 @@ static void removal(void)
     call_nd = &wlan->netdev;
     index = call_nd->index;
     CHECK(netconf_set_up(call_nd, 1) == 0 && call_nd->up && wlan->started);
-    CHECK(starts == before_starts + 1 && !wlan->requests && !wlan->busy);
+    CHECK(starts == before_starts + 1 && !wlan->requests);
     CHECK(netconf_set_up(call_nd, 0) == 0 && !call_nd->up && !wlan->started);
-    CHECK(stops == before_stops + 1 && !wlan->requests && !wlan->busy && work_count == 0);
+    CHECK(stops == before_stops + 1 && !wlan->requests && work_count == 0);
     CHECK(netconf_set_up(call_nd, 1) == 0 && wlan->started && starts == before_starts + 2);
     call_up = 0;
-    CHECK(park_run(call_set_up) == 0 && wlan->busy == 1 && work_count == 1);
+    CHECK(park_run(call_set_up) == 0 && wlan->requests && work_count == 1);
     wlan_unregister_radio(wlan);
     CHECK(run_work() == 0 && park_waiting() && stops == before_stops + 2);
     CHECK(radio.wlan == 0 && !wlan_by_index(radio.index) && !netdev_by_index(index));
@@ -1147,7 +1211,7 @@ static void worker_absent(void)
     work_start_error = -ENOMEM;
     CHECK(netconf_set_up(nd, 0) == 0 && !nd->up && !wlan->started);
     CHECK(work_starts == tries + 3 && stops == before_stops + 1);
-    CHECK(work_count == 0 && !wlan->requests && !wlan->busy);
+    CHECK(work_count == 0 && !wlan->requests);
     work_start_error = 0;
     wlan_unregister_radio(wlan);
     CHECK(netdev_count() == 0);
