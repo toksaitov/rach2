@@ -276,6 +276,9 @@ static void put_timeval(long *tv, uint64_t ticks)
  */
 static void prstatus_fill(struct core_prstatus *d, const process_t *t, int signo)
 {
+    struct child_usage children;
+
+    proc_children_usage(t->tg, &children);
     k_memset(d, 0, sizeof(*d));
     d->si_signo = signo;
     d->cursig = (short)signo;
@@ -287,8 +290,8 @@ static void prstatus_fill(struct core_prstatus *d, const process_t *t, int signo
     d->sid = (int)t->sid;
     put_timeval(d->utime, t->utime);
     put_timeval(d->stime, t->stime);
-    put_timeval(d->cutime, t->tg->cutime);
-    put_timeval(d->cstime, t->tg->cstime);
+    put_timeval(d->cutime, children.utime);
+    put_timeval(d->cstime, children.stime);
     arch_regs_get(t, d->regs);
     d->fpvalid = 1;
 }

@@ -423,7 +423,7 @@ void sched_service_point(void);
  */
 void sched_give_way(void);
 
-/** Remove `p` from its ready list before it is freed; the big lock is held. */
+/** Remove `p` from its ready list before it is freed. */
 void sched_forget(process_t *p);
 
 /** Make `p` this processor's current process without a switch, as the

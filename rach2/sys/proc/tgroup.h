@@ -90,9 +90,11 @@ struct tgroup {
      * sighand->signalfd_wqh (`sig_notify_fd`). */
     wait_queue_t sigfd;
     /* The CPU time of the children the process has reaped, each with the
-     * children it reaped, which a reap adds and wait4, times and getrusage
-     * report. The group keeps it, not the leader, since a traced thread's
-     * record, whose end a tracer's wait reports, may outlive the leader's. */
+     * children it reaped, which a reap adds (`proc_children_add`) and wait4,
+     * times and getrusage report (`proc_children_usage`), under `timer_lock`
+     * with the other totals of the children. The group keeps it, not the
+     * leader, since a traced thread's record, whose end a tracer's wait
+     * reports, may outlive the leader's. */
     uint64_t cutime;
     uint64_t cstime;
     /* The page faults of the threads that ended, minor and major, and of the

@@ -853,6 +853,7 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
  */
 static int procfs_gen_stat(struct procfs_text *t, process_t *p, int whole)
 {
+    struct child_usage children;
     uint64_t user;
     uint64_t sys;
     unsigned long minor, major;
@@ -885,25 +886,26 @@ static int procfs_gen_stat(struct procfs_text *t, process_t *p, int whole)
         minor = p->min_flt;
         major = p->maj_flt;
     }
+    proc_children_usage(p->tg, &children);
     /* 9 flags; 10-13 minflt, cminflt, majflt, cmajflt; 14-17 the CPU times */
     ap_ch(t, ' ');
     ap_u32(t, proc_is_kthread(p) ? PROC_PF_KTHREAD : 0u);
     ap_ch(t, ' ');
     ap_u64(t, (uint64_t)minor);
     ap_ch(t, ' ');
-    ap_u64(t, (uint64_t)p->tg->cmin_flt);
+    ap_u64(t, (uint64_t)children.min_flt);
     ap_ch(t, ' ');
     ap_u64(t, (uint64_t)major);
     ap_ch(t, ' ');
-    ap_u64(t, (uint64_t)p->tg->cmaj_flt);
+    ap_u64(t, (uint64_t)children.maj_flt);
     ap_ch(t, ' ');
     ap_u64(t, TICKS_TO_CLOCK(user));
     ap_ch(t, ' ');
     ap_u64(t, TICKS_TO_CLOCK(sys));
     ap_ch(t, ' ');
-    ap_u64(t, TICKS_TO_CLOCK(p->tg->cutime));
+    ap_u64(t, TICKS_TO_CLOCK(children.utime));
     ap_ch(t, ' ');
-    ap_u64(t, TICKS_TO_CLOCK(p->tg->cstime));
+    ap_u64(t, TICKS_TO_CLOCK(children.stime));
     /* 18 priority, Linux's prio less 100; 19 nice */
     ap_ch(t, ' ');
     ap_int(t, procfs_task_prio(p) - 100);

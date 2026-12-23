@@ -28,6 +28,7 @@
 #include "proc/wait_queue.c"
 #include "proc/exit.c"
 #include "arch/i686/mmu.h"
+#define NS_FIRST_OWN_EXIT
 #include "ns_first.h"
 #include "proc/tgroup.h"
 

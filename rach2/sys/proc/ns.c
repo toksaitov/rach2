@@ -902,7 +902,7 @@ static const struct pid_held *pid_held_find(uint32_t kid)
 }
 
 /** Keep the numbers of `p`, a record being freed in a PID namespace below
- * the first and out of the indexes, while a group or a session has its ID,
+ * the first, while a group or a session has its ID, `p`'s own not counted,
  * in the memory its fork took for them, `p->pid_keep`, which `ns_release`
  * otherwise frees. Return nonzero when the numbers are kept, so
  * `ns_ids_release` does not free their allocation. The caller holds the list
@@ -1805,17 +1805,12 @@ void ns_ids_release(process_t *p)
 
 void ns_release(process_t *p)
 {
-    uint32_t flags = task_lock(p);
-    struct pidns *ns = p->pidns;
-
-    p->pidns = NULL;
-    task_unlock(p, flags);
-    if (ns) {
-        ns_put(&ns->c);
+    if (p->pidns) {
+        ns_put(&p->pidns->c);
+        p->pidns = NULL;
     }
     kfree(p->pid_keep);
     p->pid_keep = NULL;
-    nsset_give(p, NULL);
 }
 
 void ns_exit(process_t *self)

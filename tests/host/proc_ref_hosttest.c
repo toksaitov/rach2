@@ -85,6 +85,9 @@ static void proc_faults(const struct process *p, unsigned long *minor, unsigned 
 static void proc_switches(const struct process *p, unsigned long *voluntary,
                           unsigned long *involuntary);
 static void proc_thread_fold(struct process *t);
+struct child_usage;
+static void proc_children_usage(const struct tgroup *tg, struct child_usage *u);
+static void proc_children_add(struct tgroup *tg, const struct child_usage *u);
 static int proc_tid_gone(const struct process *t);
 static int proc_is_kthread(const struct process *p);
 static void reparent_children(uint32_t dead_pid);
@@ -104,6 +107,18 @@ extern int printf(const char *format, ...);
 
 volatile uint32_t init_pid;
 volatile uint64_t kernel_ticks;
+
+/** The rows run no tick, so the times are read without the timers' lock. */
+uint32_t ptimer_times_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `ptimer_times_lock` took nothing. */
+void ptimer_times_unlock(uint32_t irq)
+{
+    (void)irq;
+}
 
 static int failures;
 

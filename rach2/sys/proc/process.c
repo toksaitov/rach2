@@ -99,7 +99,6 @@ void tasklist_read_unlock(uint32_t flags)
 
 uint32_t tasklist_write_lock(void)
 {
-    bkl_assert_held();
     return spin_lock_irqsave(&tasklist_lock);
 }
 
@@ -933,11 +932,12 @@ void proc_alarm_taken(process_t *p)
 /**
  * Post the signals `sigs` of the tick to `p`, SIGVTALRM and SIGPROF as
  * they come and SIGALRM followed by the stop of its timer (`alarm_stop`),
- * as the tick and the timer would have posted them had they held the big
- * lock. A periodic timer runs again only once a SIGALRM is taken
- * (`proc_alarm_taken`), so while its SIGALRM is pending it marks no other,
- * and getitimer reports no time left with the interval, as Linux does. The
- * caller holds the big lock, under which a record is freed, and no spinlock.
+ * as the tick would have posted them had it held the big lock. A periodic
+ * timer runs again only once a SIGALRM is taken (`proc_alarm_taken`), so
+ * while its SIGALRM is pending no tick marks another, and getitimer
+ * reports no time left with the interval, as Linux does. The caller holds
+ * the big lock, a reference to `p` unless it is the current thread, and no
+ * spinlock.
  */
 static void tick_signals_send(process_t *p, uint32_t sigs)
 {
@@ -953,18 +953,25 @@ static void tick_signals_send(process_t *p, uint32_t sigs)
     }
 }
 
+/** A record leaves the list before its parts go (`proc_free_parts`), so one
+ * on it has a reference to take another from. */
 void proc_tick_signals_post(void)
 {
     while (tick_posts_due) {
         uint32_t flags = spin_lock_irqsave(&tick_post_lock);
         process_t *p = tick_post_head;
-        uint32_t sigs = p ? tick_post_unlink(p) : 0;
+        uint32_t sigs = 0;
 
+        if (p) {
+            proc_ref_get(p);
+            sigs = tick_post_unlink(p);
+        }
         spin_unlock_irqrestore(&tick_post_lock, flags);
         if (!p) {
             return;
         }
         tick_signals_send(p, sigs);
+        proc_ref_put(p);
     }
 }
 
@@ -1329,12 +1336,13 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 
 /** Free the record `head` is in, a grace period after its last reference
  * went (`proc_ref_put`), with its kernel stack, its floating-point area and
- * its holds on its credentials and its thread group, which a holder of a
- * reference may read. */
+ * its holds on its credentials, its PID namespace and its thread group,
+ * which a holder of a reference may read. */
 static void proc_free_rcu(struct rcu_head *head)
 {
     process_t *p = (process_t *)(void *)((char *)head - offsetof(process_t, rcu));
 
+    ns_release(p);
     cred_put(p->cred);
     tgroup_put(p->tg);
     fpu_area_free(p->fpu);
@@ -1354,11 +1362,16 @@ void proc_ref_put(process_t *p)
     }
 }
 
+/** The numbers a group or a session still has as its ID are kept before the
+ * record leaves the pid index, so that a lookup without a lock finds the one
+ * or the other (`pid_seen_by`). */
 void proc_unlist(process_t *p)
 {
     uint32_t irq;
 
     p->state = PROC_UNUSED;
+    ns_ids_release(p);
+    k_barrier();
     pid_remove(p);
     group_remove(p);
     key_remove(p, KEY_PARENT);
@@ -1368,7 +1381,6 @@ void proc_unlist(process_t *p)
         chain_unlink(&p->tg->threads, p, KEY_GROUP);
         signal_state_unlock(irq);
     }
-    ns_ids_release(p);
     pid_records--;
     if (p->prev) {
         p->prev->next = p->next;
@@ -1414,7 +1426,7 @@ void proc_free_parts(process_t *p)
         kfree(fs);
     }
     seccomp_release(p);
-    ns_release(p);
+    ns_exit(p);
     kfree(p->exec_ws);
     path_bufs_free(p);
     proc_ref_put(p);
@@ -1524,6 +1536,7 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
 {
     const struct tgroup *tg = p->tg;
     const process_t *t;
+    uint32_t irq = ptimer_times_lock();
 
     *minor = tg->min_flt;
     *major = tg->maj_flt;
@@ -1534,12 +1547,14 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
         *major += t->maj_flt;
     }
     rcu_read_unlock();
+    ptimer_times_unlock(irq);
 }
 
 void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *involuntary)
 {
     const struct tgroup *tg = p->tg;
     const process_t *t;
+    uint32_t irq = ptimer_times_lock();
 
     *voluntary = tg->nvcsw;
     *involuntary = tg->nivcsw;
@@ -1550,6 +1565,37 @@ void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *
         *involuntary += t->nivcsw;
     }
     rcu_read_unlock();
+    ptimer_times_unlock(irq);
+}
+
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    uint32_t irq = ptimer_times_lock();
+
+    u->utime = tg->cutime;
+    u->stime = tg->cstime;
+    u->min_flt = tg->cmin_flt;
+    u->maj_flt = tg->cmaj_flt;
+    u->nvcsw = tg->cnvcsw;
+    u->nivcsw = tg->cnivcsw;
+    u->maxrss_kb = tg->cmaxrss_kb;
+    ptimer_times_unlock(irq);
+}
+
+void proc_children_add(struct tgroup *tg, const struct child_usage *u)
+{
+    uint32_t irq = ptimer_times_lock();
+
+    tg->cutime += u->utime;
+    tg->cstime += u->stime;
+    tg->cmin_flt += u->min_flt;
+    tg->cmaj_flt += u->maj_flt;
+    tg->cnvcsw += u->nvcsw;
+    tg->cnivcsw += u->nivcsw;
+    if (u->maxrss_kb > tg->cmaxrss_kb) {
+        tg->cmaxrss_kb = u->maxrss_kb;
+    }
+    ptimer_times_unlock(irq);
 }
 
 void proc_thread_fold(process_t *t)
@@ -1559,13 +1605,14 @@ void proc_thread_fold(process_t *t)
 
     tg->utime += t->utime;
     tg->stime += t->stime;
-    t->utime = 0;
-    t->stime = 0;
-    ptimer_times_unlock(irq);
     tg->min_flt += t->min_flt;
     tg->maj_flt += t->maj_flt;
     tg->nvcsw += t->nvcsw;
     tg->nivcsw += t->nivcsw;
+    t->utime = t->stime = 0;
+    t->min_flt = t->maj_flt = 0;
+    t->nvcsw = t->nivcsw = 0;
+    ptimer_times_unlock(irq);
 }
 
 process_t *get_process(uint32_t pid)

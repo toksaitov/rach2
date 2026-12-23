@@ -508,6 +508,14 @@ static void ptrace_parent_notify(process_t *t)
     rcu_read_unlock();
 }
 
+/** Whether the process `tgid` traces the thread `t`, whose end no wait has
+ * taken. The caller holds the list lock, as a tracing link changes under
+ * it. */
+static int ptrace_traces(uint32_t tgid, const process_t *t)
+{
+    return t->state != PROC_UNUSED && (t->ptrace & PT_TRACED) && t->tracer == tgid;
+}
+
 /**
  * Take `t` from its tracer, as PTRACE_DETACH, a tracer's end and its wait's
  * report of a process's end do: the step flag the kernel set and the debug
@@ -527,14 +535,23 @@ static void ptrace_parent_notify(process_t *t)
  * ptrace_signal_wake_up (kernel/ptrace.c): a thread its tracer resumed
  * during the stop may sleep in a wait that ends only on its signal-work
  * flag, which nothing else would set.
+ *
+ * The caller keeps `t` by a reference and may hold the big lock or not. A
+ * thread that another thread of the caller's process has let go or whose end
+ * it has taken meanwhile, which needs no big lock (`wait_done`), is left.
  */
 static void ptrace_detach(process_t *t, int sig)
 {
     uint32_t list = tasklist_write_lock();
     uint32_t flags = signal_state_lock();
-    uint32_t tracer = t->tracer;
+    uint32_t tracer = current_proc->tgid;
     int release;
 
+    if (!ptrace_traces(tracer, t)) {
+        signal_state_unlock(flags);
+        tasklist_write_unlock(list);
+        return;
+    }
     if (t->ptrace & PT_STEP) {
         arch_ptrace_step(t, 0);
     }
@@ -585,7 +602,7 @@ static process_t *first_tracee(uint32_t tgid)
     uint32_t flags = tasklist_read_lock();
 
     for (t = proc_tracees(tgid); t; t = t->tracer_link.next) {
-        if ((t->ptrace & PT_TRACED) && t->tracer == tgid) {
+        if (ptrace_traces(tgid, t)) {
             proc_ref_get(t);
             break;
         }

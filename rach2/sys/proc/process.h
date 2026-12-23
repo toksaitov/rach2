@@ -1263,7 +1263,7 @@ uint32_t tasklist_read_lock(void);
 void tasklist_read_unlock(uint32_t flags);
 
 /** Take the list lock as a writer, with interrupts off: the flags for
- * `tasklist_write_unlock`. The caller holds the big lock. */
+ * `tasklist_write_unlock`. */
 uint32_t tasklist_write_lock(void);
 
 /** Let the list lock go as a writer and put back the interrupt flag. */
@@ -1380,21 +1380,24 @@ void kstack_free(uintptr_t top);
 void proc_unlist(process_t *p);
 
 /** Give back what the record `p`, off the list since `proc_unlist`, still
- * has: its exec workspace and path pages, its references to its directories,
- * its seccomp filters and its namespaces, and its descriptor table when this
- * was the table's last reference and its descriptors were released, telling
+ * has: its exec workspace and path pages, its seccomp filters, and, where its
+ * thread never ran, its directories, its namespaces and its descriptor
+ * table, whose descriptors were released, telling
  * the parts that follow processes in groups (`proc_hook_release`,
  * proc_hooks.h); then drop the list's reference to the record
  * (`proc_ref_put`), whose last one frees the record, its kernel stack, its
- * floating-point area and its hold on its thread group a grace period later.
+ * floating-point area and its holds on its credentials, its PID namespace
+ * and its thread group a grace period later.
  * The thread may still be running, on its way to its last switch
- * (`proc_task_dead`), or be the caller itself. The caller holds the big lock
- * and no spinlock, and the record has no address space (`mm_drop`). */
+ * (`proc_task_dead`), or be the caller itself. The caller holds no spinlock,
+ * and the big lock for a record whose thread never ran, since the end of its
+ * namespaces needs it; a thread that ended has given its own back
+ * (`proc_exit_cleanup`). The record has no address space (`mm_drop`). */
 void proc_free_parts(process_t *p);
 
 /** Free a record that is not a thread which ended: `proc_unlist` and
- * `proc_free_parts`. Only a holder of a reference may refer to the record
- * afterwards. A NULL `proc` is ignored. */
+ * `proc_free_parts`, under the big lock. Only a holder of a reference may
+ * refer to the record afterwards. A NULL `proc` is ignored. */
 void free_process(process_t *proc);
 
 /** Free the record of the thread `p`, which has ended and which no wait
@@ -1403,8 +1406,7 @@ void free_process(process_t *proc);
  * was the last beside a leader that had ended before it, the end of the
  * whole process is told now, to the leader's tracer or its parent. The
  * caller has taken `p` off the zombies by marking it PROC_UNUSED, so that
- * nobody else frees it, and holds the big lock and no spinlock. Defined in
- * exit.c. */
+ * nobody else frees it, and holds no spinlock. Defined in exit.c. */
 void proc_release(process_t *p);
 
 /** The record whose `pid` is `pid`, a thread's id in the kernel's
@@ -1739,19 +1741,44 @@ void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *s
 void thread_cpu_time(const process_t *t, uint64_t *user, uint64_t *sys);
 
 /** The minor and major page faults of the whole process `p` is a thread of,
- * every thread's, those that have ended included. */
+ * every thread's, those that have ended included, read as
+ * `tgroup_cpu_time` reads the time. */
 void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major);
 
 /** The voluntary and involuntary switches of the whole process `p` is a
- * thread of, including threads whose records have gone. Under the big lock;
- * both counters wrap as native unsigned longs. */
+ * thread of, including threads whose records have gone, read as
+ * `tgroup_cpu_time` reads the time; both counters wrap as native unsigned
+ * longs. */
 void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *involuntary);
 
+/** What processes that have ended used, each with the children it had
+ * reaped: CPU time in ticks, page faults, context switches, and the most
+ * memory one address space of any had in use, in kilobytes. */
+struct child_usage {
+    uint64_t utime;
+    uint64_t stime;
+    unsigned long min_flt;
+    unsigned long maj_flt;
+    unsigned long nvcsw;
+    unsigned long nivcsw;
+    unsigned long maxrss_kb;
+};
+
+/** Copy into `u` what the children the process `tg` has reaped used, in one
+ * hold of `timer_lock`, under which a reap adds to it, as Linux's readers
+ * take `stats_lock`. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u);
+
+/** Add to what the reaped children of the process `tg` used what one more
+ * used, `u`, as Linux's wait_task_zombie adds under `stats_lock`
+ * (kernel/exit.c). The caller may be any thread of `tg`. */
+void proc_children_add(struct tgroup *tg, const struct child_usage *u);
+
 /** Add the CPU time, page faults and context switches of `t`, a thread that
- * has ended and whose record goes, to its group's totals. The CPU time
- * moves, leaving `t`'s 0, under `timer_lock`, so that a reader of the
- * process's time (`tgroup_cpu_time`) while `t` is still listed counts it
- * once. */
+ * has ended and whose record goes, to its group's totals. They move, leaving
+ * `t`'s 0, under `timer_lock`, so that a reader of the process's
+ * (`tgroup_cpu_time`, `proc_faults`, `proc_switches`) while `t` is still
+ * listed counts them once. */
 void proc_thread_fold(process_t *t);
 
 /** Release the robust futexes the thread `p` held, then clear the word
@@ -1975,13 +2002,13 @@ int signal_kill_pending(void);
  * (`deliver_signals`).
  *
  * The caller holds the big lock, and may be an interrupt handler; or it
- * holds `target` by a reference (`get_process_ref`), in process context,
- * with neither the list lock nor the signal state's lock, as Linux's
- * send_signal_locked runs under the target's siglock alone: the post then
- * takes the list lock as a reader and the signal state's lock, and the big
- * lock first for a stop signal, SIGCONT or a SIGKILL to an init, whose job
- * control reaches what the big lock covers. A parent's SIGCHLD and a
- * tracer's notice of a stop are posted the same way.
+ * keeps `target` by a reference (`get_process_ref`), by the list lock or by a
+ * read section of RCU, as Linux's send_signal_locked runs under the target's
+ * siglock alone. The post takes the signal state's lock, and the big lock
+ * before it for a stop signal, SIGCONT or a SIGKILL to an init, whose job
+ * control reaches what the big lock covers: a caller without the big lock
+ * posts those with no spinlock held, in process context. A parent's SIGCHLD
+ * and a tracer's notice of a stop are posted the same way.
  */
 void signal_post_info(process_t *target, int signo, const struct k_siginfo *info);
 
