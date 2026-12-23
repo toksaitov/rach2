@@ -6410,6 +6410,9 @@ void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end)
  * a zap cannot wait for, and the space is zapped as it stands; -1 when the
  * lock had to be waited for, which lets the big lock go, so that the walk
  * starts again. `*taken` says whether this call took a hold to give back.
+ * The wait holds the space's record alone, since the space may have ended or
+ * be ending under the lock (`mm_put`): a caller whose space has perhaps no
+ * user reads its directory once it has the lock.
  */
 static int zap_lock(struct mm *mm, int *taken)
 {
@@ -6424,10 +6427,10 @@ static int zap_lock(struct mm *mm, int *taken)
         *taken = 1;
         return 1;
     }
-    mm_get(mm);
+    mm_hold(mm);
     mmap_write_lock(mm);
     mmap_unlock(mm);
-    mm_put_async(mm);
+    mm_unhold(mm);
     return -1;
 }
 
@@ -6675,8 +6678,8 @@ static int zap_listed_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t 
  * that its last pass runs whole under the big lock. The list changes only
  * under the big lock, and a fault adds its space under it before it reads
  * the count of zaps (`device_fault`), so a space taken off here, which has
- * no region of the objects, is added again before its next such fault
- * reads the count. */
+ * no region of the objects or has ended, is added again before its next
+ * such fault reads the count. */
 void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
     struct zap_listed l;
@@ -6692,17 +6695,15 @@ void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uin
 again:
     for (i = 0; i < s->count;) {
         mm = s->mm[i];
-        if (!mm->dir) {
-            spaces_drop(s, i);
-            continue;
-        }
         if (zap_lock(mm, &taken) < 0) {
             walk_again();
             goto again;
         }
         mm->zaps++;
         l.seen = 0;
-        walk_space(mm, zap_listed_match, &l, MMN_TRUNCATE);
+        if (mm->dir) {
+            walk_space(mm, zap_listed_match, &l, MMN_TRUNCATE);
+        }
         if (taken) {
             mmap_unlock(mm);
         }
@@ -6759,16 +6760,14 @@ void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end)
 again:
     for (i = 0; i < s->count;) {
         mm = s->mm[i];
-        if (!mm->dir) {
-            spaces_drop(s, i);
-            continue;
-        }
         if (zap_lock(mm, &taken) < 0) {
             walk_again();
             goto again;
         }
         l.seen = 0;
-        walk_space(mm, wb_listed_match, &l, MMN_PROTECT);
+        if (mm->dir) {
+            walk_space(mm, wb_listed_match, &l, MMN_PROTECT);
+        }
         if (taken) {
             mmap_unlock(mm);
         }
