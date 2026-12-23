@@ -15,6 +15,7 @@
 #include "bkltimer.h"
 #include "display/blank.h"
 #include "evdev.h"
+#include "hrtimer.h"
 #include "kd.h"
 #include "lib/kerrno.h"
 #include "lib/kstring.h"
@@ -23,6 +24,7 @@
 #include "proc/smp.h"
 #include "proc/suspend.h"
 #include "rtc.h"
+#include "timer.h"
 
 /* Linux's key codes of the modifiers and locks, which do not repeat. */
 #define KEY_LEFTCTRL   29
@@ -42,8 +44,15 @@ static const unsigned int modifier_keys[8] = {KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY
                                               KEY_RIGHTCTRL, KEY_LEFTALT,    KEY_RIGHTALT,
                                               KEY_LEFTMETA,  KEY_RIGHTMETA};
 
-/* Over the keyboards' list, their held keys, the modifiers' counts, the
- * repeat and the LEDs. */
+/*
+ * Over the keyboards' list, their held keys, the modifiers' counts, the
+ * repeat and the LEDs. It is held from the change of a held key until its event
+ * has gone to the event device and into the console's queue, so that a repeat,
+ * which a timer sends on any processor, never follows its key's release, as
+ * Linux sends both under the device's `event_lock` (drivers/input/input.c:
+ * 2222). The event devices' locks, the console's queue's and those of the wakes
+ * are taken under it.
+ */
 static struct spinlock input_lock = SPINLOCK_INIT_NAMED("input_lock");
 
 /* The keyboards attached. */
@@ -53,7 +62,7 @@ static struct input_keyboard *keyboards;
  * hold it. */
 static int modifier_count[8];
 
-static void repeat_run(void);
+static void repeat_run(struct hrtimer *timer);
 
 /* The key that repeats, NULL `repeat_kb` for none, when its next repeat is
  * due, in nanoseconds since boot, and the timer that sends it, started for
@@ -61,7 +70,7 @@ static void repeat_run(void);
 static struct input_keyboard *repeat_kb;
 static unsigned int repeat_key;
 static int64_t repeat_due;
-static struct bkl_timer repeat_timer = BKL_TIMER_INIT(repeat_run, BKL_TICK_INPUT);
+static struct hrtimer repeat_timer = HRTIMER_INIT(repeat_run);
 
 /* The repeat's times in milliseconds, as `input_set_repeat` sets them; a
  * period of 0 is no repeat. */
@@ -71,11 +80,43 @@ static int repeat_period_ms = 33;
 /* Whether a mouse of any kind was found. */
 static int mouse_present;
 
-/** Let no key repeat. The caller holds `input_lock`. */
+/*
+ * The keys the console has yet to take, the oldest at `console_first`. What the
+ * console does with a key, its terminal's echo, a signal, the scrollback, needs
+ * the big lock, and a keyboard's report does not wait for that: it leaves the
+ * key here, and whoever gets the lock takes them all in order, the reporter
+ * itself when the lock is free and otherwise `console_timer`. Linux's keyboard
+ * handler leaves its characters in the terminal's flip buffer in the same way,
+ * for a work queue. `console_taking` is set while someone takes them, so that
+ * an interrupt in the middle of one key leaves the next to the same taker.
+ */
+#define CONSOLE_KEYS 64u
+struct console_key {
+    uint16_t code;
+    uint8_t value; /* KD_KEY_* */
+};
+static struct console_key console_keys[CONSOLE_KEYS];
+static unsigned int console_first;
+static volatile unsigned int console_count;
+static int console_taking;
+static struct spinlock console_keys_lock = SPINLOCK_INIT_NAMED("console_keys_lock");
+
+static void console_take(void);
+static struct bkl_timer console_timer = BKL_TIMER_INIT(console_take, BKL_TICK_INPUT);
+
+/** Start the repeat's timer for `repeat_due`, with a little room to share
+ * another interrupt. The caller holds `input_lock`. */
+static void repeat_start(void)
+{
+    hrtimer_start_range(&repeat_timer, repeat_due, TICK_NS / 8);
+}
+
+/** Let no key repeat. The caller holds `input_lock`, which the timer's function
+ * takes before it looks at `repeat_kb`. */
 static void repeat_stop(void)
 {
     repeat_kb = NULL;
-    bkl_timer_stop(&repeat_timer);
+    (void)hrtimer_try_to_cancel(&repeat_timer);
 }
 
 /** The evdev LED bits, 1 << LED_*, of `mask`, LED_* of kd.h. */
@@ -197,32 +238,105 @@ int input_raw_bytes(unsigned int keycode, int value, uint8_t *out)
 }
 
 /**
+ * Take the console's keys, each as `kd_key_event` and as its raw view, until
+ * none is left; nothing when this processor is in the middle of one already.
+ * The caller holds the big lock: the function of `console_timer`.
+ */
+static void console_take(void)
+{
+    struct console_key key;
+    uint8_t raw[3];
+    uint32_t flags;
+    int i, n;
+
+    flags = spin_lock_irqsave(&console_keys_lock);
+    if (console_taking) {
+        spin_unlock_irqrestore(&console_keys_lock, flags);
+        return;
+    }
+    console_taking = 1;
+    while (console_count != 0) {
+        key = console_keys[console_first];
+        console_first = (console_first + 1) % CONSOLE_KEYS;
+        console_count--;
+        spin_unlock_irqrestore(&console_keys_lock, flags);
+        kd_key_event(key.code, key.value);
+        n = input_raw_bytes(key.code, key.value, raw);
+        for (i = 0; i < n; i++) {
+            kd_raw_code(raw[i]);
+        }
+        flags = spin_lock_irqsave(&console_keys_lock);
+    }
+    console_taking = 0;
+    spin_unlock_irqrestore(&console_keys_lock, flags);
+}
+
+/** A key that needs nothing but its count, as every one does while a graphical
+ * session holds the screen, is counted here and not left for later. The queue
+ * cannot fill: each reporter serves it after every key it leaves, and waits for
+ * the lock once it is half full. */
+void input_console_key(unsigned int keycode, int value)
+{
+    unsigned int at;
+    uint32_t flags;
+
+    console_poke();
+    flags = spin_lock_irqsave(&console_keys_lock);
+    if (console_count == 0 && !console_taking && kd_key_off(keycode, value)) {
+        spin_unlock_irqrestore(&console_keys_lock, flags);
+        return;
+    }
+    if (console_count < CONSOLE_KEYS) {
+        at = (console_first + console_count) % CONSOLE_KEYS;
+        console_keys[at].code = (uint16_t)keycode;
+        console_keys[at].value = (uint8_t)value;
+        console_count++;
+    }
+    spin_unlock_irqrestore(&console_keys_lock, flags);
+}
+
+void input_console_serve(void)
+{
+    if (console_count == 0) {
+        return;
+    }
+    if (console_count >= CONSOLE_KEYS / 2) {
+        bkl_enter();
+    } else if (!bkl_try_enter()) {
+        bkl_timer_at(&console_timer, rtc_monotonic_ns());
+        return;
+    }
+    console_take();
+    bkl_exit();
+}
+
+void input_console_flush(void)
+{
+    bkl_enter();
+    console_take();
+    bkl_exit();
+}
+
+/**
  * Give one accepted event of `kb`, `value` KD_KEY_*, to its consumers in
  * input.h's order: the event device, with MSC_SCAN `scan` first when
- * `has_scan`; the console's keyboard, which translates it; and the
- * console's raw view. Every event ends a suspend and puts off the blanking,
- * as a key always has.
+ * `has_scan`, and the console, which takes it once the caller, who holds
+ * `input_lock`, has let that go and calls `input_console_serve`. Every event
+ * ends a suspend and puts off the blanking, as a key always has.
  */
 static void deliver(struct input_keyboard *kb, unsigned int keycode, int value, uint32_t scan,
                     int has_scan)
 {
-    uint8_t raw[3];
-    int i, n;
-
     suspend_wake();
-    console_poke();
     if (has_scan) {
         evdev_report(kb->dev, EV_MSC, MSC_SCAN, (int32_t)scan);
     }
     evdev_report(kb->dev, EV_KEY, (uint16_t)keycode, value);
     evdev_report(kb->dev, EV_SYN, SYN_REPORT, 0);
     if (evdev_grabbed(kb->dev)) {
-        return;
-    }
-    kd_key_event(kb, keycode, value);
-    n = input_raw_bytes(keycode, value, raw);
-    for (i = 0; i < n; i++) {
-        kd_raw_code(raw[i]);
+        console_poke();
+    } else {
+        input_console_key(keycode, value);
     }
 }
 
@@ -254,23 +368,11 @@ void input_written(uint16_t type, uint16_t code, int32_t value)
         }
         return;
     case EV_KEY:
-        input_console_key(NULL, code, value);
+        input_console_key(code, value);
+        input_console_serve();
         return;
     default:
         return;
-    }
-}
-
-void input_console_key(const void *device, unsigned int keycode, int value)
-{
-    uint8_t raw[3];
-    int i, n;
-
-    console_poke();
-    kd_key_event(device, keycode, value);
-    n = input_raw_bytes(keycode, value, raw);
-    for (i = 0; i < n; i++) {
-        kd_raw_code(raw[i]);
     }
 }
 
@@ -288,28 +390,19 @@ static int modifier_index(unsigned int keycode)
 }
 
 /**
- * `input_key_event`, with MSC_SCAN `scan` reported only when `has_scan`:
- * the held keys, the modifiers' counts and the repeat change under the lock,
- * and the event goes out after it.
+ * Change the held key `keycode` of `kb`, below the bitmap's end and not 0, the
+ * modifiers' counts and the repeat, and give the event to its consumers;
+ * nothing for a press of a key held already or a release of one that is not.
+ * The caller holds `input_lock`.
  */
-static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down,
-                      int has_scan)
+static void key_change(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down,
+                       int has_scan)
 {
     uint8_t bit = (uint8_t)(1u << (keycode & 7));
     uint8_t *held = &kb->down[keycode >> 3];
-    uint32_t flags;
-    int mod;
+    int mod = modifier_index(keycode);
 
-    if (keycode == 0 || keycode >= INPUT_KEY_BYTES * 8) {
-        if (has_scan) {
-            evdev_report_key(kb->dev, scan, 0, down);
-        }
-        return;
-    }
-    mod = modifier_index(keycode);
-    flags = spin_lock_irqsave(&input_lock);
     if (down ? (*held & bit) != 0 : (*held & bit) == 0) {
-        spin_unlock_irqrestore(&input_lock, flags);
         return;
     }
     if (down) {
@@ -320,7 +413,7 @@ static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int key
             repeat_kb = kb;
             repeat_key = keycode;
             repeat_due = rtc_monotonic_ns() + (int64_t)repeat_delay_ms * 1000000;
-            bkl_timer_at(&repeat_timer, repeat_due);
+            repeat_start();
         }
     } else {
         *held &= (uint8_t)~bit;
@@ -331,8 +424,22 @@ static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int key
             repeat_stop();
         }
     }
-    spin_unlock_irqrestore(&input_lock, flags);
     deliver(kb, keycode, down ? KD_KEY_PRESS : KD_KEY_RELEASE, scan, has_scan);
+}
+
+/** `input_key_event`, with MSC_SCAN `scan` reported only when `has_scan`. */
+static void key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down,
+                      int has_scan)
+{
+    uint32_t flags = spin_lock_irqsave(&input_lock);
+
+    if (keycode != 0 && keycode < INPUT_KEY_BYTES * 8) {
+        key_change(kb, scan, keycode, down, has_scan);
+    } else if (has_scan) {
+        evdev_report_key(kb->dev, scan, 0, down);
+    }
+    spin_unlock_irqrestore(&input_lock, flags);
+    input_console_serve();
 }
 
 void input_key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keycode, int down)
@@ -358,50 +465,45 @@ int input_keyboard_release(struct evdev *dev, unsigned int keycode)
     for (kb = keyboards; kb && kb->dev != dev; kb = kb->next) {
     }
     held = kb && (kb->down[keycode >> 3] & (1u << (keycode & 7))) != 0;
-    spin_unlock_irqrestore(&input_lock, flags);
     if (held) {
-        key_event(kb, 0, keycode, 0, 0);
+        key_change(kb, 0, keycode, 0, 0);
     }
+    spin_unlock_irqrestore(&input_lock, flags);
+    input_console_serve();
     return held;
 }
 
 /**
  * Send the repeats of the held key due by now, the function of
- * `repeat_timer`: a repeat goes out as `input_key_event`'s events do, with the
- * value KD_KEY_REPEAT, and the next is due a period after the last was due,
- * not after the run that sent it, so that a late run keeps a 33 ms period on
- * average. A run that comes late sends at most four and starts the count again
- * from now. A key whose repeat comes due while the period is 0 repeats no more
- * until it is pressed again, as on Linux, whose timer is not started then.
+ * `repeat_timer`, which runs with interrupts off and without the big lock: a
+ * repeat goes out as `input_key_event`'s events do, with the value
+ * KD_KEY_REPEAT, and the next is due a period after the last was due, not after
+ * the run that sent it, so that a late run keeps a 33 ms period on average. A
+ * run that comes late sends at most four and starts the count again from now. A
+ * key whose repeat comes due while the period is 0 repeats no more until it is
+ * pressed again, as on Linux, whose timer is not started then.
  */
-static void repeat_run(void)
+static void repeat_run(struct hrtimer *timer)
 {
-    struct input_keyboard *kb;
     int64_t now = rtc_monotonic_ns(), period;
-    unsigned int key;
     uint32_t flags;
     int sent;
 
-    for (sent = 0;; sent++) {
-        flags = spin_lock_irqsave(&input_lock);
-        kb = repeat_kb;
-        key = repeat_key;
-        period = (int64_t)repeat_period_ms * 1000000;
-        if (!kb || period <= 0) {
-            break;
+    (void)timer;
+    flags = spin_lock_irqsave(&input_lock);
+    period = (int64_t)repeat_period_ms * 1000000;
+    if (repeat_kb && period > 0) {
+        for (sent = 0; sent < 4 && now >= repeat_due; sent++) {
+            deliver(repeat_kb, repeat_key, KD_KEY_REPEAT, 0, 0);
+            repeat_due += period;
         }
-        if (now < repeat_due || sent == 4) {
-            if (now >= repeat_due) {
-                repeat_due = now + period;
-            }
-            bkl_timer_at(&repeat_timer, repeat_due);
-            break;
+        if (now >= repeat_due) {
+            repeat_due = now + period;
         }
-        repeat_due += period;
-        spin_unlock_irqrestore(&input_lock, flags);
-        deliver(kb, key, KD_KEY_REPEAT, 0, 0);
+        repeat_start();
     }
     spin_unlock_irqrestore(&input_lock, flags);
+    input_console_serve();
 }
 
 void input_keyboard_attach(struct input_keyboard *kb, const char *name, const char *phys,
@@ -447,12 +549,13 @@ void input_keyboard_detach(struct input_keyboard *kb)
     if (repeat_kb == kb) {
         repeat_stop();
     }
-    spin_unlock_irqrestore(&input_lock, flags);
     for (code = 1; code < INPUT_KEY_BYTES * 8; code++) {
         if (kb->down[code >> 3] & (1u << (code & 7))) {
-            key_event(kb, 0, code, 0, 0);
+            key_change(kb, 0, code, 0, 0);
         }
     }
+    spin_unlock_irqrestore(&input_lock, flags);
+    input_console_serve();
     evdev_unregister(kb->dev);
     kb->dev = NULL;
     kb->prefix = 0;

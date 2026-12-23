@@ -185,7 +185,8 @@ static int kd_mode_translates(int mode)
     return mode == K_XLATE || mode == K_UNICODE;
 }
 
-/** Put the keyboard in mode `mode`, K_*, now: stop a held key's repeat and,
+/** Put the keyboard in mode `mode`, K_*, now: have the console take the keys
+ * that came before it in the old mode, stop a held key's repeat and,
  * when `flush` is set, discard the console's unread input, as Linux does
  * after KDSKBMODE. Leaving a mode that does not translate rebuilds the
  * translator's held modifiers from the keys down now, since it saw none of
@@ -202,6 +203,7 @@ static int32_t kd_apply_mode(int mode, int flush)
         return -EINVAL;
     }
     kd_init();
+    input_console_flush();
     map.entry = kd_entry;
     map.ctx = NULL;
     map.func = funcs;
@@ -834,7 +836,35 @@ static void kd_send(const char *buf, unsigned int n)
     }
 }
 
-void kd_key_event(const void *device, unsigned int keycode, int value)
+/** Count the keyboards that hold `keycode` for its event `value`. Returns
+ * whether, after a release, another still holds it. The caller holds
+ * `kd_lock`. */
+static int kd_count(unsigned int keycode, int value)
+{
+    if (keycode < KM_NR_KEYS && value == KD_KEY_PRESS && kd_holders[keycode] < 0xFFu) {
+        kd_holders[keycode]++;
+    } else if (keycode < KM_NR_KEYS && value == KD_KEY_RELEASE && kd_holders[keycode] != 0) {
+        return --kd_holders[keycode] != 0;
+    }
+    return 0;
+}
+
+int kd_key_off(unsigned int keycode, int value)
+{
+    uint32_t flags = spin_lock_irqsave(&kd_lock);
+    int off = kd_mode == K_OFF;
+
+    if (off) {
+        (void)kd_count(keycode, value);
+    }
+    spin_unlock_irqrestore(&kd_lock, flags);
+    if (off && keycode == KEY_ESC && value == KD_KEY_PRESS) {
+        klog_quiet_ask("Esc");
+    }
+    return off;
+}
+
+void kd_key_event(unsigned int keycode, int value)
 {
     struct keymap map;
     struct keymap_result res;
@@ -843,19 +873,14 @@ void kd_key_event(const void *device, unsigned int keycode, int value)
     unsigned int old_leds;
     uint32_t flags;
     int mode;
-    int still_held = 0;
+    int still_held;
 
-    (void)device;
     if (keycode == KEY_ESC && value == KD_KEY_PRESS) {
         klog_quiet_ask("Esc");
     }
     flags = spin_lock_irqsave(&kd_lock);
     mode = kd_mode;
-    if (keycode < KM_NR_KEYS && value == KD_KEY_PRESS && kd_holders[keycode] < 0xFFu) {
-        kd_holders[keycode]++;
-    } else if (keycode < KM_NR_KEYS && value == KD_KEY_RELEASE && kd_holders[keycode] != 0) {
-        still_held = --kd_holders[keycode] != 0;
-    }
+    still_held = kd_count(keycode, value);
     spin_unlock_irqrestore(&kd_lock, flags);
     if (mode == K_MEDIUMRAW) {
         if (keycode > 0x3FFFu) {

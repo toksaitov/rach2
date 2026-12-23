@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/tick.c rach2/sys/kbd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c tests/host/compat/hrtimer_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * The file is included whole. Its consumers are models: the event devices,
@@ -16,6 +16,7 @@
 
 #include "input.c"
 #include "compat/bkltimer_host.h"
+#include "compat/hrtimer_host.h"
 
 int printf(const char *format, ...);
 
@@ -58,11 +59,53 @@ void kirq_restore(uint32_t flags)
 /* The key events the console's keyboard took since `clear`. */
 #define MAX_EVENTS 256
 static struct {
-    const void *device;
     unsigned int keycode;
     int value;
 } kd_events[MAX_EVENTS];
 static int n_kd;
+
+/* The big lock: whether another processor holds it, how deep this one does,
+ * and the times it was waited for. */
+static int bkl_other;
+static int bkl_depth;
+static int bkl_waits;
+
+/** Take the lock unless a row has another processor hold it. */
+int bkl_try_enter(void)
+{
+    if (bkl_other) {
+        return 0;
+    }
+    bkl_depth++;
+    return 1;
+}
+
+/** Take the lock, counting a wait, which ends with the lock free. */
+void bkl_enter(void)
+{
+    bkl_waits += bkl_other;
+    bkl_other = 0;
+    bkl_depth++;
+}
+
+/** Give one level back. */
+void bkl_exit(void)
+{
+    bkl_depth--;
+}
+
+/* Whether the console's keyboard is in K_OFF, and the keys it counted there. */
+static int kd_is_off;
+static int n_counted;
+
+/** Count one key in K_OFF, and take none in any other mode. */
+int kd_key_off(unsigned int keycode, int value)
+{
+    (void)keycode;
+    (void)value;
+    n_counted += kd_is_off;
+    return kd_is_off;
+}
 
 /* The events the event devices took since `clear`. */
 static struct {
@@ -178,11 +221,27 @@ int evdev_grabbed(struct evdev *dev)
     return dev != NULL && dev == grabbed_dev;
 }
 
-/** Record one key event of the console's keyboard. */
-void kd_key_event(const void *device, unsigned int keycode, int value)
+/* A key that an interrupt brings while the console takes another, or 0. */
+static unsigned int key_meanwhile;
+
+/** Record one key event of the console's keyboard, which comes under the big
+ * lock and no spinlock, one at a time. */
+void kd_key_event(unsigned int keycode, int value)
 {
+    static int inside;
+    unsigned int next = key_meanwhile;
+
+    CHECK("the console takes a key under the big lock alone",
+          bkl_depth > 0 && !input_lock.locked && !console_keys_lock.locked);
+    CHECK("and one at a time", !inside);
+    inside = 1;
+    if (next) {
+        key_meanwhile = 0;
+        input_console_key(next, KD_KEY_PRESS);
+        input_console_serve();
+    }
+    inside = 0;
     if (n_kd < MAX_EVENTS) {
-        kd_events[n_kd].device = device;
         kd_events[n_kd].keycode = keycode;
         kd_events[n_kd].value = value;
         n_kd++;
@@ -233,6 +292,7 @@ static void tick_to(uint32_t to)
 {
     while (clock_ms != to) {
         clock_ms++;
+        (void)hrtimers_pass();
         (void)bkl_timers_pass();
     }
 }
@@ -243,6 +303,7 @@ static void tick_by_10ms(uint32_t to)
 {
     while (clock_ms != to) {
         clock_ms += 10u;
+        (void)hrtimers_pass();
         (void)bkl_timers_pass();
     }
 }
@@ -310,7 +371,7 @@ static void test_state(struct input_keyboard *kb1, struct input_keyboard *kb2)
     key(kb2, KEY_A, 1);
     key(kb2, KEY_A, 0);
     CHECK("one keyboard's shift is held for another's key",
-          input_modifiers() == INPUT_MOD_SHIFTL && last_press(KEY_A) && kd_events[1].device == kb2);
+          input_modifiers() == INPUT_MOD_SHIFTL && last_press(KEY_A));
     key(kb2, KEY_LEFTSHIFT, 1);
     key(kb1, KEY_LEFTSHIFT, 0);
     CHECK("the left shift stays held while another keyboard holds it",
@@ -339,7 +400,6 @@ static void test_state(struct input_keyboard *kb1, struct input_keyboard *kb2)
     key(kb1, KEY_A, 0);
     CHECK("a press of a held key and a release of a free one are dropped",
           n_kd == 2 && kd_count(KD_KEY_PRESS) == 1 && kd_count(KD_KEY_RELEASE) == 1);
-    CHECK("the console's keyboard is told which keyboard", kd_events[0].device == kb1);
 }
 
 /** A set-1 keyboard's keymap, as Linux's atkbd keeps one: read and changed
@@ -390,8 +450,7 @@ static void test_set1(struct input_keyboard *kb1, struct input_keyboard *kb2)
     input_set1_event(kb2, 0x48);
     input_set1_event(kb1, 0x48);
     CHECK("a prefix is kept for its own keyboard",
-          n_kd == 2 && kd_events[0].keycode == 0x48 && kd_events[0].device == kb2 &&
-              kd_events[1].keycode == KEY_UP && kd_events[1].device == kb1);
+          n_kd == 2 && kd_events[0].keycode == 0x48 && kd_events[1].keycode == KEY_UP);
     CHECK("an extended key goes to the raw view after E0", raw_is("\x48\xe0\x48"));
     input_set1_event(kb2, 0xC8);
     input_set1_event(kb1, 0xE0);
@@ -544,9 +603,8 @@ static void test_repeat(struct input_keyboard *kb1, struct input_keyboard *kb2)
     tick_to(AT(1600));
     CHECK("another key's press takes the repeat", kd_count(KD_KEY_REPEAT) == 0 && n_kd == 1);
     tick_to(AT(1700));
-    CHECK("and repeats after its own delay", kd_count(KD_KEY_REPEAT) == 1 &&
-                                                 kd_events[n_kd - 1].keycode == KEY_B &&
-                                                 kd_events[n_kd - 1].device == kb2);
+    CHECK("and repeats after its own delay",
+          kd_count(KD_KEY_REPEAT) == 1 && kd_events[n_kd - 1].keycode == KEY_B);
     key(kb1, KEY_A, 0);
     clear();
     tick_to(AT(1800));
@@ -568,7 +626,7 @@ static void test_repeat(struct input_keyboard *kb1, struct input_keyboard *kb2)
     key(kb1, KEY_A, 1);
     tick_to(AT(4250));
     clock_ms = AT(5250);
-    CHECK("a late run comes once", bkl_timers_pass() == 1);
+    CHECK("a late run comes once", hrtimers_pass() == 1);
     CHECK("and sends at most four", kd_count(KD_KEY_REPEAT) == 5);
     tick_to(AT(5280));
     CHECK("and counts again from then", kd_count(KD_KEY_REPEAT) == 5);
@@ -600,16 +658,82 @@ static void test_repeat_off(struct input_keyboard *kb1)
     tick_to(AT(8000));
     CHECK("a period of 0 is no repeat", kd_count(KD_KEY_REPEAT) == 0);
     input_set_repeat(250, 33);
-    CHECK("whose timer has ended", bkl_timer_left(&repeat_timer) < 0);
+    CHECK("whose timer has ended", hrtimer_left(&repeat_timer) < 0);
     tick_to(AT(8500));
     CHECK("a period set later repeats no key held before", kd_count(KD_KEY_REPEAT) == 0);
     key(kb1, KEY_A, 0);
     key(kb1, KEY_A, 1);
     tick_to(AT(8783));
     CHECK("but the next one pressed", kd_count(KD_KEY_REPEAT) == 2);
-    CHECK("the timer waits for one repeat", bkl_timer_left(&repeat_timer) > 0);
+    CHECK("the timer waits for one repeat", hrtimer_left(&repeat_timer) > 0);
     key(kb1, KEY_A, 0);
-    CHECK("and is stopped at the release", bkl_timer_left(&repeat_timer) < 0);
+    CHECK("and is stopped at the release", hrtimer_left(&repeat_timer) < 0);
+}
+
+/** Keys that come while another processor holds the big lock: the event device
+ * has them at once, and the console takes them in order later, from its timer,
+ * before a change of its mode, or from a reporter that waits for the lock once
+ * half the queue is full; a key in K_OFF needs none of it. */
+static void test_busy(struct input_keyboard *kb1)
+{
+    unsigned int i;
+
+    clear();
+    bkl_other = 1;
+    key(kb1, KEY_A, 1);
+    key(kb1, KEY_A, 0);
+    CHECK("busy: the event device has both events at once", n_ev == 6);
+    CHECK("busy: the console has none and nobody waited",
+          n_kd == 0 && n_raw == 0 && bkl_waits == 0 && bkl_depth == 0);
+    CHECK("busy: its timer is started", bkl_timer_left(&console_timer) >= 0);
+    bkl_other = 0;
+    bkl_depth = 1;
+    (void)bkl_timers_pass();
+    bkl_depth = 0;
+    CHECK("busy: the timer gives it both in order",
+          n_kd == 2 && kd_events[0].value == KD_KEY_PRESS && kd_events[1].value == 0 &&
+              raw_is("\x1e\x9e"));
+
+    clear();
+    bkl_other = 1;
+    key(kb1, KEY_A, 1);
+    bkl_other = 0;
+    key(kb1, KEY_A, 0);
+    CHECK("busy: a later key's reporter gives the earlier first",
+          n_kd == 2 && kd_events[0].value == KD_KEY_PRESS);
+    (void)bkl_timers_pass();
+    CHECK("busy: and the timer then finds nothing", n_kd == 2);
+
+    clear();
+    bkl_other = 1;
+    key(kb1, KEY_A, 1);
+    kd_is_off = 1;
+    key(kb1, KEY_A, 0);
+    CHECK("busy: a key in K_OFF waits behind an earlier one", n_kd == 0 && n_counted == 0);
+    input_console_flush();
+    CHECK("busy: a flush takes both", n_kd == 2 && bkl_waits == 1);
+    bkl_other = 1;
+    key(kb1, KEY_B, 1);
+    key(kb1, KEY_B, 0);
+    CHECK("busy: with none before it a key in K_OFF is counted at once",
+          n_kd == 2 && n_counted == 2 && console_count == 0);
+    kd_is_off = 0;
+
+    clear();
+    bkl_waits = 0;
+    for (i = 0; i < CONSOLE_KEYS / 2; i++) {
+        CHECK("busy: no reporter waits before half the queue", bkl_waits == 0);
+        key(kb1, KEY_A, (i & 1u) == 0);
+    }
+    CHECK("busy: one waits then, and no key is lost",
+          bkl_waits == 1 && n_kd == (int)(CONSOLE_KEYS / 2) && console_count == 0);
+
+    clear();
+    key_meanwhile = KEY_C;
+    key(kb1, KEY_B, 1);
+    CHECK("busy: a key that comes in the middle of another follows it",
+          n_kd == 2 && kd_events[0].keycode == KEY_B && kd_events[1].keycode == KEY_C);
+    key(kb1, KEY_B, 0);
 }
 
 /* The times a keyboard's driver was told that the LEDs changed. */
@@ -662,6 +786,7 @@ int main(void)
     test_repeat(&kb1, &kb2);
     test_repeat_off(&kb1);
     test_written(&kb1);
+    test_busy(&kb1);
     test_detach(&kb1, &kb2);
 
     if (fails == 0) {

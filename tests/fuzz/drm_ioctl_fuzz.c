@@ -627,12 +627,15 @@ void input_set_repeat(int delay_ms, int period_ms)
 }
 
 /** The harness has no console, so a key of a device goes nowhere. */
-void input_console_key(const void *device, unsigned int keycode, int value)
+void input_console_key(unsigned int keycode, int value)
 {
-    (void)device;
     (void)keycode;
     (void)value;
 }
+
+/** No key waits for the console. */
+void input_console_serve(void)
+{}
 
 /**
  * Take an event a program wrote to a keyboard's node, or an LED or repeat
