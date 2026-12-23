@@ -383,7 +383,7 @@ static void reused(void)
     static const char *const names[2] = {"A", "B"};
     static char block[BLOCK];
     pthread_t t[2];
-    uint32_t n, i;
+    uint32_t n, i, before = failures;
     struct stat st;
     int fd;
 
@@ -402,7 +402,7 @@ static void reused(void)
             refused("pthread_create");
         }
     }
-    for (n = 1; n <= REUSES || (whole < REUSES && failures == 0); n++) {
+    for (n = 1; n <= REUSES || (whole < REUSES && failures == before); n++) {
         if (close(number) != 0) {
             fail("reused", "close of the number");
         }
