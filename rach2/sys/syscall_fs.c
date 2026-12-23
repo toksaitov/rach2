@@ -597,13 +597,30 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
+/** The big lock is taken as `fd_teardown` takes it: a description that
+ * another descriptor has is let go in one atomic step, and the last one of an
+ * object marked unlocked, or of a file `file_vfs_unlocked` admits, ends
+ * without it. */
 void fd_release_backing(fd_entry_t *e)
 {
+    int big;
+
     if (!e) {
         return;
     }
     (void)fd_close_locks(e, 0);
+    if (e->ofd && e->type != FD_TYPE_SOCKET && !fd_orphanable(e) &&
+        fd_ofd_unref_unless_last(e->ofd)) {
+        return;
+    }
+    big = !file_ops_unlocked(e) && !file_vfs_unlocked(e);
+    if (big) {
+        bkl_enter();
+    }
     fd_release_objects(e);
+    if (big) {
+        bkl_exit();
+    }
 }
 
 /**
@@ -25182,14 +25199,21 @@ again:
 
 /** Release the node's hold and the mount's count that `fs_socket_bind`
  * kept, and with the last count unmount the mount if no live namespace sees
- * it, as the close of its last description does (`vfs_reap_detached`). */
+ * it, as the close of a description does (`vfs_desc_drop`), and like it
+ * under the big lock only for a type whose `put` needs it (`ofd_end_big`,
+ * fd.c). */
 void fs_socket_unbind(struct vfs_ref *ref)
 {
     struct vfs_mount *mnt = ref->mnt;
+    int big = !vfs_mount_base(mnt)->type->reads_unlocked;
 
+    if (big) {
+        bkl_enter();
+    }
     vfs_ref_put(ref);
-    if (vfs_mount_put(mnt) == 0) {
-        vfs_reap_detached();
+    vfs_desc_drop(mnt);
+    if (big) {
+        bkl_exit();
     }
 }
 
