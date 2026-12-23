@@ -72,15 +72,36 @@ void mmn_unregister(struct mmn_range *r)
     r->pprev = NULL;
 }
 
+int mmn_meets(const struct mm *mm, uintptr_t start, uintptr_t end)
+{
+    const struct mmn_range *r;
+
+    for (r = mm->notify; r; r = r->next) {
+        if (r->start < end && start < r->end) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /** The next range is read before the call, since a callback may unregister
  * its own range, which clears that range's link. The walk and the calls
- * are made under the big lock, taken when the caller runs without it. */
+ * are made under the big lock, taken when the caller runs without it, once
+ * a look under the page-table lock has found a range that hears of the
+ * change. */
 void mmn_notify(struct mm *mm, int event, uintptr_t start, uintptr_t end)
 {
     struct mmn_range *r, *next;
-    int taken;
+    uint32_t flags;
+    int taken, any;
 
     if (!mm || start >= end || !mm->notify) {
+        return;
+    }
+    flags = mm_ptl_lock(mm);
+    any = mmn_meets(mm, start, end);
+    mm_ptl_unlock(mm, flags);
+    if (!any) {
         return;
     }
     taken = !bkl_held();

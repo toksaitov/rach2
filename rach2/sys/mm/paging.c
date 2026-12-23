@@ -3230,7 +3230,7 @@ struct page_change {
  * Begin the second phase of a change of the present entry of `mm` at
  * `page`, by a holder of the regions' lock to read: the ranges registered
  * on the space are told of `event` first, unless it is 0, and then the
- * page-table lock is taken. When the space has a range the big lock is
+ * page-table lock is taken. When a range meets the page the big lock is
  * held from the notice to the change (notify.h), so that a driver that
  * reads entries under it sees each page before the change or hears of it
  * after, as Linux's wp_page_copy calls mmu_notifier_invalidate_range_start
@@ -3238,13 +3238,18 @@ struct page_change {
  * that gives the page a new frame (`event` set) counts itself under way
  * from before the notice to the end (`mmn_change_begin`), for a driver
  * that reads entries without the big lock. 0; or -1, with nothing held,
- * when a range was registered after the space was seen without one, and
- * the change is made again.
+ * when a range was registered over the page after the look that found none,
+ * and the change is made again.
  */
 static int page_change_begin(struct mm *mm, struct page_change *c, int event, uintptr_t page)
 {
-    int ranges = mm->notify != NULL;
+    int ranges = 0;
 
+    if (mm->notify) {
+        c->flags = mm_ptl_lock(mm);
+        ranges = mmn_meets(mm, page, page + PAGE_SIZE);
+        mm_ptl_unlock(mm, c->flags);
+    }
     c->bkl = ranges && !bkl_held();
     c->counted = ranges && event;
     if (c->bkl) {
@@ -3255,7 +3260,7 @@ static int page_change_begin(struct mm *mm, struct page_change *c, int event, ui
         mmn_notify(mm, event, page, page + PAGE_SIZE);
     }
     c->flags = mm_ptl_lock(mm);
-    if (!ranges && mm->notify) {
+    if (!ranges && mmn_meets(mm, page, page + PAGE_SIZE)) {
         mm_ptl_unlock(mm, c->flags);
         return -1;
     }

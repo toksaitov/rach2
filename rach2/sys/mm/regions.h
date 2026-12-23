@@ -17,8 +17,9 @@
  *
  * The big lock is not held across the change. It is taken only around the steps
  * that reach what has no lock of its own (Locking in sys/proc/Readme.md): the
- * change notice's list and calls (`mmn_notify`); the release of the files whose
- * last region went (`mm_reap`); and the caches' balance (`regions_balance`).
+ * change notice's calls, when a driver's range meets the change (`mmn_notify`);
+ * the release of the files whose last region went (`mm_reap`); and the caches'
+ * balance (`regions_balance`).
  */
 #ifndef _REGIONS_H_
 #define _REGIONS_H_
