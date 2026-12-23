@@ -459,9 +459,10 @@ int32_t smp_profile_store(void *data, const char __user *buf, uint32_t len);
  * posted, the timers of the load average, the pressure and free memory, `LOAD`,
  * and the other services, `NETDEV` to `KLOG`, most by a timer of each. `REARM`,
  * the boot processor's question to those without one when they are next due,
- * takes no big lock. `NESTED` counts the ticks whose locked part ran inside a
- * hold the interrupted code already had, with that part's time, which the rows
- * count too: such time is the interrupted hold's, not vector 32's.
+ * which itself needs no lock. `NESTED` counts the ticks whose locked
+ * part ran inside a hold the interrupted code already had, with that part's
+ * time, which the rows count too: such time is the interrupted hold's, not
+ * vector 32's.
  *
  * The rows from `INTERRUPT` count the local timer's interrupts whole and by
  * their parts outside the lock, on every processor, and overlap the rows of
