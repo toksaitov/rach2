@@ -3976,6 +3976,14 @@ static void dup_fill(fd_entry_t *dst, const fd_entry_t *src, int cloexec)
     }
 }
 
+/** Whether a duplicate of `src` needs the big lock: that of a socket, whose
+ * reference count it guards, and of a file of the KRFFS root, whose holders
+ * it counts. */
+static int dup_big(const fd_entry_t *src)
+{
+    return src->type == FD_TYPE_SOCKET || src->node != NULL;
+}
+
 /* `proc_fd_share`'s flag for an O_PATH descriptor, above every O_ flag. */
 #define PROC_FD_SHARE_PATH 0x40000000
 
@@ -10462,13 +10470,14 @@ long sys_readv(isr_params_t *params)
  * the status flags, and the object behind it with its vtable; a socket
  * gains a reference. FD_CLOEXEC is clear on the copy and FD_FLAG_PATH is
  * kept, so the copy of an O_PATH descriptor is one too. The fresh
- * description the allocation made is dropped for the shared one.
+ * description the allocation made is dropped for the shared one. Runs
+ * without the big lock but for a source that needs it (`dup_big`).
  */
 long sys_dup(isr_params_t *params)
 {
     int oldfd = (int)SC_ARG(params, 0);
     fd_entry_t *entry;
-    int newfd;
+    int newfd, big;
 
     if (!current_proc) {
         return -ESRCH;
@@ -10481,7 +10490,14 @@ long sys_dup(isr_params_t *params)
     if (newfd < 0) {
         return newfd;
     }
+    big = dup_big(entry);
+    if (big) {
+        bkl_enter();
+    }
     dup_fill(fd_slot(current_proc->fds, newfd), entry, 0);
+    if (big) {
+        bkl_exit();
+    }
     fd_install(current_proc->fds, newfd);
     return newfd;
 }
@@ -10531,12 +10547,16 @@ static int32_t dup_clear(int fd, const fd_entry_t *nw)
  * installs the file it looked up: the call holds `oldfd`, so a close of it
  * by another thread leaves it to the call. Then it is published in one
  * step (`dup_clear`), and a reference it took goes back when it is not.
+ * The table's lock covers the publishing, and what the number had open is
+ * released as close(2) releases it, so the call needs the big lock only
+ * for a source whose count it guards (`dup_big`).
  */
 static long dup_to(int oldfd, int newfd, int cloexec)
 {
     fd_entry_t *old_entry;
     fd_entry_t nw;
     int32_t rc;
+    int big;
 
     if (!current_proc) {
         return -ESRCH;
@@ -10555,14 +10575,20 @@ static long dup_to(int oldfd, int newfd, int cloexec)
     if (rc != 0) {
         return rc;
     }
+    big = dup_big(old_entry);
+    if (big) {
+        bkl_enter();
+    }
     k_memset(&nw, 0, sizeof(nw));
     dup_fill(&nw, old_entry, cloexec);
     rc = dup_clear(newfd, &nw);
     if (rc != 0) {
         fd_peek_drop(&nw);
-        return rc;
     }
-    return newfd;
+    if (big) {
+        bkl_exit();
+    }
+    return rc != 0 ? rc : newfd;
 }
 
 /** dup2(2): argument 0 copied to argument 1 (`dup_to`). */
@@ -20814,7 +20840,7 @@ static int fcntl_big(const fd_entry_t *entry, int cmd)
         return entry->ofd && entry->ofd->vmnt && !file_vfs_unlocked(entry);
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
-        return entry->type == FD_TYPE_SOCKET || entry->node != NULL;
+        return dup_big(entry);
     case F_ADD_SEALS:
     case F_GET_SEALS:
     case F_SETPIPE_SZ:

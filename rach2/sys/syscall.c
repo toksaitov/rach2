@@ -27,6 +27,7 @@
 #include "proc/futex.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
+#include "proc/pidfd.h"
 #include "proc/seccomp.h"
 #include "proc/smp.h"
 #include "proc/ns.h"
@@ -4046,16 +4047,29 @@ static void syscall_clock_unlock(void)
  * Mark the calls that touch only what has a lock of its own or belongs to
  * the calling thread to run without the big lock, native and i386: getrandom
  * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, eventfd and eventfd2 fill a description of
- * their own in a slot of the descriptor table, and prctl takes the big lock
- * itself for the options that change more than the thread (`sys_prctl`). A
- * program's threads make hundreds of these as they start, and on Linux none
- * of them waits for another processor's call.
+ * under the working directory's, and prctl takes the big lock itself for the
+ * options that change more than the thread (`sys_prctl`). The others make or
+ * copy a descriptor. Each fills a record and a description of its own in a
+ * slot it reserved under the descriptor table's lock: eventfd, epoll_create
+ * and signalfd nothing more, pipe on the list of pipes and inotify_init on
+ * that of the instances under the list's lock, which inotify_rm_watch takes
+ * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
+ * dup2 and dup3 take the big lock themselves for a source whose count it
+ * guards (`dup_big`). A program's threads make hundreds of these calls as
+ * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getrandom, sys_getcwd, sys_eventfd, sys_eventfd2, sys_prctl,
+        sys_getrandom,     sys_getcwd,
+        sys_prctl,         sys_eventfd,
+        sys_eventfd2,      sys_epoll_create,
+        sys_epoll_create1, sys_pipe,
+        sys_pipe2,         sys_signalfd,
+        sys_signalfd4,     sys_inotify_init,
+        sys_inotify_init1, sys_inotify_rm_watch,
+        sys_pidfd_open,    sys_dup,
+        sys_dup2,          sys_dup3,
     };
     uint32_t i;
 
