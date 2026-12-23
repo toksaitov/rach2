@@ -5,7 +5,7 @@ What the driver's changes of names cost at f35a128555 and by which design, read 
 * **The order of writes is a fault of design, and a journal is its cure** (chapter 1). Whether it is built is the owner's decision; nothing of it is begun. At 14:53 of the same day task 6897 advised against a journal, for the sake of Steam's start alone; this page takes the place of that advice.
 * **"Cheaper names" is not one piece of work but the sum of five faults.** Only chapter 4 is a piece of its own that stays right after the cures of the others.
 * **Names do not scale.** Four processes that work in directories of their own do together little more than one.
-* **Done on the same day:** a directory is shared by those who read it (chapter 2), and one search finds a double and the room (chapter 4). The rest of the page describes the driver as it was before.
+* **Done on the same day:** a directory is shared by those who read it (chapter 2), one search finds a double and the room (chapter 4), and these calls take no big lock (chapter 3). The rest of the page describes the driver as it was before.
 
 ## Where the time goes
 
@@ -41,7 +41,7 @@ So the lock is not what makes one start slow.
 * `rename`, `unlink` and `rmdir` wait for the disk in the call, so four gain there.
 * Linux is not free of it either: four creates on its ext4 (20) and four listings of its tmpfs (15 against 1.3). Why was not traced.
 
-`sh writes/names-scale.sh KERNEL PROGRAM [MODULES]` makes the table again in some 10 s; the head of the script says how. It is the measure for each step below and for the tasks of plan.md that touch names: four should cost what one does. `writes/names-race.sh` is the proof beside it: listings and lookups of one directory while others make, link, rename and remove names in it. The samples of functions named below are of an earlier form of the program, with the profile of kernel time on.
+`sh writes/names-scale.sh KERNEL PROGRAM [MODULES]` makes the table again in some 10 s; the head of the script says how. It is the measure for each step below and for the tasks of plan.md that touch names: four should cost what one does. `writes/names-race.sh` is the proof beside it: listings and lookups of one directory while others make, link, rename and remove names in it. `writes/names-shared.sh` has them make and remove the same few names, beside mounts and renames of the directories above. The samples of functions named below are of an earlier form of the program, with the profile of kernel time on.
 
 ## 1. The order of writes is told by each call, block by block
 
@@ -138,6 +138,25 @@ The order: rename mutex, directories, file, batch, group, buffer, then the table
 
 **What else suffers.** Creating and linking by several programs at once: in the run above, 24 of 49 samples of create and 29 of 52 of `link` are at the takes of this lock, and 16 of 114 of `mkdir`. (Code with interrupts off is sampled where they come on again, so these are read by that place.)
 
+**Done** on `later/ext2-names`, 04d3744fd to 4f2e4340b, on the inodes of 94-2 and #6899's walk: an open that makes its file, `link`, `rename`, `symlink`, `mkdir` and `unlink` take no big lock on ext2. The table again, microseconds a call, one run each on the same busy host. Step A had the directory's shared lock alone:
+
+| | step A, 1 | step A, 4 | now, 1 | now, 4 |
+|---|---:|---:|---:|---:|
+| create and close | 7.6 | 55 | 6.3 | 15 |
+| `link` | 8.2 | 39 | 7.2 | 11 |
+| `mkdir` | 55 | 185 | 32 | 147 |
+| `rename` in a directory, a file with two names | 656 | 649 | 576 | 600 |
+| `unlink` of one of the two | 195 | 131 | 112 | 113 |
+| `unlink` of the last | 275 | 109 | 113 | 104 |
+| `rmdir` | 783 | 401 | 339 | 349 |
+
+* **Four that create still take 2.5 times as long as one, and four that make directories 4.7 times.** Linux's ext2 takes the same time for both. What is left is in the cache's buffers and its mutex, chapter 2's second part.
+* The lock stays in three places: a rename of a directory, for the places of the mounts below it; `rmdir`, for its look at each process's root; and the last name of a file, when `ext2_put` finds two holds or more beside its own and so may have a shared mapping to look at. The name cache's entry is one of the two: it is put only after the directory is unlocked.
+* **A holder of the big lock no longer keeps these calls out,** and a walk under it goes again for any change that came while it slept. One thread that renames in a loop sent a `mount` in the same directory round for up to 0.38 s, 34 ms on average, where it had taken 1.2. So after four losses in a row the changes take the lock too for 20 ms (`vfs_seq_lost`): 48 ms at most, 10 to 12 on average. The rest is mostly the wait for the directory's own lock, which the renames hold while they wait for the disk; that part is read and not measured.
+* The writes of 2,500 calls by one process are the same before and after, in number, place and order: 2,381 writes, 23,496 sectors, 889 flushes. The case `runtime` passed 6,203 power cuts.
+* `names-shared.sh` and `names-race.sh` lost no name, on the plain kernel and on the lock checker's, and `e2fsck` found nothing. `vfsprobe` counts the takes of the lock on both architectures (`names-unlocked`).
+* Not checked: the races on i686, the suites, the LENOVO.
+
 ## 4. What one step has found, the next one searches again
 
 To make a name the directory is searched three times: by the VFS, by ext2 for the same name, and for room (`link_add`, `ext2_dir.c:3134`). Linux searches twice, and its second search finds a double and the room at once (`ext2/dir.c:486`).
@@ -152,7 +171,7 @@ The path that goes from a descriptor to text and back is #6899's.
 |---|---|---|
 | A | A directory's lock with readers, one take for each batch of a listing (chapter 2) | done |
 | B | One search for a double and for room (chapter 4) | done |
-| C | ext2's names without the big lock (chapter 3), as 94-4 of plan.md | the inodes of 94-2, 5d841ab72 on `later/ext2-inodes`; then #6899's walk |
+| C | ext2's names without the big lock (chapter 3), as 94-4 of plan.md | done |
 | D | A count for a buffer's readers (chapter 2) | |
 | E | The journal: replay alone; transactions; `fsync` as a commit; the installer; the old order out (chapter 1) | the owner's decision |
 
