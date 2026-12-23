@@ -243,13 +243,10 @@ static void moves_end(struct tmpfs_node *n)
     (*(volatile uint32_t *)&n->moves)++;
 }
 
-/** Set the times of `n` that `which`, of the STAMP_ bits, chooses to the
- * current time. */
-static void stamp(struct tmpfs_node *n, int which)
+/** Set the times of `n` that `which`, of the STAMP_ bits, chooses to `s`
+ * seconds and `ns` nanoseconds. */
+static void stamp_at(struct tmpfs_node *n, int which, int64_t s, int64_t ns)
 {
-    int64_t s, ns;
-
-    get_current_time(&s, &ns);
     moves_begin(n);
     if (which & STAMP_A) {
         n->atime = s;
@@ -264,6 +261,15 @@ static void stamp(struct tmpfs_node *n, int which)
         n->ctime_ns = ns;
     }
     moves_end(n);
+}
+
+/** Set the times of `n` that `which` chooses to the current time. */
+static void stamp(struct tmpfs_node *n, int which)
+{
+    int64_t s, ns;
+
+    get_current_time(&s, &ns);
+    stamp_at(n, which, s, ns);
 }
 
 /** Add `delta` to the holds of `n` in one atomic step, since a walk without
@@ -674,6 +680,7 @@ static int add_entry(struct tmpfs_node *d, const char *name, struct tmpfs_node *
 static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent *e, int moved)
 {
     struct tmpfs_node *n = e->node;
+    int64_t s, ns;
     uint32_t flags;
 
     hash_out(e);
@@ -687,8 +694,9 @@ static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent
     if (is_dir(n)) {
         d->subdirs--;
     }
-    stamp(d, STAMP_M | STAMP_C);
-    stamp(n, STAMP_C);
+    get_current_time(&s, &ns);
+    stamp_at(d, STAMP_M | STAMP_C, s, ns);
+    stamp_at(n, STAMP_C, s, ns);
     return n;
 }
 
@@ -830,8 +838,9 @@ static int tmpfs_put_unless_last(struct vfs_mount *mnt, void *node)
 }
 
 /** The `walk_attrs` of tmpfs, for a walk's questions of a node's type and of
- * who owns a link and its directory. Each field is one word, read with no
- * lock; the search permission is `tmpfs_permission`'s. */
+ * who owns a link and its directory, and a change's of the inode flags. Each
+ * field is one word, read with no lock; the search permission is
+ * `tmpfs_permission`'s. */
 static void tmpfs_walk_attrs(void *node, struct vfs_stat *st)
 {
     const volatile struct tmpfs_node *n = (const volatile struct tmpfs_node *)node;
@@ -839,6 +848,8 @@ static void tmpfs_walk_attrs(void *node, struct vfs_stat *st)
     st->mode = n->mode;
     st->uid = n->uid;
     st->gid = n->gid;
+    st->flags = n->fsflags;
+    st->flags_known = 1;
 }
 
 /**
