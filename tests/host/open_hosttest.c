@@ -1834,6 +1834,17 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     return 0;
 }
 
+/** Fail the row: no run of pages joins a shared mapping. */
+uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys)
+{
+    (void)sh;
+    (void)first;
+    (void)which;
+    (void)phys;
+    check(0, "unexpected pages of a disk file's shared mapping");
+    return 0;
+}
+
 /** Fail the row: no shared pages are truncated. */
 int shmem_truncate(struct shmem *sh, uint64_t size)
 {

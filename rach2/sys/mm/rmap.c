@@ -10,6 +10,7 @@
 #include "paging.h"
 #include "swap.h"
 #include "../klog.h"
+#include "../lib/kirq.h"
 #include "../lib/lockdep.h"
 #include "../lib/spinlock.h"
 #include "../proc/process.h"
@@ -376,16 +377,18 @@ void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n)
         return;
     }
     got = recs_alloc(rec, n);
+    flags = kirq_save();
     for (i = 0; i < n; i++) {
         size_t frame = frame_of(m[i].phys);
         int file = m[i].list == RMAP_FILE;
 
-        flags = spin_lock_irqsave(chain_lock(frame));
+        spin_lock(chain_lock(frame));
         if (chain_add(frame, dir, m[i].va, i < got ? rec[i] : 0)) {
             first[file][firsts[file]++] = m[i].phys;
         }
-        spin_unlock_irqrestore(chain_lock(frame), flags);
+        spin_unlock(chain_lock(frame));
     }
+    kirq_restore(flags);
     lru_add_run(first[0], firsts[0], RMAP_ANON);
     lru_add_run(first[1], firsts[1], RMAP_FILE);
     lost_count(n - got);
