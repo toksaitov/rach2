@@ -2729,8 +2729,9 @@ static int run_gather(struct bbuf *first, const struct sync_scope *scope)
  * meanwhile with no buffer to take. Every block of a run has the place in
  * the order that `first` has, since a `first` and an `after` in one request
  * would reach the device together. A failure is recorded on `first` as
- * `write_buffer_flags` does. A run of one, or a device that takes a page,
- * is `write_buffer_flags`.
+ * `write_buffer_flags` does, and ends the mark of a block the device has
+ * never had (`nameless`) on every block of the run. A run of one, or a
+ * device that takes a page, is `write_buffer_flags`.
  *
  * The write is counted (`written_clean`) before the run's buffers are let
  * go, as `write_buffer_flags` counts it before its caller's `let_go`: a fill
@@ -2745,7 +2746,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
 {
     struct bbuf **run = run_held;
     block_device_t *dev = first->dev;
-    uint32_t bytes = 0;
+    uint32_t bytes = 0, lf;
     int n, i, rc, held;
 
     n = run_gather(first, scope);
@@ -2775,6 +2776,11 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), %d blocks kept dirty",
              (int)(first->blk * BCACHE_BLOCK_SECTORS), rc, n);
+        lf = cache_lock();
+        for (i = 0; i < n; i++) {
+            run[i]->nameless = 0; /* the device may have any of them */
+        }
+        cache_unlock(lf);
         write_failed_mark(dev, first);
         device_failed(dev, first->blk * BCACHE_BLOCK_SECTORS, rc);
     }
