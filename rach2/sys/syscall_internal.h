@@ -101,7 +101,7 @@ long ksys_ftruncate(int fd, long long length);
  * file `upath` names, relative to the working directory, to `length` bytes.
  * Returns 0 or a negative errno: -EINVAL for a negative length, before the path
  * is looked at, as on Linux; -EFAULT for a NULL path; or the errors of the copy
- * into a path page (`path_from_user_dir`) and of `truncate_path`.
+ * into a path page and of `truncate_path`.
  */
 long ksys_truncate(const char __user *upath, long long length);
 
