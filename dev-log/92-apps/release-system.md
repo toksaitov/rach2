@@ -75,7 +75,7 @@ No walk ran on a real machine.
 
 ## The fix-up's install
 
-[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842): from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
+[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842). The file has the values of the second install, below; at 67603ad42 it has those of the first, which this section describes: from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
 
 ```
 sh install.sh before KERNEL DAY     # KERNEL is the file on the machine, DAY the day the sign-ins were copied
@@ -137,7 +137,35 @@ A lone run of the whole install, in seconds, and the LENOVO's as they are expect
 | `volumes`, two restarts and 70 s of e2fsck | 106 | 180 to 300 |
 | the way back: `undo` with its restart, `check old`, `undo` | 42 | 90 |
 
+### With the word left on
+
+The first install went in with `rach2.noncq` left on the lines, by the third word of `install`. `RACH2_NONCQ=1` has installprove.py's `states` and `walk` do that everywhere: every start must then have the word twice, and `grub.cfg` must be the old one on the disk at a walk's end. On 2026-12-23, with install.sh and step.sh of 67603ad42 and dash as the shell, these walks passed, all but `sectors` by a copy of installprove.py's walks with the same changes, before the mode was in it:
+
+* The whole install, `accept` and `volumes` among it, and `undo` from the committed system and from the accepted one. `grub.cfg`, read from its sectors after each, was the old one byte for byte.
+* `sectors`, which compares all 131,072 sectors of the boot partition around each step. `commit` changed 4 of the menu slot and 1 of `grubenv`; `accept` 8,833 of the fallback slot; `undo` the same number of a kernel slot and 1 of `grubenv`, before its restart and after it. No step changed `grub.cfg` or the file system.
+* The power cuts at each write: 3 of `commit`, which has one fewer than with the word taken off, 3 of `accept`, and 10 of `undo`, 6 from the committed system and 4 from the trial. The writes and their order are otherwise the same. The other 19 cuts of `undo`, in its second run and before the trial's restart, did not run with the word on, since a reset of the testing host ended them; with the word taken off they had passed.
+
+The lines that say so are `rach2.noncq is on them 8 times` in `before`, and `this boot's line against the installed one: no word differs` with `NCQ not used: rach2.noncq` in each `check`. `commit` prints no line about `grub.cfg` then.
+
 Not checked: the script on a Mac, and anything on the LENOVO. The guest has its disk on AHCI, a virtio display and network card, and a partition 3 of 64 MiB, so the walks say nothing of the LENOVO's graphics, its network or the time of its e2fsck.
+
+## The second install
+
+Task 6866 made the system of the fix-up's second install, which brings VS Code's font caches beside the kernel with the faster starts. It is `/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git`, of `nix/system/lenovo.nix` and `nix/system/owner.nix` at 7c9b91bc9 on `fixup/2026-12-23-speed`, built by `make nix-release` with the four key files of `32cf2zjg`. One commit under `nix/` parts it from the first install's sources, besides a Readme that master changed. The reading ahead after a login is not in it.
+
+It has 7 store paths that `32cf2zjg` lacks, 12,696,240 bytes: the sources, 10.5 MB; `vscode-font-cache`, 2.1 MB in 44 files; `fontconfig-etc`, which names it; and `etc`, the system, `system.nix` and `release.nix`, which name those. They take 14,868 KiB and 1,154 inodes on the data partition.
+
+The kernel is `848a52a68ac06e8961bcdebf0a4ce8eb1939607252c1b1c701a4500b81e893cc`. It names 88e887f37, the last commit that changed what it is built from, so 7c9b91bc9 and d37cbf3af, the head that task 6859 proves, build the same file, byte for byte. A later commit under `nix/` or `dev-log/` leaves it as it is.
+
+`install.sh` has the values of this install. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory.
+
+In the UEFI guest, on 2026-12-23 and from the disk that the first install's walks had left, accepted with the word on:
+
+* One trial of the system with that kernel by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, no failed unit, and back to `32cf2zjg` with both slots, the menu and the records as before.
+* The whole install by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`, once with `rach2.noncq` left on and once with it taken off. `grub.cfg` was the old one at the end, read from the disk. With the word taken off, `commit` changed its 4 lines and no other byte, and `undo` put it back.
+* `undo` from the trial and, after a second install, from the committed system, in both forms.
+
+Not checked: `nixcheck.sh`'s `apps` and the native cases, since that disk has neither Blender nor LibreOffice; power cuts with these values, since only names and digests in install.sh differ from the walked ones; and anything on the LENOVO.
 
 ## The lock's trial
 

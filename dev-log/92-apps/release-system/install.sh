@@ -1,9 +1,10 @@
 #!/bin/sh
 #
-# install.sh: install the fix-up of the release 5abdd7f231 on the LENOVO: the
-# system 32cf2zjg with the kernel 698c5e7fb443 in the place of jvx87vp0 with
-# 5a2a9b70ff62. The new system's paths and the kernel's file KERNEL are on the
-# machine already. It sends step.sh there, whose header has the verbs.
+# install.sh: install the second part of the fix-up of the release 5abdd7f231 on
+# the LENOVO: the system ra9s49in with the kernel 848a52a68ac0 in the place of
+# the first part's, 32cf2zjg with 698c5e7fb443. The new system's paths and the
+# kernel's file KERNEL are on the machine already. It sends step.sh there, whose
+# header has the verbs.
 #
 # Usage: install.sh before KERNEL DAY
 #        install.sh install KERNEL DAY [noncq]
@@ -51,7 +52,7 @@
 # volumes  starts recovery once, runs `e2fsck -fn` there on the data partition
 #          and partition 3, which writes nothing, starts the system again and
 #          runs check.
-# undo     back to jvx87vp0 with 5a2a9b70ff62 in both slots and its record. It
+# undo     back to 32cf2zjg with 698c5e7fb443 in both slots and its record. It
 #          restarts the machine when the old system does not run yet, and once
 #          more undo then ends it.
 # restart  the restart alone, for a step that ended before its own since somebody
@@ -64,8 +65,8 @@
 # again.
 #
 # What starts next when the power goes, or when a check fails and nothing more
-# is run; "old" is jvx87vp0 with 5a2a9b70ff62 and "new" 32cf2zjg with
-# 698c5e7fb443:
+# is run; "old" is 32cf2zjg with 698c5e7fb443 and "new" ra9s49in with
+# 848a52a68ac0:
 #
 #   before    old: nothing of the boot was written.
 #   install   old, until its last write, which arms the trial. After it the
@@ -101,13 +102,13 @@
 # ssh did not reach the machine.
 
 set -eu
-OLD=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
-NEW=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
-PREVIOUS=/nix/store/hvzy0x0dhl5c0nfddsg7p7gfcgvacc1k-nixos-system-rach2-27.05pre-git
-OLD_KERNEL=5a2a9b70ff62bed62d959c0e14cec4ace3c6fae64c26ffb731d3ec6620c69b5f
-NEW_KERNEL=698c5e7fb443f987af568cf8ba17c5dc9b52565eec49bc9e64b4ca242e276413
-COMMIT=58310f9c657070a036695d6dd33b0cb2c6aeaa25
-NAME=fixup-5abdd7f231
+OLD=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
+NEW=/nix/store/ra9s49inxsw19ns72g15azn1rch4xsl8-nixos-system-rach2-27.05pre-git
+PREVIOUS=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
+OLD_KERNEL=698c5e7fb443f987af568cf8ba17c5dc9b52565eec49bc9e64b4ca242e276413
+NEW_KERNEL=848a52a68ac06e8961bcdebf0a4ce8eb1939607252c1b1c701a4500b81e893cc
+COMMIT=7c9b91bc9bb695eaa7ef500749d9f1a130bf311d
+NAME=fixup-5abdd7f231-2
 DIR=/data/nixos/$NAME
 # The services that a release waits for, of `lenovo system-units` in
 # tools/flow/machines.
