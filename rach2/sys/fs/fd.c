@@ -9,6 +9,7 @@
 #include "lock.h"
 #include "../io/inotify.h"
 #include "../lib/kerrno.h"
+#include "../lib/kirq.h"
 #include "../lib/kstring.h"
 #include "../lib/rcu.h"
 #include "../arch/arch.h"
@@ -213,6 +214,53 @@ static struct ofd_rec *ofd_rec_of(struct open_file *ofd)
     return (struct ofd_rec *)ofd;
 }
 
+/* One ended description and its spare per processor. Interrupts are off
+ * while taking or filling the slot, so the thread cannot migrate. Neither
+ * record is on a live list. */
+struct ofd_slot {
+    struct ofd_rec *rec;
+} __attribute__((aligned(64)));
+
+static struct ofd_slot ofd_slots[NR_CPUS];
+
+/** Take an ended description if the running processor has one. The
+ * caller owns both it and its spare, cleared for a new description. */
+static struct ofd_rec *ofd_take(void)
+{
+    uint32_t flags = kirq_save();
+    struct ofd_slot *slot = &ofd_slots[arch_cpu_id()];
+    struct ofd_rec *rec = slot->rec;
+    struct access_count *spare;
+
+    slot->rec = NULL;
+    kirq_restore(flags);
+    if (rec) {
+        spare = rec->spare;
+        k_memset(rec, 0, sizeof(*rec));
+        k_memset(spare, 0, sizeof(*spare));
+        rec->spare = spare;
+    }
+    return rec;
+}
+
+/** Retain an ended description and its spare in an empty processor slot,
+ * or free both. All its holds and its live-list entry are gone. */
+static void ofd_recycle(struct ofd_rec *rec)
+{
+    uint32_t flags = kirq_save();
+    struct ofd_slot *slot = &ofd_slots[arch_cpu_id()];
+
+    if (rec->spare && !slot->rec) {
+        slot->rec = rec;
+        rec = NULL;
+    }
+    kirq_restore(flags);
+    if (rec) {
+        kfree(rec->spare);
+        kfree(rec);
+    }
+}
+
 /**
  * A new open file description on the live list, with one reference, the next
  * serial, zero offsets, no status flags and no read yet for its readahead;
@@ -220,16 +268,19 @@ static struct ofd_rec *ofd_rec_of(struct open_file *ofd)
  */
 static struct open_file *ofd_alloc(void)
 {
-    struct ofd_rec *rec = kzalloc(sizeof(*rec));
+    struct ofd_rec *rec = ofd_take();
     uint32_t flags;
 
     if (!rec) {
-        return NULL;
-    }
-    rec->spare = (struct access_count *)kzalloc(sizeof(*rec->spare));
-    if (!rec->spare) {
-        kfree(rec);
-        return NULL;
+        rec = kzalloc(sizeof(*rec));
+        if (!rec) {
+            return NULL;
+        }
+        rec->spare = (struct access_count *)kzalloc(sizeof(*rec->spare));
+        if (!rec->spare) {
+            kfree(rec);
+            return NULL;
+        }
     }
     rec->ofd.refcount = 1;
     rec->ofd.ra.prev_pos = ~(uint64_t)0;
@@ -604,8 +655,6 @@ void fd_ofd_unref(struct open_file *ofd)
             flags = spin_lock_irqsave(&ofd_lock);
             access_drop_locked(ofd);
             spin_unlock_irqrestore(&ofd_lock, flags);
-            kfree(rec->spare);
-            rec->spare = NULL;
             if (lock_any()) {
                 lock_ofd_gone(ofd);
             }
@@ -659,7 +708,7 @@ void fd_ofd_unref(struct open_file *ofd)
             ofd_unlink(rec);
             ofd_count--;
             spin_unlock_irqrestore(&ofd_lock, flags);
-            kfree(rec);
+            ofd_recycle(rec);
             if (big) {
                 bkl_exit();
             }
