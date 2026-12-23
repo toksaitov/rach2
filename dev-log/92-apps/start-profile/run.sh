@@ -3,7 +3,8 @@
 # run.sh: the starts of six programs, in an order that is always the same, so
 # that two kernels compare.
 #
-# Usage: run.sh first|cold|warm|counting|unwatched|counters|stacks [PROGRAM...]
+# Usage: run.sh first|cold|cold-stacks|warm [PROGRAM...]
+#        run.sh counting|unwatched|counters|stacks [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
@@ -16,10 +17,11 @@
 # `first` starts each PROGRAM, or all of PROGRAMS below, once in the account's
 # home, which it makes when it is missing; what it sets up there is the state
 # the others start from. `cold` starts each once and is run right after a
-# restart, before anything else has read their files. `warm` starts each once
-# without a count and then three times. `counting` starts each eight times,
-# with and without the profile and the samples of the waits in turn, to show
-# what these cost. `unwatched` starts each four times, once without a count,
+# restart, before anything else has read their files. `cold-stacks` does the
+# same with the kernel's stacks sampled, as `stacks` below. `warm` starts each
+# once without a count and then three times. `counting` starts each eight
+# times, with and without the profile and the samples of the waits in turn, to
+# show what these cost. `unwatched` starts each four times, once without a count,
 # then with the profile alone, with the samples too, and with the profile
 # alone, to show what the samples add to each part of the kernel's time, also
 # on Linux. `counters` starts each once without a count, then four times with
@@ -93,7 +95,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | unwatched | counters | stacks | install | copies | memory | profiles | same | without-* | ahead-*) ;;
+first | cold | cold-stacks | warm | counting | unwatched | counters | stacks | install | copies | memory | profiles | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -310,6 +312,7 @@ for program in ${*:-$PROGRAMS}; do
     alone || { echo "start: somebody signed in" >&2; exit 1; }
     case $mode in
     first | cold | without-* | ahead-*) one "$program-$mode" "$program" -k -x ;;
+    cold-stacks) one "$program-$mode" "$program" -i ;;
     warm)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-warm$i" "$program" -k -x; done
