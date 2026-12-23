@@ -51,18 +51,25 @@ arch_user_copy_bytes_fault:
 
 # size_t arch_user_strcpy(char *dst, const char *src, size_t n): the index of
 # the NUL, which is copied too, n with none among the n bytes, or -1 after a
-# fault. Each byte is read once.
+# fault. A word at a time once the source is aligned, so that no word reaches
+# into a page the string does not, as Linux's strncpy_from_user, and single
+# bytes before that and in the last 4. Each byte is read once and tested as it
+# was copied; the bytes of the last word past the NUL are zero in `dst`, where
+# they are among the n.
 .global arch_user_strcpy
 .type arch_user_strcpy, @function
 arch_user_strcpy:
     pushl %esi
     pushl %edi
-    movl 12(%esp), %edi
-    movl 16(%esp), %esi
-    movl 20(%esp), %edx
+    pushl %ebx
+    movl 16(%esp), %edi
+    movl 20(%esp), %esi
+    movl 24(%esp), %edx
     xorl %eax, %eax
     testl %edx, %edx
     jz 2f
+    testl $3, %esi
+    jz 3f
 .global arch_user_strcpy_byte
 arch_user_strcpy_byte:
     movb (%esi,%eax), %cl
@@ -71,16 +78,49 @@ arch_user_strcpy_byte:
     jz 2f
     incl %eax
     cmpl %edx, %eax
-    jb arch_user_strcpy_byte
+    jae 2f
+    leal (%esi,%eax), %ecx
+    testb $3, %cl
+    jnz arch_user_strcpy_byte
+3:
+    leal 4(%eax), %ecx
+    cmpl %edx, %ecx
+    ja arch_user_strcpy_byte
+.global arch_user_strcpy_word
+arch_user_strcpy_word:
+    movl (%esi,%eax), %ecx
+    leal -0x01010101(%ecx), %ebx
+    notl %ecx
+    andl %ecx, %ebx
+    notl %ecx
+    andl $0x80808080, %ebx
+    jnz 4f
+    movl %ecx, (%edi,%eax)
+    addl $4, %eax
+    cmpl %edx, %eax
+    jb 3b
 2:
+    popl %ebx
     popl %edi
     popl %esi
     ret
+# The lowest bit of EBX is the top one of the word's first zero byte.
+4:
+    leal -1(%ebx), %edx
+    bsfl %ebx, %esi
+    notl %ebx
+    andl %ebx, %edx
+    andl %edx, %ecx
+    movl %ecx, (%edi,%eax)
+    shrl $3, %esi
+    addl %esi, %eax
+    jmp 2b
 .size arch_user_strcpy, .-arch_user_strcpy
 
 .global arch_user_strcpy_fault
 arch_user_strcpy_fault:
     movl $-1, %eax
+    popl %ebx
     popl %edi
     popl %esi
     ret
