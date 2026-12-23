@@ -13,6 +13,7 @@
 #include "../proc/smp.h"
 #include "../lib/kirq.h"
 #include "../proc/ns.h"
+#include "../proc/pidfd.h"
 #include "../proc/wait_queue.h"
 #include "../mm/kheap.h"
 #include "../mm/paging.h"
@@ -81,6 +82,7 @@
 #define SO_PROTOCOL    38
 #define SO_DOMAIN      39
 #define SO_COOKIE      57
+#define SO_PEERPIDFD   77
 
 #define SCM_RIGHTS      1
 #define SCM_CREDENTIALS 2
@@ -110,6 +112,17 @@ struct unix_cred {
     uint32_t pid;
     uint32_t uid;
     uint32_t gid;
+};
+
+/* What a socket keeps of its peer from the connect, the listen or the
+ * socketpair that gave it one: the credentials, and a hold on the process
+ * they name, by which SO_PEERPIDFD gives a pidfd of it also once it has
+ * ended, as Linux's sk_peer_cred and sk_peer_pid. The sockets given the
+ * same share one record, `refs` of them and of the calls that use it. */
+struct unix_peerid {
+    volatile unsigned int refs; /* changed atomically */
+    struct unix_cred cred;
+    struct pidfd_ref proc;
 };
 
 /* A name as a sockaddr_un has it: `len` bytes of sun_path, 0 for none. An
@@ -193,10 +206,9 @@ struct unix_sock {
     int shut; /* SHUT_RCV and SHUT_SEND */
     int err;  /* a pending positive errno, for SO_ERROR or the next call */
     int passcred;
-    uint8_t tstamp;            /* SO_TIMESTAMP and SO_TIMESTAMPNS, as SOCK_RX_TS* bits */
-    int priority;              /* SO_PRIORITY, kept for getsockopt; it orders nothing here */
-    struct unix_cred peercred; /* what SO_PEERCRED gives, when `has_peercred` */
-    int has_peercred;
+    uint8_t tstamp;             /* SO_TIMESTAMP and SO_TIMESTAMPNS, as SOCK_RX_TS* bits */
+    int priority;               /* SO_PRIORITY, kept for getsockopt; it orders nothing here */
+    struct unix_peerid *peerid; /* what SO_PEERCRED and SO_PEERPIDFD give, or NULL */
     int backlog;
     struct unix_sock *acc_head;
     struct unix_sock *acc_tail;
@@ -523,6 +535,54 @@ static void own_cred(struct unix_cred *c, int effective)
     c->gid = effective ? current_proc->egid : current_proc->rgid;
 }
 
+/** The caller as the peer of a socket, with one reference, the caller's;
+ * NULL when the heap has no room. Made before the sockets' locks are taken,
+ * as Linux's prepare_peercred (net/unix/af_unix.c:756), since a hold on the
+ * process may take the big lock. */
+static struct unix_peerid *peerid_new(void)
+{
+    struct unix_peerid *id = kmalloc(sizeof(*id));
+
+    if (id) {
+        id->refs = 1;
+        own_cred(&id->cred, 1);
+        pidfd_ref_self(&id->proc);
+    }
+    return id;
+}
+
+/** One more reference to `id`, which something keeps already, or NULL for
+ * NULL. Any context. */
+static struct unix_peerid *peerid_get(struct unix_peerid *id)
+{
+    unsigned int old;
+
+    if (id) {
+        do {
+            old = id->refs;
+        } while (arch_atomic_cmpxchg(&id->refs, old, old + 1u) != old);
+    }
+    return id;
+}
+
+/** Drop a reference to `id`, unless it is NULL; the last lets the process
+ * go. Process context, with no spinlock held. */
+static void peerid_put(struct unix_peerid *id)
+{
+    unsigned int old;
+
+    if (!id) {
+        return;
+    }
+    do {
+        old = id->refs;
+    } while (arch_atomic_cmpxchg(&id->refs, old, old - 1u) != old);
+    if (old == 1) {
+        pidfd_ref_put(&id->proc);
+        kfree(id);
+    }
+}
+
 /** Credentials of kernel ids as the current process sees them in its user
  * and PID namespaces. */
 static struct unix_cred cred_seen(struct unix_cred c)
@@ -540,6 +600,17 @@ static struct unix_cred cred_seen(struct unix_cred c)
         bkl_exit();
     }
     return c;
+}
+
+/** The credentials of the peer of `s` into `*c`: 1, or 0 with `*c` as it is
+ * when `s` has none. The caller holds the socket's state lock. */
+static int peercred_of(const struct unix_sock *s, struct unix_cred *c)
+{
+    if (!s->peerid) {
+        return 0;
+    }
+    *c = s->peerid->cred;
+    return 1;
 }
 
 /** What SO_PEERCRED gives for the credentials `c`: with a `peer`, `c` as the
@@ -856,6 +927,7 @@ static void unix_put(struct unix_sock *s)
     }
     spin_unlock_irqrestore(&table_lock, flags);
     purge(s);
+    peerid_put(s->peerid);
     kfree(s);
 }
 
@@ -1147,6 +1219,7 @@ static void join(struct unix_sock *a, struct unix_sock *b)
 int32_t unix_socketpair(int type, int protocol, int flags, uintptr_t sv)
 {
     struct unix_sock *a, *b;
+    struct unix_peerid *id;
     int32_t rc = check_type(&type, protocol);
     int fds[2];
 
@@ -1155,7 +1228,11 @@ int32_t unix_socketpair(int type, int protocol, int flags, uintptr_t sv)
     }
     a = unix_alloc(type);
     b = a ? unix_alloc(type) : NULL;
-    if (!b) {
+    id = b ? peerid_new() : NULL;
+    if (!id) {
+        if (b) {
+            unix_put(b);
+        }
         if (a) {
             unix_put(a);
         }
@@ -1165,10 +1242,8 @@ int32_t unix_socketpair(int type, int protocol, int flags, uintptr_t sv)
         uint32_t saved = state_pair(a, b);
 
         join(a, b);
-        own_cred(&a->peercred, 1);
-        b->peercred = a->peercred;
-        a->has_peercred = 1;
-        b->has_peercred = 1;
+        a->peerid = id;
+        b->peerid = peerid_get(id);
         state_unpair(a, b, saved);
     }
     fds[0] = reserve();
@@ -1515,11 +1590,16 @@ int32_t unix_bind(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
 int32_t unix_listen(fd_entry_t *e, int backlog)
 {
     struct unix_sock *s = sock_of(e);
+    struct unix_peerid *id, *old;
     uint32_t flags;
     int32_t rc = 0;
 
     if (s->type == SOCK_DGRAM) {
         return -EOPNOTSUPP;
+    }
+    old = id = peerid_new();
+    if (!id) {
+        return -ENOMEM;
     }
     flags = spin_lock_irqsave(&s->state_lock);
     if (s->state == US_CONNECTED || !s->bound) {
@@ -1530,10 +1610,11 @@ int32_t unix_listen(fd_entry_t *e, int backlog)
         }
         s->backlog = backlog;
         s->state = US_LISTENING;
-        own_cred(&s->peercred, 1);
-        s->has_peercred = 1;
+        old = s->peerid;
+        s->peerid = id;
     }
     spin_unlock_irqrestore(&s->state_lock, flags);
+    peerid_put(old);
     wq_wake_all(&s->wq);
     return rc;
 }
@@ -1711,6 +1792,7 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
 {
     struct unix_sock *s = sock_of(e);
     struct unix_sock *target, *c;
+    struct unix_peerid *id;
     struct unix_name n;
     uint64_t timeo;
     uint32_t flags;
@@ -1734,9 +1816,14 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
     timeo = timeo_of(s->sndtimeo, nonblocking(e, 0)); /* af_unix.c:1563 */
     spin_unlock_irqrestore(&s->state_lock, flags);
     c = unix_alloc(s->type);
-    if (!c) {
+    id = c ? peerid_new() : NULL;
+    if (!id) {
+        if (c) {
+            unix_put(c);
+        }
         return -ENOMEM;
     }
+    c->peerid = id;
     for (;;) {
         target = lookup(&n, s->type, &rc);
         if (!target) {
@@ -1749,11 +1836,8 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
             c->uid = target->uid;
             c->name = target->name;
             c->passcred = target->passcred;
-            own_cred(&c->peercred, 1);
-            c->has_peercred = 1;
             join(s, c);
-            s->peercred = target->peercred;
-            s->has_peercred = 1;
+            s->peerid = peerid_get(target->peerid);
             spin_unlock(&c->state_lock);
             if (target->acc_tail) {
                 target->acc_tail->acc_next = c;
@@ -2066,6 +2150,50 @@ static int32_t cookie_get(const struct unix_sock *s, int32_t given, uintptr_t va
                : 0;
 }
 
+/** SO_PEERPIDFD of `s`, as Linux's sk_getsockopt gives it on an AF_UNIX
+ * socket (net/core/sock.c:1903): a new close-on-exec pidfd of the process
+ * the peer's credentials name, ended and reaped or not and whatever PID
+ * namespace the caller is in, its number cut to the `given` bytes the
+ * caller has room for. Returns 0, -ENODATA with no peer, -EMFILE, -ENOMEM,
+ * or -EFAULT, which leaves no descriptor. */
+static int32_t peerpidfd_get(struct unix_sock *s, int32_t given, uintptr_t val, uintptr_t len_ptr)
+{
+    struct unix_peerid *id;
+    struct pidfd *pf;
+    uint32_t flags = spin_lock_irqsave(&s->state_lock);
+    uint32_t n = given < (int32_t)sizeof(int) ? (uint32_t)given : (uint32_t)sizeof(int);
+    int fd;
+
+    id = peerid_get(s->peerid);
+    spin_unlock_irqrestore(&s->state_lock, flags);
+    if (!id) {
+        return -ENODATA;
+    }
+    fd = reserve();
+    if (fd < 0) {
+        peerid_put(id);
+        return fd;
+    }
+    bkl_enter();
+    pf = pidfd_of_ref(&id->proc);
+    bkl_exit();
+    peerid_put(id);
+    if (!pf) {
+        fd_free(table(), fd);
+        return -ENOMEM;
+    }
+    if (copy_to_user((void __user *)val, &fd, n) != 0 ||
+        copy_to_user((void __user *)len_ptr, &n, sizeof(n)) != 0) {
+        fd_free(table(), fd);
+        bkl_enter();
+        pidfd_free(pf);
+        bkl_exit();
+        return -EFAULT;
+    }
+    pidfd_install(pf, fd, 0);
+    return 0;
+}
+
 int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintptr_t len_ptr)
 {
     struct unix_sock *s = sock_of(e);
@@ -2087,6 +2215,9 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
     }
     if (name == SO_COOKIE) {
         return cookie_get(s, given, val, len_ptr);
+    }
+    if (name == SO_PEERPIDFD) {
+        return peerpidfd_get(s, given, val, len_ptr);
     }
     saved = spin_lock_irqsave(&s->state_lock);
     spin_lock(&s->queue_lock);
@@ -2132,10 +2263,7 @@ int32_t unix_getsockopt(fd_entry_t *e, int level, int name, uintptr_t val, uintp
         v = 1;
         break;
     case SO_PEERCRED:
-        peer = s->has_peercred;
-        if (peer) {
-            c = s->peercred;
-        }
+        peer = peercred_of(s, &c);
         n = sizeof(c);
         break;
     case SO_RCVTIMEO_OLD:

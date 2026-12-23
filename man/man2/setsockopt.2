@@ -1,4 +1,4 @@
-.Dd December 21, 2026
+.Dd December 23, 2026
 .Dt SETSOCKOPT 2
 .Os
 .Sh NAME
@@ -327,8 +327,12 @@ Get a
 of no process, user 65534 and group 65534, as Linux gives on a socket of
 the network.
 .Dv SO_PEERGROUPS
-fails with
-.Er ENODATA .
+and
+.Dv SO_PEERPIDFD
+fail with
+.Er ENODATA ;
+an AF_UNIX socket gives the second
+.Pq Xr unix 7 .
 .It Dv SO_COOKIE
 Get the socket's inode number as a 64-bit number, which names it while it
 lives; a capacity below 8 fails with
@@ -768,7 +772,10 @@ The socket holds eight memberships, or the kernel has no memory for
 another group of the interface.
 .It Bq Er ENODATA
 .Dv SO_PEERGROUPS
-was asked of a socket of the network.
+or
+.Dv SO_PEERPIDFD
+was asked of a socket of the network, or the second of an AF_UNIX socket
+with no peer.
 .It Bq Er ENODEV
 A nonempty
 .Dv SO_BINDTODEVICE

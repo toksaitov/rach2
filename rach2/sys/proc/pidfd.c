@@ -6,6 +6,7 @@
 
 #include "ns.h"
 #include "process.h"
+#include "smp.h"
 #include "tgroup.h"
 #include "wait_queue.h"
 #include "../irq.h"
@@ -154,16 +155,28 @@ static const struct file_ops pidfd_ops = {pidfd_read,  pidfd_write, pidfd_poll, 
 
 struct pidfd *pidfd_new(process_t *p, int thread)
 {
+    struct pidfd_ref ref;
+
+    ref.tg = p->tg;
+    ref.ns = proc_pidns(p);
+    ref.pid = thread ? p->pid : p->tgid;
+    ref.thread = thread != 0;
+    ref.serial = thread ? p->serial : p->tg->leader->serial;
+    return pidfd_of_ref(&ref);
+}
+
+struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref)
+{
     struct pidfd *pf = kzalloc(sizeof(*pf));
 
     if (pf) {
         pf->anon.name = "[pidfd]";
-        pf->tg = p->tg;
+        pf->tg = ref->tg;
         tgroup_get(pf->tg);
-        pf->ns = pidns_get(proc_pidns(p));
-        pf->pid = thread ? p->pid : p->tgid;
-        pf->thread = thread != 0;
-        pf->serial = thread ? p->serial : p->tg->leader->serial;
+        pf->ns = pidns_get(ref->ns);
+        pf->pid = ref->pid;
+        pf->thread = ref->thread;
+        pf->serial = ref->serial;
         wait_queue_init(&pf->polled);
         pf->next = pf->tg->pidfds;
         pf->tg->pidfds = pf;
@@ -271,6 +284,25 @@ int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref)
     return 0;
 }
 
+/** The leader's record, and with it the id's serial, stays while the caller
+ * runs: an exec by another thread takes the leader's place only once every
+ * other thread has ended. The counts of the namespaces are the big lock's,
+ * and the first namespace, which is never freed, needs none. */
+void pidfd_ref_self(struct pidfd_ref *ref)
+{
+    ref->tg = current_proc->tg;
+    tgroup_get(ref->tg);
+    ref->ns = proc_pidns(current_proc);
+    if (ref->ns != &init_pidns) {
+        bkl_enter();
+        (void)pidns_get(ref->ns);
+        bkl_exit();
+    }
+    ref->pid = current_proc->tgid;
+    ref->serial = current_proc->tg->leader->serial;
+    ref->thread = 0;
+}
+
 process_t *pidfd_ref_task(const struct pidfd_ref *ref)
 {
     return group_task(ref->tg, ref->pid, ref->serial);
@@ -284,7 +316,11 @@ int pidfd_ref_seen(const struct pidfd_ref *ref)
 void pidfd_ref_put(struct pidfd_ref *ref)
 {
     tgroup_put(ref->tg);
-    ns_put(&ref->ns->c);
+    if (ref->ns != &init_pidns) {
+        bkl_enter();
+        ns_put(&ref->ns->c);
+        bkl_exit();
+    }
     ref->tg = NULL;
     ref->ns = NULL;
 }
