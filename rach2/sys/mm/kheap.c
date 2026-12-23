@@ -13,10 +13,12 @@
 #include "../lib/kstring.h"
 #include "paging.h"
 #include "pressure.h"
+#include "../proc/percpu.h"
 #include "../proc/smp.h"
 #include "../timer.h"
 
 #define KHEAP_MAGIC     0x4B484550u /* "KHEP" */
+#define KHEAP_FREE      0x46524545u /* "FREE", in the mark of a free block */
 #define KHEAP_CLASSES   8
 #define KHEAP_LARGE     0xFFu
 #define KHEAP_HDR       16u
@@ -59,10 +61,11 @@ static const uint32_t class_size[KHEAP_CLASSES] = {16, 32, 64, 128, 256, 512, 10
 #define KHEAP_RUN_PAGES 256u
 #define KHEAP_RUNS      16u
 #define KHEAP_RUN_LEAST 64u
-/* The heap's lock: the region's pages, its runs, the free lists and the
- * counts, against an allocation or a free on any processor and in any
+/* The heap's lock: the region's pages, its runs, the pages' free lists and
+ * the counts, against an allocation or a free on any processor and in any
  * interrupt. It is taken with interrupts off, after the big lock and
- * before the frame allocator's, which taking a page's frame takes. */
+ * before the frame allocator's, which taking a page's frame takes, and
+ * before the lock of a processor's stacks (`struct cpu_blocks`). */
 static struct spinlock heap_lock = SPINLOCK_INIT_NAMED("heap_lock");
 static uint32_t heap_pages;    /* the region's pages, from kheap_init */
 static uint32_t reserve_first; /* the reserve's first page */
@@ -80,9 +83,9 @@ static uint32_t *page_bits;
 static uint32_t low_free;
 static uint32_t high_free;
 static uint32_t pages_held;
-static size_t bytes_used;
+static size_t large_bytes;                  /* asked for by the large objects in use */
 static uint32_t class_pages[KHEAP_CLASSES]; /* pages carved into each class */
-static uint32_t class_live[KHEAP_CLASSES];  /* blocks of each class in use */
+static uint32_t class_out[KHEAP_CLASSES];   /* blocks off their pages: in use or on a stack */
 /* A class's pages with no block in use, which stay on its list of pages
  * with room, up to KHEAP_CLASS_SPARE, as SLUB keeps min_partial empty
  * slabs (mm/slub.c, __slab_free): a kmalloc and kfree of the last block of
@@ -95,6 +98,43 @@ static uint32_t class_spare[KHEAP_CLASSES];
 #ifndef CLASS_STEP
 #define CLASS_STEP() ((void)0)
 #endif
+
+/* A block that is free. On its page's list its first four bytes are the
+ * offset of the next, and on a processor's stack `next` is. `mark` is
+ * `block_mark` of a block that `kfree` took and `kmalloc` has not given
+ * out since. */
+struct free_block {
+    struct free_block *next;
+    uint32_t mark;
+};
+
+typedef char free_block_fits[sizeof(struct free_block) <= 16 ? 1 : -1];
+
+/* The free blocks each processor keeps by itself, so that a kmalloc and a
+ * kfree take no lock another processor wants, as Linux 6.18's sheaves do
+ * (struct slub_percpu_sheaves, mm/slub.c:483): for each class two stacks,
+ * `now`, which both use, and `before`, which is empty or has a batch
+ * (`class_batch`). A kmalloc that finds both empty takes a batch from the
+ * pages, and a kfree that finds both full gives one back, so that a load
+ * swinging about any point takes `heap_lock` once in a batch. A block goes
+ * to the processor that frees it, from whatever page it came, and counts as
+ * in use in its page's header. `lock` is taken with interrupts off, by its
+ * processor, and by whoever empties the stacks of all (`stacks_drain`) or
+ * looks for a block in them, with `heap_lock` held; a processor takes
+ * `heap_lock` only without its own. */
+struct block_stack {
+    struct free_block *top;
+    uint32_t count;
+};
+struct class_stacks {
+    struct block_stack now, before;
+};
+struct cpu_blocks {
+    struct spinlock lock;
+    struct class_stacks cls[KHEAP_CLASSES];
+} __attribute__((aligned(64)));
+static struct cpu_blocks cpu_blocks[NR_CPUS];
+static const uint32_t class_batch[KHEAP_CLASSES] = {16, 16, 16, 16, 8, 8, 4, 2};
 
 /* A freed large object's run of up to KHEAP_KEEP_PAGES pages, kept mapped
  * for the next kmalloc of its length, as Linux serves kmalloc up to
@@ -144,6 +184,8 @@ static struct lazy_run lazy[KHEAP_LAZY_RUNS];
 static uint32_t lazy_runs;                      /* the entries of `lazy` in use */
 static uint32_t lazy_pages;                     /* and their pages */
 static uintptr_t lazy_frames[KHEAP_LAZY_PAGES]; /* their frames, during a purge */
+static size_t bytes_in_use(void);
+static void class_give(uint32_t cls, struct free_block *b);
 static uint32_t kept_shrink(struct mem_shrinker *s, uint32_t want, int may_sleep);
 static struct mem_shrinker kept_shrinker = MEM_SHRINKER_INIT("kheap", kept_shrink, NULL, NULL);
 
@@ -221,7 +263,7 @@ static int short_may_log(struct heap_state *st)
     st->region = heap_pages;
     st->held = pages_held;
     st->waiting = lazy_pages;
-    st->used = (unsigned long)bytes_used;
+    st->used = (unsigned long)bytes_in_use();
     for (i = 0; i < KHEAP_CLASSES; i++) {
         st->cls[i] = class_pages[i];
     }
@@ -403,7 +445,7 @@ void kheap_init(size_t bytes)
     low_free = map_pages;
     high_free = reserve_first - 1u;
     pages_held = map_pages;
-    bytes_used = 0;
+    large_bytes = 0;
     for (i = reserve_first; i < heap_pages; i++) {
         page_set(i, 1);
     }
@@ -413,8 +455,12 @@ void kheap_init(size_t bytes)
     lazy_runs = 0;
     lazy_pages = 0;
     k_memset(class_pages, 0, sizeof(class_pages));
-    k_memset(class_live, 0, sizeof(class_live));
+    k_memset(class_out, 0, sizeof(class_out));
     k_memset(class_spare, 0, sizeof(class_spare));
+    k_memset(cpu_blocks, 0, sizeof(cpu_blocks));
+    for (i = 0; i < NR_CPUS; i++) {
+        spin_lock_init(&cpu_blocks[i].lock, "kheap_cpu");
+    }
     mem_shrinker_unregister(&kept_shrinker);
     mem_shrinker_register(&kept_shrinker);
 }
@@ -595,13 +641,59 @@ static void release_run(uint32_t page, uint32_t count, int guarded)
     lazy_pages += count;
 }
 
-/** Give every kept run back to the region, and every run waiting to be
- * unmapped (`lazy_purge`): the pages given back, 0 when there was none.
- * `heap_lock` is held. */
+/** Whether processor `c` runs, and so may have blocks on its stacks and
+ * gives their lock back. */
+static int cpu_runs(uint32_t c)
+{
+    return c == arch_cpu_id() || cpu_table[c].online;
+}
+
+/** Take the lock of processor `c`'s stacks: 1, or 0 for a processor that
+ * was stopped for good as it held it, whose lock is only tried. Interrupts
+ * are off. */
+static int stacks_lock(uint32_t c)
+{
+    if (!cpu_runs(c)) {
+        return spin_trylock(&cpu_blocks[c].lock);
+    }
+    spin_lock(&cpu_blocks[c].lock);
+    return 1;
+}
+
+/** Give the blocks on every processor's stacks back to their pages, as
+ * Linux's flush_all has every processor do (mm/slub.c:4151). A stack is read
+ * before its lock is taken, as a hint, so that the drain does not disturb a
+ * processor that keeps none. `heap_lock` is held, and no processor's. */
+static void stacks_drain(void)
+{
+    uint32_t c, cls;
+
+    for (c = 0; c < NR_CPUS; c++) {
+        for (cls = 0; cls < KHEAP_CLASSES; cls++) {
+            struct class_stacks *s = &cpu_blocks[c].cls[cls];
+            struct class_stacks got;
+
+            if ((!s->now.top && !s->before.top) || !stacks_lock(c)) {
+                continue;
+            }
+            got = *s;
+            k_memset(s, 0, sizeof(*s));
+            spin_unlock(&cpu_blocks[c].lock);
+            class_give(cls, got.now.top);
+            class_give(cls, got.before.top);
+        }
+    }
+}
+
+/** Give the blocks on the processors' stacks back to their pages
+ * (`stacks_drain`), then every kept run back to the region, and every run
+ * waiting to be unmapped (`lazy_purge`): the pages given back, 0 when there
+ * was none. `heap_lock` is held. */
 static uint32_t kept_drain(void)
 {
     uint32_t i;
 
+    stacks_drain();
     for (i = 0; i < KHEAP_KEEP_PAGES; i++) {
         while (kept[i]) {
             struct kept_run *k = kept[i];
@@ -986,71 +1078,252 @@ static int add_class_page(uint32_t cls)
     return 0;
 }
 
-/** A size above the largest class takes whole pages with the header in
- * the first, and the header's `used` has 32 bits for the size. */
+/** What `b->mark` is while the block `b` is free. */
+static uint32_t block_mark(const struct free_block *b)
+{
+    return KHEAP_FREE ^ (uint32_t)(uintptr_t)b;
+}
+
+/** Move up to a batch of blocks of class `cls` from its pages to the empty
+ * stack `to`, from a new page when none has room; none when there is no page
+ * for one. Interrupts are off and no lock of the heap is held. A page that
+ * the class needs may have come back from the processors' stacks
+ * (`kept_drain`) though no new one could be had. */
+static void class_fill(uint32_t cls, struct block_stack *to)
+{
+    spin_lock(&heap_lock);
+    if (!class_room[cls]) {
+        (void)add_class_page(cls);
+    }
+    while (class_room[cls] && to->count < class_batch[cls]) {
+        struct class_page *page = class_room[cls];
+        struct free_block *b = (void *)((uint8_t *)page + page->free);
+
+        page->free = *(uint32_t *)b;
+        if (page->free == 0) {
+            class_unlink(page);
+        }
+        if (page->hdr.used++ == 0) {
+            class_spare[cls]--;
+        }
+        b->next = to->top;
+        to->top = b;
+        to->count++;
+    }
+    class_out[cls] += to->count;
+    spin_unlock(&heap_lock);
+}
+
+/** Give the blocks of class `cls` from `b` on, linked by `next`, back to
+ * their pages. A page left with no block in use goes back to the region when
+ * the class has KHEAP_CLASS_SPARE such pages. `heap_lock` is held. */
+static void class_give(uint32_t cls, struct free_block *b)
+{
+    while (b) {
+        struct class_page *page = (void *)((uintptr_t)b & ~(uintptr_t)(PAGE_SIZE - 1));
+        struct free_block *next = b->next;
+
+        if (page->free == 0) {
+            class_link(page, cls);
+        }
+        CLASS_STEP();
+        *(uint32_t *)b = page->free;
+        page->free = (uint32_t)((uintptr_t)b - (uintptr_t)page);
+        class_out[cls]--;
+        if (--page->hdr.used == 0) {
+            if (class_spare[cls] < KHEAP_CLASS_SPARE) {
+                class_spare[cls]++;
+            } else {
+                class_unlink(page);
+                class_pages[cls]--;
+                page->hdr.magic = 0;
+                release_run((uint32_t)(((uintptr_t)page - KVA_HEAP) / PAGE_SIZE), 1, 0);
+            }
+        }
+        b = next;
+    }
+}
+
+/** A block of class `cls` from the running processor's stacks, filled from
+ * the pages when both are empty; NULL when the heap has none. Interrupts are
+ * off from end to end, so the processor stays the same, another one only
+ * empties its stacks, and what this one answers while it waits for a lock
+ * (`smp_service`) allocates and frees nothing: `now` is still empty when the
+ * batch comes. */
+static void *block_take(uint32_t cls)
+{
+    uint32_t flags = kirq_save();
+    struct cpu_blocks *own = &cpu_blocks[arch_cpu_id()];
+    struct class_stacks *s = &own->cls[cls];
+    struct free_block *b;
+
+    spin_lock(&own->lock);
+    if (!s->now.top) {
+        s->now = s->before;
+        k_memset(&s->before, 0, sizeof(s->before));
+    }
+    if (!s->now.top) {
+        struct block_stack got = {0, 0};
+
+        spin_unlock(&own->lock);
+        class_fill(cls, &got);
+        spin_lock(&own->lock);
+        s->now = got;
+    }
+    b = s->now.top;
+    if (b) {
+        s->now.top = b->next;
+        s->now.count--;
+        b->mark = 0;
+    }
+    spin_unlock_irqrestore(&own->lock, flags);
+    return b;
+}
+
+/** Put the block `b` of class `cls` on the running processor's stack, and
+ * give a batch back to the pages when both stacks were full. */
+static void block_give(struct free_block *b, uint32_t cls)
+{
+    uint32_t flags = kirq_save();
+    struct cpu_blocks *own = &cpu_blocks[arch_cpu_id()];
+    struct class_stacks *s = &own->cls[cls];
+    struct free_block *full = NULL;
+
+    spin_lock(&own->lock);
+    if (s->now.count >= class_batch[cls]) {
+        full = s->before.top;
+        s->before = s->now;
+        k_memset(&s->now, 0, sizeof(s->now));
+    }
+    b->mark = block_mark(b);
+    b->next = s->now.top;
+    s->now.top = b;
+    s->now.count++;
+    spin_unlock(&own->lock);
+    if (full) {
+        spin_lock(&heap_lock);
+        class_give(cls, full);
+        spin_unlock(&heap_lock);
+    }
+    kirq_restore(flags);
+}
+
+/** Whether the block `b` is on the stack `s`, whose lock is held. */
+static int stack_has(const struct block_stack *s, const struct free_block *b)
+{
+    const struct free_block *at;
+
+    for (at = s->top; at && at != b; at = at->next) {
+    }
+    return at != NULL;
+}
+
+/** Whether the block `b` of class `cls` is free already: on its page's list
+ * or on a processor's stack. */
+static int block_is_free(const struct free_block *b, uint32_t cls)
+{
+    uintptr_t page = (uintptr_t)b & ~(uintptr_t)(PAGE_SIZE - 1);
+    uint32_t flags = spin_lock_irqsave(&heap_lock);
+    uint32_t off = ((struct class_page *)page)->free;
+    uint32_t c;
+    int found;
+
+    while (off != 0 && page + off != (uintptr_t)b) {
+        off = *(uint32_t *)(page + off);
+    }
+    found = off != 0;
+    for (c = 0; c < NR_CPUS && !found; c++) {
+        if (stacks_lock(c)) {
+            found = stack_has(&cpu_blocks[c].cls[cls].now, b) ||
+                    stack_has(&cpu_blocks[c].cls[cls].before, b);
+            spin_unlock(&cpu_blocks[c].lock);
+        }
+    }
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return found;
+}
+
+/** An object of `size` bytes, more than the largest class has, in whole
+ * pages with the header in the first; NULL when they cannot be had. */
+static void *large_take(size_t size)
+{
+    uint32_t count = (uint32_t)((size + KHEAP_HDR + PAGE_SIZE - 1) / PAGE_SIZE);
+    struct large_page *large = NULL;
+    uint32_t flags;
+
+    if (count <= KHEAP_KEEP_PAGES) {
+        flags = spin_lock_irqsave(&heap_lock);
+        if (kept[count - 1]) {
+            large = &kept[count - 1]->large;
+            kept[count - 1] = kept[count - 1]->next;
+            kept_runs[count - 1]--;
+        }
+        spin_unlock_irqrestore(&heap_lock, flags);
+    }
+    if (!large) {
+        large = kalloc_pages(count, NULL);
+    }
+    if (!large) {
+        return NULL;
+    }
+    large->hdr.magic = KHEAP_MAGIC;
+    large->hdr.cls = KHEAP_LARGE;
+    large->hdr.used = (uint32_t)size;
+    large->pages = count;
+    flags = spin_lock_irqsave(&heap_lock);
+    large_bytes += size;
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return (uint8_t *)large + KHEAP_HDR;
+}
+
+/** Free the large object whose first page is `large`: 0, or -1 when another
+ * free of it came first. Its run is kept for the next of its length while
+ * there is room (`kept`). */
+static int large_give(struct large_page *large)
+{
+    uint32_t flags = spin_lock_irqsave(&heap_lock);
+    uint32_t count = large->pages;
+
+    if (large->hdr.magic != KHEAP_MAGIC) {
+        spin_unlock_irqrestore(&heap_lock, flags);
+        return -1;
+    }
+    large_bytes -= large->hdr.used;
+    large->hdr.magic = 0;
+    if (count <= KHEAP_KEEP_PAGES && kept_runs[count - 1] < KHEAP_KEEP_RUNS) {
+        struct kept_run *k = (void *)large;
+
+        k->next = kept[count - 1];
+        kept[count - 1] = k;
+        kept_runs[count - 1]++;
+    } else {
+        release_run((uint32_t)(((uintptr_t)large - KVA_HEAP) / PAGE_SIZE), count, 0);
+    }
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return 0;
+}
+
+/** A size above the largest class takes whole pages, and the header's
+ * `used` has 32 bits for the size. */
 void *kmalloc(size_t size)
 {
     struct heap_state st;
-    uint32_t flags, cls;
-    struct class_page *page;
+    uint32_t cls;
     void *block;
 
     if (size == 0 || size > (size_t)heap_pages * PAGE_SIZE - PAGE_SIZE || size > 0xFFFFFFF0u) {
         return NULL;
     }
     if (size > class_size[KHEAP_CLASSES - 1]) {
-        uint32_t count = (uint32_t)((size + KHEAP_HDR + PAGE_SIZE - 1) / PAGE_SIZE);
-        void *base = NULL;
-        struct large_page *large;
-
-        if (count <= KHEAP_KEEP_PAGES) {
-            flags = spin_lock_irqsave(&heap_lock);
-            if (kept[count - 1]) {
-                base = kept[count - 1];
-                kept[count - 1] = kept[count - 1]->next;
-                kept_runs[count - 1]--;
-            }
-            spin_unlock_irqrestore(&heap_lock, flags);
-        }
-        if (!base) {
-            base = kalloc_pages(count, NULL);
-        }
-        if (!base) {
-            return NULL;
-        }
-        large = base;
-        large->hdr.magic = KHEAP_MAGIC;
-        large->hdr.cls = KHEAP_LARGE;
-        large->hdr.used = (uint32_t)size;
-        large->pages = count;
-        flags = spin_lock_irqsave(&heap_lock);
-        bytes_used += size;
-        spin_unlock_irqrestore(&heap_lock, flags);
-        return (uint8_t *)base + KHEAP_HDR;
+        return large_take(size);
     }
     for (cls = 0; class_size[cls] < size; cls++) {
     }
-    flags = spin_lock_irqsave(&heap_lock);
-    if (!class_room[cls] && add_class_page(cls) != 0) {
-        spin_unlock_irqrestore(&heap_lock, flags);
-        if (short_may_log(&st)) {
-            klog(KLOG_ERR, "kheap", "%d bytes: no room or no frame" HEAP_STATE_FMT, (int)size,
-                 HEAP_STATE_ARGS(st));
-        }
-        return NULL;
+    block = block_take(cls);
+    if (!block && short_may_log(&st)) {
+        klog(KLOG_ERR, "kheap", "%d bytes: no room or no frame" HEAP_STATE_FMT, (int)size,
+             HEAP_STATE_ARGS(st));
     }
-    page = class_room[cls];
-    block = (uint8_t *)page + page->free;
-    page->free = *(uint32_t *)block;
-    if (page->free == 0) {
-        class_unlink(page);
-    }
-    if (page->hdr.used++ == 0) {
-        class_spare[cls]--;
-    }
-    bytes_used += class_size[cls];
-    class_live[cls]++;
-    spin_unlock_irqrestore(&heap_lock, flags);
     return block;
 }
 
@@ -1064,12 +1337,39 @@ void *kzalloc(size_t size)
     return p;
 }
 
+/** What is wrong with a free of `p` in the class page or large object that
+ * `hdr` begins, or NULL when nothing is. The header is read without a lock:
+ * a page keeps it while a block of it is in use, and the caller of a right
+ * free has one. A block that has the mark of a free one is looked for where
+ * free blocks are, since its owner may have written those bytes. */
+static const char *free_fault(const struct page_hdr *hdr, const void *p)
+{
+    uint32_t off = (uint32_t)((uintptr_t)p - (uintptr_t)hdr);
+    const struct free_block *b = p;
+
+    if (hdr->magic != KHEAP_MAGIC) {
+        return "a page without the header";
+    }
+    if (hdr->cls == KHEAP_LARGE) {
+        return NULL;
+    }
+    if (hdr->cls >= KHEAP_CLASSES || hdr->used == 0) {
+        return "a block not in use";
+    }
+    if (off < KHEAP_CLASS_HDR || ((off - KHEAP_CLASS_HDR) & (class_size[hdr->cls] - 1u)) != 0) {
+        return "memory inside a block";
+    }
+    if (b->mark == block_mark(b) && block_is_free(b, hdr->cls)) {
+        return "a block not in use";
+    }
+    return NULL;
+}
+
 void kfree(void *p)
 {
     uintptr_t va = (uintptr_t)p;
     struct page_hdr *hdr;
-    struct class_page *page;
-    uint32_t flags, cls;
+    const char *fault;
 
     if (!p) {
         return;
@@ -1078,56 +1378,46 @@ void kfree(void *p)
         klog(KLOG_ERR, "kheap", "free of memory the heap did not give: %p", p);
         return;
     }
-    hdr = (struct page_hdr *)(va & ~(PAGE_SIZE - 1));
-    flags = spin_lock_irqsave(&heap_lock);
-    if (hdr->magic != KHEAP_MAGIC) {
-        spin_unlock_irqrestore(&heap_lock, flags);
-        klog(KLOG_ERR, "kheap", "free of a page without the header: %p", p);
+    hdr = (struct page_hdr *)(va & ~(uintptr_t)(PAGE_SIZE - 1));
+    fault = free_fault(hdr, p);
+    if (!fault && hdr->cls != KHEAP_LARGE) {
+        block_give(p, hdr->cls);
         return;
     }
-    if (hdr->cls == KHEAP_LARGE) {
-        uint32_t count = ((struct large_page *)hdr)->pages;
+    if (!fault && large_give((struct large_page *)hdr) != 0) {
+        fault = "a page without the header";
+    }
+    if (fault) {
+        klog(KLOG_ERR, "kheap", "free of %s: %p", fault, p);
+    }
+}
 
-        bytes_used -= hdr->used;
-        hdr->magic = 0;
-        if (count <= KHEAP_KEEP_PAGES && kept_runs[count - 1] < KHEAP_KEEP_RUNS) {
-            struct kept_run *k = (void *)hdr;
+/** The blocks of class `cls` in use: those off their pages less those on the
+ * processors' stacks, which are read without their locks, so that the count
+ * may be a few off while others allocate. */
+static uint32_t class_in_use(uint32_t cls)
+{
+    uint32_t c, waiting = 0, out = class_out[cls];
 
-            k->next = kept[count - 1];
-            kept[count - 1] = k;
-            kept_runs[count - 1]++;
-        } else {
-            release_run((uint32_t)(((uintptr_t)hdr - KVA_HEAP) / PAGE_SIZE), count, 0);
-        }
-        spin_unlock_irqrestore(&heap_lock, flags);
-        return;
-    }
-    cls = hdr->cls;
-    if (cls >= KHEAP_CLASSES || hdr->used == 0) {
-        spin_unlock_irqrestore(&heap_lock, flags);
-        klog(KLOG_ERR, "kheap", "free of a block not in use: %p", p);
-        return;
-    }
-    page = (void *)hdr;
-    if (page->free == 0) {
-        class_link(page, cls);
-    }
-    CLASS_STEP();
-    *(uint32_t *)p = page->free;
-    page->free = (uint32_t)(va - (uintptr_t)page);
-    bytes_used -= class_size[cls];
-    class_live[cls]--;
-    if (--hdr->used == 0) {
-        if (class_spare[cls] < KHEAP_CLASS_SPARE) {
-            class_spare[cls]++;
-        } else {
-            class_unlink(page);
-            class_pages[cls]--;
-            hdr->magic = 0;
-            release_run((uint32_t)(((uintptr_t)hdr - KVA_HEAP) / PAGE_SIZE), 1, 0);
+    for (c = 0; c < NR_CPUS; c++) {
+        if (cpu_runs(c)) {
+            waiting += cpu_blocks[c].cls[cls].now.count + cpu_blocks[c].cls[cls].before.count;
         }
     }
-    spin_unlock_irqrestore(&heap_lock, flags);
+    return waiting < out ? out - waiting : 0;
+}
+
+/** The bytes in use: the blocks' by their class and what the large objects
+ * asked for. */
+static size_t bytes_in_use(void)
+{
+    size_t bytes = large_bytes;
+    uint32_t cls;
+
+    for (cls = 0; cls < KHEAP_CLASSES; cls++) {
+        bytes += (size_t)class_in_use(cls) * class_size[cls];
+    }
+    return bytes;
 }
 
 void kheap_stats(uint32_t *pages, size_t *bytes)
@@ -1136,7 +1426,7 @@ void kheap_stats(uint32_t *pages, size_t *bytes)
         *pages = pages_held;
     }
     if (bytes) {
-        *bytes = bytes_used;
+        *bytes = bytes_in_use();
     }
 }
 
@@ -1162,7 +1452,7 @@ int kheap_class(uint32_t cls, struct kheap_class *out)
     out->size = class_size[cls];
     out->per_page = (PAGE_SIZE - KHEAP_CLASS_HDR) / class_size[cls];
     flags = spin_lock_irqsave(&heap_lock);
-    out->live = class_live[cls];
+    out->live = class_in_use(cls);
     out->pages = class_pages[cls];
     spin_unlock_irqrestore(&heap_lock, flags);
     return 0;
