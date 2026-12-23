@@ -183,14 +183,17 @@ static void fork_rows(void)
     touch(&mm_a, PT + P, 0);
     check(frame_pin(tmp.page[1]) == 0 && counts(&mm_a, 6, 1, 3),
           "a private page of the file in memory read and pinned counts as shared memory");
+    /* As `mm_note_anon`, which fork calls first: the region has a copy. */
+    vm_anon_prepare(&mm_a.vm, vm_lower(&mm_a.vm, PT));
     check(paging_fork_copy(&mm_a, &dir_b) == 0 && vm_copy(&mm_b.vm, &mm_a.vm) == 0, "fork copies");
     copy = PTE_ADDR(pte_of(&dir_b, PT + P));
     check(copy != 0 && copy != tmp.page[1] && frame_is_anon(copy) && !frame_is_anon(tmp.page[1]),
           "the child has an anonymous copy of the pinned page, and the parent's is not marked");
-    check(counts(&mm_b, 7, 1, 2) && counts(&mm_a, 6, 1, 3),
-          "the child counts the copy as anonymous, and the rest by the parent's kinds");
+    check(counts(&mm_b, 7, 1, 0) && counts(&mm_a, 6, 1, 3),
+          "the child counts the copy as anonymous and the rest by the parent's kinds, and has "
+          "yet to fault in the shared region's pages");
     touch(&mm_b, PF + P, 1);
-    check(counts(&mm_b, 8, 0, 2) && counts(&mm_a, 6, 1, 3),
+    check(counts(&mm_b, 8, 0, 0) && counts(&mm_a, 6, 1, 3),
           "a write in the child copies a file page and moves the child's alone");
     unmap_user_range(&mm_b, WIN_BASE, END);
     check(counts(&mm_b, 0, 0, 0), "the child's pages all go");
