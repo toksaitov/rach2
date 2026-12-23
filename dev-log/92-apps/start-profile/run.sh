@@ -7,6 +7,7 @@
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
+#        run.sh same [PROGRAM...]
 #        run.sh arm [KERNEL]
 #        run.sh disarm
 #        run.sh clean
@@ -24,6 +25,11 @@
 # `memory` starts it three times as it is and three times with the container's
 # runtime, the old copy in it, on a tmpfs bound over it, in turn; it says what
 # the tmpfs holds, and unmounts it after each start and when it is stopped.
+# `same` starts Firefox and Chromium, or the one named, once without a count
+# and then four times, each time from the same copy of the account's profile
+# and cache of it, so that a profile's use between two kernels does not count.
+# The first run makes the copy, in the directory profiles beside this script,
+# and the later ones, under another kernel too, take that one.
 # `arm` has the next start of Rach2, and that one alone, carry
 # `rach2.cycleaccount`, with which the kernel counts each call's time, and
 # leaves the restart to the caller; with KERNEL, a file of this directory,
@@ -67,7 +73,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | install | copies | memory | without-* | ahead-*) ;;
+first | cold | warm | counting | install | copies | memory | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -194,6 +200,45 @@ if [ "$mode" = memory ]; then
             if [ $way = memory ]; then
                 df -k "$store" | awk 'NR == 2 { printf "start: the tmpfs holds %d MiB\n", $3 / 1024 }'
                 let_go || exit 1
+            fi
+        done
+    done
+    exit
+fi
+if [ "$mode" = same ]; then
+    home=/home/startbench
+
+    # put_back NAME: give the account NAME's profile and cache as kept.
+    put_back()
+    {
+        for at in .config .cache; do
+            rm -rf "${home:?}/$at/$1"
+            cp -a "profiles/$at/$1" "$home/$at/$1" || return 1
+        done
+        sync
+        sleep 2
+    }
+    for program in ${*:-firefox chromium}; do
+        case $program in
+        firefox) name=mozilla ;;
+        chromium) name=chromium ;;
+        *) echo "start: no profile of $program is kept" >&2; exit 2 ;;
+        esac
+        if [ ! -e "profiles/$name.whole" ]; then
+            for at in .config .cache; do
+                rm -rf "profiles/$at/$name"
+                mkdir -p "profiles/$at"
+                cp -a "$home/$at/$name" "profiles/$at/$name" || exit 1
+            done
+            : > "profiles/$name.whole"
+        fi
+        for i in 0 1 2 3 4; do
+            alone || { echo "start: somebody signed in" >&2; exit 1; }
+            put_back $name || exit 1
+            if [ $i = 0 ]; then
+                one "$program-again" "$program"
+            else
+                one "$program-same$i" "$program" -k -x
             fi
         done
     done
