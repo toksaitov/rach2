@@ -33,9 +33,9 @@
  * status, `k_held` and the master's `m_writing` and `m_stopped`. A read holds
  * its end's mutex, `m_read` or `s_read`, across its copies and its wait, as
  * Linux's n_tty_read holds atomic_read_lock, so that two reads of one end do
- * not share a line or a piece of output. `master_open`, `slave_opens`,
- * `opening`, `hung_up` and `locked` change under the big lock and the pair's,
- * so that a holder of either reads them. The list of the pairs, the instances
+ * not share a line or a piece of output. `master_open`, `slave_opens` and
+ * `hung_up` change under the big lock and the pair's, so that a holder of
+ * either reads them. `opening`, `locked`, the list of the pairs, the instances
  * and `node` are the big lock's, but for the times in `node`, a word each,
  * which a read and a write of the slave store under no lock.
  *

@@ -3093,9 +3093,9 @@ long sys_vhangup(isr_params_t *params)
  * A type whose ioctl runs without the big lock (`file_ioctl_unlocked`) has
  * every request but those three go to its own `ioctl` without it, as
  * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE and a Unix
- * socket's interface requests (`ioctl_unlocked`); the type answers the
- * rest of the list itself, if it is a terminal. Every other type's
- * requests run under the big lock.
+ * socket's interface requests (`ioctl_unlocked`). A pseudo-terminal's go
+ * through the whole list, without the big lock where the pair's is enough
+ * (`pty_ioctl`). Every other type's requests run under the big lock.
  */
 long sys_ioctl(isr_params_t *params)
 {
@@ -3135,7 +3135,8 @@ static int32_t pty_master_mode_ioctl(fd_entry_t *entry, uint32_t request, uintpt
 }
 
 /** The requests of `ioctl_fd` after FIOCLEX, FIONCLEX and FIONBIO, on
- * `entry`, an open descriptor of the caller's, under the big lock. */
+ * `entry`, an open descriptor of the caller's, under the big lock, but for
+ * those of a pseudo-terminal that need none (`pty_request_free`). */
 static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
     if (fd_tty_hung(entry)) {
@@ -3210,15 +3211,55 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
     return -ENOTTY;
 }
 
-/** The requests on `entry`, an end of a pseudo-terminal, as
- * `ioctl_locked`'s, under the big lock. */
+/**
+ * Whether `request` on an end of a pseudo-terminal needs the pair's lock alone
+ * (pty.h): the settings, the counts of the bytes queued, the flushes, output's
+ * flow and the window size, which Linux serves under the terminal's own locks
+ * too (drivers/tty/tty_ioctl.c, 333-351, 453, 948-961 in 6.18). What the others
+ * reach, the sessions, the foreground groups, the opens and the numbers of
+ * the pairs, is the big lock's.
+ */
+static int pty_request_free(uint32_t request)
+{
+    switch (request) {
+    case TCGETS:
+    case TCSETS:
+    case TCSETSW:
+    case TCSETSF:
+    case TCGETA:
+    case TCSETA:
+    case TCSETAW:
+    case TCSETAF:
+    case TCGETS2:
+    case TCSETS2:
+    case TCSETSW2:
+    case TCSETSF2:
+    case TCFLSH:
+    case TCXONC:
+    case FIONREAD:
+    case TIOCOUTQ:
+    case TIOCGWINSZ:
+    case TIOCSWINSZ:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/** The requests on `entry`, an end of a pseudo-terminal, as `ioctl_locked`
+ * answers them, under the big lock but for those `pty_request_free` names. */
 static long pty_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg)
 {
+    int big = !pty_request_free(request);
     long rc;
 
-    bkl_enter();
+    if (big) {
+        bkl_enter();
+    }
     rc = ioctl_locked(entry, request, arg);
-    bkl_exit();
+    if (big) {
+        bkl_exit();
+    }
     return rc;
 }
 

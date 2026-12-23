@@ -240,6 +240,12 @@ void k_panic(const char *str)
     __builtin_longjmp(panic_jump, 1);
 }
 
+/** The terminal's window size, as the kernel copies it out. */
+void tty_winsize_of(struct tty *t, struct tty_winsize *ws)
+{
+    *ws = t->winsize;
+}
+
 /** Keep the size the driver set. */
 void tty_resize(struct tty *t, const struct tty_winsize *ws)
 {
