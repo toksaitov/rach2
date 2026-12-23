@@ -172,7 +172,7 @@ The kernel is `0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b`
 | `1d0de7a41fe6` | 72c024d67 | the repair of that left a second way to such a loss |
 | `7200f5bfda11` | 1c74d2048 | the removal is written at once again, but a directory renamed to a name just freed could leave two entries of that name |
 
-`install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` and `COMMIT`.
+`install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` and `COMMIT`, as 595a2ce73 on `later/second-install-plain` has them.
 
 A trial of the second system for a long run, before its install, is the first half of the same order: `before`, `install`, `check trial`. A plain restart leads back, and `undo` then puts the slot and the menu as they were; until it has run, `before` and `install` refuse. The step `keep` writes no sector of the boot partition. `try` writes 4 sectors of `boot.cfg`, 1 of `grubenv` and those of the kernel in the candidate slot, and `undo` the same ones back. The fallback slot, `grub.cfg` and partition 3 are not written.
 
@@ -180,10 +180,15 @@ In the UEFI guest, on 2026-12-23 and from the disk that the first install's walk
 
 * One trial of `lzng0ym9` with `0333df75656b` and one with `7200f5bfda11` by `step.sh try`, from the export that goes to the LENOVO: its seven health checks, `nixcheck.sh`'s `running`, `packages`, `docker`, `fuse` and `desktop`, and back to `32cf2zjg` with both slots, the menu and the records as before. After a login the reading ahead read the lists and its service ended with `success`. That disk has no GNU root and lacks the files of VS Code and IDEA, so those three lists were read in part. No unit failed but, with `7200f5bfda11`, the scope of one greeter's session: the check restarts the greeter at its end, and that session's process had ended before systemd made the scope.
 * The same trial of `ra9s49in` with each of the first two kernels of the table, with no failed unit.
-* The whole install of `ra9s49in` with `848a52a68ac0` by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`, once with `rach2.noncq` left on and once with it taken off. `grub.cfg` was the old one at the end, read from the disk. With the word taken off, `commit` changed its 4 lines and no other byte, and `undo` put it back.
-* `undo` from the trial and, after a second install, from the committed system, in both forms.
-* The trial start and the way back by a plain restart and by a reset, with `ra9s49in` and `1d0de7a41fe6`, and what each step wrote.
+* The whole install of `lzng0ym9` with `0333df75656b` by `install.sh` to the end of `volumes`, both runs of `undo`, and `check old`. `commit` took the word from the 4 lines of `grub.cfg` that have it and changed no other byte, and at the end the file was the old one, read from the disk. Before that the same walk passed for `ra9s49in` with `848a52a68ac0`, once with the word left on and once with it taken off.
+* `undo` from the trial and, after a second install, from the committed system.
+* The trial start and the way back by a plain restart and by a reset, with what each step wrote. The commands that the manager was given for the LENOVO ran word for word, for `lzng0ym9` and for `ra9s49in`, both with `0333df75656b`.
+* A power cut before each write of `try` after its first, of `commit` and `accept`, and of `undo` from the armed install, from its trial, from the committed system and from the accepted one after its restart: 39 walks with `lzng0ym9` and `0333df75656b`, the word taken off, all passed. After each the machine started by itself, a second `accept` ended the first, and `undo` led back from the others. They hold for `ra9s49in` by reading: its steps write the same files and sectors in the same order, with another path of the same length.
 * A home that Code had used on `32cf2zjg`: the start of `ra9s49in` left all of its files as they were, and Code's use of it there left its font caches so. [first-start.md](first-start.md) has the times of first starts.
+
+The LENOVO's `grub.cfg` has 6 lines with the word and the guest's 4. `step.sh`'s code for `commit` and `undo` ran on a FAT32 image whose `grub.cfg` has six and lies in two pieces: it took out the 12 words, 132 bytes in 9 sectors, and put every byte back.
+
+Not checked here: `nixcheck.sh`'s `apps` and the native cases, since that disk lacks the largest programs; `install.sh` by the shell of macOS with these values, though the first install's walks ran it with bash 3.2; the torn writes and the lost callers of the first install's walks, whose code has not changed; and `commit`, `accept` and `volumes` on the LENOVO. No suite ran.
 
 ## The lock's trial
 
