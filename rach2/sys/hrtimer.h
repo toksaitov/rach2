@@ -18,12 +18,17 @@ struct hrtimer_base;
  */
 struct hrtimer {
     struct rb_node node;                /* its place in the tree while `queued` */
-    int64_t expires;                    /* its time, nanoseconds since boot */
+    int64_t soft;                       /* its time, nanoseconds since boot */
+    int64_t expires;                    /* the latest it asks an interrupt for,
+                                         * at or past `soft` */
     void (*fn)(struct hrtimer *timer);  /* what runs at its time */
     struct hrtimer_base *volatile base; /* the tree it is in or was in last, NULL
                                          * for one never started */
     int queued;                         /* whether it is in the tree */
 };
+
+/** The value of a static timer that is not started and runs `fn`. */
+#define HRTIMER_INIT(fn) {{0, 0, 0}, 0, 0, (fn), 0, 0}
 
 /** Give the processors' trees their locks' class, before the first timer is
  * started and before another processor runs. */
@@ -51,6 +56,16 @@ void hrtimer_init(struct hrtimer *timer, void (*fn)(struct hrtimer *timer));
  * so gives its time.
  */
 void hrtimer_start(struct hrtimer *timer, int64_t ns);
+
+/**
+ * `hrtimer_start` for a timer that may run up to `slack` nanoseconds late: any
+ * interrupt of the processor's timer from `ns` on runs it, and it asks for one
+ * of its own only at `ns` plus `slack`, as Linux's hrtimer_start_range_ns. So
+ * work whose time is not exact shares the tick's interrupt on a busy
+ * processor. A timer that waits behind another's later time in the tree may
+ * run as late as its slack allows, though an interrupt came.
+ */
+void hrtimer_start_range(struct hrtimer *timer, int64_t ns, int64_t slack);
 
 /**
  * Stop `timer` unless its function is running on some processor: 1 when it

@@ -517,16 +517,17 @@ static uint64_t timer_own_work(uint64_t t)
 
 static void timer_service_rearm(void);
 
-/** The load average, kswapd's wake and the pressure averages, and the idle
- * count of the loopback backlog, which count the kernel's ticks. */
-static void timer_load_work(void)
+/** Sample the load averages, the function of the load's timer, which waits
+ * for the next sample. It takes no lock. */
+static void timer_load_event(struct hrtimer *timer)
 {
-    sched_load_tick();
-    mem_tick();
-    if (sched_all_idle()) {
-        ip_loop_count_idle();
-    }
+    uint64_t start = arch_cycles();
+
+    hrtimer_start_range(timer, timer_tick_at(tick_count() + sched_load_tick()), TICK_NS);
+    (void)bkl_tick_charge(BKL_TICK_LOAD, start);
 }
+
+static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
 /** The ends of the fragment queues' and of the held datagrams' waits. */
 static void timer_ip_work(void)
@@ -543,11 +544,11 @@ static void timer_netlink_work(void)
 }
 
 /* The services the boot processor runs under the big lock, from the row
- * BKL_TICK_LOAD of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. */
+ * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. */
 static void (*const timer_locked_parts[])(void) = {
-    timer_load_work, netdev_poll,   netconsole_tick,    ath9k_poll,    tcp_tick,
-    timer_ip_work,   ip6_tick,      timer_netlink_work, ip_loop_drain, usb_poll,
-    input_tick,      platform_tick, tty_console_poll,   klog_flush};
+    netdev_poll,   netconsole_tick,    ath9k_poll,    tcp_tick, timer_ip_work,
+    ip6_tick,      timer_netlink_work, ip_loop_drain, usb_poll, input_tick,
+    platform_tick, tty_console_poll,   klog_flush};
 
 /* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
@@ -570,11 +571,11 @@ static uint32_t service_polls;
  * The boot processor's work under the big lock, from the cycle count `t`:
  * the periodic services, each charged to its row, and the next deadline's
  * reading. The first pass at a tick count runs them all, but for the looks
- * that are not due (TICK_ROWS_LOOK). A later one at the same count, which a
- * poll between two ticks makes, runs only those that asked for it: the
- * others count ticks or wait for one, and the walk of every thread for the
- * groups' pressure (`mem_tick`) alone would double the poll's hold of the
- * lock. The caller holds the lock.
+ * that are not due (TICK_ROWS_LOOK), and counts the datagrams an idle machine
+ * left on the loopback backlog, before the TCP timers can send onto it. A
+ * later one at the same count, which a poll between two ticks makes, runs only
+ * those that asked for it: the others count ticks or wait for one. The caller
+ * holds the lock.
  */
 static void timer_locked_work(uint64_t t)
 {
@@ -585,14 +586,17 @@ static void timer_locked_work(uint64_t t)
     if (now != service_whole_at) {
         service_whole_at = now;
         rows |= ~TICK_ROWS_LOOK;
+        if (sched_all_idle()) {
+            ip_loop_count_idle();
+        }
     }
     if (now - service_look_at >= IDLE_LOOK_TICKS) {
         service_look_at = now;
         rows |= TICK_ROWS_LOOK;
     }
-    for (row = BKL_TICK_LOAD; row <= BKL_TICK_KLOG; row++) {
+    for (row = BKL_TICK_NETDEV; row <= BKL_TICK_KLOG; row++) {
         if (rows & TICK_ROW_BIT(row)) {
-            timer_locked_parts[row - BKL_TICK_LOAD]();
+            timer_locked_parts[row - BKL_TICK_NETDEV]();
             t = bkl_tick_charge(row, t);
         }
     }
@@ -612,7 +616,7 @@ static volatile uint32_t service_kicked; /* an earlier target awaits CPU0's IPI 
  * `service_timer_at` is the time it waits for, 0 for none, and
  * `service_timer_tick` the tick that time stands for, or 0. */
 static void timer_service_event(struct hrtimer *timer);
-static struct hrtimer service_timer = {{0, 0, 0}, 0, timer_service_event, 0, 0};
+static struct hrtimer service_timer = HRTIMER_INIT(timer_service_event);
 static int64_t service_timer_at;
 static uint64_t service_timer_tick;
 
@@ -715,7 +719,6 @@ static const struct {
 #endif
                        {tty_idle_ticks, BKL_TICK_CONSOLE},
                        {blank_idle_ticks, BKL_TICK_CONSOLE},
-                       {sched_load_idle_ticks, BKL_TICK_LOAD},
                        {timerfd_idle_ticks, BKL_TICK_WAKE},
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
                        {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
@@ -964,18 +967,17 @@ void timer_idle_work(void)
  * set again at the tick, and expirations before the post go into the one
  * signal, a POSIX timer's into its overrun.
  *
- * The second part takes the big lock, by a try, for the work that still
- * needs it (`timer_lock_take`): the signals of the tick are posted, and on
- * the boot processor the load average is folded and the kernel's periodic
- * work that still needs the lock runs: the network device that is
- * polled, the TCP timers, IPv6 neighbour discovery's and MLD's timers, the
- * loopback delivery, the USB controller's event ring, the keyboards'
- * repeat, after the USB reports that may press or release a key, the
- * platform's devices and the console's serial port;
- * last it writes out the log records kept for a holder of the big lock
- * (`klog_flush`). A tick that
- * does not get the lock leaves this part to a later one, and a thread's own
- * return to user mode posts its signals of the tick (`isr_leave`).
+ * The second part takes the big lock, by a try, for the work that still needs
+ * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
+ * processor the kernel's periodic work that still needs the lock and has no
+ * timer of its own runs: the network device that is polled, the TCP timers,
+ * IPv6 neighbour discovery's and MLD's timers, the loopback delivery, the USB
+ * controller's event ring, the keyboards' repeat, after the USB reports that
+ * may press or release a key, the platform's devices and the console's serial
+ * port; last it writes out the log records kept for a holder of the big lock
+ * (`klog_flush`). A tick that does not get the lock leaves this part to a
+ * later one, and a thread's own return to user mode posts its signals of the
+ * tick (`isr_leave`).
  *
  * The tick is accounted as idle or busy before the timer pass can wake a
  * process: the accounting records what the processor was doing when this
@@ -5487,6 +5489,7 @@ void kernel_main(const struct boot_info *boot)
     kvm_start();
     vfio_start();
 #endif
+    timer_load_event(&load_timer);
     components_start();
     if (devtree_make(DEVTREE_ROOT, "log", 0, DEVTREE_LOG_TARGET, 0, 0) < 0) {
         klog(KLOG_ERR, "devfs", "log: no memory for the link");

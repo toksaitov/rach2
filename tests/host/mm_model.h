@@ -790,7 +790,27 @@ int k_panic_reading(void)
     return 0;
 }
 
-#ifndef MM_MODEL_PRESSURE
+#ifdef MM_MODEL_PRESSURE
+/** Nothing: the test looks at the free count itself. */
+void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
+{
+    (void)t;
+    (void)ticks;
+}
+
+/** Nothing: no timer of the test's runs. */
+void bkl_timer_event(struct hrtimer *timer)
+{
+    (void)timer;
+}
+#else
+/* 0: no frame taken calls the watch. */
+volatile uint32_t mem_watch_below;
+
+/** Nothing: memory is never short. */
+void mem_watch_low(void)
+{}
+
 /** Nothing: memory is never short. */
 void mem_balance(void)
 {}

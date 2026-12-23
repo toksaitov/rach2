@@ -50,6 +50,7 @@ struct hr_state {
                          * (`timer_slice_at`), or 0; none while idle */
     int64_t queue;      /* the time of the first timer in the processor's tree
                          * (`timer_queue_at`), or 0 for none */
+    int64_t queue_soft; /* from when any interrupt runs it */
     int64_t tick;       /* with `oneshot`, the time of the next tick */
     int64_t due;        /* the time the last tick the clock passed was due,
                          * as the tick being taken found it, or 0 */
@@ -478,12 +479,13 @@ void timer_slice_at(int64_t ns)
     kirq_restore(flags);
 }
 
-void timer_queue_at(int64_t ns)
+void timer_queue_at(int64_t soft, int64_t ns)
 {
     uint32_t flags = kirq_save();
     struct hr_state *c = &hr_cpu[arch_cpu_id()];
     int64_t now;
 
+    c->queue_soft = soft;
     if (c->queue != ns) {
         c->queue = ns;
         if (c->hold != 0) {
@@ -678,7 +680,9 @@ int apic_hr_entry(uint32_t vector)
     if (hr_take(&c->slice, now, programmed, result == 0) && result == 0) {
         result = APIC_HR_SLICE;
     }
-    if (hr_take(&c->queue, now, programmed, result == 0)) {
+    if ((c->queue != 0 && c->queue_soft <= now) ||
+        hr_take(&c->queue, now, programmed, result == 0)) {
+        c->queue = 0;
         result |= APIC_HR_QUEUE; /* its pass asks for the next */
     }
     if (result == APIC_HR_SLICE || result == APIC_HR_QUEUE ||

@@ -109,11 +109,17 @@ void hrtimer_init(struct hrtimer *timer, void (*fn)(struct hrtimer *timer))
 {
     timer->fn = fn;
     timer->base = NULL;
+    timer->soft = 0;
     timer->expires = 0;
     timer->queued = 0;
 }
 
 void hrtimer_start(struct hrtimer *timer, int64_t ns)
+{
+    hrtimer_start_range(timer, ns, 0);
+}
+
+void hrtimer_start_range(struct hrtimer *timer, int64_t ns, int64_t slack)
 {
     uint32_t flags = kirq_save();
     struct hrtimer_base *here = &bases[arch_cpu_id()];
@@ -132,11 +138,12 @@ void hrtimer_start(struct hrtimer *timer, int64_t ns)
     if (base->pass && ns <= base->now) {
         ns = base->now + 1; /* the next interrupt's, so that the pass ends */
     }
-    timer->expires = ns;
+    timer->soft = ns;
+    timer->expires = ns + slack;
     first = enqueue(base, timer);
     spin_unlock(&base->lock);
     if (first && base == here && !here->pass) {
-        timer_queue_at(ns);
+        timer_queue_at(ns, ns + slack);
     }
     kirq_restore(flags);
 }
@@ -181,7 +188,7 @@ int hrtimer_active(struct hrtimer *timer)
 void hrtimer_run(void)
 {
     struct hrtimer_base *base = &bases[arch_cpu_id()];
-    int64_t now = rtc_monotonic_ns(), next = 0;
+    int64_t now = rtc_monotonic_ns(), soft = 0, next = 0;
     struct hrtimer *timer;
     void (*fn)(struct hrtimer *timer);
 
@@ -190,7 +197,8 @@ void hrtimer_run(void)
     base->now = now;
     while (base->timers.rb_leftmost != NULL) {
         timer = rb_entry(base->timers.rb_leftmost, struct hrtimer, node);
-        if (timer->expires > now) {
+        if (timer->soft > now) {
+            soft = timer->soft;
             next = timer->expires;
             break;
         }
@@ -204,5 +212,5 @@ void hrtimer_run(void)
     }
     base->pass = 0;
     spin_unlock(&base->lock);
-    timer_queue_at(next);
+    timer_queue_at(soft, next);
 }

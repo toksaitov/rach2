@@ -250,11 +250,12 @@ void timer_slice_at(int64_t ns);
  * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s clock,
  * for the first timer of its tree (hrtimer.c), in place of the last such
  * time, or at none when `ns` is 0. That interrupt runs the tree's timers and
- * makes no pass over the sleepers (`timer_queue_pass`). Where
+ * makes no pass over the sleepers (`timer_queue_pass`), and so does one that
+ * comes for something else from `soft` on, at or before `ns`. Where
  * `timer_wake_at` arms nothing the time is kept, and each tick looks at the
  * tree. Any context; interrupts are left as they were.
  */
-void timer_queue_at(int64_t ns);
+void timer_queue_at(int64_t soft, int64_t ns);
 
 /**
  * The part of a timer interrupt that serves the processor's tree: run the

@@ -605,6 +605,10 @@ struct process {
      * set, PSI_TF_IO while it waits for a disk. The thread changes it, and
      * a wake or a switch its PSI_TF_WOKEN, under psi.c's lock. */
     uint32_t psi_flags;
+    /* Its place among the threads that PSI_TF_MEM or PSI_TF_IO marks, for the
+     * samples of the groups, under psi.c's lock. A thread ends outside every
+     * stall, so none is freed while it is there. */
+    struct process *psi_next, **psi_at;
     /* What its groups' pressure counts for the thread now (psi.c,
      * `psi_group_bits`), the group whose chain it is counted in and the
      * number of the sample of the groups that counted it, or the stall's

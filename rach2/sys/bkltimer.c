@@ -1,0 +1,54 @@
+/*
+ * bkltimer.c: timers whose functions run under the big lock (bkltimer.h).
+ */
+
+#include "bkltimer.h"
+
+#include "arch/arch.h"
+#include "proc/percpu.h"
+#include "proc/smp.h"
+#include "rtc.h"
+#include "timer.h"
+
+/* The wait between two tries for the lock, and the try that waits for it. */
+#define BKL_TIMER_RETRY_NS 1000000
+#define BKL_TIMER_TRIES    16u
+
+void bkl_timer_event(struct hrtimer *timer)
+{
+    struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
+    int nested = this_cpu()->bkl_depth > 0;
+    uint64_t start = arch_cycles();
+
+    if (!bkl_try_enter()) {
+        if (++t->tries < BKL_TIMER_TRIES) {
+            hrtimer_start(timer, rtc_monotonic_ns() + BKL_TIMER_RETRY_NS);
+            return;
+        }
+        bkl_enter();
+    }
+    t->tries = 0;
+    t->run();
+    bkl_exit();
+    (void)bkl_tick_charge(t->row, start);
+    if (nested) {
+        (void)bkl_tick_charge(BKL_TICK_NESTED, start);
+    }
+}
+
+void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
+{
+    int64_t wait = (int64_t)(ticks != 0 ? ticks : 1u) * TICK_NS - TICK_NS / 2;
+
+    hrtimer_start_range(&t->timer, rtc_monotonic_ns() + wait, TICK_NS);
+}
+
+void bkl_timer_tick(struct bkl_timer *t, uint64_t tick)
+{
+    hrtimer_start_range(&t->timer, timer_tick_at(tick), TICK_NS);
+}
+
+void bkl_timer_stop(struct bkl_timer *t)
+{
+    (void)hrtimer_try_to_cancel(&t->timer);
+}

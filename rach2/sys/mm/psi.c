@@ -6,6 +6,7 @@
 #include "psi.h"
 
 #include "kheap.h"
+#include "../bkltimer.h"
 #include "../fs/procfs.h"
 #include "../lib/spinlock.h"
 #include "../proc/cgroup/tree.h"
@@ -48,7 +49,7 @@ struct psi_avgs {
 };
 
 /*
- * A cgroup's pressure, which `psi_tick` finds by sampling the states of its
+ * A cgroup's pressure, which `psi_sample` finds by sampling the states of its
  * threads and its descendants' every PSI_GROUP_TICKS, since the scheduler
  * keeps no count by group, and which a thread's stall on memory changes at
  * its start and end (`psi_group_stall`): `nonidle` had work, ready or
@@ -89,10 +90,10 @@ static uint32_t lim_run, lim_io, lim_sleep;
  * Under `psi_lock`. */
 static uint32_t mem_woken, mem_woken_lim;
 
-/* The processors that spun for the big lock over the last tick, rounded,
- * and the waits for it that every processor had made and the clock at that
- * tick (`psi_spin_sample`). `spinning` is under `psi_lock`; the others are
- * the tick's. */
+/* The processors that spun for the big lock over the last sample's time,
+ * rounded, and the waits for it that every processor had made and the clock
+ * at that sample (`psi_spin_sample`). `spinning` is under `psi_lock`; the
+ * others are the sample's. */
 static uint32_t spinning, spin_total, spin_clock;
 
 /* The processors in each state, of `of` that have a thread to run or one
@@ -124,11 +125,23 @@ static int clock_started;
 static struct psi_avgs sys, any;
 static uint64_t counted_at;
 
-/* Every group's record, the ticks since the last sample of them and the
- * number of that sample. Under the big lock. */
+/* Every group's record and the number of the last sample of them. Under the
+ * big lock. */
 static struct psi_group *groups;
-static uint32_t group_ticks;
 static uint32_t group_gen;
+
+/* The threads marked PSI_TF_MEM or PSI_TF_IO, by their `psi_next`. Under
+ * `psi_lock`. */
+static process_t *marked;
+
+/* The timer of the samples, and how it stands: off, while no state of stall
+ * has held for a period of the averages; for the last time, at the end of
+ * that period, whose stalls it folds; or every PSI_GROUP_TICKS, while some
+ * state holds. Linux's psi_avgs_work stops as well once a period had no work
+ * (kernel/sched/psi.c). Under `psi_lock`. */
+static void psi_sample(void);
+static struct bkl_timer sampler = BKL_TIMER_INIT(psi_sample, BKL_TICK_LOAD);
+static enum { SAMPLER_OFF, SAMPLER_LAST, SAMPLER_ON } sampling;
 
 /** The smaller of `a` and `b`. */
 static uint32_t lesser(uint32_t a, uint32_t b)
@@ -263,6 +276,28 @@ static int psi_same(const struct psi_shares *a, const struct psi_shares *b)
     return held == 0 || a->of == b->of;
 }
 
+/** Whether some state of stall holds on some processor. Under `psi_lock`. */
+static int psi_held(void)
+{
+    uint32_t held = 0;
+    int s;
+
+    for (s = 0; s < PSI_STATES; s++) {
+        held |= shares.share[s];
+    }
+    return held != 0;
+}
+
+/** Start the samples when a state of stall holds and they do not run. Under
+ * `psi_lock`. */
+static void psi_sample_start(void)
+{
+    if (sampling != SAMPLER_ON && psi_held()) {
+        sampling = SAMPLER_ON;
+        bkl_timer_in(&sampler, PSI_GROUP_TICKS);
+    }
+}
+
 /** Set the shares again, first adding the time since the last count to the
  * states the old shares held when the new ones differ, as Linux's
  * psi_group_change counts at every change of a processor's tasks. Under
@@ -275,6 +310,7 @@ static void psi_change(void)
     if (!psi_same(&s, &shares)) {
         psi_count();
         shares = s;
+        psi_sample_start();
     }
 }
 
@@ -356,6 +392,7 @@ static void psi_update(void)
 {
     psi_count();
     psi_share(&shares);
+    psi_sample_start();
     psi_average_due(&sys, counted_at);
     psi_average_due(&any, counted_at);
 }
@@ -403,6 +440,32 @@ static void psi_tally(uint32_t f, uint32_t d)
     }
 }
 
+/** Keep `p` among the marked threads when its marks `f` say so. Under
+ * `psi_lock`. */
+static void psi_link(process_t *p, uint32_t f)
+{
+    int is = (f & (PSI_TF_MEM | PSI_TF_IO)) != 0;
+
+    if (is == (p->psi_at != NULL)) {
+        return;
+    }
+    if (is) {
+        p->psi_next = marked;
+        p->psi_at = &marked;
+        if (marked) {
+            marked->psi_at = &p->psi_next;
+        }
+        marked = p;
+    } else {
+        *p->psi_at = p->psi_next;
+        if (p->psi_next) {
+            p->psi_next->psi_at = p->psi_at;
+        }
+        p->psi_next = NULL;
+        p->psi_at = NULL;
+    }
+}
+
 /** Give thread `p` the marks `f`, its PSI_TF_WOKEN set by `ready`, moving
  * it between the counts, and set the shares again (`psi_change`). The marks
  * are stored in one write, so that the scheduler's note, which reads them
@@ -412,6 +475,7 @@ static void psi_mark(process_t *p, uint32_t f, int ready)
     psi_tally(p->psi_flags, 0xFFFFFFFFu);
     f = (f & ~PSI_TF_WOKEN) | psi_woken(f, ready);
     psi_tally(f, 1u);
+    psi_link(p, f);
     p->psi_flags = f;
     psi_change();
 }
@@ -656,19 +720,30 @@ static void psi_group_share(struct psi_group *g, uint32_t cpus)
     g->share[STATE_FULL(PSI_CPU)] = g->oncpu == 0 ? lesser(waiting, n) : 0;
 }
 
-/** Every PSI_GROUP_TICKS, add the time since the last sample to each
- * group's states as that sample found them, sample every thread again,
- * and fold the groups' averages when it is time. The big lock is held. */
-static void psi_groups_sample(uint64_t now)
+/** Count `p` in its groups for the sample under way, once. */
+static void psi_group_see(process_t *p)
 {
-    uint32_t cpus = (uint32_t)smp_cpu_count();
+    if (p->psi_group_gen != group_gen && p->state != PROC_ZOMBIE && p->state != PROC_UNUSED &&
+        !proc_is_kthread(p)) {
+        psi_group_count(p);
+    }
+}
+
+/** Add the time since the last sample to each group's states as that sample
+ * found them, sample the threads again when some state holds, `held`, and
+ * have no state hold otherwise, and fold the groups' averages when it is
+ * time. Only a thread that is ready, runs or is marked counts for anything
+ * (`psi_group_bits`), so the others are not looked at, however many sleep. The
+ * big lock is held. */
+static void psi_groups_sample(uint64_t now, int held)
+{
+    uint32_t cpus = (uint32_t)smp_cpu_count(), flags;
     struct psi_group *g;
     process_t *p;
 
-    if (!groups || ++group_ticks < PSI_GROUP_TICKS) {
+    if (!groups) {
         return;
     }
-    group_ticks = 0;
     group_gen++;
     for (g = groups; g; g = g->next) {
         if (now > g->at) {
@@ -677,10 +752,13 @@ static void psi_groups_sample(uint64_t now)
         }
         g->nonidle = g->mem = g->io = g->queued = g->oncpu = g->work = 0;
     }
-    for (p = proc_list; p; p = p->next) {
-        if (p->state != PROC_ZOMBIE && p->state != PROC_UNUSED && !proc_is_kthread(p)) {
-            psi_group_count(p);
+    if (held) {
+        sched_each_active(psi_group_see);
+        flags = spin_lock_irqsave(&psi_lock);
+        for (p = marked; p; p = p->psi_next) {
+            psi_group_see(p);
         }
+        spin_unlock_irqrestore(&psi_lock, flags);
     }
     for (g = groups; g; g = g->next) {
         psi_group_share(g, cpus);
@@ -695,8 +773,8 @@ static void psi_groups_sample(uint64_t now)
  * Linux, having no big lock, would have it asleep on a lock of its own,
  * and a stall whose holder reclaims under the big lock otherwise counted
  * the threads queued behind it as work. Every slot is read, since a
- * processor that did not start leaves a gap, and its slot reads 0. From
- * the tick, which holds the lock, so that no wait ends while it reads them.
+ * processor that did not start leaves a gap, and its slot reads 0. The big
+ * lock is held, so that no wait ends while it reads them.
  */
 static uint32_t psi_spin_sample(uint32_t cpus)
 {
@@ -715,17 +793,36 @@ static uint32_t psi_spin_sample(uint32_t cpus)
     return (spun + dt / 2u) / dt;
 }
 
-void psi_tick(void)
+/**
+ * Count the time since the last change, read again how many threads are
+ * ready and how many processors spun for the big lock, fold the averages
+ * when it is time, and sample the groups' threads: the function of `sampler`,
+ * with the big lock held. It asks for the next sample while a state of stall
+ * holds; when none does it runs once more, past the end of the averages'
+ * period, so that the last stall is folded in the period it was in.
+ */
+static void psi_sample(void)
 {
     uint32_t spun = psi_spin_sample((uint32_t)smp_cpu_count()), flags;
     uint64_t now;
+    int held;
 
     flags = spin_lock_irqsave(&psi_lock);
     spinning = spun;
     psi_update();
     now = counted_at;
+    held = psi_held();
+    if (held) {
+        bkl_timer_in(&sampler, PSI_GROUP_TICKS);
+    } else {
+        spinning = 0;
+        sampling = sampling == SAMPLER_ON ? SAMPLER_LAST : SAMPLER_OFF;
+        if (sampling == SAMPLER_LAST) {
+            bkl_timer_in(&sampler, PSI_FREQ + 1u);
+        }
+    }
     spin_unlock_irqrestore(&psi_lock, flags);
-    psi_groups_sample(now);
+    psi_groups_sample(now, held);
 }
 
 uint32_t psi_mem_full_avg10(void)
@@ -788,18 +885,26 @@ static void psi_put_str(char **at, const char *s)
     }
 }
 
-uint32_t psi_text(const void *group, int res, char *buf)
+uint32_t psi_text(void *group, int res, char *buf)
 {
     static const char *const window[3] = {" avg10=", " avg60=", " avg300="};
-    const struct psi_avgs *a = group ? &((const struct psi_group *)group)->avgs : &sys;
-    uint32_t avgs[2][3], flags = 0, frac;
-    uint64_t sum[2];
+    struct psi_group *g = group;
+    const struct psi_avgs *a = g ? &g->avgs : &sys;
+    uint32_t avgs[2][3], flags, frac;
+    uint64_t sum[2], now;
     char *at = buf;
     int full, w;
 
-    if (!group) {
-        flags = spin_lock_irqsave(&psi_lock);
-        psi_update();
+    flags = spin_lock_irqsave(&psi_lock);
+    psi_update();
+    now = counted_at;
+    if (g) {
+        spin_unlock_irqrestore(&psi_lock, flags);
+        if (now > g->at) {
+            psi_add(&g->avgs, g->share, g->share_of, now - g->at);
+            g->at = now;
+        }
+        psi_average_due(&g->avgs, now);
     }
     for (full = 0; full < 2; full++) {
         for (w = 0; w < 3; w++) {
@@ -807,7 +912,7 @@ uint32_t psi_text(const void *group, int res, char *buf)
         }
         sum[full] = a->total[res * 2 + full];
     }
-    if (!group) {
+    if (!g) {
         spin_unlock_irqrestore(&psi_lock, flags);
     }
     for (full = 0; full < 2; full++) {
