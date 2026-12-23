@@ -3,7 +3,8 @@
  * after ext2_async_rows.h, for the removal of a name in a directory block
  * the device has never had a name in (`dir_remove_new`): it writes nothing
  * and waits for nothing, and no state a power cut can leave has a file
- * without a name or a name's older file.
+ * without a name or a name's older file; and for the removal of a file that
+ * was copied, which leaves the file or its copy.
  */
 #ifndef EXT2_NEWNAME_ROWS_H_
 #define EXT2_NEWNAME_ROWS_H_
@@ -369,7 +370,67 @@ static void newname_older_row(void)
     newname_judge(newname_newer, "no state has the older file under a name given to the newer");
 }
 
-/** The rows of the removal of names the device has never had. */
+/** Whether the bytes of the removed file are under its name or in the file
+ * they were copied to. */
+static int newname_copied(void)
+{
+    return newname_is("/a/x", 0) || newname_is("/b/y", 0);
+}
+
+/**
+ * A file copied to another directory and then removed, with no sync between:
+ * its bytes go to a new file, for `part` in two halves with another old file
+ * removed between them, or for `added` in part to the end of an older one,
+ * inside the block it has. The last removal reaches the device at once, so
+ * the copy, closed before it, does too, with its bytes and its name.
+ */
+static void newname_copied_row(int part, int added)
+{
+    void *a = 0, *b = 0, *f = 0, *h = 0;
+    int rc;
+
+    if (flush_row_mount()) {
+        a = newname_dir(mnt.root, "a", "/a");
+        b = newname_dir(mnt.root, "b", "/b");
+        rc = newname_file(a, "x", 0);
+        rc = rc == 0 ? newname_file(a, "z", 1) : rc;
+        if (rc == 0 && added) {
+            f = make_file(b, "y", &rc);
+            rc = f ? write_at(f, newname_data(0), 2048, 0) : rc;
+        }
+        check(rc == 0 && OPS->sync(&mnt) == 0 && newname_capture(),
+              "two files made and synced in a directory beside another");
+        f = f ? f : make_file(b, "y", &rc);
+        rc = f ? OPS->open(&mnt, f, 1, &h) : -EINVAL;
+        if (rc == 0) {
+            if (!added && OPS->write(&mnt, h, newname_data(0), 2048, 0) != 2048) {
+                rc = -EIO;
+            }
+            if (rc == 0 && part) {
+                rc = OPS->unlink(&mnt, a, "z");
+            }
+            if (OPS->write(&mnt, h, newname_data(0), 2048, 2048) != 2048) {
+                rc = -EIO;
+            }
+            OPS->release(&mnt, h);
+        }
+        if (f) {
+            OPS->put(&mnt, f);
+        }
+        check(rc == 0 && OPS->unlink(&mnt, a, "x") == 0 && newname_is("/b/y", 0),
+              "one copied into the other directory and removed");
+        check(OPS->sync(&mnt) == 0, "and the volume syncs");
+        newname_put_dir(b);
+        newname_put_dir(a);
+    }
+    newname_judge(newname_copied,
+                  added  ? "each state has the bytes in the file or in the longer one"
+                  : part ? "each state has the file or its copy, written in two halves"
+                         : "each state has the file or its copy");
+}
+
+/** The rows of the removal of names the device has never had, and of what
+ * goes before the removal of one it has. */
 static void newname_rows(void)
 {
     newname_links_row();
@@ -377,6 +438,9 @@ static void newname_rows(void)
     newname_moved_row(1);
     newname_written_row();
     newname_older_row();
+    newname_copied_row(0, 0);
+    newname_copied_row(1, 0);
+    newname_copied_row(0, 1);
 }
 
 #endif

@@ -381,8 +381,9 @@ struct ext2_node {
      * count that the last `fsync` which succeeded read at its start. While
      * they differ, what the file holds may not be on the medium, and a
      * rename over another file writes all older changes first
-     * (`dir_replace`). */
-    uint32_t data_changes, data_synced;
+     * (`dir_replace`). `data_closed` is the count at the last close that
+     * listed the file for the next removal of a name (`ext2_closed_note`). */
+    uint32_t data_changes, data_synced, data_closed;
     struct ext2_handle file_handle; /* shared by opens of a non-directory */
 };
 
@@ -533,6 +534,7 @@ struct ext2_newdir {
 /* The chains of a mount's new directories, a power of two, and how many it
  * keeps before it looks for the first time for those the medium has. */
 #define EXT2_NEWDIR_HASH  256
+#define EXT2_CLOSED       8 /* files closed since the last removal, listed */
 #define EXT2_NEWDIR_SWEEP 256
 
 /* A mounted volume, from the heap, at `mnt->priv`. */
@@ -679,11 +681,19 @@ struct ext2_mount {
      * (`newdirs_sweep`). `linked_at` is a mark at which every `link` so far to
      * a file with a name was in place, and only grows. `named_at` is one at
      * which every name so far of a regular file was in place, or 0 when the
-     * medium has them all (`names_commit`). All five under `newdir_lock`, a
-     * spinlock, under which nothing calls the cache or the heap. */
+     * medium has them all (`older_first`). `closed` are the files closed since
+     * the last removal of a name with bytes no `fsync` has covered, each with
+     * the mark at its close, or an inode number of 0, and `closed_over` is the
+     * mark of the last there was no place for, or 0 (`ext2_closed_note`). All
+     * under `newdir_lock`, a spinlock, under which nothing calls the cache or
+     * the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
-    uint64_t linked_at, named_at;
+    uint64_t linked_at, named_at, closed_over;
+    struct ext2_closed {
+        uint32_t ino;
+        uint64_t at;
+    } closed[EXT2_CLOSED];
     struct spinlock newdir_lock;
     /* The renames of directories begun and ended, under `newdir_lock`: a path
      * a node keeps holds while no such rename has begun or ended since. */
@@ -877,6 +887,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n);
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
@@ -900,7 +911,8 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync);
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync);
-int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len);
+int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
+                       uint64_t dirtied);
 int ext2_failed(const struct ext2_mount *em);
 int ext2_admits(const struct ext2_mount *em);
 int ext2_allocates(const struct ext2_mount *em);

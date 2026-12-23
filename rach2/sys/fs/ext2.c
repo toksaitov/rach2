@@ -3702,12 +3702,15 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
 /**
  * Write the `len` bytes `src` at byte `off` of the volume, in one block of a
  * directory, which take a name out, when the device has had none of the
- * block's names (`bcache_entry_unwritten`): the look and the write are under
+ * block's names (`bcache_entry_unwritten`), or when the block still has the
+ * count of marks `dirtied` (`bcache_dirtied`), at which it held the name and
+ * the device did not; 0 for no such count. The look and the write are under
  * one hold of the block, so that no write of it comes between. 0; 1 with
  * nothing written, when the device may have the name or the block cannot be
  * read; or -errno.
  */
-int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len)
+int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len,
+                       uint64_t dirtied)
 {
     uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
     uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
@@ -3722,7 +3725,8 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
         return 1;
     }
     rc = at + len > b->bytes ? 1 : bcache_change(b);
-    if (rc == 0 && !bcache_entry_unwritten(b)) {
+    if (rc == 0 && !bcache_entry_unwritten(b) &&
+        (dirtied == 0 || bcache_dirtied(b->dev, b->blk) != dirtied)) {
         rc = 1; /* written, or in an image the change has just kept */
     }
     if (rc == 0) {
