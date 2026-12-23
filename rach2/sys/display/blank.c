@@ -58,8 +58,10 @@ void console_poke(void)
     last_poke = (uint32_t)kernel_ticks;
     if (blanked && !forced) {
         unblank_why = "by a key or a mouse move";
-        unblank_asked = 1;
-        bkl_timer_in(&blank_timer, 1);
+        if (!unblank_asked) { /* a start puts the timer off by half a tick */
+            unblank_asked = 1;
+            bkl_timer_in(&blank_timer, 1);
+        }
     }
 }
 
