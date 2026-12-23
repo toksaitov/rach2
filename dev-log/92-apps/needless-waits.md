@@ -90,3 +90,22 @@ The repair (57bd484f2) orders the new entry after that block when the removal st
 | With 2a42f0d43 taken back (1c74d2048), x86-64 and i686 | 1,720 | 0 |
 
 Neither fault is in the kernel before 2a42f0d43: the host test's rows of both pass on its parent.
+
+A directory's rename to a freed name had the same fault without 2a42f0d43, since it changed nothing in the table block its new name waits for. It stores the directory's change time first now (77e5e0e7b). Without that, neither order of 2a42f0d43 with the two repairs passes the random operations of `ext2_random_rows.h`; with it, eight runs of sixty sequences find nothing.
+
+## 6. What the moves cost with 2a42f0d43 taken back
+
+The second update of Steam's client in the guest of [rename-wait.md](rename-wait.md), x86-64, with flushes set to 1.35 ms, one run each on a host with a load of 24 to 28, 23 December. The flushes are those the calls waited for.
+
+| | 7c9b91bc9 | 2a42f0d43 taken back (1c74d2048) | And a directory's change time stored first (4df9f3b51) |
+| --- | ---: | ---: | ---: |
+| The update | 44 s | 135 s | 150 s |
+| All flushes in calls | 11,777 | 49,088 | 49,134 |
+| The new file to `NAME`, 13,768 | 0.9 s, 0 | 68 s, 27,544 | 77 s, 27,547 |
+| `NAME` to `NAME.old`, 13,768 | 33 s, 11,640 | 55 s, 21,461 | 61 s, 21,460 |
+
+A second run on 7c9b91bc9 took 45 s. The two other systems make the same flushes within 46, so the 15 s between them are most likely noise.
+
+A move between directories takes 2.94 flushes with 2a42f0d43 taken back and none without; a rename of a directory takes one more with 4df9f3b51. A save, with a backup or without, takes 4 on all three.
+
+Before 2a42f0d43 returns with the two repairs, `backups`, `ops-deep`, `places` and `swaps` of `ext2cut` have to pass on both architectures with this branch's kernel. No guest has run it with the repair of section 5.
