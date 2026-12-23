@@ -3327,7 +3327,9 @@ static process_t *leader_ref(const process_t *p)
     uint32_t flags = tasklist_read_lock();
     process_t *leader = p->state != PROC_UNUSED ? p->tg->leader : NULL;
 
-    proc_ref_get(leader);
+    if (leader) {
+        proc_ref_get(leader);
+    }
     tasklist_read_unlock(flags);
     return leader;
 }
