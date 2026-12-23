@@ -5124,6 +5124,7 @@ void kernel_main(const struct boot_info *boot)
 
     fpu_init();
     block_request_init();
+    fd_init();
 
     init_mm();
     klog(KLOG_DEBUG, "boot", "memory manager: ready");
