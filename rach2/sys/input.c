@@ -88,7 +88,7 @@ static int mouse_present;
  * itself when the lock is free and otherwise `console_timer`. Linux's keyboard
  * handler leaves its characters in the terminal's flip buffer in the same way,
  * for a work queue. `console_taking` is set while someone takes them, so that
- * an interrupt in the middle of one key leaves the next to the same taker.
+ * what a key itself does to the keyboard's mode takes no other in its middle.
  */
 #define CONSOLE_KEYS 64u
 struct console_key {
@@ -240,7 +240,9 @@ int input_raw_bytes(unsigned int keycode, int value, uint8_t *out)
 /**
  * Take the console's keys, each as `kd_key_event` and as its raw view, until
  * none is left; nothing when this processor is in the middle of one already.
- * The caller holds the big lock: the function of `console_timer`.
+ * Interrupts are off for the time, since COM1's feeds the same terminal and may
+ * find the big lock its own processor's. The caller holds the big lock: the
+ * function of `console_timer`.
  */
 static void console_take(void)
 {
@@ -259,13 +261,13 @@ static void console_take(void)
         key = console_keys[console_first];
         console_first = (console_first + 1) % CONSOLE_KEYS;
         console_count--;
-        spin_unlock_irqrestore(&console_keys_lock, flags);
+        spin_unlock(&console_keys_lock);
         kd_key_event(key.code, key.value);
         n = input_raw_bytes(key.code, key.value, raw);
         for (i = 0; i < n; i++) {
             kd_raw_code(raw[i]);
         }
-        flags = spin_lock_irqsave(&console_keys_lock);
+        spin_lock(&console_keys_lock);
     }
     console_taking = 0;
     spin_unlock_irqrestore(&console_keys_lock, flags);

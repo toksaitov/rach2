@@ -44,16 +44,22 @@ uint64_t tick_count(void)
     return clock_ms;
 }
 
-/** No interrupts to mask on the host: nothing to save. */
+/* Whether interrupts are off: they are on in a row, as in the USB thread. */
+static int irq_off;
+
+/** Turn interrupts off, and return whether they were on. */
 uint32_t kirq_save(void)
 {
-    return 0;
+    uint32_t flags = !irq_off;
+
+    irq_off = 1;
+    return flags;
 }
 
-/** Nothing to restore. */
+/** Put them back as `kirq_save` found them. */
 void kirq_restore(uint32_t flags)
 {
-    (void)flags;
+    irq_off = !flags;
 }
 
 /* The key events the console's keyboard took since `clear`. */
@@ -226,7 +232,7 @@ int evdev_grabbed(struct evdev *dev)
     return dev != NULL && dev == grabbed_dev;
 }
 
-/* A key that an interrupt brings while the console takes another, or 0. */
+/* A key that comes in the middle of the console's work on another, or 0. */
 static unsigned int key_meanwhile;
 
 /** Record one key event of the console's keyboard, which comes under the big
@@ -236,6 +242,7 @@ void kd_key_event(unsigned int keycode, int value)
     static int inside;
     unsigned int next = key_meanwhile;
 
+    CHECK("with interrupts off, which COM1's would enter its terminal by", irq_off);
     CHECK("the console takes a key under the big lock alone",
           bkl_depth > 0 && !input_lock.locked && !console_keys_lock.locked);
     CHECK("and one at a time", !inside);
