@@ -40,8 +40,8 @@ The names' rows hold it for 1.08 s, 47%. Holds of 0.1 ms and more were a fifth o
 | tables of file operations that run under it | 76 of 87 | 0 |
 | waits for it in a start of Steam | 0.48, 0.62 s | none, and the waits for the locks in its place under 0.1 s |
 | processors that run the network's stack at once | 1 | all |
-| the longest hold with interrupts off in a step of a driver's thread | the whole USB step | the interrupt's own part |
-| reports of the lock-order checker over the loads below | 1, a pulled USB stick | 0 |
+| the longest hold with interrupts off in a step of a driver's thread | the whole USB step; on `later/usb-lock` the wait for the big lock before a report | the interrupt's own part |
+| reports of the lock-order checker over the loads below | 1, a pulled USB stick; on `later/usb-lock` 0 | 0 |
 
 ## The faults
 
@@ -112,7 +112,7 @@ The boot processor's tick runs 14 services under the big lock: the load, kswapd'
 
 In Linux each thing sets a timer of its own on the processor that uses it, and runs under its own lock (`net/ipv4/tcp_timer.c:732`, `kernel/softirq.c:579`, `kernel/time/tick-sched.c:253`). Work that may sleep goes to a work queue (`kernel/workqueue.c:3206`). A device speaks by its interrupt (`drivers/usb/host/xhci-ring.c:3238`).
 
-The pulled USB stick is this fault. The USB thread takes a whole step with interrupts off (`usb_serve`, `usb/usb.c:592`), and in that step tells the buffer cache that a disk is gone, whose lock may sleep (`bcache_device_gone`, `fs/bcache.c:5646`). The tick makes the same step in its interrupt (`usb/usb.c:466`, `block/usbdisk.c:465`), and any program's call does the same farewell at its entry (`syscall.c:4227`). Task 6901 forced all three: the tick slept inside the interrupt, on processor 0, with everything that only its tick does. Linux's hub thread alone does it, from a queue and with interrupts on (`hub_event`, `drivers/usb/core/hub.c:5883`), under the hub's mutex (`5908`) and then the lost device's (`usb_disconnect`, `2324`, `2345`), so that every driver may sleep in its part.
+The pulled USB stick is this fault. The USB thread takes a whole step with interrupts off (`usb_serve`, `usb/usb.c:592`), and in that step tells the buffer cache that a disk is gone, whose lock may sleep (`bcache_device_gone`, `fs/bcache.c:5646`). The tick makes the same step in its interrupt (`usb/usb.c:466`, `block/usbdisk.c:465`), and any program's call does the same farewell at its entry (`syscall.c:4227`). Task 6901 forced all three: the tick slept inside the interrupt, on processor 0, with everything that only its tick does. Linux's hub thread alone does it, from a queue and with interrupts on (`hub_event`, `drivers/usb/core/hub.c:5883`), under the hub's mutex (`5908`) and then the lost device's (`usb_disconnect`, `2324`, `2345`), so that every driver may sleep in its part. `later/usb-lock` does the same for USB ([usb.md](usb.md)).
 
 Of the other threads, 15 loops were read and the files of the rest searched. Only the RTL8168's is like it: it hands a batch of frames to the stack with interrupts off (`network/driver/rtl8168.c:1545`) and never sleeps there. Linux's poll of a card runs with interrupts on (`net/core/dev.c:7750`).
 
@@ -146,7 +146,7 @@ The cure is to keep the answer where the question is asked. It stays right in an
 ### What is in the kernel already
 
 * `mmap` and `mprotect` without the big lock (e105ca0eb, a09d8f2f1) stay right.
-* The looks at USB and the network cards ten times a second (69308c1fe, c21996fd1, fc47d4c19) and the passes between two ticks that run only what asked for them (e76ef18e8) make fault 3 cheaper and cure nothing. They cost nothing and go with step 8.
+* The looks at USB and the network cards ten times a second (69308c1fe, c21996fd1, fc47d4c19) and the passes between two ticks that run only what asked for them (e76ef18e8) make fault 3 cheaper and cure nothing. They cost nothing and go with step 8. USB's look stays, outside the big lock, as the guard against a lost interrupt, which Linux does not have.
 * The places where a long call offers the lock to others (`bkl_yield`, `sched_give_way` between two page tables) make fault 1 cheaper. The offers of the big lock go with step 10; the offers of the processor stay.
 
 ## The lock order
@@ -155,7 +155,7 @@ The table in `rach2/sys/proc/Readme.md` stands, with the big lock as its row 2 u
 
 | Row | New lock | Linux's |
 |---|---|---|
-| 3 | a USB device's mutex, then its driver's | `usb_lock_device` (`drivers/usb/core/hub.c:5908`) |
+| 3 | a USB device's mutex, a hub's before those of the devices below it; written on `later/usb-lock` | `usb_lock_device` (`drivers/usb/core/hub.c:5908`) |
 | 3 | a network configuration mutex | `rtnl_mutex` (`net/core/rtnetlink.c:76`) |
 | 3 | a synthetic file's mutex, over its text | `seq_file`'s `m->lock` (`fs/seq_file.c:182`) |
 | 3 | the mutex of a mount namespace | `namespace_sem` (`fs/namespace.c:89`) |
@@ -199,7 +199,7 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 ### 94-0 Waits for a device under the lock
 
 * The embedded controller and the IdeaPad's command register are waited for without the big lock: done, c911c2db1 on `later/big-lock`. With a controller that never answers, another program's calls went from 6 to 26,193 in 8 s.
-* The pulled USB stick: the USB thread alone says the farewell, with interrupts on (#6901, `later/usb-gone`).
+* The pulled USB stick: the USB thread alone says the farewell, with interrupts on (#6901, `later/usb-gone`, installed with the fifth system). On `later/usb-lock` a thread of its own says it, `usb-storage`.
 
 ### 94-1 The walk and the lookup
 
@@ -245,7 +245,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 
-1. USB: a mutex for each device, a step in the thread alone with interrupts on. It comes first.
+1. USB: a mutex for each device, a step in the thread alone with interrupts on. Done, 8d116a65b on `later/usb-lock`, on master 12771561b and not installed; [usb.md](usb.md) has the figures. The step left the tick before the mutexes came, since an interrupt cannot take one. In six pulls of a stick in use, stretches of more than 1 ms with interrupts off went from 92 to 250 down to 0 to 3, and an idle machine makes no pass where it made ten a second. Reports for the input layer (94-9.10) and the camera's driver (94-9.11) still take the big lock.
 2. The tick's services: a timer for each.
 3. The network's timers and the cards' polls.
 4. The kernel's threads, each begun without the lock.
@@ -274,7 +274,7 @@ First the wait for `sched_lock` is counted, as the big lock's is, since nobody h
 
 ## The proof
 
-All of it runs in guests with their disks in memory, on 2 and 4 processors and on both architectures, in minutes for each task. The base is the checker's run on f35a12855: 127 classes, 355 orders, no cycle, one report, the USB stick's.
+All of it runs in guests with their disks in memory, on 2 and 4 processors and on both architectures, in minutes for each task. The base is the checker's run on f35a12855: 127 classes, 355 orders, no cycle, one report, the USB stick's. The runs of `later/usb-lock` have none.
 
 | Task | Races to force |
 |---|---|
