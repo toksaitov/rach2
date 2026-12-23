@@ -295,6 +295,17 @@ static uint32_t find_page_high(void)
     return heap_pages;
 }
 
+/** Count `count` pages more as held, and have kswapd's watch look at the next
+ * tick when that leaves the region short of one in KHEAP_LOW_SHARE free, since
+ * it looks once a second otherwise (`mem_watch_low`). `heap_lock` is held. */
+static void hold_pages(uint32_t count)
+{
+    pages_held += count;
+    if (kheap_lacks(KHEAP_LOW_SHARE) != 0) {
+        mem_watch_low();
+    }
+}
+
 /** Map `count` fresh frames at the run starting at `page` and mark them
  * taken: 0, or -1 when the frames ran out, with what was mapped unmapped
  * again. `heap_lock` is held. */
@@ -319,7 +330,7 @@ static int map_run(uint32_t page, uint32_t count)
         map_kernel_frame(KVA_HEAP + ((uintptr_t)page + i) * PAGE_SIZE, phys, 1);
         page_set(page + i, 1);
     }
-    pages_held += count;
+    hold_pages(count);
     return 0;
 }
 
@@ -735,7 +746,7 @@ static int map_run_contig(uint32_t page, uint32_t count)
                          phys + (uintptr_t)i * PAGE_SIZE, 1);
         page_set(page + i, 1);
     }
-    pages_held += count;
+    hold_pages(count);
     return 0;
 }
 
