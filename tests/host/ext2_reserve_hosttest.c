@@ -618,6 +618,12 @@ int vfs_mount_gone(const struct vfs_mount *m)
     return m->dev && (m->dev->flags & BLOCK_GONE);
 }
 
+/** Do nothing: no row removes a file of another volume. */
+void vfs_given(struct vfs_mount *mnt)
+{
+    (void)mnt;
+}
+
 /** Do nothing: no row records a file's own write-back error. */
 void vfs_ino_forget(struct vfs_mount *mnt, uint64_t ino)
 {
