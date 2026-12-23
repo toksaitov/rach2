@@ -536,19 +536,12 @@ static void timer_ip_work(void)
     ip_hold_tick();
 }
 
-/** The link messages owed to netlink's listeners, and conntrack's ends. */
-static void timer_netlink_work(void)
-{
-    netlink_tick();
-    ct_tick();
-}
-
 /* The services the boot processor runs under the big lock, from the row
- * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. */
+ * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
+ * whose services have timers of their own (sys/bkltimer.h) has none here. */
 static void (*const timer_locked_parts[])(void) = {
-    netdev_poll,   netconsole_tick,    ath9k_poll,    tcp_tick, timer_ip_work,
-    ip6_tick,      timer_netlink_work, ip_loop_drain, usb_poll, input_tick,
-    platform_tick, tty_console_poll,   klog_flush};
+    netdev_poll,   netconsole_tick, ath9k_poll, tcp_tick,      timer_ip_work,    ip6_tick,  NULL,
+    ip_loop_drain, usb_poll,        input_tick, platform_tick, tty_console_poll, klog_flush};
 
 /* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
@@ -595,7 +588,7 @@ static void timer_locked_work(uint64_t t)
         rows |= TICK_ROWS_LOOK;
     }
     for (row = BKL_TICK_NETDEV; row <= BKL_TICK_KLOG; row++) {
-        if (rows & TICK_ROW_BIT(row)) {
+        if ((rows & TICK_ROW_BIT(row)) && timer_locked_parts[row - BKL_TICK_NETDEV]) {
             timer_locked_parts[row - BKL_TICK_NETDEV]();
             t = bkl_tick_charge(row, t);
         }
@@ -707,7 +700,6 @@ static const struct {
                        {ip_hold_idle_ticks, BKL_TICK_IP_FRAG},
                        {frag6_idle_ticks, BKL_TICK_IP6},
                        {nd6_idle_ticks, BKL_TICK_IP6},
-                       {netlink_idle_ticks, BKL_TICK_NETLINK},
                        {usb_idle_ticks, BKL_TICK_USB},
                        {input_idle_ticks, BKL_TICK_INPUT},
                        {ps2kbd_idle_ticks, BKL_TICK_PLATFORM},

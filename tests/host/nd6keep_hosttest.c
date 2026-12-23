@@ -7,7 +7,7 @@
  * host-deps: rach2/sys/cmdline.c rach2/sys/tick.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/ip_tx_none.c
  *
  * netconf.c inserts and deletes the addresses and netdev_room.c holds them

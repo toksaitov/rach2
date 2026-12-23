@@ -1,0 +1,86 @@
+/* The timers that run under the big lock (bkltimer.h) for a host test: they
+ * keep their times on the test's tick count and run when the test makes a
+ * pass, so that a part which forgets to start its timer fails the test. */
+#include "bkltimer_host.h"
+
+#include "../../../rach2/sys/timer.h"
+
+#define TIMERS 32
+
+static struct {
+    struct bkl_timer *timer;
+    uint64_t at;
+} started[TIMERS];
+
+/** The place of `t`, or the first free one, or none, TIMERS. */
+static int place(const struct bkl_timer *t)
+{
+    int i, free = TIMERS;
+
+    for (i = 0; i < TIMERS; i++) {
+        if (started[i].timer == t) {
+            return i;
+        }
+        if (!started[i].timer && free == TIMERS) {
+            free = i;
+        }
+    }
+    return free;
+}
+
+/** Nothing: the test's passes run the timers. */
+void bkl_timer_event(struct hrtimer *timer)
+{
+    (void)timer;
+}
+
+/** Give `t` the time `tick`. */
+void bkl_timer_tick(struct bkl_timer *t, uint64_t tick)
+{
+    int i = place(t);
+
+    if (i < TIMERS) {
+        started[i].timer = t;
+        started[i].at = tick;
+    }
+}
+
+/** Give `t` the time `ticks` ticks from now, one at the least. */
+void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
+{
+    bkl_timer_tick(t, tick_count() + (ticks != 0 ? ticks : 1u));
+}
+
+/** Forget the time of `t`. */
+void bkl_timer_stop(struct bkl_timer *t)
+{
+    int i = place(t);
+
+    if (i < TIMERS && started[i].timer == t) {
+        started[i].timer = NULL;
+    }
+}
+
+int64_t bkl_timer_left(const struct bkl_timer *t)
+{
+    int i = place(t);
+
+    return i < TIMERS && started[i].timer == t ? (int64_t)(started[i].at - tick_count()) : -1;
+}
+
+int bkl_timers_pass(void)
+{
+    uint64_t now = tick_count();
+    int i, n = 0;
+
+    for (i = 0; i < TIMERS; i++) {
+        struct bkl_timer *t = started[i].timer;
+
+        if (t && started[i].at <= now) {
+            started[i].timer = NULL;
+            t->run();
+            n++;
+        }
+    }
+    return n;
+}
