@@ -44,6 +44,10 @@ Each was forced once in a test kernel that waits in the window, without the repa
 | A fork makes pages read-only without the moment under the big lock | a direct read writes to such a page under a spinlock, and the kernel stops |
 | The clock's tick leaves the signal of a CPU timer on a process that is freed | the kernel stops after 5 s; 1,661 rounds pass with the repair |
 | A read of `/proc/PID/status` beside the reap of that process | the kernel stops |
+| A fork looks at its user's count of processes, and charges the child later | four threads that forked at once passed `RLIMIT_NPROC` in 1,231 of 1,326 rounds, with no wait in the window |
+| A fork reads the group of its process, and gives it to the child in a second step | 122 of 1,681 threads made beside a `setpgid` were left in the old group |
+
+The last two were found by reading 2738db8e0, and [forkids.c](processes/forkids.c) forces them. `later/fork-ids` ece9da4cc repairs both: the child is charged before the limit is judged, and it takes the group, the session and the group's serial number in one hold of the list lock (`proc_share_group`). With the repair there are 0 of either on x86-64, i686 and the kernel with the lock checker. Without a wait the second is rare, 4 of 12,478.
 
 The lock on the copy's regions, which a fork holds under the parent's as Linux does, was not forced. Reclaim never met a copy without regions in two loads that watched for it, the second with the swap full.
 
