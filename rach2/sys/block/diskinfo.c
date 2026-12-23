@@ -41,38 +41,36 @@ void diskinfo_ata_string(char *out, int chars, const volatile uint16_t *id, int 
 }
 
 /**
- * Long division by ten over 32-bit halves: the remainder of the high half is
- * folded into the low half a nibble at a time, so no intermediate exceeds 32
- * bits.
+ * Long division by 10,000 while the number exceeds 32 bits: the remainder of
+ * each part is folded into the next 16 bits, so no intermediate exceeds 32
+ * bits, and each pass gives four digits; the rest is divided by ten.
  */
 int diskinfo_u64_dec(char *out, int cap, uint64_t v)
 {
     char tmp[24];
+    uint32_t hi = (uint32_t)(v >> 32), lo = (uint32_t)v;
     int n = 0, i;
 
     if (cap <= 0) {
         return 0;
     }
-    if (v == 0) {
-        tmp[n++] = '0';
-    }
-    while (v != 0) {
-        uint32_t hi = (uint32_t)(v >> 32);
-        uint32_t lo = (uint32_t)(v & 0xFFFFFFFFu);
-        uint32_t qhi = hi / 10u;
-        uint32_t rem = hi % 10u;
-        uint32_t qlo;
-        uint32_t part;
+    while (hi != 0) {
+        uint32_t part = ((hi % 10000u) << 16) | (lo >> 16);
+        uint32_t upper = part / 10000u;
 
-        qlo = 0;
-        for (i = 28; i >= 0; i -= 4) {
-            part = (rem << 4) | ((lo >> i) & 0xFu);
-            qlo = (qlo << 4) | (part / 10u);
-            rem = part % 10u;
+        part = ((part % 10000u) << 16) | (lo & 0xFFFFu);
+        hi /= 10000u;
+        lo = (upper << 16) | (part / 10000u);
+        part %= 10000u;
+        for (i = 0; i < 4; i++) {
+            tmp[n++] = (char)('0' + part % 10u);
+            part /= 10u;
         }
-        tmp[n++] = (char)('0' + rem);
-        v = ((uint64_t)qhi << 32) | (uint64_t)qlo;
     }
+    do {
+        tmp[n++] = (char)('0' + lo % 10u);
+        lo /= 10u;
+    } while (lo != 0);
     if (n + 1 > cap) {
         out[0] = '\0';
         return 0;
