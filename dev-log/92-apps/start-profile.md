@@ -186,6 +186,17 @@ The kernel's seconds for the program, and in them those of the page faults, by t
 * On f35a12855 Steam, IDEA, VS Code and Blender come sooner by more than the starts scatter. Firefox and Chromium do not, whose three starts there scatter by 0.34 and 0.17 s.
 * The samples of `waits.c` cost less on f35a12855, which writes the text of /proc files faster, so a part of its gain is the measurement's own.
 
+### The proof of the joined kernel
+
+f35a12855 on the twin of the third installation's system, each check once:
+
+* `dialog.py`: the window stood 0.37 s after the question, polkit's helper waited, and closing the window ended the check as dismissed.
+* `seat.py`: a wrong password was refused 0.3 s after Enter and no session began. With the right one the panel had loaded after 5.0 s, and the window was back after the logout.
+* `remote.sh`: two connections of 2.2 and 1.1 s, the second to the desktop of the first.
+* By cable and by Wi-Fi, 100 of 100 pings came back in each case, the longest after 0.78 and 14.0 ms, and 148 MB arrived with the right digest in 22.6 and 36.0 s.
+* The kernel's log had no kind of warning that the third installation's boot had not, and no unit had failed.
+* At rest the timer looks at USB 10 times a second, where a89b4f5356 does so 1,900 times. Over 10 s of the camera's stream the count of fallbacks in `/proc/interrupts` grew by 921, and by 8,701 on a89b4f5356: on both about every second look of the timer finds an event with no interrupt pending. The interrupts came at 2,700 to 2,900 a second on both, and both streams were whole. Why a look finds events so often is not known.
+
 ### What the measurement costs
 
 On the same system, by turns with neither the samples of `waits.c` nor the profile and with both, two starts each way after an uncounted one, seconds to the drawn window:
