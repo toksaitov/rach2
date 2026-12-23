@@ -327,8 +327,8 @@ void sleep_lock_init(struct sleep_lock *l, struct sleep_lock_record *record, int
     l->passed = 0;
     l->flags = flags;
     l->record = record;
-    if (!record) {
-        return;
+    if (!record || *(volatile int *)&record->listed) {
+        return; /* once listed a record stays, and only its first lock lists it */
     }
     irq = spin_lock_irqsave(&records_lock);
     if (!record->listed) {
