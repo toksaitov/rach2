@@ -9,6 +9,10 @@
 /** Returns the length of the null-terminated string `str`. */
 size_t k_strlen(const char *str);
 
+/** Returns the length of `str`, or `n` when none of its first `n` bytes is
+ * NUL; it reads no byte past those. */
+size_t k_strnlen(const char *str, size_t n);
+
 /** Reverses the characters of the null-terminated string `str` in place. */
 void k_strreverse(char *str);
 
