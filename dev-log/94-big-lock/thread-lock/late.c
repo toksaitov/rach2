@@ -1,7 +1,7 @@
 /* late: a traced parent is told of one child's stop while another child ends,
  * whose wake of the parent comes late (late.py): its tracer asks for its
  * registers at the stop that the parent makes as its wait4 returns. As
- * process 1. */
+ * process 1, on x86-64 alone, whose call number it reads by its name. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
