@@ -360,12 +360,17 @@ int copy_to_user(void __user *to, const void *from, size_t size)
 }
 
 /** No valid area should force a signal. */
-void signal_force(process_t *p, int signo, const struct k_siginfo *info)
+void signal_force(int signo, const struct k_siginfo *info)
 {
-    (void)p;
     (void)signo;
     (void)info;
     CHECK(0, "rseq forced a signal");
+}
+
+/** No valid area should force a signal. */
+void signal_force_default(int signo, const struct k_siginfo *info)
+{
+    signal_force(signo, info);
 }
 
 /** No row has a pending signal to deliver. */

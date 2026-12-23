@@ -5451,15 +5451,21 @@ static void sig_retarget(const process_t *self, uint64_t moved)
  * that can is woken to take it, as Linux's `retarget_shared_pending` wakes
  * one; otherwise the signal could wait while a thread that would take it
  * sleeps. A handler's mask and its return, the masks a wait installs and puts
- * back, and sigprocmask all set the mask here.
+ * back, and sigprocmask all set the mask here. A mask that stays as it was
+ * takes no lock, as Linux 6.18.67's __set_current_blocked returns then
+ * (kernel/signal.c:3294-3308).
  */
 void signal_set_blocked(uint64_t mask)
 {
     process_t *self = current_proc;
-    uint32_t flags = sig_irq_save();
+    uint32_t flags;
     uint64_t moved;
 
     mask &= ~(uint64_t)KSIG_UNCATCHABLE;
+    if (mask == self->sig_blocked) {
+        return;
+    }
+    flags = sig_irq_save();
     moved = self->tg->pending & mask & ~self->sig_blocked;
     self->sig_blocked = mask;
     sig_retarget(self, moved);
@@ -5467,43 +5473,24 @@ void signal_set_blocked(uint64_t mask)
     sig_irq_restore(flags);
 }
 
-int signal_change_blocked_unlocked(int how, uint64_t set)
+void signal_sets_of(const process_t *t, struct signal_sets *sets)
 {
-    process_t *self = current_proc;
     uint32_t flags = sig_irq_save();
-    uint64_t old = self->sig_blocked;
-    uint64_t mask = how == KSIG_BLOCK ? old | set : how == KSIG_UNBLOCK ? old & ~set : set;
-    int done;
+    uintptr_t handler;
+    int sig;
 
-    mask &= ~(uint64_t)KSIG_UNCATCHABLE;
-    done = mask == old || (!self->sig_woken && (self->tg->pending & mask & ~old) == 0);
-    if (done && mask != old) {
-        self->sig_blocked = mask;
-        if ((self->sig_pending | self->tg->pending) & ~mask) {
-            self->sig_woken = 1;
-            proc_work_set(self, WORK_SIGNAL);
+    sets->pending = t->sig_pending;
+    sets->shared = t->tg->pending;
+    sets->blocked = t->sig_blocked;
+    sets->ignored = sets->caught = 0;
+    for (sig = 1; sig <= KSIG_MAX; sig++) {
+        handler = t->sigacts[sig].handler;
+        if (handler == KSIG_IGN) {
+            sets->ignored |= KSIG_BIT(sig);
+        } else if (handler != KSIG_DFL) {
+            sets->caught |= KSIG_BIT(sig);
         }
     }
-    sig_irq_restore(flags);
-    return done;
-}
-
-uint64_t signal_blocked_now(void)
-{
-    uint32_t flags = sig_irq_save();
-    uint64_t mask = current_proc->sig_blocked;
-
-    sig_irq_restore(flags);
-    return mask;
-}
-
-void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uint64_t *blocked)
-{
-    uint32_t flags = sig_irq_save();
-
-    *pending = t->sig_pending;
-    *shared = t->tg->pending;
-    *blocked = t->sig_blocked;
     sig_irq_restore(flags);
 }
 
@@ -5877,26 +5864,38 @@ void signal_post(process_t *target, int signo)
     signal_post_info(target, signo, &info);
 }
 
-/** All of it is one region, as in Linux 6.18.67's force_sig_info_to_task
+/** `signal_force`, and with `reset` `signal_force_default`. All of it is one
+ * region, as in Linux 6.18.67's force_sig_info_to_task
  * (kernel/signal.c:1342-1375). A signal that was pending already, and blocked
  * till now, is posted by nothing here, so the thread is marked for it. */
-void signal_force(process_t *target, int signo, const struct k_siginfo *info)
+static void sig_force(int signo, const struct k_siginfo *info, int reset)
 {
-    struct k_sigaction *sa = &target->sigacts[signo];
+    process_t *self = current_proc;
+    struct k_sigaction *sa = &self->sigacts[signo];
     uint32_t flags = sig_irq_save();
 
-    if (sa->handler == KSIG_IGN || (target->sig_blocked & KSIG_BIT(signo))) {
+    if (reset || sa->handler == KSIG_IGN || (self->sig_blocked & KSIG_BIT(signo))) {
         sa->handler = KSIG_DFL;
-        target->sig_blocked &= ~KSIG_BIT(signo);
+        self->sig_blocked &= ~KSIG_BIT(signo);
     }
-    if (sa->handler == KSIG_DFL && !(target->ptrace & PT_TRACED)) {
-        target->tg->unkillable = 0;
+    if (sa->handler == KSIG_DFL && !(self->ptrace & PT_TRACED)) {
+        self->tg->unkillable = 0;
     }
-    signal_post_thread(target, signo, info);
-    if (!target->sig_woken) {
-        sig_wake(target, KSIG_BIT(signo));
+    signal_post_thread(self, signo, info);
+    if (!self->sig_woken) {
+        sig_wake(self, KSIG_BIT(signo));
     }
     sig_irq_restore(flags);
+}
+
+void signal_force(int signo, const struct k_siginfo *info)
+{
+    sig_force(signo, info, 0);
+}
+
+void signal_force_default(int signo, const struct k_siginfo *info)
+{
+    sig_force(signo, info, 1);
 }
 
 /** The signals pending for the current thread and its process, read on the
@@ -6773,15 +6772,8 @@ long sys_rt_sigaction(isr_params_t *params)
  * set*, old set* and sigsetsize. SIGKILL/SIGSTOP can never be blocked, and a
  * signal of the process that the new mask blocks is left to another thread
  * (`signal_set_blocked`). The new mask is read and set before the old one is
- * written, as Linux's (kernel/signal.c:3229-3255), so that one address may
+ * written, as Linux's (kernel/signal.c:3401-3429), so that one address may
  * name both. -EINVAL for another sigsetsize or an unknown `how`, -EFAULT.
- *
- * The call runs without the big lock (`syscall_unlock`), as Linux's takes
- * only sighand->siglock (kernel/signal.c:3097-3136, 3229-3255): the mask is
- * read and changed under the signal state's lock
- * (`signal_change_blocked_unlocked`), and the big lock is taken only for the
- * change that lock alone cannot make. Only the thread itself and
- * `signal_force`, under that lock, change a thread's mask.
  */
 long sys_rt_sigprocmask(isr_params_t *params)
 {
@@ -6797,24 +6789,19 @@ long sys_rt_sigprocmask(isr_params_t *params)
     if (setsize != sizeof(set)) {
         return -EINVAL;
     }
-    old = signal_blocked_now();
+    old = current_proc->sig_blocked;
     if (uset) {
         if (copy_from_user(&set, uset, sizeof(set)) != 0) {
             return -EFAULT;
         }
-        if (how != KSIG_BLOCK && how != KSIG_UNBLOCK && how != KSIG_SETMASK) {
+        if (how == KSIG_BLOCK) {
+            set |= old;
+        } else if (how == KSIG_UNBLOCK) {
+            set = old & ~set;
+        } else if (how != KSIG_SETMASK) {
             return -EINVAL;
         }
-        if (bkl_held() || !signal_change_blocked_unlocked(how, set)) {
-            bkl_enter();
-            if (how == KSIG_BLOCK) {
-                set |= current_proc->sig_blocked;
-            } else if (how == KSIG_UNBLOCK) {
-                set = current_proc->sig_blocked & ~set;
-            }
-            signal_set_blocked(set);
-            bkl_exit();
-        }
+        signal_set_blocked(set);
     }
     if (uold && copy_to_user(uold, &old, sizeof(old)) != 0) {
         return -EFAULT;
@@ -7287,36 +7274,73 @@ static int park_taken(void)
 }
 
 /**
+ * Copy the action of the signal `signo` the current thread delivers into
+ * `*act`, and put the default in its place for a handler with SA_RESETHAND,
+ * under `sig_lock` as Linux 6.18.67's get_signal copies and resets it: the
+ * delivery then acts on one whole action, whatever another thread's
+ * rt_sigaction does meanwhile, and a signal for one call of a handler gives
+ * it to one thread.
+ */
+static void sig_action_take(int signo, struct k_sigaction *act)
+{
+    struct k_sigaction *sa = &current_proc->sigacts[signo];
+    uint32_t flags = sig_irq_save();
+
+    *act = *sa;
+    if (act->handler != KSIG_IGN && act->handler != KSIG_DFL && (act->flags & SA_RESETHAND)) {
+        sa->handler = KSIG_DFL;
+    }
+    sig_irq_restore(flags);
+}
+
+/* A signal the current thread takes at its return to user mode. */
+struct sig_due {
+    int signo;  /* 0 for none */
+    int traced; /* its tracer is told first, and `act` is not set yet */
+    struct k_siginfo info;
+    struct k_sigaction act; /* unset for a SIGKILL */
+};
+
+/**
  * Take the signal the current thread acts on next at its return to user mode
- * into `*info`: its number, or 0 when it has none, and its mark is then
- * recomputed. A deliverable signal is one pending for the thread, or for its
- * process while the thread is marked (`sig_takeable_now`), and not blocked. A
+ * into `*due`; when it has none, its mark is recomputed. A deliverable signal
+ * is one pending for the thread, or for its process while the thread is marked
+ * (`sig_takeable_now`), and not blocked. A
  * SIGKILL comes before any other, and is taken off the thread's pending set
  * and its process's, as Linux 6.12.115's `get_signal` takes it off the
  * thread's (kernel/signal.c:2772-2777), so that the thread's exit event stops
  * it for its tracer: `ptrace_stop` ends at a SIGKILL pending in either set.
  * Every other thread of a process whose end has begun has a SIGKILL of its
  * own (`sig_complete`, `proc_group_exit`).
+ *
+ * An untraced thread takes the signal's action in the same hold, so that an
+ * rt_sigaction that ignores the signal comes before the signal is taken, and
+ * discards it, or after, and the action it had then runs. A traced one takes
+ * it once its tracer has let the signal go, which may give another in its
+ * place.
  */
-static int sig_take_due(struct k_siginfo *info)
+static void sig_take_due(struct sig_due *due)
 {
     struct sig_hold h;
-    uint64_t due;
-    int signo = 0;
+    uint64_t set;
 
+    due->signo = 0;
     sig_hold_take(&h, current_proc->tg);
-    due = sig_takeable_now() & ~current_proc->sig_blocked;
-    if (due & KSIG_BIT(SIGKILL)) {
-        signo = SIGKILL;
+    due->traced = current_proc->ptrace != 0;
+    set = sig_takeable_now() & ~current_proc->sig_blocked;
+    if (set & KSIG_BIT(SIGKILL)) {
+        due->signo = SIGKILL;
         current_proc->sig_pending &= ~KSIG_BIT(SIGKILL);
         current_proc->tg->pending &= ~KSIG_BIT(SIGKILL);
-    } else if (due != 0) {
-        signo = sig_dequeue(due, info);
+    } else if (set != 0) {
+        due->signo = sig_dequeue(set, &due->info);
+        if (!due->traced) {
+            sig_action_take(due->signo, &due->act);
+        }
     } else if (current_proc->sig_woken) {
         signal_recalc();
     }
     sig_hold_give(&h);
-    return signo;
 }
 
 /**
@@ -7357,8 +7381,9 @@ static void sig_act_default(int signo)
  * handler frame. The handler runs with its sa_mask blocked as well, and its own
  * signal unless SA_NODEFER; a signal still deliverable gets the next call's
  * frame, above this one, and those the handler's mask holds back are acted
- * on when its sigreturn comes back through here. SA_RESETHAND resets the action
- * after the frame has the handler. A thread whose process is stopped parks
+ * on when its sigreturn comes back through here. The action is a copy, taken
+ * with the signal, and SA_RESETHAND reset the process's then
+ * (`sig_action_take`). A thread whose process is stopped parks
  * here first; a traced one reports the stop to its tracer instead and looks
  * at the stop again when it resumes, so one its tracer detached meanwhile
  * parks, as Linux's detach leaves a tracee to its group's stop. A thread
@@ -7395,8 +7420,7 @@ void deliver_signals(isr_params_t *tf)
     }
 
     for (;;) {
-        struct k_sigaction *sa;
-        struct k_siginfo info;
+        struct sig_due due;
         uint64_t oldmask, newblock;
         uint32_t handler_flags;
         int signo;
@@ -7406,7 +7430,8 @@ void deliver_signals(isr_params_t *tf)
             signal_recalc();
             continue;
         }
-        signo = sig_take_due(&info);
+        sig_take_due(&due);
+        signo = due.signo;
         if (signo == 0) {
             break;
         }
@@ -7415,40 +7440,36 @@ void deliver_signals(isr_params_t *tf)
             return; /* not reached */
         }
         signal_work = 1;
-        if (current_proc->ptrace) {
-            signo = ptrace_signal_stop(signo, &info);
+        if (due.traced) {
+            signo = ptrace_signal_stop(signo, &due.info);
             if (signo == 0) {
                 continue;
             }
+            sig_action_take(signo, &due.act);
         }
-        sa = &current_proc->sigacts[signo];
-
-        if (sa->handler == KSIG_IGN) {
+        if (due.act.handler == KSIG_IGN) {
             continue;
         }
-        if (sa->handler == KSIG_DFL) {
+        if (due.act.handler == KSIG_DFL) {
             sig_act_default(signo);
             continue;
         }
 
-        handler_flags = (uint32_t)sa->flags;
+        handler_flags = (uint32_t)due.act.flags;
         signal_restart(tf, 1, handler_flags);
         oldmask =
             current_proc->sigmask_saved ? current_proc->saved_sigmask : current_proc->sig_blocked;
         rseq_signal(tf, signo);
-        if (sigframe_setup(tf, signo, sa, &info, oldmask) != 0) {
+        if (sigframe_setup(tf, signo, &due.act, &due.info, oldmask) != 0) {
             terminate_current_process(SIGSEGV | WCOREFLAG);
             return;
         }
         current_proc->sigmask_saved = 0;
-        newblock = current_proc->sig_blocked | sigact_mask(sa);
+        newblock = current_proc->sig_blocked | sigact_mask(&due.act);
         if (!(handler_flags & SA_NODEFER)) {
             newblock |= KSIG_BIT(signo);
         }
         signal_set_blocked(newblock);
-        if (handler_flags & SA_RESETHAND) {
-            sa->handler = KSIG_DFL;
-        }
         return;
     }
 

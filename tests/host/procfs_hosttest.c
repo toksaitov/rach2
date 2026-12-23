@@ -749,11 +749,20 @@ process_t *pid_order_next(const struct pidns *ns, const process_t *p)
     return pid_order_from(ns, pidns_number(p, ns) + 1u);
 }
 
-/** The model's threads have no signal pending or blocked. */
-void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uint64_t *blocked)
+/** The model's threads have no signal pending or blocked; their dispositions
+ * are read as the kernel's `signal_sets_of` reads them. */
+void signal_sets_of(const process_t *t, struct signal_sets *sets)
 {
-    (void)t;
-    *pending = *shared = *blocked = 0;
+    int sig;
+
+    k_memset(sets, 0, sizeof(*sets));
+    for (sig = 1; sig <= KSIG_MAX; sig++) {
+        if (t->sigacts[sig].handler == KSIG_IGN) {
+            sets->ignored |= KSIG_BIT(sig);
+        } else if (t->sigacts[sig].handler != KSIG_DFL) {
+            sets->caught |= KSIG_BIT(sig);
+        }
+    }
 }
 
 /** Whether `p` is a kernel thread, as process.c judges it. */
