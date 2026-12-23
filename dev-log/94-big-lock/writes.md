@@ -164,7 +164,7 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 * **Waits for `cache_spin`** fell from 18 to 6 of 100 samples of create, and from 15 to 3 of `link`, by one profile each. What is left are gets and marks; no reader is among them but the look before a group's lock when it must answer no.
 * `rename`, `unlink` and `rmdir` are as before. They wait for the disk.
 * The other rows, tmpfs among them, are within the runs' noise. The heap alone moves nothing here, as [heap.md](heap.md) says.
-* **What four that create now wait for** is the lock of a group's bitmaps, `ext2_group_lock`, 12 to 17 of 100 samples. It is a lock that sleeps, held from the look for a free inode or block to the mark in the cache. Linux's ext2 sets the bit in the buffer by one atomic step and takes the group's spinlock only for the counts (`fs/ext2/balloc.c:707`, `ialloc.c:78`). After it comes the name cache's one lock, 8 to 12.
+* **What four that create now wait for** is the lock of a group's bitmaps, `ext2_group_lock`, 12 to 17 of 100 samples. It is a lock that sleeps, held from the look for a free inode or block to the mark in the cache. Linux's ext2 sets the bit in the buffer by one atomic step and takes the group's spinlock only for the counts (`fs/ext2/balloc.c:707`, `ialloc.c:78`). After it comes the name cache's one lock, 8 to 12. A cure of the group's lock would bring nothing, as measured below.
 * The races of names and of shared buffers ran on the lock checker's kernel: no name lost, no report. Both kernels link.
 
 **One run is not explained.** A run of the table on the joined kernel, this and the heap, was ended by its limit of 58 s; it takes 6. The console was not kept. The launcher waits for room on the machine without a word, and another loop's build began in that minute, so it may be that and no hang. 21 more runs of the same kernel ended, 5 of them with the guest's four processors on two of the host's. Since then every run writes the stacks of all processors when it has not ended after 25 s.
@@ -174,6 +174,29 @@ If the answer is no, that branch comes back, and nothing further is done to the 
 **The writes of the 2,500 calls changed before this,** with the names that stay in the cache (5a7f91e76): 2,360 writes and 895 flushes in place of 2,381 and 889. When a file was closed, its inode left memory, and with it the list of its new blocks. The next `fsync` of any file then wrote the whole device (`shared_lost`). Now the inode stays with its name, and the `fsync` writes its own file and what that needs. The first write that is missing is of a block overwritten in place, of a file that nobody synced. I followed that one and no other.
 
 *What it does not cure:* a get that may change its block, a release and a dirty mark still take the lock, and the mutex over all writes stays. That side is the journal's (chapter 1).
+
+**The lock of a group's bitmaps is left as it is** (read and measured on 23 December, 19:20; no code). Four that create wait for it in 16 of 100 samples, and yet they are no faster when none of them ever meets another there.
+
+*Ours.* `group_take_inode` holds a lock that sleeps from the search for a free inode to the store of the group's descriptor: 9 to 12 of 100 samples of work, with some six looks into the cache. Part of that must be one step: one image of a bitmap may hold bits that were set or bits that were cleared, never both (`bit_turn`), so nobody may come between the look at the block's place in the order and the mark. Linux's ext2 has no such order. It searches with no lock, sets the bit by one atomic step and takes the group's spinlock for the counts alone (`fs/ext2/ialloc.c:486`, `523`). With a journal (chapter 1) the rule goes, and ours can do the same.
+
+*Two kernels, made for the measurement and thrown away:*
+
+* **A waiter spins before it is filed.** Ours files every waiter in the lock's list first, so the holder finds a list at its give and takes the list's lock, though the waiter only spins. Linux's spins first and is filed when it must sleep (`mutex_optimistic_spin`, `kernel/locking/mutex.c:429`).
+* **Nobody meets.** The four processes' directories lie in four groups, each with a lock of its own. No sample of a create waits for the lock then. This is the most that any cure of it could bring.
+
+| Four processes, us a call, every run | create and close | `link` | `mkdir` |
+|---|---|---|---|
+| b4ca5ded3 | 9.1, 9.0, 9.0, 9.2, 15.1, 9.2 | 6.2, 6.4, 6.5, 6.2, 13.7, 6.8 | 136, 141, 139, 141, 176, 156 |
+| spins before it is filed | 8.5, 9.7 | 6.4, 12.2 | 134, 136 |
+| nobody meets | 9.0, 14.3, 10.2, 9.3 | 6.9, 7.3, 7.2, 7.2 | 156, 177, 169, 178 |
+| b4ca5ded3 with the heap's cure | 13.4, 8.9, 8.8 | 9.3, 6.8, 6.1 | 162, 138, 140 |
+| the same, and nobody meets | 23.1, 12.4, 9.0 | 19.5, 7.1, 6.9 | 161, 170, 259 |
+
+The first runs of the last two rows fell into a busy minute of the host, in which one process was slower by a fifth too.
+
+* **What it means:** a share of samples that wait says where processes meet, not what they would gain. With this lock out of the way they meet at the heap's, some 18 of 100 samples, and with that cured at three others: `cache_spin` 9, the mutex over the writes 6, the name cache's lock 5, by one profile of 128 samples. What else makes 6 us of one process 9 of four I have not traced.
+* **Where directories lie.** Ours puts a new directory in its parent's group, so the table's four processes share one. Linux spreads those of the root over the groups and keeps others near their parent while there is room (`find_group_orlov`, `ialloc.c:251`). To do so would change where things are written, so it is not proposed here. For four that make directories it was slower in the runs above; why was not traced.
+* **What is left of names,** `rename`, `unlink`, `rmdir` and four that make directories, waits for the disk. That is chapter 1 and the owner's decision.
 
 ## 3. A change of a name asks the big lock who has the inode
 
