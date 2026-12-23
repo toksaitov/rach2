@@ -674,6 +674,35 @@ int bcache_change(struct bbuf *b)
     return 0;
 }
 
+/** Nothing: the model notes no new directory block. */
+void bcache_entry_new(block_device_t *dev, uint64_t blk)
+{
+    (void)dev;
+    (void)blk;
+}
+
+/** Nothing: the model has no note to end. */
+void bcache_entry_waited(block_device_t *dev, uint64_t blk)
+{
+    (void)dev;
+    (void)blk;
+}
+
+/** No block of the model has the note. */
+int bcache_entry_noted(block_device_t *dev, uint64_t blk)
+{
+    (void)dev;
+    (void)blk;
+    return 0;
+}
+
+/** No buffer of the model has the note. */
+int bcache_entry_unwritten(const struct bbuf *b)
+{
+    (void)b;
+    return 0;
+}
+
 /** Succeed: no block of the model waits by an order. */
 int bcache_sync_waiting(block_device_t *dev, uint64_t blk)
 {

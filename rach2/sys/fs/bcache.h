@@ -108,6 +108,10 @@ struct bbuf {
     int entry;                  /* a directory's entries, which no rule of the
                                  * classes waits for: only an order does
                                  * (`bcache_dirty_entry`); clear while clean */
+    uint64_t nameless;          /* the mark at which a new directory block held
+                                 * no name yet, while the device has had none of
+                                 * the names put in since, or 0
+                                 * (`bcache_entry_new`) */
     int version;                /* an earlier image of its block, kept for the
                                  * orders that wait for it: keyed to no index,
                                  * release order or list of all buffers */
@@ -258,6 +262,31 @@ void bcache_dirty_pointer(struct bbuf *b, uint64_t owner, int level);
  * Panics when the caller does not hold the buffer.
  */
 void bcache_dirty_entry(struct bbuf *b);
+
+/**
+ * Note that `dev`'s block `blk`, which a directory has just taken, holds no
+ * name in the cache or on the device, so that a name put in from now on is one
+ * the device has never had, until the block is written. The note ends with
+ * the first write of the block and with an image of it that holds a name
+ * (`bcache_order_after`). A block the cache lacks gets none.
+ */
+void bcache_entry_new(block_device_t *dev, uint64_t blk);
+
+/** End the note of `bcache_entry_new`: a change of another block is to wait
+ * for a name just put in `blk`, which must reach the device for it. */
+void bcache_entry_waited(block_device_t *dev, uint64_t blk);
+
+/** Whether `blk` has the note of `bcache_entry_new`, a look without a hold,
+ * so that a write may end it at any time after. */
+int bcache_entry_noted(block_device_t *dev, uint64_t blk);
+
+/**
+ * Whether the device has had none of the names in the held buffer `b`
+ * (`bcache_entry_new`), and no change waits for one: a removal of one then
+ * takes nothing from the device. True until the caller releases `b`, since
+ * no write of a held buffer starts. Panics when the caller does not hold `b`.
+ */
+int bcache_entry_unwritten(const struct bbuf *b);
 
 /**
  * Mark the held buffer `b` clean without a write: its block went dirty at

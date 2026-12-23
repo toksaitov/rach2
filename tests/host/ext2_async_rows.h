@@ -225,17 +225,15 @@ static void async_flush_row(void)
 /**
  * The flushes of one directory block's write behind ASYNC_NAMES new names:
  * as many directories made in one, with no write of the device, then the
- * last of them removed, which writes the block that named it before it
- * returns. The block waits for the new inodes, those for the images of the
- * parent's inode, one for each name, and each image for its own directory's
- * block, which is 3 flushes. The names fill more than one block, and the
- * parent's growth into the second is 3 levels more: the second block's
- * first bytes wait for the inode of the name that needed it, and the
- * parent's new pointer waits for those bytes and the later inodes for the
- * pointer. So the removal sends 6 however many blocks a level has. A look
- * along the way that stops at an image which needs a flush, and does not
- * read the newer ones behind it, sends a flush for most names of the
- * first block, since the device takes one block a request. The flushes are
+ * first of them removed, which writes the block that named it, on the medium
+ * since before, before it returns. The block waits for the new inodes, those
+ * for the images of the parent's inode, one for each name, and each image for
+ * its own directory's block, which is 3 flushes however many blocks a level
+ * has. A look along the way that stops at an image which needs a flush, and
+ * does not read the newer ones behind it, sends a flush for most names of the
+ * block, since the device takes one block a request. The last of the names
+ * stands in a block the parent has taken since and the device has never had,
+ * so its removal waits for nothing (ext2_newname_rows.h). The flushes are
  * printed, as `ext2-flush: result:`.
  */
 static void async_names_flush_row(void)
@@ -258,12 +256,12 @@ static void async_names_flush_row(void)
         }
         check(rc == 0 && writes_made == made, "500 directories made in it write nothing");
         sent = flushes_sent;
-        check(OPS->rmdir(&mnt, d, name) == 0 && writes_made > made,
-              "and the removal of the last writes its block and what the block waits for");
+        check(OPS->rmdir(&mnt, d, "n0") == 0 && writes_made > made,
+              "and the removal of the first writes its block and what the block waits for");
         sent = flushes_sent - sent;
         printf("ext2-flush: result: the rmdir behind %d new names sent %d flushes\n", ASYNC_NAMES,
                sent);
-        check(sent >= 1 && sent <= 6, "with a flush for each level of the way, not for each name");
+        check(sent >= 1 && sent <= 3, "with a flush for each level of the way, not for each name");
         OPS->put(&mnt, d);
     }
     flush_row_end();
