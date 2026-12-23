@@ -165,10 +165,20 @@ step()
 # does, from a copy of step.sh in DIR that has arrived whole. Print what they say
 # until their end, across a lost connection too, and end when one failed. After a
 # restart of theirs, wait for the next start. `told` is then all they said.
+#
+# Two starts have not what the steps before them said: recovery, which mounts no
+# volume, after the step that starts it, and the one after recovery, whose memory
+# is gone. A step that fails restarts nothing, so that recovery's answer says that
+# its step passed. What e2fsck said there has to be read.
 start()
 {
     at=$1
     shift
+    case "$at $1" in
+        "$DIR recovery") blind='grep -qw rach2.slot=recovery /proc/cmdline' ;;
+        "$RECOVERY "*) blind=: ;;
+        *) blind=false ;;
+    esac
     step idle
     size=$(($(wc -c < "$here/step.sh")))
     was=$(on 'cat /proc/sys/kernel/random/boot_id')
@@ -189,6 +199,13 @@ start()
 $said"
                 continue
             fi
+        elif now=$(on "$blind && [ ! -e $at/said.$id ] && cat /proc/sys/kernel/random/boot_id" 2> /dev/null) &&
+            [ -n "$now" ] && [ "$now" != "$was" ]; then
+            case $1 in
+                volumes*) fail "the machine restarted before what e2fsck said was read; next: $me volumes" ;;
+            esac
+            next "$was"
+            return
         fi
         [ $(($(date +%s) - begin)) -lt 600 ] || fail "nothing answered in 10 minutes; when it does: $me last"
         sleep 1
@@ -310,10 +327,14 @@ accept()
 volumes()
 {
     check new
+    # This computer keeps the disk's name and the entries for recovery, which can
+    # read no file of the system's.
+    where=$(step where | sed -n 's/^step: volumes: //p')
+    [ -n "$where" ] || fail "the disk of the volumes is not known"
     start $DIR recovery alone restart
     [ "$slot" = recovery ] || fail "the start is not recovery's"
     echo "install: while this fails, the machine stays in recovery, which wrote nothing, until: $me restart"
-    start $RECOVERY "volumes $(echo "$told" | sed -n 's/^step: volumes: //p')" restart
+    start $RECOVERY "volumes $where" restart
     check new
 }
 

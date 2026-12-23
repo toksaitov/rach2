@@ -1,14 +1,14 @@
 # The one lock of all run queues
 
-What `sched_lock` costs, measured on 23 December 2026 at 4b23a5c71 (`later/sleepers`) beside Linux 6.18.67, before any code of 94-11 in [plan.md](plan.md). The program is `run-queues/wakes.c`.
+What `sched_lock` costs, measured on 23 December 2026 at 4b23a5c71 (`later/sleepers`) beside Linux 6.18.67, before any code of 94-11 in [plan.md](plan.md). The program is `run-queues/wakes.c`. The counts since the futex calls and the switch were shortened are in [switch.md](switch.md).
 
-* **It is a fault of design, and today it costs little.** In the starts of real programs on the LENOVO everything the scheduler does with interrupts off, the waits for this lock among it, is 3 to 7 of 100 samples of the kernel. The step waits.
+* **It is a fault of design, and today it costs little.** That was reckoned without the ticks, whose waits took some 0.14 s of processor time in a start of IDEA on the LENOVO until `later/idea-start` set them apart ([switch.md](switch.md)). In the starts of real programs on the LENOVO everything the scheduler does with interrupts off, the waits for this lock among it, is 3 to 7 of 100 samples of the kernel. The step waits.
 * **Where processes do nothing but wake each other it costs much.** Four pairs, each on a processor of its own, wait for it in a third of their time.
 * **The same program shows two larger things:** forks do not scale, which is the big lock, and in a guest a third of a switch is a write to the timer's chip.
 
 ## The fault
 
-`sched_lock` (`rach2/sys/proc/sched.c:41`) covers the run queues of all processors, the state of each thread, and the groups. For a switch it is taken twice, to choose the next thread (`schedule`) and to set the end of its slice (`sched_slice_rearm`), and once more for each wake (`sched_wake_blocked`). A processor that goes idle takes it again to look for work (`sched_idle_balance`).
+`sched_lock` (`rach2/sys/proc/sched.c:41`) covers the run queues of all processors, the state of each thread, and the groups. For a switch it is taken twice, to choose the next thread (`schedule`) and to set the end of its slice (`sched_slice_rearm`), and once more for each wake (`sched_wake_blocked`). On `later/futex-switch` a switch takes it once (28f7c02d3). A processor that goes idle takes it again to look for work (`sched_idle_balance`).
 
 Linux has a lock in each queue (`struct rq`, `kernel/sched/sched.h:1120`) and one in each thread, `pi_lock`, for a wake. A switch takes its own processor's lock once (`__schedule`). A wake takes the thread's, waits until the thread has left its processor, and then takes the lock of the queue it chose (`try_to_wake_up`, `kernel/sched/core.c:4137`).
 
@@ -40,7 +40,7 @@ So a switch with its wake holds the lock for 0.8 us, the counting included.
 | IDEA, 3 starts | 2,381 | 171 | 7.2% |
 | Firefox, 3 starts | 1,560 | 62 | 4.0% |
 
-For Steam that is some 0.18 s a start, over four processors. Its start switches 84,300 times in 11.3 s, so the lock is held for some 70 ms of them, 0.6% of the time. Few takes can meet another then: **the waits are a few milliseconds at most,** reckoned from the counts above and not measured there. At f35a12855 the walk over all sleepers was still under this lock; it is gone since.
+For Steam that is some 0.18 s a start, over four processors. Its start switches 84,300 times in 11.3 s, so the lock is held for some 70 ms of them, 0.6% of the time. Few takes can meet another then: **the waits are a few milliseconds at most,** reckoned from the counts above and not measured there. The ticks, which take the lock on all processors at the same moment, are not in it. At f35a12855 the walk over all sleepers was still under this lock; it is gone since.
 
 Two pairs across two processors each made 250,000 wakes a second in the counting kernel and waited 6% of the time. That is some thirty times as many as Steam's start makes.
 
@@ -58,6 +58,6 @@ Two pairs across two processors each made 250,000 wakes a second in the counting
 
 ## Not known
 
-* The waits on the LENOVO by a count of their own, and games there.
+* The waits on the LENOVO by a count of their own, and games there. IDEA's start there with `later/futex-switch` is the next figure to have.
 * The host was shared: other loops' builds ran beside some of these runs. The counts do not depend on that, the times do.
 * The longest hold: 52 to 80 us in the counting kernel, where the host may have taken the processor away in the middle.

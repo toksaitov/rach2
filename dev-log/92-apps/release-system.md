@@ -89,7 +89,7 @@ sh install.sh undo                  # from any start: back; after its restart, o
 sh install.sh last                  # after a lost connection: what the last step said, and its end
 ```
 
-What writes runs on the machine by itself. `install.sh` puts step.sh there, checks that it arrived whole, and has systemd run the step as a unit of its own, or `setsid` on partition 3 and in recovery, which have no systemd. The step writes what it says and its end to a file under `/data/nixos/fixup-5abdd7f231`, and the restart is its last act. The caller only reads the file, so the install does not depend on it: when it is lost, the step ends as if it were there, `last` shows how, and the next command follows. A lock refuses a second step meanwhile. One place waits for its caller, recovery between the restart into it and its e2fsck. Any restart there starts the new system.
+What writes runs on the machine by itself. `install.sh` puts step.sh there, checks that it arrived whole, and has systemd run the step as a unit of its own, or `setsid` on partition 3 and in recovery, which have no systemd. The step writes what it says and its end to a file under `/data/nixos/fixup-5abdd7f231`, and the restart is its last act. The caller only reads the file, so the install does not depend on it: when it is lost, the step ends as if it were there, `last` shows how, and the next command follows. A lock refuses a second step meanwhile. One place waits for its caller, recovery between the restart into it and its e2fsck. Any restart there starts the new system. Recovery mounts no volume and so has not the step's file. When its start is the first to answer, `start` takes that for the end of the step that armed it, since a step that fails restarts nothing. The caller keeps the disk's name and the two entries, which `step.sh where` says before the restart. What `e2fsck` said is lost with recovery's memory: when nobody has read it before the next start, `volumes` fails and is run again.
 
 `release.sh` installs the GNU root and its kernel first, copies that kernel to the fallback slot, and only then tries the new system with partition 3 behind it. Here partition 3's root is not touched, so the trial is the one of `step.sh try`, which has the installed system behind it with the installed kernel. A trial records nothing, so its commit is one more start, by the disk's own menu, whose checks make `32cf2zjg` the running record and `jvx87vp0` the fallback. The rest is in `release.sh`'s order: the kernel goes into the fallback slot only once the committed system has passed, and then the profile and the release's record name the new system. Until `accept`, partition 3 keeps the release's kernel.
 
@@ -375,6 +375,29 @@ The verbs of run.sh are the fifth install's. The way back is `pihwm8jr` with `9c
 On 2026-12-23 `run.sh` ran once in the UEFI guest, from the fifth install's end, all in memory, and passed: `load` with the 20 paths deleted first in 9 s, `trial` in 31 s, `commit` in 121 s and `back` in 24 s. At the four starts that were compared, the files were the image's and the partition's as in the fifth install's walk. After `back` the slots, the menu, the profile and the record were as before. The 19 power cuts did not run, since neither the scripts nor the choice of what boots changed, nor did `try` and `untry` with this kernel.
 
 The LENOVO has it since 21:19 on 2026-12-23.
+
+## The eighth install
+
+Task 6900 built the system of 220d4bf83 of `later/eighth-b`, with the seventh install as what it replaces. The [record of the install](../fixups/2026-12-23-eighth.md) has its commits, its digests and what is owed.
+
+| | |
+|---|---|
+| System | `/nix/store/1f96md79s509x9zqbnjvcdj2k0xq35x5-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `528b88b027892ef36072d7c5567eb78857b431ee8cee2322d281b764d5a49b7c` |
+| Store paths that `907qqb4l` lacks | 22: an export of 24,953,296 bytes, 94,316 KiB and 19,949 inodes on the data partition |
+
+One program changes, `rach2-read-ahead`. The verbs of run.sh are the seventh install's. The way back is `907qqb4l` with `aacdccc15c52`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-8/`.
+
+`try` and `untry` are for a kernel alone on the eighth system. They use its twin, `/nix/store/pkakf3601g9mx0lfj2yird9kicsvqy0j-nixos-system-rach2-27.05pre-git`, built from 220d4bf83 with an empty line more at the end of `nix/Readme.md`: 5 paths, an export of 10,939,808 bytes, 13,480 KiB and 1,084 inodes. The kernel is named by its digest, and its file is `k-` with the first twelve digits of it, beside the export:
+
+```
+sh run.sh try DAY SHA256
+sh run.sh untry SHA256
+```
+
+On 2026-12-23 `run.sh` ran once in the UEFI guest, from the seventh install's end, all in memory, and passed: `load` with the 22 paths deleted first in 7 s, `trial` in 25 s, `commit` in 113 s and `back` in 42 s. The files at the four starts that were compared, and the slots, the menu, the profile and the record after `back`, were as in the seventh install's walk. The 19 power cuts and `try` and `untry` with these values did not run.
+
+The LENOVO has it since 23:20 on 2026-12-23. `volumes` did not end there: it waited ten minutes for the first line of a step whose machine was in recovery already, and `e2fsck` was run by hand. `start` and `volumes` are changed since. A stand-in for the machine forced the restart before the first line, the loss of what `e2fsck` said, and a volume that is not clean: the first passes now, where the old script waited its time out, and the others fail with the next command named. The changed script has not run in the UEFI guest, nor on the LENOVO.
 
 ## The lock's trial
 

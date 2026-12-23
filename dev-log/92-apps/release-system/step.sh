@@ -19,6 +19,7 @@
 #        step.sh undo OLD INSTALLED NEW DIR
 #        step.sh lines show
 #        step.sh alone
+#        step.sh where
 #        step.sh recovery
 #        step.sh volumes SERIAL DATA ROOT
 #        step.sh idle
@@ -81,8 +82,9 @@
 #          was ever kept.
 # lines    says how often those lines of grub.cfg have rach2.noncq.
 # alone    ends with 1 when somebody is signed in.
-# recovery arms one start of the recovery system, and says the disk's serial and
-#          the entries of the data partition and of partition 3's root.
+# where    says what volumes wants: the disk's serial, and the entries of the
+#          data partition and of partition 3's root.
+# recovery arms one start of the recovery system.
 # volumes  in recovery, runs `e2fsck -fn` on those two, which writes nothing, and
 #          ends with 1 unless both are clean.
 #
@@ -893,19 +895,21 @@ case "$verb $#" in
         cat "$1/said.last"
         [ -n "$running" ] || grep -q '^step: end: ' "$1/said.last" || fail "that step was cut off"
         ;;
-    "recovery 0")
-        alone
-        has rach2.slot=candidate || fail "this boot is not the candidate's"
-        rach2-bootctl status | grep -Eq '^bootctl: next_entry: (empty|absent)' || fail "a trial is armed"
+    "where 0")
         at=$(awk '$2 == "/data" { print $1 }' /proc/mounts)
         n=${at#/dev/disk}
         n=${n%p*}
         root=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^rach2\.root=GPTID=.*,//p')
         serial=$(awk -v n="$n" '$1 == "identity" && $2 == n { print $NF }' /proc/disk)
         [ -n "$n" ] && [ -n "$root" ] && [ -n "$serial" ] || fail "the disk of $at is not known"
+        echo "step: volumes: $serial ${at##*p} $root"
+        ;;
+    "recovery 0")
+        alone
+        has rach2.slot=candidate || fail "this boot is not the candidate's"
+        rach2-bootctl status | grep -Eq '^bootctl: next_entry: (empty|absent)' || fail "a trial is armed"
         rach2-bootctl trial recovery
         sync
-        echo "step: volumes: $serial ${at##*p} $root"
         ;;
     "volumes 3")
         has rach2.slot=recovery || fail "this is not the recovery system"
