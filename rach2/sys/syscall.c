@@ -2126,61 +2126,67 @@ static void itimer_put_ns(uint64_t ns, long *sec, long *usec)
     }
 }
 
-/** What the current process's timer `which` is set to, as setitimer and
- * getitimer report it. Interrupts are off. */
+/** Store a timer's time left and interval in `out`, as setitimer and
+ * getitimer report them: a timer with time left never reads as disarmed. */
+static void itimer_put(uint64_t left, uint64_t interval, struct kernel_itimerval *out)
+{
+    if (left != 0 && left < 1000u) {
+        left = 1000u;
+    }
+    itimer_put_ns(left, &out->value_sec, &out->value_usec);
+    itimer_put_ns(interval, &out->interval_sec, &out->interval_usec);
+}
+
+/** What the current process's timer `which` is set to, into `out`. */
 static void itimer_read(int32_t which, struct kernel_itimerval *out)
 {
-    const struct tgroup *tg = current_proc->tg;
+    struct tgroup *tg = current_proc->tg;
+    uint64_t left, interval;
 
     if (which == ITIMER_REAL) {
-        uint64_t interval;
-        uint64_t left = proc_alarm_read_ns(tg->leader, &interval);
-
-        itimer_put_ns(left, &out->value_sec, &out->value_usec);
-        itimer_put_ns(interval, &out->interval_sec, &out->interval_usec);
+        left = proc_alarm_read_ns(tg->leader, &interval);
     } else {
-        struct tgroup *g = current_proc->tg;
-        uint64_t left, interval;
+        uint32_t flags = spin_lock_irqsave(&tg->cpu_lock);
 
-        spin_lock(&g->cpu_lock);
-        left = g->cpu_left[which - 1];
-        interval = g->cpu_interval[which - 1];
-        spin_unlock(&g->cpu_lock);
-        if (left != 0 && left < 1000u) {
-            left = 1000u; /* armed: never reported as disarmed */
-        }
-        itimer_put_ns(left, &out->value_sec, &out->value_usec);
-        itimer_put_ns(interval, &out->interval_sec, &out->interval_usec);
+        left = tg->cpu_left[which - 1];
+        interval = tg->cpu_interval[which - 1];
+        spin_unlock_irqrestore(&tg->cpu_lock, flags);
     }
+    itimer_put(left, interval, out);
 }
 
 /**
  * Arm or disarm timer `which`, after `value` nanoseconds and then each
- * `interval`, or disarm it for zero value. Real time has its own event;
- * processor time is counted down by the ticks charged to the process's
- * threads (`cpu_timer_tick`), from a first value a tick longer than asked,
- * and keeps its interval even when disarmed, as Linux's set_cpu_itimer adds
- * TICK_NSEC to a value that is not 0 and stores the interval whatever the
- * value (kernel/time/itimer.c:175-188): at 250 Hz a 10 ms timer starts with
- * 14 ms and expires at the fourth tick charged.
- * The caller has interrupts off and holds the big lock.
+ * `interval`, or disarm it for zero value, and store its old setting in `was`,
+ * in one step, so that a time left there means that the old setting sent no
+ * signal for it. Real time has its own event; processor time is counted down by
+ * the ticks charged to the process's threads (`cpu_timer_tick`), from a first
+ * value a tick longer than asked, and keeps its interval even when disarmed, as
+ * Linux's set_cpu_itimer adds TICK_NSEC to a value that is not 0 and stores the
+ * interval whatever the value (kernel/time/itimer.c:175-188): at 250 Hz a 10 ms
+ * timer starts with 14 ms and expires at the fourth tick charged.
  */
-static void itimer_set(int32_t which, uint64_t value, uint64_t interval)
+static void itimer_set(int32_t which, uint64_t value, uint64_t interval,
+                       struct kernel_itimerval *was)
 {
     struct tgroup *tg = current_proc->tg;
-    process_t *p = tg->leader;
+    uint64_t left, old;
 
-    if (which != ITIMER_REAL) {
+    if (which == ITIMER_REAL) {
+        left = proc_alarm_set_ns(tg->leader, value, interval, &old);
+    } else {
+        uint32_t flags = spin_lock_irqsave(&tg->cpu_lock);
+
+        left = tg->cpu_left[which - 1];
+        old = tg->cpu_interval[which - 1];
         if (value != 0) {
             value = value > ~(uint64_t)0 - TICK_NS ? ~(uint64_t)0 : value + TICK_NS;
         }
-        spin_lock(&tg->cpu_lock);
         tg->cpu_left[which - 1] = value;
         tg->cpu_interval[which - 1] = interval;
-        spin_unlock(&tg->cpu_lock);
-        return;
+        spin_unlock_irqrestore(&tg->cpu_lock, flags);
     }
-    proc_alarm_set_ns(p, value, interval);
+    itimer_put(left, old, was);
 }
 
 /**
@@ -2204,7 +2210,6 @@ long sys_setitimer(isr_params_t *params)
     struct kernel_itimerval __user *uold = (struct kernel_itimerval __user *)SC_ARG(params, 2);
     struct kernel_itimerval set, was;
     int32_t which = (int32_t)SC_ARG(params, 0);
-    uint32_t flags;
 
     if (which < ITIMER_REAL || which > ITIMER_PROF) {
         return -EINVAL;
@@ -2216,11 +2221,8 @@ long sys_setitimer(isr_params_t *params)
         set.interval_sec < 0 || set.interval_usec < 0 || set.interval_usec >= 1000000) {
         return -EINVAL;
     }
-    flags = kirq_save();
-    itimer_read(which, &was);
     itimer_set(which, itimer_ns(set.value_sec, set.value_usec),
-               itimer_ns(set.interval_sec, set.interval_usec));
-    kirq_restore(flags);
+               itimer_ns(set.interval_sec, set.interval_usec), &was);
     if (uold && copy_to_user(uold, &was, sizeof(was)) != 0) {
         return -EFAULT;
     }
@@ -2238,14 +2240,11 @@ long sys_getitimer(isr_params_t *params)
     struct kernel_itimerval __user *ucur = (struct kernel_itimerval __user *)SC_ARG(params, 1);
     struct kernel_itimerval cur;
     int32_t which = (int32_t)SC_ARG(params, 0);
-    uint32_t flags;
 
     if (which < ITIMER_REAL || which > ITIMER_PROF) {
         return -EINVAL;
     }
-    flags = kirq_save();
     itimer_read(which, &cur);
-    kirq_restore(flags);
     if (!ucur || copy_to_user(ucur, &cur, sizeof(cur)) != 0) {
         return -EFAULT;
     }
@@ -2262,13 +2261,11 @@ long sys_getitimer(isr_params_t *params)
  */
 long sys_alarm(isr_params_t *params)
 {
-    uint32_t flags = kirq_save();
+    uint64_t ns = (uint64_t)(uint32_t)SC_ARG(params, 0) * 1000000000u;
     uint64_t rest, interval;
-    uint64_t left = proc_alarm_read_ns(current_proc->tg->leader, &interval);
+    uint64_t left = proc_alarm_set_ns(current_proc->tg->leader, ns, 0, &interval);
     uint32_t seconds = (uint32_t)tick_div64(left, 1000000000u, &rest);
 
-    itimer_set(ITIMER_REAL, (uint64_t)(uint32_t)SC_ARG(params, 0) * 1000000000u, 0);
-    kirq_restore(flags);
     if ((seconds == 0 && rest != 0) || rest >= 500000000u) {
         seconds++;
     }

@@ -143,30 +143,20 @@ int ptimer_hold(void);
  * whose notifications went meanwhile. */
 void ptimer_release(uint32_t irq);
 
-/** Discard the waiting and not yet posted notifications of `tg`'s POSIX
- * timers of the signals `bits`, which have just been discarded from the
- * process and its threads in this hold of the signals' lock, and let go of
- * the deleted timers they kept. Without `ptimer_hold`'s lock it does
- * nothing: the process has then no timer (`ptimer_any`). */
+/** Discard the waiting notifications of `tg`'s POSIX timers of the signals
+ * `bits`, which have just been discarded from the process and its threads in
+ * this hold of the signals' lock, and let go of the deleted timers they kept.
+ * Without `ptimer_hold`'s lock it does nothing: the process has then no timer
+ * (`ptimer_any`). */
 void ptimer_discard(struct tgroup *tg, uint64_t bits);
 
 /** Drop the notifications of the POSIX timers that SIGEV_THREAD_ID aims at
- * the ending thread `self`, pending, waiting on it or not yet posted, and
- * free the deleted timers they kept, then publish its zombie state under
- * the same timer lock, as Linux 6.12.115 flushes an ending thread's pending
- * signals under its signal lock (kernel/exit.c:203-207). Called by the
- * thread under the list lock, after every release that may sleep; the big
- * lock is not needed. */
+ * the ending thread `self`, pending or waiting on it, and free the deleted
+ * timers they kept, then publish its zombie state under the same timer lock, as
+ * Linux 6.12.115 flushes an ending thread's pending signals under its signal
+ * lock (kernel/exit.c:203-207). Called by the thread under the list lock, after
+ * every release that may sleep; the big lock is not needed. */
 void ptimer_thread_exit(struct process *self);
-
-/** Nonzero while a POSIX timer has an expiration whose signal waits to be
- * posted; read without a lock by the timer's interrupt deciding whether to try
- * the big lock. */
-int ptimer_posts_due(void);
-
-/** Post the signals of the POSIX timers that expired since the last call,
- * in the order they expired. The caller holds the big lock. */
-void ptimer_post_due(void);
 
 struct k_siginfo;
 
@@ -291,14 +281,13 @@ void ptimer_test_read(const struct process *p, int thread);
 
 /** Add a tick to the processor time of the thread `p`, to its user time
  * when `user` and its system time otherwise, and count it against the POSIX
- * timers that count it, leaving each signal due for `ptimer_post_due`, both
- * under `timer_lock`, so that a setting, which samples the clock and arms
- * the timer under it (`arm_locked`), finds each tick either in its sample
- * or taken off its time left, never neither nor both, as Linux's tick
- * compares the clock itself with the timer's absolute expiry
- * (run_posix_cpu_timers, kernel/time/posix-cpu-timers.c); called from the
- * timer tick of the processor that runs `p`, without the big lock and with
- * interrupts off. */
+ * timers that count it, posting the signal of each that runs out, both under
+ * `timer_lock`, so that a setting, which samples the clock and arms the timer
+ * under it (`arm_locked`), finds each tick either in its sample or taken off
+ * its time left, never neither nor both, as Linux's tick compares the clock
+ * itself with the timer's absolute expiry (run_posix_cpu_timers,
+ * kernel/time/posix-cpu-timers.c); called from the timer tick of the processor
+ * that runs `p`, without the big lock and with interrupts off. */
 void ptimer_cpu_tick(struct process *p, int user);
 
 #endif /* _TIMERFD_H_ */

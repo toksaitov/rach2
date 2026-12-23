@@ -307,14 +307,6 @@ void signal_post(process_t *target, int signo)
     (void)signo;
 }
 
-/** Nothing: no process arms a timer of processor time, whose signal the
- * tick would leave for a holder of the big lock. */
-void proc_tick_signal(process_t *p, int signo)
-{
-    (void)p;
-    (void)signo;
-}
-
 /** 1: no suspend to idle holds a process. */
 int suspend_lets_run(const struct process *p)
 {
