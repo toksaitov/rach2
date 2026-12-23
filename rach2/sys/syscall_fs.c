@@ -3375,55 +3375,75 @@ static int leaf_is_dot(const char *leaf)
     return leaf[0] == '.' && (leaf[1] == '\0' || (leaf[1] == '.' && leaf[2] == '\0'));
 }
 
-/** Cut the last name of the canonical path `path` off into `leaf`, of
- * VFS_NAME_MAX + 1 bytes, and leave "." there: where in `path` it was, or
- * NULL for a path that ends in no name of a length a directory can hold. */
-static char *name_cut(char *path, char *leaf)
+/* The last name of a path that `name_cut` took off, for `name_put_back`. */
+struct name_cut {
+    char *at;    /* where in the path it begins */
+    char was[2]; /* the bytes that "." and its NUL took */
+};
+
+/** Cut the last name of `path` off into `leaf`, of VFS_NAME_MAX + 1 bytes, and
+ * leave "." there in place of it and of the slashes after it, so that a walk
+ * of `path` ends in the name's directory, once it has checked that it is one
+ * and may be searched: 1; or 0 with `path` as it was when it ends in "." or
+ * ".." or in no name of a length a directory can hold. */
+static int name_cut(char *path, char *leaf, struct name_cut *cut)
 {
-    char *last = path, *c;
+    char *last, *end = path + k_strlen(path);
     uint32_t len;
 
-    for (c = path; *c; c++) {
-        last = *c == '/' ? c + 1 : last;
+    while (end > path && end[-1] == '/') {
+        end--;
     }
-    len = (uint32_t)(c - last);
-    if (len == 0 || len > VFS_NAME_MAX || leaf_is_dot(last)) {
-        return NULL;
+    for (last = end; last > path && last[-1] != '/'; last--) {
     }
-    k_memcpy(leaf, last, len + 1);
+    len = (uint32_t)(end - last);
+    if (len == 0 || len > VFS_NAME_MAX) {
+        return 0;
+    }
+    k_memcpy(leaf, last, len);
+    leaf[len] = '\0';
+    if (leaf_is_dot(leaf)) {
+        return 0;
+    }
+    cut->at = last;
+    cut->was[0] = last[0];
+    cut->was[1] = last[1];
     last[0] = '.';
     last[1] = '\0';
-    return last;
+    return 1;
+}
+
+/** Make the path that `name_cut` cut whole again. */
+static void name_put_back(const struct name_cut *cut)
+{
+    cut->at[0] = cut->was[0];
+    cut->at[1] = cut->was[1];
 }
 
 /**
- * One try of `name_walk`: the path is made as for any call without the big
- * lock (`path_from_text_unlocked`), and its last name cut off (`name_cut`), so
- * that the cached walk ends in the directory once it has checked that it is
- * one and may be searched, as the full walk to a parent does. 0, a negative
- * errno, or CALL_LOCKED with nothing taken.
+ * One try of `name_walk`: the cached walk of the caller's own text
+ * (`walk_text_begin`), or with `text` of the path made as for any call without
+ * the big lock (`path_from_text_unlocked`), without its last name
+ * (`name_cut`). 0, a negative errno, or CALL_LOCKED with nothing taken.
  */
-static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk *w)
+static int name_walk_try(int dirfd, char *raw, int text, struct name_walk *w)
 {
-    char *path, *last;
-    int rc = path_from_text_unlocked(dirfd, raw, &path, &w->end, &w->up);
+    struct name_cut cut;
+    char *path = NULL;
+    int rc = text ? path_from_text_unlocked(dirfd, raw, &path, &w->end, &w->up)
+                  : walk_text_begin(dirfd, raw, &w->end, &w->up);
 
     w->text = NULL;
     if (rc != 0) {
         return rc;
     }
-    last = name_cut(path, w->leaf);
-    if (!last) {
+    if (!name_cut(path ? path : raw, w->leaf, &cut)) {
         unlocked_path_drop(path, &w->up);
         return CALL_LOCKED;
     }
-    rc = resolve_unlocked(path, &w->up, VFS_WALK_LOCK, &w->dir, NULL);
-    if (rc == 0 && !vfs_file_locked(w->dir.mnt)) {
-        vfs_cached_release(&w->dir);
-        rc = VFS_CACHED_MISS;
-    }
+    rc = resolve_unlocked(path, &w->up, text ? VFS_WALK_LOCK : 0, &w->dir, NULL);
+    name_put_back(&cut);
     if (rc == 0 && text) {
-        k_memcpy(last, w->leaf, (uint32_t)k_strlen(w->leaf) + 1);
         rc = unlocked_path_text(path, &w->up);
         if (rc == 0) {
             w->text = path;
@@ -3442,17 +3462,19 @@ static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk 
 /**
  * Walk to the directory of the last name of `raw`, a path copied once from
  * the caller (`user_text`) and relative to `dirfd`, for a call that changes
- * that name without the big lock, as Linux's `filename_parentat` walks there
+ * that name, without the big lock, as Linux's `filename_parentat` walks there
  * under RCU first (fs/namei.c in 6.12): 0 with what it found in `*w`, for
- * `name_walk_end`, and with `text` the whole path too. The directory is on a
- * type whose files have locks of their own (`file_locked`), ext2, whose
- * changes need no big lock. A negative errno, the walk's -ENOENT among them;
+ * `name_walk_end`. `raw` is as it was again when this returns. The directory
+ * is on a type whose files have locks of their own (`file_locked`), ext2, whose
+ * changes need no big lock, or on a tmpfs, for whose change the caller takes it
+ * (`name_big_take`). With `text` the whole path comes too, and the directory is
+ * on the first alone. A negative errno, the walk's -ENOENT among them;
  * CALL_AGAIN when a change on its own path came meanwhile
- * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the name
- * cache does not finish, a last name of "." or "..", and another type, each
+ * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the walk
+ * does not finish, a last name of "." or "..", and another type, each
  * of which the full walk takes under the big lock.
  */
-static int name_walk(int dirfd, const char *raw, int text, struct name_walk *w)
+static int name_walk(int dirfd, char *raw, int text, struct name_walk *w)
 {
     int rc = name_walk_try(dirfd, raw, text, w);
 
@@ -3464,6 +3486,14 @@ static void name_walk_end(struct name_walk *w)
 {
     path_buf_put(w->text);
     vfs_cached_release(&w->dir);
+}
+
+/** Take the big lock for a change of the name `w` found when its type needs
+ * it: a tmpfs, whose directories have no locks of their own. What `big_take`
+ * says, for `big_give`. */
+static int name_big_take(const struct name_walk *w)
+{
+    return vfs_file_locked(w->dir.mnt) ? 0 : big_take();
 }
 
 /* What a call does to the name `leaf` of the held directory `parent`, which
@@ -3485,21 +3515,23 @@ static int crowd_take(void)
     return vfs_seq_crowded() ? big_take() : 0;
 }
 
-/** The call `change` on the last name of `raw` without the big lock, walking
- * again while changes on its path come between its walk and its locks: its
- * answer, or CALL_LOCKED with nothing changed, for the call under the lock. */
-static int32_t name_change_unlocked(int dirfd, const char *raw, name_change_t change,
-                                    const void *arg)
+/** The call `change` on the last name of `raw`, whose walk takes no big lock,
+ * walking again while changes on its path come between its walk and its locks:
+ * its answer, or CALL_LOCKED with nothing changed, for the call that walks
+ * under the lock. */
+static int32_t name_change_unlocked(int dirfd, char *raw, name_change_t change, const void *arg)
 {
     struct name_walk w;
     int32_t rc = CALL_AGAIN;
-    int tries;
+    int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = name_walk(dirfd, raw, 0, &w);
         if (rc == 0) {
             walk_gate(WALK_GATE_HANDOFF);
+            big = name_big_take(&w);
             rc = change(&w.dir, w.leaf, NULL, w.end, arg, &w.st);
+            big_give(big);
             name_walk_end(&w);
         }
     }
@@ -7083,23 +7115,20 @@ long sys_pivot_root(isr_params_t *params)
 }
 
 /**
- * The removal rule for the name `leaf` in the directory `parent` of a type
- * other than the KRFFS root, which has its own copy of the rule beside its
- * node fields (`cred_sticky_ok`): write permission on the directory, and in
- * a sticky directory the entry's owner, the directory's owner, or a
- * privileged caller. A name the directory does not have passes, since no one
- * owns it. Returns 0, -EACCES, -EPERM, or the type's error.
+ * Who may remove the name `leaf` from the directory `parent` of a type other
+ * than the KRFFS root, which has its own copy of the rule beside its node
+ * fields (`cred_sticky_ok`): from a sticky directory the entry's owner, the
+ * directory's owner, or a privileged caller, and from any other whoever may
+ * write it, which the caller has just checked under the directory's lock
+ * (`dir_recheck`). A name the directory does not have passes, since no one
+ * owns it. Returns 0, -EPERM, or the type's error.
  */
 static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
 {
     struct vfs_stat pst, est;
     void *node;
-    int rc = cred_access_ref(parent, CRED_W, 0);
+    int rc = vfs_getattr(parent->mnt, parent->node, &pst);
 
-    if (rc != 0) {
-        return rc;
-    }
-    rc = vfs_getattr(parent->mnt, parent->node, &pst);
     if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
     }
@@ -7826,8 +7855,7 @@ static int32_t open_new_in(struct name_walk *w, int *fd, int flags, uint32_t mod
  * The descriptor or a negative errno. Linux makes the file the same way, under
  * the directory's lock alone (`lookup_open`, fs/namei.c in 6.12).
  */
-static int32_t open_new_unlocked(int dirfd, const char *raw, int flags, uint32_t mode,
-                                 int *reserved)
+static int32_t open_new_unlocked(int dirfd, char *raw, int flags, uint32_t mode, int *reserved)
 {
     struct name_walk w;
     int fd = *reserved, tries;
@@ -18053,47 +18081,34 @@ static int32_t link_ref(struct vfs_ref *src, const char *newname, int newend,
 /**
  * Walk without the big lock to the file that `raw`, relative to `dirfd`,
  * names as itself, for a hard link to it: 0 with the file held and its mount
- * entered in `*src`, for `vfs_cached_release`, and in `w` what the walk and
- * the lookup of the name read, with nothing in it held; CALL_AGAIN as
- * `name_walk` answers it; or CALL_LOCKED for anything else, a name that is
- * not there among them. The name is looked up in its directory
- * (`dcache_lookup`), which finds one that the name cache does not have, such
- * as the new file that a program writes and then links into its place.
+ * entered in `*src`, for `vfs_cached_release`, and in `*up` what the walk
+ * read; CALL_AGAIN as `name_walk` answers it; or CALL_LOCKED for anything
+ * else, a name that is not there and a path that names a directory by its end
+ * among them.
  */
-static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src, struct name_walk *w)
+static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src,
+                           struct unlocked_path *up)
 {
-    struct vfs_mount *base;
-    int32_t rc = name_walk(dirfd, raw, 0, w);
+    int end = 0;
+    int32_t rc = walk_text_begin(dirfd, raw, &end, up);
 
-    if (rc != 0) {
-        return rc == CALL_AGAIN ? rc : CALL_LOCKED;
+    if (rc == 0) {
+        rc = end ? CALL_LOCKED : resolve_unlocked(NULL, up, VFS_WALK_NOFOLLOW, src, NULL);
     }
-    base = w->dir.mnt->bind_of ? w->dir.mnt->bind_of : w->dir.mnt;
-    if (w->end || vfs_leaf_mount(w->dir.mnt, w->dir.node, w->leaf)) {
-        rc = CALL_LOCKED;
-    } else if (!dcache_seen(&w->up.seen, w->dir.node, w->leaf) ||
-               dcache_lookup(base, w->dir.node, w->leaf, &src->node) != 0) {
-        rc = walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
-    }
-    if (rc != 0) {
-        name_walk_end(w);
-        return rc;
-    }
-    src->mnt = w->dir.mnt;
-    vfs_ref_put(&w->dir);
-    return 0;
+    return rc == 0 ? 0 : walk_seen_raced(&up->seen) ? CALL_AGAIN : CALL_LOCKED;
 }
 
-/** A hard link without the big lock: `rawold`, relative to `olddirfd`, by the
- * name `rawnew`, relative to `newdirfd`, neither followed. The answer, or
- * CALL_LOCKED with nothing changed, for the call under the lock, which gives
- * the refusals of the walks in their order. */
-static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, const char *rawnew)
+/** A hard link whose walks take no big lock: `rawold`, relative to `olddirfd`,
+ * by the name `rawnew`, relative to `newdirfd`, neither followed. The answer,
+ * or CALL_LOCKED with nothing changed, for the call that walks under the lock,
+ * which gives the refusals of the walks in their order. */
+static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, char *rawnew)
 {
     struct vfs_ref src;
-    struct name_walk from, to;
+    struct unlocked_path from;
+    struct name_walk to;
     int32_t rc = CALL_AGAIN;
-    int tries;
+    int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = link_source(olddirfd, rawold, &src, &from);
@@ -18102,9 +18117,11 @@ static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, con
         }
         rc = name_walk(newdirfd, rawnew, 0, &to);
         if (rc == 0) {
-            to.st.also = &from.up.seen;
+            to.st.also = &from.seen;
             walk_gate(WALK_GATE_HANDOFF);
+            big = name_big_take(&to);
             rc = link_in(&src, &to, NULL);
+            big_give(big);
             name_walk_end(&to);
         } else if (rc != CALL_AGAIN) {
             rc = CALL_LOCKED;
@@ -23195,16 +23212,15 @@ static int rename_slash(int oldend, int newend)
     return (oldend == PATH_END_SLASH ? SLASH_OLD : 0) | (newend == PATH_END_SLASH ? SLASH_NEW : 0);
 }
 
-/** A rename without the big lock of `rawold`, relative to `olddirfd`, to
- * `rawnew`, relative to `newdirfd`. The answer, or CALL_LOCKED with nothing
- * changed, for the call under the lock, which gives the refusals of the walks
- * in their order. */
-static int32_t rename_unlocked(int olddirfd, const char *rawold, int newdirfd, const char *rawnew,
-                               int flags)
+/** A rename, whose walks take no big lock, of `rawold`, relative to
+ * `olddirfd`, to `rawnew`, relative to `newdirfd`. The answer, or CALL_LOCKED
+ * with nothing changed, for the call that walks under the lock, which gives
+ * the refusals of the walks in their order. */
+static int32_t rename_unlocked(int olddirfd, char *rawold, int newdirfd, char *rawnew, int flags)
 {
     struct name_walk from, to;
     int32_t rc = CALL_AGAIN;
-    int tries;
+    int tries, big;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
         rc = name_walk(olddirfd, rawold, 0, &from);
@@ -23213,7 +23229,9 @@ static int32_t rename_unlocked(int olddirfd, const char *rawold, int newdirfd, c
             if (rc == 0) {
                 from.st.also = &to.up.seen;
                 walk_gate(WALK_GATE_HANDOFF);
+                big = name_big_take(&from);
                 rc = rename_in(&from, &to, flags, rename_slash(from.end, to.end), NULL);
+                big_give(big);
                 name_walk_end(&to);
                 name_walk_end(&from);
                 continue;
