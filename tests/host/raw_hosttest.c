@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/network/socket/address.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
- * host-deps: rach2/sys/network/net_hook.c
+ * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
  *
  * A datagram of the protocol a socket registered is queued, whole, with its
  * source, on the socket's own queue, and wakes the socket for data alone, so
@@ -50,9 +50,6 @@ struct ip_tx_context *ip_tx_here(void)
 
     return &here;
 }
-
-/* The card a datagram came by, 0 off the loopback backlog. */
-int ip_rx_ifindex;
 
 /** The interface a datagram came in on: the model's one card, index 1. */
 uint32_t socket_rx_ifindex(void)

@@ -25,7 +25,7 @@
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
- * host-deps: rach2/sys/network/net_hook.c
+ * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
  */
 
 extern int printf(const char *fmt, ...);
@@ -356,11 +356,15 @@ uint32_t krandom_u32(void)
 #include "compat/bkltimer_host.h"
 #include "compat/tcp_net.h"
 
-#include "../../rach2/sys/network/tcp/tcp.c"
+static unsigned loop_drains; /* the drains of the loopback after a timer's work */
 
-/* The counters /proc/net/snmp reports, which net_core.c defines. */
-struct net_mib net_mib;
-struct net_mib6 net_mib6;
+/** Count a drain: the test's segments reach no loopback. */
+static void count_drain(void)
+{
+    loop_drains++;
+}
+
+#include "../../rach2/sys/network/tcp/tcp.c"
 
 /* The ephemeral range, which net_core.c defines and a row moves. */
 uint32_t net_port_range = NET_PORT_RANGE_DEFAULT;
@@ -1769,7 +1773,7 @@ static void timer_rows(void)
 
     a->rto = TCP_RTO_MIN;
     drains = loop_drains;
-    bkl_host_net_drain = ip_loop_drain;
+    bkl_host_net_drain = count_drain;
     for (i = 0; i < (int)(4 * TCP_RTO_MIN); i++) {
         (void)tcp_send(&sa, bytes, 100);
         runs += passes_for(1);

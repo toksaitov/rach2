@@ -1,9 +1,12 @@
 /*
  * conntrack_hosttest.c: when the table of connections gives back the flows
  * that have ended: by its timer, which runs while there is a flow, and at
- * once, but not at every packet, when the table is full.
+ * once, but not at every packet, when the table is full; and what two packets
+ * that meet in it get.
  *
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/net_beside_none.c tests/host/compat/rcu_none.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/kirq_none.c
  * host-deps: rach2/sys/tick.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  */
@@ -123,26 +126,36 @@ int net_hook_register(struct net_hook_ops *ops)
 static char spaces[2];
 #define SPACE(n) ((const struct netns *)(const void *)&spaces[n])
 
+/** Make `t` the tuple of UDP flow `n`, from port `n` to 53. */
+static void flow_tuple(struct ct_tuple *t, unsigned n)
+{
+    k_memset(t, 0, sizeof(*t));
+    t->family = NET_HOOK_IPV4;
+    t->proto = IP_PROTO_UDP;
+    t->src[0] = 10;
+    t->dst[0] = 11;
+    t->sport = (uint16_t)n;
+    t->dport = 53;
+}
+
 /** Enter UDP flow `n` of namespace `space`, which ends at the tick `end`, or
  * return 0 when the table has no room. */
 static int enter(int space, unsigned n, uint64_t end)
 {
-    struct ct_tuple t, reply;
-    struct ct_flow *f;
+    struct ct_flow *f = kzalloc(sizeof(*f));
+    int added;
 
-    k_memset(&t, 0, sizeof(t));
-    t.family = NET_HOOK_IPV4;
-    t.proto = IP_PROTO_UDP;
-    t.src[0] = 10;
-    t.dst[0] = 11;
-    t.sport = (uint16_t)n;
-    t.dport = 53;
-    ct_tuple_reverse(&reply, &t);
-    f = ct_insert(SPACE(space), &t, &reply, 0);
-    if (f) {
-        f->expires = end;
+    flow_tuple(&f->dir[0].tuple, n);
+    ct_tuple_reverse(&f->dir[1].tuple, &f->dir[0].tuple);
+    f->ns = SPACE(space);
+    f->expires = (uint32_t)end;
+    spin_lock(&ct_lock);
+    added = ct_insert(f);
+    spin_unlock(&ct_lock);
+    if (!added) {
+        kfree(f);
     }
-    return f != NULL;
+    return added;
 }
 
 /** Run the timers for `ticks` ticks, and return how many ran. */
@@ -208,12 +221,65 @@ static void full(void)
     CHECK(count == 0 && domains == NULL, "nothing is left");
 }
 
+/** Packets on two processors classify one new connection before either has
+ * entered it. The second to enter it finds the flow of the first, and so does
+ * an answer; a translated one, whose binding the first has taken, gets none. */
+static void met(void)
+{
+    struct net_pkt pkt;
+    struct ct_path path;
+    struct ct_tuple there, back;
+    struct ct_key *key;
+
+    k_memset(&pkt, 0, sizeof(pkt));
+    k_memset(&path, 0, sizeof(path));
+    pkt.ns = SPACE(0);
+    flow_tuple(&there, 1);
+    ct_tuple_reverse(&back, &there);
+    key = ct_confirm_new(&pkt, &there, kernel_ticks);
+    CHECK(key && count == 1 && key == &key->flow->dir[0], "the first packet enters its flow");
+    CHECK(ct_confirm_new(&pkt, &there, kernel_ticks) == key && count == 1,
+          "the second, classified before that, finds it");
+    CHECK(key && ct_confirm_new(&pkt, &back, kernel_ticks) == &key->flow->dir[1] && count == 1,
+          "and an answer finds its other direction");
+    path.tuple = there;
+    path.nat = CT_NAT_SRC;
+    pkt.ct = &path;
+    CHECK(!ct_confirm_new(&pkt, &there, kernel_ticks) && count == 1 && translated == 0,
+          "a translated packet that chose what another took is refused");
+    ct_ns_gone(SPACE(0));
+    CHECK(count == 0 && domains == NULL, "and leaves nothing");
+}
+
+/** The search for a translated source port begins at a random one of the range,
+ * the last with this test's random number, and goes on from the range's first
+ * past a port that is taken. */
+static void port_chosen(void)
+{
+    struct ct_nat_range range = {NULL, 2000, 2009, 1};
+    struct net_pkt pkt;
+    struct ct_tuple t;
+
+    k_memset(&pkt, 0, sizeof(pkt));
+    pkt.ns = SPACE(0);
+    flow_tuple(&t, 1);
+    CHECK(ct_nat_port(pkt.ns, &t, 1, &range, kernel_ticks) == 0 && t.sport == 2009,
+          "the search begins at a random port");
+    (void)ct_confirm_new(&pkt, &t, kernel_ticks);
+    flow_tuple(&t, 1);
+    CHECK(ct_nat_port(pkt.ns, &t, 1, &range, kernel_ticks) == 0 && t.sport == 2000,
+          "and passes one that is taken");
+    ct_ns_gone(SPACE(0));
+}
+
 /** Run the rows. */
 int main(void)
 {
     ct_start();
     swept();
     full();
+    met();
+    port_chosen();
     printf("conntrack_hosttest: %s\n", failures ? "FAILED" : "PASS");
     return failures != 0;
 }

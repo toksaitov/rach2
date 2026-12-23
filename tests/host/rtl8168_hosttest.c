@@ -4,6 +4,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/net_beside_none.c
  *
  * The chip is not emulated by QEMU or anything else on the development host,
  * so this driver's first execution is on the laptop. This test is the only

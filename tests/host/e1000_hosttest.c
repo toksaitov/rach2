@@ -2,7 +2,7 @@
  * Test the e1000 driver, sys/network/driver/e1000.c, against a software model
  * of the chip.
  *
- * host-deps:
+ * host-deps: tests/host/compat/net_beside_none.c
  *
  * Unlike the RTL8168GU, this card is emulated, so a boot runs the driver and
  * proves the ordinary path. What a boot cannot reach is everything the card
