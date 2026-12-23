@@ -39,7 +39,12 @@ name holds the name of a second copy not yet on the disk, and once just
 after two mkdirs in the copy's table block. None of the eight may write a
 block of the copies between the marks the guest gives at the save's start
 and end, which this script counts (`judge_copies`), and each copy must hold
-its own bytes below its size at every cut.
+its own bytes below its size at every cut. The case `backups` syncs 24 files
+and saves each three times as an editor does that keeps a backup, renamed to a
+free name in another block of the directory and written anew, with an fsync in
+every other save: each synced save must be under its name from its fsync on,
+the file it follows under that name or the backup's, and no cut may leave two
+entries of one name in a directory, which no case may.
 The cases of ops.c run four processes, each drawing operations from the seed:
 files written, grown, overwritten in place, truncated and replaced, with a
 block behind each level of pointer blocks; renames in a directory and between
@@ -67,12 +72,12 @@ a free name, over another file, there and back, and by an editor's save, each
 for an old name the device has and for one it never had, with and without an
 fsync of the file and of the directory after; the case `renames-beside` does
 the same beside two processes that make and remove files in that block. Those
-three and `saves-copy` are cut at every write, with each write since the last
-flush lost in turn, and each volume a cut leaves that e2fsck -fn passes is
-then mounted, as the installed system mounts it, so that the kernel's check
-repairs it, and judged again. Each case has a shape of the machine and the
-volume (SHAPE): the guest's memory and processors, the disk's bus and queue,
-and the volume's features, size, groups and inodes.
+three, `saves-copy` and `backups` are cut at every write, with each write
+since the last flush lost in turn, and each volume a cut leaves that e2fsck
+-fn passes is then mounted, as the installed system mounts it, so that the
+kernel's check repairs it, and judged again. Each case has a shape of the
+machine and the volume (SHAPE): the guest's memory and processors, the disk's
+bus and queue, and the volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -248,6 +253,7 @@ CASES = {
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
     "saves": ("cut.saves=300", {}, True),
     "saves-copy": ("cut.copy=8", {"memory": 1024, "group": 1024}, "every"),
+    "backups": ("cut.backups=24", {"volume": "data", "mib": 16}, "every"),
     "ops": (OPS, {"volume": "data", "share": 4}, True),
     "ops-root": (OPS, {"queue": 4, "trap": 1}, True),
     "ops-pressure": (OPS + " cut.hog=40 cut.flusher",

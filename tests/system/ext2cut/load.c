@@ -4,11 +4,11 @@
  * small file each, made and removed, or many files each written behind a lock
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, put in
- * their places as Steam puts an update's, cut and made longer, or saved by a
- * rename over them, also beside a large copy that shares their inode table
- * block; or, with cut.load=ops,
- * the operations of ops.c by several processes, or its loads of truncates
- * beside new directories and of renames in one directory block; or, with
+ * their places as Steam puts an update's, cut and made longer, saved beside a
+ * backup of the name before, or saved by a rename over them, also beside a
+ * large copy that shares their inode table block; or, with cut.load=ops, the
+ * operations of ops.c by several processes, or its loads of truncates beside
+ * new directories and of renames in one directory block; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
  * its fill.
  */
@@ -50,6 +50,13 @@
  * long enough that a few hundred take several blocks of the directory. */
 #define SAVE_ROUNDS 3
 #define SAVE_NAME   VOLUME "/save/saved-by-rename.%03ld"
+
+/* The rounds of `backups`, which replay.py has too, and the name of its files,
+ * long enough that the backups of two dozen take a second block. */
+#define BACKUP_ROUNDS 3
+#define BACKUP_NAME                                                                             \
+    VOLUME "/back/saved-with-a-backup-beside-it-under-a-name-so-long-that-a-few-dozen-of-them-" \
+           "take-more-than-a-block-of-the-directory.%03ld"
 
 /* The load `copies`, which replay.py and check.py know too: the bytes a copy
  * grows by before each save, written a block at a time, each block its
@@ -816,6 +823,43 @@ static void saves(long n)
     say("ext2cut: saved\n");
 }
 
+/**
+ * Write `n` files and sync them, then save each BACKUP_ROUNDS times as an
+ * editor does that keeps a backup, or as a log is rotated: the file renamed
+ * to a free name beside it and a new one written to its name, with an fsync
+ * of the new file in every other save. The backups fill the directory's later
+ * blocks, so that the name goes from one block and comes back in another. The
+ * console names each file synced and each move of one before its rename,
+ * which waits for the host's answer.
+ */
+static void backups(long n)
+{
+    char path[200], old[208];
+    long i, g;
+
+    require(mkdir(VOLUME "/back", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), BACKUP_NAME, i);
+        put(path, 'b', 0, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), BACKUP_NAME, i);
+        note_synced(path);
+    }
+    for (g = 1; g <= BACKUP_ROUNDS; g++)
+        for (i = 0; i < n; i++) {
+            snprintf(path, sizeof(path), BACKUP_NAME, i);
+            snprintf(old, sizeof(old), "%s.%ld", path, g);
+            move(path, old);
+            require(rename(path, old) == 0, old);
+            put(path, 'b', g, i, (int)((i + g) % 2));
+            if ((i + g) % 2)
+                note_synced(path);
+        }
+    say("ext2cut: backed up\n");
+}
+
 /** Tell the host that `edge`, "begin" or "end", of save `k` of `kind` is
  * here, and wait for its answer: the log it read then holds every write the
  * disk answered before. */
@@ -1013,9 +1057,10 @@ static void large(void)
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
- * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
- * `copies` with that many saves beside the copy; else `n` directories a
- * round for `rounds` rounds, with `every` between synced files, `per`
+ * `cut.saves=` it is `saves` of that many files; with `cut.backups=` it is
+ * `backups` of that many; with `cut.copy=` it is `copies` with that many
+ * saves beside the copy; else `n` directories a round for `rounds` rounds,
+ * with `every` between synced files, `per`
  * directories to the directory above, removed from the last back when
  * `cut.back` is given, the files behind lock files in place of the
  * directories when `cut.locks` is, and the temporary files beside them when
@@ -1026,6 +1071,7 @@ static void file_load(long n, long rounds, long every, long per)
     long moved = opt("cut.moves=", 0) + opt("cut.places=", 0);
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
+    long backed = opt("cut.backups=", 0);
     long copied = opt("cut.copy=", 0);
     pid_t mix = -1;
     long r;
@@ -1050,9 +1096,11 @@ static void file_load(long n, long rounds, long every, long per)
     }
     if (saved > 0)
         saves(saved);
+    if (backed > 0)
+        backups(backed);
     if (copied > 0)
         copies(copied);
-    for (r = 0; moved == 0 && sized == 0 && saved == 0 && copied == 0 && r < rounds; r++) {
+    for (r = 0; moved + sized + saved + backed + copied == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
         else
