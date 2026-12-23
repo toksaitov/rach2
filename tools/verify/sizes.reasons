@@ -49,7 +49,6 @@ rach2/sys/arch/x86_64/ia32_fs.c:select_body params 8 the parameters are the argu
 
 rach2/sys/arch/x86_64/ia32_systab.c:ia32_syscall_init lines 454 a table, one entry per system call number
 
-rach2/sys/arch/x86_64/mmu.c:free_user_pages nesting 5 a walk over the four levels of the page tables, each page's case inside it
 
 rach2/sys/arch/x86_64/systab.c:arch_syscall_init lines 313 a table, one entry per system call number
 
