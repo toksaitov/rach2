@@ -129,7 +129,8 @@ struct input_mask {
  */
 struct evdev_client {
     struct evdev *dev;
-    struct evdev_client *next; /* the device's other opens */
+    struct evdev_client *next; /* the device's other opens, under its lock */
+    struct spinlock lock;      /* over the rest, Linux's `buffer_lock` */
     unsigned head;
     unsigned tail;
     unsigned packet;
@@ -159,6 +160,8 @@ struct evdev_slot {
 };
 
 struct evdev {
+    struct spinlock lock; /* over the rest, Linux's `event_lock` */
+    wait_queue_t wq;      /* its readers and pollers */
     int used;             /* reserved, registered, or held by opens of a device gone */
     int gone;             /* reserved or unregistered: no node; opens read -ENODEV */
     unsigned int flags;   /* EVDEV_SCAN, EVDEV_KEYBOARD */
@@ -198,7 +201,6 @@ struct evdev {
     int32_t stamp_nsec[CLKS];
     struct evdev_client *clients;
     struct evdev_client *grab; /* the open that holds EVIOCGRAB, or NULL */
-    wait_queue_t wq;           /* its readers and pollers */
 };
 
 /* The texts of a device that were given, `evdev.texts`. */
@@ -208,8 +210,21 @@ struct evdev {
 
 static struct evdev devices[EVDEV_MAX];
 
-/* Over the devices and their opens' queues. */
+/*
+ * The locks are Linux's: each device has one, which a report holds while it
+ * judges the event and queues it, and each open has one over its queue, so
+ * that two devices' reports, and a reader and the reports of a device it does
+ * not read, never wait for each other. `evdev_lock` is over which devices are
+ * used and over the counts below. They are taken in the order `evdev_lock`, a
+ * device's, an open's. A report takes no other lock on the way to its readers,
+ * and not the big lock; a device is set up, opened, closed and taken away under
+ * the big lock, and the thread or interrupt that reports for it is the one that
+ * takes it away, so that none reports for a device that is gone.
+ */
 static struct spinlock evdev_lock = SPINLOCK_INIT_NAMED("evdev_lock");
+
+/* Whether the devices' locks have been made. */
+static int locks_made;
 
 /* The registrations so far, which number each, and the registrations and
  * unregistrations, whose waiters `change_wq` holds; static storage starts
@@ -268,6 +283,11 @@ struct evdev *evdev_reserve(void)
     int i;
 
     flags = spin_lock_irqsave(&evdev_lock);
+    for (i = 0; i < EVDEV_MAX && !locks_made; i++) {
+        spin_lock_init(&devices[i].lock, "evdev->lock");
+        wait_queue_init(&devices[i].wq);
+    }
+    locks_made = 1;
     for (i = 0; i < EVDEV_MAX; i++) {
         if (!devices[i].used) {
             dev = &devices[i];
@@ -275,10 +295,11 @@ struct evdev *evdev_reserve(void)
         }
     }
     if (dev) {
-        k_memset(dev, 0, sizeof(*dev));
+        spin_lock(&dev->lock);
+        k_memset(&dev->used, 0, sizeof(*dev) - offsetof(struct evdev, used));
         dev->used = 1;
         dev->gone = 1;
-        wait_queue_init(&dev->wq);
+        spin_unlock(&dev->lock);
     }
     spin_unlock_irqrestore(&evdev_lock, flags);
     return dev;
@@ -295,6 +316,7 @@ struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint1
     }
     if (dev) {
         flags = spin_lock_irqsave(&evdev_lock);
+        spin_lock(&dev->lock);
         copy_text(dev->name, name, sizeof(dev->name));
         dev->texts = name ? dev->texts | TEXT_NAME : dev->texts & ~TEXT_NAME;
         dev->id[0] = bustype;
@@ -308,6 +330,7 @@ struct evdev *evdev_register_reserved(struct evdev *dev, const char *name, uint1
         dev->gen = ++registered_count;
         dev->gone = 0;
         change_count++;
+        spin_unlock(&dev->lock);
         spin_unlock_irqrestore(&evdev_lock, flags);
         wq_wake_all(&change_wq);
     }
@@ -325,11 +348,11 @@ void evdev_describe(struct evdev *dev, const char *phys, unsigned int flags)
     uint32_t irq;
 
     if (dev) {
-        irq = spin_lock_irqsave(&evdev_lock);
+        irq = spin_lock_irqsave(&dev->lock);
         copy_text(dev->phys, phys, sizeof(dev->phys));
         dev->texts = phys ? dev->texts | TEXT_PHYS : dev->texts & ~TEXT_PHYS;
         dev->flags = flags;
-        spin_unlock_irqrestore(&evdev_lock, irq);
+        spin_unlock_irqrestore(&dev->lock, irq);
     }
 }
 
@@ -338,19 +361,19 @@ void evdev_set_uniq(struct evdev *dev, const char *uniq)
     uint32_t irq;
 
     if (dev) {
-        irq = spin_lock_irqsave(&evdev_lock);
+        irq = spin_lock_irqsave(&dev->lock);
         copy_text(dev->uniq, uniq, sizeof(dev->uniq));
         dev->texts = uniq ? dev->texts | TEXT_UNIQ : dev->texts & ~TEXT_UNIQ;
-        spin_unlock_irqrestore(&evdev_lock, irq);
+        spin_unlock_irqrestore(&dev->lock, irq);
     }
 }
 
 void evdev_set_sysfs_parent(struct evdev *dev, int parent)
 {
-    uint32_t flags = spin_lock_irqsave(&evdev_lock);
+    uint32_t flags = spin_lock_irqsave(&dev->lock);
 
     dev->parent = parent;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
 }
 
 void evdev_set_version(struct evdev *dev, uint16_t version)
@@ -381,9 +404,9 @@ void evdev_set_keymap(struct evdev *dev, const struct evdev_keymap *km)
     uint32_t flags;
 
     if (dev) {
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&dev->lock);
         dev->keymap = *km;
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&dev->lock, flags);
     }
 }
 
@@ -502,14 +525,14 @@ int evdev_mt_report_slot_state(struct evdev *dev, int tool, int active)
     if (!dev || !dev->num_slots) {
         return 0;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     slot = &dev->slots[dev->slot];
     slot->frame = dev->frame;
     id = slot->abs[ABS_MT_TRACKING_ID - ABS_MT_FIRST];
     if (active && id < 0) {
         id = (int32_t)(dev->trkid++ & TRKID_MAX);
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (!active) {
         evdev_report(dev, EV_ABS, ABS_MT_TRACKING_ID, -1);
         return 0;
@@ -521,7 +544,7 @@ int evdev_mt_report_slot_state(struct evdev *dev, int tool, int active)
 
 int evdev_mt_get_slot_by_key(struct evdev *dev, int32_t key)
 {
-    uint32_t flags = spin_lock_irqsave(&evdev_lock);
+    uint32_t flags = spin_lock_irqsave(&dev->lock);
     int i, free_slot = -1;
 
     for (i = 0; i < dev->num_slots; i++) {
@@ -529,7 +552,7 @@ int evdev_mt_get_slot_by_key(struct evdev *dev, int32_t key)
 
         if (slot->abs[ABS_MT_TRACKING_ID - ABS_MT_FIRST] >= 0) {
             if (slot->key == key) {
-                spin_unlock_irqrestore(&evdev_lock, flags);
+                spin_unlock_irqrestore(&dev->lock, flags);
                 return i;
             }
         } else if (free_slot < 0 && slot->frame != dev->frame) {
@@ -539,7 +562,7 @@ int evdev_mt_get_slot_by_key(struct evdev *dev, int32_t key)
     if (free_slot >= 0) {
         dev->slots[free_slot].key = key;
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return free_slot;
 }
 
@@ -551,18 +574,18 @@ int evdev_mt_slot_active(struct evdev *dev, int slot)
     if (!dev || slot < 0 || slot >= dev->num_slots) {
         return 0;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     active = dev->slots[slot].abs[ABS_MT_TRACKING_ID - ABS_MT_FIRST] >= 0;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return active;
 }
 
 void evdev_mt_end_frame(struct evdev *dev)
 {
-    uint32_t flags = spin_lock_irqsave(&evdev_lock);
+    uint32_t flags = spin_lock_irqsave(&dev->lock);
 
     dev->frame++;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
 }
 
 void evdev_mt_report_finger_count(struct evdev *dev, int count)
@@ -587,7 +610,7 @@ void evdev_mt_report_pointer_emulation(struct evdev *dev, int use_count)
     if (!dev || !dev->num_slots) {
         return;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     has_pressure = bit_on(dev->abs, ABS_MT_PRESSURE);
     oldid = (int32_t)dev->trkid;
     for (i = 0; i < dev->num_slots; i++) {
@@ -613,7 +636,7 @@ void evdev_mt_report_pointer_emulation(struct evdev *dev, int use_count)
         x = oldest->abs[ABS_MT_POSITION_X - ABS_MT_FIRST];
         y = oldest->abs[ABS_MT_POSITION_Y - ABS_MT_FIRST];
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
 
     evdev_report(dev, EV_KEY, BTN_TOUCH, count > 0);
     if (use_count) {
@@ -640,7 +663,7 @@ void evdev_mt_drop_unused(struct evdev *dev)
         return;
     }
     k_memset(lift, 0, (dev->num_slots + 7) / 8);
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     for (i = 0; i < dev->num_slots; i++) {
         if (dev->slots[i].abs[ABS_MT_TRACKING_ID - ABS_MT_FIRST] >= 0 &&
             dev->slots[i].frame != dev->frame) {
@@ -648,7 +671,7 @@ void evdev_mt_drop_unused(struct evdev *dev)
         }
     }
     dev->frame++;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     for (i = 0; i < dev->num_slots; i++) {
         if (bit_on(lift, i)) {
             evdev_report(dev, EV_ABS, ABS_MT_SLOT, i);
@@ -739,7 +762,7 @@ int evdev_mt_assign_slots(struct evdev *dev, int *slots, const struct evdev_mt_p
         w = (int *)(dev->slots + dev->num_slots);
     }
     k_memset(active, 0, (dev->num_slots + 7) / 8);
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     for (i = 0; i < dev->num_slots; i++) {
         const int32_t *v = dev->slots[i].abs;
 
@@ -754,7 +777,7 @@ int evdev_mt_assign_slots(struct evdev *dev, int *slots, const struct evdev_mt_p
             w[nrc++] = dx * dx + dy * dy - mu;
         }
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
 
     find_reduced_matrix(w, num_pos, nrc / num_pos, nrc, mu);
     for (j = 0; j < num_pos; j++) {
@@ -794,9 +817,9 @@ int evdev_get_abs(struct evdev *dev, uint16_t code, struct input_absinfo *out)
     if (!dev || code >= ABS_CNT || !bit_on(dev->abs, code)) {
         return -EINVAL;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     *out = dev->absinfo[code];
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return 0;
 }
 
@@ -812,14 +835,15 @@ void evdev_set_output(struct evdev *dev, evdev_output_t fn, void *ctx)
     uint32_t flags;
 
     if (dev) {
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&dev->lock);
         dev->output = fn;
         dev->output_ctx = ctx;
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&dev->lock, flags);
     }
 }
 
-/** Release the record under the evdev lock and return its heap slots. */
+/** Release the record, with `evdev_lock` and its own lock held, and return its
+ * heap slots. */
 static struct evdev_slot *release_device(struct evdev *dev)
 {
     struct evdev_slot *slots = dev->slots;
@@ -839,6 +863,7 @@ void evdev_unregister(struct evdev *dev)
         return;
     }
     flags = spin_lock_irqsave(&evdev_lock);
+    spin_lock(&dev->lock);
     dev->gone = 1;
     dev->grab = NULL;
     dev->output = NULL;
@@ -847,6 +872,7 @@ void evdev_unregister(struct evdev *dev)
         slots = release_device(dev);
     }
     change_count++;
+    spin_unlock(&dev->lock);
     spin_unlock_irqrestore(&evdev_lock, flags);
     wq_wake_all(&dev->wq);
     wq_wake_all(&change_wq);
@@ -916,11 +942,11 @@ static int filtered(struct evdev_client *c, unsigned type, unsigned code)
 
 /**
  * Queue the event `type`, `code`, `value` of `dev` for the open `c`, with
- * the evdev lock held, stamped with the packet's time on the open's clock:
- * nothing for a revoked open, an event its masks leave out, or a SYN_REPORT
- * that would end an empty packet; on a full queue, keep a SYN_DROPPED and
- * the event alone. Returns 1 when the event ends a packet and the readers
- * are to be woken.
+ * the device's lock and the open's held, stamped with the packet's time on
+ * the open's clock: nothing for a revoked open, an event its masks leave out,
+ * or a SYN_REPORT that would end an empty packet; on a full queue, keep a
+ * SYN_DROPPED and the event alone. Returns 1 when the event ends a packet and
+ * the readers are to be woken.
  */
 static int pass_event(struct evdev_client *c, const struct evdev *dev, uint16_t type, uint16_t code,
                       int32_t value)
@@ -1032,7 +1058,7 @@ static unsigned int msc_bits(const struct evdev *dev)
 }
 
 /**
- * The input core's filter, with the evdev lock held: whether the event
+ * The input core's filter, with the device's lock held: whether the event
  * `type`, `code`, `*value` of `dev` goes to its opens, DROP, PASS or
  * PASS_SLOT, as Linux's `input_get_disposition` decides, keeping the keys
  * down, each absolute axis's value and each slot's. An absolute value is
@@ -1077,7 +1103,7 @@ static int accept_event(struct evdev *dev, uint16_t type, uint16_t code, int32_t
  * its keyboard handler to a device: one that can report a key below
  * BTN_MISC or a Braille key, such as a power button, a hotkey device or a
  * keypad. A keyboard's keys go to the console through input.c, and no
- * device here has EV_SND, Linux's other match. With the evdev lock held.
+ * device here has EV_SND, Linux's other match. With the device's lock held.
  */
 static int console_match(const struct evdev *dev)
 {
@@ -1100,18 +1126,19 @@ static int console_match(const struct evdev *dev)
 }
 
 /** Queue the event `type`, `code`, `value` for the opens of `dev`, or for
- * the open that holds the grab, with the evdev lock held. Returns whether
+ * the open that holds the grab, with the device's lock held. Returns whether
  * the readers are to be woken. */
 static int pass_all(struct evdev *dev, uint16_t type, uint16_t code, int32_t value)
 {
     struct evdev_client *c;
     int wake = 0;
 
-    if (dev->grab) {
-        return pass_event(dev->grab, dev, type, code, value);
-    }
     for (c = dev->clients; c; c = c->next) {
-        wake |= pass_event(c, dev, type, code, value);
+        if (!dev->grab || dev->grab == c) {
+            spin_lock(&c->lock);
+            wake |= pass_event(c, dev, type, code, value);
+            spin_unlock(&c->lock);
+        }
     }
     return wake;
 }
@@ -1120,7 +1147,9 @@ static int pass_all(struct evdev *dev, uint16_t type, uint16_t code, int32_t val
  * `evdev_report`, which also says whether the event passed the filters and
  * went out, 1, or was dropped, 0, and in `*grabbed` whether an open held the
  * grab when it went out. A SYN_REPORT that ends a packet of no events is
- * dropped, for the handler as for the opens.
+ * dropped, for the handler as for the opens. A key the console takes is left
+ * for it under the device's lock, so that a press and its release reach it in
+ * the order they passed the filters, and is given to it after.
  */
 static int report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value, int *grabbed)
 {
@@ -1139,13 +1168,13 @@ static int report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value
         return 0;
     }
     read_clocks(sec, nsec);
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     how = dev->gone ? DROP : accept_event(dev, type, code, &value);
     if (type == EV_SYN && code == SYN_REPORT && !dev->stamped) {
         how = DROP; /* an empty packet, which Linux passes to no handler */
     }
     if (how == DROP) {
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&dev->lock, flags);
         return 0;
     }
     if (!dev->stamped) {
@@ -1166,7 +1195,10 @@ static int report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value
     *grabbed = dev->grab != NULL;
     handler = dev->grab ? NULL : dev->handler;
     console = type == EV_KEY && !dev->grab && console_match(dev);
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    if (console) {
+        input_console_key(code, value);
+    }
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (wake) {
         wq_wake(&dev->wq, WQ_DATA);
     }
@@ -1177,7 +1209,7 @@ static int report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value
         handler(dev, type, code, value);
     }
     if (console) {
-        input_console_key(dev, code, value);
+        input_console_serve();
     }
     return 1;
 }
@@ -1197,9 +1229,9 @@ int evdev_grabbed(struct evdev *dev)
     if (!dev) {
         return 0;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     grabbed = dev->grab != NULL;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return grabbed;
 }
 
@@ -1211,9 +1243,9 @@ int evdev_key_down(struct evdev *dev, uint16_t code)
     if (!dev || code > KEY_MAX) {
         return 0;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     down = bit_on(dev->down, code);
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return down;
 }
 
@@ -1237,13 +1269,13 @@ static void report_changes(struct evdev *dev, uint16_t type, int *old, const int
     uint32_t flags;
     int i, any = 0;
 
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     for (i = 0; i < n; i++) {
         changed[i] = old[i] != now[i];
         any |= changed[i];
         old[i] = now[i];
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     for (i = 0; i < n; i++) {
         if (changed[i]) {
             evdev_report(dev, type, (uint16_t)i, now[i]);
@@ -1268,7 +1300,7 @@ void evdev_report_leds(struct evdev *dev, unsigned int mask)
         now[i] = (int)(mask >> i) & 1;
     }
     report_changes(dev, EV_LED, old, now, 3);
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     changed = (dev->leds ^ mask) & 7u;
     dev->leds = (dev->leds & ~7u) | (mask & 7u);
     for (i = 0; i < 3; i++) {
@@ -1276,7 +1308,7 @@ void evdev_report_leds(struct evdev *dev, unsigned int mask)
             dev->output(dev->output_ctx, EV_LED, (uint16_t)i, (int32_t)((mask >> i) & 1u));
         }
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
 }
 
 unsigned int evdev_leds_lit(struct evdev *dev)
@@ -1287,9 +1319,9 @@ unsigned int evdev_leds_lit(struct evdev *dev)
     if (!dev) {
         return 0;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     lit = dev->leds;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return lit;
 }
 
@@ -1388,11 +1420,12 @@ int32_t evdev_open(fd_entry_t *e, int n)
         kfree(c);
         return -ENOMEM;
     }
+    spin_lock_init(&c->lock, "evdev_client->lock");
     c->qmask = size - 1;
     c->clock = CLK_REAL;
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     if (dev->gone || !dev->used) {
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&dev->lock, flags);
         kfree(c->queue);
         kfree(c);
         return -ENODEV;
@@ -1400,7 +1433,7 @@ int32_t evdev_open(fd_entry_t *e, int n)
     c->dev = dev;
     c->next = dev->clients;
     dev->clients = c;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     e->priv = c;
     return 0;
 }
@@ -1461,16 +1494,16 @@ int32_t evdev_read(fd_entry_t *e, char __user *buf, uint32_t count)
         uint32_t flags;
         int n = 0;
 
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&c->lock);
         if (dead(c)) {
-            spin_unlock_irqrestore(&evdev_lock, flags);
+            spin_unlock_irqrestore(&c->lock, flags);
             return done ? (int32_t)done : -ENODEV;
         }
         while (n < 8 && c->tail != c->packet && done + (n + 1) * size <= count) {
             ev[n++] = c->queue[c->tail];
             c->tail = (c->tail + 1) & c->qmask;
         }
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&c->lock, flags);
         if (n > 0) {
             if (copy_to_user(buf + done, records(ev, ev32, n, size), n * size) != 0) {
                 return -EFAULT;
@@ -1504,7 +1537,7 @@ short evdev_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 /**
  * Copy the text `which`, TEXT_*, of `dev` to the user's `arg`, its
  * terminator among it, cut to `len` bytes as Linux cuts it, without a
- * terminator. The text is copied out of the device under the evdev lock
+ * terminator. The text is copied out of the device under its lock
  * first, so that an unplug during the user copy cannot change it. Returns
  * the bytes copied, -ENOENT for a text never given, -ENODEV for a device
  * gone, or -EFAULT.
@@ -1515,7 +1548,7 @@ static int32_t string_out(struct evdev *dev, unsigned int which, uintptr_t arg, 
     uint32_t n, flags;
     int32_t rc = 0;
 
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     if (dev->gone) {
         rc = -ENODEV;
     } else if (!(dev->texts & which)) {
@@ -1527,7 +1560,7 @@ static int32_t string_out(struct evdev *dev, unsigned int which, uintptr_t arg, 
                                        : dev->uniq,
                   sizeof(s));
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (rc < 0) {
         return rc;
     }
@@ -1583,7 +1616,7 @@ static int32_t grab(struct evdev_client *c, uintptr_t on)
     int32_t rc = 0;
     uint32_t flags;
 
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     if (on) {
         if (dev->grab) {
             rc = -EBUSY;
@@ -1595,7 +1628,7 @@ static int32_t grab(struct evdev_client *c, uintptr_t on)
     } else {
         dev->grab = NULL;
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return rc;
 }
 
@@ -1608,18 +1641,21 @@ static int32_t grab(struct evdev_client *c, uintptr_t on)
  */
 static int32_t revoke(struct evdev_client *c, uintptr_t arg)
 {
+    struct evdev *dev = c->dev;
     uint32_t flags;
 
     if (arg) {
         return -EINVAL;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
+    spin_lock(&c->lock);
     c->revoked = 1;
-    if (c->dev->grab == c) {
-        c->dev->grab = NULL;
+    spin_unlock(&c->lock);
+    if (dev->grab == c) {
+        dev->grab = NULL;
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
-    wq_wake_all(&c->dev->wq);
+    spin_unlock_irqrestore(&dev->lock, flags);
+    wq_wake_all(&dev->wq);
     return 0;
 }
 
@@ -1656,7 +1692,7 @@ static int32_t set_clock(struct evdev_client *c, uintptr_t arg)
         return -EINVAL;
     }
     read_clocks(sec, nsec);
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&c->lock);
     if (c->clock != clk) {
         c->clock = clk;
         if (c->head != c->tail) {
@@ -1670,7 +1706,7 @@ static int32_t set_clock(struct evdev_client *c, uintptr_t arg)
             c->head = (c->head + 1) & c->qmask;
         }
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&c->lock, flags);
     return 0;
 }
 
@@ -1700,13 +1736,13 @@ static int32_t get_mask(struct evdev_client *c, uintptr_t arg)
         if (size > m.codes_size) {
             size = m.codes_size;
         }
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&c->lock);
         if (c->masked & (1u << m.type)) {
             k_memcpy(bits, mask, size);
         } else {
             k_memset(bits, 0xFF, size);
         }
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&c->lock, flags);
         if (size > 0 && copy_to_user(codes, bits, size) != 0) {
             return -EFAULT;
         }
@@ -1744,10 +1780,10 @@ static int32_t set_mask(struct evdev_client *c, uintptr_t arg)
     if (size > 0 && copy_from_user(bits, (const void __user *)(uintptr_t)m.codes_ptr, size) != 0) {
         return -EFAULT;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&c->lock);
     k_memcpy(mask, bits, BITS_BYTES(count));
     c->masked |= 1u << m.type;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&c->lock, flags);
     return 0;
 }
 
@@ -1757,7 +1793,7 @@ static int32_t set_mask(struct evdev_client *c, uintptr_t arg)
  * and absolute axes, of its MSC codes and of a keyboard's LEDs, and none of
  * the other types. Returns the bytes of the type's bits, each of its own
  * length, or -1 for a type Linux's evdev does not answer, EV_REP among them,
- * whose times EVIOCGREP gives. The caller holds the evdev lock.
+ * whose times EVIOCGREP gives. The caller holds the device's lock.
  */
 static int type_bytes(const struct evdev *dev, uint32_t type, uint8_t *out)
 {
@@ -1830,7 +1866,7 @@ static void led_written(struct evdev *dev, uint16_t code, int32_t value)
     uint32_t flags;
     int changed, grabbed;
 
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     changed = (dev->ledbits & bit) && ((dev->leds & bit) != 0) != (value != 0);
     if (changed) {
         dev->leds ^= bit;
@@ -1838,7 +1874,7 @@ static void led_written(struct evdev *dev, uint16_t code, int32_t value)
             dev->output(dev->output_ctx, EV_LED, code, value != 0);
         }
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (changed) {
         report(dev, EV_LED, code, value != 0, &grabbed);
     }
@@ -1865,11 +1901,11 @@ static void inject(struct evdev *dev, uint16_t type, uint16_t code, int32_t valu
     uint32_t flags;
     int keyboard, pointer, grabbed;
 
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     type_bytes(dev, 0, types);
     keyboard = (dev->flags & EVDEV_KEYBOARD) != 0;
     pointer = !keyboard && !dev->handler && bit_on(dev->rel, REL_X);
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (type >= EV_CNT || !bit_on(types, type)) {
         return;
     }
@@ -1932,18 +1968,18 @@ int32_t evdev_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 
 /** EVIOCGBIT(type): the bits `type_bytes` gives, cut to `len`; -EINVAL for
  * a type it does not answer. */
-static int32_t type_bits(const struct evdev *dev, uint32_t type, uintptr_t arg, uint32_t len)
+static int32_t type_bits(struct evdev *dev, uint32_t type, uintptr_t arg, uint32_t len)
 {
     uint8_t bits[EVDEV_KEY_BYTES];
-    uint32_t flags = spin_lock_irqsave(&evdev_lock);
+    uint32_t flags = spin_lock_irqsave(&dev->lock);
     int n = type_bytes(dev, type, bits);
 
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return n < 0 ? -EINVAL : bits_out(arg, len, bits, (uint32_t)n);
 }
 
 /** Store the bits of `type` of `dev` in `out`, of `cap` bytes, as
- * `type_bytes` gives them; the evdev lock is held. */
+ * `type_bytes` gives them; the device's lock is held. */
 static void type_copy(const struct evdev *dev, uint32_t type, uint8_t *out, uint32_t cap)
 {
     uint8_t bits[EVDEV_KEY_BYTES];
@@ -1963,7 +1999,10 @@ int evdev_snapshot(int n, struct evdev_desc *out)
         return 0;
     }
     dev = &devices[n];
-    flags = spin_lock_irqsave(&evdev_lock);
+    if (!evdev_present(n)) {
+        return 0; /* its lock may not have been made */
+    }
+    flags = spin_lock_irqsave(&dev->lock);
     present = dev->used && !dev->gone;
     if (present) {
         out->gen = dev->gen;
@@ -1985,7 +2024,7 @@ int evdev_snapshot(int n, struct evdev_desc *out)
         k_memset(out->prop, 0, sizeof(out->prop));
         k_memcpy(out->prop, dev->props, sizeof(dev->props));
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return present;
 }
 
@@ -2004,7 +2043,7 @@ struct wait_queue *evdev_change_queue(void)
 }
 
 /**
- * Take the records of `type` out of the queue of `c`, with the evdev lock
+ * Take the records of `type` out of the queue of `c`, with the open's lock
  * held, as Linux's `__evdev_flush_queue` does when a client reads the state
  * of that type: the rest close up, a packet left empty loses its
  * SYN_REPORT, and the packet still coming stays unread.
@@ -2062,11 +2101,11 @@ static int32_t mt_slots(struct evdev *dev, uintptr_t arg, uint32_t len)
         if (batch > (int)(sizeof(values) / sizeof(values[0]))) {
             batch = (int)(sizeof(values) / sizeof(values[0]));
         }
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&dev->lock);
         for (i = 0; i < batch; i++) {
             values[i] = dev->slots[first + i].abs[code - ABS_MT_FIRST];
         }
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&dev->lock, flags);
         if (copy_to_user((int32_t __user *)arg + 1 + first, values,
                          (uint32_t)batch * sizeof(*values)) != 0) {
             return -EFAULT;
@@ -2100,9 +2139,9 @@ static int32_t read_ioctl(struct evdev_client *c, uint32_t nr, uintptr_t arg, ui
         if (!dev->has_abs) {
             return -EINVAL;
         }
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&dev->lock);
         a = dev->absinfo[nr - NR_GABS];
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&dev->lock, flags);
         if (len > sizeof(a)) {
             len = sizeof(a);
         }
@@ -2120,18 +2159,22 @@ static int32_t read_ioctl(struct evdev_client *c, uint32_t nr, uintptr_t arg, ui
     case NR_GMTSLOTS:
         return mt_slots(dev, arg, len);
     case NR_GKEY:
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&dev->lock);
+        spin_lock(&c->lock);
         k_memcpy(down, dev->down, sizeof(down));
+        spin_unlock(&dev->lock);
         flush_type(c, EV_KEY);
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&c->lock, flags);
         return bits_out(arg, len, down, EVDEV_KEY_BYTES);
     case NR_GLED:
         k_memset(leds, 0, sizeof(leds));
-        flags = spin_lock_irqsave(&evdev_lock);
+        flags = spin_lock_irqsave(&dev->lock);
+        spin_lock(&c->lock);
         leds[0] = (uint8_t)dev->leds;
         leds[1] = (uint8_t)(dev->leds >> 8);
+        spin_unlock(&dev->lock);
         flush_type(c, EV_LED);
-        spin_unlock_irqrestore(&evdev_lock, flags);
+        spin_unlock_irqrestore(&c->lock, flags);
         return bits_out(arg, len, leds, BITS_BYTES(LED_CNT));
     case NR_GSND:
         return bits_out(arg, len, NULL, BITS_BYTES(SND_CNT));
@@ -2170,9 +2213,9 @@ static int32_t set_abs(struct evdev *dev, uint32_t axis, uintptr_t arg, uint32_t
     if (axis == ABS_MT_SLOT) {
         return -EINVAL;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     dev->absinfo[axis] = a;
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     return 0;
 }
 
@@ -2265,7 +2308,7 @@ static int32_t keymap_in(uintptr_t arg, int v2, struct keymap_v2 *u, struct evde
  * never, and the old one stops being one unless another entry has it, a
  * press of it held released first: a keyboard's through input.c, so that
  * its held keys, modifiers, repeat and the console see the release, another
- * device's straight to its readers. The evdev lock is not held.
+ * device's straight to its readers. The device's lock is not held.
  */
 static int32_t keymap_set(struct evdev *dev, const struct evdev_keymap_entry *ke)
 {
@@ -2277,7 +2320,7 @@ static int32_t keymap_set(struct evdev *dev, const struct evdev_keymap_entry *ke
     if (ke->keycode > KEY_MAX) {
         return -EINVAL;
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     rc = dev->gone          ? -ENODEV
          : !dev->keymap.set ? -EINVAL
                             : dev->keymap.set(dev->keymap.ctx, ke, &old);
@@ -2286,21 +2329,21 @@ static int32_t keymap_set(struct evdev *dev, const struct evdev_keymap_entry *ke
         release =
             old != ke->keycode && !dev->keymap.maps(dev->keymap.ctx, old) && bit_on(dev->down, old);
     }
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (release && !((dev->flags & EVDEV_KEYBOARD) && input_keyboard_release(dev, old))) {
         evdev_report(dev, EV_KEY, old, 0);
         evdev_report(dev, EV_SYN, SYN_REPORT, 0);
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     if (rc == 0 && old != ke->keycode && !dev->gone && !dev->keymap.maps(dev->keymap.ctx, old)) {
         dev->keys[old >> 3] &= (uint8_t)~(1u << (old & 7));
     }
     dev->keys[0] &= (uint8_t)~1u; /* KEY_RESERVED */
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (rc == 0 && old != ke->keycode) {
+        flags = spin_lock_irqsave(&evdev_lock);
         change_count++;
-    }
-    spin_unlock_irqrestore(&evdev_lock, flags);
-    if (rc == 0 && old != ke->keycode) {
+        spin_unlock_irqrestore(&evdev_lock, flags);
         wq_wake_all(&change_wq);
     }
     return rc;
@@ -2330,9 +2373,9 @@ static int32_t keycode_ioctl(struct evdev *dev, uint32_t request, uintptr_t arg)
     if (IOC_DIR(request) == IOC_WRITE) {
         return keymap_set(dev, &ke);
     }
-    flags = spin_lock_irqsave(&evdev_lock);
+    flags = spin_lock_irqsave(&dev->lock);
     rc = dev->gone ? -ENODEV : !dev->keymap.get ? -EINVAL : dev->keymap.get(dev->keymap.ctx, &ke);
-    spin_unlock_irqrestore(&evdev_lock, flags);
+    spin_unlock_irqrestore(&dev->lock, flags);
     if (rc != 0) {
         return rc;
     }
@@ -2445,6 +2488,7 @@ void evdev_close(fd_entry_t *e)
     }
     dev = c->dev;
     flags = spin_lock_irqsave(&evdev_lock);
+    spin_lock(&dev->lock);
     for (p = &dev->clients; *p; p = &(*p)->next) {
         if (*p == c) {
             *p = c->next;
@@ -2457,6 +2501,7 @@ void evdev_close(fd_entry_t *e)
     if (dev->gone && !dev->clients) {
         slots = release_device(dev);
     }
+    spin_unlock(&dev->lock);
     spin_unlock_irqrestore(&evdev_lock, flags);
     e->priv = NULL;
     kfree(slots);

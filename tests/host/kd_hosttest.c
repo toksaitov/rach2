@@ -129,6 +129,18 @@ int strncpy_from_user(char *dst, const char __user *src, uint32_t n)
     return -ENAMETOOLONG;
 }
 
+void spin_lock(struct spinlock *lock)
+{
+    (void)lock;
+    locks_held++;
+}
+
+void spin_unlock(struct spinlock *lock)
+{
+    (void)lock;
+    locks_held--;
+}
+
 uint32_t spin_lock_irqsave(struct spinlock *lock)
 {
     (void)lock;
@@ -203,12 +215,15 @@ int input_keyboard_release(struct evdev *dev, unsigned int keycode)
 }
 
 /** No device of a row has keys the console takes. */
-void input_console_key(const void *device, unsigned int keycode, int value)
+void input_console_key(unsigned int keycode, int value)
 {
-    (void)device;
     (void)keycode;
     (void)value;
 }
+
+/** No key waits for the console. */
+void input_console_serve(void)
+{}
 
 /** No row writes to an event device. */
 void input_written(uint16_t type, uint16_t code, int32_t value)
@@ -224,6 +239,14 @@ void mouse_written(uint16_t type, uint16_t code, int32_t value)
     (void)type;
     (void)code;
     (void)value;
+}
+
+/* The mode at the last flush of the keys that wait for the console. */
+static int flushed_in = -1;
+
+void input_console_flush(void)
+{
+    flushed_in = kd_mode;
 }
 
 void input_cancel_repeat(void)
@@ -699,14 +722,14 @@ static void raw_modes(void)
     mode(K_MEDIUMRAW);
     CHECK(!kd_translates(), "K_MEDIUMRAW does not translate");
     ninput = 0;
-    kd_key_event(&caller, 30, KD_KEY_PRESS);
-    kd_key_event(&caller, 30, KD_KEY_REPEAT);
-    kd_key_event(&caller, 30, KD_KEY_RELEASE);
+    kd_key_event(30, KD_KEY_PRESS);
+    kd_key_event(30, KD_KEY_REPEAT);
+    kd_key_event(30, KD_KEY_RELEASE);
     CHECK(ninput == 3 && input[0] == 30 && input[1] == 30 && input[2] == (30 | 0x80),
           "a code below 128 is one byte, a repeat a press");
     ninput = 0;
-    kd_key_event(&caller, 0x1D0, KD_KEY_PRESS);
-    kd_key_event(&caller, 0x1D0, KD_KEY_RELEASE);
+    kd_key_event(0x1D0, KD_KEY_PRESS);
+    kd_key_event(0x1D0, KD_KEY_RELEASE);
     CHECK(ninput == 6 && !differ(input, tall, 6), "a higher code is three bytes");
     ninput = 0;
     kd_raw_code(0x1E);
@@ -716,30 +739,41 @@ static void raw_modes(void)
     ninput = 0;
     kd_raw_code(0xE0);
     kd_raw_code(0x48);
-    kd_key_event(&caller, 103, KD_KEY_PRESS);
+    kd_key_event(103, KD_KEY_PRESS);
     CHECK(ninput == 2 && input[0] == 0xE0 && input[1] == 0x48, "K_RAW sends the set-1 bytes alone");
     mode(K_OFF);
     CHECK(!kd_translates(), "K_OFF does not translate");
     ninput = 0;
     kd_raw_code(0x1E);
-    kd_key_event(&caller, 30, KD_KEY_PRESS);
+    kd_key_event(30, KD_KEY_PRESS);
     CHECK(ninput == 0, "K_OFF sends nothing");
+    kd_key_event(30, KD_KEY_RELEASE);
+    CHECK(kd_key_off(42, KD_KEY_PRESS) && kd_holders[42] == 1 && ninput == 0,
+          "in K_OFF a key is counted without the big lock");
+    flushed_in = -1;
     mode(K_XLATE);
+    CHECK(flushed_in == K_OFF, "a change of the mode has the waiting keys taken in the old one");
     CHECK(kd_translates(), "K_XLATE translates");
+    CHECK(!kd_key_off(42, KD_KEY_RELEASE) && kd_holders[42] == 1,
+          "in any other mode the key is left for the console");
+    kd_key_event(30, KD_KEY_PRESS);
+    CHECK(ninput == 1 && input[0] == 'A', "a Shift counted in K_OFF is held in K_XLATE");
+    kd_key_event(30, KD_KEY_RELEASE);
+    kd_key_event(42, KD_KEY_RELEASE);
     mode(K_UNICODE);
     CHECK(kd_translates(), "K_UNICODE translates");
     ninput = 0;
     kd_raw_code(0x1E);
-    kd_key_event(&caller, 30, KD_KEY_PRESS);
-    kd_key_event(&caller, 30, KD_KEY_RELEASE);
+    kd_key_event(30, KD_KEY_PRESS);
+    kd_key_event(30, KD_KEY_RELEASE);
     CHECK(ninput == 1 && input[0] == 'a', "a translating mode takes no raw byte, and translates");
 }
 
 /** Press and release the key `code`. */
 static void tap(unsigned int code)
 {
-    kd_key_event(&caller, code, KD_KEY_PRESS);
-    kd_key_event(&caller, code, KD_KEY_RELEASE);
+    kd_key_event(code, KD_KEY_PRESS);
+    kd_key_event(code, KD_KEY_RELEASE);
 }
 
 /** Whether the terminal took exactly the `n` bytes of `s`, and forget them. */
@@ -761,9 +795,9 @@ static void holding(void)
     unsigned char b = 0;
 
     led_sets = 0;
-    kd_key_event(&caller, 70, KD_KEY_PRESS);
-    kd_key_event(&caller, 70, KD_KEY_REPEAT);
-    kd_key_event(&caller, 70, KD_KEY_RELEASE);
+    kd_key_event(70, KD_KEY_PRESS);
+    kd_key_event(70, KD_KEY_REPEAT);
+    kd_key_event(70, KD_KEY_RELEASE);
     CHECK(holds == 1 && ninput == 0 && led_sets == 0,
           "Scroll Lock is Hold, once a press, and lights nothing itself");
     kd_scroll_lock(1);
@@ -791,21 +825,21 @@ static void translating(void)
     be(AS_ROOT);
     tap(30);
     CHECK(typed("a", 1), "A types a");
-    kd_key_event(&caller, 30, KD_KEY_PRESS);
-    kd_key_event(&caller, 30, KD_KEY_REPEAT);
-    kd_key_event(&caller, 30, KD_KEY_RELEASE);
+    kd_key_event(30, KD_KEY_PRESS);
+    kd_key_event(30, KD_KEY_REPEAT);
+    kd_key_event(30, KD_KEY_RELEASE);
     CHECK(typed("aa", 2), "a repeat types the key again");
     tap(28);
     CHECK(typed("\r", 1), "Enter sends CR");
     tap(14);
     CHECK(typed("\177", 1), "Backspace sends DEL");
-    kd_key_event(&caller, 42, KD_KEY_PRESS);
+    kd_key_event(42, KD_KEY_PRESS);
     tap(30);
-    kd_key_event(&caller, 42, KD_KEY_RELEASE);
+    kd_key_event(42, KD_KEY_RELEASE);
     CHECK(typed("A", 1), "Shift with A types A");
-    kd_key_event(&caller, 29, KD_KEY_PRESS);
+    kd_key_event(29, KD_KEY_PRESS);
     tap(46);
-    kd_key_event(&caller, 29, KD_KEY_RELEASE);
+    kd_key_event(29, KD_KEY_RELEASE);
     CHECK(typed("\003", 1) && interrupts == 0, "Ctrl+C in a session is ETX for the terminal");
     tap(103);
     CHECK(typed("\033[A", 3), "Up in the normal cursor mode");
@@ -829,10 +863,10 @@ static void translating(void)
     CHECK(kd_ioctl(KDSETLED, 0xFF) == 0, "the LEDs follow the flags again");
     holding();
 
-    kd_key_event(&caller, 42, KD_KEY_PRESS);
+    kd_key_event(42, KD_KEY_PRESS);
     tap(104);
     tap(109);
-    kd_key_event(&caller, 42, KD_KEY_RELEASE);
+    kd_key_event(42, KD_KEY_RELEASE);
     CHECK(ninput == 0 && scrolls_up == 1 && scrolls_down == 1,
           "Shift with Page Up and Page Down scrolls the screen and sends nothing");
     tap(104);
@@ -853,13 +887,13 @@ static void translating(void)
     CHECK(typed("\303\251", 2), "which K_UNICODE sends in UTF-8");
     CHECK(set_entry(0, 30, was) == 0 && get_entry(0, 30) == was, "A's entry is put back");
 
-    kd_key_event(&caller, 56, KD_KEY_PRESS);
+    kd_key_event(56, KD_KEY_PRESS);
     tap(30);
     CHECK(typed("\033a", 2), "Alt puts ESC before a character");
     CHECK(kd_ioctl(KDSKBMETA, K_METABIT) == 0, "root sets K_METABIT");
     tap(30);
     CHECK(typed("\341", 1), "K_METABIT sets the character's top bit");
-    kd_key_event(&caller, 56, KD_KEY_RELEASE);
+    kd_key_event(56, KD_KEY_RELEASE);
     CHECK(kd_ioctl(KDSKBMETA, K_ESCPREFIX) == 0, "root puts ESC back");
 
     console_tty.sid = 0;
@@ -877,11 +911,11 @@ static void translating(void)
           "the debug shell takes text, DEL as Backspace and CR, and no sequence");
     tap(104);
     CHECK(scrolls_up == 1 && nshell == 3, "Page Up scrolls the debug shell's screen");
-    kd_key_event(&caller, 97, KD_KEY_PRESS);
+    kd_key_event(97, KD_KEY_PRESS);
     tap(46);
     shell_on = 0;
     tap(46);
-    kd_key_event(&caller, 97, KD_KEY_RELEASE);
+    kd_key_event(97, KD_KEY_RELEASE);
     CHECK(interrupts == 2 && nshell == 3, "Ctrl+C is the debug shell's interrupt, reading or not");
     tap(30);
     CHECK(ninput == 0 && nshell == 3, "a key nobody reads is dropped");
@@ -941,8 +975,8 @@ static void hold(void)
     flushes = repeat_cancels = ninput = 0;
     kd_hold();
     CHECK(kd_translates(), "a hold leaves COM1's input open");
-    kd_key_event(&caller, 30, KD_KEY_PRESS);
-    kd_key_event(&caller, 30, KD_KEY_RELEASE);
+    kd_key_event(30, KD_KEY_PRESS);
+    kd_key_event(30, KD_KEY_RELEASE);
     CHECK(ninput == 0, "a held keyboard sends nothing");
     CHECK(kd_ioctl(KDSKBMODE, K_MEDIUMRAW) == 0 && kd_ioctl(KDGKBMODE, (uintptr_t)&m) == 0 &&
               m == K_MEDIUMRAW && kd_mode == K_OFF && !kd_translates(),
@@ -1000,8 +1034,8 @@ static void early_scroll_lock(void)
     unsigned char flags = 0;
 
     kd_scroll_lock(1);
-    kd_key_event(&caller, 30, KD_KEY_PRESS);
-    kd_key_event(&caller, 30, KD_KEY_RELEASE);
+    kd_key_event(30, KD_KEY_PRESS);
+    kd_key_event(30, KD_KEY_RELEASE);
     CHECK(kd_ioctl(KDGKBLED, (uintptr_t)&flags) == 0 && (flags & K_SCROLLLOCK),
           "a key event keeps Scroll Lock set before the first keymap use");
     kd_scroll_lock(0);
