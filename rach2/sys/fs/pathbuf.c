@@ -429,6 +429,25 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
     return fs ? 0 : -ENOENT;
 }
 
+int proc_dir_hold(const struct process *p, int root, struct vfs_ref *out)
+{
+    uint32_t flags = task_lock(p);
+    struct fs_struct *fs = p->fs;
+
+    if (fs) {
+        spin_lock(&fs->lock);
+        out->mnt = root ? fs->root_mnt : fs->cwd_mnt;
+        out->node = root ? fs->root_node : fs->cwd_node;
+        if (out->mnt) {
+            vfs_ref_hold(out);
+            vfs_desc_open(out->mnt);
+        }
+        spin_unlock(&fs->lock);
+    }
+    task_unlock(p, flags);
+    return fs ? 0 : -ENOENT;
+}
+
 int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root)
 {
     uint32_t flags = tasklist_read_lock();
