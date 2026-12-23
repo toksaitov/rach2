@@ -60,24 +60,32 @@ inode table block of /trap, so that ext2 keeps frees through each (`coda` of
 ops.c). `ops` runs them on a volume of the data partition's features,
 `ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
 AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
-every 50 ms, and `ops-moves` runs the moves alone. The case `truncs` has two
-processes of ops.c make files of 1 to 64 blocks, sync them, and cut each to
-nothing or remove it, while two more make directories with a file in each,
-on a volume of one group filled to 400 blocks above the 256 below which ext2
-keeps no free, so that the frees it keeps meet new owners: in a phase for
-each way the kept frees are made, a sync, an fsync of the cut files alone or
-of the new ones alone, the writeback, a list past its room and ENOSPC. The
-case `renames` has one process rename files in one block of a directory, to
-a free name, over another file, there and back, and by an editor's save, each
-for an old name the device has and for one it never had, with and without an
-fsync of the file and of the directory after; the case `renames-beside` does
-the same beside two processes that make and remove files in that block. Those
-three, `saves-copy` and `backups` are cut at every write, with each write
-since the last flush lost in turn, and each volume a cut leaves that e2fsck
--fn passes is then mounted, as the installed system mounts it, so that the
-kernel's check repairs it, and judged again. Each case has a shape of the
-machine and the volume (SHAPE): the guest's memory and processors, the disk's
-bus and queue, and the volume's features, size, groups and inodes.
+every 50 ms, and `ops-moves` runs the moves alone. The case `swaps` puts 20 new
+directories, each synced with a file in it, in the place of old ones: the old
+one renamed beside it, removed, or replaced by the rename itself, and the new
+one renamed to the name from beside it or from another parent, or made there.
+The new entry goes into another block of the parent than the old one's, and the
+new directory's inode is in another table block than the parent's, which the
+load checks, so that nothing but the removal of the old name need be on the
+disk before the new: at each cut the name must lead to a directory with that
+directory's file. The case `truncs` has two processes of ops.c make files of 1
+to 64 blocks, sync them, and cut each to nothing or remove it, while two more
+make directories with a file in each, on a volume of one group filled to 400
+blocks above the 256 below which ext2 keeps no free, so that the frees it keeps
+meet new owners: in a phase for each way the kept frees are made, a sync, an
+fsync of the cut files alone or of the new ones alone, the writeback, a list
+past its room and ENOSPC. The case `renames` has one process rename files in
+one block of a directory, to a free name, over another file, there and back,
+and by an editor's save, each for an old name the device has and for one it
+never had, with and without an fsync of the file and of the directory after;
+the case `renames-beside` does the same beside two processes that make and
+remove files in that block. Those three, `saves-copy`, `backups` and `swaps`
+are cut at every write, with each write since the last flush lost in turn, and
+each volume a cut leaves that e2fsck -fn passes is then mounted, as the
+installed system mounts it, so that the kernel's check repairs it, and judged
+again. Each case has a shape of the machine and the volume (SHAPE): the guest's
+memory and processors, the disk's bus and queue, and the volume's features,
+size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -259,6 +267,7 @@ CASES = {
     "ops-pressure": (OPS + " cut.hog=40 cut.flusher",
                      {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
+    "swaps": ("cut.swaps=20", {"volume": "data", "mib": 16, "inodes": 1024}, "every"),
     "truncs": ("cut.load=truncs cut.files=12 cut.room=400", {"mib": 16}, "every"),
     "renames": ("cut.load=renames cut.rounds=4", {"mib": 16}, "every"),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},

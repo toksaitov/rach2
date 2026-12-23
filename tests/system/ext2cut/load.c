@@ -6,11 +6,11 @@
  * a loop of temporary files made and removed in turn; or files moved, put in
  * their places as Steam puts an update's, cut and made longer, saved beside a
  * backup of the name before, or saved by a rename over them, also beside a
- * large copy that shares their inode table block; or, with cut.load=ops, the
- * operations of ops.c by several processes, or its loads of truncates beside
- * new directories and of renames in one directory block; or, with
- * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
- * its fill.
+ * large copy that shares their inode table block; or directories put in the
+ * place of others; or, with cut.load=ops, the operations of ops.c by several
+ * processes, or its loads of truncates beside new directories and of renames
+ * in one directory block; or, with `cut.check`, the mount of a volume a cut
+ * left, which the kernel checks, and its fill.
  */
 
 #define _GNU_SOURCE
@@ -65,6 +65,13 @@
 #define COPY_STEP (1024 * 1024)
 #define COPY_DOCS 4
 #define COPY_NAME VOLUME "/save/copy.%d"
+
+/* The load `swaps`, which replay.py knows too: its directories by number and
+ * the empty files beside them, which take their parent into a second block and
+ * the inodes made after them out of its table block, of TABLE_INODES each. */
+#define SWAP_PADS    300
+#define SWAP_NAME    VOLUME "/dirs/dir.%03ld"
+#define TABLE_INODES 16
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
@@ -860,6 +867,109 @@ static void backups(long n)
     say("ext2cut: backed up\n");
 }
 
+/** Make the directory `dir` with the file f of generation `g` and number `i`
+ * in it, both synced. */
+static void swap_make(const char *dir, long g, long i)
+{
+    char file[96];
+
+    snprintf(file, sizeof(file), "%s/f", dir);
+    require(mkdir(dir, 0755) == 0, dir);
+    put(file, 'd', g, i, 1);
+    sync_dir(dir);
+}
+
+/** Rename the directory `from` to `to` with the synced file f in it, each
+ * named to the host before. */
+static void swap_move(const char *from, const char *to)
+{
+    char file[96], dest[96];
+
+    snprintf(file, sizeof(file), "%s/f", from);
+    snprintf(dest, sizeof(dest), "%s/f", to);
+    dir_move(from, to);
+    move(file, dest);
+    require(rename(from, to) == 0, to);
+}
+
+/**
+ * Put a new directory in the place of each of `n` old ones, as an update
+ * swaps one tree for the next. The old one's name lies in the first block of
+ * its parent, the new entry goes into the second, and the new directory's
+ * inode is in another table block than the parent's, so that a write of the
+ * new entry need wait for nothing but the removal of the old. Directory `i`
+ * goes by way `i % 5`: the old one renamed to its name with `.old` and the
+ * new one, made and synced with a file in it, renamed to the free name (0);
+ * the old one, empty, removed first (1), or replaced by the rename (2); the
+ * old one renamed and a new one made under its name (3); or the new one moved
+ * there from another parent (4). The console names each synced file, and
+ * each move and removal before it begins, which waits for the host's answer.
+ */
+static void swaps(long n)
+{
+    char path[64], old[80], next[80], file[96];
+    struct stat parent, st;
+    long i;
+    int fd, way;
+
+    require(mkdir(VOLUME "/dirs", 0755) == 0 && mkdir(VOLUME "/from", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), SWAP_NAME, i);
+        if (i % 5 == 1 || i % 5 == 2)
+            require(mkdir(path, 0755) == 0, path);
+        else
+            swap_make(path, 0, i);
+    }
+    for (i = 0; i < SWAP_PADS; i++) {
+        snprintf(path, sizeof(path), VOLUME "/dirs/pad.%03ld", i);
+        fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        require(fd >= 0 && close(fd) == 0, path);
+    }
+    require(stat(VOLUME "/dirs", &parent) == 0, "stat the parent");
+    for (i = 0; i < n; i++) {
+        snprintf(next, sizeof(next), i % 5 == 4 ? VOLUME "/from/dir.%03ld" : SWAP_NAME ".new", i);
+        if (i % 5 == 3)
+            continue;
+        swap_make(next, 1, i);
+        require(stat(next, &st) == 0, next);
+        if ((st.st_ino - 1) / TABLE_INODES == (parent.st_ino - 1) / TABLE_INODES ||
+            parent.st_size < 2 * SIZE_BLOCK)
+            fail("%s is inode %lu beside its parent's %lu of %ld bytes", next,
+                 (unsigned long)st.st_ino, (unsigned long)parent.st_ino, (long)parent.st_size);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(file, sizeof(file), SWAP_NAME "/f", i);
+        if (i % 5 != 1 && i % 5 != 2)
+            note_synced(file);
+        snprintf(file, sizeof(file), i % 5 == 4 ? VOLUME "/from/dir.%03ld/f" : SWAP_NAME ".new/f",
+                 i);
+        if (i % 5 != 3)
+            note_synced(file);
+    }
+    for (i = 0; i < n; i++) {
+        way = (int)(i % 5);
+        snprintf(path, sizeof(path), SWAP_NAME, i);
+        snprintf(old, sizeof(old), "%s.old", path);
+        snprintf(next, sizeof(next), way == 4 ? VOLUME "/from/dir.%03ld" : SWAP_NAME ".new", i);
+        if (way == 1 || way == 2)
+            removing(path);
+        else
+            swap_move(path, old);
+        if (way == 1)
+            require(rmdir(path) == 0, path);
+        if (way != 3) {
+            swap_move(next, path);
+            continue;
+        }
+        swap_make(path, 1, i);
+        sync_dir(VOLUME "/dirs");
+        snprintf(file, sizeof(file), "%s/f", path);
+        note_synced(file);
+    }
+    say("ext2cut: swapped\n");
+}
+
 /** Tell the host that `edge`, "begin" or "end", of save `k` of `kind` is
  * here, and wait for its answer: the log it read then holds every write the
  * disk answered before. */
@@ -1056,6 +1166,7 @@ static void large(void)
  * Run on the mounted volume the load of files that the kernel's arguments
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
+ * `cut.swaps=` it is `swaps` of that many directories; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.backups=` it is
  * `backups` of that many; with `cut.copy=` it is `copies` with that many
@@ -1068,7 +1179,7 @@ static void large(void)
  */
 static void file_load(long n, long rounds, long every, long per)
 {
-    long moved = opt("cut.moves=", 0) + opt("cut.places=", 0);
+    long moved = opt("cut.moves=", 0) + opt("cut.places=", 0) + opt("cut.swaps=", 0);
     long sized = opt("cut.sizes=", 0);
     long saved = opt("cut.saves=", 0);
     long backed = opt("cut.backups=", 0);
@@ -1089,6 +1200,8 @@ static void file_load(long n, long rounds, long every, long per)
         moves(moved);
     if (opt("cut.places=", 0) > 0)
         places(moved);
+    if (opt("cut.swaps=", 0) > 0)
+        swaps(moved);
     if (sized > 0) {
         require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
         tails(sized);
