@@ -2135,21 +2135,23 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # nothing, by another program's fdatasync, by a sync or by the write-back,
 # whose branch must name a whole commit at every cut, synced files linked into
 # a new copy of a runtime as Steam's container does, whose names are then
-# removed or renamed out of it beside another process's syncs, synced files cut
-# and made longer again and two files taken past 2 GiB, synced files saved
-# three times each by a new file renamed over them, and saved so beside a large
-# unsynced copy whose inode shares their table block, of which such a save may
-# write no block, and four processes drawing every operation whose writes ext2
-# orders from a seed, then the frees ext2 keeps through a remount, an ENOSPC
-# and a stopped mount, on a volume whose writes and flushes QEMU logs, cut
-# before and after its flushes with the writes after the last flush kept in
-# part, the places, the commits, the runtime, the saves and the loads of the
-# operations after each write too, and each cut judged by e2fsck -fn and the
-# bytes of the synced files under the names they had; files of up to 64 blocks
-# cut or removed beside new directories in one block group, in a phase for each
-# way the kept frees are made, and renames in one directory block for names the
-# device has and has not, alone and beside processes that make and remove names
-# there, and the saves beside the copy, each cut at every write with each write
+# removed or renamed out of it beside another process's syncs, names of synced
+# files and of directories removed and given again in another block of the
+# directory above, synced files cut and made longer again and two files taken
+# past 2 GiB, synced files saved three times each by a new file renamed over
+# them, and saved so beside a large unsynced copy whose inode shares their
+# table block, of which such a save may write no block, and four processes
+# drawing every operation whose writes ext2 orders from a seed, then the frees
+# ext2 keeps through a remount, an ENOSPC and a stopped mount, on a volume
+# whose writes and flushes QEMU logs, cut before and after its flushes with the
+# writes after the last flush kept in part, the places, the commits, the
+# runtime, the saves and the loads of the operations after each write too, and
+# each cut judged by e2fsck -fn and the bytes of the synced files under the
+# names they had; files of up to 64 blocks cut or removed beside new
+# directories in one block group, in a phase for each way the kept frees are
+# made, renames in one directory block for names the device has and has not,
+# alone and beside processes that make and remove names there, the names given
+# again and the saves beside the copy, each cut at every write with each write
 # since the flush lost in turn, and each volume judged again after the kernel's
 # check at its mount; and the next mount and a fill of a volume one such cut
 # left, which the kernel's check must repair; and on both architectures the

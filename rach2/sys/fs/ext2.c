@@ -3772,7 +3772,9 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
  * Write the `len` bytes `src` at byte `off` of the volume, in one block of a
  * directory, which take a name out, when the device has had none of the
  * block's names (`bcache_entry_unwritten`): the look and the write are under
- * one hold of the block, so that no write of it comes between. 0; 1 with
+ * one hold of the block, so that no write of it comes between. The look comes
+ * before the caller's orders go into the block, which a clean one would keep,
+ * and again after, since they may leave an image that holds a name. 0; 1 with
  * nothing written, when the device may have the name or the block cannot be
  * read; or -errno.
  */
@@ -3790,9 +3792,9 @@ int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uin
     if (!b) {
         return 1;
     }
-    rc = at + len > b->bytes ? 1 : bcache_change(b);
+    rc = at + len > b->bytes || !bcache_entry_unwritten(b) ? 1 : bcache_change(b);
     if (rc == 0 && !bcache_entry_unwritten(b)) {
-        rc = 1; /* written, or in an image the change has just kept */
+        rc = 1;
     }
     if (rc == 0) {
         k_memcpy(b->data + at, src, len);

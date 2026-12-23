@@ -225,16 +225,18 @@ static void async_flush_row(void)
 /**
  * The flushes of one directory block's write behind ASYNC_NAMES new names:
  * as many directories made in one, with no write of the device, then the
- * first of them removed, which writes the block that named it, on the medium
- * since before, before it returns. The block waits for the new inodes, those
- * for the images of the parent's inode, one for each name, and each image for
- * its own directory's block, which is 3 flushes however many blocks a level
- * has. A look along the way that stops at an image which needs a flush, and
- * does not read the newer ones behind it, sends a flush for most names of the
- * block, since the device takes one block a request. The last of the names
- * stands in a block the parent has taken since and the device has never had,
- * so its removal waits for nothing (ext2_newname_rows.h). The flushes are
- * printed, as `ext2-flush: result:`.
+ * first of them removed, which keeps its removal back and writes at most the
+ * bitmap its block's bit is cleared in, and an fsync of the directory, which
+ * writes its two blocks, the one on the medium since before first. Each waits
+ * for the new inodes, those for the images of the parent's inode, one for
+ * each name, and each image for its own directory's block, which is 3 flushes
+ * however many blocks a level has, and one more goes before the directory's
+ * inode and one at the end. A look along the way that stops at an image which
+ * needs a flush, and does not read the newer ones behind it, sends a flush
+ * for most names of a block, since the device takes one block a request. The
+ * last of the names stands in a block the parent has taken since and the
+ * device has never had, so its removal waits for nothing
+ * (ext2_newname_rows.h). The flushes are printed, as `ext2-flush: result:`.
  */
 static void async_names_flush_row(void)
 {
@@ -255,13 +257,15 @@ static void async_names_flush_row(void)
             rc = OPS->mkdir(&mnt, d, name, 0755);
         }
         check(rc == 0 && writes_made == made, "500 directories made in it write nothing");
+        check(OPS->rmdir(&mnt, d, "n0") == 0, "the first of them is removed");
         sent = flushes_sent;
-        check(OPS->rmdir(&mnt, d, "n0") == 0 && writes_made > made,
-              "and the removal of the first writes its block and what the block waits for");
+        made = writes_made;
+        check(OPS->fsync(&mnt, d) == 0 && writes_made > made,
+              "and an fsync of the directory writes the block and what it waits for");
         sent = flushes_sent - sent;
-        printf("ext2-flush: result: the rmdir behind %d new names sent %d flushes\n", ASYNC_NAMES,
+        printf("ext2-flush: result: the fsync behind %d new names sent %d flushes\n", ASYNC_NAMES,
                sent);
-        check(sent >= 1 && sent <= 3, "with a flush for each level of the way, not for each name");
+        check(sent >= 1 && sent <= 8, "with a flush for each level of the way, not for each name");
         OPS->put(&mnt, d);
     }
     flush_row_end();
@@ -907,10 +911,12 @@ enum {
     REUSE_RENAME,
     REUSE_LINK
 };
-#define REUSE_FROM_ROOT 1 /* `new` is in the root */
-#define REUSE_DIRS      2 /* `cur` and `new` are directories */
-#define REUSE_REMOVED   4 /* `cur` is removed, not renamed */
-#define REUSE_OVER      8 /* `cur` stays, and the rename replaces it */
+#define REUSE_FROM_ROOT 1  /* `new` is in the root */
+#define REUSE_DIRS      2  /* `cur` and `new` are directories */
+#define REUSE_REMOVED   4  /* `cur` is removed, not renamed */
+#define REUSE_OVER      8  /* `cur` stays, and the rename replaces it */
+#define REUSE_TWO       16 /* `cur` has another name in the root */
+#define REUSE_NEXT      32 /* a name of two in the second block goes after it */
 
 /** Give the name `cur` of `d` to another inode as `take` says, from `new` of
  * `from`; 0, or -errno. */
@@ -955,7 +961,10 @@ static int async_reuse_take(void *d, void *from, int take)
  * a loss of power may leave both, and a lookup finds the old one. The other
  * inode's table block, which the new entry waits for, is another than the
  * directory's, so that the store of the directory's times brings no flush.
- * Judged at every state of the medium by `async_reuse_replay`.
+ * With REUSE_TWO the removal stays in the cache instead (`removal_keep`), and
+ * the new entry waits for its block, also when the entry's is written alone
+ * first, as a reclaim of the cache may write it. Judged at every state of the
+ * medium by `async_reuse_replay`.
  */
 static void async_reuse_row(const char *what, int take, int how)
 {
@@ -986,6 +995,9 @@ static void async_reuse_row(const char *what, int take, int how)
         if ((how & REUSE_DIRS) && (i == 0 || i == 71)) {
             rc = OPS->mkdir(&mnt, in, n, 0755);
         } else if ((f = make_file(in, n, &rc)) != 0) {
+            if (((how & REUSE_TWO) && i == 0) || ((how & REUSE_NEXT) && i == 20)) {
+                rc = OPS->link(&mnt, mnt.root, i == 0 ? "cur" : "next", f);
+            }
             OPS->put(&mnt, f);
         }
     }
@@ -1009,7 +1021,17 @@ static void async_reuse_row(const char *what, int take, int how)
     } else if (!(how & REUSE_OVER)) {
         rc = OPS->rename(&mnt, d, "cur", d, "old");
     }
+    if (rc == 0 && (how & REUSE_NEXT)) {
+        memset(name, 'x', 200);
+        name[0] = 'c';
+        name[1] = '0';
+        name[200] = '\0';
+        rc = OPS->unlink(&mnt, d, name);
+    }
     rc = rc == 0 && d ? async_reuse_take(d, from, take) : -1;
+    if (rc == 0 && (how & REUSE_TWO)) {
+        rc = bcache_sync_block_ordered(&dev, blk[1]);
+    }
     check(rc == 0 && OPS->sync(&mnt) == 0, "a name of it is freed and given again, and synced");
     check(!wlog_overflow && durable && async_reuse_replay(durable, blk, ino), what);
     wlog_capture = 0;
@@ -1444,10 +1466,12 @@ static void async_fsync_rows(void)
     async_fsync_links_row();
 }
 
-/* The second of two links that cross (`async_links_crossed_row`): its file,
- * the directory that takes the name, and its result, 1 until it has run. */
+/* The second of two operations that cross (`async_links_crossed_row`,
+ * `kept_crossed_row`): its file, its directory, and its result, 1 until it
+ * has run; and the inode of the first's directory. */
 static struct {
     void *file, *dir;
+    uint32_t first;
     int rc;
 } crossed;
 

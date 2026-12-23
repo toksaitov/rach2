@@ -1735,7 +1735,9 @@ static int dir_write_out(struct vfs_mount *mnt, struct ext2_node *n)
  * (`sync_inode_metadata`, fs/buffer.c:607), its failure returned as it
  * stands, since it was reported where it arose or is a device's, then a
  * regular file's blocks written as `node_write_out` says, `data_only` for
- * `fdatasync`, or a directory's (`dir_write_out`). Any other file, a mount
+ * `fdatasync`, or a directory's (`dir_write_out`), either after the names
+ * removed before the call that are kept back on the mount
+ * (`ext2_removals_commit`), which its flush so covers. Any other file, a mount
  * that is not writable, and the sync of a whole mount (a NULL `handle`) write
  * the device's dirty buffers instead (`ext2_em_write_out`). A failure is
  * recorded as the batch's error
@@ -1767,9 +1769,11 @@ static int file_sync(struct vfs_mount *mnt, void *handle, int data_only)
     } else if (n && ext2_writes(em) && (rc = ext2_node_write_marked(em, n)) != 0) {
         return rc;
     } else if (n && (n->mode & S_IFMT_) == S_IFREG_ && ext2_admits(em)) {
-        rc = node_write_out(mnt, n, data_only);
+        rc = ext2_removals_commit(em);
+        rc = rc != 0 ? rc : node_write_out(mnt, n, data_only);
     } else if (n && (n->mode & S_IFMT_) == S_IFDIR_ && ext2_admits(em)) {
-        rc = dir_write_out(mnt, n);
+        rc = ext2_removals_commit(em);
+        rc = rc != 0 ? rc : dir_write_out(mnt, n);
     } else {
         rc = ext2_em_write_out(mnt);
     }

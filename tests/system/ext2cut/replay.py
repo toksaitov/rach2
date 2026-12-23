@@ -37,7 +37,7 @@ under its old name until its move begins, and from then on under that name or
 the new one, until it changes. A rename of a directory that no later sync has
 covered at the cut may be on the disk or not, in any order with the others, so
 each such path may also be under another name of a directory above it, and the
-directory itself under both its names. The tree's load, `moves` and `runtime` name a file
+directory itself under both its names. The tree's load, `moves`, `runtime` and `again` name a file
 by its path; ops.c by the first part of its name, which each record of its
 bytes, of its target and of its attributes repeats. A file of `saves`, synced
 and then saved by renames over it, must be there from its first sync on and
@@ -149,6 +149,14 @@ RUNTIME_DIRS = r"/base|/out|/run\.\d+(/lib(/d)?)?"
 RUNTIME = re.compile(r"/(?:(?:base|out)/|run\.(\d+)/lib/a-file-of-the-runtime-with-a-long-name\.)"
                      r"(\d+)|/(?:run\.(\d+)/lib/n|out/w)\.(\d+)")
 COPY_FILES = 120
+# The directories and the files of load.c's `again`: a file's name outside the
+# directory, the new file that takes an inode; its name in the directory, which
+# a second file is given, and the link to file AGAIN_LAST that takes its place
+# there; the name of a file renamed to it; and the same of a directory, with
+# the file in it.
+AGAIN_DIRS = r"/again(/d|/keep|/e(/a-\d{190})?)?"
+AGAIN = re.compile(r"/again/(?:(keep/|w\.|t\.|u\.)(\d+)|[de]/([ah])-(\d{190})(/f)?)")
+AGAIN_LAST = 999
 # The files of load.c's `saves`, and the generations each is saved in after
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
@@ -571,6 +579,14 @@ class Reader:
             r, i = m.group(1) or m.group(3), int(m.group(2) or m.group(4))
             if r is None or i // COPY_FILES == int(r):
                 return pattern("b" if m.group(2) else "n" if r else "w", 0, i)
+        m = AGAIN.fullmatch(path)
+        if m:
+            i = int(m.group(2) or m.group(4))
+            if m.group(3) == "a":
+                return [pattern("a", 0, i), pattern("a", 1, i)]
+            if m.group(3) == "h":
+                return pattern("w", 0, AGAIN_LAST)
+            return pattern("w" if m.group(1) == "w." else "a", int(m.group(1) in ("t.", "u.")), i)
         if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+|/trap", path):
             return b""
         if path == "/ballast":
@@ -695,10 +711,14 @@ class Reader:
             if mode == 0 or links == 0:
                 # e2fsck says so in its own words.
                 continue
+            if p in found:
+                self.faults.append("%s stands twice in its directory, for the inodes %d and %d"
+                                   % (p, found[p][0], child))
+                continue
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
                                     OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS + "|" +
-                                    CLOSED_DIRS + "|" + COMMITS.pattern, p):
+                                    CLOSED_DIRS + "|" + AGAIN_DIRS + "|" + COMMITS.pattern, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
