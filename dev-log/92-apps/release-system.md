@@ -75,7 +75,7 @@ No walk ran on a real machine.
 
 ## The fix-up's install
 
-[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842). The file has the values of the third install, below; at 957fe30c0 it has those of the second and at 67603ad42 those of the first, which this section describes: from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
+[install.sh](release-system/install.sh) installs the fix-up of the release 5abdd7f231 (task 6842). The file has the values of the fourth install, below; at 561608981 it has those of the third, at 957fe30c0 those of the second and at 67603ad42 those of the first, which this section describes: from `jvx87vp0` with the kernel `5a2a9b70ff62` to `32cf2zjg` with `698c5e7fb443`, the system and the kernel of 58310f9c6. It runs on the computer that reaches the LENOVO and sends step.sh there. Its header says what each command does and what a power cut or a failed check at each leads to.
 
 ```
 sh install.sh before KERNEL DAY     # KERNEL is the file on the machine, DAY the day the sign-ins were copied
@@ -201,7 +201,9 @@ Task 6888 prepared the install that follows the second. It brings the kernel wit
 | System | `/nix/store/md49iy0kz86wi12h71733ajc5r85dnx7-nixos-system-rach2-27.05pre-git` |
 | Kernel, x86-64 | `a89b4f5356beca4a88d3ccce438819ab72c0b6e33d4576de2eea956bafc0ef06`, which names itself 59faf49c1888 |
 | Kernel, i686, linked alone | `03cd3493bcbdcfe88c1b9a7249510d9ca0e84be62707c9f6f620f79716f7010f` |
-| Store paths that `lzng0ym9` lacks | 25: an export of 28,020,936 bytes, 28,504 KiB and 20,247 inodes on the data partition |
+| Store paths that `lzng0ym9` lacks | 25: an export of 28,020,936 bytes, 98,136 KiB and 20,247 inodes on the data partition |
+
+The commands for the LENOVO gave `step.sh before` 28,504 KiB, which left out the block that ext2 gives each symbolic link of 60 characters or more. The partition had room for either.
 
 The 25 paths take the place of 25. Compared file by file, with the hashes of the pairs made the same, two pairs differ. In wlroots it is `lib/libwlroots-0.20.so` alone. In the sources under `/etc/nixos/rach2` it is the two new files `nix/desktop/wlroots-first-buffer.patch` and `wlroots-queued-events.patch`, `nix/desktop/default.nix`, `nix/Readme.md` and `mk/host-fixtures.mk`. The other 23, labwc and the remote desktop's server among them, hold what they held and name a path of the 25.
 
@@ -242,6 +244,50 @@ On this computer's Linux, `x11-lost-window/check.sh` with the labwc of each syst
 After 2 of the first 4 rounds of `nixcheck.sh`'s checks one unit was failed, the scope of a session of the login window, as in the second install's trials. systemd makes that scope once the account's manager has started, and `desktop` ended with a restart of the window that did not wait for it. In a guest 5 of 8 such restarts right after the session began left a failed scope, and none of 8 that waited. `desktop` now waits, and four more rounds left no failed unit. On a trial such a unit has `check trial` and `commit` refuse a good start.
 
 Not checked here: the processor's rates, which the LENOVO shows; the power cuts with `a89b4f5356be`; `nixcheck.sh`'s `apps` and the native cases; `install.sh` by the shell of macOS with these values; and anything on the LENOVO. No suite ran.
+
+## The fourth install
+
+Task 6900 prepared the install that follows the third. It brings a kernel alone, with the repairs that shorten the start of programs and one of data safety: `close_range` had answered 0 and left a file open when another thread closed a number at the same moment. It begins at the third install's end, `md49iy0k` with `a89b4f5356be`, and is built from f35a12855 on `later/fourth`, 28 commits on the third's 59faf49c1, so that master can go to it by fast-forward.
+
+| | |
+|---|---|
+| System | `/nix/store/szmi5121x9687p65yczfp4455sinp3az-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `98bd50d29fc803f9f1cf7871bffa373f625a14af3cf7087c4741a6b414aee82a`, which names itself f35a128555c4 |
+| Kernel, i686, linked alone | `3402016d3158fdb995790f36bc1aba57602775fe7f14f20067f82b2935e251d1` |
+| Store paths that `md49iy0k` lacks | 5: an export of 10,932,672 bytes, 13,472 KiB and 1,084 inodes on the data partition |
+
+No program of the system changes. `nix/Readme.md`, which is among the system's sources, has one sentence more, which says that a change of the file gives the system another path; so this install has one. The five paths are those sources, `etc`, `system.nix`, `release.nix` and the system.
+
+[run.sh](release-system/run.sh) carries it out in three commands, by install.sh and step.sh beside it:
+
+```
+sh run.sh load         # the five paths and the kernel, from the testing host, each compared with its digest
+sh run.sh trial DAY    # before, install, check trial
+sh run.sh commit       # commit, check new, accept, volumes
+sh run.sh back         # from the trial or any later start: undo and check old, twice
+```
+
+What is different from the third install:
+
+* The way back is `md49iy0k` with `a89b4f5356be`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-4/`.
+* `lzng0ym9` is the fallback until the new system has passed its first start after `commit`, and `md49iy0k` from then on.
+* A trial of a kernel alone by [trykernel.sh](release-system/trykernel.sh) begins on `md49iy0k`, so it belongs before this install. `load` and `before` refuse while such a trial runs. After this install such a trial needs new values and a system of its own path.
+
+Three of the 28 commits change what ext2 writes or when. 94dd2528d removes a name that the device has never had from the cache alone, 2f727a030 keeps the order of a removal behind two links that crossed on two processors, and f35a12855 ends the mark of 94dd2528d on every block of a request that failed.
+
+On 2026-12-23 each repair's case ran once in a guest on `98bd50d29fc8`, x86-64, and passed: `runtime` of `ext2cut` with 6,245 cuts; `--links-crossed-only` and `--new-names-only` of `ext2_hosttest`; the 19 rows of `missing-pages`; `closeheldmusl`, `pollmusl`; USB input, a stick at rest, plugged and pulled, and 32 MiB over the network; names, descriptors, mounts and `chroot` beside changes, and with memory short; 20,000 names in the cache with memory short; and `mprotect` beside three threads that store.
+
+In the UEFI guest, on the same day, from the third install's end, all passed:
+
+* `run.sh`: `load` with the five paths and the kernel's file deleted first, `trial`, `back`, `trial`, `commit`, `back`.
+* The whole install to the end of `volumes`, both runs of `undo`, and `check old`.
+* The trial start and the way back by a plain restart and by a reset, and `before` again.
+* The power cut before each write that decides what boots: 4 in `commit`, 3 in `accept`, 4 in `accept`'s last part, 6 in `undo` and 2 in the taking back of a trial, 19 in all. Each start after a cut was one of the two systems, and the commands that followed ended the install or undid it.
+* The trial of a kernel alone, `trykernelprove.py`'s `disk` and `walk`, from the third install's end, in 146 s.
+
+A further row of `ext2_hosttest`, for a request of blocks that fails, passes on f35a12855 and fails on 2f727a030, by the report of the loop that wrote it.
+
+Not checked here: the LENOVO; `run.sh` by the shell of macOS; `nixcheck.sh` on this system; i686 beyond the link. No suite ran. The lock checker ran in another loop's guests, on five loads, and made one report, which the third install's kernel makes as well: the USB thread takes a lock that may sleep with interrupts off when a stick is pulled.
 
 ## The lock's trial
 
