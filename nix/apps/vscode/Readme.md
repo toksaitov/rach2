@@ -18,7 +18,7 @@ On the Lenovo, on 2026-12-17, the script passed. The editor opened from Developm
 
 ## Local changes
 
-Code's embedded fontconfig writes a different cache format from the system fontconfig. In a fresh home the former scanned the system fonts even though NixOS had already cached them. `font-cache.nix` starts a headless copy of the pinned Code in a build sandbox with a configuration of the immutable system fonts alone, and installs the resulting regular `-le64.cache-11` files as a read-only fontconfig cache directory. The temporary profile is discarded. Both the Code package and the list of font packages are inputs of the cache build. If Code changes its cache format, `font-cache.nix` must be updated and the new cache checked before publishing that generation.
+Code's embedded fontconfig writes a different cache format from the system fontconfig. In a fresh home the former scanned the system fonts even though NixOS had already cached them. `font-cache.nix` starts a headless copy of the pinned Code in a build sandbox with a configuration of the immutable system fonts alone, and installs the resulting regular `-le64.cache-11` files as a read-only fontconfig cache directory. The temporary profile is discarded. Both the Code package and the list of font packages are inputs of the cache build. Another Code or another font therefore makes the cache anew. The build fails when a directory of the fonts has no cache under the name that Code looks up, as with a Code of another cache format; `font-cache.nix` is then updated to it.
 
 ## Tests
 
