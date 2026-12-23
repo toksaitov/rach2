@@ -1322,7 +1322,7 @@ static void open_and_close_take_the_lock_twice(void)
     ofd = fd_slot(race_first->fds, fd)->ofd;
     fd_slot(race_first->fds, fd)->type = FD_TYPE_CONSOLE;
     fd_install(race_first->fds, fd);
-    check(table_takes == 1 && fd_next_open(race_second->fds, fd) == fd,
+    check(table_takes == 1 && fd_next_open(race_second, fd) == fd,
           "a publication takes no lock, and the other sharer finds the descriptor");
     leaves_first = 0;
     table_takes = 0;

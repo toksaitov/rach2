@@ -3,7 +3,7 @@
  * inside their sleeps.
  *
  * host-deps: tests/host/compat/park_host.c
- * host-deps: tests/host/compat/kirq_none.c tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/kirq_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/fs/sleeplock.c tests/host/compat/spin_none.c
