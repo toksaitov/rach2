@@ -4351,7 +4351,7 @@ uintptr_t mmio_map(uint64_t phys, size_t size, pte_t cache)
     mmio_fill(first, pages, start_page, PTE_P | PTE_W | PTE_NOEXEC | cache);
 
     /* Every translation the processor cached goes. */
-    arch_space_load(arch_space_root());
+    arch_tlb_flush_all();
     smp_kernel_mapping_changed();
     spin_unlock_irqrestore(&mmio_lock, flags);
 
@@ -4381,7 +4381,7 @@ uintptr_t mmio_map_frames(const uintptr_t *frames, uintptr_t count, pte_t cache)
         *kernel_pte(va + i * PAGE_SIZE) =
             (pte_t)(frames[i] & ~(uintptr_t)(PAGE_SIZE - 1)) | PTE_P | PTE_W | PTE_NOEXEC | cache;
     }
-    arch_space_load(arch_space_root());
+    arch_tlb_flush_all();
     smp_kernel_mapping_changed();
     spin_unlock_irqrestore(&mmio_lock, flags);
     return va;
@@ -4569,7 +4569,7 @@ static int temp_sweep(struct temp_pool *pool)
     if (swept == 0) {
         return 0;
     }
-    arch_space_load(arch_space_root());
+    arch_tlb_flush_all();
     smp_kernel_mapping_changed();
     return 1;
 }
@@ -5510,7 +5510,7 @@ void map_kernel_frame(uintptr_t va, uintptr_t phys, int writable)
         return;
     }
     old = *e;
-    *e = (pte_t)(phys & ~(PAGE_SIZE - 1)) | PTE_P | (writable ? PTE_W : 0);
+    *e = (pte_t)(phys & ~(PAGE_SIZE - 1)) | PTE_P | PTE_GLOBAL | (writable ? PTE_W : 0);
     if (old & PTE_P) {
         paging_flush_tlb(va);
     } else {

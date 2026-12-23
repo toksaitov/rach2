@@ -179,6 +179,7 @@ uintptr_t get_page_dir_phys(page_dir_t *dir)
 
 #ifdef RACH2_HOST_X86_64
 pte_t mmu_nx = PTE_NX;
+pte_t mmu_global = PTE_G;
 
 /** 0: no row asks a kernel address's frame. */
 phys_addr_t mmu_virt_to_phys(const volatile void *v)
@@ -447,6 +448,10 @@ void arch_tlb_flush_page(uintptr_t va)
 {
     (void)va;
 }
+
+/** Nothing. */
+void arch_tlb_flush_all(void)
+{}
 
 /** 0. */
 uintptr_t arch_space_root(void)

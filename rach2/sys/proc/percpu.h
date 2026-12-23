@@ -19,7 +19,10 @@ struct page_dir;
 
 /* A TLB request's page that asks for every translation of user addresses
  * to be dropped. */
-#define CPU_TLB_ALL ((uintptr_t)-1)
+#define CPU_TLB_ALL    ((uintptr_t)-1)
+/* `tlb_page` of a request to drop the kernel's global translations as well
+ * (`arch_tlb_flush_all`). */
+#define CPU_TLB_KERNEL ((uintptr_t)-2)
 
 /* An idle task's `idle_poll`: not polling; polling before its halt, or
  * awake with interrupts off after an interrupt ended it
@@ -80,7 +83,7 @@ struct percpu {
     uint32_t idle_poll_us;                      /* the poll's length now, 0 to IDLE_POLL_MAX_US */
     volatile int in_nmi;                        /* NMIs it is handling, nested */
     volatile unsigned int tlb_request;          /* drop the translations from `tlb_page` */
-    volatile uintptr_t tlb_page;                /* a user page, or CPU_TLB_ALL */
+    volatile uintptr_t tlb_page;                /* a page, CPU_TLB_ALL or CPU_TLB_KERNEL */
     volatile uintptr_t tlb_end;                 /* the end of the pages from `tlb_page` */
     volatile unsigned int stop_request;         /* stop for good */
     volatile unsigned int barrier_request;      /* pass a barrier: SMP_BARRIER_ */

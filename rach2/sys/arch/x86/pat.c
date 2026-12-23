@@ -38,16 +38,6 @@ static int pat_present(void)
     return (d & (1u << 16)) != 0;
 }
 
-/** Load CR3 with its own value, which drops every translation but global
- * ones; the kernel makes none global. */
-static void tlb_flush(void)
-{
-    unsigned long cr3;
-
-    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
-    __asm__ __volatile__("mov %0, %%cr3" : : "r"(cr3) : "memory");
-}
-
 /**
  * The change follows the SDM's procedure for a memory type change on a
  * running processor (Vol. 3A, 13.11.8): caching off and the caches written
@@ -78,10 +68,10 @@ void pat_setup(void)
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
     __asm__ __volatile__("mov %0, %%cr0" : : "r"((cr0 | CR0_CD) & ~CR0_NW) : "memory");
     __asm__ __volatile__("wbinvd" : : : "memory");
-    tlb_flush();
+    arch_tlb_flush_all();
     kcpu_wrmsr(IA32_PAT, PAT_LAYOUT_LO, PAT_LAYOUT_HI);
     __asm__ __volatile__("wbinvd" : : : "memory");
-    tlb_flush();
+    arch_tlb_flush_all();
     __asm__ __volatile__("mov %0, %%cr0" : : "r"(cr0) : "memory");
     if (boot) {
         kcpu_rdmsr(IA32_PAT, &lo, &hi);

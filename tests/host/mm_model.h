@@ -217,6 +217,7 @@ static pte_t *mmio_leaf[MODEL_TABLES];
 
 #ifdef RACH2_HOST_X86_64
 pte_t mmu_nx = PTE_NX;
+pte_t mmu_global = PTE_G;
 /* The directory entry of each table: MODEL_TABLE while it names its leaf
  * table, a 2 MiB page's entry while `mmu_kernel_large` replaced it. */
 #define MODEL_TABLE ((pte_t)0x5000 | PTE_P | PTE_W)
@@ -521,6 +522,10 @@ void arch_tlb_flush_page(uintptr_t va)
 {
     (void)va;
 }
+
+/** Nothing. */
+void arch_tlb_flush_all(void)
+{}
 
 /** 0. */
 uintptr_t arch_space_root(void)

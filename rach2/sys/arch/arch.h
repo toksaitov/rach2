@@ -426,6 +426,10 @@ void arch_space_load(uintptr_t root);
 /** Drop the processor's cached translation of the page at `va`. */
 void arch_tlb_flush_page(uintptr_t va);
 
+/** Drop every translation the processor has cached, the kernel's global
+ * ones too, which `arch_space_load` keeps (PTE_GLOBAL, cpu.h). */
+void arch_tlb_flush_all(void);
+
 /** The address whose access raised the page fault being handled. */
 uintptr_t arch_fault_address(void);
 

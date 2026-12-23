@@ -14,6 +14,7 @@
 
 #include "../arch.h"
 #include "../../cmdline.h"
+#include "../../lib/kirq.h"
 
 uint32_t arch_hwcap(void)
 {
@@ -272,6 +273,29 @@ void arch_space_load(uintptr_t root)
 void arch_tlb_flush_page(uintptr_t va)
 {
     __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+/* CR4's enable of global pages (Intel SDM Vol. 3A, 2.5). */
+#define CR4_PGE 0x00000080u
+
+/** A write of CR4 that changes PGE drops every translation, the global ones
+ * among them (Intel SDM Vol. 3A, 4.10.4.1), as Linux's
+ * `native_flush_tlb_global` uses it; where the bit is clear there is no
+ * global one, and a load of CR3 does. Interrupts are off between the two
+ * writes, so that nothing else reads or changes CR4 meanwhile. */
+void arch_tlb_flush_all(void)
+{
+    uintptr_t cr4;
+    uint32_t flags = kirq_save();
+
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    if (cr4 & CR4_PGE) {
+        __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4 & ~(uintptr_t)CR4_PGE) : "memory");
+        __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    } else {
+        arch_space_load(arch_space_root());
+    }
+    kirq_restore(flags);
 }
 
 uintptr_t arch_fault_address(void)

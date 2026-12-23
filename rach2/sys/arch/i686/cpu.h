@@ -125,6 +125,8 @@ typedef uint32_t pte_t;
 /* Without PAE an entry has no bit that forbids instruction fetches: every
  * page an i686 maps is executable. */
 #define PTE_NOEXEC        0u
+/* Global pages, which i686's kernel does not use (x86_64/cpu.h). */
+#define PTE_GLOBAL        0u
 /* Nor a protection key, which only 64-bit paging has. */
 #define PTE_PKEY          0u
 #define PTE_PKEY_SHIFT    0

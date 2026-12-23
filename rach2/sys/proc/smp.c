@@ -2418,6 +2418,8 @@ void smp_service(void)
 
         if (va == CPU_TLB_ALL) {
             arch_space_load(arch_space_root());
+        } else if (va == CPU_TLB_KERNEL) {
+            arch_tlb_flush_all();
         } else {
             for (; va < cpu->tlb_end; va += PAGE_SIZE) {
                 arch_tlb_flush_page(va);
@@ -2476,8 +2478,8 @@ void smp_kick_many(uint64_t cpus)
 }
 
 /** Leave processor `c` a request to drop the translations of [`start`,
- * `end`), or every one for CPU_TLB_ALL, for an interrupt the caller sends;
- * `ipi_lock` is held. */
+ * `end`), or every one for CPU_TLB_ALL, or for CPU_TLB_KERNEL the global ones
+ * too, for an interrupt the caller sends; `ipi_lock` is held. */
 static void tlb_request(int c, uintptr_t start, uintptr_t end)
 {
     struct percpu *other = &cpu_table[c];
@@ -2617,8 +2619,8 @@ void smp_kernel_flush(uintptr_t start, uintptr_t end)
     if (cpus_online < 2) {
         return;
     }
-    if (start != CPU_TLB_ALL && end - start > (uintptr_t)KERNEL_FLUSH_PAGES * PAGE_SIZE) {
-        start = CPU_TLB_ALL;
+    if (start == CPU_TLB_ALL || end - start > (uintptr_t)KERNEL_FLUSH_PAGES * PAGE_SIZE) {
+        start = CPU_TLB_KERNEL;
     }
     flags = spin_lock_irqsave(&ipi_lock);
     for (c = 0; c < NR_CPUS; c++) {
@@ -2851,6 +2853,8 @@ static void smp_cpu_main(int cpu)
     }
     sched_account_start();
     self->online = 1;
+    sched_mb();
+    arch_tlb_flush_all(); /* a flush sent to the processors online passed this one over */
     sched_cache_join(cpuinfo_llc_shared(cpu), cpuinfo_siblings(cpu, CPUINFO_CORE));
     bkl_take(1);
     (void)bkl_drop();

@@ -572,6 +572,13 @@ void arch_space_load(uintptr_t root)
     space_loads++;
 }
 
+/** Count it with the reloads of the root, each of which drops every
+ * translation of the model. */
+void arch_tlb_flush_all(void)
+{
+    space_loads++;
+}
+
 /* The flushes of user translations, one each, and the span of the last. */
 static int shootdowns;
 static uintptr_t shot_start, shot_end;

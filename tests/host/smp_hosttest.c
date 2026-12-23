@@ -511,6 +511,10 @@ void arch_tlb_flush_page(uintptr_t va)
     (void)va;
 }
 
+/** Nothing: the host has no TLB. */
+void arch_tlb_flush_all(void)
+{}
+
 /* The global tick a started processor's accounting begins from. */
 volatile uint64_t kernel_ticks;
 

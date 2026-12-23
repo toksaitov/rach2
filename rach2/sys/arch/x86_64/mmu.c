@@ -26,6 +26,7 @@
 #include "../../proc/sched.h"
 
 pte_t mmu_nx;
+pte_t mmu_global;
 
 /* Set once the frame allocator is counted: from then on a table is a frame
  * from anywhere the map offers, reached through the direct map and given
@@ -203,7 +204,7 @@ static void map_image(uintptr_t from, uintptr_t to, pte_t flags)
         if (!table) {
             k_panic("init_paging: no reserved memory for the image's page tables");
         }
-        table[LEVEL_INDEX(va, 1)] = (va - KVA_IMAGE) | PTE_P | flags;
+        table[LEVEL_INDEX(va, 1)] = (va - KVA_IMAGE) | PTE_P | mmu_global | flags;
     }
 }
 
@@ -224,6 +225,15 @@ static int has_gib_pages(void)
     return (edx & (1u << 26)) != 0;
 }
 
+/** Whether the processor has global pages (CPUID 1, EDX bit 13). */
+static int has_global_pages(void)
+{
+    uint32_t edx = 0;
+
+    kcpu_id(1, NULL, NULL, NULL, &edx);
+    return (edx & (1u << 13)) != 0;
+}
+
 /**
  * Build the kernel's PML4 with the direct map and the image.
  *
@@ -233,7 +243,7 @@ static int has_gib_pages(void)
  * has them (`has_gib_pages`) and in 2 MiB pages where it does not. Its pages
  * are writable and never executable. The image is mapped in 4 KiB pages: its
  * text read-only, its read-only data read-only and not executable, its data and
- * .bss writable and not executable.
+ * .bss writable and not executable. All of it is global (PTE_GLOBAL).
  *
  * This PML4 has nothing in the lower half: the loader's tables, which map
  * the first 4 GiB at 0 too, are left once it is loaded.
@@ -245,6 +255,9 @@ static void map_direct_and_image(void)
 
     if (msr_read(MSR_EFER) & EFER_NXE) {
         mmu_nx = PTE_NX;
+    }
+    if (has_global_pages()) {
+        mmu_global = PTE_G;
     }
 
     at = table_alloc();
@@ -271,7 +284,8 @@ static void map_direct_and_image(void)
             k_panic("init_paging: no reserved memory for the direct map");
         }
         if (gib_pages) {
-            pdpt[LEVEL_INDEX(KVA_DIRECT + at, 3)] = at | PTE_P | PTE_W | PTE_PS | mmu_nx;
+            pdpt[LEVEL_INDEX(KVA_DIRECT + at, 3)] =
+                at | PTE_P | PTE_W | PTE_PS | mmu_global | mmu_nx;
             continue;
         }
         pd_phys = table_alloc();
@@ -280,7 +294,7 @@ static void map_direct_and_image(void)
         }
         pd = MMU_VIRT(pd_phys);
         for (i = 0; i < MMU_TABLE_ENTRIES; i++) {
-            pd[i] = (at + i * 2 * MIB) | PTE_P | PTE_W | PTE_PS | mmu_nx;
+            pd[i] = (at + i * 2 * MIB) | PTE_P | PTE_W | PTE_PS | mmu_global | mmu_nx;
         }
         pdpt[LEVEL_INDEX(KVA_DIRECT + at, 3)] = pd_phys | PTE_P | PTE_W;
     }
@@ -298,6 +312,22 @@ uint64_t mmu_phys_reach(void)
     return has_gib_pages() ? KVA_DIRECT_SIZE : DIRECT_2M_REACH;
 }
 
+/* CR4's enable of global pages (Intel SDM Vol. 3A, 2.5). */
+#define CR4_PGE 0x80UL
+
+/** Have the processor keep the translations of global pages through a load
+ * of CR3, where it has them. A processor started later takes the boot
+ * processor's CR4 (x86/smpboot.c). */
+static void global_pages_enable(void)
+{
+    uintptr_t cr4;
+
+    if (mmu_global) {
+        __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+        __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4 | CR4_PGE) : "memory");
+    }
+}
+
 /**
  * Build the kernel's PML4 with the direct map and the image and load it, so
  * that all of memory is reached from here, and place the frame table at the
@@ -312,6 +342,7 @@ void *mmu_frame_table(struct frame_map *map, size_t bytes)
     _boot_map = map;
     map_direct_and_image();
     arch_space_load(get_page_dir_phys(_kernel_dir));
+    global_pages_enable();
     if (frame_map_place(map, bytes, HARD_MEMORY_LIMIT, &at) == 0) {
         return phys_to_virt(at);
     }

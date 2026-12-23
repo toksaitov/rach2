@@ -173,22 +173,30 @@ typedef uint64_t pte_t;
 #define PTE_ACCESSED      0x020UL /* reached since the bit was cleared */
 #define PTE_DIRTY         0x040UL /* written since the bit was cleared */
 #define PTE_PS            0x080UL /* in a PDPT or directory entry: a 1 GiB or 2 MiB page */
+/* Bit 8, in a page's own entry: a load of CR3 keeps its translation, where
+ * CR4.PGE is set (Intel SDM Vol. 3A, 4.10.2.4). The kernel's half is the
+ * same in every address space, so its image, its heap and the direct map
+ * have it. PTE_GLOBAL is `mmu_global`, which mmu.c makes PTE_G where the
+ * processor has the bit, and 0 elsewhere. */
+#define PTE_G             0x100UL
+#define PTE_GLOBAL        mmu_global
+extern pte_t mmu_global;
 /* Bit 9: a page shared copy-on-write, as on i686. */
-#define PTE_COW           0x200UL
+#define PTE_COW        0x200UL
 /* Bit 10: a resident page of a PROT_NONE region, as on i686. */
-#define PTE_NONE          0x400UL
+#define PTE_NONE       0x400UL
 /* Bit 11: a page a read brought in zeroed, as on i686. */
-#define PTE_ZEROFILL      0x800UL
+#define PTE_ZEROFILL   0x800UL
 /* Bit 63: no instruction fetch from the page. Set only where the processor
  * has the bit and the loader turned EFER.NXE on: elsewhere it is reserved,
  * and an entry with it faults. PTE_NOEXEC, which the shared code sets on a
  * page without PROT_EXEC, is `mmu_nx`, which mmu.c makes PTE_NX or 0. */
-#define PTE_NX            0x8000000000000000UL
-#define PTE_NOEXEC        mmu_nx
+#define PTE_NX         0x8000000000000000UL
+#define PTE_NOEXEC     mmu_nx
 /* Bits 59 to 62: the page's protection key, whose rights PKRU holds where
  * CR4.PKE is set (../../fpu.h); 0, the default key, elsewhere. */
-#define PTE_PKEY          0x7800000000000000UL
-#define PTE_PKEY_SHIFT    59
+#define PTE_PKEY       0x7800000000000000UL
+#define PTE_PKEY_SHIFT 59
 extern pte_t mmu_nx;
 #define PTE_FLAGS   0xFFF0000000000FFFUL
 #define PTE_ADDR(e) ((e) & ~(pte_t)PTE_FLAGS)
