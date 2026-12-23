@@ -651,6 +651,7 @@ static void writeback_commit(struct ext2_mount *em, struct ext2_node *n, uint64_
         ext2_node_size_batch(n, offset + len);
     }
     ext2_stamp_batch(n, T_MTIME | T_CTIME);
+    n->data_changes++;
     plan->table->dirty = 1;
     if (wb->bytes == 0) {
         wb->born = tick_count();
