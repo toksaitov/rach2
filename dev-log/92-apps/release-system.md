@@ -417,7 +417,7 @@ On 2026-12-24 `run.sh` ran once in the UEFI guest, from the eighth install's end
 
 ## The tenth install
 
-Task 6900 built the system of 3fb7b9877, `later/tenth-system`, with the ninth install as what it replaces. The LENOVO does not have it yet. That commit is one sentence of `nix/Readme.md` over 82a20f064, the closed head of `later/tenth`, whose changes are the kernel's alone: without it the system would have the ninth's path, and `rach2-generation publish` arms nothing for a system that runs already.
+Task 6900 built the system of 3fb7b9877, `later/tenth-system`, with the ninth install as what it replaces. The LENOVO runs it since 03:15 on 24 December 2026 (UTC+6); the record is [2026-12-24-tenth.md](../fixups/2026-12-24-tenth.md). That commit is one sentence of `nix/Readme.md` over 82a20f064, the closed head of `later/tenth`, whose changes are the kernel's alone: without it the system would have the ninth's path, and `rach2-generation publish` arms nothing for a system that runs already.
 
 | | |
 |---|---|
@@ -430,6 +430,40 @@ No program changes. The verbs of run.sh are the seventh install's. The way back 
 `try` and `untry` are for a kernel alone on the tenth system, as those of the ninth were on the ninth. They use its twin, `/nix/store/zg1y6bdl8ra485p6ga1bdg64bi35946b-nixos-system-rach2-27.05pre-git`, built from 3fb7b9877 in the same way: 5 paths, an export of 10,940,680 bytes, 13,484 KiB and 1,084 inodes.
 
 On 2026-12-24 `run.sh` ran once in the UEFI guest, from the ninth install's end, all in memory, and passed: `load` with the 5 paths deleted first in 3 s, `trial` in 28 s, `commit` in 141 s and `back` in 34 s. `commit` ended with `volumes`, and `e2fsck` found nothing on either volume. The 19 power cuts and `try` and `untry` with these values did not run.
+
+## The eleventh install
+
+Task 6900 built the system of 216144a3e, the closed head of `later/eleventh`, with the tenth install as what it replaces. The LENOVO runs it since 04:02 on 24 December 2026 (UTC+6); the record is [2026-12-24-eleventh.md](../fixups/2026-12-24-eleventh.md). Its changes are the kernel's alone, but for one sentence of `nix/Readme.md` in it, which gives the system a path of its own.
+
+| | |
+|---|---|
+| System | `/nix/store/428cjjvvmw5n9h57rcvhipav6s0k74yg-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `b914ef089133f9382cde1e4dfefe1a4f58f4b5e1a1a1a91364d22eb95b15aa7b` |
+| Store paths that `aj5smx47` lacks | 5: an export of 10,940,808 bytes, 13,484 KiB and 1,084 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `aj5smx47` with `3828a0844238`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-11/`.
+
+`try` and `untry` are for a kernel alone on the eleventh system. They use its twin, `/nix/store/ygmzy1gzydvq3ysclg23nhg0q6n7jn62-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths, an export of 10,940,808 bytes, 13,484 KiB and 1,084 inodes.
+
+On 2026-12-24 `run.sh` ran once in the UEFI guest, from the tenth install's end, and passed: `load` with the 5 paths deleted first in 2 s, `trial` in 31 s, `commit` in 146 s and `back` in 29 s. `commit` ended with `volumes`, and `e2fsck` found nothing on either volume. The 19 power cuts and `try` and `untry` with these values did not run.
+
+## The twelfth install
+
+Task 6921 built the system of 98295ec1a, the closed head of `later/twelfth`, with the eleventh install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's alone. A line of `mk/host-fixtures.mk`, which is among the sources of the RDP server, gives the server and the system paths of their own; the server's files are the same.
+
+| | |
+|---|---|
+| System | `/nix/store/8hd7jxv24ij6084kj27wax9k4vkspqn4-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `728ef883d32911b9953b4dd95a7e08a293e1862c132c41060db1cffebfd983b3` |
+| Store paths that `428cjjvv` lacks | 20: an export of 24,908,704 bytes, 94,248 KiB and 19,941 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `428cjjvv` with `b914ef089133`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-12/`.
+
+`try` and `untry` are for a kernel alone on the twelfth system. They use its twin, `/nix/store/ndxmhhcs6g36sd0d1jxjg5kqs56p3vy6-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths, an export of 10,940,832 bytes, 13,484 KiB and 1,084 inodes.
+
+A kernel carries the number of the commit it was built from. A build of the same tree under another commit has another digest, so the values are taken from a build of the closed head itself.
+
+On 2026-12-24 `run.sh` ran once in the UEFI guest, from the eleventh install's end, all in memory, and passed: `load` with the 20 paths deleted first in 7 s, `trial` in 27 s, `commit` in 128 s and `back` in 29 s. `commit` ended with `volumes`, and `e2fsck` found nothing on either volume. The 19 power cuts and `try` and `untry` with these values did not run.
 
 ## The lock's trial
 

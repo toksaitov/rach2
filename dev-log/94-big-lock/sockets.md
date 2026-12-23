@@ -1,11 +1,20 @@
 # Sockets, TCP and packets: whose lock covers what
 
-The design of tasks 94-7.1 and 94-7.2 of [plan.md](plan.md), written before the code on 23 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The code is on `later/sockets`, over `later/timers`, aa503fbbd to 8d45f6d66. A line of ours is of f8966c15d, in `rach2/sys/network/` unless it says otherwise.
+The network left the big lock and was then split, so that packets of several processors run beside each other: four threads that each talk on a connection of their own over `lo` get three times what one gets, where before they got less than one. Each design was written before its code, on 23 and 24 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The work has four parts, and so has this page; each says what held when it was written, and a later one what changed since.
 
-What followed on the same day, packets that arrive and leave without the big lock and the calls of datagram, raw and packet sockets, is on `later/net-paths`, a51d59431 to 8c1716855, over 8d45f6d66 joined with the seventh system. It is the second half of this page, from "Packets without the big lock" on; the first half says what held before it.
+| Part of the page | Tasks of [plan.md](plan.md) | Branch | Commits | State |
+|---|---|---|---|---|
+| Sockets and TCP, down to "The races" | 94-7.1, 94-7.2 | `later/sockets`, over `later/timers` | aa503fbbd to 8d45f6d66 | in the ninth system |
+| "Packets without the big lock" and what follows it | 94-7.3, the calls of 94-7.5, the wired cards and the timers of 94-7.8 | `later/net-paths`, over 8d45f6d66 joined with the seventh system | a51d59431 to 8c1716855 | in the ninth system |
+| "Packets beside each other" | the reading of 94-7.4 and 94-7.5, and 94-7.7 | `later/net-split`, over the ninth system, f8c7f7197 | 8d5a2de71 to 6eb875237 | in `later/twelfth` |
+| "The cards' threads, a socket's life and netlink" | the wireless card and vhost-net of 94-7.8, and what 94-7.5 and 94-7.6 left | `later/net-cards`, over `later/net-paths` | 5734bfd51 to 56f19c3de | in `later/twelfth` |
+| the same, from "The making and the close of a socket" | the same | `later/net-join`, both branches over the eleventh system, 216144a3e | c139ce359 to 0f47e4500 | in `later/twelfth` |
+| the same | the same | `later/net-join` | 3a7084bbd to 02a9a9cb4 | joined with nothing, not run on the LENOVO |
+
+In the first part a line of ours is of f8966c15d, in `rach2/sys/network/` unless it says otherwise. It decides three things:
 
 * **A call keeps its socket for its whole work, and no packet waits for it.** What arrives meanwhile is left to that call, which does it before it lets the socket go. This is Linux's `lock_sock`.
-* **Only sockets and TCP leave the big lock here.** UDP, raw and packet sockets, routes, addresses, IPv6, netlink, the filters and the cards stay under it until the steps after it. Until then a call that sends takes it around the whole of what it can send at once (`net_enter`), and for a question to the routes, and a call that sends nothing does not take it, but for the close and the options that reach what stays under it (`option_needs_big`).
+* **Only sockets and TCP leave the big lock here.** UDP, raw and packet sockets, routes, addresses, IPv6, netlink, the filters and the cards stay under it until the steps after it. Until then a call that sends takes it around the whole of what it can send at once (a `net_enter` of that time, not the bracket of the third part), and for a question to the routes, and a call that sends nothing does not take it, but for the close and the options that reach what stays under it (`option_needs_big`).
 * **Nothing here touches a disk.**
 
 ## What is there now
@@ -47,7 +56,7 @@ A lookup takes the table's lock, finds the block, takes a hold, lets the table g
 
 One spinlock, `tcp_table_lock`, covers the list of blocks, the hash, the run of blocks in TIME_WAIT, the ports in use, the tree of deadlines and the list of what is owed at the end of a batch. A second, `sockets_lock`, covers the list of all sockets. Both are held for a search or a link and never across a send.
 
-Linux has a lock for each bucket of its hashes. One lock is enough while packets still come one at a time, first under the big lock and now under `net_lock`; the buckets' locks belong with the splitting of that one. The deadline of the timer is set from calls that do not have the big lock, so it is guarded by the table's lock, and the timer's function takes the big lock before any socket, as a packet does.
+Linux has a lock for each bucket of its hashes. One lock is enough while packets still come one at a time, first under the big lock and now under `net_lock`; the buckets' locks came with the splitting of that one, in the third part. The deadline of the timer is set from calls that do not have the big lock, so it is guarded by the table's lock, and the timer's function takes the big lock before any socket, as a packet does.
 
 ## The order
 
@@ -179,7 +188,7 @@ Threads that share nothing, each sending a byte to itself on a connection of its
 | 2 | 346 | 449 | 342 |
 | 4 | 301 | 297 | 674 |
 
-One thread gets 2.5 times as much as on Linux. Four get less than one alone, where on Linux they get four times as much. So these steps took the stack off the big lock, where it held up everything else, and what is left to gain for the network itself is in splitting `net_lock`.
+One thread gets 2.5 times as much as on Linux. Four get less than one alone, where on Linux they get four times as much. So these steps took the stack off the big lock, where it held up everything else, and what is left to gain for the network itself is in splitting `net_lock`, which the third part does.
 
 ## The races of a packet
 
@@ -204,20 +213,228 @@ The timer of the RTL8168 ran 131 times a second on an idle machine. The look too
 
 `ath9k`'s look does not have this fault: on a card with messages it reads no status, only the rings.
 
+## Packets beside each other
+
+The design, written before its code on 24 December 2026, over the ninth system, f8c7f7197, which holds `later/net-paths`. The code is on `later/net-split`.
+
+### Two brackets
+
+`net_lock` stays what it is: in its bracket a processor has the stack to itself. Beside it comes a second one, `net_enter`, in which it has not.
+
+* Each processor has a lock of its own, on a cache line of its own. `net_enter` takes that lock and no other. Nobody else wants it, so entering is one exchange on a line the processor already has.
+* `net_lock` takes the locks of all processors in the order of their numbers, behind one lock for those who want them all. Whoever has them finds no packet under way anywhere.
+* `net_unlock` ends either. Brackets nest on a processor as before.
+
+A packet that enters so reads the interfaces, the addresses, the routes, the rules, the filters and the bound sockets, and takes nothing for it. A change has them to itself: it changes in place and frees at once.
+
+Linux publishes a new copy of a route or an address, changes come one at a time under `rtnl_mutex` (`net/core/rtnetlink.c:76`), and the old copy is freed after a grace period of RCU. A bracket here has interrupts off from its start to its end, which is a read section of our RCU already. To take each processor's lock in turn is therefore that grace period, waited for before the change in place of after it. For the packet both are the same: it writes no line that another processor reads. The price is on the other side. A change stops every packet while it lasts, some microseconds, where Linux's stops none. For that the hundred or so places that change these records in place stay right as they are, and each kind of record can go over to copies later without a change in its readers. Linux has the same scheme where it changes in place: `percpu_down_write` (`kernel/locking/percpu-rwsem.c:227`), and the replacer of an iptables table, which waits on every processor's `xt_recseq` (`net/netfilter/x_tables.c:1455-1464`).
+
+One thing must not be: a `net_lock` bracket inside a `net_enter` one. Two processors that did it at once would wait for each other for ever. So a path moves to `net_enter` only when all it can reach either reads, or has a lock of its own from the table below. Everything else stays in `net_lock` and is right without a change, since it still has the stack to itself. The lock checker's kernel stops at the first such nesting.
+
+### What moves, and what stays
+
+| Path | Bracket |
+|---|---|
+| a send and a receive of TCP and of UDP, TCP's timer | `net_enter` |
+| a TCP segment or a UDP datagram that the loopback delivers | `net_enter` |
+| any other delivery of the loopback: ICMP, fragments, a veth's frame | `net_lock` |
+| the arrivals of a card, the timers of the other layers | `net_lock` |
+| a change of an interface, an address, a route, a rule, a filter, a binding | `net_lock` |
+
+Router advertisements, neighbour discovery and its timers change addresses and routes. They come by a card or a timer, so they have the stack to themselves.
+
+### What a packet changes
+
+| What | Guarded by | Linux 6.18.67 |
+|---|---|---|
+| the loopback backlog | one for each processor, with a lock | `softnet_data`, `backlog_lock_irq_save` (`net/core/dev.c:231`, `5381`) |
+| `lo`'s counts, the stack's counts (`net_mib`) | one record for each processor, added up by who reads | `lstats` (`drivers/net/loopback.c:97`), `snmp_fold_field` (`net/ipv4/af_inet.c:1643`) |
+| the segment TCP builds | a buffer for each processor; the checksum is taken where the bytes lie | the packet's own buffer |
+| the search for a TCP block | a lock for each group of buckets | `inet_ehash_lockp` (`include/net/inet_hashtables.h:193`) |
+| TCP's list, ports and deadlines | `tcp_table_lock`, as before | a lock for each bucket, timers of each socket |
+| a datagram socket's queue and error | a lock in the socket | `sk_receive_queue.lock` (`net/ipv4/udp.c:1770`) |
+| the bindings of UDP | nothing: changed under `net_lock` alone, found by port | `udp_hslot`, RCU (`include/net/udp.h:60`) |
+| the identification of a datagram | with DF the processor's own count, without it one atomic count | `inet_id` (`include/net/ip.h:580`), `ip_idents_reserve` (`net/ipv4/route.c:470`) |
+| a tracked connection | found under RCU; `ct_lock` for what enters and leaves the table, a lock in each flow for its state | `nf_conntrack_locks` (`net/netfilter/nf_conntrack_core.c:57`), `ct->lock` (`nf_conntrack_proto_tcp.c:1029`) |
+| the counters of a filter's rule | a lock in each counter | one for each processor (`net/netfilter/nft_counter.c:46`) |
+| the source port of a translated connection | free when chosen, and taken under `ct_lock`; the search begins at a random port, and the second of two packets that chose the same one is dropped and sent again | the same (`net/netfilter/nf_nat_core.c:649`) |
+| all that is behind a card: neighbours, datagrams held for them, the frame, the driver | `net_link`, one lock, taken when a datagram leaves by a card | `HARD_TX_LOCK` (`net/core/dev.c:4885`), `neigh->lock` (`net/core/neighbour.c:1083`) |
+
+Whoever is in a `net_lock` bracket needs none of these, since nobody else is in any bracket.
+
+### The order
+
+1. A call has a socket. It sleeps for it.
+2. The big lock.
+3. A bracket: the processor's own lock, or all of them.
+4. The spinlock in a socket, a listener's before its child's.
+5. `net_link`.
+6. `tcp_table_lock`, then a bucket's lock or `sockets_lock`; `ct_lock`, then a flow's; a datagram queue's; a backlog's.
+7. The cards' locks, wait queues, the heap.
+
+Nobody waits for the big lock, sleeps or copies from or to the user inside a bracket, of either kind. Nobody holds a lock of row 6 while it gives a packet to a socket or to a card.
+
+### Who frees when
+
+| What | Goes |
+|---|---|
+| an interface, an address, a route, a rule, a set of filters, a binding | in a `net_lock` bracket, at once: no packet is under way, and none keeps a pointer from one bracket to the next |
+| a socket, a TCP block | at the last hold, as before; a search takes its hold under the bucket's lock |
+| a datagram on a backlog | with its delivery; one whose namespace or interface has ended is emptied where it lies and freed in its turn |
+| a tracked connection | out of the table under `ct_lock`, and freed after a grace period, since a packet on another processor may have found it just before |
+
+### What a thread sends itself
+
+Each processor has a backlog, so a sender waits for no other processor's drain. What a thread puts there it still finds when its send returns: the thread keeps the number of the backlog it first put on in this call, puts the rest of the call there too, and drains that one on its return, on whatever processor it is by then. So the datagrams of one call stay in order. Only if the timer or an idle processor is in the middle of that same backlog does the return wait, as before.
+
+### The steps
+
+Each links both kernels and stands alone. The gain comes with the last, since a packet passes them all.
+
+1. The two brackets, with every path still in `net_lock`; the functions that only read take `net_enter`.
+2. What a packet writes: counts, buffers, identifications, the queue of a datagram socket, the buckets, `net_link`.
+3. Connection tracking and the filters' counters.
+4. A backlog for each processor.
+5. TCP, UDP and their deliveries by the loopback go to `net_enter`.
+
+| Step | Commit |
+|---|---|
+| 1 | 8d5a2de71 |
+| 2 | 3bd780672 |
+| 3 | 2ee6e5bff, and 152fda051 for the port of a translated connection |
+| 4 | c9a045b46 |
+| 5 | 6b8d2bae5 |
+| the host tests | 381bbd540 |
+| the comments, the Readmes and the manual pages | 6eb875237 |
+
+### Its races, forced
+
+Each once with its protection and once without, by `sockets/apart.py` and `sockets/races.sh`, with a window of 30 us at the place, or 300 for a card. The first count is of the windows, the second of those in which what the packet used changed. The first fourteen rows are of 6b8d2bae5, the last two of 152fda051.
+
+| What meets a packet | Without, x86-64 | Without, i686 |
+|---|---|---|
+| a route that goes | 2 of 4, page fault | 14,021 of 24,576 |
+| an address that goes | page fault | 257 of 12,288 |
+| a card that goes | 80 of 256, a block freed twice | 91 of 256, a block freed twice |
+| a neighbour that changes | 13,926 of 20,480 | 17,576 of 20,480 |
+| a datagram socket that closes | 209 of 32,768 | 147 of 40,960 |
+| another put on a datagram socket's queue | 63 of 256, heap broken | 131 of 2,048, heap broken |
+| the end of the connection its segment is for | 9 of 1,024, a block freed twice | 4 of 1,024, a block freed twice |
+| another frame in the same buffer | 27,131 of 40,960 | 28,821 of 40,960 |
+| another flow on its way into conntrack's table | 2,270 of 4,096, page fault | 1,087 of 2,048, page fault |
+| another packet of its flow | 389 of 40,960 | 449 of 40,960 |
+| the end of the flow it found | 34 of 45,056 | 31 of 45,056 |
+| another put on the backlog | the guest stands still | the guest stands still |
+| another segment of its connection | 269 of 8,192, wrong bytes | 402 of 12,288, wrong bytes |
+| a full accept queue, for which a packet ends its connection | 0 faults | 0 faults |
+| another choice of the same port | 3 of 1,024, 3 connections a second late | 3 of 1,024, 3 connections a second late |
+| another count by the same rule | 43,423 of 65,536, 21,286 datagrams counted of 67,986 | 43,707 of 65,536, 21,238 counted of 67,886 |
+
+With the protection nothing changed in any window on x86-64, i686 and both lock checker's kernels, which reported nothing. The two exceptions are no faults. The accept queue moves by design, and its row is for the checker's kernels: without `socket_end`'s choice of bracket both stop with `net_lock inside net_enter`, and with it neither does. In the row of the port the window watches a bucket of the table, which another port may share: on the i686 checker's kernel it changed once in 2,048, and no connection was late.
+
+The parts `e y o s c n q u` of the load ran on all four kernels of 6b8d2bae5 with 0 faults, `l` on the two checker's kernels, and `z`, connections that a rule translates and datagrams that one counts, on all four of 152fda051.
+
+### What it gives
+
+The measure of "What one lock for the stack costs", in a guest of four processors, on a host with a load of 62 on 32 threads. The middle of three rounds in turn; i686 had one.
+
+| Threads | Before, f8c7f7197 | After, 6b8d2bae5 | Linux 6.18.67 | i686 before | i686 after |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 285 | 333 | 152 | 269 | 209 |
+| 2 | 288 | 585 | 305 | 170 | 372 |
+| 4 | 199 | 1010 | 547 | 200 | 735 |
+
+Four threads get three times what one gets, and in the three rounds 2.5 to 3.0 times. Linux gets 3.6 times from one that is half as fast.
+
+### What was checked, and what it meets
+
+* **Both kernels and the lock checker's two link** at 6eb875237. The two last commits change no code of the kernel, only its comments, so the runs above hold for them.
+* **The host tests compile.** Of the 389 that are built for the machine they run on, 16 fail on the Mac, and the same 16 on f8c7f7197, for want of Linux's headers or an unpacked project; `vhost_net` and `virtio_console` are among them. Two have new rows and were run, and pass: `packet_hosttest`, a thread that changes its processor between two sends, and `conntrack_hosttest`, two packets that meet in the table and the choice of a port. No other was run.
+* **The packet fuzzer links again.** It had not since the stack's timers left the tick, for want of their model. It was not run.
+* **Not known:** its times and its answers on the LENOVO, and a card's traffic beside the loopback's on real hardware.
+* **Joined since,** with `later/net-cards` over the eleventh system, as `later/net-join`. In the host tests' `bkltimer_host.c` a timer's work runs by `t->run()` for all three kinds, `bkl_timer_event`, `net_timer_event` and `net_timer_event_beside`, and the drain follows the last two. In `wlan_dev_hosttest.c` `ip_rx_ifindex` and `ip_rx_to_host` stay out, since both are now names for a processor's own record.
+* **Code of another branch keeps its meaning,** since a `net_lock` bracket still has the stack to itself. What it must not do is take one inside `net_enter`, where the checker's kernel stops.
+
+## The cards' threads, a socket's life and netlink
+
+What still took the big lock after the packets had left it: the thread of the wireless card and that of vhost-net, the making and the close of a socket, three of its options, and netlink. The code is on `later/net-cards` and `later/net-join`.
+
+### The wireless card
+
+Two locks take the big lock's place, one for each half of the work.
+
+* **The card's own, a spinlock.** It covers what a message's handler and a look share with the worker: the interrupts' enable, the rings and queues, the BlockAck sessions, the key cache and the counts. The table of what it covers is in the driver's Readme, beside ath9k's three. Two of those are one here, since a service of the rings needs both for all its work. The third, for the power state, has nothing to guard: only the worker wakes the chip or puts it to sleep, and only while its interrupts are off.
+* **The stations', a mutex,** as cfg80211's `wiphy->mtx`. The worker holds it for each piece of work, and so does each request of nl80211, an interface's way up and down, a radio that comes or goes, and the suspend to idle. A holder may sleep, so it is taken before the big lock and never inside a bracket. A frame that arrives or leaves takes neither, only the queues' spinlocks and a bracket.
+
+A frame sent as the station disconnects stayed in the queue for the next access point. It is kept out now.
+
+### vhost-net
+
+The device has three locks where it relied on one.
+
+| Lock | Held | Linux's |
+|---|---|---|
+| `mutex` | across a request that changes the device, and across its last close | `dev->mutex` |
+| `turn` | by the thread while it works on the device | the ring's `vq->mutex` |
+| `lock`, a spinlock | for one frame's way through a ring | none: the ring's mutex covers it |
+
+A request that takes the tap or the memory away changes the device under the spinlock, waits for the turn under way to end, and only then lets the thing go. A chain of more than 1024 descriptors is refused, as on Linux, since it is walked with interrupts off. Two faults around a tap whose network namespace ends were found by the readers and repaired after, in ee57b12e2 and b3afc4b7a, which `later/twelfth` has.
+
+### The making and the close of a socket
+
+A socket's last close waited for one thing: that no other processor was about to take a reference to it. A `fork`, a `dup` and a look from `/proc` find the socket in a table of descriptors, and since `later/file-ops` they take the reference under the lock of that table, or as holders of one. So the count cannot rise from nothing, and the last close needs nobody else.
+
+The making of a socket took the lock for the control group of its process. It takes the group with a reference under `css_set_lock` now, so that the group's end waits.
+
+SO_MARK and SO_PRIORITY ask for a right in the user namespace that owns the socket's network namespace, and SO_BINDTODEVICE reads a card's name. Each does it in a bracket, in which neither ends. `FIONBIO` left the lock with the descriptors, on `later/file-ops`.
+
+### Netlink
+
+A netlink socket has its lock like any other socket: its making, binding, name, options, receive, poll and close run under that and `net_lock`. A send does not take the socket, as Linux's `netlink_sendmsg` does not, so a thread that waits in a receive holds up no other's request.
+
+The requests themselves stay under the big lock, where Linux has its RTNL. One that changes the configuration must come alone. One that lists a table reads it a bracket at a time, and must find it in the next bracket as it left it. A mutex of the configuration's own would do the same and is a step for later: the ioctls and `/proc` would have to take it too.
+
+### Which runs still hold the lock
+
+Each row of `bkl/tick` counts the runs of a timer, and it counted the network's too, which take no big lock. Nothing told the two apart. Since 0f47e4500 a fifth column, `held`, counts the runs that had it. A guest that is idle for ten seconds has 14 calls of `load`, 12 of them held. It has no card that is looked at, so `netdev` and `ath9k` have no call there; their count in an idle minute is to be read on the LENOVO.
+
+### Its races, forced
+
+A socket's, each once without its protection and once with it, by `sockets/closes.py` and `sockets/netlinks.py`, with a window of 30 us, or 300 for a card, on x86-64. The first count is of the windows, the second of those in which what is used after it changed.
+
+| Between | and what ends or changes it | Without | With |
+|---|---|---|---|
+| the copy of a descriptor, and the reference to its socket | the last close | 5 of 2,048, in another run 18 | 0 of 2,048 |
+| a socket's network namespace, and the user namespace that owns it | the namespace's end | general protection fault | 0 of 2,048 |
+| a socket's card, and the card's name | the card's end | 65 of 512 | 0 of 1,024 |
+| a process's control group, and the reference a socket takes | the group's removal | 731 of 4,096, then a processor stands still | 0 of 8,192 |
+| a netlink socket's groups, and the first bind that keeps them | a join by another thread | 37 of 8,192, 40 joins lost | 0 of 8,192 |
+| a uevent received, and its sender's port | another thread's receive on the socket | 24 of 16,384, 158 empty reads and wrong senders | 0 of 16,384 |
+| two brackets of a list of the addresses | an address that comes or goes | 48 of 8,192, and 23 faults of the next row | 0 of 16,384 |
+| the choice of a slot for the namespace a request acts in, and its taking | another request | 43 of 8,192, 13 answers from the wrong namespace | 0 of 8,192 |
+
+The card's lock is proved on the driver's model, by `ath9k_smp_hosttest`: the worker on one processor and the messages or looks on the other, each stopped at register accesses in the middle of the other's work. With the lock 80 runs of 80 pass every check of the trial; without it the trial fails. The stations' mutex is proved by `sockets/wlstress.c`, radios that come and go under scans, sends and the radio switch: a kernel without the mutex panics, and with it all four kernels run 20 s and a new radio still works. vhost-net's locks have a host test, which fails for each of four kernels with one of them left out.
+
+### What was checked
+
+* **Both kernels and the lock checker's two link** at 02a9a9cb4.
+* **All parts of the load `socks.c` ran on all four** with 0 faults and no report. Its parts `w`, `j` and `N` are new, for the rows above. `z` runs first or alone: it fills the table of 2,048 tracked connections, and a part after it that opens many waits for them to end, on the older kernels too.
+* **Host tests:** at 7617cafe4 the 53 that either branch changed or that use the model of the timers, and at 02a9a9cb4 the 18 that its files touch. All pass.
+* **By reading, for the join:** some 630 functions can run inside `net_enter`. None takes `net_lock`, sleeps, waits for the big lock or copies from or to the user, and each variable they write has a lock, is a processor's own, or is a count or flag that may be a little wrong.
+* **Two faults found so and repaired.** `net_unlock` lowered its depth before it gave the locks back, so that an NMI in between whose record goes to netconsole would have given them back twice (f4e43798b, not forced). The close of a netlink socket took the stations' mutex inside a bracket (56f19c3de, reported by the lock checker).
+* **Not checked:** the sixteen races of "Packets beside each other" again on the join, times, and 3a7084bbd to 02a9a9cb4 on the LENOVO.
+
 ## What is left
 
 Under the big lock:
 
-* The close of a socket, since `fork`, `dup` and a peek at a descriptor still rely on it, and the making of an IPv4 or IPv6 socket, for its group.
-* Netlink, `sendfile` and `splice` on a stream, `FIONBIO`, and SO_MARK given with a message.
+* A netlink request, for the reason above, and the close of a netlink socket that a family of generic netlink or a registered protocol follows, or that is in a network namespace other than the first.
+* `sendfile`, and `splice` between a pipe and a socket.
+* SO_ATTACH_BPF, for the program's reference, and the kernel's own ping.
 * The changes of routes, addresses, interfaces and rules, beside `net_lock`.
-* The wireless card's thread and vhost-net's.
 
-Under `net_lock`, one processor at a time:
+Under `net_lock`, with the stack to one processor and every other packet waiting:
 
-* Routes, neighbours, addresses and devices, which a packet should read without a lock while one mutex covers the changes, as Linux's RCU and `rtnl_lock` do (94-7.4).
-* The buckets of TCP's hash and of the datagram sockets, and a packet's buffers, which are one for the whole stack in TCP, ARP and ICMP.
-* Filters, connection tracking and translation, whose tables a packet changes (94-7.7).
-* The loopback backlog, one queue for all processors. Linux has one for each, which also ends the wait of a sender for another processor's drain.
-
-These do not help one by one. A packet passes all of them, so it runs beside another only when the last of them is off the one lock.
+* What arrives by a card, and the timers of ARP, neighbour discovery and fragments. A card with one queue is polled by one processor at a time anyway, and its driver holds one bracket over a batch, so two cards wait for each other and a card's batch holds up the loopback.
+* ICMP, fragments, raw sockets and a veth's frames.
+* The binding, connecting and closing of a datagram socket, the close of a listener, and every change of an interface, an address, a route, a rule or a filter.

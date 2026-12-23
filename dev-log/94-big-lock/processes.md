@@ -76,7 +76,7 @@ Twenty-five races of a start and an end, once each on x86-64, i686 and the kerne
 
 ## The commit of an execve
 
-`later/exec-commit` begins it, over `later/fork`. The commit still holds the big lock there.
+`later/exec-commit` does it. The parts to `79d20cb5e` are in the eleventh system, and `e5e9f426a`, over that system, takes the commit out of the big lock.
 
 * **Done: one end of the other threads at a time.** `exec_one_thread` asks whether the process ends or another thread runs a new program, and marks its own, in one hold of the signal state's lock, as Linux's `de_thread`. Two threads that ran a program beside an `exit_group` or a SIGTERM: 31,587 programs ran and 18,037 processes ended in three guests, each with the status of one of the two.
 * **Done: `exec_update_lock`.** The commit holds it to write from the new credentials to the new address space. `process_vm_readv`, `process_vm_writev`, `process_madvise`, `kcmp`, `pidfd_getfd` and `get_robust_list` hold it to read from their look at the rights until they have what they asked for. None of them waits for a user's memory with it.
@@ -84,5 +84,18 @@ Twenty-five races of a start and an end, once each on x86-64, i686 and the kerne
 * **Done: the readers of `/proc`,** 79d20cb5e. Each judges the reader and takes what it shows in one hold of `exec_update_lock`, as Linux does for these files. A process that turned into a set-user-ID root program and back, read by strangers through 18 kinds of file, gave 442 wrong answers in 17 s without the lock and none with it on x86-64, i686 and the kernel with the lock checker. `mem`, `auxv`, `wchan`, the open of `exe` and a file reached through `cwd` or `root` were not seen wrong without it either. An open through `/proc/PID/fd` compared the effective user alone and asks the whole ptrace check now.
 * **Done: `cred_guard_mutex`,** 93ff6a417, which Linux holds from the first look at the program to the end of the call. It keeps out `PTRACE_ATTACH`, a filter for all threads (`SECCOMP_FILTER_FLAG_TSYNC`) and a second thread's `execve`. Without it 20 programs with set-user-ID ran as root under the filter or the tracer of their caller, with it none in 3,158 rounds.
 * **The order of the locks:** `cred_guard_mutex` comes first and `exec_update_lock` last. A walk through `/proc` can come to a reader with a mount's namespace lock held, so who holds `exec_update_lock` takes no such lock, does not sleep and asks the heap for nothing: it takes references, and makes the text after it has let go.
-* **Left: `proc_alarm_take`,** which counts on the big lock against the clock's tick between the alarm's move and the exchange of the ids.
+* **Done: the commit without the big lock,** e5e9f426a. The call holds it from the path to the open program. After that three parts take it for themselves: the alarm's move with the exchange of the ids, in one hold, since the clock's signals are posted under it (`exec_take_leader`); a close whose file type needs it; and the end of the thread's io_uring requests, only when there are any.
+* **Done: a process found by its number meanwhile,** de5411d66 with a30f05c8a, in the eleventh. A call that met the old leader's record just after the exchange answered `ESRCH` for a process that lives, and a `kill` was lost: 46 of 9.1 million forced calls on the tenth, 20 of 6.2 million on i686, none after. The first form of the repair took a thread that a `clone` still builds for such a leader, and lost signals to it; loop s found that by reading and repaired it.
 * `sig_group_stop` reads the leader after it has let go of the signal state's lock. That needs no change: it runs in a live thread of the process, and an `execve` takes the leader's place only once every other thread has ended.
+
+Measured on e5e9f426a against 216144a3e, the closed eleventh, which differ in the commit alone. Two guests of 4 processors ran side by side, each on 4 cores of its own, which they exchanged at each of 12 rounds, on a busy host:
+
+| `execve` of a small program | Before, middle and least, us | After |
+|---|---:|---:|
+| 1 at once | 32.4, 26.1 | 31.1, 26.3 |
+| 2 at once | 61.7, 39.5 | 65.9, 41.0 |
+| 4 at once | 150.8, 127.2 | 117.2, 95.1 |
+
+The same kernel run against itself differs in the middle by up to 16% in these rows, so only the last row shows a gain.
+
+The loads ran once each on x86-64, i686, the kernel with the lock checker, and with an i386 program on x86-64: an `execve` beside a sharer of its descriptors, timers, io_uring, moves between control groups, `prlimit` and readers of `/proc`, 1,511 to 1,898 images, and all families together with swap and too little memory. 0 faults, no report. A debugger counted 109 io_uring requests that ended in the commit in 1,100 calls, so that path is met.

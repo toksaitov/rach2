@@ -39,7 +39,7 @@ The names' rows hold it for 1.08 s, 47%. Holds of 0.1 ms and more were a fifth o
 | places that take it inside a call that began without it | 154 in 56 files | 0 |
 | tables of file operations that run under it | 76 of 87; on `later/file-ops` 69 | 0 |
 | waits for it in a start of Steam | 0.48, 0.62 s | none, and the waits for the locks in its place under 0.1 s |
-| processors that run the network's stack at once | 1 | all |
+| processors that run the network's stack at once | 1; on `later/net-split` all, for the TCP and UDP that programs send and the loopback delivers | all |
 | the longest hold with interrupts off in a step of a driver's thread | the whole USB step; on `later/usb-lock` the wait for the big lock before a report | the interrupt's own part |
 | reports of the lock-order checker over the loads below | 1, a pulled USB stick; on `later/usb-lock` 0 | 0 |
 
@@ -127,6 +127,8 @@ The cure: each service gets a timer or a thread of its own, on any processor, an
 In Linux a socket has a lock, and a queue for what arrives while a program holds it (`net/core/sock.c:3729`, `3743`; `net/ipv4/tcp_ipv4.c:2215`, `2385`). Connections, routes and devices are found under RCU (`net/ipv4/inet_hashtables.c:527`, `net/ipv4/route.c:2750`). Neighbours have a lock each (`net/core/neighbour.c:96`), and changes of devices go under one mutex (`net/core/rtnetlink.c:76`). Each processor polls its cards by itself (`net/core/dev.c:7750`, `7915`).
 
 What else suffers: the remote desktop, downloads, games played online, and every other call while many packets arrive. A start of a program hardly does: sockets hold the lock for 42 ms.
+
+The cure is written: the ninth system's network needs no big lock for a packet, and on `later/net-split` the packets of several processors run beside each other (94-7).
 
 The cure is Linux's scheme as it is. It is the largest single piece.
 
@@ -256,7 +258,11 @@ Done, and in the ninth system: the first commits of `later/no-passes` came with 
 
 Unix sockets, which stand beside these, are done, d96456a39 on `later/unix-sockets`, joined with the seventh system 39723e030 and not installed; [unix-sockets.md](unix-sockets.md) has the figures. Their big lock was one list of all sockets under one lock: a datagram beside 1000 idle sockets takes 0.53 us in place of 6.6. The inode number and the walk of a path still take the big lock and go with `later/sockets` and `later/one-walk`.
 
-Done on `later/sockets` and `later/net-paths`, not installed: 1, 2, 3, the calls of 5, and of 8 the wired cards, virtio, the loopback and the network's timers. A packet arrives and leaves under `net_lock` alone, a spinlock now, one processor at a time. [sockets.md](sockets.md) has the figures and what is left: 4, 6, 7, the wireless stack, and the splitting of `net_lock`, which pays only once a packet meets no lock that all processors share.
+Done on `later/sockets` and `later/net-paths`, both in the ninth system: 1, 2, 3, the calls of 5, and of 8 the wired cards, virtio, the loopback and the network's timers. A packet arrives and leaves under `net_lock` alone, a spinlock there, one processor at a time.
+
+Done on `later/net-split`, 6eb875237 over the ninth system: `net_lock` is split, and with it what a packet reads of 4 and 5, and of 7 the filters, connection tracking and translation. TCP and UDP that programs send and the loopback delivers run on all processors at once, and four threads get 1010 bytes a millisecond where they got 199 and Linux gets 547. The arrivals of a card, ICMP, fragments, raw sockets and veths still have the stack to themselves. [sockets.md](sockets.md) has the design, the races and the figures.
+
+Done on `later/net-cards` and `later/net-join`, 02a9a9cb4 over the eleventh system: of 8 the wireless card and vhost-net, the making and the close of a socket, and of 6 all but the answer to a request. Both branches are in `later/twelfth` up to 0f47e4500. What is left is in [sockets.md](sockets.md) too: the changes of 4 and 5 and netlink's requests, which are still the big lock's, `sendfile` and `splice` on a socket, the bridge, and a card's arrivals beside each other.
 
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 
@@ -268,7 +274,7 @@ Done on `later/sockets` and `later/net-paths`, not installed: 1, 2, 3, the calls
 
 ### 94-9 The rest (fault 1; 12 tasks)
 
-1. Signals. 2. Ids and limits. 3. Scheduling. 4. Time and timers. The sleeps and a timer descriptor's read, setting and asking are done, 219e1fc16 on `later/sleeps-signals`, over the seventh system and not installed ([timers-graphics.md](timers-graphics.md), chapter 2): while another processor holds the lock 60 ms, a sleep of 1 ms ends 0.1 ms late in place of 59. 5. System V and message queues. 6. io_uring. 7. Reclaim, swap and the memory policies. 8. Mounts, after #6899. 9. FAT, exFAT, KRFFS, overlay and FUSE. 10. Terminals and input. Input is done, 4079e29af on `later/input-lock`, over `later/sixth` and not installed, and [input.md](input.md) has the figures: a USB report's longest wait for the big lock went from 15.4 and 48.7 ms to none. The terminals are done, b60b68fc6 on `later/tty-lock`, over the seventh system and not installed, but for the console's output and keys, the opens and last closes, and the sessions; [terminals.md](terminals.md) has the figures: 4000 bytes of output in each of four pseudo-terminals at once take 15 to 18 us in place of 122 to 128. 11. Cameras, the DRM's rest and the frame buffers; the queued pictures and the question for the master are done, a7a3f8a5c on `later/drm-queues`, over `later/timer-lists` and not installed ([timers-graphics.md](timers-graphics.md), chapter 4). 12. KVM and VFIO.
+1. Signals. 2. Ids and limits. Both are done, 958060fe0 on `later/signals`, over the closed eleventh system and not installed; [signals.md](signals.md) has the counts, the faults found and how it joins the next systems. 3. Scheduling. 4. Time and timers. The sleeps and a timer descriptor's read, setting and asking are done, 219e1fc16 on `later/sleeps-signals`, over the seventh system and not installed ([timers-graphics.md](timers-graphics.md), chapter 2): while another processor holds the lock 60 ms, a sleep of 1 ms ends 0.1 ms late in place of 59. 5. System V and message queues. 6. io_uring. 7. Reclaim, swap and the memory policies. 8. Mounts, after #6899. 9. FAT, exFAT, KRFFS, overlay and FUSE. 10. Terminals and input. Input is done, 4079e29af on `later/input-lock`, over `later/sixth` and not installed, and [input.md](input.md) has the figures: a USB report's longest wait for the big lock went from 15.4 and 48.7 ms to none. The terminals are done, b60b68fc6 on `later/tty-lock`, over the seventh system and not installed, but for the console's output and keys, the opens and last closes, and the sessions; [terminals.md](terminals.md) has the figures: 4000 bytes of output in each of four pseudo-terminals at once take 15 to 18 us in place of 122 to 128. 11. Cameras, the DRM's rest and the frame buffers; the queued pictures and the question for the master are done, a7a3f8a5c on `later/drm-queues`, over `later/timer-lists` and not installed ([timers-graphics.md](timers-graphics.md), chapter 4). 12. KVM and VFIO.
 
 ### 94-10 The lock (1 task; waits for all but 94-11)
 
@@ -298,7 +304,7 @@ All of it runs in guests with their disks in memory, on 2 and 4 processors and o
 | 94-2, 94-5 | `fork`, `exec` and exit in a loop beside readers of `/proc/PID`, `ptrace`, `kill` and reclaim; an inode found again while its last hold goes; freed records filled with a pattern (`missing-pages`, `forkfilemusl`, `forkyieldmusl`, `vforkmusl`, `ptracemusl`, `cowracemusl`) |
 | 94-3, 94-4 | make, link, rename and remove in the same two directories beside walks, `rmdir`, unmounts and changes to read-only (`renlockmusl`, `tmpwalkmusl`, `inotifyloadmusl`); `ext2cut`, since what is written, and when, must stay the same |
 | 94-6 | `dup2` and close beside use in another thread (`closeheldmusl`, `lockstressmusl`); descriptors passed over a socket |
-| 94-7 | connect, accept, close and reset beside each other; a route, an address and a card taken away under traffic |
+| 94-7 | connect, accept, close and reset beside each other; a route, an address and a card taken away under traffic; two packets at one queue, one flow, one buffer. Forced, each with its protection and without ([sockets.md](sockets.md)) |
 | 94-8 | a stick pulled while it is written; every interrupt lost; a full log; `clockloadmusl` |
 | 94-9 | each part's own loads (`sigmusl`, `sigwakemusl`, `devptsracemusl`) |
 | 94-11 | a wake while the thread is still leaving its processor; a change of affinity, policy, nice value or group beside wakes and the balance; a signal beside a deadline; a real-time thread that becomes ready while every processor is busy |
