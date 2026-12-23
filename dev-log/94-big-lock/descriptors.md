@@ -144,12 +144,14 @@ So a program could hear the names of files in a directory it may not read: the w
 
 **Not run:** the suites and the host tests. Those that include the changed files link by hand. Four did not on the seventh system: `vgpublob` and `vgpublob64` lacked the model of the timers that a display's vertical blank starts there, and `unix` had `kirq_enabled` twice, from two loops' repairs of one fault. These are repaired here; for `poll_deadline` the branch has the commit of another loop. The ext2 tests and the ext2 fuzzer link with the new name. The buffers were tried with those of `/dev/udmabuf` and the kernel's own test fences, not with the graphics chip's.
 
+**Read by a second loop,** m3, at a3abab036 against the seventh system: yes, with no fault found. What it looked for is on #6912, 23 December, 22:59 UTC+6.
+
 ## Beside the other branches
 
 Tried by `git merge-tree` at 21:44 from the head on the seventh system, with nothing written. Most branches meet it in `rach2/sys/proc/Readme.md` and `later/one-walk` in `rach2/sys/fs/Readme.md`, where additions stand side by side. In code:
 
 * **`later/net-paths`, `rach2/sys/syscall.c`:** in `sys_ioctl` both sides stay, `fs_ioctl_none` first. **`rach2/sys/syscall_fs.c`:** `file_poll_unlocked` stays as here, and its line for a socket becomes `return fd_is_stream(e);`.
-* **`later/tty-lock`, `rach2/sys/syscall.c`:** a comment. The code merges by itself.
+* **`later/tty-lock`, `rach2/sys/syscall.c`:** a comment, whose words of both sides stay. The code merges by itself, that of its repair `later/tty-lock-stat` c4eb4bd24 too.
 * **`later/thread-end`, `rach2/sys/proc/pidfd.c` and `tgroup.h`,** as `later/process-list` before it: its side is right in each place. It finds a process by `proc_named_ref`, and RCU keeps the record. Its `pidfd_new` then reads the thread's number and serial under the list lock, as `ref_of_task` does here, since an exec changes both. It has yet to meet the seventh system, with which 19 other files conflict. Of those, `rach2/sys/io/inotify.c` is right as here, with `current_proc->cred->ruid` where `inotify_open` reads the user's number.
 * **`later/eighth`,** still being made at 21:32, `later/input-lock`, `later/unix-sockets` and `later/run-queues`: none in code.
 
