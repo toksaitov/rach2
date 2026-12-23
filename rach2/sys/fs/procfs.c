@@ -8208,38 +8208,37 @@ int sysfs_pci_is_vga(int key)
     return sysfs_pci_ident(key, &id) == 0 && (id.class >> 8) == 0x0300u;
 }
 
-uint64_t sysfs_pci_bar_size(int key, int bar)
+/** The length of BAR `bar` of the function `key`, 0 for none, with whether it
+ * is prefetchable memory in `*prefetch` (`pci_resource_size`). */
+static uint64_t pci_bar_of(int key, int bar, int *prefetch)
 {
-    struct pci_resource r;
-
     if (bar < 0 || bar >= SYSFS_PCI_BARS || !sysfs_pci_real(key)) {
         return 0;
     }
-    pci_resource((uint8_t)(key >> 8), (uint8_t)((key >> 3) & 31), (uint8_t)(key & 7), bar, &r);
-    return r.flags ? r.end - r.start + 1u : 0;
+    return pci_resource_size((uint8_t)(key >> 8), (uint8_t)((key >> 3) & 31), (uint8_t)(key & 7),
+                             bar, prefetch);
+}
+
+uint64_t sysfs_pci_bar_size(int key, int bar)
+{
+    int prefetch;
+
+    return pci_bar_of(key, bar, &prefetch);
 }
 
 int sysfs_pci_attr_present(int key, int attr)
 {
-    struct pci_resource r;
-    int bar;
+    int bar, prefetch;
 
     if (attr == SYSFS_PCI_BOOT_VGA) {
         return sysfs_pci_is_vga(key);
     }
     if (attr >= SYSFS_PCI_RESOURCE0 && attr < SYSFS_PCI_ATTRS) {
         bar = (attr - SYSFS_PCI_RESOURCE0) % SYSFS_PCI_BARS;
-        if (sysfs_pci_bar_size(key, bar) == 0) {
+        if (pci_bar_of(key, bar, &prefetch) == 0) {
             return 0;
         }
-        if (attr >= SYSFS_PCI_RESOURCE0_WC) {
-            pci_resource((uint8_t)(key >> 8), (uint8_t)((key >> 3) & 31), (uint8_t)(key & 7), bar,
-                         &r);
-            return arch_pte_wc() != PTE_NOCACHE &&
-                   (r.flags & (PCI_IORESOURCE_MEM | PCI_IORESOURCE_PREFETCH)) ==
-                       (PCI_IORESOURCE_MEM | PCI_IORESOURCE_PREFETCH);
-        }
-        return 1;
+        return attr < SYSFS_PCI_RESOURCE0_WC || (prefetch && arch_pte_wc() != PTE_NOCACHE);
     }
     return 1;
 }

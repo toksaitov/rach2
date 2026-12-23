@@ -1714,6 +1714,16 @@ void pci_resource(uint8_t bus, uint8_t device, uint8_t function, int i, struct p
     }
 }
 
+/** The length and kind of the same resources, as the walk's list has them. */
+uint64_t pci_resource_size(uint8_t bus, uint8_t device, uint8_t function, int i, int *prefetch)
+{
+    struct pci_resource r;
+
+    pci_resource(bus, device, function, i, &r);
+    *prefetch = (r.flags & PCI_IORESOURCE_MEM) && (r.flags & PCI_IORESOURCE_PREFETCH);
+    return r.flags ? r.end - r.start + 1u : 0;
+}
+
 /* The last port access of the resourceN rows: its port, width and value,
  * and the value a read returns, the port's number with its width above. */
 static uint32_t port_at, port_width, port_value;
