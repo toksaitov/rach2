@@ -13,8 +13,8 @@
  * the disk.
  *
  * The reader is a callback so the same code runs in the kernel over a block
- * device, in the USB pump over its cache of sectors, and in the host tests
- * and fuzz harnesses over a table in memory.
+ * device and over a USB stick's own reads, and in the host tests and fuzz
+ * harnesses over a table in memory.
  */
 
 #ifndef _PARTITION_H_

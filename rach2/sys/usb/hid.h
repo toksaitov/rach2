@@ -85,13 +85,13 @@ int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids);
 int hid_report_size(int device, int iface);
 
 /**
- * Take one report from interface `iface` of `device`, in the USB pump;
- * `length` is how much arrived. In the report protocol it is read as
- * Linux reads one (`hid_input_report`). In the boot protocol a keyboard's
- * report goes to the input layer as the key events of the keys that went
- * down or came up since its last report, and a mouse's as one packet of
- * its buttons, movement and wheel (`mouse_report`); a boot report shorter
- * than its layout is dropped.
+ * Take one report from interface `iface` of `device`, in a pass of the USB
+ * thread, with interrupts off; `length` is how much arrived. In the report
+ * protocol it is read as Linux reads one (`hid_input_report`). In the boot
+ * protocol a keyboard's report goes to the input layer as the key events of
+ * the keys that went down or came up since its last report, and a mouse's as
+ * one packet of its buttons, movement and wheel (`mouse_report`); a boot
+ * report shorter than its layout is dropped.
  */
 void hid_report(int device, int iface, const uint8_t *report, int length);
 

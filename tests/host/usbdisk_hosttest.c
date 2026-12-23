@@ -190,6 +190,10 @@ void k_udelay(uint32_t usec)
     (void)usec;
 }
 
+/** Do nothing: a request of the model's stick has its answer at once. */
+void usb_serve_idle(void)
+{}
+
 /** Drop a moved view's cached blocks, which the disk layer's scan does under
  *  a lock; on the host one scan runs at a time and no cache exists. */
 int bcache_invalidate(block_device_t *dev)

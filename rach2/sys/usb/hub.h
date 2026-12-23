@@ -4,8 +4,8 @@
  * A hub is a device whose ports the core enumerates like the root
  * controller's. The core hands a configured hub here; this driver reads its
  * descriptor, powers its ports, watches its change endpoint, and answers the
- * core's port operations for the devices below it. Every call runs in the
- * USB pump, with interrupts off.
+ * core's port operations for the devices below it. Every call runs in a
+ * pass of the USB thread, under the big lock.
  */
 #ifndef _USB_HUB_H_
 #define _USB_HUB_H_
@@ -44,7 +44,7 @@ int hub_attach(struct xhci_ctrl *hc, int index, int device, int interface, int p
  */
 void hub_detach(int index);
 
-/** Step every hub by `elapsed_ms`, from the pump, and give back the record of
+/** Step every hub by `elapsed_ms`, in a pass, and give back the record of
  * each detached hub whose core entry is free. */
 void hub_step(uint32_t elapsed_ms);
 

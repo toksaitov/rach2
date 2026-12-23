@@ -3,10 +3,10 @@
  * drivers: speeds, endpoints, transfers, completions and a device's place in
  * the tree.
  *
- * Nothing in the stack waits after bring-up. The pump drains each
- * controller's events from the timer tick and from the controller's
- * interrupt, both with interrupts off, so an operation that spun on a
- * controller would stop the clock and the scheduler with it. A transfer is
+ * Nothing in the stack waits after bring-up. One thread drains every
+ * controller's events and steps every device under the big lock, so an
+ * operation that spun on a controller would stop the other devices, and
+ * whoever waits for the lock, with it. A transfer is
  * queued by `xhci_submit` and its end reported by `xhci_poll`; a port reset
  * and each controller command are begun by one call and found finished by
  * another, and the caller advances as a state machine.

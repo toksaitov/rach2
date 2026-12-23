@@ -85,7 +85,7 @@ These options exist for the suites, which use them to bring about a fault or a b
 | `rach2.vconpanic` | Once the virtio console carries the console, take its transmit side's lock as a processor that a panic stops would hold it, and panic; the panic's text must still reach the port ([hvc(4)](../man/man4/hvc.4)). |
 | `rach2.strings` | Before the first program, check `k_memcpy`, `k_memset` and `k_memmove` over 68 lengths at four source and four destination offsets, with the bytes around each range required unchanged. |
 | `rach2.hubslow=MS` | Wait `MS` milliseconds between two ports of a hub scan. |
-| `rach2.msidrop=N` | Silence every USB controller's interrupts at the `N`th, so that the timer's pump alone serves them. |
+| `rach2.msidrop=N` | Silence every USB controller's interrupts at the `N`th, so that the timer's looks and the USB thread's polls alone find what they do. |
 | `rach2.hcfail=N`, `rach2.nicfail=N` | Refuse the `N`th xHCI controller or network card, counting from 0. |
 | `rach2.wsim=N` | Make `N` software Wi-Fi radios, 1 to 4, wsim0 onwards, once the wireless station layer is up; a program carries their frames through `/dev/wsim` ([wsim(4)](../man/man4/wsim.4)). |
 | `rach2.ath9k_noani` | Leave the Atheros Wi-Fi card's noise immunity at the levels its tables set, the first thing to try if its rate stays at 1 Mbit/s ([ath9k](sys/network/driver/ath9k/Readme.md)). |

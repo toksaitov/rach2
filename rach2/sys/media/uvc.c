@@ -138,10 +138,9 @@ struct uvc_xfer {
 #define UVC_STREAM_FAILED  2
 
 /*
- * A camera. The pump (`attach`, `completion`, `gone`, `detach`) and the
- * V4L2 calls in process context share it; process context holds the big
- * lock, as every system call does, and touches what the pump touches with
- * interrupts off, so the pump runs on neither processor meanwhile
+ * A camera. The USB thread's passes (`attach`, `completion`, `gone`,
+ * `detach`) and the V4L2 calls in process context share it, and both hold
+ * the big lock, so neither runs in the middle of the other
  * (`../usb/Readme.md`). The video device owns the camera record, and the
  * function keeps its reference to the video device until `detach`.
  */
@@ -671,10 +670,10 @@ static const struct sysfs_attr uvc_discarded_attr = {"uvc_discarded", 0444, uvc_
 
 /**
  * Add the VideoControl interface's `uvc_discarded` file, once, from process
- * context, since sysfs takes heap under the big lock and the pump runs with
- * interrupts off. The interface's directory is the USB core's, and goes
- * with the device, taking the file with it; the file reads the camera's
- * slot, not its record, so it is safe after the record has gone.
+ * context, since sysfs may sleep and a pass may not. The interface's directory
+ * is the USB core's, and goes with the device, taking the file with it; the
+ * file reads the camera's slot, not its record, so it is safe after the record
+ * has gone.
  */
 static void uvc_publish(struct uvc_camera *cam)
 {
