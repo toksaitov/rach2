@@ -422,6 +422,12 @@ struct process {
      * between its last check and the hold (`walk_keep_take` in vfs.c);
      * freed with the keeps. */
     struct walk_keep *walk_spare;
+    /* The operations on mounts the thread has begun and not ended
+     * (`vfs_enter`), and whether it has left detached mounts for the end of
+     * its call to reap, since a thread on a mount would wait there for itself
+     * (`reap_after_walks` in vfs.c). */
+    int32_t mount_ops;
+    int mounts_due;
     /* Set once this process has been reported for running out of mappings, so
      * the diagnostic is said once and not once per failed call; an exec
      * clears it. */
