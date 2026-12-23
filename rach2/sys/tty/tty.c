@@ -88,26 +88,23 @@ void tty_init(struct tty *t, n_tty_out_fn sink, void *sink_ctx)
     t->vhangups = 0;
 }
 
-/** Signal the processes of `pgid`, with the big lock held, from a call or
- * an interrupt, each through its leader, zombie or not, as Linux
+/** Signal the processes of `pgid`, from a call or an interrupt, each through
+ * its leader, zombie or not, as Linux
  * 6.12.115's __kill_pgrp_info does (kernel/signal.c:1478-1479). Only the
  * group of the lifetime `serial` is taken, as Linux walks one struct pid's
  * list, which stays empty once its group has ended. A process whose threads
  * have all ended and a kernel thread take nothing; a process's unfinished
- * forks get the signal (`signal_post_multi`). The list lock is held
- * throughout, as Linux's kill_pgrp holds `tasklist_lock`. */
-void tty_signal_group(int pgid, uint64_t serial, int signo)
+ * forks get the signal (`signal_post_multi`). */
+void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
 {
     process_t *p;
     struct k_siginfo info;
-    uint32_t flags;
 
     if (pgid == 0) {
         return;
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    flags = tasklist_read_lock();
     pgrp_for_each(p, (uint32_t)pgid)
     {
         process_t *target = signal_process_target(p);
@@ -116,6 +113,15 @@ void tty_signal_group(int pgid, uint64_t serial, int signo)
             signal_post_multi(target, signo, &info);
         }
     }
+}
+
+/** The list lock is held throughout, as Linux's kill_pgrp holds
+ * `tasklist_lock`. */
+void tty_signal_group(int pgid, uint64_t serial, int signo)
+{
+    uint32_t flags = tasklist_read_lock();
+
+    tty_signal_group_locked(pgid, serial, signo);
     tasklist_read_unlock(flags);
 }
 

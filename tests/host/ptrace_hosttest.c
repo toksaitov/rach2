@@ -3,6 +3,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/proc/child_signal.c rach2/sys/proc/siginfo.c
+ * host-deps: tests/host/compat/proc_children_host.c
  *
  * A register-set request holds the stop across its iovec and payload
  * copies. During either copy a sibling request cannot resume the tracee,
@@ -256,6 +257,8 @@ static void setup(void)
     self.tg = &self_group;
     self.state = PROC_RUNNING;
     self_group.live = 1;
+    self_group.threads = &self;
+    tracee_group.threads = &tracee;
     self.next = &tracee;
     tracee.pid = tracee.tgid = 11;
     tracee.ruid = 7;

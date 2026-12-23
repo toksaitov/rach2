@@ -704,12 +704,14 @@ static void memory_attach(struct cgroup *from, struct cgroup *to, struct process
     struct process *p;
 
     (void)from;
+    rcu_read_lock();
     tgroup_for_each(p, thread->tg)
     {
         if (cgroup_member(p) == to) {
             p->memcg = rec_of(to);
         }
     }
+    rcu_read_unlock();
     spin_unlock_irqrestore(&memcg_lock, flags);
 }
 

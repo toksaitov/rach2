@@ -444,6 +444,21 @@ int cgroup_live(const struct process *thread)
            !proc_is_kthread(thread) && thread->pid != 0;
 }
 
+struct process *cgroup_live_thread(const struct process *p)
+{
+    struct process *t;
+
+    rcu_read_lock();
+    tgroup_for_each(t, p->tg)
+    {
+        if (cgroup_live(t)) {
+            break;
+        }
+    }
+    rcu_read_unlock();
+    return t;
+}
+
 /** Replace a thread's membership while the scheduler cannot charge it. */
 static void membership_set(struct process *thread, struct cgroup *group)
 {
@@ -475,7 +490,7 @@ static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
 {
     struct process *p;
     unsigned int n = 0;
-    uint32_t irq = sched_lock_take();
+    uint32_t flags = tasklist_read_lock(), irq = sched_lock_take();
 
     tgroup_for_each(p, thread->tg)
     {
@@ -486,6 +501,7 @@ static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
         }
     }
     sched_lock_give(irq);
+    tasklist_read_unlock(flags);
     if (from != &root) {
         from->threads -= n;
     }
@@ -501,9 +517,7 @@ int cgroup_move(struct cgroup *to, struct process *thread)
     unsigned int i, n;
     int rc;
 
-    for (thread = thread->tg->threads; thread && !cgroup_live(thread);
-         thread = thread->group_link.next) {
-    }
+    thread = cgroup_live_thread(thread);
     if (!thread) {
         return -ESRCH;
     }
@@ -691,14 +705,10 @@ static int show_cgroup(struct procfs_text *t, int pid)
         return -ESRCH;
     }
     if (p->pid == p->tgid) {
-        struct process *thread;
+        struct process *thread = cgroup_live_thread(p);
 
-        tgroup_for_each(thread, p->tg)
-        {
-            if (cgroup_live(thread)) {
-                p = thread;
-                break;
-            }
+        if (thread) {
+            p = thread;
         }
     }
     path = kmalloc(4096);

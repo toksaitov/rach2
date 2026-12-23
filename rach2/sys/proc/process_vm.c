@@ -445,7 +445,7 @@ long sys_process_madvise(isr_params_t *params)
  * pending SIGKILL also counts, as Linux's complete_signal makes it fatal to
  * the group; during exec only the exec'ing thread's does, since the
  * SIGKILLs exec posts to the other threads end them without ending the
- * process. */
+ * process. The caller holds the list lock. */
 static int pvm_dying(const struct tgroup *tg)
 {
     const process_t *p;
@@ -456,9 +456,24 @@ static int pvm_dying(const struct tgroup *tg)
     if (tg->exiting || (tg->pending & KSIG_BIT(SIGKILL))) {
         return 1;
     }
-    for (p = proc_list; p; p = p->next) {
-        if (p->tg == tg && (!tg->exec_task || p == tg->exec_task) &&
-            (p->sig_pending & KSIG_BIT(SIGKILL))) {
+    tgroup_for_each(p, tg)
+    {
+        if ((!tg->exec_task || p == tg->exec_task) && (p->sig_pending & KSIG_BIT(SIGKILL))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/** Whether a process other than `tg` has the address space `mm` and is not
+ * dying (`pvm_dying`). The caller holds the list lock. */
+static int pvm_shared_alive(const struct mm *mm, const struct tgroup *tg)
+{
+    const process_t *p;
+
+    proc_for_each(p)
+    {
+        if (p->mm == mm && p->tg != tg && p->state != PROC_ZOMBIE && !pvm_dying(p->tg)) {
             return 1;
         }
     }
@@ -477,11 +492,11 @@ static int pvm_dying(const struct tgroup *tg)
  */
 long sys_process_mrelease(isr_params_t *params)
 {
-    const process_t *p;
-    process_t *t;
+    process_t *p, *t;
     struct mm *mm = NULL;
+    uint32_t flags;
     int32_t rc;
-    int dying;
+    int dying = 0;
 
     if ((uint32_t)SC_ARG(params, 1) != 0) {
         return -EINVAL;
@@ -491,28 +506,31 @@ long sys_process_mrelease(isr_params_t *params)
         return rc;
     }
     t = pidfd_process(t);
-    for (p = proc_list; t && p && !mm; p = p->next) {
-        if (p->tg == t->tg && p->state != PROC_ZOMBIE) {
-            mm = p->mm;
+    if (!t) {
+        return -ESRCH;
+    }
+    flags = tasklist_read_lock();
+    tgroup_for_each(p, t->tg)
+    {
+        mm = p->state != PROC_ZOMBIE ? proc_get_mm(p) : NULL;
+        if (mm) {
+            break;
         }
     }
+    if (mm && !mm->reaped) {
+        dying = pvm_dying(t->tg) && !pvm_shared_alive(mm, t->tg);
+    }
+    tasklist_read_unlock(flags);
     if (!mm) {
         return -ESRCH;
     }
-    dying = !mm->reaped && pvm_dying(t->tg);
-    for (p = proc_list; dying && p; p = p->next) {
-        if (p->mm == mm && p->tg != t->tg && p->state != PROC_ZOMBIE && !pvm_dying(p->tg)) {
-            dying = 0;
-        }
+    rc = dying || mm->reaped ? 0 : -EINVAL;
+    if (dying) {
+        (void)mem_oom_reap(mm, 0);
     }
-    if (!dying) {
-        return mm->reaped ? 0 : -EINVAL;
-    }
-    if (!mm_get_live(mm)) {
-        return 0;
-    }
-    (void)mem_oom_reap(mm, 0);
     mm_put(mm);
-    vm_file_reap();
-    return 0;
+    if (dying) {
+        vm_file_reap();
+    }
+    return rc;
 }

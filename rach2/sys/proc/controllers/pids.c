@@ -52,10 +52,12 @@ static long live_threads(const struct process *thread)
     const struct process *t;
     long n = 0;
 
+    rcu_read_lock();
     tgroup_for_each(t, thread->tg)
     {
         n += cgroup_live(t) ? 1 : 0;
     }
+    rcu_read_unlock();
     return n;
 }
 

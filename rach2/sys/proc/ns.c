@@ -1011,14 +1011,22 @@ uint32_t pid_named(uint32_t pid)
     const struct pidns *v = proc_pidns(current_proc);
     const struct pid_held *h;
     const process_t *p;
+    uint32_t flags, kid = 0;
 
     if (v == &init_pidns || pid == 0) {
         return pid;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (p->state != PROC_UNUSED && pid_in(p, v) == pid) {
-            return p->pid;
+            kid = p->pid;
+            break;
         }
+    }
+    tasklist_read_unlock(flags);
+    if (kid != 0) {
+        return kid;
     }
     for (h = pids_held; h; h = h->next) {
         if (pid_number(h->ns, h->nr, h->kid, v) == pid && pid_held_by_group(h->kid, NULL)) {
@@ -1041,11 +1049,17 @@ static int pidns_held(const struct pidns *ns, uint32_t n)
 {
     const struct pid_held *h;
     const process_t *p;
+    uint32_t flags = tasklist_read_lock();
 
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         if (p->pidns && pid_in(p, ns) == n) {
-            return 1;
+            break;
         }
+    }
+    tasklist_read_unlock(flags);
+    if (p) {
+        return 1;
     }
     for (h = pids_held; h; h = h->next) {
         if (pid_number(h->ns, h->nr, h->kid, ns) == n) {
@@ -1093,6 +1107,7 @@ void ns_reaper_gone(const process_t *p)
     struct pidns *ns = p->pidns;
     struct k_siginfo info;
     process_t *q;
+    uint32_t flags;
 
     if (!ns || ns->reaper != p->pid) {
         return;
@@ -1101,11 +1116,14 @@ void ns_reaper_gone(const process_t *p)
     ns->adding = 0;
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    for (q = proc_list; q; q = q->next) {
+    flags = tasklist_read_lock(); /* as Linux's zap_pid_ns_processes */
+    proc_for_each(q)
+    {
         if (q != p && q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && pid_in(q, ns) != 0) {
             signal_post_thread(q, SIGKILL, &info);
         }
     }
+    tasklist_read_unlock(flags);
 }
 
 /* ---- making namespaces ---- */

@@ -402,10 +402,10 @@ static fd_table_t *files_copy(fd_table_t *src)
  * from an interrupt as well. The shell's resume disables the scheduler, so
  * anything left runnable or holding a lock then would run no further, and
  * the next program would wait on it forever. A zombie is reaped as `wait`
- * reaps one, taken off the zombies before its release, which may sleep
- * (`proc_release`), and the walk starts again after each, since the list
- * may have changed while it slept. Kernel threads and the idle record are
- * not user processes and stay, a kernel thread being one that
+ * reaps one, taken off the zombies under the list lock before its release,
+ * which may sleep (`proc_release`), and the walk starts again after each,
+ * since the list may have changed while it slept. Kernel threads and the
+ * idle record are not user processes and stay, a kernel thread being one that
  * `proc_is_kthread` names, even while it is marked in a call. A user
  * process that has given up its address space in the call that ends it
  * (`proc_exit_cleanup`) may be asleep there, in a file's release, and is
@@ -423,8 +423,10 @@ static void proc_end_others(void)
     for (;;) {
         process_t *p;
         int alive = 0;
+        uint32_t flags = tasklist_write_lock();
 
-        for (p = proc_list; p; p = p->next) {
+        proc_for_each(p)
+        {
             if (p->tg == current_proc->tg || p == proc_idle) {
                 continue;
             }
@@ -444,6 +446,9 @@ static void proc_end_others(void)
         }
         if (p) {
             p->state = PROC_UNUSED;
+        }
+        tasklist_write_unlock(flags);
+        if (p) {
             proc_release(p);
             continue;
         }
@@ -6965,25 +6970,29 @@ static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
  * current thread is on no processor while the caller holds the big lock,
  * since a thread ends and switches away with the lock held, so its stack is
  * free to take. The release of the address space may sleep, and another
- * reaper may run then, so a record is taken off the zombies first, and the
- * walk starts again after each one, since the list may have changed under
- * it.
+ * reaper may run then, so a record is taken off the zombies first, under
+ * the list lock, and the walk starts again after each one, since the list
+ * may have changed under it.
  */
 static void reap_threads(void)
 {
     process_t *p;
+    uint32_t flags;
 
     while (proc_dead_threads != 0) {
-        for (p = proc_list; p; p = p->next) {
+        flags = tasklist_write_lock();
+        proc_for_each(p)
+        {
             if (p != current_proc && p->state == PROC_ZOMBIE && p->pid != p->tgid &&
                 !(p->ptrace & PT_TRACED)) {
+                p->state = PROC_UNUSED;
                 break;
             }
         }
+        tasklist_write_unlock(flags);
         if (!p) {
             return;
         }
-        p->state = PROC_UNUSED;
         proc_dead_threads--;
         proc_thread_fold(p);
         proc_release(p);
@@ -9633,47 +9642,34 @@ int32_t munmap_shm(uintptr_t addr, const struct shmem *sh, size_t size)
 }
 
 /**
- * Count each address space once, however many threads share it. The mark
- * is private to a pass under the big lock, as in `paging_zap_where`. If a
- * region lock must be waited for, begin a new pass: the process list may
- * have changed. The caller holds the segment throughout. A segment with
- * no file mappings has no attachments.
+ * Count each address space once, however many threads share it
+ * (`struct space_walk`). The caller holds the segment and the big lock,
+ * which lets one count run at a time but goes during a wait for a space's
+ * regions' lock, so a count that waited begins again. A segment with no file
+ * mappings has no attachments.
  */
 uint32_t shm_attaches(const struct shmem *sh)
 {
     static uint32_t walks;
-    const process_t *p;
+    struct space_walk w;
     struct mm *mm;
-    uint32_t n, walk;
+    uint32_t n;
     const vma_t *r;
 
 again:
     if (sh->maps == 0) {
         return 0;
     }
-    if (walks == 0xFFFFFFFFUL) {
-        for (p = proc_list; p; p = p->next) {
-            if (p->mm) {
-                p->mm->shm_walk = 0;
-            }
-        }
-        walks = 0;
-    }
-    walk = ++walks;
+    walks = SPACE_MARK_NEXT(walks);
+    space_walk_begin(&w, offsetof(struct mm, shm_walk), walks);
     n = 0;
-    for (p = proc_list; p; p = p->next) {
-        mm = p->mm;
-        if (!mm || mm->shm_walk == walk) {
-            continue;
-        }
+    while ((mm = space_walk_next(&w)) != NULL) {
         if (!mmap_read_trylock(mm)) {
-            mm_get(mm);
             mmap_read_lock(mm);
             mmap_unlock(mm);
-            mm_put(mm);
+            space_walk_end(&w);
             goto again;
         }
-        mm->shm_walk = walk;
         for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
             n += r->pgoff == 0 && filemap_shmem(r->file) == sh;
         }

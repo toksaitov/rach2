@@ -3384,17 +3384,9 @@ long sys_sysinfo(isr_params_t *params)
     uint32_t avg[3];
     struct swap_counts swap;
     uint64_t ram, bytes;
-    int n = 0;
 
     if (!SC_ARG(params, 0)) {
         return -EFAULT;
-    }
-    {
-        const process_t *p;
-
-        for (p = proc_list; p; p = p->next) {
-            n++;
-        }
     }
     k_memset(&u, 0, sizeof(u));
     u.si.uptime = (long)tick_div(tick_count(), TICK_HZ, NULL);
@@ -3415,7 +3407,7 @@ long sys_sysinfo(isr_params_t *params)
     u.si.bufferram = (unsigned long)((uint64_t)bcache_resident() * (PAGE_SIZE / u.si.mem_unit));
     u.si.totalswap = (unsigned long)(swap.total * (PAGE_SIZE / u.si.mem_unit));
     u.si.freeswap = (unsigned long)(swap.free * (PAGE_SIZE / u.si.mem_unit));
-    u.si.procs = (uint16_t)n;
+    u.si.procs = (uint16_t)proc_records();
     u.si.pad = 0;
     u.si.totalhigh = 0;
     u.si.freehigh = 0;

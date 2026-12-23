@@ -4,7 +4,8 @@
  *
  * host-deps: rach2/sys/tty/n_tty.c rach2/sys/wcwidth.c
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_held.c
- * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The test's `schedule` runs a producer only after the consumer has blocked,
@@ -284,18 +285,6 @@ process_t *get_process(uint32_t pid)
         }
     }
     return NULL;
-}
-
-/** The table's list lock, which nothing contends in the model. */
-uint32_t tasklist_read_lock(void)
-{
-    return 0;
-}
-
-/** Let go of nothing: `tasklist_read_lock` took nothing. */
-void tasklist_read_unlock(uint32_t flags)
-{
-    (void)flags;
 }
 
 /** The record of the group `pgid` after `after` in the table, or its first

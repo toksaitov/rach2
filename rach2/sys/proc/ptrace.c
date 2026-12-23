@@ -665,17 +665,21 @@ static void ptrace_unpark(process_t *t)
 static int group_privileged(const struct tgroup *tg, const process_t *covered)
 {
     const process_t *t;
-    int live = 0;
+    uint32_t flags = tasklist_read_lock();
+    int privileged = 0;
 
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == tg && t->state != PROC_ZOMBIE && t->state != PROC_UNUSED) {
-            if (!proc_capable(t, CAP_SYS_PTRACE) && !(covered && proc_caps_cover(t, covered, 0))) {
-                return 0;
+    tgroup_for_each(t, tg)
+    {
+        if (t->state != PROC_ZOMBIE && t->state != PROC_UNUSED) {
+            privileged =
+                proc_capable(t, CAP_SYS_PTRACE) || (covered && proc_caps_cover(t, covered, 0));
+            if (!privileged) {
+                break;
             }
-            live = 1;
         }
     }
-    return live;
+    tasklist_read_unlock(flags);
+    return privileged;
 }
 
 int ptrace_tracer_privileged(const process_t *t)
@@ -1146,7 +1150,8 @@ static process_t *ptrace_lookup(uint32_t pid, uint32_t *kid)
         return get_process_ref(pid);
     }
     flags = tasklist_read_lock();
-    for (t = proc_list; t; t = t->next) {
+    proc_for_each(t)
+    {
         if (t->state != PROC_UNUSED && pid_seen_by(current_proc, t->pid) == pid) {
             *kid = t->pid;
             proc_ref_get(t);

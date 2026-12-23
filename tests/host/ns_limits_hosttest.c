@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/tasklist_none.c
  *
  * The test includes both sources whole. Its mount table holds the boot's
  * permanent mounts and the records the rows make, and its unmount lets a

@@ -59,17 +59,23 @@ static int thread_frozen(const struct process *t)
 static int frozen_now(struct cgroup *group, const struct process *gone)
 {
     const struct process *t;
+    uint32_t flags;
+    int frozen = 1;
 
     if (!freezer_of(group)->effective) {
         return 0;
     }
-    for (t = proc_list; t; t = t->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(t)
+    {
         if (t != gone && cgroup_live(t) && !thread_frozen(t) &&
             cgroup_contains(group, cgroup_member(t))) {
-            return 0;
+            frozen = 0;
+            break;
         }
     }
-    return 1;
+    tasklist_read_unlock(flags);
+    return frozen;
 }
 
 /** Set cgroup.events' frozen of `group` from what it is now, and tell the
@@ -142,12 +148,14 @@ static void freezer_attach(struct cgroup *from, struct cgroup *to, struct proces
     struct process *t;
     int thawed = 0;
 
+    rcu_read_lock();
     tgroup_for_each(t, thread->tg)
     {
         if (cgroup_live(t)) {
             thawed |= thread_set(t, to);
         }
     }
+    rcu_read_unlock();
     if (thawed) {
         wq_wake_all(&freeze_wq);
     }
@@ -210,6 +218,7 @@ static int32_t freeze_write(struct cgroup *group, void *state, const void *buf, 
     struct cgroup *g;
     struct process *t;
     long long v;
+    uint32_t flags;
     int thawed = 0;
 
     if (!cgroup_parent(group) || k_strtoll(buf, count, &v) || v < 0 || v > 1) {
@@ -219,11 +228,14 @@ static int32_t freeze_write(struct cgroup *group, void *state, const void *buf, 
     for (g = group; g; g = walk_next(g, group)) {
         freezer_of(g)->effective = freezer_of(g)->freeze || freezer_of(cgroup_parent(g))->effective;
     }
-    for (t = proc_list; t; t = t->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(t)
+    {
         if (cgroup_live(t) && cgroup_contains(group, cgroup_member(t))) {
             thawed |= thread_set(t, cgroup_member(t));
         }
     }
+    tasklist_read_unlock(flags);
     if (thawed) {
         wq_wake_all(&freeze_wq);
     }

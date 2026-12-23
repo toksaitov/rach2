@@ -43,8 +43,8 @@ struct tgroup {
     struct process *leader; /* its id is the process id */
     /* Every published record of the process, oldest first, by `group_link`,
      * as Linux's `thread_head`. A record joins and leaves it under the list
-     * lock and the signal state's lock, so a walk holds either
-     * (`tgroup_for_each`). */
+     * lock and the signal state's lock, so a walk holds either, or runs
+     * under RCU (`tgroup_for_each`). */
     struct process *threads;
     /* Unique for the boot, from 1: names the lifetime of the process id, so
      * that a process group given that id later is not taken for this

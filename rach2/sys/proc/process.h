@@ -1148,17 +1148,18 @@ typedef struct process process_t;
  * it. Any other reader takes it, and what it goes on to use without the lock
  * it counts under it (`proc_get_mm`). It is taken inside the process list's
  * lock and outside a descriptor table's and a `fs_struct`'s (the lock order
- * in Readme.md).
+ * in Readme.md). An unsigned long has a pointer's width in the host tests of
+ * 32-bit code too, whose uintptr_t has not.
  */
 static __inline__ uint32_t task_lock(const process_t *p)
 {
-    return spin_lock_irqsave(&((process_t *)(uintptr_t)p)->alloc_lock);
+    return spin_lock_irqsave(&((process_t *)(unsigned long)p)->alloc_lock);
 }
 
 /** Give back the record's lock of `p`, with the flags `task_lock` gave. */
 static __inline__ void task_unlock(const process_t *p, uint32_t flags)
 {
-    spin_unlock_irqrestore(&((process_t *)(uintptr_t)p)->alloc_lock, flags);
+    spin_unlock_irqrestore(&((process_t *)(unsigned long)p)->alloc_lock, flags);
 }
 
 /* `in_syscall` in a system call's body, from the dispatcher's entry to its
@@ -1299,7 +1300,8 @@ void proc_set_last_pid(uint32_t pid);
  * `t`. The caller holds the list lock or the signal state's lock, both of
  * which a change of the list takes, as Linux's changes of `thread_head` hold
  * `tasklist_lock` and `siglock` (kernel/fork.c, copy_process; kernel/exit.c,
- * __unhash_process); or the big lock. */
+ * __unhash_process); or it is in a read section of RCU, as Linux's
+ * `for_each_thread` may be, and may then miss a thread that joins meanwhile. */
 #define tgroup_for_each(t, group) \
     for ((t) = (group)->threads; (t) != NULL; (t) = (t)->group_link.next)
 
@@ -1369,6 +1371,11 @@ process_t *proc_tracees(uint32_t tgid);
  * or as its session when `sessions` is nonzero. Records still being built
  * are PROC_UNUSED. The caller holds the big kernel lock. */
 int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone);
+
+/** The records published and not yet freed, each thread's, those being built
+ * and the zombies among them, as Linux's `nr_threads` counts its tasks; a
+ * count that may change as it is read. */
+uint32_t proc_records(void);
 
 /* The running process, `current_proc`, is the running processor's
  * (percpu.h). */
@@ -1754,8 +1761,9 @@ void proc_thread_gone(process_t *p);
  * parent of `member`, which ends (`ignored` is `member`), or the process that
  * ends and leaves `member`, its child, to another (`ignored` NULL), after
  * the child has its new parent. The link counted only when `parent` is in
- * another group of the same session. The caller holds the big lock; called
- * by `reparent_children`. Defined in orphan.c.
+ * another group of the same session. The caller holds the list lock, as
+ * kill_orphaned_pgrp's holds `tasklist_lock`; called by
+ * `reparent_children`. Defined in orphan.c.
  */
 void pgrp_orphan_signal(const process_t *member, const process_t *parent, const process_t *ignored);
 
