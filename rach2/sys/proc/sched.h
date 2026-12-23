@@ -98,7 +98,7 @@ int sched_is_enabled(void);
 void schedule(void);
 
 /**
- * Make `p`, new or stopped, ready to run: an ordinary thread on the
+ * Make `p`, a new thread, ready to run: an ordinary thread on the
  * fair queue of the processor Linux's select_task_rq_fair gives it
  * (`fair_select_cpu`), a new one placed as wake_up_new_task places it, a
  * real-time one on the list of the processor it last ran on, or of one its
@@ -117,13 +117,13 @@ void schedule(void);
  * sent no kick and
  * switches at its next sleep or service point. An idle target records its
  * reschedule request for the idle loop, which checks it before halting.
- * The state is not tested: this is for a new thread, and for a stopped one,
- * which only the big lock's holder stops and makes ready. A blocked thread,
+ * The state is not tested. A thread that has run, blocked or stopped,
  * which several may race for, is made ready the same way by
- * `sched_wake_blocked`, `sched_wake_signal` or `sched_wake_due`, which test
- * the state under the thread's lock, so that one of them makes it ready: two
- * that queued it, the second when it was ready already, could leave it on
- * one processor's queue and counted on another's.
+ * `sched_wake_blocked`, `sched_wake_stopped`, `sched_wake_signal` or
+ * `sched_wake_due`, which test the state under the thread's lock, so that
+ * one of them makes it ready: two that queued it, the second when it was
+ * ready already, could leave it on one processor's queue and counted on
+ * another's.
  */
 void sched_make_ready(process_t *p);
 
@@ -167,9 +167,10 @@ int sched_wake_blocked(process_t *p);
  * state under the thread's own lock, as Linux's `signal_wake_up_state` wakes
  * a TASK_WAKEKILL sleeper through `try_to_wake_up`'s test: a SIGKILL posted
  * without the big lock may end a stop at the same moment as a holder of it,
- * and one of them makes the thread ready. A thread in any other state is
- * left as it is. Interrupts may be on or off; the caller holds no spinlock
- * that comes after the threads' own.
+ * a SIGCONT, an attach or a tracer's request, and one of them makes the
+ * thread ready. A thread in any other state is left as it is. Interrupts may
+ * be on or off; the caller holds no spinlock that comes after the threads'
+ * own.
  */
 void sched_wake_stopped(process_t *p);
 

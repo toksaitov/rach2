@@ -340,9 +340,7 @@ static void ptrace_restop(process_t *t)
         t->ptrace &= ~PT_LISTEN;
         t->ptrace_signo = 0;
         t->ptrace_status = 0;
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     }
 }
 
@@ -552,9 +550,7 @@ static void ptrace_detach(process_t *t, int sig)
     if (t->ptrace_status != 0) {
         t->ptrace_signo = sig;
         t->ptrace_status = 0;
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     }
     if (t->tg->stop && !t->exit_begun) {
         ptrace_signal_wake(t);
@@ -644,12 +640,7 @@ static int ptrace_listen(process_t *t)
  */
 static void ptrace_unpark(process_t *t)
 {
-    uint32_t flags = kirq_save();
-
-    if (t->state == PROC_STOPPED) {
-        sched_make_ready(t);
-    }
-    kirq_restore(flags);
+    sched_wake_stopped(t);
 }
 
 /**
@@ -796,9 +787,7 @@ static void ptrace_unfreeze(process_t *t)
 
     t->ptrace &= ~PT_FROZEN;
     if (t->ptrace_status == 0 || kill_pending(t)) {
-        if (t->state == PROC_STOPPED) {
-            sched_make_ready(t);
-        }
+        sched_wake_stopped(t);
     } else if ((t->ptrace & (PT_LISTEN | PT_INTERRUPT)) == (PT_LISTEN | PT_INTERRUPT)) {
         ptrace_restop(t);
     }

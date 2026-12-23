@@ -5159,8 +5159,8 @@ static void sig_job_control(process_t *target, int signo)
                     continue;
                 }
                 t->stop_seen = 0;
-                if (t->state == PROC_STOPPED && t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
-                    sched_make_ready(t);
+                if (t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
+                    sched_wake_stopped(t);
                 }
             }
             tg->leader->jc_status = 0xffff; /* WIFCONTINUED */
