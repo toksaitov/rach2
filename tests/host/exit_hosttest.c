@@ -195,12 +195,13 @@ int ip_loop_pending(void)
 
 /** Check that the ring is delivered once, with interrupts off, after the
  * files close and before death is published. */
-void ip_loop_drain_from(int from)
+int ip_loop_drain_from(int from)
 {
     CHECK(from == IP_LOOP_FROM_CALL && irq_off, "the ring is delivered with interrupts off");
     CHECK(closed && !cwd_released && child.state != PROC_ZOMBIE,
           "the ring is delivered after the files close and before death is published");
     loop_drained++;
+    return 1;
 }
 
 static int listed;      /* the list lock is held to write */

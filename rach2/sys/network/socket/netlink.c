@@ -1739,7 +1739,7 @@ static int watching;
 
 /* The time of the next comparison, ten a second while a socket listens. */
 static void watch_run(void);
-static struct bkl_timer watch_timer = BKL_TIMER_INIT(watch_run, BKL_TICK_NETLINK);
+static struct bkl_timer watch_timer = NET_TIMER_INIT(watch_run, BKL_TICK_NETLINK);
 static int watch_timed; /* whether it is started; under net_lock */
 static struct nl_build watch_b;
 
@@ -2926,21 +2926,21 @@ static int32_t addr6_change(const uint8_t *req, uint16_t type, uint16_t flags, u
 static int32_t ns_addr_change(struct netdev *nd, uint32_t ip, uint32_t prefix, uint16_t type,
                               uint16_t flags)
 {
+    uint32_t lock;
+
     if (ip != 0x7F000001u || (type == RTM_NEWADDR && prefix != 8)) {
         return -EOPNOTSUPP;
     }
-    if (type == RTM_DELADDR) {
-        if (nd->ip != ip) {
-            return -EADDRNOTAVAIL;
-        }
-        nd->ip = nd->mask = 0;
-        return 0;
+    if (type == RTM_DELADDR && nd->ip != ip) {
+        return -EADDRNOTAVAIL;
     }
-    if (nd->ip == ip) {
+    if (type != RTM_DELADDR && nd->ip == ip) {
         return (flags & NLM_F_EXCL) ? -EEXIST : 0;
     }
-    nd->ip = ip;
-    nd->mask = 0xFF000000u;
+    lock = net_lock();
+    nd->ip = type == RTM_DELADDR ? 0 : ip;
+    nd->mask = type == RTM_DELADDR ? 0 : 0xFF000000u;
+    net_unlock(lock);
     return 0;
 }
 

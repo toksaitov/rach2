@@ -2100,6 +2100,13 @@ void socket_ref(struct socket *sock)
     check(0, "unexpected socket reference");
 }
 
+/** No descriptor is a socket: 0. */
+int fd_net_unlocked(const fd_entry_t *e)
+{
+    (void)e;
+    return 0;
+}
+
 /** Fail the row: no row has a socket. */
 void socket_unref(struct socket *sock)
 {

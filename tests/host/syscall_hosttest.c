@@ -49,8 +49,6 @@ static long sys_clock_getres(isr_params_t *params);
 static long sys_clock_nanosleep(isr_params_t *params);
 static long sys_setitimer(isr_params_t *params);
 static long sys_getitimer(isr_params_t *params);
-static int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
-                          const uint8_t *buf, uint16_t len);
 static int32_t clock_now(int32_t clk, int64_t *sec, int32_t *nsec);
 static long sys_accept4(isr_params_t *params);
 static long sys_bind(isr_params_t *params);
@@ -745,13 +743,13 @@ int netconf_is_broadcast(uint32_t ip)
 }
 
 /** Answer as the row says: the result of IP's send. */
-int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, const uint8_t *payload,
-           uint16_t plen, const struct net_txopt *opt)
+int udp_tx(const struct socket *s, net_addr_t ip, uint16_t port, uint8_t *dgram, uint16_t plen,
+           const struct net_txopt *opt)
 {
     (void)s;
     (void)ip;
     (void)port;
-    (void)payload;
+    (void)dgram;
     (void)plen;
     (void)opt;
     return udp_answer;
@@ -786,6 +784,25 @@ uint64_t socket_deadline(const struct socket *sock, int send)
     (void)sock;
     (void)send;
     return 0;
+}
+
+/** Have the socket: one thread runs, and nothing arrives by itself. */
+void socket_lock(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** Let the socket go. */
+void socket_unlock(struct socket *sock)
+{
+    (void)sock;
+}
+
+/** A stream's wait, whose socket the model does not let go. */
+int socket_stream_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t deadline)
+{
+    (void)deadline;
+    return wq_wait_event(&sock->waiters, cond, arg);
 }
 
 /** A socket's wait with no time limit: `wq_wait_event`, as socket.c's. */
@@ -863,7 +880,7 @@ static void connects(void)
         completion = ends[i].state;
         completion_error = ends[i].error;
         sock.tcb = NULL;
-        CHECK(do_connect(3, 16, 16) == ends[i].want, "blocking connect result");
+        CHECK(do_connect(&entry, 16, 16) == ends[i].want, "blocking connect result");
         CHECK(sock.tcb && sock.tcb->so_error == 0, "the error is given once");
     }
     completion_error = 0;
@@ -872,10 +889,10 @@ static void connects(void)
     completion = TCP_CLOSE_WAIT;
     immediate = 1;
     sock.tcb = NULL;
-    CHECK(do_connect(3, 16, 16) == 0, "completed nonblocking connect");
+    CHECK(do_connect(&entry, 16, 16) == 0, "completed nonblocking connect");
     immediate = 0;
     sock.tcb = NULL;
-    CHECK(do_connect(3, 16, 16) == -EINPROGRESS, "pending nonblocking connect");
+    CHECK(do_connect(&entry, 16, 16) == -EINPROGRESS, "pending nonblocking connect");
     CHECK(!connect_done(&sock), "pending handshake stays asleep");
     sock.tcb = NULL;
     CHECK(connect_done(&sock), "removed connection wakes caller");
@@ -2243,7 +2260,7 @@ static void sleep_expired_at_signal(void)
  */
 static void queue_full(void)
 {
-    static const uint8_t data[64];
+    static uint8_t data[UDP_HDR_SIZE + 64];
     struct socket s;
     net_addr_t dst;
 
@@ -2252,11 +2269,11 @@ static void queue_full(void)
     dst.family = AF_INET;
     s.local_port = 1024;
     udp_answer = -ENOBUFS;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == 64, "a lost datagram is sent");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == 64, "a lost datagram is sent");
     udp_answer = 0;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == 64, "a datagram is sent");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == 64, "a datagram is sent");
     udp_answer = -ENETUNREACH;
-    CHECK(dgram_send(&s, dst, 7, data, sizeof(data)) == -ENETUNREACH, "no route is an error");
+    CHECK(dgram_send(&s, dst, 7, data, 64, NULL) == -ENETUNREACH, "no route is an error");
     CHECK(dgram_sent(-ENOBUFS, 8) == 8, "a raw datagram lost is sent");
     CHECK(dgram_sent(-EMSGSIZE, 8) == -EMSGSIZE, "a raw datagram too long is an error");
 }
@@ -2439,13 +2456,13 @@ static int stream_sends;
 
 /** Answer the row's next call from `stream_answer`, no more than `len`
  * bytes, and -EPIPE past its two. */
-int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, int nonblock)
+int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, uint64_t deadline)
 {
     int32_t answer;
 
     (void)s;
     (void)buf;
-    (void)nonblock;
+    (void)deadline;
     if (stream_sends >= 2) {
         return -EPIPE;
     }
@@ -2453,13 +2470,23 @@ int socket_tcp_send(struct socket *s, const uint8_t *buf, int len, int nonblock)
     return answer > len ? len : answer;
 }
 
-/** Read element `i` of the vector at the offset `uvec` of user memory, in
- * the host's layout: 0, or -EFAULT outside it. */
-int iov_fetch(struct kernel_iovec *iov, uintptr_t uvec, uint32_t i)
+/** Copy the vector of `count` elements at the offset `uvec` of user memory,
+ * in the host's layout, into `iov`: the bytes it holds, or -EFAULT outside
+ * it. */
+long iov_import(struct kernel_iovec *iov, uintptr_t uvec, int count, int prefault)
 {
-    return copy_from_user(iov, (const void __user *)(uvec + i * sizeof(*iov)), sizeof(*iov)) != 0
-               ? -EFAULT
-               : 0;
+    long total = 0;
+    int i;
+
+    (void)prefault;
+    for (i = 0; i < count; i++) {
+        if (copy_from_user(&iov[i], (const void __user *)(uvec + (unsigned)i * sizeof(*iov)),
+                           sizeof(*iov)) != 0) {
+            return -EFAULT;
+        }
+        total += (long)iov[i].iov_len;
+    }
+    return total;
 }
 
 /** Put a vector of `n` elements of the lengths `lens` at offset 512 of user
@@ -2499,21 +2526,22 @@ static void stream_sendmsg(void)
     stream_answer[1] = -EPIPE;
     stream_sends = 0;
     sigpipes = 0;
-    CHECK(sendmsg_stream(3, 512, 2, 0) == 4 && stream_sends == 2 && sigpipes == 0,
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == 4 && stream_sends == 2 && sigpipes == 0,
           "a sendmsg whose second element fails returns the first's count with no SIGPIPE");
     stream_answer[0] = -EPIPE;
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 2, 0) == -EPIPE && sigpipes == 1,
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == -EPIPE && sigpipes == 1,
           "a sendmsg whose first element fails with EPIPE posts SIGPIPE");
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 2, MSG_NOSIGNAL) == -EPIPE && sigpipes == 1,
+    CHECK(sendmsg_stream(&entry, 512, 2, MSG_NOSIGNAL) == -EPIPE && sigpipes == 1,
           "and one under MSG_NOSIGNAL posts none");
     stream_vector(empty, 2);
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 2, 0) == -EPIPE && stream_sends == 1 && sigpipes == 2,
+    CHECK(sendmsg_stream(&entry, 512, 2, 0) == -EPIPE && stream_sends == 1 && sigpipes == 2,
           "a sendmsg of empty elements after a shutdown is EPIPE, with SIGPIPE");
     stream_sends = 0;
-    CHECK(sendmsg_stream(3, 512, 0, MSG_NOSIGNAL) == -EPIPE && stream_sends == 1 && sigpipes == 2,
+    CHECK(sendmsg_stream(&entry, 512, 0, MSG_NOSIGNAL) == -EPIPE && stream_sends == 1 &&
+              sigpipes == 2,
           "and one of no element under MSG_NOSIGNAL is EPIPE with none");
     entry.sock = NULL;
 }
@@ -2533,24 +2561,25 @@ static void raw_shutdown(void)
     entry.type = FD_TYPE_SOCKET;
     entry.sock = &sock;
     wakes_all = 0;
-    CHECK(do_shutdown(3, SHUT_RD) == -ENOTCONN && sock.shutdown == SOCK_RCV_SHUTDOWN &&
+    CHECK(do_shutdown(&entry, SHUT_RD) == -ENOTCONN && sock.shutdown == SOCK_RCV_SHUTDOWN &&
               wakes_all == 1,
           "a raw socket with no peer takes SHUT_RD, wakes its waiters and is ENOTCONN");
     sock.connected = 1;
-    CHECK(do_shutdown(3, SHUT_WR) == 0 && sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN),
+    CHECK(do_shutdown(&entry, SHUT_WR) == 0 &&
+              sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN),
           "and one with a peer takes SHUT_WR and succeeds");
-    CHECK(do_shutdown(3, 3) == -EINVAL, "and another how is EINVAL");
+    CHECK(do_shutdown(&entry, 3) == -EINVAL, "and another how is EINVAL");
     k_memset(&sock, 0, sizeof(sock));
     sock.type = SOCK_RAW;
     sock.family = AF_INET6;
     sock.protocol = 58;
-    CHECK(do_shutdown(3, SHUT_RDWR) == -ENOTCONN &&
+    CHECK(do_shutdown(&entry, SHUT_RDWR) == -ENOTCONN &&
               sock.shutdown == (SOCK_RCV_SHUTDOWN | SOCK_SEND_SHUTDOWN),
           "a raw IPv6 socket with no peer takes both halves and is ENOTCONN");
     k_memset(&sock, 0, sizeof(sock));
     sock.type = SOCK_DGRAM;
     sock.family = AF_PACKET;
-    CHECK(do_shutdown(3, SHUT_RD) == -EOPNOTSUPP && sock.shutdown == 0,
+    CHECK(do_shutdown(&entry, SHUT_RD) == -EOPNOTSUPP && sock.shutdown == 0,
           "a packet socket is EOPNOTSUPP and takes nothing");
     entry.sock = NULL;
 }
@@ -2583,9 +2612,10 @@ int ip_loop_pending(void)
     return 0;
 }
 
-void ip_loop_drain_from(int from)
+int ip_loop_drain_from(int from)
 {
     (void)from;
+    return 0;
 }
 
 int bkl_held(void)

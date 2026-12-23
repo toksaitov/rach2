@@ -4,6 +4,7 @@
  */
 
 #include "../../bkltimer.h"
+#include "../net.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../lib/krandom.h"
@@ -54,7 +55,7 @@ static struct frag6_queue frag6_queues[FRAG6_QUEUES];
 
 /* The timer that gives reassemblies up, started for the first to do so. */
 static void frag6_expire(void);
-static struct bkl_timer frag6_timer = BKL_TIMER_INIT(frag6_expire, BKL_TICK_IP6);
+static struct bkl_timer frag6_timer = NET_TIMER_INIT(frag6_expire, BKL_TICK_IP6);
 
 /* The bytes of the heap every queue holds, at most FRAG6_MEM_MAX. */
 static uint32_t frag6_mem;
@@ -487,7 +488,6 @@ static void frag6_expire(void)
         }
         frag6_free(q);
     }
-    ip_loop_drain();
 }
 
 void ip6_frag_ns_gone(const struct netns *ns)

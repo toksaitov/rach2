@@ -47,9 +47,7 @@ static void bkl_timer_start_next(struct bkl_timer *t)
     }
 }
 
-/** Run the work of `t`, under the big lock with interrupts off, and start its
- * timer for what the work named. */
-static void bkl_timer_run(struct bkl_timer *t)
+void bkl_timer_work(struct bkl_timer *t)
 {
     t->due = 0;
     t->soon = 0;
@@ -104,7 +102,7 @@ static void late_run(struct work *work)
     while ((t = late_take()) != NULL) {
         bkl_enter_open();
         start = arch_cycles();
-        bkl_timer_run(t);
+        bkl_timer_work(t);
         bkl_exit();
         (void)bkl_tick_charge(t->row, start);
         arch_irq_enable();
@@ -136,7 +134,7 @@ void bkl_timer_event(struct hrtimer *timer)
         bkl_enter();
     }
     t->tries = 0;
-    bkl_timer_run(t);
+    bkl_timer_work(t);
     bkl_exit();
     (void)bkl_tick_charge(t->row, start);
     if (nested) {

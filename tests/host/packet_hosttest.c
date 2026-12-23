@@ -810,6 +810,7 @@ static void deliver(const uint8_t *bytes, unsigned len)
 /** Mark the interface up and zero the counts of the layers above. */
 static void reset(void)
 {
+    bkl_host_net_drain = ip_loop_drain;
     the_iface.up = 1;
     the_iface.mtu = 1500;
     to_arp = to_icmp = to_udp = to_tcp = to_raw = to_packet = to_ip6 = 0;
@@ -897,6 +898,7 @@ static void loop_reset(void)
     }
     loop_last = 0;
     loop_qlen = loop_proc = loop_peak = 0;
+    loop_in = loop_out = 0;
     memset(loop_softnet, 0, sizeof(loop_softnet));
     the_lo.rx_packets = the_lo.rx_bytes = the_lo.rx_dropped = 0;
     the_lo.tx_packets = the_lo.tx_bytes = 0;
@@ -1690,6 +1692,57 @@ static void test_loop_time(void)
     loop_reset();
 }
 
+/* What a turn of a wait for the processor that drains does: the turns left
+ * before that processor acts, and whether it then delivers what is there one
+ * by one or gives the drain up. */
+static int other_turns, other_gives_up;
+
+/** The turn of a wait in which the processor that drains may act. */
+void smp_service(void)
+{
+    if (other_turns > 0 && --other_turns == 0) {
+        if (other_gives_up) {
+            loop_draining = 0;
+        } else {
+            loop_proc += loop_qlen;
+            loop_qlen = 0;
+            loop_deliver(1, IP_LOOP_FROM_TIMER);
+            other_turns = 1;
+        }
+    }
+}
+
+/**
+ * Check a drain while another processor drains: a timer leaves the backlog to
+ * it, and a thread's return waits until it has delivered what is there, or
+ * delivers it itself once the other gives the drain up.
+ */
+static void test_loop_other(void)
+{
+    uint8_t payload[16] = {0};
+    int i;
+
+    reset();
+    loop_reset();
+    for (i = 0; i < 2; i++) {
+        (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
+    }
+    loop_draining = 1;
+    CHECK("a timer leaves the backlog to the processor that drains it",
+          ip_loop_drain_from(IP_LOOP_FROM_TIMER) == 0 && to_udp == 0);
+    other_turns = 3;
+    CHECK("a thread's return waits for it to deliver what is there",
+          ip_loop_drain_from(IP_LOOP_FROM_CALL) == 0 && to_udp == 2 && loop_draining);
+    (void)ip_tx(net_ip_addr, IP_PROTO_UDP, payload, sizeof(payload), IP_TTL_DEFAULT);
+    other_turns = 3;
+    other_gives_up = 1;
+    CHECK("and delivers what that one leaves", ip_loop_drain_from(IP_LOOP_FROM_CALL) == 1 &&
+                                                   to_udp == 3 && !loop_draining &&
+                                                   !ip_loop_pending());
+    other_turns = other_gives_up = 0;
+    loop_reset();
+}
+
 /**
  * The backlog's own timer: a datagram put on the backlog is delivered at the
  * next tick when nobody has by then, and so is what a drain's budget left.
@@ -1871,6 +1924,7 @@ int main(void)
     test_loop_budget();
     test_loop_echo_zero();
     test_loop_time();
+    test_loop_other();
     test_loop_timer();
     test_loop_big();
     test_broadcast_iface();

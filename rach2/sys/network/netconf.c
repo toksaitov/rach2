@@ -978,7 +978,7 @@ uint64_t netconf_expire_addresses(uint64_t now)
 }
 
 static void lifetimes_run(void);
-static struct bkl_timer lifetimes = BKL_TIMER_INIT(lifetimes_run, BKL_TICK_NETLINK);
+static struct bkl_timer lifetimes = NET_TIMER_INIT(lifetimes_run, BKL_TICK_NETLINK);
 
 /** End the lifetimes that are over, and wait for the next. */
 static void lifetimes_run(void)
@@ -1274,6 +1274,7 @@ static void link_local_up(struct netdev *nd)
 int netconf_set_up(struct netdev *nd, int up)
 {
     int was = nd->up, rc;
+    uint32_t flags;
 
     up = up ? 1 : 0;
     if (up != was && nd->ops && nd->ops->set_up) {
@@ -1282,19 +1283,20 @@ int netconf_set_up(struct netdev *nd, int up)
             return rc;
         }
     }
+    flags = net_lock();
     nd->up = up;
     if (was && !up) {
-        uint32_t flags = net_lock();
         netdev_route_flush(nd, 0);
-        net_unlock(flags);
     }
+    net_unlock(flags);
     if (up != was) {
         netdev_carrier_changed(nd);
     }
     if (nd->up && !nd->loopback) {
         if (!was) {
-            uint32_t flags = net_lock();
             int a;
+
+            flags = net_lock();
             for (a = 0; a <= nd->naddr2; a++)
                 NETDEV_ADDR4(nd, a).deleted = 0;
             net_unlock(flags);
