@@ -11283,6 +11283,7 @@ static const struct {
     {"--creates-only", async_create_row},
     {"--flushes-only", async_flush_rows},
     {"--new-names-only", newname_rows},
+    {"--links-crossed-only", async_links_crossed_row},
 };
 
 /* The rows that walk a stop after each write, which run the longest: about
