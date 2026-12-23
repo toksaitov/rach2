@@ -763,33 +763,59 @@ static int exec_held_read(const struct open_file *ofd, void *dst, uint32_t count
     return got;
 }
 
-/**
- * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
- * page's offset, which is what the loader reads of a segment, comes from the
- * file page cache when it has it, and is kept there when it has not, so a
- * program started again reads no page of its text from the disk. The count
- * read, or a negative value; a failed read of a mount is -1 and leaves its
- * error in `f->err`.
- */
-static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
+/** `exec_file_read` of a file that needs the big lock, which the caller
+ * holds. */
+static int exec_file_read_locked(struct exec_file *f, void *dst, uint32_t count, uint32_t off)
 {
-    struct exec_file *f = ctx;
-    int page = count == PAGE_SIZE && off % PAGE_SIZE == 0;
-    uint32_t epoch;
-    int32_t got;
-
     if (f->held != NULL) {
         return exec_held_read(f->held, dst, count, off);
     }
     if (f->ref.mnt == NULL) {
         return krffs_read(f->path, (char *)dst, count, off);
     }
-    epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    return vfs_read(f->ref.mnt, f->handle, dst, count, off);
+}
+
+/** Whether a read of `f` runs without the big lock: that of a mount whose
+ * type sets `reads_unlocked`, as `filemap_reads_unlocked` judges a fault's. */
+static int exec_reads_unlocked(const struct exec_file *f)
+{
+    const struct vfs_type *t;
+
+    if (f->held != NULL || f->ref.mnt == NULL) {
+        return 0;
+    }
+    t = vfs_mount_base(f->ref.mnt)->type;
+    return t->reads_unlocked && !t->ns_serialised;
+}
+
+/**
+ * An `elf_read_fn` over an `exec_file`. A whole page of a mounted file at a
+ * page's offset, which is what the loader reads of a segment, comes from the
+ * file page cache when it has it, and is kept there when it has not, so a
+ * program started again reads no page of its text from the disk. The count
+ * read, or a negative value; a failed read of a mount is -1 and leaves its
+ * error in `f->err`. The caller may hold the big lock; a file that needs it
+ * is read under it either way.
+ */
+static int exec_file_read(void *ctx, void *dst, uint32_t count, uint32_t off)
+{
+    struct exec_file *f = ctx;
+    int page = f->ref.mnt != NULL && count == PAGE_SIZE && off % PAGE_SIZE == 0;
+    uint32_t epoch = page ? filecache_epoch(f->ref.mnt, f->ref.node) : 0;
+    int32_t got;
+
     if (page && filecache_read_node(f->ref.mnt, f->ref.node, off / PAGE_SIZE, dst)) {
         return (int)count;
     }
-    got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
-    if (got < 0) {
+    if (exec_reads_unlocked(f)) {
+        got = vfs_read(f->ref.mnt, f->handle, dst, count, off);
+    } else {
+        bkl_enter();
+        got = exec_file_read_locked(f, dst, count, off);
+        bkl_exit();
+    }
+    if (got < 0 && f->ref.mnt != NULL) {
         f->err = got;
         return -1;
     }
@@ -2104,6 +2130,23 @@ static void exec_layout(struct exec_state *s)
 }
 
 /**
+ * Load the open file of `s` at `bias` above its own addresses into the new
+ * address space, as `img` then says, which takes the file's mapping over.
+ * Without the big lock: nobody else knows the space's page tables but
+ * reclaim, which leaves a page alone while no region covers it, and the
+ * regions come later (`exec_space`). What `elf_load_image_at` returns.
+ */
+static int exec_load(struct exec_state *s, uintptr_t bias, elf_image_t *img)
+{
+    int depth = bkl_pause();
+    int rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, img);
+
+    bkl_resume(depth);
+    s->prog.map = NULL;
+    return rc;
+}
+
+/**
  * Load the interpreter the program's PT_INTERP names into the new address
  * space, as Linux's `load_elf_interp` loads it: a position-independent one,
  * which every dynamic linker is, at the top of the range mmap places mappings
@@ -2151,8 +2194,7 @@ static int32_t exec_interp(struct exec_state *s, uintptr_t *base)
     if (s->ilayout.lo + bias < s->img.image_end && s->ilayout.hi + bias > s->img.segs[0].start) {
         return -ENOMEM;
     }
-    rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, &s->iimg);
-    s->prog.map = NULL;
+    rc = exec_load(s, bias, &s->iimg);
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ELIBBAD);
     }
@@ -2266,8 +2308,7 @@ static int32_t exec_build(struct exec_state *s)
     if (s->layout.type == ET_DYN && s->layout.lo < dyn_floor) {
         bias = s->dyn_base - s->layout.lo;
     }
-    rc = elf_load_image_at(exec_file_read, &s->prog, s->mm->dir, bias, s->prog.map, &s->img);
-    s->prog.map = NULL;
+    rc = exec_load(s, bias, &s->img);
     if (rc != 0) {
         return exec_load_err(&s->prog, rc, -ENOEXEC);
     }
