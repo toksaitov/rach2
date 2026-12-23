@@ -45,6 +45,7 @@
 #include "debugfs.h"
 #include "../pstore/pstore.h"
 #include "../mm/filecache.h"
+#include "../timer.h"
 #include "../mm/filemap.h"
 #include "../mm/usercopy.h"
 #include "../io/inotify.h"
@@ -600,32 +601,55 @@ uint32_t vfs_mount_put(struct vfs_mount *mnt)
     return mount_count_add(&mnt->refs, -1);
 }
 
+/** Whether an operation may still enter `mnt`, which is not active: its
+ * unmount waits for the operations on it and has not yet found whether it
+ * goes, which it does under the big lock the caller holds, so the mount is
+ * still there; and has waited for less than a second, so that new work does
+ * not hold an unmount up for ever. */
+static int enter_draining(const struct vfs_mount *mnt)
+{
+    return bkl_held() && mnt->draining && (uint32_t)kernel_ticks - mnt->drain_since < TICK_HZ;
+}
+
 /**
  * The count goes up before the state is read, and the unmount stores its
  * state with a full barrier before it reads the count (`unmount_mount`), so
  * either this sees the unmount and leaves, or the unmount sees the count
  * and waits, as Linux's `__legitimize_mnt` pairs with `mnt_make_shortterm`.
+ * A caller with the big lock enters a mount whose unmount is not decided
+ * (`enter_draining`), since an error there would name a mount that may stay
+ * or a directory that may come back into view, and Linux's walk finds one
+ * of the two.
  */
 int vfs_enter(struct vfs_mount *mnt)
 {
     mount_count_add(&mnt->inprogress, 1);
-    if (*(volatile int *)&mnt->state != VFS_ACTIVE) {
+    if (*(volatile int *)&mnt->state != VFS_ACTIVE && !enter_draining(mnt)) {
         vfs_leave(mnt);
         return -EBUSY;
     }
     return 0;
 }
 
-/** The unmount waits for the count to reach zero on `drain_wq`. A leave
- * without an enter panics. */
+/* The threads that wait for the operations on a mount to end
+ * (`unmount_mount`, `reap_after_walks`), and the queue they wait on, one for
+ * all mounts: the leave that ends the last operation may find the record
+ * freed by an unmount that read its count, so it reads neither from there. A
+ * zeroed queue needs no init. */
+static uint32_t drain_waiters;
+static wait_queue_t drain_wq;
+
+/** A waiter counts itself with a full barrier before it reads the mount's
+ * count, and this takes the count down with one before it reads the
+ * waiters, so either the waiter sees the end or this sees the waiter. A
+ * leave without an enter panics. */
 void vfs_leave(struct vfs_mount *mnt)
 {
     if (mnt->inprogress == 0) {
         k_panic("vfs: an operation left a mount it never entered");
     }
-    if (mount_count_add(&mnt->inprogress, -1) == 0 &&
-        *(volatile int *)&mnt->state == VFS_UNMOUNTING) {
-        wq_wake_all(&mnt->drain_wq);
+    if (mount_count_add(&mnt->inprogress, -1) == 0 && *(volatile uint32_t *)&drain_waiters != 0) {
+        wq_wake_all(&drain_wq);
     }
 }
 
@@ -634,14 +658,12 @@ void vfs_leave(struct vfs_mount *mnt)
 /* The record of every mount's namespace lock (sleeplock.h). */
 static struct sleep_lock_record mount_lock_record = SLEEP_LOCK_RECORD("mount");
 
-/** Make the namespace and rename locks of `m` free ones, and its drain
- * queue empty. */
+/** Make the namespace and rename locks of `m` free ones. */
 static void mount_lock_init(struct vfs_mount *m)
 {
     sleep_lock_init(&m->ns, &mount_lock_record, SLEEP_LOCK_NS);
     rwsem_init(&m->name_walk, "name_walk");
     vfs_rename_lock_init(m);
-    wait_queue_init(&m->drain_wq);
 }
 
 int vfs_ns_held_by_caller(void)
@@ -855,8 +877,9 @@ static int mount_in_view(const struct vfs_mount *m)
  * mount being made is not, so that a walk finds the covered directory until
  * the mount is made whole and becomes active, in one change of what paths
  * name (`mount_state_set`), as a Linux mount is attached only once its
- * super block is filled. A mount being unmounted is returned, and the
- * walk's `vfs_enter` answers EBUSY for it. A nameless mount covers no node;
+ * super block is filled. A mount being unmounted is returned, which the
+ * walk enters while the unmount is not decided (`vfs_enter`); once it is,
+ * the mount is active again or out of view. A nameless mount covers no node;
  * it is entered by name instead (`mount_named`).
  */
 static struct vfs_mount *mount_covering(struct vfs_mount *mnt, void *node)
@@ -939,11 +962,12 @@ static int mount_deep(const struct vfs_mount *m)
     return 0;
 }
 
-/** The active nameless mount, of those in the walk's view
- * (`mount_in_view`), entered by the name comp[0..len) from the root
- * directory of `mnt`, as /dev, /proc and /sys are from the root's and
- * /dev/shm and /dev/mqueue from /dev's, or by the names comp[0..len) when
- * `len` spans several, as /sys/kernel/debug is from /sys's; or NULL. */
+/** The nameless mount, active or with an unmount that is not decided
+ * (`vfs_enter`), of those in the walk's view (`mount_in_view`), entered by
+ * the name comp[0..len) from the root directory of `mnt`, as /dev, /proc
+ * and /sys are from the root's and /dev/shm and /dev/mqueue from /dev's, or
+ * by the names comp[0..len) when `len` spans several, as /sys/kernel/debug
+ * is from /sys's; or NULL. */
 static struct vfs_mount *mount_named_at(struct vfs_mount *mnt, const char *comp, uint32_t len)
 {
     struct vfs_mount *m;
@@ -952,7 +976,7 @@ static struct vfs_mount *mount_named_at(struct vfs_mount *mnt, const char *comp,
         const char *name;
         uint32_t n;
 
-        if (m->state != VFS_ACTIVE || m->covered || !mount_in_view(m)) {
+        if ((m->state != VFS_ACTIVE && !m->draining) || m->covered || !mount_in_view(m)) {
             continue;
         }
         name = mount_entry_name(m);
@@ -10326,6 +10350,8 @@ static void detach_mark(struct vfs_mount *m, const struct vfs_mount *root, int o
     }
 }
 
+static void reap_after_walks(void);
+
 /** vfs_do_detach, with the copy a descriptor target keeps in `*kept`. The
  * mounts leave the caller's view, and their copies where the unmount is
  * passed on theirs, in one change of what paths name, and the
@@ -10399,7 +10425,7 @@ again:
     klog(KLOG_INFO, "vfs", "detached: %s", log_path(m->covered_path));
     detach_mark(m, root, old_root);
     vfs_umount_take();
-    vfs_reap_detached();
+    reap_after_walks();
     return 0;
 }
 
@@ -10413,7 +10439,19 @@ int vfs_do_detach(const char *target, int how)
     return rc;
 }
 
+/** Whether no live namespace sees the mount `m` and nothing holds it, so
+ * that it goes once the operations on it have ended. Under the big lock. */
+static int detached_free(const struct vfs_mount *m)
+{
+    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && m->refs == 0 && !mount_permanent(m);
+}
+
 /**
+ * Unmount each mount that is `detached_free` and has no operation in
+ * progress, until a pass unmounts nothing more. Returns whether the last
+ * pass left one for its operations that no lazy unmount has waited a second
+ * for (`reap_after_walks`).
+ *
  * Each candidate's view is read again as the loop reaches it, since an
  * unmount may sleep: meanwhile a namespace can be made and a mount made in
  * it. The read and the test run under the big lock with no sleep between
@@ -10421,21 +10459,84 @@ int vfs_do_detach(const char *target, int how)
  * namespace made after that copies its parent's view, from which the mount
  * is hidden, so nothing comes to see it.
  */
-void vfs_reap_detached(void)
+static int reap_pass(void)
 {
-    int i, progress = 1;
+    int i, left, progress = 1;
 
-    while (progress) {
+    do {
         progress = 0;
+        left = 0;
         for (i = VFS_PERMANENT; i < mount_slots; i++) {
             struct vfs_mount *m = mounts[i];
 
-            if (m && m->state == VFS_ACTIVE && vfs_mount_unseen(m) && m->refs == 0 &&
-                m->inprogress == 0 && !mount_permanent(m) && unmount_mount(m, 0) == 0) {
+            if (!m || !detached_free(m)) {
+                continue;
+            }
+            if (*(volatile uint32_t *)&m->inprogress != 0) {
+                left |= !m->outwaited;
+            } else if (unmount_mount(m, 0) == 0) {
                 progress = 1;
             }
         }
+    } while (progress);
+    return left;
+}
+
+/** Reap the detached mounts (`reap_pass`). See vfs.h. */
+void vfs_reap_detached(void)
+{
+    (void)reap_pass();
+}
+
+/** The wait condition of `reap_after_walks`: the tick at `arg` has come, or
+ * each mount that is `detached_free` and not outwaited has no operation in
+ * progress. Under the big lock. */
+static int walks_ended(void *arg)
+{
+    int i;
+
+    if (kernel_ticks >= *(const uint64_t *)arg) {
+        return 1;
     }
+    for (i = VFS_PERMANENT; i < mount_slots; i++) {
+        const struct vfs_mount *m = mounts[i];
+
+        if (m && !m->outwaited && detached_free(m) &&
+            *(const volatile uint32_t *)&m->inprogress != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+ * Reap the detached mounts, those a walk was on when they were detached once
+ * it has left, since the leave, which may run anywhere, reaps nothing: a
+ * mount left so would keep its device and the directory it covers until the
+ * next change of the mounts. An operation still on its mount after a second,
+ * as one that waits for a server that is gone, is waited for no more, by
+ * this caller or another, and its mount is reaped by a later pass. Under the
+ * big lock; sleeps.
+ */
+static void reap_after_walks(void)
+{
+    uint64_t end = kernel_ticks + TICK_HZ;
+    int i;
+
+    mount_count_add(&drain_waiters, 1);
+    while (reap_pass()) {
+        if (kernel_ticks >= end) {
+            for (i = VFS_PERMANENT; i < mount_slots; i++) {
+                if (mounts[i] && detached_free(mounts[i])) {
+                    mounts[i]->outwaited = 1;
+                }
+            }
+        }
+        current_proc->wakeup_tick = end;
+        wq_wait_event_nointr(&drain_wq, walks_ended, &end);
+        current_proc->wakeup_tick = 0;
+    }
+    mount_count_add(&drain_waiters, -1);
 }
 
 /**
@@ -10776,9 +10877,14 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     arch_atomic_xchg((volatile unsigned int *)(void *)&m->state, (unsigned int)VFS_UNMOUNTING);
     vfs_seq_end();
     unmounts_draining++;
+    m->drain_since = (uint32_t)kernel_ticks;
+    m->draining = 1;
+    mount_count_add(&drain_waiters, 1);
     while (*(volatile uint32_t *)&m->inprogress > 0) {
-        wq_wait_event_nointr(&m->drain_wq, drained, m);
+        wq_wait_event_nointr(&drain_wq, drained, m);
     }
+    mount_count_add(&drain_waiters, -1);
+    m->draining = 0;
     busy = vfs_umount_busy(m, spread);
     if (!busy) {
         unmount_hide(m, spread);
