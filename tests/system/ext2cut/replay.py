@@ -86,6 +86,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 
 sys.dont_write_bytecode = True
@@ -165,6 +166,12 @@ CLOSED = re.compile(r"/closed/(?:(?:old|to)/f\.(\d+)|to/d\.(\d+)/f|"
 # Its logs, which grow in the block they have from LOG_BYTES bytes.
 CLOSED_LOG = re.compile(r"/closed/old/log\.(\d+)")
 LOG_BYTES = 1000
+
+# The repository of load.c's `commits` and all below it, which git judges
+# (`Reader.repository`) once the disk has COMMITS_READY: the first commit was
+# synced before it.
+COMMITS = re.compile(r"/git(/.*)?")
+COMMITS_READY = "/ready"
 
 
 def moved_from(i):
@@ -625,6 +632,51 @@ class Reader:
             self.faults.append("%s, inode %d, has the attribute %s of a value not its own: %r"
                                % (path, child, key, value[:24]))
 
+    def export(self, ino, path):
+        """Copy what directory `ino` holds into the host's directory `path`."""
+        for name, child in self.entries(ino):
+            node = self.inode(child)
+            if node is None or node[0] == 0 or node[2] == 0:
+                continue
+            p = os.path.join(path, name)
+            if node[0] & 0xF000 == 0x4000:
+                os.mkdir(p)
+                self.export(child, p)
+            else:
+                with open(p, "wb") as f:
+                    f.write(self.data(node[3], node[1]))
+
+    def repository(self, tmp):
+        """What is wrong with the repository of load.c's `commits`, copied to
+        a directory in `tmp`: the branch must name a commit, the last or an
+        older one, whose every commit, tree and file is there, and so must
+        the index, which `git fsck` reads too. The log of the branch is not
+        asked, since git appends to it and orders nothing by it, nor the lock
+        files that a git the cut ended leaves."""
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "LC_ALL": "C",
+               "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory(dir=tmp) as top:
+            self.export(dict(self.entries(dict(self.entries(2))["git"]))[".git"], top)
+            for where, _, names in os.walk(top):
+                for name in names:
+                    if name.endswith(".lock"):
+                        os.unlink(os.path.join(where, name))
+            git = ["git", "--git-dir=" + top]
+            p = subprocess.run(git + ["fsck", "--full", "--no-reflogs", "--no-dangling",
+                                      "--no-progress"], stdin=subprocess.DEVNULL, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+            faults = ["git fsck: " + line for line in
+                      p.stdout.decode("latin-1").replace(top, ".git").splitlines()]
+            if p.returncode != 0:
+                return faults or ["git fsck exits %d" % p.returncode]
+            p = subprocess.run(git + ["log", "--format=%s", "main"], stdin=subprocess.DEVNULL,
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               check=False)
+        said = p.stdout.decode("latin-1").split()
+        if p.returncode != 0 or not said or said != [str(n) for n in range(len(said), 0, -1)]:
+            return ["git log exits %d and names the commits %s" % (p.returncode, " ".join(said))]
+        return []
+
     def walk(self, ino=2, path=""):
         """Check every file below directory `ino`: each the load named holds
         its own bytes or none, each symbolic link its own target and each
@@ -646,7 +698,7 @@ class Reader:
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
                                     OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" + COPY_DIRS + "|" +
-                                    CLOSED_DIRS, p):
+                                    CLOSED_DIRS + "|" + COMMITS.pattern, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
@@ -658,6 +710,8 @@ class Reader:
                     continue
                 self.seen.add(child)
                 found.update(self.walk(child, p))
+            elif kind == 0x8000 and (p == COMMITS_READY or COMMITS.fullmatch(p)):
+                found[p] = (child, size, None, True)
             elif kind == 0x8000 and p in LARGE_SIZES:
                 # Sparse and past 2 GiB: e2fsck says whether the superblock
                 # has `large_file`.
@@ -1357,7 +1411,9 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
         reader = Reader(img, Volume(img), group, moved=moved)
         found = reader.walk()
         read = reader.faults
-    except (ValueError, struct.error, IndexError) as why:
+        if COMMITS_READY in found:
+            read += reader.repository(os.path.dirname(path))
+    except (ValueError, struct.error, IndexError, KeyError) as why:
         read = ["the volume cannot be read: %s" % why]
         found = {}
 

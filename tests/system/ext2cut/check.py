@@ -3,7 +3,7 @@
 power cuts that lose what the disk had not flushed.
 
 A case boots Rach2 with a RAM root whose process 1 is load.c and a fresh ext2
-volume as its only disk, behind QEMU's blklogwrites driver, which logs each
+volume as its disk, behind QEMU's blklogwrites driver, which logs each
 write and each flush the guest sends the disk. The cases `tree` and `mix`
 make and remove many directories with a small file each on a volume of the
 installed root's features, the second with a loop of temporary files beside
@@ -29,15 +29,22 @@ directory they are in, and then opens each again and syncs it alone, or moves
 synced files into new directories and syncs each directory alone, in every
 other twelve after 70,000 other lookups have pushed the files' nodes out of
 memory: from its sync on a file must be there with its bytes, at a cut after
-each write too. Four synced logs beside each twelve grow in the block they
-have and are closed before those syncs: they may end where they did or hold
-the new bytes, but no zeros in their place. The case `runtime` sets up a runtime four times as Steam's
-container does at each start: it removes the last copy, links 120 synced files
-into a new one, makes files and a directory there and removes them, and then
-removes names of the copy, renames them out of it, or removes the file's older
-name first, while another process syncs the volume in three of the four rounds,
-so that the disk has none, some or all of the copy's names when they go; it is
-cut after each write too.
+each write too. Four synced logs beside each twelve grow in the block they have
+and are closed before those syncs: they may end where they did or hold the new
+bytes, but no zeros in their place. The case `commits` makes twelve commits
+with the host's git, which the guest runs from a second disk, each of four
+files changed and one in a new directory, with nothing behind a commit, another
+program's fdatasync of a file as old as the volume, a sync, or the write-back:
+git syncs nothing by itself, so a cut may lose the last commits, but at every
+cut `git fsck` must find each object the branch reaches and `git log` the
+commits from the first to the branch's, at a cut after each write too. The case
+`runtime` sets up a runtime four times as Steam's container does at each start:
+it removes the last copy, links 120 synced files into a new one, makes files
+and a directory there and removes them, and then removes names of the copy,
+renames them out of it, or removes the file's older name first, while another
+process syncs the volume in three of the four rounds, so that the disk has
+none, some or all of the copy's names when they go; it is cut after each write
+too.
 The case `sizes` cuts synced files inside their block and makes them
 longer again, then syncs the file beside each, and takes two files past 2 GiB
 in two processes, on a volume without `large_file`. The case `saves` syncs 300
@@ -246,7 +253,7 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
 # volume of 8192 inodes unless `inodes` says otherwise.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0}
+         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0, "git": 0}
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
 # names more in two of its directories, which then take 2 and 3 blocks, and
@@ -271,6 +278,7 @@ CASES = {
     "places": ("cut.places=600", {}, True),
     "places-flusher": ("cut.places=600 cut.flusher", {}, True),
     "closed": ("cut.closed=192", {"mib": 16}, True),
+    "commits": ("cut.commits=12", {"mib": 16, "git": 32}, True),
     "runtime": ("cut.runtime=4", {"volume": "data"}, True),
     "locks": ("cut.n=1000 cut.rounds=2 cut.every=50 cut.locks", {}, False),
     "sizes": ("cut.sizes=24", {"volume": "small"}, False),
@@ -360,6 +368,24 @@ def make_volume(work, path, shape):
     if shape["share"]:
         share_block(work, path, shape["share"])
     return make_trap(work, path) if shape["trap"] else None
+
+
+def make_git(path, mib):
+    """Make at `path` a volume of `mib` MiB with the host's git, the
+    libraries it asks for and their loader, all in its root, for the load
+    `commits`."""
+    git = shutil.which("git")
+    if git is None:
+        raise Failed("there is no git on this host")
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as top:
+        shutil.copyfile(git, os.path.join(top, "git"))
+        os.chmod(os.path.join(top, "git"), 0o755)
+        for name, lib in re.findall(r"^\s*(\S+)(?: => (\S+))? \(0x", run(["ldd", git]), re.M):
+            if (lib or name).startswith("/"):
+                shutil.copyfile(lib or name, os.path.join(top, os.path.basename(name)))
+                os.chmod(os.path.join(top, os.path.basename(name)), 0o755)
+        run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-E", "root_owner=0:0", "-O",
+             PROFILE, "-d", top, path, "%dM" % mib])
 
 
 def make_trap(work, path):
@@ -453,6 +479,10 @@ def boot(work, kernel, words, shape, patient, logged=True, arch="x86_64", trap=N
         drive += ["-blockdev", "driver=file,filename=%s,node-name=log" % log,
                   "-blockdev", "driver=blklogwrites,file=disk,log=log,log-sector-size=512,"
                                "node-name=cut"]
+    if shape["git"]:
+        drive += ["-drive", "file=%s,format=raw,if=none,id=git,readonly=on"
+                  % os.path.join(work, "git.img")]
+        device += ["-device", "virtio-blk-pci,drive=git"]
     build, program = ARCHES[arch]
     root = os.path.join(REPO, build, "images/ext2cut-test.krffs")
     argv = [program, "-accel", accel(), "-cpu", "max", "-m", str(shape["memory"]),
@@ -543,6 +573,8 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
                                     ", ".join("%s=%s" % kv for kv in sorted(shape.items()))))
     base = os.path.join(work, "base.img")
     trap = make_volume(work, base, shape)
+    if shape["git"]:
+        make_git(os.path.join(work, "git.img"), shape["git"])
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
     if "cut.copy=" in words:

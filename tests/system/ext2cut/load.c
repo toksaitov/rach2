@@ -82,6 +82,15 @@
 
 #define FS_IOC_GETVERSION _IOR('v', 1, long)
 
+/* `commits`: where the disk with the host's git and its libraries goes, the
+ * repository, the files each commit changes, and the write-back's times in
+ * hundredths of a second, as the kernel has them and as the load sets them. */
+#define GIT_TOOL   "/tool"
+#define GIT_TREE   VOLUME "/git"
+#define GIT_FILES  4
+#define GIT_EXPIRE "/proc/sys/vm/dirty_expire_centisecs"
+#define GIT_WAKE   "/proc/sys/vm/dirty_writeback_centisecs"
+
 char cmdline[4096];
 /* A pipe holding one byte, which a process takes to write a line of the
  * console and, for a change, to read the host's answer to it. */
@@ -971,6 +980,105 @@ static void closed(long n)
     say("ext2cut: closed\n");
 }
 
+/** Run git in the repository of `commits` with the arguments `a`, `b` and `c`,
+ * and wait until it has ended well. */
+static void git(const char *a, const char *b, const char *c)
+{
+    static char *const env[] = {"HOME=/",
+                                "PATH=" GIT_TOOL,
+                                "GIT_EXEC_PATH=" GIT_TOOL,
+                                "LD_LIBRARY_PATH=" GIT_TOOL,
+                                "GIT_CONFIG_NOSYSTEM=1",
+                                "GIT_AUTHOR_NAME=cut",
+                                "GIT_AUTHOR_EMAIL=cut@localhost",
+                                "GIT_COMMITTER_NAME=cut",
+                                "GIT_COMMITTER_EMAIL=cut@localhost",
+                                NULL};
+    char *argv[] = {"git", "-C", GIT_TREE, (char *)a, (char *)b, (char *)c, NULL};
+    int status = -1;
+    pid_t pid = fork();
+
+    require(pid >= 0, "fork");
+    if (pid == 0) {
+        execve(GIT_TOOL "/git", argv, env);
+        _exit(127);
+    }
+    require(waitpid(pid, &status, 0) == pid, a);
+    if (status != 0)
+        fail("git %s ends with status 0x%x", a, status);
+}
+
+/**
+ * What happens on the volume behind commit `i` of `commits`: a sync of the
+ * whole (2), another program's fdatasync of a file the disk has (1), the
+ * write-back, which finds everything old (3), or nothing before the next
+ * commit (0).
+ */
+static void behind_commit(long i)
+{
+    char text[32];
+    int fd, n;
+
+    if (i % 4 == 2)
+        sync();
+    if (i % 4 == 1) {
+        n = snprintf(text, sizeof(text), "%08ld", i);
+        fd = open(VOLUME "/ready", O_WRONLY);
+        require(fd >= 0 && pwrite(fd, text, n, 0) == n && fdatasync(fd) == 0 && close(fd) == 0,
+                "another program's sync");
+    }
+    if (i % 4 == 3) {
+        sysctl(GIT_EXPIRE, "5");
+        sysctl(GIT_WAKE, "5");
+        usleep(400000);
+        sysctl(GIT_WAKE, "500");
+        sysctl(GIT_EXPIRE, "3000");
+    }
+}
+
+/**
+ * Make a git repository on the volume with the git of the second disk, and
+ * `n` commits in it, each of GIT_FILES files changed and one made in a new
+ * directory, with the subject its number. Git syncs none of what it writes.
+ * The first commit is synced, and /ready made behind it: from then on a cut
+ * must leave a repository whose branch and index name only what is there.
+ */
+static void commits(long n)
+{
+    char path[64], subject[32];
+    long i, k;
+
+    require(mkdir(GIT_TOOL, 0755) == 0 &&
+                mount("/dev/disk1", GIT_TOOL, "ext2", MS_RDONLY, NULL) == 0,
+            "mount git's disk");
+    /* The RAM root takes no symbolic link, and git names its loader there. */
+    require(mkdir("/lib64", 0755) == 0 && mount(GIT_TOOL, "/lib64", NULL, MS_BIND, NULL) == 0,
+            "git's loader");
+    require(mkdir(GIT_TREE, 0755) == 0, GIT_TREE);
+    git("init", "-q", "-bmain");
+    for (i = 1; i <= n; i++) {
+        snprintf(path, sizeof(path), GIT_TREE "/new.%ld", i);
+        require(mkdir(path, 0755) == 0, path);
+        snprintf(path, sizeof(path), GIT_TREE "/new.%ld/f", i);
+        put(path, 'n', 0, i, 0);
+        for (k = 0; k < GIT_FILES; k++) {
+            snprintf(path, sizeof(path), GIT_TREE "/f.%ld", k);
+            put(path, 'f', i, k, 0);
+        }
+        snprintf(subject, sizeof(subject), "-m%ld", i);
+        git("add", "-A", ".");
+        git("commit", "-q", subject);
+        if (i == 1) {
+            sync();
+            put(VOLUME "/ready", 'r', 0, 0, 1);
+            sync();
+        } else {
+            behind_commit(i);
+        }
+    }
+    say("ext2cut: committed\n");
+}
+
 /** What the process of `runtime` that syncs is asked: 's' a sync, 'w' one that
  * it answers. */
 static int ask[2], answer[2];
@@ -1386,6 +1494,7 @@ static void large(void)
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
  * `cut.closed=` it is `closed` of that many files; with
+ * `cut.commits=` it is `commits` of that many commits; with
  * `cut.runtime=` it is `runtime` of that many rounds; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
  * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
@@ -1404,6 +1513,7 @@ static void file_load(long n, long rounds, long every, long per)
     long copied = opt("cut.copy=", 0);
     long set_up = opt("cut.runtime=", 0);
     long shut = opt("cut.closed=", 0);
+    long committed = opt("cut.commits=", 0);
     pid_t mix = -1;
     long r;
 
@@ -1422,6 +1532,8 @@ static void file_load(long n, long rounds, long every, long per)
         places(moved);
     if (shut > 0)
         closed(shut);
+    if (committed > 0)
+        commits(committed);
     if (set_up > 0)
         runtime(set_up);
     if (sized > 0) {
@@ -1433,7 +1545,7 @@ static void file_load(long n, long rounds, long every, long per)
         saves(saved);
     if (copied > 0)
         copies(copied);
-    moved += sized + saved + copied + set_up + shut;
+    moved += sized + saved + copied + set_up + shut + committed;
     for (r = 0; moved == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
