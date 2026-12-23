@@ -63,9 +63,17 @@ adds files as Nix adds store paths through a remount read-only and back, a
 fill to ENOSPC and, in `ops-root`, a mount stopped by a failed read of the
 inode table block of /trap, so that ext2 keeps frees through each (`coda` of
 ops.c). `ops` runs them on a volume of the data partition's features,
-`ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an
-AHCI disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking
-every 50 ms, and `ops-moves` runs the moves alone. The case `swaps` puts 20 new
+`ops-root` on one of the root's behind a queue of 4, `ops-pressure` on an AHCI
+disk with 96 MiB of memory and a hog of 40 MiB in it, the flusher waking every
+50 ms, and `ops-moves` runs the moves alone. `ops-deep` runs those moves with
+directories up to six deep, whose paths have more names than an operation may
+keep orders, and `ops-deep-inside` does so on a volume of the root's features
+in a file of the disk's volume behind a loop device, as the installed root is.
+The case `update` updates 72 synced files as Steam does, in directories one to
+six deep: each renamed to a second name beside it, a new one moved to its name
+from another directory, and the old ones removed, with no sync from the first
+to the last; `update-inside` does so on a volume in a file, and `update-holes`
+in one whose holes the load fills. The case `swaps` puts 20 new
 directories, each synced with a file in it, in the place of old ones: the old
 one renamed beside it, removed, or replaced by the rename itself, and the new
 one renamed to the name from beside it or from another parent, or made there.
@@ -73,24 +81,25 @@ The new entry goes into another block of the parent than the old one's, and the
 new directory's inode is in another table block than the parent's, which the
 load checks, so that nothing but the removal of the old name need be on the
 disk before the new: at each cut the name must lead to a directory with that
-directory's file. The case `truncs` has two processes of ops.c make files of 1
-to 64 blocks, sync them, and cut each to nothing or remove it, while two more
-make directories with a file in each, on a volume of one group filled to 400
-blocks above the 256 below which ext2 keeps no free, so that the frees it keeps
-meet new owners: in a phase for each way the kept frees are made, a sync, an
-fsync of the cut files alone or of the new ones alone, the writeback, a list
-past its room and ENOSPC. The case `renames` has one process rename files in
-one block of a directory, to a free name, over another file, there and back,
-and by an editor's save, each for an old name the device has and for one it
-never had, with and without an fsync of the file and of the directory after;
-the case `renames-beside` does the same beside two processes that make and
-remove files in that block. Those three, `saves-copy`, `backups` and `swaps`
-are cut at every write, with each write since the last flush lost in turn, and
-each volume a cut leaves that e2fsck -fn passes is then mounted, as the
-installed system mounts it, so that the kernel's check repairs it, and judged
-again. Each case has a shape of the machine and the volume (SHAPE): the guest's
-memory and processors, the disk's bus and queue, and the volume's features,
-size, groups and inodes.
+directory's file. The case `truncs` has two processes of
+ops.c make files of 1 to 64 blocks, sync them, and cut each to nothing or
+remove it, while two more make directories with a file in each, on a volume of
+one group filled to 400 blocks above the 256 below which ext2 keeps no free,
+so that the frees it keeps meet new owners: in a phase for each way the kept
+frees are made, a sync, an fsync of the cut files alone or of the new ones
+alone, the writeback, a list past its room and ENOSPC. The case `renames` has
+one process rename files in one block of a directory, to a free name, over
+another file, there and back, and by an editor's save, each for an old name
+the device has and for one it never had, with and without an fsync of the file
+and of the directory after; the case `renames-beside` does the same beside two
+processes that make and remove files in that block. `truncs`, both cases of
+`renames`, `saves-copy`, `backups`, `swaps` and the updates are cut at every write, with each
+write since the last flush lost in turn, and each volume such a cut leaves
+that e2fsck -fn passes is then mounted, as the installed system mounts it, so
+that the kernel's check repairs it, and judged again; a volume in a file is
+not mounted again. Each case has a shape of the machine and the volume
+(SHAPE): the guest's memory and processors, the disk's bus and queue, and the
+volume's features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -232,13 +241,16 @@ SHARED_VALUE = (b"shared " * 40)[:200]
 # The machine and its volume, as each case changes them: the guest's memory
 # in MiB and its processors; the virtio queue's size, or QEMU's; the disk's
 # bus, virtio or ahci; the volume's features, the root's, the data
-# partition's or SMALL, its size in MiB, its blocks to a group and its
-# inodes, or mke2fs's; how many files of /x share an attribute block; and
-# whether the volume has /trap, whose inode table block QEMU fails the first
-# read of, so that ops.c's `coda` stops the mount there (`make_trap`), on a
-# volume of 8192 inodes unless `inodes` says otherwise.
+# partition's or SMALL, its size in MiB, its blocks to a group and its inodes,
+# or mke2fs's; how many files of /x share an attribute block; whether the
+# volume is a file of the disk's volume behind a loop device, as the installed
+# root is, 1 with every block of the file taken and 2 with holes that the load
+# fills (`put_inside`); and whether the volume has /trap, whose inode table
+# block QEMU fails the first read of, so that ops.c's `coda` stops the mount
+# there (`make_trap`), on a volume of 8192 inodes unless `inodes` says
+# otherwise.
 SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root",
-         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0}
+         "mib": VOLUME_MIB, "group": 0, "inodes": 0, "share": 0, "trap": 0, "inside": 0}
 
 # The load of ops.c: four processes of 300 operations each, with 300 and 600
 # names more in two of its directories, which then take 2 and 3 blocks, and
@@ -247,11 +259,15 @@ SHAPE = {"memory": 256, "cpus": 2, "queue": 0, "bus": "virtio", "volume": "root"
 OPS = "cut.load=ops cut.procs=4 cut.ops=300 cut.fill0=300 cut.fill1=600 cut.coda"
 MOVES = ("cut.load=ops cut.procs=4 cut.ops=200 cut.only=create,fsync,movenew,link,unlink,"
          "replace,rename,overdir,mkdir,rmdir,sync")
+# The same with directories up to six deep, a path of more names than an
+# operation may keep orders (BCACHE_TOKENS).
+DEEP = MOVES + " cut.deep=6"
 
 # Each case: the kernel's arguments for the load, its shape where it differs
 # from SHAPE, and whether replay.py cuts it after each write too (--kills),
 # or, for "every", at every write with each write since the flush lost in
-# turn and each volume mounted after its e2fsck (--every --mount).
+# turn and each volume mounted after its e2fsck (--every --mount), but for a
+# volume inside a file, which is not mounted again.
 CASES = {
     "tree": ("cut.n=1000 cut.rounds=2 cut.every=50", {}, False),
     "mix": ("cut.n=600 cut.rounds=2 cut.every=40 cut.mix", {}, False),
@@ -274,6 +290,11 @@ CASES = {
                      {"volume": "data", "share": 4, "memory": 96, "bus": "ahci"}, True),
     "ops-moves": (MOVES, {"volume": "data", "share": 4}, True),
     "swaps": ("cut.swaps=20", {"volume": "data", "mib": 16, "inodes": 1024}, "every"),
+    "ops-deep": (DEEP, {"volume": "data", "share": 4}, True),
+    "ops-deep-inside": (DEEP, {"mib": 32, "inside": 1}, True),
+    "update": ("cut.update=72", {"volume": "data", "mib": 16}, "every"),
+    "update-inside": ("cut.update=72", {"mib": 16, "inside": 1}, "every"),
+    "update-holes": ("cut.update=72", {"mib": 16, "inside": 2}, "every"),
     "truncs": ("cut.load=truncs cut.files=12 cut.room=400", {"mib": 16}, "every"),
     "renames": ("cut.load=renames cut.rounds=4", {"mib": 16}, "every"),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},
@@ -353,6 +374,30 @@ def make_volume(work, path, shape):
     if shape["share"]:
         share_block(work, path, shape["share"])
     return make_trap(work, path) if shape["trap"] else None
+
+
+def put_inside(work, path, shape):
+    """Put the volume at `path` into a volume of the data partition's
+    features as the file root.img, which `path` then holds: a file with
+    every block taken, or with holes where the volume has only zeros when
+    the shape's `inside` is 2."""
+    tree = os.path.join(work, "outer")
+    os.mkdir(tree)
+    image = os.path.join(tree, replay.INSIDE)
+    os.rename(path, image)
+    size = os.stat(image).st_size
+    run(["mke2fs", "-q", "-F", "-t", "ext2", "-b", "4096", "-I", "256", "-U", UUID, "-E",
+         "hash_seed=" + UUID, "-O", DATA, "-i", "65536", "-d", tree, path,
+         "%dM" % (shape["mib"] + shape["mib"] // 4 + 4)])
+    if shape["inside"] == 1:
+        run(["debugfs", "-w", "-R", "fallocate %s 0 %d" % (replay.INSIDE, size // 4096 - 1), path])
+    shutil.rmtree(tree)
+    run(["e2fsck", "-fn", path])
+    taken = int(re.search(r"Blockcount: (\d+)", run(["debugfs", "-R", "stat " + replay.INSIDE,
+                                                     path])).group(1)) * 512
+    if (taken < size) != (shape["inside"] == 2):
+        raise Failed("%s takes %d bytes of the disk's volume for its %d"
+                     % (replay.INSIDE, taken, size))
 
 
 def make_trap(work, path):
@@ -523,19 +568,24 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     words, own, always = CASES[name]
     kills = kills or always
     build, program = ARCHES[arch]
-    if kills == "every":
+    shape = dict(SHAPE, **own)
+    shape.update(changes)
+    if kills == "every" and shape["inside"]:
+        how = ["--every"]
+    elif kills == "every":
         how = ["--every", "--mount", kernel, os.path.join(REPO, build, "images/ext2cut-test.krffs"),
                program] + (["--patient"] if patient else [])
     else:
         how = ["--kills"] if kills else []
-    shape = dict(SHAPE, **own)
-    shape.update(changes)
-    words = "%s cut.seed=%d%s %s" % (words, seed, " cut.trap" if shape["trap"] else "", more)
+    words = "%s cut.seed=%d%s%s %s" % (words, seed, " cut.trap" if shape["trap"] else "",
+                                       " cut.inside" if shape["inside"] else "", more)
     with open(os.path.join(work, "case"), "w") as f:
         f.write("%s: %s; %s\n" % (name, words.strip(),
                                     ", ".join("%s=%s" % kv for kv in sorted(shape.items()))))
     base = os.path.join(work, "base.img")
     trap = make_volume(work, base, shape)
+    if shape["inside"]:
+        put_inside(work, base, shape)
     shutil.copyfile(base, os.path.join(work, "disk.img"))
     said = boot(work, kernel, words, shape, patient, arch=arch, trap=trap)
     if "cut.copy=" in words:
@@ -554,6 +604,8 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     elif status != 0:
         raise Failed("e2fsck -fn exits %d on the volume unmounted: %s"
                      % (status, output.splitlines()[-1]))
+    if shape["inside"]:
+        judge_inside(work)
     with open(os.path.join(work, "replay.out"), "w") as out:
         # Its own group, so that an end of this script ends its pool too, and
         # each of its processes held to JUDGE_MEMORY.
@@ -572,6 +624,21 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     if p.returncode != 0:
         last = text.splitlines()[-1] if text else "replay.py said nothing"
         raise Failed(last[len("replay: fail: "):] if last.startswith("replay: fail: ") else last)
+
+
+def judge_inside(work):
+    """Raise Failed when the load's volume, in a file of the disk's, is not
+    clean once both are unmounted."""
+    path = os.path.join(work, replay.INSIDE)
+    with open(os.path.join(work, "disk.img"), "rb") as f:
+        img = replay.inner(f.read())
+    with open(path, "wb") as f:
+        f.write(img)
+    status, output = e2fsck(path)
+    os.unlink(path)
+    if status != 0:
+        raise Failed("e2fsck -fn exits %d on the volume in %s unmounted: %s"
+                     % (status, replay.INSIDE, output.splitlines()[-1]))
 
 
 def judge_copies(work, said):

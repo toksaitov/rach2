@@ -60,7 +60,10 @@ volume that a cut leaves and that passes is then mounted writable by KERNEL,
 with the root ROOT, in QEMU, so that the kernel's check repairs it, MOUNTS
 volumes to a boot (`Mounter`), and judged again: e2fsck -fn may then find
 what a stop may leave but no link count other than the names, and the mount
-must be writable and end in an unmount. A guest that says nothing for SILENCE
+must be writable and end in an unmount. With `cut.inside` in the case's words
+the load's volume is the file root.img of the volume on the disk, behind a loop
+device: each cut is made on the disk, whose volume e2fsck judges first, and the
+file it then holds is judged as the load's volume. A guest that says nothing for SILENCE
 seconds fails the cuts it mounts, unless `--patient` leaves the end of a
 stuck guest to whoever runs the script.
 
@@ -146,6 +149,15 @@ RUNTIME_DIRS = r"/base|/out|/run\.\d+(/lib(/d)?)?"
 RUNTIME = re.compile(r"/(?:(?:base|out)/|run\.(\d+)/lib/a-file-of-the-runtime-with-a-long-name\.)"
                      r"(\d+)|/(?:run\.(\d+)/lib/n|out/w)\.(\d+)")
 COPY_FILES = 120
+# The directories of load.c's `update`, one to UPDATE_DEEP deep, and its files:
+# file I in the directory of depth I % UPDATE_DEEP + 1, under its name or, for
+# the older of the two that take it, with `.old`; and the newer before its move.
+UPDATE_DEEP = 6
+UPDATE_DIRS = r"/up(/d){0,%d}|/fresh" % UPDATE_DEEP
+UPDATE = re.compile(r"/up((?:/d)+)/(\d+)(\.old)?|/fresh/(\d+)")
+# The file that holds the load's volume when the case has it `inside` the
+# volume on the disk.
+INSIDE = "root.img"
 # The files of load.c's `saves`, and the generations each is saved in after
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
@@ -251,6 +263,29 @@ class Entry:
         self.length = length
         self.data = data
         self.end = end
+
+
+def inner(img):
+    """The bytes of the file INSIDE in the root of the volume `img`, zeros
+    where it has a hole."""
+    reader = Reader(img, Volume(img))
+    ino = dict(reader.entries(2)).get(INSIDE)
+    node = reader.inode(ino) if ino else None
+    if node is None or node[0] & 0xF000 != 0x8000 or node[2] == 0:
+        raise ValueError("the disk's volume has no file %s" % INSIDE)
+    size, bs = node[1], reader.vol.bsize
+    out = bytearray(size)
+    start = count = first = 0
+    for n, b in list(reader.mapped(node[3], size).items()) + [(-1, -1)]:
+        if count and n == first + count and b == start + count:
+            count += 1
+            continue
+        if count:
+            if start + count > reader.vol.blocks:
+                raise ValueError("%s names block %d, past the volume" % (INSIDE, start + count - 1))
+            out[first * bs:(first + count) * bs] = img[start * bs:(start + count) * bs]
+        first, start, count = n, b, 1
+    return out
 
 
 def parse(path):
@@ -563,6 +598,12 @@ class Reader:
             r, i = m.group(1) or m.group(3), int(m.group(2) or m.group(4))
             if r is None or i // COPY_FILES == int(r):
                 return pattern("b" if m.group(2) else "n" if r else "w", 0, i)
+        m = UPDATE.fullmatch(path)
+        if m and m.group(4):
+            return pattern("v", 1, int(m.group(4)))
+        if m and len(m.group(1)) // 2 == int(m.group(2)) % UPDATE_DEEP + 1:
+            older = pattern("v", 0, int(m.group(2)))
+            return older if m.group(3) else [older, pattern("v", 1, int(m.group(2)))]
         if re.fullmatch(r"/fill|/s[01]/fill\.\d{4}|/x/x\.[0-9a-f]+|/trap", path):
             return b""
         if path == "/ballast":
@@ -652,7 +693,7 @@ class Reader:
             if kind == 0x4000:
                 if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/back|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
                                     OPS_DIRS + "|" + MOVES_DIRS + "|" + RUNTIME_DIRS + "|" +
-                                    COPY_DIRS + "|" + SWAP_DIRS, p):
+                                    COPY_DIRS + "|" + SWAP_DIRS + "|" + UPDATE_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
@@ -910,11 +951,14 @@ class Run:
         self.seed = seed
         self.entries, self.log = parse(os.path.join(work, "log"))
         self.group = GROUP
+        self.inside = False
         if os.path.exists(os.path.join(work, "case")):
             # The last counts, as the guest takes it (load.c's `opt`).
             with open(os.path.join(work, "case")) as f:
-                m = re.findall(r"\bcut\.group=(\d+)", f.read())
+                text = f.read()
+            m = re.findall(r"\bcut\.group=(\d+)", text)
             self.group = int(m[-1]) if m else GROUP
+            self.inside = " cut.inside" in text
         with open(os.path.join(work, "notes")) as f:
             self.notes = [tuple(line.split()) for line in f]
         self.synced = self.windows()
@@ -1032,7 +1076,8 @@ class Run:
 
         def walk(at):
             try:
-                reader = Reader(img, Volume(img))
+                vol = inner(img) if self.inside else img
+                reader = Reader(vol, Volume(vol))
                 todo, seen = [2], {2}
                 while todo:
                     for _, child in reader.entries(todo.pop()):
@@ -1205,8 +1250,20 @@ class Image:
         """The faults of the image with `kept` on it at cut `cut`, which is
         copied to the file `copy` when one is given; it is left as it was."""
         undo = [(k, self.write(k)) for k in kept]
+        path, img = self.path, self.map
         try:
-            faults, synced = judge_image(self.path, self.map, self.run.synced,
+            if self.run.inside:
+                faults = judge_outer(path)
+                try:
+                    img = inner(img)
+                except (ValueError, struct.error, IndexError) as why:
+                    return faults + ["the disk's volume cannot be read: %s" % why]
+                if faults:
+                    return faults
+                path += ".inside"
+                with open(path, "wb") as f:
+                    f.write(img)
+            faults, synced = judge_image(path, img, self.run.synced,
                                          self.run.moved_at(cut), cut, self.run.named,
                                          self.at, self.run.group, self.run.saved,
                                          self.run.names_at, self.run.removed)
@@ -1222,6 +1279,8 @@ class Image:
         self.map.close()
         os.close(self.fd)
         os.unlink(self.path)
+        if os.path.exists(self.path + ".inside"):
+            os.unlink(self.path + ".inside")
 
 
 def accel():
@@ -1337,6 +1396,23 @@ class Mounter:
                 os.unlink(path)
 
 
+def run_fsck(path):
+    """What e2fsck -fn exits with and says of the volume at `path`."""
+    env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
+    p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
+    return p.returncode, p.stdout.decode("latin-1")
+
+
+def judge_outer(path):
+    """The faults of the disk's volume at `path`, which holds the load's in a
+    file: e2fsck's lines a stop may not leave, or a check cut short."""
+    status, output = run_fsck(path)
+    why = unfinished(status, output)
+    return ["the disk's volume: " + x
+            for x in ["e2fsck: " + line for line in judge_fsck(output)] + ([why] if why else [])]
+
+
 def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP, saved=None,
                 names_at=None, removed=None, mended=False):
     """The faults of the volume at `path`, `img` its bytes, at cut `cut`,
@@ -1354,10 +1430,7 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     under its own. With `mended`, after the mount's repair, a link count
     that differs from the names of an inode an entry names is a fault too
     (`unmended`)."""
-    env = dict(os.environ, LC_ALL="C", E2FSCK_CONFIG="/dev/null")
-    p = subprocess.run(["e2fsck", "-fn", path], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, check=False)
-    output = p.stdout.decode("latin-1")
+    status, output = run_fsck(path)
     reader = None
     try:
         reader = Reader(img, Volume(img), group, moved=moved)
@@ -1416,7 +1489,7 @@ def judge_image(path, img, synced, moved, cut, named=None, flush=-1, group=GROUP
     if mended:
         faults += ["e2fsck: the check did not set: " + line
                    for line in unmended(output, parent_ok)]
-    why = unfinished(p.returncode, output)
+    why = unfinished(status, output)
     if why:
         faults.append(why)
     faults += read

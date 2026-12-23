@@ -2137,26 +2137,29 @@ $(IMAGES_DIR)/cgroup2-reclaim.disk: $(MKMBR)
 # table block, of which such a save may write no block, and saved beside a
 # backup of the name before, which may never leave two entries of one name,
 # synced directories put in the place of others by rename, and four processes
-# drawing every operation whose writes ext2 orders from a seed, then the frees
-# ext2 keeps through a remount, an ENOSPC and a stopped mount, on a volume
-# whose writes and flushes QEMU logs, cut before and after its flushes with the
-# writes after the last flush kept in part, the places, the runtime, the saves
-# and the loads of the operations after each write too, and each cut judged by
-# e2fsck -fn and the bytes of the synced files under the names they had; files
-# of up to 64 blocks cut or removed beside new directories in one block group,
-# in a phase for each way the kept frees are made, and renames in one directory
-# block for names the device has and has not, alone and beside processes that
-# make and remove names there, and the saves beside the copy and beside a
-# backup, and the directories put in the place of others, each cut at every
-# write with each write since the flush lost in turn, and each volume judged
-# again after the kernel's check at its mount; and the next mount and a fill of
-# a volume one such cut left, which the kernel's check must repair; and on both
-# architectures the next mount of volumes that a stop in a directory's rename
-# left with both its names, or with the new name and the old `..`, also in a
-# directory no name reaches, that nested mkdirs left with a directory no name
-# reaches, and of a directory named below itself, which the check must settle
-# with all they reached, again after a kill in its repair, and of two volumes
-# of damage, at which it must stop. They are the cases of
+# drawing every operation whose writes ext2 orders from a seed, the moves among
+# them again in directories up to six deep, and synced files in such
+# directories updated as Steam updates its own, both also on a volume in a file
+# behind a loop device, as the installed root is, then the frees ext2 keeps
+# through a remount, an ENOSPC and a stopped mount, on a volume whose writes
+# and flushes QEMU logs, cut before and after its flushes with the writes after
+# the last flush kept in part, the places, the runtime, the saves and the loads
+# of the operations after each write too, and each cut judged by e2fsck -fn and
+# the bytes of the synced files under the names they had; files of up to 64
+# blocks cut or removed beside new directories in one block group, in a phase
+# for each way the kept frees are made, and renames in one directory block for
+# names the device has and has not, alone and beside processes that make and
+# remove names there, and the saves beside the copy and beside a backup, and
+# the directories put in the place of others and the updates, each cut at every
+# write with each write since the flush lost in turn, and each volume but those
+# in a file judged again after the kernel's check at its mount; and the next
+# mount and a fill of a volume one such cut left, which the kernel's check must
+# repair; and on both architectures the next mount of volumes that a stop in a
+# directory's rename left with both its names, or with the new name and the old
+# `..`, also in a directory no name reaches, that nested mkdirs left with a
+# directory no name reaches, and of a directory named below itself, which the
+# check must settle with all they reached, again after a kill in its repair,
+# and of two volumes of damage, at which it must stop. They are the cases of
 # tests/cases/host.ext2cut.json, each a case of tests/system/ext2cut/check.py,
 # whose guest boots the RAM root made below.
 #

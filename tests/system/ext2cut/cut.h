@@ -8,6 +8,8 @@
 #define EXT2CUT_CUT_H
 
 #define VOLUME "/v"
+/* Where the disk's volume is mounted when the load's is a file on it. */
+#define DISK   "/o"
 /* The unit of a file's digest, whatever the volume's block. */
 #define CHUNK  4096
 
