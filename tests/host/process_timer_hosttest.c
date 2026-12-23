@@ -139,7 +139,7 @@ void ptimer_times_unlock(uint32_t irq)
 static int failures;
 
 /** The rows' records are static and keep a reference, so none is freed. */
-void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
 {
     (void)head;
     (void)func;
