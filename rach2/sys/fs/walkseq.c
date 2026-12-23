@@ -629,15 +629,19 @@ static int gate_token(int open)
 }
 
 /**
- * Move the sequence by 2^32 with no change under way, for a test that a
- * stamp read before compares unequal, as it would not in 32 bits: the
- * sequence only grows, so this takes no value back.
+ * Move the sequence, and those of the places and of the renames, by 2^32
+ * with no change under way, for a test that a stamp or a walk without the
+ * big lock that read one before compares unequal, as it would not in 32
+ * bits: a sequence only grows, so this takes no value back.
  */
 static void gate_advance(void)
 {
+    const uint64_t wide = (uint64_t)0x10000u * 0x10000u;
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
-    seq_now += (uint64_t)0x10000u * 0x10000u;
+    seq_now += wide;
+    places.now += wide;
+    renames.now += wide;
     spin_unlock_irqrestore(&seq_lock, flags);
 }
 
@@ -762,7 +766,7 @@ static int gate_arm_text(const char *line, uint32_t n)
  * of `gate_names`, or nowhere for "count"; `release` lets it go on; `off`
  * lets it go, stops counting and ends the changes the gate holds; `begin`
  * and `end` begin and end a change the gate holds (`gate_token`);
- * `advance` moves the sequence by 2^32 (`gate_advance`); `fault PID` arms
+ * `advance` moves the sequences by 2^32 (`gate_advance`); `fault PID` arms
  * one fault of a hand-back for the thread PID (`walk_gate_fault`); `ioerr
  * PID` one failed read of the block cache for it (`walk_gate_ioerr`); and
  * `cold` leaves the next walk to read the disk (`gate_cold`). `len`, or
