@@ -246,7 +246,7 @@ static void q_lock_virt(struct spinlock *lock)
  * (`arch_spin_virt`), a waiter instead tries the free word on each turn,
  * and claims it once it has waited long (`q_lock_virt`).
  */
-static void q_lock_slow(struct spinlock *lock, unsigned int val)
+static void q_lock_wait(struct spinlock *lock, unsigned int val)
 {
     unsigned int cpu = arch_cpu_id();
     struct qcpu *me = &qcpus[cpu];
@@ -339,6 +339,15 @@ static void q_lock_slow(struct spinlock *lock, unsigned int val)
     }
     q_node(next)->locked = 1;
     q_leave(me, node);
+}
+
+/** Take `lock` by `q_lock_wait` and count the wait for its callers. */
+static void q_lock_slow(struct spinlock *lock, unsigned int val)
+{
+    uint64_t t = arch_cycles();
+
+    q_lock_wait(lock, val);
+    smp_spin_note((uintptr_t)(const char *)__builtin_frame_address(0), arch_cycles() - t);
 }
 
 /**
