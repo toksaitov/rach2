@@ -3750,8 +3750,11 @@ static int procfs_gen_limits(struct procfs_text *t, process_t *p)
                 {"Max nice priority", RLIM_NICE, 0},
                 {"Max realtime priority", RLIM_RTPRIO, 0},
                 {"Max realtime timeout", -1, "us"}};
-    uint32_t i;
+    struct proc_rlimit lim[RLIM_COUNT];
+    uint32_t i, flags = tasklist_read_lock();
 
+    k_memcpy(lim, p->rlim, sizeof(lim));
+    tasklist_read_unlock(flags);
     ap_left(t, "Limit", 26);
     ap_left(t, "Soft Limit", 21);
     ap_left(t, "Hard Limit", 21);
@@ -3761,8 +3764,8 @@ static int procfs_gen_limits(struct procfs_text *t, process_t *p)
 
         ap_ch(t, '\n');
         ap_left(t, rows[i].name, 26);
-        ap_limit(t, s < 0 ? RLIM_INFINITY : p->rlim[s].cur);
-        ap_limit(t, s < 0 ? RLIM_INFINITY : p->rlim[s].max);
+        ap_limit(t, s < 0 ? RLIM_INFINITY : lim[s].cur);
+        ap_limit(t, s < 0 ? RLIM_INFINITY : lim[s].max);
         if (rows[i].unit) {
             ap_left(t, rows[i].unit, 10);
         }

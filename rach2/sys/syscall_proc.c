@@ -1389,6 +1389,7 @@ static int32_t ids_named(uint32_t *v, int n, int gid)
 static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_moved, int grew)
 {
     const process_t *p = current_proc;
+    uint32_t flags;
     int moved = ids_moved || grew;
     int apart = p->cred->euid != p->cred->ruid || p->cred->egid != p->cred->rgid;
     uint32_t flags;
@@ -1398,7 +1399,7 @@ static void exec_privileges(struct mm *mm, int secure, int unreadable, int ids_m
         current_proc->pdeath_signal = 0;
     }
     if (secure) {
-        flags = tasklist_read_lock();
+        flags = tasklist_read_lock(); /* a prlimit64 of the process beside it */
         if (current_proc->rlim[RLIM_STACK].cur > RLIM_STACK_DEFAULT) {
             current_proc->rlim[RLIM_STACK].cur = RLIM_STACK_DEFAULT;
         }
@@ -3295,16 +3296,15 @@ static int32_t fork_nproc(const process_t *child, const process_t *parent)
  * setsid or setpgid, and whether it left its controlling terminal
  * (`proc_share_group`), the nice value, the scheduling policy with its
  * parameters, the I/O priority, the OOM score adjustment and its floor, the
- * persona, the limits, copied under the list lock, so that a `prlimit64` of
- * the process reaches a thread being made too (`rlimit_set`), the memory
- * policy, with a reference that `mm_drop` gives back, and the program name,
- * which `execve` sets and a child that never execs would otherwise never have:
- * a daemon that forks itself into the background is such a child, and without
- * it shows in `ps` and in /proc/<pid>/stat with no name. The dumpable flag
- * comes with the address space (`fork_mm`). A thread shares its process's
- * adjustment, since the group it joins keeps it. The credentials came with the
- * record (`alloc_process_fork`), and the seccomp filters come last
- * (`fork_attach`).
+ * persona, the limits, copied under the list lock, so that a `prlimit64` of the
+ * process reaches a thread being made too (`rlimit_change`), the memory policy,
+ * with a reference that `mm_drop` gives back, and the program name, which
+ * `execve` sets and a child that never execs would otherwise never have: a
+ * daemon that forks itself into the background is such a child, and without it
+ * shows in `ps` and in /proc/<pid>/stat with no name. The dumpable flag comes
+ * with the address space (`fork_mm`). A thread shares its process's adjustment,
+ * since the group it joins keeps it. The credentials came with the record
+ * (`alloc_process_fork`), and the seccomp filters come last (`fork_attach`).
  */
 static void fork_ids(process_t *child, const process_t *parent)
 {
@@ -8053,17 +8053,15 @@ long sys_getppid(isr_params_t *params)
 /**
  * Set the file-creation mask, returning the previous value (umask(2)). Its
  * argument is the new mask, of which only the low 9 permission bits are kept.
+ * The two are one exchange, as Linux's, since the threads of a process share
+ * the mask and each must get back the one its own replaced.
  */
 long sys_umask(isr_params_t *params)
 {
-    uint32_t old;
-
     if (!current_proc) {
         return -ESRCH;
     }
-    old = current_proc->fs->umask;
-    current_proc->fs->umask = SC_ARG(params, 0) & 0777;
-    return (int32_t)old;
+    return (long)arch_atomic_xchg(&current_proc->fs->umask, (uint32_t)SC_ARG(params, 0) & 0777u);
 }
 
 /**
@@ -8545,58 +8543,53 @@ static int rlimit_slot(uint32_t resource)
     }
 }
 
-/** The soft and hard limits of `resource` for `p`, RLIM_INFINITY for both of
- * one that is not kept. */
-static void rlimit_for(const process_t *p, uint32_t resource, unsigned long *cur,
-                       unsigned long *max)
-{
-    int slot = rlimit_slot(resource);
-
-    if (slot >= 0) {
-        *cur = p->rlim[slot].cur;
-        *max = p->rlim[slot].max;
-        return;
-    }
-    *cur = *max = RLIM_INFINITY;
-}
-
 /**
- * Set a kept limit of `p`'s process, in the record of each of its threads:
- * the soft value at most the hard, the hard raised only with
- * CAP_SYS_RESOURCE and lowered by anyone, and RLIMIT_NOFILE never above
- * `fd_nr_open`, fs.nr_open, as
- * Linux refuses it with EPERM even to root. A limit that is
- * not kept is accepted and not changed. RLIMIT_NOFILE is the process's own
- * even when it shares its descriptor table with another under CLONE_FILES,
- * since each allocation reads the caller's (`fd_limit`). 0, or -EINVAL and
- * -EPERM as POSIX names them.
+ * Give the limit `resource` of `p`'s process as it is in `*was`, and set it to
+ * `*set`; either may be NULL. The two are one step under the list lock, as
+ * Linux's do_prlimit takes task_lock of the group's leader, so that no other
+ * call sets the limit between what `*was` says and `*set`, and a hard limit
+ * lowered meanwhile is not raised again by the check of the old one. The new
+ * limit goes in the record of each of the process's threads: the soft value at
+ * most the hard, the hard raised only with CAP_SYS_RESOURCE and lowered by
+ * anyone, and RLIMIT_NOFILE never above `fd_nr_open`, fs.nr_open, as Linux
+ * refuses it with EPERM even to root. A limit that is not kept is RLIM_INFINITY
+ * in both values, and a new one is accepted and not kept. RLIMIT_NOFILE is the
+ * process's own even when it shares its descriptor table with another under
+ * CLONE_FILES, since each allocation reads the caller's (`fd_limit`). 0, or
+ * -EINVAL and -EPERM as POSIX names them, with `*was` left as it was.
  */
-static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsigned long max)
+static int rlimit_change(process_t *p, uint32_t resource, const struct proc_rlimit *set,
+                         struct proc_rlimit *was)
 {
-    int slot = rlimit_slot(resource);
+    int slot = rlimit_slot(resource), rc = 0;
+    struct proc_rlimit old;
     process_t *t;
     uint32_t flags;
 
-    if (slot < 0) {
-        return 0;
-    }
-    if (cur > max) {
+    if (set && set->cur > set->max) {
         return -EINVAL;
     }
-    if (max > p->rlim[slot].max && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
+    if (set && slot == RLIM_NOFILE && set->max > (unsigned long)fd_nr_open) {
         return -EPERM;
     }
-    if (slot == RLIM_NOFILE && max > (unsigned long)fd_nr_open) {
-        return -EPERM;
+    old.cur = old.max = RLIM_INFINITY;
+    if (slot >= 0) {
+        flags = tasklist_read_lock();
+        old = p->rlim[slot];
+        if (set && set->max > old.max && !proc_capable(current_proc, CAP_SYS_RESOURCE)) {
+            rc = -EPERM;
+        } else if (set) {
+            tgroup_for_each(t, p->tg)
+            {
+                t->rlim[slot] = *set;
+            }
+        }
+        tasklist_read_unlock(flags);
     }
-    flags = tasklist_read_lock();
-    tgroup_for_each(t, p->tg)
-    {
-        t->rlim[slot].cur = cur;
-        t->rlim[slot].max = max;
+    if (rc == 0 && was) {
+        *was = old;
     }
-    tasklist_read_unlock(flags);
-    return 0;
+    return rc;
 }
 
 /**
@@ -8649,20 +8642,13 @@ static int rlimit_target(uint32_t pid, process_t **out)
 long sys_getrlimit(isr_params_t *params)
 {
     uint32_t resource = (uint32_t)SC_ARG(params, 0);
-    uintptr_t rl = SC_ARG(params, 1);
-    unsigned long out[2];
+    struct proc_rlimit out;
 
     if (resource >= RLIM_NLIMITS) {
         return -EINVAL;
     }
-    if (!rl) {
-        return -EFAULT;
-    }
-    rlimit_for(current_proc, resource, &out[0], &out[1]);
-    if (copy_to_user((void __user *)rl, out, sizeof(out)) != 0) {
-        return -EFAULT;
-    }
-    return 0;
+    (void)rlimit_change(current_proc, resource, NULL, &out);
+    return copy_to_user((void __user *)SC_ARG(params, 1), &out, sizeof(out)) != 0 ? -EFAULT : 0;
 }
 
 /* The old getrlimit's largest value, which an unlimited one reads as. */
@@ -8677,36 +8663,35 @@ long sys_getrlimit(isr_params_t *params)
 long sys_old_getrlimit(isr_params_t *params)
 {
     uint32_t resource = (uint32_t)SC_ARG(params, 0);
-    unsigned long cur, max;
+    struct proc_rlimit now;
     uint32_t out[2];
 
     if (resource >= RLIM_NLIMITS) {
         return -EINVAL;
     }
-    rlimit_for(current_proc, resource, &cur, &max);
-    out[0] = (uint32_t)(cur > OLD_RLIM_MAX ? OLD_RLIM_MAX : cur);
-    out[1] = (uint32_t)(max > OLD_RLIM_MAX ? OLD_RLIM_MAX : max);
+    (void)rlimit_change(current_proc, resource, NULL, &now);
+    out[0] = (uint32_t)(now.cur > OLD_RLIM_MAX ? OLD_RLIM_MAX : now.cur);
+    out[1] = (uint32_t)(now.max > OLD_RLIM_MAX ? OLD_RLIM_MAX : now.max);
     if (copy_to_user((void __user *)SC_ARG(params, 1), out, sizeof(out)) != 0) {
         return -EFAULT;
     }
     return 0;
 }
 
-/** setrlimit: limits in the form getrlimit writes, set by `rlimit_set`;
+/** setrlimit: limits in the form getrlimit writes, set by `rlimit_change`;
  * -EFAULT, then -EINVAL for a resource of RLIM_NLIMITS or more. */
 long sys_setrlimit(isr_params_t *params)
 {
     uint32_t resource = (uint32_t)SC_ARG(params, 0);
-    uintptr_t rl = SC_ARG(params, 1);
-    unsigned long in[2];
+    struct proc_rlimit in;
 
-    if (copy_from_user(in, (const void __user *)rl, sizeof(in)) != 0) {
+    if (copy_from_user(&in, (const void __user *)SC_ARG(params, 1), sizeof(in)) != 0) {
         return -EFAULT;
     }
     if (resource >= RLIM_NLIMITS) {
         return -EINVAL;
     }
-    return rlimit_set(current_proc, resource, in[0], in[1]);
+    return rlimit_change(current_proc, resource, &in, NULL);
 }
 
 /** A 64-bit limit as the record holds it: a value as large as the record's
@@ -8725,16 +8710,16 @@ static uint64_t rlimit_to64(unsigned long v)
 }
 
 /**
- * prlimit64 takes pid (0 for the caller), resource, new (rlimit64* or NULL)
- * and old (rlimit64* or NULL); a struct rlimit64 is two 64-bit words, cur and
- * max. The old limits are read before the new are set, as POSIX's `setrlimit`
- * and `getrlimit` see them, and written to the caller after: a copy that fails
- * leaves the new limits in place, as it does on Linux. The copies may sleep,
- * and the target may end while they do, so the new limits are read before the
+ * prlimit64 takes pid (0 for the caller), resource, new (rlimit64* or NULL) and
+ * old (rlimit64* or NULL); a struct rlimit64 is two 64-bit words, cur and max.
+ * The old limits are those the new replace (`rlimit_change`), written to the
+ * caller once the new are set: a copy that fails leaves the new limits in
+ * place, and one refused writes nothing, as on Linux. The copies may sleep, and
+ * the target may end while they do, so the new limits are read before the
  * target is looked up, and the old are written after its last use. Returns 0,
- * the error of `rlimit_target`, -EINVAL for a resource of RLIM_NLIMITS or
- * more, the error of `rlimit_set`, or -EFAULT. This is the
- * form musl issues for both.
+ * the error of `rlimit_target`, -EINVAL for a resource of RLIM_NLIMITS or more,
+ * the error of `rlimit_change`, or -EFAULT. This is the form musl issues for
+ * both.
  */
 long sys_prlimit64(isr_params_t *params)
 {
@@ -8743,13 +8728,17 @@ long sys_prlimit64(isr_params_t *params)
     uintptr_t newp = SC_ARG(params, 2);
     uintptr_t oldp = SC_ARG(params, 3);
     process_t *p;
-    unsigned long cur, max;
-    uint64_t in[2];
-    uint64_t out[2]; /* cur, max */
-    int rc = 0;
+    struct proc_rlimit set, was;
+    uint64_t in[2]; /* cur, max */
+    uint64_t out[2];
+    int rc;
 
-    if (newp && copy_from_user(in, (const void __user *)newp, sizeof(in)) != 0) {
-        return -EFAULT;
+    if (newp) {
+        if (copy_from_user(in, (const void __user *)newp, sizeof(in)) != 0) {
+            return -EFAULT;
+        }
+        set.cur = rlimit_from64(in[0]);
+        set.max = rlimit_from64(in[1]);
     }
     rc = rlimit_target(pid, &p);
     if (rc != 0) {
@@ -8759,17 +8748,14 @@ long sys_prlimit64(isr_params_t *params)
         proc_ref_put(p);
         return -EINVAL;
     }
-    rlimit_for(p, resource, &cur, &max);
-    out[0] = rlimit_to64(cur);
-    out[1] = rlimit_to64(max);
-    if (newp) {
-        rc = rlimit_set(p, resource, rlimit_from64(in[0]), rlimit_from64(in[1]));
-    }
+    rc = rlimit_change(p, resource, newp ? &set : NULL, &was);
     proc_ref_put(p);
-    if (oldp && copy_to_user((void __user *)oldp, out, sizeof(out)) != 0) {
-        return -EFAULT;
+    if (rc != 0 || !oldp) {
+        return rc;
     }
-    return rc;
+    out[0] = rlimit_to64(was.cur);
+    out[1] = rlimit_to64(was.max);
+    return copy_to_user((void __user *)oldp, out, sizeof(out)) != 0 ? -EFAULT : 0;
 }
 
 /*
