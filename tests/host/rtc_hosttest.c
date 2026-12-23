@@ -604,6 +604,39 @@ static void reference_rows(void)
 }
 
 /**
+ * Whether an event between ticks makes the clock's pass (`rtc_pass_due`):
+ * not within three quarters of a tick, here 750 counts, after the last
+ * edge a pass counted, from there on so, also with ticks not yet counted,
+ * and not again once a pass has counted them.
+ */
+static void pass_due_rows(void)
+{
+    uint32_t edge, phase_ns;
+    int due;
+
+    rtc_forget_floors();
+    ref_on = 1;
+    kernel_uptime_seconds = 200;
+    kernel_second_ticks = 1;
+    (void)timer_tick_clock();
+    timer_phase(&due, &phase_ns);
+    ref_now += 1000u - phase_ns / 1000u;
+    edge = ref_now;
+    CHECK(due == 0 && timer_tick_clock() == 1u);
+    CHECK(!rtc_pass_due());
+    ref_now = edge + 749u;
+    CHECK(!rtc_pass_due());
+    ref_now = edge + 750u;
+    CHECK(rtc_pass_due());
+    ref_now = edge + 3010u;
+    CHECK(rtc_pass_due());
+    CHECK(timer_tick_clock() == 3u);
+    kernel_second_ticks = 4;
+    CHECK(!rtc_pass_due() && !irq_disabled);
+    ref_on = 0;
+}
+
+/**
  * The stopwatch of a stretch with interrupts off (`timer_watch_us`) once
  * the reference counter keeps the clock, here 1 MHz in 24 bits, the PM
  * timer's width, which wrap every 16.8 s: from 4 Ki counts short of the
@@ -1049,6 +1082,7 @@ int main(void)
     monotonic_rows();
     clock_write_rows();
     reference_rows();
+    pass_due_rows();
     watch_rows();
     coarse_rows();
     return fails > 100 ? 100 : fails;

@@ -772,6 +772,14 @@ int64_t rtc_monotonic_ns(void)
     return sec * 1000000000ll + nsec;
 }
 
+int rtc_pass_due(void)
+{
+    int64_t now = rtc_monotonic_ns(), sec, nsec;
+
+    rtc_coarse_since_boot(&sec, &nsec);
+    return now - (sec * 1000000000ll + nsec) >= (int64_t)(RTC_NANOSECONDS_PER_TICK / 4u * 3u);
+}
+
 /** The monotonic clock at the last pass, as `rtc_coarse_since_boot` reads
  * it, or the coarse clocks' floor where that is later, with interrupts off:
  * seconds in `*seconds` and nanoseconds, which may pass a second, in
