@@ -7,39 +7,27 @@
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
 #include "../../proc/process.h"
+#include "../../proc/smp.h"
 #include "../ext2.h"
 #include "../tmpfs.h"
 
 #define OVERLAY_MAGIC 0x794c7630u
 
-/** Compare two terminated path components. */
-static int equal(const char *a, const char *b)
+int ovl_layer_enter(struct vfs_mount *layer)
 {
-    while (*a && *a == *b) {
-        a++;
-        b++;
+    if (layer->type->reads_unlocked) {
+        return 0;
     }
-    return *a == *b;
+    bkl_enter();
+    vfs_ns_lock(layer);
+    return 1;
 }
 
-/** Take another hold on a live overlay inode. */
-static void ovl_hold(struct vfs_mount *mnt, void *node)
+void ovl_layer_leave(struct vfs_mount *layer, int entered)
 {
-    struct ovl_node *n = node;
-
-    (void)mnt;
-    n->refs++;
-}
-
-void ovl_forget(struct ovl_node *node)
-{
-    if (node->prev) {
-        *node->prev = node->next;
-        if (node->next) {
-            node->next->prev = node->prev;
-        }
-        node->prev = NULL;
-        node->next = NULL;
+    if (entered) {
+        vfs_ns_unlock(layer);
+        bkl_exit();
     }
 }
 
@@ -47,38 +35,44 @@ void ovl_put_real(struct vfs_mount *layer, void *node)
 {
     struct vfs_ref r;
 
-    if (node) {
-        r.mnt = layer;
-        r.node = node;
+    if (!node) {
+        return;
+    }
+    r.mnt = layer;
+    r.node = node;
+    if (layer->type->reads_unlocked) {
         vfs_ref_put(&r);
+    } else if (!layer->type->ops->put_unless_last(ovl_base(layer), node)) {
+        bkl_enter();
+        vfs_ref_put(&r);
+        bkl_exit();
     }
 }
 
-void ovl_put(struct vfs_mount *mnt, void *node)
+/** Look `name` up in the directory `dir` of a layer whose type finds names in
+ * an RCU read section, and hold the node found: 0, -ENOENT, or -EAGAIN for a
+ * lookup under the layer's locks. Nothing but this overlay renames in its
+ * layers, so a name that moves does not hide from it. */
+static int child_rcu(struct vfs_mount *layer, void *dir, const char *name, void **node)
 {
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_node *n = node;
-    struct ovl_node *parent;
-    unsigned i;
+    const struct vfs_ops *ops = layer->type->ops;
+    int rc = -EAGAIN;
 
-    while (n && --n->refs == 0) {
-        ovl_forget(n);
-        parent = n->parent;
-        if (n == mnt->root) {
-            mnt->root = NULL;
+    if (ops->lookup_rcu && !ovl_dots(name)) {
+        rcu_read_lock();
+        rc = ops->lookup_rcu(ovl_base(layer), dir, name, node);
+        if (rc == 0 && !ops->hold_unless_gone(ovl_base(layer), *node)) {
+            rc = -EAGAIN;
         }
-        for (i = 0; i < fs->layers; i++) {
-            ovl_put_real(fs->layer[i].mnt, n->real[i]);
-        }
-        kfree(n);
-        n = parent;
+        rcu_read_unlock();
     }
+    return rc;
 }
 
 int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
               struct vfs_stat *st)
 {
-    int rc;
+    int rc, entered;
 
     if (!dir) {
         return -ENOENT;
@@ -86,7 +80,12 @@ int ovl_child(struct vfs_mount *layer, void *dir, const char *name, void **node,
     if (vfs_mount_gone(layer)) {
         return -EIO;
     }
-    rc = layer->type->ops->lookup(ovl_base(layer), dir, name, node);
+    rc = child_rcu(layer, dir, name, node);
+    if (rc == -EAGAIN) {
+        entered = ovl_layer_enter(layer);
+        rc = layer->type->ops->lookup(ovl_base(layer), dir, name, node);
+        ovl_layer_leave(layer, entered);
+    }
     if (rc == 0 && st) {
         rc = vfs_getattr(layer, *node, st);
         if (rc) {
@@ -109,31 +108,36 @@ const char *ovl_opaque_name(const struct ovl_fs *fs)
 
 int ovl_opaque(const struct ovl_fs *fs, unsigned level, void *dir)
 {
+    struct vfs_mount *layer = fs->layer[level].mnt;
     struct vfs_xattr arg;
     char value;
-    int rc;
+    int rc, entered;
 
     arg.op = VFS_XATTR_GET;
     arg.name = ovl_opaque_name(fs);
     arg.value = &value;
     arg.size = 1;
     arg.flags = 0;
-    rc = vfs_xattr(fs->layer[level].mnt, dir, &arg);
+    entered = ovl_layer_enter(layer);
+    rc = vfs_xattr(layer, dir, &arg);
+    ovl_layer_leave(layer, entered);
     if (rc == -ENODATA || rc == -EOPNOTSUPP || rc == -ERANGE) {
         return 0;
     }
     return rc < 0 ? rc : rc == 1 && value == 'y';
 }
 
-/** Select the visible node and those directories which merge below it. */
+/** Select the visible node of `n` and those directories which merge below it.
+ * Under `fs->tree`, in which no change of the layers runs. */
 static int gather(struct ovl_fs *fs, const struct ovl_node *dir, struct ovl_node *n)
 {
     struct vfs_stat st;
+    void *real;
     int rc, found = 0;
     unsigned i;
 
-    for (i = dir->first; i < fs->layers; i++) {
-        rc = ovl_child(fs->layer[i].mnt, dir->real[i], n->name, &n->real[i], &st);
+    for (i = dir->first; i < dir->end; i++) {
+        rc = ovl_child(fs->layer[i].mnt, dir->real[i], n->name, &real, &st);
         if (rc == -ENOENT) {
             rc = ovl_pending_at(fs, i, dir->real[i], n->name);
             if (rc < 0) {
@@ -147,23 +151,19 @@ static int gather(struct ovl_fs *fs, const struct ovl_node *dir, struct ovl_node
         if (rc) {
             return rc;
         }
-        if (ovl_whiteout(&st)) {
-            ovl_put_real(fs->layer[i].mnt, n->real[i]);
-            n->real[i] = NULL;
+        if (ovl_whiteout(&st) || (found && (st.mode & OVL_TYPE) != OVL_DIR)) {
+            ovl_put_real(fs->layer[i].mnt, real);
             break;
         }
+        ovl_real_set(n, i, real);
         if (!found) {
             n->first = i;
             found = 1;
-            if ((st.mode & OVL_TYPE) != OVL_DIR) {
-                break;
-            }
-        } else if ((st.mode & OVL_TYPE) != OVL_DIR) {
-            ovl_put_real(fs->layer[i].mnt, n->real[i]);
-            n->real[i] = NULL;
+        }
+        if ((st.mode & OVL_TYPE) != OVL_DIR) {
             break;
         }
-        rc = ovl_opaque(fs, i, n->real[i]);
+        rc = ovl_opaque(fs, i, real);
         if (rc < 0) {
             return rc;
         }
@@ -174,108 +174,128 @@ static int gather(struct ovl_fs *fs, const struct ovl_node *dir, struct ovl_node
     return found ? 0 : -ENOENT;
 }
 
-/** Resolve one child while the overlay namespace lock is held. */
-static int lookup_locked(struct vfs_mount *mnt, void *dir, const char *name, void **result)
+/* A name in the table is found under its spinlock alone. For any other the
+ * layers are asked under `fs->tree`, so that a change of them that is under
+ * way ends first, and the table is asked again then, since the change may have
+ * put the name there. */
+int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *parent = dir ? dir : mnt->root;
-    struct ovl_node *n;
-    int rc;
+    struct ovl_node *n, *fresh;
+    int rc = 0;
 
-    if (equal(name, ".") || equal(name, "..")) {
-        n = name[1] && parent->parent ? parent->parent : parent;
-        ovl_hold(mnt, n);
+    if (ovl_dots(name)) {
+        if (name[1]) {
+            parent = ovl_node_up(parent);
+        } else {
+            ovl_hold(mnt, parent);
+        }
+        *result = parent;
+        return 0;
+    }
+    n = ovl_node_find(parent, name);
+    if (n) {
         *result = n;
         return 0;
     }
-    for (n = fs->nodes; n; n = n->next) {
-        if (n->parent == parent && equal(n->name, name)) {
-            ovl_hold(mnt, n);
-            *result = n;
-            return 0;
-        }
-    }
-    n = kzalloc(sizeof(*n));
-    if (!n) {
+    fresh = ovl_node_new(fs, parent, name);
+    if (!fresh) {
         return -ENOMEM;
     }
-    n->refs = 1;
-    n->parent = parent;
-    ovl_hold(mnt, parent);
-    k_memcpy(n->name, name, k_strlen(name) + 1);
-    rc = gather(fs, parent, n);
-    if (rc) {
-        ovl_put(mnt, n);
-        return rc;
+    down_read(&fs->tree);
+    n = ovl_node_find(parent, name);
+    if (!n) {
+        rc = gather(fs, parent, fresh);
+        n = rc ? NULL : ovl_node_add(fresh);
     }
-    n->next = fs->nodes;
-    n->prev = &fs->nodes;
-    if (n->next) {
-        n->next->prev = &n->next;
+    up_read(&fs->tree);
+    if (n != fresh) {
+        ovl_put(mnt, fresh);
     }
-    fs->nodes = n;
-    *result = n;
-    return 0;
-}
-
-int ovl_lookup(struct vfs_mount *mnt, void *dir, const char *name, void **result)
-{
-    int rc;
-
-    vfs_ns_lock(mnt);
-    rc = lookup_locked(mnt, dir, name, result);
-    vfs_ns_unlock(mnt);
+    if (!rc) {
+        *result = n;
+    }
     return rc;
 }
 
-/** Return the visible inode's metadata, with its layer encoded in st_ino. */
+/** The base mount of the layer that shows `n`, with its node there in
+ * `*real`, both read with no lock, in an RCU read section or with a hold. */
+static struct vfs_mount *shown(const struct ovl_node *n, void **real)
+{
+    unsigned i = n->first;
+
+    k_barrier(); /* `first` before the node it names (`copy_one`) */
+    *real = n->real[i];
+    return ovl_base(n->fs->layer[i].mnt);
+}
+
+/** Return the visible inode's metadata, with its layer encoded in st_ino. A
+ * removed directory has no link, though one of a lower layer keeps its own. */
 static int ovl_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_node *n = node;
+    const struct ovl_node *n = node;
     unsigned i = n->first;
-    int rc = vfs_getattr(fs->layer[i].mnt, n->real[i], st);
+    int rc;
 
+    k_barrier();
+    rc = vfs_getattr(n->fs->layer[i].mnt, n->real[i], st);
     if (!rc) {
         st->ino |= (uint64_t)i << 56;
+        if ((st->mode & OVL_TYPE) == OVL_DIR && mnt->type->ops->dir_removed(n)) {
+            st->nlink = 0;
+        }
     }
     return rc;
+}
+
+/** The `walk_attrs` of the overlay: those of the visible inode. */
+static void ovl_walk_attrs(void *node, struct vfs_stat *st)
+{
+    void *real;
+    const struct vfs_mount *layer = shown(node, &real);
+
+    layer->type->ops->walk_attrs(real, st);
 }
 
 /** Delegate an ACL check to the backing inode which supplies the mode. */
 static int ovl_check_acl(struct vfs_mount *mnt, void *node, int want, int use_real)
 {
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_node *n = node;
-    struct vfs_mount *real = ovl_base(fs->layer[n->first].mnt);
+    void *at;
+    struct vfs_mount *real = shown(node, &at);
 
+    (void)mnt;
     if (!real->sb_posixacl || !real->type->ops->check_acl) {
         return -EAGAIN;
     }
-    return real->type->ops->check_acl(real, n->real[n->first], want, use_real);
+    return real->type->ops->check_acl(real, at, want, use_real);
 }
 
-/** Open the visible backing inode, copying it up first for a write open. */
+/** Open the visible backing inode, copying it up first for a write open, under
+ * the mount's namespace lock as every change. */
 static int ovl_open(struct vfs_mount *mnt, void *node, int flags, void **handle)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *n = node;
     struct ovl_file *f;
-    int rc;
+    int rc = 0;
 
     f = kzalloc(sizeof(*f));
     if (!f) {
         return -ENOMEM;
     }
-    vfs_ns_lock(mnt);
-    rc = (flags & (3 | 01000)) ? ovl_copy_up(mnt, n) : 0;
+    if (flags & (3 | 01000)) {
+        vfs_ns_lock(mnt);
+        rc = ovl_copy_up(mnt, n);
+        vfs_ns_unlock(mnt);
+    }
     if (!rc) {
         f->node = n;
         f->layer = n->first;
         f->real_mount = fs->layer[f->layer].mnt;
+        k_barrier();
         rc = vfs_open_node(f->real_mount, n->real[f->layer], flags, &f->real_handle);
     }
-    vfs_ns_unlock(mnt);
     if (rc) {
         kfree(f);
         return rc;
@@ -307,9 +327,12 @@ static int32_t ovl_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t
                         uint64_t offset)
 {
     struct ovl_file *f = handle;
+    int entered = ovl_layer_enter(f->real_mount);
+    int32_t rc = vfs_read(f->real_mount, f->real_handle, buf, count, offset);
 
     (void)mnt;
-    return vfs_read(f->real_mount, f->real_handle, buf, count, offset);
+    ovl_layer_leave(f->real_mount, entered);
+    return rc;
 }
 
 int overlay_map_upper(const struct vfs_mount *mnt, const void *handle)
@@ -453,29 +476,42 @@ static int ovl_list(const struct vfs_ref *real, const struct vfs_xattr *arg)
     return rc < 0 ? rc : (int)used;
 }
 
-/** Access the visible inode's attributes, keeping layer metadata private. */
+/** Read an attribute of the visible inode, or list them. */
+static int get_xattr(const struct ovl_node *n, struct vfs_xattr *arg)
+{
+    struct vfs_ref real;
+    int rc, entered;
+
+    real.mnt = shown(n, &real.node);
+    entered = ovl_layer_enter(real.mnt);
+    rc = arg->op == VFS_XATTR_LIST ? ovl_list(&real, arg) : vfs_xattr(real.mnt, real.node, arg);
+    ovl_layer_leave(real.mnt, entered);
+    return rc;
+}
+
+/** Access the visible inode's attributes, keeping layer metadata private. A
+ * change is made in the upper layer, under the lock of the inode there. */
 static int ovl_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *n = node;
-    struct vfs_ref real;
-    int rc = 0;
+    struct vfs_ref upper;
+    int rc;
 
     if (arg->name && ovl_private_attr(arg->name)) {
         return arg->op == VFS_XATTR_GET ? -ENODATA : -EPERM;
     }
-    vfs_ns_lock(mnt);
-    if (arg->op >= VFS_XATTR_SET) {
-        rc = ovl_copy_up(mnt, n);
+    if (arg->op < VFS_XATTR_SET) {
+        return get_xattr(n, arg);
     }
+    vfs_ns_lock(mnt);
+    rc = ovl_copy_up(mnt, n);
     if (!rc) {
-        real.mnt = fs->layer[n->first].mnt;
-        real.node = n->real[n->first];
-        if (arg->op == VFS_XATTR_LIST) {
-            rc = ovl_list(&real, arg);
-        } else {
-            rc = vfs_xattr(real.mnt, real.node, arg);
-        }
+        upper.mnt = fs->work.mnt;
+        upper.node = n->real[0];
+        vfs_node_lock(&upper);
+        rc = vfs_xattr(upper.mnt, upper.node, arg);
+        vfs_node_unlock(&upper);
     }
     vfs_ns_unlock(mnt);
     return rc;
@@ -484,41 +520,21 @@ static int ovl_xattr(struct vfs_mount *mnt, void *node, struct vfs_xattr *arg)
 /** Read the target of the visible backing link. */
 static int ovl_readlink(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_node *n = node;
-    struct vfs_mount *real = ovl_base(fs->layer[n->first].mnt);
+    void *at;
+    struct vfs_mount *real = shown(node, &at);
 
-    return real->type->ops->readlink(real, n->real[n->first], buf, cap);
+    (void)mnt;
+    return real->type->ops->readlink(real, at, buf, cap);
 }
 
-/** Build the path relative to the overlay's root while the name is live. */
-static int ovl_path(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+/** The `readlink_cached` of the overlay: that of the visible backing link. */
+static int ovl_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
 {
-    struct ovl_node *n = node;
-    uint32_t end = cap, len;
+    void *at;
+    struct vfs_mount *real = shown(node, &at);
 
-    if (cap < 2) {
-        return -ENAMETOOLONG;
-    }
-    buf[--end] = 0;
-    while (n != mnt->root) {
-        if (!n->prev) {
-            return -ENOENT;
-        }
-        len = (uint32_t)k_strlen(n->name);
-        if (len >= end) {
-            return -ENAMETOOLONG;
-        }
-        end -= len;
-        k_memcpy(buf + end, n->name, len);
-        buf[--end] = '/';
-        n = n->parent;
-    }
-    if (end == cap - 1) {
-        buf[--end] = '/';
-    }
-    k_memmove(buf, buf + end, cap - end);
-    return 0;
+    (void)mnt;
+    return real->type->ops->readlink_cached(real, at, buf, cap);
 }
 
 /** Report an overlay's storage through the top writable or readable layer. */
@@ -533,31 +549,40 @@ static int ovl_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     return rc;
 }
 
-/** Drop a layer's pinned directory and its independent mount reference. */
-static void drop_layer(struct vfs_ref *ref)
+/** Drop a layer's pinned directory and its independent mount reference. The
+ * caller's record of the two stays as it is, for a walk that still reads it. */
+static void drop_layer(struct vfs_ref ref)
 {
-    struct vfs_mount *real = ref->mnt;
+    struct vfs_mount *real = ref.mnt;
 
     if (real) {
-        vfs_ref_put(ref);
+        vfs_ref_put(&ref);
         vfs_mount_put(real);
     }
 }
 
-/** End an overlay after the VFS has drained its nodes and descriptions. */
+/** Free an overlay's record a grace period after its unmount. */
+static void fs_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
+/** End an overlay after the VFS has drained its nodes and descriptions. A walk
+ * without a hold may still read the record and the layers' mounts, which go
+ * a grace period later. */
 static void ovl_unmount(struct vfs_mount *mnt)
 {
     struct ovl_fs *fs = mnt->priv;
+    struct ovl_node *root = mnt->root;
     unsigned i;
 
-    if (mnt->root) {
-        ovl_put(mnt, mnt->root);
-    }
+    mnt->root = NULL;
+    ovl_put(mnt, root);
     for (i = 0; i < fs->layers; i++) {
-        drop_layer(&fs->layer[i]);
+        drop_layer(fs->layer[i]);
     }
-    drop_layer(&fs->work);
-    kfree(fs);
+    drop_layer(fs->work);
+    call_rcu(&fs->rcu, fs_free);
 }
 
 /** Resolve and pin a directory of a backing type with stable node handles. */
@@ -626,9 +651,9 @@ static int take_lowers(struct vfs_mount *mnt, char *paths)
 /** Test a compatibility option whose supported value is off. */
 static int mount_switch_off(const char *key, const char *value)
 {
-    return value && equal(value, "off") &&
-           (equal(key, "index") || equal(key, "redirect_dir") || equal(key, "metacopy") ||
-            equal(key, "xino"));
+    return value && ovl_equal(value, "off") &&
+           (ovl_equal(key, "index") || ovl_equal(key, "redirect_dir") ||
+            ovl_equal(key, "metacopy") || ovl_equal(key, "xino"));
 }
 
 /** Split mount data into the layer paths and supported overlay switches. */
@@ -653,13 +678,13 @@ static int mount_options(struct ovl_fs *fs, char *text, char **lower, char **upp
         } else {
             value = NULL;
         }
-        if (equal(arg, "lowerdir") && value && !*lower) {
+        if (ovl_equal(arg, "lowerdir") && value && !*lower) {
             *lower = value;
-        } else if (equal(arg, "upperdir") && value && !*upper) {
+        } else if (ovl_equal(arg, "upperdir") && value && !*upper) {
             *upper = value;
-        } else if (equal(arg, "workdir") && value && !*work) {
+        } else if (ovl_equal(arg, "workdir") && value && !*work) {
             *work = value;
-        } else if (equal(arg, "userxattr") && !value) {
+        } else if (ovl_equal(arg, "userxattr") && !value) {
             fs->userxattr = 1;
         } else if (!mount_switch_off(arg, value)) {
             return -EINVAL;
@@ -739,16 +764,15 @@ static int mount_root(struct vfs_mount *mnt)
     unsigned i;
     int rc;
 
-    root = kzalloc(sizeof(*root));
+    root = ovl_node_new(fs, NULL, "");
     if (!root) {
         return -ENOMEM;
     }
     mnt->root = root;
-    root->refs = 1;
     root->first = fs->layer[0].mnt ? 0 : 1;
     for (i = root->first; i < fs->layers; i++) {
         vfs_ref_hold(&fs->layer[i]);
-        root->real[i] = fs->layer[i].node;
+        ovl_real_set(root, i, fs->layer[i].node);
         rc = ovl_opaque(fs, i, root->real[i]);
         if (rc) {
             return rc < 0 ? rc : 0;
@@ -763,6 +787,7 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 {
     struct ovl_fs *fs;
     char *text, *lower = NULL, *upper = NULL, *work = NULL;
+    unsigned i;
     int rc;
 
     (void)dev;
@@ -778,6 +803,8 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
         return -ENOMEM;
     }
     fs->layers = 1;
+    rwsem_init(&fs->tree, "overlay tree");
+    spin_lock_init(&fs->lock, "overlay names");
     mnt->priv = fs;
     k_memcpy(text, options, k_strlen(options) + 1);
     rc = mount_options(fs, text, &lower, &upper, &work);
@@ -796,13 +823,15 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
             rc = layer_layout(fs);
         }
     }
+    for (i = 0; i < fs->layers; i++) {
+        fs->counted |= fs->layer[i].mnt && fs->layer[i].mnt->type == &vfs_ext2_type;
+    }
     if (!rc) {
         rc = mount_root(mnt);
     }
     kfree(text);
     if (rc) {
         ovl_unmount(mnt);
-        mnt->root = NULL;
         mnt->priv = NULL;
         return rc;
     }
@@ -814,8 +843,10 @@ static int ovl_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 
 static struct vfs_ops ovl_ops;
 
-const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        1,    1, 0, 0, 0,
-                                          0,         0,         VFS_DIRECT_NONE, NULL, 0};
+/* Reads run without the big lock; each change takes the mount's namespace lock
+ * and, for the steps that change the layers' names, `fs->tree`. */
+const struct vfs_type vfs_overlay_type = {"overlay", ovl_mount, &ovl_ops,        0,   1, 1, 0, 1,
+                                          0,         0,         VFS_DIRECT_NONE, NULL};
 
 struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 {
@@ -826,8 +857,6 @@ struct vfs_mount *ovl_base(struct vfs_mount *mnt)
 void overlay_start(void)
 {
     ovl_ops.lookup = ovl_lookup;
-    ovl_ops.hold = ovl_hold;
-    ovl_ops.put = ovl_put;
     ovl_ops.getattr = ovl_getattr;
     ovl_ops.open = ovl_open;
     ovl_ops.release = ovl_release;
@@ -839,11 +868,13 @@ void overlay_start(void)
     ovl_ops.sync = ovl_sync;
     ovl_ops.xattr = ovl_xattr;
     ovl_ops.readlink = ovl_readlink;
+    ovl_ops.readlink_cached = ovl_readlink_cached;
     ovl_ops.statfs = ovl_statfs;
     ovl_ops.unmount = ovl_unmount;
-    ovl_ops.path = ovl_path;
     ovl_ops.check_acl = ovl_check_acl;
+    ovl_ops.walk_attrs = ovl_walk_attrs;
     ovl_ops.handle_node = ovl_handle_node;
+    ovl_node_ops(&ovl_ops);
     ovl_names_ops(&ovl_ops);
     (void)vfs_register_type(&vfs_overlay_type);
 }

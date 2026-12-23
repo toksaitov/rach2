@@ -109,41 +109,45 @@ void ovl_dir_reset(const struct ovl_fs *fs, struct ovl_file *f)
     f->dir_pos = 0;
 }
 
+/** The next record of the layer the stream `f` stands in, whose directory
+ * there is `node`, opened when the stream has no handle on it: 1, 0 at its
+ * end, or a negative errno. */
+static int layer_next(const struct ovl_fs *fs, struct ovl_file *f, void *node,
+                      struct vfs_dirent *ent)
+{
+    struct vfs_mount *real = fs->layer[f->dir_level].mnt;
+    int rc = 0, entered = ovl_layer_enter(real);
+
+    if (!f->dir_handle) {
+        rc = vfs_open_node(real, node, 0, &f->dir_handle);
+    }
+    if (!rc) {
+        rc = vfs_readdir(real, f->dir_handle, &f->dir_cursor, ent);
+    }
+    ovl_layer_leave(real, entered);
+    return rc;
+}
+
 /** Advance a stream to the next name whose layer wins the lookup. */
 static int dir_next(const struct ovl_fs *fs, struct ovl_file *f, struct vfs_dirent *ent)
 {
-    struct vfs_mount *real;
     void *node;
     int rc;
 
-    while (f->dir_level < fs->layers) {
-        real = fs->layer[f->dir_level].mnt;
+    while (f->dir_level < f->node->end) {
         node = f->node->real[f->dir_level];
-        if (!node) {
+        rc = node ? layer_next(fs, f, node, ent) : 0;
+        if (rc < 0) {
+            return rc;
+        }
+        if (rc == 0) {
             if (f->dir_handle) {
-                vfs_release(real, f->dir_handle);
+                vfs_release(fs->layer[f->dir_level].mnt, f->dir_handle);
                 f->dir_handle = NULL;
-                f->dir_cursor = 0;
             }
-            f->dir_level++;
-            continue;
-        }
-        if (!f->dir_handle) {
-            rc = vfs_open_node(real, node, 0, &f->dir_handle);
-            if (rc) {
-                return rc;
-            }
-        }
-        rc = vfs_readdir(real, f->dir_handle, &f->dir_cursor, ent);
-        if (rc <= 0) {
-            if (rc < 0) {
-                return rc;
-            }
-            vfs_release(real, f->dir_handle);
-            f->dir_handle = NULL;
             f->dir_cursor = 0;
             f->dir_level++;
-        } else if (ent->name[0] != '.' || (ent->name[1] && (ent->name[1] != '.' || ent->name[2]))) {
+        } else if (!ovl_dots(ent->name)) {
             rc = visible(fs, f->node, f->dir_level, ent);
             if (rc) {
                 ent->ino |= (uint64_t)f->dir_level << 56;
@@ -154,17 +158,19 @@ static int dir_next(const struct ovl_fs *fs, struct ovl_file *f, struct vfs_dire
     return 0;
 }
 
-/** Read a merged directory from its last cursor or rewind and replay. */
+/** Read a merged directory from its last cursor or rewind and replay. The
+ * description's lock keeps the stream to one reader, and `fs->tree` keeps
+ * what the layers show still for the length of a record. */
 static int ovl_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
                        struct vfs_dirent *ent)
 {
-    const struct ovl_fs *fs = mnt->priv;
+    struct ovl_fs *fs = mnt->priv;
     struct ovl_file *f = handle;
     struct ovl_node *n;
     struct vfs_stat st;
     int rc;
 
-    vfs_ns_lock(mnt);
+    down_read(&fs->tree);
     if (*cursor < f->dir_pos || *cursor == 0) {
         ovl_dir_reset(fs, f);
     }
@@ -193,7 +199,7 @@ static int ovl_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor,
             *cursor = f->dir_pos;
         }
     }
-    vfs_ns_unlock(mnt);
+    up_read(&fs->tree);
     return rc;
 }
 
@@ -205,7 +211,7 @@ static int lower_present(const struct ovl_fs *fs, const struct ovl_node *dir, co
     int rc;
     unsigned i;
 
-    for (i = 1; i < fs->layers; i++) {
+    for (i = 1; i < dir->end; i++) {
         rc = ovl_child(fs->layer[i].mnt, dir->real[i], name, &node, &st);
         if (!rc) {
             ovl_put_real(fs->layer[i].mnt, node);
@@ -506,31 +512,18 @@ static int stage_inherit(struct ovl_fs *fs, void *dir, void *stage, uint32_t mod
     return rc;
 }
 
-/** Create an entry, preserving a lower name's suppression on failure. */
-static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_create *make,
-                      void **result)
+/** Make the entry `make` in the upper directory of `dir`, in place where the
+ * name has nothing there, and otherwise over its whiteout, staged first.
+ * Under `fs->tree`, held to write. */
+static int make_over(struct ovl_fs *fs, struct ovl_node *dir, const struct ovl_create *make)
 {
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_node *dir = parent ? parent : mnt->root;
     struct vfs_ref upper;
-    void *whiteout = NULL, *stage = NULL, *found;
+    void *whiteout = NULL, *stage = NULL;
     char temp[OVL_TEMP_LEN];
     const char *name = make->name;
     uint32_t mode = make->mode;
     int rc;
 
-    rc = ovl_lookup(mnt, dir, name, &found);
-    if (!rc) {
-        ovl_put(mnt, found);
-        return -EEXIST;
-    }
-    if (rc != -ENOENT) {
-        return rc;
-    }
-    rc = ovl_copy_up(mnt, dir);
-    if (rc) {
-        return rc;
-    }
     upper.mnt = fs->work.mnt;
     upper.node = dir->real[0];
     rc = target_whiteout(fs, dir, name, &whiteout);
@@ -564,11 +557,38 @@ static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_crea
         }
         ovl_put_real(fs->work.mnt, whiteout);
     }
+    return rc;
+}
+
+/** Create an entry, preserving a lower name's suppression on failure. */
+static int make_entry(struct vfs_mount *mnt, void *parent, const struct ovl_create *make,
+                      void **result)
+{
+    struct ovl_fs *fs = mnt->priv;
+    struct ovl_node *dir = parent ? parent : mnt->root;
+    void *found;
+    int rc;
+
+    rc = ovl_lookup(mnt, dir, make->name, &found);
+    if (!rc) {
+        ovl_put(mnt, found);
+        return -EEXIST;
+    }
+    if (rc != -ENOENT) {
+        return rc;
+    }
+    rc = ovl_copy_up(mnt, dir);
+    if (rc) {
+        return rc;
+    }
+    down_write(&fs->tree);
+    rc = make_over(fs, dir, make);
+    up_write(&fs->tree);
     if (!rc && result) {
-        if ((mode & OVL_TYPE) == OVL_CHR && make->rdev == 0) {
+        if ((make->mode & OVL_TYPE) == OVL_CHR && make->rdev == 0) {
             *result = NULL;
         } else {
-            rc = ovl_lookup(mnt, dir, name, result);
+            rc = ovl_lookup(mnt, dir, make->name, result);
         }
     }
     return rc;
@@ -660,7 +680,9 @@ static int hide_lower(struct ovl_fs *fs, const struct vfs_ref *dir, const char *
     return rc;
 }
 
-/** Discard only whiteouts from a directory known empty in the merged view. */
+/** Discard only whiteouts from a directory known empty in the merged view,
+ * which merges with no lower one from then on. Under `fs->tree`, held to
+ * write. */
 static int purge_whiteouts(struct ovl_fs *fs, struct ovl_node *node)
 {
     struct vfs_ref upper;
@@ -668,7 +690,6 @@ static int purge_whiteouts(struct ovl_fs *fs, struct ovl_node *node)
     struct vfs_stat st;
     uint32_t cursor = 0;
     void *handle, *child;
-    unsigned i;
     int rc, opaque = 0;
 
     upper.mnt = fs->work.mnt;
@@ -695,10 +716,7 @@ static int purge_whiteouts(struct ovl_fs *fs, struct ovl_node *node)
             if (rc) {
                 break;
             }
-            for (i = 1; i < fs->layers; i++) {
-                ovl_put_real(fs->layer[i].mnt, node->real[i]);
-                node->real[i] = NULL;
-            }
+            node->end = 1;
             opaque = 1;
         }
         rc = drop_upper(&upper, ent.name, 0);
@@ -726,16 +744,38 @@ static int hide_dir(struct ovl_fs *fs, const struct vfs_ref *dir, const char *na
     return rc;
 }
 
-/** Remove an entry without exposing a lower name that it covered. */
+/** Take the name `name` of `n` out of the upper directory of `dir`, without
+ * exposing a lower name that it covered. Under `fs->tree`, held to write. */
+static int remove_name(struct ovl_fs *fs, struct ovl_node *dir, const char *name,
+                       struct ovl_node *n, int directory)
+{
+    struct vfs_ref upper;
+    int lower, rc = directory && n->real[0] ? purge_whiteouts(fs, n) : 0;
+
+    if (rc) {
+        return rc;
+    }
+    lower = lower_present(fs, dir, name);
+    upper.mnt = fs->work.mnt;
+    upper.node = dir->real[0];
+    if (lower < 0) {
+        return lower;
+    }
+    if (!lower) {
+        return drop_upper(&upper, name, directory);
+    }
+    return directory && n->real[0] ? hide_dir(fs, &upper, name) : hide_lower(fs, &upper, name, 0);
+}
+
+/** Remove an entry from the merged namespace. */
 static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, int directory)
 {
     struct ovl_fs *fs = mnt->priv;
     struct ovl_node *dir = parent ? parent : mnt->root;
     struct ovl_node *n;
-    struct vfs_ref upper;
     struct vfs_stat st;
     void *found;
-    int rc, lower;
+    int rc;
 
     rc = ovl_lookup(mnt, dir, name, &found);
     if (rc) {
@@ -752,25 +792,13 @@ static int remove_entry(struct vfs_mount *mnt, void *parent, const char *name, i
     if (!rc) {
         rc = ovl_copy_up(mnt, dir);
     }
-    if (!rc && directory && n->real[0]) {
-        rc = purge_whiteouts(fs, n);
-    }
     if (!rc) {
-        lower = lower_present(fs, dir, name);
-        upper.mnt = fs->work.mnt;
-        upper.node = dir->real[0];
-        if (lower < 0) {
-            rc = lower;
-        } else if (lower && directory && n->real[0]) {
-            rc = hide_dir(fs, &upper, name);
-        } else if (lower) {
-            rc = hide_lower(fs, &upper, name, 0);
-        } else {
-            rc = drop_upper(&upper, name, directory);
+        down_write(&fs->tree);
+        rc = remove_name(fs, dir, name, n, directory);
+        if (!rc) {
+            ovl_forget(n);
         }
-    }
-    if (!rc) {
-        ovl_forget(n);
+        up_write(&fs->tree);
     }
     ovl_put(mnt, n);
     return rc;
@@ -816,6 +844,7 @@ static int link_file(struct vfs_mount *mnt, void *parent, const char *name, void
     }
     upper.mnt = fs->work.mnt;
     upper.node = dir->real[0];
+    down_write(&fs->tree);
     rc = target_whiteout(fs, dir, name, &whiteout);
     if (!rc) {
         rc = ovl_link_real(&upper, name, n->real[0]);
@@ -829,19 +858,8 @@ static int link_file(struct vfs_mount *mnt, void *parent, const char *name, void
         }
         ovl_put_real(fs->work.mnt, whiteout);
     }
+    up_write(&fs->tree);
     return rc;
-}
-
-/** Move a live overlay name without changing the references its users hold. */
-static void move_name(struct vfs_mount *mnt, struct ovl_node *node, struct ovl_node *dir,
-                      const char *name)
-{
-    struct ovl_node *old = node->parent;
-
-    dir->refs++;
-    node->parent = dir;
-    k_memcpy(node->name, name, k_strlen(name) + 1);
-    ovl_put(mnt, old);
 }
 
 /** Check a replacement, returning 1 when both names name the same inode. */
@@ -872,114 +890,164 @@ static int below(const struct ovl_node *dir, const struct ovl_node *node)
     return dir != NULL;
 }
 
-/** Copy up the source and destination directory, then move the upper entry. */
-static int move_upper(struct vfs_mount *mnt, struct ovl_node *n, struct ovl_node *to,
-                      const char *name, int whiteout, int directory)
-{
-    struct ovl_fs *fs = mnt->priv;
-    struct vfs_ref dest;
-    void *from, *target;
-    int pending;
-    int rc = ovl_copy_up(mnt, n);
+/* A rename under way. */
+struct ovl_rename {
+    struct ovl_node *node;
+    struct ovl_node *to;  /* the directory it goes to */
+    char *name;           /* its name there, from the heap, the node's own once it has moved */
+    struct ovl_node *old; /* what it replaces, or NULL */
+    int whiteout;         /* its old name hides a lower one */
+    int directory;
+};
 
-    if (!rc) {
-        rc = ovl_copy_up(mnt, to);
-    }
-    if (rc) {
-        return rc;
-    }
-    from = n->parent->real[0];
+/** Move the upper entry of the renamed node to its new place. Under
+ * `fs->tree`, held to write. */
+static int move_upper(struct ovl_fs *fs, const struct ovl_rename *r)
+{
+    const struct ovl_node *n = r->node;
+    struct vfs_ref dest;
+    void *from = n->parent->real[0], *target;
+    int pending, rc;
+
     dest.mnt = fs->work.mnt;
-    dest.node = to->real[0];
-    if (directory) {
-        rc = target_whiteout(fs, to, name, &target);
+    dest.node = r->to->real[0];
+    if (r->directory) {
+        rc = target_whiteout(fs, r->to, r->name, &target);
         if (rc == 1) {
             ovl_put_real(dest.mnt, target);
-            return move_over_whiteout(fs, &dest, name, from, n->name);
+            return move_over_whiteout(fs, &dest, r->name, from, n->name);
         }
         if (rc && rc != -EEXIST) {
             return rc;
         }
     }
-    pending = whiteout && !dest.mnt->type->ops->rename_flags;
+    pending = r->whiteout && !dest.mnt->type->ops->rename_flags;
     if (pending) {
         rc = mark_pending(fs, from, n->name);
         if (rc) {
             return rc;
         }
     }
-    rc = ovl_move(fs, from, n->name, dest.node, name,
-                  whiteout && !pending ? VFS_RENAME_WHITEOUT : 0);
+    rc = ovl_move(fs, from, n->name, dest.node, r->name,
+                  r->whiteout && !pending ? VFS_RENAME_WHITEOUT : 0);
     if (pending) {
         (void)settle_pending(fs, from);
     }
     return rc;
 }
 
+/** Copy up the source and the destination directory, then rename in the upper
+ * layer and in the table. */
+static int move_node(struct vfs_mount *mnt, const struct ovl_rename *r)
+{
+    struct ovl_fs *fs = mnt->priv;
+    int rc = ovl_copy_up(mnt, r->node);
+
+    if (!rc) {
+        rc = ovl_copy_up(mnt, r->to);
+    }
+    if (rc) {
+        return rc;
+    }
+    down_write(&fs->tree);
+    rc = move_upper(fs, r);
+    if (!rc) {
+        if (r->old) {
+            ovl_forget(r->old);
+        }
+        ovl_node_move(r->node, r->to, r->name);
+    }
+    up_write(&fs->tree);
+    return rc;
+}
+
+/** Make the upper directory a rename moves ready for its new name: opaque over
+ * a lower namesake there, and the empty directory it replaces, if any, without
+ * its whiteouts. */
+static int clear_target(struct ovl_fs *fs, const struct ovl_rename *r)
+{
+    int rc;
+
+    down_write(&fs->tree);
+    rc = lower_present(fs, r->to, r->name);
+    if (rc > 0) {
+        rc = set_opaque(fs, r->node->real[0]);
+    }
+    if (!rc && r->old && r->old->real[0]) {
+        rc = purge_whiteouts(fs, r->old);
+    }
+    up_write(&fs->tree);
+    return rc;
+}
+
+/** Find what the rename of `oldname` in `from` to `newname` in `r->to` moves
+ * and replaces, held, and check that it may: 0, 1 when both names are of one
+ * inode and nothing is to be done, or a negative errno. */
+static int rename_check(struct vfs_mount *mnt, struct ovl_node *from, const char *oldname,
+                        const char *newname, struct ovl_rename *r)
+{
+    struct ovl_fs *fs = mnt->priv;
+    struct vfs_stat src;
+    void *found;
+    int rc = ovl_lookup(mnt, from, oldname, &found);
+
+    if (rc) {
+        return rc;
+    }
+    r->node = found;
+    rc = mnt->type->ops->getattr(mnt, r->node, &src);
+    if (rc) {
+        return rc;
+    }
+    r->directory = (src.mode & OVL_TYPE) == OVL_DIR;
+    if (r->directory && below(r->to, r->node)) {
+        return -EINVAL;
+    }
+    rc = ovl_lookup(mnt, r->to, newname, &found);
+    if (!rc) {
+        r->old = found;
+        rc = rename_target(mnt, &src, r->old);
+    } else if (rc == -ENOENT) {
+        rc = 0;
+    }
+    if (rc) {
+        return rc;
+    }
+    r->whiteout = lower_present(fs, from, oldname);
+    if (r->whiteout < 0) {
+        return r->whiteout;
+    }
+    return r->directory && r->whiteout ? -EXDEV : 0;
+}
+
 /** Move an upper name, leaving a native whiteout if it covered a lower one. */
 static int rename_entry(struct vfs_mount *mnt, void *oldparent, const char *oldname,
                         void *newparent, const char *newname)
 {
-    struct ovl_fs *fs = mnt->priv;
-    struct ovl_node *from = oldparent ? oldparent : mnt->root;
-    struct ovl_node *to = newparent ? newparent : mnt->root;
-    struct ovl_node *n, *old = NULL;
-    struct vfs_stat src;
-    void *found;
-    int rc, lower, directory;
+    uint32_t len = (uint32_t)k_strlen(newname) + 1u;
+    struct ovl_rename r;
+    int rc;
 
-    rc = ovl_lookup(mnt, from, oldname, &found);
-    if (rc) {
-        return rc;
-    }
-    n = found;
-    rc = mnt->type->ops->getattr(mnt, n, &src);
-    directory = !rc && (src.mode & OVL_TYPE) == OVL_DIR;
-    if (!rc && directory && below(to, n)) {
-        rc = -EINVAL;
-    }
-    if (rc) {
-        goto out;
-    }
-    rc = ovl_lookup(mnt, to, newname, &found);
+    k_memset(&r, 0, sizeof(r));
+    r.to = newparent ? newparent : mnt->root;
+    rc = rename_check(mnt, oldparent ? oldparent : mnt->root, oldname, newname, &r);
     if (!rc) {
-        old = found;
-        rc = rename_target(mnt, &src, old);
-        if (rc) {
-            rc = rc < 0 ? rc : 0;
-            goto out;
-        }
-    } else if (rc != -ENOENT) {
-        goto out;
+        r.name = kmalloc(len);
+        rc = r.name ? 0 : -ENOMEM;
     }
-    lower = lower_present(fs, from, oldname);
-    if (lower < 0 || (directory && lower)) {
-        rc = lower < 0 ? lower : -EXDEV;
-        goto out;
-    }
-    if (directory) {
-        rc = lower_present(fs, to, newname);
-        if (rc > 0) {
-            rc = set_opaque(fs, n->real[0]);
-        }
-        if (!rc && old && old->real[0]) {
-            rc = purge_whiteouts(fs, old);
+    if (!rc) {
+        k_memcpy(r.name, newname, len);
+        rc = r.directory ? clear_target(mnt->priv, &r) : 0;
+        if (!rc) {
+            rc = move_node(mnt, &r);
         }
         if (rc) {
-            goto out;
+            kfree(r.name);
         }
     }
-    rc = move_upper(mnt, n, to, newname, lower, directory);
-    if (!rc) {
-        if (old) {
-            ovl_forget(old);
-        }
-        move_name(mnt, n, to, newname);
-    }
-out:
-    ovl_put(mnt, old);
-    ovl_put(mnt, n);
-    return rc;
+    ovl_put(mnt, r.old);
+    ovl_put(mnt, r.node);
+    return rc < 0 ? rc : 0;
 }
 
 /** Install the directory and namespace operations on the overlay type. */

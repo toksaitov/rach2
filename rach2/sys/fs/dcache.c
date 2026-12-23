@@ -4,6 +4,7 @@
 
 #include "dcache.h"
 #include "ext2.h"
+#include "overlay/overlay.h"
 #include "vfs.h"
 #include "walkseq.h"
 #include "../lib/kerrno.h"
@@ -284,12 +285,15 @@ static void age_push(struct dentry *e)
 
 /** Tell the type of `mnt` of a hold on `node` that an entry has taken, or
  * with `delta` -1 is about to lose, `made` for a name a call has just made
- * (`ext2_name_held`). The type is asked by its name, since ext2 alone sets
- * `name_cache`. The caller holds `dcache_lock`. */
+ * (`ext2_name_held`, `overlay_name_held`). The types are asked by name, since
+ * the two alone set `name_cache` and have nodes that change. The caller holds
+ * `dcache_lock`. */
 static void hold_count(const struct vfs_mount *mnt, void *node, int delta, int made)
 {
     if (mnt->type == &vfs_ext2_type) {
         ext2_name_held(node, delta, made);
+    } else if (mnt->type == &vfs_overlay_type) {
+        overlay_name_held(node, delta);
     }
 }
 
@@ -492,16 +496,14 @@ static void trim(struct dentry **out)
     }
 }
 
-/** Whether the puts of the holds of `e` write nothing, as those of a name
- * from a table never do. The other type is asked by its name, since ext2
- * alone sets `name_cache` beside those. */
-static int put_writes_nothing(const struct dentry *e)
+/** Whether a put of the held `node` of `mnt`, were it the last, would write
+ * nothing, as one of a node from a table never does. */
+static int put_writes_nothing(const struct vfs_mount *mnt, const void *node)
 {
-    if (e->mnt->type->ops->lookup_name) {
-        return 1;
+    if (mnt->type == &vfs_ext2_type) {
+        return ext2_put_writes_nothing(mnt, node);
     }
-    return e->mnt->type == &vfs_ext2_type && ext2_put_writes_nothing(e->mnt, e->dir) &&
-           (!e->node || ext2_put_writes_nothing(e->mnt, e->node));
+    return mnt->type != &vfs_overlay_type || overlay_put_writes_nothing(node);
 }
 
 uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
@@ -512,7 +514,8 @@ uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
 
     for (seen = 0; seen < scan && entries > DCACHE_LEAST; seen++) {
         e = oldest;
-        if (take_recent(e) || !put_writes_nothing(e)) {
+        if (take_recent(e) || !put_writes_nothing(e->mnt, e->dir) ||
+            (e->node && !put_writes_nothing(e->mnt, e->node))) {
             age_unlink(e);
             age_push(e);
             continue;

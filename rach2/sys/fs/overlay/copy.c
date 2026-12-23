@@ -351,13 +351,17 @@ static int copy_one(struct ovl_fs *fs, struct ovl_node *node)
         rc = finish_copy(&lower, &upper, &st);
     }
     if (!rc) {
+        down_write(&fs->tree);
         rc = ovl_move(fs, fs->work.node, name, node->parent->real[0], node->name, 0);
+        if (!rc) {
+            ovl_real_set(node, 0, upper.node);
+            k_barrier(); /* the node before the word that shows it */
+            node->first = 0;
+        }
+        up_write(&fs->tree);
     }
     if (rc) {
         ovl_unstage(fs, name, st.mode, upper.node);
-    } else {
-        node->real[0] = upper.node;
-        node->first = 0;
     }
     return rc;
 }
