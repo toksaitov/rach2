@@ -22,12 +22,14 @@
  * randomization and the canary, not for keys.
  *
  * There is one generator, file-static, under a spinlock of its own taken
- * with interrupts off, so any context on any processor may draw from it and
- * no byte is given out twice.
+ * with interrupts off, so any context but an NMI may draw from it, with any
+ * lock held. The bytes are made under that lock, so a caller asks for a few
+ * hundred at a time.
  *
  * Only krandom_seed() touches hardware, through arch_random, arch_cycles,
  * rtc_boot_epoch and kernel_ticks, so the whole file also compiles hosted,
- * where a host test supplies those four and runs it under the sanitizers.
+ * where a host test supplies those four and the spinlock and runs it under
+ * the sanitizers.
  */
 
 /** Reseed the generator from four words, so that the stream that follows
