@@ -172,7 +172,7 @@ The kernel is `0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b`
 | `1d0de7a41fe6` | 72c024d67 | the repair of that left a second way to such a loss |
 | `7200f5bfda11` | 1c74d2048 | the removal is written at once again, but a directory renamed to a name just freed could leave two entries of that name |
 
-`install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` and `COMMIT`, as 595a2ce73 on `later/second-install-plain` has them.
+`install.sh` has the values of this install, without `rach2.noncq`. The way back is `32cf2zjg` with `698c5e7fb443`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-2/`, beside the first install's directory. An install without the reading ahead changes `NEW` to `ra9s49in` and `COMMIT` to 95ec8b117.
 
 A trial of the second system for a long run, before its install, is the first half of the same order: `before`, `install`, `check trial`. A plain restart leads back, and `undo` then puts the slot and the menu as they were; until it has run, `before` and `install` refuse. The step `keep` writes no sector of the boot partition. `try` writes 4 sectors of `boot.cfg`, 1 of `grubenv` and those of the kernel in the candidate slot, and `undo` the same ones back. The fallback slot, `grub.cfg` and partition 3 are not written.
 
@@ -187,6 +187,8 @@ In the UEFI guest, on 2026-12-23 and from the disk that the first install's walk
 * A home that Code had used on `32cf2zjg`: the start of `ra9s49in` left all of its files as they were, and Code's use of it there left its font caches so. [first-start.md](first-start.md) has the times of first starts.
 
 The LENOVO's `grub.cfg` has 6 lines with the word and the guest's 4. `step.sh`'s code for `commit` and `undo` ran on a FAT32 image whose `grub.cfg` has six and lies in two pieces: it took out the 12 words, 132 bytes in 9 sectors, and put every byte back.
+
+On the LENOVO, as the manager reports, the trial of `lzng0ym9` with `0333df75656b` began at 09:43 (UTC+6) on 2026-12-23 by the same commands, which printed what they print in the guest but for the count of menu lines, and the long memory case passed on it. The install had not begun when this was written.
 
 Not checked here: `nixcheck.sh`'s `apps` and the native cases, since that disk lacks the largest programs; `install.sh` by the shell of macOS with these values, though the first install's walks ran it with bash 3.2; the torn writes and the lost callers of the first install's walks, whose code has not changed; and `commit`, `accept` and `volumes` on the LENOVO. No suite ran.
 
