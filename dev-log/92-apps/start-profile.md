@@ -159,6 +159,30 @@ Its kernel is a89b4f5356be of 59faf49c1, the join with the processor's rates, on
 * Chromium has two kinds of start on both kernels, about 1.75 s and 2.1 to 2.2 s. The slow kind has 0.9 s more of its own code; its cause is not known.
 * The starts on 0333df7565 began 99 s after the restart, the others after 1,042 s.
 
+### Kernels after the third installation's
+
+Each ran as a trial on a twin of the third installation's system, whose own kernel is the first column (`release-system/trykernel.sh`): `run.sh warm`, seconds to the drawn window, the middle of three starts with the least and the most. db6880e5a is that kernel with loop a's four repairs of the page faults.
+
+| | a89b4f5356, 59faf49c1 | db6880e5a |
+|---|---:|---:|
+| Steam | 12.05 (11.86 to 12.07) | 11.84 (11.80 to 11.86) |
+| IDEA | 9.94 (9.93 to 10.10) | 10.00 (9.96 to 10.01) |
+| VS Code | 4.42 (4.37 to 4.55) | 4.33 (4.30 to 4.49) |
+| Firefox | 2.87 (2.81 to 2.96) | 2.83 (2.71 to 2.83) |
+| Chromium | 1.70 (1.70 to 1.73) | 1.70 (1.64 to 1.70) |
+| Blender | 1.54 (1.53 to 1.54) | 1.47 (1.47 to 1.49) |
+
+The kernel's seconds in page faults, by the profile:
+
+| | a89b4f5356 | db6880e5a |
+|---|---:|---:|
+| Steam | 1.69 | 1.40 |
+| IDEA | 1.02 | 0.83 |
+| VS Code | 1.33 | 1.01 |
+| Firefox | 0.64 | 0.49 |
+| Chromium | 0.50 | 0.39 |
+| Blender | 0.23 | 0.22 |
+
 ### What the measurement costs
 
 On the same system, by turns with neither the samples of `waits.c` nor the profile and with both, two starts each way after an uncounted one, seconds to the drawn window:
