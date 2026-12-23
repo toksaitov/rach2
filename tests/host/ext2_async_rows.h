@@ -824,6 +824,102 @@ static void async_emptied_row(int over)
 }
 
 /**
+ * On a mount that writes back, a synced file of a directory of two blocks
+ * renamed to a free name there, which goes into the second block, as the
+ * search for room starts there, and leaves the old name's removal from the
+ * first in the cache (`dir_remove_kept`); then the old name given to a new
+ * file, which an fsync of that file alone keeps (`moved` 0), or to another
+ * file moved in from the root, which a sync keeps. The name goes into the
+ * second block too, so that block must reach the device with it only after
+ * the first without it, with a flush between (`reused_order`), or a loss of
+ * power leaves the directory two entries of the name, of which a lookup
+ * finds the old.
+ */
+static void async_reused_row(int moved)
+{
+    static unsigned char data[4096];
+    long first = 0, second = 0;
+    void *d = 0, *f = 0, *g = 0, *h = 0;
+    char name[128];
+    int i, rc = -1, err, added = -1, gone = -1, flushed = 0;
+
+    if (!flush_row_mount()) {
+        flush_row_end();
+        return;
+    }
+    memset(data, 0x57, sizeof(data));
+    if (OPS->mkdir(&mnt, mnt.root, "logs", 0755) == 0) {
+        d = walk("/logs", &err);
+    }
+    f = d ? make_file(d, "log", &rc) : 0;
+    g = f && moved ? make_file(mnt.root, "next", &rc) : 0;
+    memset(name, 'n', sizeof(name));
+    for (i = 0; f && rc == 0 && i < 40; i++) {
+        void *n;
+
+        snprintf(name + 100, sizeof(name) - 100, "%02d", i);
+        n = make_file(d, name, &rc);
+        if (n) {
+            OPS->put(&mnt, n);
+        }
+    }
+    check(rc == 0 && write_at(f, data, sizeof(data), 0) == 0 && OPS->sync(&mnt) == 0,
+          "a file written in a directory that grows to two blocks, and the volume synced");
+    if (rc == 0) {
+        first = debugfs_number(wimg, "bmap /logs 0", "");
+        second = debugfs_number(wimg, "bmap /logs 1", "");
+    }
+    wlog_reset();
+    wlog_capture = 1;
+    rc = first > 0 && second > 0 ? OPS->rename(&mnt, d, "log", d, "log.1") : -1;
+    if (rc == 0 && moved) {
+        rc = OPS->rename(&mnt, mnt.root, "next", d, "log");
+        rc = rc == 0 ? OPS->sync(&mnt) : rc;
+    } else if (rc == 0) {
+        g = make_file(d, "log", &rc);
+        rc = g ? OPS->open(&mnt, g, 2, &h) : rc;
+        rc = rc == 0 && OPS->write(&mnt, h, data, sizeof(data), 0) != (int32_t)sizeof(data) ? -1
+                                                                                            : rc;
+        rc = rc == 0 ? OPS->fsync(&mnt, h) : rc;
+    }
+    check(rc == 0, moved ? "the file renamed there, another moved to its old name and a sync"
+                         : "the file renamed there, a new one made by its old name and an fsync");
+    for (i = 0; i < wlog_n; i++) {
+        const unsigned char *a = async_write_block(i, (uint64_t)first);
+        const unsigned char *b = async_write_block(i, (uint64_t)second);
+
+        gone = gone < 0 && a && !async_block_names(a, "log") ? i : gone;
+        added = added < 0 && b && async_block_names(b, "log") ? i : added;
+    }
+    for (i = 0; i < flush_n; i++) {
+        flushed = flushed || (gone < flush_log[i] && flush_log[i] <= added);
+    }
+    if (gone < 0 || added < gone || !flushed) {
+        printf("  the block without the old entry at write %d, the one with the new at %d, %d "
+               "flushes\n",
+               gone, added, flush_n);
+    }
+    check(gone >= 0 && added > gone && flushed && !wlog_overflow,
+          "the name reaches the device for its second file after its first has lost it, with a "
+          "flush between");
+    wlog_capture = 0;
+    wlog_reset();
+    if (h) {
+        OPS->release(&mnt, h);
+    }
+    if (g) {
+        OPS->put(&mnt, g);
+    }
+    if (f) {
+        OPS->put(&mnt, f);
+    }
+    if (d) {
+        OPS->put(&mnt, d);
+    }
+    flush_row_end();
+}
+
+/**
  * On a mount that writes back, two synced files of one directory block and
  * one table block removed one after the other, with a flush of the disk
  * between, as another process's fsync makes: each removal writes the
@@ -1070,6 +1166,8 @@ static void async_flush_rows(void)
     async_unlink_pair_row();
     async_emptied_row(0);
     async_emptied_row(1);
+    async_reused_row(0);
+    async_reused_row(1);
 }
 
 /**

@@ -1619,7 +1619,43 @@ static int links_commit(struct ext2_mount *em, const struct ext2_node *n)
  * (`ext2_moved_old`), and its last put then stores the lowered count with no
  * write first. Thousands of moves so write each table block and directory
  * block once, with a flush between the levels, at the next write-back.
+ *
+ * What follows a move in the names may then not reach the medium before the
+ * removal: the name of the directory the file left, once it is empty
+ * (`emptied_order`), and an entry of the name it lost (`reused_order`).
  */
+
+/** The hash of `name` that finds a moved file by the name it lost: FNV-1a
+ * in 64 bits, wide enough that two names of one directory do not share it. */
+static uint64_t name_hash(const char *name)
+{
+    uint64_t h = (uint64_t)0xCBF29CE4u << 32 | 0x84222325u;
+
+    for (; *name; name++) {
+        h ^= (uint8_t)*name;
+        h = (h << 40) + h * 0x1B3u; /* times the prime 2^40 + 0x1B3 */
+    }
+    return h;
+}
+
+/** The bucket of the mount's moved files whose lost name in directory `dir`
+ * has the hash `hash`. The caller holds `em->newdir_lock`. */
+static struct ext2_node **moved_bucket(struct ext2_mount *em, uint32_t dir, uint64_t hash)
+{
+    return &em->moved_names[((uint32_t)hash ^ dir) & (EXT2_MOVED_HASH - 1u)];
+}
+
+/** Take `n`, which leaves the mount's list of moved files, off its bucket.
+ * The caller holds `em->newdir_lock`. */
+static void moved_unname(struct ext2_node *n)
+{
+    *n->moved_link = n->moved_same;
+    if (n->moved_same) {
+        n->moved_same->moved_link = n->moved_link;
+    }
+    n->moved_same = 0;
+    n->moved_link = 0;
+}
 
 /** Take `n` off the mount's list of moved files, if it is there. 1 when it
  * was, and the caller then gives back the list's hold. */
@@ -1641,6 +1677,7 @@ static int moved_unlist(struct ext2_mount *em, struct ext2_node *n)
         }
         n->moved_prev = n->moved_next = 0;
         n->moved_listed = 0;
+        moved_unname(n);
     }
     spin_unlock_irqrestore(&em->newdir_lock, flags);
     return was;
@@ -1653,11 +1690,13 @@ static int moved_unlist(struct ext2_mount *em, struct ext2_node *n)
  * them, wait for none: the encoder writes the count one above `nlink` until
  * the medium has the directory blocks as they stand now (`inode_encode`,
  * `ext2_moved_settle`). The node goes at the end of the mount's list of
- * moved files, with a hold of the list's. The caller holds `n`'s lock and a
- * hold on it, and lowers `nlink` after.
+ * moved files, with a hold of the list's, and into the bucket of the name it
+ * lost, which `rename_file` and `dir_remove_kept` noted in it. The caller
+ * holds `n`'s lock and a hold on it, and lowers `nlink` after.
  */
 static void moved_hold(struct ext2_mount *em, struct ext2_node *n)
 {
+    struct ext2_node **bucket;
     uint32_t flags;
 
     bcache_order_end();
@@ -1674,6 +1713,13 @@ static void moved_hold(struct ext2_mount *em, struct ext2_node *n)
         em->moved = n;
     }
     em->moved_last = n;
+    bucket = moved_bucket(em, n->moved_dir, n->moved_hash);
+    n->moved_same = *bucket;
+    n->moved_link = bucket;
+    if (n->moved_same) {
+        n->moved_same->moved_link = &n->moved_same;
+    }
+    *bucket = n;
     spin_unlock_irqrestore(&em->newdir_lock, flags);
 }
 
@@ -1746,6 +1792,7 @@ void ext2_moved_old(struct ext2_mount *em, int flush)
             }
             n->moved_next = 0;
             n->moved_listed = 0;
+            moved_unname(n);
         }
         spin_unlock_irqrestore(&em->newdir_lock, flags);
         if (mine) {
@@ -1780,6 +1827,40 @@ static int emptied_order(struct ext2_mount *em, const struct ext2_node *c)
         }
     }
     return rc;
+}
+
+/**
+ * Order the operation's later changes, the entry `name` it is about to write
+ * in directory `d` at byte `off` of the volume first, after the removal of the
+ * last entry of that name, when a move of its file left it in the cache in
+ * another block (`dir_remove_kept`): else a stop leaves `d` two entries of
+ * the name, of which a lookup finds the old one's file, also when an `fsync`
+ * has put the new one there. In one block, one write takes both changes. The
+ * last removal is enough, since an entry of the name that went in after an
+ * earlier one waited for it. The mount lists the moved file until the medium
+ * has the removal; the block may be written by then and the disk not flushed,
+ * which the order sees to. The caller holds `d`'s lock. 0, or -errno.
+ */
+static int reused_order(struct ext2_mount *em, const struct ext2_node *d, const char *name,
+                        uint64_t off)
+{
+    const struct ext2_node *n;
+    uint64_t hash;
+    uint32_t flags, blk = 0;
+
+    if (!em->moved) {
+        return 0; /* a move out of `d` is before this in the order of its lock */
+    }
+    hash = name_hash(name);
+    flags = spin_lock_irqsave(&em->newdir_lock);
+    for (n = *moved_bucket(em, d->ino, hash); n; n = n->moved_same) {
+        if (n->moved_dir == d->ino && n->moved_hash == hash) {
+            blk = n->moved_blk;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return n && blk != off >> BCACHE_BLOCK_SHIFT ? order_after(em, blk) : 0;
 }
 
 /**
@@ -2133,7 +2214,10 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
     }
     d->add_from = index << em->block_shift;
     dir_forget(em, d, d->add_from);
-    rc = dirent_write(em, off, n->ino, em->block_size, name, name_len, ftype);
+    rc = reused_order(em, d, name, off);
+    if (rc == 0) {
+        rc = dirent_write(em, off, n->ino, em->block_size, name, name_len, ftype);
+    }
     return rc == 0 ? name_commit(em, d, n, off, dirent_len(name_len), how) : rc;
 }
 
@@ -2141,8 +2225,9 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
  * Add `name` naming node `n`, of file type `ftype`, to directory `d`: in the
  * first empty record with room, whole, or the first entry with room behind
  * its name, split; else in a new block (`dir_grow`). The entry itself is
- * the last write, and on a mount that writes back is kept as `how` says
- * and listed for `n`'s `fsync` (`name_commit`). 0,
+ * the last write, after the removal of the last entry of the name where a
+ * move left that in the cache (`reused_order`), and on a mount that writes
+ * back is kept as `how` says and listed for `n`'s `fsync` (`name_commit`). 0,
  * -ENOENT for a removed directory, -ENAMETOOLONG, -EFBIG for a directory
  * that would pass 4 GiB less a block, -ENOSPC, decided before any block is
  * taken for the block and the pointer blocks its index can need, or -errno.
@@ -2211,6 +2296,7 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
         }
         window_close(&w);
         rc = dir_block_at(em, d, here, &off);
+        rc = rc == 0 ? reused_order(em, d, name, off) : rc;
         if (rc != 0) {
             return rc;
         }
@@ -2290,12 +2376,15 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
     return dir_commit(em, off, len, name_unwritten(em, d, gone, off) ? DIR_BACK : DIR_NOW);
 }
 
-/** `dir_remove_at` for a rename that holds the file's count raised
- * (`moved_hold`): the removal waits in the cache for the operation's
- * orders, and nothing waits for it. A removal not noted clears the
- * directory's notes (`name_unwritten`). 0, or -errno. */
+/** `dir_remove_at` for a rename that holds the count of file `n`, whose name
+ * this removes, raised (`moved_hold`): the removal waits in the cache for the
+ * operation's orders, and of what comes later only the changes of
+ * `emptied_order` and `reused_order` wait for it. The directory and the
+ * entry's block are noted in `n`, which is on no list and has the name's hash.
+ * A removal not noted clears the directory's notes (`name_unwritten`). 0, or
+ * -errno. */
 static int dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
-                           uint32_t prev_at, const struct ext2_scan *sc)
+                           uint32_t prev_at, const struct ext2_scan *sc, struct ext2_node *n)
 {
     uint64_t off;
     int len = dir_remove_entry(em, d, at, prev_at, sc, &off);
@@ -2303,6 +2392,8 @@ static int dir_remove_kept(struct ext2_mount *em, struct ext2_node *d, uint32_t 
     if (len < 0) {
         return len;
     }
+    n->moved_dir = d->ino;
+    n->moved_blk = (uint32_t)(off >> BCACHE_BLOCK_SHIFT);
     (void)name_unwritten(em, d, 0, off);
     return dir_commit(em, off, len, DIR_BACK);
 }
@@ -3566,7 +3657,8 @@ static int rename_file(const struct ext2_rename_names *r, struct ext2_node *n,
             return rc;
         }
     }
-    rc = hold ? dir_remove_kept(em, od, oat, oprev, &osc)
+    n->moved_hash = name_hash(r->oldname);
+    rc = hold ? dir_remove_kept(em, od, oat, oprev, &osc, n)
               : dir_remove_at(em, od, oat, oprev, &osc,
                               (victim || together) && od == nd && n->nlink == 2 ? n : NULL);
     if (rc != 0) {
