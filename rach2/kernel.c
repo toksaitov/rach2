@@ -52,6 +52,7 @@
 #include "sys/proc/sched.h"
 #include "sys/proc/sched_debug.h"
 #include "sys/proc/smp.h"
+#include "sys/proc/work.h"
 #include "sys/power.h"
 #include "sys/evdev.h"
 #include "sys/proc/elf.h"
@@ -2038,6 +2039,7 @@ static void enter_program(struct mm *mm, const char *name, uintptr_t entry, uint
     if (init_pid == 0) {
         init_pid = user_proc->pid;
         user_proc->tg->unkillable = !debug_shell_is_home;
+        work_threads_start();
         platform_threads_start();
         hda_thread_start();
         usb_thread_start();

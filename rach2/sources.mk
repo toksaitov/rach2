@@ -166,6 +166,7 @@ C_SRC_SHARED = kernel.c \
     sys/proc/suspend.c \
     sys/proc/wait_queue.c \
     sys/proc/mutex.c \
+    sys/proc/work.c \
     sys/proc/futex.c \
     sys/proc/ptrace.c \
     sys/proc/siginfo.c \
