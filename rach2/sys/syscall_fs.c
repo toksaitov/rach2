@@ -9724,12 +9724,14 @@ static long device_lseek(fd_entry_t *entry, long long offset, int whence, uint64
     return -ESPIPE;
 }
 
-/** Whether a file seek needs getattr. For ext2 SEEK_SET and SEEK_CUR use
- * only the description's position, and getattr can fail only for a gone
- * device. Other file types keep their own checks. */
+/** Whether a file seek needs getattr. On ext2 and a tmpfs, a memfd's among
+ * them, SEEK_SET and SEEK_CUR use only the description's position, and
+ * getattr can fail only for a gone device. Other file types keep their own
+ * checks. */
 static int seek_needs_attrs(const struct open_file *ofd, int whence)
 {
-    return (whence != 0 && whence != 1) || !ofd->vmnt || ofd->vmnt->type != &vfs_ext2_type ||
+    return (whence != 0 && whence != 1) || !ofd->vmnt ||
+           (ofd->vmnt->type != &vfs_ext2_type && ofd->vmnt->type != &vfs_tmpfs_type) ||
            vfs_mount_gone(ofd->vmnt);
 }
 
@@ -9855,17 +9857,20 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
 }
 
 /**
- * Whether a seek of descriptor `e` runs without the big lock, as Linux's
- * llseek takes none but the file's own (`generic_file_llseek_size`,
- * fs/read_write.c:159-185): an object whose `llseek` is marked to run
- * without it (`file_seek_unlocked`), a file or a directory that
- * `file_vfs_unlocked` admits, whose size and listing its type reads under
- * the file's lock and whose offset the description's lock covers, and any
- * descriptor the call refuses without looking at its object, an O_PATH
- * one, a pipe, a socket or a terminal among them. A device, the
- * framebuffer, a /dev or /proc listing and every other file take it.
+ * Whether a seek of descriptor `e` by `whence` runs without the big lock,
+ * as Linux's llseek takes none but the file's own
+ * (`generic_file_llseek_size`, fs/read_write.c:159-185): an object whose
+ * `llseek` is marked to run without it (`file_seek_unlocked`), a file or a
+ * directory that `file_vfs_unlocked` admits, whose size and listing its type
+ * reads under the file's lock and whose offset the description's lock
+ * covers, a file whose attributes the seek does not need
+ * (`seek_needs_attrs`), a device whose every seek is to 0, and any
+ * descriptor the call refuses without looking at its object, an O_PATH one,
+ * a pipe, a socket or a terminal among them. Another device, the
+ * framebuffer, a /dev or /proc listing and every other seek of a file take
+ * it.
  */
-static int seek_unlocked(const fd_entry_t *e)
+static int seek_unlocked(fd_entry_t *e, int whence)
 {
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return 1;
@@ -9873,11 +9878,17 @@ static int seek_unlocked(const fd_entry_t *e)
     if (e->ops && e->ops->llseek) {
         return file_seek_unlocked(e);
     }
+    if (e->type == FD_TYPE_FILE && e->ofd && !seek_needs_attrs(e->ofd, whence)) {
+        return 1;
+    }
     if (e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
     }
-    return e->type != FD_TYPE_DEVICE && e->type != FD_TYPE_FRAMEBUFFER &&
-           e->type != FD_TYPE_SYNTH_DIR && e->type != FD_TYPE_PROC;
+    if (e->type == FD_TYPE_DEVICE) {
+        return devfs_lseek_zero(e);
+    }
+    return e->type != FD_TYPE_FRAMEBUFFER && e->type != FD_TYPE_SYNTH_DIR &&
+           e->type != FD_TYPE_PROC;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that
@@ -9892,7 +9903,7 @@ long sys_lseek(isr_params_t *params)
         return -ESRCH;
     }
     entry = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    if (bkl_held() || seek_unlocked(entry)) {
+    if (bkl_held() || seek_unlocked(entry, (int)SC_ARG(params, 2))) {
         return lseek_call(params, entry);
     }
     bkl_enter();
@@ -18632,7 +18643,7 @@ long sys__llseek(isr_params_t *params)
         return -ESRCH;
     }
     entry = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    if (bkl_held() || seek_unlocked(entry)) {
+    if (bkl_held() || seek_unlocked(entry, (int)SC_ARG(params, 4))) {
         return llseek_call(params, entry);
     }
     bkl_enter();
