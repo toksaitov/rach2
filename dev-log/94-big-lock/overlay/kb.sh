@@ -7,7 +7,7 @@ cd $D || exit 1
 B=$(cat ovl.base)
 git -C git cat-file -e "$B^{commit}" 2>/dev/null ||
     git -C git fetch -q https://github.com/toksaitov/rach2 later/ninth:refs/heads/ninth-base || exit 1
-git -C git fetch -q $D/ovl.bundle +refs/wip/ovl:refs/heads/ovl-wip || exit 1
+git -C git fetch -q $D/ovl.bundle +refs/wip/ovl:refs/heads/ovl-wip +refs/remotes/origin/later/eleventh:refs/heads/eleventh +refs/remotes/origin/later/twelfth:refs/heads/twelfth || exit 1
 if [ -d ovl ]; then
     git -C ovl checkout -q -f --detach ovl-wip || exit 1
 else

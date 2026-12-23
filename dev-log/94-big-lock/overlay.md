@@ -1,0 +1,90 @@
+# What a file below an overlay costs beside Linux
+
+Steam starts its programs in containers whose files lie on an overlay: the lower layers on the ext2 disk, the changes on a tmpfs. Until now every call on such a file took the big lock and asked the layers anew. This page has the times of the calls on 24 December 2026, what was changed, what was checked and what is left. The code is on `later/overlay-names` 6b826dcea, over the twelfth system as far as 53661d2f6. It is in no system yet, nobody else has read it, and it has not run on the LENOVO. How it works is in [the overlay's Readme](../../rach2/sys/fs/overlay/Readme.md).
+
+## Where the time went
+
+* **Names.** The name cache kept none of an overlay's names, so a `stat` walked the whole path under the big lock and looked each name up in each layer. A name that is in no layer, as a program asks for when it searches for a library, cost the same each time.
+* **Pages.** A read went past the file page cache, and a mapping copied each page of the lower file for itself. So each start of a program below an overlay read its pages again.
+* **Listings.** Each call for entries read the directory from its start, and looked each name up in every layer above. The time grew with the square of the names.
+* **One lock for each step.** With the names in memory, a `stat` by four processes still took 5,500 ns at times. Each call moved a count of the node's users from 0 to 1 and back under one lock of the whole mount, and so for each directory above it.
+
+## What the changes gave
+
+In a guest of x86-64 with 4 processors, on a busy host, ns for one call, the best of 15 rounds, one run. The changes go to a tmpfs. "Before" is the twelfth system without the branch.
+
+| On an overlay | Before | After | After, no overlay | Linux 6.18 |
+|---|---:|---:|---:|---:|
+| `stat` | 5,038 | 939 | 888 | 2,136 |
+| `stat`, four processes | 23,789 | 1,273 | 1,230 | 2,189 |
+| `open` and `close` | 5,705 | 1,591 | 1,473 | 4,336 |
+| `open` and `close`, four processes | 17,423 | 1,909 | 1,772 | 4,436 |
+| `stat` of no file | 4,537 | 795 | 826 | 1,709 |
+| `stat` of no file, four processes | 29,057 | 1,126 | 1,102 | 1,750 |
+| read of 4096 bytes | 436 | 164 | 160 | 492 |
+| private mapping, a page | 947 | 138 | 138 | 201 |
+| private mapping, a page, four processes | 2,480 | 331 | 340 | 218 |
+| start of a program | 91,160 | 42,958 | 41,968 | 121,858 |
+| start of a program, four processes | 175,278 | 99,215 | 94,566 | 71,217 |
+| list 64 names of each of two layers | 32,722 | 9,407 | 3,428 | 29,922 |
+| list 2,000 names of each of two layers, a name | 41,200 | 88 | 25 | 261 |
+| list 2,000 names that both layers have, a name | 22,810 | 146 | 26 | 451 |
+
+**A call on an overlay costs what it costs without one,** to within a tenth, for names, reads, mappings and programs. On Linux a name costs half to three quarters more there, and a read a quarter more. A listing of a merged directory costs three to six times a plain one here and five to ten times on Linux. The two rows in which Linux is faster, four programs at once and four mappings at once, are as slow without an overlay, so their cause is not here.
+
+With the changes on ext2 as well, `stat` takes 903 ns in place of 5,359, `open` and `close` 1,561 in place of 7,065, and a name of a long listing 62 in place of 12,115. Each of these calls took the big lock once or twice and none takes it now. The start of a program took it 22 times and takes it 4 times, as without an overlay.
+
+## Faults found on the way
+
+Each was in the system before the branch, and each is repaired on it.
+
+| Fault | How it showed | Commit |
+|---|---|---|
+| `rm -r` left names behind, since a listing passed over a name for each one removed meanwhile | the overlay's own check, with a small buffer | 761e35c15 |
+| A listing left out a name that was copied up since it began | in 15 directories of 40; in none now | 405fe0a8a |
+| A change of an extended attribute did not take the lock of the upper file | read in the code | d13ca4054 |
+| A fault of a private mapping waited for the disk with interrupts off | read in the code | 86adf7966 |
+| A listing of a tmpfs, with an overlay or without, took time with the square of its names: 1,846 ns a name for 2,000 names below an overlay | the cost of a listing whose changes go to a tmpfs | eb6f308b8 |
+
+One fault came with the branch's first step, d13ca4054, and went with its second, c81f89e10: a write to an upper file was lost when the file was mapped for the first time beside it. With the moment held open it was lost 20 times of 20, and 0 of 20 since.
+
+## What was checked
+
+Each once, on the joined head 6b826dcea, on x86-64, on i686 and on the kernel with the lock-order checker unless the line says otherwise:
+
+* The overlay's own check, `check.c`, with its new parts, with the layers on tmpfs and on ext2: passes in all six guests.
+* Mappings, reads and programs, and copies beside them, over four pairs of layers: 42 or 43 rows in each of 12 guests, no fault.
+* Walks, listings, mappings, changes and mounts beside each other, with little memory: 9 guests, no fault, no report of the checker.
+* Listings and seeks with buffers of every size, and removals while a directory is listed: 8,909 rows in each of 6 guests, no fault.
+* The lost write with its moment held open, on x86-64: 0 of 20.
+* **The disk gets the same writes in the same order** as from the twelfth: 351 writes and 349 flushes of the load `overlay-writes.c`, on x86-64. `e2fsck` finds nothing after it.
+* The host tests `corefile`, `open`, `filemap`, `filecache`, `fd`, `devmap` and `pagecache` pass. `ext2` fails in 15 rows that want a tool, `setidcheck`, which was not built there; the eleventh system fails in the same 15. `tmpfs` passed on eb6f308b8, before the join with the twelfth.
+
+**Not checked:** `tests/run overlay`, whose two cases run the same `check.c`; the power cuts of `ext2cut`; the LENOVO; Steam.
+
+## What is left as it is
+
+* A read through a file that was opened before a copy-up gives the lower file. Linux gives the upper one. A mapping keeps the lower file on both.
+* A change made in a layer behind a mounted overlay is not seen while the name is in memory. Linux calls the result of such a change undefined.
+* The names of a merged directory are read again for each listing. Linux keeps the merged list until the directory changes.
+* A removal with the changes on ext2 takes 2.0 to 2.4 ms, before the branch too, and 20 us on Linux. The time goes to the flushes that put the whiteout on the disk before the name is gone. They must stay.
+* A change still runs under the big lock and the overlay's namespace lock.
+
+**What `redirect_dir=on` would need.** Today a directory that a lower layer has cannot be renamed: the call answers `EXDEV`, and the program copies the tree. Linux can write the old path into `trusted.overlay.redirect` of the moved directory. For that, a rename of a merged or lower directory would have to write the attribute before the move, each lookup below would have to read it and go on in the lower layers at the path it names, a copy-up would have to follow it, and an overlay mounted without the option would have to refuse such a tree or ignore the attribute as Linux does. No program that the project runs has asked for it.
+
+**Tried and set aside:**
+
+* mapping an upper file of ext2 by the file itself: the overlay's writes and syncs look for the mapped pages under the overlay's mount;
+* letting the page cache know the overlay's nodes: a page of a lower file would then be in memory once for each overlay;
+* a second description of the layer's file in the system's list: it would be counted and shown as an open file;
+* reading an inode during a listing: it runs under the lock of the directory.
+
+## The programs
+
+In [`overlay/`](overlay). Each `.c` runs as process 1 of a guest and powers it off. The scripts run in `/tmp/6921` on the testing host, some with shorter names for the programs, which their first lines give.
+
+* `overlay-cost.c`, started by `cost.sh`: the table above.
+* `overlay-mappings.c` by `omap.sh`, `overlay-races.c` by `races.sh`, `overlay-listing.c` by `olist.sh`: the checks above. `check.sh` runs the overlay's own check.
+* `overlay-write-race.c` by `orace.sh`: the lost write. `overlay-write-hold.py` puts the sleeps that hold its moment open into a throwaway checkout, and stops when the source's text has changed.
+* `overlay-writes.c` by `ovwrites.sh`: each write that reaches the disk. `cutlog.py` reads the log of the writes and `cutsteps.py` puts each under the step that made it.
+* `send.sh`, `kb.sh`, `put.sh` and `on.sh` send a working tree to the testing host and build it. `prog.sh`, `og.sh` and `lxg.sh` build a program and start a guest on Rach2 or on Linux. `host.sh` and `hostone.sh` build and run host tests. `sizes.sh` judges the lengths of the changed functions.

@@ -1,8 +1,8 @@
-# orace.sh: overlay-write-race.c, named orace.c on the testing host, on d13ca40541 and on c81f89e104,
-# with the sleeps of overlay-write-hold.py in both kernels
+# orace.sh: overlay-write-race.c, named orace.c on the testing host, on the tree that send.sh sent,
+# with the sleeps of overlay-write-hold.py, named orace-hold.py there, in its kernel
 cd /tmp/6921 && export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 ./prog.sh x86_64 orace64 orace.c || exit 1
-for t in rold:d13ca40541 rnew:c81f89e104; do
+for t in rnew:ovl-wip; do
     d=${t%%:*} r=${t#*:}
     [ -d $d ] || git -C git worktree add -q --detach /tmp/6921/$d $r || exit 1
     git -C $d checkout -q -f --detach $r || exit 1

@@ -1,8 +1,9 @@
 p='rach2/sys/mm/filemap.c'
 s=open(p).read()
-a='            *phys = disk_adopt(m, pgoff, *phys);\n'
-assert s.count(a)==1
-s=s.replace(a,'            if (pgoff == 7) {\n                k_udelay(20000);\n            }\n'+a)
+a='    *phys = disk_adopt(m, pgoff, *phys);\n    return *phys ? 0 : -ENOMEM;\n}\n'
+i=s.index('static int disk_page_find(')
+j=s.index(a,i)
+s=s[:j]+'    if (pgoff == 7) {\n        k_udelay(20000);\n    }\n'+s[j:]
 a='#include "../timer.h"\n'
 assert s.count(a)==1
 s=s.replace(a,a+'#include "../udelay.h"\n')

@@ -8,7 +8,7 @@
  * a row that says "first" is the first pass after the mount. A program of
  * PROCESSES processes gives the time of a call while all of them make it, each
  * on files of its own. On Rach2 the last column is how often a call took the
- * big lock, from debugfs's bkl/calls. overlay-cost.sh starts it.
+ * big lock, from debugfs's bkl/calls. cost.sh starts it.
  */
 #define _GNU_SOURCE
 #include <errno.h>
