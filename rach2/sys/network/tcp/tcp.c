@@ -43,6 +43,7 @@
 #include "../net_hook.h"
 #include "../netconf.h"
 #include "../driver/netdev.h"
+#include "../../bkltimer.h"
 #include "../../serial.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
@@ -50,22 +51,44 @@
 #include "../../mm/kheap.h"
 #include "../../mm/pressure.h"
 #include "../../mm/paging.h"
+#include "../../proc/smp.h"
 #include "../../timer.h"
 
 /*
  * The control blocks, listeners included, each allocated from the heap by
  * `listen`, by an active open, or for an incoming SYN on the interrupt side,
  * and freed when it is done; its rings are allocations of their own. The
- * list holds the blocks that run timers first, and then, from `tw_first` to
+ * list holds the other blocks first, and then, from `tw_first` to
  * `tcb_last`, the detached blocks in TIME_WAIT, `tw_count` of them, in the
  * order their TIME_WAIT ends. A burst of short connections leaves thousands
- * there for TCP_2MSL_TICKS, and the tick, the listener's search and the
- * pumps stop at `tw_first`, so that they pass over none; `tw_owed` is set
- * while one of them owes an acknowledgement the card refused.
+ * there for TCP_2MSL_TICKS, and the listener's search stops at `tw_first`,
+ * so that it passes over none; `tw_owed` is set while one of them owes an
+ * acknowledgement the card refused.
  */
 static struct tcb *tcbs, *tcb_last, *tw_first;
 static uint32_t tw_count;
 static int tw_owed;
+
+static void tcp_timers_run(void);
+
+/* The timer of every connection. It runs at the first deadline any of them
+ * waits for and at the first TIME_WAIT's end, so with nothing to wait for it
+ * is off. Linux gives each socket timers of its own, each of which holds the
+ * socket until it has run; one timer over the blocks in the order of their
+ * deadlines needs no hold, since the big lock orders it with `tcb_free`. */
+static struct bkl_timer tcp_timer = BKL_TIMER_INIT(tcp_timers_run, BKL_TICK_TCP);
+
+/* The blocks that wait for a deadline, in the order of `timer_due`, those of
+ * one tick in the order they asked, and the first of them. */
+static struct rb_root tcp_waits;
+static struct tcb *tcp_first_wait;
+
+/* The blocks with bytes the driver refused, or the send history had no room
+ * for, `tcp_owed_count` of them, in the order of the refusals: each tick
+ * sends for the first TCP_TICK_PUMPS, and one refused again goes to the end,
+ * so that none waits behind the others for ever. */
+static struct tcb *tcp_owed_first, *tcp_owed_last;
+static uint32_t tcp_owed_count;
 
 /* The most blocks the TIME_WAIT run holds, as Linux's tcp_max_tw_buckets:
  * half the buckets of its table of connections, a power of two near one for
@@ -125,10 +148,15 @@ static struct tcb *tcp_batch_list;
 static void tcp_delack_quick(struct tcb *tcb);
 static void tcp_enter_quickack(struct tcb *tcb);
 
-/** Drop the acknowledgement work of `tcb`, which a reset or a give-up
- * closed: the held one, its marks and one the driver refused. */
-static void tcp_delack_clear(struct tcb *tcb)
+/** Stop all that `tcb`, which a reset, a give-up or the last
+ * acknowledgement closed, waits for: the retransmission and its flags, the
+ * probe, the data a cork holds, and the acknowledgement held or refused. */
+static void tcp_quiet(struct tcb *tcb)
 {
+    tcb->retx_flags = 0;
+    tcb->rto_due = 0;
+    tcb->zwp_due = 0;
+    tcb->cork_due = 0;
     tcb->delack_due = 0;
     tcb->ack_pushed = 0;
     tcb->ack_owed = 0;
@@ -184,18 +212,131 @@ static int isn_keyed;
  * are differences against, each shorter than the word's cycle. */
 #define TCP_NOW() ((uint32_t)kernel_ticks)
 
+/** Take `tcb` out of the blocks that wait for a deadline, if it is there. */
+static void tcp_unwait(struct tcb *tcb)
+{
+    struct rb_node *next;
+
+    if (!tcb->timed) {
+        return;
+    }
+    if (tcp_first_wait == tcb) {
+        next = rb_next(&tcb->timer_node);
+        tcp_first_wait = next ? rb_entry(next, struct tcb, timer_node) : NULL;
+    }
+    rb_erase(&tcb->timer_node, &tcp_waits);
+    tcb->timed = 0;
+}
+
 /**
- * The deadline `ticks` from now of a retransmission or zero-window timer,
- * which `tcp_tick` compares with the tick count, as Linux's timers keep
- * `jiffies + when`: the boot processor's tick does not call it on every
- * tick, and a countdown of its calls would run slow. It is never 0, which
- * means off; a deadline that falls on tick 0 is kept as tick 1.
+ * Have the timer look at `tcb` once the tick count is `due`, the next tick at
+ * the earliest, unless it looks sooner already, as Linux's timer_reduce. A
+ * deadline that is put off or cleared leaves the look where it was: it finds
+ * nothing due and waits for what is left (`tcp_next`), so that a stream of
+ * acknowledgements moves no timer. A block in the TIME_WAIT run waits with
+ * the run, and only the timer is started. The caller holds the big lock and
+ * `net_lock`.
  */
-static uint32_t tcp_due(uint32_t ticks)
+static void tcp_by(struct tcb *tcb, uint32_t due)
+{
+    struct rb_node **link = &tcp_waits.rb_node, *parent = NULL;
+    int first = 1;
+
+    if ((int32_t)(due - TCP_NOW()) < 1) {
+        due = TCP_NOW() + 1;
+    }
+    if (tcb->tw_listed) {
+        bkl_timer_by(&tcp_timer, due);
+        return;
+    }
+    if (tcb->timed && (int32_t)(due - tcb->timer_due) >= 0) {
+        return;
+    }
+    tcp_unwait(tcb);
+    while (*link) {
+        parent = *link;
+        if ((int32_t)(due - rb_entry(parent, struct tcb, timer_node)->timer_due) < 0) {
+            link = &parent->rb_left;
+        } else {
+            link = &parent->rb_right;
+            first = 0;
+        }
+    }
+    rb_link_node(&tcb->timer_node, parent, link);
+    rb_insert_color(&tcb->timer_node, &tcp_waits);
+    tcb->timer_due = due;
+    tcb->timed = 1;
+    if (first) {
+        tcp_first_wait = tcb;
+        bkl_timer_by(&tcp_timer, due);
+    }
+}
+
+/**
+ * The deadline `ticks` from now of a timer of `tcb`, as Linux's timers keep
+ * `jiffies + when`, at which the timer looks at it (`tcp_by`): whoever sets a
+ * deadline so starts its timer too. It is never 0, which means off; one that
+ * falls on tick 0 is kept as tick 1.
+ */
+static uint32_t tcp_due(struct tcb *tcb, uint32_t ticks)
 {
     uint32_t due = TCP_NOW() + ticks;
 
-    return due != 0 ? due : 1u;
+    if (due == 0) {
+        due = 1;
+    }
+    tcp_by(tcb, due);
+    return due;
+}
+
+/** The stamp of an event at this tick, the tick after it and never 0, which
+ * means none. */
+static uint32_t tcp_stamp(void)
+{
+    uint32_t stamp = TCP_NOW() + 1u;
+
+    return stamp != 0 ? stamp : 1u;
+}
+
+/** Take `tcb` out of the blocks whose bytes wait for the next ticks, if it
+ * is there. */
+static void tcp_unowe(struct tcb *tcb)
+{
+    if (!tcb->owed) {
+        return;
+    }
+    if (tcb->owed_prev) {
+        tcb->owed_prev->owed_next = tcb->owed_next;
+    } else {
+        tcp_owed_first = tcb->owed_next;
+    }
+    if (tcb->owed_next) {
+        tcb->owed_next->owed_prev = tcb->owed_prev;
+    } else {
+        tcp_owed_last = tcb->owed_prev;
+    }
+    tcb->owed_next = tcb->owed_prev = NULL;
+    tcb->owed = 0;
+    tcp_owed_count--;
+}
+
+/** Have the next ticks send what `tcb` could not send now, since the driver
+ * refused a segment or the send history had no room: nothing the peer sends
+ * may bring it about. */
+static void tcp_owe(struct tcb *tcb)
+{
+    if (!tcb->owed) {
+        tcb->owed = 1;
+        tcb->owed_prev = tcp_owed_last;
+        if (tcp_owed_last) {
+            tcp_owed_last->owed_next = tcb;
+        } else {
+            tcp_owed_first = tcb;
+        }
+        tcp_owed_last = tcb;
+        tcp_owed_count++;
+    }
+    bkl_timer_by(&tcp_timer, TCP_NOW() + 1);
 }
 
 /** Whether the deadline `due` of a running timer has come. */
@@ -330,6 +471,10 @@ void tcp_init(void)
     tcbs = tcb_last = tw_first = NULL;
     tw_count = 0;
     tw_owed = 0;
+    tcp_waits.rb_node = NULL;
+    tcp_first_wait = NULL;
+    tcp_owed_first = tcp_owed_last = NULL;
+    tcp_owed_count = 0;
     k_memset(tcp_hash, 0, sizeof(tcp_hash));
     k_memset(port_fixed, 0, sizeof(port_fixed));
     k_memset(port_auto, 0, sizeof(port_auto));
@@ -842,6 +987,8 @@ void tcb_free(struct tcb *tcb)
     if (!tcb) {
         return;
     }
+    tcp_unwait(tcb);
+    tcp_unowe(tcb);
     tcb_unlink(tcb);
     tcb_hash_del(tcb);
     if (tcb->batch_owed) {
@@ -1222,7 +1369,7 @@ static int tcp_sent_grow(struct tcb *tcb)
  * one free, the history growing for it when it would not
  * (`tcp_sent_grow`). Linux stamps each segment it sends, so no byte's
  * stamp may be another's: `tcp_output` sends no new data when this says
- * no, and the tick's pump sends it later. The FIN, the last byte a
+ * no, and the next tick sends it (`tcp_owe`). The FIN, the last byte a
  * connection sends, always finds its run.
  */
 static int tcp_sent_room(struct tcb *tcb)
@@ -1230,7 +1377,7 @@ static int tcp_sent_room(struct tcb *tcb)
     uint32_t n = tcb->sent_runs;
     uint32_t cap = tcb->sent_more ? tcb->sent_cap : TCP_SENT_RUNS;
 
-    if (n > 0 && tcp_sent(tcb)[n - 1].tick == tcp_due(1)) {
+    if (n > 0 && tcp_sent(tcb)[n - 1].tick == tcp_stamp()) {
         return 1;
     }
     return n + 1 < cap || tcp_sent_grow(tcb);
@@ -1244,7 +1391,7 @@ static int tcp_sent_room(struct tcb *tcb)
  */
 static void tcp_sent_note(struct tcb *tcb, uint32_t end)
 {
-    uint32_t stamp = tcp_due(1); /* now + 1, never 0 */
+    uint32_t stamp = tcp_stamp();
     uint32_t n = tcb->sent_runs;
     uint32_t cap = tcb->sent_more ? tcb->sent_cap : TCP_SENT_RUNS;
     struct tcp_sent_run *run = tcp_sent(tcb);
@@ -1295,7 +1442,7 @@ static void tcp_take_wnd(struct tcb *tcb, uint32_t window)
  * Send a control segment at snd_nxt. SYN and FIN consume a sequence number and
  * are marked for retransmission until acknowledged.
  *
- * Retry a bare ACK on the next tick only when transmission returns `-ENOBUFS`.
+ * Retry a bare ACK at the next tick only when transmission returns `-ENOBUFS`.
  * Each retry uses the current receive state. Other errors clear `ack_owed`;
  * they neither start a retransmission timer nor close the connection.
  */
@@ -1306,8 +1453,9 @@ static void tcp_send_flags(struct tcb *tcb, uint8_t flags)
 
     if (!(flags & (TCP_SYN | TCP_FIN))) {
         tcb->ack_owed = (rc == -ENOBUFS) ? 1 : 0;
-        if (tcb->ack_owed && tcb->tw_listed) {
-            tw_owed = 1;
+        if (tcb->ack_owed) {
+            tw_owed |= tcb->tw_listed;
+            tcp_by(tcb, TCP_NOW() + 1);
         }
     }
 
@@ -1315,7 +1463,7 @@ static void tcp_send_flags(struct tcb *tcb, uint8_t flags)
         tcb->retx_flags = flags;
         tcb->retx_seq = seq;
         if (tcb->rto_due == 0) {
-            tcb->rto_due = tcp_due(tcb->rto);
+            tcb->rto_due = tcp_due(tcb, tcb->rto);
         }
     }
     if (flags & TCP_SYN)
@@ -1341,7 +1489,7 @@ static void tcp_arm_zwp(struct tcb *tcb)
         tcb->zwp_backoff = 0;
         tcb->zwp_stamp = 0;
     } else if (tcb->zwp_due == 0 && tcb->send_tail != tcb->send_ack) {
-        tcb->zwp_due = tcp_due(tcb->rto);
+        tcb->zwp_due = tcp_due(tcb, tcb->rto);
     }
 }
 
@@ -1579,7 +1727,7 @@ static uint32_t tcp_pipe(const struct tcb *tcb)
  * full segment, the data before a FIN, the data of a block with no socket,
  * or an output `push_once` allows. A cork with nothing in flight holds the
  * data for at most the larger of the retransmission timeout and 200 ms,
- * after which the tick sends it (`cork_due`), as Linux's zero-window probe
+ * after which the timer sends it (`cork_due`), as Linux's zero-window probe
  * timer sends a corked segment, which tcp(7) calls the cork's ceiling.
  */
 static int tcp_nagle_holds(struct tcb *tcb, uint32_t avail)
@@ -1592,7 +1740,7 @@ static int tcp_nagle_holds(struct tcb *tcb, uint32_t avail)
     }
     if (s->sockflags & SOCK_F_CORK) {
         if (in_flight == 0 && tcb->cork_due == 0) {
-            tcb->cork_due = tcp_due(tcb->rto > TCP_RTO_MIN ? tcb->rto : TCP_RTO_MIN);
+            tcb->cork_due = tcp_due(tcb, tcb->rto > TCP_RTO_MIN ? tcb->rto : TCP_RTO_MIN);
         }
         return 1;
     }
@@ -1608,15 +1756,15 @@ static int tcp_nagle_holds(struct tcb *tcb, uint32_t avail)
  * round trip. A window that allows none starts the zero-window probe.
  *
  * A segment the driver would not take (`tcp_ip_tx` returns -ENOBUFS) stays in
- * the ring unsent, for the next pump: an acknowledgement, or the tick, which
- * gives up on a connection whose bytes have been refused since
- * TCP_REFUSE_GIVEUP_TICKS ago with nothing sent between. Counted as sent it
- * would wait for a retransmission a second away. Any other refusal is
+ * the ring unsent, for the next pump: an acknowledgement, or the next tick
+ * (`tcp_owe`), which gives up on a connection whose bytes have been refused
+ * since TCP_REFUSE_GIVEUP_TICKS ago with nothing sent between. Counted as sent
+ * it would wait for a retransmission a second away. Any other refusal is
  * permanent, and the segment is counted as sent so that the retransmission
  * timer and its give-up take the connection down. A segment sent also
  * acknowledges, which clears `ack_owed`. Data whose send the history
  * cannot note at its own tick, since the heap refused it a larger array
- * (`tcp_sent_room`), stays in the ring for the tick's pump too.
+ * (`tcp_sent_room`), stays in the ring for the next tick too.
  *
  * One round-trip sample runs at a time, on data sent for the first time
  * outside a loss recovery (Karn's algorithm); the acknowledgement that covers
@@ -1669,6 +1817,7 @@ static int tcp_output(struct tcb *tcb)
             return 0;
         }
         if (!tcp_sent_room(tcb)) {
+            tcp_owe(tcb);
             return 0;
         }
 
@@ -1692,6 +1841,7 @@ static int tcp_output(struct tcb *tcb)
             if (tcb->refused_since == 0) {
                 tcb->refused_since = TCP_NOW() + 1;
             }
+            tcp_owe(tcb);
             return 1;
         }
         tcb->refused_since = 0;
@@ -1710,7 +1860,7 @@ static int tcp_output(struct tcb *tcb)
         }
 
         if (tcb->rto_due == 0) {
-            tcb->rto_due = tcp_due(tcb->rto);
+            tcb->rto_due = tcp_due(tcb, tcb->rto);
         }
         if (tcb->rtt_start == 0 && !tcb->recovering) {
             tcb->rtt_start = TCP_NOW() + 1;
@@ -1741,7 +1891,7 @@ static int tcp_output(struct tcb *tcb)
  *
  * Returns the bytes sent; 0 when `seq` is at or past the data sent or `most`
  * is 0; -1 when the driver refused the segment, counted as tcp_output counts
- * a refusal so that the tick's pump sends it later.
+ * a refusal so that the next tick sends it (`tcp_owe`).
  */
 static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
 {
@@ -1756,7 +1906,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
         return 0;
     }
     if (tcb->retx_stamp == 0) {
-        tcb->retx_stamp = tcp_due(1); /* this tick + 1 */
+        tcb->retx_stamp = tcp_stamp();
     }
     if (syn) {
         rc = tcp_emit_flags(tcb, TCP_SYN | TCP_ACK, seq);
@@ -1793,6 +1943,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
         if (tcb->refused_since == 0) {
             tcb->refused_since = TCP_NOW() + 1;
         }
+        tcp_owe(tcb);
         return -1;
     }
     tcb->refused_since = 0;
@@ -1813,7 +1964,7 @@ static int tcp_resend(struct tcb *tcb, uint32_t seq, uint32_t most)
  * again within a few round trips, one segment, then two, then four, rather
  * than one segment per timeout. A window with no room stops it; a zero
  * window is probed from the acknowledgement path. Returns 1 when the driver
- * refused a segment, which the tick's pump retries.
+ * refused a segment, which the next tick sends again.
  */
 static int tcp_recover_send(struct tcb *tcb)
 {
@@ -1846,7 +1997,7 @@ static int tcp_recover_send(struct tcb *tcb)
  * in TCPFastRetrans. The first, owed while `fast_pending` is set, goes
  * whatever the pipe holds (step (4.3)). `retx_nxt` moves only past what the
  * driver took. Returns 1 when the driver refused a segment, which the
- * tick's pump sends again, else 0.
+ * next tick sends again, else 0.
  */
 static int tcp_sack_send(struct tcb *tcb)
 {
@@ -1915,7 +2066,7 @@ static void tcp_enter_rto_recovery(struct tcb *tcb)
     tcb->dup_acks = 0;
     tcb->rtt_start = 0;
     (void)tcp_recover_send(tcb);
-    tcb->rto_due = tcp_due(tcb->rto);
+    tcb->rto_due = tcp_due(tcb, tcb->rto);
 }
 
 /**
@@ -2531,11 +2682,8 @@ static void tcp_giveup(struct tcb *tcb)
         return;
     }
     tcb->state = TCP_CLOSED;
-    tcp_delack_clear(tcb);
+    tcp_quiet(tcb);
     tcb->so_error = tcb->soft_error ? tcb->soft_error : ETIMEDOUT;
-    tcb->retx_flags = 0;
-    tcb->rto_due = 0;
-    tcb->zwp_due = 0;
     tcb->recovering = 0;
     tcb->fast_pending = 0;
 
@@ -2547,12 +2695,8 @@ static void tcp_giveup(struct tcb *tcb)
     }
 }
 
-/* Where the tick's pump rotation continues: the number of connections with
- * queued bytes to pass over before pumping, advanced past the last pumped. */
-static uint32_t tcp_pump_next;
-
 /**
- * Send what the tick's pump owes `tcb` (`tcp_send_more`), and give the
+ * Send what an earlier tick could not send for `tcb` (`tcp_owe`), and give the
  * connection up when the driver has refused its transmits, with nothing sent
  * between, for more than TCP_REFUSE_GIVEUP_TICKS. While the card reports its
  * link down the wait starts again at each tick, so that it counts only the
@@ -2579,11 +2723,12 @@ static int tcp_tick_pump(struct tcb *tcb)
 }
 
 /**
- * Whether the tick's pump has anything to do for a connection: queued bytes
- * in a state that sends them, ESTABLISHED or CLOSE_WAIT; or, in any state
- * after the handshake but TIME_WAIT, a fast recovery's refused resend or a
- * timeout's recovery with data still to send again, since a close with a
- * lost segment in flight would otherwise wait a timeout per segment.
+ * Whether a connection that is owed a tick's pump (`tcp_owe`) still has
+ * anything to send: queued bytes in a state that sends them, ESTABLISHED or
+ * CLOSE_WAIT; or, in any state after the handshake but TIME_WAIT, a fast
+ * recovery's refused resend or a timeout's recovery with data still to send
+ * again, since a close with a lost segment in flight would otherwise wait a
+ * timeout per segment.
  */
 static int tcp_pumpable(const struct tcb *tcb)
 {
@@ -2620,48 +2765,6 @@ static int tcp_orphan_expired(const struct tcb *tcb)
         return 0;
     }
     return (int32_t)(TCP_NOW() - tcb->timewait_until) >= 0;
-}
-
-/**
- * The tick's pumps, in rotation: up to TCP_TICK_PUMPS connections with
- * queued bytes, starting after the last one pumped, so that a connection
- * behind others that a zero window holds is reached. The connections are
- * numbered in list order among those with queued bytes; the ones at and
- * after the rotation's point go first, then the ones before it.
- */
-static void tcp_tick_pumps(void)
-{
-    struct tcb *tcb, *next;
-    uint32_t start = tcp_pump_next, eligible = 0, pumped = 0, index = 0;
-
-    for (tcb = tcbs; tcb && tcb != tw_first; tcb = next) {
-        next = tcb->next;
-        if (!tcp_pumpable(tcb)) {
-            continue;
-        }
-        if (index >= start && pumped < TCP_TICK_PUMPS) {
-            pumped++;
-            tcp_pump_next = index + 1;
-            (void)tcp_tick_pump(tcb);
-        }
-        index++;
-        eligible++;
-    }
-    index = 0;
-    for (tcb = tcbs; tcb && tcb != tw_first && pumped < TCP_TICK_PUMPS && index < start;
-         tcb = next) {
-        next = tcb->next;
-        if (!tcp_pumpable(tcb)) {
-            continue;
-        }
-        pumped++;
-        tcp_pump_next = index + 1;
-        (void)tcp_tick_pump(tcb);
-        index++;
-    }
-    if (tcp_pump_next >= eligible) {
-        tcp_pump_next = 0;
-    }
 }
 
 /**
@@ -2715,9 +2818,9 @@ static void tcp_user_timeout_clamp(struct tcb *tcb)
     limit = tcp_ms_ticks(tcb->sock->user_timeout);
     elapsed = TCP_NOW() + 1 - tcb->retx_stamp;
     if (elapsed >= limit) {
-        tcb->rto_due = tcp_due(1);
+        tcb->rto_due = tcp_due(tcb, 1);
     } else if (tcp_left(tcb->rto_due) > limit - elapsed) {
-        tcb->rto_due = tcp_due(limit - elapsed);
+        tcb->rto_due = tcp_due(tcb, limit - elapsed);
     }
 }
 
@@ -2835,7 +2938,7 @@ static int tcp_zwp_expire(struct tcb *tcb)
         return 0;
     }
     if (tcb->zwp_stamp == 0) {
-        tcb->zwp_stamp = tcp_due(1); /* now + 1, never 0 */
+        tcb->zwp_stamp = tcp_stamp();
     } else if (tcb->sock && tcb->sock->user_timeout) {
         expired = now + 1 - tcb->zwp_stamp >= tcp_ms_ticks(tcb->sock->user_timeout);
     }
@@ -2856,7 +2959,7 @@ static int tcp_zwp_expire(struct tcb *tcb)
         }
         when = tcp_zwp_when(tcb);
     }
-    tcb->zwp_due = tcp_due(tcp_zwp_clamp(tcb, when));
+    tcb->zwp_due = tcp_due(tcb, tcp_zwp_clamp(tcb, when));
     return 0;
 }
 
@@ -2911,7 +3014,7 @@ static int tcp_rto_expire(struct tcb *tcb)
     tcb->rto_due = 0;
     if (tcb->retx_stamp == 0) {
         if (sync && !zwp) {
-            tcb->retx_stamp = tcp_due(1); /* this tick + 1 */
+            tcb->retx_stamp = tcp_stamp();
         } else if (zwp && tcb->sent_runs > 0) {
             tcb->retx_stamp = tcp_sent(tcb)[0].tick;
             probe0 = 1;
@@ -2931,7 +3034,7 @@ static int tcp_rto_expire(struct tcb *tcb)
         return 1;
     }
     if (probe0)
-        tcb->retx_stamp = tcp_due(1); /* the first probe's tick + 1 */
+        tcb->retx_stamp = tcp_stamp(); /* the first probe's */
     if (!zwp) {
         net_mib.tcp_timeouts++;
         tcb->total_rto++;
@@ -2953,7 +3056,7 @@ static int tcp_rto_expire(struct tcb *tcb)
     } else if (tcb->retx_flags) {
         tcp_resend_flags(tcb, tcb->retx_flags, tcb->retx_seq);
         tcb->retransmits++;
-        tcb->rto_due = tcp_due(tcb->rto);
+        tcb->rto_due = tcp_due(tcb, tcb->rto);
     }
     tcp_user_timeout_clamp(tcb);
     return 0;
@@ -2968,9 +3071,27 @@ static uint32_t tcp_keep_ticks(int secs)
     return secs > 0 ? (uint32_t)secs * TICK_HZ : 0u;
 }
 
+/** Whether the keepalive of `tcb` may probe: ESTABLISHED, CLOSE_WAIT or
+ * FIN_WAIT_2, with nothing queued or in flight. */
+static int tcp_keep_idle(const struct tcb *tcb)
+{
+    return (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT ||
+            tcb->state == TCP_FIN_WAIT_2) &&
+           tcb->snd_una == tcb->snd_nxt && tcb->send_tail == tcb->send_head;
+}
+
+/** The idle time of the keepalive of `s` and the interval of its probes, in
+ * ticks, the socket's own or the default. */
+static void tcp_keep_times(const struct socket *s, uint32_t *idle, uint32_t *intvl)
+{
+    *idle = tcp_keep_ticks(s->keepidle ? s->keepidle : tcp_keepalive_time);
+    *intvl = tcp_keep_ticks(s->keepintvl ? s->keepintvl : tcp_keepalive_intvl);
+}
+
 /**
- * Run the keepalive of `tcb` for a tick (TCP_KEEPIDLE_DEFAULT). It is armed
- * from the tick that finds SO_KEEPALIVE set on the socket, which counts as
+ * Run the keepalive of `tcb` (TCP_KEEPIDLE_DEFAULT). It is armed at the look
+ * that finds SO_KEEPALIVE set on the socket, a tick after the option or the
+ * handshake (`tcp_keepalive_changed`), which counts as
  * a segment received, and disarmed when the option is cleared. In
  * ESTABLISHED, CLOSE_WAIT or FIN_WAIT_2, with nothing queued or in flight,
  * a probe goes when the idle time has passed since `ka_since`, the last
@@ -2982,8 +3103,9 @@ static uint32_t tcp_keep_ticks(int secs)
  * When the count of probes went unanswered, or with TCP_USER_TIMEOUT set,
  * when a probe is out and that long has passed since `ka_since`, the peer
  * is sent a reset and the connection is given up with ETIMEDOUT, as Linux
- * gives it up. The socket's values and the defaults are read at each tick,
- * so a new one applies at once, measured from `ka_since`.
+ * gives it up. A new value of the socket's applies at once, measured from
+ * `ka_since`, and a new default from the next look, as on Linux, whose
+ * running timers a write of the file does not move.
  *
  * The probe is one byte at `snd_una` less one, which the peer has had and
  * answers with an acknowledgement of `snd_una` (RFC 1122, 4.2.3.6): the
@@ -3005,13 +3127,10 @@ static void tcp_keepalive(struct tcb *tcb)
         tcb->ka_probes = 0;
         return;
     }
-    if ((tcb->state != TCP_ESTABLISHED && tcb->state != TCP_CLOSE_WAIT &&
-         tcb->state != TCP_FIN_WAIT_2) ||
-        tcb->snd_una != tcb->snd_nxt || tcb->send_tail != tcb->send_head) {
+    if (!tcp_keep_idle(tcb)) {
         return;
     }
-    idle = tcp_keep_ticks(s->keepidle ? s->keepidle : tcp_keepalive_time);
-    intvl = tcp_keep_ticks(s->keepintvl ? s->keepintvl : tcp_keepalive_intvl);
+    tcp_keep_times(s, &idle, &intvl);
     cnt = (uint32_t)(s->keepcnt ? s->keepcnt : tcp_keepalive_probes);
     if (now - tcb->ka_since < idle || (tcb->ka_probes > 0 && now - tcb->ka_probe_at < intvl)) {
         return;
@@ -3031,11 +3150,57 @@ static void tcp_keepalive(struct tcb *tcb)
 }
 
 /**
- * The tick's work on the TIME_WAIT run: free the blocks at its head whose
+ * The tick the keepalive of `tcb` looks at it again, or 0 for none: the
+ * later of the idle time's end and of the interval's after the last probe.
+ * It names none while data is queued or in flight, or before the handshake
+ * ends: the timer then waits for another deadline of the block's, which
+ * leaves its look in place when it is met early (`tcp_by`), and asks again
+ * at that look.
+ */
+static uint32_t tcp_keep_next(const struct tcb *tcb)
+{
+    const struct socket *s = tcb->sock;
+    uint32_t idle, intvl, due;
+
+    if (!s || !s->keepalive || !tcp_keep_idle(tcb)) {
+        return 0;
+    }
+    tcp_keep_times(s, &idle, &intvl);
+    due = tcb->ka_since + idle;
+    if (tcb->ka_probes > 0 && (int32_t)(tcb->ka_probe_at + intvl - due) > 0) {
+        due = tcb->ka_probe_at + intvl;
+    }
+    return due != 0 ? due : 1u;
+}
+
+void tcp_keepalive_changed(struct socket *sock)
+{
+    uint32_t flags = net_lock();
+
+    if (sock->tcb && sock->keepalive) {
+        tcp_by(sock->tcb, TCP_NOW() + 1);
+    }
+    net_unlock(flags);
+}
+
+void tcp_keepalive_set(struct socket *sock, int on)
+{
+    uint32_t flags = net_lock();
+
+    if (on && !sock->keepalive && sock->tcb) {
+        sock->tcb->ka_armed = 0;
+    }
+    sock->keepalive = on != 0;
+    tcp_keepalive_changed(sock);
+    net_unlock(flags);
+}
+
+/**
+ * The timer's work on the TIME_WAIT run: free the blocks at its head whose
  * time is up, and, while one owes an acknowledgement the card refused
  * (`tw_owed`), send each owed one again. The rest of the run is not read.
  */
-static void tcp_tick_time_wait(void)
+static void tcp_time_wait_run(void)
 {
     struct tcb *tcb, *next;
 
@@ -3072,6 +3237,29 @@ static void tcp_delack_expire(struct tcb *tcb)
     }
 }
 
+/** The sooner of two deadlines, each 0 for none. */
+static uint32_t tcp_sooner(uint32_t a, uint32_t b)
+{
+    return a == 0 || (b != 0 && (int32_t)(b - a) < 0) ? b : a;
+}
+
+/** Have the timer look at `tcb` at the first of the deadlines it has left;
+ * with none it is not looked at until it sets one. */
+static void tcp_next(struct tcb *tcb)
+{
+    uint32_t due = tcp_sooner(tcb->rto_due, tcb->zwp_due);
+
+    due = tcp_sooner(due, tcb->delack_due);
+    due = tcp_sooner(due, tcb->cork_due);
+    due = tcp_sooner(due, tcp_keep_next(tcb));
+    if (!tcb->sock && tcb->state >= TCP_ESTABLISHED) {
+        due = tcp_sooner(due, tcb->timewait_until);
+    }
+    if (due != 0) {
+        tcp_by(tcb, due);
+    }
+}
+
 /** Send the data a cork holds on `tcb` once its limit, `cork_due`, has
  * passed, past the cork and Nagle's algorithm, once, as Linux's
  * zero-window probe timer sends a corked segment. */
@@ -3086,6 +3274,10 @@ static void tcp_cork_expire(struct tcb *tcb)
 }
 
 /**
+ * Do what is due for `tcb`, which the timer has taken out of the blocks that
+ * wait, and have it wait for what is left (`tcp_next`); the block may be
+ * freed. One in the TIME_WAIT run never comes here (`tcp_time_wait_run`).
+ *
  * The FIN_WAIT_2 limit, TCP_FIN_WAIT2_TICKS, frees a detached block whose
  * peer went away with neither a FIN nor a reset, and which would otherwise
  * never be freed (cf. Linux tcp_fin_timeout). Any other detached block that
@@ -3099,80 +3291,80 @@ static void tcp_cork_expire(struct tcb *tcb)
  * refused acknowledgement would otherwise wait for the peer to send its FIN
  * again, which the block may not outlive.
  *
- * The retransmission and zero-window timers are deadlines on the tick count
- * (`tcp_due`), so a call that follows ticks the boot processor's tick passed
- * over while another processor held the big lock still fires them on time.
- *
  * The retransmission timer runs as `tcp_rto_expire` says. The zero-window
  * probe timer, with nothing in flight, sends a probe while the peer's
  * window stays closed, backs off and gives up as `tcp_zwp_expire` says.
  * Then data a cork held past its limit goes (`tcp_cork_expire`), and the
- * keepalive runs (`tcp_keepalive`). The blocks of the TIME_WAIT
- * run are left to `tcp_tick_time_wait`. Last, `tcp_tick_pumps` sends what
- * refused transmits left in the rings. Each block's successor is read
- * before the block can be freed.
+ * keepalive runs (`tcp_keepalive`).
  */
-void tcp_tick(void)
+static void tcp_serve(struct tcb *tcb)
 {
-    struct tcb *tcb, *next;
+    int over = !tcb->sock && (int32_t)(TCP_NOW() - tcb->timewait_until) >= 0;
 
-#ifdef RACH2_LOCKDEP
-    socket_ready_check();
-#endif
-    for (tcb = tcbs; tcb && tcb != tw_first; tcb = next) {
-        next = tcb->next;
-
-        if (tcb->state == TCP_TIME_WAIT) {
-            if ((int32_t)(TCP_NOW() - tcb->timewait_until) >= 0 && !tcb->sock) {
-                tcb_free(tcb);
-                continue;
-            }
-            if (tcb->ack_owed) {
-                tcb->ack_owed = 0;
-                tcp_send_flags(tcb, TCP_ACK);
-            }
-            continue;
-        }
-
-        if (tcb->ack_owed && tcb->state != TCP_CLOSED && tcb->state != TCP_LISTEN &&
-            tcb->state != TCP_SYN_SENT) {
-            tcb->ack_owed = 0;
-            tcp_send_flags(tcb, TCP_ACK);
-        } else if (tcb->ack_owed) {
-            tcb->ack_owed = 0; /* nothing to acknowledge, as a reset left it */
-        }
-
-        if (tcb->delack_due != 0 && tcp_expired(tcb->delack_due)) {
-            tcp_delack_expire(tcb);
-        }
-
-        if (tcb->state == TCP_FIN_WAIT_2) {
-            if ((int32_t)(TCP_NOW() - tcb->timewait_until) >= 0 && !tcb->sock) {
-                tcb_free(tcb);
-                continue;
-            }
-            tcp_keepalive(tcb);
-            continue;
-        }
-
-        if (tcp_orphan_expired(tcb)) {
-            tcp_giveup(tcb);
-            continue;
-        }
-
-        if (tcb->rto_due != 0 && tcp_expired(tcb->rto_due) && tcp_rto_expire(tcb)) {
-            continue;
-        }
-
-        if (tcb->zwp_due != 0 && tcp_expired(tcb->zwp_due) && tcp_zwp_expire(tcb)) {
-            continue;
-        }
-
-        tcp_cork_expire(tcb);
-        tcp_keepalive(tcb);
+    if ((tcb->state == TCP_TIME_WAIT || tcb->state == TCP_FIN_WAIT_2) && over) {
+        tcb_free(tcb);
+        return;
     }
-    tcp_tick_time_wait();
-    tcp_tick_pumps();
+    if (tcb->ack_owed) {
+        tcb->ack_owed = 0;
+        if (tcb->state != TCP_CLOSED && tcb->state != TCP_LISTEN && tcb->state != TCP_SYN_SENT) {
+            tcp_send_flags(tcb, TCP_ACK);
+        }
+    }
+    if (tcb->state == TCP_TIME_WAIT) {
+        return;
+    }
+    if (tcb->delack_due != 0 && tcp_expired(tcb->delack_due)) {
+        tcp_delack_expire(tcb);
+    }
+    if (tcp_orphan_expired(tcb)) {
+        tcp_giveup(tcb);
+        return;
+    }
+    if (tcb->rto_due != 0 && tcp_expired(tcb->rto_due) && tcp_rto_expire(tcb)) {
+        return;
+    }
+    if (tcb->zwp_due != 0 && tcp_expired(tcb->zwp_due) && tcp_zwp_expire(tcb)) {
+        return;
+    }
+    tcp_cork_expire(tcb);
+    tcp_keepalive(tcb);
+    tcp_next(tcb);
+}
+
+/**
+ * The work of `tcp_timer`: serve the blocks whose deadline has come, end the
+ * TIME_WAITs that are over, send for up to TCP_TICK_PUMPS connections what
+ * the driver refused, and start the timer for the first thing left. A block
+ * asks for the next tick at the earliest, so the first loop meets each once.
+ */
+static void tcp_timers_run(void)
+{
+    uint32_t now = TCP_NOW();
+    uint32_t pumps = tcp_owed_count < TCP_TICK_PUMPS ? tcp_owed_count : TCP_TICK_PUMPS;
+    struct tcb *tcb;
+
+    while ((tcb = tcp_first_wait) != NULL && (int32_t)(now - tcb->timer_due) >= 0) {
+        tcp_unwait(tcb);
+        tcp_serve(tcb);
+    }
+    tcp_time_wait_run();
+    for (; pumps > 0 && (tcb = tcp_owed_first) != NULL; pumps--) {
+        tcp_unowe(tcb);
+        if (tcp_pumpable(tcb)) {
+            (void)tcp_tick_pump(tcb);
+        }
+    }
+    if (tcp_first_wait) {
+        bkl_timer_by(&tcp_timer, tcp_first_wait->timer_due);
+    }
+    if (tw_first) {
+        bkl_timer_by(&tcp_timer, tw_first->timewait_until);
+    }
+    if (tcp_owed_first) {
+        bkl_timer_by(&tcp_timer, now + 1);
+    }
+    ip_loop_drain();
 }
 
 /**
@@ -3385,10 +3577,7 @@ static void tcp_closed_or_free(struct tcb *tcb)
         return;
     }
     tcb->state = TCP_CLOSED;
-    tcp_delack_clear(tcb);
-    tcb->retx_flags = 0;
-    tcb->rto_due = 0;
-    tcb->zwp_due = 0;
+    tcp_quiet(tcb);
     socket_tcp_fin(tcb->sock);
 }
 
@@ -3581,7 +3770,9 @@ static uint32_t tcp_tw_max(void)
  * Put `tcb`, a detached block in TIME_WAIT, in the TIME_WAIT run at the
  * list's end, after every block of the run whose TIME_WAIT ends no later:
  * at the end itself for a block that has just begun or restarted its
- * TIME_WAIT, which is the common case and costs no search.
+ * TIME_WAIT, which is the common case and costs no search. The timer comes
+ * for the run's first block, and an acknowledgement the block still owes is
+ * the run's to send.
  */
 static void tcp_tw_list(struct tcb *tcb)
 {
@@ -3608,8 +3799,14 @@ static void tcp_tw_list(struct tcb *tcb)
     if (!after || !after->tw_listed) {
         tw_first = tcb;
     }
+    tcp_unwait(tcb);
     tcb->tw_listed = 1;
     tw_count++;
+    bkl_timer_by(&tcp_timer, tw_first->timewait_until);
+    if (tcb->ack_owed) {
+        tw_owed = 1;
+        tcp_by(tcb, TCP_NOW() + 1);
+    }
 }
 
 /* Whether the TIME_WAIT run's overflow has been logged; Linux logs each,
@@ -3649,6 +3846,7 @@ static void tcp_enter_time_wait(struct tcb *tcb)
                  (unsigned)tcp_tw_max());
         }
         tcb->timewait_until = TCP_NOW();
+        tcp_by(tcb, TCP_NOW() + 1);
         return;
     }
     if (!tcb->sock) {
@@ -3813,18 +4011,18 @@ void tcp_close(struct socket *sock)
     switch (tcb->state) {
     case TCP_ESTABLISHED:
     case TCP_CLOSE_WAIT:
-        tcb->timewait_until = TCP_NOW() + TCP_ORPHAN_TICKS;
+        tcb->timewait_until = tcp_due(tcb, TCP_ORPHAN_TICKS);
         tcb->fin_pending = 1;
         tcp_pump(tcb);
         break;
     case TCP_FIN_WAIT_2:
         tcb->oow_stamp = 0; /* new FIN_WAIT_2 record on Linux */
-        tcb->timewait_until = TCP_NOW() + TCP_FIN_WAIT2_TICKS;
+        tcb->timewait_until = tcp_due(tcb, TCP_FIN_WAIT2_TICKS);
         break;
     case TCP_FIN_WAIT_1:
     case TCP_CLOSING:
     case TCP_LAST_ACK:
-        tcb->timewait_until = TCP_NOW() + TCP_ORPHAN_TICKS;
+        tcb->timewait_until = tcp_due(tcb, TCP_ORPHAN_TICKS);
         break;
     case TCP_TIME_WAIT:
         if ((int32_t)(TCP_NOW() - tcb->timewait_until) >= 0) {
@@ -4178,7 +4376,7 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
         net_mib.tcp_mtup_success++;
     }
     if (!tcb->sock) {
-        tcb->timewait_until = TCP_NOW() + TCP_ORPHAN_TICKS;
+        tcb->timewait_until = tcp_due(tcb, TCP_ORPHAN_TICKS);
     }
 
     if (was_fast) {
@@ -4198,7 +4396,7 @@ static void tcp_take_ack(struct tcb *tcb, uint32_t ack_num, uint32_t window)
         tcb->rto_due = 0;
         tcb->zwp_due = 0;
     } else {
-        tcb->rto_due = tcp_due(tcb->rto);
+        tcb->rto_due = tcp_due(tcb, tcb->rto);
     }
     tcp_arm_zwp(tcb);
     tcp_pump(tcb);
@@ -4461,7 +4659,7 @@ static int tcp_in_window(const struct tcb *tcb, uint32_t seq, uint32_t end)
  */
 static int tcp_oow_limited(struct tcb *tcb, uint32_t *skipped)
 {
-    uint32_t stamp = tcp_due(1), since = stamp - tcb->oow_stamp; /* now + 1, never 0 */
+    uint32_t stamp = tcp_stamp(), since = stamp - tcb->oow_stamp;
 
     if (tcb->oow_stamp != 0 && (int32_t)since >= 0 && since < TCP_INVALID_RATELIMIT) {
         (*skipped)++;
@@ -4640,10 +4838,7 @@ static void tcp_close_error(struct tcb *tcb, uint32_t error)
 {
     tcb->so_error = error;
     tcb->state = TCP_CLOSED;
-    tcp_delack_clear(tcb);
-    tcb->retx_flags = 0;
-    tcb->rto_due = 0;
-    tcb->zwp_due = 0;
+    tcp_quiet(tcb);
     tcb->recovering = 0;
     tcb->fast_pending = 0;
     if (tcb->sock) {
@@ -4956,6 +5151,9 @@ static void tcp_handshake_done(struct tcb *tcb, uint32_t ack_num, uint32_t windo
     tcb->soft_error = 0;
     tcp_take_wnd(tcb, window);
     tcb->state = TCP_ESTABLISHED;
+    if (tcb->sock) {
+        tcp_keepalive_changed(tcb->sock);
+    }
     tcb->retx_stamp = 0;
     if (ack_num == tcb->snd_una && ack_num != tcb->snd_nxt) {
         tcb->syn_unacked = 1;
@@ -5104,7 +5302,7 @@ static int tcp_delack_hold(struct tcb *tcb, const uint8_t *data, uint32_t expect
         return 0;
     }
     if (tcb->delack_due == 0) {
-        tcb->delack_due = tcp_due(TCP_DELACK_TICKS);
+        tcb->delack_due = tcp_due(tcb, TCP_DELACK_TICKS);
     }
     return 1;
 }
@@ -5295,7 +5493,7 @@ static void tcp_resend_syn_ack(struct tcb *tcb)
     }
     tcp_resend_flags(tcb, TCP_SYN | TCP_ACK, tcb->iss);
     if (tcb->rto_due != 0) {
-        tcb->rto_due = tcp_due(tcb->rto);
+        tcb->rto_due = tcp_due(tcb, tcb->rto);
     }
 }
 
@@ -5762,7 +5960,7 @@ static void tcp_rx_addr(net_addr_t src_ip, net_addr_t dst_ip, const uint8_t *dat
                 }
                 tcb->retx_flags = 0;
                 tcb->rto_due = 0;
-                tcb->timewait_until = TCP_NOW() + TCP_FIN_WAIT2_TICKS;
+                tcb->timewait_until = tcp_due(tcb, TCP_FIN_WAIT2_TICKS);
             }
         }
 
@@ -6124,79 +6322,4 @@ void tcp_rx(uint32_t src, uint32_t dst, const uint8_t *data, uint16_t len)
 void tcp6_rx(int ifindex, const uint8_t *src, const uint8_t *dst, const uint8_t *data, uint16_t len)
 {
     tcp_rx_addr(net_addr6(src, (uint32_t)ifindex), net_addr6(dst, (uint32_t)ifindex), data, len);
-}
-
-/** Return a connection's keepalive deadline for the idle timer query.
- * The caller holds the big lock with interrupts off. */
-static uint32_t tcp_idle_keepalive(const struct tcb *tcb, uint32_t now)
-{
-    const struct socket *s = tcb->sock;
-    uint32_t idle, intvl, wait = TICK_HZ;
-
-    if (!s || !s->keepalive) {
-        return wait;
-    }
-    if (!tcb->ka_armed) {
-        return 1;
-    }
-    if ((tcb->state != TCP_ESTABLISHED && tcb->state != TCP_CLOSE_WAIT &&
-         tcb->state != TCP_FIN_WAIT_2) ||
-        tcb->snd_una != tcb->snd_nxt || tcb->send_tail != tcb->send_head) {
-        return wait;
-    }
-    idle = tcp_keep_ticks(s->keepidle ? s->keepidle : tcp_keepalive_time);
-    intvl = tcp_keep_ticks(s->keepintvl ? s->keepintvl : tcp_keepalive_intvl);
-    IDLE_TIMER_MIN(wait, tcb->ka_probes ? tcb->ka_probe_at + intvl : tcb->ka_since + idle, now);
-    return wait;
-}
-
-/** Return the next service deadline for the stopped idle tick: the
- * earliest of the blocks before the TIME_WAIT run and of the run's head. */
-uint32_t tcp_idle_ticks(void)
-{
-    struct tcb *tcb;
-    uint32_t wait = TICK_HZ, now = TCP_NOW();
-
-    if (tw_owed) {
-        return 1;
-    }
-    if (tw_first) {
-        IDLE_TIMER_MIN(wait, tw_first->timewait_until, now);
-    }
-    for (tcb = tcbs; tcb && tcb != tw_first; tcb = tcb->next) {
-        struct socket *s = tcb->sock;
-
-        if (tcb->ack_owed || (tcb->send_head != tcb->send_tail &&
-                              !tcp_nagle_holds(tcb, tcb->send_tail - tcb->send_head))) {
-            return 1;
-        }
-        if (tcb->cork_due != 0) {
-            IDLE_TIMER_MIN(wait, tcb->cork_due, now);
-        }
-        if ((tcb->state == TCP_TIME_WAIT || tcb->state == TCP_FIN_WAIT_2) && !s) {
-            IDLE_TIMER_MIN(wait, tcb->timewait_until, now);
-        }
-        if (!s && (tcb->state == TCP_ESTABLISHED || tcb->state == TCP_CLOSE_WAIT ||
-                   tcb->state == TCP_FIN_WAIT_1 || tcb->state == TCP_CLOSING ||
-                   tcb->state == TCP_LAST_ACK)) {
-            IDLE_TIMER_MIN(wait, tcb->timewait_until, now);
-        }
-        if (tcb->rto_due != 0) {
-            IDLE_TIMER_MIN(wait, tcb->rto_due, now);
-        }
-        if (tcb->zwp_due != 0) {
-            IDLE_TIMER_MIN(wait, tcb->zwp_due, now);
-        }
-        if (tcb->delack_due != 0) {
-            IDLE_TIMER_MIN(wait, tcb->delack_due, now);
-        }
-        {
-            uint32_t ka = tcp_idle_keepalive(tcb, now);
-
-            if (ka < wait) {
-                wait = ka;
-            }
-        }
-    }
-    return wait;
 }

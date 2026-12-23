@@ -533,7 +533,7 @@ static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
  * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
  * whose services have timers of their own (sys/bkltimer.h) has none here. */
 static void (*const timer_locked_parts[])(void) = {
-    netdev_poll, netconsole_tick, ath9k_poll, tcp_tick,   NULL,          NULL,
+    netdev_poll, netconsole_tick, ath9k_poll, NULL,       NULL,          NULL,
     NULL,        ip_loop_drain,   usb_poll,   input_tick, platform_tick, tty_console_poll,
     klog_flush};
 
@@ -559,10 +559,9 @@ static uint32_t service_polls;
  * the periodic services, each charged to its row, and the next deadline's
  * reading. The first pass at a tick count runs them all, but for the looks
  * that are not due (TICK_ROWS_LOOK), and counts the datagrams an idle machine
- * left on the loopback backlog, before the TCP timers can send onto it. A
- * later one at the same count, which a poll between two ticks makes, runs only
- * those that asked for it: the others count ticks or wait for one. The caller
- * holds the lock.
+ * left on the loopback backlog. A later one at the same count, which a poll
+ * between two ticks makes, runs only those that asked for it: the others count
+ * ticks or wait for one. The caller holds the lock.
  */
 static void timer_locked_work(uint64_t t)
 {
@@ -587,6 +586,9 @@ static void timer_locked_work(uint64_t t)
             t = bkl_tick_charge(row, t);
         }
     }
+#ifdef RACH2_LOCKDEP
+    socket_ready_check();
+#endif
     timer_service_rearm();
     (void)bkl_tick_charge(BKL_TICK_REARM, t);
 }
@@ -689,7 +691,6 @@ static const struct {
 } service_queries[] = {{netdev_idle_ticks, BKL_TICK_NETDEV},
                        {ath9k_idle_ticks, BKL_TICK_ATH9K},
                        {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
-                       {tcp_idle_ticks, BKL_TICK_TCP},
                        {usb_idle_ticks, BKL_TICK_USB},
                        {input_idle_ticks, BKL_TICK_INPUT},
                        {ps2kbd_idle_ticks, BKL_TICK_PLATFORM},
@@ -968,8 +969,8 @@ void timer_idle_work(void)
  * segment is ring 3's and as system time otherwise; on the boot processor
  * the clock's pass comes first, so that the ticks it counts are charged by
  * this tick. The datagrams on the loopback backlog when every processor is
- * halted in an idle wait are counted in the locked part, before the TCP
- * timers can send onto it (`ip_loop_count_idle`). The sleepers are woken
+ * halted in an idle wait are counted in the locked part (`ip_loop_count_idle`);
+ * a network timer delivers what it sent onto it itself. The sleepers are woken
  * whether or not the current process is in a system call, so one parked
  * inside its call becomes runnable on time. A polled network device has
  * its turn before the layers above, so a frame that arrived since the last
