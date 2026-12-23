@@ -3,6 +3,8 @@
  * devmap_hosttest.c, whose page directory is the test's own, over x86-64's
  * page table entries, 512 to a table, and 64-bit addresses.
  *
+ * host-deps: tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-deps: rach2/sys/mm/vm.c rach2/sys/mm/frame.c rach2/sys/mm/notify.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
