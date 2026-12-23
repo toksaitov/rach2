@@ -12973,8 +12973,10 @@ static int synth_is_link(const struct vpath *vp)
 }
 
 /**
- * The full walk under the big lock for stat64 and lstat64, from `raw`, a final
- * symbolic link followed when `follow`, copied out to `st` with the owner
+ * The full walk under the big lock for stat64 and lstat64, from the prepared
+ * `pathbuf` with directory ending `dir` and extra resolver flags `walk`.
+ * A final symbolic link is followed when `follow`; attributes are copied
+ * out to `st` with the owner
  * and group the caller's user namespace sees; 0, or a negative errno:
  * -EFAULT for a NULL argument or a bad buffer, the walk's error for a
  * missing name or a directory on the way that is not one or may not be
@@ -12991,30 +12993,19 @@ static int synth_is_link(const struct vpath *vp)
  * move, and a read at the offset the walk found would report whatever the
  * volume put there since.
  */
-static int32_t stat64_locked(const char *raw, struct user_stat __user *st, int follow)
+static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __user *st, int follow,
+                             int walk)
 {
     struct kstat kst;
-    char *pathbuf;
-    int dir = 0;
 
-    {
-        int rc = path_from_text_dir(AT_FDCWD, raw, &pathbuf, &dir);
-
-        if (rc != 0) {
-            return rc;
-        }
-        follow |= dir;
-    }
-
+    follow |= dir;
     k_memset(&kst, 0, sizeof(kst));
 
     {
         struct vfs_ref ref;
         const struct vpath *vp;
-        int rc =
-            vfs_resolve(0, pathbuf, VFS_WALK_LOCK | (follow ? 0 : VFS_WALK_NOFOLLOW), &ref, 0, 0);
-
-        path_buf_put(pathbuf);
+        int rc = vfs_resolve(0, pathbuf, walk | VFS_WALK_LOCK | (follow ? 0 : VFS_WALK_NOFOLLOW),
+                             &ref, 0, 0);
         if (rc != 0) {
             return rc;
         }
@@ -13046,14 +13037,18 @@ static int32_t stat64_locked(const char *raw, struct user_stat __user *st, int f
 }
 
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst);
+static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
+                                struct kstat *kst);
 
-/** Stat a path copied once, using the cached walk that newfstatat uses.
- * The old full stat walk runs under the big lock when the cached walk
- * gives it the path. */
+/** Stat a path copied once. An absolute path is canonicalized in place;
+ * a relative path is joined again if the walk needs the big lock. The
+ * full walk following a cached miss does not try the cache again. */
 static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
 {
     struct kstat kst;
-    char *raw;
+    char *raw, *joined = NULL;
+    struct unlocked_path up = {0, {NULL, NULL}, 0};
+    int absolute, dir = 0, big;
     int32_t rc;
 
     if (!current_proc || !path || !st) {
@@ -13063,15 +13058,34 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
     if (rc != 0) {
         return rc;
     }
-    rc = bkl_held() ? CALL_LOCKED
-                    : stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst);
+    absolute = raw[0] == '/';
+    if (absolute) {
+        rc = canonicalize_named(raw, &dir);
+        if (rc < 0) {
+            path_buf_put(raw);
+            return rc;
+        }
+    }
+    big = !bkl_held();
+    rc = CALL_LOCKED;
+    if (big) {
+        if (absolute) {
+            if (vfs_seq_read(&up.seq)) {
+                rc = stat_cached_path(raw, &up, dir, follow, &kst);
+            }
+        } else {
+            rc = stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst);
+        }
+    }
     if (rc == CALL_LOCKED) {
-        int big = !bkl_held();
-
         if (big) {
             bkl_enter();
         }
-        rc = stat64_locked(raw, st, follow);
+        rc = absolute ? 0 : path_from_text_dir(AT_FDCWD, raw, &joined, &dir);
+        if (rc == 0) {
+            rc = stat64_locked(absolute ? raw : joined, dir, st, follow, big ? VFS_WALK_FULL : 0);
+        }
+        path_buf_put(joined);
         if (big) {
             bkl_exit();
         }
@@ -14122,7 +14136,6 @@ static int32_t stat_at(int dirfd, const char __user *upath, int flags, struct ks
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst)
 {
     int follow = !(flags & AT_SYMLINK_NOFOLLOW);
-    struct vfs_ref ref;
     char *pathbuf;
     int empty = (flags & AT_EMPTY_PATH) && (!raw || raw[0] == '\0'), dir = 0;
     struct unlocked_path up;
@@ -14143,9 +14156,20 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
     if (rc != 0) {
         return rc;
     }
-    rc = resolve_unlocked(pathbuf, &up, VFS_WALK_LOCK | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
-                          &ref, NULL);
+    rc = stat_cached_path(pathbuf, &up, dir, follow, kst);
     path_buf_put(pathbuf);
+    return rc;
+}
+
+/** Read the attributes of the cached walk's answer, or CALL_LOCKED for
+ * a miss. The caller owns the path page. */
+static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
+                                struct kstat *kst)
+{
+    struct vfs_ref ref;
+    int32_t rc = resolve_unlocked(path, up, VFS_WALK_LOCK | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
+                                  &ref, NULL);
+
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
