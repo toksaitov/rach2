@@ -640,12 +640,11 @@ const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type;
 
-/** No fixture mount is detached, so a closed description reaps nothing,
- * whatever count `left` its put returned. */
-static void reap_if_detached(const struct vfs_mount *mnt, uint32_t left)
+/** No fixture mount is detached, so a closed description's put of its
+ * mount reaps nothing. */
+static void mount_put_reap(struct vfs_mount *mnt)
 {
-    (void)mnt;
-    (void)left;
+    (void)vfs_mount_put(mnt);
 }
 
 /** Begin a change of what a path names: the walk sequence moves, whatever

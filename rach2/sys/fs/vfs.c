@@ -4825,11 +4825,11 @@ void vfs_desc_open(struct vfs_mount *mnt)
     vfs_mount_get(mnt);
 }
 
-static void reap_if_detached(const struct vfs_mount *mnt, uint32_t left);
+static void mount_put_reap(struct vfs_mount *mnt);
 
 void vfs_desc_drop(struct vfs_mount *mnt)
 {
-    reap_if_detached(mnt, vfs_mount_put(mnt));
+    mount_put_reap(mnt);
 }
 
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
@@ -4845,7 +4845,7 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     if (mnt->refs == 0) {
         k_panic("vfs: a description closed on a mount that had none");
     }
-    reap_if_detached(mnt, vfs_mount_put(mnt));
+    mount_put_reap(mnt);
 }
 
 /*
@@ -9696,7 +9696,7 @@ void vfs_fs_put(struct vfs_mount *base, int picked)
     if (picked) {
         base->picks--;
     }
-    reap_if_detached(base, vfs_mount_put(base));
+    mount_put_reap(base);
 }
 
 int vfs_fs_mount(struct vfs_mount *base, uint32_t flags, struct mntns *ns, struct vfs_mount **made)
@@ -10203,7 +10203,7 @@ static void walk_keeps_drop(const struct walk_keep *mark)
     while ((k = current_proc->walk_keeps) != NULL && k != mark) {
         current_proc->walk_keeps = k->next;
         bind_hold_drop(&k->hold, k->mnt);
-        reap_if_detached(k->mnt, vfs_mount_put(k->mnt));
+        mount_put_reap(k->mnt);
         kfree(k);
     }
     if (big) {
@@ -11309,30 +11309,39 @@ static void reap_after_walks(void)
 }
 
 /**
- * Reap the detached mounts when `mnt`, which a hold or a description just
- * let go of with the put that left `left` references, is one no live
- * namespace sees and nothing holds any more. The decision is the put's
- * count, never a read of `mnt`: once the count is 0 an unmount or another
- * closer's reap may free the record (`mount_release`), so `mnt` is read only
- * under the big lock, which those take, and only once the table still has it
- * (`vfs_mount_index`), as Linux's `mntput_no_expire` drops the count under
- * RCU and decides under `lock_mount_hash` (fs/namespace.c:1405-1430). A
- * record freed and made again at the same address is a live mount, judged
- * on its own fields.
+ * Drop a hold's or a description's reference on `mnt`, and reap the detached
+ * mounts when it was the last on one no live namespace sees.
+ *
+ * The big lock is taken only then, so that the close of the one file open on
+ * a mount asks nobody, as Linux's `mntput_no_expire` drops the count of a mount
+ * that a namespace has under RCU alone (fs/namespace.c:1405-1430). Once the
+ * count is 0 an unmount or another closer's reap may free the record
+ * (`mount_release`), so the count of the namespaces is read in the RCU read
+ * section that began before the put. The put is a full barrier, and so is the
+ * end of the change that takes the last namespace off a mount
+ * (`vfs_mount_unsee`), after which its maker looks for mounts to reap: either
+ * this finds the mount unseen, or that finds the count 0. Under the big lock
+ * `mnt` is read only once the table still has it (`vfs_mount_index`). A record
+ * freed and made again at the same address is a live mount, judged on its own
+ * fields. May sleep.
  */
-static void reap_if_detached(const struct vfs_mount *mnt, uint32_t left)
+static void mount_put_reap(struct vfs_mount *mnt)
 {
-    int big;
+    uint32_t left;
+    int seen, big;
 
-    if (left != 0) {
+    rcu_read_lock();
+    left = vfs_mount_put(mnt);
+    seen = !vfs_mount_unseen(mnt);
+    rcu_read_unlock();
+    if (left != 0 || seen) {
         return;
     }
     big = !bkl_held();
     if (big) {
         bkl_enter();
     }
-    if (vfs_mount_index(mnt) >= 0 && mnt->refs == 0 && mnt->state == VFS_ACTIVE &&
-        !mount_permanent(mnt) && vfs_mount_unseen(mnt)) {
+    if (vfs_mount_index(mnt) >= 0 && detached_free(mnt)) {
         vfs_reap_detached();
     }
     if (big) {
@@ -11728,7 +11737,7 @@ static void hold_release(struct vfs_mount *mnt, void *node)
     r.mnt = mnt;
     r.node = node;
     vfs_ref_put(&r);
-    reap_if_detached(mnt, vfs_mount_put(mnt));
+    mount_put_reap(mnt);
 }
 
 void vfs_dirs_change(struct fs_struct *fs, int begin)
