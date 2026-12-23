@@ -98,6 +98,7 @@ static void mount_table_init(void)
         k_panic("vfs: no memory for the mount table");
     }
     dcache_init(kheap_region_pages());
+    vfs_names_init();
 }
 
 const char vfs_text_none[] = "";
