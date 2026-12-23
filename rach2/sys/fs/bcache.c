@@ -1734,21 +1734,24 @@ static void device_failed(block_device_t *dev, uint64_t lba, int rc)
 }
 
 /**
- * Mark `dev` as failed in a write, and with it `b`, the first buffer of the
- * request that failed, or NULL for a flush, under `cache_spin`, since a
- * release reads both (`write_barred`); `wb_lock` is held.
+ * Mark `dev` as failed in a write, and with it the first of the `n` buffers of
+ * `run`, the request that failed, or none for a flush, whose `n` is 0. The
+ * device may have any block of the request, so the note that it has had no
+ * name of theirs ends for each (`bcache_entry_new`). Under `cache_spin`, since
+ * a release reads both (`write_barred`); `wb_lock` is held.
  */
-static void write_failed_mark(block_device_t *dev, struct bbuf *b)
+static void write_failed_mark(block_device_t *dev, struct bbuf *const *run, int n)
 {
     uint32_t flags = cache_lock();
+    int i;
 
     dev->flags |= BLOCK_WRITE_FAILED;
     if (dev->flags & BLOCK_RECOVERING) {
         dev->flags |= BLOCK_WRITES_HALTED;
     }
-    if (b) {
-        b->write_failed = 1;
-        b->nameless = 0; /* the device may have it */
+    for (i = 0; i < n; i++) {
+        run[i]->write_failed |= i == 0;
+        run[i]->nameless = 0;
     }
     cache_unlock(flags);
 }
@@ -2079,7 +2082,7 @@ static int write_buffer_flags(struct bbuf *b, uint32_t flags)
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty",
              (int)(b->blk * BCACHE_BLOCK_SECTORS), rc);
-        write_failed_mark(b->dev, b);
+        write_failed_mark(b->dev, &b, 1);
         device_failed(b->dev, b->blk * BCACHE_BLOCK_SECTORS, rc);
         return rc;
     }
@@ -2242,7 +2245,7 @@ static int cache_flush(block_device_t *dev)
     wb_back(held);
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: flush failed (%d)", rc);
-        write_failed_mark(dev, 0);
+        write_failed_mark(dev, 0, 0);
         device_failed(dev, 0, rc);
     }
     return rc;
@@ -2775,7 +2778,7 @@ static int write_run_met(struct bbuf *first, uint64_t *last, uint32_t flags,
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), %d blocks kept dirty",
              (int)(first->blk * BCACHE_BLOCK_SECTORS), rc, n);
-        write_failed_mark(dev, first);
+        write_failed_mark(dev, run, n);
         device_failed(dev, first->blk * BCACHE_BLOCK_SECTORS, rc);
     }
     if (rc == 0) {
@@ -4830,7 +4833,7 @@ int bcache_flush(block_device_t *dev)
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "flush: failed (%d)", rc);
         wb_take();
-        write_failed_mark(dev, 0);
+        write_failed_mark(dev, 0, 0);
         wb_give();
         device_failed(dev, 0, rc);
     }
@@ -5284,7 +5287,7 @@ static int slot_put(struct bbuf *t, uint8_t *page, uint32_t flags, const struct 
     if (rc != 0) {
         klog(KLOG_WARN, "bcache", "write: sector %d failed (%d), kept dirty",
              (int)(t->blk * BCACHE_BLOCK_SECTORS), rc);
-        write_failed_mark(dev, t);
+        write_failed_mark(dev, &t, 1);
         device_failed(dev, t->blk * BCACHE_BLOCK_SECTORS, rc);
         return rc;
     }
