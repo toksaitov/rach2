@@ -2,7 +2,7 @@
 
 What `sched_lock` costs, measured on 23 December 2026 at 4b23a5c71 (`later/sleepers`) beside Linux 6.18.67, before any code of 94-11 in [plan.md](plan.md). The program is `run-queues/wakes.c`. The counts since the futex calls and the switch were shortened are in [switch.md](switch.md).
 
-* **It is a fault of design, and today it costs little.** In the starts of real programs on the LENOVO everything the scheduler does with interrupts off, the waits for this lock among it, is 3 to 7 of 100 samples of the kernel. The step waits.
+* **It is a fault of design, and today it costs little.** That was reckoned without the ticks, which add some 0.12 s to a start of IDEA on the LENOVO, by a later count ([switch.md](switch.md)). In the starts of real programs on the LENOVO everything the scheduler does with interrupts off, the waits for this lock among it, is 3 to 7 of 100 samples of the kernel. The step waits.
 * **Where processes do nothing but wake each other it costs much.** Four pairs, each on a processor of its own, wait for it in a third of their time.
 * **The same program shows two larger things:** forks do not scale, which is the big lock, and in a guest a third of a switch is a write to the timer's chip.
 
@@ -40,7 +40,7 @@ So a switch with its wake holds the lock for 0.8 us, the counting included.
 | IDEA, 3 starts | 2,381 | 171 | 7.2% |
 | Firefox, 3 starts | 1,560 | 62 | 4.0% |
 
-For Steam that is some 0.18 s a start, over four processors. Its start switches 84,300 times in 11.3 s, so the lock is held for some 70 ms of them, 0.6% of the time. Few takes can meet another then: **the waits are a few milliseconds at most,** reckoned from the counts above and not measured there. At f35a12855 the walk over all sleepers was still under this lock; it is gone since.
+For Steam that is some 0.18 s a start, over four processors. Its start switches 84,300 times in 11.3 s, so the lock is held for some 70 ms of them, 0.6% of the time. Few takes can meet another then: **the waits are a few milliseconds at most,** reckoned from the counts above and not measured there. The ticks, which take the lock on all processors at the same moment, are not in it. At f35a12855 the walk over all sleepers was still under this lock; it is gone since.
 
 Two pairs across two processors each made 250,000 wakes a second in the counting kernel and waited 6% of the time. That is some thirty times as many as Steam's start makes.
 

@@ -5,7 +5,7 @@ What they cost beside Linux 6.18.67, and what was done about it. Written on 23 D
 * **On the LENOVO each futex wait, and each wake and switch, read the HPET.** Two thirds of the samples of IDEA's start stood where these two calls let interrupts in again. In a guest whose reference is an HPET a wait whose word differs took 34.4 us and takes 0.07, and a round of two threads 161 us and takes 12.5. A guest with KVM's clock never showed this.
 * **A round of two threads on one processor costs 23% fewer cycles than before,** 6,552, and Linux's 4,983. A wait whose word differs costs less than Linux's. A yield is still 1.5 times Linux's.
 * **The run queues' lock is taken 3 times a round in place of 5.** Pairs that do nothing but wake each other still wait for it: of four pairs at once each pays 2.3 times what one alone pays at the least, and 3.4 times in the middle of the rounds; on Linux 1.1 times.
-* **A lock for each queue, 94-11's second task, is not due for the starts of programs.** It was not begun. It is what is left for loads that only wake.
+* **A lock for each queue, 94-11's second task, was not begun.** What waits for the lock in the start of a program are the ticks, which came at the same moment on all processors, and `later/idea-start` sets them apart. For loads that only wake, the task is what is left.
 
 ## The reference counter
 
@@ -125,9 +125,9 @@ Counted in a test kernel (`holds.py`, `holds.sh`), 4 processors, each pair on on
 
 A round of one pair holds the lock for some 3,840 cycles before and 3,090 after: fewer takes, each longer.
 
-* **For the starts of programs, no.** The scheduler as a whole is 3 to 7 of 100 samples of the kernel there, the waits a few milliseconds ([run-queues.md](run-queues.md)). Loop a counted 33 ms of waits for this lock in IDEA's start in a guest (#6918). This branch shortens both.
+* **For the starts of programs, not yet.** The waits there are more than the few milliseconds that [run-queues.md](run-queues.md) reckoned from the switches, since it left out the ticks. By loop a's figures (#6918, not measured again here), a tick's part in the scheduler takes 21.4 us on the LENOVO, two thirds of it waits for this lock, because all four processors took their tick at the same moment. That is some 0.12 s of processor time in a start of IDEA. With the ticks 125 us apart a tick took 35,000 to 39,000 cycles in a guest in place of 61,000 to 68,000. This branch has that change, and its own makes each switch take the lock once less.
 * **For loads that only wake each other, it is what is left.** Four pairs wait half their time.
-* **To decide it:** IDEA's start on the LENOVO with this branch. If the scheduler is still more than Linux's there, by waits, the task is due. Otherwise it waits for forks to leave the big lock, as before.
+* **To decide it:** the stacks of one start of IDEA on the LENOVO with this branch, which show the waits for this lock by their callers. If they are still some 50 ms or more, the task is due. If not, it waits for forks to leave the big lock, as before.
 
 ## Whether the clock runs back
 
