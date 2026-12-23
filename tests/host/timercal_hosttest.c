@@ -485,6 +485,16 @@ void timer_hr_pass(void)
     }
 }
 
+static int64_t slice_next;
+static unsigned slice_ends;
+
+/** Model the scheduler's step at a slice's end, which arms the next. */
+void sched_slice_rearm(void)
+{
+    slice_ends++;
+    timer_slice_at(slice_next);
+}
+
 /** Take the device entry and its unlocked handler as the IRQ router does. */
 static int take_hr_event(uint32_t vector)
 {
@@ -492,6 +502,8 @@ static int take_hr_event(uint32_t vector)
 
     if (vector == APIC_TIMER_VECTOR && (result & APIC_HR_EVENT) != 0) {
         apic_hr_interrupt(NULL);
+    } else if (vector == APIC_TIMER_VECTOR && result == APIC_HR_SLICE) {
+        apic_slice_interrupt();
     }
     return result;
 }
@@ -948,6 +960,47 @@ static void hr_hold_rows(void)
           "and its interrupt serves it");
 }
 
+/** The end of the running thread's slice (`timer_slice_at`), from a start
+ * again at 45 ticks: each replaces the last, an earlier one too, which the
+ * times `timer_wake_at` keeps do not; its interrupt runs the scheduler's
+ * step alone; and a tick or an event that comes with it takes it along. */
+static void hr_slice_rows(void)
+{
+    struct hr_state *c = &hr_cpu[0];
+
+    now_ns = EDGE(45);
+    apic_timer_start(TICK_NS, TICK_HZ);
+    now_ns = EDGE(45.1);
+    timer_slice_at(0);
+    CHECK(!c->oneshot && apic_periodic, "no slice's end leaves a periodic tick alone");
+    timer_slice_at((int64_t)EDGE(45.5));
+    CHECK(c->oneshot && c->want == 0 && apic_initial == APIC_COUNTS(EDGE(0.4)),
+          "a slice's end makes the timer one-shot and is counted to");
+    timer_slice_at((int64_t)EDGE(45.8));
+    CHECK(apic_initial == APIC_COUNTS(EDGE(0.7)), "a later one takes its place");
+    timer_slice_at(0);
+    CHECK(apic_initial == APIC_COUNTS(EDGE(0.9)), "none counts to the tick");
+
+    timer_slice_at((int64_t)EDGE(45.3));
+    timer_wake_at((int64_t)EDGE(45.6));
+    slice_ends = 0;
+    slice_next = (int64_t)EDGE(45.9);
+    now_ns = EDGE(45.3);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_SLICE && slice_ends == 1 &&
+              c->slice == (int64_t)EDGE(45.9) && c->want == (int64_t)EDGE(45.6) &&
+              apic_initial == APIC_COUNTS(EDGE(0.3)),
+          "its interrupt is the scheduler's alone, and counts to the time asked");
+    now_ns = EDGE(45.6);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_EVENT && slice_ends == 1 && c->want == 0 &&
+              apic_initial == APIC_COUNTS(EDGE(0.3)),
+          "whose interrupt counts to the next slice's end");
+    slice_next = 0;
+    now_ns = EDGE(46.01);
+    CHECK(take_hr_event(APIC_TIMER_VECTOR) == APIC_HR_TICK && slice_ends == 1 && c->slice == 0 &&
+              apic_initial == APIC_COUNTS(EDGE(0.99)),
+          "a tick that comes with a slice's end is the tick alone");
+}
+
 /** Timer interrupts whose handlers end past the next expiry, from a start
  * again at 50 ticks: the third in a row holds the device off for as long
  * as the three took, which neither the interrupt the device raised before
@@ -1402,6 +1455,7 @@ static void hr_rows(void)
     hr_tick_rows();
     hr_switch_rows();
     hr_hold_rows();
+    hr_slice_rows();
     hr_late_rows();
     hr_late_cap_rows();
     hr_model = 0;

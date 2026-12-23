@@ -178,11 +178,12 @@ void timer_service_ipi(void)
 static int64_t slice_event;
 static unsigned slice_arms;
 
-/** Record a requested event without programming a host timer. */
-void timer_wake_at(int64_t ns)
+/** Record the slice's end, or 0 for none, without programming a host
+ * timer. */
+void timer_slice_at(int64_t ns)
 {
     slice_event = ns;
-    slice_arms++;
+    slice_arms += ns != 0;
 }
 
 /** A local event timer is present in the idle prediction model. */
@@ -1533,11 +1534,11 @@ static void tick_slice(void)
 }
 
 /**
- * The slice event, Linux's hrtick, is armed at the moment the running
- * ordinary thread reaches its deadline while another competes
+ * The slice event, Linux's hrtick, is armed shortly after the moment the
+ * running ordinary thread reaches its deadline while another competes
  * (`fair_next_event_ns`, as hrtick_start_fair arms it only with more than
  * one thread queued, kernel/sched/fair.c:6875-6893), and not for a lone
- * thread; at that moment it charges the slice and asks for a switch, arming
+ * thread; past the deadline it charges the slice and asks for a switch, arming
  * nothing again, and the competitor runs. A real-time thread arms none,
  * even with an equal RR peer queued: RR's slice is the tick's.
  */
@@ -1552,20 +1553,23 @@ static void slice_events(void)
     }
     irq_flags = 0;
     slice_arms = 0;
+    slice_event = 1;
     sched_slice_rearm();
-    CHECK(!slice_arms && !procs[0].need_resched, "a lone ordinary thread arms no slice event");
+    CHECK(!slice_arms && slice_event == 0 && !procs[0].need_resched,
+          "a lone ordinary thread arms no slice event and takes back the last thread's");
     sched_make_ready(&procs[1]);
     procs[0].need_resched = 0;
     procs[0].work = 0;
     sched_slice_rearm();
+    slice_event -= SLICE_LATE_NS;
     CHECK(slice_arms == 1 && slice_event >= (int64_t)(clock_ns + sysctl_sched_base_slice) &&
               slice_event <= (int64_t)(clock_ns + sysctl_sched_base_slice + 1u),
-          "a competitor arms the event at the running thread's deadline, rounded up");
+          "a competitor arms the event 0.1 ms after the running thread's deadline, rounded up");
     clock_ns = (uint64_t)slice_event;
     armed = slice_arms;
     sched_slice_rearm();
     CHECK(procs[0].need_resched && (procs[0].work & WORK_RESCHED) && slice_arms == armed,
-          "the event's moment charges the slice and asks for a switch, arming nothing");
+          "the deadline's moment charges the slice and asks for a switch, arming nothing");
     schedule();
     CHECK(current_proc == &procs[1], "and the competitor runs");
 
