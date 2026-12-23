@@ -2451,11 +2451,12 @@ static int is_below(struct ext2_mount *em, uint32_t ino, uint32_t ancestor, int 
 
 /**
  * A new inode of mode `mode` in the directory `dir`, allocated, written
- * initialised and held once in a new node, into `*out`; the caller names
- * it. Its owner is the caller's effective uid, and its group the caller's
- * effective gid, or the directory's when the directory is setgid, which
- * then passes the bit on to a new directory, as Linux's `inode_init_owner`
- * does. Its link count is 2 for a directory and 1 otherwise.
+ * initialised and held once in a new node, whose lock the caller has, into
+ * `*out`; the caller names it. Its owner is the caller's effective uid, and
+ * its group the caller's effective gid, or the directory's when the
+ * directory is setgid, which then passes the bit on to a new directory, as
+ * Linux's `inode_init_owner` does. Its link count is 2 for a directory and 1
+ * otherwise.
  *
  * With `store` the inode is written whole over zeros; without, its slot is
  * written zeroed, for a caller that stores the inode once it has the rest,
@@ -2471,10 +2472,16 @@ static int is_below(struct ext2_mount *em, uint32_t ino, uint32_t ancestor, int 
  * waits for it and starts again, PLAN_TRIES times before it reads under
  * the lock, so that the holder waits on the disk only for a block evicted
  * again.
- * The caller locks the new inode at subclass 4, below the published nodes
- * the VFS holds, until it has a directory entry. The big lock is taken for
- * the whole of it (`inode_new`), since the allocator looks the number up in
- * the node table and publishes the node there.
+ * The new inode is locked before it is published, at subclass 4, below the
+ * published nodes the VFS holds, and the caller keeps the lock until the
+ * inode has a directory entry, as Linux's `insert_inode_locked` puts an inode
+ * in the hash I_NEW (fs/inode.c:1802). So the caller, an admitted writer,
+ * never waits for it: a sync that found the inode first could hold the lock
+ * and sleep at the gate of a remount that waits for the caller
+ * (`em_enter_node`).
+ * The big lock is taken for the whole of it (`inode_new`), since the
+ * allocator looks the number up in the node table and publishes the node
+ * there.
  * 0, -ENOSPC, -ENOMEM, or -errno; a failure frees the inode.
  */
 static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32_t mode, int store,
@@ -2490,6 +2497,9 @@ static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32
         klog(KLOG_WARN, "ext2", "node: no memory");
         return -ENOMEM;
     }
+    sleep_lock_subclass(4);
+    ext2_node_lock(n);
+    sleep_lock_subclass(0);
     ext2_block_fetch(em, (uint64_t)ext2_le32(em->gd + (parent_ino - 1) / em->ipg * 32 + 4) *
                              em->block_size);
     ext2_gd_fetch(em, (parent_ino - 1) / em->ipg);
@@ -2503,6 +2513,7 @@ static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32
         ext2_volume_fetch(em, missed);
     }
     if (rc != 0) {
+        ext2_node_unlock(n);
         if (n->ino != 0) {
             ext2_node_settle(em, n, rc);
         } else {
@@ -2532,6 +2543,7 @@ static int inode_make(struct ext2_mount *em, const struct ext2_node *dir, uint32
                                   WRITE_THROUGH | WRITE_KIND(READ_SLOT));
     if (rc != 0) {
         ext2_inode_bit_free(em, n->ino, is_dir);
+        ext2_node_unlock(n);
         ext2_node_settle(em, n, rc);
         return rc;
     }
@@ -2556,8 +2568,8 @@ static int inode_new(struct ext2_mount *em, const struct ext2_node *dir, uint32_
  * `inode_new` of mode `mode`, the type's bits among them, fitted first to
  * the default ACL of `dir`, whose lock the caller holds, or less the umask
  * where it has none (`ext2_acl_inherit`), with the ACLs the new inode takes
- * into `acls`, which the caller stores once it locks the inode
- * (`ext2_acl_init`). On a failure `acls` is empty.
+ * into `acls`, which the caller stores (`ext2_acl_init`). On a failure
+ * `acls` is empty.
  */
 static int inode_new_acl(struct ext2_mount *em, struct ext2_node *dir, uint32_t mode, int store,
                          struct ext2_node **out, struct posix_acl_new *acls)
@@ -2737,9 +2749,6 @@ int ext2_create(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mod
     if (rc != 0) {
         return rc;
     }
-    sleep_lock_subclass(4);
-    ext2_node_lock(n);
-    sleep_lock_subclass(0);
     rc = ext2_acl_init(mnt, n, &acls);
     if (rc == 0) {
         rc = dir_add(em, d, name, n, 1, DIR_BACK);
@@ -2790,9 +2799,6 @@ int ext2_tmpfile(struct vfs_mount *mnt, void *dir, uint32_t mode, int linkable, 
     if (rc != 0) {
         return rc;
     }
-    sleep_lock_subclass(4);
-    ext2_node_lock(n);
-    sleep_lock_subclass(0);
     ext2_node_nlink_set(n, 0);
     n->unlinked = 1;
     rc = ext2_inode_store(em, n);
@@ -2860,9 +2866,6 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (rc != 0) {
         return rc;
     }
-    sleep_lock_subclass(4);
-    ext2_node_lock(n);
-    sleep_lock_subclass(0);
     if (type == S_IFCHR_ || type == S_IFBLK_) {
         uint32_t major = (rdev >> 8) & 0xFFFu;
         uint32_t minor = (rdev & 0xFFu) | ((rdev >> 12) & 0xFFF00u);
@@ -3006,9 +3009,6 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
     if (rc != 0) {
         return rc;
     }
-    sleep_lock_subclass(4);
-    ext2_node_lock(n);
-    sleep_lock_subclass(0);
     rc = ext2_acl_init(mnt, n, &acls);
     if (rc == 0) {
         rc = ext2_map_alloc(em, n, 0, &b, &fresh);
@@ -3265,9 +3265,6 @@ int ext2_symlink(struct vfs_mount *mnt, void *dir, const char *name, const char 
     if (rc != 0) {
         return rc;
     }
-    sleep_lock_subclass(4);
-    ext2_node_lock(n);
-    sleep_lock_subclass(0);
     if (tlen < EXT2_FAST_LINK) {
         uint32_t i;
 
