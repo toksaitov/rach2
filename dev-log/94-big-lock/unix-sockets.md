@@ -1,6 +1,6 @@
 # Unix sockets: whose lock covers what
 
-The part of 94-7 of [plan.md](plan.md) that is `rach2/sys/ipc/unix.c` (#6913), written on 23 December 2026 and read beside Linux 6.18.67. The code is on `later/unix-sockets`, nine commits over 12771561b up to f417373b1, not installed. Where no file is named, a line of Linux is of `net/unix/af_unix.c` and a line of ours of `unix.c` at that commit.
+The part of 94-7 of [plan.md](plan.md) that is `rach2/sys/ipc/unix.c` (#6913), written on 23 December 2026 and read beside Linux 6.18.67. The code is on `later/unix-sockets`, d96456a39: nine commits over 12771561b up to f417373b1, then joined with the seventh system, `later/seventh` 39723e030. It is not installed. Where no file is named, a line of Linux is of `net/unix/af_unix.c` and a line of ours of `unix.c` at that commit.
 
 * **Little of the big lock was left here.** A client's connection, with a descriptor sent over it, took the lock four times, for 0.9 us in all. It takes it three times now and for as long, since the walk of the path is most of it. What is left goes with branches that are already written.
 * **The same fault stood in its place, smaller:** one lock over one list of all sockets of the machine, which every new socket, bind, connect and received datagram walked. Beside 1000 idle sockets a datagram and its receive take 0.53 us in place of 6.6, and a connection by name 1.8 in place of 13.9.
@@ -9,7 +9,7 @@ The part of 94-7 of [plan.md](plan.md) that is `rach2/sys/ipc/unix.c` (#6913), w
 
 ## The count
 
-Holds of the big lock for one call and the time held, by [unixcount.c](unix-sockets/unixcount.c), 1000 calls of each, before at 12771561b and after at 9141a44c0. The two commits after that change the search for circles and the manual.
+Holds of the big lock for one call and the time held, by [unixcount.c](unix-sockets/unixcount.c), 1000 calls of each, before at 12771561b and after at 9141a44c0. The task's later commits change no row.
 
 | Call | Before | After | What takes it still |
 |---|---:|---:|---|
@@ -29,6 +29,8 @@ Holds of the big lock for one call and the time held, by [unixcount.c](unix-sock
 | a receive that a signal ends | 1, 250 ns | 1, 240 ns | the question whether a signal waits |
 
 A pipe, an eventfd or another Unix socket travelled without the big lock before.
+
+The seventh system takes more away. At d96456a39 a `bind` to a path takes the lock twice, for 894 ns, and the `close` of a socket bound to one not at all. The other rows keep their number of holds.
 
 ## What each lock guards
 
@@ -95,6 +97,7 @@ The last but one was a fault of this branch and never of master. The one above i
 
 * The lock checker's kernel ran the races at 0a70dfc2f, and the count and [the full receivers](unix-sockets/unixfull.c) at 8046383c9: no report.
 * The i686 kernel ran the three once at 0a70dfc2f. The races come out the same, and each call takes the big lock as often as on x86-64.
+* Joined with the seventh system, at d96456a39, the races came out right once more on x86-64, on i686 and in the lock checker's kernel, which ran the count too and had no report.
 * **No suite was run, by the task's rules.** The host test of `unix.c` follows the change and compiles, and was not run either.
 
 ## The times
@@ -123,7 +126,6 @@ Nanoseconds, before at 12771561b and after at 9141a44c0, one run of each within 
 |---|---|---|
 | the inode number of a new socket, and the count of a TCP socket in flight | `unix_alloc`, 701; `flight_hold`, 824 | `later/sockets`, ee664f7c0: both have locks of their own there |
 | the walk of a path | `lookup`, 1826; `bind_name`, 1990 | `later/one-walk`, 19f17a950 |
-| the release of the file of a bound socket | ext2's put, or the question whether the mount is detached; which of the two was not traced | `later/one-walk`, 5d841ab72 and 8ba7cdb61 |
 | credentials outside the first namespaces | `cred_seen`, 785; `get_cred`, 2858 | `later/held-counts`, 9c1f8bf21 |
 | a pidfd for the peer | 2645 to 2658 | `later/file-ops`, f1be2759d |
 | the question whether a signal waits | `unix_signal_pending`, 1459 | 94-9.1 |
@@ -134,6 +136,5 @@ Nanoseconds, before at 12771561b and after at 9141a44c0, one run of each within 
 The code is whole as it stands, and a second loop has not read it. When the branches are joined:
 
 1. With `later/sockets` and `later/one-walk`, the pairs of `bkl_enter` and `bkl_exit` around the first two rows go. Git reports no conflict there, so they have to be looked for.
-2. With `later/one-walk`, `fd_ends_unlocked` can take the place of the test in `fd_release_backing` (`syscall_fs.c`), which says the same.
-3. With `later/process-list`, 12 lines of `unix.c` on credentials conflict.
-4. Row 10 of the order of locks in `proc/Readme.md` conflicts with all five, since each changes a part of one line.
+2. With `later/process-list`, `broken_pipe` conflicts. Take the `cred->ruid` of that branch and leave its `bkl_enter` out: the `bkl_exit` that ended it is gone here, so the big lock would stay taken.
+3. Row 10 of the order of locks in `proc/Readme.md` conflicts with `later/sockets`, `later/held-counts`, `later/file-ops` and `later/process-list`, as it does for the seventh system without this branch, since each changes a part of that one line.
