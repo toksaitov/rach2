@@ -112,6 +112,7 @@ static const struct vfs_ops nsfs_ops = {
     0, /* truncate */
     0, /* fsync */
     0, /* readdir */
+    0, /* iterate */
     0, /* create */
     0, /* unlink */
     0, /* mkdir */

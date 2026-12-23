@@ -3681,6 +3681,7 @@ static const struct vfs_ops vfat_ops = {
     fat_truncate,
     fat_fsync,
     fat_readdir,
+    0, /* iterate */
     fat_create,
     fat_unlink,
     fat_mkdir,

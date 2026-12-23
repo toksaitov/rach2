@@ -1379,6 +1379,7 @@ static const struct vfs_ops krffs_volume_ops = {
     kv_truncate,
     kv_fsync,
     kv_readdir,
+    0, /* iterate */
     kv_create,
     kv_unlink,
     kv_mkdir,
