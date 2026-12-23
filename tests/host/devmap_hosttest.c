@@ -668,6 +668,12 @@ void mm_put(struct mm *mm)
 }
 
 /** Nothing, as `mm_get`. */
+void mm_put_async(struct mm *mm)
+{
+    (void)mm;
+}
+
+/** Nothing, as `mm_get`. */
 void mm_hold(struct mm *mm)
 {
     (void)mm;
