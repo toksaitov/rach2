@@ -1,6 +1,7 @@
-# check.sh: the overlay's own check (ovcheck.c, a copy of tests/system/containers/overlay/check.c)
-# on tmpfs and ext2 layers with the kernels of the trees ovl and base
-cd /tmp/6921
+# check.sh: the overlay's own check, tests/system/containers/overlay/check.c of the tree ovl, on
+# tmpfs and ext2 layers with that tree's kernels
+cd /tmp/6921 && C=ovl/tests/system/containers/overlay/check.c || exit 1
+./prog.sh x86_64 ovcheck64 $C && ./prog.sh i686 ovcheck32 $C || exit 1
 for a in x86_64 i686; do
     [ $a = x86_64 ] && K=ovl/build/x86_64/rach2/kernel P=ovcheck64 || { K=ovl/build/rach2/kernel P=ovcheck32; }
     ./og.sh c-tmpfs-$a $K $P 60 $a none
