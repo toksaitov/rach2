@@ -73,14 +73,14 @@ void paging_user_count(struct mm *mm, uintptr_t start, uintptr_t end, unsigned l
     *present = *dirty = *anon = 0;
 }
 
-/** The frames of the page tables, which this model has none of. */
-void paging_user_frames(page_dir_t *dir, uintptr_t start, uintptr_t end,
-                        struct paging_frame_counts *counts)
+/** 0: this model has no page tables, and so no page of a region's own. */
+int paging_user_private(page_dir_t *dir, uintptr_t start, uintptr_t end, int file)
 {
     (void)dir;
     (void)start;
     (void)end;
-    k_memset(counts, 0, sizeof(*counts));
+    (void)file;
+    return 0;
 }
 
 /** The kernel's allocator, from the C library, zeroed. */

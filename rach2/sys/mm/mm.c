@@ -698,18 +698,18 @@ void mm_rss_snapshot(struct mm *mm, unsigned long pages[MM_RSS_KINDS])
 
 void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end)
 {
-    struct paging_frame_counts counts;
     uintptr_t lo = start >= PAGE_SIZE ? start - PAGE_SIZE : 0;
     uintptr_t hi = end <= ~(uintptr_t)0 - PAGE_SIZE ? end + PAGE_SIZE : end;
     vma_t *r;
 
     for (r = vm_lower(&mm->vm, lo); r && r->start < hi; r = vm_next(r)) {
-        if (r->anon || r->type == VM_SHARED || (r->prot & VM_PROT_IO)) {
+        if (r->anon || r->vacant || r->type == VM_SHARED || (r->prot & VM_PROT_IO)) {
             continue;
         }
-        paging_user_frames(mm->dir, r->start, r->end, &counts);
-        if ((r->file ? counts.anon : counts.frames) + counts.swapped > 0) {
+        if (paging_user_private(mm->dir, r->start, r->end, r->file != NULL)) {
             vm_anon_prepare(&mm->vm, r);
+        } else if (!(r->prot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) && mmap_held(mm, 1)) {
+            r->vacant = 1;
         }
     }
 }
