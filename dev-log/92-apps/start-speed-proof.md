@@ -178,7 +178,7 @@ A load for inotify, written after the proof, found on this head a fault older th
 | `renames-beside` | 10,489 and 10,593 |
 | `update` | 1490 and 1490 |
 
-The cuts ended at 12:08 (UTC+6), 243,869 in all, and no part of the proof has failed on this head. What it leaves out: the seeds 101, 202 and 303, and the LENOVO, where the long memory case has to run again, since this kernel keeps a path and summaries for each directory in memory.
+The cuts ended at 12:08 (UTC+6), 243,869 in all, and no part of the proof has failed on this head. What stays uncovered is at the end of this record.
 
 **The late close.** `closeheldmusl` has three threads make one kind of call while a fourth writes a file, closes it and executes it; `ETXTBSY` says that the file was open after its `close`. Files so found, x86-64, of 2,000 closes, or of some 22,000 beside `close_range`:
 
@@ -192,3 +192,31 @@ The cuts ended at 12:08 (UTC+6), 243,869 in all, and no part of the proof has fa
 | `close_range` | 120 | 177 | 54 | 0 |
 
 **`EBUSY` from a walk beside an `umount`.** On 95ec8b117 `unmount_mount` marks its mount as going and then waits for the calls inside it, and a walk under the big lock that comes to the mount meanwhile is answered `EBUSY`, where Linux finds the mount or what is under it. `tmpwalkmusl` meets it on the i686 kernel of 95ec8b117 in 3 runs of 3 within 25 s, and on none of the x86-64 runs. Loop a's 7f5375899, which this head has, lets the walk enter a mount whose unmount is not decided, for the first second of the wait; here the load passes 3 runs of 3 on each kernel.
+
+## The head of the third installation
+
+ae3562d5b, the head of `later/third-final`, is the join with `SO_PEERPIDFD`, by which polkit's password helper learns who asks. Its kernel differs from the join's in the Unix sockets, their options and the pidfds alone, so the join's proof of the file systems stands for it, and what runs here is what the change touches.
+
+| Kernel of ae3562d5b | SHA-256 |
+|---|---|
+| x86-64 | `a7daa46ab9a121efafe0e5fec789b57bc2bfbd712a0caedecdbaabc2dae8c0b8` |
+| i686 | `e5b705c3eb860c18e432f8d0d9ccb43cc5940a217a4d72a5cfd236de3c22dcea` |
+| x86-64, lock checker | `7aaedd8faa452b2cdaea23f57a004b75fb6a5cabc05714d6d737c993e62f523a` |
+| i686, lock checker | `1e33de70d53aa329905be73654a6eef76bae8ec188df07f8f9a0c3f28fc31c1c` |
+
+| Part | Ended | Result |
+|---|---|---|
+| Named cases of the file systems, plain | 12:49 | 35 of 35 on each architecture |
+| `pidfdmusl` whole, `unixmusl`, `epollmusl`, `splicesockmusl` and `closeheldmusl`, by hand on the four kernels | 12:55 | all pass; the lock checker reports nothing |
+| The same five in the test runner, and `machine.ssh.logins`, plain | 12:59 | 6 of 6 on each architecture |
+| `guest.ia32.mixprobe`, which passes descriptors between i386 and x86-64 programs | 12:59 | passes |
+| `xfce` of the installed remote desktop on this kernel, with the system disk of 21 December: login, keyboard layouts, clipboard and files both ways, sound, a dropped connection | 13:01 | passes |
+
+**What it writes to ext2.** A reading of the whole difference in `rach2/sys/fs` and `syscall_fs.c` from 26a331fd5, the head before the join, finds no write added, left out or put in another order. Two writes may come at another moment: the blocks of a removed file are freed at its last `close`, no longer at the end of another thread's call, and a volume unmounted with `MNT_DETACH` below a walk is written out within a second of the walk's end, no longer at the next change of the mounts.
+
+## What stays uncovered
+
+* **Power cuts with other seeds.** The owner stopped the seeds 101, 202 and 303 at 12:49; the pass with seed 6315 is the proof. Of seed 101 these had passed on 08c12a851: `ops-deep`, `ops`, `ops-pressure` and `ops-root` on both architectures and `ops-moves` on x86-64, 130,000 cuts. Its `ops-moves` on i686 and its `saves` were stopped, its other cases and all of 202 and 303 never ran.
+* **Long memory pressure on the LENOVO.** This kernel keeps a path for each directory and a summary for each of its blocks in memory. They have passed 20 minutes with memory full in QEMU, on both architectures, and nothing longer; the third installation does not run the long case.
+* **`EBUSY` after the first second.** A walk that comes to a mount whose unmount has waited longer than a second may still be answered `EBUSY`. `tmpwalkmusl` met none in twelve runs.
+* **The last head under the loads.** `namesmusl`, `inotifyloadmusl`, `tmpwalkmusl` and the power cuts ran on the join and not again on ae3562d5b, whose file systems are the same.
