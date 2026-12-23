@@ -96,7 +96,7 @@ static uint32_t next_inum = NS_FIRST_DYNAMIC;
 
 /* The ids of the mount namespaces that exist, the first's 0, and the list
  * of those but the first. */
-static struct idset mnt_ids = {1u, NULL, 0, 1};
+static struct idset mnt_ids = {1u, NULL, 1};
 static struct mntns *mnt_list;
 
 /* The live user namespaces but the first, which `userns_charged` counts,

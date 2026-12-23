@@ -224,8 +224,30 @@ void arch_run_on_stack(uintptr_t sp, void (*fn)(void))
     }
 }
 
+/* The most words a loop of plain moves copies or stores, forward as `rep movs`
+ * and `rep stos` do, in less time than those take to start. */
+#define LOOP_WORDS 12u
+
 void arch_copy_words(void *dst, const void *src, size_t words)
 {
+    unsigned long word;
+
+    if (words != 0 && words <= LOOP_WORDS) {
+#if defined(__x86_64__)
+        __asm__ __volatile__("1: movq (%1), %3; movq %3, (%0); addq $8, %1; addq $8, %0;"
+                             "decq %2; jnz 1b"
+                             : "+r"(dst), "+r"(src), "+r"(words), "=&r"(word)
+                             :
+                             : "memory", "cc");
+#else
+        __asm__ __volatile__("1: movl (%1), %3; movl %3, (%0); addl $4, %1; addl $4, %0;"
+                             "decl %2; jnz 1b"
+                             : "+r"(dst), "+r"(src), "+r"(words), "=&r"(word)
+                             :
+                             : "memory", "cc");
+#endif
+        return;
+    }
 #if defined(__x86_64__)
     __asm__ __volatile__("cld; rep movsq" : "+S"(src), "+D"(dst), "+c"(words) : : "memory", "cc");
 #else
@@ -253,6 +275,20 @@ void arch_copy_words_down(void *dst, const void *src, size_t words)
 
 void arch_fill_words(void *dst, unsigned long fill, size_t words)
 {
+    if (words != 0 && words <= LOOP_WORDS) {
+#if defined(__x86_64__)
+        __asm__ __volatile__("1: movq %2, (%0); addq $8, %0; decq %1; jnz 1b"
+                             : "+r"(dst), "+r"(words)
+                             : "r"(fill)
+                             : "memory", "cc");
+#else
+        __asm__ __volatile__("1: movl %2, (%0); addl $4, %0; decl %1; jnz 1b"
+                             : "+r"(dst), "+r"(words)
+                             : "r"(fill)
+                             : "memory", "cc");
+#endif
+        return;
+    }
 #if defined(__x86_64__)
     __asm__ __volatile__("cld; rep stosq" : "+D"(dst), "+c"(words) : "a"(fill) : "memory", "cc");
 #else

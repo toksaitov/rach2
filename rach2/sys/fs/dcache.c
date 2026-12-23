@@ -99,6 +99,8 @@ static struct place *places;
 
 static uint32_t entries;
 static uint32_t negatives;
+/* The hits of the threads of one processor, which alone add to it, with no
+ * lock: a thread leaves its processor only where it sleeps. */
 struct hit_count {
     volatile uint32_t value;
 } __attribute__((aligned(64)));
@@ -782,11 +784,15 @@ int dcache_lookup_cached(struct vfs_mount *mnt, void *dir, const char *name, voi
 }
 
 /** Note in `s` the chain of the hash `h`, as `dcache_seen` says. */
-static int seen_add(struct walk_seen *s, uint32_t h)
+static __inline__ int seen_add(struct walk_seen *s, uint32_t h)
 {
     struct walk_seen_name *at = &s->names[s->n];
 
+    if (s->ask != WALK_ASK_PATH) {
+        return 1;
+    }
     if (s->n == WALK_SEEN_NAMES) {
+        s->full = 1;
         return 0;
     }
     at->chain = h & chain_mask;
@@ -828,7 +834,7 @@ int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
     key.len = len;
     key.hash = k_bytes_hash((uintptr_t)dir, name, len);
     rc = seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EBUSY;
-    if (rc != 0) {
+    if (rc != 0 && rc != -ENOENT) {
         s->n = n;
     }
     return rc;
@@ -849,14 +855,9 @@ int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void *
 
 void dcache_count_hits(uint32_t n)
 {
-    uint32_t flags;
-
-    if (n == 0) {
-        return;
+    if (n != 0) {
+        hits[arch_cpu_id()].value += n;
     }
-    flags = kirq_save();
-    hits[arch_cpu_id()].value += n;
-    kirq_restore(flags);
 }
 
 /** The count of the chain of `name` in `dir`, or in the root of `mnt` for

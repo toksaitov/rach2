@@ -12,25 +12,25 @@
  * The open that the name cache finishes begins what its walk has read
  * (`walk_seen_begin`) and captures the record of the entry it found after
  * (`vfs_name_capture_at`); an unlink or a rename brackets its change
- * (`vfs_name_change_begin`, `vfs_name_change_end`). Rows check that a
- * capture with no change since the count succeeds and holds the parent and
- * its mount; that one while a change is under way, or after one began and
- * ended since the count, is refused with -EAGAIN, nothing kept and every
- * hold given back, so the open goes to the full walk, as Linux's walk under
- * RCU retries when `rename_lock` moved (fs/namei.c:2071, 2501); that the
- * count says a change is under way until it ends; that the capture of the
- * walk under the big lock (`vfs_name_capture`) is not refused; that a change
- * with a count of its own refuses only the walk that has read that count; and
- * that a type without `hold` and `put` gets no record. Others keep a record
- * in each of more directories than the kernel has lists, and check that a
- * rename, a replacement, an exchange, an unlink and a moved node change the
- * records of their own entries and no other; that an exchange keeps the two
- * entries apart when their directories share a list; and that every record of
- * an entry open many times moves, with one hold for each on its new directory
- * and none left on the old. The parents' holds and the mount's references are
- * counted by models of the VFS's calls. Every change of names stands for
- * another thread's (`walkseq_host_other`), since fs/walkseq.c hides a thread's
- * own changes from its own walks. The test returns the number of failed checks.
+ * (`vfs_name_change_begin`, `vfs_name_change_end`). Rows check that a capture
+ * with no change since the count succeeds and holds the parent and its mount;
+ * that one while a change is under way, or after one began and ended since the
+ * count, is refused with -EAGAIN, nothing kept and every hold given back, so
+ * the open's walk goes again, as Linux's walk under RCU retries when
+ * `rename_lock` moved (fs/namei.c:2071, 2501); that the count says a change is
+ * under way until it ends; that the capture of the walk under the big lock
+ * (`vfs_name_capture`) is not refused; that a change with a count of its own
+ * refuses only the walk that has read that count; and that a type without
+ * `hold` and `put` gets no record. Others keep a record in each of more
+ * directories than the kernel has lists, and check that a rename, a
+ * replacement, an exchange, an unlink and a moved node change the records of
+ * their own entries and no other; that an exchange keeps the two entries apart
+ * when their directories share a list; and that every record of an entry open
+ * many times moves, with one hold for each on its new directory and none left
+ * on the old. The parents' holds and the mount's references are counted by
+ * models of the VFS's calls. Every change of names stands for another thread's
+ * (`walkseq_host_other`), since fs/walkseq.c hides a thread's own changes from
+ * its own walks. The test returns the number of failed checks.
  */
 #include "fs/name.h"
 #include "fs/vfs.h"
