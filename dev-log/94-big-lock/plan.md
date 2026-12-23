@@ -254,7 +254,7 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 1. Sockets and their life. 2. TCP. 3. UDP, raw and packet sockets. 4. Routes, neighbours, addresses and devices. 5. IPv6. 6. Netlink. 7. Filters, connection tracking, translation and the bridge. 8. The cards and the wireless stack.
 
-Unix sockets, which stand beside these, are done, 0a70dfc2f on `later/unix-sockets`, on master 12771561b and not installed; [unix-sockets.md](unix-sockets.md) has the figures. Their big lock was one list of all sockets under one lock: a datagram beside 1000 idle sockets takes 0.53 us in place of 6.6. The inode number, the walk of a path and the release of a bound socket's file still take the big lock and go with `later/sockets` and `later/one-walk`.
+Unix sockets, which stand beside these, are done, f417373b1 on `later/unix-sockets`, on master 12771561b and not installed; [unix-sockets.md](unix-sockets.md) has the figures. Their big lock was one list of all sockets under one lock: a datagram beside 1000 idle sockets takes 0.53 us in place of 6.6. The inode number, the walk of a path and the release of a bound socket's file still take the big lock and go with `later/sockets` and `later/one-walk`.
 
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 

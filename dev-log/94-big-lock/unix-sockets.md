@@ -1,6 +1,6 @@
 # Unix sockets: whose lock covers what
 
-The part of 94-7 of [plan.md](plan.md) that is `rach2/sys/ipc/unix.c` (#6913), written on 23 December 2026 and read beside Linux 6.18.67. The code is on `later/unix-sockets`, eight commits over 12771561b, the last 0a70dfc2f, not installed. Where no file is named, a line of Linux is of `net/unix/af_unix.c` and a line of ours of `unix.c` at that commit.
+The part of 94-7 of [plan.md](plan.md) that is `rach2/sys/ipc/unix.c` (#6913), written on 23 December 2026 and read beside Linux 6.18.67. The code is on `later/unix-sockets`, nine commits over 12771561b up to f417373b1, not installed. Where no file is named, a line of Linux is of `net/unix/af_unix.c` and a line of ours of `unix.c` at that commit.
 
 * **Little of the big lock was left here.** A client's connection, with a descriptor sent over it, took the lock four times, for 0.9 us in all. It takes it three times now and for as long, since the walk of the path is most of it. What is left goes with branches that are already written.
 * **The same fault stood in its place, smaller:** one lock over one list of all sockets of the machine, which every new socket, bind, connect and received datagram walked. Beside 1000 idle sockets a datagram and its receive take 0.53 us in place of 6.6, and a connection by name 1.8 in place of 13.9.
@@ -9,7 +9,7 @@ The part of 94-7 of [plan.md](plan.md) that is `rach2/sys/ipc/unix.c` (#6913), w
 
 ## The count
 
-Holds of the big lock for one call and the time held, by [unixcount.c](unix-sockets/unixcount.c), 1000 calls of each, before at 12771561b and after at 9141a44c0. The one commit after that changes the search for circles alone.
+Holds of the big lock for one call and the time held, by [unixcount.c](unix-sockets/unixcount.c), 1000 calls of each, before at 12771561b and after at 9141a44c0. The two commits after that change the search for circles and the manual.
 
 | Call | Before | After | What takes it still |
 |---|---:|---:|---|
@@ -93,8 +93,9 @@ Each was forced once, by [unixrace.c](unix-sockets/unixrace.c) on a kernel in wh
 
 The last but one was a fault of this branch and never of master. The one above it is master's way of closing, forced on this branch.
 
-* The lock checker's kernel ran the races at the last commit, and the count and [the full receivers](unix-sockets/unixfull.c) at 8046383c9: no report.
-* **The i686 kernel is linked and has not run.** The host test of `unix.c` follows the change and compiles; it was not run, and neither was any suite.
+* The lock checker's kernel ran the races at 0a70dfc2f, and the count and [the full receivers](unix-sockets/unixfull.c) at 8046383c9: no report.
+* The i686 kernel ran the three once at 0a70dfc2f. The races come out the same, and each call takes the big lock as often as on x86-64.
+* **No suite was run, by the task's rules.** The host test of `unix.c` follows the change and compiles, and was not run either.
 
 ## The times
 
