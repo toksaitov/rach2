@@ -846,11 +846,14 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 
 /**
  * A wake counts one for each kind of change it names, as wait_queue.c
- * does, and one in `parked_wakes` when it is of the queue the parked sibling
- * sleeps on, whatever its kinds, since it makes that sibling runnable.
+ * does, calls the function of each record on the queue, and counts one in
+ * `parked_wakes` when it is of the queue the parked sibling sleeps on,
+ * whatever its kinds, since it makes that sibling runnable.
  */
 void wq_wake(wait_queue_t *wq, uint32_t kinds)
 {
+    struct wq_waiter *w;
+    uint64_t cpus = 0;
     int k;
 
     for (k = 0; k < WQ_KINDS; k++) {
@@ -858,9 +861,43 @@ void wq_wake(wait_queue_t *wq, uint32_t kinds)
             wq->wakes[k]++;
         }
     }
+    for (w = wq->head; w; w = w->next) {
+        (void)w->func(w, kinds, 0, &cpus);
+    }
     if (wq == parked_on) {
         parked_wakes++;
     }
+}
+
+/** A wake from a record's function, which the model makes as any other. */
+void wq_wake_nested(wait_queue_t *wq, uint32_t kinds, unsigned int nest, uint64_t *cpus)
+{
+    (void)nest;
+    (void)cpus;
+    wq_wake(wq, kinds);
+}
+
+/** Put the record `w`, which has a function, on `wq`. */
+void wq_entry_add(wait_queue_t *wq, struct wq_waiter *w)
+{
+    w->wq = wq;
+    w->next = wq->head;
+    wq->head = w;
+}
+
+/** Take the record `w` off its queue, if it is on one. */
+void wq_entry_remove(struct wq_waiter *w)
+{
+    struct wq_waiter **link;
+
+    if (!w->wq) {
+        return;
+    }
+    for (link = &w->wq->head; *link != w; link = &(*link)->next) {
+    }
+    *link = w->next;
+    w->next = NULL;
+    w->wq = NULL;
 }
 
 /** A handoff of a mutex to the parked sibling, which runs as the row's own

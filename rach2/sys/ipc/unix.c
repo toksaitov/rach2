@@ -226,6 +226,16 @@ struct unix_sock {
     uint64_t rcvtimeo; /* ticks, 0 for none, UNIX_TIMEO_NOW for no wait */
     uint64_t sndtimeo;
     wait_queue_t wq;
+    /* A datagram socket's alone: the senders asleep until its queue has
+     * room, and the `full` of each socket connected to it that a poll left
+     * waiting for that. */
+    wait_queue_t room;
+    /* The socket's record on its peer's `room`, there from the first poll
+     * that finds the peer's queue full until the peer is left, under
+     * state_lock; and whether the next room is to wake the pollers of `wq`,
+     * which a poll sets and the wake clears (`full_join`). */
+    struct wq_waiter full;
+    volatile int full_due;
 };
 
 /* What a send has besides its bytes: descriptors and credentials. */
@@ -252,6 +262,7 @@ static int32_t unix_write(fd_entry_t *e, const char __user *buf, uint32_t count)
 static short unix_poll(fd_entry_t *e, short events, struct wait_queue **wq);
 static int32_t unix_ioctl(fd_entry_t *e, uint32_t request, uintptr_t arg);
 static void unix_close(fd_entry_t *e);
+static int full_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus);
 
 static const struct file_ops unix_ops = {unix_read,  unix_write, unix_poll, unix_ioctl,
                                          unix_close, NULL,       NULL,      FILE_OPS_UNLOCKED};
@@ -518,6 +529,8 @@ static struct unix_sock *unix_alloc(int type)
     s->sndbuf = UNIX_BUF;
     s->rcvbuf = UNIX_BUF;
     wait_queue_init(&s->wq);
+    wait_queue_init(&s->room);
+    s->full.func = full_wake;
     spin_lock_init(&s->state_lock, "unix_state");
     spin_lock_init(&s->queue_lock, "unix_queue");
     mutex_init(&s->bindlock, "unix_bind");
@@ -844,35 +857,65 @@ static void enqueue(struct unix_sock *s, struct unix_msg *m)
 }
 
 /**
- * Wake whoever waits for room in `s`'s queue: a sender to it waits on its
- * queue, where the room changes none of `s`'s own events, and a socket
- * connected to it polls on its own, where it is room to write. Streams
- * and sequenced packets have one reciprocal peer, pinned by state_lock;
- * only datagrams need the table walk for every socket connected to them.
+ * Wake whoever waits for room in `s`'s queue. For a datagram socket those
+ * are on `room`: the senders, and the sockets connected to it whose poll
+ * found the queue full, as Linux's __unix_dgram_recvmsg wakes `peer_wait`
+ * (af_unix.c:2644-2647 in 6.18). A stream or sequenced-packet socket has one
+ * peer, which state_lock pins: its senders sleep on `s`'s own queue, where
+ * the room changes none of `s`'s own events, and its pollers on its own,
+ * where it is room to write.
  */
 static void wake_writers(struct unix_sock *s)
 {
-    struct unix_sock *o;
     uint32_t flags;
 
-    wq_wake(&s->wq, 0);
-    if (s->type != SOCK_DGRAM) {
-        flags = spin_lock_irqsave(&s->state_lock);
-        if (s->peer) {
-            wq_wake(&s->peer->wq, WQ_ROOM);
-        }
-        spin_unlock_irqrestore(&s->state_lock, flags);
+    if (s->type == SOCK_DGRAM) {
+        wq_wake(&s->room, WQ_ROOM);
         return;
     }
-    flags = spin_lock_irqsave(&table_lock);
-    for (o = socks; o; o = o->next) {
-        spin_lock(&o->state_lock);
-        if (o->peer == s) {
-            wq_wake(&o->wq, WQ_ROOM);
-        }
-        spin_unlock(&o->state_lock);
+    wq_wake(&s->wq, 0);
+    flags = spin_lock_irqsave(&s->state_lock);
+    if (s->peer) {
+        wq_wake(&s->peer->wq, WQ_ROOM);
     }
-    spin_unlock_irqrestore(&table_lock, flags);
+    spin_unlock_irqrestore(&s->state_lock, flags);
+}
+
+/** The wake of a socket's `full`, under the lock of its peer's `room`: the
+ * pollers of the socket are woken once for each poll that asked, as Linux's
+ * unix_dgram_peer_wake_relay takes its record off after one
+ * (af_unix.c:499-517 in 6.18). */
+static int full_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
+{
+    struct unix_sock *s = (struct unix_sock *)((char *)w - (char *)&((struct unix_sock *)0)->full);
+
+    if (s->full_due) {
+        s->full_due = 0;
+        wq_wake_nested(&s->wq, kinds, nest + 1u, cpus);
+    }
+    return 0;
+}
+
+/** Have the next room in the queue of `p`, the peer of the datagram socket
+ * `s`, wake the pollers of `s`. The caller holds `s`'s state lock and looks
+ * at that queue again after this, under its lock, whose take is a full
+ * barrier: either the look sees the room, or the receive that makes it finds
+ * the record and `full_due`. */
+static void full_join(struct unix_sock *s, struct unix_sock *p)
+{
+    s->full_due = 1;
+    if (!s->full.wq) {
+        wq_entry_add(&p->room, &s->full);
+    }
+}
+
+/** Take `s`'s record off the `room` of the peer it is leaving, whose
+ * reference is put after; the caller holds `s`'s state lock. */
+static void full_leave(struct unix_sock *s)
+{
+    if (s->full.wq) {
+        wq_entry_remove(&s->full);
+    }
 }
 
 /** Take the head message off `s`'s queue, with whatever of it was not
@@ -991,6 +1034,7 @@ static void unix_release(struct unix_sock *s, int embryo)
     s->shut = SHUT_BOTH;
     peer = s->peer;
     s->peer = NULL;
+    full_leave(s);
     bound_fs = s->bound_fs;
     ref = s->fs_ref;
     s->bound_fs = 0;
@@ -1635,27 +1679,59 @@ static int listener_has_room(void *arg)
     return ready;
 }
 
+/** The live datagram socket bound to `to`, with a reference the caller
+ * puts, or NULL with `lookup`'s reason in `*err`, or -EPROTOTYPE for a path
+ * bound by a socket of another type. */
+static struct unix_sock *dgram_target(const struct unix_name *to, int32_t *err)
+{
+    struct unix_sock *t = lookup(to, SOCK_DGRAM, err);
+
+    if (t && t->type != SOCK_DGRAM) {
+        unix_put(t);
+        *err = -EPROTOTYPE;
+        return NULL;
+    }
+    return t;
+}
+
 /**
- * Make `target` the peer of the datagram socket `s`, which takes the
- * reference the caller had, or with NULL leave `s` with none.
+ * Make `target` the peer of the datagram socket `s`, or with NULL leave `s`
+ * with none, and take the reference the caller had: 0, or with `s` as it was
+ * -EPERM for a target connected to another socket, as Linux's unix_may_send
+ * has it, or -ECONNREFUSED for one that has closed.
  *
  * A socket that leaves its peer for another, or for none, drops the
  * messages it has queued, whoever sent them, as Linux's
  * unix_dgram_disconnected does; the receive lock keeps a receive's message
  * until its copy ends. The peer it leaves then gets ECONNRESET when it was
- * connected back, its end of a pair whose messages were lost.
+ * connected back, its end of a pair whose messages were lost. A poller of
+ * `s` that waits for room in the old peer's queue is woken, since the new
+ * one's may have it (af_unix.c:1606 in 6.18).
  */
-static void dgram_repeer(struct unix_sock *s, struct unix_sock *target)
+static int32_t dgram_repeer(struct unix_sock *s, struct unix_sock *target)
 {
     struct unix_sock *old;
     struct unix_msg *head = NULL, *m;
     uint32_t flags;
+    int32_t rc = 0;
 
     recv_lock(s);
     flags = state_pair(s, target);
+    if (target && target->closed) {
+        rc = -ECONNREFUSED;
+    } else if (target && target->peer && target->peer != s) {
+        rc = -EPERM;
+    }
+    if (rc) {
+        state_unpair(s, target, flags);
+        recv_unlock(s);
+        unix_put(target);
+        return rc;
+    }
     old = s->peer;
     s->peer = target;
     if (old && old != target) {
+        full_leave(s);
         spin_lock(&s->queue_lock);
         head = s->rq_head;
         s->rq_head = NULL;
@@ -1673,6 +1749,7 @@ static void dgram_repeer(struct unix_sock *s, struct unix_sock *target)
         spin_unlock_irqrestore(&old->state_lock, flags);
         wq_wake_all(&old->wq);
         unix_put(old);
+        wq_wake(&s->wq, WQ_ROOM);
     }
     while (head) {
         m = head;
@@ -1680,28 +1757,25 @@ static void dgram_repeer(struct unix_sock *s, struct unix_sock *target)
         msg_free(m);
     }
     wake_writers(s);
+    return 0;
 }
 
 /**
  * connect(2) of a datagram socket: the target becomes the peer its sends
  * without a name go to, or with AF_UNSPEC it has none (`dgram_repeer`). A
- * target connected to another socket gives EPERM and the connection is left
- * as it was, as Linux's unix_may_send has it.
+ * target that closed after it was found is looked for again.
  */
 static int32_t connect_dgram(struct unix_sock *s, uintptr_t addr, uint32_t addrlen)
 {
     struct unix_name n;
-    struct unix_sock *target, *old;
-    struct unix_msg *head = NULL, *m;
+    struct unix_sock *target;
     uint8_t family[2];
-    uint32_t flags;
     int32_t rc;
 
     if (addrlen >= SUN_PATH_OFF &&
         copy_from_user(family, (const void __user *)addr, sizeof(family)) == 0 &&
         (family[0] | (family[1] << 8)) == AF_UNSPEC) {
-        dgram_repeer(s, NULL);
-        return 0;
+        return dgram_repeer(s, NULL);
     }
     rc = get_name(addr, addrlen, &n);
     if (rc != 0) {
@@ -1714,59 +1788,13 @@ static int32_t connect_dgram(struct unix_sock *s, uintptr_t addr, uint32_t addrl
     if (rc != 0) {
         return rc;
     }
-again:
-    target = lookup(&n, SOCK_DGRAM, &rc);
-    if (!target) {
-        return rc;
-    }
-    recv_lock(s);
-    flags = state_pair(s, target);
-    if (target->closed) { /* af_unix.c:1573-1577 */
-        state_unpair(s, target, flags);
-        recv_unlock(s);
-        unix_put(target);
-        goto again;
-    }
-    if (target->type != SOCK_DGRAM) {
-        rc = -EPROTOTYPE;
-    } else if (target->peer && target->peer != s) {
-        rc = -EPERM;
-    } else {
-        rc = 0;
-    }
-    old = NULL;
-    if (rc == 0) {
-        old = s->peer;
-        s->peer = target;
-        if (old && old != target) {
-            spin_lock(&s->queue_lock);
-            head = s->rq_head;
-            s->rq_head = NULL;
-            s->rq_tail = NULL;
-            s->rq_bytes = s->rq_charge = s->rq_count = 0;
-            spin_unlock(&s->queue_lock);
+    do {
+        target = dgram_target(&n, &rc);
+        if (!target) {
+            return rc;
         }
-    }
-    state_unpair(s, target, flags);
-    recv_unlock(s);
-    if (rc != 0) {
-        unix_put(target);
-    }
-    if (old) {
-        flags = spin_lock_irqsave(&old->state_lock);
-        if (head && !old->closed && old->peer == s) {
-            old->err = ECONNRESET;
-        }
-        spin_unlock_irqrestore(&old->state_lock, flags);
-        wq_wake_all(&old->wq);
-        unix_put(old);
-    }
-    while (head) {
-        m = head;
-        head = m->next;
-        msg_free(m);
-    }
-    wake_writers(s);
+        rc = dgram_repeer(s, target);
+    } while (rc == -ECONNREFUSED); /* af_unix.c:1573-1577 */
     return rc;
 }
 
@@ -2725,21 +2753,6 @@ static int target_has_room(void *arg)
     return ready;
 }
 
-/** The live datagram socket bound to `to`, with a reference the caller
- * puts, or NULL with `lookup`'s reason in `*err`, or -EPROTOTYPE for a path
- * bound by a socket of another type. */
-static struct unix_sock *dgram_target(const struct unix_name *to, int32_t *err)
-{
-    struct unix_sock *t = lookup(to, SOCK_DGRAM, err);
-
-    if (t && t->type != SOCK_DGRAM) {
-        unix_put(t);
-        *err = -EPROTOTYPE;
-        return NULL;
-    }
-    return t;
-}
-
 /** Judge a datagram send under both state locks. A closed connected peer
  * is detached, with its reference left for the caller to drop after unlock. */
 static int32_t dgram_refusal(struct unix_sock *s, struct unix_sock *t, const struct unix_name *to,
@@ -2751,6 +2764,7 @@ static int32_t dgram_refusal(struct unix_sock *s, struct unix_sock *t, const str
     if (t->closed) {
         if (!to && s->peer == t) {
             s->peer = NULL;
+            full_leave(s);
             *drop_peer = 1;
         }
         return -ECONNREFUSED;
@@ -2839,7 +2853,7 @@ static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel
         if (rc || !m) {
             break;
         }
-        rc = unix_wait(&t->wq, target_has_room, t, &timeo); /* af_unix.c:2130-2138 */
+        rc = unix_wait(&t->room, target_has_room, t, &timeo); /* af_unix.c:2130-2138 */
         if (rc) {
             break;
         }
@@ -3625,24 +3639,45 @@ static int32_t unix_write(fd_entry_t *e, const char __user *buf, uint32_t count)
     return rc;
 }
 
-/** Whether a send would not wait: a connected socket's peer has room in its
- * queue, or the send fails at once, the peer being gone or the connection
- * shut down in the send's direction, which the send then reports. A
- * datagram socket whose sends each give the receiver's name cannot tell
- * and says yes, as Linux does; so does a stream socket that is not
- * connected, whose send fails at once. A listener is never writable. */
-static int writable(struct unix_sock *s)
+/** One look at whether a send from `s` to its peer `p` would not wait: `p`
+ * has room in its queue, or the send fails at once, `p` being gone or the
+ * connection shut down in the send's direction, which the send then
+ * reports. The caller holds `s`'s state lock. */
+static int send_ready(const struct unix_sock *s, struct unix_sock *p)
+{
+    int full;
+
+    if (*(volatile int *)&p->closed || (s->shut & SHUT_SEND) ||
+        (*(volatile int *)&p->shut & SHUT_RCV)) {
+        return 1;
+    }
+    spin_lock(&p->queue_lock);
+    full = queue_full(p);
+    spin_unlock(&p->queue_lock);
+    return !full;
+}
+
+/** Whether a send on `s`, whose state lock the caller holds, would not
+ * wait. A datagram socket whose sends each give the receiver's name cannot
+ * tell and says yes, as Linux does; so does a stream socket that is not
+ * connected, whose send fails at once. A listener is never writable. When a
+ * connected datagram socket's send would wait and the poll `asks` for room,
+ * the next room in the peer's queue wakes `s`'s pollers (`full_join`). */
+static int writable(struct unix_sock *s, int asks)
 {
     struct unix_sock *p = s->peer;
 
     if (s->state == US_LISTENING) {
         return 0;
     }
-    if (!p || *(volatile int *)&p->closed || (s->shut & SHUT_SEND) ||
-        (*(volatile int *)&p->shut & SHUT_RCV)) {
+    if (!p || send_ready(s, p)) {
         return 1;
     }
-    return !queue_full(p);
+    if (s->type != SOCK_DGRAM || !asks) {
+        return 0;
+    }
+    full_join(s, p);
+    return send_ready(s, p);
 }
 
 /**
@@ -3657,14 +3692,13 @@ static int writable(struct unix_sock *s)
  */
 static short unix_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
-    struct unix_sock *s = sock_of(e), *p;
+    struct unix_sock *s = sock_of(e);
     short mask = 0;
     uint32_t flags = spin_lock_irqsave(&s->state_lock);
 
     if (wq) {
         *wq = &s->wq;
     }
-    p = s->peer;
     if (s->err) {
         mask |= POLLERR;
     }
@@ -3679,14 +3713,8 @@ static short unix_poll(fd_entry_t *e, short events, struct wait_queue **wq)
         mask |= POLLIN | POLLRDNORM;
     }
     spin_unlock(&s->queue_lock);
-    if (p) {
-        spin_lock(&p->queue_lock);
-    }
-    if (writable(s)) {
+    if (writable(s, (events & (POLLOUT | POLLWRNORM)) != 0)) {
         mask |= POLLOUT | POLLWRNORM;
-    }
-    if (p) {
-        spin_unlock(&p->queue_lock);
     }
     spin_unlock_irqrestore(&s->state_lock, flags);
     return (short)((mask & events) | (mask & (POLLERR | POLLHUP)));
