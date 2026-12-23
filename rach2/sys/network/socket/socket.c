@@ -20,6 +20,7 @@
 #include "../tcp/tcp.h"
 #include "../../io/poll.h"
 #include "../../serial.h"
+#include "../../lib/holds.h"
 #include "../../lib/kstring.h"
 #include "../../lib/kerrno.h"
 #include "../../mm/kheap.h"
@@ -34,15 +35,21 @@
 /* The live sockets, each allocated from the heap when opened and freed
  * when its last reference goes. An incoming SYN allocates one from the
  * interrupt side, which the heap allows: it masks interrupts and never
- * sleeps. */
+ * sleeps.
+ *
+ * `sockets_lock` guards the list and the inode counter, for a search or a
+ * change and nothing else. It comes after the lock of TCP's tables, and no
+ * lock is taken under it. A socket stays on the list until its last reference
+ * goes, so what a walk reads of it, its kind, its addresses and its ports, is
+ * a live socket's. */
+static struct spinlock sockets_lock = SPINLOCK_INIT_NAMED("sockets");
 static socket_t *sockets;
+static uint32_t next_socket_inode = 1;
 
 void socket_init(void)
 {
     sockets = NULL;
 }
-
-static uint32_t next_socket_inode = 1;
 
 /**
  * The next inode to give a socket: rising, nonzero, and not one in use.
@@ -50,37 +57,27 @@ static uint32_t next_socket_inode = 1;
  * The number rises, so a socket made later never reads as one that is gone.
  * The counter is 32 bits and wraps, so the live sockets of both kinds, these
  * and the local ones, are checked and a number one of them has is stepped
- * over. Zero is skipped because it is what an unset field reads as. The
- * caller holds `net_lock`.
+ * over. Zero is skipped because it is what an unset field reads as. Nobody
+ * else is given the number before the counter comes round again, so the local
+ * sockets are asked with the lock let go.
  */
-static uint32_t socket_next_inode(void)
+uint32_t socket_inode_next(void)
 {
     for (;;) {
+        uint32_t flags = spin_lock_irqsave(&sockets_lock);
         uint32_t candidate = next_socket_inode++;
-        const socket_t *s;
+        const socket_t *s = sockets;
 
-        if (candidate == 0) {
-            continue;
+        while (s && s->inode != candidate) {
+            s = s->next;
         }
-        for (s = sockets; s && s->inode != candidate; s = s->next) {
-        }
-        if (!s && !unix_inode_used(candidate)) {
+        spin_unlock_irqrestore(&sockets_lock, flags);
+        if (candidate != 0 && !s && !unix_inode_used(candidate)) {
             return candidate;
         }
     }
 }
 
-uint32_t socket_inode_next(void)
-{
-    uint32_t flags = net_lock();
-    uint32_t ino = socket_next_inode();
-
-    net_unlock(flags);
-    return ino;
-}
-
-/** The list and the inode counter are shared with the receive path, so
- * they change under `net_lock`. */
 struct socket *socket_alloc(int type)
 {
     socket_t *sock = kzalloc(sizeof(*sock));
@@ -92,6 +89,7 @@ struct socket *socket_alloc(int type)
     }
     sock->in_use = 1;
     sock->refcount = 1;
+    sock->holds = 1;
     sock->type = type;
     sock->family = AF_INET;
     sock->ip_ttl = IP_TTL_DEFAULT;
@@ -108,12 +106,12 @@ struct socket *socket_alloc(int type)
     wait_queue_init(&sock->waiters);
     sleep_lock_init(&sock->recv_lock, NULL, 0);
 
-    flags = net_lock();
-    sock->inode = socket_next_inode();
+    sock->inode = socket_inode_next();
+    socket_publish(sock);
+    flags = spin_lock_irqsave(&sockets_lock);
     sock->next = sockets;
     sockets = sock;
-    socket_publish(sock);
-    net_unlock(flags);
+    spin_unlock_irqrestore(&sockets_lock, flags);
     return sock;
 }
 
@@ -158,15 +156,15 @@ struct netdev *socket_iface6(const socket_t *s, int ifindex)
 void net_ns_gone(struct netns *ns)
 {
     socket_t *s;
-    uint32_t flags = net_lock();
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
 
     for (s = sockets; s; s = s->next) {
         if (s->ns == ns) {
             s->ns = &net_gone;
         }
     }
+    spin_unlock_irqrestore(&sockets_lock, flags);
     tcp_ns_gone(ns, &net_gone);
-    net_unlock(flags);
     unix_ns_gone(ns);
     netdev_ns_gone(ns);
     flags = net_lock();
@@ -192,13 +190,13 @@ static int socket_counted(const socket_t *s, int family, int type)
 static int socket_count_in(int family, int type)
 {
     const socket_t *s;
-    uint32_t flags = net_lock();
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
     int n = 0;
 
     for (s = sockets; s; s = s->next) {
         n += socket_counted(s, family, type);
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&sockets_lock, flags);
     return n;
 }
 
@@ -225,7 +223,7 @@ int socket_snapshot(int family, int type, struct socket_row **rows)
         return -1;
     }
     n = 0;
-    flags = net_lock();
+    flags = spin_lock_irqsave(&sockets_lock);
     for (s = sockets; s && n < room; s = s->next) {
         if (!socket_counted(s, family, type) || s->ns != ns) {
             continue;
@@ -240,46 +238,61 @@ int socket_snapshot(int family, int type, struct socket_row **rows)
         out[n].inode = s->inode;
         n++;
     }
-    net_unlock(flags);
+    spin_unlock_irqrestore(&sockets_lock, flags);
     *rows = out;
     return n;
 }
 
 void socket_ref(struct socket *sock)
 {
-    uint32_t flags;
-
     if (sock) {
-        flags = net_lock();
-        sock->refcount++;
-        net_unlock(flags);
+        holds_get(&sock->refcount);
     }
 }
 
+void socket_hold(struct socket *sock)
+{
+    holds_get(&sock->holds);
+}
+
+void socket_put(struct socket *sock)
+{
+    if (holds_put(&sock->holds)) {
+        kfree(sock);
+    }
+}
+
+/** Take the closed socket `sock` off the list. */
+static void socket_unlist(struct socket *sock)
+{
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
+    socket_t **link = &sockets;
+
+    while (*link && *link != sock) {
+        link = &(*link)->next;
+    }
+    if (*link) {
+        *link = sock->next;
+    }
+    spin_unlock_irqrestore(&sockets_lock, flags);
+}
+
 /**
- * The reference count and the list are shared with the receive path, so
- * they change under `net_lock`. A listener's queued connections are reset
- * and released (`socket_tcp_forget_queue`); each is a socket that is not
- * listening, so the recursion is one level deep, and `net_lock` nests.
+ * A listener's queued connections are reset and released
+ * (`socket_tcp_forget_queue`); each is a socket that is not listening, so the
+ * recursion is one level deep, and `net_lock` nests. What the socket holds of
+ * others goes with the last reference; the record itself may stay for a
+ * connection that finishes its close, or a search that found it (`holds`).
  */
 void socket_unref(struct socket *sock)
 {
     uint32_t flags;
 
-    if (!sock) {
+    if (!sock || !holds_put(&sock->refcount)) {
         return;
     }
 
     flags = net_lock();
-
-    if (sock->refcount > 0) {
-        sock->refcount--;
-    }
-    if (sock->refcount > 0) {
-        net_unlock(flags);
-        return;
-    }
-
     socket_leave_groups6(sock);
     if (sock->family == AF_NETLINK) {
         netlink_close(sock);
@@ -301,25 +314,18 @@ void socket_unref(struct socket *sock)
         socket_tcp_forget_queue(sock);
     }
 
-    {
-        socket_t **link = &sockets;
-
-        while (*link && *link != sock) {
-            link = &(*link)->next;
-        }
-        if (*link) {
-            *link = sock->next;
-        }
-    }
+    socket_unlist(sock);
     sock->in_use = 0;
     sock_dgq_flush(&sock->rq);
     sock_dgq_flush(&sock->errq);
     net_unlock(flags);
     if (sock->group) {
-        cgroup_put(sock->group);
+        cgroup_put_late(sock->group); /* the tick may end a connection */
+        sock->group = NULL;
     }
     sock_filter_free(sock->filter);
-    kfree(sock);
+    sock->filter = NULL;
+    socket_put(sock);
 }
 
 void socket_set_group(struct socket *sock, struct cgroup *group)
@@ -835,6 +841,11 @@ int socket_try_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_
     return copy_len;
 }
 
+int socket_accept_full(const struct socket *listen_sock)
+{
+    return ((listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1)) == listen_sock->accept_head;
+}
+
 /**
  * The accept queue is a ring whose size is a power of two, and its indexes
  * wrap by a mask. `tcp_rx` answers a SYN with a reset while the queue is
@@ -843,20 +854,17 @@ int socket_try_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_
  */
 void socket_tcp_accept(struct socket *listen_sock, struct socket *conn_sock)
 {
-    int next_tail;
-
     if (!listen_sock || !conn_sock)
         return;
 
-    next_tail = (listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
-    if (next_tail == listen_sock->accept_head) {
+    if (socket_accept_full(listen_sock)) {
         klog(KLOG_WARN, "socket", "accept: the queue is full, refused");
         socket_unref(conn_sock);
         return;
     }
 
     listen_sock->accept_queue[listen_sock->accept_tail] = conn_sock;
-    listen_sock->accept_tail = next_tail;
+    listen_sock->accept_tail = (listen_sock->accept_tail + 1) & (SOCK_ACCEPT_BACKLOG - 1);
 
     socket_publish(conn_sock);
     socket_publish(listen_sock);
@@ -1561,7 +1569,7 @@ void socket_ready_check(void)
 {
     const struct socket *s;
 
-    for (s = sockets; s; s = s->next) {
+    for (s = sockets; s; s = s->next) { /* the big lock orders every change */
         if (s->type == SOCK_STREAM && s->ready != stream_ready(s)) {
             klog(KLOG_ERR, "socket", "ready: %x published, %x due, state %d", (unsigned)s->ready,
                  (unsigned)stream_ready(s), s->tcb ? (int)s->tcb->state : -1);
@@ -1643,11 +1651,14 @@ int socket_reuseport_shares(const struct socket *a, const struct socket *b)
 int socket_stream_conflict(const struct socket *sock, uint16_t port)
 {
     const struct socket *s;
+    uint32_t flags = spin_lock_irqsave(&sockets_lock);
+
     for (s = sockets; s; s = s->next) {
         if (s != sock && s->type == SOCK_STREAM && s->family != sock->family &&
             s->local_port == port && socket_bind_conflict(sock, s) &&
             !socket_reuseport_shares(sock, s))
-            return 1;
+            break;
     }
-    return 0;
+    spin_unlock_irqrestore(&sockets_lock, flags);
+    return s != NULL;
 }
