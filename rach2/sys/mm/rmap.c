@@ -226,35 +226,42 @@ static int pool_grow(void)
     return 1;
 }
 
-/** A free record, taken from the pool, or 0 when none can be had. */
-static uint32_t rec_alloc(void)
+/** Take a record from the first block of the partial list, which is not
+ * empty; the pool's lock is held. */
+static uint32_t rec_take(void)
 {
-    uint32_t flags, place, i;
+    uint32_t place = _partial - 1u, i;
+    struct rmap_block *b = &_blocks[place];
+
+    if (b->free) {
+        i = b->free;
+        b->free = rec_at(i)->next;
+    } else {
+        i = place * _per_block + b->fresh + 1u;
+        b->fresh++;
+    }
+    b->used++;
+    if (!b->free && b->fresh == _per_block) {
+        partial_drop(place);
+    }
+    _in_use++;
+    return i;
+}
+
+/** Take `n` free records from the pool into `rec`; returns how many could
+ * be had, the first of `rec`. */
+static uint32_t recs_alloc(uint32_t *rec, uint32_t n)
+{
+    uint32_t flags, got = 0;
 
     for (;;) {
         flags = spin_lock_irqsave(&pool_lock);
-        if (_partial) {
-            struct rmap_block *b = &_blocks[_partial - 1u];
-
-            place = _partial - 1u;
-            if (b->free) {
-                i = b->free;
-                b->free = rec_at(i)->next;
-            } else {
-                i = place * _per_block + b->fresh + 1u;
-                b->fresh++;
-            }
-            b->used++;
-            if (!b->free && b->fresh == _per_block) {
-                partial_drop(place);
-            }
-            _in_use++;
-            spin_unlock_irqrestore(&pool_lock, flags);
-            return i;
+        while (got < n && _partial) {
+            rec[got++] = rec_take();
         }
         spin_unlock_irqrestore(&pool_lock, flags);
-        if (!pool_grow()) {
-            return 0;
+        if (got == n || !pool_grow()) {
+            return got;
         }
     }
 }
@@ -309,18 +316,13 @@ static size_t frame_of(uintptr_t phys)
     return _heads && frame < _frame_count ? frame : _frame_count;
 }
 
-void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
+/** Put record `i`, or a lost mapping when it is 0, for the entry of `dir`
+ * at `va` on the chain of `frame`, whose lock is held; 1 when it is the
+ * frame's first mapping. */
+static int chain_add(size_t frame, struct page_dir *dir, uintptr_t va, uint32_t i)
 {
-    size_t frame = frame_of(phys);
-    uint32_t i, flags;
-    int first;
+    int first = _heads[frame] == 0 && _lost[frame] == 0;
 
-    if (frame >= _frame_count) {
-        return;
-    }
-    i = rec_alloc();
-    flags = spin_lock_irqsave(chain_lock(frame));
-    first = _heads[frame] == 0 && _lost[frame] == 0;
     if (i) {
         struct rmap_rec *r = rec_at(i);
 
@@ -331,15 +333,62 @@ void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
     } else if (_lost[frame] < 0xFFu) {
         _lost[frame]++;
     }
-    if (first) {
+    return first;
+}
+
+/** Count `n` mappings that got no record. */
+static void lost_count(uint32_t n)
+{
+    uint32_t flags;
+
+    if (n) {
+        flags = spin_lock_irqsave(&pool_lock);
+        _lost_total += n;
+        spin_unlock_irqrestore(&pool_lock, flags);
+    }
+}
+
+void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
+{
+    size_t frame = frame_of(phys);
+    uint32_t i = 0, flags;
+
+    if (frame >= _frame_count) {
+        return;
+    }
+    (void)recs_alloc(&i, 1);
+    flags = spin_lock_irqsave(chain_lock(frame));
+    if (chain_add(frame, dir, va, i)) {
         lru_add(phys, list);
     }
     spin_unlock_irqrestore(chain_lock(frame), flags);
-    if (!i) {
-        flags = spin_lock_irqsave(&pool_lock);
-        _lost_total++;
-        spin_unlock_irqrestore(&pool_lock, flags);
+    lost_count(i == 0);
+}
+
+void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n)
+{
+    uint32_t rec[RMAP_RUN];
+    uintptr_t first[2][RMAP_RUN]; /* the frames that join each list */
+    uint32_t firsts[2] = {0, 0};
+    uint32_t got, i, flags;
+
+    if (!_heads || n == 0) {
+        return;
     }
+    got = recs_alloc(rec, n);
+    for (i = 0; i < n; i++) {
+        size_t frame = frame_of(m[i].phys);
+        int file = m[i].list == RMAP_FILE;
+
+        flags = spin_lock_irqsave(chain_lock(frame));
+        if (chain_add(frame, dir, m[i].va, i < got ? rec[i] : 0)) {
+            first[file][firsts[file]++] = m[i].phys;
+        }
+        spin_unlock_irqrestore(chain_lock(frame), flags);
+    }
+    lru_add_run(first[0], firsts[0], RMAP_ANON);
+    lru_add_run(first[1], firsts[1], RMAP_FILE);
+    lost_count(n - got);
 }
 
 /** Unlink and free the record of `frame`'s chain whose link is `*link`,

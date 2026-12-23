@@ -474,6 +474,15 @@ int vm_guarded(const vm_space_t *vm, uintptr_t addr)
     return 0;
 }
 
+/** 0: no page of the rows is a guard page. */
+int vm_guard_in(const vm_space_t *vm, uintptr_t start, uintptr_t end)
+{
+    (void)vm;
+    (void)start;
+    (void)end;
+    return 0;
+}
+
 /** 0: no stack grows. */
 int vm_grow_stack(vm_space_t *vm, uintptr_t page, uintptr_t as_limit)
 {
@@ -644,6 +653,14 @@ void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
     (void)va;
     (void)phys;
     (void)list;
+}
+
+/** Nothing: the test keeps no reverse map. */
+void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n)
+{
+    (void)dir;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */
