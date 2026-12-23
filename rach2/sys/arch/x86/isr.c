@@ -1077,7 +1077,7 @@ void isr_leave(isr_params_t *params)
         }
         return;
     }
-    if ((p->work & WORK_EXIT) != 0 || proc_dead_threads != 0) {
+    if ((p->work & WORK_EXIT) != 0) {
         isr_leave_work(params, p, locked);
     } else if (locked) {
         bkl_exit();

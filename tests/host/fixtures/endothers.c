@@ -152,6 +152,13 @@ static void signal_post(process_t *p, int signo)
     p->signalled = signo;
 }
 
+/** Whether the process `p` leads has ended whole: each process of the rows
+ * has one thread. */
+static int proc_ended(const process_t *p)
+{
+    return p->state == PROC_ZOMBIE;
+}
+
 /** Give back `p` as a reap does: off the list, once it is no zombie. */
 static void proc_release(process_t *p)
 {

@@ -477,8 +477,7 @@ void ptrace_exit_notify(process_t *p)
     tracer = get_process(p->tracer);
     if ((p->ptrace & PT_TRACED) && tracer != NULL) {
         proc_child_info(p, tracer, &info);
-        if (p->pid != p->tgid || p->tg->live != 0 || p->parent_pid != p->tracer ||
-            proc_child_signal(p, tracer)) {
+        if (!proc_ended(p) || p->parent_pid != p->tracer || proc_child_signal(p, tracer)) {
             signal_post_info(tracer, SIGCHLD, &info);
         }
         wq_wake_all(&tracer->tg->chld);
@@ -514,13 +513,15 @@ static void ptrace_parent_notify(process_t *t)
  * report of a process's end do: the step flag the kernel set and the debug
  * registers go, at the tracee's next switch or return to user mode
  * (WORK_DEBUGREG), and a thread in a ptrace stop resumes with `sig`. A thread
- * that ended while traced, which its tracer would have freed, is left for the
- * next return to user mode to free, and its pidfds hang up now, as Linux's
- * __ptrace_detach releases it (`pidfd_id_gone`). A process that has ended,
- * which its parent's wait passed over while another process traced it, is
- * left to the parent, which is told of the end (`ptrace_parent_notify`); a
- * parent that is the tracer is ending itself, and the process goes to init
- * with its other children (`reparent_children`). A live thread whose process is
+ * that ended while traced, which its tracer's wait would have freed, is freed
+ * here (`proc_release`). A process that has ended whole, which its parent's
+ * wait passed over while another process traced it, is left to the parent,
+ * which is told of the end (`ptrace_parent_notify`); a parent that is the
+ * tracer is ending itself, and the process goes to init with its other
+ * children (`reparent_children`). All of it is one hold of the list lock and
+ * the signal state's, as Linux's __ptrace_detach runs under `tasklist_lock`,
+ * so that a wait finds the thread traced or let go and nothing between. A
+ * live thread whose process is
  * stopped owes the stop again, and is marked and woken to take it, as Linux
  * 6.12.115's __ptrace_unlink sets JOBCTL_STOP_PENDING and calls
  * ptrace_signal_wake_up (kernel/ptrace.c): a thread its tracer resumed
@@ -529,31 +530,32 @@ static void ptrace_parent_notify(process_t *t)
  */
 static void ptrace_detach(process_t *t, int sig)
 {
-    uint32_t tracer = t->tracer;
+    uint32_t list = tasklist_write_lock();
     uint32_t flags = signal_state_lock();
+    uint32_t tracer = t->tracer;
+    int release;
 
     if (t->ptrace & PT_STEP) {
         arch_ptrace_step(t, 0);
     }
-    t->ptrace &= PT_FROZEN;
-    signal_state_unlock(flags);
-    proc_set_tracer(t, 0);
-    flags = signal_state_lock();
+    proc_set_tracer_locked(t, 0);
     t->ptrace = 0;
     t->ptrace_opts = 0;
     t->stop_seen = 0;
     k_memset(t->debugreg, 0, sizeof(t->debugreg));
     proc_work_set(t, WORK_DEBUGREG);
-    if (t->state == PROC_ZOMBIE && t->pid != t->tgid) {
+    if (t->state == PROC_ZOMBIE) {
+        release = t->pid != t->tgid;
+        if (release) {
+            t->state = PROC_UNUSED;
+        }
         signal_state_unlock(flags);
-        proc_dead_threads++;
-        pidfd_id_gone(t);
-        return;
-    }
-    if (t->state == PROC_ZOMBIE && t->tg->live == 0) {
-        signal_state_unlock(flags);
-        if (t->parent_pid != tracer) {
+        if (proc_ended(t) && t->parent_pid != tracer) {
             ptrace_parent_notify(t);
+        }
+        tasklist_write_unlock(list);
+        if (release) {
+            proc_release(t);
         }
         return;
     }
@@ -568,6 +570,7 @@ static void ptrace_detach(process_t *t, int sig)
         ptrace_signal_wake(t);
     }
     signal_state_unlock(flags);
+    tasklist_write_unlock(list);
 }
 
 void ptrace_exit_release(process_t *t)

@@ -229,22 +229,6 @@ void kstack_overrun_test(void)
     switch_context(from, thread);
 }
 
-/**
- * Give back the record `p` of a thread or a process that has ended, and an
- * address space it still has, which one that ended through
- * `proc_exit_cleanup` gave up then. A release of an address space may sleep,
- * on a file's close or its writeback, and another reaper may run then, so
- * the caller has first taken `p` off the zombies by marking it
- * `PROC_UNUSED`, which no reaper and no wait takes. The thread may still be
- * switching away on its processor, which has a reference to the record until
- * it has (`proc_task_dead`).
- */
-static void proc_release(process_t *p)
-{
-    mm_drop(p);
-    free_process(p);
-}
-
 /* The debug shell's loop, in kernel.c, reached when an init exits while the
  * debug shell is the supervisor (rescue mode or the no-init test image). */
 extern void shell_loop(void);
@@ -429,7 +413,7 @@ static void proc_end_others(void)
                 continue;
             }
             if (p->state == PROC_ZOMBIE) {
-                if (p->pid == p->tgid && p->tg->live != 0) {
+                if (p->pid == p->tgid && !proc_ended(p)) {
                     alive++; /* a leader waits for the rest of its threads */
                     continue;
                 }
@@ -458,19 +442,11 @@ static void proc_end_others(void)
     }
 }
 
-/**
- * What a process's end releases beyond its threads: the framebuffer it owns,
- * the console its session leads, hung up (`tty_vhangup_session`), and the
- * pty slaves that session controls, each after SIGHUP to its foreground
- * group (`tty_disassociate`), so a later session can claim them. The
- * console goes before the process is published as a zombie while the
- * teardown runs with interrupts on;
- * otherwise the timer-IRQ serial drain (tty_console_poll) keeps draining
- * COM1 against the vanishing session, dropping a ^C/^Z and stealing bytes
- * the kernel debug shell should read. shell_reset_input on the init path
- * releases the console again, which changes nothing.
- */
-static void exit_release_session(void)
+/** The three parts change nothing when the process has none of them. The
+ * console goes first of the terminals, since the timer's serial drain
+ * (`tty_console_poll`) would keep taking COM1's bytes for the ending session,
+ * a ^C among them, that the kernel's debug shell should read. */
+void proc_session_end(void)
 {
     fb_release_if_owner(current_proc->tgid);
     if (tty_console_owned_by_leader((int)current_proc->sid, (int)current_proc->tgid)) {
@@ -528,9 +504,10 @@ void proc_group_exit(int32_t code)
  * leaves. The last one releases the process's session, reparents the
  * children to init, publishes the zombie and wakes its parent, then
  * reschedules. Every thread gives up its address space and its descriptors
- * at its end (`proc_exit_cleanup`); its record and kernel stack go when it
- * is reaped. A real init's exit is fatal (panic_init_died); an init exiting
- * under the debug shell returns to it.
+ * at its end (`proc_exit_cleanup`); its record goes when it is reaped, or at
+ * its end when no wait reports it, and its kernel stack with the record. A
+ * real init's exit is fatal (panic_init_died); an init exiting under the
+ * debug shell returns to it.
  *
  * The plain status line goes out only where the debug shell is the supervisor.
  * There it is how a person, and the harness in its no-token mode, read a
@@ -553,8 +530,9 @@ void proc_group_exit(int32_t code)
  * An init exiting under the debug shell first ends every other user process
  * through `proc_end_others`, then returns without scheduling: a child left
  * runnable would take the processor, and the exited init, a zombie, would
- * never be picked again to make the return. Its record is freed and replaced
- * by the idle record with interrupts off, since an interrupt handler between
+ * never be picked again to make the return. Its leader's record, which
+ * nobody else reaps, is freed after the idle record has taken the place of
+ * this thread's with interrupts off, since an interrupt handler between
  * the two would count its entry in the freed record, and the shell's command
  * line and stdin-wait state are cleared in the same window, so a keyboard
  * interrupt cannot append to a stale command buffer or find a stale stdin
@@ -571,7 +549,6 @@ int32_t exit_current(int32_t code)
 {
     int status;
     bool is_init;
-    int alone;
     uint32_t exiting_pid;
     process_t *dead;
 
@@ -583,18 +560,11 @@ int32_t exit_current(int32_t code)
     signal_exit_begin();
     exiting_pid = current_proc->tgid;
     is_init = (exiting_pid == init_pid && init_pid != 0);
-    alone = current_proc->tg->live == 1;
-    if (alone) {
-        exit_release_session();
-        if (is_init && debug_shell_is_home) {
-            proc_end_others();
-        }
+    if (is_init && debug_shell_is_home && current_proc->tg->live == 1) {
+        proc_end_others();
     }
     if (!proc_exit_cleanup(code)) {
         proc_task_dead();
-    }
-    if (!alone) {
-        exit_release_session();
     }
     if (current_proc->tg->exiting) {
         code = current_proc->tg->exit_code;
@@ -631,7 +601,9 @@ int32_t exit_current(int32_t code)
     dead = current_proc;
     init_pid = 0;
     sched_adopt(proc_idle);
-    free_process(dead);
+    if (proc_ended(dead->tg->leader)) {
+        proc_release(dead->tg->leader);
+    }
     proc_ref_put(dead); /* the processor's, which no switch drops here */
 
     shell_reset_input();
@@ -2273,32 +2245,41 @@ static int32_t exec_build(struct exec_state *s)
     return 0;
 }
 
-/** Whether the execve in the group `arg` is the group's only live
- * thread, or SIGKILL is pending for its caller. */
+/** Whether every thread of the group `arg` but the current one, which is in
+ * execve, has ended, or SIGKILL is pending for the caller. A thread has ended
+ * when its record has gone or is a zombie, the leader's until the exec takes
+ * its place and a traced thread's until its tracer's wait; one that has only
+ * left the count `live` may still be releasing what it held. */
 static int exec_alone(void *arg)
 {
     const struct tgroup *tg = arg;
+    const process_t *t;
+    uint32_t flags = sig_irq_save();
+    int alone = 1;
 
-    return tg->live == 1 || ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    tgroup_for_each(t, tg)
+    {
+        alone = alone && (t == current_proc || t->state == PROC_ZOMBIE);
+    }
+    sig_irq_restore(flags);
+    return alone || ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
 /**
  * Give the current thread the place of its process's leader, whose record,
  * that of a thread that has ended, goes: the thread takes the leader's id,
- * which is the process id, with what the process keeps in the leader's
+ * which is the process id, and leads (`proc_exchange_pids`), with what the
+ * process keeps in the leader's
  * record, its alarm and its stop or continue report, as Linux's `de_thread`
  * exchanges the two ids.
  */
 static void exec_take_leader(void)
 {
-    struct tgroup *tg = current_proc->tg;
-    process_t *old = tg->leader;
+    process_t *old = current_proc->tg->leader;
 
     proc_exchange_pids(current_proc, old);
     proc_alarm_take(current_proc, old);
     current_proc->jc_status = old->jc_status;
-    tg->leader = current_proc;
-    proc_thread_fold(old);
     proc_release(old);
 }
 
@@ -2330,25 +2311,20 @@ static int32_t exec_one_thread(void)
     if (tg->exiting || tg->exec_task != NULL) {
         return -EAGAIN;
     }
-    if (tg->live > 1) {
-        k_memset(&info, 0, sizeof(info));
-        info.code = SI_KERNEL;
-        flags = sig_irq_save();
-        tg->exec_task = current_proc;
-        tgroup_for_each(t, tg)
-        {
-            if (t != current_proc && t->state != PROC_ZOMBIE) {
-                sig_post_own(t, SIGKILL, &info);
-            }
-        }
-        sig_irq_restore(flags);
-        (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
-        tg->exec_task = NULL;
-        if ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) {
-            return -EAGAIN;
+    k_memset(&info, 0, sizeof(info));
+    info.code = SI_KERNEL;
+    flags = sig_irq_save();
+    tg->exec_task = current_proc;
+    tgroup_for_each(t, tg)
+    {
+        if (t != current_proc && t->state != PROC_ZOMBIE) {
+            sig_post_own(t, SIGKILL, &info);
         }
     }
-    return 0;
+    sig_irq_restore(flags);
+    (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
+    tg->exec_task = NULL;
+    return ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0 ? -EAGAIN : 0;
 }
 
 /**
@@ -4137,7 +4113,6 @@ static void wait_take(const struct wait_report *r)
     if (r->take == WAIT_REAP) {
         wait_reap(p);
     } else if (r->take == WAIT_FREE) {
-        proc_thread_fold(p);
         proc_release(p);
     } else if (r->take == WAIT_SEEN) {
         flags = tasklist_read_lock();
@@ -4233,7 +4208,7 @@ static int wait_tracee(process_t *p, int options, struct wait_report *out)
         (void)wait_hold(out, p, WAIT_FREE, options);
         return LOOK_HELD;
     }
-    if (p->tg->live == 0 && p->parent_pid != current_proc->tgid && !p->ptrace_exit_seen) {
+    if (proc_ended(p) && p->parent_pid != current_proc->tgid && !p->ptrace_exit_seen) {
         if (!bkl_held()) {
             return LOOK_BIG;
         }
@@ -4265,7 +4240,7 @@ static int wait_child(process_t *p, int options, struct wait_report *out)
     int stopped = p->tg->stop != 0 && p->tg->live != 0 && !p->tg->exiting;
     uint32_t job = *(volatile uint32_t *)&p->jc_status;
 
-    if (p->state == PROC_ZOMBIE && p->tg->live == 0 && (options & WEXITED) && !traced) {
+    if (proc_ended(p) && (options & WEXITED) && !traced) {
         if (!bkl_held()) {
             return LOOK_BIG;
         }
@@ -6909,41 +6884,6 @@ static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
 }
 
 /**
- * Free the records of the threads that have ended and are not leaders,
- * which no wait reaps, a traced one aside, which its tracer's wait reaps:
- * their CPU time goes to their process, and their address space reference,
- * kernel stack and record go back (`proc_release`). The release of the
- * address space may sleep, and another
- * reaper may run then, so a record is taken off the zombies first, under
- * the list lock, and the walk starts again after each one, since the list
- * may have changed under it.
- */
-static void reap_threads(void)
-{
-    process_t *p;
-    uint32_t flags;
-
-    while (proc_dead_threads != 0) {
-        flags = tasklist_write_lock();
-        proc_for_each(p)
-        {
-            if (p != current_proc && p->state == PROC_ZOMBIE && p->pid != p->tgid &&
-                !(p->ptrace & PT_TRACED)) {
-                p->state = PROC_UNUSED;
-                break;
-            }
-        }
-        tasklist_write_unlock(flags);
-        if (!p) {
-            return;
-        }
-        proc_dead_threads--;
-        proc_thread_fold(p);
-        proc_release(p);
-    }
-}
-
-/**
  * Stop the current thread, and with it its process, for the stop signal
  * `signo`: the first thread to stop records the stop for the parent's
  * wait4(WUNTRACED) and sends it SIGCHLD, and every thread parks as it next
@@ -7201,9 +7141,7 @@ static void sig_act_default(int signo)
  * sent meanwhile, as Linux's get_signal goes round again after
  * do_signal_stop. Before
  * either, a thread its cgroup froze or throttled waits in the controllers'
- * park (`park_taken`), as Linux's get_signal enters do_freezer_trap. The
- * records of ended threads are freed here too, a point every running
- * process passes where none of them is in use.
+ * park (`park_taken`), as Linux's get_signal enters do_freezer_trap.
  *
  * After signal work, `signal_restart` reads the live result and orig_nr to
  * restart a call or give it EINTR, after the tracer has made its changes. A
@@ -7224,9 +7162,6 @@ void deliver_signals(isr_params_t *tf)
     }
     if (!FRAME_USER(tf)) {
         return;
-    }
-    if (proc_dead_threads != 0) {
-        reap_threads();
     }
     signal_work = current_proc->restart_due || (current_proc->ptrace & (PT_START | PT_INTERRUPT));
     current_proc->restart_due = 0;
@@ -7314,9 +7249,9 @@ int signal_return_work(const isr_params_t *tf)
     if (!p || !FRAME_USER(tf)) {
         return 0;
     }
-    return proc_dead_threads != 0 || p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) ||
-           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze ||
-           p->cgroup_throttle || (sig_takeable_now() & ~p->sig_blocked) != 0;
+    return p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) || p->sigmask_saved ||
+           p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle ||
+           (sig_takeable_now() & ~p->sig_blocked) != 0;
 }
 
 /**

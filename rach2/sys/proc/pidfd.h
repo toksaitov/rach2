@@ -67,20 +67,12 @@ void pidfd_install(struct pidfd *pf, int fd, int nonblock);
  * thread group. */
 void pidfd_free(struct pidfd *pf);
 
-/** Wake the pollers of the pidfds that the end of the thread `t`, a zombie
- * now, changes: those of its id's lifetime, and those of its process's
- * leader when `t` is the last thread to end, as Linux 6.12's exit_notify
- * and do_notify_parent call do_notify_pidfd. A thread whose id goes with
- * its end (`proc_tid_gone`) is marked told (`pidfd_told`), so that the free
- * of its record wakes them no more. The caller holds the big lock. */
-void pidfd_exit(struct process *t);
-
-/** Wake the pollers of the pidfds of `p`'s id, which `p` lets go: at the
- * free of its record or the detach of a zombie thread by its tracer, as
- * Linux 6.12's __change_pid wakes wait_pidfd at the release; once only,
- * so not when `pidfd_exit` has told them already. The caller holds the big
- * lock. */
-void pidfd_id_gone(struct process *p);
+/** Wake the pollers of the pidfds of `p`'s id in its lifetime: at the end of
+ * the thread, at the end of the whole process that it leads, as Linux 6.12's
+ * do_notify_pidfd does, and when it lets the id go with its place on the list
+ * (`proc_unlist`), as Linux's __change_pid wakes wait_pidfd. The caller has
+ * made the change, and holds the list lock, or keeps `p` otherwise. */
+void pidfd_notify(const struct process *p);
 
 /**
  * The thread the caller's descriptor `fd` names: 0 with `*out` the thread,

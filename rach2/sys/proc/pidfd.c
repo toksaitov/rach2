@@ -47,7 +47,7 @@ struct pidfd {
      * and the release of its id, as Linux wakes the struct pid's
      * wait_pidfd, and no other thread's (`pidfd_notify`). */
     wait_queue_t polled;
-    struct pidfd *next; /* the next on `tg->pidfds` */
+    struct pidfd *next; /* the next on `tg->pidfds`, under `tg->pidfd_lock` */
 };
 
 /** The thread of the thread group `tg` whose id is `pid` in the lifetime
@@ -88,38 +88,18 @@ static process_t *pidfd_task(const struct pidfd *pf)
     return group_task(pf->tg, pf->pid, pf->serial);
 }
 
-/** Wake the pollers of each pidfd of `p`'s id in its lifetime. The caller
- * holds the big lock. */
-static void pidfd_notify(const process_t *p)
+void pidfd_notify(const process_t *p)
 {
+    struct tgroup *tg = p->tg;
     struct pidfd *pf;
+    uint32_t flags = spin_lock_irqsave(&tg->pidfd_lock);
 
-    for (pf = p->tg->pidfds; pf; pf = pf->next) {
+    for (pf = tg->pidfds; pf; pf = pf->next) {
         if (pf->serial == p->serial) {
             wq_wake_all(&pf->polled);
         }
     }
-}
-
-void pidfd_exit(process_t *t)
-{
-    process_t *leader = t->tg->leader;
-
-    pidfd_notify(t);
-    if (proc_tid_gone(t)) {
-        t->pidfd_told = 1;
-    }
-    if (t->tg->live == 0 && leader != t) {
-        pidfd_notify(leader);
-    }
-}
-
-void pidfd_id_gone(process_t *p)
-{
-    if (!p->pidfd_told) {
-        p->pidfd_told = 1;
-        pidfd_notify(p);
-    }
+    spin_unlock_irqrestore(&tg->pidfd_lock, flags);
 }
 
 /** A read or a write of a pidfd, which has no data: EINVAL, as on Linux. */
@@ -139,12 +119,11 @@ static int32_t pidfd_write(fd_entry_t *e, const char __user *buf, uint32_t count
     return -EINVAL;
 }
 
-/** poll of a pidfd: POLLIN once every thread of the process has ended, or
- * for a pidfd of one thread once that thread has, and POLLHUP too once the
- * process has been reaped or the thread has let its id go, as Linux 6.12's
- * pidfd_poll has it. The pidfd's own queue is woken at the end of its
- * thread, of a process's leader and of its last thread, and when its id
- * is let go (`pidfd_exit`, `pidfd_id_gone`). */
+/** poll of a pidfd: POLLIN once the whole process has ended (`proc_ended`),
+ * or for a pidfd of one thread once that thread has, and POLLHUP too once
+ * the process has been reaped or the thread has let its id go, as Linux
+ * 6.12's pidfd_poll has it. The pidfd's own queue is woken at each of these
+ * changes (`pidfd_notify`). */
 static short pidfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct pidfd *pf = (struct pidfd *)e->priv;
@@ -158,7 +137,7 @@ static short pidfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     t = pidfd_task(pf);
     if (!t) {
         mask = POLLIN | POLLRDNORM | POLLHUP;
-    } else if (pf->thread ? t->state == PROC_ZOMBIE : pf->tg->live == 0) {
+    } else if (pf->thread ? t->state == PROC_ZOMBIE : proc_ended(t)) {
         mask = POLLIN | POLLRDNORM;
     }
     rcu_read_unlock();
@@ -194,6 +173,7 @@ struct pidfd *pidfd_new(process_t *p, int thread)
 struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref)
 {
     struct pidfd *pf = kzalloc(sizeof(*pf));
+    uint32_t flags;
 
     if (pf) {
         pf->anon.name = "[pidfd]";
@@ -204,8 +184,10 @@ struct pidfd *pidfd_of_ref(const struct pidfd_ref *ref)
         pf->thread = ref->thread;
         pf->serial = ref->serial;
         wait_queue_init(&pf->polled);
+        flags = spin_lock_irqsave(&pf->tg->pidfd_lock);
         pf->next = pf->tg->pidfds;
         pf->tg->pidfds = pf;
+        spin_unlock_irqrestore(&pf->tg->pidfd_lock, flags);
     }
     return pf;
 }
@@ -230,13 +212,16 @@ void pidfd_install(struct pidfd *pf, int fd, int nonblock)
 void pidfd_free(struct pidfd *pf)
 {
     struct pidfd **link;
+    uint32_t flags;
 
     if (pf) {
+        flags = spin_lock_irqsave(&pf->tg->pidfd_lock);
         link = &pf->tg->pidfds;
         while (*link != pf) {
             link = &(*link)->next;
         }
         *link = pf->next;
+        spin_unlock_irqrestore(&pf->tg->pidfd_lock, flags);
         wq_wake_free(&pf->polled);
         tgroup_put(pf->tg);
         ns_put(&pf->ns->c);

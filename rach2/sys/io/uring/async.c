@@ -198,8 +198,8 @@ static void async_task_end(struct process *p)
 
 int uring_async_start(void)
 {
-    static const struct proc_hooks hooks = {"io_uring",     NULL, NULL, NULL, async_task_end,
-                                            async_task_end, NULL, NULL, NULL};
+    static const struct proc_hooks hooks = {"io_uring", NULL, NULL, NULL, async_task_end,
+                                            NULL,       NULL, NULL, NULL};
     uintptr_t base;
     uint32_t flags;
 

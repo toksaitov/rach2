@@ -1818,6 +1818,17 @@ void ns_release(process_t *p)
     nsset_give(p, NULL);
 }
 
+void ns_exit(process_t *self)
+{
+    uint32_t flags = task_lock(self);
+    struct nsset *was = self->nsset;
+
+    self->nsset = NULL;
+    self->ns_left = 1;
+    task_unlock(self, flags);
+    nsset_put(was);
+}
+
 /** Whether the effective uid of `c` is root in its user namespace. */
 static int cred_root(const struct cred *c)
 {
@@ -2107,7 +2118,7 @@ struct ns_common *ns_of(const process_t *p, int kind)
     uint32_t flags = task_lock(p);
 
     rcu_read_lock();
-    switch (kind) {
+    switch (p->ns_left && kind != NS_USER && kind != NS_PID ? NS_KINDS : kind) {
     case NS_USER:
         c = &proc_userns(p)->c;
         break;
@@ -2279,9 +2290,12 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
     }
     for (k = 0; k < NS_KINDS; k++) {
         ns[k] = (flags & kind_flags[k]) ? ns_of(target, k) : NULL;
+        if ((flags & kind_flags[k]) && !ns[k]) {
+            err = -ESRCH; /* the thread has let go of its namespaces */
+        }
     }
     old = cred_get(self->cred);
-    if (ns[NS_USER]) {
+    if (!err && ns[NS_USER]) {
         err = setns_user((struct userns *)ns[NS_USER]);
         joined = err == 0;
     }

@@ -438,6 +438,14 @@ void ns_fork_abort(process_t *child);
  * The caller holds the list lock to write, since the hold in which `p` left. */
 void ns_ids_release(process_t *p);
 
+/** Drop the reference of the ending thread `self` to the set of its
+ * namespaces but the user and the PID namespace, as Linux's
+ * exit_task_namespaces does. From here on `ns_of` finds none of them for the
+ * thread, and `proc_mntns` and its like answer with the first of each kind.
+ * May sleep, on the end of a namespace whose last thread this was. The
+ * caller holds the big lock. */
+void ns_exit(process_t *self);
+
 /** Drop `p`'s references to its namespaces, at the end of its record. */
 void ns_release(process_t *p);
 
@@ -539,7 +547,9 @@ void ns_reaper_gone(const process_t *p);
 
 /**
  * The namespace of kind `kind` of the process `p`, with a reference the
- * caller drops with `ns_put`, for /proc/PID/ns; NULL past the kinds.
+ * caller drops with `ns_put`, for /proc/PID/ns; NULL past the kinds, and for
+ * a thread that has ended and let go of its namespaces (`ns_exit`), which
+ * keeps its user and its PID namespace.
  */
 struct ns_common *ns_of(const process_t *p, int kind);
 

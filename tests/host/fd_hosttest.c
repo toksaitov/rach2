@@ -332,10 +332,6 @@ void path_bufs_free(process_t *p)
     (void)p;
 }
 
-/** These process fixtures run on no processor's TLB shootdown. */
-void smp_record_quiesce(void)
-{}
-
 /** These process fixtures have no seccomp filter. */
 void seccomp_release(process_t *p)
 {
@@ -504,7 +500,7 @@ int wq_active(const wait_queue_t *wq)
 }
 
 /** No row opens a pidfd, so a freed record has none to wake. */
-void pidfd_id_gone(process_t *p)
+void pidfd_notify(const process_t *p)
 {
     (void)p;
 }

@@ -51,6 +51,7 @@ static void tasklist_read_unlock(uint32_t flags);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_set_parent(struct process *p, uint32_t ppid);
 static void proc_set_tracer(struct process *p, uint32_t tgid);
+static void proc_set_tracer_locked(struct process *p, uint32_t tgid);
 static struct process *proc_children(uint32_t ppid);
 static struct process *proc_tracees(uint32_t tgid);
 static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
@@ -249,7 +250,7 @@ void wq_wake_free(wait_queue_t *wq)
 }
 
 /** No pidfd names a record. */
-void pidfd_id_gone(struct process *p)
+void pidfd_notify(const struct process *p)
 {
     (void)p;
 }
@@ -271,10 +272,6 @@ void path_bufs_free(struct process *p)
 {
     (void)p;
 }
-
-/** No TLB shootdown reads a record here. */
-void smp_record_quiesce(void)
-{}
 
 /** No interrupt to mask in the model. */
 uint32_t kirq_save(void)
