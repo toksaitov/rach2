@@ -1070,9 +1070,10 @@ struct process {
      * What changes only under it and the run queues' lock both, the policy,
      * the priorities, the nice value, the slice, the affinity and the
      * groups, is still under either (`sched_thread_lock`). The thread
-     * itself sets its state with neither. It is taken with interrupts off,
-     * before the run queues' lock, and never while another thread's is
-     * held. */
+     * itself sets PROC_BLOCKED and PROC_RUNNING with neither, and
+     * PROC_STOPPED and PROC_ZOMBIE under this one
+     * (`sched_set_special_state`). It is taken with interrupts off, before
+     * the run queues' lock, and never while another thread's is held. */
     struct spinlock pi_lock;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its

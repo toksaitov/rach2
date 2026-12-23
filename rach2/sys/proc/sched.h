@@ -299,8 +299,8 @@ static __inline__ void sched_mb(void)
 }
 
 /**
- * Set the current thread's state to `state`, PROC_BLOCKED or PROC_STOPPED
- * before a sleep, with a full barrier after the store, as Linux's
+ * Set the current thread's state to `state`, PROC_BLOCKED before a sleep,
+ * with a full barrier after the store, as Linux's
  * set_current_state (include/linux/sched.h:190-195). A sleep sets it, and
  * files itself on its queue, before it tests its condition: a waker that
  * changes the condition after the test finds the thread blocked and makes
@@ -311,6 +311,19 @@ static __inline__ void sched_set_current_state(proc_state_t state)
     current_proc->state = state;
     sched_mb();
 }
+
+/**
+ * Set the current thread's state to `state`, PROC_STOPPED or PROC_ZOMBIE,
+ * under the thread's own lock, with a full barrier after, as Linux's
+ * set_special_state (include/linux/sched.h:252-267 of 6.18.67). A thread may
+ * leave its wait by itself while a waker that found it blocked is still to
+ * make it ready. A sleep that is made ready so tests its condition again,
+ * but a tracer that has been told of a stop must find the thread stopped,
+ * and nothing marks an ended thread ended a second time. The waker holds the
+ * lock until it is done, so it never stores over these states. The caller
+ * holds no spinlock that comes after the threads' own.
+ */
+void sched_set_special_state(proc_state_t state);
 
 /** Wait until thread `p` is on no processor: the switch away from it has
  * saved its registers, so they may be read or another processor may run it.
