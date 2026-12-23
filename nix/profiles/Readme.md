@@ -86,7 +86,7 @@ A collection by an account other than root goes through the daemon, which reads 
 
 ### A stop of the machine
 
-Nix syncs each path it adds, every file and then every directory, before its database records the path valid (`fsync-store-paths`). ext2 has no journal, blocks of different files that no sync has written reach the disk in no promised order ([ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md#the-order-of-writing-back)), and the database commits to its write-ahead log without a sync (`synchronous = normal`). Without the setting, a power cut during a fetch left `system-path` recorded valid with 134 entries of its last directories missing, and `nix-store --verify-path` called it modified. A directory's fsync on ext2 writes out the whole volume and flushes the disk.
+Nix syncs each path it adds, every file and then every directory, before its database records the path valid (`fsync-store-paths`). ext2 has no journal, blocks of different files that no sync has written reach the disk in no promised order ([ext2.Readme.md](../../rach2/sys/fs/ext2.Readme.md#the-order-of-writing-back)), and the database commits to its write-ahead log without a sync (`synchronous = normal`). Without the setting, a power cut during a fetch left `system-path` recorded valid with 134 entries of its last directories missing, and `nix-store --verify-path` called it modified. Nix can sync no symbolic link, and needs to sync none: a directory's fsync on ext2 writes the directory with every inode it names, a link's target too, and the new directories above it, and flushes the disk.
 
 ## Limits
 
