@@ -381,14 +381,11 @@ void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
 }
 
 /** Nothing: the test keeps no reverse map. */
-void rmap_add_run(struct page_dir *dir, uintptr_t va, const uintptr_t *phys, uint32_t which,
-                  int list)
+void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n)
 {
     (void)dir;
-    (void)va;
-    (void)phys;
-    (void)which;
-    (void)list;
+    (void)m;
+    (void)n;
 }
 
 /** Nothing: the test keeps no reverse map. */

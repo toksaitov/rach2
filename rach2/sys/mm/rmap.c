@@ -367,38 +367,31 @@ void rmap_add(struct page_dir *dir, uintptr_t va, uintptr_t phys, int list)
     lost_count(i == 0);
 }
 
-void rmap_add_run(struct page_dir *dir, uintptr_t va, const uintptr_t *phys, uint32_t which,
-                  int list)
+void rmap_add_run(struct page_dir *dir, const struct rmap_new *m, uint32_t n)
 {
     uint32_t rec[RMAP_RUN];
-    uintptr_t first[RMAP_RUN]; /* the frames that join the list */
-    uint32_t firsts = 0, n = 0, at = 0;
+    uintptr_t first[2][RMAP_RUN]; /* the frames that join each list */
+    uint32_t firsts[2] = {0, 0};
     uint32_t got, i, flags;
 
-    if (!_heads || which == 0) {
+    if (!_heads || n == 0) {
         return;
-    }
-    for (i = which; i != 0; i &= i - 1u) {
-        n++;
     }
     got = recs_alloc(rec, n);
     flags = kirq_save();
-    for (i = 0; i < RMAP_RUN; i++) {
-        size_t frame;
+    for (i = 0; i < n; i++) {
+        size_t frame = frame_of(m[i].phys);
+        int file = m[i].list == RMAP_FILE;
 
-        if (!(which & (1u << i))) {
-            continue;
-        }
-        frame = frame_of(phys[i]);
         spin_lock(chain_lock(frame));
-        if (chain_add(frame, dir, va + (uintptr_t)i * PAGE_SIZE, at < got ? rec[at] : 0)) {
-            first[firsts++] = phys[i];
+        if (chain_add(frame, dir, m[i].va, i < got ? rec[i] : 0)) {
+            first[file][firsts[file]++] = m[i].phys;
         }
         spin_unlock(chain_lock(frame));
-        at++;
     }
     kirq_restore(flags);
-    lru_add_run(first, firsts, list);
+    lru_add_run(first[0], firsts[0], RMAP_ANON);
+    lru_add_run(first[1], firsts[1], RMAP_FILE);
     lost_count(n - got);
 }
 
