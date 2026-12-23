@@ -546,9 +546,10 @@ static long pressure_floor(void)
  * 64th for its page tables and reverse map records. Then take a page at a
  * time toward the minimum watermark, giving kswapd a turn to take the
  * clean FUSE pages, which MemAvailable does not count. Stop above the
- * minimum and give the memory back on exit. Fork before the part opens
- * its files, since each close of an inherited descriptor flushes the
- * file's pages.
+ * minimum, hold the memory until reclaim has freed some, which may not have
+ * run yet, and give it back on exit, with status 0 when the reading that
+ * ended the load was at the floor. Fork before the part opens its files,
+ * since each close of an inherited descriptor flushes the file's pages.
  */
 static pid_t memory_child(int *go)
 {
@@ -560,7 +561,7 @@ static pid_t memory_child(int *go)
     child = fork();
     require(child >= 0, "fork a child to use memory");
     if (!child) {
-        long avail, floor, free_kb;
+        long avail, floor, free_kb, now_kb;
         size_t take, most, off;
         volatile char *p;
 
@@ -577,14 +578,18 @@ static pid_t memory_child(int *go)
         for (off = 0; off < take; off += 4096) {
             p[off] = 1;
         }
-        while (off < most && meminfo_kb("MemFree:") > floor) {
+        free_kb = meminfo_kb("MemFree:");
+        while (off < most && free_kb > floor) {
             p[off] = 1;
             off += 4096;
             sched_yield();
+            free_kb = meminfo_kb("MemFree:");
         }
-        free_kb = meminfo_kb("MemFree:");
         dprintf(1, "fuse io: pressure took %zu KiB, %ld KiB free, floor %ld KiB\n", off / 1024,
                 free_kb, floor);
+        for (now_kb = free_kb; now_kb >= 0 && now_kb <= floor; now_kb = meminfo_kb("MemFree:")) {
+            sched_yield();
+        }
         _exit(free_kb >= 0 && free_kb <= floor ? 0 : 1);
     }
     close(pp[0]);
