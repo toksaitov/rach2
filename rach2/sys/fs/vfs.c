@@ -4007,10 +4007,98 @@ static int walk_takes_rest(const struct walk *w)
            !climbs(&w->cur, w->p) && !proc_walk_dot(&w->cur, w->p);
 }
 
-/** Walk from where the walk starts to the end of its path, one step of
- * `walk_rest` or `walk_step` at a time: 0, WALK_AGAIN, or a negative errno.
- * Under the big lock each step begins only while nothing has changed in the
- * sleeps of the last. */
+/** Whether every caller may search the directory `node` of `base`, a mount's
+ * base, with the attributes `st`: each class of its mode has the bit and it
+ * has no access list that takes it from one, as Linux's
+ * `acl_permission_check` asks first. */
+static int search_by_all(struct vfs_mount *base, void *node, const struct vfs_stat *st)
+{
+    int (*check)(struct vfs_mount *, void *, int, int) = base->type->ops->check_acl;
+
+    return (st->mode & (VFS_S_IFMT | 0111u)) == (VFS_S_IFDIR | 0111u) &&
+           (!base->sb_posixacl || !check || check(base, node, 1 | VFS_MAY_NOT_BLOCK, 0) == -EAGAIN);
+}
+
+/** Whether a mount may stand on the node `node` of `mnt`, in an RCU read
+ * section. */
+static int node_covered(const struct vfs_mount *mnt, const void *node)
+{
+    const struct vfs_mount *m = rcu_dereference(struct vfs_mount, *mount_chain(mnt, node));
+
+    while (m && (m->parent != mnt || m->covered != node)) {
+        m = rcu_dereference(struct vfs_mount, m->hash_next);
+    }
+    return m != NULL;
+}
+
+/** Whether a walk that reads may take plain steps where it stands
+ * (`walk_plain`): on a type whose attributes and names are read in the RCU
+ * section, with no rule of the mount's own on a search, no armed gate, and not
+ * at a root that a nameless mount is entered from. */
+static __inline__ int walk_plain_here(const struct vfs_mount *mnt, const void *node)
+{
+    const struct vfs_ops *ops = mnt->type->ops;
+
+    return ops->walk_attrs && !ops->lookup_rcu && !walk_by_table(mnt) &&
+           !vfs_mount_base(mnt)->permission && current_proc && !walk_gate_set() &&
+           !vfs_mount_gone(mnt) &&
+           (node != mnt->root || !*(volatile const uint32_t *)&mnt->nameless);
+}
+
+/**
+ * The plain steps of a walk that reads, which are nearly all of a path's: down
+ * through each directory whose name is in the name cache and which more of the
+ * path comes after, on one mount, with the name looked up where it stands in
+ * the path. Each reads and notes what `walk_step` does. It stops before the
+ * last name and before a step with something to it: a link, `.` or `..`, a
+ * mount, a name the cache lacks, a search permission that must be judged. For
+ * a walk that has no rules and records no path (`w->plain`).
+ */
+static void walk_plain(struct walk *w)
+{
+    struct vfs_mount *mnt = w->cur.mnt, *base = mount_base(mnt);
+    const struct vfs_ops *ops = mnt->type->ops;
+    struct vfs_stat st;
+    void *found;
+
+    if (!walk_plain_here(mnt, w->cur.node)) {
+        return;
+    }
+    ops->walk_attrs(w->cur.node, &st);
+    for (;;) {
+        const char *p = w->p, *rest;
+        size_t len;
+
+        while (*p == '/') {
+            p++;
+        }
+        len = k_part_len(p);
+        for (rest = p + len; *rest == '/'; rest++) {
+        }
+        if (!*rest || (w->last && p >= w->last) || len > VFS_NAME_MAX || w->dots.n == WALK_DOTS ||
+            (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
+            (!search_by_all(base, w->cur.node, &st) &&
+             may_search_as(mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, w->real, NULL) != 0) ||
+            dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, &found, w->seen) != 0) {
+            return;
+        }
+        ops->walk_attrs(found, &st);
+        if (!VFS_IS_DIR(st.mode) || node_covered(mnt, found)) {
+            w->seen->n--;
+            return;
+        }
+        w->hits++;
+        w->dots.up[w->dots.n++] = w->cur;
+        w->cur.node = found;
+        w->p = rest;
+    }
+}
+
+/** Walk from where the walk starts to the end of its path, by `walk_plain`
+ * and one step of `walk_rest` or `walk_step` at a time: 0, WALK_AGAIN, or a
+ * negative errno. Under the big lock each step begins only while nothing has
+ * changed in the sleeps of the last, and a type that takes the rest of a path
+ * is asked under it. */
 static int walk_path(struct walk *w)
 {
     int rc = 0;
