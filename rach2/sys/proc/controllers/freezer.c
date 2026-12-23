@@ -142,7 +142,8 @@ static void freezer_attach(struct cgroup *from, struct cgroup *to, struct proces
     struct process *t;
     int thawed = 0;
 
-    for (t = thread->tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, thread->tg)
+    {
         if (cgroup_live(t)) {
             thawed |= thread_set(t, to);
         }

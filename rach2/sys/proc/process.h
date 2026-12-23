@@ -1238,9 +1238,17 @@ static __inline__ unsigned int proc_work_take(process_t *t, unsigned int bits)
 #endif
 }
 
-/* The live processes, first to last; a walk is
- * `for (p = proc_list; p; p = p->next)`. */
+/* The published records, oldest first (`proc_for_each`). */
 extern process_t *proc_list;
+
+/** Walk every published record, oldest first, each in turn in `p`, as
+ * Linux's `for_each_process_thread` does: under the list lock, or in a read
+ * section of RCU, which must not sleep (lib/rcu.h). A record that leaves the
+ * list keeps its link to the next for a grace period, so a read section goes
+ * on past it, and may pass over a record published meanwhile. What a record
+ * points to has locks of its own (`task_lock`). A walk that must sleep at a
+ * record holds it (`proc_ref_get`) and looks for its place again. */
+#define proc_for_each(p) for ((p) = proc_list; (p) != NULL; (p) = (p)->next)
 
 /* Process 0, the record the boot and the debug shell run as; each
  * processor's idle task (smp.c) is another record, off the list. Unlike a
@@ -1283,6 +1291,21 @@ void proc_set_last_pid(uint32_t pid);
  * changes what it covers.
  */
 
+/** Walk the threads of the process `group`, oldest first, each in turn in
+ * `t`. The caller holds the list lock or the signal state's lock, both of
+ * which a change of the list takes, as Linux's changes of `thread_head` hold
+ * `tasklist_lock` and `siglock` (kernel/fork.c, copy_process; kernel/exit.c,
+ * __unhash_process); or the big lock. */
+#define tgroup_for_each(t, group) \
+    for ((t) = (group)->threads; (t) != NULL; (t) = (t)->group_link.next)
+
+/** Walk every record whose process group is `id`, a thread's as well as a
+ * leader's, a record being built and a zombie, newest first, each in turn
+ * in `p`, as Linux's `do_each_pid_task` walks a group's processes. The
+ * caller holds the list lock or the big lock. */
+#define pgrp_for_each(p, id) \
+    for ((p) = proc_group_member((id), NULL); (p) != NULL; (p) = proc_group_member((id), (p)))
+
 /** Take the list lock as a reader, with interrupts off: the flags for
  * `tasklist_read_unlock`. */
 uint32_t tasklist_read_lock(void);
@@ -1301,6 +1324,17 @@ void tasklist_write_unlock(uint32_t flags);
  * `p`, keeping the index by group and by session (`proc_group_held`). The
  * caller holds the big kernel lock. */
 void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid);
+
+/** Give every thread of the process `tg` the session `sid` and the process
+ * group `pgid` with the group's `serial` (`pgrp_serial`), under one hold of
+ * the list lock, so that a walk of a group finds the whole process in it or
+ * none. The caller holds the big kernel lock. */
+void proc_set_group_all(struct tgroup *tg, uint32_t sid, uint32_t pgid, uint64_t serial);
+
+/** The record of the process group `pgid` that follows `after` in the index
+ * by group, or its first for NULL (`pgrp_for_each`); NULL when there is no
+ * more. The caller holds the list lock or the big lock. */
+process_t *proc_group_member(uint32_t pgid, const process_t *after);
 
 /** Make `ppid` the parent of the record `p`, keeping the index by parent
  * that a wait walks (`proc_children`). The caller holds the big kernel

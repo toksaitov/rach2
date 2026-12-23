@@ -362,6 +362,18 @@ void kirq_restore(uint32_t flags)
     (void)flags;
 }
 
+/** The signal state's lock, which nothing contends in the model. */
+uint32_t signal_state_lock(void)
+{
+    return 0;
+}
+
+/** Let go of nothing: `signal_state_lock` took nothing. */
+void signal_state_unlock(uint32_t flags)
+{
+    (void)flags;
+}
+
 /** No tick runs here, so the CPU times are read without `timer_lock`. */
 uint32_t ptimer_times_lock(void)
 {

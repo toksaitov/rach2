@@ -477,7 +477,8 @@ static unsigned int move_threads(struct cgroup *from, struct cgroup *to,
     unsigned int n = 0;
     uint32_t irq = sched_lock_take();
 
-    for (p = thread->tg->threads; p; p = p->group_link.next) {
+    tgroup_for_each(p, thread->tg)
+    {
         if (cgroup_live(p)) {
             cgroup_get(to);
             p->cgroups = &to->css;
@@ -692,7 +693,8 @@ static int show_cgroup(struct procfs_text *t, int pid)
     if (p->pid == p->tgid) {
         struct process *thread;
 
-        for (thread = p->tg->threads; thread; thread = thread->group_link.next) {
+        tgroup_for_each(thread, p->tg)
+        {
             if (cgroup_live(thread)) {
                 p = thread;
                 break;

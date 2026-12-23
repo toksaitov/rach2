@@ -647,8 +647,9 @@ static uint32_t tsync_blocker(const process_t *self)
 {
     const process_t *t;
 
-    for (t = proc_list; t; t = t->next) {
-        if (t == self || t->tg != self->tg || t->state == PROC_ZOMBIE) {
+    tgroup_for_each(t, self->tg)
+    {
+        if (t == self || t->state == PROC_ZOMBIE) {
             continue;
         }
         if (t->seccomp_mode == SECCOMP_MODE_STRICT || !chain_has(self->seccomp, t->seccomp)) {
@@ -666,8 +667,9 @@ static void tsync_apply(process_t *self)
     struct seccomp_filter *was;
     process_t *t;
 
-    for (t = proc_list; t; t = t->next) {
-        if (t == self || t->tg != self->tg || t->state == PROC_ZOMBIE) {
+    tgroup_for_each(t, self->tg)
+    {
+        if (t == self || t->state == PROC_ZOMBIE) {
             continue;
         }
         was = t->seccomp;

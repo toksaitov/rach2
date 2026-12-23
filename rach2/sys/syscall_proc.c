@@ -515,8 +515,9 @@ static void sig_group_end(struct tgroup *tg, int32_t code, int self_too)
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == tg && (self_too || t != current_proc)) {
+    tgroup_for_each(t, tg)
+    {
+        if (self_too || t != current_proc) {
             sig_post_own(t, SIGKILL, &info);
         }
     }
@@ -1876,12 +1877,13 @@ static int exec_fs_shared(void)
 {
     const process_t *t;
     unsigned int sharers = 0;
+    uint32_t flags = tasklist_read_lock();
 
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == current_proc->tg && t->fs == current_proc->fs) {
-            sharers++;
-        }
+    tgroup_for_each(t, current_proc->tg)
+    {
+        sharers += t->fs == current_proc->fs;
     }
+    tasklist_read_unlock(flags);
     return current_proc->fs->refs > sharers;
 }
 
@@ -2354,19 +2356,23 @@ static int32_t exec_one_thread(void)
     struct tgroup *tg = current_proc->tg;
     struct k_siginfo info;
     process_t *t;
+    uint32_t flags;
 
     if (tg->exiting || tg->exec_task != NULL) {
         return -EAGAIN;
     }
     if (tg->live > 1) {
-        tg->exec_task = current_proc;
         k_memset(&info, 0, sizeof(info));
         info.code = SI_KERNEL;
-        for (t = proc_list; t; t = t->next) {
-            if (t->tg == tg && t != current_proc && t->state != PROC_ZOMBIE) {
+        flags = sig_irq_save();
+        tg->exec_task = current_proc;
+        tgroup_for_each(t, tg)
+        {
+            if (t != current_proc && t->state != PROC_ZOMBIE) {
                 sig_post_own(t, SIGKILL, &info);
             }
         }
+        sig_irq_restore(flags);
         (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
         tg->exec_task = NULL;
         if ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) {
@@ -5142,10 +5148,9 @@ static void sig_discard(process_t *target, uint64_t bits)
     process_t *t;
 
     target->tg->pending &= ~bits;
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == target->tg) {
-            t->sig_pending &= ~bits;
-        }
+    tgroup_for_each(t, target->tg)
+    {
+        t->sig_pending &= ~bits;
     }
     ptimer_discard(target->tg, bits);
 }
@@ -5174,10 +5179,8 @@ static void sig_job_control(process_t *target, int signo)
             process_t *parent = get_process(tg->leader->parent_pid);
 
             tg->stop = 0;
-            for (t = proc_list; t; t = t->next) {
-                if (t->tg != tg) {
-                    continue;
-                }
+            tgroup_for_each(t, tg)
+            {
                 t->stop_seen = 0;
                 if (t->state == PROC_STOPPED && t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
                     sched_make_ready(t);
@@ -5196,8 +5199,9 @@ static void sig_job_control(process_t *target, int signo)
         }
         ptrace_group_change(tg);
     } else if (signo == SIGKILL) {
-        for (t = proc_list; t; t = t->next) {
-            if (t->tg == tg && !(t->ptrace & PT_FROZEN)) {
+        tgroup_for_each(t, tg)
+        {
+            if (!(t->ptrace & PT_FROZEN)) {
                 sched_wake_stopped(t);
             }
         }
@@ -5234,8 +5238,9 @@ static process_t *sig_taker(process_t *target, int signo)
     if (sig_wants(target, KSIG_BIT(signo))) {
         return target;
     }
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == target->tg && sig_wants(t, KSIG_BIT(signo))) {
+    tgroup_for_each(t, target->tg)
+    {
+        if (sig_wants(t, KSIG_BIT(signo))) {
             return t;
         }
     }
@@ -5251,8 +5256,12 @@ static void sig_retarget(const process_t *self, uint64_t moved)
 {
     process_t *t;
 
-    for (t = proc_list; t && moved != 0; t = t->next) {
-        if (t != self && t->tg == self->tg && sig_wants(t, moved)) {
+    tgroup_for_each(t, self->tg)
+    {
+        if (moved == 0) {
+            break;
+        }
+        if (t != self && sig_wants(t, moved)) {
             sig_wake(t, moved);
             moved &= t->sig_blocked;
         }
@@ -5375,8 +5384,12 @@ static process_t *sig_fatal_taker(process_t *target, int signo, int whole)
     if (sig_wants_now(target, signo)) {
         return target;
     }
-    for (t = proc_list; t && whole; t = t->next) {
-        if (t->tg == target->tg && sig_wants_now(t, signo)) {
+    if (!whole) {
+        return NULL;
+    }
+    tgroup_for_each(t, target->tg)
+    {
+        if (sig_wants_now(t, signo)) {
             return t;
         }
     }
@@ -5912,18 +5925,20 @@ static int cred_may_signal(const process_t *target, int signo)
  * of range, and -EPERM if members exist but none may be signalled. signo 0
  * only probes. A member that has ended and is not yet reaped counts and
  * discards the signal, as on Linux. A kernel thread is in no group of a
- * process. */
+ * process. The list lock is held throughout, as Linux's callers of
+ * __kill_pgrp_info hold `tasklist_lock`. */
 static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, uint64_t serial)
 {
     int found = 0;
     int allowed = 0;
     process_t *p;
+    uint32_t flags = tasklist_read_lock();
 
-    for (p = proc_list; p; p = p->next) {
+    pgrp_for_each(p, (uint32_t)pgid)
+    {
         process_t *target = signal_process_target(p);
 
-        if (!target || proc_is_kthread(target) || (int)target->pgid != pgid ||
-            (serial != 0 && target->pgrp_serial != serial)) {
+        if (!target || proc_is_kthread(target) || (serial != 0 && target->pgrp_serial != serial)) {
             continue;
         }
         found = 1;
@@ -5942,6 +5957,7 @@ static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, ui
             signal_post_multi(target, signo, &info);
         }
     }
+    tasklist_read_unlock(flags);
     if (!found) {
         return -ESRCH;
     }
@@ -5960,13 +5976,16 @@ static int32_t kill_group(int pgid, int signo, const struct k_siginfo *given, ui
  * thread included, and fails only when it counts none (kernel/signal.c:
  * 1632-1645), the result is 0 when any process is found, permitted or
  * not, and -ESRCH when none is. A kernel thread and a process whose
- * threads have all ended take nothing. */
+ * threads have all ended take nothing. The list lock is held throughout, as
+ * kill_something_info holds `tasklist_lock`. */
 static int32_t kill_all(int signo)
 {
     int found = 0;
     process_t *p;
+    uint32_t flags = tasklist_read_lock();
 
-    for (p = proc_list; p; p = p->next) {
+    proc_for_each(p)
+    {
         process_t *target = signal_process_target(p);
 
         if (!target || target == proc_idle || target->tg == current_proc->tg ||
@@ -5981,6 +6000,7 @@ static int32_t kill_all(int signo)
             signal_post_multi(target, signo, &info);
         }
     }
+    tasklist_read_unlock(flags);
     return found ? 0 : -ESRCH;
 }
 
@@ -6985,9 +7005,9 @@ static void sig_group_stop(int signo)
     }
     tg->stop = (uint32_t)signo;
     proc_work_set(current_proc, WORK_SIGNAL);
-    for (t = proc_list; t; t = t->next) {
-        if (t != current_proc && t->tg == tg && t->state != PROC_UNUSED &&
-            t->state != PROC_ZOMBIE) {
+    tgroup_for_each(t, tg)
+    {
+        if (t != current_proc && t->state != PROC_UNUSED && t->state != PROC_ZOMBIE) {
             t->sig_woken = 1;
             sig_wake(t, 0);
         }
@@ -7654,33 +7674,23 @@ long sys_gettid(isr_params_t *params)
     return (int32_t)pid_seen_of(current_proc);
 }
 
-/** Give every thread of the process of `p` the session `sid` and the
- * process group `pgid`, which are the process's, and the group's `serial`
- * (`pgrp_serial` in process.h). */
-static void group_set_ids(const process_t *p, uint32_t sid, uint32_t pgid, uint64_t serial)
-{
-    process_t *t;
-
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == p->tg) {
-            proc_set_group(t, sid, pgid);
-            t->pgrp_serial = serial;
-        }
-    }
-}
-
 /** The `pgrp_serial` of the process group `pgid` in the session `sid`,
  * which a member has, or 0 when the session has no such group. */
 static uint64_t pgrp_serial_in_session(uint32_t pgid, uint32_t sid)
 {
     const process_t *p;
+    uint32_t flags = tasklist_read_lock();
+    uint64_t serial = 0;
 
-    for (p = proc_list; p; p = p->next) {
-        if (p->pgid == pgid && p->sid == sid) {
-            return p->pgrp_serial;
+    pgrp_for_each(p, pgid)
+    {
+        if (p->sid == sid) {
+            serial = p->pgrp_serial;
+            break;
         }
     }
-    return 0;
+    tasklist_read_unlock(flags);
+    return serial;
 }
 
 /**
@@ -7709,7 +7719,8 @@ long sys_setsid(isr_params_t *params)
     if (proc_group_held(current_proc->tgid, 0, 1, NULL)) {
         return -EPERM;
     }
-    group_set_ids(current_proc, current_proc->tgid, current_proc->tgid, current_proc->tg->serial);
+    proc_set_group_all(current_proc->tg, current_proc->tgid, current_proc->tgid,
+                       current_proc->tg->serial);
     current_proc->tg->tty_detached = 0;
     autogroup_setsid(current_proc);
     return (int32_t)pid_seen(current_proc->tgid);
@@ -7773,7 +7784,7 @@ long sys_setpgid(isr_params_t *params)
     if (serial == 0) {
         return -EPERM;
     }
-    group_set_ids(target, target->sid, (uint32_t)pgid, serial);
+    proc_set_group_all(target->tg, target->sid, (uint32_t)pgid, serial);
     return 0;
 }
 
@@ -8403,6 +8414,7 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
 {
     int slot = rlimit_slot(resource);
     process_t *t;
+    uint32_t flags;
 
     if (slot < 0) {
         return 0;
@@ -8416,12 +8428,13 @@ static int rlimit_set(process_t *p, uint32_t resource, unsigned long cur, unsign
     if (slot == RLIM_NOFILE && max > (unsigned long)fd_nr_open) {
         return -EPERM;
     }
-    for (t = proc_list; t; t = t->next) {
-        if (t->tg == p->tg) {
-            t->rlim[slot].cur = cur;
-            t->rlim[slot].max = max;
-        }
+    flags = tasklist_read_lock();
+    tgroup_for_each(t, p->tg)
+    {
+        t->rlim[slot].cur = cur;
+        t->rlim[slot].max = max;
     }
+    tasklist_read_unlock(flags);
     return 0;
 }
 
@@ -10777,15 +10790,19 @@ long sys_getpriority(isr_params_t *params)
     uint32_t who = prio_who(which, (uint32_t)SC_ARG(params, 1));
     process_t *p;
     int32_t best = -ESRCH;
+    uint32_t flags;
 
     if (which < PRIO_PROCESS || which > PRIO_USER) {
         return -EINVAL;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (prio_target(p, which, who) && 20 - p->nice > best) {
             best = 20 - p->nice;
         }
     }
+    tasklist_read_unlock(flags);
     return best;
 }
 
@@ -10816,6 +10833,7 @@ long sys_setpriority(isr_params_t *params)
     int32_t nice = (int32_t)SC_ARG(params, 2);
     process_t *p;
     int32_t rc = -ESRCH;
+    uint32_t flags;
 
     if (which < PRIO_PROCESS || which > PRIO_USER) {
         return -EINVAL;
@@ -10826,7 +10844,9 @@ long sys_setpriority(isr_params_t *params)
     if (nice > NICE_MAX) {
         nice = NICE_MAX;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (!prio_target(p, which, who)) {
             continue;
         }
@@ -10844,6 +10864,7 @@ long sys_setpriority(isr_params_t *params)
         }
         sched_set_nice(p, nice);
     }
+    tasklist_read_unlock(flags);
     return rc;
 }
 
@@ -10909,6 +10930,7 @@ long sys_ioprio_set(isr_params_t *params)
     uint32_t who = prio_who(which - 1, (uint32_t)SC_ARG(params, 1));
     process_t *p;
     int32_t rc;
+    uint32_t flags;
 
     if (which < IOPRIO_WHO_PROCESS || which > IOPRIO_WHO_USER) {
         return -EINVAL;
@@ -10918,17 +10940,21 @@ long sys_ioprio_set(isr_params_t *params)
         return rc;
     }
     rc = -ESRCH;
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         if (!prio_target(p, which - 1, who)) {
             continue;
         }
         if (!proc_capable(current_proc, CAP_SYS_NICE) && p->ruid != current_proc->euid &&
             p->ruid != current_proc->ruid) {
-            return -EPERM;
+            rc = -EPERM;
+            break;
         }
         p->ioprio = (uint16_t)SC_ARG(params, 2);
         rc = 0;
     }
+    tasklist_read_unlock(flags);
     return rc;
 }
 
@@ -10947,11 +10973,14 @@ long sys_ioprio_get(isr_params_t *params)
     uint32_t who = prio_who(which - 1, (uint32_t)SC_ARG(params, 1));
     process_t *p;
     int32_t best = -ESRCH;
+    uint32_t flags;
 
     if (which < IOPRIO_WHO_PROCESS || which > IOPRIO_WHO_USER) {
         return -EINVAL;
     }
-    for (p = proc_list; p; p = p->next) {
+    flags = tasklist_read_lock();
+    proc_for_each(p)
+    {
         int32_t prio, a, b;
 
         if (!prio_target(p, which - 1, who)) {
@@ -10966,6 +10995,7 @@ long sys_ioprio_get(isr_params_t *params)
         b = prio >> 13 == IOPRIO_CLASS_NONE ? IOPRIO_BE_NORM : prio;
         best = a < b ? a : b;
     }
+    tasklist_read_unlock(flags);
     return best;
 }
 

@@ -359,6 +359,38 @@ void proc_set_group(process_t *p, uint32_t sid, uint32_t pgid)
     tasklist_write_unlock(flags);
 }
 
+void proc_set_group_all(struct tgroup *tg, uint32_t sid, uint32_t pgid, uint64_t serial)
+{
+    uint32_t flags = tasklist_write_lock();
+    process_t *t;
+
+    tgroup_for_each(t, tg)
+    {
+        group_remove(t);
+        t->sid = sid;
+        t->pgid = pgid;
+        t->pgrp_serial = serial;
+        group_insert(t);
+    }
+    tasklist_write_unlock(flags);
+}
+
+process_t *proc_group_member(uint32_t pgid, const process_t *after)
+{
+    process_t *p = NULL;
+
+    index_assert_held();
+    if (after) {
+        p = after->pgid_next;
+    } else if (pid_capacity) {
+        p = pgid_table[pgid & (pid_capacity - 1)];
+    }
+    while (p && p->pgid != pgid) {
+        p = p->pgid_next;
+    }
+    return p;
+}
+
 int proc_group_held(uint32_t id, int sessions, int unused, const process_t *gone)
 {
     const process_t *p;
@@ -1112,12 +1144,13 @@ static struct fs_struct *fs_new(void)
  * the list's reference, and count it as a fork. */
 static void proc_publish(process_t *p)
 {
-    uint32_t flags;
+    uint32_t flags, irq;
 
     p->refs = 1;
     flags = tasklist_write_lock();
     p->prev = proc_tail;
     p->next = NULL;
+    k_barrier(); /* a walk under RCU finds the record whole */
     if (proc_tail) {
         proc_tail->next = p;
     } else {
@@ -1126,7 +1159,9 @@ static void proc_publish(process_t *p)
     proc_tail = p;
     pid_insert(p);
     group_insert(p);
+    irq = signal_state_lock();
     chain_append(&p->tg->threads, p, KEY_GROUP);
+    signal_state_unlock(irq);
     pid_records++;
     tasklist_write_unlock(flags);
     process_count_fork();
@@ -1284,7 +1319,7 @@ void proc_ref_put(process_t *p)
 void free_process(process_t *proc)
 {
     struct fs_struct *fs;
-    uint32_t flags;
+    uint32_t flags, irq;
 
     if (!proc) {
         return;
@@ -1301,7 +1336,9 @@ void free_process(process_t *proc)
     key_remove(proc, KEY_PARENT);
     key_remove(proc, KEY_TRACER);
     if (proc->tg && proc->group_link.prev != NULL) {
+        irq = signal_state_lock();
         chain_unlink(&proc->tg->threads, proc, KEY_GROUP);
+        signal_state_unlock(irq);
     }
     tasklist_write_unlock(flags);
     if (proc->tg) {
@@ -1620,7 +1657,8 @@ void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *s
 
     *user = tg->utime;
     *sys = tg->stime;
-    for (t = tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, tg)
+    {
         *user += t->utime;
         *sys += t->stime;
     }
@@ -1641,7 +1679,8 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
 
     *minor = tg->min_flt;
     *major = tg->maj_flt;
-    for (t = tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, tg)
+    {
         *minor += t->min_flt;
         *major += t->maj_flt;
     }
@@ -1654,7 +1693,8 @@ void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *
 
     *voluntary = tg->nvcsw;
     *involuntary = tg->nivcsw;
-    for (t = tg->threads; t; t = t->group_link.next) {
+    tgroup_for_each(t, tg)
+    {
         *voluntary += t->nvcsw;
         *involuntary += t->nivcsw;
     }
