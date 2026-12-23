@@ -8,15 +8,18 @@
  * first reserves a number, and gives it back when it fails or begins again.
  * If the kernel then still took the number for held by that call, the next
  * thread to get it would close its file and find it open. The rows make such
- * calls from CALLERS threads, while the main thread CLOSES times writes a
- * file, closes it and executes it. The text is no program, so execve must
- * answer ENOEXEC; ETXTBSY says that the file is still open for writing:
+ * calls from CALLERS threads, CALLED of them at least, while the main thread
+ * CLOSES times or more writes a file, closes it and executes it. The text is
+ * no program, so execve must answer ENOEXEC; ETXTBSY says that the file is
+ * still open for writing:
  *
  *     relative    new files opened by a name in the working directory
  *     absolute    new files opened by their whole path
  *     missing     opens of files that are not there
  *     pipe        pipe with an address that cannot be written
  *     socketpair  socketpair with such an address
+ *     range       close_range of many removed files, whose first number is
+ *                 free while the call frees the blocks of the rest
  *
  * The other rows ask that a call in progress keeps its file:
  *
@@ -49,8 +52,10 @@
 #include <unistd.h>
 
 #define CALLERS 3u
-#define CLOSES  2000u
+#define CLOSES  2000u /* the main thread's closes in a row, at least */
+#define CALLED  200u  /* the callers' calls in it, at least */
 #define REUSES  4000u
+#define RANGE   32     /* the descriptors one caller of `range` opens and closes */
 #define BLOCK   65536u /* the bytes of a file that a read of `reused` takes */
 #define WRITTEN 'w'    /* what its writes put after them */
 
@@ -156,13 +161,43 @@ static void bad_pair(unsigned self, uint32_t n)
     }
 }
 
+/** `range`: open RANGE files, write and remove them, and close each run of
+ * numbers that follow one another by one close_range, so that none but the
+ * caller's are closed. The close of such a file frees its blocks and may
+ * sleep, which lets the other threads at the numbers already free. */
+static void close_many(unsigned self, uint32_t n)
+{
+    static const char text[4096];
+    char name[16];
+    int fd[RANGE], i, first;
+
+    (void)n;
+    snprintf(name, sizeof(name), "new.%u", self);
+    for (i = 0; i < RANGE; i++) {
+        fd[i] = open(name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd[i] < 0 || write(fd[i], text, sizeof(text)) != (ssize_t)sizeof(text) ||
+            unlink(name) != 0) {
+            refused("the files of range");
+        }
+    }
+    for (first = 0, i = 1; i <= RANGE; i++) {
+        if (i < RANGE && fd[i] == fd[i - 1] + 1) {
+            continue;
+        }
+        if (syscall(SYS_close_range, fd[first], fd[i - 1], 0) != 0) {
+            fail("range", "close_range");
+        }
+        first = i;
+    }
+}
+
 /* The rows of a number given back. */
 static const struct way {
     const char *name;
     void (*call)(unsigned self, uint32_t n);
 } WAYS[] = {
     {"relative", by_name}, {"absolute", by_path},    {"missing", missing},
-    {"pipe", bad_pipe},    {"socketpair", bad_pair},
+    {"pipe", bad_pipe},    {"socketpair", bad_pair}, {"range", close_many},
 };
 #define NWAYS ((unsigned)(sizeof(WAYS) / sizeof(WAYS[0])))
 
@@ -218,7 +253,7 @@ static void given_back(const struct way *w)
             refused("pthread_create");
         }
     }
-    for (n = 0; n < CLOSES; n++) {
+    for (n = 0; n < CLOSES || calls < CALLED; n++) {
         busy += (uint32_t)late(path);
     }
     stop = 1;

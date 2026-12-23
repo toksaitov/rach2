@@ -13,6 +13,7 @@ musl/devtest manual device test
 musl/hdaprobe manual audio path and rate diagnostic
 musl/hello manual musl startup smoke test
 musl/inotifyclosemusl manual check of the big lock's holds of inotify's last closes beside 100000 watches: an exit that closes 1000 watched files, and the close of an instance of 50000 watches, which must let go of the lock between batches (rach2/sys/io/Readme.md)
+musl/inotifyloadmusl manual check that inotify loses no event and reports none twice or late while watches come and go beside the calls it reports, on ext2 and tmpfs, on both architectures (rach2/sys/io/Readme.md)
 musl/kvmipimusl manual load of a halted vCPU's wakes by IPI and by INIT and SIPI (rach2/sys/kvm/Readme.md)
 musl/wakemusl manual measure of the yield spin's calls and of the futex and epoll wakes beside Linux in the same QEMU (dev-log/84-locks/84-151.md)
 musl/mutexmusl manual measure of a briefly held kernel mutex, the Unix socket's receive lock, from one to four processors beside Linux in the same QEMU (dev-log/84-locks/84-165.md)
@@ -34,6 +35,7 @@ musl/swapmusl manual swap check: a partition and a swap file on ext2 past the ma
 musl/swapoffmusl manual swapoff check: no room, under overcommit 2 and 0, and swapoff while processes fork, fault and exit on swapped pages (swapon(2))
 musl/swapvmamusl manual swap check: pages out of memory moved, shrunk, grown and split by mremap and made read-only, PROT_NONE and writable by mprotect, alone, shared with a child and beside a thread, on both architectures (rach2/sys/mm/Readme.md)
 musl/latemusl manual check that a page's translation reclaim has yet to flush serves no access after madvise, munmap, mprotect, mremap, fork or a hole punched changed the page, on both architectures (rach2/sys/mm/Readme.md)
+musl/tmpwalkmusl manual check that a path through a tmpfs leads to the right file while directories are exchanged, links and files replaced and mounts and ACLs changed beside the walk, and that nothing removed stays in memory, on both architectures (rach2/sys/fs/tmpfs.Readme.md)
 musl/forkfilemusl manual check that a fork's child finds in each mapping of a file what its parent has there, private, shared, written, cut and with its written pages in swap, on both architectures (rach2/sys/mm/Readme.md)
 musl/forkyieldmusl manual check that a fork gives its child the memory of one moment while a thread or another process changes it, by munmap, mmap, madvise, mprotect, mremap, a collapse, a second fork, swapoff, a truncation, stores, reads, exit and exec, on both architectures (rach2/sys/mm/Readme.md)
 musl/cowracemusl manual check that threads which break copy-on-write together lose no store and read no replaced page beside madvise, munmap, mprotect, mremap, fork, a collapse, a pin, reclaim, exec and exit, on both architectures (rach2/sys/mm/Readme.md)
