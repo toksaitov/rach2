@@ -965,9 +965,10 @@ static void big_give(int taken)
     }
 }
 
-/** Report the events `mask` of the description `ofd` to inotify, under the
- * big lock, which is taken unless the caller holds it, and only when a
- * watch may want one of them (`inotify_desc_wanted`). */
+/** Report the events `mask` of the description `ofd` to inotify, only when a
+ * watch may want one of them (`inotify_desc_wanted`): under inotify's own lock
+ * for a file, whose number and directory the description has, and under the big
+ * lock, taken unless the caller holds it, for a device, whose node is asked. */
 static void desc_told(struct open_file *ofd, uint32_t mask)
 {
     int big;
@@ -975,7 +976,7 @@ static void desc_told(struct open_file *ofd, uint32_t mask)
     if (!inotify_desc_wanted(ofd, mask)) {
         return;
     }
-    big = big_take();
+    big = ofd->vmnt ? 0 : big_take();
     inotify_desc(ofd, mask);
     big_give(big);
 }
@@ -1832,6 +1833,22 @@ static int ofd_append_only(const struct open_file *ofd);
 static int fd_change_lock(int fd);
 static int rw_call_lock(const fd_entry_t *e, uint32_t free);
 
+/** Take the pages past `size` bytes of the file `ino` of `mnt`, which was just
+ * cut there, from its shared mappings (`filemap_file_truncated`), whose record
+ * the big lock keeps: it is taken, unless the caller holds it, only for a file
+ * that is mapped. The caller holds the file's lock where the type has one. */
+static void file_cut_mapped(const struct vfs_mount *mnt, uint64_t ino, uint64_t size)
+{
+    int big;
+
+    if (!filemap_disk_mapped(mnt, ino)) {
+        return;
+    }
+    big = big_take();
+    filemap_file_truncated(mnt, ino, size);
+    big_give(big);
+}
+
 /**
  * Clear set-id bits according to `write_kill_setid` once the file system has
  * taken the length, so that a refused one, a sealed memfd's among them, changes
@@ -1842,8 +1859,7 @@ static int rw_call_lock(const fd_entry_t *e, uint32_t free);
  * mappings lose pages past the new end (`filemap_file_truncated`), under the
  * file's lock on a type whose changes take it (`file_lock`), so that no
  * write-back of a mapped page past the new end comes between the two and no
- * fault brings one in again; the pages are cut under the big lock, taken when
- * the caller lacks it, as is inotify's report. A length that grows the file
+ * fault brings one in again (`file_cut_mapped`). A length that grows the file
  * past the caller's RLIMIT_FSIZE is -EFBIG with SIGXFSZ, judged under the same
  * locks (`fsize_growth_refused`), and on FAT32 and exFAT under the namespace
  * lock (`size_ns_lock`); a shrink is never refused. 0 or a negative errno.
@@ -1852,7 +1868,7 @@ static long ftruncate_fd(int fd, long long length)
 {
     fd_entry_t *entry;
     struct vfs_ref file;
-    int own, ns, big = 0;
+    int own, ns;
     int rc, kill = 0;
 
     if (!current_proc) {
@@ -1894,19 +1910,17 @@ static long ftruncate_fd(int fd, long long length)
         kill = write_kill_setid(entry->ofd);
     }
     size_ns_unlock(entry->ofd, ns);
-    if (rc == 0 && own && filemap_disk_mapped(entry->ofd->vmnt, entry->ofd->ino)) {
-        big = big_take();
-        filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
+    if (rc == 0 && own) {
+        file_cut_mapped(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
     }
     file_unlock(&file, own);
     fd_ofd_unlock(entry->ofd);
     if (rc == 0) {
         if (!own) {
-            filemap_file_truncated(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
+            file_cut_mapped(entry->ofd->vmnt, entry->ofd->ino, (uint64_t)length);
         }
         desc_told(entry->ofd, IN_MODIFY);
     }
-    big_give(big);
     return rc != 0 ? rc : kill;
 }
 
@@ -4055,15 +4069,16 @@ static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 /**
  * Clear the set-id bits and remove the file capabilities before changing a
  * held file's data or size; CAP_FSETID keeps the former alone. The caller
- * holds the file's write and node locks where its type has them. Returns 0,
- * or the error of reading or storing either.
+ * holds the file's write and node locks where its type has them, and the big
+ * lock on a type that does not set `writes_unlocked`. Returns 0, or the error
+ * of reading or storing either.
  */
 static int write_kill_setid(struct open_file *ofd)
 {
     struct vfs_mount *mnt = ofd->vmnt;
     struct vfs_stat st;
     uint32_t clear;
-    int rc, big;
+    int rc;
 
     rc = filecap_kill(mnt, ofd->vnode);
     if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
@@ -4077,7 +4092,6 @@ static int write_kill_setid(struct open_file *ofd)
     if (!clear) {
         return 0;
     }
-    big = big_take();
     if (mnt_is_root(vfs_mount_base(mnt))) {
         krffs_node_t *node = ofd->vnode;
         krffs_node_t head;
@@ -4098,7 +4112,6 @@ static int write_kill_setid(struct open_file *ofd)
             attr_told_desc(ofd, IN_ATTRIB, 0);
         }
     }
-    big_give(big);
     return rc;
 }
 
@@ -7265,11 +7278,13 @@ static int named_parent(const char *name, const struct vfs_mount *mnt, uint64_t 
  * description those of the open's `name`, or with NULL those of the path the
  * description has recorded, when they are the file opened (`named_parent`),
  * which walks the path under the big lock. The first two need it only where the
- * type does.
+ * type does. The name is stored last, since a descriptor already published may
+ * be used by another thread, whose report reads it with no lock (`desc_told`,
+ * `attr_told_desc`).
  */
 static void open_record_parent(struct open_file *ofd, const char *name)
 {
-    char *page = NULL;
+    char *page = NULL, *copy;
     char leaf[VFS_NAME_MAX + 1];
     struct vfs_mount *mnt;
     uint64_t dir_ino, ino;
@@ -7294,10 +7309,12 @@ static void open_record_parent(struct open_file *ofd, const char *name)
         return;
     }
     len = (uint32_t)k_strlen(leaf);
-    ofd->leaf = kmalloc(len + 1);
-    if (ofd->leaf) {
-        k_memcpy(ofd->leaf, leaf, len + 1);
+    copy = kmalloc(len + 1);
+    if (copy) {
+        k_memcpy(copy, leaf, len + 1);
         ofd->parent_ino = dir_ino;
+        k_barrier();
+        ofd->leaf = copy;
     }
 }
 
@@ -7358,7 +7375,8 @@ static void attr_told(const char *name, struct vfs_mount *mnt, void *node, uint3
 /**
  * `attr_told` for a change made through the description `ofd`: its
  * directory's watches hear of it when its open recorded the directory and
- * name (`open_record_parent`), and with `self` its own watches as well.
+ * name (`open_record_parent`), and with `self` its own watches as well. Takes
+ * inotify's lock alone.
  */
 static void attr_told_desc(struct open_file *ofd, uint32_t mask, int self)
 {
@@ -7454,8 +7472,8 @@ static void open_done(int fd, const char *name, int flags)
  * done to the description before the entry is published, as Linux's
  * `vfs_open` reports the open before `fd_install` (fs/open.c): once
  * published, another thread may close the descriptor and open another file
- * in its slot. The big lock is taken for a report a watch may want, and for a
- * directory whose name has left the name cache. The path `name` is recorded
+ * in its slot. The big lock is taken only for a directory whose name has left
+ * the name cache, while a watch may want it. The path `name` is recorded
  * unless it is NULL, for a description that has its own already. The
  * descriptor, or a negative errno with everything given back.
  */
@@ -7791,8 +7809,8 @@ static int32_t open_cached_path(char *path, struct unlocked_path *up, int flags)
  * descriptor or a negative errno; or CALL_LOCKED for every other open, which
  * `do_open` makes under the big lock. When an absolute path already
  * reserved a descriptor, CALL_LOCKED leaves it in `*reserved` for that walk to
- * use. inotify's report of the open takes the big lock when a watch may want it
- * (`open_install_unlocked`). An absolute `raw` is already canonical with its
+ * use. inotify's report of the open is `open_install_unlocked`'s. An absolute
+ * `raw` is already canonical with its
  * ending in `end`. O_PATH takes the same walk with no file open
  * (`open_cached_path`).
  */
