@@ -21,11 +21,15 @@ It reads one list after another and one file after another, at most 128 KiB
 at a time, and gives way when it sees other disk activity:
 .Bl -bullet
 .It
-It begins, and after another program has read from a disk goes on, once the
-disks have transferred at most 32 KiB for others within half a second and
-have no request in progress.
-It looks after each of its own reads.
+It begins, and after sustained disk activity goes on, once the disks have
+read at most 32 KiB and written at most 128 KiB for others within half a
+second and have no request in progress.
+It looks after each of its own reads and allows the same amounts of other
+transfers in each half-second accounting window.
 These counts are estimates of the other programs' transfers.
+A request still in progress alone makes the reader rest for 20 ms.
+If it then finds the disks still busy, too many sectors transferred or the
+rest ended late, it rests for half a second at a time as above.
 .It
 It ends two minutes after its start, whatever it has read by then.
 .It
@@ -65,7 +69,7 @@ turns the service off at the next switch.
 .It Ev RACH2_READ_AHEAD_TRACE
 When set, print the disk counts and elapsed time for each pause and each
 rest that is not quiet.
-The counts are in sectors of 512 bytes.
+The counts are in sectors of 512 bytes, with read and write counts separate.
 .El
 .Sh EXIT STATUS
 0 when the lists were read, or the memory or the two minutes ended the reading,
