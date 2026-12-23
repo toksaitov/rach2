@@ -6,7 +6,7 @@
 
 Pressure-vessel makes a private root for each container, including the one in which Steam runs its web helper. It changes the tree to use the graphics libraries of the running host. The runtime's maintainer describes the copy in `var/tmp-*` and its collection at the next container start in [steam-runtime #495](https://github.com/ValveSoftware/steam-runtime/issues/495). A live container's `pressure-vessel-adverb` holds a lock on its copy's `.ref`, so a concurrent start must leave it alone. The copies are made again to account for changes to the host's libraries and their search paths ([#704](https://github.com/ValveSoftware/steam-runtime/issues/704)). Keeping a copy for reuse would need a new rule in pressure-vessel for when to invalidate it.
 
-`PRESSURE_VESSEL_VARIABLE_DIR` and `PRESSURE_VESSEL_COPY_RUNTIME_INTO` are the environment variables the maintainer names for moving the variable data. A runtime on the same file system as its variable directory can share its files by hard links. Moving only the variable directory to tmpfs may make a private copy of the bytes of the libraries on every start ([#552](https://github.com/ValveSoftware/steam-runtime/issues/552)). A comparison should also put both the original runtime and its temporary trees in one tmpfs, with the cost of filling it measured separately. Steam's download, installed client, games, saved files and settings stay on the data partition.
+`PRESSURE_VESSEL_VARIABLE_DIR` is the environment variable the maintainer names for moving the variable data. The installed tool also calls `PRESSURE_VESSEL_COPY_RUNTIME_INTO` a deprecated alias. Its low-level `--no-copy-runtime` option suppresses the copy; the Steam client's generated `run` script unconditionally requests one. There is no supported reuse of an old mutable copy in the client's launcher. A runtime on the same file system as its variable directory can share its files by hard links. Moving only the variable directory to tmpfs may make a private copy of the bytes of the libraries on every start ([#552](https://github.com/ValveSoftware/steam-runtime/issues/552)). A comparison should also put both the original runtime and its temporary trees in one tmpfs, with the cost of filling it measured separately. Steam's download, installed client, games, saved files and settings stay on the data partition.
 
 ## Measurements on Rach2
 
@@ -30,6 +30,50 @@ The ten starts consist of five consecutive starts with the tree on disk and five
 The original disk tree was `tmp-3SPJ03` before and after the bind; the tree reached through the bind after the last memory start was `tmp-786K03`. All ten starts drew the sign-in window. Putting the whole runtime in tmpfs took five seconds and 658,583,552 bytes (628 MiB) of allocated pages, and 23,737 inodes. The pages and the inode count were the same after each start. From just before the fill to the end of the five starts, `/proc/meminfo`'s Shmem rose by 694,360 KiB and Slab by 170,676 KiB, including the rest of the machine's activity. Part of the memory was the old platform (316 MiB in `du`), which the benchmark also copied and which the active `run` did not name. The new platform alone was 316 MiB and the pressure-vessel tree 8.9 MiB on ext2.
 
 A single start with only the variable directory on tmpfs, set by the documented environment variable, took 16.130 s to the drawn window. The new temporary tree appeared there, with 280,379,392 bytes (267 MiB) of pages and 8,940 inodes. Its data was copied across file systems. The whole-runtime method preserves hard links but retains a second copy of the original runtime too. At the measured medians the gain is 1.92 s per start and would take three starts to pay for the five-second fill. The ranges overlap widely. Keeping the runtime in tmpfs by default would charge this memory to every Steam session, including one that starts only once. It would also need to keep a persistent source outside the mount, ensure that Steam does not install an update into memory alone, and drop the memory copy once the session ends. The experiment covers the Steam client alone.
+
+### Five alternating pairs after the host limit was removed
+
+A host limit from 07:44 to 08:04 froze the guests in intervals of up to 38 ms. The manager withdrew the elapsed-time measurements made during it. The first five-and-five starts above were before the limit. After it was removed, the new guest ran [paired-memory.sh](steam-start/paired-memory.sh), with both source platforms and the temporary tree copied to one 2 GiB tmpfs as before. Its QEMU main thread and the first reported worker thread had affinity 12-21 when checked at 08:08:43; all its threads then had that affinity explicitly set. The guest ran alone for this task. Host load is the one, five and fifteen minute load just before each launch. The rounds were disk then memory, memory then disk, in turn. The second disk start failed to draw a window, as [window-failure.md](steam-start/window-failure.md) records. The guest's cgroup was stopped, the benchmark desktop restarted and the tmpfs filled again. The retry is the second disk figure below. The rest of the pairs finished.
+
+| Pair | Disk seconds | Host load | Memory seconds | Host load |
+| --- | ---: | --- | ---: | --- |
+| 1 | 23.063 | 37.92, 37.50, 25.59 | 6.212 | 32.13, 36.04, 25.60 |
+| 2 | 13.382 | 35.21, 34.47, 27.25 | 5.447 | 29.14, 35.12, 25.52 |
+| 3 | 13.892 | 33.10, 34.03, 27.30 | 6.034 | 29.09, 32.95, 27.15 |
+| 4 | 12.985 | 26.52, 31.75, 27.02 | 7.292 | 27.71, 32.38, 27.09 |
+| 5 | 13.593 | 26.04, 31.21, 26.97 | 7.452 | 27.95, 31.15, 27.08 |
+| Median | 13.593 | | 6.212 | |
+
+The median difference is 7.381 s. Every successful disk round was slower than every memory round. The two fills of the runtime from disk took 7 and 1 s, the second with the disk's cache warm. Memory stayed at 628 MiB of allocated pages and 23,737 inodes, and the tmpfs's temporary name changed at every start. This gives a clear reason to try the full-runtime form on the Lenovo, where m1's measured upper bound from the two stages is 5.5 s of a 17.9 s start (2.0 s removing and 3.5 s making the copy, mostly kernel work). His figure is from [#6858](https://github.com/toksaitov/rach2/issues/6858), passed on by the manager at 08:10. The single variable-only start above, where the runtime stayed on the disk, spent 267 MiB and did not show a gain; the data of the libraries must cross mounts each start. The full-runtime form puts both sources and copies on one mount, leaving hard links available, so the removal and the creation of the copy both reach tmpfs.
+
+For the owner's trial use the test account's `~/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt` as the runtime, create a mode-0700 tmpfs of size 2 GiB at a new directory in the account's home, give the directory to the account, copy the entire runtime to `runtime` in that mount with `cp -a` and bind the copy over the original runtime. `PRESSURE_VESSEL_VARIABLE_DIR` is the runtime's `var` beside its `run` script and is already the default. Use the bind for the memory starts and unmount it for the disk starts. End every Steam process of the account before changing the mount or allowing Steam to update. Unmount the bind first, then the tmpfs, and remove its mount point after the trial, including if the account logs out; logout alone does not remove these mounts. If only the variable directory is moved, set `PRESSURE_VESSEL_VARIABLE_DIR` to a mode-0700 directory in the tmpfs, without the bind. The tmpfs size is a limit, not a reservation. Rach2 may swap tmpfs pages, and a full tmpfs gives ENOSPC. If the copy fails or memory pressure makes this form unsuitable, leave the disk runtime in use. The persistent runtime is not updated through a temporary bind. An adopted launcher would need a compatible logout cleanup and version check as well as memory-pressure handling.
+
+### Making the next copy
+
+A fresh second guest, after the host reset, used the same 2109e501ce kernel, 4 processors, 8 GiB and free flushes. The generation and disk were rebuilt with a new test key, with Nix restricted to two build cores and one builder, and only this guest ran for the task. The first update and a warm start with `STEAM_LINUX_RUNTIME_VERBOSE=1`, `STEAM_LINUX_RUNTIME_LOG=1` and `STEAM_LINUX_RUNTIME_LOG_DIR` were during the host's invalid timing interval (07:44 to 08:04). Their times are discarded. The client left no runtime log in the specified directory; those switches are used by `_v2-entry-point` but that path of the running Steam client produced no such record.
+
+[copy-trace.py](steam-start/copy-trace.py) followed native-number calls of unlink/rmdir, link, mkdir and symlink, reading the machine's cumulative `bkl/calls` each tenth of a second and keeping the wait samples. It ran on the disk and drew the window in 13.26 s, with host load 45.96, 38.38, 25.25. Large bursts of names are the work of the pressure-vessel process, sampled from 0.86 to 7.57 s, with the outer Steam waiting for it. The calls of other threads and the same numbers of compatibility calls are also in the counts. The table uses the nearest samples on either side of a burst, so its boundaries are within about a tenth of a second.
+
+| Stage | Seconds since start | Duration, s | What changed |
+| --- | --- | ---: | --- |
+| Old runtime's removal | 0.81 to 4.22 | 3.41 | 8,937 removals |
+| Making the new runtime tree | 4.12 to 5.43 | 1.31 | 6,606 links, 1,252 mkdirs, 1,528 symlinks (including the few other threads' calls) |
+| Host libraries and remaining setup | 5.43 to 7.57 | 2.14 | Second burst of some 890 removals and more links, symlinks and mkdirs |
+| Client initialization | 7.68 to 10.26 | 2.58 | Main sleeps and polls, worker runs |
+| Web helper to drawn window | 10.26 to 13.26 | 3.00 | Web helper and its renderers run, other threads poll or wait on futexes |
+
+The link burst alone ran from 4.12 to 5.13 s. Its directories and symbolic links finished by 5.43 s. The first copy removal and the first links share a sample interval; the two times are separate stages to that precision. The raw differences in the calls give the time to make the tree as used by Steam, without charging the later replacement of its libraries to the creation of the hard-linked copy. The following setup includes a gap in the removals and the next burst, from 6.66 to 7.47 s. This stage both runs the library helpers and removes some of the hard links it just made.
+
+After the alternating pairs, the same probe ran once on disk and once in the full tmpfs, with the QEMU threads pinned to 12-21. The sample boundaries give these intervals:
+
+| Stage | Disk interval (s) | Memory interval (s) | Disk less memory (s) |
+| --- | --- | --- | ---: |
+| Remove 8,937 names | 1.01 to 5.48 | 1.12 to 1.32 | 4.27 |
+| Create the new tree | 5.48 to 7.20 | 1.22 to 1.83 | 1.11 |
+| Drawn window | 25.362 | 9.689 | 15.673 |
+
+The 6,606 hard-link calls finish at 6.79 s on disk and 1.53 s in memory. Host loads before the two starts were 35.28, 32.28, 27.77 and 44.75, 35.07, 28.92. The tmpfs fill took another two seconds; its pages and inodes were again 628 MiB and 23,737. The sample boundaries of adjoining bursts can overlap by one interval. The difference in their whole starts includes the later setup, initialization and the host's other work too. The two measured name bursts directly establish about 5.38 s saved in this pair, without an estimate of the other phases.
+
 
 ### The removal alone
 
@@ -58,6 +102,8 @@ On this client, in the finished container the names `usr/lib/{i386,x86_64}-linux
 One more unsynced copy, with free flushes, removed `bin/ls` first (three links) in 1.53347 s and the 64-bit loader after it in 0.00101 s. The cost follows the first unlink of a multiply linked file, independent of the loader. `ext2_unlink` calls `links_commit` before removing such a name. The mark `em->linked_at` covers the whole mount, so it writes every pending directory block up to that mark via `bcache_sync_block_ordered` and then flushes; the next unlink has little left to write. Step 2 of #6864 batches this path without weakening the order. The loader is neither an unusually large file nor unusually costly to remove once those links have reached the medium.
 
 ## The same start on Linux
+
+The first Linux and branch comparisons, made during 07:44-08:04, have their time measurements withdrawn because the testing host's limit stopped the guests in intervals of up to 38 ms. The counts remain evidence. The comparisons below are being repeated with the QEMU threads pinned to 12-21.
 
 Linux 6.18.67 ran on a child overlay of the Rach2 disk after a clean shutdown. The data partition was ext4 with the same ext2 format and no journal. The Linux guest had the same four processors, 8 GiB, software rendering and free flushes. Its first boot was interrupted by the testing host's lost SSH connection, before it began the measurements. Its overlay had no open holder afterwards and was discarded. The new overlay booted and all its starts drew the sign-in window. Three plain starts took 11.362, 5.760 and 4.734 s, the first after the kernel restarted. The traced warm start took 4.541 s. A profile without the wait sampler gave 6.449 s. The preceding Rach2 profile without the wait sampler gave 18.129 s.
 

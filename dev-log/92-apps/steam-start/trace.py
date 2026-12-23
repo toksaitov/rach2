@@ -63,7 +63,7 @@ def main():
     stop = threading.Event()
     thread = threading.Thread(target=sample, args=(start.OUT + tag + ".tree", stop))
     thread.start()
-    sys.argv = ["start.py", "-k", "-x"] + extra + ["-w", "300", "-s", "8", "-t", "Sign in", tag, "steam"]
+    sys.argv = ["start.py", "-k", "-x"] + extra + ["-w", "60", "-s", "8", "-t", "Sign in", tag, "steam"]
     try:
         return start.main()
     finally:
