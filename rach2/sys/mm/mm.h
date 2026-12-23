@@ -87,12 +87,13 @@ struct mm {
      * interrupts off. cow_lock covers the list; ptl covers their results. */
     struct spinlock cow_lock;
     struct cow_copy *cow_pending;
-    /* Changed by `paging_zap_device` and a truncation's cut, under the
-     * write lock, and by a write-back's write-protecting walk under the
-     * page-table lock as well (`paging_wrprotect_spaces`): a fault that let
-     * the lock go across a file's or a device's operation maps nothing if
-     * it moved meanwhile, and a fault that makes a shared page writable
-     * reads it again under the page-table lock. */
+    /* Changed under the page-table lock (`paging_zap_note`) by a walk that
+     * takes the pages of a device object or the end of a truncated file
+     * away, or a file's write access for its write-back, before it changes
+     * an entry: a fault that let the regions' lock go across a file's or a
+     * device's operation maps nothing if it moved meanwhile, and a fault
+     * that maps a device's page or makes a shared page writable reads it
+     * again under the page-table lock. */
     uint32_t zaps;
     /* The present entries reclaim took whose flush it left to its batch
      * (`struct unmap_batch`, paging.h), and how many of them a flush of the
@@ -364,17 +365,15 @@ void mm_unhold(struct mm *mm);
  *
  * Every change of the regions holds the lock to write and is made without
  * the big lock (regions.h), so every reader of the regions holds the lock,
- * to read or, for a walk that changes them, to write. The change of
- * entries that takes a present page away or takes a right from it holds
- * the big lock as well (`unmap_user_range`, `paging_protect_range`,
- * `paging_move_range`), or, a fork's copy of a space with other users, has
- * held it since it got the lock to write (`fork_settle`), so that code
- * under the big lock that does not sleep may touch user memory after a
- * residency check that let the regions' lock go, as the callers of
- * `vm_resident` do. Code without the big lock that maps what it read
- * elsewhere, as KVM's fault does, holds the regions' lock to read and counts
- * on `changing` and `changes` for the page changes made by other holders of it
- * to read (notify.h).
+ * to read or, for a walk that changes them, to write. So does every change
+ * of entries that takes a present page away or a right from it
+ * (`unmap_user_range`, `paging_protect_range`, `paging_move_range`,
+ * `paging_fork_copy`), which the big lock does not keep out: no check that
+ * a page is present holds once the regions' lock is let go, and the kernel
+ * reaches user memory by copies alone that a missing page ends
+ * (usercopy.h). Code that maps what it read elsewhere, as KVM's fault does,
+ * holds the regions' lock to read and counts on `changing` and `changes` for
+ * the page changes made by other holders of it to read (notify.h).
  */
 
 /** Take `mm`'s regions' lock to read, sleeping while a writer holds it or

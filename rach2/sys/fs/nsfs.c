@@ -167,7 +167,7 @@ static const struct vfs_ops nsfs_ops = {
 };
 
 const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       0, 1, 0, 0, 0,
-                                       0,      0,          VFS_DIRECT_NONE, 0, 0};
+                                       0,      0,          VFS_DIRECT_NONE, 0, 0, 0};
 
 int nsfs_is_kernel(const struct vfs_mount *m)
 {

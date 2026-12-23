@@ -3176,20 +3176,6 @@ static int fork_commit_check(const vm_space_t *vm)
 }
 
 /**
- * Wait out every step under the big lock that has found a page of `mm` present
- * and writable and is still to use it (`vm_resident`), before a fork takes the
- * right to write away. `mm`'s regions' lock is held to write, so no new step
- * finds one, and a space with no other user has none.
- */
-static void fork_settle(struct mm *mm)
-{
-    if (!bkl_held() && *(volatile unsigned int *)&mm->users > 1) {
-        bkl_enter();
-        bkl_exit();
-    }
-}
-
-/**
  * Give `child`, which `do_fork` makes, its address space: `mm` itself, with
  * one more reference, under CLONE_VM, and otherwise a copy-on-write copy of
  * its pages and regions; an empty one for a kernel thread's child. 0, or
@@ -3221,7 +3207,6 @@ static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
         return 0;
     }
     mmap_write_lock(mm);
-    fork_settle(mm);
     mmap_write_lock_child(copy);
     mm_note_anon(mm, 0, ~(uintptr_t)0);
     failed = fork_commit_check(&mm->vm) != 0 || paging_fork_copy(mm, copy->dir) != 0 ||
@@ -3732,9 +3717,8 @@ fail:
  * copied under the lock that guards it, and the attach under the list lock and
  * the signal state's. The big lock is taken for a new namespace
  * (`fork_namespaces`), CLONE_INTO_CGROUP, a mapped device (`spaces_join`), a
- * directory of a type that needs it (`fs_own`), an LDT, and, for a moment, for
- * an address space with other users (`fork_settle`). The child's first run
- * holds it no more than the parent does.
+ * directory of a type that needs it (`fs_own`) and an LDT. The child's first
+ * run holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
 {

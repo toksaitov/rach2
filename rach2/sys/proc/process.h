@@ -605,7 +605,7 @@ struct process {
     uint32_t frame_refused;
     /* Nonzero while a fault of the thread's own access to user memory in the
      * kernel is not to be resolved and ends the access, as under Linux's
-     * pagefault_disable (`get_user_u32_nofault`). */
+     * pagefault_disable (`get_user_u32_nofault`, BUFFER_NOFAULT). */
     uint32_t user_nofault;
     /* Frames the thread may still take just above the reserve while those
      * frames are kept for threads that were refused one (`mem_may_take`):

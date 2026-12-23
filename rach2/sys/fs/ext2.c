@@ -3546,9 +3546,8 @@ int ext2_em_strict(const struct ext2_mount *em)
 /**
  * Take the big lock for what it still keeps when the caller runs without
  * it, as a writer of a file's data, a change of its attributes and an
- * operation on names do: the node
- * table's walks and changes, the user's pages under a copy from them
- * (`vm_resident`) and the VFS's flags of the mount. 1 when taken, for
+ * operation on names do: the node table's walks and changes and the VFS's
+ * flags of the mount. 1 when taken, for
  * `ext2_big_exit`, and 0 when the caller held it. The caller holds no
  * spinlock. A sleep lets the lock go and takes it back, as every holder's
  * does.
@@ -5449,4 +5448,4 @@ static const struct vfs_ops ext2_ops = {
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,
-                                       1,      1,          VFS_DIRECT_SECTOR, 0, 1};
+                                       1,      1,          VFS_DIRECT_SECTOR, 0, 1, 1};

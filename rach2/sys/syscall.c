@@ -3407,15 +3407,13 @@ int user_access_ok(uintptr_t addr, size_t len)
 }
 
 /**
- * Range-check a user buffer and bring in its pages before the kernel passes
- * the raw pointer to a lower layer (krffs, tcp, udp, the drivers) that
- * dereferences it directly. With demand paging a pointer inside user space
- * may still be unmapped (a never-touched heap page, or a wild address in no
- * VMA); `vm_prefault_range` faults the valid pages in here and fails on the
- * bad ones, so the lower layer's raw access does not fault in kernel mode.
- * 'write' is 1 when that layer writes into the buffer (so the pages need
- * write permission). Returns 1 or 0; it may sleep, and a 1 holds until the
- * caller sleeps.
+ * Range-check a user buffer and bring in its pages (`vm_prefault_range`), so
+ * that a call refuses a bad buffer before it does anything, and a copy made
+ * later under a lock that a fault may not be served under finds the pages
+ * there. `write` is 1 when the call writes into the buffer. Returns 1 or 0;
+ * it may sleep. A 1 promises nothing for the access that follows, since
+ * another thread may unmap a page at any moment: that access is a copy of
+ * mm/usercopy.h, which a fault ends.
  */
 int user_buffer_ok(uintptr_t addr, size_t len, int write)
 {

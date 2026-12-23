@@ -4,6 +4,7 @@
 
 #include "../lib/kint.h"
 #include "../lib/kdef.h"
+#include "../lib/spinlock.h"
 
 /* The default region limit, Linux's DEFAULT_MAX_MAP_COUNT, USHRT_MAX less
  * MAPCOUNT_ELF_CORE_MARGIN (include/linux/mm.h), and the number of stable
@@ -280,16 +281,29 @@ struct vm_device_ops {
  * an entry of the object, or a fault under way that may make one, is on
  * the list. Each space on it has a hold (`mm_hold`); a zap takes off a
  * space with no region of the object left, and a zap or an add one whose
- * last user has gone. `mm` holds `count` spaces in room for `cap`. Under
- * the big lock. A disk file whose shared mappings' stores it counts keeps
- * one list of the same kind for its write-back (`struct vm_file`'s
+ * last user has gone. A disk file whose shared mappings' stores it counts
+ * keeps one list of the same kind for its write-back (`struct vm_file`'s
  * `wb_spaces`), which a store's fault fills instead of every fault.
+ *
+ * `mm` has room for `cap` spaces, of which the first `count` places hold
+ * one or NULL: a space keeps its place while it is on the list, so that a
+ * walk, which lets `lock` go at each space, meets each one that was on the
+ * list when it began. All three are under `lock`, a leaf, taken with
+ * interrupts off. The list says where entries may be and not which pages
+ * the object has: the owner's own lock, held across a walk and taken by the
+ * object's `page` or the file's `mkwrite`, keeps a page from being given
+ * during the walk.
  */
 struct mm;
 struct vm_spaces {
+    struct spinlock lock;
     struct mm **mm;
     uint32_t count, cap;
 };
+
+/** Make `s`, in a zeroed record, an empty list, before anything can reach
+ * it. */
+#define vm_spaces_init(s) spin_lock_init(&(s)->lock, "vm_spaces")
 
 /* The nodes a mask given to the memory policy calls may name, Linux's
  * MAX_NUMNODES as Debian builds it (CONFIG_NODES_SHIFT 10), and the words

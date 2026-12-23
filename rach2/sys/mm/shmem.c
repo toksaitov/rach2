@@ -12,6 +12,7 @@
 #include "paging.h"
 #include "rmap.h"
 #include "swap.h"
+#include "usercopy.h"
 #include "../arch/arch.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
@@ -403,8 +404,7 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
     while (done < count) {
         uint32_t i = (uint32_t)((off + done) / PAGE_SIZE);
         uint32_t in = (uint32_t)((off + done) % PAGE_SIZE);
-        uint32_t take = PAGE_SIZE - in;
-
+        uint32_t take = PAGE_SIZE - in, left;
         uintptr_t *e = slot(sh, i, 0);
         uintptr_t phys;
 
@@ -435,16 +435,19 @@ int32_t shmem_read(struct shmem *sh, void *buf, uint32_t count, uint64_t off)
                 frame_unref(phys);
                 return done ? (int32_t)done : -EIO;
             }
-            k_memcpy(out + done, page + in, take);
+            left = (uint32_t)copy_to_buffer(out + done, page + in, take, BUFFER_FAULT);
             kunmap_temp(page);
             if (sh->swap) {
                 lru_mark_accessed(phys);
             }
             frame_unref(phys);
         } else {
-            k_memset(out + done, 0, take);
+            left = (uint32_t)copy_to_buffer(out + done, NULL, take, BUFFER_FAULT);
         }
-        done += take;
+        done += take - left;
+        if (left != 0) {
+            return done ? (int32_t)done : -EFAULT;
+        }
     }
     return (int32_t)done;
 }
@@ -461,7 +464,7 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
     while (done < count) {
         uint32_t i = (uint32_t)((off + done) / PAGE_SIZE);
         uint32_t at = (uint32_t)((off + done) % PAGE_SIZE);
-        uint32_t take = PAGE_SIZE - at;
+        uint32_t take = PAGE_SIZE - at, left;
         uintptr_t phys = page_at(sh, i, &err, &major);
         uint8_t *page;
 
@@ -478,21 +481,25 @@ int32_t shmem_write(struct shmem *sh, const void *buf, uint32_t count, uint64_t 
             err = -ENOSPC;
             break;
         }
-        k_memcpy(page + at, in + done, take);
+        left = (uint32_t)copy_from_buffer(page + at, in + done, take, BUFFER_FAULT);
         kunmap_temp(page);
         if (sh->swap) {
             lru_mark_accessed(phys);
         }
         frame_unref(phys);
-        done += take;
-        if (off + done > sh->size) {
+        done += take - left;
+        if (take != left && off + done > sh->size) {
             shmem_size_set(sh, off + done);
+        }
+        if (left != 0) {
+            err = -EFAULT;
+            break;
         }
     }
     if (done || count == 0) {
         return (int32_t)done;
     }
-    return err == -EIO ? -EIO : -ENOSPC;
+    return err == -EIO || err == -EFAULT ? err : -ENOSPC;
 }
 
 /**

@@ -14,7 +14,7 @@
  * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
- * host-deps: tests/host/compat/walkseq_host.c
+ * host-deps: tests/host/compat/walkseq_host.c tests/host/compat/buffer_kernel.c
  * host-deps: tests/host/compat/dcache_none.c tests/host/compat/rcu_none.c
  *
  * The test includes the driver's files whole. The mount, a group of 64 blocks
@@ -262,15 +262,6 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
         return 0;
     }
     return -1;
-}
-
-/** Return 1: every buffer of this test is present. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
-{
-    (void)addr;
-    (void)len;
-    (void)write;
-    return 1;
 }
 
 /** Return 1: nothing here is ever absent. */
@@ -1070,7 +1061,7 @@ static void reservation_rows(void)
     reset(11);
     ext2_node_lock(&file);
     ext2_batch_lock(&volume);
-    check(ext2_writeback_fit(&volume, &file, 0, payload, 4096) == 0, "accept an earlier piece");
+    check(ext2_writeback_fit(&volume, &file, 0, payload, 4096) == 4096, "accept an earlier piece");
     before = file;
     remaining = (uint32_t)volume.free_blocks;
     metas = batch.metas;

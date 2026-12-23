@@ -414,23 +414,8 @@ int vm_prefault_range(uintptr_t addr, uintptr_t len, int write);
 /** Clear `bits` in the present entry of `mm` at the user address `addr`, a
  * mark a pin or a guest's mapping ends, under the page-table lock, so that
  * a fault's change of the entry is not undone. The caller holds `mm`'s
- * regions' lock, or the big lock, which every change of the regions holds
- * (mm.h). */
+ * regions' lock, which keeps an unmap out (mm.h). */
 void paging_entry_clear(struct mm *mm, uintptr_t addr, pte_t bits);
-
-/**
- * Whether every page of [addr, addr + len) of the current process is
- * present and allows the access, a write when `write` is nonzero, found by
- * walking the page tables with no fault and no sleep: 1 or 0. It is 1 for
- * an empty range, for a range the thread opened to the checks
- * (`user_window_open`) and for a kernel address. The caller holds the big
- * lock, and a copy to or from a user buffer under a file lock runs in the
- * same step as a 1, with no sleep between, since every change that takes a
- * page away is made under the big lock; on a 0, which a regions' lock held
- * by a writer also gives, the caller lets its locks go and brings the
- * pages in (`vm_prefault_range`). Any context but an interrupt.
- */
-int vm_resident(uintptr_t addr, uintptr_t len, int write);
 
 /**
  * Move the count of zaps of `mm` (`struct mm`'s `zaps`) for a change made
@@ -505,42 +490,39 @@ void paging_huge_split_edges(struct mm *mm, uintptr_t start, uintptr_t end);
  * Collapse the 2 MiB of `mm` from the 2 MiB boundary `start` into one huge
  * page, for khugepaged (`how` THP_SCAN) or MADV_COLLAPSE (THP_COLLAPSE), as
  * Linux 6.12's collapse_huge_page: when the region allows it
- * (`thp_region_allows`) and the entries pass `collapse_scan`, a new huge
- * page is taken, the ranges registered on the space hear that the old
- * pages go (MMN_DROP), the entries lose their present bit under the big
- * lock and every processor drops their translations, as Linux's
- * pmdp_collapse_flush, so that no thread writes a page while it is copied;
- * then each page is copied into its place in the new one, and each entry
- * with no page, or with a page a read left zeroed, is zeroed; and the
- * entries name the new frames, writable as the region is, and the
- * directory entry becomes the huge page. The old frames' references go
- * last. The caller holds the regions' lock to write, so no fault or pin
- * of this space runs meanwhile. The huge page is charged whole to the
- * group of the first page's charge before the old pages go, as Linux
- * charges the new folio, so the group must have room for all of it under
- * each memory.max above it. 0 when the range is a huge page now, or
- * already was; otherwise the negative errno of `collapse_scan`, -ENOMEM
- * when no huge page could be had, -EBUSY when a memory.max refuses its
- * charge, as Linux's SCAN_CGROUP_CHARGE_FAIL, or -EINVAL when the region
- * does not allow one.
+ * (`thp_region_allows`) and the entries pass `collapse_scan`, a new huge page
+ * is taken, the ranges registered on the space hear that the old pages go
+ * (MMN_DROP), the entries lose their present bit and every processor drops
+ * their translations, as Linux's pmdp_collapse_flush, so that no thread writes
+ * a page while it is copied; then each page is copied into its place in the new
+ * one, and each entry with no page, or with a page a read left zeroed, is
+ * zeroed; and the entries name the new frames, writable as the region is, and
+ * the directory entry becomes the huge page. The old frames' references go
+ * last. The caller holds the regions' lock to write, so no fault or pin of this
+ * space runs meanwhile. The huge page is charged whole to the group of the
+ * first page's charge before the old pages go, as Linux charges the new folio,
+ * so the group must have room for all of it under each memory.max above it. 0
+ * when the range is a huge page now, or already was; otherwise the negative
+ * errno of `collapse_scan`, -ENOMEM when no huge page could be had, -EBUSY when
+ * a memory.max refuses its charge, as Linux's SCAN_CGROUP_CHARGE_FAIL, or
+ * -EINVAL when the region does not allow one.
  */
 int paging_collapse(struct mm *mm, uintptr_t start, int how);
 #endif
 
 /**
- * Unmap the present user pages of [start, end) in `mm`, page-aligned: each
- * has its entry cleared and its translation dropped wherever a processor
- * has it, with one flush of the span of pages unmapped in each batch of the
- * range (`paging_flush_range`), and then drops its frame's reference, which
- * frees the frame with its last. A page never backed is passed, and a batch
- * with no page present costs no flush. A NULL `mm`, or one without a
- * directory, changes nothing. munmap, madvise and a brk that shrinks the
- * heap call it, with the space's regions' lock held to write or the space no
- * thread's; it takes the big lock over each batch of 8 MiB of entries and
- * lets it go, flushes and frees the batch and gives way before the next, or
- * keeps a caller's hold of the big lock over the whole range as one batch.
- * Each page leaves the resident count of its kind, which its region gives
- * it: a live region of `mm`, or one that `vm_detach` took out and
+ * Unmap the present user pages of [start, end) in `mm`, page-aligned: each has
+ * its entry cleared and its translation dropped wherever a processor has it,
+ * with one flush of the span of pages unmapped in each batch of the range
+ * (`paging_flush_range`), and then drops its frame's reference, which frees the
+ * frame with its last. A page never backed is passed, and a batch with no page
+ * present costs no flush. A NULL `mm`, or one without a directory, changes
+ * nothing. munmap, madvise and a brk that shrinks the heap call it, with the
+ * space's regions' lock held to write or the space no thread's, and without the
+ * big lock: it flushes and frees each batch of 8 MiB of entries and gives way
+ * before the next, or does the whole range as one batch for a caller that holds
+ * the big lock. Each page leaves the resident count of its kind, which its
+ * region gives it: a live region of `mm`, or one that `vm_detach` took out and
  * `vm_release_detached` has not yet let go.
  */
 void unmap_user_range(struct mm *mm, uintptr_t start, uintptr_t end);
@@ -570,13 +552,16 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count);
  * `pgoff` to `pgoff + count - 1` of `obj` alone. A space with no such
  * region left, or whose last user has gone, leaves the list. Each space is
  * changed under its regions' lock held to write, which the walk may wait
- * for, and its count of zaps moves, as `paging_zap_where` says. The caller
- * holds the big lock.
+ * for, or as it stands when the caller holds that lock to read, and its
+ * count of zaps moves. It needs no big lock. The caller has already made
+ * the object's `page` refuse or answer anew, by its state or by a lock that
+ * `page` takes and the caller holds across the call: no fault that asks the
+ * object after the walk began may be given a page of the range.
  */
 void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count);
 
 /** Let go of the spaces on the list `s` and of its array, for the free of
- * an object that no region maps. Takes the big lock. */
+ * an object that no region maps and nothing else reaches. */
 void paging_spaces_free(struct vm_spaces *s);
 
 /**
@@ -603,10 +588,8 @@ void paging_zap_where(int (*match)(const struct vma *r, void *arg, uintptr_t *lo
  * so that a fault that marked a page before the walk makes it writable only
  * by marking it again; a store's fault joins the list before it marks, so
  * the walk meets every such fault. A space with no region of the file left,
- * or whose last user has gone, leaves the list. After a wait the walk
- * starts again from the first space, and lets the big lock go first once
- * it has held it 2 ms. The caller holds the big lock, and holds the file's
- * lock, under which its `mkwrite` marks a page.
+ * or whose last user has gone, leaves the list. The caller holds the file's
+ * lock, under which its `mkwrite` marks a page; the walk needs no big lock.
  */
 void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end);
 
