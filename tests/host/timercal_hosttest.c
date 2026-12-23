@@ -1676,10 +1676,8 @@ static void idle_coarse(void)
     hr_deadline = 1;
     CHECK(timer_idle_enter() && !apic_periodic && deadline_at == 0,
           "first idle without work leaves periodic mode before clearing a TSC deadline");
-    idle_allowed = 0;
-    CHECK(!timer_idle_enter() && !c->idle && deadline_at > tsc_ordered(),
-          "a failed prepare restarts an already stopped idle timer");
-    idle_allowed = 1;
+    timer_idle_exit();
+    CHECK(!c->idle && deadline_at > tsc_ordered(), "the end of an idle stop restarts the timer");
     hr_deadline = 0;
 }
 
@@ -1774,13 +1772,13 @@ static void idle_prepare_rows(void)
     now_ns = EDGE(7000);
     raised = 0;
     apic_timer_start(TICK_NS, TICK_HZ);
-    idle_allowed = -1;
+    idle_allowed = 0;
     writes = apic_writes;
     CHECK(!timer_idle_enter() && !c->idle && apic_writes == writes,
           "ready work declines a first idle stop without writing the timer");
     idle_allowed = 1;
     CHECK(timer_idle_enter(), "enter idle before testing a declined reentry");
-    idle_allowed = -1;
+    idle_allowed = 0;
     writes = apic_writes;
     CHECK(timer_idle_enter() && c->idle && apic_writes == writes,
           "a declined reentry preserves the stopped device until selection");
@@ -1828,8 +1826,8 @@ static void idle_guest_period(void)
 }
 
 /** Deferred requests in a retained idle wait are committed at a halt or
- * selection, including held events when stopped preparation fails. The
- * process pointer is used only as a unique identity by this clock model. */
+ * selection. The process pointer is used only as a unique identity by this
+ * clock model. */
 static void idle_context_rows(void)
 {
     struct hr_state *c = &hr_cpu[0];
@@ -1847,14 +1845,6 @@ static void idle_context_rows(void)
     timer_idle_retain();
     CHECK(apic_writes == writes + 1 && !timer_idle_pending() && !c->idle,
           "retained halt commits the desired event once without stopping the tick");
-    prepare_first = (int64_t)EDGE(16000.02);
-    prepare_second = (int64_t)EDGE(16000.03);
-    idle_allowed = 0;
-    writes = apic_writes;
-    CHECK(!timer_idle_enter() && c->want == prepare_first && !timer_idle_pending() &&
-              apic_writes == writes + 1,
-          "failed stopped preparation merges held requests before committing the running timer");
-    prepare_first = prepare_second = 0;
     timer_wake_at((int64_t)EDGE(16000.01));
     writes = apic_writes;
     timer_idle_exit();
@@ -1862,7 +1852,6 @@ static void idle_context_rows(void)
           "selection commits a retained idle timer even when its tick was never stopped");
     cpu_table[0].current = cpu_table[0].idle = NULL;
     cpu_table[0].idle_wait = 0;
-    idle_allowed = 1;
 }
 
 /** Run the idle-event scenario and restore the calibration model. */

@@ -333,7 +333,8 @@ static const char *const bkl_tick_names[BKL_TICK_ROWS] = {
     "ip_frag",       "ip6",         "netlink", "ip_loop",     "input",      "platform",
     "console",       "klog",        "rearm",   "nested",      "interrupt",  "stale",
     "enter",         "slice_end",   "event",   "event_clock", "event_wake", "event_signals",
-    "event_service", "event_slice", "sched",   "count",       "vdso",       "gap"};
+    "event_service", "event_slice", "sched",   "count",       "vdso",       "gap",
+    "queue"};
 
 /* The probes an open-addressed table makes before it gives up. */
 #define BKL_PROBES 32

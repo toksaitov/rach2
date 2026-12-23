@@ -470,23 +470,25 @@ and
 .Ql wake
 is the timer pass, the sleepers and timers whose time has come, on the
 tick that made the clock's pass;
-.Ql block_lag
+.Ql block_lag ,
+.Ql block_request
 and
-.Ql block_request ,
-the lag device's answers and the block requests' deadlines, are the boot
-processor's, on each of its ticks; and
+.Ql usb ,
+the lag device's answers, the block requests' deadlines and the look ten
+times a second for what a lost interrupt of a USB controller left, are the
+boot processor's, on each of its ticks; and
 .Ql speaker
 is the wake of the log's readers, on every tick, and the end of a
 speaker's tone.
 .Ql hda ,
 .Ql i915 ,
-.Ql vkms ,
-.Ql vblank ,
-the core's vblank timers of the CRTCs without a vblank interrupt, and
-.Ql usb ,
-the look ten times a second for what a lost interrupt of a USB controller
-left, are the boot processor's periodic services that take only locks of
-their own, on each of its ticks.
+.Ql vkms
+and
+.Ql vblank
+are timers' runs: of the sound, of the i915's release of forcewake, of the
+virtual display and of the CRTCs without a vblank interrupt.
+Each runs on the processor that started it, only while something waits
+for it.
 .Ql lock
 is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
@@ -505,22 +507,19 @@ without the lock; the kernel's other services, from
 to
 .Ql console ,
 all but
-.Ql usb
-and
 .Ql platform ,
 the ATA drives, by a timer of each; and
 .Ql klog ,
 the log records kept for a holder of the lock; and
 .Ql rearm ,
-the reading of their next deadlines.
-A pass between two ticks, for a service that polls each millisecond, runs
-that service and
-.Ql rearm
-alone, and
+the boot processor's question to the services without a timer of their own
+when they are next due, at each idle entry and after each of their passes,
+without the lock.
+A service runs only while something waits for it, and
 .Ql netdev
 and
 .Ql ath9k
-run ten times a second while interrupts announce all their devices do.
+ten times a second while interrupts announce all their devices do.
 .Ql nested
 counts the ticks whose locked part ran inside a hold that the code the
 tick interrupted already had, with that part's time, which the other rows

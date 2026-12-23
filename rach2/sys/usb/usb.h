@@ -84,10 +84,10 @@ void usb_serve_idle(void);
  * USB thread when there is something, or when the keyboards are to show
  * other LEDs. Nothing is drained and no device is stepped.
  *
- * Called from each tick of the boot processor, with interrupts off and
- * without the big lock, and looks at the controllers once in IDLE_LOOK_TICKS;
- * does nothing before `usb_init` has brought a controller up, after
- * `usb_stop`, or while the thread polls or has work.
+ * Called from each tick of the boot processor and from its services' timer,
+ * with interrupts off and without the big lock, and looks at the controllers
+ * once in IDLE_LOOK_TICKS; does nothing before `usb_init` has brought a
+ * controller up, after `usb_stop`, or while the thread polls or has work.
  */
 void usb_poll(void);
 
