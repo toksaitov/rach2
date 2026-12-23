@@ -4924,17 +4924,20 @@ static void ids_unlock(int taken)
 
 /** The PID of another process, or of a group or a session, in the word `kid`
  * of the caller's record as the caller's PID namespace sees it
- * (`pid_seen`). The word is read after
- * `ids_lock` and translated under the same hold, as Linux reads
- * `real_parent` and its number in one RCU section (kernel/sys.c:988): a
- * parent that exits and is reaped between a read before the lock and its
- * translation would leave a PID no namespace maps, and getppid would give
- * 0. */
-static uint32_t pid_seen_free(const uint32_t *kid)
+ * (`pid_seen`). A parent that ends and is reaped between the read of the word
+ * and its translation leaves a PID that no namespace maps, which would make
+ * getppid give 0. Its end has moved the caller to another parent before that,
+ * without the big lock, so a word that gives 0 and has changed is read
+ * again. */
+static uint32_t pid_seen_free(const volatile uint32_t *kid)
 {
     int taken = ids_lock(0);
-    uint32_t pid = pid_seen(*kid);
+    uint32_t id, pid;
 
+    do {
+        id = *kid;
+        pid = pid_seen(id);
+    } while (pid == 0 && *kid != id);
     ids_unlock(taken);
     return pid;
 }
@@ -7924,10 +7927,9 @@ long sys_getsid(isr_params_t *params)
 }
 
 /** The parent's PID (getppid(2)). The parent's exit moves the caller to a
- * new parent under the big lock, and a call beside it reads the old PID or
+ * new parent under the list lock, and a call beside it reads the old PID or
  * the new one, as Linux's reads `real_parent` under RCU alone; below the
- * first PID namespace the read and its translation share one hold of the
- * big lock (`pid_seen_free`), so the PID read is never one already freed. */
+ * first PID namespace one already freed is read again (`pid_seen_free`). */
 long sys_getppid(isr_params_t *params)
 {
     (void)params;
