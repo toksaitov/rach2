@@ -602,6 +602,13 @@ int fd_free(fd_table_t *table, int fd);
  * cleared or freed and the slot's number left as it is. */
 void fd_free_after(fd_table_t *table, int fd, fd_entry_t *e);
 
+/** Give up the reference of `e`, an entry `fd_free_after` takes, to its
+ * description and clear the entry in one hold of the table's lock, so that
+ * a walk of the table under that lock never meets an entry whose
+ * description may be gone. 1; or 0 with nothing done when the reference is
+ * the last (`fd_ofd_unref_unless_last`). */
+int fd_free_shared(fd_table_t *table, int fd, fd_entry_t *e);
+
 /**
  * The entry for fd, or NULL if fd is out of range, free, not yet published
  * or closing: looked up with no lock in the calling thread's own table,
