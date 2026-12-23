@@ -359,6 +359,17 @@ void vfs_wb_err_set(struct vfs_mount *m, int rc)
     wb_err_last = rc;
 }
 
+/* The times the driver told the VFS of a file the medium may lack
+ * (`vfs_given`). */
+static int given_told;
+
+/** Count a file given to the volume, for which a removal on another waits. */
+void vfs_given(struct vfs_mount *m)
+{
+    (void)m;
+    given_told++;
+}
+
 /** Whether the mount's device has gone, by the device's own mark. */
 int vfs_mount_gone(const struct vfs_mount *m)
 {
