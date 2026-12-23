@@ -413,7 +413,7 @@ int32_t pidns_set_last_pid(int32_t pid);
  * the parent may not make, -EUSERS past NS_LEVELS, -ENOSPC for a mount
  * namespace past a user's max_mnt_namespaces, or -ENOMEM. A child that
  * failed may have taken some of the references, which the release of its
- * record drops (`ns_release`).
+ * record drops (`ns_exit`, `ns_release`).
  */
 int32_t ns_fork(process_t *child, const process_t *parent, uint32_t flags);
 
@@ -433,12 +433,24 @@ int32_t ns_fork_commit(process_t *child);
  * directories are copied before ns_fork, so their failure allocates no PID. */
 void ns_fork_abort(process_t *child);
 
-/** Free the numbers of `p`, which has just left the indexes, in the PID
- * namespaces it is in, or keep them while a group or a session has its ID.
- * The caller holds the list lock to write, since the hold in which `p` left. */
+/** Free the numbers of `p`, which is PROC_UNUSED and leaves the indexes, in
+ * the PID namespaces it is in, or keep them while a group or a session has
+ * its ID. The caller holds the list lock to write, and takes `p` off the
+ * indexes in the same hold. */
 void ns_ids_release(process_t *p);
 
-/** Drop `p`'s references to its namespaces, at the end of its record. */
+/** Drop the reference of the ending thread `self`, or of a record whose thread
+ * never ran, to the set of its namespaces but the user and the PID namespace,
+ * as Linux's exit_task_namespaces does; nothing for one that has dropped it.
+ * From here on `ns_of` finds none of them for the thread, and `proc_mntns` and
+ * its like answer with the first of each kind. May sleep, on the end of a
+ * namespace whose last thread this was. The caller holds the big lock, unless
+ * the thread has dropped the set. */
+void ns_exit(process_t *self);
+
+/** Drop `p`'s reference to its PID namespace, at the end of its record,
+ * which a holder of a reference may read until then. Any context but an
+ * NMI: the namespace itself goes a grace period after its last reference. */
 void ns_release(process_t *p);
 
 /* The capabilities Linux names are in process.h, with the five sets of a
@@ -539,7 +551,9 @@ void ns_reaper_gone(const process_t *p);
 
 /**
  * The namespace of kind `kind` of the process `p`, with a reference the
- * caller drops with `ns_put`, for /proc/PID/ns; NULL past the kinds.
+ * caller drops with `ns_put`, for /proc/PID/ns; NULL past the kinds, and for
+ * a thread that has ended and let go of its namespaces (`ns_exit`), which
+ * keeps its user and its PID namespace.
  */
 struct ns_common *ns_of(const process_t *p, int kind);
 

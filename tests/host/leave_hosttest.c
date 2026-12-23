@@ -20,7 +20,6 @@
 
 extern int printf(const char *format, ...);
 
-uint32_t proc_dead_threads;
 static process_t thread;
 static isr_params_t frame;
 static int failures;

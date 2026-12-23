@@ -125,6 +125,12 @@ int64_t timer_cycles_when(uint64_t cycles, uint64_t at, int64_t now)
     return 0;
 }
 
+/** No thread of these rows ends. */
+void proc_ref_put(process_t *p)
+{
+    (void)p;
+}
+
 /** Timer list membership is checked by process_timer_hosttest. */
 void proc_timer_update(process_t *p)
 {

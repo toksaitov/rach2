@@ -18,10 +18,10 @@
  * fork makes a new group; clone with CLONE_THREAD adds the new thread to the
  * caller's. The thread whose id is the process id, `leader`, keeps its
  * record until the whole group has ended, so the parent reaps the process
- * once, when the last thread is gone; the other threads' records are freed
- * after they end, at the next return to user mode or, for a traced thread,
- * by its tracer's wait. `refs` counts the records that point at the group,
- * and the pidfds and CPU clocks that name it.
+ * once, when the last thread is gone (`proc_ended`); every other thread
+ * frees its own record at its end, but for a traced one, which its tracer's
+ * wait frees. `refs` counts the records that point at the group, and the
+ * pidfds and CPU clocks that name it.
  */
 struct ktimer;
 struct pidfd;
@@ -90,9 +90,11 @@ struct tgroup {
      * sighand->signalfd_wqh (`sig_notify_fd`). */
     wait_queue_t sigfd;
     /* The CPU time of the children the process has reaped, each with the
-     * children it reaped, which a reap adds and wait4, times and getrusage
-     * report. The group keeps it, not the leader, since a traced thread's
-     * record, whose end a tracer's wait reports, may outlive the leader's. */
+     * children it reaped, which a reap adds (`proc_children_add`) and wait4,
+     * times and getrusage report (`proc_children_usage`), under `timer_lock`
+     * with the other totals of the children. The group keeps it, not the
+     * leader, since a traced thread's record, whose end a tracer's wait
+     * reports, may outlive the leader's. */
     uint64_t cutime;
     uint64_t cstime;
     /* The page faults of the threads that ended, minor and major, and of the
@@ -147,9 +149,11 @@ struct tgroup {
      * setsid clears it, as on Linux. */
     uint32_t tty_detached;
     /* The pidfds of the process and of its threads, each open one, linked
-     * through their `next` under the big lock: an end or a reap wakes the
-     * pollers of those whose id's lifetime it changed (`pidfd.h`). */
+     * through their `next` under `pidfd_lock`, which comes after the list
+     * lock and before a wait queue's: an end or a reap wakes the pollers of
+     * those whose id's lifetime it changed (`pidfd_notify`). */
     struct pidfd *pidfds;
+    struct spinlock pidfd_lock;
     struct fork_pending *forks; /* children being built by threads of this group */
     /* The session's scheduling group, which setsid makes and a fork passes
      * on, or NULL for the root group, as Linux's signal->autogroup
@@ -160,6 +164,20 @@ struct tgroup {
 /** A new group with `leader` as its one thread; NULL when the heap has no
  * room. */
 struct tgroup *tgroup_new(struct process *leader);
+
+/** Whether the process that `leader` leads has ended whole: the leader is a
+ * zombie and every other thread's record has gone, as Linux asks for
+ * EXIT_ZOMBIE and thread_group_empty. A traced thread that ended keeps its
+ * process from this until its tracer's wait has reported it. The caller
+ * holds the list lock or the signal state's, or is in a read section of
+ * RCU. */
+static __inline__ int proc_ended(const struct process *leader)
+{
+    const struct tgroup *tg = leader->tg;
+
+    return leader->state == PROC_ZOMBIE && tg->leader == leader && tg->threads == leader &&
+           leader->group_link.next == NULL;
+}
 
 /** Take one more reference to `tg`, which the caller keeps already. Any
  * context. */
