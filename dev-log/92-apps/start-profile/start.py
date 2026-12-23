@@ -2,7 +2,8 @@
 """start.py: time one start of a program on desk.sh's desktop, from the command
 to its drawn window, and say what the machine did meanwhile.
 
-Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX] TAG COMMAND
+Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX]
+                [-p SET] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
 -k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
@@ -14,6 +15,8 @@ Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t R
 -s  the picture is the last once it stood still this long, 5 s without it
 -m  how long to watch the picture at most, 60 s without it
 -t  the title or the application id that the window must match
+-p  count SET, `run`, `walk` or `miss` of EVENTS, by the processors' own
+    counters, which only the LENOVO's kind of processor has as named there
 
 The window is the first toplevel that matches. It is drawn at the first
 picture of which nine tenths are the last one's. Every count ends there. The
@@ -43,6 +46,70 @@ OUT = HERE + "/out/"
 GROUP = "/sys/fs/cgroup/start6858/"
 BKL = "/sys/kernel/debug/bkl/"
 HZ = os.sysconf("SC_CLK_TCK")
+
+# The sets of -p: four events of a Haswell processor each, one for each
+# general counter that a thread has beside its sibling. An event has its name
+# here, its umask and code as tools/perf/pmu-events/arch/x86/haswell of Linux
+# 6.18 gives them, and the mode it counts in: 1 the programs', 2 the kernel's.
+EVENTS = {
+    "run": (("cycles, program", 0x003c, 1), ("instructions, program", 0x00c0, 1),
+            ("cycles, kernel", 0x003c, 2), ("instructions, kernel", 0x00c0, 2)),
+    "walk": (("cycles of walks for loads, program", 0x1008, 1), ("cycles of walks for stores, program", 0x1049, 1),
+             ("cycles of walks for code, program", 0x1085, 1),
+             ("100 MHz ticks beside an idle sibling, program", 0x023c, 1)),
+    "miss": (("misses of the second cache, program", 0x3f24, 1), ("misses of the last cache, program", 0x412e, 1),
+             ("misses of the first cache for code, program", 0x0280, 1), ("mispredicted branches, program", 0x00c5, 1)),
+}
+# What every set counts besides: the cycles at the rate without turbo and at
+# the rate of the moment, of which the quotient is the rate, and the
+# interrupts of the firmware.
+ALWAYS = (("cycles at the nominal rate", 0xe7), ("cycles at the real rate", 0xe8), ("firmware interrupts", 0x34))
+SELECT, COUNT, CONTROL = 0x186, 0xc1, 0x38f
+
+
+class Pmu:
+    """The processors' general counters with a set of EVENTS, without their
+    interrupt. Rach2's lockup detector holds a fixed counter, which stays on;
+    Linux uses the general ones only for perf."""
+
+    def __init__(self, name):
+        if not re.search(r"^model\s*: 69$", text("/proc/cpuinfo"), re.M):
+            sys.exit("start: -p: the events are those of processor model 69")
+        self.events = EVENTS[name]
+        self.cpus = [os.open("/dev/cpu/%d/msr" % n, os.O_RDWR) for n in range(os.cpu_count())]
+        self.kept = [self.get(cpu, CONTROL) for cpu in self.cpus]
+        for cpu, kept in zip(self.cpus, self.kept):
+            for n, (_, event, mode) in enumerate(self.events):
+                self.put(cpu, SELECT + n, 0)
+                self.put(cpu, COUNT + n, 0)
+                self.put(cpu, SELECT + n, event | mode << 16 | 1 << 22)
+            self.put(cpu, CONTROL, kept | 0xf)
+
+    @staticmethod
+    def get(cpu, register):
+        """A register of a processor."""
+        return int.from_bytes(os.pread(cpu, 8, register), "little")
+
+    @staticmethod
+    def put(cpu, register, value):
+        """Set a register of a processor."""
+        os.pwrite(cpu, value.to_bytes(8, "little"), register)
+
+    def read(self):
+        """Each count over all processors."""
+        rows = [(e[0], COUNT + n) for n, e in enumerate(self.events)] + list(ALWAYS)
+        return {name: sum(self.get(cpu, register) for cpu in self.cpus) for name, register in rows}
+
+    def stop(self):
+        """Leave the counters as they were found, stopped."""
+        for cpu, kept in zip(self.cpus, self.kept):
+            for n in range(len(self.events)):
+                self.put(cpu, SELECT + n, 0)
+            self.put(cpu, CONTROL, kept)
+            os.close(cpu)
+
+
+PMU = []  # the one that -p made
 
 
 class Grid:
@@ -113,6 +180,13 @@ def counters(profile):
         w = re.match(r"(.+?) \d+ \d+ \d+ (\d+) ", line)
         if w:
             c["locks"][w[1]] = int(w[2])
+    c["tick"] = {}
+    for line in text(BKL + "tick").splitlines()[1:]:
+        w = line.split()
+        if len(w) == 5:
+            c["tick"][w[0]] = [int(w[1]), int(w[3])]
+    for pmu in PMU:
+        c["pmu"] = pmu.read()
     if profile:
         c["profile"] = text(BKL + "profile")
         c["long"] = text(BKL + "long")
@@ -315,6 +389,7 @@ def main():
     for flag, default in (("w", 90), ("s", 5), ("m", 60)):
         ap.add_argument("-" + flag, type=float, default=default)
     ap.add_argument("-t", default=".")
+    ap.add_argument("-p", choices=EVENTS)
     ap.add_argument("tag")
     ap.add_argument("command")
     a = ap.parse_args()
@@ -335,6 +410,8 @@ def main():
                 samplers[name] = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=f)
     if linux:
         time.sleep(0.5)  # kprof reads the kernel's symbols first
+    if a.p:
+        PMU.append(Pmu(a.p))
     c0 = counters(False)
     t0 = time.monotonic()
     p = launch(a, env)
@@ -342,6 +419,8 @@ def main():
     found, seen = window(a, desk, before, t0, seconds)
     first = counters(a.k)
     drawn, last, like = watch(a, desk, t0, first) if found else (None, first, [])
+    while PMU:
+        PMU.pop().stop()
     for sampler in samplers.values():
         sampler.stdin.close()
         sampler.wait()
