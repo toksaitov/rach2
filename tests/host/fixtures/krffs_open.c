@@ -2108,6 +2108,12 @@ static void visits(void)
     drain_waiters[0] = 0;
 }
 
+/** No descriptor of the fixture is a socket. */
+void socket_ref(struct socket *sock)
+{
+    (void)sock;
+}
+
 /** Run the opens at relocation publication, then the locked walks once
  * those pass: 0 when every row passes, 1 otherwise. */
 int main(void)

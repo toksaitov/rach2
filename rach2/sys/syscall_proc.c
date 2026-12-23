@@ -397,42 +397,6 @@ void proc_fs_put(process_t *p)
 }
 
 /**
- * Make `table`, a copy `fd_table_copy` or `fd_table_take` made of another
- * table, a table of its own: each descriptor names the same open file
- * description, which the copy gave a reference, so a seek in one process is
- * seen by the other, as POSIX says, and a socket gains one here, so that
- * the two release it independently. The copy has dropped a descriptor a
- * sharer closed, which a call of another still holds, and a slot a sharer's
- * call has reserved and not yet published. The sockets are taken under the
- * big lock, which a socket's release takes (`file_ops_unlocked`), with no
- * sleep since the copy.
- */
-static void files_take(fd_table_t *table)
-{
-    int fdi;
-
-    for (fdi = 0; fdi < table->cap; fdi++) {
-        fd_entry_t *e = fd_table_entry(table, fdi);
-
-        if (e->type == FD_TYPE_SOCKET && e->sock) {
-            socket_ref(e->sock);
-        }
-    }
-}
-
-/** A copy of the descriptor table `src` for a child that does not share it,
- * as `files_take` makes one; NULL when the heap has no room. */
-static fd_table_t *files_copy(fd_table_t *src)
-{
-    fd_table_t *table = fd_table_copy(src);
-
-    if (table) {
-        files_take(table);
-    }
-    return table;
-}
-
-/**
  * End every other user process before init returns the machine to the shell.
  *
  * What the program left running is killed and reaped here while init is
@@ -2534,7 +2498,7 @@ static int32_t exec_files_fit(struct exec_state *s)
 /**
  * Give the caller, as the exec commits, a descriptor table of its own in the
  * storage `exec_files_stage` set aside, when the table it shares still has
- * another sharer: a copy of the table as it is now, made as `files_copy`
+ * another sharer: a copy of the table as it is now, made as `fd_table_copy`
  * makes one, so the close-on-exec descriptors are closed for the new image
  * alone and the other sharers keep the table. A caller whose other sharers
  * have all gone keeps the table, and the storage goes back with the
@@ -2550,7 +2514,6 @@ static void exec_files(struct exec_state *s)
     if (own == NULL || shared->refs == 1 || fd_table_take(own, shared) != 0) {
         return;
     }
-    files_take(own);
     s->files = NULL;
     files_replace(own);
 }
@@ -2715,7 +2678,7 @@ int32_t proc_files_unshare(void)
     if (current_proc->fds->refs == 1) {
         return 0;
     }
-    own = files_copy(current_proc->fds);
+    own = fd_table_copy(current_proc->fds);
     if (!own) {
         return -ENOMEM;
     }
@@ -3398,7 +3361,7 @@ static int32_t fork_files(process_t *child, process_t *parent, uint32_t flags)
     if (flags & CLONE_FILES) {
         return fd_table_share(parent->fds, child) != 0 ? -ENOMEM : 0;
     }
-    own = files_copy(parent->fds);
+    own = fd_table_copy(parent->fds);
     if (!own) {
         return -ENOMEM;
     }
