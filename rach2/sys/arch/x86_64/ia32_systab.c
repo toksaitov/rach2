@@ -121,12 +121,15 @@ static void ia32_unlock_file_calls(void)
 /** Mark the i386 mmap calls to run without the big lock, as the native
  * mmap family does, and the i386 futex with its 32-bit timespec, which
  * converts it and calls the native handler, as the shared futex handlers
- * do (syscall.c). */
+ * do (syscall.c), and the two calls on the calling thread's own TLS
+ * descriptors. */
 static void ia32_unlock_mm_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_ia32_mmap);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_mmap_pgoff);
     syscall_unlock(SYSCALL_ABI_IA32, compat_sys_futex_time32);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_set_thread_area);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_get_thread_area);
 }
 
 /** Mark the i386 id getters with 16-bit ids to run without the big lock,
