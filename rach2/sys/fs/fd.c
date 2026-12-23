@@ -386,10 +386,21 @@ static void access_leave(struct ofd_rec *rec, const struct vfs_mount *mnt, const
     rec->spare = a;
 }
 
+/** Count the write or swap reservation `ofd` holds, if it holds one, among
+ * the writers of the mount it is through, or with `by` -1 no longer. The
+ * caller holds `ofd_lock`. */
+static void access_count_writer(const struct open_file *ofd, int by)
+{
+    if (ofd->access == 1 || ofd->access_writes) {
+        ofd->access_mnt->writers += (uint32_t)by;
+    }
+}
+
 /** `fd_ofd_access_drop` with `ofd_lock` held. */
 static void access_drop_locked(struct open_file *ofd)
 {
     if (ofd->access) {
+        access_count_writer(ofd, -1);
         access_leave(ofd_rec_of(ofd), ofd->access_mnt, ofd->access_node, ofd->access);
         ofd->access = 0;
         ofd->access_writes = 0;
@@ -420,7 +431,9 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
     } else if (a && ofd->access == kind && ofd->access_writes == writes &&
                ofd->access_node == ref->node &&
                vfs_mount_base(ofd->access_mnt) == vfs_mount_base(ref->mnt)) {
+        access_count_writer(ofd, -1);
         ofd->access_mnt = ref->mnt;
+        access_count_writer(ofd, 1);
     } else {
         access_drop_locked(ofd);
         if (access_join(ofd_rec_of(ofd), ref->mnt, ref->node, kind) != 0) {
@@ -430,23 +443,31 @@ int fd_ofd_access(struct open_file *ofd, const struct vfs_ref *ref, int access)
             ofd->access_node = ref->node;
             ofd->access = kind;
             ofd->access_writes = writes;
+            access_count_writer(ofd, 1);
         }
     }
     spin_unlock_irqrestore(&ofd_lock, flags);
     return rc;
 }
 
+/**
+ * The writers of one mount are its count, so that a program that makes
+ * hundreds of binds read-only one by one, as bwrap does, does not walk every
+ * description of the system for each. Those of a superblock are looked for
+ * among the descriptions, since a writer may be through a bind no longer in
+ * any namespace.
+ */
 int fd_mount_readonly_begin(struct vfs_mount *mnt, int alone)
 {
     struct ofd_rec *rec;
     uint32_t flags = spin_lock_irqsave(&ofd_lock);
-    int rc = mnt->readonly_pending ? -EBUSY : 0;
+    int own = mnt->bind_of || alone;
+    int rc = mnt->readonly_pending || (own && mnt->writers > 0) ? -EBUSY : 0;
 
-    for (rec = ofds; rec && rc == 0; rec = rec->next) {
+    for (rec = own ? NULL : ofds; rec && rc == 0; rec = rec->next) {
         struct open_file *f = &rec->ofd;
 
-        if ((f->access == 1 || f->access_writes) &&
-            (mnt->bind_of || alone ? f->access_mnt == mnt : vfs_mount_base(f->access_mnt) == mnt)) {
+        if ((f->access == 1 || f->access_writes) && vfs_mount_base(f->access_mnt) == mnt) {
             rc = -EBUSY;
         }
     }
@@ -584,6 +605,7 @@ void fd_ofd_repoint(struct vfs_mount *mnt, const void *from, void *to)
             if (rec->ofd.access) {
                 access_leave(rec, mnt, from, rec->ofd.access);
                 if (access_join(rec, mnt, to, rec->ofd.access) != 0) {
+                    access_count_writer(&rec->ofd, -1);
                     rec->ofd.access = 0;
                     rec->ofd.access_writes = 0;
                 }
