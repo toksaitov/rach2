@@ -1,0 +1,75 @@
+.Dd December 23, 2026
+.Dt RACH2-READ-AHEAD 8
+.Os
+.Sh NAME
+.Nm rach2-read-ahead
+.Nd read the files of programs into memory before they are started
+.Sh SYNOPSIS
+.Nm
+.Ar list ...
+.Sh DESCRIPTION
+.Nm
+reads the parts of files that programs read as they start, so that their
+first start after a restart finds them in the page cache.
+On the installed system the service
+.Li rach2-read-ahead
+of the account runs it after each login, at the machine or over the remote
+desktop, with a list for each of Firefox, Chromium, Visual Studio Code,
+IntelliJ IDEA, Steam and Blender that the system has.
+.Pp
+It reads one list after another and one file after another, at most 128 KiB
+at a time, and gives way to every other program:
+.Bl -bullet
+.It
+It begins, and after another program has read from a disk goes on, once the
+disks have read at most 32 KiB for others within half a second.
+It looks after each of its own reads, so that another program's read waits for
+one of them.
+.It
+It reads only while a quarter of the memory is free, and ends when less is.
+What it read stays in the cache, whose pages the kernel gives to whoever needs
+memory.
+.It
+The service runs it under
+.Dv SCHED_IDLE ,
+so that it takes only the processor time that nobody else wants, and rests as
+above when a read or a rest of its own ends 20 ms late, since others then keep
+the machine busy.
+.El
+.Pp
+A list has a line for each file: the file's size in bytes, the runs of its
+pages of 4 KiB as
+.Ar first Ns + Ns Ar count
+joined by commas, and its path, separated by single spaces.
+A file that is not there, or has another size, is left out.
+.Pp
+The system's lists are part of the system and name files of its store and of
+the GNU root alone.
+None names a file of an account.
+.Sh CONFIGURATION
+In
+.Pa /etc/nixos/configuration.nix ,
+.Pp
+.Dl rach2.desktop.readAhead = false;
+.Pp
+turns the service off at the next switch.
+.Sh EXIT STATUS
+0 when the lists were read, or the memory ended the reading; 1 when a list
+could not be read; 2 for a wrong usage.
+.Sh EXAMPLES
+What the last login read, and how often it gave way:
+.Pp
+.Dl journalctl --user -b -u rach2-read-ahead
+.Sh DIAGNOSTICS
+.Bl -diag
+.It read-ahead: LIST: N MiB of N files in N ms, N left out, gave way N times for N ms
+The list was read, up to its end or until the memory was short.
+.It read-ahead: stopped: less than a quarter of the memory is free
+The rest was not read.
+.It read-ahead: LIST: REASON
+The list could not be opened.
+.El
+.Sh SEE ALSO
+.Xr readahead 2 ,
+.Xr sched_setscheduler 2 ,
+.Xr services 7

@@ -1,0 +1,296 @@
+/*
+ * read-ahead.c: rach2-read-ahead, which reads the parts of files that
+ * programs read as they start into the page cache, while nobody else reads
+ * the disks and plenty of memory is free.
+ *
+ * Each argument is a list, of a line for each file: the file's size in bytes,
+ * the runs of its pages of 4 KiB as FIRST+COUNT joined by commas, and its
+ * path. A file of another size than its line says is another build's, and is
+ * left out.
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PAGE   4096u
+#define SECTOR 512u
+
+/* The most one read asks of the disk. Its reads go one at a time, so this is
+ * also the most that a read of another program waits behind. */
+#define CHUNK (128u * 1024u)
+
+/* What the file system may read beside a chunk to find it, in sectors: the
+ * blocks that map it. */
+#define MAP_SECTORS 24u
+
+/* The sectors of others' reads that make the program wait. */
+#define OTHERS 64u
+
+/* How long the disks must rest from others' reads before it goes on. */
+#define QUIET_MS 500
+
+/* A read of a chunk, or a rest, that takes so much longer than it should says
+ * that others keep the processors or the disk busy. In the idle class a thread
+ * then waits for its turn, and a read may hold a lock of the file meanwhile. */
+#define LATE_MS 20
+
+/* The bytes read between two looks at the free memory. */
+#define MEMORY_STEP (1024u * 1024u)
+
+struct reader {
+    uint64_t seen;   /* the sectors read from the disks at the last look */
+    uint64_t others; /* those of others since the last quiet time */
+    uint64_t bytes;  /* read from files since the start */
+    uint64_t looked; /* `bytes` at the last look at the memory */
+    uint64_t at;     /* when it last looked, in now_ms */
+    unsigned files;
+    unsigned changed; /* files left out, gone or of another size */
+    unsigned waits;   /* times it gave way */
+    unsigned waited;  /* milliseconds it gave way */
+};
+
+static unsigned char buffer[CHUNK];
+
+/** The milliseconds of the monotonic clock. */
+static uint64_t now_ms(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
+/**
+ * Give the sectors that the whole disks have read since the boot, and in
+ * `*busy` the requests in progress on them. A partition's line, whose name
+ * begins with its disk's, and a loop device's count what the disk's line
+ * counts too. Both are 0 when /proc/diskstats cannot be read.
+ */
+static uint64_t disk_sectors(unsigned long *busy)
+{
+    char line[512], name[64], disk[64] = "";
+    uint64_t sum = 0;
+    FILE *f = fopen("/proc/diskstats", "r");
+
+    *busy = 0;
+    while (f && fgets(line, sizeof(line), f)) {
+        uint64_t sectors;
+        unsigned long flight;
+
+        if (sscanf(line, "%*u %*u %63s %*u %*u %" SCNu64 " %*u %*u %*u %*u %*u %lu", name, &sectors,
+                   &flight) != 3 ||
+            strncmp(name, "loop", 4) == 0 || (*disk && strncmp(name, disk, strlen(disk)) == 0)) {
+            continue;
+        }
+        strcpy(disk, name);
+        sum += sectors;
+        *busy += flight;
+    }
+    if (f) {
+        fclose(f);
+    }
+    return sum;
+}
+
+/** Say whether a quarter of the memory is free, so that what is read here
+ * takes no page from anybody. False when /proc/meminfo cannot be read. */
+static int memory_is_plenty(void)
+{
+    char line[128];
+    unsigned long total = 0, spare = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+
+    while (f && fgets(line, sizeof(line), f)) {
+        sscanf(line, "MemTotal: %lu", &total);
+        sscanf(line, "MemFree: %lu", &spare);
+    }
+    if (f) {
+        fclose(f);
+    }
+    return total && spare >= total / 4;
+}
+
+/**
+ * Sleep until the disks have rested from others' reads for QUIET_MS and the
+ * sleep has ended on time. Returns 0, or -1 as soon as memory is no longer
+ * plenty.
+ */
+static int wait_quiet(struct reader *r)
+{
+    const struct timespec rest = {0, QUIET_MS * 1000000L};
+    unsigned long busy;
+    uint64_t was, start;
+
+    r->seen = disk_sectors(&busy);
+    do {
+        was = r->seen;
+        start = now_ms();
+        nanosleep(&rest, NULL);
+        r->at = now_ms();
+        if (!memory_is_plenty()) {
+            return -1;
+        }
+        r->seen = disk_sectors(&busy);
+    } while (r->seen - was > OTHERS || r->at - start > QUIET_MS + LATE_MS);
+    r->others = 0;
+    return 0;
+}
+
+/**
+ * Look, after a chunk, at what others do, `own` being the most sectors that
+ * this program has had read since the last look: give way while they use the
+ * disks or keep it waiting. Returns 0, or -1 when memory is no longer plenty.
+ */
+static int give_way(struct reader *r, uint64_t own)
+{
+    unsigned long busy;
+    uint64_t now = disk_sectors(&busy), read = now - r->seen, start = now_ms();
+    int rc, late = start - r->at > LATE_MS;
+
+    r->seen = now;
+    r->at = start;
+    r->others += read > own ? read - own : 0;
+    if (r->bytes - r->looked >= MEMORY_STEP) {
+        r->looked = r->bytes;
+        if (!memory_is_plenty()) {
+            return -1;
+        }
+    }
+    if (!busy && !late && r->others <= OTHERS) {
+        return 0;
+    }
+    rc = wait_quiet(r);
+    r->waits++;
+    r->waited += (unsigned)(now_ms() - start);
+    return rc;
+}
+
+/**
+ * Read `count` pages of `fd` from page `first`, a chunk at a time. Returns 0,
+ * also when the file ends or fails, or -1 when memory is no longer plenty.
+ */
+static int read_run(struct reader *r, int fd, uint64_t first, uint64_t count)
+{
+    uint64_t at = first * PAGE, end = at + count * PAGE;
+
+    while (at < end) {
+        size_t want = end - at < CHUNK ? (size_t)(end - at) : CHUNK;
+        ssize_t got = pread(fd, buffer, want, (off_t)at);
+
+        if (got <= 0) {
+            return 0;
+        }
+        at += (uint64_t)got;
+        r->bytes += (uint64_t)got;
+        if (give_way(r, want / SECTOR + MAP_SECTORS) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * Read the runs `runs` of the file `path`, whose size must be `size`. The
+ * file's readahead is off, so that the disk reads what is asked alone.
+ * Returns 0, or -1 when memory is no longer plenty.
+ */
+static int read_file(struct reader *r, const char *path, uint64_t size, char *runs)
+{
+    struct stat st;
+    unsigned long busy;
+    char *run;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY), rc = 0;
+
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != size) {
+        r->changed++;
+        if (fd >= 0) {
+            close(fd);
+        }
+        return 0;
+    }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    r->files++;
+    /* The path's own blocks are not another's reads. */
+    r->seen = disk_sectors(&busy);
+    r->at = now_ms();
+    for (run = strtok(runs, ","); run && rc == 0; run = strtok(NULL, ",")) {
+        uint64_t first, count;
+
+        if (sscanf(run, "%" SCNu64 "+%" SCNu64, &first, &count) == 2) {
+            rc = read_run(r, fd, first, count);
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+/**
+ * Read what the list `path` names and say what it was. Returns 0, 1 when the
+ * list cannot be read, or -1 when memory is no longer plenty.
+ */
+static int read_list(struct reader *r, const char *path)
+{
+    struct reader was = *r;
+    const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    uint64_t start = now_ms();
+    char *line = NULL;
+    size_t room = 0;
+    ssize_t len;
+    int rc = 0;
+    FILE *f = fopen(path, "re");
+
+    if (!f) {
+        fprintf(stderr, "read-ahead: %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    while (rc == 0 && (len = getline(&line, &room, f)) > 0) {
+        char *runs, *file;
+
+        line[strcspn(line, "\n")] = 0;
+        runs = strchr(line, ' ');
+        file = runs ? strchr(runs + 1, ' ') : NULL;
+        if (!file) {
+            continue;
+        }
+        *runs++ = 0;
+        *file++ = 0;
+        rc = read_file(r, file, strtoull(line, NULL, 10), runs);
+    }
+    free(line);
+    fclose(f);
+    fprintf(stderr,
+            "read-ahead: %s: %" PRIu64 " MiB of %u files in %" PRIu64
+            " ms, %u left out, gave way %u times for %u ms\n",
+            name, (r->bytes - was.bytes) >> 20, r->files - was.files, now_ms() - start,
+            r->changed - was.changed, r->waits - was.waits, r->waited - was.waited);
+    return rc;
+}
+
+/** Read each list of the arguments in turn, once the disks rest. */
+int main(int argc, char **argv)
+{
+    struct reader r = {0};
+    int i, rc, status = 0;
+
+    if (argc < 2 || argv[1][0] == '-') {
+        fprintf(stderr, "usage: rach2-read-ahead LIST...\n");
+        return 2;
+    }
+    rc = memory_is_plenty() ? wait_quiet(&r) : -1;
+    for (i = 1; i < argc && rc >= 0; i++) {
+        rc = read_list(&r, argv[i]);
+        status |= rc > 0;
+    }
+    if (rc < 0) {
+        fprintf(stderr, "read-ahead: stopped: less than a quarter of the memory is free\n");
+    }
+    return status;
+}
