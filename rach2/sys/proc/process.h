@@ -1035,6 +1035,7 @@ struct process {
      * names it is inside end, or NULL (fs/walkseq.h, `vfs_seq_end`). */
     uint32_t disk_waits;
     int file_locks;
+    int ns_locks; /* distinct mount namespace locks this thread holds */
     uint32_t fs_written;
     void *fs_writeback;
     /* The ext2 mount whose allocator this thread plans for, or NULL: a read

@@ -1468,7 +1468,7 @@ uint32_t vfs_mount_put(struct vfs_mount *mnt);
 
 /**
  * Whether the calling process holds the namespace lock of any mount, or a
- * file lock (`file_locks` in process.h).
+ * file lock (`ns_locks` and `file_locks` in process.h).
  *
  * The buffer cache checks it before it writes back a buffer of a device
  * that is a file, a loop device: that write takes the lock of the mount
