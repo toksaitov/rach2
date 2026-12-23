@@ -134,26 +134,52 @@ int usbdisk_free(void)
     return free_records;
 }
 
+/** The view `k` of the disk `d`: a partition's, or the whole disk's for -1. */
+static block_device_t *view_of(struct disk *d, int k)
+{
+    return k < 0 ? &d->whole.part.device : &d->views[k].part.device;
+}
+
+/** What holds the disk `d` by the counts that are kept: its open nodes, its
+ * requests, its mounts and their users. */
+static int counted_holds(struct disk *d)
+{
+    int k, held = d->opens + block_device_holds(d->dev);
+
+    for (k = -1; k < d->table.count; k++) {
+        held += block_device_holds(view_of(d, k)) + vfs_device_holds(view_of(d, k));
+    }
+    return held;
+}
+
+/** The buffers of the disk `d` that somebody holds, which only a walk over
+ * the whole cache for each view finds. */
+static int buffer_holds(struct disk *d)
+{
+    int k, held = 0;
+
+    for (k = -1; k < d->table.count; k++) {
+        held += bcache_device_holds(view_of(d, k));
+    }
+    return held;
+}
+
 int usbdisk_holds(int n)
 {
-    struct disk *d;
-    int k;
-    int held = 0;
-
     if (n < 0 || n >= USBDISK_MAX || sticks[n].state == STICK_NONE || !sticks[n].disk) {
         return 0;
     }
-    d = sticks[n].disk;
-    held += d->opens;
-    held += block_device_holds(d->dev);
-    for (k = -1; k < d->table.count; k++) {
-        block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
+    return counted_holds(sticks[n].disk) + buffer_holds(sticks[n].disk);
+}
 
-        held += vfs_device_holds(view);
-        held += bcache_device_holds(view);
-        held += block_device_holds(view);
-    }
-    return held;
+/** Whether anything holds the stick `n`. The cache is asked only when no
+ * count holds it: a stick that was pulled while mounted is asked about at
+ * every call's entry (`settle`) until its mount goes. */
+static int stick_held(int n)
+{
+    struct disk *d = sticks[n].disk;
+
+    return d && (counted_holds(d) != 0 || buffer_holds(d) != 0);
 }
 
 /*
@@ -391,10 +417,8 @@ static void close_down(int n)
     if (d) {
         d->present = 0;
         for (k = -1; k < d->table.count; k++) {
-            block_device_t *view = k < 0 ? &d->whole.part.device : &d->views[k].part.device;
-
-            loop_device_gone(view);
-            bcache_device_gone(view);
+            loop_device_gone(view_of(d, k));
+            bcache_device_gone(view_of(d, k));
         }
     }
     sticks[n].marked = 1;
@@ -484,7 +508,7 @@ static void settle(void)
         if (sticks[n].state != STICK_CLOSING || !sticks[n].marked) {
             continue;
         }
-        if (scan_n == n || usbdisk_holds(n) != 0) {
+        if (scan_n == n || stick_held(n)) {
             continue;
         }
         reclaim(n);
