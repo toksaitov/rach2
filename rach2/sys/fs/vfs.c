@@ -2867,9 +2867,10 @@ struct walk {
     const char *last; /* in it, the leaf a parent walk ends before, or NULL */
     char *leaf;       /* the caller's room for a leaf or a missing name, or NULL */
     uint32_t leafcap;
-    uint32_t dir_mode;          /* of the directory it stands on, from its search check */
-    uint32_t hits;              /* the answers of the name cache, counted when it ends */
-    struct walk_record *record; /* or NULL */
+    char comp[VFS_NAME_MAX + 1]; /* the name of the step under way (`walk_step`) */
+    uint32_t dir_mode;           /* of the directory it stands on, from its search check */
+    uint32_t hits;               /* the answers of the name cache, counted when it ends */
+    struct walk_record *record;  /* or NULL */
     struct walk_rules rules;
     struct walk_name name;
     struct walk_links links;
@@ -2917,20 +2918,26 @@ static void walk_dots_drop(struct walk *w)
     }
 }
 
-/** Keep where the walk stands, with its hold and its mount's entry if it has
- * them, for a `..`, letting the oldest go when there is no room. May
- * sleep. */
-static void walk_dots_push(struct walk *w)
+/** Let go of the oldest directory the walk keeps for `..`. May sleep. */
+static void walk_dots_shift(struct walk *w)
 {
     struct walk_dots *dd = &w->dots;
 
-    if (dd->n == WALK_DOTS) {
-        walk_drop(w, &dd->up[0]);
-        k_memmove(&dd->up[0], &dd->up[1], sizeof(dd->up[0]) * (WALK_DOTS - 1));
-        dd->n--;
+    walk_drop(w, &dd->up[0]);
+    k_memmove(&dd->up[0], &dd->up[1], sizeof(dd->up[0]) * (WALK_DOTS - 1));
+    dd->n--;
+}
+
+/** Keep where the walk stands, with its hold and its mount's entry if it has
+ * them, for a `..`, letting the oldest go when there is no room. May
+ * sleep. */
+static __inline__ void walk_dots_push(struct walk *w)
+{
+    if (w->dots.n == WALK_DOTS) {
+        walk_dots_shift(w);
     }
-    dd->up[dd->n] = w->cur;
-    dd->n++;
+    w->dots.up[w->dots.n] = w->cur;
+    w->dots.n++;
 }
 
 /** Enter the mount of `at` and hold its node, both found in the caller's RCU
@@ -2949,16 +2956,10 @@ static int walk_grab(const struct vfs_ref *at)
 }
 
 /**
- * Take the walk `w` out of RCU: hold where it stands, each directory it keeps
- * for `..` and, when not NULL, `found`, a node it found on the mount it stands
- * on, and check that nothing the walk has read has changed since
- * (`walk_seen_still`), as Linux's `try_to_unlazy` does (fs/namei.c:840). 0,
- * with the walk in WALK_KEEPS, or where it was when it held them already; or
- * WALK_AGAIN, with the walk in WALK_DONE and `found` let go of. Nothing before
- * the last hold sleeps, and nothing after it relies on the read section. May
- * sleep, to let go of what it took.
+ * `walk_unlazy`, which with `check` 0 leaves the check of what the walk has
+ * read to a caller that makes it before it uses anything but the holds.
  */
-static int walk_unlazy(struct walk *w, void *found)
+static int walk_take_holds(struct walk *w, void *found, int check)
 {
     struct walk_dots *dd = &w->dots;
     int stands, kept = 0, all;
@@ -2974,7 +2975,7 @@ static int walk_unlazy(struct walk *w, void *found)
           (!found || w->cur.mnt->type->ops->hold_unless_gone(mount_base(w->cur.mnt), found));
     rcu_read_unlock();
     w->mode = WALK_KEEPS;
-    if (all && walk_seen_still(w->seen)) {
+    if (all && (!check || walk_seen_still(w->seen))) {
         return 0;
     }
     if (all && found) {
@@ -2987,6 +2988,21 @@ static int walk_unlazy(struct walk *w, void *found)
     }
     w->mode = WALK_DONE;
     return WALK_AGAIN;
+}
+
+/**
+ * Take the walk `w` out of RCU: hold where it stands, each directory it keeps
+ * for `..` and, when not NULL, `found`, a node it found on the mount it stands
+ * on, and check that nothing the walk has read has changed since
+ * (`walk_seen_still`), as Linux's `try_to_unlazy` does (fs/namei.c:840). 0,
+ * with the walk in WALK_KEEPS, or where it was when it held them already; or
+ * WALK_AGAIN, with the walk in WALK_DONE and `found` let go of. Nothing before
+ * the last hold sleeps, and nothing after it relies on the read section. May
+ * sleep, to let go of what it took.
+ */
+static int walk_unlazy(struct walk *w, void *found)
+{
+    return walk_take_holds(w, found, 1);
 }
 
 /**
@@ -3097,7 +3113,7 @@ static int walk_cross_big(struct walk *w)
  * without the big lock while it can (`cached_cross`), and else under it. 0,
  * WALK_AGAIN, or -EBUSY for a mount that is not active.
  */
-static int walk_cross(struct walk *w)
+static __inline__ int walk_cross(struct walk *w)
 {
     if (w->mode != WALK_BIG && cached_cross(&w->cur, w->mode == WALK_KEEPS) == 0) {
         return 0;
@@ -3246,7 +3262,7 @@ static int walk_search_held(struct walk *w)
 /** The search check of the directory the walk stands on (`may_search`), whose
  * mode goes into `w->dir_mode`: 0, its error, or WALK_AGAIN. An ACL that must
  * be read from the disk takes the walk out of RCU first. */
-static int walk_search(struct walk *w)
+static __inline__ int walk_search(struct walk *w)
 {
     int rc = -ECHILD;
 
@@ -3487,7 +3503,7 @@ static int walk_keep_last(struct walk *w, void *found, const char *leaf, const s
         return rc;
     }
     walk_dots_drop(w);
-    rc = walk_unlazy(w, found);
+    rc = walk_take_holds(w, found, !entry); /* the capture checks */
     if (rc == 0 && entry) {
         rc = vfs_name_capture_at(&w->cur, leaf, w->seen, r->entry);
         rc = rc == -EAGAIN ? WALK_AGAIN : rc;
@@ -3711,7 +3727,7 @@ static int walk_up(struct walk *w)
  */
 static int walk_step(struct walk *w)
 {
-    char comp[VFS_NAME_MAX + 1];
+    char *comp = w->comp;
     void *found;
     int len, rc = walk_search(w);
 
@@ -4048,7 +4064,7 @@ static int walk_open(struct walk *w, const struct vfs_ref **start, const char *p
         }
     } else {
         rcu_read_lock();
-        if (!*start) {
+        if (!*start && !w->cached) { /* `resolve_once` has asked */
             (void)path_buf_start(path, held, &path);
         }
     }
@@ -9811,8 +9827,8 @@ static int walk_keeps_needed(const struct vfs_mount *mnt)
 {
     const struct vfs_mount *base = vfs_mount_base(mnt);
 
-    return current_proc && !proc_is_kthread(current_proc) &&
-           ((base == mounts[0] && base->type == &vfs_krffs_type) || mnt->type->ops->pin);
+    return ((base == mounts[0] && base->type == &vfs_krffs_type) || mnt->type->ops->pin) &&
+           current_proc && !proc_is_kthread(current_proc);
 }
 
 /**
