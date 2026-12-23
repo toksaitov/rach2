@@ -36,3 +36,22 @@ No host test had run on the signals' branch. Four failed on the join, and in eac
 | `sched`, `exit` | A thread drains the loopback queue only when its own sends left something there, since the twelfth |
 
 1749d8663 repairs them.
+
+## Checks on the way
+
+Each ran once in guests of four processors with their disks in memory, on the head after the first three parts, 1a37af15f, and on the head after the signals, 1749d8663.
+
+| | 1a37af15f | 1749d8663 |
+|---|---|---|
+| Three kernels link | yes | yes |
+| 10,145 paths, asked beside renames and at rest, on x86-64, i686 and the lock checker's | 0 wrong | 0 wrong |
+| Names and mounts raced, 15 rows, on the three; names on ext2, on two | right; 0 failed | right; 0 failed |
+| Timers and sleeps raced, on two | none lost, no report | none lost, no report |
+| Writes and flushes of the two counted loads | 22 and 11; 5,002 and 2,193 | the same |
+| `runtime` of ext2cut, seed 6315 | passes, 6,218 power cuts | not run |
+| The overlay's 33 guests and its two forced faults, by the overlay's author | pass | not run |
+| The programs of [signals](signals), 32 runs each on x86-64, i686, i386 programs on x86-64 and both lock checkers | not run | pass, no report |
+
+The twelfth's second load took 4,997 writes and 2,187 flushes. The list of closed files adds five and six.
+
+On the LENOVO, 1a37af15f drew Steam below an overlay after 7.21 and 7.03 s, by the manager's trial at 05:03. The seventh took 11.25 and 11.48 s there, and Linux 7.28 and 7.40 s. With its home in memory and no overlay it took 7.13 and 7.22 s, on the disk 7.94 to 8.09 s.
