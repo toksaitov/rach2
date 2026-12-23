@@ -1155,11 +1155,8 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
         _dispatch(params);
     } else {
         if (queue && !after) {
-            apic_queue_interrupt();
+            apic_queue_interrupt(params);
             t = bkl_tick_charge(BKL_TICK_QUEUE, t);
-        }
-        if ((timer_kind & APIC_HR_EVENT) != 0) {
-            apic_hr_interrupt(params);
         }
         if ((timer_kind & APIC_HR_TICK) != 0) {
             _dispatch(params);
@@ -1169,7 +1166,7 @@ static void irq_dispatch(isr_params_t *params, int timer_kind)
         }
         if (after) {
             t = arch_cycles();
-            apic_queue_interrupt();
+            apic_queue_interrupt(params);
             (void)bkl_tick_charge(BKL_TICK_QUEUE, t);
         }
     }
@@ -1325,8 +1322,8 @@ static void message_enter(uint32_t vector, int timer)
  * interrupted. The timer's interrupts, the tick and the one between
  * ticks, note when they came and when they went on, which a timed wake
  * they make is measured from (`waketime_expire`). The interrupt between
- * ticks is registered ISR_UNLOCKED and takes the big lock only by a try,
- * to post the signals of the POSIX timers it expires (`timer_hr_pass`).
+ * ticks takes the big lock only by a try, to post the signals of the timers
+ * it runs (`timer_queue_pass`).
  * Every tick runs the lockup detectors' part (`watchdog_tick`) first, since
  * a processor locked up with interrupts off may hold the big lock for good.
  * The third timer interrupt in a row whose handlers ran past the timer's
