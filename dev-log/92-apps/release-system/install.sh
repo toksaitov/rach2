@@ -112,6 +112,17 @@ OLD=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
 OLD_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
 PREVIOUS=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
 NAME=fixup-5abdd7f231-3
+me=install.sh
+# trykernel.sh tries one kernel, whose digest is TRYKERNEL, on the system above
+# once that is installed. NEW is then the same system under another path: built
+# from COMMIT with an empty line more at the end of nix/Readme.md.
+if [ -n "${TRYKERNEL:-}" ]; then
+    PREVIOUS=$OLD OLD=$NEW OLD_KERNEL=$NEW_KERNEL
+    NEW=/nix/store/3lg728f13g8335bj8x27q5lcgm3r0shp-nixos-system-rach2-27.05pre-git
+    NEW_KERNEL=$TRYKERNEL
+    NAME=trykernel-md49iy0k
+    me=trykernel.sh
+fi
 DIR=/data/nixos/$NAME
 # The services that a release waits for, of `lenovo system-units` in
 # tools/flow/machines.
@@ -163,7 +174,7 @@ start()
     id=$(date +%s).$$
     steps=''
     for words; do steps="$steps '$words'"; done
-    on "sh $at/step.sh start $at $id$steps" || fail "that step was not begun, or the connection was lost; see: install.sh last"
+    on "sh $at/step.sh start $at $id$steps" || fail "that step was not begun, or the connection was lost; see: $me last"
     begin=$(date +%s) told='' have=0
     until echo "$told" | grep -q '^step: end: '; do
         if said=$(on "sed -n '$((have + 1)),\$p' $at/said.$id" 2> /dev/null); then
@@ -176,7 +187,7 @@ $said"
                 continue
             fi
         fi
-        [ $(($(date +%s) - begin)) -lt 600 ] || fail "nothing answered in 10 minutes; when it does: install.sh last"
+        [ $(($(date +%s) - begin)) -lt 600 ] || fail "nothing answered in 10 minutes; when it does: $me last"
         sleep 1
     done
     [ "$(echo "$told" | sed -n 's/^step: end: //p')" = 0 ] || fail "that step failed"
@@ -207,7 +218,7 @@ next()
     begin=$(date +%s)
     until now=$(on 'cat /proc/sys/kernel/random/boot_id' 2> /dev/null) && [ -n "$now" ] && [ "$now" != "$1" ]; do
         [ $(($(date +%s) - begin)) -lt 600 ] ||
-            fail "no start answered in 10 minutes; press the reset, wait for the machine, then: install.sh check old"
+            fail "no start answered in 10 minutes; press the reset, wait for the machine, then: $me check old"
         sleep 1
     done
     slot=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=//p"')
@@ -263,7 +274,7 @@ check()
                 rach2-generation status | sed -n "s/^fallback: //p"')
             step "judge $OLD $back"
             what=old ;;
-        "fallback "*) fail "partition 3 runs, since the starts before it failed; next: install.sh undo" ;;
+        "fallback "*) fail "partition 3 runs, since the starts before it failed; next: $me undo" ;;
         *) fail "this boot is none of the three: $(echo "$said" | tr '\n' ' ')" ;;
     esac
     # shellcheck disable=SC2310 # a boot before the first install has none
@@ -276,6 +287,31 @@ check()
     done
     [ "$what" = "$1" ] || fail "this start passed, but it is $what and not $1"
     echo "install: passed: $what"
+}
+
+# commit, accept, volumes: as the header says.
+commit()
+{
+    check trial
+    start $DIR "commit $NEW $NEW_KERNEL $OLD_KERNEL $DIR" alone restart
+    echo "install: next: $me check new"
+}
+
+accept()
+{
+    check new
+    start $DIR "accept $NEW $OLD $NEW_KERNEL $COMMIT $NAME"
+    echo "install: accepted; next: $me volumes"
+}
+
+volumes()
+{
+    check new
+    start $DIR recovery alone restart
+    [ "$slot" = recovery ] || fail "the start is not recovery's"
+    echo "install: while this fails, the machine stays in recovery, which wrote nothing, until: $me restart"
+    start $RECOVERY "volumes $(echo "$told" | sed -n 's/^step: volumes: //p')" restart
+    check new
 }
 
 if [ -z "${RACH2_MACHINE_ADDRESS:-}" ] && [ -f ~/.config/rach2/machine ]; then
@@ -297,28 +333,16 @@ case "${1:-} $#" in
         esac
         before "$2" "$3"
         start $DIR "keep $OLD_KERNEL $DIR" "try $NEW $2 $NEW_KERNEL $OLD_KERNEL $less" alone restart
-        echo "install: next: install.sh check trial" ;;
+        echo "install: next: $me check trial" ;;
     "restart 1")
         slot=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=//p"')
         if [ "$slot" = recovery ]; then start $RECOVERY alone restart; else start $DIR alone restart; fi ;;
     "last 1") last ;;
     "check 2")
         case $2 in trial | new | old) check "$2" ;; *) usage ;; esac ;;
-    "commit 1")
-        check trial
-        start $DIR "commit $NEW $NEW_KERNEL $OLD_KERNEL $DIR" alone restart
-        echo "install: next: install.sh check new" ;;
-    "accept 1")
-        check new
-        start $DIR "accept $NEW $OLD $NEW_KERNEL $COMMIT $NAME"
-        echo "install: accepted; next: install.sh volumes" ;;
-    "volumes 1")
-        check new
-        start $DIR recovery alone restart
-        [ "$slot" = recovery ] || fail "the start is not recovery's"
-        echo "install: while this fails, the machine stays in recovery, which wrote nothing, until: install.sh restart"
-        start $RECOVERY "volumes $(echo "$told" | sed -n 's/^step: volumes: //p')" restart
-        check new ;;
+    "commit 1" | "accept 1" | "volumes 1")
+        [ -z "${TRYKERNEL:-}" ] || fail "a trial of a kernel alone is never committed; next: $me restart"
+        "$1" ;;
     "undo 1") start $DIR "undo $OLD $OLD_KERNEL $NEW $DIR" alone restart ;;
     *) usage ;;
 esac
