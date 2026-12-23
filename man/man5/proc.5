@@ -2115,8 +2115,8 @@ Scheduler selections since boot, and the entries of the real-time threads'
 ready lists they examined, modulo 2^32.
 Blocked and ordinary threads add no entries to examine.
 .It Li vm_gap_steps
-Candidate gaps examined by the virtual memory free-range search since boot,
-modulo 2^32.
+Regions looked at by the searches for a free range of virtual memory since
+boot, modulo 2^32.
 .It Li clock_calls
 System calls of the clock since boot, modulo 2^32:
 .Fn clock_gettime ,
