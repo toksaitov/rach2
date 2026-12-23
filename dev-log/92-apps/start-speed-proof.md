@@ -19,3 +19,6 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | Named cases of `fdlock`, `ext2`, `ext2stop`, `mount`, `overlay`, `fuse`, `loopdev`, `krffsmount`, `uring`, `renlockmusl` among them | 07:53 | 35 of 35 on each architecture |
 | Named cases of `cgroup2`, `memory`, `mempressure`, `smp`, `maprace`, `stress` | 07:55 | 16 of 16 on each architecture |
 | `memprobe-8192` of `bigmem` on x86-64, and `bindhold` and `exclusion` of `textbusy` | 07:56 | 3 of 3 |
+| `namesmusl` on ext2 with 192 MiB, swap and four processors, 20 minutes, x86-64 | 08:06 | 60,430 renames, 14,761 unlinks, 18,042 renames of directories, 285,911 opens and 138,721 forks beside each other, no wrong name; `e2fsck -fn` finds the volume clean |
+| The same, i686 | 08:06 | 56,098 renames, 13,766 unlinks, 17,118 renames of directories, 234,602 opens and 131,569 forks, no wrong name; `e2fsck -fn` finds the volume clean |
+| Named cases of `default` on the lock checker's kernels | 08:07 | 60 of 60 on each architecture, no report |
