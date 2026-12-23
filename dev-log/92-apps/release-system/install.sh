@@ -244,8 +244,11 @@ last()
 check()
 {
     step idle
+    # The boot's checks end first, since they write the records, the fallback's
+    # among them. Recovery has none.
     # shellcheck disable=SC2016 # the machine's shell expands it
-    said=$(on 'tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=/slot /p"
+    said=$(on 'systemctl start rach2-health > /dev/null 2>&1 || :
+        tr " " "\n" < /proc/cmdline | sed -n "s/^rach2.slot=/slot /p"
         echo "runs $(readlink -f /run/current-system)"
         rach2-generation status | sed -n "s/^fallback: /fallback /p"')
     back=$(echo "$said" | sed -n 's/^fallback //p')
