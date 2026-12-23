@@ -668,7 +668,6 @@ static const struct {
     int row;
 } service_queries[] = {{usb_idle_ticks, BKL_TICK_USB},
                        {ata_idle_ticks, BKL_TICK_PLATFORM},
-                       {timerfd_idle_ticks, BKL_TICK_WAKE},
                        {block_request_idle_ticks, BKL_TICK_BLOCK_REQUEST},
                        {block_lag_idle_ticks, BKL_TICK_BLOCK_LAG},
                        {kmsg_idle_ticks, BKL_TICK_SPEAKER}};
