@@ -6,7 +6,8 @@
  * The rules of mk/host-fixtures.mk extract the functions unchanged with
  * extract.c: krffs_stat_types.inc has the stat structures of
  * arch/i686/uabi.h, fs/vfs.h and syscall_fs.c, and krffs_stat_funcs.inc the
- * stat functions of syscall_fs.c and kfs_getattr. This file supplies the user
+ * stat functions of syscall_fs.c, of the wide stat the part under the big
+ * lock, and kfs_getattr. This file supplies the user
  * copies, a resolver backed by the KRFFS walk, and the root mount the old
  * stat asks for. It runs krffs_hosttest.c's rows first, and passes only when
  * they pass.
@@ -178,7 +179,8 @@ int main(void)
         check(do_old_stat(paths[i], &old, 1) == 0 && old.st_ino == 1 &&
                   (old.st_mode & 0170000) == S_IFDIR,
               "root old stat inode is 1");
-        check(do_stat64(paths[i], &wide, 1) == 0 && wide.st_ino == 1 && wide.__st_ino == 1,
+        check(stat64_locked(paths[i], 0, &wide, 1, 0) == 0 && wide.st_ino == 1 &&
+                  wide.__st_ino == 1,
               "root stat64 inode is 1");
         krffs_fill_stat64(&node, krffs_resolve(paths[i]));
         check(node.st_ino == 1, "root node stat64 inode is 1");
