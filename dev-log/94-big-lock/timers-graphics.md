@@ -94,6 +94,25 @@ One guest each, KVM, 2 processors, once. Before is 05bfba52e, with the load, the
 
 **The queue for work that may sleep,** by a self-test in a throwaway kernel, 4 processors, x86-64 and i686: from the queueing to the run 56 and 64 us; 16 works that sleep 100 ms each, all done after 101 and 102 ms; four threads that queue, delay, stop and free works for 3 s, 1.2 and 0.9 million turns, no work lost and none run twice at once. The lock checker reported the one fault made on purpose, a stop under a mutex that the work takes, and nothing else. `rach2/sys/proc/work.h` has the contract. In three respects it is less than Linux's: a queue has at most 16 threads, no thread is kept for work that memory waits for, and a work cannot be sent to a processor.
 
+### What wakes an idle machine
+
+On 7c5becf93 the manager read 209 timer interrupts a second on the LENOVO at the idle login window. A guest of 4 processors with one program that sleeps, at b0abb88ae, once, 5 s a phase, on a throwaway kernel that counts every timer by its function:
+
+| | Timer interrupts a second |
+|---|---:|
+| Idle | 14 |
+| With one program that listens for changes of the network | 22 |
+| With one program that sleeps 20 ms at a time, 50 wakes a second | 62 |
+
+* **The kernel itself makes 14, and 10 of them are one thread.** `kueventd` compares the tables of devices with `/sys` every 100 ms, 14 to 24 us a pass in the guest, under the big lock. The other 4 are the watch over the free memory, once a second, each processor's watchdog, the average load and the disk's writer.
+* **A listener adds 8 to 10.** While a program listens on a route socket, `watch_run` (`netlink.c`) compares every address and route with the last state, ten times a second.
+* **One wake of a sleeping program costs one interrupt,** no more: the tick that an idle processor may keep after a short sleep adds none.
+* **So the kernel's part of the 209 is some 20 to 30,** and the rest must be programs that sleep and wake, and drivers' timers that the guest has not. That is a conclusion from the guest. The count of each thread's wakes on the LENOVO, which the next trial can read, will name them.
+
+**Linux has neither of the two comparisons.** Its driver core sends the event as a device comes or goes (`device_add`, `drivers/base/core.c`), and each change of a link, an address or a route tells its listeners itself (`rtmsg_ifinfo`, `net/core/rtnetlink.c`). **The cure for `kueventd`** is a kick, which it has already (`sysfs_dev_kick`), from each place that changes a table: the disks and their sizes, the interfaces and their names, the radio switches and the backlights. A place forgotten would leave a device without its event, so the pass stays at first, once in some seconds, and logs what it finds that no kick told of. The network's comparison has many more such places, the timers of addresses among them, and is a step of its own. Neither is built. Together they are 20 wakes a second; `kueventd` takes a quarter of a millisecond of each second in the guest, and what the network's comparison takes is not measured.
+
+**`sleep 0.5` takes 510 ms on the LENOVO; the timer is not the reason.** In the guest a sleep of 500 ms takes 500.12 to 500.20 ms, and a static program started for that sleep 500.4 to 500.5, from its start to the end of the wait for it. The 10 ms are then in the start of the dynamic program or in the way they were measured; `time sleep 0` on the LENOVO decides.
+
 ## 2. All sleepers stand in one list, under the one lock of all run queues
 
 **Ours, at f35a128555.** Every thread that sleeps with a deadline is in the list `timers`, unsorted (`process.c:82`). Each tick and each timer interrupt on each processor walks all of it (`timer_pass`, 1483), holding `sched_lock` and the list's lock with interrupts off. `sched_lock` is one lock for the run queues of **all** processors (`sched.c:41`), so nobody else can wake or switch meanwhile. The timer descriptors have a second list of the same kind, walked twice at an interrupt and once more for each that is due (`timerfd.c:962`, 1007).
@@ -311,6 +330,7 @@ The names of the machine under `/sys/devices/virtual/dmi/id` were missing in our
 `build.sh OUT SOURCE` links one with the tree's musl, and `guest.sh KERNEL PROGRAM OUT com1` or `none` runs it as process 1 of a guest with a serial port or without.
 
 * `port-poll.c` counts the timer's interrupts over 4 s, idle and beside one busy thread. At ef0b3fc2b, 10d3c3fe2 with 455c4af5b, a guest without a port makes 94 and 1,207, one with a port 139 and 1,209.
+* `idle-wakes.c` counts how often each thread ran and for how long, over 5 s each: idle, beside a listener for the network's changes and beside a program that sleeps 20 ms at a time; then it times a sleep of 500 ms, in the program and in one started for it. The count of the timers by function was in a throwaway kernel, in no commit.
 * `sleepers.c` times a sleep of 200 us and a byte's way between two processors beside 0 to 3,000 threads asleep.
 * `sleep-races.c` is the races of a deadline with a signal, a wake, a step of real time and the end of the process. The hold and the faults are in no commit: 80 us of spinning at the start of `sleep_timer_run`, and 20 us before the `schedule` of a sleep on real time (`sleep_until`).
 * `timer-races.c` is the races of a program's timers with a new setting, a close, an exec, a step of real time and the end of the process. The hold is 30 us of spinning at the start of `ktimer_run` and `alarm_run`, before the lock, in no commit.
