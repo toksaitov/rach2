@@ -78,6 +78,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
 #include "../panic.h"
 #include "../proc/process.h"
 #include "../proc/sched.h"
@@ -223,6 +224,7 @@ struct ext2_handle {
 
 /* An inode in memory, from the heap, on its mount's list and in its hash. */
 struct ext2_node {
+    struct rcu_head rcu;     /* first, so that the callback's head is the block */
     struct ext2_node *next;  /* the mount's list of nodes in memory */
     struct ext2_node *prev;  /* the node before it on that list, or NULL */
     struct ext2_node *hnext; /* the next node in its bucket of the mount's hash */

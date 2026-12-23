@@ -6,6 +6,7 @@
 #include "vfs.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
+#include "../lib/rcu.h"
 #include "../arch/arch.h"
 #include "../lib/spinlock.h"
 #include "../mm/kheap.h"
@@ -26,6 +27,7 @@ struct chain_link {
 };
 
 struct dentry {
+    struct rcu_head rcu;  /* first, so that the callback's head is the block */
     struct dentry *hnext; /* the bucket's chain; the list of `pending` once out */
     struct dentry *newer;
     struct dentry *older;
@@ -278,7 +280,15 @@ static void take_out(struct dentry *e)
     }
 }
 
-/** Put the holds of `e`, out of the cache, and free it. May sleep. */
+/** Free an entry a grace period after it left the cache (`put_entry`). */
+static void entry_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
+/** Put the holds of `e`, out of the cache, and free it a grace period later,
+ * since a walk may still read it, as Linux's `dentry_free` does
+ * (fs/dcache.c:429-444). May sleep. */
 static void put_entry(struct dentry *e)
 {
     const struct vfs_ops *ops = e->mnt->type->ops;
@@ -287,7 +297,7 @@ static void put_entry(struct dentry *e)
         ops->put(e->mnt, e->node);
     }
     ops->put(e->mnt, e->dir);
-    kfree(e);
+    call_rcu(&e->rcu, entry_free);
 }
 
 /**

@@ -232,9 +232,19 @@ void ext2_node_publish(struct ext2_mount *em, struct ext2_node *n, uint32_t ino)
     node_hash_grow(em);
 }
 
+/** Free a node a grace period after it was dropped (`node_drop`). */
+static void node_memory_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
 /** Take node `n` off the mount's list and hash and free it, waking a caller
  * that waits for a dying node to go. A live node's list of shared blocks
- * is lost with it, which `em->shared_lost` records. */
+ * is lost with it, which `em->shared_lost` records. The node itself is freed
+ * a grace period later, since a walk that found it in the name cache may
+ * still read its mode and its owner, as Linux frees an inode by `call_rcu`
+ * (fs/inode.c:399); only a holder of the node lock reads its summaries and
+ * its path, which go at once. */
 static void node_drop(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_node **link;
@@ -262,7 +272,7 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
     em->node_count--;
     kfree(n->dir_hints);
     kfree(n->path);
-    kfree(n);
+    call_rcu(&n->rcu, node_memory_free);
     em->nodes_gone++;
     wq_wake_all(&em->node_wq);
 }

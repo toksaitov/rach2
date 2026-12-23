@@ -58,6 +58,7 @@
 
 #include "../block/block.h"
 #include "../lib/idset.h"
+#include "../lib/rcu.h"
 #include "../proc/mutex.h"
 #include "../proc/wait_queue.h"
 #include "sleeplock.h"
@@ -652,6 +653,7 @@ typedef void (*vfs_option_emit)(void *out, const char *name, uint64_t value,
  * atomic step (`vfs_mount_get`, `vfs_mount_put`, `vfs_enter`, `vfs_leave`),
  * and the unmount judges them under the big lock. */
 struct vfs_mount {
+    struct rcu_head rcu; /* first, so that the callback's head is the block */
     const struct vfs_type *type;
     block_device_t *dev; /* NULL for the KRFFS root and a type with no device */
     /* st_dev of the files: the source device's at mount time, or the number
