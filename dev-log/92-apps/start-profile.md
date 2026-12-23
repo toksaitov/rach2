@@ -24,6 +24,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |
 | `python3 hunt.py -n 30` | starts Steam in a row beside six busy threads, and leaves all as it is, with the waits and the sockets' queues kept, when a window is missing |
+| `sh lost.sh LIBS PROGRAM` | runs PROGRAM, such as `x11-lost-window/xmap.py` on `later/x11-lost-window`, on fresh desktops with labwc's own wlroots and with the one in LIBS, by turns |
 | `sh run.sh clean` | removes the account, its home and the directory |
 
 The programs draw on a compositor of their own that has no screen, so the panel shows nothing, and their sound goes to a sink that plays nothing. No account signs in to any program. Each but Steam has no network, and Steam installs its update with none. A run stops before its next program when somebody signs in to the machine.
@@ -106,6 +107,8 @@ Making the new copy, 9,382 names or so, takes 4.1 to 4.4 s before and 2.0 s in f
 
 A guest's Steam twice made its sign-in window without the compositor listing it. On the Lenovo with 0333df7565, `hunt.py` started Steam 30 times in a row beside six busy threads, at a load of 8, and the window came each time, after 25 to 30 s. That speaks against a fault of one start in seven, as the guest had it with a later kernel, and not against a rare one.
 
+The cause is in wlroots, and the Lenovo has it too. `lost.sh` ran `xmap.py`, whose four clients each map one window after another, for 25 s a turn on 0333df7565. With wlroots 0.20.2 as it is, a window was lost in each of four turns, a client's first or third, just after Xwayland had started. With the repairs of both faults that `xwayland/xwm.c` has, none of 13,537 was. Which of the two did it was not tried apart; the log line of the first repair came in no turn. A single client that connects while Xwayland starts lost no window in 17 turns with either library.
+
 ### Single calls
 
 One thread's calls in microseconds with warm caches, the first of two runs that agree within 0.3. Rach2 ran without the counting. On Linux the directory of the ext4 row lies under an overlay, whose own cost it includes.
@@ -141,7 +144,7 @@ The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory
 | Steam, 1 s after the reader began | 19.4, 19.6, 20.1, 20.9 | 19.1, 19.4, 19.5, 20.7 |
 
 * The reader begins 11 to 15 s after the login and needs some 20 s when nothing else runs, so a program started sooner gains nothing. The panel is loaded after 2.4 to 2.6 s with the service and without it.
-* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). This was read and not forced.
+* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). A guest has forced it since. With the rule of cb1e64340, which counts that request as the reader's own, all six lists took 17 s beside Chromium in place of 85, and Chromium's window came after 3.55 s, in one run.
 * With Chromium running and the memory taken down to 1 GiB while it read, it ended by itself, and no page was swapped or taken back.
 
 ## Limits

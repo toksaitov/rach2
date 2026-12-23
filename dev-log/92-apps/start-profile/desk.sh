@@ -11,7 +11,8 @@
 # process there holds a network namespace that has the loopback alone, which
 # start.py -n puts a program in. START_SOFTWARE=1 has labwc draw
 # by pixman, for a guest whose render node is not a GPU's, and START_DEBUG=1 has
-# it log all that it does. `down` ends every process of both cgroups.
+# it log all that it does. START_LIBS names a directory whose libraries labwc
+# takes before its own. `down` ends every process of both cgroups.
 # Runs as root on NixOS over Rach2 or Linux.
 set -u
 R=/run/start6858 T=$(cd "$(dirname "$0")" && pwd) C=/sys/fs/cgroup/start6858
@@ -38,7 +39,7 @@ export PULSE_SERVER=unix:$R/sound
 cd \$HOME
 HOME=$R/x $pa -nF $R/pulse.pa --daemonize=no --use-pid-file=no --exit-idle-time=-1 > $R/x/pulse.log 2>&1 &
 export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 $gpu LABWC_UPDATE_ACTIVATION_ENV=0
-exec dbus-run-session -- labwc ${START_DEBUG:+-d} --config-dir /etc/xdg/rach2-xfce/labwc --session $R/ready > $R/x/labwc.log 2>&1
+exec dbus-run-session -- env ${START_LIBS:+LD_LIBRARY_PATH=$START_LIBS} labwc ${START_DEBUG:+-d} --config-dir /etc/xdg/rach2-xfce/labwc --session $R/ready > $R/x/labwc.log 2>&1
 X
     cat > $R/ready <<X
 #!/bin/sh
