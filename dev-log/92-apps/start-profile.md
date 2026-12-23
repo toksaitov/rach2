@@ -20,6 +20,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh memory` | starts Steam with its container's runtime on the disk and in memory, in turn |
 | `sh ahead.sh free`, `sh ahead.sh short` | compares the starts with and without the reading ahead of `nix/read-ahead`, whose files are in `ahead/`, with memory free and with 3 GiB of it free |
 | `python3 login.py click chromium`, `beside`, `memory` | logs the account in with the service `rach2-read-ahead` and without it, and starts a program right after the login, while the service reads, or before it with little memory free |
+| `python3 login.py trace chromium READER`, `pair chromium READER` | runs a build of the reader by hand after a login, alone and beside the program, or beside it and with no reader by turns |
 | `python3 table.py -s SYMBOLS` | prints the tables, with the kernel's functions named from `nm -n` of the kernel |
 | `python3 compare.py BEFORE AFTER` | prints the middle starts of two directories of records side by side; with `-m without-free=ahead-free` and one directory twice, those of `ahead.sh` |
 | `python3 line.py RECORD` | lays one start of Steam out second by second |
@@ -144,7 +145,7 @@ The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory
 | Steam, 1 s after the reader began | 19.4, 19.6, 20.1, 20.9 | 19.1, 19.4, 19.5, 20.7 |
 
 * The reader begins 11 to 15 s after the login and needs some 20 s when nothing else runs, so a program started sooner gains nothing. The panel is loaded after 2.4 to 2.6 s with the service and without it.
-* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). A guest has forced it since. With the rule of cb1e64340, which counts that request as the reader's own, all six lists took 17 s beside Chromium in place of 85, and Chromium's window came after 3.55 s, in one run.
+* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). A guest has forced it since. With the rule of cb1e64340, which counts that request as the reader's own, all six lists took 17 s beside Chromium in place of 85, and Chromium started as fast as without a reader: 3.29, 3.30 and 3.32 s to the drawn window against 3.28, 3.31 and 3.45, by turns.
 * With Chromium running and the memory taken down to 1 GiB while it read, it ended by itself, and no page was swapped or taken back.
 
 ## Limits

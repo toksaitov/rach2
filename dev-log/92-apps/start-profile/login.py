@@ -5,6 +5,7 @@ it reads, and to one that runs when memory is short.
 Usage: login.py [-r ROUNDS] [-w] click|beside PROGRAM
        login.py memory PROGRAM
        login.py trace PROGRAM READER...
+       login.py [-r ROUNDS] pair PROGRAM READER
 
 PROGRAM is firefox, chromium or steam. The system must have the service rach2-read-ahead. A login is a session of the
 account startbench through PAM, with the account's own manager, the desktop of
@@ -32,6 +33,7 @@ nix/read-ahead/read-ahead.c, by hand as the service does, on its lists, with
 RACH2_READ_AHEAD_TRACE=1: once alone and once with the program started one
 second after it. Nothing looks at a reader before its end. Its lines go to
 /dev/shm and from there to out/READER-alone.trace and READER-beside.trace.
+`pair` does the second of these, and the same start with no reader, by turns.
 
 The records of the starts are out/PROGRAM-login-read1.json and so on. Runs as
 root on Rach2, and ends every session of the account when it ends or is
@@ -266,32 +268,48 @@ def memory(program):
         sys.stdout.flush()
 
 
+def by_hand(program, reader, tag, beside):
+    """Log in without the service, run a reader by hand, or none, as the
+    service does, and with `beside` the program one second later."""
+    began, p = login(False), None
+    try:
+        with open("/dev/shm/reader-6858.log", "wb") as log:
+            if reader:
+                shutil.copy(reader, "/dev/shm/reader-6858")
+                p = subprocess.Popen(["setpriv", "--reuid=" + start.USER, "--regid=users", "--init-groups", "chrt", "-i", "0",
+                                      "ionice", "-c", "3", "/dev/shm/reader-6858"] + lists(), stdin=subprocess.DEVNULL, stdout=log,
+                                     stderr=log, env=dict(os.environ, RACH2_READ_AHEAD_TRACE="1", RACH2_READ_AHEAD_LOCK="1"))
+        print("login: %s: %s %.2f s after the login" % (tag, "the reader begins" if reader else "no reader", time.monotonic() - began))
+        if beside:
+            time.sleep(1)
+            print(sh(sys.executable, "-B", start.HERE + "/start.py", *STARTS[program], "%s-%s" % (program, tag), BIN + program).strip())
+        if p:
+            p.wait()
+    finally:
+        if p:
+            p.kill()
+        shutil.copy("/dev/shm/reader-6858.log", start.OUT + tag + ".trace")
+        for left in glob.glob("/dev/shm/reader-6858*"):
+            os.remove(left)
+    for line in start.text(start.OUT + tag + ".trace").splitlines():
+        if "gave way" in line or "stopped" in line:
+            print("  " + line)
+    sys.stdout.flush()
+
+
 def trace(program, readers):
     """Run each reader by hand, alone and beside the program's start."""
     for reader in readers:
         for beside in (False, True):
-            began = login(False)
-            tag = "%s-%s" % (os.path.basename(reader), "beside" if beside else "alone")
-            shutil.copy(reader, "/dev/shm/reader-6858")
-            with open("/dev/shm/reader-6858.log", "wb") as log:
-                p = subprocess.Popen(["setpriv", "--reuid=" + start.USER, "--regid=users", "--init-groups", "chrt", "-i", "0",
-                                      "ionice", "-c", "3", "/dev/shm/reader-6858"] + lists(), stdin=subprocess.DEVNULL, stdout=log,
-                                     stderr=log, env=dict(os.environ, RACH2_READ_AHEAD_TRACE="1", RACH2_READ_AHEAD_LOCK="1"))
-            try:
-                print("login: %s: the reader begins %.2f s after the login" % (tag, time.monotonic() - began))
-                if beside:
-                    time.sleep(1)
-                    print(sh(sys.executable, "-B", start.HERE + "/start.py", *STARTS[program], "%s-%s" % (program, tag), BIN + program).strip())
-                p.wait()
-            finally:
-                p.kill()
-                shutil.copy("/dev/shm/reader-6858.log", start.OUT + tag + ".trace")
-                for left in glob.glob("/dev/shm/reader-6858*"):
-                    os.remove(left)
-            for line in start.text(start.OUT + tag + ".trace").splitlines():
-                if "gave way" in line or "stopped" in line:
-                    print("  " + line)
-            sys.stdout.flush()
+            by_hand(program, reader, "%s-%s" % (os.path.basename(reader), "beside" if beside else "alone"), beside)
+
+
+def pair(program, reader, rounds):
+    """Start the program beside the reader and without one, by turns, each
+    next round the other way round."""
+    for i in range(1, rounds + 1):
+        for way in ("with", "without") if i % 2 else ("without", "with"):
+            by_hand(program, reader if way == "with" else None, "%s%d" % (way, i), True)
 
 
 def main():
@@ -299,7 +317,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-r", type=int, default=3)
     ap.add_argument("-w", action="store_true")
-    ap.add_argument("what", choices=("click", "beside", "memory", "trace"))
+    ap.add_argument("what", choices=("click", "beside", "memory", "trace", "pair"))
     ap.add_argument("program", choices=sorted(STARTS))
     ap.add_argument("reader", nargs="*")
     a = ap.parse_args()
@@ -308,6 +326,8 @@ def main():
     try:
         if a.what == "trace":
             trace(a.program, a.reader)
+        elif a.what == "pair":
+            pair(a.program, a.reader[0], a.r)
         elif a.what == "memory":
             memory(a.program)
         else:
