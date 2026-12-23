@@ -122,6 +122,11 @@ struct vfs_ref;
  */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 
+/** Whether the node `node` of the file system of `mnt` is a process's working
+ * directory, or its root when `root`, through any mount of that file system,
+ * a bind or a mount namespace's copy among them. */
+int proc_dir_held(const struct vfs_mount *mnt, const void *node, int root);
+
 /** Copy the path of the working directory of `p`, any thread, into `buf`,
  * as far as `cap` bytes allow and with no NUL: the bytes copied, or
  * -ENOENT. */

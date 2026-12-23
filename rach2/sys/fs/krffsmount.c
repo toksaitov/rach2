@@ -18,6 +18,7 @@
 #include "../block/block.h"
 #include "bcache.h"
 #include "krffs.h"
+#include "pathbuf.h"
 #include "vfs.h"
 #include "walkseq.h"
 
@@ -1071,15 +1072,7 @@ static int kv_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t
  */
 static int cwd_at(struct vfs_mount *mnt, uint64_t at)
 {
-    const process_t *pr;
-
-    for (pr = proc_list; pr; pr = pr->next) {
-        if (pr->fs && pr->fs->cwd_mnt && vfs_mount_base(pr->fs->cwd_mnt) == vfs_mount_base(mnt) &&
-            pr->fs->cwd_node == handle_of(at)) {
-            return 1;
-        }
-    }
-    return vfs_walk_holds(mnt, handle_of(at));
+    return proc_dir_held(mnt, handle_of(at), 0) || vfs_walk_holds(mnt, handle_of(at));
 }
 
 /**
