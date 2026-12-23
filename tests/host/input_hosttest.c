@@ -163,9 +163,14 @@ void evdev_unregister(struct evdev *dev)
     }
 }
 
-/** Record one event of `dev`. */
+/** Record one event of `dev`. A key comes under the lock its held state
+ * changed under, so that no other processor's repeat of it follows its
+ * release. */
 void evdev_report(struct evdev *dev, uint16_t type, uint16_t code, int32_t value)
 {
+    if (type == EV_KEY && !input_lock.locked) {
+        CHECK("a key's event goes out under the lock of its state", 0);
+    }
     if (dev && n_ev < MAX_EVENTS) {
         ev_events[n_ev].dev = dev;
         ev_events[n_ev].type = type;
