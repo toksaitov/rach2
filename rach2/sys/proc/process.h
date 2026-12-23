@@ -1314,6 +1314,13 @@ process_t *proc_group_member(uint32_t pgid, const process_t *after);
  * that a wait walks (`proc_children`). It takes the list lock. */
 void proc_set_parent(process_t *p, uint32_t ppid);
 
+/** Give the record `p` the parent that `with` has, read in the hold of the
+ * list lock that sets it, as Linux's copy_process reads `real_parent` under
+ * `tasklist_lock`: the parent's end moves its children to init in one hold of
+ * that lock (`reparent_children`), and a number read before it would make `p`
+ * the child of a process that is gone. */
+void proc_share_parent(process_t *p, const process_t *with);
+
 /** Make the process `tgid` the tracer of the record `p`, 0 for none,
  * keeping the index by tracer that a wait walks (`proc_tracees`). It takes
  * the list lock. */

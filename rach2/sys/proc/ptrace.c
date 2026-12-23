@@ -794,28 +794,35 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
  * that process its tracer only when the thread holds CAP_SYS_PTRACE
  * (`group_privileged`), as Linux's `cap_ptrace_traceme` does not let a
  * parent whose capabilities are fewer trace. 0, or -EPERM for that, for a
- * caller already traced, or for a parent that has gone.
+ * caller already traced, or for a parent that has gone. A parent whose last
+ * thread has begun to end may have let go of its tracees already
+ * (`ptrace_tracer_gone`), and would never reap one more, so the caller is
+ * then left untraced with the result 0, as Linux's ptrace_traceme leaves it
+ * for a parent with PF_EXITING. The parent is judged and becomes the tracer
+ * in one hold of the list lock, which its end waits for.
  */
 static int ptrace_traceme(void)
 {
-    process_t *parent = get_process_ref(current_proc->parent_pid);
-    uint32_t flags, tgid = 0;
+    process_t *self = current_proc;
+    process_t *parent = get_process_ref(self->parent_pid);
+    uint32_t list, flags;
 
-    if (!(current_proc->ptrace & PT_TRACED) && parent != NULL &&
-        group_privileged(parent->tg, current_proc)) {
-        tgid = parent->tgid;
-    }
-    proc_ref_put(parent);
-    if (tgid == 0) {
+    if ((self->ptrace & PT_TRACED) || parent == NULL || !group_privileged(parent->tg, self)) {
+        proc_ref_put(parent);
         return -EPERM;
     }
-    proc_set_tracer(current_proc, tgid);
-    flags = signal_state_lock();
-    current_proc->ptrace_opts = 0;
-    current_proc->ptrace_exit_seen = 0;
-    current_proc->ptrace = PT_TRACED;
-    proc_work_set(current_proc, WORK_SIGNAL);
-    signal_state_unlock(flags);
+    list = tasklist_write_lock();
+    if (parent->tg->live != 0) {
+        proc_set_tracer_locked(self, parent->tgid);
+        flags = signal_state_lock();
+        self->ptrace_opts = 0;
+        self->ptrace_exit_seen = 0;
+        self->ptrace = PT_TRACED;
+        proc_work_set(self, WORK_SIGNAL);
+        signal_state_unlock(flags);
+    }
+    tasklist_write_unlock(list);
+    proc_ref_put(parent);
     return 0;
 }
 
