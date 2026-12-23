@@ -99,7 +99,8 @@ int cgroup_contains(const struct cgroup *ancestor, const struct cgroup *group);
 void *cgroup_state(const struct cgroup *group, const struct cgroup_controller *controller);
 
 /** Return whether the controller is enabled for this group. Hold the big
- * lock or the scheduler lock. */
+ * lock or the scheduler lock, or a reference to the group, whose answer may
+ * then be the one a change under way replaces. */
 int cgroup_enabled(const struct cgroup *group, const struct cgroup_controller *controller);
 
 /** Select a clone3 destination by directory descriptor, before admitting
