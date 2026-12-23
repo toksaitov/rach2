@@ -1,0 +1,33 @@
+wlroots' own commit ee497c4c699927dea0b31252ae7cc4e7fe80b425, by Isaac Freund,
+"xwayland/xwm: fix association/map race", which 0.20.3 has; its diff is as it
+is upstream.
+
+An X11 window whose first buffer is committed before the window is associated
+with its surface is mapped at the association. Xwayland sends the buffer on the
+Wayland socket and the message that pairs the window with its surface on the
+window manager's X11 socket, and a compositor that finds both readable may take
+the buffer first. 0.20.2 maps the surface at a commit it hears of only after
+the pairing. No other commit comes, since Xwayland waits for the frame callback
+of the first, which only a mapped surface gets, so a window that draws nothing
+more meanwhile stayed off the screen for good, as Steam's sign-in window now
+and then on a busy machine.
+---
+diff --git a/xwayland/xwm.c b/xwayland/xwm.c
+index 23aa5c1d..7f995c89 100644
+--- a/xwayland/xwm.c
++++ b/xwayland/xwm.c
+@@ -1238,6 +1238,14 @@ static void xwayland_surface_associate(struct wlr_xwm *xwm,
+ 	}
+ 
+ 	wl_signal_emit_mutable(&xsurface->events.associate, NULL);
++
++	// Wlroots communicates with Xwayland over both an X11 socket and a Wayland
++	// socket with no synchronization between the two. There is no guarantee that
++	// e.g. the WL_SURFACE_SERIAL X11 client message will be received on the X11
++	// socket before the first buffer attach/commit on the Wayland socket.
++	if (wlr_surface_has_buffer(surface)) {
++		wlr_surface_map(surface);
++	}
+ }
+ 
+ static void xwm_handle_create_notify(struct wlr_xwm *xwm,
