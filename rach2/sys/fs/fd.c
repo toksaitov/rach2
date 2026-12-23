@@ -1010,6 +1010,7 @@ int fd_table_init(fd_table_t *table)
     table->cap = 0;
     table->next_free = 0;
     table->sharers = NULL;
+    table->locked = 0;
     spin_lock_init(&table->lock, "fd_table->lock");
     return chunks_reach(table, FD_TABLE_FIRST) == 0 ? 0 : -1;
 }
