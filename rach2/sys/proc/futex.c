@@ -112,7 +112,6 @@ struct futex_sleeper {
      * boot at which the sleep ends, between ticks, before `target`; 0 for
      * one that ends at `target` alone (`futex_ns_of`). */
     int64_t ns;
-    wait_queue_t wq; /* the sleeper's own queue, which only it sleeps on */
     /* With `timed`, whether the deadline is the absolute time `at_sec` and
      * `at_nsec` of real time, and the clock's step count `target` was
      * counted at (`futex_rt_count`). */
@@ -165,11 +164,12 @@ struct futex_vec {
 struct futex_hb {
     struct spinlock lock;
     struct futex_q *head;
-    /* The processors the wakes made under the lock would interrupt, a bit
-     * each, which `futex_hb_unlock` interrupts once the lock is let go, as
-     * Linux's futex_wake wakes its wake_q after (kernel/futex/waitwake.c:
-     * 198-199); 0 while the lock is free. */
-    uint64_t kicks;
+    /* The threads whose waiters were taken off under the lock, which
+     * `futex_hb_unlock` wakes once it is let go, as Linux's futex_wake wakes
+     * its wake_q after (kernel/futex/waitwake.c:198-199), so that no other
+     * caller of the bucket waits for the run queues' lock too; empty while
+     * the lock is free. */
+    struct wake_list wakes;
 };
 
 /* Every bucket's lock is of one class, keyed by `futex_hb_key`, as Linux's
@@ -177,9 +177,21 @@ struct futex_hb {
  * are taken at once only in address order (`futex_hb_lock2`). */
 #ifdef RACH2_LOCKDEP
 static struct lockdep_key futex_hb_key;
-#define FUTEX_HB_INIT {{0, {"futex_hb", &futex_hb_key, 0, 0}}, NULL, 0}
+#define FUTEX_HB_INIT                                 \
+    {                                                 \
+        {0, {"futex_hb", &futex_hb_key, 0, 0}}, NULL, \
+        {                                             \
+            NULL, NULL                                \
+        }                                             \
+    }
 #else
-#define FUTEX_HB_INIT {{0}, NULL, 0}
+#define FUTEX_HB_INIT  \
+    {                  \
+        {0}, NULL,     \
+        {              \
+            NULL, NULL \
+        }              \
+    }
 #endif
 #define FUTEX_HB_INIT4  FUTEX_HB_INIT, FUTEX_HB_INIT, FUTEX_HB_INIT, FUTEX_HB_INIT
 #define FUTEX_HB_INIT16 FUTEX_HB_INIT4, FUTEX_HB_INIT4, FUTEX_HB_INIT4, FUTEX_HB_INIT4
@@ -200,23 +212,26 @@ static uint32_t futex_hb_lock(struct futex_hb *hb)
     return spin_lock_irqsave(&hb->lock);
 }
 
-/** Let `hb`'s lock go and return the processors its wakes would
- * interrupt, with interrupts still off. */
-static uint64_t futex_hb_release(struct futex_hb *hb)
+/** Let `hb`'s lock go, with interrupts still off, and hand the threads to
+ * wake over in `*wakes`. */
+static void futex_hb_release(struct futex_hb *hb, struct wake_list *wakes)
 {
-    uint64_t cpus = hb->kicks;
-
-    hb->kicks = 0;
+    *wakes = hb->wakes;
+    hb->wakes.first = hb->wakes.last = NULL;
     spin_unlock(&hb->lock);
-    return cpus;
 }
 
-/** Give back the lock `futex_hb_lock` took, and then send the interrupts
- * of the wakes made under it. */
+/** Give back the lock and the flags `futex_hb_lock` took, and then wake the
+ * threads whose waiters were taken off under it. */
 static void futex_hb_unlock(struct futex_hb *hb, uint32_t flags)
 {
-    sched_kick_cpus(futex_hb_release(hb));
+    struct wake_list wakes;
+
+    futex_hb_release(hb, &wakes);
     kirq_restore(flags);
+    if (wakes.first) {
+        sched_wake_list(&wakes);
+    }
 }
 
 /**
@@ -237,17 +252,19 @@ static uint32_t futex_hb_lock2(struct futex_hb *a, struct futex_hb *b)
     return flags;
 }
 
-/** Give back the locks `futex_hb_lock2` took of `a` and `b`, and then send
- * the interrupts of the wakes made under either. */
+/** Give back the locks and the flags `futex_hb_lock2` took of `a` and `b`,
+ * and then wake the threads whose waiters were taken off under either. */
 static void futex_hb_unlock2(struct futex_hb *a, struct futex_hb *b, uint32_t flags)
 {
-    uint64_t cpus = 0;
+    struct wake_list wakes = {NULL, NULL}, more;
 
     if (a != b) {
-        cpus = futex_hb_release(a);
+        futex_hb_release(a, &wakes);
     }
-    sched_kick_cpus(cpus | futex_hb_release(b));
+    futex_hb_release(b, &more);
     kirq_restore(flags);
+    sched_wake_list(&wakes);
+    sched_wake_list(&more);
 }
 
 /* The ticks from now until the absolute time of `sec` seconds and `nsec`
@@ -495,7 +512,7 @@ static int futex_sleep(struct futex_sleeper *s, const char *wchan)
         proc_wait_set(s->timed ? (s->target != 0 ? s->target : 1u) : 0, s->timed ? s->ns : 0,
                       s->rt ? s->steps : 0, fresh);
         fresh = 0;
-        rc = wq_wait_event_as(&s->wq, futex_sleeper_done, s, wchan);
+        rc = wq_wait_self(futex_sleeper_done, s, wchan);
         if (futex_fired(s, proc_wait_set(0, 0, 0, 0))) {
             return 0;
         }
@@ -606,7 +623,6 @@ static int futex_sleep_on(struct futex_vec *v, uint32_t n, struct futex_sleeper 
     int rc, woken;
 
     s->woken = 0;
-    wait_queue_init(&s->wq);
     for (i = 0; i < n; i++) {
         v[i].q.hb = NULL;
         v[i].q.woken = 0;
@@ -771,6 +787,7 @@ static int32_t futex_wait(uintptr_t uaddr, uint32_t val, const struct kernel_tim
     uint64_t ticks = 0;
 
     s.timed = 0;
+    s.target = 0;
     s.rt = 0;
     s.ns = 0;
     if (utime) {
@@ -794,8 +811,8 @@ static int32_t futex_wait(uintptr_t uaddr, uint32_t val, const struct kernel_tim
                          : tick_span(ts.tv_sec, (uint32_t)ts.tv_nsec);
         s.ns = absolute ? futex_ns_of(ts.tv_sec, ts.tv_nsec)
                         : futex_ns_from_now(ts.tv_sec, ts.tv_nsec);
+        s.target = rtc_ticks_now() + ticks + 1u;
     }
-    s.target = rtc_ticks_now() + ticks + 1u;
     return futex_wait_until(uaddr, val, bitset, flags_op, &s, ticks);
 }
 
@@ -821,21 +838,19 @@ static int futex_addr_check(uintptr_t addr, int shared)
 
 /**
  * Wake the waiter `q`, which the caller has taken off the list of its
- * bucket, whose lock it holds: mark it and its sleeper, wake the sleeper's
- * own queue, so the bucket's other sleepers stay asleep, with the interrupt
- * the wake needs left in the bucket for its unlock, and then set its
- * bucket NULL. The waiter and its sleeper are in the waiting thread's
- * memory, which it may free once it reads that NULL, so that store comes
- * last, as Linux's smp_store_release of lock_ptr (kernel/futex/waitwake.c:
- * 117-123); Linux wakes the thread later through a reference it took, and
- * this wake is made before the store instead, since the queue it wakes is
- * the waiter's own.
+ * bucket, whose lock it holds: mark it and its sleeper, list its thread for
+ * the bucket's unlock to wake, with a reference to the thread, and then set
+ * its bucket NULL, as Linux's futex_wake_mark (kernel/futex/waitwake.c:
+ * 109-134). The waiter and its sleeper are in the waiting thread's memory,
+ * which it may free once it reads that NULL, so that store comes last, and
+ * the thread may have gone on, slept elsewhere or ended before its wake,
+ * which then finds it by the reference alone.
  */
 static void futex_wake_one(struct futex_q *q)
 {
     q->woken = 1;
     q->s->woken = 1;
-    wq_wake_all_deferred(&q->s->wq, &q->hb->kicks);
+    sched_wake_list_add(&q->hb->wakes, q->task);
     k_barrier();
     q->hb = NULL;
 }
@@ -1553,7 +1568,6 @@ static int pi_deadline(struct futex_sleeper *s, const struct kernel_timespec __u
     s->rt = 0;
     s->ns = 0;
     s->woken = 0;
-    wait_queue_init(&s->wq);
     if (!utime) {
         s->target = 0;
         return 0;
@@ -2413,6 +2427,7 @@ static int futex2_deadline(const struct futex_timespec64 __user *utime, int32_t 
     struct futex_timespec64 ts;
 
     s->timed = 0;
+    s->target = 0;
     s->rt = 0;
     s->ns = 0;
     *ticks = 0;
@@ -2436,8 +2451,8 @@ static int futex2_deadline(const struct futex_timespec64 __user *utime, int32_t 
         }
         *ticks = futex_ticks_until(ts.tv_sec, (uint32_t)ts.tv_nsec, 0);
         s->ns = futex_ns_of(ts.tv_sec, ts.tv_nsec);
+        s->target = rtc_ticks_now() + *ticks + 1u;
     }
-    s->target = rtc_ticks_now() + *ticks + 1u;
     return 0;
 }
 

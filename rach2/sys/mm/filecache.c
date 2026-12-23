@@ -337,11 +337,29 @@ static void fc_add_use(struct fc_page *p)
     youngest = p;
 }
 
+/** Make the pages from `head` to `tail`, neighbours in the use order from
+ * the older to the younger, the most recently used, in that order. */
+static void fc_use_run(struct fc_page *head, struct fc_page *tail)
+{
+    if (tail == youngest) {
+        return;
+    }
+    if (head->older) {
+        head->older->younger = tail->younger;
+    } else {
+        oldest = tail->younger;
+    }
+    tail->younger->older = head->older;
+    head->older = youngest;
+    youngest->younger = head;
+    tail->younger = NULL;
+    youngest = tail;
+}
+
 /** Make `p`, which is in the use order, the most recently used. */
 static void fc_use(struct fc_page *p)
 {
-    fc_unlink_use(p);
-    fc_add_use(p);
+    fc_use_run(p, p);
 }
 
 /** Take `p` off every list and free its file's record if still in the inode
@@ -843,22 +861,42 @@ static void fc_keep(const struct fc_file *f, uint32_t pgoff, uintptr_t phys, uin
 }
 
 /** Lend the frame of each page `first + i` of `f` that the cache has as the
- * file is now, its read ended, for each `phys[i]` that is 0, with a
- * reference; the count lent. */
-static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count, uintptr_t *phys)
+ * file is now, its read ended, for each `phys[i]` that is 0, with `refs`
+ * references; the frames lent, a bit each. The file's record is found once,
+ * and pages that lie side by side in the use order, as those one read
+ * brought in do, move to its young end together. */
+static uint32_t fc_lend(const struct fc_file *f, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs)
 {
-    struct fc_page *p;
-    uint32_t i, which = 0, lent = 0, flags = spin_lock_irqsave(&fc_lock);
+    struct fc_page *p, *head = NULL, *tail = NULL;
+    const struct fc_inode *file;
+    uint32_t i, lent = 0, flags = spin_lock_irqsave(&fc_lock);
 
-    for (i = 0; i < count; i++) {
-        if (phys[i] == 0 && (p = fc_lookup(f, first + i)) != NULL && !(p->pfn & FC_LOCK)) {
-            phys[i] = fc_phys(p);
-            which |= 1u << i;
-            fc_use(p);
-            lent++;
+    file = fc_find(f->mnt, f->ino);
+    for (i = 0; file && fc_current(file, f) && i < count; i++) {
+        if (phys[i] != 0) {
+            continue;
         }
+        p = *fc_bucket(f->mnt, f->ino, first + i);
+        while (p && (p->pgoff != first + i || p->file != file)) {
+            p = p->next;
+        }
+        if (!p || (p->pfn & FC_LOCK)) {
+            continue;
+        }
+        phys[i] = fc_phys(p);
+        lent |= 1u << i;
+        if (tail && p != tail->younger) {
+            fc_use_run(head, tail);
+            head = NULL;
+        }
+        head = head ? head : p;
+        tail = p;
     }
-    frame_ref_some(phys, which);
+    if (tail) {
+        fc_use_run(head, tail);
+    }
+    frame_ref_some(phys, lent, refs);
     spin_unlock_irqrestore(&fc_lock, flags);
     return lent;
 }
@@ -871,12 +909,13 @@ int filecache_read(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys)
            fc_read(&f, pgoff, phys, NULL);
 }
 
-uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys)
+uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs)
 {
     struct fc_file f;
 
     return pages && e->ofd && fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)
-               ? fc_lend(&f, first, count, phys)
+               ? fc_lend(&f, first, count, phys, refs)
                : 0;
 }
 
@@ -974,7 +1013,8 @@ static uint64_t fc_size_now(struct open_file *ofd, uint64_t was)
  * on a hashed queue (`folio_wait_bit_common`, mm/filemap.c:1243-1370). The
  * reader that misses waits so for its own page, and reads it by itself
  * only when the window's read of it failed, as `filemap_read_folio` does
- * (mm/filemap.c:2442-2463).
+ * (mm/filemap.c:2442-2463). A fault of a mapping has its window read and
+ * waits for its page the same way (`filecache_fault`).
  *
  * A page in flight holds no lock of its file and no reference to its
  * description or mount. A change of the file drops its pages, a locked one
@@ -1416,9 +1456,38 @@ static int fc_unlocked(void *arg)
 }
 
 /**
+ * Wait until page `pgoff` of `f`, found locked for its read with `pfn` in
+ * its record, is no longer (`fc_unlocked`). It is a wait for a disk (psi.h),
+ * as Linux's folio_wait_locked sleeps in io_schedule, and for a page of the
+ * working set that the cache evicted also a stall of memory, as Linux's
+ * filemap_read_folio counts one for a workingset folio. The caller holds no
+ * spinlock and no file's lock, which whoever started the read may yet wait
+ * for to find the page's blocks.
+ */
+static void fc_wait_page(const struct fc_file *f, uint32_t pgoff, uint32_t pfn)
+{
+    struct fc_wait w;
+    int stall = (pfn & FC_WS) != 0, io;
+    unsigned long pflags;
+
+    w.f = f;
+    w.pgoff = pgoff;
+    w.pfn = pfn & FC_PFN_MASK;
+    if (stall) {
+        psi_memstall_enter(&pflags);
+    }
+    io = psi_io_enter();
+    (void)wq_wait_event_nointr(fc_page_wq(f->mnt, f->ino, pgoff), fc_unlocked, &w);
+    psi_io_leave(io);
+    if (stall) {
+        psi_memstall_leave(&pflags);
+    }
+}
+
+/**
  * Find page `pgoff` of `f`, open as `ofd`, for a read that wants pages up
  * to `last`: the frame of the page in the cache, with a reference for the
- * caller, after a wait while it is locked for its read (`fc_unlocked`); or,
+ * caller, after a wait while it is locked for its read (`fc_wait_page`); or,
  * for a page the cache lacks, a window started from it (`fc_sync_ra`,
  * `fc_read_async`) and the page then waited for, as Linux's
  * `filemap_get_pages` starts `page_cache_sync_ra` and finds the folio
@@ -1429,26 +1498,18 @@ static int fc_unlocked(void *arg)
  * (`fc_async_ra`) before the page is had or waited for, as
  * `filemap_get_pages` starts it before it waits on the folio's lock
  * (mm/filemap.c:2584-2593). When `p` is NULL, take only a hit that
- * needs no wait or readahead, or return 0 and leave the cache alone. The
- * wait for a locked page is a wait for a disk (psi.h), as Linux's
- * folio_wait_locked sleeps in io_schedule, and for a page of the working
- * set that the cache evicted also a stall of memory, as Linux's
- * filemap_read_folio counts one for a workingset folio.
+ * needs no wait or readahead, or return 0 and leave the cache alone.
  */
 static uintptr_t fc_get(struct open_file *ofd, const struct fc_file *f, uint32_t pgoff,
                         uint32_t last, struct fc_page **p)
 {
-    struct fc_wait w;
     struct fc_page *hit;
     uintptr_t phys = 0;
-    uint32_t flags, nr, mark, epoch;
-    int marked, locked, tried = 0, stall, io;
-    unsigned long pflags;
+    uint32_t flags, nr, mark, epoch, pfn = 0;
+    int marked, locked, tried = 0;
 
-    w.f = f;
-    w.pgoff = pgoff;
     for (;;) {
-        marked = locked = stall = 0;
+        marked = locked = 0;
         flags = spin_lock_irqsave(&fc_lock);
         hit = pages ? fc_lookup(f, pgoff) : NULL;
         if (!p && (!hit || (hit->pfn & (FC_MARK | FC_LOCK)))) {
@@ -1459,8 +1520,7 @@ static uintptr_t fc_get(struct open_file *ofd, const struct fc_file *f, uint32_t
             marked = (hit->pfn & FC_MARK) != 0;
             hit->pfn &= ~FC_MARK;
             locked = (hit->pfn & FC_LOCK) != 0;
-            stall = (hit->pfn & FC_WS) != 0;
-            w.pfn = hit->pfn & FC_PFN_MASK;
+            pfn = hit->pfn;
             if (!locked) {
                 phys = fc_phys(hit);
                 frame_ref(phys);
@@ -1482,18 +1542,46 @@ static uintptr_t fc_get(struct open_file *ofd, const struct fc_file *f, uint32_t
             nr = fc_sync_ra(ofd, f, pgoff, last - pgoff + 1u, &mark);
             fc_read_async(ofd, f, pgoff, nr, mark, epoch);
         } else {
-            if (stall) {
-                psi_memstall_enter(&pflags);
-            }
-            io = psi_io_enter();
-            (void)wq_wait_event_nointr(fc_page_wq(f->mnt, f->ino, pgoff), fc_unlocked, &w);
-            psi_io_leave(io);
-            if (stall) {
-                psi_memstall_leave(&pflags);
-            }
+            fc_wait_page(f, pgoff, pfn);
         }
         tried = 1;
     }
+}
+
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
+                    uint32_t have)
+{
+    struct fc_file f;
+    const struct fc_page *p;
+    uint32_t i, run, epoch, pfn, flags;
+    int lacked;
+
+    if (!buckets || !e->ofd || !fc_file_of(e->ofd->vmnt, e->ofd->vnode, &f)) {
+        return 0;
+    }
+    epoch = *fc_changes(f.mnt, f.ino);
+    flags = spin_lock_irqsave(&fc_lock);
+    lacked = !fc_present(&f, pgoff);
+    spin_unlock_irqrestore(&fc_lock, flags);
+    for (i = 0; lacked && i < count; i += run) {
+        run = 1;
+        if (have & (1u << i)) {
+            continue;
+        }
+        while (i + run < count && !(have & (1u << (i + run)))) {
+            run++;
+        }
+        fc_read_async(e->ofd, &f, start + i, run, FC_NO_MARK, epoch);
+    }
+    flags = spin_lock_irqsave(&fc_lock);
+    p = fc_lookup(&f, pgoff);
+    pfn = p ? p->pfn : 0;
+    spin_unlock_irqrestore(&fc_lock, flags);
+    if (pfn & FC_LOCK) {
+        fc_wait_page(&f, pgoff, pfn);
+        current_proc->disk_waits++;
+    }
+    return lacked;
 }
 
 /**

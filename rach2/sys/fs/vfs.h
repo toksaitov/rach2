@@ -680,6 +680,12 @@ struct vfs_type {
      * or NULL for a bare one: 0 or -EINVAL, which fsconfig(2) answers at
      * once. NULL for a type that judges its options at the mount alone. */
     int (*option)(const char *key, const char *value);
+    /* Nonzero for a type whose `release` and `put` run without the big lock,
+     * each taking it itself for a step that needs it, as the last hold on a
+     * file with no name does on tmpfs. A close of a descriptor on the type,
+     * or on a node of it, then takes the lock only there. A type that sets
+     * `reads_unlocked` sets it. */
+    int ends_unlocked;
 };
 
 /* How a file system renders one of its options to the mount tables. */

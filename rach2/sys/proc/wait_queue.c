@@ -281,6 +281,34 @@ static void wq_wait_state(int state, uint64_t *wakeups)
 #endif
 }
 
+/** Put the current thread on `wq`, or on no queue when it is NULL, and mark
+ * it blocked, under the queue's lock. */
+static void wq_wait_begin(wait_queue_t *wq, uint64_t *wakeups)
+{
+    if (wq) {
+        wq_lock(wq);
+        wq_enqueue(wq, &current_proc->waiter);
+    }
+    wq_wait_state(PROC_BLOCKED, wakeups);
+    if (wq) {
+        wq_unlock(wq);
+    }
+}
+
+/** Take the current thread off `wq`, unless it is NULL, and mark it running,
+ * under the queue's lock. */
+static void wq_wait_end(wait_queue_t *wq, uint64_t *wakeups)
+{
+    if (wq) {
+        wq_lock(wq);
+        wq_dequeue(wq, &current_proc->waiter);
+    }
+    wq_wait_state(PROC_RUNNING, wakeups);
+    if (wq) {
+        wq_unlock(wq);
+    }
+}
+
 /* The two optional outputs of a counted wait. */
 struct wq_wait_stats {
     int *waited;
@@ -289,7 +317,8 @@ struct wq_wait_stats {
 
 /**
  * The wait behind `wq_wait_event`, `wq_wait_event_as`, `wq_wait_event_nointr`,
- * `wq_wait_event_killable`, `wq_wait_event_idle` and `wq_wait_event_sigflag`:
+ * `wq_wait_event_killable`, `wq_wait_event_idle` and `wq_wait_event_sigflag`,
+ * and with a NULL `wq` behind `wq_wait_self`, whose waker reads no queue:
  * a pending signal ends a wait of kind WQ_SIGNAL, the signal-work flag one
  * of kind WQ_SIGFLAG, a sleeper of kind WQ_NOSIGNAL or WQ_KILLABLE is
  * marked uninterruptible, and one of WQ_KILLABLE killable too. `name` is
@@ -323,8 +352,8 @@ struct wq_wait_stats {
  * send the wait back to sleep with no timer to end it. The caller's condition
  * must be true once its deadline has passed.
  */
-static int wq_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, int kind, const char *name,
-                   const struct wq_wait_stats *stats)
+static int wq_wait_on(wait_queue_t *wq, wq_cond_fn cond, void *arg, int kind, const char *name,
+                      const struct wq_wait_stats *stats)
 {
     int *waited = stats ? stats->waited : NULL;
     uint64_t *wakeups = stats ? stats->wakeups : NULL;
@@ -336,21 +365,18 @@ static int wq_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, int kind, const
     if (waited) {
         *waited = 0;
     }
-    if (!wq || !cond || !current_proc) {
+    if (!cond || !current_proc) {
         return -EINVAL;
     }
 
     flags = irq_save();
     deadline = current_proc->wakeup_tick;
     for (;;) {
-        wq_lock(wq);
-        wq_enqueue(wq, &current_proc->waiter);
         current_proc->wakeup_tick = deadline;
         current_proc->wchan = name;
         current_proc->uninterruptible = kind == WQ_NOSIGNAL || kind == WQ_KILLABLE;
         current_proc->killable = kind == WQ_KILLABLE;
-        wq_wait_state(PROC_BLOCKED, wakeups);
-        wq_unlock(wq);
+        wq_wait_begin(wq, wakeups);
         sched_mb(); /* the filing before the test, as described above */
         if (cond(arg)) {
             rc = 0;
@@ -383,14 +409,19 @@ static int wq_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, int kind, const
         }
     }
 
-    wq_lock(wq);
-    wq_dequeue(wq, &current_proc->waiter);
     current_proc->uninterruptible = 0;
     current_proc->killable = 0;
-    wq_wait_state(PROC_RUNNING, wakeups);
-    wq_unlock(wq);
+    wq_wait_end(wq, wakeups);
     irq_restore(flags);
     return rc;
+}
+
+/** `wq_wait_on` for the waits on a queue, which a NULL `wq` ends at once with
+ * -EINVAL. */
+static int wq_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg, int kind, const char *name,
+                   const struct wq_wait_stats *stats)
+{
+    return wq ? wq_wait_on(wq, cond, arg, kind, name, stats) : -EINVAL;
 }
 
 void wq_poll_add(wait_queue_t *wq, struct wq_waiter *w)
@@ -679,11 +710,11 @@ static int wq_wait_signal(wait_queue_t *wq, wq_cond_fn cond, void *arg, const ch
     int rc, pending;
 
     if (!current_proc || bkl_held()) {
-        return wq_wait(wq, cond, arg, WQ_SIGNAL, name, NULL);
+        return wq_wait_on(wq, cond, arg, WQ_SIGNAL, name, NULL);
     }
     deadline = current_proc->wakeup_tick;
     for (;;) {
-        rc = wq_wait(wq, cond, arg, WQ_SIGFLAG, name, NULL);
+        rc = wq_wait_on(wq, cond, arg, WQ_SIGFLAG, name, NULL);
         if (rc != -EINTR) {
             return rc;
         }
@@ -699,12 +730,17 @@ static int wq_wait_signal(wait_queue_t *wq, wq_cond_fn cond, void *arg, const ch
 
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
-    return wq_wait_signal(wq, cond, arg, "wq_wait_event");
+    return wq ? wq_wait_signal(wq, cond, arg, "wq_wait_event") : -EINVAL;
 }
 
 int wq_wait_event_as(wait_queue_t *wq, wq_cond_fn cond, void *arg, const char *name)
 {
-    return wq_wait_signal(wq, cond, arg, name);
+    return wq ? wq_wait_signal(wq, cond, arg, name) : -EINVAL;
+}
+
+int wq_wait_self(wq_cond_fn cond, void *arg, const char *name)
+{
+    return wq_wait_signal(NULL, cond, arg, name);
 }
 
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)

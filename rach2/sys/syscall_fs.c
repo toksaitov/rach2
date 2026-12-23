@@ -598,12 +598,28 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
-/** Whether the last release of `e` runs without the big lock: an object
- * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
- * It takes no lock. */
+static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
+
+/**
+ * Whether the last release of `e` runs without the big lock: that of an
+ * object marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
+ * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
+ * directory of a type that sets `ends_unlocked`; and of a synthetic directory
+ * or node, whose record frees itself. The end of the description judges what
+ * it holds itself (`fd_ofd_unref`). It takes no lock.
+ */
 static int fd_ends_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+    const struct vfs_mount *m = file_type_mount(e);
+
+    if (e->type == FD_TYPE_SOCKET || e->node) {
+        return 0;
+    }
+    if (e->ops) {
+        return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
+    }
+    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
+           (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** The big lock is taken as `fd_teardown` takes it: a description that
@@ -8688,12 +8704,11 @@ static int fd_leaves_first(const fd_entry_t *e)
  * descriptor, and one that may hold an orphan (`fd_orphanable`).
  *
  * The release of a last one runs under the big lock, which the objects of
- * every type not marked unlocked still need; an object marked unlocked is
- * released without it, its last descriptor closing it as Linux's last
- * `fput` releases a file (`fd_release_objects`), and so is a file or
- * directory that `file_vfs_unlocked` admits, whose description's end takes
- * the big lock where it needs it (`fd_ofd_unref`). Without the big lock the
- * slot is cleared before the description ends, as Linux takes a file out of
+ * every type not marked unlocked still need. One that `fd_ends_unlocked`
+ * admits is released without it, as Linux's last `fput` releases a file
+ * (`fd_release_objects`), and its description's end takes the big lock
+ * where it needs it (`fd_ofd_unref`). Without the big lock the slot is
+ * cleared before the description ends, as Linux takes a file out of
  * the table before its `fput`, since a walk of the table under its lock
  * reads the description of every entry (`fd_node_holders`).
  */

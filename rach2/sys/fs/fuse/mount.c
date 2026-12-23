@@ -459,10 +459,10 @@ static int fuse_option(const char *key, const char *value)
 }
 
 static struct vfs_ops fuse_ops;
-static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,  0, 1, 0, 0, 0, 0,
-                                          0,      VFS_DIRECT_ANY, fuse_option};
+static const struct vfs_type fuse_type = {"fuse", fuse_mount,     &fuse_ops,   0, 1, 0, 0, 0, 0,
+                                          0,      VFS_DIRECT_ANY, fuse_option, 0};
 static const struct vfs_type fuseblk_type = {
-    "fuseblk", fuse_mount, &fuse_ops, 0, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option};
+    "fuseblk", fuse_mount, &fuse_ops, 0, 0, 0, 0, 0, 0, 0, VFS_DIRECT_ANY, fuse_option, 0};
 
 const struct vfs_ops *fuse_mount_ops(void)
 {

@@ -1238,8 +1238,8 @@ static void frames_wait(wait_queue_t *wq, wq_cond_fn cond, void *arg)
  * read given up on keeps its references until the device answers late, so
  * that a frame the caller let go of is not freed, nor read into again,
  * while the device may still write it, as Linux leaves a folio locked until
- * its bio ends. The caller then reads the page again into a new frame
- * (`disk_read_around`).
+ * its bio ends. The caller then reads the page again into a new frame, as a
+ * fault does (`disk_page_read`).
  */
 static void frames_read(void)
 {

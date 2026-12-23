@@ -42,6 +42,15 @@ int lru_refault(uint32_t a, uint32_t b, uintptr_t phys)
     return 0;
 }
 
+/** Nor does a page of a run. */
+void lru_refault_run(uint32_t a, uint32_t first, uint32_t which, const uintptr_t *phys)
+{
+    (void)a;
+    (void)first;
+    (void)which;
+    (void)phys;
+}
+
 /** The cache keeps no frame. */
 __attribute__((weak)) int filecache_holds(const struct vfs_mount *mnt, uint64_t ino, uint32_t pgoff,
                                           uintptr_t phys)
