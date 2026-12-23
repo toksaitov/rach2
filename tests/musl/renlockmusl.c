@@ -11,9 +11,10 @@
  *
  *   inside  one renames a directory in p, the other p itself
  *   rmdir   one renames a directory in p, the other tries to remove p
- *   move    one moves a mount to t and back, the other and a third thread
- *           try to remove t, beside a process whose working directory is on
- *           the mount and whose root, r, is not
+ *   move    one moves a mount to t and back, the other tries to remove t,
+ *           beside a process whose working directory is on the mount and
+ *           whose root, r, is not, and which makes and removes a file in r,
+ *           so that the move waits for the lock of r
  *   order   a mount is below p/a: one renames a and the other p at once
  *   placed  one mounts below p while the other renames p
  *   copied  one takes a mount namespace of its own while the other renames
@@ -58,9 +59,8 @@ static int rounds = 300;
 static const char *device; /* the volume mounted on TOP, or NULL */
 static const char *only;   /* the one row to run, or NULL */
 static const char *row = "setup";
-static int dirfd_p = -1;    /* p, whatever its name is */
-static pid_t dweller;       /* the process of the row `move`, or 0 */
-static volatile int moving; /* the row `move` runs */
+static int dirfd_p = -1; /* p, whatever its name is */
+static pid_t dweller;    /* the process of the row `move`, or 0 */
 static pthread_barrier_t gate;
 static char seen[4096]; /* what a thread's own namespace gave its mount for a place */
 
@@ -96,6 +96,7 @@ static void cleanup(void)
         while (umount2(path, MNT_DETACH) == 0) {
         }
     }
+    unlink(TOP "/r/f");
     for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
         snprintf(path, sizeof(path), TOP "%s", dirs[i]);
         rmdir(path);
@@ -274,17 +275,6 @@ static void remove_target(int i)
     if (rmdir(TOP "/t") == 0 || (errno != EBUSY && errno != ENOTEMPTY)) {
         fail("rmdir of a mount's target");
     }
-}
-
-/** `remove_target` for as long as the row runs, so that one of the two that
- * do it waits for the lock of the directory above. */
-static void *remover_main(void *arg)
-{
-    (void)arg;
-    while (moving) {
-        remove_target(0);
-    }
-    return NULL;
 }
 
 /** After round `i` of `order`. */
@@ -468,8 +458,8 @@ static void names_reset(void)
 }
 
 /** Start the process of the row `move`: its working directory is on the
- * mount at s and its root is r, so that a move of the mount asks for the
- * path of r. */
+ * mount at s and its root is r, where it works, so that a move of the mount
+ * asks for the path of r and waits for its lock. */
 static void dweller_start(void)
 {
     int ready[2];
@@ -483,7 +473,11 @@ static void dweller_start(void)
             _exit(1);
         }
         for (;;) {
-            pause();
+            int fd = open("/f", O_CREAT | O_WRONLY | O_CLOEXEC, 0644);
+
+            if (fd < 0 || close(fd) != 0 || unlink("/f") != 0) {
+                _exit(1);
+            }
         }
     }
     close(ready[1]);
@@ -503,7 +497,6 @@ static void rows(void)
     static const struct pair placed_pair = {mount_inner, rename_outer, placed_check, 0};
     static const struct pair copied_pair = {copy_mounts, rename_outer, copied_check, 0};
     static const struct pair bound_pair = {bind_new, rename_outer, bound_check, 0};
-    pthread_t remover;
 
     make("/p");
     make("/p/a");
@@ -517,13 +510,7 @@ static void rows(void)
     make("/t");
     make("/t/k");
     dweller_start();
-    moving = 1;
-    if (pthread_create(&remover, NULL, remover_main, NULL) != 0) {
-        fail("pthread_create");
-    }
     pair_run("move", &move_pair);
-    moving = 0;
-    pthread_join(remover, NULL);
     cleanup();
 
     make("/p");
