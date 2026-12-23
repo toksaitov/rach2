@@ -4922,10 +4922,10 @@ static struct tcb *tcp_half_open(const struct socket *listener)
  * Nobody is left to accept them, and a listener opened on the port later
  * must not take a connection that began under this one, with this one's
  * owner; Linux drops them the same way. The peer's final acknowledgement then
- * finds no block: with no listener on the port it is answered with a reset,
- * and a listener opened since ignores a segment that is not a SYN. One whose
- * handshake ends between the search and its lock is the accept queue's
- * (`socket_tcp_accept`). The caller has the listener, so no handshake begins.
+ * finds no block, and is answered with a reset, by a listener opened since too
+ * (`tcp_rx_syn`). One whose handshake ends between the search and its lock is
+ * the accept queue's (`socket_tcp_accept`). The caller has the listener, so no
+ * handshake begins.
  */
 static void tcp_free_half_opens(const struct socket *listener)
 {
@@ -5981,8 +5981,9 @@ static uint16_t tcp_filter(const struct socket *sock, net_addr_t dst, const uint
     return keep < hdr_len ? hdr_len : keep < len ? (uint16_t)keep : len;
 }
 
-/** Answer the SYN `seg` to the listener `tcb` with a reset. */
-static void tcp_refuse_syn(const struct tcb *tcb, const struct tcp_seg *seg)
+/** Answer `seg`, a SYN or a segment with an ACK, to the listener `tcb` with a
+ * reset. */
+static void tcp_refuse(const struct tcb *tcb, const struct tcp_seg *seg)
 {
     tcp_send_rst_unmatched(tcb->ifindex, seg->dst_ip, seg->src_ip, seg->dst_port, seg->src_port,
                            seg->data[13], read32be(seg->data + 4), read32be(seg->data + 8), 1);
@@ -6047,7 +6048,13 @@ static struct tcb *tcp_passive_alloc(const struct tcb *tcb, uint16_t port, int *
 
 /**
  * Take the segment `seg`, offering `window`, for the listener `tcb`, which
- * takes only a SYN. When its accept backlog is full, the SYN is
+ * takes only a SYN. A segment with an ACK belongs to a connection this side
+ * no longer has, one of the listener before this one or of the machine before
+ * it started again, and is answered with a reset (RFC 793, page 65), as
+ * Linux's tcp_rcv_state_process has it answered (net/ipv4/tcp_input.c:7026-7028
+ * in 6.18): its sender would otherwise wait for ever, or send its data again
+ * until it gives up. Any other segment without a SYN is dropped. When the
+ * listener's accept backlog is full, the SYN is
  * answered with a reset before anything is allocated, and only the first such
  * refusal is logged. When free memory is inside the last quarter of the
  * reserve, the SYN is dropped, and the peer sends it again: a connection may
@@ -6072,6 +6079,10 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
     struct tcb *conn;
     int quiet;
 
+    if (seg->data[13] & TCP_ACK) {
+        tcp_refuse(tcb, seg);
+        return;
+    }
     if (!(seg->data[13] & TCP_SYN)) {
         return;
     }
@@ -6083,7 +6094,7 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
                  "later refusals are not recorded",
                  (int)seg->dst_port);
         }
-        tcp_refuse_syn(tcb, seg);
+        tcp_refuse(tcb, seg);
         return;
     }
     if (frame_free_count() <= mem_reserve_frames() / 4u) {
@@ -6092,7 +6103,7 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
     conn = tcp_passive_alloc(tcb, seg->dst_port, &quiet);
     if (!conn) {
         if (!quiet) {
-            tcp_refuse_syn(tcb, seg);
+            tcp_refuse(tcb, seg);
         }
         return;
     }
@@ -6182,7 +6193,8 @@ static void tcp_syn_sent_stray(struct tcb *tcb, uint8_t flags, uint32_t seq, uin
  * goes on answers the keepalive's and the zero-window probes when it
  * acknowledges something inside [snd_una, snd_nxt] (`tcp_rx_answers`).
  *
- * A listener takes only a SYN (`tcp_rx_syn`).
+ * A listener takes only a SYN, and answers an ACK with a reset
+ * (`tcp_rx_syn`).
  *
  * Simultaneous open (RFC 793) is handled in SYN_SENT: both ends sent a SYN and
  * neither has seen an ACK, so this end answers with a SYN-ACK and waits in
