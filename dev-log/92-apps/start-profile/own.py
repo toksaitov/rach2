@@ -6,12 +6,13 @@ Usage: own.py DIRECTORY...
 
 For each program, a column for each DIRECTORY of records, the middle of its
 starts of `run.sh own`. `own` is the reference cycles in user mode in seconds of
-a processor of 1.9 GHz, so that it does not depend on the kernel's ticks. The
-walks are the cycles in which a walk of the page tables went on, in hundredths
-of the cycles of their mode. `alone` is the part of the own time in which the
-core's other thread was halted. The last rows are the kernel's counts of
-switches between threads and of the interrupts that had a processor drop
-translations.
+a processor of 1.9 GHz, so that it does not depend on the kernel's ticks. A tick
+is charged whole to what it interrupts, so the ticks give a program also the
+time of the interrupts that come between them. The walks are the cycles in which
+a walk of the page tables went on, in hundredths of the cycles of their mode.
+`alone` is the part of the own time in which the core's other thread was halted.
+The last rows are the kernel's counts of switches between threads and of the
+interrupts that had a processor drop translations.
 """
 
 import glob
@@ -24,6 +25,7 @@ HZ = 1.9e9
 ROWS = (
     ("drawn, s", lambda r, c: r["drawn"]),
     ("own, s", lambda r, c: c["reference.own"] / HZ),
+    ("own by the ticks, s", lambda r, c: r["counts"]["cpu"][0] + r["counts"]["cpu"][1]),
     ("instructions, 1e9", lambda r, c: c["instructions.own"] / 1e9),
     ("cycles an instruction", lambda r, c: c["cycles.own"] / c["instructions.own"]),
     ("alone, %", lambda r, c: 100 * c["alone.own"] * 19 / c["reference.own"]),
@@ -34,6 +36,7 @@ ROWS = (
     ("memory reads, 1e6", lambda r, c: c["llc-miss.own"] / 1e6),
     ("code misses, 1e6", lambda r, c: c["code-miss.own"] / 1e6),
     ("kernel, s", lambda r, c: c["cycles.kernel"] / HZ),
+    ("kernel by the ticks, s", lambda r, c: r["counts"]["cpu"][2] + sum(r["counts"]["cpu"][5:7])),
     ("its walks for loads, %", lambda r, c: 100 * c["load-walk.kernel"] / c["cycles.kernel"]),
     ("its walks for stores, %", lambda r, c: 100 * c["store-walk.kernel"] / c["cycles.kernel"]),
     ("its walks for code, %", lambda r, c: 100 * c["code-walk.kernel"] / c["cycles.kernel"]),
