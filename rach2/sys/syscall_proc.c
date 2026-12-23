@@ -9661,7 +9661,7 @@ again:
         return 0;
     }
     walks = SPACE_MARK_NEXT(walks);
-    space_walk_begin(&w, offsetof(struct mm, shm_walk), walks);
+    space_walk_begin(&w, offsetof(struct mm, shm_walk), walks, mm_put_async);
     n = 0;
     while ((mm = space_walk_next(&w)) != NULL) {
         if (!mmap_read_trylock(mm)) {

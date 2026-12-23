@@ -325,10 +325,9 @@ void mm_put(struct mm *mm);
 
 /**
  * `mm_put` for a caller that cannot wait for the end of a space, since it
- * holds a file's lock: the last count leaves that end to the kernel thread
- * kmmput. The end writes back what the space stored in the files it mapped,
- * each under that file's lock. Linux's mmput_async. Under the big lock; does
- * not sleep.
+ * holds a lock of a file or of another space: the last count leaves that end
+ * to the kernel thread kmmput. The end closes the program's file, which takes
+ * the locks of the file's mount. Linux's mmput_async. Does not sleep.
  */
 void mm_put_async(struct mm *mm);
 
@@ -482,14 +481,17 @@ struct mm *proc_get_mm(const struct process *p);
  * threads share it, for a walk that may sleep at one: Linux keeps the spaces
  * themselves on a list for this (`mmlist`, the list of khugepaged's slots).
  * The walk holds the record it stands on and counts as a user of the space it
- * gave last. Every space it has given bears the walk's number in a member of
- * `struct mm`, so that when the record has left the list meanwhile the walk
- * begins at the list's head again and passes over what it has given. */
+ * gave last, a count it drops by the walker's choice of `mm_put`, which may
+ * sleep, and `mm_put_async`. Every space it has given bears the walk's number
+ * in a member of `struct mm`, so that when the record has left the list
+ * meanwhile the walk begins at the list's head again and passes over what it
+ * has given. */
 struct space_walk {
-    struct process *at; /* the record it stands on, or NULL before the first */
-    struct mm *mm;      /* the space given last, or NULL */
-    size_t member;      /* the offset in `struct mm` of the walk's mark, a uint32_t */
-    uint32_t mark;      /* this walk's number, which no space bears yet */
+    struct process *at;         /* the record it stands on, or NULL before the first */
+    struct mm *mm;              /* the space given last, or NULL */
+    size_t member;              /* the offset in `struct mm` of the walk's mark, a uint32_t */
+    uint32_t mark;              /* this walk's number, which no space bears yet */
+    void (*put)(struct mm *mm); /* drops the count of a space */
 };
 
 /** The number after `last` for a walk's mark: never 0, which is a new
@@ -497,13 +499,13 @@ struct space_walk {
 #define SPACE_MARK_NEXT(last) ((last) % 0xFFFFFFFFu + 1u)
 
 /** Begin the walk `w`, whose spaces take the mark `mark` in the member of
- * `struct mm` at the offset `member`. */
-void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark);
+ * `struct mm` at the offset `member`, and lets go of each by `put`. */
+void space_walk_begin(struct space_walk *w, size_t member, uint32_t mark,
+                      void (*put)(struct mm *mm));
 
 /** The next space of the walk, which has a page directory and bears the
  * walk's mark from now on, or NULL at the end. The space given before is let
- * go first (`mm_put`), which may sleep when its last thread has gone. A walk
- * left before its end calls `space_walk_end`. */
+ * go first. A walk left before its end calls `space_walk_end`. */
 struct mm *space_walk_next(struct space_walk *w);
 
 /** Let go of what the walk `w` holds. */
