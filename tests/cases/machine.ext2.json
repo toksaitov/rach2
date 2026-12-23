@@ -287,7 +287,7 @@
     },
     {
       "case_id": "machine.ext2.probe-renlockmusl",
-      "behavior": "/musl/renlockmusl, run as init from the debug shell on an ext2 root staged from the test manifest on four processors, is the program the build made; on that root, which has mounts, a rename of a directory runs beside a rename and an rmdir of the directory it is in, and a move of a mount beside an rmdir of its target, without either waiting for the other for good; and after a rename of a directory above a mount, beside another rename, a mount being made there, a copy of the mount namespace or a recursive bind of the directory, mountinfo gives the mount the path that leads to it",
+      "behavior": "/musl/renlockmusl, run as init from the debug shell on an ext2 root staged from the test manifest on four processors, is the program the build made; on that root, which has mounts, a rename of a directory runs beside a rename and an rmdir of the directory it is in, and a move of a mount beside an rmdir of its target, without either waiting for the other for good; and after a rename of a directory above a mount, beside another rename, a mount being made there, a copy of the mount namespace, a recursive bind of the directory or a refused unmount of the mount it is on, mountinfo gives the mount the path that leads to it",
       "units": ["ext2", "tests/musl/renlockmusl"],
       "domain": "machine",
       "architectures": ["i686", "x86_64"],
