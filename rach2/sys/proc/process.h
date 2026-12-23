@@ -447,7 +447,8 @@ struct process {
      * once it has slept checks it again (`vfs_stamp_still`). */
     uint64_t walk_stamp;
     int walk_stamp_on;
-    int walk_moved; /* a stamp the thread asked of no longer held (`vfs_stamp_failed`) */
+    int walk_moved;     /* a stamp the thread asked of no longer held (`vfs_stamp_failed`) */
+    uint32_t walk_lost; /* how many of its stamps in a row no longer held (`vfs_seq_lost`) */
     /* The stamp a backend's open checks before its effects, set by the
      * call around the open and NULL otherwise (`vfs_consume_still`). */
     const struct vfs_stamp *walk_consume;

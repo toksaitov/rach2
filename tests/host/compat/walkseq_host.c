@@ -158,6 +158,19 @@ int vfs_seq_mine(void)
     return own_tokens != 0;
 }
 
+/** Note that a walk has gone again: nothing here, with no clock to keep the
+ * changes of another thread back by. */
+void vfs_seq_lost(uint32_t times)
+{
+    (void)times;
+}
+
+/** Whether the changes of names take the big lock for a walk that lost: no. */
+int vfs_seq_crowded(void)
+{
+    return 0;
+}
+
 /* The last walk's stamp, the single thread's. */
 static struct vfs_stamp stamp_last;
 
@@ -185,6 +198,21 @@ int vfs_stamp_still(const struct vfs_stamp *st)
 int vfs_consume_still(void)
 {
     return 1;
+}
+
+/** Whether `st` still holds, for a look before the hand-off. */
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    return vfs_stamp_still(st);
+}
+
+/** Make `st` the stamp of a full walk at `seq`, checked when `on`. */
+void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
+{
+    st->seq = seq;
+    st->on = on;
+    st->path = 0;
+    st->also = 0;
 }
 
 /** `vfs_stamp_still` and the beginning of a change of `kind` as one step. */

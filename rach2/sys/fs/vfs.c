@@ -1653,6 +1653,14 @@ static int walk_check_begin(struct walk_check *wc, const char *page)
     return path_buf_cwd_retake(page) == 0 ? 0 : walk_call_again();
 }
 
+/** Count in `*lost` that a full walk starts again, for the walk gate and for
+ * the changes that made it (`vfs_seq_lost`). */
+static void walk_goes_again(uint32_t *lost)
+{
+    walk_gate(WALK_GATE_RESTART);
+    vfs_seq_lost(++*lost);
+}
+
 /** Whether nothing has changed what a path names since `wc` began. */
 static int walk_check_ok(const struct walk_check *wc)
 {
@@ -4061,10 +4069,11 @@ static const struct vfs_ref *walk_proc_start(const struct vfs_ref *start, const 
  * KRFFS relocation or a change of /dev or /sys. One that has lets go of
  * all the attempt holds and starts again from the start, the root read
  * again, as Linux's walk does when its sequences fail (fs/namei.c in 6.12);
- * the walk gate counts WALK_GATE_RESTART. An error is an answer too, and
- * is checked so before it is returned: a missing name that a rename came
- * between is looked for again. The stamp of the attempt that finishes, with
- * a node or an error, is left with the thread (`vfs_stamp_set`) for the
+ * the walk gate counts WALK_GATE_RESTART, and one that starts again too often
+ * keeps the changes of names back (`vfs_seq_lost`). An error is an answer
+ * too, and is checked so before it is returned: a missing name that a rename
+ * came between is looked for again. The stamp of the attempt that finishes,
+ * with a node or an error, is left with the thread (`vfs_stamp_set`) for the
  * call that consumes the answer, as a creation consumes a missing name.
  * While the walk sleeps, its root and where it stands are registered as the
  * thread's walk holders, which a KRFFS relocation moves and a removal finds
@@ -4123,6 +4132,7 @@ static int resolve_full(const struct vfs_ref *start, const char *path, int flags
     int missing;
     char *linkpath = 0;
     char *target = 0;
+    uint32_t lost = 0;
     int rc;
 
     walk_record_clear(record, 0);
@@ -4433,7 +4443,7 @@ restart:
     walk_release(&cur, locked);
     cur.mnt = NULL;
     walk_root_drop(&taken);
-    walk_gate(WALK_GATE_RESTART);
+    walk_goes_again(&lost);
     goto begin;
 
 out_err:
