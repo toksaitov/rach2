@@ -6,8 +6,9 @@ Usage: guest.py LIMIT OUT QEMU [ARG...]
 The command is started with a monitor of its own. A guest that has not ended
 after LIMIT seconds is read twice, a second apart: the processor time of each of
 QEMU's threads and the registers of every processor, which go to OUT with the
-time and the machine's load; then it is ended. The status is the command's, or
-124 for one that was ended.
+time and the machine's load; then it is ended. A QEMU that ends by itself when
+its monitor is opened had only missed the guest's request to power off, and OUT
+says so. The status is the command's, or 124 for a guest that passed its limit.
 """
 import os
 import socket
@@ -30,20 +31,20 @@ def threads(pid):
 
 
 def ask(path, command):
-    """What the monitor at `path` answers to `command`."""
+    """What the monitor at `path` answers to `command`, until it is silent."""
     answer = b""
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(3)
-        s.connect(path)
-        s.sendall(command.encode() + b"\n")
         try:
+            s.connect(path)
+            s.sendall(command.encode() + b"\n")
             while answer.count(b"(qemu)") < 2:
                 part = s.recv(1 << 20)
                 if not part:
                     break
                 answer += part
-        except socket.timeout:
-            pass
+        except OSError as error:
+            answer += str(error).encode()
     return answer.decode("utf-8", "replace")
 
 
@@ -60,7 +61,11 @@ def main(args):
                 with open(out, "w", encoding="utf-8") as f, open("/proc/loadavg", encoding="ascii") as load:
                     f.write("%s load %s" % (time.strftime("%H:%M:%S"), load.read()))
                     for _ in range(2):
-                        f.write(threads(guest.pid) + "\n" + ask(monitor, "info registers -a") + "\n")
+                        if guest.poll() is not None:
+                            f.write("QEMU ended by itself when its monitor was opened\n")
+                            break
+                        f.write(threads(guest.pid) + "\n")
+                        f.write(ask(monitor, "info registers -a") + "\n")
                         time.sleep(1)
                 print("guest.py: not ended after %g s: see %s" % (limit, out), file=sys.stderr)
                 guest.kill()
