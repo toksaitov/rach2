@@ -791,10 +791,7 @@ static int32_t inotify_open(uint32_t flags)
     if (flags & ~(uint32_t)(IN_NONBLOCK | IN_CLOEXEC)) {
         return -EINVAL;
     }
-    for (in = instances; in; in = in->next) {
-        mine += in->uid == current_proc->cred->ruid;
-    }
-    if ((int32_t)mine >= inotify_max_user_instances) {
+    if ((int32_t)user_instances(current_proc->cred->ruid) >= inotify_max_user_instances) {
         return -EMFILE;
     }
     in = kzalloc(sizeof(*in));

@@ -1564,8 +1564,16 @@ static void change_list(void)
  * `waited` that the judgement waits for the change it was let into. */
 static void judge(void)
 {
+    jmp_buf back;
+
     process_cred.euid = 300;
-    let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
+    held_up = &back;
+    if (setjmp(back) == 0) {
+        let += tmpfs_permission(&mnt, judged, 2, 0) == 0;
+    } else {
+        waited++;
+    }
+    held_up = NULL;
     process_cred.euid = 0;
 }
 

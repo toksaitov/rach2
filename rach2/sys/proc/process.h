@@ -1045,6 +1045,11 @@ struct process {
      * whose count is 0 is being freed, and no lookup takes it. */
     volatile unsigned int refs;
     struct rcu_head rcu;
+    /* The timer that ends this thread's timed wait, in the tree of the
+     * processor it blocked on, and whether it was started for the wait and not
+     * stopped since (`proc_timer_update`); under the run queues' lock. */
+    struct hrtimer sleep_timer;
+    int sleep_timed;
     /* The record's lock (`task_lock`), over the pointers `mm`, with
      * `space_root` and `page_dir`, `fds`, `fs` and `nsset`. */
     struct spinlock alloc_lock;

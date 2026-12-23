@@ -76,13 +76,10 @@ static struct proc_user_count *user_table[USER_BUCKETS];
 /* Guards the table and every count in it, as Linux's uidhash_lock
  * (kernel/user.c). */
 static struct spinlock user_lock = SPINLOCK_INIT_NAMED("user_lock");
-/* The timer list: the records with an active timed wait or a real alarm.
- * Its lock comes after the run queues' lock, which the wakes and the switch
- * hold when they change a record's membership, as Linux's timer base lock
- * comes after the run queue's; nothing is taken under it but the list of
- * the tick's signals, below. */
-static process_t *timers;
-static struct spinlock timer_list_lock = SPINLOCK_INIT_NAMED("timer_list");
+/* The lock of every record's real-time timer (`alarm_end` and what goes with
+ * it), which the timer's function takes. Under it are taken the lock of a
+ * processor's tree of timers and that of the tick's signals, below. */
+static struct spinlock alarm_lock = SPINLOCK_INIT_NAMED("alarm");
 /* The records with signals of the tick to post (`proc_tick_signal`), and
  * whether any has some; no other lock is taken under the list's. */
 static process_t *tick_post_head;
@@ -1283,6 +1280,8 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         return NULL;
     }
     spin_lock_init(&p->alloc_lock, "alloc_lock");
+    hrtimer_init(&p->sleep_timer, sleep_timer_run);
+    hrtimer_init(&p->alarm_timer, alarm_run);
     p->start_ticks = tick_count();
     p->sigacts = p->tg->action;
     p->tgid = parent && thread ? parent->tgid : 0;
@@ -1341,7 +1340,7 @@ void proc_ref_get(process_t *p)
 void proc_ref_put(process_t *p)
 {
     if (p != NULL && ref_put(&p->refs)) {
-        call_rcu(&p->rcu, proc_free_rcu);
+        call_rcu_hurry(&p->rcu, proc_free_rcu);
     }
 }
 
@@ -1429,13 +1428,6 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
     fired = current_proc->wakeup_fired;
     sched_lock_give(flags);
     return fired;
-}
-
-uint64_t proc_alarm_at(uint64_t now, uint64_t ticks)
-{
-    uint64_t at = now + ticks;
-
-    return at != 0 ? at : 1u;
 }
 
 struct tgroup *tgroup_new(struct process *leader)

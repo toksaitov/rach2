@@ -898,9 +898,12 @@ static int tmpfs_check_acl(struct vfs_mount *mnt, void *node, int want, int use_
 static int tmpfs_permission(struct vfs_mount *mnt, void *node, int want, int use_real)
 {
     const struct tmpfs_node *n = (const struct tmpfs_node *)node;
+    const volatile struct tmpfs_node *now = n;
     uint32_t caller = use_real ? current_proc->cred->ruid : current_fsuid();
-    uint32_t flags = spin_lock_irqsave(&tm->walk);
-    uint32_t mode = n->mode, uid = n->uid, gid = n->gid;
+    uint32_t moves = now->moves;
+    int plain = now->acl.access.count == 0;
+    uint32_t mode = now->mode, uid = now->uid, gid = now->gid;
+    uint32_t flags;
     int rc = -EAGAIN;
 
     (void)mnt;

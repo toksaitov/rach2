@@ -10828,8 +10828,7 @@ long sys_getpriority(isr_params_t *params)
         return -EINVAL;
     }
     flags = tasklist_read_lock();
-    proc_for_each(p)
-    {
+    for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (prio_target(p, which, who) && 20 - p->nice > best) {
             best = 20 - p->nice;
         }
@@ -10877,8 +10876,7 @@ long sys_setpriority(isr_params_t *params)
         nice = NICE_MAX;
     }
     flags = tasklist_read_lock();
-    proc_for_each(p)
-    {
+    for (p = prio_first(which, who); p; p = prio_next(p, which)) {
         if (!prio_target(p, which, who)) {
             continue;
         }

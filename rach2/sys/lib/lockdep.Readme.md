@@ -25,7 +25,7 @@ The first lines of the other reports:
 * `big lock at .. under spinlock S at ..`.
 * `lock without a class: ADDR taken at .., keyed by its address`: a lock in allocated memory that no `spin_lock_init` reached.
 * `release of a lock not held: X at ..` and `lock not held: X at ..`, the second from `lockdep_assert_held`.
-* `no read section of rcu, nor X at ..`, from `lockdep_assert_rcu_or_held`, and `sleep at .. in the read section of rcu begun at ..`.
+* `no read section of rcu, nor X at ..`, from `lockdep_assert_rcu_or_held`.
 * `off: the class pool is full`, or the order pool, the chain table, or too many locks held: the checker stops, once. A panic stops it too, with no report, as Linux's `debug_locks_off`, so that no hook waits for `graph_lock` held by a processor the panic stopped; `/proc/lockdep_stats` then reads `off: the kernel panicked`.
 
 A class prints as its name, `name/N` at subclass N, and `lock@0xKEY` when it has none. An address is the instruction after the call that took the lock; `addr2line` on the kernel's symbols gives the line.
@@ -37,8 +37,8 @@ A class prints as its name, `name/N` at subclass N, and `lock@0xKEY` when it has
 * `SPINLOCK_INIT_NAMED(name)` initialises a static spinlock, whose class is its own address, named `name`; `SPINLOCK_INIT` leaves it unnamed. `spin_lock_init(lock, name)` initialises a spinlock in an allocated record; every lock it initialises at one site belongs to one class, as Linux's `spin_lock_init` (include/linux/spinlock.h:331), since the macro declares a key at the site.
 * `spin_lock`, `spin_lock_nested(lock, n)`, `spin_trylock` and `spin_unlock` call `lockdep_acquire` and `lockdep_release`; `raw_spin_lock` and `raw_spin_unlock` do not, for the checker's own lock. Two locks of one class nest only at different subclasses (`spin_lock_nested`, include/linux/spinlock.h:221), each of which is a class of its own.
 * `lockdep_assert_held(lock)` reports, once for each site, a caller that does not hold the spinlock (include/linux/lockdep.h:285). `bkl_assert_held()` panics when the processor does not hold the big lock.
-* `lockdep_assert_rcu_or_held(lock)` reports, once for each site, a caller that neither holds the spinlock nor is in a read section of RCU, as Linux's `rcu_dereference_check` does with `lockdep_is_held`. The checker's kernel counts each processor's read sections (`lockdep_rcu_enter`), and reports a sleep or a service point in one, once for its beginning, as Linux's `rcu_sleep_check` does.
-* `lockdep_might_sleep(ip)`, `lockdep_bkl_acquire(ip)` and `lockdep_acquire` with `LOCKDEP_SLEEPING` are the hooks for sleeps, the big lock and sleeping locks. `kirq_restore` calls `lockdep_irqs_on` when it turns interrupts on.
+* `lockdep_assert_rcu_or_held(lock, ip)` reports, once for each site, a caller that neither holds the spinlock nor is in a read section of RCU, as Linux's `rcu_dereference_check` does with `lockdep_is_held`. The checker's kernel counts each processor's read sections (`lockdep_rcu_enter`, `lockdep_rcu_leave`), and reports a sleep or a service point in one, as Linux's `rcu_sleep_check` does.
+* `lockdep_might_sleep(ip)`, `lockdep_bkl_acquire(ip)` and `lockdep_acquire` with `LOCKDEP_SLEEPING` are the hooks for sleeps, the big lock and sleeping locks. `kirq_restore` calls `lockdep_irqs_on` when it turns interrupts on. `rcu_read_lock` and `rcu_read_unlock` call `lockdep_rcu_enter` and `lockdep_rcu_leave`, and `rcu_qs` calls `lockdep_rcu_quiet`.
 * `lockdep_proc_text` and `lockdep_stats_text` write the two files' texts, which `fs/procfs.c` serves.
 
 Each processor's `struct percpu` holds the spinlocks it holds, `lockdep_spin`, and each process's `struct process` the sleeping locks it holds, `lockdep`; neither field exists outside this kernel.

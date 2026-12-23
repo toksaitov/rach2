@@ -358,8 +358,9 @@ int mm_get_live(struct mm *mm)
 }
 
 /* The spaces whose last count `mm_put_async` dropped, linked by `put_next`,
- * and what kmmput, which ends them, waits on. Under the big lock. */
+ * under `put_lock`, and what kmmput, which ends them, waits on. */
 static struct mm *put_list;
+static struct spinlock put_lock = SPINLOCK_INIT_NAMED("mm_put_lock");
 static wait_queue_t put_wq;
 
 /** End the space `mm`, whose last user has gone (`mm_put`).
@@ -367,13 +368,6 @@ static wait_queue_t put_wq;
  * A victim's space stays on the list that the choice of a victim waits for
  * until its pages are back (`mem_oom_freed`), since the walk gives way and
  * the thread that makes it may be any user's, of any memory group. */
-/* The spaces whose last count `mm_put_async` dropped, linked by `put_next`,
- * under `put_lock`, and what kmmput, which ends them, waits on. */
-static struct mm *put_list;
-static struct spinlock put_lock = SPINLOCK_INIT_NAMED("mm_put_lock");
-static wait_queue_t put_wq;
-
-/** End the space `mm`, whose last user has gone (`mm_put`). */
 static void mm_end(struct mm *mm)
 {
     struct page_dir *dir;

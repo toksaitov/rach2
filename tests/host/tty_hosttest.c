@@ -4,7 +4,7 @@
  *
  * host-deps: rach2/sys/tty/n_tty.c rach2/sys/wcwidth.c
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_held.c
- * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/tasklist_none.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *

@@ -482,13 +482,13 @@ static void row_misuse(void)
 }
 
 /** The read sections of RCU: an assertion that passes in one or under the
- * lock, and a sleep in one, reported once and ending it. */
+ * lock, and a sleep in one, reported once. */
 static void row_rcu(void)
 {
     row_start();
     lockdep_rcu_enter();
     lockdep_assert_rcu_or_held(&lock_a, 0x5000u);
-    lockdep_rcu_exit();
+    lockdep_rcu_leave();
     spin_lock(&lock_a);
     lockdep_assert_rcu_or_held(&lock_a, 0x5000u);
     spin_unlock(&lock_a);
@@ -501,17 +501,18 @@ static void row_rcu(void)
     lockdep_might_sleep(0x6000u);
     lockdep_rcu_enter();
     lockdep_rcu_enter();
-    lockdep_rcu_exit();
-    lockdep_rcu_exit();
+    lockdep_rcu_leave();
+    lockdep_rcu_leave();
     lockdep_might_sleep(0x6000u);
     check(records == 0, "a sleep after the outermost section's end is no report");
     lockdep_rcu_enter();
     lockdep_might_sleep(0x6000u);
-    check(said("sleep at 0x6000") && said("in the read section of rcu begun at "),
-          "a sleep in a read section is reported");
+    check(said("sleep at 0x6000 in an RCU read section begun at "),
+          "a sleep in the next section is reported");
     records = 0;
     lockdep_might_sleep(0x6000u);
-    check(records == 0, "and ends the section");
+    check(records == 0, "and once for its site");
+    lockdep_rcu_leave();
     irqs_on = 0;
 }
 

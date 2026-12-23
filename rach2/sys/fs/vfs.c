@@ -918,6 +918,7 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
 {
     process_t *p = current_proc;
     uint32_t uid = use_real ? p->cred->ruid : cred_fsuid(p->cred);
+    int lazy = want & VFS_MAY_NOT_BLOCK;
     int rc;
 
     want &= ~VFS_MAY_NOT_BLOCK;
@@ -1315,13 +1316,20 @@ int vfs_bind_holds(const void *node)
 int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
 {
     void *found;
-    int is;
+    int is, big;
 
     if (!mnt->type->ops->lookup ||
         mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
         return 0;
     }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
+    }
     is = proc_dir_held(mnt, found, 1) || bind_rooted_at(mnt, found);
+    if (big) {
+        bkl_exit();
+    }
     node_put(mnt, found);
     return is;
 }

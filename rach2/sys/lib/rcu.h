@@ -20,17 +20,38 @@
  * CONFIG_PREEMPTION, so a read section is a section in which preemption is
  * off already: rcu_read_lock and rcu_read_unlock stop the compiler from
  * moving the reader's accesses out of it and emit nothing. A reader must not
- * sleep, reach a service point or enter an idle wait inside one. The kernel
- * with the lock-order checker counts the sections, and reports a sleep or a
- * service point inside one and a lookup that needs one outside (lockdep.h).
+ * sleep, reach a service point or enter an idle wait inside one, which the
+ * lock-order checker's kernel reports, as it does a lookup that needs one
+ * outside (lockdep.h).
  */
 #ifdef RACH2_LOCKDEP
-#define rcu_read_lock()   lockdep_rcu_enter()
-#define rcu_read_unlock() lockdep_rcu_exit()
+#define rcu_read_lock()      \
+    do {                     \
+        lockdep_rcu_enter(); \
+        k_barrier();         \
+    } while (0)
+#define rcu_read_unlock()    \
+    do {                     \
+        k_barrier();         \
+        lockdep_rcu_leave(); \
+    } while (0)
 #else
 #define rcu_read_lock()   k_barrier()
 #define rcu_read_unlock() k_barrier()
 #endif
+
+/*
+ * The pointer `p` to a `type`, read once in a read section, and the store of
+ * `v` in `p` after all that was stored in what it points to, Linux's
+ * `rcu_dereference` and `rcu_assign_pointer`: x86 keeps loads and stores in
+ * their order, so only the compiler is held.
+ */
+#define rcu_dereference(type, p) (*(type *volatile const *)&(p))
+#define rcu_assign_pointer(p, v) \
+    do {                         \
+        k_barrier();             \
+        (p) = (v);               \
+    } while (0)
 
 /*
  * The record a structure freed after a grace period embeds, Linux's

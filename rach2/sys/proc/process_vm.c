@@ -387,9 +387,9 @@ static long pvm_advised(process_t *t, uint32_t advice, struct mm **mm)
 
 /**
  * Advise the `cnt` buffers of `v` in order until one fails, and answer the
- * bytes advised, or the failure when none were. The space is held until the
- * last buffer, since the wait for its regions' lock may outlast the process
- * it was found in.
+ * bytes advised, or the failure when none were. The caller holds the space,
+ * since the wait for its regions' lock may outlast the process it was found
+ * in.
  */
 static long pvm_advise_all(struct mm *mm, const struct pvm_vec *v, unsigned long cnt,
                            uint32_t advice)
@@ -397,14 +397,12 @@ static long pvm_advise_all(struct mm *mm, const struct pvm_vec *v, unsigned long
     unsigned long i;
     long rc = 0, done = 0;
 
-    mm_get(mm);
     for (i = 0; rc == 0 && i < cnt; i++) {
         rc = pvm_advise(mm, v[i].base, v[i].len, advice);
         if (rc == 0) {
             done += (long)v[i].len;
         }
     }
-    mm_put(mm);
     return done > 0 ? done : rc;
 }
 
@@ -427,7 +425,7 @@ long sys_process_madvise(isr_params_t *params)
     uint32_t advice = (uint32_t)SC_ARG(params, 3);
     process_t *t;
     struct mm *mm = NULL;
-    long rc, done = 0;
+    long rc;
 
     if ((uint32_t)SC_ARG(params, 4) != 0) {
         return -EINVAL;
