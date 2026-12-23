@@ -2,9 +2,10 @@
  * sigwakemusl: check that a wait woken by a signal ignored at its default
  * drops that signal before it sleeps again, so that a later fatal signal
  * still ends the process, that a child wait drops it while a POSIX timer's
- * signal is posted on another processor, and that kill(-1, 0) from an
+ * signal is posted on another processor, that kill(-1, 0) from an
  * unprivileged process succeeds when it selects processes it may not
- * signal, as on Linux.
+ * signal, and that a setitimer which stops a timer tells whether its signal
+ * was sent, as on Linux.
  *
  * First, a child gives up root, if it has it, for user and group 65534, and
  * calls kill(-1, 0). The call selects every process but its own and init,
@@ -43,6 +44,16 @@
  * post, which holds the timer lock and takes the signal lock, and the two
  * processors spun for ever; the run's own bound reports such a hang.
  *
+ * Fourth, with SIGALRM blocked, the real-time timer is set STOP_ROUNDS times
+ * to a random time of up to STOP_US microseconds and stopped at another of up
+ * to twice that. The setitimer that stops it reports the time the timer had
+ * left, and a time left means that the timer had not come, so no SIGALRM is
+ * pending then, and none left that one is, as Linux's do_setitimer reads the
+ * old setting once the timer's function cannot run any more
+ * (kernel/time/itimer.c:225-259 of 6.18.67). A setitimer that read the old
+ * setting before it stopped the timer reported time left for a timer that
+ * expired between the two.
+ *
  * The probe makes itself a child subreaper, so that the child of the
  * process it ends is reaped here. Writes etude's report records
  * (../probe_report.h) for the case ETUDE_CASE names,
@@ -63,6 +74,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -79,6 +91,11 @@
 #define DRAIN_SLEEP_NS 1000000L
 
 #define DRAIN_TIMER_NS 50000L
+
+/* The settings of the fourth part, and the longest of them. */
+#define STOP_ROUNDS 40000
+
+#define STOP_US 30
 
 extern char **environ;
 
@@ -431,6 +448,54 @@ static int drain_waits(char *why, size_t size)
     return 0;
 }
 
+/** The time since boot, in nanoseconds. */
+static long long clock_ns(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000000000ll + t.tv_nsec;
+}
+
+/** Set the real-time timer and stop it, STOP_ROUNDS times: 0 when the time
+ * each stop reports left agrees with whether SIGALRM is pending, else 1 with
+ * the reason in `why`. */
+static int stop_timers(char *why, size_t size)
+{
+    struct itimerval set = {{0, 0}, {0, 0}}, off = {{0, 0}, {0, 0}}, old;
+    struct timespec none = {0, 0};
+    unsigned int seed = 1;
+    long long end;
+    sigset_t alarms;
+    int i, left, sent;
+
+    sigemptyset(&alarms);
+    sigaddset(&alarms, SIGALRM);
+    if (sigprocmask(SIG_BLOCK, &alarms, NULL) != 0) {
+        snprintf(why, size, "SIGALRM could not be blocked");
+        return 1;
+    }
+    for (i = 0; i < STOP_ROUNDS; i++) {
+        set.it_value.tv_usec = 1 + rand_r(&seed) % STOP_US;
+        if (setitimer(ITIMER_REAL, &set, NULL) != 0) {
+            snprintf(why, size, "setitimer: %s", strerror(errno));
+            return 1;
+        }
+        end = clock_ns() + rand_r(&seed) % (2 * STOP_US * 1000);
+        while (clock_ns() < end) {
+        }
+        setitimer(ITIMER_REAL, &off, &old);
+        left = old.it_value.tv_sec != 0 || old.it_value.tv_usec != 0;
+        sent = sigtimedwait(&alarms, NULL, &none) == SIGALRM;
+        if (left == sent) {
+            snprintf(why, size, "round %d: a timer stopped with %ld us left, SIGALRM %s", i,
+                     (long)old.it_value.tv_usec, sent ? "sent" : "not sent");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
     unsigned long long switches, pending;
@@ -444,6 +509,7 @@ int main(void)
     report_plan("ignored-discarded");
     report_plan("sigterm-ends");
     report_plan("wait-discard-timer");
+    report_plan("timer-stopped");
 
     if (kill_all_unprivileged(why, sizeof(why)) != 0) {
         return fail(why);
@@ -504,6 +570,11 @@ int main(void)
     report_held();
 
     if (drain_waits(why, sizeof(why)) != 0) {
+        return fail(why);
+    }
+    report_held();
+
+    if (stop_timers(why, sizeof(why)) != 0) {
         return fail(why);
     }
     report_held();

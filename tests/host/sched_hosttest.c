@@ -307,14 +307,6 @@ void signal_post(process_t *target, int signo)
     (void)signo;
 }
 
-/** Nothing: no process arms a timer of processor time, whose signal the
- * tick would leave for a holder of the big lock. */
-void proc_tick_signal(process_t *p, int signo)
-{
-    (void)p;
-    (void)signo;
-}
-
 /** 1: no suspend to idle holds a process. */
 int suspend_lets_run(const struct process *p)
 {
@@ -360,12 +352,17 @@ int copy_to_user(void __user *to, const void *from, size_t size)
 }
 
 /** No valid area should force a signal. */
-void signal_force(process_t *p, int signo, const struct k_siginfo *info)
+void signal_force(int signo, const struct k_siginfo *info)
 {
-    (void)p;
     (void)signo;
     (void)info;
     CHECK(0, "rseq forced a signal");
+}
+
+/** No valid area should force a signal. */
+void signal_force_default(int signo, const struct k_siginfo *info)
+{
+    signal_force(signo, info);
 }
 
 /** No row has a pending signal to deliver. */

@@ -80,10 +80,11 @@ int ptrace_signal_stop(int signo, struct k_siginfo *info);
  * the tracer may resume the thread while the process stays stopped. The
  * report answers a stop asked for meanwhile; one asked for during the stop,
  * by a change of the group stop or PTRACE_INTERRUPT, is made as the thread
- * leaves it. Returns 1 when it took the stop, 0 for an untraced thread or
- * one that has reported this stop (`stop_seen`).
+ * leaves it. Returns 1 when it took the stop, 0 for an untraced thread, one
+ * that has reported this stop (`stop_seen`), or a stop a SIGCONT has ended
+ * by now.
  */
-int ptrace_group_stop(int signo);
+int ptrace_group_stop(void);
 
 /**
  * Tell the seized tracees among the threads of `tg` that its group stop has

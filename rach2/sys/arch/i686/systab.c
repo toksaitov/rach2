@@ -87,11 +87,12 @@
 
 /** Mark i386's own forms of shared calls to run without the big lock, as
  * the shared handlers do (`unlock_file_calls` and `syscall_futex_unlock` in
- * syscall.c): pread64, pwrite64, ftruncate64 and fallocate, whose offsets
- * and lengths are split over two registers, and futex_time64, which reads
- * its 64-bit timespec and calls the shared futex handler; the table is
- * filled. set_thread_area runs without it too, since the base it sets is the
- * calling thread's own, in its record and in its processor's GDT. */
+ * syscall.c): pread64, pwrite64, ftruncate64 and fallocate, whose offsets and
+ * lengths are split over two registers, and futex_time64, which reads its
+ * 64-bit timespec and calls the shared futex handler; the table is filled.
+ * set_thread_area runs without it too, since the base it sets is the calling
+ * thread's own, in its record and in its processor's GDT, and so do setfsuid
+ * and setfsgid with 16-bit ids, which call the shared handlers. */
 static void unlock_split_calls(void)
 {
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_pread64);
@@ -100,6 +101,8 @@ static void unlock_split_calls(void)
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_fallocate);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_ia32_futex_time64);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_set_thread_area);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_setfsuid16);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_setfsgid16);
 }
 
 void arch_syscall_init(syscall_fn_t *table, void (*dispatch)(isr_params_t *params))

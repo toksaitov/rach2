@@ -323,30 +323,6 @@ static void pipe_unlock(pipe_t *p, pipe_t *q)
 }
 
 /**
- * Whether a signal ends a pipe's wait that its signal-work flag ended: the
- * answer of `signal_pending`, which reads and changes the signal state and
- * so runs under the big lock, taken here when the caller runs without it,
- * as Linux dequeues under `sighand->siglock` (kernel/signal.c:632 in 6.12).
- * Called with no pipe's lock held, since the big lock comes before every
- * pipe's. An ignored signal is discarded and the flag cleared, so the wait
- * goes back to sleep.
- */
-static int pipe_signal_pending(void)
-{
-    int big = !bkl_held();
-    int pending;
-
-    if (big) {
-        bkl_enter();
-    }
-    pending = signal_pending();
-    if (big) {
-        bkl_exit();
-    }
-    return pending;
-}
-
-/**
  * Wait on `wq` until `cond` holds of `arg`, as the wait named `name`, or
  * "wq_wait_event" when that is NULL, with the locks of `p` and `q`
  * (`pipe_lock`) given back for the wait and taken again after it, as
@@ -354,12 +330,6 @@ static int pipe_signal_pending(void)
  * or -EINTR when a signal ends the wait; the locks are held again either
  * way, and the caller judges the pipe again, since others used it
  * meanwhile.
- *
- * A pipe's calls run without the big lock, which `signal_pending` needs, so
- * the sleep is ended by the thread's signal-work flag alone
- * (`wq_wait_event_sigflag`), as Linux's wait tests TIF_SIGPENDING
- * (include/linux/sched/signal.h:404 in 6.12), and the flag is judged under
- * the big lock after it (`pipe_signal_pending`).
  */
 static int pipe_sleep(pipe_t *p, pipe_t *q, wait_queue_t *wq, wq_cond_fn cond, void *arg,
                       const char *name)
@@ -367,9 +337,7 @@ static int pipe_sleep(pipe_t *p, pipe_t *q, wait_queue_t *wq, wq_cond_fn cond, v
     int rc;
 
     pipe_unlock(p, q);
-    do {
-        rc = wq_wait_event_sigflag(wq, cond, arg, name ? name : "wq_wait_event");
-    } while (rc == -EINTR && !pipe_signal_pending());
+    rc = wq_wait_event_as(wq, cond, arg, name ? name : "wq_wait_event");
     pipe_lock(p, q);
     return rc;
 }
@@ -769,30 +737,19 @@ static int32_t pipe_read(fd_entry_t *e, char __user *buf, uint32_t count)
 }
 
 /**
- * Linux's SIGPIPE for a write to a pipe no reader is left on: SI_USER,
- * from the writer, to its thread. The signal state is the big lock's, so
- * it is posted under the big lock, taken here when the caller runs without
- * it, and after the pipe's lock is given back, since the big lock comes
- * before every pipe's in the lock order; Linux posts it under
- * `pipe->mutex` (fs/pipe.c:458 and 499 in 6.12), under which its
- * `siglock` comes.
+ * Linux's SIGPIPE for a write to a pipe no reader is left on (fs/pipe.c:458
+ * and 499 in 6.12): SI_USER, from the writer, to its thread. The caller has
+ * given the pipe's lock back.
  */
 static void pipe_sigpipe(void)
 {
     struct k_siginfo info;
-    int big = !bkl_held();
 
     k_memset(&info, 0, sizeof(info));
     info.code = SI_USER;
     info.pid = current_proc->tgid;
     info.uid = current_proc->cred->ruid;
-    if (big) {
-        bkl_enter();
-    }
     signal_post_thread(current_proc, SIGPIPE, &info);
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /* How `pipe_put` and `pipe_put_vec` take their bytes, a mask. */
@@ -1557,10 +1514,8 @@ static void pipe_close(fd_entry_t *e)
 }
 
 /* Every operation but poll runs under the pipe's own lock without the big
- * lock, which it takes, with the pipes' locks given back, only to post
- * SIGPIPE (`pipe_sigpipe`) and to ask `signal_pending` once the signal-work
- * flag ends a wait (`pipe_signal_pending`); poll takes neither. A FIFO's
- * operations but poll keep the big lock (`file_ops_unlocked`). */
+ * lock; poll takes neither. A FIFO's operations but poll keep the big lock
+ * (`file_ops_unlocked`). */
 static const struct file_ops pipe_ops = {
     pipe_read,  pipe_write, pipe_poll, pipe_ioctl,
     pipe_close, NULL,       NULL,      FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
