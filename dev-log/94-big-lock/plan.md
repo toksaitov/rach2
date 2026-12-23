@@ -1,6 +1,6 @@
 # 94 big lock: the plan (draft)
 
-Drafted 2026-12-23 16:00 UTC+6 on task 6900, against `later/fourth` at f35a12855, whose lines a file and line below give. Linux 6.18.67 is the yardstick, and a Linux file and line is that tree's. The figures of a start are of the LENOVO on 2026-12-23, by tasks 6900 and 6901. This is the part on the big lock. Its chapters on names (#6899), on the graphics and the timer (#6898) and on the order of ext2's writes (#6897) are written by those tasks.
+Drafted 2026-12-23 16:00 UTC+6 on task 6900, against `later/fourth` at f35a12855, whose lines a file and line below give. Linux 6.18.67 is the yardstick, and a Linux file and line is that tree's. The figures of a start are of the LENOVO on 2026-12-23, by tasks 6900 and 6901. This is the part on the big lock. Its chapters on names ([names.md](names.md), #6899), on the graphics and the timer (#6898) and on the order of ext2's writes (#6897) are written by those tasks.
 
 ## Goal
 
@@ -202,7 +202,7 @@ So each can be installed alone, and (c) can be taken back alone. A task is done 
 
 ### 94-1 The walk and the lookup
 
-#6899, in its six steps. Its step 5, a lookup that misses, needs ext2's inodes of 94-2.
+#6899, in the six steps of [names.md](names.md). Steps 1 and 2 are done, on `later/names-unlocked`: a walk writes to nothing until its last name. Step 5, a lookup that misses, needs ext2's inodes of 94-2 and a lock of a directory that readers share.
 
 ### 94-2 Who holds what (fault 2; 3 tasks; waits for nothing)
 
