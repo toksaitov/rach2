@@ -8,10 +8,11 @@
  *     join.times=N     every count N times
  *     join.dir=PATH    the directory to work in, /w for an init
  *
- * Row 5 is rows 1 and 4 beside a process that fills a tmpfs and reads a file
+ * Row 5 is rows 1 and 4 beside a full tmpfs and a process that maps a file,
  * which together are larger than a guest of 256 MiB. Rows 4 and 5 mount, so a
  * shell runs them as `unshare -Urm`. Each row ends when its counts are
- * reached. */
+ * reached. A row says `known` for each answer that differs from Linux's and
+ * that the kernel before the join, 95ec8b1176, gives too. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
