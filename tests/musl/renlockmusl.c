@@ -36,7 +36,9 @@
  * mountinfo gives the mount must be the path that leads to it; `freed` ends
  * unless the rename takes a hold on the target while the unmount's put frees
  * it, which stops the kernel or gives a rename EBUSY. Prints
- * `renlockmusl: ROW: N rounds` for each row and RENLOCKMUSL OK, or what
+ * `renlockmusl: ROW: N rounds` for each row, with a line for every 300 of a
+ * longer one, since a round that waits for a busy disk takes some 0.1 s and a
+ * runner takes a long silence for a stand, and RENLOCKMUSL OK, or what
  * failed and RENLOCKMUSL FAIL with status 1. Needs root, and debugfs for
  * the last row.
  */
@@ -236,6 +238,10 @@ static void pair_run(const char *name, const struct pair *p)
         meet(p);
         if (p->check) {
             p->check(i);
+        }
+        if ((i + 1) % 300 == 0 && i + 1 < rounds) {
+            printf("renlockmusl: %s: %d of %d rounds\n", name, i + 1, rounds);
+            fflush(stdout);
         }
     }
     pthread_join(t, NULL);
