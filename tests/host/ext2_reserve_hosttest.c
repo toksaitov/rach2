@@ -1336,6 +1336,8 @@ static void inode_rows(void)
     check(misses == 2, "whose bitmap and descriptor block a search meets and fetches");
     check((disk[6][0] & 1) && volume.free_inodes == 4 && ext2_le16(disk[2] + 14) == 4,
           "and the bit and the counts reach them");
+    check(sleep_lock_held(&n->lock), "and the caller has its lock");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 
     wide_volume();
@@ -1344,6 +1346,7 @@ static void inode_rows(void)
     check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && misses == PLAN_TRIES,
           "a bitmap the cache keeps losing is met PLAN_TRIES times");
     check(disk[6][0] & 1, "and the last search reads it under the lock");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 
     wide_volume();
@@ -1352,6 +1355,7 @@ static void inode_rows(void)
           "an inode comes from a group whose bitmap a write-out holds");
     check(busy_waits == 1 && busy_gets == 0,
           "which the search waits for with no group's lock held");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 }
 

@@ -690,10 +690,12 @@ static int em_admit(struct ext2_mount *em)
  * the remount it waited for may have made it read-only.
  *
  * It may hold node locks while it waits, so an admitted writer takes no
- * lock beyond those it held when it was admitted, but a new or dying
- * inode's: the remount waits for every admitted writer, and one that slept
- * on a lock held by a writer that waits here would never end. A change of
- * one file, which not every caller locks, is admitted by `em_enter_node`.
+ * lock beyond those it held when it was admitted, but a dying inode's and
+ * that of an inode it makes, which it has before another can find the inode
+ * (`inode_new` in ext2_dir.c): the remount waits for every admitted writer,
+ * and one that slept on a lock held by a writer that waits here would never
+ * end. A change of one file, which not every caller locks, is admitted by
+ * `em_enter_node`.
  * The count and the gate change under `em->admit_lock`, since a writer of a
  * file's data comes without the big lock.
  */
