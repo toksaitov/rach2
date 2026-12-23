@@ -7,6 +7,7 @@
 #include "process.h"
 #include "sched.h"
 #include "wait_queue.h"
+#include "../arch/arch.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../network/driver/ath9k/ath9k.h"
@@ -14,17 +15,17 @@
 /* The process that suspended, NULL while none has; the wake events
  * counted, which a suspend waits for the count to move past; and the queue
  * the suspender sleeps on, made at the first suspend. */
-static struct process *suspender;
+static struct process *volatile suspender;
 static const struct process *kept; /* the thread a suspend does not hold (`suspend_keep`) */
-static volatile uint32_t wakes;
+static volatile unsigned int wakes;
 static wait_queue_t suspend_wq;
 static int suspend_ready;
-static int suspend_preparing;
+static volatile int suspend_preparing;
 
 /** Whether a wake has come since the count `arg` points at was taken. */
 static int woken(void *arg)
 {
-    return wakes != *(const uint32_t *)arg;
+    return wakes != *(const unsigned int *)arg;
 }
 
 /** Stop the card, freeze processes until a wake or signal, and restart it.
@@ -32,7 +33,7 @@ static int woken(void *arg)
  * returns -EINTR after resume; a radio resume error is logged separately. */
 int suspend_to_idle(void)
 {
-    uint32_t from;
+    unsigned int from;
     int rc, resume_rc;
 
     if (suspender || suspend_preparing) {
@@ -71,10 +72,17 @@ void suspend_keep(const struct process *p)
     kept = p;
 }
 
+/** A keyboard's report calls it on any processor without the big lock. So
+ * `suspend_preparing` is read first, which a suspend clears only once
+ * `suspender` is set, and the count is raised by a compare and exchange. */
 void suspend_wake(void)
 {
-    if (suspender || suspend_preparing) {
-        wakes++;
+    unsigned int was;
+
+    if (suspend_preparing || suspender) {
+        do {
+            was = wakes;
+        } while (arch_atomic_cmpxchg(&wakes, was, was + 1u) != was);
         wq_wake_all(&suspend_wq);
     }
 }
