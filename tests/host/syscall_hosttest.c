@@ -588,6 +588,14 @@ void tgroup_get(struct tgroup *tg)
     tg->refs++;
 }
 
+/** The times of the process's ended children, which no row gives other use. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    k_memset(u, 0, sizeof(*u));
+    u->utime = tg->cutime;
+    u->stime = tg->cstime;
+}
+
 /** `tgroup_cpu_time`, which takes no lock here. */
 void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *sys)
 {

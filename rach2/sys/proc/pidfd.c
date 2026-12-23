@@ -6,7 +6,6 @@
 
 #include "ns.h"
 #include "process.h"
-#include "smp.h"
 #include "tgroup.h"
 #include "wait_queue.h"
 #include "../irq.h"
@@ -310,18 +309,12 @@ int32_t pidfd_ref_get(int fd, struct pidfd_ref *ref)
 
 /** The leader's record, and with it the id's serial, stays while the caller
  * runs: an exec by another thread takes the leader's place only once every
- * other thread has ended. The counts of the namespaces are the big lock's,
- * and the first namespace, which is never freed, needs none. */
+ * other thread has ended. */
 void pidfd_ref_self(struct pidfd_ref *ref)
 {
     ref->tg = current_proc->tg;
     tgroup_get(ref->tg);
-    ref->ns = proc_pidns(current_proc);
-    if (ref->ns != &init_pidns) {
-        bkl_enter();
-        (void)pidns_get(ref->ns);
-        bkl_exit();
-    }
+    ref->ns = pidns_get(proc_pidns(current_proc));
     ref->pid = current_proc->tgid;
     ref->serial = current_proc->tg->leader->serial;
     ref->thread = 0;
@@ -340,11 +333,7 @@ int pidfd_ref_seen(const struct pidfd_ref *ref)
 void pidfd_ref_put(struct pidfd_ref *ref)
 {
     tgroup_put(ref->tg);
-    if (ref->ns != &init_pidns) {
-        bkl_enter();
-        ns_put(&ref->ns->c);
-        bkl_exit();
-    }
+    ns_put(&ref->ns->c);
     ref->tg = NULL;
     ref->ns = NULL;
 }

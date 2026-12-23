@@ -132,6 +132,40 @@ void ptimer_times_unlock(uint32_t irq)
 }
 
 static int failures;
+
+/** The rows' records are static and keep a reference, so none is freed. */
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    (void)head;
+    (void)func;
+    dprintf(2, "process-timer-test: fail: a record is freed\n");
+    failures++;
+}
+
+/** Take back nothing: no record is freed. */
+void kfree(void *ptr)
+{
+    (void)ptr;
+}
+
+/** Take back nothing: no record is freed. */
+void fpu_area_free(void *area)
+{
+    (void)area;
+}
+
+/** Take back nothing: no record is freed. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
+/** Wake nobody: no thread group is freed. */
+void wq_wake_free(wait_queue_t *wq)
+{
+    (void)wq;
+}
+
 static process_t sleeper, runner, follower;
 static process_t crowd[20];
 static int sleeper_posts, runner_posts, follower_posts, vtalrm_posts, prof_posts;
@@ -733,6 +767,7 @@ static void fine_alarm_rows(void)
 /** Run every check; 0 when each passes, 1 otherwise. */
 int main(int argc, char **argv)
 {
+    sleeper.refs = runner.refs = follower.refs = 1;
     if (argc == 2 && __builtin_strcmp(argv[1], "--fine-alarm") == 0) {
         fine_alarm_rows();
         printf("process-timer-test: fine alarm: %s\n", failures ? "fail" : "pass");

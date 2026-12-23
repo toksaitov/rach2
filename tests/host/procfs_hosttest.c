@@ -748,6 +748,16 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
     *major = process.maj_flt + thread.maj_flt;
 }
 
+/** The process's times and faults of its ended children. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    k_memset(u, 0, sizeof(*u));
+    u->utime = tg->cutime;
+    u->stime = tg->cstime;
+    u->min_flt = tg->cmin_flt;
+    u->maj_flt = tg->cmaj_flt;
+}
+
 /** The host's allocation, counted in `allocations`, or NULL while
  *  `refuse` is set. */
 void *kmalloc(size_t size)

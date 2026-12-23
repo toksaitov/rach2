@@ -138,7 +138,8 @@ void ptrace_exit_notify(process_t *p);
 
 /** The tracer's wait has reported the end of the process `t` leads, whose
  * parent is another process: `t` is let go, and its parent is told of the
- * end and may reap it. */
+ * end and may reap it. The caller, a thread of the tracer, keeps `t` by a
+ * reference. */
 void ptrace_exit_release(process_t *t);
 
 /** Detach the tracees of the process `tgid`, which is ending; with

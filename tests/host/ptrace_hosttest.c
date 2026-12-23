@@ -24,7 +24,7 @@ extern void *malloc(unsigned long bytes);
 extern void free(void *ptr);
 
 static struct cred self_cred, tracee_cred;
-static process_t self, tracee;
+static process_t self, tracee, other;
 static struct tgroup self_group, tracee_group;
 static struct mm space;
 struct pidns init_pidns;
@@ -410,6 +410,17 @@ static void clone_notifications(void)
           "exec generation wrap keeps old children distinct");
 }
 
+/** Make process 99, which is the current one, the tracer of the tracee, and
+ * `self` the tracee's parent. */
+static void other_traces(void)
+{
+    other = self;
+    other.pid = other.tgid = 99;
+    cpu_table[0].current = &other;
+    tracee.parent_pid = self.tgid;
+    tracee.tracer = other.tgid;
+}
+
 /** A detach of what ended while traced: a thread that does not lead, a
  * process that has ended whole and one whose other threads live. */
 static void detach_ended(void)
@@ -422,8 +433,7 @@ static void detach_ended(void)
     check(releases == 1 && !posted_to, "a detach frees a thread that ended, and tells nobody");
 
     setup();
-    tracee.parent_pid = self.tgid;
-    tracee.tracer = 99;
+    other_traces();
     tracee.state = PROC_ZOMBIE;
     ptrace_detach(&tracee, 0);
     check(releases == 1 && tracee.state == PROC_ZOMBIE && !tracee.tracer && posted_to == &self,
@@ -436,8 +446,7 @@ static void detach_ended(void)
     check(tracee.state == PROC_ZOMBIE && !posted_to, "a parent that is the tracer is not told");
 
     setup();
-    tracee.parent_pid = self.tgid;
-    tracee.tracer = 99;
+    other_traces();
     tracee.state = PROC_ZOMBIE;
     tracee.group_link.next = &self;
     ptrace_detach(&tracee, 0);
