@@ -2532,6 +2532,30 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
 }
 
 /**
+ * Put every older change on the medium, of whatever file, before a rename
+ * writes its new name to the device ahead of them (`dir_replace`): the batch
+ * drained, the device's dirty buffers written and the disk's cache flushed,
+ * as `sync` does. `git commit` syncs neither the commit nor the branch it
+ * then renames over the old one, and a power cut within the half minute that
+ * the rest waited in memory left the branch naming a commit the disk did not
+ * have; on Linux's ext4 a rename is committed by the journal no earlier than
+ * the changes before it. The flush covers the raised count of the file
+ * renamed, so the entry needs none of its own. The writes go under the
+ * rename's locks, as all of a strict mount do, whose drained batch leaves
+ * nothing older behind. 0, or -errno.
+ */
+static int older_commit(struct ext2_mount *em)
+{
+    int rc = ext2_writeback_drain(em);
+
+    if (rc != 0 || ext2_em_strict(em)) {
+        return rc;
+    }
+    rc = bcache_sync(em->dev);
+    return rc != 0 ? rc : bcache_flush(em->dev);
+}
+
+/**
  * Point the entry `sc` at byte `at` of `d` at node `n` in place of the inode
  * it names, for a rename over a file: the inode number and the file type, 0
  * on a volume without the filetype feature, go in one write of the entry's
@@ -2540,9 +2564,10 @@ static int dir_remove_at(struct ext2_mount *em, struct ext2_node *d, uint32_t at
  * strict mount leaves the entry naming `n` with the old type, which e2fsck
  * calls a fault when a link is renamed over a regular file. The name and the
  * record's length stay, and so the block's summary holds. On a mount that
- * writes back the entry waits for `n`'s inode (`name_settle`) and is on the
- * device when the call returns, before the old inode loses its count. 0, or
- * -errno.
+ * writes back the entry goes behind every older change (`older_commit`),
+ * `n`'s inode among them (`name_settle`), and is on the device when the call
+ * returns, before the old inode loses its count. 0, or -errno, with the
+ * entry as it was when an older change could not be written.
  */
 static int dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
                        const struct ext2_scan *sc, struct ext2_node *n)
@@ -2553,6 +2578,9 @@ static int dir_replace(struct ext2_mount *em, struct ext2_node *d, uint32_t at,
 
     if (rc == 0) {
         rc = name_settle(em, d, n);
+    }
+    if (rc == 0) {
+        rc = older_commit(em);
     }
     if (rc != 0) {
         return rc;
