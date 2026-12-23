@@ -721,8 +721,15 @@ static int ep_remove(struct epoll *ep, struct epitem *it, int force)
     return 1;
 }
 
+/** The caller took the description's last reference in an atomic step, which
+ * orders every earlier registration before it, and none can follow. So a list
+ * found empty without the lock stays empty, as Linux's `eventpoll_release`
+ * looks at `f_ep` (include/linux/eventpoll.h). */
 void epoll_release_file(struct open_file *ofd)
 {
+    if (!*(struct epitem *const volatile *)&ofd->epolls) {
+        return;
+    }
     for (;;) {
         uint32_t irq = spin_lock_irqsave(&ep_files_lock);
         struct epitem *it = ofd->epolls;
