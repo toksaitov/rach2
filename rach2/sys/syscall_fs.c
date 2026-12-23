@@ -3480,7 +3480,7 @@ static int32_t handle_check(struct vfs_ref *ref, const struct handle_want *want)
 static int32_t open_path(const char *name, int flags, const struct handle_want *want);
 static int32_t proc_fd_open_path(const struct vpath *vp, int flags);
 
-static int32_t open_named(const char *name, int flags, uint32_t mode, int end);
+static int32_t open_named(const char *name, int flags, uint32_t mode, int end, int reserved);
 
 int cred_privileged(void)
 {
@@ -5953,9 +5953,10 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
  * The descriptor is reserved before the path is resolved, as Linux reserves
  * it, so that no other thread sharing the table can take the last one while
  * the resolution sleeps and leave a created or truncated file behind an
- * EMFILE. A synthetic node, a device node and a socket file give the
- * reservation back, since their opens take their own descriptors and create
- * and truncate nothing; every error gives it back too.
+ * EMFILE. `reserved` is -1 to take a slot here, or the pending slot a
+ * cached absolute walk already took. A synthetic node, a device node and
+ * a socket file give the reservation back, since their opens take their own
+ * descriptors and create and truncate nothing; every error gives it back too.
  *
  * A creation, and the truncation of a file that exists, check under their
  * locks that nothing has changed what a path names since the walk
@@ -5971,7 +5972,8 @@ static int open_found(struct vfs_ref *ref, const struct vfs_stat *dir, int flags
  * the node its walk holds is checked against it under the walk's lock
  * (`handle_check`), before any open, truncation or wait of its kind.
  */
-static int32_t open_file(const char *name, int flags, uint32_t mode, const struct handle_want *want)
+static int32_t open_file(const char *name, int flags, uint32_t mode, const struct handle_want *want,
+                         int reserved)
 {
     const void *keeps = vfs_walk_keeps_mark();
     struct vfs_ref ref;
@@ -5986,7 +5988,7 @@ static int32_t open_file(const char *name, int flags, uint32_t mode, const struc
     int fd;
     int rc;
 
-    fd = fd_alloc(current_proc->fds);
+    fd = reserved >= 0 ? reserved : fd_alloc(current_proc->fds);
     if (fd < 0) {
         return fd;
     }
@@ -6086,7 +6088,7 @@ static int32_t do_open(const char *name, int flags, uint32_t mode, const struct 
     if (!want && open_device_name(name, flags, &rc)) {
         return rc;
     }
-    return open_file(name, flags, mode, want);
+    return open_file(name, flags, mode, want, -1);
 }
 
 #define MS_REMOUNT     32
@@ -7063,6 +7065,43 @@ static int32_t open_unlocked_at(int dirfd, const char *raw, int flags)
 }
 
 /**
+ * Resolve and check the cached path `path` with its pending descriptor `fd`.
+ * Install it on success, or free it on error. A walk that must fall back
+ * leaves the reservation in `*reserved` when that is supplied; its caller
+ * will complete the absolute open under the big lock.
+ */
+static int32_t open_cached_file(int fd, const char *path, struct unlocked_path *up,
+                                const char *name, int flags, int *reserved)
+{
+    struct vfs_name *entry = NULL;
+    struct vfs_stat st;
+    struct vfs_ref ref;
+    int create = (flags & O_CREAT) != 0;
+    int32_t rc;
+
+    rc = resolve_unlocked(path, up,
+                          VFS_WALK_LOCK | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) |
+                              (create ? VFS_WALK_CREATE : 0),
+                          &ref, &entry);
+    if (rc == 0) {
+        rc = open_cached_check(&ref, entry, flags, &st);
+        if (rc == 0) {
+            return open_install_unlocked(&ref, entry, fd, name, flags, &st);
+        }
+        vfs_name_put(entry);
+        vfs_ref_release(&ref);
+    } else if (rc == VFS_CACHED_MISS || (create && rc == -ENOENT)) {
+        rc = CALL_LOCKED;
+    }
+    if (rc == CALL_LOCKED && reserved) {
+        *reserved = fd;
+    } else {
+        fd_free(current_proc->fds, fd);
+    }
+    return rc;
+}
+
+/**
  * `open_from_user` for a caller without the big lock: an open of an
  * existing regular file or a read-only open of an existing directory on a
  * type that sets `reads_unlocked`, whose path the name cache finishes
@@ -7077,17 +7116,16 @@ static int32_t open_unlocked_at(int dirfd, const char *raw, int flags)
  * reserve write access under `ofd_lock`. An O_CREAT cache miss or an
  * O_CREAT in a sticky directory goes through the full open. The
  * descriptor is reserved before the walk, as `do_open` reserves it. The
- * descriptor or a negative errno; or CALL_LOCKED with nothing done, for
- * every other open, which `do_open` makes under the big lock. inotify's
+ * descriptor or a negative errno; or CALL_LOCKED for every other open,
+ * which the full walk makes under the big lock. When an absolute path
+ * already reserved a descriptor, CALL_LOCKED leaves it in `*reserved`
+ * for that walk to use. inotify's
  * report of the open takes the big lock while a watch is on the file's
  * file system (`open_install_unlocked`). An absolute `raw` is already
  * canonical with its ending in `end`.
  */
-static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
+static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end, int *reserved)
 {
-    struct vfs_name *entry = NULL;
-    struct vfs_stat st;
-    struct vfs_ref ref;
     const char *name;
     const char *path = raw;
     char *joined = NULL;
@@ -7132,28 +7170,10 @@ static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
         unlocked_path_drop(joined, &up);
         return fd;
     }
-    rc = resolve_unlocked(path, &up,
-                          VFS_WALK_LOCK | ((flags & O_NOFOLLOW) ? VFS_WALK_NOFOLLOW : 0) |
-                              (create ? VFS_WALK_CREATE : 0),
-                          &ref, &entry);
-    if (rc != 0) {
-        fd_free(current_proc->fds, fd);
-        path_buf_put(joined);
-        return rc == VFS_CACHED_MISS || (create && rc == -ENOENT) ? CALL_LOCKED : rc;
-    }
-    rc = open_cached_check(&ref, entry, flags, &st);
-    if (rc != 0) {
-        vfs_name_put(entry);
-        vfs_ref_release(&ref);
-        fd_free(current_proc->fds, fd);
-        path_buf_put(joined);
-        return rc;
-    }
-    rc = open_install_unlocked(&ref, entry, fd, name, flags, &st);
+    rc = open_cached_file(fd, path, &up, name, flags, raw[0] == '/' ? reserved : NULL);
     path_buf_put(joined);
     return rc;
 }
-
 /**
  * open(2) and openat(2) after their arguments: the path `upath`, a relative
  * one resolved from `dirfd`, opened by `open_named` with the Linux open
@@ -7171,12 +7191,14 @@ static int32_t open_unlocked(int dirfd, const char *raw, int flags, int end)
  * big lock for what that leaves. Both use the same copy of the caller's
  * text (`user_text`). An absolute path is canonicalized in that page with
  * its directory ending saved. A relative path is joined at each attempt
- * so its walk starts from the directory the attempt took.
+ * so its walk starts from the directory the attempt took. An absolute
+ * cached walk that falls back after reserving a descriptor hands it to
+ * the full open.
  */
 static int32_t open_from_user(int dirfd, const char __user *upath, int flags, uint32_t mode)
 {
     char *path;
-    int end = 0, big, absolute;
+    int end = 0, big, absolute, reserved = -1;
     int32_t rc;
 
     if ((flags & (O_CREAT | O_DIRECTORY | O_PATH)) == (O_CREAT | O_DIRECTORY)) {
@@ -7198,7 +7220,7 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
         (void)canonicalize_named(path, &end);
     }
     big = !bkl_held();
-    rc = big ? open_unlocked(dirfd, path, flags, end) : CALL_LOCKED;
+    rc = big ? open_unlocked(dirfd, path, flags, end, &reserved) : CALL_LOCKED;
     if (rc != CALL_LOCKED) {
         path_buf_put(path);
         return rc;
@@ -7208,7 +7230,7 @@ static int32_t open_from_user(int dirfd, const char __user *upath, int flags, ui
     }
     rc = absolute ? 0 : join_path_at(path, VFS_PATH_MAX, dirfd, (int)k_strlen(path), &end);
     if (rc >= 0) {
-        rc = open_named(path_name(path), flags, mode, end);
+        rc = open_named(path_name(path), flags, mode, end, reserved);
         if (rc >= 0 && !open_is_tmpfile(flags)) {
             open_done(rc, path_name(path), flags);
         }
@@ -7658,7 +7680,7 @@ static long openat2_named(int dirfd, const char *name, const struct open_how *ho
         vfs_replay(!(resolve &
                      (VFS_RESOLVE_NO_SYMLINKS | VFS_RESOLVE_NO_MAGICLINKS | OPENAT2_RESOLVE_ROOT)),
                    checked.xdev.mnt, &checked.found);
-        rc = open_named(path_name(real), flags, (uint32_t)how->mode, end);
+        rc = open_named(path_name(real), flags, (uint32_t)how->mode, end, -1);
         retry = vfs_replay_end();
         openat2_checked_put(&checked);
         if (!retry || rc != -EAGAIN || tries == OPENAT2_TRIES) {
@@ -12447,9 +12469,11 @@ again:
  * as with O_DIRECTORY and follows a final symbolic link whatever O_NOFOLLOW
  * says, as Linux's does, and with O_CREAT, which asks for a file, it is
  * `open_create_dir_end`'s. An O_TMPFILE open is `open_tmpfile`'s. Any other
- * path is `do_open`'s.
+ * path is `do_open`'s. `reserved` is -1 or the pending slot of an
+ * absolute open that already excluded O_PATH, O_TMPFILE, the legacy
+ * devices and an O_CREAT directory ending, and goes straight to `open_file`.
  */
-static int32_t open_named(const char *name, int flags, uint32_t mode, int end)
+static int32_t open_named(const char *name, int flags, uint32_t mode, int end, int reserved)
 {
     if (open_is_tmpfile(flags)) {
         return open_tmpfile(name, flags, mode, end);
@@ -12459,6 +12483,9 @@ static int32_t open_named(const char *name, int flags, uint32_t mode, int end)
     }
     if (end) {
         flags = (flags | O_DIRECTORY) & ~O_NOFOLLOW;
+    }
+    if (reserved >= 0) {
+        return open_file(name, flags, mode, NULL, reserved);
     }
     return do_open(name, flags, mode, NULL);
 }
@@ -20897,7 +20924,7 @@ long sys_creat(isr_params_t *params)
     if (rc != 0) {
         return rc;
     }
-    rc = open_named(path_name(pathbuf), 1 /* O_WRONLY */ | O_CREAT | O_TRUNC, mode, end);
+    rc = open_named(path_name(pathbuf), 1 /* O_WRONLY */ | O_CREAT | O_TRUNC, mode, end, -1);
     path_buf_put(pathbuf);
     return rc;
 }
