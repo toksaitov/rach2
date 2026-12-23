@@ -1960,6 +1960,36 @@ long sys_nanosleep(isr_params_t *params)
     return nanosleep_core(ok ? &req : NULL, SC_ARG(params, 1), sizeof(long) > 4u);
 }
 
+/**
+ * clock_nanosleep on the CPU clock `clk`, for `req` or, when `absolute`, until
+ * the clock reads it. It finds the clock's process and sums its threads at
+ * each turn, which the big lock guards, so it holds that lock but for the
+ * sleep itself, as `clock_get` does for a reading. 0, -EINVAL for a clock of
+ * no process, -EINTR or -EFAULT.
+ */
+static int32_t clock_nanosleep_cpu(int32_t clk, int absolute, const struct kernel_timespec *req,
+                                   uintptr_t urem, int wide)
+{
+    struct kclock c;
+    int relock = syscall_relock();
+    int32_t rc = clock_resolve(clk, &c);
+
+    if (rc == 0) {
+        sleep_begin(absolute ? 0 : urem, wide);
+        if (!absolute) {
+            rc = sleep_cpu_for(clk, timespec_ticks(req) + clock_cpu_ticks(&c));
+        } else {
+            rc = sleep_cut_short(sleep_until_cpu(clk, timespec_ticks(req), 0));
+            if (rc == -EINTR) {
+                /* An absolute sleep restarts with its own arguments. */
+                current_proc->restart_kind = RESTART_NOHAND;
+            }
+        }
+    }
+    syscall_relock_end(relock);
+    return rc;
+}
+
 long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_timespec *req,
                           uintptr_t urem, int wide)
 {
@@ -1985,6 +2015,9 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     if (clk < 0 && ((uint32_t)clk & CPUCLOCK_PERTHREAD)) {
         return -EINVAL;
     }
+    if (clk < 0 || clk == CLOCK_PROCESS_CPUTIME_ID) {
+        return clock_nanosleep_cpu(clk, absolute, req, urem, wide);
+    }
     rc = clock_resolve(clk, &c);
     if (rc != 0) {
         return rc;
@@ -1992,17 +2025,11 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     now = c.kind == KCLOCK_CPU && !absolute ? clock_cpu_ticks(&c) : 0;
     clock_drop(&c);
     sleep_begin(absolute ? 0 : urem, wide);
-    if (c.kind == KCLOCK_CPU) {
-        if (!absolute) {
-            return sleep_cpu_for(clk, timespec_ticks(req) + now);
-        }
-        rc = sleep_until_cpu(clk, timespec_ticks(req), 0);
-    } else if (!absolute) {
+    if (!absolute) {
         return sleep_for(req);
-    } else {
-        sleep_slack(req, &late);
-        rc = sleep_until_time(c.kind, &late, "hrtimer_nanosleep");
     }
+    sleep_slack(req, &late);
+    rc = sleep_until_time(c.kind, &late, "hrtimer_nanosleep");
     if (sleep_cut_short(rc) == -EINTR) {
         /* An absolute sleep restarts with its own arguments. */
         current_proc->restart_kind = RESTART_NOHAND;
@@ -4023,16 +4050,19 @@ void syscall_loop_drain(void)
  * (`clock_get`); gettimeofday reads the time zone without a lock, as
  * Linux's does. A reading that falls back from the vDSO to the HPET is an
  * exit to the hypervisor of some microseconds, which no other processor's
- * call then waits for. The i386 forms with their own timespec and timeval
+ * call then waits for. nanosleep and clock_nanosleep sleep on those clocks,
+ * and the thread's wait is under the run queues' lock and the signal
+ * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
+ * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
+ * waiting for the big lock; a sleep on a CPU clock takes it
+ * (`clock_nanosleep_cpu`). The i386 forms with their own timespec and timeval
  * are marked as their table is filled (`ia32_syscall_init`).
  */
 static void syscall_clock_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_clock_gettime,
-        sys_clock_gettime64,
-        sys_gettimeofday,
-        sys_time,
+        sys_clock_gettime, sys_clock_gettime64, sys_gettimeofday,
+        sys_time,          sys_nanosleep,       sys_clock_nanosleep,
     };
     uint32_t i;
 
