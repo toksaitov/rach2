@@ -1158,25 +1158,109 @@ static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
     return phys;
 }
 
-/* Linux's mmap read-around: the pages a fault that reads the file reads,
- * its own among them, from half of them before it, the default readahead
- * window of 128 KiB (VM_READAHEAD_PAGES, include/linux/pagemap.h:1375),
- * while the file's misses stay at most MMAP_LOTSAMISS
- * (do_sync_mmap_readahead, mm/filemap.c:3092, 3187-3203). */
+/* Linux's mmap read-around: the pages a fault that finds its page absent
+ * reads, its own among them, from half of them before it, the default
+ * readahead window of 128 KiB (VM_READAHEAD_PAGES,
+ * include/linux/pagemap.h:1375), while the file's misses stay at most
+ * MMAP_LOTSAMISS (do_sync_mmap_readahead, mm/filemap.c:3092, 3187-3203). */
 #define DISK_AROUND      32u
 #define DISK_LOTS_MISSED 100u
 #define DISK_MISSES_MOST (DISK_LOTS_MISSED * 10u)
 
-/** Read page `pgoff` of the disk file of `m` into the frame `phys`,
- * clearing what lies past the file's end: the bytes read, or a negative
- * errno. */
+/** Count a fault that got its page in the misses of the disk file of `m`:
+ * one more when it read the page, as do_sync_mmap_readahead counts
+ * mmap_miss, and one less when it found it in memory, as
+ * do_async_mmap_readahead does (mm/filemap.c). Under the file's lock. */
+static void disk_count(struct filemap *m, int read)
+{
+    if (read && m->ds->misses < DISK_MISSES_MOST) {
+        m->ds->misses++;
+    } else if (!read && m->ds->misses != 0) {
+        m->ds->misses--;
+    }
+}
+
+/**
+ * Find page `pgoff` of the disk file of `m`, open as `file`, in memory: the
+ * resident page, or, while no shared mapping through a writable descriptor
+ * has mapped the file (`stores`), the frame the file page cache has of it,
+ * which joins the resident pages, as Linux maps the page cache's folio
+ * (`filemap_fault`, mm/filemap.c:3326-3370). A page still being read is not
+ * found. The caller holds the file's lock. 0 with a mapping's reference in
+ * `*phys`; -EAGAIN for a page not in memory; -ENXIO for one past the file's
+ * end; -EIO when the file cannot be asked its size; or -ENOMEM.
+ */
+static int disk_page_find(struct filemap *m, const struct vfs_ref *file, uint32_t pgoff,
+                          uintptr_t *phys)
+{
+    struct vfs_stat st;
+
+    if (vfs_getattr(file->mnt, file->node, &st) != 0) {
+        return -EIO;
+    }
+    m->sh->size = st.size;
+    if ((uint64_t)pgoff * PAGE_SIZE >= st.size) {
+        return -ENXIO;
+    }
+    *phys = shmem_resident(m->sh, pgoff);
+    if (*phys) {
+        frame_ref(*phys);
+        return 0;
+    }
+    if (m->ds->stores || filecache_lend(&m->entry, pgoff, 1, phys) == 0) {
+        return -EAGAIN;
+    }
+    *phys = disk_adopt(m, pgoff, *phys);
+    return *phys ? 0 : -ENOMEM;
+}
+
+/* The pages a fault has the file page cache read (`filecache_fault`). */
+struct disk_window {
+    uint32_t start;
+    uint32_t count;
+    uint32_t have; /* bit i: page `start + i` is resident, and needs no read */
+};
+
+/**
+ * Set `*w` to the pages of the disk file of `m` to read for a fault that
+ * found page `pgoff` absent: the read-around window, cut at the file's end,
+ * or the page alone once the file has missed often. 0, with nothing set,
+ * for a file whose pages do not come from the cache's frames: one a shared
+ * mapping through a writable descriptor has mapped (`stores`), and one the
+ * cache does not keep. The caller holds the file's lock, under which
+ * `disk_page_find` has just read the file's size.
+ */
+static int disk_window(const struct filemap *m, uint32_t pgoff, struct disk_window *w)
+{
+    uint64_t pages = (m->sh->size + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint32_t i;
+
+    if (m->ds->stores || !filecache_keeps(&m->entry)) {
+        return 0;
+    }
+    w->start = pgoff;
+    w->count = 1;
+    w->have = 0;
+    if (m->ds->misses < DISK_LOTS_MISSED) {
+        w->start = pgoff > DISK_AROUND / 2u ? pgoff - DISK_AROUND / 2u : 0;
+        w->count = pages - w->start < DISK_AROUND ? (uint32_t)(pages - w->start) : DISK_AROUND;
+    }
+    for (i = 0; i < w->count; i++) {
+        w->have |= shmem_resident(m->sh, w->start + i) ? 1u << i : 0;
+    }
+    return 1;
+}
+
+/** Read page `pgoff` of the disk file of `m` into the frame `phys` through
+ * a mapping of it, the bytes past the file's end cleared; the count read,
+ * or a negative errno. */
 static int32_t disk_read_page(struct filemap *m, uint32_t pgoff, uintptr_t phys)
 {
     uint8_t *page = kmap_temp(phys);
     int32_t got;
 
     if (!page) {
-        return -EIO;
+        return -ENOMEM;
     }
     got = filemap_read(m, page, pgoff);
     if (got >= 0 && got < (int32_t)PAGE_SIZE) {
@@ -1187,329 +1271,110 @@ static int32_t disk_read_page(struct filemap *m, uint32_t pgoff, uintptr_t phys)
 }
 
 /**
- * Read pages `first` to `first + count - 1` of the disk file of `m` into
- * the frames `frames`, each filled whole: in one call of the type's
- * `read_frames`, which fills them straight from the device, or a page at
- * a time (`disk_read_page`) for a type without it. The pages filled, from
- * the first, or a negative errno.
+ * Bring page `pgoff` of the disk file of `m`, open as `file`, which
+ * `disk_page_find` did not find, into the file's pages in the call, under
+ * the file's lock, which the caller holds: from the file into a frame of its
+ * own, which the file page cache then keeps too; or, for a file a shared
+ * mapping through a writable descriptor has mapped (`stores`), into a frame
+ * that is not the cache's, since such a mapping stores into it before the
+ * file, from the copy the cache has or from the file, of which the cache
+ * then keeps a copy. The way of such a file, of a fault that may not wait
+ * for the cache's own read, and of a page that read did not bring, whose
+ * error this read gives, as Linux's `filemap_fault` reads a folio not up to
+ * date once more by itself (mm/filemap.c). 0 or 1, a page read from the file,
+ * with a mapping's reference in `*phys`, or a negative errno.
  */
-static int32_t disk_read_pages(struct filemap *m, uint32_t first, uint32_t count,
-                               const uintptr_t *frames)
+static int disk_page_read(struct filemap *m, const struct vfs_ref *file, uint32_t pgoff,
+                          uintptr_t *phys)
 {
-    int32_t got =
-        vfs_read_frames(m->entry.ofd->vmnt, m->entry.ofd->fhandle, first, count, frames, NULL);
-    uint32_t i;
-
-    if (got != -ENOSYS) {
-        return got;
-    }
-    for (i = 0; i < count; i++) {
-        got = disk_read_page(m, first + i, frames[i]);
-        if (got <= 0) {
-            break;
-        }
-        if (got < (int32_t)PAGE_SIZE) {
-            i++;
-            break;
-        }
-    }
-    return i > 0 ? (int32_t)i : got;
-}
-
-/* A read-around's runs in flight (`around_read`), on the faulting thread's
- * stack: the window's pages read well and the pages started whose end has
- * not come, under `around_lock`, and what the thread waits on. */
-struct around_flight {
-    uint32_t filled;   /* bit i: page i of the window read */
-    uint32_t pending;  /* pages started and not ended, and one for the starter */
-    volatile int done; /* set once `pending` reaches 0 (`wq_complete`) */
-    wait_queue_t wq;
-};
-
-static struct spinlock around_lock = SPINLOCK_INIT_NAMED("filemap_around");
-
-/**
- * The end of `count` pages of a read-around from its page `index`, as
- * `block_frames_fn` calls it, from the device's completion or in the
- * starter's call: the pages are marked read when `status` is 0, and the
- * last end wakes the starter. Any context.
- */
-static void around_end(void *arg, uint32_t index, const uintptr_t *frames, uint32_t count,
-                       int status)
-{
-    struct around_flight *a = arg;
-    uint32_t left, flags = spin_lock_irqsave(&around_lock);
-
-    (void)frames;
-    if (status == 0) {
-        a->filled |= (count >= 32u ? 0xFFFFFFFFu : (1u << count) - 1u) << index;
-    }
-    a->pending -= count;
-    left = a->pending;
-    spin_unlock_irqrestore(&around_lock, flags);
-    if (left == 0) {
-        wq_complete(&a->wq, &a->done);
-    }
-}
-
-/** Take `count` pages from the read-around `a` that will see no end, the
- * starter's hold among them; 1 when none is left. */
-static int around_put(struct around_flight *a, uint32_t count)
-{
-    uint32_t left, flags = spin_lock_irqsave(&around_lock);
-
-    a->pending -= count;
-    left = a->pending;
-    spin_unlock_irqrestore(&around_lock, flags);
-    return left == 0;
-}
-
-/** Whether every page a read-around started has ended; its wait's
- * condition. */
-static int around_ended(void *arg)
-{
-    return ((const struct around_flight *)arg)->done;
-}
-
-/**
- * Read the pages of the `n` from page `start` of the disk file of `m` that
- * `wanted` names, a bit for each, into the frames `around`, and return a
- * bit for each page read. Every run of such pages is started before any is
- * waited for (`vfs_read_frames` with a completion), as Linux's readahead
- * submits the window's bios together and only then waits on the faulting
- * folio (`read_pages`, mm/readahead.c; `filemap_fault`, mm/filemap.c): on
- * a disk that runs one command at a time a read waits for the command
- * before it, the swap writer's write of up to 128 KiB, and runs started one
- * by one waited for one each, where runs started together follow each
- * other. A type without `read_frames` reads each run in the call
- * (`disk_read_pages`). Sleeps until every started page has ended, so that
- * nothing calls `around_end` once this returns; the sleep is a wait for the
- * disk, to pressure stall information and in `disk_waits`, as a
- * request's own wait is (`req_wait`).
- */
-static uint32_t around_read(struct filemap *m, uint32_t start, uint32_t n, uint32_t wanted,
-                            const uintptr_t *around)
-{
-    struct around_flight a;
-    struct block_frames_done done;
-    uint32_t i, run, filled = 0, flags;
+    uint32_t epoch = filecache_epoch(file->mnt, file->node);
+    int share = !m->ds->stores, stall;
+    unsigned long pflags;
     int32_t got;
-    int io;
 
-    a.filled = 0;
-    a.pending = 1;
-    a.done = 0;
-    wait_queue_init(&a.wq);
-    done.fn = around_end;
-    done.arg = &a;
-    for (i = 0; i < n; i += run) {
-        if (!(wanted & (1u << i))) {
-            run = 1;
-            continue;
-        }
-        for (run = 1; i + run < n && (wanted & (1u << (i + run))); run++) {
-        }
-        flags = spin_lock_irqsave(&around_lock);
-        a.pending += run;
-        spin_unlock_irqrestore(&around_lock, flags);
-        done.index = i;
-        got = vfs_read_frames(m->entry.ofd->vmnt, m->entry.ofd->fhandle, start + i, run, around + i,
-                              &done);
-        if (got == -ENOSYS) {
-            got = disk_read_pages(m, start + i, run, around + i);
-            if (got > 0) {
-                filled |= (got >= 32 ? 0xFFFFFFFFu : (1u << got) - 1u) << i;
-            }
-            got = 0;
-        }
-        if (got < (int32_t)run) {
-            (void)around_put(&a, run - (got > 0 ? (uint32_t)got : 0u));
-        }
+    *phys = alloc_user_frame();
+    if (!*phys) {
+        return -ENOMEM;
     }
-    if (!around_put(&a, 1)) {
-        io = psi_io_enter();
-        (void)wq_wait_event_nointr(&a.wq, around_ended, &a);
-        psi_io_leave(io);
-        current_proc->disk_waits++;
+    if (!share && filecache_read(&m->entry, pgoff, *phys)) {
+        *phys = disk_adopt(m, pgoff, *phys);
+        return *phys ? 0 : -ENOMEM;
     }
-    flags = spin_lock_irqsave(&around_lock);
-    filled |= a.filled;
-    spin_unlock_irqrestore(&around_lock, flags);
-    return filled;
-}
-
-/**
- * Read page `pgoff` of the disk file of `m`, which neither its pages in
- * memory nor the file page cache has, into the frame `phys`, and with it the
- * pages of the read-around window that neither has, as Linux reads the
- * window in one request (do_sync_mmap_readahead, mm/filemap.c:3197-3203):
- * every run of such pages started together (`around_read`), into frames
- * the device fills itself, and the bytes of the file's last page past its
- * end cleared, which such a read leaves as the disk has them. The other
- * pages join the file page cache alone, its frames shared as
- * `filecache_keep` allows, for the fault around this one and the next
- * faults to take, and what the cache declines is let go. Only a file whose
- * frames may be the cache's (`stores` clear), and one the cache keeps
- * (`filecache_keeps`), reads around. The caller holds the file's lock and
- * may sleep; `size` is the file's size and `epoch` the cache's count taken
- * before the read.
- *
- * When the window's read leaves `pgoff` unfilled, the page is read again
- * into a new frame, which replaces `*phys`, and the caller's reference on
- * the old one is let go: a read the block layer gave up on may still be
- * the device's to fill (`block_read_frames`), and its request keeps a
- * reference on the frame until the device answers or is reset, as Linux
- * leaves a folio locked and not up to date until its bio ends (fs/mpage.c,
- * `filemap_read_folio` in mm/filemap.c). Returns the bytes of `pgoff` read,
- * with `*phys` the caller's still on an error, or a negative errno.
- */
-static int32_t disk_read_around(struct filemap *m, uint32_t pgoff, uint64_t size, uintptr_t *phys,
-                                uint32_t epoch)
-{
-    uintptr_t around[DISK_AROUND];
-    uint32_t start = pgoff > DISK_AROUND / 2u ? pgoff - DISK_AROUND / 2u : 0;
-    uint64_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint32_t n = pages - start < DISK_AROUND ? (uint32_t)(pages - start) : DISK_AROUND;
-    uint32_t i, own = pgoff - start, wanted = 0, filled;
-    uintptr_t fresh;
-    int32_t got = -EIO;
-
-    for (i = 0; i < n; i++) {
-        around[i] = i == own ? *phys : shmem_resident(m->sh, start + i);
-        wanted |= around[i] ? 0 : 1u << i;
+    stall = filecache_refault(&m->entry, pgoff);
+    if (stall) {
+        psi_memstall_enter(&pflags);
     }
-    (void)filecache_lend(&m->entry, start, n, around);
-    wanted |= 1u << own;
-    for (i = 0; i < n; i++) {
-        if (i == own || !(wanted & (1u << i))) {
-            continue;
-        }
-        if (around[i]) {
-            free_frame(around[i]); /* the reference the cache lent it with */
-            wanted &= ~(1u << i);
-        } else if ((around[i] = alloc_user_frame()) == 0) {
-            wanted &= ~(1u << i);
-        }
+    got = disk_read_page(m, pgoff, *phys);
+    if (stall) {
+        psi_memstall_leave(&pflags);
     }
-    filled = around_read(m, start, n, wanted, around);
-    if (start + n == pages && (size & (PAGE_SIZE - 1u)) && (filled & (1u << (n - 1u)))) {
-        uint8_t *page = kmap_temp(around[n - 1u]);
-
-        if (page) {
-            k_memset(page + (uint32_t)(size & (PAGE_SIZE - 1u)), 0,
-                     PAGE_SIZE - (uint32_t)(size & (PAGE_SIZE - 1u)));
-            kunmap_temp(page);
-        } else {
-            filled &= ~(1u << (n - 1u));
-        }
-    }
-    for (i = 0; i < n; i++) {
-        if (i == own || !(wanted & (1u << i))) {
-            continue;
-        }
-        if (filled & (1u << i)) {
-            filecache_keep(&m->entry, start + i, around[i], epoch);
-        }
-        free_frame(around[i]);
-    }
-    if (!(filled & (1u << own))) {
-        if ((fresh = alloc_user_frame()) == 0) {
-            return -ENOMEM;
-        }
-        got = disk_read_page(m, pgoff, fresh);
-        if (got < 0) {
-            free_frame(fresh);
-            return got;
-        }
+    if (got < 0) {
         free_frame(*phys);
-        *phys = fresh;
+        *phys = 0;
         return got;
     }
-    return size - (uint64_t)pgoff * PAGE_SIZE < PAGE_SIZE
-               ? (int32_t)(size - (uint64_t)pgoff * PAGE_SIZE)
-               : (int32_t)PAGE_SIZE;
+    if (got > 0 && share) {
+        filecache_keep(&m->entry, pgoff, *phys, epoch);
+    } else if (got > 0) {
+        filecache_store(&m->entry, pgoff, *phys, epoch);
+    }
+    *phys = disk_adopt(m, pgoff, *phys);
+    return *phys ? 1 : -ENOMEM;
 }
 
 /**
- * Read or borrow disk page `pgoff` under its file's lock, which excludes a
- * write or truncation until the page joins the file's resident pages. A
- * caller without the big lock, a fault of a file whose reads run without it
- * (`unlocked`), finds a resident page and adds one it read under the file's
- * lock alone, and takes the big lock only when the page's leaf of the table
- * must be made (`disk_adopt`). A page not resident comes from the file page
- * cache when it has the page, and a page read from the file is kept there,
- * so the pages outlive the file's last mapping, as Linux's page cache
+ * Give disk page `pgoff` of the file of `m` for a mapping. The page is looked
+ * for and joins the file's resident pages under the file's lock, which
+ * excludes a write and a truncation. A caller without the big lock, a fault
+ * of a file whose reads run without it (`unlocked`), finds a page and adds
+ * one under the file's lock alone, and takes the big lock only when the
+ * page's leaf of the table must be made (`disk_adopt`).
+ *
+ * A page not in memory is read into the file page cache, with the window
+ * around it (`disk_window`), and waited for with the file's lock let go
+ * (`filecache_fault`), so that the other faults of the file go on meanwhile,
+ * those that find their pages and those that read others, as Linux's
+ * `filemap_fault` waits with the folio's lock alone and never the inode's
+ * (mm/filemap.c). The page is then looked for again, since a truncation, a
+ * write or a reclaim may have come between, and one that is still missing
+ * is read under the lock (`disk_page_read`), as it is for a fault that may
+ * not sleep and for one whose thread holds a file's lock already, which
+ * whoever started the page's read may be waiting for. The pages so read
+ * outlive the file's last mapping in the cache, as Linux's page cache
  * outlives the mappings of its folios: a program started again or a library
- * mapped again does not come from the disk again. While no shared mapping
- * through a writable descriptor has mapped the file (`stores`), the page in
- * memory is the cache's frame itself, as Linux maps the page cache's folio
- * (`filemap_fault`, mm/filemap.c:3326-3370); after, it is a copy, since
- * such a mapping stores into it before the file. Returns 0 with a resident
- * mapping reference in `phys`, 1 after reading the file, or a negative errno.
+ * mapped again does not come from the disk again. Returns 0 with a mapping's
+ * reference in `*phys`, 1 the same when the fault found the page neither
+ * resident nor in the cache, a major one, or a negative errno.
  */
 static int filemap_disk_page(struct filemap *m, uint32_t pgoff, uintptr_t *phys)
 {
+    int waits = kirq_enabled() && proc_in_syscall() && current_proc->file_locks == 0;
+    int rc, tries, read = 0;
+    struct disk_window w;
     struct vfs_ref file;
-    struct vfs_stat st;
-    uint32_t epoch = 0;
-    int32_t got = PAGE_SIZE;
-    int rc = 0, cached, share, stall;
-    unsigned long pflags;
 
     file.mnt = m->entry.ofd->vmnt;
     file.node = m->entry.ofd->vnode;
     vfs_node_lock(&file);
-    if (vfs_getattr(file.mnt, file.node, &st) != 0) {
+    rc = disk_page_find(m, &file, pgoff, phys);
+    /* A second try is for a page whose read another fault started and lost. */
+    for (tries = 0; rc == -EAGAIN && waits && !read && tries < 2; tries++) {
+        if (!disk_window(m, pgoff, &w)) {
+            break;
+        }
         vfs_node_unlock(&file);
-        return -EIO;
+        read = filecache_fault(&m->entry, pgoff, w.start, w.count, w.have);
+        vfs_node_lock(&file);
+        rc = disk_page_find(m, &file, pgoff, phys);
     }
-    m->sh->size = st.size;
-    share = !m->ds->stores;
-    if ((uint64_t)pgoff * PAGE_SIZE >= st.size) {
-        rc = -ENXIO;
-    } else if ((*phys = shmem_resident(m->sh, pgoff)) != 0) {
-        frame_ref(*phys);
-    } else if (!(cached = share && filecache_lend(&m->entry, pgoff, 1, phys) != 0) &&
-               (*phys = alloc_user_frame()) == 0) {
-        rc = -ENOMEM;
-    } else {
-        if (!cached) {
-            epoch = filecache_epoch(file.mnt, file.node);
-            cached = !share && filecache_read(&m->entry, pgoff, *phys);
-        }
-        if (!cached) {
-            if (m->ds->misses < DISK_MISSES_MOST) {
-                m->ds->misses++;
-            }
-            stall = filecache_refault(&m->entry, pgoff);
-            if (stall) {
-                psi_memstall_enter(&pflags);
-            }
-            got = share && m->ds->misses <= DISK_LOTS_MISSED && filecache_keeps(&m->entry)
-                      ? disk_read_around(m, pgoff, st.size, phys, epoch)
-                      : disk_read_page(m, pgoff, *phys);
-            if (stall) {
-                psi_memstall_leave(&pflags);
-            }
-        }
-        if (got < 0) {
-            free_frame(*phys);
-            *phys = 0;
-            rc = got;
-        } else {
-            if (!cached && got > 0) {
-                if (share) {
-                    filecache_keep(&m->entry, pgoff, *phys, epoch);
-                } else {
-                    filecache_store(&m->entry, pgoff, *phys, epoch);
-                }
-            }
-            *phys = disk_adopt(m, pgoff, *phys);
-            rc = !*phys ? -ENOMEM : cached ? 0 : 1;
-        }
+    if (rc == -EAGAIN) {
+        rc = disk_page_read(m, &file, pgoff, phys);
     }
-    if (rc == 0 && m->ds->misses != 0) {
-        m->ds->misses--; /* a hit, as do_async_mmap_readahead counts one */
+    rc = rc == 0 ? read : rc;
+    /* A page another fault's read brought is no hit, as a locked folio is
+     * none to do_async_mmap_readahead. */
+    if (rc > 0 || (rc == 0 && tries == 0)) {
+        disk_count(m, rc);
     }
     vfs_node_unlock(&file);
     return rc;

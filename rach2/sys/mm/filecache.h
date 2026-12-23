@@ -38,6 +38,26 @@ int filecache_read_node(struct vfs_mount *mnt, void *node, uint32_t pgoff, void 
  */
 uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys);
 
+/**
+ * Have page `pgoff` of the file `e` is open on read for a fault of a mapping
+ * of the file, and wait for it. When the cache lacks the page, the reads of
+ * the pages `start` to `start + count - 1`, at most 32 and `pgoff` among
+ * them, that it lacks and that `have`, a bit for each from `start` on, does
+ * not say the caller has, are started, each into a page put in the cache
+ * locked until its read ends, as `filecache_file_read` starts a window's.
+ * The caller then sleeps until the read of `pgoff` alone, this call's or
+ * another reader's, has ended, as Linux's `filemap_fault` starts
+ * `do_sync_mmap_readahead` and waits on the lock of its own folio
+ * (mm/filemap.c). Returns 1 when the cache lacked the page, and 0 when it
+ * had it or does not keep the file. The page may be missing after either,
+ * when its read failed, when it was dropped meanwhile or when no frame was
+ * to be had. The caller holds the description, may sleep, and holds no
+ * file's lock: whoever started the read of a locked page may yet wait for
+ * the file's to find the page's blocks.
+ */
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
+                    uint32_t have);
+
 /** Whether the cache keeps the frame `phys` as page `pgoff` of the file
  * `ino` of the base mount `mnt`, and so has a reference to it, whether or
  * not the file has changed since the page was read. A frame that a mapping

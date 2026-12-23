@@ -1387,6 +1387,18 @@ int filecache_keeps(const struct fd_entry *e)
     return 0;
 }
 
+/** Not reached, since no file's pages are kept. */
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
+                    uint32_t have)
+{
+    (void)e;
+    (void)pgoff;
+    (void)start;
+    (void)count;
+    (void)have;
+    return 0;
+}
+
 /** The cache keeps no type's files. */
 int filecache_keeps_type(const struct vfs_mount *mnt)
 {
@@ -2686,13 +2698,6 @@ void wq_wake_all(wait_queue_t *wq)
     if (parked_on && wq == parked_on) {
         parked_wakes++;
     }
-}
-
-/** Mark the wait `done` ended and wake `wq`, as `wq_wake_all` counts it. */
-void wq_complete(wait_queue_t *wq, volatile int *done)
-{
-    *done = 1;
-    wq_wake_all(wq);
 }
 
 /**
