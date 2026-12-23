@@ -106,6 +106,7 @@ int init_network(void)
 {
     int i;
 
+    ip_loop_init();
     tcp_init();
     socket_init();
     nd6_init();
@@ -403,9 +404,7 @@ static void net_timer_run(struct hrtimer *timer, uint32_t flags, uint64_t start)
 
     bkl_timer_work(t);
     net_unlock(flags);
-    if (ip_loop_pending()) {
-        ip_loop_drain();
-    }
+    (void)ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     (void)bkl_tick_charge(t->row, start);
 }
 
