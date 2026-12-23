@@ -200,6 +200,20 @@ f35a12855 on the twin of the third installation's system, each check once:
 * The kernel's log had no kind of warning that the third installation's boot had not, and no unit had failed.
 * At rest the timer looks at USB 10 times a second, where a89b4f5356 does so 1,900 times. Over 10 s of the camera's stream the count of fallbacks in `/proc/interrupts` grew by 921, and by 8,701 on a89b4f5356: on both about every second look of the timer finds an event with no interrupt pending. The interrupts came at 2,700 to 2,900 a second on both, and both streams were whole. Why a look finds events so often is not known.
 
+### The first starts on the tenth system
+
+On the LENOVO on 2026-12-24, one restart, then Firefox, Chromium and VS Code once each with `run.sh cold-stacks`, on the tenth system's 06c9c320f with the sampler. Linux's are the first starts of 2026-12-23, also one each. Its processor time has its interrupts added, which our tick books to the program.
+
+| | Seconds after the restart | Window drawn, s | Linux | Processor time, s | Linux | Waits for the big lock, s | Text of the mount list, s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Firefox | 17 | 3.20 | 2.97 | 4.96 | 4.76 | 0.44 | 0.18 |
+| Chromium | 26 | 3.02 | 2.91 | 4.64 | 4.34 | 0.49 | 0.17 |
+| VS Code | 35 | 4.47 | 4.62 | 8.27 | 8.67 | 0.03 | 0 |
+
+* The last two columns are sums over the four processors, whatever ran there. Minutes after a restart the same programs have 0.03 to 0.05 s and under 0.01 s, on an earlier kernel. So they belong to the first half minute, in which the system's services still start. The samples do not name the process that reads the list.
+* The text of `/proc/PID/mountinfo` walked the table of mounts, which has those of every namespace, once for each line, under the big lock. `later/mounts-in-order` 6bd7deec4 walks it once and sorts. In a guest with 61 mounts listed and 30 more namespaces a read takes 46 us in place of 576, and 531 in place of 1,063 in a namespace that receives mounts from another, where the search for the sending group is the rest (`vfs_mount_sender`). Six tables of 349 lines are the same to the byte on both kernels.
+* Not measured: first starts with that repair on the LENOVO.
+
 ### What the measurement costs
 
 On the same system, by turns with neither the samples of `waits.c` nor the profile and with both, two starts each way after an uncounted one, seconds to the drawn window:
