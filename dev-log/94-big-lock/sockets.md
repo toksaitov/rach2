@@ -1,12 +1,15 @@
 # Sockets, TCP and packets: whose lock covers what
 
-The network left the big lock and was then split, so that packets of several processors run beside each other: four threads that each talk on a connection of their own over `lo` get three times what one gets, where before they got less than one. Each design was written before its code, on 23 and 24 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The work has three parts, and so has this page; each says what held when it was written, and a later one what changed since.
+The network left the big lock and was then split, so that packets of several processors run beside each other: four threads that each talk on a connection of their own over `lo` get three times what one gets, where before they got less than one. Each design was written before its code, on 23 and 24 December 2026, read beside Linux 6.18.67 and corrected where the code came out otherwise. The work has four parts, and so has this page; each says what held when it was written, and a later one what changed since.
 
 | Part of the page | Tasks of [plan.md](plan.md) | Branch | Commits | State |
 |---|---|---|---|---|
 | Sockets and TCP, down to "The races" | 94-7.1, 94-7.2 | `later/sockets`, over `later/timers` | aa503fbbd to 8d45f6d66 | in the ninth system |
 | "Packets without the big lock" and what follows it | 94-7.3, the calls of 94-7.5, the wired cards and the timers of 94-7.8 | `later/net-paths`, over 8d45f6d66 joined with the seventh system | a51d59431 to 8c1716855 | in the ninth system |
-| "Packets beside each other" | the reading of 94-7.4 and 94-7.5, and 94-7.7 | `later/net-split`, over the ninth system, f8c7f7197 | 8d5a2de71 to 6eb875237 | joined with nothing, not run on the LENOVO |
+| "Packets beside each other" | the reading of 94-7.4 and 94-7.5, and 94-7.7 | `later/net-split`, over the ninth system, f8c7f7197 | 8d5a2de71 to 6eb875237 | in `later/twelfth` |
+| "The cards' threads, a socket's life and netlink" | the wireless card and vhost-net of 94-7.8, and what 94-7.5 and 94-7.6 left | `later/net-cards`, over `later/net-paths` | 5734bfd51 to 56f19c3de | in `later/twelfth` |
+| the same, from "The making and the close of a socket" | the same | `later/net-join`, both branches over the eleventh system, 216144a3e | c139ce359 to 0f47e4500 | in `later/twelfth` |
+| the same | the same | `later/net-join` | 3a7084bbd to 02a9a9cb4 | joined with nothing, not run on the LENOVO |
 
 In the first part a line of ours is of f8966c15d, in `rach2/sys/network/` unless it says otherwise. It decides three things:
 
@@ -349,17 +352,86 @@ Four threads get three times what one gets, and in the three rounds 2.5 to 3.0 t
 * **The host tests compile.** Of the 389 that are built for the machine they run on, 16 fail on the Mac, and the same 16 on f8c7f7197, for want of Linux's headers or an unpacked project; `vhost_net` and `virtio_console` are among them. Two have new rows and were run, and pass: `packet_hosttest`, a thread that changes its processor between two sends, and `conntrack_hosttest`, two packets that meet in the table and the choice of a port. No other was run.
 * **The packet fuzzer links again.** It had not since the stack's timers left the tick, for want of their model. It was not run.
 * **Not known:** its times and its answers on the LENOVO, and a card's traffic beside the loopback's on real hardware.
-* **Joins, tried on 24 December and not made.** The eleventh system, 6a93defa4, meets it with one conflict, in `rach2/sys/proc/Readme.md`. `later/net-cards`, 2b6259c86, meets it in two Readmes, in comments of `wireless/data.c`, `wireless/data.h` and `wireless/wiphy.c`, and in the host tests' `bkltimer_host.c` and `wlan_dev_hosttest.c`. In `bkltimer_host.c` a timer's work runs by `t->run()` for all three kinds, `bkl_timer_event`, `net_timer_event` and `net_timer_event_beside`, and the drain follows the last two. In `wlan_dev_hosttest.c` `ip_rx_ifindex` and `ip_rx_to_host` stay out, since both are now names for a processor's own record.
+* **Joined since,** with `later/net-cards` over the eleventh system, as `later/net-join`. In the host tests' `bkltimer_host.c` a timer's work runs by `t->run()` for all three kinds, `bkl_timer_event`, `net_timer_event` and `net_timer_event_beside`, and the drain follows the last two. In `wlan_dev_hosttest.c` `ip_rx_ifindex` and `ip_rx_to_host` stay out, since both are now names for a processor's own record.
 * **Code of another branch keeps its meaning,** since a `net_lock` bracket still has the stack to itself. What it must not do is take one inside `net_enter`, where the checker's kernel stops.
+
+## The cards' threads, a socket's life and netlink
+
+What still took the big lock after the packets had left it: the thread of the wireless card and that of vhost-net, the making and the close of a socket, three of its options, and netlink. The code is on `later/net-cards` and `later/net-join`.
+
+### The wireless card
+
+Two locks take the big lock's place, one for each half of the work.
+
+* **The card's own, a spinlock.** It covers what a message's handler and a look share with the worker: the interrupts' enable, the rings and queues, the BlockAck sessions, the key cache and the counts. The table of what it covers is in the driver's Readme, beside ath9k's three. Two of those are one here, since a service of the rings needs both for all its work. The third, for the power state, has nothing to guard: only the worker wakes the chip or puts it to sleep, and only while its interrupts are off.
+* **The stations', a mutex,** as cfg80211's `wiphy->mtx`. The worker holds it for each piece of work, and so does each request of nl80211, an interface's way up and down, a radio that comes or goes, and the suspend to idle. A holder may sleep, so it is taken before the big lock and never inside a bracket. A frame that arrives or leaves takes neither, only the queues' spinlocks and a bracket.
+
+A frame sent as the station disconnects stayed in the queue for the next access point. It is kept out now.
+
+### vhost-net
+
+The device has three locks where it relied on one.
+
+| Lock | Held | Linux's |
+|---|---|---|
+| `mutex` | across a request that changes the device, and across its last close | `dev->mutex` |
+| `turn` | by the thread while it works on the device | the ring's `vq->mutex` |
+| `lock`, a spinlock | for one frame's way through a ring | none: the ring's mutex covers it |
+
+A request that takes the tap or the memory away changes the device under the spinlock, waits for the turn under way to end, and only then lets the thing go. A chain of more than 1024 descriptors is refused, as on Linux, since it is walked with interrupts off. Two faults around a tap whose network namespace ends were found by the readers and repaired after, in ee57b12e2 and b3afc4b7a, which `later/twelfth` has.
+
+### The making and the close of a socket
+
+A socket's last close waited for one thing: that no other processor was about to take a reference to it. A `fork`, a `dup` and a look from `/proc` find the socket in a table of descriptors, and since `later/file-ops` they take the reference under the lock of that table, or as holders of one. So the count cannot rise from nothing, and the last close needs nobody else.
+
+The making of a socket took the lock for the control group of its process. It takes the group with a reference under `css_set_lock` now, so that the group's end waits.
+
+SO_MARK and SO_PRIORITY ask for a right in the user namespace that owns the socket's network namespace, and SO_BINDTODEVICE reads a card's name. Each does it in a bracket, in which neither ends. `FIONBIO` left the lock with the descriptors, on `later/file-ops`.
+
+### Netlink
+
+A netlink socket has its lock like any other socket: its making, binding, name, options, receive, poll and close run under that and `net_lock`. A send does not take the socket, as Linux's `netlink_sendmsg` does not, so a thread that waits in a receive holds up no other's request.
+
+The requests themselves stay under the big lock, where Linux has its RTNL. One that changes the configuration must come alone. One that lists a table reads it a bracket at a time, and must find it in the next bracket as it left it. A mutex of the configuration's own would do the same and is a step for later: the ioctls and `/proc` would have to take it too.
+
+### Which runs still hold the lock
+
+Each row of `bkl/tick` counts the runs of a timer, and it counted the network's too, which take no big lock. Nothing told the two apart. Since 0f47e4500 a fifth column, `held`, counts the runs that had it. A guest that is idle for ten seconds has 14 calls of `load`, 12 of them held. It has no card that is looked at, so `netdev` and `ath9k` have no call there; their count in an idle minute is to be read on the LENOVO.
+
+### Its races, forced
+
+A socket's, each once without its protection and once with it, by `sockets/closes.py` and `sockets/netlinks.py`, with a window of 30 us, or 300 for a card, on x86-64. The first count is of the windows, the second of those in which what is used after it changed.
+
+| Between | and what ends or changes it | Without | With |
+|---|---|---|---|
+| the copy of a descriptor, and the reference to its socket | the last close | 5 of 2,048, in another run 18 | 0 of 2,048 |
+| a socket's network namespace, and the user namespace that owns it | the namespace's end | general protection fault | 0 of 2,048 |
+| a socket's card, and the card's name | the card's end | 65 of 512 | 0 of 1,024 |
+| a process's control group, and the reference a socket takes | the group's removal | 731 of 4,096, then a processor stands still | 0 of 8,192 |
+| a netlink socket's groups, and the first bind that keeps them | a join by another thread | 37 of 8,192, 40 joins lost | 0 of 8,192 |
+| a uevent received, and its sender's port | another thread's receive on the socket | 24 of 16,384, 158 empty reads and wrong senders | 0 of 16,384 |
+| two brackets of a list of the addresses | an address that comes or goes | 48 of 8,192, and 23 faults of the next row | 0 of 16,384 |
+| the choice of a slot for the namespace a request acts in, and its taking | another request | 43 of 8,192, 13 answers from the wrong namespace | 0 of 8,192 |
+
+The card's lock is proved on the driver's model, by `ath9k_smp_hosttest`: the worker on one processor and the messages or looks on the other, each stopped at register accesses in the middle of the other's work. With the lock 80 runs of 80 pass every check of the trial; without it the trial fails. The stations' mutex is proved by `sockets/wlstress.c`, radios that come and go under scans, sends and the radio switch: a kernel without the mutex panics, and with it all four kernels run 20 s and a new radio still works. vhost-net's locks have a host test, which fails for each of four kernels with one of them left out.
+
+### What was checked
+
+* **Both kernels and the lock checker's two link** at 02a9a9cb4.
+* **All parts of the load `socks.c` ran on all four** with 0 faults and no report. Its parts `w`, `j` and `N` are new, for the rows above. `z` runs first or alone: it fills the table of 2,048 tracked connections, and a part after it that opens many waits for them to end, on the older kernels too.
+* **Host tests:** at 7617cafe4 the 53 that either branch changed or that use the model of the timers, and at 02a9a9cb4 the 18 that its files touch. All pass.
+* **By reading, for the join:** some 630 functions can run inside `net_enter`. None takes `net_lock`, sleeps, waits for the big lock or copies from or to the user, and each variable they write has a lock, is a processor's own, or is a count or flag that may be a little wrong.
+* **Two faults found so and repaired.** `net_unlock` lowered its depth before it gave the locks back, so that an NMI in between whose record goes to netconsole would have given them back twice (f4e43798b, not forced). The close of a netlink socket took the stations' mutex inside a bracket (56f19c3de, reported by the lock checker).
+* **Not checked:** the sixteen races of "Packets beside each other" again on the join, times, and 3a7084bbd to 02a9a9cb4 on the LENOVO.
 
 ## What is left
 
 Under the big lock:
 
-* The close of a socket, since `fork`, `dup` and a peek at a descriptor still rely on it, and the making of an IPv4 or IPv6 socket, for its group.
-* Netlink, `sendfile` and `splice` on a stream, `FIONBIO`, and SO_MARK given with a message.
+* A netlink request, for the reason above, and the close of a netlink socket that a family of generic netlink or a registered protocol follows, or that is in a network namespace other than the first.
+* `sendfile`, and `splice` between a pipe and a socket.
+* SO_ATTACH_BPF, for the program's reference, and the kernel's own ping.
 * The changes of routes, addresses, interfaces and rules, beside `net_lock`.
-* The wireless card's thread and vhost-net's, until `later/net-cards` joins, where neither takes it.
 
 Under `net_lock`, with the stack to one processor and every other packet waiting:
 
