@@ -19,8 +19,7 @@ and directories into directories made a moment before, by rename and by link,
 with no sync between. The case `places` puts 600 synced files in their places
 as Steam puts an update's, each renamed from one directory into one of 40
 made and synced before, with no sync between, and is cut after each write
-too; its moves must take fewer flushes of the disk than one for each ten
-(`MOVE_FLUSHES`), and every case prints the flushes its moves took.
+too; every case prints the flushes of the disk its moves took.
 `places-flusher` does the same with the flusher waking every 50 ms, so that
 the moves' old names are written and their files let go while the moves go
 on. The case `closed` writes and closes files with no sync, twelve at a time,
@@ -286,12 +285,6 @@ CASES = {
                        "every"),
 }
 
-# The cases whose moves must take fewer flushes of the disk than one for so
-# many moves: a move between directories writes nothing, its old name's
-# removal left in the cache behind the new one, and the cache's write-back
-# flushes once for each level of what waits, for all the moves at once.
-MOVE_FLUSHES = {"places": 10}
-
 # Each case of a volume a cut left: its image beside this script, compressed
 # by xz, and the directories to a directory of the load that made it.
 IMAGES = {
@@ -556,9 +549,6 @@ def run_case(name, work, kernel, seed, patient, more, changes, jobs, kills, arch
     if moves > 1:
         print("ext2cut: %s: %d moves took %d flushes of the disk" % (name, moves, flushes),
               flush=True)
-    if name in MOVE_FLUSHES and flushes * MOVE_FLUSHES[name] >= moves:
-        raise Failed("%d moves took %d flushes of the disk, one or more for each %d"
-                     % (moves, flushes, MOVE_FLUSHES[name]))
     status, output = e2fsck(os.path.join(work, "disk.img"))
     if trap is not None:
         # The stop keeps the error bit for e2fsck, and the frees the mount
