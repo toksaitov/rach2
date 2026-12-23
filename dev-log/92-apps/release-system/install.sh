@@ -1,10 +1,10 @@
 #!/bin/sh
 #
-# install.sh: install the second part of the fix-up of the release 5abdd7f231 on
-# the LENOVO: the system lzng0ym9 with the kernel 0333df75656b in the place of
-# the first part's, 32cf2zjg with 698c5e7fb443. The new system's paths and the
-# kernel's file KERNEL are on the machine already. It sends step.sh there, whose
-# header has the verbs.
+# install.sh: install the third part of the fix-up of the release 5abdd7f231 on
+# the LENOVO: the system NEW with the kernel NEW_KERNEL in the place of the second
+# part's, OLD with OLD_KERNEL. The values are below, in one place. The new
+# system's paths and the kernel's file KERNEL are on the machine already. It
+# sends step.sh there, whose header has the verbs.
 #
 # Usage: install.sh before KERNEL DAY
 #        install.sh install KERNEL DAY [noncq]
@@ -52,9 +52,9 @@
 # volumes  starts recovery once, runs `e2fsck -fn` there on the data partition
 #          and partition 3, which writes nothing, starts the system again and
 #          runs check.
-# undo     back to 32cf2zjg with 698c5e7fb443 in both slots and its record. It
-#          restarts the machine when the old system does not run yet, and once
-#          more undo then ends it.
+# undo     back to OLD with OLD_KERNEL in both slots and its record. It restarts
+#          the machine when the old system does not run yet, and once more undo
+#          then ends it.
 # restart  the restart alone, for a step that ended before its own since somebody
 #          was signed in, and to leave recovery.
 # last     what the last step said, once it has ended, and which start runs now.
@@ -65,8 +65,7 @@
 # again.
 #
 # What starts next when the power goes, or when a check fails and nothing more
-# is run; "old" is 32cf2zjg with 698c5e7fb443 and "new" lzng0ym9 with
-# 0333df75656b:
+# is run; "old" is OLD with OLD_KERNEL and "new" NEW with NEW_KERNEL:
 #
 #   before    old: nothing of the boot was written.
 #   install   old, until its last write, which arms the trial. After it the
@@ -102,13 +101,17 @@
 # ssh did not reach the machine.
 
 set -eu
-OLD=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
-NEW=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
-PREVIOUS=/nix/store/jvx87vp03v8algjvdy6wwx55i4mmgjni-nixos-system-rach2-27.05pre-git
-OLD_KERNEL=698c5e7fb443f987af568cf8ba17c5dc9b52565eec49bc9e64b4ca242e276413
-NEW_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
-COMMIT=26a331fd532ee80feb89411f973f7dcd91ec6100
-NAME=fixup-5abdd7f231-2
+# What a later head of the branch changes: the digest of the kernel's file, the
+# system's path, and the head that both were built from, which goes into the
+# release's record. NEW must be another path than OLD.
+NEW_KERNEL=555d2638179c99a2350e203f654babbc0c01a45c8ebbdb2fa0626fac9073607b
+NEW=/nix/store/f50zhca900c2ifkq6kr3ifidm1v943dg-nixos-system-rach2-27.05pre-git
+COMMIT=d727dffc76be6c8ece4a2a2b0464610fe1100eb4
+# The end of the second install, where this one begins, and the system behind it.
+OLD=/nix/store/lzng0ym9cnrg0fd02p85kiflmjdxmgi8-nixos-system-rach2-27.05pre-git
+OLD_KERNEL=0333df75656bf87f0a75f9c61eb7f7e5f90987668be1c358f14fae49f6418a6b
+PREVIOUS=/nix/store/32cf2zjg85yyd3ihvlnp87a7agbb6hpg-nixos-system-rach2-27.05pre-git
+NAME=fixup-5abdd7f231-3
 DIR=/data/nixos/$NAME
 # The services that a release waits for, of `lenovo system-units` in
 # tools/flow/machines.
