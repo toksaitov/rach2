@@ -5779,10 +5779,27 @@ static void fl_unlock_node(struct vfs_mount *mnt, void *at)
     }
 }
 
+/* What the next write of what is older than a rename answers. */
+static int fl_replace_rc;
+
+/** The `replace_begin` of the model: logged, with no lock of a node held. */
+static int fl_replace_begin(struct vfs_mount *mnt)
+{
+    int i;
+
+    check(mnt == &fl_mount, "what is older than a rename is written on its mount");
+    for (i = 0; i < FL_NODES; i++) {
+        check(!fl_nodes[i].holder, "no node is locked while what is older is written");
+    }
+    fl_note("S");
+    return fl_replace_rc;
+}
+
 static const struct vfs_ops fl_ops = {.lookup = fl_lookup,
                                       .getattr = fl_getattr,
                                       .lock_node = fl_lock_node,
-                                      .unlock_node = fl_unlock_node};
+                                      .unlock_node = fl_unlock_node,
+                                      .replace_begin = fl_replace_begin};
 static const struct vfs_type fl_type = {"flocked", 0, &fl_ops, 0, 0, 0, 1};
 
 /** The rename lock of the model's mount: logged, never contended. */
@@ -6014,13 +6031,14 @@ static void fl_mount_on_d(void)
  * `file_locked`: a create the parent's; an unlink and an rmdir the parent's
  * and then the victim's, with the mounts looked for again under both; a
  * rename in one directory that directory's and then both names' nodes by
- * inode number, and once a name is a directory's the mount's rename lock
- * before them; a rename between two directories the mount's rename lock,
- * then the directory above the other first even when its number is higher,
- * or the lower number first when neither is above, then the nodes, a
- * directory before a file, as a link holds its directory and then its
- * source; and a directory moved below itself leaves its own node unlocked,
- * since its lock would come after a directory below it.
+ * inode number, which one that replaces a file gives back once to have what
+ * is older written (`replace_begin`), and once a name is a directory's the
+ * mount's rename lock before them; a rename between two directories the
+ * mount's rename lock, then the directory above the other first even when
+ * its number is higher, or the lower number first when neither is above,
+ * then the nodes, a directory before a file, as a link holds its directory
+ * and then its source; and a directory moved below itself leaves its own
+ * node unlocked, since its lock would come after a directory below it.
  */
 static void file_locked_orders(void)
 {
@@ -6042,8 +6060,17 @@ static void file_locked_orders(void)
     fl_row_begin();
     check(do_rename("/fl/a/x", "/fl/a/z", 0, 0) == 0 && fl_nodes[FL_X].parent == FL_A,
           "a rename in one directory moves the name");
-    fl_row_end("M M L10 L15 L20 M M rename U20 U15 U10 ",
-               "a rename in one directory locks it, then both nodes by number");
+    fl_row_end("M M L10 L15 L20 U20 U15 U10 S L10 L15 L20 M M rename U20 U15 U10 ",
+               "a rename in one directory locks it, then both nodes by number, and a file's over "
+               "another one writes what is older with no lock held, once");
+
+    fl_row_begin();
+    fl_replace_rc = -EIO;
+    check(do_rename("/fl/a/x", "/fl/a/z", 0, 0) == -EIO && streq(fl_nodes[FL_X].name, "x") &&
+              fl_nodes[FL_Z].nlink == 1,
+          "a rename over a file fails when what is older cannot be written, with both names left");
+    fl_replace_rc = 0;
+    fl_row_end("M M L10 L15 L20 U20 U15 U10 S ", "and holds no lock then");
 
     fl_row_begin();
     check(do_rename("/fl/a/x", "/fl/a/c/y", 0, 0) == 0 && fl_nodes[FL_X].parent == FL_C,

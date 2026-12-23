@@ -5239,6 +5239,29 @@ static int ext2_dir_removed(const void *dir)
     return *(const volatile int *)&((const struct ext2_node *)dir)->unlinked;
 }
 
+/**
+ * The `replace_begin` of `vfs_ops`: the batch drained and the device's dirty
+ * buffers written, with the disk's cache flushed behind them
+ * (`ext2_em_write_out`), as a sync does, since the name of a file renamed over
+ * another one is on the device when the rename returns (`dir_replace`), and
+ * what is older may be in memory for half a minute more. Without it a power
+ * cut left a branch of git naming a commit that the disk did not have: git
+ * syncs neither, and on Linux's ext4 a rename is committed with what came
+ * before it or after it. A strict mount has every earlier change on the
+ * medium. 0, or -errno, recorded as the batch's error.
+ */
+static int ext2_replace_begin(struct vfs_mount *mnt)
+{
+    struct ext2_mount *em = ext2_em_of(mnt);
+    int rc;
+
+    if (!ext2_writes(em) || ext2_em_strict(em)) {
+        return 0;
+    }
+    rc = ext2_writeback_drain(em);
+    return rc != 0 ? ext2_writeback_error(em, rc) : ext2_em_write_out(mnt);
+}
+
 static const struct vfs_ops ext2_ops = {
     ext2_lookup,
     0, /* lookup_rest */
@@ -5305,6 +5328,7 @@ static const struct vfs_ops ext2_ops = {
     ext2_hold_unless_gone,
     ext2_dir_removed,
     0, /* lookup_name */
+    ext2_replace_begin,
 };
 
 const struct vfs_type vfs_ext2_type = {"ext2", ext2_mount, &ext2_ops,         0, 0, 1, 1, 1,

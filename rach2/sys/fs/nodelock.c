@@ -358,6 +358,15 @@ static int rename_children(const struct rename_names *r, struct vfs_rename_hold 
     return 0;
 }
 
+/** Whether the rename that holds `h` puts one file in the place of another on
+ * a type of `base`'s that must first have what is older on the medium
+ * (`replace_begin`). A directory's rename adds its new name behind what it
+ * depends on, and two names of one file change nothing. */
+static int rename_replaces(const struct vfs_mount *base, const struct vfs_rename_hold *h)
+{
+    return base->type->ops->replace_begin && !h->dirs && h->from && h->to;
+}
+
 int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct vfs_ref *npar,
                     const char *nleaf, struct vfs_rename_hold *h)
 {
@@ -366,6 +375,7 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
     struct rename_names r;
     struct rename_seen seen;
     int alone = 0; /* the rename lock is taken for a rename in one directory too */
+    int ready = 0; /* what is older than the rename is on the medium */
     int rc;
 
     r.base = base;
@@ -404,6 +414,15 @@ int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct 
             sleep_lock_subclass(0);
         }
         if (rename_children(&r, h, &seen) == 0) {
+            if (!ready && rename_replaces(base, h)) {
+                vfs_rename_unlock(h);
+                rc = base->type->ops->replace_begin(base);
+                if (rc != 0) {
+                    return rc;
+                }
+                ready = 1;
+                continue;
+            }
             if (!h->dirs || h->renaming) {
                 return 0;
             }
