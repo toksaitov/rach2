@@ -267,15 +267,10 @@ void cgroup_register_namespace(struct cgroup *(*root_of)(const struct process *t
     (void)root_of;
 }
 
-struct cgroup *cgroup_member(const struct process *thread)
+struct cgroup *cgroup_member_get(const struct process *thread)
 {
     (void)thread;
     return NULL;
-}
-
-void cgroup_get(struct cgroup *group)
-{
-    (void)group;
 }
 
 void cgroup_put(struct cgroup *group)

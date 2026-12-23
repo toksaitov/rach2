@@ -5333,13 +5333,16 @@ void signal_sets_of(const process_t *t, uint64_t *pending, uint64_t *shared, uin
 void signal_exit_begin(void)
 {
     process_t *self = current_proc;
-    uint32_t flags = sig_irq_save();
+    uint32_t flags;
 
+    cgroup_change_begin();
+    flags = sig_irq_save();
     self->exit_begun = 1;
     if (!self->tg->exiting) {
         sig_retarget(self, self->tg->pending & ~self->sig_blocked);
     }
     sig_irq_restore(flags);
+    cgroup_change_end();
 }
 
 /**

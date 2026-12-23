@@ -261,7 +261,8 @@ static int migrate_thread(struct vfs_mount *mnt, struct cgroup_node *node, struc
 }
 
 /** Resolve the process or the thread the `len` bytes at `buf` name, and move
- * it (`migrate_thread`). */
+ * it (`migrate_thread`), while no thread of it is made or begins to end.
+ * Under `cgroup_mutex`. */
 static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf, uint32_t len)
 {
     struct process *p;
@@ -271,11 +272,13 @@ static int migrate(struct vfs_mount *mnt, struct cgroup_node *node, const char *
     if (k_strtoll(buf, len, &id) || id < 0 || id >= PID_MAX_LIMIT) {
         return -EINVAL;
     }
+    cgroup_attach_lock();
     p = migrated(node, (uint32_t)id);
     if (p) {
         rc = migrate_thread(mnt, node, p);
         proc_ref_put(p);
     }
+    cgroup_attach_unlock();
     return rc;
 }
 
@@ -423,25 +426,30 @@ static int kill_subtree(struct cgroup *group, const char *buf, uint32_t len)
     return rc;
 }
 
+/** `cgroup2_write_control` to a group in the tree, under `cgroup_mutex`. */
+static int write_locked(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf,
+                        uint32_t count)
+{
+    switch (node->file) {
+    case CG2_PROCS:
+    case CG2_THREADS:
+        return migrate(mnt, node, buf, count);
+    case CG2_SUBTREE:
+        return subtree_write(node->group, buf);
+    case CG2_KILL:
+        return kill_subtree(node->group, buf, count);
+    default:
+        return -EINVAL;
+    }
+}
+
 int32_t cgroup2_write_control(struct vfs_mount *mnt, struct cgroup_node *node, const char *buf,
                               uint32_t count)
 {
     int rc;
 
-    switch (node->file) {
-    case CG2_PROCS:
-    case CG2_THREADS:
-        rc = migrate(mnt, node, buf, count);
-        break;
-    case CG2_SUBTREE:
-        rc = subtree_write(node->group, buf);
-        break;
-    case CG2_KILL:
-        rc = kill_subtree(node->group, buf, count);
-        break;
-    default:
-        rc = -EINVAL;
-        break;
-    }
+    cgroup_lock();
+    rc = node->group->removed ? -ENODEV : write_locked(mnt, node, buf, count);
+    cgroup_unlock();
     return rc ? rc : (int32_t)count;
 }

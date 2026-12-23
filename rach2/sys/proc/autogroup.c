@@ -10,38 +10,31 @@
 #include "tgroup.h"
 #include "../fs/krffs.h"
 #include "../lib/kerrno.h"
+#include "../lib/refcount.h"
 #include "../mm/kheap.h"
 #include "../syscall.h"
 #include "../syscall_internal.h"
 #include "../timer.h"
 
 /* The last group's id, as Linux's autogroup_seq_nr. */
-static unsigned long autogroup_ids;
+static volatile unsigned int autogroup_ids;
 
 /* The groups that exist. */
-static uint32_t autogroups;
+static volatile unsigned int autogroups;
 
 /* The tick before which a caller without privilege may not change a nice
- * value again, as the `next` of Linux's proc_sched_autogroup_set_nice. */
+ * value again, as the `next` of Linux's proc_sched_autogroup_set_nice; under
+ * the signal state's lock. */
 static uint64_t autogroup_nice_next;
 
-/** Free `ag` and its task group once no thread group names it and no thread
- * is in it. NULL is the root group, which is never freed. */
-static void autogroup_free_if_gone(struct autogroup *ag)
-{
-    if (ag && ag->refs == 0 && ag->members == 0) {
-        tg_free(ag->tg);
-        autogroups--;
-        kfree(ag);
-    }
-}
-
-/** Let a thread group's reference to `ag` go. */
+/** Drop a reference to `ag`, and free it and its task group with the last.
+ * NULL is the root group, which is never freed. */
 static void autogroup_put(struct autogroup *ag)
 {
-    if (ag) {
-        ag->refs--;
-        autogroup_free_if_gone(ag);
+    if (ag && ref_put(&ag->refs)) {
+        tg_free(ag->tg);
+        (void)ref_put(&autogroups);
+        kfree(ag);
     }
 }
 
@@ -62,8 +55,8 @@ static struct autogroup *autogroup_create(void)
     }
     ag->tg->autogroup = ag;
     ag->refs = 1;
-    ag->id = ++autogroup_ids;
-    autogroups++;
+    ag->id = ref_add(&autogroup_ids, 1u) + 1u;
+    ref_get(&autogroups);
     return ag;
 }
 
@@ -74,21 +67,20 @@ static struct autogroup *autogroup_of_thread(const struct process *p)
 }
 
 /** Make `ag`, NULL for the root group, the group of the thread `p`, moving
- * its entity and its count from the old group to the new one. Returns the
- * old group, which the caller frees if it is gone. */
+ * its entity and its reference from the old group to the new one. Returns
+ * the old group, whose reference the caller drops, or NULL when there is none
+ * to drop. Under the signal state's lock. */
 static struct autogroup *autogroup_set_thread(struct process *p, struct autogroup *ag)
 {
     struct autogroup *old = autogroup_of_thread(p);
 
-    if (old != ag) {
-        if (ag) {
-            ag->members++;
-        }
-        tg_move_task(p, ag ? ag->tg : NULL);
-        if (old) {
-            old->members--;
-        }
+    if (old == ag) {
+        return NULL;
     }
+    if (ag) {
+        ref_get(&ag->refs);
+    }
+    tg_move_task(p, ag ? ag->tg : NULL);
     return old;
 }
 
@@ -107,24 +99,25 @@ static int autogroup_member(const struct process *t)
 
 void autogroup_setsid(struct process *p)
 {
-    struct autogroup *ag = autogroup_create();
+    struct autogroup *ag = autogroup_create(), *prev;
     struct tgroup *tg = p->tg;
-    struct autogroup *prev = tg->autogroup;
     process_t *t;
-    uint32_t flags;
+    uint32_t flags, irq;
 
     /* As Linux's autogroup_move_group: the threads move before the old
-     * group is let go, whose reference keeps it through the walk. A thread
-     * that has begun to end keeps its group until its autogroup_exit, which
-     * the count of members waits for. */
+     * group is let go. A thread that has begun to end keeps its group until
+     * its autogroup_exit, and its reference with it. */
     flags = tasklist_read_lock();
+    irq = signal_state_lock();
+    prev = tg->autogroup;
     tg->autogroup = ag;
     tgroup_for_each(t, tg)
     {
         if (autogroup_member(t)) {
-            (void)autogroup_set_thread(t, ag);
+            autogroup_put(autogroup_set_thread(t, ag));
         }
     }
+    signal_state_unlock(irq);
     tasklist_read_unlock(flags);
     autogroup_put(prev);
 }
@@ -132,32 +125,41 @@ void autogroup_setsid(struct process *p)
 void autogroup_fork(struct process *child, struct process *parent)
 {
     struct tgroup *tg = child->tg;
+    struct autogroup *old;
+    uint32_t irq = signal_state_lock();
 
     if (tg != parent->tg) {
         tg->autogroup = parent->tg->autogroup;
         if (tg->autogroup) {
-            tg->autogroup->refs++;
+            ref_get(&tg->autogroup->refs);
         }
     }
-    autogroup_free_if_gone(autogroup_set_thread(child, tg->autogroup));
+    old = autogroup_set_thread(child, tg->autogroup);
+    signal_state_unlock(irq);
+    autogroup_put(old);
 }
 
 void autogroup_exit(struct process *p)
 {
     struct tgroup *tg = p->tg;
-    struct autogroup *ag;
+    struct autogroup *old, *ag = NULL;
+    uint32_t irq = signal_state_lock();
 
-    autogroup_free_if_gone(autogroup_set_thread(p, NULL));
-    if (tg && tg->live == 0 && tg->autogroup) {
+    old = autogroup_set_thread(p, NULL);
+    if (tg && tg->live == 0) {
         ag = tg->autogroup;
         tg->autogroup = NULL;
-        autogroup_put(ag);
     }
+    signal_state_unlock(irq);
+    autogroup_put(old);
+    autogroup_put(ag);
 }
 
 int autogroup_nice(struct process *p, int nice)
 {
     struct autogroup *ag;
+    uint32_t irq;
+    int waits;
 
     if (nice < -20 || nice > 19) {
         return -EINVAL;
@@ -165,17 +167,18 @@ int autogroup_nice(struct process *p, int nice)
     if (nice < 0 && !proc_nice_allowed(current_proc, nice)) {
         return -EPERM;
     }
-    if (!cred_privileged() && kernel_ticks < autogroup_nice_next) {
-        return -EAGAIN;
+    irq = signal_state_lock();
+    waits = !cred_privileged() && kernel_ticks < autogroup_nice_next;
+    if (!waits) {
+        autogroup_nice_next = kernel_ticks + TICK_HZ / 10;
+        ag = p->tg ? p->tg->autogroup : NULL;
+        if (ag) {
+            tg_set_shares(ag->tg, sched_prio_to_weight[nice + 20]);
+            ag->nice = nice;
+        }
     }
-    autogroup_nice_next = kernel_ticks + TICK_HZ / 10;
-    ag = p->tg ? p->tg->autogroup : NULL;
-    if (!ag) {
-        return 0;
-    }
-    tg_set_shares(ag->tg, sched_prio_to_weight[nice + 20]);
-    ag->nice = nice;
-    return 0;
+    signal_state_unlock(irq);
+    return waits ? -EAGAIN : 0;
 }
 
 int autogroup_enabled(void)
@@ -186,33 +189,36 @@ int autogroup_enabled(void)
 void autogroup_set_enabled(int on)
 {
     process_t *t;
-    uint32_t flags;
+    uint32_t flags, irq;
 
     on = on != 0;
-    if (on == fair_groups_enabled) {
-        return;
-    }
     flags = tasklist_read_lock();
-    fair_groups_enabled = on;
-    proc_for_each(t)
-    {
-        if (t->sched_task_group) {
-            tg_move_task(t, t->sched_task_group);
+    irq = signal_state_lock();
+    if (on != fair_groups_enabled) {
+        fair_groups_enabled = on;
+        proc_for_each(t)
+        {
+            if (t->sched_task_group) {
+                tg_move_task(t, t->sched_task_group);
+            }
         }
     }
+    signal_state_unlock(irq);
     tasklist_read_unlock(flags);
 }
 
 int autogroup_show(const struct process *p, unsigned long *id, int *nice)
 {
-    const struct autogroup *ag = p->tg ? p->tg->autogroup : NULL;
+    const struct autogroup *ag;
+    uint32_t irq = signal_state_lock();
 
-    if (!ag) {
-        return 0;
+    ag = p->tg ? p->tg->autogroup : NULL;
+    if (ag) {
+        *id = ag->id;
+        *nice = ag->nice;
     }
-    *id = ag->id;
-    *nice = ag->nice;
-    return 1;
+    signal_state_unlock(irq);
+    return ag != NULL;
 }
 
 uint32_t autogroup_count(void)

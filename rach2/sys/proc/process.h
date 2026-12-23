@@ -1966,7 +1966,9 @@ void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info);
 /** Mark the current thread as ending (`exit_begun`), and wake another
  * thread to take a signal pending for the process that this one could have
  * taken, as Linux 6.12.115's `exit_signals` does (kernel/signal.c:
- * 3027-3067). The exit paths call it after the thread's exit event. */
+ * 3027-3067), out of the way of a cgroup migration (`cgroup_change_begin`),
+ * for which it may sleep. The exit paths call it after the thread's exit
+ * event. */
 void signal_exit_begin(void);
 
 /** Post to the thread `target` the signal `signo` a processor exception
