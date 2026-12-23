@@ -3229,17 +3229,6 @@ static long ioctl_locked(fd_entry_t *entry, uint32_t request, uintptr_t arg)
         }
     }
 
-    if (entry->type == FD_TYPE_SOCKET && entry->sock) {
-        int handled;
-        int32_t r = socket_gettstamp(entry->sock, request, arg, &handled);
-
-        if (!handled) {
-            r = socket_queue_ioctl(entry->sock, request, arg, &handled);
-        }
-        if (handled) {
-            return r;
-        }
-    }
     if ((entry->type == FD_TYPE_SOCKET && entry->sock) || entry->type == FD_TYPE_UNIX) {
         int handled;
         int32_t r = netif_ioctl(
@@ -3400,10 +3389,13 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
     if (file_ioctl_unlocked(entry)) {
         return ioctl_unlocked(entry, request, arg);
     }
-    if (fd_is_stream(entry)) {
+    if (fd_net_unlocked(entry)) {
         int handled;
 
-        rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        rc = socket_gettstamp(entry->sock, request, arg, &handled);
+        if (!handled) {
+            rc = socket_queue_ioctl(entry->sock, request, arg, &handled);
+        }
         if (handled) {
             return rc;
         }
@@ -4449,9 +4441,10 @@ static void _syscall_handler(isr_params_t *params)
  * and fstat for a socket and for most files of /proc and devices as well
  * (`fstat_unlocked`),
  * and readv and writev for a pipe end or Unix socket (`vec_call_lock`), and
- * each of them but close for a stream of the network (`fd_is_stream`),
- * or for a file or directory of a type that sets `reads_unlocked`
- * (`file_vfs_unlocked`); getdents64 lists such a directory, fstatat,
+ * each of them but close for a stream, datagram, raw or packet socket of the
+ * network (`fd_net_unlocked`), or for a file or directory of a type that sets
+ * `reads_unlocked` (`file_vfs_unlocked`); getdents64 lists such a directory,
+ * fstatat,
  * newfstatat and statx stat a path the name cache finishes or a descriptor
  * fstat admits (`stat_at_unlocked`), and
  * open and openat make a read-only descriptor of such a file

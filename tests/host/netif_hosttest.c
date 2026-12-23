@@ -22,8 +22,6 @@
 #include "syscall.h"
 #include "network/socket/socket.h"
 static long sys_socketcall(isr_params_t *params);
-static int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port,
-                          const uint8_t *buf, uint16_t len);
 static long sys_accept4(isr_params_t *params);
 static long sys_bind(isr_params_t *params);
 static long sys_connect(isr_params_t *params);
@@ -252,24 +250,6 @@ int raw_echo_stamp(struct socket *s, uint8_t *msg, int len, uint8_t request)
     return 0;
 }
 
-/** No row makes an IPv6 raw socket, which alone has an IPv6 source. */
-int raw_head_src6(struct socket *s, uint8_t *src)
-{
-    (void)s;
-    (void)src;
-    CHECK(0, "no row receives on an IPv6 raw socket");
-    return -1;
-}
-
-/** No row makes an IPv6 raw socket, which alone has an IPv6 source. */
-int raw_last_src6(struct socket *s, uint8_t *src)
-{
-    (void)s;
-    (void)src;
-    CHECK(0, "no row receives on an IPv6 raw socket");
-    return -1;
-}
-
 /** No row makes an IPv6 raw socket, which alone has an ICMPv6 filter. */
 int raw_set_filter6(struct socket *s, const uint8_t *filter, uint32_t len)
 {
@@ -350,23 +330,17 @@ int sock_is_query(const struct socket *s)
 
 /** Receive one byte from the first interface's address, port 7, and count
  * the receive unless it is a peek. */
-int socket_recv(struct socket *s, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                int peek)
+int32_t readv_dgram(fd_entry_t *e, const struct kernel_iovec *iov, int iovcnt, net_addr_t *src_ip,
+                    uint16_t *src_port, int flags, int32_t *whole)
 {
-    (void)s;
-    (void)buf;
-    (void)len;
+    (void)e;
+    (void)iov;
+    (void)iovcnt;
     *src_ip = net_addr4(net_ip_addr);
     *src_port = 7;
-    takes += peek ? 0 : 1;
+    *whole = 1;
+    takes += flags & MSG_PEEK ? 0 : 1;
     return 1;
-}
-
-/** Receive without waiting, as socket_recv does. */
-int socket_try_recv(struct socket *s, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                    int peek)
-{
-    return socket_recv(s, buf, len, src_ip, src_port, peek);
 }
 
 /** Publish a socket's answer to a poll: a no-op, since no row polls one. */
@@ -379,15 +353,16 @@ void socket_publish(struct socket *s)
  * for, which no row may do, since the model has one thread at a time. */
 void socket_lock(struct socket *s)
 {
+    (void)s;
     CHECK(owner == 0, "a call for a socket another call has would wait");
-    owner = s->type == SOCK_STREAM ? thread : 0;
+    owner = thread;
 }
 
 /** Let go of the socket, which `thread` must have. */
 void socket_unlock(struct socket *s)
 {
-    CHECK(owner == (s->type == SOCK_STREAM ? thread : 0),
-          "a call lets go of a socket it does not have");
+    (void)s;
+    CHECK(owner == thread, "a call lets go of a socket it does not have");
     owner = 0;
 }
 

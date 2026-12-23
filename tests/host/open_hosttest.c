@@ -2108,7 +2108,7 @@ void socket_ref(struct socket *sock)
 }
 
 /** No descriptor is a socket: 0. */
-int fd_is_stream(const fd_entry_t *e)
+int fd_net_unlocked(const fd_entry_t *e)
 {
     (void)e;
     return 0;

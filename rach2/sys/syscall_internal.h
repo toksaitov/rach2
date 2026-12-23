@@ -289,7 +289,7 @@ uint32_t sock_tstamp_put(uint8_t bits, int64_t sec, int32_t nsec, int *type, uin
  * AF_INET6 or AF_PACKET socket, and clears it otherwise. Returns 0,
  * -ENOENT before any datagram, which a stream never has, or -EFAULT.
  */
-int32_t socket_gettstamp(const struct socket *sock, uint32_t request, uintptr_t arg, int *handled);
+int32_t socket_gettstamp(struct socket *sock, uint32_t request, uintptr_t arg, int *handled);
 
 /**
  * The queue requests of the AF_INET, AF_INET6 or AF_PACKET socket `sock`,
@@ -566,12 +566,13 @@ int32_t raw_seek_resolve(uint64_t cur, uint64_t size, long long delta, int whenc
 long sys_lseek(isr_params_t *params);
 
 /**
- * Send the `count` buffers of the copied vector `iov` as one message from the
- * socket of `entry`, which is no stream, to its peer or, for a packet socket
- * of SOCK_RAW, by its bound interface: write(2) and writev(2) on one, as
- * Linux's sock_write_iter sends a vector. Returns the bytes sent, -EDESTADDRREQ
- * with no peer, -EINVAL on a packet socket of SOCK_DGRAM, or the error of
- * sendmsg(2).
+ * Send the `count` buffers of the copied vector `iov` from the socket of
+ * `entry`, for write(2) and writev(2), as Linux's sock_write_iter sends a
+ * vector: a stream's in order (`stream_writev`), and any other socket's as one
+ * message to its peer or, for a packet socket of SOCK_RAW, by its bound
+ * interface. Returns the bytes sent, -EDESTADDRREQ with no peer, -EINVAL on a
+ * packet socket of SOCK_DGRAM, or the error of sendmsg(2). Takes the socket
+ * for the call.
  */
 int32_t socket_writev(fd_entry_t *entry, const struct kernel_iovec *iov, int count);
 
@@ -608,24 +609,26 @@ int32_t dgram_spread(const struct kernel_iovec *iov, int iovcnt, const uint8_t *
 /**
  * Fill the `iovcnt` buffers of the copied vector `iov`, which iov_import has
  * checked and cut, from one datagram of the socket `entry` is open on, for
- * readv(2) and recvmsg(2), waiting for one unless the description has
- * O_NONBLOCK. Returns the bytes copied, or a negative errno from the wait:
- * -EAGAIN when no datagram waits under O_NONBLOCK, -EINTR, or the socket's
- * pending error, which the call takes; or -EFAULT when any copy of the
- * datagram fails, as Linux's udp_recvmsg fails at any element
- * (net/ipv4/udp.c:1932-1949), the datagram consumed, or kept with `peek`.
+ * read(2), readv(2), recv(2), recvfrom(2) and recvmsg(2), waiting for one
+ * unless `flags` has MSG_DONTWAIT or the description O_NONBLOCK. Returns the
+ * bytes copied, or a negative errno from the wait: -EAGAIN when no datagram
+ * waits and the call does not, -EINTR, or the socket's pending error, which the
+ * call takes; or -EFAULT when any copy of the datagram fails, as Linux's
+ * udp_recvmsg fails at any element (net/ipv4/udp.c:1932-1949), the datagram
+ * consumed, or kept with MSG_PEEK. The caller has the socket (`socket_lock`),
+ * which the wait lets go, or for a netlink socket the big lock.
  *
  * A datagram is a message, so it is taken once and copied out in pieces: the
  * buffers are filled in order until the datagram runs out, and what is left
  * when the buffers run out first is dropped, as a `read` too small for a
- * datagram drops it. One datagram is consumed either way, unless `peek` leaves
- * it waiting for the next receive, as MSG_PEEK asks, and one of no bytes
+ * datagram drops it. One datagram is consumed either way, unless MSG_PEEK in
+ * `flags` leaves it waiting for the next receive, and one of no bytes
  * returns 0 without being the end of input. `src_ip` and `src_port`, when not
  * NULL, are given the datagram's sender, and `whole` its length, which is more
  * than the bytes copied when the buffers took less, for MSG_TRUNC.
  */
 int32_t readv_dgram(fd_entry_t *entry, const struct kernel_iovec *iov, int iovcnt,
-                    net_addr_t *src_ip, uint16_t *src_port, int peek, int32_t *whole);
+                    net_addr_t *src_ip, uint16_t *src_port, int flags, int32_t *whole);
 
 /**
  * Read the stream socket of `entry` into the `iovlen` buffers of the copied
@@ -661,11 +664,14 @@ int32_t stream_readv(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t
  */
 int32_t stream_writev(fd_entry_t *entry, const struct kernel_iovec *iov, uint32_t count, int flags);
 
-/** Whether `e`, NULL for none, is a descriptor of a stream socket of the
- * network, whose calls but its close run without the big lock. */
-int fd_is_stream(const fd_entry_t *e);
+/** Whether `e`, NULL for none, is a descriptor of a socket of the network
+ * whose calls but its close run without the big lock: a stream, datagram, raw
+ * or packet socket, and no netlink one. */
+int fd_net_unlocked(const fd_entry_t *e);
 
-/* The flag of a send or a receive that does not wait, as recv(2) takes it. */
+/* The flags of a receive that leaves what it reads queued, and of a send or a
+ * receive that does not wait, as recv(2) takes them. */
+#define MSG_PEEK     0x2
 #define MSG_DONTWAIT 0x40
 
 /* A send flag: an EPIPE posts no SIGPIPE. */
@@ -1034,9 +1040,6 @@ long sys_vhangup(isr_params_t *params);
 int user_access_ok(uintptr_t addr, size_t len);
 
 int user_buffer_ok(uintptr_t addr, size_t len, int write);
-
-int32_t dgram_send(struct socket *sock, net_addr_t dst_ip, uint16_t dst_port, const uint8_t *buf,
-                   uint16_t len);
 
 /* The query-only raw descriptor a DHCP client asks the interface through. */
 #define SOCK_RAW 3

@@ -252,9 +252,10 @@ struct sock_fprog_k; /* defined in sockfilter.h */
 typedef struct socket {
     struct socket *next; /* the list of live sockets */
     int in_use;
-    /* A stream's: it guards the members below that a call or a segment
-     * changes, and the control block, `tcb`; not the list's, the counts' or
-     * those `accept_lock` guards. */
+    /* A stream's guards the members below that a call or a segment changes,
+     * and the control block, `tcb`; not the list's, the counts' or those
+     * `accept_lock` guards. A datagram, raw or packet socket's orders its
+     * calls, and what an arrival reads or writes of one is `net_lock`'s. */
     struct sock_lock lock;
     /* Who uses the socket: its descriptors, a call that sleeps on it, and a
      * listener's queue before accept (`socket_ref`). With the last the socket
@@ -439,8 +440,8 @@ typedef struct socket {
     uint8_t pmtudisc;
 
     /* What the network layer saw of the UDP, raw or packet datagram most
-     * recently taken or peeked (`socket_dgram_consume`,
-     * `socket_dgram_sender`), for recvmsg's ancillary data. */
+     * recently taken or peeked (`socket_dgram_take`), for recvmsg's ancillary
+     * data. */
     struct net_rxinfo rx_last;
     /* Whether one has been, so that `rx_last` holds a datagram's: what
      * SIOCGSTAMP reports (`socket_gettstamp`). */
@@ -516,10 +517,11 @@ typedef struct socket {
 #define SOCKET_EMPTY(sock) ((sock)->type == SOCK_STREAM && ((sock)->ready & SOCK_READY_EMPTY) != 0)
 
 /**
- * Take the stream `sock` for a call, as Linux's lock_sock, waiting while
- * another call has it; nothing for a socket of another type, which the big lock
- * guards. The caller may sleep, holds no spinlock, and may sleep and copy to
- * and from user memory while it has the socket.
+ * Take `sock` for a call, as Linux's lock_sock, waiting while another call has
+ * it; nothing for a netlink socket, which the big lock guards. The caller may
+ * sleep, holds no spinlock, and may sleep and copy to and from user memory
+ * while it has the socket. What an arrival reads or writes of a datagram, raw
+ * or packet socket changes under `net_lock` as well.
  */
 void socket_lock(struct socket *sock);
 
@@ -577,8 +579,9 @@ uint64_t socket_deadline(const struct socket *sock, int send);
 /**
  * Wait on `sock`'s queue until `cond(arg)`, a signal, or the tick
  * `deadline` (`socket_deadline`), and leave the wait's verdict to the
- * caller's test of `cond`. Returns 0 when `cond` holds, -EAGAIN when the
- * deadline passed first or there is no wait (SOCK_TIMEO_NOW), or -EINTR
+ * caller's test of `cond`. Returns 0 when `cond` held, which another call may
+ * have undone since, so the caller judges again and waits on; -EAGAIN when the
+ * deadline passed first or there is no wait (SOCK_TIMEO_NOW); or -EINTR
  * for a signal, which a wait with a limit does not restart, as Linux's
  * sock_intr_errno gives -ERESTARTSYS only for a wait with none.
  */
@@ -753,52 +756,19 @@ void socket_udp_deliver(struct socket *sock, net_addr_t src_ip, uint16_t src_por
 void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t src_port,
                              const uint8_t *data, uint16_t len, const struct net_rxinfo *info);
 
-/* What a datagram receive is asked for, the bits of `socket_recv`'s
- * `how`: leave the datagram queued (MSG_PEEK), and answer its whole length
- * rather than the bytes copied (MSG_TRUNC). */
-#define SOCK_RECV_PEEK  0x1
-#define SOCK_RECV_TRUNC 0x2
-
-/**
- * Wait for a datagram on a UDP, raw, packet or netlink socket, copy up to
- * `len` bytes of it to `buf`, and report its sender through `src_ip` and
- * `src_port` when they are not NULL, as `socket_dgram_consume` reports it.
- * The rest of a longer datagram is discarded, since the datagram is the
- * unit; with SOCK_RECV_PEEK in `how` the datagram stays queued, whole, for
- * the next receive. Returns the bytes copied, or with SOCK_RECV_TRUNC the
- * datagram's whole length, as Linux answers MSG_TRUNC; -EINTR, -EFAULT, or
- * the socket's pending error, which this takes. The copy runs with
- * interrupts off, so `buf`, a user buffer, is brought in again after the
- * wait, and the call is -EFAULT, with the datagram left queued, when it no
- * longer can be.
- */
-int socket_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                int how);
-
-/** `socket_recv` without the wait: the pending error first, then
- * SOCK_EAGAIN when no datagram is waiting. */
-int socket_try_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_ip,
-                    uint16_t *src_port, int how);
-
 /*
- * The same receive in three steps, wait, copy and consume, for a caller with
- * more than one destination to fill: `readv_dgram` in syscall_fs.c, which
- * readv and recvmsg use. A datagram is one message, so a second receive
- * would take the next one, and a copy into the first destination alone would
- * drop what did not fit. `socket_recv` is the three steps in a row over one
- * buffer. These serve every family `socket_recv` does.
- *
- * The caller holds `net_lock` across every copy it makes and the consume, so
- * that the bytes copied, the sender reported and the datagram consumed are
- * all of the one at the head of the queue. A system call runs with
- * interrupts enabled (net.h). Each function takes the lock itself as well,
- * which nests.
+ * A receive from a UDP, raw, packet or netlink socket (`readv_dgram`,
+ * syscall_fs.c) waits for a datagram, takes it and copies it out. The caller
+ * has the socket (`socket_lock`) from the wait to the end of the copy, so the
+ * datagram taken is the one the wait found, and what `rx_last` and
+ * `packet_last_addr` then report is of that datagram. A netlink socket's
+ * answers are taken by netlink.h's calls under the big lock instead.
  */
 
-/** Wait for a datagram, as long as SO_RCVTIMEO allows (`socket_wait`).
- * Returns 0, SOCK_RECV_SHUT when the socket was shut for receiving and none
- * is queued, or a negative errno: -EAGAIN when the time ran out, -EINTR on
- * a signal, or the socket's pending error, which this takes. */
+/** Wait for a datagram, as long as SO_RCVTIMEO allows, letting the socket go
+ * for the sleep. Returns 0, SOCK_RECV_SHUT when the socket was shut for
+ * receiving and none is queued, or a negative errno: -EAGAIN when the time ran
+ * out, -EINTR on a signal, or the socket's pending error, which this takes. */
 int socket_dgram_wait(struct socket *sock);
 
 /** Take the socket's pending error: its negative errno, or 0 for none. */
@@ -808,35 +778,14 @@ int socket_dgram_error(struct socket *sock);
  * else -EAGAIN when no datagram waits, else 0. */
 int socket_dgram_nowait(struct socket *sock);
 
-/** Bytes in the oldest waiting datagram, or -1 when none waits. A datagram
- * of no bytes is 0, not emptiness. */
-int socket_dgram_pending(struct socket *sock);
-
 /**
- * Copy up to `len` bytes of the oldest waiting datagram, from `offset` bytes
- * into it, leaving it in place. Returns the bytes copied, 0 for a copy that
- * starts at or past the datagram's end or a negative `len`, or -1 with no
- * datagram. The copy runs with interrupts off, so a user buffer must have
- * been faulted in.
+ * Take the oldest datagram of a UDP, raw or packet socket off its queue, for
+ * the caller to free with `kfree`, or with `peek` leave it at the head, where
+ * it stays while the caller has the socket, since an arrival only appends.
+ * What the network layer saw of it is kept in `rx_last`, and a packet socket
+ * keeps its link address (`packet_last_addr`). Returns NULL when none waits.
  */
-int socket_dgram_peek(struct socket *sock, uint32_t offset, uint8_t *buf, int len);
-
-/**
- * Drop the oldest waiting datagram, with whatever of it the caller did not
- * copy, and report its sender through the two pointers when they are not
- * NULL: for UDP its address and port; for a raw socket the source address of
- * its IP header and port 0; and 0 for both for a packet or netlink socket,
- * whose link address `packet_last_addr` reports. With no datagram waiting, a
- * UDP socket reports nothing. A UDP, raw or packet socket keeps in `rx_last`
- * what the network layer saw of the datagram.
- */
-void socket_dgram_consume(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port);
-
-/** Report the oldest waiting datagram's sender as `socket_dgram_consume`
- * does, 0 for both with none waiting, and leave the datagram in place. A
- * packet socket keeps its link address for `packet_last_addr`, and a UDP,
- * raw or packet socket what the network layer saw in `rx_last`. */
-void socket_dgram_sender(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port);
+struct sock_dgram *socket_dgram_take(struct socket *sock, int peek);
 
 /*
  * The stream side. The TCP layer calls `socket_tcp_accept`,

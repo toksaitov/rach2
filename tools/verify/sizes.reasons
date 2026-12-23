@@ -248,11 +248,9 @@ rach2/sys/syscall_fs.c:copy_from_pipe params 7 the parameters are one copy's two
 rach2/sys/syscall_fs.c:sys_copy_file_range complexity 27 one system call's contract, its checks in the order the manual page lists the errors
 
 rach2/sys/syscall_net.c:sock_option_get complexity 42 a dispatcher, one arm per command, read as a table
-rach2/sys/syscall_net.c:do_recvfrom complexity 29 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:do_recvmsg complexity 41 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:sock_option_set complexity 31 a dispatcher, one arm per command, read as a table
 rach2/sys/syscall_net.c:socket_kind complexity 37 a dispatcher, one arm per command, read as a table
-rach2/sys/syscall_net.c:do_sendto_opt params 7 one system call's contract, its checks in the order the manual page lists the errors
 rach2/sys/syscall_net.c:put_cmsg params 8 the parameters are the fields of one message; a struct for them would be filled and unpacked once
 
 rach2/sys/syscall_proc.c:clone_with params 8 the parameters are the arguments of clone or clone3, passed through
@@ -503,6 +501,7 @@ tests/host/netconsole_hosttest.c:main lines 125 a test's rows, each a case, read
 
 tests/host/netdev_hosttest.c:icmp6_send_opts params 7 a stub of the kernel's, whose parameters are the fields of one packet
 tests/host/netdev_hosttest.c:main lines 131 a test's rows, each a case, read as one table
+tests/host/netif_hosttest.c:readv_dgram params 7 a stub of syscall_fs.c's, whose parameters are the parts of one receive's answer
 
 tests/host/nl80211_hosttest.c:event params 7 the parameters are the fields of one message; a struct for them would be filled and unpacked once
 tests/host/nl80211_hosttest.c:scan lines 139 a test's rows, each a case, read as one table

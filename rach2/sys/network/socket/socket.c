@@ -107,7 +107,11 @@ struct socket *socket_alloc(int type)
     sock->pmtudisc = IP_PMTUDISC_WANT;
     sock->local_ip = sock->remote_ip = net_addr4(0);
     wait_queue_init(&sock->waiters);
-    sock_lock_init(&sock->lock, "TCP");
+    if (type == SOCK_STREAM) {
+        sock_lock_init(&sock->lock, "TCP");
+    } else {
+        sock_lock_init(&sock->lock, "datagram");
+    }
     spin_lock_init(&sock->accept_lock, "accept");
     if (type == SOCK_STREAM) {
         sock->ready = stream_ready(sock);
@@ -176,7 +180,7 @@ static void socket_assert_mine(const struct socket *sock)
 
 void socket_lock(struct socket *sock)
 {
-    if (sock->type == SOCK_STREAM) {
+    if (sock->family != AF_NETLINK) {
         sock_lock(&sock->lock);
     }
 }
@@ -185,6 +189,8 @@ void socket_unlock(struct socket *sock)
 {
     if (sock->type == SOCK_STREAM) {
         ready_check(sock);
+    }
+    if (sock->family != AF_NETLINK) {
         sock_unlock(&sock->lock);
     }
 }
@@ -555,7 +561,7 @@ int socket_wait(struct socket *sock, int (*cond)(void *), void *arg, uint64_t de
         current_proc->restart_kind = RESTART_NONE;
         return rc;
     }
-    return cond(arg) ? 0 : -EAGAIN;
+    return cond(arg) || tick_count() < deadline ? 0 : -EAGAIN;
 }
 
 /* What `socket_stream_wait` sleeps on: a change of the stream since `seen`. */
@@ -698,19 +704,6 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
     wq_wake(&sock->waiters, WQ_DATA);
 }
 
-/** The wait predicate of a datagram receive: a datagram waits, whatever the
- * family, a UDP socket has an error pending, or the socket was shut for
- * receiving. */
-static int udp_recv_ready(void *arg)
-{
-    socket_t *sock = (socket_t *)arg;
-
-    if (sock->family == AF_NETLINK) {
-        return netlink_ready(sock) || sock->so_error != 0;
-    }
-    return sock->rq.count != 0 || sock->so_error != 0 || (sock->shutdown & SOCK_RCV_SHUTDOWN);
-}
-
 /** The wait predicate of a stream receive: bytes are buffered, the FIN
  * came, the connection is closed, the socket was shut for receiving, or it
  * has no block, which a sharer's shutdown in SYN_SENT freed during the
@@ -737,245 +730,75 @@ int socket_dgram_error(struct socket *sock)
     return -err;
 }
 
+/** Whether a datagram waits on `sock`, or on a netlink socket an answer. The
+ * count is one word, which a receive under `net_lock` judges again. */
+static int dgram_waits(struct socket *sock)
+{
+    return sock->family == AF_NETLINK ? netlink_ready(sock) : sock->rq.count != 0;
+}
+
+/** The wait predicate of a datagram receive: a datagram waits, whatever the
+ * family, the socket has an error pending, or it was shut for receiving. */
+static int dgram_ready(void *arg)
+{
+    socket_t *sock = (socket_t *)arg;
+
+    return dgram_waits(sock) || sock->so_error != 0 || (sock->shutdown & SOCK_RCV_SHUTDOWN);
+}
+
 int socket_dgram_nowait(struct socket *sock)
 {
     int rc = socket_dgram_error(sock);
 
-    if (rc == 0 && socket_dgram_pending(sock) < 0) {
-        rc = -EAGAIN;
-    }
-    return rc;
+    return rc == 0 && !dgram_waits(sock) ? -EAGAIN : rc;
 }
 
 /** An error pending goes before any datagram, as Linux's receive reports
- * it first, and is looked for again after the wait. A socket shut for
- * receiving with nothing queued ends the wait, as Linux's
- * __skb_wait_for_more_packets ends it with no error at RCV_SHUTDOWN
- * (net/core/datagram.c:103-105, 130-133 in 6.12.115). */
+ * it first. The socket is let go only for the sleep, so that a send and a
+ * second receive go on meanwhile, and all is judged again after it: a
+ * datagram that another receive took sends this one back to wait, within the
+ * one deadline. A socket shut for receiving with nothing queued ends the
+ * wait, as Linux's __skb_wait_for_more_packets ends it with no error at
+ * RCV_SHUTDOWN (net/core/datagram.c:103-105, 130-133 in 6.12.115). */
 int socket_dgram_wait(struct socket *sock)
 {
-    int rc = socket_dgram_error(sock);
-
-    if (rc == 0) {
-        rc = socket_wait(sock, udp_recv_ready, sock, socket_deadline(sock, 0));
-    }
-    if (rc == 0) {
-        rc = socket_dgram_error(sock);
-    }
-    if (rc == 0 && (sock->shutdown & SOCK_RCV_SHUTDOWN) && socket_dgram_pending(sock) < 0) {
-        rc = SOCK_RECV_SHUT;
-    }
-    return rc;
-}
-
-/** Occupancy is the queue's count and not a length, since a datagram of no
- * bytes is a datagram; a caller that read 0 as emptiness would block forever
- * on one. */
-int socket_dgram_pending(struct socket *sock)
-{
-    int pending;
-    uint32_t flags;
-
-    if (sock->family == AF_NETLINK) {
-        return netlink_pending(sock);
-    }
-    flags = net_lock();
-    pending = sock->rq.head ? (int)sock->rq.head->len : -1;
-    net_unlock(flags);
-
-    return pending;
-}
-
-/** A copy that starts at or past the end returns 0, which ends the walk of
- * a caller that fills several destinations in order from the one message.
- * The queue is read under `net_lock`, so the receive interrupt does not
- * change it during the copy. */
-int socket_dgram_peek(struct socket *sock, uint32_t offset, uint8_t *buf, int len)
-{
-    int copy_len;
-    uint32_t flags;
-
-    if (len < 0) {
-        return 0;
-    }
-    if (sock->family == AF_NETLINK) {
-        return netlink_peek(sock, offset, buf, len);
-    }
-    flags = net_lock();
-    copy_len = sock_dgq_peek(&sock->rq, offset, buf, len);
-    net_unlock(flags);
-
-    return copy_len;
-}
-
-void socket_dgram_consume(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port)
-{
-    struct sock_dgram *d;
-    uint32_t flags;
-
-    if (sock->family == AF_PACKET || sock->family == AF_NETLINK) {
-        if (src_ip) {
-            *src_ip = net_addr4(0);
-        }
-        if (src_port) {
-            *src_port = 0;
-        }
-        if (sock->family == AF_NETLINK) {
-            netlink_consume(sock);
-        } else {
-            packet_consume(sock);
-            sock->rx_any = 1;
-        }
-        return;
-    }
-    if (sock->type == SOCK_RAW) {
-        raw_consume(sock);
-        raw_last_info(sock, &sock->rx_last);
-        sock->rx_any = 1;
-        if (src_ip) {
-            raw_last_address(sock, src_ip);
-        }
-        if (src_port) {
-            *src_port = 0;
-        }
-        return;
-    }
-
-    flags = net_lock();
-    d = sock_dgq_pop(&sock->rq);
-    if (!d) {
-        net_unlock(flags);
-        return;
-    }
-    if (src_ip) {
-        *src_ip = d->src;
-    }
-    if (src_port) {
-        *src_port = d->port;
-    }
-    sock->rx_last = d->info;
-    sock->rx_any = 1;
-    net_unlock(flags);
-    kfree(d);
-}
-
-void socket_dgram_sender(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port)
-{
-    net_addr_t ip = net_addr4(0);
-    uint32_t flags;
-    uint16_t port = 0;
-
-    if (sock->family == AF_PACKET) {
-        packet_note_head(sock);
-        sock->rx_any = 1;
-    } else if (sock->family != AF_NETLINK) {
-        if (sock->type == SOCK_RAW) {
-            raw_head_address(sock, &ip);
-            raw_head_info(sock, &sock->rx_last);
-            sock->rx_any = 1;
-        } else {
-            flags = net_lock();
-            if (sock->rq.head) {
-                ip = sock->rq.head->src;
-                port = sock->rq.head->port;
-                sock->rx_last = sock->rq.head->info;
-                sock->rx_any = 1;
-            }
-            net_unlock(flags);
-        }
-    }
-    if (src_ip) {
-        *src_ip = ip;
-    }
-    if (src_port) {
-        *src_port = port;
-    }
-}
-
-/** Take the datagram `socket_dgram_peek` copied, or with SOCK_RECV_PEEK in
- * `how` leave it waiting, and report its sender either way. Returns what
- * the receive answers: `copied`, or with SOCK_RECV_TRUNC the datagram's
- * whole length. The caller holds `net_lock`. */
-static int socket_dgram_take(struct socket *sock, net_addr_t *src_ip, uint16_t *src_port, int how,
-                             int copied)
-{
-    if ((how & SOCK_RECV_TRUNC) && sock->family == AF_NETLINK) {
-        copied = netlink_pending(sock);
-    } else if (how & SOCK_RECV_TRUNC) {
-        copied = sock->rq.head ? (int)sock->rq.head->len : copied;
-    }
-    if (how & SOCK_RECV_PEEK) {
-        socket_dgram_sender(sock, src_ip, src_port);
-    } else {
-        socket_dgram_consume(sock, src_ip, src_port);
-    }
-    return copied;
-}
-
-/** The copy and the take run under one hold of `net_lock`, as socket.h
- * requires of the three steps; the two calls take the lock again inside,
- * which nests. The buffer is brought in again after the wait, which another
- * thread's munmap may have outlasted, and before the lock, since that can
- * sleep too; a datagram another reader took meanwhile sends this one back to
- * wait for the next. */
-int socket_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_ip, uint16_t *src_port,
-                int how)
-{
-    int copy_len;
+    uint64_t deadline = socket_deadline(sock, 0);
     int rc;
-    uint32_t flags;
 
     for (;;) {
-        rc = socket_dgram_wait(sock);
+        rc = socket_dgram_error(sock);
+        if (rc != 0) {
+            return rc;
+        }
+        if (dgram_waits(sock)) {
+            return 0;
+        }
+        if (sock->shutdown & SOCK_RCV_SHUTDOWN) {
+            return SOCK_RECV_SHUT;
+        }
+        socket_unlock(sock);
+        rc = socket_wait(sock, dgram_ready, sock, deadline);
+        socket_lock(sock);
         if (rc < 0) {
             return rc;
         }
-        if (rc == SOCK_RECV_SHUT) {
-            return 0;
-        }
-        if (!vm_prefault_range((uintptr_t)buf, (uintptr_t)len, 1)) {
-            return -EFAULT;
-        }
-        flags = net_lock();
-        copy_len = socket_dgram_peek(sock, 0, buf, len);
-        if (copy_len >= 0) {
-            break;
-        }
-        net_unlock(flags);
     }
-    if (sock->family == AF_NETLINK) {
-        netlink_note_recv(sock, (uint32_t)len);
-    }
-    copy_len = socket_dgram_take(sock, src_ip, src_port, how, copy_len);
-    net_unlock(flags);
-
-    return copy_len;
 }
 
-int socket_try_recv(struct socket *sock, uint8_t *buf, int len, net_addr_t *src_ip,
-                    uint16_t *src_port, int how)
+struct sock_dgram *socket_dgram_take(struct socket *sock, int peek)
 {
-    int copy_len;
-    uint32_t flags;
+    uint32_t flags = net_lock();
+    struct sock_dgram *d = peek ? sock->rq.head : sock_dgq_pop(&sock->rq);
 
-    copy_len = socket_dgram_error(sock);
-    if (copy_len < 0) {
-        return copy_len;
+    if (d) {
+        if (sock->family == AF_PACKET) {
+            packet_note(sock, d);
+        }
+        sock->rx_last = d->info;
+        sock->rx_any = 1;
     }
-    flags = net_lock();
-    copy_len = socket_dgram_peek(sock, 0, buf, len);
-    if (copy_len < 0) {
-        net_unlock(flags);
-
-        return SOCK_EAGAIN;
-    }
-    if (sock->family == AF_NETLINK) {
-        netlink_note_recv(sock, (uint32_t)len);
-    }
-    copy_len = socket_dgram_take(sock, src_ip, src_port, how, copy_len);
     net_unlock(flags);
-
-    return copy_len;
+    return d;
 }
 
 int socket_accept_full(const struct socket *listen_sock)

@@ -29,9 +29,10 @@
  * POLLIN and POLLRDHUP, as tcp_recvmsg_locked and tcp_poll; a UDP socket
  * shut for receiving ends a blocking receive with 0 once its queue is empty
  * and polls POLLIN and POLLRDHUP, and POLLHUP shut both ways, as
- * datagram_poll; and a closing listener resets each queued connection
- * before releasing it, as inet_csk_listen_stop. The protocol layers are
- * substitutes.
+ * datagram_poll; a receive with a time limit whose datagram another receive
+ * took waits on for the next; and a closing listener resets each queued
+ * connection before releasing it, as inet_csk_listen_stop. The protocol layers
+ * are substitutes.
  *
  * The word a poll reads, `ready`, is checked through a stream's life, and at
  * every wake: a stream's word must already say what its state answers when
@@ -181,12 +182,22 @@ void wait_queue_init(wait_queue_t *wq)
     wq->head = NULL;
 }
 
-/** Return 0 when `cond` holds already; otherwise fail the row and return
- * -EINTR, since no process could end the wait in this model. */
+/* What the row's other thread does at a wait: with 0 while it sleeps, and with
+ * 1 between the wake and the sleeper's next look. NULL for nothing. */
+static void (*meanwhile)(int woken);
+
+/** Return 0 when `cond` holds, once `meanwhile` had its turn; otherwise fail
+ * the row and return -EINTR, since nothing else ends the wait in this model. */
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
+    if (meanwhile) {
+        meanwhile(0);
+    }
     if (cond(arg)) {
+        if (meanwhile) {
+            meanwhile(1);
+        }
         return 0;
     }
     CHECK(0, "no row waits for a condition that does not hold");
@@ -266,42 +277,17 @@ void packet_unbind(struct socket *sock)
     (void)sock;
 }
 
-/** Drop a packet socket's head datagram: a no-op. */
-void packet_consume(struct socket *sock)
+/** Keep the address of a packet socket's datagram: a no-op. */
+void packet_note(struct socket *sock, const struct sock_dgram *d)
 {
     (void)sock;
-}
-
-/** Note a packet socket's head datagram: a no-op. */
-void packet_note_head(struct socket *sock)
-{
-    (void)sock;
+    (void)d;
 }
 
 /** Unregister a raw socket: a no-op, since no row makes one. */
 void raw_unregister(struct socket *sock)
 {
     (void)sock;
-}
-
-/** Drop a raw socket's head datagram: a no-op. */
-void raw_consume(struct socket *sock)
-{
-    (void)sock;
-}
-
-/** Report 0 as the source of a raw socket's last datagram. */
-uint32_t raw_last_src(struct socket *sock)
-{
-    (void)sock;
-    return 0;
-}
-
-/** Report 0 as the source of a raw socket's head datagram. */
-uint32_t raw_head_src(struct socket *sock)
-{
-    (void)sock;
-    return 0;
 }
 
 /** Return -1 for a socket with no block, as the kernel's does; fail the row
@@ -505,6 +491,58 @@ static int stream_read(struct socket *sock, uint8_t *buf, uint32_t len)
     return rc;
 }
 
+/** Receive a datagram of `sock` as `readv_dgram` does, with `wait` as a call
+ * that waits: its length, or the answer that ended the wait. */
+static int gram_read(struct socket *sock, int wait)
+{
+    struct sock_dgram *d;
+    int rc;
+
+    socket_lock(sock);
+    rc = wait ? socket_dgram_wait(sock) : socket_dgram_nowait(sock);
+    if (rc == 0) {
+        d = socket_dgram_take(sock, 0);
+        CHECK(d != NULL, "the datagram a wait found is there to be taken");
+        rc = d ? (int)d->len : 0;
+        kfree(d);
+    }
+    socket_unlock(sock);
+    return rc;
+}
+
+/* The socket of `gram_taken` and the datagrams that came to it. */
+static struct socket shared;
+static int grams;
+
+/** Another receive takes the first datagram that ends the wait. */
+static void gram_other(int woken)
+{
+    static const uint8_t bytes[4] = {1, 2, 3, 4};
+
+    if (!woken) {
+        grams++;
+        socket_udp_deliver(&shared, net_addr4(0x0A000002u), 7, bytes, (uint16_t)grams);
+    } else if (grams == 1) {
+        CHECK(gram_read(&shared, 0) == 1, "a second receive takes the first datagram");
+    }
+}
+
+/** A receive with a time limit, whose clock never reaches it, waits on when
+ * another receive took the datagram that woke it. */
+static void gram_taken(void)
+{
+    static struct process reader;
+
+    shared.type = SOCK_DGRAM;
+    shared.rcvbuf = SOCK_RCVBUF_DEFAULT;
+    shared.rcvtimeo = 10;
+    current_proc = &reader;
+    meanwhile = gram_other;
+    CHECK(gram_read(&shared, 1) == 2, "and the receive it woke waits on for the second");
+    meanwhile = NULL;
+    current_proc = NULL;
+}
+
 /**
  * The answers of a stream, a UDP socket and a listener after shutdown(2) or
  * a close, as the file's comment lists them.
@@ -561,14 +599,10 @@ static void shutdown_rows(void)
     udp.type = SOCK_DGRAM;
     udp.shutdown = SOCK_RCV_SHUTDOWN;
     socket_udp_deliver(&udp, net_addr4(0x0A000002u), 7, bytes, sizeof(bytes));
-    CHECK(socket_dgram_wait(&udp) == 0 &&
-              socket_recv(&udp, buf, sizeof(buf), NULL, NULL, 0) == (int)sizeof(bytes),
+    CHECK(gram_read(&udp, 1) == (int)sizeof(bytes),
           "a UDP socket shut for receiving still gives the datagram queued");
-    CHECK(socket_dgram_wait(&udp) == SOCK_RECV_SHUT, "and then ends the wait at the shutdown");
-    CHECK(socket_recv(&udp, buf, sizeof(buf), NULL, NULL, 0) == 0,
-          "where a blocking receive returns 0");
-    CHECK(socket_try_recv(&udp, buf, sizeof(buf), NULL, NULL, 0) == SOCK_EAGAIN,
-          "and one that does not wait EAGAIN, as Linux's");
+    CHECK(gram_read(&udp, 1) == SOCK_RECV_SHUT, "and then ends the wait at the shutdown");
+    CHECK(gram_read(&udp, 0) == -EAGAIN, "and one that does not wait EAGAIN, as Linux's");
     CHECK(socket_poll(&udp, (short)(POLLIN | POLLOUT | POLLRDHUP), NULL) ==
               (short)(POLLIN | POLLOUT | POLLRDHUP),
           "it polls POLLIN and POLLRDHUP");
@@ -701,9 +735,11 @@ int main(void)
     CHECK(woken == &tcp.waiters && woken_kinds == WQ_ALL,
           "a connection that completes or ends wakes it for every kind");
     reset();
+    listener.listening = 1;
     socket_tcp_accept(&listener, &conn);
     CHECK(woken == &listener.waiters && woken_kinds == WQ_ALL,
           "a connection queued on a listener wakes it for every kind");
+    gram_taken();
     shutdown_rows();
     ready_rows();
     printf("socket-wake-hosttest: result: %s: %d failures\n", failures ? "fail" : "pass", failures);
@@ -728,32 +764,4 @@ void netdev_leave6(struct netdev *nd, const uint8_t *group)
 {
     (void)nd;
     (void)group;
-}
-
-/** No raw message is queued in the wake fixture, so nothing is known. */
-void raw_head_info(struct socket *sock, struct net_rxinfo *info)
-{
-    (void)sock;
-    k_memset(info, 0, sizeof(*info));
-    info->hlim = -1;
-    info->tclass = -1;
-}
-
-/** No raw message was consumed in the wake fixture. */
-void raw_last_info(struct socket *sock, struct net_rxinfo *info)
-{
-    raw_head_info(sock, info);
-}
-
-/** No raw message is queued in the wake fixture. */
-void raw_head_address(struct socket *sock, net_addr_t *src)
-{
-    (void)sock;
-    *src = net_addr4(0);
-}
-
-/** No raw message was consumed in the wake fixture. */
-void raw_last_address(struct socket *sock, net_addr_t *src)
-{
-    raw_head_address(sock, src);
 }
