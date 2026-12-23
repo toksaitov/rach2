@@ -1431,6 +1431,44 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
     return process_alloc(parent, thread, share_fs, error);
 }
 
+/* The records whose last reference has gone and which wait for the end of a
+ * grace period, each with its kernel stack, and the forks that wait until
+ * fewer do (`proc_ended_wait`). */
+static volatile unsigned int ended;
+static wait_queue_t ended_room;
+
+/** Add `delta` to `ended`, by a full barrier, and return what it was. */
+static unsigned int ended_add(int delta)
+{
+    unsigned int old;
+
+    do {
+        old = ended;
+    } while (arch_atomic_cmpxchg(&ended, old, old + (unsigned int)delta) != old);
+    return old;
+}
+
+/** The records that may wait before a fork does: a quarter of the heap's
+ * region, where one takes less than twice its stack's pages. */
+static unsigned int ended_most(void)
+{
+    return kheap_region_pages() / (4u * 2u * (KERNEL_STACK_SIZE / PAGE_SIZE));
+}
+
+/** Whether a fork need not wait any more. */
+static int ended_few(void *arg)
+{
+    (void)arg;
+    return ended <= ended_most();
+}
+
+void proc_ended_wait(void)
+{
+    if (!ended_few(NULL)) {
+        (void)wq_wait_event_nointr(&ended_room, ended_few, NULL);
+    }
+}
+
 /** Free the record `head` is in, a grace period after its last reference
  * went (`proc_ref_put`), with its kernel stack, its floating-point area and
  * its holds on its credentials, its PID namespace and its thread group,
@@ -1445,6 +1483,9 @@ static void proc_free_rcu(struct rcu_head *head)
     fpu_area_free(p->fpu);
     kstack_free(p->kernel_stack);
     kfree(p);
+    if (ended_add(-1) == ended_most() + 1u) {
+        wq_wake_all(&ended_room);
+    }
 }
 
 void proc_ref_get(process_t *p)
@@ -1455,6 +1496,7 @@ void proc_ref_get(process_t *p)
 void proc_ref_put(process_t *p)
 {
     if (p != NULL && ref_put(&p->refs)) {
+        (void)ended_add(1);
         call_rcu(&p->rcu, proc_free_rcu);
     }
 }

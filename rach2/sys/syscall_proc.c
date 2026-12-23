@@ -3707,6 +3707,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     if (!parent) {
         return -ESRCH;
     }
+    proc_ended_wait();
     if (fork_delay_begin(parent, &pending, req->flags)) {
         parent->restart_kind = RESTART_NOINTR;
         rc = -EINTR;
