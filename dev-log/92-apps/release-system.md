@@ -449,7 +449,7 @@ On 2026-12-24 `run.sh` ran once in the UEFI guest, from the tenth install's end,
 
 ## The twelfth install
 
-Task 6921 built the system of 98295ec1a, the closed head of `later/twelfth`, with the eleventh install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's alone. A line of `mk/host-fixtures.mk`, which is among the sources of the RDP server, gives the server and the system paths of their own; the server's files are the same.
+Task 6921 built the system of 98295ec1a, the closed head of `later/twelfth`, with the eleventh install as what it replaces. The LENOVO runs it since 04:49 on 24 December 2026 (UTC+6). Its changes are the kernel's alone. A line of `mk/host-fixtures.mk`, which is among the sources of the RDP server, gives the server and the system paths of their own; the server's files are the same.
 
 | | |
 |---|---|
@@ -464,6 +464,22 @@ No program changes. The verbs of run.sh are the seventh install's. The way back 
 A kernel carries the number of the commit it was built from. A build of the same tree under another commit has another digest, so the values are taken from a build of the closed head itself.
 
 On 2026-12-24 `run.sh` ran once in the UEFI guest, from the eleventh install's end, all in memory, and passed: `load` with the 20 paths deleted first in 7 s, `trial` in 27 s, `commit` in 128 s and `back` in 29 s. `commit` ended with `volumes`, and `e2fsck` found nothing on either volume. The 19 power cuts and `try` and `untry` with these values did not run.
+
+## The thirteenth install
+
+Task 6899 built the system of 596069cf3, the closed head of `later/thirteenth`, with the twelfth install as what it replaces. The LENOVO does not have it yet. Its changes are the kernel's alone, but for one sentence of `nix/Readme.md`, which gives the system a path of its own: 433fd7458, the head below it, gives the twelfth's.
+
+| | |
+|---|---|
+| System | `/nix/store/x2hpp7m5nla36ff4r0i11lvmdffwg07i-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `0838f347a7b258423e01498e6dbe064b971b2d14420ada7ff52cbed474863798`, the same from either head |
+| Store paths that `8hd7jxv2` lacks | 5: an export of 10,941,000 bytes, 13,484 KiB and 1,084 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `8hd7jxv2` with `728ef883d329`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-13/`.
+
+`try` and `untry` are for a kernel alone on the thirteenth system. They use its twin, `/nix/store/vb3hcbzgxxi0j9gz2xagybj2fz4r6iyc-nixos-system-rach2-27.05pre-git`, built with one empty line more in `nix/Readme.md`: 5 paths, an export of 10,941,000 bytes, 13,484 KiB and 1,084 inodes.
+
+The build was checked against the twelfth's: the tree of 98295ec1a with the four files of `krffs/` from the twelfth's own sources gives `8hd7jxv2` again. In both exports each path comes after those it names. `run.sh` has not run with these values, in the guest or on the LENOVO.
 
 ## The lock's trial
 
