@@ -13,7 +13,6 @@
  * its first interface.
  */
 
-#include "../../idle_timer.h"
 #include "netdev.h"
 #include "e1000.h"
 #include "rtl8139.h"

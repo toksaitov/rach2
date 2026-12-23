@@ -47,6 +47,11 @@ int usb_init(void);
  */
 void usb_thread_start(void);
 
+/** Whether a controller runs, so that the pump may have work, which only a
+ * holder of the big lock may ask (`usb_idle_ticks`). Any context, with no
+ * lock. */
+int usb_running(void);
+
 /** Whether the USB thread has started and the scheduler can run it, which it
  * cannot under the kernel's debug shell. Any context. */
 int usb_thread_runs(void);
@@ -55,7 +60,8 @@ int usb_thread_runs(void);
  * Run the stack: advance each controller's clock by the time since its last
  * advance, drain its events and step the devices.
  *
- * Called from the boot processor's tick, with interrupts off, which skips
+ * Called from the boot processor's tick and its services' timer, with
+ * interrupts off, which skip
  * the call while another processor holds the big lock; it takes what the
  * controllers have left and returns, and does nothing before `usb_init` has
  * brought a controller up or after `usb_stop`.

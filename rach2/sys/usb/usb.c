@@ -140,7 +140,7 @@ void usb_report_controllers(void)
  * the boot, and there is nothing to poll until a controller has been found and
  * started.
  */
-static int usb_up;
+static volatile int usb_up;
 
 static void usb_interrupts_start(void);
 
@@ -399,6 +399,11 @@ static uint32_t thread_grace(void)
 #else
     return 0;
 #endif
+}
+
+int usb_running(void)
+{
+    return usb_up;
 }
 
 int usb_thread_runs(void)

@@ -3681,8 +3681,8 @@ static void idle_halt(int stop_tick)
  * while the processor is still marked idle.
  * The drain needs the big lock: a caller without it, the idle task, tries
  * the lock, and when another processor holds it leaves the backlog to that
- * holder, whose call's exit drains it, or to the next tick that has the
- * lock, and halts.
+ * holder, whose call's exit drains it, or to the backlog's timer
+ * (network/ip/ip.c), and halts.
  * Those datagrams are this machine's own, a delivery can be what makes a
  * process runnable, and nothing else is going to run to deliver them. A
  * call that sleeps inside, a blocking connect or a send that waits for the

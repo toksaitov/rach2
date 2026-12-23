@@ -126,6 +126,10 @@ void klog_flush(void);
 /** Whether records are kept for later. */
 int klog_kept(void);
 
+/** Whether `klog_flush` has something to write out: records kept, or held for
+ * netconsole. Any context, with no lock. */
+int klog_owed(void);
+
 /**
  * Run `attach`, which attaches a line to the serial console
  * (`serial_line_attach`), and write every record the ring then holds to the

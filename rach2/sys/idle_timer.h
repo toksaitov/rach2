@@ -1,4 +1,5 @@
-/* Deadlines of the boot processor's device and protocol services. */
+/* Deadlines of the boot processor's services that have no timer of their
+ * own. */
 #ifndef _IDLE_TIMER_H_
 #define _IDLE_TIMER_H_
 #include "timer.h"
@@ -21,11 +22,11 @@
 /* Each query returns the ticks until its next service, from 1 to TICK_HZ.
  * A one-tick request retains a separate one-millisecond poll event.
  * TICK_HZ is also the clock maintenance bound when the service has no work.
- * The caller holds the big lock with interrupts off; a service whose state
- * changes outside it takes its own lock. Queries leave that state alone. */
+ * Interrupts are off. Only `usb_idle_ticks` needs the big lock; every other
+ * takes a lock of its own or reads one word, since each idle entry of every
+ * processor asks it. Queries leave the state alone. */
 uint32_t usb_idle_ticks(void);
 uint32_t ata_idle_ticks(void);
 uint32_t block_request_idle_ticks(void);
 uint32_t block_lag_idle_ticks(void);
-uint32_t kmsg_idle_ticks(void);
 #endif
