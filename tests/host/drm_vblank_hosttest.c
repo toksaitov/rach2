@@ -12,6 +12,7 @@
  * host-deps: tests/host/compat/mutex_none.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/work_host.c
  *
  * The fake driver has two CRTCs, each with a primary plane, an encoder and
  * a connector with the Lenovo panel's EDID; the first also has CRCs. A
@@ -38,6 +39,8 @@
  * two planes' independent fences listened to in order, with the second
  * engine finishing first, each wait's own timeout and no later wait after
  * a timeout, even if the first signals before the worker runs (80-78);
+ * the drivers' works, each at its own time through one timer, and the queue
+ * of a picture and of a mode set;
  * connector forcing, the EDID override, and the CRC files' source,
  * entries, lines and overflow (76-5b.4); times of vblanks that never go
  * back, from a frame counter and a scanout position whose second reading
@@ -1016,8 +1019,8 @@ static void plane_wait_begin(struct plane_wait_case *c, uint32_t timeout_ms)
     req_add(&r, &primary[0].base, mc->prop_in_fence_fd, (uint64_t)c->fd[0]);
     req_add(&r, &primary[1].base, mc->prop_fb_id, fb_b);
     req_add(&r, &primary[1].base, mc->prop_in_fence_fd, (uint64_t)c->fd[1]);
-    CHECK(req_commit(&r, DRM_MODE_ATOMIC_NONBLOCK, 0) == 0 && works && tail_waits == 0 &&
-              !c->f[0].base.listened && !c->f[1].base.listened,
+    CHECK(req_commit(&r, DRM_MODE_ATOMIC_NONBLOCK, 0) == 0 && works && works->queue == flip_queue &&
+              tail_waits == 0 && !c->f[0].base.listened && !c->f[1].base.listened,
           "planes: queuing leaves both waits to the worker");
     CHECK(drm_atomic_commit_work() == 0, "planes: the worker begins the first wait");
     CHECK(c->f[0].base.listened && c->f[0].enables == 1 && c->f[0].base.cbs &&
@@ -1470,6 +1473,78 @@ static void row_unplug(void)
 }
 
 /** Run the rows. */
+/* The late work's row: four works, and the order in which they ran. */
+static struct drm_work late[4];
+static int late_ran[16], nlate, late_again;
+
+/** Note which work ran; the last queues itself again `late_again` times. */
+static void late_fn(struct drm_work *work)
+{
+    CHECK(nlate < 16 && !work->queued, "late: a work that runs is off the queue");
+    late_ran[nlate++ & 15] = (int)(work - late);
+    if (work == &late[3] && late_again) {
+        late_again--;
+        drm_dev_work_later_ms(&dev, work, 20);
+    }
+}
+
+/** Let `ms` milliseconds pass, then run what is due: how many works ran. */
+static int late_after(int ms)
+{
+    model_now_ns += (int64_t)ms * 1000000;
+    return drm_atomic_commit_work();
+}
+
+/** The drivers' works share one timer: a later work does not put a sooner one
+ * off, a sooner one comes before a later, a cancelled one does not run and
+ * leaves the rest their times, one that waits keeps the sooner of two times,
+ * and one queues itself again. A picture and a mode set have the queues of
+ * their own that let them pass the late work. */
+static void row_late_work(void)
+{
+    uint32_t refs = dev.refs;
+    struct req r;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        late[i].fn = late_fn;
+    }
+    drm_dev_work_later_ms(&dev, &late[0], 40);
+    drm_dev_work_later_ms(&dev, &late[1], 200);
+    drm_dev_work_later_ms(&dev, &late[2], 20);
+    CHECK(late_after(0) == 0 && late_after(10) == 0, "late: none before its time");
+    CHECK(late_after(20) == 1 && late_ran[0] == 2, "late: the soonest first, queued last");
+    CHECK(late_after(20) == 1 && late_ran[1] == 0, "late: then the next, at its own time");
+    drm_dev_work_later_ms(&dev, &late[0], 40);
+    drm_dev_work_later_ms(&dev, &late[2], 100);
+    CHECK(drm_dev_work_cancel(&late[0]) == 1 && drm_dev_work_cancel(&late[0]) == 0,
+          "late: a work is called off once");
+    CHECK(late_after(60) == 0, "late: a work called off does not run");
+    drm_dev_work_later_ms(&dev, &late[2], 500);
+    CHECK(late_after(60) == 1 && late_ran[2] == 2, "late: a work keeps the sooner of two times");
+    drm_dev_work_later(&dev, &late[1]);
+    CHECK(late_after(0) == 1 && late_ran[3] == 1, "late: a work that waits is brought forward");
+    CHECK(late_after(1000) == 0, "late: and its first time is gone");
+    late_again = 2;
+    drm_dev_work_later(&dev, &late[3]);
+    CHECK(late_after(0) == 1 && late_after(5) == 0 && late_after(20) == 1 && late_after(30) == 1 &&
+              late_after(1000) == 0 && nlate == 7,
+          "late: a work queues itself again, twice");
+    CHECK(dev.refs == refs && !dev_works && !late_set, "late: no hold on the device is left");
+
+    req_flip(&r, 0, fb_a);
+    req_add(&r, &crtc[0].base, mc->prop_active, 0);
+    CHECK(req_commit(&r, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_ATOMIC_ALLOW_MODESET, 0) == 0 &&
+              works && works->queue == modeset_queue,
+          "late: a mode set waits on the mode sets' queue");
+    ticks(2);
+    req_flip(&r, 0, fb_a);
+    req_add(&r, &crtc[0].base, mc->prop_active, 1);
+    CHECK(req_commit(&r, DRM_MODE_ATOMIC_ALLOW_MODESET, 0) == 0 && !works,
+          "late: the display is on again");
+    ticks(2);
+}
+
 int main(void)
 {
     int base;
@@ -1489,6 +1564,7 @@ int main(void)
     row_fence_timeout();
     row_plane_fences();
     row_out_fence_fault();
+    row_late_work();
     row_force();
     row_edid_override();
     row_crc();

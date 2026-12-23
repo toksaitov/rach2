@@ -117,8 +117,8 @@ void vgpu_blob_release(struct virtio_gpu_device *vg, struct virtio_gpu_object *b
 
 /**
  * The zap a revoke queued: take every program's mapping of the blob of
- * `work` away. In the commit worker, under the big lock, which the worker
- * took before the work left its queue, so the blob is not yet freed: its
+ * `work` away. A driver's work, under the big lock, which its thread
+ * took before the work left the queue, so the blob is not yet freed: its
  * free cancels the work under the lock first. The zap may sleep for a
  * space's regions' lock, and the blob's last reference go meanwhile; the
  * walk matches mappings by the object's address, which a new object could
@@ -144,7 +144,7 @@ static void revoked_zap(struct drm_work *work)
 /**
  * The transport took the frames of `bo`'s page list back, the device's
  * memory having changed or its VM gone: no fault maps a page of the blob
- * again (`host_phys`), and the commit worker takes every program's mapping
+ * again (`host_phys`), and a driver's work takes every program's mapping
  * of it away, after which the next touch of one raises SIGBUS, as a
  * revoked mapping does on Linux. The zap is queued, not run, since this
  * runs inside a change notice (`map_invalidate`), which must not sleep
@@ -524,7 +524,7 @@ static int32_t blob_map_pages(struct virtio_gpu_device *vg, struct virtio_gpu_ob
  */
 
 /**
- * The commit worker's turn after the transport took back the frames behind
+ * The driver's work after the transport took back the frames behind
  * an object's backing while the device lived, as when the VM's memory under
  * them changed: the device no longer reads what the object holds, so it is
  * stopped, every pending fence failing (`vgpu_kill`), and unplugged, as the
