@@ -149,9 +149,10 @@ struct tgroup {
      * setsid clears it, as on Linux. */
     uint32_t tty_detached;
     /* The pidfds of the process and of its threads, each open one, linked
-     * through their `next` under `pidfd_lock`, which comes after the list
-     * lock and before a wait queue's: an end or a reap wakes the pollers of
-     * those whose id's lifetime it changed (`pidfd_notify`). */
+     * through their `next` under `pidfd_lock`: an end or a reap wakes the
+     * pollers of those whose id's lifetime it changed (`pidfd.h`). A wait
+     * queue's lock is taken under this one, for the wake, and nothing that
+     * takes this one holds another spinlock. */
     struct pidfd *pidfds;
     struct spinlock pidfd_lock;
     struct fork_pending *forks; /* children being built by threads of this group */
