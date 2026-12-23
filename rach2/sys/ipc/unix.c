@@ -125,6 +125,20 @@ struct unix_peerid {
     struct pidfd_ref proc;
 };
 
+struct unix_sock;
+
+/* A bucket of a table of sockets, and a socket's place in one, both under
+ * the bucket's lock: the next socket and the pointer that names this one. */
+struct unix_bucket {
+    struct spinlock lock;
+    struct unix_sock *head;
+};
+struct unix_link {
+    struct unix_bucket *at; /* NULL in none; set once, by its owner's call */
+    struct unix_sock *next;
+    struct unix_sock **pprev;
+};
+
 /* A name as a sockaddr_un has it: `len` bytes of sun_path, 0 for none. An
  * abstract name begins with a NUL byte; a path is kept without its NUL,
  * with one after it. */
@@ -170,23 +184,24 @@ struct unix_msg {
  * A socket. `refs` counts the descriptors' side, one reference however many
  * descriptors share it, which a connection has from its making and keeps on
  * the accept queue; each socket connected to this one; and each call that
- * uses it by a search of the list or as a peer. The references change
+ * uses it by a search of the tables or as a peer. The references change
  * atomically, and the last put frees the record.
  *
- * A socket is on the list while its descriptors' side lasts: `unix_release`
- * takes it off before it marks it closed, and puts that side's reference
- * last. So a socket found on the list has a reference that lasts as long as
- * the hold of table_lock, a put needs no lock, and a search made after a
- * socket was found closed does not find it again, as Linux's
- * unix_release_sock has it (net/unix/af_unix.c:665-749 in 6.18).
+ * A socket is in `sock_table` while its descriptors' side lasts, and in
+ * `name_table` from its bind too: `unix_release` takes it off both before it
+ * marks it closed, and puts that side's reference last. So a socket found in
+ * a bucket has a reference that lasts as long as the hold of the bucket's
+ * lock, a put needs no lock, and a search made after a socket was found
+ * closed does not find it again, as Linux's unix_release_sock has it
+ * (net/unix/af_unix.c:665-749 in 6.18).
  */
 struct unix_sock {
     struct spinlock state_lock; /* state, peer and options */
     struct spinlock queue_lock; /* receive queue and its counts, rcvbuf */
     struct mutex bindlock;      /* a bind across file-system sleeps */
     struct mutex iolock;        /* one receive or queue purge across a copy */
-    struct unix_sock *next;     /* the list, under table_lock */
-    struct unix_sock **pprev;   /* the link that names it */
+    struct unix_link all;       /* its bucket of sock_table, by `inode` */
+    struct unix_link named;     /* its bucket of name_table, once `bound` */
     /* The network namespace it was made in, whose abstract names it alone
      * finds (proc/ns.h). */
     const struct netns *ns;
@@ -197,7 +212,9 @@ struct unix_sock {
     uint32_t inode;
     uint32_t uid; /* its maker's effective uid; an accepted one has the listener's */
     /* The name bind gave it, or for an accepted socket the listener's name,
-     * which it reports; only a `bound` socket is found by its name. */
+     * which it reports; only a `bound` socket is found by its name. Written
+     * under state_lock, and for one in name_table under the bucket's lock
+     * too, so that a holder of either may read it. */
     struct unix_name name;
     int bound;
     int bound_fs; /* bound to a path, whose socket file `fs_ref` holds */
@@ -267,16 +284,41 @@ static int full_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uin
 static const struct file_ops unix_ops = {unix_read,  unix_write, unix_poll, unix_ioctl,
                                          unix_close, NULL,       NULL,      FILE_OPS_UNLOCKED};
 
-/* Order: bindlock or iolock, table_lock, state_lock (two by address),
- * queue_lock, flight_lock, wait queues. No spinlock spans a user copy,
- * backing-file operation, reference release or sleep. */
-static struct spinlock table_lock = SPINLOCK_INIT_NAMED("unix_table");
+/* Order: bindlock or iolock, the lock of one bucket, state_lock (two by
+ * address), queue_lock, flight_lock, wait queues. No spinlock spans a user
+ * copy, backing-file operation, reference release or sleep. */
 static struct spinlock flight_lock = SPINLOCK_INIT_NAMED("unix_flight");
 static struct unix_flight *flights;
 
-/* Every socket whose descriptors' side lasts, and its names, under
- * table_lock. */
-static struct unix_sock *socks;
+/* Policy: the buckets of each table, as many as Linux has for the abstract
+ * names and as many for the paths (UNIX_HASH_SIZE / 2). The locks of a table
+ * are one class; no call holds two. */
+#define UNIX_BUCKETS 256u
+#ifdef RACH2_LOCKDEP
+static struct lockdep_key socks_key, names_key;
+#define UNIX_BUCKET(name, key) {{0, {name, key, 0, 0}}, NULL}
+#else
+#define UNIX_BUCKET(name, key) {{0}, NULL}
+#endif
+#define UNIX_4(name, key) \
+    UNIX_BUCKET(name, key), UNIX_BUCKET(name, key), UNIX_BUCKET(name, key), UNIX_BUCKET(name, key)
+#define UNIX_16(name, key) \
+    UNIX_4(name, key), UNIX_4(name, key), UNIX_4(name, key), UNIX_4(name, key)
+#define UNIX_64(name, key) \
+    UNIX_16(name, key), UNIX_16(name, key), UNIX_16(name, key), UNIX_16(name, key)
+
+/* Every socket whose descriptors' side lasts, by its inode number, and how
+ * many there are, changed atomically. */
+static struct unix_bucket sock_table[UNIX_BUCKETS] = {
+    UNIX_64("unix_socks", &socks_key), UNIX_64("unix_socks", &socks_key),
+    UNIX_64("unix_socks", &socks_key), UNIX_64("unix_socks", &socks_key)};
+static volatile unsigned int sock_count;
+
+/* The bound ones among them: by the hash of an abstract name and the type
+ * (`name_bucket`), or by the inode number of a path's socket file. */
+static struct unix_bucket name_table[UNIX_BUCKETS] = {
+    UNIX_64("unix_names", &names_key), UNIX_64("unix_names", &names_key),
+    UNIX_64("unix_names", &names_key), UNIX_64("unix_names", &names_key)};
 
 /* The messages whose descriptors are being closed, first to last, and
  * whether a call is closing them now (`msg_free`). */
@@ -286,22 +328,44 @@ static int reaping;
 
 void unix_init(void)
 {
-    socks = NULL;
     reap_head = NULL;
     reap_tail = NULL;
     reaping = 0;
     flights = NULL;
 }
 
-/** Add a reference to a socket that the caller has one of, or that is on the
- * list, whose lock it holds. */
-static void unix_get(struct unix_sock *s)
+/** Add `by`, which may be the unsigned form of -1, to the count `n` in one
+ * step: the count it had. */
+static unsigned int count_add(volatile unsigned int *n, unsigned int by)
 {
     unsigned int old;
 
     do {
-        old = *(volatile unsigned int *)&s->refs;
-    } while (arch_atomic_cmpxchg(&s->refs, old, old + 1u) != old);
+        old = *n;
+    } while (arch_atomic_cmpxchg(n, old, old + by) != old);
+    return old;
+}
+
+/** Add a reference to a socket that the caller has one of, or that is in a
+ * bucket whose lock it holds. */
+static void unix_get(struct unix_sock *s)
+{
+    (void)count_add(&s->refs, 1u);
+}
+
+/** The bucket of `sock_table` of the inode number `ino`. */
+static struct unix_bucket *sock_bucket(uint32_t ino)
+{
+    return &sock_table[ino % UNIX_BUCKETS];
+}
+
+/** Put `s` in the bucket `b`, whose lock the caller holds, by its place `l`. */
+static void link_add(struct unix_sock *s, struct unix_link *l, struct unix_bucket *b)
+{
+    l->at = b;
+    l->next = b->head;
+    l->pprev = &b->head;
+    b->head = s;
 }
 
 /** Lock two sockets in address order, once for a self connection, with
@@ -419,31 +483,51 @@ static int nonblocking(const fd_entry_t *e, int flags)
 
 int unix_inode_used(uint32_t ino)
 {
+    struct unix_bucket *b = sock_bucket(ino);
     const struct unix_sock *s;
-    int used = 0;
-    uint32_t flags = spin_lock_irqsave(&table_lock);
+    uint32_t flags = spin_lock_irqsave(&b->lock);
 
-    for (s = socks; s; s = s->next) {
-        if (s->inode == ino) {
-            used = 1;
-            break;
-        }
+    for (s = b->head; s && s->inode != ino; s = s->all.next) {
     }
-    spin_unlock_irqrestore(&table_lock, flags);
-    return used;
+    spin_unlock_irqrestore(&b->lock, flags);
+    return s != NULL;
 }
 
 int unix_count(void)
 {
-    const struct unix_sock *s;
-    int n = 0;
-    uint32_t flags = spin_lock_irqsave(&table_lock);
+    return (int)sock_count;
+}
 
-    for (s = socks; s; s = s->next) {
-        n++;
+/** The row of `s`, which is in the bucket whose lock the caller holds, into
+ * `*row`. */
+static void row_of(struct unix_sock *s, struct unix_row *row)
+{
+    struct unix_sock *peer;
+
+    spin_lock(&s->state_lock);
+    row->refs = s->refs;
+    row->type = s->type;
+    row->listening = s->state == US_LISTENING;
+    row->connected = s->state == US_CONNECTED;
+    row->inode = s->inode;
+    row->uid = s->uid;
+    peer = s->peer;
+    row->peer = peer && !peer->closed ? peer->inode : 0;
+    spin_lock(&s->queue_lock);
+    row->rqueue = s->state == US_LISTENING ? s->acc_len : s->rq_bytes;
+    spin_unlock(&s->queue_lock);
+    row->wqueue = 0;
+    if (s->state == US_LISTENING) {
+        row->wqueue = (uint32_t)s->backlog;
+    } else if (peer) {
+        spin_lock(&peer->queue_lock);
+        row->wqueue = peer->rq_bytes;
+        spin_unlock(&peer->queue_lock);
     }
-    spin_unlock_irqrestore(&table_lock, flags);
-    return n;
+    row->name_len = s->name.len;
+    k_memcpy(row->path, s->name.path, s->name.len);
+    row->path[s->name.len] = '\0';
+    spin_unlock(&s->state_lock);
 }
 
 int unix_snapshot(struct unix_row **rows)
@@ -451,7 +535,7 @@ int unix_snapshot(struct unix_row **rows)
     struct unix_sock *s;
     struct unix_row *out;
     int n = 0, room = unix_count();
-    uint32_t flags;
+    uint32_t i, flags;
 
     *rows = NULL;
     if (room == 0) {
@@ -461,40 +545,15 @@ int unix_snapshot(struct unix_row **rows)
     if (!out) {
         return -1;
     }
-    flags = spin_lock_irqsave(&table_lock);
-    for (s = socks; s && n < room; s = s->next) {
-        struct unix_sock *peer;
-
-        if (s->ns != proc_netns(current_proc)) {
-            continue;
+    for (i = 0; i < UNIX_BUCKETS && n < room; i++) {
+        flags = spin_lock_irqsave(&sock_table[i].lock);
+        for (s = sock_table[i].head; s && n < room; s = s->all.next) {
+            if (s->ns == proc_netns(current_proc)) {
+                row_of(s, &out[n++]);
+            }
         }
-        spin_lock(&s->state_lock);
-        out[n].refs = s->refs;
-        out[n].type = s->type;
-        out[n].listening = s->state == US_LISTENING;
-        out[n].connected = s->state == US_CONNECTED;
-        out[n].inode = s->inode;
-        out[n].uid = s->uid;
-        peer = s->peer;
-        out[n].peer = peer && !peer->closed ? peer->inode : 0;
-        spin_lock(&s->queue_lock);
-        out[n].rqueue = s->state == US_LISTENING ? s->acc_len : s->rq_bytes;
-        spin_unlock(&s->queue_lock);
-        out[n].wqueue = 0;
-        if (s->state == US_LISTENING) {
-            out[n].wqueue = (uint32_t)s->backlog;
-        } else if (peer) {
-            spin_lock(&peer->queue_lock);
-            out[n].wqueue = peer->rq_bytes;
-            spin_unlock(&peer->queue_lock);
-        }
-        out[n].name_len = s->name.len;
-        k_memcpy(out[n].path, s->name.path, s->name.len);
-        out[n].path[s->name.len] = '\0';
-        spin_unlock(&s->state_lock);
-        n++;
+        spin_unlock_irqrestore(&sock_table[i].lock, flags);
     }
-    spin_unlock_irqrestore(&table_lock, flags);
     *rows = out;
     return n;
 }
@@ -509,11 +568,13 @@ uint32_t unix_inode(const fd_entry_t *e)
     return sock_of(e)->inode;
 }
 
-/** A new unconnected socket of `type`, the caller's, on the list with the
- * descriptors' reference; NULL when the heap has no room. */
+/** A new unconnected socket of `type`, the caller's, in `sock_table` with
+ * the descriptors' reference; NULL when the heap has no room. */
 static struct unix_sock *unix_alloc(int type)
 {
     struct unix_sock *s = kzalloc(sizeof(*s));
+    struct unix_bucket *b;
+    uint32_t flags;
 
     if (!s) {
         return NULL;
@@ -535,17 +596,14 @@ static struct unix_sock *unix_alloc(int type)
     spin_lock_init(&s->queue_lock, "unix_queue");
     mutex_init(&s->bindlock, "unix_bind");
     mutex_init(&s->iolock, "unix_io");
-    {
-        uint32_t flags = spin_lock_irqsave(&table_lock);
-
-        s->next = socks;
-        s->pprev = &socks;
-        if (socks) {
-            socks->pprev = &s->next;
-        }
-        socks = s;
-        spin_unlock_irqrestore(&table_lock, flags);
+    b = sock_bucket(s->inode);
+    flags = spin_lock_irqsave(&b->lock);
+    if (b->head) {
+        b->head->all.pprev = &s->all.next;
     }
+    link_add(s, &s->all, b);
+    spin_unlock_irqrestore(&b->lock, flags);
+    (void)count_add(&sock_count, 1u);
     return s;
 }
 
@@ -578,12 +636,8 @@ static struct unix_peerid *peerid_new(void)
  * NULL. Any context. */
 static struct unix_peerid *peerid_get(struct unix_peerid *id)
 {
-    unsigned int old;
-
     if (id) {
-        do {
-            old = id->refs;
-        } while (arch_atomic_cmpxchg(&id->refs, old, old + 1u) != old);
+        (void)count_add(&id->refs, 1u);
     }
     return id;
 }
@@ -592,15 +646,7 @@ static struct unix_peerid *peerid_get(struct unix_peerid *id)
  * go. Process context, with no spinlock held. */
 static void peerid_put(struct unix_peerid *id)
 {
-    unsigned int old;
-
-    if (!id) {
-        return;
-    }
-    do {
-        old = id->refs;
-    } while (arch_atomic_cmpxchg(&id->refs, old, old - 1u) != old);
-    if (old == 1) {
+    if (id && count_add(&id->refs, ~0u) == 1) {
         pidfd_ref_put(&id->proc);
         kfree(id);
     }
@@ -959,33 +1005,40 @@ static void purge(struct unix_sock *s)
 }
 
 /** Drop a reference to `s`; the last frees it. `unix_release` has ended it
- * by then, so it is on no list and nothing is on its queue. No socket
+ * by then, so it is in no table and nothing is on its queue. No socket
  * spinlock is held. */
 static void unix_put(struct unix_sock *s)
 {
-    unsigned int old;
-
-    do {
-        old = *(volatile unsigned int *)&s->refs;
-    } while (arch_atomic_cmpxchg(&s->refs, old, old - 1u) != old);
-    if (old == 1) {
+    if (count_add(&s->refs, ~0u) == 1) {
         peerid_put(s->peerid);
         kfree(s);
     }
 }
 
-/** Take `s` off the list, where no search finds it from now on: an abstract
- * name is free at once, and the socket file of a path stays until it is
- * removed, as in Linux. */
+/** Take `s` out of the tables, so that no search finds it from now on: an
+ * abstract name is free at once, and the socket file of a path stays until it
+ * is removed, as in Linux. No bind of `s` is under way. */
 static void unlist(struct unix_sock *s)
 {
-    uint32_t flags = spin_lock_irqsave(&table_lock);
+    struct unix_bucket *b = s->named.at;
+    uint32_t flags;
 
-    *s->pprev = s->next;
-    if (s->next) {
-        s->next->pprev = s->pprev;
+    if (b) {
+        flags = spin_lock_irqsave(&b->lock);
+        *s->named.pprev = s->named.next;
+        if (s->named.next) {
+            s->named.next->named.pprev = s->named.pprev;
+        }
+        spin_unlock_irqrestore(&b->lock, flags);
     }
-    spin_unlock_irqrestore(&table_lock, flags);
+    b = s->all.at;
+    flags = spin_lock_irqsave(&b->lock);
+    *s->all.pprev = s->all.next;
+    if (s->all.next) {
+        s->all.next->all.pprev = s->all.pprev;
+    }
+    spin_unlock_irqrestore(&b->lock, flags);
+    (void)count_add(&sock_count, ~0u);
 }
 
 static void unix_release(struct unix_sock *s, int embryo);
@@ -1013,7 +1066,7 @@ static void drop_embryos(struct unix_sock *s)
  * The end of the descriptors' side of `s`, at its last close, with `embryo`
  * of a connection never accepted, or by a call that made `s` and fails.
  *
- * The socket leaves the list first (`struct unix_sock`). A connected peer
+ * The socket leaves the tables first (`struct unix_sock`). A connected peer
  * sees the end of input; unread data, or a connection that was never
  * accepted, gives it ECONNRESET as well, as in Linux. The queue is dropped
  * now, and takes nothing more, since a send judges `closed` in the hold that
@@ -1409,75 +1462,128 @@ static int32_t put_name(uintptr_t addr, uintptr_t lenp, const struct unix_name *
     return 0;
 }
 
+/** The bucket of `name_table` of the abstract name `n` of a socket of
+ * `type`, as Linux hashes both (af_unix.c:215-226 in 6.18). */
+static struct unix_bucket *name_bucket(const struct unix_name *n, int type)
+{
+    uint32_t i, hash = (uint32_t)type;
+
+    for (i = 0; i < n->len; i++) {
+        hash = hash * 31u + (uint8_t)n->path[i];
+    }
+    return &name_table[(hash ^ (hash >> 8) ^ (hash >> 16)) % UNIX_BUCKETS];
+}
+
+/** The socket of `type` in the namespace `ns` that is bound to the abstract
+ * name `n`, whose bucket is `b`, or NULL. The caller holds the lock of `b`. */
+static struct unix_sock *find_abstract(const struct unix_bucket *b, const struct unix_name *n,
+                                       int type, const struct netns *ns)
+{
+    struct unix_sock *s;
+
+    for (s = b->head; s; s = s->named.next) {
+        if (!s->bound_fs && s->type == type && s->ns == ns && same_name(&s->name, n)) {
+            break;
+        }
+    }
+    return s;
+}
+
+/** The socket bound to the socket file of inode number `ino` on the mount
+ * `mnt`, whatever its type, with a reference the caller puts, or NULL. The
+ * caller holds the file, whose number and mount then are no other's. */
+static struct unix_sock *find_file(const struct vfs_mount *mnt, uint32_t ino)
+{
+    struct unix_bucket *b = &name_table[ino % UNIX_BUCKETS];
+    struct unix_sock *s;
+    uint32_t flags = spin_lock_irqsave(&b->lock);
+
+    for (s = b->head; s; s = s->named.next) {
+        if (s->bound_fs && s->fs_ino == ino &&
+            vfs_mount_base(s->fs_ref.mnt) == vfs_mount_base(mnt)) {
+            unix_get(s);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&b->lock, flags);
+    return s;
+}
+
 /**
  * The live socket bound to `n`, with a reference the caller puts, or NULL
  * with the reason in `*err`. An abstract name is found among the sockets of
  * `type` of the caller's network namespace, as in Linux; a path is found
- * through its socket file, of any type. A socket's name is written under
- * table_lock before it is found. The socket may be closed by the time the
- * caller takes its state lock; the caller then puts it and looks again.
+ * through its socket file, of any type, which the walk needs the big lock
+ * for. The socket may be closed by the time the caller takes its state lock;
+ * the caller then puts it and looks again.
  */
 static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *err)
 {
-    struct unix_sock *s, *found = NULL;
-    struct vfs_mount *mnt = NULL;
-    uint32_t ino = 0, flags;
+    struct unix_sock *s;
 
-    if (!abstract(n)) {
+    *err = -ECONNREFUSED;
+    if (abstract(n)) {
+        struct unix_bucket *b = name_bucket(n, type);
+        uint32_t flags = spin_lock_irqsave(&b->lock);
+
+        s = find_abstract(b, n, type, proc_netns(current_proc));
+        if (s) {
+            unix_get(s);
+        }
+        spin_unlock_irqrestore(&b->lock, flags);
+    } else {
+        struct vfs_ref file;
+        uint32_t ino;
         int32_t rc;
 
+        s = NULL;
         bkl_enter();
-        rc = fs_socket_lookup(n->path, &mnt, &ino);
-        if (rc != 0) {
+        rc = fs_socket_lookup(n->path, &file, &ino);
+        if (rc == 0) {
+            s = find_file(file.mnt, ino);
+            vfs_ref_release(&file);
+        } else {
             *err = rc;
-            bkl_exit();
-            return NULL;
         }
-    }
-    flags = spin_lock_irqsave(&table_lock);
-    for (s = socks; s; s = s->next) {
-        if (s->bound &&
-            (abstract(n) ? (!s->bound_fs && s->type == type && same_name(&s->name, n) &&
-                            s->ns == proc_netns(current_proc))
-                         : (s->bound_fs && vfs_mount_base(s->fs_ref.mnt) == vfs_mount_base(mnt) &&
-                            s->fs_ino == ino))) {
-            unix_get(s);
-            found = s;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&table_lock, flags);
-    if (!abstract(n)) {
         bkl_exit();
     }
-    if (!found) {
-        *err = -ECONNREFUSED;
-    }
-    return found;
+    return s;
 }
 
-/** Claim an abstract name under the name table lock and the socket's state
- * lock; bindlock is held. Return -EADDRINUSE if another live socket owns it. */
+/** Give `s`, whose bind lock the caller holds, the name `n`, in the bucket
+ * `b`, whose lock the caller holds too; with `file` the name is a path, whose
+ * socket file is `file` of inode number `ino`. */
+static void name_set(struct unix_sock *s, const struct unix_name *n, struct unix_bucket *b,
+                     const struct vfs_ref *file, uint32_t ino)
+{
+    spin_lock(&s->state_lock);
+    if (file) {
+        s->fs_ref = *file;
+        s->fs_ino = ino;
+        s->bound_fs = 1;
+    }
+    s->name = *n;
+    s->bound = 1;
+    spin_unlock(&s->state_lock);
+    if (b->head) {
+        b->head->named.pprev = &s->named.next;
+    }
+    link_add(s, &s->named, b);
+}
+
+/** Bind `s`, whose bind lock the caller holds, to the abstract name `n`: 0,
+ * or -EADDRINUSE when another socket of its type and namespace has it. The
+ * test and the binding are one hold of the bucket's lock. */
 static int32_t bind_abstract(struct unix_sock *s, const struct unix_name *n)
 {
-    struct unix_sock *o;
-    int32_t rc = 0;
-    uint32_t flags = spin_lock_irqsave(&table_lock);
+    struct unix_bucket *b = name_bucket(n, s->type);
+    uint32_t flags = spin_lock_irqsave(&b->lock);
+    int32_t rc = find_abstract(b, n, s->type, s->ns) ? -EADDRINUSE : 0;
 
-    for (o = socks; o; o = o->next) {
-        if (o->bound && !o->bound_fs && o->type == s->type && o->ns == s->ns &&
-            same_name(&o->name, n)) {
-            rc = -EADDRINUSE;
-            break;
-        }
-    }
     if (rc == 0) {
-        spin_lock(&s->state_lock);
-        s->name = *n;
-        s->bound = 1;
-        spin_unlock(&s->state_lock);
+        name_set(s, n, b, NULL, 0);
     }
-    spin_unlock_irqrestore(&table_lock, flags);
+    spin_unlock_irqrestore(&b->lock, flags);
     return rc;
 }
 
@@ -1486,15 +1592,13 @@ static int32_t bind_abstract(struct unix_sock *s, const struct unix_name *n)
  * every one is taken. */
 static int32_t autobind(struct unix_sock *s)
 {
-    static uint32_t order;
+    static volatile unsigned int order;
     static const char hex[] = "0123456789abcdef";
     struct unix_name n;
-    uint32_t tries, i, v, flags;
+    uint32_t tries, i, v;
 
     for (tries = 0; tries < 0x100000u; tries++) {
-        flags = spin_lock_irqsave(&table_lock);
-        v = order++ & 0xFFFFFu;
-        spin_unlock_irqrestore(&table_lock, flags);
+        v = count_add(&order, 1u) & 0xFFFFFu;
         k_memset(&n, 0, sizeof(n));
         n.len = 6;
         for (i = 0; i < 5; i++) {
@@ -1579,6 +1683,7 @@ static int32_t passcred_name(struct unix_sock *s)
  * 0, or `unix_bind`'s errors but those of the address and the lock. */
 static int32_t bind_name(struct unix_sock *s, const struct unix_name *n)
 {
+    struct unix_bucket *b;
     struct vfs_ref ref;
     uint32_t ino, flags;
     int32_t rc;
@@ -1598,15 +1703,10 @@ static int32_t bind_name(struct unix_sock *s, const struct unix_name *n)
     if (rc != 0) {
         return rc;
     }
-    flags = spin_lock_irqsave(&table_lock);
-    spin_lock(&s->state_lock);
-    s->fs_ref = ref;
-    s->fs_ino = ino;
-    s->bound_fs = 1;
-    s->name = *n;
-    s->bound = 1;
-    spin_unlock(&s->state_lock);
-    spin_unlock_irqrestore(&table_lock, flags);
+    b = &name_table[ino % UNIX_BUCKETS];
+    flags = spin_lock_irqsave(&b->lock);
+    name_set(s, n, b, &ref, ino);
+    spin_unlock_irqrestore(&b->lock, flags);
     return 0;
 }
 
@@ -3780,12 +3880,15 @@ void unix_ns_gone(const struct netns *ns)
 {
     static const struct netns gone;
     struct unix_sock *s;
-    uint32_t flags = spin_lock_irqsave(&table_lock);
+    uint32_t i, flags;
 
-    for (s = socks; s; s = s->next) {
-        if (s->ns == ns) {
-            s->ns = &gone;
+    for (i = 0; i < UNIX_BUCKETS; i++) {
+        flags = spin_lock_irqsave(&sock_table[i].lock);
+        for (s = sock_table[i].head; s; s = s->all.next) {
+            if (s->ns == ns) {
+                s->ns = &gone;
+            }
         }
+        spin_unlock_irqrestore(&sock_table[i].lock, flags);
     }
-    spin_unlock_irqrestore(&table_lock, flags);
 }
