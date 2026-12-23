@@ -893,7 +893,9 @@ static void test_forget_queued(void)
  * While the connection is opening, a reset counts only when it acknowledges
  * the SYN. One without the ACK flag leaves the open as it was, even when its
  * acknowledgement field has the number that acknowledges the SYN, and so
- * does one that acknowledges another number.
+ * does one that acknowledges another number. Any other segment that
+ * acknowledges another number, as the peer's old connection of the pair does,
+ * is reset, and the SYN goes again two ticks later, but once.
  */
 static void test_syn_sent(void)
 {
@@ -916,6 +918,18 @@ static void test_syn_sent(void)
     rx(SELF_PORT, 777, iss, (uint8_t)(F_RST | F_ACK));
     CHECK("a reset that acknowledges another number leaves the open",
           conn->state == TCP_SYN_SENT && conn->so_error == 0 && n_segs == 0);
+
+    rx(SELF_PORT, 777, iss - 5, F_ACK);
+    CHECK("an acknowledgement of another number is reset at that number",
+          conn->state == TCP_SYN_SENT && n_segs == 1 && segs[0].flags == F_RST &&
+              segs[0].seq == iss - 5);
+    CHECK("and the SYN goes again two ticks later", conn->rto_due == TCP_NOW() + 2);
+    conn->retransmits = 1;
+    conn->rto_due = TCP_NOW() + 50;
+    rx(SELF_PORT, 777, iss + 2, (uint8_t)(F_SYN | F_ACK));
+    CHECK("so is a SYN's, and a SYN sent again already keeps its time",
+          conn->state == TCP_SYN_SENT && n_segs == 2 && segs[1].flags == F_RST &&
+              segs[1].seq == iss + 2 && conn->rto_due == TCP_NOW() + 50);
 
     rx(SELF_PORT, 0, iss + 1, (uint8_t)(F_RST | F_ACK));
     CHECK("a reset that acknowledges the SYN refuses the connection",

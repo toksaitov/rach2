@@ -6146,6 +6146,27 @@ static void tcp_rx_syn(struct tcb *tcb, const struct tcp_seg *seg, uint32_t wind
 }
 
 /**
+ * Answer a segment of `flags` that starts at `seq`, occupies `occupied`
+ * numbers and acknowledges `ack_num`, which is not this side's SYN, for `tcb`
+ * in SYN_SENT: with a reset at `ack_num` (RFC 793, page 66), as Linux's
+ * tcp_rcv_synsent_state_process answers it (net/ipv4/tcp_input.c:6728-6745 in
+ * 6.18). The peer still has an old connection of this pair, a TIME_WAIT with
+ * no listener behind it or one from before this machine started again, and
+ * acknowledges that one's numbers to each SYN until the reset ends it. A SYN
+ * not sent again yet goes two ticks later, Linux's TCP_TIMEOUT_MIN, and finds
+ * the pair free.
+ */
+static void tcp_syn_sent_stray(struct tcb *tcb, uint8_t flags, uint32_t seq, uint32_t ack_num,
+                               uint32_t occupied)
+{
+    if (tcb->retransmits == 0) {
+        tcb->rto_due = tcp_due(tcb, 2);
+    }
+    tcp_send_rst_unmatched(tcb->ifindex, tcb->local_ip, tcb->remote_ip, tcb->local_port,
+                           tcb->remote_port, flags, seq, ack_num, occupied);
+}
+
+/**
  * Step the state machine of `tcb` with the segment `seg`. Returns the
  * listener, with a hold, that takes the segment after it, a SYN that opens
  * the pair of a TIME_WAIT again, or NULL when the segment ends here. The
@@ -6305,7 +6326,11 @@ static struct tcb *tcp_rx_tcb(struct tcb *tcb, struct tcp_seg *seg)
             tcb->state = TCP_SYN_RCVD;
             break;
         }
-        if (!((flags & TCP_SYN) && (flags & TCP_ACK)) || ack_num != tcb->snd_nxt) {
+        if ((flags & TCP_ACK) && ack_num != tcb->snd_nxt) {
+            tcp_syn_sent_stray(tcb, flags, seq, ack_num, end - seq);
+            break;
+        }
+        if (!(flags & TCP_SYN) || !(flags & TCP_ACK)) {
             break;
         }
 
