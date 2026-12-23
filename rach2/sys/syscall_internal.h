@@ -28,6 +28,13 @@ extern volatile uint32_t fb_owner_pid;
  */
 void fd_release_backing(fd_entry_t *e);
 
+/** Close `e`, the entry of descriptor `fd` of `table`, which the caller has
+ * marked closing and releasing, at the end of the table: flush it, drop the
+ * table's record locks on its file, release what it holds and free its slot,
+ * as a close does. Takes the big lock itself where an object needs it. May
+ * sleep. */
+void fd_end(fd_table_t *table, int fd, fd_entry_t *e);
+
 /**
  * Take the lock the release of `e`, a descriptor or a copy of one, needs when
  * the release may free a node of the KRFFS root that lost its name: the root's

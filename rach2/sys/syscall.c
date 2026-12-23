@@ -4595,6 +4595,12 @@ void init_syscall(void)
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
+    /* An end takes the big lock in the parts that need it
+     * (`proc_exit_cleanup`). */
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_exit);
+    syscall_unlock(SYSCALL_ABI_NATIVE, sys_exit_group);
+    syscall_unlock(SYSCALL_ABI_IA32, sys_exit_group);
     /* The waits look, and reap, under the list lock and the signal state's,
      * and take the big lock themselves for a signal they judge
      * (`wait_find`). */

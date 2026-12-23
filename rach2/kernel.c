@@ -1090,6 +1090,7 @@ void terminate_current_process(int32_t signo)
         if (!debug_shell_is_home) {
             panic_init_died(); /* never returns */
         }
+        bkl_enter(); /* the end let it go; the shell runs under it */
         init_end_line(pid, current_proc->tg->exit_code);
         console_puts("Init process exited. Returning to kernel debug shell.");
 

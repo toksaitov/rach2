@@ -6879,8 +6879,8 @@ long sys_umount2(isr_params_t *params)
 }
 
 /**
- * Move the root of `q`, the caller or a process that shares its mount
- * namespace and its old root, to `nref`, after pivot_root: its working
+ * Move the root in `fs`, the caller's or that of a process that shares its
+ * mount namespace and its old root, to `nref`, after pivot_root: its working
  * directory's path, which is a path from its root, becomes the same place's
  * path from the new root, or the path from the root of the mount table an
  * outside one keeps (`cwd_outside`); a working directory at the old root
@@ -6888,9 +6888,10 @@ long sys_umount2(isr_params_t *params)
  * the root of the mount table, and `buf` a path page. The path and the root
  * are stored with nothing between them that sleeps.
  */
-static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldroot, char *buf)
+static void pivot_one(struct fs_struct *fs, const struct vfs_ref *nref, const char *oldroot,
+                      char *buf)
 {
-    const char *cwd = proc_cwd(q);
+    const char *cwd = fs_cwd(fs);
     const char *newroot = nref->mnt->covered_path;
     uint32_t ol = oldroot[1] == '\0' ? 0u : (uint32_t)k_strlen(oldroot);
     uint32_t cl = (uint32_t)k_strlen(cwd);
@@ -6912,38 +6913,40 @@ static void pivot_one(process_t *q, const struct vfs_ref *nref, const char *oldr
         }
     }
     vfs_seq_begin();
-    if (home || proc_cwd_set(q, buf) != 0) {
+    if (home || fs_cwd_set(fs, buf) != 0) {
         home = 1;
-        (void)proc_cwd_set(q, "/");
+        (void)fs_cwd_set(fs, "/");
     }
-    vfs_root_set(q, nref->mnt, nref->node);
+    vfs_fs_root_set(fs, nref->mnt, nref->node);
     if (home) {
-        vfs_cwd_set(q, nref->mnt, nref->node);
+        vfs_fs_cwd_set(fs, nref->mnt, nref->node);
     }
     vfs_seq_end();
 }
 
-/** The first process of the mount namespace `ns` whose root is still the
- * old root, the root of `omnt` at `onode`, NULL for the machine's, with a
- * reference to its record; or NULL when none is. The search starts again
- * after each move, since a move may sleep and the list change meanwhile. */
-static process_t *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
-                             const void *onode)
+/** The directories of the first process of the mount namespace `ns` whose root
+ * is still the old root, the root of `omnt` at `onode`, NULL for the
+ * machine's, held (`proc_fs_hold`); or NULL when none is. The search starts
+ * again after each move, since a move may sleep and the list change
+ * meanwhile. */
+static struct fs_struct *pivot_next(const struct mntns *ns, const struct vfs_mount *omnt,
+                                    const void *onode)
 {
     uint32_t flags = tasklist_read_lock();
+    struct fs_struct *fs = NULL;
     struct vfs_ref at;
     process_t *q;
 
     proc_for_each(q)
     {
-        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_mntns(q) == ns &&
-            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode) {
-            proc_ref_get(q);
+        if (q->state != PROC_UNUSED && q->state != PROC_ZOMBIE && proc_in_mntns(q, ns) &&
+            proc_dir_of(q, 1, &at) == 0 && at.mnt == omnt && at.node == onode &&
+            (fs = proc_fs_hold(q)) != NULL) {
             break;
         }
     }
     tasklist_read_unlock(flags);
-    return q;
+    return fs;
 }
 
 /**
@@ -6974,7 +6977,7 @@ long sys_pivot_root(isr_params_t *params)
     uint64_t seq;
     struct pivot_old old;
     char *npath, *opath, *oldroot, *buf;
-    process_t *q;
+    struct fs_struct *fs;
     int32_t rc;
 
     if (!current_proc) {
@@ -7017,9 +7020,9 @@ long sys_pivot_root(isr_params_t *params)
             rc = vfs_pivot_mounts(npath, opath, &since, &nref, &old);
         }
     }
-    while (rc == 0 && (q = pivot_next(ns, old.mnt, old.node)) != NULL) {
-        pivot_one(q, &nref, oldroot, buf);
-        proc_ref_put(q);
+    while (rc == 0 && (fs = pivot_next(ns, old.mnt, old.node)) != NULL) {
+        pivot_one(fs, &nref, oldroot, buf);
+        proc_fs_unhold(fs);
     }
     if (rc == 0) {
         vfs_pivot_done();
@@ -8517,6 +8520,12 @@ static void fd_teardown(fd_table_t *table, int fd, fd_entry_t *e)
     fd_release_objects(e);
     fd_free_after(table, fd, e);
     bkl_exit();
+}
+
+void fd_end(fd_table_t *table, int fd, fd_entry_t *e)
+{
+    (void)fd_close_locks(e, 0);
+    fd_teardown(table, fd, e);
 }
 
 /**
