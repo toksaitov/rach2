@@ -5,9 +5,10 @@ Usage: reads.py [-f N] [-l] DISKS DIR PROGRAM...
 
 For each PROGRAM it reads DIR/PROGRAM.req, the requests that ssd.c recorded,
 and DIR/PROGRAM.json, start.py's counts, and prints how many reads there were,
-their size, how many the drive had at once, how long it was busy, how long the
-program waited by its group's pressure, and what the reads were for: a file's
-data, a block of a file's map, inodes, a directory or the volume's own blocks.
+their size, how many the drive had at once, how long it was busy, how late the
+testing host was with them, how long the program waited by its group's
+pressure, and what the reads were for: a file's data, a block of a file's map,
+inodes, a directory or the volume's own blocks.
 For that it walks the ext2 volumes in the images of DISKS once, and keeps the
 result in DISKS.map beside DIR.
 
@@ -27,6 +28,7 @@ import sys
 IMAGES = ("base.disk", "g/disk.qcow2", "programs.ext2", "gnu.ext2", "disk.qcow2", "programs.qcow2", "gnu.qcow2")
 ENTRY = struct.Struct("<QQQIBcH")
 KINDS = ("data", "map", "inodes", "directory", "volume", "other")
+LEAST, RATE = 73.0, 540.0  # ssd.c's time of a read by itself: us, and bytes in one
 
 
 class Raw:
@@ -289,6 +291,9 @@ def main():
             spent.get(3, 0) + spent.get(4, 0), sum(spent.get(n, 0) for n in range(5, 9)),
             sum(t for n, t in spent.items() if n > 8)))
         print("  a read took %.3f ms at the mean" % (sum(r[1] - r[0] for r in rows) / 1e6 / max(1, len(rows))))
+        late = [(r[1] - r[0]) / 1e3 - LEAST - r[3] / RATE for r in rows if r[6] == 0]
+        print("  the host was late by %.0f us at the mean with a read that came alone, %d times by more than 1 ms" % (
+            sum(late) / max(1, len(late)), sum(us > 1000 for us in late)))
         sizes = {}
         for r in rows:
             sizes[r[3] // 1024] = sizes.get(r[3] // 1024, 0) + 1
