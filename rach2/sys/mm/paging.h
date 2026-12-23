@@ -282,7 +282,9 @@ void paging_set_user(uintptr_t addr, bool user);
  * Set or clear the write bit of the present page at `addr` in `dir`; nothing
  * when the page is not present. The ELF loader makes a page of a segment
  * without write read-only with it, after it has copied the page in through
- * a temporary mapping, so that a user store there faults.
+ * a temporary mapping, so that a user store there faults. The entry is read
+ * and then stored, so the space must be one that no processor runs yet, as
+ * the loader's is: a bit that a processor set between the two would be lost.
  */
 void paging_set_writable(page_dir_t *dir, uintptr_t addr, bool writable);
 
@@ -290,7 +292,8 @@ void paging_set_writable(page_dir_t *dir, uintptr_t addr, bool writable);
  * Allow or forbid instruction fetches from the present page at `addr` in
  * `dir`, by PTE_NOEXEC, which is 0 where the processor has no such bit;
  * nothing when the page is not present. The ELF loader uses it to keep a
- * page of a segment without execute from running.
+ * page of a segment without execute from running. As for
+ * `paging_set_writable`, no processor runs the space yet.
  */
 void paging_set_exec(page_dir_t *dir, uintptr_t addr, bool exec);
 

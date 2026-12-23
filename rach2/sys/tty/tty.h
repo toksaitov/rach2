@@ -180,10 +180,11 @@ void tty_console_thread_start(void);
 
 /** Post `signo` to every live user process of process group `pgid` whose
  * `pgrp_serial` (process.h) is `serial`, the lifetime of the id that the
- * caller holds; a `pgid` of 0 posts nothing. */
+ * caller holds; a `pgid` of 0 posts nothing. The caller holds the big lock,
+ * which a post takes when it has to and would wait for under the list lock. */
 void tty_signal_group(int pgid, uint64_t serial, int signo);
 
-/** `tty_signal_group` for a caller that holds the list lock. */
+/** `tty_signal_group` for a caller that holds the list lock too. */
 void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
 
 /**
