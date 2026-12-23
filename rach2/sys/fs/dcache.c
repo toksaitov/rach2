@@ -10,7 +10,9 @@
 #include "../mm/kheap.h"
 #include "../proc/process.h"
 
-#define DCACHE_BUCKETS        4096u /* a power of two, half the entries */
+#define DCACHE_BUCKETS        4096u /* a power of two, half of DCACHE_LEAST */
+#define DCACHE_PAGES          8u    /* the heap's pages for each name kept */
+#define DCACHE_FORGETS        256u  /* the entries one hold of the lock forgets */
 #define DCACHE_STRIPES        16u
 #define DCACHE_SECOND_CHANCES 16u
 
@@ -58,19 +60,26 @@ static struct bucket_stripe stripes[DCACHE_STRIPES] = {
     {SPINLOCK_INIT_NAMED("dcache_bucket")}, {SPINLOCK_INIT_NAMED("dcache_bucket")},
 };
 
-/** The stripe that guards the bucket selected by `hash`. */
+/** The stripe that guards the bucket selected by `hash`: one for all of a
+ * bucket's entries, since every table's index has the bits it is made of. */
 static struct spinlock *bucket_lock(uint32_t hash)
 {
     return &stripes[(hash ^ (hash >> 8)) & (DCACHE_STRIPES - 1)].lock;
 }
 
-static struct dentry *buckets[DCACHE_BUCKETS];
+/* The three tables in the image, of DCACHE_BUCKETS chains each, which
+ * `dcache_init` replaces by larger ones on a machine with more memory. */
+static struct dentry *first_tables[3][DCACHE_BUCKETS];
+static uint32_t chain_mask = DCACHE_BUCKETS - 1; /* a table's chains, less one */
+static uint32_t limit = DCACHE_LEAST;            /* the most entries kept */
+
+static struct dentry **buckets = first_tables[0];
 /* The entries by their directory, for a forget of all of one directory's
  * (`forget_where`), and the positive ones by their node, for the name of a
  * directory in its parent (`dcache_name_of`), as Linux's dentries keep
  * their children and their parent; so neither reads the whole cache. */
-static struct dentry *dirs[DCACHE_BUCKETS];
-static struct dentry *nodes[DCACHE_BUCKETS];
+static struct dentry **dirs = first_tables[1];
+static struct dentry **nodes = first_tables[2];
 static struct dentry *newest;
 static struct dentry *oldest;
 
@@ -89,6 +98,32 @@ static uint32_t misses;
 /* Moves at every forget; a lookup that saw it move while it slept in the
  * type keeps its answer out of the cache. */
 static uint32_t generation;
+
+void dcache_init(uint32_t heap_pages)
+{
+    uint32_t most = heap_pages / DCACHE_PAGES;
+    uint32_t size = DCACHE_BUCKETS;
+    struct dentry **tables;
+
+    if (most <= DCACHE_LEAST || entries > 0) {
+        return;
+    }
+    if (most > DCACHE_MOST) {
+        most = DCACHE_MOST;
+    }
+    while (size * 2 < most) {
+        size *= 2;
+    }
+    tables = kzalloc(3 * sizeof(*tables) * size);
+    if (!tables) {
+        return;
+    }
+    buckets = tables;
+    dirs = tables + size;
+    nodes = tables + 2 * size;
+    chain_mask = size - 1;
+    limit = most;
+}
 
 /** Whether `mnt` keeps its names in the cache: a type that sets
  * `name_cache` and whose `hold` keeps a node. */
@@ -130,7 +165,7 @@ static struct dentry **chain_of(struct dentry **table, const void *key)
 {
     uint32_t h = (uint32_t)((uintptr_t)key >> 4) * 2654435761u;
 
-    return &table[(h ^ (h >> 16)) & (DCACHE_BUCKETS - 1)];
+    return &table[(h ^ (h >> 16)) & chain_mask];
 }
 
 /** The link of `e` on the chains of `nodes`, with `by_node`, or of
@@ -177,7 +212,7 @@ static struct dentry *find(const struct vfs_mount *mnt, const void *dir, const c
     struct dentry *e;
     uint32_t i;
 
-    for (e = buckets[h & (DCACHE_BUCKETS - 1)]; e; e = e->hnext) {
+    for (e = buckets[h & chain_mask]; e; e = e->hnext) {
         if (e->hash != h || e->mnt != mnt || e->dir != dir || e->len != len) {
             continue;
         }
@@ -223,7 +258,7 @@ static void age_push(struct dentry *e)
  * the counts. Its holds stay until `release`. */
 static void take_out(struct dentry *e)
 {
-    struct dentry **pp = &buckets[e->hash & (DCACHE_BUCKETS - 1)];
+    struct dentry **pp = &buckets[e->hash & chain_mask];
     struct spinlock *lock = bucket_lock(e->hash);
 
     spin_lock(lock);
@@ -315,7 +350,7 @@ static void drain(const struct vfs_mount *mnt)
     }
 }
 
-/** Take old entries out while there are more than DCACHE_LIMIT, onto
+/** Take old entries out while there are more than `limit`, onto
  * the list `*out` for `release_list`. Give recently hit entries up to
  * DCACHE_SECOND_CHANCES passes to the newest end. The caller holds
  * `dcache_lock`. */
@@ -324,7 +359,7 @@ static void trim(struct dentry **out)
     struct dentry *e;
     unsigned int chances = DCACHE_SECOND_CHANCES;
 
-    while (entries > DCACHE_LIMIT && oldest) {
+    while (entries > limit && oldest) {
         struct spinlock *lock;
         int recent;
 
@@ -390,8 +425,8 @@ static void keep(struct vfs_mount *mnt, void *dir, const char *name, uint32_t le
     }
     chain_push(chain_of(dirs, dir), e, 0);
     spin_lock(bucket_lock(h));
-    e->hnext = buckets[h & (DCACHE_BUCKETS - 1)];
-    buckets[h & (DCACHE_BUCKETS - 1)] = e;
+    e->hnext = buckets[h & chain_mask];
+    buckets[h & chain_mask] = e;
     spin_unlock(bucket_lock(h));
     age_push(e);
     entries++;
@@ -556,11 +591,15 @@ void dcache_forget(struct vfs_mount *mnt, void *dir, const char *name)
 
 /** Take every entry of `mnt` for which `dir` is NULL or the directory out
  * of the cache, and put them: a directory's from its chain of `dirs`, a
- * mount's from the list of ages. May sleep. */
+ * mount's from the list of ages. The lock is let go of for a moment after
+ * each DCACHE_FORGETS entries, so that interrupts are not held off for the
+ * length of the list; the big lock, which every writer of the lists holds,
+ * keeps the place in it. May sleep. */
 static void forget_where(struct vfs_mount *mnt, const void *dir)
 {
     struct dentry *out = 0;
     struct dentry *e, *next;
+    uint32_t seen = 0;
     uint32_t flags = spin_lock_irqsave(&dcache_lock);
 
     generation++;
@@ -570,6 +609,10 @@ static void forget_where(struct vfs_mount *mnt, const void *dir)
             take_out(e);
             e->hnext = out;
             out = e;
+        }
+        if (++seen % DCACHE_FORGETS == 0) {
+            spin_unlock_irqrestore(&dcache_lock, flags);
+            flags = spin_lock_irqsave(&dcache_lock);
         }
     }
     spin_unlock_irqrestore(&dcache_lock, flags);
