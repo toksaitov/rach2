@@ -1,0 +1,35 @@
+--- a/rach2/sys/fs/vfs.c
++++ b/rach2/sys/fs/vfs.c
+@@ -3884,6 +3884,7 @@
+         !(flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK)) &&
+         !(current_proc && current_proc->walk_replay) && vfs_seq_read(&seq) &&
+         !path_buf_cwd_moved(path)) {
++        walk_gate(WALK_GATE_UNLOCKED);
+         rc = resolve_cached(kept ? &held : start, seq, kept ? rest : path, flags, out, NULL);
+         if (rc != WALK_FULL) {
+             vfs_stamp_set(seq, 1);
+--- a/dev-log/92-apps/open-locks/measure.c
++++ b/dev-log/92-apps/open-locks/measure.c
+@@ -124,6 +124,22 @@
+ 
+     for (i = 0; i < 1000; i++)
+         walk();
++    if (threads == 1) {
++        char line[1024];
++        FILE *gate = fopen("/sys/kernel/debug/vfs/walk_gate", "r+");
++        if (!gate) fail("walk gate");
++        fprintf(gate, "arm %d count", getpid());
++        fflush(gate);
++        for (i = 0; i < 100; i++) walk();
++        fclose(gate);
++        gate = fopen("/sys/kernel/debug/vfs/walk_gate", "r");
++        if (!gate || !fgets(line, sizeof(line), gate)) fail("gate read");
++        printf("WALKS %s %d %s", fs, operation, line);
++        fclose(gate);
++        gate = fopen("/sys/kernel/debug/vfs/walk_gate", "w");
++        if (!gate) fail("gate off");
++        fputs("off", gate); fclose(gate);
++    }
+     printf("ROW %s %d %d %d\n", fs, operation, threads, LOOPS);
+     counts("BEFORE");
+     atomic_store(&ready, 0);
