@@ -24,14 +24,14 @@ static struct vm_file *vm_dead;
 /* Covers `vm_dead`, which a fault's last reference reaches without the
  * regions' write lock, and each file's count falling to 0 (`vm_file_put`). */
 static struct spinlock vm_dead_lock = SPINLOCK_INIT_NAMED("vm_dead_lock");
-/* Gap candidates examined since boot, which searches in different address
- * spaces add to at once (`gap_count`). */
+/* Regions looked at by searches for a free range since boot, which those of
+ * different address spaces add to at once (`gap_count`). */
 static volatile uint32_t gap_steps;
 /* The pages committed in every address space (`vm_commit_pages`), which
  * changes of the regions of different spaces move at once. */
 static volatile uintptr_t commit_pages;
 
-/** Read the number of gap candidates examined since boot. */
+/** Read the number of regions the searches for a free range looked at. */
 uint32_t vm_gap_steps(void)
 {
     return gap_steps;
@@ -51,8 +51,8 @@ static uint32_t ref_add(volatile uint32_t *p, int delta)
     return (uint32_t)(old + (unsigned int)delta);
 }
 
-/** Add the `n` gap candidates one search examined to `gap_steps`, in one
- * step, since searches in other address spaces run at once. */
+/** Add the `n` regions one search looked at to `gap_steps`, in one step,
+ * since searches in other address spaces run at once. */
 static void gap_count(uint32_t n)
 {
     (void)ref_add(&gap_steps, (int)n);
@@ -278,12 +278,51 @@ static unsigned int vm_height(const vma_t *r)
     return r ? r->height : 0;
 }
 
-/** Recompute the height of a node whose children's heights are current. */
-static void vm_height_update(vma_t *r)
+/** The bytes of the hole below the region `r`, down to the end of the region
+ * before it or, for the first, to address 0. */
+static uintptr_t vm_hole(const vma_t *r)
+{
+    return r->start - (r->prev ? r->prev->end : 0);
+}
+
+/** The largest hole below a region of the subtree `r`, whose children's
+ * `gap` is current. */
+static uintptr_t vm_gap(const vma_t *r)
+{
+    uintptr_t gap = vm_hole(r);
+
+    if (r->left && r->left->gap > gap) {
+        gap = r->left->gap;
+    }
+    if (r->right && r->right->gap > gap) {
+        gap = r->right->gap;
+    }
+    return gap;
+}
+
+/** Recompute the height and the largest hole of a node whose children's are
+ * current and whose neighbour below is linked. */
+static void vm_node_update(vma_t *r)
 {
     unsigned int l = vm_height(r->left), h = vm_height(r->right);
 
-    r->height = 1 + (l > h ? l : h);
+    r->height = (uint8_t)(1 + (l > h ? l : h));
+    r->gap = vm_gap(r);
+}
+
+/** Bring the largest holes of the subtrees that hold `r` up to date after
+ * its start or the end of the region before it moved; `r` may be NULL. */
+static void vm_gap_moved(vma_t *r)
+{
+    uintptr_t gap;
+
+    for (; r; r = r->parent) {
+        gap = vm_gap(r);
+        if (gap == r->gap) {
+            return;
+        }
+        r->gap = gap;
+    }
 }
 
 /** Replace old in its parent's link, or in the tree root, with r. */
@@ -313,8 +352,8 @@ static vma_t *vm_rotate_left(vm_space_t *vm, vma_t *r)
     }
     s->left = r;
     r->parent = s;
-    vm_height_update(r);
-    vm_height_update(s);
+    vm_node_update(r);
+    vm_node_update(s);
     return s;
 }
 
@@ -330,16 +369,17 @@ static vma_t *vm_rotate_right(vm_space_t *vm, vma_t *r)
     }
     s->right = r;
     r->parent = s;
-    vm_height_update(r);
-    vm_height_update(s);
+    vm_node_update(r);
+    vm_node_update(s);
     return s;
 }
 
-/** Restore the AVL height bound from a changed subtree up to the root. */
+/** Restore the AVL height bound, the heights and the largest holes from a
+ * changed subtree up to the root. */
 static void vm_balance(vm_space_t *vm, vma_t *r)
 {
     while (r) {
-        vm_height_update(r);
+        vm_node_update(r);
         if (vm_height(r->left) > vm_height(r->right) + 1) {
             if (vm_height(r->left->right) > vm_height(r->left->left)) {
                 (void)vm_rotate_left(vm, r->left);
@@ -691,7 +731,6 @@ static vma_t *vm_link(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t p
     r->vacant = 0;
     r->parent = parent;
     r->left = r->right = NULL;
-    r->height = 1;
     r->prev = prev;
     r->next = next;
     if (prev) {
@@ -708,7 +747,7 @@ static vma_t *vm_link(vm_space_t *vm, uintptr_t start, uintptr_t end, uint32_t p
     vm->count++;
     vm_grew(vm, type, prot, end - start);
     vm_file_get(file);
-    vm_balance(vm, parent);
+    vm_balance(vm, r); /* its neighbour above is an ancestor */
     return r;
 }
 
@@ -722,6 +761,9 @@ static void vm_delete(vm_space_t *vm, vma_t *r, int hold)
 
     if (!r->left || !r->right) {
         vm_replace(vm, r, r->left ? r->left : r->right);
+        if (r->right) {
+            parent = r->right; /* the neighbour above, whose hole grows */
+        }
     } else {
         s = r->next;
         if (s->parent != r) {
@@ -825,22 +867,21 @@ static int vm_anon_mergeable(const vma_t *r, const vma_t *s)
 static int vm_merge(vm_space_t *vm, vma_t *r)
 {
     vma_t *s = r->next;
-    uintptr_t end;
+    uintptr_t at = r->end;
 
     if (!s || r->end != s->start || r->prot != s->prot || r->type != s->type ||
         !vm_file_same(r->file, s->file) || !vm_policy_equal(r->policy, s->policy) ||
         !vm_pgoff_continues(r, s) || !vm_anon_mergeable(r, s)) {
         return 0;
     }
-    end = s->end;
     if (!r->anon) {
         r->anon = s->anon;
         r->anon_forked = s->anon_forked;
     }
     r->vacant &= s->vacant;
+    r->end = s->end;
     vm_delete(vm, s, 0); /* r holds its file still */
-    vm_grew(vm, r->type, r->prot, end - r->end);
-    r->end = end;
+    vm_grew(vm, r->type, r->prot, r->end - at);
     return 1;
 }
 
@@ -908,7 +949,6 @@ void vm_init(vm_space_t *vm)
     vm_commit_add(-(long)(vm->committed >> VM_PAGE_SHIFT));
     vm_uncounted(vm);
     vm->nguards = 0;
-    vm->gap_len = 0;
     vm->heap_start = vm->brk = vm->stack_limit = vm->mmap_base = 0;
     vm->def_prot = 0;
 }
@@ -980,7 +1020,6 @@ int vm_copy(vm_space_t *dst, const vm_space_t *src)
     dst->nguards = dst->guard_cap = 0;
     dst->count = dst->cap = dst->held = 0;
     vm_uncounted(dst);
-    dst->gap_len = 0;
     dst->def_prot = 0;
     if (vm_nodes_reserve(dst, src->count) != 0) {
         vm_free(dst);
@@ -1114,7 +1153,6 @@ int vm_detach(vm_space_t *vm, uintptr_t start, uintptr_t end)
     vma_t *r, *next, *last;
     uint32_t pieces;
 
-    vm->gap_len = 0;
     if (start >= end) {
         return 0;
     }
@@ -1131,6 +1169,7 @@ int vm_detach(vm_space_t *vm, uintptr_t start, uintptr_t end)
         (void)vm_split(vm, r, end);
         vm_shrank(vm, r->type, r->prot, r->end - start);
         r->end = start;
+        vm_gap_moved(r->next);
         return 0;
     }
     last = vm_lower(vm, end);
@@ -1148,11 +1187,13 @@ int vm_detach(vm_space_t *vm, uintptr_t start, uintptr_t end)
             vm_shrank(vm, r->type, r->prot, end - r->start);
             r->pgoff += (uint32_t)((end - r->start) >> VM_PAGE_SHIFT);
             r->start = end;
+            vm_gap_moved(r);
             break;
         } else {
             vm_detach_piece(vm, r, start, r->end);
             vm_shrank(vm, r->type, r->prot, r->end - start);
             r->end = start;
+            vm_gap_moved(next);
         }
         r = next;
     }
@@ -1398,47 +1439,61 @@ uintptr_t vm_locked(const vm_space_t *vm)
     return vm->locked;
 }
 
-uintptr_t vm_find_free(vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t hi)
+/** The highest region at or below `r` with a hole of `len` bytes or more
+ * below it, or NULL, adding to `*steps` the regions looked at: up the tree
+ * from `r`, and down only into a subtree that has such a hole. */
+static const vma_t *vm_hole_below(const vma_t *r, uintptr_t len, uint32_t *steps)
 {
-    vma_t *r;
-    uintptr_t top, bottom;
-    uint32_t steps = 0;
+    const vma_t *child;
+
+    while (r) {
+        ++*steps;
+        if (vm_hole(r) >= len) {
+            return r;
+        }
+        if (r->left && r->left->gap >= len) {
+            r = r->left;
+            while (r->right && r->right->gap >= len) {
+                ++*steps;
+                r = r->right;
+            }
+            continue;
+        }
+        do {
+            child = r;
+            r = r->parent;
+        } while (r && r->left == child);
+    }
+    return NULL;
+}
+
+uintptr_t vm_find_free(const vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t hi)
+{
+    const vma_t *r, *below;
+    uintptr_t top = hi, bottom;
+    uint32_t steps = 1;
 
     if (len == 0 || hi <= lo || hi - lo < len) {
         return 0;
     }
-    top = hi;
-    if (vm->gap_len && len >= vm->gap_len && lo == vm->gap_lo && hi == vm->gap_hi) {
-        top = vm->gap_top;
-    }
-    vm->gap_lo = lo;
-    vm->gap_hi = hi;
-    vm->gap_len = len;
-    r = vm_lower(vm, top);
+    r = vm_lower(vm, hi);
     if (r && r->start < top) {
         top = r->start;
     }
-    r = r ? r->prev : vm->last;
-    for (;;) {
-        steps++;
-        bottom = r && r->end > lo ? r->end : lo;
-        if (top > bottom && top - bottom >= len) {
-            vm->gap_top = top;
-            gap_count(steps);
-            return top - len;
-        }
-        if (!r || r->start <= lo) {
-            vm->gap_top = lo;
-            gap_count(steps);
-            return 0;
-        }
-        top = r->start;
-        r = r->prev;
+    below = r ? r->prev : vm->last;
+    bottom = below && below->end > lo ? below->end : lo;
+    if (top <= bottom || top - bottom < len) {
+        r = vm_hole_below(below, len, &steps);
+        top = r ? r->start : lo;
+        bottom = r && r->prev && r->prev->end > lo ? r->prev->end : lo;
     }
+    gap_count(steps);
+    return top > bottom && top - bottom >= len ? top - len : 0;
 }
 
 /** Find a top-down mapping, falling back to the whole range bottom-up. */
-uintptr_t vm_find_mmap(vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t base, uintptr_t hi)
+uintptr_t vm_find_mmap(const vm_space_t *vm, uintptr_t len, uintptr_t lo, uintptr_t base,
+                       uintptr_t hi)
 {
     uintptr_t at = vm_find_free(vm, len, lo, base < hi ? base : hi);
     const vma_t *r;
@@ -1551,6 +1606,7 @@ int vm_grow_stack(vm_space_t *vm, uintptr_t page, uintptr_t as_limit)
     }
     vm_grew(vm, r->type, r->prot, growth);
     r->start = page;
+    vm_gap_moved(r);
     r->pgoff -= (uint32_t)(growth >> VM_PAGE_SHIFT);
     return 1;
 }
