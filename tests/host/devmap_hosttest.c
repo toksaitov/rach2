@@ -96,8 +96,9 @@ pte_t *mmu_user_table(page_dir_t *dir, uintptr_t va, int create)
 }
 
 /** `va` when `dir` has its table, else the start of the next table's span. */
-uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va)
+uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end)
 {
+    (void)end;
     if (mmu_user_table(dir, va, 0)) {
         return va;
     }

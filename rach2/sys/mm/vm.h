@@ -343,6 +343,11 @@ typedef struct vma {
      * region merges only with one of the same identity and lends its
      * identity to no neighbour. */
     uint8_t anon_forked;
+    /* 1 when the region allows no access and `mm_note_anon` found no page of
+     * its own in it, so that the next call need not look: only a store by
+     * force (`page_private`) gives it one before a change of its protection,
+     * and both clear this. A split keeps it, and a merge when both had it. */
+    uint8_t vacant;
     struct vma *left, *right, *parent; /* AVL tree links */
     struct vma *prev, *next;           /* address order; next also links spare nodes */
     unsigned int height;               /* subtree height, a leaf's is 1 */

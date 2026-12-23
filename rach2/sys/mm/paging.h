@@ -86,12 +86,14 @@ int paging_frame_group(uintptr_t phys);
 
 /**
  * The first user address at or after `va` whose leaf table `dir` may have
- * of its own: `va` when it has one there, and otherwise the end of the
- * largest span around `va` whose tables it lacks, so that a walk over a
- * sparse region passes an absent upper level in one step. Each
- * architecture's mmu.c defines it.
+ * of its own: `va` when it has one there, and otherwise the end of a
+ * span around `va` whose tables it lacks, so that a walk over a
+ * sparse region passes an absent upper level in one step. `end` is where
+ * the caller's walk ends: spans that begin there or above are not looked
+ * at, though the answer may lie above it. Each architecture's mmu.c defines
+ * it.
  */
-uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va);
+uintptr_t mmu_user_skip(page_dir_t *dir, uintptr_t va, uintptr_t end);
 
 /* Whether a user directory entry may map a huge page, 2 MiB of anonymous
  * memory (cpu.h); 0 where the architecture does not say. */
@@ -842,6 +844,13 @@ struct paging_frame_counts {
  * Pass absent tables as paging_user_count does. */
 void paging_user_frames(page_dir_t *dir, uintptr_t start, uintptr_t end,
                         struct paging_frame_counts *counts);
+
+/** Whether [start, end) of `dir`, in one private region, has a page of the
+ * region's own: a page in swap, a frame marked anonymous (`frame_make_anon`)
+ * or, for a region of no file (`file` 0), any page paging_user_page calls
+ * PAGING_PAGE_FRAME. The walk ends at the first. The caller holds the
+ * regions' lock to write, or to read with the entries' changes kept out. */
+int paging_user_private(page_dir_t *dir, uintptr_t start, uintptr_t end, int file);
 
 struct mm;
 

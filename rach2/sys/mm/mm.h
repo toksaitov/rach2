@@ -445,7 +445,12 @@ struct process;
  * stored into does not count, as Linux's base-page anonymous fault maps its
  * zero page there. Rach2 has no transparent huge pages; Linux's huge zero
  * page prepares anon_vma on a read too, so its ac can differ for such a
- * region. The caller holds the regions' lock as `vm_anon_prepare` asks.
+ * region. A region that allows no access, such as the rest of a large
+ * reservation whose parts an allocator opens one by one, is looked through
+ * once and marked `vacant` when it has none; page tables stay after an
+ * unmap, so that such a look may read millions of empty entries. The caller
+ * holds the regions' lock as `vm_anon_prepare` asks; one that holds it to
+ * read marks no region vacant, since a store by force could come meanwhile.
  */
 void mm_note_anon(struct mm *mm, uintptr_t start, uintptr_t end);
 
