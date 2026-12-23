@@ -4934,14 +4934,14 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
  * without the big lock: a post to one process or thread runs without the big
  * lock (`sig_hold_take`), and so do rt_sigprocmask, the waits and ptrace's
  * requests on a stopped tracee (`signal_state_lock`). It comes after the
- * list lock, under which an end is told and a wait looks, and before the
- * wait queues' and the run queues' locks, which a post takes to wake. A
- * holder of the big lock takes timerfd's `timer_lock` under it to discard
- * or rearm a timer's signal, and the holder of `timer_lock` posts a timer's
- * signal under the big lock, so the two orders meet only under the big
- * lock, and a post without it takes no `timer_lock`: a job-control signal,
- * whose discard reaches the timers, is posted under the big lock
- * (`sig_post_needs_bkl`). It is taken without the lock-order checker
+ * list lock, which a post without the big lock takes first, and before the
+ * wait queues', the threads' own and the run queues' locks, which a post
+ * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under
+ * it to discard or rearm a timer's signal, and the holder of `timer_lock`
+ * posts a timer's signal under the big lock, so the two orders meet only
+ * under the big lock, and a post without it takes no `timer_lock`: a
+ * job-control signal, whose discard reaches the timers, is posted under the
+ * big lock (`sig_post_needs_bkl`). It is taken without the lock-order checker
  * (`raw_spin_lock`), which would see it both above and below `timer_lock`. */
 static struct spinlock sig_lock = SPINLOCK_INIT_NAMED("sig_lock");
 
@@ -5041,7 +5041,7 @@ static void sig_idle_wait(void)
  * (kernel/signal.c:759-773).
  * A wake for a blocked signal marks no work.
  * Make `t` runnable and woken if it sleeps, clearing its timed wake, with
- * the state tested and the deadline cleared under the run queues' lock
+ * the state tested and the deadline cleared under the thread's own lock
  * (`sched_wake_signal`), as signal_wake_up_state wakes through
  * `try_to_wake_up`'s test: a wait queue's waker and this one do not both
  * make it ready. An interruptible wait then calls `signal_pending` to learn

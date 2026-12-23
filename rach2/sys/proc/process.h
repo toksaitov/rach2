@@ -518,8 +518,9 @@ struct process {
      * (`sched_tick`), and the flag clears when the scheduler selects the
      * process or the process blocks again. */
     uint32_t woken;
-    /* A counted wait's wake counter, or NULL. The run queues' lock guards
-     * its lifetime and increments when an event or deadline wakes it. */
+    /* A counted wait's wake counter, or NULL. The thread's own lock
+     * (`pi_lock`) guards its lifetime and increments when an event or
+     * deadline wakes it. */
     uint64_t *wait_wakeups;
     /* The switches away from it while it was blocked or stopped, and while
      * it could still run, counted by `schedule`: /proc's
@@ -824,12 +825,13 @@ struct process {
     uint32_t sched_slice;
     /* The fair class's entity of an ordinary thread (fair.h), and the group
      * whose queues it joins, its autogroup's (autogroup.c) or NULL for the
-     * root group. Both change under `sched_lock`. */
+     * root group. Both change under the thread's `pi_lock` and
+     * `sched_lock`. */
     struct sched_entity se;
     struct task_group *sched_task_group;
     /* The group the CPU controller puts the thread's entity in, which
      * comes before its autogroup's, or NULL for none (proc/controllers/
-     * cpu.c); it changes under `sched_lock` (`tg_set_cgroup`). */
+     * cpu.c); it changes under the same two locks (`tg_set_cgroup`). */
     struct task_group *cgroup_task_group;
     /* 1 while the thread's cgroup is frozen, which the freezer sets and
      * clears under the big lock (freezer.c); 1 while its group has used
@@ -1024,8 +1026,8 @@ struct process {
      * Linux's hrtimer, whose callback clears the sleeper's task
      * (`hrtimer_wakeup`, kernel/time/hrtimer.c), and a wait keeps it across
      * a later step of the clock. The wait clears it before it sleeps, and
-     * it changes, as do `wakeup_ns` and `rt_steps`, only under the run
-     * queues' lock or by the thread itself (`proc_wait_set`). */
+     * it changes, as do `wakeup_ns` and `rt_steps`, only under the
+     * thread's own lock or by the thread itself (`proc_wait_set`). */
     int64_t wakeup_fired;
     /* How late, in nanoseconds, a nanosleep may end past the time it asks
      * for, which it then ends at, as Linux's hrtimer fires at the latest
@@ -1061,9 +1063,17 @@ struct process {
      * stopped since (`proc_timer_update`); under the run queues' lock. */
     struct hrtimer sleep_timer;
     int sleep_timed;
-    /* The record's lock (`task_lock`), over the pointers `mm`, with
-     * `space_root` and `page_dir`, `fds`, `fs` and `nsset`. */
-    struct spinlock alloc_lock;
+    /* The thread's own lock, Linux's `pi_lock`. A wake tests `state` and
+     * makes the thread ready under it, so that of several wakes one does,
+     * and it covers `wait_wakeups` and the timed wait that the thread's
+     * timer ends (`wakeup_tick`, `wakeup_ns`, `rt_steps`, `wakeup_fired`).
+     * What changes only under it and the run queues' lock both, the policy,
+     * the priorities, the nice value, the slice, the affinity and the
+     * groups, is still under either (`sched_thread_lock`). The thread
+     * itself sets its state with neither. It is taken with interrupts off,
+     * before the run queues' lock, and never while another thread's is
+     * held. */
+    struct spinlock pi_lock;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are
@@ -1234,7 +1244,7 @@ void proc_set_last_pid(uint32_t pid);
  * threads, is in a read section of RCU.
  * It is held with interrupts off, for a walk or a change that does not
  * sleep. It comes after the big lock and before `sig_lock`, the timer
- * list's lock and the run queues' lock. Readers exclude each other as
+ * list's lock and the threads' own locks. Readers exclude each other as
  * writers do, so a reader must not take it again or call a function that
  * changes what it covers.
  */
@@ -1943,7 +1953,7 @@ void proc_clock_look(void);
  * monotonic clock `ns` (`wakeup_ns`) and the real-time clock's step count
  * it was counted at (`rt_steps`), each 0 for none; all 0 ends it. With
  * `fresh`, the expiry record of the waits before it (`wakeup_fired`) is
- * cleared too. The fields change under the run queues' lock, which the
+ * cleared too. The fields change under the thread's own lock, which the
  * wait's timer holds from its test of the deadline to its record of the
  * expiry (`sleep_wake`), so that it records only a deadline it tested, as
  * Linux's sleeper waits for its timer's callback to finish
@@ -1953,7 +1963,7 @@ void proc_clock_look(void);
  * a wait decides whether its time expired by this value and not by a
  * reading taken before the end, which a timer held between its test and its
  * record would leave short. The caller holds no spinlock that comes after
- * `sched_lock`.
+ * the threads' own.
  */
 int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
 

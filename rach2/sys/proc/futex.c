@@ -477,7 +477,7 @@ static int futex_sleeper_done(void *arg)
  * and not at the tick; once it has (`futex_fired`), a step of real time
  * does not count it again, and a signal does not end the wait, as Linux's
  * futex_wait tests the timer before the signal. The expiry is judged by the
- * record the end of the timed wait reads under the run queues' lock
+ * record the end of the timed wait reads under the thread's own lock
  * (`proc_wait_set`), since its timer on another processor may hold that lock
  * between its test of the time and its record of the expiry while a step
  * of the clock, which takes no such lock, lets the thread leave its wait;

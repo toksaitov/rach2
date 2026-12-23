@@ -623,7 +623,9 @@ uint32_t proc_user_records(const process_t *p)
  * has it. Where only ticks interrupt, the tick meant may come a little before
  * its computed time, so any from half a tick before it on may end the wait.
  * `again`, for a timer that ran before the wait's end, leaves it that end
- * alone. The caller holds the run queues' lock.
+ * alone; its caller holds the thread's own lock, and the switch away, which
+ * starts the timer under the run queues' lock, may do so at the same moment
+ * for the same end: the timer goes into one processor's tree at a time.
  */
 static void sleep_timer_start(process_t *p, int again)
 {
@@ -656,7 +658,7 @@ void proc_timer_update(process_t *p)
  * Wake `p` if it is in a timed wait whose end has come: its tick, its time of
  * the monotonic clock, or a step of real time it must count again from; start
  * its timer again if the end is still to come. Returns the processor to
- * interrupt, or -1. The caller holds the run queues' lock.
+ * interrupt, or -1. The caller holds the lock of `p` (`pi_lock`).
  *
  * A timer's function that waited for the lock may find another wait than the
  * one it was started for, since the thread may have left that one and begun
@@ -668,8 +670,8 @@ void proc_timer_update(process_t *p)
  * time since it was counted, is marked expired (`wakeup_fired`), the step
  * count read after the clock, whatever woke it, so that a step after the wake
  * does not revive it. The time is read once, and the record is the time
- * tested: a new wait sets its time and clears the record only under the run
- * queues' lock (`proc_wait_set`), and accepts a record only of its own time.
+ * tested: a new wait sets its time and clears the record only under the
+ * thread's lock (`proc_wait_set`), and accepts a record only of its own time.
  */
 static int sleep_wake(process_t *p)
 {
@@ -693,10 +695,7 @@ static int sleep_wake(process_t *p)
         sleep_timer_start(p, 1);
         return -1;
     }
-    if (late >= 0) {
-        waketime_expire_late(p, late);
-    }
-    return sched_wake_time_locked(p);
+    return sched_wake_time_locked(p, late);
 }
 
 /** The function of a thread's timer: end its timed wait, as Linux's
@@ -705,10 +704,10 @@ static int sleep_wake(process_t *p)
 static void sleep_timer_run(struct hrtimer *timer)
 {
     process_t *p = (process_t *)(void *)((char *)timer - offsetof(process_t, sleep_timer));
-    uint32_t flags = sched_lock_take();
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
     int kick = sleep_wake(p);
 
-    sched_lock_give(flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     if (kick >= 0) {
         sched_kick_cpus((uint64_t)1 << kick);
     }
@@ -737,9 +736,9 @@ void proc_clock_look(void)
         if (p->rt_steps == 0 || p->rt_steps == steps) {
             continue;
         }
-        held = sched_lock_take();
+        held = spin_lock_irqsave(&p->pi_lock);
         kick = sleep_wake(p);
-        sched_lock_give(held);
+        spin_unlock_irqrestore(&p->pi_lock, held);
         if (kick >= 0) {
             kicks |= (uint64_t)1 << kick;
         }
@@ -1295,7 +1294,8 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         process_unmake(p);
         return NULL;
     }
-    spin_lock_init(&p->alloc_lock, "alloc_lock");
+    k_memset(p, 0, sizeof(*p));
+    spin_lock_init(&p->pi_lock, "p->pi_lock");
     hrtimer_init(&p->sleep_timer, sleep_timer_run);
     hrtimer_init(&p->alarm_timer, alarm_run);
     p->start_ticks = tick_count();
@@ -1447,17 +1447,18 @@ void free_process(process_t *proc)
 
 int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
 {
-    uint32_t flags = sched_lock_take();
+    process_t *self = current_proc;
+    uint32_t flags = spin_lock_irqsave(&self->pi_lock);
     int64_t fired;
 
-    current_proc->wakeup_tick = tick;
-    current_proc->wakeup_ns = ns;
-    current_proc->rt_steps = steps;
+    self->wakeup_tick = tick;
+    self->wakeup_ns = ns;
+    self->rt_steps = steps;
     if (fresh) {
-        current_proc->wakeup_fired = 0;
+        self->wakeup_fired = 0;
     }
-    fired = current_proc->wakeup_fired;
-    sched_lock_give(flags);
+    fired = self->wakeup_fired;
+    spin_unlock_irqrestore(&self->pi_lock, flags);
     return fired;
 }
 

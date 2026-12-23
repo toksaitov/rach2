@@ -275,18 +275,6 @@ void fpu_area_free(void *area)
     kfree(area);
 }
 
-/** The run queues' lock of the timer pass; one processor, no lock. */
-uint32_t sched_lock_take(void)
-{
-    return 0;
-}
-
-/** Let the model's run queues' lock go. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
-}
-
 /** No process of the rows sleeps, so no timer asks for a tick's time. */
 int64_t timer_tick_at(uint64_t tick)
 {
@@ -313,8 +301,9 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 
 /** A wake at a sleep's time makes a blocked process with a deadline ready,
  * as `sched_wake_time_locked`. */
-int sched_wake_time_locked(process_t *p)
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
+    (void)late;
     if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
         return -1;
     }
