@@ -284,6 +284,14 @@ struct ext2_node {
      * first and write the removal at once; under `em->newdir_lock`. */
     int moved_listed;
     struct ext2_node *moved_prev, *moved_next;
+    /* The name that rename removed: the inode of its directory, its hash
+     * (ext2_dir.c, `name_hash`) and the cache block it went from; and, while
+     * the node is on the list, its place among those of one bucket of
+     * `em->moved_names`, the last removed first, `moved_link` the pointer
+     * that names it there. Under `em->newdir_lock`. */
+    uint32_t moved_dir, moved_blk;
+    uint64_t moved_hash;
+    struct ext2_node *moved_same, **moved_link;
     /* EXT2_MARKED when a field `inode_encode` writes changed in memory and
      * no store of it has succeeded since, and EXT2_STORING while a store
      * runs, under the node lock: the mark is set by the primitive of every
@@ -504,6 +512,9 @@ struct ext2_newdir {
 #define EXT2_NEWDIR_HASH  256
 #define EXT2_NEWDIR_SWEEP 256
 
+/* The chains of a mount's moved files by the name each lost, a power of two. */
+#define EXT2_MOVED_HASH 256
+
 /* A mounted volume, from the heap, at `mnt->priv`. */
 struct ext2_mount {
     block_device_t *dev;
@@ -634,12 +645,14 @@ struct ext2_mount {
      * first and last of the files whose count a rename holds raised
      * (`n->moved`), each held by the list until the medium has its old
      * name's removal, in the order of their renames (ext2_dir.c,
-     * `ext2_moved_old`). All under `newdir_lock`, a
+     * `ext2_moved_old`), and `moved_names` has them by the name each lost
+     * (`reused_order`). All under `newdir_lock`, a
      * spinlock, under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
     uint64_t linked_at;
     struct ext2_node *moved, *moved_last;
+    struct ext2_node *moved_names[EXT2_MOVED_HASH];
     struct spinlock newdir_lock;
 };
 
