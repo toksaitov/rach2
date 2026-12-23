@@ -13,9 +13,16 @@
  *                  s  copy with hard links, sync, remove
  *                  u  copy with hard links, remove one library, remove the rest
  *                  d  make the files anew, sync, remove, each its last name
+ *                  p  copy, rename and remove with the calls of pressure-vessel,
+ *                     each name relative to a descriptor of its directory, which
+ *                     is opened name by name from the top of the tree
  *   tc.profile=1   sample the kernel while the calls run, and print where the
  *                  samples fell
  *   tc.tmpfs=1     work in a tmpfs
+ *   tc.bwrap=1     work in a root like the one bwrap makes: a tmpfs, in a mount
+ *                  namespace of its own, with the volume's home bound below it
+ *   tc.cpu=1       give the processor's time of each call in place of the time
+ *                  that passed
  *
  * For each round it prints a line per kind of call: the case, the kind, the
  * calls, their time in microseconds, the longest, and for each stage its wall
@@ -26,6 +33,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,9 +48,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BASE    "/mnt/home/user/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt"
+#define BASE    "/home/user/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt"
 #define PROFILE "/sys/kernel/debug/bkl/profile"
 #define ENTRIES 16384
+#define RENAMES 200
 #define FRAMES  8
 
 /* The tree: every entry's path below its top, a directory before its names. */
@@ -52,15 +61,17 @@ static struct entry {
 } tree[ENTRIES];
 static int entries;
 
-enum { MKDIR, LINK, SYMLINK, CREATE, UNLINK, RMDIR, LIST, KINDS };
+enum { MKDIR, LINK, SYMLINK, CREATE, UNLINK, RMDIR, LIST, RENAME, KINDS };
 static const char *const kind_names[KINDS] = {"mkdir",  "link",  "symlink", "create",
-                                              "unlink", "rmdir", "list"};
+                                              "unlink", "rmdir", "list",    "rename"};
 static struct {
     long n;
     double us, max;
 } kinds[KINDS];
 
 static int on_linux, profiling;
+static clockid_t call_clock = CLOCK_MONOTONIC;
+static const char *base = "/mnt" BASE;
 
 /** The monotonic clock in microseconds. */
 static double now(void)
@@ -69,6 +80,28 @@ static double now(void)
 
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+
+/** The clock a call is timed by, in microseconds: `now`'s, or the thread's own
+ * time. */
+static double call_now(void)
+{
+    struct timespec t;
+
+    clock_gettime(call_clock, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+
+/** The path `name` below the base, in a buffer that the fourth call after this
+ * one takes again. */
+static const char *below(const char *name)
+{
+    static char paths[4][512];
+    static int at;
+
+    at = (at + 1) % 4;
+    snprintf(paths[at], sizeof(paths[at]), "%s%s", base, name);
+    return paths[at];
 }
 
 /** Print what failed, and power off. */
@@ -85,7 +118,7 @@ static void die(const char *what)
  * returned an error. */
 static void charge(int kind, double from, int rc)
 {
-    double us = now() - from;
+    double us = call_now() - from;
 
     if (rc < 0) {
         die(kind_names[kind]);
@@ -157,22 +190,22 @@ static void make(const char *top, const char *from)
     double t;
     int i, fd, rc;
 
-    t = now();
+    t = call_now();
     charge(MKDIR, t, mkdir(top, 0755));
     for (i = 0; i < entries; i++) {
         snprintf(path, sizeof(path), "%s/%s", top, tree[i].path);
         if (tree[i].type == 'd') {
-            t = now();
+            t = call_now();
             charge(MKDIR, t, mkdir(path, 0755));
         } else if (tree[i].type == 'l') {
-            t = now();
+            t = call_now();
             charge(SYMLINK, t, symlink("libsample.so.1.0", path));
         } else if (from) {
             snprintf(source, sizeof(source), "%s/%s", from, tree[i].path);
-            t = now();
+            t = call_now();
             charge(LINK, t, link(source, path));
         } else {
-            t = now();
+            t = call_now();
             fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
             charge(CREATE, t, fd);
             rc = write(fd, text, sizeof(text)) == sizeof(text) ? close(fd) : -1;
@@ -196,7 +229,7 @@ static void clear(int at, const char *name)
         die(name);
     }
     for (;;) {
-        t = now();
+        t = call_now();
         e = readdir(d);
         charge(LIST, t, 0);
         if (!e) {
@@ -208,13 +241,146 @@ static void clear(int at, const char *name)
         if (e->d_type == DT_DIR) {
             clear(fd, e->d_name);
         } else {
-            t = now();
+            t = call_now();
             charge(UNLINK, t, unlinkat(fd, e->d_name, 0));
         }
     }
     closedir(d);
-    t = now();
+    t = call_now();
     charge(RMDIR, t, unlinkat(at, name, AT_REMOVEDIR));
+}
+
+/** A descriptor of the directory that `path`, below the directory `top`, names a
+ * name in, with that name in `*name`: opened one name after another, as
+ * libglnx's opens for pressure-vessel are, each looked at once. */
+static int open_parent(int top, const char *path, const char **name)
+{
+    char part[96], text[99];
+    int fds[16], n = 0, i;
+    const char *end;
+    struct stat st;
+
+    fds[n++] = fcntl(top, F_DUPFD_CLOEXEC, 0);
+    for (; (end = strchr(path, '/')) != NULL; path = end + 1) {
+        memcpy(part, path, (size_t)(end - path));
+        part[end - path] = 0;
+        fds[n] = openat(fds[n - 1], part, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (fds[n] < 0 || readlinkat(fds[n], "", text, sizeof(text)) >= 0 ||
+            fstatat(fds[n], "", &st, AT_EMPTY_PATH) != 0) {
+            die(part);
+        }
+        n++;
+    }
+    for (i = 0; i < n - 1; i++) {
+        close(fds[i]);
+    }
+    *name = path;
+    return fds[n - 1];
+}
+
+/** Make the copy `top` of the tree `from` as pressure-vessel does: for each
+ * entry a descriptor of its directory, a look for the name, and the call that
+ * makes it, with a file's mode and time set again after its link. */
+static void make_at(const char *top, const char *from)
+{
+    static const struct timespec times[2] = {{0, UTIME_OMIT}, {1625918263, 0}};
+    int source = open(from, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int copy, i, at, fd;
+    char path[128], text[99];
+    const char *name;
+    double t;
+
+    t = call_now();
+    charge(MKDIR, t, mkdir(top, 0755));
+    copy = open(top, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (source < 0 || copy < 0) {
+        die(top);
+    }
+    for (i = 0; i < entries; i++) {
+        at = open_parent(copy, tree[i].path, &name);
+        if (tree[i].type == 'd') {
+            t = call_now();
+            charge(MKDIR, t, mkdirat(at, name, 0755));
+            fd = openat(at, name,
+                        O_RDONLY | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY);
+            if (fd < 0 || fchmod(fd, 0755) != 0 || close(fd) != 0) {
+                die(tree[i].path);
+            }
+        } else if (tree[i].type == 'l') {
+            if (readlinkat(at, name, text, sizeof(text)) >= 0) {
+                die(tree[i].path);
+            }
+            t = call_now();
+            charge(SYMLINK, t, symlinkat("libsample.so.1.0", at, name));
+        } else {
+            if (openat(at, name, O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC) >= 0) {
+                die(tree[i].path);
+            }
+            snprintf(path, sizeof(path), "./%s", tree[i].path);
+            t = call_now();
+            charge(LINK, t, linkat(source, path, at, name, 0));
+            fd = openat(at, name, O_RDONLY | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0 || fchmod(fd, 0644) != 0 || futimens(fd, times) != 0 || close(fd) != 0) {
+                die(tree[i].path);
+            }
+        }
+        close(at);
+    }
+    close(copy);
+    close(source);
+}
+
+/** Give RENAMES new files of the copy `top` their text twice as GLib does, by a
+ * file beside each and a rename to its name, which the second time has a file,
+ * with absolute paths. */
+static void replace(const char *top)
+{
+    static const char text[214];
+    char path[512], temp[520];
+    double t;
+    int i, fd;
+
+    for (i = 0; i < 2 * RENAMES; i++) {
+        snprintf(path, sizeof(path), "%s/usr/bin/setting-%03d", top, i % RENAMES);
+        snprintf(temp, sizeof(temp), "%s.KR3R03", path);
+        t = call_now();
+        fd = open(temp, O_RDWR | O_CREAT | O_EXCL, 0666);
+        charge(CREATE, t, fd);
+        if (write(fd, text, sizeof(text)) != sizeof(text) || close(fd) != 0) {
+            die(temp);
+        }
+        t = call_now();
+        charge(RENAME, t, rename(temp, path));
+    }
+}
+
+/** Remove the directory `name` of `at` as pressure-vessel does: its names, then
+ * the directory itself while a descriptor still holds it. */
+static void clear_at(int at, const char *name)
+{
+    int fd = openat(at, name,
+                    O_RDONLY | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY);
+    DIR *d = fd < 0 ? NULL : fdopendir(fd);
+    struct dirent *e;
+    double t;
+
+    if (!d) {
+        die(name);
+    }
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+            continue;
+        }
+        if (e->d_type == DT_DIR) {
+            clear_at(fd, e->d_name);
+        } else {
+            t = call_now();
+            charge(UNLINK, t, unlinkat(fd, e->d_name, 0));
+        }
+    }
+    t = call_now();
+    charge(RMDIR, t, unlinkat(at, name, AT_REMOVEDIR));
+    closedir(d);
 }
 
 /** The first disk's writes and flushes so far, on Rach2 the flushes of every
@@ -461,13 +627,24 @@ static void run(char c, int round)
 
     sync();
     stage_begin();
-    make(BASE "/var/tmp-A1B2C3", c == 'd' ? NULL : BASE "/source");
+    if (c == 'p') {
+        make_at(below("/var/tmp-A1B2C3"), below("/source"));
+        stage_end(c, round, "make");
+        stage_begin();
+        replace(below("/var/tmp-A1B2C3"));
+        stage_end(c, round, "replace");
+        stage_begin();
+        clear_at(AT_FDCWD, below("/var/tmp-A1B2C3"));
+        stage_end(c, round, "remove");
+        return;
+    }
+    make(below("/var/tmp-A1B2C3"), c == 'd' ? NULL : below("/source"));
     stage_end(c, round, "make");
     if (c == 'u') {
         stage_begin();
-        t = now();
+        t = call_now();
         charge(UNLINK, t,
-               unlink(BASE "/var/tmp-A1B2C3/usr/lib/x86_64-linux-gnu/libsample-0850.so.0.1.0"));
+               unlink(below("/var/tmp-A1B2C3/usr/lib/x86_64-linux-gnu/libsample-0850.so.0.1.0")));
         stage_end(c, round, "first");
     } else {
         stage_begin();
@@ -475,14 +652,14 @@ static void run(char c, int round)
         stage_end(c, round, "sync");
     }
     stage_begin();
-    clear(AT_FDCWD, BASE "/var/tmp-A1B2C3");
+    clear(AT_FDCWD, below("/var/tmp-A1B2C3"));
     stage_end(c, round, "remove");
 }
 
-/** Make every directory of BASE. */
+/** Make every directory of the base. */
 static void make_base(void)
 {
-    char path[] = BASE;
+    char path[] = "/mnt" BASE;
     char *p;
 
     for (p = path + 5; *p; p++) {
@@ -492,8 +669,44 @@ static void make_base(void)
             *p = '/';
         }
     }
-    if ((mkdir(BASE, 0755) != 0 && errno != EEXIST) || mkdir(BASE "/var", 0755) != 0) {
-        die(BASE);
+    if ((mkdir(path, 0755) != 0 && errno != EEXIST) || mkdir(below("/var"), 0755) != 0) {
+        die(path);
+    }
+}
+
+/** Go into a root like bwrap's: a tmpfs with the volume's home, /proc and /sys
+ * bound in it, in a new mount namespace. A root that cannot be exchanged, as
+ * Linux's first one, is left by chroot. */
+static void enter_root(void)
+{
+    static const char *const binds[][2] = {
+        {"/mnt/home", "/root/home"}, {"/proc", "/root/proc"}, {"/sys", "/root/sys"}};
+    int i;
+
+    mkdir("/root", 0755);
+    if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 ||
+        mount("tmpfs", "/root", "tmpfs", 0, NULL) != 0) {
+        die("the new root");
+    }
+    for (i = 0; i < 3; i++) {
+        if (mkdir(binds[i][1], 0755) != 0 ||
+            mount(binds[i][0], binds[i][1], NULL, MS_BIND | MS_REC, NULL) != 0) {
+            die(binds[i][1]);
+        }
+    }
+    if (mkdir("/root/old", 0755) != 0 || chdir("/root") != 0) {
+        die("/root");
+    }
+    if (syscall(SYS_pivot_root, ".", "old") == 0) {
+        if (umount2("/old", MNT_DETACH) != 0) {
+            die("/old");
+        }
+    } else if (chroot(".") != 0) {
+        die("chroot");
+    }
+    base = BASE;
+    if (chdir("/") != 0 || access(below("/source"), F_OK) != 0) {
+        die(base);
     }
 }
 
@@ -518,7 +731,7 @@ int main(void)
 {
     static const char *const disks[] = {"/dev/disk0", "/dev/vda", "/dev/sda"};
     char line[1024] = "", cases[16] = "sud", *p;
-    int rounds = 5, in_memory = 0, i, k, fd;
+    int rounds = 5, in_memory = 0, bwrap = 0, cpu = 0, i, k, fd;
     ssize_t got;
 
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
@@ -546,6 +759,11 @@ int main(void)
         sscanf(p, "tc.cases=%15s", cases);
         sscanf(p, "tc.profile=%d", &profiling);
         sscanf(p, "tc.tmpfs=%d", &in_memory);
+        sscanf(p, "tc.bwrap=%d", &bwrap);
+        sscanf(p, "tc.cpu=%d", &cpu);
+    }
+    if (cpu) {
+        call_clock = CLOCK_THREAD_CPUTIME_ID;
     }
     mkdir("/mnt", 0755);
     if (in_memory) {
@@ -561,8 +779,11 @@ int main(void)
     }
     lay_out();
     make_base();
-    make(BASE "/source", NULL);
+    make(below("/source"), NULL);
     sync();
+    if (bwrap) {
+        enter_root();
+    }
     printf("treecost: %s: %d entries, %d rounds\n", on_linux ? "linux" : "rach2", entries, rounds);
     profile_start();
     for (k = 0; cases[k]; k++) {
@@ -574,7 +795,9 @@ int main(void)
     puts("treecost: done");
     fflush(stdout);
     sync();
-    umount("/mnt");
+    if (!bwrap) {
+        umount("/mnt");
+    }
     reboot(RB_POWER_OFF);
     return 0;
 }
