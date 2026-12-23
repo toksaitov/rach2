@@ -722,17 +722,21 @@ static int32_t filter_attach(process_t *self, struct seccomp_filter *f, uint32_t
 /**
  * Add the filter at the user address `uprog` to the current thread, with
  * `flags`: a caller without no_new_privs must be privileged, and under
- * TSYNC every thread of the process takes the new chain (`filter_attach`).
+ * TSYNC every thread of the process takes the new chain (`filter_attach`),
+ * once no thread of it is in an exec that has chosen its image's rights
+ * (`cred_guard_mutex`), as Linux's `seccomp_set_mode_filter` waits.
  * 0; -EINVAL for an unknown flag or a thread in the strict mode, -EACCES
- * without the privilege, or an error of `filter_from_user` or
- * `filter_attach`.
+ * without the privilege, -EINTR for a SIGKILL in that wait, or an error of
+ * `filter_from_user` or `filter_attach`.
  */
 static int32_t set_mode_filter(uint32_t flags, uintptr_t uprog)
 {
     process_t *self = current_proc;
     struct seccomp_filter *f;
+    struct mutex *guard = &self->tg->cred_guard_mutex;
     uint32_t state;
     int32_t err = 0;
+    int all = (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0;
 
     if ((flags & ~SECCOMP_FILTER_FLAGS) != 0 || self->seccomp_mode == SECCOMP_MODE_STRICT) {
         return -EINVAL;
@@ -741,9 +745,16 @@ static int32_t set_mode_filter(uint32_t flags, uintptr_t uprog)
     if (!f) {
         return err;
     }
+    if (all && mutex_lock_killable(guard) != 0) {
+        kfree(f);
+        return -EINTR;
+    }
     state = signal_state_lock();
     err = filter_attach(self, f, flags);
     signal_state_unlock(state);
+    if (all) {
+        mutex_unlock(guard);
+    }
     if (err != 0) {
         kfree(f);
     }

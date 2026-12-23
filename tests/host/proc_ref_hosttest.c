@@ -471,22 +471,6 @@ static void reap_rows(void)
     reap(keep);
 }
 
-/** A record the lookup finds in the index whose count has reached 0, as
- * one whose last reference went while the lookup walked to it, is not
- * taken. */
-static void zero_rows(void)
-{
-    process_t *p = make();
-
-    if (!p) {
-        return;
-    }
-    p->refs = 0;
-    check(get_process_ref(p->pid) == 0, "a record whose count is 0 is not taken");
-    p->refs = 1;
-    reap(p);
-}
-
 /** A growth of the pid index keeps every record findable, and frees the
  * old index only after a grace period. */
 static void growth_rows(void)
@@ -601,6 +585,73 @@ static void move_rows(int ref)
         proc_ref_put(waited);
     }
     reap(wanted);
+}
+
+/* The record of the zero rows whose count is 0, the one that takes its id or
+ * NULL, and the id. */
+static process_t *zeroed, *zero_heir;
+static uint32_t zero_pid;
+
+/** The zero row's threads: the reader looks the id up while the index still
+ * leads to the record whose count is 0; the writer then gives the id to
+ * `zero_heir`, as another thread's execve does, or takes the record off. */
+static void *zero_thread(void *arg)
+{
+    volatile long spin;
+    uint32_t flags;
+
+    if (arg == &role_reader) {
+        wait_started = 1;
+        waited = get_process_ref(zero_pid);
+        wait_done = 1;
+        return 0;
+    }
+    while (!wait_started) {
+    }
+    for (spin = 0; spin < 20000000L; spin++) {
+    }
+    check(!wait_done, "a lookup does not end at a record whose count is 0");
+    if (zero_heir) {
+        proc_exchange_pids(zero_heir, zeroed);
+        return 0;
+    }
+    flags = tasklist_write_lock();
+    proc_unlist(zeroed);
+    tasklist_write_unlock(flags);
+    return 0;
+}
+
+/** A record the lookup finds in the index whose count has reached 0, as one
+ * whose last reference went while the lookup walked to it, is not taken: the
+ * lookup looks again until the index leads elsewhere, to the record that has
+ * the id then, `heir` 1, or to none. */
+static void zero_rows(int heir)
+{
+    void *args[2];
+
+    args[0] = &role_reader;
+    args[1] = &role_writer;
+    zeroed = make();
+    zero_heir = heir ? make() : NULL;
+    if (!zeroed || (heir && !zero_heir)) {
+        return;
+    }
+    zero_pid = zeroed->pid;
+    wait_started = 0;
+    wait_done = 0;
+    zeroed->refs = 0;
+    check(host_threads_run(2, zero_thread, args) == 0, "the threads of the zero row run");
+    zeroed->refs = 1;
+    check(waited == zero_heir, "a record whose count is 0 is not taken, but the one after it");
+    if (!heir) {
+        proc_free_parts(zeroed);
+        return;
+    }
+    if (waited) {
+        proc_ref_put(waited);
+    }
+    reap(zero_heir);
+    reap(zeroed);
 }
 
 /* The concurrent row: the records the main thread keeps throughout, which
@@ -729,16 +780,46 @@ static void churn_rows(void)
     }
 }
 
+/** One thread runs here, so a sleeping lock is always free. */
+void rwsem_init_key(struct rwsem *s, const char *name, const struct lockdep_key *key)
+{
+    (void)s;
+    (void)name;
+    (void)key;
+}
+
+/** Free, as every lock here. */
+void mutex_init_key(struct mutex *m, const char *name, const struct lockdep_key *key)
+{
+    (void)m;
+    (void)name;
+    (void)key;
+}
+
+/** Free, as every lock here. */
+int down_read_killable(struct rwsem *s)
+{
+    (void)s;
+    return 0;
+}
+
+/** Nothing was taken. */
+void up_read(struct rwsem *s)
+{
+    (void)s;
+}
+
 int main(void)
 {
     lookup_rows();
     reap_rows();
-    zero_rows();
     churn_rows();
     growth_rows();
     exchange_rows();
     move_rows(1);
     move_rows(0);
+    zero_rows(1);
+    zero_rows(0);
     if (failures) {
         printf("proc-ref-test: %d failures\n", failures);
         return 1;

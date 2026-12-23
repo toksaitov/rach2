@@ -397,7 +397,7 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
         return;
     }
     s->so_error = (int)error->error;
-    wq_wake(&s->waiters, WQ_DATA);
+    wq_wake(&s->waiters, WQ_DATA | WQ_HANGUP);
 }
 
 /**

@@ -601,6 +601,30 @@ process_t *get_process_ref(uint32_t pid)
     return get_process(pid);
 }
 
+/** `get_process`, whose record has the list's reference here. */
+process_t *get_process_now(uint32_t pid)
+{
+    process_t *p = get_process(pid);
+
+    if (p) {
+        p->refs = 1;
+    }
+    return p;
+}
+
+/** The index of the model does not move. */
+uint32_t pid_walk_begin(void)
+{
+    return 0;
+}
+
+/** As `pid_walk_begin`. */
+int pid_walk_again(uint32_t mark)
+{
+    (void)mark;
+    return 0;
+}
+
 /** The model's records stay for a whole row. */
 void proc_ref_put(process_t *p)
 {

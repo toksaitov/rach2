@@ -193,7 +193,7 @@ int nsfs_source(struct vfs_ref *ref)
         return 0;
     }
     rc = procfs_resolve_id(vp);
-    rc = rc < 0 ? -ENOENT : procfs_ns_hold(rc, vp->procfd, &c);
+    rc = rc < 0 ? -ENOENT : procfs_ns_hold(rc, vp->procfd, 0, &c);
     if (rc == 0 && c->kind == NS_MNT && c->inum <= proc_mntns(current_proc)->c.inum) {
         ns_put(c);
         rc = -EINVAL;

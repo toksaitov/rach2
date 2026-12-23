@@ -16,6 +16,7 @@
 #include "../io/anon.h"
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
+#include "../syscall.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
 
@@ -55,13 +56,23 @@ struct pidfd {
  * another process since, must have the serial, since another thread of the
  * group may have been given it since, and must not be a thread whose id
  * Linux has let go (`proc_tid_gone`). A process pidfd's leader keeps its
- * id until the reap. The caller holds the list lock or is in a read section
- * of RCU, and the record stays while it does. */
+ * id until the reap, and an execve of another thread gives the id and the
+ * serial to that thread in one move of the index, so all is read between two
+ * moves. The caller holds the list lock or is in a read section of RCU, and
+ * the record stays while it does. */
 static process_t *group_task(const struct tgroup *tg, uint32_t pid, uint64_t serial)
 {
-    process_t *p = get_process(pid);
+    process_t *p;
+    uint32_t mark;
 
-    return p && p->tg == tg && p->serial == serial && !proc_tid_gone(p) ? p : NULL;
+    do {
+        mark = pid_walk_begin();
+        p = get_process_now(pid);
+        if (p != NULL && (p->tg != tg || p->serial != serial)) {
+            p = NULL;
+        }
+    } while (pid_walk_again(mark));
+    return p;
 }
 
 /** `group_task`'s thread with a reference, which the caller drops with
@@ -71,10 +82,9 @@ static process_t *group_task_ref(const struct tgroup *tg, uint32_t pid, uint64_t
     process_t *p;
 
     rcu_read_lock();
-    p = group_task(tg, pid, serial);
-    if (p && !ref_get_live(&p->refs)) {
-        p = NULL;
-    }
+    do {
+        p = group_task(tg, pid, serial);
+    } while (p != NULL && !ref_get_live(&p->refs)); /* as `get_process_ref` */
     rcu_read_unlock();
     return p;
 }
@@ -440,40 +450,49 @@ static int may_take_fds(const process_t *t)
     return proc_cred_covers(t, 0) && proc_dumpable(t);
 }
 
-/** `sys_pidfd_getfd` of the descriptor `targetfd` of the thread `t`, which
- * the caller holds, since the wait for a free descriptor may sleep. */
-static int32_t take_fd(process_t *t, int targetfd)
+/** Hold in `src` the descriptor `targetfd` of the thread `t`, which the caller
+ * holds, with its process kept from an exec, as Linux's __pidfd_fget keeps it,
+ * so that the rights judged here open no descriptor of the program it runs
+ * next. 0, or a negative errno with nothing held. */
+static int32_t hold_fd(const process_t *t, int targetfd, fd_entry_t *src)
 {
-    fd_entry_t src;
-    fd_entry_t *dst;
-    int fd;
+    int32_t rc = proc_exec_read_lock(t);
 
+    if (rc != 0) {
+        return rc;
+    }
     if (!may_take_fds(t)) {
-        return -EPERM;
+        rc = -EPERM;
+    } else if (fd_peek_hold(t, targetfd, src) != 0) {
+        rc = t->fds ? -EBADF : -ESRCH;
     }
-    if (fd_peek(t, targetfd, &src, 0) != 0) {
-        return t->fds ? -EBADF : -ESRCH;
-    }
-    fd = fd_alloc(current_proc->fds);
+    proc_exec_read_unlock(t);
+    return rc;
+}
+
+/** Put the copy `src`, which this takes over, at a new descriptor of the
+ * caller, closed by an exec: the descriptor, or a negative errno. The caller
+ * holds no exec_update_lock, since the room for the descriptor may be had by
+ * writing back a file. */
+static int32_t install_fd(fd_entry_t *src)
+{
+    fd_entry_t *dst;
+    int fd = fd_alloc(current_proc->fds);
+
     if (fd < 0) {
+        fd_peek_drop(src);
         return fd;
-    }
-    /* The descriptor is taken again, with its description and its socket,
-     * under its table's lock, since its owner may have closed it meanwhile. */
-    if (fd_peek(t, targetfd, &src, FD_PEEK_REF) != 0) {
-        fd_free(current_proc->fds, fd);
-        return t->fds ? -EBADF : -ESRCH;
     }
     dst = fd_slot(current_proc->fds, fd);
     fd_ofd_unref(dst->ofd);
-    dst->type = src.type;
-    dst->node = src.node;
-    dst->sock = src.sock;
-    dst->ops = src.ops;
-    dst->priv = src.priv;
-    dst->dev = src.dev;
-    dst->ofd = src.ofd;
-    dst->flags = (src.flags & (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_PATH)) | FD_FLAG_CLOEXEC;
+    dst->type = src->type;
+    dst->node = src->node;
+    dst->sock = src->sock;
+    dst->ops = src->ops;
+    dst->priv = src->priv;
+    dst->dev = src->dev;
+    dst->ofd = src->ofd;
+    dst->flags = (src->flags & (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_PATH)) | FD_FLAG_CLOEXEC;
     fd_install(current_proc->fds, fd);
     return fd;
 }
@@ -481,6 +500,7 @@ static int32_t take_fd(process_t *t, int targetfd)
 long sys_pidfd_getfd(struct isr_params *params)
 {
     process_t *t;
+    fd_entry_t src;
     int32_t rc;
 
     if (SC_ARG(params, 2) != 0) {
@@ -488,8 +508,8 @@ long sys_pidfd_getfd(struct isr_params *params)
     }
     rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
     if (rc == 0) {
-        rc = t ? take_fd(t, (int)SC_ARG(params, 1)) : -ESRCH;
+        rc = t ? hold_fd(t, (int)SC_ARG(params, 1), &src) : -ESRCH;
         proc_ref_put(t);
     }
-    return rc;
+    return rc == 0 ? install_fd(&src) : rc;
 }

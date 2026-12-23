@@ -249,6 +249,8 @@ struct wq_waiter {
     /* The queue a record with `func` is on, NULL once off it. */
     struct wait_queue *wq;
     uint32_t flags; /* WQ_EXCLUSIVE */
+    /* The kinds of wake a poll's record is for, 0 for every one. */
+    uint32_t kinds;
 };
 
 struct bbuf; /* the buffer cache's buffer, bcache.h */
@@ -462,8 +464,9 @@ struct process {
     struct process *prev;
     /* The record this process sleeps with, see `struct wq_waiter`. */
     struct wq_waiter waiter;
-    /* The workspace of the `execve` in progress, NULL outside one;
-     * `syscall_proc.c` owns its type and gives it back when the call ends. */
+    /* The workspace of the `execve` in progress, NULL outside one, which the
+     * thread alone reads; `syscall_proc.c` owns its type and gives it back
+     * when the call ends. */
     void *exec_ws;
     /* Interrupt handlers entered and not left on this process's stack
      * (`irq_enter` in mm/pressure.c), counted in the record, since a
@@ -1524,6 +1527,26 @@ void proc_ref_put(process_t *p);
  * keeps its pid on Linux.
  */
 int proc_tid_gone(const process_t *t);
+
+/** Whether the record `t`, which the caller found by the id of a process and
+ * keeps, names no process any more, or none yet: NULL, off the list with its
+ * process, or a thread that a clone still builds, whose id the clone may have
+ * stored for its siblings already and which has not begun to end.
+ * The old leader of a process whose place an execve of another thread has taken
+ * since the lookup (`proc_exchange_pids`) still names the process, by its `tg`,
+ * where Linux's kill finds the new leader by looking the id up again
+ * (kernel/signal.c, kill_pid_info). It takes no lock. */
+int proc_pid_gone(const process_t *t);
+
+/**
+ * The record that has the id `pid` now, or NULL when none has it or the one
+ * that has it is still being built or has let it go (`proc_tid_gone`). The
+ * record and its state are read between two moves of the index, so the answer
+ * is never the old leader of a process that lives on under another, which
+ * `get_process` may give to a caller that reads the state after it. The caller
+ * is in a read section of RCU or holds the list lock.
+ */
+process_t *get_process_now(uint32_t pid);
 
 /** Whether the record `p` is a kernel thread: a live record with no
  * address space that was started at a kernel entry (`setup_process_stack`),

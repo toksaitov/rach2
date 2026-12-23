@@ -185,12 +185,13 @@ For the same reason a thread cannot make its tracer, with
 .Dv PTRACE_TRACEME ,
 a parent process with a live thread that is neither privileged nor
 permitted every capability the caller is.
-Such a caller cannot attach to a thread inside
+An attach waits until no thread of the target's process is inside
 .Xr execve 2 ,
 which chooses the IDs of the new image by the tracer the thread has: for
 a caller of its own without effective user ID 0, it ignores set-ID bits
 under such a tracer.
-Linux makes the attach wait for the exec to end.
+The caller's rights are then judged over the image the target runs.
+A signal ends the wait, and the call starts again after its handler.
 A thread of the caller's own process, a kernel thread and a thread already
 traced cannot be attached.
 .It Dv PTRACE_PEEKTEXT , PTRACE_PEEKDATA , PTRACE_POKETEXT , PTRACE_POKEDATA
@@ -741,10 +742,8 @@ without FXSR.
 .It Bq Er ENOMEM
 The kernel has no room for the buffer of a register set.
 .It Bq Er EPERM
-The attach is not allowed, the target is inside
-.Xr execve 2
-and the caller's effective user ID is not 0, or the caller is already
-traced.
+The attach is not allowed, the target ended or got a tracer while the call
+waited, or the caller is already traced.
 .It Bq Er ESRCH
 No such thread, one the caller's process does not trace, or a required stop
 that the request could not hold because the tracee was running, listening,

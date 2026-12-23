@@ -585,9 +585,8 @@ static int rwsem_readable_or_killed(void *arg)
 
 /** A reader that SIGKILL ends leaves no trace in `s`: a waiting reader is
  * not counted, so no other waiter needs a wake. */
-int down_read_killable(struct rwsem *s)
+static int read_lock_killable(struct rwsem *s)
 {
-    DEP_ACQUIRE(&s->dep);
     while (!read_take(s)) {
         if (mutex_killed()) {
             DEP_RELEASE(&s->dep);
@@ -599,6 +598,21 @@ int down_read_killable(struct rwsem *s)
         }
     }
     return 0;
+}
+
+int down_read_killable(struct rwsem *s)
+{
+    DEP_ACQUIRE(&s->dep);
+    return read_lock_killable(s);
+}
+
+int down_read_killable_nested(struct rwsem *s, unsigned int subclass)
+{
+#ifdef RACH2_LOCKDEP
+    lockdep_acquire(&s->dep, subclass, LOCKDEP_SLEEPING, DEP_CALLER);
+#endif
+    (void)subclass;
+    return read_lock_killable(s);
 }
 
 /** Take `s` to write if nobody holds it, keeping RWSEM_WAITING as it is:

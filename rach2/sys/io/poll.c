@@ -207,39 +207,44 @@ static int deadline_passed(struct poll_deadline *d)
  * Returns whether that first read of the state found the thread blocked,
  * which uses up the turn of an exclusive record; the thread may not have
  * called `schedule` yet, or another wake may make it ready meanwhile. A
- * call with WQ_FREE, which `wq_wake_free` makes before it takes the record
- * off its queue, returns 0 and neither marks nor wakes the thread.
+ * wake of none of the record's kinds, such as the room that a server's
+ * receive makes for a client that polls for the answer, returns 0 and does
+ * nothing, as Linux's `pollwake` compares the key. A call with WQ_FREE,
+ * which `wq_wake_free` makes before it takes the record off its queue,
+ * returns 0 and neither marks nor wakes the thread.
  */
 static int poll_rec_wake(struct wq_waiter *w, uint32_t kinds, unsigned int nest, uint64_t *cpus)
 {
     (void)nest;
-    if (kinds & WQ_FREE) {
+    if ((kinds & WQ_FREE) || (w->kinds && !(kinds & w->kinds))) {
         return 0;
     }
     w->proc->poll_woken = 1;
     return wq_ready_deferred(w->proc, cpus);
 }
 
-/** Make `rec` the current thread's record, for a queue, with the flags
- * `flags`. */
-static void poll_rec_init(struct wq_waiter *rec, uint32_t flags)
+/** Make `rec` the current thread's record, for a queue's wakes of the kinds
+ * `kinds`, or for each with 0, with the flags `flags`. */
+static void poll_rec_init(struct wq_waiter *rec, uint32_t flags, uint32_t kinds)
 {
     rec->proc = current_proc;
     rec->next = NULL;
     rec->func = poll_rec_wake;
     rec->wq = NULL;
     rec->flags = flags;
+    rec->kinds = kinds;
 }
 
 /** Put the current thread's records `recs` on the `n` queues of `wqs`,
- * those not NULL. */
-static void poll_file(struct wait_queue **wqs, struct wq_waiter *recs, uint32_t n)
+ * those not NULL, each for the kinds that `kinds`, if not NULL, gives. */
+static void poll_file(struct wait_queue **wqs, struct wq_waiter *recs, uint32_t n,
+                      poll_kinds_fn kinds, void *ctx)
 {
     uint32_t flags = irq_save();
     uint32_t i;
 
     for (i = 0; i < n; i++) {
-        poll_rec_init(&recs[i], 0);
+        poll_rec_init(&recs[i], 0, kinds ? kinds(ctx, i) : 0u);
         wq_poll_add(wqs[i], &recs[i]);
     }
     irq_restore(flags);
@@ -391,7 +396,7 @@ static void poll_sleep(struct poll_deadline *d, const char *wchan)
 }
 
 /* Eight descriptors' two queue pointers and one waiter each occupy 448
- * bytes on x86-64, 224 on i686. */
+ * bytes on x86-64, 256 on i686. */
 #define POLL_INLINE 8u
 
 /**
@@ -411,7 +416,8 @@ static void poll_sleep(struct poll_deadline *d, const char *wchan)
  * before the first call of it (`poll_arm`). On return the thread is on no
  * queue and its timer wake is cleared.
  */
-int poll_wait(poll_scan_fn scan, void *ctx, uint32_t n, struct poll_deadline *d, const char *wchan)
+int poll_wait(poll_scan_fn scan, poll_kinds_fn kinds, void *ctx, uint32_t n,
+              struct poll_deadline *d, const char *wchan)
 {
     struct wait_queue *inline_wqs[2u * POLL_INLINE];
     struct wq_waiter inline_recs[POLL_INLINE];
@@ -465,7 +471,7 @@ int poll_wait(poll_scan_fn scan, void *ctx, uint32_t n, struct poll_deadline *d,
             for (i = 0; i < n; i++) {
                 wqs[i] = again[i];
             }
-            poll_file(wqs, recs, n);
+            poll_file(wqs, recs, n, kinds, ctx);
             filed = 1;
             continue;
         }
@@ -495,7 +501,7 @@ int poll_wait_queue(struct wait_queue *wq, int (*ready)(void *ctx), void *ctx,
     struct wq_waiter rec;
     int rc, armed = 0;
 
-    poll_rec_init(&rec, WQ_EXCLUSIVE);
+    poll_rec_init(&rec, WQ_EXCLUSIVE, 0);
     {
         uint32_t flags = irq_save();
 
@@ -542,6 +548,13 @@ static int scan_pollfds(void *ctx, struct wait_queue **wqs)
     return poll_scan((struct pollfd_scan *)ctx, wqs);
 }
 
+/** The kinds of wake that entry `i` waits for, as a `poll_kinds_fn`, whose
+ * context is a struct pollfd_scan. */
+static uint32_t kinds_pollfds(void *ctx, uint32_t i)
+{
+    return POLL_KINDS(((struct pollfd_scan *)ctx)->fds[i].events);
+}
+
 /** The poll core over the `nfds` entries of `fds`, with select's rule of
  * readiness when `sel` (`poll_scan`); returns as `poll_wait` does, with a
  * record for each entry. */
@@ -552,7 +565,7 @@ static int do_poll(struct kernel_pollfd *fds, uint32_t nfds, struct poll_deadlin
     p.fds = fds;
     p.nfds = nfds;
     p.sel = sel;
-    return poll_wait(scan_pollfds, &p, nfds, d, sel ? "do_select" : "do_sys_poll");
+    return poll_wait(scan_pollfds, kinds_pollfds, &p, nfds, d, sel ? "do_select" : "do_sys_poll");
 }
 
 /* The largest second a deadline holds, at which Linux's

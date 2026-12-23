@@ -3712,7 +3712,7 @@ static void path_expand_links(char *path)
         }
         pid = procfs_resolve_id(&vp);
         p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
-        if (!p || p->state == PROC_UNUSED) {
+        if (proc_pid_gone(p)) {
             proc_ref_put(p);
             break;
         }
@@ -4283,88 +4283,36 @@ static int dup_big(const fd_entry_t *src)
  * A new descriptor that shares the description of the descriptor the
  * /proc/PID/fd/N link `vp` names, as dup(2) shares it, close-on-exec where
  * `flags` has O_CLOEXEC, and an O_PATH descriptor where it has
- * PROC_FD_SHARE_PATH. The source is looked up again once the slot is had,
- * under its table's lock and with a reference to its description, since its
- * owner may have closed it, or ended, meanwhile. Returns the descriptor or a
- * negative errno.
+ * PROC_FD_SHARE_PATH. The caller holds the copy `src`, so the description is
+ * the one the caller was judged for, whatever its owner does meanwhile.
+ * Returns the descriptor or a negative errno.
  */
-static int32_t proc_fd_share(const struct vpath *vp, int flags)
+static int32_t proc_fd_share(const fd_entry_t *src, int flags)
 {
-    process_t *p;
-    fd_entry_t src;
     fd_entry_t *dst;
-    int pid, found, fd = fd_alloc_from(current_proc->fds, 0);
+    int fd = fd_alloc_from(current_proc->fds, 0);
 
     if (fd < 0) {
         return fd;
     }
-    pid = procfs_resolve_id(vp);
-    p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
-    found = p && fd_peek(p, vp->procfd, &src, FD_PEEK_REF) == 0;
-    proc_ref_put(p);
-    if (!found) {
-        fd_free(current_proc->fds, fd);
-        return -ENOENT;
-    }
     dst = fd_slot(current_proc->fds, fd);
-    dup_fill(dst, &src, (flags & O_CLOEXEC) != 0);
+    dup_fill(dst, src, (flags & O_CLOEXEC) != 0);
     if (flags & PROC_FD_SHARE_PATH) {
         dst->flags = FD_FLAG_PATH | (dst->flags & FD_FLAG_CLOEXEC);
     }
-    fd_peek_drop(&src);
     fd_install(current_proc->fds, fd);
     return fd;
 }
 
 /**
- * A copy of the descriptor the /proc/PID/fd/N link `vp` names, into `*src`.
- * Another process's descriptor needs a caller holding CAP_SYS_PTRACE or one
- * whose file-system user ID is the process's effective one, which Linux's
- * ptrace access check for a read of /proc compares. The copy is taken under
- * the table's lock and holds what a descriptor in flight holds, a reference
- * to its description and to a socket, since its owner may close it meanwhile
- * without the big lock; the caller gives them back with `fd_peek_drop`. 0,
+ * A copy of the descriptor the /proc/PID/fd/N link `vp` names, into `*src`,
+ * for a caller the ptrace read check allows, as Linux follows the link
+ * (`procfs_fd_hold`); the caller gives it back with `fd_peek_drop`. 0,
  * -ENOENT for no such process or descriptor, or -EACCES.
  */
 static int32_t proc_fd_entry(const struct vpath *vp, fd_entry_t *src)
 {
-    int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
-    uint32_t euid = 0;
-    int32_t rc = 0;
-
-    if (p) {
-        rcu_read_lock();
-        euid = proc_cred(p)->euid;
-        rcu_read_unlock();
-    }
-    if (!p || p->state == PROC_UNUSED || !p->fds || vp->procfd < 0) {
-        rc = -ENOENT;
-    } else if (p->fds != current_proc->fds && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
-               euid != current_fsuid()) {
-        rc = -EACCES;
-    } else if (fd_peek_hold(p, vp->procfd, src) != 0) {
-        rc = -ENOENT;
-    }
-    proc_ref_put(p);
-    return rc;
-}
-
-/**
- * `proc_fd_entry` without its credential check, for a caller that has made
- * Linux's own checks (`proc_fd_follow`). 0 or -ENOENT.
- */
-static int32_t proc_fd_hold(const struct vpath *vp, fd_entry_t *src)
-{
-    int pid = procfs_resolve_id(vp);
-    process_t *p = pid < 0 ? NULL : get_process_ref((uint32_t)pid);
-    int32_t rc = -ENOENT;
-
-    if (p && p->state != PROC_UNUSED && vp->procfd >= 0 && fd_peek_hold(p, vp->procfd, src) == 0) {
-        rc = 0;
-    }
-    proc_ref_put(p);
-    return rc;
+    return procfs_fd_hold(procfs_resolve_id(vp), vp->procfd, 0, src);
 }
 
 int fd_peek_hold(const struct process *p, int fd, struct fd_entry *out)
@@ -4379,18 +4327,30 @@ void fd_peek_drop(struct fd_entry *copy)
 
 struct fd_kept *fd_keep(const struct process *p, int fd, struct fd_entry **entry, int *err)
 {
+    struct fd_kept *k;
+    fd_entry_t copy;
+
+    if (fd_peek_hold(p, fd, &copy) != 0) {
+        *err = -EBADF;
+        return NULL;
+    }
+    k = fd_keep_copy(&copy, entry);
+    if (!k) {
+        *err = -ENOMEM;
+    }
+    return k;
+}
+
+struct fd_kept *fd_keep_copy(struct fd_entry *copy, struct fd_entry **entry)
+{
     struct fd_kept *k = kmalloc(sizeof(*k));
     uint32_t flags;
 
     if (!k) {
-        *err = -ENOMEM;
+        fd_peek_drop(copy);
         return NULL;
     }
-    if (fd_peek_hold(p, fd, &k->e) != 0) {
-        kfree(k);
-        *err = -EBADF;
-        return NULL;
-    }
+    k->e = *copy;
     flags = spin_lock_irqsave(&fd_kept_lock);
     k->next = fd_kept_list;
     fd_kept_list = k;
@@ -4565,7 +4525,7 @@ static int32_t proc_fd_reopen_device(fd_entry_t *src, int flags)
     return rc != 0 ? rc : devfs_open(name, flags);
 }
 
-static int32_t proc_fd_open_from(const struct vpath *vp, fd_entry_t *src, int flags);
+static int32_t proc_fd_open_from(fd_entry_t *src, int flags);
 static int32_t synth_path_reopen(const fd_entry_t *src, int flags);
 
 /**
@@ -4621,13 +4581,13 @@ static int32_t proc_fd_open(const struct vpath *vp, int flags)
     if (rc != 0) {
         return rc;
     }
-    rc = proc_fd_open_from(vp, &src, flags);
+    rc = proc_fd_open_from(&src, flags);
     fd_peek_drop(&src);
     return rc;
 }
 
 /** `proc_fd_open` of the copy `src` of the descriptor `vp` names. */
-static int32_t proc_fd_open_from(const struct vpath *vp, fd_entry_t *src, int flags)
+static int32_t proc_fd_open_from(fd_entry_t *src, int flags)
 {
     unsigned acc = (unsigned)flags & 3u;
     struct open_file *held;
@@ -4676,7 +4636,7 @@ static int32_t proc_fd_open_from(const struct vpath *vp, fd_entry_t *src, int fl
     if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
         return -ENOTDIR;
     }
-    return proc_fd_share(vp, flags);
+    return proc_fd_share(src, flags);
 }
 
 int32_t proc_fd_file(const struct vpath *vp, struct vfs_ref *ref, struct open_file **held)
@@ -10144,6 +10104,31 @@ static int file_read_cut(const struct open_file *ofd)
 }
 
 /**
+ * Read up to `count` bytes, and at most a page, of the file of `ofd` at `pos`
+ * into the user's `buf` by way of a kernel page, or of a smaller buffer on the
+ * stack when the heap has no room: the type then copies into memory that
+ * cannot go, and the copy to the user takes its faults with none of the type's
+ * locks held. The bytes read, which end before the first the caller cannot
+ * write, 0 at the end, -EFAULT when that is the first, or the type's error.
+ */
+static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_t count,
+                                uint64_t pos)
+{
+    char small[256];
+    char *page = kmalloc(PAGE_SIZE);
+    char *from = page ? page : small;
+    uint32_t room = page ? PAGE_SIZE : (uint32_t)sizeof(small), left;
+    int32_t r = vfs_read(ofd->vmnt, ofd->fhandle, from, count < room ? count : room, pos);
+
+    if (r > 0) {
+        left = (uint32_t)copy_to_user(buf, from, (uint32_t)r);
+        r = left < (uint32_t)r ? r - (int32_t)left : -EFAULT;
+    }
+    kfree(page);
+    return r;
+}
+
+/**
  * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
  * `buf` through the file page cache (`filecache_file_read`) or the file
  * system, which a caller without the big lock reaches with it, since the
@@ -10153,7 +10138,12 @@ static int file_read_cut(const struct open_file *ofd)
  * first the read stops when `file_read_cut` says the page must come from a
  * mapping's page in memory; the file system's read of an ext2 file, the one
  * type a shared mapping keeps pages in memory of, goes a page at a time for
- * that. The bytes read, 0 at the end, or the type's error.
+ * that. A type that answers -EFAULT found pages of `buf` absent at each of its
+ * copies, though they can be had: another thread's fork, mmap or madvise takes
+ * them between the fault and the copy (`vm_resident`), any number of times. The
+ * piece is then read by way of a kernel page (`file_read_copied`), whose copy
+ * says whether `buf` can be written. The bytes read, 0 at the end, or the
+ * type's error.
  */
 static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t count,
                                uint64_t pos)
@@ -10180,6 +10170,10 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
             break;
         }
         r = vfs_read(ofd->vmnt, ofd->fhandle, (char __force *)buf + done, piece, pos + done);
+        if (r == -EFAULT) {
+            r = file_read_copied(ofd, buf + done, piece, pos + done);
+            piece = r > 0 ? (uint32_t)r : piece;
+        }
         if (r <= 0) {
             break;
         }
@@ -12399,24 +12393,21 @@ static int32_t krffs_fill_stat64(struct kstat *kst, krffs_node_t *node)
     return 0;
 }
 
-/* The stat of a descriptor, for `synth_fd_stat`; defined with sys_fstat64. */
+/* The stat of a descriptor, for a /proc/PID/fd/N followed; defined with
+ * sys_fstat64. */
 static int32_t fstat_getattr(fd_entry_t *e, struct kstat *kst);
 
 /**
- * What a followed /proc/PID/fd/N link reports: the stat of descriptor `fd`
- * of process `pid`; 0 on success, -ENOENT when it is absent or closing, or
- * the error of the mounted type's getattr. The entry is copied under the
- * table's lock with what a descriptor in flight holds (`fd_peek_hold`),
- * kept for the length of the stat and given back after it, as Linux's
- * proc_fd_getattr holds the file (fs/proc/fd.c:182 in 6.12): the process
- * may close the descriptor meanwhile, a file's getattr may sleep, and the
- * last close of a pipe, or of another kind `file_ops_unlocked` admits,
- * frees what it names without the big lock. A close
- * that left the copy the last holder is then ended here (`fd_peek_drop`).
+ * The entry is copied with what a descriptor in flight holds
+ * (`fd_peek_hold`), kept for the length of the stat and given back after it:
+ * the process may close the descriptor meanwhile, a file's getattr may sleep,
+ * and the last close of a pipe, or of another kind `file_ops_unlocked` admits,
+ * frees what it names without the big lock.
  */
-static int32_t synth_fd_stat(int pid, int fd, struct kstat *kst)
+int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
 {
     process_t *p = get_process_ref((uint32_t)pid);
+    struct kstat kst;
     fd_entry_t e;
     int32_t rc;
 
@@ -12425,16 +12416,8 @@ static int32_t synth_fd_stat(int pid, int fd, struct kstat *kst)
     if (rc != 0) {
         return -ENOENT;
     }
-    rc = fstat_getattr(&e, kst);
+    rc = fstat_getattr(&e, &kst);
     fd_peek_drop(&e);
-    return rc;
-}
-
-int32_t fd_stat_ids(int pid, int fd, uint32_t *mnt_id, uint64_t *ino)
-{
-    struct kstat kst;
-    int32_t rc = synth_fd_stat(pid, fd, &kst);
-
     if (rc == 0) {
         *mnt_id = kst.st_mnt_id;
         *ino = kst.st_ino;
@@ -12523,13 +12506,13 @@ static uint32_t synth_pid_dir_mode(const struct vpath *vp)
  * permission, the search of /proc/PID/fd by its mode and owner, or for
  * fdinfo Linux's ptrace check (`proc_fd_dir_access`), -EACCES; then -ENOENT
  * when the descriptor is not open (the check readlink makes, so stat and
- * readlink agree); then for a link followed, `follow`, the ptrace check that
- * Linux's `proc_pid_get_link` takes (`procfs_may_read`), -EACCES. An lstat
- * of a link takes no check past the lookup, as Linux's link inode has no
- * permission or getattr of its own. With `use_real` the checks go by the
+ * readlink agree). An lstat of a link takes no check past the lookup, as
+ * Linux's link inode has no permission or getattr of its own; following it
+ * takes the ptrace check of Linux's `proc_pid_get_link`, with the
+ * descriptor's copy (`procfs_fd_hold`). With `use_real` the checks go by the
  * real ids, as access(2)'s lookup does. Returns 0 when it is there.
  */
-static int32_t synth_fd_visible(int rpid, int fd, int info, int follow, int use_real)
+static int32_t synth_fd_visible(int rpid, int fd, int info, int use_real)
 {
     uint32_t mode;
     int32_t rc;
@@ -12542,26 +12525,57 @@ static int32_t synth_fd_visible(int rpid, int fd, int info, int follow, int use_
     if (rc != 0) {
         return rc == -ESRCH ? -ENOENT : rc;
     }
-    if (procfs_fd_link_mode(rpid, fd, &mode) < 0) {
-        return -ENOENT;
-    }
-    return !follow || procfs_may_read_as(rpid, use_real) ? 0 : -EACCES;
+    return procfs_fd_link_mode(rpid, fd, &mode) < 0 ? -ENOENT : 0;
 }
 
 /**
- * A copy of the descriptor the /proc/PID/fd/N link `vp` followed names, as
- * `proc_fd_hold` takes it, for access, chmod, chown and utimensat, once
- * `synth_fd_visible` has made the checks of Linux's lookup and
- * `proc_pid_get_link` (fs/proc/base.c): the search of the fd directory by
- * its mode and owner, the descriptor open, and the ptrace read check of the
- * process, by the real ids with `use_real`, as access(2) makes them. The
- * caller gives the copy back with `fd_peek_drop`. 0, -ENOENT or -EACCES.
+ * A copy of the descriptor the /proc/PID/fd/N link `vp` followed names, for
+ * a followed stat, access, chmod, chown and utimensat, after the checks of
+ * Linux's lookup and `proc_pid_get_link` (fs/proc/base.c): the search of the
+ * fd directory by its mode and owner and the descriptor open
+ * (`synth_fd_visible`), then the ptrace read check of the process, with which
+ * the copy is taken (`procfs_fd_hold`), by the real ids with `use_real`, as
+ * access(2) makes them. The caller gives the copy back with `fd_peek_drop`.
+ * 0, -ENOENT or -EACCES.
  */
 static int32_t proc_fd_follow(const struct vpath *vp, fd_entry_t *src, int use_real)
 {
-    int32_t rc = synth_fd_visible(procfs_resolve_id(vp), vp->procfd, 0, 1, use_real);
+    int rpid = procfs_resolve_id(vp);
+    int32_t rc = synth_fd_visible(rpid, vp->procfd, 0, use_real);
 
-    return rc != 0 ? rc : proc_fd_hold(vp, src);
+    return rc != 0 ? rc : procfs_fd_hold(rpid, vp->procfd, use_real, src);
+}
+
+/** The stat into `kst` of what the /proc/PID/fd/N link `vp` followed names:
+ * 0, an error of `proc_fd_follow`, or the one of a mounted type's getattr. */
+static int32_t proc_fd_follow_stat(const struct vpath *vp, struct kstat *kst, int use_real)
+{
+    fd_entry_t e;
+    int32_t rc = proc_fd_follow(vp, &e, use_real);
+
+    if (rc == 0) {
+        rc = fstat_getattr(&e, kst);
+        fd_peek_drop(&e);
+    }
+    return rc;
+}
+
+/** The stat into `kst`, as `synth_stat_node` has begun it, of the namespace of
+ * `kind` that a link of /proc/`rpid`/ns followed names: 0, or an error of
+ * `procfs_ns_hold`. */
+static int32_t proc_ns_follow_stat(int rpid, int kind, struct kstat *kst, int use_real)
+{
+    struct ns_common *c;
+    int32_t rc = procfs_ns_hold(rpid, kind, use_real, &c);
+
+    if (rc == 0) {
+        kst->st_dev = NSFS_DEV;
+        kst->st_mode = S_IFREG | 0444;
+        kst->st_ino = c->inum;
+        kst->st_nlink = 1;
+        ns_put(c);
+    }
+    return rc;
 }
 
 /**
@@ -12600,7 +12614,7 @@ static int32_t proc_fd_link_stat(const struct vpath *vp, int rpid, struct kstat 
 static int32_t proc_fd_link_lookup(const struct vpath *vp, struct kstat *kst, int use_real)
 {
     int rpid = procfs_resolve_id(vp);
-    int32_t rc = synth_fd_visible(rpid, vp->procfd, 0, 0, use_real);
+    int32_t rc = synth_fd_visible(rpid, vp->procfd, 0, use_real);
 
     if (rc != 0) {
         return rc;
@@ -12896,20 +12910,12 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
     }
     case VNODE_PROC_NS_LINK: {
         int rpid = procfs_resolve_id(vp);
-        uint32_t inum = rpid < 0 ? 0 : procfs_ns_ino(rpid, vp->procfd);
 
-        if (follow && rpid >= 0 && !procfs_may_read_as(rpid, use_real)) {
-            return -EACCES;
-        }
-        if (inum == 0 && (follow || rpid < 0)) {
+        if (rpid < 0) {
             return -ENOENT;
         }
         if (follow) {
-            kst->st_dev = NSFS_DEV;
-            kst->st_mode = S_IFREG | 0444;
-            kst->st_ino = inum;
-            kst->st_nlink = 1;
-            return 0;
+            return proc_ns_follow_stat(rpid, vp->procfd, kst, use_real);
         }
         kst->st_dev = PROCFS_FSID;
         kst->st_mode = 0120777; /* S_IFLNK | 0777 */
@@ -12939,7 +12945,7 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
         return 0;
     case VNODE_PROC_FDINFO: {
         int rpid = procfs_resolve_id(vp);
-        int32_t rc = synth_fd_visible(rpid, vp->procfd, 1, 0, use_real);
+        int32_t rc = synth_fd_visible(rpid, vp->procfd, 1, use_real);
 
         if (rc != 0) {
             return rc;
@@ -12952,15 +12958,13 @@ static int32_t synth_stat_node(const struct vpath *vp, struct kstat *kst, int fo
     }
     case VNODE_PROC_FD_LINK: {
         int rpid = procfs_resolve_id(vp);
-        int32_t rc = synth_fd_visible(rpid, vp->procfd, 0, follow, use_real);
+        int32_t rc;
 
-        if (rc != 0) {
-            return rc;
-        }
         if (follow) {
-            return synth_fd_stat(rpid, vp->procfd, kst);
+            return proc_fd_follow_stat(vp, kst, use_real);
         }
-        return proc_fd_link_stat(vp, rpid, kst);
+        rc = synth_fd_visible(rpid, vp->procfd, 0, use_real);
+        return rc != 0 ? rc : proc_fd_link_stat(vp, rpid, kst);
     }
     case VNODE_PTS_DIR:
         kst->st_dev = pts_dev(vp->view.pts);
@@ -13553,7 +13557,7 @@ static int32_t proc_fd_open_path_from(const struct vpath *vp, fd_entry_t *src, i
     if ((flags & O_DIRECTORY) && src->type != FD_TYPE_SYNTH_DIR) {
         return -ENOTDIR;
     }
-    return proc_fd_share(vp, flags | PROC_FD_SHARE_PATH);
+    return proc_fd_share(src, flags | PROC_FD_SHARE_PATH);
 }
 
 /** `path_install` for the node `ref` of /dev, /proc or /sys, whose meaning
@@ -13717,9 +13721,7 @@ static int synth_readlink(const struct vpath *vp, char *link)
         n = procfs_readlink_self(vp, link, VFS_PATH_MAX);
     } else if (kind == VNODE_PROC_FD_LINK) {
         pid = procfs_resolve_id(vp);
-        n = pid < 0                 ? -ENOENT
-            : !procfs_may_read(pid) ? -EACCES
-                                    : procfs_readlink_fd(pid, vp->procfd, link, VFS_PATH_MAX);
+        n = pid < 0 ? -ENOENT : procfs_readlink_fd(pid, vp->procfd, link, VFS_PATH_MAX);
     } else if (kind == VNODE_PROC_NS_LINK) {
         pid = procfs_resolve_id(vp);
         n = pid < 0 ? -ENOENT : procfs_readlink_ns(pid, vp->procfd, link, VFS_PATH_MAX);
