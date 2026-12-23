@@ -131,6 +131,12 @@ struct vfs_ref;
  */
 int proc_dir_of(const struct process *p, int root, struct vfs_ref *out);
 
+/** Copy the path the root of `p`, any thread, had at its chroot
+ * (`vfs_root_name`) into `buf`, of `cap` bytes, read under the same locks: 0,
+ * or -ENOENT when none is kept, it does not fit, or the thread has no root
+ * any more. */
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap);
+
 /**
  * `proc_dir_of` with a hold on the node and a count on the mount, taken under
  * the two locks, as Linux's get_task_root and get_task_pwd take a reference

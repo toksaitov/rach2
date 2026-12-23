@@ -598,12 +598,28 @@ static void fd_release_objects(fd_entry_t *e)
     fd_ofd_unref(fd_release_held(e));
 }
 
-/** Whether the last release of `e` runs without the big lock: an object
- * marked unlocked, and a file or directory that `file_vfs_unlocked` admits.
- * It takes no lock. */
+static const struct vfs_mount *file_type_mount(const fd_entry_t *e);
+
+/**
+ * Whether the last release of `e` runs without the big lock: that of an
+ * object marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
+ * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
+ * directory of a type that sets `ends_unlocked`; and of a synthetic directory
+ * or node, whose record frees itself. The end of the description judges what
+ * it holds itself (`fd_ofd_unref`). It takes no lock.
+ */
 static int fd_ends_unlocked(const fd_entry_t *e)
 {
-    return file_ops_unlocked(e) || file_vfs_unlocked(e);
+    const struct vfs_mount *m = file_type_mount(e);
+
+    if (e->type == FD_TYPE_SOCKET || e->node) {
+        return 0;
+    }
+    if (e->ops) {
+        return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
+    }
+    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
+           (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** The big lock is taken as `fd_teardown` takes it: a description that
@@ -8664,28 +8680,6 @@ static int fd_change_lock(int fd)
     fd_entry_t *e = current_proc ? fd_get(current_proc->fds, fd) : NULL;
 
     return file_vfs_writes_unlocked(e) ? 0 : big_take();
-}
-
-/**
- * Whether the last release of `e` runs without the big lock: that of an
- * object marked unlocked (`file_ops_unlocked`), of one whose `close` alone is
- * (FILE_OPS_ENDS_UNLOCKED), and of one with none, as /dev/null; of a file or
- * directory of a type that sets `ends_unlocked`; and of a synthetic directory
- * or node, whose record frees itself. The end of the description judges what
- * it holds itself (`fd_ofd_unref`). It takes no lock.
- */
-static int fd_ends_unlocked(const fd_entry_t *e)
-{
-    const struct vfs_mount *m = file_type_mount(e);
-
-    if (e->type == FD_TYPE_SOCKET || e->node) {
-        return 0;
-    }
-    if (e->ops) {
-        return !e->ops->close || (e->ops->flags & FILE_OPS_ENDS_UNLOCKED) || file_ops_unlocked(e);
-    }
-    return e->type == FD_TYPE_SYNTH_DIR || e->type == FD_TYPE_SYNTH_PATH ||
-           (m && vfs_mount_base(m)->type->ends_unlocked);
 }
 
 /** Whether a close may empty the slot of `e` before it releases `e`, from a
