@@ -1180,6 +1180,55 @@ static void test_tap_race(void)
     CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
 }
 
+static int gone_ended; /* the end of the tap's namespace came back */
+
+/** The tap's namespace ends, in another thread, and then the owner lets the
+ * device go. */
+static void end_ns(void)
+{
+    struct vnet *n = (struct vnet *)gone_e.priv;
+
+    k.tap[0].b = 0;
+    n->tb.gone(&n->tb);
+    gone_ended = 1;
+    gone_released = k.released;
+    (void)ioc(&gone_e, VHOST_RESET_OWNER, 0);
+    CHECK(0, "a reset waits for the thread's turn");
+}
+
+/** The tap's network namespace ends while the thread gives the stack a frame
+ * of it: that end does not wait, since the big lock it runs under keeps the
+ * device and the tap's record, and the tap's descriptor is let go only once
+ * the turn has ended. */
+static void test_gone_race(void)
+{
+    struct vnet *n;
+
+    printf("gone race\n");
+    ready(&gone_e);
+    n = (struct vnet *)gone_e.priv;
+    frame(mem + BUFS + 12, 7);
+    desc(TX_DESC, 0, BUFS, 72, 0, 0);
+    desc(TX_DESC, 1, BUFS, 72, 0, 0);
+    offer(TX_AVAIL, TXNUM, 0);
+    offer(TX_AVAIL, TXNUM, 1);
+    k.injected = 0;
+    k.in_inject = end_ns;
+    other.blocked = gone_ended = 0;
+    eventfd_signal(&k.ev[3]);
+    vn_pass();
+    CHECK(gone_ended, "the namespace's end does not wait for the turn");
+    CHECK(other.blocked && k.injected == 1 && !n->tap, "the thread stops after the frame in hand");
+    CHECK(k.released == gone_released && n->has_tapfile,
+          "the tap's descriptor stays the device's while the reset waits");
+    n->mutex.owner = 0; /* the blocked request's */
+    CHECK(ioc(&gone_e, VHOST_RESET_OWNER, 0) == 0 && !n->has_tapfile &&
+              k.released > gone_released && tapofd[0].refcount == 0,
+          "and goes once the turn has ended");
+    vn_ops.close(&gone_e);
+    CHECK(k.pins_made == k.pins_freed && vn_devs == 0, "every pin let go");
+}
+
 /** A device closed between the thread's coming to it and its turn is freed
  * by the thread, once. */
 static void test_close_race(void)
@@ -1230,6 +1279,7 @@ int main(void)
     test_refill();
     test_reset_race();
     test_tap_race();
+    test_gone_race();
     test_close_race();
     CHECK(k.unlocked == 0, "every page looked up under the device's lock");
     CHECK(k.locked == 0, "every frame given to the stack in the turn alone");

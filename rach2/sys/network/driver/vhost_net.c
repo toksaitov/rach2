@@ -945,10 +945,12 @@ static void vn_quiesce(struct vnet *n)
     mutex_unlock(&n->turn);
 }
 
-/** The tap's `gone`: the tap let the backend go, so the rings have none, and
- * the thread gives it no more frames once this returns. The device holds
- * the tap's descriptor while it has the tap (`tapfile`), so this comes when
- * the tap's network namespace ends. May sleep. */
+/** The tap's `gone`: the tap let the backend go, so the rings have none. The
+ * device holds the tap's descriptor while it has the tap (`tapfile`), so this
+ * comes when the tap's network namespace ends. The thread may have a frame in
+ * hand for the tap, which then refuses it (`tap_inject`), and the descriptor,
+ * held until `vn_detach` has waited for that turn, keeps the tap's record from
+ * the next interface. Does not sleep. */
 static void vn_gone(struct tap_backend *b)
 {
     struct vnet *n = (struct vnet *)b;
@@ -958,7 +960,6 @@ static void vn_gone(struct tap_backend *b)
     n->vq[VN_RX].backend = 0;
     n->vq[VN_TX].backend = 0;
     spin_unlock_irqrestore(&n->lock, flags);
-    vn_quiesce(n);
 }
 
 /** A pin's holder: the owner's address space ended and took the guest's
@@ -1186,7 +1187,8 @@ static int vn_rings_ok(struct vnet *n, struct vn_vq *q)
  * then of its descriptor, whose release is the tap's last close when the
  * program has closed its own. The tap's lock, which `tap_backend_set`
  * takes, waits for a receive under way, and `vn_quiesce` for the frames the
- * thread gives. Under the big lock, which the release needs; may sleep.
+ * thread gives, also to a tap whose namespace has ended (`vn_gone`). Under
+ * the big lock, which the release needs; may sleep.
  */
 static void vn_detach(struct vnet *n)
 {
@@ -1202,7 +1204,11 @@ static void vn_detach(struct vnet *n)
         flags = spin_lock_irqsave(&n->lock);
         n->tap = 0;
         spin_unlock_irqrestore(&n->lock, flags);
+    }
+    if (n->has_tapfile) {
         vn_quiesce(n);
+    }
+    if (t) {
         vn_detaches++;
         vn_detached_to += n->to_guest;
         vn_detached_from += n->from_guest;
