@@ -1048,7 +1048,7 @@ static int32_t ptm_packet(struct pty *p, uint32_t request, uintptr_t arg)
     return 0;
 }
 
-static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path);
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, const char *path);
 
 /**
  * TIOCGPTPEER: open the slave of `p` from its master `m` with `flags`, its
@@ -1064,7 +1064,7 @@ static int32_t pty_open_peer(const fd_entry_t *m, struct pty *p, int flags)
     char *path = NULL;
     int named = m->ofd && m->ofd->synth_mnt &&
                 vfs_pts_peer(m->ofd->synth_mnt, PTS_NUMBER(p->index), &node, &path) == 0;
-    int32_t fd = pty_open_slave_at(p->index, flags, named ? &node : NULL, &path);
+    int32_t fd = pty_open_slave_at(p->index, flags, named ? &node : NULL, path);
 
     if (named) {
         vfs_ref_release(&node);
@@ -1668,10 +1668,10 @@ int pty_open_slave(int index, int flags)
 
 /** `pty_open_slave`, the description of the new descriptor naming `node`,
  * when it is not NULL, with a hold of its own on the node and its mount, as
- * a path open records a synthetic node (`synth_mount_record`), and taking
- * the path at `*path`, which a bind of /proc/PID/fd/N names it by; the
- * caller's reference stays the caller's, and so does `*path` on an error. */
-static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, char **path)
+ * a path open records a synthetic node (`synth_mount_record`), and a copy of
+ * `path`, unless that is NULL, which a bind of /proc/PID/fd/N names it by; the
+ * caller's reference and `path` stay the caller's. */
+static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, const char *path)
 {
     static const unsigned access[4] = {DEVFS_ACC_READ, DEVFS_ACC_WRITE,
                                        DEVFS_ACC_READ | DEVFS_ACC_WRITE,
@@ -1730,8 +1730,9 @@ static int pty_open_slave_at(int index, int flags, const struct vfs_ref *node, c
         vfs_desc_open(node->mnt);
         e->ofd->synth_mnt = node->mnt;
         e->ofd->synth_node = node->node;
-        e->ofd->dirpath = *path;
-        *path = NULL;
+        if (path) {
+            fd_opened_set(e->ofd, NULL, path + 1, (uint32_t)k_strlen(path + 1));
+        }
     }
     pts_bind(p, e, flags);
     fd_install(current_proc->fds, fd);

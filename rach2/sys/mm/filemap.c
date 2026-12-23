@@ -1158,6 +1158,38 @@ static uintptr_t disk_adopt(struct filemap *m, uint32_t pgoff, uintptr_t phys)
     return phys;
 }
 
+/** `disk_adopt` of each frame `phys[i]` that bit i of `which` names, lent by
+ * the file cache, as page `first + i` of the disk file of `m`, which has none
+ * of these pages; the `count` pages from `first` on lie in two leaves at
+ * most. The leaves are looked at once and the references taken once for all
+ * of them, since a fault adopts a window of pages (`filemap_around_disk`)
+ * and a program's start makes thousands of such faults. Returns how many
+ * pages the file has now, `phys[i]` 0 for one that got no leaf. */
+static uint32_t disk_adopt_run(struct filemap *m, uint32_t first, uint32_t count, uint32_t which,
+                               uintptr_t *phys)
+{
+    uint32_t i, got, n = 0;
+    int big =
+        !bkl_held() && !(shmem_has_leaf(m->sh, first) && shmem_has_leaf(m->sh, first + count - 1u));
+
+    for (i = 0; i < 32u && which >> i != 0; i++) {
+        if (which & (1u << i)) {
+            lru_refault(dshare_key(m->ds), first + i, phys[i]);
+        }
+    }
+    if (big) {
+        bkl_enter();
+    }
+    got = shmem_adopt_run(m->sh, first, which, phys);
+    if (big) {
+        bkl_exit();
+    }
+    for (; got; got &= got - 1u) {
+        n++;
+    }
+    return n;
+}
+
 /* Linux's mmap read-around: the pages a fault that finds its page absent
  * reads, its own among them, from half of them before it, the default
  * readahead window of 128 KiB (VM_READAHEAD_PAGES,
@@ -1514,11 +1546,11 @@ static uint32_t filemap_around_disk(struct vm_file *f, uint32_t first, uint32_t 
     frame_ref_some(phys, have);
     if (missing && !m->ds->stores && filecache_lend(&m->entry, first, count, phys) != 0) {
         for (i = 0; i < count; i++) {
-            if ((missing & (1u << i)) && phys[i]) {
-                phys[i] = disk_adopt(m, first + i, phys[i]);
-                lent += phys[i] != 0;
+            if (!phys[i]) {
+                missing &= ~(1u << i);
             }
         }
+        lent += disk_adopt_run(m, first, count, missing, phys);
     }
     if (hits) {
         m->ds->misses = m->ds->misses > lent ? m->ds->misses - lent : 0;

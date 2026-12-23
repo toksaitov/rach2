@@ -467,7 +467,7 @@ static void bkl_acquire(struct percpu *cpu)
     }
     cpu->bkl_since = arch_cycles();
     /* Timed by the counter where it can be, so that the holder reads no
-     * clock: the clock's read takes `rtc_mono_lock` and may exit, and held
+     * clock: the clock's read may take `rtc_mono_lock` and exit, and held
      * one take 13.6 ms under KVM within Hyper-V. */
     if (timer_cycles_agree()) {
         wake_wait = (uint32_t)timer_cycles_us(cpu->bkl_since - start);

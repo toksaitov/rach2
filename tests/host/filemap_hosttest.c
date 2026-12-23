@@ -226,6 +226,7 @@ static void (*model_unlock_hook)(void);
  * and those under the file's lock alone; the references taken; and the
  * reads of the file. */
 static int lookups, lookups_locked, adopts, adopts_locked, adopts_file, refs, reads;
+static int adopt_runs;
 /* Whether the page cache has the page, and its reads and stores. */
 static int model_cached, cache_reads, cache_stores;
 /* The big lock's model (`compat/bkl_held.c`): whether a row stands for a
@@ -399,6 +400,20 @@ uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys)
     adopts_file += file_locked > 0 && !bkl_held();
     model_page = phys;
     return phys;
+}
+
+/** `shmem_adopt` of each frame of `phys` that `which` names, in one run. */
+uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys)
+{
+    uint32_t i;
+
+    adopt_runs++;
+    for (i = 0; i < 32u && which >> i != 0; i++) {
+        if (which & (1u << i)) {
+            phys[i] = shmem_adopt(sh, first + i, phys[i]);
+        }
+    }
+    return which;
 }
 
 /** Count a reference. */
@@ -1284,6 +1299,36 @@ static void cached_fault_row(struct vm_file *f)
     model_cached = 0;
 }
 
+/** The pages around a fault's that only the cache has join the file's pages
+ * in one run, under the file's lock alone where their leaf exists and under
+ * the big lock too, taken once, where it must be made. */
+static void around_rows(struct vm_file *f)
+{
+    uintptr_t phys[4];
+
+    model_page = 0;
+    model_leaf = 1;
+    model_cached = 1;
+    adopts = adopts_file = adopts_locked = adopt_runs = bkl_host_takes = 0;
+    check(f->around(f, 0, 4, phys, 0) == 4 && phys[0] == MODEL_FRAME && phys[3] == MODEL_FRAME,
+          "a fault finds the pages around its own in the cache");
+    check(adopt_runs == 1 && adopts == 4 && adopts_file == 4 && bkl_host_takes == 0 &&
+              file_locked == 0,
+          "and adds them in one run under the file's lock alone");
+    model_page = 0;
+    model_leaf = 0;
+    adopts = adopt_runs = 0;
+    check(f->around(f, 0, 4, phys, 0) == 4 && adopt_runs == 1 && adopts == 4 &&
+              adopts_locked == 4 && bkl_host_takes == 1 && !bkl_held() && file_locked == 0,
+          "and under the big lock too, taken once, where their leaf must be made");
+    model_page = 0;
+    model_leaf = 1;
+    model_cached = 0;
+    adopts = 0;
+    check(f->around(f, 0, 4, phys, 0) == 0 && phys[0] == 0 && phys[3] == 0 && adopts == 0,
+          "pages that nothing has in memory are left to their own faults");
+}
+
 /** A delayed mark cannot dirty a removed frame or a regrown hole's page. */
 static void late_mark_rows(struct vm_file *f)
 {
@@ -1347,6 +1392,7 @@ static void fault_rows(struct vm_file *f, struct vm_file *shared)
     check(lookups == 1 && lookups_locked == 1 && bkl_host_takes == 0 && file_locked == 0,
           "under the file's lock alone");
     cached_fault_row(f);
+    around_rows(f);
     late_mark_rows(shared);
     bkl_host_free = 0;
 }

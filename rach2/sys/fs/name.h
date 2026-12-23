@@ -9,6 +9,9 @@ struct vfs_mount;
 struct vfs_ref;
 struct walk_seen;
 
+/* Set up the lists of records, before the first is made. */
+void vfs_names_init(void);
+
 /* Capture the parent and leaf under the namespace lock. The record owns a
  * node hold and a mount reference until its final put. No lookup is made.
  * Types without counted node holds retain their existing per-node paths;

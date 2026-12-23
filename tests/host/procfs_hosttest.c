@@ -72,7 +72,7 @@ static int procfs_readlink_exe(int pid, char *buf, int cap);
 static int procfs_exe_name(int pid, char *buf, int cap);
 static int procfs_readlink_dir(int pid, int root, char *buf, int cap);
 static int procfs_exe_file(int pid, struct vfs_ref *out, int use_real);
-static int procfs_nth_pid(int n, const struct synth_view *v);
+static int procfs_next_pid(uint32_t *number, const struct synth_view *v);
 static int procfs_hides(const struct synth_view *v, int pid, uint32_t least, int use_real);
 static uint32_t procfs_ino_dir(void);
 static uint32_t procfs_ino_cmdline(void);
@@ -531,6 +531,7 @@ static process_t process = {.sigacts = actions, .cred = &process_cred, .refs = 1
                  thread = {.sigacts = actions, .cred = &process_cred, .refs = 1},
                  stranger = {.sigacts = actions, .cred = &stranger_cred, .refs = 1};
 process_t *proc_list = &process;
+process_t *proc_idle;
 
 /** Give `process` sets of its own: words `w0` and `w1`, permitted and
  * effective alike. Clearing `caps_own` gives back those its euid implies. */
@@ -662,6 +663,55 @@ process_t *get_process_ref(uint32_t pid)
         proc_ref_get(p);
     }
     return p;
+}
+
+/** The number of `p` in `ns`: its kernel id in the first PID namespace. */
+uint32_t pidns_number(const process_t *p, const struct pidns *ns)
+{
+    const struct pidns *at;
+
+    if (ns->level == 0) {
+        return p->pid;
+    }
+    for (at = p->pidns; at && at != ns; at = at->parent) {
+    }
+    return at ? p->nspid[ns->level] : 0;
+}
+
+/** The namespace of `process` or one above it with the inode number `ino`;
+ * the first for 0. With no reference. */
+struct pidns *pidns_of_ino(uint32_t ino)
+{
+    struct pidns *ns;
+
+    if (ino == 0 || ino == init_pidns.c.inum) {
+        return &init_pidns;
+    }
+    for (ns = process.pidns; ns && ns->c.inum != ino; ns = ns->parent) {
+    }
+    return ns;
+}
+
+/** The record of `get_process`'s with the least number in `ns` at or above
+ * `nr`. */
+process_t *pid_order_from(const struct pidns *ns, uint32_t nr)
+{
+    process_t *best = NULL, *p;
+    uint32_t id;
+
+    for (id = 1; id <= 13; id++) {
+        p = get_process(id);
+        if (p && pidns_number(p, ns) >= nr && pidns_number(p, ns) != 0 &&
+            (!best || pidns_number(p, ns) < pidns_number(best, ns))) {
+            best = p;
+        }
+    }
+    return best;
+}
+
+process_t *pid_order_next(const struct pidns *ns, const process_t *p)
+{
+    return pid_order_from(ns, pidns_number(p, ns) + 1u);
 }
 
 /** The model's threads have no signal pending or blocked. */
@@ -1048,7 +1098,9 @@ static const struct vfs_ops entry_ops = {
     .lookup = entry_lookup, .hold = entry_hold, .put = entry_put};
 static const struct vfs_type entry_type = {"entries", NULL, &entry_ops, 1, 0};
 static char exec_path[] = "/tmp/a";
-static char named_path[] = "/srv/named";
+/* The path a description was opened by, and the text it keeps it in. */
+static const char named_path[] = "/srv/named";
+static struct open_text named_text;
 static char interp_path[] = "/lib/ld-linux.so.2";
 
 /** The root mount, the model KRFFS root. */
@@ -1080,10 +1132,27 @@ int proc_dir_of(const struct process *p, int root, struct vfs_ref *out)
     return 0;
 }
 
+/** No row's root has a name kept. */
+int proc_root_name_of(const struct process *p, char *buf, uint32_t cap)
+{
+    (void)p;
+    (void)buf;
+    (void)cap;
+    return -ENOENT;
+}
+
 /** The file-creation mask of `p`, or -1. */
 int proc_umask_of(const struct process *p)
 {
     return p->fs ? (int)p->fs->umask : -1;
+}
+
+/** No row's directory has lost its name. */
+int vfs_dir_removed(const struct vfs_mount *mnt, const void *dir)
+{
+    (void)mnt;
+    (void)dir;
+    return 0;
 }
 
 /** Model path reconstruction on a mounted file system and the reader's root. */
@@ -1139,6 +1208,17 @@ void fd_ofd_unref(struct open_file *file)
 {
     (void)file;
     file_holds--;
+}
+const char *fd_opened_whole(const struct open_file *file)
+{
+    return file->opened ? named_path : NULL;
+}
+int fd_opened_path(const struct open_file *file, char *out, uint32_t cap)
+{
+    if (!file->opened) {
+        return -ENOENT;
+    }
+    return __builtin_snprintf(out, cap, "%s", named_path) < (int)cap ? 0 : -ENAMETOOLONG;
 }
 /* A peek with a hold, as syscall_fs.c's: the copy and a hold on its
  * description, which the matching drop gives back. */
@@ -1254,23 +1334,30 @@ int vfs_mount_rdonly(const struct vfs_mount *m)
 {
     return (vfs_mount_flags(m) & VFS_MS_RDONLY) || vfs_sb_rdonly(m);
 }
+/** The references on `mnt`, all on its own line, as on one processor. */
+static uint32_t mount_refs(const struct vfs_mount *mnt)
+{
+    return mnt->visits_shared.taken - mnt->visits_shared.given;
+}
+
 void vfs_desc_open(struct vfs_mount *mnt)
 {
-    mnt->refs++;
+    mnt->visits_shared.taken++;
 }
 void vfs_desc_drop(struct vfs_mount *mnt)
 {
-    mnt->refs--;
+    mnt->visits_shared.given++;
 }
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     struct vfs_ref parent;
 
-    check(handle == NULL && mnt->refs > 0, "a name owns one mount reference and no open handle");
+    check(handle == NULL && mount_refs(mnt) > 0,
+          "a name owns one mount reference and no open handle");
     parent.mnt = mnt;
     parent.node = node;
     vfs_ref_put(&parent);
-    mnt->refs--;
+    mnt->visits_shared.given++;
 }
 
 /** The path the root gives `node`: `program_path` for the program. Returns
@@ -1618,11 +1705,30 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
 }
 
 /** The bus has no function to list. */
-bool pci_nth(int nth, pci_device_t *out)
+int pci_nth_key(int nth)
 {
     (void)nth;
-    (void)out;
-    return false;
+    return -1;
+}
+
+/** The identity of the one function that answers, by its registers. */
+bool pci_identity(int key, struct pci_identity *id)
+{
+    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31), fn = (uint8_t)(key & 7);
+    uint32_t ids = pci_read_config32(bus, dev, fn, 0x00);
+
+    if (ids == 0xFFFFFFFFu) {
+        return false;
+    }
+    id->vendor = (uint16_t)(ids & 0xFFFFu);
+    id->device = (uint16_t)(ids >> 16);
+    ids = pci_read_config32(bus, dev, fn, 0x2C);
+    id->subsystem_vendor = (uint16_t)(ids & 0xFFFFu);
+    id->subsystem_device = (uint16_t)(ids >> 16);
+    ids = pci_read_config32(bus, dev, fn, 0x08);
+    id->class = ids >> 8;
+    id->revision = (uint8_t)ids;
+    return true;
 }
 
 /* While set, the USB stack's entry 0 runs a boot-protocol mouse, 0627:0001,
@@ -2337,6 +2443,33 @@ static void descriptor_links(void)
           "a descriptor being released has no link");
 }
 
+/** The listing of the process directories: each leader by its number, no
+ * thread, no record that is no process, and nobody after the last. */
+static void proc_list_row(void)
+{
+    struct synth_view all = {0};
+    uint32_t number = 0;
+    const process_t thread_was = thread, stranger_was = stranger;
+
+    thread.pid = 9;
+    thread.tgid = 7;
+    stranger.pid = stranger.tgid = 11;
+    thread.state = stranger.state = PROC_READY;
+    check(procfs_next_pid(&number, &all) == 7 && number == 7, "/proc lists the first process");
+    number++;
+    check(procfs_next_pid(&number, &all) == 11 && number == 11,
+          "then the next leader, and no thread");
+    number++;
+    check(procfs_next_pid(&number, &all) == -1, "and nobody after the last");
+    number = 0;
+    stranger.state = PROC_UNUSED;
+    process.state = PROC_UNUSED;
+    check(procfs_next_pid(&number, &all) == -1, "nor a record that is no process yet");
+    process.state = PROC_READY;
+    thread = thread_was;
+    stranger = stranger_was;
+}
+
 /** An access lookup uses real IDs even when the file-system IDs match. */
 static void descriptor_search_ids(void)
 {
@@ -2495,6 +2628,7 @@ static void descriptor_rows(void)
     held_task_dirs();
     held_descriptor_links();
     descriptor_search_ids();
+    proc_list_row();
 }
 
 /**
@@ -2726,7 +2860,7 @@ static void exe_entries(void)
     other_mount.type = &entry_type;
     entry_base.type = &entry_type;
     other_mount.bind_of = &entry_base;
-    other_mount.refs = 0;
+    k_memset(&other_mount.visits_shared, 0, sizeof(other_mount.visits_shared));
     parent.mnt = &other_mount;
     parent.node = &entry_parent;
     space.holds = 1;
@@ -2735,9 +2869,11 @@ static void exe_entries(void)
     process.mm = &space;
     exe_ofd.vmnt = &other_mount;
     entry_alias_rows(&parent);
-    check(entry_holds == 0 && other_mount.refs == 0, "shared entry ownership ends exactly once");
+    check(entry_holds == 0 && mount_refs(&other_mount) == 0,
+          "shared entry ownership ends exactly once");
     entry_replace_rows(&parent);
-    check(entry_holds == 0 && other_mount.refs == 0, "replacement releases every parent and mount");
+    check(entry_holds == 0 && mount_refs(&other_mount) == 0,
+          "replacement releases every parent and mount");
     exe_ofd.name = NULL;
     process.mm = NULL;
     other_mount.type = NULL;
@@ -3054,7 +3190,7 @@ static void maps_names_row(void)
     space.vm.first = &code;
     named_mount.type = &entry_type;
     named_ofd.vmnt = &named_mount;
-    named_ofd.dirpath = named_path;
+    named_ofd.opened = &named_text;
     named_entry.ofd = &named_ofd;
     process.mm = &space;
     procfs_text_init(&t);
@@ -5986,6 +6122,7 @@ static int selected_rows(const char *arg)
     if (__builtin_strcmp(arg, "--descriptor-search-only") == 0) {
         held_task_dirs();
         descriptor_search_ids();
+        proc_list_row();
         printf("procfs-hosttest: descriptor search: %s\n", failures ? "fail" : "pass");
         return failures != 0;
     }

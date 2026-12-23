@@ -6,7 +6,7 @@
  * and the fixup of each. */
 extern const char arch_user_copy_words[], arch_user_copy_words_fault[];
 extern const char arch_user_copy_bytes[], arch_user_copy_bytes_fault[];
-extern const char arch_user_strcpy_byte[], arch_user_strcpy_fault[];
+extern const char arch_user_strcpy_byte[], arch_user_strcpy_word[], arch_user_strcpy_fault[];
 extern const char arch_user_strlen_byte[], arch_user_strlen_fault[];
 extern const char arch_user_load_word[], arch_user_cmpxchg_word[], arch_user_word_fault[];
 
@@ -19,6 +19,7 @@ static const struct user_fixup user_fixups[] = {
     {arch_user_copy_words, arch_user_copy_words_fault},
     {arch_user_copy_bytes, arch_user_copy_bytes_fault},
     {arch_user_strcpy_byte, arch_user_strcpy_fault},
+    {arch_user_strcpy_word, arch_user_strcpy_fault},
     {arch_user_strlen_byte, arch_user_strlen_fault},
     {arch_user_load_word, arch_user_word_fault},
     {arch_user_cmpxchg_word, arch_user_word_fault},

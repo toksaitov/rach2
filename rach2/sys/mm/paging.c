@@ -68,6 +68,7 @@ static void rmap_entry(page_dir_t *dir, uintptr_t va, pte_t old, pte_t now, int 
 static uintptr_t rmap_frame(pte_t e);
 static uintptr_t user_frame(int anon);
 static int rmap_list(const vma_t *r, uintptr_t phys);
+static int rmap_kind_list(const vma_t *r, int kind);
 static int spaces_join(struct mm *mm, const struct vm_file *f);
 
 /* Where the next scan of the window for a free frame starts: no frame of
@@ -871,7 +872,7 @@ static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, uintptr
     pte_t *table = mmu_user_table(mm->dir, from, 0);
     struct rmap_new recs[FAULT_AROUND];
     long change[MM_RSS_KINDS] = {0, 0, 0};
-    int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE);
+    int guards = vm_guard_in(&mm->vm, from, from + (uintptr_t)n * PAGE_SIZE), kind;
     uint32_t i, count = 0, mapped = 0;
 
     for (i = 0; table && i < n; i++) {
@@ -882,8 +883,9 @@ static uint32_t map_run(struct mm *mm, const vma_t *vma, uintptr_t from, uintptr
             continue;
         }
         *e = PTE_ADDR((pte_t)phys[i]) | (flags & (pte_t)PTE_FLAGS);
-        change[rss_kind(vma, phys[i])]++;
-        recs[count].list = rmap_list(vma, phys[i]);
+        kind = rss_kind(vma, phys[i]);
+        change[kind]++;
+        recs[count].list = rmap_kind_list(vma, kind);
         if (rmap_frame(*e) && recs[count].list >= 0) {
             recs[count].va = va;
             recs[count].phys = phys[i];
@@ -2178,18 +2180,24 @@ static uintptr_t rmap_frame(pte_t e)
 }
 
 /**
- * The page list (rmap.h) the frame `phys` joins when an entry of the region
- * `r` maps it, by its resident kind (`rss_kind`): a page of a file on a
+ * The page list (rmap.h) a frame of the resident kind `kind` (`rss_kind`)
+ * joins when an entry of the region `r` maps it: a page of a file on a
  * disk, the file list; anonymous memory, a private copy and a page of a file
  * in memory, the anonymous list, as Linux keeps shmem on its anonymous
  * lists; -1, no list and no record, for a device's region.
  */
-static int rmap_list(const vma_t *r, uintptr_t phys)
+static int rmap_kind_list(const vma_t *r, int kind)
 {
     if (r && ((r->prot & VM_PROT_IO) || (r->file && r->file->device))) {
         return -1;
     }
-    return rss_kind(r, phys) == MM_RSS_FILE ? RMAP_FILE : RMAP_ANON;
+    return kind == MM_RSS_FILE ? RMAP_FILE : RMAP_ANON;
+}
+
+/** `rmap_kind_list` for the frame `phys`. */
+static int rmap_list(const vma_t *r, uintptr_t phys)
+{
+    return rmap_kind_list(r, rss_kind(r, phys));
 }
 
 /**
@@ -5872,15 +5880,15 @@ static int frame_get(uintptr_t phys)
 
 void frame_ref_some(const uintptr_t *phys, uint32_t which)
 {
-    uint32_t i, flags;
+    uint32_t flags;
 
     if (which == 0) {
         return;
     }
     flags = spin_lock_irqsave(&frame_lock);
-    for (i = 0; i < 32u; i++) {
-        if (which & (1u << i)) {
-            (void)frame_get_locked(phys[i]);
+    for (; which != 0; which >>= 1, phys++) {
+        if (which & 1u) {
+            (void)frame_get_locked(*phys);
         }
     }
     spin_unlock_irqrestore(&frame_lock, flags);

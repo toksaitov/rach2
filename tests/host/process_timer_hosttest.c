@@ -9,7 +9,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/proc_hooks.c rach2/sys/lib/rbtree.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: tests/host/compat/cred_first.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
@@ -139,7 +139,7 @@ void ptimer_times_unlock(uint32_t irq)
 static int failures;
 
 /** The rows' records are static and keep a reference, so none is freed. */
-void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
+void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
 {
     (void)head;
     (void)func;

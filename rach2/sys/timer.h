@@ -338,6 +338,15 @@ uint32_t timer_calibrate(void);
  * This conversion reads no hardware and is safe with interrupts off. */
 uint64_t timer_cycles_us(uint64_t cycles);
 
+/** The nanoseconds by which the tick of processor `cpu` follows the common
+ * edge of the ticks, 125 us from one processor to the next at 250 Hz, for the
+ * first 16, and again from 0 for the next. Each tick takes the one lock of the
+ * run queues, so ticks at the same moment would wait for each other, with
+ * interrupts off. Linux spreads its ticks over half a period in the same way
+ * with `skew_tick`, which it leaves off, since each of its run queues has a
+ * lock of its own (tick_setup_sched_timer, kernel/time/tick-sched.c). */
+#define TIMER_TICK_SKEW(cpu) ((uint32_t)(cpu) % 16u * (TICK_NS / 32u))
+
 /** The current scheduler period in kernel tick units, one at 250 Hz. Any
  * context; this reads no hardware. */
 uint32_t timer_tick_period(void);
