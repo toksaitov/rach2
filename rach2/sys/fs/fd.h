@@ -498,9 +498,10 @@ fd_table_t *fd_table_new(void);
 fd_table_t *fd_table_dup(fd_table_t *src);
 
 /** `fd_table_dup` for fork: the copy also takes a reference to each
- * description it names, and drops each slot of `src` that is closing or
- * not yet published, as Linux's `dup_fd` drops a descriptor not yet
- * installed. Sockets' references are the caller's to add. */
+ * description it names and to each socket, so that the two tables release
+ * them independently and a seek through one is seen through the other, as
+ * POSIX says, and drops each slot of `src` that is closing or not yet
+ * published, as Linux's `dup_fd` drops a descriptor not yet installed. */
 fd_table_t *fd_table_copy(fd_table_t *src);
 
 /** Make `dst`, storage from `fd_table_dup`, a copy of `src` as it is now,
