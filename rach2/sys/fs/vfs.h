@@ -574,8 +574,8 @@ struct vfs_ops {
     /* Put on the medium every file named or closed on the mount so far that it
      * may lack, with its bytes and its path, before a removal on another
      * volume (`vfs_given_write`). Called under the big lock and no other, and
-     * may sleep. 0, or -errno. NULL for a type that never calls `vfs_given`,
-     * whose files are on the medium when they are closed. */
+     * may sleep. 0, or -errno. NULL for a type that never calls
+     * `vfs_given`. */
     int (*give)(struct vfs_mount *mnt);
     /* Whether the removal of a name of `node` from the directory `dir`, both
      * locked, takes a file with bytes from the medium. NULL for a type of
