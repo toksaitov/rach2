@@ -100,10 +100,20 @@ void mmn_notify(struct mm *mm, int event, uintptr_t start, uintptr_t end)
     }
 }
 
+/** The page-table lock is taken for the look at a list with no range, so
+ * that a driver that has just taken the last one off, under both locks, has
+ * let go of the space. */
 void mmn_release(struct mm *mm)
 {
     struct mmn_range *r;
+    uint32_t flags = mm_ptl_lock(mm);
+    int any = mm->notify != NULL;
 
+    mm_ptl_unlock(mm, flags);
+    if (!any) {
+        return;
+    }
+    bkl_enter();
     while ((r = mm->notify) != NULL) {
         mm->notify = r->next;
         if (r->next) {
@@ -115,4 +125,5 @@ void mmn_release(struct mm *mm)
         r->seq++;
         r->ops->invalidate(r, MMN_RELEASE, r->start, r->end);
     }
+    bkl_exit();
 }

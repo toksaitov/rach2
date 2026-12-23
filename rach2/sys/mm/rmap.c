@@ -607,9 +607,11 @@ uint32_t rmap_referenced(uintptr_t phys, int *exec)
     return yg.referenced;
 }
 
-/** `mm_dir_call`'s function for `rmap_unmap`: the space itself. */
+/** `mm_dir_call`'s function for `rmap_unmap`: the space itself, held, so
+ * that its record stays when its last user goes. */
 static int space_of(struct mm *mm, void *arg)
 {
+    mm_hold(mm);
     *(struct mm **)arg = mm;
     return 1;
 }
@@ -624,6 +626,24 @@ static int take_clean(struct mm *mm, uintptr_t va, uintptr_t phys, uint32_t *lef
 int rmap_unmap(uintptr_t phys, int *freed)
 {
     return rmap_unmap_as(phys, take_clean, NULL, freed);
+}
+
+/**
+ * Take the regions' lock of `mm`, a space the caller holds, to read: 1 with
+ * it held, or 0 when that needs a wait or the space has ended. Its end takes
+ * its directory `dir` away with that lock held to write (`mm_put`), and frees
+ * the pages and the tables after, so they stay while the lock is held here.
+ */
+static int space_lock(struct mm *mm, const struct page_dir *dir)
+{
+    if (mmap_held(mm, 0) || !mmap_read_trylock(mm)) {
+        return 0;
+    }
+    if (mm->dir == dir) {
+        return 1;
+    }
+    mmap_unlock(mm);
+    return 0;
 }
 
 int rmap_unmap_as(uintptr_t phys,
@@ -650,7 +670,7 @@ int rmap_unmap_as(uintptr_t phys,
     }
     for (pass = 0; pass < RMAP_UNMAP_MOST; pass++) {
         struct page_dir *dir;
-        struct mm *mm = NULL;
+        struct mm *mm;
         uintptr_t va;
         uint32_t left = 1;
         int rc;
@@ -668,16 +688,16 @@ int rmap_unmap_as(uintptr_t phys,
         va = rec_at(_heads[frame])->va;
         spin_unlock_irqrestore(chain_lock(frame), flags);
 
-        /* The space stays while the big lock is held and nothing sleeps:
-         * its last put takes the directory out of the table first. */
-        if (!mm_dir_call(dir, space_of, &mm) || !mm) {
+        if (!mm_dir_call(dir, space_of, &mm)) {
             return RMAP_BUSY;
         }
-        if (mmap_held(mm, 0) || !mmap_read_trylock(mm)) {
+        if (!space_lock(mm, dir)) {
+            mm_unhold(mm);
             return RMAP_BUSY;
         }
         rc = take(mm, va, phys, &left, arg);
         mmap_unlock(mm);
+        mm_unhold(mm);
         if (rc < 0) {
             flags = spin_lock_irqsave(&pool_lock);
             _stale_total++;

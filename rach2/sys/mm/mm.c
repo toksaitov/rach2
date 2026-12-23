@@ -363,38 +363,15 @@ static struct mm *put_list;
 static struct spinlock put_lock = SPINLOCK_INIT_NAMED("mm_put_lock");
 static wait_queue_t put_wq;
 
-/** End the space `mm`, whose last user has gone (`mm_put`).
- *
- * A victim's space stays on the list that the choice of a victim waits for
- * until its pages are back (`mem_oom_freed`), since the walk gives way and
- * the thread that makes it may be any user's, of any memory group. The walks
- * run without the big lock: the tables are out of every other walk's reach
- * by then, and what they give back, frames, records of the reverse map, swap
- * slots and the counts of huge pages, each has its own lock. */
-void mm_put(struct mm *mm)
+/** Let go of the files the dead space `mm` ran from, and of a victim's place
+ * on the list that the choice of a victim waits for (`mem_oom_freed`), under
+ * the big lock, which both lists and the close of a file need. */
+static void mm_end_files(struct mm *mm)
 {
-    struct page_dir *dir;
-    int depth;
-
-    if (_curr_dir == mm->dir) {
-        switch_page_directory(_kernel_dir);
-    }
-    mmn_release(mm);
-    arch_mm_release(mm);
-    dir = mm->dir;
-    smp_space_release(dir);
-    rss_clear(mm);
-    dir_forget(mm);
-    mm->dir = NULL;
-    mm->space_root = 0;
-    depth = bkl_pause();
-    free_user_pages(dir);
-    free_page_directory(dir);
-    bkl_resume(depth);
+    bkl_enter();
     if (mm->oom_victim) {
         mem_oom_freed(mm);
     }
-    vm_free(&mm->vm);
     if (mm->interp_file) {
         struct open_file *ofd = mm->interp_file;
         struct vfs_mount *locked = fs_exe_lock(ofd);
@@ -403,8 +380,46 @@ void mm_put(struct mm *mm)
         fs_exe_close(ofd, locked);
     }
     mm_exe_close(mm);
+    bkl_exit();
+}
+
+/**
+ * End the space `mm`, whose last user has gone (`mm_put`), without the big
+ * lock but for the ranges of drivers and the files. The directory goes with
+ * the regions' lock held to write, which waits for a take of reclaim
+ * (`rmap_unmap_as`), the one that may still have found the space, by its
+ * record in the reverse map. After that nothing reaches the tables, and what
+ * they give back, frames, records of the reverse map, swap slots and the
+ * counts of huge pages, each has its own lock, as have the counts of the
+ * files and the policies the regions name. A victim of the choice for want of
+ * memory stays on its list until its pages are back, since the walk gives way
+ * and the thread that makes it may be any user's, of any memory group.
+ */
+static void mm_end(struct mm *mm)
+{
+    struct page_dir *dir = mm->dir;
+    int depth;
+
+    if (_curr_dir == dir) {
+        switch_page_directory(_kernel_dir);
+    }
+    mmn_release(mm);
+    arch_mm_release(mm);
+    smp_space_release(dir);
+    rss_clear(mm);
+    depth = bkl_pause();
+    mmap_write_lock(mm);
+    dir_forget(mm);
+    mm->dir = NULL;
+    mm->space_root = 0;
+    mmap_unlock(mm);
+    free_user_pages(dir);
+    free_page_directory(dir);
+    vm_free(&mm->vm);
+    mm_end_files(mm);
     mm_reap();
     mm_unhold(mm);
+    bkl_resume(depth);
 }
 
 void mm_put(struct mm *mm)
