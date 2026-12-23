@@ -458,8 +458,13 @@ void netlink_close(struct socket *sock)
     if (!st) {
         return;
     }
-    /* A release and the end of a namespace change what the big lock guards. */
+    /* A release and the end of a namespace change what the big lock guards. It
+     * is taken before the port is free, so that no request of a socket that is
+     * given the port next comes before the release of this one. */
     big = st->protocol == NETLINK_GENERIC || proto_of(st->protocol) || st->ns != &init_netns;
+    if (big) {
+        bkl_enter();
+    }
     flags = net_lock();
     while (*link && *link != st) {
         link = &(*link)->next;
@@ -470,9 +475,6 @@ void netlink_close(struct socket *sock)
     sock->netlink = 0;
     sock->rq.count = 0;
     net_unlock(flags);
-    if (big) {
-        bkl_enter();
-    }
     if (st->protocol == NETLINK_GENERIC && st->pid) {
         genl_release(st->pid);
     } else if (st->pid && proto_of(st->protocol) && proto_of(st->protocol)->release) {
