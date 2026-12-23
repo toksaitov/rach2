@@ -21,18 +21,23 @@
  *
  * Counts judge, and no time does. After every step that leaves the list's
  * lock free the lock must be sound (`judge_lock`): its list linked both ways,
- * its state naming a waiter exactly when one is listed, at most one holder,
- * nobody but the first waiter asking for the handoff, and the first waiter
- * awake when the lock stands free, since nothing else would wake it. A first
- * waiter past its patience must not sleep before it has asked (`schedule`),
- * and no other thread takes the lock between its asking and its take. A wake
- * that is lost leaves the model with threads and none to run.
+ * its state naming a waiter exactly when one is listed, at most one holder and
+ * none beside those that share it, nobody but the first waiter asking for the
+ * handoff, the first waiter awake when the lock stands free, since nothing
+ * else would wake it, and one that asks to share the lock first in the line
+ * only while another holds it alone, since the next give lets it in. A first
+ * waiter that wants the lock alone must not sleep past its patience before it
+ * has asked (`schedule`), and no other thread takes the lock between its asking
+ * and its take. A wake that is lost leaves the model with threads and none to
+ * run.
  *
  * The rows: a crowd that takes the lock again and again beside a thread that
- * asks now and then, which has the crowd's priority or a lower one; and
+ * asks now and then, which has the crowd's priority or a lower one; a crowd
+ * that shares the lock without end beside threads that take it alone; and
  * threads killed in their waits, at the head of the line, in its middle and
  * at its tail, the first waiter also after it asked for the handoff, before
- * the give and after it. Each kill's place is counted, and a place with too
+ * the give and after it, with and without waiters between them that ask to
+ * share the lock. Each kill's place is counted, and a place with too
  * few kills fails, so that a change cannot leave one untried unseen.
  */
 #define WAIT_QUEUE_HOSTTEST
@@ -58,8 +63,9 @@ extern void exit(int status);
 #define KILLS_MIN  50u      /* the kills each place in the line must have had */
 #define PICKS_NICE 6u       /* a low priority runs in one choice of so many */
 
-/* One thread of a row. The first four are the row's choice. */
+/* One thread of a row. The first five are the row's choice. */
 struct actor {
+    int shares;   /* it shares the lock and never takes it alone */
     int stream;   /* it takes the lock until the others are done */
     int nice;     /* it has the lower priority */
     int killable; /* it takes the lock by the killable take */
@@ -80,6 +86,8 @@ struct tally {
     unsigned long sleeps;
     unsigned long asks;   /* waits that asked for the handoff */
     unsigned long passed; /* the most takes by others in one wait */
+    int together;         /* the most threads that shared the lock at once */
+    unsigned long free;   /* shares of a free lock by a thread not in the line */
 };
 
 /* The places in the line a kill is aimed at. */
@@ -99,6 +107,7 @@ static unsigned long kills[PLACES];
 static uint32_t now_us;
 static unsigned long lock_takes; /* takes of `lock` in this run */
 static int inside;               /* threads between a take and its give */
+static int sharing;              /* those between a share and its give */
 static unsigned seed, run_seed;
 static const char *row_name;
 
@@ -229,9 +238,9 @@ static void leave_processor(struct actor *a)
     fiber_yield();
 }
 
-/** The running thread's sleep in `wq_wait`. A first waiter that has waited
- * out its patience must have asked for the handoff, or nothing bounds the
- * takes others make before its own. */
+/** The running thread's sleep in `wq_wait`. A first waiter that wants the
+ * lock alone and has waited out its patience must have asked for the handoff,
+ * or nothing bounds the takes others make before its own. */
 void schedule(void)
 {
     struct actor *a = &actors[fiber_running()];
@@ -239,7 +248,8 @@ void schedule(void)
     if (a->proc.state != PROC_BLOCKED) {
         return;
     }
-    if (a->w == lock.first && !a->w->handoff && now_us - a->w->asked_us >= SLEEP_LOCK_PATIENCE_US) {
+    if (a->w == lock.first && !a->w->shared && !a->w->handoff &&
+        now_us - a->w->asked_us >= SLEEP_LOCK_PATIENCE_US) {
         fail("the first waiter sleeps past its patience and has not asked for the handoff");
     }
     tally.sleeps++;
@@ -273,11 +283,17 @@ static void judge_lock(void)
     if (((lock.state & SLEEP_LOCK_OPEN) != 0) != (lock.first != NULL)) {
         fail("the state and the list disagree on whether a thread waits");
     }
-    if (inside > 1) {
-        fail("two threads hold the lock");
+    if (inside > 1 || (inside && sharing)) {
+        fail("two threads hold the lock, or one beside others that share it");
+    }
+    if ((int)(lock.state / SLEEP_LOCK_SHARE) < sharing) {
+        fail("the state counts fewer threads than share the lock");
     }
     if (inside == 1 && !(lock.state & SLEEP_LOCK_HELD)) {
         fail("the lock stands free while a thread holds it");
+    }
+    if (lock.first && lock.first->shared && !(lock.state & SLEEP_LOCK_HELD)) {
+        fail("the first waiter asks to share a lock that nobody holds alone");
     }
     if (lock.state != SLEEP_LOCK_OPEN) {
         return;
@@ -294,9 +310,12 @@ static void judge_lock(void)
 
 /** Note the first waiter's request for the handoff at the step that made
  * it. The lock is held then, and its holder's take is counted already or, if
- * no thread is seen to hold it, may be the one more take counted later. */
+ * no thread is seen to hold it, may be the one more take counted later; so it
+ * is with each of those that share it. */
 static void note_ask(void)
 {
+    int uncounted =
+        lock.state & SLEEP_LOCK_HELD ? inside == 0 : (int)(lock.state / SLEEP_LOCK_SHARE) - sharing;
     int i;
 
     if (!lock.first || !lock.first->handoff) {
@@ -305,7 +324,7 @@ static void note_ask(void)
     for (i = 0; i < nactors; i++) {
         if (actors[i].w == lock.first && !actors[i].asked) {
             actors[i].asked = 1;
-            actors[i].at_ask = lock_takes + (inside == 0);
+            actors[i].at_ask = lock_takes + (unsigned long)uncounted;
             tally.asks++;
         }
     }
@@ -352,7 +371,15 @@ static void actor_main(void)
     while (a->stream ? others_left() : a->takes > 0) {
         before = lock_takes;
         a->asked = 0;
-        rc = a->killable ? sleep_lock_take_killable(&lock) : (sleep_lock_take(&lock), 0);
+        rc = 0;
+        if (a->shares) {
+            sleep_lock_share(&lock);
+            tally.free += !a->w && lock.first;
+        } else if (a->killable) {
+            rc = sleep_lock_take_killable(&lock);
+        } else {
+            sleep_lock_take(&lock);
+        }
         a->w = NULL;
         a->takes--;
         if (rc != 0) {
@@ -362,7 +389,7 @@ static void actor_main(void)
             a->tg.pending = 0;
             continue;
         }
-        if (a->asked && lock_takes > a->at_ask) {
+        if (a->asked && !a->shares && lock_takes > a->at_ask) {
             fail("another thread took the lock after the first waiter asked for the handoff");
         }
         if (lock_takes - before > tally.passed) {
@@ -370,10 +397,15 @@ static void actor_main(void)
         }
         lock_takes++;
         tally.takes++;
-        inside++;
+        *(a->shares ? &sharing : &inside) += 1;
+        tally.together = sharing > tally.together ? sharing : tally.together;
         spend(a, 6);
-        inside--;
-        sleep_lock_give(&lock);
+        *(a->shares ? &sharing : &inside) -= 1;
+        if (a->shares) {
+            sleep_lock_unshare(&lock);
+        } else {
+            sleep_lock_give(&lock);
+        }
         a->tg.pending = 0;
         spend(a, a->stream ? 1 : 40);
     }
@@ -499,11 +531,16 @@ static void run_model(int killing)
     }
 }
 
+/* Which threads of a row share the lock. */
+enum sharers { NOBODY, STREAMS, EVERY_THIRD };
+
 /** Run row `name` over its seeds on one and on four processors: `streams`
  * threads that take the lock without end beside `others` that take it 6
- * times each, of the lower priority when `nice`; every take is killable, and
- * kills are sent, when `killing`. */
-static void row(const char *name, int streams, int others, int nice, int killing)
+ * times each, or 18 when every third shares it, so that enough can be killed,
+ * of the lower priority when `nice`; every take is killable, and kills are
+ * sent, when `killing`; `sharers` says which share the lock. */
+static void row(const char *name, int streams, int others, int nice, int killing,
+                enum sharers sharers)
 {
     int i;
 
@@ -516,47 +553,73 @@ static void row(const char *name, int streams, int others, int nice, int killing
             for (i = 0; i < nactors; i++) {
                 actors[i].stream = i < streams;
                 actors[i].nice = i >= streams && nice;
-                actors[i].killable = killing;
-                actors[i].takes = i < streams ? 0 : 6;
+                actors[i].shares =
+                    (sharers == STREAMS && i < streams) || (sharers == EVERY_THIRD && i % 3 == 0);
+                actors[i].killable = killing && !actors[i].shares;
+                actors[i].takes = i < streams ? 0 : sharers == EVERY_THIRD ? 18 : 6;
             }
             run_model(killing);
         }
         printf(
             "sleeporder_hosttest: %s, %d processors: %lu takes, %lu waits, %lu sleeps, %lu asked, "
-            "at most %lu takes by others in a wait\n",
-            name, ncpus, tally.takes, tally.waits, tally.sleeps, tally.asks, tally.passed);
+            "at most %lu takes by others in a wait, at most %d sharing\n",
+            name, ncpus, tally.takes, tally.waits, tally.sleeps, tally.asks, tally.passed,
+            tally.together);
         if (tally.asks == 0) {
             fail("no waiter asked for the handoff in any seed");
+        }
+        if ((tally.together > 1) != (sharers != NOBODY)) {
+            fail("the lock was shared in a row without sharers, or never in one with them");
+        }
+        if (sharers == STREAMS && tally.free == 0) {
+            fail("no thread shared a free lock in front of its waiters");
         }
     }
     ncpus = 4;
 }
 
-/** Run every row, or, given a number from 1 to 5, that row alone. */
+/** Print the kills of each place since the last call, and fail when one had
+ * too few. */
+static void judge_kills(void)
+{
+    int i;
+
+    for (i = 0; i < PLACES; i++) {
+        printf("sleeporder_hosttest: kills of %s: %lu\n", place_names[i], kills[i]);
+        if (kills[i] < KILLS_MIN) {
+            fail("a place in the line had too few kills");
+        }
+        kills[i] = 0;
+    }
+}
+
+/** Run every row, or, given a number from 1 to 7, that row alone. */
 int main(int argc, char **argv)
 {
-    int only = argc > 1 ? argv[1][0] - '0' : 0, i;
+    int only = argc > 1 ? argv[1][0] - '0' : 0;
 
     if (only == 0 || only == 1) {
-        row("one stream beside one taker", 1, 1, 0, 0);
+        row("one stream beside one taker", 1, 1, 0, 0, NOBODY);
     }
     if (only == 0 || only == 2) {
-        row("a crowd beside one taker", 7, 1, 0, 0);
+        row("a crowd beside one taker", 7, 1, 0, 0, NOBODY);
     }
     if (only == 0 || only == 3) {
-        row("a crowd beside one taker of a lower priority", 7, 1, 1, 0);
+        row("a crowd beside one taker of a lower priority", 7, 1, 1, 0, NOBODY);
     }
     if (only == 0 || only == 4) {
-        row("a crowd beside three takers", 6, 3, 0, 0);
+        row("a crowd beside three takers", 6, 3, 0, 0, NOBODY);
     }
     if (only == 0 || only == 5) {
-        row("kills in the line", 2, 8, 0, 1);
-        for (i = 0; i < PLACES; i++) {
-            printf("sleeporder_hosttest: kills of %s: %lu\n", place_names[i], kills[i]);
-            if (kills[i] < KILLS_MIN) {
-                fail("a place in the line had too few kills");
-            }
-        }
+        row("kills in the line", 2, 8, 0, 1, NOBODY);
+        judge_kills();
+    }
+    if (only == 0 || only == 6) {
+        row("a crowd that shares beside two takers", 6, 2, 0, 0, STREAMS);
+    }
+    if (only == 0 || only == 7) {
+        row("kills in a line with sharers", 2, 8, 0, 1, EVERY_THIRD);
+        judge_kills();
     }
     printf("sleeporder_hosttest: ok\n");
     return 0;
