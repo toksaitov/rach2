@@ -1306,17 +1306,24 @@ int vfs_leaf_root(struct vfs_mount *mnt, void *node, const char *name)
 {
     void *found;
     process_t *pr;
-    int is = 0;
+    int is = 0, big;
 
     if (!mnt->type->ops->lookup ||
         mnt->type->ops->lookup(mount_base(mnt), node, name, &found) != 0) {
         return 0;
+    }
+    big = !bkl_held();
+    if (big) {
+        bkl_enter();
     }
     for (pr = proc_list; pr && !is; pr = pr->next) {
         is = pr->fs && pr->fs->root_mnt && mount_base(pr->fs->root_mnt) == mount_base(mnt) &&
              pr->fs->root_node == found;
     }
     is = is || bind_rooted_at(mnt, found);
+    if (big) {
+        bkl_exit();
+    }
     node_put(mnt, found);
     return is;
 }
@@ -6206,13 +6213,22 @@ static int rename_moves_dir(const struct vfs_ref *opar, const char *oldname,
 
 /** Note in the hold `h` of a rename on `mnt` that moved a directory, with
  * `dir` set, whether places of mounts may have moved with it, for
- * `vfs_rename_unlock`. Within the change of the names: a mount placed before
- * it is in the table by now, and one that comes later finds its walk's stamp
- * moved and walks again. */
+ * `vfs_rename_unlock`. Within the change of the names, and under the big
+ * lock, which it takes when the caller runs without it: a mount checks its
+ * walk's stamp and enters the table in one hold of that lock, so it is there
+ * by now, or it comes later, finds the stamp moved and walks again. */
 static void rename_note(struct vfs_mount *mnt, int dir, struct vfs_rename_hold *h)
 {
+    int big = dir && !bkl_held();
+
+    if (big) {
+        bkl_enter();
+    }
     if (dir) {
         h->moved = places_on(mount_base(mnt));
+    }
+    if (big) {
+        bkl_exit();
     }
 }
 
