@@ -202,5 +202,5 @@ The waits are the pressure figures of one start. They are bounds and not a forec
 
 * `sh steam-writes/syncs.sh PROGRAM OUT KERNEL [MODULES]` runs `syncs.c`, a minute for each kernel; `timers-graphics/build.sh` builds it.
 * `trace.patch` goes on 39723e030. It adds `wtrace` to debugfs, a record of each request and sync with the program and the functions that led to it, and holds the counts of [rename-wait](../92-apps/rename-wait.md).
-* `steam-writes/start.sh` records one start in a guest of `../92-apps/rename-wait/guest.sh`. `requests.py` reads the record of ours and `lintrace.py` that of Linux. Only a test account's home was used.
+* `steam-writes/start.sh` records one start in a guest of `../92-apps/rename-wait/guest.sh`. `requests.py` reads the record of ours and `lintrace.py` that of Linux. Only a test account's home was used. The script joins the two that made these records, one for each kernel, and was not run in this form.
 * The LENOVO's figures are from the records of task 6858 of the same day, `out.41` (home on the disk) and `out.44` (in memory), which lie on the testing host.
