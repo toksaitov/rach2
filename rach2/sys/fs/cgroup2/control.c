@@ -204,7 +204,7 @@ int cgroup2_may_move(struct vfs_mount *mnt, struct cgroup *source, struct cgroup
 static int may_manage(const struct process *target)
 {
     const struct process *t;
-    uint32_t uid = proc_fsuid(current_proc);
+    uint32_t uid = current_fsuid();
 
     if (proc_privileged(current_proc)) {
         return 1;
@@ -212,7 +212,7 @@ static int may_manage(const struct process *target)
     rcu_read_lock();
     tgroup_for_each(t, target->tg)
     {
-        if (cgroup_live(t) && uid != t->ruid && uid != t->suid) {
+        if (cgroup_live(t) && uid != proc_cred(t)->ruid && uid != proc_cred(t)->suid) {
             break;
         }
     }

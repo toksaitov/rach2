@@ -848,7 +848,7 @@ static int made_errno(int rc)
  * caller. */
 static uint32_t maker_uid(void)
 {
-    return current_proc ? proc_fsuid(current_proc) : 0;
+    return current_proc ? current_fsuid() : 0;
 }
 
 /**
@@ -864,7 +864,7 @@ static int maker_gid(struct vfs_mount *mnt, void *dir, uint32_t *gid, uint32_t *
     uint64_t at = offset_of(mnt, dir);
     krffs_node_t head;
 
-    *gid = current_proc ? proc_fsgid(current_proc) : 0;
+    *gid = current_proc ? current_fsgid() : 0;
     *bit = 0;
     if (at == 0) {
         return 0;

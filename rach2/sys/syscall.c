@@ -3064,7 +3064,7 @@ long sys_vhangup(isr_params_t *params)
     if (!current_proc) {
         return -ESRCH;
     }
-    if (current_proc->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
+    if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_TTY_CONFIG)) {
         return -EPERM;
     }
     t = tty_session_tty((int)current_proc->sid);

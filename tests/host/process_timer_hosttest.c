@@ -10,7 +10,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/spinlock_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c
- * host-deps: tests/host/compat/hrtimer_host.c
+ * host-deps: tests/host/compat/cred_first.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  *
  * The functions `process.c` exports that the tick does not use are made
@@ -91,7 +91,7 @@ static struct tgroup *tgroup_new(struct process *leader);
 static void tgroup_put(struct tgroup *tg);
 static void proc_cpu_time(const struct process *p, uint64_t *user, uint64_t *sys);
 static void proc_exchange_pids(struct process *a, struct process *b);
-static int proc_set_ruid(struct process *p, uint32_t uid);
+static int proc_charge_user(struct process *p, uint32_t uid);
 static uint32_t proc_user_records(const struct process *p);
 static uint32_t proc_work_count(unsigned int index);
 static void proc_alarm_take(struct process *to, struct process *from);
@@ -99,12 +99,6 @@ static struct process *get_process_ref(uint32_t pid);
 static void proc_ref_get(struct process *p);
 static void proc_ref_put(struct process *p);
 static void tgroup_get(struct tgroup *tg);
-struct group_list;
-static struct group_list *proc_groups_alloc(uint32_t n);
-static void proc_groups_sort(struct group_list *list);
-static void proc_groups_set(struct process *p, struct group_list *list);
-static struct group_list *proc_groups_get(struct group_list *list);
-static void proc_groups_put(struct group_list *list);
 #include "proc/process.c"
 #include "compat/hrtimer_host.h"
 #include "ns_first.h"

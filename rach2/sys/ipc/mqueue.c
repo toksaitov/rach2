@@ -452,8 +452,8 @@ static int32_t mq_create(struct vfs_mount *mnt, const char *name, uint32_t mode,
     q->refs = 1;
     q->ino = next_ino++;
     mq_touch(q);
-    q->uid = proc_fsuid(current_proc);
-    q->gid = proc_fsgid(current_proc);
+    q->uid = current_fsuid();
+    q->gid = current_fsgid();
     q->mode = mode & 07777u & ~current_proc->fs->umask;
     q->maxmsg = maxmsg;
     q->msgsize = msgsize;
@@ -873,7 +873,7 @@ static void mq_notify_now(struct mqueue *q)
         k_memset(&info, 0, sizeof(info));
         info.code = SI_MESGQ;
         info.pid = pid_seen_by(p, current_proc->tgid);
-        info.uid = ns_uid_from_kernel(proc_userns(p), current_proc->ruid);
+        info.uid = ns_uid_from_kernel(proc_userns(p), current_proc->cred->ruid);
         info.value = q->notify_value;
         info.status = (int32_t)q->notify_value;
         signal_post_info(p, q->notify_signo, &info);
@@ -1174,8 +1174,8 @@ int mq_root_made(struct ipcns *ns)
         return -ENOMEM;
     }
     r->mode = 01777u;
-    r->uid = current_proc ? proc_fsuid(current_proc) : 0;
-    r->gid = current_proc ? proc_fsgid(current_proc) : 0;
+    r->uid = current_proc ? current_fsuid() : 0;
+    r->gid = current_proc ? current_fsgid() : 0;
     r->namespace_live = r->mounted = 1;
     r->entries = 2;
     mq_root_stamp(r);
@@ -1454,7 +1454,7 @@ static int mqfs_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct mqueue *q;
     const struct mq_root *r = mnt->root;
-    uint32_t uid = proc_fsuid(current_proc);
+    uint32_t uid = current_fsuid();
     int rc;
 
     if (dir && dir != mnt->root) {

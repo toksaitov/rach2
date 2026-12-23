@@ -665,7 +665,8 @@ void mouse_written(uint16_t type, uint16_t code, int32_t value)
 #define FDS 32
 static fd_entry_t fd_entries[FDS];
 static fd_table_t fd_table = {.chunks = {fd_entries}, .cap = FDS, .refs = 1, .lock = SPINLOCK_INIT};
-static process_t self;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
 static struct tgroup self_tg;
 static struct mm self_mm;
 
@@ -1279,8 +1280,8 @@ int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size)
     no_cursor = (flags & 2) != 0;
     compat = (flags & 4) != 0;
     start();
-    self.ruid = self.euid = self.suid = (flags & 1) ? 0 : 1000;
-    self.rgid = self.egid = self.sgid = (flags & 1) ? 0 : 1000;
+    self_cred.ruid = self_cred.euid = self_cred.suid = (flags & 1) ? 0 : 1000;
+    self_cred.rgid = self_cred.egid = self_cred.sgid = (flags & 1) ? 0 : 1000;
     memset(arena, 0, sizeof(arena));
     len = take16(&c) % (ARENA - DATA_OFF + 1);
     if (len > c.n) {

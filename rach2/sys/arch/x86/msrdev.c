@@ -112,7 +112,7 @@ static int msr_cpu_online(uint32_t cpu)
 static int32_t msr_open(struct devfs_node *node, fd_entry_t *e, int flags)
 {
     (void)flags;
-    if (current_proc->userns || !cap_holds(current_proc, CAP_SYS_RAWIO)) {
+    if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_RAWIO)) {
         return -EPERM;
     }
     if (!msr_cpu_online(node->minor)) {

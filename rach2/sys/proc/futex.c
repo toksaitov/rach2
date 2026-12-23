@@ -2144,6 +2144,25 @@ long sys_set_robust_list(isr_params_t *params)
     return 0;
 }
 
+/** Whether the caller may read where thread `t` keeps its robust list: one of
+ * its own process, a caller holding CAP_SYS_PTRACE, or one whose effective
+ * user id is `t`'s real or effective one and that is permitted each
+ * capability `t` is. */
+static int robust_list_may_read(const process_t *t)
+{
+    const struct cred *me = current_proc->cred, *c;
+    int own;
+
+    if (t->tg == current_proc->tg || proc_capable(current_proc, CAP_SYS_PTRACE)) {
+        return 1;
+    }
+    rcu_read_lock();
+    c = proc_cred(t);
+    own = (me->euid == c->ruid || me->euid == c->euid) && cred_caps_cover(me, c, 0);
+    rcu_read_unlock();
+    return own;
+}
+
 /**
  * The head is read from the thread's record before anything is copied out: a
  * copy may sleep to bring the caller's page in, and the thread may end and
@@ -2163,9 +2182,7 @@ long sys_get_robust_list(isr_params_t *params)
         if (t == NULL || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED) {
             return -ESRCH;
         }
-        if (t->tg != current_proc->tg && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
-            ((current_proc->euid != t->ruid && current_proc->euid != t->euid) ||
-             !proc_caps_cover(current_proc, t, 0))) {
+        if (!robust_list_may_read(t)) {
             return -EPERM;
         }
     }

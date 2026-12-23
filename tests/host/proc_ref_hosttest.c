@@ -10,6 +10,7 @@
  * host-deps: tests/host/compat/host_threads.c
  * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/proc/proc_hooks.c
+ * host-deps: rach2/sys/proc/cred.c
  * host-cflags: -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast
  * host-cflags: -pthread
  *

@@ -40,8 +40,9 @@ extern void *realloc(void *ptr, unsigned long size);
 extern void free(void *ptr);
 extern int printf(const char *format, ...);
 
-static process_t self;
-static process_t sibling;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred};
+static process_t sibling = {.cred = &self_cred};
 static struct tgroup group;
 static struct mm space;
 static vma_t *model_regions;

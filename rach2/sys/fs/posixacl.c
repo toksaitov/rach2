@@ -73,9 +73,10 @@ static int64_t acl_id_in(uint32_t id, uint32_t tag)
 
     if (id == ACL_UNDEFINED_ID)
         return -1;
-    if (!p || !p->userns)
+    if (!p || !p->cred->userns)
         return id;
-    return tag == ACL_USER ? ns_uid_to_kernel(p->userns, id) : ns_gid_to_kernel(p->userns, id);
+    return tag == ACL_USER ? ns_uid_to_kernel(p->cred->userns, id)
+                           : ns_gid_to_kernel(p->cred->userns, id);
 }
 
 /** The id in the caller's user namespace of the kernel's id `kid`, or -1
@@ -85,9 +86,10 @@ static uint32_t acl_id_out(uint32_t kid, uint32_t tag)
     process_t *p = current_proc;
     uint32_t id;
 
-    if (!p || !p->userns)
+    if (!p || !p->cred->userns)
         return kid;
-    id = tag == ACL_USER ? ns_uid_from_kernel(p->userns, kid) : ns_gid_from_kernel(p->userns, kid);
+    id = tag == ACL_USER ? ns_uid_from_kernel(p->cred->userns, kid)
+                         : ns_gid_from_kernel(p->cred->userns, kid);
     return acl_id_in(id, tag) == (int64_t)kid ? id : ACL_UNDEFINED_ID;
 }
 
@@ -256,7 +258,7 @@ int posix_acl_permission(uint32_t owner, uint32_t group, const struct posix_acl 
                          int use_real)
 {
     process_t *p = current_proc;
-    uint32_t i, uid = use_real ? p->ruid : proc_fsuid(p);
+    uint32_t i, uid = use_real ? p->cred->ruid : cred_fsuid(p->cred);
     int found = 0;
 
     want &= ACL_RWX;

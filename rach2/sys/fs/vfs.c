@@ -863,7 +863,7 @@ static int walk_attrs(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
  * The rule is `vfs_may_access`'s over the attributes the type reports: one
  * identity class is chosen, or the node's POSIX ACL judges, then the DAC
  * capabilities are checked for an inode whose IDs are mapped. The ids are the
- * file-system ones (`proc_fsuid`, `proc_fsgid`); `use_real` judges by the
+ * file-system ones (`cred_fsuid`, `cred_fsgid`); `use_real` judges by the
  * real ids, for access(2). A node of a type without `getattr` is
  * searchable, and so is every directory to the kernel when no process
  * runs. With `mode` given, record the directory mode used for the check.
@@ -917,8 +917,7 @@ int vfs_may_access(struct vfs_mount *mnt, void *node, const struct vfs_stat *st,
                    int use_real)
 {
     process_t *p = current_proc;
-    uint32_t uid = use_real ? p->ruid : proc_fsuid(p);
-    int lazy = want & VFS_MAY_NOT_BLOCK;
+    uint32_t uid = use_real ? p->cred->ruid : cred_fsuid(p->cred);
     int rc;
 
     want &= ~VFS_MAY_NOT_BLOCK;
@@ -965,7 +964,7 @@ static int may_follow_link(struct vfs_mount *mnt, void *dir, const struct vfs_st
     if (!vfs_protected_symlinks || !current_proc) {
         return 0;
     }
-    uid = use_real ? current_proc->ruid : proc_fsuid(current_proc);
+    uid = use_real ? current_proc->cred->ruid : current_fsuid();
     if (lst->uid == uid) {
         return 0;
     }

@@ -222,7 +222,8 @@ extern void free(void *ptr);
 
 /* The dumping process and the process that shares its descriptor table,
  * each the only thread of its process. */
-static process_t self, sharer;
+static struct cred self_cred;
+static process_t self = {.cred = &self_cred}, sharer = {.cred = &self_cred};
 /* A hold map as wide as the model's table grows: the kernel's record with
  * room for its words after it. */
 struct held_room {

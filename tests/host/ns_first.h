@@ -152,6 +152,12 @@ void ns_put(struct ns_common *c)
     (void)c;
 }
 
+/** Nothing: the first namespaces are never freed. */
+void ns_get(struct ns_common *c)
+{
+    (void)c;
+}
+
 /** The empty string in `out`. */
 void ns_link_name(const struct ns_common *c, char *out)
 {
