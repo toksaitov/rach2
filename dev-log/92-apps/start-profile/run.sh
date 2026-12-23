@@ -4,7 +4,7 @@
 # that two kernels compare.
 #
 # Usage: run.sh first|cold|cold-stacks|warm [PROGRAM...]
-#        run.sh counting|unwatched|counters|stacks [PROGRAM...]
+#        run.sh counting|unwatched|counters|stacks|own [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
@@ -30,8 +30,11 @@
 # profile and the samples, whose work they would count; `table.py -m run
 # -m walk -m miss` prints them. `stacks` starts each once without a count and
 # then three times with the kernel's stacks sampled by a counter's interrupt
-# (start.py -i). `install` has Steam's updater install its
-# last update once more, from the packages that it keeps (install.py).
+# (start.py -i). `own` starts each once and then three times with the counts of
+# the processors' own counters alone (cycles.c), which own.py prints; Linux's
+# lockup detector gives its counter up meanwhile. `install` has Steam's updater
+# install its last update once more, from the packages that it keeps
+# (install.py).
 # `copies` starts Steam three times as it is and three times with the copies
 # of its container's files, which a start removes and makes anew, removed
 # before it, in turn.
@@ -95,7 +98,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | cold-stacks | warm | counting | unwatched | counters | stacks | install | copies | memory | profiles | same | without-* | ahead-*) ;;
+first | cold | cold-stacks | warm | counting | unwatched | counters | stacks | own | install | copies | memory | profiles | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -157,6 +160,7 @@ clean)
     ;;
 esac
 [ -x waits ] || gcc -O2 -o waits waits.c || exit 1
+[ -x cycles ] || gcc -O2 -o cycles cycles.c || exit 1
 if [ "$(uname -s)" = Linux ] && [ ! -e /sys/kernel/debug/bkl ] && [ ! -x kprof ]; then
     gcc -dM -E -include sys/syscall.h -x c /dev/null |
         sed -n 's/^#define __NR_\([a-z0-9_]*\) \([0-9]*\)$/[\2] = "\1",/p' > calls.h
@@ -334,6 +338,16 @@ for program in ${*:-$PROGRAMS}; do
     stacks)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-stacks$i" "$program" -i; done
+        ;;
+    own)
+        for f in /proc/sys/kernel/nmi_watchdog /sys/module/msr/parameters/allow_writes; do
+            case $f in
+            *watchdog) [ -e /sys/kernel/debug/bkl ] || echo 0 > $f ;;
+            *) [ ! -e $f ] || echo on > $f ;;
+            esac
+        done
+        one "$program-again" "$program"
+        for i in 1 2 3; do one "$program-own$i" "$program" -c; done
         ;;
     counting)
         one "$program-again" "$program"

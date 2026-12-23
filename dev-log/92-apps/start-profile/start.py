@@ -2,7 +2,7 @@
 """start.py: time one start of a program on desk.sh's desktop, from the command
 to its drawn window, and say what the machine did meanwhile.
 
-Usage: start.py [-n] [-k | -i] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX]
+Usage: start.py [-n] [-k | -i] [-x] [-u] [-c] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX]
                 [-p SET] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
@@ -15,6 +15,8 @@ Usage: start.py [-n] [-k | -i] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] 
 -u  with -x on Rach2, follow the start: the names removed and made and each
     process's time every 0.1 s, and with -k the counts of each second, which
     line.py prints
+-c  count what the processors do in the programs' own code and in the kernel,
+    by cycles, which own.py prints
 -w  how long to wait for the window, 90 s without it
 -s  the picture is the last once it stood still this long, 5 s without it
 -m  how long to watch the picture at most, 60 s without it
@@ -174,6 +176,10 @@ def counters(profile):
             w = line.split()
             c.setdefault("psi", {})[what + " " + w[0]] = int(w[-1].split("=")[1]) / 1e6
     c["usage"] = int((text(GROUP + "run/cpu.stat").split() or [0, 0])[1]) / 1e6
+    c["switches"] = {w[0]: int(w[1]) for w in (x.split() for x in text("/proc/stat").splitlines())
+                     if w[0] == "ctxt" or w[0].startswith("tlb_shootdown")}
+    c["switches"].update({"TLB": sum(int(x) for x in line.split()[1:] if x.isdigit())
+                          for line in text("/proc/interrupts").splitlines() if line.split()[:1] == ["TLB:"]})
     c["desk"], own = spent("desk"), os.times()
     c["self"] = [own.user, own.system]
     c["calls"] = {}
@@ -235,6 +241,25 @@ def sampled(path, begin, end):
         if at > end + 0.1:
             break
     return "\n".join(rows + ["lost " + lost])
+
+
+def cycles(path, begin, end):
+    """What cycles counted between the times `begin` and `end`: each event over
+    all processors, scaled from the time it had a counter to the whole."""
+    marks, row = [], {}
+    for line in text(path).splitlines():
+        w = line.split()
+        if w[0] == "at":
+            row = {}
+            marks.append((float(w[1]), int(w[2]), row))
+        else:
+            row[w[0]] = (float(w[1]), float(w[2]))
+    inside = [m for m in marks if begin - 0.1 <= m[0] <= end + 0.1]
+    if len(inside) < 2:
+        return {}
+    (t0, _, a), (t1, processors, b) = inside[0], inside[-1]
+    return {k: (v[0] - a[k][0]) / (v[1] - a[k][1]) * (t1 - t0) * processors
+            for k, v in b.items() if k in a and v[1] > a[k][1]}
 
 
 def longest(rows):
@@ -393,7 +418,7 @@ def close(desk, before):
 def main():
     """Time the start that the arguments name."""
     ap = argparse.ArgumentParser()
-    for flag in "nkixu":
+    for flag in "nkixuc":
         ap.add_argument("-" + flag, action="store_true")
     for flag, default in (("w", 90), ("s", 5), ("m", 60)):
         ap.add_argument("-" + flag, type=float, default=default)
@@ -415,11 +440,12 @@ def main():
         with open(BKL + "long", "w", encoding="ascii") as f:
             f.write("0")
     samplers = {}
-    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"] + [str(CYCLES)] * a.i)):
+    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"] + [str(CYCLES)] * a.i),
+                                   ("cycles", a.c, [HERE + "/cycles"])):
         if wanted:
             with open(OUT + a.tag + "." + name, "w", encoding="ascii") as f:
                 samplers[name] = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=f)
-    if linux:
+    if linux or a.c:
         time.sleep(0.5)  # kprof reads the kernel's symbols first
     if a.p:
         PMU.append(Pmu(a.p))
@@ -458,6 +484,9 @@ def main():
          "tops": list(seen.values()), "counts": less(c0, last), "profile": causes(profile), "spins": spins, "cycles": a.i and CYCLES,
          "long": longest(held), "lost": int((re.findall(r"^lost (\d+)", profile, re.M) or [0])[0]), "processes": program()}
     r["seconds"] = [dict(less(x, y), t=y["t"]) for x, y in zip(seconds, seconds[1:])]
+    if a.c:
+        r["cycles"] = cycles(OUT + a.tag + ".cycles", t0, t0 + (drawn or a.w))
+        os.remove(OUT + a.tag + ".cycles")
     if a.x:
         r["waits"] = waits(OUT + a.tag + ".waits", t0 + (drawn or a.w))
         os.remove(OUT + a.tag + ".waits")
