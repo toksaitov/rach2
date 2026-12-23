@@ -1539,9 +1539,8 @@ static void run_delay(void)
  * A hold of the run queues' lock reads the clock once for a processor, as
  * Linux's rq_clock gives what update_rq_clock read: a wake of a thread that
  * stays on its processor once, and a switch from one ready thread to
- * another twice, at the selection and where the incoming thread's slice
- * event is armed, with both threads' waits on the queue counted by those
- * readings.
+ * another once, the incoming thread's slice event found in the selection's
+ * hold, with both threads' waits on the queue counted by that reading.
  */
 static void clock_once(void)
 {
@@ -1556,7 +1555,7 @@ static void clock_once(void)
     schedule();
     CHECK(current_proc == &procs[1] && procs[0].state == PROC_READY && procs[0].run_queued,
           "the woken thread runs and the one before it waits");
-    CHECK(clock_reads - before == 2u, "a switch reads the clock twice");
+    CHECK(clock_reads - before == 1u, "a switch reads the clock once");
     CHECK(procs[1].run_delay == 3u * sysctl_sched_base_slice && procs[0].queued_ns == clock_ns,
           "and counts both threads' waits by it");
     before = clock_reads;
