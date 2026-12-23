@@ -61,7 +61,9 @@ cd /sys/kernel/tracing || exit 1
 [ "$1" = stop ] && { echo 0 > tracing_on; cat trace; exit; }
 echo 0 > tracing_on; echo > trace; echo 40000 > buffer_size_kb
 echo 'stacktrace if prev_state & 2' > events/sched/sched_switch/trigger
-echo 1 > events/sched/sched_switch/enable; echo 1 > events/sched/sched_waking/enable
+for i in sched/sched_switch sched/sched_waking sched/sched_process_fork cgroup/cgroup_attach_task; do
+    echo 1 > events/$i/enable
+done
 echo 1 > tracing_on
 X
 }
@@ -126,7 +128,8 @@ for d in /dev/disk0 /dev/disk1 /dev/disk2 /dev/sda /dev/sdb /dev/sdc; do
     rach2) at=/run/rach2-gnu ;;
     *) continue ;;
     esac
-    mountpoint -q $at || mount -t ext2 -o ro $d $at 2> /dev/null || mount -t ext4 -o ro,noload $d $at
+    # The system may have the installed disk's own GNU root there.
+    [ "$(stat -c %d $at)" = "$(stat -c %r $d)" ] || mount -t ext2 -o ro $d $at 2> /dev/null || mount -t ext4 -o ro,noload $d $at
 done
 for i in /mnt/p/*-upstream; do mount --bind $i /nix/store/${i##*/} || echo "guest: no $i"; done
 cut -c 1-100 /proc/version
