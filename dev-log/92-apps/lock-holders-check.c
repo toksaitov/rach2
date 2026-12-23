@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #define WORKERS 4
-#define ROUNDS 3000
+#define ROUNDS 500000
 #define MOUNT_ROOT 0x2000u
 
 /** Check the events of one open, read and close of a watched directory's file. */
@@ -78,7 +78,7 @@ static void *worker(void *arg)
             printf("watch: worker %u failed at round %u\n", id, i);
             goto done;
         }
-        if ((i + 1) % 500 == 0) {
+        if ((i + 1) % 25000 == 0) {
             printf("watch: worker %u: %u rounds\n", id, i + 1);
         }
     }
@@ -135,7 +135,7 @@ int main(void)
     void *result;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (mount("/dev/disk0", "/mnt", "ext2", 0, NULL) != 0) {
+    if (mount("/dev/disk0", "/mnt", "ext2", MS_NOATIME, NULL) != 0) {
         perror("watch: mount");
         failed = 1;
         goto end;
