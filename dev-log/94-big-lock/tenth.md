@@ -1,6 +1,6 @@
 # How the tenth system is put together
 
-The tenth system is a kernel alone, over the ninth, f8c7f7197. It is `later/tenth`, and is not closed yet. A branch goes in when a second reader has said yes to it. Written on 24 December 2026; times are UTC+6.
+The tenth system is a kernel alone, over the ninth, f8c7f7197. It is `later/tenth`, closed at 02:57 at 82a20f064, with one sentence of `nix/Readme.md` over it, 3fb7b9877, which gives the installed system a path of its own. It is on the LENOVO since 03:15. A branch went in when a second reader had said yes to it. Written on 24 December 2026; times are UTC+6.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
@@ -14,7 +14,7 @@ The tenth system is a kernel alone, over the ninth, f8c7f7197. It is `later/tent
 | `later/peek-socket` 2e195bde4 | 01:58 |
 | `later/rename-unsynced` 071940eec | 02:45 |
 
-The one walk ([one-walk.md](one-walk.md)) is joined and checked beside it, on `later/tenth-walk` e9744737b, and waits for its reader and the version after.
+The one walk ([one-walk.md](one-walk.md)) is joined and checked beside it, on `later/tenth-walk` e9744737b, and waits for its reader and the eleventh ([eleventh.md](eleventh.md)).
 
 ## What the merges had to decide
 
@@ -48,11 +48,11 @@ Once each, on e20293924, on 74813e4bc with the fork, the attach and the socket, 
 | Paths beside renames from an image root | 0 wrong of 10,145 rows, twice on each |
 | The short race of names, binds, roots and unmounts | 15 rows of 15 on each |
 | The race of names on ext2, x86-64 and the lock checker's | 0 failed, the volume clean |
-| Removed roots, listings of `/proc`, its open files, and a tmpfs that comes and goes, on the same two, not on 82a20f064 | 0 faults, no report |
+| Removed roots, listings of `/proc`, its open files, and a tmpfs that comes and goes, on the same two | 0 faults, no report |
 | The timers and the sleeps of a process, on the same two | no fault, no report |
 | `one-walk/answers.c` | the ninth's answers, all of them |
 | The writes of a small file and of a set-up | the seventh's, 22 and 4,750, and the same tree; 22 and 4,996 on 82a20f064, since the set-up renames unsynced files over others |
 | `processes/forkids.c`, on 74813e4bc | 0 faults in 27,634 and 23,450 rounds of the limit, and in 103,831 and 86,302 of the group |
 | `runtime` of ext2cut, on 82a20f064 | pass, 6,295 cuts |
 
-74813e4bc has run on the LENOVO as a trial. Not checked: 82a20f064 there, a desktop, the suites.
+74813e4bc ran on the LENOVO as a trial before the install. Not checked: the suites.
