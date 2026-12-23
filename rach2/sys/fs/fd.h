@@ -584,8 +584,8 @@ int fd_can_alloc(fd_table_t *table);
 int fd_alloc_from(fd_table_t *table, int minfd);
 
 /** Publish slot `fd` of `table`, which the caller reserved and has filled
- * with its type and object: from here lookups find it. Linux's
- * `fd_install` (fs/file.c:595). */
+ * with its type and object: from here lookups find it. Takes no lock, as
+ * Linux's `fd_install` takes none (fs/file.c:660). */
 void fd_install(fd_table_t *table, int fd);
 
 /** Clear a descriptor's slot and drop its reference to its description,
@@ -666,6 +666,17 @@ int fd_held_elsewhere(fd_table_t *table, int fd);
  * and 1.
  */
 int fd_close_claim(fd_table_t *table, int fd, fd_entry_t **e);
+
+/**
+ * `fd_close_claim` that also empties the slot, in the same hold of the
+ * lock, when the caller is to release the entry now and `at_once` says that
+ * its release needs no slot: 2, with the entry copied to `*taken`, which `*e`
+ * then is, and the number free for another call, as Linux's close takes the
+ * file out of the table before it lets go of it (`file_close_fd_locked`,
+ * fs/file.c:855). `at_once` runs under the lock and may not sleep.
+ */
+int fd_close_take(fd_table_t *table, int fd, int (*at_once)(const fd_entry_t *), fd_entry_t *taken,
+                  fd_entry_t **e);
 
 /**
  * Put `nw`, a whole entry the caller made for dup2 with its references

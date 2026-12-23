@@ -164,9 +164,12 @@ int64_t rtc_monotonic_ns(void);
 
 /** Whether a tick may have gone by since the clock's last pass: 0 while the
  * monotonic clock is less than three quarters of a tick past the last
- * tick's edge, when a pass would count none. The quarter is many times
- * what the rate the NTP state sets moves a tick's edge. It reads the
- * reference counter only where no vDSO clock runs. Any context. */
+ * tick's edge, when a pass would count none. The quarter, a millisecond at
+ * 250 Hz, allows for the monotonic clock lying behind the reference the
+ * ticks are counted by: the vDSO's clock steps forward once it is more than
+ * STEP_NS behind (arch/x86_64/vclock.c), so a quarter of a tick must not be
+ * shorter than that. It reads the reference counter only where no vDSO
+ * clock runs. Any context. */
 int rtc_pass_due(void);
 
 /** The raw clock, CLOCK_MONOTONIC_RAW, as `rtc_monotonic` reads the

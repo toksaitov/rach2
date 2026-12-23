@@ -102,8 +102,7 @@ static struct loop_device loops[LOOP_DEVICES];
  * transfer reads while `attached`: the device's `sector_count` and the file
  * (`mnt`, `node`, `handle`, `ino`, `writable`), whose writers hold the big
  * lock as well, so a reader holding that sees them without this. Taken with
- * interrupts off, since a medium's going is reported from the USB pump; it
- * is a leaf. */
+ * interrupts off; it is a leaf. */
 static struct spinlock loop_lock = SPINLOCK_INIT_NAMED("loop_lock");
 
 /** What a transfer reads of the attachment when it begins. */

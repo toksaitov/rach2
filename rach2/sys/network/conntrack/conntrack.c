@@ -8,21 +8,24 @@
 #include "../ip/ip.h"
 #include "../ip6/ip6.h"
 #include "../tcp/tcp.h"
+#include "../../bkltimer.h"
 #include "../../lib/krandom.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
+#include "../../proc/smp.h"
 #include "../../timer.h"
 
-#define CT_BUCKETS      2048u
-#define CT_TICK_BUCKETS 32u
-#define CT_MAX          8192u
-#define CT_NS_MAX       2048u
-#define IPS_SEEN_REPLY  2u
-#define IPS_ASSURED     4u
-#define IPS_CONFIRMED   8u
-#define IPS_SRC_NAT     16u
-#define IPS_DST_NAT     32u
+#define CT_BUCKETS     2048u
+#define CT_SWEEP       512u /* buckets looked at once a second */
+#define CT_SWEEP_ALL   64u  /* ticks between two sweeps of a full table */
+#define CT_MAX         8192u
+#define CT_NS_MAX      2048u
+#define IPS_SEEN_REPLY 2u
+#define IPS_ASSURED    4u
+#define IPS_CONFIRMED  8u
+#define IPS_SRC_NAT    16u
+#define IPS_DST_NAT    32u
 
 struct ct_flow;
 
@@ -65,6 +68,11 @@ static struct ct_domain *domains;
 static unsigned count;
 static unsigned translated;
 static unsigned sweep;
+static uint64_t swept_all; /* the tick of the last sweep of a full table */
+
+/* The timer of the sweeps, which runs while there is a flow. */
+static void ct_sweep(void);
+static struct bkl_timer sweeper = BKL_TIMER_INIT(ct_sweep, BKL_TICK_NETLINK);
 static uint32_t salt;
 static uint32_t last_id;
 
@@ -212,15 +220,69 @@ static void ct_link(struct ct_flow *f, unsigned dir)
     *head = key;
 }
 
+/** Free the flows of the next `n` buckets that ended by the tick `now`. */
+static void ct_reap(unsigned n, uint64_t now)
+{
+    while (n-- != 0) {
+        struct ct_key *key = buckets[sweep];
+
+        while (key) {
+            struct ct_key *next = key->next;
+
+            if (key->flow->expires <= now) {
+                if (next && next->flow == key->flow) {
+                    next = next->next;
+                }
+                ct_remove(key->flow);
+            }
+            key = next;
+        }
+        sweep = (sweep + 1) & (CT_BUCKETS - 1);
+    }
+}
+
+/** Look at a quarter of the table, and again in a second while a flow is
+ * left. A lookup passes over a flow that has ended, so only its memory and
+ * its place in the counts wait for this. */
+static void ct_sweep(void)
+{
+    ct_reap(CT_SWEEP, tick_count());
+    if (count) {
+        bkl_timer_in(&sweeper, TICK_HZ);
+    }
+}
+
+/** Return whether `ns` may have one more flow. A full table is first rid of
+ * the flows that have ended, at most once in CT_SWEEP_ALL ticks, since a
+ * sender of many flows could ask for it with each. */
+static int ct_room(const struct netns *ns)
+{
+    const struct ct_domain *d = ct_domain_find(ns);
+    uint64_t now = tick_count();
+
+    if (count < CT_MAX && (!d || d->count < CT_NS_MAX)) {
+        return 1;
+    }
+    if (now - swept_all < CT_SWEEP_ALL) {
+        return 0;
+    }
+    swept_all = now;
+    ct_reap(CT_BUCKETS, now);
+    d = ct_domain_find(ns);
+    return count < CT_MAX && (!d || d->count < CT_NS_MAX);
+}
+
 /** Add an original and reply key, bounded per namespace and for the whole
- * machine. The caller supplies a live deadline before dropping the lock. */
+ * machine. No key found before may be used after it, since it may free flows
+ * that have ended. The caller supplies a live deadline before dropping the
+ * lock. */
 static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *original,
                                  const struct ct_tuple *reply, unsigned nat)
 {
     struct ct_flow *f;
     struct ct_domain *d;
 
-    if (count == CT_MAX) {
+    if (!ct_room(ns)) {
         return NULL;
     }
     f = kzalloc(sizeof(*f));
@@ -228,7 +290,7 @@ static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *
         return NULL;
     }
     d = ct_domain_get(ns);
-    if (!d || d->count == CT_NS_MAX) {
+    if (!d) {
         kfree(f);
         return NULL;
     }
@@ -252,7 +314,9 @@ static struct ct_flow *ct_insert(const struct netns *ns, const struct ct_tuple *
     }
     d->flows = f;
     d->count++;
-    count++;
+    if (count++ == 0) {
+        bkl_timer_in(&sweeper, TICK_HZ);
+    }
     return f;
 }
 
@@ -711,33 +775,6 @@ int ct_delete(const struct netns *ns, const struct ct_tuple *tuple, const uint32
     }
     ct_remove(key->flow);
     return 0;
-}
-
-void ct_tick(void)
-{
-    uint64_t now;
-    unsigned i;
-
-    if (!count) {
-        return;
-    }
-    now = tick_count();
-    for (i = 0; i < CT_TICK_BUCKETS; i++) {
-        struct ct_key *key = buckets[sweep];
-
-        while (key) {
-            struct ct_key *next = key->next;
-
-            if (key->flow->expires <= now) {
-                if (next && next->flow == key->flow) {
-                    next = next->next;
-                }
-                ct_remove(key->flow);
-            }
-            key = next;
-        }
-        sweep = (sweep + 1) & (CT_BUCKETS - 1);
-    }
 }
 
 void ct_start(void)

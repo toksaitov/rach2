@@ -4,7 +4,7 @@
  *
  * host-deps: rach2/sys/tty/n_tty.c rach2/sys/wcwidth.c
  * host-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_held.c
- * host-deps: tests/host/compat/atomic_host.c
+ * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkltimer_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  *
  * The test's `schedule` runs a producer only after the consumer has blocked,
@@ -94,6 +94,7 @@
 #undef wq_wait_event
 int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg);
 #include "tty/tty.c"
+#include "compat/bkltimer_host.h"
 #include "tty/pty.c"
 
 extern int printf(const char *format, ...);
@@ -568,7 +569,7 @@ int serial_rx_service(int budget)
 }
 
 /** Whether the port's receive interrupt is on, as the row set it; 0 by
- * default, and the tick reads the port each time. */
+ * default, and the timer reads the port at each tick. */
 int serial_rx_irq_on(void)
 {
     return serial_irq_on;
@@ -631,7 +632,7 @@ void serial_rx_counters(struct serial_rx_counters *out)
     clear(out, sizeof(*out));
 }
 
-/** Nothing: a row calls `tty_console_poll` itself. */
+/** Nothing: a row calls `console_service` itself, as the port's interrupt. */
 void serial_set_rx_notify(void (*notify)(void))
 {
     (void)notify;
@@ -645,14 +646,6 @@ int kd_translates(void)
 
 /** The screen's blanking, which no row reaches. */
 void blank_init(void)
-{}
-
-/** The blanking's countdown, which `tty_console_poll` runs first. */
-void blank_tick(void)
-{}
-
-/** The quiet boot's, which `tty_console_poll` runs next. */
-void klog_quiet_tick(void)
 {}
 
 /** Reset the consumer, current and running, the producer, ready, and the
@@ -822,7 +815,7 @@ static void serial_action(void)
     CHECK(wq_active(&console_tty.input_wq), "console reader registered before input");
     serial_bytes = "q\n";
     serial_len = 2;
-    tty_console_poll();
+    console_service();
 }
 
 /**
@@ -869,8 +862,8 @@ static void raw_serial(void)
     serial_pos = 0;
     serial_len = 3;
     irq_enabled = 0;
-    tty_console_poll();
-    CHECK(serial_pos == serial_len, "a raw console's tick discards COM1's bytes");
+    console_service();
+    CHECK(serial_pos == serial_len, "a raw console's service discards COM1's bytes");
     CHECK(n_tty_inq(&console_tty.ldisc) == 0, "no COM1 byte reaches a raw console");
     serial_bytes = "cd";
     serial_pos = 0;
@@ -882,14 +875,26 @@ static void raw_serial(void)
     serial_bytes = "e";
     serial_pos = 0;
     serial_len = 1;
-    tty_console_poll();
+    console_service();
     irq_enabled = 1;
     CHECK(tty_read(&console_tty, out, sizeof(out), 0, console_tty.vhangups) == 1 && out[0] == 'e',
           "a translating console reads COM1 again");
 }
 
+/** Let `n` ticks pass and return how often the console's timer ran. */
+static int console_ticks(unsigned int n)
+{
+    int ran = 0;
+
+    while (n-- > 0) {
+        kernel_ticks++;
+        ran += bkl_timers_pass();
+    }
+    return ran;
+}
+
 /**
- * The tick reads COM1 at every call while the port's receive interrupt is
+ * The timer reads COM1 at every tick while the port's receive interrupt is
  * off; while it is on, never while the line is low, and every
  * CONSOLE_BACKUP_TICKS, a fifth of a second, while the handler has left it
  * high, the first time at the next tick even after a quiet spell longer
@@ -897,49 +902,83 @@ static void raw_serial(void)
  */
 static void console_poll_backup(void)
 {
-    int i;
-
     setup_pair();
-    tty_console_init();
     serial_pos = serial_len = 0;
     serial_irq_on = 0;
     serial_services = 0;
     irq_enabled = 0;
-    for (i = 0; i < 3; i++) {
-        kernel_ticks++;
-        tty_console_poll();
-    }
-    CHECK(serial_services == 3, "the tick reads a port whose interrupt is off at each call");
+    bkl_timer_stop(&console_timer);
+    tty_console_init();
+    (void)console_ticks(3);
+    CHECK(serial_services == 3, "the timer reads a port whose interrupt is off at each tick");
     serial_irq_on = 1;
     serial_services = 0;
-    for (i = 0; i < 2 * (TICK_HZ / 5); i++) {
-        kernel_ticks++;
-        tty_console_poll();
-    }
-    CHECK(serial_services == 0, "once the interrupt is on the tick leaves the port to it");
+    CHECK(console_ticks(2 * (TICK_HZ / 5)) <= 1 && serial_services == 0,
+          "once the interrupt is on the timer leaves the port to it");
     serial_line_high = 1;
-    kernel_ticks++;
-    tty_console_poll();
-    CHECK(serial_services == 1, "a line the handler left high is read at the next tick");
-    for (i = 0; i < TICK_HZ / 5 - 1; i++) {
-        kernel_ticks++;
-        tty_console_poll();
-    }
-    CHECK(serial_services == 1, "and not again within a fifth of a second");
-    kernel_ticks++;
-    tty_console_poll();
-    CHECK(serial_services == 2, "and then again, until a reading empties the port");
+    console_service(); /* the handler's last notify */
+    (void)console_ticks(1);
+    CHECK(serial_services == 2, "a line the handler left high is read at the next tick");
+    CHECK(console_ticks(TICK_HZ / 5 - 1) == 0 && serial_services == 2,
+          "and not again within a fifth of a second, for which the timer waits");
+    (void)console_ticks(1);
+    CHECK(serial_services == 3, "and then again, until a reading empties the port");
     serial_line_high = 0;
-    kernel_ticks++;
-    tty_console_poll();
+    CHECK(console_ticks(TICK_HZ) == 1 && serial_services == 3,
+          "a low line is not read, and the timer stops");
     kernel_ticks += 0x80000000UL + TICK_HZ;
-    tty_console_poll();
-    CHECK(serial_services == 2, "a low line is not read through a quiet spell of 2^31 ticks");
     serial_line_high = 1;
-    kernel_ticks++;
-    tty_console_poll();
-    CHECK(serial_services == 3, "and a line left high after it is read at the next tick");
+    console_service();
+    (void)console_ticks(1);
+    CHECK(serial_services == 5,
+          "a line left high after a quiet spell of 2^31 ticks is read at the next tick");
     serial_line_high = 0;
+    (void)console_ticks(TICK_HZ);
+    irq_enabled = 1;
+}
+
+/**
+ * With nobody reading, the port's interrupt takes TTY_PUMP_BUDGET bytes of the
+ * ring for a session and the timer as many at each tick after, until the ring
+ * is empty; the ring of no session is left alone until one takes the console;
+ * and a full discipline stops the timer, since only a reader makes room.
+ */
+static void console_ring_rest(void)
+{
+    static char many[8192];
+    unsigned int i;
+
+    setup_pair();
+    serial_pos = serial_len = 0;
+    serial_irq_on = 1;
+    irq_enabled = 0;
+    tty_console_init();
+    for (i = 0; i < sizeof(many); i++) {
+        many[i] = i % 64 == 63 ? '\n' : 'a';
+    }
+    serial_bytes = many;
+    serial_len = 3 * TTY_PUMP_BUDGET;
+    console_service();
+    CHECK(serial_pos == 0 && console_ticks(TICK_HZ) == 0, "no session's bytes stay in the ring");
+    tty_set_session(&console_tty, 77, 77, 1);
+    CHECK(console_ticks(1) == 1 && serial_pos == TTY_PUMP_BUDGET,
+          "a session that takes the console has them from the next tick on");
+    CHECK(console_ticks(1) == 1 && serial_pos == 2 * TTY_PUMP_BUDGET, "a budget at each tick");
+    CHECK(console_ticks(TICK_HZ) == 1 && serial_pos == serial_len,
+          "until the ring is empty and the timer stops");
+    serial_pos = 0;
+    serial_len = 2 * TTY_PUMP_BUDGET;
+    console_service();
+    CHECK(serial_pos == TTY_PUMP_BUDGET && bkl_timer_left(&console_timer) == 1,
+          "the interrupt leaves what is past its budget to the timer");
+    serial_len = (int)sizeof(many);
+    (void)console_ticks(TICK_HZ);
+    CHECK(serial_pos < serial_len && bkl_timer_left(&console_timer) < 0,
+          "a full discipline stops the timer with bytes in the ring");
+    tty_set_session(&console_tty, 0, 0, 0);
+    CHECK(bkl_timer_left(&console_timer) < 0, "which no session does not start");
+    serial_pos = serial_len = 0;
+    (void)console_ticks(2);
     serial_irq_on = 0;
     irq_enabled = 1;
 }
@@ -1201,7 +1240,7 @@ static void timed_action(void)
         serial_bytes = s->input;
         serial_pos = 0;
         serial_len = length(s->input);
-        tty_console_poll();
+        console_service();
     } else if (s->input) {
         CHECK(ptm_write(&master, s->input, (uint32_t)length(s->input)) == length(s->input),
               "the master writes a timed row's input");
@@ -1556,7 +1595,7 @@ static void console_restart_action(void)
     serial_bytes = "\021";
     serial_pos = serial_looked = 0;
     serial_len = 1;
-    tty_console_poll();
+    console_service();
 }
 
 /**
@@ -1766,7 +1805,7 @@ static void console_silent_full(void)
     serial_bytes = "q\021";
     serial_len = 2;
     irq_enabled = 0;
-    tty_console_poll();
+    console_service();
     irq_enabled = 1;
     CHECK(!ld->stopped && serial_pos == 1 && serial_looked == 2 && console_bytes == 0 &&
               ld->echo_tail - ld->echo_head == N_TTY_ECHO_MAX &&
@@ -1814,7 +1853,7 @@ static void console_silent_restart(void)
     serial_bytes = "\021";
     serial_len = 1;
     irq_enabled = 0;
-    tty_console_poll();
+    console_service();
     irq_enabled = 1;
     CHECK(!ld->stopped && serial_pos == 1 && ld->echo_tail - ld->echo_head == 2,
           "COM1's VSTART drained with no reader restarts output and keeps the echo held");
@@ -2279,15 +2318,15 @@ static void hangup_poll_no_events(void)
     tty_set_session(&console_tty, 0, 0, 0);
 }
 
-/** Put `text` in COM1's ring and run the console's tick, with interrupts
- * off as the tick has them. */
+/** Put `text` in COM1's ring and run the console's service, with interrupts
+ * off as COM1's interrupt has them. */
 static void hup_serial(const char *text)
 {
     serial_bytes = text;
     serial_pos = 0;
     serial_len = length(text);
     irq_enabled = 0;
-    tty_console_poll();
+    console_service();
     irq_enabled = 1;
 }
 
@@ -2411,7 +2450,7 @@ static void echo_tick_action(void)
     serial_bytes = echo_line;
     serial_pos = 0;
     serial_len = 3;
-    tty_console_poll();
+    console_service();
     CHECK(serial_pos == serial_len && console_bytes == 0,
           "the tick drains a blocked reader's line and writes no echo");
 }
@@ -2824,6 +2863,7 @@ int main(void)
     latency_read();
     raw_serial();
     console_poll_backup();
+    console_ring_rest();
     wake_kinds();
     input_room();
     packet_mode();

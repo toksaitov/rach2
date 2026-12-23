@@ -5,6 +5,7 @@
  */
 
 #include "netdev.h"
+#include "../ip6/nd6.h"
 #include "../../lib/kerrno.h"
 #include "../../lib/kstring.h"
 #include "../../mm/kheap.h"
@@ -125,6 +126,7 @@ int netdev_join6(struct netdev *nd, const uint8_t *group)
     k_memcpy(nd->group6[nd->ngroup6].addr, group, 16);
     nd->group6[nd->ngroup6].refs = 1;
     nd->ngroup6++;
+    nd6_by_count(0);
     return 0;
 }
 
@@ -138,6 +140,7 @@ void netdev_leave6(struct netdev *nd, const uint8_t *group)
         return;
     }
     nd->ngroup6--;
+    nd6_by_count(0);
     if (i != nd->ngroup6) {
         nd->group6[i] = nd->group6[nd->ngroup6];
     }

@@ -7,7 +7,7 @@
  * generator.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
- * host-deps: rach2/sys/audio/resample.c
+ * host-deps: rach2/sys/audio/resample.c tests/host/compat/hrtimer_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * The rows count ticks at 1000 Hz here and at the shipped 250 Hz in
@@ -17,6 +17,7 @@
 #include "audio/audio_proc.c"
 #include "audio/vchan.c"
 #include "arch/x86/speaker.c"
+#include "compat/hrtimer_host.h"
 
 /* The ticks a KDMKTONE of 100 ms sounds for, Linux's msecs_to_jiffies(100);
  * and the tick after the output stream's interrupt from which `hda_irq_late`
@@ -70,7 +71,7 @@ static int beep_verb_ticks;
 static uint8_t port61;
 static uint16_t pit_count;
 static unsigned pit_bytes;
-volatile uint64_t kernel_ticks; /* the tick count, which `hda_tick` counts by */
+volatile uint64_t kernel_ticks; /* the count the timers' clock follows */
 static unsigned conn_reads, verbs, bad_offsets, sense_triggers;
 static int codec_silent; /* the codec takes commands and never answers */
 /* The command the codec refuses, ending it with no response, when its node
@@ -179,8 +180,7 @@ static void model_set(unsigned nid, unsigned verb, unsigned offset)
         if (beep_verb_ticks) {
             beep_verb_ticks = 0;
             kernel_ticks++;
-            hda_tick();
-            speaker_tick();
+            (void)hrtimers_pass();
         }
     }
     if ((verb & 0xFFF00) == HDA_VERB_SET_POWER)
@@ -893,12 +893,11 @@ static void write_blocks(unsigned *next)
     }
 }
 
-/** Count one tick and run the driver's tick, as the boot processor's tick
- *  does. */
+/** Count one tick and run the timers due, the driver's among them. */
 static void tick(void)
 {
     kernel_ticks++;
-    hda_tick();
+    (void)hrtimers_pass();
 }
 
 /** Run the services asked for since the last call, as khda does once the
@@ -2671,16 +2670,14 @@ static void row_input_controls(void)
           "a codec with no adc has no sources");
 }
 
-/** Run `n` ticks of the boot processor: the clock, then HDA's work and the
- * speaker's, in the order the kernel's tick runs them (timer_handler). */
+/** Run `n` ticks: the clock, then the timers due, HDA's and the speaker's. */
 static void beep_ticks(unsigned n)
 {
     unsigned i;
 
     for (i = 0; i < n; i++) {
         kernel_ticks++;
-        hda_tick();
-        speaker_tick();
+        (void)hrtimers_pass();
     }
 }
 
@@ -2857,6 +2854,7 @@ static void row_beep(void)
           "with nothing playing the speaker's pin is turned on");
     check(c.beeps == 1 && c.beep_divider == 16 && r->beeps == 1, "the counters name the beep");
     beep_ticks(TONE_TICKS - 1);
+    speaker_event(&tone_timer); /* a run for a tone this one replaced */
     check(beep_ctl[18] == (0x100 | 16) && (port61 & 3) == 3,
           "the tone sounds for all but the last of its ticks");
     mmio[HDA_ICS] = HDA_ICS_ICB;
@@ -2899,6 +2897,122 @@ static void row_beep(void)
 }
 
 /** Run codec and controller rows: 0 when every check passes, 1 otherwise. */
+/** The nanoseconds until the driver's timer runs, or -1 when it is not
+ * started. */
+static int64_t timer_left(void)
+{
+    return hrtimer_left(&hda_timer);
+}
+
+/** Bring the output stream's interrupt, `us` microseconds of the stream on,
+ * `ticks` ticks on. */
+static void play_interrupt(uint32_t us, unsigned ticks)
+{
+    model_play(us);
+    kernel_ticks += ticks;
+    hda_test_write(HDA_INTSTS, 1u << output_stream_index, 32);
+    hda_irq_handler(NULL);
+    hda_test_write(HDA_INTSTS, 0, 32);
+}
+
+/**
+ * When the driver's timer runs: not at all on a codec with no jack while
+ * nothing plays; a millisecond apart from a start to the first interrupt and
+ * after one that came early; and from an interrupt that came in time only
+ * where the next is late, which each interrupt puts off. On the G50-70 it
+ * runs for the jacks, HDA_JACK_TICKS apart and with IDLE_LOOK_TICKS to share
+ * a wake, for a beep's pins a second after the tone, for a tone khda could
+ * not send, and for the route of a microphone whose verbs failed, on a codec
+ * with no jack too.
+ */
+static void row_timer(void)
+{
+    unsigned next = 1, i;
+    uint64_t due;
+
+    row = "timer";
+    (void)hrtimer_try_to_cancel(&hda_timer);
+    model_start(1u << 6, 48000, AUDIO_S16LE, 2);
+    check(timer_left() == HDA_POLL_NS, "a start reads the position a millisecond later");
+    hda_stop();
+    kernel_ticks++;
+    (void)hrtimers_pass();
+    check(timer_left() == -1, "with nothing playing and no jack the timer rests");
+
+    model_start(1u << 6, 48000, AUDIO_S16LE, 2);
+    write_blocks(&next);
+    play_interrupt(24000, 1);
+    check(play_irq_seen && !play_irq_pending && timer_left() == PLAY_LATE_TICKS * TICK_NS,
+          "an interrupt in time puts the timer off to where the next is late");
+    for (i = 0; i < 8; i++) {
+        play_interrupt(23334, PLAY_LATE_TICKS - 1);
+        check(!play_irq_pending && hrtimers_pass() == 0 &&
+                  timer_left() == PLAY_LATE_TICKS * TICK_NS,
+              "and the timer of a stream whose interrupts come never runs");
+    }
+    play_interrupt(20000, 1);
+    check(play_irq_pending && timer_left() == HDA_POLL_NS,
+          "after one that came early it reads the position a millisecond apart");
+    hda_stop();
+
+    reset_model();
+    model_lenovo();
+    check(hda_find_output(), "enumeration succeeds");
+    due = kernel_ticks + HDA_JACK_TICKS;
+    check(timer_left() == HDA_JACK_TICKS * TICK_NS &&
+              hda_timer.expires - hda_timer.soft == IDLE_LOOK_TICKS * TICK_NS,
+          "the jacks are read a quarter second after the setup, or a look later");
+    kernel_ticks = due + 3;
+    check(hrtimers_pass() == 1 && timer_left() == HDA_JACK_TICKS * TICK_NS,
+          "and a quarter second after each reading");
+    dma_checked = true;
+    check(hda_driver.beep(750, 0) == 16, "a tone sounds");
+    kernel_ticks += 5;
+    check(hda_driver.beep(0, 1) == 0 && beep_opened, "and is stopped with its pins on");
+    for (i = 0; i < 8 && beep_opened; i++) {
+        kernel_ticks += (uint64_t)(timer_left() / TICK_NS);
+        (void)hrtimers_pass();
+    }
+    check(!beep_opened && (uint32_t)kernel_ticks - beep_silent == HDA_BEEP_IDLE_TICKS,
+          "the timer turns them off a second after the tone, at that tick");
+    hda_test_threaded = true;
+    (void)hda_driver.beep(750, 0);
+    verb_lock.locked = 1;
+    run_khda();
+    verb_lock.locked = 0;
+    check(beep_queued && timer_left() == HDA_POLL_NS,
+          "a tone khda could not send is asked for again a millisecond later");
+    run_khda();
+    hda_test_threaded = false;
+    service_wanted = 0;
+    k_memset(hda_report.jacks, 0, sizeof(hda_report.jacks));
+    beep_opened = beep_queued = false;
+    hda_timer_start();
+    kernel_ticks += 2 * HDA_JACK_TICKS;
+    (void)hrtimers_pass();
+    check(timer_left() == -1, "without the jacks the timer rests");
+    for (i = 0; i < 2; i++) {
+        (void)hda_driver.beep(750, 0);
+        check(timer_left() == -1, "and during a tone, which the speaker's own timer ends");
+        (void)hda_driver.beep(0, i == 0);
+        check(timer_left() == HDA_BEEP_IDLE_TICKS * TICK_NS,
+              "a tone's end starts it for the pins, by the speaker's timer or a program");
+        kernel_ticks += HDA_BEEP_IDLE_TICKS;
+        (void)hrtimers_pass();
+        check(!beep_opened && timer_left() == -1, "which are then off, and the timer rests");
+    }
+    jack_due = (uint32_t)kernel_ticks;
+    codec_silent = 1;
+    (void)hda_driver.input_select(in_src == AUDIO_SRC_MIC ? AUDIO_SRC_INT_MIC : AUDIO_SRC_MIC);
+    codec_silent = 0;
+    mmio[HDA_ICS] = 0;
+    check(mic_program == (timer_left() >= 0), "a route left to program starts it");
+    hda_driver.shutdown();
+    kernel_ticks += HDA_JACK_TICKS;
+    (void)hrtimers_pass();
+    check(timer_left() == -1, "and a shutdown ends it");
+}
+
 int main(void)
 {
     row_rates();
@@ -2942,6 +3056,7 @@ int main(void)
     row_jack_stop();
     row_jack_capture();
     row_beep();
+    row_timer();
     printf("hda-test: result: %s\n", failures ? "fail" : "pass");
     return failures ? 1 : 0;
 }
@@ -3053,6 +3168,32 @@ void mutex_unlock(struct mutex *m)
 {
     check(m->owner == (uintptr_t)m, "a mutex given back is held");
     m->owner = 0;
+}
+/** The clock of the timers, which the tick count is. */
+int64_t rtc_monotonic_ns(void)
+{
+    return (int64_t)kernel_ticks * TICK_NS;
+}
+/** No cycles are counted here. */
+uint64_t arch_cycles(void)
+{
+    return 0;
+}
+/** The tick count, whole. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+/** The time of tick `tick` on the timers' clock. */
+int64_t timer_tick_at(uint64_t tick)
+{
+    return (int64_t)tick * TICK_NS;
+}
+/** Nothing is charged here. */
+uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
 }
 /** Model the speaker's ports: 0x61, and channel 2's count, low byte first. */
 void outb(uint16_t port, uint8_t val)

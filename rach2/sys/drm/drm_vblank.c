@@ -13,6 +13,7 @@
 #include "../mm/kheap.h"
 #include "../proc/percpu.h"
 #include "../proc/process.h"
+#include "../proc/smp.h"
 #include "../rtc.h"
 #include "../timer.h"
 
@@ -146,10 +147,13 @@ int drm_dev_has_vblank(const struct drm_device *dev)
     return 0;
 }
 
+static void vblank_timer_run(struct hrtimer *timer);
+
 void drm_crtc_vblank_init(struct drm_crtc *crtc)
 {
     wait_queue_init(&crtc->vblank.wait);
     wait_queue_init(&crtc->crc.wait);
+    hrtimer_init(&crtc->vblank.timer, vblank_timer_run);
     spin_lock_init(&crtc->crc.lock, "drm_crc_lock");
     k_memcpy(crtc->crc.source, "auto", 5);
     /* Linux's drm_crtc_vblank_reset: off, with the hold that keeps it so. */
@@ -598,39 +602,20 @@ void drm_crtc_vblank_on(struct drm_crtc *crtc)
 /* ------------------------------------------------------------------------
  * The vblank timer
  *
- * Linux runs each CRTC's timer as an hrtimer whose callback forwards it by
- * whole frames past the clock and then handles the vblank
- * (drm_vblank_timer_function). Here the boot processor's tick runs every
- * timer whose expiry has come, at the fine service deadline it asks for at
- * the earliest expiry, as vkms's timer runs. `vblank_timer_lock` guards the
- * CRTCs' `timer_` members and the chain `vblank_timers` of those whose
- * timer is on, as an hrtimer's base lock does, and is taken last, since the
- * core calls `enable_vblank`, `disable_vblank` and `get_vblank_timestamp`
- * under its `vbl_lock`. It is not held across the core's vblank handling,
- * which may stop the timer. `vblank_timer_skipped`, under the same lock,
- * counts the frames past the first that the passes found gone, which a
- * processor the host held back, or a tick held off, leaves without a vblank
- * of their own.
+ * Each CRTC has an hrtimer, as on Linux, whose function forwards it by whole
+ * frames past the clock and then handles the vblank
+ * (drm_vblank_timer_function). `vblank_timer_lock` guards the CRTCs' `timer_`
+ * members and orders the timers' starts and stops, and is taken last, since
+ * the core calls `enable_vblank`, `disable_vblank` and
+ * `get_vblank_timestamp` under its `vbl_lock`. It is not held across the
+ * core's vblank handling, which may stop the timer. `vblank_timer_skipped`,
+ * under the same lock, counts the frames past the first that a run found
+ * gone, which a processor the host held back, or one with its interrupts
+ * off, leaves without a vblank of their own.
  */
 
 static struct spinlock vblank_timer_lock = SPINLOCK_INIT_NAMED("drm_vblank_timer");
-static struct drm_crtc *vblank_timers;
 static uint32_t vblank_timer_skipped;
-
-/** Take `crtc` off the chain of running timers. `vblank_timer_lock` is
- * held. */
-static void vblank_timer_unlink(struct drm_crtc *crtc)
-{
-    struct drm_crtc **p;
-
-    for (p = &vblank_timers; *p; p = &(*p)->vblank.timer_link) {
-        if (*p == crtc) {
-            *p = crtc->vblank.timer_link;
-            crtc->vblank.timer_link = NULL;
-            return;
-        }
-    }
-}
 
 int32_t drm_crtc_vblank_start_timer(struct drm_crtc *crtc)
 {
@@ -646,13 +631,9 @@ int32_t drm_crtc_vblank_start_timer(struct drm_crtc *crtc)
     flags = spin_lock_irqsave(&vblank_timer_lock);
     v->timer_period_ns = period;
     v->timer_next_ns = next;
-    if (!v->timer_on) {
-        v->timer_on = 1;
-        v->timer_link = vblank_timers;
-        vblank_timers = crtc;
-    }
+    v->timer_on = 1;
+    hrtimer_start(&v->timer, next);
     spin_unlock_irqrestore(&vblank_timer_lock, flags);
-    timer_service_wake_at(next);
     return 0;
 }
 
@@ -662,7 +643,7 @@ void drm_crtc_vblank_cancel_timer(struct drm_crtc *crtc)
 
     if (crtc->vblank.timer_on) {
         crtc->vblank.timer_on = 0;
-        vblank_timer_unlink(crtc);
+        (void)hrtimer_try_to_cancel(&crtc->vblank.timer);
     }
     spin_unlock_irqrestore(&vblank_timer_lock, flags);
 }
@@ -698,31 +679,6 @@ int drm_crtc_vblank_helper_get_vblank_timestamp_from_timer(struct drm_crtc *crtc
     return 1;
 }
 
-/**
- * The first CRTC on the chain whose timer has expired at `now`, with its
- * expiry moved past `now` by whole frames, as hrtimer_forward_now moves it,
- * and `timer_busy` set so that its release waits for the tick; NULL when
- * none has. `vblank_timer_lock` is held.
- */
-static struct drm_crtc *vblank_timer_due(int64_t now)
-{
-    struct drm_crtc *crtc;
-    struct drm_vblank *v;
-    uint64_t gone;
-
-    for (crtc = vblank_timers; crtc; crtc = v->timer_link) {
-        v = &crtc->vblank;
-        if (now >= v->timer_next_ns) {
-            gone = drm_div64((uint64_t)(now - v->timer_next_ns), (uint64_t)v->timer_period_ns);
-            v->timer_next_ns += ((int64_t)gone + 1) * v->timer_period_ns;
-            vblank_timer_skipped += gone > 0xffffffffu ? 0xffffffffu : (uint32_t)gone;
-            v->timer_busy = 1;
-            return crtc;
-        }
-    }
-    return NULL;
-}
-
 uint32_t drm_vblank_timer_skipped(void)
 {
     uint32_t flags = spin_lock_irqsave(&vblank_timer_lock);
@@ -732,42 +688,36 @@ uint32_t drm_vblank_timer_skipped(void)
     return n;
 }
 
-void drm_vblank_timer_tick(void)
+/**
+ * The function of a CRTC's vblank timer: move its expiry past the clock by
+ * whole frames, as hrtimer_forward_now does, handle one vblank, and start the
+ * timer for the next frame, unless the vblanks were turned off meanwhile. A
+ * run that a new start overtook finds its time still to come and handles
+ * none.
+ */
+static void vblank_timer_run(struct hrtimer *timer)
 {
-    struct drm_crtc *crtc;
-    int64_t now = vblank_now(), next = 0;
+    struct drm_vblank *v = rb_entry(timer, struct drm_vblank, timer);
+    uint64_t start = arch_cycles(), gone;
+    int64_t now = vblank_now();
     uint32_t flags = spin_lock_irqsave(&vblank_timer_lock);
+    int due = v->timer_on && now >= v->timer_next_ns;
 
-    while ((crtc = vblank_timer_due(now)) != NULL) {
-        spin_unlock_irqrestore(&vblank_timer_lock, flags);
-        (void)drm_crtc_handle_vblank(crtc);
-        flags = spin_lock_irqsave(&vblank_timer_lock);
-        crtc->vblank.timer_busy = 0;
-    }
-    for (crtc = vblank_timers; crtc; crtc = crtc->vblank.timer_link) {
-        if (next == 0 || crtc->vblank.timer_next_ns < next) {
-            next = crtc->vblank.timer_next_ns;
-        }
+    if (due) {
+        gone = drm_div64((uint64_t)(now - v->timer_next_ns), (uint64_t)v->timer_period_ns);
+        v->timer_next_ns += ((int64_t)gone + 1) * v->timer_period_ns;
+        vblank_timer_skipped += gone > 0xffffffffu ? 0xffffffffu : (uint32_t)gone;
     }
     spin_unlock_irqrestore(&vblank_timer_lock, flags);
-    if (next != 0) {
-        timer_service_wake_at(next);
+    if (due) {
+        (void)drm_crtc_handle_vblank(rb_entry(v, struct drm_crtc, vblank));
     }
-}
-
-/** Stop `crtc`'s timer and wait until the tick has let it go, for the
- * CRTC's release; never from inside the tick. */
-static void vblank_timer_release(struct drm_crtc *crtc)
-{
-    uint32_t flags;
-    int busy;
-
-    drm_crtc_vblank_cancel_timer(crtc);
-    do {
-        flags = spin_lock_irqsave(&vblank_timer_lock);
-        busy = crtc->vblank.timer_busy;
-        spin_unlock_irqrestore(&vblank_timer_lock, flags);
-    } while (busy);
+    flags = spin_lock_irqsave(&vblank_timer_lock);
+    if (v->timer_on) {
+        hrtimer_start(timer, v->timer_next_ns);
+    }
+    spin_unlock_irqrestore(&vblank_timer_lock, flags);
+    (void)bkl_tick_charge(BKL_TICK_VBLANK, start);
 }
 
 void drm_vblank_unplug(struct drm_device *dev)
@@ -795,7 +745,8 @@ void drm_crtc_vblank_cleanup(struct drm_crtc *crtc)
     struct drm_crtc_crc_entry *entries;
     uint32_t flags;
 
-    vblank_timer_release(crtc);
+    drm_crtc_vblank_cancel_timer(crtc);
+    (void)hrtimer_cancel(&crtc->vblank.timer);
     flags = spin_lock_irqsave(&crtc->dev->event_lock);
 
     queued = crtc->vblank.events;

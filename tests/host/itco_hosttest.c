@@ -3,6 +3,7 @@
  * driver reads from the command line through cmdline.c.
  * host-deps: rach2/sys/cmdline.c rach2/sys/lib/kstd.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  */
 #include <stdarg.h>
 
@@ -11,6 +12,7 @@ extern int strcmp(const char *a, const char *b);
 
 #undef RACH2_HOSTTEST
 #include "arch/x86/itco.c"
+#include "compat/bkltimer_host.h"
 
 extern int vsnprintf(char *out, size_t size, const char *format, va_list ap);
 
@@ -25,6 +27,13 @@ struct model {
 
 static int failures;
 volatile uint64_t kernel_ticks;
+
+/** The tick the rows set, for the timers. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
 static struct model model;
 static const void *bad_user;
 static const char *refused_keys[8]; /* the options of the first refusals */
@@ -424,7 +433,7 @@ static void boot_status(void)
     CHECK(strcmp(boot_line, "boot: TCO1_STS 0, TCO2_STS 0") == 0);
 }
 
-/** Run `seconds` of the kernel's tick at 5 a second, the model's 0.6 s
+/** Run `seconds` of the feed's countdown at 5 a second, the model's 0.6 s
  * tick every third, and watchdogd after each tick when `threads` is
  * nonzero. */
 static void run_threads(unsigned seconds, int threads)
@@ -685,14 +694,76 @@ static void elapsed_rows(void)
     before = model.writes;
     itco_feed_tick(&watchdog, 6);
     CHECK(watchdog.open_left == 0 && model.writes == before);
-    registered = 1;
     watchdog.open_limited = 0;
     watchdog.feed_left = 10;
     feed_seen = 0xFFFFFFFCu;
     kernel_ticks = 0x100000000ULL;
-    CHECK(itco_idle_ticks() == 7);
+    CHECK(itco_feed_wait(&watchdog, (uint32_t)kernel_ticks - feed_seen) == 7);
     kernel_ticks += 7;
-    CHECK(itco_idle_ticks() == 1);
+    CHECK(itco_feed_wait(&watchdog, (uint32_t)kernel_ticks - feed_seen) == 1);
+}
+
+/** Let `n` ticks pass and return how often the feed's timer ran. */
+static int feed_ticks(unsigned n)
+{
+    int ran = 0;
+
+    while (n-- > 0) {
+        kernel_ticks++;
+        ran += bkl_timers_pass();
+    }
+    return ran;
+}
+
+/** The feed's timer runs once for each feed, half a timeout apart, and no more
+ * once a program has the device; it ends with the open deadline; and it feeds a
+ * timer that an orderly stop could not halt. */
+static void timer_rows(void)
+{
+    unsigned fed;
+
+    setup();
+    CHECK(itco_attach(&watchdog, 5) == 0);
+    watchdog.hz = TICK_HZ;
+    feed_seen = (uint32_t)kernel_ticks;
+    itco_feed_next();
+    CHECK(bkl_timer_left(&feed_timer) < 0);
+    registered = 1;
+    itco_feed_next();
+    CHECK(bkl_timer_left(&feed_timer) < 0); /* halted */
+    CHECK(itco_boot_arm(&watchdog) == 0);
+    itco_feed_next();
+    fed = model.writes;
+    CHECK(feed_ticks(1) == 1 && model.writes == fed + 1);
+    CHECK(feed_ticks(10u * (5u * TICK_HZ / 2u + 1u)) == 10 && model.writes == fed + 11);
+    CHECK(itco_open(NULL, NULL, 0) == 0);
+    fed = model.writes;
+    CHECK(feed_ticks(60u * TICK_HZ) <= 1 && model.writes == fed && bkl_timer_left(&feed_timer) < 0);
+    CHECK(itco_write(NULL, "V", 1) == 1);
+    itco_close(NULL);
+    CHECK(feed_ticks(60u * TICK_HZ) == 0);
+
+    setup();
+    CHECK(itco_attach(&watchdog, 5) == 0 && itco_boot_arm(&watchdog) == 0);
+    watchdog.hz = TICK_HZ;
+    watchdog.open_limited = 1;
+    watchdog.open_left = 20u * TICK_HZ;
+    feed_seen = (uint32_t)kernel_ticks;
+    itco_feed_next();
+    fed = model.writes;
+    (void)feed_ticks(20u * TICK_HZ - 1u);
+    CHECK(model.writes > fed && bkl_timer_left(&feed_timer) == 1);
+    fed = model.writes;
+    CHECK(feed_ticks(60u * TICK_HZ) == 1 && model.writes == fed && watchdog.open_left == 0);
+
+    setup();
+    CHECK(itco_attach(&watchdog, 5) == 0 && itco_open(NULL, NULL, 0) == 0);
+    watchdog.hz = TICK_HZ;
+    model.stuck_halt = 1;
+    itco_shutdown();
+    CHECK(bkl_timer_left(&feed_timer) < 0); /* NO_REBOOT holds the reset back */
+    registered = 0;
+    watchdog.open_limited = 0;
 }
 
 /** Check the attach's refusals: an absent block, a locked NO_REBOOT and a
@@ -730,6 +801,7 @@ int main(int argc, char **argv)
 
     if (argc == 2 && strcmp(argv[1], "--elapsed-only") == 0) {
         elapsed_rows();
+        timer_rows();
         printf("itco_hosttest: elapsed: %s\n", failures ? "failed" : "ok");
         return failures != 0;
     }
@@ -804,6 +876,7 @@ int main(int argc, char **argv)
     line();
     attach_rows();
     elapsed_rows();
+    timer_rows();
     printf("itco_hosttest: %s\n", failures ? "failed" : "ok");
     return failures != 0;
 }

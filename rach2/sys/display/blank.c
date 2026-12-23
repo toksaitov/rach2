@@ -1,24 +1,24 @@
 /*
- * blank.c: the console's blanking (blank.h), its countdown on the tick and
+ * blank.c: the console's blanking (blank.h), its countdown on a timer and
  * the requests that blank and unblank it at once.
  *
  * A key or a mouse move only records the tick it came at and asks for an
  * unblank, since it arrives in an interrupt handler and repainting the
- * screen takes milliseconds; the boot processor's tick does the blank and
- * the unblank, under the console's lock, as a byte written to the screen
- * is.
+ * screen takes milliseconds; a timer does the blank and the unblank, under
+ * the console's lock, as a byte written to the screen is.
  */
 
-#include "../idle_timer.h"
 #include "blank.h"
 
 #include "backlight.h"
 #include "fb.h"
 #include "textcon.h"
+#include "../bkltimer.h"
 #include "../cmdline.h"
 #include "../drm/drm_blank.h"
 #include "../kio.h"
 #include "../klog.h"
+#include "../proc/smp.h"
 #include "../timer.h"
 #ifndef RACH2_HOSTTEST
 #include "../fs/sysfs.h"
@@ -46,13 +46,37 @@ static const char *volatile unblank_why = "by a key or a mouse move";
 static unsigned int nblanks;
 static unsigned int nunblanks;
 
+static void blank_run(void);
+
+/* The end of the countdown, or an unblank asked for. A poke of a screen that
+ * is not blank starts nothing: the timer runs at the time the countdown had,
+ * and waits for what the pokes since have added. */
+static struct bkl_timer blank_timer = BKL_TIMER_INIT(blank_run, BKL_TICK_CONSOLE);
+
 void console_poke(void)
 {
     last_poke = (uint32_t)kernel_ticks;
     if (blanked && !forced) {
         unblank_why = "by a key or a mouse move";
-        unblank_asked = 1;
+        if (!unblank_asked) { /* a start puts the timer off by half a tick */
+            unblank_asked = 1;
+            bkl_timer_in(&blank_timer, 1);
+        }
     }
+}
+
+/** Start the timer for the end of the countdown, if the console is not blank
+ * and has one; under the console's lock, as a change of the time is. */
+static void blank_count(void)
+{
+    uint32_t flags = console_lock();
+    uint32_t limit = (uint32_t)blank_secs * BLANK_HZ;
+    uint32_t passed = (uint32_t)kernel_ticks - last_poke;
+
+    if (!blanked && limit != 0) {
+        bkl_timer_in(&blank_timer, passed < limit ? limit - passed : 1u);
+    }
+    console_unlock(flags);
 }
 
 /**
@@ -60,7 +84,8 @@ void console_poke(void)
  * painted black, every backlight off and the console's display off
  * (`drm_client_blank`), as Linux's fbdev emulation turns its CRTCs off.
  * Nothing when it is blank already or a DRM master holds the screen, as
- * Linux leaves a console in graphics mode alone. A program's picture on
+ * Linux leaves a console in graphics mode alone, but that the countdown starts
+ * again under a master. A program's picture on
  * /fb blanks too, as Linux's console in text mode blanks under a program
  * that draws on /dev/fb0, but it is not painted over, since the console
  * cannot draw it again; the backlights and the display going off darken
@@ -75,7 +100,9 @@ static void do_blank(int force, const char *why)
     uint32_t flags = console_lock();
     int did = 0, dark = 1;
 
-    if (!blanked && !fb_is_held()) {
+    if (!blanked && fb_is_held()) {
+        last_poke = (uint32_t)kernel_ticks;
+    } else if (!blanked) {
         painted = !gfx_is_active();
         dark = painted || backlight_can_darken() || drm_client_can_blank();
         if (painted) {
@@ -155,9 +182,12 @@ void blank_init(void)
         klog(KLOG_INFO, "console", "blank: after %u seconds without input", blank_secs);
     }
     backlight_init();
+    blank_count();
 }
 
-void blank_tick(void)
+/** Blank or unblank the console as its countdown and the last poke say: the
+ * function of `blank_timer`. */
+static void blank_run(void)
 {
     if (unblank_asked) {
         do_unblank(unblank_why);
@@ -165,6 +195,7 @@ void blank_tick(void)
                (uint32_t)kernel_ticks - last_poke >= (uint32_t)blank_secs * BLANK_HZ) {
         do_blank(0, "after the time without input");
     }
+    blank_count();
 }
 
 void console_set_blank_time(unsigned int seconds)
@@ -175,6 +206,7 @@ void console_set_blank_time(unsigned int seconds)
         unblank_why = "by the escape";
         unblank_asked = 1;
     }
+    bkl_timer_in(&blank_timer, 1); /* which counts by the new time */
 }
 
 void console_blank_now(void)
@@ -186,6 +218,7 @@ void console_unblank_now(void)
 {
     last_poke = (uint32_t)kernel_ticks;
     do_unblank("on request");
+    blank_count();
 }
 
 void console_panic_unblank(void)
@@ -201,26 +234,6 @@ void console_panic_unblank(void)
 int console_is_blank(void)
 {
     return blanked;
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t blank_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ;
-
-    if (unblank_asked) {
-        return 1;
-    }
-    if (!blanked && blank_secs != 0 && !fb_is_held()) {
-        uint32_t elapsed = (uint32_t)kernel_ticks - last_poke;
-        uint32_t limit = (uint32_t)blank_secs * BLANK_HZ;
-        uint32_t left = elapsed >= limit ? 1u : limit - elapsed;
-
-        if (left < wait) {
-            wait = left;
-        }
-    }
-    return wait;
 }
 
 #ifndef RACH2_HOSTTEST

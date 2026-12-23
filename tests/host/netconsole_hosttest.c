@@ -3,7 +3,7 @@
  * on the host, with the Ethernet layer replaced by a recorder.
  *
  * host-deps: rach2/sys/lib/kstd.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/bkltimer_host.c
  *
  * netconsole.c is compiled natively and driven through the same entry points
  * the kernel uses. This covers the cases the QEMU capture (`tests/run
@@ -388,6 +388,7 @@ void ip6_format(const uint8_t *a, char *out)
 }
 
 #include "../../rach2/sys/network/netconsole.c"
+#include "compat/bkltimer_host.h"
 
 /* ------------------------------------------------------------------ */
 /* The test.                                                           */
@@ -413,7 +414,7 @@ static void nc_reset(void)
     nc_settle_ticks = 0;
     nc_settled = 0;
     nc_carrier_ticks = (uint64_t)NC_CARRIER_TIMEOUT * TICK_HZ;
-    nc_tick_next = 0;
+    bkl_timer_stop(&nc_timer);
     nc_frames_start.begun = 0;
     nc_frames_start.up = 0;
     nc_frames_skipped = 0;
@@ -478,7 +479,7 @@ static unsigned frame_be16(unsigned f, unsigned off)
 
 /**
  * Check a sender's start: a link that has just come up is sent nothing until
- * it has been up for the settle time, and the tick then sends what was held
+ * it has been up for the settle time, and the timer then sends what was held
  * with no record after it; after the start a link that comes back is sent at
  * once; a link up with nothing held ends the start at once; the carrier
  * timeout ends a start whose link never came up; and a panic, shutdown and a
@@ -499,9 +500,9 @@ static void settle_rows(void)
     put_string("a\n");
     CHECK(frame_count == 0, "nor a line a tick before the settle time");
     host_ticks = 100 + nc_settle_ticks;
-    netconsole_tick();
+    (void)bkl_timers_pass();
     CHECK(frame_count == 1 && frame_len[0] == NETCONSOLE_HDR_LEN + 10 && nc_pending() == 0,
-          "the tick at the settle time sends what was held, with no later record");
+          "the try at the settle time sends what was held, with no later record");
 
     link_down = 1;
     put_string("down\n");
@@ -510,8 +511,9 @@ static void settle_rows(void)
     put_string("again\n");
     CHECK(frame_count == 2 && nc_pending() == 0,
           "and a link that comes back is sent at once, with no settle");
-    netconsole_tick();
-    CHECK(frame_count == 2, "and the tick sends nothing once the start is over");
+    (void)bkl_timers_pass();
+    CHECK(frame_count == 2 && bkl_timer_left(&nc_timer) == -1,
+          "and the timer sends nothing once the start is over, and stops");
 
     nc_reset();
     nc_settle_ticks = MS_TO_TICKS(NC_LINK_SETTLE_MS);
@@ -526,10 +528,12 @@ static void settle_rows(void)
     netconsole_enable();
     put_string("x\n");
     host_ticks = nc_carrier_ticks - 2 * NC_START_POLL_MS;
-    netconsole_tick();
-    CHECK(nc_frames_start.begun != 0, "the start waits for carrier until its timeout");
+    (void)bkl_timers_pass();
+    CHECK(nc_frames_start.begun != 0 &&
+              bkl_timer_left(&nc_timer) == (int64_t)MS_TO_TICKS(NC_START_POLL_MS),
+          "the start waits for carrier until its timeout, with a try every 10 ms");
     host_ticks = nc_carrier_ticks;
-    netconsole_tick();
+    (void)bkl_timers_pass();
     CHECK(nc_frames_start.begun == 0 && frame_count == 0,
           "and ends at the timeout, with the link still down");
     link_down = 0;
@@ -571,10 +575,9 @@ static void settle_rows(void)
 }
 
 /**
- * Check that held records go out with no record after them: the tick sends
+ * Check that held records go out with no record after them: the timer sends
  * them when the carrier comes back during the start, and, with a settle, when
- * the settle ends. Before the tick drove the start, both waited for the next
- * newline.
+ * the settle ends.
  */
 static void carrier_rows(void)
 {
@@ -585,9 +588,9 @@ static void carrier_rows(void)
     CHECK(frame_count == 0, "a link down at the start holds the boot log");
     link_down = 0;
     host_ticks = 50;
-    netconsole_tick();
+    (void)bkl_timers_pass();
     CHECK(frame_count == 1 && nc_pending() == 0,
-          "the tick sends it when the carrier comes back, with no later record");
+          "the timer sends it when the carrier comes back, with no later record");
 
     nc_reset();
     nc_settle_ticks = MS_TO_TICKS(NC_LINK_SETTLE_MS);
@@ -596,12 +599,12 @@ static void carrier_rows(void)
     put_string("boot\n");
     link_down = 0;
     host_ticks = 50;
-    netconsole_tick();
-    CHECK(frame_count == 0, "with a settle, the tick that sees the carrier sends nothing yet");
+    (void)bkl_timers_pass();
+    CHECK(frame_count == 0, "with a settle, the try that sees the carrier sends nothing yet");
     host_ticks = 50 + nc_settle_ticks;
-    netconsole_tick();
+    (void)bkl_timers_pass();
     CHECK(frame_count == 1 && nc_pending() == 0,
-          "and the tick at the settle's end sends it, with no later record");
+          "and the try at the settle's end sends it, with no later record");
 }
 
 /**

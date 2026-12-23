@@ -520,12 +520,6 @@ void ip6_forget_dev(struct netdev *nd)
     frag6_forget(nd);
 }
 
-void ip6_tick(void)
-{
-    frag6_tick();
-    nd6_tick();
-}
-
 /* The datagram being sent, a buffer for each processor, so that two sends
  * need not share one. */
 static uint8_t ip6_tx_bufs[NR_CPUS][IP6_MTU];

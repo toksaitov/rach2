@@ -246,6 +246,32 @@ void timer_wake_at(int64_t ns);
  */
 void timer_slice_at(int64_t ns);
 
+/**
+ * Have this processor's timer interrupt at `ns`, on `timer_wake_at`'s clock,
+ * for the first timer of its tree (hrtimer.c), in place of the last such
+ * time, or at none when `ns` is 0. That interrupt runs the tree's timers and
+ * makes no pass over the sleepers (`timer_queue_pass`), and so does one that
+ * comes for something else from `soft` on, at or before `ns`. Where
+ * `timer_wake_at` arms nothing the time is kept, and each tick looks at the
+ * tree. Any context; interrupts are left as they were.
+ */
+void timer_queue_at(int64_t soft, int64_t ns);
+
+/**
+ * The part of a timer interrupt that serves the processor's tree: run the
+ * timers whose time has come (`hrtimer_run`), after the clock's pass where a
+ * tick may have gone by, so that a timer that counts ticks finds them
+ * counted. kernel.c defines it; the caller holds no lock, with interrupts
+ * off.
+ */
+void timer_queue_pass(void);
+
+/** The time on `timer_wake_at`'s clock at which `tick` is counted, from the
+ * current clock's pending ticks and phase, so that a stopped global tick does
+ * not delay it: past now for a tick still to come, and at most a minute
+ * away. Any context. */
+int64_t timer_tick_at(uint64_t tick);
+
 /** Arm this processor for a whole-tick deadline, using the current clock's
  * pending ticks and phase so that a stopped global tick does not delay it.
  * Any context; interrupts are left as they were. Zero is no deadline. */
@@ -293,28 +319,22 @@ void timer_idle_retain(void);
 void timer_idle_exit(void);
 
 /** Collect the next idle watchdog and device events. Return one when
- * ready, zero when the big lock is busy and the tick must stay, or minus
- * one when ready work declines the halt without changing the tick state.
- * No lock is held; interrupts are off. */
+ * ready, or zero when ready work declines the halt without changing the tick
+ * state. No lock is held; interrupts are off. */
 int timer_idle_prepare(void);
 
-/** Install CPU0's saved service deadline after an interprocessor kick.
+/** Set CPU0's service timer to the saved deadline after an interprocessor kick.
  * Interrupts are off; no lock is held. Other processors do nothing. */
 void timer_service_ipi(void);
 
-/** Publish an earlier boot-processor service event without the big lock.
- * Call after releasing the timer's state lock. No service query or
- * callback runs here. The timestamp is monotonic nanoseconds; an expired
- * request runs on the next event. Any CPU. */
-void timer_service_wake_at(int64_t ns);
-
-/** Compare service deadlines with the boot processor's event and
- * kick it when an earlier one was added. The caller holds the big lock
- * with interrupts off and no other lock. */
+/** Compare the services' next times with the boot processor's event and
+ * kick it when an earlier one was added. Another processor's, with
+ * interrupts off and no lock but the big one held. */
 void timer_idle_notify(void);
 
-/** Catch up the global clock, timers and device services when the boot
- * processor leaves idle. No lock is held; interrupts are off. */
+/** Catch up the global clock, the sleepers and the timers when the boot
+ * processor leaves idle, and post the signals that brings when the big lock
+ * is free. No lock is held; interrupts are off. */
 void timer_idle_work(void);
 
 /**

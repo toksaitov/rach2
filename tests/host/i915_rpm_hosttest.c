@@ -6,6 +6,7 @@
  * D_COMP.
  *
  * host-deps: tests/host/compat/i915_time_host.c
+ * host-deps: tests/host/compat/hrtimer_host.c
  * host-deps: rach2/sys/drm/i915/i915_hw.c tests/host/i915_model.c
  * host-deps: rach2/sys/drm/i915/i915_uncore.c
  * host-deps: rach2/sys/drm/i915/i915_power.c rach2/sys/drm/i915/i915_irq.c

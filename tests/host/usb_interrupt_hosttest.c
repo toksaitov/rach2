@@ -1,9 +1,11 @@
 /**
  * Test interrupt-source registration and fallback counts across controllers.
  *
- * The real setup and pump run over controller and processor stubs. Each
- * controller can use MSI, a PCI line, or polling, and each source can be
- * pending independently. The host IRQ functions model the interrupt flag.
+ * The real setup, passes and timer's look run over controller and processor
+ * stubs. Each controller can use MSI, a PCI line, or polling, and each source
+ * can be pending independently. The host IRQ functions model the interrupt
+ * flag. The USB thread is the test's: a row makes its passes itself
+ * (`usb_serve_idle`), or sets `usb_threaded` and reads what was asked of it.
  *
  * host-deps: rach2/sys/tick.c
  */
@@ -21,6 +23,8 @@ struct xhci_ctrl {
     int line_enabled; /* whether enabling the line succeeds */
     int events;       /* events waiting for the next drain */
     int noted;        /* an interrupt was acknowledged and no drain has run */
+    int found;        /* what the timer's look at it finds */
+    int looks;        /* how often the timer has looked */
 };
 
 static struct xhci_ctrl controllers[XHCI_MAX_CONTROLLERS];
@@ -33,7 +37,7 @@ static int vector_handlers[256];
 /* Whether the local APIC takes messages, as `isr_msi_ready` reports. */
 static int apic_ready;
 /* The vector and the line reported pending, -1 for none, and the vector
- * `usb_core_step` makes pending in the middle of a pump. */
+ * `usb_core_step` makes pending in the middle of a pass. */
 static int pending_vector = -1;
 static int pending_irq = -1;
 static int late_vector = -1;
@@ -42,9 +46,26 @@ static int vector_queries[256];
 static int irq_queries[16];
 /* The modelled EFLAGS; 0x200 (IF) is set while interrupts are enabled. */
 static uint32_t irq_flags;
-/* The milliseconds the pump has passed to the controllers and to the core. */
+/* The milliseconds passed on to the controllers and to the core. */
 static uint32_t advanced_ms;
 static uint32_t stepped_ms;
+/* The microseconds `timer_now_us` gives, the LEDs the keyboards are to show,
+ * whether the scheduler runs, the holds of the big lock and of the passes'
+ * mutex, and the wakes of the thread's queue. */
+static uint32_t now_us;
+static unsigned int leds;
+static int scheduler_on;
+static int big_lock_held;
+static int pass_held;
+static int wakes;
+/* Whether the last step ran with interrupts on, under the passes' mutex alone,
+ * and its call of a driver (`usb_call_begin`) under the big lock too; and the
+ * microseconds the step's own work, its call and a take of the big lock are
+ * to last. */
+static int step_irq_on;
+static int step_alone;
+static int step_called;
+static uint32_t step_us, call_us, take_us;
 static int fails;
 
 #define CHECK(what, condition)                                  \
@@ -121,8 +142,14 @@ void kirq_restore(uint32_t flags)
     irq_flags = flags;
 }
 
-/* The tick count `usb_poll` reads, which only the gap row moves. */
+/* The tick count the clock stands on, which only the gap rows move. */
 volatile uint64_t kernel_ticks;
+
+/** Return the row's tick count. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
 
 /** Advance the service clock with the row's explicit ticks. */
 int64_t rtc_monotonic_ns(void)
@@ -130,10 +157,66 @@ int64_t rtc_monotonic_ns(void)
     return (int64_t)kernel_ticks * TICK_NS;
 }
 
-/** Return 0: no row reads the clock. */
+/** Return the row's microseconds. */
 uint32_t timer_now_us(void)
 {
-    return 0;
+    return now_us;
+}
+
+/** Return the row's LEDs. */
+unsigned int input_leds(void)
+{
+    return leds;
+}
+
+/** Return whether the row's scheduler runs. */
+int sched_is_enabled(void)
+{
+    return scheduler_on;
+}
+
+/** Count a hold of the big lock, got after `take_us`. */
+void bkl_enter(void)
+{
+    now_us += take_us;
+    big_lock_held++;
+}
+
+/** End a hold of the big lock. */
+void bkl_exit(void)
+{
+    big_lock_held--;
+}
+
+/** Take the passes' mutex when nobody holds it. */
+int mutex_trylock(struct mutex *m)
+{
+    (void)m;
+    if (pass_held) {
+        return 0;
+    }
+    pass_held = 1;
+    return 1;
+}
+
+/** Take the passes' mutex, which nobody holds in a test of one thread. */
+void mutex_lock(struct mutex *m)
+{
+    CHECK("the passes' mutex is free for one who waits for it", mutex_trylock(m));
+}
+
+/** Give the passes' mutex back. */
+void mutex_unlock(struct mutex *m)
+{
+    (void)m;
+    pass_held = 0;
+}
+
+/** Count the wake. */
+void wq_wake_all(wait_queue_t *wq)
+{
+    (void)wq;
+    wakes++;
 }
 
 /** Do nothing: the latency record is not under test here. */
@@ -237,6 +320,12 @@ void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
     kirq_restore(flags);
 }
 
+/** Do nothing: there is no disk. */
+int usbdisk_service(void)
+{
+    return 0;
+}
+
 /** Return the number of controllers the row set up. */
 int xhci_controllers(void)
 {
@@ -304,34 +393,48 @@ int xhci_drain(struct xhci_ctrl *hc, int *noted)
     return events;
 }
 
-/** Take the controller's waiting events as `xhci_drain` does, unless an
- * acknowledgement waits for its drain within a grace; the host test has no
- * USB thread, so the pump gives none and this takes whatever waits. */
-int xhci_drain_timer(struct xhci_ctrl *hc, uint32_t now_us, uint32_t grace_us, int *noted)
+/** Count the look and its milliseconds, and return what the row has it
+ * find. */
+int xhci_look(struct xhci_ctrl *hc, uint32_t milliseconds)
 {
-    (void)now_us;
-    if (hc->noted && grace_us != 0) {
-        if (noted) {
-            *noted = 0;
-        }
-        return 0;
-    }
-    return xhci_drain(hc, noted);
+    hc->looks++;
+    advanced_ms += milliseconds;
+    return hc->found;
+}
+
+/** Return 0: nothing moves on a modelled controller. */
+uint32_t xhci_activity(struct xhci_ctrl *hc)
+{
+    (void)hc;
+    return 0;
+}
+
+/** Return whether the controller was given a working source. */
+int xhci_interrupts_on(struct xhci_ctrl *hc)
+{
+    return hc->vector >= 0 || (hc->irq >= 0 && hc->line_enabled);
 }
 
 /** Acknowledge the interrupt, leaving the drain to `xhci_drain`. */
-int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us)
+int xhci_interrupt_note(struct xhci_ctrl *hc)
 {
-    (void)now_us;
     hc->noted = 1;
     return 1;
 }
 
-/** Count the milliseconds passed on, and make `late_vector` pending, as a
- * message that arrives during the step. */
+/** Count the milliseconds passed on, note the locks and the interrupt flag
+ * the step runs with, call a driver as the core does, and make `late_vector`
+ * pending, as a message that arrives during the step. */
 void usb_core_step(uint32_t elapsed_ms)
 {
     stepped_ms += elapsed_ms;
+    step_irq_on = kirq_enabled();
+    step_alone = big_lock_held == 0 && pass_held;
+    now_us += step_us;
+    usb_call_begin();
+    step_called = big_lock_held == 1 && pass_held;
+    now_us += call_us;
+    usb_call_end();
     if (late_vector >= 0) {
         pending_vector = late_vector;
     }
@@ -343,6 +446,18 @@ void usb_core_reset(void)
 
 /** Return 0: there are no devices to wait for. */
 int usb_core_busy(void)
+{
+    return 0;
+}
+
+/** Return 0: no device has work under way. */
+int usb_core_waiting(void)
+{
+    return 0;
+}
+
+/** Return 0: no stick has a command under way. */
+int msc_waiting(void)
 {
     return 0;
 }
@@ -458,7 +573,12 @@ static void reset(int count)
     usb_up = 1;
     interrupts_started = 0;
     usb_fallback = 0;
-    pump_enabled_interrupts = 0;
+    usb_threaded = usb_quiet = usb_missed = 0;
+    rest_reached = 0;
+    rest_activity = rest_leds = 0;
+    scheduler_on = 0;
+    leds = 0;
+    wakes = 0;
     for (n = 0; n < XHCI_MAX_CONTROLLERS; n++) {
         controllers[n].vector = -1;
         controllers[n].irq = -1;
@@ -466,10 +586,13 @@ static void reset(int count)
         controllers[n].line_enabled = 0;
         controllers[n].events = 0;
         controllers[n].noted = 0;
+        controllers[n].found = 0;
+        controllers[n].looks = 0;
     }
     registered_handlers = 0;
     unlocked_handlers = 0;
-    usb_work = 0;
+    usb_work = work_interrupt = 0;
+    usb_messages = 0;
     for (n = 0; n < 256; n++) {
         vector_queries[n] = 0;
         vector_held[n] = 0;
@@ -500,17 +623,124 @@ static void check_sources(void)
             continue;
         }
         controllers[n].events = 1;
-        usb_poll();
+        usb_serve_idle();
         CHECK("a configured pending source prevents fallback", usb_fallback_count() == 0);
-        CHECK("the pump preserves the interrupt flag", irq_flags == 0x200u);
+        CHECK("a pass preserves the interrupt flag", irq_flags == 0x200u);
         pending_vector = -1;
         pending_irq = -1;
     }
     controllers[0].events = 1;
-    usb_poll();
+    usb_serve_idle();
     CHECK("work without a pending source counts once", usb_fallback_count() == 1);
-    usb_poll();
+    usb_serve_idle();
     CHECK("an empty drain does not count", usb_fallback_count() == 1);
+}
+
+/** usb/pump's figures of a pass whose step, call and take of the big lock last
+ * a known time each, 31 us after the interrupt it is for. */
+static void check_figures(void)
+{
+    reset(1);
+    controllers[0].messages = 1;
+    usb_interrupts_start();
+    step_us = 200;
+    call_us = 40;
+    take_us = 9;
+    usb_msi_handler(NULL);
+    now_us += 31;
+    usb_serve_idle();
+    CHECK("the longest step is the whole of it", pump_step_max == 249);
+    CHECK("the longest hold and wait are the call's", pump_hold_max == 40 && pump_wait_max == 9);
+    CHECK("the longest delay is from the interrupt", pump_delay_max == 280);
+    step_us = call_us = take_us = 0;
+}
+
+/** `usb_idle_ticks` with the scheduler on, as an idle entry asks it. */
+static uint32_t idle_ticks(void)
+{
+    uint32_t ticks;
+
+    scheduler_on = 1;
+    ticks = usb_idle_ticks();
+    scheduler_on = 0;
+    return ticks;
+}
+
+/**
+ * The thread's side: the handler's and a request's wake, the rest that
+ * leaves the stack to the timer's looks, what a look and other LEDs ask for,
+ * and an event a look found, which counts as a fallback and keeps the thread
+ * polling until the next interrupt.
+ */
+static void check_thread(void)
+{
+    reset(2);
+    controllers[0].messages = controllers[1].messages = 1;
+    usb_interrupts_start();
+    usb_threaded = 1;
+    CHECK("the thread polls until the stack has rested", !usb_quiet);
+    usb_poll();
+    CHECK("and the timer does not look meanwhile", controllers[0].looks == 0);
+    CHECK("its looks are a tenth of a second apart", idle_ticks() == IDLE_LOOK_TICKS);
+    usb_serve_idle();
+    now_us += USB_REST_US;
+    usb_serve_idle();
+    CHECK("a second in which nothing moved is a rest", usb_quiet);
+
+    kernel_ticks += IDLE_LOOK_TICKS - kernel_ticks % IDLE_LOOK_TICKS;
+    usb_poll();
+    CHECK("the timer looks at every controller at rest",
+          controllers[0].looks == 1 && controllers[1].looks == 1);
+    CHECK("and asks for nothing when it finds nothing", !usb_work && wakes == 0);
+    kernel_ticks += IDLE_LOOK_TICKS - 1;
+    usb_poll();
+    CHECK("nor looks again before a tenth of a second", controllers[0].looks == 1);
+    CHECK("and the time until it does counts from the last look", idle_ticks() == 1);
+    leds = 2;
+    CHECK("other LEDs ask for a look at once", idle_ticks() == 1);
+    usb_poll();
+    CHECK("which wakes the thread", usb_work && wakes == 1);
+    CHECK("once", idle_ticks() == IDLE_LOOK_TICKS);
+    usb_serve_idle();
+    CHECK("whose pass shows them and is no rest", rest_leds == 2 && !usb_quiet);
+    now_us += USB_REST_US;
+    usb_serve_idle();
+    CHECK("the stack rests again a second later", usb_quiet);
+
+    usb_kick();
+    CHECK("a request wakes the thread", usb_work && !work_interrupt && wakes == 2);
+    usb_poll();
+    CHECK("and the timer leaves the stack to it", controllers[0].looks == 1);
+    usb_serve_idle();
+    CHECK("a pass takes up what was asked", !usb_work && usb_quiet);
+    usb_msi_handler(NULL);
+    CHECK("an interrupt wakes the thread", usb_work && work_interrupt && wakes == 3);
+    controllers[0].events = 1;
+    usb_serve_idle();
+    CHECK("and its events are no fallback", usb_fallback_count() == 0 && usb_quiet);
+
+    controllers[1].found = 1;
+    kernel_ticks += IDLE_LOOK_TICKS;
+    CHECK("a look that is due is asked for at once", idle_ticks() == 1);
+    usb_poll();
+    CHECK("a look that finds something wakes the thread", usb_work && wakes == 4);
+    controllers[1].events = 1;
+    usb_serve_idle();
+    CHECK("an event a look found counts as a fallback", usb_fallback_count() == 1);
+    CHECK("and the thread polls from then on", !usb_quiet);
+    usb_msi_handler(NULL);
+    usb_serve_idle();
+    CHECK("until the next interrupt", usb_quiet);
+
+    scheduler_on = 1;
+    controllers[0].events = 1;
+    usb_serve_idle();
+    CHECK("no other context serves the stack while the thread runs", controllers[0].events == 1);
+    scheduler_on = 0;
+    pass_held = 1;
+    usb_serve_idle();
+    CHECK("nor beside a pass under way", controllers[0].events == 1);
+    pass_held = 0;
 }
 
 /**
@@ -518,11 +748,12 @@ static void check_sources(void)
  * no local APIC, messages and a line mixed in both orders, and one source
  * whose enable failed, which must not be asked about and whose vector is
  * given back for the next controller to take; then a message that becomes
- * pending only during the pump's step, a controller polled with no
- * interrupt configured, an interrupt the handler acknowledged whose events
- * the timer's drain takes before the USB thread runs, and a poll after a
- * gap of five ticks, which passes their milliseconds on. Return 1 when a
- * row failed.
+ * pending only during the step, a controller polled with no interrupt
+ * configured, an interrupt the handler acknowledged whose events the next
+ * pass takes, a pass after a gap of five ticks, which passes their
+ * milliseconds on, and one after a gap of a second, which passes on
+ * USB_PASSED_MAX_MS; the figures of a pass (`check_figures`); and the thread's
+ * side (`check_thread`). Return 1 when a row failed.
  */
 int main(void)
 {
@@ -574,13 +805,13 @@ int main(void)
     usb_interrupts_start();
     late_vector = controllers[0].vector;
     controllers[0].events = 1;
-    usb_poll();
+    usb_serve_idle();
     CHECK("a message observed at the second check prevents fallback", usb_fallback_count() == 0);
 
     reset(1);
     usb_interrupts_start();
     controllers[0].events = 1;
-    usb_poll();
+    usb_serve_idle();
     CHECK("polling without configured interrupts does not count", usb_fallback_count() == 0);
 
     reset(2);
@@ -594,19 +825,29 @@ int main(void)
     CHECK("the handler acknowledges every controller",
           controllers[0].noted && controllers[1].noted);
     CHECK("and leaves work for the thread", usb_work == 1);
-    CHECK("the pump preserves the interrupt flag", irq_flags == 0x200u);
+    CHECK("the handler preserves the interrupt flag", irq_flags == 0x200u);
     controllers[1].events = 1;
-    usb_poll();
-    CHECK("a timer's drain that answers an acknowledgement is no fallback",
-          usb_fallback_count() == 0);
+    usb_serve_idle();
+    CHECK("a pass that answers an acknowledgement is no fallback", usb_fallback_count() == 0);
     CHECK("and takes each acknowledgement", !controllers[0].noted && !controllers[1].noted);
 
     reset(1);
     advanced_ms = stepped_ms = 0;
     kernel_ticks += 5;
-    usb_poll();
-    CHECK("a poll after a gap of five ticks passes their milliseconds on",
+    usb_serve_idle();
+    CHECK("a pass after a gap of five ticks passes their milliseconds on",
           advanced_ms == 5u * (1000u / TICK_HZ) && stepped_ms == 5u * (1000u / TICK_HZ));
+    CHECK("a step runs with interrupts on, without the big lock", step_irq_on && step_alone);
+    CHECK("which a call of a driver alone is made under", step_called);
+    CHECK("and both locks are given back", big_lock_held == 0 && !pass_held);
+    advanced_ms = stepped_ms = 0;
+    kernel_ticks += TICK_HZ;
+    usb_serve_idle();
+    CHECK("a second in which nobody looked is not charged whole",
+          advanced_ms == USB_PASSED_MAX_MS && stepped_ms == USB_PASSED_MAX_MS);
+
+    check_figures();
+    check_thread();
 
     if (fails) {
         return 1;

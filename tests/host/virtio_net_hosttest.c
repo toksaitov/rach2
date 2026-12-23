@@ -6,6 +6,7 @@
  * host-deps: rach2/sys/virtio/virtqueue.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  * host-cflags: -DRACH2_HOST_CPU
  *
  * The model is a virtio network device as virtio 1.2, 5.1 describes one: a
@@ -36,6 +37,7 @@ extern int memcmp(const void *a, const void *b, unsigned long n);
 extern int strcmp(const char *a, const char *b);
 
 #include "network/driver/virtio_net.c"
+#include "compat/bkltimer_host.h"
 #include "network/ethernet/ethernet.h"
 #include "network/net.h"
 #include "virtio/virtio.h"
@@ -82,6 +84,15 @@ void klog(int level, const char *subsystem, const char *format, ...)
         logged[used] = '\n';
         logged[used + 1u] = 0;
     }
+}
+
+/* The kernel's tick count. */
+static uint64_t ticks = 1000;
+
+/** The count the rows move. */
+uint64_t tick_count(void)
+{
+    return ticks;
 }
 
 /** Nothing to order on one host thread. */
@@ -1067,7 +1078,7 @@ static void row_bring_up(void)
           "the interface's device in /sys is a link to the virtio device's directory");
     check(nd.pci_key == -1, "and no link to the PCI function stands in its place");
     check(nd.mtu == 1500 && nd.mtu_max == 0, "without VIRTIO_NET_F_MTU the MTU stays 1500");
-    check(nd.ops->poll == 0, "a device that interrupts has no poll");
+    check(bkl_timer_left(&vnet_timer) == -1, "a device that interrupts is not polled");
     check(m.bound && strcmp(m.bound, "virtio_net") == 0 && m.bound_sent == 1,
           "the device is shown bound to virtio_net and its bind announced");
     check(nd.ops->link(nd.dev, &link) == 1 && link.up == 1 && link.mbps == 0 &&
@@ -1765,11 +1776,19 @@ static void row_rebind_mtu(void)
     ifc = &nd;
 }
 
+/** Let the time of one poll of the devices that cannot interrupt pass. */
+static void one_poll(void)
+{
+    ticks++;
+    check(bkl_timers_pass() == 1, "the timer of the polls runs");
+}
+
 /**
- * A device the transport cannot interrupt for: the interface takes the
- * table with a `poll`, which delivers what the device returned, and reads
- * the link once in VNET_LINK_POLLS polls, since no interrupt reports it:
- * a device started with its cable out sends once the cable is in.
+ * A device the transport cannot interrupt for: its bring-up starts a timer,
+ * which delivers what the device returned, and reads the link once in
+ * VNET_LINK_POLLS polls, since no interrupt reports it: a device started with
+ * its cable out sends once the cable is in. A device stopped is polled no
+ * more.
  */
 static void row_polled(void)
 {
@@ -1779,10 +1798,10 @@ static void row_polled(void)
 
     fresh(QEMU_OFFER);
     m.polled = 1;
-    check(virtio_net_netdev.init(&nd, 0) == NETDEV_UP && nd.ops->poll != 0,
-          "a device without interrupts gets a poll");
+    check(virtio_net_netdev.init(&nd, 0) == NETDEV_UP && bkl_timer_left(&vnet_timer) == 1,
+          "a device without interrupts is polled");
     check(dev_rx(frame_of(60, 1), 60, 1, 1) && ngot == 0, "a frame waits");
-    nd.ops->poll(nd.dev);
+    one_poll();
     check(ngot == 1 && got_is(0, 60, 1), "the poll delivers it");
     check(nd.ops->tx(nd.dev, frame_of(60, 1), 60) == NETDEV_TX_OK && dev_tx(0, 0), "and it sends");
     fresh(QEMU_OFFER);
@@ -1794,21 +1813,24 @@ static void row_polled(void)
     k_memcpy(m.config + VNET_CFG_STATUS, &status, 2);
     reads = m.status_reads;
     for (i = 0; i < VNET_LINK_POLLS - 1; i++) {
-        nd.ops->poll(nd.dev);
+        one_poll();
     }
     check(m.status_reads == reads && nd.ops->link(nd.dev, &link) && !link.up,
           "the polls short of the interval read no configuration");
-    nd.ops->poll(nd.dev);
+    one_poll();
     check(m.status_reads == reads + 1 && nd.ops->link(nd.dev, &link) && link.up &&
               carrier_changes == 1 && strstr(logged, "link: virtio0: up") != 0,
           "the poll at the interval finds the cable in, and the interface is told");
     status = 0;
     k_memcpy(m.config + VNET_CFG_STATUS, &status, 2);
     for (i = 0; i < VNET_LINK_POLLS; i++) {
-        nd.ops->poll(nd.dev);
+        one_poll();
     }
     check(nd.ops->link(nd.dev, &link) && !link.up && carrier_changes == 2,
           "and an interval later, the cable pulled out");
+    nd.ops->stop(nd.dev);
+    one_poll();
+    check(bkl_timer_left(&vnet_timer) == -1, "a stopped device is polled no more");
 }
 
 int main(void)

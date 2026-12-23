@@ -7,19 +7,20 @@
  */
 
 #include "../../dmi.h"
-#include "../../idle_timer.h"
 #include "i8042.h"
 #include "isr.h"
 #include "pic.h"
 #include "portio.h"
 #include "ps2kbd.h"
 
+#include "../../bkltimer.h"
 #include "../../evdev.h"
 #include "../../input.h"
 #include "../../klog.h"
 #include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
 #include "../../mm/paging.h"
+#include "../../proc/smp.h"
 #include "../../timer.h"
 
 /* The keyboard's command that sets its LEDs, followed by a byte of them:
@@ -85,7 +86,7 @@ static uint16_t keymap[INPUT_SET1_KEYMAP];
 #define PROBE_ENABLE   5
 
 /*
- * serio0's driver and its probe, which the tick and the interrupt change as
+ * serio0's driver and its probe, which the timer and the interrupt change as
  * they change `leds`. While a job runs, every byte from the keyboard goes
  * to it, and no key reaches the input layer, as Linux's atkbd drops the
  * bytes between a BAT and its reconnect's end. A BAT that comes while an
@@ -114,10 +115,9 @@ static struct {
 } kbd;
 
 /*
- * The LED command's state. The tick (`ps2kbd_tick`) and the interrupt
- * (`input_ps2_reply`) both change it, each on the boot processor with
- * interrupts off: the tick is that processor's, and line 1 is routed to the
- * processor that took its handler at boot.
+ * The LED command's state. The timer (`kbd_timer`) and the interrupt
+ * (`input_ps2_reply`) both change it, each under the big lock with interrupts
+ * off.
  */
 static struct {
     int ready;          /* `kbd_init` has run */
@@ -132,11 +132,19 @@ static struct {
     int said;           /* a command given up has been logged */
 } leds;
 
+static void kbd_run(void);
+
+/* The next step of the LED command or the probe that no byte from the keyboard
+ * makes: a change of the LEDs to send, a byte the controller refused, an answer
+ * that did not come. Started from any context (`kbd_leds_changed`), so with
+ * `bkl_timer_in` alone. */
+static struct bkl_timer kbd_timer = BKL_TIMER_INIT(kbd_run, BKL_TICK_PLATFORM);
+
 /**
  * Write `byte` to the keyboard for the LED command or the probe, whose
  * state is `*out`, `*held`, `*tries` and `*at`. A byte written counts a try
  * and is out from `now`. A byte the controller cannot take now is not out
- * and counts no try: the tick writes it again, and the first refusal's
+ * and counts no try: the timer writes it again, and the first refusal's
  * tick is kept in `*at`, for the caller to fail the byte after
  * WRITE_WAIT_TICKS.
  */
@@ -270,6 +278,13 @@ static void reconnect_if_due(uint32_t now)
     }
 }
 
+/** Have the timer look at the LEDs, which changed: `leds` of the keyboard.
+ * Any context. */
+static void kbd_leds_changed(void)
+{
+    bkl_timer_in(&kbd_timer, 1);
+}
+
 /**
  * Bind atkbd to serio0: a new event device for the keyboard, with a new
  * keymap, as Linux's atkbd_connect registers one. Returns 0, or -1 when no
@@ -281,6 +296,7 @@ static void reconnect_if_due(uint32_t now)
 static int kbd_bind(void)
 {
     k_memset(&ps2_keyboard, 0, sizeof(ps2_keyboard));
+    ps2_keyboard.leds = kbd_leds_changed;
     input_keyboard_attach(&ps2_keyboard, "AT Translated Set 2 keyboard", "isa0060/serio0/input0",
                           EVDEV_BUS_I8042, 0x0001, 0x0001);
     if (!ps2_keyboard.dev) {
@@ -422,7 +438,7 @@ static void probe_reply(uint8_t code, uint32_t now)
     }
 }
 
-/** Move the probe on from the tick: write a byte the controller could not
+/** Move the probe on from the timer: write a byte the controller could not
  * take, write it again when its answer has not come in 100 ms, and fail a
  * byte after three writes, a byte the controller has refused for 500 ms,
  * or ID bytes that have not come in 500 ms. */
@@ -463,7 +479,57 @@ static int kbd_bat(uint8_t code)
     return bat;
 }
 
-void ps2kbd_tick(void)
+/**
+ * Start the timer for the next step the state asks for, after anything that
+ * may have changed it: at the next tick for a byte the controller refused, 100
+ * ms after a byte written, 500 ms after GETID's ACK, and 50 ms after the last
+ * LED command for the next. With nothing to wait for it starts nothing, and a
+ * timer left from before finds nothing due. Under the big lock.
+ */
+static void kbd_next(void)
+{
+    uint32_t passed, since = 0, wait = 0;
+
+    if (!leds.ready) {
+        return;
+    }
+    if (kbd.job != JOB_NONE) {
+        if (kbd.out) {
+            since = kbd.at;
+            wait = kbd.step == PROBE_ID ? PROBE_ID_TICKS : LEDS_WAIT_TICKS;
+        }
+    } else if (kbd.unbound) {
+        return;
+    } else if (leds.stage != LEDS_IDLE) {
+        if (leds.out) {
+            since = leds.at;
+            wait = LEDS_WAIT_TICKS;
+        }
+    } else if ((int)input_leds() != leds.shown) {
+        since = leds.at;
+        wait = LEDS_GAP_TICKS;
+    } else {
+        return;
+    }
+    passed = (uint32_t)kernel_ticks - since;
+    bkl_timer_in(&kbd_timer, passed < wait ? wait - passed : 1u);
+}
+
+/**
+ * Move the LED command one step: start one, 50 ms after the last ended, when
+ * `input_leds` differs from what the keyboard shows; write a byte the
+ * controller could not take before; and write a byte again when its answer has
+ * not come in 100 ms. A byte written three times without an ACK, or one the
+ * controller has refused for 500 ms, ends the command, and the next starts only
+ * when the LEDs wanted change. The keyboard's answers are taken from its
+ * interrupt (`input_ps2_reply`), which writes the LED byte after the command's
+ * ACK. Writes only when the controller's input buffer is empty, so it never
+ * waits, and a byte refused counts no write. While a reconnect or a probe of
+ * serio0 runs, it moves that on in place of the LED command; a reconnect a BAT
+ * left due starts when the LED command under way ends, and none starts
+ * meanwhile; with no driver bound it does nothing. Nothing before `kbd_init`.
+ */
+static void kbd_step(void)
 {
     uint32_t now = (uint32_t)kernel_ticks;
 
@@ -503,6 +569,13 @@ void ps2kbd_tick(void)
     }
     leds.out = 0;
     leds_write(now);
+}
+
+/** The function of `kbd_timer`. */
+static void kbd_run(void)
+{
+    kbd_step();
+    kbd_next();
 }
 
 /**
@@ -563,6 +636,7 @@ static void kbd_irq(isr_params_t *params)
     } else {
         input_set1_event(&ps2_keyboard, scancode);
     }
+    kbd_next();
     paging_leave_kernel(saved);
 }
 
@@ -585,6 +659,7 @@ void kbd_init(void)
     pic_unmask_irq(1);
     leds.shown = -1;
     leds.ready = 1;
+    kbd_next();
 }
 
 void kbd_stop(void)
@@ -606,27 +681,4 @@ void kbd_stop(void)
     kbd.due = 0;
     leds.ready = 0;
     kirq_restore(flags);
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t ps2kbd_idle_ticks(void)
-{
-    uint32_t wait = TICK_HZ, now = (uint32_t)kernel_ticks;
-
-    if (!leds.ready) {
-        return wait;
-    }
-    if (kbd.job != JOB_NONE) {
-        IDLE_TIMER_MIN(wait,
-                       kbd.out ? kbd.at + (kbd.step == PROBE_ID ? PROBE_ID_TICKS : LEDS_WAIT_TICKS)
-                               : now,
-                       now);
-    } else if (kbd.unbound) {
-        return wait;
-    } else if (leds.stage != LEDS_IDLE) {
-        IDLE_TIMER_MIN(wait, leds.out ? leds.at + LEDS_WAIT_TICKS : now, now);
-    } else if ((int)input_leds() != leds.shown) {
-        IDLE_TIMER_MIN(wait, leds.at + LEDS_GAP_TICKS, now);
-    }
-    return wait;
 }

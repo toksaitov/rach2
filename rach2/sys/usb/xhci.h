@@ -5,21 +5,20 @@
  * xHCI is the only USB controller interface this kernel drives, and one xHCI
  * controller handles every device speed. `Readme.md` in this directory gives
  * the design. The callers are `usb.c`, which brings the controllers up and
- * runs the pump, the core and the class drivers, and the host tests, which
+ * runs the passes, the core and the class drivers, and the host tests, which
  * drive the code through a model of the controller (`xhci_set_io`).
  *
  * Bring-up runs once at boot, with interrupts on, and it and the stop at
  * shutdown are the only parts of the driver that wait. Every other call
  * returns at once: work is queued, and a later call finds it finished.
  *
- * After bring-up every call about a controller takes its lock, with
- * interrupts off, for the call's length, and takes no other lock but the
- * heap's, the PCI configuration space's and the log's. The drain
- * (`xhci_drain`) and the interrupt's acknowledgement (`xhci_interrupt_note`)
- * run without the big lock, from the interrupt and from the USB thread; the
- * core and the class drivers make the other calls under the big lock, which
- * keeps their own state, so a caller must not hold the controller's lock
- * where it takes the big lock. The calls that only read what bring-up set,
+ * After bring-up every call about a controller takes its lock, with interrupts
+ * off, for the call's length, and takes no other lock but the heap's, the PCI
+ * configuration space's and the log's. None needs the big lock. The interrupt
+ * acknowledges (`xhci_interrupt_note`), the timer looks (`xhci_look`), and a
+ * pass over the stack (`usb_pass`, usb.c) makes the other calls, but for a
+ * class driver's submits from process context, which the core's `class_lock`
+ * puts in order with the passes. The calls that only read what bring-up set,
  * `xhci_ports`, `xhci_capabilities`, `xhci_error`, `xhci_line_irq` and the
  * table's, take no lock.
  */
@@ -343,28 +342,21 @@ int xhci_events(struct xhci_ctrl *hc);
  * (`xhci_interrupt_note`) waited for this drain and 0 otherwise. The first
  * drain after an acknowledgement writes the dequeue pointer back with the
  * busy bit whether or not it takes an event, since the controller raises no
- * further interrupt until that bit is written; it may be the USB thread's,
- * for which the acknowledgement was made, or the timer's
- * (`xhci_drain_timer`), once the thread is late. Without the big lock or
- * with it.
+ * further interrupt until that bit is written. Without the big lock or with
+ * it.
  */
 int xhci_drain(struct xhci_ctrl *hc, int *noted);
 
 /**
- * The timer's drain: drain the event ring as `xhci_drain` does, unless an
- * interrupt's acknowledgement (`xhci_interrupt_note`) waits for a drain and
- * was made less than `grace_us` before `now_us`, on the clock the note was
- * given; that drain is left to the thread the interrupt woke for it, and 0
- * is returned with `*noted` 0.
- *
- * While the USB thread runs, the grace keeps the timer from taking the
- * events an interrupt announced, so that a keystroke is delivered by the
- * pass its interrupt asked for; past it the timer takes them, since the
- * thread does not run while the scheduler is off, as under the kernel's
- * debug shell, or while a suspend to idle holds it. A grace of 0 drains
- * whatever waits. Without the big lock or with it.
+ * Look, `milliseconds` after the last advance of the controller's clock, for
+ * what a lost interrupt left: advance the clock (`xhci_advance`), read the
+ * root ports when the quarter second between two readings has passed, and
+ * the event ring's next block in memory. Returns 1 when an event waits, a
+ * port has changed or a connection is settling, which is a drain's and a
+ * step's to act on, and 0 otherwise or on a controller that is not running.
+ * Without the big lock or with it, and from an interrupt.
  */
-int xhci_drain_timer(struct xhci_ctrl *hc, uint32_t now_us, uint32_t grace_us, int *noted);
+int xhci_look(struct xhci_ctrl *hc, uint32_t milliseconds);
 
 /**
  * Have the controller send its interrupts as messages on `vector`.
@@ -394,7 +386,7 @@ int xhci_line_irq(struct xhci_ctrl *hc);
 int xhci_interrupts_enable_line(struct xhci_ctrl *hc);
 
 /** Stop the interrupts, by message or line; the controller keeps running and
- * the timer pumps it. Does nothing when neither is on. */
+ * is polled. Does nothing when neither is on. */
 void xhci_interrupts_disable(struct xhci_ctrl *hc);
 
 /**
@@ -453,20 +445,18 @@ int xhci_interrupt_take(struct xhci_ctrl *hc);
  * `xhci_drain`: what the interrupt handler calls, without the big lock,
  * before it wakes the USB thread. The order is `xhci_interrupt_take`'s, so
  * an event the controller writes after the acknowledgement is taken by that
- * drain, and the drain writes the busy bit back whatever it takes. `now_us`
- * is the time of the interrupt, which the first acknowledgement since a
- * drain keeps for `xhci_drain_timer`. Returns 1, or 0 on a controller that
- * is not running, which is not acknowledged.
+ * drain, and the drain writes the busy bit back whatever it takes. Returns
+ * 1, or 0 on a controller that is not running, which is not acknowledged.
  */
-int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us);
+int xhci_interrupt_note(struct xhci_ctrl *hc);
 
 /**
  * Advance the controller's clock by `milliseconds`, and abort a command past
  * its deadline.
  *
  * The clock times the port debounce, the port reset and the command
- * deadline. The timer's pump and the USB thread call this before each pass's
- * drain, with the time since the last call of either.
+ * deadline. Each pass calls this before its drain, with the time since the
+ * last pass or look (`xhci_look`).
  */
 void xhci_advance(struct xhci_ctrl *hc, uint32_t milliseconds);
 

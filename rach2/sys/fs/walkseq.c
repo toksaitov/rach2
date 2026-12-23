@@ -2,53 +2,159 @@
 #include "walkseq.h"
 
 #include "bcache.h"
+#include "dcache.h"
 #include "debugfs.h"
 #include "vfs.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
+#include "../timer.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
 #include "../proc/smp.h"
 #include "../proc/wait_queue.h"
 
-/* The sequence and the count of changes under way, under `seq_lock`; the
- * waiters of `vfs_seq_wait` on `seq_wq`, which a zeroed queue serves. */
+/* The sequence and the count of changes under way, which change under
+ * `seq_lock` and are read without it (`seq_load`), as Linux reads
+ * `mount_lock` and `rename_lock`; the waiters of `vfs_seq_wait` on `seq_wq`,
+ * which a zeroed queue serves. */
 static struct spinlock seq_lock = SPINLOCK_INIT_NAMED("walkseq");
 static uint64_t seq_now;
 static uint32_t seq_active;
 static wait_queue_t seq_wq;
 
+/* The sequences of the places and of the renames, each with the count of its
+ * changes under way, which a change of WALK_PLACES or of WALK_RENAME moves
+ * too, under `seq_lock` as well. */
+struct part_seq {
+    uint64_t now;
+    uint32_t active;
+};
+
+static struct part_seq places;
+static struct part_seq renames;
+
+/** The sequence `at`, read without its lock. An i686 reads its halves
+ * apart, the high one again after the low one, since a store of it may come
+ * between. */
+static uint64_t seq_load(const uint64_t *at)
+{
+#if defined(__x86_64__)
+    return *(volatile const uint64_t *)at;
+#else
+    const volatile uint32_t *half = (const volatile uint32_t *)(const void *)at;
+    uint32_t low, high;
+
+    do {
+        high = half[1];
+        low = half[0];
+    } while (half[1] != high);
+    return (uint64_t)high << 32 | low;
+#endif
+}
+
+/** Move the sequence `at` by one, under `seq_lock`. On i686 the high half is
+ * stored first, so that no reader finds a value the sequence has had. */
+static void seq_step(uint64_t *at)
+{
+#if defined(__x86_64__)
+    *(volatile uint64_t *)at = *at + 1;
+#else
+    volatile uint32_t *half = (volatile uint32_t *)(void *)at;
+    uint64_t next = *at + 1;
+
+    half[1] = (uint32_t)(next >> 32);
+    half[0] = (uint32_t)next;
+#endif
+}
+
+/** The sequence a change of `kind` moves beside the one, or NULL. */
+static struct part_seq *part_of(int kind)
+{
+    return kind == WALK_PLACES ? &places : kind == WALK_RENAME ? &renames : NULL;
+}
+
+/** The sequence `s` into `*now`, before what it guards is read: 1, or 0 with
+ * a change under way. */
+static int part_read(const struct part_seq *s, uint64_t *now)
+{
+    int calm;
+
+    *now = seq_load(&s->now);
+    calm = *(const volatile uint32_t *)&s->active == 0;
+    k_barrier();
+    return calm;
+}
+
+/** Whether no change of `s` has begun since it read `now`. */
+static int part_still(const struct part_seq *s, uint64_t now)
+{
+    k_barrier();
+    return *(const volatile uint32_t *)&s->active == 0 && seq_load(&s->now) == now;
+}
+
+/** Count a change of `kind` that begins, under `seq_lock`. A count goes up
+ * before its sequence moves, and both before anything the change stores,
+ * which x86 keeps in order. */
+static void seq_enter(int kind)
+{
+    struct part_seq *part = part_of(kind);
+
+    *(volatile uint32_t *)&seq_active = seq_active + 1;
+    seq_step(&seq_now);
+    if (part) {
+        *(volatile uint32_t *)&part->active = part->active + 1;
+        seq_step(&part->now);
+    }
+}
+
 /** Begin a change, for a thread or for the walk gate, which holds one for
  * a test (`gate_store`). */
-static void seq_begin(void)
+static void seq_begin(int kind)
 {
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
-    seq_active++;
-    seq_now++;
+    seq_enter(kind);
     spin_unlock_irqrestore(&seq_lock, flags);
 }
 
 /** End a change `seq_begin` began, and wake the waiters, each of which
- * tests whether the changes left under way are its own (`seq_calm`). */
-static void seq_end(void)
+ * tests whether the changes left under way are its own (`seq_calm`). A
+ * sequence moves before its count goes down, so that a reader that finds
+ * none under way finds the move too. */
+static void seq_end(int kind)
 {
+    struct part_seq *part = part_of(kind);
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
-    seq_active--;
-    seq_now++;
+    if (part) {
+        seq_step(&part->now);
+        *(volatile uint32_t *)&part->active = part->active - 1;
+    }
+    seq_step(&seq_now);
+    *(volatile uint32_t *)&seq_active = seq_active - 1;
     spin_unlock_irqrestore(&seq_lock, flags);
     wq_wake(&seq_wq, 0);
 }
 
-void vfs_seq_begin(void)
+/** Count a change the calling thread has begun as its own. */
+static void own_begun(void)
 {
-    seq_begin();
     if (current_proc) {
         current_proc->walk_tokens++;
         current_proc->walk_moves++;
     }
+}
+
+void vfs_seq_begin_as(int kind)
+{
+    seq_begin(kind);
+    own_begun();
+}
+
+void vfs_seq_begin(void)
+{
+    vfs_seq_begin_as(WALK_PLACES);
 }
 
 /** Run the write-back a file system put off to the end of the calling
@@ -70,16 +176,22 @@ static void seq_writeback(void)
     }
 }
 
-void vfs_seq_end(void)
+/** May sleep (`seq_writeback`). */
+void vfs_seq_end_as(int kind)
 {
     if (current_proc && current_proc->walk_tokens > 0) {
         current_proc->walk_tokens--;
         current_proc->walk_moves++;
     }
-    seq_end();
+    seq_end(kind);
     if (current_proc && current_proc->fs_writeback && current_proc->walk_tokens == 0) {
         seq_writeback();
     }
+}
+
+void vfs_seq_end(void)
+{
+    vfs_seq_end_as(WALK_PLACES);
 }
 
 int vfs_seq_mine(void)
@@ -103,27 +215,22 @@ static uint64_t own_moves(const process_t *p)
 int vfs_seq_read(uint64_t *seq)
 {
     uint32_t mine = own_tokens(current_proc);
-    uint64_t moves = own_moves(current_proc);
-    uint32_t flags = spin_lock_irqsave(&seq_lock);
-    int calm = seq_active == mine;
+    uint64_t now = seq_load(&seq_now);
+    int calm = *(volatile uint32_t *)&seq_active == mine;
 
-    *seq = seq_now - moves;
-    spin_unlock_irqrestore(&seq_lock, flags);
+    k_barrier();
+    *seq = now - own_moves(current_proc);
     return calm;
 }
 
 int vfs_seq_still(uint64_t seq)
 {
-    uint32_t mine = own_tokens(current_proc);
-    uint64_t moves = own_moves(current_proc);
-    uint32_t flags = spin_lock_irqsave(&seq_lock);
-    int still = seq_active == mine && seq_now - moves == seq;
-
-    spin_unlock_irqrestore(&seq_lock, flags);
-    return still;
+    k_barrier();
+    return *(volatile uint32_t *)&seq_active == own_tokens(current_proc) &&
+           seq_load(&seq_now) - own_moves(current_proc) == seq;
 }
 
-int vfs_seq_begin_if(uint64_t seq)
+int vfs_seq_begin_if(uint64_t seq, int kind)
 {
     uint32_t mine = own_tokens(current_proc);
     uint64_t moves = own_moves(current_proc);
@@ -131,15 +238,70 @@ int vfs_seq_begin_if(uint64_t seq)
     int still = seq_active == mine && seq_now - moves == seq;
 
     if (still) {
-        seq_active++;
-        seq_now++;
+        seq_enter(kind);
     }
     spin_unlock_irqrestore(&seq_lock, flags);
-    if (still && current_proc) {
-        current_proc->walk_tokens++;
-        current_proc->walk_moves++;
+    if (still) {
+        own_begun();
     }
     return still;
+}
+
+void walk_count_begin(struct walk_count *c)
+{
+    *(volatile uint32_t *)&c->active = c->active + 1;
+    *(volatile uint32_t *)&c->moves = c->moves + 1;
+}
+
+void walk_count_end(struct walk_count *c)
+{
+    *(volatile uint32_t *)&c->moves = c->moves + 1;
+    *(volatile uint32_t *)&c->active = c->active - 1;
+}
+
+int walk_count_read(const struct walk_count *c, uint32_t *moves)
+{
+    int calm;
+
+    *moves = *(const volatile uint32_t *)&c->moves;
+    calm = *(const volatile uint32_t *)&c->active == 0;
+    k_barrier();
+    return calm;
+}
+
+int walk_count_still(const struct walk_count *c, uint32_t moves)
+{
+    k_barrier();
+    return *(const volatile uint32_t *)&c->active == 0 &&
+           *(const volatile uint32_t *)&c->moves == moves;
+}
+
+int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
+{
+    int calm;
+
+    s->seq = 0;
+    s->raced = 0;
+    s->n = 0;
+    s->own = own;
+    s->own_moves = 0;
+    if (!part_read(&renames, &s->renames)) {
+        s->renames = ~(uint64_t)0;
+    }
+    calm = part_read(&places, &s->places);
+    calm = (!own || walk_count_read(own, &s->own_moves)) && calm;
+    s->raced = !calm;
+    return calm && own_tokens(current_proc) == 0;
+}
+
+int walk_seen_places_still(const struct walk_seen *s)
+{
+    return part_still(&places, s->places) && (!s->own || walk_count_still(s->own, s->own_moves));
+}
+
+int walk_seen_above_still(const struct walk_seen *s)
+{
+    return walk_seen_places_still(s) && part_still(&renames, s->renames);
 }
 
 /** The wait condition of `vfs_seq_wait`: no change is under way but those
@@ -171,19 +333,105 @@ void vfs_stamp_set(uint64_t seq, int on)
     }
 }
 
+void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
+{
+    st->seq = seq;
+    st->on = on;
+    st->path = NULL;
+    st->also = NULL;
+}
+
 void vfs_stamp_get(struct vfs_stamp *st)
 {
-    st->seq = current_proc ? current_proc->walk_stamp : 0;
-    st->on = current_proc ? current_proc->walk_stamp_on : 0;
+    vfs_stamp_init(st, current_proc ? current_proc->walk_stamp : 0,
+                   current_proc ? current_proc->walk_stamp_on : 0);
+}
+
+/** A change under way elsewhere is no reason for a 0 here: the stamp then
+ * does not hold (`vfs_stamp_still`), and a call that needs it goes again. */
+int walk_seen_still(struct walk_seen *s)
+{
+    (void)vfs_seq_read(&s->seq);
+    return walk_seen_places_still(s) && dcache_seen_still(s);
+}
+
+int walk_seen_raced(struct walk_seen *s)
+{
+    return s->raced || !walk_seen_still(s);
+}
+
+/* The tick, its low half, until which the changes of names take the big lock,
+ * or 0 (`vfs_seq_crowded`). A store lost to another only shortens that. */
+static volatile uint32_t crowd_until;
+
+void vfs_seq_lost(uint32_t times)
+{
+    if (times >= SEQ_TURNS) {
+        crowd_until = ((uint32_t)kernel_ticks + MS_TO_TICKS(SEQ_CROWD_MS)) | 1;
+    }
+}
+
+int vfs_seq_crowded(void)
+{
+    uint32_t until = crowd_until;
+
+    if (until && (int32_t)(until - (uint32_t)kernel_ticks) <= 0) {
+        crowd_until = until = 0;
+    }
+    return until != 0;
+}
+
+/** Note that a stamp of the calling thread no longer holds, for the walk
+ * gate, for its next walk (`vfs_stamp_failed`) and for the changes that made
+ * it lose (`vfs_seq_lost`): 0. */
+static int stamp_moved(void)
+{
+    if (current_proc) {
+        current_proc->walk_moved = 1;
+        vfs_seq_lost(++current_proc->walk_lost);
+    }
+    walk_gate(WALK_GATE_RETRY);
+    return 0;
+}
+
+/** Note that a stamp of the calling thread held, which ends its losses in a
+ * row: 1. */
+static int stamp_held(void)
+{
+    if (current_proc && current_proc->walk_lost) {
+        current_proc->walk_lost = 0;
+    }
+    return 1;
+}
+
+int vfs_stamp_failed(void)
+{
+    int moved = current_proc && current_proc->walk_moved;
+
+    if (moved) {
+        current_proc->walk_moved = 0;
+    }
+    return moved;
+}
+
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    if (st->path) {
+        return walk_seen_still(st->path) && (!st->also || walk_seen_still(st->also));
+    }
+    return !st->on || vfs_seq_still(st->seq);
 }
 
 int vfs_stamp_still(const struct vfs_stamp *st)
 {
-    if (!st->on || vfs_seq_still(st->seq)) {
-        return 1;
+    if (vfs_stamp_holds(st)) {
+        return stamp_held();
     }
-    walk_gate(WALK_GATE_RETRY);
-    return 0;
+    if (st->path) {
+        walk_gate(WALK_GATE_RETRY);
+        return 0;
+    }
+    return stamp_moved();
 }
 
 int vfs_consume_still(void)
@@ -192,17 +440,18 @@ int vfs_consume_still(void)
            vfs_stamp_still(current_proc->walk_consume);
 }
 
-int vfs_stamp_begin(const struct vfs_stamp *st)
+int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind)
 {
     if (!st->on) {
-        vfs_seq_begin();
+        vfs_seq_begin_as(kind);
         return 1;
     }
-    if (vfs_seq_begin_if(st->seq)) {
-        return 1;
-    }
-    walk_gate(WALK_GATE_RETRY);
-    return 0;
+    return vfs_seq_begin_if(st->seq, kind) ? stamp_held() : stamp_moved();
+}
+
+int vfs_stamp_begin(const struct vfs_stamp *st)
+{
+    return vfs_stamp_begin_as(st, WALK_PLACES);
 }
 
 /*
@@ -238,6 +487,13 @@ static int gate_open(void *arg)
 {
     (void)arg;
     return gate_released;
+}
+
+int walk_gate_armed(void)
+{
+    int pid = *(volatile int *)&gate_pid;
+
+    return pid && current_proc && pid == (int)current_proc->pid;
 }
 
 void walk_gate(int event)
@@ -399,23 +655,27 @@ static int gate_token(int open)
         return open ? -EBUSY : -ENOENT;
     }
     if (open) {
-        seq_begin();
+        seq_begin(WALK_PLACES);
     } else {
-        seq_end();
+        seq_end(WALK_PLACES);
     }
     return 0;
 }
 
 /**
- * Move the sequence by 2^32 with no change under way, for a test that a
- * stamp read before compares unequal, as it would not in 32 bits: the
- * sequence only grows, so this takes no value back.
+ * Move the sequence, and those of the places and of the renames, by 2^32
+ * with no change under way, for a test that a stamp or a walk without the
+ * big lock that read one before compares unequal, as it would not in 32
+ * bits: a sequence only grows, so this takes no value back.
  */
 static void gate_advance(void)
 {
+    const uint64_t wide = (uint64_t)0x10000u * 0x10000u;
     uint32_t flags = spin_lock_irqsave(&seq_lock);
 
-    seq_now += (uint64_t)0x10000u * 0x10000u;
+    seq_now += wide;
+    places.now += wide;
+    renames.now += wide;
     spin_unlock_irqrestore(&seq_lock, flags);
 }
 
@@ -540,7 +800,7 @@ static int gate_arm_text(const char *line, uint32_t n)
  * of `gate_names`, or nowhere for "count"; `release` lets it go on; `off`
  * lets it go, stops counting and ends the changes the gate holds; `begin`
  * and `end` begin and end a change the gate holds (`gate_token`);
- * `advance` moves the sequence by 2^32 (`gate_advance`); `fault PID` arms
+ * `advance` moves the sequences by 2^32 (`gate_advance`); `fault PID` arms
  * one fault of a hand-back for the thread PID (`walk_gate_fault`); `ioerr
  * PID` one failed read of the block cache for it (`walk_gate_ioerr`); and
  * `cold` leaves the next walk to read the disk (`gate_cold`). `len`, or

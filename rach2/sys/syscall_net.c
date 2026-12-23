@@ -2748,8 +2748,8 @@ static uint16_t sock_flag_bit(int level, int optname)
  * (`tcp_push`); TCP_CORK, whose end sends what it held, past Nagle's
  * algorithm when TCP_NODELAY is on; TCP_KEEPIDLE and TCP_KEEPINTVL 1 to
  * 32767 seconds, TCP_KEEPCNT 1 to 127, and TCP_USER_TIMEOUT any count of
- * milliseconds not negative, 0 for none, which the connection reads at each
- * tick (tcp.h); TCP_QUICKACK, any value, which acts at once
+ * milliseconds not negative, 0 for none, which the connection's timers read
+ * as they run (tcp.h); TCP_QUICKACK, any value, which acts at once
  * (`tcp_quickack_set`); and TCP_DEFER_ACCEPT, any count of seconds, kept as
  * Linux keeps it (`defer_secs_to_retrans`) and read back, though `accept`
  * does not wait for data. Returns 0, -EINVAL for a value shorter than an
@@ -2809,6 +2809,7 @@ static int32_t tcp_option_set(struct socket *sock, int optname, int optlen, int 
     } else {
         sock->keepcnt = val;
     }
+    tcp_keepalive_changed(sock);
     return 0;
 }
 
@@ -3777,7 +3778,7 @@ static int32_t sol_socket_set(struct socket *sock, int optname, uintptr_t optval
         sock->broadcast = val != 0;
         return 0;
     case SO_KEEPALIVE:
-        sock->keepalive = val != 0;
+        tcp_keepalive_set(sock, val != 0);
         return 0;
     case SO_BSDCOMPAT:
         return 0;

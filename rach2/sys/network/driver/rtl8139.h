@@ -49,6 +49,7 @@
 #define RTL_ISR_TOK   0x0004 /* TX OK             */
 #define RTL_ISR_TER   0x0008 /* TX error          */
 #define RTL_ISR_RXOVW 0x0010 /* RX buffer overflow*/
+#define RTL_ISR_LINK  0x0020 /* RX underrun or link change */
 #define RTL_ISR_FOVW  0x0040 /* RX FIFO overflow  */
 
 /* Chip command bits (RTL_CHIPCMD). */

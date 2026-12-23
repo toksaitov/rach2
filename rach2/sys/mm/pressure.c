@@ -6,6 +6,7 @@
 #include "pressure.h"
 
 #include "../arch/arch.h"
+#include "../bkltimer.h"
 #include "../fs/bcache.h"
 #include "../fs/dcache.h"
 #include "../fs/debugfs.h"
@@ -222,6 +223,15 @@ static volatile uint32_t kswapd_failures;
 /* Whether kswapd is in a turn's reclaim, for the stall rule's sign that
  * memory is short (`stall_note`). */
 static volatile int kswapd_busy;
+
+/* The watch over the free count (`watch_run`), and the free count below which
+ * a frame taken starts it at once (`mem_watch_low`), as a page the kernel heap
+ * takes while it is short does whatever the count: 0 while it looks at every
+ * tick, the low watermark while it looks once a second. Written with an
+ * exchange, read under the frames' lock. */
+static void watch_run(void);
+static struct bkl_timer watch = BKL_TIMER_INIT(watch_run, BKL_TICK_LOAD);
+volatile uint32_t mem_watch_below;
 
 /* The turns kswapd has taken since boot, for /proc/vmstat's pageoutrun;
  * the direct reclaims in a row that made no progress, a row the free count's
@@ -1549,22 +1559,33 @@ static uint64_t reclaim_churn(struct churn_seen *seen)
 #define HEAP_TICKS (TICK_HZ / 10u)
 static uint64_t heap_next;
 
-/** Wake kswapd for the kernel heap when its region is nearly full. The free
- * frames say nothing of it: the region is an eighth of memory, and the
- * buffer cache, whose pages come from it, may hold half of it while a
- * request of the heap is refused. With nothing past what the cache keeps
- * (`bcache_heap_spare`) no wake helps the heap, and kswapd, which reclaims
- * frames up to the high watermark at each, would throw out the last file
- * pages ten times a second with the free count above the low one, where it
- * otherwise sleeps. From the tick. */
-static void heap_note(void)
+/** Whether the kernel heap's region is nearly full while the buffer cache,
+ * whose pages come from it, has some to give. The free frames say nothing of
+ * it: the region is an eighth of memory, and the cache may hold half of it
+ * while a request of the heap is refused. With nothing past what the cache
+ * keeps (`bcache_heap_spare`) no wake of kswapd helps the heap, and kswapd,
+ * which reclaims frames up to the high watermark at each, would throw out the
+ * last file pages ten times a second with the free count above the low one,
+ * where it otherwise sleeps. */
+static int heap_short(void)
+{
+    return kheap_lacks(KHEAP_LOW_SHARE) != 0 && bcache_heap_spare() != 0;
+}
+
+/** Wake kswapd for the kernel heap when it is short. Whether it was, which
+ * has the watch look again after HEAP_TICKS. */
+static int heap_note(void)
 {
     uint64_t now = tick_count();
 
-    if (now >= heap_next && kheap_lacks(KHEAP_LOW_SHARE) != 0 && bcache_heap_spare() != 0) {
+    if (!heap_short()) {
+        return 0;
+    }
+    if (now >= heap_next) {
         heap_next = now + HEAP_TICKS;
         kswapd_wake();
     }
+    return 1;
 }
 
 /**
@@ -1588,7 +1609,7 @@ static void heap_balance(void)
     int taken = !bkl_held();
     const char *previous;
 
-    if (kheap_lacks(KHEAP_LOW_SHARE) == 0 || bcache_heap_spare() == 0) {
+    if (!heap_short()) {
         return;
     }
     previous = bkl_mem_scope(BKL_MEM_RECLAIM, "heap");
@@ -1697,15 +1718,15 @@ static void row_end(void)
 /** End the row of direct reclaims without progress when the free count is
  * back (`short_over`), or has stood at the min watermark or above for
  * OOM_STALL_TICKS, so that a shortage does not inherit an earlier one's
- * failures and their first tick. From the tick. */
+ * failures and their first tick. The watch's. */
 static void short_note(size_t free)
 {
-    static uint32_t ticks;
+    static uint64_t under; /* the last look that found it under min */
+    uint64_t now = tick_count();
 
     if (free < wmark_min) {
-        ticks = 0;
-    } else if (short_over(free) || ++ticks >= OOM_STALL_TICKS) {
-        ticks = 0;
+        under = now;
+    } else if (short_over(free) || now - under >= OOM_STALL_TICKS) {
         row_end();
     }
 }
@@ -1718,7 +1739,7 @@ static void short_note(size_t free)
  * of the last STALL_WINDOW had the working set left without a frame, the
  * last such second being `bare`. `sent` falls back for a moment by the pages
  * the pool is writing to their slots, which the pool counts at their load
- * and the writer at their write. From the tick, under the big lock. */
+ * and the writer at their write. The watch's, under the big lock. */
 static int stall_progress(uint64_t now, uint64_t sent, uint64_t back, uint64_t bare)
 {
     uint64_t sent0 = stall_sent, back0 = stall_sent_back;
@@ -1766,7 +1787,7 @@ static void stall_wake(void)
 
 /** Judge the rule of swap nearly full at the reading of `now`, with swap's
  * counts in `swapped`, as SWAP_FULL_TENTHS says: 1 when it made a victim
- * due, which ends the reading. From the tick, under the big lock. */
+ * due, which ends the reading. The watch's, under the big lock. */
 static int swap_note(uint64_t now, const struct swap_counts *swapped)
 {
     uint64_t used = swapped->total - swapped->free;
@@ -1787,9 +1808,10 @@ static int swap_note(uint64_t now, const struct swap_counts *swapped)
 }
 
 /**
- * Judge the rule of a sustained stall at the tick, as `mem_tick` says. The
+ * Judge the rule of a sustained stall at a look of the watch, as pressure.h
+ * says of `mem_watch_low`. The
  * pressure is read once a second, and the rule's time starts again at a
- * reading that finds the pressure under STALL_FULL_PCT, or no tick that
+ * reading that finds the pressure under STALL_FULL_PCT, or no look that
  * found memory short, or neither sign of the working set thrown out, within
  * the last STALL_WINDOW, or a second of progress (`stall_progress`); it
  * starts only at a reading that finds a sign of its own second, so that a
@@ -1881,7 +1903,7 @@ static void stall_note(size_t free)
 }
 
 /**
- * Rank the spaces once a second from the tick: of those a thread of which
+ * Rank the spaces once a second from the watch: of those a thread of which
  * asked for a frame in the last RANK_RECENT seconds (`rank_count`), the one
  * the rule of a sustained stall would end first ranks first for the next
  * second, the one the whole reserve is kept from (`reserve_floor`). Its
@@ -1929,17 +1951,38 @@ static void rank_note(void)
     rank_second = second + 1u;
 }
 
-void mem_tick(void)
+/** Look at the free count for the rules that a shortage of memory starts,
+ * the function of `watch`, and ask for the next look: at the next tick while
+ * the free count is under the high watermark or a row of direct reclaims
+ * without progress is open, after HEAP_TICKS while the kernel heap is short,
+ * and in a second otherwise. The free count, and the heap's room when it was
+ * found, are read again once the limit of `mem_watch_low` stands, so that a
+ * frame or a page of the heap taken before it is not missed. */
+static void watch_run(void)
 {
-    psi_tick();
-    if (wmark_high != 0) {
-        size_t free = frame_free_count();
+    size_t free = frame_free_count();
+    uint32_t wait;
 
-        rank_note();
-        heap_note();
-        kswapd_note(free);
-        short_note(free);
-        stall_note(free);
+    rank_note();
+    wait = heap_note() ? HEAP_TICKS : TICK_HZ;
+    kswapd_note(free);
+    short_note(free);
+    stall_note(free);
+    if (free < wmark_high || direct_failures != 0) {
+        bkl_timer_in(&watch, 1);
+        return;
+    }
+    bkl_timer_in(&watch, wait);
+    (void)arch_atomic_xchg(&mem_watch_below, (uint32_t)wmark_low);
+    if (frame_free_count() < wmark_low || (wait == TICK_HZ && heap_short())) {
+        mem_watch_low();
+    }
+}
+
+void mem_watch_low(void)
+{
+    if (arch_atomic_xchg(&mem_watch_below, 0u) != 0) {
+        bkl_timer_in(&watch, 1);
     }
 }
 
@@ -2486,6 +2529,7 @@ void mem_start(void)
     if (!kswapd) {
         klog(KLOG_ERR, "memory", "refused: kswapd0: no record");
     }
+    bkl_timer_in(&watch, 1);
     klog(KLOG_INFO, "memory", "watermarks: min %ld low %ld high %ld frames, reserve %ld",
          (long)wmark_min, (long)wmark_low, (long)wmark_high, (long)mem_reserve_frames());
 }

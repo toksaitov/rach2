@@ -20,15 +20,19 @@
  * device that keeps faulting refills a unit's records as fast as they are
  * read, the Lenovo's units having one each, and the pass would not end
  * until the device stops; so a pass that reaches the bound leaves the rest
- * to the next tick (`iommu_tick`), since a record left full keeps PPF set
- * and the unit raises no new fault event for it.
+ * to a timer a tick later (`fault_event`), since a record left full keeps
+ * PPF set and the unit raises no new fault event for it.
  */
 
-#include "../../../idle_timer.h"
+#include "../../arch.h"
 #include "vtd.h"
 
+#include "../../../hrtimer.h"
 #include "../../../iommu.h"
 #include "../../../klog.h"
+#include "../../../proc/smp.h"
+#include "../../../rtc.h"
+#include "../../../timer.h"
 
 /* Linux's dmar_fault rate-limits its lines with one state for every unit,
  * at the defaults DEFAULT_RATELIMIT_BURST lines in each
@@ -179,14 +183,33 @@ static void fault_log(const struct vtd_unit *u, uint64_t lo, uint64_t hi, int wh
     }
 }
 
+/** Read the records a unit's last pass left full, when it reached its bound:
+ * the function of `fault_timer`. */
+static void fault_event(struct hrtimer *timer)
+{
+    uint64_t start = arch_cycles();
+    int i;
+
+    (void)timer;
+    for (i = 0; i < vtd_nunits; i++) {
+        if (vtd_units[i].fault_again) {
+            vtd_fault_unit(&vtd_units[i]);
+        }
+    }
+    (void)bkl_tick_charge(BKL_TICK_PLATFORM, start);
+}
+
+static struct hrtimer fault_timer = HRTIMER_INIT(fault_event);
+
 /**
  * Read and clear the faults `u` has recorded, while records stay full, up
  * to FAULT_PASS_RECORDS of them, and the status bits that say so. A pass
- * that reaches the bound sets `u->fault_again`, and `iommu_tick` reads the
- * rest. A lost fault (PFO) counts as one DMA fault, since the unit does
- * not say how many it lost, and the log says the count is then a floor. A
+ * that reaches the bound sets `u->fault_again`, and `fault_event` reads the
+ * rest a tick later. A lost fault (PFO) counts as one DMA fault, since the
+ * unit does not say how many it lost, and the log says the count is then a
+ * floor. A
  * device that keeps faulting sets PFO on nearly every pass, which then
- * runs on every tick, so every line here, of a record or of a loss, passes
+ * runs once a tick, so every line here, of a record or of a loss, passes
  * `fault_ratelimit`, as Linux rate-limits dmar_fault's line of the status,
  * which shows PFO, and of each record (drivers/iommu/intel/dmar.c:
  * 1964-1971, :1980 in 6.12.115).
@@ -225,6 +248,7 @@ void vtd_fault_unit(struct vtd_unit *u)
             }
             if (read == FAULT_PASS_RECORDS) {
                 u->fault_again = 1;
+                hrtimer_start(&fault_timer, rtc_monotonic_ns() + TICK_NS);
                 break;
             }
             lo = vtd_hw_read64(u->regs, at);
@@ -261,17 +285,6 @@ void vtd_fault_all(void)
 
     for (i = 0; i < vtd_nunits; i++) {
         vtd_fault_unit(&vtd_units[i]);
-    }
-}
-
-void iommu_tick(void)
-{
-    int i;
-
-    for (i = 0; i < vtd_nunits; i++) {
-        if (vtd_units[i].fault_again) {
-            vtd_fault_unit(&vtd_units[i]);
-        }
     }
 }
 
@@ -355,17 +368,4 @@ void vtd_fault_retarget(void)
     if (fault_vector >= 0) {
         fault_aim();
     }
-}
-
-/** Return the next service deadline for the stopped idle tick. */
-uint32_t iommu_idle_ticks(void)
-{
-    int i;
-
-    for (i = 0; i < vtd_nunits; i++) {
-        if (vtd_units[i].fault_again) {
-            return 1;
-        }
-    }
-    return TICK_HZ;
 }

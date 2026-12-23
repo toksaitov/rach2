@@ -1,5 +1,6 @@
 /* The kernel CSPRNG, a ChaCha20 keystream, and its seeding at boot. */
 #include "krandom.h"
+#include "spinlock.h"
 
 /*
  * The 16-word input block is ChaCha20's standard layout: four constant
@@ -12,6 +13,7 @@
  * key, so even a draw before krandom_seed() yields a non-zero
  * (deterministic) stream, not an all-zero block.
  */
+static struct spinlock cc_lock = SPINLOCK_INIT_NAMED("krandom"); /* the state below */
 static uint32_t cc_state[16] = {
     0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,                /* "expand 32-byte k" */
     0x9e3779b9u, 0x243f6a88u, 0xb7e15162u, 0xdeadbeefu,                /* default key */
@@ -76,10 +78,12 @@ static void chacha_block(uint32_t out[16], const uint32_t in[16])
  * Install an eight-word key, reset the counter and nonce, and force a fresh
  * block on the next draw.
  *
- * Internal; krandom_reseed and krandom_seed are the entry points.
+ * Internal; krandom_reseed and krandom_seed are the entry points. Takes
+ * `cc_lock`.
  */
 static void chacha_setup(const uint32_t key[8])
 {
+    uint32_t flags = spin_lock_irqsave(&cc_lock);
     int i;
 
     cc_state[0] = 0x61707865u; /* "expand 32-byte k" */
@@ -94,6 +98,7 @@ static void chacha_setup(const uint32_t key[8])
     cc_state[14] = 0; /* nonce */
     cc_state[15] = 0;
     cc_byte_pos = 64; /* exhausted: regenerate on the next byte */
+    spin_unlock_irqrestore(&cc_lock, flags);
 }
 
 /**
@@ -102,6 +107,7 @@ static void chacha_setup(const uint32_t key[8])
  *
  * Both the u32 and byte draws pull from this one cursor, so the byte stream is
  * contiguous: bytes(1) then bytes(3) yields the same four bytes as bytes(4).
+ * The caller holds `cc_lock`, so no two draws get one byte.
  */
 static uint8_t cc_next_byte(void)
 {
@@ -138,22 +144,34 @@ void krandom_reseed(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 
 uint32_t krandom_u32(void)
 {
+    uint32_t flags = spin_lock_irqsave(&cc_lock);
     uint32_t w = 0;
     int i;
 
     for (i = 0; i < 4; i++) {
         w |= (uint32_t)cc_next_byte() << (i * 8);
     }
+    spin_unlock_irqrestore(&cc_lock, flags);
     return w;
 }
+
+/* The most bytes one hold of the lock draws, five blocks at most: the time a
+ * large draw keeps interrupts off and other processors' draws waiting. */
+#define DRAW_BYTES 256u
 
 void krandom_bytes(void *buf, uint32_t n)
 {
     uint8_t *p = (uint8_t *)buf;
-    uint32_t i;
+    uint32_t i = 0;
 
-    for (i = 0; i < n; i++) {
-        p[i] = cc_next_byte();
+    while (i < n) {
+        uint32_t end = n - i > DRAW_BYTES ? i + DRAW_BYTES : n;
+        uint32_t flags = spin_lock_irqsave(&cc_lock);
+
+        for (; i < end; i++) {
+            p[i] = cc_next_byte();
+        }
+        spin_unlock_irqrestore(&cc_lock, flags);
     }
 }
 

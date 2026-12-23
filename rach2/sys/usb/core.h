@@ -7,7 +7,8 @@
  * configuration this kernel has a driver for. What it does not know is how any
  * of that reaches the wire, which is the host controller's business.
  *
- * The calls run in the USB pump (`usb.c`), with interrupts off, unless their
+ * The calls run in a pass over the stack (`usb_pass`, usb.c), which the USB
+ * thread makes with interrupts on and without the big lock, unless their
  * comments say otherwise.
  */
 #ifndef _USB_CORE_H_
@@ -135,12 +136,10 @@ int usb_parse_config(const uint8_t *buffer, int length, struct usb_interface_inf
  * driver and the devices they name; takes down each device whose port has
  * gone empty; gives an entry to the device on each connected root or hub
  * port that has none and was not refused; moves every device one step; and
- * then steps the stick driver, the hub driver and the disk layer
- * (`usbdisk_step`). Called from the pump only.
+ * then steps the stick driver and the hub driver. Called from a pass only.
  *
  * `elapsed_ms` is how much time has passed since the last call, which is what
- * the deadlines here are counted against. The timer's pump and the USB
- * thread both call this, each with the time since the other's last call.
+ * the deadlines here are counted against.
  */
 void usb_core_step(uint32_t elapsed_ms);
 
@@ -203,13 +202,13 @@ void usb_core_hub_failed(int index, const char *why);
 /**
  * The location of the device at entry `index` in `out`. Returns 0, or -1 for
  * an index whose entry is free, which is how the hub driver learns that a
- * hub's entry has closed.
+ * hub's entry has closed. In a pass.
  */
 int usb_core_location(int index, struct usb_location *out);
 
 /**
  * Start again from nothing: no devices, no ports being enumerated, every
- * record's frame given back. Called at bring-up, before the pump runs.
+ * record's frame given back. Called at bring-up, before the first pass.
  */
 void usb_core_reset(void);
 
@@ -264,19 +263,17 @@ int usb_core_count(void);
  * that `/proc/usb` reports. A change a hub has not yet reported is not
  * counted.
  *
- * Called in process context, by `usb_init` at boot while the timer runs the
- * pump and by `/proc/usb`; the records are read with interrupts off, so a
- * pass of the pump that moves a device from one count to another is seen
- * whole or not at all.
+ * Called where no pass can run: by `usb_init` at boot, between its passes, and
+ * under the passes' mutex for `/proc/usb` (`usb_busy`).
  */
 int usb_core_busy(void);
 
 /**
- * Whether a device has work that waits for the pump's next step and that no
+ * Whether a device has work that waits for the next pass and that no
  * interrupt will announce: one being enumerated, recovered or closed, or
  * waiting for a slot; and on a running one a class driver's request for
  * endpoint zero not yet given to the controller, functions to be attached, a
- * change of setting, or an endpoint to be quiesced. The big lock is held.
+ * change of setting, or an endpoint to be quiesced. In a pass.
  */
 int usb_core_waiting(void);
 
@@ -295,15 +292,16 @@ int usb_core_waiting(void);
  * (`usb_sysfs_interface`); a device /sys has not shown within a second is
  * attached without it.
  *
- * `attach`, `completion`, `gone` and `detach` run in the pump, with
- * interrupts off, and must not sleep. `match` returns 1 to claim the
- * function and 0 to pass it by; `attach` returns 0, or -errno, after which
- * the driver is called no more for that function. The core routes every
- * completion on an endpoint the function opened to the driver's
+ * `attach`, `completion`, `gone` and `detach` run in a pass of the USB thread,
+ * under the big lock, which the core takes for each call (`usb_call_begin`),
+ * and must not sleep. `match`, which reads the function alone and holds no
+ * lock, returns 1 to claim it and 0 to pass it by; `attach` returns 0, or
+ * -errno, after which the driver is called no more for that function. The core
+ * routes every completion on an endpoint the function opened to the driver's
  * `completion`; a control request of `usb_core_control_wait` ends in its
  * caller instead.
  *
- * Removal runs in this order, in the pump: the core marks the function
+ * Removal runs in this order, in the passes: the core marks the function
  * gone, so every later call on it returns -ENODEV and every sleeper in a
  * `_wait` call wakes with it; calls `gone`, in which the driver stops
  * submitting and wakes its own sleepers; stops each endpoint the function
@@ -318,8 +316,11 @@ int usb_core_waiting(void);
  * what may sleep in the driver's cleanup runs later, in process context,
  * when the driver's last reference goes.
  *
- * The calls from process context take the big lock's caller as every
- * system call is, and run with interrupts off, which keeps the pump out.
+ * The calls from process context may run beside a pass, which they and the
+ * core keep apart by a lock of the core's own: once a call of a function's
+ * has been refused with -ENODEV every later one is, and no transfer is taken
+ * that the removal does not retire. The driver keeps `detach` out while it
+ * enters one with the function's record, by the big lock.
  */
 
 /* The longest data stage of a control request a class driver sends: one
@@ -397,7 +398,7 @@ extern const struct usb_class_driver *const usb_class_drivers[];
  * setup packet, whose `wLength` is `length`, at most `USB_CONTROL_MAX`; an
  * IN request's data is copied to `buffer` and an OUT request's taken from
  * it, so `buffer` may be any kernel memory. The request is an object of its
- * own, holding its buffer and a reference to the function, which the pump
+ * own, holding its buffer and a reference to the function, which the core
  * holds while the controller has it and the caller while it sleeps; it is
  * freed when both have let it go, so a request retired after its caller
  * woke still has its buffer.
@@ -438,7 +439,7 @@ int usb_core_set_interface_wait(struct usb_function *function, int interface, in
 
 /**
  * Queue a bulk or interrupt transfer on endpoint handle `endpoint`, one of
- * the function's current settings', from the pump or from process context.
+ * the function's current settings', from a pass or from process context.
  * Its end comes to the driver's `completion`. Returns 0 when queued, or
  * -ENODEV when the function is gone, -EINVAL for an endpoint that is not
  * the function's or not open, or for a transfer with a setup stage, which
@@ -474,11 +475,11 @@ int usb_core_iso_submit(struct usb_function *function, int endpoint,
  * (`evdev_sysfs.c`), below which its event devices go, and every other
  * interface here.
  *
- * The core calls the first two from the pump, where nothing of /sys can be
- * made; they count a change and wake the worker that publishes, kinputd,
- * which calls `usb_sysfs_sync` with the big lock held. A sync compares each
- * table entry's device (`usb_core_sys_device`) with what it published, and
- * withdraws, publishes and binds what differs.
+ * The core calls the first two from a pass, which must not sleep, as what
+ * makes a part of /sys may; they count a change and wake the worker that
+ * publishes, kinputd, which calls `usb_sysfs_sync` with the big lock held. A
+ * sync compares each table entry's device (`usb_core_sys_device`) with what it
+ * published, and withdraws, publishes and binds what differs.
  */
 
 /** Note that the device at table entry `index` has started running, or
@@ -563,26 +564,27 @@ struct usb_sys_device {
 };
 
 /** The generation of the running device of table entry `index`, which
- * `usb_core_sys_device` gives; 0 for an entry that is not one. */
+ * `usb_core_sys_device` gives; 0 for an entry that is not one. Any
+ * context. */
 uint32_t usb_core_generation(int index);
 
 /** Fill `out` with the device of table entry `index`, every interface of
  * its configuration among them; 0, or -1 when the entry is not a running
- * device. Read with interrupts off, so a device the pump takes away is read
- * whole or not at all. */
+ * device. In process context, outside a pass: the device's mutex is taken, so
+ * a device a pass takes away is read whole or not at all. */
 int usb_core_sys_device(int index, struct usb_sys_device *out);
 
 /** Fill `row` for the device of table entry `index`, with the first
  * interface it drives, a HID device's first that was not given up; 0, or -1
- * when that entry is not a running device.
- * The entry is read with interrupts off, so a device the interrupt side
- * takes away is read whole or not at all. */
+ * when that entry is not a running device. Takes the device's mutex, as
+ * `usb_core_sys_device` does. */
 int usb_core_row(int index, struct usb_sys_row *row);
 
 /** Fill `row` as `usb_core_row` does, with the interface whose
  * bInterfaceNumber is `ifnum` of those the device drives, or with the one
  * `usb_core_row` gives for a negative `ifnum`; 0, or -1 when the entry is
- * not a running device or does not drive that interface. */
+ * not a running device or does not drive that interface. Takes the device's
+ * mutex too. */
 int usb_core_interface(int index, int ifnum, struct usb_sys_row *row);
 
 /**
@@ -595,8 +597,8 @@ int usb_core_interface(int index, int ifnum, struct usb_sys_row *row);
  * since it was entered.
  *
  * Returns the number of bytes written, or zero when `index` names no running
- * device or `size` is less than 8. Called in process context; the entry, and
- * the path buffer the pump's records share, are read with interrupts off.
+ * device or `size` is less than 8. Takes the device's mutex, as
+ * `usb_core_sys_device` does.
  */
 int usb_core_describe(int index, char *out, int size);
 

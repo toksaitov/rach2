@@ -95,12 +95,4 @@ void alps_disconnect(void);
  */
 int alps_poll(uint8_t badbyte, uint8_t *buf);
 
-/**
- * Report the last six-byte packet of a pad that interleaves a stick's PS/2
- * packets with its own, once 20 ms have passed with no byte after it, as
- * Linux's `alps_flush_packet` timer does. Called from the platform's tick,
- * on the processor that takes IRQ 12, with interrupts off.
- */
-void alps_tick(void);
-
 #endif /* _ALPS_H_ */

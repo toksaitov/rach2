@@ -7,10 +7,16 @@
 #include "usb.h"
 
 #include "../klog.h"
-#include "../lib/kirq.h"
+#include "../lib/spinlock.h"
 #include "../timer.h"
 
-/* Whether the record is on; the last pump's handler entry and drain, in
+/* Keeps what follows for a pass, a reader and the scheduler, each on a
+ * processor of its own. The scheduler takes it under its own lock, and
+ * nothing is taken inside it. */
+static struct spinlock stamp_lock = SPINLOCK_INIT_NAMED("usb_stamp");
+
+/* Whether the record is on, which only the bring-up changes; while it is off
+ * nothing else here is written. The last pump's handler entry and drain, in
  * microseconds, whether an interrupt ran it and whether it took events; the
  * console reader about to wait and whether one is; and whether a keystroke
  * waits for its read. */
@@ -45,6 +51,12 @@ void usb_stamp_init(int enabled)
  * counted, up to the counter's limit. */
 void usb_stamp_pump(uint32_t entry, uint32_t event, int msi, int took)
 {
+    uint32_t flags;
+
+    if (!recording) {
+        return;
+    }
+    flags = spin_lock_irqsave(&stamp_lock);
     if (pending && stamp.tracked && !stamp.dispatched && stamp.pumps != 0xffffffffu) {
         stamp.pumps++;
     }
@@ -52,22 +64,35 @@ void usb_stamp_pump(uint32_t entry, uint32_t event, int msi, int took)
     pump_event = event;
     pump_msi = msi;
     pump_took = took;
+    spin_unlock_irqrestore(&stamp_lock, flags);
 }
 
 /** Arming a reader drops any keystroke not yet read. */
 void usb_stamp_wait(uint32_t pid)
 {
+    uint32_t flags = spin_lock_irqsave(&stamp_lock);
+
     reader = pid;
     waiting = 1;
     pending = 0;
+    spin_unlock_irqrestore(&stamp_lock, flags);
 }
 
+/** Every switch of the scheduler's comes here, so one that no keystroke
+ * concerns takes no lock. */
 void usb_stamp_dispatch(uint32_t pid)
 {
+    uint32_t flags;
+
+    if (!recording || !pending || reader != pid) {
+        return;
+    }
+    flags = spin_lock_irqsave(&stamp_lock);
     if (pending && stamp.tracked && reader == pid) {
         stamp.dispatched = 1;
         waiting = 0;
     }
+    spin_unlock_irqrestore(&stamp_lock, flags);
 }
 
 /** The count stops at its limit rather than wrapping. */
@@ -78,7 +103,7 @@ void usb_stamp_work(uint32_t bytes)
     if (!recording) {
         return;
     }
-    flags = kirq_save();
+    flags = spin_lock_irqsave(&stamp_lock);
     if (pending && stamp.tracked && !stamp.dispatched) {
         if (bytes > 0xffffffffu - stamp.work) {
             stamp.work = 0xffffffffu;
@@ -86,7 +111,7 @@ void usb_stamp_work(uint32_t bytes)
             stamp.work += bytes;
         }
     }
-    kirq_restore(flags);
+    spin_unlock_irqrestore(&stamp_lock, flags);
 }
 
 /** A code that follows a keystroke whose reader has been dispatched, such as
@@ -94,21 +119,26 @@ void usb_stamp_work(uint32_t bytes)
  * is until the read. */
 void usb_stamp_wake(void)
 {
-    if (pending && stamp.dispatched) {
+    uint32_t now, flags;
+
+    if (!recording) {
         return;
     }
-    if (!pump_took) {
-        pending = 0;
-        return;
+    now = timer_now_us();
+    flags = spin_lock_irqsave(&stamp_lock);
+    if (!pending || !stamp.dispatched) {
+        pending = pump_took;
+        if (pump_took) {
+            stamp.entry = pump_entry;
+            stamp.event = pump_event;
+            stamp.wake = now;
+            stamp.msi = pump_msi;
+            stamp.tracked = waiting;
+            stamp.dispatched = 0;
+            stamp.pumps = stamp.work = 0;
+        }
     }
-    stamp.entry = pump_entry;
-    stamp.event = pump_event;
-    stamp.wake = timer_now_us();
-    stamp.msi = pump_msi;
-    stamp.tracked = waiting;
-    stamp.dispatched = 0;
-    stamp.pumps = stamp.work = 0;
-    pending = 1;
+    spin_unlock_irqrestore(&stamp_lock, flags);
 }
 
 /**
@@ -121,21 +151,25 @@ void usb_stamp_wake(void)
  */
 void usb_stamp_read(void)
 {
-    uint32_t flags;
-    uint32_t read_us;
+    uint32_t read_us, flags;
     struct usb_stamp result;
+    int had;
 
-    flags = kirq_save();
-    if (!pending || !recording) {
-        pending = 0;
-        kirq_restore(flags);
+    if (!recording) {
         return;
     }
-    pending = 0;
-    waiting = 0;
     read_us = timer_now_us();
+    flags = spin_lock_irqsave(&stamp_lock);
+    had = pending;
     result = stamp;
-    kirq_restore(flags);
+    pending = 0;
+    if (had) {
+        waiting = 0;
+    }
+    spin_unlock_irqrestore(&stamp_lock, flags);
+    if (!had) {
+        return;
+    }
     klog(KLOG_INFO, "usb",
          "latency: msi %d, entry %d, wake %d, read %d, us from the drain; "
          "tracked %d, dispatch %d, pumps %d, work %d",

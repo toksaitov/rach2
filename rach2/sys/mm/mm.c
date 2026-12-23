@@ -14,6 +14,7 @@
 #include "../lib/kstring.h"
 #include "../panic.h"
 #include "../proc/process.h"
+#include "../proc/sched.h"
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
 
@@ -359,16 +360,20 @@ int mm_get_live(struct mm *mm)
     return 1;
 }
 
-/** A victim's space stays on the list that the choice of a victim waits for
+/* The spaces whose last count `mm_put_async` dropped, linked by `put_next`,
+ * and what kmmput, which ends them, waits on. Under the big lock. */
+static struct mm *put_list;
+static wait_queue_t put_wq;
+
+/** End the space `mm`, whose last user has gone (`mm_put`).
+ *
+ * A victim's space stays on the list that the choice of a victim waits for
  * until its pages are back (`mem_oom_freed`), since the walk gives way and
  * the thread that makes it may be any user's, of any memory group. */
-void mm_put(struct mm *mm)
+static void mm_end(struct mm *mm)
 {
     struct page_dir *dir;
 
-    if (!mm || --mm->users != 0) {
-        return;
-    }
     mmn_release(mm);
     arch_mm_release(mm);
     dir = mm->dir;
@@ -393,6 +398,66 @@ void mm_put(struct mm *mm)
     mm_exe_close(mm);
     mm_reap();
     mm_unhold(mm);
+}
+
+void mm_put(struct mm *mm)
+{
+    if (mm && --mm->users == 0) {
+        mm_end(mm);
+    }
+}
+
+void mm_put_async(struct mm *mm)
+{
+    if (!mm || --mm->users != 0) {
+        return;
+    }
+    mm->put_next = put_list;
+    put_list = mm;
+    wq_wake_all(&put_wq);
+}
+
+/** Whether kmmput has a space to end. */
+static int put_due(void *arg)
+{
+    (void)arg;
+    return put_list != NULL;
+}
+
+/** End the spaces left to kmmput so far, under the big lock, which the thread
+ * began with. It is marked inside a call meanwhile, so that a disk sleeps it
+ * for an answer. */
+static void put_pass(void)
+{
+    struct mm *mm = put_list, *next;
+
+    put_list = NULL;
+    current_proc->in_syscall = 1;
+    sched_mb();
+    for (; mm; mm = next) {
+        next = mm->put_next;
+        mm_end(mm);
+    }
+    current_proc->in_syscall = 0;
+    sched_mb();
+}
+
+/** kmmput: a pass whenever there is a space to end. */
+static void put_main(void)
+{
+    arch_irq_enable();
+    for (;;) {
+        (void)wq_wait_event_idle(&put_wq, put_due, NULL);
+        put_pass();
+    }
+}
+
+void mm_start(void)
+{
+    wait_queue_init_named(&put_wq, "kmmput_wq");
+    if (!kthread_create("kmmput", put_main)) {
+        k_panic("mm: no thread for kmmput");
+    }
 }
 
 void mm_hold(struct mm *mm)

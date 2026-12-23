@@ -36,8 +36,10 @@
 #include "../arch/arch.h"
 #include "../fs/devfs.h"
 #include "../fs/file.h"
+#include "../hrtimer.h"
 #include "../klog.h"
 #include "../pci.h"
+#include "../proc/smp.h"
 #include "../rtc.h"
 #include "../timer.h"
 #include "../udelay.h"
@@ -133,7 +135,7 @@
  * program's stream may have, which the refill routes to the DMA's, as
  * Linux's OSS layer takes up to 128 (snd_pcm_oss_set_channels); and of each
  * PCM's DMA buffer the periods at most and their bytes, the audio it holds,
- * ten ticks' worth, so that the tick, which refills it, has time to come
+ * ten ticks' worth, so that the timer, which refills it, has time to come
  * round, and its bytes at most: HH_BUFFER_MS of eight channels of 32 bits
  * at 192 kHz, 240 KiB, and less than a period more (hh_ring). A period is a
  * multiple of 128 bytes, the alignment of a descriptor's buffer. A PCM's
@@ -215,17 +217,24 @@ struct hh_pin {
     struct hh_eld_info info;
 };
 
+/* The microseconds between two runs of the timer at the least. */
+#define HH_POLL_US 1000u
+
+static void hh_timer_run(struct hrtimer *timer);
+
 /*
  * The driver's state. `mutex` orders the verbs, the stream's operations
  * and the component's calls, as Linux's pcm_lock; it comes after the audio
  * component's lock and before the display's audio mutex. `slock` guards
- * what the tick's refill reads, from `running` on.
+ * what the timer's refill reads, from `running` on, and the timer
+ * `hh_timer`, which a start of a PCM starts and which goes on while one runs.
  */
 static pci_device_t hh_pci;
 static int hh_found;
 static uintptr_t hh_base;
 static struct mutex hh_mutex;
 static struct spinlock hh_slock = SPINLOCK_INIT_NAMED("hdmi_audio");
+static struct hrtimer hh_timer = HRTIMER_INIT(hh_timer_run);
 static const struct acomp_ops *hh_ops;
 static void *hh_dev;
 static int hh_present;
@@ -272,7 +281,7 @@ static volatile uint64_t hh_rirb[256] __attribute__((aligned(128)));
  * refill reaches next; the stream's frames taken to fill each period,
  * those taken since the start, and those of the periods played; the
  * position last given, which never goes back, and the one the last
- * `period` call marked; and the tick and the DMA's place in bytes at the
+ * `period` call marked; and the tick count and the DMA's place in bytes at the
  * last refill.
  */
 struct hh_pcm {
@@ -508,7 +517,7 @@ static uint32_t hh_param(uint8_t nid, uint32_t p)
  * (hda_intel.c:2014-2020): the traffic class cleared, snooping on, the
  * BCLK divided from the CD clock, the controller out of reset with its
  * codecs, the CORB and RIRB of 256 entries running, and interrupts off,
- * since the tick serves the stream. 0, or -EIO when the controller does not
+ * since the timer serves the stream. 0, or -EIO when the controller does not
  * leave reset, -ENODEV when no codec answers.
  */
 static int hh_chip_init(void)
@@ -1506,7 +1515,7 @@ static int hh_nearest_rate(const struct hh_pcm *m, uint32_t rate)
  * or of 384 for the 12- and 24-byte frames of six channels, which hold
  * whole frames, from the least that fits HH_BUFFER_MS in HH_RING_MAX
  * periods up to HH_PERIOD_MAX; and as many as HH_BUFFER_MS needs, two at
- * least. The periods after the one playing, which the tick has refilled,
+ * least. The periods after the one playing, which the timer has refilled,
  * then hold at least half of HH_BUFFER_MS, five ticks, whatever the stream.
  * The descriptor list holds an entry for each period and one more for each
  * frame boundary inside a period, at most HH_DMA_PAGES - 1: within
@@ -1807,13 +1816,14 @@ static int hh_stream_start(audio_stream_t *s)
     m->last_lpib = 0;
     m->running = 1;
     hh_write(hh_sd(m, HDA_SD_CTL), ((uint32_t)m->tag << 20) | HDA_SD_CTL_RUN, 32);
+    hrtimer_start(&hh_timer, rtc_monotonic_ns() + (int64_t)HH_POLL_US * 1000);
     spin_unlock_irqrestore(&hh_slock, flags);
     mutex_unlock(&hh_mutex);
     return 0;
 }
 
 /** Stop PCM `m`'s DMA and its converter's stream, under hh_mutex: after
- * the spinlock is let go, the tick makes no more calls into the stream. */
+ * the spinlock is let go, the timer makes no more calls into the stream. */
 static void hh_halt(struct hh_pcm *m)
 {
     uint32_t flags = spin_lock_irqsave(&hh_slock);
@@ -1956,7 +1966,7 @@ static uint32_t hh_stream_delay(audio_stream_t *s)
     return (int32_t)(taken - pos) > 0 ? taken - pos : 0;
 }
 
-/** Serve PCM `m` from the tick: refill the periods played and tell the
+/** Serve PCM `m` from the timer: refill the periods played and tell the
  * stream of each of its periods done. Under hh_slock. */
 static void hh_serve(struct hh_pcm *m)
 {
@@ -1982,39 +1992,48 @@ static void hh_serve(struct hh_pcm *m)
     }
 }
 
-/** Whether a PCM's DMA runs. */
-static int hh_any_running(void)
+/** The microseconds `frames` frames play for at `rate`; `frames` is at most a
+ * ring's, so no product here passes 32 bits. */
+static uint32_t hh_frames_us(uint32_t frames, uint32_t rate)
 {
-    int k;
-
-    for (k = 0; k < hh_npcms; k++) {
-        if (hh_pcms[k].running) {
-            return 1;
-        }
-    }
-    return 0;
+    return frames * 10000u / (rate / 100u);
 }
 
-void hdmi_audio_tick(void)
+/** The microseconds until PCM `m`, just served, has a period to refill or to
+ * tell its stream of, and HH_POLL_US at the least. Under hh_slock. */
+static uint32_t hh_wait_us(const struct hh_pcm *m)
 {
-    uint32_t flags;
+    const audio_stream_t *s = m->stream;
+    uint32_t fill = hh_frames_us((m->pb - m->last_lpib % m->pb) / m->frame, m->rate);
+    uint32_t tell = hh_frames_us(s->period_bytes / m->sframe - (m->pos - m->mark), s->rate);
+    uint32_t wait = fill < tell ? fill : tell;
+
+    return wait > HH_POLL_US ? wait : HH_POLL_US;
+}
+
+/** The timer's function: serve the PCMs that run, and start the timer for
+ * the first that has something to do, or not when none runs. */
+static void hh_timer_run(struct hrtimer *timer)
+{
+    uint64_t start = arch_cycles();
+    uint32_t first = 0, wait, flags;
     int k;
 
-    if (!hh_any_running()) {
-        return;
-    }
     flags = spin_lock_irqsave(&hh_slock);
     for (k = 0; k < hh_npcms; k++) {
         if (hh_pcms[k].running && hh_pcms[k].stream) {
             hh_serve(&hh_pcms[k]);
+            wait = hh_wait_us(&hh_pcms[k]);
+            if (first == 0 || wait < first) {
+                first = wait;
+            }
         }
     }
+    if (first != 0) {
+        hrtimer_start(timer, rtc_monotonic_ns() + (int64_t)first * 1000);
+    }
     spin_unlock_irqrestore(&hh_slock, flags);
-}
-
-uint32_t hdmi_audio_idle_ticks(void)
-{
-    return hh_any_running() ? 1u : TICK_HZ;
+    (void)bkl_tick_charge(BKL_TICK_HDA, start);
 }
 
 /** Take PCM 0's stream, /dev/dsp1's. */

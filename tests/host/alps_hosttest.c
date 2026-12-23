@@ -8,6 +8,7 @@
  * host-deps: rach2/sys/evdev.c rach2/sys/mouse.c rach2/sys/arch/x86/smbios.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  *
  * The driver's files are included whole, so that their static state is
  * reachable; the Synaptics probe, which runs first and which
@@ -45,6 +46,7 @@
 #include "arch/x86/i8042.c"
 #include "arch/x86/ps2mouse.c"
 #include "arch/x86/alps.c"
+#include "compat/bkltimer_host.h"
 
 #include "fs/fd.h"
 #include "lib/kerrno.h"
@@ -72,6 +74,12 @@ static int fails;
 
 /* The ticks of the kernel's clock, which a row moves on. */
 volatile uint64_t kernel_ticks;
+
+/** The tick the rows set, for the flush's timer. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
 
 /* The model 8042's output buffer, a queue of bytes the device sent. */
 #define MODEL_BYTES 64
@@ -2063,11 +2071,21 @@ static void interleaved_rows(void)
     send(buttons, 6);
     CHECK("a packet that may hold a cut one waits", reads_nothing(&n_pad));
     kernel_ticks += MS_TO_TICKS(10);
-    alps_tick();
-    CHECK("for 20 ms", reads_nothing(&n_pad));
+    CHECK("for 20 ms", bkl_timers_pass() == 0 && reads_nothing(&n_pad));
     kernel_ticks += MS_TO_TICKS(10);
-    alps_tick();
-    CHECK("then it is read", reads(&n_pad, buttons_ev, NEV(buttons_ev)) && pktcnt == 0);
+    CHECK("then the timer reads it",
+          bkl_timers_pass() == 1 && reads(&n_pad, buttons_ev, NEV(buttons_ev)) && pktcnt == 0);
+    CHECK("and stops", bkl_timer_left(&flush_timer) < 0);
+    send(touch, 6);
+    take(&n_pad);
+    send(buttons, 6);
+    kernel_ticks += MS_TO_TICKS(10);
+    send(buttons, 6);
+    CHECK("the next packet reads the one that waits", take(&n_pad) > 0 && pktcnt == 6);
+    kernel_ticks += MS_TO_TICKS(10);
+    CHECK("and waits 20 ms of its own", bkl_timers_pass() == 1 && pktcnt == 6);
+    kernel_ticks += MS_TO_TICKS(10);
+    CHECK("which the timer waits for", bkl_timers_pass() == 1 && pktcnt == 0);
 }
 
 /** A version 3 DualPoint: one finger, two by their bitmaps, the stick, a

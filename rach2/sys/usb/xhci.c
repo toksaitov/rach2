@@ -10,9 +10,8 @@
  * above it, which touch no register.
  *
  * Bring-up is the only part that waits, and it runs once at boot. Everything
- * after it is queued and polled, because the events are drained from the
- * timer tick and the controller's interrupt, where a wait would stop the
- * clock.
+ * after it is queued and polled, since the one thread that drains the events
+ * steps every device, and a wait for one would stop the others.
  */
 
 #include "xhci.h"
@@ -309,20 +308,16 @@ struct xhci_ctrl {
      * xhci.h after bring-up, around everything the event ring's drain
      * reads or writes: the rings, the command, the slots, their transfer
      * records and endpoint states, the ports' state and the completions.
-     * The interrupt and its deferred drain run without the big lock beside
-     * the core's calls under it, so this, and not the big lock, keeps them
-     * apart, as Linux's `xhci->lock` does. Nothing is called with it held
-     * that takes the big lock or a lock of the core's. */
+     * The interrupt, the timer's look, the USB thread's passes and a class
+     * driver's submit meet on it from different processors, and it keeps
+     * them apart, as Linux's `xhci->lock` does. Nothing is called with it
+     * held that takes the big lock or a lock of the core's. */
     struct spinlock lock;
     /* An interrupt was acknowledged and no drain has run since
      * (`xhci_interrupt_note`): the next drain writes the dequeue pointer
      * back with the busy bit whatever it takes, as the interrupt's own
      * drain does. */
     int drain_wanted;
-    /* When the oldest acknowledgement a drain waits for was made, in
-     * microseconds of the caller's clock (`xhci_interrupt_note`), which
-     * `xhci_drain_timer` compares with its grace. */
-    uint32_t noted_us;
 
     /* Where the legacy-support capability is, and what it held before this
      * kernel touched it. Taking a controller from the firmware and then
@@ -2104,7 +2099,8 @@ static int interrupts_on(struct xhci_ctrl *hc)
  * asserted, and 5.4.2 has it cleared before any pending bit; it is written
  * alone, since the other bits of that register are cleared by a one too and
  * a zero leaves them. A controller on messages has its status register left
- * alone. The timer's pump does not call this: it has nothing to acknowledge.
+ * alone. A look of the timer's does not call this: it has nothing to
+ * acknowledge.
  */
 static void interrupt_ack(struct xhci_ctrl *hc)
 {
@@ -2126,8 +2122,8 @@ static int events_drain(struct xhci_ctrl *hc, int from_interrupt);
  * With the acknowledgement first there is no window: whatever the controller
  * writes after it is either taken by this drain or raises an interrupt of its
  * own. The other way round, an event written between the drain and the
- * acknowledgement would wait for the timer's pump with no interrupt coming
- * for it.
+ * acknowledgement would wait for the timer's next look with no interrupt
+ * coming for it.
  */
 int xhci_interrupt_take(struct xhci_ctrl *hc)
 {
@@ -2147,16 +2143,13 @@ int xhci_interrupt_take(struct xhci_ctrl *hc)
  * come, which writes the busy bit back whatever it takes, so the controller
  * raises its next interrupt only after that drain.
  */
-int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us)
+int xhci_interrupt_note(struct xhci_ctrl *hc)
 {
     uint32_t flags = spin_lock_irqsave(&hc->lock);
     int running = hc->running;
 
     if (running) {
         interrupt_ack(hc);
-        if (!hc->drain_wanted) {
-            hc->noted_us = now_us;
-        }
         hc->drain_wanted = 1;
     }
     spin_unlock_irqrestore(&hc->lock, flags);
@@ -2176,9 +2169,9 @@ int xhci_interrupt_note(struct xhci_ctrl *hc, uint32_t now_us)
  * interrupt's acknowledgement while the interrupter is on: the controller
  * sets that bit when it raises an interrupt and raises no other until the
  * bit is written back as one, so a drain that took nothing, because the
- * timer's pump took the event first, would otherwise leave the controller
- * silent from then on. A timer's drain that took nothing, with no
- * acknowledgement before it, writes nothing: the bit it would clear is set
+ * one before it took the event first, would otherwise leave the controller
+ * silent from then on. A drain that took nothing, with no acknowledgement
+ * before it, writes nothing: the bit it would clear is set
  * only by an interrupt whose events a drain took, which wrote it, or whose
  * acknowledgement is still to come and is followed by a drain that will.
  * Linux writes the pointer in its interrupt handler alone
@@ -2199,25 +2192,23 @@ int xhci_drain(struct xhci_ctrl *hc, int *noted)
     return taken;
 }
 
-/** An acknowledgement stamped after `now_us`, by another processor's
- * reading of the clock, is younger than any grace. */
-int xhci_drain_timer(struct xhci_ctrl *hc, uint32_t now_us, uint32_t grace_us, int *noted)
+/** The ring is not drained and nothing is reported here: a port whose change
+ * the scan reads, and a connection still settling, are the next step's. */
+int xhci_look(struct xhci_ctrl *hc, uint32_t milliseconds)
 {
     uint32_t flags = spin_lock_irqsave(&hc->lock);
-    int from_interrupt = hc->drain_wanted;
-    int taken = 0;
+    int found = 0;
 
-    if (from_interrupt && (int32_t)(now_us - hc->noted_us) < (int32_t)grace_us) {
-        from_interrupt = 0;
-    } else {
-        hc->drain_wanted = 0;
-        taken = events_drain(hc, from_interrupt);
+    if (hc->running) {
+        uint32_t before = hc->activity;
+
+        advance(hc, milliseconds);
+        port_scan(hc);
+        found = hc->activity != before || hc->port_settling ||
+                (trb_at(hc->event_ring, hc->event_index)[3] & TRB_CYCLE) == hc->event_cycle;
     }
     spin_unlock_irqrestore(&hc->lock, flags);
-    if (noted) {
-        *noted = from_interrupt;
-    }
-    return taken;
+    return found;
 }
 
 int xhci_events(struct xhci_ctrl *hc)
@@ -2226,7 +2217,7 @@ int xhci_events(struct xhci_ctrl *hc)
 }
 
 /** The drain of `xhci_events`, after an interrupt's acknowledgement when
- * `from_interrupt`, from a timer otherwise. The caller holds the lock. */
+ * `from_interrupt`. The caller holds the lock. */
 static int events_drain(struct xhci_ctrl *hc, int from_interrupt)
 {
     uint32_t taken = 0;
@@ -4474,12 +4465,10 @@ static uint32_t dropped_events(struct xhci_ctrl *hc, int device)
 /*
  * The calls of xhci.h after bring-up. Each takes the controller's lock with
  * interrupts off around the driver's own function of the same name, so that
- * the core's calls under the big lock and the interrupt's drain without it
- * (`xhci_drain`) never meet inside the rings, the slots or the completion
- * queue. The lock is not held across calls: what a caller learns from one,
- * such as whether a command is busy, holds until its next call only because
- * the core alone issues commands and submits transfers, under the big lock,
- * and the drain only ends them.
+ * no two meet inside the rings, the slots or the completion queue. The lock
+ * is not held across calls: what a caller learns from one, such as whether a
+ * command is busy, holds until its next call only because the passes alone,
+ * one at a time, issue commands and drain the events that end them.
  */
 
 int xhci_port_status(struct xhci_ctrl *hc, int port, struct usb_port_status *out)

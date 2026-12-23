@@ -1379,6 +1379,7 @@ static const struct vfs_ops krffs_volume_ops = {
     kv_truncate,
     kv_fsync,
     kv_readdir,
+    0, /* iterate */
     kv_create,
     kv_unlink,
     kv_mkdir,
@@ -1426,7 +1427,8 @@ static const struct vfs_ops krffs_volume_ops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
-    0, /* lookup_held */
+    0, /* lookup_rcu */
+    0, /* hold_unless_gone */
 };
 
 /**

@@ -2,7 +2,7 @@
  * Run the whole ath9k driver, every part of sys/network/driver/ath9k/,
  * through the path a trial boot on the Lenovo takes, against the chip
  * model made the Lenovo's AR9565: the probe at boot, `ip link set wlan0
- * up`, interrupts by message and the timer tick while frames arrive, a
+ * up`, interrupts by message and the timer's looks while frames arrive, a
  * scan across channels 1 to 13 with a probe request on each, a transmit
  * queue that stops and the reset that recovers it; then the join of task
  * 10's trial, with the station's data path, rate control and key handling
@@ -13,8 +13,8 @@
  * that load with the keys written back, the AP's compressed BlockAckReq
  * releasing a frame held behind a hole, and the AP's restart, after which
  * the station joins again; and last `ip link set wlan0 down`. It runs
- * twice, in two processes: with the card's messages, and polled from the
- * tick as `rach2.ath9k_nomsi` leaves it.
+ * twice, in two processes: with the card's messages, and polled by the
+ * looks as `rach2.ath9k_nomsi` leaves it.
  *
  * host-deps: tests/host/ath9k_model.c rach2/sys/network/driver/ath9k/hw.c
  * host-deps: rach2/sys/network/driver/ath9k/eeprom.c
@@ -44,15 +44,15 @@
  * host-deps: rach2/sys/network/wireless/crypto/tkip.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: rach2/sys/lib/crc32.c
+ * host-deps: rach2/sys/lib/crc32.c tests/host/compat/bkltimer_host.c
  *
  * The machine is modelled where the driver meets it. A message is sent
  * while the chip raises an enabled cause with its interrupts on, as the
  * AR9003's message engine sends one; the handler runs until the chip
  * stops asking, and a cause that asks again at once more than a thousand
  * times is a storm, which is how a card stops a machine. The worker runs
- * what is due on a millisecond clock, the tick serves the card each
- * millisecond, and every wait the driver makes is counted, so that a call
+ * what is due on a millisecond clock, the looks run when their timer says,
+ * and every wait the driver makes is counted, so that a call
  * that busy-waits past its bound fails the row. The model counts accesses
  * outside the window, DMA outside the driver's pages and FIFO overruns;
  * each must stay zero.
@@ -80,6 +80,7 @@
  */
 
 #include "ath9k_model.h"
+#include "compat/bkltimer_host.h"
 #include "irq.h"
 #include "klog.h"
 #include "timer.h"
@@ -1383,7 +1384,7 @@ static int entry_holds(unsigned e, const uint8_t *key, const uint8_t *mac)
            ath9k_model_peek(&model, AR_KEYTABLE_MAC1(e)) == (hi | AR_KEYTABLE_VALID);
 }
 
-/** Let `ms` milliseconds pass: each one a tick, the work due and the
+/** Let `ms` milliseconds pass: each one the timers and the work due and the
  * messages the chip sends, with a beacon every 100 ms on channel 1, 6 and
  * 11 and, while it is on, the AP's on channel 4; the AP's frames go into
  * the receive FIFO, the queued frames are sent after a millisecond, and
@@ -1413,8 +1414,8 @@ static void run_for(unsigned ms)
                         (void)ath9k_model_tx_complete(&model, q, NULL);
                 }
         deliver();
-        ath9k_poll();
-        waited_since(start, "the tick");
+        (void)bkl_timers_pass();
+        waited_since(start, "the look");
         run_work();
         station_run();
     }

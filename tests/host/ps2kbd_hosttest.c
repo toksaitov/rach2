@@ -11,8 +11,9 @@
  * bit 5 clear the byte is the keyboard's: the handler reads it and gives it
  * to the set-1 decoder, unless it answers the LED command.
  *
- * The LED rows set the LEDs wanted, step the tick with `kernel_ticks` set by
- * hand, answer with ACK or RESEND through the handler or not at all, and
+ * The LED rows set the LEDs wanted, set `kernel_ticks` by hand and run the
+ * timer if it is due, answer with ACK or RESEND through the handler or not at
+ * all, and
  * read the bytes written to the data port: 0xED and then the LED byte, one
  * command at a time, 50 ms apart, each byte written again after a RESEND or
  * 100 ms without an answer and given up after three writes, and nothing
@@ -49,6 +50,7 @@
  * the controller after that, the mouse's, unbinds the keyboard.
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
+ * host-deps: tests/host/compat/bkltimer_host.c
  * host-cflags: -DTICK_HZ=1000
  *
  * The rows count ticks at 1000 Hz here and at the shipped 250 Hz in
@@ -57,6 +59,7 @@
 
 #include "arch/x86/i8042.c"
 #include "arch/x86/ps2kbd.c"
+#include "compat/bkltimer_host.h"
 
 int printf(const char *format, ...);
 
@@ -237,6 +240,25 @@ unsigned int input_leds(void)
     return wanted_leds;
 }
 
+/** The tick the rows set, for the timer. */
+uint64_t tick_count(void)
+{
+    return kernel_ticks;
+}
+
+/** Want the LEDs `mask` from the tick before this one on, as `input_set_leds`
+ * does: the driver is told, once it has bound a keyboard, and its timer is due
+ * at this tick. */
+static void want_leds(unsigned int mask)
+{
+    wanted_leds = mask;
+    if (ps2_keyboard.leds) {
+        kernel_ticks--;
+        ps2_keyboard.leds();
+        kernel_ticks++;
+    }
+}
+
 /** The controller's waits between reads of its status; no time passes. */
 void k_udelay(uint32_t usec)
 {
@@ -388,15 +410,15 @@ static int interrupt(uint8_t status, uint8_t data)
     return data_reads - before;
 }
 
-/** Step the tick at `ticks`, the controller's input buffer empty, and
- * return the number of bytes it wrote to the data port. */
+/** Run the timer if it is due at `ticks`, the controller's input buffer empty,
+ * and return the number of bytes it wrote to the data port. */
 static int tick_at(uint32_t ticks)
 {
     int before = n_data_writes;
 
     model_status = 0;
     kernel_ticks = ticks;
-    ps2kbd_tick();
+    (void)bkl_timers_pass();
     return n_data_writes - before;
 }
 
@@ -439,7 +461,7 @@ static void leds_rows(void)
 {
     int k;
 
-    CHECK("no command before kbd_init", tick_at(T(100)) == 0);
+    CHECK("no command before kbd_init", tick_at(T(100) - 1) == 0);
     kbd_init();
     CHECK("kbd_init reads the controller's translation", kbd.translated && n_queued == 0);
     CHECK("and a chassis that names no type is not portable", !kbd.portable);
@@ -457,13 +479,13 @@ static void leds_rows(void)
     /* A change: Caps Lock and Num Lock, 50 ms after the last command. */
     CHECK("an ACK with no command waiting is a key",
           answer_at(T(201), 0xFA) == 0 && keys == 1 && last_key == 0xFA);
-    wanted_leds = 0x06;
+    want_leds(0x06);
     CHECK("a change starts a command", tick_at(T(201)) == 1 && last_write() == 0xED);
     CHECK("its LED byte is the mask", answer_at(T(202), 0xFA) == 1 && last_write() == 0x06);
     keys = 0;
     CHECK("a key while the LED byte is out is a key", answer_at(T(203), 0x1E) == 0 && keys == 1);
     CHECK("the ACK still ends the command", answer_at(T(203), 0xFA) == 0 && keys == 1);
-    wanted_leds = 0x01;
+    want_leds(0x01);
     CHECK("no command within 50 ms of the last", tick_at(T(203) + GAP - 1) == 0);
     CHECK("the next 50 ms after", tick_at(T(203) + GAP) == 1 && last_write() == 0xED);
 
@@ -476,7 +498,7 @@ static void leds_rows(void)
     CHECK("the ACK ends it", answer_at(T(212), 0xFA) == 0 && tick_at(T(300)) == 0);
 
     /* No answer: written again after 100 ms, given up after three writes. */
-    wanted_leds = 0x07;
+    want_leds(0x07);
     CHECK("a command with no answer", tick_at(T(300)) == 1 && last_write() == 0xED);
     CHECK("not written again within 100 ms", tick_at(T(300) + WAIT - 1) == 0);
     CHECK("written again at 100 ms", tick_at(T(300) + WAIT) == 1 && last_write() == 0xED);
@@ -487,11 +509,11 @@ static void leds_rows(void)
     CHECK("not tried again for the same LEDs", tick_at(T(400)) == 0);
 
     /* A full input buffer: nothing written until it empties. */
-    wanted_leds = 0x02;
+    want_leds(0x02);
     model_status = PS2_STATUS_INPUT_FULL;
     kernel_ticks = T(400);
     k = n_data_writes;
-    ps2kbd_tick();
+    CHECK("the timer runs for the LEDs' change", bkl_timers_pass() == 1);
     CHECK("nothing written into a full buffer", n_data_writes == k);
     CHECK("written once it empties", tick_at(T(401)) == 1 && last_write() == 0xED);
     kernel_ticks = T(402);
@@ -624,15 +646,15 @@ static void auto_again_rows(void)
     CHECK("its keys reach the decoder", answer_at(T(1500), 0x1E) == 0 && keys == 1);
 }
 
-/** Step the tick at `ticks` with the controller's input buffer full, and
- * return the number of bytes written to the data port. */
+/** Run the timer if it is due at `ticks`, the controller's input buffer full,
+ * and return the number of bytes written to the data port. */
 static int tick_full(uint32_t ticks)
 {
     int before = n_data_writes;
 
     model_status = PS2_STATUS_INPUT_FULL;
     kernel_ticks = ticks;
-    ps2kbd_tick();
+    (void)bkl_timers_pass();
     return n_data_writes - before;
 }
 
@@ -685,7 +707,7 @@ static void leds_bat_rows(void)
     CHECK("which keeps the binding", attaches == a && detaches == d && !serio0_unbound);
     CHECK("the LEDs are sent again", leds_sent(T(1606)));
 
-    wanted_leds = 0x04;
+    want_leds(0x04);
     CHECK("a command no answer ends", tick_at(T(1700)) == 1 && last_write() == 0xED);
     CHECK("a BAT during it writes nothing", answer_at(T(1701), 0xAA) == 0);
     CHECK("0xED again at 100 ms", tick_at(T(1700) + WAIT) == 1 && last_write() == 0xED);
@@ -924,7 +946,7 @@ static void failed_setup_row(const char *what, uint32_t at)
     pending = -1;
     writes = port_writes;
     reads = data_reads;
-    wanted_leds = 0x02;
+    want_leds(0x02);
     kernel_ticks = at;
     model_status = KEYBOARD_BYTE;
     model_data = model_key(0x5A);
@@ -1008,7 +1030,7 @@ static void setup_rows(void)
     CHECK("a failure after the keyboard is bound unbinds it",
           detaches == d + 1 && !ps2_keyboard.dev && serio0_unbound && attaches == a);
     CHECK("and masks IRQ 1 and IRQ 12", unmasked == 0 && (masked & 0x1002u) == 0x1002u);
-    wanted_leds = 0x04;
+    want_leds(0x04);
     d = port_writes;
     CHECK("its keys stop and nothing is written",
           answer_at(T(3700), model_key(0x1C)) == 0 && keys == k && tick_at(T(3701)) == 0 &&
