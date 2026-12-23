@@ -579,14 +579,17 @@ Issue #6898 compares the six starts of [start-profile.md](start-profile.md) with
 | Chromium | 80,000 | 0.48 | 0.27 | equal | |
 | Blender | 54,000 | 0.25 | 0.16 | equal | |
 
-### Four repairs of the faults
+### Seven repairs of the faults
 
-They are on `later/fault-time-rates`, db6880e5a on 59faf49c1, and change nothing that is written to a disk.
+They are on `later/fault-time-rates`, on 59faf49c1, and change nothing that is written to a disk.
 
 * 2fadd07ba maps the up to sixteen pages in memory around a read fault as one run, with one hold of the frame lock, the record pool's and the page lists', as Linux's `set_pte_range` does. Each page took all three before.
 * 1ba54761b gives a store to a missing page of a private file mapping its copy at once, as Linux's `do_cow_fault` does. The file's page was mapped first and replaced after, which interrupted every processor the program ran on.
 * 22acc0048 charges a frame to its memory cgroup without the scheduler's lock.
 * db6880e5a maps up to sixteen pages around a read fault of a tmpfs or memfd file, a System V segment or shared anonymous memory too, as Linux's shmem has `filemap_map_pages` do.
+* 9dfca2c37 looks a fault's region up once more only when the first look refused the fault, and leaves interrupts on in a program's fault.
+* bd7663b0a has a thread that finds an address space's region lock taken look again for a short time before it sleeps, as the kernel's mutex does. A fault that met another thread's `mmap` or `munmap` slept and had to be woken. Linux's fault takes a lock of its region alone.
+* 61775ccda gives eight neighbouring pages of a file slots in a row in the refault table. A fault that maps sixteen cached pages asks it for each, and a slot anywhere for each was a miss of the processor's cache each time: 48 ms of Steam's start on the LENOVO, 19 of Chromium's.
 
 `start-faults/start-kinds.c` times each kind of fault, alone and beside threads that switch and make calls. Nanoseconds a page in a guest of four processors, the middle of three boots by turns, ae3562d5b and then the four repairs on it:
 
@@ -599,11 +602,35 @@ They are on `later/fault-time-rates`, db6880e5a on 59faf49c1, and change nothing
 | Shared memory, read | 522 | 80 | 596 | 86 |
 | Shared memory, store | 800 | 682 | 922 | 719 |
 
+`start-faults/crowd-faults.c` has threads on four processors fault at once, and beside a thread that maps and unmaps. Nanoseconds a page in the same guest, the middle of three boots by turns:
+
+| | 9dfca2c37 | bd7663b0a | Linux |
+| --- | ---: | ---: | ---: |
+| New anonymous memory, beside a mapping thread | 6978 | 2026 | 1635 |
+| Private file, store, beside a mapping thread | 12312 | 3527 | 2921 |
+| New anonymous memory, four threads | 987 | 1027 | 1248 |
+| Private file, store, four threads | 1390 | 1428 | 1775 |
+
 `start-faults/missing-pages.c` checks what these paths leave in the pages, 19 rows.
+
+On the LENOVO the first four repairs, db6880e5a, took 17 to 24% off the faults' time in five of the six programs, and the windows came 0.0 to 0.2 s sooner. Warm, the middle of three, seconds:
+
+| | Faults, before | After | Linux | Window, before | After | Linux |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Steam | 1.69 | 1.40 | 0.99 | 12.05 | 11.84 | 7.41 |
+| IDEA | 1.02 | 0.83 | 0.66 | 9.94 | 10.00 | 8.92 |
+| VS Code | 1.33 | 1.01 | 0.91 | 4.42 | 4.33 | 3.89 |
+| Firefox | 0.64 | 0.49 | 0.33 | 2.87 | 2.83 | 2.14 |
+| Chromium | 0.50 | 0.39 | 0.27 | 1.70 | 1.70 | 1.20 |
+| Blender | 0.23 | 0.22 | 0.16 | 1.54 | 1.47 | 1.39 |
+
+The window moves less than the faults' time because much of that time lies on threads the window does not wait for. Firefox's first thread, which computes most of the time until its window is drawn, was runnable 2.25 s before and 2.16 after, and 1.79 on Linux; Chromium's 1.24, 1.25 and 0.96.
+
+What is left is spread thin. The way into the handler, up to where interrupts come on again, takes what it takes on Linux: 309 ms against 259 in Steam's start, 145 against 165 in IDEA's.
 
 ### The kernel's own translations
 
-Rach2 dropped every translation at each load of CR3, the kernel's own among them, and mapped the 4.4 MB of its code in pages of 4 KiB. Linux keeps the kernel's and maps its code in pages of 2 MiB. `later/kernel-pages`, on db6880e5a, has the two changes apart:
+Rach2 dropped every translation at each load of CR3, the kernel's own among them, and mapped the 4.4 MB of its code in pages of 4 KiB. Linux keeps the kernel's and maps its code in pages of 2 MiB. `later/kernel-pages`, on db6880e5a, has the two changes apart, and `later/global-pages` the first alone with 8762afd5d, which has a processor that starts drop the kernel's translations once more after it first has the big lock, since no message was sent to it before it was counted:
 
 * 6e14fcda0 makes the kernel's image, its heap and the direct map global pages. A flush of more than 33 kernel pages, which reloaded CR3, now turns CR4.PGE off and on.
 * 50026bdbe starts the kernel's text at 2 MiB and maps each 2 MiB that the text or the data fills with one large page.
@@ -620,6 +647,30 @@ The large pages lose in this guest. By trying each alone, it is the text's and n
 
 A processor that kept a global translation too long would read another's page. `start-faults/heap-cross.c` has two pairs of processors pass datagrams of 9 to 40 pages, which the kernel keeps in runs of heap pages that it unmaps and maps again: 700,000 datagrams, none wrong. On a kernel whose full flush keeps the global pages it finds 176 wrong words.
 
+### The programs' own time
+
+In IDEA's and Steam's starts the programs' own code takes Linux's time. The ticks that the first table is made of book 1.8 s and 1.0 s of the kernel's work to them. Loop d counted the starts on the LENOVO with the processor's counters, which tell the kernel's cycles from a program's at any moment. Seconds of the processors, the middle of three at 59faf49c1, Linux's by its ticks with the time in interrupts apart:
+
+| | IDEA | Steam | Firefox |
+| --- | ---: | ---: | ---: |
+| Own code, Rach2, by the counters | 31.58 | 8.21 | 4.13 |
+| Own code, Linux | 31.2 | 8.15 | 3.66 |
+| Kernel, Rach2, by the counters | 4.56 | 9.76 | 1.70 |
+| Kernel, Rach2, by the ticks | 2.75 | 8.70 | 1.80 |
+| Kernel, Linux, with its interrupts | 2.03 | 4.47 | 1.01 |
+
+A tick charges its whole period to what it interrupted, so an interrupt between two ticks that stopped a program is the program's. The kernel's profile is sampled by the same tick, with interrupts on, and shows none of it either. IDEA's start has 49,258 interrupts of the local timer in 9.63 s. If all of the 1.8 s were theirs, one would take 37 us, where one of Linux's 36,000 ticks takes 11. Loop m's repair, eb202fc04, takes the polls of the drivers out, which held the big lock for 0.6 s of it.
+
+1456cc12a, `later/slice-timer`, on bd7663b0a, repairs a part of the rest. A thread that competes for its processor has a timer event at the end of its slice. The event stood among the times that programs ask for, so a thread that slept before its slice ended left its interrupt behind, and an interrupt for a slice's end alone read the clock's reference, on the LENOVO the HPET, at least three times and looked at every sleeper and timer. Now the event is kept apart: the next thread's takes its place, and its interrupt runs the scheduler's step alone. It is armed 0.1 ms after the slice's end, since a slice leaves out the time of the interrupts within it, so that one armed at the end came too early after each tick and had to be armed again.
+
+`start-faults/slices.c` has threads compute on four processors. Interrupts of the timer a second and processor in a guest, the middle of three boots by turns: 830 before and 702 after with two threads a processor, 837 and 703 with four, with as many switches and as much work done. The pass over sleepers and timers ran 144 times in place of 3,235, at some 6,200 cycles each.
+
+df1363eb3, `later/tick-parts`, has debugfs's `bkl/tick` count each interrupt of the local timer whole and by its parts outside the big lock. `start-faults/tick-parts.c` prints them under a load.
+
+`start-faults/own-rate.c` times plain code, sums and reads of near and far memory, with one thread and four: in the guest it runs as fast on Rach2 as on Linux.
+
 ### What was checked
 
-Both kernels link at each commit, on i686 and x86-64. `missing-pages` passed at db6880e5a, 6e14fcda0 and 50026bdbe on x86-64, on i686 at the four repairs on ae3562d5b and at the global pages; `heap-cross` at 6e14fcda0 and 50026bdbe. TinyCC links 50026bdbe's layout, and that kernel boots. `cowregrant`, `forkro`, `mapmusl`, `ipcmusl`, `memfdmusl`, `truncmusl`, `smptlbmusl`, `privatefilemusl`, `protectprobe` and two cases of the memory cgroup passed on both architectures at the four repairs on ae3562d5b. Not checked: memory running short on these kernels, a virtual machine under them, a restart of the LENOVO from them. No suite and no review ran.
+Both kernels link at each commit, on i686 and x86-64. `missing-pages` passed at db6880e5a, 6e14fcda0 and 50026bdbe on x86-64, on i686 at the four repairs on ae3562d5b and at the global pages; `heap-cross` at 6e14fcda0 and 50026bdbe. TinyCC links 50026bdbe's layout, and that kernel boots. `cowregrant`, `forkro`, `mapmusl`, `ipcmusl`, `memfdmusl`, `truncmusl`, `smptlbmusl`, `privatefilemusl`, `protectprobe` and two cases of the memory cgroup passed on both architectures at the four repairs on ae3562d5b. `missing-pages` passed on x86-64 at 9dfca2c37, bd7663b0a, 61775ccda, 1456cc12a and 8762afd5d, and `heap-cross` at 8762afd5d. `sched_hosttest`, `timercal_hosttest` and `usbstamp_hosttest` passed on both architectures at 1456cc12a, the first two with rows for the slice's end. `tick-parts` at df1363eb3: 14,534 interrupts are 4,770 slice ends, 6,841 passes and 3,003 ticks, less the 80 that were two at once.
+
+On the LENOVO db6880e5a ran whole, and bd7663b0a the starts of Firefox, Chromium and VS Code. Not checked: memory running short on these kernels, a virtual machine under them. No suite and no review ran.
