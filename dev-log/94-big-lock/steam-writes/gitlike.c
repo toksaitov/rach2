@@ -2,10 +2,14 @@
  * gitlike.c: an init that makes one commit with the calls of git 2.43's
  * `git commit`, none of which syncs, says `cut` and waits for the host to end
  * the machine. On the kernel's line, `packed` moves the branch to packed-refs
- * and syncs before the commit, `gc` moves it with the calls of `git gc` and
- * makes no commit, `between` moves it so inside the commit, behind the index,
- * `other` has another program sync a file of its own behind it all, and `late`
- * waits ten seconds more.
+ * and syncs before the commit, and `between` moves it so inside the commit,
+ * behind the index. In place of the commit, `gc` moves it with the calls of
+ * `git gc`; `copy` copies a file and removes it; `part` does so and removes
+ * another file when half of the copy is written; `append` adds a file to an
+ * older one and removes it; `away` moves a file to a second volume, and `back`
+ * one from there, each by a copy and a removal, as mv does. `other` has another
+ * program sync a file of its own behind it all, and `late` waits ten seconds
+ * more.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -49,6 +53,17 @@ static void pack(void)
     unlink("/mnt/git/refs/master");
     unlink("/mnt/git/refs/master.lock");
     unlink("/mnt/git/packed-refs.lock");
+}
+
+/** Copy "first, second" to `to` and remove `from`, which holds it; `other`,
+ * unless NULL, is removed when half of the copy is written. */
+static void move(const char *from, const char *to, const char *other)
+{
+    int fd = open(to, O_WRONLY | O_CREAT | O_EXCL, 0644);
+
+    if (fd < 0 || write(fd, "first, ", 7) != 7 || (other && unlink(other) != 0) ||
+        write(fd, "second\n", 7) != 7 || close(fd) != 0 || unlink(from) != 0)
+        printf("gitlike: %s: %s\n", to, strerror(errno));
 }
 
 static void commit(const char *n, int between)
@@ -96,6 +111,8 @@ int main(void)
     mkdir("/mnt/git/refs", 0755);
     mkdir("/mnt/other", 0755);
     put("/mnt/other/old", "old\n", 0);
+    mkdir("/mnt/from", 0755);
+    put("/mnt/from/file", "first, second\n", 0);
     commit("1", 0);
     fd = open("/proc/cmdline", O_RDONLY);
     read(fd, line, sizeof(line) - 1);
@@ -103,10 +120,27 @@ int main(void)
         put("/mnt/git/packed-refs", "c1 master\n", O_EXCL);
         unlink("/mnt/git/refs/master");
     }
+    if (strstr(line, "away") || strstr(line, "back")) {
+        mkdir("/two", 0755);
+        if (mount("/dev/vdb", "/two", "ext4", 0, 0) != 0 && mount("/dev/vdb", "/two", "ext2", 0, 0) != 0 &&
+            mount("/dev/disk1", "/two", "ext2", 0, 0) != 0 && mount("/dev/disk1", "/two", "vfat", 0, 0) != 0 &&
+            mount("/dev/disk1", "/two", "exfat", 0, 0) != 0)
+            printf("gitlike: no second volume: %s\n", strerror(errno));
+        put("/two/file", "first, second\n", 0);
+    }
     sync();
     sleep(1);
     if (strstr(line, "gc"))
         pack();
+    else if (strstr(line, "copy") || strstr(line, "part"))
+        move("/mnt/from/file", "/mnt/git/copy", strstr(line, "part") ? "/mnt/other/old" : NULL);
+    else if (strstr(line, "append")) {
+        put("/mnt/git/logs", "first, second\n", O_APPEND);
+        unlink("/mnt/from/file");
+    } else if (strstr(line, "away"))
+        move("/mnt/from/file", "/two/copy", NULL);
+    else if (strstr(line, "back"))
+        move("/two/file", "/mnt/git/copy", NULL);
     else
         commit("2", strstr(line, "between") != NULL);
     if (strstr(line, "other")) {

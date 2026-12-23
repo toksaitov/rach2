@@ -8,7 +8,11 @@
  * flushes and the milliseconds, counted in /proc/diskstats and, for the
  * flushes on Rach2, /proc/disk. The last case, `later`, writes files and makes
  * names that nobody syncs, and then prints each half second in which the disk
- * was written, for LATER seconds. The machine powers off at the end.
+ * was written, for LATER seconds. With `given` on the kernel's line the loads
+ * are instead those that give and remove names and sync nothing, with `behind`
+ * the removal of one old file behind a copy of 2 GiB, and with `saves` two
+ * saves of a file and a sync behind a copy of 200 MiB. With `ext4` Linux mounts
+ * the disk with that driver. The machine powers off at the end.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -338,9 +342,161 @@ static void later(void)
     }
 }
 
+/** Give 1,000 files of 8 KiB their names by a rename, as rsync and a tree's
+ * copy do, `turns` directories in turn, with no sync. */
+static void renamed(const char *what, const char *top, int turns)
+{
+    char from[128], to[128];
+    int i;
+
+    mkdir(top, 0755);
+    for (i = 0; i < turns; i++) {
+        snprintf(to, sizeof(to), "%s/%03d", top, i);
+        mkdir(to, 0755);
+    }
+    sync();
+    begin();
+    for (i = 0; i < 1000; i++) {
+        snprintf(from, sizeof(from), "%s/%03d/.new%04d", top, i % turns, i);
+        snprintf(to, sizeof(to), "%s/%03d/f%04d", top, i % turns, i);
+        close(put(from, O_CREAT, 8192));
+        rename(from, to);
+    }
+    end(what, 1000);
+    begin();
+    sync();
+    end("  sync", 1);
+}
+
+/** The loads whose removals and renames wait for older names: none syncs. */
+static void given(void)
+{
+    char from[128], to[128];
+    int fd, i, k;
+
+    renamed("a new file and its rename, one directory", "/mnt/r1", 1);
+    renamed("  100 directories in turn", "/mnt/r2", 100);
+    files("/mnt/old1", 1000, 8192);
+    files("/mnt/old2", 1000, 8192);
+    files("/mnt/old3", 1000, 8192);
+    files("/mnt/big", 1, 200 << 20);
+    sync();
+    begin();
+    for (i = 0; i < 1000; i++) {
+        snprintf(from, sizeof(from), "/mnt/old1/f%04d", i);
+        unlink(from);
+    }
+    end("the removal of an old file", 1000);
+    sync();
+    mkdir("/mnt/new", 0755);
+    begin();
+    for (i = 0; i < 1000; i++) {
+        snprintf(from, sizeof(from), "/mnt/old2/f%04d", i);
+        snprintf(to, sizeof(to), "/mnt/new/f%04d", i);
+        close(put(to, O_CREAT, 8192));
+        unlink(from);
+    }
+    end("a copy and the removal of its source, in turn", 1000);
+    begin();
+    sync();
+    end("  sync", 1);
+    files("/mnt/tree", 1000, 8192);
+    begin();
+    for (i = 0; i < 1000; i++) {
+        snprintf(from, sizeof(from), "/mnt/old3/f%04d", i);
+        unlink(from);
+    }
+    end("1,000 removals after 1,000 copies", 1000);
+    sync();
+    mkdir("/mnt/build", 0755);
+    for (k = 0; k < 2; k++) {
+        begin();
+        for (i = 0; i < 300; i++) {
+            snprintf(from, sizeof(from), "/mnt/build/t%04d.s", i);
+            close(put(from, O_CREAT, 20000));
+            snprintf(to, sizeof(to), "/mnt/build/o%04d.o", i);
+            unlink(to);
+            close(put(to, O_CREAT, 20000));
+            unlink(from);
+        }
+        end(k ? "  the same build again" : "a build: a temporary, an object made anew", 300);
+        sync();
+    }
+    files("/mnt/last", 20, 8192);
+    fd = put("/mnt/copy", O_CREAT, 100 << 20);
+    begin();
+    unlink("/mnt/last/f0000");
+    unlink("/mnt/big/f0000");
+    end("two removals beside 100 MiB being written", 2);
+    close(fd);
+    sync();
+    files("/mnt/more", 1, 200 << 20);
+    begin();
+    unlink("/mnt/last/f0001");
+    end("a removal behind a closed copy of 200 MiB", 1);
+    begin();
+    unlink("/mnt/last/f0002");
+    end("  another one", 1);
+    close(fd);
+    sync();
+}
+
+/** One removal of an old file behind a copy of 2 GiB, just closed. */
+static void behind(void)
+{
+    static char mib[1 << 20];
+    int fd, i;
+
+    files("/mnt/last", 2, 8192);
+    sync();
+    memset(mib, 'b', sizeof(mib));
+    begin();
+    fd = open("/mnt/copy", O_WRONLY | O_CREAT, 0644);
+    for (i = 0; i < 2048; i++)
+        write(fd, mib, sizeof(mib));
+    close(fd);
+    end("a copy of 2 GiB, not synced", 1);
+    begin();
+    unlink("/mnt/last/f0000");
+    end("  the removal behind it", 1);
+    begin();
+    sync();
+    end("  sync", 1);
+}
+
+/** Two saves of an editor, a new file synced and renamed over the old one,
+ * behind a copy of 200 MiB, just closed. */
+static void saves(void)
+{
+    static char mib[1 << 20], text[8192];
+    int fd, i;
+
+    files("/mnt/last", 2, 8192);
+    files("/mnt/save", 1, 8192);
+    sync();
+    memset(mib, 'b', sizeof(mib));
+    memset(text, 't', sizeof(text));
+    fd = open("/mnt/copy", O_WRONLY | O_CREAT, 0644);
+    for (i = 0; i < 200; i++)
+        write(fd, mib, sizeof(mib));
+    close(fd);
+    for (i = 0; i < 2; i++) {
+        begin();
+        fd = open("/mnt/save/new", O_WRONLY | O_CREAT | O_EXCL, 0644);
+        write(fd, text, sizeof(text));
+        fsync(fd);
+        close(fd);
+        rename("/mnt/save/new", "/mnt/save/f0000");
+        end(i ? "  another one" : "a save behind a closed copy of 200 MiB", 1);
+    }
+    begin();
+    sync();
+    end("  sync", 1);
+}
+
 int main(void)
 {
-    char path[32];
+    char path[32], line[512] = "";
     int i, fd;
 
     mkdir("/proc", 0755);
@@ -359,8 +515,13 @@ int main(void)
     mkdir("/dev", 0755);
     mount("dev", "/dev", "devtmpfs", 0, 0);
     mkdir("/mnt", 0755);
+    fd = open("/proc/cmdline", O_RDONLY);
+    if (read(fd, line, sizeof(line) - 1) < 0) {
+        die("cmdline");
+    }
     for (i = 0; i < 100; i++) {
-        if (mount("/dev/vda", "/mnt", "ext2", 0, 0) == 0 || mount("/dev/disk0", "/mnt", "ext2", 0, 0) == 0) {
+        if ((strstr(line, "ext4") && mount("/dev/vda", "/mnt", "ext4", 0, 0) == 0) ||
+            mount("/dev/vda", "/mnt", "ext2", 0, 0) == 0 || mount("/dev/disk0", "/mnt", "ext2", 0, 0) == 0) {
             break;
         }
         usleep(50000);
@@ -370,10 +531,18 @@ int main(void)
     }
     memset(block, 'x', sizeof(block));
     printf("R %-52s %5s %6s %8s %6s %9s\n", "step", "calls", "writes", "sectors", "flush", "ms");
-    singles();
-    beside();
-    names();
-    later();
+    if (strstr(line, "behind")) {
+        behind();
+    } else if (strstr(line, "saves")) {
+        saves();
+    } else if (strstr(line, "given")) {
+        given();
+    } else {
+        singles();
+        beside();
+        names();
+        later();
+    }
     umount("/mnt");
     printf("syncs: done\n");
     fflush(stdout);
