@@ -920,6 +920,64 @@ static void async_settle_flush_row(int links)
     flush_row_end();
 }
 
+/* The directories `async_deep_flush_row` nests, more than the orders one
+ * rename may keep, and the files it moves into them. */
+#define ASYNC_DEEP       6
+#define ASYNC_DEEP_FILES 100
+
+/**
+ * The flushes of moves in turn into each directory of a path ASYNC_DEEP deep,
+ * made since the mount and then synced: none, since the medium has every name
+ * of the path (`path_commit`). The mount keeps the directories' records, each
+ * directory's block is dirty again with the names moved in, and an order for
+ * each block would be more than a rename may keep, past which it writes the
+ * block and flushes. The flushes are printed, as `ext2-flush: result:`.
+ */
+static void async_deep_flush_row(void)
+{
+    void *d[ASYNC_DEEP + 1], *n;
+    char name[40];
+    int i, rc = -EIO, sent;
+
+    memset(d, 0, sizeof d);
+    if (flush_row_mount()) {
+        for (rc = i = 0; rc == 0 && i < ASYNC_DEEP; i++) {
+            void *up = i ? d[i - 1] : mnt.root;
+
+            snprintf(name, sizeof name, "d%d", i);
+            rc = OPS->mkdir(&mnt, up, name, 0755);
+            rc = rc ? rc : OPS->lookup(&mnt, up, name, &d[i]);
+        }
+        rc = rc ? rc : async_settle_dir("from", &d[ASYNC_DEEP]);
+        for (i = 0; rc == 0 && i < ASYNC_DEEP_FILES; i++) {
+            snprintf(name, sizeof name, "f%d", i);
+            n = make_file(d[ASYNC_DEEP], name, &rc);
+            if (n) {
+                OPS->put(&mnt, n);
+            }
+        }
+        rc = rc ? rc : OPS->sync(&mnt);
+        check(rc == 0, "100 files and a path of six new directories are on the medium");
+    }
+    if (rc == 0) {
+        sent = flushes_sent;
+        for (i = 0; rc == 0 && i < ASYNC_DEEP_FILES; i++) {
+            snprintf(name, sizeof name, "f%d", i);
+            rc = OPS->rename(&mnt, d[ASYNC_DEEP], name, d[i % ASYNC_DEEP], name);
+        }
+        sent = flushes_sent - sent;
+        printf("ext2-flush: result: %d moves into directories 1 to %d deep sent %d flushes\n",
+               ASYNC_DEEP_FILES, ASYNC_DEEP, sent);
+        check(rc == 0 && sent == 0, "the moves into the directories of the path flush nothing");
+    }
+    for (i = 0; i <= ASYNC_DEEP; i++) {
+        if (d[i]) {
+            OPS->put(&mnt, d[i]);
+        }
+    }
+    flush_row_end();
+}
+
 /** The rows that count the disk's flushes on a mount that writes back. */
 static void async_flush_rows(void)
 {
@@ -927,6 +985,7 @@ static void async_flush_rows(void)
     async_names_flush_row();
     async_settle_flush_row(0);
     async_settle_flush_row(1);
+    async_deep_flush_row();
     async_temp_flush_row();
     async_lock_flush_row();
     async_late_space_row();

@@ -1469,29 +1469,66 @@ void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino)
     newdirs_reap(e);
 }
 
+/* The names of a path that the orders of a rename have room for beside its
+ * others (BCACHE_TOKENS): the inode's, the new name's and the removal's. */
+#define PATH_ORDERS 3
+
+/**
+ * The mark below which every directory name is on the medium, for the path of
+ * directory `ino`: that of the oldest directory block the medium lacks
+ * (`bcache_entry_pending`), or ~0 when the name of `ino` itself is there. A
+ * path of no more than PATH_ORDERS records answers 0 with no look, which reads
+ * the cache's dirty blocks, since the orders of all its names can be kept.
+ */
+static uint64_t path_pending(struct ext2_mount *em, uint32_t ino)
+{
+    const struct ext2_newdir *e;
+    uint64_t at = 0, pending, blk;
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    int n = 0;
+
+    while (n <= PATH_ORDERS && (e = *newdir_link(em, ino)) != 0) {
+        at = n == 0 ? e->at : at;
+        ino = e->dir;
+        n++;
+    }
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    if (n <= PATH_ORDERS) {
+        return 0;
+    }
+    pending = bcache_entry_pending(em->dev, at, &blk);
+    return pending != 0 ? pending : ~(uint64_t)0;
+}
+
 /**
  * Order after the names of the directories on the path of directory `d`, `d`
  * itself first, the operation's later changes: for the rename of a file, the
  * removal of its name outside `d`, once it has one in `d`; for a directory's,
  * its new name in `d` and all that follows. The records
  * give the path as far up as the medium may lack it, so no directory is read
- * and no lock of one is taken. Orders past those the cache keeps are writes
- * (`order_after`). 0, or -errno.
+ * and no lock of one is taken. On a path with more records than the orders
+ * have room for, the first directory whose name is on the medium ends it
+ * (`path_pending`), since that name went there after a path to it, which stays
+ * there: a directory renamed since keeps its old name until the medium has the
+ * new one. Orders past those the cache keeps are writes (`order_after`). 0, or
+ * -errno.
  */
 static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
 {
     uint32_t ino = d->ino;
+    uint64_t pending;
     int depth, rc = 0;
 
     if (ext2_em_strict(em)) {
         return 0;
     }
+    pending = path_pending(em, ino);
     for (depth = 0; rc == 0 && depth < PATH_DEPTH; depth++) {
         uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
         const struct ext2_newdir *e = *newdir_link(em, ino);
         uint32_t blk = e ? e->blk : 0;
 
-        ino = e ? e->dir : 0;
+        ino = e && e->at >= pending ? e->dir : 0;
         spin_unlock_irqrestore(&em->newdir_lock, flags);
         if (ino == 0) {
             break;
