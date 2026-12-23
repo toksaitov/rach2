@@ -1,6 +1,6 @@
 # How the ninth system is put together
 
-The ninth system is a kernel alone, over the eighth, 220d4bf83. It is `later/ninth`. A branch goes in when a second reader has said yes to it. It was closed at 945080ef7, at 00:28 on 24 December 2026; only repairs go in after that.
+The ninth system is a kernel alone, over the eighth, 220d4bf83. It is `later/ninth`. A branch goes in when a second reader has said yes to it. Its last part went in at 945080ef7, at 00:28 on 24 December 2026, and it was closed with its repairs at f8c7f7197. It is on the LENOVO since 01:44 that day.
 
 | Its parts, in the order of the merges | The reader's yes |
 |---|---|
