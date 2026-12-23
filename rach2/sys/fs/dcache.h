@@ -24,8 +24,18 @@ struct walk_seen;
  * well as after it, and an unmount forgets the mount's entries before the
  * type lets the mount go.
  *
- * The lists, the buckets, the generation and the entry counts change under the
- * cache lock. A lookup reads its bucket under RCU, with no lock, and holds a
+ * Each chain of names has a count of the changes of the names that hash to
+ * it, in the cache or not (`struct walk_count` in walkseq.h), which a mutator
+ * moves around the whole of its change (`dcache_change_begin`). A walk
+ * without the big lock notes the count of each name it comes through and
+ * asks at its end whether all stand (`dcache_seen`, `dcache_seen_still`), as
+ * Linux's compares each dentry's sequence, so a change of another name does
+ * not send it to the lock but for one name in some thousands, which shares
+ * the chain. A lookup that sleeps while a mutator of its name runs keeps its
+ * answer out of the cache by the same count (`dcache_lookup`).
+ *
+ * The lists, the chains, their counts and the entry counts change under the
+ * cache lock. A lookup reads its chain under RCU, with no lock, and holds a
  * found node only while the node lives. Hits are counted by processor. No
  * function here needs the big lock for itself; one that calls the type's
  * `lookup` or `put`, which may sleep and come after the entry has left the

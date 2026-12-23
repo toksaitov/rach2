@@ -4455,8 +4455,9 @@ out_bare:
 int vfs_walk_begin(struct walk_seen *seen)
 {
     const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
+    int calm = walk_seen_begin(seen, fs ? &fs->dirs : NULL);
 
-    return !vfs_stamp_failed() && walk_seen_begin(seen, fs ? &fs->dirs : NULL);
+    return !vfs_stamp_failed() && calm;
 }
 
 /**
@@ -10951,8 +10952,7 @@ again:
     fw.path = NULL;
     rc = resolve_fd_path(NULL, target, flags, &tref, NULL, &fw);
     *kept = fw.kept;
-    st.seq = 0;
-    st.on = 0;
+    vfs_stamp_init(&st, 0, 0);
     if (rc >= 0) {
         vfs_stamp_get(&st);
     }
@@ -11086,8 +11086,7 @@ again:
     fw.path = NULL;
     rc = resolve_fd_path(start, target, flags, &tref, NULL, &fw);
     *kept = fw.kept;
-    st.seq = 0;
-    st.on = 0;
+    vfs_stamp_init(&st, 0, 0);
     if (rc >= 0) {
         vfs_stamp_get(&st);
     }

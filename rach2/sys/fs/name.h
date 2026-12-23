@@ -19,10 +19,11 @@ int vfs_name_capture(const struct vfs_ref *parent, const char *leaf, struct vfs_
  * when any of it has changed since, which the walk may have raced. */
 int vfs_name_capture_at(const struct vfs_ref *parent, const char *leaf, struct walk_seen *seen,
                         struct vfs_name **out);
-/* Bracket an unlink, rmdir or rename, from the name cache's first forget to
- * the records' update, with the walk sequence (`vfs_seq_begin`), so that a
- * record captured without the big lock across it is refused
- * (`vfs_name_capture_at`). Any context but an interrupt handler; may nest. */
+/* Bracket a change of a name that no count of its own tells the walks of, a
+ * name of the KRFFS boot root, with the walk sequence and the places'
+ * (`vfs_seq_begin`), so that a record captured without the big lock across it
+ * is refused (`vfs_name_capture_at`). Any context but an interrupt handler;
+ * may nest. */
 void vfs_name_change_begin(void);
 void vfs_name_change_end(void);
 /** Admit an unlink, rmdir or rename before it takes its inode locks. On a

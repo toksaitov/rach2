@@ -3305,12 +3305,9 @@ static int resolve_unlocked(const char *path, struct unlocked_path *up, int flag
 }
 
 /* How often a call that changes a name looks for its directory without the
- * big lock before it takes the lock, and how long each time it waits for the
- * changes of paths under way to end, in turns of a loop: such a change is a
- * few stores, but one that sleeps, as a mount's may, is waited for under the
- * lock. */
+ * big lock before it takes the lock, beside changes on its own path: one that
+ * sleeps, as a mount's may, is waited for under the lock. */
 #define NAME_TRIES 8
-#define NAME_CALM  256
 
 /* The last name of a path and its directory, which `name_walk` found without
  * the big lock and `name_walk_end` gives back. */
@@ -3318,7 +3315,8 @@ struct name_walk {
     struct vfs_ref dir;          /* held, its mount entered */
     char leaf[VFS_NAME_MAX + 1]; /* the name, not "." or ".." */
     int end;                     /* how the path names a directory (`path_names_dir`) */
-    struct vfs_stamp st;         /* the walk's, for `walk_handoff` */
+    struct unlocked_path up;     /* the walk's, with what it read */
+    struct vfs_stamp st;         /* of `up.seen`, for `walk_handoff` */
     char *text;                  /* the whole path in a path page, or NULL */
 };
 
@@ -3359,9 +3357,8 @@ static char *name_cut(char *path, char *leaf)
  */
 static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk *w)
 {
-    struct unlocked_path up;
     char *path, *last;
-    int rc = path_from_text_unlocked(dirfd, raw, &path, &w->end, &up);
+    int rc = path_from_text_unlocked(dirfd, raw, &path, &w->end, &w->up);
 
     w->text = NULL;
     if (rc != 0) {
@@ -3369,17 +3366,17 @@ static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk 
     }
     last = name_cut(path, w->leaf);
     if (!last) {
-        unlocked_path_drop(path, &up);
+        unlocked_path_drop(path, &w->up);
         return CALL_LOCKED;
     }
-    rc = resolve_unlocked(path, &up, VFS_WALK_LOCK, &w->dir, NULL);
+    rc = resolve_unlocked(path, &w->up, VFS_WALK_LOCK, &w->dir, NULL);
     if (rc == 0 && !vfs_file_locked(w->dir.mnt)) {
         vfs_cached_release(&w->dir);
         rc = VFS_CACHED_MISS;
     }
     if (rc == 0 && text) {
         k_memcpy(last, w->leaf, (uint32_t)k_strlen(w->leaf) + 1);
-        rc = unlocked_path_text(path, &up);
+        rc = unlocked_path_text(path, &w->up);
         if (rc == 0) {
             w->text = path;
         } else {
@@ -3389,8 +3386,8 @@ static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk 
     if (!w->text) {
         path_buf_put(path);
     }
-    w->st.seq = up.seq;
-    w->st.on = 1;
+    vfs_stamp_init(&w->st, w->up.seen.seq, 1);
+    w->st.path = &w->up.seen;
     return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
 }
 
@@ -3402,24 +3399,16 @@ static int name_walk_try(int dirfd, const char *raw, int text, struct name_walk 
  * `name_walk_end`, and with `text` the whole path too. The directory is on a
  * type whose files have locks of their own (`file_locked`), ext2, whose
  * changes need no big lock. A negative errno, the walk's -ENOENT among them;
- * CALL_AGAIN when a change of what paths name came meanwhile, for another
- * try; or CALL_LOCKED for a path the name cache does not finish, a last name
- * of "." or "..", another type, and a change that takes long, each of which
- * the full walk takes under the big lock.
+ * CALL_AGAIN when a change on its own path came meanwhile
+ * (`walk_seen_raced`), for another try; or CALL_LOCKED for a path the name
+ * cache does not finish, a last name of "." or "..", and another type, each
+ * of which the full walk takes under the big lock.
  */
 static int name_walk(int dirfd, const char *raw, int text, struct name_walk *w)
 {
-    uint64_t seq;
-    int turns, rc;
+    int rc = name_walk_try(dirfd, raw, text, w);
 
-    for (turns = 0; !vfs_seq_read(&seq); turns++) {
-        if (turns == NAME_CALM) {
-            return CALL_LOCKED;
-        }
-        arch_relax();
-    }
-    rc = name_walk_try(dirfd, raw, text, w);
-    return rc == CALL_LOCKED && !vfs_seq_still(seq) ? CALL_AGAIN : rc;
+    return rc == CALL_LOCKED && walk_seen_raced(&w->up.seen) ? CALL_AGAIN : rc;
 }
 
 /** Give back what `name_walk` left in `w`. May sleep. */
@@ -3439,7 +3428,7 @@ typedef int32_t (*name_change_t)(const struct vfs_ref *parent, const char *leaf,
                                  int end, const void *arg, const struct vfs_stamp *st);
 
 /** The call `change` on the last name of `raw` without the big lock, walking
- * again while changes elsewhere come between its walk and its locks: its
+ * again while changes on its path come between its walk and its locks: its
  * answer, or CALL_LOCKED with nothing changed, for the call under the lock. */
 static int32_t name_change_unlocked(int dirfd, const char *raw, name_change_t change,
                                     const void *arg)
@@ -5311,7 +5300,7 @@ static int32_t dir_recheck(const struct vfs_ref *parent, const char *leaf, int w
     int locked = vfs_file_locked(parent->mnt);
     int32_t rc = 0;
 
-    if (st && st->on && !vfs_seq_still(st->seq)) {
+    if (st && !vfs_stamp_holds(st)) {
         return 0;
     }
     if ((what & RECHECK_WRITE) && mnt_is_root(vfs_mount_base(parent->mnt))) {
@@ -6947,6 +6936,7 @@ long sys_pivot_root(isr_params_t *params)
     void *onode;
     struct vfs_ref nref;
     struct vfs_stamp since;
+    uint64_t seq;
     struct pivot_old old;
     char *npath, *opath, *oldroot, *buf;
     process_t *q;
@@ -6979,8 +6969,8 @@ long sys_pivot_root(isr_params_t *params)
     buf = path_buf_get();
     rc = oldroot && buf ? 1 : -ENOMEM;
     while (rc == 1) {
-        vfs_seq_wait(&since.seq);
-        since.on = 1;
+        vfs_seq_wait(&seq);
+        vfs_stamp_init(&since, seq, 1);
         omnt = current_proc->fs->root_mnt;
         onode = current_proc->fs->root_node;
         vfs_rename_settle(omnt ? omnt : vfs_root_mount());
@@ -9170,8 +9160,7 @@ again:
     rc = xattr_ref(params, how, &ref);
     if (rc)
         return rc == 1 ? (op == VFS_XATTR_LIST ? 0 : -EOPNOTSUPP) : rc;
-    stamp.seq = 0;
-    stamp.on = 0;
+    vfs_stamp_init(&stamp, 0, 0);
     if (how != XATTR_FD && op >= VFS_XATTR_SET)
         walk_taken(&stamp, ref.mnt);
     if (!ref.mnt->type->ops->xattr) {
@@ -17770,30 +17759,34 @@ static int32_t link_ref(struct vfs_ref *src, const char *newname, int newend,
 /**
  * Walk without the big lock to the file that `raw`, relative to `dirfd`,
  * names as itself, for a hard link to it: 0 with the file held and its mount
- * entered in `*src`, for `vfs_cached_release`, and the walk's stamp in `*st`;
- * CALL_AGAIN as `name_walk` answers it; or CALL_LOCKED for anything else, a
- * name that is not there among them. The name is looked up in its directory
+ * entered in `*src`, for `vfs_cached_release`, and in `w` what the walk and
+ * the lookup of the name read, with nothing in it held; CALL_AGAIN as
+ * `name_walk` answers it; or CALL_LOCKED for anything else, a name that is
+ * not there among them. The name is looked up in its directory
  * (`dcache_lookup`), which finds one that the name cache does not have, such
  * as the new file that a program writes and then links into its place.
  */
-static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src, struct vfs_stamp *st)
+static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src, struct name_walk *w)
 {
-    struct name_walk w;
     struct vfs_mount *base;
-    int32_t rc = name_walk(dirfd, raw, 0, &w);
+    int32_t rc = name_walk(dirfd, raw, 0, w);
 
     if (rc != 0) {
         return rc == CALL_AGAIN ? rc : CALL_LOCKED;
     }
-    base = w.dir.mnt->bind_of ? w.dir.mnt->bind_of : w.dir.mnt;
-    if (w.end || vfs_leaf_mount(w.dir.mnt, w.dir.node, w.leaf) ||
-        dcache_lookup(base, w.dir.node, w.leaf, &src->node) != 0) {
-        name_walk_end(&w);
-        return CALL_LOCKED;
+    base = w->dir.mnt->bind_of ? w->dir.mnt->bind_of : w->dir.mnt;
+    if (w->end || vfs_leaf_mount(w->dir.mnt, w->dir.node, w->leaf)) {
+        rc = CALL_LOCKED;
+    } else if (!dcache_seen(&w->up.seen, w->dir.node, w->leaf) ||
+               dcache_lookup(base, w->dir.node, w->leaf, &src->node) != 0) {
+        rc = walk_seen_raced(&w->up.seen) ? CALL_AGAIN : CALL_LOCKED;
     }
-    src->mnt = w.dir.mnt;
-    vfs_ref_put(&w.dir);
-    *st = w.st;
+    if (rc != 0) {
+        name_walk_end(w);
+        return rc;
+    }
+    src->mnt = w->dir.mnt;
+    vfs_ref_put(&w->dir);
     return 0;
 }
 
@@ -17804,19 +17797,18 @@ static int32_t link_source(int dirfd, const char *raw, struct vfs_ref *src, stru
 static int32_t link_unlocked(int olddirfd, const char *rawold, int newdirfd, const char *rawnew)
 {
     struct vfs_ref src;
-    struct vfs_stamp st;
-    struct name_walk to;
+    struct name_walk from, to;
     int32_t rc = CALL_AGAIN;
     int tries;
 
     for (tries = 0; rc == CALL_AGAIN && tries < NAME_TRIES; tries++) {
-        rc = link_source(olddirfd, rawold, &src, &st);
+        rc = link_source(olddirfd, rawold, &src, &from);
         if (rc != 0) {
             continue;
         }
         rc = name_walk(newdirfd, rawnew, 0, &to);
         if (rc == 0) {
-            to.st = st;
+            to.st.also = &from.up.seen;
             walk_gate(WALK_GATE_HANDOFF);
             rc = link_in(&src, &to, NULL);
             name_walk_end(&to);
@@ -22933,6 +22925,7 @@ static int32_t rename_unlocked(int olddirfd, const char *rawold, int newdirfd, c
         if (rc == 0) {
             rc = name_walk(newdirfd, rawnew, 0, &to);
             if (rc == 0) {
+                from.st.also = &to.up.seen;
                 walk_gate(WALK_GATE_HANDOFF);
                 rc = rename_in(&from, &to, flags, rename_slash(from.end, to.end), NULL);
                 name_walk_end(&to);

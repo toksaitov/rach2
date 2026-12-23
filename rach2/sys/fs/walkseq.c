@@ -280,14 +280,17 @@ int walk_seen_begin(struct walk_seen *s, const struct walk_count *own)
     int calm;
 
     s->seq = 0;
+    s->raced = 0;
     s->n = 0;
     s->own = own;
     s->own_moves = 0;
     if (!part_read(&renames, &s->renames)) {
         s->renames = ~(uint64_t)0;
     }
-    calm = part_read(&places, &s->places) && own_tokens(current_proc) == 0;
-    return calm && (!own || walk_count_read(own, &s->own_moves));
+    calm = part_read(&places, &s->places);
+    calm = (!own || walk_count_read(own, &s->own_moves)) && calm;
+    s->raced = !calm;
+    return calm && own_tokens(current_proc) == 0;
 }
 
 int walk_seen_places_still(const struct walk_seen *s)
@@ -329,10 +332,18 @@ void vfs_stamp_set(uint64_t seq, int on)
     }
 }
 
+void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on)
+{
+    st->seq = seq;
+    st->on = on;
+    st->path = NULL;
+    st->also = NULL;
+}
+
 void vfs_stamp_get(struct vfs_stamp *st)
 {
-    st->seq = current_proc ? current_proc->walk_stamp : 0;
-    st->on = current_proc ? current_proc->walk_stamp_on : 0;
+    vfs_stamp_init(st, current_proc ? current_proc->walk_stamp : 0,
+                   current_proc ? current_proc->walk_stamp_on : 0);
 }
 
 /** A change under way elsewhere is no reason for a 0 here: the stamp then
@@ -341,6 +352,11 @@ int walk_seen_still(struct walk_seen *s)
 {
     (void)vfs_seq_read(&s->seq);
     return walk_seen_places_still(s) && dcache_seen_still(s);
+}
+
+int walk_seen_raced(struct walk_seen *s)
+{
+    return s->raced || !walk_seen_still(s);
 }
 
 /** Note that a stamp of the calling thread no longer holds, for the walk
@@ -364,10 +380,22 @@ int vfs_stamp_failed(void)
     return moved;
 }
 
+int vfs_stamp_holds(const struct vfs_stamp *st)
+{
+    if (st->path) {
+        return walk_seen_still(st->path) && (!st->also || walk_seen_still(st->also));
+    }
+    return !st->on || vfs_seq_still(st->seq);
+}
+
 int vfs_stamp_still(const struct vfs_stamp *st)
 {
-    if (!st->on || vfs_seq_still(st->seq)) {
+    if (vfs_stamp_holds(st)) {
         return 1;
+    }
+    if (st->path) {
+        walk_gate(WALK_GATE_RETRY);
+        return 0;
     }
     return stamp_moved();
 }

@@ -115,6 +115,7 @@ struct walk_seen {
     uint64_t renames;             /* the renames' sequence, or one that never stands */
     const struct walk_count *own; /* the `fs_struct`'s, or NULL for none */
     uint32_t own_moves;
+    int raced; /* one of them was being changed when the walk came to it */
     uint32_t n;
     struct walk_seen_name {
         uint32_t chain;
@@ -143,6 +144,10 @@ int walk_seen_above_still(const struct walk_seen *s);
 /** Whether nothing the walk `s` has read has changed since, the names among
  * them, with the sequence for its stamp into `s->seq`. */
 int walk_seen_still(struct walk_seen *s);
+
+/** Whether a walk that gave up did so beside a change of what it had read or
+ * was about to read, so that another try may finish. */
+int walk_seen_raced(struct walk_seen *s);
 
 /** The sequence into `*seq`, less the calling thread's own moves: 1 when
  * no change but the caller's own is under way, 0 when another is, whose
@@ -181,11 +186,21 @@ int vfs_seq_mine(void);
  * paths, the stamp being the first walk's. Linux's open checks its walk so
  * before it makes the file (`complete_walk` and `lookup_open`, fs/namei.c
  * in 6.12).
+ *
+ * A call that changes a name without the big lock has in `path` what its walk
+ * read, and in `also` what its second walk or lookup did: its stamp asks of
+ * those alone (`walk_seen_still`), so that a change elsewhere does not send
+ * it round again.
  */
 struct vfs_stamp {
     uint64_t seq;
     int on; /* 0: the walk was not checked, and neither is the stamp */
+    struct walk_seen *path;
+    struct walk_seen *also;
 };
+
+/** Make `st` the stamp of a full walk at `seq`, checked when `on`. */
+void vfs_stamp_init(struct vfs_stamp *st, uint64_t seq, int on);
 
 /** Leave `seq` with the calling thread as its last walk's stamp, checked
  * when `on`. */
@@ -194,10 +209,15 @@ void vfs_stamp_set(uint64_t seq, int on);
 /** The calling thread's last walk's stamp, into `*st`. */
 void vfs_stamp_get(struct vfs_stamp *st);
 
-/** Whether nothing has changed what a path names since the stamp `st`:
- * 1 for a stamp that is not checked. The walk gate's WALK_GATE_RETRY
- * counts each 0, which `vfs_stamp_failed` tells the next walk of. */
+/** Whether nothing has changed what a path names since the stamp `st`, or
+ * with `path` set what its own walks read: 1 for a stamp that is not checked.
+ * The walk gate's WALK_GATE_RETRY counts each 0, which `vfs_stamp_failed`
+ * tells the next walk of when the stamp is of a full walk. */
 int vfs_stamp_still(const struct vfs_stamp *st);
+
+/** `vfs_stamp_still` for a look before the hand-off, which it leaves to count
+ * the 0 and to tell the next walk. */
+int vfs_stamp_holds(const struct vfs_stamp *st);
 
 /* The answer of a step that consumes a walk's answer when the walk's stamp
  * no longer holds, for the system call to let go of all it took and run

@@ -643,6 +643,7 @@ static int seen_add(struct walk_seen *s, uint32_t h)
     }
     at->chain = h & chain_mask;
     if (!walk_count_read(&buckets[at->chain].changes, &at->moves)) {
+        s->raced = 1;
         return 0;
     }
     s->n++;
