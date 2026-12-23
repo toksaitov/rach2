@@ -6,7 +6,8 @@
  * of a file, a network namespace that ends under its sockets, a card, an
  * address and a route that go under traffic, datagrams that two readers of one
  * socket take, threads with a connection each, buffers that go during a call, packet sockets on a card that
- * goes, and readers of /proc/net/tcp beside all of it.
+ * goes, connections that find the accept queue full, and readers of
+ * /proc/net/tcp beside all of it.
  *
  * so.cases=LETTERS on the kernel's line picks the parts (`parts`), and
  * so.ms=N how long each runs. Ends with "socks: done, N faults".
@@ -1608,6 +1609,49 @@ static void *q_changer(void *arg)
     return arg;
 }
 
+/* ---- x: four threads dial a listener that nobody accepts from, so that some
+ * connections end their handshakes when its queue has just filled, and are
+ * closed for it ---- */
+
+#define X_THREADS 4
+#define X_DIALS   6
+
+static pthread_barrier_t x_turn;
+static int x_last;
+
+static void *x_dialer(void *arg)
+{
+    int i = (int)(intptr_t)arg, lfd = -1, fd[X_DIALS], k;
+    char b;
+
+    for (;;) {
+        if (i == 0) {
+            x_last = stop;
+            if (!x_last && (lfd = listener(6970)) < 0)
+                fault("listen: %s", strerror(errno));
+        }
+        pthread_barrier_wait(&x_turn);
+        if (x_last)
+            return 0;
+        for (k = 0; k < X_DIALS; k++) {
+            struct sockaddr_in a = loop(6970);
+
+            fd[k] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            count(connect(fd[k], (void *)&a, sizeof(a)) && errno != EINPROGRESS ? 1 : 0);
+        }
+        pthread_barrier_wait(&x_turn);
+        for (k = 0; k < X_DIALS; k++) {
+            if (recv(fd[k], &b, 1, 0) == 0)
+                count(2);
+            close(fd[k]);
+        }
+        if (i == 0) {
+            close(lfd);
+            count(3);
+        }
+    }
+}
+
 /* ---- the parts ---- */
 
 static void run(const char *name, int n, void *(*f)(void *), int m, void *(*g)(void *))
@@ -1768,6 +1812,11 @@ static void part(char c)
         break;
     case 'e':
         each();
+        break;
+    case 'x':
+        pthread_barrier_init(&x_turn, 0, X_THREADS);
+        run("a full accept queue: begun, refused, closed for it, listeners", X_THREADS, x_dialer, 0,
+            0);
         break;
     case 'q':
         w_tap = w_make();
