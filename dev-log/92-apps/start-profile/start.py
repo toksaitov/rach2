@@ -2,11 +2,12 @@
 """start.py: time one start of a program on desk.sh's desktop, from the command
 to its drawn window, and say what the machine did meanwhile.
 
-Usage: start.py [-n] [-k] [-x] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX] TAG COMMAND
+Usage: start.py [-n] [-k] [-x] [-u] [-w SECONDS] [-s SECONDS] [-m SECONDS] [-t REGEX] TAG COMMAND
 
 -n  shut the network: the program has the loopback alone
 -k  profile the kernel, on Rach2 by bkl/profile and on Linux by kprof
 -x  sample what the program's threads wait on, by waits
+-u  with -x on Rach2, follow how many names the machine has removed
 -w  how long to wait for the window, 90 s without it
 -s  the picture is the last once it stood still this long, 5 s without it
 -m  how long to watch the picture at most, 60 s without it
@@ -167,13 +168,17 @@ def waits(path, end):
     """The samples of waits up to the time `end`: the thread-seconds of each
     state and place over all threads, those that the threads' waits for the
     disk took, and the main thread of each process by state and place."""
-    every, mains, disk = {}, {}, 0
+    every, mains, disk, names, at = {}, {}, 0, [], 0
     for line in text(path).splitlines():
         w = line.split()
         if w[0] == "at":
-            if float(w[1]) > end + 0.1:
+            at = float(w[1])
+            if at > end + 0.1:
                 break
             disk = int(w[2]) / HZ
+            continue
+        if w[0] == "names":
+            names.append((at, int(w[1])))
             continue
         found = re.fullmatch(r"(\d+) (main|all) (\d+) (.*) ([A-Za-z]) (\S*)", line)
         n, what, pid, name, state, place = found.groups()
@@ -183,7 +188,7 @@ def waits(path, end):
             row = mains.setdefault(pid, {"name": name})
             row["name"] = name
             row[state + " " + place] = row.get(state + " " + place, 0) + int(n) / 100
-    return {"all": every, "disk": disk, "mains": mains}
+    return {"all": every, "disk": disk, "mains": mains, "names": names}
 
 
 def program():
@@ -280,7 +285,7 @@ def close(desk, before):
 def main():
     """Time the start that the arguments name."""
     ap = argparse.ArgumentParser()
-    for flag in "nkx":
+    for flag in "nkxu":
         ap.add_argument("-" + flag, action="store_true")
     for flag, default in (("w", 90), ("s", 5), ("m", 60)):
         ap.add_argument("-" + flag, type=float, default=default)
@@ -299,7 +304,7 @@ def main():
         with open(BKL + "long", "w", encoding="ascii") as f:
             f.write("0")
     samplers = {}
-    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"]), ("kprof", linux, [HERE + "/kprof"])):
+    for name, wanted, command in (("waits", a.x, [HERE + "/waits", GROUP + "run"] + ["names"] * a.u), ("kprof", linux, [HERE + "/kprof"])):
         if wanted:
             with open(OUT + a.tag + "." + name, "w", encoding="ascii") as f:
                 samplers[name] = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=f)

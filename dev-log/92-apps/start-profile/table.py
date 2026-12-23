@@ -19,7 +19,9 @@ is the wait for the disk and for a lock whose holder waits for it. A call of a
 32-bit program counts there under its own number. The lines after the tables
 give the longest hold of the big lock among those of 16 ms or more, and with
 SYMBOLS, what `nm -n` prints of the kernel, its path and for each column the
-paths that took the most kernel time.
+paths that took the most kernel time. For a start that start.py -u followed,
+each run of more than 100 removed names is given, from its first name to its
+last to a tenth of a second.
 """
 
 import bisect
@@ -125,6 +127,21 @@ def split(r):
     return top, kernel, lock, work, save
 
 
+def removed(r):
+    """The runs of names removed in a start, none of which pauses for half a
+    second: the seconds of the start at which each begins and ends, and how
+    many names it has."""
+    names, runs = r.get("waits", {}).get("names", []), []
+    for (t0, n0), (t1, n1) in zip(names, names[1:]):
+        if n1 - n0 < 3 or t1 < r["uptime"]:
+            continue
+        if runs and t0 - runs[-1][1] < 0.5:
+            runs[-1][1:] = [t1, runs[-1][2] + n1 - n0]
+        else:
+            runs.append([t0, t1, n1 - n0])
+    return [(a - r["uptime"], b - r["uptime"], n) for a, b, n in runs if n > 100]
+
+
 def paths(name, r, symbols):
     """Print the longest hold of a column's start and its dearest paths."""
     where = [a for a, _ in symbols]
@@ -204,6 +221,10 @@ def main(args):
     if ordered(4):
         show("**Calls that change a name or save a file**", head, rows(4, list(parts[0][4])),
              lambda v: "%d" % v if isinstance(v, int) else "%.2f" % v)
+    for name, r in records:
+        for begin, end, n in removed(r):
+            print("\n%s: %d names removed from %.1f s to %.1f s, %.1f s or %.0f%% of the time to the window"
+                  % (name, n, begin, end, end - begin, 100 * (end - begin) / r["window"]))
     print("\n**The longest holds of the big lock**\n")
     for name, r in records:
         paths(name, r, symbols)

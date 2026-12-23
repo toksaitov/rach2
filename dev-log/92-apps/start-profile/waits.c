@@ -1,7 +1,7 @@
 /*
  * waits.c: sample what the threads of a cgroup wait on, until stdin closes.
  *
- * Usage: waits CGROUP
+ * Usage: waits CGROUP [names]
  *
  * Every 10 ms it reads the state of each process's main thread, and every
  * tenth time that of all threads, with /proc's wchan for those that do not
@@ -10,7 +10,9 @@
  * have taken so far, and then a line `COUNT main|all PID NAME STATE WCHAN` for
  * each kind it saw since the last. In state D, WCHAN ends in a slash and the
  * number of the system call the thread is in, -1 for a page fault. A sample of `main` stands for 10 ms of one
- * thread and one of `all` for 100 ms.
+ * thread and one of `all` for 100 ms. With `names` there is also a line
+ * `names COUNT` after each `at`, the calls of unlink, unlinkat and rmdir that
+ * the machine has made so far by Rach2's bkl/calls.
  */
 #include <dirent.h>
 #include <poll.h>
@@ -111,14 +113,37 @@ static void sample(const char *what, const char *dir, int pid, int tid)
     count(key);
 }
 
-/** Print the kinds counted since the last call and forget them. */
-static void flush(void)
+/** The calls of unlink, unlinkat and rmdir that bkl/calls has counted. */
+static long removals(void)
+{
+    static char text[65536];
+    char *line;
+    long sum = 0, calls;
+    int number;
+
+    if (slurp("/sys/kernel/debug/bkl/calls", text, sizeof(text)) <= 0) {
+        return 0;
+    }
+    for (line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        if (sscanf(line, "syscall %d %ld", &number, &calls) == 2 && (number == 84 || number == 87 || number == 263)) {
+            sum += calls;
+        }
+    }
+    return sum;
+}
+
+/** Print the kinds counted since the last call and forget them, and with
+ * `names` the names that have been removed. */
+static void flush(int names)
 {
     struct timespec now;
     int i;
 
     clock_gettime(CLOCK_MONOTONIC, &now);
     printf("at %ld.%03ld %ld\n", (long)now.tv_sec, now.tv_nsec / 1000000, disk);
+    if (names) {
+        printf("names %ld\n", removals());
+    }
     for (i = 0; i < nrows; i++) {
         printf("%ld %s\n", rows[i].n, rows[i].key);
     }
@@ -131,8 +156,8 @@ int main(int argc, char **argv)
     char list[16384], path[320], dir[64], *pid;
     long tick = 0;
 
-    if (argc != 2) {
-        fputs("usage: waits CGROUP\n", stderr);
+    if (argc != 2 && (argc != 3 || strcmp(argv[2], "names") != 0)) {
+        fputs("usage: waits CGROUP [names]\n", stderr);
         return 2;
     }
     while (poll(&in, 1, 10) == 0) {
@@ -159,10 +184,10 @@ int main(int argc, char **argv)
             closedir(tasks);
         }
         if (tick % 10 == 0) {
-            flush();
+            flush(argc == 3);
         }
         tick++;
     }
-    flush();
+    flush(argc == 3);
     return 0;
 }

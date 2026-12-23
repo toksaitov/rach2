@@ -44,7 +44,7 @@ one()
     firefox) python3 start.py "$@" -n -t 'Firefox' "$tag" firefox ;;
     chromium) python3 start.py "$@" -n -t 'chromium$' "$tag" chromium ;;
     code) python3 start.py "$@" -n -s 8 "$tag" code ;;
-    steam) python3 start.py "$@" -w 600 -s 8 -t 'Sign in' "$tag" steam ;;
+    steam) python3 start.py "$@" -u -w 600 -s 8 -t 'Sign in' "$tag" steam ;;
     idea) python3 start.py "$@" -n -w 120 "$tag" idea ;;
     blender) python3 start.py "$@" -n -s 8 "$tag" blender ;;
     *) echo "start: no program $program" >&2; exit 2 ;;
