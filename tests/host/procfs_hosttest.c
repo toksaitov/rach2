@@ -1098,7 +1098,9 @@ static const struct vfs_ops entry_ops = {
     .lookup = entry_lookup, .hold = entry_hold, .put = entry_put};
 static const struct vfs_type entry_type = {"entries", NULL, &entry_ops, 1, 0};
 static char exec_path[] = "/tmp/a";
-static char named_path[] = "/srv/named";
+/* The path a description was opened by, and the text it keeps it in. */
+static const char named_path[] = "/srv/named";
+static struct open_text named_text;
 static char interp_path[] = "/lib/ld-linux.so.2";
 
 /** The root mount, the model KRFFS root. */
@@ -1206,6 +1208,17 @@ void fd_ofd_unref(struct open_file *file)
 {
     (void)file;
     file_holds--;
+}
+const char *fd_opened_whole(const struct open_file *file)
+{
+    return file->opened ? named_path : NULL;
+}
+int fd_opened_path(const struct open_file *file, char *out, uint32_t cap)
+{
+    if (!file->opened) {
+        return -ENOENT;
+    }
+    return snprintf(out, cap, "%s", named_path) < (int)cap ? 0 : -ENAMETOOLONG;
 }
 /* A peek with a hold, as syscall_fs.c's: the copy and a hold on its
  * description, which the matching drop gives back. */
@@ -1321,23 +1334,30 @@ int vfs_mount_rdonly(const struct vfs_mount *m)
 {
     return (vfs_mount_flags(m) & VFS_MS_RDONLY) || vfs_sb_rdonly(m);
 }
+/** The references on `mnt`, all on its own line, as on one processor. */
+static uint32_t mount_refs(const struct vfs_mount *mnt)
+{
+    return mnt->visits_shared.taken - mnt->visits_shared.given;
+}
+
 void vfs_desc_open(struct vfs_mount *mnt)
 {
-    mnt->refs++;
+    mnt->visits_shared.taken++;
 }
 void vfs_desc_drop(struct vfs_mount *mnt)
 {
-    mnt->refs--;
+    mnt->visits_shared.given++;
 }
 void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
 {
     struct vfs_ref parent;
 
-    check(handle == NULL && mnt->refs > 0, "a name owns one mount reference and no open handle");
+    check(handle == NULL && mount_refs(mnt) > 0,
+          "a name owns one mount reference and no open handle");
     parent.mnt = mnt;
     parent.node = node;
     vfs_ref_put(&parent);
-    mnt->refs--;
+    mnt->visits_shared.given++;
 }
 
 /** The path the root gives `node`: `program_path` for the program. Returns
@@ -1685,11 +1705,30 @@ int vm_device_map(vma_t *vma, const struct vm_device_ops *ops, void *obj, uint32
 }
 
 /** The bus has no function to list. */
-bool pci_nth(int nth, pci_device_t *out)
+int pci_nth_key(int nth)
 {
     (void)nth;
-    (void)out;
-    return false;
+    return -1;
+}
+
+/** The identity of the one function that answers, by its registers. */
+bool pci_identity(int key, struct pci_identity *id)
+{
+    uint8_t bus = (uint8_t)(key >> 8), dev = (uint8_t)((key >> 3) & 31), fn = (uint8_t)(key & 7);
+    uint32_t ids = pci_read_config32(bus, dev, fn, 0x00);
+
+    if (ids == 0xFFFFFFFFu) {
+        return false;
+    }
+    id->vendor = (uint16_t)(ids & 0xFFFFu);
+    id->device = (uint16_t)(ids >> 16);
+    ids = pci_read_config32(bus, dev, fn, 0x2C);
+    id->subsystem_vendor = (uint16_t)(ids & 0xFFFFu);
+    id->subsystem_device = (uint16_t)(ids >> 16);
+    ids = pci_read_config32(bus, dev, fn, 0x08);
+    id->class = ids >> 8;
+    id->revision = (uint8_t)ids;
+    return true;
 }
 
 /* While set, the USB stack's entry 0 runs a boot-protocol mouse, 0627:0001,
@@ -2821,7 +2860,7 @@ static void exe_entries(void)
     other_mount.type = &entry_type;
     entry_base.type = &entry_type;
     other_mount.bind_of = &entry_base;
-    other_mount.refs = 0;
+    k_memset(&other_mount.visits_shared, 0, sizeof(other_mount.visits_shared));
     parent.mnt = &other_mount;
     parent.node = &entry_parent;
     space.holds = 1;
@@ -2830,9 +2869,11 @@ static void exe_entries(void)
     process.mm = &space;
     exe_ofd.vmnt = &other_mount;
     entry_alias_rows(&parent);
-    check(entry_holds == 0 && other_mount.refs == 0, "shared entry ownership ends exactly once");
+    check(entry_holds == 0 && mount_refs(&other_mount) == 0,
+          "shared entry ownership ends exactly once");
     entry_replace_rows(&parent);
-    check(entry_holds == 0 && other_mount.refs == 0, "replacement releases every parent and mount");
+    check(entry_holds == 0 && mount_refs(&other_mount) == 0,
+          "replacement releases every parent and mount");
     exe_ofd.name = NULL;
     process.mm = NULL;
     other_mount.type = NULL;
@@ -3149,7 +3190,7 @@ static void maps_names_row(void)
     space.vm.first = &code;
     named_mount.type = &entry_type;
     named_ofd.vmnt = &named_mount;
-    named_ofd.dirpath = named_path;
+    named_ofd.opened = &named_text;
     named_entry.ofd = &named_ofd;
     process.mm = &space;
     procfs_text_init(&t);

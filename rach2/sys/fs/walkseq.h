@@ -64,11 +64,26 @@ void vfs_seq_end(void);
 #define WALK_RENAME                                              \
     2 /* the renames' sequence, for a path made from a directory \
        * up (`walk_seen_above_still`), and otherwise as WALK_COUNTED */
+#define WALK_TABLES                                              \
+    3 /* the places' sequence and the tables': an entry of /sys, \
+       * a node of /dev or a name made under /dev */
 
 /** `vfs_seq_begin` and `vfs_seq_end`, which are of WALK_PLACES, for a change
  * of `kind`, the same at both. */
 void vfs_seq_begin_as(int kind);
 void vfs_seq_end_as(int kind);
+
+/**
+ * The tables' sequence into `*seq`, before the tables of /sys and /dev are
+ * read: 1, or 0 with a change of one under way. A name of them that the name
+ * cache keeps (`lookup_name` in vfs.h) stands while no table has changed since
+ * it was looked up, as Linux's kernfs compares a directory's `rev`
+ * (fs/kernfs/dir.c `kernfs_dop_revalidate` in 6.18).
+ */
+int vfs_tables_read(uint64_t *seq);
+
+/** Whether no table has changed since `vfs_tables_read` gave `seq`. */
+int vfs_tables_still(uint64_t seq);
 
 /*
  * A count of the changes of one thing a walk without the big lock reads: it
