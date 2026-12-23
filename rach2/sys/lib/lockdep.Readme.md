@@ -1,10 +1,10 @@
 # Lock-order checker
 
-`lockdep.c` is the lock-order checker of the debug kernel, after Linux 6.12.115's `kernel/locking/lockdep.c`. It sorts every lock into a class, learns the order in which classes are taken, and reports, once for each pair, an order that could deadlock: a cycle, a lock taken twice, a lock taken in an interrupt and elsewhere with interrupts on, a sleep or a sleeping lock under a spinlock or with interrupts off, and the big lock taken under a spinlock. The kernel goes on after a report. It is built only into the `rach2-lockdep` kernel; in every other kernel each hook is an empty macro and a lock carries no map, so their code and data do not change.
+`lockdep.c` is the lock-order checker of the debug kernel, after Linux 6.12.115's `kernel/locking/lockdep.c`. It sorts every lock into a class, learns the order in which classes are taken, and reports, once for each pair, an order that could deadlock: a cycle, a lock taken twice, a lock taken in an interrupt and elsewhere with interrupts on, a sleep or a sleeping lock under a spinlock, in an RCU read section or with interrupts off, and the big lock taken under a spinlock. The kernel goes on after a report. It is built only into the `rach2-lockdep` kernel; in every other kernel each hook is an empty macro and a lock carries no map, so their code and data do not change.
 
 ## Use
 
-Build the kernel with `make rach2-lockdep`, for `ARCH=i686` or `ARCH=x86_64`, and boot it in place of `kernel`. Read the reports from the kernel log, `dmesg` or the serial port, under the subsystem `lockdep`, and the checker's state from `/proc/lockdep` and `/proc/lockdep_stats`, which only this kernel has; [proc(5)](../../../man/man5/proc.5) gives their format. A write of `abba` or `irq` to debugfs's `lockdep/inject` makes the checker report a possible deadlock or an interrupt inversion on locks of its own, to show that it reports ([debugfs(5)](../../../man/man5/debugfs.5)).
+Build the kernel with `make rach2-lockdep`, for `ARCH=i686` or `ARCH=x86_64`, and boot it in place of `kernel`. Read the reports from the kernel log, `dmesg` or the serial port, under the subsystem `lockdep`, and the checker's state from `/proc/lockdep` and `/proc/lockdep_stats`, which only this kernel has; [proc(5)](../../../man/man5/proc.5) gives their format. A write of `abba`, `irq` or `rcu` to debugfs's `lockdep/inject` makes the checker report a possible deadlock or an interrupt inversion on locks of its own, or a sleep in a read section, to show that it reports ([debugfs(5)](../../../man/man5/debugfs.5)).
 
 ## Results
 
@@ -21,7 +21,7 @@ The first lines of the other reports:
 * `recursive lock: X at .., already held at ..`: a class taken while held, without a subclass (`check_deadlock`, lockdep.c:3081).
 * `lock taken in an interrupt and with interrupts on: X in an interrupt at .., with interrupts on at ..` (`mark_lock_irq` and `valid_state`, lockdep.c:4024).
 * `interrupt inversion: I, taken in an interrupt at .., is taken before E, held with interrupts on at ..`: an order that lets an interrupt wait on a lock its own processor holds (`check_irq_usage`, lockdep.c:2839).
-* `sleep at .. under spinlock S at ..`, `sleeping lock M at .. under spinlock S at ..`, and the same with `in an interrupt` or `with interrupts off`.
+* `sleep at .. under spinlock S at ..`, `sleeping lock M at .. under spinlock S at ..`, and the same with `in an interrupt`, `in an RCU read section begun at ..` or `with interrupts off`. A service point in a read section is reported as a sleep.
 * `big lock at .. under spinlock S at ..`.
 * `lock without a class: ADDR taken at .., keyed by its address`: a lock in allocated memory that no `spin_lock_init` reached.
 * `release of a lock not held: X at ..` and `lock not held: X at ..`, the second from `lockdep_assert_held`.
@@ -36,7 +36,7 @@ A class prints as its name, `name/N` at subclass N, and `lock@0xKEY` when it has
 * `SPINLOCK_INIT_NAMED(name)` initialises a static spinlock, whose class is its own address, named `name`; `SPINLOCK_INIT` leaves it unnamed. `spin_lock_init(lock, name)` initialises a spinlock in an allocated record; every lock it initialises at one site belongs to one class, as Linux's `spin_lock_init` (include/linux/spinlock.h:331), since the macro declares a key at the site.
 * `spin_lock`, `spin_lock_nested(lock, n)`, `spin_trylock` and `spin_unlock` call `lockdep_acquire` and `lockdep_release`; `raw_spin_lock` and `raw_spin_unlock` do not, for the checker's own lock. Two locks of one class nest only at different subclasses (`spin_lock_nested`, include/linux/spinlock.h:221), each of which is a class of its own.
 * `lockdep_assert_held(lock)` reports, once for each site, a caller that does not hold the spinlock (include/linux/lockdep.h:285). `bkl_assert_held()` panics when the processor does not hold the big lock.
-* `lockdep_might_sleep(ip)`, `lockdep_bkl_acquire(ip)` and `lockdep_acquire` with `LOCKDEP_SLEEPING` are the hooks for sleeps, the big lock and sleeping locks. `kirq_restore` calls `lockdep_irqs_on` when it turns interrupts on.
+* `lockdep_might_sleep(ip)`, `lockdep_bkl_acquire(ip)` and `lockdep_acquire` with `LOCKDEP_SLEEPING` are the hooks for sleeps, the big lock and sleeping locks. `kirq_restore` calls `lockdep_irqs_on` when it turns interrupts on. `rcu_read_lock` and `rcu_read_unlock` call `lockdep_rcu_enter` and `lockdep_rcu_leave`, and `rcu_qs` calls `lockdep_rcu_quiet`.
 * `lockdep_proc_text` and `lockdep_stats_text` write the two files' texts, which `fs/procfs.c` serves.
 
 Each processor's `struct percpu` holds the spinlocks it holds, `lockdep_spin`, and each process's `struct process` the sleeping locks it holds, `lockdep`; neither field exists outside this kernel.

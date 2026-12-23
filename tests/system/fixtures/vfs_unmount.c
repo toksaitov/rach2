@@ -27,30 +27,31 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define VFS_FREE             0
-#define VFS_ACTIVE           2
-#define VFS_UNMOUNTING       3
-#define VFS_COVERED_PATH_MAX 256
-#define BLOCK_GONE           1
-#define BLOCK_WRITE_FAILED   2
-#define KLOG_INFO            0
-#define KLOG_WARN            1
-#define k_strlen             strlen
-#define k_memcpy             memcpy
+#define VFS_FREE                 0
+#define VFS_ACTIVE               2
+#define VFS_UNMOUNTING           3
+#define VFS_COVERED_PATH_MAX     256
+#define BLOCK_GONE               1
+#define BLOCK_WRITE_FAILED       2
+#define KLOG_INFO                0
+#define KLOG_WARN                1
+#define k_strlen                 strlen
+#define k_memcpy                 memcpy
 /* This model's permanent entries, the root and two others; the kernel has
  * more, and the rows need the three slots after them for mounts. */
-#define VFS_PERMANENT        3
+#define VFS_PERMANENT            3
 /* The flags of an unmount's walk, as vfs.c and vfs.h define them. */
-#define WALK_UNMOUNT         0x100
-#define VFS_WALK_MOUNT       0x20
-#define VFS_WALK_COVER       0x40
-#define VFS_WALK_NOFOLLOW    0x4
-#define VFS_UMOUNT_DIR       1
-#define VFS_UMOUNT_NOFOLLOW  2
-#define VFS_UMOUNT_FORCE     4
-#define LOG_PATH_MAX         96
-#define kmalloc              malloc
-#define kfree                free
+#define WALK_UNMOUNT             0x100
+#define VFS_WALK_MOUNT           0x20
+#define VFS_WALK_COVER           0x40
+#define VFS_WALK_NOFOLLOW        0x4
+#define VFS_UMOUNT_DIR           1
+#define VFS_UMOUNT_NOFOLLOW      2
+#define VFS_UMOUNT_FORCE         4
+#define LOG_PATH_MAX             96
+#define kmalloc                  malloc
+#define kfree                    free
+#define rcu_dereference(type, p) (p) /* one thread: a plain read (lib/rcu.h) */
 
 /* The parts of the kernel's structures that the unmount path reads. */
 struct block_device {
@@ -457,8 +458,21 @@ static uint32_t unmounts_draining;
 static int unmounts_wq;
 
 /* The unmounts that wait for a mount's operations, and their queue. */
-static uint32_t drain_waiters;
+static uint32_t drain_waiters[2];
 static int drain_wq;
+
+/** The place of the waits for `m` in `drain_waiters`: one for all here. */
+static uint32_t drain_slot(const struct vfs_mount *m)
+{
+    (void)m;
+    return 1;
+}
+
+/** The operations in flight on `m`, a count of the model's record. */
+static uint32_t vfs_mount_visits(const struct vfs_mount *m)
+{
+    return (uint32_t)m->inprogress;
+}
 
 /** Add `delta` to the count at `count`; the fixture has one thread. */
 static uint32_t mount_count_add(uint32_t *count, int delta)

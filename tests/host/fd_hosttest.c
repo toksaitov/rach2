@@ -1259,6 +1259,82 @@ static void numbers_given_back(void)
     race_teardown("the numbers given back leave nothing allocated");
 }
 
+extern void (*host_spin_hook)(struct spinlock *lock);
+
+/* How often a call took the table's lock since a row cleared the count, and
+ * what the rule of `fd_close_take` answers. */
+static int table_takes, leaves_first;
+
+/** Count a take of the raced table's lock. */
+static void count_takes(struct spinlock *lock)
+{
+    table_takes += lock == &race_first->fds->lock;
+}
+
+/** The rule a row gives `fd_close_take`, asked under the table's lock. */
+static int leaves_rule(const fd_entry_t *e)
+{
+    check(race_first->fds->lock.locked && (e->flags & FD_FLAG_RELEASING),
+          "the rule is asked of a claimed entry under the table's lock");
+    return leaves_first;
+}
+
+/**
+ * An open takes the table's lock once, to reserve its number, and a close
+ * once, when the rule lets the entry leave its slot first: the entry is then
+ * the caller's copy and the number free. A refused entry and one another
+ * sharer's call holds stay in their slots, as `fd_close_claim` leaves them.
+ */
+static void open_and_close_take_the_lock_twice(void)
+{
+    fd_entry_t *claimed = 0, taken;
+    struct open_file *ofd;
+    int fd;
+
+    check(race_setup() == 0, "two sharers for the takes of the lock");
+    current_proc = race_first;
+    host_spin_hook = count_takes;
+    table_takes = 0;
+    fd = fd_alloc(race_first->fds);
+    check(fd > race_fd && table_takes == 1, "a reservation takes the table's lock once");
+    ofd = fd_slot(race_first->fds, fd)->ofd;
+    fd_slot(race_first->fds, fd)->type = FD_TYPE_CONSOLE;
+    fd_install(race_first->fds, fd);
+    check(table_takes == 1 && fd_next_open(race_second->fds, fd) == fd,
+          "a publication takes no lock, and the other sharer finds the descriptor");
+    leaves_first = 0;
+    table_takes = 0;
+    check(fd_close_take(race_first->fds, fd, leaves_rule, &taken, &claimed) == 1 &&
+              claimed == fd_slot(race_first->fds, fd) && claimed->ofd == ofd,
+          "an entry the rule refuses is claimed in its slot");
+    claimed->flags = 0;
+    leaves_first = 1;
+    table_takes = 0;
+    check(fd_close_take(race_first->fds, fd, leaves_rule, &taken, &claimed) == 2 &&
+              table_takes == 1 && claimed == &taken && taken.ofd == ofd &&
+              taken.type == FD_TYPE_CONSOLE && ofd->refcount == 1,
+          "a close takes the lock once and has the entry with its description");
+    check(!fd_slot(race_first->fds, fd)->ofd && fd_holds_claim(0, &claimed) == -1 &&
+              fd_alloc(race_second->fds) == fd,
+          "the number is free before the description ends");
+    fd_ofd_unref(taken.ofd);
+    fd_free(race_second->fds, fd);
+    current_proc = race_second;
+    check(fd_get(race_second->fds, race_fd) != 0, "the second sharer's call holds a descriptor");
+    current_proc = race_first;
+    check(fd_close_take(race_first->fds, race_fd, leaves_rule, &taken, &claimed) == 0 &&
+              claimed == fd_slot(race_first->fds, race_fd) && claimed->ofd &&
+              fd_close_take(race_first->fds, race_fd, leaves_rule, &taken, &claimed) == -EBADF,
+          "an entry another call holds stays in its slot, closing");
+    check(fd_holds_claim(0, &claimed) == -1, "the close ends before the other call");
+    current_proc = race_second;
+    check(fd_holds_claim(0, &claimed) == race_fd, "the other call releases it");
+    fd_ofd_unref(claimed->ofd);
+    fd_free_after(race_second->fds, race_fd, claimed);
+    host_spin_hook = 0;
+    race_teardown("the takes of the lock leave nothing allocated");
+}
+
 /**
  * A dup2 by the other sharer between a lookup's first look and its hold
  * marks the old entry closing and gives the number a spare, so the second
@@ -1517,8 +1593,14 @@ static void remount_writers(void)
     check(fd_ofd_access(n, &ref2, 1) == -EROFS, "and the base itself does not");
     ref2.mnt = &bind2;
     base.mnt_rdonly = 0;
+    check(fd_ofd_access(w, &ref2, 1) == 0 && bind.writers == 0 && bind2.writers == 2,
+          "a reservation asked again through another bind counts through that one alone");
+    check(fd_mount_readonly_begin(&bind, 1) == 0 && fd_mount_readonly_begin(&bind2, 1) == -EBUSY,
+          "so the first bind may go read-only and the other may not");
+    fd_mount_readonly_end(&bind);
     fd_ofd_access_drop(n);
     fd_ofd_access_drop(w);
+    check(bind2.writers == 0 && base.writers == 0, "and no mount keeps a writer after the drops");
     check(fd_mount_readonly_begin(&base, 0) == 0 && fd_mount_readonly_begin(&base, 0) == -EBUSY,
           "with no writer the base's remount begins, and a second one is refused");
     check(fd_ofd_access(n, &ref, 1) == -EROFS, "a writer through a bind of the base is refused");
@@ -1826,6 +1908,7 @@ int main(void)
     shared_closes();
     lookup_races_close();
     numbers_given_back();
+    open_and_close_take_the_lock_twice();
     lookup_races_dup2();
     lookup_holds_during_dup2();
     lookup_races_growth();

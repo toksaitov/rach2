@@ -11,6 +11,7 @@
 #include "../hrtimer.h"
 #include "../lib/rcu.h"
 #include "../fs/fd.h"
+#include "../fs/walkseq.h"
 #include "../mm/vm.h"
 #include "../fpu.h"
 #include "percpu.h"
@@ -99,6 +100,9 @@ struct fs_struct {
      * and `..` stops there. */
     struct vfs_mount *root_mnt;
     void *root_node;
+    /* The changes of the two directories and the path, under the lock
+     * (`vfs_dirs_change`), for a walk without the big lock. */
+    struct walk_count dirs;
     /* Guards the members above, which change under the big lock and this,
      * for a walk that reads the root without the big lock (vfs.c). */
     struct spinlock lock;
@@ -443,6 +447,8 @@ struct process {
      * once it has slept checks it again (`vfs_stamp_still`). */
     uint64_t walk_stamp;
     int walk_stamp_on;
+    int walk_moved;     /* a stamp the thread asked of no longer held (`vfs_stamp_failed`) */
+    uint32_t walk_lost; /* how many of its stamps in a row no longer held (`vfs_seq_lost`) */
     /* The stamp a backend's open checks before its effects, set by the
      * call around the open and NULL otherwise (`vfs_consume_still`). */
     const struct vfs_stamp *walk_consume;

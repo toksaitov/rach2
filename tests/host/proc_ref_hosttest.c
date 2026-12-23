@@ -349,6 +349,12 @@ void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *head))
     } while (!__sync_bool_compare_and_swap(&rcu_queued, old, head));
 }
 
+/** The same: the model has no tick to wait for. */
+void call_rcu_hurry(struct rcu_head *head, void (*func)(struct rcu_head *head))
+{
+    call_rcu(head, func);
+}
+
 /** Run the callbacks queued so far once a grace period has passed after
  * them: at once while no reader runs, or once the reader has passed a
  * quiescent state since they were taken. The number run. */

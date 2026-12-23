@@ -112,6 +112,7 @@ static const struct vfs_ops nsfs_ops = {
     0, /* truncate */
     0, /* fsync */
     0, /* readdir */
+    0, /* iterate */
     0, /* create */
     0, /* unlink */
     0, /* mkdir */
@@ -159,7 +160,8 @@ static const struct vfs_ops nsfs_ops = {
     0, /* create_open */
     0, /* bmap */
     0, /* node_lock */
-    0, /* lookup_held */
+    0, /* lookup_rcu */
+    0, /* hold_unless_gone */
 };
 
 const struct vfs_type vfs_nsfs_type = {"nsfs", nsfs_mount, &nsfs_ops,       0, 1, 0, 0, 0,

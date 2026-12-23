@@ -1669,18 +1669,17 @@ static int check_bitmaps(struct ext2_check *c)
  * `links`, the count the check wrote, so that a later store of the node
  * does not write the old one back. Only a remount's check finds nodes in
  * memory; it runs with admission closed, so no operation changes the
- * count meanwhile. Takes `em->share_lock`, under which the hash changes.
+ * count meanwhile. Takes `em->table_lock`, under which the hash changes.
  */
 static void check_node_links(struct ext2_mount *em, uint32_t ino, uint32_t links)
 {
-    struct ext2_node *n;
-    uint32_t flags = spin_lock_irqsave(&em->share_lock);
+    uint32_t flags = ext2_table_lock(em);
+    struct ext2_node *n = ext2_node_find(em, ino);
 
-    n = ext2_node_find(em, ino);
     if (n) {
         n->nlink = links;
     }
-    spin_unlock_irqrestore(&em->share_lock, flags);
+    ext2_table_unlock(em, flags);
 }
 
 /**
