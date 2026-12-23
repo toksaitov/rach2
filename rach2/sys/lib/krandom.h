@@ -21,10 +21,9 @@
  * from the stream whatever its source: jitter is acceptable for address
  * randomization and the canary, not for keys.
  *
- * There is one generator, file-static, and it is not reentrant: draw from
- * it in system call context, where the timer does not switch processes, or
- * at boot, and never from an interrupt handler, whose draw could fall in
- * the middle of a block another draw is dispensing.
+ * There is one generator, file-static, under a spinlock of its own taken
+ * with interrupts off, so any context on any processor may draw from it and
+ * no byte is given out twice.
  *
  * Only krandom_seed() touches hardware, through arch_random, arch_cycles,
  * rtc_boot_epoch and kernel_ticks, so the whole file also compiles hosted,
@@ -43,7 +42,8 @@ void krandom_seed(void);
 uint32_t krandom_u32(void);
 
 /** Fill `n` bytes of `buf` with pseudo-random data. The bytes continue the
- * stream krandom_u32() draws from. */
+ * stream krandom_u32() draws from; beside another processor's draw, a long
+ * one's are pieces of it. */
 void krandom_bytes(void *buf, uint32_t n);
 
 /*

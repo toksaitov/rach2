@@ -42,7 +42,7 @@ The file has no code of its own for a host build. The host test gives `krandom_s
 
 ### Locking and context
 
-The state is static in `krandom.c` and has no lock. Every caller runs in process context, at boot or in a system call, and holds the big lock (`sys/proc/smp.h`), so two processors never draw at once. An interrupt handler nests inside the big lock on its own processor, and a draw from one could take bytes from the middle of a block another draw is reading; no handler calls `krandom`, and none may. For that reason TCP draws its key in `tcp_listen` and `tcp_connect`, in a system call, and not when a passive open chooses its sequence number, which happens in interrupt context as the SYN arrives.
+The state is static in `krandom.c`, under a spinlock of its own, `krandom`, taken with interrupts off, so that no two draws get one byte: `getrandom` and a UDP socket's choice of a port draw without the big lock (`sys/proc/smp.h`). `krandom_bytes` lets the lock go after each 256 bytes, so a long draw beside another processor's is pieces of the stream. Any context may draw, an interrupt handler among them; TCP draws its key in `tcp_listen` and `tcp_connect` all the same, before the first SYN needs it.
 
 ## Limits
 

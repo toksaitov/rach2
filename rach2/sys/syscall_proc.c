@@ -12260,8 +12260,10 @@ static long prctl_bset(unsigned long option, unsigned long cap)
  * Returns 0 or the value asked for; -EINVAL for any other option, a signal
  * past 64, a dumpable value other than 0 and 1, or arguments not as above;
  * -EFAULT for a pointer that cannot be read or written.
+ *
+ * The caller holds the big lock for an option `prctl_big` names.
  */
-long sys_prctl(isr_params_t *params)
+static long prctl_do(isr_params_t *params)
 {
     uintptr_t arg2 = SC_ARG(params, 1);
     unsigned long rest = SC_ARG(params, 2) | SC_ARG(params, 3) | SC_ARG(params, 4);
@@ -12354,6 +12356,49 @@ long sys_prctl(isr_params_t *params)
     default:
         return -EINVAL;
     }
+}
+
+/** Whether the prctl option `option` needs the big lock: those that change
+ * the credentials, the seccomp state, the process's or its address space's,
+ * the timer slack, two words on i686 that /proc reads, and the signal of a
+ * parent's end, which that end reads under the lock. The rest read or
+ * store a word or the name of the calling thread, which other threads read
+ * as Linux's do, or are no option at all. */
+static int prctl_big(unsigned long option)
+{
+    switch (option) {
+    case PR_SET_PDEATHSIG:
+    case PR_SET_CHILD_SUBREAPER:
+    case PR_SET_DUMPABLE:
+    case PR_SET_SECCOMP:
+    case PR_CAPBSET_DROP:
+    case PR_CAP_AMBIENT:
+    case PR_SET_SECUREBITS:
+    case PR_SET_KEEPCAPS:
+    case PR_SET_THP_DISABLE:
+    case PR_SET_TIMERSLACK:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/** prctl(2), whose options `prctl_do` carries out: a thread that names
+ * itself or its memory (PR_SET_NAME, PR_SET_VMA, which is -EINVAL here), as
+ * a browser's do at each start, waits for no other processor's call. */
+long sys_prctl(isr_params_t *params)
+{
+    int big = prctl_big(SC_ARG(params, 0));
+    long rc;
+
+    if (big) {
+        bkl_enter();
+    }
+    rc = prctl_do(params);
+    if (big) {
+        bkl_exit();
+    }
+    return rc;
 }
 
 /* The versions of capget's and capset's header: the first has one word of
