@@ -114,19 +114,23 @@ Loop a found by reading that a directory's rename to a name just freed had the s
 | `namesmusl` on ext2 with 192 MiB, swap and four processors, 20 minutes, x86-64 | 09:37 | 41,517 renames, 10,131 unlinks, 12,481 renames of directories, 240,907 opens and 145,368 forks beside each other, no wrong name; `e2fsck -fn` finds the volume clean |
 | The same, i686 | 09:38 | 41,588 renames, 10,132 unlinks, 12,486 renames of directories, 229,345 opens and 124,511 forks, no wrong name; `e2fsck -fn` finds the volume clean |
 
-**The power cuts of names,** by seed, as cuts on x86-64 and on i686. `e2fsck` judges the volume each cut leaves, and every directory is read for two entries of one name, as `later/cut-backups` does; the cuts of `renames`, `renames-beside` and `update` are then mounted and judged again. No cut lost a synced file or left two entries of one name or a fault that a stop may not leave:
+**The power cuts of names,** by seed, as cuts on x86-64 and on i686. `e2fsck` judges the volume each cut leaves, and every directory is read for two entries of one name, as `later/cut-backups` does; the cuts of `renames`, `renames-beside` and `update` are then mounted and judged again; those three are cut at each write, so one seed covers them. `places` was run without its limit on the flushes, which this head must exceed: its 600 moves take 1759 flushes, where 72c024d67 took none, since each old name is on the disk before its file moves on. No cut lost a synced file or left two entries of one name or a fault that a stop may not leave:
 
-| Case | Seed 6315 | Seed 101 |
-|---|---|---|
-| `ops-deep` | 10,514 and 10,599 | 11,378 and 11,305 |
-| `ops-moves` | 10,333 and 10,742 | 10,150 and 10,018 |
-| `ops-root` | 21,405 and 21,456 | 21,274 and 21,375 |
-| `ops` | 13,309 and 13,274 | 13,444 and 13,426 |
-| `ops-pressure` | 13,288 and 13,329 | 13,410 and 13,584 |
-| `renames` | 2916 and 2916 |  |
-| `renames-beside` | 9913 and 9964 |  |
-| `saves` | 15,038 and 15,038 | 15,038 and 15,038 |
-| `names` | 3684 and 3684 | 3684 and 3684 |
-| `moves` | 6924 and 6924 | 6924 and 6924 |
-| `places` | 9912 and 9937 | 9936 and 9917 |
-| `update` | 1490 and 1490 |  |
+| Case | Seed 6315 | Seed 101 | Seed 202 | Seed 303 |
+|---|---|---|---|---|
+| `ops-deep` | 10,514 and 10,599 | 11,378 and 11,305 | 11,349 and 11,272 | 9860 and 10,014 |
+| `ops-moves` | 10,333 and 10,742 | 10,150 and 10,018 | 9710 and 9645 | 9316 and 9146 |
+| `ops-root` | 21,405 and 21,456 | 21,274 and 21,375 | 20,954 and 20,949 | 21,425 and 21,476 |
+| `ops` | 13,309 and 13,274 | 13,444 and 13,426 | 13,311 and 13,316 | 13,388 and 13,421 |
+| `ops-pressure` | 13,288 and 13,329 | 13,410 and 13,584 | 13,362 and 13,298 | 13,417 and 13,479 |
+| `renames` | 2916 and 2916 | | | |
+| `renames-beside` | 9913 and 9964 | | | |
+| `saves` | 15,038 and 15,038 | 15,038 and 15,038 | 15,038 and 15,038 | 15,038 and 15,038 |
+| `names` | 3684 and 3684 | 3684 and 3684 | 3684 and 3684 | 3684 and 3684 |
+| `moves` | 6924 and 6924 | 6924 and 6924 | 6924 and 6924 | 6924 and 6924 |
+| `places` | 9912 and 9937 | 9936 and 9917 | 9913 and 9913 | 9913 and 9913 |
+| `update` | 1490 and 1490 | | | |
+
+The cuts ended at 10:34 (UTC+6), 865,772 in all over both architectures, and no part of the proof has failed on this head. The second installation is this commit with the reading ahead.
+
+A load for inotify, written after the proof, found on this head a fault older than the branch: `close` can return while another thread's open keeps the file open, so that a program just written and closed may fail to start with `ETXTBSY`. `later/freed-descriptor` repairs it for the installation after this one.
