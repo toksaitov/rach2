@@ -120,6 +120,11 @@ int work_delay(struct workq *queue, struct work *work, int64_t ns);
  * still, so the record stays. Contexts as `work_queue`. */
 int work_cancel(struct work *work);
 
+/** Whether `work` waits for its time or for a thread, so that `fn` runs again
+ * after a run under way. It says so only for the moment, unless the caller
+ * keeps out whoever queues or cancels the work. Contexts as `work_queue`. */
+int work_pending(struct work *work);
+
 /**
  * `work_cancel`, and wait until `fn` has returned: after it `fn` neither runs
  * nor will, until somebody queues the work again, and the record may be

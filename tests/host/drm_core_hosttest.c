@@ -101,7 +101,7 @@ int32_t virtio_gpu_probe(void)
 }
 
 /** The commit worker, which no row here needs. */
-int32_t drm_atomic_worker_start(void)
+int32_t drm_atomic_queues_start(void)
 {
     return 0;
 }

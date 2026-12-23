@@ -23,6 +23,7 @@
  * fuzz-deps: tests/host/compat/fd_flat.c tests/host/compat/bkl_none.c
  * fuzz-deps: tests/host/compat/mutex_none.c tests/host/compat/walkseq_host.c
  * fuzz-deps: tests/host/compat/hrtimer_host.c
+ * fuzz-deps: tests/host/compat/work_host.c
  *
  * The kernel's own sources are linked whole, each its own unit, and vkms
  * is included here, so that the harness reaches its composer and clock.
@@ -80,6 +81,7 @@
 #include "syscall.h"
 #include "timer.h"
 #include "../host/compat/hrtimer_host.h"
+#include "../host/compat/work_host.h"
 #include "../fuzz/fuzz.h"
 
 extern void *calloc(unsigned long count, unsigned long size);
@@ -881,6 +883,16 @@ static void start(void)
         }
         debugfs_vops.put(&dfs_mnt, node);
     }
+}
+
+/** Run what the display has queued, and return how many commits' tails,
+ * drivers' works and hotplug events ran. */
+static int drm_atomic_commit_work(void)
+{
+    int was = drm_works_ran;
+
+    works_pass();
+    return drm_works_ran - was;
 }
 
 /** Let `frames` frames of a 60 Hz clock pass, a millisecond at a time:

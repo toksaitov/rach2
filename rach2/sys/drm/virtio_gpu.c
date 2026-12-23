@@ -3267,8 +3267,8 @@ static void vgpu_display_changed(struct virtio_gpu_device *vg)
     virtio_config_write(vg->vdev, VIRTIO_GPU_CONFIG_EVENTS_CLEAR, &clear, sizeof(clear));
 }
 
-/** Whether some device has a display change pending. */
-static int work_pending(void *arg)
+/** Whether some device has something for the worker. */
+static int worker_wanted(void *arg)
 {
     int i;
 
@@ -3305,7 +3305,7 @@ static void vgpu_worker(void)
     arch_irq_enable();
     for (;;) {
         sched_service_point();
-        (void)wq_wait_event_idle(&vgpu_wake, work_pending, NULL);
+        (void)wq_wait_event_idle(&vgpu_wake, worker_wanted, NULL);
         for (i = 0; i < VGPU_DEVICES; i++) {
             vg = vgpu_devices[i];
             if (vg && !vg->dead) {

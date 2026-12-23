@@ -257,7 +257,7 @@ int32_t drm_dev_register(struct drm_device *dev)
     if (i == DRM_MAX_DEVICES) {
         return -ENOSPC;
     }
-    (void)drm_atomic_worker_start();
+    (void)drm_atomic_queues_start();
     /* Linux's fixup_encoder_possible_clones: an encoder clones at least
      * with itself, which kms_setmode needs of every encoder it drives. */
     for (j = 0; j < dev->mode_config.num_encoder; j++) {
