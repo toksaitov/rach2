@@ -1,31 +1,33 @@
 #!/bin/sh
 #
 # run.sh: the eighth install on the LENOVO in its verbs, by install.sh,
-# trykernel.sh and step.sh beside it, which hold the values and the steps. While
-# install.sh names no new system, try and untry alone run.
+# trykernel.sh and step.sh beside it, which hold the values and the steps, and
+# after it the starts of one kernel alone on the system that it left.
 #
-# Usage: run.sh try DAY
-#        run.sh untry
-#        run.sh load
+# Usage: run.sh load
 #        run.sh trial DAY
 #        run.sh commit
 #        run.sh back
+#        run.sh try DAY SHA256
+#        run.sh untry SHA256
 #
-# try      the new kernel alone, for one start, on the installed system under
-#          another path: loads that system's paths and the kernel's file, then
-#          before, install and check trial, by trykernel.sh. DAY, YYYY-MM-DD, is
-#          the day the sign-ins were copied, which must be the machine's.
-# untry    from that trial to the installed system and kernel: restart, check old
-#          and undo.
 # load     copies the new system's paths and the kernel's file from the testing
 #          host to the machine and compares each with its digest. It writes
 #          nothing of the boot. The installed system must run, not a trial.
 # trial    one start of the new system and kernel: before, install and check
-#          trial.
+#          trial. DAY, YYYY-MM-DD, is the day the sign-ins were copied, which
+#          must be the machine's.
 # commit   the install, on a trial that passed: commit, check new, accept and
 #          volumes.
 # back     from the trial, or from any later start, to the system and the kernel
 #          of before: undo and check old, twice.
+# try      once the install stands: the kernel with the digest SHA256 alone, for
+#          one start, on the installed system under another path. Loads that
+#          system's paths and the kernel's file, k- and the digest's first twelve
+#          digits beside the exports, then before, install and check trial, by
+#          trykernel.sh.
+# untry    from that trial to the installed system and kernel: restart, check old
+#          and undo.
 #
 # A verb ends with the status of the first command that fails; install.sh's
 # header says what starts next then, and `sh install.sh last` what the last step
@@ -53,6 +55,10 @@ value()
 }
 
 old=$(value OLD) new=$(value NEW) twin=$(value NEW '    ') want=$(value NEW_KERNEL)
+case "${1:-} $#" in
+    "try 3") old=$new want=$3 ;;
+    "untry 2") want=$2 ;;
+esac
 [ -n "$old" ] && [ -n "$twin" ] && [ ${#want} -eq 64 ] || fail "install.sh has not its values"
 short=$(echo "$want" | cut -c1-12)
 file=/data/trial/kernel-$short
@@ -76,18 +82,18 @@ load()
 }
 
 case ${1:-} in
-    load | trial | commit | back)
-        [ -n "$new" ] || fail "the eighth install has no system yet; only try and untry run" ;;
+    load | trial | commit | back | try)
+        [ -n "$new" ] || fail "the eighth install has no system yet" ;;
 esac
 
 export NEW_KERNEL="$want"
 case "${1:-} $#" in
-    "try 2")
-        load "$twin" f9670a03b2ac3a3d001867b975a6c1ce84dc5f6ae59b0263b12ae95156738a9d 5 13472 1084
+    "try 3")
+        load "$twin" 850c77aca7e408272a745d5d7ad4642e10e091e1368f2a956bbbaf6e080ac9a4 5 13480 1084
         sh trykernel.sh before "$file" "$2"
         sh trykernel.sh install "$file" "$2"
         sh trykernel.sh check trial ;;
-    "untry 1")
+    "untry 2")
         sh trykernel.sh restart
         sh trykernel.sh check old
         sh trykernel.sh undo ;;

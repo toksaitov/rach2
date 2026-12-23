@@ -5,7 +5,7 @@
 # seventh part's, OLD with OLD_KERNEL. The values are below, in one place. The
 # new system's paths and the kernel's file KERNEL are on the machine already. It
 # sends step.sh there, whose header has the verbs. While NEW is empty there is
-# nothing to install: every verb is refused, and trykernel.sh alone runs.
+# nothing to install, and every verb is refused.
 #
 # Usage: install.sh before KERNEL DAY
 #        install.sh install KERNEL DAY [noncq]
@@ -104,8 +104,7 @@
 set -eu
 # What a later head of the branch changes: the digest of the kernel's file, the
 # system's path, and the head that both were built from, which goes into the
-# release's record. NEW must be another path than OLD; empty, it is not built yet,
-# and the kernel is the one that run.sh's try starts.
+# release's record. NEW must be another path than OLD; empty, it is not built yet.
 NEW_KERNEL=528b88b027892ef36072d7c5567eb78857b431ee8cee2322d281b764d5a49b7c
 NEW=/nix/store/1f96md79s509x9zqbnjvcdj2k0xq35x5-nixos-system-rach2-27.05pre-git
 COMMIT=220d4bf83b154204bb6ccfb3671cf84163631c0f
@@ -115,14 +114,16 @@ OLD_KERNEL=aacdccc15c52a02d60fc53fc3fb5bea5ba78601d3f82b828404b08d66eb2c16a
 PREVIOUS=/nix/store/pihwm8jrsqsl2wc6x0ll0wcxls2h73kp-nixos-system-rach2-27.05pre-git
 NAME=fixup-5abdd7f231-8
 me=install.sh
-# trykernel.sh tries one kernel, whose digest is TRYKERNEL, on OLD before this
-# install. NEW is then OLD under another path: built from its commit, 39723e030,
-# with an empty line more at the end of nix/Readme.md. Once this install stands,
-# such a trial needs its values and a system of that kind.
+# trykernel.sh tries one kernel, whose digest is TRYKERNEL, on the system of this
+# install once it stands, which OLD then is. NEW is that system under another
+# path: built from COMMIT with an empty line more at the end of nix/Readme.md.
 if [ -n "${TRYKERNEL:-}" ]; then
-    NEW=/nix/store/wrhlx6kjgcf00y2ia8ymkx2i1vzqmh61-nixos-system-rach2-27.05pre-git
+    PREVIOUS=$OLD
+    OLD=$NEW
+    OLD_KERNEL=$NEW_KERNEL
+    NEW=/nix/store/pkakf3601g9mx0lfj2yird9kicsvqy0j-nixos-system-rach2-27.05pre-git
     NEW_KERNEL=$TRYKERNEL
-    NAME=trykernel-907qqb4l
+    NAME=trykernel-1f96md79
     me=trykernel.sh
 fi
 DIR=/data/nixos/$NAME
@@ -316,7 +317,7 @@ volumes()
     check new
 }
 
-[ -n "$NEW" ] || fail "the eighth install has no system yet; trykernel.sh tries its kernel alone"
+[ -n "$NEW" ] && [ -n "$OLD" ] || fail "the eighth install has no system yet"
 if [ -z "${RACH2_MACHINE_ADDRESS:-}" ] && [ -f ~/.config/rach2/machine ]; then
     # shellcheck source=/dev/null
     . ~/.config/rach2/machine
