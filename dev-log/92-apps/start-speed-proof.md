@@ -51,3 +51,4 @@ The repair is in `rmdir` and in a rename of a directory over an emptied one, on 
 | Power cut `ops`, seed 6315, x86-64 | 08:34 | 13,315 cuts, no synced file lost |
 | Named cases of the file systems on the lock checker's kernels | 08:36 | 35 of 35 on each architecture; two reports, `mount` in `overlay.tmpfs` and `ext2 node` in `overlay.ext2`, which 58310f9c6 gives too |
 | Power cut `ops-moves`, seed 6315 | 08:36 | 9892 cuts on x86-64 and 9833 on i686, no synced file lost |
+| Named cases of the file systems, plain | 08:37 | 35 of 35 on each architecture |
