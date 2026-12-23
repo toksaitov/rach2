@@ -916,7 +916,7 @@ static void vnet_tx_reclaim(struct vnet_pair *p)
  * bytes, as Linux's driver does not pad: no wire is behind the device.
  * The pair is the running processor's, among those that carry sends, as
  * Linux's virtnet_set_affinity gives each processor a transmit queue.
- * Runs under `net_lock`, which nests, since a sender in a handler shares
+ * Runs under `net_link_enter`, which nests, since a sender in a handler shares
  * the pool.
  */
 static int vnet_tx(void *dev, const uint8_t *data, uint16_t len)
@@ -934,9 +934,9 @@ static int vnet_tx(void *dev, const uint8_t *data, uint16_t len)
         }
         return NETDEV_TX_DROPPED;
     }
-    flags = net_lock();
+    flags = net_link_enter();
     if (!v->up) {
-        net_unlock(flags);
+        net_link_leave(flags);
         return NETDEV_TX_DROPPED;
     }
     p = &v->pairs[(int)arch_cpu_id() % v->txpairs];
@@ -948,7 +948,7 @@ static int vnet_tx(void *dev, const uint8_t *data, uint16_t len)
     b = p->tx_free;
     if (!b) {
         v->tx_stalls++;
-        net_unlock(flags);
+        net_link_leave(flags);
         return NETDEV_TX_DROPPED;
     }
     k_memset(b->data, 0, v->hdr);
@@ -957,14 +957,14 @@ static int vnet_tx(void *dev, const uint8_t *data, uint16_t len)
     sg.len = v->hdr + len;
     if (virtqueue_add(p->tx, &sg, 1, 0, b) != 0) {
         v->tx_stalls++;
-        net_unlock(flags);
+        net_link_leave(flags);
         return NETDEV_TX_DROPPED;
     }
     p->tx_free = b->next;
     p->tx_out++;
     v->tx_packets++;
     virtqueue_kick(p->tx);
-    net_unlock(flags);
+    net_link_leave(flags);
     return NETDEV_TX_OK;
 }
 

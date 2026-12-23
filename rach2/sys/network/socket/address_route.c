@@ -18,7 +18,7 @@ int net_addr_local(net_addr_t a)
 
     if (a.family != AF_INET6)
         return ip_is_local(a.v4);
-    flags = net_lock();
+    flags = net_enter();
     nd = netdev_owner6(a.v6);
     local = nd && nd->up && (!a.scope || a.scope == (uint32_t)nd->index) && netdev_holds6(nd, a.v6);
     net_unlock(flags);
@@ -63,7 +63,7 @@ int net_addr_source(net_addr_t bound, net_addr_t dst, int ifindex, net_addr_t *s
 
 int net_addr_local_in(const struct netns *ns, net_addr_t a, int dgram)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     const struct netns *was = ip_ns;
     int local;
 

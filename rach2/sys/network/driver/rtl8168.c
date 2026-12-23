@@ -1309,7 +1309,7 @@ static uint32_t r8168_tx_reclaim(void)
  * wire.
  *
  * The ring work runs under the driver's lock: the poll reclaims from the
- * same ring indices this advances. A send holds `net_lock` throughout, so
+ * same ring indices this advances. A send holds `net_link_lock` throughout, so
  * the driver lock can be released between waits for the chip without another
  * sender advancing the head. A panic's netconsole send tries the lock,
  * since the processor it stopped may hold it. A frame sent is looked after at
@@ -1328,10 +1328,10 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
     if (len == 0 || len > R8168_FRAME_MAX) {
         return NETDEV_TX_DROPPED;
     }
-    flags = net_lock();
+    flags = net_link_enter();
     if (k_panicking()) {
         if (!spin_trylock(&r8168_lock)) {
-            net_unlock(flags);
+            net_link_leave(flags);
             return NETDEV_TX_DROPPED;
         }
     } else {
@@ -1339,7 +1339,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
     }
     if (!r8168_up) {
         spin_unlock(&r8168_lock);
-        net_unlock(flags);
+        net_link_leave(flags);
         return NETDEV_TX_DROPPED;
     }
     /* Completion normally belongs to the poll; make room on a full ring. */
@@ -1366,7 +1366,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
         if (r8168_tx_ring[idx].opts1 & R8168_DESC_OWN) {
             r8168_tx_stalls++;
             spin_unlock(&r8168_lock);
-            net_unlock(flags);
+            net_link_leave(flags);
             return NETDEV_TX_DROPPED;
         }
     }
@@ -1395,7 +1395,7 @@ static int rtl8168_tx(void *dev, const uint8_t *data, uint16_t len)
     r8168_tx_packets++;
     spin_unlock(&r8168_lock);
     bkl_timer_by(&r8168_timer, (uint32_t)tick_count() + 1u);
-    net_unlock(flags);
+    net_link_leave(flags);
     return NETDEV_TX_OK;
 }
 

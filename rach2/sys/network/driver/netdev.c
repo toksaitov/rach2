@@ -281,7 +281,7 @@ int netdev_holds(const struct netdev *nd, uint32_t ip)
     if (ip == 0 || !nd) {
         return 0;
     }
-    flags = net_lock();
+    flags = net_enter();
     for (i = 0; i < nd->naddr2 && nd->ip2[i] != ip; i++) {
     }
     found = i < nd->naddr2 || nd->ip == ip;
@@ -291,7 +291,7 @@ int netdev_holds(const struct netdev *nd, uint32_t ip)
 
 int netdev_on_link(const struct netdev *nd, uint32_t ip)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int i, found;
 
     for (i = -1; i < nd->naddr2; i++) {
@@ -324,7 +324,7 @@ static uint32_t select_any(const struct netdev *nd, int scope)
     return 0;
 }
 
-/** Select a source from the address arrays under the caller's net_lock. */
+/** Select a source from the address arrays inside the caller's bracket. */
 static uint32_t source_locked(const struct netdev *nd, uint32_t hop, int scope)
 {
     uint32_t first = 0;
@@ -353,14 +353,14 @@ static uint32_t source_locked(const struct netdev *nd, uint32_t hop, int scope)
 
 uint32_t netdev_source(const struct netdev *nd, uint32_t hop, int scope)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     uint32_t src = source_locked(nd, hop, scope);
 
     net_unlock(flags);
     return src;
 }
 
-/** Check for an IPv4 address or local route under the caller's net_lock. */
+/** Check for an IPv4 address or local route inside the caller's bracket. */
 static int owns_locked(uint32_t ip)
 {
     int i, a;
@@ -377,7 +377,7 @@ static int owns_locked(uint32_t ip)
 
 int netdev_owns(uint32_t ip)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int found = owns_locked(ip);
 
     net_unlock(flags);
@@ -387,7 +387,7 @@ int netdev_owns(uint32_t ip)
 struct netdev *netdev_holder(uint32_t ip)
 {
     struct netdev *nd;
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int i, a;
 
     for (i = 0; ip && i < netdev_count(); i++) {
@@ -403,7 +403,7 @@ struct netdev *netdev_holder(uint32_t ip)
     return 0;
 }
 
-/** Check for a broadcast address or route under the caller's net_lock. */
+/** Check for a broadcast address or route inside the caller's bracket. */
 static int broadcast_locked(uint32_t ip)
 {
     int i, a;
@@ -425,7 +425,7 @@ static int broadcast_locked(uint32_t ip)
 
 int netdev_is_broadcast(uint32_t ip)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int found = broadcast_locked(ip);
 
     net_unlock(flags);

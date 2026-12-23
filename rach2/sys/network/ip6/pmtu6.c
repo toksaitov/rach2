@@ -28,8 +28,15 @@ struct pmtu6 {
 
 static struct pmtu6 pmtu6_table[PMTU6_ENTRIES];
 
+/** Whether `e` holds an estimate that has not aged out. */
+static int pmtu6_live(const struct pmtu6 *e)
+{
+    return e->mtu != 0 && (int32_t)((uint32_t)kernel_ticks - e->expires) < 0;
+}
+
 /** The entry of `dst` in the scope `ifindex` of the network namespace
- * `ip_ns`, or NULL; an entry found aged out is freed on the way. */
+ * `ip_ns`, or NULL. It changes nothing, since packets on several processors
+ * look at once. */
 static struct pmtu6 *pmtu6_find(const uint8_t *dst, int ifindex)
 {
     int i;
@@ -37,11 +44,7 @@ static struct pmtu6 *pmtu6_find(const uint8_t *dst, int ifindex)
     for (i = 0; i < PMTU6_ENTRIES; i++) {
         struct pmtu6 *e = &pmtu6_table[i];
 
-        if (e->mtu == 0) {
-            continue;
-        }
-        if ((int32_t)((uint32_t)kernel_ticks - e->expires) >= 0) {
-            e->mtu = 0;
+        if (!pmtu6_live(e)) {
             continue;
         }
         if (e->ns == ip_ns && e->ifindex == ifindex && ip6_equal(e->dst, dst)) {
@@ -93,7 +96,7 @@ void ip6_pmtu_lower(const uint8_t *dst, int ifindex, uint32_t mtu)
     for (i = 0; i < PMTU6_ENTRIES; i++) {
         struct pmtu6 *t = &pmtu6_table[i];
 
-        if (t->mtu == 0) {
+        if (!pmtu6_live(t)) {
             e = t;
             break;
         }

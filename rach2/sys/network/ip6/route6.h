@@ -99,12 +99,12 @@ void route6_address_removed(struct netdev *nd, int slot);
 struct netdev *route6_added_local(const uint8_t *dst);
 
 /** Copy the route's specified source and return one, or return zero
- * when ordinary source selection applies. Call under net_lock. */
+ * when ordinary source selection applies. Call inside a bracket. */
 int route6_preferred_source(const struct netdev *nd, const uint8_t *dst, uint8_t *src);
 
 /** Select a route through the rules for a datagram of no mark, including
  * its gateway and preferred source. An interface index of zero searches
- * every card. Call under net_lock. */
+ * every card. Call inside a bracket. */
 struct netdev *route6_resolve(const uint8_t *dst, int ifindex, struct route6_row *row);
 
 /**

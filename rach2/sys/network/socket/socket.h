@@ -715,7 +715,7 @@ void socket_put(struct socket *sock);
  * leaving in the scope `ifindex`: IPV6_MULTICAST_HOPS for a group, else
  * IPV6_UNICAST_HOPS, or with that at -1 the hop limit routers advertised
  * for the interface the route takes (`nd6_hop_limit`), 64 without one. The
- * caller holds `net_lock`.
+ * caller is in a bracket.
  */
 uint8_t socket_hops6(const struct socket *sock, const uint8_t *dst, int ifindex);
 

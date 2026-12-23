@@ -241,7 +241,7 @@ static int added_at(const struct netns *ns, int n, int tables, struct netdev_rt 
     return 0;
 }
 
-/** Enumerate the local routes of `ns` under the caller's net_lock. */
+/** Enumerate the local routes of `ns` inside the caller's bracket. */
 static int local_route_at(const struct netns *ns, int n, struct netdev_rt *out)
 {
     int i, a, bit;
@@ -274,7 +274,7 @@ static int local_route_at(const struct netns *ns, int n, struct netdev_rt *out)
 
 int netdev_local_route_at_in(const struct netns *ns, int n, struct netdev_rt *out)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int found = local_route_at(ns, n, out);
 
     net_unlock(flags);
@@ -299,7 +299,7 @@ int netdev_has_link_route(const struct netdev *nd, uint32_t dst, uint32_t mask)
     return 0;
 }
 
-/** Enumerate the main-table routes of `ns` under the caller's net_lock. */
+/** Enumerate the main-table routes of `ns` inside the caller's bracket. */
 static int route_at(const struct netns *ns, int n, struct netdev_rt *out)
 {
     int i, got;
@@ -322,7 +322,7 @@ static int route_at(const struct netns *ns, int n, struct netdev_rt *out)
 
 int netdev_route_at_in(const struct netns *ns, int n, struct netdev_rt *out)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int found = route_at(ns, n, out);
 
     net_unlock(flags);
@@ -336,7 +336,7 @@ int netdev_route_at(int n, struct netdev_rt *out)
 
 int netdev_route_other_at_in(const struct netns *ns, int n, struct netdev_rt *out)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int found = added_at(ns, n, TABLES_OTHER, out);
 
     net_unlock(flags);
@@ -402,7 +402,7 @@ static void table_take(const struct netns *ns, const struct netdev_rt *r, uint32
 /** The best route to `dst` in `table` of `ns`, as
  * `netdev_route_lookup_mark` says, into `*best`: 1, or 0 when the table has
  * none. The local table, whose addresses `ip_is_local` judges before a
- * lookup, has none here. The caller holds net_lock. */
+ * lookup, has none here. The caller is in a bracket. */
 static int table_best(const struct netns *ns, uint32_t table, uint32_t dst, int ifindex,
                       struct netdev_rt *best)
 {
@@ -423,8 +423,8 @@ static int table_best(const struct netns *ns, uint32_t table, uint32_t dst, int 
     return found;
 }
 
-/** Select a route of `ns` and its interface through the rules, under the
- * caller's net_lock. */
+/** Select a route of `ns` and its interface through the rules, inside the
+ * caller's bracket. */
 static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifindex, uint32_t mark,
                                    struct netdev_rt *best)
 {
@@ -487,7 +487,7 @@ static struct netdev *route_lookup(const struct netns *ns, uint32_t dst, int ifi
 struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t mark,
                                   struct netdev_rt *best)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct net_rule_walk walk;
     struct net_flow fl;
     struct netdev_rt r;
@@ -541,7 +541,7 @@ struct netdev *netdev_route_input(uint32_t dst, uint32_t src, int iif, uint32_t 
 struct netdev *netdev_route_lookup_mark(uint32_t dst, int ifindex, uint32_t mark,
                                         struct netdev_rt *best)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     struct netdev *nd;
 
     nd = route_lookup(ip_ns, dst, ifindex, mark, best);
@@ -554,7 +554,7 @@ struct netdev *netdev_route_lookup(uint32_t dst, int ifindex, struct netdev_rt *
     return netdev_route_lookup_mark(dst, ifindex, 0, best);
 }
 
-/** Check whether a gateway can be reached under the caller's net_lock. */
+/** Check whether a gateway can be reached, inside the caller's bracket. */
 static int gateway_reachable(const struct netdev *nd, uint32_t gw)
 {
     struct netdev_rt r;
@@ -576,7 +576,7 @@ static int gateway_reachable(const struct netdev *nd, uint32_t gw)
 
 int netdev_gateway_reachable(const struct netdev *nd, uint32_t gw)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int found = gateway_reachable(nd, gw);
 
     net_unlock(flags);
@@ -705,7 +705,8 @@ static struct netdev *generated_match(const struct netns *ns, struct netdev *nd,
     return 0;
 }
 
-/** Whether an interface of `ns` has the address `ip`, under net_lock. */
+/** Whether an interface of `ns` has the address `ip`. The caller is in a
+ * bracket. */
 static int owned(const struct netns *ns, uint32_t ip)
 {
     const struct netns *was = ip_ns;

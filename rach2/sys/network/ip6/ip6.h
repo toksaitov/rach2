@@ -287,7 +287,7 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len);
  * driver did not take a frame.
  *
  * The datagram is built in a buffer of this file's, so the caller has
- * interrupts off (`net_lock` in a system call).
+ * interrupts off (a bracket of net.h in a system call).
  */
 int ip6_tx(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh, const uint8_t *payload,
            uint16_t plen, uint8_t hlim);

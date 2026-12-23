@@ -13,35 +13,51 @@
  * the protocol layers convert to network order as they build packets.
  *
  * A TCP socket and its control block have a lock of their own
- * (socket/socklock.h). `net_lock` guards the rest of the stack: each layer
- * builds an outgoing packet in a buffer of its file (`eth_tx_frame`,
- * `ip_tx_buf` and `ip6_tx_buf`, which are each processor's own, `tcp_tx_buf`,
- * the ARP and ICMP buffers), each driver has one transmit ring, and every
- * packet reads the interfaces, the addresses, the routes, the neighbours, the
- * filters and the connections and walks the datagram sockets. So one processor
- * is in the stack at a time, with interrupts off, and it comes in one of two
- * ways, neither of which needs the big lock (../proc/smp.h):
+ * (socket/socklock.h). Everything else in the stack is used inside a bracket,
+ * with interrupts off, and there are two kinds:
  *
- *   * An arrival: a card's receive handler or thread, a drain of the loopback
- *     backlog, and the timers, TCP's and the others' (`NET_TIMER_INIT`). It may
- *     answer with an acknowledgement, a reset, an ARP reply or an ICMP
- *     message.
- *   * A call: `sendto`, `connect`, `listen`, a ping and the rest, which run
- *     with interrupts on and enter a bracket of `net_lock` and `net_unlock` for
- *     each use of the shared state. A call sends or touches the ARP cache only
- *     inside one.
+ *   * `net_lock`: this processor has the stack to itself, and no other is in a
+ *     bracket of either kind. It may change anything.
+ *   * `net_enter`: other processors may be in the stack too, each in a bracket
+ *     of this kind. It reads the interfaces, the addresses, the routes, the
+ *     rules, the filters and the bound sockets, which nobody can be changing,
+ *     and what it changes has a lock of its own, is a processor's own, or is an
+ *     atomic word.
+ *
+ * Each processor has a lock on a cache line of its own. `net_enter` takes the
+ * processor's own and `net_lock` takes all of them, so that packets on two
+ * processors share no line for it, and a change waits until every packet under
+ * way has gone by and finds no other: what it frees, no packet still reads. A
+ * pointer to an interface, a route or a binding is therefore good until its
+ * bracket ends, and no longer.
+ *
+ * `net_lock` may not be entered inside `net_enter`: two processors that did so
+ * at once would wait for each other for ever. The lock checker's kernel panics
+ * there. So a path enters by `net_enter` only when all that it can reach keeps
+ * the rule above, and by `net_lock` otherwise. By `net_enter` come the sends
+ * and receives of TCP and UDP, TCP's timer, the TCP segments and UDP datagrams
+ * the loopback delivers, and every function that only looks something up. By
+ * `net_lock` come the arrivals of the cards, the other deliveries and timers
+ * (`NET_TIMER_INIT`), and every change of what a packet reads. Neither needs
+ * the big lock (../proc/smp.h).
  *
  * What only calls change, the interfaces, addresses, routes and rules among it,
- * they change under the big lock and inside a bracket both, so a reader needs
- * either. What an arrival changes, any reader reads inside a bracket.
+ * they change under the big lock and inside a `net_lock` bracket both, so a
+ * reader needs the big lock or a bracket of either kind. What an arrival
+ * changes, any reader reads inside a bracket.
  *
- * The order of the locks is the big lock, `net_lock`, a TCP socket's spinlock
- * and then the locks of the tables and of the cards. Nobody waits for the big
- * lock, sleeps or copies from or to user memory inside a bracket. Brackets
- * nest on a processor, and most drivers' transmits take one around their
- * descriptors as well. The RTL8168 serializes its descriptors with its own
- * lock, and its deferred poll enters a bracket only around the input of a
- * batch.
+ * All that lies behind a card, the neighbours and the datagrams held for them,
+ * the frame being built and the driver's transmit, is for one processor at a
+ * time: whoever has the stack to itself, or in `net_enter` whoever has
+ * `net_link_lock`. A datagram takes it on its way out to a card.
+ *
+ * The order of the locks is the big lock, the bracket, a TCP socket's
+ * spinlock, `net_link_lock` and then the locks of the tables, of the queues and
+ * of the cards. Nobody waits for the big lock, sleeps or copies from or to user
+ * memory inside a bracket. Brackets nest on a processor, and most drivers'
+ * transmits take one around their descriptors as well. The RTL8168 serializes
+ * its descriptors with its own lock, and its deferred poll enters a bracket
+ * only around the input of a batch.
  */
 
 /* The address, mask and gateway the first interface takes when the boot
@@ -193,40 +209,75 @@ const char *net_error(void);
 void net_print_info(void);
 
 /**
- * Take the lock of the network stack, with interrupts off, for a bracket around
- * its shared state, and return the flags `net_unlock` restores at its end. A
- * bracket inside another on the same processor only counts. The rule for using
- * them is at the top of this file. The caller holds no lock that is taken
- * inside one, and does not sleep, copy from or to user memory or wait for the
- * big lock before the bracket ends.
+ * Enter a bracket in which this processor has the stack to itself, with
+ * interrupts off, and return the flags `net_unlock` restores at its end. A
+ * bracket inside another on the same processor only counts; the other is not
+ * `net_enter`'s. The rule for the brackets is at the top of this file. The
+ * caller holds no lock that is taken inside one, and does not sleep, copy from
+ * or to user memory or wait for the big lock before the bracket ends.
  */
 uint32_t net_lock(void);
+
+/** Enter a bracket beside the other processors' `net_enter` brackets, as
+ * `net_lock` enters one alone. Inside any other bracket it only counts, so a
+ * function that looks something up enters by this wherever it is called. */
+uint32_t net_enter(void);
+
+/** End a bracket of either kind. */
 void net_unlock(uint32_t flags);
 
-/** `net_lock`, unless another processor has the lock: 1 with the flags in
- * `*flags`, or 0 with nothing changed. For the network console, whose records
- * may come from code that holds a lock taken inside a bracket. */
+/** `net_lock`, unless another processor is in the stack or this one is in a
+ * `net_enter` bracket: 1 with the flags in `*flags`, or 0 with nothing changed.
+ * For the network console, whose records may come from code that holds a lock
+ * taken inside a bracket. */
 int net_trylock(uint32_t *flags);
 
-/** Whether this processor is inside a bracket. */
+/** Whether this processor is inside a bracket of either kind. */
 int net_lock_held(void);
 
+/** Whether this processor has the stack to itself. Interrupts are off. */
+int net_alone(void);
+
+/** Take, and give back, what lies behind the cards for this processor: nothing
+ * to do for one that has the stack to itself. It nests on a processor. The
+ * caller is inside a bracket and holds no lock of a table or a queue. */
+void net_link_lock(void);
+void net_link_unlock(void);
+
+/** Enter a bracket by `net_enter` with `net_link_lock` taken in it, and end
+ * both: for a driver's transmit and whatever else is called in a bracket or
+ * out of one. */
+uint32_t net_link_enter(void);
+void net_link_leave(uint32_t flags);
+
 /** Panic, in the lock checker's kernel, when the caller is outside a
- * bracket. */
+ * bracket, or for `net_assert_link` when it is in `net_enter`'s without
+ * `net_link_lock`. */
 #ifdef RACH2_LOCKDEP
 void net_assert_held(void);
+void net_assert_link(void);
 #else
 #define net_assert_held() ((void)0)
+#define net_assert_link() ((void)0)
 #endif
 
-/** The function of a timer of the stack: run its work inside a bracket, then
- * deliver what the loopback backlog holds (`ip_loop_drain`), outside it. */
+/** The function of a timer of the stack: run its work with the stack to itself,
+ * then deliver what the loopback backlog holds (`ip_loop_drain`), outside the
+ * bracket. */
 void net_timer_event(struct hrtimer *timer);
 
-/** The value of a timer that is not started and runs `run` inside a bracket,
- * charged to `row` of `bkl/tick`: a `struct bkl_timer` (../bkltimer.h) whose
- * lock is `net_lock` in place of the big lock, so that its starts, but
- * `bkl_timer_at` and the others of any context, are made inside one. */
+/** `net_timer_event` for work that keeps to the rule of `net_enter`. */
+void net_timer_event_beside(struct hrtimer *timer);
+
+/** The value of a timer that is not started and runs `run` in a `net_lock`
+ * bracket, charged to `row` of `bkl/tick`: a `struct bkl_timer`
+ * (../bkltimer.h) whose lock is that bracket in place of the big lock, so that
+ * its starts, but `bkl_timer_at` and the others of any context, are made
+ * inside one, or in `net_enter`'s under the lock of what the timer serves. */
 #define NET_TIMER_INIT(run, row) {HRTIMER_INIT(net_timer_event), (run), (row), 0, 0, 0, 0, 0, 0}
+
+/** `NET_TIMER_INIT` for work done in a `net_enter` bracket. */
+#define NET_TIMER_BESIDE_INIT(run, row) \
+    {HRTIMER_INIT(net_timer_event_beside), (run), (row), 0, 0, 0, 0, 0, 0}
 
 #endif /* _NET_H_ */

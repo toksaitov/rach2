@@ -403,7 +403,7 @@ void udp_error(net_addr_t local, net_addr_t remote, net_addr_t offender, const u
 /**
  * Choose the interface and source of a datagram from `sock` to the IPv6
  * `dst` under the control messages `opt`, into `*dst` and `*from`, as
- * `udp_tx` says. Returns 0 or a negative errno. The caller holds net_lock.
+ * `udp_tx` says. Returns 0 or a negative errno. The caller is in a bracket.
  */
 static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct net_txopt *opt,
                       net_addr_t *from)
@@ -441,7 +441,7 @@ static int udp_route6(const struct socket *sock, net_addr_t *dst, const struct n
  * and its source, which must be this machine's, or with none the socket's
  * bound address, else for a group IP_MULTICAST_IF's (`net_addr_mcast4`), as
  * Linux's udp_sendmsg chooses them. Returns 0 or a negative errno. The caller
- * holds net_lock.
+ * is in a bracket.
  */
 static int udp_route4(const struct socket *sock, net_addr_t dst, const struct net_txopt *opt,
                       net_addr_t *from, int *oif)
@@ -469,7 +469,7 @@ static int udp_route4(const struct socket *sock, net_addr_t dst, const struct ne
  * Sum and send the IPv6 datagram of `len` bytes at `buf`, its UDP header
  * first, from `from` to `dst` with the hop limit and class of the control
  * messages `opt`, else the socket's, and its multicast loop, as `udp_tx`
- * says. Returns what `ip6_tx_opts` returned. The caller holds net_lock.
+ * says. Returns what `ip6_tx_opts` returned. The caller is in a bracket.
  */
 static int udp_tx6(const struct socket *sock, net_addr_t from, net_addr_t dst, uint8_t *buf,
                    uint16_t len, const struct net_txopt *opt)
