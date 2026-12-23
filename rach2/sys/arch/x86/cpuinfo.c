@@ -10,6 +10,7 @@
 #include "pit.h"
 #include "smpboot.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../timer.h"
 #include "../../proc/percpu.h"
 
@@ -300,6 +301,60 @@ static uint32_t cache_kb(uint32_t max, uint32_t ext_max, int intel)
     return 0;
 }
 
+#define KEPT_MAX 48 /* leaf 4's or 0x8000001D's 16 parts, leaf 0xB's 8, and the rest */
+
+/* What CPUID has said of the processor's place and caches (`kept_id_sub`),
+ * under `kept_lock`. */
+static struct kept_id {
+    uint32_t leaf, sub;
+    uint32_t r[4]; /* EAX, EBX, ECX and EDX */
+} kept[KEPT_MAX];
+static int kept_count;
+static struct spinlock kept_lock = SPINLOCK_INIT_NAMED("cpuinfo_kept");
+
+/**
+ * `kcpu_id_sub` for a leaf that describes the machine and says the same for as
+ * long as the kernel runs: the instruction runs once for each `leaf` and `sub`
+ * and its answer is kept, as Linux keeps cacheinfo and the topology it reads at
+ * boot. Every name below /sys/devices/system/cpu asks for these, and in a
+ * guest each CPUID leaves for the hypervisor.
+ */
+static void kept_id_sub(uint32_t leaf, uint32_t sub, uint32_t *a, uint32_t *b, uint32_t *c,
+                        uint32_t *d)
+{
+    uint32_t flags = spin_lock_irqsave(&kept_lock);
+    struct kept_id asked, *k = kept;
+
+    while (k < kept + kept_count && (k->leaf != leaf || k->sub != sub)) {
+        k++;
+    }
+    if (k == kept + kept_count) {
+        k = kept_count < KEPT_MAX ? &kept[kept_count++] : &asked;
+        k->leaf = leaf;
+        k->sub = sub;
+        kcpu_id_sub(leaf, sub, &k->r[0], &k->r[1], &k->r[2], &k->r[3]);
+    }
+    if (a) {
+        *a = k->r[0];
+    }
+    if (b) {
+        *b = k->r[1];
+    }
+    if (c) {
+        *c = k->r[2];
+    }
+    if (d) {
+        *d = k->r[3];
+    }
+    spin_unlock_irqrestore(&kept_lock, flags);
+}
+
+/** `kept_id_sub` of a leaf that has no parts. */
+static void kept_id(uint32_t leaf, uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
+{
+    kept_id_sub(leaf, 0, a, b, c, d);
+}
+
 /** The bits needed to number `n` things, 0 for one: Linux's
  * get_count_order. */
 static uint32_t count_order(uint32_t n)
@@ -329,7 +384,7 @@ static void topology_widths(uint32_t *smt, uint32_t *pkg)
 
     *smt = 0;
     *pkg = 0;
-    kcpu_id(0, &max, &b, &c, &d);
+    kept_id(0, &max, &b, &c, &d);
     k_memcpy(vendor, &b, 4);
     k_memcpy(vendor + 4, &d, 4);
     k_memcpy(vendor + 8, &c, 4);
@@ -338,7 +393,7 @@ static void topology_widths(uint32_t *smt, uint32_t *pkg)
         for (sub = 0; sub < 8; sub++) {
             uint32_t type;
 
-            kcpu_id_sub(0xBu, sub, &a, &b, &c, &d);
+            kept_id_sub(0xBu, sub, &a, &b, &c, &d);
             type = (c >> 8) & 0xFFu;
             if (type == 0 || (b & 0xFFFFu) == 0) {
                 break;
@@ -355,28 +410,28 @@ static void topology_widths(uint32_t *smt, uint32_t *pkg)
         *smt = 0;
         *pkg = 0;
     }
-    kcpu_id(1, &a, &b, &c, &d);
+    kept_id(1, &a, &b, &c, &d);
     if (!(d & (1u << 28))) {
         return;
     }
     logical = (b >> 16) & 0xFFu;
-    kcpu_id(0x80000000u, &ext_max, 0, 0, 0);
+    kept_id(0x80000000u, &ext_max, 0, 0, 0);
     if (ext_max < 0x80000000u || ext_max > 0x8000FFFFu) {
         ext_max = 0;
     }
     if (same(vendor, "GenuineIntel") && max >= 4) {
-        kcpu_id_sub(4, 0, &a, 0, 0, 0);
+        kept_id_sub(4, 0, &a, 0, 0, 0);
         cores = ((a >> 26) & 0x3Fu) + 1;
         *pkg = count_order(logical);
         *smt = count_order(logical / cores);
     } else if (ext_max >= 0x80000008u) {
         uint32_t topoext;
 
-        kcpu_id(0x80000001u, 0, 0, &topoext, 0);
-        kcpu_id(0x80000008u, 0, 0, &c, 0);
+        kept_id(0x80000001u, 0, 0, &topoext, 0);
+        kept_id(0x80000008u, 0, 0, &c, 0);
         *pkg = ((c >> 12) & 0xFu) ? (c >> 12) & 0xFu : count_order((c & 0xFFu) + 1);
         if ((topoext & (1u << 22)) && ext_max >= 0x8000001Eu) {
-            kcpu_id(0x8000001Eu, 0, &b, 0, 0);
+            kept_id(0x8000001Eu, 0, &b, 0, 0);
             *smt = count_order(((b >> 8) & 0xFFu) + 1);
         }
     } else {
@@ -475,12 +530,12 @@ static int cache_source(void)
     char vendor[13];
     int amd;
 
-    kcpu_id(0, &max, &b, &c, &d);
+    kept_id(0, &max, &b, &c, &d);
     k_memcpy(vendor, &b, 4);
     k_memcpy(vendor + 4, &d, 4);
     k_memcpy(vendor + 8, &c, 4);
     vendor[12] = '\0';
-    kcpu_id(0x80000000u, &ext_max, 0, 0, 0);
+    kept_id(0x80000000u, &ext_max, 0, 0, 0);
     if (ext_max < 0x80000000u || ext_max > 0x8000FFFFu) {
         ext_max = 0;
     }
@@ -489,7 +544,7 @@ static int cache_source(void)
         return max >= 4 ? CACHE_LEAF4 : CACHE_NONE;
     }
     if (ext_max >= 0x80000001u) {
-        kcpu_id(0x80000001u, 0, 0, &topoext, 0);
+        kept_id(0x80000001u, 0, 0, &topoext, 0);
     }
     if ((!amd || (topoext & (1u << 22))) && ext_max >= 0x8000001Du) {
         return CACHE_TOPOEXT;
@@ -515,8 +570,8 @@ static void cache_legacy(uint32_t index, uint32_t r[3])
     if (index > 3) {
         return;
     }
-    kcpu_id(0x80000005u, 0, 0, &l1d, &l1i);
-    kcpu_id(0x80000006u, 0, 0, &l2, &l3);
+    kept_id(0x80000005u, 0, 0, &l1d, &l1i);
+    kept_id(0x80000006u, 0, 0, &l2, &l3);
     v = index == 0 ? l1d : index == 1 ? l1i : index == 2 ? l2 : l3;
     line = v & 0xFFu;
     if (v == 0 || line == 0) {
@@ -582,7 +637,7 @@ int cpuinfo_cache(int cpu, int index, struct cpu_cache *cache)
     if (source == CACHE_LEGACY) {
         cache_legacy((uint32_t)index, r);
     } else {
-        kcpu_id_sub(source == CACHE_LEAF4 ? 4u : 0x8000001Du, (uint32_t)index, &r[0], &r[1], &r[2],
+        kept_id_sub(source == CACHE_LEAF4 ? 4u : 0x8000001Du, (uint32_t)index, &r[0], &r[1], &r[2],
                     &r[3]);
     }
     if ((r[0] & 0x1Fu) == 0 || (r[0] & 0x1Fu) > 3) {
