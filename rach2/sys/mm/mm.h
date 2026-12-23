@@ -87,12 +87,13 @@ struct mm {
      * interrupts off. cow_lock covers the list; ptl covers their results. */
     struct spinlock cow_lock;
     struct cow_copy *cow_pending;
-    /* Changed by `paging_zap_device` and a truncation's cut, under the
-     * write lock, and by a write-back's write-protecting walk under the
-     * page-table lock as well (`paging_wrprotect_spaces`): a fault that let
-     * the lock go across a file's or a device's operation maps nothing if
-     * it moved meanwhile, and a fault that makes a shared page writable
-     * reads it again under the page-table lock. */
+    /* Changed under the page-table lock (`paging_zap_note`) by a walk that
+     * takes the pages of a device object or the end of a truncated file
+     * away, or a file's write access for its write-back, before it changes
+     * an entry: a fault that let the regions' lock go across a file's or a
+     * device's operation maps nothing if it moved meanwhile, and a fault
+     * that maps a device's page or makes a shared page writable reads it
+     * again under the page-table lock. */
     uint32_t zaps;
     /* The present entries reclaim took whose flush it left to its batch
      * (`struct unmap_batch`, paging.h), and how many of them a flush of the

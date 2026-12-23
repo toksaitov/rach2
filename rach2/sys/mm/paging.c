@@ -503,7 +503,7 @@ static int page_private(struct mm *mm, uintptr_t addr, int writable);
 static uint32_t frame_maps(uintptr_t frame);
 static int frame_get(uintptr_t phys);
 static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags,
-                         const uint32_t *seq);
+                         const uint32_t *seq, int ref);
 
 /** The entry of `dir`'s own table for the user address `addr`, or NULL where
  * there is no table. */
@@ -607,7 +607,7 @@ static pte_t entry_for(uint32_t prot, pte_t flags)
  */
 static int install_new(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags)
 {
-    return install_entry(mm, page, phys, flags, NULL);
+    return install_entry(mm, page, phys, flags, NULL, 0);
 }
 
 /**
@@ -641,10 +641,14 @@ static int fill_due(const struct mm *mm, uint32_t *flushed)
  * after it, and its store faults and marks it once more, as Linux's
  * do_shared_fault holds the folio's lock from page_mkwrite to the entry.
  * The walk moves the count under the page-table lock, under which it is
- * read here.
+ * read here. So does a zap of a device object, which may change a space
+ * that its caller holds to read, beside this fault: with `ref` the entry's
+ * reference to the frame is taken here too, in the same hold as the read of
+ * the count, before which the object keeps the frame and after which the
+ * zap finds the entry.
  */
 static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t flags,
-                         const uint32_t *seq)
+                         const uint32_t *seq, int ref)
 {
     uint32_t flushed = mm->late_flushed, lock = mm_ptl_lock(mm);
     pte_t *table = mmu_user_table(mm->dir, page, 1);
@@ -661,6 +665,9 @@ static int install_entry(struct mm *mm, uintptr_t page, uintptr_t phys, pte_t fl
         if (rc == 0) {
             const vma_t *r = vm_find(&mm->vm, page);
 
+            if (ref) {
+                frame_ref(phys);
+            }
             table[MMU_INDEX(page)] = PTE_ADDR((pte_t)phys) | (flags & (pte_t)PTE_FLAGS);
             rmap_entry(mm->dir, page, 0, table[MMU_INDEX(page)], rmap_list(r, phys));
             rss_count(mm->dir, rss_kind(r, phys), 1);
@@ -1109,7 +1116,7 @@ static int store_copy(struct mm *mm, uintptr_t page, uint32_t prot, uintptr_t ph
         return 0;
     }
     rc = install_entry(mm, page, copy,
-                       entry_for(prot, PTE_P | PTE_U | PTE_W | paging_prot_bits(prot)), &seq);
+                       entry_for(prot, PTE_P | PTE_U | PTE_W | paging_prot_bits(prot)), &seq, 0);
     if (rc != 0) {
         free_frame(copy);
         return rc > 0 ? -1 : 0;
@@ -1185,7 +1192,7 @@ static int shared_fault(struct mm *mm, const vma_t *vma, uintptr_t addr, int wri
     if (rc == 1 && write && private) {
         rc = store_copy(mm, page, prot, phys, seq, got > 0);
     } else if (rc == 1) {
-        rc = install_entry(mm, page, phys, flags, notify && write ? &seq : NULL);
+        rc = install_entry(mm, page, phys, flags, notify && write ? &seq : NULL, 0);
         if (rc == 0) {
             fault_count(got > 0);
             if (!write) {
@@ -1293,97 +1300,128 @@ static pte_t device_cache(uint32_t prot)
  * when a fault maps the whole region (`device_map_rest`), on the stack. */
 #define DEVICE_BATCH 64u
 
-/** Take the space at `i` off the list `s`, letting go of its hold; the last
- * space takes its place. */
-static void spaces_drop(struct vm_spaces *s, uint32_t i)
+/** Take the space at the place `i` off the list `s`, whose lock is held,
+ * and return it with the list's hold, which the caller lets go of
+ * (`mm_unhold`) once it has given the lock back. */
+static struct mm *spaces_take(struct vm_spaces *s, uint32_t i)
 {
     struct mm *mm = s->mm[i];
 
-    s->mm[i] = s->mm[--s->count];
-    mm_unhold(mm);
+    s->mm[i] = NULL;
+    while (s->count && !s->mm[s->count - 1u]) {
+        s->count--;
+    }
+    return mm;
 }
 
 /**
- * Add `mm` to the list `s` of a device object's spaces (vm.h) unless it is
- * on it, taking off the spaces whose last user has gone: 0, or -ENOMEM when
- * the list could not grow. The array grows by a new one, which the
- * allocation may sleep for, so the list is read again after it. The big
- * lock is held.
+ * Put `mm` at a free place of the list `s`, whose lock is held, unless it is
+ * on it: 1 when it is there now, 0 when the array has no room. A space
+ * whose last user has gone is taken off instead and returned in `*gone`,
+ * for the caller to let go of and look again.
+ */
+static int spaces_put(struct vm_spaces *s, struct mm *mm, struct mm **gone)
+{
+    uint32_t i, at = s->count;
+    int on = 0;
+
+    *gone = NULL;
+    for (i = 0; i < s->count; i++) {
+        if (!s->mm[i]) {
+            at = i;
+        } else if (!s->mm[i]->dir) {
+            *gone = spaces_take(s, i);
+            return 0;
+        } else if (s->mm[i] == mm) {
+            on = 1;
+        }
+    }
+    if (on) {
+        return 1;
+    }
+    if (at == s->cap) {
+        return 0;
+    }
+    mm_hold(mm);
+    s->mm[at] = mm;
+    if (at == s->count) {
+        s->count++;
+    }
+    return 1;
+}
+
+/**
+ * Add `mm` to the list `s` of a device object's or a file's spaces (vm.h)
+ * unless it is on it, taking off the spaces whose last user has gone: 0, or
+ * -ENOMEM when the list could not grow. The array grows by a new one, which the
+ * allocation may sleep for, so the list is read again after it.
  */
 static int spaces_add(struct vm_spaces *s, struct mm *mm)
 {
-    struct mm **grown;
-    uint32_t i, cap;
-    int found;
+    struct mm **room = NULL, **old, *gone;
+    uint32_t flags, cap = 0;
+    int on;
 
     for (;;) {
-        found = 0;
-        for (i = 0; i < s->count;) {
-            if (!s->mm[i]->dir) {
-                spaces_drop(s, i);
-            } else {
-                found |= s->mm[i] == mm;
-                i++;
+        old = NULL;
+        flags = spin_lock_irqsave(&s->lock);
+        if (cap > s->cap) {
+            if (s->count) {
+                k_memcpy(room, s->mm, s->count * sizeof(*room));
             }
+            old = s->mm;
+            s->mm = room;
+            s->cap = cap;
+            room = NULL;
         }
-        if (found) {
-            return 0;
-        }
-        if (s->count < s->cap) {
-            mm_hold(mm);
-            s->mm[s->count++] = mm;
-            return 0;
-        }
+        on = spaces_put(s, mm, &gone);
         cap = s->cap ? 2u * s->cap : 4u;
-        grown = kmalloc(cap * sizeof(*grown));
-        if (!grown) {
-            return -ENOMEM;
+        spin_unlock_irqrestore(&s->lock, flags);
+        kfree(old);
+        kfree(room);
+        room = NULL;
+        if (on) {
+            return 0;
         }
-        if (s->cap >= cap) {
-            kfree(grown); /* another thread grew it during the allocation */
+        if (gone) {
+            mm_unhold(gone);
+            cap = 0;
             continue;
         }
-        if (s->count) {
-            k_memcpy(grown, s->mm, s->count * sizeof(*grown));
+        room = kmalloc(cap * sizeof(*room));
+        if (!room) {
+            return -ENOMEM;
         }
-        kfree(s->mm);
-        s->mm = grown;
-        s->cap = cap;
     }
 }
 
-/** Add `mm` to the list of spaces the region's file `f` keeps, under the
- * big lock: a device object's (`vm_device_spaces`) or a disk file's for
- * its write-back (`wb_spaces`), neither of which keeps the other. 0, or
- * -ENOMEM. */
+/** Add `mm` to the list of spaces the region's file `f` keeps: a device
+ * object's (`vm_device_spaces`) or a disk file's for its write-back
+ * (`wb_spaces`), neither of which keeps the other. The caller holds `mm`'s
+ * regions' lock, which it lets go only after it has read the space's count
+ * of zaps, so that a walk that takes the space off the list, under that
+ * lock too, moves the count of a fault that met it there. 0, or -ENOMEM. */
 static int spaces_join(struct mm *mm, const struct vm_file *f)
 {
     struct vm_spaces *s = vm_device_spaces(f);
-    int rc;
 
     if (!s && f) {
         s = f->wb_spaces;
     }
-
-    if (!s) {
-        return 0;
-    }
-    bkl_enter();
-    rc = spaces_add(s, mm);
-    bkl_exit();
-    return rc;
+    return s ? spaces_add(s, mm) : 0;
 }
 
 void paging_spaces_free(struct vm_spaces *s)
 {
-    bkl_enter();
-    while (s->count) {
-        spaces_drop(s, s->count - 1u);
+    uint32_t i;
+
+    for (i = 0; i < s->count; i++) {
+        mm_unhold(s->mm[i]);
     }
     kfree(s->mm);
     s->mm = NULL;
+    s->count = 0;
     s->cap = 0;
-    bkl_exit();
 }
 
 int paging_spaces_fork(struct mm *child)
@@ -1457,14 +1495,9 @@ static void device_map_rest(struct mm *mm, uintptr_t page, struct vm_file *f, ui
             rc = -1;
         }
         for (i = 0; i < n; i++) {
-            int got = install_new(mm, at + i * PAGE_SIZE, phys[i], flags);
-
-            if (got < 0) {
+            if (install_entry(mm, at + i * PAGE_SIZE, phys[i], flags, &seq, 1) < 0) {
                 rc = -1;
                 break;
-            }
-            if (got == 0) {
-                frame_ref(phys[i]);
             }
         }
     }
@@ -1525,13 +1558,13 @@ static int device_fault(struct mm *mm, const vma_t *vma, uintptr_t addr)
         }
         return 0;
     }
-    rc = install_new(mm, page, phys,
-                     PTE_P | PTE_U | ((prot & VM_PROT_WRITE) ? PTE_W : 0) | paging_prot_bits(prot) |
-                         device_cache(prot));
+    rc = install_entry(mm, page, phys,
+                       PTE_P | PTE_U | ((prot & VM_PROT_WRITE) ? PTE_W : 0) |
+                           paging_prot_bits(prot) | device_cache(prot),
+                       &seq, 1);
     if (rc != 0) {
         return rc > 0 ? -1 : 0;
     }
-    frame_ref(phys);
     fault_count(0);
     if (vm_device_whole(f)) {
         device_map_rest(mm, page, f, prot);
@@ -6442,13 +6475,13 @@ static void wrprotect_user_range(struct mm *mm, struct flush_batch *b, uintptr_t
  * identity (`mm_note_anon`), which Linux's region keeps after truncation,
  * or take write access from it for MMN_PROTECT. A
  * write-protecting walk counts the space under way once, from before its
- * first region's notice to after its one flush, and moves its count of
- * zaps first, under the page-table lock, under which a fault that gives a
- * shared page write access reads it again before its entry
- * (`install_entry`, `shared_mkwrite`), so that a fault whose file's
- * `mkwrite` ran before this walk makes no entry writable after it. The
- * caller holds the space's regions' lock, or holds it to read and changes
- * it as it stands.
+ * first region's notice to after its one flush. The caller holds the space's
+ * regions' lock to write, or to read when its own caller held it so, and has
+ * moved the space's count of zaps (`paging_zap_note`) under the page-table
+ * lock, under which a fault that gives a shared page write access or maps a
+ * device object's reads it again before its entry (`install_entry`,
+ * `shared_mkwrite`), so that a fault whose file's `mkwrite` or whose
+ * object's `page` ran before this walk makes no such entry after it.
  */
 static void walk_space(struct mm *mm,
                        int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
@@ -6457,7 +6490,6 @@ static void walk_space(struct mm *mm,
     struct flush_batch b;
     const vma_t *r;
     uintptr_t lo, hi;
-    uint32_t lock;
     int begun = 0;
 
     for (r = vm_first(&mm->vm); r; r = vm_next(r)) {
@@ -6474,9 +6506,6 @@ static void walk_space(struct mm *mm,
         }
         if (!begun) {
             mmn_change_begin(mm);
-            lock = mm_ptl_lock(mm);
-            mm->zaps++;
-            mm_ptl_unlock(mm, lock);
             batch_start(&b, mm->dir);
             begun = 1;
         }
@@ -6528,7 +6557,7 @@ again:
             walk_again();
             goto again;
         }
-        mm->zaps++;
+        paging_zap_note(mm);
         walk_space(mm, match, arg, MMN_TRUNCATE);
         if (taken) {
             mmap_unlock(mm);
@@ -6587,6 +6616,65 @@ void paging_zap_device(const void *obj, uint32_t pgoff, uint32_t count)
     paging_zap_where(zap_device_match, &z);
 }
 
+/**
+ * Change each space on the list `s` once, for `paging_zap_spaces` and
+ * `paging_wrprotect_spaces`, as `walk_space` does with `match` and `event`;
+ * `*seen`, in `arg`, is what `match` sets when a region of the space keeps
+ * the list. No lock is held from one space to the next but the caller's own,
+ * and none is needed: a space keeps its place on the list (`spaces_take`),
+ * and one that joins behind the walk does so before it asks the object for a
+ * page or the file for a mark (`spaces_join`), which waits for the caller's
+ * lock and then finds what the change left. Each is changed under its
+ * regions' lock held to write, as `zap_lock` takes it, and leaves the list
+ * under that lock when no region of it keeps the list or its last user has
+ * gone. A fault that let the lock go before the walk took it met the space
+ * on the list, and the count of zaps, moved here for each space, has it
+ * begin again and join once more.
+ */
+static void walk_listed(struct vm_spaces *s,
+                        int (*match)(const struct vma *r, void *arg, uintptr_t *lo, uintptr_t *hi),
+                        void *arg, int *seen, int event)
+{
+    struct mm *mm, *gone;
+    uint32_t i, flags;
+    int taken;
+
+    for (i = 0;; i++) {
+        flags = spin_lock_irqsave(&s->lock);
+        while (i < s->count && !s->mm[i]) {
+            i++;
+        }
+        mm = i < s->count ? s->mm[i] : NULL;
+        if (mm) {
+            mm_hold(mm);
+        }
+        spin_unlock_irqrestore(&s->lock, flags);
+        if (!mm) {
+            return;
+        }
+        taken = !mmap_held(mm, 0);
+        if (taken) {
+            mmap_write_lock(mm);
+        }
+        paging_zap_note(mm);
+        *seen = 0;
+        if (mm->dir) {
+            walk_space(mm, match, arg, event);
+        }
+        gone = NULL;
+        flags = spin_lock_irqsave(&s->lock);
+        if (!*seen && i < s->count && s->mm[i] == mm) {
+            gone = spaces_take(s, i);
+        }
+        spin_unlock_irqrestore(&s->lock, flags);
+        if (taken) {
+            mmap_unlock(mm);
+        }
+        mm_unhold(gone);
+        mm_unhold(mm);
+    }
+}
+
 /** What `paging_zap_spaces` unmaps in a space: each region of an object of
  * the list `s`, whole, or with `z.obj` set the part `zap_device_match`
  * picks; `seen` says a region of an object of the list was met. */
@@ -6614,47 +6702,15 @@ static int zap_listed_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t 
     return 1;
 }
 
-/** As `walk_where`, over the spaces of the list alone: a wait for a space's
- * lock may let the big lock go, as `walk_again` does once the walk has held
- * it 2 ms, and the walk starts again from the first, so
- * that its last pass runs whole under the big lock. The list changes only
- * under the big lock, and a fault adds its space under it before it reads
- * the count of zaps (`device_fault`), so a space taken off here, which has
- * no region of the objects or has ended, is added again before its next
- * such fault reads the count. */
 void paging_zap_spaces(struct vm_spaces *s, const void *obj, uint32_t pgoff, uint32_t count)
 {
     struct zap_listed l;
-    struct mm *mm;
-    uint32_t i;
-    int taken;
 
-    bkl_assert_held();
     l.s = s;
     l.z.obj = obj;
     l.z.first = pgoff;
     l.z.end = count > 0xFFFFFFFFu - pgoff ? 0xFFFFFFFFu : pgoff + count;
-again:
-    for (i = 0; i < s->count;) {
-        mm = s->mm[i];
-        if (zap_lock(mm, &taken) < 0) {
-            walk_again();
-            goto again;
-        }
-        mm->zaps++;
-        l.seen = 0;
-        if (mm->dir) {
-            walk_space(mm, zap_listed_match, &l, MMN_TRUNCATE);
-        }
-        if (taken) {
-            mmap_unlock(mm);
-        }
-        if (l.seen) {
-            i++;
-        } else {
-            spaces_drop(s, i);
-        }
-    }
+    walk_listed(s, zap_listed_match, &l, &l.seen, MMN_TRUNCATE);
 }
 
 /** What `paging_wrprotect_spaces` takes write access from in a space: the
@@ -6680,45 +6736,14 @@ static int wb_listed_match(const vma_t *r, void *arg, uintptr_t *lo, uintptr_t *
     return region_part(r, l->first, l->end, lo, hi);
 }
 
-/** As `paging_zap_spaces`, taking write access: the list changes only
- * under the big lock, and a store's fault adds its space under it before
- * the file's `mkwrite` marks a page (`shared_fault`, `shared_mkwrite`),
- * which waits for the file's lock that the caller holds. So a fault that
- * marked a page of the range before this walk has its space on the list,
- * whose count of zaps the walk moves, and a fault that marks one after it
- * marks it again; a space taken off, which has no region of the file, is
- * added again before its next store's mark. */
 void paging_wrprotect_spaces(struct vm_spaces *s, uint32_t first, uint32_t end)
 {
     struct wb_listed l;
-    struct mm *mm;
-    uint32_t i;
-    int taken;
 
-    bkl_assert_held();
     l.s = s;
     l.first = first;
     l.end = end;
-again:
-    for (i = 0; i < s->count;) {
-        mm = s->mm[i];
-        if (zap_lock(mm, &taken) < 0) {
-            walk_again();
-            goto again;
-        }
-        l.seen = 0;
-        if (mm->dir) {
-            walk_space(mm, wb_listed_match, &l, MMN_PROTECT);
-        }
-        if (taken) {
-            mmap_unlock(mm);
-        }
-        if (l.seen) {
-            i++;
-        } else {
-            spaces_drop(s, i);
-        }
-    }
+    walk_listed(s, wb_listed_match, &l, &l.seen, MMN_PROTECT);
 }
 
 /** The tables of the new range are made first, so that the move cannot stop
