@@ -11,7 +11,7 @@
  *
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/fs/sleeplock.c rach2/sys/fs/ext2xattr.c
- * host-deps: tests/host/compat/spin_none.c
+ * host-deps: tests/host/compat/spin_none.c tests/host/compat/spinlock_host.c
  * host-deps: tests/host/compat/atomic_host.c tests/host/compat/bkl_held.c
  * host-deps: tests/host/compat/fsize_none.c tests/host/compat/ids_root.c
  * host-deps: tests/host/compat/walkseq_host.c
@@ -1330,6 +1330,8 @@ static void inode_rows(void)
     check(misses == 2, "whose bitmap and descriptor block a search meets and fetches");
     check((disk[6][0] & 1) && volume.free_inodes == 4 && ext2_le16(disk[2] + 14) == 4,
           "and the bit and the counts reach them");
+    check(sleep_lock_held(&n->lock), "and the caller has its lock");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 
     wide_volume();
@@ -1338,6 +1340,7 @@ static void inode_rows(void)
     check(inode_new(&volume, &file, S_IFREG_ | 0600, 1, &n) == 0 && misses == PLAN_TRIES,
           "a bitmap the cache keeps losing is met PLAN_TRIES times");
     check(disk[6][0] & 1, "and the last search reads it under the lock");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 
     wide_volume();
@@ -1346,6 +1349,7 @@ static void inode_rows(void)
           "an inode comes from a group whose bitmap a write-out holds");
     check(busy_waits == 1 && busy_gets == 0,
           "which the search waits for with no group's lock held");
+    ext2_node_unlock(n);
     nodes_free(&volume);
 }
 
@@ -1502,22 +1506,6 @@ static void inode_size_irq_row(void)
               "the big-lock reader finishes with the whole new size before the deferred interrupt");
         bkl_host_free = bkl_host_elsewhere = 0;
     }
-}
-
-/** Take `lock` with interrupts off: one thread, so nothing waits. */
-uint32_t spin_lock_irqsave(struct spinlock *lock)
-{
-    uint32_t flags = kirq_save();
-
-    lock->locked = 1;
-    return flags;
-}
-
-/** Give `lock` back. */
-void spin_unlock_irqrestore(struct spinlock *lock, uint32_t flags)
-{
-    lock->locked = 0;
-    kirq_restore(flags);
 }
 
 /**

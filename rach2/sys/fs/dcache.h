@@ -30,8 +30,7 @@ struct vfs_mount;
  * `dcache_lookup_rcu`, `dcache_name_of`, `dcache_count_hits` and
  * `dcache_counts` may run without the big lock; every other function runs
  * under it, since it calls the type's `lookup` or `put`, which may sleep and
- * come after the entry has left the lists, and since a forget keeps its place
- * in them across a moment without the cache lock.
+ * come after the entry has left the lists.
  */
 
 /* The bounds of the number of names kept, which grows with the machine's

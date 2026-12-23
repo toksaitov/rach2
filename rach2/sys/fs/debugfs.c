@@ -643,6 +643,7 @@ const struct vfs_ops debugfs_vops = {
     dfs_truncate, /* truncate */
     0,            /* fsync */
     dfs_readdir,
+    0,            /* iterate */
     0,            /* create */
     0,            /* unlink */
     0,            /* mkdir */

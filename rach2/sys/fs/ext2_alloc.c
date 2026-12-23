@@ -720,11 +720,28 @@ static int freed_take(struct ext2_mount *em, uint32_t g, uint32_t blk, uint32_t 
     }
     at = (ino - 1) % em->ipg;
     if (ext2_bit_first_clear(em, g, EXT2_INODE_BITMAP, at, at + 1, &clear) != 0 || clear != at ||
-        ext2_node_find(em, ino)) {
+        ext2_node_there(em, ino)) {
         return 0;
     }
     *i = at;
     return 1;
+}
+
+/** The first inode of group `g` at or after bit `from` and before `limit`
+ * whose bit is clear and whose number no node in memory has, into `*i`:
+ * `limit` when there is none. 0, or as `ext2_bit_first_clear`. */
+static int group_find_inode(struct ext2_mount *em, uint32_t g, uint32_t from, uint32_t limit,
+                            uint32_t *i)
+{
+    int rc;
+
+    for (;;) {
+        rc = ext2_bit_first_clear(em, g, EXT2_INODE_BITMAP, from, limit, i);
+        if (rc != 0 || *i >= limit || !ext2_node_there(em, g * em->ipg + *i + 1)) {
+            return rc;
+        }
+        from = *i + 1;
+    }
 }
 
 /**
@@ -752,31 +769,27 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
     if (em->inodes - base < limit) {
         limit = em->inodes - base;
     }
-    for (;;) {
-        rc = ext2_bit_first_clear(em, g, EXT2_INODE_BITMAP, from, limit, &i);
+    do {
+        rc = group_find_inode(em, g, from, limit, &i);
         if (rc != 0) {
             return rc;
         }
-        if (i >= limit || !ext2_node_find(em, base + i + 1)) {
-            break;
+        if (i >= limit) {
+            return -ENOSPC;
+        }
+        *turn = bit_turn(em, g, EXT2_INODE_BITMAP, i, 1);
+        if (*turn != 0 && !freed_take(em, g, *turn, &i)) {
+            return 1;
+        }
+        back = *turn;
+        *turn = 0;
+        rc = ext2_plan_has(em, gd_cache_block(em, g));
+        if (rc != 0) {
+            return rc;
         }
         from = i + 1;
-    }
-    if (i >= limit) {
-        return -ENOSPC;
-    }
-    *turn = bit_turn(em, g, EXT2_INODE_BITMAP, i, 1);
-    if (*turn != 0 && !freed_take(em, g, *turn, &i)) {
-        return 1;
-    }
-    back = *turn;
-    *turn = 0;
-    rc = ext2_plan_has(em, gd_cache_block(em, g));
-    if (rc != 0) {
-        return rc;
-    }
+    } while (!ext2_node_publish(em, n, base + i + 1));
     (void)ext2_plan_end(em);
-    ext2_node_publish(em, n, base + i + 1);
     ext2_node_share_group(em, n, g, 4);
     rc = bit_write(em, g, EXT2_INODE_BITMAP, i, 1, WRITE_UNFLUSHED);
     if (rc != 0) {
@@ -800,25 +813,26 @@ static int group_take_inode(struct ext2_mount *em, uint32_t g, int is_dir, struc
 /**
  * Allocate an inode for the new node `n` of `ext2_node_make`, in the group of
  * inode `parent_ino` when it has one free, else in the next group that has,
- * wrapping; an inode below `s_first_ino` is never given, and neither is one
- * in the hash, whose bit may be clear while it dies, so that nothing here
- * waits for a node. `n` is published under the number in one step with the
- * search, before the bit is set and the counts lowered, the group's
- * directory count raised for `is_dir`, and the caller writes the inode
- * initialised and names it, in that order. On a strict mount the bit and
- * the counts have no order between them, so the bitmap's write leaves the
- * disk's cache to the flush of the descriptor's, which puts both on the
- * medium before the inode is written. On a mount that writes back, a bitmap
- * holding a free's cleared bit not yet on the device is written first, with
- * no lock held, and the group searched again (`bit_turn`), so that the
- * table block that names the new inode waits for its bit. Under a plan
- * (`ext2_volume_get`) a bitmap or descriptor block the cache lacks is
- * -EAGAIN, met before `n` is published and anything changes; from there the
- * plan is over, so a block evicted meanwhile is read under the locks. Each
- * group is searched and changed under its lock, one at a time, as Linux's
- * `ext2_new_inode` sets the bit under `sb_bgl_lock`. 0, -ENOSPC, -EROFS once
- * a fault stopped the mount's allocations (`ext2_allocates`), or -errno, with
- * `n->ino` nonzero when `n` was published. The caller holds no group's lock.
+ * wrapping; an inode below `s_first_ino` is never given, and neither is one in
+ * the hash, whose bit may be clear while it dies, so that nothing here waits
+ * for a node; one that a lookup of a stale name put there since the search
+ * looked is passed over too (`ext2_node_publish`). `n` is published under the
+ * number in one step with the search, before the bit is set and the counts
+ * lowered, the group's directory count raised for `is_dir`, and the caller
+ * writes the inode initialised and names it, in that order. On a strict mount
+ * the bit and the counts have no order between them, so the bitmap's write
+ * leaves the disk's cache to the flush of the descriptor's, which puts both on
+ * the medium before the inode is written. On a mount that writes back, a bitmap
+ * holding a free's cleared bit not yet on the device is written first, with no
+ * lock held, and the group searched again (`bit_turn`), so that the table block
+ * that names the new inode waits for its bit. Under a plan (`ext2_volume_get`)
+ * a bitmap or descriptor block the cache lacks is -EAGAIN, met before `n` is
+ * published and anything changes; from there the plan is over, so a block
+ * evicted meanwhile is read under the locks. Each group is searched and changed
+ * under its lock, one at a time, as Linux's `ext2_new_inode` sets the bit under
+ * `sb_bgl_lock`. 0, -ENOSPC, -EROFS once a fault stopped the mount's
+ * allocations (`ext2_allocates`), or -errno, with `n->ino` nonzero when `n` was
+ * published. The caller holds no group's lock.
  */
 int ext2_inode_alloc(struct ext2_mount *em, uint32_t parent_ino, int is_dir, struct ext2_node *n)
 {

@@ -2525,6 +2525,7 @@ static const struct vfs_ops tmpfs_ops = {
     tmpfs_truncate,
     tmpfs_fsync,
     tmpfs_readdir,
+    0, /* iterate */
     tmpfs_create,
     tmpfs_unlink,
     tmpfs_mkdir,

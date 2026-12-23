@@ -1597,6 +1597,7 @@ static const struct vfs_ops mqfs_ops = {
     mqfs_truncate,
     0, /* fsync */
     mqfs_readdir,
+    0, /* iterate */
     mqfs_create,
     mqfs_unlink,
     0, /* mkdir */

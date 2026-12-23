@@ -2547,6 +2547,19 @@ int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vf
     return -EIO;
 }
 
+/** Fail the row: no row lists a directory below its 4 GiB. */
+int vfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                void *arg)
+{
+    (void)mnt;
+    (void)handle;
+    (void)cursor;
+    (void)put;
+    (void)arg;
+    check(0, "unexpected directory listing");
+    return -EIO;
+}
+
 /** No row puts a file in an epoll set, so a last close has no
  * registration to take. */
 void epoll_release_file(struct open_file *ofd)
@@ -2885,10 +2898,21 @@ const struct synth_owner *vfs_proc_dir_owner(const struct vfs_ref *ref)
 }
 
 /** No name is a mount point. */
-struct vfs_mount *vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
+int vfs_leaf_mount(struct vfs_mount *mnt, void *node, const char *name)
 {
     if (mnt == &fl_mount) {
-        return fl_leaf_mount(node, name);
+        return fl_leaf_mount(node, name) != NULL;
+    }
+    return 0;
+}
+
+/** No name enters a nameless mount; the model notes the look. */
+int vfs_leaf_named(struct vfs_mount *mnt, const void *node, const char *name)
+{
+    (void)node;
+    (void)name;
+    if (mnt == &fl_mount) {
+        fl_note("M");
     }
     return 0;
 }
@@ -3328,8 +3352,12 @@ int vfs_enter(struct vfs_mount *mnt)
     return -EBUSY;
 }
 
-/** Count a hold of the device row's node; fail any other row, which holds no
- * process's root. */
+/* The holds a pass has on the mapped files it writes back (`dshare_pass`),
+ * none once the rows are done. */
+static int pass_holds;
+
+/** Count a hold of the device row's node and a pass's of a mapped file; fail
+ * any other row, which holds no process's root. */
 void vfs_ref_hold(const struct vfs_ref *r)
 {
     if (r->mnt == &cwd_proc) {
@@ -3343,14 +3371,19 @@ void vfs_ref_hold(const struct vfs_ref *r)
         dev_holds++;
         return;
     }
+    if (r->mnt == &race_mount) {
+        pass_holds++;
+        return;
+    }
     check(0, "unexpected hold of a process's root");
 }
 
-/** Fail the row: no row gives a disk file's record a writer of its own,
- * whose node a put lets go. */
+/** The end of a pass's hold: no row gives a disk file's record a writer of
+ * its own, whose node a put would let go too. */
 void vfs_ref_put(struct vfs_ref *r)
 {
-    check(0, "unexpected put of a record writer's node");
+    check(r->mnt == &race_mount && pass_holds > 0, "unexpected put of a record writer's node");
+    pass_holds--;
     r->mnt = 0;
     r->node = 0;
 }
@@ -6794,6 +6827,7 @@ int main(int argc, char **argv)
     unlocked_open_one();
     protected_links();
     protected_creates();
+    check(pass_holds == 0, "a pass over a mapped file lets go of it");
     if (!failures) {
         printf("open-hosttest: result: pass: mounted truncation, loop handles and root removals\n");
     }
