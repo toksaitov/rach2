@@ -47,12 +47,18 @@ struct ready_queue {
     process_t *head, *tail;
     unsigned int count;    /* ready records, excluding the current and idle tasks */
     unsigned int rt_count; /* queued threads with an effective RT priority */
+    unsigned int curr_rt;  /* 1 while the current thread counts in `rt_running` */
 };
 static struct ready_queue run_queues[NR_CPUS];
 /* The queued threads with an effective RT priority on every queue, the sum
  * of the queues' `rt_count`, for the yield that takes no lock
  * (`sched_yield_alone`). */
 static unsigned int rt_queued;
+/* The ready records on every list, the sum of the lists' `count`, and the
+ * processors whose current thread is a real-time one that can run: with the
+ * fair class's `fair_nr_runnable`, the answer of `sched_nr_runnable`, which
+ * every wake and switch asks for. */
+static unsigned int ready_queued, rt_running;
 static uint32_t pick_count, pick_steps; /* selection attempts and entries examined, modulo 2^32 */
 /* Each processor's run-queue schedstats (`sched_rq_debug`), counted while
  * `fair_schedstats` is set, each by its own processor with interrupts off. */
@@ -195,6 +201,19 @@ static void sched_move(process_t *p, int cpu)
     }
 }
 
+/** Count processor `c`'s current thread again in `rt_running`, after another
+ * became current there, its class changed or it blocked. With sched_lock
+ * held. */
+static void sched_count_current(int c)
+{
+    const process_t *cur = cpu_table[c].current;
+    unsigned int rt = cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
+                      (cur->state == PROC_RUNNING || cur->state == PROC_READY);
+
+    rt_running += rt - run_queues[c].curr_rt;
+    run_queues[c].curr_rt = rt;
+}
+
 /** Unlink a queued process in constant work, with sched_lock held. */
 static void sched_remove(process_t *p)
 {
@@ -215,6 +234,7 @@ static void sched_remove(process_t *p)
         q->tail = p->ready_prev;
     }
     q->count--;
+    ready_queued--;
     q->rt_count -= p->ready_rt;
     rt_queued -= p->ready_rt;
     p->ready_rt = 0;
@@ -658,6 +678,7 @@ static void sched_link(process_t *p, int head)
         q->tail = p;
     }
     q->count++;
+    ready_queued++;
     p->ready_rt = sched_priority(p) != 0;
     q->rt_count += p->ready_rt;
     rt_queued += p->ready_rt;
@@ -915,6 +936,7 @@ void sched_adopt(process_t *p)
     p->state = PROC_RUNNING;
     p->on_cpu = 1;
     cpu_table[me].current = p;
+    sched_count_current(me);
     if (sched_fair_class(p) && p != cpu_table[me].idle) {
         sched_entity_init(p);
         fair_enqueue(p, FAIR_ENQ_RESTORE);
@@ -1070,7 +1092,7 @@ void init_sched(void)
     waits_held = 0;
     held_threads = NULL;
     pick_count = pick_steps = 0;
-    rt_queued = 0;
+    rt_queued = ready_queued = rt_running = 0;
     fair_init(NR_CPUS);
     fair_group_init();
     pelt_init();
@@ -1082,6 +1104,7 @@ void init_sched(void)
     for (c = 0; c < NR_CPUS; c++) {
         run_queues[c].head = run_queues[c].tail = NULL;
         run_queues[c].count = run_queues[c].rt_count = 0;
+        run_queues[c].curr_rt = 0;
         k_memset(&task_clocks[c], 0, sizeof(task_clocks[c]));
         k_memset(&fair_servers[c], 0, sizeof(fair_servers[c]));
         fair_servers[c].runtime = FAIR_SERVER_RUNTIME_NS;
@@ -1816,6 +1839,7 @@ static int sched_changed_locked(process_t *p)
         fair_reweight(p);
     }
     if (running && !idle) {
+        sched_count_current(c);
         kick = sched_class_running(p, c, fair);
     } else if (p->state == PROC_READY && (p->ready_linked || p->se.on_rq || p->sched_held)) {
         kick = sched_class_queued(p, c, fair);
@@ -1953,6 +1977,56 @@ int sched_wake_blocked(process_t *p)
     }
     spin_unlock_irqrestore(&p->pi_lock, flags);
     return kick;
+}
+
+/** The exchange claims the thread for one list and is a full barrier, as
+ * Linux's cmpxchg behind smp_mb__before_atomic (__wake_q_add,
+ * kernel/sched/core.c): the condition the caller changed is seen by a thread
+ * that a waker with an earlier claim wakes. */
+void sched_wake_list_add(struct wake_list *l, process_t *p)
+{
+    if (arch_atomic_cmpxchg_ptr((volatile uintptr_t *)&p->wake_next, 0, (uintptr_t)WAKE_LIST_END) !=
+        0) {
+        return;
+    }
+    proc_ref_get(p);
+    if (l->last) {
+        l->last->wake_next = p;
+    } else {
+        l->first = p;
+    }
+    l->last = p;
+}
+
+/* The wakes of a list whose interrupts are sent together. A processor
+ * interrupted at once would take the run queues' lock against the waker's
+ * next wakes, and be interrupted again for each that comes after its switch. */
+#define WAKE_LIST_KICK 16u
+
+/** The link is cleared before the wake, which takes the thread's lock, a
+ * full barrier: another waker that still found the thread listed changed its
+ * condition before this wake makes it ready to test it. */
+void sched_wake_list(const struct wake_list *l)
+{
+    process_t *p = l->first, *next;
+    uint64_t cpus = 0;
+    unsigned int n = 0;
+    int kick;
+
+    for (; p != NULL && p != WAKE_LIST_END; p = next) {
+        next = p->wake_next;
+        p->wake_next = NULL;
+        kick = sched_wake_blocked(p);
+        if (kick >= 0) {
+            cpus |= (uint64_t)1 << kick;
+        }
+        proc_ref_put(p);
+        if (++n % WAKE_LIST_KICK == 0) {
+            sched_kick_cpus(cpus);
+            cpus = 0;
+        }
+    }
+    sched_kick_cpus(cpus);
 }
 
 void sched_wake_stopped(process_t *p)
@@ -2380,6 +2454,96 @@ static void sched_switch_out(struct percpu *cpu, process_t *old, process_t *next
     rseq_preempt(old);
 }
 
+/* How much after a slice's end its event is armed. The end is reckoned with
+ * no interrupt until then, whose time the thread is not charged
+ * (`sched_clock_task`): an event armed at the end itself finds a few
+ * microseconds of the slice left after each tick or device's interrupt, and
+ * must be armed again. Linux, whose hrtick is off by default, ends a slice
+ * at the tick after it. What a thread runs too long is in its lag. */
+#define SLICE_LATE_NS 100000u
+
+/**
+ * The next moment that changes what processor `me` should run in place of
+ * its current thread `p`, in monotonic nanoseconds, 0 when there is none; or
+ * `*due` set when it has come. For an ordinary thread it is the time at which
+ * it, or a group entity above it, reaches its deadline while something
+ * competes (`fair_next_event_ns`), charged at that moment by the tick's hook
+ * (`fair_tick`); and, while real-time and ordinary threads compete, the fair
+ * server's next turn or the end of its budget (`fair_server_event`). A
+ * real-time thread's slice is counted by the tick alone (`sched_rr_tick`).
+ * The run queues' lock is held, and `me`'s clock was moved to now in this hold
+ * (`sched_rq_clock`).
+ */
+static uint64_t sched_slice_event(int me, process_t *p, int *due)
+{
+    uint64_t at = 0, ev, now = sched_rq_clock(me);
+    process_t *rt;
+
+    *due = 0;
+    if (sched_fair_running(me, p)) {
+        /* The computation charges `p` first, which may end its slice. */
+        at = fair_next_event_ns(p);
+        *due = fair_resched(me);
+        if (!*due && at != 0 && at <= now) {
+            *due = fair_tick(p);
+            at = *due ? 0 : fair_next_event_ns(p);
+        }
+        fair_server_spend(me);
+        rt = sched_find_rt(me);
+        if (!*due && rt) {
+            if (fair_server_takes(me, rt)) {
+                ev = fair_server_event(me);
+                at = at == 0 || ev < at ? ev : at;
+            } else {
+                *due = 1;
+            }
+        }
+    } else if (!sched_fair_class(p) && sched_fair_runnable(me) != 0) {
+        if (fair_server_takes(me, p)) {
+            *due = 1;
+        } else {
+            at = fair_server_event(me);
+        }
+    }
+    *due = *due || (at != 0 && at <= now);
+    return at;
+}
+
+/** Request selection of the current thread `p` when its slice's event is
+ * `due`, or else arm the event, Linux's hrtick, SLICE_LATE_NS after the
+ * moment `at`; with an `at` of 0 the last thread's event is taken back.
+ * Interrupts are off. */
+static void sched_slice_arm(process_t *p, uint64_t at, int due)
+{
+    if (due) {
+        p->need_resched = 1;
+        proc_work_set(p, WORK_RESCHED);
+    } else {
+        timer_slice_at(at != 0 ? (int64_t)(at + SLICE_LATE_NS) : 0);
+    }
+}
+
+/** Find this processor's slice event again (`sched_slice_event`) and arm it,
+ * at a tick, at the event itself and after a wake by a timer; a switch finds
+ * the incoming thread's in the hold of the selection (`schedule`).
+ * Interrupts are off and no scheduler lock is held. */
+void sched_slice_rearm(void)
+{
+    process_t *p = this_cpu()->current;
+    uint32_t flags;
+    uint64_t at;
+    int me = (int)arch_cpu_id(), due;
+
+    if (!p || p == cpu_table[me].idle || p->need_resched) {
+        return;
+    }
+    flags = spin_lock_irqsave(&sched_lock);
+    (void)sched_clock_task(me);
+    at = sched_slice_event(me, p, &due);
+    spin_unlock_irqrestore(&sched_lock, flags);
+    sched_slice_arm(p, at, due);
+}
+
 /**
  * The ordinary threads stay on their fair queue while they run, as Linux
  * keeps the current task queued: one that blocks leaves it as a sleep,
@@ -2412,7 +2576,9 @@ static void sched_switch_out(struct percpu *cpu, process_t *old, process_t *next
  * (kernel/sched/core.c:6705-6707): a request made after the selection is
  * kept, and one the selection has answered is not taken again, by the
  * incoming thread's slice event above all, which would switch it out at
- * once.
+ * once. The incoming thread's slice event is found in the same hold
+ * (`sched_slice_event`) and armed by its tail, so that a switch takes the
+ * run queues' lock once, as Linux's __schedule takes its queue's.
  *
  * The switch runs with interrupts disabled: a timer interrupt between the
  * publication of the new current process and the change of stacks inside
@@ -2495,6 +2661,7 @@ void schedule(void)
     if (!next) {
         if (old == cpu->idle || old->state == PROC_RUNNING || !cpu->idle) {
             sched_stay(old, me);
+            sched_count_current(me);
             psi_sched_note(old);
             spin_unlock_irqrestore(&sched_lock, saved_flags);
             return;
@@ -2515,6 +2682,7 @@ void schedule(void)
     next->woken = 0;
     if (next == old) {
         next->state = PROC_RUNNING;
+        sched_count_current(me);
         psi_sched_note(old);
         spin_unlock_irqrestore(&sched_lock, saved_flags);
         return;
@@ -2537,6 +2705,11 @@ void schedule(void)
     }
     cpu->current = next;
     cpu->switch_prev = old;
+    sched_count_current(me);
+    cpu->slice_due = 0;
+    if (next != cpu->idle) {
+        cpu->slice_event = sched_slice_event(me, next, &cpu->slice_due);
+    }
     bkl_trace_sched(BKL_TRACE_SELECT, next->pid, old->pid);
     psi_sched_note(old);
     spin_unlock(&sched_lock);
@@ -2552,74 +2725,6 @@ void schedule(void)
     schedule_tail();
     membarrier_switch(old);
     kirq_restore(saved_flags);
-}
-
-/* How much after a slice's end its event is armed. The end is reckoned with
- * no interrupt until then, whose time the thread is not charged
- * (`sched_clock_task`): an event armed at the end itself finds a few
- * microseconds of the slice left after each tick or device's interrupt, and
- * must be armed again. Linux, whose hrtick is off by default, ends a slice
- * at the tick after it. What a thread runs too long is in its lag. */
-#define SLICE_LATE_NS 100000u
-
-/**
- * Arm the slice event, Linux's hrtick, SLICE_LATE_NS after the next moment
- * that changes what this processor should run, or request selection when that
- * moment has passed: for an ordinary current thread, the monotonic time at
- * which it, or a group entity above it, reaches its deadline while something
- * competes (`fair_next_event_ns`), charged at that moment by the tick's hook
- * (`fair_tick`); and, while real-time and ordinary threads compete, the fair
- * server's next turn or the end of its budget (`fair_server_event`). With no
- * such moment the last thread's event is taken back. A real-time thread's
- * slice is counted by the tick alone (`sched_rr_tick`). Interrupts are off and
- * no scheduler lock is held.
- */
-void sched_slice_rearm(void)
-{
-    struct percpu *cpu = this_cpu();
-    process_t *p = cpu->current, *rt;
-    uint32_t flags;
-    int me = (int)arch_cpu_id(), due = 0;
-    uint64_t at = 0, ev, now;
-
-    if (!p || p == cpu->idle || p->need_resched) {
-        return;
-    }
-    flags = spin_lock_irqsave(&sched_lock);
-    (void)sched_clock_task(me);
-    now = sched_rq_clock(me);
-    if (sched_fair_running(me, p)) {
-        /* The computation charges `p` first, which may end its slice. */
-        at = fair_next_event_ns(p);
-        due = fair_resched(me);
-        if (!due && at != 0 && at <= now) {
-            due = fair_tick(p);
-            at = due ? 0 : fair_next_event_ns(p);
-        }
-        fair_server_spend(me);
-        rt = sched_find_rt(me);
-        if (!due && rt) {
-            if (fair_server_takes(me, rt)) {
-                ev = fair_server_event(me);
-                at = at == 0 || ev < at ? ev : at;
-            } else {
-                due = 1;
-            }
-        }
-    } else if (!sched_fair_class(p) && sched_fair_runnable(me) != 0) {
-        if (fair_server_takes(me, p)) {
-            due = 1;
-        } else {
-            at = fair_server_event(me);
-        }
-    }
-    spin_unlock_irqrestore(&sched_lock, flags);
-    if (due || (at != 0 && at <= now)) {
-        p->need_resched = 1;
-        proc_work_set(p, WORK_RESCHED);
-    } else {
-        timer_slice_at(at != 0 ? (int64_t)(at + SLICE_LATE_NS) : 0);
-    }
 }
 
 /**
@@ -2679,8 +2784,12 @@ void schedule_tail(void)
         if (dead) {
             proc_ref_put(prev);
         }
+        if (self != cpu->idle && !self->need_resched) {
+            sched_slice_arm(self, cpu->slice_event, cpu->slice_due);
+        }
+    } else {
+        sched_slice_rearm();
     }
-    sched_slice_rearm();
     if (self->bkl_depth > 0 && cpu->bkl_depth == 0) {
         bkl_take_as(self->bkl_depth, BKL_KEY_SWITCH);
     }
@@ -3479,21 +3588,11 @@ static uint32_t load_avg[3];
 static uint32_t load_wait = LOAD_FREQ;
 static uint32_t load_tick; /* the tick count at the last call */
 
+/** Three counts kept where the threads come and go, since a sum over the
+ * processors read lines of each that it writes at its own every switch. */
 unsigned int sched_nr_runnable(void)
 {
-    const process_t *cur;
-    unsigned int n = 0;
-    int c, cpus = smp_cpu_count();
-
-    for (c = 0; c < cpus && c < NR_CPUS; c++) {
-        cur = cpu_table[c].current;
-        n += run_queues[c].count + sched_fair_runnable(c);
-        if (cur && cur != cpu_table[c].idle && !sched_fair_class(cur) &&
-            (cur->state == PROC_RUNNING || cur->state == PROC_READY)) {
-            n++;
-        }
-    }
-    return n;
+    return fair_nr_runnable + ready_queued + rt_running;
 }
 
 void sched_each_active(void (*fn)(process_t *p))

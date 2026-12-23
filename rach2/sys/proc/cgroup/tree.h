@@ -48,7 +48,6 @@ struct cgroup {
     struct cgroup *next;
     struct cgroup_node *nodes;
     uint64_t ino;
-    uint64_t cpu_ns;
     volatile unsigned int refs;  /* The holders, the tree among them. */
     struct cgroup *dead_next;    /* The next group to free (`dead_lock`). */
     struct cgroup *changed_next; /* The next group whose events changed. */
@@ -63,6 +62,13 @@ struct cgroup {
     void *psi; /* its pressure (mm/psi.c), NULL at the root, the machine's */
     void *states[CGROUP_CONTROLLERS];
     char name[CGROUP_NAME_MAX + 1];
+    /* The run time of the group's own threads and of the groups removed from
+     * below it, in nanoseconds (`cgroup_cpu_ns`), and whether its parent has
+     * it since the group's own removal; under the scheduler's lock. Every
+     * charge writes it, so it lies away from `parent` and `states`, which
+     * the charges on every processor read. */
+    uint64_t cpu_ns;
+    int cpu_folded;
 };
 
 /** Take and give back `cgroup_mutex`. It may sleep, and the big lock with
@@ -100,6 +106,12 @@ int cgroup_create(struct cgroup *parent, const char *name, struct cgroup **out);
 /** Remove an empty leaf and drop the tree's reference. Under
  * `cgroup_mutex`. */
 int cgroup_remove(struct cgroup *group);
+
+/** The run time of the threads in `group` and below it since each began, in
+ * nanoseconds, summed over the groups as Linux's cgroup_rstat_flush gathers
+ * it for a reader, since a charge counts it in the thread's own group alone.
+ * Under `cgroup_mutex` or the big lock. */
+uint64_t cgroup_cpu_ns(const struct cgroup *group);
 
 /** Give a group another name, which the caller has checked. Under
  * `cgroup_mutex`. */

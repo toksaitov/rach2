@@ -33,12 +33,24 @@
  * while it was in flight finds no page to unlock, and its frames come back
  * when its request lets them go.
  *
+ * The fault rows have a mapping's fault read a page (`filecache_fault`):
+ * the window's pages but those the fault has already are started, and the
+ * fault sleeps until its own page's read ends; a page another reader has
+ * locked is waited for with nothing started; one the cache has costs no
+ * wait; and a failed read is told by the page's absence.
+ *
  * The completion rows free a window between two of a completion's wakes,
  * by the starter's put and by another completion, and check that the wakes
  * after it read nothing of it and wake the right queues; the insertion row
  * fails a run's second insertion, by another reader's store of that page
  * between two of `fc_lock_run`'s, and checks that each frame left over is
  * freed once.
+ *
+ * The lending row lends the pages of a file in one run (`fc_lend`), with the
+ * references asked for: the pages of `phys` that are not 0, a page still
+ * locked for its read and every page of a file that changed are left as
+ * they are, and the pages lent end at the young end of the use order, in
+ * the file's order, whether they lay there side by side or apart.
  *
  * The batch rows set a batch of four pages, so that the drops cross
  * several holds of `fc_lock`. The interrupt flag's model clears the flag at
@@ -118,12 +130,12 @@ void frame_ref(uintptr_t phys)
 }
 
 /** `frame_ref` of each frame of `phys` that `which` names. */
-void frame_ref_some(const uintptr_t *phys, uint32_t which)
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs_each)
 {
-    uint32_t i;
+    uint32_t i, n;
 
     for (i = 0; i < 32u; i++) {
-        if (which & (1u << i)) {
+        for (n = 0; (which & (1u << i)) && n < refs_each; n++) {
             frame_ref(phys[i]);
         }
     }
@@ -610,6 +622,11 @@ static int locked_page(struct fake_file *node, uint32_t pgoff, int mark)
     return p && (p->pfn & FC_LOCK) && ((p->pfn & FC_MARK) != 0) == mark;
 }
 
+/* The batch rows' and the fault row's file: 14 pages, three batches and a
+   half. */
+#define WIDE_PAGES (3u * FC_DROP_BATCH + 2u)
+static struct fake_file wide_file = {11, 1, WIDE_PAGES *PAGE_SIZE, 100};
+
 /** Start a window of both pages of `file_b`, page 1 marked, as a read past
  * its mark does; 1 when its read was started. */
 static int ra_start(void)
@@ -646,7 +663,7 @@ static void row_readahead_locks(void)
           "a window's pages go into the cache locked, its mark among them");
     check(!reads_as(&file_b, 0, 0) && !reads_as(&file_b, 0, RA_FILL),
           "a locked page is not read from the cache");
-    check(fc_file_of(&mount, &file_b, &f) && fc_lend(&f, 0, 2, lent) == 0 && lent[0] == 0,
+    check(fc_file_of(&mount, &file_b, &f) && fc_lend(&f, 0, 2, lent, 1) == 0 && lent[0] == 0,
           "nor lent to a mapping");
     ra_started = 0;
     fc_read_async(NULL, &f, 0, 2, FC_NO_MARK, filecache_epoch(&mount, &file_b));
@@ -671,6 +688,70 @@ static void row_readahead_locks(void)
     ra_end(0);
     check(filecache_pages() == before && frame_free_count() == free_before,
           "and the read's answer finds no page and lets the frames go");
+}
+
+/** The device's answer to the started read, while a fault waits for it. */
+static void answer_read(void)
+{
+    ra_end(0);
+}
+
+/** The same with an error. */
+static void answer_failure(void)
+{
+    ra_end(-EIO);
+}
+
+/**
+ * A fault that finds page 3 of the wide file missing reads pages 1 to 4 of
+ * the window 1 to 5, whose last the fault has already, and sleeps once for
+ * its own. A page another reader has locked is waited for with no read
+ * started, and one the cache has is not waited for. After a failed read the
+ * page is missing and the fault is told that it read.
+ */
+static void row_fault_waits(void)
+{
+    static struct process faulting;
+    static struct open_file ofd;
+    static struct fd_entry e;
+    uint32_t before = filecache_pages(), i;
+    uintptr_t lent = 0;
+
+    cpu_table[0].current = &faulting;
+    ofd.vmnt = &mount;
+    ofd.vnode = &wide_file;
+    ofd.fhandle = &wide_file;
+    e.ofd = &ofd;
+    waits = 0;
+    wait_hook = answer_read;
+    check(filecache_fault(&e, 3, 1, 5, 1u << 4) == 1 && waits == 1 && !wait_hook,
+          "a fault whose page the cache lacks starts a read and waits for it once");
+    check(filecache_pages() == before + 4 && !locked_page(&wide_file, 3, 0),
+          "of every page of the window but the one the fault has");
+    for (i = 1; i < 5; i++) {
+        check(reads_as(&wide_file, i, RA_FILL), "each of which the cache then has");
+    }
+    check(faulting.disk_waits == 1, "and the wait counts as one for a disk");
+    check(filecache_lend(&e, 3, 1, &lent, 1) == 1, "the fault's page is lent to it");
+    free_frame(lent);
+    check(filecache_fault(&e, 3, 1, 5, 0) == 0 && waits == 1 && !ra_started,
+          "a page the cache has is neither read nor waited for");
+    filecache_forget(&mount, &wide_file);
+
+    check(ra_start(), "another reader starts a window");
+    ofd.vnode = &file_b;
+    ofd.fhandle = &file_b;
+    wait_hook = answer_read;
+    check(filecache_fault(&e, 0, 0, 2, 0) == 0 && waits == 2 && !wait_hook,
+          "a fault of a page of it waits for that read and starts none");
+    check(reads_as(&file_b, 0, RA_FILL), "which gives it the page");
+    filecache_forget(&mount, &file_b);
+
+    wait_hook = answer_failure;
+    check(filecache_fault(&e, 0, 0, 2, 0) == 1 && !reads_as(&file_b, 0, RA_FILL) &&
+              filecache_pages() == before,
+          "a read that fails leaves the page missing, and the fault knows that it read");
+    cpu_table[0].current = NULL;
 }
 
 /* The window and frames of the completion rows, which their hooks end. */
@@ -880,10 +961,6 @@ static void row_batched_drop(void)
           "every frame comes back after the other mount's page is dropped");
     give_way_hook = 0;
 }
-
-/* The batch rows' file: 14 pages, three batches and a half. */
-#define WIDE_PAGES (3u * FC_DROP_BATCH + 2u)
-static struct fake_file wide_file = {11, 1, WIDE_PAGES *PAGE_SIZE, 100};
 
 /** Cache every page of the wide file, page `i` filled with `i + 1`. */
 static void fill_wide_file(void)
@@ -1229,6 +1306,79 @@ static void row_holds_frame(void)
     check(!filecache_holds(&mount, f.ino, 0, phys), "and lets it go when it is dropped");
 }
 
+/** Whether the use order is the pages `want[i]` of the files `of[i]`, from
+ * the oldest on, the same both ways. */
+static int use_order(struct fake_file *const *of, const uint32_t *want, uint32_t n)
+{
+    const struct fc_page *p = oldest, *before = NULL;
+    uint32_t i;
+
+    for (i = 0; i < n; i++, before = p, p = p->younger) {
+        if (!p || p->older != before || p->file->ino != of[i]->ino || p->pgoff != want[i]) {
+            return 0;
+        }
+    }
+    return !p && youngest == before;
+}
+
+/** A run of a file's pages is lent as one page after the other would be. */
+static void row_lend_run(void)
+{
+    struct fake_file *const by_file[2][5] = {{&file_c, &file_c, &file_a, &file_a, &file_a},
+                                             {&file_a, &file_a, &file_a, &file_c, &file_c}};
+    struct fake_file *const apart[5] = {&file_a, &file_c, &file_c, &file_a, &file_a};
+    static const uint32_t pages_of[3][5] = {{0, 1, 0, 1, 2}, {0, 1, 2, 0, 1}, {0, 0, 1, 1, 2}};
+    uintptr_t phys[3] = {0, 0, 0};
+    struct fc_file a, c;
+    struct fc_page *p;
+    uint32_t i;
+
+    if (!insert_page(&file_c, 0, 1, 0) || !insert_page(&file_a, 0, 2, 0) ||
+        !insert_page(&file_a, 1, 3, 0) || !insert_page(&file_c, 1, 4, 0) ||
+        !insert_page(&file_a, 2, 5, 0) || !fc_file_of(&mount, &file_a, &a) ||
+        !fc_file_of(&mount, &file_c, &c)) {
+        check(0, "the pages of the lending row are kept");
+        return;
+    }
+    check(fc_lend(&a, 0, 3, phys, 2) == 7u && use_order(by_file[0], pages_of[0], 5),
+          "the pages lent are the youngest, in the file's order");
+    for (i = 0; i < 3; i++) {
+        p = fc_lookup(&a, i);
+        check(p && phys[i] == fc_phys(p) && frame_refs[frame_index(phys[i])] == 3,
+              "each has the references asked for beside the cache's");
+        free_frame(phys[i]);
+        free_frame(phys[i]);
+        phys[i] = 0;
+    }
+    check(fc_lend(&c, 0, 3, phys, 1) == 3u && phys[2] == 0 && use_order(by_file[1], pages_of[1], 5),
+          "the oldest pages move too, and a page the cache has not is 0");
+    free_frame(phys[0]);
+    free_frame(phys[1]);
+    phys[0] = 0x123000u;
+    phys[1] = 0;
+    check(fc_lend(&a, 0, 3, phys, 1) == 6u && phys[0] == 0x123000u &&
+              use_order(apart, pages_of[2], 5),
+          "a page the caller has is neither lent nor moved");
+    free_frame(phys[1]);
+    free_frame(phys[2]);
+    phys[0] = phys[1] = phys[2] = 0;
+    p = fc_lookup(&a, 1);
+    if (p) {
+        p->pfn |= FC_LOCK;
+        check(fc_lend(&a, 0, 3, phys, 1) == 5u && phys[1] == 0,
+              "a page still being read is not lent");
+        p->pfn &= ~FC_LOCK;
+        free_frame(phys[0]);
+        free_frame(phys[2]);
+        phys[0] = phys[2] = 0;
+    }
+    file_a.mtime++;
+    check(fc_file_of(&mount, &file_a, &a) && fc_lend(&a, 0, 3, phys, 1) == 0 && phys[0] == 0,
+          "no page of a file that changed is lent");
+    filecache_forget(&mount, &file_a);
+    filecache_forget(&mount, &file_c);
+}
+
 int main(void)
 {
     mount.type = &vfs_ext2_type;
@@ -1261,7 +1411,9 @@ int main(void)
           "which has the new page and not the old");
 
     row_holds_frame();
+    row_lend_run();
     row_readahead_locks();
+    row_fault_waits();
     row_done_free();
     row_lock_run_fail();
 

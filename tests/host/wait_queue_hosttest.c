@@ -489,6 +489,23 @@ static void entries(void)
     CHECK(total_queued(&q) == 0 && q.lock.locked == 0 && wq_host_held == 0);
 }
 
+/** A wait on no queue blocks and arms its deadline as one on a queue does,
+ * and files its thread nowhere. */
+static void waits_on_none(void)
+{
+    static process_t sleeper;
+
+    sleeper.waiter.proc = &sleeper;
+    sleeper.state = PROC_RUNNING;
+    sleeper.wakeup_tick = 77;
+    current_proc = &sleeper;
+    conds = blocks = 0;
+    CHECK(wq_wait_self(true_third, 0, "self") == 0 && blocks == 2);
+    CHECK(deadline_at_block[0] == 77 && deadline_at_block[1] == 77);
+    CHECK(sleeper.state == PROC_RUNNING && sleeper.waiter.next == NULL && wq_host_held == 0);
+    current_proc = 0;
+}
+
 /** Run every check, or with the argument `entries` that row alone; the exit
  * status is the count of failed checks, at most 255. */
 int main(int argc, char **argv)
@@ -579,8 +596,10 @@ int main(int argc, char **argv)
         CHECK(deadline_at_block[0] == 77 && deadline_at_block[1] == 77);
         CHECK(sleeper.state == PROC_RUNNING && total_queued(&wq) == 0);
         CHECK(wq.lock.locked == 0 && wq_host_held == 0);
+        CHECK(wq_wait_event(NULL, true_third, 0) == -EINVAL);
         current_proc = 0;
     }
+    waits_on_none();
     wake_kinds();
     wake_order();
     filed_first();

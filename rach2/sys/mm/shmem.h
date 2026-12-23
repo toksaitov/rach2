@@ -190,10 +190,16 @@ int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff);
  * given back, when the table cannot reach the page. */
 uintptr_t shmem_adopt(struct shmem *sh, uint32_t pgoff, uintptr_t phys);
 
+/** `shmem_resident` of each of the `count` pages, at most 32, from `first`
+ * on, in `phys[i]`, with each leaf looked up once. Returns the pages with a
+ * frame, a bit each. */
+uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count,
+                            uintptr_t *phys);
+
 /** `shmem_adopt` of each frame `phys[i]` that bit i of `which` names, as page
- * `first + i`, the mappings' references taken in one hold of the frames'
- * lock; `phys[i]` becomes what `shmem_adopt` returns. Nothing else may
- * change the memory's pages meanwhile. Returns the pages it has, a bit
+ * `first + i`, each with two references of the caller's, the table's and
+ * the mapping's; `phys[i]` becomes what `shmem_adopt` returns. Nothing else
+ * may change the memory's pages meanwhile. Returns the pages it has, a bit
  * each. */
 uint32_t shmem_adopt_run(struct shmem *sh, uint32_t first, uint32_t which, uintptr_t *phys);
 

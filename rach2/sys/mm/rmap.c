@@ -38,17 +38,20 @@ struct rmap_rec {
     uint32_t next; /* the next record of the chain or of its block's free list, 0 for none */
 };
 
+/* The records of one block. */
+#define RMAP_PER_BLOCK ((uint32_t)(RMAP_BLOCK_PAGES * PAGE_SIZE / sizeof(struct rmap_rec)))
+
 /*
- * A place for a block of records, a slab of the pool. Record i, from 1, is
- * the ((i - 1) % per)th of the block in place (i - 1) / per. A block with a
- * record to give is on the pool's partial list, which gives from its first,
- * and a block whose last record in use is given back goes back to the heap
- * at once. Linux's SLUB gives an empty slab of anon_vma or anon_vma_chain
- * objects back to the page allocator once its node has min_partial partial
- * slabs besides (`__slab_free`, mm/slub.c); here the heap keeps the block's
- * run mapped, with its frames, for its next request of as many pages
- * (kheap.c, `lazy`), which serves as those slabs do, and MemAvailable
- * counts it there.
+ * A place for a block of records, a slab of the pool. Record i, from 1, is the
+ * ((i - 1) % RMAP_PER_BLOCK)th of the block in place (i - 1) / RMAP_PER_BLOCK.
+ * A block with a record to give is on the pool's partial list, which gives
+ * from its first, and a block whose last record in use is given back goes back
+ * to the heap at once. Linux's SLUB gives an empty slab of anon_vma or
+ * anon_vma_chain objects back to the page allocator once its node has
+ * min_partial partial slabs besides (`__slab_free`, mm/slub.c); here the heap
+ * keeps the block's run mapped, with its frames, for its next request of as
+ * many pages (kheap.c, `lazy`), which serves as those slabs do, and
+ * MemAvailable counts it there.
  */
 struct rmap_block {
     struct rmap_rec *recs; /* the block's records, NULL when the place is free */
@@ -74,7 +77,6 @@ static struct rmap_block *_blocks;
 static uint32_t _block_count; /* the blocks taken */
 static uint32_t _block_most;
 static uint32_t _place_low;
-static uint32_t _per_block;
 static uint32_t _partial; /* the place + 1 of the first block with a record to give */
 static size_t _in_use;
 static uint64_t _lost_total;
@@ -100,7 +102,7 @@ static struct spinlock *chain_lock(size_t frame)
 /** Record number `i`, from 1. */
 static struct rmap_rec *rec_at(uint32_t i)
 {
-    return &_blocks[(i - 1u) / _per_block].recs[(i - 1u) % _per_block];
+    return &_blocks[(i - 1u) / RMAP_PER_BLOCK].recs[(i - 1u) % RMAP_PER_BLOCK];
 }
 
 void rmap_init(size_t frames)
@@ -114,10 +116,9 @@ void rmap_init(size_t frames)
     size_t most;
     uint32_t i;
 
-    _per_block = (uint32_t)(RMAP_BLOCK_PAGES * PAGE_SIZE / sizeof(struct rmap_rec));
-    most = frames * RMAP_PER_FRAME / _per_block + 16u;
-    if (most > 0xFFFFFFFFu / _per_block - 1u) {
-        most = 0xFFFFFFFFu / _per_block - 1u;
+    most = frames * RMAP_PER_FRAME / RMAP_PER_BLOCK + 16u;
+    if (most > 0xFFFFFFFFu / RMAP_PER_BLOCK - 1u) {
+        most = 0xFFFFFFFFu / RMAP_PER_BLOCK - 1u;
     }
     block_pages = (uint32_t)((most * sizeof(*blocks) + PAGE_SIZE - 1) / PAGE_SIZE);
     heads = kalloc_pages(head_pages, NULL);
@@ -149,7 +150,7 @@ void rmap_init(size_t frames)
     _frame_count = frames;
     _heads = heads; /* last: the hooks look at it */
     klog(KLOG_INFO, "rmap", "ready: %lu frames, up to %lu records", (unsigned long)frames,
-         (unsigned long)most * _per_block);
+         (unsigned long)most * RMAP_PER_BLOCK);
 }
 
 int rmap_ready(void)
@@ -245,11 +246,11 @@ static uint32_t rec_take(void)
         i = b->free;
         b->free = rec_at(i)->next;
     } else {
-        i = place * _per_block + b->fresh + 1u;
+        i = place * RMAP_PER_BLOCK + b->fresh + 1u;
         b->fresh++;
     }
     b->used++;
-    if (!b->free && b->fresh == _per_block) {
+    if (!b->free && b->fresh == RMAP_PER_BLOCK) {
         partial_drop(place);
     }
     _in_use++;
@@ -279,10 +280,10 @@ static uint32_t recs_alloc(uint32_t *rec, uint32_t n)
  * the heap (`block_free`) with no lock held, or NULL. */
 static struct rmap_rec *rec_put(uint32_t i)
 {
-    uint32_t place = (i - 1u) / _per_block;
+    uint32_t place = (i - 1u) / RMAP_PER_BLOCK;
     struct rmap_block *b = &_blocks[place];
     struct rmap_rec *gone = NULL;
-    int full = !b->free && b->fresh == _per_block;
+    int full = !b->free && b->fresh == RMAP_PER_BLOCK;
 
     rec_at(i)->dir = NULL;
     rec_at(i)->next = b->free;
@@ -725,7 +726,7 @@ void rmap_counts(struct rmap_counts *c)
     uint32_t flags = spin_lock_irqsave(&pool_lock);
 
     c->records = _in_use;
-    c->capacity = (size_t)_block_count * _per_block;
+    c->capacity = (size_t)_block_count * RMAP_PER_BLOCK;
     c->lost = _lost_total;
     c->stale = _stale_total;
     spin_unlock_irqrestore(&pool_lock, flags);

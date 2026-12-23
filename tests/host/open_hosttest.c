@@ -1362,9 +1362,11 @@ void filecache_store(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, u
 }
 
 /** Lend no page. */
-uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys)
+uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs_each)
 {
     (void)e;
+    (void)refs_each;
     (void)first;
     (void)count;
     (void)phys;
@@ -1384,6 +1386,18 @@ void filecache_keep(const struct fd_entry *e, uint32_t pgoff, uintptr_t phys, ui
 int filecache_keeps(const struct fd_entry *e)
 {
     (void)e;
+    return 0;
+}
+
+/** Not reached, since no file's pages are kept. */
+int filecache_fault(const struct fd_entry *e, uint32_t pgoff, uint32_t start, uint32_t count,
+                    uint32_t have)
+{
+    (void)e;
+    (void)pgoff;
+    (void)start;
+    (void)count;
+    (void)have;
     return 0;
 }
 
@@ -1826,6 +1840,18 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     return 0;
 }
 
+/** `shmem_resident` of each page. */
+uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count, uintptr_t *phys)
+{
+    uint32_t i, have = 0;
+
+    for (i = 0; i < count; i++) {
+        phys[i] = shmem_resident(sh, first + i);
+        have |= (uint32_t)(phys[i] != 0) << i;
+    }
+    return have;
+}
+
 /** Whether the table has a page's leaf: never, since no row adds a page to
  * a disk file's shared mapping (`shmem_adopt`). */
 int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
@@ -1882,12 +1908,12 @@ void frame_ref(uintptr_t phys)
 }
 
 /** `frame_ref` of each frame of `phys` that `which` names. */
-void frame_ref_some(const uintptr_t *phys, uint32_t which)
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs_each)
 {
-    uint32_t i;
+    uint32_t i, n;
 
     for (i = 0; i < 32u; i++) {
-        if (which & (1u << i)) {
+        for (n = 0; (which & (1u << i)) && n < refs_each; n++) {
             frame_ref(phys[i]);
         }
     }
@@ -2704,13 +2730,6 @@ void wq_wake_all(wait_queue_t *wq)
     if (parked_on && wq == parked_on) {
         parked_wakes++;
     }
-}
-
-/** Mark the wait `done` ended and wake `wq`, as `wq_wake_all` counts it. */
-void wq_complete(wait_queue_t *wq, volatile int *done)
-{
-    *done = 1;
-    wq_wake_all(wq);
 }
 
 /**

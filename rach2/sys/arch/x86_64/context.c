@@ -44,17 +44,26 @@ int arch_context_check(void)
            (const char *)&c->id - (const char *)c != 24;
 }
 
-/** Read the running thread's DS, ES, FS and GS selectors, its FS base and
- * its GS base, which IA32_KERNEL_GS_BASE has while the kernel runs, into
- * `p`'s record. */
+/** Read the running thread's DS, ES, FS and GS selectors into `p`'s record,
+ * and its FS base and its GS base, which IA32_KERNEL_GS_BASE has while the
+ * kernel runs, where the selector names a descriptor, whose base the
+ * program's load of it set. With a null selector the record has the base
+ * already: only the kernel sets one then (arch_prctl), here and in the
+ * record, since CR4.FSGSBASE is clear, and a program that loads the null
+ * selector over it gets the kernel's back at the next switch, as with Linux's
+ * save_base_legacy (arch/x86/kernel/process_64.c). */
 static void arch_bases_save(process_t *p)
 {
     p->regs.ds_sel = (uint16_t)x86_64_ds_read();
     p->regs.es_sel = (uint16_t)x86_64_es_read();
     p->regs.fs_sel = (uint16_t)x86_64_fs_read();
     p->regs.gs_sel = (uint16_t)x86_64_gs_read();
-    p->tls_base = msr_read(MSR_FS_BASE);
-    p->regs.gs_base = msr_read(MSR_KERNEL_GS_BASE);
+    if (p->regs.fs_sel != 0) {
+        p->tls_base = msr_read(MSR_FS_BASE);
+    }
+    if (p->regs.gs_sel != 0) {
+        p->regs.gs_base = msr_read(MSR_KERNEL_GS_BASE);
+    }
 }
 
 /** Whether a load of `want` into a segment register that holds `now` is

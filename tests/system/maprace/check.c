@@ -94,7 +94,7 @@
 enum holds { DATA_BYTES, ZEROS, NOTHING };
 
 /* The races, in the order they run. */
-enum race { BY_WRITE, BY_STORE, BY_TRUNCATE, BY_PUNCH, BY_COPY, BY_DISK, BY_UNLINK, RACES };
+enum race { BY_WRITE, BY_STORE, BY_TRUNCATE, BY_CUT, BY_PUNCH, BY_COPY, BY_DISK, BY_UNLINK, RACES };
 
 /* How a reader maps the file: shared through a read-only descriptor, shared
  * and writable though it stores nothing, or private with stores of its own. */
@@ -114,6 +114,9 @@ static const struct {
     {"write", 0x11u, 5000u, DATA "/raced", DATA "/taker", {"pgsteal_file "}, REFAULTS},
     {"store", 0x22u, 5000u, DATA "/raced", DATA "/taker", {"pgsteal_file "}, REFAULTS},
     {"truncate", 0x33u, 300u, DATA "/raced", DATA "/taker", {"pgsteal_file "}, REFAULTS},
+    /* The same with no mapping that may store, so that the faults have the
+     * file page cache read the pages, with no lock of the file held. */
+    {"cut", 0x55u, 300u, DATA "/raced", DATA "/taker", {"pgsteal_file "}, REFAULTS},
     /* On tmpfs, since ext2 punches no holes, here or in Linux; reclaim takes
      * its pages to swap, by zswap's pool or straight to the partition. */
     {"punch", 0x44u, 1000u, MEM "/raced", MEM "/taker", SWAPPED},
@@ -141,8 +144,9 @@ struct board {
 static struct board *board;
 static enum race race;
 
-/* Whether the race is one of anonymous pages. */
+/* Whether the race is one of anonymous pages, and one of truncation. */
 #define COPIES (race == BY_COPY || race == BY_DISK)
+#define CUTS   (race == BY_TRUNCATE || race == BY_CUT)
 
 static uint32_t seed;
 
@@ -199,7 +203,7 @@ static uint32_t word_of(uint32_t id, uint32_t page, uint32_t g)
  * punch round two. */
 static enum holds holds_at(uint32_t g)
 {
-    if (race == BY_TRUNCATE) {
+    if (CUTS) {
         return g % 3 == 1 ? DATA_BYTES : g % 3 == 2 ? NOTHING : ZEROS;
     }
     if (race == BY_PUNCH) {
@@ -419,7 +423,7 @@ static int judge_once(uint32_t *base, enum how how, int fd, uint32_t page, const
         }
     } else if (how == PRIVATE) {
         first = since[page];
-        if (race == BY_TRUNCATE) {
+        if (CUTS) {
             for (i = lo; i > first; i--) {
                 if (holds_at(i) == NOTHING) {
                     first = i;
@@ -483,7 +487,7 @@ static void stamp(uint32_t *base, int fd, uint32_t page)
         }
         return;
     }
-    if (got != want && !(race == BY_TRUNCATE && lo != hi)) {
+    if (got != want && !(CUTS && lo != hi)) {
         wrong("a private store is lost", PRIVATE, fd, page, got, (struct span){lo, hi});
     }
     __sync_fetch_and_add(&board->stamped, 1);
@@ -910,8 +914,9 @@ static pid_t start(int slot, long long stolen)
     }
     if (slot < READERS) {
         /* A writable mapping would change what reclaim may take of the file
-         * that the first race writes by write(2) alone. */
-        if (race == BY_WRITE && how == SHARED_WRITABLE) {
+         * that the first race writes by write(2) alone, and who reads the
+         * pages of the file that the fourth cuts. */
+        if ((race == BY_WRITE || race == BY_CUT) && how == SHARED_WRITABLE) {
             how = SHARED;
         }
         if (race == BY_UNLINK) {
@@ -928,7 +933,7 @@ static pid_t start(int slot, long long stolen)
         }
         check(getrusage(RUSAGE_SELF, &used) == 0, "getrusage");
         __sync_fetch_and_add(&board->faults, (uint32_t)(used.ru_minflt + used.ru_majflt));
-    } else if (race == BY_TRUNCATE) {
+    } else if (CUTS) {
         act_truncate(stolen);
     } else if (race == BY_PUNCH) {
         act_punch(stolen);
@@ -1018,9 +1023,8 @@ static void judge_counts(long long stolen, long long refaulted)
     check(refaulted > 0, "no reclaimed page was faulted again");
     check(COPIES || race == BY_UNLINK || board->stamped > 0, "no private store was read back");
     check(race != BY_UNLINK || board->unlinked > 0, "no page of an unlinked file was judged");
-    check((race != BY_TRUNCATE && race != BY_PUNCH) || board->judged[ZEROS] > 0,
-          "no page of zeros was judged");
-    check(race != BY_TRUNCATE || board->judged[NOTHING] > 0, "no page past the end was judged");
+    check((!CUTS && race != BY_PUNCH) || board->judged[ZEROS] > 0, "no page of zeros was judged");
+    check(!CUTS || board->judged[NOTHING] > 0, "no page past the end was judged");
 }
 
 /** Wait for the race's `count` processes, `pids`, each of which must end
