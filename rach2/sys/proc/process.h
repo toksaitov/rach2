@@ -518,8 +518,9 @@ struct process {
      * (`sched_tick`), and the flag clears when the scheduler selects the
      * process or the process blocks again. */
     uint32_t woken;
-    /* A counted wait's wake counter, or NULL. The run queues' lock guards
-     * its lifetime and increments when an event or deadline wakes it. */
+    /* A counted wait's wake counter, or NULL. The thread's own lock
+     * (`pi_lock`) guards its lifetime and increments when an event or
+     * deadline wakes it. */
     uint64_t *wait_wakeups;
     /* The switches away from it while it was blocked or stopped, and while
      * it could still run, counted by `schedule`: /proc's
@@ -729,10 +730,6 @@ struct process {
      * thread that does not lead its process exchanges it with the ids
      * (`proc_exchange_pids`). */
     uint64_t serial;
-    /* Whether the pidfds of `serial` have been woken for its id's going
-     * (`pidfd_id_gone`): at the end of a thread that lets its id go at once,
-     * so that the later free of the record wakes them no more. */
-    uint32_t pidfd_told;
     /* The page faults this thread took, getrusage's ru_minflt and ru_majflt:
      * each page a fault, or the kernel's own touch of user memory, backed or
      * copied for it, and of those the pages of a file mapping the file cache
@@ -828,12 +825,13 @@ struct process {
     uint32_t sched_slice;
     /* The fair class's entity of an ordinary thread (fair.h), and the group
      * whose queues it joins, its autogroup's (autogroup.c) or NULL for the
-     * root group. Both change under `sched_lock`. */
+     * root group. Both change under the thread's `pi_lock` and
+     * `sched_lock`. */
     struct sched_entity se;
     struct task_group *sched_task_group;
     /* The group the CPU controller puts the thread's entity in, which
      * comes before its autogroup's, or NULL for none (proc/controllers/
-     * cpu.c); it changes under `sched_lock` (`tg_set_cgroup`). */
+     * cpu.c); it changes under the same two locks (`tg_set_cgroup`). */
     struct task_group *cgroup_task_group;
     /* 1 while the thread's cgroup is frozen, which the freezer sets and
      * clears under the big lock (freezer.c); 1 while its group has used
@@ -926,6 +924,9 @@ struct process {
     uint32_t nspid[NS_LEVELS];
     struct pid_held *pid_keep;
     struct nsset *nsset;
+    /* The thread has ended and let go of `nsset` (`ns_exit`), so that no
+     * reader takes the first set, which NULL stands for, for its own. */
+    uint32_t ns_left;
 
     /* The processor whose run queue the process is on, which is the one it
      * runs on while it runs (it is that processor's `current`) and the one
@@ -940,8 +941,12 @@ struct process {
      * registers, as Linux's `on_cpu`: set by the processor that switches to
      * it, cleared with a release store by the next thread's tail on the
      * same processor (`schedule_tail`). Its stack is in use while it is 1,
-     * so no other processor runs the thread or frees its stack and record. */
+     * so no other processor runs the thread. */
     volatile unsigned int on_cpu;
+    /* The thread has ended and makes its last switch (`proc_task_dead`),
+     * whose tail drops the processor's reference to the record, as for
+     * Linux's TASK_DEAD. */
+    volatile uint32_t task_dead;
     /* The interrupt and system call frames on its kernel stack, newest in
      * bit 0: 1 for one whose router took the big lock, which `isr_leave`
      * gives back, 0 for one that ran without it (smp.h, `bkl_frame_push`). */
@@ -1021,8 +1026,8 @@ struct process {
      * Linux's hrtimer, whose callback clears the sleeper's task
      * (`hrtimer_wakeup`, kernel/time/hrtimer.c), and a wait keeps it across
      * a later step of the clock. The wait clears it before it sleeps, and
-     * it changes, as do `wakeup_ns` and `rt_steps`, only under the run
-     * queues' lock or by the thread itself (`proc_wait_set`). */
+     * it changes, as do `wakeup_ns` and `rt_steps`, only under the
+     * thread's own lock or by the thread itself (`proc_wait_set`). */
     int64_t wakeup_fired;
     /* How late, in nanoseconds, a nanosleep may end past the time it asks
      * for, which it then ends at, as Linux's hrtimer fires at the latest
@@ -1043,12 +1048,14 @@ struct process {
     volatile unsigned int work;
     /* The references that keep the record in the heap, changed by atomic
      * operations alone: one that the list holds from the record's
-     * publication until `free_process`, and one for each holder that
+     * publication until `free_process`; one of the processor that runs a
+     * thread which ends, from before it can be reaped until its last switch
+     * is done (`proc_task_dead`); and one for each holder that
      * `get_process_ref` or `proc_ref_get` gave one. The last
-     * `proc_ref_put` frees the record, its floating-point area and its
-     * hold on its thread group a grace period later, through `rcu`, as
-     * Linux 6.12's put_task_struct and delayed_put_task_struct do. A record
-     * whose count is 0 is being freed, and no lookup takes it. */
+     * `proc_ref_put` frees the record, its kernel stack, its floating-point
+     * area and its hold on its thread group a grace period later, through
+     * `rcu`, as Linux 6.12's put_task_struct and delayed_put_task_struct do.
+     * A record whose count is 0 is being freed, and no lookup takes it. */
     volatile unsigned int refs;
     struct rcu_head rcu;
     /* The timer that ends this thread's timed wait, in the tree of the
@@ -1059,6 +1066,18 @@ struct process {
     /* The record's lock (`task_lock`), over the pointers `mm`, with
      * `space_root` and `page_dir`, `fds`, `fs` and `nsset`. */
     struct spinlock alloc_lock;
+    /* The thread's own lock, Linux's `pi_lock`. A wake tests `state` and
+     * makes the thread ready under it, so that of several wakes one does,
+     * and it covers `wait_wakeups` and the timed wait that the thread's
+     * timer ends (`wakeup_tick`, `wakeup_ns`, `rt_steps`, `wakeup_fired`).
+     * What changes only under it and the run queues' lock both, the policy,
+     * the priorities, the nice value, the slice, the affinity and the
+     * groups, is still under either (`sched_thread_lock`). The thread
+     * itself sets PROC_BLOCKED and PROC_RUNNING with neither, and
+     * PROC_STOPPED and PROC_ZOMBIE under this one
+     * (`sched_set_special_state`). It is taken with interrupts off, before
+     * the run queues' lock, and never while another thread's is held. */
+    struct spinlock pi_lock;
 #ifdef RACH2_LOCKDEP
     /* The sleeping locks this thread holds, which it keeps across its
      * sleeps, for the lock-order checker (lib/lockdep.c); its spinlocks are
@@ -1229,7 +1248,7 @@ void proc_set_last_pid(uint32_t pid);
  * threads, is in a read section of RCU.
  * It is held with interrupts off, for a walk or a change that does not
  * sleep. It comes after the big lock and before `sig_lock`, the timer
- * list's lock and the run queues' lock. Readers exclude each other as
+ * list's lock and the threads' own locks. Readers exclude each other as
  * writers do, so a reader must not take it again or call a function that
  * changes what it covers.
  */
@@ -1258,7 +1277,7 @@ uint32_t tasklist_read_lock(void);
 void tasklist_read_unlock(uint32_t flags);
 
 /** Take the list lock as a writer, with interrupts off: the flags for
- * `tasklist_write_unlock`. The caller holds the big lock. */
+ * `tasklist_write_unlock`. */
 uint32_t tasklist_write_lock(void);
 
 /** Let the list lock go as a writer and put back the interrupt flag. */
@@ -1288,6 +1307,9 @@ void proc_set_parent(process_t *p, uint32_t ppid);
  * keeping the index by tracer that a wait walks (`proc_tracees`). It takes
  * the list lock. */
 void proc_set_tracer(process_t *p, uint32_t tgid);
+
+/** `proc_set_tracer` for a caller that holds the list lock to write. */
+void proc_set_tracer_locked(process_t *p, uint32_t tgid);
 
 /** The first record of the chain that holds every process leader whose
  * parent is `ppid`, NULL when there is none; the chain, followed by
@@ -1360,23 +1382,46 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 uintptr_t kstack_alloc(void);
 
 /** Give back the stack of `kstack_alloc` whose top is `top`, with its guard
- * page. A `top` of 0 and the boot stack's are ignored. Defined in
- * syscall_proc.c. */
+ * page. A `top` of 0 and the boot stack's are ignored. A stack that a record
+ * names goes with the record (`proc_ref_put`). Takes no big lock and does
+ * not sleep. Defined in syscall_proc.c. */
 void kstack_free(uintptr_t top);
 
-/** Take a record off the list and the indexes, under the list lock, and
- * give back its exec workspace and path pages, telling the parts that
- * follow processes in groups (`proc_hook_release`, proc_hooks.h), dropping
- * its references to its directories, its seccomp filters and its
- * namespaces, and freeing its
- * descriptor table when this was the table's last reference and its
- * descriptors were released; then drop the list's reference to the record
- * (`proc_ref_put`), whose last one frees the record, its floating-point area
- * and its hold on its thread group a grace period later. The caller holds
- * the big lock, and drops the address space (`mm_drop`) and frees the
- * kernel stack first. Only a holder of a reference may refer to the record
- * afterwards. A NULL `proc` is ignored. */
+/** Take the record `p` off the list and the indexes and out of its thread
+ * group, mark it PROC_UNUSED, let its ids go and wake the pollers of its
+ * pidfds, as Linux's __unhash_process does. The list's reference stays, for
+ * `proc_free_parts` to drop. The caller holds the list lock to write. */
+void proc_unlist(process_t *p);
+
+/** Give back what the record `p`, off the list since `proc_unlist`, still
+ * has: its exec workspace and path pages, its seccomp filters, and, where its
+ * thread never ran, its directories, its namespaces and its descriptor
+ * table, whose descriptors were released, telling
+ * the parts that follow processes in groups (`proc_hook_release`,
+ * proc_hooks.h); then drop the list's reference to the record
+ * (`proc_ref_put`), whose last one frees the record, its kernel stack, its
+ * floating-point area and its holds on its credentials, its PID namespace
+ * and its thread group a grace period later.
+ * The thread may still be running, on its way to its last switch
+ * (`proc_task_dead`), or be the caller itself. The caller holds no spinlock,
+ * and the big lock for a record whose thread never ran, since the end of its
+ * namespaces needs it; a thread that ended has given its own back
+ * (`proc_exit_cleanup`). The record has no address space (`mm_drop`). */
+void proc_free_parts(process_t *p);
+
+/** Free a record that is not a thread which ended: `proc_unlist` and
+ * `proc_free_parts`, under the big lock. Only a holder of a reference may
+ * refer to the record afterwards. A NULL `proc` is ignored. */
 void free_process(process_t *proc);
+
+/** Free the record of the thread `p`, which has ended and which no wait
+ * reports any more, as Linux's release_task does: a thread that does not
+ * lead its process leaves its counts to it (`proc_thread_fold`), and when it
+ * was the last beside a leader that had ended before it, the end of the
+ * whole process is told now, to the leader's tracer or its parent. The
+ * caller has taken `p` off the zombies by marking it PROC_UNUSED, so that
+ * nobody else frees it, and holds no spinlock. Defined in exit.c. */
+void proc_release(process_t *p);
 
 /** The record whose `pid` is `pid`, a thread's id in the kernel's
  * numbering, that of the first PID namespace; NULL for none. The caller
@@ -1396,10 +1441,10 @@ process_t *get_process(uint32_t pid);
  * The record may end, be reaped and leave the list while the reference is
  * held. The holder may then still read the fields that do not change after
  * the record is made, `tgid`, `serial`, `tg` and the thread group it names,
- * and the floating-point area `fpu` names, and may take `sig_lock` and read
- * the signal sets; `state` PROC_UNUSED says the record has been freed from
- * the list, and every other part, its address space, descriptors,
- * directories and kernel stack, may be gone. The id in `pid` is the
+ * the floating-point area `fpu` names and the kernel stack, and may take
+ * `sig_lock` and read the signal sets; `state` PROC_UNUSED says the record
+ * has been freed from the list, and every other part, its address space,
+ * descriptors and directories, may be gone. The id in `pid` is the
  * thread's until an exec of another thread of its process exchanges it
  * (`proc_exchange_pids`).
  */
@@ -1417,12 +1462,11 @@ void proc_ref_get(process_t *p);
 void proc_ref_put(process_t *p);
 
 /**
- * Whether the thread `t` no longer has its id as Linux counts ids: no
- * record, a free one, or a thread that has ended, does not lead its process
- * and is not traced, whose record waits for `reap_threads` where Linux's
- * release_task has already let its id go. An ended leader keeps its id
- * until its parent reaps the process, and an ended traced thread until its
- * tracer's wait, as a zombie keeps its pid on Linux.
+ * Whether the thread `t` no longer has its id: no record, or a free one.
+ * A thread that ends, does not lead its process and is not traced lets its
+ * id go at its end. An ended leader keeps its id until its parent reaps the
+ * process, and an ended traced thread until its tracer's wait, as a zombie
+ * keeps its pid on Linux.
  */
 int proc_tid_gone(const process_t *t);
 
@@ -1436,8 +1480,10 @@ int proc_tid_gone(const process_t *t);
 int proc_is_kthread(const process_t *p);
 
 /** Exchange the kernel and namespace thread ids of two threads in the
- * same PID namespace at exec, with the lifetime `serial` of each. It
- * takes the list lock. */
+ * same PID namespace at exec, with the lifetime `serial` of each, and when
+ * `b` leads the process of `a`, make `a` the leader in its place and take
+ * `b`, which has ended, off the zombies (PROC_UNUSED), so that no wait finds
+ * the process with two leaders or none. It takes the list lock. */
 void proc_exchange_pids(process_t *a, process_t *b);
 
 /** Charge the record of `p` to the user `uid`, before `p` takes credentials
@@ -1505,7 +1551,7 @@ void proc_alarm_taken(process_t *p);
  * the task's own return (kernel/time/posix-cpu-timers.c:1274). The tick and
  * the real-time timer's function call it without the big lock, with interrupts
  * off; `p` is alive because it is the processor's current thread, or because
- * `free_process` waits for the function.
+ * `proc_free_parts` waits for the function.
  */
 void proc_tick_signal(process_t *p, int signo);
 
@@ -1709,25 +1755,45 @@ void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *s
 void thread_cpu_time(const process_t *t, uint64_t *user, uint64_t *sys);
 
 /** The minor and major page faults of the whole process `p` is a thread of,
- * every thread's, those that have ended included. */
+ * every thread's, those that have ended included, read as
+ * `tgroup_cpu_time` reads the time. */
 void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major);
 
 /** The voluntary and involuntary switches of the whole process `p` is a
- * thread of, including threads whose records have gone. Under the big lock;
- * both counters wrap as native unsigned longs. */
+ * thread of, including threads whose records have gone, read as
+ * `tgroup_cpu_time` reads the time; both counters wrap as native unsigned
+ * longs. */
 void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *involuntary);
 
-/** Add the CPU time, page faults and context switches of `t`, a thread that
- * has ended and whose record goes, to its group's totals. The CPU time
- * moves, leaving `t`'s 0, under `timer_lock`, so that a reader of the
- * process's time (`tgroup_cpu_time`) while `t` is still listed counts it
- * once. */
-void proc_thread_fold(process_t *t);
+/** What processes that have ended used, each with the children it had
+ * reaped: CPU time in ticks, page faults, context switches, and the most
+ * memory one address space of any had in use, in kilobytes. */
+struct child_usage {
+    uint64_t utime;
+    uint64_t stime;
+    unsigned long min_flt;
+    unsigned long maj_flt;
+    unsigned long nvcsw;
+    unsigned long nivcsw;
+    unsigned long maxrss_kb;
+};
 
-/* The number of records of ended threads that are neither leaders nor
- * traced, which no wait reaps; the next return to user mode frees them
- * (`deliver_signals`). */
-extern uint32_t proc_dead_threads;
+/** Copy into `u` what the children the process `tg` has reaped used, in one
+ * hold of `timer_lock`, under which a reap adds to it, as Linux's readers
+ * take `stats_lock`. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u);
+
+/** Add to what the reaped children of the process `tg` used what one more
+ * used, `u`, as Linux's wait_task_zombie adds under `stats_lock`
+ * (kernel/exit.c). The caller may be any thread of `tg`. */
+void proc_children_add(struct tgroup *tg, const struct child_usage *u);
+
+/** Add the CPU time, page faults and context switches of `t`, a thread that
+ * has ended and whose record goes, to its group's totals. They move, leaving
+ * `t`'s 0, under `timer_lock`, so that a reader of the process's
+ * (`tgroup_cpu_time`, `proc_faults`, `proc_switches`) while `t` is still
+ * listed counts them once. */
+void proc_thread_fold(process_t *t);
 
 /** Release the robust futexes the thread `p` held, then clear the word
  * CLONE_CHILD_CLEARTID names and wake a futex waiter on it, when another
@@ -1767,18 +1833,29 @@ void reparent_children(uint32_t dead_pid);
 
 /**
  * End the current thread, whose encoded wait status is `status`: release
- * what it holds, its address space among them, and when it is the last
- * thread of its process, make the process ready for its reaper and notify
- * the parent, or the tracer first when another process traces the leader.
- * Returns nonzero when the process ended with this thread.
+ * what it holds, its address space among them, and leave it a zombie for
+ * its parent or its tracer, or free its record when neither waits for it
+ * (`proc_release`). Once every other thread has gone too, the parent is told
+ * of the process's end, or the tracer first when another process traces the
+ * leader. Returns nonzero when the process ended with this thread.
  *
- * From the return on, the parent or the tracer may reap the record and the
- * kernel stack, so the caller must neither block nor let an interrupt
- * switch it before its last `schedule`, and does not return to user mode.
+ * From the return on, the parent or the tracer may reap the thread. The
+ * record and the kernel stack stay for it by a reference that the call took,
+ * and the caller must neither block nor let an interrupt switch it before
+ * its last switch (`proc_task_dead`), and does not return to user mode.
  * A death by signal writes its core file before the call, while the address
  * space is there. Defined in exit.c.
  */
 int proc_exit_cleanup(int32_t status);
+
+/** Give up what the end of the current process, whose last thread this is,
+ * takes from its session: the framebuffer the process owns, the console its
+ * session leads, hung up, and the pty slaves that session controls, each
+ * after SIGHUP to its foreground group, so that a later session can claim
+ * them, as Linux's disassociate_ctty does at the end of a session's leader.
+ * Called before the process is a zombie; may sleep. Defined in
+ * syscall_proc.c. */
+void proc_session_end(void);
 
 /** Begin the end of the current process: send every other thread SIGKILL,
  * and have the process end with the encoded wait status `code` whichever
@@ -1880,7 +1957,7 @@ void proc_clock_look(void);
  * monotonic clock `ns` (`wakeup_ns`) and the real-time clock's step count
  * it was counted at (`rt_steps`), each 0 for none; all 0 ends it. With
  * `fresh`, the expiry record of the waits before it (`wakeup_fired`) is
- * cleared too. The fields change under the run queues' lock, which the
+ * cleared too. The fields change under the thread's own lock, which the
  * wait's timer holds from its test of the deadline to its record of the
  * expiry (`sleep_wake`), so that it records only a deadline it tested, as
  * Linux's sleeper waits for its timer's callback to finish
@@ -1890,7 +1967,7 @@ void proc_clock_look(void);
  * a wait decides whether its time expired by this value and not by a
  * reading taken before the end, which a timer held between its test and its
  * record would leave short. The caller holds no spinlock that comes after
- * `sched_lock`.
+ * the threads' own.
  */
 int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
 
@@ -1939,13 +2016,13 @@ int signal_kill_pending(void);
  * (`deliver_signals`).
  *
  * The caller holds the big lock, and may be an interrupt handler; or it
- * holds `target` by a reference (`get_process_ref`), in process context,
- * with neither the list lock nor the signal state's lock, as Linux's
- * send_signal_locked runs under the target's siglock alone: the post then
- * takes the list lock as a reader and the signal state's lock, and the big
- * lock first for a stop signal, SIGCONT or a SIGKILL to an init, whose job
- * control reaches what the big lock covers. A parent's SIGCHLD and a
- * tracer's notice of a stop are posted the same way.
+ * keeps `target` by a reference (`get_process_ref`), by the list lock or by a
+ * read section of RCU, as Linux's send_signal_locked runs under the target's
+ * siglock alone. The post takes the signal state's lock, and the big lock
+ * before it for a stop signal, SIGCONT or a SIGKILL to an init, whose job
+ * control reaches what the big lock covers: a caller without the big lock
+ * posts those with no spinlock held, in process context. A parent's SIGCHLD
+ * and a tracer's notice of a stop are posted the same way.
  */
 void signal_post_info(process_t *target, int signo, const struct k_siginfo *info);
 
@@ -2070,7 +2147,7 @@ void signal_state_unlock(uint32_t flags);
  * through the frame `tf`, and on no other return: ignore them, end or stop
  * the process, or give one handler its frame; restart a restartable system
  * call a signal interrupted when no handler runs or the handler has
- * SA_RESTART; and free the records of ended threads (`proc_dead_threads`).
+ * SA_RESTART.
  * `isr_leave_work` calls it on a return to user mode that has signal work,
  * with interrupts on and the big lock held, and again while the thread's
  * `sig_woken` stays set. Defined in syscall_proc.c.
@@ -2083,7 +2160,7 @@ void deliver_signals(struct isr_params *tf);
  * `deliver_signals`: a signal deliverable or a stop to take, the thread's
  * signal flag set (`sig_woken`), a call to restart, a mask to put back, a
  * seized thread's first stop or a stop its tracer asked for (PT_START,
- * PT_INTERRUPT), or ended threads to free. A tracer alone is no work: its
+ * PT_INTERRUPT). A tracer alone is no work: its
  * system call stops are the dispatcher's. `isr_leave` asks it for an entry
  * that ran without the big lock, and takes the lock only for this work, as
  * Linux's exit to user mode acts only on its work flags. Read with

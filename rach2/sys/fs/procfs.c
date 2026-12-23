@@ -853,6 +853,7 @@ static void ap_stat_tail(struct procfs_text *t, const process_t *p, int whole)
  */
 static int procfs_gen_stat(struct procfs_text *t, process_t *p, int whole)
 {
+    struct child_usage children;
     uint64_t user;
     uint64_t sys;
     unsigned long minor, major;
@@ -885,25 +886,26 @@ static int procfs_gen_stat(struct procfs_text *t, process_t *p, int whole)
         minor = p->min_flt;
         major = p->maj_flt;
     }
+    proc_children_usage(p->tg, &children);
     /* 9 flags; 10-13 minflt, cminflt, majflt, cmajflt; 14-17 the CPU times */
     ap_ch(t, ' ');
     ap_u32(t, proc_is_kthread(p) ? PROC_PF_KTHREAD : 0u);
     ap_ch(t, ' ');
     ap_u64(t, (uint64_t)minor);
     ap_ch(t, ' ');
-    ap_u64(t, (uint64_t)p->tg->cmin_flt);
+    ap_u64(t, (uint64_t)children.min_flt);
     ap_ch(t, ' ');
     ap_u64(t, (uint64_t)major);
     ap_ch(t, ' ');
-    ap_u64(t, (uint64_t)p->tg->cmaj_flt);
+    ap_u64(t, (uint64_t)children.maj_flt);
     ap_ch(t, ' ');
     ap_u64(t, TICKS_TO_CLOCK(user));
     ap_ch(t, ' ');
     ap_u64(t, TICKS_TO_CLOCK(sys));
     ap_ch(t, ' ');
-    ap_u64(t, TICKS_TO_CLOCK(p->tg->cutime));
+    ap_u64(t, TICKS_TO_CLOCK(children.utime));
     ap_ch(t, ' ');
-    ap_u64(t, TICKS_TO_CLOCK(p->tg->cstime));
+    ap_u64(t, TICKS_TO_CLOCK(children.stime));
     /* 18 priority, Linux's prio less 100; 19 nice */
     ap_ch(t, ' ');
     ap_int(t, procfs_task_prio(p) - 100);
@@ -3325,7 +3327,9 @@ static process_t *leader_ref(const process_t *p)
     uint32_t flags = tasklist_read_lock();
     process_t *leader = p->state != PROC_UNUSED ? p->tg->leader : NULL;
 
-    proc_ref_get(leader);
+    if (leader) {
+        proc_ref_get(leader);
+    }
     tasklist_read_unlock(flags);
     return leader;
 }
@@ -5807,7 +5811,8 @@ static void mount_view_free(struct mount_view *v)
 }
 
 /** The tables' view of the process `p`, into `*out`: 0; -EINVAL for one with
- * no root any more, as Linux answers; or -ENOMEM. May sleep. */
+ * no root or no mount namespace any more, as Linux answers; or -ENOMEM. May
+ * sleep. */
 static int mount_view_new(const process_t *p, struct mount_view **out)
 {
     struct mount_view *v;
@@ -5821,6 +5826,10 @@ static int mount_view_new(const process_t *p, struct mount_view **out)
         return -ENOMEM;
     }
     v->ns = (struct mntns *)ns_of(p, NS_MNT);
+    if (!v->ns) {
+        kfree(v);
+        return -EINVAL;
+    }
     v->seen = v->ns->changes;
     v->root = root.mnt ? root.mnt : vfs_root_mount();
     vfs_desc_open(v->root);
@@ -13399,12 +13408,7 @@ static int procfs_gen_fdinfo(struct procfs_text *t, int pid, int fd, uint32_t pi
         return -ENOENT;
     }
     if (is_dma_buf_file(e)) {
-        const struct dma_buf *b = e->priv;
-
-        named = b->named;
-        if (named) {
-            k_memcpy(name, b->name, sizeof(name));
-        }
+        named = dma_buf_name(e->priv, name);
     }
     nids = pidfd_fdinfo_ids(e, pidns_ino, ids);
 #if defined(__x86_64__) && !defined(RACH2_HOSTTEST)

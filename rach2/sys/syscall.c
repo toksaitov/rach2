@@ -27,6 +27,7 @@
 #include "proc/futex.h"
 #include "proc/tgroup.h"
 #include "proc/ptrace.h"
+#include "proc/pidfd.h"
 #include "proc/seccomp.h"
 #include "proc/smp.h"
 #include "proc/ns.h"
@@ -1544,7 +1545,7 @@ static int sleep_signal_pending(void)
  * with `rem` writes the remainder and returns -EINTR, or -EFAULT when the
  * write fails; a wake by one it does not act on sends it back to sleep with
  * the deadline stored again. A sleep with a time of the monotonic clock
- * (`wakeup_ns`) first ends its timed wait under the run queues' lock
+ * (`wakeup_ns`) first ends its timed wait under the thread's own lock
  * (`proc_wait_set`), and returns 0, with no remainder, when its timer on
  * another processor recorded its expiry (`wakeup_fired`) between the
  * sleep's look at the clock and its look for a signal: Linux's do_nanosleep
@@ -2641,7 +2642,8 @@ static int tty_request(uint32_t request)
 
 /**
  * FIONBIO: set O_NONBLOCK on the open file description of `entry` when the
- * int at `arg` is nonzero, and clear it when it is zero, as F_SETFL does.
+ * int at `arg` is nonzero, and clear it when it is zero, as F_SETFL does, in
+ * one atomic step, for which Linux's ioctl_fionbio takes the file's f_lock.
  * Linux answers it for every descriptor before the file's own ioctl, and so
  * does sys_ioctl.
  */
@@ -3165,7 +3167,10 @@ long sys_vhangup(isr_params_t *params)
  * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE and a Unix
  * socket's interface requests (`ioctl_unlocked`). A pseudo-terminal's go
  * through the whole list, without the big lock where the pair's is enough
- * (`pty_ioctl`). Every other type's requests run under the big lock.
+ * (`pty_ioctl`). Those three need no big lock either, nor does a request that
+ * no file system answers on a file or a directory (`fs_ioctl_none`), such as
+ * the TCGETS by which a C library asks of each file it opens whether it is a
+ * terminal. Every other type's requests run under the big lock.
  */
 long sys_ioctl(isr_params_t *params)
 {
@@ -3389,11 +3394,17 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
                      request == FIOCLEX ? FD_FLAG_CLOEXEC : 0);
         return 0;
     }
-    if (request != FIONBIO && file_ioctl_unlocked(entry)) {
+    if (request == FIONBIO) {
+        return fd_ioctl_nbio(entry, arg);
+    }
+    if (file_ioctl_unlocked(entry)) {
         return ioctl_unlocked(entry, request, arg);
     }
+    if (fs_ioctl_none(entry, request)) {
+        return -ENOTTY;
+    }
     bkl_enter();
-    rc = request == FIONBIO ? fd_ioctl_nbio(entry, arg) : ioctl_locked(entry, request, arg);
+    rc = ioctl_locked(entry, request, arg);
     bkl_exit();
     return rc;
 }
@@ -3446,14 +3457,16 @@ long sys_times(isr_params_t *params)
     } t;
 
     if (SC_ARG(params, 0)) {
+        struct child_usage children;
         uint64_t user;
         uint64_t sys;
 
         proc_cpu_time(current_proc, &user, &sys);
+        proc_children_usage(current_proc->tg, &children);
         t.tms_utime = (long)TICKS_TO_CLOCK(user);
         t.tms_stime = (long)TICKS_TO_CLOCK(sys);
-        t.tms_cutime = (long)TICKS_TO_CLOCK(current_proc->tg->cutime);
-        t.tms_cstime = (long)TICKS_TO_CLOCK(current_proc->tg->cstime);
+        t.tms_cutime = (long)TICKS_TO_CLOCK(children.utime);
+        t.tms_cstime = (long)TICKS_TO_CLOCK(children.stime);
         if (copy_to_user((void __user *)SC_ARG(params, 0), &t, sizeof(t)) != 0) {
             return -EFAULT;
         }
@@ -4113,7 +4126,7 @@ void syscall_loop_drain(void)
  * without a lock, as Linux's does. A reading that falls back from the vDSO to
  * the HPET is an exit to the hypervisor of some microseconds, which no other
  * processor's call then waits for. nanosleep and clock_nanosleep sleep on those
- * clocks, and the thread's wait is under the run queues' lock and the signal
+ * clocks, and the thread's wait is under its own lock and the signal
  * state's, as Linux's do_nanosleep takes no lock but its timer's and the run
  * queue's (kernel/time/hrtimer.c), so a thread that wakes goes on without
  * waiting for the big lock; a sleep on a CPU clock takes it
@@ -4142,16 +4155,29 @@ static void syscall_clock_unlock(void)
  * Mark the calls that touch only what has a lock of its own or belongs to
  * the calling thread to run without the big lock, native and i386: getrandom
  * draws under the generator's lock (lib/krandom.c), getcwd copies the path
- * under the working directory's, eventfd and eventfd2 fill a description of
- * their own in a slot of the descriptor table, and prctl takes the big lock
- * itself for the options that change more than the thread (`sys_prctl`). A
- * program's threads make hundreds of these as they start, and on Linux none
- * of them waits for another processor's call.
+ * under the working directory's, and prctl takes the big lock itself for the
+ * options that change more than the thread (`sys_prctl`). The others make or
+ * copy a descriptor. Each fills a record and a description of its own in a
+ * slot it reserved under the descriptor table's lock: eventfd, epoll_create
+ * and signalfd nothing more, pipe on the list of pipes and inotify_init on
+ * that of the instances under the list's lock, which inotify_rm_watch takes
+ * too, and pidfd_open on its process's under the group's (`ref_named`). dup,
+ * dup2 and dup3 take the big lock themselves for a source whose count it
+ * guards (`dup_big`). A program's threads make hundreds of these calls as
+ * they start, and on Linux none of them waits for another processor's call.
  */
 static void syscall_own_unlock(void)
 {
     static syscall_fn_t const calls[] = {
-        sys_getrandom, sys_getcwd, sys_eventfd, sys_eventfd2, sys_prctl,
+        sys_getrandom,     sys_getcwd,
+        sys_prctl,         sys_eventfd,
+        sys_eventfd2,      sys_epoll_create,
+        sys_epoll_create1, sys_pipe,
+        sys_pipe2,         sys_signalfd,
+        sys_signalfd4,     sys_inotify_init,
+        sys_inotify_init1, sys_inotify_rm_watch,
+        sys_pidfd_open,    sys_dup,
+        sys_dup2,          sys_dup3,
     };
     uint32_t i;
 
@@ -4225,9 +4251,9 @@ static void syscall_ids_unlock(void)
  * Linux's futexes have their bucket locks alone: each names its futex and
  * reads its word under the address space's regions' lock and the bucket's
  * spinlock, and the PI operations take the big lock themselves before a
- * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list keeps the
- * big lock, since it looks another thread up. The i386 forms with their own
- * timespec are marked as their tables are filled (`arch_syscall_init`,
+ * bucket's lock (`futex_pi_call`, proc/futex.c). get_robust_list, which reads
+ * another thread's record under RCU, is not marked. The i386 forms with their
+ * own timespec are marked as their tables are filled (`arch_syscall_init`,
  * `ia32_syscall_init`).
  */
 static void syscall_futex_unlock(void)
@@ -4434,10 +4460,11 @@ static void _syscall_handler(isr_params_t *params)
  * (`open_unlocked`), and access, faccessat and faccessat2 check a path the
  * name cache finishes (`access_unlocked`), and readlink and readlinkat
  * read a link it finds (`readlink_unlocked`), each taking the big lock for
- * anything else; poll and
- * ppoll scan their descriptors the same way and sleep without it, taking it
- * for the signal state when the thread is marked for a signal or the call
- * changes its mask (`poll_signal_pending`, `poll_mask_set`); flock and
+ * anything else; poll, ppoll,
+ * select and pselect6 scan their descriptors the same way and sleep without
+ * it, taking it for the signal state when the thread is marked for a signal
+ * or the call's mask blocks one that waits for another thread
+ * (`poll_signal_pending`, `poll_mask_change`); flock and
  * fcntl's lock commands take the advisory locks' own lock (fs/lock.c), and
  * the big lock only for a file keyed by its node (`fd_locks_by_node`), and
  * fcntl takes it for the commands `fcntl_big` names; lseek and _llseek
@@ -4467,7 +4494,7 @@ static void unlock_file_calls(void)
         sys_ftruncate, sys_fallocate, sys_fsync,     sys_fdatasync,  sys_splice,     sys_tee,
         sys_stat64,    sys_lstat64,   sys_statx,     sys_mkdir,      sys_mkdirat,    sys_rmdir,
         sys_unlink,    sys_unlinkat,  sys_symlink,   sys_symlinkat,  sys_link,       sys_linkat,
-        sys_rename,    sys_renameat,  sys_renameat2,
+        sys_rename,    sys_renameat,  sys_renameat2, sys_select,     sys__newselect, sys_pselect6,
     };
     uint32_t i;
 
@@ -4528,19 +4555,17 @@ static void syscall_socket_unlock(void)
 }
 
 /**
- * Mark the calls that send a signal to one process or thread to run without
- * the big lock, native and i386, as Linux 6.12's kill_proc_info and
- * do_send_specific find the target under RCU and post under its siglock:
- * kill of one process, tkill, tgkill, rt_sigqueueinfo and
- * rt_tgsigqueueinfo find the target with a reference (`get_process_ref`)
- * and post under the list lock as a reader and `sig_lock`
+ * Mark the calls that send a signal to one process or thread to run without the
+ * big lock, native and i386, as Linux 6.12's kill_proc_info and
+ * do_send_specific find the target under RCU and post under its siglock: kill
+ * of one process, tkill, tgkill, rt_sigqueueinfo and rt_tgsigqueueinfo find the
+ * target with a reference (`get_process_ref`) and post under `sig_lock`
  * (`sig_hold_take`, syscall_proc.c). Each takes the big lock itself for a
- * caller or a target outside the first PID and user namespaces, whose
- * numbers it guards (`ids_lock`, `sig_target_get`), for kill of a process
- * group or of every process, which walks the list (`kill_many`), and for a
- * stop signal, SIGCONT and a SIGKILL to an init, whose job control reaches
- * what the big lock covers (`sig_post_needs_bkl`). The i386 queueing calls
- * call the native ones.
+ * caller or a target outside the first PID and user namespaces, whose numbers
+ * it guards (`ids_lock`, `sig_target_get`), for kill of a process group or of
+ * every process, which walks the list (`kill_many`), and for a stop signal,
+ * SIGCONT and a SIGKILL to an init, whose job control reaches what the big lock
+ * covers (`sig_post_needs_bkl`). The i386 queueing calls call the native ones.
  */
 static void syscall_signal_unlock(void)
 {
@@ -4576,11 +4601,11 @@ void init_syscall(void)
     /* The calls that take no lock but the scheduler's. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_sched_yield);
     syscall_unlock(SYSCALL_ABI_IA32, sys_sched_yield);
-    /* getrusage takes the big lock itself for any target but the thread. */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_getrusage);
     syscall_unlock(SYSCALL_ABI_IA32, sys_getrusage);
-    /* The waits look under the list lock and the signal state's, and take
-     * the big lock themselves for an end they take (`wait_find`). */
+    /* The waits look, and reap, under the list lock and the signal state's,
+     * and take the big lock themselves for a signal they judge
+     * (`wait_find`). */
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_wait4);
     syscall_unlock(SYSCALL_ABI_IA32, sys_wait4);
     syscall_unlock(SYSCALL_ABI_NATIVE, sys_waitid);

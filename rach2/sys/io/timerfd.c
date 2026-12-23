@@ -1981,7 +1981,7 @@ void ptimer_thread_exit(process_t *self)
         test_split_tg = NULL;
         test_split_due = 0;
     }
-    self->state = PROC_ZOMBIE;
+    sched_set_special_state(PROC_ZOMBIE);
     timer_unlock(irq);
 }
 

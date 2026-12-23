@@ -131,6 +131,14 @@ int is_dma_buf_file(const fd_entry_t *e)
     return 0;
 }
 
+/** No dma-buf has a name in this model. */
+int dma_buf_name(struct dma_buf *buf, char *name)
+{
+    (void)buf;
+    (void)name;
+    return 0;
+}
+
 /** No backlight is registered in this model. */
 int backlight_count(void)
 {
@@ -746,6 +754,16 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
     (void)p;
     *minor = process.min_flt + thread.min_flt;
     *major = process.maj_flt + thread.maj_flt;
+}
+
+/** The process's times and faults of its ended children. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    k_memset(u, 0, sizeof(*u));
+    u->utime = tg->cutime;
+    u->stime = tg->cstime;
+    u->min_flt = tg->cmin_flt;
+    u->maj_flt = tg->cmaj_flt;
 }
 
 /** The host's allocation, counted in `allocations`, or NULL while

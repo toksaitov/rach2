@@ -80,6 +80,13 @@ void *kmalloc(size_t size)
     return calloc(1, size);
 }
 
+/** No child of the model's process has ended. */
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    (void)tg;
+    k_memset(u, 0, sizeof(*u));
+}
+
 /** Free a block from `kmalloc`. */
 void kfree(void *p)
 {

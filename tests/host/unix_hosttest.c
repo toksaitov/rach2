@@ -3,7 +3,7 @@
  * inside their sleeps.
  *
  * host-deps: tests/host/compat/park_host.c
- * host-deps: tests/host/compat/kirq_none.c
+ * host-deps: tests/host/compat/kirq_none.c tests/host/compat/kirq_on.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/fs/sleeplock.c tests/host/compat/spin_none.c
@@ -1512,13 +1512,6 @@ static void model_pidfd_close(fd_entry_t *e)
 
 static const struct file_ops model_pidfd_ops = {NULL, NULL, NULL, NULL, model_pidfd_close,
                                                 NULL, NULL, 0};
-
-/** A lock whose holder runs is not waited for in a spin here: the test's
- * threads are the host's. */
-int kirq_enabled(void)
-{
-    return 0;
-}
 
 /** Give the reserved descriptor `fd` the pidfd `pf`. */
 void pidfd_install(struct pidfd *pf, int fd, int nonblock)

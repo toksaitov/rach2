@@ -99,7 +99,6 @@ void tasklist_read_unlock(uint32_t flags)
 
 uint32_t tasklist_write_lock(void)
 {
-    bkl_assert_held();
     return spin_lock_irqsave(&tasklist_lock);
 }
 
@@ -326,13 +325,19 @@ void proc_set_parent(process_t *p, uint32_t ppid)
     tasklist_write_unlock(flags);
 }
 
+void proc_set_tracer_locked(process_t *p, uint32_t tgid)
+{
+    lockdep_assert_held(&tasklist_lock);
+    key_remove(p, KEY_TRACER);
+    p->tracer = tgid;
+    key_insert(p, KEY_TRACER);
+}
+
 void proc_set_tracer(process_t *p, uint32_t tgid)
 {
     uint32_t flags = tasklist_write_lock();
 
-    key_remove(p, KEY_TRACER);
-    p->tracer = tgid;
-    key_insert(p, KEY_TRACER);
+    proc_set_tracer_locked(p, tgid);
     tasklist_write_unlock(flags);
 }
 
@@ -490,15 +495,14 @@ static int pid_reserve(void)
 }
 
 /** Exchange the kernel and namespace thread ids of `a` and `b` from the
- * same PID namespace, with the `serial` and `pidfd_told` of each id's
- * lifetime, with the big lock held and interrupts masked during the
- * exchange, as Linux 6.12.115's de_thread exchanges the whole PID objects
- * (fs/exec.c:1112). Neither allocation nor namespace counts change. */
+ * same PID namespace, with the `serial` of each id's lifetime, and the
+ * leader's place with them, in one hold of the list lock, as Linux
+ * 6.12.115's de_thread exchanges the whole PID objects and the leaders
+ * (fs/exec.c:1112-1139). Neither allocation nor namespace counts change. */
 void proc_exchange_pids(process_t *a, process_t *b)
 {
     uint32_t pid = a->pid;
     uint64_t serial = a->serial;
-    uint32_t told = a->pidfd_told;
     uint32_t flags = tasklist_write_lock();
     process_t *led = key_of(a, KEY_PARENT) != 0 ? a : key_of(b, KEY_PARENT) != 0 ? b : NULL;
     uint32_t i;
@@ -510,8 +514,6 @@ void proc_exchange_pids(process_t *a, process_t *b)
     b->pid = pid;
     a->serial = b->serial;
     b->serial = serial;
-    a->pidfd_told = b->pidfd_told;
-    b->pidfd_told = told;
     for (i = 0; i < NS_LEVELS; i++) {
         pid = a->nspid[i];
         a->nspid[i] = b->nspid[i];
@@ -521,6 +523,10 @@ void proc_exchange_pids(process_t *a, process_t *b)
     pid_insert(b);
     if (led != NULL && key_of(led, KEY_PARENT) == 0) {
         key_hand(led, led == a ? b : a);
+    }
+    if (a->tg == b->tg && a->tg->leader == b) {
+        a->tg->leader = a;
+        b->state = PROC_UNUSED;
     }
     pid_move();
     tasklist_write_unlock(flags);
@@ -617,7 +623,9 @@ uint32_t proc_user_records(const process_t *p)
  * has it. Where only ticks interrupt, the tick meant may come a little before
  * its computed time, so any from half a tick before it on may end the wait.
  * `again`, for a timer that ran before the wait's end, leaves it that end
- * alone. The caller holds the run queues' lock.
+ * alone; its caller holds the thread's own lock, and the switch away, which
+ * starts the timer under the run queues' lock, may do so at the same moment
+ * for the same end: the timer goes into one processor's tree at a time.
  */
 static void sleep_timer_start(process_t *p, int again)
 {
@@ -650,7 +658,7 @@ void proc_timer_update(process_t *p)
  * Wake `p` if it is in a timed wait whose end has come: its tick, its time of
  * the monotonic clock, or a step of real time it must count again from; start
  * its timer again if the end is still to come. Returns the processor to
- * interrupt, or -1. The caller holds the run queues' lock.
+ * interrupt, or -1. The caller holds the lock of `p` (`pi_lock`).
  *
  * A timer's function that waited for the lock may find another wait than the
  * one it was started for, since the thread may have left that one and begun
@@ -662,8 +670,8 @@ void proc_timer_update(process_t *p)
  * time since it was counted, is marked expired (`wakeup_fired`), the step
  * count read after the clock, whatever woke it, so that a step after the wake
  * does not revive it. The time is read once, and the record is the time
- * tested: a new wait sets its time and clears the record only under the run
- * queues' lock (`proc_wait_set`), and accepts a record only of its own time.
+ * tested: a new wait sets its time and clears the record only under the
+ * thread's lock (`proc_wait_set`), and accepts a record only of its own time.
  */
 static int sleep_wake(process_t *p)
 {
@@ -687,22 +695,19 @@ static int sleep_wake(process_t *p)
         sleep_timer_start(p, 1);
         return -1;
     }
-    if (late >= 0) {
-        waketime_expire_late(p, late);
-    }
-    return sched_wake_time_locked(p);
+    return sched_wake_time_locked(p, late);
 }
 
 /** The function of a thread's timer: end its timed wait, as Linux's
  * hrtimer_wakeup and process_timeout do. The record stays while it runs, since
- * `free_process` waits for it. */
+ * `proc_free_parts` waits for it. */
 static void sleep_timer_run(struct hrtimer *timer)
 {
     process_t *p = (process_t *)(void *)((char *)timer - offsetof(process_t, sleep_timer));
-    uint32_t flags = sched_lock_take();
+    uint32_t flags = spin_lock_irqsave(&p->pi_lock);
     int kick = sleep_wake(p);
 
-    sched_lock_give(flags);
+    spin_unlock_irqrestore(&p->pi_lock, flags);
     if (kick >= 0) {
         sched_kick_cpus((uint64_t)1 << kick);
     }
@@ -731,9 +736,9 @@ void proc_clock_look(void)
         if (p->rt_steps == 0 || p->rt_steps == steps) {
             continue;
         }
-        held = sched_lock_take();
+        held = spin_lock_irqsave(&p->pi_lock);
         kick = sleep_wake(p);
-        sched_lock_give(held);
+        spin_unlock_irqrestore(&p->pi_lock, held);
         if (kick >= 0) {
             kicks |= (uint64_t)1 << kick;
         }
@@ -807,7 +812,8 @@ static void alarm_start(process_t *p, uint64_t end)
  * of the big lock (`proc_tick_signal`), since a signal is posted under that
  * lock. The timer counts as due (`alarm_due`) until it is posted. A timer set
  * anew or stopped while its function waited for the lock is taken as it is
- * now. The record stays while this runs, since `free_process` waits for it. */
+ * now. The record stays while this runs, since `proc_free_parts` waits
+ * for it. */
 static void alarm_run(struct hrtimer *timer)
 {
     process_t *p = (process_t *)(void *)((char *)timer - offsetof(process_t, alarm_timer));
@@ -930,7 +936,8 @@ void proc_alarm_taken(process_t *p)
  * lock. A periodic timer runs again only once a SIGALRM is taken
  * (`proc_alarm_taken`), so while its SIGALRM is pending it marks no other,
  * and getitimer reports no time left with the interval, as Linux does. The
- * caller holds the big lock, under which a record is freed, and no spinlock.
+ * caller holds the big lock, a reference to `p` unless it is the current
+ * thread, and no spinlock.
  */
 static void tick_signals_send(process_t *p, uint32_t sigs)
 {
@@ -946,18 +953,25 @@ static void tick_signals_send(process_t *p, uint32_t sigs)
     }
 }
 
+/** A record leaves the list before its parts go (`proc_free_parts`), so one
+ * on it has a reference to take another from. */
 void proc_tick_signals_post(void)
 {
     while (tick_posts_due) {
         uint32_t flags = spin_lock_irqsave(&tick_post_lock);
         process_t *p = tick_post_head;
-        uint32_t sigs = p ? tick_post_unlink(p) : 0;
+        uint32_t sigs = 0;
 
+        if (p) {
+            proc_ref_get(p);
+            sigs = tick_post_unlink(p);
+        }
         spin_unlock_irqrestore(&tick_post_lock, flags);
         if (!p) {
             return;
         }
         tick_signals_send(p, sigs);
+        proc_ref_put(p);
     }
 }
 
@@ -976,8 +990,6 @@ void proc_tick_signals_own(void)
 }
 
 struct percpu cpu_table[NR_CPUS];
-
-uint32_t proc_dead_threads;
 
 int proc_in_syscall(void)
 {
@@ -1284,6 +1296,7 @@ static process_t *process_alloc(const process_t *parent, int thread, int share_f
         return NULL;
     }
     spin_lock_init(&p->alloc_lock, "alloc_lock");
+    spin_lock_init(&p->pi_lock, "p->pi_lock");
     hrtimer_init(&p->sleep_timer, sleep_timer_run);
     hrtimer_init(&p->alarm_timer, alarm_run);
     p->start_ticks = tick_count();
@@ -1323,16 +1336,18 @@ process_t *alloc_process_fork(const process_t *parent, int thread, int share_fs,
 }
 
 /** Free the record `head` is in, a grace period after its last reference
- * went (`proc_ref_put`), with its floating-point area and its holds on its
- * credentials and its thread group, which a holder of a reference may
- * read. */
+ * went (`proc_ref_put`), with its kernel stack, its floating-point area and
+ * its holds on its credentials, its PID namespace and its thread group,
+ * which a holder of a reference may read. */
 static void proc_free_rcu(struct rcu_head *head)
 {
     process_t *p = (process_t *)(void *)((char *)head - offsetof(process_t, rcu));
 
+    ns_release(p);
     cred_put(p->cred);
     tgroup_put(p->tg);
     fpu_area_free(p->fpu);
+    kstack_free(p->kernel_stack);
     kfree(p);
 }
 
@@ -1348,89 +1363,104 @@ void proc_ref_put(process_t *p)
     }
 }
 
-void free_process(process_t *proc)
+/** The numbers a group or a session still has as its ID are kept before the
+ * record leaves the pid index, so that a lookup without a lock finds the one
+ * or the other (`pid_seen_by`). */
+void proc_unlist(process_t *p)
 {
-    struct fs_struct *fs;
-    uint32_t flags, irq;
+    uint32_t irq;
 
-    if (!proc) {
-        return;
-    }
-    bkl_assert_held();
-    proc->state = PROC_UNUSED;
-    (void)hrtimer_cancel(&proc->sleep_timer);
-    (void)hrtimer_cancel(&proc->alarm_timer);
-    flags = spin_lock_irqsave(&tick_post_lock);
-    (void)tick_post_unlink(proc);
-    spin_unlock_irqrestore(&tick_post_lock, flags);
-    flags = tasklist_write_lock();
-    pid_remove(proc);
-    group_remove(proc);
-    key_remove(proc, KEY_PARENT);
-    key_remove(proc, KEY_TRACER);
-    if (proc->tg && proc->group_link.prev != NULL) {
+    p->state = PROC_UNUSED;
+    ns_ids_release(p);
+    k_barrier();
+    pid_remove(p);
+    group_remove(p);
+    key_remove(p, KEY_PARENT);
+    key_remove(p, KEY_TRACER);
+    if (p->tg && p->group_link.prev != NULL) {
         irq = signal_state_lock();
-        chain_unlink(&proc->tg->threads, proc, KEY_GROUP);
+        chain_unlink(&p->tg->threads, p, KEY_GROUP);
         signal_state_unlock(irq);
     }
-    ns_ids_release(proc);
-    tasklist_write_unlock(flags);
-    if (proc->tg) {
-        pidfd_id_gone(proc);
-    }
-    user_put(proc->user_count);
-    sched_forget(proc);
-    proc_hook_release(proc);
-    flags = tasklist_write_lock();
     pid_records--;
-    if (proc->prev) {
-        proc->prev->next = proc->next;
+    if (p->prev) {
+        p->prev->next = p->next;
     } else {
-        proc_list = proc->next;
+        proc_list = p->next;
     }
-    if (proc->next) {
-        proc->next->prev = proc->prev;
+    if (p->next) {
+        p->next->prev = p->prev;
     } else {
-        proc_tail = proc->prev;
+        proc_tail = p->prev;
     }
-    tasklist_write_unlock(flags);
-    if (proc == proc_idle) {
+    if (p->tg) {
+        pidfd_notify(p);
+    }
+}
+
+void proc_free_parts(process_t *p)
+{
+    struct fs_struct *fs;
+    uint32_t flags;
+
+    (void)hrtimer_cancel(&p->sleep_timer);
+    (void)hrtimer_cancel(&p->alarm_timer);
+    flags = spin_lock_irqsave(&tick_post_lock);
+    (void)tick_post_unlink(p);
+    spin_unlock_irqrestore(&tick_post_lock, flags);
+    user_put(p->user_count);
+    sched_forget(p);
+    proc_hook_release(p);
+    if (p == proc_idle) {
         proc_idle = NULL;
     }
-    if (fd_table_put(proc)) {
-        fd_table_drop(proc);
+    if (fd_table_put(p)) {
+        fd_table_drop(p);
     }
-    kfree(proc->fd_held);
-    proc->fd_held = NULL;
-    flags = task_lock(proc);
-    fs = proc->fs;
-    proc->fs = NULL;
-    task_unlock(proc, flags);
+    kfree(p->fd_held);
+    p->fd_held = NULL;
+    flags = task_lock(p);
+    fs = p->fs;
+    p->fs = NULL;
+    task_unlock(p, flags);
     if (fs && ref_put(&fs->refs)) {
         kfree(fs->cwd_long);
         kfree(fs);
     }
-    seccomp_release(proc);
-    ns_release(proc);
-    kfree(proc->exec_ws);
-    path_bufs_free(proc);
-    smp_record_quiesce();
-    proc_ref_put(proc);
+    seccomp_release(p);
+    ns_exit(p);
+    kfree(p->exec_ws);
+    path_bufs_free(p);
+    proc_ref_put(p);
+}
+
+void free_process(process_t *proc)
+{
+    uint32_t flags;
+
+    if (!proc) {
+        return;
+    }
+    flags = tasklist_write_lock();
+    proc_unlist(proc);
+    tasklist_write_unlock(flags);
+    proc_free_parts(proc);
 }
 
 int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
 {
-    uint32_t flags = sched_lock_take();
+    process_t *self = current_proc;
+    uint32_t flags = spin_lock_irqsave(&self->pi_lock);
     int64_t fired;
 
-    current_proc->wakeup_tick = tick;
-    current_proc->wakeup_ns = ns;
-    current_proc->rt_steps = steps;
+    self->wakeup_tick = tick;
+    self->wakeup_ns = ns;
+    self->rt_steps = steps;
     if (fresh) {
-        current_proc->wakeup_fired = 0;
+        self->wakeup_fired = 0;
     }
-    fired = current_proc->wakeup_fired;
-    sched_lock_give(flags);
+    fired = self->wakeup_fired;
+    spin_unlock_irqrestore(&self->pi_lock, flags);
     return fired;
 }
 
@@ -1443,6 +1473,7 @@ struct tgroup *tgroup_new(struct process *leader)
         tg->live = 1;
         tg->leader = leader;
         spin_lock_init(&tg->cpu_lock, "tg->cpu_lock");
+        spin_lock_init(&tg->pidfd_lock, "tg->pidfd_lock");
         wait_queue_init(&tg->chld);
         wait_queue_init(&tg->gone);
         wait_queue_init(&tg->sigfd);
@@ -1508,6 +1539,7 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
 {
     const struct tgroup *tg = p->tg;
     const process_t *t;
+    uint32_t irq = ptimer_times_lock();
 
     *minor = tg->min_flt;
     *major = tg->maj_flt;
@@ -1518,12 +1550,14 @@ void proc_faults(const process_t *p, unsigned long *minor, unsigned long *major)
         *major += t->maj_flt;
     }
     rcu_read_unlock();
+    ptimer_times_unlock(irq);
 }
 
 void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *involuntary)
 {
     const struct tgroup *tg = p->tg;
     const process_t *t;
+    uint32_t irq = ptimer_times_lock();
 
     *voluntary = tg->nvcsw;
     *involuntary = tg->nivcsw;
@@ -1534,6 +1568,37 @@ void proc_switches(const process_t *p, unsigned long *voluntary, unsigned long *
         *involuntary += t->nivcsw;
     }
     rcu_read_unlock();
+    ptimer_times_unlock(irq);
+}
+
+void proc_children_usage(const struct tgroup *tg, struct child_usage *u)
+{
+    uint32_t irq = ptimer_times_lock();
+
+    u->utime = tg->cutime;
+    u->stime = tg->cstime;
+    u->min_flt = tg->cmin_flt;
+    u->maj_flt = tg->cmaj_flt;
+    u->nvcsw = tg->cnvcsw;
+    u->nivcsw = tg->cnivcsw;
+    u->maxrss_kb = tg->cmaxrss_kb;
+    ptimer_times_unlock(irq);
+}
+
+void proc_children_add(struct tgroup *tg, const struct child_usage *u)
+{
+    uint32_t irq = ptimer_times_lock();
+
+    tg->cutime += u->utime;
+    tg->cstime += u->stime;
+    tg->cmin_flt += u->min_flt;
+    tg->cmaj_flt += u->maj_flt;
+    tg->cnvcsw += u->nvcsw;
+    tg->cnivcsw += u->nivcsw;
+    if (u->maxrss_kb > tg->cmaxrss_kb) {
+        tg->cmaxrss_kb = u->maxrss_kb;
+    }
+    ptimer_times_unlock(irq);
 }
 
 void proc_thread_fold(process_t *t)
@@ -1543,13 +1608,14 @@ void proc_thread_fold(process_t *t)
 
     tg->utime += t->utime;
     tg->stime += t->stime;
-    t->utime = 0;
-    t->stime = 0;
-    ptimer_times_unlock(irq);
     tg->min_flt += t->min_flt;
     tg->maj_flt += t->maj_flt;
     tg->nvcsw += t->nvcsw;
     tg->nivcsw += t->nivcsw;
+    t->utime = t->stime = 0;
+    t->min_flt = t->maj_flt = 0;
+    t->nvcsw = t->nivcsw = 0;
+    ptimer_times_unlock(irq);
 }
 
 process_t *get_process(uint32_t pid)
@@ -1613,8 +1679,7 @@ process_t *get_process_ref(uint32_t pid)
 
 int proc_tid_gone(const process_t *t)
 {
-    return !t || t->state == PROC_UNUSED ||
-           (t->state == PROC_ZOMBIE && t->pid != t->tgid && !(t->ptrace & PT_TRACED));
+    return !t || t->state == PROC_UNUSED;
 }
 
 int proc_is_kthread(const process_t *p)
@@ -1670,7 +1735,7 @@ static void child_adopt(process_t *p, process_t *init)
         set_parent(t, init->pid);
     }
     p->tg->no_child_signal = 0;
-    if (p->state == PROC_ZOMBIE && p->tg->live == 0) {
+    if (proc_ended(p)) {
         proc_child_info(p, init, &info);
         signal_post_info(init, SIGCHLD, &info);
         wq_wake_all(&init->tg->chld);

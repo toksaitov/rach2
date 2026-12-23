@@ -902,7 +902,7 @@ static const struct pid_held *pid_held_find(uint32_t kid)
 }
 
 /** Keep the numbers of `p`, a record being freed in a PID namespace below
- * the first and out of the indexes, while a group or a session has its ID,
+ * the first, while a group or a session has its ID, `p`'s own not counted,
  * in the memory its fork took for them, `p->pid_keep`, which `ns_release`
  * otherwise frees. Return nonzero when the numbers are kept, so
  * `ns_ids_release` does not free their allocation. The caller holds the list
@@ -1805,17 +1805,23 @@ void ns_ids_release(process_t *p)
 
 void ns_release(process_t *p)
 {
-    uint32_t flags = task_lock(p);
-    struct pidns *ns = p->pidns;
-
-    p->pidns = NULL;
-    task_unlock(p, flags);
-    if (ns) {
-        ns_put(&ns->c);
+    if (p->pidns) {
+        ns_put(&p->pidns->c);
+        p->pidns = NULL;
     }
     kfree(p->pid_keep);
     p->pid_keep = NULL;
-    nsset_give(p, NULL);
+}
+
+void ns_exit(process_t *self)
+{
+    uint32_t flags = task_lock(self);
+    struct nsset *was = self->nsset;
+
+    self->nsset = NULL;
+    self->ns_left = 1;
+    task_unlock(self, flags);
+    nsset_put(was);
 }
 
 /** Whether the effective uid of `c` is root in its user namespace. */
@@ -2107,7 +2113,7 @@ struct ns_common *ns_of(const process_t *p, int kind)
     uint32_t flags = task_lock(p);
 
     rcu_read_lock();
-    switch (kind) {
+    switch (p->ns_left && kind != NS_USER && kind != NS_PID ? NS_KINDS : kind) {
     case NS_USER:
         c = &proc_userns(p)->c;
         break;
@@ -2279,9 +2285,12 @@ static long setns_pidfd(process_t *self, const process_t *target, unsigned long 
     }
     for (k = 0; k < NS_KINDS; k++) {
         ns[k] = (flags & kind_flags[k]) ? ns_of(target, k) : NULL;
+        if ((flags & kind_flags[k]) && !ns[k]) {
+            err = -ESRCH; /* the thread has let go of its namespaces */
+        }
     }
     old = cred_get(self->cred);
-    if (ns[NS_USER]) {
+    if (!err && ns[NS_USER]) {
         err = setns_user((struct userns *)ns[NS_USER]);
         joined = err == 0;
     }

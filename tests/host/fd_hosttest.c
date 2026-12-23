@@ -263,22 +263,16 @@ void *fpu_area_alloc(void)
     return kzalloc(512);
 }
 
+/** No record of these rows has a kernel stack. */
+void kstack_free(uintptr_t top)
+{
+    (void)top;
+}
+
 /** Release the area `fpu_area_alloc` gave. */
 void fpu_area_free(void *area)
 {
     kfree(area);
-}
-
-/** The run queues' lock of the timer pass; one processor, no lock. */
-uint32_t sched_lock_take(void)
-{
-    return 0;
-}
-
-/** Let the model's run queues' lock go. */
-void sched_lock_give(uint32_t flags)
-{
-    (void)flags;
 }
 
 /** No process of the rows sleeps, so no timer asks for a tick's time. */
@@ -307,8 +301,9 @@ int sched_wake_due_locked(process_t *p, uint64_t now)
 
 /** A wake at a sleep's time makes a blocked process with a deadline ready,
  * as `sched_wake_time_locked`. */
-int sched_wake_time_locked(process_t *p)
+int sched_wake_time_locked(process_t *p, int64_t late)
 {
+    (void)late;
     if (p->state != PROC_BLOCKED || p->wakeup_tick == 0) {
         return -1;
     }
@@ -340,10 +335,6 @@ void path_bufs_free(process_t *p)
 {
     (void)p;
 }
-
-/** These process fixtures run on no processor's TLB shootdown. */
-void smp_record_quiesce(void)
-{}
 
 /** These process fixtures have no seccomp filter. */
 void seccomp_release(process_t *p)
@@ -513,7 +504,7 @@ int wq_active(const wait_queue_t *wq)
 }
 
 /** No row opens a pidfd, so a freed record has none to wake. */
-void pidfd_id_gone(process_t *p)
+void pidfd_notify(const process_t *p)
 {
     (void)p;
 }

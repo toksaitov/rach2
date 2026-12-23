@@ -451,6 +451,7 @@ static void as_user(process_t *p, uint32_t uid)
  * user namespace. */
 static void gone(process_t *p)
 {
+    ns_exit(p);
     ns_release(p);
     cred_put(p->cred);
     p->cred = NULL;

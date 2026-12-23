@@ -126,9 +126,9 @@ uintptr_t kstack_alloc(void)
 }
 
 /**
- * A stack goes back when its zombie is reaped, when a fork fails after taking
- * it, when exec takes the leader's place, and when a test of the debug
- * shell's ends; the caller never runs on it.
+ * A stack goes back with the record that names it, a grace period after its
+ * last reference went (`proc_ref_put`), or at once when no record was to be
+ * had for it; the caller never runs on it.
  *
  * The boot stack is part of the kernel image and not the heap's, and is left
  * as it is. A record whose stack it is can still come here: a thread of a
@@ -227,25 +227,6 @@ void kstack_overrun_test(void)
     setup_process_stack(thread, kstack_overrun_run);
     current_proc = thread;
     switch_context(from, thread);
-}
-
-/**
- * Give back the record `p` of a thread or a process that has ended: its
- * kernel stack and the record, and an address space it still has, which one
- * that ended through `proc_exit_cleanup` gave up then. A release of an
- * address space may sleep, on a file's close or its writeback, and another
- * reaper may run then, so the caller has first taken `p` off the zombies by
- * marking it `PROC_UNUSED`, which no reaper and no wait takes. A zombie may
- * still be switching away on its processor, and its stack is in use until
- * it has (`sched_wait_off_cpu`), as Linux frees a task only after its last
- * switch (kernel/exit.c:225-239).
- */
-static void proc_release(process_t *p)
-{
-    sched_wait_off_cpu(p);
-    mm_drop(p);
-    kstack_free(p->kernel_stack);
-    free_process(p);
 }
 
 /* The debug shell's loop, in kernel.c, reached when an init exits while the
@@ -432,7 +413,7 @@ static void proc_end_others(void)
                 continue;
             }
             if (p->state == PROC_ZOMBIE) {
-                if (p->pid == p->tgid && p->tg->live != 0) {
+                if (p->pid == p->tgid && !proc_ended(p)) {
                     alive++; /* a leader waits for the rest of its threads */
                     continue;
                 }
@@ -461,39 +442,17 @@ static void proc_end_others(void)
     }
 }
 
-/**
- * What a process's end releases beyond its threads: the framebuffer it owns,
- * the console its session leads, hung up (`tty_vhangup_session`), and the
- * pty slaves that session controls, each after SIGHUP to its foreground
- * group (`tty_disassociate`), so a later session can claim them. The
- * console goes before the process is published as a zombie while the
- * teardown runs with interrupts on;
- * otherwise the console's interrupt-side drain (sys/tty/tty.c) keeps draining
- * COM1 against the vanishing session, dropping a ^C/^Z and stealing bytes
- * the kernel debug shell should read. shell_reset_input on the init path
- * releases the console again, which changes nothing.
- */
-static void exit_release_session(void)
+/** The three parts change nothing when the process has none of them. The
+ * console goes first of the terminals, since its interrupt-side drain
+ * (sys/tty/tty.c) would keep taking COM1's bytes for the ending session, a
+ * ^C among them, that the kernel's debug shell should read. */
+void proc_session_end(void)
 {
     fb_release_if_owner(current_proc->tgid);
     if (tty_console_owned_by_leader((int)current_proc->sid, (int)current_proc->tgid)) {
         tty_vhangup_session(&console_tty);
     }
     pty_release_leader((int)current_proc->sid, (int)current_proc->tgid);
-}
-
-/**
- * Leave the processor for good: the record of a thread that has ended is
- * never selected again, and a thread that is not its process's last is
- * freed by another's return to user mode.
- */
-static void __attribute__((noreturn)) exit_schedule_away(void)
-{
-    for (;;) {
-        arch_irq_disable();
-        schedule();
-        idle_wait_irq_off();
-    }
 }
 
 /**
@@ -545,9 +504,10 @@ void proc_group_exit(int32_t code)
  * leaves. The last one releases the process's session, reparents the
  * children to init, publishes the zombie and wakes its parent, then
  * reschedules. Every thread gives up its address space and its descriptors
- * at its end (`proc_exit_cleanup`); its record and kernel stack go when it
- * is reaped. A real init's exit is fatal (panic_init_died); an init exiting
- * under the debug shell returns to it.
+ * at its end (`proc_exit_cleanup`); its record goes when it is reaped, or at
+ * its end when no wait reports it, and its kernel stack with the record. A
+ * real init's exit is fatal (panic_init_died); an init exiting under the
+ * debug shell returns to it.
  *
  * The plain status line goes out only where the debug shell is the supervisor.
  * There it is how a person, and the harness in its no-token mode, read a
@@ -570,8 +530,9 @@ void proc_group_exit(int32_t code)
  * An init exiting under the debug shell first ends every other user process
  * through `proc_end_others`, then returns without scheduling: a child left
  * runnable would take the processor, and the exited init, a zombie, would
- * never be picked again to make the return. Its record is freed and replaced
- * by the idle record with interrupts off, since an interrupt handler between
+ * never be picked again to make the return. Its leader's record, which
+ * nobody else reaps, is freed after the idle record has taken the place of
+ * this thread's with interrupts off, since an interrupt handler between
  * the two would count its entry in the freed record, and the shell's command
  * line and stdin-wait state are cleared in the same window, so a keyboard
  * interrupt cannot append to a stale command buffer or find a stale stdin
@@ -588,7 +549,6 @@ int32_t exit_current(int32_t code)
 {
     int status;
     bool is_init;
-    int alone;
     uint32_t exiting_pid;
     process_t *dead;
 
@@ -600,18 +560,11 @@ int32_t exit_current(int32_t code)
     signal_exit_begin();
     exiting_pid = current_proc->tgid;
     is_init = (exiting_pid == init_pid && init_pid != 0);
-    alone = current_proc->tg->live == 1;
-    if (alone) {
-        exit_release_session();
-        if (is_init && debug_shell_is_home) {
-            proc_end_others();
-        }
+    if (is_init && debug_shell_is_home && current_proc->tg->live == 1) {
+        proc_end_others();
     }
     if (!proc_exit_cleanup(code)) {
-        exit_schedule_away();
-    }
-    if (!alone) {
-        exit_release_session();
+        proc_task_dead();
     }
     if (current_proc->tg->exiting) {
         code = current_proc->tg->exit_code;
@@ -636,7 +589,7 @@ int32_t exit_current(int32_t code)
     }
 
     if (!is_init) {
-        exit_schedule_away();
+        proc_task_dead();
     }
 
     init_end_line(exiting_pid, code);
@@ -648,7 +601,10 @@ int32_t exit_current(int32_t code)
     dead = current_proc;
     init_pid = 0;
     sched_adopt(proc_idle);
-    free_process(dead);
+    if (proc_ended(dead->tg->leader)) {
+        proc_release(dead->tg->leader);
+    }
+    proc_ref_put(dead); /* the processor's, which no switch drops here */
 
     shell_reset_input();
     arch_irq_enable();
@@ -2364,36 +2320,46 @@ static int32_t exec_build(struct exec_state *s)
     return 0;
 }
 
-/** Whether the execve in the group `arg` is the group's only live
- * thread, or SIGKILL is pending for its caller. */
+/** Whether every thread of the group `arg` but the current one, which is in
+ * execve, has ended, or SIGKILL is pending for the caller. A thread has ended
+ * when its record has gone or is a zombie, the leader's until the exec takes
+ * its place and a traced thread's until its tracer's wait, or is
+ * PROC_UNUSED, taken by that wait, since the record of a fork under way has
+ * its maker beside it; one that has only left the count `live` may still be
+ * releasing what it held. */
 static int exec_alone(void *arg)
 {
     const struct tgroup *tg = arg;
+    const process_t *t;
+    uint32_t flags = sig_irq_save();
+    int alone = 1;
 
-    return tg->live == 1 || ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
+    tgroup_for_each(t, tg)
+    {
+        alone = alone && (t == current_proc || t->state == PROC_ZOMBIE || t->state == PROC_UNUSED);
+    }
+    sig_irq_restore(flags);
+    return alone || ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0;
 }
 
 /**
  * Give the current thread the place of its process's leader, whose record,
  * that of a thread that has ended, goes: the thread takes the leader's id,
- * which is the process id, with what the process keeps in the leader's
- * record, its alarm and its stop or continue report, as Linux's `de_thread`
- * exchanges the two ids.
+ * which is the process id, and leads (`proc_exchange_pids`), with what the
+ * process keeps in the leader's record, its alarm and its stop or continue
+ * report, as Linux's `de_thread` exchanges the two ids. A tracer of the old
+ * leader alone is woken, since no wait of its reports that thread any more
+ * (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
-    struct tgroup *tg = current_proc->tg;
-    process_t *old = tg->leader;
+    process_t *old = current_proc->tg->leader;
 
     proc_exchange_pids(current_proc, old);
+    ptrace_dropped(old);
     proc_alarm_take(current_proc, old);
     current_proc->jc_status = old->jc_status;
-    tg->leader = current_proc;
-    sched_wait_off_cpu(old);
-    proc_thread_fold(old);
-    mm_drop(old);
-    kstack_free(old->kernel_stack);
-    free_process(old);
+    proc_release(old);
 }
 
 /**
@@ -2424,25 +2390,20 @@ static int32_t exec_one_thread(void)
     if (tg->exiting || tg->exec_task != NULL) {
         return -EAGAIN;
     }
-    if (tg->live > 1) {
-        k_memset(&info, 0, sizeof(info));
-        info.code = SI_KERNEL;
-        flags = sig_irq_save();
-        tg->exec_task = current_proc;
-        tgroup_for_each(t, tg)
-        {
-            if (t != current_proc && t->state != PROC_ZOMBIE) {
-                sig_post_own(t, SIGKILL, &info);
-            }
-        }
-        sig_irq_restore(flags);
-        (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
-        tg->exec_task = NULL;
-        if ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) {
-            return -EAGAIN;
+    k_memset(&info, 0, sizeof(info));
+    info.code = SI_KERNEL;
+    flags = sig_irq_save();
+    tg->exec_task = current_proc;
+    tgroup_for_each(t, tg)
+    {
+        if (t != current_proc && t->state != PROC_ZOMBIE) {
+            sig_post_own(t, SIGKILL, &info);
         }
     }
-    return 0;
+    sig_irq_restore(flags);
+    (void)wq_wait_event_killable(&tg->gone, exec_alone, tg, "de_thread");
+    tg->exec_task = NULL;
+    return ((current_proc->sig_pending | tg->pending) & KSIG_BIT(SIGKILL)) != 0 ? -EAGAIN : 0;
 }
 
 /**
@@ -3452,7 +3413,6 @@ static void fork_discard(process_t *child)
 {
     proc_files_put(child);
     proc_fs_put(child);
-    kstack_free(child->kernel_stack);
     mm_drop(child);
     ns_fork_abort(child);
     free_process(child);
@@ -4003,13 +3963,13 @@ static void rusage_from_ticks(struct kernel_rusage *ru, uint64_t user, uint64_t 
 }
 
 /**
- * What a wait reports of a child's usage, as Linux's `RUSAGE_BOTH` has it:
- * the CPU time, page faults and switches of the process `p` is a thread of:
- * every thread's, with those of its reaped children, which its thread group
- * keeps. A traced thread that is not the leader reports its whole
- * process's.
+ * What a wait reports of a child's usage and a reap adds to its parent's
+ * totals, into `u`, as Linux's `RUSAGE_BOTH` has it: the CPU time, page faults,
+ * switches and most memory of the process `p` is a thread of: every thread's,
+ * with those of its reaped children, which its thread group keeps. A traced
+ * thread that is not the leader reports its whole process's.
  */
-static void rusage_of_child(struct kernel_rusage *ru, const process_t *p)
+static void usage_of_child(struct child_usage *u, const process_t *p)
 {
     uint64_t user;
     uint64_t sys;
@@ -4018,16 +3978,31 @@ static void rusage_of_child(struct kernel_rusage *ru, const process_t *p)
     unsigned long voluntary;
     unsigned long involuntary;
 
+    proc_children_usage(p->tg, u);
     proc_cpu_time(p, &user, &sys);
-    rusage_from_ticks(ru, user + p->tg->cutime, sys + p->tg->cstime);
-    ru->maxrss =
-        (long)(p->tg->maxrss_kb > p->tg->cmaxrss_kb ? p->tg->maxrss_kb : p->tg->cmaxrss_kb);
+    u->utime += user;
+    u->stime += sys;
     proc_faults(p, &minor, &major);
-    ru->minflt = (long)(minor + p->tg->cmin_flt);
-    ru->majflt = (long)(major + p->tg->cmaj_flt);
+    u->min_flt += minor;
+    u->maj_flt += major;
     proc_switches(p, &voluntary, &involuntary);
-    ru->nvcsw = (long)(voluntary + p->tg->cnvcsw);
-    ru->nivcsw = (long)(involuntary + p->tg->cnivcsw);
+    u->nvcsw += voluntary;
+    u->nivcsw += involuntary;
+    if (p->tg->maxrss_kb > u->maxrss_kb) {
+        u->maxrss_kb = p->tg->maxrss_kb;
+    }
+}
+
+/** Fill `ru` with what `u` counts, the ticks as timevals, and zero the
+ * rest. */
+static void rusage_from_usage(struct kernel_rusage *ru, const struct child_usage *u)
+{
+    rusage_from_ticks(ru, u->utime, u->stime);
+    ru->maxrss = (long)u->maxrss_kb;
+    ru->minflt = (long)u->min_flt;
+    ru->majflt = (long)u->maj_flt;
+    ru->nvcsw = (long)u->nvcsw;
+    ru->nivcsw = (long)u->nivcsw;
 }
 
 /* What a wait found: the child, its real uid, the wait status wait4 stores,
@@ -4036,7 +4011,7 @@ static void rusage_of_child(struct kernel_rusage *ru, const process_t *p)
  * it otherwise; the event the wait holds for the caller while the caller
  * copies these out, the record and what taking it does (`wait_hold`), NULL
  * and WAIT_KEEP for none; and whether the wait took the big lock itself
- * (`big`), to take an end, which `wait_done` lets go. */
+ * (`big`), to judge a signal, which `wait_done` lets go. */
 struct wait_report {
     uint32_t pid;
     uint32_t uid;
@@ -4072,22 +4047,6 @@ static void sig_idle_wait(void);
 
 /* Whether the current thread has signal work, defined with the signal code. */
 static int sig_work_now(void);
-
-/* The big lock for the IDs a namespace maps, defined with the ID calls. */
-static int ids_lock(int lookup);
-
-static void ids_unlock(int taken);
-
-static uint32_t pid_seen_free(const uint32_t *kid);
-
-/* What a wait's look at one child found (`wait_tracee`, `wait_child`): no
- * event; an event, held for the caller; or an end, which only a holder of
- * the big lock takes. */
-#define LOOK_NONE 0
-
-#define LOOK_HELD 1
-
-#define LOOK_BIG 2
 
 /**
  * Whether `p` is a child of the caller's process that `idtype` and `id`
@@ -4132,51 +4091,36 @@ static void wait_fill(struct wait_report *r, const process_t *p, int32_t status,
 /**
  * Reap zombie `p`, the leader of a process whose threads have all ended,
  * which the wait has taken off the zombies (`wait_hold`), so that no other
- * thread's wait reaps it while the release sleeps: add the process's CPU
- * time, page faults and switches, with its reaped children's, to the caller's
- * children's totals, which its thread group keeps, and give back its
- * address space, kernel stack and record (`proc_release`). The zombie no
- * longer runs on its kernel stack, so the stack can go with the record.
+ * thread's wait reaps it: add what the process used, with its reaped
+ * children's, to the caller's children's totals, which its thread group
+ * keeps, and give back its record (`proc_release`), with which its kernel
+ * stack goes.
  */
 static void wait_reap(process_t *p)
 {
-    struct tgroup *me = current_proc->tg;
-    uint64_t user;
-    uint64_t sys;
-    unsigned long minor;
-    unsigned long major;
-    unsigned long voluntary;
-    unsigned long involuntary;
+    struct child_usage u;
 
-    proc_cpu_time(p, &user, &sys);
-    me->cutime += user + p->tg->cutime;
-    me->cstime += sys + p->tg->cstime;
-    proc_faults(p, &minor, &major);
-    me->cmin_flt += minor + p->tg->cmin_flt;
-    me->cmaj_flt += major + p->tg->cmaj_flt;
-    proc_switches(p, &voluntary, &involuntary);
-    me->cnvcsw += voluntary + p->tg->cnvcsw;
-    me->cnivcsw += involuntary + p->tg->cnivcsw;
-    if (p->tg->maxrss_kb > me->cmaxrss_kb) {
-        me->cmaxrss_kb = p->tg->maxrss_kb;
-    }
-    if (p->tg->cmaxrss_kb > me->cmaxrss_kb) {
-        me->cmaxrss_kb = p->tg->cmaxrss_kb;
-    }
+    usage_of_child(&u, p);
+    proc_children_add(current_proc->tg, &u);
     proc_release(p);
 }
 
 /**
  * Whether `p` is a thread the caller's process traces that `idtype` and `id`
- * select; a record another reaper has taken is none (`PROC_UNUSED`). A
- * tracer's wait includes every tracee as if __WALL were set, independently
- * of its exit notification signal and whether it is a group leader.
+ * select. A record another reaper has taken is none (`PROC_UNUSED`), and
+ * neither is a process whose end another thread's wait reports now
+ * (`ptrace_exit_seen`), as Linux's wait_consider_task passes an EXIT_TRACE over
+ * for its tracer: that wait lets the process go and wakes nobody here, so a
+ * wait that counted it would sleep on with no child left. A tracer's wait
+ * includes every tracee as if __WALL were set, independently of its exit
+ * notification signal and whether it is a group leader.
  */
 static int wait_selects_tracee(int idtype, uint32_t id, int options, const process_t *p)
 {
     (void)options;
 
-    if (p->state == PROC_UNUSED || !(p->ptrace & PT_TRACED) || p->tracer != current_proc->tgid) {
+    if (p->state == PROC_UNUSED || !(p->ptrace & PT_TRACED) || p->tracer != current_proc->tgid ||
+        p->ptrace_exit_seen) {
         return 0;
     }
     switch (idtype) {
@@ -4207,16 +4151,14 @@ static void wait_fill_exit(struct wait_report *r, const process_t *p, int32_t st
  * report taken, as `take` says. `wait_done` then finishes the event or gives
  * it back. WNOWAIT holds nothing, since it leaves every event where it is.
  *
- * The caller holds the list and signal locks, under which every wait looks,
- * so no other wait takes the event meanwhile; a reap, a free and a
- * tracer's view of an end are held under the big lock too (`wait_tracee`,
- * `wait_child`). A stop or a continue is taken by an exchange that finds
- * the report the look read, since a process's end clears `jc_status`
- * (`sig_group_end`), and a report given back restores it (`wait_done`):
- * a report that changed meanwhile is left, and its writer wakes the wait to
- * look again. A held stop, continue or end seen keeps a reference to `p`
- * (`proc_ref_get`), which `wait_done` drops, so that a give-back finds the
- * record it held. Returns 1 when the event is the caller's, 0 when it
+ * The caller holds the list and signal locks, under which every wait looks, so
+ * no other wait takes the event meanwhile. A stop or a continue is taken by an
+ * exchange that finds the report the look read, since a process's end clears
+ * `jc_status` (`sig_group_end`), and a report given back restores it
+ * (`wait_done`): a report that changed meanwhile is left, and its writer wakes
+ * the wait to look again. A held stop, continue or end seen keeps a reference
+ * to `p` (`proc_ref_get`), which `wait_done` drops, so that a give-back finds
+ * the record it held. Returns 1 when the event is the caller's, 0 when it
  * changed.
  */
 static int wait_hold(struct wait_report *r, process_t *p, int take, int options)
@@ -4256,29 +4198,20 @@ static int wait_hold(struct wait_report *r, process_t *p, int take, int options)
  * Take the event the wait holds in `r`, whose report the caller has copied
  * out: reap the zombie process or free the traced thread that ended, which
  * no other wait could take meanwhile, or let go the process whose end its
- * tracer has now seen, which its parent may then reap (`ptrace_exit_release`),
- * when no other part of the kernel freed it meanwhile. The other events were
- * taken when they were held. Those three are held only under the big lock,
- * which the caller still holds.
+ * tracer has now seen, which its parent may then reap
+ * (`ptrace_exit_release`), unless the tracer let it go meanwhile. The other
+ * events were taken when they were held.
  */
 static void wait_take(const struct wait_report *r)
 {
     process_t *p = r->p;
-    uint32_t flags;
-    int there;
 
     if (r->take == WAIT_REAP) {
         wait_reap(p);
     } else if (r->take == WAIT_FREE) {
-        proc_thread_fold(p);
         proc_release(p);
     } else if (r->take == WAIT_SEEN) {
-        flags = tasklist_read_lock();
-        there = get_process(r->pid) == p;
-        tasklist_read_unlock(flags);
-        if (there) {
-            ptrace_exit_release(p);
-        }
+        ptrace_exit_release(p);
     }
 }
 
@@ -4342,10 +4275,8 @@ static void wait_done(struct wait_report *r, int ok)
  * event stop from a plain SIGTRAP.
  *
  * The caller holds the list and signal locks. Publishing, taking and
- * clearing a stop all use the signal lock. Returns LOOK_HELD
- * with `out` filled and the event held (`wait_hold`); LOOK_BIG for an end,
- * which is taken only under the big lock, when the caller does not hold
- * it; or LOOK_NONE.
+ * clearing a stop all use the signal lock. Returns 1 with `out` filled and
+ * the event held (`wait_hold`), or 0 for no event.
  */
 static int wait_tracee(process_t *p, int options, struct wait_report *out)
 {
@@ -4353,28 +4284,20 @@ static int wait_tracee(process_t *p, int options, struct wait_report *out)
 
     if (stop != 0 && !p->ptrace_reported && p->state != PROC_ZOMBIE) {
         wait_fill(out, p, (int32_t)stop, CLD_TRAPPED, (int32_t)(stop >> 8));
-        return wait_hold(out, p, WAIT_TRAP, options) ? LOOK_HELD : LOOK_NONE;
+        return wait_hold(out, p, WAIT_TRAP, options);
     }
     if (p->state != PROC_ZOMBIE || !(options & WEXITED)) {
-        return LOOK_NONE;
+        return 0;
     }
     if (p->pid != p->tgid) {
-        if (!bkl_held()) {
-            return LOOK_BIG;
-        }
         wait_fill_exit(out, p, p->tg->exiting ? p->tg->exit_code : p->exit_code);
-        (void)wait_hold(out, p, WAIT_FREE, options);
-        return LOOK_HELD;
+        return wait_hold(out, p, WAIT_FREE, options);
     }
-    if (p->tg->live == 0 && p->parent_pid != current_proc->tgid && !p->ptrace_exit_seen) {
-        if (!bkl_held()) {
-            return LOOK_BIG;
-        }
+    if (proc_ended(p) && p->parent_pid != current_proc->tgid && !p->ptrace_exit_seen) {
         wait_fill_exit(out, p, p->exit_code);
-        (void)wait_hold(out, p, WAIT_SEEN, options);
-        return LOOK_HELD;
+        return wait_hold(out, p, WAIT_SEEN, options);
     }
-    return LOOK_NONE;
+    return 0;
 }
 
 /**
@@ -4388,9 +4311,8 @@ static int wait_tracee(process_t *p, int options, struct wait_report *out)
  *
  * The caller holds the list lock and `signal_state_lock`; the stop or continue
  * report is read once, and taken by an exchange (`wait_hold`).
- * Returns LOOK_HELD with `out` filled and the event held (`wait_hold`);
- * LOOK_BIG for an end, which is taken only under the big lock, when the
- * caller does not hold it; or LOOK_NONE.
+ * Returns 1 with `out` filled and the event held (`wait_hold`), or 0 for no
+ * event.
  */
 static int wait_child(process_t *p, int options, struct wait_report *out)
 {
@@ -4398,22 +4320,18 @@ static int wait_child(process_t *p, int options, struct wait_report *out)
     int stopped = p->tg->stop != 0 && p->tg->live != 0 && !p->tg->exiting;
     uint32_t job = *(volatile uint32_t *)&p->jc_status;
 
-    if (p->state == PROC_ZOMBIE && p->tg->live == 0 && (options & WEXITED) && !traced) {
-        if (!bkl_held()) {
-            return LOOK_BIG;
-        }
+    if (proc_ended(p) && (options & WEXITED) && !traced) {
         wait_fill_exit(out, p, p->exit_code);
-        (void)wait_hold(out, p, WAIT_REAP, options);
-        return LOOK_HELD;
+        return wait_hold(out, p, WAIT_REAP, options);
     }
     if ((options & WUNTRACED) && stopped && (job & 0xff) == 0x7f) {
         wait_fill(out, p, (int32_t)job, CLD_STOPPED, (int32_t)((job >> 8) & 0xff));
     } else if ((options & WCONTINUED) && job == 0xffff) {
         wait_fill(out, p, 0xffff, CLD_CONTINUED, SIGCONT);
     } else {
-        return LOOK_NONE;
+        return 0;
     }
-    return wait_hold(out, p, WAIT_JOB, options) ? LOOK_HELD : LOOK_NONE;
+    return wait_hold(out, p, WAIT_JOB, options);
 }
 
 /**
@@ -4431,13 +4349,13 @@ static int wait_child(process_t *p, int options, struct wait_report *out)
  * `siglock`; the list lock is one spinlock, so the looks of two waits do
  * not overlap. The usage of the child whose event is held is summed after
  * dropping the signal lock, since the sum takes `timer_lock`. Sets `*have`
- * when a child is selected, and returns the first result that is not
- * LOOK_NONE (`wait_tracee`, `wait_child`).
+ * when a child is selected, and returns 1 once it holds an event, or 0.
  */
 static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *out, int *have)
 {
     uint32_t tgid = current_proc->tgid, list = tasklist_read_lock(), flags;
-    int look = LOOK_NONE;
+    struct child_usage u;
+    int look = 0;
     process_t *p;
 
     for (p = proc_children(tgid); p; p = p->ppid_link.next) {
@@ -4449,7 +4367,7 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
             flags = signal_state_lock();
             look = wait_tracee(p, options, out);
             signal_state_unlock(flags);
-            if (look != LOOK_NONE) {
+            if (look) {
                 break;
             }
         }
@@ -4458,26 +4376,26 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
             flags = signal_state_lock();
             look = wait_child(p, options, out);
             signal_state_unlock(flags);
-            if (look != LOOK_NONE) {
+            if (look) {
                 break;
             }
         }
     }
-    for (p = look == LOOK_NONE ? proc_tracees(tgid) : p; look == LOOK_NONE && p;
-         p = p->tracer_link.next) {
+    for (p = look ? p : proc_tracees(tgid); !look && p; p = p->tracer_link.next) {
         if ((p->pid != p->tgid || p->parent_pid != tgid) &&
             wait_selects_tracee(idtype, id, options, p)) {
             *have = 1;
             flags = signal_state_lock();
             look = wait_tracee(p, options, out);
             signal_state_unlock(flags);
-            if (look != LOOK_NONE) {
+            if (look) {
                 break;
             }
         }
     }
-    if (look == LOOK_HELD && out->want_ru) {
-        rusage_of_child(&out->ru, p);
+    if (look && out->want_ru) {
+        usage_of_child(&u, p);
+        rusage_from_usage(&out->ru, &u);
     }
     tasklist_read_unlock(list);
     return look;
@@ -4500,20 +4418,15 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  * and a continue's CLD_CONTINUED with SIGCONT.
  *
  * The wait runs without the big lock, as Linux's do_wait runs under
- * `tasklist_lock` and the child's `siglock` (`wait_scan`), and takes it
- * only for an end, a reap or the free of a traced thread or a tracer's
- * view of a process's end: its release sleeps and frees what the big lock
- * guards, and the ending thread holds the big lock from its zombie's
- * publication until it has left the processor. A look that meets such an
- * end without the big lock leaves the queue, takes the lock and looks
- * again (`big` in `out`), so that the order of the reports stays the
- * walk's; a later sleep of that call keeps the lock, which `schedule` lets
- * go while it sleeps. A look that finds no event while the caller has
- * signal work (`sig_work_now`) takes the big lock the same way before it
- * judges the signal: `signal_pending` discards an ignored signal, and the
- * discard takes `timer_lock` (`ptimer_rearm`), which only a holder of the
- * big lock may take under `sig_lock`, since a timer's post holds
- * `timer_lock` and takes `sig_lock` (`ptimer_post_due`).
+ * `tasklist_lock` and the child's `siglock` (`wait_scan`), and so does the reap
+ * that ends it (`wait_done`), as Linux's release_task. A look that finds no
+ * event while the caller has signal work (`sig_work_now`) leaves the queue,
+ * takes the big lock and looks again (`big` in `out`) before it judges the
+ * signal: `signal_pending` discards an ignored signal, and the discard takes
+ * `timer_lock` (`ptimer_rearm`), which only a holder of the big lock may take
+ * under `sig_lock`, since a timer's post holds `timer_lock` and takes
+ * `sig_lock` (`ptimer_post_due`). A later sleep of that call keeps the lock,
+ * which `schedule` lets go while it sleeps.
  *
  * Without WNOHANG the caller then sleeps on its process's child queue, which
  * an exit, a stop or a continue wakes, until a child has an event or a
@@ -4521,8 +4434,7 @@ static int wait_scan(int idtype, uint32_t id, int options, struct wait_report *o
  * caller joins the queue, with a record on its stack, and is marked
  * PROC_BLOCKED before it looks at the children and tests `signal_pending`,
  * so a wake or a signal posted after the look finds it blocked and makes
- * it ready; a child's release that sleeps meanwhile leaves it RUNNING, and
- * it returns what it found.
+ * it ready.
  *
  * Returns the pid; 0 with WNOHANG when a selected child has nothing to
  * report; -ECHILD when no child is selected; or -EINTR when a signal the
@@ -4554,10 +4466,9 @@ static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_repor
         }
         sig_irq_restore(flags);
         look = wait_scan(idtype, id, options, out, &have_child);
-        rc = look == LOOK_HELD ? (int32_t)out->pid : 0;
+        rc = look ? (int32_t)out->pid : 0;
         flags = sig_irq_save();
-        if (look == LOOK_BIG ||
-            (rc == 0 && have_child && !(options & WNOHANG) && !out->big && sig_work_now())) {
+        if (rc == 0 && have_child && !(options & WNOHANG) && !out->big && sig_work_now()) {
             wq_poll_remove(&current_proc->tg->chld, &self);
             current_proc->state = PROC_RUNNING;
             sig_irq_restore(flags);
@@ -4590,26 +4501,6 @@ static int32_t wait_find(int idtype, uint32_t id, int options, struct wait_repor
         current_proc->state = PROC_RUNNING;
         sig_irq_restore(flags);
     }
-}
-
-/** The kernel's thread id that the caller's id `pid` names (`pid_named`),
- * under the big lock only in a namespace below the first, whose lookups it
- * guards (`ids_lock`). */
-static uint32_t wait_id_named(uint32_t pid)
-{
-    int taken = ids_lock(0);
-    uint32_t kid = pid_named(pid);
-
-    ids_unlock(taken);
-    return kid;
-}
-
-/** The caller's id of the kernel's thread id `kid`, under the lock
- * `wait_id_named` takes, or of the kernel's user id `kid`, under none, when
- * `user` is set (`pid_seen`, `uid_seen`). */
-static uint32_t wait_id_seen(uint32_t kid, int user)
-{
-    return user ? uid_seen(kid) : pid_seen_free(&kid);
 }
 
 /**
@@ -4649,14 +4540,14 @@ static int32_t do_wait(int pid, int __user *status, int options, uintptr_t rusag
     }
     if (pid > 0) {
         idtype = P_PID;
-        id = wait_id_named((uint32_t)pid);
+        id = pid_named((uint32_t)pid);
     } else if (pid == -1) {
         idtype = P_ALL;
         id = 0;
     } else if (pid == 0) {
         id = current_proc->pgid;
     } else {
-        id = wait_id_named(0u - (uint32_t)pid);
+        id = pid_named(0u - (uint32_t)pid);
     }
     options &= (int)(WNOHANG | WUNTRACED | WCONTINUED | W_NOTHREAD | W_ALL | W_CLONE);
     r.want_ru = rusage_ptr != 0;
@@ -4664,7 +4555,7 @@ static int32_t do_wait(int pid, int __user *status, int options, uintptr_t rusag
     if (rc <= 0) {
         return rc;
     }
-    seen = wait_id_seen((uint32_t)rc, 0);
+    seen = pid_seen((uint32_t)rc);
     ok = (!status || copy_to_user((void __user *)status, &r.status, sizeof(r.status)) == 0) &&
          (!rusage_ptr || rusage_put(rusage_ptr, &r.ru) == 0);
     wait_done(&r, ok);
@@ -4744,7 +4635,7 @@ static int32_t waitid_pidfd(int32_t fd, uint32_t *id, int *nonblock)
  * At least one of WEXITED, WSTOPPED and WCONTINUED must be given,
  * beside which WNOHANG, WNOWAIT and Linux's three thread bits are accepted;
  * `wait_find` has what each means, and when the call takes the big lock: for
- * an end it takes, and for the look-up of a pidfd (`waitid_pidfd`).
+ * a signal it judges, and for the look-up of a pidfd (`waitid_pidfd`).
  *
  * Returns 0 when a child was reported, with the siginfo's si_signo SIGCHLD,
  * si_code, si_pid, si_uid (the child's real uid) and si_status filled and
@@ -4788,13 +4679,13 @@ long sys_waitid(isr_params_t *params)
         if (upid <= 0) {
             return -EINVAL;
         }
-        id = wait_id_named((uint32_t)upid);
+        id = pid_named((uint32_t)upid);
         break;
     case P_PGID:
         if (upid < 0) {
             return -EINVAL;
         }
-        id = upid != 0 ? wait_id_named((uint32_t)upid) : current_proc->pgid;
+        id = upid != 0 ? pid_named((uint32_t)upid) : current_proc->pgid;
         break;
     case P_PIDFD:
         rc = waitid_pidfd(upid, &id, &nonblock);
@@ -4827,8 +4718,8 @@ long sys_waitid(isr_params_t *params)
     if (rc > 0) {
         k_memset(&ki, 0, sizeof(ki));
         ki.code = r.code;
-        ki.pid = wait_id_seen(r.pid, 0);
-        ki.uid = wait_id_seen(r.uid, 1);
+        ki.pid = pid_seen(r.pid);
+        ki.uid = uid_seen(r.uid);
         ki.status = r.info_status;
         siginfo_to_caller(info, SIGCHLD, &ki);
     }
@@ -4873,65 +4764,38 @@ long sys_waitid(isr_params_t *params)
  * its faults and switches, which only it writes, and its space's peak, read
  * without a lock as `mm_resident_peak` says, as Linux 6.12.115's getrusage
  * reads them under no lock (kernel/sys.c:1825-1829). The other targets
- * read the thread group's threads and totals, and take the big lock for
- * that.
+ * read the thread group's threads and totals under `timer_lock` too, as
+ * Linux reads them under `stats_lock` (`proc_children_usage`).
  */
 long sys_getrusage(isr_params_t *params)
 {
     int who = (int)SC_ARG(params, 0);
     struct kernel_rusage ru;
-    uint32_t flags;
-    uint64_t user;
-    uint64_t sys;
-    unsigned long minor;
-    unsigned long major;
+    struct child_usage u;
 
     if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD) {
         return -EINVAL;
     }
-    if (who != RUSAGE_THREAD) {
-        bkl_enter();
-    }
-    if (who == RUSAGE_SELF) {
-        proc_cpu_time(current_proc, &user, &sys);
-    } else if (who == RUSAGE_THREAD) {
-        thread_cpu_time(current_proc, &user, &sys);
-    } else {
-        flags = kirq_save();
-        user = current_proc->tg->cutime;
-        sys = current_proc->tg->cstime;
-        kirq_restore(flags);
-    }
-    rusage_from_ticks(&ru, user, sys);
-    if (who == RUSAGE_SELF) {
-        proc_faults(current_proc, &minor, &major);
-        ru.minflt = (long)minor;
-        ru.majflt = (long)major;
-        proc_switches(current_proc, &minor, &major);
-        ru.nvcsw = (long)minor;
-        ru.nivcsw = (long)major;
-    } else if (who == RUSAGE_THREAD) {
-        ru.minflt = (long)current_proc->min_flt;
-        ru.majflt = (long)current_proc->maj_flt;
-        ru.nvcsw = (long)current_proc->nvcsw;
-        ru.nivcsw = (long)current_proc->nivcsw;
-    } else {
-        ru.minflt = (long)current_proc->tg->cmin_flt;
-        ru.majflt = (long)current_proc->tg->cmaj_flt;
-        ru.nvcsw = (long)current_proc->tg->cnvcsw;
-        ru.nivcsw = (long)current_proc->tg->cnivcsw;
-    }
     if (who == RUSAGE_CHILDREN) {
-        ru.maxrss = (long)current_proc->tg->cmaxrss_kb;
+        proc_children_usage(current_proc->tg, &u);
     } else {
         unsigned long now =
             current_proc->mm ? mm_resident_peak(current_proc->mm) * (PAGE_SIZE / 1024u) : 0;
 
-        ru.maxrss = (long)(now > current_proc->tg->maxrss_kb ? now : current_proc->tg->maxrss_kb);
+        if (who == RUSAGE_SELF) {
+            proc_cpu_time(current_proc, &u.utime, &u.stime);
+            proc_faults(current_proc, &u.min_flt, &u.maj_flt);
+            proc_switches(current_proc, &u.nvcsw, &u.nivcsw);
+        } else {
+            thread_cpu_time(current_proc, &u.utime, &u.stime);
+            u.min_flt = current_proc->min_flt;
+            u.maj_flt = current_proc->maj_flt;
+            u.nvcsw = current_proc->nvcsw;
+            u.nivcsw = current_proc->nivcsw;
+        }
+        u.maxrss_kb = now > current_proc->tg->maxrss_kb ? now : current_proc->tg->maxrss_kb;
     }
-    if (who != RUSAGE_THREAD) {
-        bkl_exit();
-    }
+    rusage_from_usage(&ru, &u);
     if (rusage_put(SC_ARG(params, 1), &ru) != 0) {
         return -EFAULT;
     }
@@ -4942,12 +4806,11 @@ long sys_getrusage(isr_params_t *params)
  * Take the big lock for an identity call that runs without it
  * (`syscall_ids_unlock` in syscall.c) when its answer needs more than the
  * caller's own record: when `lookup` is set, for a call that looks another
- * process up in the process table, or when the caller's user or PID
- * namespace is not the first, whose lookups of a PID (`pid_seen`,
- * `pid_named`) read what the big lock guards. In the first namespaces an id
- * is the record's own word, read once. The caller's own numbers
- * (`pid_seen_of`) and the user and group ids (`uid_seen`) need no lock in
- * any namespace. Returns whether the lock was taken, for `ids_unlock`; the
+ * process up in the process table, or when the caller's user or PID namespace
+ * is not the first; there the waits alone go without it. In the first
+ * namespaces an id is the record's own word, read once. The caller's own
+ * numbers (`pid_seen_of`) and the user and group ids (`uid_seen`) need no lock
+ * in any namespace. Returns whether the lock was taken, for `ids_unlock`; the
  * lock nests, so a caller that holds it may call this.
  */
 static int ids_lock(int lookup)
@@ -5071,11 +4934,11 @@ static uint64_t sigact_mask(const struct k_sigaction *sa)
  * without the big lock: a post to one process or thread runs without the big
  * lock (`sig_hold_take`), and so do rt_sigprocmask, the waits and ptrace's
  * requests on a stopped tracee (`signal_state_lock`). It comes after the
- * list lock, which a post without the big lock takes first, and before the
- * wait queues' and the run queues' locks, which a post takes to wake. A
- * holder of the big lock takes timerfd's `timer_lock` under it to discard
- * or rearm a timer's signal, and the holder of `timer_lock` posts a timer's
- * signal under the big lock, so the two orders meet only under the big
+ * list lock, under which an end is told and a wait looks, and before the
+ * wait queues', the threads' own and the run queues' locks, which a post
+ * takes to wake. A holder of the big lock takes timerfd's `timer_lock` under it
+ * to discard or rearm a timer's signal, and the holder of `timer_lock` posts a
+ * timer's signal under the big lock, so the two orders meet only under the big
  * lock, and a post without it takes no `timer_lock`: a job-control signal,
  * whose discard reaches the timers, is posted under the big lock
  * (`sig_post_needs_bkl`). It is taken without the lock-order checker
@@ -5178,7 +5041,7 @@ static void sig_idle_wait(void)
  * (kernel/signal.c:759-773).
  * A wake for a blocked signal marks no work.
  * Make `t` runnable and woken if it sleeps, clearing its timed wake, with
- * the state tested and the deadline cleared under the run queues' lock
+ * the state tested and the deadline cleared under the thread's own lock
  * (`sched_wake_signal`), as signal_wake_up_state wakes through
  * `try_to_wake_up`'s test: a wait queue's waker and this one do not both
  * make it ready. An interruptible wait then calls `signal_pending` to learn
@@ -5274,8 +5137,8 @@ static void sig_job_control(process_t *target, int signo)
             tgroup_for_each(t, tg)
             {
                 t->stop_seen = 0;
-                if (t->state == PROC_STOPPED && t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
-                    sched_make_ready(t);
+                if (t->ptrace_status == 0 && !(t->ptrace & PT_FROZEN)) {
+                    sched_wake_stopped(t);
                 }
             }
             tg->leader->jc_status = 0xffff; /* WIFCONTINUED */
@@ -5687,10 +5550,8 @@ static void sig_fork_pending(struct tgroup *tg, int signo)
 
 /* What a post holds, from `sig_hold_take` to `sig_hold_give`. */
 struct sig_hold {
-    uint32_t list; /* the interrupt flag `tasklist_read_lock` returned */
-    uint32_t irq;  /* the interrupt flag `sig_irq_save` returned */
-    int listed;    /* the list lock is held as a reader */
-    int big;       /* the big lock was taken for the post */
+    uint32_t irq; /* the interrupt flag `sig_irq_save` returned */
+    int big;      /* the big lock was taken for the post */
 };
 
 /**
@@ -5710,28 +5571,22 @@ static int sig_post_needs_bkl(const process_t *target, int signo, int multi)
 }
 
 /**
- * Take what a post of `signo` to `target` needs into `h`, as Linux 6.12's
- * kill paths hold the target's siglock under RCU or tasklist_lock: a holder
- * of the big lock takes `sig_lock` alone, since the list and the indexes
- * change under the big lock; a caller without it takes the list lock as a
- * reader and then `sig_lock`, so that the threads the post walks stay on the
- * list and none it wakes is reaped under it. A post that needs the big lock
- * (`sig_post_needs_bkl`) takes it first when the caller does not hold it;
- * such a caller is in process context and holds no spinlock. A caller
- * without the big lock holds neither the list lock nor `sig_lock`, and keeps
- * `target` by a reference (`get_process_ref`).
+ * Take what a post of `signo` to `target` needs into `h`, as Linux 6.12's kill
+ * paths hold the target's siglock under RCU or tasklist_lock: `sig_lock`, under
+ * which a thread joins and leaves its group, so that the threads the post walks
+ * stay in it, and whose hold is a read section of RCU, so that none it wakes is
+ * freed under it. A post that needs the big lock (`sig_post_needs_bkl`) takes
+ * it first when the caller does not hold it; such a caller is in process
+ * context and holds no spinlock. A caller without the big lock keeps `target`
+ * by a reference (`get_process_ref`), by the list lock, as the end of a process
+ * tells its parent, or by a read section of RCU.
  */
 static void sig_hold_take(struct sig_hold *h, const process_t *target, int signo, int multi)
 {
-    h->listed = 0;
     h->big = 0;
     if (!bkl_held() && sig_post_needs_bkl(target, signo, multi)) {
         bkl_enter();
         h->big = 1;
-    }
-    if (!bkl_held()) {
-        h->list = tasklist_read_lock();
-        h->listed = 1;
     }
     h->irq = sig_irq_save();
 }
@@ -5740,28 +5595,23 @@ static void sig_hold_take(struct sig_hold *h, const process_t *target, int signo
 static void sig_hold_give(struct sig_hold *h)
 {
     sig_irq_restore(h->irq);
-    if (h->listed) {
-        tasklist_read_unlock(h->list);
-    }
     if (h->big) {
         bkl_exit();
     }
 }
 
 /**
- * Post signal `signo` to the process `target` is a thread of, with the
- * siginfo `info`: unless `sig_prepare` drops it, set the process's pending
- * bit, keeping `info` when the signal was not already pending, and wake the
- * thread chosen before the post, or
- * end the whole process when the signal is fatal to it (`sig_complete`).
- * Any thread that does not block the signal may take it. A process whose
- * threads have all ended takes nothing, and neither does a kernel thread
- * (`proc_is_kthread`). SIGKILL and SIGSTOP cannot be
- * caught, so a pending SIGKILL is honored even before delivery by leaving
- * it pending for the default path. A multiprocess send (`multi`) also
- * reaches children being built (`sig_fork_pending`); a single-process
- * send does not. The caller holds the big lock, and may be an interrupt, or
- * holds `target` by a reference and no spinlock (`sig_hold_take`).
+ * Post signal `signo` to the process `target` is a thread of, with the siginfo
+ * `info`: unless `sig_prepare` drops it, set the process's pending bit, keeping
+ * `info` when the signal was not already pending, and wake the thread chosen
+ * before the post, or end the whole process when the signal is fatal to it
+ * (`sig_complete`). Any thread that does not block the signal may take it. A
+ * process whose threads have all ended takes nothing, and neither does a kernel
+ * thread (`proc_is_kthread`). SIGKILL and SIGSTOP cannot be caught, so a
+ * pending SIGKILL is honored even before delivery by leaving it pending for the
+ * default path. A multiprocess send (`multi`) also reaches children being built
+ * (`sig_fork_pending`); a single-process send does not. The caller holds the
+ * big lock, and may be an interrupt, or keeps `target` (`sig_hold_take`).
  */
 static void sig_post_process(process_t *target, int signo, const struct k_siginfo *info, int multi)
 {
@@ -5811,8 +5661,7 @@ process_t *signal_process_target(process_t *p)
  * process when the signal is fatal to it and `t` can take it now, as
  * Linux's `complete_signal` does for a signal sent to one thread
  * (`sig_complete`). A kernel thread takes nothing (`proc_is_kthread`).
- * The caller holds the big lock, or `t` by a reference and no spinlock
- * (`sig_hold_take`).
+ * The caller holds the big lock, or keeps `t` (`sig_hold_take`).
  */
 void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
 {
@@ -5858,9 +5707,9 @@ void signal_force(process_t *target, int signo, const struct k_siginfo *info)
     signal_post_thread(target, signo, info);
 }
 
-/** The signals pending for the current thread and its process. Called on
- * the thread's stack with the big lock held. Read with interrupts off, since
- * a 64-bit read is two loads on i686. */
+/** The signals pending for the current thread and its process, read on the
+ * thread's stack under the signal state's lock, since a 64-bit read is two
+ * loads on i686, with or without the big lock. */
 static uint64_t sig_pending_now(void)
 {
     uint32_t flags = sig_irq_save();
@@ -7043,43 +6892,6 @@ static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
 }
 
 /**
- * Free the records of the threads that have ended and are not leaders,
- * which no wait reaps, a traced one aside, which its tracer's wait reaps:
- * their CPU time goes to their process, and their address space reference,
- * kernel stack and record go back (`proc_release`). A zombie other than the
- * current thread is on no processor while the caller holds the big lock,
- * since a thread ends and switches away with the lock held, so its stack is
- * free to take. The release of the address space may sleep, and another
- * reaper may run then, so a record is taken off the zombies first, under
- * the list lock, and the walk starts again after each one, since the list
- * may have changed under it.
- */
-static void reap_threads(void)
-{
-    process_t *p;
-    uint32_t flags;
-
-    while (proc_dead_threads != 0) {
-        flags = tasklist_write_lock();
-        proc_for_each(p)
-        {
-            if (p != current_proc && p->state == PROC_ZOMBIE && p->pid != p->tgid &&
-                !(p->ptrace & PT_TRACED)) {
-                p->state = PROC_UNUSED;
-                break;
-            }
-        }
-        tasklist_write_unlock(flags);
-        if (!p) {
-            return;
-        }
-        proc_dead_threads--;
-        proc_thread_fold(p);
-        proc_release(p);
-    }
-}
-
-/**
  * Stop the current thread, and with it its process, for the stop signal
  * `signo`: the first thread to stop records the stop for the parent's
  * wait4(WUNTRACED) and sends it SIGCHLD, and every thread parks as it next
@@ -7149,7 +6961,7 @@ static void sig_park(void)
     uint32_t flags = sig_irq_save();
 
     for (;;) {
-        sched_set_current_state(PROC_STOPPED);
+        sched_set_special_state(PROC_STOPPED);
         if (!current_proc->tg->stop || (sig_pending_now() & KSIG_BIT(SIGKILL)) ||
             (current_proc->ptrace & PT_TRACED)) {
             break;
@@ -7337,9 +7149,7 @@ static void sig_act_default(int signo)
  * sent meanwhile, as Linux's get_signal goes round again after
  * do_signal_stop. Before
  * either, a thread its cgroup froze or throttled waits in the controllers'
- * park (`park_taken`), as Linux's get_signal enters do_freezer_trap. The
- * records of ended threads are freed here too, a point every running
- * process passes where none of them is in use.
+ * park (`park_taken`), as Linux's get_signal enters do_freezer_trap.
  *
  * After signal work, `signal_restart` reads the live result and orig_nr to
  * restart a call or give it EINTR, after the tracer has made its changes. A
@@ -7360,9 +7170,6 @@ void deliver_signals(isr_params_t *tf)
     }
     if (!FRAME_USER(tf)) {
         return;
-    }
-    if (proc_dead_threads != 0) {
-        reap_threads();
     }
     signal_work = current_proc->restart_due || (current_proc->ptrace & (PT_START | PT_INTERRUPT));
     current_proc->restart_due = 0;
@@ -7450,9 +7257,9 @@ int signal_return_work(const isr_params_t *tf)
     if (!p || !FRAME_USER(tf)) {
         return 0;
     }
-    return proc_dead_threads != 0 || p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) ||
-           p->sigmask_saved || p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze ||
-           p->cgroup_throttle || (sig_takeable_now() & ~p->sig_blocked) != 0;
+    return p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) || p->sigmask_saved ||
+           p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle ||
+           (sig_takeable_now() & ~p->sig_blocked) != 0;
 }
 
 /**
@@ -7590,19 +7397,55 @@ long signal_timedwait(unsigned long setsize, uintptr_t uset, uintptr_t uinfo, ui
 #define SFD_NONBLOCK 04000
 #define SFD_CLOEXEC  02000000
 
-/* A signalfd: the signals its reads take. */
+/* A signalfd: the signals its reads take, which signalfd(2) may change
+ * while other threads read and poll it, under the signal state's lock. */
 struct sigfd {
     struct anon_obj anon;
     uint64_t mask;
 };
 
+/** The signals of the mask of `sf` that are pending for the current thread
+ * or its process, the mask and the pending sets read in one hold of the
+ * signal state's lock, as Linux's signalfd_poll reads them under
+ * `sighand->siglock` (fs/signalfd.c:71-76 of 6.18). */
+static uint64_t sigfd_pending(const struct sigfd *sf)
+{
+    uint32_t flags = sig_irq_save();
+    uint64_t hit = sig_pending_now() & sf->mask;
+
+    sig_irq_restore(flags);
+    return hit;
+}
+
 /** Whether a signal of the signalfd `arg`'s mask is pending for the current
  * thread or its process: the end of a signalfd read's wait. */
 static int sigfd_ready(void *arg)
 {
-    const struct sigfd *sf = (const struct sigfd *)arg;
+    return sigfd_pending((const struct sigfd *)arg) != 0;
+}
 
-    return (sig_pending_now() & sf->mask) != 0;
+/** Take a signal of the mask of `sf` into `*info`: its number, or 0 when
+ * none is pending. The look comes first without the big lock, which only the
+ * taking needs: a POSIX timer's signal rearms its timer under `timer_lock`
+ * (`sig_dequeue`), which only a holder of the big lock may take under
+ * `sig_lock`. Another thread may take the signal between the two, so the
+ * second look decides, in one hold with the taking. */
+static int sigfd_take(const struct sigfd *sf, struct k_siginfo *info)
+{
+    uint32_t flags;
+    uint64_t hit;
+    int signo;
+
+    if (sigfd_pending(sf) == 0) {
+        return 0;
+    }
+    bkl_enter();
+    flags = sig_irq_save();
+    hit = sigfd_pending(sf);
+    signo = hit ? sig_dequeue(hit, info) : 0;
+    sig_irq_restore(flags);
+    bkl_exit();
+    return signo;
 }
 
 /**
@@ -7616,7 +7459,8 @@ static int sigfd_ready(void *arg)
  * is: a signal of the mask that the thread blocks goes to another thread
  * that does not block it, or ends the process, as on Linux; only one that
  * no thread takes is left for the read. EINVAL for a buffer shorter than a
- * record, EFAULT when no record could be copied.
+ * record, EFAULT when no record could be copied. Runs without the big lock
+ * but for the taking of a signal (`sigfd_take`).
  */
 static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 {
@@ -7629,25 +7473,23 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
     }
     while (done + sizeof(one) <= count) {
         struct k_siginfo info;
-        uint64_t hit = sig_pending_now() & sf->mask;
-        int32_t signo;
+        int signo = sigfd_take(sf, &info);
+        int rc;
 
-        if (hit) {
-            signo = sig_dequeue(hit, &info);
-        } else if (done > 0) {
-            break;
-        } else if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
-            return -EAGAIN;
-        } else {
-            int rc =
-                wq_wait_event_as(&current_proc->tg->sigfd, sigfd_ready, sf, "signalfd_dequeue");
-
+        if (signo == 0) {
+            if (done > 0) {
+                break;
+            }
+            if (e->ofd && (e->ofd->status_flags & OFD_NONBLOCK)) {
+                return -EAGAIN;
+            }
+            rc = wq_wait_event_as(&current_proc->tg->sigfd, sigfd_ready, sf, "signalfd_dequeue");
             if (rc < 0) {
                 return rc;
             }
             continue;
         }
-        signalfd_fill_siginfo(one, (int)signo, &info);
+        signalfd_fill_siginfo(one, signo, &info);
         if (copy_to_user((void __user *)(buf + done), one, sizeof(one)) != 0) {
             return done > 0 ? (int32_t)done : -EFAULT;
         }
@@ -7657,9 +7499,9 @@ static int32_t sigfd_read(fd_entry_t *e, char __user *buf, uint32_t count)
 }
 
 /** Readable while a signal of the mask is pending for the poller; its queue
- * is the poller's process's signalfd queue, which every signal sent wakes,
- * as Linux 6.12.115's `signalfd_poll` waits on `signalfd_wqh`
- * (fs/signalfd.c:51-65). */
+ * is the poller's process's signalfd queue, which every signal sent and
+ * every change of a mask wakes, as Linux 6.12.115's `signalfd_poll` waits on
+ * `signalfd_wqh` (fs/signalfd.c:51-65). Runs without the big lock. */
 static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
 {
     struct sigfd *sf = (struct sigfd *)e->priv;
@@ -7667,24 +7509,31 @@ static short sigfd_poll(fd_entry_t *e, short events, struct wait_queue **wq)
     if (wq) {
         *wq = &current_proc->tg->sigfd;
     }
-    return (short)((sig_pending_now() & sf->mask) ? (events & POLLIN) : 0);
+    return (short)(sigfd_pending(sf) ? (events & POLLIN) : 0);
 }
 
-/** Free the signalfd's record when its last descriptor closes. */
+/** Free the signalfd's record when its last descriptor closes, without the
+ * big lock: no call is on it any more, since a call holds its descriptor
+ * (`fd_get`), and an epoll registration of it is gone (`epoll_release_file`).
+ * The queue its pollers wait on is their process's, not the record's. */
 static void sigfd_close(fd_entry_t *e)
 {
     kfree(e->priv);
     e->priv = NULL;
 }
 
-static const struct file_ops sigfd_ops = {sigfd_read,  NULL, sigfd_poll, NULL,
-                                          sigfd_close, NULL, NULL,       0};
+static const struct file_ops sigfd_ops = {
+    sigfd_read,  NULL, sigfd_poll, NULL,
+    sigfd_close, NULL, NULL,       FILE_OPS_UNLOCKED | FILE_OPS_POLL_UNLOCKED};
 
 /**
  * signalfd and signalfd4 take -1 for a new signalfd or the descriptor of one to
  * change, the mask and its size, which must be 8, and for signalfd4 the flags
  * SFD_NONBLOCK and SFD_CLOEXEC. SIGKILL and SIGSTOP are left out of the mask,
- * as Linux leaves them. Returns the descriptor, or -EINVAL for another size,
+ * as Linux leaves them. A change wakes the process's readers and pollers of
+ * signalfds, since a signal of the new mask may be pending already, as
+ * Linux's do_signalfd4 does (fs/signalfd.c:312-316 of 6.18). Runs without
+ * the big lock. Returns the descriptor, or -EINVAL for another size,
  * an unknown flag or an open descriptor that is not a signalfd, -EBADF for a
  * descriptor that is not open, -EFAULT, -ENOMEM, or `fd_alloc`'s error.
  */
@@ -7694,6 +7543,7 @@ static int32_t signalfd_common(isr_params_t *params, uint32_t flags)
     uint64_t mask;
     struct sigfd *sf;
     fd_entry_t *e;
+    uint32_t irq;
 
     if (SC_ARG(params, 2) != sizeof(mask) || (flags & ~(uint32_t)(SFD_NONBLOCK | SFD_CLOEXEC))) {
         return -EINVAL;
@@ -7710,7 +7560,10 @@ static int32_t signalfd_common(isr_params_t *params, uint32_t flags)
         if (e->ops != &sigfd_ops) {
             return -EINVAL;
         }
+        irq = sig_irq_save();
         ((struct sigfd *)e->priv)->mask = mask;
+        sig_irq_restore(irq);
+        wq_wake(&current_proc->tg->sigfd, WQ_DATA);
         return fd;
     }
     sf = kzalloc(sizeof(*sf));

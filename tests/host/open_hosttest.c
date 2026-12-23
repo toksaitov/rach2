@@ -683,6 +683,13 @@ int vfs_mount_index(const struct vfs_mount *m)
     return m == &mount ? 0 : -1;
 }
 
+/** Whether `m`'s type is read without the big lock: as the type declares,
+ * since no type of the model has a lookup under RCU. */
+int vfs_attrs_unlocked(const struct vfs_mount *m)
+{
+    return m->type && m->type->reads_unlocked;
+}
+
 /** The open model's descriptors never refer to exported dma-bufs. */
 int is_dma_buf_file(const fd_entry_t *e)
 {
@@ -3769,7 +3776,9 @@ static void row_end(void)
     check(!path_pages_out[0] && !path_pages_out[1] && !path_pages_out[2] && !path_pages_out[3],
           "every path page given back");
     k_memset(&other, 0, sizeof(other));
+    other.cred = &other_cred;
     k_memset(&third, 0, sizeof(third));
+    third.cred = &other_cred;
     k_memset(&proc_held, 0, sizeof(proc_held));
     k_memset(&other_held, 0, sizeof(other_held));
     k_memset(&third_held, 0, sizeof(third_held));

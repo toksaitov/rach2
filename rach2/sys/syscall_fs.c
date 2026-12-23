@@ -4207,6 +4207,14 @@ static void dup_fill(fd_entry_t *dst, const fd_entry_t *src, int cloexec)
     }
 }
 
+/** Whether a duplicate of `src` needs the big lock: that of a socket, whose
+ * reference count it guards, and of a file of the KRFFS root, whose holders
+ * it counts. */
+static int dup_big(const fd_entry_t *src)
+{
+    return src->type == FD_TYPE_SOCKET || src->node != NULL;
+}
+
 /* `proc_fd_share`'s flag for an O_PATH descriptor, above every O_ flag. */
 #define PROC_FD_SHARE_PATH 0x40000000
 
@@ -8314,21 +8322,26 @@ int file_ops_unlocked(const fd_entry_t *e)
 
 int file_seek_unlocked(const fd_entry_t *e)
 {
-    return e && e->ops && e->ops->llseek &&
-           ((e->ops->flags & FILE_OPS_SEEK_UNLOCKED) || file_ops_unlocked(e));
+    return file_ops_unlocked(e) && e->ops->llseek;
 }
 
 /** A stream socket of the network stack answers from the word its last
- * change stored (`socket_poll`), and its type never changes. */
+ * change stored (`socket_poll`), and its type never changes. What has no
+ * poll of its own and is neither a socket nor the console, a file or a
+ * directory above all, is always ready (`poll_fd`), and the answer reads
+ * nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
         return 0;
     }
-    if (!e->ops || !e->ops->poll) {
-        return e->type == FD_TYPE_SOCKET && e->sock && e->sock->type == SOCK_STREAM;
+    if (e->ops && e->ops->poll) {
+        return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
     }
-    return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
+    if (e->type == FD_TYPE_SOCKET) {
+        return e->sock && e->sock->type == SOCK_STREAM;
+    }
+    return e->type != FD_TYPE_CONSOLE;
 }
 
 /**
@@ -8384,12 +8397,18 @@ static int file_attrs_unlocked(const fd_entry_t *e)
  * does, and of a descriptor whose attributes are words of what it holds,
  * which stay as its making set them or have a lock of their own: a socket,
  * a file of /proc (`procfs_fd_stat_unlocked`) and a device
- * (`devfs_fd_stat_unlocked`). The id of the mount a file of /proc or /dev is
- * on is that of the mount its description holds (`fstat_fill`). Linux's
- * fstat reads the inode of any file under no lock (fs/stat.c, vfs_fstat).
+ * (`devfs_fd_stat_unlocked`). A pseudo-terminal's slave keeps the big lock,
+ * though its operations run without it: its node is looked up in the list of
+ * the pairs, which that lock guards (`pts_node_at`). The id of the mount a
+ * file of /proc or /dev is on is that of the mount its description holds
+ * (`fstat_fill`). Linux's fstat reads the inode of any file under no lock
+ * (fs/stat.c, vfs_fstat).
  */
 static int fstat_unlocked(const fd_entry_t *e)
 {
+    if (e->type == FD_TYPE_PTS) {
+        return 0;
+    }
     return file_attrs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
            e->type == FD_TYPE_UNIX || procfs_fd_stat_unlocked(e) || devfs_fd_stat_unlocked(e);
 }
@@ -9009,6 +9028,13 @@ static const void *clone_fs(const fd_entry_t *e)
 int fs_clone_request(uint32_t request)
 {
     return request == FICLONE || request == FICLONERANGE;
+}
+
+int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
+{
+    return !entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) &&
+           request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
+           request != FS_IOC_GETVERSION && !fs_clone_request(request);
 }
 
 int32_t fs_clone_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled)
@@ -9697,12 +9723,14 @@ static long device_lseek(fd_entry_t *entry, long long offset, int whence, uint64
     return -ESPIPE;
 }
 
-/** Whether a file seek needs getattr. For ext2 SEEK_SET and SEEK_CUR use
- * only the description's position, and getattr can fail only for a gone
- * device. Other file types keep their own checks. */
+/** Whether a file seek needs getattr. On ext2 and a tmpfs, a memfd's among
+ * them, SEEK_SET and SEEK_CUR use only the description's position, and
+ * getattr can fail only for a gone device. Other file types keep their own
+ * checks. */
 static int seek_needs_attrs(const struct open_file *ofd, int whence)
 {
-    return (whence != 0 && whence != 1) || !ofd->vmnt || ofd->vmnt->type != &vfs_ext2_type ||
+    return (whence != 0 && whence != 1) || !ofd->vmnt ||
+           (ofd->vmnt->type != &vfs_ext2_type && ofd->vmnt->type != &vfs_tmpfs_type) ||
            vfs_mount_gone(ofd->vmnt);
 }
 
@@ -9828,17 +9856,21 @@ static long lseek_call(isr_params_t *params, fd_entry_t *entry)
 }
 
 /**
- * Whether a seek of descriptor `e` runs without the big lock, as Linux's
- * llseek takes none but the file's own (`generic_file_llseek_size`,
- * fs/read_write.c:159-185): an object whose `llseek` is marked to run
- * without it (`file_seek_unlocked`), a file or a directory that
- * `file_vfs_unlocked` admits, whose size and listing its type reads under
- * the file's lock and whose offset the description's lock covers, and any
- * descriptor the call refuses without looking at its object, an O_PATH
- * one, a pipe, a socket or a terminal among them. A device, the
- * framebuffer, a /dev or /proc listing and every other file take it.
+ * Whether a seek of descriptor `e` by `whence` runs without the big lock,
+ * as Linux's llseek takes none but the file's own
+ * (`generic_file_llseek_size`, fs/read_write.c:159-185): an object whose
+ * `llseek` is marked to run without it (`file_seek_unlocked`); a file whose
+ * attributes the seek does not need (`seek_needs_attrs`) or whose size, all
+ * that a seek from its end, to its data or to a hole asks, is read as fstat
+ * reads it (`file_attrs_unlocked`), the description's lock over its offset;
+ * a directory that `file_vfs_unlocked` admits, whose listing its type reads
+ * under the directory's lock; a device whose every seek is to 0; and any
+ * descriptor the call refuses without looking at its object, an O_PATH one,
+ * a pipe, a socket or a terminal among them. Another device, the
+ * framebuffer, a /dev or /proc listing and every other seek of a file or a
+ * directory take it.
  */
-static int seek_unlocked(const fd_entry_t *e)
+static int seek_unlocked(fd_entry_t *e, int whence)
 {
     if (!e || (e->flags & FD_FLAG_PATH)) {
         return 1;
@@ -9846,11 +9878,17 @@ static int seek_unlocked(const fd_entry_t *e)
     if (e->ops && e->ops->llseek) {
         return file_seek_unlocked(e);
     }
-    if (e->type == FD_TYPE_FILE || e->type == FD_TYPE_DIR) {
+    if (e->type == FD_TYPE_FILE) {
+        return (e->ofd && !seek_needs_attrs(e->ofd, whence)) || file_attrs_unlocked(e);
+    }
+    if (e->type == FD_TYPE_DIR) {
         return file_vfs_unlocked(e);
     }
-    return e->type != FD_TYPE_DEVICE && e->type != FD_TYPE_FRAMEBUFFER &&
-           e->type != FD_TYPE_SYNTH_DIR && e->type != FD_TYPE_PROC;
+    if (e->type == FD_TYPE_DEVICE) {
+        return devfs_lseek_zero(e);
+    }
+    return e->type != FD_TYPE_FRAMEBUFFER && e->type != FD_TYPE_SYNTH_DIR &&
+           e->type != FD_TYPE_PROC;
 }
 
 /** lseek(2): `lseek_call`, under the big lock for a descriptor that
@@ -9865,7 +9903,7 @@ long sys_lseek(isr_params_t *params)
         return -ESRCH;
     }
     entry = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    if (bkl_held() || seek_unlocked(entry)) {
+    if (bkl_held() || seek_unlocked(entry, (int)SC_ARG(params, 2))) {
         return lseek_call(params, entry);
     }
     bkl_enter();
@@ -10855,13 +10893,14 @@ long sys_readv(isr_params_t *params)
  * the status flags, and the object behind it with its vtable; a socket
  * gains a reference. FD_CLOEXEC is clear on the copy and FD_FLAG_PATH is
  * kept, so the copy of an O_PATH descriptor is one too. The fresh
- * description the allocation made is dropped for the shared one.
+ * description the allocation made is dropped for the shared one. Runs
+ * without the big lock but for a source that needs it (`dup_big`).
  */
 long sys_dup(isr_params_t *params)
 {
     int oldfd = (int)SC_ARG(params, 0);
     fd_entry_t *entry;
-    int newfd;
+    int newfd, big;
 
     if (!current_proc) {
         return -ESRCH;
@@ -10874,7 +10913,14 @@ long sys_dup(isr_params_t *params)
     if (newfd < 0) {
         return newfd;
     }
+    big = dup_big(entry);
+    if (big) {
+        bkl_enter();
+    }
     dup_fill(fd_slot(current_proc->fds, newfd), entry, 0);
+    if (big) {
+        bkl_exit();
+    }
     fd_install(current_proc->fds, newfd);
     return newfd;
 }
@@ -10924,12 +10970,16 @@ static int32_t dup_clear(int fd, const fd_entry_t *nw)
  * installs the file it looked up: the call holds `oldfd`, so a close of it
  * by another thread leaves it to the call. Then it is published in one
  * step (`dup_clear`), and a reference it took goes back when it is not.
+ * The table's lock covers the publishing, and what the number had open is
+ * released as close(2) releases it, so the call needs the big lock only
+ * for a source whose count it guards (`dup_big`).
  */
 static long dup_to(int oldfd, int newfd, int cloexec)
 {
     fd_entry_t *old_entry;
     fd_entry_t nw;
     int32_t rc;
+    int big;
 
     if (!current_proc) {
         return -ESRCH;
@@ -10948,14 +10998,20 @@ static long dup_to(int oldfd, int newfd, int cloexec)
     if (rc != 0) {
         return rc;
     }
+    big = dup_big(old_entry);
+    if (big) {
+        bkl_enter();
+    }
     k_memset(&nw, 0, sizeof(nw));
     dup_fill(&nw, old_entry, cloexec);
     rc = dup_clear(newfd, &nw);
     if (rc != 0) {
         fd_peek_drop(&nw);
-        return rc;
     }
-    return newfd;
+    if (big) {
+        bkl_exit();
+    }
+    return rc != 0 ? rc : newfd;
 }
 
 /** dup2(2): argument 0 copied to argument 1 (`dup_to`). */
@@ -18587,7 +18643,7 @@ long sys__llseek(isr_params_t *params)
         return -ESRCH;
     }
     entry = fd_get(current_proc->fds, (int)SC_ARG(params, 0));
-    if (bkl_held() || seek_unlocked(entry)) {
+    if (bkl_held() || seek_unlocked(entry, (int)SC_ARG(params, 4))) {
         return llseek_call(params, entry);
     }
     bkl_enter();
@@ -21275,7 +21331,7 @@ static int fcntl_big(const fd_entry_t *entry, int cmd)
         return entry->ofd && entry->ofd->vmnt && !file_vfs_unlocked(entry);
     case F_DUPFD:
     case F_DUPFD_CLOEXEC:
-        return entry->type == FD_TYPE_SOCKET || entry->node != NULL;
+        return dup_big(entry);
     case F_ADD_SEALS:
     case F_GET_SEALS:
     case F_SETPIPE_SZ:
