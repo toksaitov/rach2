@@ -543,7 +543,20 @@ static void operation(struct vfs_mount *mnt, void *handle)
     vfs_ns_unlock(mnt);
 }
 
-/** Fail each standard-description allocation and require a reusable table. */
+/** The allocations live beside the ended description fd.c keeps for the
+ * processor with its count record: a new description takes that one, or
+ * makes both records, and its end leaves it there. */
+static int allocations_held(void)
+{
+    struct open_file *ofd = fd_ofd_new();
+    int held = allocations - 2;
+
+    fd_ofd_unref(ofd);
+    return held;
+}
+
+/** Fail each standard-description allocation and require a reusable table.
+ * The description `kept` leaves fd.c none to use again meanwhile. */
 static void stdio_allocations(void)
 {
     fd_table_t table = {0};
@@ -553,11 +566,14 @@ static void stdio_allocations(void)
     check(fd_init_stdio(&table, 0) == -1, "stdio rejects an unallocated table");
     /* Each description and its count record. */
     for (fail = 0; fail < 6; fail++) {
+        struct open_file *kept = fd_ofd_new();
+
         check(fd_table_init(&table) == 0, "stdio table allocation");
         fail_after = fail;
         check(fd_init_stdio(&table, 0) == -1, "stdio reports allocation failure");
         fail_after = -1;
-        check(allocations == 1, "stdio releases partial allocations");
+        fd_ofd_unref(kept);
+        check(allocations_held() == 1, "stdio releases partial allocations");
         for (i = FD_STDIN; i <= FD_STDERR; i++) {
             fd_entry_t *e = fd_slot(&table, i);
 
@@ -587,7 +603,7 @@ static void stdio_allocations(void)
             fd_free(&table, i);
         }
         fd_table_free(&table);
-        check(allocations == 0, "stdio final close releases every allocation");
+        check(allocations_held() == 0, "stdio final close releases every allocation");
     }
 }
 
@@ -646,25 +662,28 @@ static void boot_pids(void)
     close_process(idle);
 }
 
-/** Fail each process allocation before the record can enter the live list. */
+/** Fail each process allocation before the record can enter the live list,
+ * with no ended description for fd.c to use again. */
 static void process_allocations(void)
 {
     process_t *keeper = alloc_process();
-    int fail, held = allocations;
+    int fail, held = allocations_held();
     uint32_t forks = process_forks_since_boot();
 
     check(keeper != NULL, "initial process allocation");
     for (fail = 0; fail < 12; fail++) {
+        struct open_file *kept = fd_ofd_new();
         process_t *p;
 
         fail_after = fail;
         p = alloc_process();
         fail_after = -1;
+        fd_ofd_unref(kept);
         check(!p, "process reports standard-description allocation failure");
         check(proc_list == keeper && proc_tail == keeper && !keeper->next,
               "failed process is not published");
         check(process_forks_since_boot() == forks, "failed process is not counted");
-        check(allocations == held, "failed process releases every allocation");
+        check(allocations_held() == held, "failed process releases every allocation");
         if (p) {
             close_process(p);
             forks = process_forks_since_boot();
@@ -673,8 +692,9 @@ static void process_allocations(void)
     close_process(keeper);
     /* The pid index lives as long as the kernel: the rows after this one
      * count from it. */
-    check(!proc_list && !proc_tail && allocations == 1, "process cleanup releases all storage");
-    allocations = 0;
+    check(!proc_list && !proc_tail && allocations_held() == 1,
+          "process cleanup releases all storage");
+    allocations--;
 }
 
 /** A thread allocation shares the records it keeps and makes no stdio.
@@ -759,7 +779,7 @@ static void shared_limits(void)
     check(first->fds->refs == 1 && first->fds->sharers == first && !first->fd_sharer_next,
           "a sharer that goes leaves the table and its list of sharers");
     close_process(first);
-    check(!proc_list && !allocations, "the shared table's cleanup releases all storage");
+    check(!proc_list && allocations_held() == 0, "the shared table's cleanup releases all storage");
 }
 
 /**
@@ -832,7 +852,7 @@ static void shared_closes(void)
     check(!first->fds->lock.locked, "every call lets the table's lock go");
     free_process(second);
     close_process(first);
-    check(!proc_list && !allocations, "the closes leave nothing allocated");
+    check(!proc_list && allocations_held() == 0, "the closes leave nothing allocated");
 }
 
 /**
@@ -932,7 +952,7 @@ static void shared_dup2(void)
     check(!first->fds->lock.locked, "every call lets the table's lock go");
     free_process(second);
     close_process(first);
-    check(!proc_list && !allocations, "the dup2 leaves nothing allocated");
+    check(!proc_list && allocations_held() == 0, "the dup2 leaves nothing allocated");
 }
 
 /**
@@ -1001,7 +1021,8 @@ static void shared_dup2_open(void)
     check(!first->fds->lock.locked, "every call lets the table's lock go");
     free_process(second);
     close_process(first);
-    check(!proc_list && !allocations, "the dup2 onto an open descriptor leaves nothing allocated");
+    check(!proc_list && allocations_held() == 0,
+          "the dup2 onto an open descriptor leaves nothing allocated");
 }
 
 /* The two sharers of the race rows, the descriptor the second looks up,
@@ -1125,7 +1146,7 @@ static void race_teardown(const char *what)
     free_process(race_second);
     close_process(race_first);
     grace();
-    check(!proc_list && !allocations, what);
+    check(!proc_list && allocations_held() == 0, what);
 }
 
 /**
@@ -1357,7 +1378,7 @@ static void table_chunks(void)
     check(!table.chunks[4] && !table.lock.locked, "no chunk past the last, and the lock is free");
     fd_free(&table, fd);
     fd_table_free(&table);
-    check(allocations == 0, "the chunks leave nothing allocated");
+    check(allocations_held() == 0, "the chunks leave nothing allocated");
 }
 
 /**
@@ -1379,7 +1400,7 @@ static void description_last(void)
     check(fd_ofd_unref_unless_last(ofd) == 0 && ofd->refcount == 1,
           "the last is left for its holder");
     fd_ofd_unref(ofd);
-    check(allocations == 0, "the last reference frees the description");
+    check(allocations_held() == 0, "the last reference frees the description");
 }
 
 /**
@@ -1448,7 +1469,7 @@ static void remount_writers(void)
           "and through the read-only base after, while an executable reservation is not");
     fd_ofd_unref(w);
     fd_ofd_unref(n);
-    check(allocations == 0, "the remount rows free their descriptions");
+    check(allocations_held() == 0, "the remount rows free their descriptions");
 }
 
 /**
@@ -1504,7 +1525,7 @@ static void swap_reservations(void)
     fd_mount_readonly_end(&base);
     fd_ofd_unref(s);
     fd_ofd_unref(n);
-    check(allocations == 0, "the swap rows free their descriptions");
+    check(allocations_held() == 0, "the swap rows free their descriptions");
 }
 
 /**
@@ -1543,7 +1564,7 @@ static void table_copies(void)
     fd_free(&table, reserved);
     fd_free(&table, open);
     fd_table_free(&table);
-    check(allocations == 0, "table copy releases every allocation");
+    check(allocations_held() == 0, "table copy releases every allocation");
 }
 
 /**
@@ -1554,6 +1575,7 @@ static void table_copies(void)
  */
 static void allocation_errors(void)
 {
+    struct open_file *kept = fd_ofd_new(); /* leaves fd.c none to use again */
     fd_table_t table;
     int i, fd;
 
@@ -1561,7 +1583,8 @@ static void allocation_errors(void)
     fail_after = 0;
     fd = fd_alloc(&table);
     fail_after = -1;
-    check(fd == -ENOMEM && allocations == 1 && fd_slot(&table, 0)->type == FD_TYPE_NONE &&
+    fd_ofd_unref(kept);
+    check(fd == -ENOMEM && allocations_held() == 1 && fd_slot(&table, 0)->type == FD_TYPE_NONE &&
               !fd_slot(&table, 0)->ofd,
           "a description the heap has no room for is ENOMEM and leaves the slot free");
     for (i = 0; i < FD_TABLE_FIRST; i++) {
@@ -1576,7 +1599,7 @@ static void allocation_errors(void)
     fail_after = 2; /* the description's record and its spare count */
     fd = fd_alloc(&table);
     fail_after = -1;
-    check(fd == -ENOMEM && fd_table_cap(&table) == FD_TABLE_FIRST && allocations == i,
+    check(fd == -ENOMEM && fd_table_cap(&table) == FD_TABLE_FIRST && allocations_held() == i,
           "a table the heap has no room to grow is ENOMEM and frees the description");
     check(fd_alloc(&table) == FD_TABLE_FIRST && fd_table_cap(&table) == 2 * FD_TABLE_FIRST,
           "a growth adds a chunk as large as the table");
@@ -1592,7 +1615,7 @@ static void allocation_errors(void)
         fd_free(&table, i);
     }
     fd_table_free(&table);
-    check(allocations == 0, "the allocation errors leave nothing allocated");
+    check(allocations_held() == 0, "the allocation errors leave nothing allocated");
 }
 
 /**
@@ -1624,7 +1647,7 @@ static void description_holders(void)
     fd_ofd_unref(a);
     fd_ofd_unref(b);
     fd_ofd_unref(other);
-    check(fd_ofd_holders(&mnt, &node, NULL) == 0 && allocations == 0,
+    check(fd_ofd_holders(&mnt, &node, NULL) == 0 && allocations_held() == 0,
           "released descriptions hold nothing");
 }
 
@@ -1659,7 +1682,7 @@ static void description_watch(void)
           "a description ends without the big lock while only another file system is watched");
     fd_ofd_unref(b);
     check(big_takes == takes + 1, "and one on the watched file system takes it");
-    check(allocations == 0, "and both are freed");
+    check(allocations_held() == 0, "and both are freed");
 }
 
 /** The mount a bind shows, or the mount itself, as vfs.c's: the remount
