@@ -28,6 +28,7 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh lost.sh LIBS PROGRAM` | runs PROGRAM, such as `x11-lost-window/xmap.py` on `later/x11-lost-window`, on fresh desktops with labwc's own wlroots and with the one in LIBS, by turns; `own` for LIBS leaves the second out |
 | `python3 holds.py run`, `holds.py read DIRECTORY` | traces every hold of the big lock during two warm starts of Steam, and prints who held it and how long |
 | `python3 dialog.py` | logs the account in and has polkit ask for its own password, looks whether the dialog's window stands and polkit's helper waits, takes a picture and cancels it |
+| `python3 seat.py` | logs the account in at the login window with the machine's keyboard, on the panel, and out again |
 | `sh remote.sh CLIENT` | connects twice to a remote desktop of the account, from a listener on the loopback with a credential of its own; CLIENT is `rdp/measure`'s `rdp-measure` |
 | `sh run.sh clean` | removes the account, its home and the directory |
 
@@ -123,6 +124,26 @@ a8e50dba70, of 08c12a8517, joins that change with the other repairs of the later
 * The kernel's time for Steam is 10.8 s, after 13.0 with the kept path alone and 16.3 before it, and the threads' waits for the big lock 1.8 s, after 2.9 and 3.5.
 * Chromium's own code took 2.77 s in place of 2.23, with a tenth more page faults, and the account's profile had been used since. So the last two rows do not compare the kernels alone.
 * `holds.py` traced the first 7.9 s of one start and the last 6.9 s of another. The lock is held for 3.2 s of a start of 12 s, and all threads wait 0.9 s for it without the profile. The middle hold is 1 to 2 us, 99 of 100 are below 80 us and the longest is 5.4 ms.
+
+### The third installation's system
+
+Its kernel is a89b4f5356be of 59faf49c1, the join with the processor's rates, on the system md49iy0k, whose labwc has both window repairs. It ran as a trial, with no cold start: seconds to the drawn window of three warm starts, the middle one with the least and the most, beside d37cbf3af3, for Steam 0333df7565, and Linux.
+
+| | Before | Third installation | Linux |
+|---|---:|---:|---:|
+| Steam | 16.44 (16.27 to 16.92) | 12.05 (11.86 to 12.07) | 7.41 |
+| IDEA | 10.26 (10.00 to 10.52) | 9.94 (9.93 to 10.10) | 8.92 |
+| VS Code | 4.45 (4.33 to 4.65) | 4.42 (4.37 to 4.55) | 3.89 |
+| Firefox | 2.70 (2.62 to 2.75) | 2.87 (2.81 to 2.96) | 2.14 |
+| Chromium | 1.62 (1.57 to 1.64) | 1.70 (1.70 to 1.73) | 1.20 |
+| Blender | 1.54 (1.53 to 1.60) | 1.54 (1.53 to 1.54) | 1.39 |
+
+* Firefox and Chromium come later again, by 0.17 and 0.08 s. The kernel's time for them is that of d37cbf3af3 within 0.05 s, 2.05 and 1.75 s; their own code takes 0.17 and 0.48 s more. The profiles have been used since, so whether the kernel has a part in it is not shown. Only the same profile on both kernels tells.
+* `lost.sh -t 1 own` ran `xmap.py 25 4` with the system's own wlroots: 3,425 windows, none missing, the longest after 0.094 s.
+* `dialog.py`: the window stood 0.37 s after the question, polkit's helper waited for the password, and closing the window ended the check as dismissed. In a guest the same script fails on a kernel without `SO_PEERPIDFD`, with the helper's line in the journal.
+* `remote.sh`: two connections of 2.3 and 1.1 s, the second to the desktop of the first.
+* `seat.py`: the panel had loaded 5.7 s after Enter at the login window, and the window was back after the logout. At the end `dmesg` had no error of the kernel's and no unit had failed.
+* Around one start of IDEA without the profile and the samples, 24.6 s in all, the timer's part under the big lock ran 1,410 times a second and took 5.5% of a processor, half of it in the part that `bkl/tick` calls `load`, 20 us a time.
 
 ### Steam's window under load
 
