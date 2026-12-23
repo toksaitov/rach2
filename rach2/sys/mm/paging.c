@@ -2950,10 +2950,10 @@ static int range_ready(struct mm *mm, uintptr_t start, uintptr_t end, int write)
  * change, a move or a device's or a truncation's revocation, is made under
  * it (`unmap_user_range`, `paging_protect_range`, `paging_move_range`),
  * though the rest of the change of the regions is not. A fork's copy takes
- * the right to write away without the big lock, but begins only once the
- * forking thread, under the big lock, has the regions' lock to write: a
- * step that began before that has ended, and a check made after it answers
- * 0 until the copy is over.
+ * the right to write away without the big lock, but in a space with other
+ * users it begins only once the forking thread has held the big lock with the
+ * regions' lock held to write (`fork_settle`): a step that began before that
+ * has ended, and a check made after it answers 0 until the copy is over.
  */
 int vm_resident(uintptr_t addr, uintptr_t len, int write)
 {

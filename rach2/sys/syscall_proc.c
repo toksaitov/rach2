@@ -3104,32 +3104,53 @@ static int fork_commit_check(const vm_space_t *vm)
 }
 
 /**
- * The address space of the child `do_fork` makes: `mm` itself, with one
- * more reference, under CLONE_VM, and otherwise a copy-on-write copy of its
- * pages and regions; an empty one for a kernel thread's child. NULL when no
- * memory was left for a copy. The copy holds `mm`'s regions' lock to write,
- * as Linux's dup_mmap holds the parent's (kernel/fork.c:644), so that no
- * other thread changes the regions or faults a page in between the two,
- * and the copy joins the lists of the device objects it maps before the
- * lock goes (`paging_spaces_fork`). The big lock is let go inside
- * `paging_fork_copy` alone, and not from its end to the caller's store of
- * the copy in the child's record, so that a walk of the process list that
- * waited for `mm`'s lock finds the copy there.
+ * Wait out every step under the big lock that has found a page of `mm` present
+ * and writable and is still to use it (`vm_resident`), before a fork takes the
+ * right to write away. `mm`'s regions' lock is held to write, so no new step
+ * finds one, and a space with no other user has none.
  */
-static struct mm *fork_mm(struct mm *mm, uint32_t flags)
+static void fork_settle(struct mm *mm)
+{
+    if (!bkl_held() && *(volatile unsigned int *)&mm->users > 1) {
+        bkl_enter();
+        bkl_exit();
+    }
+}
+
+/**
+ * Give `child`, which `do_fork` makes, its address space: `mm` itself, with
+ * one more reference, under CLONE_VM, and otherwise a copy-on-write copy of
+ * its pages and regions; an empty one for a kernel thread's child. 0, or
+ * -ENOMEM when no memory was left for a copy. The copy holds `mm`'s regions'
+ * lock to write, as Linux's dup_mmap holds the parent's (kernel/fork.c:644), so
+ * that no other thread changes the regions or faults a page in between the
+ * two, and its own, which reclaim, once it finds a shared page by the reverse
+ * map, needs to look at the copy's regions. The copy joins the lists of the
+ * device objects it maps (`paging_spaces_fork`) and the child's record before
+ * `mm`'s lock goes, so that a walk of the process list that waited for that
+ * lock finds the copy there. The big lock is not needed.
+ */
+static int fork_mm(process_t *child, struct mm *mm, uint32_t flags)
 {
     struct mm *copy;
     int failed;
 
     if ((flags & CLONE_VM) && mm) {
         mm_get(mm);
-        return mm;
+        (void)proc_set_mm(child, mm);
+        return 0;
     }
     copy = mm_new();
-    if (!copy || !mm) {
-        return copy;
+    if (!copy) {
+        return -ENOMEM;
+    }
+    if (!mm) {
+        (void)proc_set_mm(child, copy);
+        return 0;
     }
     mmap_write_lock(mm);
+    fork_settle(mm);
+    mmap_write_lock_child(copy);
     mm_note_anon(mm, 0, ~(uintptr_t)0);
     failed = fork_commit_check(&mm->vm) != 0 || paging_fork_copy(mm, copy->dir) != 0 ||
              vm_copy(&copy->vm, &mm->vm) != 0 || paging_spaces_fork(copy) != 0;
@@ -3137,12 +3158,16 @@ static struct mm *fork_mm(struct mm *mm, uint32_t flags)
         mm_copy_info(copy, mm);
         failed = arch_mm_copy(copy, mm) != 0;
     }
+    mmap_unlock(copy);
+    if (!failed) {
+        (void)proc_set_mm(child, copy);
+    }
     mmap_unlock(mm);
     if (failed) {
         mm_put(copy);
-        return NULL;
+        return -ENOMEM;
     }
-    return copy;
+    return 0;
 }
 
 /**
@@ -3255,9 +3280,9 @@ static void fork_ids(process_t *child, const process_t *parent)
  * before any construction can sleep, unless `flags` has CLONE_THREAD,
  * as Linux 6.12.115's copy_process does (kernel/fork.c:2234-2244). Recompute
  * the caller's signal work and return nonzero when it must be taken before
- * the fork. The big lock is held; an interrupt may post a group signal, and
- * a post without the big lock may mark the caller, so the work is recomputed
- * under `sig_lock`. */
+ * the fork. An interrupt may post a group signal, and another thread may mark
+ * the caller, so the work is recomputed under `sig_lock`, which guards the
+ * group's list of forks too. */
 static int fork_delay_begin(process_t *parent, struct fork_pending *pending, uint32_t flags)
 {
     uint32_t f = sig_irq_save();
@@ -3501,9 +3526,9 @@ static int32_t fork_attach(process_t *child, process_t *parent, uint32_t clone_f
     return rc;
 }
 
-/** Give back every part of a child whose fork failed, with the big lock
- * held. The child has not run; the last steps release any allocated PID
- * numbers and free its record without an intervening sleep. */
+/** Give back every part of a child whose fork failed. The child has not run;
+ * the last steps release any allocated PID numbers and free its record without
+ * an intervening sleep. */
 static void fork_discard(process_t *child)
 {
     proc_files_put(child);
@@ -3513,14 +3538,28 @@ static void fork_discard(process_t *child)
     free_process(child);
 }
 
+/** Give `child` its namespaces (`ns_fork`), under the big lock when `flags`
+ * ask for a new one, whose making needs it. */
+static int32_t fork_namespaces(process_t *child, const process_t *parent, uint32_t flags)
+{
+    int32_t rc;
+
+    if (!(flags & CLONE_NEW_ANY)) {
+        return ns_fork(child, parent, flags);
+    }
+    bkl_enter();
+    rc = ns_fork(child, parent, flags);
+    bkl_exit();
+    return rc;
+}
+
 /** Build the memory, stack, identities, namespaces and shared or copied
  * files of a child of `parent`, as `req` asks, without starting it. The
- * caller holds the big lock and may sleep. Return the child, or NULL with
+ * caller may sleep. Return the child, or NULL with
  * negative errno in `*error` and every partial allocation released. */
 static process_t *fork_build(process_t *parent, const struct fork_req *req, int32_t *error)
 {
     process_t *child;
-    struct mm *mm;
     uintptr_t child_kstack_base;
     int32_t rc;
 
@@ -3530,13 +3569,11 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
         return NULL;
     }
 
-    mm = fork_mm(parent->mm, req->flags);
-    if (!mm) {
+    if (fork_mm(child, parent->mm, req->flags) != 0) {
         free_process(child);
         *error = -ENOMEM;
         return NULL;
     }
-    (void)proc_set_mm(child, mm);
 
     child_kstack_base = kstack_alloc();
     if (!child_kstack_base) {
@@ -3561,7 +3598,7 @@ static process_t *fork_build(process_t *parent, const struct fork_req *req, int3
     if (rc != 0) {
         goto fail;
     }
-    rc = ns_fork(child, parent, req->flags);
+    rc = fork_namespaces(child, parent, req->flags);
     if (rc != 0) {
         goto fail;
     }
@@ -3609,6 +3646,14 @@ fail:
  * cgroup_can_fork, and are told of it after, before it joins the scheduler, so
  * that a move of its process between groups finds it (`group_fork`).
  * A failure gives back everything built for the child so far.
+ *
+ * It runs without the big lock, as Linux's copy_process does: each part is
+ * copied under the lock that guards it, and the attach under the list lock and
+ * the signal state's. The big lock is taken for a new namespace
+ * (`fork_namespaces`), CLONE_INTO_CGROUP, a mapped device (`spaces_join`), a
+ * directory of a type that needs it (`fs_own`), an LDT, and, for a moment, for
+ * an address space with other users (`fork_settle`). The child's first run
+ * holds it no more than the parent does.
  */
 static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
 {
@@ -3629,7 +3674,7 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         rc = -EINTR;
         goto out_delay;
     }
-    mem_balance();
+    regions_balance();
     rc = fork_nproc(parent);
     if (rc != 0) {
         goto out_delay;
@@ -3646,7 +3691,9 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
         }
     }
     if (req->cgroup_fd >= 0) {
+        bkl_enter();
         rc = cgroup_clone_into(child, req->cgroup_fd);
+        bkl_exit();
         if (rc != 0) {
             goto fail_pidfd;
         }
@@ -3665,8 +3712,8 @@ static int32_t do_fork(isr_params_t *params, const struct fork_req *req)
     child->vfork_waiting = (req->flags & CLONE_VFORK) != 0;
     child->cpu = parent->cpu;
     child->affinity = parent->affinity;
-    child->bkl_depth = 1;
-    child->bkl_frames = 1u;
+    child->bkl_depth = 0;
+    child->bkl_frames = 0;
     rc = fork_attach(child, parent, req->flags, &pending, &event);
     if (rc != 0) {
         goto fail_hooks;

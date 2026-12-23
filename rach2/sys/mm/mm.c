@@ -19,8 +19,11 @@
 #include "../proc/smp.h"
 #include "../proc/tgroup.h"
 
-/* The address spaces that keep a program's file, linked by `exe_next`. */
+/* The address spaces that keep a program's file, linked by `exe_next`, and
+ * the lock of the list, of its members' `exe_file` and `interp_file`, and of
+ * nothing else: a fork's copy joins it without the big lock. */
 static struct mm *exe_list;
+static struct spinlock exe_lock = SPINLOCK_INIT_NAMED("exe_lock");
 
 /* The address spaces by their directory, in chains linked by `dir_next`,
  * for `mm_resident_add`, whose callers have the directory alone. `dir_lock`
@@ -163,7 +166,9 @@ int mmap_read_trylock(struct mm *mm)
     return 1;
 }
 
-void mmap_write_lock(struct mm *mm)
+/** Take `mm`'s regions' lock to write, one of the class's `nest` for the lock
+ * checker, or count the calling thread's hold once more. */
+static void write_hold(struct mm *mm, unsigned int nest)
 {
     struct mmap_hold *h;
 
@@ -178,8 +183,22 @@ void mmap_write_lock(struct mm *mm)
         h->depth++;
         return;
     }
-    down_write(&mm->mmap_lock);
+    if (nest) {
+        down_write_nested(&mm->mmap_lock, nest);
+    } else {
+        down_write(&mm->mmap_lock);
+    }
     hold_add(mm, 1);
+}
+
+void mmap_write_lock(struct mm *mm)
+{
+    write_hold(mm, 0);
+}
+
+void mmap_write_lock_child(struct mm *mm)
+{
+    write_hold(mm, 1);
 }
 
 int mmap_write_lock_killable(struct mm *mm)
@@ -363,6 +382,16 @@ static struct mm *put_list;
 static struct spinlock put_lock = SPINLOCK_INIT_NAMED("mm_put_lock");
 static wait_queue_t put_wq;
 
+/** Keep the description `ofd` of the ELF interpreter's file for `mm`, or none
+ * for NULL. */
+static void exe_interp_set(struct mm *mm, struct open_file *ofd)
+{
+    uint32_t flags = spin_lock_irqsave(&exe_lock);
+
+    mm->interp_file = ofd;
+    spin_unlock_irqrestore(&exe_lock, flags);
+}
+
 /** Let go of the files the dead space `mm` ran from, and of a victim's place
  * on the list that the choice of a victim waits for (`mem_oom_freed`), under
  * the big lock, which both lists and the close of a file need. */
@@ -376,7 +405,7 @@ static void mm_end_files(struct mm *mm)
         struct open_file *ofd = mm->interp_file;
         struct vfs_mount *locked = fs_exe_lock(ofd);
 
-        mm->interp_file = NULL;
+        exe_interp_set(mm, NULL);
         fs_exe_close(ofd, locked);
     }
     mm_exe_close(mm);
@@ -539,9 +568,12 @@ void mm_set_interp(struct mm *mm, const char *path)
  * now on, on the list `mm_exe_holds` reads. */
 static void exe_list_add(struct mm *mm, struct open_file *ofd)
 {
+    uint32_t flags = spin_lock_irqsave(&exe_lock);
+
     mm->exe_file = ofd;
     mm->exe_next = exe_list;
     exe_list = mm;
+    spin_unlock_irqrestore(&exe_lock, flags);
 }
 
 int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
@@ -560,7 +592,7 @@ int mm_exe_open(struct mm *mm, const struct vfs_ref *ref)
         }
     }
     if (mm->exe_file) {
-        mm->interp_file = ofd;
+        exe_interp_set(mm, ofd);
     } else {
         exe_list_add(mm, ofd);
     }
@@ -572,11 +604,13 @@ void mm_exe_close(struct mm *mm)
     struct open_file *ofd = mm->exe_file;
     struct mm **link = &exe_list;
     struct vfs_mount *locked;
+    uint32_t flags;
 
     if (!ofd) {
         return;
     }
     locked = fs_exe_lock(ofd);
+    flags = spin_lock_irqsave(&exe_lock);
     while (*link && *link != mm) {
         link = &(*link)->exe_next;
     }
@@ -585,23 +619,28 @@ void mm_exe_close(struct mm *mm)
     }
     mm->exe_file = NULL;
     mm->exe_next = NULL;
+    spin_unlock_irqrestore(&exe_lock, flags);
     fs_exe_close(ofd, locked);
 }
 
 int mm_exe_holds(const struct vfs_mount *mnt, const void *node)
 {
     const struct mm *m;
+    uint32_t flags;
+    int held = 0;
 
-    for (m = exe_list; m; m = m->exe_next) {
-        if (mnt && node &&
-            ((vfs_mount_base(m->exe_file->vmnt) == vfs_mount_base(mnt) &&
-              m->exe_file->vnode == node) ||
-             (m->interp_file && vfs_mount_base(m->interp_file->vmnt) == vfs_mount_base(mnt) &&
-              m->interp_file->vnode == node))) {
-            return 1;
-        }
+    if (!mnt || !node) {
+        return 0;
     }
-    return 0;
+    flags = spin_lock_irqsave(&exe_lock);
+    for (m = exe_list; m && !held; m = m->exe_next) {
+        held = (vfs_mount_base(m->exe_file->vmnt) == vfs_mount_base(mnt) &&
+                m->exe_file->vnode == node) ||
+               (m->interp_file && vfs_mount_base(m->interp_file->vmnt) == vfs_mount_base(mnt) &&
+                m->interp_file->vnode == node);
+    }
+    spin_unlock_irqrestore(&exe_lock, flags);
+    return held;
 }
 
 void mm_copy_info(struct mm *to, const struct mm *from)
@@ -612,13 +651,13 @@ void mm_copy_info(struct mm *to, const struct mm *from)
     if (from->interp) {
         mm_set_interp(to, from->interp);
     }
-    if (from->exe_file) {
-        fd_ofd_ref(from->exe_file);
-        exe_list_add(to, from->exe_file);
-    }
     if (from->interp_file) {
         fd_ofd_ref(from->interp_file);
         to->interp_file = from->interp_file;
+    }
+    if (from->exe_file) {
+        fd_ofd_ref(from->exe_file);
+        exe_list_add(to, from->exe_file);
     }
     to->arg_start = from->arg_start;
     to->arg_end = from->arg_end;
