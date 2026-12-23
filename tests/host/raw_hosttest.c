@@ -7,6 +7,7 @@
  * host-deps: rach2/sys/network/socket/dgq.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
+ * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  *
  * A datagram of the protocol a socket registered is queued, whole, with its
  * source, on the socket's own queue, and wakes the socket for data alone, so
@@ -69,6 +70,18 @@ void rtc_realtime(int64_t *seconds, int64_t *nanoseconds)
 {
     *seconds = 0;
     *nanoseconds = 0;
+}
+
+/** Nothing: the test's one thread has no interrupts. */
+uint32_t kirq_save(void)
+{
+    return 0;
+}
+
+/** As `kirq_save`. */
+void kirq_restore(uint32_t flags)
+{
+    (void)flags;
 }
 
 /** Take the network lock: a no-op, since no interrupt runs in this model. */

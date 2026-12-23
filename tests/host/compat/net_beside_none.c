@@ -6,8 +6,9 @@
 #include "../../../rach2/sys/network/ip6/ip6.h"
 #include "../../../rach2/sys/proc/percpu.h"
 
-union net_mib_cpu net_mib_cpus[NR_CPUS];
-union net_mib6_cpu net_mib6_cpus[NR_CPUS];
+/* Weak, for a test that takes in the file of the kernel that has one. */
+__attribute__((weak)) union net_mib_cpu net_mib_cpus[NR_CPUS];
+__attribute__((weak)) union net_mib6_cpu net_mib6_cpus[NR_CPUS];
 
 /** Add the counts, as net_core.c does. */
 void net_counts_add(uint32_t *to, const uint32_t *from, uint32_t n)
