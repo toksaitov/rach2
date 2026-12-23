@@ -9,6 +9,8 @@
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: tests/host/compat/mmap_lock_host.c tests/host/compat/commit_none.c
  * host-deps: tests/host/compat/swap_none.c
+ * host-deps: tests/host/compat/kirq_on.c
+ * host-deps: tests/host/compat/space_walk_host.c
  * host-cflags: -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
  * host-cflags: -U__UINTPTR_TYPE__ -D__UINTPTR_TYPE__=unsigned
  * host-cflags: -U__INTPTR_TYPE__ -D__INTPTR_TYPE__=int
