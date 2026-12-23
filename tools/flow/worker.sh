@@ -68,7 +68,10 @@
 # reset: until then a loop whose task went to another account claims no new
 # one, which it could not work. One shorter than two minutes for another
 # reason, such as a lost network or a lapsed login, doubles the wait before
-# the next, from one minute up to thirty. A session still running after six
+# the next, from one minute up to thirty. One that the provider refused ends
+# the loop with the provider's message in its log, since asking again can cost
+# the account; a person reads it before starting the loop again, and the task
+# goes to another account. A session still running after six
 # hours is stopped, with every process in its group. At its start and before
 # each turn, before it touches the clone, drops a task or claims one, the loop
 # waits until `session.pl -q` says that no session of it may still run, as
@@ -329,6 +332,10 @@ main()
             continue
         fi
         rm -f "$state/limit"
+        if why=$(refused "$last.jsonl"); then
+            log "refused: $why"
+            break
+        fi
         if [ "$took" -lt 120 ] && [ "$(gh issue view "$issue" --repo "$REPO" \
             --json state --jq .state)" != CLOSED ]; then
             fails=$((fails + 1))

@@ -125,6 +125,18 @@ limited()
         tail -n 2 "$2"; } 2> /dev/null | grep -o 'hit your [a-z0-9-]* limit[^"\\]*' | head -n 1 | grep .
 }
 
+# refused OUT: succeed when the session whose output is OUT ended on the
+# provider's refusal of the request, and print the message. As in `limited`,
+# only the last two lines are read, and of them only those that report an
+# error. An agent that says in its own words that it could not do the task
+# ends without an error, and is not refused.
+refused()
+{
+    tail -n 2 "$1" 2> /dev/null |
+        grep -E '"type":"result".*"is_error":true|"is_error":true.*"type":"result"|"type":"(error|turn\.failed)"' |
+        grep -oE '[^"]*(was flagged for|Usage Policy)[^"]*' | head -n 1 | grep .
+}
+
 # limit_end WHY: print the time, in seconds since the epoch, at which the
 # limit whose message is WHY resets, when the message gives it as a time of
 # day in a zone within the next five hours, as "resets 10:50pm (Asia/Almaty)"
