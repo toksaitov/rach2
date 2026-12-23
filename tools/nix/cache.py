@@ -46,7 +46,7 @@ import narinfo
 from narinfo import CacheError, NarInfo, NarReader, STORE
 
 REPO = Path(__file__).resolve().parents[2]
-CACHE = Path(os.environ.get("RACH2_NIX_CACHE", "/Volumes/rach2-nix-and-backups/nix-cache"))
+CACHE = Path(os.environ.get("RACH2_NIX_CACHE", "/Volumes/projects/rach2/nix-cache"))
 SECRETS = Path(os.environ.get("RACH2_NIX_KEYS", Path.home() / ".config/rach2/nix-cache"))
 POLICY = Path(os.environ.get("RACH2_NIX_POLICY", REPO / "nix/cache"))
 UPSTREAM = os.environ.get("RACH2_NIX_UPSTREAM", "https://cache.nixos.org")
