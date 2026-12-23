@@ -545,9 +545,10 @@ static int rtc_mono_now(int64_t *seconds, int64_t *nanoseconds)
     return read;
 }
 
-/* The last readings of the monotonic and raw clocks by the tick or by a TSC
- * that nothing vouches for, and the last times of the vDSO's clock where it
- * started and stopped, which no later such reading is earlier than. */
+/* The last readings of the monotonic and raw clocks by the tick, or by the
+ * vDSO's clock where its readings may be out of order between processors,
+ * and its last times where it started and stopped, which no later such
+ * reading is earlier than. */
 static int64_t rtc_mono_seconds;
 static int64_t rtc_mono_nanoseconds;
 static int64_t rtc_raw_seconds;

@@ -301,6 +301,16 @@ int tsc_synced(int *cpu, uint64_t *behind)
     return !tsc_unsynced;
 }
 
+/* Whether the machine is no guest, whose processors nobody moves. */
+static int real_machine;
+
+/** The processors' TSCs are in order on a machine that is no guest, where
+ * they run at one rate and agreed at their start. */
+int tsc_in_order(void)
+{
+    return real_machine && !tsc_untrusted && !tsc_unsynced;
+}
+
 /** `rdtscp` is there; a step of the page's build. */
 int tsc_has_rdtscp(void)
 {
@@ -468,8 +478,8 @@ static void page_rows(void)
           "an interrupt at each step of the page's build reads nothing");
     CHECK(irq_spins == 0, "and waits on no count of the uncleared frame");
     CHECK(vclock_running() && data->seq % 2u == 0, "the clock starts once the page is whole");
-    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_ORDERED && sec == 5 && nsec == 0,
-          "and reads the machine's clock, which KVM keeps in order on every processor");
+    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_LOOSE && sec == 5 && nsec == 0,
+          "and reads the machine's clock, which KVM does not keep in order between processors");
 }
 
 /** The monotonic clock as the system call reads it, clock.c's
@@ -1808,8 +1818,8 @@ static void kvm_tsc_watch_rows(void)
     boot_kvm = 1;
     tsc_kvm_rank_model = TSC_KVM_WATCHED;
     watch_boot(2);
-    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_ORDERED,
-          "a TSC at one rate that every processor agrees with is in order");
+    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_LOOSE,
+          "a guest's TSC may be out of order between processors");
     CHECK(vclock_running() && vclock_mode() == VCLOCK_TSC && !pv_counted,
           "a TSC rated above kvm-clock is the clock where KVM's pages are kept");
     CHECK(watching && watch_kvm && watch_refined,
@@ -1886,6 +1896,31 @@ static void kvm_tsc_choice_rows(void)
     drift_ppm[1] = 0;
 }
 
+/**
+ * What `vclock_read` says of its readings on a machine that is no guest: in
+ * order where the TSC runs at one rate and every processor's agreed, and not
+ * where the TSC is watched.
+ */
+static void order_rows(void)
+{
+    int64_t sec, nsec;
+
+    real_machine = 1;
+    watch_boot(2);
+    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_LOOSE,
+          "a watched TSC may be out of order between processors");
+    tsc_untrusted = 0;
+    running = 0;
+    data = 0;
+    vclock_start();
+    CHECK(vclock_running() && !watching && vclock_mode() == VCLOCK_TSC,
+          "a TSC at one rate runs the clock unwatched");
+    CHECK(vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec) == VCLOCK_ORDERED,
+          "and is in order where every processor's agreed");
+    real_machine = 0;
+    tsc_untrusted = 1;
+}
+
 /** The watch's rows, as the comment at the head of this file says. */
 static void watch_rows(void)
 {
@@ -1899,6 +1934,7 @@ static void watch_rows(void)
     watch_silent_rows();
     kvm_tsc_watch_rows();
     kvm_tsc_choice_rows();
+    order_rows();
 }
 
 /** Run the rows: 0 when every check passes, 1 otherwise. */
