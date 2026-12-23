@@ -1981,7 +1981,9 @@ void proc_child_info(const process_t *child, const process_t *receiver, struct k
 
     k_memset(info, 0, sizeof(*info));
     info->pid = pid_seen_by(receiver, child->pid);
+    rcu_read_lock();
     info->uid = ns_uid_from_kernel(proc_userns(receiver), proc_ruid(child));
+    rcu_read_unlock();
     if ((status & 0x7Fu) == 0) {
         info->code = CLD_EXITED;
         info->status = (int32_t)((status >> 8) & 0xFFu);

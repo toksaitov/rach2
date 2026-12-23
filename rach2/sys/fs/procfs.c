@@ -11160,7 +11160,9 @@ static int procfs_gen_idmap(struct procfs_text *t, process_t *p, int file)
         t->nomem = 1;
         return t->len;
     }
+    rcu_read_lock();
     ns_map_text(proc_userns(p), idmap_which(file), current_proc, text, NS_MAP_TEXT_MAX);
+    rcu_read_unlock();
     ap_str(t, text);
     kfree(text);
     return t->len;

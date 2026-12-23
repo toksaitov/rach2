@@ -5857,9 +5857,13 @@ static void sender_info(struct k_siginfo *info, int32_t code, const process_t *t
 {
     k_memset(info, 0, sizeof(*info));
     info->code = code;
-    info->pid = current_proc ? pid_seen_by(target, current_proc->tgid) : 0;
-    info->uid =
-        current_proc ? ns_uid_from_kernel(proc_userns(target), current_proc->cred->ruid) : 0;
+    if (!current_proc) {
+        return;
+    }
+    info->pid = pid_seen_by(target, current_proc->tgid);
+    rcu_read_lock();
+    info->uid = ns_uid_from_kernel(proc_userns(target), current_proc->cred->ruid);
+    rcu_read_unlock();
 }
 
 static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
@@ -5970,17 +5974,12 @@ static int cred_may_signal(const process_t *target, int signo)
     const struct cred *me = current_proc->cred, *c;
     int may;
 
-    if (ns_capable(current_proc, proc_userns(target), CAP_KILL)) {
-        return 1;
-    }
-    if (signo == SIGCONT && current_proc->sid == target->sid) {
-        return 1;
-    }
     rcu_read_lock();
     c = proc_cred(target);
-    may = me->ruid == c->ruid || me->ruid == c->suid || me->euid == c->ruid || me->euid == c->suid;
+    may = me->ruid == c->ruid || me->ruid == c->suid || me->euid == c->ruid ||
+          me->euid == c->suid || ns_capable(current_proc, c->userns, CAP_KILL);
     rcu_read_unlock();
-    return may;
+    return may || (signo == SIGCONT && current_proc->sid == target->sid);
 }
 
 /** Post `signo` to every member of the process group `pgid` the caller may

@@ -817,7 +817,9 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
         k_memset(&info, 0, sizeof(info));
         info.code = SI_USER;
         info.pid = pid_seen_by(t, current_proc->tgid);
+        rcu_read_lock();
         info.uid = ns_uid_from_kernel(proc_userns(t), current_proc->cred->ruid);
+        rcu_read_unlock();
         signal_post_thread(t, SIGSTOP, &info);
     }
     ptrace_unpark(t);
