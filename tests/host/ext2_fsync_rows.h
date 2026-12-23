@@ -451,9 +451,9 @@ static void fsync_table_row(int directory)
 /**
  * The whole device instead of one file's blocks: on a volume of 1 MiB
  * groups, an fsync of a file of eight MiB, whose bitmaps outnumber its list
- * of shared blocks, writes a dirty neighbour too; so does the next fsync of
- * any file after a node with a list was freed; and the fsync after that
- * writes the file alone again.
+ * of shared blocks, writes a dirty neighbour too; the next fsync writes the
+ * file alone again, also after a node with a list left memory, whose list
+ * the mount keeps for a sync of that file.
  */
 static void fsync_whole_row(void)
 {
@@ -489,11 +489,8 @@ static void fsync_whole_row(void)
     OPS->put(&mnt, c);
     check(write_at(b, next, sizeof(next), 0) == 0 && fsync_owned_dirty(other) == 8,
           "its node goes with its list, and the neighbour is rewritten");
-    check(OPS->fsync(&mnt, h) == 0 && fsync_owned_dirty(other) == 0,
-          "the next fsync of the file writes the neighbour too");
-    check(write_at(b, next, sizeof(next), 0) == 0 && OPS->fsync(&mnt, h) == 0 &&
-              fsync_owned_dirty(other) == 8,
-          "and the one after leaves the neighbour dirty");
+    check(OPS->fsync(&mnt, h) == 0 && fsync_owned_dirty(other) == 8,
+          "the next fsync of the file leaves the neighbour dirty");
     OPS->release(&mnt, h);
     OPS->put(&mnt, a);
     OPS->put(&mnt, b);
