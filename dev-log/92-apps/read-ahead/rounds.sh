@@ -14,7 +14,9 @@
 #           has begun to read when the start does
 #   greedy  the same beside dd, which reads those files and gives way to nobody
 #
-# Each start is a line of start.py's fields after the way's name.
+# Each start is a line of start.py's fields after the way's name. A desktop
+# without input switches its screen off a quarter of an hour after the login,
+# and no start can be seen then, so a longer comparison takes more boots.
 set -eu
 cd /tmp/study
 rounds=$1 ways=$2
