@@ -290,6 +290,13 @@ int vfs_device_holds(block_device_t *dev)
 }
 
 static int in_syscall;
+static int thread_runs;
+
+/** Whether the USB thread runs: `thread_runs`. */
+int usb_thread_runs(void)
+{
+    return thread_runs;
+}
 
 /** Whether the caller is in a system call: `in_syscall`. */
 int proc_in_syscall(void)
@@ -462,14 +469,18 @@ static int scanning(void)
     return 0;
 }
 
-/** Run the pump until nothing is pending or `limit` passes have run, and
- *  return the passes run. */
+/** Run the pump, and after each pass the farewell the USB thread makes, until
+ *  nothing is pending or `limit` passes have run, and return the passes
+ *  run. */
 static int passes(int limit)
 {
     int n = 0;
 
     while (n < limit) {
         usbdisk_step();
+        if (usbdisk_leaving()) {
+            usbdisk_farewell();
+        }
         n++;
         if (scan_n < 0 && !usbdisk_waiting && !scanning()) {
             break;
@@ -531,6 +542,39 @@ static void settle_rows(void)
 }
 
 /**
+ * Check who makes the farewell to a stick that has gone: not the pump, whose
+ * passes may be a tick's, nor a system call's entry while the USB thread
+ * runs, but the thread; the stick is not reclaimed before it.
+ */
+static void farewell_rows(void)
+{
+    int told = gone_told, freed = releases;
+
+    usbdisk_left(0);
+    CHECK("the stick's own device is marked gone at once", (unit[0][0].flags & BLOCK_GONE) != 0);
+    usbdisk_step();
+    usbdisk_step();
+    CHECK("the pump makes no farewell", gone_told == told && usbdisk_leaving());
+    thread_runs = 1;
+    usbdisk_service();
+    CHECK("nor does a syscall's entry beside the thread", gone_told == told && usbdisk_leaving());
+    CHECK("the stick stays until it is made", releases == freed && disk_at(0) != 0);
+    usbdisk_farewell();
+    CHECK("the thread tells the caches", gone_told > told && !usbdisk_leaving());
+    usbdisk_step();
+    CHECK("and the pump reclaims the stick", releases == freed + 1 && disk_at(0) == 0);
+    thread_runs = 0;
+    mbr_medium(0);
+    plug(0, 0);
+    passes(40);
+    told = gone_told;
+    usbdisk_left(0);
+    usbdisk_service();
+    CHECK("without the thread the entry makes it and reclaims",
+          gone_told > told && releases == freed + 2 && usbdisk_free() == USBDISK_MAX);
+}
+
+/**
  * Check the registry's size limit: a device whose bytes 64 bits cannot count
  * is refused, and one sector fewer is not.
  */
@@ -557,7 +601,7 @@ static void size_rows(void)
  * holds leave every record free, one registry record serving them all. A
  * stick pulled while its table is being read is reclaimed with nothing
  * published. Then the rows of two units, of where a stick is registered
- * from, and of the registry's size limit.
+ * from, of who makes the farewell, and of the registry's size limit.
  */
 int main(void)
 {
@@ -632,6 +676,7 @@ int main(void)
 
     two_unit_rows();
     settle_rows();
+    farewell_rows();
     size_rows();
 
     if (fails == 0) {

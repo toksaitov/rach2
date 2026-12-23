@@ -36,8 +36,9 @@ struct block_request;
  * while it waits. It is called directly, in syscall context only. */
 #define BLOCK_CALLER_SYNC   0x10u
 /* The device has gone: a stick pulled out. Nothing can reach it again, so an
- * unmount writes nothing and only lets go of what it holds. Set by the cache
- * when the disk layer tells it, cleared when the device is published again. */
+ * unmount writes nothing and only lets go of what it holds. Set on a stick's
+ * own device as it goes and on each view by the cache when the disk layer
+ * tells it, cleared when the device is published again. */
 #define BLOCK_GONE          0x8u
 /* The device answers a polled `read` or `write` from any context, its queue
  * drained first: an AHCI or NVMe disk on its interrupts. A caller that cannot
