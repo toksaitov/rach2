@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # trykernel.sh: try one kernel alone on the LENOVO, on the system that install.sh
-# installed, and go back. It is install.sh with the values of such a trial, whose
+# begins on, and go back. It is install.sh with the values of such a trial, whose
 # new system is the installed one under another store path, since
 # `rach2-generation publish` takes no system that runs already.
 #

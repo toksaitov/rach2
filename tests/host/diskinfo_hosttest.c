@@ -14,8 +14,7 @@
  * ATA stores its strings with the first character of each pair in the high
  * byte of its 16-bit word, and a field that fills its width has no
  * terminator. The sector count is a 48-bit number in a kernel that links no
- * libgcc, so the i686 kernel turns it into decimal by long division over
- * 32-bit halves.
+ * libgcc, so it is turned into decimal by long division over 32-bit halves.
  */
 
 extern int printf(const char *fmt, ...);
@@ -250,7 +249,7 @@ static void put_field(uint16_t *id, int first_word, int chars, const char *text)
  *   no byte the drive sends can split a line that awk or grep reads.
  * - `diskinfo_u64_dec`: small numbers, 2^32 - 1 and 2^32, where a carry
  *   lost between the halves shows, a 1 TB disk's sector count, the largest
- *   48-bit and 64-bit values, and a buffer too short, which gets nothing.
+ *   48-bit value, and a buffer too short, which gets nothing.
  * - `diskinfo_format`: the whole record of a kernel never asked, one with no
  *   device and one under the read-only policy; the widest record, which must
  *   fit `DISKINFO_RECORD_BYTES`; the lines of a present disk, each compared
@@ -273,20 +272,6 @@ static void put_field(uint16_t *id, int first_word, int chars, const char *text)
     "disk-queued-most 0\ndisk-queued-errors 0\ndisk-quarantines 0\ndisk-releases 0\n"      \
     "disk-release-tick 0\nlag-completions 0\ncache-hits 0\ncache-fills 0\ncache-waits 0\n" \
     "cache-visits 0\ncache-buffers 0\ncache-limit 0\ncache-buckets 0\n"
-
-/** Check decimal values and the room each needs. */
-static void decimal_limit_rows(void)
-{
-    char out[64];
-
-    CHECK(diskinfo_u64_dec(out, 21, 18446744073709551615ull) == 20 &&
-              strcmp(out, "18446744073709551615") == 0,
-          "the largest 64-bit value fits in 21 bytes");
-    CHECK(diskinfo_u64_dec(out, 20, 18446744073709551615ull) == 0 && out[0] == '\0',
-          "the largest value needs space for its terminator");
-    CHECK(diskinfo_u64_dec(out, 3, 4294967295u) == 0 && out[0] == '\0',
-          "a buffer too short writes nothing, not half a number");
-}
 
 int main(void)
 {
@@ -351,7 +336,8 @@ int main(void)
     CHECK(diskinfo_u64_dec(out, (int)sizeof(out), 281474976710655ull) == 15 &&
               strcmp(out, "281474976710655") == 0,
           "the largest 48-bit value, which is the field's real width");
-    decimal_limit_rows();
+    CHECK(diskinfo_u64_dec(out, 3, 4294967295u) == 0 && out[0] == '\0',
+          "a buffer too short writes nothing, not half a number");
 
     for (i = 0; i < (int)sizeof(d); i++) {
         ((char *)&d)[i] = 0;

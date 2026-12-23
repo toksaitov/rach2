@@ -3,10 +3,11 @@
 # run.sh: the starts of six programs, in an order that is always the same, so
 # that two kernels compare.
 #
-# Usage: run.sh first|cold|warm|counting [PROGRAM...]
+# Usage: run.sh first|cold|warm|counting|unwatched [PROGRAM...]
 #        run.sh install
 #        run.sh copies
 #        run.sh memory
+#        run.sh same [PROGRAM...]
 #        run.sh arm [KERNEL]
 #        run.sh disarm
 #        run.sh clean
@@ -17,13 +18,21 @@
 # restart, before anything else has read their files. `warm` starts each once
 # without a count and then three times. `counting` starts each eight times,
 # with and without the profile and the samples of the waits in turn, to show
-# what these cost. `install` has Steam's updater install its last update once
+# what these cost. `unwatched` starts each four times, once without a count,
+# then with the profile alone, with the samples too, and with the profile
+# alone, to show what the samples add to each part of the kernel's time, also
+# on Linux. `install` has Steam's updater install its last update once
 # more, from the packages that it keeps (install.py). `copies` starts Steam
 # three times as it is and three times with the copies of its container's
 # files, which a start removes and makes anew, removed before it, in turn.
 # `memory` starts it three times as it is and three times with the container's
 # runtime, the old copy in it, on a tmpfs bound over it, in turn; it says what
 # the tmpfs holds, and unmounts it after each start and when it is stopped.
+# `same` starts Firefox and Chromium, or the one named, once without a count
+# and then four times, each time from the same copy of the account's profile
+# and cache of it, so that a profile's use between two kernels does not count.
+# The first run makes the copy, in the directory profiles beside this script,
+# and the later ones, under another kernel too, take that one.
 # `arm` has the next start of Rach2, and that one alone, carry
 # `rach2.cycleaccount`, with which the kernel counts each call's time, and
 # leaves the restart to the caller; with KERNEL, a file of this directory,
@@ -57,7 +66,11 @@ one()
     firefox) python3 start.py "$@" -n -t 'Firefox' "$tag" firefox ;;
     chromium) python3 start.py "$@" -n -t 'chromium$' "$tag" chromium ;;
     code) python3 start.py "$@" -n -s 8 "$tag" code ;;
-    steam) python3 start.py "$@" -u -w 600 -s 8 -t 'Sign in' "$tag" steam ;;
+    steam)
+        # The follow-up reads the counts each 0.1 s, so it goes with the samples.
+        case " $* " in *" -x "*) set -- "$@" -u ;; esac
+        python3 start.py "$@" -w 600 -s 8 -t 'Sign in' "$tag" steam
+        ;;
     idea) python3 start.py "$@" -n -w 120 "$tag" idea ;;
     blender) python3 start.py "$@" -n -s 8 "$tag" blender ;;
     *) echo "start: no program $program" >&2; exit 2 ;;
@@ -67,7 +80,7 @@ one()
 mode=${1:-}
 [ $# -eq 0 ] || shift
 case $mode in
-first | cold | warm | counting | install | copies | memory | without-* | ahead-*) ;;
+first | cold | warm | counting | unwatched | install | copies | memory | same | without-* | ahead-*) ;;
 arm)
     set -e
     slot=$(rach2-bootctl status | sed -n 's/^bootctl: boot.cfg: first sector \([0-9]*\), \([0-9]*\) sectors.*/skip=\1 count=\2/p')
@@ -199,6 +212,45 @@ if [ "$mode" = memory ]; then
     done
     exit
 fi
+if [ "$mode" = same ]; then
+    home=/home/startbench
+
+    # put_back NAME: give the account NAME's profile and cache as kept.
+    put_back()
+    {
+        for at in .config .cache; do
+            rm -rf "${home:?}/$at/$1"
+            cp -a "profiles/$at/$1" "$home/$at/$1" || return 1
+        done
+        sync
+        sleep 2
+    }
+    for program in ${*:-firefox chromium}; do
+        case $program in
+        firefox) name=mozilla ;;
+        chromium) name=chromium ;;
+        *) echo "start: no profile of $program is kept" >&2; exit 2 ;;
+        esac
+        if [ ! -e "profiles/$name.whole" ]; then
+            for at in .config .cache; do
+                rm -rf "profiles/$at/$name"
+                mkdir -p "profiles/$at"
+                cp -a "$home/$at/$name" "profiles/$at/$name" || exit 1
+            done
+            : > "profiles/$name.whole"
+        fi
+        for i in 0 1 2 3 4; do
+            alone || { echo "start: somebody signed in" >&2; exit 1; }
+            put_back $name || exit 1
+            if [ $i = 0 ]; then
+                one "$program-again" "$program"
+            else
+                one "$program-same$i" "$program" -k -x
+            fi
+        done
+    done
+    exit
+fi
 for program in ${*:-$PROGRAMS}; do
     alone || { echo "start: somebody signed in" >&2; exit 1; }
     case $mode in
@@ -206,6 +258,12 @@ for program in ${*:-$PROGRAMS}; do
     warm)
         one "$program-again" "$program"
         for i in 1 2 3; do one "$program-warm$i" "$program" -k -x; done
+        ;;
+    unwatched)
+        one "$program-again" "$program"
+        one "$program-unwatched1" "$program" -k
+        one "$program-watched1" "$program" -k -x
+        one "$program-unwatched2" "$program" -k
         ;;
     counting)
         one "$program-again" "$program"

@@ -21,9 +21,9 @@
  *
  * The queue is a list of the sleepers' own records (`struct wq_waiter` in
  * process.h): a process sleeps with the record in its own record, and a
- * poller supplies one per watched object, from an array it took before it
- * began, so entering a queue allocates nothing and no queue has a size.
- * A sleeper files itself and is marked BLOCKED before it tests
+ * poller supplies one per watched object, from an array it took from the
+ * heap before it began, so entering a queue allocates nothing and no queue
+ * has a size. A sleeper files itself and is marked BLOCKED before it tests
  * its condition, with interrupts off until it blocks, and each queue's list
  * and its wakes are under the queue's own spinlock, as Linux's
  * `wq_head->lock` (kernel/sched/wait.c:8-13), so no wake is lost to a

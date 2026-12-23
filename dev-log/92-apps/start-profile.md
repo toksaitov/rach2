@@ -15,6 +15,8 @@ As root on the installed system, in a directory of the data partition that holds
 | `sh run.sh disarm` | puts the boot menu back, and the whole boot partition after a KERNEL |
 | `sh run.sh warm` | starts each once without a count, then three times |
 | `sh run.sh counting firefox code` | eight starts each, with and without the counting in turn |
+| `sh run.sh unwatched steam` | four starts, the last three with the profile alone, with the samples of the waits too, and with the profile alone |
+| `sh run.sh same` | starts Firefox and Chromium four times each, every time from one copy of their profiles, which the first run keeps in `profiles/`, so that two kernels compare although a profile is used between them |
 | `sh run.sh install` | has Steam's updater install its last update again from the packages it keeps |
 | `sh run.sh copies` | starts Steam with and without its container's old copy, in turn |
 | `sh run.sh memory` | starts Steam with its container's runtime on the disk and in memory, in turn |
@@ -138,12 +140,105 @@ Its kernel is a89b4f5356be of 59faf49c1, the join with the processor's rates, on
 | Chromium | 1.62 (1.57 to 1.64) | 1.70 (1.70 to 1.73) | 1.20 |
 | Blender | 1.54 (1.53 to 1.60) | 1.54 (1.53 to 1.54) | 1.39 |
 
-* Firefox and Chromium come later again, by 0.17 and 0.08 s. The kernel's time for them is that of d37cbf3af3 within 0.05 s, 2.05 and 1.75 s; their own code takes 0.17 and 0.48 s more. The profiles have been used since, so whether the kernel has a part in it is not shown. Only the same profile on both kernels tells.
+* Firefox and Chromium come later again, by 0.17 and 0.08 s. The kernel's time for them is that of d37cbf3af3 within 0.05 s, 2.05 and 1.75 s; their own code takes 0.17 and 0.48 s more. The next section compares two kernels from one profile.
 * `lost.sh -t 1 own` ran `xmap.py 25 4` with the system's own wlroots: 3,425 windows, none missing, the longest after 0.094 s.
 * `dialog.py`: the window stood 0.37 s after the question, polkit's helper waited for the password, and closing the window ended the check as dismissed. In a guest the same script fails on a kernel without `SO_PEERPIDFD`, with the helper's line in the journal.
 * `remote.sh`: two connections of 2.3 and 1.1 s, the second to the desktop of the first.
 * `seat.py`: the panel had loaded 5.7 s after Enter at the login window, and the window was back after the logout. At the end `dmesg` had no error of the kernel's and no unit had failed.
 * Around one start of IDEA without the profile and the samples, 24.6 s in all, the timer's part under the big lock ran 1,410 times a second and took 5.5% of a processor, half of it in the part that `bkl/tick` calls `load`, 20 us a time.
+
+### Firefox and Chromium from one profile
+
+`run.sh same` on the third installation's system, with its kernel and then with the second's, 0333df7565, in a trial: four starts each after an uncounted one, seconds to the drawn window.
+
+| | 0333df7565 | a89b4f5356 |
+|---|---|---|
+| Firefox | 2.95, 2.93, 2.92, 2.97 | 2.86, 2.87, 2.87, 2.88 |
+| Chromium | 2.17, 1.74, 1.77, 2.18 | 1.84, 1.75, 1.76, 2.09 |
+
+* Neither comes later on the third installation's kernel than on the second's. What made them later than on d37cbf3af3 is not shown: a change between that kernel and 0333df7565, the use of the profiles, or the system.
+* Chromium has two kinds of start on both kernels, about 1.75 s and 2.1 to 2.2 s. The slow kind has 0.9 s more of its own code; its cause is not known.
+* The starts on 0333df7565 began 99 s after the restart, the others after 1,042 s.
+
+### Kernels after the third installation's
+
+Each ran as a trial on a twin of the third installation's system, whose own kernel is the first column (`release-system/trykernel.sh`): `run.sh warm`, seconds to the drawn window, the middle of three starts with the least and the most. db6880e5a is that kernel with loop a's four repairs of the page faults. f35a12855 joins these with 24 more commits, among them the larger name cache, `mprotect` and `mmap` without the big lock, and fewer passes of the timer.
+
+| | a89b4f5356, 59faf49c1 | db6880e5a | f35a12855 | Linux |
+|---|---:|---:|---:|---:|
+| Steam | 12.05 (11.86 to 12.07) | 11.84 (11.80 to 11.86) | 10.44 (10.26 to 10.64) | 7.41 |
+| IDEA | 9.94 (9.93 to 10.10) | 10.00 (9.96 to 10.01) | 9.82 (9.56 to 9.88) | 8.92 |
+| VS Code | 4.42 (4.37 to 4.55) | 4.33 (4.30 to 4.49) | 4.24 (4.24 to 4.36) | 3.89 |
+| Firefox | 2.87 (2.81 to 2.96) | 2.83 (2.71 to 2.83) | 2.75 (2.67 to 3.01) | 2.14 |
+| Chromium | 1.70 (1.70 to 1.73) | 1.70 (1.64 to 1.70) | 1.68 (1.62 to 1.79) | 1.20 |
+| Blender | 1.54 (1.53 to 1.54) | 1.47 (1.47 to 1.49) | 1.44 (1.43 to 1.44) | 1.39 |
+
+The kernel's seconds for the program, and in them those of the page faults, by the profile:
+
+| | a89b4f5356 | db6880e5a | f35a12855 |
+|---|---:|---:|---:|
+| Steam | 10.23, 1.69 | 10.00, 1.40 | 8.68, 1.26 |
+| IDEA | 3.53, 1.02 | 3.52, 0.83 | 3.12, 0.80 |
+| VS Code | 3.20, 1.33 | 3.05, 1.01 | 2.90, 1.03 |
+| Firefox | 2.05, 0.64 | 1.81, 0.49 | 1.61, 0.44 |
+| Chromium | 1.75, 0.50 | 1.61, 0.39 | 1.52, 0.42 |
+| Blender | 0.44, 0.23 | 0.45, 0.22 | 0.38, 0.18 |
+
+* On f35a12855 Steam, IDEA, VS Code and Blender come sooner by more than the starts scatter. Firefox and Chromium do not, whose three starts there scatter by 0.34 and 0.17 s.
+* The samples of `waits.c` cost less on f35a12855, which writes the text of /proc files faster, so a part of its gain is the measurement's own.
+
+### The proof of the joined kernel
+
+f35a12855 on the twin of the third installation's system, each check once:
+
+* `dialog.py`: the window stood 0.37 s after the question, polkit's helper waited, and closing the window ended the check as dismissed.
+* `seat.py`: a wrong password was refused 0.3 s after Enter and no session began. With the right one the panel had loaded after 5.0 s, and the window was back after the logout.
+* `remote.sh`: two connections of 2.2 and 1.1 s, the second to the desktop of the first.
+* By cable and by Wi-Fi, 100 of 100 pings came back in each case, the longest after 0.78 and 14.0 ms, and 148 MB arrived with the right digest in 22.6 and 36.0 s.
+* The kernel's log had no kind of warning that the third installation's boot had not, and no unit had failed.
+* At rest the timer looks at USB 10 times a second, where a89b4f5356 does so 1,900 times. Over 10 s of the camera's stream the count of fallbacks in `/proc/interrupts` grew by 921, and by 8,701 on a89b4f5356: on both about every second look of the timer finds an event with no interrupt pending. The interrupts came at 2,700 to 2,900 a second on both, and both streams were whole. Why a look finds events so often is not known.
+
+### What the measurement costs
+
+On the same system, by turns with neither the samples of `waits.c` nor the profile and with both, two starts each way after an uncounted one, seconds to the drawn window:
+
+| | With neither | With both | Later by |
+|---|---:|---:|---:|
+| Steam | 11.44, 11.45 | 12.01, 12.27 | 0.69 |
+| IDEA | 9.52, 9.78 | 10.11, 10.21 | 0.51 |
+| VS Code | 4.28, 4.15 | 4.61, 4.45 | 0.32 |
+| Firefox | 2.78, 2.73 | 2.90, 2.86 | 0.12 |
+| Chromium | 1.76, 1.71 | 1.81, 1.71 | 0.02 |
+
+* The other tables of warm starts have both in them, Linux's too, where `waits.c` ran beside `kprof`. What the samples cost on both systems is in the next section; what the profile costs on Linux nobody measured.
+* Over the whole block, 450 s with 25 starts and their pauses, the timer's handler passed its locked part 1,334 times a second and all its parts took 21.9 s, 4.9% of a processor: `load` 11.1 s, 18.6 us a time, `usb` 2.9 s and `wake` 1.6 s.
+
+### Steam on both systems without the samples
+
+`waits.c` opens three files of `/proc` for each thread it looks at, some 33,000 in one start of Steam, and every one is kernel time that the profile counts. So Steam started on f35a12855 and on Linux 6.18.67 without a count, with the profile alone, with the samples too, and with the profile alone again, each four in one boot. Kernel time in seconds over all processors:
+
+| | Rach2 | Linux | Rach2 more | The samples, Rach2 | The samples, Linux |
+|---|---:|---:|---:|---:|---:|
+| open, stat, access, close | 2.44, 2.10 | 1.12, 1.04 | 1.19 | 0.95 | 0.30 |
+| rename, unlink, make a name | 0.72, 0.70 | 0.14, 0.14 | 0.57 | -0.06 | 0.01 |
+| page faults | 1.15, 1.17 | 0.86, 0.93 | 0.27 | 0.08 | 0.02 |
+| read, write, `fstat` | 0.36, 0.33 | 0.14, 0.16 | 0.20 | 0.51 | 0.16 |
+| poll, epoll, select | 0.28, 0.26 | 0.11, 0.13 | 0.15 | 0.00 | 0.01 |
+| sockets | 0.25, 0.18 | 0.08, 0.05 | 0.15 | 0.05 | 0.00 |
+| fsync | 0.12, 0.12 | 0, 0 | 0.12 | 0.02 | 0 |
+| mounts | 0.08, 0.08 | 0, 0 | 0.08 | 0.03 | 0 |
+| fork, exec, exit | 0.28, 0.26 | 0.20, 0.20 | 0.07 | 0.03 | 0.00 |
+| futex | 0.10, 0.12 | 0.05, 0.04 | 0.07 | 0.04 | 0.03 |
+| mmap, mprotect, munmap, madvise | 0.25, 0.23 | 0.18, 0.26 | 0.02 | 0.06 | 0.01 |
+| other calls | 0.65, 0.70 | 0.65, 0.71 | 0.00 | 0.12 | 0.16 |
+| all | 6.92, 6.40 | 4.16, 3.82 | 2.67 | 1.85 | 0.41 |
+| the drawn window | 9.80, 9.88 | 7.40, 7.28 | 2.50 | 0.53 | 0.15 |
+
+* "The samples" is the start with them less the mean of the two without. The gap of the sums with the samples in them, 4.8 s, is 2.1 s too wide.
+* Names, in the first two rows, are two thirds of the gap.
+* The waits for the big lock are 0.60 and 0.45 s in all without the samples and 1.11 s with them.
+* On Linux 0.52 to 0.56 s of the other calls are samples whose call `kprof` could not name, most of them in the entry code. They belong to all the rows.
+* The sums hold the ioctls, the kernel's threads and the interrupts too. Rach2's profile hangs on the timer's interrupt and does not see it, so interrupts do not compare.
 
 ### Steam's window under load
 
@@ -186,7 +281,7 @@ The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory
 | Steam, 1 s after the reader began | 19.4, 19.6, 20.1, 20.9 | 19.1, 19.4, 19.5, 20.7 |
 
 * The reader begins 11 to 15 s after the login and needs some 20 s when nothing else runs, so a program started sooner gains nothing. The panel is loaded after 2.4 to 2.6 s with the service and without it.
-* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). A guest has forced it since. With the rule of cb1e64340, which counts that request as the reader's own, all six lists took 17 s beside Chromium in place of 85, and Chromium started as fast as without a reader: 3.29, 3.30 and 3.32 s to the drawn window against 3.28, 3.31 and 3.45, by turns.
+* Beside Chromium it gave up after two minutes: 117 pauses in Chromium's list, 111 of them after a piece that came from memory, with one request in flight and nothing else read or written. The rule of 9a73b4b5b5 finished all lists there, with 147 such pauses, which took 68 s. By the code the request is the kernel's own reading ahead: `POSIX_FADV_RANDOM` stops it at a page that memory lacks, and not at a page in memory that an earlier reading ahead marked (`fc_async_ra`). A guest has forced it since. With the rule of cb1e64340, which counts that request as the reader's own, all six lists took 17 s beside Chromium in place of 85, and Chromium started as fast as without a reader: 3.29, 3.30 and 3.32 s to the drawn window against 3.28, 3.31 and 3.45, by turns. That rule hid the reads of other programs, and the one that took its place only asks for its pages; [its page](read-ahead-rule.md) has its runs on the Lenovo.
 * With Chromium running and the memory taken down to 1 GiB while it read, it ended by itself, and no page was swapped or taken back.
 
 ## Limits
@@ -195,4 +290,4 @@ The reader takes 7.4 s for 1.92 GiB. It reads only while a quarter of the memory
 * The calls of a 32-bit program count under their i386 numbers and so under a wrong cause. Steam's client is of 64 bits, but for a few of its helpers.
 * `waits.c` reads `/proc`, which takes the big lock on Rach2, so a hold of its own can be the longest of a start. The table names the process.
 * Linux's `kernel` row leaves out interrupts, which the rows by cause have.
-* A session of `login.py` is not at the seat, so the network applet's scan asks for a password in a dialog, which fails on Rach2 for want of `SO_PEERPIDFD`. Each login leaves three failed units of `polkit-agent-helper@`, which `systemctl reset-failed` clears.
+* A session of `login.py` is not at the seat, so the network applet's scan asks for a password in a dialog. On a kernel without `SO_PEERPIDFD` the dialog failed and closed, and each login left three failed units of `polkit-agent-helper@`, which `systemctl reset-failed` clears. On one with it the dialog stays, and a window under it counts as drawn only when the dialog is there: 5.8 s in place of some 2.9 in a start of Chromium. `login.py` therefore holds the applet back; the logins recorded on this page had it.
