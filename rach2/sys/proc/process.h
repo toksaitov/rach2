@@ -2042,9 +2042,9 @@ int proc_child_signal(process_t *child, const process_t *parent);
  * is neither blocked nor ignored: one that is caught, or whose default
  * action terminates or stops the process; or a stop its tracer asked for
  * with PTRACE_INTERRUPT. Blocking system call loops call it so that the
- * signal or stop is acted on. Called on the thread's stack, with or without
- * the big lock, which it takes itself for a POSIX timer's signal that it
- * drops. Defined in syscall_proc.c.
+ * signal or stop is acted on. Called on the thread's stack with the big lock
+ * held; a wait without it looks at `sig_woken`, and takes the lock to judge
+ * a flag that is set. Defined in syscall_proc.c.
  */
 int signal_pending(void);
 
