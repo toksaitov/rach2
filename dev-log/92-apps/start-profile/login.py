@@ -2,8 +2,9 @@
 """login.py: what the reading ahead does to a login, to a program started while
 it reads, and to one that runs when memory is short.
 
-Usage: login.py [-r ROUNDS] click|beside PROGRAM
+Usage: login.py [-r ROUNDS] [-w] click|beside PROGRAM
        login.py memory PROGRAM
+       login.py trace PROGRAM READER...
 
 PROGRAM is firefox, chromium or steam. The system must have the service rach2-read-ahead. A login is a session of the
 account startbench through PAM, with the account's own manager, the desktop of
@@ -18,15 +19,23 @@ first picture of which nine tenths are those of the last before the start, and
 the reader's lines up to the program's end, on the clock of the start's own.
 `beside` does the same with the start one second after the reader began, which
 is some seconds after the desktop is there, and without the reading as long
-after the login as the last time with it.
+after the login as the last time with it. The rounds begin with the reading,
+or without it by -w, and each next one has the two ways the other way round.
 `memory` has the program run and starts the service with 3 GiB of memory free,
 with 1 GiB, and with all of it free but for a process that takes it down to
 1 GiB one second later. It prints what the disk read, and before and after it
 its resident and swapped memory and the kernel's counts of pages taken
 back, read again and swapped.
 
+`trace` holds the service back and runs each READER, a build of
+nix/read-ahead/read-ahead.c, by hand as the service does, on its lists, with
+RACH2_READ_AHEAD_TRACE=1: once alone and once with the program started one
+second after it. Nothing looks at a reader before its end. Its lines go to
+/dev/shm and from there to out/READER-alone.trace and READER-beside.trace.
+
 The records of the starts are out/PROGRAM-login-read1.json and so on. Runs as
-root on Rach2, and ends every session of the account when it ends.
+root on Rach2, and ends every session of the account when it ends or is
+stopped by SIGTERM.
 """
 
 import argparse
@@ -34,6 +43,8 @@ import glob
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -168,12 +179,12 @@ def lines(since):
             print("  %.2f %s" % (at, line.split("]: ", 1)[-1]))
 
 
-def click(program, rounds, beside):
+def click(program, rounds, beside, without):
     """Start the program one second after the desktop is there, or after the
     reader began."""
-    after = 10.0
+    after = 11.4  # as measured on the Lenovo
     for i in range(1, rounds + 1):
-        for read in (True, False) if i % 2 else (False, True):
+        for read in (False, True) if i % 2 == without else (True, False):
             began = login(read)
             if beside and read:
                 while not reading() and time.monotonic() < began + 60:
@@ -255,19 +266,52 @@ def memory(program):
         sys.stdout.flush()
 
 
+def trace(program, readers):
+    """Run each reader by hand, alone and beside the program's start."""
+    for reader in readers:
+        for beside in (False, True):
+            began = login(False)
+            tag = "%s-%s" % (os.path.basename(reader), "beside" if beside else "alone")
+            shutil.copy(reader, "/dev/shm/reader-6858")
+            with open("/dev/shm/reader-6858.log", "wb") as log:
+                p = subprocess.Popen(["setpriv", "--reuid=" + start.USER, "--regid=users", "--init-groups", "chrt", "-i", "0",
+                                      "ionice", "-c", "3", "/dev/shm/reader-6858"] + lists(), stdin=subprocess.DEVNULL, stdout=log,
+                                     stderr=log, env=dict(os.environ, RACH2_READ_AHEAD_TRACE="1", RACH2_READ_AHEAD_LOCK="1"))
+            try:
+                print("login: %s: the reader begins %.2f s after the login" % (tag, time.monotonic() - began))
+                if beside:
+                    time.sleep(1)
+                    print(sh(sys.executable, "-B", start.HERE + "/start.py", *STARTS[program], "%s-%s" % (program, tag), BIN + program).strip())
+                p.wait()
+            finally:
+                p.kill()
+                shutil.copy("/dev/shm/reader-6858.log", start.OUT + tag + ".trace")
+                for left in glob.glob("/dev/shm/reader-6858*"):
+                    os.remove(left)
+            for line in start.text(start.OUT + tag + ".trace").splitlines():
+                if "gave way" in line or "stopped" in line:
+                    print("  " + line)
+            sys.stdout.flush()
+
+
 def main():
     """Do what the arguments name, and leave no session behind."""
     ap = argparse.ArgumentParser()
     ap.add_argument("-r", type=int, default=3)
-    ap.add_argument("what", choices=("click", "beside", "memory"))
+    ap.add_argument("-w", action="store_true")
+    ap.add_argument("what", choices=("click", "beside", "memory", "trace"))
     ap.add_argument("program", choices=sorted(STARTS))
+    ap.add_argument("reader", nargs="*")
     a = ap.parse_args()
     lists()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        if a.what == "memory":
+        if a.what == "trace":
+            trace(a.program, a.reader)
+        elif a.what == "memory":
             memory(a.program)
         else:
-            click(a.program, a.r, a.what == "beside")
+            click(a.program, a.r, a.what == "beside", a.w)
     finally:
         logout()
 
