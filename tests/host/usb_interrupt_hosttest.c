@@ -49,11 +49,10 @@ static uint32_t irq_flags;
 /* The milliseconds passed on to the controllers and to the core. */
 static uint32_t advanced_ms;
 static uint32_t stepped_ms;
-/* The microseconds `timer_now_us` gives, the LEDs the keyboards are to show,
- * whether the scheduler runs, the holds of the big lock and of the passes'
- * mutex, and the wakes of the thread's queue. */
+/* The microseconds `timer_now_us` gives, whether the scheduler runs, the holds
+ * of the big lock and of the passes' mutex, and the wakes of the thread's
+ * queue. */
 static uint32_t now_us;
-static unsigned int leds;
 static int scheduler_on;
 static int big_lock_held;
 static int pass_held;
@@ -161,12 +160,6 @@ int64_t rtc_monotonic_ns(void)
 uint32_t timer_now_us(void)
 {
     return now_us;
-}
-
-/** Return the row's LEDs. */
-unsigned int input_leds(void)
-{
-    return leds;
 }
 
 /** Return whether the row's scheduler runs. */
@@ -575,9 +568,8 @@ static void reset(int count)
     usb_fallback = 0;
     usb_threaded = usb_quiet = usb_missed = 0;
     rest_reached = 0;
-    rest_activity = rest_leds = 0;
+    rest_activity = 0;
     scheduler_on = 0;
-    leds = 0;
     wakes = 0;
     for (n = 0; n < XHCI_MAX_CONTROLLERS; n++) {
         controllers[n].vector = -1;
@@ -696,25 +688,17 @@ static void check_thread(void)
     usb_poll();
     CHECK("nor looks again before a tenth of a second", controllers[0].looks == 1);
     CHECK("and the time until it does counts from the last look", idle_ticks() == 1);
-    leds = 2;
-    CHECK("other LEDs ask for a look at once", idle_ticks() == 1);
-    usb_poll();
-    CHECK("which wakes the thread", usb_work && wakes == 1);
-    CHECK("once", idle_ticks() == IDLE_LOOK_TICKS);
-    usb_serve_idle();
-    CHECK("whose pass shows them and is no rest", rest_leds == 2 && !usb_quiet);
-    now_us += USB_REST_US;
-    usb_serve_idle();
-    CHECK("the stack rests again a second later", usb_quiet);
 
     usb_kick();
-    CHECK("a request wakes the thread", usb_work && !work_interrupt && wakes == 2);
+    CHECK("a request, as for other LEDs, wakes the thread at once",
+          usb_work && !work_interrupt && wakes == 1);
+    CHECK("which needs no timer", idle_ticks() == IDLE_LOOK_TICKS);
     usb_poll();
     CHECK("and the timer leaves the stack to it", controllers[0].looks == 1);
     usb_serve_idle();
     CHECK("a pass takes up what was asked", !usb_work && usb_quiet);
     usb_msi_handler(NULL);
-    CHECK("an interrupt wakes the thread", usb_work && work_interrupt && wakes == 3);
+    CHECK("an interrupt wakes the thread", usb_work && work_interrupt && wakes == 2);
     controllers[0].events = 1;
     usb_serve_idle();
     CHECK("and its events are no fallback", usb_fallback_count() == 0 && usb_quiet);
@@ -723,7 +707,7 @@ static void check_thread(void)
     kernel_ticks += IDLE_LOOK_TICKS;
     CHECK("a look that is due is asked for at once", idle_ticks() == 1);
     usb_poll();
-    CHECK("a look that finds something wakes the thread", usb_work && wakes == 4);
+    CHECK("a look that finds something wakes the thread", usb_work && wakes == 3);
     controllers[1].events = 1;
     usb_serve_idle();
     CHECK("an event a look found counts as a fallback", usb_fallback_count() == 1);

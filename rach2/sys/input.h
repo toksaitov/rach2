@@ -24,10 +24,13 @@
  * and as the set-1 bytes of the event, the raw view `input_raw_bytes` gives,
  * to the console's raw mode (`kd_raw_code`).
  *
- * Every keyboard's driver and the repeat's timer run under the big lock with
- * interrupts off, so events reach their consumers one at a time and in
- * order; a lock keeps the state against the requests of a process on
- * another processor.
+ * A driver, on any processor, needs no lock of its own for its calls and not
+ * the big lock: one lock of this module's keeps the keyboards' state and is
+ * held until an event has gone to the event device and into the console's
+ * queue, so events reach their consumers one at a time and in order. The
+ * console's keyboard, whose work needs the big lock, takes the keys from that
+ * queue, at once when the lock is free and within some milliseconds otherwise
+ * (`input_console_serve`), and no reporter waits for it.
  */
 
 struct evdev;
@@ -99,12 +102,12 @@ void input_keyboard_detach(struct input_keyboard *kb);
  * a held key's code leaves the keymap, as Linux's input_set_keycode passes
  * that release to every handler. Returns 1 when the release went out, 0
  * when no attached keyboard has `dev` or it does not hold the key. Any
- * context; the evdev lock is not held.
+ * context; no lock of the event device is held.
  */
 int input_keyboard_release(struct evdev *dev, unsigned int keycode);
 
 /**
- * Take one key of `kb`, in interrupt context: `keycode` is
+ * Take one key of `kb`, in any context: `keycode` is
  * Linux's key code and `down` nonzero for a press, 0 for a release; `scan`
  * is the code the keyboard sent, which the event device reports as MSC_SCAN.
  * A `keycode` of 0, a key no table names, reaches the event device as its
@@ -132,7 +135,8 @@ void input_keyboard_key(struct input_keyboard *kb, unsigned int keycode, int dow
  * as Linux's keyboard driver reports it. Pause's E1 1D 45 is the extended
  * 0x45, KEY_PAUSE. The shifts a keyboard wraps a cursor key in, E0 2A and
  * E0 36, and the controller's own bytes, 0x00, 0xFA, 0xFE and 0xFF, are not
- * keys.
+ * keys. The caller may hold a spinlock over the keyboard's bytes, and calls
+ * `input_console_serve` once it has let that go.
  */
 void input_set1_event(struct input_keyboard *kb, uint8_t code);
 
@@ -189,9 +193,10 @@ void input_cancel_repeat(void);
  * Light the LEDs of every keyboard, `mask` LED_SCR, LED_NUM and LED_CAP of
  * kd.h, and of a keyboard connected later. Any context: it only records the
  * mask and tells each keyboard's driver that asked (`leds` of struct
- * input_keyboard), and the driver sends it from its own work, the PS/2
- * keyboard's from a timer and a USB keyboard's from the USB stack's step, so
- * a change reaches the keyboards within a few ticks.
+ * input_keyboard, or the event device's output hook), and the driver sends it
+ * from its own work, the PS/2 keyboard's from a timer and a USB keyboard's from
+ * the USB thread, which it wakes, so a change reaches the keyboards within a
+ * few ticks.
  * Each keyboard's event device reports the LEDs that changed as EV_LED
  * events.
  */
@@ -209,13 +214,27 @@ void input_set_leds(unsigned int mask);
 void input_written(uint16_t type, uint16_t code, int32_t value);
 
 /**
- * Give the console's keyboard and its raw view the key `keycode`, `value`
- * KD_KEY_*, of `device`, an event device that is no keyboard but whose keys
- * Linux's console takes, as a keyboard's key goes to them; `evdev_report`
- * calls it once the key passed the input core's filters with no grab held.
- * Any context.
+ * Leave the console's keyboard and its raw view the key `keycode`, `value`
+ * KD_KEY_*, of any device whose keys Linux's console takes, in the order of the
+ * calls, and put off the blanking. The caller may hold a spinlock, with
+ * interrupts off, and calls `input_console_serve` once it has let that go; the
+ * event devices do so for a key that passed the input core's filters with no
+ * grab held. Any context.
  */
-void input_console_key(const void *device, unsigned int keycode, int value);
+void input_console_key(unsigned int keycode, int value);
+
+/**
+ * Have the console take the keys left for it: at once when the big lock is free
+ * or this processor's, and otherwise from a timer that tries for the lock each
+ * millisecond, so that the caller does not wait. Any context, with no spinlock
+ * held.
+ */
+void input_console_serve(void);
+
+/** Have the console take the keys left for it before this returns, for a change
+ * of what it does with a key. Any context, with no spinlock held; it waits for
+ * the big lock when the caller does not hold it. */
+void input_console_flush(void);
 
 /** The LEDs every keyboard is to show, as `input_set_leds` last set them:
  * 0, all dark, until it is called. Any context. */

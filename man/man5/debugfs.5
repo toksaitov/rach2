@@ -1012,7 +1012,8 @@ the longest a pass took to step the devices after its drain, with
 interrupts on and without the big lock;
 .Ql hold_max_us ,
 the longest a pass held the big lock, which it takes for each call into
-the input layer or a class driver such as the camera's;
+a class driver such as the camera's and to add an input device or take one
+away;
 .Ql wait_max_us ,
 the longest a pass waited for the big lock before such a call; and
 .Ql delay_max_us ,

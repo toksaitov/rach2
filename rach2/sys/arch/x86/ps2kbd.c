@@ -19,8 +19,10 @@
 #include "../../klog.h"
 #include "../../lib/kirq.h"
 #include "../../lib/kstring.h"
+#include "../../lib/spinlock.h"
 #include "../../mm/paging.h"
 #include "../../proc/smp.h"
+#include "../../rtc.h"
 #include "../../timer.h"
 
 /* The keyboard's command that sets its LEDs, followed by a byte of them:
@@ -86,6 +88,25 @@ static uint16_t keymap[INPUT_SET1_KEYMAP];
 #define PROBE_ENABLE   5
 
 /*
+ * Over what follows, `kbd`, `leds` and the kept bytes, as Linux's serio->lock:
+ * the interrupt runs without the big lock and holds this one for a byte, so
+ * that a key waits for no processor that holds the big lock. A reconnect and a
+ * probe bind and unbind the event device, which needs the big lock, and that is
+ * never waited for here. So `kbd.apart` is set while serio0's driver is not at
+ * work as usual: the interrupt then only keeps its bytes, and the holder of the
+ * big lock takes them in order (`kbd_apart`), the interrupt itself when that
+ * lock is free, and otherwise `kbd_timer`. Meanwhile that holder alone changes
+ * the state, without this lock.
+ */
+static struct spinlock kbd_lock = SPINLOCK_INIT_NAMED("kbd_lock");
+
+/* The bytes kept, the oldest first. A probe's answers and a pressed key fill a
+ * few; one that finds no room is dropped, as every key is meanwhile. */
+#define KEPT_BYTES 16
+static uint8_t kept[KEPT_BYTES];
+static int n_kept;
+
+/*
  * serio0's driver and its probe, which the timer and the interrupt change as
  * they change `leds`. While a job runs, every byte from the keyboard goes
  * to it, and no key reaches the input layer, as Linux's atkbd drops the
@@ -98,6 +119,7 @@ static uint16_t keymap[INPUT_SET1_KEYMAP];
 static struct {
     int off;        /* the i8042's setup failed: the port is given up */
     int unbound;    /* atkbd left serio0 after a failed reconnect */
+    int apart;      /* the holder of the big lock alone moves the driver on */
     int translated; /* the controller translates set 2 into set 1 */
     int portable;   /* the firmware calls the machine portable */
     int due;        /* a BAT came: reconnect once the LED command ends */
@@ -115,9 +137,8 @@ static struct {
 } kbd;
 
 /*
- * The LED command's state. The timer (`kbd_timer`) and the interrupt
- * (`input_ps2_reply`) both change it, each under the big lock with interrupts
- * off.
+ * The LED command's state, which the timer (`kbd_timer`) and the interrupt
+ * (`input_ps2_reply`) both change, each as `kbd_lock` says.
  */
 static struct {
     int ready;          /* `kbd_init` has run */
@@ -484,7 +505,7 @@ static int kbd_bat(uint8_t code)
  * may have changed it: at the next tick for a byte the controller refused, 100
  * ms after a byte written, 500 ms after GETID's ACK, and 50 ms after the last
  * LED command for the next. With nothing to wait for it starts nothing, and a
- * timer left from before finds nothing due. Under the big lock.
+ * timer left from before finds nothing due. The caller holds `kbd_lock`.
  */
 static void kbd_next(void)
 {
@@ -571,11 +592,100 @@ static void kbd_step(void)
     leds_write(now);
 }
 
-/** The function of `kbd_timer`. */
+/**
+ * Take a byte of the keyboard's at work: the answer to an LED command goes to
+ * that command (`input_ps2_reply`); a BAT leaves a reconnect due, as Linux's
+ * atkbd asks serio_reconnect; and any other byte goes to the set-1 decoder,
+ * whose keys reach the keyboard's event device at once and wait for the console
+ * (`input_console_serve`).
+ */
+static void byte_at_work(uint8_t code)
+{
+    if (input_ps2_reply(code)) {
+        return;
+    }
+    if (kbd_bat(code)) {
+        klog(KLOG_INFO, "kbd", "the keyboard reset itself: reconnecting");
+        kbd.due = 1;
+        kbd.apart = 1;
+        return;
+    }
+    input_set1_event(&ps2_keyboard, code);
+}
+
+/**
+ * Take a byte while `kbd.apart` is set: every byte goes to the probe while one
+ * runs (`probe_reply`); with no driver bound a byte is dropped, and in auto
+ * mode starts a connect, as Linux's serio_interrupt rescans a port without a
+ * driver; while a reconnect is due, every byte but the answer the LED command
+ * waits for is dropped; and one kept from before the driver was at work again
+ * is taken as usual.
+ */
+static void byte_apart(uint8_t code, uint32_t now)
+{
+    if (kbd.job != JOB_NONE) {
+        probe_reply(code, now);
+    } else if (kbd.unbound) {
+        if (!evdev_sysfs_serio_manual(0)) {
+            probe_start(JOB_CONNECT, now);
+        }
+    } else if (kbd.due) {
+        (void)input_ps2_reply(code);
+    } else {
+        byte_at_work(code);
+    }
+    reconnect_if_due(now);
+}
+
+/**
+ * Move the driver on while `kbd.apart` is set: take the bytes kept, start the
+ * reconnect that is due and, with `step` set, make the timer's step. Once the
+ * driver is at work again and no byte is left, the interrupt takes its bytes
+ * itself. The caller holds the big lock with interrupts off, and not
+ * `kbd_lock`.
+ */
+static void kbd_apart(int step)
+{
+    uint32_t now = (uint32_t)kernel_ticks;
+    uint8_t code;
+    int i;
+
+    reconnect_if_due(now);
+    spin_lock(&kbd_lock);
+    while (n_kept > 0 || step) {
+        if (n_kept > 0) {
+            code = kept[0];
+            n_kept--;
+            for (i = 0; i < n_kept; i++) {
+                kept[i] = kept[i + 1];
+            }
+            spin_unlock(&kbd_lock);
+            byte_apart(code, now);
+        } else {
+            step = 0;
+            spin_unlock(&kbd_lock);
+            kbd_step();
+        }
+        spin_lock(&kbd_lock);
+    }
+    kbd.apart = kbd.job != JOB_NONE || kbd.unbound || kbd.due;
+    kbd_next();
+    spin_unlock(&kbd_lock);
+}
+
+/** The function of `kbd_timer`, under the big lock with interrupts off. */
 static void kbd_run(void)
 {
-    kbd_step();
-    kbd_next();
+    spin_lock(&kbd_lock);
+    if (!kbd.apart) {
+        kbd_step(); /* the LED command alone */
+        kbd_next();
+        spin_unlock(&kbd_lock);
+        return;
+    }
+    spin_unlock(&kbd_lock);
+    kbd_apart(1);
+    input_console_serve();
 }
 
 /**
@@ -586,57 +696,46 @@ static void kbd_run(void)
  * platform.c), finds the output buffer empty and reads nothing: the data
  * port would give the last byte again. A byte the status marks as the
  * mouse's is left unread for the mouse's IRQ 12 handler: read here, it would
- * be taken for a key and lost from the mouse's packet. While a reconnect or
- * a connect runs, every byte goes to its probe (`probe_reply`). With no
- * driver bound, a byte is dropped, and in auto mode starts a connect, as
- * Linux's serio_interrupt rescans a port without a driver. The answer to an
- * LED command goes to that command (`input_ps2_reply`); a BAT starts the
- * reconnect, as Linux's atkbd asks serio_reconnect, once the LED command
- * under way has ended, and the bytes in between but that command's answers
- * are dropped; any other byte goes to the set-1 decoder, whose keys reach
- * the keyboard's event device and the console.
+ * be taken for a key and lost from the mouse's packet. The byte then goes to
+ * `byte_at_work`, or while `kbd.apart` is set to `byte_apart`, here or, while
+ * another processor holds the big lock, in `kbd_timer`.
  *
- * Runs in interrupt context with an arbitrary process's page directory
- * loaded, so it translates through the kernel's own directory around the
- * work, which may touch kernel data the interrupted one does not map.
+ * Runs in interrupt context, without the big lock (ISR_UNLOCKED), with an
+ * arbitrary process's page directory loaded, so it translates through the
+ * kernel's own directory around the work, which may touch kernel data the
+ * interrupted one does not map.
  */
 static void kbd_irq(isr_params_t *params)
 {
-    uint8_t scancode;
     uintptr_t saved;
-    uint8_t status;
-    uint32_t now;
+    uint8_t status, code;
+    int apart;
 
     (void)params;
-    if (kbd.off) {
-        return;
-    }
-    status = inb(PS2_STATUS_PORT);
-    if (!(status & PS2_STATUS_OUTPUT_FULL) || (status & PS2_STATUS_MOUSE_DATA)) {
-        return;
-    }
-    scancode = inb(PS2_DATA_PORT);
     saved = paging_enter_kernel();
-    now = (uint32_t)kernel_ticks;
-    if (kbd.job != JOB_NONE) {
-        probe_reply(scancode, now);
-    } else if (kbd.unbound) {
-        if (!evdev_sysfs_serio_manual(0)) {
-            probe_start(JOB_CONNECT, now);
-        }
-    } else if (kbd.due) {
-        (void)input_ps2_reply(scancode);
-        reconnect_if_due(now);
-    } else if (input_ps2_reply(scancode)) {
-        /* the LED command's answer */
-    } else if (kbd_bat(scancode)) {
-        klog(KLOG_INFO, "kbd", "the keyboard reset itself: reconnecting");
-        kbd.due = 1;
-        reconnect_if_due(now);
-    } else {
-        input_set1_event(&ps2_keyboard, scancode);
+    spin_lock(&kbd_lock);
+    status = kbd.off ? 0 : inb(PS2_STATUS_PORT);
+    if (!(status & PS2_STATUS_OUTPUT_FULL) || (status & PS2_STATUS_MOUSE_DATA)) {
+        spin_unlock(&kbd_lock);
+        paging_leave_kernel(saved);
+        return;
     }
-    kbd_next();
+    code = inb(PS2_DATA_PORT);
+    if (!kbd.apart) {
+        byte_at_work(code);
+        kbd_next();
+    } else if (n_kept < KEPT_BYTES) {
+        kept[n_kept++] = code;
+    }
+    apart = kbd.apart;
+    spin_unlock(&kbd_lock);
+    if (apart && bkl_try_enter()) {
+        kbd_apart(0);
+        bkl_exit();
+    } else if (apart) {
+        bkl_timer_at(&kbd_timer, rtc_monotonic_ns());
+    }
+    input_console_serve();
     paging_leave_kernel(saved);
 }
 
@@ -655,30 +754,41 @@ void kbd_init(void)
     if (kbd_bind() < 0) {
         klog(KLOG_WARN, "kbd", "no event device is free: unbound");
     }
-    set_isr_handler(33, &kbd_irq, "kbd");
-    pic_unmask_irq(1);
+    flags = spin_lock_irqsave(&kbd_lock);
+    kbd.apart = kbd.unbound;
     leds.shown = -1;
     leds.ready = 1;
     kbd_next();
+    spin_unlock_irqrestore(&kbd_lock, flags);
+    set_isr_handler(33, &kbd_irq, "kbd");
+    isr_register_flags(33, &kbd_irq, ISR_UNLOCKED);
+    pic_unmask_irq(1);
 }
 
+/** Once `kbd.off` is set under the lock no interrupt takes a byte, and one that
+ * was taking it has ended; the big lock, which the caller holds, keeps the
+ * timer out. */
 void kbd_stop(void)
 {
-    uint32_t flags = kirq_save();
+    uint32_t flags = spin_lock_irqsave(&kbd_lock);
+    int said = kbd.off, bound = leds.ready && !kbd.unbound;
 
+    kbd.off = 1;
+    kbd.apart = 1;
+    n_kept = 0;
+    leds.ready = 0;
+    spin_unlock(&kbd_lock);
     pic_mask_irq(1);
     pic_mask_irq(12);
-    if (!kbd.off) {
+    if (!said) {
         klog(KLOG_WARN, "kbd", "stopped: the i8042's setup failed: unbound");
     }
-    if (leds.ready && !kbd.unbound) {
+    if (bound) {
         input_keyboard_detach(&ps2_keyboard);
     }
     evdev_sysfs_serio_unbound(0, 1);
-    kbd.off = 1;
     kbd.unbound = 1;
     kbd.job = JOB_NONE;
     kbd.due = 0;
-    leds.ready = 0;
     kirq_restore(flags);
 }

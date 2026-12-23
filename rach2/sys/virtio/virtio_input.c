@@ -194,7 +194,7 @@ static void vi_status_done(struct virtqueue *vq, void *token, uint32_t len)
 /**
  * Give the device the change of one of its LEDs on the status queue, as
  * Linux's virtinput_status does; the evdev output hook, called with the
- * evdev lock held and interrupts off. An event that finds every status
+ * event device's lock held and interrupts off. An event that finds every status
  * record under way, or the queue full, is dropped, as Linux's fails.
  */
 static void vi_output(void *ctx, uint16_t type, uint16_t code, int32_t value)

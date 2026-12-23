@@ -112,8 +112,7 @@ struct kbd_repeat {
 /**
  * Take one key event for the console: `keycode` is Linux's KEY_* code and
  * `value` KD_KEY_RELEASE, KD_KEY_PRESS or KD_KEY_REPEAT, a repeat made by the
- * input layer's software repeat. `device` names the keyboard the key is on,
- * the same pointer for as long as the keyboard is connected. The console
+ * input layer's software repeat. The console
  * counts the keyboards that hold each key, in every mode, and translates a
  * release only from the last of them, so that a Shift released on one
  * keyboard leaves Shift held on another; on leaving K_RAW, K_MEDIUMRAW or
@@ -141,17 +140,26 @@ struct kbd_repeat {
  * In every mode a press of Esc also has the next tick end a quiet boot
  * (`klog_quiet_ask`).
  *
- * Called in interrupt context or from the tick, with interrupts off; it does
- * not sleep.
+ * Called under the big lock, in any context, by whoever takes the console's
+ * keys (`input_console_serve`), one key at a time; it does not sleep.
  */
-void kd_key_event(const void *device, unsigned int keycode, int value);
+void kd_key_event(unsigned int keycode, int value);
+
+/**
+ * Take the key event `keycode`, `value` in K_OFF, where it does nothing but
+ * change the count of the keyboards that hold the key: 1 when the mode is
+ * K_OFF, and 0, with nothing done, in any other, where the event is
+ * `kd_key_event`'s. Any context, without the big lock; no key given before may
+ * still wait for `kd_key_event`.
+ */
+int kd_key_off(unsigned int keycode, int value);
 
 /**
  * Give the console one byte of the keyboards' raw view, the set-1 bytes
  * `input_raw_bytes` gives for every press, repeat and release of any
  * keyboard, prefixes among them. In K_RAW the byte goes to the console's
  * input, as Linux's raw mode sends a PS/2 keyboard's bytes; in every other
- * mode it is not used. Interrupt context or the tick, interrupts off.
+ * mode it is not used. Called as `kd_key_event` is.
  */
 void kd_raw_code(uint8_t code);
 
