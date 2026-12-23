@@ -10494,13 +10494,13 @@ static void truncate_retry_row(void)
           "and e2fsck finds the volume whole");
 }
 
-/* The read of /dst's second block from which `abandon_turn` fails every
-   read, 0 for none, and the reads of it counted. */
+/* The read of /dst's block from which `abandon_turn` fails every read, 0 for
+   none, and the reads of it counted. */
 static int64_t abandon_block = -1;
 static uint64_t abandon_table; /* new inode's table block in the control run */
 static int abandon_from, abandon_reads;
 
-/** Count reads of /dst's second block before reclaim takes its turn. On the
+/** Count reads of /dst's block before reclaim takes its turn. On the
  * chosen read, evict the new inode's slot and fail this and later reads, so
  * the last put must read the slot to zero it. */
 static void abandon_turn(void)
@@ -10519,9 +10519,9 @@ static void abandon_turn(void)
 }
 
 /**
- * Create /dst/new on a fresh volume whose /dst has two full blocks, under
+ * Create /dst/new on a fresh volume whose /dst has one full block, under
  * reclaim at every read, with every read failed from the `from`th read of
- * /dst's second block on (none for 0); the reads of it in `*reads`, and the
+ * that block on (none for 0); the reads of it in `*reads`, and the
  * create's result returned, or 1 when the volume would not come to it. The
  * volume is left mounted, with the new node given back.
  */
@@ -10531,11 +10531,11 @@ static int abandon_run(int from, int *reads)
     int rc;
 
     *reads = 0;
-    if (growth_mount(2) != 0) {
+    if (growth_mount(1) != 0) {
         return 1;
     }
     fflush(image);
-    abandon_block = debugfs_number(wimg, "bmap /dst 1", "");
+    abandon_block = debugfs_number(wimg, "bmap /dst 0", "");
     dst = walk("/dst", &rc);
     if (!dst || abandon_block <= 0 || OPS->sync(&mnt) != 0 || bcache_invalidate(&dev) != 0) {
         if (dst) {
@@ -10579,22 +10579,23 @@ static const char *const abandon_findings[] = {
 /**
  * A new inode that a create could not name is freed at its last put, whose
  * failure is reported. /dst/new is created once whole under reclaim at every
- * read, counting the reads of /dst's second block, and then on a fresh
- * volume with every read failed from the last of them on, which is the
- * search for room after the inode is made: the create must fail, the free
- * of the inode must fail and say so (`node_free`), and the mount must stay
- * writable; after the unmount the error bit must be on the disk and e2fsck
- * must find only the inode without a name.
+ * read, counting the reads of /dst's block, and then on a fresh volume with
+ * every read failed from the last of them on, which is the search for room
+ * after the inode is made. /dst has one block, since a larger directory has
+ * summaries, by which the search passes a full block without reading it. The
+ * create must fail, the free of the inode must fail and say so (`node_free`),
+ * and the mount must stay writable; after the unmount the error bit must be on
+ * the disk and e2fsck must find only the inode without a name.
  */
 static void abandon_row(void)
 {
     int rc, n, got;
 
     rc = abandon_run(0, &n);
-    check(rc == 0 && n > 0, "a create in a directory of two full blocks runs whole under "
+    check(rc == 0 && n > 0, "a create in a directory of one full block runs whole under "
                             "reclaim at every read");
     if (rc != 0 || n == 0) {
-        printf("  rc %d, reads of the directory's second block %d\n", rc, n);
+        printf("  rc %d, reads of the directory's block %d\n", rc, n);
         unmount_image();
         return;
     }
