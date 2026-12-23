@@ -282,6 +282,10 @@ void krandom_bytes(void *buf, uint32_t n)
     }
 }
 
+/** Nothing: no message here goes over a loopback. */
+void ip_loop_drain(void)
+{}
+
 /** The tick count is the model's clock. */
 uint64_t tick_count(void)
 {

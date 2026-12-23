@@ -416,6 +416,10 @@ void route6_ra_metric(struct netdev *nd, uint32_t metric)
 void route6_pass(void)
 {}
 
+/** Nothing: no message here goes over a loopback. */
+void ip_loop_drain(void)
+{}
+
 uint64_t tick_count(void)
 {
     return kernel_ticks;

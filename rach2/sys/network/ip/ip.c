@@ -495,6 +495,7 @@ static void ip_hold_step(void)
         bkl_timer_by(&ip_hold_timer, now + IP_HOLD_STEP);
         arp_request(out, hop);
     }
+    ip_loop_drain();
 }
 
 void ip_hold_forget(struct netdev *nd)

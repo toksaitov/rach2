@@ -2032,6 +2032,7 @@ static void nd6_pass(void)
     }
     route6_pass();
     mld6_pass();
+    ip_loop_drain();
 }
 
 /* ---- For the tools ---- */
