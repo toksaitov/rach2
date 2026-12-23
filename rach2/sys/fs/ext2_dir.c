@@ -1919,6 +1919,20 @@ void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino)
     newdirs_reap(e);
 }
 
+/** Step `*ino`, a directory whose name the medium may lack, to the directory
+ * that names it, with the cache block of the name in `*blk`: 1, or 0 when it
+ * has no record, or none of its name yet, and so no step is left. */
+static int newdir_up(struct ext2_mount *em, uint32_t *ino, uint32_t *blk)
+{
+    uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
+    const struct ext2_newdir *e = *newdir_link(em, *ino);
+
+    *blk = e ? e->blk : 0;
+    *ino = e ? e->dir : 0;
+    spin_unlock_irqrestore(&em->newdir_lock, flags);
+    return *ino != 0;
+}
+
 /**
  * Order after the names of the directories on the path of directory `d`, `d`
  * itself first, the operation's later changes: for the rename of a file, the
@@ -1930,25 +1944,53 @@ void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino)
  */
 static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
 {
-    uint32_t ino = d->ino;
+    uint32_t ino = d->ino, blk;
     int depth, rc = 0;
 
     if (ext2_em_strict(em)) {
         return 0;
     }
-    for (depth = 0; rc == 0 && depth < PATH_DEPTH; depth++) {
-        uint32_t flags = spin_lock_irqsave(&em->newdir_lock);
-        const struct ext2_newdir *e = *newdir_link(em, ino);
-        uint32_t blk = e ? e->blk : 0;
-
-        ino = e ? e->dir : 0;
-        spin_unlock_irqrestore(&em->newdir_lock, flags);
-        if (ino == 0) {
-            break;
-        }
+    for (depth = 0; rc == 0 && depth < PATH_DEPTH && newdir_up(em, &ino, &blk); depth++) {
         bcache_entry_waited(em->dev, blk);
         rc = order_after(em, blk);
     }
+    return rc;
+}
+
+/**
+ * Write the names of the directories on the path of file `n` that the medium
+ * may lack, for the file's `fsync`, which has written the file's own name and
+ * flushes the disk after: a file synced in a directory just made is then found
+ * by its path after a stop, as with Linux's ext4 driver on a volume without a
+ * journal, whose `ext4_sync_parent` writes each parent made since
+ * (fs/ext4/fsync.c:46 in Linux 6.18.67). Each name goes after the inode it
+ * waits for (`bcache_sync_block`), and with it the directory's block and bits.
+ *
+ * The path is the one by the directory that last named the file
+ * (`n->parent_hint`), one of several for a file with more names, as Linux takes
+ * any. No lock is held, so a rename may move the file or a directory meanwhile;
+ * the old name then leaves the device only after the new path is there
+ * (`path_commit`). When the directory is not known, and the medium lacks the
+ * name of any, `*whole` is set and the caller writes the whole device. 0, or
+ * -errno.
+ */
+int ext2_path_sync(struct ext2_mount *em, const struct ext2_node *n, int *whole)
+{
+    uint32_t ino = *(const volatile uint32_t *)&n->parent_hint, blk;
+    int depth, rc = 0;
+
+    if (n->unlinked) {
+        return 0;
+    }
+    if (ino == 0 || *(const volatile int *)&n->parent_unsure) {
+        newdirs_sweep(em, 0);
+        *whole |= em->newdir_count != 0;
+        return 0;
+    }
+    for (depth = 0; rc == 0 && depth < PATH_DEPTH && newdir_up(em, &ino, &blk); depth++) {
+        rc = bcache_sync_block(em->dev, blk);
+    }
+    *whole |= depth == PATH_DEPTH;
     return rc;
 }
 
@@ -2892,6 +2934,7 @@ static void child_drop_link(struct ext2_mount *em, struct ext2_node *c)
     if (c->nlink == 0) {
         (void)child_unlinked(em, c);
     } else {
+        c->parent_unsure = 1;
         ext2_stamp(c, T_CTIME);
         (void)ext2_inode_store(em, c);
     }
@@ -3422,6 +3465,7 @@ int ext2_link(struct vfs_mount *mnt, void *dir, const char *name, void *node)
     rc = link_add(em, d, name, n);
     if (rc == 0) {
         n->parent_hint = d->ino;
+        n->parent_unsure = 0;
     }
     ext2_node_unlock(n);
     return rc;
@@ -3864,6 +3908,7 @@ int ext2_rename(struct vfs_mount *mnt, void *olddir, const char *oldname, void *
             rc = rename_file(&names, n, victim, &nsc, nat);
             if (rc == 0) {
                 n->parent_hint = nd->ino;
+                n->parent_unsure = 0;
             }
         }
         if (second) {

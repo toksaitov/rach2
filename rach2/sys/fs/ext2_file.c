@@ -1381,10 +1381,11 @@ static void node_writes_wait(struct ext2_mount *em, struct ext2_node *n)
  * `em->table_lock`. A write of that block puts its inode on the device,
  * pointers and all, so what the inode depends on must go first. A node whose
  * last hold has gone is left out: its inode is going, and the cache looks at
- * its lists itself (`table_names`); a failed one has no inode. The lists are
- * read under `em->share_lock`.
+ * its lists itself (`table_names`); a failed one has no inode. `*left` is set
+ * when a node with such an inode left memory with its list
+ * (`ext2_list_left`). The lists are read under `em->share_lock`.
  */
-static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino)
+static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino, int *left)
 {
     uint64_t table = ext2_inode_offset(em, ino) >> BCACHE_BLOCK_SHIFT;
     uint32_t reach = BCACHE_BLOCK_BYTES / em->inode_size - 1;
@@ -1401,8 +1402,11 @@ static struct ext2_node *table_unsynced(struct ext2_mount *em, uint32_t ino)
         struct ext2_node *m = ext2_node_find(em, i);
         int listed;
 
-        if (!m || (m->state != N_LIVE && m->state != N_LOADING) ||
-            ext2_inode_offset(em, i) >> BCACHE_BLOCK_SHIFT != table) {
+        if (ext2_inode_offset(em, i) >> BCACHE_BLOCK_SHIFT != table) {
+            continue;
+        }
+        *left |= ext2_list_left(em, i);
+        if (!m || (m->state != N_LIVE && m->state != N_LOADING)) {
             continue;
         }
         spin_lock(&em->share_lock);
@@ -1461,9 +1465,10 @@ static int node_write_ready(struct ext2_mount *em, struct ext2_node *n, int *who
  * first: the block would publish a pointer to what failed.
  *
  * A neighbour's block is tagged only when it is a regular file's, so
- * another kind of file sets `*whole`. So do a list that overflowed, a list
- * lost with its node or still going to a write of the whole device, whose
- * blocks only such a write of our own finds and waits for (bcache.h), and a
+ * another kind of file sets `*whole`. So do a list that overflowed, one that
+ * a node left in memory or lost, or one still going to a write of the whole
+ * device, whose blocks only such a write of our own finds and waits for
+ * (bcache.h), and a
  * table block that keeps being dirtied past EXT2_TABLE_TRIES. Such a write
  * puts the table blocks last and takes no pointer from the batch's images
  * (`ext2_inode_write`), so it needs no round of its own. 0, or -errno.
@@ -1475,7 +1480,7 @@ static int table_write_ready(struct ext2_mount *em, struct ext2_node *n, uint64_
     for (tries = 0; tries < EXT2_TABLE_TRIES; tries++) {
         struct ext2_node *m;
         uint32_t flags;
-        int lost, writing;
+        int lost, writing, left = 0;
 
         if (em->mnt->write_error) {
             return em->mnt->write_error;
@@ -1493,7 +1498,13 @@ static int table_write_ready(struct ext2_mount *em, struct ext2_node *n, uint64_
         if (lost) {
             break;
         }
-        m = table_unsynced(em, n->ino);
+        m = table_unsynced(em, n->ino, &left);
+        if (left) {
+            if (m) {
+                ext2_put(em->mnt, m);
+            }
+            break;
+        }
         if (!m) {
             rc = bcache_sync_block_ready(em->dev, table);
             if (rc <= 0) {
@@ -1549,9 +1560,9 @@ static int node_table_write(struct ext2_mount *em, struct ext2_node *n, uint64_t
     return rc;
 }
 
-/** Whether an `fsync` of `n` must write the whole device: a list that
- * overflowed or whose write failed, or one lost with its node or to a write
- * of the whole device under way. Called under `em->share_lock`. */
+/** Whether an `fsync` of `n` must write the whole device: its list overflowed
+ * or its write failed, or a list, of any file, was lost with its node or is
+ * with a write of the whole device under way. Called under `em->share_lock`. */
 static int node_wants_device(const struct ext2_mount *em, const struct ext2_node *n)
 {
     return n->shared_over || n->unlisted || em->shared_lost || em->device_lost;
@@ -1573,7 +1584,12 @@ static int node_wants_device(const struct ext2_mount *em, const struct ext2_node
  * writes a name before its call returns; a list that overflowed writes the
  * whole device instead. The directory blocks whose waits on the table
  * block the write met go after it (`bcache_sync_waiting`), so that a
- * neighbour made there whose inode went with it has its name too.
+ * neighbour made there whose inode went with it has its name too, and last
+ * the names of the new directories on the file's path (`ext2_path_sync`).
+ *
+ * What other files left dirty stays so, closed ones too, whose nodes keep
+ * their lists in the name cache: the write-back writes it when it is old, as
+ * after Linux's `generic_buffers_fsync` (fs/buffer.c:646 in Linux 6.18.67).
  *
  * Another call's write of `n`'s list is waited for first, so that this one
  * returns with those blocks on the device (`node_write_ready`), and once more
@@ -1630,6 +1646,9 @@ static int node_write_out(struct vfs_mount *mnt, struct ext2_node *n, int data_o
     }
     if (rc == 0 && !whole && with_table) {
         rc = node_table_write(em, n, table, &whole);
+    }
+    if (rc == 0 && !whole) {
+        rc = ext2_path_sync(em, n, &whole);
     }
     device = rc == 0 && whole;
     if (device) {

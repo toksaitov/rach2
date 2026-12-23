@@ -309,34 +309,103 @@ static void node_memory_free(struct rcu_head *head)
     kfree(n);
 }
 
-/** Record in `em->shared_lost` that the list of shared blocks of node `n` is
- * lost, if it is a live, linked one with such a list: with the node, as it
- * leaves memory (`node_drop`), or at a last close that leaves it to the name
- * cache (`node_closed`), so that a name kept there does not put off what the
- * next `fsync` of another file puts on the device. From then on `n` counts as
- * an inode with no node while a list is lost (`n->closed`). */
-static void node_list_lost(struct ext2_mount *em, struct ext2_node *n)
+/** Whether node `n` has a list of shared blocks that a later `fsync` needs:
+ * a regular file's. The `fsync` of any other file writes the whole device, no
+ * block but a regular file's is tagged as its inode's (`table_names`), and
+ * the name of a new directory has a record of its own (`ext2_path_sync`). */
+static int node_list_needed(const struct ext2_node *n)
 {
-    uint32_t flags = spin_lock_irqsave(&em->share_lock);
+    return (n->mode & S_IFMT_) == S_IFREG_ && (n->nshared || n->shared_over || n->unlisted);
+}
 
-    n->closed = 1;
-    if (n->state == N_LIVE && !n->unlinked && (n->nshared || n->shared_over || n->unlisted)) {
-        em->shared_lost = 1;
+/** The link to the node of inode `ino` in `em->left`, or to NULL at the end of
+ * its chain when no list of the inode was left. The caller holds
+ * `em->table_lock`. */
+static struct ext2_node **left_link(struct ext2_mount *em, uint32_t ino)
+{
+    struct ext2_node **link = &em->left[ino & (EXT2_LEFT_HASH - 1u)];
+
+    while (*link && (*link)->ino != ino) {
+        link = &(*link)->hnext;
     }
-    spin_unlock_irqrestore(&em->share_lock, flags);
+    return link;
+}
+
+int ext2_list_left(struct ext2_mount *em, uint32_t ino)
+{
+    return *left_link(em, ino) != 0;
+}
+
+/** Give node `n`, just read and not yet live, the list of shared blocks that
+ * an earlier node of its inode left (`node_drop`), so that the file's `fsync`
+ * writes what was dirtied for it before, and the directory that named it. */
+static void node_list_back(struct ext2_mount *em, struct ext2_node *n)
+{
+    uint32_t flags = ext2_table_lock(em);
+    struct ext2_node **link = left_link(em, n->ino);
+    struct ext2_node *old = *link;
+
+    if (old) {
+        spin_lock(&em->share_lock);
+        k_memcpy(n->shared, old->shared, sizeof(n->shared));
+        n->nshared = old->nshared;
+        n->shared_over = old->shared_over;
+        n->unlisted = old->unlisted;
+        spin_unlock(&em->share_lock);
+        n->parent_hint = old->parent_hint;
+        n->parent_unsure = old->parent_unsure;
+        *link = old->hnext;
+        em->left_count--;
+    }
+    ext2_table_unlock(em, flags);
+    if (old) {
+        call_rcu(&old->rcu, node_memory_free);
+    }
+}
+
+/** Free the nodes of `em->left`: all of them with `all`, at the end of the
+ * mount, else those whose lists a write of the whole device emptied. */
+static void left_free(struct ext2_mount *em, int all)
+{
+    struct ext2_node *gone = 0, **link, *n;
+    uint32_t flags = ext2_table_lock(em);
+    int i;
+
+    for (i = 0; em->left_count && i < EXT2_LEFT_HASH; i++) {
+        link = &em->left[i];
+        while ((n = *link) != 0) {
+            if (!all && node_list_needed(n)) {
+                link = &n->hnext;
+                continue;
+            }
+            *link = n->hnext;
+            n->hnext = gone;
+            gone = n;
+            em->left_count--;
+        }
+    }
+    ext2_table_unlock(em, flags);
+    while ((n = gone) != 0) {
+        gone = n->hnext;
+        call_rcu(&n->rcu, node_memory_free);
+    }
 }
 
 /** Take node `n`, whose last hold has gone, off the mount's list and hash and
- * free it, waking a caller that waits for a node to go. A live node's list of
- * shared blocks is lost with it (`node_list_lost`), which is recorded in the
- * step that takes it from the hash. The node itself is freed a grace period
- * later, since a walk that found it in the name cache may still read its mode
- * and its owner, as Linux frees an inode by `call_rcu` (fs/inode.c:399); only
- * a holder of the node lock reads its summaries and its path, which go at
- * once. */
+ * free it, waking a caller that waits for a node to go. A linked file's node
+ * with a list of shared blocks (`node_list_needed`) goes to `em->left` in the
+ * same step, one dying after its store too, as Linux keeps an inode in memory
+ * while a buffer on its list is dirty (`inode_lru_isolate`, fs/inode.c); past
+ * EXT2_LEFT_MOST the list is lost, which `em->shared_lost` records. The node
+ * itself is freed a grace period later, since a walk that found it in the name
+ * cache may still read its mode and its owner, as Linux frees an inode by
+ * `call_rcu` (fs/inode.c:399); only a holder of the node lock reads its
+ * summaries and its path, which go at once. */
 static void node_drop(struct ext2_mount *em, struct ext2_node *n)
 {
     struct ext2_node **link;
+    void *hints = n->dir_hints, *path = n->path;
+    int keep = 0;
     uint32_t flags = ext2_table_lock(em);
 
     for (link = node_chain(em, n->ino); *link; link = &(*link)->hnext) {
@@ -345,7 +414,12 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
             break;
         }
     }
-    node_list_lost(em, n);
+    spin_lock(&em->share_lock);
+    if ((n->state == N_LIVE || n->state == N_DYING) && n->nlink != 0 && node_list_needed(n)) {
+        keep = em->left_count < EXT2_LEFT_MOST;
+        em->shared_lost |= !keep;
+    }
+    spin_unlock(&em->share_lock);
     if (n->prev) {
         n->prev->next = n->next;
     } else {
@@ -356,10 +430,20 @@ static void node_drop(struct ext2_mount *em, struct ext2_node *n)
     }
     em->node_count--;
     em->nodes_gone++;
+    if (keep) {
+        n->dir_hints = 0;
+        n->path = 0;
+        link = &em->left[n->ino & (EXT2_LEFT_HASH - 1u)];
+        n->hnext = *link;
+        *link = n;
+        em->left_count++;
+    }
     ext2_table_unlock(em, flags);
-    kfree(n->dir_hints);
-    kfree(n->path);
-    call_rcu(&n->rcu, node_memory_free);
+    kfree(hints);
+    kfree(path);
+    if (!keep) {
+        call_rcu(&n->rcu, node_memory_free);
+    }
     wq_wake_all(&em->node_wq);
 }
 
@@ -379,8 +463,12 @@ void ext2_node_unhold(struct ext2_mount *em, struct ext2_node *n)
  * `i_lock` and wakes. */
 void ext2_node_settle(struct ext2_mount *em, struct ext2_node *n, int rc)
 {
-    uint32_t flags = spin_lock_irqsave(&n->state_lock);
+    uint32_t flags;
 
+    if (rc == 0 && *(const volatile uint32_t *)&em->left_count != 0) {
+        node_list_back(em, n);
+    }
+    flags = spin_lock_irqsave(&n->state_lock);
     n->load_error = rc;
     n->state = rc == 0 ? N_LIVE : N_FAILED;
     spin_unlock_irqrestore(&n->state_lock, flags);
@@ -397,6 +485,7 @@ static void nodes_free(struct ext2_mount *em)
     while (em->nodes) {
         node_drop(em, em->nodes);
     }
+    left_free(em, 1);
     if (em->node_hash != em->node_first) {
         kfree(em->node_hash);
     }
@@ -1786,9 +1875,10 @@ static int sb_write(struct ext2_mount *em, int sync);
 
 /**
  * Store the live node `n`, whose last close `node_closed` found, if it still
- * has its mark, count its list of shared blocks lost, and give back the
- * closer's hold, which kept it until now. A store that fails is logged as
- * `node_free` logs one and leaves the mark for the next.
+ * has its mark, and give back the closer's hold, which kept it until now. A
+ * store that fails is logged as `node_free` logs one and leaves the mark for
+ * the next. The node keeps its list of shared blocks, for an `fsync` after
+ * the next open.
  *
  * The node is live, so another caller may have its lock and wait for
  * admission. The closer is a writer as that one is, admitted once it has the
@@ -1804,7 +1894,6 @@ static void node_closed_store(struct ext2_mount *em, struct ext2_node *n)
     if (n->unstored && !n->unlinked && ext2_writes(em)) {
         rc = ext2_inode_store(em, n);
     }
-    node_list_lost(em, n);
     em_leave(em);
     ext2_node_unlock(n);
     if (rc != 0) {
@@ -1905,10 +1994,9 @@ static enum node_end node_leave(struct ext2_mount *em, struct ext2_node *n)
  * Whether the put that finds the count of `n` at `seen` is its last close:
  * only entries of the name cache hold the live, linked node beside it, one of
  * them put there by the call that made or moved the name (`ext2_name_held`).
- * What the last put of a node with no entry does is then done now, so that a
- * name's stay in the cache does not put off what the device is given: a change
- * no store has put in the block cache is stored (`node_last`), and the node's
- * list of shared blocks counts as lost (`node_drop`). The caller has
+ * A change no store has put in the block cache is then stored, as the last put
+ * of a node with no entry stores it (`node_last`), so that a name's stay in the
+ * cache does not keep the change from the write-back. The caller has
  * `n->state_lock`.
  */
 static int node_closed(const struct ext2_node *n, unsigned int seen)
@@ -1971,7 +2059,6 @@ static int node_unref_from(struct ext2_mount *em, struct ext2_node *n, unsigned 
     } else if (seen > 1) {
         if (closed) {
             n->name_made = 0;
-            node_list_lost(em, n);
         }
         spin_unlock_irqrestore(&n->state_lock, flags);
         return 1;
@@ -2173,8 +2260,7 @@ int ext2_put_writes_nothing(const struct vfs_mount *mnt, const void *node)
     const struct ext2_mount *em = mnt->priv;
     const struct ext2_node *n = node;
 
-    return !em->reap && !n->unlinked && !n->unstored && !n->fenced && !n->nshared &&
-           !n->shared_over && !n->unlisted;
+    return !em->reap && !n->unlinked && !n->unstored && !n->fenced && !node_list_needed(n);
 }
 
 /* ---- block mapping ---- */
@@ -2379,11 +2465,20 @@ static int ext2_statfs(struct vfs_mount *mnt, struct vfs_statfs *st)
     return 0;
 }
 
+/** Take the list of shared blocks of node `n` for a write of the whole device,
+ * which `unlisted` shows until that write ends. Under `em->share_lock`. */
+static void node_unlist(struct ext2_node *n)
+{
+    n->unlisted |= n->nshared || n->shared_over;
+    n->nshared = n->shared_over = 0;
+}
+
 /**
- * Empty every node's list of shared blocks for a write of the whole device
- * that starts now, which puts all of them on the device: a list left behind
- * would make the next `fsync` beside its node write that file for nothing
- * (`table_unsynced`). The node keeps `unlisted` and a list lost with its
+ * Empty every node's list of shared blocks, and those that nodes left
+ * (`em->left`), for a write of the whole device that starts now, which puts
+ * all of them on the device: a list left behind would make the next `fsync`
+ * beside its node write that file for nothing (`table_unsynced`). The node
+ * keeps `unlisted` and a list lost with its
  * node `device_lost` until `ext2_device_write_end`, so that an `fsync`
  * meanwhile does not take their blocks for written. A pending batch keeps the
  * lists, since what they name may be in its images and not yet in the cache.
@@ -2393,13 +2488,18 @@ void ext2_device_write_begin(struct ext2_mount *em)
 {
     struct ext2_node *n;
     uint32_t flags = ext2_table_lock(em);
+    int i;
 
     spin_lock(&em->share_lock);
     em->device_writes++;
     if (!ext2_batch_pending(em)) {
         for (n = em->nodes; n; n = n->next) {
-            n->unlisted |= n->nshared || n->shared_over;
-            n->nshared = n->shared_over = 0;
+            node_unlist(n);
+        }
+        for (i = 0; em->left_count && i < EXT2_LEFT_HASH; i++) {
+            for (n = em->left[i]; n; n = n->hnext) {
+                node_unlist(n);
+            }
         }
         em->device_lost |= em->shared_lost;
         em->shared_lost = 0;
@@ -2418,17 +2518,27 @@ void ext2_device_write_end(struct ext2_mount *em)
 {
     struct ext2_node *n;
     uint32_t flags = ext2_table_lock(em);
+    int i, last;
 
     spin_lock(&em->share_lock);
-    if (--em->device_writes == 0) {
+    last = --em->device_writes == 0;
+    if (last) {
         for (n = em->nodes; n; n = n->next) {
             n->unlisted = 0;
             n->lost_list &= em->shared_lost;
+        }
+        for (i = 0; em->left_count && i < EXT2_LEFT_HASH; i++) {
+            for (n = em->left[i]; n; n = n->hnext) {
+                n->unlisted = 0;
+            }
         }
         em->device_lost = 0;
     }
     spin_unlock(&em->share_lock);
     ext2_table_unlock(em, flags);
+    if (last) {
+        left_free(em, 0);
+    }
 }
 
 /**
@@ -3173,10 +3283,10 @@ static int table_listed(const struct ext2_node *m)
 /**
  * Whether the table block `blk` may name a block tagged `owner`, a data or
  * pointer block of inode `owner` (`ext2_write_owned`): 0 when that inode is
- * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node has
- * allocated or freed since its blocks were last written, by the test
- * `table_unsynced` makes, or, while a list was lost, is not in memory, had its
- * last close (`closed`) or was loaded again since (`lost_list`). The cache
+ * not in it. BCACHE_NAMES_NEW when the device may lack the block: its node, or
+ * one that left memory (`em->left`), has allocated or freed since its blocks
+ * were last written, by the test `table_unsynced` makes, or, while a list was
+ * lost, is not in memory or was loaded again since (`lost_list`). The cache
  * writes such a block before the table block, as it does every shared block
  * dirtied before it. BCACHE_NAMES_OLD otherwise: a block a file overwrote in
  * place is named on the device already, and one an `fsync` took off the list
@@ -3202,8 +3312,8 @@ static int table_names(void *arg, uint64_t blk, uint64_t owner)
     flags = ext2_table_lock(em);
     m = ext2_node_find(em, (uint32_t)owner);
     spin_lock(&em->share_lock);
-    names = (m && table_listed(m)) ||
-            ((!m || m->lost_list || m->closed) && (em->shared_lost || em->device_lost));
+    names = (m && table_listed(m)) || ext2_list_left(em, (uint32_t)owner) ||
+            ((!m || m->lost_list) && (em->shared_lost || em->device_lost));
     spin_unlock(&em->share_lock);
     ext2_table_unlock(em, flags);
     return names ? BCACHE_NAMES_NEW : BCACHE_NAMES_OLD;

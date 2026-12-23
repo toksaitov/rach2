@@ -215,6 +215,12 @@ struct ext2_time {
 /* The shared blocks a node lists for its `fsync` (`ext2_node_share`). */
 #define EXT2_NODE_SHARED 8
 
+/* The files whose nodes left memory with such a list that a mount keeps the
+ * lists of (`left`), and the chains it finds them by, a power of two. A node
+ * takes some 900 bytes, so they are half a MiB at most. */
+#define EXT2_LEFT_MOST 512
+#define EXT2_LEFT_HASH 64
+
 /* The new names a directory keeps note of as not yet on the device
  * (`named_ino`): Nix makes a lock file, then the path beside it, and then
  * removes the lock. */
@@ -287,6 +293,11 @@ struct ext2_node {
      * file's name, which it checks, before it walks the volume. One word,
      * set and read without a lock. */
     uint32_t parent_hint;
+    /* Set when a name of the file is removed and others stay, among which
+     * `parent_hint` may then not be, until a link or a rename names it
+     * again: its `fsync` cannot tell the directories on its path
+     * (`ext2_path_sync`). Written under the node lock, read without. */
+    int parent_unsure;
     /* Entry changes, under the directory lock; not stored on disk. */
     uint64_t dir_version;
     /* A directory's last entries added, each the only name of a new inode,
@@ -364,10 +375,6 @@ struct ext2_node {
      * node's of this inode: its blocks count as listed while either is set,
      * until a write of the whole device ends with neither (`table_names`). */
     int lost_list;
-    /* Set at a last close that leaves the node to the name cache: its blocks
-     * count as listed while a list is lost, as those of an inode with no node
-     * do, whatever has the node since (`node_list_lost`, `table_names`). */
-    int closed;
     /* Set when a store changes a field of the inode other than its times,
      * and when the node is made, and cleared as an `fsync` writes the
      * table block: `fdatasync` writes that block only while it is set. */
@@ -626,8 +633,8 @@ struct ext2_mount {
     struct spinlock table_lock;
     /* Keeps what an `fsync` reads of the lists of shared blocks: each
      * node's `shared`, `nshared`, `shared_over`, `writing`,
-     * `table_writing`, `unlisted`, `lost_list`, `closed` and `dirty_meta`,
-     * and the mount's `shared_lost`, `device_lost` and `device_writes`, as
+     * `table_writing`, `unlisted`, `lost_list` and `dirty_meta`, and
+     * the mount's `shared_lost`, `device_lost` and `device_writes`, as
      * Linux keeps an inode's list of metadata buffers under the mapping's
      * `i_private_lock` (fs/buffer.c:475-486). Taken under the cache's walks
      * and its spinlock (`table_names`), so nothing under it calls the
@@ -650,8 +657,15 @@ struct ext2_mount {
     /* Nonzero while a remount checks the volume (`em_hold`): a final put
      * leaves its node on `reap`, which nobody reaps until `em_open`. */
     int holding;
-    /* A node with shared blocks listed was freed, or had its last close
-     * (`node_list_lost`), so the next `fsync` of any file writes the whole
+    /* The nodes of linked regular files that left memory with shared blocks
+     * listed, `left_count` of them, by inode number and linked by `hnext`,
+     * under `table_lock`: only their lists count, and `parent_hint`, which the
+     * next node made for the inode takes back (`node_list_back`). A write of
+     * the whole device ends them. */
+    struct ext2_node *left[EXT2_LEFT_HASH];
+    uint32_t left_count;
+    /* Such a node was freed with its list, since EXT2_LEFT_MOST were kept
+     * (`node_drop`), so the next `fsync` of any file writes the whole
      * device. */
     int shared_lost;
     int device_writes; /* writes of the whole device under way */
@@ -783,6 +797,9 @@ struct ext2_link {
 uint32_t ext2_table_lock(struct ext2_mount *em);
 void ext2_table_unlock(struct ext2_mount *em, uint32_t flags);
 struct ext2_node *ext2_node_find(struct ext2_mount *em, uint32_t ino);
+/** Whether a node of inode `ino` left memory with its list of shared blocks,
+ * which the mount keeps (`em->left`). The caller holds `em->table_lock`. */
+int ext2_list_left(struct ext2_mount *em, uint32_t ino);
 int ext2_node_there(struct ext2_mount *em, uint32_t ino);
 uint32_t ext2_node_ref(struct ext2_node *n, int delta);
 int ext2_node_hold_live(struct ext2_node *n);
@@ -859,6 +876,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+int ext2_path_sync(struct ext2_mount *em, const struct ext2_node *n, int *whole);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
 int ext2_em_write_out(struct vfs_mount *mnt);
