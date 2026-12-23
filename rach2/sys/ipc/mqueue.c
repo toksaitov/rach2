@@ -1159,7 +1159,7 @@ void mq_ns_gone(const struct ipcns *ns)
     }
     r = ns->mq->root;
     r->namespace_live = 0;
-    if (vfs_mount_put(ns->mq) == 0) {
+    if (vfs_mount_put(ns->mq)) {
         vfs_reap_detached();
     }
 }

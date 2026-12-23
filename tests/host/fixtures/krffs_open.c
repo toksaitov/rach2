@@ -658,6 +658,13 @@ const struct vfs_type vfs_mqueue_type = {.name = "mqueue"};
 const struct file_ops mq_ops = {0};
 const struct vfs_type vfs_debugfs_type;
 
+/** Every mount of the fixture is seen, so no put is its mount's last. */
+int vfs_mount_unseen(const struct vfs_mount *m)
+{
+    (void)m;
+    return 0;
+}
+
 /** No fixture mount is detached, so a closed description's put of its
  * mount reaps nothing. */
 static void mount_put_reap(struct vfs_mount *mnt)
@@ -1236,7 +1243,9 @@ static void ext2_handles(void)
     e2m_flags = 0;
     vfs_release(&e2m_mount, attached);
     vfs_release(&e2m_mount, other);
-    check(!e2m_handles[0].open && !e2m_handles[1].open && e2m_mount.opens == e2m_mount.releases,
+    check(!e2m_handles[0].open && !e2m_handles[1].open &&
+              lines_sum(&e2m_mount, offsetof(struct vfs_visits, opens)) ==
+                  lines_sum(&e2m_mount, offsetof(struct vfs_visits, releases)),
           "both ext2 opens are released");
 }
 
@@ -1644,7 +1653,7 @@ static void publication_open(int flags, int before)
     fd_free(reader.fds, opened_fd);
     fd_table_free(reader.fds);
     teardown();
-    check(mount.refs == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
+    check(vfs_mount_refs(&mount) == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
           "open releases every mount reference and lock");
 }
 

@@ -22,6 +22,7 @@
  * with a real device.
  */
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,13 +72,17 @@ struct vfs_ops {
 struct vfs_type {
     struct vfs_ops *ops;
 };
+/* The counts of opens, which no case makes. */
+struct vfs_visits {
+    uint32_t opens, releases;
+};
 struct vfs_mount {
     struct block_device *dev;
     struct vfs_type *type;
     struct vfs_mount *parent;
     void *root, *covered;
     const char *covered_path;
-    int state, inprogress, draining, claim, opens, releases;
+    int state, inprogress, draining, claim;
     uint32_t refs, drain_since;
     int on_parent; /* it counts on its parent */
     int locked;    /* the caller may not take it off */
@@ -397,11 +402,25 @@ static void vfs_umount_begin(struct vfs_mount *m)
     begins++;
 }
 
-/** Put one of a mount's references, which vfs.c counts atomically; the
- * fixture has one thread. Returns the count left. */
-static uint32_t vfs_mount_put(struct vfs_mount *m)
+/** Put one of a mount's references, which vfs.c counts for each processor;
+ * the fixture has one thread. Whether it was the last. */
+static int vfs_mount_put(struct vfs_mount *m)
 {
-    return (uint32_t)--m->refs;
+    return --m->refs == 0;
+}
+
+/** The references on `m`, a count of the model's record. */
+static uint32_t vfs_mount_refs(const struct vfs_mount *m)
+{
+    return m->refs;
+}
+
+/** The sum of the opens or the releases of `m`: no case opens a file. */
+static uint32_t lines_sum(const struct vfs_mount *m, size_t at)
+{
+    (void)m;
+    (void)at;
+    return 0;
 }
 
 /** Store `value` at `*p` and return what was there, as the kernel's full

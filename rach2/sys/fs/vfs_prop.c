@@ -905,7 +905,7 @@ void vfs_tree_moved(struct vfs_mount *m, const char *was)
  * searched for in the table. */
 uint32_t vfs_mount_users(const struct vfs_mount *m)
 {
-    uint32_t n = m->refs - m->picks;
+    uint32_t n = vfs_mount_refs(m) - m->picks;
     const struct vfs_mount *c;
     int i;
 

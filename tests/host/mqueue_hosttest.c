@@ -401,17 +401,23 @@ struct vfs_mount *vfs_kernel_mount(const struct vfs_type *type, void *root, uint
     private_mount.root = root;
     private_mount.type = type;
     private_mount.flags = flags;
-    private_mount.refs = 1;
+    vfs_mount_get(&private_mount);
     return &private_mount;
 }
 
 /** vfs.c's string for the root of a file system. */
 const char vfs_text_root[] = "/";
 
+/** The references on `m`, all on its own line, as on one processor. */
+static uint32_t mount_refs(const struct vfs_mount *m)
+{
+    return m->visits_shared.taken - m->visits_shared.given;
+}
+
 /** Take the mount hold of a visible mount. */
 void vfs_mount_get(struct vfs_mount *m)
 {
-    m->refs++;
+    m->visits_shared.taken++;
 }
 
 /** Take the mount hold of a descriptor. */
@@ -420,10 +426,11 @@ void vfs_desc_open(struct vfs_mount *m)
     vfs_mount_get(m);
 }
 
-/** Drop one mount hold. */
-uint32_t vfs_mount_put(struct vfs_mount *m)
+/** Drop one mount hold; whether it was the last. */
+int vfs_mount_put(struct vfs_mount *m)
 {
-    return --m->refs;
+    m->visits_shared.given++;
+    return mount_refs(m) == 0;
 }
 
 /** Release the namespace root after the last hold. */
@@ -929,7 +936,7 @@ static void namespace_rows(void)
         if (node)
             mqfs_put(m, node);
     }
-    CHECK(m->refs == 1 && !queues, "closing drops each inode and mount hold");
+    CHECK(mount_refs(m) == 1 && !queues, "closing drops each inode and mount hold");
     mq_ns_gone(&init_ipcns);
 }
 

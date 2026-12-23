@@ -15726,7 +15726,7 @@ long sys_open_by_handle_at(isr_params_t *params)
     }
     path_buf_put(path);
 out:
-    if (m && vfs_mount_put(m) == 0) {
+    if (m && vfs_mount_put(m)) {
         vfs_reap_detached();
     }
     return rc;
@@ -25369,7 +25369,7 @@ void fs_socket_unbind(struct vfs_ref *ref)
     struct vfs_mount *mnt = ref->mnt;
 
     vfs_ref_put(ref);
-    if (vfs_mount_put(mnt) == 0) {
+    if (vfs_mount_put(mnt)) {
         vfs_reap_detached();
     }
 }
