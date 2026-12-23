@@ -64,15 +64,15 @@ void k_strtoupper(char *str)
 }
 
 /*
- * The functions below work a machine word at a time where the architecture's
- * cpu.h defines ARCH_STRING_WORDS, which says that a word may be read at any
- * address, that its lowest byte is the first and that there are string
- * instructions for long copies and fills: `arch_copy_words`,
- * `arch_copy_words_down` and `arch_fill_words` (on an x86, `rep movs` and
- * `rep stos` with the direction flag cleared, since a user program may leave
- * it set at a system call). A byte loop does the tail. Elsewhere, and in the
- * host tests, the byte loop is the whole function, and the tests of the tail
- * run against it.
+ * `k_memcpy`, `k_memset` and `k_memmove` move a machine word at a time where
+ * the architecture has string instructions for it: its cpu.h defines
+ * ARCH_STRING_WORDS, and `arch_copy_words`, `arch_copy_words_down` and
+ * `arch_fill_words` use them
+ * (on an x86, `rep movs` and `rep stos` with the direction flag cleared,
+ * since a user program may leave it set at a system call, and a loop for a few
+ * words). A byte loop
+ * moves the tail. Elsewhere, and in the host tests, the byte loop is the
+ * whole function, and the tests of the tail run against it.
  */
 #if defined(ARCH_STRING_WORDS) && !defined(RACH2_HOSTTEST)
 #define KSTRING_WORDS 1

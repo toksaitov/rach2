@@ -28,7 +28,7 @@
 #include "walkseq.h"
 
 /* The ids of the groups that have a mount; 0 stands for no group. */
-static struct idset groups = {1u, NULL, 0, 1};
+static struct idset groups = {1u, NULL, 1};
 
 /* The values of a record's `mark`, 0 between changes. */
 #define MARK_GOES  1 /* an unmount takes it away */

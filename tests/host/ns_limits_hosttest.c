@@ -3,7 +3,7 @@
  * a thousand mount namespaces with a mount each, and id maps of 340 extents.
  *
  * host-deps: rach2/sys/lib/idset.c rach2/sys/lib/kstring.c
- * host-deps: rach2/sys/lib/kctypes.c
+ * host-deps: rach2/sys/lib/kctypes.c tests/host/compat/rcu_none.c
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/walkseq_host.c
  * host-deps: tests/host/compat/tasklist_none.c
