@@ -254,6 +254,8 @@ Written on `later/no-passes`, last 3b32fd84d, and not installed; [passes.md](pas
 
 1. Sockets and their life. 2. TCP. 3. UDP, raw and packet sockets. 4. Routes, neighbours, addresses and devices. 5. IPv6. 6. Netlink. 7. Filters, connection tracking, translation and the bridge. 8. The cards and the wireless stack.
 
+Unix sockets, which stand beside these, are done, 0a70dfc2f on `later/unix-sockets`, on master 12771561b and not installed; [unix-sockets.md](unix-sockets.md) has the figures. Their big lock was one list of all sockets under one lock: a datagram beside 1000 idle sockets takes 0.53 us in place of 6.6. The inode number, the walk of a path and the release of a bound socket's file still take the big lock and go with `later/sockets` and `later/one-walk`.
+
 ### 94-8 The tick, the threads and the interrupts (fault 3; 5 tasks; the first waits for 94-0, the network's for 94-7)
 
 1. USB: a mutex for each device, a step in the thread alone with interrupts on. Done, 8d116a65b on `later/usb-lock`, on master 12771561b and not installed; [usb.md](usb.md) has the figures. The step left the tick before the mutexes came, since an interrupt cannot take one. In six pulls of a stick in use, stretches of more than 1 ms with interrupts off went from 92 to 250 down to 0 to 3, and an idle machine makes no pass where it made ten a second. The camera's driver (94-9.11) still takes the big lock. It is joined with the timers on `later/sixth`, 440242425 ([input.md](input.md)).
