@@ -73,11 +73,14 @@ static int kill_pending(const process_t *t)
  * child queue tell it of the stop. `info` is the siginfo PTRACE_GETSIGINFO
  * reads; NULL, for a group stop of a thread not seized, leaves the stop without
  * one, and the request fails with -EINVAL, as Linux's do_jobctl_trap passes
- * ptrace_stop no siginfo. A thread whose tracer has gone does not stop: it is
- * no longer traced, and gets the stop's own signal back, as though the tracer
- * had resumed it with that and with `info`. A signal sent during the stop marks
- * no stopped thread (`sig_wants`), so the thread looks for one at the stop's
- * end (`signal_recalc`), as Linux 6.18.67's ptrace_stop does
+ * ptrace_stop no siginfo. A thread its tracer has let go before the stop is
+ * made does not stop, and gets the low byte of the stop's own code back with
+ * `info`, as from Linux's ptrace_stop: the signal of a signal's stop, and at a
+ * system call's with PTRACE_O_TRACESYSGOOD a number that no signal has. A
+ * thread whose tracer is ending stops, and the tracer's end resumes it
+ * (`ptrace_tracer_gone`). A signal sent during the stop marks no stopped thread
+ * (`sig_wants`), so the thread looks for one at the stop's end
+ * (`signal_recalc`), as Linux 6.18.67's ptrace_stop does
  * (kernel/signal.c:2578-2583).
  *
  * The caller may hold the big lock or not. Without it the stop takes only
@@ -107,8 +110,8 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     } else {
         k_memset(&self->ptrace_info, 0, sizeof(self->ptrace_info));
     }
-    if (!bkl_held() &&
-        (gone || proc_pidns(tracer) != &init_pidns || proc_userns(tracer) != &init_userns ||
+    if (!bkl_held() && tracer &&
+        (proc_pidns(tracer) != &init_pidns || proc_userns(tracer) != &init_userns ||
          proc_pidns(self) != &init_pidns || proc_userns(self) != &init_userns)) {
         bkl_enter();
         big = 1;
