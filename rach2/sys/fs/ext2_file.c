@@ -64,7 +64,7 @@ void ext2_release(struct vfs_mount *mnt, void *handle)
 
 /**
  * Bring in the pages of the user buffer [addr, addr + len) that a copy
- * under node `n`'s lock found absent (`vm_resident`), with `n`'s lock let
+ * under node `n`'s lock found absent (BUFFER_NOFAULT), with `n`'s lock let
  * go around the faults, since a fault under a file lock could wait for
  * another file's; `write` is nonzero for a buffer the copy
  * fills. Returns 1 once the pages are in, after which `n` may have
@@ -173,73 +173,60 @@ static int read_fetch(struct vfs_mount *mnt, struct ext2_node *n, uint64_t at)
 }
 
 /**
- * Copy `len` bytes of `n`'s data at `at`, inside one block, into `dst`, a
- * hole as zeros. The block, or the batch's image of it, is had first, and
- * the check that `dst` is present (`vm_resident`) and the copy follow it
- * with no sleep between, so that a page of a user buffer that went is found
- * before the copy and not by a fault under `n`'s lock; a cache with no
- * buffer to give is waited for (`ext2_cache_get`). 0; -EFAULT, with nothing
- * copied, for a page of `dst` that is not present; or the errors of
- * `ext2_block_at` and `ext2_cache_get`.
+ * Copy up to `len` bytes of `n`'s data at `at`, inside one block, into
+ * `dst`, a hole as zeros. The block, or the batch's image of it, is had
+ * first, and the copy ends at a page of `dst` that is not there
+ * (BUFFER_NOFAULT), since bringing it in under `n`'s lock could wait for
+ * another file's; a cache with no buffer to give is waited for
+ * (`ext2_cache_get`). The bytes copied; -EFAULT for none; or the errors
+ * of `ext2_block_at` and `ext2_cache_get`.
  */
-static int read_piece(struct ext2_mount *em, const struct ext2_node *n, uint64_t at, uint8_t *dst,
-                      uint32_t len)
+static int32_t read_piece(struct ext2_mount *em, const struct ext2_node *n, uint64_t at,
+                          uint8_t *dst, uint32_t len)
 {
     struct bbuf *buf;
     uint64_t off;
-    uint32_t b, in;
+    uint32_t b, in, got = len;
     int rc = ext2_block_at(em, n, (uint32_t)(at >> em->block_shift), &b);
 
     if (rc != 0) {
         return rc;
     }
     if (b == 0) {
-        if (!vm_resident((uintptr_t)dst, len, 1)) {
-            return -EFAULT;
-        }
-        k_memset(dst, 0, len);
-        return 0;
+        got = len - (uint32_t)copy_to_buffer(dst, NULL, len, BUFFER_NOFAULT);
+        return got > 0 ? (int32_t)got : -EFAULT;
     }
     off = (uint64_t)b * em->block_size + ((uint32_t)at & (em->block_size - 1));
     in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
-    if (ext2_writeback_has(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT))) {
-        if (!vm_resident((uintptr_t)dst, len, 1)) {
-            return -EFAULT;
-        }
-        if (ext2_writeback_copy(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT), in, dst, len, 0)) {
-            return 0;
-        }
+    if (ext2_writeback_give(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT), in, dst, &got)) {
+        return got > 0 ? (int32_t)got : -EFAULT;
     }
     buf = ext2_cache_get(em, off >> BCACHE_BLOCK_SHIFT, 0, &rc);
     if (!buf) {
         return rc;
     }
     if (in + len > buf->bytes) {
-        rc = -EIO;
-    } else if (!vm_resident((uintptr_t)dst, len, 1)) {
-        rc = -EFAULT;
-    } else {
-        k_memcpy(dst, buf->data + in, len);
+        bcache_release(buf);
+        return -EIO;
     }
+    got = len - (uint32_t)copy_to_buffer(dst, buf->data + in, len, BUFFER_NOFAULT);
     bcache_release(buf);
-    return rc;
+    return got > 0 ? (int32_t)got : -EFAULT;
 }
 
 /**
- * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the
- * size, the batch's pending writes included and a hole read as zeros, under
- * the node's lock, which a block the cache lacks on the way to the data
- * lets go (`read_fetch`); the access time does not change. A page of the
- * buffer that is not present at the copy is brought in with the lock let
- * go (`user_refault`), or ends the read short when the caller holds a file
- * lock. A caller without the big lock passes a kernel buffer; the batch's
- * images it finds are copied under the batch's lists' lock in the step
- * that finds them (`ext2_writeback_copy`), and a drain puts an image in the
- * cache before it lets the image go. A fenced node (`n->fenced`), whose
- * pointers cannot be trusted, is -EIO under its lock, for a handle opened
- * before the fence was set. The bytes read, -EISDIR, -EFAULT, -EIO, or
- * -ENOMEM for a cache with no buffer to give a caller that may not sleep
- * (`ext2_cache_get`).
+ * The `read` of `vfs_ops`: up to `count` bytes at `offset`, ending at the size,
+ * the batch's pending writes included and a hole read as zeros, under the
+ * node's lock, which a block the cache lacks on the way to the data lets go
+ * (`read_fetch`); the access time does not change. A page of the buffer that is
+ * not present at the copy is brought in with the lock let go (`user_refault`),
+ * or ends the read short when the caller holds a file lock. The batch's images
+ * are copied under the batch's lists' lock in the step that finds them
+ * (`ext2_writeback_give`), and a drain puts an image in the cache before it
+ * lets the image go. A fenced node (`n->fenced`), whose pointers cannot be
+ * trusted, is -EIO under its lock, for a handle opened before the fence was
+ * set. The bytes read, -EISDIR, -EFAULT, -EIO, or -ENOMEM for a cache with no
+ * buffer to give a caller that may not sleep (`ext2_cache_get`).
  */
 int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
@@ -247,7 +234,8 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
     struct ext2_node *n = handle;
     uint8_t *out = buf;
     uint32_t done = 0;
-    int rc = 0, fetches = 0, refaults = 0;
+    int32_t rc;
+    int fetches = 0, refaults = 0;
 
     if ((n->mode & S_IFMT_) == S_IFDIR_) {
         return -EISDIR;
@@ -278,8 +266,9 @@ int32_t ext2_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count
             }
             break;
         }
-        if (rc == 0) {
-            done += take;
+        if (rc > 0) {
+            done += (uint32_t)rc;
+            rc = 0;
             fetches = 0;
             refaults = 0;
         }
@@ -1743,7 +1732,7 @@ int ext2_fdatasync(struct vfs_mount *mnt, void *handle)
  * drains of a long write with the node's lock held.
  * Every EXT2_SERVICE_BLOCKS pieces the write offers the big lock: the node's
  * lock stays held, `em->batch` is not, no plan is held, and the next piece
- * looks at the user's page again, as it does after a drain that slept. A
+ * reads the user's page as it is then, as it does after a drain that slept. A
  * write that fails after some of its bytes were accepted returns their
  * count; a failure of the batch's I/O stays recorded for `fsync`, after a
  * close and a retry too. Only a write failure is recorded so: the drain's
@@ -1755,17 +1744,16 @@ int ext2_fdatasync(struct vfs_mount *mnt, void *handle)
  * writable to its check, as Linux's flusher goes on past an inode's
  * `ext2_error`.
  *
- * A page of `buf` not present at a piece's commit is brought in with the
- * locks let go, and the rest of the write is decided again from there; when
- * the caller holds the file's lock, or another, which this cannot give
- * back, the write ends short at that piece, 0 bytes for the first, and the
- * caller brings the page in (`user_refault`). A write that starts below the
- * volume's file limit and crosses it is clipped at the limit, and one that
- * starts at or past it is -EFBIG, as Linux's `generic_write_check_limits`
- * does with `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the
- * batch's drain would store it. Returns the bytes accepted, -EISDIR, -EFBIG,
- * -EIO, -EROFS, -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds the
- * node's lock.
+ * A page of `buf` that is not there when a piece copies it is brought in with
+ * the locks let go, and the rest of the write is decided again from there; when
+ * the caller holds the file's lock, or another, which this cannot give back,
+ * the write ends short at that page, 0 bytes for the first, and the caller
+ * brings the page in (`user_refault`). A write that starts below the volume's
+ * file limit and crosses it is clipped at the limit, and one that starts at or
+ * past it is -EFBIG, as Linux's `generic_write_check_limits` does with
+ * `s_maxbytes`. A fenced node (`n->fenced`) is -EIO, since the batch's drain
+ * would store it. Returns the bytes accepted, -EISDIR, -EFBIG, -EIO, -EROFS,
+ * -ENOSPC, -EFAULT, -EINTR, or -errno. The caller holds the node's lock.
  */
 int32_t ext2_file_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t count,
                         uint64_t offset)
@@ -1827,10 +1815,10 @@ again:
             }
             goto out;
         }
-        if (rc != 0) {
+        if (rc < 0) {
             goto out;
         }
-        done += take;
+        done += (uint32_t)rc;
         refaults = 0;
         rc = ext2_writeback_room(em, synchronous);
         if (rc != 0) {

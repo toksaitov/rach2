@@ -50,6 +50,8 @@
 #include "../../rach2/sys/fs/dcache.h"
 #include "../../rach2/sys/fs/sleeplock.h"
 #include "../../rach2/sys/lib/kerrno.h"
+#include "../../rach2/sys/lib/kstring.h"
+#include "../../rach2/sys/mm/usercopy.h"
 #include "../../rach2/sys/proc/process.h"
 #include "../../rach2/sys/proc/tgroup.h"
 #include "fixdir_host.h"
@@ -316,16 +318,45 @@ int wq_wait_event(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 }
 
 /* The bytes of a user buffer a row has made absent, [gone_from, gone_to),
-   which `vm_resident` calls not present until `vm_prefault_range` brings
-   them in, and the prefaults asked for. Empty, every buffer is present. */
+   at which a copy ends until `vm_prefault_range` brings them in, and the
+   prefaults asked for. Empty, every buffer is present. `buffer_faults`
+   counts the copies that asked for a fault, which the driver's locks
+   forbid. */
 static uintptr_t gone_from, gone_to;
-static int prefaults;
+static int prefaults, buffer_faults;
 
-/** Whether [addr, addr + len) misses the absent bytes. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
+/** The bytes of the `n` at `addr` before the first absent one. */
+static size_t buffer_there(uintptr_t addr, size_t n)
 {
-    (void)write;
-    return addr >= gone_to || addr + len <= gone_from;
+    if (addr >= gone_to || addr + n <= gone_from) {
+        return n;
+    }
+    return addr < gone_from ? gone_from - addr : 0;
+}
+
+/** Copy up to the first absent byte of `dst`, from `src` or zeros for NULL:
+ * the bytes left. A copy under the driver's locks must bring nothing in. */
+size_t copy_to_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    size_t there = buffer_there((uintptr_t)dst, n);
+
+    buffer_faults += fault != BUFFER_NOFAULT;
+    if (src) {
+        k_memcpy(dst, src, there);
+    } else {
+        k_memset(dst, 0, there);
+    }
+    return n - there;
+}
+
+/** Copy up to the first absent byte of `src`: the bytes left. */
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    size_t there = buffer_there((uintptr_t)src, n);
+
+    buffer_faults += fault != BUFFER_NOFAULT;
+    k_memcpy(dst, src, there);
+    return n - there;
 }
 
 /** Count the prefault and bring the absent bytes in when the range meets

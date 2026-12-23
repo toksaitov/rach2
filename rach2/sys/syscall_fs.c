@@ -1210,9 +1210,6 @@ struct write_snap {
     /* The last piece was copied and the file system wrote all it was given,
      * so the next piece follows at once. */
     int next;
-    /* The last piece was to be copied and the caller's first page of it was
-     * not present, so nothing was written. */
-    int absent;
     uint8_t small[256];
 };
 
@@ -1236,40 +1233,28 @@ static int file_write_mapped(const struct open_file *ofd, struct file_write_stat
     return 1;
 }
 
-/** Whether all `len` bytes at `addr` of the caller's memory are present
- * (`vm_resident`), asked under the big lock, which is taken when the
- * caller lacks it. */
-static int user_resident(uintptr_t addr, uint32_t len)
-{
-    int big = big_take();
-    int resident = vm_resident(addr, len, 0);
-
-    big_give(big);
-    return resident;
-}
-
 /**
  * One piece of a write, `len` bytes of the caller's memory at `from` to
  * `pos`. When mappings hold pages of the file (`file_write_mapped`), asked
  * under the file's lock, which then holds the big lock as well, at most
- * the size of `snap`'s buffer is copied into it, as ext2's commit reads the
- * caller, while the bytes are present (`vm_resident`), stopping at the
- * first page of the caller's that is not; the file is written from that
- * copy and the same bytes put into the file's pages (`filemap_disk_written`),
+ * the size of `snap`'s buffer is copied into it, up to the first page of the
+ * caller's that is not there, as ext2 copies a piece; the file is written
+ * from that copy and the same bytes put into the file's pages
+ * (`filemap_disk_written`),
  * so that every byte the file system accepts is in the pages before the
  * lock goes, with no read and no failure path, and no write-back of a page
  * can put older bytes over the write. Otherwise the file system copies from
  * the caller itself. `snap` says what the piece did. Returns the bytes
- * written or the write's error.
+ * written, 0 when the caller's first page was not there, or the write's
+ * error.
  */
 static int32_t file_write_piece(const struct open_file *ofd, struct file_write_state *state,
                                 uintptr_t from, uint32_t len, uint64_t pos, struct write_snap *snap)
 {
-    uint32_t take, page_left = PAGE_SIZE - (uint32_t)(from % PAGE_SIZE);
-    int present;
+    uint32_t take;
     int32_t n;
 
-    snap->next = snap->absent = 0;
+    snap->next = 0;
     if (!file_write_mapped(ofd, state)) {
         return vfs_write(ofd->vmnt, ofd->fhandle, (const char *)from, len, pos);
     }
@@ -1279,16 +1264,10 @@ static int32_t file_write_piece(const struct open_file *ofd, struct file_write_s
         snap->buf = snap->buf ? snap->buf : snap->small;
     }
     take = len < snap->size ? len : snap->size;
-    present = vm_resident(from, take, 0);
-    if (!present && take > page_left) {
-        take = page_left;
-        present = vm_resident(from, take, 0);
-    }
-    if (!present) {
-        snap->absent = 1;
+    take -= (uint32_t)copy_from_buffer(snap->buf, (const void *)from, take, BUFFER_NOFAULT);
+    if (take == 0) {
         return 0;
     }
-    k_memcpy(snap->buf, (const void *)from, take);
     n = vfs_write(ofd->vmnt, ofd->fhandle, snap->buf, take, pos);
     if (n > 0) {
         filemap_disk_written(ofd->vmnt, ofd->ino, pos, snap->buf, (uint32_t)n);
@@ -1307,22 +1286,19 @@ static int32_t file_write_piece(const struct open_file *ofd, struct file_write_s
  * buffer's or a smaller stack buffer's when the heap has no room. Returns
  * the bytes written, or the first write's error when none were.
  *
- * On a type that sets `file_locked`, `state` names the file whose locks
- * the caller holds (`file_lock`), with `own` clear on another type. The
- * file system copies from `buf` only while its pages are present
- * (`vm_resident`), answering a short count at the first that is not, 0
- * bytes when that is the first, since a fault under the node's lock could
- * wait for another file's node lock. The write then goes on from there
- * until every byte has moved or the type answers an error, as Linux's
- * generic_perform_write faults the buffer in and goes on under the inode's
- * lock (mm/filemap.c in 6.12): at once when the rest of the buffer is
- * present by now, as a page another thread of the caller's brought in since
- * the copy is, and else with the node's lock let go while the rest is
- * brought in. The file's write lock stays held throughout, so no other
- * write, truncation or fallocate of the file comes between two pieces, and
- * the end an append found stays the end. A rest that cannot be brought in
- * ends the write with the bytes moved, or -EFAULT for none, and a SIGKILL
- * with them, or -EINTR, as Linux's loop stops on `fatal_signal_pending`.
+ * On a type that sets `file_locked`, `state` names the file whose locks the
+ * caller holds (`file_lock`), with `own` clear on another type. The file system
+ * brings no page of `buf` in (BUFFER_NOFAULT) and answers a short count at the
+ * first that is not there, 0 bytes when that is the first, since a fault under
+ * the node's lock could wait for another file's node lock. The write then goes
+ * on from there until every byte has moved or the type answers an error, as
+ * Linux's generic_perform_write faults the buffer in and goes on under the
+ * inode's lock (mm/filemap.c in 6.12), with the node's lock let go while the
+ * rest is brought in. The file's write lock stays held throughout, so no other
+ * write, truncation or fallocate of the file comes between two pieces, and the
+ * end an append found stays the end. A rest that cannot be brought in ends the
+ * write with the bytes moved, or -EFAULT for none, and a SIGKILL with them, or
+ * -EINTR, as Linux's loop stops on `fatal_signal_pending`.
  */
 static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *state,
                                  const char __user *buf, uint32_t count, uint64_t *pos)
@@ -1352,9 +1328,6 @@ static int32_t file_write_pieces(fd_entry_t *entry, struct file_write_state *sta
         if (current_proc->sig_pending & KSIG_BIT(SIGKILL)) {
             n = -EINTR;
             break;
-        }
-        if (!snap.absent && user_resident(from + done, count - done)) {
-            continue;
         }
         vfs_node_unlock(&state->file);
         n = vm_prefault_range(from + done, count - done, 0) ? 0 : -EFAULT;
@@ -1530,8 +1503,8 @@ static long write_synced(fd_entry_t *entry, long written, const struct file_writ
  * generic_file_write_iter writes under the inode's lock alone
  * (mm/filemap.c:4191-4206 in 6.12): the type takes the big lock where it
  * still needs it, and this call takes it for the copy into the pages
- * mappings hold (`file_write_mapped`), the look at the buffer's pages
- * (`user_resident`), the signal and the set-id change, and inotify's report.
+ * mappings hold (`file_write_mapped`), the signal and the set-id change, and
+ * inotify's report.
  * On an O_SYNC or O_DSYNC description the write ends with the file's sync
  * (`write_synced`), with every lock of the write let go.
  */
@@ -10121,7 +10094,7 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
     int32_t r = vfs_read(ofd->vmnt, ofd->fhandle, from, count < room ? count : room, pos);
 
     if (r > 0) {
-        left = (uint32_t)copy_to_user(buf, from, (uint32_t)r);
+        left = (uint32_t)copy_to_user_left(buf, from, (uint32_t)r);
         r = left < (uint32_t)r ? r - (int32_t)left : -EFAULT;
     }
     kfree(page);
@@ -10129,21 +10102,20 @@ static int32_t file_read_copied(struct open_file *ofd, char __user *buf, uint32_
 }
 
 /**
- * Read up to `count` bytes of the file of `ofd` at `pos` into the user's
- * `buf` through the file page cache (`filecache_file_read`) or the file
- * system, which a caller without the big lock reaches with it, since the
- * type then writes the user's buffer itself. An O_DIRECT read of a type
- * whose O_DIRECT goes to the device (`direct_to_device`) goes around the
- * file page cache to the file system. Before each page after the
- * first the read stops when `file_read_cut` says the page must come from a
- * mapping's page in memory; the file system's read of an ext2 file, the one
- * type a shared mapping keeps pages in memory of, goes a page at a time for
- * that. A type that answers -EFAULT found pages of `buf` absent at each of its
- * copies, though they can be had: another thread's fork, mmap or madvise takes
- * them between the fault and the copy (`vm_resident`), any number of times. The
- * piece is then read by way of a kernel page (`file_read_copied`), whose copy
- * says whether `buf` can be written. The bytes read, 0 at the end, or the
- * type's error.
+ * Read up to `count` bytes of the file of `ofd` at `pos` into the user's `buf`
+ * through the file page cache (`filecache_file_read`) or the file system, which
+ * a caller without the big lock reaches with it but on a type whose read needs
+ * none (`reads_unlocked`). An O_DIRECT read of a type whose O_DIRECT goes to
+ * the device (`direct_to_device`) goes around the file page cache to the file
+ * system. Before each page after the first the read stops when `file_read_cut`
+ * says the page must come from a mapping's page in memory; the file system's
+ * read of an ext2 file, the one type a shared mapping keeps pages in memory of,
+ * goes a page at a time for that. A type that answers -EFAULT found pages of
+ * `buf` absent at each of its copies, though they can be had: another thread's
+ * fork, mmap or madvise takes them between the fault and the copy, any number
+ * of times. The piece is then read by way of a kernel page
+ * (`file_read_copied`), whose copy says whether `buf` can be written. The bytes
+ * read, 0 at the end, or the type's error.
  */
 static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t count,
                                uint64_t pos)
@@ -10155,7 +10127,7 @@ static int32_t file_read_plain(struct open_file *ofd, char __user *buf, uint32_t
     if (!direct_to_device(ofd) && filecache_file_read(ofd, buf, count, pos, &r, file_read_cut)) {
         return r;
     }
-    big = !bkl_held();
+    big = !ofd->vmnt->type->reads_unlocked && !bkl_held();
     paged = vfs_mount_base(ofd->vmnt)->type == &vfs_ext2_type ||
             overlay_map_upper(ofd->vmnt, ofd->fhandle);
     if (big) {

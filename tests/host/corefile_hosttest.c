@@ -827,15 +827,26 @@ uint64_t sysfs_pci_bar_size(int key, int bar)
     return 0;
 }
 
-/** Every page of a model buffer is present, but for a refault row's from
- * its absent byte until it is brought in. */
-int vm_resident(uintptr_t addr, uintptr_t len, int write)
+/** The bytes of the `n` at `addr` before a refault row's absent byte; every
+ * other buffer is present. */
+static size_t row_there(uintptr_t addr, size_t n)
 {
-    (void)write;
-    if (!row_buf || absent_at == NO_ABSENT) {
-        return 1;
+    uintptr_t gone = (uintptr_t)row_buf + absent_at;
+
+    if (!row_buf || absent_at == NO_ABSENT || addr + n <= gone) {
+        return n;
     }
-    return addr + len <= (uintptr_t)(row_buf + absent_at);
+    return addr < gone ? gone - addr : 0;
+}
+
+/** Copy up to a refault row's absent byte: the bytes left. */
+size_t copy_from_buffer(void *dst, const void *src, size_t n, int fault)
+{
+    size_t there = row_there((uintptr_t)src, n);
+
+    check(!fault, "a copy under the file's node lock faults nothing in");
+    k_memcpy(dst, src, there);
+    return n - there;
 }
 
 /** Run the row's other process once, as it runs when it has the file's
@@ -2768,7 +2779,7 @@ static int32_t refault_write(uint32_t absent, int append)
 /**
  * A write that meets a page of its buffer absent brings it in and goes on
  * to the full count, after bytes moved and before, and as often as the
- * type's stop races another thread that brings the page in. The file's
+ * type stops at a page that another thread has brought in by then. The file's
  * write lock stays held across the fault, so another process's append,
  * overwrite or truncation, which takes it, comes wholly after the write.
  */
@@ -2782,8 +2793,8 @@ static void refault_rows(void)
     row_begin();
     type_caps[0] = 0;
     caps_left = 1;
-    check(refault_write(NO_ABSENT, 0) == 32 && prefaults == 0,
-          "a write whose type stopped at a page another thread brought in goes on at once");
+    check(refault_write(NO_ABSENT, 0) == 32 && prefaults == 1,
+          "a write whose type stopped at a page another thread brought in goes on");
     check(file_len == 32 && file_is(0, 32, 'A'), "and writes every byte");
     row_end();
     row_begin();

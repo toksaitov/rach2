@@ -5292,6 +5292,100 @@ void vfs_repoint(struct vfs_mount *mnt, const void *from, void *to)
 
 /* The default-answer wrappers. */
 
+/* The most bytes a read or a write of the caller's memory moves by one call
+ * of a type that takes kernel buffers alone (`bounce_get`). */
+#define VFS_BOUNCE_BYTES (16u * PAGE_SIZE)
+
+/* A kernel buffer that stands for the caller's memory in a type's read or
+ * write (`user_buffers`). */
+struct bounce {
+    uint8_t *at;
+    uint32_t size;
+    uint8_t small[256]; /* the buffer when the heap has no room */
+};
+
+/** Have a buffer for a move of `count` bytes: as many, VFS_BOUNCE_BYTES at
+ * most, or a page, or the bytes in `b` itself, so that a full heap makes a
+ * move slow and never fails it. `bounce_put` gives it back. */
+static void bounce_get(struct bounce *b, uint32_t count)
+{
+    b->size = count < VFS_BOUNCE_BYTES ? count : VFS_BOUNCE_BYTES;
+    b->at = b->size > sizeof(b->small) ? kmalloc(b->size) : NULL;
+    if (!b->at && b->size > PAGE_SIZE) {
+        b->size = PAGE_SIZE;
+        b->at = kmalloc(b->size);
+    }
+    if (!b->at) {
+        b->at = b->small;
+        b->size = b->size < sizeof(b->small) ? b->size : (uint32_t)sizeof(b->small);
+    }
+}
+
+/** Give back the buffer of `bounce_get`. */
+static void bounce_put(struct bounce *b)
+{
+    if (b->at != b->small) {
+        kfree(b->at);
+    }
+}
+
+/** `vfs_read` into `buf`, `count` bytes of the caller's memory, for a type
+ * that takes kernel buffers alone. */
+static int32_t read_bounced(struct vfs_mount *mnt, void *handle, uint8_t *buf, uint32_t count,
+                            uint64_t offset)
+{
+    struct bounce b;
+    uint32_t done = 0, take, left = 0;
+    int32_t n;
+
+    bounce_get(&b, count);
+    do {
+        take = count - done < b.size ? count - done : b.size;
+        n = mnt->type->ops->read(mount_base(mnt), handle, b.at, take, offset + done);
+        if (n > 0) {
+            left = (uint32_t)copy_to_buffer(buf + done, b.at, (uint32_t)n, BUFFER_FAULT);
+            done += (uint32_t)n - left;
+        }
+    } while (n == (int32_t)take && left == 0 && done < count);
+    bounce_put(&b);
+    if (done > 0) {
+        return (int32_t)done;
+    }
+    return left != 0 ? -EFAULT : n;
+}
+
+/** `vfs_write` of `buf`, `count` bytes of the caller's memory, for a type
+ * that takes kernel buffers alone. */
+static int32_t write_bounced(struct vfs_mount *mnt, void *handle, const uint8_t *buf,
+                             uint32_t count, uint64_t offset)
+{
+    struct bounce b;
+    uint32_t done = 0, take, left;
+    int32_t n;
+
+    bounce_get(&b, count);
+    do {
+        take = count - done < b.size ? count - done : b.size;
+        left = (uint32_t)copy_from_buffer(b.at, buf + done, take, BUFFER_FAULT);
+        take -= left;
+        n = take == 0 ? -EFAULT
+                      : mnt->type->ops->write(mount_base(mnt), handle, b.at, take, offset + done);
+        if (n > 0) {
+            done += (uint32_t)n;
+        }
+    } while (n == (int32_t)take && left == 0 && done < count);
+    bounce_put(&b);
+    return done > 0 ? (int32_t)done : n;
+}
+
+/** Whether a read or a write of `count` bytes at `buf` through `mnt` goes by
+ * a kernel buffer: `buf` is the caller's memory and the type does not copy
+ * to and from that itself (`user_buffers`). */
+static int bounced(const struct vfs_mount *mnt, const void *buf, uint32_t count)
+{
+    return count > 0 && !mnt->type->user_buffers && buffer_is_user((uintptr_t)buf);
+}
+
 int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count, uint64_t offset)
 {
     if (vfs_mount_gone(mnt)) {
@@ -5299,6 +5393,9 @@ int32_t vfs_read(struct vfs_mount *mnt, void *handle, void *buf, uint32_t count,
     }
     if (!mnt->type->ops->read) {
         return -EINVAL;
+    }
+    if (bounced(mnt, buf, count)) {
+        return read_bounced(mnt, handle, buf, count, offset);
     }
     return mnt->type->ops->read(mount_base(mnt), handle, buf, count, offset);
 }
@@ -5336,7 +5433,9 @@ int32_t vfs_write(struct vfs_mount *mnt, void *handle, const void *buf, uint32_t
         return -EROFS;
     }
     filecache_before(mnt, handle_node(mnt, handle), &was);
-    n = mnt->type->ops->write(mount_base(mnt), handle, buf, count, offset);
+    n = bounced(mnt, buf, count)
+            ? write_bounced(mnt, handle, buf, count, offset)
+            : mnt->type->ops->write(mount_base(mnt), handle, buf, count, offset);
     filecache_changed(mnt, handle_node(mnt, handle), &was, offset < was.size ? offset : was.size,
                       offset + (count ? count : 1u));
     return n;
@@ -7410,7 +7509,7 @@ static int kfs_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t flags,
 }
 
 const struct vfs_type vfs_krffs_type = {"krffs", kfs_mount, &krffs_ops,     1, 0, 0, 0, 0,
-                                        0,       0,         VFS_DIRECT_ANY, 0, 0};
+                                        0,       0,         VFS_DIRECT_ANY, 0, 0, 0};
 
 /* The three synthetic types, of /dev, /proc and /sys. */
 
@@ -8949,15 +9048,16 @@ static int sysfs_option(const char *key, const char *value)
 /* /dev's type, by Linux's name for it, which the mount tables show: systemd
  * reads it there to judge whether udev's events will come. */
 const struct vfs_type vfs_devfs_type = {
-    "devtmpfs", devfs_mount, &devfs_vops, 0, 1, 1, 0, 0, 0, 0, VFS_DIRECT_NONE, devtmpfs_option, 1};
+    "devtmpfs", devfs_mount,     &devfs_vops,     0, 1, 1, 0, 0, 0,
+    0,          VFS_DIRECT_NONE, devtmpfs_option, 1, 0};
 const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,   0, 1, 0, 0, 0, 0,
-                                         0,        VFS_DIRECT_NONE, devpts_option, 1};
+                                         0,        VFS_DIRECT_NONE, devpts_option, 1, 0};
 const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 0, 1, 0, 0, 0, 0,
-                                         0,      VFS_DIRECT_NONE, proc_option,  1};
+                                         0,      VFS_DIRECT_NONE, proc_option,  1, 0};
 const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops,  0, 1, 1, 0, 0, 0,
-                                        0,       VFS_DIRECT_NONE, sysfs_option, 1};
+                                        0,       VFS_DIRECT_NONE, sysfs_option, 1, 0};
 const struct vfs_type vfs_debugfs_type = {
-    "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0};
+    "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0, 0, 0};
 
 const struct vpath *vfs_synth_vpath(struct vfs_mount *mnt, void *node)
 {
