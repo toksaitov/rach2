@@ -86,6 +86,11 @@ int hrtimer_cancel(struct hrtimer *timer);
  * context; it may have changed by the time the caller looks. */
 int hrtimer_active(struct hrtimer *timer);
 
+/** Whether `timer` waits for its time, as Linux's hrtimer_is_queued: asked by
+ * its own function, whether somebody has started it again since. Any context;
+ * the answer lasts while the caller holds a lock that every start is under. */
+int hrtimer_queued(struct hrtimer *timer);
+
 /**
  * Run the timers of this processor whose time has come, in the order of
  * their times, and have its interrupt come for the next
