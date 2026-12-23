@@ -835,6 +835,7 @@ void ext2_node_share_group(struct ext2_mount *em, struct ext2_node *n, uint32_t 
 int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const void *src,
                      uint32_t len, int sync);
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync);
+int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len);
 int ext2_failed(const struct ext2_mount *em);
 int ext2_admits(const struct ext2_mount *em);
 int ext2_allocates(const struct ext2_mount *em);

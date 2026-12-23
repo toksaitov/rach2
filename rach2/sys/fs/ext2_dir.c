@@ -1678,6 +1678,7 @@ static int path_commit(struct ext2_mount *em, const struct ext2_node *d)
         if (ino == 0) {
             break;
         }
+        bcache_entry_waited(em->dev, blk);
         rc = order_after(em, blk);
     }
     return rc;
@@ -1829,6 +1830,9 @@ static int name_commit(struct ext2_mount *em, struct ext2_node *d, struct ext2_n
         }
     }
     rc = dir_commit(em, off, len, how == DIR_MOVE ? DIR_BACK : how);
+    if (how != DIR_BACK) {
+        bcache_entry_waited(em->dev, end);
+    }
     name_note(em, d, n, off, len, rc == 0 ? how : DIR_NOW);
     if (rc == 0 && (n->mode & S_IFMT_) == S_IFDIR_) {
         newdir_named(em, n->ino, d->ino, off >> BCACHE_BLOCK_SHIFT);
@@ -1918,6 +1922,20 @@ static int shared_block_new(struct ext2_mount *em, uint64_t off, const void *hea
         rc = dir_commit(em, off, em->block_size, how);
     }
     return rc;
+}
+
+/**
+ * Note that the directory block at byte `off` of the volume, which
+ * `shared_block_new` has just made, holds no name, so that the removal of one
+ * put in before its first write is known to take nothing from the device
+ * (`dir_remove_new`). `.` and `..` are no names here: no unlink removes them.
+ * A cache block of several blocks of the volume gets no note.
+ */
+static void dir_block_note(struct ext2_mount *em, uint64_t off)
+{
+    if (em->block_size == BCACHE_BLOCK_BYTES) {
+        bcache_entry_new(em->dev, off >> BCACHE_BLOCK_SHIFT);
+    }
 }
 
 /**
@@ -2063,6 +2081,7 @@ static int dir_grow(struct ext2_mount *em, struct ext2_node *d, const char *name
     if (rc != 0) {
         return rc;
     }
+    dir_block_note(em, off);
     ext2_node_size_set(d, d->size + em->block_size);
     ext2_stamp(d, T_MTIME | T_CTIME);
     rc = dir_settle(em, d);
@@ -2173,6 +2192,55 @@ static int dir_add(struct ext2_mount *em, struct ext2_node *d, const char *name,
     }
     window_close(&w);
     return dir_grow(em, d, name, n, ftype, how);
+}
+
+/**
+ * Remove the entry `sc` at byte `at` of `d`, as `dir_remove_at` does, in the
+ * cache alone, when it stands in a block the device has had no name in
+ * (`ext2_write_unnamed`). The device then holds after each later write what
+ * it would hold had the name never been made, so the removal waits for
+ * nothing and nothing waits for it: neither the other names of the file, one
+ * of which the device has or has not as before, nor the file's count, which
+ * may fall at once. No change of another block waits for a name in that
+ * block (`name_commit`, `path_commit`), so none reaches the device on the
+ * strength of the one removed. `gone` is as for `dir_remove_at`. 0; 1 with
+ * nothing removed, for `dir_remove_at`, after `links_commit` for a file; or
+ * -errno.
+ */
+static int dir_remove_new(struct ext2_mount *em, struct ext2_node *d, uint32_t at, uint32_t prev_at,
+                          const struct ext2_scan *sc, struct ext2_node *gone)
+{
+    int first = at % em->block_size == 0;
+    uint8_t raw[4] = {0, 0, 0, 0};
+    uint32_t cursor = prev_at, len = first ? 4 : 2, room = sc->rec_len;
+    struct ext2_scan ps;
+    uint64_t off;
+    int rc;
+
+    if (dir_block_at(em, d, first ? at : prev_at, &off) != 0 ||
+        !bcache_entry_noted(em->dev, off >> BCACHE_BLOCK_SHIFT)) {
+        return 1;
+    }
+    if (!first) {
+        if (dir_scan(em, d, &cursor, &ps) <= 0) {
+            return 1;
+        }
+        LE16_PUT(raw, ps.rec_len + sc->rec_len);
+        room += dirent_room(&ps);
+        off += 4;
+    }
+    rc = dir_settle(em, d);
+    if (rc != 0) {
+        return rc;
+    }
+    dir_changed(d);
+    rc = ext2_write_unnamed(em, off, raw, len);
+    if (rc != 0) {
+        return rc;
+    }
+    dir_hint_removed(em, d, at, room);
+    (void)name_unwritten(em, d, gone, off);
+    return dir_commit(em, off, len, DIR_BACK);
 }
 
 /** Remove the entry `sc` at byte `at` of `d`, whose predecessor in its block
@@ -2830,8 +2898,10 @@ int ext2_mknod(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * holder shares, under its lock (`child_take`). The inode goes with its last
  * name when nothing else holds it, and at the last put otherwise, its count
  * of zero stored meanwhile, so that after a crash e2fsck and the check read
- * it as deleted (`child_unlinked`). A file with other names loses this one
- * after those are on the medium (`links_commit`). Once the entry is gone the
+ * it as deleted (`child_unlinked`). A name in a directory block the device
+ * has had no name in goes in the cache alone (`dir_remove_new`). For any
+ * other, a file with other names loses this one after those are on the
+ * medium (`links_commit`). Once the entry is gone the
  * call has happened, and a failed store of the times or of the count fails
  * nothing (`child_drop_link`). The batch is drained first. The caller holds the
  * directory's lock. 0, -ENOENT, -EISDIR, -EROFS, or -errno.
@@ -2840,7 +2910,7 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
 {
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = dir ? dir : mnt->root;
-    struct ext2_node *n = 0;
+    struct ext2_node *n = 0, *gone;
     struct ext2_scan sc;
     uint32_t at, prev;
     int rc;
@@ -2861,9 +2931,11 @@ int ext2_unlink(struct vfs_mount *mnt, void *dir, const char *name)
     if (rc != 0) {
         return rc;
     }
-    rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : links_commit(em, n);
-    if (rc == 0) {
-        rc = dir_remove_at(em, d, at, prev, &sc, n->nlink == 1 ? n : NULL);
+    gone = n->nlink == 1 ? n : NULL;
+    rc = (n->mode & S_IFMT_) == S_IFDIR_ ? -EISDIR : dir_remove_new(em, d, at, prev, &sc, gone);
+    if (rc == 1) {
+        rc = links_commit(em, n);
+        rc = rc != 0 ? rc : dir_remove_at(em, d, at, prev, &sc, gone);
     }
     if (rc == 0) {
         ext2_stamp(d, T_MTIME | T_CTIME);
@@ -2957,6 +3029,7 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
         rc = shared_block_new(em, (uint64_t)b * em->block_size, head, 24, DIR_ORDER);
     }
     if (rc == 0) {
+        dir_block_note(em, (uint64_t)b * em->block_size);
         ext2_node_nlink_set(d, d->nlink + 1);
         ext2_stamp(d, T_MTIME | T_CTIME);
         rc = ext2_inode_store(em, d);
@@ -2998,7 +3071,8 @@ int ext2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode
  * does; nothing can be added to it, and a listing of it is -ENOENT, as on
  * Linux. Once the entry is gone the call has happened, and a failed store
  * of the parent or the free of the inode fails nothing (`dir_lose_parent`,
- * `child_unlinked`). The batch is drained first. The caller holds the
+ * `child_unlinked`). A name the device has never had goes in the cache
+ * alone (`dir_remove_new`). The batch is drained first. The caller holds the
  * parent's lock. 0, -ENOENT, -ENOTDIR, -ENOTEMPTY, -EROFS, or -errno.
  */
 int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
@@ -3031,7 +3105,8 @@ int ext2_rmdir(struct vfs_mount *mnt, void *dir, const char *name)
         rc = -ENOTEMPTY;
     }
     if (rc == 0) {
-        rc = dir_remove_at(em, d, at, prev, &sc, 0);
+        rc = dir_remove_new(em, d, at, prev, &sc, 0);
+        rc = rc == 1 ? dir_remove_at(em, d, at, prev, &sc, 0) : rc;
     }
     if (rc == 0) {
         ext2_node_nlink_set(c, 0);

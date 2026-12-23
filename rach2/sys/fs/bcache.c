@@ -751,6 +751,7 @@ static void waits_clear(struct bbuf *b)
  * clean. */
 static void set_clean(struct bbuf *b)
 {
+    b->nameless = 0;
     if (!b->dirty) {
         return;
     }
@@ -1747,6 +1748,7 @@ static void write_failed_mark(block_device_t *dev, struct bbuf *b)
     }
     if (b) {
         b->write_failed = 1;
+        b->nameless = 0; /* the device may have it */
     }
     cache_unlock(flags);
 }
@@ -3206,6 +3208,47 @@ int bcache_order(block_device_t *dev, uint64_t blk)
     return order;
 }
 
+void bcache_entry_new(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+
+    if (b) {
+        b->nameless = b->touched;
+    }
+    cache_unlock(flags);
+}
+
+void bcache_entry_waited(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    struct bbuf *b = index_find(dev, blk);
+
+    if (b) {
+        b->nameless = 0;
+    }
+    cache_unlock(flags);
+}
+
+int bcache_entry_noted(block_device_t *dev, uint64_t blk)
+{
+    uint32_t flags = cache_lock();
+    const struct bbuf *b = index_find(dev, blk);
+    int noted = b && b->nameless != 0;
+
+    cache_unlock(flags);
+    return noted;
+}
+
+int bcache_entry_unwritten(const struct bbuf *b)
+{
+    if (b->holder != caller_pid()) {
+        k_panic("bcache: hold rule: a look by a process that does not hold the buffer");
+        return 0;
+    }
+    return b->dirty && !b->write_failed && !b->discard && b->nameless != 0;
+}
+
 uint64_t bcache_dirtied(block_device_t *dev, uint64_t blk)
 {
     uint32_t flags = cache_lock();
@@ -3993,6 +4036,9 @@ static void version_keep(struct bbuf *b, struct bbuf *v)
     b->older = v;
     b->waits = 0;
     b->need = 0;
+    if (b->touched > b->nameless) {
+        b->nameless = 0; /* the image may hold a name */
+    }
     ndirty++;
     dirty_link(v);
     dirty_unlink(b);

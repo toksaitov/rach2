@@ -3201,6 +3201,41 @@ int ext2_write_owned(struct ext2_mount *em, uint32_t owner, uint64_t off, const 
     return rc;
 }
 
+/**
+ * Write the `len` bytes `src` at byte `off` of the volume, in one block of a
+ * directory, which take a name out, when the device has had none of the
+ * block's names (`bcache_entry_unwritten`): the look and the write are under
+ * one hold of the block, so that no write of it comes between. 0; 1 with
+ * nothing written, when the device may have the name or the block cannot be
+ * read; or -errno.
+ */
+int ext2_write_unnamed(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len)
+{
+    uint64_t blk = off >> BCACHE_BLOCK_SHIFT;
+    uint32_t at = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    struct bbuf *b;
+    int rc = 0;
+
+    if (!ext2_writes(em) || ext2_em_strict(em)) {
+        return 1;
+    }
+    b = ext2_cache_get(em, blk, 0, &rc);
+    if (!b) {
+        return 1;
+    }
+    rc = at + len > b->bytes ? 1 : bcache_change(b);
+    if (rc == 0 && !bcache_entry_unwritten(b)) {
+        rc = 1; /* written, or in an image the change has just kept */
+    }
+    if (rc == 0) {
+        k_memcpy(b->data + at, src, len);
+        (void)ext2_writeback_copy(em, (uint32_t)blk, at, b->data + at, len, 1);
+        rc = write_mark(em, b, 0, WRITE_THROUGH, 0, READ_DATA);
+    }
+    bcache_release(b);
+    return rc;
+}
+
 /** `ext2_write_owned` of a block no one file owns: an inode table, a bitmap, a
  * descriptor, the superblock, a directory's entries. */
 int ext2_write_bytes(struct ext2_mount *em, uint64_t off, const void *src, uint32_t len, int sync)
