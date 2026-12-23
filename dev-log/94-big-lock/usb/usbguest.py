@@ -1,7 +1,10 @@
 """usbguest.py KERNEL PROGRAMS LOG WHAT [N] [BOOT WORDS]: one guest for the USB
-stack's lock, its disks in memory. WHAT is `pulls` (one stick, N pulls while it
+stack's lock, its disks in memory. WHAT is `lamp` (the keyboard's Caps Lock lamp
+lit or put out N times by a program while the stack rests), `pulls` (one stick, N pulls while it
 is written, read, mounted and unmounted), `two` (two sticks, pulled in turn),
-`input` (a keyboard and a mouse in use while a stick comes and goes), `hub` (a stick, a
+`input` (a keyboard and a mouse in use while a stick comes and goes, N times; HOGS=1 with
+N 0, beside two programs that hold the big lock again and again; PS2=1 without the USB
+keyboard and mouse, so that the PS/2 ones take the keys), `hub` (a stick, a
 keyboard and a mouse behind two hubs, pulled whole at the first), `camera` (an
 emulated camera, pulled while it streams and is set; UVC names the directory of
 uvcredir.py), `idle` (wakes of an idle machine in N seconds), `setup` (one stick set up, its writes
@@ -9,7 +12,7 @@ and flushes logged), `speed` (N times 8 MiB written to a stick and 16 MiB read f
 two programs that hold the big lock again and again), `shell` (the kernel's own shell, where no thread runs, typed
 to on the USB keyboard while a stick goes and comes) or `suspend` (N suspends to
 idle, each ended by a key of that keyboard). PROGRAMS holds usbload and busybox."""
-import json, os, random, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
+import datetime, json, os, random, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 kernel, programs, log, what = sys.argv[1:5]
 count = int(sys.argv[5]) if len(sys.argv) > 5 else 60
@@ -48,7 +51,9 @@ class Guest:
         rescue = " rach2.rescue" if what == "shell" else ""
         load = {"pulls": "one", "two": "two", "input": "one+input", "hub": "one+input", "camera": "camera"}.get(what, "none")
         if what == "input" and count == 0:
-            load = "none+input"
+            load = "none+input" + ("+hogs" if os.environ.get("HOGS") else "")
+        if what == "lost":
+            load = "none"
         if what == "speed" and os.environ.get("HOGS"):
             load = "none+hogs"
         accel = ["-accel", "kvm", "-cpu", "host,invtsc=on"]
@@ -80,7 +85,9 @@ class Guest:
             while not os.path.exists(d + "/cam"):
                 time.sleep(0.02)
             a += ["-chardev", f"socket,id=cam,path={d}/cam", "-device", "usb-redir,chardev=cam,bus=xhci.0,id=cam0"]
-        if what in ("input", "idle", "shell", "suspend"):
+        if what == "lamp":
+            a += ["-msg", "timestamp=on", "-trace", "enable=usb_xhci_xfer_start", "-D", log + ".trace"]
+        if what in ("input", "idle", "shell", "suspend", "lamp") and not os.environ.get("PS2"):
             a += ["-device", "usb-kbd,bus=xhci.0,id=kbd", "-device", "usb-mouse,bus=xhci.0,id=mouse"]
         open(log, "w").close()
         self.q = subprocess.Popen(a, stdin=subprocess.DEVNULL)
@@ -210,6 +217,12 @@ def worst(times):
     return f"median {times[len(times) // 2]:.3f} s, longest {times[-1]:.3f} s" if times else "none"
 
 
+def control():
+    """When each control transfer began, by QEMU's trace."""
+    found = re.findall(r"(\d{4}-\S+T[\d:.]+)Z usb_xhci_xfer_start .*slotid \d+, epid 1\b", open(log + ".trace").read())
+    return [datetime.datetime.fromisoformat(t + "+00:00").timestamp() for t in found]
+
+
 g = None
 try:
     g = Guest()
@@ -247,6 +260,9 @@ try:
             t.join()
             time.sleep(0.5)
             print(f"sent: keys {sent[0]} motion {3 * sent[0]}")
+            if os.environ.get("PS2"):  # calls, wall us, holds of the big lock, held us, waited us
+                g.say("/sbin/busybox grep -E '^vector (33|44) ' /sys/kernel/debug/bkl/calls")
+                g.wait("load: did", 1)
         print(f"pulls: {len(gone)} reclaimed, {lost} lost, in {time.time() - began:.0f} s; pull to reclaimed: {worst(gone)}; plug to disk: {worst(back)}")
     elif what == "camera":
         times, back = [], []
@@ -310,13 +326,35 @@ try:
         for k, name in enumerate(("8 MiB written and synced", "16 MiB read cold")):
             v = sorted(int(t[k]) for t in times)
             print(f"speed: {name}: median {v[len(v) // 2]} ms, {v[0]} to {v[-1]}, {len(v)} times; failed {sum('FAILED' in t[2] for t in times)}")
+    elif what == "lost":
+        time.sleep(count)
+        look = "/sbin/busybox sh -c 'B=/sbin/busybox; $B cat /proc/uptime /sys/kernel/debug/usb/pump; $B grep -E \"^(usb|clock|wake|event|event_service|rearm|sched) \" /sys/kernel/debug/bkl/tick; $B grep -i timer /proc/interrupts'"
+        g.say(look)
+        time.sleep(6)
+        ok, s = g.pull(0)
+        g.say(look)
+        time.sleep(0.5)
+        print(f"lost: the pull of a stick at rest: {'reclaimed' if ok else 'NOT RECLAIMED'} in {s:.3f} s")
+    elif what == "lamp":
+        time.sleep(3)
+        times, late = [], 0
+        for i in range(count):
+            before = len(control())
+            t0 = time.time()
+            g.say("lamp " + ("f" if i % 2 else "n"))
+            g.wait("load: did: lamp", i + 1, 5)
+            time.sleep(1.5)
+            sent = control()[before:]
+            times += [sent[0] - t0] if sent else []
+            late += not sent
+        print(f"lamp: {len(times)} sent to the keyboard, {late} not within 1.5 s; from the command to the transfer: {worst(times)}")
     elif what == "setup":
         g.wait(r"usbdisk: disk1: mbr", 1)
         g.say("setup")
         g.wait("load: did", 1)
     g.end()
     t = g.text()
-    for l in re.findall(r"^.*(?:load: (?:disk|input: end|STUCK|HUNG|all done)|_us |^passes|FALLBACK|panic|lockdep:|WARN|usb: pump|did: s).*$", t, re.M)[:400]:
+    for l in re.findall(r"^.*(?:load: (?:disk|input: end|STUCK|HUNG|all done)|_us |^passes|^vector|FALLBACK|panic|lockdep:|WARN|usb: pump|did: s).*$", t, re.M)[:400]:
         print(l.strip()[:200])
     if what == "setup":
         w = open(f"{log}.writes", "rb").read()

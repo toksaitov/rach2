@@ -32,7 +32,7 @@ The step left the tick before the locks came, and not after them as the plan has
 | a lost interrupt | a look ten times a second, which wakes `kusbd` | nothing |
 | a stick's disk | `usb-storage` | the SCSI layer's own work |
 
-The big lock is still taken for two kinds of call out of a pass, since the state behind them has no other lock: those into the input layer, a report or a device that comes or goes, and the four calls into a class driver, today the camera's (`usb_call_begin`). It is never waited for under a spinlock. A reader that holds the big lock may wait for a device's mutex, since a wait for a mutex gives the big lock up.
+The big lock is still taken for two kinds of call out of a pass, since the state behind them has no other lock: those into the input layer, a report or a device that comes or goes (a report no longer, since [input.md](input.md)), and the four calls into a class driver, today the camera's (`usb_call_begin`). It is never waited for under a spinlock. A reader that holds the big lock may wait for a device's mutex, since a wait for a mutex gives the big lock up.
 
 `/proc/usb` and `/sys` take one device's mutex and copy, so they wait for the step of one device and never for a pass. The USB [Readme](../../rach2/sys/usb/Readme.md) describes all of it.
 
@@ -52,7 +52,7 @@ The longest stretch with interrupts off in a pass, by a probe in a test build of
 | of these, the wait for the big lock before a report | not told apart | 40 to 44 |
 | longest look or step inside the tick, ms | 4.9 to 6.4 | 0 to 1.2 |
 
-* **What is left is the wait for the big lock before a report.** `bkl_enter` spins with interrupts off for every caller. It goes when the input layer has a lock of its own (94-9.10).
+* **What is left is the wait for the big lock before a report.** `bkl_enter` spins with interrupts off for every caller. It went when the input layer got locks of its own ([input.md](input.md)).
 * The other stretches past 1 ms are 0 to 7 in a guest. Some wait for another processor's answer, when a pass asks whether an interrupt is still on its way (`smp_call`). The rest fall each time in another function that does little. They are taken for the host, which was busy and stopped the processor, without proof.
 * The look's 1.2 ms are, by reading the code, its reads of the root ports' registers, four times a second, each of which leaves the guest. The probe did not separate them there.
 
@@ -81,7 +81,7 @@ In guests with their disks in memory. "Reclaimed" means that the disk of the pul
 | a keyboard and a mouse in use beside 12 pulls | 221 of 221 keys, all motion | 247 of 247 keys, all motion |
 | a stick, a keyboard and a mouse behind two hubs, pulled whole 8 times | 8 | 8 |
 | a camera pulled 10 times while it streams and is set | found again each time | found again each time |
-| every interrupt of the controller lost, 6 pulls | 6, found by the look | 6, found by the look |
+| the controller without message interrupts (`rach2.msidrop`), 6 pulls | 6, by passes each millisecond | 6, by passes each millisecond |
 | the kernel's own shell, 4 pulls | **never reclaimed** | 4, in 0.01 s |
 | three suspends, each ended by a USB key | in 0.043 s | in 0.043 s |
 
@@ -97,7 +97,7 @@ In guests with their disks in memory. "Reclaimed" means that the disk of the pul
 
 ## Left as it is
 
-* The input layer and the camera's driver under the big lock: 94-9.10 and 94-9.11.
+* The camera's driver under the big lock: 94-9.11. The input layer has its own locks since, on `later/input-lock` ([input.md](input.md)).
 * Keys sent while a pulled hub's keyboard is away are lost, before and after.
 * If process 1 ends under the kernel's shell in the moment in which `kusbd` sleeps on a device's mutex, that shell has no USB keyboard. By reading the code: the holders of that mutex copy a record and do not sleep, so it takes a holder stopped in between. No data hangs on it.
 

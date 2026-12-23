@@ -2,7 +2,9 @@
  * runs until the host powers the guest down through the serial port: `disks`
  * writes, reads, mounts and unmounts the sticks, `input` counts keys and motion,
  * `camera` streams from a camera while another process sets its brightness,
- * `setup` sets one stick up, and `idle` does nothing between two readings. */
+ * `setup` sets one stick up, and `idle` does nothing between two readings;
+ * `+hogs` adds two programs that hold the big lock again and again. The line
+ * `lamp n` or `lamp f` lights the USB keyboard's Caps Lock lamp or puts it out. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -10,6 +12,7 @@
 #include <linux/input.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,18 +156,19 @@ static void report(void)
     }
 }
 
-/* Every event device, with what came of it; opened again as devices come. */
-static void input(void)
+/* Every event device, with what came of it; with `again`, opened again as
+ * devices come, which takes the big lock five times a second. */
+static void input(int again)
 {
     struct pollfd p[16];
     char open_[32] = {0};
     int at[16];
     long down = 0, up = 0, moved = 0, expect = -1, wrong = 0, lefts = 0, gone = 0;
     int n = 0, i;
-    double last = now(), said = now();
+    double last = now(), said = now(), began = now(), late = 0;
 
     while (!stop) {
-        if (n == 0 || now() - last > 0.2) {
+        if (n == 0 || (now() - last > 0.2 && (again || now() - began < 1))) {
             for (i = 0; i < 32 && n < 16; i++) {
                 char path[32], name[64] = "";
                 int fd;
@@ -174,6 +178,7 @@ static void input(void)
                 fd = open(path, O_RDONLY | O_NONBLOCK);
                 if (fd < 0) continue;
                 ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+                (void)ioctl(fd, EVIOCSCLOCKID, &(int){CLOCK_MONOTONIC});
                 printf("load: input: %s is %s\n", path, name);
                 open_[i] = 1;
                 p[n].fd = fd;
@@ -191,6 +196,9 @@ static void input(void)
                 long k;
 
                 for (k = 0; k < got / (long)sizeof(e[0]); k++) {
+                    double was = now() - (double)e[k].time.tv_sec - (double)e[k].time.tv_usec / 1e6;
+
+                    if (was > late && now() - began > 1.3) late = was;
                     if (e[k].type == EV_KEY && e[k].code >= KEY_1 && e[k].code <= KEY_9) {
                         if (e[k].value == 1) {
                             down++;
@@ -216,7 +224,7 @@ static void input(void)
             said = now();
         }
     }
-    printf("load: input: end: down %ld up %ld order-broken %ld moved %ld left %ld gone %ld\n", down, up, wrong, moved, lefts, gone);
+    printf("load: input: end: down %ld up %ld order-broken %ld moved %ld left %ld gone %ld, read at most %.0f us after its stamp\n", down, up, wrong, moved, lefts, gone, late * 1e6);
 }
 
 /* The camera's frames, from one stream after another of 40 frames, each read to its
@@ -350,6 +358,37 @@ static void hog(int slot)
     }
 }
 
+/* Light the Caps Lock lamp of the USB keyboard, or put it out, by a write to its
+ * event device, as a program does. */
+static void lamp(int on)
+{
+    char path[32], name[64];
+    struct input_event e = {.type = EV_LED, .code = LED_CAPSL, .value = on};
+    int i, fd;
+
+    for (i = 0; i < 32; i++) {
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        fd = open(path, O_RDWR | O_NONBLOCK);
+        if (fd < 0) continue;
+        name[0] = 0;
+        ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+        if (strstr(name, "USB Keyboard")) (void)!write(fd, &e, sizeof(e));
+        close(fd);
+    }
+    printf("load: did: lamp %d\n", on);
+}
+
+/* Wake the boot processor fifty times a second and do nothing there. */
+static void beat(int slot)
+{
+    cpu_set_t one;
+
+    CPU_ZERO(&one);
+    CPU_SET(0, &one);
+    sched_setaffinity(0, sizeof(one), &one);
+    while (!stop) { usleep(20000); all->turn[slot]++; }
+}
+
 static int sh(const char *cmd)
 {
     int st;
@@ -420,8 +459,9 @@ int main(void)
     printf("load: started at %.3f\n", now());
     if (strstr(line, "load=one")) disks(1);
     if (strstr(line, "load=two")) disks(2);
-    if (strstr(line, "+input")) CHILD(input());
+    if (strstr(line, "+input")) CHILD(input(!strstr(line, "+hogs")));
     for (i = 0; strstr(line, "+hogs") && i < 2; i++) CHILD(hog(nchildren));
+    if (strstr(line, "+beat")) CHILD(beat(nchildren));
     if (strstr(line, "load=camera")) { CHILD(camera(nchildren)); CHILD(brightness(nchildren)); }
     /* A command a line from the host: a shell's, or `counts` or `off`. */
     looked = now();
@@ -447,6 +487,7 @@ int main(void)
         if (!strcmp(cmd, "counts")) report();
         else if (!strcmp(cmd, "setup")) setup();
         else if (!strcmp(cmd, "speed")) speed();
+        else if (!strncmp(cmd, "lamp ", 5)) lamp(cmd[5] == 'n');
         else printf("load: did: status %x\n", sh(cmd));
     }
     for (i = 0; i < nchildren; i++) kill(children[i], SIGTERM);
