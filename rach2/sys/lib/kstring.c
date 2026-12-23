@@ -80,9 +80,9 @@ void k_strtoupper(char *str)
 #define WORD      sizeof(unsigned long)
 /* 0x01 in every byte of a word: ~0 / 0xFF. */
 #define ONES      (~0UL / 0xFFu)
-/* The words up to which a copy is a loop: the string instructions take some 30
- * cycles before their first word. */
-#define FEW_WORDS 16u
+/* The words up to which a copy or a fill is a loop: the string instructions
+ * take some 30 cycles before their first word. */
+#define FEW_WORDS 32u
 
 /* The word at the address `p`. */
 #define WORD_AT(p) (*(const unsigned long *)(const void *)(p))
@@ -198,15 +198,16 @@ void *k_memset(void *ptr, int c, size_t n)
 {
     char *str = (char *)ptr;
 #ifdef KSTRING_WORDS
-    size_t words = n / sizeof(unsigned long);
+    unsigned long fill = (unsigned long)(unsigned char)c * ONES;
+    size_t words = n / WORD;
 
-    if (words) {
-        /* The byte in every byte of a word: ~0 / 0xFF is 0x01 in each. */
-        unsigned long fill = (unsigned long)(unsigned char)c * (~0UL / 0xFFu);
-
+    if (words > FEW_WORDS) {
         arch_fill_words(str, fill, words);
-        str += words * sizeof(unsigned long);
-        n %= sizeof(unsigned long);
+        str += words * WORD;
+        n %= WORD;
+    }
+    for (; n >= WORD; n -= WORD, str += WORD) {
+        *(unsigned long *)(void *)str = fill;
     }
 #endif
     while (n--) {
