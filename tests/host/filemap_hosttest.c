@@ -368,6 +368,18 @@ uintptr_t shmem_resident(const struct shmem *sh, uint32_t pgoff)
     return model_page;
 }
 
+/** `shmem_resident` of each page. */
+uint32_t shmem_resident_run(const struct shmem *sh, uint32_t first, uint32_t count, uintptr_t *phys)
+{
+    uint32_t i, have = 0;
+
+    for (i = 0; i < count; i++) {
+        phys[i] = shmem_resident(sh, first + i);
+        have |= (uint32_t)(phys[i] != 0) << i;
+    }
+    return have;
+}
+
 /** Whether the page's leaf exists: `model_leaf`. */
 int shmem_has_leaf(const struct shmem *sh, uint32_t pgoff)
 {
@@ -410,12 +422,12 @@ void frame_ref(uintptr_t phys)
 }
 
 /** `frame_ref` of each frame of `phys` that `which` names. */
-void frame_ref_some(const uintptr_t *phys, uint32_t which)
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs_each)
 {
-    uint32_t i;
+    uint32_t i, n;
 
     for (i = 0; i < 32u; i++) {
-        if (which & (1u << i)) {
+        for (n = 0; (which & (1u << i)) && n < refs_each; n++) {
             frame_ref(phys[i]);
         }
     }
@@ -512,7 +524,8 @@ int filecache_refault(const struct fd_entry *e, uint32_t pgoff)
 
 /** Count a cache look; on a hit lend MODEL_FRAME, which then holds bytes of
  * 0xa5, for each page asked for that is 0 in `phys`. */
-uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys)
+uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count, uintptr_t *phys,
+                        uint32_t refs_each)
 {
     uint32_t i, lent = 0;
 
@@ -527,9 +540,10 @@ uint32_t filecache_lend(const struct fd_entry *e, uint32_t first, uint32_t count
     for (i = 0; i < count; i++) {
         if (phys[i] == 0) {
             phys[i] = MODEL_FRAME;
-            lent++;
+            lent |= 1u << i;
         }
     }
+    frame_ref_some(phys, lent, refs_each);
     return lent;
 }
 
@@ -1280,9 +1294,10 @@ static void around_rows(struct vm_file *f)
     model_page = 0;
     model_leaf = 1;
     model_cached = 1;
-    adopts = adopts_file = adopts_locked = adopt_runs = bkl_host_takes = 0;
+    adopts = adopts_file = adopts_locked = adopt_runs = bkl_host_takes = refs = 0;
     check(f->around(f, 0, 4, phys, 0) == 4 && phys[0] == MODEL_FRAME && phys[3] == MODEL_FRAME,
           "a fault finds the pages around its own in the cache");
+    check(refs == 8, "each with a reference for the file's pages and one for the mapping");
     check(adopt_runs == 1 && adopts == 4 && adopts_file == 4 && bkl_host_takes == 0 &&
               file_locked == 0,
           "and adds them in one run under the file's lock alone");

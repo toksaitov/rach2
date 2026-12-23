@@ -40,6 +40,12 @@
  * between two of `fc_lock_run`'s, and checks that each frame left over is
  * freed once.
  *
+ * The lending row lends the pages of a file in one run (`fc_lend`), with the
+ * references asked for: the pages of `phys` that are not 0, a page still
+ * locked for its read and every page of a file that changed are left as
+ * they are, and the pages lent end at the young end of the use order, in
+ * the file's order, whether they lay there side by side or apart.
+ *
  * The batch rows set a batch of four pages, so that the drops cross
  * several holds of `fc_lock`. The interrupt flag's model clears the flag at
  * each save and puts back what was saved at each restore, and counts the
@@ -118,12 +124,12 @@ void frame_ref(uintptr_t phys)
 }
 
 /** `frame_ref` of each frame of `phys` that `which` names. */
-void frame_ref_some(const uintptr_t *phys, uint32_t which)
+void frame_ref_some(const uintptr_t *phys, uint32_t which, uint32_t refs_each)
 {
-    uint32_t i;
+    uint32_t i, n;
 
     for (i = 0; i < 32u; i++) {
-        if (which & (1u << i)) {
+        for (n = 0; (which & (1u << i)) && n < refs_each; n++) {
             frame_ref(phys[i]);
         }
     }
@@ -646,7 +652,7 @@ static void row_readahead_locks(void)
           "a window's pages go into the cache locked, its mark among them");
     check(!reads_as(&file_b, 0, 0) && !reads_as(&file_b, 0, RA_FILL),
           "a locked page is not read from the cache");
-    check(fc_file_of(&mount, &file_b, &f) && fc_lend(&f, 0, 2, lent) == 0 && lent[0] == 0,
+    check(fc_file_of(&mount, &file_b, &f) && fc_lend(&f, 0, 2, lent, 1) == 0 && lent[0] == 0,
           "nor lent to a mapping");
     ra_started = 0;
     fc_read_async(NULL, &f, 0, 2, FC_NO_MARK, filecache_epoch(&mount, &file_b));
@@ -1229,6 +1235,79 @@ static void row_holds_frame(void)
     check(!filecache_holds(&mount, f.ino, 0, phys), "and lets it go when it is dropped");
 }
 
+/** Whether the use order is the pages `want[i]` of the files `of[i]`, from
+ * the oldest on, the same both ways. */
+static int use_order(struct fake_file *const *of, const uint32_t *want, uint32_t n)
+{
+    const struct fc_page *p = oldest, *before = NULL;
+    uint32_t i;
+
+    for (i = 0; i < n; i++, before = p, p = p->younger) {
+        if (!p || p->older != before || p->file->ino != of[i]->ino || p->pgoff != want[i]) {
+            return 0;
+        }
+    }
+    return !p && youngest == before;
+}
+
+/** A run of a file's pages is lent as one page after the other would be. */
+static void row_lend_run(void)
+{
+    struct fake_file *const by_file[2][5] = {{&file_c, &file_c, &file_a, &file_a, &file_a},
+                                             {&file_a, &file_a, &file_a, &file_c, &file_c}};
+    struct fake_file *const apart[5] = {&file_a, &file_c, &file_c, &file_a, &file_a};
+    static const uint32_t pages_of[3][5] = {{0, 1, 0, 1, 2}, {0, 1, 2, 0, 1}, {0, 0, 1, 1, 2}};
+    uintptr_t phys[3] = {0, 0, 0};
+    struct fc_file a, c;
+    struct fc_page *p;
+    uint32_t i;
+
+    if (!insert_page(&file_c, 0, 1, 0) || !insert_page(&file_a, 0, 2, 0) ||
+        !insert_page(&file_a, 1, 3, 0) || !insert_page(&file_c, 1, 4, 0) ||
+        !insert_page(&file_a, 2, 5, 0) || !fc_file_of(&mount, &file_a, &a) ||
+        !fc_file_of(&mount, &file_c, &c)) {
+        check(0, "the pages of the lending row are kept");
+        return;
+    }
+    check(fc_lend(&a, 0, 3, phys, 2) == 7u && use_order(by_file[0], pages_of[0], 5),
+          "the pages lent are the youngest, in the file's order");
+    for (i = 0; i < 3; i++) {
+        p = fc_lookup(&a, i);
+        check(p && phys[i] == fc_phys(p) && frame_refs[frame_index(phys[i])] == 3,
+              "each has the references asked for beside the cache's");
+        free_frame(phys[i]);
+        free_frame(phys[i]);
+        phys[i] = 0;
+    }
+    check(fc_lend(&c, 0, 3, phys, 1) == 3u && phys[2] == 0 && use_order(by_file[1], pages_of[1], 5),
+          "the oldest pages move too, and a page the cache has not is 0");
+    free_frame(phys[0]);
+    free_frame(phys[1]);
+    phys[0] = 0x123000u;
+    phys[1] = 0;
+    check(fc_lend(&a, 0, 3, phys, 1) == 6u && phys[0] == 0x123000u &&
+              use_order(apart, pages_of[2], 5),
+          "a page the caller has is neither lent nor moved");
+    free_frame(phys[1]);
+    free_frame(phys[2]);
+    phys[0] = phys[1] = phys[2] = 0;
+    p = fc_lookup(&a, 1);
+    if (p) {
+        p->pfn |= FC_LOCK;
+        check(fc_lend(&a, 0, 3, phys, 1) == 5u && phys[1] == 0,
+              "a page still being read is not lent");
+        p->pfn &= ~FC_LOCK;
+        free_frame(phys[0]);
+        free_frame(phys[2]);
+        phys[0] = phys[2] = 0;
+    }
+    file_a.mtime++;
+    check(fc_file_of(&mount, &file_a, &a) && fc_lend(&a, 0, 3, phys, 1) == 0 && phys[0] == 0,
+          "no page of a file that changed is lent");
+    filecache_forget(&mount, &file_a);
+    filecache_forget(&mount, &file_c);
+}
+
 int main(void)
 {
     mount.type = &vfs_ext2_type;
@@ -1261,6 +1340,7 @@ int main(void)
           "which has the new page and not the old");
 
     row_holds_frame();
+    row_lend_run();
     row_readahead_locks();
     row_done_free();
     row_lock_run_fail();
