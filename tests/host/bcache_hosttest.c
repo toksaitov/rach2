@@ -979,6 +979,28 @@ static void last_rows(void)
     bcache_invalidate(&vast);
 }
 
+/**
+ * Check that the mark of a failed write ends with the block: an unmount
+ * drops a block of `vast` whose write failed, and the next block that its
+ * buffer holds is written by a shrink like any other.
+ */
+static void failed_reuse_rows(void)
+{
+    uint32_t written = 0;
+
+    bcache_invalidate(&vast);
+    dirty_for(&vast, 42, 0, 0);
+    fail_lba = 42 * 8;
+    check(bcache_sync(&vast) == -5, "a block's write fails");
+    fail_lba = 0;
+    check(bcache_drop(&vast) == 1, "and an unmount drops the block");
+    dirty_for(&vast, 43, 0, 0);
+    bcache_shrink(0xFFFFFFFFu, 1, &written);
+    check(written == 1 && !dirty_now(&vast, 43),
+          "and a shrink writes the next block that its buffer holds");
+    (void)bcache_drop(&vast);
+}
+
 /* The blocks `waiting_rows` orders after its block 100, one more than a
  * round of `bcache_sync_waiting` gathers. */
 #define WAITING_ROW_BLOCKS (BCACHE_WAITING + 2)
@@ -2590,6 +2612,7 @@ static void writeback_rows(void)
     ordered_flush_rows();
     flush_skip_rows();
     last_rows();
+    failed_reuse_rows();
     waiting_rows();
     follow_rows();
     names_old_rows();
