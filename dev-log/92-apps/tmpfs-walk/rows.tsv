@@ -1,0 +1,149 @@
+pair	kernel	where	call	path	middle	least	most
+1	95ec8b117	plain	stat	/rt/usr/lib/x86/file	0.789	0.713	0.854
+1	95ec8b117	plain	access	/rt/usr/lib/x86/file	0.709	0.648	0.801
+1	95ec8b117	plain	readlink	/rt/usr/lib/x86/link	0.769	0.714	0.811
+1	95ec8b117	plain	openat+close	/rt/usr/lib/x86/file	1.380	0.984	1.523
+1	95ec8b117	plain	stat	/rt/usr/lib/x86/none	0.603	0.486	0.696
+1	95ec8b117	plain	openat+close	/rt/usr/lib/x86/none	0.828	0.792	0.935
+1	95ec8b117	plainlong	stat	/rt/usr/lib/over/plain	2.914	2.829	3.037
+1	95ec8b117	plainlong	openat+close	/rt/usr/lib/over/plain	3.881	3.719	4.344
+1	95ec8b117	usr	stat	/usr/lib/x86/file	1.120	0.880	1.158
+1	95ec8b117	usr	access	/usr/lib/x86/file	1.166	1.142	1.242
+1	95ec8b117	usr	readlink	/usr/lib/x86/link	1.210	0.907	1.297
+1	95ec8b117	usr	openat+close	/usr/lib/x86/file	2.149	1.630	3.271
+1	95ec8b117	usr	stat	/usr/lib/x86/none	0.979	0.778	1.073
+1	95ec8b117	usr	openat+close	/usr/lib/x86/none	1.462	1.122	1.568
+1	95ec8b117	liblink	stat	/lib/x86/file	1.341	1.240	2.625
+1	95ec8b117	liblink	access	/lib/x86/file	1.254	0.884	1.471
+1	95ec8b117	liblink	readlink	/lib/x86/link	1.564	0.811	1.644
+1	95ec8b117	liblink	openat+close	/lib/x86/file	2.482	2.349	3.773
+1	95ec8b117	liblink	stat	/lib/x86/none	1.181	1.048	1.237
+1	95ec8b117	liblink	openat+close	/lib/x86/none	1.537	1.096	1.924
+1	95ec8b117	run/host	stat	/run/host/usr/lib/x86/file	1.323	0.980	1.424
+1	95ec8b117	run/host	access	/run/host/usr/lib/x86/file	1.325	0.931	1.500
+1	95ec8b117	run/host	readlink	/run/host/usr/lib/x86/link	1.279	1.195	1.558
+1	95ec8b117	run/host	openat+close	/run/host/usr/lib/x86/file	2.452	2.166	2.637
+1	95ec8b117	run/host	stat	/run/host/usr/lib/x86/none	1.149	0.934	1.275
+1	95ec8b117	run/host	openat+close	/run/host/usr/lib/x86/none	1.584	1.396	1.741
+1	95ec8b117	override	stat	/usr/lib/over/file	2.016	1.427	2.195
+1	95ec8b117	override	access	/usr/lib/over/file	1.914	1.216	2.186
+1	95ec8b117	override	openat+close	/usr/lib/over/file	3.123	2.990	3.309
+1	95ec8b117	long	stat	/usr/lib/over/long	2.299	2.038	2.484
+1	95ec8b117	long	access	/usr/lib/over/long	2.356	1.525	2.635
+1	95ec8b117	long	readlink	/usr/lib/over/long	1.149	0.841	1.576
+1	95ec8b117	long	openat+close	/usr/lib/over/long	3.605	3.372	3.880
+1	95ec8b117	tmpfs	readlink	/lib	0.636	0.496	0.693
+1	95ec8b117	tmpfs	stat	/etc	0.734	0.677	0.844
+1	95ec8b117	tmpfs	stat	/etc/none	0.733	0.580	0.918
+1	95ec8b117	tmpfs	openat+close	/etc/none	1.098	1.041	1.177
+1	before the last repairs	plain	stat	/rt/usr/lib/x86/file	0.838	0.785	0.967
+1	before the last repairs	plain	access	/rt/usr/lib/x86/file	0.748	0.635	0.833
+1	before the last repairs	plain	readlink	/rt/usr/lib/x86/link	0.627	0.560	0.903
+1	before the last repairs	plain	openat+close	/rt/usr/lib/x86/file	1.458	1.328	1.600
+1	before the last repairs	plain	stat	/rt/usr/lib/x86/none	0.685	0.618	0.763
+1	before the last repairs	plain	openat+close	/rt/usr/lib/x86/none	0.863	0.775	1.325
+1	before the last repairs	plainlong	stat	/rt/usr/lib/over/plain	1.702	1.498	1.840
+1	before the last repairs	plainlong	openat+close	/rt/usr/lib/over/plain	2.326	2.206	2.560
+1	before the last repairs	usr	stat	/usr/lib/x86/file	0.800	0.737	0.941
+1	before the last repairs	usr	access	/usr/lib/x86/file	0.676	0.481	0.775
+1	before the last repairs	usr	readlink	/usr/lib/x86/link	0.696	0.474	0.787
+1	before the last repairs	usr	openat+close	/usr/lib/x86/file	1.548	1.449	1.630
+1	before the last repairs	usr	stat	/usr/lib/x86/none	0.632	0.564	0.672
+1	before the last repairs	usr	openat+close	/usr/lib/x86/none	0.775	0.735	0.822
+1	before the last repairs	liblink	stat	/lib/x86/file	0.936	0.815	1.028
+1	before the last repairs	liblink	access	/lib/x86/file	0.855	0.773	0.902
+1	before the last repairs	liblink	readlink	/lib/x86/link	0.829	0.629	0.964
+1	before the last repairs	liblink	openat+close	/lib/x86/file	1.701	1.539	1.821
+1	before the last repairs	liblink	stat	/lib/x86/none	0.777	0.726	0.853
+1	before the last repairs	liblink	openat+close	/lib/x86/none	0.933	0.650	1.084
+1	before the last repairs	run/host	stat	/run/host/usr/lib/x86/file	0.911	0.830	1.051
+1	before the last repairs	run/host	access	/run/host/usr/lib/x86/file	0.778	0.545	0.834
+1	before the last repairs	run/host	readlink	/run/host/usr/lib/x86/link	0.576	0.552	0.858
+1	before the last repairs	run/host	openat+close	/run/host/usr/lib/x86/file	1.613	1.108	1.778
+1	before the last repairs	run/host	stat	/run/host/usr/lib/x86/none	0.742	0.699	0.819
+1	before the last repairs	run/host	openat+close	/run/host/usr/lib/x86/none	0.968	0.868	1.149
+1	before the last repairs	override	stat	/usr/lib/over/file	1.332	1.019	1.548
+1	before the last repairs	override	access	/usr/lib/over/file	1.270	1.196	1.515
+1	before the last repairs	override	openat+close	/usr/lib/over/file	2.196	2.042	2.376
+1	before the last repairs	long	stat	/usr/lib/over/long	1.653	1.573	1.756
+1	before the last repairs	long	access	/usr/lib/over/long	1.566	1.464	1.656
+1	before the last repairs	long	readlink	/usr/lib/over/long	0.816	0.795	0.863
+1	before the last repairs	long	openat+close	/usr/lib/over/long	2.452	2.326	2.694
+1	before the last repairs	tmpfs	readlink	/lib	0.247	0.219	0.398
+1	before the last repairs	tmpfs	stat	/etc	0.950	0.834	1.157
+1	before the last repairs	tmpfs	stat	/etc/none	0.370	0.355	0.435
+1	before the last repairs	tmpfs	openat+close	/etc/none	0.594	0.527	0.656
+3	95ec8b117	plain	stat	/rt/usr/lib/x86/file	0.805	0.702	0.858
+3	95ec8b117	plain	access	/rt/usr/lib/x86/file	0.801	0.706	0.830
+3	95ec8b117	plain	readlink	/rt/usr/lib/x86/link	0.525	0.500	0.841
+3	95ec8b117	plain	openat+close	/rt/usr/lib/x86/file	1.429	0.962	1.562
+3	95ec8b117	plain	stat	/rt/usr/lib/x86/none	0.666	0.448	0.714
+3	95ec8b117	plain	openat+close	/rt/usr/lib/x86/none	0.844	0.810	0.869
+3	95ec8b117	plainlong	stat	/rt/usr/lib/over/plain	2.859	1.876	3.188
+3	95ec8b117	plainlong	openat+close	/rt/usr/lib/over/plain	4.050	3.197	4.279
+3	95ec8b117	usr	stat	/usr/lib/x86/file	1.141	1.118	1.169
+3	95ec8b117	usr	access	/usr/lib/x86/file	1.129	0.777	2.467
+3	95ec8b117	usr	readlink	/usr/lib/x86/link	1.253	1.088	1.304
+3	95ec8b117	usr	openat+close	/usr/lib/x86/file	2.321	1.650	2.531
+3	95ec8b117	usr	stat	/usr/lib/x86/none	0.990	0.592	1.024
+3	95ec8b117	usr	openat+close	/usr/lib/x86/none	1.443	1.400	1.573
+3	95ec8b117	liblink	stat	/lib/x86/file	1.333	1.279	1.394
+3	95ec8b117	liblink	access	/lib/x86/file	1.312	1.293	1.344
+3	95ec8b117	liblink	readlink	/lib/x86/link	1.315	1.284	1.349
+3	95ec8b117	liblink	openat+close	/lib/x86/file	2.432	2.336	2.699
+3	95ec8b117	liblink	stat	/lib/x86/none	1.198	1.150	1.306
+3	95ec8b117	liblink	openat+close	/lib/x86/none	1.748	1.057	1.828
+3	95ec8b117	run/host	stat	/run/host/usr/lib/x86/file	1.354	1.256	1.421
+3	95ec8b117	run/host	access	/run/host/usr/lib/x86/file	1.107	0.789	1.376
+3	95ec8b117	run/host	readlink	/run/host/usr/lib/x86/link	1.373	1.343	1.498
+3	95ec8b117	run/host	openat+close	/run/host/usr/lib/x86/file	2.464	2.422	2.557
+3	95ec8b117	run/host	stat	/run/host/usr/lib/x86/none	1.179	1.154	3.297
+3	95ec8b117	run/host	openat+close	/run/host/usr/lib/x86/none	1.624	1.609	1.657
+3	95ec8b117	override	stat	/usr/lib/over/file	1.963	1.424	2.679
+3	95ec8b117	override	access	/usr/lib/over/file	1.588	1.207	2.169
+3	95ec8b117	override	openat+close	/usr/lib/over/file	3.126	1.987	3.483
+3	95ec8b117	long	stat	/usr/lib/over/long	2.285	2.273	2.662
+3	95ec8b117	long	access	/usr/lib/over/long	2.320	1.886	2.408
+3	95ec8b117	long	readlink	/usr/lib/over/long	1.351	1.275	1.626
+3	95ec8b117	long	openat+close	/usr/lib/over/long	3.424	2.290	3.506
+3	95ec8b117	tmpfs	readlink	/lib	0.607	0.355	0.715
+3	95ec8b117	tmpfs	stat	/etc	0.717	0.687	0.755
+3	95ec8b117	tmpfs	stat	/etc/none	0.637	0.617	0.697
+3	95ec8b117	tmpfs	openat+close	/etc/none	1.132	1.060	1.395
+3	e55f5361c	plain	stat	/rt/usr/lib/x86/file	0.797	0.753	0.880
+3	e55f5361c	plain	access	/rt/usr/lib/x86/file	0.739	0.664	0.918
+3	e55f5361c	plain	readlink	/rt/usr/lib/x86/link	0.747	0.728	0.842
+3	e55f5361c	plain	openat+close	/rt/usr/lib/x86/file	0.975	0.947	1.439
+3	e55f5361c	plain	stat	/rt/usr/lib/x86/none	0.707	0.647	0.770
+3	e55f5361c	plain	openat+close	/rt/usr/lib/x86/none	0.907	0.830	1.087
+3	e55f5361c	plainlong	stat	/rt/usr/lib/over/plain	1.649	1.591	1.861
+3	e55f5361c	plainlong	openat+close	/rt/usr/lib/over/plain	2.266	2.237	2.503
+3	e55f5361c	usr	stat	/usr/lib/x86/file	0.758	0.732	1.053
+3	e55f5361c	usr	access	/usr/lib/x86/file	0.678	0.656	0.707
+3	e55f5361c	usr	readlink	/usr/lib/x86/link	0.700	0.683	0.712
+3	e55f5361c	usr	openat+close	/usr/lib/x86/file	1.531	1.484	1.614
+3	e55f5361c	usr	stat	/usr/lib/x86/none	0.582	0.404	0.613
+3	e55f5361c	usr	openat+close	/usr/lib/x86/none	0.580	0.544	0.853
+3	e55f5361c	liblink	stat	/lib/x86/file	0.918	0.604	1.118
+3	e55f5361c	liblink	access	/lib/x86/file	0.906	0.844	0.967
+3	e55f5361c	liblink	readlink	/lib/x86/link	0.993	0.564	1.052
+3	e55f5361c	liblink	openat+close	/lib/x86/file	1.786	1.445	2.182
+3	e55f5361c	liblink	stat	/lib/x86/none	0.814	0.737	0.835
+3	e55f5361c	liblink	openat+close	/lib/x86/none	0.883	0.623	1.045
+3	e55f5361c	run/host	stat	/run/host/usr/lib/x86/file	0.893	0.598	1.029
+3	e55f5361c	run/host	access	/run/host/usr/lib/x86/file	0.825	0.661	0.888
+3	e55f5361c	run/host	readlink	/run/host/usr/lib/x86/link	0.882	0.729	1.259
+3	e55f5361c	run/host	openat+close	/run/host/usr/lib/x86/file	1.813	1.100	1.853
+3	e55f5361c	run/host	stat	/run/host/usr/lib/x86/none	0.765	0.697	0.803
+3	e55f5361c	run/host	openat+close	/run/host/usr/lib/x86/none	0.959	0.922	1.326
+3	e55f5361c	override	stat	/usr/lib/over/file	1.365	1.330	1.395
+3	e55f5361c	override	access	/usr/lib/over/file	1.276	1.259	1.310
+3	e55f5361c	override	openat+close	/usr/lib/over/file	2.149	1.439	2.597
+3	e55f5361c	long	stat	/usr/lib/over/long	1.641	1.604	1.662
+3	e55f5361c	long	access	/usr/lib/over/long	1.559	1.113	1.624
+3	e55f5361c	long	readlink	/usr/lib/over/long	0.859	0.839	0.933
+3	e55f5361c	long	openat+close	/usr/lib/over/long	2.497	1.634	2.743
+3	e55f5361c	tmpfs	readlink	/lib	0.383	0.343	0.395
+3	e55f5361c	tmpfs	stat	/etc	0.935	0.796	0.988
+3	e55f5361c	tmpfs	stat	/etc/none	0.355	0.251	0.395
+3	e55f5361c	tmpfs	openat+close	/etc/none	0.441	0.357	0.569
