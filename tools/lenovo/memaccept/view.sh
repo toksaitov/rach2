@@ -2,7 +2,7 @@
 # view.sh: a throwaway view of an account's home, in which memaccept's case 1
 # runs the owner's programs and nothing of the owner's is written.
 #
-#   sh view.sh start [-e] VIEW OWNER RUN
+#   sh view.sh start [-e] VIEW OWNER RUN [UNITY]
 #   sh view.sh in [-s] VIEW COMMAND [ARG...]
 #   sh view.sh stop VIEW
 #   sh view.sh written OWNER STAMP LIST
@@ -77,8 +77,25 @@ hide()
     mount -t tmpfs -o "mode=$2,uid=$3,size=16m" tmpfs "$1" || fail "$1 could not be hidden"
 }
 
-# hold VIEW OWNER RUN EMPTY: in the new namespaces, make the mounts, say so in
-# VIEW/ready, and sleep until `stop`. S keeps the mounts that a read-only bind
+# clear_locks HOME UNITY: remove stale single-instance files in the overlay.
+# Resolve each directory first, since a profile may contain symbolic links.
+clear_locks()
+{
+    lock_home=$1 project=$2
+    for profile in "$lock_home"/.config/JetBrains/* "$lock_home"/.cache/JetBrains/* \
+        "$lock_home"/.local/share/JetBrains/* "$lock_home"/.config/unity3d \
+        "$lock_home"/.config/unityhub "$project/Temp"; do
+        case ${profile##*/} in Rider* | CLion* | IntelliJIdea* | IdeaIC* | unity3d | unityhub | Temp) ;; *) continue ;; esac
+        [ -d "$profile" ] || continue
+        resolved=$(realpath -e "$profile") || return 1
+        case $resolved in "$lock_home"/*) ;; *) continue ;; esac
+        rm -f -- "$resolved/.lock" "$resolved/.port" "$resolved/.pid" || return 1
+        [ "$profile" != "$project/Temp" ] || rm -f -- "$resolved/UnityLockfile" || return 1
+    done
+}
+
+# hold VIEW OWNER RUN EMPTY UNITY: make the mounts in the new namespaces, say
+# so in VIEW/ready, and sleep until `stop`. S keeps the mounts a read-only bind
 # of /data would cover.
 hold()
 {
@@ -123,6 +140,7 @@ hold()
     done
 
     if [ -z "$empty" ]; then
+        clear_locks "$home" "${5:-$home/Ball}" || fail "the view's stale program locks could not be removed"
         vdf=$home/.local/share/Steam/config/loginusers.vdf
         if [ -f "$vdf" ]; then
             runuser -u "$owner" -- sed -i \
@@ -184,8 +202,8 @@ do_start()
         empty=1
         shift
     }
-    [ $# -eq 3 ] || usage
-    v=$1 owner=$2 run=$3
+    { [ $# -eq 3 ] || [ $# -eq 4 ]; } || usage
+    v=$1 owner=$2 run=$3 unity=${4:-}
     home=$(home_of "$owner")
     [ -n "$home" ] && [ -d "$home" ] || fail "$owner has no home"
     [ "$(id -u "$owner")" -ge 1000 ] || fail "$owner is a system account"
@@ -207,7 +225,7 @@ do_start()
     # The inner shell expands its words, and net is an option or none.
     # shellcheck disable=SC2016,SC2086
     sh -c 'echo $$ > "$1" && shift && exec "$@"' sh "$CG/${v##*/}/cgroup.procs" \
-        unshare -m $net --propagation private sh "$0" hold "$v" "$owner" "$run" "$empty" \
+        unshare -m $net --propagation private sh "$0" hold "$v" "$owner" "$run" "$empty" "$unity" \
         > "$v/log" 2>&1 < /dev/null &
     p=$!
     i=0

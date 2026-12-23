@@ -447,6 +447,27 @@ sshfig()
         END { printf "%d %d %.2f\n", n, f, m }' "$out/ssh.log"
 }
 
+# logintimes S E TURN: the login durations by start time, split at the filler.
+# Percentiles use nearest rank, except the median averages the middle pair.
+logintimes()
+{
+    awk -v s="$1" -v e="$2" -v turn="$3" '$1 >= s && $1 < e && $2 <= e {
+        print ($1 < turn ? 1 : 2), $2 - $1, $3 }' "$out/ssh.log" |
+        sort -k1,1n -k2,2n | awk '
+        { n[$1]++; t[$1,n[$1]] = $2; failed[$1] += ($3 != 0)
+          for (i = 1; i <= 3; i++) over[$1,i] += ($2 > i) }
+        END {
+            for (p = 1; p <= 2; p++) {
+                label = p == 1 ? "before the filler" : "from the filler on"
+                k = n[p]
+                if (!k) { printf "| %s | 0 | - | - | - |\n", label; continue }
+                median = (t[p,int((k + 1) / 2)] + t[p,int(k / 2) + 1]) / 2
+                rank = int((99 * k + 99) / 100)
+                printf "| %s | %d, %d | %.2f s | %.2f s | %d, %d, %d |\n", label, k, failed[p], median, t[p,rank], over[p,1], over[p,2], over[p,3]
+            }
+        }'
+}
+
 # rdpfig S E: the connections that overlapped [S, E] and those of them that
 # were dropped in it: `COUNT DROPPED`. A connection is dropped when it ends.
 rdpfig()
@@ -493,7 +514,10 @@ while read -r n s e; do
     elif [ "$n" = 1 ]; then
         why="${why:+$why, }no remote desktop probe"
     fi
-    if [ -n "$why" ]; then
+    if [ "${machine%%:*}" = INCONCLUSIVE ] && [ "$n" = 1 ] && echo "$machine" | grep -q 'did not compute enough; the run does not count'; then
+        verdict=INCONCLUSIVE
+        [ $status -ne 0 ] || status=1
+    elif [ -n "$why" ]; then
         verdict="FAIL ($why)"
         [ $status -ne 0 ] || status=1
     elif [ "${machine%%:*}" = INCONCLUSIVE ]; then
@@ -504,6 +528,18 @@ while read -r n s e; do
     fi
     echo "| $n $name | $verdict | $machine | $pg | $sf | $rf |" >> "$out/summary.txt"
 done < "$out/windows"
+if grep -q '^1 ' "$out/windows"; then
+    read -r _ s e << EOF
+$(grep '^1 ' "$out/windows" | head -n 1)
+EOF
+    turn=$(sed -n 's/^memaccept: case 1: filler at //p' "$out/case-1.txt")
+    {
+        echo
+        echo '| Part | SSH logins, failed | Median | 99th percentile | Over 1, 2, 3 s |'
+        echo '|---|---|---|---|---|'
+        logintimes "$s" "$e" "${turn:-$e}"
+    } >> "$out/summary.txt"
+fi
 for n in $(echo "$cases" | tr , ' '); do
     grep -q "^$n " "$out/windows" || {
         echo "| $n | not run | ${stopped:-} | | | |" >> "$out/summary.txt"

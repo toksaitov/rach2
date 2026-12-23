@@ -393,6 +393,7 @@ begin=\$(date +%s)
 touch '$work/begin'
 setsid sh '$work/editor.sh' > '$out/editor.out' 2>&1 &
 editor=\$!
+echo \$editor > '$out/program.pid'
 hubbed=''
 # The keyring's prompt asks for the account's password: picture it and stop.
 asked()

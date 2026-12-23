@@ -41,7 +41,9 @@
 #             unless given. UNITY is the Unity project, RIDER and CLION a
 #             solution and a project, or `-` for what each opens by itself.
 #             Every program must last to the end, no process be killed, swap
-#             be used and the tmpfs read back whole. The programs run in a
+#             be used and the tmpfs read back whole. After 120 s each must
+#             have used its minimum processor time, or the run is inconclusive.
+#             The programs run in a
 #             throwaway view of the owner's home (view.sh), with the loopback
 #             interface alone, and no file of the real home may be newer than
 #             the case's start at its end. With no owner's account,
@@ -617,6 +619,37 @@ prompts()
         cut -d' ' -f6- | grep -i -E "$TITLES"
 }
 
+# workload_cpu OUT: each program's processor seconds, including its session's
+# live processes and the children they have waited for. The session starts
+# with the program, after the compositor and the graphics probe have started.
+workload_cpu()
+{
+    hz=$(getconf CLK_TCK) || return 1
+    cat /proc/[0-9]*/stat 2> /dev/null |
+        awk -v hz="$hz" -v dir="$1" '
+            BEGIN {
+                n = split("unity rider clion steam", apps)
+                for (i = 1; i <= n; i++) {
+                    f = dir "/" apps[i] "/program.pid"
+                    if ((getline sid < f) > 0 && sid > 0) name[sid] = apps[i]
+                    close(f)
+                }
+            }
+            {
+                pid = $1; sub(/^.*\) /, "")
+                parent[pid] = $2; session[pid] = $4
+                ticks[pid] = $12 + $13 + $14 + $15
+            }
+            END {
+                for (pid in ticks) {
+                    p = pid
+                    while (p > 1 && !(session[p] in name) && p in parent && parent[p] != p) p = parent[p]
+                    if (session[p] in name) total[name[session[p]]] += ticks[pid]
+                }
+                for (i = 1; i <= n; i++) printf "%s %.2f\n", apps[i], total[apps[i]] / hz
+            }'
+}
+
 do_workload()
 {
     [ $# -eq 4 ] || [ $# -eq 6 ] || fail "usage: target.sh DIR workload SECONDS UNITY RIDER CLION [TMPFS CYCLER]"
@@ -636,7 +669,7 @@ do_workload()
         case $p in *..*) why="${why:+$why; }a plain path, please: $p" ;; esac
     done
     [ -n "$alone" ] || [ "$(space)" -ge 4096 ] || why="${why:+$why; }$(space) MiB free for the view's scratch, which needs 4096"
-    [ -n "$why" ] || [ -n "$alone" ] || view_begin || why=$view_why
+    [ -n "$why" ] || [ -n "$alone" ] || view_begin "$unity" || why=$view_why
     if [ -n "$why" ]; then
         verdict "$why" "nothing was started"
         return 0
@@ -644,7 +677,7 @@ do_workload()
     kill0=$(vmstat oom_kill)
     t0=$(cut -d' ' -f1 /proc/uptime)
     bg sample "$w/samples"
-    half=$((seconds / 2)) heavy='' prompt='' asks='' looks=0 full='' elapsed=0 cycler=''
+    half=$((seconds / 2)) heavy='' prompt='' asks='' looks=0 full='' elapsed=0 cycler='' cpu_checked='' idle=''
     if [ -n "$alone" ]; then
         half=0
         say "case 1: no owner's account: the loads alone, for $seconds s"
@@ -669,6 +702,7 @@ do_workload()
     while [ "$elapsed" -lt "$seconds" ] || [ -n "$asks" ]; do
         if [ -z "$heavy" ] && [ "$elapsed" -ge "$half" ]; then
             heavy=1
+            say "case 1: filler at $(date +%s.%N)"
             mkdir -p "$w/tmpfs"
             mount -t tmpfs -o size=$((tmpfs_mib + 152))m memaccept "$w/tmpfs" && mounts="$w/tmpfs $mounts"
             "$ML" fill "$w/tmpfs/fill" "$tmpfs_mib" 11 > "$w/tmpfs.out" 2>&1
@@ -678,13 +712,30 @@ do_workload()
         fi
         # A wait, which the watcher's TERM ends at once, as a sleep's would
         # not.
-        bg sleep 30
+        delay=30
+        if [ -z "$alone$cpu_checked" ] && [ "$elapsed" -lt 120 ] && [ "$elapsed" -gt 90 ]; then
+            delay=$((120 - elapsed))
+        fi
+        bg sleep "$delay"
         wait "$BG"
         unkid "$BG"
         # By the clock, since the fill and the checks for prompts take time
         # of their own, and the programs' desktops end at SECONDS + 300 by it.
         elapsed=$(awk -v t0="$t0" '{ printf "%d", $1 - t0 }' /proc/uptime)
         [ -z "$alone" ] || continue
+        if [ -z "$cpu_checked" ] && [ "$elapsed" -ge 120 ]; then
+            cpu_checked=1
+            workload_cpu "$w" > "$w/program-cpu.txt" || idle='unity, rider, clion, steam'
+            while read -r app used; do
+                case $app in rider | clion) minimum=20 ;; *) minimum=10 ;; esac
+                say "case 1: at $elapsed s: $app used $used processor s (minimum $minimum)"
+                awk -v used="$used" -v min="$minimum" 'BEGIN { exit !(used >= min) }' || idle="${idle:+$idle, }$app"
+            done < "$w/program-cpu.txt"
+            if [ -n "$idle" ]; then
+                say "case 1: $idle did not compute enough; the run does not count"
+                break
+            fi
+        fi
         # Steam's client shows its sign-in window for 5 s as it starts offline,
         # and longer under load, so a window asks once five looks in a row,
         # two minutes, have found it.
@@ -723,7 +774,7 @@ do_workload()
     fi
     statuses=none
     if [ -z "$alone" ]; then
-        [ -z "$prompt$full" ] || kill -TERM "$unity_pid" 2> /dev/null
+        [ -z "$prompt$full$idle" ] || kill -TERM "$unity_pid" 2> /dev/null
         for p in $unity_pid $rider_pid $clion_pid $steam_pid; do
             wait "$p"
             eval "rc_$p=\$?"
@@ -767,7 +818,11 @@ do_workload()
     view_end
     [ -z "$view_why" ] || why="${why:+$why; }$view_why"
     [ -n "$alone" ] || figures="$figures; $view_figures"
-    verdict "$why" "$figures"
+    if [ -n "$idle" ] && [ -z "$view_why$kills$faults" ]; then
+        verdict "$idle did not compute enough; the run does not count" "$figures" inconclusive
+    else
+        verdict "$why" "$figures"
+    fi
     [ -z "$prompt" ] || exit 4
 }
 

@@ -290,6 +290,7 @@ cd
 begin=\$(date +%s)
 setsid sh '$work/program.sh' > '$out/program.out' 2>&1 &
 program=\$!
+echo \$program > '$out/program.pid'
 while kill -0 \$program 2> /dev/null && [ \$((\$(date +%s) - begin)) -lt $seconds ] && [ ! -e '$out/stop' ]; do
     sleep 1
 done
