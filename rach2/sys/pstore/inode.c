@@ -435,7 +435,8 @@ static const struct vfs_ops pstore_vops = {
     ps_lookup,   0,                                                                /* lookup_rest */
     ps_hold,     ps_put,  ps_getattr, ps_setattr, ps_open, ps_release, ps_read, 0, /* write */
     ps_truncate, 0,                                                                /* fsync */
-    ps_readdir,  0,                                                                /* create */
+    ps_readdir,  0,                                                                /* iterate */
+    0,                                                                             /* create */
     ps_unlink,   0,                                                                /* mkdir */
     0,                                                                             /* rmdir */
     0,                                                                             /* rename */

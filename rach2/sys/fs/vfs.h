@@ -197,6 +197,12 @@ struct vfs_dirent {
     int type;
 };
 
+/** Takes one entry of a listing (`vfs_iterate`), with the cursor after it in
+ * `next`: 0 to have the listing go on behind it, or nonzero to end the listing
+ * before it. It may run under the directory's lock, so it calls no file system
+ * and touches no user memory, whose fault could. */
+typedef int (*vfs_dirent_put)(void *arg, const struct vfs_dirent *ent, uint32_t next);
+
 /* What statfs reports; the system call layer copies it out as a
  * `struct user_statfs`. */
 struct vfs_statfs {
@@ -265,6 +271,13 @@ struct vfs_ops {
      * between calls and never interprets it. 1 with the entry filled, 0 at
      * the end, or a negative errno. */
     int (*readdir)(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
+    /* The entries from `*cursor` on, each to `put` with `arg`, until it
+     * refuses one, with the cursor moved past each it took: under one hold of
+     * the directory's lock, which other readers share, as Linux's
+     * `iterate_shared`. 0 at the end or when `put` ended it, or a negative
+     * errno. NULL for a type that `vfs_iterate` reads by `readdir`. */
+    int (*iterate)(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                   void *arg);
     /* The namespace. `rename` is within one mount; the system call layer
      * answers EXDEV across mounts. */
     int (*create)(struct vfs_mount *mnt, void *dir, const char *name, uint32_t mode, void **node);
@@ -2291,6 +2304,13 @@ void vfs_unpin(struct vfs_mount *mnt, void *token);
 /** The type's readdir into `ent`, zeroed first: 1, 0 at the end, -EINVAL
  * for a type without `readdir`, or the type's error. */
 int vfs_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct vfs_dirent *ent);
+/** Give the entries of the directory of `handle` from `*cursor` on to `put`,
+ * with `arg`, until it refuses one or the directory ends, and move the cursor
+ * past each it took: by the type's `iterate`, or by its `readdir` one at a
+ * time. 0, or `vfs_readdir`'s errors, after the entries before the one that
+ * failed. */
+int vfs_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dirent_put put,
+                void *arg);
 /*
  * Each wrapper that makes or removes a name, `vfs_create`, `vfs_create_open`,
  * `vfs_mkdir`, `vfs_link`, `vfs_symlink`, `vfs_mknod`, `vfs_unlink_name`,
