@@ -8,6 +8,7 @@
 #include "../klog.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
+#include "../timer.h"
 #include "../mm/usercopy.h"
 #include "../proc/process.h"
 #include "../proc/smp.h"
@@ -359,15 +360,48 @@ int walk_seen_raced(struct walk_seen *s)
     return s->raced || !walk_seen_still(s);
 }
 
+/* The tick, its low half, until which the changes of names take the big lock,
+ * or 0 (`vfs_seq_crowded`). A store lost to another only shortens that. */
+static volatile uint32_t crowd_until;
+
+void vfs_seq_lost(uint32_t times)
+{
+    if (times >= SEQ_TURNS) {
+        crowd_until = ((uint32_t)kernel_ticks + MS_TO_TICKS(SEQ_CROWD_MS)) | 1;
+    }
+}
+
+int vfs_seq_crowded(void)
+{
+    uint32_t until = crowd_until;
+
+    if (until && (int32_t)(until - (uint32_t)kernel_ticks) <= 0) {
+        crowd_until = until = 0;
+    }
+    return until != 0;
+}
+
 /** Note that a stamp of the calling thread no longer holds, for the walk
- * gate and for its next walk (`vfs_stamp_failed`): 0. */
+ * gate, for its next walk (`vfs_stamp_failed`) and for the changes that made
+ * it lose (`vfs_seq_lost`): 0. */
 static int stamp_moved(void)
 {
     if (current_proc) {
         current_proc->walk_moved = 1;
+        vfs_seq_lost(++current_proc->walk_lost);
     }
     walk_gate(WALK_GATE_RETRY);
     return 0;
+}
+
+/** Note that a stamp of the calling thread held, which ends its losses in a
+ * row: 1. */
+static int stamp_held(void)
+{
+    if (current_proc && current_proc->walk_lost) {
+        current_proc->walk_lost = 0;
+    }
+    return 1;
 }
 
 int vfs_stamp_failed(void)
@@ -391,7 +425,7 @@ int vfs_stamp_holds(const struct vfs_stamp *st)
 int vfs_stamp_still(const struct vfs_stamp *st)
 {
     if (vfs_stamp_holds(st)) {
-        return 1;
+        return stamp_held();
     }
     if (st->path) {
         walk_gate(WALK_GATE_RETRY);
@@ -412,7 +446,7 @@ int vfs_stamp_begin_as(const struct vfs_stamp *st, int kind)
         vfs_seq_begin_as(kind);
         return 1;
     }
-    return vfs_seq_begin_if(st->seq, kind) || stamp_moved();
+    return vfs_seq_begin_if(st->seq, kind) ? stamp_held() : stamp_moved();
 }
 
 int vfs_stamp_begin(const struct vfs_stamp *st)
