@@ -536,8 +536,8 @@ struct ext2_turn {
  * `path_commit`). And the names removed from it that are kept back, all in
  * its cache block `cut`, the last at the mark `cut_at`, 0 for none, with
  * `cutting` set while one is being removed (see `removal_keep`), and
- * `cut_written` the mark up to which `ext2_removals_commit` has written
- * them. */
+ * `cut_written` the mark up to which they are written, noted when they are
+ * written on account of one. */
 struct ext2_newdir {
     struct ext2_newdir *next;
     uint32_t ino, dir, blk, cut;
@@ -693,13 +693,13 @@ struct ext2_mount {
      * directory not here has its whole path on the medium. `newdir_sweep` is
      * the count at which an added one has those on the medium dropped
      * (`newdirs_sweep`). `linked_at` is a mark at which every `link` so far to
-     * a file with a name was in place, and only grows; `removed_at` is that at
-     * which the last removal kept back was, 0 once all are written
-     * (`ext2_removals_commit`). All under `newdir_lock`, a spinlock, under
-     * which nothing calls the cache or the heap. */
+     * a file with a name was in place, and only grows; `removed` counts the
+     * removals kept back so far, of which the first `removed_written` are
+     * written (`ext2_removals_commit`). All under `newdir_lock`, a spinlock,
+     * under which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
-    uint64_t linked_at, removed_at;
+    uint64_t linked_at, removed, removed_written;
     /* The marks of the names a removal waits for (`name_only`, `names_commit`),
      * under `newdir_lock` too: the last given; the last that is on the medium
      * with all before it; the last that is so but for those in the cache block

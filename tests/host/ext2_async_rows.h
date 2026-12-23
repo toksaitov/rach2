@@ -1468,7 +1468,8 @@ static void async_fsync_rows(void)
 
 /* The second of two operations that cross (`async_links_crossed_row`,
  * `kept_crossed_row`): its file, its directory, and its result, 1 until it
- * has run; and the inode of the first's directory. */
+ * has run; and the inode of the first's directory. `kept_missed_row` has the
+ * directory of process B here and its inode. */
 static struct {
     void *file, *dir;
     uint32_t first;
