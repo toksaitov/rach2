@@ -57,11 +57,9 @@ static void proc_set_group(struct process *p, uint32_t sid, uint32_t pgid);
 static uint32_t proc_user_records(const struct process *p);
 static void proc_tick_signal(struct process *p, int signo);
 static int proc_tick_signals_due(void);
-static void proc_alarm_set(struct process *p, uint64_t tick, uint64_t interval);
 static void proc_alarm_set_ns(struct process *p, uint64_t ns, uint64_t interval);
 static uint64_t proc_alarm_read_ns(const struct process *p, uint64_t *interval);
-static uint64_t proc_alarm_due_tick(const struct process *p);
-static void proc_alarm_take(struct process *to, const struct process *from);
+static void proc_alarm_take(struct process *to, struct process *from);
 static void proc_alarm_taken(struct process *p);
 static void proc_tick_signals_post(void);
 static void proc_tick_signals_own(void);
@@ -75,10 +73,8 @@ static void process_count_sleep_cut_short(void);
 static void proc_reclaim_boot_pids(void);
 static struct process *alloc_process_fork(const struct process *parent, int thread, int share_fs,
                                           int32_t *error);
-static void proc_alarm_pass(uint64_t now);
 static void proc_clock_look(void);
 static int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh);
-static uint64_t proc_alarm_at(uint64_t now, uint64_t ticks);
 static void proc_cpu_time(const struct process *p, uint64_t *user, uint64_t *sys);
 static void thread_cpu_time(const struct process *t, uint64_t *user, uint64_t *sys);
 static void tgroup_cpu_time_locked(const struct tgroup *tg, uint64_t *user, uint64_t *sys);
@@ -275,18 +271,6 @@ uint32_t tty_console_vhangups(void)
 uint64_t tick_count(void)
 {
     return kernel_ticks;
-}
-
-/** No interrupt between ticks to arm. */
-void timer_wake_at(int64_t ns)
-{
-    (void)ns;
-}
-
-/** No tick to arm. */
-void timer_wake_tick(uint64_t tick)
-{
-    (void)tick;
 }
 
 /** No queue of the model has a waiter. */

@@ -210,7 +210,7 @@ uint32_t timer_tick_clock(void);
  * reference and not the boot processor's own counter; 0 before. */
 int timer_tick_shared(void);
 
-/** The timer passes since boot that a processor other than the boot one
+/** The passes of the clock since boot that a processor other than the boot one
  * made because the boot processor's was late (kernel.c), modulo 2^32, which
  * `/proc/stat` gives as `timer_passes_late`. */
 uint32_t timer_late_passes(void);
@@ -333,18 +333,15 @@ void timer_service_ipi(void);
  * interrupts off and no lock but the big one held. */
 void timer_idle_notify(void);
 
-/** Catch up the global clock, the alarms and the timerfds when the boot
- * processor leaves idle, and post the signals that brings when the big lock
- * is free. No lock is held; interrupts are off. */
+/** Catch up the global clock when the boot processor leaves idle. No lock is
+ * held; interrupts are off. */
 void timer_idle_work(void);
 
 /**
- * The pass of an interrupt `timer_wake_at` armed: mark the alarms whose time
- * has come (`proc_alarm_pass`), and expire the timers whose clock has reached
- * their time (`timerfd_due`), each of which arms again every time still to
- * come, however far, and post the POSIX timers' signals when the big lock is
- * free, leaving them to a tick when it is not. kernel.c defines it; the
- * caller holds no lock, the big lock included, with interrupts off.
+ * The pass of an interrupt `timer_wake_at` armed: post the signals of the
+ * tick and of the timers when the big lock is free, and try again in a
+ * millisecond when it is not. kernel.c defines it; the caller holds no lock,
+ * the big lock included, with interrupts off.
  */
 void timer_hr_pass(void);
 
