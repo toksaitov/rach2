@@ -3,8 +3,8 @@
 # FUSE's libraries for programs built there, Docker, Tailscale, the remote
 # desktop, pip, NetworkManager with its applet, the battery on the panel, the
 # screen saver, the Settings Manager's dialogs of labwc, removable media, the
-# standard desktop's small programs, no sleep state offered anywhere and the
-# memory settings.
+# standard desktop's small programs, no sleep state offered anywhere, the
+# reading ahead of the slowest programs' files and the memory settings.
 # tools/flow/machines names this file, and beside it the commands and the
 # units that the release looks for on the machine once it runs.
 {
@@ -52,12 +52,15 @@ in
     ../network
     ../network/nm-import.nix
     ../python
+    ../read-ahead
   ];
 
   rach2.tailscale.enable = true;
   # The laptop's battery on the top panel.
   rach2.desktop.battery = true;
   rach2.desktop.screensaver = true;
+  # The machine's own configuration may say false.
+  rach2.desktop.readAhead = lib.mkDefault true;
   rach2.rdp = {
     enable = true;
     openFirewall = true;
