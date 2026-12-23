@@ -238,7 +238,6 @@ extern void shell_reset_input(void);
 extern void panic_init_died(void);
 
 static void sig_post_own(process_t *t, int signo, const struct k_siginfo *info);
-static void sig_recalc(void);
 /* The regions of the signal state's lock, defined with the signal code. */
 static uint32_t sig_irq_save(void);
 static void sig_irq_restore(uint32_t flags);
@@ -3356,7 +3355,7 @@ static int fork_delay_begin(process_t *parent, struct fork_pending *pending, uin
         pending->next = parent->tg->forks;
         parent->tg->forks = pending;
     }
-    sig_recalc();
+    signal_recalc();
     work = parent->sig_woken != 0;
     sig_irq_restore(f);
     return work;
@@ -5282,17 +5281,20 @@ static int sig_work_now(void)
            self->cgroup_freeze;
 }
 
-/** Recompute the current thread's signal-work flag with interrupts off
- * (`sig_work_now`), as Linux 6.12.115's recalc_sigpending. No other
- * thread's flag is cleared, even when this one took its signal. */
-static void sig_recalc(void)
+/** The look and the store are one region: a post without the big lock that
+ * came between them would have its mark cleared, and a signal to the process
+ * would wait unseen. No other thread's flag is cleared, even when this one
+ * took its signal. */
+void signal_recalc(void)
 {
     process_t *self = current_proc;
+    uint32_t flags = sig_irq_save();
 
     self->sig_woken = sig_work_now();
     if (self->sig_woken) {
         proc_work_set(self, WORK_SIGNAL);
     }
+    sig_irq_restore(flags);
 }
 
 /** Clear the signals `bits` from the process of `target` and from each of
@@ -5447,7 +5449,7 @@ void signal_set_blocked(uint64_t mask)
     moved = self->tg->pending & mask & ~self->sig_blocked;
     self->sig_blocked = mask;
     sig_retarget(self, moved);
-    sig_recalc();
+    signal_recalc();
     sig_irq_restore(flags);
 }
 
@@ -6022,7 +6024,7 @@ int signal_pending(void)
         (void)sig_dequeue(ignored, &info);
     }
     if (!pending && current_proc->sig_woken) {
-        sig_recalc();
+        signal_recalc();
     }
     sig_irq_restore(flags);
     return pending;
@@ -7217,7 +7219,7 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info)
             proc_alarm_taken(current_proc->tg->leader);
         }
     }
-    sig_recalc();
+    signal_recalc();
     ptimer_rearm(current_proc->tg, signo, info);
     info->timer_gen = 0;
     info->timer_key = 0;
@@ -7389,13 +7391,13 @@ void deliver_signals(isr_params_t *tf)
 
         if (park_taken() || group_stop_taken()) {
             signal_work = 1;
-            sig_recalc();
+            signal_recalc();
             continue;
         }
         deliverable = sig_takeable_now() & ~current_proc->sig_blocked;
         if (deliverable == 0) {
             if (current_proc->sig_woken) {
-                sig_recalc();
+                signal_recalc();
             }
             break;
         }

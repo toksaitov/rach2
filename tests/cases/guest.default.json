@@ -7851,6 +7851,7 @@
         {"assertion_id": "restart-read-eintr", "checks": "At the exit stop of the read a signal interrupted, orig_eax is read's number and the result is -ERESTARTSYS, -512, as Linux's exit stop comes before signal delivery.", "source": "program"},
         {"assertion_id": "restart-signal", "checks": "With -1 set in orig_eax, the child stops for the signal and is continued with it.", "source": "program"},
         {"assertion_id": "restart-cancelled", "checks": "The read is not restarted: it returns -1 with errno 512, the code orig_eax -1 left in eax, and the byte written after it is not read.", "source": "program"},
+        {"assertion_id": "stop-process-signal", "checks": "A signal sent to a process whose only thread its tracer holds at a system call's entry stop is delivered once the thread runs on.", "source": "program"},
         {"assertion_id": "attach-stops", "checks": "PTRACE_ATTACH stops a process blocked in a read, with SIGSTOP.", "source": "program"},
         {"assertion_id": "detach", "checks": "PTRACE_DETACH succeeds.", "source": "program"},
         {"assertion_id": "detach-runs-on", "checks": "The process runs on and reads the byte written after the detach.", "source": "program"},

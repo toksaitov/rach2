@@ -126,6 +126,15 @@ void signal_state_unlock(uint32_t flags)
     (void)flags;
 }
 
+static int recalcs; /* a stopped thread's looks for signals at its stop's end */
+
+/** Count the thread's look for the signals sent during its stop. */
+void signal_recalc(void)
+{
+    check(current_proc->state == PROC_RUNNING, "signals are looked for once the thread runs");
+    recalcs++;
+}
+
 /** The model invokes the handler without the big lock. */
 void bkl_enter(void)
 {}
@@ -551,9 +560,11 @@ int main(void)
     cpu_table[0].current = &tracee;
     tracee.ptrace |= PT_STEP;
     tracee.ptrace_opts = PTRACE_O_TRACESYSGOOD;
+    recalcs = 0;
     ptrace_syscall_stop(&frame, 20, 1);
     check(stop_status == ((SIGTRAP << 8) | 0x7f) && stop_info.code == TRAP_TRACE,
           "syscall single step reports TRAP_TRACE without syscall marker");
+    check(recalcs == 1, "the thread looks for signals where its stop ends");
     return_stops();
     namespace_ids();
     clone_notifications();

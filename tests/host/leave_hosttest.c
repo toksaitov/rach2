@@ -9,7 +9,7 @@
  * of signals and the rseq update are the test's. Its delivery takes
  * SIGKILL first and otherwise gives the lowest deliverable signal a handler
  * frame and blocks it, and it computes the signal-work flag (`sig_woken`)
- * after each call as the kernel's `sig_recalc` does. A post from another
+ * after each call as the kernel's `signal_recalc` does. A post from another
  * processor sets a signal pending, the flag when the signal is not blocked,
  * and WORK_SIGNAL, as `sig_wake` does; a row makes it in the middle of a
  * frame's copy or of the rseq area's, which the kernel makes with
@@ -105,7 +105,7 @@ static uint64_t deliverable(void)
     return thread.sig_pending & ~thread.sig_blocked;
 }
 
-/** Compute the signal-work flag as `sig_recalc` does, with no stop. */
+/** Compute the signal-work flag as `signal_recalc` does, with no stop. */
 static void recalc(void)
 {
     thread.sig_woken = deliverable() != 0 || (thread.ptrace & PT_INTERRUPT);
