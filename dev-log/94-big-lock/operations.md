@@ -5,7 +5,8 @@ The kernel's instructions and cycles for one fault, switch, open or thread, on R
 * **Path walks, switches and the fault that maps 16 pages of a file** are where we need the most more. The walks are in [names.md](names.md) and the switches in [run-queues.md](run-queues.md).
 * **A clock reading takes no shared lock where the processors' counters agree.** They did not agree in our guests, although KVM says so, and the first form of the repair let the kernel's clock run back there.
 * **The end of a thread or process costs some 50 us less,** since its record waits for the next tick as Linux's does.
-* **IDEA starts on the LENOVO as fast as on Linux** with the first eight commits: 9.06 s against 9.01, the mean of eight starts each, whose errors are 0.10 and 0.12 s. The program needs the same time on both. The kernel took 5.09 thousand million cycles a start before and 4.17 after, on Linux 4.00.
+* **IDEA starts on the LENOVO as fast as on Linux** with the first eight commits: 9.06 s against 9.01, the mean of eight starts each, whose errors are 0.10 and 0.12 s. The program needs the same time on both. The kernel took 5.09 thousand million cycles a start before and 4.17 after, on Linux 4.00. With the last two commits it is 8.93 s, error 0.05.
+* **Firefox starts faster than on Linux, 2.38 s against 2.49, and Chromium in 1.41 s against 1.35,** less apart than Linux's own three starts of it.
 
 ## The table
 
@@ -52,6 +53,8 @@ A read of a new page gives our program a page of its own at once, where Linux ma
 | The end of a thread, four processors, us | dcde799f9 | 63 to 75 | 16 to 19 | 26 to 29 |
 | The same, `vfork` | | 72 | 19 to 23 | 21 to 25 |
 | The same, `fork` | | 111 to 118 | 75 to 80 | 88 to 104 |
+| An `fsync` of a directory with 150,000 files in the name cache, two processors, ms | 7ef25dccf | 39.4 | 0.4 | |
+| The first store to a page after a fork whose child has gone, three other threads running, us | 86c2d5831 | 18.5 | 0.4 | |
 
 c4d24dd23 is a repair on the way: the boot's check of the tick counted five halts, which five other interrupts can end between two ticks.
 
@@ -65,6 +68,10 @@ c4d24dd23 is a repair on the way: the boot's check of the tick counted five halt
 `operations/runfault.c` proves the run: windows of a file mapped and compared by three threads beside truncations and anonymous memory, the count of resident pages, and the frames that come back. It passes on both architectures and on the lock checker's kernel, and it fails on a kernel that takes one reference too few, which stops, and on one that takes one too many, which loses 10 MiB.
 
 **The end of a thread.** `proc_ref_put` freed the record by `call_rcu_hurry`, which wakes the thread of the grace periods at once, by an interrupt to another processor, for every record. It was kept when `call_rcu` was changed to wait for the tick, because `cowregrant` read the record of a dead process as a leak. That test waits until `RcuPending` is 0 since 958d3c4ad, as `ofdprobe` does. The other tests that fork and read the memory in use allow for a fall only, and a record that comes back late cannot cause one that counts.
+
+**A sync visited every file in memory.** Before and after a write of the whole device ext2 looks for the files that have blocks listed for their own `fsync`. It walked the records of all files the name cache keeps, twice, with interrupts off. The ninth first kept 262,144 names in place of 65,536, and a sync then held the big lock 4 to 6 times as long: some 95 ms in place of 20 in a start of VS Code on the LENOVO. The ninth has the old number again. `later/sync-marked` 7ef25dccf keeps a list of the files that have something listed and walks that alone, so that the number may rise. It changes nothing in what is written, or in which order.
+
+**A store after a fork interrupted the other processors for nothing.** A fork makes the parent's pages read-only. When the child has gone, the parent's next store to a page only makes the page writable where it is (`cow_fault`). It then had every processor that runs a thread of the program drop the page's translation. Linux has none do so (`wp_page_reuse`, `mm/memory.c`; `ptep_set_access_flags`, `arch/x86/mm/pgtable.c`): a processor that still has the page read-only faults at its next store, which drops the translation, and finds the page writable. `later/keep-no-flush` 86c2d5831 does the same. In a guest about half of the 375 to 430 such interrupts of a warm start of Chromium were of this kind. An interrupt costs far more in a guest than on the LENOVO, where all of them came to some 10 ms of processor time a start.
 
 ## The order of the clock
 
@@ -97,7 +104,7 @@ Warm starts with no profile, the mean of eight for each system, seconds of proce
 
 * **The cycles and instructions are the surest rows,** since the processor counts them, over four starts each. The seconds of ours come from the tick, which books its own interrupts to the program; they are moved to the kernel here.
 * **The two rows of the card are explained.** The program's 0.9 s was half Linux's interrupts, which it books apart, and half the cost of our profile. The kernel's was the waits of the ticks for each other, the clock's shared lock, the hurried end of records, and what [switch.md](switch.md) found: a futex wait and a switch read the HPET.
-* **What is left by the stacks,** the ninth without this branch against Linux: kernel threads and switches 0.59 s against 0.29, futexes 0.29 against 0.16, `open` and its kin 0.32 against 0.20, page faults 0.73 against 0.66. The stacks of the ninth with this branch and the shorter switches are not taken yet.
+* **What is left by the stacks,** the ninth without this branch against Linux: kernel threads and switches 0.59 s against 0.29, futexes 0.29 against 0.16, `open` and its kin 0.32 against 0.20, page faults 0.73 against 0.66. With this branch up to c422971a4 the kernel takes 2.14 s in all by the stacks, where Linux takes 2.34: page faults 0.68 against 0.66, futexes 0.25 against 0.17.
 
 The starts of the seventh that gave the card its 9.20 to 9.65 s were profiled, and so were Linux's 8.9 s, but the profile costs us some 0.4 s and Linux next to nothing.
 
@@ -105,10 +112,28 @@ The starts of the seventh that gave the card its 9.20 to 9.65 s were profiled, a
 
 **The scheduler's step of a tick waits for the other three.** It takes 21.4 us each time on the eighth, 188 ms of a start, where the end of a slice, which does the second half of the same work, takes 4.9 us. By the stacks two thirds of it are waits for `sched_lock`: all four processors take their tick at the same moment, and each holds the lock twice. With the ticks 125 us apart (0ab0f0c47) it takes 7.6 us.
 
+## Firefox and Chromium on the LENOVO
+
+Warm starts to the drawn window, on `k-d9984becce43` of c422971a4, 24 December, 01:16 to 01:25: four with the profile and cache on the disk and four with them on a tmpfs, in turn (`run.sh profiles`). Linux, three starts, keeps all files in memory. Means, in seconds; the last three rows are for all four processors together.
+
+| | Firefox, disk | Memory | Linux | Chromium, disk | Memory | Linux |
+|---|---:|---:|---:|---:|---:|---:|
+| Drawn | 2.38 | 2.39 | 2.49 | 1.41 | 1.40 | 1.35 |
+| From | 2.32 | 2.35 | 2.46 | 1.38 | 1.37 | 1.32 |
+| To | 2.43 | 2.42 | 2.54 | 1.47 | 1.44 | 1.42 |
+| The programs | 3.99 | 4.01 | 4.18 | 2.74 | 2.77 | 2.62 |
+| The kernel with its interrupts | 1.00 | 1.02 | 1.16 | 0.87 | 0.85 | 0.83 |
+| Idle | 4.70 | 4.72 | 4.70 | 2.22 | 2.18 | 2.10 |
+
+* **The disk makes no difference.** On the disk some thread of Chromium waits for it for 27 ms of a start, and in memory for none, but nothing that the window needs waits with it.
+* **The kernel's time is Linux's.** Chromium's programs take 0.13 s more than on Linux, spread over the processors, and Firefox's 0.18 s less. The cause of Chromium's is not known. The processor's counts of its start on Linux would be the next thing to read.
+
 ## The programs
 
 * `kcost FILE [OPERATION [TIMES]]` makes the table. It needs a file of 80 MiB, and root and `/dev/cpu/N/msr` on an AMD processor for the counts; without them it gives the time alone. Built with `gcc -O2 -static -pthread`, it runs on both systems.
 * `back` is the test of the clock's order, 9 s, no root.
 * `runfault SECONDS` tests the pages a fault maps around its own, on an empty ext2 disk `/dev/disk0` or in the directory `$D`.
+* `reuse` times the first store to a page after a fork and checks that the other threads' stores through old translations arrive.
+* `syncwalk FILES` times the `fsync` of a directory with that many files made, on an empty ext2 disk `/dev/disk0`.
 * `rates.py` prints the rate of each processor of a Haswell and the registers that set or limit it. It writes none.
 * `inside.c` is a QEMU plugin that counts what the kernel runs between the entry of one function and its return, and `inside.py` sums it by function. A run takes seconds and gives exact numbers. It is built with `gcc -O2 -shared -fPIC` against `qemu-plugin.h` of QEMU 11.1 and GLib's headers, and runs under `-accel tcg -smp 1`.
