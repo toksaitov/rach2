@@ -6,7 +6,8 @@
  * a loop of temporary files made and removed in turn; or files moved, put in
  * their places as Steam puts an update's, also over older ones in directories
  * up to six deep, cut and made longer, or saved by a rename over them, also
- * beside a large copy that shares their inode table block; or, with
+ * beside a large copy that shares their inode table block, or saved under a
+ * name that a rename or an unlink has just freed; or, with
  * cut.load=ops, the operations of ops.c by several processes, or its loads of
  * truncates beside new directories and of renames in one directory block; or,
  * with `cut.check`, the mount of a volume a cut left, which the kernel checks,
@@ -60,6 +61,12 @@
 #define COPY_STEP (1024 * 1024)
 #define COPY_DOCS 4
 #define COPY_NAME VOLUME "/save/copy.%d"
+
+/* The rounds of `backups`, which replay.py has too, and the empty files made
+ * before each, which take the directory into its next block. */
+#define BACK_ROUNDS 2
+#define BACK_PADS   300
+#define BACK_NAME   VOLUME "/back/doc.%03ld"
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
@@ -891,6 +898,83 @@ static void saves(long n)
     say("ext2cut: saved\n");
 }
 
+/**
+ * Save generation `g` of document `i` of `backups` by way `i % 4`: its file
+ * renamed to its name with `~` and a new one written there and synced, as an
+ * editor that keeps a backup saves (0); the new one written with `.new` and
+ * synced first, renamed to the free name and the volume synced (1); its file
+ * moved into the directory old, as a log is rotated, and a new one written
+ * and synced (2); or its file removed and a new one written and synced (3).
+ */
+static void back_save(long i, long g)
+{
+    char path[64], old[80], next[80];
+    int way = (int)(i % 4);
+
+    snprintf(path, sizeof(path), BACK_NAME, i);
+    snprintf(old, sizeof(old), way == 2 ? VOLUME "/back/old/doc.%03ld" : BACK_NAME "~", i);
+    snprintf(next, sizeof(next), "%s.new", path);
+    if (way == 1) {
+        put(next, 'b', g, i, 1);
+        note_synced(next);
+    }
+    if (way == 3) {
+        change(path);
+        require(unlink(path) == 0, path);
+    } else {
+        if (g > 1)
+            change(old);
+        move(path, old);
+        require(rename(path, old) == 0, old);
+    }
+    if (way == 1) {
+        move(next, path);
+        require(rename(next, path) == 0, path);
+        sync();
+    } else {
+        put(path, 'b', g, i, 1);
+        note_synced(path);
+    }
+}
+
+/**
+ * Write `n` documents, then save each BACK_ROUNDS times so that a new file
+ * takes the name its last one has just left (`back_save`). Before each round
+ * empty files fill the block the documents' names lie in, and the volume is
+ * synced, so that the new name goes into a later block than the old one: a
+ * cut that keeps the new and loses the removal of the old leaves the
+ * directory two entries of one name, of which a lookup finds the old. The
+ * console names each synced file, and each move and removal before it
+ * begins, which waits for the host's answer.
+ */
+static void backups(long n)
+{
+    char path[64];
+    long i, g;
+    int fd;
+
+    require(mkdir(VOLUME "/back", 0755) == 0 && mkdir(VOLUME "/back/old", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(path, sizeof(path), BACK_NAME, i);
+        put(path, 'b', 0, i, 0);
+    }
+    for (g = 1; g <= BACK_ROUNDS; g++) {
+        for (i = 0; i < BACK_PADS; i++) {
+            snprintf(path, sizeof(path), VOLUME "/back/pad.%03ld", (g - 1) * BACK_PADS + i);
+            fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+            require(fd >= 0 && close(fd) == 0, path);
+        }
+        sync();
+        for (i = 0; g == 1 && i < n; i++) {
+            snprintf(path, sizeof(path), BACK_NAME, i);
+            note_synced(path);
+        }
+        for (i = 0; i < n; i++)
+            back_save(i, g);
+    }
+    say("ext2cut: backed up\n");
+}
+
 /** Tell the host that `edge`, "begin" or "end", of save `k` of `kind` is
  * here, and wait for its answer: the log it read then holds every write the
  * disk answered before. */
@@ -1089,9 +1173,10 @@ static void large(void)
  * `cut.places=` it is `places` of that many files; with
  * `cut.update=` it is `update` of that many files; with
  * `cut.sizes=` it is `tails` of that many files and `large`; with
- * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
- * `copies` with that many saves beside the copy; else `n` directories a
- * round for `rounds` rounds, with `every` between synced files, `per`
+ * `cut.saves=` it is `saves` of that many files; with `cut.backups=` it is
+ * `backups` of that many; with `cut.copy=` it is `copies` with that many
+ * saves beside the copy; else `n` directories a round for `rounds` rounds,
+ * with `every` between synced files, `per`
  * directories to the directory above, removed from the last back when
  * `cut.back` is given, the files behind lock files in place of the
  * directories when `cut.locks` is, and the temporary files beside them when
@@ -1101,7 +1186,7 @@ static void file_load(long n, long rounds, long every, long per)
 {
     long moved = opt("cut.moves=", 0) + opt("cut.places=", 0) + opt("cut.update=", 0);
     long sized = opt("cut.sizes=", 0);
-    long saved = opt("cut.saves=", 0);
+    long saved = opt("cut.saves=", 0) + opt("cut.backups=", 0);
     long copied = opt("cut.copy=", 0);
     pid_t mix = -1;
     long r;
@@ -1126,8 +1211,10 @@ static void file_load(long n, long rounds, long every, long per)
         tails(sized);
         large();
     }
-    if (saved > 0)
+    if (opt("cut.saves=", 0) > 0)
         saves(saved);
+    if (opt("cut.backups=", 0) > 0)
+        backups(saved);
     if (copied > 0)
         copies(copied);
     for (r = 0; moved == 0 && sized == 0 && saved == 0 && copied == 0 && r < rounds; r++) {

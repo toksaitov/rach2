@@ -63,25 +63,29 @@ The case `update` updates 72 synced files as Steam does, in directories one to
 six deep: each renamed to a second name beside it, a new one moved to its name
 from another directory, and the old ones removed, with no sync from the first
 to the last; `update-inside` does so on a volume in a file, and `update-holes`
-in one whose holes the load fills. The case `truncs` has two processes of
-ops.c make files of 1 to 64 blocks, sync them, and cut each to nothing or
-remove it, while two more make directories with a file in each, on a volume of
-one group filled to 400 blocks above the 256 below which ext2 keeps no free,
-so that the frees it keeps meet new owners: in a phase for each way the kept
-frees are made, a sync, an fsync of the cut files alone or of the new ones
-alone, the writeback, a list past its room and ENOSPC. The case `renames` has
-one process rename files in one block of a directory, to a free name, over
-another file, there and back, and by an editor's save, each for an old name
-the device has and for one it never had, with and without an fsync of the file
-and of the directory after; the case `renames-beside` does the same beside two
+in one whose holes the load fills. The case `backups` saves 24 synced files
+twice each so that a new file, synced, takes the name the old one has just
+left: by a rename to a backup's name beside it or into another directory, or by
+an unlink, with the new name in a later block of the directory than the old, so
+that a lookup finds the old one when a cut leaves both. The case `truncs` has
+two processes of ops.c make files of 1 to 64 blocks, sync them, and cut each to
+nothing or remove it, while two more make directories with a file in each, on a
+volume of one group filled to 400 blocks above the 256 below which ext2 keeps
+no free, so that the frees it keeps meet new owners: in a phase for each way
+the kept frees are made, a sync, an fsync of the cut files alone or of the new
+ones alone, the writeback, a list past its room and ENOSPC. The case `renames`
+has one process rename files in one block of a directory, to a free name, over
+another file, there and back, and by an editor's save, each for an old name the
+device has and for one it never had, with and without an fsync of the file and
+of the directory after; the case `renames-beside` does the same beside two
 processes that make and remove files in that block. `truncs`, both cases of
-`renames`, `saves-copy` and the updates are cut at every write, with each
-write since the last flush lost in turn, and each volume such a cut leaves
+`renames`, `saves-copy`, `backups` and the updates are cut at every write, with
+each write since the last flush lost in turn, and each volume such a cut leaves
 that e2fsck -fn passes is then mounted, as the installed system mounts it, so
-that the kernel's check repairs it, and judged again; a volume in a file is
-not mounted again. Each case has a shape of the machine and the volume
-(SHAPE): the guest's memory and processors, the disk's bus and queue, and the
-volume's features, size, groups and inodes.
+that the kernel's check repairs it, and judged again; a volume in a file is not
+mounted again. Each case has a shape of the machine and the volume (SHAPE): the
+guest's memory and processors, the disk's bus and queue, and the volume's
+features, size, groups and inodes.
 
 Each time the guest names a synced file, with its size and the digest of its
 bytes, and before it changes one or moves it to another name, which waits for
@@ -274,6 +278,7 @@ CASES = {
     "update": ("cut.update=72", {"volume": "data", "mib": 16}, "every"),
     "update-inside": ("cut.update=72", {"mib": 16, "inside": 1}, "every"),
     "update-holes": ("cut.update=72", {"mib": 16, "inside": 2}, "every"),
+    "backups": ("cut.backups=24", {"volume": "data", "mib": 16, "inodes": 1024}, "every"),
     "truncs": ("cut.load=truncs cut.files=12 cut.room=400", {"mib": 16}, "every"),
     "renames": ("cut.load=renames cut.rounds=4", {"mib": 16}, "every"),
     "renames-beside": ("cut.load=renames cut.rounds=4 cut.beside=2", {"mib": 16, "cpus": 4},

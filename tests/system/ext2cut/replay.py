@@ -42,8 +42,10 @@ by its path; ops.c by the first part of its name, which each record of its
 bytes, of its target and of its attributes repeats. A file of `saves`, synced
 and then saved by renames over it, must be there from its first sync on and
 hold one of its generations whole, and its name with `.new` none or one of
-them. A copy of `copies`, never synced, must hold its own bytes in every
-block below its size, since it has no hole.
+them. A directory may name each file once: of two entries of one name a lookup
+finds the first, so the second is a fault, and the first is the file judged. A
+copy of `copies`, never synced, must hold its own bytes in every block below
+its size, since it has no hole.
 
 The replay is checked first: with every write kept, the volume must equal
 disk.img. The first failed cut is then made smaller, its kept writes one at a
@@ -153,6 +155,10 @@ INSIDE = "root.img"
 # its first, SAVE_ROUNDS there.
 SAVE = re.compile(r"/save/saved-by-rename\.(\d+)(\.new)?")
 SAVE_ROUNDS = 3
+# The files of load.c's `backups`, and the generations each is saved in after
+# its first, BACK_ROUNDS there.
+BACK = re.compile(r"/back/(?:doc\.(\d+)(~|\.new)?|old/doc\.(\d+))")
+BACK_ROUNDS = 2
 # The copies of load.c's `copies`, beside which it saves the first files of
 # `saves`; the empty files before them; and the directory it makes there.
 COPY = re.compile(r"/save/copy\.(\d)")
@@ -542,8 +548,12 @@ class Reader:
         if m:
             whole = pattern("p", 0, int(m.group(2)))
             return [whole, whole[:-1]]
-        if re.fullmatch(r"/size/between\.\d+|/save/pad\.\d+", path):
+        if re.fullmatch(r"/size/between\.\d+|/(save|back)/pad\.\d+", path):
             return b""
+        m = BACK.fullmatch(path)
+        if m:
+            i = int(m.group(1) or m.group(3))
+            return [pattern("b", g, i) for g in range(BACK_ROUNDS + 1)]
         m = COPY.fullmatch(path)
         if m:
             return ("copy", int(m.group(1)))
@@ -638,10 +648,17 @@ class Reader:
         its own bytes or none, each symbolic link its own target and each
         directory is one the load makes. Return the files and links found,
         by path, with their inode, size, digest and whether they hold their
-        own bytes."""
+        own bytes. Of two entries of one name, which is a fault, the first is
+        the one returned, as a lookup finds it."""
         found = {}
+        names = {}
         for name, child in self.entries(ino):
             p = path + "/" + name
+            if name in names:
+                self.faults.append("%s is named twice in its directory, inode %d and after it "
+                                   "inode %d" % (p, names[name], child))
+                continue
+            names[name] = child
             node = self.inode(child)
             if node is None:
                 self.faults.append("%s names inode %d, past the volume's" % (p, child))
@@ -652,9 +669,9 @@ class Reader:
                 # e2fsck says so in its own words.
                 continue
             if kind == 0x4000:
-                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/t\d+(/\d+(/\d+)?)?|/x|" +
-                                    OPS_DIRS + "|" + MOVES_DIRS + "|" + COPY_DIRS + "|" +
-                                    UPDATE_DIRS, p):
+                if not re.fullmatch(r"/lost\+found|/keep|/mix|/save|/size|/back(/old)?|"
+                                    r"/t\d+(/\d+(/\d+)?)?|/x|" + OPS_DIRS + "|" + MOVES_DIRS +
+                                    "|" + COPY_DIRS + "|" + UPDATE_DIRS, p):
                     self.faults.append("%s is a directory the load makes nowhere" % p)
                     continue
                 if child in self.seen:
