@@ -397,7 +397,23 @@ sh run.sh untry SHA256
 
 On 2026-12-23 `run.sh` ran once in the UEFI guest, from the seventh install's end, all in memory, and passed: `load` with the 22 paths deleted first in 7 s, `trial` in 25 s, `commit` in 113 s and `back` in 42 s. The files at the four starts that were compared, and the slots, the menu, the profile and the record after `back`, were as in the seventh install's walk. The 19 power cuts and `try` and `untry` with these values did not run.
 
-The LENOVO has it since 23:20 on 2026-12-23. `volumes` did not end there: it waited ten minutes for the first line of a step whose machine was in recovery already, and `e2fsck` was run by hand. `start` and `volumes` are changed since. A stand-in for the machine forced the restart before the first line, the loss of what `e2fsck` said, and a volume that is not clean: the first passes now, where the old script waited its time out, and the others fail with the next command named. The changed script has not run in the UEFI guest, nor on the LENOVO.
+The LENOVO has it since 23:20 on 2026-12-23. `volumes` did not end there: it waited ten minutes for the first line of a step whose machine was in recovery already, and `e2fsck` was run by hand. `start` and `volumes` are changed since. A stand-in for the machine forced the restart before the first line, the loss of what `e2fsck` said, and a volume that is not clean: the first passes now, where the old script waited its time out, and the others fail with the next command named. The changed script has not run on the LENOVO.
+
+## The ninth install
+
+Task 6900 built the system of f8c7f7197, the head of `later/ninth`, with the eighth install as what it replaces. The LENOVO does not have it yet.
+
+| | |
+|---|---|
+| System | `/nix/store/c46jn32cf7klsaqq138ml8z97qspmhij-nixos-system-rach2-27.05pre-git` |
+| Kernel, x86-64 | `755168249ecd7a48bdd488b57e9cb8ca435153c7f3fc6208380a99be79389b8e` |
+| Store paths that `1f96md79` lacks | 20: an export of 24,908,384 bytes, 94,252 KiB and 19,941 inodes on the data partition |
+
+No program changes. The verbs of run.sh are the seventh install's. The way back is `1f96md79` with `528b88b02789`, and what `undo` needs goes to `/data/nixos/fixup-5abdd7f231-9/`.
+
+`try` and `untry` are for a kernel alone on the ninth system, as those of the eighth were on the eighth. They use its twin, `/nix/store/mzm55zm8i423x18zw5b4kanbr4pxs28y-nixos-system-rach2-27.05pre-git`, built from f8c7f7197 in the same way: 5 paths, an export of 10,940,512 bytes, 13,484 KiB and 1,084 inodes.
+
+On 2026-12-24 `run.sh` ran once in the UEFI guest, from the eighth install's end, all in memory, and passed: `load` with the 20 paths deleted first in 9 s, `trial` in 32 s, `commit` in 151 s and `back` in 33 s. `commit` ended with `volumes` by the script changed after the eighth install, and `e2fsck` found nothing on either volume. The files at the four starts, and the slots, the menu, the profile and the record after `back`, were as in the eighth's walk. The 19 power cuts and `try` and `untry` with these values did not run.
 
 ## The lock's trial
 
