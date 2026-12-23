@@ -79,7 +79,7 @@ Of an interrupt's time in Steam's run, 35% is the walk over sleepers (chapter 2)
 
 **What else suffers.** Everybody pays for everybody: a program with a thousand sleeping threads makes the wakes of a game, of the sound and of the remote desktop later, though they share nothing with it. More processors make it worse.
 
-**The cure,** after 1c: (a) sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own.** It is not in the big lock's plan of 23 December, whose step 9 says only "scheduling". It needs a step there, after (a).
+**The cure,** after 1c: (a) sleepers go into the tree of their processor, which ends the walk under `sched_lock`; (b) the timer descriptors, alarms and POSIX timers do too, and both lists go. Expected: some 0.1 s in Steam's start and 0.2 s in IDEA's, a guess from the walk's share after 1a. **The one lock for all run queues is a fault of its own** and gets its own step, (c), after (a): a lock for each run queue, two of them taken in the order of their processors, as Linux's `double_rq_lock` does. [The big lock's plan](plan.md) does not have it: its last tasks name scheduling alone.
 
 **What could break.** A wake that is lost, or comes twice, when a signal and the deadline meet. **Proof:** the races of signal against deadline with a kernel that loses one on purpose; the table above, which must be flat.
 
