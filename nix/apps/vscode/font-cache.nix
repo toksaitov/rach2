@@ -82,7 +82,18 @@ pkgs.runCommand "vscode-font-cache" { nativeBuildInputs = [ pkgs.patchelf ]; } '
   # Keep only this version's regular cache files, not its compatibility links.
   find "$out/cache" -mindepth 1 -maxdepth 1 \
     ! \( -type f -name '*-le64.cache-11' \) -delete
-  test -n "$(find "$out/cache" -type f -print -quit)"
+
+  # Code looks a directory's cache up by the MD5 sum of its path. A Code with
+  # another format, or one that opens its socket before the scan has ended,
+  # leaves a directory without its file and fails the build here.
+  find -L ${toString fonts} -type d | while read -r dir; do
+    sum=$(printf %s "$dir" | md5sum | cut -d ' ' -f 1)
+    if ! test -s "$out/cache/$sum-le64.cache-11"; then
+      echo "vscode-font-cache: no cache of $dir" >&2
+      exit 1
+    fi
+  done
+
   cat > "$out/etc/fonts/conf.d/01-vscode-cache.conf" <<END
   <?xml version="1.0"?>
   <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
