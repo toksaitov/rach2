@@ -122,7 +122,8 @@ struct fs_struct {
      * bits for a caller without privilege or give back the capabilities a
      * caller gave up: while there are any, clone with CLONE_FS fails, so no
      * process outside the thread group comes to share the record before
-     * those execs have their new ids (`exec_ids` in syscall_proc.c). */
+     * those execs have their new ids (`exec_ids` in syscall_proc.c). Under
+     * the lock, as Linux's. */
     int in_exec;
 };
 
