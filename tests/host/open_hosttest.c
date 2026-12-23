@@ -1322,7 +1322,7 @@ int filecache_read_hit(struct open_file *ofd, char __user *buf, uint32_t count, 
  * the disk (`vfs_read`), and before each page after the first end the read
  * when `cut` asks, as the cache does. */
 int filecache_file_read(struct open_file *ofd, char __user *buf, uint32_t count, uint64_t offset,
-                        int32_t *got, int (*cut)(const struct open_file *ofd))
+                        int32_t *got, const struct filecache_cut *cut)
 {
     uint32_t done = 0;
     int32_t n = 0;
@@ -1341,7 +1341,7 @@ int filecache_file_read(struct open_file *ofd, char __user *buf, uint32_t count,
         uint32_t in = (uint32_t)((offset + done) % PAGE_SIZE);
         uint32_t want = PAGE_SIZE - in < count - done ? PAGE_SIZE - in : count - done;
 
-        if (done > 0 && cut && cut(ofd)) {
+        if (done > 0 && cut && cut->ask(cut->of)) {
             break;
         }
         n = vfs_read(ofd->vmnt, ofd->fhandle, (char __force *)buf + done, want, offset + done);

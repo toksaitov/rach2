@@ -80,6 +80,15 @@ uint32_t filecache_epoch(struct vfs_mount *mnt, void *node);
 int filecache_read_hit(struct open_file *ofd, char __user *buf, uint32_t count, uint64_t offset,
                        int32_t *got);
 
+/* What ends a read through the cache before a page after its first, since the
+ * caller must read that page some other way: a nonzero answer of `ask(of)`,
+ * where `of` is the description the caller reads for. It is not the read's own
+ * when that is the one behind a file of an overlay (`overlay_behind`). */
+struct filecache_cut {
+    int (*ask)(const struct open_file *of);
+    const struct open_file *of;
+};
+
 /**
  * Read up to `count` bytes at `offset` of the file `ofd` is open on into the
  * user buffer `buf` through the cache, as read(2) does: each page the cache
@@ -91,13 +100,12 @@ int filecache_read_hit(struct open_file *ofd, char __user *buf, uint32_t count, 
  * page waits until its read ends. Returns 0, with nothing done, for a
  * file the cache does not keep, which the caller reads itself; 1 with `*got`
  * the bytes read, 0 at or past the end of the file, -EFAULT for a
- * buffer that takes no byte, or the file system's error. Before each page
- * after the first a nonzero `cut(ofd)`, when `cut` is not NULL, ends the
- * read with the pages before it, since the caller must read that page some
- * other way. The caller holds the description's lock, and may sleep.
+ * buffer that takes no byte, or the file system's error. `cut`, when it is
+ * not NULL, may end the read with the pages before one. The caller holds the
+ * description's lock, and may sleep.
  */
 int filecache_file_read(struct open_file *ofd, char __user *buf, uint32_t count, uint64_t offset,
-                        int32_t *got, int (*cut)(const struct open_file *ofd));
+                        int32_t *got, const struct filecache_cut *cut);
 
 /**
  * Submit, in the caller's own context, the reads of the pages of the `len`

@@ -68,4 +68,19 @@ static __inline__ int ref_put(volatile unsigned int *w)
     return ref_add(w, ~0u) == 1u;
 }
 
+/** Drop a hold that is not the last: 1 when dropped, or 0 with the count as
+ * it is, for a caller that must do more for the last one. */
+static __inline__ int ref_put_unless_last(volatile unsigned int *w)
+{
+    unsigned int old;
+
+    do {
+        old = *w;
+        if (old < 2u) {
+            return 0;
+        }
+    } while (ref_cmpxchg(w, old, old - 1u) != old);
+    return 1;
+}
+
 #endif /* _REFCOUNT_H_ */
