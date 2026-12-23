@@ -674,8 +674,9 @@ static int vn_take(struct vnet *n, struct vn_vq *q, uint32_t *len)
  * header and an Ethernet header, or longer than the interface carries, is
  * dropped. A page its pin does not hold now ends the pass with the chain
  * still the ring's, for the thread to bring the page in. The thread calls
- * it in the device's turn, which keeps the tap; `lock` is let go for each
- * frame's way through the stack, during which a request may stop the ring.
+ * it in the device's turn, which keeps the tap; `lock` is let go after each
+ * chain, for its frame's way through the stack if it holds one, since a chain
+ * is walked with interrupts off; a request may stop the ring meanwhile.
  * 1 when the budget ran out with frames left.
  */
 static int vn_tx(struct vnet *n)
@@ -701,13 +702,14 @@ static int vn_tx(struct vnet *n)
         done++;
         budget--;
         hdr = n->hdr;
-        if (len < hdr + ETH_HDR_SIZE) {
-            continue;
+        t = len >= hdr + ETH_HDR_SIZE ? n->tap : NULL;
+        if (t) {
+            n->from_guest++;
         }
-        n->from_guest++;
-        t = n->tap;
         spin_unlock_irqrestore(&n->lock, flags);
-        (void)tap_inject(t, n->txbuf + hdr, len - hdr);
+        if (t) {
+            (void)tap_inject(t, n->txbuf + hdr, len - hdr);
+        }
         flags = spin_lock_irqsave(&n->lock);
     }
     if (done) {
@@ -945,10 +947,12 @@ static void vn_quiesce(struct vnet *n)
     mutex_unlock(&n->turn);
 }
 
-/** The tap's `gone`: the tap let the backend go, so the rings have none, and
- * the thread gives it no more frames once this returns. The device holds
- * the tap's descriptor while it has the tap (`tapfile`), so this comes when
- * the tap's network namespace ends. May sleep. */
+/** The tap's `gone`: the tap let the backend go, so the rings have none. The
+ * device holds the tap's descriptor while it has the tap (`tapfile`), so this
+ * comes when the tap's network namespace ends. The thread may have a frame in
+ * hand for the tap, which then refuses it (`tap_inject`), and the descriptor,
+ * held until `vn_detach` has waited for that turn, keeps the tap's record from
+ * the next interface. Does not sleep. */
 static void vn_gone(struct tap_backend *b)
 {
     struct vnet *n = (struct vnet *)b;
@@ -958,7 +962,6 @@ static void vn_gone(struct tap_backend *b)
     n->vq[VN_RX].backend = 0;
     n->vq[VN_TX].backend = 0;
     spin_unlock_irqrestore(&n->lock, flags);
-    vn_quiesce(n);
 }
 
 /** A pin's holder: the owner's address space ended and took the guest's
@@ -1186,7 +1189,8 @@ static int vn_rings_ok(struct vnet *n, struct vn_vq *q)
  * then of its descriptor, whose release is the tap's last close when the
  * program has closed its own. The tap's lock, which `tap_backend_set`
  * takes, waits for a receive under way, and `vn_quiesce` for the frames the
- * thread gives. Under the big lock, which the release needs; may sleep.
+ * thread gives, also to a tap whose namespace has ended (`vn_gone`). Under
+ * the big lock, which the release needs; may sleep.
  */
 static void vn_detach(struct vnet *n)
 {
@@ -1202,7 +1206,11 @@ static void vn_detach(struct vnet *n)
         flags = spin_lock_irqsave(&n->lock);
         n->tap = 0;
         spin_unlock_irqrestore(&n->lock, flags);
+    }
+    if (n->has_tapfile) {
         vn_quiesce(n);
+    }
+    if (t) {
         vn_detaches++;
         vn_detached_to += n->to_guest;
         vn_detached_from += n->from_guest;
