@@ -817,6 +817,7 @@ void ext2_plan_begin(struct ext2_mount *em, int tries);
 uint32_t ext2_plan_end(struct ext2_mount *em);
 int ext2_zone_check(struct ext2_mount *em, uint32_t ino, const char *what, uint32_t b);
 struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint64_t blk, int *rc);
+struct bbuf *ext2_block_share(struct ext2_mount *em, uint32_t b, const uint8_t **data);
 /**
  * Cache block `blk` of the volume, held, as `bcache_get` gives it, or as
  * `bcache_get_blank` with `blank` set, waiting while the cache has no buffer

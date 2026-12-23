@@ -1134,6 +1134,34 @@ struct bbuf *ext2_block_get(struct ext2_mount *em, int kind, uint32_t ino, uint6
 }
 
 /**
+ * Share data block `b` of the volume with other readers and point `*data` at
+ * its bytes in the cache: the buffer, which `bcache_unshare` gives back under
+ * the rules of `bcache_share`, or NULL for a block to be read by
+ * `ext2_read_bytes`, since the cache lacks it, a caller that may change it
+ * holds it, or the batch has an image of it. The caller has the lock that
+ * keeps the block's bytes, so no image is made of it meanwhile.
+ */
+struct bbuf *ext2_block_share(struct ext2_mount *em, uint32_t b, const uint8_t **data)
+{
+    uint64_t off = (uint64_t)b * em->block_size;
+    uint32_t in = (uint32_t)off & (BCACHE_BLOCK_BYTES - 1);
+    struct bbuf *buf;
+
+    if (ext2_writeback_has(em, (uint32_t)(off >> BCACHE_BLOCK_SHIFT))) {
+        return 0;
+    }
+    buf = bcache_share(em->dev, off >> BCACHE_BLOCK_SHIFT);
+    if (buf && in + em->block_size > buf->bytes) {
+        bcache_unshare(buf);
+        return 0;
+    }
+    if (buf) {
+        *data = buf->data + in;
+    }
+    return buf;
+}
+
+/**
  * The read primitive: copy `len` bytes at byte offset `off` of the volume
  * into `dst`, read as a block of kind `kind` of inode `ino`, or of no inode
  * at 0, under the kind's rules (`read_rules`), one cache block at a time,

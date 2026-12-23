@@ -8,7 +8,7 @@
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/blockmax_host.c
  * host-deps: tests/host/compat/pressure_host.c
  * host-deps: tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/psi_none.c
+ * host-deps: tests/host/compat/psi_none.c tests/host/compat/atomic_host.c
  *
  * The fake devices are polled and fault-safe, and each is backed by a memory
  * image. `block_request` is stubbed to call the device's own read or write,
@@ -3280,6 +3280,66 @@ static void pause_rows(void)
     bcache_set_limit(BCACHE_BUFFERS);
 }
 
+/** The misuse for `panic_row`: give back a share nobody has. */
+static void unshare_it(void *arg)
+{
+    bcache_unshare(arg);
+}
+
+/**
+ * A block shared by its readers (`bcache_share`): only one that is cached and
+ * not held for a change is shared; it is written out, but neither evicted,
+ * freed nor invalidated, while it is; and a device that goes leaves it to its
+ * last reader.
+ */
+static void share_rows(void)
+{
+    struct bbuf *b, *r1, *r2, *c;
+    uint32_t written = 0;
+    int i;
+
+    bcache_invalidate(&fake);
+    bcache_invalidate(&other);
+    bcache_set_limit(BCACHE_BUFFERS);
+    check(bcache_share(&fake, 5) == 0, "a block the cache lacks is not shared");
+    b = bcache_get(&fake, 5);
+    check(bcache_share(&fake, 5) == 0, "nor one held by a caller that may change it");
+    b->data[0] = 0x51;
+    bcache_dirty(b);
+    bcache_release(b);
+    r1 = bcache_share(&fake, 5);
+    r2 = bcache_share(&fake, 5);
+    check(r1 == b && r2 == b && b->data[0] == 0x51, "two readers share its one buffer");
+    check(bcache_device_holds(&fake) == 1 && bcache_busy(&fake, 5),
+          "which counts as held and busy");
+    writes_made = 0;
+    check(bcache_sync(&fake) == 0 && writes_made == 1 && !b->dirty, "a sync writes it beside them");
+    for (i = 0; i < 2 * BCACHE_BUFFERS; i++) {
+        c = bcache_get(&other, (uint64_t)(i % (BIG_SECTORS / 8)));
+        bcache_release(c);
+    }
+    (void)bcache_shrink(100000, 1, &written);
+    bcache_forget(&fake, 5);
+    check(b->dev == &fake && b->blk == 5 && b->data[0] == 0x51,
+          "misses, a shrink and a forget leave it to them");
+    check(bcache_invalidate(&fake) == -EBUSY, "invalidation is EBUSY while it is shared");
+    bcache_device_gone(&fake);
+    check(b->dev == &fake && b->discard && b->data[0] == 0x51,
+          "a device that goes leaves it to its readers");
+    check(bcache_share(&fake, 5) == 0, "and no new one shares it");
+    bcache_unshare(r1);
+    check(b->dev == &fake, "the first to leave leaves it to the other");
+    bcache_unshare(r2);
+    check(b->dev == 0 && !b->discard && bcache_device_holds(&fake) == 0,
+          "and the last one drops it");
+    fake.flags &= ~BLOCK_GONE;
+    b = bcache_get(&fake, 5);
+    bcache_release(b);
+    panic_row(unshare_it, b, "a share that nobody has", "the end of a share nobody has panics");
+    bcache_invalidate(&fake);
+    bcache_invalidate(&other);
+}
+
 int main(int argc, char **argv)
 {
     struct bbuf *b, *c, *d;
@@ -3880,6 +3940,7 @@ int main(int argc, char **argv)
     release_wake_rows();
     pause_rows();
     drop_rows();
+    share_rows();
     check(wb_depth == 0, "every call gives the write lock back");
 
     if (fails == 0) {

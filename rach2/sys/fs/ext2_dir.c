@@ -18,14 +18,20 @@ struct ext2_scan {
     int unread; /* the scan failed at a read of the directory's block */
 };
 
-/* A copy of one block of a directory, for a scan that reads all of a block's
- * entries: the block is read once and not twice for each entry. `data` is
- * NULL for a scan without one, and `index` is the copy's block of the
- * directory, or -1 before the first read. */
+/* How a scan may have a block's bytes at hand, bits of a window's `how`. */
+#define WINDOW_SHARE 1 /* in the cache, shared: the scan's caller never sleeps */
+#define WINDOW_COPY  2 /* in a copy of the block, from the heap */
+
+/* One block of a directory, for a scan that reads its entries: the block is
+ * looked up once and not twice for each entry. */
 struct ext2_window {
-    uint8_t *data;
-    int64_t index;
-    int unread; /* the last scan failed at a read of the directory's block */
+    const uint8_t *data; /* the block's bytes, or NULL for a scan that reads each
+                          * entry through the cache */
+    int64_t index;       /* its block of the directory, or -1 for none */
+    struct bbuf *shared; /* the buffer `data` is in, or NULL for the copy */
+    uint8_t *copy;       /* a page for copies, or NULL */
+    int how;             /* the WINDOW_ bits */
+    int unread;          /* the last scan failed at a read of the directory's block */
 };
 
 #define DIR_HINT_FIRST  2u
@@ -79,27 +85,82 @@ static void dir_changed(struct ext2_node *d)
     d->dir_version++;
 }
 
-/** A window for a scan of `em`'s directories; one with no copy, which
- * reads each entry from the cache, when the heap has no room. */
-static void window_open(struct ext2_mount *em, struct ext2_window *w)
+/** Make `w` a window that has no block yet, for a scan that may have one as
+ * `how` says. */
+static void window_open(struct ext2_window *w, int how)
 {
-    w->data = kmalloc(em->block_size);
+    w->data = 0;
+    w->index = -1;
+    w->shared = 0;
+    w->copy = 0;
+    w->how = how;
+}
+
+/** Leave the window's block, with its share given back: whatever may sleep
+ * comes after this. */
+static void window_leave(struct ext2_window *w)
+{
+    if (w->shared) {
+        bcache_unshare(w->shared);
+        w->shared = 0;
+    }
+    w->data = 0;
     w->index = -1;
 }
 
-/** Free the window's copy. */
+/** Leave the window's block and free its copy. */
 static void window_close(struct ext2_window *w)
 {
-    kfree(w->data);
-    w->data = 0;
+    window_leave(w);
+    kfree(w->copy);
+    w->copy = 0;
+}
+
+/**
+ * Move `w` to block `index` of directory `d`: shared in the cache when it is
+ * there and the scan may, or else copied when it may, from the heap's page,
+ * whose want leaves the scan to read each entry through the cache. 0, or
+ * -EIO, with `w->unread` set when the read failed (`ext2_read_data`).
+ */
+static int window_move(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
+                       uint32_t index)
+{
+    uint32_t b = 0;
+    int rc;
+
+    window_leave(w);
+    if (w->how & WINDOW_SHARE) {
+        rc = ext2_block_at(em, d, index, &b);
+        if (rc != 0) {
+            return rc;
+        }
+        w->shared = b ? ext2_block_share(em, b, &w->data) : 0;
+    }
+    if (!w->shared && (w->how & WINDOW_COPY)) {
+        if (!w->copy) {
+            w->copy = kmalloc(em->block_size);
+        }
+        if (!w->copy) {
+            w->how &= ~WINDOW_COPY;
+            return 0;
+        }
+        rc = ext2_read_data(em, d, (uint64_t)index << em->block_shift, w->copy, em->block_size,
+                            &w->unread);
+        if (rc != 0) {
+            return rc;
+        }
+        w->data = w->copy;
+    }
+    w->index = w->data ? (int64_t)index : -1;
+    return 0;
 }
 
 /**
  * Point `*head` at the entry header at `at` in directory `d`: into window
- * `w` when the header fits in its block, or into `raw` for a scan without a
- * window or a malformed header that crosses a block. A header in the
- * window also has its name there once its lengths have been checked.
- * 0, or -EIO, with `w->unread` set when the read failed (`ext2_read_data`).
+ * `w` when it has the block and the header fits in it, or else into `raw`. A
+ * header in the window also has its name there once its lengths have been
+ * checked. 0, or -EIO, with `w->unread` set when the read failed
+ * (`ext2_read_data`).
  */
 static int dir_header(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                       uint32_t at, uint8_t raw[8], const uint8_t **head)
@@ -108,21 +169,19 @@ static int dir_header(struct ext2_mount *em, const struct ext2_node *d, struct e
     uint32_t in = at & (em->block_size - 1);
     int rc;
 
-    if (!w->data || in + 8 > em->block_size) {
-        *head = raw;
-        return ext2_read_data(em, d, at, raw, 8, &w->unread);
-    }
     if (w->index != index) {
-        w->index = -1;
-        rc = ext2_read_data(em, d, (uint64_t)index << em->block_shift, w->data, em->block_size,
-                            &w->unread);
+        rc = window_move(em, d, w, (uint32_t)index);
         if (rc != 0) {
             return rc;
         }
-        w->index = index;
     }
-    *head = w->data + in;
-    return 0;
+    if (w->data && in + 8 <= em->block_size) {
+        *head = w->data + in;
+        return 0;
+    }
+    window_leave(w);
+    *head = raw;
+    return ext2_read_data(em, d, at, raw, 8, &w->unread);
 }
 
 /**
@@ -135,26 +194,22 @@ static int dir_header(struct ext2_mount *em, const struct ext2_node *d, struct e
  * the error bit set and a record; a failed read of the directory's block
  * is -EIO with `sc->unread` set and no report, which only a listing makes
  * (`ext2_readdir`). An entry with inode 0 is
- * returned with that inode and no name, and the caller skips it. With window
- * `w` the entry is read from a copy of its block, which the caller must not
- * write while it scans. When `wanted` is nonzero the caller needs a name
- * only for that inode, so the window need not copy the other names.
+ * returned with that inode and no name, and the caller skips it. Window `w`
+ * keeps the entry's block at hand for the next one, and the caller must not
+ * write that block while it scans, nor sleep while the window may be a share
+ * (WINDOW_SHARE) until it leaves the block (`window_leave`), as this does
+ * before it returns an error. When `wanted` is nonzero the caller needs a name
+ * only for that inode, so the other names need not be copied.
  */
 static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct ext2_window *w,
                        uint32_t *cursor, struct ext2_scan *sc, uint32_t wanted)
 {
-    struct ext2_window none;
     uint8_t raw[8];
     const uint8_t *head;
     uint32_t at = *cursor;
     uint32_t in;
     int rc;
 
-    if (!w) {
-        none.data = 0;
-        none.index = -1;
-        w = &none;
-    }
     w->unread = 0;
     sc->unread = 0;
     if (at >= d->size) {
@@ -179,6 +234,7 @@ static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct 
     if (sc->rec_len < 8 || sc->rec_len % 4 != 0 || in + sc->rec_len > em->block_size ||
         (uint64_t)at + sc->rec_len > d->size || sc->name_len + 8 > sc->rec_len ||
         sc->ino > em->inodes) {
+        window_leave(w);
         klog(KLOG_WARN, "ext2", "directory %d: entry at %d is malformed", (int)d->ino, (int)at);
         ext2_mark_error(em);
         return -EIO;
@@ -200,11 +256,17 @@ static int dir_scan_in(struct ext2_mount *em, const struct ext2_node *d, struct 
     return 1;
 }
 
-/** `dir_scan_in` without a window: each entry read through the cache. */
+/** `dir_scan_in` for one entry, with no block kept at hand after it. */
 static int dir_scan(struct ext2_mount *em, const struct ext2_node *d, uint32_t *cursor,
                     struct ext2_scan *sc)
 {
-    return dir_scan_in(em, d, 0, cursor, sc, 0);
+    struct ext2_window w;
+    int got;
+
+    window_open(&w, WINDOW_SHARE);
+    got = dir_scan_in(em, d, &w, cursor, sc, 0);
+    window_close(&w);
+    return got;
 }
 
 /** Refuse directory inode `ino`, damaged as `why` says: logged, reported to
@@ -523,7 +585,7 @@ static int dir_search(struct ext2_mount *em, struct ext2_node *d, uint32_t start
                 continue;
             }
             if (!opened) {
-                window_open(em, &w);
+                window_open(&w, WINDOW_SHARE | WINDOW_COPY);
                 opened = 1;
             }
             rc = dir_find_block(em, d, &w, hint, cursor, m);
@@ -689,9 +751,9 @@ static int ext2_dtype(uint32_t ft)
  * `ext2_readdir`, whose caller holds `d`'s lock: 1 with `ent` filled and the
  * cursor past it, 0 at the end, -ENOENT for a removed directory, or -EIO,
  * with `*unread` set for a failed read of a block (`dir_scan_in`). Without
- * the filetype feature an entry's inode is loaded for its type, and one
- * that is freed is reported (`ext2_stale`). With window `w`, which may be NULL,
- * the block is read once for all its entries (`dir_scan_in`).
+ * the filetype feature an entry's inode is loaded for its type, which sleeps,
+ * so window `w` may copy the block and not share it, and an inode that is
+ * freed is reported (`ext2_stale`).
  */
 static int dir_next(struct ext2_mount *em, struct ext2_node *d, struct ext2_window *w,
                     uint32_t *cursor, struct vfs_dirent *ent, int *unread)
@@ -817,14 +879,16 @@ int ext2_readdir(struct vfs_mount *mnt, void *handle, uint32_t *cursor, struct v
     struct ext2_dir_handle *h = handle;
     struct ext2_mount *em = ext2_em_of(mnt);
     struct ext2_node *d = ((struct ext2_handle *)handle)->node;
+    struct ext2_window w;
     int rc, unread;
 
     if ((d->mode & S_IFMT_) != S_IFDIR_) {
         return -ENOTDIR;
     }
+    window_open(&w, 0);
     rc = list_begin(em, h, cursor, &unread);
     if (rc == 0) {
-        rc = dir_next(em, d, 0, cursor, ent, &unread);
+        rc = dir_next(em, d, &w, cursor, ent, &unread);
     }
     list_end(em, h, *cursor, rc, unread);
     return rc;
@@ -847,7 +911,7 @@ int ext2_iterate(struct vfs_mount *mnt, void *handle, uint32_t *cursor, vfs_dire
     if ((d->mode & S_IFMT_) != S_IFDIR_) {
         return -ENOTDIR;
     }
-    window_open(em, &w);
+    window_open(&w, WINDOW_COPY);
     rc = list_begin(em, h, cursor, &unread);
     while (rc == 0) {
         uint32_t next = *cursor;
@@ -1025,7 +1089,7 @@ static int dir_name_of(struct ext2_mount *em, const struct ext2_node *d, uint32_
     if (big) {
         bkl_exit();
     }
-    window_open(em, &w);
+    window_open(&w, WINDOW_SHARE | WINDOW_COPY);
     while ((got = dir_scan_in(em, d, &w, &cursor, sc, ino)) > 0) {
         if (sc->ino == ino && !names_equal(sc->name, ".") && !names_equal(sc->name, "..")) {
             break;
