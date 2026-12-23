@@ -23,3 +23,7 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | The same, i686 | 08:06 | 56,098 renames, 13,766 unlinks, 17,118 renames of directories, 234,602 opens and 131,569 forks, no wrong name; `e2fsck -fn` finds the volume clean |
 | Named cases of `default` on the lock checker's kernels | 08:07 | 60 of 60 on each architecture, no report |
 | `zap-8192` on x86-64 and `zap-4096` on i686, by hand in turn with 58310f9c6, five runs of each | 08:08 | 20 of 20 on both kernels, no hold of 16 ms |
+| `zap-8192` and `zap-4096` in the test runner | 08:12 | 2 of 2 |
+| Power cuts of `ext2cut renames`, x86-64 | 08:16 | 2916 cuts at 1091 writes: `e2fsck -fn` passes and the volume mounts after each |
+| Named cases of the file systems on the lock checker's kernels | 08:11 | 34 of 35 on each architecture; `renlockmusl` was stopped for its silence on a busy disk, and runs again |
+| Named cases of memory, `memprobe-8192`, `zap-4096` and `textbusy` on the lock checker's kernels | 08:17 | all but `zap-8192`, whose long hold is `paging_rss_check`, which only that kernel makes |
