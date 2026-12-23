@@ -498,13 +498,27 @@ void rtc_tick_phase(uint64_t *ticks, uint32_t *phase_ns)
     kirq_restore(flags);
 }
 
+/** While the vDSO's clock runs from the TSC the ticks are that clock's, which
+ * is steered toward the tick's (`vclock_tick`), and at least the ticks the
+ * handler has counted: the timer's place within the tick is a read of the
+ * reference counter, on a PC the HPET, a device across the chipset, and each
+ * futex wait and each poll made one. */
 uint64_t rtc_ticks_now(void)
 {
-    uint64_t ticks;
+    uint32_t flags = kirq_save();
+    int64_t sec, nsec;
+    uint64_t ticks, counted;
     uint32_t phase_ns;
 
-    rtc_tick_phase(&ticks, &phase_ns);
-    return ticks;
+    if (!vclock_read(VCLOCK_READ_MONO, 0, &sec, &nsec)) {
+        rtc_tick_phase(&ticks, &phase_ns);
+        kirq_restore(flags);
+        return ticks;
+    }
+    ticks = tick_div64((uint64_t)(sec * 1000000000ll + nsec), RTC_NANOSECONDS_PER_TICK, NULL);
+    counted = tick_count();
+    kirq_restore(flags);
+    return ticks > counted ? ticks : counted;
 }
 
 void rtc_tick_both(uint64_t *mono_ns, uint64_t *raw_ns)
