@@ -176,6 +176,42 @@ static void mount_clear(struct vfs_mount *m, uint32_t id)
     m->subtype = vfs_text_none;
 }
 
+/** Give the record `m` a line of visits for each processor online
+ * (`struct vfs_visits`), when there is more than one. Without room in the
+ * heap all share the record's own, which is slower and no less right. */
+static void mount_visits_new(struct vfs_mount *m)
+{
+    uint32_t n = (uint32_t)smp_cpu_count(), line = sizeof(struct vfs_visits);
+
+    m->visits_block = n > 1 ? kzalloc((n + 1) * line) : NULL;
+    if (m->visits_block) {
+        m->visits =
+            (struct vfs_visits *)(((uintptr_t)m->visits_block + line - 1) & ~(uintptr_t)(line - 1));
+        k_barrier(); /* a reader takes the number first (`mount_line`) */
+        m->visit_lines = n;
+    }
+}
+
+/** Free the record `m` with its visits. */
+static void mount_record_free(struct vfs_mount *m)
+{
+    if (m) {
+        kfree(m->visits_block);
+    }
+    kfree(m);
+}
+
+void vfs_cpus_started(void)
+{
+    int i;
+
+    for (i = 0; i < mount_slots; i++) {
+        if (mounts[i] && !mounts[i]->visits) {
+            mount_visits_new(mounts[i]);
+        }
+    }
+}
+
 /** Give back the strings of the record `m`. */
 static void mount_texts_free(struct vfs_mount *m)
 {
@@ -328,6 +364,7 @@ static struct vfs_mount *mount_record(int idx)
             return NULL;
         }
         mount_clear(m, (uint32_t)idx + 1);
+        mount_visits_new(m);
         flags = spin_lock_irqsave(&mount_table_lock);
         if (!mounts[idx]) {
             mounts[idx] = m;
@@ -335,7 +372,7 @@ static struct vfs_mount *mount_record(int idx)
             m = NULL;
         }
         spin_unlock_irqrestore(&mount_table_lock, flags);
-        kfree(m);
+        mount_record_free(m);
     }
     return mounts[idx];
 }
@@ -384,7 +421,7 @@ static void ino_errs_free(struct vfs_mount *m);
 /** Free a mount's record a grace period after it left the table. */
 static void mount_memory_free(struct rcu_head *head)
 {
-    kfree(head);
+    mount_record_free((struct vfs_mount *)(void *)head);
 }
 
 /** Free the record `m` of a mount placed by mount(2), and empty its slot; a
@@ -628,10 +665,64 @@ static int enter_draining(const struct vfs_mount *mnt)
     return bkl_held() && mnt->draining && (uint32_t)kernel_ticks - mnt->drain_since < TICK_HZ;
 }
 
+/** The visits of `mnt` that this processor counts on. A caller that moves
+ * to another processor before it counts is still right: each count changes
+ * in one atomic step, and only the sums are read. */
+static struct vfs_visits *mount_line(struct vfs_mount *mnt)
+{
+    uint32_t cpu = arch_cpu_id();
+
+    if (cpu < *(volatile uint32_t *)&mnt->visit_lines) {
+        k_barrier();
+        return &mnt->visits[cpu];
+    }
+    return &mnt->visits_shared;
+}
+
+/** Count an operation on `mnt` whatever its state, for a caller with the
+ * big lock and `vfs_enter`; the atomic step is a full barrier. */
+static void mount_visit(struct vfs_mount *mnt)
+{
+    mount_count_add(&mount_line(mnt)->entered, 1);
+}
+
+/** The visits of `mnt` that ended, or with `entered` those that began, over
+ * every processor. */
+static uint32_t visits_sum(const struct vfs_mount *mnt, int entered)
+{
+    const volatile struct vfs_visits *v = &mnt->visits_shared;
+    uint32_t i, sum = entered ? v->entered : v->left;
+
+    for (i = 0; i < mnt->visit_lines; i++) {
+        v = &mnt->visits[i];
+        sum += entered ? v->entered : v->left;
+    }
+    return sum;
+}
+
 /**
- * The count goes up before the state is read, and the unmount stores its
- * state with a full barrier before it reads the count (`unmount_mount`), so
- * either this sees the unmount and leaves, or the unmount sees the count
+ * The ends are read before the beginnings, as Linux's SRCU reads its unlocks
+ * before its locks (`srcu_readers_active_idx_check`, kernel/rcu/srcutree.c):
+ * each operation whose end was read had begun by then, so its beginning is
+ * read too, and the difference is never less than what was in flight between
+ * the two readings.
+ */
+uint32_t vfs_mount_visits(const struct vfs_mount *mnt)
+{
+    uint32_t left = visits_sum(mnt, 0), in;
+
+    k_barrier();
+    in = visits_sum(mnt, 1) - left;
+    if ((int32_t)in < 0) {
+        k_panic("vfs: an operation left a mount it never entered");
+    }
+    return in;
+}
+
+/**
+ * The visit is counted before the state is read, and the unmount stores its
+ * state with a full barrier before it reads the visits (`unmount_mount`), so
+ * either this sees the unmount and leaves, or the unmount sees the visit
  * and waits, as Linux's `__legitimize_mnt` pairs with `mnt_make_shortterm`.
  * A caller with the big lock enters a mount whose unmount is not decided
  * (`enter_draining`), since an error there would name a mount that may stay
@@ -640,7 +731,7 @@ static int enter_draining(const struct vfs_mount *mnt)
  */
 int vfs_enter(struct vfs_mount *mnt)
 {
-    mount_count_add(&mnt->inprogress, 1);
+    mount_visit(mnt);
     if (*(volatile int *)&mnt->state != VFS_ACTIVE && !enter_draining(mnt)) {
         vfs_leave(mnt);
         return -EBUSY;
@@ -648,24 +739,35 @@ int vfs_enter(struct vfs_mount *mnt)
     return 0;
 }
 
-/* The threads that wait for the operations on a mount to end
- * (`unmount_mount`, `reap_after_walks`), and the queue they wait on, one for
- * all mounts: the leave that ends the last operation may find the record
- * freed by an unmount that read its count, so it reads neither from there. A
- * zeroed queue needs no init. */
-static uint32_t drain_waiters;
+/* The threads that wait for the operations on a mount to end, and the queue
+ * they wait on. The count in slot 0 is of those that wait for any mount, each
+ * for a second at most (`reap_after_walks`), and the others of those that
+ * wait for one mount (`unmount_mount`), by its number (`drain_slot`), so that
+ * an unmount that waits for a server that is gone is not woken by each
+ * operation on the other mounts. They are not in the record, since the
+ * unmount may free it as soon as the last operation has left. A zeroed queue
+ * needs no init. */
+#define DRAIN_SLOTS 64u
+static uint32_t drain_waiters[DRAIN_SLOTS];
 static wait_queue_t drain_wq;
 
-/** A waiter counts itself with a full barrier before it reads the mount's
- * count, and this takes the count down with one before it reads the
- * waiters, so either the waiter sees the end or this sees the waiter. A
- * leave without an enter panics. */
+/** The slot of `drain_waiters` for the waits for `mnt`. */
+static uint32_t drain_slot(const struct vfs_mount *mnt)
+{
+    return 1 + mnt->id % (DRAIN_SLOTS - 1);
+}
+
+/** A waiter counts itself with a full barrier before it reads the visits,
+ * and this counts the end with one before it reads the waiters, so either
+ * the waiter sees the end or this sees the waiter. Whether it was the last
+ * only the waiter finds out, which sums the visits. */
 void vfs_leave(struct vfs_mount *mnt)
 {
-    if (mnt->inprogress == 0) {
-        k_panic("vfs: an operation left a mount it never entered");
-    }
-    if (mount_count_add(&mnt->inprogress, -1) == 0 && *(volatile uint32_t *)&drain_waiters != 0) {
+    const volatile uint32_t *waiters = drain_waiters;
+    uint32_t slot = drain_slot(mnt);
+
+    mount_count_add(&mount_line(mnt)->left, 1);
+    if (waiters[slot] != 0 || waiters[0] != 0) {
         wq_wake_all(&drain_wq);
     }
 }
@@ -5273,7 +5375,7 @@ int vfs_device_holds(block_device_t *dev)
         if (!mounts[i] || mounts[i]->state == VFS_FREE || mounts[i]->dev != dev) {
             continue;
         }
-        held += 1 + (int)mounts[i]->refs + (int)mounts[i]->inprogress;
+        held += 1 + (int)mounts[i]->refs + (int)vfs_mount_visits(mounts[i]);
     }
     return held;
 }
@@ -5880,7 +5982,7 @@ static int places_pass(const struct vfs_mount *base, char *now)
             continue;
         }
         at.mnt = c->parent;
-        mount_count_add(&at.mnt->inprogress, 1);
+        mount_visit(at.mnt);
         at.node = c->covered;
         vfs_ref_hold(&at);
         rc = vfs_node_path(at.mnt, at.node, now, VFS_COVERED_PATH_MAX);
@@ -8190,7 +8292,6 @@ static void install(int idx, const struct vfs_type *type, const char *path, cons
     m->covered_path = vfs_text_copy(path);
     m->source = vfs_text_copy(source);
     m->refs = 0;
-    m->inprogress = 0;
     mount_lock_init(m);
     m->priv = 0;
     m->opens = 0;
@@ -8628,7 +8729,7 @@ int vfs_fs_reconfigure(struct vfs_mount *base, uint32_t flags, uint32_t mask, co
 static int drained(void *arg)
 {
     struct vfs_mount *mnt = arg;
-    return mnt->inprogress == 0;
+    return vfs_mount_visits(mnt) == 0;
 }
 
 /* The unmounts that wait for their mount's operations to drain and have not
@@ -10879,7 +10980,7 @@ static int reap_pass(void)
             if (!m || !detached_free(m)) {
                 continue;
             }
-            if (*(volatile uint32_t *)&m->inprogress != 0) {
+            if (vfs_mount_visits(m) != 0) {
                 left |= !m->outwaited;
             } else if (unmount_mount(m, 0) == 0) {
                 progress = 1;
@@ -10908,8 +11009,7 @@ static int walks_ended(void *arg)
     for (i = VFS_PERMANENT; i < mount_slots; i++) {
         const struct vfs_mount *m = mounts[i];
 
-        if (m && !m->outwaited && detached_free(m) &&
-            *(const volatile uint32_t *)&m->inprogress != 0) {
+        if (m && !m->outwaited && detached_free(m) && vfs_mount_visits(m) != 0) {
             return 0;
         }
     }
@@ -10930,7 +11030,7 @@ static void reap_after_walks(void)
     uint64_t end = kernel_ticks + TICK_HZ;
     int i;
 
-    mount_count_add(&drain_waiters, 1);
+    mount_count_add(&drain_waiters[0], 1);
     while (reap_pass()) {
         if (kernel_ticks >= end) {
             for (i = VFS_PERMANENT; i < mount_slots; i++) {
@@ -10943,7 +11043,7 @@ static void reap_after_walks(void)
         wq_wait_event_nointr(&drain_wq, walks_ended, &end);
         current_proc->wakeup_tick = 0;
     }
-    mount_count_add(&drain_waiters, -1);
+    mount_count_add(&drain_waiters[0], -1);
 }
 
 /**
@@ -11286,11 +11386,11 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     unmounts_draining++;
     m->drain_since = (uint32_t)kernel_ticks;
     m->draining = 1;
-    mount_count_add(&drain_waiters, 1);
-    while (*(volatile uint32_t *)&m->inprogress > 0) {
+    mount_count_add(&drain_waiters[drain_slot(m)], 1);
+    while (!drained(m)) {
         wq_wait_event_nointr(&drain_wq, drained, m);
     }
-    mount_count_add(&drain_waiters, -1);
+    mount_count_add(&drain_waiters[drain_slot(m)], -1);
     m->draining = 0;
     busy = vfs_umount_busy(m, spread);
     if (!busy) {

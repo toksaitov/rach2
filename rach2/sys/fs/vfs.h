@@ -655,14 +655,26 @@ enum vfs_option_format {
 typedef void (*vfs_option_emit)(void *out, const char *name, uint64_t value,
                                 enum vfs_option_format format);
 
+/* The operations that entered a mount and those that left it, on one
+ * processor. They fill a cache line, so that two processors that walk through
+ * one mount do not take a line from each other at each walk, as Linux counts
+ * a mount's holds for each processor (`mnt_pcp`, fs/mount.h). An operation
+ * may leave on another processor than the one it entered on, so only the
+ * sums over all of them say how many are in flight. Both wrap. */
+struct vfs_visits {
+    uint32_t entered;
+    uint32_t left;
+    uint32_t rest[14];
+};
+
 /* One table entry. `covered` is the held node of the directory this mount
  * covers, on `parent`; the root and the nameless mounts cover nothing.
  * `refs` counts what keeps the mount from being unmounted: the
  * descriptions on it, the working directories and process roots in it, the
- * child mounts under it and the binds that show it. `inprogress` counts
- * operations in flight, which is what unmount drains. Both change in one
- * atomic step (`vfs_mount_get`, `vfs_mount_put`, `vfs_enter`, `vfs_leave`),
- * and the unmount judges them under the big lock. */
+ * child mounts under it and the binds that show it. The visits count the
+ * operations in flight, which is what unmount drains. Both change in atomic
+ * steps (`vfs_mount_get`, `vfs_mount_put`, `vfs_enter`, `vfs_leave`), and
+ * the unmount judges them under the big lock. */
 struct vfs_mount {
     struct rcu_head rcu; /* first, so that the callback's head is the block */
     uint32_t id;         /* its number in mountinfo and statx, one more than its slot */
@@ -728,10 +740,18 @@ struct vfs_mount {
     /* Of `refs`, those of the fspick(2) contexts on the base of its file
      * system, which an unmount does not find busy. */
     uint32_t picks;
-    uint32_t inprogress;
-    /* While an unmount waits for `inprogress` and has not yet found whether
-     * the mount goes, `draining` is set and `drain_since` the low half of
-     * the tick it began at (`vfs_enter`). Under the big lock. */
+    /* The operations in flight (`mount_visits`): a line of `visits` for each
+     * of the first `visit_lines` processors, in the block `visits_block` of
+     * the heap, and `visits_shared` for the others, which is all of them on a
+     * machine of one processor, for a mount made before the others started
+     * and when the heap had no room. */
+    struct vfs_visits *visits;
+    void *visits_block;
+    uint32_t visit_lines;
+    struct vfs_visits visits_shared;
+    /* While an unmount waits for the visits to end and has not yet found
+     * whether the mount goes, `draining` is set and `drain_since` the low
+     * half of the tick it began at (`vfs_enter`). Under the big lock. */
     int draining;
     uint32_t drain_since;
     /* A lazy unmount has waited its second for the operations on this
@@ -943,6 +963,11 @@ struct vfs_ref {
  * the rest of the path after the link; ENAMETOOLONG past it. The kernel
  * copies paths into pages from fs/pathbuf.c, not onto its stack. */
 #define VFS_PATH_MAX       4096
+
+/** Give each mount made before the processors past the first started its
+ * line of visits for each processor (`struct vfs_visits`). The boot calls
+ * it once they have. */
+void vfs_cpus_started(void);
 
 /**
  * Install the KRFFS root at entry zero and the other permanent mounts over
@@ -1494,9 +1519,16 @@ void vfs_root_clear(struct process *p);
  * path that waits for the count to reach zero.
  */
 int vfs_enter(struct vfs_mount *mnt);
-/** End an operation `vfs_enter` counted, and wake an unmount waiting for
- * the count to reach zero. */
+/** End an operation `vfs_enter` counted, on this processor or another, and
+ * wake an unmount that waits for the mount's operations to end. */
 void vfs_leave(struct vfs_mount *mnt);
+/**
+ * The operations in flight on `mnt`. With the big lock held and the mount
+ * no longer active, 0 says that none is and that none comes; otherwise none
+ * was at one moment of the call. Panics when more operations left the mount
+ * than entered it.
+ */
+uint32_t vfs_mount_visits(const struct vfs_mount *mnt);
 
 /** Take a reference to `mnt`, which keeps it from being unmounted, in one
  * atomic step. */
