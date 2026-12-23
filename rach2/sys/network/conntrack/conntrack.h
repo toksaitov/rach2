@@ -74,11 +74,11 @@ int ct_packet_valid(const struct ct_packet *p, const uint8_t *data);
 void ct_tuple_reverse(struct ct_tuple *reply, const struct ct_tuple *tuple);
 
 /** Return the connection state and, if requested, its mark. The mark of
- * a packet without a connection is zero. The caller holds net_lock. */
+ * a packet without a connection is zero. The caller is in a bracket. */
 unsigned ct_state(const struct net_pkt *pkt, uint32_t *mark);
 
 /** Set the connection's mark, on this packet or its confirmed entry. The caller
- * holds net_lock. */
+ * is in a bracket. */
 void ct_set_mark(const struct net_pkt *pkt, uint32_t mark);
 
 struct ct_nat_range {

@@ -110,7 +110,7 @@ void packet_unbind(struct socket *sock);
 /**
  * Offer one received frame to every bound socket that asked for its type.
  *
- * Called with interrupts off, from `ethernet_rx`, with the interface the
+ * Called under `net_lock`, from `ethernet_rx`, with the interface the
  * frame arrived on, its EtherType (host order) and the whole frame, header
  * included, before the kernel's own handler for that type runs: before
  * `ip_rx` judges the destination address, and before `arp_rx` answers and
@@ -129,7 +129,8 @@ void packet_unbind(struct socket *sock);
 void packet_rx(struct netdev *nd, uint16_t ethertype, const uint8_t *frame, uint16_t frame_len);
 
 /** Keep the link address of the datagram `d` that a receive takes from `sock`
- * or peeks at, for `packet_last_addr`. The caller holds `net_lock`. */
+ * or peeks at, for `packet_last_addr`. The caller has the socket and is in a
+ * bracket. */
 void packet_note(struct socket *sock, const struct sock_dgram *d);
 
 /**

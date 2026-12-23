@@ -22,6 +22,7 @@
  * host-deps: tests/host/compat/netdev_handover_none.c
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/nd6_timer_none.c
+ * host-deps: tests/host/compat/net_beside_none.c
  */
 #include "network/wireless/wiphy.h"
 #include "network/wireless/data.h"
@@ -63,10 +64,6 @@ static unsigned run_work(void);
 static struct netdev *call_nd;
 static int call_up, call_rc, park_in_start, park_in_stop;
 static unsigned work_ran; /* the runs of the parked model worker */
-/* The card of the datagram IP is receiving, and whether it was sent to this
- * machine's station address; the model has no IP. */
-int ip_rx_ifindex;
-int ip_rx_to_host;
 
 int park_run(void (*fn)(void));
 int park_resume(void);

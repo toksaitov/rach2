@@ -30,7 +30,7 @@
  * host-deps: rach2/sys/tick.c
  * host-deps: rach2/sys/lib/rbtree.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
- * host-deps: rach2/sys/network/net_hook.c
+ * host-deps: rach2/sys/network/net_hook.c tests/host/compat/net_beside_none.c
  */
 
 extern int printf(const char *fmt, ...);
@@ -304,10 +304,6 @@ int ip_tx_from(uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *payload
 #include "compat/tcp_net.h"
 
 #include "../../rach2/sys/network/tcp/tcp.c"
-
-/* The counters /proc/net/snmp reports, which net_core.c defines. */
-struct net_mib net_mib;
-struct net_mib6 net_mib6;
 
 /* The ephemeral range, which net_core.c defines. */
 uint32_t net_port_range = NET_PORT_RANGE_DEFAULT;

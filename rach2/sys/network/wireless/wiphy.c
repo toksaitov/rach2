@@ -83,7 +83,8 @@ struct wlan *wlan_from_netdev(const struct netdev *nd)
     return 0;
 }
 
-/** Enqueue through the data worker without sleeping under net_lock. */
+/** Enqueue through the data worker, without sleeping: the caller is in a
+ * bracket. */
 static int wireless_tx(void *dev, const uint8_t *data, uint16_t len)
 {
     struct wlan *wlan = dev;

@@ -263,10 +263,10 @@ static int due(uint32_t t)
 
 void nd6_by(uint32_t tick)
 {
-    uint32_t lock = net_lock();
+    uint32_t lock = net_link_enter();
 
     bkl_timer_by(&nd6_timer, tick);
-    net_unlock(lock);
+    net_link_leave(lock);
 }
 
 void nd6_by_count(uint64_t tick)
@@ -303,6 +303,27 @@ static void if_defaults(struct nd6_if *ni)
     draw_reachable(ni);
 }
 
+/** Make the state of slot `slot` afresh for `nd` from its namespace's
+ * `default`. Several processors may find it another's at once: the first makes
+ * it under `net_link_lock`, and the slot's names, which `if_of` compares, are
+ * written last, the index after the namespace. */
+static void if_afresh(int slot, const struct netdev *nd)
+{
+    uint32_t lock = net_link_enter();
+
+    if (if_index[slot] != nd->index || if_ns[slot] != nd->ns) {
+        if_index[slot] = 0;
+        k_barrier();
+        k_memset(&ifs6[slot], 0, sizeof(ifs6[slot]));
+        ifs6[slot].conf = conf_ns_read(nd->ns)->dflt;
+        if_defaults(&ifs6[slot]);
+        if_ns[slot] = nd->ns;
+        k_barrier();
+        if_index[slot] = nd->index;
+    }
+    net_link_leave(lock);
+}
+
 /** The state of interface `nd`, made afresh from its namespace's `default`
  * for an interface new to its slot or come from another namespace, as Linux
  * makes an inet6_dev afresh after a move, and its namespace's record's for
@@ -319,11 +340,7 @@ static struct nd6_if *if_of(const struct netdev *nd)
     if (!nd || slot < 0 || slot > NETDEV_MAX)
         return 0;
     if (if_index[slot] != nd->index || if_ns[slot] != nd->ns) {
-        k_memset(&ifs6[slot], 0, sizeof(ifs6[slot]));
-        ifs6[slot].conf = conf_ns_read(nd->ns)->dflt;
-        if_defaults(&ifs6[slot]);
-        if_index[slot] = nd->index;
-        if_ns[slot] = nd->ns;
+        if_afresh(slot, nd);
     }
     return &ifs6[slot];
 }
@@ -333,6 +350,7 @@ static void conf_defaults(struct nd6_conf *c);
 int nd6_ns_start(const struct netns *ns)
 {
     struct nd6_conf_ns *c = kmalloc(sizeof(*c));
+    uint32_t lock;
 
     if (!c) {
         return -ENOBUFS;
@@ -343,8 +361,10 @@ int nd6_ns_start(const struct netns *ns)
     conf_defaults(&c->dflt);
     c->lo.conf = c->dflt;
     if_defaults(&c->lo);
+    lock = net_lock();
     c->next = conf_others;
     conf_others = c;
+    net_unlock(lock);
     return 0;
 }
 
@@ -971,6 +991,7 @@ int nd6_output(struct netdev *out, const uint8_t *hop, const uint8_t *dgram, uin
     struct nd6_entry *e = find(out, hop);
     uint8_t *copy;
 
+    net_assert_link();
     if (usable(e)) {
         if (e->state == ND6_STALE) {
             e->state = ND6_DELAY;
@@ -996,6 +1017,7 @@ int nd6_output_whole(struct netdev *out, const uint8_t *hop, const uint8_t *hdr,
     uint32_t len = (uint32_t)IP6_HDR_SIZE + plen;
     uint8_t *copy;
 
+    net_assert_link();
     *held = 0;
     if (out->l3 || usable(e)) {
         return 0;
@@ -1059,9 +1081,12 @@ void nd6_confirm(struct netdev *nd, const uint8_t *addr)
 
 int nd6_router_usable(struct netdev *nd, const uint8_t *addr)
 {
+    uint32_t lock = net_link_enter();
     struct nd6_entry *e = find(nd, addr);
+    int usable = !e || !(e->state & (ND6_INCOMPLETE | ND6_FAILED));
 
-    return !e || !(e->state & (ND6_INCOMPLETE | ND6_FAILED));
+    net_link_leave(lock);
+    return usable;
 }
 
 /* ---- Addresses ---- */

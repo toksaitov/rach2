@@ -26,6 +26,7 @@
 #include "../fs/fd.h"
 #include "../proc/process.h"
 #include "../proc/ns.h"
+#include "../proc/percpu.h"
 #include "../mm/kheap.h"
 
 /* struct ifreq: name at 0 (16 bytes), then the union, whose widest member is
@@ -261,13 +262,24 @@ struct netdev *netif_lo_of(const struct netns *ns)
     return ns ? ns->lo : netdev_loopback();
 }
 
+/* A namespace's `lo` in one block with its counts, one more than the
+ * processors, which leaves room to begin them on a cache line. */
+struct ns_lo {
+    struct netdev nd;
+    union netdev_lo_cpu cpus[NR_CPUS + 1];
+};
+
 struct netdev *netif_ns_lo_new(const struct netns *ns)
 {
-    struct netdev *nd = kmalloc(sizeof(*nd));
+    struct ns_lo *lo = kzalloc(sizeof(*lo));
+    struct netdev *nd = lo ? &lo->nd : 0;
+    uintptr_t at;
     uint32_t flags;
 
     if (nd) {
-        netdev_loopback_init(nd, NETDEV_LOOPBACK_INDEX);
+        at =
+            ((uintptr_t)lo->cpus + sizeof(lo->cpus[0]) - 1) & ~(uintptr_t)(sizeof(lo->cpus[0]) - 1);
+        netdev_loopback_init(nd, NETDEV_LOOPBACK_INDEX, (union netdev_lo_cpu *)at);
         nd->ns = ns;
         flags = net_lock();
         if (net_rule_ns_start(ns) != 0) {

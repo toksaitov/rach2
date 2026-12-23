@@ -6,13 +6,13 @@
  * host-deps: tests/host/compat/kheap_host.c
  * host-deps: tests/host/compat/ip_tx_none.c
  * host-deps: tests/host/compat/bkltimer_host.c
+ * host-deps: tests/host/compat/net_beside_none.c
  */
 #include "../../rach2/sys/network/ip6/nd6.c"
 
 extern int printf(const char *format, ...);
 
 volatile uint64_t kernel_ticks;
-struct net_mib6 net_mib6;
 static struct netdev lo, eth0, wlan0;
 static int failures, lock_depth;
 

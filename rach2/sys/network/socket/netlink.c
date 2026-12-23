@@ -1111,7 +1111,7 @@ static void link_msg(struct nl_build *b, const struct netdev *nd, uint16_t flags
     /* rx_packets, tx_packets, rx_bytes, tx_bytes, rx_errors, tx_errors,
      * rx_dropped, tx_dropped: the first eight words of both sets. */
     uint64_t v[8];
-    uint32_t lock;
+    struct netdev_stats n;
     int i;
 
     put16(ifi + 2, (uint16_t)NETDEV_TYPE(nd));
@@ -1126,16 +1126,15 @@ static void link_msg(struct nl_build *b, const struct netdev *nd, uint16_t flags
     msg_attr(msg, IFLA_OPERSTATE, &oper, 1);
     msg_attr(msg, IFLA_LINKMODE, &mode, 1);
     link_kind_attrs(msg, nd);
-    lock = net_lock();
-    v[0] = nd->rx_packets;
-    v[1] = nd->tx_packets;
-    v[2] = nd->rx_bytes;
-    v[3] = nd->tx_bytes;
-    v[4] = nd->rx_errors;
+    netdev_stats_read(nd, &n);
+    v[0] = n.rx_packets;
+    v[1] = n.tx_packets;
+    v[2] = n.rx_bytes;
+    v[3] = n.tx_bytes;
+    v[4] = n.rx_errors;
     v[5] = 0;
-    v[6] = nd->rx_dropped;
-    v[7] = nd->tx_dropped;
-    net_unlock(lock);
+    v[6] = n.rx_dropped;
+    v[7] = n.tx_dropped;
     k_memset(stats, 0, sizeof(stats));
     k_memset(stats64, 0, sizeof(stats64));
     for (i = 0; i < 8; i++) {

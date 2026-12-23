@@ -9,6 +9,7 @@
  * host-deps: rach2/sys/network/socket/sockfilter.c
  * host-deps: tests/host/compat/spinlock_host.c tests/host/compat/atomic_host.c
  * host-deps: rach2/sys/network/socket/socklock.c
+ * host-deps: tests/host/compat/net_beside_none.c
  *
  * A datagram delivered to a UDP socket, and data delivered to a TCP
  * connection, wake the socket's queue for data alone, and data a full TCP
@@ -333,9 +334,6 @@ int tcp_shutdown(struct socket *sock, int rd, int wr)
  * limit, the only kind of wait that reads one. */
 struct percpu cpu_table[NR_CPUS];
 
-/* The interface the IP layer is delivering from: none in this model. */
-int ip_rx_ifindex;
-
 /** The loopback interface: none in this model. */
 struct netdev *netdev_loopback(void)
 {
@@ -459,10 +457,6 @@ void netlink_note_recv(struct socket *sock, uint32_t len)
     (void)sock;
     (void)len;
 }
-
-/* The counters socket.c keeps for a datagram its queue drops. */
-struct net_mib net_mib;
-struct net_mib6 net_mib6;
 
 /** Report that no message is queued for a netlink socket. */
 int netlink_ready(struct socket *sock)

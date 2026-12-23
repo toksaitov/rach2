@@ -25,7 +25,18 @@
 #include "../../proc/percpu.h"
 #include "../../mm/kheap.h"
 
-struct net_mib6 net_mib6;
+union net_mib6_cpu net_mib6_cpus[NR_CPUS] __attribute__((aligned(64)));
+
+void net_mib6_read(struct net_counts6 *sum)
+{
+    int cpu;
+
+    k_memset(sum, 0, sizeof(*sum));
+    for (cpu = 0; cpu < NR_CPUS; cpu++) {
+        net_counts_add((uint32_t *)sum, (const uint32_t *)&net_mib6_cpus[cpu].mib,
+                       sizeof(*sum) / sizeof(uint32_t));
+    }
+}
 
 /** The scope of RFC 6724 of a Linux scope number: a larger number is a
  * wider scope. */
@@ -73,7 +84,7 @@ static int better_source(const struct netdev_addr6 *a, const struct netdev_addr6
     return ip6_common_prefix(a->addr, dst) > ip6_common_prefix(b->addr, dst);
 }
 
-/** Select a source from the address arrays under the caller's net_lock. */
+/** Select a source from the address arrays inside the caller's bracket. */
 static int source_locked(const struct netdev *out, const uint8_t *dst, uint8_t *src)
 {
     const struct netdev_addr6 *best = 0;
@@ -116,7 +127,7 @@ static int source_locked(const struct netdev *out, const uint8_t *dst, uint8_t *
 
 int ip6_source(const struct netdev *out, const uint8_t *dst, uint8_t *src)
 {
-    uint32_t flags = net_lock();
+    uint32_t flags = net_enter();
     int rc = source_locked(out, dst, src);
 
     net_unlock(flags);
@@ -269,8 +280,6 @@ void ip6_rx(struct netdev *nd, const uint8_t *data, uint16_t len)
 {
     ip6_input(nd, data, len, 0);
 }
-
-int ip6_rx_link;
 
 void ip6_loop_rx(int ifindex, const uint8_t *data, uint32_t len)
 {
@@ -611,6 +620,37 @@ static int ip6_out_whole(struct netdev *out, const uint8_t *via, const uint8_t *
     return ip6_emit(out, via, dg, len, dg[6] == IP6_NH_HOPOPTS ? 0 : mtu);
 }
 
+/** `ip6_out_whole` with what lies behind the cards taken (`net_link_lock`),
+ * which a datagram for `lo` needs only to be cut. */
+static int ip6_out_linked(struct netdev *out, const uint8_t *via, const uint8_t *dg, uint32_t len,
+                          int ifindex, int opts)
+{
+    int r;
+
+    if (out->loopback && len <= ip6_path_mtu(out, dg + 24)) {
+        return ip6_out_whole(out, via, dg, len, ifindex, opts);
+    }
+    net_link_lock();
+    r = ip6_out_whole(out, via, dg, len, ifindex, opts);
+    net_link_unlock();
+    return r;
+}
+
+/** `ip6_emit` of a datagram that may not be cut, with what lies behind the
+ * cards taken unless it goes onto the loopback backlog. */
+static int ip6_emit_linked(struct netdev *out, const uint8_t *via, const uint8_t *dg, uint32_t len)
+{
+    int r;
+
+    if (out->loopback) {
+        return ip6_emit(out, via, dg, len, 0);
+    }
+    net_link_lock();
+    r = ip6_emit(out, via, dg, len, 0);
+    net_link_unlock();
+    return r;
+}
+
 /**
  * Run the packet hooks of LOCAL_OUT and POST_ROUTING on the whole datagram of
  * `len` bytes at `dg`, `ip6_tx_buf` or a block of `len`, that this machine
@@ -710,7 +750,7 @@ static int ip6_tx_hooked(struct netdev *out, uint8_t *via, const uint8_t *payloa
     k_memcpy(dg + hlen, payload, plen);
     r = ip6_hooks_tx(&out, via, dg, len, ifindex, opts);
     if (r > 0) {
-        r = ip6_out_whole(out, via, dg, (uint32_t)r, ifindex, opts);
+        r = ip6_out_linked(out, via, dg, (uint32_t)r, ifindex, opts);
     }
     ip_mark = mark;
     if (dg != ip6_tx_buf) {
@@ -729,6 +769,7 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
     uint32_t mtu;
     struct cgroup *group = ip_group;
     struct netdev *out;
+    int r;
 
     ip_group = NULL; /* a solicitation on the way is the stack's own */
     net_mib6.ip6_out_requests++;
@@ -756,8 +797,7 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
     if ((opts & IP6_TXF_UNSPEC) && !out->loopback) {
         k_memset(from, 0, IP6_ADDR_LEN);
     } else if (!src || ip6_is_unspecified(src)) {
-        int r = ip6_source(out, dst, from);
-
+        r = ip6_source(out, dst, from);
         if (r != 0) {
             return r;
         }
@@ -788,8 +828,10 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
         return ip6_tx_hooked(out, via, payload, plen, ifindex, opts);
     }
     if (total > mtu) {
-        return frag6_output(out, via, from, dst, nh, payload, plen, hlim, IP6_TXF_CLASS_OF(opts),
-                            mtu);
+        net_link_lock();
+        r = frag6_output(out, via, from, dst, nh, payload, plen, hlim, IP6_TXF_CLASS_OF(opts), mtu);
+        net_link_unlock();
+        return r;
     }
     if (total > sizeof(ip6_tx_buf)) {
         if (!out->loopback) {
@@ -802,7 +844,7 @@ int ip6_tx_opts(const uint8_t *src, const uint8_t *dst, int ifindex, uint8_t nh,
         return 0;
     }
     k_memcpy(ip6_tx_buf + IP6_HDR_SIZE + ext, payload, plen);
-    return ip6_out_whole(out, via, ip6_tx_buf, total, ifindex, opts);
+    return ip6_out_linked(out, via, ip6_tx_buf, total, ifindex, opts);
 }
 
 /**
@@ -844,7 +886,7 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
         return -EPERM;
     }
     if (!ip6_tx_is_hooked()) {
-        return ip6_emit(out, via, dg, len, 0);
+        return ip6_emit_linked(out, via, dg, len);
     }
     copy = len <= sizeof(ip6_tx_buf) ? ip6_tx_buf : kmalloc(len);
     if (!copy) {
@@ -855,7 +897,7 @@ int ip6_tx_whole(const uint8_t *dg, uint32_t len, const uint8_t *dst, int ifinde
     r = ip6_hooks_tx(&out, via, copy, len, ifindex, 0);
     if (r > 0) {
         len = (uint32_t)r;
-        r = len > ip6_path_mtu(out, copy + 24) ? -EMSGSIZE : ip6_emit(out, via, copy, len, 0);
+        r = len > ip6_path_mtu(out, copy + 24) ? -EMSGSIZE : ip6_emit_linked(out, via, copy, len);
     }
     ip_mark = mark;
     if (copy != ip6_tx_buf) {

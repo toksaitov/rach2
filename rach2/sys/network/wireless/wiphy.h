@@ -41,7 +41,8 @@ struct wlan {
     unsigned busy;
     /* Each private pointer is owned by the named component. */
     void *work_priv, *scan_priv, *mlme_priv, *data_priv;
-    /** Copy and enqueue Ethernet data; called with net_lock, never sleep.
+    /** Copy and enqueue Ethernet data; called in a bracket with what lies
+     * behind the cards the caller's (`net_link_enter`), never sleep.
      * The data worker installs this before accepting traffic. Return 0
      * on acceptance or a negative errno without retaining frame. */
     int (*tx_ethernet)(struct wlan *wlan, const uint8_t *frame, unsigned len);

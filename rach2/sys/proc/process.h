@@ -1061,6 +1061,9 @@ struct process {
      * from any processor (`proc_work_set`), and cleared only by the thread
      * itself at that return, before it tests what each bit stands for. */
     volatile unsigned int work;
+    /* The processor on whose loopback backlog its datagrams wait, for
+     * WORK_LOOP: its own to change, with interrupts off (network/ip/ip.c). */
+    int loop_cpu;
     /* The references that keep the record in the heap, changed by atomic
      * operations alone: one that the list holds from the record's
      * publication until `free_process`; one of the processor that runs a

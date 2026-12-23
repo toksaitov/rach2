@@ -10799,14 +10799,15 @@ static int32_t netlink_readv(struct socket *sock, const struct kernel_iovec *iov
 }
 
 /**
- * The datagram is taken off the queue under `net_lock` and spread across the
- * buffers from its own block, with that lock free, since a user copy may sleep
- * (usercopy.h). The caller has the socket throughout, so a second reader takes
- * the next datagram, and one that a peek leaves queued stays at the head. The
- * rest of a longer datagram is dropped, and `whole` gets its whole length, so
- * that the caller reports it truncated. A blocking receive on a socket shut for
- * receiving with nothing queued returns 0 and names no sender, as Linux's
- * udp_recvmsg returns 0 with no address there.
+ * The datagram is taken off the queue under the socket's `rx_lock`
+ * (`socket_dgram_take`) and spread across the buffers from its own block, with
+ * that lock free, since a user copy may sleep (usercopy.h). The caller has the
+ * socket throughout, so a second reader takes the next datagram, and one that a
+ * peek leaves queued stays at the head. The rest of a longer datagram is
+ * dropped, and `whole` gets its whole length, so that the caller reports it
+ * truncated. A blocking receive on a socket shut for receiving with nothing
+ * queued returns 0 and names no sender, as Linux's udp_recvmsg returns 0 with
+ * no address there.
  *
  * The vector was copied before the wait, as Linux copies the native or compat
  * vector first (lib/iov_iter.c:1408, from fs/read_write.c:1011): a buffer

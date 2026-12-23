@@ -12,6 +12,7 @@
 #include "../../proc/smp.h"
 #include "../../klog.h"
 #include "../../lib/kerrno.h"
+#include "../../lib/kstring.h"
 #include "../net.h"
 #include "byteorder.h"
 #include "../driver/netdev.h"
@@ -26,7 +27,27 @@
 /* The first interface's station address, which netdev_probe copies in. */
 uint8_t net_mac[6] = {0, 0, 0, 0, 0, 0};
 
-struct net_mib net_mib;
+union net_mib_cpu net_mib_cpus[NR_CPUS] __attribute__((aligned(64)));
+
+void net_counts_add(uint32_t *to, const uint32_t *from, uint32_t n)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        to[i] += from[i];
+    }
+}
+
+void net_mib_read(struct net_counts *sum)
+{
+    int cpu;
+
+    k_memset(sum, 0, sizeof(*sum));
+    for (cpu = 0; cpu < NR_CPUS; cpu++) {
+        net_counts_add((uint32_t *)sum, (const uint32_t *)&net_mib_cpus[cpu].mib,
+                       sizeof(*sum) / sizeof(uint32_t));
+    }
+}
 
 uint32_t net_port_range = NET_PORT_RANGE_DEFAULT;
 
@@ -85,6 +106,7 @@ int init_network(void)
 {
     int i;
 
+    ip_loop_init();
     tcp_init();
     socket_init();
     nd6_init();
@@ -149,38 +171,161 @@ void net_print_info(void)
     netconsole_print_info();
 }
 
-/* `net_lock`'s lock. The depth of its brackets on a processor is in the
- * processor's record (percpu.h), and the lock is taken by the first of them
- * and given back at the end of that one. */
-static struct spinlock net_stack = SPINLOCK_INIT_NAMED("net_lock");
+/* A processor's own lock of the stack, which its `net_enter` takes, on a cache
+ * line of its own, and whether the processor has ever been in a bracket. The
+ * depth of its brackets and their kind are in its record (percpu.h): the
+ * outermost takes the lock, or all of them, and gives back what it took. */
+union net_cpu {
+    struct {
+        struct spinlock lock;
+        volatile int joined;
+    } own;
+    char pad[64];
+};
 
-/** In a panic the processor that panicked runs alone, and the one that has the
- * lock may be stopped, so the bracket is then no more than its depth. */
+static union net_cpu net_cpus[NR_CPUS] __attribute__((aligned(64)));
+
+/* The lock of whoever takes every processor's, so that two of them do not meet
+ * halfway, and the number after the last processor that has joined, which it
+ * guards. The checker knows both kinds of bracket as this one lock. */
+static struct spinlock net_all = SPINLOCK_INIT_NAMED("net_lock");
+static int net_cpu_end;
+
+/* The lock of what lies behind the cards, for those in `net_enter`. */
+static struct spinlock net_link = SPINLOCK_INIT_NAMED("net_link");
+
+/* The instruction that called the function this is used in, for the checker. */
+#define NET_CALLER ((uintptr_t)(const char *)__builtin_return_address(0))
+
+/** Take this processor's own lock. The first time it joins the processors
+ * whose locks `net_lock` takes: whoever has all of them has `net_all` too, so
+ * either that bracket is over or it takes this one's as well. */
+static void net_take_own(void)
+{
+    int cpu = (int)arch_cpu_id();
+    union net_cpu *me = &net_cpus[cpu];
+
+    if (!me->own.joined) {
+        raw_spin_lock(&net_all);
+        me->own.joined = 1;
+        if (cpu >= net_cpu_end) {
+            net_cpu_end = cpu + 1;
+        }
+        raw_spin_unlock(&net_all);
+    }
+    raw_spin_lock(&me->own.lock);
+}
+
+/** Give back the locks of the processors below `end`, and `net_all`. */
+static void net_give_all(int end)
+{
+    int cpu;
+
+    for (cpu = end - 1; cpu >= 0; cpu--) {
+        if (net_cpus[cpu].own.joined) {
+            raw_spin_unlock(&net_cpus[cpu].own.lock);
+        }
+    }
+    raw_spin_unlock(&net_all);
+}
+
+/** Take the lock of every processor that has joined, or with `try` only if
+ * all are free: whether they were taken. A processor in a bracket waits for no
+ * lock of a processor that waits here, so the wait ends. */
+static int net_take_all(int try)
+{
+    int cpu;
+
+    if (!try) {
+        raw_spin_lock(&net_all);
+    } else if (!raw_spin_trylock(&net_all)) {
+        return 0;
+    }
+    for (cpu = 0; cpu < net_cpu_end; cpu++) {
+        if (!net_cpus[cpu].own.joined) {
+            continue;
+        }
+        if (!try) {
+            raw_spin_lock(&net_cpus[cpu].own.lock);
+        } else if (!raw_spin_trylock(&net_cpus[cpu].own.lock)) {
+            net_give_all(cpu);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+#ifdef RACH2_LOCKDEP
+/** Panic when this processor, whose record is `me`, asks for the stack inside
+ * a `net_enter` bracket. */
+static void net_check_nest(const struct percpu *me)
+{
+    if (!me->net_alone && !k_panicking()) {
+        k_panic("net: net_lock inside net_enter");
+    }
+}
+#else
+#define net_check_nest(me) ((void)0)
+#endif
+
+/** In a panic the processor that panicked runs alone, and one that has a lock
+ * may be stopped, so the bracket is then no more than its depth. */
 uint32_t net_lock(void)
+{
+    uint32_t flags = kirq_save();
+    struct percpu *me = this_cpu();
+
+    if (me->net_depth++ != 0) {
+        net_check_nest(me);
+    } else if (!k_panicking()) {
+        lockdep_acquire(&net_all.dep, 0, LOCKDEP_SPIN, NET_CALLER);
+        (void)net_take_all(0);
+        me->net_alone = 1;
+    }
+    return flags;
+}
+
+uint32_t net_enter(void)
 {
     uint32_t flags = kirq_save();
 
     if (this_cpu()->net_depth++ == 0 && !k_panicking()) {
-        spin_lock(&net_stack);
+        lockdep_acquire(&net_all.dep, 0, LOCKDEP_SPIN, NET_CALLER);
+        net_take_own();
     }
     return flags;
 }
 
 int net_trylock(uint32_t *flags)
 {
+    struct percpu *me;
+
     *flags = kirq_save();
-    if (this_cpu()->net_depth == 0 && !k_panicking() && !spin_trylock(&net_stack)) {
-        kirq_restore(*flags);
-        return 0;
+    me = this_cpu();
+    if (!k_panicking() && !me->net_alone) {
+        if (me->net_depth != 0 || !net_take_all(1)) {
+            kirq_restore(*flags);
+            return 0;
+        }
+        lockdep_acquire(&net_all.dep, 0, LOCKDEP_TRY, NET_CALLER);
+        me->net_alone = 1;
     }
-    this_cpu()->net_depth++;
+    me->net_depth++;
     return 1;
 }
 
 void net_unlock(uint32_t flags)
 {
-    if (--this_cpu()->net_depth == 0 && !k_panicking()) {
-        spin_unlock(&net_stack);
+    struct percpu *me = this_cpu();
+
+    if (--me->net_depth == 0 && !k_panicking()) {
+        lockdep_release(&net_all.dep, NET_CALLER);
+        if (me->net_alone) {
+            me->net_alone = 0;
+            net_give_all(net_cpu_end);
+        } else {
+            raw_spin_unlock(&net_cpus[arch_cpu_id()].own.lock);
+        }
     }
     kirq_restore(flags);
 }
@@ -194,28 +339,85 @@ int net_lock_held(void)
     return held;
 }
 
+int net_alone(void)
+{
+    return this_cpu()->net_alone;
+}
+
+void net_link_lock(void)
+{
+    struct percpu *me = this_cpu();
+
+    if (!me->net_alone && !k_panicking() && me->net_link_depth++ == 0) {
+        spin_lock(&net_link);
+    }
+}
+
+void net_link_unlock(void)
+{
+    struct percpu *me = this_cpu();
+
+    if (!me->net_alone && !k_panicking() && --me->net_link_depth == 0) {
+        spin_unlock(&net_link);
+    }
+}
+
+uint32_t net_link_enter(void)
+{
+    uint32_t flags = net_enter();
+
+    net_link_lock();
+    return flags;
+}
+
+void net_link_leave(uint32_t flags)
+{
+    net_link_unlock();
+    net_unlock(flags);
+}
+
 #ifdef RACH2_LOCKDEP
 void net_assert_held(void)
 {
     if (!net_lock_held()) {
-        k_panic("net: a caller without net_lock");
+        k_panic("net: a caller outside a bracket");
+    }
+}
+
+void net_assert_link(void)
+{
+    const struct percpu *me = this_cpu();
+
+    if (!k_panicking() && !me->net_alone && me->net_link_depth == 0) {
+        k_panic("net: a caller behind the cards without net_link_lock");
     }
 }
 #endif
 
-/** The wait for the lock is as long as another processor's bracket, which
- * does not sleep, so the work runs at its time and never tries again later, as
- * `bkl_timer_event` must. */
-void net_timer_event(struct hrtimer *timer)
+/** Run the work of `timer`, whose bracket the caller entered with `flags`, end
+ * it and deliver what it sent. The wait for the bracket is as long as another
+ * processor's, which does not sleep, so the work runs at its time and never
+ * tries again later, as `bkl_timer_event` must. */
+static void net_timer_run(struct hrtimer *timer, uint32_t flags, uint64_t start)
 {
     struct bkl_timer *t = rb_entry(timer, struct bkl_timer, timer);
-    uint64_t start = arch_cycles();
-    uint32_t flags = net_lock();
 
     bkl_timer_work(t);
     net_unlock(flags);
-    if (ip_loop_pending()) {
-        ip_loop_drain();
-    }
+    (void)ip_loop_drain_from(IP_LOOP_FROM_TIMER);
     (void)bkl_tick_charge(t->row, start);
+}
+
+void net_timer_event(struct hrtimer *timer)
+{
+    uint64_t start = arch_cycles();
+
+    net_timer_run(timer, net_lock(), start);
+}
+
+void net_timer_event_beside(struct hrtimer *timer)
+{
+    uint64_t start = arch_cycles();
+
+    net_timer_run(timer, net_enter(), start);
 }

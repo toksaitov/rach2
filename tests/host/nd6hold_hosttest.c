@@ -6,7 +6,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
- * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/net_beside_none.c
  *
  * The neighbour cache holds the datagrams to a hop while it solicits the
  * hop's address. A datagram of 6000 bytes leaves a card of MTU 1500 as five
@@ -30,7 +30,6 @@ extern int printf(const char *format, ...);
 extern int memcmp(const void *a, const void *b, unsigned long n);
 
 volatile uint64_t kernel_ticks;
-struct net_mib6 net_mib6;
 
 static int failures;
 

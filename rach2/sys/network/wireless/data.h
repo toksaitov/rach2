@@ -462,7 +462,7 @@ void wlan_data_tx_status(struct wlan_data *d, const struct wlan_tx_status *statu
 int wlan_data_kick(struct wlan_data_work *work, uint64_t due);
 
 /** Copy an Ethernet frame into the transmit queue and queue its drain;
- * the adapter's tx_ethernet calls it with net_lock, so it never sleeps.
+ * the adapter's tx_ethernet calls it in a bracket, so it never sleeps.
  * The drain is not queued while the queue is held. Returns 0, -EINVAL,
  * -ENOTCONN or -ENOBUFS when the queue is full, which for a frame other
  * than EAPOL is when only the WLAN_DATA_TX_EAPOL slots are left, for a bare

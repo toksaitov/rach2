@@ -213,11 +213,11 @@ static int bridge_tx(void *dev, const uint8_t *data, uint16_t len)
     if (len < ETH_HDR_SIZE) {
         return NETDEV_TX_DROPPED;
     }
-    flags = net_lock();
+    flags = net_link_enter();
     if (!not_station(data)) {
         to = fdb_port(br, data);
     }
-    net_unlock(flags);
+    net_link_leave(flags);
     if (!to) {
         flood(br, 0, data, len);
     } else if (forwards(br, to)) {

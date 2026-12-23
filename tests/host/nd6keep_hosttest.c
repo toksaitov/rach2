@@ -8,7 +8,7 @@
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
- * host-deps: tests/host/compat/ip_tx_none.c
+ * host-deps: tests/host/compat/ip_tx_none.c tests/host/compat/net_beside_none.c
  *
  * netconf.c inserts and deletes the addresses and netdev_room.c holds them
  * and the groups, as on the machine, so that a down, an up and a removal
@@ -23,7 +23,6 @@ extern int printf(const char *format, ...);
 extern long kheap_host_blocks;
 
 volatile uint64_t kernel_ticks;
-struct net_mib6 net_mib6;
 static struct netdev lo, eth0;
 static int failures, lock_depth;
 static int carrier = 1;    /* whether eth0 has its link */

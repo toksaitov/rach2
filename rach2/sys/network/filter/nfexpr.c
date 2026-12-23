@@ -68,6 +68,7 @@ struct nft_instruction {
         } set;
         struct {
             uint64_t bytes, packets;
+            struct spinlock lock; /* a packet's, to add to the two */
         } counter;
         struct {
             unsigned family, width, addr;
@@ -251,6 +252,7 @@ static int expr_counter(struct nft_instruction *e, const struct nlattr **attr)
     unsigned i;
     uint64_t *value[2];
 
+    spin_lock_init(&e->arg.counter.lock, "nft_counter");
     value[0] = &e->arg.counter.bytes;
     value[1] = &e->arg.counter.packets;
     for (i = 0; i < 2; i++) {
@@ -954,8 +956,10 @@ int nft_program_run(struct nft_program *p, struct nft_set *sets, struct net_pkt 
         case OP_MASQ:
             return expr_translate(pkt, e, regs, family);
         case OP_COUNTER:
+            spin_lock(&e->arg.counter.lock);
             e->arg.counter.packets++;
             e->arg.counter.bytes += pkt->len;
+            spin_unlock(&e->arg.counter.lock);
             break;
         case OP_IMMEDIATE:
         case OP_META:

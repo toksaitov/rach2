@@ -113,6 +113,7 @@ struct socket *socket_alloc(int type)
         sock_lock_init(&sock->lock, "datagram");
     }
     spin_lock_init(&sock->accept_lock, "accept");
+    spin_lock_init(&sock->rx_lock, "datagrams");
     if (type == SOCK_STREAM) {
         sock->ready = stream_ready(sock);
     }
@@ -399,11 +400,15 @@ static void stream_end(struct socket *sock)
  * What the socket holds of others goes here; the record itself may stay for a
  * connection that finishes its close, or a search that found it (`holds`). Each
  * connection a listener has queued is a socket that is not listening, so that
- * its own end, inside this one, is one level deep.
+ * its own end, inside this one, is one level deep. A connection ends beside
+ * other packets, since an arrival may end one (`socket_tcp_accept`). A
+ * listener, a member of a group and a datagram socket change what packets
+ * read, and end with the stack to themselves.
  */
 static void socket_end(struct socket *sock)
 {
-    uint32_t flags = net_lock();
+    int beside = sock->type == SOCK_STREAM && !sock->listening && sock->ngroups6 == 0;
+    uint32_t flags = beside ? net_enter() : net_lock();
 
     socket_leave_groups6(sock);
     if (sock->family == AF_NETLINK) {
@@ -675,6 +680,7 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
                              const uint8_t *data, uint16_t len, const struct net_rxinfo *info)
 {
     struct sock_dgram meta;
+    int kept;
 
     if (sock->connected &&
         (!net_addr_equal(src_ip, sock->remote_ip) || src_port != sock->remote_port)) {
@@ -690,9 +696,12 @@ void socket_udp_deliver_info(struct socket *sock, net_addr_t src_ip, uint16_t sr
         meta.info.hlim = -1;
         meta.info.tclass = -1;
     }
+    spin_lock(&sock->rx_lock);
     meta.info.drops = sock->drops;
-    if (!sock_dgq_put(&sock->rq, sock->rcvbuf, &meta, data, len)) {
-        sock->drops++;
+    kept = sock_dgq_put(&sock->rq, sock->rcvbuf, &meta, data, len) != NULL;
+    sock->drops += !kept;
+    spin_unlock(&sock->rx_lock);
+    if (!kept) {
         if (src_ip.family == AF_INET6) {
             net_mib6.udp6_in_errors++;
         } else {
@@ -718,20 +727,28 @@ static int tcp_recv_ready(void *arg)
     return (tcb->recv_tail - tcb->recv_head) != 0 || tcb->fin_received || tcb->state == TCP_CLOSED;
 }
 
-/** A stream's error is its socket's, which the caller has. */
+/** A stream's error is its socket's, which the caller has. Most calls find
+ * none, which takes no lock. */
 int socket_dgram_error(struct socket *sock)
 {
-    uint32_t flags = net_lock();
-    int err = sock->so_error;
+    uint32_t flags;
+    int err;
 
+    if (sock->so_error == 0) {
+        return 0;
+    }
+    flags = net_enter();
+    spin_lock(&sock->rx_lock);
+    err = sock->so_error;
     sock->so_error = 0;
+    spin_unlock(&sock->rx_lock);
     socket_publish(sock);
     net_unlock(flags);
     return -err;
 }
 
 /** Whether a datagram waits on `sock`, or on a netlink socket an answer. The
- * count is one word, which a receive under `net_lock` judges again. */
+ * count is one word, which a receive under `rx_lock` judges again. */
 static int dgram_waits(struct socket *sock)
 {
     return sock->family == AF_NETLINK ? netlink_ready(sock) : sock->rq.count != 0;
@@ -787,9 +804,12 @@ int socket_dgram_wait(struct socket *sock)
 
 struct sock_dgram *socket_dgram_take(struct socket *sock, int peek)
 {
-    uint32_t flags = net_lock();
-    struct sock_dgram *d = peek ? sock->rq.head : sock_dgq_pop(&sock->rq);
+    uint32_t flags = net_enter();
+    struct sock_dgram *d;
 
+    spin_lock(&sock->rx_lock);
+    d = peek ? sock->rq.head : sock_dgq_pop(&sock->rq);
+    spin_unlock(&sock->rx_lock);
     if (d) {
         if (sock->family == AF_PACKET) {
             packet_note(sock, d);

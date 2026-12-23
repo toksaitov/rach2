@@ -219,7 +219,9 @@ int proc_exit_cleanup(int32_t status)
     mm_drop(self);
     proc_files_put(self);
     flags = kirq_save();
-    syscall_loop_drain();
+    if (self->work & WORK_LOOP) {
+        syscall_loop_drain();
+    }
     kirq_restore(flags);
     vfs_walk_keeps_end();
     proc_fs_put(self);
