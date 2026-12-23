@@ -179,6 +179,12 @@ int walk_seen_above_still(const struct walk_seen *s);
  * them, with the sequence for its stamp into `s->seq`. */
 int walk_seen_still(struct walk_seen *s);
 
+/** Whether the walk `s` may take its next step: yes while the one sequence has
+ * not moved since its last check, and else `walk_seen_still`. That sequence may
+ * move only after a file system's own part of a change of a name, whose count
+ * moves before it, so the walk's answer asks `walk_seen_still` itself. */
+int walk_seen_calm(struct walk_seen *s);
+
 /** Whether a walk that gave up did so beside a change of what it had read or
  * was about to read, so that another try may finish. */
 int walk_seen_raced(struct walk_seen *s);

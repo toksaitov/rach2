@@ -2464,13 +2464,20 @@ static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
     return !mnt->type->ns_serialised || (!(flags & VFS_WALK_LOCK) && !record);
 }
 
-/** Whether a walk that leaves the big lock with its caller for a file's
- * attributes (`vfs_resolve_attrs`) may end on `mnt`: not on a type whose
- * attributes are read under the namespace lock, KRFFS and its boot root among
- * them. */
-static int kept_end_ok(const struct vfs_mount *mnt)
+/** Whether a walk for a file's attributes (`vfs_resolve_attrs`) that ends on
+ * `mnt` leaves the namespace lock with its caller: on a type whose attributes
+ * are read under it, KRFFS and its boot root among them, and not on tmpfs,
+ * whose own locks serve. */
+static int attrs_ns_locked(const struct vfs_mount *mnt)
 {
-    return !mnt->type->ns_serialised || mnt->type->ops->lookup_rcu != NULL;
+    return mnt->type->ns_serialised && !mnt->type->ops->lookup_rcu;
+}
+
+void vfs_attrs_unlock(struct vfs_mount *mnt)
+{
+    if (attrs_ns_locked(mnt)) {
+        vfs_walk_unlock(mnt);
+    }
 }
 
 /** Drop a hold on `node` of `mnt` that a walk without the big lock took: the
@@ -3401,7 +3408,7 @@ static int walk_lookup(struct walk *w, const char *comp, void **found)
     if (rc == WALK_AGAIN || walk_event(w, rc == 0 ? *found : NULL, WALK_GATE_LOOKUP) != 0) {
         return WALK_AGAIN;
     }
-    if (w->mode == WALK_BIG && !walk_seen_still(w->seen)) {
+    if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
         if (rc == 0) {
             walk_put(w, w->cur.mnt, *found);
         }
@@ -4009,7 +4016,7 @@ static int walk_path(struct walk *w)
     while (rc == 0) {
         if (w->mode == WALK_BIG) {
             walk_small(w);
-            if (w->mode == WALK_BIG && !walk_seen_still(w->seen)) {
+            if (w->mode == WALK_BIG && !walk_seen_calm(w->seen)) {
                 return WALK_AGAIN;
             }
         }
@@ -4032,20 +4039,20 @@ static int walk_path(struct walk *w)
  * End the walk where it stands, with the walk gate's WALK_GATE_DONE first: the
  * search check of a directory that is the answer of a parent walk or of one
  * that ends at a missing name, the namespace lock VFS_WALK_LOCK asks for on a
- * type that sets `ns_serialised`, with WALK_GATE_NSLOCK before it, and the
- * last check, with nothing after it that sleeps but the keep of a KRFFS
- * answer, which is taken with it (`walk_keep_take`). 0 with the walk holding
- * where it stands and, when it took it, the lock; WALK_AGAIN; or a negative
- * errno. May sleep.
+ * type that sets `ns_serialised`, or a walk for attributes
+ * (`attrs_ns_locked`), with WALK_GATE_NSLOCK before it, and the last check,
+ * with nothing after it that sleeps but the keep of a KRFFS answer, which is
+ * taken with it (`walk_keep_take`). 0 with the walk holding where it stands
+ * and, when it took it, the lock; WALK_AGAIN; or a negative errno. May sleep.
  */
 static int walk_end(struct walk *w)
 {
     struct vfs_mount *mnt = w->cur.mnt;
-    int lock = (w->flags & VFS_WALK_LOCK) && mnt->type->ns_serialised;
+    int lock =
+        w->kept_big ? attrs_ns_locked(mnt) : (w->flags & VFS_WALK_LOCK) && mnt->type->ns_serialised;
     int rc = walk_event(w, NULL, WALK_GATE_DONE);
 
-    if ((w->cached && !cached_end_ok(mnt, w->flags, w->record && w->record->entry)) ||
-        (w->kept_big && !kept_end_ok(mnt))) {
+    if (w->cached && !cached_end_ok(mnt, w->flags, w->record && w->record->entry)) {
         return WALK_AGAIN;
     }
     if (rc == 0 && vfs_mount_gone(mnt) && !(w->flags & WALK_UNMOUNT)) {
