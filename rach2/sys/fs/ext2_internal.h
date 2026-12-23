@@ -381,8 +381,9 @@ struct ext2_node {
      * count that the last `fsync` which succeeded read at its start. While
      * they differ, what the file holds may not be on the medium, and a
      * rename over another file writes all older changes first
-     * (`dir_replace`). */
-    uint32_t data_changes, data_synced;
+     * (`dir_replace`). `data_closed` is the count at the last close that
+     * listed the file for the next removal of a name (`ext2_closed_note`). */
+    uint32_t data_changes, data_synced, data_closed;
     /* The mark at which the file got the last of the names `name_only` noted,
      * or 0; and whether its first came while this node was in memory. Under
      * the node lock. */
@@ -538,6 +539,7 @@ struct ext2_newdir {
 /* The chains of a mount's new directories, a power of two, and how many it
  * keeps before it looks for the first time for those the medium has. */
 #define EXT2_NEWDIR_HASH  256
+#define EXT2_CLOSED       8 /* files closed since the last removal, listed */
 #define EXT2_NEWDIR_SWEEP 256
 
 /* A mounted volume, from the heap, at `mnt->priv`. */
@@ -693,6 +695,15 @@ struct ext2_mount {
      * `only_but`; and the last of a file whose node left memory before a name
      * of it was known to be there (`ext2_name_lost`). */
     uint64_t only_at, only_sure, only_done, only_but, only_lost;
+    /* The files closed since the last removal of a name with bytes no `fsync`
+     * has covered, each with the mark at its close, or an inode number of 0,
+     * and the mark of the last there was no place for, or 0
+     * (`ext2_closed_note`), under `newdir_lock` too. */
+    struct ext2_closed {
+        uint32_t ino;
+        uint64_t at;
+    } closed[EXT2_CLOSED];
+    uint64_t closed_over;
     struct spinlock newdir_lock;
     /* The renames of directories begun and ended, under `newdir_lock`: a path
      * a node keeps holds while no such rename has begun or ended since. */
@@ -887,6 +898,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
 void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n);
+void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n);
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
 void ext2_device_write_begin(struct ext2_mount *em);
 void ext2_device_write_end(struct ext2_mount *em);
