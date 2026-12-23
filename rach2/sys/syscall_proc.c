@@ -554,15 +554,18 @@ static void sig_group_end(struct tgroup *tg, int32_t code, int self_too)
     }
 }
 
-void proc_group_exit(int32_t code)
+int proc_group_exit(int32_t code, int core)
 {
     struct tgroup *tg = current_proc->tg;
     uint32_t flags = sig_irq_save();
+    int begun = !tg->exiting && !tg->exec_task;
 
-    if (!tg->exiting && !tg->exec_task) {
+    if (begun) {
+        tg->core_dumping = core ? 1u : 0u;
         sig_group_end(tg, code, 0);
     }
     sig_irq_restore(flags);
+    return begun;
 }
 
 /**
@@ -709,7 +712,7 @@ long sys_exit_group(isr_params_t *params)
     int32_t code = (int32_t)((SC_ARG(params, 0) & 0xFFu) << 8);
 
     if (current_proc) {
-        proc_group_exit(code);
+        (void)proc_group_exit(code, 0);
         code = current_proc->tg->exiting ? current_proc->tg->exit_code : 0;
     }
     return exit_current(code);
@@ -3370,8 +3373,8 @@ static int fork_delay_begin(process_t *parent, struct fork_pending *pending, uin
 }
 
 /** Unlink the fork's stack record `pending` from `parent`'s group, if it
- * was linked, before the call returns or sleeps after starting its child.
- * The caller holds the big lock; the list changes with interrupts off. */
+ * was linked, before the call returns or sleeps after starting its child. The
+ * list changes under the signal state's lock. */
 static void fork_delay_end(process_t *parent, struct fork_pending *pending)
 {
     struct fork_pending **at;
@@ -6905,11 +6908,11 @@ long sys_sigprocmask(isr_params_t *params)
 }
 
 /** Apply a restart code in `tf` after signal selection and its ptrace stops.
- * With `handler`, only ERESTARTNOINTR and ERESTARTSYS under SA_RESTART
- * restart; other codes become EINTR. Without a handler all four restart,
- * ERESTART_RESTARTBLOCK through restart_syscall. orig_nr -1 and results
- * that are not restart codes stay unchanged, as in Linux's handle_signal
- * and arch_do_signal_or_restart. Called with the big lock held. */
+ * With `handler`, only ERESTARTNOINTR and ERESTARTSYS under SA_RESTART restart;
+ * other codes become EINTR. Without a handler all four restart,
+ * ERESTART_RESTARTBLOCK through restart_syscall. orig_nr -1 and results that
+ * are not restart codes stay unchanged, as in Linux's handle_signal and
+ * arch_do_signal_or_restart. */
 static void signal_restart(isr_params_t *tf, int handler, uint32_t flags)
 {
     long ret = (long)SC_RET(tf);

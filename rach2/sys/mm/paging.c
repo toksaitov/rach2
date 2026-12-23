@@ -3899,13 +3899,12 @@ static int fault_key(const isr_params_t *params, uintptr_t addr, int write)
 /**
  * Signal the current process for its user fault `params` at `addr` that no
  * resolution made legal, a `write` or a read: with `bus`, SIGBUS with
- * BUS_ADRERR, for a page its object or its file could not give; with a
- * `key` of 0 or more, which refused it, SIGSEGV with SEGV_PKUERR and the key
- * in `si_pkey`; else SIGSEGV, SEGV_ACCERR when `mapped`, a region that is no
- * guard holding the address, and SEGV_MAPERR when none does or a guard does,
- * as Linux answers a guard's fault. Each is forced as Linux forces it, and
- * the death is logged only when no handler and no tracer will see a
- * SIGSEGV. The caller holds the big lock, which posting a signal needs.
+ * BUS_ADRERR, for a page its object or its file could not give; with a `key` of
+ * 0 or more, which refused it, SIGSEGV with SEGV_PKUERR and the key in
+ * `si_pkey`; else SIGSEGV, SEGV_ACCERR when `mapped`, a region that is no guard
+ * holding the address, and SEGV_MAPERR when none does or a guard does, as Linux
+ * answers a guard's fault. Each is forced as Linux forces it, and the death is
+ * logged only when no handler and no tracer will see a SIGSEGV.
  */
 static void fault_signal(const isr_params_t *params, uintptr_t addr, int write, int bus, int key,
                          int mapped)
@@ -4178,18 +4177,11 @@ static void page_fault(isr_params_t *params, uintptr_t fault_address)
     }
 
     if (user_mode && have_user_proc) {
-        bkl = !bkl_held();
-        if (bkl) {
-            bkl_enter();
-        }
         if (in_user_range && current_proc->frame_refused) {
             fault_oom(params);
         } else {
             fault_signal(params, fault_address, write, in_user_range && current_proc->bus_fault,
                          in_user_range ? key : -1, mapped);
-        }
-        if (bkl) {
-            bkl_exit();
         }
         return;
     }
