@@ -83,7 +83,7 @@ A neighbour on another processor that calls `umask` without a pause, while a pro
 **What is left, by the profile of four at once:**
 
 * **The reverse map.** A record for each entry comes from one pool under one lock, and each frame's chain is under one of 64. In four forks of 4 MiB the waits for the two were 49 of 100 samples; since each chain's lock has a cache line of its own, such a fork is a tenth faster. Linux keeps no record for an entry: a region finds its pages by arithmetic, through its `anon_vma`. That is a change of the reverse map's design and belongs with reclaim, 94-9.7. A small stock of records for each processor would take the pool's lock out before it.
-* **Huge pages.** A fork splits each into 512 entries, copies them and makes the parent's huge again. Linux copies one entry (`copy_huge_pmd`, `mm/huge_memory.c:1786`): 15 us where we need 415. That is 94-5.4.
+* **Huge pages.** A fork splits each into 512 entries, copies them and makes the parent's huge again. Linux copies one entry (`copy_huge_pmd`, `mm/huge_memory.c:1786`): 15 us where we need 415. The split and the making whole again are about a tenth of ours, by the 376 us that small pages take; the rest is a count and a record of the reverse map for each of the 512 frames, where Linux has one of both for the whole page (`folio_try_dup_anon_rmap_pmd`). So 94-5.4 is put off until a huge page has them too.
 * **Small programs.** What four at once wait for is the big lock around the rest of `fork`, the end and `wait4`: 94-5.3.
 
 ## What proves it
