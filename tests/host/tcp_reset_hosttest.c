@@ -820,11 +820,13 @@ static void test_shutdown_states(void)
  * it listening; SHUT_RD stops it, as tcp_disconnect has
  * inet_csk_listen_stop do, freeing its block and its handshakes in
  * progress with their sockets and emptying its accept queue, and the socket
- * may listen again.
+ * may listen again. The peer of the handshake it freed acknowledges to a
+ * listener that does not know it, and is told by a reset.
  */
 static void test_shutdown_listener(void)
 {
     struct socket lsock;
+    uint32_t iss;
 
     reset_all();
     k_memset(&lsock, 0, sizeof(lsock));
@@ -833,6 +835,7 @@ static void test_shutdown_listener(void)
     lsock.listening = 1;
     rx(SELF_PORT, 9100, 0, F_SYN);
     CHECK("a handshake starts on it", tcbs != 0 && tcbs->next != 0);
+    iss = segs[0].seq;
     CHECK("SHUT_WR leaves a listener listening", tcp_shutdown(&lsock, 0, 1) == 0 &&
                                                      lsock.listening == 1 && lsock.tcb != 0 &&
                                                      lsock.shutdown == 0 && forget_queues == 0);
@@ -841,6 +844,20 @@ static void test_shutdown_listener(void)
     CHECK("freeing its block and its handshake with the socket, and emptying its queue",
           tcbs == 0 && unrefs == 1 && forget_queues == 1);
     CHECK("and it may listen again", tcp_listen(&lsock, SELF_PORT) == 0 && lsock.tcb != 0);
+    n_segs = 0;
+    rx(SELF_PORT, 9101, iss + 1, F_ACK);
+    CHECK("the ACK that would have ended the handshake is answered with a reset at its number",
+          n_segs == 1 && segs[0].flags == F_RST && segs[0].seq == iss + 1 && tcbs == lsock.tcb &&
+              tcbs->next == 0);
+    n_segs = 0;
+    rx_data(SELF_PORT, 9101, iss + 1, F_ACK, 4);
+    rx(SELF_PORT, 9101, iss + 1, F_SYN | F_ACK);
+    CHECK("and so are data and a SYN with an ACK, which open nothing",
+          n_segs == 2 && segs[0].flags == F_RST && segs[1].flags == F_RST &&
+              segs[1].seq == iss + 1 && tcbs->next == 0);
+    n_segs = 0;
+    rx(SELF_PORT, 9101, 0, F_FIN);
+    CHECK("a segment with neither a SYN nor an ACK is dropped", n_segs == 0 && tcbs->next == 0);
     tcp_close(&lsock);
     reset_all();
 }
