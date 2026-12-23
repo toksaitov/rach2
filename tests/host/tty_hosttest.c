@@ -995,9 +995,9 @@ static void console_ring_rest(void)
     serial_len = 3 * TTY_PUMP_BUDGET;
     console_service();
     CHECK(serial_pos == 0 && console_ticks(TICK_HZ) == 0, "no session's bytes stay in the ring");
-    tty_set_session(&console_tty, 77, 77, 1);
+    tty_make_sole_ctty(&console_tty, 77, 77, 1);
     CHECK(console_ticks(1) == 1 && serial_pos == TTY_PUMP_BUDGET,
-          "a session that takes the console has them from the next tick on");
+          "a session that takes the console, as TIOCSCTTY does, has them from the next tick on");
     CHECK(console_ticks(1) == 1 && serial_pos == 2 * TTY_PUMP_BUDGET, "a budget at each tick");
     CHECK(console_ticks(TICK_HZ) == 1 && serial_pos == serial_len,
           "until the ring is empty and the timer stops");

@@ -1891,19 +1891,6 @@ int pty_session_slave(int sid)
     return -1;
 }
 
-/** Set the session of `t` and its foreground group, the group `pgid` of the
- * lifetime `serial`, under its lock; the group's numbers are the caller's to
- * set (`fg_nums`). */
-static void tty_owner_set(struct tty *t, int sid, int pgid, uint64_t serial)
-{
-    uint32_t flags = tty_lock(t);
-
-    t->sid = sid;
-    t->fg_pgid = pgid;
-    t->fg_serial = serial;
-    tty_unlock(t, flags);
-}
-
 /**
  * The claim and the release are one step to the console's interrupt-side
  * drain, which drains only while console_tty.sid is nonzero. That drain must
@@ -1923,13 +1910,13 @@ void tty_make_sole_ctty(struct tty *keep, int sid, int pgid, uint64_t serial)
         return;
     }
     flags = kirq_save();
-    tty_owner_set(keep, sid, pgid, serial);
+    tty_set_owner(keep, sid, pgid, serial);
     if (&console_tty != keep && console_tty.sid == sid) {
-        tty_owner_set(&console_tty, 0, 0, 0);
+        tty_set_owner(&console_tty, 0, 0, 0);
     }
     for (p = ptys; p; p = p->next) {
         if (&p->slave != keep && p->slave.sid == sid) {
-            tty_owner_set(&p->slave, 0, 0, 0);
+            tty_set_owner(&p->slave, 0, 0, 0);
         }
     }
     kirq_restore(flags);
