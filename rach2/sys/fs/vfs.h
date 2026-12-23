@@ -572,6 +572,15 @@ struct vfs_ops {
      * place with a mount on it among them. Called without the big lock, which
      * it takes, and may sleep. NULL for any other type. */
     int (*lookup_name)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
+    /* Put on the medium whatever was written on the mount before the call,
+     * of whatever file, for the rename of a file over another one, on a type
+     * that writes the name's new inode to the device before the rename
+     * returns: a power cut then never leaves the new name without what the
+     * program wrote before it. `vfs_rename_lock` calls it with none of the
+     * rename's locks held. May sleep. 0, or the -errno of a failed write,
+     * which fails the rename with both names as they were. NULL for a type
+     * that writes no name ahead of what is older. */
+    int (*replace_begin)(struct vfs_mount *mnt);
 };
 
 /* `lookup_name`'s answer for a node whose name the name cache may not keep. */
@@ -1778,9 +1787,11 @@ struct vfs_rename_hold {
  * name that is a directory above the other directory is left unlocked,
  * since the rename is refused (EINVAL for the source, ENOTEMPTY for the
  * target) and its lock would come after a directory below it. A name that
- * changed while the locks were taken starts the order again. Returns 0 with
- * the locks held, or the walk's error with none. The caller looks both
- * names up again under the locks and gives them back with
+ * changed while the locks were taken starts the order again, and so does
+ * the first look that finds a file to be replaced by another one, once what
+ * is older than the rename is on the medium (`replace_begin`). Returns 0
+ * with the locks held, or the walk's or that write's error with none. The
+ * caller looks both names up again under the locks and gives them back with
  * `vfs_rename_unlock`.
  */
 int vfs_rename_lock(const struct vfs_ref *opar, const char *oleaf, const struct vfs_ref *npar,

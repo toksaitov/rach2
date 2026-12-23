@@ -7343,6 +7343,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* hold_unless_gone */
     0,                           /* dir_removed */
     0,                           /* lookup_name */
+    0,                           /* replace_begin */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -8657,6 +8658,7 @@ static const struct vfs_ops devfs_vops = {
     synth_hold_unless_gone,
     0, /* dir_removed */
     synth_lookup_name,
+    0, /* replace_begin */
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -8725,6 +8727,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* hold_unless_gone */
     0, /* dir_removed */
     0, /* lookup_name */
+    0, /* replace_begin */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -8793,6 +8796,7 @@ static const struct vfs_ops sysfs_vops = {
     synth_hold_unless_gone,
     0, /* dir_removed */
     synth_lookup_name,
+    0, /* replace_begin */
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory
