@@ -763,6 +763,10 @@ struct vfs_mount {
      * flag alone changes (MS_BIND), through the base alone. Under fd.c's
      * lock of the descriptions. */
     int readonly_pending;
+    /* The descriptions that hold a write or a swap reservation through this
+     * very mount (`fd_ofd_access`), as Linux's mnt_writers; a base does not
+     * count those through its binds. Under the same lock. */
+    uint32_t writers;
     /* The write-back errors of the file system, on the base mount, as
      * Linux's errseq_t (lib/errseq.c): the last error's errno in the low
      * twelve bits, a bit set once a sync has reported it, and above them a
