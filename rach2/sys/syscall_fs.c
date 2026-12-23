@@ -2810,6 +2810,9 @@ static int path_names_dir(const char *raw, int len)
     int end = len;
     int start;
 
+    if (len > 0 && raw[len - 1] != '/' && raw[len - 1] != '.') {
+        return 0;
+    }
     while (end > 0 && raw[end - 1] == '/') {
         end--;
     }
@@ -3114,6 +3117,8 @@ struct unlocked_path {
                            * until the call ends, or NULLs; the path is then "/"
                            * and the name alone (`unlocked_path_text`) */
     uint32_t rel;
+    const char *walk; /* the caller's text to walk, with no canonical path made of
+                       * it (`walk_text_begin`), or NULL */
 };
 
 /** Begin `up` for a path with no directory to start at yet: `vfs_walk_begin`'s
@@ -3123,6 +3128,7 @@ static int unlocked_path_begin(struct unlocked_path *up)
     up->start.mnt = up->at.mnt = NULL;
     up->start.node = up->at.node = NULL;
     up->rel = 0;
+    up->walk = NULL;
     return vfs_walk_begin(&up->seen);
 }
 
@@ -3263,6 +3269,51 @@ static int32_t unlocked_path_text(char *path, struct unlocked_path *up)
     return rc;
 }
 
+/** Whether the relative path `raw` has no name in it, only "." and slashes,
+ * and so names the directory it starts from. */
+static int text_names_start(const char *raw)
+{
+    while (*raw == '/' || (*raw == '.' && (raw[1] == '/' || raw[1] == '\0'))) {
+        raw++;
+    }
+    return *raw == '\0';
+}
+
+/**
+ * Begin `up` for a walk of `raw`, the path as the caller wrote it
+ * (`user_text`), for a call that needs no path but for its walk: the walk
+ * passes over the slashes and takes the "." and ".." itself, as Linux's
+ * `link_path_walk` takes them from the text of `getname`, so no canonical copy
+ * is made, and a relative name starts at the working directory, which the walk
+ * reads, or at the descriptor's. How the path names a directory by its end
+ * goes into `*dir` (`path_names_dir`). 0; -ENOENT for an empty path; or
+ * CALL_LOCKED where `path_from_text_unlocked` gives it.
+ */
+static int walk_text_begin(int dirfd, const char *raw, int *dir, struct unlocked_path *up)
+{
+    if (!unlocked_path_begin(up)) {
+        return CALL_LOCKED;
+    }
+    if (raw[0] == '\0') {
+        return -ENOENT;
+    }
+    if (raw[0] == '/') {
+        /* A walk takes two slashes for the root of the mount table. */
+        while (raw[1] == '/') {
+            raw++;
+        }
+    } else if (dirfd == AT_FDCWD) {
+        if (raw[0] == '.' && raw[1] == '.') {
+            return CALL_LOCKED;
+        }
+    } else if (!unlocked_dir(dirfd, raw, &up->at) || text_names_start(raw)) {
+        return CALL_LOCKED;
+    }
+    *dir = path_names_dir(raw, (int)k_strlen(raw));
+    up->walk = raw;
+    return 0;
+}
+
 /** Give back what `path_from_text_unlocked` took, for a call that goes no
  * further without the big lock. */
 static void unlocked_path_drop(char *path, struct unlocked_path *up)
@@ -3273,8 +3324,9 @@ static void unlocked_path_drop(char *path, struct unlocked_path *up)
 
 /**
  * `vfs_resolve_cached` of `path`, which `path_from_text_unlocked` made with
- * `*up`: an absolute path from the caller's root, and a relative one's name
- * from the descriptor's directory or from the working directory's pair, which
+ * `*up`, or with `path` NULL of the text `walk_text_begin` left there: an
+ * absolute path from the caller's root, and a relative one's name from the
+ * descriptor's directory or from the working directory's pair, which
  * this gives back. Its answer, or
  * VFS_CACHED_MISS with nothing held when anything the walk read has changed
  * since it began, a mount, a name it came through, or the root or working
@@ -3285,10 +3337,10 @@ static int resolve_unlocked(const char *path, struct unlocked_path *up, int flag
                             struct vfs_ref *out, struct vfs_name **entry)
 {
     const struct vfs_ref *from = up->at.mnt ? &up->at : up->start.mnt ? &up->start : NULL;
-    const char *walk = path;
+    const char *walk = path ? path : up->walk;
     int rc;
 
-    if (from) {
+    if (from && path) {
         walk = up->rel < (uint32_t)k_strlen(path) ? path + up->rel : ".";
     }
     walk_gate(WALK_GATE_UNLOCKED);
@@ -13517,7 +13569,7 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
 /**
  * `do_readlink` for a caller without the big lock: a link the cached walk
  * finds by a path absolute or relative to the working or a descriptor's
- * directory (`vfs_resolve_cached`, `path_from_text_unlocked`), whose
+ * directory (`vfs_resolve_cached`, `walk_text_begin`), whose
  * `readlink` needs no lock of the mount's (`vfs_attrs_unlocked`), as Linux's
  * readlinkat walks a path under RCU first and reads an ext2 link under no
  * global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). A link a driver
@@ -13531,21 +13583,16 @@ static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, 
     const struct vfs_ops *ops;
     const struct vpath *vp;
     struct vfs_ref ref;
-    char *path, *link;
+    char *link;
     int dir = 0, n;
     struct unlocked_path up;
     int32_t rc;
 
-    rc = path_from_text_unlocked(dirfd, raw, &path, &dir, &up);
-    if (rc != 0) {
-        return rc;
+    rc = walk_text_begin(dirfd, raw, &dir, &up);
+    if (rc != 0 || dir) {
+        return rc != 0 ? rc : CALL_LOCKED;
     }
-    if (dir) {
-        unlocked_path_drop(path, &up);
-        return CALL_LOCKED;
-    }
-    rc = resolve_unlocked(path, &up, VFS_WALK_NOFOLLOW | VFS_WALK_TABLES, &ref, NULL);
-    path_buf_put(path);
+    rc = resolve_unlocked(NULL, &up, VFS_WALK_NOFOLLOW | VFS_WALK_TABLES, &ref, NULL);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
@@ -13808,20 +13855,19 @@ static int32_t stat64_locked(const char *pathbuf, int dir, struct user_stat __us
 
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst,
                                 int *root);
-static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
-                                struct kstat *kst, int *root);
+static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, struct kstat *kst,
+                                int *root);
 
 static int stat_mount_root(const struct kstat *st);
 
-/** Stat a path copied once. An absolute path is canonicalized in place;
- * a relative path is joined again if the walk needs the big lock. The
- * full walk following a cached miss does not try the cache again. */
+/** Stat a path copied once, by the walk without the big lock and, for what
+ * that leaves, by the full walk of the canonical path, which does not try the
+ * cache again. */
 static int32_t do_stat64(const char __user *path, struct user_stat __user *st, int follow)
 {
     struct kstat kst;
-    char *raw, *joined = NULL;
-    struct unlocked_path up;
-    int absolute, dir = 0, big;
+    char *raw, *full = NULL;
+    int dir = 0, big;
     int32_t rc;
 
     if (!current_proc || !path || !st) {
@@ -13831,34 +13877,18 @@ static int32_t do_stat64(const char __user *path, struct user_stat __user *st, i
     if (rc != 0) {
         return rc;
     }
-    absolute = raw[0] == '/';
-    if (absolute) {
-        rc = canonicalize_named(raw, &dir);
-        if (rc < 0) {
-            path_buf_put(raw);
-            return rc;
-        }
-    }
     big = !bkl_held();
-    rc = CALL_LOCKED;
-    if (big) {
-        if (absolute) {
-            if (unlocked_path_begin(&up)) {
-                rc = stat_cached_path(raw, &up, dir, follow, &kst, NULL);
-            }
-        } else {
-            rc = stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL);
-        }
-    }
+    rc = big ? stat_at_unlocked(AT_FDCWD, raw, follow ? 0 : AT_SYMLINK_NOFOLLOW, &kst, NULL)
+             : CALL_LOCKED;
     if (rc == CALL_LOCKED) {
         if (big) {
             bkl_enter();
         }
-        rc = absolute ? 0 : path_from_text_dir(AT_FDCWD, raw, &joined, &dir);
+        rc = path_from_text_dir(AT_FDCWD, raw, &full, &dir);
         if (rc == 0) {
-            rc = stat64_locked(absolute ? raw : joined, dir, st, follow, big ? VFS_WALK_FULL : 0);
+            rc = stat64_locked(full, dir, st, follow, big ? VFS_WALK_FULL : 0);
         }
-        path_buf_put(joined);
+        path_buf_put(full);
         if (big) {
             bkl_exit();
         }
@@ -14913,7 +14943,7 @@ static int mount_root_is(struct vfs_mount *m, uint64_t ino)
  * `stat_at` for a caller without the big lock: a descriptor with AT_EMPTY_PATH
  * that `fstat_unlocked` admits, or a path the name cache finishes
  * (`vfs_resolve_cached`), absolute or relative to the working or a
- * descriptor's directory (`path_from_text_unlocked`), as Linux's `vfs_statx`
+ * descriptor's directory (`walk_text_begin`), as Linux's `vfs_statx`
  * walks a path under RCU first (fs/namei.c:2651-2653). `*root`, unless `root`
  * is NULL, takes whether the file is the root of its mount, as
  * `stat_mount_root` gives it. A file of /proc or /dev is one only on a bind
@@ -14925,7 +14955,6 @@ static int mount_root_is(struct vfs_mount *m, uint64_t ino)
 static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct kstat *kst, int *root)
 {
     int follow = !(flags & AT_SYMLINK_NOFOLLOW);
-    char *pathbuf;
     int empty = (flags & AT_EMPTY_PATH) && (!raw || raw[0] == '\0'), dir = 0;
     struct unlocked_path up;
     int32_t rc;
@@ -14953,25 +14982,20 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
     if (!raw) {
         return -EFAULT;
     }
-    rc = path_from_text_unlocked(dirfd, raw, &pathbuf, &dir, &up);
-    if (rc != 0) {
-        return rc;
-    }
-    rc = stat_cached_path(pathbuf, &up, dir, follow, kst, root);
-    path_buf_put(pathbuf);
-    return rc;
+    rc = walk_text_begin(dirfd, raw, &dir, &up);
+    return rc != 0 ? rc : stat_cached_path(&up, dir, follow, kst, root);
 }
 
-/** Read the attributes of the cached walk's answer, and `*root` as
- * `stat_at_unlocked` does, or CALL_LOCKED for a miss. The caller owns the
- * path page. */
-static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int dir, int follow,
-                                struct kstat *kst, int *root)
+/** Read the attributes of the answer of the cached walk that `up` has begun
+ * (`walk_text_begin`), and `*root` as `stat_at_unlocked` does, or CALL_LOCKED
+ * for a miss. */
+static int32_t stat_cached_path(struct unlocked_path *up, int dir, int follow, struct kstat *kst,
+                                int *root)
 {
     const struct vpath *vp;
     struct vfs_ref ref;
     int32_t rc = resolve_unlocked(
-        path, up, VFS_WALK_TABLES | (follow || dir ? 0 : VFS_WALK_NOFOLLOW), &ref, NULL);
+        NULL, up, VFS_WALK_TABLES | (follow || dir ? 0 : VFS_WALK_NOFOLLOW), &ref, NULL);
 
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
@@ -15825,7 +15849,7 @@ static int32_t do_access(const char *name, int mode, int dir, int flags)
 /**
  * `do_access` for a caller without the big lock: a path the name cache
  * finishes (`vfs_resolve_cached`), absolute or relative to the working or a
- * descriptor's directory (`path_from_text_unlocked`), to a file whose
+ * descriptor's directory (`walk_text_begin`), to a file whose
  * attributes and permission need no lock of the mount's
  * (`vfs_attrs_unlocked`), as Linux's faccessat walks a path under RCU first
  * (fs/open.c:465-535, fs/namei.c:2651-2653). The walk charges search
@@ -15841,7 +15865,6 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
     const struct vpath *vp;
     struct vfs_ref ref;
     struct vfs_stat st;
-    char *path;
     int dir = 0;
     struct unlocked_path up;
     int32_t rc;
@@ -15849,15 +15872,14 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
     if (mode & ~(R_OK | W_OK | X_OK)) {
         return CALL_LOCKED;
     }
-    rc = path_from_text_unlocked(dirfd, raw, &path, &dir, &up);
+    rc = walk_text_begin(dirfd, raw, &dir, &up);
     if (rc != 0) {
         return rc;
     }
-    rc = resolve_unlocked(path, &up,
+    rc = resolve_unlocked(NULL, &up,
                           VFS_WALK_TABLES | (real ? VFS_WALK_REAL_IDS : 0) |
                               (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
                           &ref, NULL);
-    path_buf_put(path);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }

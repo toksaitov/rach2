@@ -1149,7 +1149,8 @@ int vfs_walk_begin(struct walk_seen *seen);
  * Resolve `path` as `vfs_resolve` does, without the big lock, from the names
  * in memory and those a type that sets `reads_unlocked` looks up, which may
  * read the disk: an absolute path from the caller's root, and a
- * relative one from `start`, a directory the caller holds. 0 with `out`
+ * relative one from `start`, a directory the caller holds, or with `start`
+ * NULL from the caller's working directory. 0 with `out`
  * held and its mount entered, on a type that sets `name_cache`, or, without
  * VFS_WALK_LOCK and `entry`, on one that has `lookup_rcu`, whose node goes
  * back with `vfs_cached_release`, for a caller that reads its attributes alone
