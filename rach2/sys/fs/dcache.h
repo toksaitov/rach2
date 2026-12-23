@@ -13,7 +13,8 @@ struct vfs_mount;
  * entry holds its directory too, so that no directory's address is reused
  * while an entry names it. The cache has at most DCACHE_LEAST entries, or
  * more on a machine whose heap has the room (`dcache_init`), and
- * gives back old entries, giving recently used ones a second chance.
+ * gives back old entries, giving recently used ones a second chance; those
+ * above DCACHE_LEAST it gives back when memory is short (`dcache_shrink`).
  *
  * The cache answers only for the resolver, after the resolver has checked
  * the caller's search permission on the directory, so a cached entry lets
@@ -47,6 +48,16 @@ struct vfs_mount;
  * memory for the tables the cache stays at DCACHE_LEAST.
  */
 void dcache_init(uint32_t heap_pages);
+
+/**
+ * Give back old names while memory is short, for each batch of kswapd's:
+ * look at the `scan` oldest at most, pass over one that was hit since it was
+ * last looked at and one whose put may write to the disk, and keep
+ * DCACHE_LEAST. Returns the names given back, with those looked at in
+ * `*scanned`. Their memory goes to the heap, whose own shrinker gives the
+ * frames back. The caller holds the big lock and no file lock.
+ */
+uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned);
 
 /* The counters of /proc/stat. A miss is a lookup the cache passed to the
  * type, a directory read. */

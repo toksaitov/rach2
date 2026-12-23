@@ -2,6 +2,7 @@
  * node or to no entry, with a list from the newest entry to the oldest. */
 
 #include "dcache.h"
+#include "ext2.h"
 #include "vfs.h"
 #include "../lib/kerrno.h"
 #include "../lib/kirq.h"
@@ -350,6 +351,20 @@ static void drain(const struct vfs_mount *mnt)
     }
 }
 
+/** Whether `e` was hit since the last call for it, whose mark this clears.
+ * The caller holds `dcache_lock`. */
+static int take_recent(struct dentry *e)
+{
+    struct spinlock *lock = bucket_lock(e->hash);
+    int recent;
+
+    spin_lock(lock);
+    recent = e->recent;
+    e->recent = 0;
+    spin_unlock(lock);
+    return recent;
+}
+
 /** Take old entries out while there are more than `limit`, onto
  * the list `*out` for `release_list`. Give recently hit entries up to
  * DCACHE_SECOND_CHANCES passes to the newest end. The caller holds
@@ -360,16 +375,8 @@ static void trim(struct dentry **out)
     unsigned int chances = DCACHE_SECOND_CHANCES;
 
     while (entries > limit && oldest) {
-        struct spinlock *lock;
-        int recent;
-
         e = oldest;
-        lock = bucket_lock(e->hash);
-        spin_lock(lock);
-        recent = e->recent;
-        e->recent = 0;
-        spin_unlock(lock);
-        if (recent && chances) {
+        if (take_recent(e) && chances) {
             chances--;
             age_unlink(e);
             age_push(e);
@@ -379,6 +386,38 @@ static void trim(struct dentry **out)
         e->hnext = *out;
         *out = e;
     }
+}
+
+/** Whether the puts of the holds of `e` write nothing. The type is asked by
+ * its name, since ext2 alone sets `name_cache`. */
+static int put_writes_nothing(const struct dentry *e)
+{
+    return e->mnt->type == &vfs_ext2_type && ext2_put_writes_nothing(e->mnt, e->dir) &&
+           (!e->node || ext2_put_writes_nothing(e->mnt, e->node));
+}
+
+uint32_t dcache_shrink(uint32_t scan, uint32_t *scanned)
+{
+    struct dentry *e, *out = 0;
+    uint32_t seen, given = 0;
+    uint32_t flags = spin_lock_irqsave(&dcache_lock);
+
+    for (seen = 0; seen < scan && entries > DCACHE_LEAST; seen++) {
+        e = oldest;
+        if (take_recent(e) || !put_writes_nothing(e)) {
+            age_unlink(e);
+            age_push(e);
+            continue;
+        }
+        take_out(e);
+        e->hnext = out;
+        out = e;
+        given++;
+    }
+    spin_unlock_irqrestore(&dcache_lock, flags);
+    release_list(out);
+    *scanned = seen;
+    return given;
 }
 
 /**
