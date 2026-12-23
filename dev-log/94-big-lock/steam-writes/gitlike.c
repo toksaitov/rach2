@@ -1,10 +1,9 @@
 /*
- * gitlike.c: a root's init that makes a commit on an ext2 disk with the calls
- * that change it in `git commit` of git 2.53, none of which syncs, as strace
- * shows them; on Rach2 or on Linux, for gitcut.sh. A first commit is on the
- * disk before. With `other` on the kernel's line a file beside the repository
- * is then synced, as by another program. The console says `cut`, and the
- * machine waits for the host to end it.
+ * gitlike.c: an init that makes one commit with the calls of git 2.43's
+ * `git commit`, none of which syncs, says `cut` and waits for the host to end
+ * the machine. On the kernel's line, `packed` moves the branch to packed-refs
+ * before the commit, as `git gc` does, `other` has another program sync a file
+ * of its own behind it, and `late` waits ten seconds more.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -16,7 +15,6 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/** Write `text` to the file `path`, opened with `flags`, and close it. */
 static void put(const char *path, const char *text, int flags)
 {
     int fd = open(path, O_WRONLY | O_CREAT | flags, 0644);
@@ -26,8 +24,6 @@ static void put(const char *path, const char *text, int flags)
     close(fd);
 }
 
-/** Add an object as git does: written under a name of its own in the new
- * directory `dir`, linked as `name`, the first name removed. */
 static void object(const char *dir, const char *name, const char *text)
 {
     char tmp[96], to[96];
@@ -40,8 +36,6 @@ static void object(const char *dir, const char *name, const char *text)
         printf("gitlike: %s: %s\n", to, strerror(errno));
 }
 
-/** Commit number `n`: the file's object, the index, the commit's object, the
- * log, and the branch, which a rename puts over the old one. */
 static void commit(const char *n)
 {
     char dir[64], ref[64];
@@ -75,7 +69,8 @@ int main(void)
     mount("dev", "/dev", "devtmpfs", 0, 0);
     mkdir("/mnt", 0755);
     for (i = 0; i < 100; i++) {
-        if (mount("/dev/vda", "/mnt", "ext2", 0, 0) == 0 || mount("/dev/disk0", "/mnt", "ext2", 0, 0) == 0)
+        if (mount("/dev/vda", "/mnt", "ext4", 0, 0) == 0 || mount("/dev/vda", "/mnt", "ext2", 0, 0) == 0 ||
+            mount("/dev/disk0", "/mnt", "ext2", 0, 0) == 0)
             break;
         usleep(50000);
     }
@@ -85,17 +80,23 @@ int main(void)
     mkdir("/mnt/other", 0755);
     put("/mnt/other/old", "old\n", 0);
     commit("1");
+    fd = open("/proc/cmdline", O_RDONLY);
+    read(fd, line, sizeof(line) - 1);
+    if (strstr(line, "packed")) {
+        put("/mnt/git/packed-refs", "c1 master\n", O_EXCL);
+        unlink("/mnt/git/refs/master");
+    }
     sync();
     sleep(1);
     commit("2");
-    fd = open("/proc/cmdline", O_RDONLY);
-    read(fd, line, sizeof(line) - 1);
     if (strstr(line, "other")) {
         fd = open("/mnt/other/old", O_WRONLY);
         pwrite(fd, "new\n", 4, 0);
         if (fdatasync(fd) != 0)
             printf("gitlike: fdatasync: %s\n", strerror(errno));
     }
+    if (strstr(line, "late"))
+        sleep(10);
     printf("cut\n");
     fflush(stdout);
     for (;;)

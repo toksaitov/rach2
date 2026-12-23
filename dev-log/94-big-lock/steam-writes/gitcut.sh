@@ -1,22 +1,25 @@
 #!/bin/sh
-# gitcut.sh PROGRAM KERNEL none|other [MODULES]: end a guest right behind the
+# gitcut.sh PROGRAM KERNEL WORDS [MODULES]: end a guest right behind the
 # commit of gitlike.c, built as PROGRAM by ../timers-graphics/build.sh, and
-# print what its disk holds then. KERNEL is one of ours or, with MODULES, the
-# package of a NixOS kernel's modules, Linux's. With `other` another program
-# syncs a file of its own first. The disk is a new ext2 volume in TMPDIR, whose
-# writes the host keeps when QEMU is killed, so what the guest sent is there.
-[ $# -ge 3 ] || { echo "usage: gitcut.sh PROGRAM KERNEL none|other [MODULES]" >&2; exit 2; }
+# print what its disk holds then. WORDS is none, or some of packed, other and
+# late in one word, as packed-late. KERNEL is one of ours or, with MODULES, the
+# package of a NixOS kernel's modules, Linux's. The disk is a new volume in
+# TMPDIR, ext2 or, with FS=ext4, Linux's ext4, whose journal e2fsck then plays
+# back; the host keeps its writes when QEMU is killed, so what the guest sent
+# is there.
+[ $# -ge 3 ] || { echo "usage: gitcut.sh PROGRAM KERNEL WORDS [MODULES]" >&2; exit 2; }
 top=$(git rev-parse --show-toplevel)
 krffs=${KRFFS:-$top/build/krffs}
 t=$(mktemp -d "${TMPDIR:-/tmp}/gitcut.XXXXXX") || exit 1
 trap 'rm -rf "$t"' EXIT
 truncate -s 256M "$t/disk"
-mke2fs -q -t ext2 -b 4096 -E root_owner=0:0 -F "$t/disk" || exit 1
+mke2fs -q -t "${FS:-ext2}" -b 4096 -E root_owner=0:0 -F "$t/disk" || exit 1
 if [ -n "$4" ]; then
     mkdir -p "$t/root/m" && cp "$1" "$t/root/init" || exit 1
     n=0
     for m in virtio/virtio_ring virtio/virtio virtio/virtio_pci_modern_dev virtio/virtio_pci_legacy_dev \
-        virtio/virtio_pci block/virtio_blk ../fs/mbcache ../fs/ext2/ext2; do
+        virtio/virtio_pci block/virtio_blk ../lib/crc/crc16 ../fs/mbcache ../fs/jbd2/jbd2 \
+        ../fs/ext4/ext4 ../fs/ext2/ext2; do
         for file in "$4"/lib/modules/*/kernel/drivers/"$m".ko.xz; do
             [ -f "$file" ] || continue
             xz -dc "$file" >"$t/root/m/$n.ko" && n=$((n + 1))
@@ -42,6 +45,9 @@ until grep -aq '^cut' "$t/console"; do
 done
 kill -9 $guest
 wait $guest 2>/dev/null
-for f in refs/master objects/c2/commit objects/b2/blob index logs ../other/old; do
+if [ "${FS:-ext2}" = ext4 ]; then
+    e2fsck -fy "$t/disk" >/dev/null 2>&1
+fi
+for f in packed-refs refs/master objects/c2/commit objects/b2/blob index logs ../other/old; do
     printf '%s: %s\n' "$f" "$(debugfs -R "cat /git/$f" "$t/disk" 2>&1 | grep -v '^debugfs' | tr '\n' ' ')"
 done
