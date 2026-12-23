@@ -63,6 +63,14 @@ Each one stands alone.
 
 The random bytes of the stack are still drawn before the lock goes, which step 6 may change now that the generator has a lock.
 
+**How step 6 may go,** from reading `exec_run` and `exec_build`; none of it is tried.
+
+* The static program needs one piece only: the strings, the class of the program (`exec_classify`), the layout, the load and the regions, in that order, without the lock from the first to the last.
+* Of what stands between them, `exec_ids` needs the lock, for the tracer and for the directories shared with another process (`exec_gain`). It reads the file's owner and capabilities, not its headers, so it can come before the strings once a script has been told from a program. That needs the first bytes of the file read before the strings, and the errors must keep their order: a bad argument pointer is EFAULT before a bad program is ENOEXEC.
+* `exec_file_close` after the load gives back the handle and the mount of a file that is not on the root, under the lock. The file can stay open until the lock is back, but the interpreter then needs an `exec_file` of its own, since both use `s->prog` now.
+* The dynamic program needs the lock once in the middle, for `canonicalize_named` and `exec_open` of its interpreter, until 94-3 and 94-4 free them.
+* `exec_commit_check` reads `users` of the caller's address space and stays behind the last piece.
+
 A word at a time would also serve `arch_user_strlen`, which tests the caller's string a byte at a time in `usercopy.s` of both architectures; that is most of the 31 us that 128 KiB of strings still take.
 
 ## What proves it
