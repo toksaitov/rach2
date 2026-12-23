@@ -1095,6 +1095,7 @@ void socket_unlisten(struct socket *sock)
         socket_unlock_spin(conn, held);
         socket_put(conn);
     }
+    socket_publish(sock); /* it has no block now, which polls POLLHUP */
     net_leave(flags);
 }
 
