@@ -41,6 +41,15 @@ struct kcmp_epoll_slot {
     uint32_t toff;
 };
 
+/* What KCMP_EPOLL_TFD compares, for the length of one call. */
+struct kcmp_epoll {
+    struct kcmp_epoll_slot slot; /* the caller's argument */
+    int named;                   /* `slot` could be read */
+    int held;                    /* how many of the two copies are taken */
+    fd_entry_t file;             /* the first process's descriptor */
+    fd_entry_t set;              /* the second's epoll set */
+};
+
 /* The keys that hide the objects' addresses while keeping an order, one
  * pair for each kind, drawn at the first call, as Linux's cookies. */
 static uintptr_t cookies[KCMP_TYPES][2];
@@ -93,43 +102,59 @@ static const struct open_file *file_of(const process_t *t, uintptr_t idx)
     return e.ofd;
 }
 
-/** KCMP_EPOLL_TFD: the file of `t1`'s descriptor `idx1` against the target
- * of the registration `slot` names in an epoll set of `t2`, NULL for one
- * that could not be read, which is -EFAULT. The set's
- * descriptor is held through the lookup (`fd_peek_hold`), as Linux's
- * get_epoll_tfd_slot holds the file it finds, since `t2` may close its last
- * descriptor meanwhile, without the big lock, and free the set. */
-static long kcmp_epoll_target(const process_t *t1, const process_t *t2, uintptr_t idx1,
-                              const struct kcmp_epoll_slot *slot)
+/** Hold in `e` what KCMP_EPOLL_TFD compares: the file of `t1`'s descriptor
+ * `idx1` and the epoll set of `t2` that the slot names, each of which its
+ * owner may close and free meanwhile without the big lock, as Linux's
+ * kcmp_epoll_target holds the files it finds. 0, or -EFAULT for a slot that
+ * could not be read, or -EBADF; what is held is `kcmp_epoll_end`'s to give
+ * back whatever the answer. */
+static long kcmp_epoll_hold(const process_t *t1, const process_t *t2, uintptr_t idx1,
+                            struct kcmp_epoll *e)
 {
-    const struct open_file *f1, *target;
-    fd_entry_t ep;
-    int32_t rc;
-
-    if (!slot) {
+    if (!e->named) {
         return -EFAULT;
     }
-    f1 = file_of(t1, idx1);
-    if (!f1) {
+    if (idx1 > 0x7FFFFFFFu || fd_peek_hold(t1, (int)idx1, &e->file) != 0) {
         return -EBADF;
     }
-    if (slot->efd > 0x7FFFFFFFu || fd_peek_hold(t2, (int)slot->efd, &ep) != 0) {
+    e->held = 1;
+    if (!e->file.ofd || e->slot.efd > 0x7FFFFFFFu ||
+        fd_peek_hold(t2, (int)e->slot.efd, &e->set) != 0) {
         return -EBADF;
     }
-    rc = epoll_target(&ep, (int)slot->tfd, slot->toff, &target);
-    fd_peek_drop(&ep);
-    if (rc != 0) {
-        return rc;
+    e->held = 2;
+    return 0;
+}
+
+/**
+ * The end of a call whose `kcmp_tasks` answered `rc`: for KCMP_EPOLL_TFD, the
+ * file `e` holds against the target of the registration its slot names in the
+ * set it holds, and both given back; else `rc`. The caller holds no
+ * exec_update_lock, since a walk through /proc takes that under a file system's
+ * namespace lock. A wait on the set may take such a lock with the set's own, to
+ * bring in its caller's buffer from a file, and so may the last close of
+ * either copy.
+ */
+static long kcmp_epoll_end(struct kcmp_epoll *e, long rc)
+{
+    const struct open_file *target = NULL;
+
+    if (e->held == 2) {
+        rc = epoll_target(&e->set, (int)e->slot.tfd, e->slot.toff, &target);
+        rc = rc == 0 ? kcmp_ptr(e->file.ofd, target, KCMP_FILE) : rc;
+        fd_peek_drop(&e->set);
     }
-    return kcmp_ptr(f1, target, KCMP_FILE);
+    if (e->held > 0) {
+        fd_peek_drop(&e->file);
+    }
+    return rc;
 }
 
 /** `sys_kcmp` of the threads `t1` and `t2`, which the caller holds with
  * their processes kept from an exec (`kcmp_lock`), by the call's `type` and
- * its two indexes, the second given for KCMP_EPOLL_TFD as the `slot` it
- * points at. */
+ * its two indexes; for KCMP_EPOLL_TFD, take what it compares into `e`. */
 static long kcmp_tasks(const process_t *t1, const process_t *t2, int type, uintptr_t idx1,
-                       uintptr_t idx2, const struct kcmp_epoll_slot *slot)
+                       uintptr_t idx2, struct kcmp_epoll *e)
 {
     const struct open_file *f1, *f2;
 
@@ -162,7 +187,7 @@ static long kcmp_tasks(const process_t *t1, const process_t *t2, int type, uintp
     case KCMP_SYSVSEM:
         return kcmp_ptr(sysv_sem_undo_list(t1->tg), sysv_sem_undo_list(t2->tg), KCMP_SYSVSEM);
     case KCMP_EPOLL_TFD:
-        return kcmp_epoll_target(t1, t2, idx1, slot);
+        return kcmp_epoll_hold(t1, t2, idx1, e);
     default:
         return -EINVAL;
     }
@@ -200,25 +225,29 @@ static void kcmp_unlock(const process_t *t1, const process_t *t2)
 }
 
 /** The registration KCMP_EPOLL_TFD names is read before the processes are
- * kept from an exec, since the caller's memory may take any time to come. */
+ * kept from an exec, since the caller's memory may take any time to come, and
+ * looked for in its set after it, since the set's lock may too. */
 long sys_kcmp(isr_params_t *params)
 {
-    struct kcmp_epoll_slot slot;
+    struct kcmp_epoll e;
     int type = (int)SC_ARG(params, 2);
-    int named = type == KCMP_EPOLL_TFD &&
-                copy_from_user(&slot, (const void __user *)SC_ARG(params, 4), sizeof(slot)) == 0;
-    process_t *t1 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 0));
-    process_t *t2 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 1));
+    process_t *t1, *t2;
     long rc = -ESRCH;
 
+    e.held = 0;
+    e.named = type == KCMP_EPOLL_TFD &&
+              copy_from_user(&e.slot, (const void __user *)SC_ARG(params, 4), sizeof(e.slot)) == 0;
+    t1 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 0));
+    t2 = proc_named_ref((uint32_t)(int32_t)SC_ARG(params, 1));
     if (t1 && t2) {
         rc = kcmp_lock(t1, t2);
         if (rc == 0) {
             rc = kcmp_tasks(t1, t2, type, (uintptr_t)SC_ARG(params, 3),
-                            (uintptr_t)SC_ARG(params, 4), named ? &slot : NULL);
+                            (uintptr_t)SC_ARG(params, 4), &e);
             kcmp_unlock(t1, t2);
         }
     }
+    rc = kcmp_epoll_end(&e, rc);
     proc_ref_put(t1);
     proc_ref_put(t2);
     return rc;

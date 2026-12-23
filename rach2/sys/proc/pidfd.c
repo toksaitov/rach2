@@ -16,6 +16,7 @@
 #include "../io/anon.h"
 #include "../mm/kheap.h"
 #include "../mm/mm.h"
+#include "../syscall.h"
 #include "../lib/kerrno.h"
 #include "../lib/spinlock.h"
 
@@ -440,42 +441,49 @@ static int may_take_fds(const process_t *t)
     return proc_cred_covers(t, 0) && proc_dumpable(t);
 }
 
-/** `sys_pidfd_getfd` of the descriptor `targetfd` of the thread `t`, which
- * the caller holds, since the wait for a free descriptor may sleep, with its
- * process kept from an exec, as Linux's __pidfd_fget keeps it, so that the
- * rights judged here open no descriptor of the program it runs next. */
-static int32_t take_fd(process_t *t, int targetfd)
+/** Hold in `src` the descriptor `targetfd` of the thread `t`, which the caller
+ * holds, with its process kept from an exec, as Linux's __pidfd_fget keeps it,
+ * so that the rights judged here open no descriptor of the program it runs
+ * next. 0, or a negative errno with nothing held. */
+static int32_t hold_fd(const process_t *t, int targetfd, fd_entry_t *src)
 {
-    fd_entry_t src;
-    fd_entry_t *dst;
-    int fd;
+    int32_t rc = proc_exec_read_lock(t);
 
+    if (rc != 0) {
+        return rc;
+    }
     if (!may_take_fds(t)) {
-        return -EPERM;
+        rc = -EPERM;
+    } else if (fd_peek_hold(t, targetfd, src) != 0) {
+        rc = t->fds ? -EBADF : -ESRCH;
     }
-    if (fd_peek(t, targetfd, &src, 0) != 0) {
-        return t->fds ? -EBADF : -ESRCH;
-    }
-    fd = fd_alloc(current_proc->fds);
+    proc_exec_read_unlock(t);
+    return rc;
+}
+
+/** Put the copy `src`, which this takes over, at a new descriptor of the
+ * caller, closed by an exec: the descriptor, or a negative errno. The caller
+ * holds no exec_update_lock, since the room for the descriptor may be had by
+ * writing back a file. */
+static int32_t install_fd(fd_entry_t *src)
+{
+    fd_entry_t *dst;
+    int fd = fd_alloc(current_proc->fds);
+
     if (fd < 0) {
+        fd_peek_drop(src);
         return fd;
-    }
-    /* The descriptor is taken again, with its description and its socket,
-     * under its table's lock, since its owner may have closed it meanwhile. */
-    if (fd_peek(t, targetfd, &src, FD_PEEK_REF) != 0) {
-        fd_free(current_proc->fds, fd);
-        return t->fds ? -EBADF : -ESRCH;
     }
     dst = fd_slot(current_proc->fds, fd);
     fd_ofd_unref(dst->ofd);
-    dst->type = src.type;
-    dst->node = src.node;
-    dst->sock = src.sock;
-    dst->ops = src.ops;
-    dst->priv = src.priv;
-    dst->dev = src.dev;
-    dst->ofd = src.ofd;
-    dst->flags = (src.flags & (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_PATH)) | FD_FLAG_CLOEXEC;
+    dst->type = src->type;
+    dst->node = src->node;
+    dst->sock = src->sock;
+    dst->ops = src->ops;
+    dst->priv = src->priv;
+    dst->dev = src->dev;
+    dst->ofd = src->ofd;
+    dst->flags = (src->flags & (FD_FLAG_READ | FD_FLAG_WRITE | FD_FLAG_PATH)) | FD_FLAG_CLOEXEC;
     fd_install(current_proc->fds, fd);
     return fd;
 }
@@ -483,6 +491,7 @@ static int32_t take_fd(process_t *t, int targetfd)
 long sys_pidfd_getfd(struct isr_params *params)
 {
     process_t *t;
+    fd_entry_t src;
     int32_t rc;
 
     if (SC_ARG(params, 2) != 0) {
@@ -490,12 +499,8 @@ long sys_pidfd_getfd(struct isr_params *params)
     }
     rc = pidfd_lookup((int)SC_ARG(params, 0), &t, NULL);
     if (rc == 0) {
-        rc = t ? proc_exec_read_lock(t) : -ESRCH;
-        if (rc == 0) {
-            rc = take_fd(t, (int)SC_ARG(params, 1));
-            proc_exec_read_unlock(t);
-        }
+        rc = t ? hold_fd(t, (int)SC_ARG(params, 1), &src) : -ESRCH;
         proc_ref_put(t);
     }
-    return rc;
+    return rc == 0 ? install_fd(&src) : rc;
 }
