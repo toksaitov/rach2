@@ -12,10 +12,12 @@
  * of 8 GiB has a heap of 1020 MiB. An object of at most 2048 bytes comes
  * from a page carved into blocks of one size class, 16 to 2048 bytes by
  * doubling, with a free list in each page and a list of pages with room
- * in each class; a larger object takes whole pages. A class page starts
- * with a 32-byte header, and the first page of a large object starts with
- * a 16-byte header. `kfree` finds the header at the page base of the
- * pointer. Pages from
+ * in each class; a larger object takes whole pages. Each processor keeps
+ * free blocks of its own, which it takes from the pages and gives back in
+ * batches, so that most calls take no lock another processor wants. A
+ * class page starts with a 32-byte header, and the first page of a large
+ * object starts with a 16-byte header. `kfree` finds the header at the
+ * page base of the pointer. Pages from
  * `kalloc_pages` have no header. `kalloc_contig` gives a run whose frames
  * are consecutive too, taken together from the frame allocator.
  * `kalloc_guarded` gives pages with a guard below them, a page of the
@@ -81,8 +83,9 @@ uint32_t kheap_region_pages(void);
 uint32_t kheap_lacks(uint32_t share);
 
 /** Give back what `kmalloc` or `kzalloc` returned; NULL is accepted and
- * ignored. A pointer outside the region, or in a page without the header,
- * is logged and ignored. */
+ * ignored. A pointer outside the region, in a page without the header or
+ * into the middle of a block, and a block that is free already, is logged
+ * and ignored. */
 void kfree(void *p);
 
 /* The allocator attribute is for the callers. Inside the allocator's own

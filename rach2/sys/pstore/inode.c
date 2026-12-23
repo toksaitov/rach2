@@ -481,6 +481,7 @@ static const struct vfs_ops pstore_vops = {
     0,                       /* lookup_rcu */
     0,                       /* hold_unless_gone */
     0,                       /* dir_removed */
+    0,                       /* lookup_name */
 };
 
 /**
@@ -507,7 +508,7 @@ static int pstore_mount(struct vfs_mount *mnt, block_device_t *dev, uint32_t fla
         vfs_mount_get(base);
         rc = vfs_remount(base, flags, options);
         if (rc != 0) {
-            if (vfs_mount_put(base) == 0) {
+            if (vfs_mount_put(base)) {
                 vfs_reap_detached();
             }
             return rc;

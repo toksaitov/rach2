@@ -98,6 +98,7 @@ static void mount_table_init(void)
         k_panic("vfs: no memory for the mount table");
     }
     dcache_init(kheap_region_pages());
+    vfs_names_init();
 }
 
 const char vfs_text_none[] = "";
@@ -653,19 +654,6 @@ static uint32_t mount_count_add(uint32_t *count, int delta)
     return old + (unsigned int)delta;
 }
 
-void vfs_mount_get(struct vfs_mount *mnt)
-{
-    mount_count_add(&mnt->refs, 1);
-}
-
-uint32_t vfs_mount_put(struct vfs_mount *mnt)
-{
-    if (mnt->refs == 0) {
-        k_panic("vfs: a mount's last reference was put twice");
-    }
-    return mount_count_add(&mnt->refs, -1);
-}
-
 /** Whether an operation may still enter `mnt`, which is not active: its
  * unmount waits for the operations on it and has not yet found whether it
  * goes, which it does under the big lock the caller holds, so the mount is
@@ -701,37 +689,78 @@ static void mount_visit(struct vfs_mount *mnt)
     mount_count_add(&mount_line(mnt)->entered, 1);
 }
 
-/** The visits of `mnt` that ended, or with `entered` those that began, over
- * every processor. */
-static uint32_t visits_sum(const struct vfs_mount *mnt, int entered)
+/** The sum over every processor of one count of `mnt`, the word at the offset
+ * `at` of `struct vfs_visits`. */
+static uint32_t lines_sum(const struct vfs_mount *mnt, size_t at)
 {
-    const volatile struct vfs_visits *v = &mnt->visits_shared;
-    uint32_t i, sum = entered ? v->entered : v->left;
+    const struct vfs_visits *v = &mnt->visits_shared;
+    uint32_t i, sum = 0;
 
-    for (i = 0; i < mnt->visit_lines; i++) {
-        v = &mnt->visits[i];
-        sum += entered ? v->entered : v->left;
+    for (i = 0;; v = &mnt->visits[i++]) {
+        sum += *(const volatile uint32_t *)(const void *)((const char *)v + at);
+        if (i == mnt->visit_lines) {
+            return sum;
+        }
     }
-    return sum;
 }
 
 /**
- * The ends are read before the beginnings, as Linux's SRCU reads its unlocks
- * before its locks (`srcu_readers_active_idx_check`, kernel/rcu/srcutree.c):
- * each operation whose end was read had begun by then, so its beginning is
- * read too, and the difference is never less than what was in flight between
- * the two readings.
+ * How many of what the count at `began` counts on `mnt` have not ended, by the
+ * count at `ended`. The ends are read before the beginnings, as Linux's SRCU
+ * reads its unlocks before its locks (`srcu_readers_active_idx_check`,
+ * kernel/rcu/srcutree.c): each whose end was read had begun by then, so its
+ * beginning is read too, and the difference is never less than what was there
+ * between the two readings. Below 0 the kernel stops with `wrong`.
  */
-uint32_t vfs_mount_visits(const struct vfs_mount *mnt)
+static uint32_t lines_open(const struct vfs_mount *mnt, size_t began, size_t ended,
+                           const char *wrong)
 {
-    uint32_t left = visits_sum(mnt, 0), in;
+    uint32_t over = lines_sum(mnt, ended), open;
 
     k_barrier();
-    in = visits_sum(mnt, 1) - left;
-    if ((int32_t)in < 0) {
-        k_panic("vfs: an operation left a mount it never entered");
+    open = lines_sum(mnt, began) - over;
+    if ((int32_t)open < 0) {
+        k_panic(wrong);
     }
-    return in;
+    return open;
+}
+
+uint32_t vfs_mount_visits(const struct vfs_mount *mnt)
+{
+    return lines_open(mnt, offsetof(struct vfs_visits, entered), offsetof(struct vfs_visits, left),
+                      "vfs: an operation left a mount it never entered");
+}
+
+uint32_t vfs_mount_refs(const struct vfs_mount *mnt)
+{
+    return lines_open(mnt, offsetof(struct vfs_visits, taken), offsetof(struct vfs_visits, given),
+                      "vfs: a mount's last reference was put twice");
+}
+
+void vfs_mount_get(struct vfs_mount *mnt)
+{
+    mount_count_add(&mount_line(mnt)->taken, 1);
+}
+
+/**
+ * The put is counted before the namespaces that see the mount are, and both
+ * under RCU, since an unmount or another closer's reap may free the record as
+ * soon as nothing holds it. The atomic step is a full barrier, and so is the
+ * end of the change that takes the last namespace off a mount
+ * (`vfs_mount_unsee`), after which its maker looks for mounts to reap: either
+ * this finds the mount unseen, or that finds nothing holding it. A mount that
+ * a namespace sees is not summed, as Linux's `mntput_no_expire` does not
+ * (fs/namespace.c:1405-1430).
+ */
+int vfs_mount_put(struct vfs_mount *mnt)
+{
+    int last;
+
+    rcu_read_lock();
+    mount_count_add(&mount_line(mnt)->given, 1);
+    last = vfs_mount_unseen(mnt) && vfs_mount_refs(mnt) == 0;
+    rcu_read_unlock();
+    return last;
 }
 
 /**
@@ -2771,18 +2800,25 @@ static int walk_done(const struct walk_rules *rules, const struct vfs_ref *cur, 
     return rc == 0 ? walk_keep_take(cur, (flags & VFS_WALK_LOCK) != 0, wc) : rc;
 }
 
+/** Whether `mnt` is of a type of tables whose names the cached walk looks up
+ * one at a time (`lookup_name`): sysfs or devtmpfs. */
+static int walk_by_table(const struct vfs_mount *mnt)
+{
+    return mnt->type->name_cache && mnt->type->ops->lookup_name;
+}
+
 /** Whether the cached walk may stand on `mnt`: a type whose names the name
  * cache keeps, which a walk needs no namespace lock for and which looks
  * names up one at a time, and whose `lookup`, `walk_attrs`, `hold` and `put`
  * run without the big lock (`reads_unlocked`), since the walk calls them
- * without it; or a type that looks a name up for the walk itself
- * (`lookup_rcu`), tmpfs, on which the walk ends only as `cached_end_ok`
- * says. */
+ * without it; or a type that looks a name up for the walk itself, tmpfs
+ * (`lookup_rcu`), or sysfs and devtmpfs (`lookup_name`), on which the walk
+ * ends only as `cached_end_ok` says. */
 static int walk_cacheable(const struct vfs_mount *mnt)
 {
     const struct vfs_type *t = mnt->type;
 
-    if (t->ops->lookup_rcu) {
+    if (t->ops->lookup_rcu || walk_by_table(mnt)) {
         return 1;
     }
     return t->name_cache && t->reads_unlocked && !t->ns_serialised && !t->ops->lookup_rest &&
@@ -2790,12 +2826,25 @@ static int walk_cacheable(const struct vfs_mount *mnt)
            t->ops->walk_attrs;
 }
 
+/** Whether the cached walk may start at `node` of `mnt`, or enter the mount
+ * there: on a type of tables at the mount's root alone, since only from there
+ * does it look for a nameless mount deeper than the root's names
+ * (`cached_named`). */
+static int walk_starts(const struct vfs_mount *mnt, const void *node)
+{
+    return walk_cacheable(mnt) && (!walk_by_table(mnt) || node == mnt->root);
+}
+
 /** Whether the cached walk under `flags` may give its caller a node of
  * `mnt`: not one of a type that sets `ns_serialised` to a caller that asks
  * for the namespace lock or, with `record`, for the name's entry, since the
- * walk takes no such lock and the caller goes on to use the file. */
+ * walk takes no such lock and the caller goes on to use the file; and one of
+ * sysfs or devtmpfs only to a caller that asks for it (VFS_WALK_TABLES). */
 static int cached_end_ok(const struct vfs_mount *mnt, int flags, int record)
 {
+    if (walk_by_table(mnt)) {
+        return (flags & VFS_WALK_TABLES) != 0;
+    }
     return !mnt->type->ns_serialised || (!(flags & VFS_WALK_LOCK) && !record);
 }
 
@@ -2815,13 +2864,31 @@ static void cached_put(struct vfs_mount *mnt, void *node)
     }
 }
 
+int vfs_dir_entry(struct vfs_mount *mnt, const void *node, uint64_t *dir_ino, char *leaf)
+{
+    struct vfs_stat st;
+    void *dir;
+    int rc;
+
+    if (dcache_parent_of(mount_base(mnt), node, &dir, leaf, VFS_NAME_MAX + 1) < 0) {
+        return -1;
+    }
+    rc = vfs_getattr(mnt, dir, &st);
+    cached_put(mnt, dir);
+    if (rc != 0) {
+        return -1;
+    }
+    *dir_ino = st.ino;
+    return 0;
+}
+
 /** Enter `mnt` and hold `node` on it for the cached walk, into `cur`, when
  * the walk may stand there: 0, or WALK_FULL with nothing taken. The caller
  * holds a lock or a hold that keeps both while this runs, and may hold a
  * spinlock: nothing here sleeps. */
 static int cached_take(struct vfs_mount *mnt, void *node, struct vfs_ref *cur)
 {
-    if (!mnt || !node || !walk_cacheable(mnt) || vfs_enter(mnt) != 0) {
+    if (!mnt || !node || !walk_starts(mnt, node) || vfs_enter(mnt) != 0) {
         return WALK_FULL;
     }
     mnt->type->ops->hold(mount_base(mnt), node);
@@ -3008,7 +3075,11 @@ static int cached_miss(struct cached_walk *w, const char *comp, void **found)
 {
     int rc = cached_unlazy(w, NULL);
 
-    return rc != 0 ? rc : dcache_lookup(mount_base(w->cur.mnt), w->cur.node, comp, found);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = dcache_lookup(mount_base(w->cur.mnt), w->cur.node, comp, found);
+    return rc == -EAGAIN && walk_by_table(w->cur.mnt) ? WALK_FULL : rc;
 }
 
 /** The name `comp` in the directory the walk stands on, by the type's
@@ -3017,13 +3088,17 @@ static int cached_miss(struct cached_walk *w, const char *comp, void **found)
  * `w->seen` before it is read: 0 with the node in `*found`, held when the
  * walk holds what it keeps, -ENOENT for a name that is not there, the -errno
  * of a lookup that failed, or WALK_FULL, for a name that is being changed
- * among others (`dcache_seen`). May sleep. */
-static int cached_lookup(struct cached_walk *w, const char *comp, void **found)
+ * among others (`dcache_seen`), and for one of /sys or /dev under `flags`
+ * whose caller takes none (VFS_WALK_TABLES). May sleep. */
+static int cached_lookup(struct cached_walk *w, const char *comp, int flags, void **found)
 {
     struct vfs_mount *base = mount_base(w->cur.mnt);
     const struct vfs_ops *ops = base->type->ops;
     int rc;
 
+    if (walk_by_table(base) && !(flags & VFS_WALK_TABLES)) {
+        return WALK_FULL;
+    }
     rcu_read_lock();
     if (ops->lookup_rcu) {
         rc = dcache_seen(w->seen, w->cur.node, comp)
@@ -3042,6 +3117,8 @@ static int cached_lookup(struct cached_walk *w, const char *comp, void **found)
     }
     return rc == -EAGAIN && !ops->lookup_rcu ? cached_miss(w, comp, found) : WALK_FULL;
 }
+
+static void synth_walk_mode(const void *node, struct vfs_stat *st);
 
 /* The cached walk's answer for a symbolic link it follows (`cached_found`). */
 #define WALK_LINK 2
@@ -3065,10 +3142,12 @@ static int cached_found(struct cached_walk *w, void *found, const char *leaf, co
 {
     struct vfs_mount *mnt = w->cur.mnt;
     struct vfs_stat st;
-    int record = rec->entry && !*rest;
+    int record = rec->entry && !*rest && !walk_by_table(mnt);
 
     if (mnt->type->ops->readlink || record) {
-        if (walk_attrs(mnt, found, &st) != 0) {
+        if (walk_by_table(mnt)) {
+            synth_walk_mode(found, &st);
+        } else if (walk_attrs(mnt, found, &st) != 0) {
             goto full;
         }
         if (mnt->type->ops->readlink && (st.mode & VFS_S_IFMT) == VFS_S_IFLNK &&
@@ -3418,7 +3497,7 @@ static int cached_start(const struct vfs_ref *start, const char **path, struct v
  * of an active mount of a type `walk_cacheable` admits. */
 static int cached_stands(const struct vfs_ref *at)
 {
-    return at->mnt && at->node && walk_cacheable(at->mnt) &&
+    return at->mnt && at->node && walk_starts(at->mnt, at->node) &&
            *(volatile const int *)&at->mnt->state == VFS_ACTIVE;
 }
 
@@ -3428,22 +3507,32 @@ static int cached_stands(const struct vfs_ref *at)
 
 /**
  * Where the cached walk `w`, in CACHED_READS, starts on `path`, into `at`: the
- * caller's `start` for a relative path, which the caller holds, else the
- * calling process's root or the root mount's. The root's mount and node are
- * two words, read with no lock and only taken when neither the count of the
- * process's directories nor the places' sequence, one of which every change
- * of a root moves before it stores either, has moved since the walk began
- * (`walk_seen_places_still`), as Linux's `set_root` reads `fs->root` under
- * `fs->seq` (fs/namei.c:943-965); so every absolute link of the walk finds the
- * same root. 0; WALK_HOP; or WALK_FULL as `cached_start` returns it.
+ * caller's `start` for a relative path, which the caller holds, or with none
+ * the calling process's working directory, and for an absolute path its root
+ * or the root mount's. The root's or the working directory's mount and node
+ * are two words, read with no lock and only taken when neither the count of
+ * the process's directories nor the places' sequence, one of which every
+ * change of either moves before it stores one, has moved since the walk began
+ * (`walk_seen_places_still`), as Linux's `set_root` and `path_init` read
+ * `fs->root` and `fs->pwd` under `fs->seq` (fs/namei.c:943-965); so every
+ * absolute link of the walk finds the same root. 0; WALK_HOP; or WALK_FULL as
+ * `cached_start` returns it.
  */
 static int cached_start_rcu(struct cached_walk *w, const struct vfs_ref *start, const char *path,
                             struct vfs_ref *at)
 {
     const struct fs_struct *fs = current_proc ? current_proc->fs : NULL;
 
-    if (path[0] != '/' && start) {
-        *at = *start;
+    if (path[0] != '/') {
+        if (start) {
+            *at = *start;
+        } else {
+            at->mnt = fs ? rcu_dereference(struct vfs_mount, fs->cwd_mnt) : NULL;
+            at->node = fs ? rcu_dereference(void, fs->cwd_node) : NULL;
+            if (!at->mnt || !at->node || !walk_seen_places_still(w->seen)) {
+                return WALK_FULL;
+            }
+        }
         return vfs_mount_seen_word(at->mnt) == 1 && cached_stands(at) ? 0 : WALK_FULL;
     }
     if (path[0] == '/' && path[1] == '/') {
@@ -3508,6 +3597,18 @@ static int cached_reach(struct vfs_mount *mnt, int held, struct vfs_ref *next)
 /* `cached_named`'s answer for a nameless mount it found. */
 #define WALK_NAMED 3
 
+/** Whether the name `at` a nameless mount is entered by is `comp`: 1; -1 when
+ * `comp` is the first of its several names, as `kernel` is of /sys's
+ * kernel/debug; or 0. */
+static int name_begins(const char *at, const char *comp)
+{
+    while (*comp && *at == *comp) {
+        at++;
+        comp++;
+    }
+    return *comp ? 0 : *at == '\0' ? 1 : *at == '/' ? -1 : 0;
+}
+
 /**
  * Find the nameless mount that `comp` names from the root directory of
  * `mnt`, as the full walk's `mount_named` does, for the cached walk: the
@@ -3531,12 +3632,13 @@ static int cached_named(struct vfs_mount *mnt, const char *comp, int held, struc
     }
     flags = spin_lock_irqsave(&mount_table_lock);
     for (m = mnt->nameless ? mnt->children : NULL; m && rc == 0; m = m->sibling) {
-        if (m->state != VFS_ACTIVE || m->parent != mnt || m->covered ||
-            !streq(mount_entry_name(m), comp)) {
+        int takes = m->covered ? 0 : name_begins(mount_entry_name(m), comp);
+
+        if (m->state != VFS_ACTIVE || m->parent != mnt || !takes) {
             continue;
         }
         seen = mount_in_view_word(m);
-        if (seen < 0 || (seen && found)) {
+        if (seen < 0 || (seen && (found || takes < 0))) {
             rc = WALK_FULL;
         } else if (seen) {
             found = m;
@@ -3863,16 +3965,92 @@ static void cached_walk_end(struct cached_walk *w)
 static int walk_component(const char **path, char *comp)
 {
     const char *p = *path;
-    uint32_t len = 0;
+    uint32_t len = (uint32_t)k_part_len(p);
 
-    while (p[len] && p[len] != '/')
-        len++;
     if (len > VFS_NAME_MAX)
         return -ENAMETOOLONG;
     k_memcpy(comp, p, len);
     comp[len] = '\0';
     *path = p + len;
     return (int)len;
+}
+
+/** Whether every caller may search the directory `node` of `base`, a mount's
+ * base, with the attributes `st`: each class of its mode has the bit and it
+ * has no access list that takes it from one, as Linux's
+ * `acl_permission_check` asks first. */
+static int search_by_all(struct vfs_mount *base, void *node, const struct vfs_stat *st)
+{
+    int (*check)(struct vfs_mount *, void *, int, int) = base->type->ops->check_acl;
+
+    return (st->mode & (VFS_S_IFMT | 0111u)) == (VFS_S_IFDIR | 0111u) &&
+           (!base->sb_posixacl || !check || check(base, node, 1 | VFS_MAY_NOT_BLOCK, 0) == -EAGAIN);
+}
+
+/** Whether a mount may stand on the node `node` of `mnt`, in an RCU read
+ * section. */
+static int node_covered(const struct vfs_mount *mnt, const void *node)
+{
+    const struct vfs_mount *m = rcu_dereference(struct vfs_mount, *mount_chain(mnt, node));
+
+    while (m && (m->parent != mnt || m->covered != node)) {
+        m = rcu_dereference(struct vfs_mount, m->hash_next);
+    }
+    return m != NULL;
+}
+
+/**
+ * The plain steps of the cached walk `w` in CACHED_READS, which are nearly all
+ * of a path's: from `p`, down through each directory whose name is in the
+ * name cache and which more of the path comes after, on one mount. Returns
+ * where the path goes on, for `resolve_cached` to take the next step, which is
+ * the last name's or one with something to it: a link, `.` or `..`, a mount, a
+ * name the cache lacks, a search permission that must be judged. Each step
+ * reads and notes what `resolve_cached`'s does, `keep` as there. The name is
+ * looked up where it stands in the path.
+ */
+static const char *cached_run(struct cached_walk *w, const char *p, int use_real, int keep)
+{
+    struct vfs_mount *mnt = w->cur.mnt, *base = mount_base(mnt);
+    const struct vfs_ops *ops = mnt->type->ops;
+    struct vfs_stat st;
+    void *found;
+
+    if (!ops->walk_attrs || ops->lookup_rcu || walk_by_table(mnt) || base->permission ||
+        !current_proc || vfs_mount_gone(mnt) ||
+        (w->cur.node == mnt->root && *(volatile const uint32_t *)&mnt->nameless)) {
+        return p;
+    }
+    ops->walk_attrs(w->cur.node, &st);
+    for (;;) {
+        const char *rest;
+        size_t len;
+
+        while (*p == '/') {
+            p++;
+        }
+        len = k_part_len(p);
+        for (rest = p + len; *rest == '/'; rest++) {
+        }
+        if (!*rest || len > VFS_NAME_MAX || w->dots.n == CACHED_DOTS ||
+            (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
+            (!search_by_all(base, w->cur.node, &st) &&
+             may_search_as(mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, use_real, NULL) != 0) ||
+            dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, &found, w->seen) != 0) {
+            return p;
+        }
+        ops->walk_attrs(found, &st);
+        if (!VFS_IS_DIR(st.mode) || node_covered(mnt, found)) {
+            w->seen->n--;
+            return p;
+        }
+        w->hits++;
+        if (keep) {
+            w->dots.up[w->dots.n++] = w->cur;
+        }
+        w->cur.node = found;
+        p = rest;
+    }
 }
 
 /**
@@ -3946,6 +4124,9 @@ static int resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, c
         const char *rest;
         void *found;
 
+        if (w.mode == CACHED_READS) {
+            p = cached_run(&w, p, use_real, keep);
+        }
         while (*p == '/') {
             p++;
         }
@@ -3965,7 +4146,7 @@ static int resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, c
         if (rc > 0) {
             goto full;
         }
-        rc = cached_lookup(&w, comp, &found);
+        rc = cached_lookup(&w, comp, flags, &found);
         if (rc < 0 && walk_seen_still(seen)) {
             dcache_count_hits(w.hits);
             cached_drop(&w, &w.cur);
@@ -4616,9 +4797,9 @@ int vfs_resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, cons
     if (entry) {
         *entry = NULL;
     }
-    if (!path || (path[0] != '/' && !start) || !vfs_root_mounted() ||
-        path_buf_start(path, &held, &rest) != 0 ||
-        (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK | VFS_WALK_CREATE)) ||
+    if (!path || !vfs_root_mounted() || path_buf_start(path, &held, &rest) != 0 ||
+        (flags & ~(VFS_WALK_NOFOLLOW | VFS_WALK_REAL_IDS | VFS_WALK_LOCK | VFS_WALK_CREATE |
+                   VFS_WALK_TABLES)) ||
         (current_proc && current_proc->walk_replay)) {
         return VFS_CACHED_MISS;
     }
@@ -4865,9 +5046,6 @@ void vfs_desc_close(struct vfs_mount *mnt, void *node, void *handle)
     r.mnt = mnt;
     r.node = node;
     vfs_ref_put(&r);
-    if (mnt->refs == 0) {
-        k_panic("vfs: a description closed on a mount that had none");
-    }
     mount_put_reap(mnt);
 }
 
@@ -5346,12 +5524,20 @@ void vfs_ino_err_set(struct vfs_mount *mnt, uint64_t ino, int rc)
     kfree(spare);
 }
 
+/** The lock is taken only on a file system that has had an error in some
+ * file, since each open asks. */
 uint32_t vfs_ino_err_sample(struct vfs_mount *mnt, uint64_t ino)
 {
-    uint32_t flags = spin_lock_irqsave(&wb_err_lock);
-    struct vfs_ino_err *e = ino_err_find(mount_base(mnt), ino);
-    uint32_t seq = e && (e->seq & WB_ERR_SEEN) ? e->seq : 0u;
+    const struct vfs_mount *base = mount_base(mnt);
+    struct vfs_ino_err *e;
+    uint32_t flags, seq;
 
+    if (!*(struct vfs_ino_err *const volatile *)&base->ino_errs) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&wb_err_lock);
+    e = ino_err_find(base, ino);
+    seq = e && (e->seq & WB_ERR_SEEN) ? e->seq : 0u;
     spin_unlock_irqrestore(&wb_err_lock, flags);
     return seq;
 }
@@ -5403,14 +5589,16 @@ static void ino_errs_free(struct vfs_mount *m)
     }
 }
 
+/** Each sequence is one word, read with no lock, as Linux's errseq_sample
+ * reads it. */
 void vfs_wb_err_sample(struct vfs_mount *mnt, uint32_t *file, uint32_t *fs)
 {
-    struct vfs_mount *base = mount_base(mnt);
-    uint32_t flags = spin_lock_irqsave(&wb_err_lock);
+    const struct vfs_mount *base = mount_base(mnt);
+    uint32_t err = *(const volatile uint32_t *)&base->wb_err;
 
-    *file = (base->wb_err & WB_ERR_SEEN) ? base->wb_err : 0u;
-    *fs = (base->sb_wb_err & WB_ERR_SEEN) ? base->sb_wb_err : 0u;
-    spin_unlock_irqrestore(&wb_err_lock, flags);
+    *file = (err & WB_ERR_SEEN) ? err : 0u;
+    err = *(const volatile uint32_t *)&base->sb_wb_err;
+    *fs = (err & WB_ERR_SEEN) ? err : 0u;
 }
 
 int vfs_syncfs_error(struct vfs_mount *mnt, uint32_t *seen)
@@ -5541,7 +5729,7 @@ int vfs_device_holds(block_device_t *dev)
         if (!mounts[i] || mounts[i]->state == VFS_FREE || mounts[i]->dev != dev) {
             continue;
         }
-        held += 1 + (int)mounts[i]->refs + (int)vfs_mount_visits(mounts[i]);
+        held += 1 + (int)vfs_mount_refs(mounts[i]) + (int)vfs_mount_visits(mounts[i]);
     }
     return held;
 }
@@ -5784,7 +5972,7 @@ int vfs_open_node(struct vfs_mount *mnt, void *node, int flags, void **handle)
     } else {
         *handle = node;
     }
-    mount_count_add(&mnt->opens, 1);
+    mount_count_add(&mount_line(mnt)->opens, 1);
     return 0;
 }
 
@@ -5798,7 +5986,7 @@ void vfs_release(struct vfs_mount *mnt, void *handle)
     if (mnt->type->ops->release) {
         mnt->type->ops->release(mount_base(mnt), handle);
     }
-    mount_count_add(&mnt->releases, 1);
+    mount_count_add(&mount_line(mnt)->releases, 1);
 }
 
 int vfs_flush(struct vfs_mount *mnt, void *handle, const void *owner)
@@ -7132,6 +7320,7 @@ static const struct vfs_ops krffs_ops = {
     0,                           /* lookup_rcu */
     0,                           /* hold_unless_gone */
     0,                           /* dir_removed */
+    0,                           /* lookup_name */
 };
 
 /* The mount of the KRFFS root, which `kfs_halted` turns read-only. */
@@ -7212,11 +7401,15 @@ const struct vfs_type vfs_krffs_type = {"krffs", kfs_mount, &krffs_ops,     1, 0
  * is held for the life of the mount.
  */
 struct synth_node {
+    struct rcu_head rcu; /* first, so that the callback's head is the block */
     struct vpath vp;
     struct pidns *pidns;       /* held by a proc mount root */
     int pts;                   /* the instance a devpts mount root holds, or 0 */
     struct synth_node *parent; /* held by a process directory reached by name */
-    int refs;                  /* the holds; the last put frees the record */
+    char *target;              /* a registered link's text, or NULL (`synth_target`) */
+    int once;                  /* its name, or a directory's names, may not be kept */
+    unsigned int refs;         /* the holds, which change without a lock; the last put
+                                * frees the record */
 };
 
 /** A new node of the classification `vp`, with one hold, in `*node`: 0, or
@@ -7239,21 +7432,75 @@ static int synth_take(const struct vpath *vp, void **node)
     return 0;
 }
 
+/** Add `by` to the holds of the node `n` while they are more than `least`: 1,
+ * or 0 with nothing changed. Takes no lock. */
+static int synth_count(struct synth_node *n, unsigned int least, int by)
+{
+    unsigned int old;
+
+    do {
+        old = *(volatile unsigned int *)&n->refs;
+        if (old <= least) {
+            return 0;
+        }
+    } while (arch_atomic_cmpxchg(&n->refs, old, old + (unsigned int)by) != old);
+    return 1;
+}
+
+/** Give back one hold of the node `n`: whether it was the last. One step
+ * counts and decides, since a walk without the big lock may take a hold on a
+ * node that has one left, and the holder that comes after gives that back. */
+static int synth_count_last(struct synth_node *n)
+{
+    unsigned int old;
+
+    do {
+        old = *(volatile unsigned int *)&n->refs;
+        if (old == 0) {
+            return 0;
+        }
+    } while (arch_atomic_cmpxchg(&n->refs, old, old - 1) != old);
+    return old == 1;
+}
+
 /** The `hold` of the synthetic types: one more reference to `node`. */
 static void synth_hold(struct vfs_mount *mnt, void *node)
 {
     (void)mnt;
-    ((struct synth_node *)node)->refs++;
+    (void)synth_count(node, 0, 1);
+}
+
+/** The `hold_unless_gone` of sysfs and devtmpfs, whose nodes are freed a
+ * grace period after their last put. */
+static int synth_hold_unless_gone(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return synth_count(node, 0, 1);
+}
+
+/** The `put_unless_last` of sysfs and devtmpfs. */
+static int synth_put_unless_last(struct vfs_mount *mnt, void *node)
+{
+    (void)mnt;
+    return synth_count(node, 1, -1);
+}
+
+/** Free a synthetic node with its link's text. */
+static void synth_node_free(struct rcu_head *head)
+{
+    kfree(((struct synth_node *)(void *)head)->target);
+    kfree(head);
 }
 
 /** The `put` of the synthetic types: one reference fewer, and the record
- * freed with the last. */
+ * freed with the last, which the caller puts under the big lock: a grace
+ * period later on a type the cached walk stands on, since a walk may still
+ * read it. */
 static void synth_put(struct vfs_mount *mnt, void *node)
 {
     struct synth_node *n = node;
 
-    (void)mnt;
-    if (n->refs > 0 && --n->refs == 0) {
+    if (synth_count_last(n)) {
         if (synth_dir_of_proc(n->vp.kind)) {
             procfs_owner_drop((struct synth_owner *)(n + 1));
         }
@@ -7265,7 +7512,11 @@ static void synth_put(struct vfs_mount *mnt, void *node)
         if (n->pts) {
             pts_drop(n->pts);
         }
-        kfree(n);
+        if (mnt->type->name_cache) {
+            call_rcu(&n->rcu, synth_node_free);
+        } else {
+            synth_node_free(&n->rcu);
+        }
     }
 }
 
@@ -7865,6 +8116,135 @@ static int synth_lookup_at(const struct vfs_ref *cur, struct synth_tail *tail, v
     return rc;
 }
 
+/** Whether the names in the directory of /sys or /dev of class `dir` may be
+ * kept: they are fixed, spell a device's number, or are entries whose table
+ * tells of its changes (WALK_TABLES). The network interfaces, the disks, the
+ * radios and the backlights are looked up in tables that tell of none, and a
+ * directory not listed here is taken for one of those. */
+static int synth_names_stand(const struct vpath *dir)
+{
+    if (dir->kind != VNODE_SYS_DIR) {
+        return dir->kind == VNODE_DEV_DIR || dir->kind == VNODE_DEV_SUBDIR;
+    }
+    switch (dir->sysent) {
+    case SYSFS_ROOT:
+    case SYSFS_BUS:
+    case SYSFS_BUS_PCI:
+    case SYSFS_PCI_LINKS:
+    case SYSFS_DEVICES:
+    case SYSFS_PCI_ROOT:
+    case SYSFS_PCI_DEVICE:
+    case SYSFS_CLASS:
+    case SYSFS_CLASS_DRM:
+    case SYSFS_DEV:
+    case SYSFS_DEV_CHAR:
+    case SYSFS_SYSTEM:
+    case SYSFS_CPU:
+    case SYSFS_CPUN:
+    case SYSFS_CPU_TOPOLOGY:
+    case SYSFS_CPU_CACHE:
+    case SYSFS_CPU_CACHE_INDEX:
+    case SYSFS_CLASS_DMI:
+    case SYSFS_DMI_ID:
+    case SYSFS_KERNEL:
+    case SYSFS_PLATFORM:
+    case SYSFS_REG:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/** Whether the cached walk may have a node of class `vp`: a directory, a
+ * file or a link of /sys, or a device or a directory of /dev. The links of
+ * /dev to a process's descriptors, the terminals and what root made there are
+ * the full walk's. */
+static int synth_walk_kind(const struct vpath *vp)
+{
+    return vp->kind == VNODE_SYS_DIR || vp->kind == VNODE_SYS_FILE || vp->kind == VNODE_SYS_LINK ||
+           vp->kind == VNODE_DEV || vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR;
+}
+
+/** Keep in the node `n` the text of the link of /sys it is, for the walks that
+ * follow it, which stands while no table changes, as the node's name does.
+ * Without memory, or for a device that is not there, the link is left to the
+ * full walk. */
+static void synth_target(struct synth_node *n)
+{
+    char *text = n->vp.kind == VNODE_SYS_LINK ? path_buf_get() : NULL;
+    int len = text ? synth_sys_readlink(&n->vp, text, VFS_PATH_MAX - 1) : -1;
+
+    if (len > 0 && len < VFS_PATH_MAX && (n->target = kmalloc((uint32_t)len + 1)) != NULL) {
+        k_memcpy(n->target, text, (uint32_t)len);
+        n->target[len] = '\0';
+    }
+    path_buf_put(text);
+}
+
+/** The `lookup_name` of sysfs and devtmpfs: `synth_lookup_at` of the one name,
+ * by the path of the directory. */
+static int synth_lookup_name(struct vfs_mount *mnt, void *dir, const char *name, void **node)
+{
+    struct synth_tail tail;
+    struct synth_node *n;
+    struct vfs_ref cur;
+    const char *left;
+    int rc;
+
+    cur.mnt = mnt;
+    cur.node = dir;
+    tail.start = name;
+    tail.end = name + k_strlen(name);
+    tail.use_real = 0;
+    bkl_enter();
+    rc = synth_lookup_at(&cur, &tail, node, &left);
+    if (rc == 0 || rc == VFS_LINK) {
+        n = *node;
+        if (synth_walk_kind(&n->vp)) {
+            n->once = ((struct synth_node *)dir)->once ||
+                      !synth_names_stand(&((struct synth_node *)dir)->vp);
+            synth_target(n);
+            rc = n->once ? VFS_NAME_ONCE : 0;
+        } else {
+            synth_put(mnt, n);
+            rc = -EAGAIN;
+        }
+    } else if (rc != -ENOENT) {
+        rc = -EAGAIN;
+    }
+    bkl_exit();
+    return rc;
+}
+
+/** The `readlink_cached` of sysfs: the text its node keeps (`synth_target`),
+ * for a device's fixed link too, whose readlink(2) asks besides whether the
+ * device is there. */
+static int synth_readlink_cached(struct vfs_mount *mnt, void *node, char *buf, uint32_t cap)
+{
+    const char *text = ((const struct synth_node *)node)->target;
+    uint32_t len = text ? (uint32_t)k_strlen(text) : 0;
+
+    (void)mnt;
+    if (len == 0 || len + 1 > cap) {
+        return -1;
+    }
+    k_memcpy(buf, text, len + 1);
+    return (int)len;
+}
+
+/** What the cached walk asks of the node `node` of sysfs or devtmpfs: whether
+ * it is a directory or a link the walk follows, by its class alone. */
+static void synth_walk_mode(const void *node, struct vfs_stat *st)
+{
+    const struct vpath *vp = &((const struct synth_node *)node)->vp;
+
+    k_memset(st, 0, sizeof(*st));
+    st->mode = vp->kind == VNODE_SYS_LINK                                  ? VFS_S_IFLNK | 0777u
+               : vp->kind == VNODE_SYS_DIR                                 ? VFS_S_IFDIR | 0555u
+               : vp->kind == VNODE_DEV_DIR || vp->kind == VNODE_DEV_SUBDIR ? VFS_S_IFDIR | 0755u
+                                                                           : VFS_S_IFREG | 0444u;
+}
+
 /**
  * Look up the rest `p`, its first `len` bytes, below the directory `cur`
  * holds on a mount of a synthetic type (`synth_lookup_at`), after the search
@@ -8229,8 +8609,8 @@ static const struct vfs_ops devfs_vops = {
     0, /* shutdown */
     devfs_xattr,
     0, /* cachestat */
-    0, /* put_unless_last */
-    0, /* readlink_cached */
+    synth_put_unless_last,
+    synth_readlink_cached,
     0, /* read_frames */
     0, /* handle_node */
     0, /* writeback */
@@ -8252,8 +8632,9 @@ static const struct vfs_ops devfs_vops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_rcu */
-    0, /* hold_unless_gone */
+    synth_hold_unless_gone,
     0, /* dir_removed */
+    synth_lookup_name,
 };
 
 static const struct vfs_ops procfs_vops = {
@@ -8321,6 +8702,7 @@ static const struct vfs_ops procfs_vops = {
     0, /* lookup_rcu */
     0, /* hold_unless_gone */
     0, /* dir_removed */
+    0, /* lookup_name */
 };
 
 static const struct vfs_ops sysfs_vops = {
@@ -8363,8 +8745,8 @@ static const struct vfs_ops sysfs_vops = {
     0, /* shutdown */
     0, /* xattr */
     0, /* cachestat */
-    0, /* put_unless_last */
-    0, /* readlink_cached */
+    synth_put_unless_last,
+    synth_readlink_cached,
     0, /* read_frames */
     0, /* handle_node */
     0, /* writeback */
@@ -8386,8 +8768,9 @@ static const struct vfs_ops sysfs_vops = {
     0, /* bmap */
     0, /* node_lock */
     0, /* lookup_rcu */
-    0, /* hold_unless_gone */
+    synth_hold_unless_gone,
     0, /* dir_removed */
+    synth_lookup_name,
 };
 
 /** The constructor of a synthetic mount: its root is a node of the directory
@@ -8524,12 +8907,12 @@ static int sysfs_option(const char *key, const char *value)
 /* /dev's type, by Linux's name for it, which the mount tables show: systemd
  * reads it there to judge whether udev's events will come. */
 const struct vfs_type vfs_devfs_type = {
-    "devtmpfs", devfs_mount, &devfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, devtmpfs_option};
+    "devtmpfs", devfs_mount, &devfs_vops, 0, 1, 1, 0, 0, 0, 0, VFS_DIRECT_NONE, devtmpfs_option};
 const struct vfs_type vfs_devpts_type = {"devpts", devpts_mount,    &devfs_vops,  0, 1, 0, 0, 0, 0,
                                          0,        VFS_DIRECT_NONE, devpts_option};
 const struct vfs_type vfs_procfs_type = {"proc", procfs_mount,    &procfs_vops, 0, 1, 0, 0, 0, 0,
                                          0,      VFS_DIRECT_NONE, proc_option};
-const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops, 0, 1, 0, 0, 0, 0,
+const struct vfs_type vfs_sysfs_type = {"sysfs", sysfs_mount,     &sysfs_vops, 0, 1, 1, 0, 0, 0,
                                         0,       VFS_DIRECT_NONE, sysfs_option};
 const struct vfs_type vfs_debugfs_type = {
     "debugfs", debugfs_mount, &debugfs_vops, 0, 1, 0, 0, 0, 0, 0, VFS_DIRECT_NONE, 0};
@@ -8611,11 +8994,8 @@ static void install(int idx, const struct vfs_type *type, const char *path, cons
     mount_texts_free(m);
     m->covered_path = vfs_text_copy(path);
     m->source = vfs_text_copy(source);
-    m->refs = 0;
     mount_lock_init(m);
     m->priv = 0;
-    m->opens = 0;
-    m->releases = 0;
     m->claim = -1;
     if (!m->covered_path || !m->source || vfs_mount_view_new(m) != 0 ||
         type->mount(m, 0, 0, options) != 0) {
@@ -8643,7 +9023,7 @@ struct vfs_mount *vfs_kernel_mount(const struct vfs_type *type, void *root, uint
         m->claim = -1;
         m->seq = ++mount_seq;
         mount_lock_init(m);
-        m->refs = 1;
+        vfs_mount_get(m);
         m->state = VFS_ACTIVE;
     }
     return m;
@@ -11291,7 +11671,8 @@ int vfs_do_detach(const char *target, int how)
  * that it goes once the operations on it have ended. Under the big lock. */
 static int detached_free(const struct vfs_mount *m)
 {
-    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && m->refs == 0 && !mount_permanent(m);
+    return m->state == VFS_ACTIVE && vfs_mount_unseen(m) && !mount_permanent(m) &&
+           vfs_mount_refs(m) == 0;
 }
 
 /**
@@ -11412,29 +11793,16 @@ static void reap_after_walks(void)
  * Drop a hold's or a description's reference on `mnt`, and reap the detached
  * mounts when it was the last on one no live namespace sees.
  *
- * The big lock is taken only then, so that the close of the one file open on
- * a mount asks nobody, as Linux's `mntput_no_expire` drops the count of a mount
- * that a namespace has under RCU alone (fs/namespace.c:1405-1430). Once the
- * count is 0 an unmount or another closer's reap may free the record
- * (`mount_release`), so the count of the namespaces is read in the RCU read
- * section that began before the put. The put is a full barrier, and so is the
- * end of the change that takes the last namespace off a mount
- * (`vfs_mount_unsee`), after which its maker looks for mounts to reap: either
- * this finds the mount unseen, or that finds the count 0. Under the big lock
- * `mnt` is read only once the table still has it (`vfs_mount_index`). A record
- * freed and made again at the same address is a live mount, judged on its own
- * fields. May sleep.
+ * The big lock is taken only then (`vfs_mount_put`), so that the close of the
+ * one file open on a mount asks nobody. Under it `mnt` is read only once the
+ * table still has it (`vfs_mount_index`). A record freed and made again at the
+ * same address is a live mount, judged on its own fields. May sleep.
  */
 static void mount_put_reap(struct vfs_mount *mnt)
 {
-    uint32_t left;
-    int seen, big;
+    int big;
 
-    rcu_read_lock();
-    left = vfs_mount_put(mnt);
-    seen = !vfs_mount_unseen(mnt);
-    rcu_read_unlock();
-    if (left != 0 || seen) {
+    if (!vfs_mount_put(mnt)) {
         return;
     }
     big = !bkl_held();
@@ -11634,6 +12002,8 @@ void vfs_pivot_done(void)
  */
 static int unmount_bind(struct vfs_mount *m)
 {
+    uint32_t opens, releases;
+
     vfs_ns_lock(m);
     if (m->type->ops->put) {
         m->type->ops->put(mount_base(m), m->root);
@@ -11641,9 +12011,11 @@ static int unmount_bind(struct vfs_mount *m)
     inotify_unmount(m);
     vfs_ns_unlock(m);
     bind_let_go(m);
-    if (m->opens != m->releases) {
+    opens = lines_sum(m, offsetof(struct vfs_visits, opens));
+    releases = lines_sum(m, offsetof(struct vfs_visits, releases));
+    if (opens != releases) {
         klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
-             (int)m->opens, (int)m->releases);
+             (int)opens, (int)releases);
     }
     mount_uncover(m);
     if (m->on_parent) {
@@ -11747,7 +12119,7 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     const char *what = "sync";
     block_device_t *dev = m->dev;
 
-    if ((m->refs > 0 || mount_permanent(m)) && !vfs_umount_busy(m, spread)) {
+    if ((vfs_mount_refs(m) > 0 || mount_permanent(m)) && !vfs_umount_busy(m, spread)) {
         unmount_hide(m, spread);
         return 0;
     }
@@ -11767,13 +12139,13 @@ static int unmount_mount(struct vfs_mount *m, int spread)
     if (!busy) {
         unmount_hide(m, spread);
     }
-    if (busy || m->refs > 0) {
+    if (busy || vfs_mount_refs(m) > 0) {
         mount_state_set(m, VFS_ACTIVE);
     }
     if (--unmounts_draining == 0) {
         wq_wake_all(&unmounts_wq);
     }
-    if (busy || m->refs > 0) {
+    if (busy || vfs_mount_refs(m) > 0) {
         return busy ? -EBUSY : 0;
     }
     if (m->bind_of) {
@@ -11795,7 +12167,8 @@ static int unmount_mount(struct vfs_mount *m, int spread)
              dropped);
     }
     klog(KLOG_INFO, "vfs", "unmounted %s: %d opens, %d releases", log_path(m->covered_path),
-         (int)m->opens, (int)m->releases);
+         (int)lines_sum(m, offsetof(struct vfs_visits, opens)),
+         (int)lines_sum(m, offsetof(struct vfs_visits, releases)));
     if (m->type->ops->put) {
         m->type->ops->put(m, m->root);
     }
