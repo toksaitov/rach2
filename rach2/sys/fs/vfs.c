@@ -373,8 +373,16 @@ static int mount_new_slot(void)
 
 static void ino_errs_free(struct vfs_mount *m);
 
+/** Free a mount's record a grace period after it left the table. */
+static void mount_memory_free(struct rcu_head *head)
+{
+    kfree(head);
+}
+
 /** Free the record `m` of a mount placed by mount(2), and empty its slot; a
- * record outside those slots is marked VFS_FREE instead. */
+ * record outside those slots is marked VFS_FREE instead. The record goes a
+ * grace period later, since a walk that found it in the hash may still read
+ * it, as Linux frees a mount by `call_rcu` (fs/namespace.c:1337). */
 static void mount_release(struct vfs_mount *m)
 {
     uint32_t flags;
@@ -396,7 +404,7 @@ static void mount_release(struct vfs_mount *m)
             spin_unlock_irqrestore(&mount_table_lock, flags);
             vfs_seq_end();
             mount_texts_free(m);
-            kfree(m);
+            call_rcu(&m->rcu, mount_memory_free);
             return;
         }
     }

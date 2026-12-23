@@ -19,6 +19,7 @@
 #include "../proc/process.h"
 #include "../lib/kerrno.h"
 #include "../lib/kstring.h"
+#include "../lib/rcu.h"
 #include "../lib/spinlock.h"
 #include "../lib/kuser.h"
 #include "../syscall_internal.h"
@@ -75,6 +76,7 @@ struct tmpfs_xattr {
  * counts: 2 on, rising along the list, and kept while the name is there, so
  * a name removed during a listing moves no other. */
 struct tmpfs_dirent {
+    struct rcu_head rcu; /* first, so that the callback's head is the block */
     struct tmpfs_dirent *next;
     struct tmpfs_node *node;
     char *name;
@@ -96,6 +98,7 @@ struct tmpfs_dirent {
  * changes in atomic steps (`node_ref`).
  */
 struct tmpfs_node {
+    struct rcu_head rcu;       /* first, so that the callback's head is the block */
     struct tmpfs_node *parent; /* a directory's own, held; the root's is itself */
     struct tmpfs_dirent *entries;
     uint32_t nentries;
@@ -282,6 +285,25 @@ static struct tmpfs_node *new_node(struct vfs_mount *mnt, const struct tmpfs_nod
     return n;
 }
 
+/** Free a node, with the text of a link, which a walk reads beside it, a
+ * grace period after its last hold and its last name went (`settle`). */
+static void node_memory_free(struct rcu_head *head)
+{
+    struct tmpfs_node *n = (struct tmpfs_node *)head;
+
+    kfree(n->target);
+    kfree(n);
+}
+
+/** Free an entry and its name a grace period after it left its directory. */
+static void entry_memory_free(struct rcu_head *head)
+{
+    struct tmpfs_dirent *e = (struct tmpfs_dirent *)head;
+
+    kfree(e->name);
+    kfree(e);
+}
+
 /** Free the node `n` of `new_node` that got no name, no hold and no
  * pages, and give back its inode. */
 static void discard(struct tmpfs_node *n)
@@ -395,9 +417,8 @@ static void settle(struct tmpfs_node *n)
         }
         posix_acl_new_free(&n->acl);
         ispace_give(n->tm, INODE_SPACE);
-        kfree(n->target);
         kfree(n->label);
-        kfree(n);
+        call_rcu(&n->rcu, node_memory_free);
         if (up) {
             (void)node_ref(up, -1);
         }
@@ -532,8 +553,7 @@ static struct tmpfs_node *remove_entry(struct tmpfs_node *d, struct tmpfs_dirent
     d->nentries--;
     n->links--;
     spin_unlock_irqrestore(&d->tm->walk, flags);
-    kfree(e->name);
-    kfree(e);
+    call_rcu(&e->rcu, entry_memory_free);
     if (is_dir(n)) {
         d->subdirs--;
     }
