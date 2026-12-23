@@ -168,18 +168,25 @@ struct unix_msg {
 
 /*
  * A socket. `refs` counts the descriptors' side, one reference however many
- * descriptors share it; each socket connected to this one; and the accept
- * queue it waits on before accept; and temporary lookups and peer reads.
- * References change atomically; table_lock keeps the last removal from
- * racing a name lookup. The descriptors' side is let go at the
- * last close, and the record is freed when the count reaches zero.
+ * descriptors share it, which a connection has from its making and keeps on
+ * the accept queue; each socket connected to this one; and each call that
+ * uses it by a search of the list or as a peer. The references change
+ * atomically, and the last put frees the record.
+ *
+ * A socket is on the list while its descriptors' side lasts: `unix_release`
+ * takes it off before it marks it closed, and puts that side's reference
+ * last. So a socket found on the list has a reference that lasts as long as
+ * the hold of table_lock, a put needs no lock, and a search made after a
+ * socket was found closed does not find it again, as Linux's
+ * unix_release_sock has it (net/unix/af_unix.c:665-749 in 6.18).
  */
 struct unix_sock {
     struct spinlock state_lock; /* state, peer and options */
     struct spinlock queue_lock; /* receive queue and its counts, rcvbuf */
     struct mutex bindlock;      /* a bind across file-system sleeps */
     struct mutex iolock;        /* one receive or queue purge across a copy */
-    struct unix_sock *next;
+    struct unix_sock *next;     /* the list, under table_lock */
+    struct unix_sock **pprev;   /* the link that names it */
     /* The network namespace it was made in, whose abstract names it alone
      * finds (proc/ns.h). */
     const struct netns *ns;
@@ -256,7 +263,8 @@ static struct spinlock table_lock = SPINLOCK_INIT_NAMED("unix_table");
 static struct spinlock flight_lock = SPINLOCK_INIT_NAMED("unix_flight");
 static struct unix_flight *flights;
 
-/* Every socket not yet freed, and its names, under table_lock. */
+/* Every socket whose descriptors' side lasts, and its names, under
+ * table_lock. */
 static struct unix_sock *socks;
 
 /* The messages whose descriptors are being closed, first to last, and
@@ -274,7 +282,8 @@ void unix_init(void)
     flights = NULL;
 }
 
-/** Add a reference to a live socket, held by the caller or table_lock. */
+/** Add a reference to a socket that the caller has one of, or that is on the
+ * list, whose lock it holds. */
 static void unix_get(struct unix_sock *s)
 {
     unsigned int old;
@@ -415,14 +424,12 @@ int unix_inode_used(uint32_t ino)
 
 int unix_count(void)
 {
-    struct unix_sock *s;
+    const struct unix_sock *s;
     int n = 0;
     uint32_t flags = spin_lock_irqsave(&table_lock);
 
     for (s = socks; s; s = s->next) {
-        spin_lock(&s->state_lock);
-        n += !s->closed;
-        spin_unlock(&s->state_lock);
+        n++;
     }
     spin_unlock_irqrestore(&table_lock, flags);
     return n;
@@ -447,11 +454,10 @@ int unix_snapshot(struct unix_row **rows)
     for (s = socks; s && n < room; s = s->next) {
         struct unix_sock *peer;
 
-        spin_lock(&s->state_lock);
-        if (s->closed || s->ns != proc_netns(current_proc)) {
-            spin_unlock(&s->state_lock);
+        if (s->ns != proc_netns(current_proc)) {
             continue;
         }
+        spin_lock(&s->state_lock);
         out[n].refs = s->refs;
         out[n].type = s->type;
         out[n].listening = s->state == US_LISTENING;
@@ -459,7 +465,7 @@ int unix_snapshot(struct unix_row **rows)
         out[n].inode = s->inode;
         out[n].uid = s->uid;
         peer = s->peer;
-        out[n].peer = peer ? peer->inode : 0;
+        out[n].peer = peer && !peer->closed ? peer->inode : 0;
         spin_lock(&s->queue_lock);
         out[n].rqueue = s->state == US_LISTENING ? s->acc_len : s->rq_bytes;
         spin_unlock(&s->queue_lock);
@@ -520,6 +526,10 @@ static struct unix_sock *unix_alloc(int type)
         uint32_t flags = spin_lock_irqsave(&table_lock);
 
         s->next = socks;
+        s->pprev = &socks;
+        if (socks) {
+            socks->pprev = &s->next;
+        }
         socks = s;
         spin_unlock_irqrestore(&table_lock, flags);
     }
@@ -905,52 +915,34 @@ static void purge(struct unix_sock *s)
     wake_writers(s);
 }
 
-/** Drop a reference to `s`; the last drops its queue, takes it off the
- * list and frees it. No socket spinlock is held. */
+/** Drop a reference to `s`; the last frees it. `unix_release` has ended it
+ * by then, so it is on no list and nothing is on its queue. No socket
+ * spinlock is held. */
 static void unix_put(struct unix_sock *s)
 {
-    struct unix_sock **link;
     unsigned int old;
-    uint32_t flags = spin_lock_irqsave(&table_lock);
 
     do {
         old = *(volatile unsigned int *)&s->refs;
     } while (arch_atomic_cmpxchg(&s->refs, old, old - 1u) != old);
-    if (old != 1) {
-        spin_unlock_irqrestore(&table_lock, flags);
-        return;
+    if (old == 1) {
+        peerid_put(s->peerid);
+        kfree(s);
     }
-    for (link = &socks; *link && *link != s; link = &(*link)->next) {
-    }
-    if (*link) {
-        *link = s->next;
-    }
-    spin_unlock_irqrestore(&table_lock, flags);
-    purge(s);
-    peerid_put(s->peerid);
-    kfree(s);
 }
 
-/** Forget the name: an abstract one is free at once, and the socket file
- * of a path stays until it is removed, as in Linux. */
-static void unbind(struct unix_sock *s)
+/** Take `s` off the list, where no search finds it from now on: an abstract
+ * name is free at once, and the socket file of a path stays until it is
+ * removed, as in Linux. */
+static void unlist(struct unix_sock *s)
 {
-    struct vfs_ref ref;
-    int bound_fs;
     uint32_t flags = spin_lock_irqsave(&table_lock);
 
-    spin_lock(&s->state_lock);
-    bound_fs = s->bound_fs;
-    ref = s->fs_ref;
-    s->bound_fs = 0;
-    s->bound = 0;
-    spin_unlock(&s->state_lock);
-    spin_unlock_irqrestore(&table_lock, flags);
-    if (bound_fs) {
-        bkl_enter();
-        fs_socket_unbind(&ref);
-        bkl_exit();
+    *s->pprev = s->next;
+    if (s->next) {
+        s->next->pprev = s->pprev;
     }
+    spin_unlock_irqrestore(&table_lock, flags);
 }
 
 static void unix_release(struct unix_sock *s, int embryo);
@@ -975,30 +967,43 @@ static void drop_embryos(struct unix_sock *s)
 }
 
 /**
- * The end of the descriptors' side of `s`, at its last close, or with
- * `embryo` of a connection never accepted.
+ * The end of the descriptors' side of `s`, at its last close, with `embryo`
+ * of a connection never accepted, or by a call that made `s` and fails.
  *
- * A connected peer sees the end of input; unread data, or a connection that
- * was never accepted, gives it ECONNRESET as well, as in Linux. The queue is
- * dropped now, so the descriptors in flight on it are closed now. The
+ * The socket leaves the list first (`struct unix_sock`). A connected peer
+ * sees the end of input; unread data, or a connection that was never
+ * accepted, gives it ECONNRESET as well, as in Linux. The queue is dropped
+ * now, and takes nothing more, since a send judges `closed` in the hold that
+ * queues its message, so the descriptors in flight on it are closed now. The
  * reference the descriptors' side had is put last, so the record outlives
  * whatever those closes do.
  */
 static void unix_release(struct unix_sock *s, int embryo)
 {
     struct unix_sock *peer;
-    int reset;
-    uint32_t flags = spin_lock_irqsave(&s->state_lock);
+    struct vfs_ref ref;
+    int reset, bound_fs;
+    uint32_t flags;
 
+    unlist(s);
+    flags = spin_lock_irqsave(&s->state_lock);
     s->closed = 1;
     s->shut = SHUT_BOTH;
     peer = s->peer;
     s->peer = NULL;
+    bound_fs = s->bound_fs;
+    ref = s->fs_ref;
+    s->bound_fs = 0;
+    s->bound = 0;
     spin_lock(&s->queue_lock);
     reset = s->rq_head != NULL || embryo;
     spin_unlock(&s->queue_lock);
     spin_unlock_irqrestore(&s->state_lock, flags);
-    unbind(s);
+    if (bound_fs) {
+        bkl_enter();
+        fs_socket_unbind(&ref);
+        bkl_exit();
+    }
     drop_embryos(s);
     if (peer) {
         flags = spin_lock_irqsave(&peer->state_lock);
@@ -1191,7 +1196,7 @@ int32_t unix_socket(int type, int protocol, int flags)
     }
     fd = reserve();
     if (fd < 0) {
-        unix_put(s);
+        unix_release(s, 0);
         return fd;
     }
     publish(fd, s, flags);
@@ -1231,10 +1236,10 @@ int32_t unix_socketpair(int type, int protocol, int flags, uintptr_t sv)
     id = b ? peerid_new() : NULL;
     if (!id) {
         if (b) {
-            unix_put(b);
+            unix_release(b, 0);
         }
         if (a) {
-            unix_put(a);
+            unix_release(a, 0);
         }
         return -ENOMEM;
     }
@@ -1364,7 +1369,9 @@ static int32_t put_name(uintptr_t addr, uintptr_t lenp, const struct unix_name *
  * The live socket bound to `n`, with a reference the caller puts, or NULL
  * with the reason in `*err`. An abstract name is found among the sockets of
  * `type` of the caller's network namespace, as in Linux; a path is found
- * through its socket file, of any type.
+ * through its socket file, of any type. A socket's name is written under
+ * table_lock before it is found. The socket may be closed by the time the
+ * caller takes its state lock; the caller then puts it and looks again.
  */
 static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *err)
 {
@@ -1385,17 +1392,13 @@ static struct unix_sock *lookup(const struct unix_name *n, int type, int32_t *er
     }
     flags = spin_lock_irqsave(&table_lock);
     for (s = socks; s; s = s->next) {
-        spin_lock(&s->state_lock);
-        if (s->bound && !s->closed &&
+        if (s->bound &&
             (abstract(n) ? (!s->bound_fs && s->type == type && same_name(&s->name, n) &&
                             s->ns == proc_netns(current_proc))
                          : (s->bound_fs && vfs_mount_base(s->fs_ref.mnt) == vfs_mount_base(mnt) &&
                             s->fs_ino == ino))) {
             unix_get(s);
             found = s;
-        }
-        spin_unlock(&s->state_lock);
-        if (found) {
             break;
         }
     }
@@ -1711,16 +1714,21 @@ static int32_t connect_dgram(struct unix_sock *s, uintptr_t addr, uint32_t addrl
     if (rc != 0) {
         return rc;
     }
+again:
     target = lookup(&n, SOCK_DGRAM, &rc);
     if (!target) {
         return rc;
     }
     recv_lock(s);
     flags = state_pair(s, target);
+    if (target->closed) { /* af_unix.c:1573-1577 */
+        state_unpair(s, target, flags);
+        recv_unlock(s);
+        unix_put(target);
+        goto again;
+    }
     if (target->type != SOCK_DGRAM) {
         rc = -EPROTOTYPE;
-    } else if (target->closed) {
-        rc = -ECONNREFUSED;
     } else if (target->peer && target->peer != s) {
         rc = -EPERM;
     } else {
@@ -1819,7 +1827,7 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
     id = c ? peerid_new() : NULL;
     if (!id) {
         if (c) {
-            unix_put(c);
+            unix_release(c, 0);
         }
         return -ENOMEM;
     }
@@ -1830,7 +1838,12 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
             break;
         }
         flags = state_pair(s, target);
-        rc = target->closed ? -ECONNREFUSED : connect_refusal(s, target);
+        if (target->closed) { /* af_unix.c:1713-1717 */
+            state_unpair(s, target, flags);
+            unix_put(target);
+            continue;
+        }
+        rc = connect_refusal(s, target);
         if (rc == 0 && (int)target->acc_len <= target->backlog) {
             spin_lock_nested(&c->state_lock, 2);
             c->uid = target->uid;
@@ -1861,7 +1874,7 @@ int32_t unix_connect(fd_entry_t *e, uintptr_t addr, uint32_t addrlen)
             break;
         }
     }
-    unix_put(c);
+    unix_release(c, 0);
     return rc;
 }
 
@@ -2712,6 +2725,21 @@ static int target_has_room(void *arg)
     return ready;
 }
 
+/** The live datagram socket bound to `to`, with a reference the caller
+ * puts, or NULL with `lookup`'s reason in `*err`, or -EPROTOTYPE for a path
+ * bound by a socket of another type. */
+static struct unix_sock *dgram_target(const struct unix_name *to, int32_t *err)
+{
+    struct unix_sock *t = lookup(to, SOCK_DGRAM, err);
+
+    if (t && t->type != SOCK_DGRAM) {
+        unix_put(t);
+        *err = -EPROTOTYPE;
+        return NULL;
+    }
+    return t;
+}
+
 /** Judge a datagram send under both state locks. A closed connected peer
  * is detached, with its reference left for the caller to drop after unlock. */
 static int32_t dgram_refusal(struct unix_sock *s, struct unix_sock *t, const struct unix_name *to,
@@ -2779,16 +2807,11 @@ static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel
     timeo = timeo_of(s->sndtimeo, nonblock);
     spin_unlock_irqrestore(&s->state_lock, flags);
     if (to) {
-        t = lookup(to, SOCK_DGRAM, &rc);
+        t = dgram_target(to, &rc);
         if (!t) {
             msg_free(m);
             return rc;
         }
-    }
-    if (t->type != SOCK_DGRAM) {
-        msg_free(m);
-        unix_put(t);
-        return -EPROTOTYPE;
     }
     for (;;) {
         flags = state_pair(s, t);
@@ -2803,6 +2826,16 @@ static int32_t send_dgram(struct unix_sock *s, int nonblock, const struct kernel
             spin_unlock(&t->queue_lock);
         }
         state_unpair(s, t, flags);
+        if (rc == -ECONNREFUSED && to) {
+            /* closed since it was found: af_unix.c:2227-2264 in 6.18 */
+            unix_put(t);
+            t = dgram_target(to, &rc);
+            if (!t) {
+                msg_free(m);
+                return rc;
+            }
+            continue;
+        }
         if (rc || !m) {
             break;
         }
