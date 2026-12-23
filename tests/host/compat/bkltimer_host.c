@@ -3,7 +3,7 @@
  * pass, so that a part which forgets to start its timer fails the test. */
 #include "bkltimer_host.h"
 
-#include "../../../rach2/sys/timer.h"
+#include "../../../rach2/sys/idle_timer.h"
 
 #define TIMERS 32
 
@@ -70,6 +70,21 @@ void bkl_timer_by(struct bkl_timer *t, uint32_t due)
     if (had < 0 || had > left) {
         bkl_timer_in(t, (uint32_t)left);
     }
+}
+
+/** Give `t` the next tick, the soonest the test's count can tell. */
+void bkl_timer_soon(struct bkl_timer *t)
+{
+    bkl_timer_in(t, 1);
+}
+
+/** Give `t` the next count that IDLE_LOOK_TICKS divides, unless it has a
+ * sooner time. */
+void bkl_timer_look(struct bkl_timer *t)
+{
+    uint32_t now = (uint32_t)tick_count();
+
+    bkl_timer_by(t, now + IDLE_LOOK_TICKS - now % IDLE_LOOK_TICKS);
 }
 
 /** Forget the time of `t`. */

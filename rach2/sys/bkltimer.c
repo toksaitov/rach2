@@ -5,14 +5,17 @@
 #include "bkltimer.h"
 
 #include "arch/arch.h"
+#include "idle_timer.h"
+#include "panic.h"
 #include "proc/percpu.h"
 #include "proc/smp.h"
 #include "rtc.h"
 #include "timer.h"
 
-/* The wait between two tries for the lock, and the try that waits for it. */
-#define BKL_TIMER_RETRY_NS 1000000
-#define BKL_TIMER_TRIES    16u
+/* The wait of `bkl_timer_soon` and between two tries for the lock, and the
+ * try that waits for it. */
+#define BKL_TIMER_SOON_NS 1000000
+#define BKL_TIMER_TRIES   16u
 
 /** A little room to share another interrupt and no more: a processor whose
  * tick is stopped wakes at the end of that room, which would make each
@@ -22,10 +25,14 @@ void bkl_timer_at(struct bkl_timer *t, int64_t ns)
     hrtimer_start_range(&t->timer, ns, TICK_NS / 8);
 }
 
-/** Start the timer for the tick `t->due`. */
-static void bkl_timer_start_due(struct bkl_timer *t)
+/** Start the timer for what `t->soon` and `t->due` ask, if anything. */
+static void bkl_timer_start_next(struct bkl_timer *t)
 {
-    bkl_timer_at(t, timer_tick_at(t->due));
+    if (t->soon) {
+        hrtimer_start(&t->timer, rtc_monotonic_ns() + BKL_TIMER_SOON_NS);
+    } else if (t->due != 0) {
+        bkl_timer_at(t, timer_tick_at(t->due));
+    }
 }
 
 void bkl_timer_event(struct hrtimer *timer)
@@ -36,19 +43,18 @@ void bkl_timer_event(struct hrtimer *timer)
 
     if (!bkl_try_enter()) {
         if (++t->tries < BKL_TIMER_TRIES) {
-            hrtimer_start(timer, rtc_monotonic_ns() + BKL_TIMER_RETRY_NS);
+            hrtimer_start(timer, rtc_monotonic_ns() + BKL_TIMER_SOON_NS);
             return;
         }
         bkl_enter();
     }
     t->tries = 0;
     t->due = 0;
+    t->soon = 0;
     t->running = 1;
     t->run();
     t->running = 0;
-    if (t->due != 0) {
-        bkl_timer_start_due(t);
-    }
+    bkl_timer_start_next(t);
     bkl_exit();
     (void)bkl_tick_charge(t->row, start);
     if (nested) {
@@ -76,13 +82,31 @@ void bkl_timer_by(struct bkl_timer *t, uint32_t due)
     int32_t left = (int32_t)(due - (uint32_t)now);
     uint64_t tick = now + (left > 0 ? (uint32_t)left : 1u);
 
-    if (t->due != 0 && t->due <= tick) {
+    if (t->soon || (t->due != 0 && t->due <= tick) || k_panicking()) {
         return;
     }
     t->due = tick;
     if (!t->running) {
-        bkl_timer_start_due(t);
+        bkl_timer_start_next(t);
     }
+}
+
+void bkl_timer_soon(struct bkl_timer *t)
+{
+    if (t->soon || k_panicking()) {
+        return;
+    }
+    t->soon = 1;
+    if (!t->running) {
+        bkl_timer_start_next(t);
+    }
+}
+
+void bkl_timer_look(struct bkl_timer *t)
+{
+    uint32_t now = (uint32_t)tick_count();
+
+    bkl_timer_by(t, now + IDLE_LOOK_TICKS - now % IDLE_LOOK_TICKS);
 }
 
 void bkl_timer_stop(struct bkl_timer *t)

@@ -222,7 +222,7 @@ static int wireless_set_up(void *dev, int up)
 }
 
 static const struct netdev_ops wireless_ops = {
-    "wireless", 0, wireless_tx, 0, wireless_stop, wireless_link, 0, 0, 0, wireless_set_up, 0};
+    "wireless", 0, wireless_tx, wireless_stop, wireless_link, 0, 0, 0, wireless_set_up};
 
 int wlan_netdev_is(const struct netdev *nd)
 {
