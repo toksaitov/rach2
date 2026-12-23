@@ -523,6 +523,13 @@ const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m)
     return of ? of : m;
 }
 
+int vfs_attrs_unlocked(const struct vfs_mount *m)
+{
+    const struct vfs_type *t = vfs_mount_base(m)->type;
+
+    return t->reads_unlocked || t->ops->lookup_rcu != NULL;
+}
+
 void vfs_mount_watches(const struct vfs_mount *m, int delta)
 {
     uint32_t flags = spin_lock_irqsave(&mount_table_lock);

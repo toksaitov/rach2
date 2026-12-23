@@ -7,6 +7,7 @@
 
 #include "tmpfs.h"
 
+#include "../arch/arch.h"
 #include "../irq.h"
 #include "fd.h"
 #include "krffs.h"
@@ -91,6 +92,10 @@ struct tmpfs_dirent {
  * were made or renamed into it; a symbolic link's target is in `target`,
  * NULL for any other node, and does not change once the link has a name.
  *
+ * A stat without the big lock reads the attributes with no lock: the mode, the
+ * owners and the times, which one call changes together and i686 stores in
+ * halves, whole by `moves` (`tmpfs_getattr`), and the rest a word each.
+ *
  * A walk without the big lock reads `entries` under RCU with no lock, and
  * judges by `mode`, `uid` and `gid`, and under the mount's `walk` by
  * `acl.access` when the node has one; it takes the first hold and gives back
@@ -110,9 +115,9 @@ struct tmpfs_node {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
-    uint32_t moves;   /* of its mode, owners and access ACL; odd during one (`rights_begin`) */
-    uint32_t rdev;    /* a device node's number, in the kernel's encoding */
-    uint32_t seals;   /* the TMPFS_SEAL_ bits a regular file has */
+    uint32_t moves; /* of its mode, owners, access ACL and times; odd during one (`moves_begin`) */
+    uint32_t rdev;  /* a device node's number, in the kernel's encoding */
+    uint32_t seals; /* the TMPFS_SEAL_ bits a regular file has */
     uint32_t fsflags; /* the inode flags it has, of FL_MODIFIABLE */
     uint64_t ino;
     int64_t atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
@@ -195,6 +200,26 @@ static uint64_t xattr_space(const struct tmpfs_xattr *xa)
 #define STAMP_M 2
 #define STAMP_C 4
 
+/**
+ * Begin a change of what `moves` counts of `n`, which is odd until
+ * `moves_end`. A reader with no lock keeps what it read only when the count
+ * was even and is still the same, as a reader of Linux's seqcount does; x86
+ * keeps the order of the stores. Under the big lock, which keeps the changes
+ * apart, and with nothing between the two that sleeps.
+ */
+static void moves_begin(struct tmpfs_node *n)
+{
+    (*(volatile uint32_t *)&n->moves)++;
+    k_barrier();
+}
+
+/** End the change that `moves_begin` began. */
+static void moves_end(struct tmpfs_node *n)
+{
+    k_barrier();
+    (*(volatile uint32_t *)&n->moves)++;
+}
+
 /** Set the times of `n` that `which`, of the STAMP_ bits, chooses to the
  * current time. */
 static void stamp(struct tmpfs_node *n, int which)
@@ -202,6 +227,7 @@ static void stamp(struct tmpfs_node *n, int which)
     int64_t s, ns;
 
     get_current_time(&s, &ns);
+    moves_begin(n);
     if (which & STAMP_A) {
         n->atime = s;
         n->atime_ns = ns;
@@ -214,6 +240,7 @@ static void stamp(struct tmpfs_node *n, int which)
         n->ctime = s;
         n->ctime_ns = ns;
     }
+    moves_end(n);
 }
 
 /** Add `delta` to the holds of `n` in one atomic step, since a walk without
@@ -725,25 +752,22 @@ static void tmpfs_walk_attrs(void *node, struct vfs_stat *st)
 
 /**
  * Take the mount's `walk` for a change of the mode, the owners or the access
- * ACL of `n`, and make `moves` odd until `rights_end`, which takes the flags
- * this returns. `tmpfs_permission` reads the four with no lock and keeps what
- * it read only when `moves` was even and is still the same, as a reader of
- * Linux's seqcount does; x86 keeps the order of the stores.
+ * ACL of `n`, counted by `moves` until `rights_end`, which takes the flags
+ * this returns. `tmpfs_permission` reads the four by the count, or under the
+ * lock.
  */
 static uint32_t rights_begin(struct tmpfs_node *n)
 {
     uint32_t flags = spin_lock_irqsave(&n->tm->walk);
 
-    n->moves++;
-    k_barrier();
+    moves_begin(n);
     return flags;
 }
 
 /** End the change that `rights_begin` began, and let go of `walk`. */
 static void rights_end(struct tmpfs_node *n, uint32_t flags)
 {
-    k_barrier();
-    n->moves++;
+    moves_end(n);
     spin_unlock_irqrestore(&n->tm->walk, flags);
 }
 
@@ -811,6 +835,34 @@ static int tmpfs_permission(struct vfs_mount *mnt, void *node, int want, int use
     return rc;
 }
 
+/** The mode, the owners and the times of `n` into `st`, all of one state, for
+ * a caller with no lock: read again while a change is under way or came
+ * meanwhile (`moves_begin`), which is a few stores long. */
+static void rights_times(const struct tmpfs_node *n, struct vfs_stat *st)
+{
+    const volatile struct tmpfs_node *now = (const volatile struct tmpfs_node *)n;
+    uint32_t moves;
+
+    for (;;) {
+        moves = now->moves;
+        k_barrier();
+        st->mode = now->mode;
+        st->uid = now->uid;
+        st->gid = now->gid;
+        st->atime_sec = now->atime;
+        st->atime_nsec = now->atime_ns;
+        st->mtime_sec = now->mtime;
+        st->mtime_nsec = now->mtime_ns;
+        st->ctime_sec = now->ctime;
+        st->ctime_nsec = now->ctime_ns;
+        k_barrier();
+        if (!(moves & 1u) && now->moves == moves) {
+            return;
+        }
+        arch_relax();
+    }
+}
+
 /** The `getattr` of tmpfs. A directory has two links and one for each
  * subdirectory, or none once it is removed, and a size of DIRENT_BYTES for
  * each name and for `.` and `..`; a symbolic link's size is its target's
@@ -818,16 +870,15 @@ static int tmpfs_permission(struct vfs_mount *mnt, void *node, int want, int use
  * of the pages that hold them, but a file of memfd_secret one link and no
  * blocks, as Linux's anonymous inode has. Every node has its inode flags,
  * and none a generation, which Linux's tmpfs does not give
- * FS_IOC_GETVERSION. */
+ * FS_IOC_GETVERSION. Takes no lock and needs none held, as Linux's
+ * shmem_getattr. */
 static int tmpfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
 {
-    struct tmpfs_node *n = (struct tmpfs_node *)node;
+    const struct tmpfs_node *n = (const struct tmpfs_node *)node;
 
     (void)mnt;
     k_memset(st, 0, sizeof(*st));
-    st->mode = n->mode;
-    st->uid = n->uid;
-    st->gid = n->gid;
+    rights_times(n, st);
     if (n->secret) {
         st->nlink = 1;
     } else if (!is_dir(n)) {
@@ -842,16 +893,10 @@ static int tmpfs_getattr(struct vfs_mount *mnt, void *node, struct vfs_stat *st)
     } else if (n->target) {
         st->size = k_strlen(n->target);
     } else {
-        st->size = n->data.size;
+        st->size = shmem_size(&n->data);
         st->blocks = n->secret ? 0u : (uint64_t)n->data.held * (PAGE_SIZE / 512u);
         st->blocks_known = 1;
     }
-    st->atime_sec = n->atime;
-    st->atime_nsec = n->atime_ns;
-    st->mtime_sec = n->mtime;
-    st->mtime_nsec = n->mtime_ns;
-    st->ctime_sec = n->ctime;
-    st->ctime_nsec = n->ctime_ns;
     st->flags = n->fsflags;
     st->flags_known = 1;
     return 0;
@@ -929,6 +974,7 @@ static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const stru
         }
         rights_end(n, flags);
     }
+    moves_begin(n);
     if (what & VFS_SET_ATIME) {
         n->atime = st->atime_sec;
         n->atime_ns = st->atime_nsec;
@@ -937,6 +983,7 @@ static int tmpfs_setattr(struct vfs_mount *mnt, void *node, int what, const stru
         n->mtime = st->mtime_sec;
         n->mtime_ns = st->mtime_nsec;
     }
+    moves_end(n);
     if (what & VFS_SET_FLAGS) {
         n->fsflags = st->flags;
     }
@@ -1622,7 +1669,7 @@ static int tmpfs_fallocate(struct vfs_mount *mnt, void *handle, uint32_t mode, u
         return rc;
     }
     if (!(mode & FALLOC_KEEP_SIZE) && end > n->data.size) {
-        n->data.size = end;
+        shmem_size_set(&n->data, end);
         stamp(n, STAMP_M | STAMP_C);
     }
     return 0;

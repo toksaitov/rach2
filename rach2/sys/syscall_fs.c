@@ -8293,6 +8293,20 @@ int file_ioctl_unlocked(const fd_entry_t *e)
     return e && e->ops && (e->ops->flags & FILE_OPS_UNLOCKED);
 }
 
+/** The mount of the regular file or directory of a mounted type that
+ * descriptor `e` names itself, not as a device or a synthetic node opened
+ * through one; or NULL. */
+static const struct vfs_mount *file_type_mount(const fd_entry_t *e)
+{
+    const struct open_file *ofd = e ? e->ofd : NULL;
+
+    if (!ofd || e->ops || (e->type != FD_TYPE_FILE && e->type != FD_TYPE_DIR) || ofd->dev_mnt ||
+        ofd->synth_mnt) {
+        return NULL;
+    }
+    return ofd->vmnt;
+}
+
 /**
  * Whether descriptor `e` names a regular file or a directory of a type that
  * sets `reads_unlocked`, as ext2 does, whose reads, listings and attributes
@@ -8301,19 +8315,24 @@ int file_ioctl_unlocked(const fd_entry_t *e)
  */
 int file_vfs_unlocked(const fd_entry_t *e)
 {
-    const struct open_file *ofd;
+    const struct vfs_mount *m = file_type_mount(e);
 
-    if (!e || e->ops || (e->type != FD_TYPE_FILE && e->type != FD_TYPE_DIR)) {
-        return 0;
-    }
-    ofd = e->ofd;
-    return ofd && ofd->vmnt && !ofd->dev_mnt && !ofd->synth_mnt &&
-           vfs_mount_base(ofd->vmnt)->type->reads_unlocked;
+    return m && vfs_mount_base(m)->type->reads_unlocked;
+}
+
+/** Whether descriptor `e` names a regular file or a directory whose
+ * attributes need no lock (`vfs_attrs_unlocked`): one `file_vfs_unlocked`
+ * admits, and one of a tmpfs, a memfd among them. */
+static int file_attrs_unlocked(const fd_entry_t *e)
+{
+    const struct vfs_mount *m = file_type_mount(e);
+
+    return m && vfs_attrs_unlocked(m);
 }
 
 /**
  * Whether an fstat of `e` runs without the big lock: that of a file or a
- * directory `file_vfs_unlocked` admits and of an object `file_ops_unlocked`
+ * directory `file_attrs_unlocked` admits and of an object `file_ops_unlocked`
  * does, and of a descriptor whose attributes are words of what it holds,
  * which stay as its making set them or have a lock of their own: a socket,
  * a file of /proc (`procfs_fd_stat_unlocked`) and a device
@@ -8323,7 +8342,7 @@ int file_vfs_unlocked(const fd_entry_t *e)
  */
 static int fstat_unlocked(const fd_entry_t *e)
 {
-    return file_vfs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
+    return file_attrs_unlocked(e) || file_ops_unlocked(e) || e->type == FD_TYPE_SOCKET ||
            e->type == FD_TYPE_UNIX || procfs_fd_stat_unlocked(e) || devfs_fd_stat_unlocked(e);
 }
 
@@ -13446,9 +13465,8 @@ static int32_t readlink_put(int n, char *link, char __user *ubuf, uint32_t bufsi
 /**
  * `do_readlink` for a caller without the big lock: a link the cached walk
  * finds by a path absolute or relative to the working or a descriptor's
- * directory (`vfs_resolve_cached`, `path_from_text_unlocked`), on a type that
- * sets `reads_unlocked`, whose `readlink` reads the link under its own lock,
- * or that has `lookup_rcu`, whose node keeps its target, as Linux's
+ * directory (`vfs_resolve_cached`, `path_from_text_unlocked`), whose
+ * `readlink` needs no lock of the mount's (`vfs_attrs_unlocked`), as Linux's
  * readlinkat walks a path under RCU first and reads an ext2 link under no
  * global lock (fs/stat.c:504-538, fs/namei.c:2651-2653). The count copied, a
  * negative errno, or CALL_LOCKED with nothing done, for `do_readlink` under
@@ -13478,7 +13496,7 @@ static int32_t readlink_unlocked(int dirfd, const char *raw, char __user *ubuf, 
     }
     ops = ref.mnt->type->ops;
     link = NULL;
-    if ((vfs_mount_base(ref.mnt)->type->reads_unlocked || ops->lookup_rcu) && ops->readlink) {
+    if (vfs_attrs_unlocked(ref.mnt) && ops->readlink) {
         link = path_buf_get();
         if (!link) {
             vfs_cached_release(&ref);
@@ -14810,8 +14828,8 @@ static int32_t stat_at(int dirfd, const char __user *upath, int flags, struct ks
 }
 
 /** Whether the inode `ino` of the mount `m`, which the caller holds and whose
- * type sets `reads_unlocked`, is the mount's root, which stays the same while
- * the mount lasts. The big lock is not needed. */
+ * type's attributes need no lock (`vfs_attrs_unlocked`), is the mount's root,
+ * which stays the same while the mount lasts. The big lock is not needed. */
 static int mount_root_is(struct vfs_mount *m, uint64_t ino)
 {
     struct vfs_stat st;
@@ -14851,7 +14869,7 @@ static int32_t stat_at_unlocked(int dirfd, const char *raw, int flags, struct ks
         if (rc != 0 || !root) {
             return rc;
         }
-        if (file_vfs_unlocked(entry)) {
+        if (file_attrs_unlocked(entry)) {
             *root = mount_root_is(entry->ofd->vmnt, kst->st_ino);
         } else if (kst->st_mnt_id == 0 ||
                    (entry->ofd && entry->ofd->synth_mnt && !entry->ofd->synth_mnt->bind_of)) {
@@ -14880,8 +14898,7 @@ static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int 
                                 struct kstat *kst, int *root)
 {
     struct vfs_ref ref;
-    int32_t rc = resolve_unlocked(path, up, VFS_WALK_LOCK | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
-                                  &ref, NULL);
+    int32_t rc = resolve_unlocked(path, up, follow || dir ? 0 : VFS_WALK_NOFOLLOW, &ref, NULL);
 
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
@@ -14891,8 +14908,7 @@ static int32_t stat_cached_path(const char *path, struct unlocked_path *up, int 
     if (rc == 0 && root) {
         *root = mount_root_is(ref.mnt, kst->st_ino);
     }
-    vfs_walk_unlock(ref.mnt);
-    vfs_ref_release(&ref);
+    vfs_cached_release(&ref);
     if (rc == 0 && dir && (kst->st_mode & S_IFMT) != S_IFDIR) {
         return -ENOTDIR;
     }
@@ -15725,9 +15741,9 @@ static int32_t do_access(const char *name, int mode, int dir, int flags)
 /**
  * `do_access` for a caller without the big lock: a path the name cache
  * finishes (`vfs_resolve_cached`), absolute or relative to the working or a
- * descriptor's directory (`path_from_text_unlocked`), to a file of a type
- * that sets `reads_unlocked`, whose attributes and permission are read under
- * the file's own lock, as Linux's faccessat walks a path under RCU first
+ * descriptor's directory (`path_from_text_unlocked`), to a file whose
+ * attributes and permission need no lock of the mount's
+ * (`vfs_attrs_unlocked`), as Linux's faccessat walks a path under RCU first
  * (fs/open.c:465-535, fs/namei.c:2651-2653). The walk charges search
  * permission to the real ids unless `flags` has AT_EACCESS, as `do_access`'s
  * does. 0, a negative errno, or CALL_LOCKED with nothing done, for
@@ -15753,24 +15769,20 @@ static int32_t access_unlocked(int dirfd, const char *raw, int mode, int flags)
         return rc;
     }
     rc = resolve_unlocked(path, &up,
-                          (real ? VFS_WALK_REAL_IDS : 0) | VFS_WALK_LOCK |
-                              (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
+                          (real ? VFS_WALK_REAL_IDS : 0) | (follow || dir ? 0 : VFS_WALK_NOFOLLOW),
                           &ref, NULL);
     path_buf_put(path);
     if (rc != 0) {
         return rc == VFS_CACHED_MISS ? CALL_LOCKED : rc;
     }
-    if (!vfs_mount_base(ref.mnt)->type->reads_unlocked) {
-        rc = CALL_LOCKED;
-    } else if (dir) {
+    if (dir) {
         rc = vfs_getattr(ref.mnt, ref.node, &st);
         rc = rc != 0 ? rc : ((st.mode & S_IFMT) == S_IFDIR ? 0 : -ENOTDIR);
     }
     if (rc == 0) {
         rc = access_ref(&ref, mode, real);
     }
-    vfs_walk_unlock(ref.mnt);
-    vfs_ref_release(&ref);
+    vfs_cached_release(&ref);
     return rc;
 }
 

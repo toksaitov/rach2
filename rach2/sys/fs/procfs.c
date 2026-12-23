@@ -6022,7 +6022,7 @@ uint32_t procfs_mount_dev(int i, const struct vfs_mount *m)
     if (i == 0 && m->type == &vfs_krffs_type) {
         return 0;
     }
-    if (devfs_numbers(m->source, &major, &minor)) {
+    if (!m->type->nodev && devfs_numbers(m->source, &major, &minor)) {
         return (minor & 0xFFu) | major << 8 | (minor & ~0xFFu) << 12;
     }
     if (m->type == &vfs_devfs_type) {

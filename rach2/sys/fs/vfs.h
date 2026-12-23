@@ -542,8 +542,10 @@ struct vfs_ops {
      * full walk to look it up. Nothing need hold `dir` or be on the mount,
      * whose `priv` an unmount may have cleared. It does not sleep. A type
      * that has it has `hold`, `hold_unless_gone`, `put`, `put_unless_last`,
-     * `readlink`, `readlink_cached` and `walk_attrs` too, and all but `put`,
-     * and `check_acl`, run so. NULL for any other type. */
+     * `readlink`, `readlink_cached`, `walk_attrs` and `getattr` too, and all
+     * but `put`, and `check_acl` and `permission`, run so, on a node the
+     * caller holds or the section keeps (`vfs_attrs_unlocked`). NULL for any
+     * other type. */
     int (*lookup_rcu)(struct vfs_mount *mnt, void *dir, const char *name, void **node);
     /* Take a hold on `node`, which the caller found in an RCU read section
      * and nothing need hold any more: 1, or 0 when the node is going, after
@@ -1133,7 +1135,8 @@ int vfs_walk_begin(struct walk_seen *seen);
  * relative one from `start`, a directory the caller holds. 0 with `out`
  * held and its mount entered, on a type that sets `name_cache`, or, without
  * VFS_WALK_LOCK and `entry`, on one that has `lookup_rcu`, whose node goes
- * back with `vfs_cached_release`; -ENOENT for a name that is not there, or the
+ * back with `vfs_cached_release`, for a caller that reads its attributes alone
+ * (`vfs_attrs_unlocked`); -ENOENT for a name that is not there, or the
  * -errno of a lookup that failed; or
  * VFS_CACHED_MISS with nothing taken, for a path the caller resolves again
  * under the big lock. The caller began `seen` before it took `start`
@@ -1413,6 +1416,12 @@ int vfs_mount_gone(const struct vfs_mount *mnt);
  * from, or `m` itself. A file is the same file by its inode number on the
  * base mount through every mount that shows it. */
 const struct vfs_mount *vfs_mount_base(const struct vfs_mount *m);
+
+/** Whether the attributes of a held node of `m`, its permission and the
+ * target of a link are read with neither the big lock nor the mount's
+ * namespace lock: on a type that sets `reads_unlocked` or has `lookup_rcu`,
+ * the two that `vfs_resolve_cached` ends on. */
+int vfs_attrs_unlocked(const struct vfs_mount *m);
 
 /** The flags of the mount `m` alone, Linux's `mnt_flags`: a bind's own, or
  * a base's with VFS_MS_RDONLY from its `mnt_rdonly`, not from its file
