@@ -289,6 +289,12 @@ uint32_t mem_reclaim_room(size_t frames);
  */
 void mem_balance(void);
 
+/** Whether `mem_balance` would do more than wake kswapd, which this does as
+ * well below the low watermark: a victim is due, or memory is below the min
+ * watermark. It needs no lock, so that a caller without the big lock takes
+ * it for `mem_balance` only then. */
+int mem_balance_due(void);
+
 /** Whether `mem_balance` would reclaim now: the free count is below the
  * min watermark and the caller is not an interrupt handler; below the low
  * one it wakes kswapd. A fault asks first, so that it lets its regions'
