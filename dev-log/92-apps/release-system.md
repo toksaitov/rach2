@@ -336,7 +336,7 @@ In the UEFI guest, on the same day, from the fourth install's end, all passed. T
 * The trial start and the way back by a plain restart and by a reset, and `before` again, in 350 s.
 * The power cut before each write that decides what boots, the fourth install's 19. Each start after a cut was one of the two systems, and the commands that followed ended the install or undid it.
 
-Not checked here: the LENOVO; `run.sh` by the shell of macOS; `nixcheck.sh` on this system. No suite ran.
+The LENOVO has it since 17:22 on 2026-12-23; the [record of the install](../fixups/2026-12-23-fifth.md) has the steps and what is owed. Not checked here: `run.sh` by the shell of macOS; `nixcheck.sh` on this system. No suite ran.
 
 ## The lock's trial
 
