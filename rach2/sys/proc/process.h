@@ -465,6 +465,12 @@ struct process {
      * between its last check and the hold (`walk_keep_take` in vfs.c);
      * freed with the keeps. */
     struct walk_keep *walk_spare;
+    /* The operations on mounts the thread has begun and not ended
+     * (`vfs_enter`), and whether it has left detached mounts for the end of
+     * its call to reap, since a thread on a mount would wait there for itself
+     * (`reap_after_walks` in vfs.c). */
+    int32_t mount_ops;
+    int mounts_due;
     /* The supplementary groups: `ngroups` gids, sorted, at `groups`, which
      * points into the shared list `group_list`, NULL with it for none
      * (`proc_groups_set`). Only the thread itself replaces them, under the
