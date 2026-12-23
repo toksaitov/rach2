@@ -38,38 +38,8 @@ if [ ! -x ahead/reader ]; then
     python3 -B ahead/lists.py ahead/paths ahead/here ahead/lists/* || exit 1
 fi
 
-# drop: put out of memory the files that the lists name, the programs' whole
-# directories and the account's home, since Rach2 has no drop_caches. Names
-# and inodes stay in memory, so a start after it reads less than after a boot.
-drop()
-{
-    sync
-    python3 -B -c '
-import glob, os
-def drop(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-        os.close(fd)
-    except OSError:
-        pass
-seen = set()
-for name in glob.glob("ahead/here/*"):
-    for line in open(name):
-        if line[0] != "#":
-            seen.add(line.rstrip("\n").split(" ", 2)[2])
-tops = {os.path.dirname(p) for p in seen if not p.startswith("/nix/store/")}
-tops |= {"/".join(p.split("/")[:4]) for p in seen if p.startswith("/nix/store/")}
-for top in list(tops) + ["/home/startbench"]:
-    for at, _, names in os.walk(top):
-        seen.update(os.path.join(at, n) for n in names if not os.path.islink(os.path.join(at, n)))
-for path in seen:
-    drop(path)
-print("ahead: dropped %d files" % len(seen))'
-}
-
 if [ "$memory" = short ]; then
-    drop
+    python3 -B drop.py ahead/here/*
     python3 -c '
 import signal, sys
 free = int(next(l for l in open("/proc/meminfo") if l.startswith("MemFree")).split()[1]) // 1024
@@ -89,7 +59,7 @@ while [ "$round" -le "$rounds" ]; do
     ways='without ahead'
     [ $((round % 2)) = 1 ] || ways='ahead without'
     for way in $ways; do
-        drop
+        python3 -B drop.py ahead/here/*
         if [ "$way" = ahead ]; then
             # shellcheck disable=SC2086 # a word for each list
             setpriv --reuid=startbench --regid=users --init-groups \
