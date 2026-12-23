@@ -7947,16 +7947,22 @@ int file_seek_unlocked(const fd_entry_t *e)
 }
 
 /** A stream socket of the network stack answers from the word its last
- * change stored (`socket_poll`), and its type never changes. */
+ * change stored (`socket_poll`), and its type never changes. What has no
+ * poll of its own and is neither a socket nor the console, a file or a
+ * directory above all, is always ready (`poll_fd`), and the answer reads
+ * nothing but the entry. */
 int file_poll_unlocked(const fd_entry_t *e)
 {
     if (!e) {
         return 0;
     }
-    if (!e->ops || !e->ops->poll) {
-        return e->type == FD_TYPE_SOCKET && e->sock && e->sock->type == SOCK_STREAM;
+    if (e->ops && e->ops->poll) {
+        return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
     }
-    return (e->ops->flags & FILE_OPS_POLL_UNLOCKED) || file_ops_unlocked(e);
+    if (e->type == FD_TYPE_SOCKET) {
+        return e->sock && e->sock->type == SOCK_STREAM;
+    }
+    return e->type != FD_TYPE_CONSOLE;
 }
 
 /**
@@ -8606,6 +8612,13 @@ static const void *clone_fs(const fd_entry_t *e)
 int fs_clone_request(uint32_t request)
 {
     return request == FICLONE || request == FICLONERANGE;
+}
+
+int fs_ioctl_none(const fd_entry_t *entry, uint32_t request)
+{
+    return !entry->ops && (entry->type == FD_TYPE_FILE || entry->type == FD_TYPE_DIR) &&
+           request != FS_IOC_GETFLAGS && request != FS_IOC_SETFLAGS &&
+           request != FS_IOC_GETVERSION && !fs_clone_request(request);
 }
 
 int32_t fs_clone_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *handled)

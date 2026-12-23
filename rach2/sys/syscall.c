@@ -2569,7 +2569,8 @@ static int tty_request(uint32_t request)
 
 /**
  * FIONBIO: set O_NONBLOCK on the open file description of `entry` when the
- * int at `arg` is nonzero, and clear it when it is zero, as F_SETFL does.
+ * int at `arg` is nonzero, and clear it when it is zero, as F_SETFL does, in
+ * one atomic step, for which Linux's ioctl_fionbio takes the file's f_lock.
  * Linux answers it for every descriptor before the file's own ioctl, and so
  * does sys_ioctl.
  */
@@ -3116,7 +3117,10 @@ long sys_vhangup(isr_params_t *params)
  * every request but those three go to its own `ioctl` without it, as
  * Linux's `unlocked_ioctl`, but for FICLONE and FICLONERANGE and a Unix
  * socket's interface requests (`ioctl_unlocked`); the type answers the
- * rest of the list itself, if it is a terminal. Every other type's
+ * rest of the list itself, if it is a terminal. Those three need no big lock
+ * either, nor does a request that no file system answers on a file or a
+ * directory (`fs_ioctl_none`), such as the TCGETS by which a C library asks
+ * of each file it opens whether it is a terminal. Every other type's
  * requests run under the big lock.
  */
 long sys_ioctl(isr_params_t *params)
@@ -3284,11 +3288,17 @@ long ioctl_fd(int fd_num, uint32_t request, uintptr_t arg)
                      request == FIOCLEX ? FD_FLAG_CLOEXEC : 0);
         return 0;
     }
-    if (request != FIONBIO && file_ioctl_unlocked(entry)) {
+    if (request == FIONBIO) {
+        return fd_ioctl_nbio(entry, arg);
+    }
+    if (file_ioctl_unlocked(entry)) {
         return ioctl_unlocked(entry, request, arg);
     }
+    if (fs_ioctl_none(entry, request)) {
+        return -ENOTTY;
+    }
     bkl_enter();
-    rc = request == FIONBIO ? fd_ioctl_nbio(entry, arg) : ioctl_locked(entry, request, arg);
+    rc = ioctl_locked(entry, request, arg);
     bkl_exit();
     return rc;
 }
