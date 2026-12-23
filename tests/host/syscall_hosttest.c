@@ -306,25 +306,26 @@ int64_t proc_wait_set(uint64_t tick, int64_t ns, uint32_t steps, int fresh)
     return current_proc->wakeup_fired;
 }
 
-/** Set the real-time timer as the kernel does, but start none, which
- * process_timer_hosttest checks. */
-void proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval)
-{
-    uint64_t now = (uint64_t)rtc_monotonic_ns();
-    uint64_t top = 0x7FFFFFFFFFFFFFFFull;
-
-    p->alarm_end = ns == 0 ? 0 : ns > top - now ? top : now + ns;
-    p->alarm_interval = ns != 0 ? interval : 0;
-    p->alarm_due = 0;
-}
-
-/** Read the real-time timer, one microsecond from its time to its mark. */
-uint64_t proc_alarm_read_ns(const process_t *p, uint64_t *interval)
+/** Read the real-time timer, one microsecond from its time to its signal. */
+uint64_t proc_alarm_read_ns(process_t *p, uint64_t *interval)
 {
     uint64_t now = (uint64_t)rtc_monotonic_ns();
 
     *interval = p->alarm_interval;
-    return p->alarm_due || p->alarm_end == 0 ? 0 : p->alarm_end > now ? p->alarm_end - now : 1000;
+    return p->alarm_end == 0 ? 0 : p->alarm_end > now ? p->alarm_end - now : 1000;
+}
+
+/** Read the real-time timer and set it as the kernel does, but start none,
+ * which process_timer_hosttest checks. */
+uint64_t proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval, uint64_t *was)
+{
+    uint64_t now = (uint64_t)rtc_monotonic_ns();
+    uint64_t top = 0x7FFFFFFFFFFFFFFFull;
+    uint64_t left = proc_alarm_read_ns(p, was);
+
+    p->alarm_end = ns == 0 ? 0 : ns > top - now ? top : now + ns;
+    p->alarm_interval = ns != 0 ? interval : 0;
+    return left;
 }
 
 /**
@@ -1705,7 +1706,7 @@ static void timer_first_expiry(void)
     timer_at(1003);
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == 1,
-          "an expiry not yet collected reads as one microsecond");
+          "an expiry whose signal is not sent yet reads as one microsecond");
     CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_end == 0, "a value of zero disarms the timer");
 
     timer_at(1200);
@@ -1765,12 +1766,11 @@ static void timer_first_expiry(void)
  * `itimer_get_remtime` reads its stopped timer (kernel/time/itimer.c:29-45).
  *
  * A timer of 1 s, then every half second, set at tick 3000 is due at
- * 3000 + TICK_HZ. While its SIGALRM is marked (`alarm_due`) and its time still
- * stands, getitimer reads a value of 0 with the interval, and alarm returns 0.
- * Once the post has stopped it, its time 0 and its interval kept until the
- * SIGALRM is taken, getitimer reads the same.
+ * 3000 + TICK_HZ. Once its function has sent SIGALRM and stopped it, its time 0
+ * and its interval kept until the SIGALRM is taken, getitimer reads a value of
+ * 0 with the interval, and alarm returns 0.
  */
-static void timer_marked(void)
+static void timer_sent(void)
 {
     struct kernel_itimerval cur;
 
@@ -1778,22 +1778,13 @@ static void timer_marked(void)
     CHECK(set_timer(1, 0, 0, 500000) == 0 && proc.alarm_end == 3000ull * TICK_NS + 1000000000u,
           "set a timer of 1 s, then every 0.5 s, at tick 3000");
     timer_at(3000u + TICK_HZ + 1u);
-    proc.alarm_due = 1;
-    cur = read_timer();
-    CHECK(cur.value_sec == 0 && cur.value_usec == 0 && cur.interval_sec == 0 &&
-              cur.interval_usec == 500000,
-          "with its SIGALRM marked, getitimer reads no time left and the interval");
-    CHECK(call_alarm(0) == 0, "and alarm returns 0");
-    proc.alarm_due = 0;
-
-    CHECK(set_timer(1, 0, 0, 500000) == 0, "set the timer again");
     proc.alarm_end = 0;
     cur = read_timer();
     CHECK(cur.value_sec == 0 && cur.value_usec == 0 && cur.interval_sec == 0 &&
               cur.interval_usec == 500000,
-          "stopped at its SIGALRM's post, getitimer reads no time left and the interval");
-    CHECK(set_timer(0, 0, 0, 0) == 0 && proc.alarm_interval == 0,
-          "and a value of zero clears the interval");
+          "stopped as its SIGALRM is sent, getitimer reads no time left and the interval");
+    CHECK(call_alarm(0) == 0 && proc.alarm_interval == 0,
+          "and alarm returns 0 and clears the interval");
 }
 
 /**
@@ -2716,7 +2707,7 @@ int main(int argc, char **argv)
     sleep_between();
     sleep_expired_at_signal();
     timer_first_expiry();
-    timer_marked();
+    timer_sent();
     stream_sendmsg();
     raw_shutdown();
     audio_rows();

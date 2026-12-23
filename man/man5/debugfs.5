@@ -426,7 +426,6 @@ and a line follows for each part, in the order the tick runs them:
 .Ql vblank ,
 .Ql usb ,
 .Ql lock ,
-.Ql signals ,
 .Ql load ,
 .Ql netdev ,
 .Ql netconsole ,
@@ -460,7 +459,8 @@ is the count of the tick and the clock's pass, which the boot processor's
 tick makes, or another processor's when the boot processor's is late,
 and none while another processor is in it;
 .Ql account
-is the time charged to the process the tick interrupted, on every tick;
+is the time charged to the process the tick interrupted, on every tick,
+with the signals of its timers of processor time;
 .Ql block_lag ,
 .Ql block_request
 and
@@ -483,16 +483,9 @@ for it.
 .Ql lock
 is the tick's take of the big lock, its try and any wait, counted only on
 a tick that took the lock; a try that failed is counted in no row.
-A tick tries only while signals of the tick wait to be posted or, on the
-boot processor, a service that needs the lock has work, and that
-processor's waits at its fourth failed try in a row.
-The rows after it are the tick's part under the lock and the kernel's
-services, of which
-.Ql held
-tells the calls that ran under it:
-.Ql signals ,
-the posting of the signals SIGALRM, SIGVTALRM, SIGPROF and the POSIX
-timers', that the accounting and the timers left, under the lock;
+Only the boot processor's tick tries, while a service that needs the lock
+has work, and it waits at its fourth failed try in a row.
+The rows after it run under the lock:
 .Ql load ,
 the timers of the load average, of the samples of the pressure and of the
 watch over free memory, on whatever processor each runs, the first of them
@@ -521,7 +514,7 @@ counts the ticks and timers whose locked part ran inside a hold that the
 code they interrupted already had, with that part's time, which the other
 rows count too and which is the interrupted hold's, not the tick's.
 So the rows from
-.Ql signals
+.Ql load
 to
 .Ql klog
 whose calls are all

@@ -208,13 +208,17 @@ void signal_post_info(process_t *target, int signo, const struct k_siginfo *info
     }
 }
 
-/** A failure: a timerfd posts no signal. */
+/** A signal to the exit rows' thread, counted and set pending there; a failure
+ * for any other, since a timerfd posts none. */
 void signal_post_thread(process_t *t, int signo, const struct k_siginfo *info)
 {
-    (void)t;
-    (void)signo;
-    (void)info;
-    CHECK(0, "a timerfd posted a signal");
+    if (!t || t != model_thread) {
+        CHECK(0, "a timerfd posted a signal");
+        return;
+    }
+    posts++;
+    t->sig_pending |= KSIG_BIT(signo);
+    t->sig_info[signo] = *info;
 }
 
 /** Count a nesting of the model's interrupt mask; the count before. */
@@ -385,12 +389,10 @@ int64_t rtc_monotonic_ns(void)
     return (int64_t)rtc_ticks_now() * NS_PER_TICK + model_phase_ns - clock_lag_ns;
 }
 
-/** The timer's interrupt: the timers due run and the signals of the POSIX
- * timers among them are posted, as `timer_queue_pass` does. */
+/** The timer's interrupt: the timers due run. */
 static void interrupt(void)
 {
     (void)hrtimers_pass();
-    ptimer_post_due();
 }
 
 /** The timer interrupt of tick `n`: the count set to it and the clock at the
@@ -562,9 +564,6 @@ static void reset(void)
     cpu_armed = NULL;
     on_real = NULL;
     cancelable = NULL;
-    fire_head = NULL;
-    fire_tail = &fire_head;
-    fire_due = 0;
     kernel_ticks = 1000;
     clock_lag_ns = 0;
     real_step_ns = 0;
@@ -1079,15 +1078,13 @@ static void deferred_rows(void)
 }
 
 /**
- * The timer's interrupt, which runs without the big lock, posts no POSIX
- * timer's signal: an expiration at tick 1001 waits on the list of timers due,
- * until a holder of the big lock posts its signal, whose delivery at tick 1002
- * reports the one that came then as its overrun. An expiration still waiting
- * is posted by timer_settime before its new setting starts, and by
- * timer_delete before the timer goes; exec drops it, since exec discards the
- * timers' signals.
+ * The timer's interrupt posts a POSIX timer's signal itself: that of tick 1001,
+ * whose delivery at tick 1002 reports the expiration that came then as its
+ * overrun. A signal posted stays pending across timer_settime, whose new
+ * setting's expiration adds one to it, and across timer_delete, as Linux's
+ * does; exec discards it.
  */
-static void fire_later_rows(void)
+static void posted_rows(void)
 {
     struct setting every = {0, NS_PER_TICK, 0, NS_PER_TICK};
     struct setting once = {0, 0, 0, NS_PER_TICK};
@@ -1096,98 +1093,50 @@ static void fire_later_rows(void)
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &every) == 0, "a timer every tick arms");
     kernel_ticks = 1001;
-    (void)hrtimers_pass();
-    CHECK(posts == 0 && timer.fire_queued && timer.fire_fresh == 1 && ptimer_posts_due(),
-          "its expiration at tick 1001 waits for a holder of the big lock");
+    interrupt();
+    CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGALRM)) && group.info[SIGALRM].uid == 0,
+          "the interrupt at tick 1001 posts its signal");
     kernel_ticks = 1002;
-    (void)hrtimers_pass();
-    CHECK(posts == 0 && timer.fire_fresh == 1 && !timer.started, "at tick 1002 the timer stands");
-    ptimer_post_due();
-    CHECK(posts == 1 && !timer.fire_queued && !ptimer_posts_due() && group.info[SIGALRM].uid == 0,
-          "the holder posts one signal");
+    interrupt();
+    CHECK(posts == 1 && !timer.started, "at tick 1002 the timer stands");
     group.pending = 0;
     taken = group.info[SIGALRM];
     ptimer_rearm(&group, SIGALRM, &taken);
     CHECK(taken.uid == 1 && timer.overrun == 1, "whose delivery counts tick 1002's as its overrun");
 
     kernel_ticks = 1003;
-    (void)hrtimers_pass();
-    CHECK(posts == 1 && timer.fire_queued, "the expiration at tick 1003 waits");
-    CHECK(arm(&timer, 0, &once) == 0 && posts == 2 && !timer.fire_queued,
-          "timer_settime posts it before the new setting starts");
-    group.pending = 0;
+    interrupt();
+    CHECK(posts == 2, "the interrupt at tick 1003 posts the next");
+    CHECK(arm(&timer, 0, &once) == 0 && posts == 2 && (group.pending & KSIG_BIT(SIGALRM)),
+          "timer_settime leaves it pending");
     kernel_ticks = 1004;
-    (void)hrtimers_pass();
-    CHECK(posts == 2 && timer.fire_queued && !timer.armed, "the one-shot expiration waits");
+    interrupt();
+    CHECK(posts == 2 && group.info[SIGALRM].uid == 1 && !timer.armed,
+          "and the one-shot expiration of the new setting adds one to it");
     ptimer_free(&group.timers, 1);
-    CHECK(posts == 3 && !ptimer_posts_due() && group.timers == NULL,
-          "timer_delete posts it before the timer goes");
+    CHECK(posts == 2 && (group.pending & KSIG_BIT(SIGALRM)) && group.timers == NULL,
+          "timer_delete leaves it pending too");
 
     ptimer_start(SIGEV_SIGNAL);
     CHECK(arm(&timer, 0, &once) == 0, "a one-shot timer arms again");
     kernel_ticks = 1001;
-    (void)hrtimers_pass();
-    CHECK(timer.fire_queued, "its expiration waits");
+    interrupt();
+    CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGALRM)), "its signal is pending");
     leader.tg = &group;
     ptimer_exec(&leader);
     leader.tg = NULL;
-    CHECK(posts == 0 && !ptimer_posts_due() && group.timers == NULL,
-          "exec drops it with the timer");
+    CHECK(posts == 1 && !(group.pending & KSIG_BIT(SIGALRM)) && group.timers == NULL,
+          "exec discards it with the timer");
     model_phase_ns = NS_PER_TICK / 2;
 }
 
 /**
- * A SIGCONT drops a one-shot SIGTSTP expiration still waiting for the big
- * lock, as Linux 6.12.115 flushes the stops at SIGCONT generation
- * (kernel/signal.c:923-933). An unrelated deferred signal survives, and a
- * new expiration can join the queue after its tail was removed. Repeat
- * with a timer-generated SIGCONT, whose discard holds `timer_lock` already.
- */
-static void deferred_discard_rows(void)
-{
-    static struct ktimer second;
-    struct setting once = {0, 0, 0, NS_PER_TICK};
-    struct k_siginfo info = {0};
-    int nested;
-
-    for (nested = 0; nested <= 1; nested++) {
-        ptimer_start(SIGEV_SIGNAL);
-        timer.signo = SIGTSTP;
-        blank(&second);
-        ptimer_model(&second, 2, SIGEV_SIGNAL);
-        second.signo = nested ? SIGCONT : SIGUSR1;
-        timer.in_group = &second;
-        CHECK(arm(&second, 0, &once) == 0 && arm(&timer, 0, &once) == 0,
-              "the unrelated timer arms first, then the stop timer at the same tick");
-        kernel_ticks = 1001;
-        (void)hrtimers_pass();
-        CHECK(posts == 0 && second.fire_next == &timer && timer.fire_fresh == 1,
-              "both signals wait, the stop at the tail");
-        if (!nested) {
-            signal_post_info(&leader, SIGCONT, &info);
-            CHECK(timer.fire_fresh == 0 && !timer.fire_queued && fire_head == &second &&
-                      second.fire_next == NULL && fire_tail == &second.fire_next,
-                  "SIGCONT cancels the deferred stop and keeps the unrelated signal");
-        }
-        ptimer_post_due();
-        CHECK(posts == (nested ? 1 : 2) && !(group.pending & KSIG_BIT(SIGTSTP)) &&
-                  timer.fire_fresh == 0 && !ptimer_posts_due(),
-              "posting the queue cannot resurrect a stop that SIGCONT discarded");
-        CHECK(arm(&timer, 0, &once) == 0, "a new stop timer setting arms");
-        tick(1002);
-        CHECK(posts == (nested ? 2 : 3) && (group.pending & KSIG_BIT(SIGTSTP)),
-              "a new expiration still posts after the deferred tail was canceled");
-    }
-    group.timers = NULL;
-    model_phase_ns = NS_PER_TICK / 2;
-}
-
-/**
- * A thread's final discard cancels deferred clock and processor-time
- * expirations aimed at it, as Linux 6.12.115 flushes its pending sigqueues
- * under its signal lock (kernel/exit.c:203-207). At the first unlock it is
- * a zombie already; unrelated signals survive, and later expirations go
- * to the process. A thread without timers publishes its state too.
+ * The notifications of clock and processor-time timers aimed at a thread that
+ * ends go with it, as Linux 6.12.115 flushes its pending sigqueues under its
+ * signal lock (kernel/exit.c:203-207): one that waits for another sender's
+ * signal there is posted nowhere. At the first unlock the thread is a zombie
+ * already; another timer's signal survives, and later expirations go to the
+ * process. A thread without timers publishes its state too.
  */
 static void thread_exit_rows(void)
 {
@@ -1203,6 +1152,7 @@ static void thread_exit_rows(void)
         ending.pid = 42;
         ending.tg = &group;
         ending.state = PROC_RUNNING;
+        ending.sig_pending = KSIG_BIT(SIGALRM); /* a user's */
         model_thread = &ending;
         timer.tid = ending.pid;
         if (cpu) {
@@ -1215,31 +1165,26 @@ static void thread_exit_rows(void)
         CHECK(arm(&timer, 0, &every) == 0 && arm(&second, 0, &once) == 0,
               "a periodic timer aimed at the ending thread and an unrelated timer arm");
         kernel_ticks = 1001;
-        (void)hrtimers_pass();
+        interrupt();
         if (cpu) {
             ptimer_cpu_tick(&ending, 1);
         }
-        CHECK(timer.fire_fresh == 1 && timer.fire_queued && second.fire_queued && posts == 0,
-              "the ending thread's expiration and the unrelated one wait to be posted");
+        CHECK(timer.count == 1 && posts == 1 && (group.pending & KSIG_BIT(SIGUSR1)),
+              "the ending thread's notification waits there, and the unrelated one is posted");
         exit_unlock_seen = 0;
         exit_unlock_watch = 1;
         ptimer_thread_exit(&ending);
-        CHECK(ending.state == PROC_ZOMBIE && exit_unlock_seen == 1 && timer.fire_fresh == 0 &&
-                  !timer.fire_queued && timer.set_count == 0 && fire_head == &second &&
-                  second.fire_next == NULL,
-              "the final discard removes only the ending thread's deferred signal and publishes "
-              "death");
-        ptimer_post_due();
-        CHECK(posts == 1 && (group.pending & KSIG_BIT(SIGUSR1)) &&
-                  !(group.pending & KSIG_BIT(SIGALRM)),
-              "posting after exit delivers only the unrelated signal");
+        CHECK(ending.state == PROC_ZOMBIE && exit_unlock_seen == 1 && timer.count == 0 &&
+                  timer.set_count == 0,
+              "the final discard drops the ending thread's notification and publishes death");
+        CHECK(posts == 1 && group.pending == KSIG_BIT(SIGUSR1),
+              "and leaves the unrelated signal alone");
         kernel_ticks = 1002;
         if (cpu) {
             ptimer_cpu_tick(&leader, 1);
         } else {
-            (void)hrtimers_pass();
+            interrupt();
         }
-        ptimer_post_due();
         CHECK(posts == 2 && (group.pending & KSIG_BIT(SIGALRM)),
               "a later expiration follows the zombie publication and goes to the process");
         disarm(&timer);
@@ -1842,8 +1787,7 @@ static void equal_rearm_rows(void)
               "the rearmed periodic timer is started after the one-shot for their shared end");
         if (mode == 0) {
             kernel_ticks = 1002;
-            (void)hrtimers_pass();
-            ptimer_post_due();
+            interrupt();
         } else {
             tick(1002);
         }
@@ -2111,8 +2055,7 @@ int main(void)
     between_rows();
     between_pending_rows();
     deferred_rows();
-    fire_later_rows();
-    deferred_discard_rows();
+    posted_rows();
     leader.tg = &group;
     thread_exit_rows();
     leader.tg = NULL;

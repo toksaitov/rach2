@@ -345,26 +345,11 @@ static void timer_clock_pass(void)
     (void)bkl_tick_charge(BKL_TICK_GAP, t);
 }
 
-/** Whether signals wait for a holder of the big lock to post them: those of
- * the interval timers and the accounting, or of the POSIX timers. No lock. */
-static int timer_signals_due(void)
-{
-    return proc_tick_signals_due() || ptimer_posts_due();
-}
-
-/** Post the signals `timer_signals_due` finds. The caller holds the big lock,
- * with interrupts off. */
-static void timer_signals_post(void)
-{
-    proc_tick_signals_post();
-    ptimer_post_due();
-}
-
 /* Each processor's timer for an interrupt that somebody wants there and that
- * the timer itself has no other work for: the signals that wait for the big
- * lock, the watchdog of an idle processor and the timers of a virtual
- * machine's processor. `at` is the time it waits for, 0 for none. Only its
- * processor starts it, with interrupts off, so it is in no other tree. */
+ * the timer itself has no other work for: the watchdog of an idle processor and
+ * the timers of a virtual machine's processor. `at` is the time it waits for, 0
+ * for none. Only its processor starts it, with interrupts off, so it is in no
+ * other tree. */
 static struct timer_wake {
     struct hrtimer timer;
     int64_t at;
@@ -389,41 +374,14 @@ void timer_wake_at(int64_t ns)
     kirq_restore(flags);
 }
 
-/** Have this processor's timer come again in a millisecond for the signals
- * that wait, since the big lock was not free: its tick may stop before the
- * next one. Interrupts are off. */
-static void timer_signals_retry(void)
-{
-    timer_wake_at(rtc_monotonic_ns() + 1000000);
-}
-
-/** Post the signals that wait, if any, when the big lock is free, and
- * otherwise try again in a millisecond. Interrupts are off and no lock is
- * held. */
-static void timer_signals_try(void)
-{
-    if (!timer_signals_due()) {
-        return;
-    }
-    if (bkl_try_enter()) {
-        timer_signals_post();
-        bkl_exit();
-    } else {
-        timer_signals_retry();
-    }
-}
-
 /**
  * The clock's pass, which reads the reference counter three times, is made only
  * when a tick may have gone by (`rtc_pass_due`), since between two edges it
  * counts nothing. The timers' functions take only locks of their own, as those
- * of Linux's hrtimer_interrupt do (kernel/time/hrtimer.c:1849, 1860). They may
- * have left signals to post, SIGALRM or a POSIX timer's, which are posted under
- * the big lock, taken by a try, as the tick takes it (`timer_lock_take`): when
- * another processor holds it, they retry in a millisecond
- * (`timer_signals_try`), so that a holder elsewhere delays no wake and no tick
- * here. Or they have woken a thread that competes with the one this processor
- * runs, whose slice then has an end (`sched_slice_rearm`).
+ * of Linux's hrtimer_interrupt do (kernel/time/hrtimer.c:1849, 1860), and post
+ * the signals of alarms and POSIX timers themselves. They may have woken a
+ * thread that competes with the one this processor runs, whose slice then has
+ * an end (`sched_slice_rearm`).
  */
 void timer_queue_pass(void)
 {
@@ -431,7 +389,6 @@ void timer_queue_pass(void)
         timer_clock_try(0);
     }
     if (hrtimer_run() != 0) {
-        timer_signals_try();
         sched_slice_rearm();
     }
 }
@@ -504,35 +461,26 @@ static uint32_t timer_locked_rows(void)
 }
 
 /**
- * Take the big lock for the tick's locked part, or return 0 when nothing
- * waits for it, or to leave that part to a later tick. It is wanted for the
- * signals the passes left, and on the boot processor for the services
- * `timer_locked_rows` names, and it is only tried; but the boot processor
- * waits for it at the BOOT_TICK_SKIPS'th tick in a row that did not get it, so
- * that the work is at most that late. Interrupts are off.
+ * Take the big lock for the locked part of the boot processor's tick, or return
+ * 0 when nothing waits for it, or to leave that part to a later tick. It is
+ * wanted for the services `timer_locked_rows` names, and it is only tried; but
+ * the tick waits for it when it is the BOOT_TICK_SKIPS'th in a row that did not
+ * get it, so that the work is at most that late. Interrupts are off.
  */
-static int timer_lock_take(int boot)
+static int timer_lock_take(void)
 {
-    int signals = timer_signals_due();
-    int wanted = signals || (boot && timer_locked_rows() != 0);
-
-    if (wanted && bkl_try_enter()) {
-        if (boot) {
-            boot_ticks_skipped = 0;
+    if (timer_locked_rows() == 0) {
+        boot_ticks_skipped = 0;
+        return 0;
+    }
+    if (!bkl_try_enter()) {
+        if (++boot_ticks_skipped < BOOT_TICK_SKIPS) {
+            return 0;
         }
-        return 1;
-    }
-    if (boot && !wanted) {
-        boot_ticks_skipped = 0;
-    } else if (boot && ++boot_ticks_skipped >= BOOT_TICK_SKIPS) {
-        boot_ticks_skipped = 0;
         bkl_enter();
-        return 1;
     }
-    if (signals) {
-        timer_signals_retry();
-    }
-    return 0;
+    boot_ticks_skipped = 0;
+    return 1;
 }
 
 /**
@@ -830,29 +778,25 @@ void timer_idle_work(void)
  * processor's tick makes it only when the boot processor's is late
  * (`timer_pass_late`), and none makes it while another is in it. Every tick
  * then accounts itself as idle or busy (`sched_account_tick`) and reads the
- * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`),
- * and one that came in user mode is a quiescent state of its processor
+ * watched TSC's span where it is the processor's turn (`vclock_watch_cpu`), and
+ * one that came in user mode is a quiescent state of its processor
  * (`rcu_tick`). On the boot processor the periodic work that has locks of its
- * own follows (`timer_own_work`): the lag device, the block requests'
- * deadlines and the look for a lost interrupt of a USB controller. No tick
- * walks a list of timers: every sleeper, alarm and program's timer of a clock
- * is in a processor's tree (hrtimer.h). A signal the accounting finds due,
- * SIGVTALRM, SIGPROF or that of a POSIX timer of processor time, is left for a
- * holder of the big lock to post (`proc_tick_signal`, `ptimer_fire_later`,
- * timerfd.c), since signals are posted under it, as is SIGALRM by its timer.
- * The timers of SIGVTALRM and SIGPROF and the POSIX timers of processor time
- * are set again at the tick, and expirations before the post go into the one
- * signal, a POSIX timer's into its overrun.
+ * own follows (`timer_own_work`): the lag device, the block requests' deadlines
+ * and the look for a lost interrupt of a USB controller. No tick walks a list
+ * of timers: every sleeper, alarm and program's timer of a clock is in a
+ * processor's tree (hrtimer.h). A signal the accounting finds due, SIGVTALRM,
+ * SIGPROF or that of a POSIX timer of processor time, is posted there
+ * (`cpu_timer_tick`, `ptimer_cpu_tick`), and the timer set again, as Linux's
+ * run_posix_cpu_timers does (kernel/time/posix-cpu-timers.c).
  *
- * The second part takes the big lock, by a try, only when something waits for
- * it (`timer_lock_take`): the signals of the tick are posted, and on the boot
- * processor the services that need the lock and have no timer of their own
- * (bkltimer.h) run where they have work (`timer_locked_work`): the ATA drives
- * and the log records kept for a holder of the big lock. A tick that does not
- * get the lock leaves this part to a later one, and a thread's own return to
- * user mode posts its signals of the tick (`isr_leave`). On an idle machine no
- * tick and no idle entry takes the lock. Then each processor wakes the log's
- * readers when the log has grown (`kmsg_tick`).
+ * The second part is the boot processor's alone and takes the big lock, by a
+ * try, only when something waits for it (`timer_lock_take`): the services that
+ * need the lock and have no timer of their own (bkltimer.h) run where they have
+ * work (`timer_locked_work`): the ATA drives and the log records kept for a
+ * holder of the big lock. A tick that does not get the lock leaves this part to
+ * a later one. On an idle machine no tick and no idle entry takes the lock.
+ * Then each processor wakes the log's readers when the log has grown
+ * (`kmsg_tick`).
  *
  * The tick is accounted as idle or busy before a signal it posts can wake a
  * process: the accounting records what the processor was doing when this tick
@@ -903,13 +847,9 @@ static void timer_handler(isr_params_t *params)
         t = timer_own_work(t);
     }
 
-    if (timer_lock_take(boot)) {
+    if (boot && timer_lock_take()) {
         start = t = bkl_tick_charge(BKL_TICK_LOCK, t);
-        timer_signals_post();
-        t = bkl_tick_charge_held(BKL_TICK_SIGNALS, t);
-        if (boot) {
-            (void)timer_locked_work(t);
-        }
+        (void)timer_locked_work(t);
         if (nested) {
             (void)bkl_tick_charge_held(BKL_TICK_NESTED, start);
         }

@@ -2489,18 +2489,14 @@ static int exec_alone(void *arg)
 }
 
 /**
- * Give the current thread the place of its process's leader, whose record,
- * that of a thread that has ended, goes: the thread takes the leader's id,
- * which is the process id, and leads, with the stop or continue report the
- * leader's record keeps (`proc_exchange_pids`) and with its alarm, as Linux's
- * `de_thread` exchanges the two ids. Both moves are one hold of the big lock:
- * the clock's signals are posted under it (`proc_tick_signals_post`), so no
- * SIGALRM comes between the two and none comes twice, and a call that found
- * the old leader under it is done with that record. Linux holds its control
- * groups' lock against forks there for the same reason. The alarm moves first,
- * since an interrupt here can post those signals. A tracer of the old leader
- * alone is woken, since no wait of its reports that thread any more
- * (`ptrace_dropped`).
+ * Give the current thread the place of its process's leader, whose record, that
+ * of a thread that has ended, goes: the thread takes the leader's id, which is
+ * the process id, and leads, with the stop or continue report the leader's
+ * record keeps (`proc_exchange_pids`) and with its alarm, as Linux's
+ * `de_thread` exchanges the two ids. A SIGALRM that the old leader's timer
+ * sends meanwhile goes to whichever of the two leads then (`alarm_run`). A
+ * tracer of the old leader alone is woken, since no wait of its reports that
+ * thread any more (`ptrace_dropped`).
  */
 static void exec_take_leader(void)
 {
@@ -7489,7 +7485,7 @@ int signal_return_work(const isr_params_t *tf)
         return 0;
     }
     return p->restart_due || (p->ptrace & (PT_START | PT_INTERRUPT)) || p->sigmask_saved ||
-           p->sig_woken || p->tick_sigs || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle;
+           p->sig_woken || p->tg->stop || p->cgroup_freeze || p->cgroup_throttle;
 }
 
 /**

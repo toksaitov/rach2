@@ -126,22 +126,12 @@ static void post(int signo)
     }
 }
 
-/** Post the tick's signals, with interrupts off, as the kernel's does. */
-void proc_tick_signals_own(void)
-{
-    check(!irq_on, "the tick's signals are posted with interrupts off");
-    if (thread.tick_sigs) {
-        thread.tick_sigs = 0;
-        post(SIGALRM);
-    }
-}
-
 /** Whether the return has work for the delivery, as the kernel's
  * `signal_return_work` reads it, with a tracer's attachment among it. */
 int signal_return_work(const isr_params_t *tf)
 {
     (void)tf;
-    return thread.sig_woken || thread.ptrace != 0 || thread.tick_sigs;
+    return thread.sig_woken || thread.ptrace != 0;
 }
 
 /**
@@ -302,12 +292,6 @@ static void frame_rows(void)
     check(nframes == 1 && (thread.sig_pending & KSIG_BIT(SIGUSR1)) && !thread.sig_woken,
           "a signal the handler blocks stays pending for its sigreturn");
     check(deliveries == 1, "a blocked signal sends no work round");
-
-    setup(POST_NONE, 0);
-    thread.tick_sigs = 1;
-    proc_work_set(&thread, WORK_SIGNAL);
-    leave();
-    check(nframes == 1 && frames[0] == SIGALRM, "a tick's signal gets its frame");
 }
 
 /** A tracer's attachment, which stays after a delivery, sends no work

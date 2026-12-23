@@ -649,26 +649,15 @@ struct process {
      * SIGALRM and the next, 0 for a single one, as Linux's `real_timer` and
      * `it_real_incr`. A periodic timer stops once its SIGALRM is posted,
      * keeping its interval, and runs again when a SIGALRM is taken
-     * (`proc_alarm_taken`), at the first point of its grid after then,
-     * counted from `alarm_last`, the time it was last due at. The function
-     * of `alarm_timer` sets `alarm_due` as it leaves the SIGALRM for a holder
-     * of the big lock, and the post or a new setting (`proc_alarm_set_ns`)
-     * clears it; while it is set the timer reports no time left. A fork
-     * starts with all zero, since the child inherits no timer; an exec keeps
-     * them. Under a spinlock of process.c. */
+     * (`proc_alarm_taken`), at the first point of its grid after then, counted
+     * from `alarm_last`, the time it was last due at. The function of
+     * `alarm_timer` posts the SIGALRM. A fork starts with all zero, since the
+     * child inherits no timer; an exec keeps them. Under a spinlock of
+     * process.c. */
     struct hrtimer alarm_timer;
     uint64_t alarm_end;
     uint64_t alarm_interval;
     uint64_t alarm_last;
-    int alarm_due;
-    /* The signals of the tick, as bits `1u << signo` of SIGALRM, SIGVTALRM
-     * and SIGPROF, that a tick or a timer found due without the big lock and
-     * left for a holder of it to post (`proc_tick_signal`), and the link of
-     * the list of records with any (`tick_post_next`, `tick_post_linked`),
-     * under the list's spinlock in process.c. */
-    uint32_t tick_sigs;
-    int tick_post_linked;
-    struct process *tick_post_next;
     /* The user address set_tid_address and CLONE_CHILD_CLEARTID name, whose
      * word is cleared and woken when the thread ends and another thread
      * shares the address space; 0 for none. */
@@ -1164,8 +1153,7 @@ static __inline__ void task_unlock(const process_t *p, uint32_t flags)
  * (include/linux/entry-common.h:190-202, 326-328).
  *
  * WORK_SIGNAL: signal work, `sig_woken`, a call to restart, a mask to put
- * back, the tick's signals, a group stop or a stop a tracer asked for
- * (`signal_return_work`).
+ * back, a group stop or a stop a tracer asked for (`signal_return_work`).
  * WORK_RESCHED: `need_resched`. WORK_TRACE: a tracer's PT_SYSCALL or
  * PT_STEP, whose stops a call takes. WORK_SECCOMP: a seccomp filter, which
  * judges each call. WORK_RSEQ: `rseq_notify`. WORK_LOOP: datagrams the
@@ -1614,65 +1602,38 @@ void proc_timer_update(process_t *p);
 /**
  * Set `p`'s real-time timer: its SIGALRM due `ns` nanoseconds from now, 0 to
  * disarm it, and again every `interval` nanoseconds after, 0 for one signal.
- * A SIGALRM of the old setting that the timer marked and no holder of the big
- * lock has posted yet is posted here, since Linux sends SIGALRM at the timer's
- * expiry (`it_real_fn`, kernel/time/itimer.c:156-166) and its setitimer
- * only cancels the timer (kernel/time/itimer.c:216-238), so a signal sent
- * stays pending. The caller holds the big lock and no spinlock.
+ * Returns the time the old setting had left, and its interval in `*was`, as
+ * `proc_alarm_read_ns` gives them. A SIGALRM the old setting has sent stays
+ * pending, and it sends none after the call. `p` is the leader of the caller's
+ * process. The caller holds no spinlock; interrupts are left as they were.
  */
-void proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval);
+uint64_t proc_alarm_set_ns(process_t *p, uint64_t ns, uint64_t interval, uint64_t *was);
 
 /** The nanoseconds left before `p`'s real-time timer is due, and in
  * `*interval` those between its signals. A timer that is disarmed, or whose
- * SIGALRM is marked, posted or not, has no time left, as Linux's timer is
- * inactive from `it_real_fn` until the signal is taken
- * (kernel/time/itimer.c:156-166); one whose time has come but whose function
- * has not run reports one microsecond, as Linux's `itimer_get_remtime` does
- * (:29-45). Any context. */
-uint64_t proc_alarm_read_ns(const process_t *p, uint64_t *interval);
+ * SIGALRM has been sent and not taken yet, has no time left, as Linux's timer
+ * is inactive from the end of `it_real_fn` until the signal is taken; one whose
+ * time has come but whose function has not run to its end reports one
+ * microsecond, as Linux's `itimer_get_remtime` does (kernel/time/itimer.c:
+ * 29-45). Any context that does not hold the timer's spinlock. */
+uint64_t proc_alarm_read_ns(process_t *p, uint64_t *interval);
 
 /**
- * Give `to` the real-time timer of `from`, as it stands, at an exec that
- * makes `to` its process's leader in place of `from`, whose record goes. A
- * SIGALRM the timer marked for `from` and no holder posted is marked for `to`
- * at once, since the timer runs again there for its old time. The caller
- * holds the big lock and no spinlock.
+ * Give `to` the real-time timer of `from`, as it stands, at an exec that makes
+ * `to` its process's leader in place of `from`, whose record goes. The caller
+ * holds no spinlock.
  */
 void proc_alarm_take(process_t *to, process_t *from);
 
 /**
- * Run `p`'s real-time timer again as a SIGALRM of its process is taken,
- * when the timer is stopped and periodic, at the first point of its grid
- * after the time now, as Linux 6.12.115's `dequeue_signal` restarts the
- * timer that `it_real_fn` left stopped (kernel/signal.c:654-662,
+ * Run `p`'s real-time timer again as a SIGALRM of its process is taken, when
+ * the timer is stopped and periodic, at the first point of its grid after the
+ * time now, as Linux 6.12.115's `dequeue_signal` restarts the timer that
+ * `it_real_fn` left stopped (kernel/signal.c:654-662,
  * kernel/time/itimer.c:156-166). `p` is the leader, whose record holds the
- * timer. The caller holds the big lock and no spinlock.
+ * timer. The caller holds the signals' lock, in which it took the signal.
  */
 void proc_alarm_taken(process_t *p);
-
-/**
- * Leave the signal `signo` of the tick, SIGALRM, SIGVTALRM or SIGPROF, for
- * `p`, to be posted by the next holder of the big lock: a tick's locked
- * part (`proc_tick_signals_post`) or `p`'s own return to user mode
- * (`proc_tick_signals_own`), as Linux 6.12.115 hands a CPU timer's expiry to
- * the task's own return (kernel/time/posix-cpu-timers.c:1274). The tick and
- * the real-time timer's function call it without the big lock, with interrupts
- * off; `p` is alive because it is the processor's current thread, or because
- * `proc_free_parts` waits for the function.
- */
-void proc_tick_signal(process_t *p, int signo);
-
-/** Nonzero while some record has signals of the tick waiting to be posted;
- * read without a lock by a tick deciding whether to try the big lock. */
-int proc_tick_signals_due(void);
-
-/** Post the signals of the tick every record has waiting, each SIGALRM
- * followed by its timer's next setting. The caller holds the big lock. */
-void proc_tick_signals_post(void);
-
-/** Post the signals of the tick the current thread has waiting, at its
- * return to user mode. The caller holds the big lock. */
-void proc_tick_signals_own(void);
 
 /** Work since boot, modulo 2^32: the entries of the pid buckets examined for
  * index 0, and those of the uid buckets for 1. Hold the big kernel lock. */
