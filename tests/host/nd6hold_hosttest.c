@@ -5,7 +5,7 @@
  * host-deps: rach2/sys/network/ip6/frag6.c rach2/sys/network/ip6/addr6.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: rach2/sys/lib/ksha256.c
- * host-deps: tests/host/compat/kheap_host.c
+ * host-deps: tests/host/compat/kheap_host.c tests/host/compat/bkltimer_host.c
  * host-deps: tests/host/compat/ip_tx_none.c
  *
  * The neighbour cache holds the datagrams to a hop while it solicits the
@@ -24,6 +24,7 @@
  */
 #include "network/ip6/nd6.c"
 #include "network/ip6/frag6.h"
+#include "compat/bkltimer_host.h"
 
 extern int printf(const char *format, ...);
 extern int memcmp(const void *a, const void *b, unsigned long n);
@@ -600,6 +601,36 @@ static void mtu_falls_row(void)
 }
 
 /**
+ * Two datagrams whose last fragments never come, five seconds apart: each is
+ * given up 60 seconds after its first fragment, as RFC 8200, 4.5 says, by the
+ * timer the first of them starts, which runs no more after the second.
+ */
+static void reassembly_row(void)
+{
+    static uint8_t dg[IP6_HDR_SIZE + IP6_FRAG_HDR_SIZE + 64];
+    uint32_t was = net_mib6.ip6_reasm_timeout;
+
+    (void)bkl_timers_pass();
+    ip6_header(dg, dg + 8, dg + 24, IP6_NH_FRAGMENT, IP6_FRAG_HDR_SIZE + 64, 64);
+    dg[IP6_HDR_SIZE] = IP6_NH_UDP;
+    write16be(dg + IP6_HDR_SIZE + 2, IP6_FRAG_MORE);
+    write32be(dg + IP6_HDR_SIZE + 4, 1);
+    frag6_input(&card, dg, sizeof(dg), IP6_HDR_SIZE, 6);
+    kernel_ticks += 5 * TICK_HZ;
+    write32be(dg + IP6_HDR_SIZE + 4, 2);
+    frag6_input(&card, dg, sizeof(dg), IP6_HDR_SIZE, 6);
+    kernel_ticks += 55 * TICK_HZ - 1;
+    CHECK(bkl_timers_pass() == 0 && net_mib6.ip6_reasm_timeout == was, "no reassembly ends early");
+    kernel_ticks++;
+    CHECK(bkl_timers_pass() == 1 && net_mib6.ip6_reasm_timeout == was + 1,
+          "the first is given up after 60 seconds");
+    kernel_ticks += 5 * TICK_HZ;
+    CHECK(bkl_timers_pass() == 1 && net_mib6.ip6_reasm_timeout == was + 2, "then the second");
+    kernel_ticks += 120 * TICK_HZ;
+    CHECK(bkl_timers_pass() == 0, "and no timer is left");
+}
+
+/**
  * With 31 of the 32 entries permanent, hold a datagram forwarded and then
  * one of this machine's, a SYN, for the hop of the last entry, which never
  * answers. The error about the first needs a neighbour of its own, which
@@ -658,6 +689,7 @@ int main(void)
     failed_many_row();
     mtu_falls_row();
     failed_full_row();
+    reassembly_row();
     if (failures == 0) {
         printf("nd6hold_hosttest: PASS\n");
     }

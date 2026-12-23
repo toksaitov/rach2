@@ -51,6 +51,21 @@ void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
     bkl_timer_tick(t, tick_count() + (ticks != 0 ? ticks : 1u));
 }
 
+/** Give `t` the time `due`, of the tick count's low half, unless it has a
+ * sooner one. */
+void bkl_timer_by(struct bkl_timer *t, uint32_t due)
+{
+    int32_t left = (int32_t)(due - (uint32_t)tick_count());
+    int64_t had = bkl_timer_left(t);
+
+    if (left < 1) {
+        left = 1;
+    }
+    if (had < 0 || had > left) {
+        bkl_timer_in(t, (uint32_t)left);
+    }
+}
+
 /** Forget the time of `t`. */
 void bkl_timer_stop(struct bkl_timer *t)
 {
@@ -63,9 +78,13 @@ void bkl_timer_stop(struct bkl_timer *t)
 
 int64_t bkl_timer_left(const struct bkl_timer *t)
 {
+    uint64_t now = tick_count();
     int i = place(t);
 
-    return i < TIMERS && started[i].timer == t ? (int64_t)(started[i].at - tick_count()) : -1;
+    if (i == TIMERS || started[i].timer != t) {
+        return -1;
+    }
+    return started[i].at > now ? (int64_t)(started[i].at - now) : 0;
 }
 
 int bkl_timers_pass(void)

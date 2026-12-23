@@ -28,7 +28,13 @@ void bkl_timer_event(struct hrtimer *timer)
         bkl_enter();
     }
     t->tries = 0;
+    t->due = 0;
+    t->running = 1;
     t->run();
+    t->running = 0;
+    if (t->due != 0) {
+        bkl_timer_tick(t, t->due);
+    }
     bkl_exit();
     (void)bkl_tick_charge(t->row, start);
     if (nested) {
@@ -46,6 +52,23 @@ void bkl_timer_in(struct bkl_timer *t, uint32_t ticks)
 void bkl_timer_tick(struct bkl_timer *t, uint64_t tick)
 {
     hrtimer_start_range(&t->timer, timer_tick_at(tick), TICK_NS);
+}
+
+/** A time given while the work runs is kept, and the timer started once, when
+ * the work has named them all. */
+void bkl_timer_by(struct bkl_timer *t, uint32_t due)
+{
+    uint64_t now = tick_count();
+    int32_t left = (int32_t)(due - (uint32_t)now);
+    uint64_t tick = now + (left > 0 ? (uint32_t)left : 1u);
+
+    if (t->due != 0 && t->due <= tick) {
+        return;
+    }
+    t->due = tick;
+    if (!t->running) {
+        bkl_timer_tick(t, tick);
+    }
 }
 
 void bkl_timer_stop(struct bkl_timer *t)

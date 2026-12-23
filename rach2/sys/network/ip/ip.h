@@ -154,14 +154,6 @@ void ip_deliver(const uint8_t *data, uint16_t total_len, int to_broadcast);
  */
 void ip_frag_input(const uint8_t *data, uint16_t len, uint16_t hdr_len, int to_broadcast);
 
-/**
- * Give up the reassemblies whose time is out, each counted in ReasmTimeout
- * and ReasmFails; one whose first fragment came is answered with a time
- * exceeded of code 1 (`icmp_time_exceeded`), as Linux answers it. Called
- * once a tick, with interrupts off, from the timer interrupt.
- */
-void ip_frag_tick(void);
-
 /* The hop limit a datagram leaves with unless the sender asked for another.
  * A socket may set its own with IP_TTL, which is what traceroute is. */
 #define IP_TTL_DEFAULT 64
@@ -203,7 +195,7 @@ int ip_tx_from(uint32_t src, uint32_t dst_ip, uint8_t proto, const uint8_t *payl
  * hop's station address from ARP; on a miss the datagram waits for the
  * reply in one of IP_HOLD_SLOTS slots while up to three ARP requests go out
  * a second apart, and when none is answered it is dropped and its source
- * hears host unreachable (`ip_hold_tick`). A datagram past
+ * hears host unreachable (`ip_hold_step`). A datagram past
  * the path MTU (`ip_path_mtu`), or the interface's under
  * IP_PMTUDISC_INTERFACE and OMIT, leaves in fragments, each a multiple of 8
  * bytes of the payload but the last, all with one identification and none
@@ -269,20 +261,6 @@ void ip_pmtu_lower(uint32_t dst, uint32_t mtu);
  * Called with interrupts off, when ARP stores a mapping.
  */
 void ip_hold_resolved(struct netdev *nd, uint32_t hop, const uint8_t *mac);
-
-/**
- * Step the searches for the next hops of held datagrams whose time has
- * come, as Linux's neigh_timer_handler does: ask again, up to three requests
- * a second apart, and a second after the last drop the datagrams that wait
- * for the hop, each answered with an ICMP host unreachable to its source
- * (`icmp_unreachable`). One this machine sent is so answered from its own
- * address to itself, round the loopback backlog, and the error reaches the
- * sending socket as one from a router does: a connect fails with
- * EHOSTUNREACH some three seconds after it began. A later datagram to the
- * hop starts a new search. Called once a tick, with interrupts off, from
- * the timer interrupt.
- */
-void ip_hold_tick(void);
 
 /** Drop the held datagrams that leave by `nd`, or all of them for NULL,
  * when an address changes and their source with it. Called with interrupts

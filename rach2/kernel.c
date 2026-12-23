@@ -529,19 +529,13 @@ static void timer_load_event(struct hrtimer *timer)
 
 static struct hrtimer load_timer = HRTIMER_INIT(timer_load_event);
 
-/** The ends of the fragment queues' and of the held datagrams' waits. */
-static void timer_ip_work(void)
-{
-    ip_frag_tick();
-    ip_hold_tick();
-}
-
 /* The services the boot processor runs under the big lock, from the row
  * BKL_TICK_NETDEV of `bkl/tick` to BKL_TICK_KLOG, in the rows' order. A row
  * whose services have timers of their own (sys/bkltimer.h) has none here. */
 static void (*const timer_locked_parts[])(void) = {
-    netdev_poll,   netconsole_tick, ath9k_poll, tcp_tick,      timer_ip_work,    ip6_tick,  NULL,
-    ip_loop_drain, usb_poll,        input_tick, platform_tick, tty_console_poll, klog_flush};
+    netdev_poll, netconsole_tick, ath9k_poll, tcp_tick,   NULL,          ip6_tick,
+    NULL,        ip_loop_drain,   usb_poll,   input_tick, platform_tick, tty_console_poll,
+    klog_flush};
 
 /* The bit of row `row` in a set of rows. */
 #define TICK_ROW_BIT(row) ((uint32_t)1 << (row))
@@ -696,9 +690,6 @@ static const struct {
                        {ath9k_idle_ticks, BKL_TICK_ATH9K},
                        {netconsole_idle_ticks, BKL_TICK_NETCONSOLE},
                        {tcp_idle_ticks, BKL_TICK_TCP},
-                       {ip_frag_idle_ticks, BKL_TICK_IP_FRAG},
-                       {ip_hold_idle_ticks, BKL_TICK_IP_FRAG},
-                       {frag6_idle_ticks, BKL_TICK_IP6},
                        {nd6_idle_ticks, BKL_TICK_IP6},
                        {usb_idle_ticks, BKL_TICK_USB},
                        {input_idle_ticks, BKL_TICK_INPUT},
