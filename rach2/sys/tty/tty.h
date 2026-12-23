@@ -230,7 +230,8 @@ void tty_console_thread_start(void);
  * processor does not have it; called with no spinlock held. */
 void tty_signal_group(int pgid, uint64_t serial, int signo);
 
-/** `tty_signal_group` for a caller that holds the list lock too. */
+/** `tty_signal_group` for a caller that holds the big lock and the list lock,
+ * under which a post would wait for the big lock. */
 void tty_signal_group_locked(int pgid, uint64_t serial, int signo);
 
 /**

@@ -131,13 +131,9 @@ void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
 {
     process_t *p;
     struct k_siginfo info;
-    int big = !bkl_held();
 
     if (pgid == 0) {
         return;
-    }
-    if (big) {
-        bkl_enter();
     }
     k_memset(&info, 0, sizeof(info));
     info.code = SI_KERNEL;
@@ -149,19 +145,27 @@ void tty_signal_group_locked(int pgid, uint64_t serial, int signo)
             signal_post_multi(target, signo, &info);
         }
     }
-    if (big) {
-        bkl_exit();
-    }
 }
 
 /** The list lock is held throughout, as Linux's kill_pgrp holds
- * `tasklist_lock`. */
+ * `tasklist_lock`, and the big lock is taken before it. */
 void tty_signal_group(int pgid, uint64_t serial, int signo)
 {
-    uint32_t flags = tasklist_read_lock();
+    int big = !bkl_held();
+    uint32_t flags;
 
+    if (pgid == 0) {
+        return;
+    }
+    if (big) {
+        bkl_enter();
+    }
+    flags = tasklist_read_lock();
     tty_signal_group_locked(pgid, serial, signo);
     tasklist_read_unlock(flags);
+    if (big) {
+        bkl_exit();
+    }
 }
 
 /**
@@ -1564,19 +1568,17 @@ static int console_serial_closed(void)
  * VSTOP and VSTART behind it (console_lookahead). The readers are woken
  * once, at the end. A signal is posted before the bytes behind it are taken,
  * the lock let go for it. Nothing is drained while the keyboard's mode
- * closes the console to COM1 (`console_serial_closed`). From an interrupt as
- * well.
+ * closes the console to COM1 (`console_serial_closed`). Returns whether the
+ * budget ended it. From an interrupt as well.
  */
 static int console_drain(struct tty *t, int budget)
 {
     uint32_t flags = tty_lock(t);
     unsigned int held = n_tty_held(&t->ldisc);
+    int open = !console_serial_closed();
     int n, fed = 0;
 
-    if (console_serial_closed()) {
-        budget = 0;
-    }
-    for (n = 0; budget < 0 || n < budget; n++) {
+    for (n = 0; open && (budget < 0 || n < budget); n++) {
         int ch, looked;
 
         if (t->sig_due != 0) {
@@ -1603,6 +1605,7 @@ static int console_drain(struct tty *t, int budget)
         tty_input_wake(t, held);
     }
     tty_unlock(t, flags);
+    return open && n == budget;
 }
 
 /**
@@ -1618,7 +1621,7 @@ static int console_drain(struct tty *t, int budget)
 static void console_pump(struct tty *t)
 {
     reader_drains++;
-    console_drain(t, -1);
+    (void)console_drain(t, -1);
 }
 
 /**
@@ -1634,7 +1637,7 @@ static void console_pump(struct tty *t)
 static int console_pump_irq(struct tty *t)
 {
     tick_drains++;
-    console_drain(t, TTY_PUMP_BUDGET);
+    return console_drain(t, TTY_PUMP_BUDGET);
 }
 
 /* The console's echo thread waits here for echo held (`console_echo_kick`)
