@@ -760,8 +760,17 @@ static int cached_cross(struct vfs_ref *cur, int held);
 /* The waiters for a mount's operations and the clock: no row unmounts. */
 #define TICK_HZ 250u
 static volatile uint64_t kernel_ticks;
-static uint32_t drain_waiters;
+static uint32_t drain_waiters[64];
 static wait_queue_t drain_wq;
+unsigned int host_cpu;           /* the processor the rows run on, for `arch_cpu_id` */
+static unsigned int drain_wakes; /* the wakes of `drain_wq` */
+
+/** Count a wake of the queue the extracted `vfs_leave` wakes. */
+static void drain_wake(wait_queue_t *wq)
+{
+    drain_wakes += wq == &drain_wq;
+}
+#define wq_wake_all drain_wake
 
 /* The kernel keeps slot 0's record apart from the table, which may move. */
 #define root_record (mounts[0])
@@ -1518,7 +1527,7 @@ static void publication_open(int flags, int before)
     fd_free(reader.fds, opened_fd);
     fd_table_free(reader.fds);
     teardown();
-    check(mount.refs == 0 && mount.inprogress == 0 && mount.ns.depth == 0,
+    check(mount.refs == 0 && vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
           "open releases every mount reference and lock");
 }
 
@@ -1556,7 +1565,7 @@ static void locked_walks(void)
     mount.state = VFS_ACTIVE;
     mount.ns.holder = -1;
     fd = do_open("created", 2 | O_CREAT | O_EXCL, 0644, NULL);
-    check(fd >= 0 && mount.ns.depth == 0 && mount.inprogress == 0,
+    check(fd >= 0 && mount.ns.depth == 0 && vfs_mount_visits(&mount) == 0,
           "creating open registers and releases lock");
     if (fd >= 0) {
         fd_free(writer.fds, fd);
@@ -1596,13 +1605,14 @@ static void locked_walks(void)
     vfs_ns_unlock(ref.mnt);
     vfs_ref_release(&ref);
     check(vfs_resolve(NULL, "covered/absent", VFS_WALK_LOCK, &ref, NULL, 0) == -ENOENT &&
-              mount.ns.depth == 0 && child.ns.depth == 0 && child.inprogress == 0,
+              mount.ns.depth == 0 && child.ns.depth == 0 && vfs_mount_visits(&child) == 0,
           "failed walk releases the child mount lock and reference");
     mount_slots = 1;
     mount.children = NULL;
     k_memset(mount_hash, 0, sizeof(mount_hash));
     teardown();
-    check(mount.inprogress == 0 && mount.ns.depth == 0, "failed opens release all references");
+    check(vfs_mount_visits(&mount) == 0 && mount.ns.depth == 0,
+          "failed opens release all references");
 }
 
 /** Lay out the model: its root with a directory and its file, links to
@@ -1734,7 +1744,7 @@ static int cache_quiet(void)
         held += cn[i].refs;
     }
     for (i = 0; i < C_MOUNTS; i++) {
-        held += (int)cache_table[i]->inprogress;
+        held += (int)vfs_mount_visits(cache_table[i]);
     }
     return held == 0;
 }
@@ -1911,9 +1921,64 @@ static void departed_proc_walks(void)
             vfs_ref_release(&found);
     }
     vfs_ref_release(&start);
-    check(!ns.refs && !pid.refs && root.refs == 1 && !proc.inprogress,
+    check(!ns.refs && !pid.refs && root.refs == 1 && !vfs_mount_visits(&proc),
           "every walk releases its inode, parents and mount");
     mounts[0] = saved;
+}
+
+/**
+ * The operations in flight on a mount, counted by the processor each enters
+ * and leaves on: one that leaves on another processor than it entered, one on
+ * a processor the mount has no line for, and one the mount refuses. A leave
+ * wakes only who waits for its own mount or for any.
+ */
+static void visits(void)
+{
+    static struct vfs_visits lines[2];
+    static struct vfs_mount m, other;
+
+    m.id = 7;
+    other.id = 8;
+    m.state = other.state = VFS_ACTIVE;
+    m.visits = lines;
+    m.visit_lines = 2;
+    host_cpu = 0;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 1, "an operation enters on processor 0");
+    host_cpu = 1;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 2, "and one on processor 1");
+    host_cpu = 2;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 3 && m.visits_shared.entered == 1,
+          "and one on processor 2, which has no line");
+    host_cpu = 1;
+    vfs_leave(&m);
+    vfs_leave(&m);
+    check(vfs_mount_visits(&m) == 1 && lines[1].left == 2, "two leave on processor 1");
+    host_cpu = 0;
+    vfs_leave(&m);
+    check(vfs_mount_visits(&m) == 0 && lines[0].entered == 1 && lines[0].left == 1,
+          "and the last on processor 0");
+    lines[0].left = lines[0].entered = 0xFFFFFFFFu;
+    check(vfs_enter(&m) == 0 && vfs_mount_visits(&m) == 1, "a count that wraps stays right");
+    vfs_leave(&m);
+    m.state = VFS_UNMOUNTING;
+    check(vfs_enter(&m) == -EBUSY && vfs_mount_visits(&m) == 0,
+          "a mount on its way out refuses, and counts nothing");
+
+    drain_wakes = 0;
+    m.state = VFS_ACTIVE;
+    drain_waiters[drain_slot(&m)] = 1;
+    check(vfs_enter(&other) == 0, "an operation enters another mount");
+    vfs_leave(&other);
+    check(drain_wakes == 0, "its end wakes no unmount of the first");
+    check(vfs_enter(&m) == 0, "one enters the first");
+    vfs_leave(&m);
+    check(drain_wakes == 1, "whose end wakes it");
+    drain_waiters[drain_slot(&m)] = 0;
+    drain_waiters[0] = 1;
+    check(vfs_enter(&other) == 0, "one enters the other again");
+    vfs_leave(&other);
+    check(drain_wakes == 2, "and wakes who waits for any mount");
+    drain_waiters[0] = 0;
 }
 
 /** Run the opens at relocation publication, then the locked walks once
@@ -1922,6 +1987,7 @@ int main(void)
 {
     loops = loop_table;
     departed_proc_walks();
+    visits();
     publication_open(0, 0);
     publication_open(O_CREAT, 0);
     publication_open(0, 1);
