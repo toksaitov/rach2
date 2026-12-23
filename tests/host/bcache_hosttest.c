@@ -2470,6 +2470,118 @@ static void order_flush_image_rows(void)
           "go in that order, the image without the flush and the disk flushed after it");
 }
 
+/* What `newest_seen` finds inside a write: the dirty buffers and images. */
+static uint32_t newest_dirty;
+
+/** Count the dirty buffers and images while a write is inside the device. */
+static void newest_seen(void)
+{
+    newest_dirty = bcache_dirty_count();
+}
+
+/**
+ * Leave on `wide` the entry block 29 with three images, the oldest waiting for
+ * nothing and each later state, the keyed buffer's last, for the next of the
+ * table blocks 34 to 36; the entry blocks 44 to 46 wait for the first three
+ * states. Every block is dirty. 1 when every step succeeds.
+ */
+static int newest_chain(void)
+{
+    struct bbuf *b = bcache_get_blank(&wide, 29);
+    uint64_t i;
+    int ok = 1;
+
+    b->data[1] = 0x50;
+    bcache_dirty_entry(b);
+    bcache_release(b);
+    for (i = 0; ok && i < 3; i++) {
+        ok = bcache_order_after(&wide, 29) == 0 && change_entry(&wide, 44 + i, 0x60) == 0;
+        bcache_order_end();
+        dirty_for(&wide, 34 + i, 0, 0);
+        ok = ok && bcache_order_after(&wide, 34 + i) == 0 &&
+             change_entry(&wide, 29, (unsigned char)(0x51 + i)) == 0;
+        bcache_order_end();
+    }
+    return ok;
+}
+
+/**
+ * Check on `wide`, a write-through disk, that a `first` whose image's write
+ * carries its bytes too is on the medium at the end of its own write, as when
+ * it is written for itself: with the flush.
+ */
+static void newest_first_row(void)
+{
+    struct bbuf *b;
+    int ok;
+
+    dirty_for(&wide, 38, 0, BCACHE_ORDER_FIRST);
+    ok = bcache_order_after(&wide, 38) == 0 && change_entry(&wide, 47, 0x60) == 0;
+    bcache_order_end();
+    dirty_for(&wide, 39, 0, 0);
+    ok = ok && bcache_order_after(&wide, 39) == 0;
+    b = bcache_get(&wide, 38);
+    ok = ok && b && bcache_change(b) == 0;
+    if (b) {
+        b->data[0] = 0xC1;
+        bcache_dirty_ordered(b, BCACHE_ORDER_FIRST);
+        bcache_release(b);
+    }
+    bcache_order_end();
+    ok = ok && bcache_sync_block(&wide, 39) == 0 && bcache_flush(&wide) == 0;
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(ok && bcache_sync_block(&wide, 38) == 0 && writes_made == 1 &&
+              image_wide[38 * 4096] == 0xC1 && writes_flags[0] == BLOCK_REQ_NOFLUSH &&
+              blockmax_flushes == 1 && dirty_now(&wide, 47),
+          "a `first` carried by its image's write has the disk flushed after it");
+    bcache_sync(&wide);
+}
+
+/**
+ * Check on `wide`, a write-through disk, that of a block's images one write
+ * carries the newest whose waits are on the medium: none past a wait whose
+ * block still owes a flush, all with the keyed buffer once every wait is met,
+ * and that what the write settles is dirty until it ends.
+ */
+static void newest_rows(void)
+{
+    uint32_t dirty;
+
+    check(newest_chain() && bcache_dirty_count() == 10,
+          "an entry block with three images, three table blocks and three entry blocks after it");
+    check(bcache_sync_block(&wide, 34) == 0 && bcache_sync_block(&wide, 35) == 0,
+          "two of the table blocks written without the flush");
+    writes_made = 0;
+    blockmax_flushes = 0;
+    check(bcache_sync_block(&wide, 44) == 0 && writes_made == 2 && writes_lba[0] == 29 * 8 &&
+              image_wide[29 * 4096 + 1] == 0x50 && writes_lba[1] == 44 * 8 &&
+              writes_flushes[0] == 0 && writes_flushes[1] == 1,
+          "the oldest image goes alone while the next owes a flush");
+    writes_made = 0;
+    dirty = bcache_dirty_count();
+    write_hook = newest_seen;
+    check(bcache_sync_block(&wide, 45) == 0 && writes_made == 2 && writes_lba[0] == 29 * 8 &&
+              image_wide[29 * 4096 + 1] == 0x52 && writes_lba[1] == 45 * 8,
+          "after the flush one write carries the next two images, and not the block that waits");
+    check(newest_dirty == dirty && bcache_dirty_count() == dirty - 3 && dirty_now(&wide, 29) &&
+              dirty_now(&wide, 36) && dirty_now(&wide, 46),
+          "both dirty until it ends, and the rest left");
+    bcache_sync(&wide);
+    check(image_wide[29 * 4096 + 1] == 0x53, "a sync writes the newest state");
+
+    check(newest_chain() && bcache_sync_block(&wide, 34) == 0 &&
+              bcache_sync_block(&wide, 35) == 0 && bcache_sync_block(&wide, 36) == 0 &&
+              bcache_flush(&wide) == 0,
+          "the same block with every table block on the medium");
+    writes_made = 0;
+    check(bcache_sync_block(&wide, 29) == 0 && writes_made == 1 && writes_lba[0] == 29 * 8 &&
+              image_wide[29 * 4096 + 1] == 0x53 && !dirty_now(&wide, 29),
+          "goes in one write with its newest bytes");
+    bcache_sync(&wide);
+    newest_first_row();
+}
+
 /** A stick's flush, which the cache reaches through `block_flush`: the
  * stub there counts it, so this is never called. */
 static int stick_flush(block_device_t *d, struct block_request *r)
@@ -2550,6 +2662,7 @@ static void order_flush_rows(void)
     order_flush_entry_rows();
     order_flush_run_rows();
     order_flush_image_rows();
+    newest_rows();
     wide.flags &= ~BLOCK_WRITE_THROUGH;
     order_flush_stick_rows();
     bcache_sync(&wide);
