@@ -3926,16 +3926,92 @@ static void cached_walk_end(struct cached_walk *w)
 static int walk_component(const char **path, char *comp)
 {
     const char *p = *path;
-    uint32_t len = 0;
+    uint32_t len = (uint32_t)k_part_len(p);
 
-    while (p[len] && p[len] != '/')
-        len++;
     if (len > VFS_NAME_MAX)
         return -ENAMETOOLONG;
     k_memcpy(comp, p, len);
     comp[len] = '\0';
     *path = p + len;
     return (int)len;
+}
+
+/** Whether every caller may search the directory `node` of `base`, a mount's
+ * base, with the attributes `st`: each class of its mode has the bit and it
+ * has no access list that takes it from one, as Linux's
+ * `acl_permission_check` asks first. */
+static int search_by_all(struct vfs_mount *base, void *node, const struct vfs_stat *st)
+{
+    int (*check)(struct vfs_mount *, void *, int, int) = base->type->ops->check_acl;
+
+    return (st->mode & (VFS_S_IFMT | 0111u)) == (VFS_S_IFDIR | 0111u) &&
+           (!base->sb_posixacl || !check || check(base, node, 1 | VFS_MAY_NOT_BLOCK, 0) == -EAGAIN);
+}
+
+/** Whether a mount may stand on the node `node` of `mnt`, in an RCU read
+ * section. */
+static int node_covered(const struct vfs_mount *mnt, const void *node)
+{
+    const struct vfs_mount *m = rcu_dereference(struct vfs_mount, *mount_chain(mnt, node));
+
+    while (m && (m->parent != mnt || m->covered != node)) {
+        m = rcu_dereference(struct vfs_mount, m->hash_next);
+    }
+    return m != NULL;
+}
+
+/**
+ * The plain steps of the cached walk `w` in CACHED_READS, which are nearly all
+ * of a path's: from `p`, down through each directory whose name is in the
+ * name cache and which more of the path comes after, on one mount. Returns
+ * where the path goes on, for `resolve_cached` to take the next step, which is
+ * the last name's or one with something to it: a link, `.` or `..`, a mount, a
+ * name the cache lacks, a search permission that must be judged. Each step
+ * reads and notes what `resolve_cached`'s does, `keep` as there. The name is
+ * looked up where it stands in the path.
+ */
+static const char *cached_run(struct cached_walk *w, const char *p, int use_real, int keep)
+{
+    struct vfs_mount *mnt = w->cur.mnt, *base = mount_base(mnt);
+    const struct vfs_ops *ops = mnt->type->ops;
+    struct vfs_stat st;
+    void *found;
+
+    if (!ops->walk_attrs || ops->lookup_rcu || walk_by_table(mnt) || base->permission ||
+        !current_proc || vfs_mount_gone(mnt) ||
+        (w->cur.node == mnt->root && *(volatile const uint32_t *)&mnt->nameless)) {
+        return p;
+    }
+    ops->walk_attrs(w->cur.node, &st);
+    for (;;) {
+        const char *rest;
+        size_t len;
+
+        while (*p == '/') {
+            p++;
+        }
+        len = k_part_len(p);
+        for (rest = p + len; *rest == '/'; rest++) {
+        }
+        if (!*rest || len > VFS_NAME_MAX || w->dots.n == CACHED_DOTS ||
+            (p[0] == '.' && (len == 1 || (len == 2 && p[1] == '.'))) ||
+            (!search_by_all(base, w->cur.node, &st) &&
+             may_search_as(mnt, w->cur.node, 1 | VFS_MAY_NOT_BLOCK, use_real, NULL) != 0) ||
+            dcache_step_rcu(base, w->cur.node, p, (uint32_t)len, &found, w->seen) != 0) {
+            return p;
+        }
+        ops->walk_attrs(found, &st);
+        if (!VFS_IS_DIR(st.mode) || node_covered(mnt, found)) {
+            w->seen->n--;
+            return p;
+        }
+        w->hits++;
+        if (keep) {
+            w->dots.up[w->dots.n++] = w->cur;
+        }
+        w->cur.node = found;
+        p = rest;
+    }
 }
 
 /**
@@ -4009,6 +4085,9 @@ static int resolve_cached(const struct vfs_ref *start, struct walk_seen *seen, c
         const char *rest;
         void *found;
 
+        if (w.mode == CACHED_READS) {
+            p = cached_run(&w, p, use_real, keep);
+        }
         while (*p == '/') {
             p++;
         }

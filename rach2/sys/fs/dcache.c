@@ -813,6 +813,23 @@ int dcache_seen_still(const struct walk_seen *s)
     return 1;
 }
 
+int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len, void **node,
+                    struct walk_seen *s)
+{
+    struct lookup_key key;
+    uint32_t n = s->n;
+    int rc;
+
+    key.name = name;
+    key.len = len;
+    key.hash = k_bytes_hash((uintptr_t)dir, name, len);
+    rc = seen_add(s, key.hash) ? peek(mnt, dir, &key, node) : -EBUSY;
+    if (rc != 0) {
+        s->n = n;
+    }
+    return rc;
+}
+
 int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name, void **node,
                       struct walk_seen *s)
 {

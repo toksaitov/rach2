@@ -605,6 +605,15 @@ static int dcache_lookup_rcu(struct vfs_mount *mnt, void *dir, const char *name,
     return dcache_lookup_cached(mnt, dir, name, node);
 }
 
+/** The model's names and KRFFS's are for the general step of the walk. */
+static int dcache_step_rcu(struct vfs_mount *mnt, void *dir, const char *name, uint32_t len,
+                           void **node, struct walk_seen *s)
+{
+    (void)len;
+    (void)s;
+    return dcache_lookup_cached(mnt, dir, name, node);
+}
+
 /** Every name may be noted, and none is. */
 static int dcache_seen(struct walk_seen *s, const void *dir, const char *name)
 {
