@@ -5906,8 +5906,9 @@ static int sig_dequeue(uint64_t wanted, struct k_siginfo *info);
  * (`ptrace_return_stops`). A traced thread counts an ignored signal too, as
  * Linux's sig_ignored does, since its tracer sees each signal at a
  * signal-delivery stop, where a wait it cut short is restarted. Blocking
- * syscall loops call this on the thread's stack, with the big lock or without
- * it. A freeze of the thread's cgroup ends the wait too, as Linux's freezer
+ * syscall loops call this on the thread's stack with the big lock held, under
+ * which alone `sig_dequeue` may take `timer_lock` (`sig_lock`). A
+ * freeze of the thread's cgroup ends the wait too, as Linux's freezer
  * marks TIF_SIGPENDING, and the call restarts after the thaw. A
  * group stop not yet taken also ends the wait, as Linux 6.12.115's pending
  * job control does (kernel/signal.c:157-164). Before a wait goes back to

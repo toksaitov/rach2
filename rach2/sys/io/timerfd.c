@@ -1844,7 +1844,10 @@ static void timer_unlock(uint32_t irq)
  * processor time has its expirations counted at every tick charged, so only
  * its overrun is taken. Then the notifications that waited for the signal are
  * posted (`post_waiting`), and a deleted timer whose notification no longer
- * waits is freed. Called with the big lock and without `timer_lock`.
+ * waits is freed. Called without `timer_lock`, and with the big lock: the
+ * caller holds the signals' lock, under which `timer_lock` is taken here, and
+ * a timer's post takes that lock under `timer_lock` (`ptimer_fire`), so only
+ * the big lock keeps the two apart.
  */
 void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
 {
@@ -1852,6 +1855,7 @@ void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
     struct ktimer *t;
     int64_t clock = 0;
 
+    bkl_assert_held();
     if (!tg->timers && !tg->timers_gone) {
         return;
     }
@@ -1899,7 +1903,8 @@ void ptimer_rearm(struct tgroup *tg, int signo, struct k_siginfo *info)
  * (`ptimer_restart`). With interrupts off; `timer_lock` is taken here unless
  * this processor holds it to post a signal (`fire_cpu`), whose job control
  * discards the others, when the records are freed as the poster lets the lock
- * go (`gone_defer`, `timer_unlock`).
+ * go (`gone_defer`, `timer_unlock`). Called with the big lock, as
+ * `ptimer_rearm` is.
  */
 void ptimer_discard(struct tgroup *tg, uint64_t bits)
 {
@@ -1907,6 +1912,7 @@ void ptimer_discard(struct tgroup *tg, uint64_t bits)
     struct ktimer *t;
     uint32_t irq = 0;
 
+    bkl_assert_held();
     if (!tg->timers && !tg->timers_gone) {
         return;
     }
