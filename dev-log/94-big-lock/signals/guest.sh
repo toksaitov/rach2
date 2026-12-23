@@ -3,6 +3,7 @@
 # dep32) that runs the lines of RUN ("prog args;prog args") and powers off, its
 # console in l/NAME.log. PARCH=i686 gives the 64-bit kernel i386 programs. SHOW
 # is a list of files to copy to the console at the end; CPUS and MEM are QEMU's.
+# SETID=1 stages the set-id copies that suidmusl, prctlmusl and nsmusl exec.
 cd /tmp/6922 || exit 1
 P=/home/testing/rach2/build/worktrees/prepare/build
 n=$1 k=$2 l=$3 r=$4; shift 4
@@ -29,6 +30,11 @@ echo "${SHOW:-}" | tr ' ' '\n' | sed '/^$/d' > $t/show
     for p in $(sed 's/ .*//' $t/run | sort -u) ${ALSO:-}; do
         printf 'file 0755 %s %s\n' $p /tmp/6922/p/$a/$(basename $p)
     done
+    if [ -n "${SETID:-}" ]; then
+        printf 'file 04755:0:0 /suidhelper.suid /tmp/6922/p/%s/suidhelper\n' $a
+        printf 'file 04755:0:0 /musl/suidmusl.suid /tmp/6922/p/%s/suidmusl\n' $a
+        printf 'file 0111:0:0 /musl/suidmusl.xonly /tmp/6922/p/%s/suidmusl\n' $a
+    fi
 } > $t/list
 truncate -s ${ROOT:-16M} $t/root && $P/krffs/mkfs.krffs $t/root > /dev/null &&
     STAGEIMAGE_DEPS=/dev/null $P/krffs/stageimage.krffs $t/list $t/root > $t/st 2>&1 || { cat $t/st; exit 1; }
