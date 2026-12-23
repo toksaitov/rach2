@@ -67,6 +67,7 @@ struct evdev {
     char uniq[64];
     unsigned int lit; /* the LEDs a program lit, for evdev_leds_lit */
     struct evdev_keymap km;
+    evdev_output_t output; /* the hook for its LEDs */
 };
 
 #define MAX_DEVS 16
@@ -172,6 +173,22 @@ unsigned int evdev_leds_lit(struct evdev *dev)
 void evdev_set_version(struct evdev *dev, uint16_t version)
 {
     dev->version = version;
+}
+
+/** Keep the hook for the LEDs of `dev`. */
+void evdev_set_output(struct evdev *dev, evdev_output_t fn, void *ctx)
+{
+    (void)ctx;
+    dev->output = fn;
+}
+
+/* The passes the driver asked the USB thread for. */
+static int kicks;
+
+/** Count one. */
+void usb_kick(void)
+{
+    kicks++;
 }
 
 /** Give `dev` the event `type`, `code`. */
@@ -1046,6 +1063,8 @@ static void rows_map_keyboard(void)
     CHECK("keyboard: the LEDs Num Lock to Kana",
           bit(d->led, LED_NUML) && bit(d->led, LED_CAPSL) && bit(d->led, LED_SCROLLL) &&
               bit(d->led, LED_COMPOSE) && bit(d->led, LED_KANA) && count_bits(d->led, 2) == 5);
+    CHECK("keyboard: a change of its LEDs asks for a pass of the USB thread",
+          d->output != NULL && (d->output(NULL, EV_LED, LED_CAPSL, 1), kicks == 1));
     CHECK("keyboard: not a mouse", !hid->inputs[0].mouse);
 
     feed(hid, shift_a, sizeof(shift_a));

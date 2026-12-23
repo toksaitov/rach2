@@ -36,7 +36,6 @@
 #include "../kd.h"
 #include "../klog.h"
 #include "../lib/kerrno.h"
-#include "../lib/kirq.h"
 #include "../lib/kstring.h"
 #include "../mm/kheap.h"
 #include "../mouse.h"
@@ -608,6 +607,7 @@ int hid_attach_boot(int device, int iface, int kind, const struct hid_ids *ids)
         return 0;
     }
     name_device(state->name, sizeof(state->name), ids, "USB HIDBP Keyboard ");
+    state->kb.leds = usb_kick; /* the next pass sends the LEDs */
     usb_call_begin();
     input_keyboard_attach(&state->kb, state->name, state->phys, EVDEV_BUS_USB, ids->vendor,
                           ids->product);
@@ -648,21 +648,15 @@ static void report_take(struct hid_state *state, const uint8_t *report, int leng
     }
 }
 
-/** Interrupts are off meanwhile, since the PS/2 keyboard's enters the input
- * layer too, and may find the big lock its own processor's. */
+/** The big lock is not taken: the input layer's own locks are enough for a
+ * report, and the interface's state is the USB thread's alone. */
 void hid_report(int device, int iface, const uint8_t *report, int length)
 {
     struct hid_state *state = state_of(device, iface);
-    uint32_t flags;
 
-    if (!state || length < 0) {
-        return;
+    if (state && length >= 0) {
+        report_take(state, report, length);
     }
-    usb_call_begin();
-    flags = kirq_save();
-    report_take(state, report, length);
-    kirq_restore(flags);
-    usb_call_end();
 }
 
 /** The LED_* bits of the LEDs the input layer wants lit. */

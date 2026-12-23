@@ -50,44 +50,32 @@ void usb_stamp_wake(void)
 {}
 
 /* Whether the driver is inside a call that has the big lock
- * (`usb_call_begin`) and whether it has masked interrupts, and how often it
- * broke the rule: a call begun inside another or masked, the input layer
- * reached outside one, or given a report with interrupts on. */
-static int call_open, irq_masked, calls_wrong;
+ * (`usb_call_begin`), and how often it broke the rule: a call begun inside
+ * another, an input device added or taken away outside one, or a report given
+ * inside one. */
+static int call_open, calls_wrong;
 
-/** Begin a call into the input layer. */
+/** Begin a call that has the big lock. */
 void usb_call_begin(void)
 {
-    calls_wrong += call_open || irq_masked;
+    calls_wrong += call_open;
     call_open = 1;
 }
 
 /** End it. */
 void usb_call_end(void)
 {
-    calls_wrong += !call_open || irq_masked;
+    calls_wrong += !call_open;
     call_open = 0;
 }
 
-/** Mask interrupts, and return whether they were on. */
-uint32_t kirq_save(void)
-{
-    uint32_t flags = !irq_masked;
-
-    irq_masked = 1;
-    return flags;
-}
-
-/** Put the mask back as `kirq_save` found it. */
-void kirq_restore(uint32_t flags)
-{
-    irq_masked = !flags;
-}
+/** Nothing: a keyboard's `leds` hook, which no row's input layer calls. */
+void usb_kick(void)
+{}
 
 /** Record a code in `codes`. */
 static void record(unsigned char code)
 {
-    calls_wrong += !call_open;
     if (n_codes < MAX_CODES) {
         codes[n_codes] = code;
         n_codes++;
@@ -104,6 +92,7 @@ void input_key_event(struct input_keyboard *kb, uint32_t scan, unsigned int keyc
     unsigned code = keycode - KEY_BASE;
     uint8_t bit = (uint8_t)(1u << (keycode & 7));
 
+    calls_wrong += call_open && scan != 0; /* 0 from a detach alone */
     last_scan = scan;
     if (keycode == 0) {
         return;
@@ -128,6 +117,7 @@ void input_keyboard_detach(struct input_keyboard *kb)
 {
     unsigned code;
 
+    calls_wrong += !call_open;
     for (code = 1; code < INPUT_KEY_BYTES * 8; code++) {
         if (kb->down[code >> 3] & (1u << (code & 7))) {
             input_key_event(kb, 0, code, 0);
@@ -185,7 +175,7 @@ struct evdev *mouse_register(const char *name, const char *phys, uint16_t bustyp
 /** Record the last mouse packet, and count the reports. */
 void mouse_report(struct evdev *dev, unsigned int buttons, int dx, int dy, int wheel, int hwheel)
 {
-    calls_wrong += !call_open || !irq_masked;
+    calls_wrong += call_open;
     mouse_dev = dev;
     mouse_dx = dx;
     mouse_dy = dy;
@@ -370,7 +360,7 @@ void hidinput_disconnect(struct hid_dev *hid)
 void hid_input_report(struct hid_dev *hid, const uint8_t *data, uint32_t size)
 {
     (void)data;
-    calls_wrong += !call_open || !irq_masked;
+    calls_wrong += call_open;
     model_reports++;
     model_report_size = size;
     copy_string(model_report_phys, hid->phys, sizeof(model_report_phys));
@@ -896,8 +886,8 @@ int main(void)
 
     two_interface_rows();
 
-    CHECK("the input layer is reached under the big lock, and by a report with interrupts off",
-          calls_wrong == 0 && !call_open && !irq_masked);
+    CHECK("an input device comes and goes under the big lock, and a report does without it",
+          calls_wrong == 0 && !call_open);
 
     if (fails == 0) {
         printf("hid_hosttest: OK\n");
