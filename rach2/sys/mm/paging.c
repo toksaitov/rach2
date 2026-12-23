@@ -6128,6 +6128,29 @@ static void zap_mark(struct zap *z, uint32_t most)
     z->at = addr;
 }
 
+/** Move `z->at` past the entries that hold nothing, for a walk whose space
+ * no fault can change meanwhile, to the first that holds something, a page
+ * or a swap entry, or to the end, giving way after each table as the batches
+ * do. Without the big lock. */
+static void zap_skip(struct zap *z)
+{
+    uintptr_t next;
+
+    while (z->at < z->end) {
+        const pte_t *table = user_span(z->mm->dir, z->at, z->end, &next);
+
+        for (; table && z->at < next; z->at += PAGE_SIZE) {
+            if (table[MMU_INDEX(z->at)] != 0) {
+                return;
+            }
+        }
+        z->at = next;
+        if (next < z->end) {
+            sched_give_way();
+        }
+    }
+}
+
 /** Clear each entry of [lo, hi) of `dir` that `zap_mark` marked going and
  * drop its frame's reference, once its translation has been flushed
  * everywhere. Without the big lock. */
@@ -6163,7 +6186,9 @@ static void zap_free(page_dir_t *dir, uintptr_t lo, uintptr_t hi)
  * the space is no thread's, so no fault installs an entry meanwhile, or
  * holds it to read under the big lock for a zap (`paging_zap_where`); a
  * walk under the lock to read takes a marked entry for one not present.
- * The big lock is taken over each batch's first walk alone: code that reads
+ * The big lock is taken over each batch's first walk alone, and for no batch
+ * when the range has no page left (`zap_skip`), as when a program loader maps
+ * a library's segments over the range it reserved: code that reads
  * user memory under it after a residency check that took no regions' lock
  * expects a page it found to stay until it sleeps (`vm_resident`), and such
  * code that takes the big lock after a batch's first walk finds that
@@ -6197,11 +6222,18 @@ void unmap_user_range_as(struct mm *mm, uintptr_t start, uintptr_t end, const st
     do {
         z.lo = end;
         z.hi = start;
-        bkl_enter();
         batch_start(&z.b, mm->dir);
-        batch_late(&z.b, mm);
-        zap_mark(&z, most);
-        bkl_exit();
+        if (most != 0) {
+            zap_skip(&z);
+        }
+        if (z.at < end) {
+            bkl_enter();
+            batch_late(&z.b, mm);
+            zap_mark(&z, most);
+            bkl_exit();
+        } else {
+            batch_late(&z.b, mm);
+        }
         batch_flush(&z.b);
         zap_free(mm->dir, z.lo, z.hi);
         if (z.at < end) {

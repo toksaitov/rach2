@@ -31,6 +31,9 @@ void regions_end(struct mm *mm)
 
 void regions_balance(void)
 {
+    if (!mem_balance_due()) {
+        return;
+    }
     bkl_enter();
     mem_balance();
     bkl_exit();
