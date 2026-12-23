@@ -2995,6 +2995,16 @@ static uint8_t ipv6_rx_bit(int optname)
     }
 }
 
+/** Whether `sock` may name the interface of index `ifindex` now. */
+static int sock_has_iface6(const struct socket *sock, int ifindex)
+{
+    uint32_t flags = net_enter();
+    int has = socket_iface6(sock, ifindex) != NULL;
+
+    net_unlock(flags);
+    return has;
+}
+
 /**
  * setsockopt at SOL_IPV6 of an option `ipv6_option_known` names, on the
  * AF_INET6 socket `sock`, with `val` the int at `optval_ptr` when `optlen`
@@ -3040,7 +3050,7 @@ static int32_t ipv6_set(struct socket *sock, int optname, uintptr_t optval_ptr, 
         sock->mloop6 = (uint8_t)val;
         return 0;
     case IPV6_MULTICAST_IF:
-        if (val != 0 && !socket_iface6(sock, val)) {
+        if (val != 0 && !sock_has_iface6(sock, val)) {
             return -ENODEV;
         }
         if (val != 0 && sock->bound_device && val != sock->bound_device) {
@@ -3280,19 +3290,26 @@ static int sock_buf_size(int val, int force, int most, int least)
 /** Whether the caller holds CAP_NET_RAW or CAP_NET_ADMIN in the user
  * namespace that owns the network namespace of `sock`, as Linux's
  * sockopt_ns_capable asks before SO_MARK and a SO_PRIORITY above 6. A
- * netlink socket keeps no namespace here and takes the caller's. */
+ * netlink socket keeps no namespace here and takes the caller's. The answer is
+ * made in a bracket, in which the socket's namespace, and with it its owner,
+ * does not end (`net_ns_gone`). */
 static int sock_net_capable(const struct socket *sock)
 {
     const struct netns *ns;
     const struct userns *owner;
+    uint32_t flags;
+    int able;
 
     if (!current_proc) {
         return 0;
     }
+    flags = net_enter();
     ns = sock->family == AF_NETLINK ? proc_netns(current_proc) : sock->ns;
     owner = ns ? ns->c.owner : NULL;
-    return ns_capable(current_proc, owner, CAP_NET_RAW) ||
+    able = ns_capable(current_proc, owner, CAP_NET_RAW) ||
            ns_capable(current_proc, owner, CAP_NET_ADMIN);
+    net_unlock(flags);
+    return able;
 }
 
 /** Whether the caller holds CAP_NET_ADMIN in the first user namespace, as
@@ -3369,8 +3386,9 @@ static int32_t bind_index_set(struct socket *sock, int index)
 static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int optlen)
 {
     char name[IFNAMSIZ];
-    struct netdev *nd;
-    uint32_t take = (optlen < 0) ? 0u : (uint32_t)optlen;
+    const struct netdev *nd;
+    uint32_t take = (optlen < 0) ? 0u : (uint32_t)optlen, flags;
+    int index = 0;
 
     if (take == 0) {
         return -EINVAL;
@@ -3383,14 +3401,16 @@ static int32_t bind_device_set(struct socket *sock, uintptr_t optval_ptr, int op
         return -EFAULT;
     }
     name[IFNAMSIZ - 1] = '\0';
-    nd = 0;
     if (name[0] != '\0') {
+        flags = net_enter();
         nd = netdev_by_name(name);
-        if (!nd) {
+        index = nd ? nd->index : -1;
+        net_unlock(flags);
+        if (index < 0) {
             return -ENODEV;
         }
     }
-    return bind_index_set(sock, nd ? nd->index : 0);
+    return bind_index_set(sock, index);
 }
 
 /**
@@ -3405,19 +3425,24 @@ static int32_t bound_device_get(const struct socket *sock, uintptr_t optval_ptr,
                                 uintptr_t optlen_ptr, int32_t len)
 {
     char name[IFNAMSIZ];
-    struct netdev *nd;
+    const struct netdev *nd;
+    uint32_t flags;
     int32_t give = 0;
 
     if (sock->bound_device) {
         if (len < IFNAMSIZ) {
             return -EINVAL;
         }
+        k_memset(name, 0, sizeof(name));
+        flags = net_enter();
         nd = netdev_by_index(sock->bound_device);
+        if (nd) {
+            k_strncpy(name, nd->name, sizeof(name) - 1);
+        }
+        net_unlock(flags);
         if (!nd) {
             return -ENODEV;
         }
-        k_memset(name, 0, sizeof(name));
-        k_strncpy(name, nd->name, sizeof(name) - 1);
         give = (int32_t)k_strlen(name) + 1;
         if (!optval_ptr || copy_to_user((void __user *)optval_ptr, name, (uint32_t)give) != 0) {
             return -EFAULT;
@@ -4042,7 +4067,7 @@ static int32_t mcast_if_set(struct socket *sock, uintptr_t optval_ptr, int optle
 {
     uint8_t mreq[IP_MREQN_LEN];
     const struct netns *was;
-    struct netdev *nd;
+    const struct netdev *nd;
     uint32_t addr, flags;
     int ifindex, n;
 
@@ -4073,15 +4098,16 @@ static int32_t mcast_if_set(struct socket *sock, uintptr_t optval_ptr, int optle
     } else {
         nd = netdev_holder(addr);
     }
+    ifindex = nd ? nd->index : 0;
     ip_ns = was;
     net_unlock(flags);
-    if (!nd) {
+    if (ifindex == 0) {
         return -EADDRNOTAVAIL;
     }
-    if (sock->bound_device && nd->index != sock->bound_device) {
+    if (sock->bound_device && ifindex != sock->bound_device) {
         return -EINVAL;
     }
-    sock->mc_index = nd->index;
+    sock->mc_index = ifindex;
     sock->mc_addr = addr;
     return 0;
 }
@@ -4197,34 +4223,15 @@ static int32_t raw_option_get(struct socket *sock, int optname, uint8_t *out)
 }
 
 /**
- * Whether the option `optname` of `level` may reach what the big lock guards:
- * an interface, a filter's program, a group, an address, or the user namespace
- * that owns a network namespace, by which SO_MARK and SO_PRIORITY are judged.
- * The other options of SOL_SOCKET and those of IPPROTO_TCP are words of the
- * socket and of its connection, which the call that has the stream reads and
- * sets.
+ * Whether the option `optname` of `level` reaches what the big lock guards: the
+ * eBPF program of a descriptor, which SO_ATTACH_BPF takes a reference to
+ * (`devbpf_sock_filter`). The others are words of the socket and of its
+ * connection, which the call that has the socket reads and sets, or are found
+ * and changed in a bracket: an interface, a filter, a group and an address.
  */
 static int option_needs_big(int level, int optname)
 {
-    if (level == IPPROTO_TCP) {
-        return 0;
-    }
-    if (level != SOL_SOCKET) {
-        return 1;
-    }
-    switch (optname) {
-    case SO_PRIORITY:
-    case SO_BINDTODEVICE:
-    case SO_ATTACH_FILTER:
-    case SO_DETACH_FILTER:
-    case SO_MARK:
-    case SO_LOCK_FILTER:
-    case SO_ATTACH_BPF:
-    case SO_BINDTOIFINDEX:
-        return 1;
-    default:
-        return 0;
-    }
+    return level == SOL_SOCKET && optname == SO_ATTACH_BPF;
 }
 
 /**
@@ -4980,7 +4987,6 @@ static int32_t tx_control_socket(const struct socket *sock, int type, uintptr_t 
                                  struct net_txopt *opt)
 {
     uint32_t mark;
-    int allowed;
 
     if (type == SCM_RIGHTS || type == SCM_CREDENTIALS) {
         return 0;
@@ -4988,10 +4994,7 @@ static int32_t tx_control_socket(const struct socket *sock, int type, uintptr_t 
     if (type != SO_MARK) {
         return -EINVAL;
     }
-    bkl_enter(); /* the namespace's owner is the big lock's */
-    allowed = sock_net_capable(sock);
-    bkl_exit();
-    if (!allowed) {
+    if (!sock_net_capable(sock)) {
         return -EPERM;
     }
     if (dlen != sizeof(mark)) {
