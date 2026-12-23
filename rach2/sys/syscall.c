@@ -1975,11 +1975,14 @@ static int32_t clock_nanosleep_cpu(int32_t clk, int absolute, const struct kerne
     int32_t rc = clock_resolve(clk, &c);
 
     if (rc == 0) {
+        uint64_t due = timespec_ticks(req) + (absolute ? 0 : clock_cpu_ticks(&c));
+
+        clock_drop(&c);
         sleep_begin(absolute ? 0 : urem, wide);
         if (!absolute) {
-            rc = sleep_cpu_for(clk, timespec_ticks(req) + clock_cpu_ticks(&c));
+            rc = sleep_cpu_for(clk, due);
         } else {
-            rc = sleep_cut_short(sleep_until_cpu(clk, timespec_ticks(req), 0));
+            rc = sleep_cut_short(sleep_until_cpu(clk, due, 0));
             if (rc == -EINTR) {
                 /* An absolute sleep restarts with its own arguments. */
                 current_proc->restart_kind = RESTART_NOHAND;
@@ -1996,7 +1999,6 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     int absolute = (flags & TIMER_ABSTIME) != 0;
     struct kernel_timespec late;
     struct kclock c;
-    uint64_t now;
     int32_t rc;
 
     if (clk > CLOCK_BOOTTIME) {
@@ -2022,7 +2024,6 @@ long clock_nanosleep_core(int32_t clk, unsigned long flags, const struct kernel_
     if (rc != 0) {
         return rc;
     }
-    now = c.kind == KCLOCK_CPU && !absolute ? clock_cpu_ticks(&c) : 0;
     clock_drop(&c);
     sleep_begin(absolute ? 0 : urem, wide);
     if (!absolute) {
