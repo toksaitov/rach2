@@ -1425,6 +1425,18 @@ void vfs_seq_wait(uint64_t *seq)
     *seq = 1;
 }
 
+/** No thread of the model has a change of its own under way. */
+int vfs_seq_mine(void)
+{
+    return 0;
+}
+
+/** No caller of the model asks for a path with a namespace lock held. */
+int vfs_ns_held_by_caller(void)
+{
+    return 0;
+}
+
 /** The walk gate, which no row arms. */
 void walk_gate(int event)
 {

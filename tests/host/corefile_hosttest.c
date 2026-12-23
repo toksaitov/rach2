@@ -2058,6 +2058,12 @@ int vfs_node_path(struct vfs_mount *mnt, void *node, char *out, uint32_t cap)
     return -ENOENT;
 }
 
+/** No caller of the model asks for a path with a namespace lock held. */
+int vfs_ns_held_by_caller(void)
+{
+    return 0;
+}
+
 /** The inode number of /proc/cpuinfo, which no row reads: 0. */
 uint32_t procfs_ino_cpuinfo(void)
 {
