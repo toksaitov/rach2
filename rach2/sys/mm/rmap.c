@@ -79,14 +79,21 @@ static size_t _in_use;
 static uint64_t _lost_total;
 static uint64_t _stale_total;
 
-static struct spinlock _locks[RMAP_LOCKS];
+/* Each in 64 bytes of its own, a cache line, so that two processors at
+ * different chains do not wait for one line. */
+struct chain_lock {
+    struct spinlock lock;
+    char rest[64u - sizeof(struct spinlock) % 64u];
+};
+
+static struct chain_lock _locks[RMAP_LOCKS];
 /* The pool's lock: the blocks, their lists and the counts. Taken last. */
 static struct spinlock pool_lock = SPINLOCK_INIT_NAMED("rmap_pool_lock");
 
 /** The chain lock of frame number `frame`. */
 static struct spinlock *chain_lock(size_t frame)
 {
-    return &_locks[frame % RMAP_LOCKS];
+    return &_locks[frame % RMAP_LOCKS].lock;
 }
 
 /** Record number `i`, from 1. */
@@ -132,7 +139,7 @@ void rmap_init(size_t frames)
     k_memset(lost, 0, (size_t)lost_pages * PAGE_SIZE);
     k_memset(blocks, 0, (size_t)block_pages * PAGE_SIZE);
     for (i = 0; i < RMAP_LOCKS; i++) {
-        spin_lock_init(&_locks[i], "rmap_chain_lock");
+        spin_lock_init(&_locks[i].lock, "rmap_chain_lock");
     }
     _blocks = blocks;
     _block_most = (uint32_t)most;
