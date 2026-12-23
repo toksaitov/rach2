@@ -140,9 +140,8 @@ int fuse_permission(struct fuse_fs *fs)
         return 0;
     }
     if (!fs->allow_other) {
-        return p->ruid == fs->uid && p->euid == fs->uid && p->suid == fs->uid &&
-                       proc_fsuid(p) == fs->uid && p->rgid == fs->gid && p->egid == fs->gid &&
-                       p->sgid == fs->gid && proc_fsgid(p) == fs->gid
+        return cred_ids_all(p->cred, fs->uid, fs->gid) && current_fsuid() == fs->uid &&
+                       current_fsgid() == fs->gid
                    ? 0
                    : -EACCES;
     }
@@ -150,7 +149,7 @@ int fuse_permission(struct fuse_fs *fs)
     if (!owner || !owner->level) {
         return 0;
     }
-    for (ns = p->userns; ns; ns = ns->parent) {
+    for (ns = p->cred->userns; ns; ns = ns->parent) {
         if (ns == owner) {
             return 0;
         }
@@ -202,7 +201,8 @@ static int assign_owner(struct fuse_fs *fs, const struct fuse_options *o)
     if (uid < 0 || gid < 0) {
         return -EINVAL;
     }
-    if (current_proc->ruid && (uid != current_proc->ruid || gid != current_proc->rgid)) {
+    if (current_proc->cred->ruid &&
+        (uid != current_proc->cred->ruid || gid != current_proc->cred->rgid)) {
         return -EPERM;
     }
     fs->uid = (uint32_t)uid;

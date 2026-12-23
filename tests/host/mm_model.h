@@ -884,7 +884,8 @@ void mem_uncharge(int id, uint32_t pages)
 
 static struct mm mm_a, mm_b;
 static page_dir_t dir_a, dir_b;
-static process_t proc_a, proc_b;
+static struct cred proc_a_cred, proc_b_cred;
+static process_t proc_a = {.cred = &proc_a_cred}, proc_b = {.cred = &proc_b_cred};
 static struct k_sigaction acts[KSIG_MAX + 1];
 
 /** The host address of the physical address `phys`, NULL past the frames. */

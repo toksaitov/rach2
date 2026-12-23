@@ -9,7 +9,7 @@ static __inline__ int inode_capable(uint32_t uid, uint32_t gid, uint32_t cap)
 {
     process_t *p = current_proc;
 
-    return cap_holds(p, cap) && (!p->userns || ns_ids_mapped(p->userns, uid, gid));
+    return cap_holds(p, cap) && (!p->cred->userns || ns_ids_mapped(p->cred->userns, uid, gid));
 }
 
 /** Linux's inode_owner_or_capable needs only the inode's user ID mapped. */
@@ -17,8 +17,8 @@ static __inline__ int inode_owner_or_capable(uint32_t uid)
 {
     process_t *p = current_proc;
 
-    return uid == proc_fsuid(p) ||
-           (cap_holds(p, CAP_FOWNER) && (!p->userns || ns_uid_mapped(p->userns, uid)));
+    return uid == cred_fsuid(p->cred) ||
+           (cap_holds(p, CAP_FOWNER) && (!p->cred->userns || ns_uid_mapped(p->cred->userns, uid)));
 }
 
 /** Read one capability word using the credentials that govern this walk.
@@ -27,10 +27,11 @@ static __inline__ int inode_owner_or_capable(uint32_t uid)
  * gives it, unless SECBIT_NO_SETUID_FIXUP keeps the effective set. */
 static __inline__ uint32_t fs_access_caps(const process_t *p, uint32_t word, int real)
 {
-    if (!real || (p->securebits & SECBIT_NO_SETUID_FIXUP)) {
+    if (!real || (p->cred->securebits & SECBIT_NO_SETUID_FIXUP)) {
         return cap_eff_word(p, word);
     }
-    if (word > 1 || (p->userns ? ns_uid_from_kernel(p->userns, p->ruid) : p->ruid) != 0) {
+    if (word > 1 || (p->cred->userns ? ns_uid_from_kernel(p->cred->userns, p->cred->ruid)
+                                     : p->cred->ruid) != 0) {
         return 0;
     }
     return cap_word(p, word);
@@ -47,7 +48,7 @@ static __inline__ int inode_dac_override(uint32_t owner, uint32_t group, uint32_
     uint32_t caps;
     int dir = (mode & 0170000u) == 0040000u;
 
-    if (p->userns && !ns_ids_mapped(p->userns, owner, group)) {
+    if (p->cred->userns && !ns_ids_mapped(p->cred->userns, owner, group)) {
         return 0;
     }
     caps = fs_access_caps(p, 0, real);
@@ -62,9 +63,9 @@ static __inline__ int inode_dac_override(uint32_t owner, uint32_t group, uint32_
 static __inline__ int inode_in_group(uint32_t group, int real)
 {
     process_t *p = current_proc;
-    uint32_t gid = real ? p->rgid : proc_fsgid(p);
+    uint32_t gid = real ? p->cred->rgid : cred_fsgid(p->cred);
 
-    return gid == group || proc_in_groups(p, group);
+    return gid == group || cred_in_groups(p->cred, group);
 }
 
 /** Apply the applicable mode class and then Linux's two DAC capabilities.
@@ -73,7 +74,7 @@ static __inline__ int inode_may_access(uint32_t owner, uint32_t group, uint32_t 
                                        int real)
 {
     process_t *p = current_proc;
-    uint32_t uid = real ? p->ruid : proc_fsuid(p);
+    uint32_t uid = real ? p->cred->ruid : cred_fsuid(p->cred);
     uint32_t bits = mode;
 
     if (uid == owner) {

@@ -769,7 +769,7 @@ struct open_file *fd_ofd_new(void);
 /**
  * Whether the current thread acts with the credentials that opened `ofd`,
  * as Linux 6.12's linkat with AT_EMPTY_PATH asks that the file's `f_cred`
- * be the caller's: the same credential identity (`cred_id`), which a
+ * be the caller's: the same credential identity (`id` in cred.h), which a
  * thread made with CLONE_THREAD shares and which another process, an exec
  * and every change of ids, groups or capabilities make anew. 1 or 0.
  */

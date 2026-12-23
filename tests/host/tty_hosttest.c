@@ -103,6 +103,7 @@ extern int dprintf(int fd, const char *format, ...);
 
 struct percpu cpu_table[NR_CPUS];
 process_t *proc_list;
+static struct cred root_cred;
 static process_t consumer, producer, poller;
 /* The processes' thread groups, which keep whether each left its terminal. */
 static struct tgroup consumer_group, producer_group, poller_group;
@@ -695,6 +696,7 @@ static void setup_pair(void)
     clear(&producer_group, sizeof(producer_group));
     clear(&poller_group, sizeof(poller_group));
     consumer.tg = &consumer_group;
+    consumer.cred = producer.cred = poller.cred = &root_cred;
     producer.tg = &producer_group;
     poller.tg = &poller_group;
     consumer.state = PROC_RUNNING;
@@ -2103,7 +2105,7 @@ static void master_write_vector(void)
 static struct k_sigaction job_acts[KSIG_MAX + 1];
 /* A thread of the parent's process in `job_check`, alive after its
  * leader, the producer, has exited. */
-static process_t parent_thread;
+static process_t parent_thread = {.cred = &root_cred};
 
 /**
  * A process of a background group of the session the slave controls takes

@@ -13,20 +13,24 @@ struct userns {
     uint32_t level;
 };
 
-struct fixture_proc {
+struct cred {
     uint32_t euid;
     uint32_t egid;
     uint32_t fsuid; /* read only while `fs_own` says so; 0 here */
     uint32_t fsgid;
     uint32_t fs_own;
-    uint32_t nocaps;
-    uint32_t cap_lost;
     struct userns *userns; /* NULL in the first user namespace */
     uint32_t ngroups;
     uint32_t groups[8];
 };
 
-static struct fixture_proc caller;
+struct fixture_proc {
+    const struct cred *cred;
+    uint32_t cap_lost;
+};
+
+static struct cred caller_cred;
+static struct fixture_proc caller = {&caller_cred, 0};
 static struct fixture_proc *current_proc = &caller;
 static struct userns child_ns = {1};
 
@@ -41,7 +45,7 @@ static struct userns child_ns = {1};
 /** The effective capabilities of this fixture's root. */
 static int cap_holds(const struct fixture_proc *p, uint32_t cap)
 {
-    return p->euid == 0 && !(p->cap_lost & (1u << cap));
+    return p->cred->euid == 0 && !(p->cap_lost & (1u << cap));
 }
 
 /** The child namespace in this fixture has empty ID maps. */
@@ -49,13 +53,13 @@ static int inode_capable(uint32_t uid, uint32_t gid, uint32_t cap)
 {
     (void)uid;
     (void)gid;
-    return !caller.userns && cap_holds(&caller, cap);
+    return !caller_cred.userns && cap_holds(&caller, cap);
 }
 
 /** The caller owns the inode or holds FOWNER over its mapped owner. */
 static int inode_owner_or_capable(uint32_t uid)
 {
-    return caller.euid == uid || inode_capable(uid, 0, CAP_FOWNER);
+    return caller_cred.euid == uid || inode_capable(uid, 0, CAP_FOWNER);
 }
 
 #include "chown_plan.inc"
@@ -79,11 +83,11 @@ static void check(int ok, const char *what)
  * `group` is 0, in the first user namespace. */
 static void as_caller(uint32_t euid, uint32_t egid, uint32_t group)
 {
-    caller.userns = NULL;
-    caller.euid = euid;
-    caller.egid = egid;
-    caller.ngroups = group ? 1u : 0u;
-    caller.groups[0] = group;
+    caller_cred.userns = NULL;
+    caller_cred.euid = euid;
+    caller_cred.egid = egid;
+    caller_cred.ngroups = group ? 1u : 0u;
+    caller_cred.groups[0] = group;
 }
 
 /** A node's attributes as `vfs_getattr` reports them. */
@@ -137,7 +141,7 @@ static void namespace_rows(void)
     int what;
 
     as_caller(0, 0, 0);
-    caller.userns = &child_ns;
+    caller_cred.userns = &child_ns;
     st = attrs(FILE_MODE | 04755u, 1000, 1000);
     what = vfs_chown_plan(&st, 0, 0);
     check(what == -EPERM && st.uid == 1000 && st.gid == 1000 && st.mode == (FILE_MODE | 04755u),

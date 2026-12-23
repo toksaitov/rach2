@@ -96,7 +96,8 @@ extern int strcmp(const char *a, const char *b);
 extern long kheap_host_blocks;
 extern unsigned long kheap_host_largest;
 
-static process_t proc;
+static struct cred own_cred;
+static process_t proc = {.cred = &own_cred};
 static int udp_answer; /* what `udp_tx` answers */
 struct percpu cpu_table[NR_CPUS] = {{.current = &proc}};
 

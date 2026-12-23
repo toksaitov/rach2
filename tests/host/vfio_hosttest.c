@@ -52,13 +52,14 @@ extern int printf(const char *format, ...);
 
 /* The writer of /sys: root in the first user namespace, less the
  * capabilities a row takes away, by number below 32. */
-static process_t writer;
+static struct cred writer_cred;
+static process_t writer = {.cred = &writer_cred};
 struct percpu cpu_table[NR_CPUS] = {{.current = &writer}};
 static uint32_t writer_caps_lost;
 
 int cap_holds(const process_t *p, uint32_t cap)
 {
-    return p->euid == 0 && (cap >= 32u || !(writer_caps_lost & (1u << cap)));
+    return p->cred->euid == 0 && (cap >= 32u || !(writer_caps_lost & (1u << cap)));
 }
 extern void *malloc(unsigned long n);
 extern void *calloc(unsigned long n, unsigned long size);

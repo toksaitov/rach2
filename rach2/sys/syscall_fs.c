@@ -3640,8 +3640,8 @@ static int cred_in_suppl(uint32_t gid)
 {
     uint32_t i;
 
-    for (i = 0; i < current_proc->ngroups; i++) {
-        if (current_proc->groups[i] == gid) {
+    for (i = 0; i < current_proc->cred->ngroups; i++) {
+        if (current_proc->cred->groups[i] == gid) {
             return 1;
         }
     }
@@ -3653,7 +3653,7 @@ static int cred_in_suppl(uint32_t gid)
  * access check matches. */
 static int cred_in_group(uint32_t gid)
 {
-    return gid == proc_fsgid(current_proc) || cred_in_suppl(gid);
+    return gid == current_fsgid() || cred_in_suppl(gid);
 }
 
 /** Bits Linux's chown removes from a non-directory before storing IDs. */
@@ -3675,7 +3675,7 @@ static uint32_t chown_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 static uint32_t write_setid_bits(uint32_t mode, uint32_t uid, uint32_t gid)
 {
     if ((mode & S_IFMT) != S_IFREG ||
-        (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+        (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return 0;
     }
     return chown_setid_bits(mode, uid, gid);
@@ -3695,7 +3695,7 @@ static int write_kill_setid(struct open_file *ofd)
     int rc, big;
 
     rc = filecap_kill(mnt, ofd->vnode);
-    if (rc != 0 || (!current_proc->userns && cap_holds(current_proc, CAP_FSETID))) {
+    if (rc != 0 || (!current_proc->cred->userns && cap_holds(current_proc, CAP_FSETID))) {
         return rc;
     }
     rc = vfs_getattr(mnt, ofd->vnode, &st);
@@ -3738,7 +3738,7 @@ static int write_kill_setid(struct open_file *ofd)
  * is judged by the owner bits, else a group match (primary or supplementary)
  * by the group bits, else the other bits. DAC capabilities may override
  * the result for an inode whose IDs are mapped. The ids are the
- * file-system ones (`proc_fsuid`, `proc_fsgid`), which are the effective
+ * file-system ones (`cred_fsuid`, `cred_fsgid`), which are the effective
  * ones unless setfsuid or setfsgid set them apart. `use_real` judges by the
  * real ids instead, for access(2), the one call that asks who the process
  * really is, not who it is acting as.
@@ -3884,14 +3884,14 @@ static int32_t cred_sticky_ok(const krffs_node_t *dir, const krffs_node_t *victi
     if (krffs_node_head(dir, &d) != 0) {
         return -EIO;
     }
-    if (!(d.mode & KRFFS_MODE_STICKY) || proc_fsuid(current_proc) == d.uid) {
+    if (!(d.mode & KRFFS_MODE_STICKY) || current_fsuid() == d.uid) {
         return 0;
     }
     if (victim) {
         if (krffs_node_head(victim, &v) != 0) {
             return -EIO;
         }
-        if (proc_fsuid(current_proc) == v.uid || inode_capable(v.uid, v.gid, CAP_FOWNER)) {
+        if (current_fsuid() == v.uid || inode_capable(v.uid, v.gid, CAP_FOWNER)) {
             return 0;
         }
     }
@@ -4036,7 +4036,7 @@ static int32_t proc_fd_entry(const struct vpath *vp, process_t **owner, fd_entry
         return -ENOENT;
     }
     if (p->fds != current_proc->fds && !proc_capable(current_proc, CAP_SYS_PTRACE) &&
-        p->euid != proc_fsuid(current_proc)) {
+        proc_cred(p)->euid != current_fsuid()) {
         return -EACCES;
     }
     return proc_fd_hold(vp, owner, src);
@@ -4779,7 +4779,7 @@ static int32_t synth_open_dir(const struct vpath *vp, int flags, const struct sy
 static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, uint32_t mode)
 {
     uint32_t perm = mode & 07777u & ~current_proc->fs->umask;
-    uint32_t gid = proc_fsgid(current_proc);
+    uint32_t gid = current_fsgid();
     krffs_node_t n;
     krffs_node_t p;
 
@@ -4792,8 +4792,7 @@ static int krffs_stamp_new_node(krffs_node_t *node, const krffs_node_t *parent, 
             perm |= 02000u;
         }
     }
-    if (krffs_node_set_owner(node, proc_fsuid(current_proc), gid, KRFFS_SET_UID | KRFFS_SET_GID) !=
-            0 ||
+    if (krffs_node_set_owner(node, current_fsuid(), gid, KRFFS_SET_UID | KRFFS_SET_GID) != 0 ||
         krffs_node_set_mode(node, (uint16_t)((n.mode & ~07777u) | perm)) != 0) {
         return -EIO;
     }
@@ -6007,7 +6006,7 @@ static int32_t may_create_in_sticky(const struct vfs_ref *ref, const struct vfs_
     } else if (type == S_IFIFO) {
         level = vfs_protected_fifos;
     }
-    if (level == 0 || st.uid == dir->uid || st.uid == proc_fsuid(current_proc)) {
+    if (level == 0 || st.uid == dir->uid || st.uid == current_fsuid()) {
         return 0;
     }
     if ((dir->mode & 0002u) || (level >= 2 && (dir->mode & 0020u))) {
@@ -6805,7 +6804,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
         return rc;
     }
     rc = vfs_getattr(parent->mnt, parent->node, &pst);
-    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == proc_fsuid(current_proc)) {
+    if (rc != 0 || !(pst.mode & 01000u) || pst.uid == current_fsuid()) {
         return rc;
     }
     rc = parent->mnt->type->ops->lookup(parent->mnt, parent->node, leaf, &node);
@@ -6819,9 +6818,7 @@ static int cred_remove_ref(const struct vfs_ref *parent, const char *leaf)
     if (rc != 0) {
         return rc;
     }
-    return est.uid == proc_fsuid(current_proc) || inode_capable(est.uid, est.gid, CAP_FOWNER)
-               ? 0
-               : -EPERM;
+    return est.uid == current_fsuid() || inode_capable(est.uid, est.gid, CAP_FOWNER) ? 0 : -EPERM;
 }
 
 /** Whether the entry `leaf` of the directory `parent`, the last component of
@@ -8582,7 +8579,7 @@ int32_t fs_flags_ioctl(fd_entry_t *entry, uint32_t request, uintptr_t arg, int *
     if (copy_from_user(&want, (const void __user *)arg, sizeof(want)) != 0) {
         return -EFAULT;
     }
-    if (!proc_capable(current_proc, CAP_FOWNER) && proc_fsuid(current_proc) != st.uid) {
+    if (!proc_capable(current_proc, CAP_FOWNER) && current_fsuid() != st.uid) {
         return -EPERM;
     }
     if (((want ^ st.flags) & (VFS_FL_IMMUTABLE | VFS_FL_APPEND)) &&
@@ -8800,7 +8797,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
     if (arg->op == VFS_XATTR_LIST || xattr_prefix(arg->name, "system."))
         return 0;
     if (write && filecap_named(arg->name)) {
-        if (current_proc->userns || !cap_holds(current_proc, CAP_SETFCAP))
+        if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SETFCAP))
             return -EPERM;
         return arg->op == VFS_XATTR_SET ? filecap_check(arg->value, arg->size) : 0;
     }
@@ -8815,7 +8812,7 @@ static int xattr_access(const struct vfs_ref *ref, const struct vfs_xattr *arg)
         if ((st.mode & 0170000u) != 0100000u && (st.mode & 0170000u) != 0040000u)
             return write ? -EPERM : -ENODATA;
         if (write && (st.mode & 01000u) && (st.mode & 0170000u) == 0040000u &&
-            proc_fsuid(current_proc) != st.uid && !proc_capable(current_proc, CAP_FOWNER))
+            current_fsuid() != st.uid && !proc_capable(current_proc, CAP_FOWNER))
             return -EPERM;
     }
     return cred_access_ref(ref, write ? CRED_W : CRED_R, 0);
@@ -10654,8 +10651,7 @@ static int32_t synth_dev_make(const struct vfs_ref *parent, const char *leaf, ui
     }
     rc = cred_access_ref(parent, CRED_W, 0);
     if (rc == 0) {
-        rc = devtree_make(where, leaf, mode, target, proc_fsuid(current_proc),
-                          proc_fsgid(current_proc));
+        rc = devtree_make(where, leaf, mode, target, current_fsuid(), current_fsgid());
     }
     return rc < 0 ? rc : 0;
 }
@@ -15847,7 +15843,7 @@ static int32_t krffs_chmod_node(krffs_node_t *node, uint32_t mode)
  */
 static int32_t chown_rule(uint32_t ouid, uint32_t ogid, uint32_t uid, uint32_t gid)
 {
-    uint32_t fsuid = proc_fsuid(current_proc);
+    uint32_t fsuid = current_fsuid();
 
     if (inode_capable(ouid, ogid, CAP_CHOWN)) {
         return 0;
@@ -16100,7 +16096,7 @@ static int32_t chmod_synth(const struct vpath *vp, uint32_t mode)
     if (synth_is_link(vp)) {
         return -EOPNOTSUPP; /* a link's mode does not change, as on Linux */
     }
-    return proc_fsuid(current_proc) == 0 ? 0 : -EPERM; /* fixed metadata root owns */
+    return current_fsuid() == 0 ? 0 : -EPERM; /* fixed metadata root owns */
 }
 
 /**
@@ -16644,7 +16640,7 @@ static int32_t fchmod_synth(fd_entry_t *entry, uint32_t mode)
         pt->mode = (uint16_t)(mode & 0777u);
         return 0;
     }
-    return proc_fsuid(current_proc) == 0 ? 0 : -EPERM;
+    return current_fsuid() == 0 ? 0 : -EPERM;
 }
 
 long sys_fchmod(isr_params_t *params)
@@ -17355,7 +17351,7 @@ static int32_t new_name_taken(const struct vfs_ref *parent, const char *leaf, co
  */
 static int32_t may_linkat(const struct vfs_ref *src, const struct vfs_stat *st)
 {
-    if (!vfs_protected_hardlinks || st->uid == proc_fsuid(current_proc) ||
+    if (!vfs_protected_hardlinks || st->uid == current_fsuid() ||
         proc_capable(current_proc, CAP_FOWNER)) {
         return 0;
     }
@@ -20612,7 +20608,7 @@ static int cachestat_allowed(fd_entry_t *e)
     if (fstat_fill(e, &st) != 0) {
         return 0;
     }
-    if ((uint32_t)st.st_uid == proc_fsuid(current_proc) || proc_capable(current_proc, CAP_FOWNER)) {
+    if ((uint32_t)st.st_uid == current_fsuid() || proc_capable(current_proc, CAP_FOWNER)) {
         return 1;
     }
     rc = access_fd(e, W_OK, AT_EACCESS, 0);

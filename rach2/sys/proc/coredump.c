@@ -308,8 +308,8 @@ static void prpsinfo_fill(struct core_prpsinfo *d)
     k_memset(d, 0, sizeof(*d));
     d->sname = 'R';
     d->nice = (char)p->nice;
-    d->uid = (core_uid_t)p->ruid;
-    d->gid = (core_uid_t)p->rgid;
+    d->uid = (core_uid_t)p->cred->ruid;
+    d->gid = (core_uid_t)p->cred->rgid;
     d->pid = (int)p->tgid;
     d->ppid = (int)p->parent_pid;
     d->pgrp = (int)p->pgid;

@@ -870,7 +870,7 @@ static long prog_load(uint8_t __user *uattr, uint32_t size, const uint8_t *a)
         return rc;
     }
     prog->anon.name = "bpf-prog";
-    prog->uid = current_proc->ruid;
+    prog->uid = current_proc->cred->ruid;
     prog->load_ns = (uint64_t)rtc_monotonic_ns();
     do {
         last_id = last_id >= 0x7fffffffu ? 1 : last_id + 1;

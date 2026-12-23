@@ -1543,7 +1543,7 @@ static void parser(void)
     args_init(&a, &o, 1, I915_EXEC_RENDER);
     a.batch_len = 8;
     nstarts = 0;
-    self.euid = 1000;
+    self_cred.euid = 1000;
     CHECK(execbuf(&a) == 0 && nstarts == 2, "parser: a batch with a length starts twice");
     shadow = starts[0].addr;
     CHECK(starts[0].cmd == MI_BATCH_BUFFER_START && shadow != (uint32_t)offset_of(b),
@@ -1555,7 +1555,7 @@ static void parser(void)
               gtt_load(c, shadow + 8u) == MI_BATCH_BUFFER_END,
           "parser: the shadow holds the batch and the trampoline's end");
     idle();
-    self.euid = 0;
+    self_cred.euid = 0;
     CHECK(execbuf(&a) == 0 && nstarts == 4 && starts[2].cmd == MI_BATCH_BUFFER_START,
           "parser: a privileged caller's batch parsed too");
     args_init(&a, &o, 1, I915_EXEC_BLT);
@@ -1578,7 +1578,7 @@ static void parser(void)
     a.batch_len = 24;
     nstarts = 0;
     nchained = 0;
-    self.euid = 1000;
+    self_cred.euid = 1000;
     CHECK(execbuf(&a) == 0 && nstarts == 2 && (uint32_t)offset_of(b) + 0x800u == at,
           "parser: a refused batch runs");
     CHECK(gtt_load(c, starts[0].addr) == MI_BATCH_BUFFER_END, "parser: its shadow ends at once");
@@ -1598,7 +1598,7 @@ static void parser(void)
           "parser: without a length it is not parsed, and runs unprivileged");
     a.flags |= I915_EXEC_SECURE;
     CHECK(execbuf(&a) == -EPERM, "parser: SECURE unprivileged EPERM");
-    self.euid = 0;
+    self_cred.euid = 0;
     CHECK(execbuf(&a) == -EPERM, "parser: SECURE without the master EPERM");
     dev_a->drm.master = &file_a;
     CHECK(execbuf(&a) == 0 && nstarts == 4 && starts[3].cmd == MI_BATCH_BUFFER_START,

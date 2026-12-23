@@ -833,7 +833,8 @@ static void creation_errors(void)
  */
 static void owner_across(void)
 {
-    static process_t maker;
+    static struct cred maker_cred;
+    static process_t maker = {.cred = &maker_cred};
     struct vfs_stat st;
     void *node = NULL;
     int fd;
@@ -843,7 +844,7 @@ static void owner_across(void)
     check(kv_truncate(&mount, fd_slot(&table, fd)->ofd->fhandle, 3826 - 2 * sizeof(krffs_node_t),
                       1) == 0,
           "a spacer places the next node");
-    maker.euid = maker.egid = 1000;
+    maker_cred.euid = maker_cred.egid = 1000;
     current_proc = &maker;
     vfs_ns_lock(&mount);
     check(kv_mknod(&mount, mount.root, "fifo", KRFFS_S_IFIFO | 0600, 0, &node) == 0 &&
@@ -872,12 +873,13 @@ static void owner_across(void)
  */
 static void setgid_group(void)
 {
-    static process_t maker;
+    static struct cred maker_cred;
+    static process_t maker = {.cred = &maker_cred};
     struct vfs_stat st;
     void *dir = NULL, *node = NULL;
 
     setup();
-    maker.euid = maker.egid = 1000;
+    maker_cred.euid = maker_cred.egid = 1000;
     current_proc = &maker;
     vfs_ns_lock(&mount);
     check(kv_mkdir(&mount, mount.root, "sg", 0775) == 0 &&

@@ -688,7 +688,7 @@ static void shrinker_rows(void)
     uint32_t n, i;
     size_t before, batch;
 
-    proc_a.euid = 1000;
+    proc_a_cred.euid = 1000;
     sh1.s.shrink = shrink;
     sh2.s.shrink = shrink;
     mem_shrinker_register(&sh1.s);
@@ -749,7 +749,7 @@ static void shrinker_rows(void)
     for (i = 0; i < n; i++) {
         free_frame(taken[i]);
     }
-    proc_a.euid = 0;
+    proc_a_cred.euid = 0;
 }
 
 /** The protection keys are off in the host test, as on a processor without

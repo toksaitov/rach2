@@ -14,6 +14,7 @@
 #include "../fpu.h"
 #include "percpu.h"
 #include "fair.h"
+#include "cred.h"
 #include "waketime.h"
 
 /* Policy: the threads one real user may have, each thread of a process
@@ -121,23 +122,6 @@ struct fs_struct {
 /* The deepest nesting of user and of PID namespaces (ns.h), the first
  * counted as level 0. */
 #define NS_LEVELS 8
-
-/* The supplementary groups setgroups takes at most, Linux's NGROUPS_MAX. */
-#define NGROUPS_MAX 65536
-
-/*
- * A list of supplementary groups, sorted, which the threads whose
- * credentials name it share, as Linux's group_info: a fork takes a
- * reference and setgroups makes a new list, so a list never changes once
- * made. `refs` changes atomically, since the last reference may go in the
- * grace period after a record ends (`proc_groups_put`). `gid` has `n`
- * entries; it is declared with one so that the list is one allocation.
- */
-struct group_list {
-    volatile unsigned int refs;
-    uint32_t n;
-    uint32_t gid[1];
-};
 
 /* The capabilities, as Linux numbers them, 0 to CAP_LAST_CAP: the first
  * word of each of capget's sets has 0 to 31, the second the nine above. */
@@ -390,38 +374,11 @@ struct process {
      * an unreaped continue, or the reverse) supersedes the first, so a parent
      * that does not reap promptly can miss one stop or continue report. */
     uint32_t jc_status;
-    /* Credentials: the V7 model with POSIX saved IDs. Real, effective, and
-     * saved uid and gid plus the supplementary groups; fork copies them, exec
-     * passes the real ids through, applies the file's setuid/setgid bits to
-     * the effective ids, and sets the saved ids to the new effective ids (the
-     * POSIX exec rule, set-id or not); the id calls change them by the
-     * POSIX rules: a privileged caller sets any, and another only moves
-     * among its own three. All zero (root) at boot until a login server
-     * drops them. */
-    uint32_t ruid;
-    uint32_t euid;
-    uint32_t suid;
-    uint32_t rgid;
-    uint32_t egid;
-    uint32_t sgid;
-    /* The file-system ids, which the file access checks and the owner of a
-     * new file go by (`proc_fsuid`, `proc_fsgid`). While its bit of `fs_own`
-     * is clear an id is the effective one, and so follows every change of
-     * it; setfsuid and setfsgid store an id here and set its bit, and every
-     * call that sets user ids, or group ids, and an exec clear it, as Linux
-     * sets the id to the effective one there. */
-    uint32_t fsuid;
-    uint32_t fsgid;
-    uint32_t fs_own; /* PROC_FSUID_OWN, PROC_FSGID_OWN */
-    /* The identity of the credentials this thread acts with, which stands
-     * for Linux's struct cred pointer: never 0, and new at each commit
-     * (`proc_cred_commit`). A thread made with CLONE_THREAD shares its
-     * creator's; any other new process, an exec and each call that
-     * changes a credential take a new one, as Linux's copy_creds,
-     * prepare_exec_creds and commit_creds do. linkat's AT_EMPTY_PATH
-     * compares it with a description's opener's
-     * (`fd_ofd_opener_is_current`). */
-    uint64_t cred_id;
+    /* The credentials the thread acts with, with a reference: a record that
+     * never changes and that only the thread itself replaces, whole
+     * (cred.h). It reads its own with no lock, and another thread reads it in
+     * a read section of RCU (`proc_cred`). */
+    const struct cred *cred;
     /* While an openat2 opens the path its checked walk found, the walks of
      * the open replay that walk (`vfs_replay`): VFS_REPLAY_* bits, 0 at every
      * other time. */
@@ -459,14 +416,6 @@ struct process {
      * between its last check and the hold (`walk_keep_take` in vfs.c);
      * freed with the keeps. */
     struct walk_keep *walk_spare;
-    /* The supplementary groups: `ngroups` gids, sorted, at `groups`, which
-     * points into the shared list `group_list`, NULL with it for none
-     * (`proc_groups_set`). Only the thread itself replaces them, under the
-     * big lock, so it reads its own without a lock, and another reads them
-     * under the big lock. */
-    uint32_t ngroups;
-    const uint32_t *groups;
-    struct group_list *group_list;
     /* Set once this process has been reported for running out of mappings, so
      * the diagnostic is said once and not once per failed call; an exec
      * clears it. */
@@ -796,29 +745,6 @@ struct process {
      * is dumpable is its address space's (`mm.h`). */
     uint32_t pdeath_signal;
     uint32_t no_new_privs;
-    /* The capabilities, in Linux's five sets of capget's two words each
-     * (the CAP_ numbers above), which the thread holds in its user
-     * namespace. `cap_prm` and `cap_eff` are the permitted and effective
-     * sets while `caps_own` is set. Until a call first changes them it is
-     * clear, and the thread holds what its effective uid gives it, every
-     * capability for root and none for another (`cap_word`), as the record
-     * of zeros the kernel starts its first process with holds them.
-     * `bset_lost` are those dropped from the bounding set, which no exec
-     * gives back; `cap_inh` and `cap_amb` the inheritable and ambient sets,
-     * the ambient one within the inheritable and the permitted sets; and
-     * `securebits` the SECBIT_ flags. A record of zeros has a full bounding
-     * set and no inheritable, ambient or secure bit. An exec, the calls
-     * that set user ids and capset change them as Linux's commoncap.c does
-     * (syscall_proc.c); a fork passes them on (`fork_ids`), and making or
-     * joining a user namespace gives every capability there
-     * (`ns_caps_fill`). */
-    uint32_t caps_own;
-    uint32_t cap_prm[2];
-    uint32_t cap_eff[2];
-    uint32_t bset_lost[2];
-    uint32_t cap_inh[2];
-    uint32_t cap_amb[2];
-    uint32_t securebits;
     /* Set while a parent that made this process with CLONE_VFORK waits for
      * it to call execve or end; cleared, and the parent woken, at the one or
      * the other (`proc_vfork_release`). */
@@ -975,14 +901,13 @@ struct process {
      * exec keeps them. */
     struct seccomp_filter *seccomp;
     uint32_t seccomp_mode;
-    /* The namespaces (ns.h): its user namespace and its PID namespace, NULL
-     * for the first, its numbers in each PID namespace it is in below the
-     * first, by level, and the set of its other namespaces, NULL for the
-     * first set. A fork passes them on (`ns_fork`). Below the first PID
-     * namespace, `pid_keep` is the memory, taken at the fork, that keeps its
-     * numbers after it is reaped while a group or a session has its ID
-     * (ns.c). */
-    struct userns *userns;
+    /* The namespaces (ns.h) but the user namespace, which is the
+     * credentials': its PID namespace, NULL for the first, its numbers in
+     * each PID namespace it is in below the first, by level, and the set of
+     * its other namespaces, NULL for the first set. A fork passes them on
+     * (`ns_fork`). Below the first PID namespace, `pid_keep` is the memory,
+     * taken at the fork, that keeps its numbers after it is reaped while a
+     * group or a session has its ID (ns.c). */
     struct pidns *pidns;
     uint32_t nspid[NS_LEVELS];
     struct pid_held *pid_keep;
@@ -1498,63 +1423,14 @@ int proc_is_kthread(const process_t *p);
  * the big kernel lock. */
 void proc_exchange_pids(process_t *a, process_t *b);
 
-/** Give `p` a new credential identity, `cred_id`, after a change of its
- * credentials or at its start, as Linux's commit_creds installs a new
- * struct cred. Any context. */
-void proc_cred_commit(process_t *p);
-
-/**
- * A new list of `n` supplementary groups, at most NGROUPS_MAX, with one
- * reference and its `gid` for the caller to fill and then sort
- * (`proc_groups_sort`); NULL when memory is short or `n` is too many. `n`
- * of 0 gives a list with no entry.
+/** Charge the record of `p` to the user `uid`, under the big kernel lock,
+ * before `p` takes credentials with that real uid. Return 0, or -1 without a
+ * change if a new user's count cannot be allocated. Every allocated record
+ * counts until free_process, including a fork in build.
  */
-struct group_list *proc_groups_alloc(uint32_t n);
+int proc_charge_user(process_t *p, uint32_t uid);
 
-/** Sort the gids of `list`, which no thread uses yet. */
-void proc_groups_sort(struct group_list *list);
-
-/** Make `list`, whose reference the caller gives, `p`'s supplementary
- * groups, and drop the reference to the list it had. NULL for none. Under
- * the big lock, by `p` itself or before `p` runs. */
-void proc_groups_set(process_t *p, struct group_list *list);
-
-/** Take a reference to `list`, which may be NULL, and return it. */
-struct group_list *proc_groups_get(struct group_list *list);
-
-/** Drop a reference to `list`, which may be NULL; the last frees it. Any
- * context. */
-void proc_groups_put(struct group_list *list);
-
-/** Whether the kernel gid `gid` is among `p`'s supplementary groups,
- * searched by halves, as Linux's groups_search. Inline, so that the host
- * tests that compile the file access checks need no stub of it. */
-static __inline__ int proc_in_groups(const process_t *p, uint32_t gid)
-{
-    uint32_t lo = 0, hi = p->ngroups;
-
-    while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2u;
-
-        if (p->groups[mid] == gid) {
-            return 1;
-        }
-        if (p->groups[mid] < gid) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
-    }
-    return 0;
-}
-
-/** Change the real uid and its record count, under the big kernel lock.
- * Return 0, or -1 without a change if a new user's count cannot be allocated.
- * Every allocated record counts until free_process, including a fork in build.
- */
-int proc_set_ruid(process_t *p, uint32_t uid);
-
-/** Records charged to p's real uid, under the big kernel lock. */
+/** Records charged to the user p's is, under the big kernel lock. */
 uint32_t proc_user_records(const process_t *p);
 
 /** Refresh membership after changing a deadline, alarm or state. The
@@ -1649,28 +1525,76 @@ uint32_t proc_work_count(unsigned int index);
  * stack. */
 isr_params_t *proc_user_frame(const process_t *t);
 
-/* Word `w` of thread `p`'s effective set, as `cap_eff_word` (ns.h) gives
- * it: the stored set once a call has changed it (`caps_own`), and before
- * that every capability for an effective user ID of 0 and none for another.
- * A macro, so that the host tests that compile the callers below without
- * ns.c need no stub of it. */
-#define proc_cap_eff(p, w) \
-    ((p)->caps_own ? (p)->cap_eff[w] : (p)->euid == 0 ? CAP_FULL_WORD(w) : 0u)
+/* The bits of `fs_own`: the file-system user or group id was set apart from
+ * the effective one. */
+#define PROC_FSUID_OWN 1u
+#define PROC_FSGID_OWN 2u
 
-/* Word `w` of thread `p`'s permitted set in the first user namespace, as
- * `proc_cap_eff` gives the effective one. */
-#define proc_cap_prm(p, w) \
-    ((p)->caps_own ? (p)->cap_prm[w] : (p)->euid == 0 ? CAP_FULL_WORD(w) : 0u)
+/* The credentials of thread `p`, which another thread reads in a read section
+ * of RCU and does not use past it, as Linux's `__task_cred`. */
+#define proc_cred(p) (*(const struct cred *const volatile *)&(p)->cred)
+
+/** The file-system user id of `c`: the effective one unless setfsuid set one
+ * apart. */
+static __inline__ uint32_t cred_fsuid(const struct cred *c)
+{
+    return (c->fs_own & PROC_FSUID_OWN) ? c->fsuid : c->euid;
+}
+
+/** The file-system group id of `c`, as `cred_fsuid` gives the user id. */
+static __inline__ uint32_t cred_fsgid(const struct cred *c)
+{
+    return (c->fs_own & PROC_FSGID_OWN) ? c->fsgid : c->egid;
+}
+
+/** Whether the kernel gid `gid` is among the supplementary groups of `c`,
+ * searched by halves, as Linux's groups_search. Inline, so that the host
+ * tests that compile the file access checks need no stub of it. */
+static __inline__ int cred_in_groups(const struct cred *c, uint32_t gid)
+{
+    uint32_t lo = 0, hi = c->ngroups;
+
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+
+        if (c->groups[mid] == gid) {
+            return 1;
+        }
+        if (c->groups[mid] < gid) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return 0;
+}
+
+/** Word `w` of the effective set of `c`, in the first user namespace, as
+ * `cap_eff_word` (ns.h) gives it in any: the stored set once a call has
+ * changed it (`caps_own`), and before that every capability for an effective
+ * user ID of 0 and none for another. Inline, so that the host tests that
+ * compile the callers below without ns.c need no stub of it. */
+static __inline__ uint32_t cred_cap_eff(const struct cred *c, uint32_t w)
+{
+    return c->caps_own ? c->cap_eff[w] : c->euid == 0 ? CAP_FULL_WORD(w) : 0u;
+}
+
+/** Word `w` of the permitted set of `c` in the first user namespace, as
+ * `cred_cap_eff` gives the effective one. */
+static __inline__ uint32_t cred_cap_prm(const struct cred *c, uint32_t w)
+{
+    return c->caps_own ? c->cap_prm[w] : c->euid == 0 ? CAP_FULL_WORD(w) : 0u;
+}
 
 /**
- * Whether thread `a` holds, in its permitted set, or in its effective one
- * when `eff`, every capability thread `t` permits, both in one user
- * namespace: what Linux's `cap_ptrace_access_check` asks before it lets a
- * caller without CAP_SYS_PTRACE inspect another process, so that a thread
- * that gave up capabilities reaches no process that keeps them. `eff` is
- * for a check by the file-system ids, PTRACE_MODE_FSCREDS.
+ * Whether `a` holds, in its permitted set, or in its effective one when
+ * `eff`, every capability `t` permits, both in one user namespace: what
+ * Linux's `cap_ptrace_access_check` asks before it lets a caller without
+ * CAP_SYS_PTRACE inspect another process, so that a thread that gave up
+ * capabilities reaches no process that keeps them. `eff` is for a check by
+ * the file-system ids, PTRACE_MODE_FSCREDS.
  */
-static __inline__ int proc_caps_cover(const process_t *a, const process_t *t, int eff)
+static __inline__ int cred_caps_cover(const struct cred *a, const struct cred *t, int eff)
 {
     uint32_t w;
 
@@ -1678,35 +1602,77 @@ static __inline__ int proc_caps_cover(const process_t *a, const process_t *t, in
         return 0;
     }
     for (w = 0; w < 2; w++) {
-        uint32_t held = eff ? proc_cap_eff(a, w) : proc_cap_prm(a, w);
+        uint32_t held = eff ? cred_cap_eff(a, w) : cred_cap_prm(a, w);
 
-        if (proc_cap_prm(t, w) & ~held) {
+        if (cred_cap_prm(t, w) & ~held) {
             return 0;
         }
     }
     return 1;
 }
 
-/* Whether thread `p` holds the capability `cap` in the first user
- * namespace, Linux's `capable` for `p`: in its effective set, with that
- * namespace its own. A process of another namespace holds capabilities only
- * over what its namespace owns (`ns_capable`, ns.h). */
-#define proc_capable(p, cap) \
-    (!(p)->userns && (proc_cap_eff(p, (uint32_t)(cap) >> 5) & (1u << ((cap) & 31))) != 0)
+/** Whether the real, effective and saved user ids of `t` are all `uid`, and
+ * its three group ids all `gid`. */
+static __inline__ int cred_ids_all(const struct cred *t, uint32_t uid, uint32_t gid)
+{
+    return t->ruid == uid && t->euid == uid && t->suid == uid && t->rgid == gid && t->egid == gid &&
+           t->sgid == gid;
+}
+
+/** Whether the credentials of thread `t` let the running thread inspect it
+ * without CAP_SYS_PTRACE, as Linux's `__ptrace_may_access` asks beside
+ * whether `t` is dumpable: `t`'s ids are all the caller's real ones, or, with
+ * `fs`, its file-system ones, and the caller's permitted set, or with `fs`
+ * its effective one, covers `t`'s (`cred_caps_cover`). The caller looks at
+ * the dumpable flag after this, since a change of ids ends the flag before
+ * others see the ids (`cred_commit`). */
+static __inline__ int proc_cred_covers(const process_t *t, int fs)
+{
+    const struct cred *me = current_proc->cred, *c;
+    int ok;
+
+    rcu_read_lock();
+    c = proc_cred(t);
+    ok = cred_ids_all(c, fs ? cred_fsuid(me) : me->ruid, fs ? cred_fsgid(me) : me->rgid) &&
+         cred_caps_cover(me, c, fs);
+    rcu_read_unlock();
+    return ok;
+}
+
+/** Whether thread `p` holds the capability `cap` in the first user namespace,
+ * Linux's `capable` for `p`: in its effective set, with that namespace its
+ * own. A process of another namespace holds capabilities only over what its
+ * namespace owns (`ns_capable`, ns.h). */
+static __inline__ int proc_capable(const process_t *p, uint32_t cap)
+{
+    const struct cred *c;
+    int ok;
+
+    rcu_read_lock();
+    c = proc_cred(p);
+    ok = !c->userns && (cred_cap_eff(c, cap >> 5) & (1u << (cap & 31u))) != 0;
+    rcu_read_unlock();
+    return ok;
+}
 
 /* Whether thread `p` has privilege where no narrower capability applies:
  * CAP_SYS_ADMIN, held in the first user namespace (`proc_capable`). */
 #define proc_privileged(p) proc_capable(p, CAP_SYS_ADMIN)
 
-/* The bits of `fs_own`: the file-system user or group id was set apart from
- * the effective one. */
-#define PROC_FSUID_OWN 1u
-#define PROC_FSGID_OWN 2u
+/** The real user id of thread `p`, as Linux's task_uid. */
+static __inline__ uint32_t proc_ruid(const process_t *p)
+{
+    uint32_t uid;
 
-/* The file-system user and group ids of thread `p`: the effective ones
- * unless setfsuid or setfsgid set one apart. */
-#define proc_fsuid(p) (((p)->fs_own & PROC_FSUID_OWN) ? (p)->fsuid : (p)->euid)
-#define proc_fsgid(p) (((p)->fs_own & PROC_FSGID_OWN) ? (p)->fsgid : (p)->egid)
+    rcu_read_lock();
+    uid = proc_cred(p)->ruid;
+    rcu_read_unlock();
+    return uid;
+}
+
+/* The file-system user and group ids of the running thread. */
+#define current_fsuid() cred_fsuid(current_proc->cred)
+#define current_fsgid() cred_fsgid(current_proc->cred)
 
 /* Whether [addr, addr + len) lies in the kernel buffer the thread `p` has
  * opened to the user-copy checks (`user_window_open`). A macro, so that

@@ -1001,7 +1001,9 @@ static int procfs_may_read_mem(const process_t *p)
 static int procfs_may_trace(const process_t *p, int use_real)
 {
     process_t *c = current_proc;
+    const struct cred *mine, *its;
     uint32_t uid, gid, cap0;
+    int may;
 
     if (!c) {
         return 0;
@@ -1010,14 +1012,20 @@ static int procfs_may_trace(const process_t *p, int use_real)
         return 1;
     }
     cap0 = fs_access_caps(c, 0, use_real);
-    if (ns_capable_with(c, p->userns, (cap0 & (1u << CAP_SYS_PTRACE)) != 0)) {
+    if (ns_capable_with(c, proc_userns(p), (cap0 & (1u << CAP_SYS_PTRACE)) != 0)) {
         return 1;
     }
-    uid = use_real ? c->ruid : proc_fsuid(c);
-    gid = use_real ? c->rgid : proc_fsgid(c);
-    return uid == p->ruid && uid == p->euid && uid == p->suid && gid == p->rgid && gid == p->egid &&
-           gid == p->sgid && proc_dumpable(p) && c->userns == p->userns &&
-           !(cap_word(p, 0) & ~cap0) && !(cap_word(p, 1) & ~fs_access_caps(c, 1, use_real));
+    mine = c->cred;
+    uid = use_real ? mine->ruid : cred_fsuid(mine);
+    gid = use_real ? mine->rgid : cred_fsgid(mine);
+    rcu_read_lock();
+    its = proc_cred(p);
+    may = cred_ids_all(its, uid, gid) && mine->userns == its->userns &&
+          !(cred_cap_prm(its, 0) & ~cap0) &&
+          !(cred_cap_prm(its, 1) & ~fs_access_caps(c, 1, use_real));
+    rcu_read_unlock();
+    /* After the ids, as Linux: a change of them ends the flag first. */
+    return may && proc_dumpable(p);
 }
 
 uint32_t procfs_owner_mode(int procfile)
@@ -1048,7 +1056,7 @@ static int procfs_owner_may_open(int pid, int procfile, int flags)
         return 0;
     }
     want = (flags & 3) == 0 ? 0400u : (flags & 3) == 1 ? 0200u : 0600u;
-    return proc_fsuid(current_proc) == uid && (mode & want) == want;
+    return current_fsuid() == uid && (mode & want) == want;
 }
 
 int procfs_may_read(int pid)
@@ -3265,9 +3273,11 @@ static void ap_set(struct procfs_text *t, const char *name, uint64_t set)
     ap_ch(t, '\n');
 }
 
-/** Append "Name:" and the four ids of `ids`, a tab before each: the real,
- * effective, saved and file-system ones. */
-static void ap_ids(struct procfs_text *t, const char *name, const uint32_t ids[4])
+/** Append "Name:" and the four ids of `ids`, a tab before each, as `seen`
+ * gives each to the reader: the real, effective, saved and file-system
+ * ones. */
+static void ap_ids(struct procfs_text *t, const char *name, const uint32_t ids[4],
+                   uint32_t (*seen)(uint32_t id))
 {
     int i;
 
@@ -3275,27 +3285,27 @@ static void ap_ids(struct procfs_text *t, const char *name, const uint32_t ids[4
     ap_ch(t, ':');
     for (i = 0; i < 4; i++) {
         ap_ch(t, '\t');
-        ap_u32(t, ids[i]);
+        ap_u32(t, seen(ids[i]));
     }
     ap_ch(t, '\n');
 }
 
-/** The Uid and Gid lines of `p`: its real, effective, saved and
- * file-system ids, as the reader's user namespace sees them. */
-static void ap_cred_ids(struct procfs_text *t, const process_t *p)
+/** The Uid and Gid lines of the credentials `c`: the real, effective, saved
+ * and file-system ids, as the reader's user namespace sees them. */
+static void ap_cred_ids(struct procfs_text *t, const struct cred *c)
 {
-    uint32_t ids[4];
+    uint32_t uids[4], gids[4];
 
-    ids[0] = uid_seen(p->ruid);
-    ids[1] = uid_seen(p->euid);
-    ids[2] = uid_seen(p->suid);
-    ids[3] = uid_seen(proc_fsuid(p));
-    ap_ids(t, "Uid", ids);
-    ids[0] = gid_seen(p->rgid);
-    ids[1] = gid_seen(p->egid);
-    ids[2] = gid_seen(p->sgid);
-    ids[3] = gid_seen(proc_fsgid(p));
-    ap_ids(t, "Gid", ids);
+    uids[0] = c->ruid;
+    uids[1] = c->euid;
+    uids[2] = c->suid;
+    uids[3] = cred_fsuid(c);
+    gids[0] = c->rgid;
+    gids[1] = c->egid;
+    gids[2] = c->sgid;
+    gids[3] = cred_fsgid(c);
+    ap_ids(t, "Uid", uids, uid_seen);
+    ap_ids(t, "Gid", gids, gid_seen);
 }
 
 /** `head`, then the numbers of `p` in each PID namespace from the reader's
@@ -3401,6 +3411,7 @@ static void procfs_status_memory(struct procfs_text *t, struct mm *mm)
  * from Threads to the timed wakes. */
 static void procfs_status_rest(struct procfs_text *t, const process_t *p)
 {
+    const struct cred *c;
     uint64_t caps;
 
     ap_str(t, "Threads:\t");
@@ -3409,12 +3420,14 @@ static void procfs_status_rest(struct procfs_text *t, const process_t *p)
     ap_u32(t, KSIG_MAX);
     ap_ch(t, '\n');
     ap_signal_sets(t, p);
-    caps = (uint64_t)cap_eff_word(p, 1) << 32 | cap_eff_word(p, 0);
-    ap_set(t, "CapInh", (uint64_t)p->cap_inh[1] << 32 | p->cap_inh[0]);
-    ap_set(t, "CapPrm", caps | (uint64_t)cap_word(p, 1) << 32 | cap_word(p, 0));
+    c = proc_cred_get(p);
+    caps = (uint64_t)cred_cap_eff(c, 1) << 32 | cred_cap_eff(c, 0);
+    ap_set(t, "CapInh", (uint64_t)c->cap_inh[1] << 32 | c->cap_inh[0]);
+    ap_set(t, "CapPrm", caps | (uint64_t)cred_cap_prm(c, 1) << 32 | cred_cap_prm(c, 0));
     ap_set(t, "CapEff", caps);
-    ap_set(t, "CapBnd", (uint64_t)(CAP_HIGH_WORD & ~p->bset_lost[1]) << 32 | ~p->bset_lost[0]);
-    ap_set(t, "CapAmb", (uint64_t)p->cap_amb[1] << 32 | p->cap_amb[0]);
+    ap_set(t, "CapBnd", (uint64_t)(CAP_HIGH_WORD & ~c->bset_lost[1]) << 32 | ~c->bset_lost[0]);
+    ap_set(t, "CapAmb", (uint64_t)c->cap_amb[1] << 32 | c->cap_amb[0]);
+    cred_put(c);
     ap_str(t, "NoNewPrivs:\t");
     ap_u32(t, p->no_new_privs);
     ap_str(t, "\nSeccomp:\t");
@@ -3438,7 +3451,7 @@ static void procfs_status_rest(struct procfs_text *t, const process_t *p)
  * /proc/<pid>/status: the lines of Linux's that programs read, among them
  * the name, the state, the ids, the tracer, the memory in kilobytes, the
  * thread count and the signal sets. The fourth Uid and Gid columns are the
- * file-system ids (`proc_fsuid`, `proc_fsgid`). The capability sets are
+ * file-system ids (`cred_fsuid`, `cred_fsgid`). The capability sets are
  * those capget(2) reports (`cap_word`, `cap_eff_word`).
  * VmPeak is the present size, since the kernel keeps no peak of it; VmHWM
  * is the most pages the address space has had resident. RssAnon, RssFile
@@ -3456,6 +3469,7 @@ static void procfs_status_rest(struct procfs_text *t, const process_t *p)
 static int procfs_gen_status(struct procfs_text *t, int pid)
 {
     process_t *p = procfs_proc(pid);
+    const struct cred *cred;
     struct mm *mm;
     int umask;
     uint32_t i;
@@ -3490,14 +3504,16 @@ static int procfs_gen_status(struct procfs_text *t, int pid)
     ap_str(t, "\nTracerPid:\t");
     ap_u32(t, p->ptrace ? pid_seen(p->tracer) : 0u);
     ap_ch(t, '\n');
-    ap_cred_ids(t, p);
+    cred = proc_cred_get(p);
+    ap_cred_ids(t, cred);
     ap_str(t, "FDSize:\t");
     ap_u32(t, procfs_fd_size(p));
     ap_str(t, "\nGroups:\t");
-    for (i = 0; i < p->ngroups; i++) {
-        ap_u32(t, gid_seen(p->groups[i]));
+    for (i = 0; i < cred->ngroups; i++) {
+        ap_u32(t, gid_seen(cred->groups[i]));
         ap_ch(t, ' ');
     }
+    cred_put(cred);
     ap_ns_pids(t, "\nNStgid:\t", p->tg->leader ? p->tg->leader : p);
     ap_ns_pids(t, "\nNSpid:\t", p);
     ap_str(t, "\nNSpgid:\t");
@@ -9872,7 +9888,7 @@ static const struct file_ops procfs_pciconfig_ops = {procfs_pciconfig_read,
 static int sysfs_file_may(uint32_t mode, int acc)
 {
     uint32_t want = acc == 0 ? 4u : acc == 1 ? 2u : 6u;
-    uint32_t bits = proc_fsuid(current_proc) == 0 ? mode >> 6 : mode;
+    uint32_t bits = current_fsuid() == 0 ? mode >> 6 : mode;
 
     if ((want & ~bits & 7u) == 0) {
         return 1;
@@ -10450,8 +10466,10 @@ int procfs_pid_owner(int pid, uint32_t mode, uint32_t *uid, uint32_t *gid)
     own = p->mm && p->mm->dumpable == 1u;
     task_unlock(p, flags);
     if (mode == 0040555u || own) {
-        *uid = p->euid;
-        *gid = p->egid;
+        rcu_read_lock();
+        *uid = proc_cred(p)->euid;
+        *gid = proc_cred(p)->egid;
+        rcu_read_unlock();
     }
     return 0;
 }
@@ -11032,6 +11050,7 @@ static int32_t procfs_idmap_write(fd_entry_t *e, const char __user *buf, uint32_
 {
     struct procfs_file *f = (struct procfs_file *)e->priv;
     process_t *p = procfs_proc(f->origin_pid);
+    struct userns *ns;
     char *text;
     int32_t rc;
 
@@ -11041,14 +11060,18 @@ static int32_t procfs_idmap_write(fd_entry_t *e, const char __user *buf, uint32_
     if (e->ofd->offset != 0 || count >= IDMAP_WRITE_MAX) {
         return -EINVAL;
     }
+    ns = proc_userns(p);
+    ns_get(&ns->c); /* the copy may sleep, and the process end */
     text = kmalloc(count + 1u);
     if (!text) {
-        return -ENOMEM;
+        rc = -ENOMEM;
+    } else if (copy_from_user(text, buf, count) != 0) {
+        rc = -EFAULT;
+    } else {
+        rc = ns_map_write(ns, idmap_which(f->origin_file), text, count, current_proc);
     }
-    rc = copy_from_user(text, buf, count) != 0
-             ? -EFAULT
-             : ns_map_write(proc_userns(p), idmap_which(f->origin_file), text, count, current_proc);
     kfree(text);
+    ns_put(&ns->c);
     return rc;
 }
 
@@ -11187,7 +11210,7 @@ static int procfs_open_idmap(const struct vpath *vp, int file, int pid, int flag
         return -ENOENT;
     }
     if ((file == SYNTH_PROC_COMM || file == SYNTH_PROC_SCHED || file == SYNTH_PROC_AUTOGROUP) &&
-        !proc_capable(current_proc, CAP_DAC_OVERRIDE) && proc_fsuid(current_proc) != uid) {
+        !proc_capable(current_proc, CAP_DAC_OVERRIDE) && current_fsuid() != uid) {
         return -EACCES;
     }
     f = kzalloc(sizeof(*f));
@@ -11246,8 +11269,7 @@ static int procfs_open_oom(const struct vpath *vp, int pid, int flags)
     if (procfs_oom_owner(pid, &uid, &gid) != 0) {
         return -ENOENT;
     }
-    if (acc != 0 && !proc_capable(current_proc, CAP_DAC_OVERRIDE) &&
-        proc_fsuid(current_proc) != uid) {
+    if (acc != 0 && !proc_capable(current_proc, CAP_DAC_OVERRIDE) && current_fsuid() != uid) {
         return -EACCES;
     }
     f = kzalloc(sizeof(*f));
@@ -11967,6 +11989,7 @@ static int sysctl_top(int entry)
 static int sysctl_may(int entry, unsigned op, const struct userns *uns)
 {
     const process_t *p = current_proc;
+    const struct cred *c = p->cred;
     unsigned mode = synth_sys_mode(entry);
     int top = sysctl_top(entry);
     uint32_t i;
@@ -11979,13 +12002,13 @@ static int sysctl_may(int entry, unsigned op, const struct userns *uns)
         }
         mode = ns_capable(p, uns, CAP_SYS_RESOURCE) ? ((mode >> 6) & 7) * 0111 : 0444;
     }
-    if (p->euid == 0) {
+    if (c->euid == 0) {
         mode >>= 6;
     } else {
-        int root_group = p->egid == 0;
+        int root_group = c->egid == 0;
 
-        for (i = 0; i < p->ngroups && !root_group; i++) {
-            root_group = p->groups[i] == 0;
+        for (i = 0; i < c->ngroups && !root_group; i++) {
+            root_group = c->groups[i] == 0;
         }
         if (root_group) {
             mode >>= 3;

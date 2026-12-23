@@ -191,7 +191,8 @@ extern struct ipcns init_ipcns;
 extern struct cgroupns init_cgroupns;
 
 /** The namespaces of `p`, the first of their kinds where `p` has none of
- * its own. */
+ * its own. The user namespace of another thread is good while the caller,
+ * in a read section of RCU, sleeps nowhere (`proc_cred`). */
 struct userns *proc_userns(const process_t *p);
 struct pidns *proc_pidns(const process_t *p);
 struct mntns *proc_mntns(const process_t *p);
@@ -444,24 +445,17 @@ void ns_release(process_t *p);
 uint32_t cap_word(const process_t *p, uint32_t i);
 
 /** Word `i` of `p`'s effective set, as `cap_word` gives the permitted one,
- * and `proc_cap_eff` in the first user namespace. */
+ * and `cred_cap_eff` in the first user namespace. */
 uint32_t cap_eff_word(const process_t *p, uint32_t i);
 
 /** Whether `p` holds the capability `cap`, 0 to CAP_LAST_CAP, in its
  * effective set (`cap_eff_word`), in its own user namespace. */
 int cap_holds(const process_t *p, uint32_t cap);
 
-/** Store `p`'s permitted and effective sets as `cap_word` and
+/** Store the permitted and effective sets of the copy `c` as `cap_word` and
  * `cap_eff_word` give them, and set `caps_own`, before a call changes them;
- * nothing for a thread whose sets are stored already. */
-void cap_own(process_t *p);
-
-/** Give `p` every capability in its user namespace, whatever its ids there,
- * permitted, effective and bounding, empty inheritable and ambient sets and
- * no securebits, as making or joining one does on Linux's
- * `set_cred_user_ns`, and so a new credential identity
- * (`proc_cred_commit`). */
-void ns_caps_fill(process_t *p);
+ * nothing for credentials whose sets are stored already. */
+void cap_own(struct cred *c);
 
 /**
  * unshare(2) takes the flags. CLONE_NEWUSER gives the caller, which must be

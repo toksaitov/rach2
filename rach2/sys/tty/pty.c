@@ -379,8 +379,8 @@ static struct pty *pty_alloc(struct pts *s, int first)
     s->pairs++;
     p->index = i;
     p->locked = 1; /* unlockpt() (TIOCSPTLCK 0) must run before pts open */
-    p->node.uid = o->uid >= 0 ? (uint32_t)o->uid : current_proc ? proc_fsuid(current_proc) : 0;
-    p->node.gid = o->gid >= 0 ? (uint32_t)o->gid : current_proc ? proc_fsgid(current_proc) : 0;
+    p->node.uid = o->uid >= 0 ? (uint32_t)o->uid : current_proc ? current_fsuid() : 0;
+    p->node.gid = o->gid >= 0 ? (uint32_t)o->gid : current_proc ? current_fsgid() : 0;
     p->node.atime = p->node.mtime = pty_now();
     p->node.mode = o->mode;
     tty_init(&p->slave, pty_slave_sink, p);

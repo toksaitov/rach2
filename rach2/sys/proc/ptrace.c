@@ -157,7 +157,7 @@ static int ptrace_stop(uint32_t status, const struct k_siginfo *info)
     k_memset(&chld, 0, sizeof(chld));
     chld.code = CLD_TRAPPED;
     chld.pid = pid_seen_by(tracer, self->pid);
-    chld.uid = ns_uid_from_kernel(proc_userns(tracer), self->ruid);
+    chld.uid = ns_uid_from_kernel(proc_userns(tracer), proc_ruid(self));
     chld.status = (int32_t)((status >> 8) & 0xFF);
     signal_post_info(tracer, SIGCHLD, &chld);
     wq_wake_all(&tracer->tg->chld);
@@ -209,7 +209,7 @@ static int ptrace_notify(uint32_t status)
     k_memset(&info, 0, sizeof(info));
     info.code = (int32_t)((status >> 8) & 0xFFFFu);
     info.pid = pid_seen_by(self, self->pid);
-    info.uid = ns_uid_from_kernel(proc_userns(self), self->ruid);
+    info.uid = ns_uid_from_kernel(proc_userns(self), proc_ruid(self));
     siginfo_pack(&info, SIL_KILL);
     return ptrace_stop(status, &info);
 }
@@ -250,7 +250,7 @@ static void tracer_info(struct k_siginfo *info)
     info->code = SI_USER;
     if (tracer) {
         info->pid = pid_seen_by(self, self->tracer);
-        info->uid = ns_uid_from_kernel(proc_userns(self), tracer->ruid);
+        info->uid = ns_uid_from_kernel(proc_userns(self), proc_ruid(tracer));
     }
 }
 
@@ -656,7 +656,7 @@ static void ptrace_unpark(process_t *t)
 /**
  * Whether every live thread of the thread group `tg` holds CAP_SYS_PTRACE
  * or, when `covered` is not NULL, is permitted each capability that thread is
- * (`proc_caps_cover`). A process traces as a whole, since each of its threads
+ * (`cred_caps_cover`). A process traces as a whole, since each of its threads
  * may make the tracer's requests, so it is as privileged as its least
  * privileged live thread; a leader that has ended keeps its record and its
  * credentials, and does not count. A group with no live thread is not
@@ -671,8 +671,8 @@ static int group_privileged(const struct tgroup *tg, const process_t *covered)
     tgroup_for_each(t, tg)
     {
         if (t->state != PROC_ZOMBIE && t->state != PROC_UNUSED) {
-            privileged =
-                proc_capable(t, CAP_SYS_PTRACE) || (covered && proc_caps_cover(t, covered, 0));
+            privileged = proc_capable(t, CAP_SYS_PTRACE) ||
+                         (covered && cred_caps_cover(proc_cred(t), proc_cred(covered), 0));
             if (!privileged) {
                 break;
             }
@@ -694,7 +694,7 @@ int ptrace_tracer_privileged(const process_t *t)
  * caller's process needs privilege (`group_privileged`), or the caller its real
  * user ID equal to each of `t`'s three user IDs and its real group ID to each
  * of `t`'s three group IDs, `t` dumpable and `t` permitted no capability the
- * caller's permitted set lacks (`proc_caps_cover`), as Linux's
+ * caller's permitted set lacks (`proc_cred_covers`), as Linux's
  * `__ptrace_may_access` and `cap_ptrace_access_check` require when the caller
  * lacks CAP_SYS_PTRACE: a root thread that gave up its capabilities may not
  * trace one that has them. Such a caller may not attach to a thread inside
@@ -717,10 +717,7 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
         return -EPERM;
     }
     if (!group_privileged(current_proc->tg, NULL) &&
-        (current_proc->ruid != t->ruid || current_proc->ruid != t->euid ||
-         current_proc->ruid != t->suid || current_proc->rgid != t->rgid ||
-         current_proc->rgid != t->egid || current_proc->rgid != t->sgid || !proc_dumpable(t) ||
-         !proc_caps_cover(current_proc, t, 0))) {
+        (!proc_cred_covers(t, 0) || !proc_dumpable(t))) {
         return -EPERM;
     }
     if (seize && (opts & ~(unsigned long)PTRACE_O_MASK)) {
@@ -737,7 +734,7 @@ static int ptrace_attach(process_t *t, int seize, unsigned long opts)
         k_memset(&info, 0, sizeof(info));
         info.code = SI_USER;
         info.pid = pid_seen_by(t, current_proc->tgid);
-        info.uid = ns_uid_from_kernel(proc_userns(t), current_proc->ruid);
+        info.uid = ns_uid_from_kernel(proc_userns(t), current_proc->cred->ruid);
         signal_post_thread(t, SIGSTOP, &info);
     }
     ptrace_unpark(t);

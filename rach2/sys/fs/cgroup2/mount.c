@@ -387,7 +387,7 @@ static int cg2_mkdir(struct vfs_mount *mnt, void *dir, const char *name, uint32_
     if (rc) {
         return rc;
     }
-    rc = make_nodes(child, mode & 07777u, proc_fsuid(current_proc), proc_fsgid(current_proc));
+    rc = make_nodes(child, mode & 07777u, current_fsuid(), current_fsgid());
     if (rc) {
         (void)cgroup_remove(child);
     }

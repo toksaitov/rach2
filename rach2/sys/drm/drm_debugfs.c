@@ -251,7 +251,7 @@ static int32_t clients_show(void *data, char *buf, uint32_t cap)
         emit_d(&e, minor, 3, 0);
         emit_str(&e, drm_is_current_master(f) ? "   y" : "   n");
         emit_str(&e, f->authenticated ? "    y " : "    n ");
-        emit_d(&e, p ? (int32_t)p->euid : 0, 5, 0);
+        emit_d(&e, p ? (int32_t)proc_cred(p)->euid : 0, 5, 0);
         emit_str(&e, " ");
         emit_u(&e, f->magic, 10);
         emit_str(&e, "\n");

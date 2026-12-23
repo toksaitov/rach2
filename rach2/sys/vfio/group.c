@@ -829,7 +829,7 @@ static int32_t store_type(void *obj, int arg, const char *buf, uint32_t len)
     int keep;
 
     (void)obj;
-    if (current_proc->userns || !cap_holds(current_proc, CAP_SYS_ADMIN) ||
+    if (current_proc->cred->userns || !cap_holds(current_proc, CAP_SYS_ADMIN) ||
         !cap_holds(current_proc, CAP_SYS_RAWIO)) {
         return -EACCES;
     }

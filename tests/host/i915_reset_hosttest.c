@@ -296,6 +296,7 @@ int copy_to_user(void __user *dst, const void *src, size_t n)
 }
 
 /* The process that calls, and the clock. */
+static struct cred caller_cred;
 static process_t caller;
 struct percpu cpu_table[NR_CPUS];
 static struct i915_model *bus;
@@ -533,7 +534,9 @@ static struct drm_i915_private *fresh(struct i915_model *m)
     submit_after = -1;
     parks = unparks = fences_restored = 0;
     memset(&caller, 0, sizeof(caller));
-    caller.euid = 1000;
+    memset(&caller_cred, 0, sizeof(caller_cred));
+    caller.cred = &caller_cred;
+    caller_cred.euid = 1000;
     caller.pid = 42;
     memcpy(caller.comm, "glxgears", 9);
     cpu_table[0].current = &caller;
@@ -692,15 +695,15 @@ static uint32_t beat_until_hung(uint32_t limit_ms, uint32_t *hung)
 static struct drm_i915_reset_stats stats_of(struct drm_file *file, uint32_t id)
 {
     struct drm_i915_reset_stats rs;
-    uint32_t euid = caller.euid;
+    uint32_t euid = caller_cred.euid;
 
     memset(&rs, 0, sizeof(rs));
     rs.ctx_id = id;
-    caller.euid = 0;
+    caller_cred.euid = 0;
     if (i915_gem_context_reset_stats_ioctl(&dev.drm, &rs, file) < 0) {
         rs.reset_count = rs.batch_active = rs.batch_pending = 0xffffffffu;
     }
-    caller.euid = euid;
+    caller_cred.euid = euid;
     return rs;
 }
 
@@ -1384,9 +1387,9 @@ static void row_ban(void)
     idd = make_context(&file_a);
     CHECK("ban: an unbannable context needs privilege",
           ctx_set(idd, I915_CONTEXT_PARAM_BANNABLE, 0, 0) == -EPERM);
-    caller.euid = 0;
+    caller_cred.euid = 0;
     CHECK("ban: made unbannable", ctx_set(idd, I915_CONTEXT_PARAM_BANNABLE, 0, 0) == 0);
-    caller.euid = 1000;
+    caller_cred.euid = 1000;
     d = engine_of(&file_a, idd, I915_RCS0);
     for (i = 0, ok = 1; i < 4; i++) {
         rq = hang_once(d);

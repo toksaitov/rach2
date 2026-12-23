@@ -210,7 +210,7 @@ static const struct pin_holder follower = {on_release, &holder_count, 0, on_forg
  * with no limit when `pages` is 0xFFFFFFFF. */
 static void memlock(uint32_t pages)
 {
-    proc_a.euid = pages == 0xFFFFFFFFu ? 0 : 1000;
+    proc_a_cred.euid = pages == 0xFFFFFFFFu ? 0 : 1000;
     proc_a.rlim[RLIM_MEMLOCK].cur =
         pages == 0xFFFFFFFFu ? RLIM_INFINITY : (unsigned long)pages * PAGE_SIZE;
 }
