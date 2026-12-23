@@ -53,8 +53,14 @@
 /* How long after its start the program goes on. */
 #define LIMIT_MS 120000u
 
+struct disk_sample {
+    uint64_t reads;  /* sectors read */
+    uint64_t writes; /* sectors written */
+    unsigned long busy; /* requests in progress */
+};
+
 struct reader {
-    uint64_t seen;   /* the sectors transferred at the last look */
+    struct disk_sample seen; /* disk counts at the last look */
     uint64_t others; /* those of others since the last quiet time */
     uint64_t bytes;  /* read from files since the start */
     uint64_t looked; /* `bytes` at the last look at the memory */
@@ -66,6 +72,7 @@ struct reader {
     unsigned errors;  /* files whose reads failed */
     unsigned waits;   /* times it gave way */
     unsigned waited;  /* milliseconds it gave way */
+    int trace;       /* print each pause and unsuccessful rest */
 };
 
 static unsigned char buffer[CHUNK];
@@ -99,17 +106,17 @@ static int is_partition(const char *name, const char *disk)
 
 /**
  * Give the sectors that the whole disks have transferred since the boot,
- * and in `*busy` the requests in progress on them. A partition's line,
+ * and the requests in progress, in `*sample`. A partition's line,
  * whose name begins with its disk's, and a loop device's count what the
- * disk's line counts too. Returns UINT64_MAX when no disk can be read.
+ * disk's line counts too. Returns -1 when no disk can be read, otherwise 0.
  */
-static uint64_t disk_sectors(unsigned long *busy)
+static int disk_sample(struct disk_sample *sample)
 {
     char line[512], name[64], disk[64] = "";
-    uint64_t sum = 0;
+    int rc = 0;
     FILE *f = fopen("/proc/diskstats", "r");
 
-    *busy = 0;
+    memset(sample, 0, sizeof(*sample));
     while (f && fgets(line, sizeof(line), f)) {
         uint64_t reads, writes;
         unsigned long flight;
@@ -120,16 +127,17 @@ static uint64_t disk_sectors(unsigned long *busy)
             continue;
         }
         strcpy(disk, name);
-        sum += reads + writes;
-        *busy += flight;
+        sample->reads += reads;
+        sample->writes += writes;
+        sample->busy += flight;
     }
     if (!f || !*disk || ferror(f)) {
-        sum = UINT64_MAX;
+        rc = -1;
     }
     if (f) {
         fclose(f);
     }
-    return sum;
+    return rc;
 }
 
 /** Say whether a quarter of the memory is free. False when /proc/meminfo
@@ -150,6 +158,26 @@ static int memory_is_plenty(void)
     return total && spare >= total / 4;
 }
 
+/** Give the sectors transferred between two looks at the disks. */
+static uint64_t transferred(const struct disk_sample *was, const struct disk_sample *now)
+{
+    return now->reads - was->reads + now->writes - was->writes;
+}
+
+/** Trace the conditions of a pause or a rest that was not quiet. */
+static void trace_activity(const struct reader *r, const char *event,
+                           const struct disk_sample *was, uint64_t elapsed,
+                           uint64_t own, uint64_t others, int late)
+{
+    if (r->trace) {
+        fprintf(stderr,
+                "read-ahead: %s: busy %lu, read %" PRIu64 ", wrote %" PRIu64
+                " sectors, own %" PRIu64 ", others %" PRIu64 ", late %d, %" PRIu64 " ms\n",
+                event, r->seen.busy, r->seen.reads - was->reads, r->seen.writes - was->writes,
+                own, others, late, elapsed);
+    }
+}
+
 /**
  * Sleep until the disks have rested from others' transfers for QUIET_MS and the
  * sleep has ended on time. Returns 0, or -1 as soon as memory is no longer
@@ -158,11 +186,11 @@ static int memory_is_plenty(void)
 static int wait_quiet(struct reader *r)
 {
     const struct timespec rest = {0, QUIET_MS * 1000000L};
-    unsigned long busy;
-    uint64_t was, start;
+    struct disk_sample was;
+    uint64_t start, elapsed, others;
+    int late;
 
-    r->seen = disk_sectors(&busy);
-    if (r->seen == UINT64_MAX) {
+    if (disk_sample(&r->seen) != 0) {
         return -2;
     }
     do {
@@ -176,11 +204,16 @@ static int wait_quiet(struct reader *r)
         if (r->at >= r->end) {
             return -3;
         }
-        r->seen = disk_sectors(&busy);
-        if (r->seen == UINT64_MAX) {
+        if (disk_sample(&r->seen) != 0) {
             return -2;
         }
-    } while (busy || r->seen - was > OTHERS || r->at - start > QUIET_MS + LATE_MS);
+        elapsed = r->at - start;
+        others = transferred(&was, &r->seen);
+        late = elapsed > QUIET_MS + LATE_MS;
+        if (r->seen.busy || others > OTHERS || late) {
+            trace_activity(r, "rest", &was, elapsed, 0, others, late);
+        }
+    } while (r->seen.busy || others > OTHERS || late);
     r->others = 0;
     return 0;
 }
@@ -193,17 +226,20 @@ static int wait_quiet(struct reader *r)
  */
 static int give_way(struct reader *r, uint64_t own)
 {
-    unsigned long busy;
-    uint64_t now = disk_sectors(&busy), read = now - r->seen, start = now_ms();
-    int rc, late = start - r->at > LATE_MS;
+    struct disk_sample was = r->seen;
+    uint64_t read, start, elapsed;
+    int rc, late;
 
-    if (now == UINT64_MAX) {
+    if (disk_sample(&r->seen) != 0) {
         return -2;
     }
+    read = transferred(&was, &r->seen);
+    start = now_ms();
+    elapsed = start - r->at;
+    late = elapsed > LATE_MS;
     if (start >= r->end) {
         return -3;
     }
-    r->seen = now;
     r->at = start;
     r->others += read > own ? read - own : 0;
     if (r->bytes - r->looked >= MEMORY_STEP) {
@@ -212,9 +248,10 @@ static int give_way(struct reader *r, uint64_t own)
             return -1;
         }
     }
-    if (!busy && !late && r->others <= OTHERS) {
+    if (!r->seen.busy && !late && r->others <= OTHERS) {
         return 0;
     }
+    trace_activity(r, "pause", &was, elapsed, own, r->others, late);
     rc = wait_quiet(r);
     r->waits++;
     r->waited += (unsigned)(now_ms() - start);
@@ -322,7 +359,6 @@ static int open_file(const char *path)
 static int read_file(struct reader *r, const char *path, uint64_t size, char *runs)
 {
     struct stat st;
-    unsigned long busy;
     char *run;
     int fd, rc = 0;
 
@@ -342,12 +378,12 @@ static int read_file(struct reader *r, const char *path, uint64_t size, char *ru
     r->files++;
     r->map = 0;
     /* The path's own blocks are not another's reads. */
-    r->seen = disk_sectors(&busy);
-    if (r->seen == UINT64_MAX) {
+    if (disk_sample(&r->seen) != 0) {
         close(fd);
         return -2;
     }
-    if (busy) {
+    if (r->seen.busy) {
+        trace_activity(r, "open pause", &r->seen, 0, 0, r->others, 0);
         rc = wait_quiet(r);
     }
     r->at = now_ms();
@@ -443,6 +479,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    r.trace = getenv("RACH2_READ_AHEAD_TRACE") != NULL;
     r.end = now_ms() + LIMIT_MS;
     rc = memory_is_plenty() ? wait_quiet(&r) : -1;
     for (i = 1; i < argc && rc >= 0; i++) {

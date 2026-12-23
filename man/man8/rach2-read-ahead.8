@@ -60,6 +60,13 @@ In
 .Dl rach2.desktop.readAhead = false;
 .Pp
 turns the service off at the next switch.
+.Sh ENVIRONMENT
+.Bl -tag -width RACH2_READ_AHEAD_TRACE
+.It Ev RACH2_READ_AHEAD_TRACE
+When set, print the disk counts and elapsed time for each pause and each
+rest that is not quiet.
+The counts are in sectors of 512 bytes.
+.El
 .Sh EXIT STATUS
 0 when the lists were read, or the memory or the two minutes ended the reading,
 or another account's service holds the lock; 1 when a list,
