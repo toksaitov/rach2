@@ -4128,7 +4128,7 @@ static int32_t uevent_pass(struct netlink_state *from, const uint8_t *buf, uint3
         int unicast = dst->pid != 0 && st->pid == dst->pid;
         struct nl_dgram *was = st->tail;
 
-        if (st->protocol != NETLINK_KOBJECT_UEVENT || st->seen != from->seen ||
+        if (st->protocol != NETLINK_KOBJECT_UEVENT || st->ns != from->ns ||
             (!unicast &&
              !(dst->group && dst->group <= 32 && (st->groups & GROUP_BIT(dst->group))))) {
             continue;
