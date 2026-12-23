@@ -29,3 +29,6 @@ The PC reset itself at 07:41, in the first minute of the first run on this head.
 | Named cases of memory, `memprobe-8192`, `zap-4096` and `textbusy` on the lock checker's kernels | 08:17 | all but `zap-8192`, whose long hold is `paging_rss_check`, which only that kernel makes |
 | `renlockmusl` on the lock checker's kernels, its disks in memory | 08:18 | passed on each architecture; no report in the first nine rows, whose console the stopped run kept, nor in 3000 rounds of the last, `freed`, by hand |
 | Power cuts of `ext2cut renames`, i686 | 08:19 | 2916 cuts at 1091 writes: `e2fsck -fn` passes and the volume mounts after each |
+| `namesmusl` on the lock checker's kernels, 5 minutes with memory full, both architectures | 08:23 | no wrong name, no report, both volumes clean |
+| `latemusl` (i686), `shmswapmusl`, `swapoffmusl` and `swapvmamusl` with two processors on the lock checker's kernels | 08:24 | all pass, no report |
+| Power cuts `ops-moves`, `moves`, `saves`, `names`, `places` and `rename_x86_64`, x86-64, seed 6315 | 08:27 | 10,042, 5394, 15,038, 3684 and 881 cuts, none loses a synced file or leaves a volume `e2fsck` complains of |
