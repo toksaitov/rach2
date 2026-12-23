@@ -528,6 +528,32 @@ int unix_snapshot(struct unix_row **rows)
 static const struct nla_policy policy[3] = {
     {GENL_NLA_UNSPEC, 0, 0}, {GENL_NLA_U32, 0, 0}, {GENL_NLA_STRING, 1, 16}};
 static struct genl_multicast_group groups[40];
+static int family_held;         /* the family's own lock is taken */
+static unsigned family_holds;   /* its takes */
+static unsigned family_forgets; /* the sockets whose close it heard of */
+
+/** Take the family's lock: a sleeping one, so never under net_lock, and never
+ * twice. */
+static void hold_family(void)
+{
+    CHECK(!lock_depth && !family_held);
+    family_held = 1;
+    ++family_holds;
+}
+
+/** Give the family's lock back. */
+static void drop_family(void)
+{
+    CHECK(!lock_depth && family_held);
+    family_held = 0;
+}
+
+/** Hear of a closed socket, under the family's lock. */
+static void forget_port(uint32_t portid)
+{
+    CHECK(!lock_depth && family_held && portid);
+    ++family_forgets;
+}
 
 /** Echo a validated scalar through the real unicast path. */
 static int echo(const struct genl_info *info)
@@ -535,7 +561,7 @@ static int echo(const struct genl_info *info)
     struct genl_msg msg;
     uint8_t buf[64];
 
-    CHECK(!lock_depth && info->cmd == 1 && info->userhdr[0] == 0x5a);
+    CHECK(!lock_depth && family_held && info->cmd == 1 && info->userhdr[0] == 0x5a);
     CHECK(info->attrs[1] && nla_get_u32(info->attrs[1]) == 0x12345678u);
     ++calls;
     genl_msg_init(&msg, buf, sizeof(buf));
@@ -548,7 +574,7 @@ static int echo(const struct genl_info *info)
 /** Return two pages with a stable cursor, the second completing the dump. */
 static int enumerate(struct genl_dump *dump, struct genl_msg *msg)
 {
-    CHECK(!lock_depth && dump->info.userhdr[0] == 0x5a);
+    CHECK(!lock_depth && family_held && dump->info.userhdr[0] == 0x5a);
     genl_msg_begin(msg, dump->info.family, 2, dump->info.seq, 0, 0);
     nla_put_u32(msg, 1, (uint32_t)dump->args[0]);
     genl_msg_end(msg);
@@ -559,13 +585,14 @@ static int enumerate(struct genl_dump *dump, struct genl_msg *msg)
 /** Count exactly one cleanup for each started dump. */
 static void finish_dump(struct genl_dump *dump)
 {
-    CHECK(!lock_depth && dump->args[0] == 2);
+    CHECK(!lock_depth && family_held && dump->args[0] == 2);
     ++completed;
 }
 
 /** Reject a semantic error with a borrowed explanation and byte offset. */
 static int reject(const struct genl_info *info)
 {
+    CHECK(family_held);
     *info->extack = "rejected test value";
     *info->bad_offset = 24;
     return -EINVAL;
@@ -575,7 +602,7 @@ static int reject(const struct genl_info *info)
 static int failed_dump(struct genl_dump *dump, struct genl_msg *msg)
 {
     (void)msg;
-    CHECK(!lock_depth && dump->args[0] == 0);
+    CHECK(!lock_depth && family_held && dump->args[0] == 0);
     return -EIO;
 }
 
@@ -590,7 +617,7 @@ static int empty_dump(struct genl_dump *dump, struct genl_msg *msg)
 /** Count cleanup of a failed or empty callback. */
 static void failed_done(struct genl_dump *dump)
 {
-    CHECK(!lock_depth && dump->args[0] == 0);
+    CHECK(!lock_depth && family_held && dump->args[0] == 0);
     ++failed_dumps;
 }
 
@@ -599,8 +626,9 @@ static const struct genl_ops operations[] = {{1, GENL_ADMIN_PERM, 0, echo, 0, 0}
                                              {3, 0, 0, reject, 0, 0},
                                              {4, 0, 0, 0, failed_dump, failed_done},
                                              {5, 0, 0, 0, empty_dump, failed_done}};
-static struct genl_family family = {"test_family", 0, 7,      1,  2, policy,
-                                    operations,    5, groups, 40, 0, 0};
+static struct genl_family family = {"test_family", 0,          7,      1,  2, policy,
+                                    operations,    5,          groups, 40, 0, forget_port,
+                                    hold_family,   drop_family};
 
 /** Build a request independently of generic message encoding. */
 static void make_request(unsigned type, unsigned cmd, unsigned flags, unsigned len)
@@ -1243,6 +1271,20 @@ static void ipv4_snapshots(void)
     card.ip = card.mask = 0;
 }
 
+/** The close of a generic socket tells the family once, under its lock. */
+static void close_told(void)
+{
+    struct socket c;
+    unsigned holds;
+
+    k_memset(&c, 0, sizeof(c));
+    CHECK(netlink_open(&c, NETLINK_GENERIC) == 0 && netlink_bind(&c, 99, 0) == 0);
+    holds = family_holds;
+    CHECK(!family_forgets);
+    netlink_close(&c);
+    CHECK(family_forgets == 1 && family_holds == holds + 1 && !family_held);
+}
+
 /** Register a family and run every row, releasing all sockets and storage. */
 int main(void)
 {
@@ -1295,6 +1337,7 @@ int main(void)
     link_gone_test(&watch);
     watch_stops_test(&watch);
     stats_test(&route);
+    close_told();
     old_id = family.id;
     genl_unregister_family(&family);
     CHECK(!family.id && !groups[39].id);

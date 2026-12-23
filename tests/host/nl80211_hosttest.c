@@ -6,15 +6,11 @@
  * host-deps: rach2/sys/network/wireless/elems.c
  * host-deps: rach2/sys/lib/kstring.c rach2/sys/lib/kctypes.c
  * host-deps: tests/host/compat/kheap_host.c tests/host/compat/spinlock_host.c
- * host-deps: tests/host/compat/park_host.c
+ * host-deps: tests/host/compat/mutex_none.c
  * host-cflags: -DTICK_HZ=1000
  * host-deps: rach2/sys/tick.c
  */
-/* nl80211's cancellations go through cancel_hook below, which stands in for
- * the worker's wait for a callback that is running. */
-#define wlan_cancel_work cancel_hook
 #include "../../rach2/sys/network/wireless/nl80211.c"
-#undef wlan_cancel_work
 #include "../../rach2/sys/network/socket/netlink.h"
 #include "../../rach2/sys/network/net.h"
 #include "../../rach2/sys/lib/kirq.h"
@@ -45,22 +41,10 @@ static uint64_t now = 1000;
 static uint32_t irq_flag = 1;
 static int privileged = 1;
 static int lock_depth;
-static int detach_in_wait;   /* the next wait detaches the second station */
-static int detach_after_run; /* and after its request has run */
-
-/* A request's handler runs on a stack of its own by `park_run`
- * (compat/park_host.c) when a row needs it to sleep while a detachment
- * runs. */
-int park_run(void (*fn)(void));
-int park_resume(void);
-int park_active(void);
-int park_waiting(void);
-void park(void);
-void wlan_cancel_work(struct wlan_work *work);
-static int park_in_cancel;          /* the parked handler's cancel sleeps */
-static int park_in_wait;            /* and its next wait, once it has */
-static int handler_first;           /* it wakes before the detachment */
-static struct wlan_work *cancelled; /* the work that cancel sleeps for */
+/* The wait, counted from 1, that detaches the second station before the
+ * worker runs, or after; 0 is none. */
+static int detach_in_wait;
+static int detach_after_run;
 
 uint64_t tick_count(void)
 {
@@ -147,48 +131,28 @@ void wlan_event(struct wlan *wlan, const struct wlan_event *event)
     }
 }
 
-/**
- * Stand in for wlan_cancel_work, whose wait for a running callback the
- * host build leaves out. A row may say that the worker, switched away after
- * it woke the parked handler and before it ended that request's callback,
- * is still inside it: the handler then parks in its cancel, and a
- * detachment that cancels the same work waits as well. When the callback
- * ends, the handler runs first if the row says so, up to its next sleep or
- * its end, and then the detachment goes on.
- */
-void cancel_hook(struct wlan_work *work)
+/** Detach the second station if this wait is the one `*when` counts down to,
+ * under the station's lock as an unregistration does. The lock's stand-in
+ * traps if the handler that waits still holds it. */
+static void detach_at(int *when)
 {
-    wlan_cancel_work(work);
-    if (park_in_cancel && park_active()) {
-        park_in_cancel = 0;
-        cancelled = work;
-        park_in_wait = 1;
-        park();
-    } else if (work == cancelled && !park_active()) {
-        cancelled = 0;
-        if (handler_first) {
-            (void)park_resume();
-        }
+    if (*when && --*when == 0) {
+        wlan_lock();
+        nl80211_detach(WLAN2);
+        wlan_unlock();
     }
 }
 
 /** Stand in for the sleep of a handler waiting on the worker: run the
- * worker until the condition holds. A row may detach the second station
- * first, as an unregistration would while the request waits, or after, as
- * one would before the woken handler runs again. A parked handler may give
- * the processor back first. */
+ * worker, which takes the station's lock, until the condition holds. A row
+ * may detach the second station first, as an unregistration would while the
+ * request waits, or after, as one would that took the lock before the woken
+ * handler. */
 int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
 {
     (void)wq;
     CHECK(lock_depth == 0);
-    if (park_in_wait && park_active()) {
-        park_in_wait = 0;
-        park();
-    }
-    if (detach_in_wait) {
-        detach_in_wait = 0;
-        nl80211_detach(WLAN2);
-    }
+    detach_at(&detach_in_wait);
     while (!cond(arg)) {
         if (!wlan_work_run_due(now)) {
             if (!wlan_work_next_due()) {
@@ -198,10 +162,7 @@ int wq_wait_event_nointr(wait_queue_t *wq, wq_cond_fn cond, void *arg)
             now = wlan_work_next_due();
         }
     }
-    if (detach_after_run) {
-        detach_after_run = 0;
-        nl80211_detach(WLAN2);
-    }
+    detach_at(&detach_after_run);
     return 0;
 }
 
@@ -2164,31 +2125,19 @@ static void reg_mic_power(void)
     CHECK(rq_send() == 0);
 }
 
-static int key_rc; /* what the parked NEW_KEY returned */
-
-/** Send the request as the parked handler. */
-static void send_parked(void)
-{
-    key_rc = rq_send();
-}
-
 /**
- * The second station goes while a waiting key's first try has run and both
- * its handler and the detachment wait in their cancellations for the worker
- * to end that try's callback. Whichever wakes first, the request ends with
- * -ENODEV and leaves nothing queued for the freed station. When the handler
- * wakes first, its retry is refused at once, before the detachment goes on:
- * a retry linked meanwhile may have the address of the hop it follows, and
- * the detachment would end it with its work still queued, for the worker to
- * run on the freed station.
+ * The second station goes while a key that waits is carried to the worker
+ * twice: before the first try, after it and before its handler has the lock
+ * again, while the retry waits, and after the retry. The request ends with
+ * -ENODEV each time, the station is called only for the tries that ran
+ * before, and nothing stays queued for the freed station.
  */
-static void detach_in_cancel(void)
+static void detach_in_key(void)
 {
     static const uint8_t k16[16] = {1};
     unsigned order, nest;
-    int queued;
 
-    for (order = 0; order < 2; ++order) {
+    for (order = 0; order < 4; ++order) {
         CHECK(nl80211_attach(WLAN2, &radio2, &band, &nd2, &table2, &station_ops) == 0);
         rq_begin(NL80211_CMD_NEW_KEY, 0);
         rq_u32(NL80211_ATTR_IFINDEX, 3);
@@ -2200,20 +2149,14 @@ static void detach_in_cancel(void)
         rq_put(NL80211_ATTR_MAC, ap1, 6);
         n_calls = 0;
         next_rc = -EINPROGRESS;
-        key_rc = 1;
-        park_in_cancel = 1;
-        handler_first = order == 0;
-        CHECK(park_run(send_parked) == 0 && cancelled != 0);
-        nl80211_detach(WLAN2);
-        queued = wlan_work_next_due() != 0;
-        CHECK(!queued);
-        CHECK(!handler_first || (!park_waiting() && key_rc == -ENODEV));
-        if (park_waiting()) {
-            CHECK(park_resume() == 1);
+        if (order % 2) {
+            detach_after_run = (int)(order / 2 + 1);
+        } else {
+            detach_in_wait = (int)(order / 2 + 1);
         }
-        CHECK(key_rc == -ENODEV && n_calls == 1 && cancelled == 0);
-        CHECK(!queued && wlan_work_next_due() == 0);
-        park_in_wait = 0;
+        CHECK(rq_send() == -ENODEV);
+        CHECK(n_calls == (order + 1) / 2 && wlan_work_next_due() == 0);
+        CHECK(!detach_in_wait && !detach_after_run);
         next_rc = 0;
     }
 }
@@ -2222,10 +2165,9 @@ static void detach_in_cancel(void)
  * detachment, and the attachment's refusals. */
 static void attachment(void)
 {
-    static const uint8_t k16[16] = {1};
     uint32_t before = generation;
     struct netdev extra[4];
-    unsigned i, nest;
+    unsigned i;
 
     k_memset(&radio2, 0, sizeof(radio2));
     radio2.index = 1;
@@ -2262,26 +2204,7 @@ static void attachment(void)
     CHECK(rq_send() == -ENODEV);
     nl80211_detach(WLAN2); /* again: nothing */
 
-    /* The station goes after a key that waits has had its first try and
-     * before its handler wakes: the request ends with -ENODEV, and the
-     * retry never reaches the freed station. */
-    CHECK(nl80211_attach(WLAN2, &radio2, &band, &nd2, &table2, &station_ops) == 0);
-    rq_begin(NL80211_CMD_NEW_KEY, 0);
-    rq_u32(NL80211_ATTR_IFINDEX, 3);
-    nest = rq_nest(NL80211_ATTR_KEY);
-    rq_put(NL80211_KEY_DATA, k16, 16);
-    rq_u32(NL80211_KEY_CIPHER, WLAN_CIPHER_SUITE_CCMP);
-    rq_u8(NL80211_KEY_IDX, 0);
-    rq_end(nest);
-    rq_put(NL80211_ATTR_MAC, ap1, 6);
-    n_calls = 0;
-    next_rc = -EINPROGRESS;
-    detach_after_run = 1;
-    CHECK(rq_send() == -ENODEV);
-    CHECK(n_calls == 1 && wlan_work_next_due() == 0 && !detach_after_run);
-    next_rc = 0;
-
-    detach_in_cancel();
+    detach_in_key();
 
     k_memset(extra, 0, sizeof(extra));
     for (i = 0; i < MAX_STATIONS - 1; ++i) {

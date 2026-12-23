@@ -1484,13 +1484,15 @@ void ath9k_power_init(struct ath9k *ah);
 void ath9k_rfkill_poll(struct ath9k *ah);
 
 /** Stop the station before suspend to idle; start it after if it was wanted.
- * Process context, no net_lock. Repeated calls are safe. A blocked station
- * stays stopped until rfkill permits it. A failed resume may be retried. */
+ * Process context under the station's lock, no net_lock. Repeated calls are
+ * safe. A blocked station stays stopped until rfkill permits it. A failed
+ * resume may be retried. */
 void ath9k_suspend(struct ath9k *ah);
 int ath9k_resume(struct ath9k *ah);
 
-/** Suspend or resume the one attached card, if any. Process context under
- * the kernel lock, no net_lock; used by suspend_to_idle. */
+/** Suspend or resume the one attached card, if any. Process context without
+ * net_lock and the station's lock, which these take; used by
+ * suspend_to_idle. */
 void ath9k_suspend_all(void);
 int ath9k_resume_all(void);
 

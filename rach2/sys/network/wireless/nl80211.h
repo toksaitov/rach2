@@ -85,8 +85,9 @@ struct nl80211_status {
  * The station's half, in the shape of Linux's cfg80211_ops. The softMAC
  * station of sta.c is its implementation for a radio of radio.h; a radio
  * that runs its own MLME, as a fullMAC chip does, would supply another.
- * Every call but status runs on the wireless worker, with the kernel lock
- * and no net_lock, may sleep, borrows its arguments until it returns and
+ * Every call but status runs on the wireless worker, with the station's lock
+ * (wireless.h) and no net_lock, may sleep, borrows its arguments until it
+ * returns and
  * returns 0 or a negative errno. nl80211 moves a request onto the worker and
  * waits for the answer, so the station sees no other caller. An outcome that
  * comes later, such as the AP's answer, comes back through wlan_event.
@@ -121,7 +122,7 @@ struct nl80211_ops {
     int (*mgmt_tx)(struct wlan *wlan, const uint8_t *frame, unsigned len, unsigned frequency,
                    uint64_t cookie);
     /** Fill out with the station's state. Process context or the worker,
-     * under the kernel lock; must not sleep. */
+     * under the station's lock; must not sleep. */
     void (*status)(struct wlan *wlan, struct nl80211_status *out);
     /** Optional: join as req asks, reporting the outcome as
      * WLAN_EVENT_ASSOCIATE with the AP's response, or with no frame when
@@ -138,19 +139,19 @@ struct nl80211_ops {
  * Register the generic-netlink family `nl80211` and take the registry's
  * events, as cfg80211 does when it loads, so that iw and wpa_supplicant
  * find the family before any radio registers. Process context under the
- * kernel lock. Returns 0, at once when already registered, or the family's
+ * big lock. Returns 0, at once when already registered, or the family's
  * registration error.
  */
 int nl80211_init(void);
 
 /**
- * Make wlan's interface reachable through nl80211: register the family
- * unless nl80211_init has, and give the station its radio, whose index is the
- * wiphy's number, its band after the regulatory rules, its interface, its
- * BSS table and its operations. Every pointer stays valid until
- * nl80211_detach returns. Process context under the kernel lock, no
- * net_lock. Returns 0, -EINVAL, -EEXIST, -ENOSPC or -ENOMEM, or the
- * family's registration error; a failure attaches nothing.
+ * Make wlan's interface reachable through nl80211: register the family unless
+ * nl80211_init has, and give the station its radio, whose index is the wiphy's
+ * number, its band after the regulatory rules, its interface, its BSS table
+ * and its operations. Every pointer stays valid until nl80211_detach returns.
+ * Process context under the big lock and the station's, no net_lock. Returns
+ * 0, -EINVAL, -EEXIST, -ENOSPC or -ENOMEM, or the family's registration error;
+ * a failure attaches nothing.
  */
 int nl80211_attach(struct wlan *wlan, struct wlan_radio *radio, const struct wlan_band *band,
                    struct netdev *netdev, struct wlan_bss_table *table,
@@ -160,7 +161,7 @@ int nl80211_attach(struct wlan *wlan, struct wlan_radio *radio, const struct wla
  * Forget wlan: requests waiting for the worker, and those made while it
  * runs, end with -ENODEV, and its frame registrations and connection go.
  * Call before the station's work is drained, from process context under the
- * kernel lock, not on the worker; may sleep. The family stays registered.
+ * station's lock, not on the worker. The family stays registered.
  */
 void nl80211_detach(struct wlan *wlan);
 

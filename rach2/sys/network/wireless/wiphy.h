@@ -32,13 +32,11 @@ struct wlan {
     struct wlan_work rfkill_work[2];
     unsigned soft_blocked, resume;
     volatile unsigned hw_blocked;
-    /* The interface's requests to come up or go down in flight, each on
-     * its caller's stack, and how many of them removal waits for: a way
-     * down the worker has not yet run, or a driver start or stop not yet
-     * returned. Removal marks each record gone, so that its caller, waking,
+    /* The interface's requests to go down in flight, each on the stack of
+     * its caller, who waits for the worker. Removal runs those the worker
+     * has not and marks each record gone, so that its caller, waking,
      * touches nothing of the freed radio. */
     struct wlan_request *requests;
-    unsigned busy;
     /* Each private pointer is owned by the named component. */
     void *work_priv, *scan_priv, *mlme_priv, *data_priv;
     /** Copy and enqueue Ethernet data; called with net_lock, never sleep.
@@ -51,33 +49,35 @@ struct wlan {
 };
 
 /** Install the nl80211 event consumer, or NULL to detach it.
- * Process context under the kernel lock; events borrow their buffers only
+ * Process context under the station's lock; events borrow their buffers only
  * during the callback. One consumer serves existing and later radios. */
 void wlan_set_event_handler(wlan_event_fn handler);
 
 /** Register nl80211's family, let the software radio register with the
  * registry and make the radios `rach2.wsim=N` asks for; until then
  * /dev/wsim refuses opens. Boot calls it once the network stack is set up,
- * in process context under the kernel lock without net_lock. Returns the
+ * in process context under the big lock without net_lock. Returns the
  * number of radios made. */
 int wlan_init(void);
 
-/** Return registered phy index, or NULL; kernel lock held, borrowed result. */
+/** Return registered phy index, or NULL; the big lock or the station's is
+ * held, and the result is borrowed until both are given up or a sleep. */
 struct wlan *wlan_by_index(unsigned index);
-/** Return station of interface, or NULL; kernel lock held, borrowed result. */
+/** Return station of interface, or NULL, as wlan_by_index. */
 struct wlan *wlan_from_netdev(const struct netdev *nd);
 /** Whether `nd` is a radio's station interface, from before its registration
  * to after its unregistration, as its uevent's DEVTYPE=wlan says; any
  * context. */
 int wlan_netdev_is(const struct netdev *nd);
-/** Return the nth registered station, or NULL; kernel lock held. */
+/** Return the nth registered station, or NULL, as wlan_by_index. */
 struct wlan *wlan_at(unsigned n);
-/** Start or stop a radio in process context without net_lock; start returns
- * 0 or a driver error, or -ERFKILL while blocked, when the radio starts once
- * the block lifts. Stop clears association and closes the control port. */
+/** Start or stop a radio under the station's lock, in process context without
+ * net_lock; start returns 0 or a driver error, or -ERFKILL while blocked, when
+ * the radio starts once the block lifts. Stop clears association and closes
+ * the control port. */
 int wlan_start(struct wlan *wlan);
-/** Stop and close the port; process context without net_lock, safe twice.
- * A blocked radio stays stopped when the block lifts. */
+/** Stop and close the port; context as wlan_start, safe twice. A blocked
+ * radio stays stopped when the block lifts. */
 void wlan_stop(struct wlan *wlan);
 /** Commit a station state and BSS after the driver accepts it; worker only,
  * no net_lock. Return 0, -EINVAL or a driver error, preserving old state;

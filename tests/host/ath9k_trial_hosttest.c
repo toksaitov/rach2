@@ -537,6 +537,23 @@ void wlan_radio_rfkill(struct wlan_radio *radio, int blocked)
     rfkill_blocked = blocked;
 }
 
+/* The station's lock, a mutex: a second take would never end. */
+static int station_held;
+
+/** Take the station's lock, which nothing else holds here. */
+void wlan_lock(void)
+{
+    CHECK(!station_held);
+    station_held = 1;
+}
+
+/** Give the station's lock back. */
+void wlan_unlock(void)
+{
+    CHECK(station_held);
+    station_held = 0;
+}
+
 /* The worker: queued work, run in order of its due time. As work.c does,
  * it refuses a work queued already or whose callback runs. */
 #define MAX_WORK 32
