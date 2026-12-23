@@ -3769,7 +3769,9 @@ static void row_end(void)
     check(!path_pages_out[0] && !path_pages_out[1] && !path_pages_out[2] && !path_pages_out[3],
           "every path page given back");
     k_memset(&other, 0, sizeof(other));
+    other.cred = &other_cred;
     k_memset(&third, 0, sizeof(third));
+    third.cred = &other_cred;
     k_memset(&proc_held, 0, sizeof(proc_held));
     k_memset(&other_held, 0, sizeof(other_held));
     k_memset(&third_held, 0, sizeof(third_held));
