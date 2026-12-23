@@ -48,6 +48,25 @@ void net_timer_event_beside(struct hrtimer *timer)
 
 void (*bkl_host_net_drain)(void);
 
+/** Run the work of a timer whose own function has taken its lock. */
+void bkl_timer_work(struct bkl_timer *t)
+{
+    t->run();
+}
+
+/** Nothing: no test reads the rows of `bkl/tick`. */
+__attribute__((weak)) uint64_t bkl_tick_charge(int part, uint64_t start)
+{
+    (void)part;
+    return start;
+}
+
+/** A cycle count that stands still. */
+__attribute__((weak)) uint64_t arch_cycles(void)
+{
+    return 0;
+}
+
 /** Give `t` the time `tick`. */
 void bkl_timer_tick(struct bkl_timer *t, uint64_t tick)
 {
@@ -132,9 +151,12 @@ int bkl_timers_pass(void)
 
         if (t && started[i].at <= now) {
             started[i].timer = NULL;
-            t->run();
-            if ((t->timer.fn == net_timer_event || t->timer.fn == net_timer_event_beside) &&
-                bkl_host_net_drain) {
+            if (t->timer.fn == bkl_timer_event || t->timer.fn == net_timer_event) {
+                t->run();
+            } else {
+                t->timer.fn(&t->timer);
+            }
+            if (t->timer.fn == net_timer_event && bkl_host_net_drain) {
                 bkl_host_net_drain();
             }
             n++;

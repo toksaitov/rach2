@@ -368,6 +368,20 @@ void register_isr_handler(uint8_t vector, isr_handler_t handler, const char *nam
     msi_handler = handler;
 }
 
+/* The handler was marked to run without the big lock. */
+static int msi_unlocked;
+
+void isr_register_flags(uint8_t vector, isr_handler_t handler, unsigned int flags)
+{
+    (void)vector;
+    msi_unlocked = handler == msi_handler && flags == ISR_UNLOCKED;
+}
+
+void isr_vector_sync(int vector)
+{
+    (void)vector;
+}
+
 int pci_msi_enable(const pci_device_t *dev, uint8_t vector)
 {
     (void)dev;
@@ -605,6 +619,12 @@ static void awake_check(const struct ath9k_model *m, uint32_t reg)
 
 static int chip_asks(void);
 
+/* What runs between two accesses of the driver, or NULL: the other processor
+ * of ath9k_smp_hosttest.c. */
+static void (*between)(void);
+/* What ath9k_smp_hosttest.c does while the station is joined, or NULL. */
+static void (*more)(void);
+
 /* AR_INTR_SYNC_CAUSE, the PCIe errors, which clear by writing ones. */
 static uint32_t sync_cause;
 
@@ -621,6 +641,8 @@ static int radio_switch_on = 1;
  * the hardware does. */
 static int chip_read(struct ath9k_model *m, uint32_t reg, uint32_t *value)
 {
+    if (between)
+        between();
     awake_check(m, reg);
     if (reg == AR_INTR_SYNC_CAUSE) {
         *value = sync_cause;
@@ -667,6 +689,8 @@ static void chip_write(struct ath9k_model *m, uint32_t reg, uint32_t value)
         m->reg[reg / 4] = value & ~(AR_PHY_AGC_CONTROL_CAL | AR_PHY_AGC_CONTROL_NF);
     else if (reg == AR_PHY_TIMING4)
         m->reg[reg / 4] = value & ~AR_PHY_TIMING4_DO_CAL;
+    if (between)
+        between();
 }
 
 /* What one call may wait, at most, in microseconds: the longest bounded
@@ -1447,11 +1471,11 @@ static int probe_request(void)
 static void model_clean(const char *step)
 {
     if (model.unmapped || model.dma_faults || model.overruns || storms || over_bound ||
-        asleep_accesses || beyond_window) {
+        asleep_accesses || beyond_window || model.key_torn) {
         printf("  after %s: unmapped %u, dma faults %u, overruns %u, storms %u, over %u, "
-               "asleep %u (first 0x%x), past the window %u (first 0x%x)\n",
+               "asleep %u (first 0x%x), past the window %u (first 0x%x), key pairs torn %u\n",
                step, model.unmapped, model.dma_faults, model.overruns, storms, over_bound,
-               asleep_accesses, asleep_first, beyond_window, beyond_first);
+               asleep_accesses, asleep_first, beyond_window, beyond_first, model.key_torn);
         failures++;
     }
 }
@@ -1586,19 +1610,23 @@ static void traffic(unsigned ms, unsigned tail)
 }
 
 /** The trial's traffic with the AP up: everything taken is heard once,
- * encrypted with the right entry, and everything sent is delivered. */
+ * encrypted with the right entry, and everything sent is delivered. Beside
+ * another processor, whose turns move the times rate control samples at, it
+ * may try a rate that does not get through until an aggregate's tries end,
+ * and then each frame not heard is reported failed. */
 static void clean_traffic(unsigned ms, const char *step)
 {
     unsigned data0 = ap.data, ip0 = delivered_ip, sent0 = ap.sent_data;
     unsigned replays = counters.rx_replays, decrypt = counters.rx_decrypt_errors;
-    unsigned dropped = counters.rx_dropped, resets = 0, i;
+    unsigned dropped = counters.rx_dropped, failed0 = tx_failed, resets = 0, i;
 
     for (i = 0; i < ATH9K_RESET_REASONS; i++)
         resets += card.stats.resets[i];
     traffic(ms, 300);
     CHECK(failed_send == 0);
     CHECK(taken >= 3 * ms);
-    CHECK(ap.data - data0 == taken);
+    CHECK(ap.data - data0 + (tx_failed - failed0) == taken);
+    CHECK(between || tx_failed == failed0);
     CHECK(delivered_ip - ip0 == ap.sent_data - sent0);
     CHECK(ap.bad == 0 && delivered_bad == 0);
     CHECK(counters.rx_replays == replays && counters.rx_decrypt_errors == decrypt &&
@@ -1768,6 +1796,8 @@ static void connect_and_soak(void)
     join();
     clean_traffic(1000, "the traffic after the rejoin");
     CHECK(ap.addba == 1 && card.ampdu.tid[0].active);
+    if (more)
+        more();
 
     /* The MLME leaves before the interface goes down. */
     CHECK(station_state(WLAN_STA_NONE) == 0);
@@ -1846,6 +1876,7 @@ static int trial(void)
                  "17aa:4026") == 1);
     CHECK(!chip_irq_on_at_msi);
     CHECK(msi_align_asked == (polled ? 0 : 4));
+    CHECK(msi_unlocked == !polled);
     CHECK(!(ath9k_model_peek(&model, AR_IER) & AR_IER_ENABLE));
     CHECK(serdes_writes == 1);
     CHECK(ath9k_model_peek(&model, AR_PCIE_PM_CTRL) & AR_PCIE_PM_CTRL_ENA);
