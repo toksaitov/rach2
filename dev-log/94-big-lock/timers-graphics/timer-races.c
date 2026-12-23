@@ -126,13 +126,20 @@ static void row_periodic(int n)
 static timer_t tm;
 static void row_posix(int n)
 {
-    int i, lost = 0, wrong = 0; sigset_t set; siginfo_t si; double t0, el; long all = 0; char w[80];
+    int i, lost = 0, wrong = 0; sigset_t set; siginfo_t si; double t0, el, short_by, worst = 0; long all = 0; char w[120];
     struct sigevent ev; struct itimerspec s = in(130, 130); struct timespec most = {0, (long)(LONG_US * 1e3)};
     memset(&ev, 0, sizeof(ev)); ev.sigev_notify = SIGEV_SIGNAL; ev.sigev_signo = SIGRTMIN; sigemptyset(&set); sigaddset(&set, SIGRTMIN);
     timer_create(CLOCK_MONOTONIC, &ev, &tm); on(1); t0 = now(); timer_settime(tm, 0, &s, NULL);
     for (i = 0; i < n; i++) { on(i & 3); if (sigtimedwait(&set, &si, &most) == SIGRTMIN) all += 1 + si.si_overrun; else { lost++; timer_settime(tm, 0, &s, NULL); } }
-    el = now() - t0; if ((double)all > el / 130 + 0.1 || (double)all < el / 130 - 2.5) wrong++;
-    snprintf(w, sizeof(w), "%ld expirations in %.0f intervals", all, el / 130); say("a periodic POSIX timer's count", n, lost, 0, wrong && !lost, w);
+    /* A stall of the guest between the last signal and the clock shows as expirations missing; the next signal's overrun has them. */
+    for (i = 0; ; i++) {
+        el = now() - t0; short_by = el / 130 - (double)all; if (short_by > worst) worst = short_by;
+        if ((double)all > el / 130 + 0.1) { wrong++; break; }
+        if (short_by <= 2.5) break;
+        if (i == 20) { wrong++; break; }
+        if (sigtimedwait(&set, &si, &most) == SIGRTMIN) all += 1 + si.si_overrun; else { lost++; break; }
+    }
+    snprintf(w, sizeof(w), "%ld expirations in %.0f intervals, short by %.1f at most, %d looks more", all, el / 130, worst, i); say("a periodic POSIX timer's count", n, lost, 0, wrong && !lost, w);
 }
 static void hammer(int t) { unsigned r = (unsigned)t; int k; for (k = 0; k < 8; k++) { struct itimerspec s = in(20 + rnd(&r) % 60, 90); timer_settime(tm, 0, &s, NULL); until(now() + rnd(&r) % 90); } }
 static void row_posix_set(int n)
