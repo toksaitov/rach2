@@ -5,9 +5,9 @@
  * file as Nix writes its store, some synced and named on the console, beside
  * a loop of temporary files made and removed in turn; or files moved, put in
  * their places as Steam puts an update's, linked into a new copy of a runtime
- * as Steam's container does, cut and made longer, or saved by a rename over
- * them, also beside a large copy that shares their inode table block; or, with
- * cut.load=ops,
+ * as Steam's container does, given a name a second time, cut and made longer,
+ * or saved by a rename over them, also beside a large copy that shares their
+ * inode table block; or, with cut.load=ops,
  * the operations of ops.c by several processes, or its loads of truncates
  * beside new directories and of renames in one directory block; or, with
  * `cut.check`, the mount of a volume a cut left, which the kernel checks, and
@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/klog.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -42,6 +43,16 @@
  * blocks of the copy's directory, and that name, which replay.py has too. */
 #define COPY_FILES 120
 #define COPY_FILE  "a-file-of-the-runtime-with-a-long-name.%ld"
+
+/* The names that `again` gives twice, which replay.py has too: 20 of them
+ * fill a block of the directory, so that a name made again after another has
+ * taken its place goes into another block. */
+#define AGAIN_NAME  VOLUME "/again/d/%c-%0190ld"
+#define AGAIN_DIR   VOLUME "/again/e/%c-%0190ld"
+/* The last of the files of `again` that part the others' inodes, which
+ * replay.py has too, and how many they are: a block of the inode table. */
+#define AGAIN_LAST  999
+#define AGAIN_APART 16
 
 /* The sizes of `tails` and `large`, which replay.py has too: the block a file
  * fills, what a cut leaves of it, how long it is made after, and the size from
@@ -67,7 +78,29 @@
 
 /* FS_IOC_GETVERSION of <linux/fs.h>, which musl lacks: the generation of an
  * inode, which the kernel writes as an int. */
+/* `closed`: the files of a batch; the empty files made between a batch's
+ * directories and its files, whose inodes fill a table block; those of the
+ * one batch with more files than ext2 keeps the lists of, 512; the names
+ * looked up in vain to push every other name out of the kernel's name cache,
+ * whose limit is 65536; and the logs of a batch, with the bytes each has
+ * before it grows in the block it has. */
+#define CLOSED_BATCH 12
+#define CLOSED_PADS  16
+#define CLOSED_MANY  600
+#define CLOSED_NAMES 70000
+#define CLOSED_LOGS  4
+#define LOG_BYTES    1000
+
 #define FS_IOC_GETVERSION _IOR('v', 1, long)
+
+/* `commits`: where the disk with the host's git and its libraries goes, the
+ * repository, the files each commit changes, and the write-back's times in
+ * hundredths of a second, as the kernel has them and as the load sets them. */
+#define GIT_TOOL   "/tool"
+#define GIT_TREE   VOLUME "/git"
+#define GIT_FILES  4
+#define GIT_EXPIRE "/proc/sys/vm/dirty_expire_centisecs"
+#define GIT_WAKE   "/proc/sys/vm/dirty_writeback_centisecs"
 
 char cmdline[4096];
 /* A pipe holding one byte, which a process takes to write a line of the
@@ -316,16 +349,22 @@ unsigned long digest(int fd, long long size, const long long *chunks, int n)
     return crc;
 }
 
-/** Name the tree's file `path`, of the bytes of `kind`, `r` and `i`, as
- * synced, with its digest. */
-static void note_synced(const char *path)
+/** Name the file `path` of `size` bytes, at most a chunk, as synced, with its
+ * digest. */
+static void note_sized(const char *path, int size)
 {
     static const long long first = 0;
     int fd = open(path, O_RDONLY);
 
     require(fd >= 0, path);
-    say("ext2cut: synced f %s %d %08lx\n", path, FILE_BYTES, digest(fd, FILE_BYTES, &first, 1));
+    say("ext2cut: synced f %s %d %08lx\n", path, size, digest(fd, size, &first, 1));
     require(close(fd) == 0, path);
+}
+
+/** Name the file `path`, which holds FILE_BYTES bytes, as synced. */
+static void note_synced(const char *path)
+{
+    note_sized(path, FILE_BYTES);
 }
 
 /**
@@ -778,6 +817,279 @@ static void places(long n)
     say("ext2cut: placed\n");
 }
 
+/** Look up CLOSED_NAMES names that are not there, so that the names of the
+ * files made before leave the name cache, and their nodes leave memory. */
+static void forget_names(void)
+{
+    char path[64];
+    struct stat st;
+    long i;
+
+    for (i = 0; i < CLOSED_NAMES; i++) {
+        snprintf(path, sizeof(path), VOLUME "/keep/none.%ld", i);
+        require(stat(path, &st) != 0 && errno == ENOENT, path);
+    }
+}
+
+/** The way of file `i` of `closed` (`close_file`), 0 to 7: one for all files
+ * of two batches, since a rename or an unlink may write to the disk what the
+ * files of another way wait for. */
+static int closed_way(long i)
+{
+    return (int)(i / CLOSED_BATCH / 2 % 8);
+}
+
+/** Write log `i` of `closed`, its first LOG_BYTES bytes, synced, or with `more`
+ * the rest at its end, with no sync: a larger size in the block it has, which
+ * must not reach the disk before the bytes. */
+static void log_write(long i, int more)
+{
+    static char buf[FILE_BYTES];
+    int from = more ? LOG_BYTES : 0, to = more ? FILE_BYTES : LOG_BYTES;
+    char path[64];
+    int fd;
+
+    snprintf(path, sizeof(path), VOLUME "/closed/old/log.%ld", i);
+    if (more)
+        change(path);
+    fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0644);
+    pattern(buf, 'g', 0, i);
+    require(fd >= 0 && write(fd, buf + from, to - from) == to - from, path);
+    require((more || fsync(fd) == 0) && close(fd) == 0, path);
+    if (!more)
+        note_sized(path, LOG_BYTES);
+}
+
+/** Make the empty file `path`. */
+static void make_empty(const char *path)
+{
+    int fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0644);
+
+    require(fd >= 0 && close(fd) == 0, path);
+}
+
+/** Make the new directories of file `i` of `closed`, for the ways that have
+ * some (`close_file`), below one the disk has, `at`, of its place in the
+ * batch, so that no other file's sync writes their names. The first's name
+ * goes into `dir` of `room` bytes. */
+static void close_dirs(long i, char *dir, size_t room)
+{
+    int way = closed_way(i);
+
+    snprintf(dir, room, VOLUME "/closed/at.%ld/new.%ld", i % CLOSED_BATCH, i);
+    if (way == 1 || way >= 4)
+        make_new(dir, way != 5);
+}
+
+/**
+ * Write and close file `i` of `closed` and give it the name it is synced
+ * under, into `path` of `room` bytes, with no sync. By way (`closed_way`)
+ * the file is made in a directory the disk has (0) or in the last of three
+ * new ones below `dir` (1); renamed into another directory the disk has (2);
+ * given a name there by `link`, its first removed (3); given one in the last
+ * of three new directories, its first kept (4); made in a new directory that
+ * is then renamed into another (5); and synced, then renamed into the last of
+ * three new directories, or made there empty, for the caller to sync that
+ * directory alone (6, 7).
+ */
+static void close_file(long i, const char *dir, char *path, size_t room)
+{
+    char first[64], to[64];
+    int way = closed_way(i);
+
+    snprintf(first, sizeof(first), VOLUME "/closed/old/f.%ld", i);
+    snprintf(to, sizeof(to), VOLUME "/closed/to/d.%ld", i);
+    if (way == 0)
+        snprintf(path, room, "%s", first);
+    else if (way == 1 || way == 4 || way == 6)
+        snprintf(path, room, "%s/a/b/f", dir);
+    else if (way == 7)
+        snprintf(path, room, "%s/a/b/e", dir);
+    else if (way == 5)
+        snprintf(path, room, "%s/f", dir);
+    else
+        snprintf(path, room, VOLUME "/closed/to/f.%ld", i);
+    if (way == 7) {
+        make_empty(path);
+        return;
+    }
+    put(way == 1 || way == 5 ? path : first, 'c', 0, i, way == 6);
+    if (way == 6) {
+        note_synced(first);
+        move(first, path);
+    }
+    if (way == 2 || way == 6)
+        require(rename(first, path) == 0, path);
+    if (way == 3 || way == 4)
+        require(link(first, path) == 0, path);
+    if (way == 3)
+        require(unlink(first) == 0, first);
+    if (way == 5) {
+        dir_move(dir, to);
+        require(rename(dir, to) == 0, to);
+        snprintf(path, room, "%s/f", to);
+    }
+}
+
+/**
+ * Write and close `n` files, CLOSED_BATCH at a time (`close_file`), then open
+ * each of the batch again and sync it alone, by fsync and by fdatasync in
+ * turn, the last first, or by an fsync of its directory alone when the file
+ * was synced before it moved there or is empty. In every other batch the nodes
+ * of the files have left memory before the first sync (`forget_names`), in one
+ * of them after more than ext2 keeps the lists of. The console names each file
+ * once its sync has returned: from then on it must be there with its bytes.
+ * Before the syncs CLOSED_LOGS logs, whose inodes lie beside the files', grow
+ * and are closed (`log_write`), and nobody syncs them.
+ */
+static void closed(long n)
+{
+    static char path[CLOSED_BATCH][96], dir[CLOSED_BATCH][64];
+    char pad[64];
+    long i, k, pads;
+    int fd;
+
+    require(mkdir(VOLUME "/closed", 0755) == 0 && mkdir(VOLUME "/closed/old", 0755) == 0 &&
+                mkdir(VOLUME "/closed/to", 0755) == 0,
+            "mkdir");
+    for (k = 0; k < CLOSED_BATCH; k++) {
+        snprintf(pad, sizeof(pad), VOLUME "/closed/at.%ld", k);
+        require(mkdir(pad, 0755) == 0, pad);
+    }
+    sync();
+    for (i = 0; i + CLOSED_BATCH <= n; i += CLOSED_BATCH) {
+        for (k = 0; k < CLOSED_LOGS; k++)
+            log_write(i + k, 0);
+        for (k = 0; k < CLOSED_BATCH; k++)
+            close_dirs(i + k, dir[k], sizeof(dir[k]));
+        pads = i / CLOSED_BATCH == 3 ? CLOSED_MANY : CLOSED_PADS;
+        for (k = 0; k < pads; k++) {
+            snprintf(pad, sizeof(pad), VOLUME "/closed/pad.%ld.%ld", i, k);
+            make_empty(pad);
+        }
+        for (k = 0; k < CLOSED_BATCH; k++)
+            close_file(i + k, dir[k], path[k], sizeof(path[k]));
+        for (k = 0; k < CLOSED_LOGS; k++)
+            log_write(i + k, 1);
+        if (i / CLOSED_BATCH % 2 == 1)
+            forget_names();
+        for (k = CLOSED_BATCH - 1; k >= 0; k--) {
+            if (closed_way(i) >= 6) {
+                snprintf(pad, sizeof(pad), "%s/a/b", dir[k]);
+                sync_dir(pad);
+                if (closed_way(i) == 6)
+                    note_synced(path[k]);
+                else
+                    say("ext2cut: synced f %s 0 %08lx\n", path[k], 0UL);
+                continue;
+            }
+            fd = open(path[k], O_RDONLY);
+            require(fd >= 0 && (k % 2 ? fsync(fd) : fdatasync(fd)) == 0 && close(fd) == 0, path[k]);
+            note_synced(path[k]);
+        }
+    }
+    say("ext2cut: closed\n");
+}
+
+/** Run git in the repository of `commits` with the arguments `a`, `b` and `c`,
+ * and wait until it has ended well. */
+static void git(const char *a, const char *b, const char *c)
+{
+    static char *const env[] = {"HOME=/",
+                                "PATH=" GIT_TOOL,
+                                "GIT_EXEC_PATH=" GIT_TOOL,
+                                "LD_LIBRARY_PATH=" GIT_TOOL,
+                                "GIT_CONFIG_NOSYSTEM=1",
+                                "GIT_AUTHOR_NAME=cut",
+                                "GIT_AUTHOR_EMAIL=cut@localhost",
+                                "GIT_COMMITTER_NAME=cut",
+                                "GIT_COMMITTER_EMAIL=cut@localhost",
+                                NULL};
+    char *argv[] = {"git", "-C", GIT_TREE, (char *)a, (char *)b, (char *)c, NULL};
+    int status = -1;
+    pid_t pid = fork();
+
+    require(pid >= 0, "fork");
+    if (pid == 0) {
+        execve(GIT_TOOL "/git", argv, env);
+        _exit(127);
+    }
+    require(waitpid(pid, &status, 0) == pid, a);
+    if (status != 0)
+        fail("git %s ends with status 0x%x", a, status);
+}
+
+/**
+ * What happens on the volume behind commit `i` of `commits`: a sync of the
+ * whole (2), another program's fdatasync of a file the disk has (1), the
+ * write-back, which finds everything old (3), or nothing before the next
+ * commit (0).
+ */
+static void behind_commit(long i)
+{
+    char text[32];
+    int fd, n;
+
+    if (i % 4 == 2)
+        sync();
+    if (i % 4 == 1) {
+        n = snprintf(text, sizeof(text), "%08ld", i);
+        fd = open(VOLUME "/ready", O_WRONLY);
+        require(fd >= 0 && pwrite(fd, text, n, 0) == n && fdatasync(fd) == 0 && close(fd) == 0,
+                "another program's sync");
+    }
+    if (i % 4 == 3) {
+        sysctl(GIT_EXPIRE, "5");
+        sysctl(GIT_WAKE, "5");
+        usleep(400000);
+        sysctl(GIT_WAKE, "500");
+        sysctl(GIT_EXPIRE, "3000");
+    }
+}
+
+/**
+ * Make a git repository on the volume with the git of the second disk, and
+ * `n` commits in it, each of GIT_FILES files changed and one made in a new
+ * directory, with the subject its number. Git syncs none of what it writes.
+ * The first commit is synced, and /ready made behind it: from then on a cut
+ * must leave a repository whose branch and index name only what is there.
+ */
+static void commits(long n)
+{
+    char path[64], subject[32];
+    long i, k;
+
+    require(mkdir(GIT_TOOL, 0755) == 0 &&
+                mount("/dev/disk1", GIT_TOOL, "ext2", MS_RDONLY, NULL) == 0,
+            "mount git's disk");
+    /* The RAM root takes no symbolic link, and git names its loader there. */
+    require(mkdir("/lib64", 0755) == 0 && mount(GIT_TOOL, "/lib64", NULL, MS_BIND, NULL) == 0,
+            "git's loader");
+    require(mkdir(GIT_TREE, 0755) == 0, GIT_TREE);
+    git("init", "-q", "-bmain");
+    for (i = 1; i <= n; i++) {
+        snprintf(path, sizeof(path), GIT_TREE "/new.%ld", i);
+        require(mkdir(path, 0755) == 0, path);
+        snprintf(path, sizeof(path), GIT_TREE "/new.%ld/f", i);
+        put(path, 'n', 0, i, 0);
+        for (k = 0; k < GIT_FILES; k++) {
+            snprintf(path, sizeof(path), GIT_TREE "/f.%ld", k);
+            put(path, 'f', i, k, 0);
+        }
+        snprintf(subject, sizeof(subject), "-m%ld", i);
+        git("add", "-A", ".");
+        git("commit", "-q", subject);
+        if (i == 1) {
+            sync();
+            put(VOLUME "/ready", 'r', 0, 0, 1);
+            sync();
+        } else {
+            behind_commit(i);
+        }
+    }
+    say("ext2cut: committed\n");
+}
+
 /** What the process of `runtime` that syncs is asked: 's' a sync, 'w' one that
  * it answers. */
 static int ask[2], answer[2];
@@ -814,8 +1126,8 @@ static pid_t syncer(void)
     _exit(1);
 }
 
-/** Remove the synced file `path`, its last name, which the host hears of
- * first. */
+/** Remove the name `path` of a synced file, which has no other or is made
+ * again; the host hears of it first. */
 static void remove_last(const char *path)
 {
     change(path);
@@ -950,6 +1262,131 @@ static void runtime(long rounds)
     }
     require(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid, "end the syncs");
     say("ext2cut: set up\n");
+}
+
+/**
+ * The same with the names of `n` directories, for `again`: each holds a
+ * synced file, which is removed with its only name, and then the directory.
+ * A link takes the room of its name, which is given again in another block, to
+ * a new directory with a new synced file in it, to a new synced file, or by
+ * the rename of a file synced long before.
+ */
+static void again_dirs(long n)
+{
+    char dir[256], file[264], fill[64], other[256];
+    long i, k;
+
+    snprintf(fill, sizeof(fill), VOLUME "/again/w.%d", AGAIN_LAST);
+    require(mkdir(VOLUME "/again/e", 0755) == 0, "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(dir, sizeof(dir), AGAIN_DIR, 'a', i);
+        snprintf(file, sizeof(file), AGAIN_DIR "/f", 'a', i);
+        snprintf(other, sizeof(other), VOLUME "/again/u.%ld", i);
+        require(mkdir(dir, 0755) == 0, dir);
+        put(file, 'a', 0, i, 0);
+        put(other, 'a', 1, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(file, sizeof(file), AGAIN_DIR "/f", 'a', i);
+        snprintf(other, sizeof(other), VOLUME "/again/u.%ld", i);
+        note_synced(file);
+        note_synced(other);
+    }
+    for (k = 0; k < n; k++) {
+        i = k * 23 % n;
+        snprintf(dir, sizeof(dir), AGAIN_DIR, 'a', i);
+        snprintf(file, sizeof(file), AGAIN_DIR "/f", 'a', i);
+        remove_last(file);
+        removing(dir);
+        require(rmdir(dir) == 0, dir);
+        snprintf(other, sizeof(other), AGAIN_DIR, 'h', i);
+        require(link(fill, other) == 0, other);
+        if (k % 3 == 2) {
+            snprintf(other, sizeof(other), VOLUME "/again/u.%ld", i);
+            move(other, dir);
+            require(rename(other, dir) == 0, dir);
+            continue;
+        }
+        require(k % 3 == 1 || mkdir(dir, 0755) == 0, dir);
+        put(k % 3 == 1 ? dir : file, 'a', 1, i, 1);
+        note_synced(k % 3 == 1 ? dir : file);
+    }
+}
+
+/**
+ * Give `n` names a second time: `n` files have a name each in one directory
+ * and another outside it, all synced. Then, a file of another block after
+ * each, its name in the directory is removed. Of every fourth file the last
+ * name goes too, and a new synced file takes its inode. In place of the
+ * others' a link to one more file takes the room, and the name is made again
+ * in another block: for a new file, synced or written with all else by a
+ * sync, or by the rename of a file synced long before. So a name left on the
+ * disk would stand twice in the directory, and lead to the older file, or
+ * name an inode given again. The file of the links and those renamed have
+ * inodes in other blocks of the table than the `n`, whose counts wait for
+ * the removals, so that nothing but the directory's own order puts a removal
+ * before the rename. The console names each file synced and each change
+ * before it. Then the names of directories go the same way (`again_dirs`).
+ */
+static void again(long n)
+{
+    char name[256], keep[64], fill[64], other[256];
+    long i, k;
+
+    require(mkdir(VOLUME "/again", 0755) == 0 && mkdir(VOLUME "/again/d", 0755) == 0 &&
+                mkdir(VOLUME "/again/keep", 0755) == 0,
+            "mkdir");
+    for (i = 0; i < n; i++) {
+        snprintf(keep, sizeof(keep), VOLUME "/again/keep/%ld", i);
+        snprintf(name, sizeof(name), AGAIN_NAME, 'a', i);
+        put(keep, 'a', 0, i, 0);
+        require(link(keep, name) == 0, name);
+    }
+    for (i = AGAIN_LAST - AGAIN_APART + 1; i <= AGAIN_LAST; i++) {
+        snprintf(fill, sizeof(fill), VOLUME "/again/w.%ld", i);
+        put(fill, 'w', 0, i, 0);
+    }
+    for (i = 0; i < n; i++) {
+        snprintf(other, sizeof(other), VOLUME "/again/t.%ld", i);
+        put(other, 'a', 1, i, 0);
+    }
+    sync();
+    for (i = 0; i < n; i++) {
+        snprintf(keep, sizeof(keep), VOLUME "/again/keep/%ld", i);
+        snprintf(name, sizeof(name), AGAIN_NAME, 'a', i);
+        snprintf(other, sizeof(other), VOLUME "/again/t.%ld", i);
+        note_synced(keep);
+        note_synced(name);
+        note_synced(other);
+    }
+    for (k = 0; k < n; k++) {
+        i = k * 23 % n;
+        snprintf(keep, sizeof(keep), VOLUME "/again/keep/%ld", i);
+        snprintf(name, sizeof(name), AGAIN_NAME, 'a', i);
+        remove_last(name);
+        if (k % 4 == 3) {
+            remove_last(keep);
+            snprintf(other, sizeof(other), VOLUME "/again/w.%ld", i);
+            put(other, 'w', 0, i, 1);
+            note_synced(other);
+            continue;
+        }
+        snprintf(other, sizeof(other), AGAIN_NAME, 'h', i);
+        require(link(fill, other) == 0, other);
+        if (k % 4 == 2) {
+            snprintf(other, sizeof(other), VOLUME "/again/t.%ld", i);
+            move(other, name);
+            require(rename(other, name) == 0, name);
+            continue;
+        }
+        put(name, 'a', 1, i, k % 4 == 0);
+        if (k % 4 == 1)
+            sync();
+        note_synced(name);
+    }
+    again_dirs(n / 2);
+    say("ext2cut: given again\n");
 }
 
 /**
@@ -1192,15 +1629,17 @@ static void large(void)
  * Run on the mounted volume the load of files that the kernel's arguments
  * name: with `cut.moves=` it is `moves` of that many things; with
  * `cut.places=` it is `places` of that many files; with
- * `cut.runtime=` it is `runtime` of that many rounds; with
- * `cut.sizes=` it is `tails` of that many files and `large`; with
- * `cut.saves=` it is `saves` of that many files; with `cut.copy=` it is
- * `copies` with that many saves beside the copy; else `n` directories a
- * round for `rounds` rounds, with `every` between synced files, `per`
- * directories to the directory above, removed from the last back when
- * `cut.back` is given, the files behind lock files in place of the
- * directories when `cut.locks` is, and the temporary files beside them when
- * `cut.mix` is.
+ * `cut.closed=` it is `closed` of that many files; with
+ * `cut.commits=` it is `commits` of that many commits; with
+ * `cut.runtime=` it is `runtime` of that many rounds; with `cut.again=` it
+ * is `again` of that many names; with `cut.sizes=` it is `tails` of that
+ * many files and `large`; with `cut.saves=` it is `saves` of that many
+ * files; with `cut.copy=` it is `copies` with that many saves beside the
+ * copy; else `n` directories a round for `rounds` rounds, with `every`
+ * between synced files, `per` directories to the directory above, removed
+ * from the last back when `cut.back` is given, the files behind lock files in
+ * place of the directories when `cut.locks` is, and the temporary files beside
+ * them when `cut.mix` is.
  */
 static void file_load(long n, long rounds, long every, long per)
 {
@@ -1209,6 +1648,9 @@ static void file_load(long n, long rounds, long every, long per)
     long saved = opt("cut.saves=", 0);
     long copied = opt("cut.copy=", 0);
     long set_up = opt("cut.runtime=", 0);
+    long shut = opt("cut.closed=", 0);
+    long committed = opt("cut.commits=", 0);
+    long given = opt("cut.again=", 0);
     pid_t mix = -1;
     long r;
 
@@ -1225,8 +1667,14 @@ static void file_load(long n, long rounds, long every, long per)
         moves(moved);
     if (opt("cut.places=", 0) > 0)
         places(moved);
+    if (shut > 0)
+        closed(shut);
+    if (committed > 0)
+        commits(committed);
     if (set_up > 0)
         runtime(set_up);
+    if (given > 0)
+        again(given);
     if (sized > 0) {
         require(mkdir(VOLUME "/size", 0755) == 0, "mkdir");
         tails(sized);
@@ -1236,7 +1684,7 @@ static void file_load(long n, long rounds, long every, long per)
         saves(saved);
     if (copied > 0)
         copies(copied);
-    moved += sized + saved + copied + set_up;
+    moved += sized + saved + copied + set_up + shut + committed + given;
     for (r = 0; moved == 0 && r < rounds; r++) {
         if (strstr(cmdline, "cut.locks") != NULL)
             locks(r, n, every, per, strstr(cmdline, "cut.back") != NULL);
@@ -1272,6 +1720,9 @@ int main(void)
     require(pipe(token) == 0 && write(token[1], "c", 1) == 1, "the console's token");
     if (strstr(cmdline, "cut.check") != NULL)
         check_mount();
+    /* A line of the kernel would part a line the host waits for: it shows its
+     * warnings alone (SYSLOG_ACTION_CONSOLE_LEVEL). */
+    require(klogctl(8, NULL, 5) == 0, "the console's level");
     n = opt("cut.n=", 1000);
     rounds = opt("cut.rounds=", 2);
     every = opt("cut.every=", 50);

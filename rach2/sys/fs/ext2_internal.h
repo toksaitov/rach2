@@ -529,14 +529,20 @@ struct ext2_turn {
     uint64_t dirtied;
 };
 
-/* A directory whose name the medium may lack: `ino`, made or since renamed in
- * directory `dir` on a mount that writes back, by an entry in the cache block
- * `blk`, in place at the mark `at` (`bcache_marks`), or ~0 until it is
- * written. See `path_commit`. */
+/* A directory of which the medium may lack a change, on a mount that writes
+ * back. Its name: `ino`, made or since renamed in directory `dir` by an entry
+ * in the cache block `blk`, in place at the mark `at` (`bcache_marks`), or ~0
+ * until it is written, and 0 for a directory with its name on the medium (see
+ * `path_commit`). And the names removed from it that are kept back, all in
+ * its cache block `cut`, the last at the mark `cut_at`, 0 for none, with
+ * `cutting` set while one is being removed (see `removal_keep`), and
+ * `cut_written` the mark up to which `ext2_removals_commit` has written
+ * them. */
 struct ext2_newdir {
     struct ext2_newdir *next;
-    uint32_t ino, dir, blk;
-    uint64_t at;
+    uint32_t ino, dir, blk, cut;
+    int cutting;
+    uint64_t at, cut_at, cut_written;
 };
 
 /* The chains of a mount's new directories, a power of two, and how many it
@@ -687,11 +693,13 @@ struct ext2_mount {
      * directory not here has its whole path on the medium. `newdir_sweep` is
      * the count at which an added one has those on the medium dropped
      * (`newdirs_sweep`). `linked_at` is a mark at which every `link` so far to
-     * a file with a name was in place, and only grows. All under `newdir_lock`,
-     * a spinlock, under which nothing calls the cache or the heap. */
+     * a file with a name was in place, and only grows; `removed_at` is that at
+     * which the last removal kept back was, 0 once all are written
+     * (`ext2_removals_commit`). All under `newdir_lock`, a spinlock, under
+     * which nothing calls the cache or the heap. */
     struct ext2_newdir *newdirs[EXT2_NEWDIR_HASH];
     uint32_t newdir_count, newdir_sweep;
-    uint64_t linked_at;
+    uint64_t linked_at, removed_at;
     /* The marks of the names a removal waits for (`name_only`, `names_commit`),
      * under `newdir_lock` too: the last given; the last that is on the medium
      * with all before it; the last that is so but for those in the cache block
@@ -900,6 +908,7 @@ int ext2_read_data(struct ext2_mount *em, const struct ext2_node *n, uint64_t of
                    uint32_t len, int *unread);
 void ext2_newdir_drop(struct ext2_mount *em, uint32_t ino);
 void ext2_newdirs_free(struct ext2_mount *em);
+int ext2_removals_commit(struct ext2_mount *em);
 void ext2_name_lost(struct ext2_mount *em, const struct ext2_node *n);
 void ext2_closed_note(struct ext2_mount *em, struct ext2_node *n);
 void ext2_node_relist(struct ext2_mount *em, struct ext2_node *n);
