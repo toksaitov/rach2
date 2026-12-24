@@ -9832,6 +9832,7 @@ struct mount_ask {
     const char *options;
     char *real;
     char *canon;
+    int sourced;         /* the source has been found and claimed (`mount_claim`) */
     uint32_t flags;      /* read-only for a read-only device (`mount_source`) */
     block_device_t *dev; /* what the source names, or NULL */
     int claim;           /* the claim on its sectors until a record has it, or -1 */
@@ -10003,6 +10004,19 @@ static int walk_again(uint32_t *making, int *lost)
 static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *ref, char *real,
                         struct fd_kept **kept, struct bind_hold *h);
 
+/** The device of the source of `ask`, claimed for its mount
+ * (`mount_source`), or nothing more once it is: 0 or an errno. */
+static int mount_claim(struct mount_ask *ask)
+{
+    int rc = 0;
+
+    if (!ask->sourced) {
+        rc = mount_source(ask->type, ask->source, &ask->dev, &ask->flags, &ask->claim);
+        ask->sourced = rc == 0;
+    }
+    return rc;
+}
+
 /**
  * vfs_do_mount of `ask`, with the copy a descriptor target keeps in `*kept`.
  *
@@ -10020,11 +10034,14 @@ static int bind_resolve(const struct vfs_place *at, int flags, struct vfs_ref *r
  * `vfs_node_path` gives rather than by the path that named it, which may
  * pass through a link or start at a root chroot gave the caller.
  *
- * A loop device has no disk under it and claims nothing, since the device
- * itself is what a second mount of it collides with (`mount_source`). A
- * read-only device, a write-protected stick or a loop device attached
- * read-only, makes the mount read-only, and the type learns it from the
- * flags. A proc mount shows the PID namespace of its mounter.
+ * The source is claimed once the target is found, so that a target that is not
+ * there is -ENOENT whatever has the source, as Linux walks to it first
+ * (path_mount in fs/namespace.c), and before any lock. A loop device has no
+ * disk under it and claims nothing, since the device itself is what a second
+ * mount of it collides with (`mount_source`). A read-only device, a
+ * write-protected stick or a loop device attached read-only, makes the mount
+ * read-only, and the type learns it from the flags. A proc mount shows the PID
+ * namespace of its mounter.
  */
 static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
 {
@@ -10042,6 +10059,11 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
     walk_gate(WALK_GATE_HANDOFF);
     rc = target_check(&tref, ask->canon, 1, ask->real, &nameless);
     if (rc != 0) {
+        return rc;
+    }
+    rc = mount_claim(ask);
+    if (rc != 0) {
+        vfs_ref_release(&tref);
         return rc;
     }
     rc = vfs_cover_lock(&tref);
@@ -10071,13 +10093,6 @@ static int mount_new(struct mount_ask *ask, struct fd_kept **kept)
     return rc;
 }
 
-/** The device of the source of `ask`, claimed for its mount
- * (`mount_source`): 0 or an errno. */
-static int mount_claim(struct mount_ask *ask)
-{
-    return mount_source(ask->type, ask->source, &ask->dev, &ask->flags, &ask->claim);
-}
-
 int vfs_do_mount(const char *source, const char *target, const char *type, uint32_t flags,
                  const char *options)
 {
@@ -10105,16 +10120,15 @@ int vfs_do_mount(const char *source, const char *target, const char *type, uint3
     ask.real = pages;
     ask.canon = pages + VFS_PATH_MAX;
     ask.making = 0;
+    ask.sourced = 0;
+    ask.claim = -1;
     big = mount_big(ask.type);
-    rc = mount_claim(&ask);
-    if (rc == 0) {
-        do {
-            rc = mount_new(&ask, &kept);
-            fd_unkeep(kept);
-            kept = NULL;
-        } while (rc == 1 && (rc = walk_again(&ask.making, &lost)) == 1);
-        devfs_release_claim(ask.claim);
-    }
+    do {
+        rc = mount_new(&ask, &kept);
+        fd_unkeep(kept);
+        kept = NULL;
+    } while (rc == 1 && (rc = walk_again(&ask.making, &lost)) == 1);
+    devfs_release_claim(ask.claim);
     if (big) {
         bkl_exit();
     }
@@ -10152,6 +10166,7 @@ int vfs_fs_make(const char *type, const char *source, uint32_t flags, const char
     ask.flags = flags;
     ask.real = NULL;
     ask.canon = top;
+    ask.sourced = 0;
     big = mount_big(ask.type);
     rc = mount_claim(&ask);
     if (rc == 0) {
