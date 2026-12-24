@@ -207,7 +207,8 @@ void pc_wait_release(uint32_t seen);
 
 /** `pc_wait_release` until the tick `until` at most, for a shutdown, which
  * ends beside a disk that never answers: 0 once a release was counted, or
- * -1 when none was by then. */
+ * -1 from `until` on, whether one was or not, so that a caller that waits in
+ * turn for pins which others keep taking ends too. */
 int pc_wait_release_until(uint32_t seen, uint64_t until);
 
 /** The window's span in bytes, which its page tables cover. */

@@ -1184,7 +1184,7 @@ int pc_wait_release_until(uint32_t seen, uint64_t until)
     current_proc->wakeup_tick = until;
     (void)wq_wait_event_nointr(&pc_release_wq, pc_released_or_late, &w);
     current_proc->wakeup_tick = 0;
-    return pc_waited_releases != seen ? 0 : -1;
+    return tick_count() < until ? 0 : -1;
 }
 #endif
 
